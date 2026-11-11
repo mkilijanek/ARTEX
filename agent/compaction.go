@@ -523,7 +523,7 @@ func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByI
 		return "", ctx.Err()
 	}
 	req := llm.CompletionRequest{
-		System:    []string{compressionSystemPrompt},
+		System:    []string{compressionSystem},
 		Messages:  []llm.Message{llm.UserText(buildCompressionInput(g, b, nodeByID))},
 		MaxTokens: 1500,
 		Thinking:  "disabled",
@@ -585,6 +585,9 @@ func (c *Compactor) SummaryStats() (calls, hits int) {
 	defer c.mu.Unlock()
 	return c.summaryCalls, c.summaryMemoHits
 }
+// compressionSystem is the compactor's full system prompt: the §4 body prompt plus
+// the code-owned untrusted-data tail shared with the planner (#124).
+const compressionSystem = compressionSystemPrompt + untrustedDataRules + compactorDataRule
 
 // compressionSystemPrompt is the §4 body prompt.
 const compressionSystemPrompt = `You are compressing a group of [interconnected] exploration nodes into one consolidated conclusion (body), so the planner can quickly grasp "what this area has already established".
