@@ -62,6 +62,15 @@ func workerFrom(ctx context.Context) string {
 	return strings.TrimSpace(worker)
 }
 
+type usageSinkContextKey struct{}
+
+// WithUsageSink attaches a callback that receives the usage of every metered
+// call made under ctx — the same value, at the same point, as the llm_usage row.
+// The task runtime uses it to meter run budgets.
+func WithUsageSink(ctx context.Context, sink func(llm.Usage)) context.Context {
+	return context.WithValue(ctx, usageSinkContextKey{}, sink)
+}
+
 // Recorder wraps an llm.Provider and records every completion call.
 type Recorder struct {
 	inner    llm.Provider
@@ -284,6 +293,7 @@ func thinkingText(msg llm.Message) string {
 // recordUsage writes content-free telemetry even when debug body recording is off.
 // The optional observer also works without a database (e.g. replay fixtures).
 func (r *Recorder) recordUsage(ctx context.Context, req llm.CompletionRequest, session, taskID string, expID int64, worker string, usage llm.Usage, latencyMs int, status, reason string) {
+ if sink,_:=ctx.Value(usageSinkContextKey{}).(func(llm.Usage));sink!=nil{sink(usage)}
 	u := measureRequest(req)
 	meta := llmmeta.From(ctx)
 	u.CallID, u.Round, u.Purpose = meta.ID, meta.Round, meta.Purpose
