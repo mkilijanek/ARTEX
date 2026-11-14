@@ -79,7 +79,11 @@ func scratchDSN(t *testing.T, suffix string) string {
 func withEmbedded(t *testing.T, extra fstest.MapFS) fstest.MapFS {
 	t.Helper()
 	out := fstest.MapFS{}
-	for _, name := range []string{llmRecordsMigration, llmUsageMigration} {
+	names, err := fs.Glob(migrationsFS(), "*.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range names {
 		content, err := fs.ReadFile(migrationsFS(), name)
 		if err != nil {
 			t.Fatal(err)
