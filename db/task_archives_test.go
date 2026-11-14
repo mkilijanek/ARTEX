@@ -171,6 +171,9 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 		t.Fatal(err)
 	}
 	store := d.Exploration(task.ExplorationID)
+	if err := d.Assets().RecordCoverage(task.ID, CoverageEntry{Surface: "lab.invalid", RiskArea: "authorization", Outcome: OutcomeNeedsFollowUp, Reason: "budget exhausted"}); err != nil {
+		t.Fatal(err)
+	}
 	nodeID, err := store.AddNode(KindFact, map[string]any{"summary": "archived fact", "asset_ids": []int64{assetID}}, 1, "confirmed", "worker", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -213,6 +216,9 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	if err != nil {
 		t.Fatal(err)
 	}
+	if snapshot.DataCounts["coverage_ledger"] != 1 || snapshot.DataCounts["coverage_ledger_history"] != 1 {
+		t.Fatal("coverage missing from snapshot")
+	}
 	if snapshot.StreamedTables["llm_records"] != TaskArchiveLLMRecordsPath || snapshot.DataCounts["llm_records"] != 1 {
 		t.Fatalf("unexpected streamed LLM metadata: paths=%v counts=%v", snapshot.StreamedTables, snapshot.DataCounts)
 	}
@@ -237,6 +243,9 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	}
 	if err := d.QueryRow(`SELECT count(*) FROM llm_usage WHERE task_id=$1`, fmt.Sprint(task.ID)).Scan(&usage); err != nil {
 		t.Fatal(err)
+	}
+	if n, err := d.Assets().CoverageEntryCount(task.ID); err != nil || n != 0 {
+		t.Fatal("coverage not archived out of hot tables")
 	}
 	if nodes != 0 || assets != 0 || usage != 0 {
 		t.Fatalf("hot compaction left nodes=%d assets=%d usage=%d", nodes, assets, usage)
@@ -268,6 +277,13 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if n, err := d.Assets().CoverageEntryCount(task.ID); err != nil || n != 1 {
+		t.Fatal("coverage did not restore")
+	}
+	var history int
+	if err := d.QueryRow(`SELECT count(*) FROM coverage_ledger_history WHERE task_id=$1`, task.ID).Scan(&history); err != nil || history != 1 {
+		t.Fatal("coverage history did not restore")
 	}
 	warningFound := false
 	for _, warning := range warnings {
