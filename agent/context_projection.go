@@ -34,7 +34,7 @@ func projectOverview(data map[string]any) map[string]any {
 		}
 		switch x := v.(type) {
 		case string:
-			part, _, _ := sliceUTF8(x, 0, 512)
+			part, _, _ := sliceUTF8(dataMarkerNeutraliser.Replace(x), 0, 512)
 			return part
 		case []any:
 			out := []any{}
