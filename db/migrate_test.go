@@ -369,23 +369,23 @@ func TestMigrationsRefuseOutOfOrderVersion(t *testing.T) {
 	}
 	d, err := openWithMigrations(dsn, fstest.MapFS{
 		llmRecordsMigration: {Data: records},
-		"0003_probe.sql":    probeMigration,
+		"0004_probe.sql":    probeMigration,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	before := readApplied(t, d)
 	d.Close()
-	if len(before) != 2 || before[0].version != 1 || before[1].version != 3 {
-		t.Fatalf("setup schema_migrations = %+v, want versions 1 and 3", before)
+	if len(before) != 2 || before[0].version != 1 || before[1].version != 4 {
+		t.Fatalf("setup schema_migrations = %+v, want versions 1 and 4", before)
 	}
 
-	d, err = openWithMigrations(dsn, withEmbedded(t, fstest.MapFS{"0003_probe.sql": probeMigration}))
+	d, err = openWithMigrations(dsn, withEmbedded(t, fstest.MapFS{"0004_probe.sql": probeMigration}))
 	if err == nil {
 		d.Close()
-		t.Fatal("Open succeeded with 0002 pending below applied 0003")
+		t.Fatal("Open succeeded with 0002 pending below applied 0004")
 	}
-	for _, w := range []string{llmUsageMigration, "(0002)", "0003_probe.sql", "(0003)", "never inserted"} {
+	for _, w := range []string{llmUsageMigration, "(0002)", "0004_probe.sql", "(0004)", "never inserted"} {
 		if !strings.Contains(err.Error(), w) {
 			t.Errorf("error %q does not mention %q", err, w)
 		}

@@ -417,6 +417,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// are kept as usual.
 	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
+	queryText, _, _ := sliceUTF8(string(intent.Payload), 0, 16384)
+	ctx = WithToolQuery(ctx, queryText)
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
 

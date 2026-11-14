@@ -293,7 +293,9 @@ func thinkingText(msg llm.Message) string {
 // recordUsage writes content-free telemetry even when debug body recording is off.
 // The optional observer also works without a database (e.g. replay fixtures).
 func (r *Recorder) recordUsage(ctx context.Context, req llm.CompletionRequest, session, taskID string, expID int64, worker string, usage llm.Usage, latencyMs int, status, reason string) {
- if sink,_:=ctx.Value(usageSinkContextKey{}).(func(llm.Usage));sink!=nil{sink(usage)}
+	if sink, _ := ctx.Value(usageSinkContextKey{}).(func(llm.Usage)); sink != nil {
+		sink(usage)
+	}
 	u := measureRequest(req)
 	meta := llmmeta.From(ctx)
 	u.CallID, u.Round, u.Purpose = meta.ID, meta.Round, meta.Purpose

@@ -585,6 +585,7 @@ func (c *Compactor) SummaryStats() (calls, hits int) {
 	defer c.mu.Unlock()
 	return c.summaryCalls, c.summaryMemoHits
 }
+
 // compressionSystem is the compactor's full system prompt: the §4 body prompt plus
 // the code-owned untrusted-data tail shared with the planner (#124).
 const compressionSystem = compressionSystemPrompt + untrustedDataRules + compactorDataRule
