@@ -85,13 +85,16 @@ func TestUsageSinkSeesMeteredCalls(t *testing.T) {
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Fatalf("sink saw %+v, want %+v", got, want)
 	}
-	// A call that gets no llm_usage row (no model, zero usage) is not seen either.
+	// Phase A retains zero-usage calls too: unknown usage is not free inference,
+	// and a budget still needs to count the physical turn exactly once.
 	got = nil
-	empty := Wrap(completeProvider{}, nil, "", "", "", "", nil)
-	empty.recordUsage(ctx, "", 0, "", llm.Usage{}, 0, "ok")
-	if len(got) != 0 {
-		t.Fatalf("sink saw an unmetered call: %+v", got)
+	empty := Wrap(telemetryProvider{}, nil, "", "", "", "", func() bool { return false })
+	for range empty.Stream(ctx, llm.CompletionRequest{}) {
 	}
+	if len(got) != 1 || got[0] != (llm.Usage{}) {
+		t.Fatalf("zero-usage call accounting: %+v", got)
+	}
+
 }
 
 type meteredStreamProvider struct{ completeProvider }
