@@ -444,9 +444,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
- data:=tsx.graphOverviewData()
- if boundedContextEnabled(){data=workerContext(data,intent)}
- overview:=renderWorkerGraphOverview(data,newDataEnvelope())
+	data := tsx.graphOverviewData()
+	if boundedContextEnabled() {
+		data = workerContext(data, intent)
+	}
+	overview := renderWorkerGraphOverview(data, newDataEnvelope())
 	sysBody := workerSystem(w.proxyAddr, w.proxyCACert, w.workDir, runDir) + w.lessonsBlock
 	if w.wantConstraints() {
 		sysBody += constraintBlock(ts) // inject the operation constraints (if any) into the system prompt; the worker strictly obeys them during execution

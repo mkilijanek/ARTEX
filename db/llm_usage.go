@@ -1,8 +1,8 @@
 package db
 
 import (
+	_ "embed"
 	"encoding/json"
- _ "embed"
 	"sort"
 	"strconv"
 	"time"
@@ -54,8 +54,10 @@ var llmUsageSchema string
 
 // EnsureLLMUsageTable idempotently reapplies the legacy ledger and telemetry DDL.
 func (d *DB) EnsureLLMUsageTable() error {
-	if err:=d.execEmbeddedMigration(llmUsageMigration);err!=nil{return err}
- return d.execEmbeddedMigration("0003_token_telemetry.sql")
+	if err := d.execEmbeddedMigration(llmUsageMigration); err != nil {
+		return err
+	}
+	return d.execEmbeddedMigration("0003_token_telemetry.sql")
 }
 
 // InsertLLMUsage appends one metering row. Best-effort: callers log and continue on

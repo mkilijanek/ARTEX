@@ -70,11 +70,14 @@ const operatorHintOrigin = "human"
 // derived field, and the hints of every other origin, in its own frame. Pure:
 // it reads only data and never modifies it. Empty on a marshal error.
 func renderOverviewSections(data map[string]any, env dataEnvelope) string {
-	if data["projection"]==true{
- raw,err:=json.Marshal(data);if err!=nil{return ""}
- return renderOverviewSections(operatorContext(data),env)+"\n\n"+env.wrap("projected_context",string(raw))
- }
- operator := map[string]any{}
+	if data["projection"] == true {
+		raw, err := json.Marshal(data)
+		if err != nil {
+			return ""
+		}
+		return renderOverviewSections(operatorContext(data), env) + "\n\n" + env.wrap("projected_context", string(raw))
+	}
+	operator := map[string]any{}
 	rest := map[string]any{}
 	derived := map[string]any{}
 	var agentHints []map[string]any
@@ -140,8 +143,9 @@ func renderOverviewSections(data map[string]any, env dataEnvelope) string {
 
 // operatorContext preserves authoritative task/goal/hint channels beside a
 // projected packet; all projected/agent-derived records remain inside a frame.
-func operatorContext(data map[string]any)map[string]any{
- hints:=[]map[string]any{}
- raw,_:=json.Marshal(data["hints"]);_ = json.Unmarshal(raw,&hints)
- return map[string]any{"task":data["task"],"goals":data["goals"],"hints":hints}
+func operatorContext(data map[string]any) map[string]any {
+	hints := []map[string]any{}
+	raw, _ := json.Marshal(data["hints"])
+	_ = json.Unmarshal(raw, &hints)
+	return map[string]any{"task": data["task"], "goals": data["goals"], "hints": hints}
 }

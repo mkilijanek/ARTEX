@@ -451,13 +451,14 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// which is better for caching; the cost is that if a single round grows long, the
 	// situation may be compressed by compaction (planner rounds are usually short — low
 	// risk). situational is spliced into input below.
- data:=tsx.graphOverviewData()
- env:=newDataEnvelope()
- situational:=plannerSituational(triggers,storeTriggerLookup(ts),data,env)
- if boundedContextEnabled(){
- packet:=p.overviewState.packet(ts.ID(),data);b,_:=json.Marshal(packet)
- situational=plannerSituational(triggers,storeTriggerLookup(ts),operatorContext(data),env)+"\n\n[Self-contained projection: apply replace/remove keys to base; retrieve full scope before acting.]\n"+env.wrap("projected_snapshot",string(b))
- }
+	data := tsx.graphOverviewData()
+	env := newDataEnvelope()
+	situational := plannerSituational(triggers, storeTriggerLookup(ts), data, env)
+	if boundedContextEnabled() {
+		packet := p.overviewState.packet(ts.ID(), data)
+		b, _ := json.Marshal(packet)
+		situational = plannerSituational(triggers, storeTriggerLookup(ts), operatorContext(data), env) + "\n\n[Self-contained projection: apply replace/remove keys to base; retrieve full scope before acting.]\n" + env.wrap("projected_snapshot", string(b))
+	}
 	// Task-level deadline / endgame mode (injected via ctx, see taskclock.go). On the
 	// endgame round, the task-timeout planner wrap-up prompt is spliced into this
 	// round's user input (along with situational) as [this round's operating

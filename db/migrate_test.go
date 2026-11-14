@@ -133,7 +133,10 @@ func assertEmbeddedApplied(t *testing.T, d *DB) []appliedMigration {
 		}
 	}
 	applied := readApplied(t, d)
-	want,err:=loadMigrations(migrationsFS());if err!=nil{t.Fatal(err)}
+	want, err := loadMigrations(migrationsFS())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(applied) != len(want) {
 		t.Fatalf("schema_migrations = %+v, want all embedded versions", applied)
 	}
