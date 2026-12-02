@@ -127,8 +127,14 @@ func prepareExecScriptDir(p ExecPrivilege, dataDir string) (string, error) {
 	return dir, nil
 }
 
+// normaTaskBase is the name of the directory Norma keeps background-task output
+// in under the temp directory: per user (norma-<uid>) since Norma v0.8, where it
+// was a shared "norma" before. The server's own uid decides it, because the server
+// is the process that creates the task manager.
+func normaTaskBase() string { return fmt.Sprintf("norma-%d", os.Getuid()) }
+
 // prepareNormaTaskDir creates dir, the directory Norma keeps background-task output
-// in: os.TempDir()/norma, a path ARTEX does not choose. Norma creates it with the
+// in: os.TempDir()/norma-<uid>, a path ARTEX does not choose. Norma creates it with the
 // first session and writes <session>/tasks/task_<n>.output below it from the server
 // process. The temp directory is world-writable: an executor process that runs
 // before that first session could create dir itself and place symlinks in it for
@@ -302,7 +308,7 @@ func PrepareExecPrivilege(p *ExecPrivilege, dataDir, keyDir, configPath string) 
 		return fmt.Errorf("prepare the executor script directory: %w", err)
 	}
 	p.ScriptDir = scriptDir
-	if err := prepareNormaTaskDir(filepath.Join(os.TempDir(), "norma"), *p); err != nil {
+	if err := prepareNormaTaskDir(filepath.Join(os.TempDir(), normaTaskBase()), *p); err != nil {
 		return fmt.Errorf("prepare the background-task output directory: %w", err)
 	}
 	tasks := filepath.Join(dataDir, "tasks")

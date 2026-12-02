@@ -80,6 +80,8 @@ services:
       ARTEX_SECRET_KEY: ${ARTEX_SECRET_KEY:-}
       ARTEX_TRUSTED_PROXIES: ${ARTEX_TRUSTED_PROXIES:-}
       ARTEX_UPDATE_CHECK: ${ARTEX_UPDATE_CHECK:-}
+      # Never leave without the proxy on a WebFetch retry when set to 0/false/off/no (see .env.example).
+      ARTEX_WEBFETCH_DIRECT_RETRY: ${ARTEX_WEBFETCH_DIRECT_RETRY:-}
       # Noise profile for target requests: off (default) | quiet | balanced | aggressive.
       ARTEX_NOISE_PROFILE: ${ARTEX_NOISE_PROFILE:-}
       ARTEX_TARGET_USER_AGENT: ${ARTEX_TARGET_USER_AGENT:-}

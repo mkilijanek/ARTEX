@@ -267,7 +267,7 @@ func TestPrepareNormaTaskDir(t *testing.T) {
 	old := syscall.Umask(0o022)
 	t.Cleanup(func() { syscall.Umask(old) })
 	base := t.TempDir()
-	dir := filepath.Join(base, "norma")
+	dir := filepath.Join(base, normaTaskBase())
 	priv := ExecPrivilege{Enabled: true, UID: DefaultExecUID, GID: DefaultExecGID}
 	for _, state := range []string{"absent", "already there"} {
 		if err := prepareNormaTaskDir(dir, priv); err != nil {
@@ -328,7 +328,7 @@ func TestNormaTaskDirExecWrite(t *testing.T) {
 func normaTempDir(t *testing.T) string {
 	t.Helper()
 	t.Setenv("TMPDIR", t.TempDir())
-	return filepath.Join(os.TempDir(), "norma")
+	return filepath.Join(os.TempDir(), normaTaskBase())
 }
 
 // fillNormaDir puts below dir what a used <temp>/norma holds, a session directory
@@ -571,7 +571,7 @@ func TestPrepareNormaTaskDirParent(t *testing.T) {
 					t.Fatal(err)
 				}
 				t.Setenv("TMPDIR", parent)
-				dir := filepath.Join(os.TempDir(), "norma")
+				dir := filepath.Join(os.TempDir(), normaTaskBase())
 				pfi, err := os.Stat(parent)
 				if err != nil {
 					t.Fatal(err)
@@ -690,7 +690,7 @@ func TestPrepareNormaTaskDirDropDisabled(t *testing.T) {
 func TestNormaTaskDirAsRoot(t *testing.T) {
 	f := newExecRootFixture(t) // skips without root; its temp directory is 1777
 	tmp := f.tmp
-	fi, err := os.Lstat(filepath.Join(tmp, "norma"))
+	fi, err := os.Lstat(filepath.Join(tmp, normaTaskBase()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -718,7 +718,7 @@ id -u`, "sh", tmp)
 // it. PrepareExecPrivilege then fails, and leaves what the executor made as it is.
 func TestNormaTaskDirPlantedByExecutorAsRoot(t *testing.T) {
 	f := newExecRootFixture(t) // skips without root
-	dir := filepath.Join(f.tmp, "norma")
+	dir := filepath.Join(f.tmp, normaTaskBase())
 	if err := os.Remove(dir); err != nil { // the one this start created, still empty
 		t.Fatal(err)
 	}
