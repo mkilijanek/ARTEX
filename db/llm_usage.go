@@ -50,7 +50,7 @@ type LLMUsage struct {
 	Status        string `json:"status"` // ok | error
 }
 
-//go:embed migrations/0025_token_telemetry.sql
+//go:embed migrations/0027_token_telemetry.sql
 var llmUsageSchema string
 
 // EnsureLLMUsageTable idempotently reapplies the legacy ledger and telemetry DDL.
@@ -58,7 +58,7 @@ func (d *DB) EnsureLLMUsageTable() error {
 	if err := d.execEmbeddedMigration(llmUsageMigration); err != nil {
 		return err
 	}
-	return d.execEmbeddedMigration("0025_token_telemetry.sql")
+	return d.execEmbeddedMigration("0027_token_telemetry.sql")
 }
 
 // TaskLLMSpend is the token and turn total the in-memory task ledger would

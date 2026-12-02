@@ -92,6 +92,14 @@ func loadMigrations(fsys fs.FS) ([]migration, error) {
 	return out, nil
 }
 
+// legacyTelemetry* describe token telemetry as it was recorded before it was
+// renumbered; see applyMigrations.
+const (
+	legacyTelemetryVersion    = 3
+	legacyTelemetryName       = "0003_token_telemetry.sql"
+	legacyTelemetryNewVersion = 27
+)
+
 // applyMigrations brings the database up to the migrations in fsys. conn must
 // be the connection that holds the schema advisory lock (see Open); every
 // statement runs on it, so nothing here waits on that lock again.
@@ -139,6 +147,29 @@ func applyMigrations(ctx context.Context, conn *sql.Conn, fsys fs.FS) error {
 	for _, m := range migrations {
 		byVersion[m.version] = m
 	}
+
+	// Token telemetry was first shipped as version 3 and is now 0027, because
+	// upstream took 0003. Its DDL is idempotent and the file is unchanged, so a
+	// database that recorded it as 0003 only needs that row dropped: upstream's
+	// 0003 then applies in order and 0027 re-runs without effect. Matching on
+	// name and checksum keeps any other version-3 row a hard failure.
+	if r, ok := applied[legacyTelemetryVersion]; ok && r.name == legacyTelemetryName {
+		if m, ok := byVersion[legacyTelemetryNewVersion]; ok && m.checksum == r.checksum {
+			if _, err := conn.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version=$1 AND name=$2 AND checksum=$3`,
+				legacyTelemetryVersion, r.name, r.checksum); err != nil {
+				return fmt.Errorf("renumber %s: %w", r.name, err)
+			}
+			delete(applied, legacyTelemetryVersion)
+			kept := appliedVersions[:0]
+			for _, v := range appliedVersions {
+				if v != legacyTelemetryVersion {
+					kept = append(kept, v)
+				}
+			}
+			appliedVersions = kept
+		}
+	}
+
 	for _, v := range appliedVersions {
 		r := applied[v]
 		m, ok := byVersion[v]

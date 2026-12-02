@@ -521,3 +521,69 @@ func TestLessonWithdrawnMigrationKeepsExistingEvidence(t *testing.T) {
 		}
 	}
 }
+
+// A database from the token-opt branch before the renumbering recorded token
+// telemetry as version 3. Open must drop that row, apply upstream's 0003 in
+// order and keep telemetry as 0027, without touching existing usage rows.
+func TestLegacyTelemetryVersionIsRenumbered(t *testing.T) {
+	dsn := scratchDSN(t, "legacy_telemetry")
+	d, err := Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := d.QueryRow
+	var checksum string
+	if err := sum(`SELECT checksum FROM schema_migrations WHERE name='0027_token_telemetry.sql'`).Scan(&checksum); err != nil {
+		t.Fatal(err)
+	}
+	// Rewind to the legacy state: versions 1, 2 and telemetry recorded as 3.
+	for _, q := range []string{
+		`DELETE FROM schema_migrations WHERE version >= 3`,
+		`INSERT INTO schema_migrations(version,name,checksum) VALUES (3,'0003_token_telemetry.sql','` + checksum + `')`,
+		`INSERT INTO llm_usage(task_id,worker,model,profile_name,status,input_tokens,output_tokens,provider,reason) VALUES ('legacy','worker','m','p','ok',7,3,'anthropic','completed')`,
+	} {
+		if _, err := d.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	d.Close()
+
+	for pass := 1; pass <= 2; pass++ {
+		d, err = Open(dsn)
+		if err != nil {
+			t.Fatalf("pass %d: Open on the legacy database: %v", pass, err)
+		}
+		applied := readApplied(t, d)
+		want, err := loadMigrations(migrationsFS())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(applied) != len(want) {
+			t.Fatalf("pass %d: %d migrations applied, want %d: %+v", pass, len(applied), len(want), applied)
+		}
+		for i := range want {
+			if applied[i].version != want[i].version || applied[i].name != want[i].name || applied[i].checksum != want[i].checksum {
+				t.Fatalf("pass %d: row %d = %+v, want %d %s", pass, i, applied[i], want[i].version, want[i].name)
+			}
+		}
+		var in, out int
+		if err := d.QueryRow(`SELECT input_tokens, output_tokens FROM llm_usage WHERE task_id='legacy'`).Scan(&in, &out); err != nil || in != 7 || out != 3 {
+			t.Fatalf("pass %d: legacy usage row = %d/%d, %v", pass, in, out, err)
+		}
+		d.Close()
+	}
+
+	// A different version-3 row is still a hard failure.
+	d, err = Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE schema_migrations SET name='0003_other.sql' WHERE version=3`); err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+	if d, err := Open(dsn); err == nil {
+		d.Close()
+		t.Fatal("Open accepted an unknown version-3 migration")
+	}
+}
