@@ -376,7 +376,7 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 	}
 	// On a target request "allowed" pins the addresses the request displayed.
 	// Every human decision records who took it and from where.
-	if err := s.m.interceptor.Decide(id, req.Decision == "allowed", s.approver(r), requestPeerIP(r)); err != nil {
+	if err := s.m.interceptor.Decide(id, req.Decision == "allowed", s.approver(r), clientIP(r, s.trustedProxies)); err != nil {
 		if errors.Is(err, intercept.ErrAlreadyDecided) {
 			writeErr(w, 409, err.Error())
 			return
