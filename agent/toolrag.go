@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/Autumn-27/norma/llm"
-	"log"
+	"log/slog"
 	"math"
 	"os"
 	"sort"
@@ -31,7 +31,7 @@ const (
 var toolRAGCore = map[string]bool{
 	"record_fact": true, "insert_assets": true, "report_finding": true, "list_findings": true,
 	"graph_overview": true, "node_detail": true, "add_intent": true, "steer_work": true,
-	"ask_operator": true, "prove_goal": true, "goal_met": true, "list_assets": true,
+	"ask_operator": true, "prove_goal": true, "goal_met": true, "list_assets": true, "lease_status": true, "wait_for_lease": true, "task_brief": true,
 }
 
 type toolQueryKey struct{}
@@ -194,6 +194,6 @@ func applyToolRAG(ctx context.Context, agentKey string, tools []actool.CoreTool,
 		}
 		return len(b)
 	}
-	log.Printf("[tool-rag-observe] catalog=%d candidate=%d schema_bytes=%d candidate_bytes=%d projected=%t fallback=%t", len(tools), len(out), size(tools), size(out), projected, err != nil || !projected)
+	slog.Info("[tool-rag-observe]", "catalog", len(tools), "candidate", len(out), "schema_bytes", size(tools), "candidate_bytes", size(out), "projected", projected, "fallback", err != nil || !projected)
 	return tools
 }

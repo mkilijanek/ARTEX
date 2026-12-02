@@ -32,8 +32,13 @@ type gateServer struct {
 
 func newGateServer(t *testing.T) *gateServer {
 	t.Helper()
+	return newGateServerWithProxy(t, "")
+}
+
+func newGateServerWithProxy(t *testing.T, proxyAddr string) *gateServer {
+	t.Helper()
 	skipWithoutDSN(t)
-	m, err := NewManager(t.TempDir(), "")
+	m, err := NewManager(t.TempDir(), proxyAddr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,8 +239,9 @@ func TestSpawnedTaskInheritsGateFromCaller(t *testing.T) {
 		{Enabled: false, Action: "block", Kind: "cidr", Pattern: "198.51.100.0/24"},
 		{Enabled: true, Action: "allow", Kind: "exact_domain", Pattern: "allowed.example.com"},
 	}
+	off := false
 	gated := g.newTask(t, db.TaskCreateOptions{TargetGate: &on, InterceptRules: parentRules})
-	open := g.newTask(t, db.TaskCreateOptions{InterceptRules: parentRules})
+	open := g.newTask(t, db.TaskCreateOptions{TargetGate: &off, InterceptRules: parentRules})
 	if !gated.targetScope(0).Enabled() || open.targetScope(0).Enabled() {
 		t.Fatal("control: one parent gated, the other not")
 	}

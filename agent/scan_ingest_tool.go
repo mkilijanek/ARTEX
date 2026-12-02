@@ -115,16 +115,25 @@ func openScanOutput(root, path string) (*os.File, error) {
 	return openScanOutputFromWorkRoot(&workRoot{Root: r, dir: absRoot}, path)
 }
 
-func openScanOutputInBase(base, dir, path string) (*os.File, error) {
+func openScanOutputInBase(base, dir, path string) (f *os.File, err error) {
 	if strings.TrimSpace(base) == "" {
 		return openScanOutput(dir, path)
 	}
-	w, err := openWorkRoot(base, dir)
-	if err != nil {
-		return nil, err
+	// The open runs as the executor when the privilege drop is active
+	// (filetools_identity.go); the descriptor is then read by the server.
+	idErr := RunAsFileToolIdentity(func() {
+		w, oerr := openWorkRoot(base, dir)
+		if oerr != nil {
+			err = oerr
+			return
+		}
+		defer w.Close()
+		f, err = openScanOutputFromWorkRoot(w, path)
+	})
+	if idErr != nil {
+		return nil, idErr
 	}
-	defer w.Close()
-	return openScanOutputFromWorkRoot(w, path)
+	return f, err
 }
 
 // ingestScanOutput parses a scanner output file written by the agent's own
@@ -223,10 +232,13 @@ func (t *ToolSet) runScanIngest(ctx context.Context, in json.RawMessage, tc *act
 }
 
 // recordScanFacts writes the facts this exploration does not hold yet: one with
-// the same source, summary and detail is counted as existing, not written again.
+// the same summary and detail is counted as existing, not written again. The key
+// excludes the source because the server derives provenance from the recorded
+// activity and may downgrade the source a re-ingestion declares (#124 row 1), so
+// comparing it would rewrite the same fact on every run.
 func (t *ToolSet) recordScanFacts(facts []factItem) (written, existing int, errs []string, err error) {
 	seen := map[string]bool{}
-	key := func(source, summary, detail string) string { return source + "\x00" + summary + "\x00" + detail }
+	key := func(summary, detail string) string { return summary + "\x00" + detail }
 	for before, more := int64(0), true; more; {
 		var nodes []*db.Node
 		if nodes, more, err = t.ts.ListByKindPage(db.KindFact, before, 500); err != nil {
@@ -239,13 +251,13 @@ func (t *ToolSet) recordScanFacts(facts []factItem) (written, existing int, errs
 				Source  string `json:"source"`
 			}
 			if json.Unmarshal(n.Payload, &p) == nil {
-				seen[key(p.Source, p.Summary, p.Detail)] = true
+				seen[key(p.Summary, p.Detail)] = true
 			}
 			before = n.ID
 		}
 	}
 	for _, f := range facts {
-		k := key(f.Source, f.Summary, f.Detail)
+		k := key(f.Summary, f.Detail)
 		if seen[k] {
 			existing++
 			continue
