@@ -52,11 +52,11 @@ func scratchDSN(t *testing.T, suffix string) string {
 	admin.Path = "/postgres"
 	conn, err := sql.Open("pgx", admin.String())
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		SkipPGUnavailable(t, err)
 	}
 	if err := conn.Ping(); err != nil {
 		conn.Close()
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		SkipPGUnavailable(t, err)
 	}
 	drop := func() error {
 		_, err := conn.Exec(`DROP DATABASE IF EXISTS "` + name + `" WITH (FORCE)`)
@@ -79,11 +79,7 @@ func scratchDSN(t *testing.T, suffix string) string {
 func withEmbedded(t *testing.T, extra fstest.MapFS) fstest.MapFS {
 	t.Helper()
 	out := fstest.MapFS{}
-	names, err := fs.Glob(migrationsFS(), "*.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range names {
+	for _, name := range []string{llmRecordsMigration, llmUsageMigration} {
 		content, err := fs.ReadFile(migrationsFS(), name)
 		if err != nil {
 			t.Fatal(err)
@@ -123,11 +119,11 @@ func readApplied(t *testing.T, d *DB) []appliedMigration {
 	return out
 }
 
-// assertEmbeddedApplied checks that both LLM tables exist and that 0001 and
-// 0002 are recorded with the SHA-256 of their embedded files.
+// assertEmbeddedApplied checks that both LLM tables exist and that every
+// embedded migration is recorded with the SHA-256 of its file.
 func assertEmbeddedApplied(t *testing.T, d *DB) []appliedMigration {
 	t.Helper()
-	for _, table := range []string{"llm_records", "llm_usage"} {
+	for _, table := range []string{"llm_records", "llm_usage", "llm_context", "traffic_tamper_hooks", "traffic_tamper_hook_versions"} {
 		var exists bool
 		if err := d.QueryRow(`SELECT to_regclass($1) IS NOT NULL`, table).Scan(&exists); err != nil {
 			t.Fatal(err)
@@ -137,12 +133,15 @@ func assertEmbeddedApplied(t *testing.T, d *DB) []appliedMigration {
 		}
 	}
 	applied := readApplied(t, d)
-	want, err := loadMigrations(migrationsFS())
-	if err != nil {
-		t.Fatal(err)
-	}
+	want := []struct {
+		version int
+		name    string
+	}{{1, llmRecordsMigration}, {2, llmUsageMigration}, {3, "0003_task_scope_icp_index.sql"}, {4, "0004_llm_usage_ts_index.sql"},
+		{5, "0005_traffic_rewrite_rules.sql"}, {6, "0006_activity_outbox.sql"}, {7, "0007_finding_report_state.sql"},
+		{8, "0008_traffic_evidence_rewrite_flag.sql"}, {9, "0009_llm_context.sql"}, {10, "0010_dashboard_usage_indexes.sql"},
+		{11, "0011_traffic_tamper_hooks.sql"}, {12, "0012_lesson_withdrawn.sql"}, {13, "0013_token_telemetry.sql"}}
 	if len(applied) != len(want) {
-		t.Fatalf("schema_migrations = %+v, want all embedded versions", applied)
+		t.Fatalf("schema_migrations = %+v, want versions 1 to 12", applied)
 	}
 	for i, w := range want {
 		content, err := fs.ReadFile(migrationsFS(), w.name)
@@ -192,7 +191,7 @@ func TestOpenRecordsEmbeddedMigrations(t *testing.T) {
 	dsn := testDSN(t)
 	d, err := Open(dsn)
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
+		SkipPGUnavailable(t, err)
 	}
 	applied := assertEmbeddedApplied(t, d)
 	d.Close()
@@ -269,22 +268,22 @@ INSERT INTO migration_probe SELECT count(*) FROM schema_migrations;
 
 func TestMigrationsApplyNewVersionOnceInOrder(t *testing.T) {
 	dsn := scratchDSN(t, "order")
-	fsys := withEmbedded(t, fstest.MapFS{"0004_probe.sql": probeMigration})
+	fsys := withEmbedded(t, fstest.MapFS{"0003_probe.sql": probeMigration})
 	for pass := 1; pass <= 2; pass++ {
 		d, err := openWithMigrations(dsn, fsys)
 		if err != nil {
 			t.Fatalf("pass %d: %v", pass, err)
 		}
 		applied := readApplied(t, d)
-		if len(applied) != 4 || applied[3].version != 4 || applied[3].name != "0004_probe.sql" {
+		if len(applied) != 3 || applied[2].version != 3 || applied[2].name != "0003_probe.sql" {
 			t.Fatalf("pass %d: schema_migrations = %+v", pass, applied)
 		}
 		var runs, before int
 		if err := d.QueryRow(`SELECT count(*), max(applied_before) FROM migration_probe`).Scan(&runs, &before); err != nil {
 			t.Fatal(err)
 		}
-		if runs != 1 || before != 3 {
-			t.Fatalf("pass %d: probe ran %d times with %d migrations before it, want 1 and 3", pass, runs, before)
+		if runs != 1 || before != 2 {
+			t.Fatalf("pass %d: probe ran %d times with %d migrations before it, want 1 and 2", pass, runs, before)
 		}
 		d.Close()
 	}
@@ -292,7 +291,7 @@ func TestMigrationsApplyNewVersionOnceInOrder(t *testing.T) {
 
 func TestMigrationsFailClosed(t *testing.T) {
 	dsn := scratchDSN(t, "closed")
-	d, err := openWithMigrations(dsn, withEmbedded(t, fstest.MapFS{"0004_probe.sql": probeMigration}))
+	d, err := openWithMigrations(dsn, withEmbedded(t, fstest.MapFS{"0003_probe.sql": probeMigration}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,12 +302,12 @@ func TestMigrationsFailClosed(t *testing.T) {
 		fsys fs.FS
 		want []string
 	}{
-		{"checksum changed", withEmbedded(t, fstest.MapFS{"0004_probe.sql": {Data: append([]byte("-- edited\n"), probeMigration.Data...)}}),
-			[]string{"0004", "0004_probe.sql", "checksum"}},
-		{"version missing from binary", migrationsFS(),
-			[]string{"0004", "0004_probe.sql", "missing from this binary"}},
-		{"name changed", withEmbedded(t, fstest.MapFS{"0004_renamed.sql": probeMigration}),
-			[]string{"0004", "0004_probe.sql", "0004_renamed.sql"}},
+		{"checksum changed", withEmbedded(t, fstest.MapFS{"0003_probe.sql": {Data: append([]byte("-- edited\n"), probeMigration.Data...)}}),
+			[]string{"0003", "0003_probe.sql", "checksum"}},
+		{"version missing from binary", withEmbedded(t, fstest.MapFS{}),
+			[]string{"0003", "0003_probe.sql", "missing from this binary"}},
+		{"name changed", withEmbedded(t, fstest.MapFS{"0003_renamed.sql": probeMigration}),
+			[]string{"0003", "0003_probe.sql", "0003_renamed.sql"}},
 	}
 	for _, c := range cases {
 		d, err := openWithMigrations(dsn, c.fsys)
@@ -328,8 +327,8 @@ func TestMigrationsFailClosed(t *testing.T) {
 func TestFailingMigrationRollsBackAndBlocksOpen(t *testing.T) {
 	dsn := scratchDSN(t, "fail")
 	fsys := withEmbedded(t, fstest.MapFS{
-		"0004_probe.sql": probeMigration,
-		"0005_broken.sql": {Data: []byte(`
+		"0003_probe.sql": probeMigration,
+		"0004_broken.sql": {Data: []byte(`
 CREATE TABLE migration_broken (x INTEGER);
 SELECT 1/0;
 `)},
@@ -339,20 +338,20 @@ SELECT 1/0;
 		d.Close()
 		t.Fatal("Open succeeded with a failing migration")
 	}
-	if !strings.Contains(err.Error(), "0005") || !strings.Contains(err.Error(), "0005_broken.sql") {
+	if !strings.Contains(err.Error(), "0004") || !strings.Contains(err.Error(), "0004_broken.sql") {
 		t.Errorf("error %q does not name the failing migration", err)
 	}
 
 	// Inspect with the migrations that succeeded: earlier ones stay applied,
 	// the failing one left nothing behind.
-	d, err = openWithMigrations(dsn, withEmbedded(t, fstest.MapFS{"0004_probe.sql": probeMigration}))
+	d, err = openWithMigrations(dsn, withEmbedded(t, fstest.MapFS{"0003_probe.sql": probeMigration}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer d.Close()
 	applied := readApplied(t, d)
-	if len(applied) != 4 || applied[3].version != 4 {
-		t.Fatalf("schema_migrations = %+v, want versions 1..4", applied)
+	if len(applied) != 3 || applied[2].version != 3 {
+		t.Fatalf("schema_migrations = %+v, want versions 1..3", applied)
 	}
 	var broken bool
 	if err := d.QueryRow(`SELECT to_regclass('migration_broken') IS NOT NULL`).Scan(&broken); err != nil {
@@ -373,23 +372,23 @@ func TestMigrationsRefuseOutOfOrderVersion(t *testing.T) {
 	}
 	d, err := openWithMigrations(dsn, fstest.MapFS{
 		llmRecordsMigration: {Data: records},
-		"0004_probe.sql":    probeMigration,
+		"0003_probe.sql":    probeMigration,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	before := readApplied(t, d)
 	d.Close()
-	if len(before) != 2 || before[0].version != 1 || before[1].version != 4 {
-		t.Fatalf("setup schema_migrations = %+v, want versions 1 and 4", before)
+	if len(before) != 2 || before[0].version != 1 || before[1].version != 3 {
+		t.Fatalf("setup schema_migrations = %+v, want versions 1 and 3", before)
 	}
 
-	d, err = openWithMigrations(dsn, withEmbedded(t, fstest.MapFS{"0004_probe.sql": probeMigration}))
+	d, err = openWithMigrations(dsn, withEmbedded(t, fstest.MapFS{"0003_probe.sql": probeMigration}))
 	if err == nil {
 		d.Close()
-		t.Fatal("Open succeeded with 0002 pending below applied 0004")
+		t.Fatal("Open succeeded with 0002 pending below applied 0003")
 	}
-	for _, w := range []string{llmUsageMigration, "(0002)", "0004_probe.sql", "(0004)", "never inserted"} {
+	for _, w := range []string{llmUsageMigration, "(0002)", "0003_probe.sql", "(0003)", "never inserted"} {
 		if !strings.Contains(err.Error(), w) {
 			t.Errorf("error %q does not mention %q", err, w)
 		}
@@ -415,5 +414,97 @@ func TestMigrationsRefuseOutOfOrderVersion(t *testing.T) {
 	}
 	if usage {
 		t.Error("llm_usage exists: the refused 0002 migration ran")
+	}
+}
+
+// A database from before withdrawn_at has lesson evidence and no 0012 row.
+// Open adds the column, keeps every row live, and a second Open is a no-op.
+func TestLessonWithdrawnMigrationKeepsExistingEvidence(t *testing.T) {
+	dsn := scratchDSN(t, "lesson_withdrawn")
+	d, err := Open(dsn)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	const migrationName = "0012_lesson_withdrawn.sql"
+	migrationSQL, err := fs.ReadFile(migrationsFS(), migrationName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The migration file alone adds the column to a table without it.
+	for _, q := range []string{
+		`DROP INDEX IF EXISTS uq_rsi_lesson_evidence_live`,
+		`ALTER TABLE rsi_lesson_evidence DROP COLUMN withdrawn_at`,
+		string(migrationSQL),
+		`ALTER TABLE rsi_lesson_evidence DROP COLUMN withdrawn_at`,
+		`DELETE FROM schema_migrations WHERE version >= 12`,
+		`INSERT INTO rsi_lessons(dedupe_key,kind,cue,action,status)
+		 VALUES ('legacy-lesson','positive','xss','Confirmed xss: legacy','adopted')`,
+		`INSERT INTO rsi_lesson_evidence(lesson_id,source_kind,source_id,detail)
+		 SELECT id,'finding',101,'legacy' FROM rsi_lessons WHERE dedupe_key='legacy-lesson'
+		 UNION ALL
+		 SELECT id,'retest',202,'legacy' FROM rsi_lessons WHERE dedupe_key='legacy-lesson'`,
+	} {
+		if _, err := d.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	d.Close()
+
+	check := func(d *DB) {
+		t.Helper()
+		var nullable, dataType string
+		var hasDefault bool
+		if err := d.QueryRow(`SELECT is_nullable, data_type, column_default IS NOT NULL
+			FROM information_schema.columns
+			WHERE table_name='rsi_lesson_evidence' AND column_name='withdrawn_at'`).Scan(&nullable, &dataType, &hasDefault); err != nil {
+			t.Fatalf("withdrawn_at column: %v", err)
+		}
+		if nullable != "YES" || dataType != "timestamp with time zone" || hasDefault {
+			t.Fatalf("withdrawn_at nullable=%s type=%s default=%v, want YES, timestamp with time zone, none", nullable, dataType, hasDefault)
+		}
+		var status string
+		var rows, live int
+		if err := d.QueryRow(`SELECT l.status, COUNT(e.*), COUNT(e.*) FILTER (WHERE e.withdrawn_at IS NULL)
+			FROM rsi_lessons l JOIN rsi_lesson_evidence e ON e.lesson_id=l.id
+			WHERE l.dedupe_key='legacy-lesson' GROUP BY l.status`).Scan(&status, &rows, &live); err != nil {
+			t.Fatalf("legacy lesson: %v", err)
+		}
+		if status != "adopted" || rows != 2 || live != 2 {
+			t.Fatalf("legacy lesson status=%s evidence=%d live=%d, want adopted 2 2", status, rows, live)
+		}
+	}
+
+	d, err = Open(dsn)
+	if err != nil {
+		t.Fatalf("Open on the pre-0012 database: %v", err)
+	}
+	check(d)
+	before := readApplied(t, d)
+	has12 := false
+	for _, m := range before {
+		if m.version == 12 && m.name == migrationName {
+			has12 = true
+			break
+		}
+	}
+	if !has12 {
+		t.Fatalf("applied migrations = %+v, missing 0012", before)
+	}
+	d.Close()
+
+	d, err = Open(dsn)
+	if err != nil {
+		t.Fatalf("second Open: %v", err)
+	}
+	defer d.Close()
+	check(d)
+	after := readApplied(t, d)
+	if len(after) != len(before) {
+		t.Fatalf("second Open changed schema_migrations: before %+v, after %+v", before, after)
+	}
+	for i := range before {
+		if !after[i].appliedAt.Equal(before[i].appliedAt) || after[i].checksum != before[i].checksum {
+			t.Errorf("second Open changed migration %04d: before %+v, after %+v", before[i].version, before[i], after[i])
+		}
 	}
 }

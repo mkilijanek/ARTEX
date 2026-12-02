@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"regexp"
 	"strconv"
@@ -110,10 +111,35 @@ func TargetScopeFromContext(ctx context.Context) (s TargetScope, ok bool) {
 	return s, ok
 }
 
-// compiledRule is an InterceptRule with the regex pre-compiled (nil for string rules).
+// compiledRule is an InterceptRule with the regex pre-compiled (nil for string rules)
+// and the argv tokens pre-parsed (nil for non-argv rules). bad marks a deny or
+// ask rule whose pattern does not compile: it matches every call, as a deny.
 type compiledRule struct {
 	db.InterceptRule
-	re *regexp.Regexp
+	re   *regexp.Regexp
+	argv []string
+	bad  bool
+}
+
+// compileRule prepares a rule for matching. ok is false for a rule whose
+// pattern does not compile; see loadLocked for what happens to it.
+func compileRule(r db.InterceptRule) (compiledRule, bool) {
+	cr := compiledRule{InterceptRule: r}
+	switch r.MatchType {
+	case "regex":
+		re, err := regexp.Compile(r.Pattern)
+		if err != nil {
+			return cr, false
+		}
+		cr.re = re
+	case "argv":
+		tokens, err := ParseArgvPattern(r.Pattern)
+		if err != nil {
+			return cr, false
+		}
+		cr.argv = tokens
+	}
+	return cr, true
 }
 
 // pendingManager tracks in-flight approval requests via per-waiter channels. A
@@ -170,6 +196,11 @@ func (p *pendingManager) remove(id int64, ch chan bool) {
 // free of any llm dependency. profileID == 0 means "use the active/default profile".
 type Reviewer func(ctx context.Context, profileID int64, prompt string, input ReviewInput) (Decision, error)
 
+// Completer runs one model completion for the closed-question judge and returns
+// the raw reply text and the profile it used. The reply is parsed and decided
+// here, in code; the server layer only carries the text.
+type Completer func(ctx context.Context, profileID int64, system, user string) (text string, usedProfileID int64, err error)
+
 // Interceptor loads intercept rules from the database and evaluates them on
 // tool calls. It is safe for concurrent use.
 type Interceptor struct {
@@ -177,11 +208,16 @@ type Interceptor struct {
 	mu           sync.RWMutex
 	cached       []compiledRule  // sorted by priority DESC; nil means not loaded yet
 	enabledTools map[string]bool // nil means not loaded yet
+	loadFailed   bool            // the last load failed; its error has been logged
 	pending      *pendingManager
-	reviewer     Reviewer // nil = LLM fallback judge not wired
+	reviewer     Reviewer  // nil = freeform LLM fallback judge not wired
+	completer    Completer // nil = closed-question judge not wired
 	// upstreamProxy reports whether target traffic leaves through an upstream
 	// egress proxy (nil = no). Injected by the server layer.
 	upstreamProxy func() bool
+	// toolProxy reports whether one tool's own configuration routes its traffic
+	// through a proxy (nil = no). Injected by the server layer.
+	toolProxy func(string) bool
 	// derivedExempt lists the endpoints of the platform's own services (nil =
 	// none). Injected by the server layer. See SetDerivedExemptions.
 	derivedExempt func() []string
@@ -205,10 +241,26 @@ func (i *Interceptor) SetUpstreamProxyCheck(f func() bool) {
 	i.mu.Unlock()
 }
 
+// SetToolProxyCheck installs the function that reports whether a tool sends its
+// own traffic through a proxy. The proxy then chooses the address it connects
+// to, so a target approval for that call is name-only. Passing nil disables it.
+func (i *Interceptor) SetToolProxyCheck(f func(string) bool) {
+	i.mu.Lock()
+	i.toolProxy = f
+	i.mu.Unlock()
+}
+
 // SetReviewer installs the LLM fallback judge callback. Passing nil disables it.
 func (i *Interceptor) SetReviewer(r Reviewer) {
 	i.mu.Lock()
 	i.reviewer = r
+	i.mu.Unlock()
+}
+
+// SetCompleter installs the closed-question judge callback. Passing nil disables it.
+func (i *Interceptor) SetCompleter(c Completer) {
+	i.mu.Lock()
+	i.completer = c
 	i.mu.Unlock()
 }
 
@@ -218,6 +270,10 @@ var defaultEnabledTools = []string{
 	"Bash", "WebFetch", "web_search",
 	"shell_open", "shell_send",
 	"Write", "Edit", "MultiEdit",
+	// ExecuteExtraTool dispatches MCP and deferred tools, and Monitor starts a
+	// background command; both execute third-party or shell commands, so they
+	// belong in the default gate with the rest.
+	"ExecuteExtraTool", "Monitor",
 }
 
 // New creates an Interceptor backed by d. The rule cache is lazy-loaded on
@@ -237,49 +293,73 @@ func (i *Interceptor) Invalidate() {
 	i.mu.Unlock()
 }
 
+// loadLocked reads the rules and the enabled-tools setting. It installs both or,
+// when either read fails, neither: the callers then fail closed (IsToolEnabled
+// answers true, the matchers deny). The error is logged once per outage.
 func (i *Interceptor) loadLocked() error {
 	rules, err := i.db.ListInterceptRules()
+	var val string
+	var ok bool
+	if err == nil {
+		val, ok, err = i.db.GetSetting("intercept_enabled_tools")
+	}
 	if err != nil {
+		if !i.loadFailed {
+			i.loadFailed = true
+			log.Printf("[intercept] the rule store cannot be read; every tool call is denied until it can: %v", err)
+		}
 		return err
 	}
+	i.loadFailed = false
 	var out []compiledRule
 	for _, r := range rules {
 		if !r.Enabled {
 			continue
 		}
-		cr := compiledRule{InterceptRule: r}
-		if r.MatchType == "regex" {
-			re, err := regexp.Compile(r.Pattern)
-			if err != nil {
-				continue // skip rules with bad regex rather than crashing
+		cr, ok := compileRule(r)
+		if !ok {
+			if r.Action != "deny" && r.Action != "ask" {
+				continue // an allow rule with a bad pattern allows nothing
 			}
-			cr.re = re
+			// A deny or ask rule that cannot be evaluated must not fail open.
+			cr.bad, cr.Action = true, "deny"
+			cr.Message = "intercept rule [" + r.Name + "] has a pattern that does not compile; calls are blocked until the rule is fixed or disabled"
 		}
 		out = append(out, cr)
 	}
 	i.cached = out
 
-	// Load enabled-tools set from settings, falling back to hard-coded defaults.
-	val, ok, _ := i.db.GetSetting("intercept_enabled_tools")
-	if !ok {
-		m := make(map[string]bool, len(defaultEnabledTools))
-		for _, n := range defaultEnabledTools {
-			m[n] = true
-		}
-		i.enabledTools = m
-	} else {
-		var names []string
-		if json.Unmarshal([]byte(val), &names) != nil {
-			i.enabledTools = map[string]bool{}
-		} else {
-			m := make(map[string]bool, len(names))
-			for _, n := range names {
-				m[n] = true
-			}
-			i.enabledTools = m
-		}
-	}
+	// Enabled-tools set from settings, falling back to hard-coded defaults.
+	i.enabledTools = enabledToolsFromSetting(val, ok)
 	return nil
+}
+
+// storeUnreadableDecision is what the matchers answer when the rules cannot be
+// loaded: a deny, so that a call is never let through unchecked.
+func storeUnreadableDecision() Decision {
+	return Decision{Action: "deny", Message: "the intercept rules could not be loaded, so the call cannot be checked; it is blocked until the rule store is readable again"}
+}
+
+// enabledToolsFromSetting maps the stored intercept_enabled_tools value to the
+// gate's set. A malformed value must not silently disable the gate, so it falls
+// back to the same defaults as an unset setting.
+func enabledToolsFromSetting(val string, ok bool) map[string]bool {
+	m := make(map[string]bool, len(defaultEnabledTools))
+	for _, n := range defaultEnabledTools {
+		m[n] = true
+	}
+	if !ok {
+		return m
+	}
+	var names []string
+	if json.Unmarshal([]byte(val), &names) != nil {
+		return m
+	}
+	m = make(map[string]bool, len(names))
+	for _, n := range names {
+		m[n] = true
+	}
+	return m
 }
 
 func (i *Interceptor) rules() ([]compiledRule, error) {
@@ -304,7 +384,8 @@ func (i *Interceptor) rules() ([]compiledRule, error) {
 
 // IsToolEnabled returns true if the named tool is in the intercept-enabled set
 // (i.e. it should enter the rule-matching path). Uses the same double-check lock
-// pattern as rules().
+// pattern as rules(). When the set cannot be loaded it answers true for every
+// tool, so the call reaches the rule path, where Match denies it.
 func (i *Interceptor) IsToolEnabled(name string) bool {
 	i.mu.RLock()
 	if i.enabledTools != nil {
@@ -317,7 +398,9 @@ func (i *Interceptor) IsToolEnabled(name string) bool {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.enabledTools == nil {
-		_ = i.loadLocked()
+		if err := i.loadLocked(); err != nil {
+			return true
+		}
 	}
 	return i.enabledTools[name]
 }
@@ -337,7 +420,7 @@ func (i *Interceptor) GetEnabledTools() ([]string, error) {
 	}
 	var names []string
 	if err := json.Unmarshal([]byte(val), &names); err != nil {
-		return []string{}, nil
+		return nil, fmt.Errorf("intercept_enabled_tools is not valid JSON: %w", err)
 	}
 	return names, nil
 }
@@ -369,7 +452,8 @@ type Decision struct {
 	RuleID           int64
 	TimeoutEnabled   bool
 	TimeoutSeconds   int
-	TimeoutAction    string // "deny" | "allow"
+	TimeoutAction    string           // "deny" | "allow"
+	JudgeAnswers     []db.JudgeAnswer // closed-mode judge answers, stored in the audit
 }
 
 // --- LLM fallback judge ---
@@ -383,12 +467,21 @@ const (
 	settingJudgeFailAction       = "llm_judge_fail_action"
 	settingJudgeAskTimeoutSecs   = "llm_judge_ask_timeout_seconds"
 	settingJudgeAskTimeoutAction = "llm_judge_ask_timeout_action"
+	settingJudgeMode             = "llm_judge_mode"
 )
 
-// Judge default values.
+// Judge modes: closed asks the code-owned questions and decides in code;
+// freeform is the original allow/ask/deny prompt.
+const (
+	JudgeModeClosed   = "closed"
+	JudgeModeFreeform = "freeform"
+)
+
+// Judge default values. A judge that fails never allows by default: an invalid
+// reply or a failed call goes to a human.
 const (
 	defaultJudgeTimeoutSecs      = 15
-	defaultJudgeFailAction       = "allow"
+	defaultJudgeFailAction       = "ask"
 	defaultJudgeAskTimeoutSecs   = 300
 	defaultJudgeAskTimeoutAction = "deny"
 )
@@ -397,6 +490,7 @@ const (
 // non-empty (falls back to DefaultJudgePrompt).
 type JudgeConfig struct {
 	Enabled           bool   `json:"enabled"`
+	Mode              string `json:"mode"`       // closed|freeform
 	ProfileID         int64  `json:"profile_id"` // 0 = follow active/default
 	Prompt            string `json:"prompt"`
 	TimeoutSeconds    int    `json:"timeout_seconds"`
@@ -411,6 +505,7 @@ type JudgeConfig struct {
 func (i *Interceptor) judgeConfig() JudgeConfig {
 	c := JudgeConfig{
 		Enabled:           i.db.GetBool(settingJudgeEnabled, false),
+		Mode:              i.getSettingChoice(settingJudgeMode, JudgeModeClosed, JudgeModeClosed, JudgeModeFreeform),
 		ProfileID:         int64(i.getSettingInt(settingJudgeProfileID, 0)),
 		TimeoutSeconds:    i.getSettingInt(settingJudgeTimeoutSecs, defaultJudgeTimeoutSecs),
 		FailAction:        i.getSettingChoice(settingJudgeFailAction, defaultJudgeFailAction, "allow", "ask", "deny"),
@@ -468,6 +563,10 @@ func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
 	if err := i.db.SetBool(settingJudgeEnabled, c.Enabled); err != nil {
 		return err
 	}
+	// An empty or unknown mode reads back as the default, closed.
+	if err := i.db.SetSetting(settingJudgeMode, c.Mode); err != nil {
+		return err
+	}
 	if err := i.db.SetSetting(settingJudgeProfileID, strconv.FormatInt(c.ProfileID, 10)); err != nil {
 		return err
 	}
@@ -498,15 +597,24 @@ func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
 // Judge runs the LLM fallback judge for a tool call that matched no rule. It
 // returns (Decision, true) when the judge produced a terminal verdict, or
 // (Decision{}, false) when the fallback is disabled or not wired (caller then
-// keeps the current behavior: allow). On model error or an unparseable reply it
-// falls back to the configured FailAction. Ask verdicts carry the human-approval
-// timeout so the existing HandleAsk consumes them unchanged.
+// keeps the current behavior: allow). In closed mode (the default) the decision
+// is code-owned and every failure is ask (see judgeClosed). In freeform mode a
+// model error or an unparseable reply falls back to the configured FailAction.
+// Ask verdicts carry the human-approval timeout so the existing HandleAsk
+// consumes them unchanged.
 func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.RawMessage) (Decision, bool) {
 	cfg := i.judgeConfig()
 	i.mu.RLock()
-	rv := i.reviewer
+	rv, cp := i.reviewer, i.completer
 	i.mu.RUnlock()
-	if !cfg.Enabled || rv == nil {
+	return judgeWith(ctx, cfg, rv, cp, tool, arguments)
+}
+
+// judgeWith is Judge on a resolved configuration, without the database.
+func judgeWith(ctx context.Context, cfg JudgeConfig, rv Reviewer, cp Completer, tool string, arguments json.RawMessage) (Decision, bool) {
+	closed := cfg.Mode != JudgeModeFreeform
+	// Closed mode without a completer is not "off": judgeClosed answers ask.
+	if !cfg.Enabled || (!closed && rv == nil) {
 		return Decision{}, false
 	}
 
@@ -517,16 +625,26 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 		defer cancel()
 	}
 
-	input, contextErr := BuildReviewInput(cctx, tool, arguments)
+	// Closed mode checks the argument cap before building its own input.
+	var input ReviewInput
+	var contextErr error
+	if !closed {
+		input, contextErr = BuildReviewInput(cctx, tool, arguments)
+	}
+	policy := cfg.Prompt // closed mode: the stored prompt is the operator policy (data)
 	cfg.Prompt = EffectiveJudgePrompt(cfg.Prompt)
 	var out Decision
 	var err error
 	var modelInput []byte
-	if contextErr != nil {
+	switch {
+	case closed:
+		// Never sets err and always returns allow, ask or deny: every failure is ask.
+		out, modelInput = judgeClosed(cctx, cp, cfg.ProfileID, policy, tool, arguments)
+	case contextErr != nil:
 		// Invalid current arguments cannot be reviewed faithfully, regardless of
 		// the configured model-failure strategy. A human must resolve the input.
 		out = Decision{Action: "ask", ModelFallback: true, Message: "review context incomplete, manual confirmation required: " + contextErr.Error()}
-	} else {
+	default:
 		modelInput, _ = json.Marshal(input)
 		out, err = rv(cctx, cfg.ProfileID, cfg.Prompt, input)
 	}
@@ -588,11 +706,12 @@ func judgeActionLabel(action string) string {
 
 // Match evaluates the rule list (priority DESC) against a tool call.
 // Returns (Decision, true) for the first matching enabled rule, or
-// (Decision{}, false) if no rule matches.
+// (Decision{}, false) if no rule matches. When the rules cannot be loaded it
+// returns a deny.
 func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 	rules, err := i.rules()
-	if err != nil || len(rules) == 0 {
-		return Decision{}, false
+	if err != nil {
+		return storeUnreadableDecision(), true
 	}
 	for _, r := range rules {
 		if ruleMatches(r, toolName, input) {
@@ -624,7 +743,7 @@ const builtinRulePrefix = "[built-in]"
 // enter the rule system. It returns the first match in priority order. User rules,
 // allow and ask rules, and the judge are not consulted. The planner and the main
 // agent use it (#124, F11). An interceptor without a database and without loaded
-// rules matches nothing.
+// rules matches nothing. When the rules cannot be loaded it returns a deny.
 func (i *Interceptor) MatchBuiltin(toolName string, input []byte) (Decision, bool) {
 	i.mu.RLock()
 	loaded := i.cached != nil
@@ -637,7 +756,7 @@ func (i *Interceptor) MatchBuiltin(toolName string, input []byte) (Decision, boo
 	}
 	rules, err := i.rules()
 	if err != nil {
-		return Decision{}, false
+		return storeUnreadableDecision(), true
 	}
 	for _, r := range rules {
 		if r.Action != "deny" || !strings.HasPrefix(r.Name, builtinRulePrefix) || !ruleMatches(r, toolName, input) {
@@ -668,9 +787,9 @@ func (i *Interceptor) SetRulesForTest(rules []db.InterceptRule) {
 		if !r.Enabled {
 			continue
 		}
-		cr := compiledRule{InterceptRule: r}
-		if r.MatchType == "regex" {
-			cr.re = regexp.MustCompile(r.Pattern)
+		cr, ok := compileRule(r)
+		if !ok {
+			panic("SetRulesForTest: bad pattern " + r.Pattern)
 		}
 		out = append(out, cr)
 	}
@@ -684,6 +803,26 @@ func (i *Interceptor) SetRulesForTest(rules []db.InterceptRule) {
 }
 
 func ruleMatches(r compiledRule, toolName string, input []byte) bool {
+	if r.bad {
+		return true
+	}
+	if r.MatchType == "argv" {
+		// Bash only, on the parsed command; match_target is always tool_input.
+		// Allow rules stay strictly limited to a single simple command with
+		// exact derived prefix and denylist enforcement. Deny and ask rules
+		// walk every call in a compound Bash command, stripping known wrappers
+		// and recursing into eval / shell -c payloads.
+		if r.Action == "allow" {
+			if CheckArgvAllow(r.argv) != nil {
+				return false
+			}
+			return r.MatchTarget == "tool_input" && argvRuleMatches(r.argv, toolName, input)
+		}
+		if r.Action == "deny" || r.Action == "ask" {
+			return r.MatchTarget == "tool_input" && argvCompoundMatches(r.argv, toolName, input)
+		}
+		return false
+	}
 	var subject string
 	switch r.MatchTarget {
 	case "tool_name":

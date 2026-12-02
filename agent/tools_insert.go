@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/url"
 	"strconv"
@@ -121,6 +122,17 @@ type assetInputItem struct {
 	Params []map[string]any `json:"params"`
 }
 
+// insertAssetsRuleLoadFailure refuses the whole insert_assets call when
+// intercept rules cannot be loaded. The underlying error stays in the process
+// log so the model never sees a driver string.
+func insertAssetsRuleLoadFailure(err error) (actool.Result, bool) {
+	if err == nil {
+		return actool.Result{}, false
+	}
+	log.Printf("[insert_assets] intercept rules unavailable: %v", err)
+	return actool.Errorf("asset intercept rules are unavailable; insertion refused"), true
+}
+
 // insertAssets is the unified insert_assets agent tool.
 func (t *ToolSet) insertAssets() actool.CoreTool {
 	return writeTool(
@@ -233,16 +245,20 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 			var results []result
 			var errs []errEntry
 
-			// Asset gate rules are loaded once; on read failure the check is skipped
-			// (insertion not blocked).
 			// Interception rules = global ∪ task-level block; allow rules = task-level allow.
-			blockRules, _ := t.as.ListAssetInterceptRules()
+			// Fail closed: a rule-load error must not evaluate as an empty set (allow all).
+			blockRules, err := t.as.ListAssetInterceptRules()
+			if out, refused := insertAssetsRuleLoadFailure(err); refused {
+				return out, nil
+			}
 			var allowRules []db.AssetInterceptRule
 			if t.taskID > 0 {
-				if tb, ta, err := t.as.TaskInterceptRulesSplit(t.taskID); err == nil {
-					blockRules = append(blockRules, tb...)
-					allowRules = ta
+				tb, ta, err := t.as.TaskInterceptRulesSplit(t.taskID)
+				if out, refused := insertAssetsRuleLoadFailure(err); refused {
+					return out, nil
 				}
+				blockRules = append(blockRules, tb...)
+				allowRules = ta
 			}
 
 			for i, item := range a.Assets {
@@ -364,6 +380,11 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				// inserted by the worker at top level, adding a conservative scope per its
 				// type; side-effect-derived assets don't go through here, so the scope
 				// doesn't widen blindly. No-op when taskID=0.
+				// The item may come from target content, so this auto row counts toward
+				// coverage and list_untested_assets only under a declared domain or IP
+				// root (a non-auto root_domain/subdomain/ip/cidr row: goal target,
+				// add_task_scope or manual scope, see db.declaredScopeFilter). task_scope is
+				// coverage scope, not enforced: nothing blocks a call outside it.
 				// Independent of the coverage switch: task_scope is the task's range
 				// boundary (the filter basis for list/query); the coverage switch only
 				// decides whether to use it as the denominator for metrics, not whether
@@ -436,16 +457,20 @@ func (t *ToolSet) addCompanyScope() actool.CoreTool {
 	)
 }
 
+// taskScopeLabel is the honest description of task_scope while the RoE is not back:
+// it drives coverage and asset filters, and nothing enforces it on tool calls.
+const taskScopeLabel = "coverage scope, not enforced"
+
 // addTaskScope lets the plan agent add test scope to THE CURRENT TASK — the coverage
-// denominator and the task's authorization edge. Worker discoveries are auto-scoped
+// denominator (coverage scope, not enforced). Worker discoveries are auto-scoped
 // (precise host) by insertAssets; this tool is for DELIBERATELY WIDENING: pull a whole
 // root domain or whole company into scope, or add a specific subdomain / ip.
 func (t *ToolSet) addTaskScope() actool.CoreTool {
 	return writeTool(
 		"add_task_scope",
-		"Add test scope to [this task] — this is the task's authorization boundary, and also the denominator of asset test coverage.\n"+
+		"Add test scope to [this task] — "+taskScopeLabel+": it is the denominator of asset test coverage; nothing blocks a tool call outside it.\n"+
 			"Supported kinds: company (all assets under the company) / root_domain (a whole root domain, including all subdomains) / subdomain (a single precise subdomain) / ip / cidr / icp / keyword.\n"+
-			"Note: hosts a worker touches one by one are [automatically] added to the scope by the system (precise subdomains); this tool is for [deliberate widening] — pulling in a whole root domain / whole company, or adding a specific subdomain/IP.\n"+
+			"Note: hosts a worker touches one by one are [automatically] added to the scope by the system (precise subdomains), but they count toward coverage and list_untested_assets only under a declared domain or IP root (a root_domain/subdomain/ip/cidr goal target or scope added here or manually; a company/icp/keyword entry is not such a root); this tool is for [deliberate widening] — pulling in a whole root domain / whole company, or adding a specific subdomain/IP.\n"+
 			"value: for company pass the company name or id (the company must already exist); for root_domain/subdomain pass a domain; for ip/cidr pass an IP or range; for icp/keyword pass an ICP number or company keyword.\n"+
 			"Always give reason explaining the basis (auditable). Use the entries array for multiple entries.",
 		obj(map[string]any{
@@ -483,7 +508,10 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 					errs[strconv.Itoa(i)] = err.Error()
 					continue
 				}
-				added = append(added, map[string]any{"kind": ts.Kind, "domain": ts.Domain, "net": ts.Net, "value": ts.Value, "company_id": ts.CompanyID})
+				added = append(added, map[string]any{
+					"kind": ts.Kind, "domain": ts.Domain, "net": ts.Net, "value": ts.Value,
+					"company_id": ts.CompanyID, "source": ts.Source, "reason": ts.Reason, "expanded": ts.Expanded,
+				})
 			}
 			out := map[string]any{"added": added}
 			if len(errs) > 0 {
@@ -665,6 +693,11 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// add_company_scope is not given to workers: defining a company's asset scope is
 		// the duty of planning/main-control/Auto; a worker only executes exploration.
 		t.insertAssets(), t.listAssets(),
+		// bbot output by path: in-scope assets via insert_assets, the rest as
+		// third_party_intel facts (never auto-scoped).
+		t.ingestBbot(),
+		// scanner output (nmap -oX) by path, without the raw output.
+		t.ingestScanOutput(),
 		// Task credentials (#3): reuse user-declared test accounts, record
 		// self-registered ones so they are not forgotten.
 		t.saveTaskCredential(), t.listTaskCredentials(),

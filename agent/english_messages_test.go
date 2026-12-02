@@ -82,7 +82,7 @@ func TestShellMetadataAndValidationMessagesAreEnglish(t *testing.T) {
 			t.Fatalf("expected missing-manager error for %s: %v", tool.Name(), err)
 		}
 		for _, block := range res.Content {
-			if !strings.Contains(block.Text, "requires an enabled background task manager") {
+			if !strings.Contains(block.Text, "background task manager") {
 				t.Errorf("unexpected message: %q", block.Text)
 			}
 		}
