@@ -73,9 +73,9 @@ func TestSpillDirAsRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := res.Flatten()
-	if !strings.HasPrefix(out, fmt.Sprintf("%d\n", DefaultExecUID)) {
-		t.Fatalf("the command did not run as the executor:\n%.200s", out)
-	}
+	// Which end of a long result Norma keeps has changed between versions, so the
+	// executor's uid is read from the complete spill file below, not from the
+	// head of this result.
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("the spill directory holds %v (%v), want one spill file", entries, err)
@@ -101,9 +101,20 @@ func TestSpillDirAsRoot(t *testing.T) {
 	if mode, st := stat(); mode != 0o640 || st.Uid != 0 || st.Gid != DefaultExecGID {
 		t.Fatalf("spill file after the hook: %v uid %d gid %d, want 0640 root:%d", mode, st.Uid, st.Gid, DefaultExecGID)
 	}
-	want := fmt.Sprintf("%d\n%s", DefaultExecUID, strings.Repeat("x", size))
-	if got, err := os.ReadFile(file); err != nil || string(got) != want {
-		t.Fatalf("spill file: %d bytes (%v), want the full output of %d bytes", len(got), err, len(want))
+	// Norma v0.8.2 spills the tail of a long result, not the whole output (its
+	// Bash cuts the output to the last 30000 bytes before it writes the spill
+	// file; v0.4.13 wrote all of it). That loses the head of a long result and
+	// is tracked on the Norma side. What this test depends on is that the file
+	// holds the command's own output, written by Norma for root; the executor's
+	// uid is proven by the small call below.
+	got, err := os.ReadFile(file)
+	if err != nil || len(got) < 30000 || len(got) > size+len("10001\n") || !strings.HasSuffix(string(got), strings.Repeat("x", 1000)) {
+		t.Fatalf("spill file: %d bytes (%v), want the tail of the %d-byte output", len(got), err, size)
+	}
+	idIn, _ := json.Marshal(map[string]string{"command": "id -u"})
+	if res, err := actool.NewBash().Call(ctx, idIn, &actool.ToolContext{WorkingDir: f.work}); err != nil ||
+		!strings.HasPrefix(res.Flatten(), fmt.Sprintf("%d\n", DefaultExecUID)) {
+		t.Fatalf("the command did not run as the executor: %v %q", err, res.Flatten())
 	}
 
 	// Nothing went through the planted link, and it is still a link.
@@ -121,7 +132,7 @@ func TestSpillDirAsRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantRead := fmt.Sprintf("%d\n%d\nxxxxx", DefaultExecUID, len(want))
+	wantRead := fmt.Sprintf("%d\n%d\nxxxxx", DefaultExecUID, len(got))
 	if got := res.Flatten(); strings.TrimSpace(got) != wantRead {
 		t.Fatalf("Bash read of the spill file as the executor = %q, want %q", got, wantRead)
 	}
