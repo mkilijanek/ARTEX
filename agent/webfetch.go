@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/url"
+	"os"
+	"strings"
 
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/intercept"
@@ -27,7 +29,7 @@ func withWebFetch(ctx context.Context, tools []actool.CoreTool, proxy, caCert st
 	scope, scoped := intercept.TargetScopeFromContext(ctx)
 	gated := scoped && scope.Enabled != nil && scope.Enabled()
 	dialer := intercept.PinnedDialer("WebFetch", scoped)
-	disableDirect := gated
+	disableDirect := gated || directRetryOff()
 	var sbPolicy *sandbox.EgressPolicy
 	if SandboxRequired() {
 		pol := SandboxEgressPolicy(ctx)
@@ -80,4 +82,17 @@ func (f governedFetch) Call(ctx context.Context, input json.RawMessage, tc *acto
 func NewWebFetchTool(ctx context.Context, proxy, caCert string) actool.CoreTool {
 	tools := withWebFetch(ctx, nil, proxy, caCert)
 	return tools[len(tools)-1]
+}
+
+// directRetryOff reports whether ARTEX_WEBFETCH_DIRECT_RETRY turns the direct
+// (no-proxy) retry off for every run, gated or not. The retry leaves without the
+// proxy after a closed tunnel or a TLS mismatch, which a target can also cause,
+// so an operator who needs the egress route to hold sets it to 0, false, off or
+// no. Unset keeps the retry as before.
+func directRetryOff() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_WEBFETCH_DIRECT_RETRY"))) {
+	case "0", "false", "off", "no":
+		return true
+	}
+	return false
 }

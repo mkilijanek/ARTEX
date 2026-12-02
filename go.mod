@@ -3,7 +3,7 @@ module github.com/Autumn-27/artex
 go 1.26.11
 
 require (
-	github.com/Autumn-27/norma v0.4.11
+	github.com/Autumn-27/norma v0.8.2
 	github.com/andybalholm/brotli v1.2.7
 	github.com/aws/aws-sdk-go-v2 v1.47.5
 	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.25
@@ -80,4 +80,4 @@ require (
 	modernc.org/memory v1.11.0 // indirect
 )
 
-replace github.com/Autumn-27/norma => github.com/BaaRai/Norma v0.4.13
+replace github.com/Autumn-27/norma => github.com/mkilijanek/Norma v0.8.2

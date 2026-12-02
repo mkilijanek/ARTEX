@@ -21,6 +21,8 @@ func pinNoiseOff(t *testing.T) {
 // Under a profile, two WebFetch calls on the same URL in one task both run the
 // tool and its redirect gate: WebFetch results are never cached.
 func TestWebFetchProfileDoesNotCache(t *testing.T) {
+	// Norma refuses non-public addresses unless told otherwise; this test serves from loopback.
+	t.Setenv("NORMA_WEBFETCH_ALLOW_PRIVATE", "1")
 	pair := newRedirectPair(t)
 	var checks atomic.Int64
 	inner := actool.NewWebFetch(actool.WebFetchConfig{CheckRedirect: func(*http.Request, []*http.Request) error {
