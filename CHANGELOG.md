@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Security: Monitor and Task tools no longer run on the Core host when the sandbox is required (issue 118, KATA-01)
+
+- With `ARTEX_SANDBOX=required` the SDK tools `Monitor`, `TaskOutput`, `TaskStop` and `TaskList` were registered on
+  worker, planner, main and chat sessions and ran `bash -c` on the Core host, outside the sandbox. `newSession` now sets
+  `DisableBackgroundTasks` for every session kind when the sandbox is required, so those tools are not offered.
+  Behaviour with `ARTEX_SANDBOX=off` is unchanged. Known quirk, left as is: `Bash` with `run_in_background` runs
+  synchronously in required mode. Guard tests cover the tool lists and that no command executes on the Core.
+
 ### Added: MCP 2026-07-28 client profile for Streamable HTTP and a compatibility matrix (issue 154, MCP-007)
 
 - `http` MCP servers are now opened with the side-effect-free `server/discover` probe. A modern (2026-07-28) server is
