@@ -56,6 +56,10 @@ services:
       # degraded mode that keeps the old in-container execution and logs a warning.
       ARTEX_SANDBOX: ${ARTEX_SANDBOX:-required}
       ARTEX_RUNNER_URL: ${ARTEX_RUNNER_URL:-http://artex-runner:8789}
+      ARTEX_DISK_WARN_PCT: ${ARTEX_DISK_WARN_PCT:-}
+      ARTEX_DISK_WARN_FREE_GIB: ${ARTEX_DISK_WARN_FREE_GIB:-}
+      ARTEX_DISK_REFUSE_PCT: ${ARTEX_DISK_REFUSE_PCT:-}
+      ARTEX_DISK_REFUSE_FREE_GIB: ${ARTEX_DISK_REFUSE_FREE_GIB:-}
       ARTEX_RUNNER_TOKEN: ${ARTEX_RUNNER_TOKEN:?Please set ARTEX_RUNNER_TOKEN in .env}
       ARTEX_UNTRUSTED_BOUNDARY: ${ARTEX_UNTRUSTED_BOUNDARY:-1}
       ARTEX_DETECTION: ${ARTEX_DETECTION:-off}

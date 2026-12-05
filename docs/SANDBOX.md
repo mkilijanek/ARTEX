@@ -44,8 +44,28 @@ Large scratch output (bbot scans, downloads) goes to the task workspace on the d
 bbot-recon skill runs with `TMPDIR` and `-o` under `/app/data/tasks/<id>`. A bbot scan in `required` mode needs
 the same, because the worker's `/home/exec` (128m) is too small for it. The tool home in `off`
 mode is still in the overlay layer (it holds the preinstalled bbot tools), so keep Docker's storage on
-its own filesystem, separate from the database volume. Not covered yet: a free-space check
-before heavy tools and a degraded `/api/health` state when the root filesystem is near full.
+its own filesystem, separate from the database volume.
+
+### Disk-pressure guard
+
+A statfs check covers the container root `/` and the data volume (`ARTEX_WORKSPACE_ROOT`, default
+`/app/data`). A path is at a level when its free space is below the percentage **or** below the GiB value:
+
+| Env | Default | Effect |
+|---|---|---|
+| `ARTEX_DISK_WARN_PCT` / `ARTEX_DISK_WARN_FREE_GIB` | `10` / `5` | warn: logged before a heavy tool, `/api/health` degraded |
+| `ARTEX_DISK_REFUSE_PCT` / `ARTEX_DISK_REFUSE_FREE_GIB` | `5` / `2` | refuse: heavy tools return a tool error, `/api/health` degraded |
+
+`0` disables a criterion; an unparsable value keeps the default.
+
+- `/api/health` keeps `ok: true` and HTTP 200 (liveness never fails on disk space). Under a warn or
+  refuse level it adds `"status": "degraded"` and a `disk` object with `state` (`ok`/`warn`/`critical`) and, per
+  path, `total_bytes`, `free_bytes` and `free_pct`.
+- With `ARTEX_SANDBOX=off`, a Bash call that starts a heavy tool (`bbot`, `playwright`, chromium/chrome/firefox,
+  `wget`, `aria2c`, `yt-dlp`, `git clone`, `docker pull`, `curl -O/-o`) is refused under the refuse level and
+  logged under the warn level. The match is by command text, so it is a guard against accidents, not a security boundary.
+  `required` mode is already bounded by the worker tmpfs and is not gated.
+- The check fails open: if statfs errors (or the path does not exist), that path is skipped and nothing is blocked.
 
 ## Running with the sandbox
 

@@ -1436,6 +1436,11 @@ export interface Stats {
   active_task?: Partial<Task>;
   // Absent on servers that predate the tool isolation status.
   tool_isolation?: ToolIsolation;
+  // Disk-pressure probe (issue 175); absent when no path could be measured.
+  disk?: {
+    state: "ok" | "warn" | "critical";
+    paths: { path: string; total_bytes: number; free_bytes: number; free_pct: number; state: string }[];
+  };
 }
 
 // GET /api/stats tool_isolation. "inactive" only occurs in server tests; "unknown" is set by the page
