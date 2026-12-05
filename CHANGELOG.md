@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: ADR 0016, threat model and trust boundaries for isolated execution (issue 118, KATA-01)
+
+- New `docs/adr/0016-isolated-execution-threat-model.md` (Status: Proposed, docs only, no behavior change): trust
+  boundaries for Core, broker, guest, storage, network and model-derived data; an inventory of every local execution
+  path with file and line and the effect of `ARTEX_SANDBOX=required` and `off`; role profiles; data flows; abuse cases;
+  fail-closed requirements; non-goals; residual risks; and a requirement-to-test mapping. The inventory records, from
+  reading the code and the pinned SDK, that the SDK's `Monitor` and background-task tools are not routed through the
+  runner in `required` mode; this was not run and is listed as an open question for the owner. No tests were run.
+
 ### Added: MCP 2026-07-28 client profile for Streamable HTTP and a compatibility matrix (issue 154, MCP-007)
 
 - `http` MCP servers are now opened with the side-effect-free `server/discover` probe. A modern (2026-07-28) server is
