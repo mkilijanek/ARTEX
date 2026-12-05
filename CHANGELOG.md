@@ -4,6 +4,32 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: remote MCP tools/list discovers every page and publishes a complete catalog (issue 152, MCP-005)
+
+- The Streamable HTTP and legacy SSE clients follow the opaque `nextCursor` until the last page instead of reading
+  only the first. Discovery is bounded (100 pages, 5000 tools, 4096-byte cursors, and the server's `timeout_seconds`
+  for the whole walk), and a repeated cursor, a non-string cursor, an unnamed tool or a tool name repeated across
+  pages is an error.
+- The catalog is all-or-nothing: `Tools` returns it only after every page validated, so the cached tool list (replaced
+  transactionally by discovery) is never overwritten by a partial one. A failed refresh keeps the previous complete
+  snapshot and the error is shown as the server's last connect error.
+- stdio servers use the Norma SDK client (v0.22.0), which already pages tools/list with bounds and repeated-cursor detection; on a later-page failure it returns the tools read so far with an error, and ARTEX ignores the tools whenever there is an error, so the cached catalog is still never replaced by a partial one. No SDK change is needed for paging.
+
+### Security: validated JSON-RPC envelopes and honoured negotiated protocol versions (issue 151, MCP-004)
+
+- The initialize result is no longer discarded. The server-selected protocol version must be one ARTEX implements
+  (2025-06-18, 2025-03-26, 2024-11-05) and the server must advertise the `tools` capability; otherwise the connect
+  fails with a diagnostic naming the selected and the supported versions, before `notifications/initialized` is sent.
+  A session assigned by a rejected initialize is released with a DELETE.
+- The negotiated version is sent as `MCP-Protocol-Version` on every later Streamable HTTP request, including the
+  session-cleanup DELETE (now bounded to 5s).
+- Every response path (Streamable JSON, Streamable SSE, legacy SSE) validates `jsonrpc: "2.0"`, a numeric id equal to
+  the request id, and exactly one of `result` / `error`. A malformed or mismatched reply is an error instead of being
+  accepted; server-to-client requests and notifications inside a response stream are still skipped.
+- `Content-Type`, `Accept`, `MCP-Protocol-Version` and `Mcp-Session-Id` are protocol-owned: a configured header of
+  the same name (any case) can no longer replace them.
+- Test fixtures that answered initialize with an empty result now return a version and the tools capability.
+
 ### Security: bounded MCP transport reads, handshake time and stream shutdown (issue 150, MCP-003)
 
 - Every read from a remote MCP server is bounded: a decoded JSON-RPC body and the data of one whole SSE event are at
