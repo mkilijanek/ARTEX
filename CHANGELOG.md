@@ -4,6 +4,69 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: MCP 2026-07-28 client profile for Streamable HTTP and a compatibility matrix (issue 154, MCP-007)
+
+- `http` MCP servers are now opened with the side-effect-free `server/discover` probe. A modern (2026-07-28) server is
+  served statelessly: per-request `_meta` version and (empty) capabilities, mirrored `MCP-Protocol-Version`,
+  `Mcp-Method`, `Mcp-Name` and `Mcp-Param-*` headers, no initialize, no session and no session DELETE. A server that
+  does not answer like a modern one (HTTP 400/404/405 without a modern error body, or a non-modern JSON-RPC error)
+  gets the unchanged legacy handshake. A recognised modern error (-32020/-32021/-32022) is reported with the supported
+  versions and never falls back; auth, network and 5xx failures of the probe are returned, not retried.
+- Unsupported interactions are explicit: `resultType: input_required`, other result types and server-to-client requests
+  are errors. `tools/call` is never replayed after an ambiguous failure. A positive `ttlMs` of tools/list is honoured
+  (0 or none is "immediately stale", which only allows a re-fetch; ARTEX does not re-list before every call). In this
+  era an empty-string `nextCursor` is a valid cursor.
+- `x-mcp-header` annotations are mirrored; tools whose annotations are invalid are excluded from the list.
+- `mcphttp.NewWithProfile` forces `legacy` or `modern`. Behaviour matrix and transport coverage:
+  `docs/mcp-remote-clients.md` (executable as `TestCompatibilityMatrix`).
+- Legacy SSE and stdio are unchanged (legacy era only). The SDK's stdio client already supports the modern profile
+  (`mcp.StdioOptions.Era`); ARTEX does not enable it (open decision, see the pull request).
+- The probe is an extra first request to every `http` server; a legacy server that answers it with something other than
+  the cases above must be fixed or reached over `sse`.
+
+### Fixed: remote MCP tool results keep structured content and explicit unsupported content (issue 153, MCP-006)
+
+- One shared decoder now serves the agent tool wrapper and the backend `Call` helper. The agent receives the content
+  blocks joined one per line (block boundaries survive; they were concatenated without a separator), plus
+  `structuredContent: <json>` unless a text block already carries that JSON. A structured-only result is no longer an
+  empty success. `isError` is preserved.
+- Image, audio, resource links, embedded resources and unknown block types become an explicit marker naming the type
+  (and the uri for links); nothing is ever fetched from a uri.
+- `structuredContent` is validated against the tool's advertised `outputSchema` (bounded subset, 1 MiB, no external
+  `$ref`); a mismatch is an error result.
+- `Call` (used by the ScopeSentry sync) still returns the concatenated text blocks unchanged; with no text it returns
+  the compact structuredContent, and a result with only unsupported content is an error. New `CallResult` returns the
+  whole decoded result.
+- Tool arguments must be a JSON object: invalid JSON, a non-object or more than 4 MiB is refused before the remote tool
+  is called, and integers are forwarded exactly. `Call` sends `{}` instead of `null` when there are no arguments.
+- The representation is a port of the Norma v0.22.0 stdio client's, so both transports present results alike.
+
+### Fixed: remote MCP tools/list discovers every page and publishes a complete catalog (issue 152, MCP-005)
+
+- The Streamable HTTP and legacy SSE clients follow the opaque `nextCursor` until the last page instead of reading
+  only the first. Discovery is bounded (100 pages, 5000 tools, 4096-byte cursors, and the server's `timeout_seconds`
+  for the whole walk), and a repeated cursor, a non-string cursor, an unnamed tool or a tool name repeated across
+  pages is an error.
+- The catalog is all-or-nothing: `Tools` returns it only after every page validated, so the cached tool list (replaced
+  transactionally by discovery) is never overwritten by a partial one. A failed refresh keeps the previous complete
+  snapshot and the error is shown as the server's last connect error.
+- stdio servers use the Norma SDK client (v0.22.0), which already pages tools/list with bounds and repeated-cursor detection; on a later-page failure it returns the tools read so far with an error, and ARTEX ignores the tools whenever there is an error, so the cached catalog is still never replaced by a partial one. No SDK change is needed for paging.
+
+### Security: validated JSON-RPC envelopes and honoured negotiated protocol versions (issue 151, MCP-004)
+
+- The initialize result is no longer discarded. The server-selected protocol version must be one ARTEX implements
+  (2025-06-18, 2025-03-26, 2024-11-05) and the server must advertise the `tools` capability; otherwise the connect
+  fails with a diagnostic naming the selected and the supported versions, before `notifications/initialized` is sent.
+  A session assigned by a rejected initialize is released with a DELETE.
+- The negotiated version is sent as `MCP-Protocol-Version` on every later Streamable HTTP request, including the
+  session-cleanup DELETE (now bounded to 5s).
+- Every response path (Streamable JSON, Streamable SSE, legacy SSE) validates `jsonrpc: "2.0"`, a numeric id equal to
+  the request id, and exactly one of `result` / `error`. A malformed or mismatched reply is an error instead of being
+  accepted; server-to-client requests and notifications inside a response stream are still skipped.
+- `Content-Type`, `Accept`, `MCP-Protocol-Version` and `Mcp-Session-Id` are protocol-owned: a configured header of
+  the same name (any case) can no longer replace them.
+- Test fixtures that answered initialize with an empty result now return a version and the tools capability.
+
 ### Security: bounded MCP transport reads, handshake time and stream shutdown (issue 150, MCP-003)
 
 - Every read from a remote MCP server is bounded: a decoded JSON-RPC body and the data of one whole SSE event are at
