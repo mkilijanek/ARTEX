@@ -37,7 +37,8 @@ effective environment of the deployment. The shipped `docker-compose.yml` forwar
 | `ARTEX_BOUNDED_CONTEXT` | `0` | Planner snapshot and deltas, request-local references, trace byte caps and paging | `1` | `0` or unset | `planner_context_checkpoints` rows stay and are read and resynchronized when the flag is enabled again | Opt-in; comparison NOT RUN |
 | `ARTEX_CACHE_PREFIX` | `0` | Code-owned rules move into a stable cached prefix; planner goal placed after the static rules | `1` | `0` or unset | None | Opt-in; comparison NOT RUN |
 | `ARTEX_COMPACTION_MEMO` | `0` | In-memory memo (64 entries) for source-identical cold-graph summaries | `1` | `0` or unset; restart clears the memo | None | Opt-in; comparison NOT RUN |
-| `ARTEX_WORKER_CONTEXT` | `0` | Compact worker launch data and projected target assets | `1`, `true`, `on` or `yes` | `0` or unset | None | Opt-in; comparison NOT RUN (#1, #2) |
+| `ARTEX_WORKER_CONTEXT` | `0` | Compact worker launch data and projected target assets (the asset projection also applies here) | `1`, `true`, `on` or `yes` | `0` or unset | None | Opt-in; comparison NOT RUN (#1, #2) |
+| `ARTEX_WORKER_ASSETS` | `0` | Bounded projection of the target assets appended to the worker system prompt (#2) only; independent of #1 | `1`, `true`, `on` or `yes` | `0` or unset | None | Opt-in; live token effect pending live measurement |
 | `ARTEX_DATA_ENVELOPE` | `1` | Data envelope around derived text and the planner goal anchor; adds bytes per planner round and worker launch | on by default | `0`, `false`, `off` or `no` | None; the code-owned prompt rules stay | Default on; token effect NOT RUN |
 | `ARTEX_UNTRUSTED_BOUNDARY` | `1` | SDK tool-output framing; adds bytes per tool result | on by default | `0`, `false`, `off` or `no`; summary trust rules still apply | None | Default on; token effect NOT RUN |
 | `ARTEX_TOOL_RAG` | observe | Writes one observation row per planner round and worker run; requests are unchanged | on by default | `off` | `tool_rag_observations` rows stay until their task is deleted | Measurement only; see [tool-rag-observation.md](tool-rag-observation.md) |
@@ -51,14 +52,18 @@ security decision, not a token rollback.
 Enable one opt-in flag at a time on an isolated replay deployment, restart, and record source SHA, inputs,
 outcome and provider usage; compare with the same run with the flag off. Order: `ARTEX_BOUNDED_CONTEXT=1`, then
 independently `ARTEX_CACHE_PREFIX=1`, then independently `ARTEX_COMPACTION_MEMO=1`, then independently
-`ARTEX_WORKER_CONTEXT=1`. Keep the other flags at their defaults for each comparison; validate the intended
+`ARTEX_WORKER_CONTEXT=1`. `ARTEX_WORKER_ASSETS=1` may be rolled out on its own (it gates only the asset projection,
+so #2 does not wait on #1). Precedence: the asset projection applies when ANY of `ARTEX_WORKER_ASSETS`,
+`ARTEX_WORKER_CONTEXT` or `ARTEX_BOUNDED_CONTEXT` is on; with `ARTEX_WORKER_ASSETS` off, behaviour is exactly the
+previous one, and the new switch never makes anything less bounded. To measure its effect alone, compare it against
+all three off. Keep the other flags at their defaults for each comparison; validate the intended
 combination separately before a rollout. Never infer benefits from synthetic reuse. The measurement protocol
 (cohorts, usage buckets, pricing) is in [token-benchmark.md](token-benchmark.md); the Phase E benchmark harness
 (#27-#29) is the intended way to produce comparable runs.
 
 ## Rollback checklist
 
-- [ ] Set `ARTEX_BOUNDED_CONTEXT`, `ARTEX_CACHE_PREFIX`, `ARTEX_COMPACTION_MEMO` and `ARTEX_WORKER_CONTEXT` to `0`
+- [ ] Set `ARTEX_BOUNDED_CONTEXT`, `ARTEX_CACHE_PREFIX`, `ARTEX_COMPACTION_MEMO`, `ARTEX_WORKER_CONTEXT` and `ARTEX_WORKER_ASSETS` to `0`
       (or unset), restart all ARTEX processes, and verify the effective deployment environment. Restart clears
       in-memory memo and cache state. Durable `planner_context_checkpoints` rows remain in PostgreSQL and are read
       and resynchronized when bounded context is enabled again.
