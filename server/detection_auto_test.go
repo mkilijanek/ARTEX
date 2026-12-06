@@ -112,17 +112,43 @@ func TestAutoDetectionStartsExactlyOneRunPerNewFindingAlsoAcrossRestarts(t *test
 		t.Fatalf("after a restart: f=%d f2=%d runs", len(h.autoRuns(f)), len(h.autoRuns(f2)))
 	}
 	// A crash after the run was made and before the watermark was saved: the replay finds the run it made.
+	//
+	// The replay starts from zero, so it sees every finding of a live task in the shared database, not only this
+	// test's: a finding another test left behind (here: one made on purpose) legitimately gets its own run too.
+	// The assertions are therefore per finding of this test, never a total over the table.
+	task, err := h.a.s.m.CreateTask("auto detection replay: a finding of another test", "x", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherTask, _ := strconv.ParseInt(task.ID, 10, 64)
+	t.Cleanup(func() {
+		h.a.s.m.pg.Exec(`DELETE FROM task_archives WHERE task_id=$1`, otherTask) //nolint:errcheck
+		h.a.s.m.pg.DeleteTask(otherTask)                                         //nolint:errcheck
+	})
+	other, err := h.a.s.evidenceStore().Record(context.Background(), db.RecordFindingInput{TaskID: otherTask, ExplorationID: task.ExpID,
+		Worker: "test", VulnClass: "TEST", Summary: "left behind", Name: "other test", Severity: "low"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mine := []int64{h.a.finding, f, f2} // the fixture finding is replayed too, once
+	replayed := func(when string) {
+		t.Helper()
+		for _, id := range mine {
+			if n := len(h.autoRuns(id)); n != 1 {
+				t.Fatalf("%s: finding %d has %d automatic runs, want exactly 1", when, id, n)
+			}
+		}
+		if n := len(h.autoRuns(other.FindingID)); n != 1 {
+			t.Fatalf("%s: the finding of the other task has %d automatic runs, want exactly 1", when, n)
+		}
+	}
 	if err := h.a.s.m.pg.SetSchedState(schedKeyLastFinding, "0"); err != nil {
 		t.Fatal(err)
 	}
 	restarted.step()
-	if got := h.autoCount(); got != 3 { // the fixture finding is replayed too, once
-		t.Fatalf("automatic runs after a replay of the whole watermark = %d, want 3 (one per finding)", got)
-	}
+	replayed("after a replay of the whole watermark")
 	restarted.step()
-	if got := h.autoCount(); got != 3 {
-		t.Fatalf("a second replay added runs: %d", got)
-	}
+	replayed("after a second replay")
 }
 
 func TestAutoDetectionIsOffByDefaultAndInertWithTheEngineOff(t *testing.T) {
