@@ -74,6 +74,7 @@ services:
       ARTEX_LLM_PROXY: ${ARTEX_LLM_PROXY:-}
       ARTEX_BOUNDED_CONTEXT: ${ARTEX_BOUNDED_CONTEXT:-0}
       ARTEX_WORKER_CONTEXT: ${ARTEX_WORKER_CONTEXT:-0}
+      ARTEX_WORKER_ASSETS: ${ARTEX_WORKER_ASSETS:-0}
       ARTEX_CACHE_PREFIX: ${ARTEX_CACHE_PREFIX:-0}
       ARTEX_COMPACTION_MEMO: ${ARTEX_COMPACTION_MEMO:-0}
       # Data envelope and planner goal anchor: on by default; 0, false, off or no disables both.
