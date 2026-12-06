@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: flaky `TestForwarderErrorsHideTheUpstream` (test only)
+
+- The test freed a port to act as a refusing upstream before the forwarder bound its own ephemeral listener. If the
+  kernel handed the same port to the forwarder, it became its own upstream and the request hung until the 10 s client
+  timeout (one CI failure). The forwarder now starts first and the closed port is chosen afterwards. No production change;
+  the `MITM ... received DATA on a HEAD request` line in that log came from another test's passthrough case.
+
 ### Added: disk-pressure guard for heavy tools and `/api/health` (issue 175)
 
 - New statfs probe of `/` and the data volume (`ARTEX_WORKSPACE_ROOT`), thresholds `ARTEX_DISK_WARN_PCT` (10),
