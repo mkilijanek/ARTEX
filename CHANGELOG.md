@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: flaky `TestAutoDetectionStartsExactlyOneRunPerNewFindingAlsoAcrossRestarts` (issue 92)
+
+- Test only, no production change. The replay step reset the finding watermark to 0 and asserted a total of 3
+  automatic runs, which counted every finding of a live task in the shared test database; a finding left behind by
+  another test made it "4 runs, want 3". It now asserts exactly one run per finding (this test's three and a
+  deliberately left-behind one), so the result no longer depends on what else is in the database.
+
 ### Added: disk-pressure guard for heavy tools and `/api/health` (issue 175)
 
 - New statfs probe of `/` and the data volume (`ARTEX_WORKSPACE_ROOT`), thresholds `ARTEX_DISK_WARN_PCT` (10),
