@@ -18,8 +18,15 @@ func TestMgmtAPI(t *testing.T) {
 	if m.pg == nil {
 		t.Skip("postgres unavailable — skipping management API test")
 	}
+	// New starts background loops (notification delivery among them) on this context.
+	// Left running with an open database they keep fanning out and delivering other
+	// tests' notification events for the rest of the package run, which made the
+	// TestNotify* cases flaky. Stop them and close the manager when the test ends.
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() { m.Close() })
+	t.Cleanup(cancel)
 	td := t.TempDir()
-	s := New(context.Background(), m, td, td, td)
+	s := New(ctx, m, td, td, td)
 	h := s.Handler()
 	tok, err := signJWT(s.jwtKey)
 	if err != nil {
