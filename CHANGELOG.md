@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Docs: ADR 0017, Signal as an inbound chat bridge (proposed, issue 9)
+
+- Documentation only, no code. `docs/adr/0017-signal-inbound-chat-bridge.md` records what `artex-signal` does with
+  incoming messages today (it receives and drops them), and proposes a `chatbridge.Transport` for Signal: a bounded
+  in-memory long-poll on the private socket, UUID allow-list, 1:1 first, and remote approvals through a one-time code
+  instead of buttons. It also compares the design with Signal as an MCP server in its own container. Status Proposed;
+  open questions for the owner and a list of unverified points are in the ADR.
+
 ### Fixed: flaky `TestAutoDetectionStartsExactlyOneRunPerNewFindingAlsoAcrossRestarts` (issue 92)
 
 - Test only, no production change. The replay step reset the finding watermark to 0 and asserted a total of 3
