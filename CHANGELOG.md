@@ -11,6 +11,14 @@ All notable changes to this project are documented in this file. The format is b
   in-memory long-poll on the private socket, UUID allow-list, 1:1 first, and remote approvals through a one-time code
   instead of buttons. It also compares the design with Signal as an MCP server in its own container. Status Proposed;
   open questions for the owner and a list of unverified points are in the ADR.
+### Fixed: flaky `TestNotifyStatusChangeDelivery` (leaked notifier loop from `TestMgmtAPI`)
+
+- Test only, no production change. `TestMgmtAPI` built a `Server` on `context.Background()` and never closed its
+  `Manager`, so that server's notification delivery loop stayed alive on the shared database for the rest of the
+  package run. Its 3 second tick fans out and claims the same events as the `TestNotify*` cases, so once in a while
+  it held the event rows or claimed the delivery and was still sending when the assertion ran (`0 messages total`).
+  `TestMgmtAPI` now cancels its context and closes the manager, and `TestNotifyStatusChangeDelivery` waits up to 10
+  seconds for the message instead of asserting once.
 
 ### Fixed: flaky `TestAutoDetectionStartsExactlyOneRunPerNewFindingAlsoAcrossRestarts` (issue 92)
 

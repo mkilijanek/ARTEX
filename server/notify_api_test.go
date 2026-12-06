@@ -510,12 +510,21 @@ func TestNotifyStatusChangeDelivery(t *testing.T) {
 	// There should be two messages: the "fixed" one is the status change; the
 	// finding_created one may also go out in the same round. The status-change one
 	// is actually created later, but do not rely on ordering — search them all.
+	// Poll rather than assert once: should another Notifier loop on this database
+	// claim the delivery first (see TestMgmtAPI, which used to leak one), its send is
+	// still in flight when deliver returns and the message lands moments later.
 	found := false
-	for i := 0; i < hook.count(); i++ {
-		text := markdownText(t, hook.body(t, i))
-		if strings.Contains(text, "Status change") && strings.Contains(text, "Fixed") {
-			found = true
+	for deadline := time.Now().Add(10 * time.Second); !found; {
+		for i := 0; i < hook.count(); i++ {
+			text := markdownText(t, hook.body(t, i))
+			if strings.Contains(text, "Status change") && strings.Contains(text, "Fixed") {
+				found = true
+			}
 		}
+		if found || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	if !found {
 		t.Fatalf("no message containing \"Status change → Fixed\" received (%d messages total)", hook.count())
