@@ -1,6 +1,7 @@
 # ADR 0017: Signal as an inbound chat bridge (commands and remote approvals)
 
-- **Status:** Proposed. Design only; nothing is built. Not approved by the owner.
+- **Status:** Proposed. Design only; nothing is built. The owner has answered the open questions of the first draft
+  (section 0, 2026-12-06); that records decisions on direction, not approval of this text or of any implementation.
 - **Date:** 2026-12-06
 - **Issue:** #9 (mirrored upstream issue 5: drive ARTEX from a chat app). The owner uses Signal, not Telegram.
 - **Related:** [ADR 0007](0007-signal-bridge-over-private-socket.md) (private socket), [ADR 0011](0011-signal-sidecar-with-database-config.md)
@@ -13,6 +14,27 @@
   fetched on 2026-12-06 and summarized by a fetch tool, not from running signal-cli. Anything else is marked
   **(assumption)** or listed under "Not verified". No figure here is measured. Numbers marked "proposed" are starting
   values chosen by the author, not measurements.
+
+## 0. Decisions (owner's answers, 2026-12-06)
+
+The owner answered the nine open questions of the first draft of this ADR on 2026-12-06. The answers are recorded here as
+given; the sections below were changed to match. Where an answer departs from the draft's recommendation, the draft's
+analysis is kept (sections 3 and 4) as the recorded risk assessment.
+
+| # | Question | Owner's answer | Where it lands |
+|---|---|---|---|
+| 1 | MCP or sidecar | MCP "as more universal", to be used **also for inbound**, "with restrictions". **Departs from the draft, which recommended against MCP for inbound and approvals.** | 3.1 to 3.3 (design, hard requirements, residual risk) |
+| 2 | Dedicated bot account | A second Signal number is available (the owner has two extra numbers). | 2.3 |
+| 3 | Strangers | Silent, listed in the UI (as recommended). | 2.3 |
+| 4 | UUID-only allow-list | Accepted. | 2.3 |
+| 5 | Audit and approvals | Approvals **are wanted in groups** (the draft said never), so that on theft of an account or phone the number can be removed from the group. The approver audit change is a prerequisite phase. | 2.4, 2.12, 6 |
+| 6 | Approval content | Both: fixed wording and a filtered tool-input excerpt, as a per-bridge setting. Default fixed wording; the excerpt is opt-in because every group member sees it. | 2.7 |
+| 7 | Groups | Yes. The group phase is moved forward. | 2.4, 6 |
+| 8 | Limits | The proposed values are accepted as starting values (10 minute code, 3 attempts, 20 messages a minute, 4096 bytes in, 2000 bytes out). They remain unmeasured. | 2.5, 2.6, 2.7 |
+| 9 | Own account as the bot | Not asked again: the owner has a dedicated number (answer 2). | 2.3 |
+
+Not decided by these answers: where the Signal keys live (3.2 proposes), the MCP inbound mechanism (3.1 and 3.2
+propose), and everything in section 8.
 
 ## 1. Recon: what exists today
 
@@ -151,11 +173,12 @@ request pending until its own timeout.
   costs outbound traffic that Signal may rate limit. So the Signal transport gets `refuse_reply` (default **off**).
   Instead the status card lists the last few unknown senders as masked UUID, count and last-seen time (bounded to 20,
   kept in memory), and an "add" button copies the UUID into the allow-list. The bridge can still be switched to answering
-  with the ID (`refuse_reply` on). **(Open question 3.)**
+  with the ID (`refuse_reply` on). **Decided (section 0, answer 3): silent, listed in the UI; `refuse_reply` stays off by default.**
 - **Account model.** `ADR 0011` recommends a dedicated account, because a linked device reads every message of the
   account. For inbound the dedicated account is required, not recommended: with the operator's own account the operator's
   messages from their other devices would probably arrive as sync messages **(assumption)** and would be ignored by the v1 filter, and the "bot" would be the
-  operator's personal account. The operator messages the bot's number from their own phone.
+  operator's personal account. The operator messages the bot's number from their own phone. **Decided (answer 2): a second
+  number is available for a dedicated bot account.** UUID-only allow-lists are accepted (answer 4).
 - **Safety number change.** signal-cli's default is `--trust-new-identities on-first-use`: "changed keys must be verified
   manually" (man page). The sidecar does not change that default and never runs `always`. **(Assumption: a sender whose
   key changed is still received but the next send to them fails or is blocked; not verified.)** Design: v1 does not read
@@ -167,11 +190,15 @@ request pending until its own timeout.
 
 ### 2.4 1:1 versus groups
 
-v1 serves **1:1 chats only**. The router already supports groups (chat allowlist plus user allowlist), and the sidecar can
-already send to `group.<id>`, so groups are a later phase. Two reasons to wait: every group member sees every reply
-(`docs/chat-bridge.md`, "An allowed group is a shared audience"), and the group id in the `receive` envelope is a
-field this ADR has not seen **(not verified)**. **Approvals are never offered in a group**, in any phase, unless the owner
-decides otherwise (open question 7).
+v1 serves 1:1 chats. **Decided (answer 7): groups are wanted**, so group support moves forward in the phases (section 6,
+G1 and G2). The router already supports groups (chat allowlist plus user allowlist), and the sidecar can already send to
+`group.<id>`. Two cautions remain: every group member sees every reply (`docs/chat-bridge.md`, "An allowed group is a
+shared audience"), and the group id in the `receive` envelope is a field this ADR has not seen **(not verified; S1
+captures it)**.
+
+**Decided (answer 5): approvals are wanted in groups**, replacing the draft's "never in a group". The reason given is that
+if an account or phone is stolen, the number can be removed from the group and loses the ability to approve. The controls
+that make this acceptable are hard requirements in section 2.12; without them approvals stay 1:1 only.
 
 ### 2.5 Message size
 
@@ -196,7 +223,7 @@ All values are proposed, none measured.
 Signal has no inline buttons usable from signal-cli. **(Assumption: signal-cli 0.14.10 has no interactive button message;
 not verified.)** The replacement is a one-time code in the pushed message and a typed reply.
 
-**Push (Core to chat).** When an `intercept_pending` row is created for a task, Core pushes one message to each 1:1 chat on
+**Push (Core to chat).** When an `intercept_pending` row is created for a task, Core pushes one message to each 1:1 chat, and (section 2.12) to each group, on
 the approval list (a per-chat flag, off by default):
 
 ```
@@ -212,8 +239,10 @@ Expires in <m> min. Details: <link-back URL>
 - Expiry: the code expires at the earlier of 10 minutes (proposed) and the pending request's own timeout. It never extends
   a request. The pending request's `TimeoutAction` stays the authority; if it is `allow`, a chat code is irrelevant to that
   outcome and this ADR does not change it.
-- **What the message may disclose.** Default: pending id, task id and title, rule name, tool name, and a link. No tool
-  input, no target, no evidence. With `share_text` on, a filtered excerpt of the tool input (`SafeText`: code dropped,
+- **What the message may disclose.** **Decided (answer 6): both variants exist, chosen by a per-bridge setting
+  `approval_excerpt` (default off = fixed wording).** Fixed wording: pending id, task id and title, rule name, tool name,
+  and a link. No tool input, no target, no evidence. In a group the excerpt is visible to every member, which is why it is
+  opt-in per bridge. With `approval_excerpt` on, a filtered excerpt of the tool input (`SafeText`: code dropped,
   secrets masked) of at most 200 runes (proposed) may be added, in a clearly delimited line. The excerpt is model-influenced
   text addressed to a human who is about to approve something; it can be written to persuade. That is why the default is
   off and why the approve command never takes its parameters from the excerpt.
@@ -234,13 +263,14 @@ Expires in <m> min. Details: <link-back URL>
   token is the command is parsed as one. The model cannot call `Decide`: it is not a tool.
 
 **Mapping to the existing decision API.** `Interceptor.Decide(pendingID, allowed)`, the same call the HTTP decide endpoint
-uses. **Prerequisite (owner decision, open question 5):** `Decide` records no approver. Before this ships, the audit row
-must carry who decided: `decision_source = "chat:signal"` and an approver reference (the UUID hash, never the number)
+uses. **Prerequisite (phase A0, section 6; the owner wants the approver recorded, answer 5):** `Decide` records no approver.
+Before this ships, the audit row must carry who decided: `decision_source = "chat:signal"` and an approver reference (the UUID hash, never the number)
 in the `audit` JSON. `docs/chat-bridge.md` already names that as the blocker.
 
 **What the code does not protect against:** theft of the allowed Signal account or an unlocked phone. Anyone who can read
 the chat can use the code. It protects against a blind or replayed approval, a wrong chat, a stale request and a
-forwarded message. The operator should keep approvals off if the phone is not trusted to that degree.
+forwarded message. The operator should keep approvals off if the phone is not trusted to that degree. In a group the owner's mitigation is
+removal of the member (section 2.12), which limits the window but does not undo anything already approved.
 
 ### 2.8 What outbound text may contain
 
@@ -300,6 +330,53 @@ DB-backed, like ADR 0011, with no new third-party credential (the approval HMAC 
 - Outbound channel: the bridge sends only to allow-listed UUIDs. A model cannot choose a recipient or trigger a send of
   arbitrary text; excerpts go through `SafeText` and are opt-in.
 
+### 2.12 Approvals in groups (owner decision, answer 5)
+
+Requirements, all of which must hold before group approvals are enabled for a chat. Numbers are proposed starting values.
+
+1. **Who may approve.** Only members whose `sourceUuid` is in the bridge's approver list, which is a subset of the
+   allow-listed UUIDs and is set by an administrator in the UI. Being in the group is necessary but not sufficient. A
+   message from a UUID that is a group member but not an approver is ignored silently. The check uses the UUID from the
+   envelope, never `sourceName`.
+2. **Code binding.** One-time code per (pending request, group, approver UUID): each approver gets their own code, so one
+   member's code is useless to another. The HMAC covers `id || chat || sender || code`. Verification requires sender UUID
+   equal to the code row's approver, chat equal to the group the push went to, request still pending, code unused and
+   unexpired, and fewer than 3 attempts per code row (plus, proposed, 6 wrong codes per sender per chat per hour). In a
+   group the code must not appear in the group message: the group message carries only the request and `/allow <id>`, and
+   Core delivers each approver their code in a **1:1 message to that approver**. This is the main structural difference
+   from the 1:1 flow, where code and request travel together. An approver with no 1:1 channel cannot approve.
+3. **Expiry and attempts.** Code expiry is the earlier of 10 minutes and the request's own timeout. A group approval never
+   extends a pending request or changes its `TimeoutAction`. `/deny <id>` needs no code and is accepted from any approver.
+4. **Membership and what removal revokes.** Removing a member from the group, or removing the UUID from the approver list,
+   revokes only **future** approvals: every unused code for that (group, UUID) is deleted, and `/allow` from that UUID is
+   refused. **An approval already given is not undone**: the decision on a pending request is final once `Decide`
+   returned. Mitigation: short expiry and a single decision per request. Removal does not take back anything the account
+   already saw.
+5. **How Core learns membership changes.** Not verified, so two layers are specified. (a) The sidecar already calls
+   `listGroups` (method allowlist, ADR 0011) and writes groups through `signal_sidecar_set_groups`; Core re-reads group
+   membership before **every** approval push and again at verification time, and refuses if the sender is not currently a
+   member. This needs no envelope support. Whether `listGroups` returns members with UUIDs in v0.14.10 is **not verified
+   (assumption)**; if it returns numbers only, group approvals are blocked until S1 shows otherwise. (b) Group-update
+   envelopes, if S1 shows signal-cli delivers them, shorten the delay but are not trusted as the only source. A membership
+   read that fails or is older than 60 s (proposed) means fail closed: no push, no accept.
+6. **Safety number.** As in 2.3: an approver whose identity key is not trusted cannot approve (S5 is a prerequisite).
+7. **Audit record of the approver.** `Interceptor.Decide(pendingID, allowed)` takes no approver and `docs/chat-bridge.md`
+   names that as the blocker. Prerequisite phase A0 (section 6) changes the interface to carry a decision actor (for
+   example `Decide(pendingID, allowed, actor)`), adds an approver reference to `intercept_pending` (additive migration),
+   sets the existing `decision_source` to `chat:signal` or `chat:signal-group`, and writes an audit row with: source,
+   chat id (`group.<id>` or the 1:1 UUID hash), the approver as a keyed hash of the UUID (never the number, never the
+   profile name), the request id, the code row id and the time. The web decision path records the logged-in user through
+   the same field. The exact schema is settled in A0; **the columns of `intercept_pending` beyond `decision_source` were
+   not re-read for this amendment (not verified)**.
+8. **Excerpt exposure.** With `approval_excerpt` on, the excerpt goes to every group member, approver or not. The default is
+   fixed wording (answer 6).
+9. **Rate and abuse.** The sender rate limit of 2.6 applies in groups. A group message from a non-member or non-approver
+   never reaches a conversation (router rule: in a non-private chat the sender must also be allow-listed).
+
+**Residual risk.** A stolen account that is still a member and an approver, with its phone for the 1:1 code, can approve
+until an administrator removes it. Group approvals are weaker than 1:1 because the request is visible to more people and
+because member management becomes a control that someone must actually exercise.
+
 ## 3. Alternative: Signal as an MCP server in its own container
 
 The owner asked: "something like a container with an MCP server?" That is a reasonable instinct, because ADR 0015 already
@@ -326,7 +403,103 @@ nothing to do with Signal and is a separate decision. If the owner still wants a
 of that Core path, behind the same egress rules (ADR 0015 option C conditions), with no keys.
 
 **Recommendation:** sidecar plus `chatbridge.Transport` for inbound and approvals. Do not use an MCP server for inbound or
-approvals. Revisit a Core-side outbound tool only if a concrete need appears. This is open question 1.
+approvals. Revisit a Core-side outbound tool only if a concrete need appears. This was open question 1 of the first draft.
+
+**Superseded in part by the owner's decision (section 0, answer 1; 2026-12-06):** MCP is chosen "as more universal", also
+for inbound, "with restrictions". This section and section 4 are **kept unchanged as the recorded risk assessment** of that
+choice; the design that follows from the decision is 3.1 and 3.2, and what it costs is 3.3.
+
+### 3.1 What MCP can and cannot do for inbound
+
+Checked on 2026-12-06 against the MCP specification (2025-06-18, transports and resources pages, fetched) and the code of
+the clients (`mcphttp/client.go`, `mcphttp/modern.go` in this repository, and Norma v0.22.0 `mcp/mcp.go` from the module
+cache):
+
+- MCP is request/response. The server answers `tools/call`; it does not start work on its own account.
+- The specification lets a Streamable HTTP server send notifications and requests on an optional GET SSE stream
+  (resumable per stream with `Last-Event-ID`; a server may answer GET with 405). `resources/subscribe` plus
+  `notifications/resources/updated` carries **only the resource URI**: the client must call `resources/read` afterwards.
+  So even in the push case the content arrives by a pull.
+- **Both clients drop server notifications and refuse server requests.** Norma's `dispatch` returns on a frame with a
+  method and no id; for a request it answers `ping` and otherwise `-32601 method not found`; its client capabilities are
+  `{}`. `mcphttp` skips server messages on the response stream (`env.isServerMessage()`) and advertises empty
+  capabilities; the modern profile has no handshake, no session and no GET stream. **Not verified:** that no other path in
+  either client surfaces a notification to Core; the code read says none does.
+- Therefore the only inbound mechanism that works with today's clients is a **Core-driven long-poll over `tools/call`**:
+  Core calls a tool such as `signal_poll(after, wait_seconds)`, which returns the next updates or an empty result after the
+  wait, with `after` as the cursor. This is the shape of section 2.1's `GET /v1/updates`, carried over MCP. A push design
+  (server notification, then `signal_poll`) needs client changes and is an optimisation, not a requirement (open
+  question 11).
+
+Consequence: MCP "for inbound" cannot mean "the model receives messages from MCP". It can only mean "Core's bridge talks to
+the Signal component over MCP instead of over the private HTTP socket". The control plane stays in Core.
+
+### 3.2 Design: MCP with restrictions (owner decision)
+
+One Signal MCP server, in its own container per ADR 0015 (a service container with Signal-only egress, which is ADR 0015
+option C and therefore depends on work that is deferred; until it exists, the `artex-signal` sidecar with the 2.1
+long-poll is the implementation). It exposes **two tool surfaces on separately authenticated endpoints**:
+
+- **Control surface** (Core only): `signal_poll(after, wait)`, `signal_send(recipients, text)` for the bridge, and group and
+  identity reads (`listGroups`, later `listIdentities`). Reachable only by Core, with a credential that no tool or model
+  process holds. It is not a row in `mcp_servers` that an agent can propose, and it is never listed to a model.
+- **Agent surface** (optional, off by default): only `notify_operator(text)`. No receive, no list, no history read.
+
+**Hard requirements** (each becomes a test or a deployment check; "must" is meant literally):
+
+1. **Own container, minimal egress.** The server runs in a container per ADR 0015; the only permitted egress is Signal's
+   servers. No route to Postgres, the ARTEX API, tool containers or targets.
+2. **Core owns the control plane.** The allow-list, cursor, rate limits, approval codes and decisions live in Core (DB
+   rows, section 2). The MCP server never decides who may command ARTEX, never stores a decision and holds no second
+   allow-list that could disagree with Core.
+3. **Approvals are never decidable through a model-callable tool.** No tool on the agent surface, and none on the control
+   surface that a model can reach, can create a code, read a code, approve, deny or call `Decide`. Approval is parsed by
+   Core from inbound updates only (2.7, 2.12). A test enumerates every tool both surfaces register and fails if one can
+   affect a pending request, so the model cannot approve its own request.
+4. **Any model-callable send tool has fixed recipients.** `notify_operator` takes no recipient argument: recipients are the
+   allow-listed operator UUIDs from Core's configuration. The text goes through `SafeText`, is capped (1500 runes), is
+   rate limited (proposed: 6 per hour per task and 30 per hour per bridge) and, proposed, needs human approval in the web
+   UI on first use per task, like `create_mcp` today. A model-callable send is an exfiltration channel (table above); these
+   controls reduce it and do not close it.
+5. **Inbound text reaches a model only as labelled untrusted data via Core.** Updates from `signal_poll` are consumed by
+   Core's router; only allow-listed senders' plain text is passed on, in the same data envelope as web chat, marked as
+   chat-bridge input. The agent surface cannot return inbound text, and no tool result is ever an inbound message.
+6. **Keys and credentials.** The MCP server holds **no database credentials** and no ARTEX API token. **Proposed (open
+   question 10):** the Signal account keys stay where they are, in the signal-cli state of the `artex-signal` container
+   (ADR 0011), and the MCP server is that container's process or a thin front on it, not a second key holder. It then holds
+   no keys beyond what the sidecar already holds, and its DB role stays the unchanged `artex_signal` (1.3). A separate MCP
+   container with its own copy of the keys is rejected.
+7. **Fail closed.** Server down, account not confirmed, config stale, parse failure, unknown field or shape, a call on the
+   wrong surface or a credential mismatch: nothing is delivered, nothing is retried through another channel, and a pending
+   approval decides by its own timeout (2.10).
+8. **Core treats the server as untrusted.** Everything from `signal_poll` is re-validated in Core (UUID shape, length caps,
+   timestamp window) as in 2.11, because the server parses hostile input.
+9. **No message text in logs**, as today (`mask.go`).
+10. **Transport limits.** Core's MCP calls use a bounded wait and the response caps of `mcphttp`; its same-origin check
+    (`checkSameOrigin`) applies.
+
+Phasing consequence: the first implementation is the sidecar plus 2.1; the MCP front (M1 and M2 in section 6) follows the
+ADR 0015 service-container work and replaces only the Core-to-Signal hop.
+
+### 3.3 Where this departs from the earlier recommendation, and residual risk
+
+- **Departure.** The draft recommended against MCP for inbound and approvals because (a) MCP is pull, (b) a model-callable
+  tool is an exfiltration channel, (c) approvals reachable by a tool would let a model approve itself, and (d) the server
+  would hold keys and parse hostile input while reachable by a model. The decision accepts MCP but, by the requirements
+  above, makes (c) impossible by construction (3.2 item 3), shrinks (b) to a fixed-recipient, filtered, rate-limited,
+  approvable tool, and removes the model from the inbound path (item 5). (a) is handled by a Core-driven poll. (d) is
+  reduced by item 6, not removed.
+- **Residual risk.**
+  - A compromised MCP server can forge updates from an allow-listed UUID and read outbound text including approval codes
+    (the same class as a compromised sidecar, section 7). The control credential limits who can call it, not what it
+    returns.
+  - `notify_operator`, if enabled, can carry data out: a prompt-injected model chooses the text within the cap. `SafeText`
+    removes code blocks and secret shapes; it does not understand meaning.
+  - A second protocol hop adds parsing code and a credential to manage compared with the private socket.
+  - Whether a model can reach the MCP endpoint depends on ADR 0015/0016 network rules that are not built; until then,
+    requirement 1 and the surface split are not enforced by the platform. This is why the sidecar remains the first
+    implementation.
+  - Push from the server is not available with today's clients (3.1), so latency is the poll interval.
 
 ## 4. Alternatives rejected (for the sidecar design)
 
@@ -340,7 +513,8 @@ approvals. Revisit a Core-side outbound tool only if a concrete need appears. Th
 - **Matching on phone numbers.** Numbers are reassigned; UUIDs name accounts.
 - **Replying to every stranger with an ID.** It confirms the bot to anyone and invites outbound abuse. Kept as an opt-in.
 - **Approval by a short numeric code alone, or by "reply yes".** No binding to the request, no replay protection.
-- **Approvals in groups.** Shared audience.
+- **Approvals in groups.** Shared audience. **Overturned by the owner (answer 5); 2.12 lists the controls.** Kept here as
+  the recorded reason for those controls.
 
 ## 5. Test plan
 
@@ -370,16 +544,31 @@ No real Signal account in CI. The repo already has a fake signal-cli (`cmd/artex
 
 ## 6. Phased delivery (small issues)
 
-1. **S1: capture real envelopes (owner-assisted).** Run the sidecar with a temporary, local-only capture of `receive`
-   shapes (no text) to settle the "Not verified" list. Docs and fixtures only.
+Updated 2026-12-06 for the owner's decisions (groups forward, approvals in groups, MCP).
+
+1. **S1: capture real envelopes (owner-assisted), with the dedicated number.** Run the sidecar with a temporary, local-only
+   capture of `receive` shapes (no text) to settle the "Not verified" list, **including group envelopes, member data from
+   `listGroups`, and group updates**. Docs and fixtures only.
 2. **S2: sidecar inbound queue and `GET /v1/updates`.** Parser, ring, dedupe, epoch, presence, fake-cli tests, fuzz.
 3. **S3: `chatbridge/signal.go` transport and registry entry.** UUID validation, `Poll`, `Send`, `Identity`; capability
-   split for buttons; commands and plain text to the main agent for allow-listed 1:1 chats; rate limit; `refuse_reply`.
+   split for buttons; commands and plain text to the main agent for allow-listed 1:1 chats; rate limit; silent strangers.
 4. **S4: admin API and UI.** Signal card in Chat Bot, unknown-sender list, docs in `docs/chat-bridge.md`.
-5. **S5: identity trust.** `listIdentities` in the method allowlist, trust state, "identity changed" state, password-gated
+5. **G1 (formerly S7, moved forward): group inbound.** Group id and sender in the parser, `group.<id>` and a user
+   allow-list in `ValidateChatID`, member sync from `listGroups`, no approvals yet. Depends on S1.
+6. **S5: identity trust.** `listIdentities` in the method allowlist, trust state, "identity changed" state, password-gated
    trust action.
-6. **S6: remote approvals.** Prerequisites: owner decision on the audit record; S5. Table, push, `/allow` `/deny`, tests.
-7. **S7: groups (optional).** Group id and sender in the envelope, user allow-list, no approvals.
+7. **A0: approver audit (prerequisite for any remote approval, 1:1 or group).** Change `Interceptor.Decide` to take a
+   decision actor, add the approver reference and source to `intercept_pending` (additive migration), write the audit row
+   (2.12 item 7), make the web path record its user through the same field. Tests on real Postgres.
+8. **S6: remote approvals, 1:1.** Needs A0 and S5. Table `chat_bridge_approvals`, push, `/allow` `/deny`, per-bridge
+   `approval_excerpt` setting (default fixed wording), tests.
+9. **G2: group approvals.** Needs S6 and G1. Approver list, per-approver code delivered 1:1, membership re-read before the
+   push and at verification, revocation on removal, tests for every item of 2.12.
+10. **M1: MCP front on the Signal component.** Two surfaces, control credential, `signal_poll` and `signal_send` for Core;
+    Core's transport talks MCP instead of the private socket. Depends on the ADR 0015 service-container work. The tool
+    enumeration test of 3.2 item 3 lands here.
+11. **M2: Core-side MCP client wiring and fail-closed tests.** Includes the decision on push (open question 11).
+12. **M3 (optional): agent surface `notify_operator`.** Fixed recipients, `SafeText`, rate limit, approval.
 
 S1 comes first because several design points rest on unverified envelope shapes.
 
@@ -395,21 +584,30 @@ S1 comes first because several design points rest on unverified envelope shapes.
   (it carries the message), so a compromised sidecar can read a code and could answer it. Accepted risk, same class as
   "a linked device can read the account's messages" (ADR 0011). Operators who cannot accept it keep approvals in the web UI.
 
-## 8. Open questions for the owner
+## 8. Open questions
 
-1. **MCP or sidecar?** Recommendation: sidecar plus Transport for inbound and approvals; no MCP server for them (section 3).
-   Is a model-callable "notify the operator" tool wanted at all, later, as a Core platform tool?
-2. **Dedicated bot account.** Required in this design. Is a second Signal number available?
-3. **Strangers.** Silent with a "unknown senders" list in the UI (recommended), or an ID reply like Telegram?
-4. **UUID only.** Is it acceptable that the allow-list takes UUIDs only, with numbers rejected?
-5. **Audit record for remote decisions.** What must an approval record show (source `chat:signal`, hashed UUID)? Is a
-   code-only approval acceptable given that theft of the Signal account or phone defeats it?
-6. **Approval content.** Fixed wording only (recommended), or a filtered excerpt of the tool input behind `share_text`?
-7. **Groups.** Wanted at all? Approvals in a group: never (recommended)?
-8. **Expiry and limits.** Are the proposed values (10 minute code, 3 attempts, 20 messages a minute, 4096 bytes in, 2000
-   bytes out) right for you?
-9. **Own account as the bot.** Do you want to use your personal account (needs sync-message handling and is not
-   recommended)?
+The nine questions of the first draft were answered on 2026-12-06 (section 0) and are removed from this list. Still open:
+
+1. **Model-callable `notify_operator` (M3).** Wanted at all? If yes, are 6 per hour per task, 30 per hour per bridge and
+   first-use approval right?
+2. **Own account as the bot.** Moot now that a dedicated number exists. Confirm the personal account is never used.
+3. **Approver list and code delivery for groups.** Who is an approver, and is a per-approver 1:1 code delivery acceptable
+   (2.12 item 2), or should the code be in the group message (weaker: every member sees it)?
+4. **Order.** The plan builds 1:1 approvals (S6) before group approvals (G2). Acceptable?
+5. **Audit schema in A0.** Is the proposed content (source, chat, approver as keyed hash, request id, code id, time) what
+   you want, and how long should the approver reference be kept?
+6. **Excerpt length.** 200 runes in the excerpt variant: acceptable?
+7. **Membership staleness.** Is up to 60 s (proposed) acceptable for a group member read, or must it be read on every
+   verification only?
+8. **Safety-number policy for approvers (S5).** Block approval until re-verified, as proposed?
+9. **Unknown-sender list.** 20 entries in memory: enough?
+10. **Where the Signal keys live.** Proposed: only in the `artex-signal` container's signal-cli state, the MCP server being
+    that container (3.2 item 6). Confirm, or choose a separate key-holding container (more isolation for the model-facing
+    surface, a second key holder to protect).
+11. **MCP inbound mechanism.** Core-driven poll over `tools/call` (works today, 3.1) or push via GET-stream notification
+    plus read (needs changes in `mcphttp` and/or Norma). Proposed: poll first.
+12. **MCP before or after the ADR 0015 service-container work?** The plan keeps the sidecar first and adds the MCP front
+    after it (M1).
 
 ## 9. Not verified
 
@@ -433,3 +631,12 @@ S1 comes first because several design points rest on unverified envelope shapes.
 - The source of the approval HMAC key.
 - How the Chat Bot page renders a new kind.
 - Every "proposed" number in this ADR.
+- Whether `listGroups` in signal-cli v0.14.10 returns members with their UUIDs (needed for 2.12 item 5), and whether
+  group-update envelopes are delivered.
+- The full column set and constraints of `intercept_pending` for the A0 schema change (only `decision_source` is cited).
+- That no path in the Norma v0.22.0 stdio client or `mcphttp` delivers a server notification to Core: read from the
+  code (notifications dropped, capabilities `{}`), not exercised with a running server. The MCP specification statements
+  in 3.1 are from the 2025-06-18 pages as fetched on 2026-12-06.
+- Whether a Signal MCP server can run as an ADR 0015 service container today: option C is deferred and the launcher does
+  not exist.
+- Every "proposed" number in 2.12 and 3.2.
