@@ -10,6 +10,12 @@ All notable changes to this project are documented in this file. The format is b
   automatic runs, which counted every finding of a live task in the shared test database; a finding left behind by
   another test made it "4 runs, want 3". It now asserts exactly one run per finding (this test's three and a
   deliberately left-behind one), so the result no longer depends on what else is in the database.
+### Fixed: flaky `TestForwarderErrorsHideTheUpstream` (test only)
+
+- The test freed a port to act as a refusing upstream before the forwarder bound its own ephemeral listener. If the
+  kernel handed the same port to the forwarder, it became its own upstream and the request hung until the 10 s client
+  timeout (one CI failure). The forwarder now starts first and the closed port is chosen afterwards. No production change;
+  the `MITM ... received DATA on a HEAD request` line in that log came from another test's passthrough case.
 
 ### Added: disk-pressure guard for heavy tools and `/api/health` (issue 175)
 

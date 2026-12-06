@@ -619,12 +619,19 @@ func TestForwarderDropsTheClientsProxyAuthorization(t *testing.T) {
 
 // Errors name neither the credentials nor the upstream, to the client and in the log.
 func TestForwarderErrorsHideTheUpstream(t *testing.T) {
+	// The forwarder starts first and keeps its listener, so the closed port below cannot be
+	// handed back to it: the forwarder would then be its own upstream and every request would
+	// hang until the client timeout (seen once in CI).
+	cfg := ""
+	f, logs := startForwarder(t, &cfg)
 	// an upstream that refuses connections: a closed port
-	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
 	dead := ln.Addr().String()
 	ln.Close()
-	cfg := "http://" + url.UserPassword(canaryUser, canaryPass).String() + "@" + dead
-	f, logs := startForwarder(t, &cfg)
+	cfg = "http://" + url.UserPassword(canaryUser, canaryPass).String() + "@" + dead
 
 	for _, mode := range []string{"plain", "connect"} {
 		var resp *http.Response
