@@ -64,6 +64,11 @@ func newSession(ctx context.Context, opts agentcore.Options, info SessionInfo) (
 			return nil, nil, err
 		}
 	}
+	if SandboxRequired() {
+		// The SDK's Monitor and TaskOutput/TaskStop/TaskList run bash -c on the Core host and
+		// are not routed through the sandbox executor; drop them for every session kind.
+		opts.DisableBackgroundTasks = true
+	}
 	iso := sandbox.Current()
 	if iso.On() {
 		// The spill directory must be the session's own, made by the server and out of the tool

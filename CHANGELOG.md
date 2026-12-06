@@ -12,6 +12,19 @@ All notable changes to this project are documented in this file. The format is b
   fail-closed requirements; non-goals; residual risks; and a requirement-to-test mapping. The inventory records, from
   reading the code and the pinned SDK, that the SDK's `Monitor` and background-task tools are not routed through the
   runner in `required` mode; this was not run and is listed as an open question for the owner. No tests were run.
+### Security: Monitor and Task tools no longer run on the Core host when the sandbox is required (issue 118, KATA-01)
+
+- With `ARTEX_SANDBOX=required` the SDK tools `Monitor`, `TaskOutput`, `TaskStop` and `TaskList` were registered on
+  worker, planner, main and chat sessions and ran `bash -c` on the Core host, outside the sandbox. `newSession` now sets
+  `DisableBackgroundTasks` for every session kind when the sandbox is required, so those tools are not offered.
+  Behaviour with `ARTEX_SANDBOX=off` is unchanged. Known quirk, left as is: `Bash` with `run_in_background` runs
+  synchronously in required mode. Guard tests cover the tool lists and that no command executes on the Core.
+### Added: parity test for remote MCP result rendering against the Norma stdio client (issue 153, MCP-006)
+
+- `mcphttp/result_parity_test.go` serves the same `tools/call` payloads (text, structured, mixed, `isError`,
+  `resource_link`, image/audio, embedded resources, malformed blocks) through a real stdio MCP server and Norma
+  v0.22.0's public client, and compares the agent-visible text with ARTEX's. Rows pin both renderings; the only
+  intentional difference is the `(not fetched)` wording of the resource link marker. Test only, no production change.
 
 ### Added: MCP 2026-07-28 client profile for Streamable HTTP and a compatibility matrix (issue 154, MCP-007)
 
