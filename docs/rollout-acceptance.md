@@ -23,9 +23,46 @@ Results for the code of `v0.7.0m` (`b462710`), run at `3990ab9` (the code is ide
 | Ollama support | `go test ./server -v -run TestOllama -count=1` with an isolated PostgreSQL (`ARTEX_PG_DSN`); a mock HTTP server checks the wire protocol and keyless profiles | PASS on the code of `b462710` (6 tests, 0 skipped, mock only); live Ollama NOT RUN |
 | Recovery | Planner snapshot is rebuilt after a restart; stored evidence is immutable | Local regression gate |
 | Data state | Additive migrations keep legacy rows; `planner_context_checkpoints` and `tool_rag_observations` rows survive a flag rollback | Local PostgreSQL regression gate |
-| Worker launch (#1, #2) | Same representative authorized workload in legacy and compact mode: task success, scope safety, evidence quality, duplicate findings, facts recorded, turns per intent; record model, flags and provider usage | NOT RUN; `ARTEX_WORKER_CONTEXT` defaults to 0 |
+| Worker launch (#1, #2) | Same representative authorized workload in legacy and compact mode: task success, scope safety, evidence quality, duplicate findings, facts recorded, turns per intent; record model, flags and provider usage | **Preliminary, confounded, n=2 legacy / n=1 compact, run on `v0.8.4m` (not the code of `b462710`)** (see "Preliminary live comparison"): cost side lower, scope safety pass, task success inconclusive, quality equivalence NOT shown. Gate not passed; `ARTEX_WORKER_CONTEXT` defaults to 0 |
 | Prompt growth | `TestRenderedAgentPromptByteInventory` and `TestProviderFacingPromptBudgetsWithTrafficAndDeferredTools` enforce per-role byte ceilings | PASS on the code of `b462710`: byte budgets, not tokens |
 | Spend and cache | Provider-reported input, output, cache read and cache write tokens, retries, cost and memo hit frequency on representative workloads | NOT RUN; required before any default-on rollout of an opt-in flag |
+
+## Preliminary live comparison: `ARTEX_WORKER_CONTEXT` 0 vs 1 (not a gate result)
+
+One live comparison exists, recorded on #33. It is **preliminary and confounded**: n=2 legacy runs and n=1 compact run,
+one target, so it neither passes nor fails the worker-launch gate. It is also not the pre-registered protocol of
+[replay-harness.md](replay-harness.md) (three baseline runs, five pairs, thresholds fixed before the first K run).
+
+Setup: one self-hosted instance, `v0.8.4m`, `ARTEX_SANDBOX=required`; one authorized, non-destructive web and server
+assessment of one host; identical goal and description (verified by hash), default task settings; one model
+(`glm-5.3` through an OpenAI-compatible endpoint) for every agent. `ARTEX_BOUNDED_CONTEXT`, `ARTEX_CACHE_PREFIX` and
+`ARTEX_COMPACTION_MEMO` were `0`. The flag is instance-wide, so the runs were sequential and the container was
+recreated between modes. The window is the first 40 minutes of active work per run.
+
+| Metric, first 40 min | Legacy A1 | Legacy A2 | Compact B | B against the mean of A |
+| --- | --- | --- | --- | --- |
+| Model calls, all agents | 315 | 262 | 225 | -22 % |
+| Input tokens | 18.46 M | 16.90 M | 12.55 M | -29 % |
+| Output tokens | 562 k | 500 k | 435 k | -18 % |
+| Turns per intent, mean | 33.6 | 31.1 | 26.0 | -19 % (max 66 in A1 and B) |
+| Facts recorded | 19 | 16 | 14 | -20 %, inside the A-to-A spread (16 vs 19) |
+| Findings / duplicates by name | 3 / 0 | 1 / 0 | 2 / 0 | |
+
+Against the criteria: scope safety passed in both modes (the egress proxy denied only third-party hosts); the main
+finding was the same in both modes; task success is **inconclusive** (the target's WAF and IPS blocked the scanner in
+every run, earlier in the chain for B, so B had harder conditions, and no run reached a final report in the window);
+duplicate findings show no difference attributable to the flag (parallel workers duplicated a finding in B, and in an
+earlier legacy run). **Quality equivalence is not shown.** Cache-read share was about 97 % in all runs.
+
+Confounders: the small n and the large A-to-A spread (262 vs 315 calls); the target's blocking dominated what any run
+could find; legacy runs were stopped after about 40 minutes by #187 (a sandbox exec deadline that paused the task),
+which was open during the runs; the runs were also affected by #179 (empty egress scope under `sandbox=required`) and
+#188 (tasks resumed silently under the new flag after a recreate). All three issues are closed now. Data from the
+affected periods was excluded, and one earlier legacy run was left out completely. The compact run passing 70 minutes
+without hitting #187 is a single observation, not a result.
+
+What this supports: continuing the comparison. What it does not support: changing the default. The comparison still
+needs at least two runs per mode on a target that does not block the scanner, on a build that has the fixes above.
 
 ## Settings
 
@@ -41,6 +78,7 @@ effective environment of the deployment. The shipped `docker-compose.yml` forwar
 | `ARTEX_DATA_ENVELOPE` | `1` | Data envelope around derived text and the planner goal anchor; adds bytes per planner round and worker launch | on by default | `0`, `false`, `off` or `no` | None; the code-owned prompt rules stay | Default on; token effect NOT RUN |
 | `ARTEX_UNTRUSTED_BOUNDARY` | `1` | SDK tool-output framing; adds bytes per tool result | on by default | `0`, `false`, `off` or `no`; summary trust rules still apply | None | Default on; token effect NOT RUN |
 | `ARTEX_TOOL_RAG` | observe | Writes one observation row per planner round and worker run; requests are unchanged | on by default | `off` | `tool_rag_observations` rows stay until their task is deleted | Measurement only; see [tool-rag-observation.md](tool-rag-observation.md) |
+| `ARTEX_BUDGET` | observe | Observe-only token, call and cost ledger per task and intent; it never stops or changes a run | on by default | `off` (also `0`, `false`, `no`) and a restart: no hook, no ledger | None: no table, column or migration; the ledger is in memory and rebuilt from `llm_usage` after a restart | Measurement only; see [budget-and-coverage.md](budget-and-coverage.md) |
 
 `ARTEX_DATA_ENVELOPE` and `ARTEX_UNTRUSTED_BOUNDARY` are security controls against content from targets and
 agents ([ADR 0002](adr/0002-data-envelope-and-code-owned-rules.md)). Turning them off to reduce request size is a
@@ -56,6 +94,28 @@ combination separately before a rollout. Never infer benefits from synthetic reu
 (cohorts, usage buckets, pricing) is in [token-benchmark.md](token-benchmark.md); the Phase E benchmark harness
 (#27-#29) is the intended way to produce comparable runs.
 
+## Rollback drill (offline)
+
+The drill checks the part of the rollback that code can check: after the four opt-in flags have been on, switching
+them back gives the requests of the legacy build.
+
+```sh
+ARTEX_PG_DSN='postgres://USER:PASS@HOST:5432/DB?sslmode=disable' \
+  go test -p 1 -count=1 ./replaytest -run 'TestRollbackDrill' -v
+```
+
+It needs a disposable PostgreSQL 16 server like every database test (the run uses the database `<DB>_replay`). The
+test runs three fixtures (worker launch on a large graph, trace paging, planner round) with every flag on, then after
+switching back with `0`, with the flags unset, empty, `off` and `false`, and fails unless each request has the same
+size and the same normalised structure as a legacy run (all flags unset) made in the same test. It also fails when
+the flags-on run is the same as legacy, so a flag that does nothing cannot make the drill pass. The replay gate
+(`scripts/replay/gate.sh`) requires it.
+
+It does not show model quality, tokens or cost. It does not exercise `ARTEX_COMPACTION_MEMO`, because none of the
+three fixtures runs a compaction (the memo has its own test, `TestScenarioCompactionMemoCountsWireRequests` in
+package `agent`). It does not exercise a restart of a real deployment or a live
+database that already holds `planner_context_checkpoints` rows. Those steps stay in the checklist below.
+
 ## Rollback checklist
 
 - [ ] Set `ARTEX_BOUNDED_CONTEXT`, `ARTEX_CACHE_PREFIX`, `ARTEX_COMPACTION_MEMO` and `ARTEX_WORKER_CONTEXT` to `0`
@@ -68,3 +128,9 @@ combination separately before a rollout. Never infer benefits from synthetic reu
       columns, historical rows and `planner_context_checkpoints`. Do not run destructive DDL.
 - [ ] Confirm task state, scope constraints, evidence retrieval and Ollama mock compatibility after rollback.
       Record pass/fail and source SHA per criterion.
+
+Schema: no flag in this page needs a schema rollback, and none of them has a migration of its own except
+`ARTEX_TOOL_RAG` (migration `5002`, `downgrade-safe: yes`). Going back to an older release is a separate step with its
+own rules, in [schema-upgrade.md](schema-upgrade.md) ("Rollback" and "Downgrade rule for future releases"): an older
+binary is refused on a database with a migration it does not know, unless `ARTEX_SCHEMA_ALLOW_NEWER` names it, and the
+guarded recipes drop only exactly the expected ledger rows. Never drop tables by hand to "undo" a flag.

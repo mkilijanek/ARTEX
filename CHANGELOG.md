@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Rollout acceptance: rollback drill and preliminary worker-launch comparison (Refs #33)
+
+- Test and documentation only, no change to the product. `replaytest.TestRollbackDrillOptInFlagsReturnToTheLegacyRequests`
+  runs the replay fixtures with `ARTEX_WORKER_CONTEXT`, `ARTEX_BOUNDED_CONTEXT`, `ARTEX_CACHE_PREFIX` and
+  `ARTEX_COMPACTION_MEMO` on, then switched back (`0`, unset, empty, `off`, `false`), and fails unless the requests equal
+  the legacy ones. `scripts/replay/gate.sh` requires it (floor 236 to 237).
+- `docs/rollout-acceptance.md`: the `ARTEX_BUDGET` setting, the drill command, schema notes that point to
+  `docs/schema-upgrade.md`, and the one live comparison of `ARTEX_WORKER_CONTEXT` recorded on #33 (v0.8.4m, n=2 legacy and
+  n=1 compact), labelled preliminary and confounded. Quality equivalence is not shown; the worker-launch gate is not
+  passed and the default stays 0.
+
 ### Docs: ADR 0017, Signal as an inbound chat bridge (proposed, issue 9)
 
 - Documentation only, no code. `docs/adr/0017-signal-inbound-chat-bridge.md` records what `artex-signal` does with
