@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: flaky `TestNotifyStatusChangeDelivery` (leaked notifier loop from `TestMgmtAPI`)
+
+- Test only, no production change. `TestMgmtAPI` built a `Server` on `context.Background()` and never closed its
+  `Manager`, so that server's notification delivery loop stayed alive on the shared database for the rest of the
+  package run. Its 3 second tick fans out and claims the same events as the `TestNotify*` cases, so once in a while
+  it held the event rows or claimed the delivery and was still sending when the assertion ran (`0 messages total`).
+  `TestMgmtAPI` now cancels its context and closes the manager, and `TestNotifyStatusChangeDelivery` waits up to 10
+  seconds for the message instead of asserting once.
+
 ### Fixed: flaky `TestAutoDetectionStartsExactlyOneRunPerNewFindingAlsoAcrossRestarts` (issue 92)
 
 - Test only, no production change. The replay step reset the finding watermark to 0 and asserted a total of 3
