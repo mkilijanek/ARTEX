@@ -51,6 +51,8 @@ var (
 		{"agent/goals.go", "DecomposeGoalsWithProvider"},
 		// The detector's restricted profile (issue 89): six domain tools and no shell; newSession verifies it.
 		{"agent/restricted_chat.go", "chatRestricted"},
+		// KATA-01: with the sandbox required, every session drops Monitor/Task* (they run bash on the Core).
+		{"agent/session_guard.go", "newSession"},
 	}
 	// The SDK's stdio MCP client: the MCP spawn function file only (the function value is
 	// referenced at file level and called by connectStdioMCP).
