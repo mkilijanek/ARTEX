@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: ADR 0016, threat model and trust boundaries for isolated execution (issue 118, KATA-01)
+
+- New `docs/adr/0016-isolated-execution-threat-model.md` (Status: Proposed, docs only, no behavior change): trust
+  boundaries for Core, broker, guest, storage, network and model-derived data; an inventory of every local execution
+  path with file and line and the effect of `ARTEX_SANDBOX=required` and `off`; role profiles; data flows; abuse cases;
+  fail-closed requirements; non-goals; residual risks; and a requirement-to-test mapping. The inventory records, from
+  reading the code and the pinned SDK, that the SDK's `Monitor` and background-task tools are not routed through the
+  runner in `required` mode; this was not run and is listed as an open question for the owner. No tests were run.
 ### Security: Monitor and Task tools no longer run on the Core host when the sandbox is required (issue 118, KATA-01)
 
 - With `ARTEX_SANDBOX=required` the SDK tools `Monitor`, `TaskOutput`, `TaskStop` and `TaskList` were registered on
