@@ -139,6 +139,9 @@ type sandboxBashTool struct {
 
 func (t *sandboxBashTool) Call(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 	if !SandboxRequired() {
+		if msg := heavyToolRefusal(input); msg != "" {
+			return actool.Errorf(msg), nil
+		}
 		return t.CoreTool.Call(ctx, input, tc)
 	}
 	var in struct {

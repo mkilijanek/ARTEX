@@ -271,7 +271,13 @@ const signalCall = <T>(method: string, path: string, body?: unknown) =>
 
 export const api = {
   // Backend application version (injected via ldflags at release, default "dev").
-  health: () => get<{ ok: boolean; service: string; version: string }>("/health"),
+  health: () => get<{
+    ok: boolean;
+    service: string;
+    version: string;
+    status?: "degraded";
+    disk?: { state: "ok" | "warn" | "critical"; paths: { path: string; total_bytes: number; free_bytes: number; free_pct: number; state: string }[] };
+  }>("/health"),
 
   // ---- auth ----
   authStatus: () => get<{ initialized: boolean }>("/auth/status"),

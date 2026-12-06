@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: disk-pressure guard for heavy tools and `/api/health` (issue 175)
+
+- New statfs probe of `/` and the data volume (`ARTEX_WORKSPACE_ROOT`), thresholds `ARTEX_DISK_WARN_PCT` (10),
+  `ARTEX_DISK_WARN_FREE_GIB` (5), `ARTEX_DISK_REFUSE_PCT` (5), `ARTEX_DISK_REFUSE_FREE_GIB` (2).
+- `/api/health` reports `status: "degraded"` and a `disk` object under warn/refuse levels; liveness (`ok`, HTTP 200) is unchanged.
+- With `ARTEX_SANDBOX=off`, Bash calls that start bbot, a headless browser or a bulk download are refused with a tool
+  error under the refuse level and logged under the warn level. A statfs error never blocks. Documented in `docs/SANDBOX.md`.
 ### Added: ADR 0016, threat model and trust boundaries for isolated execution (issue 118, KATA-01)
 
 - New `docs/adr/0016-isolated-execution-threat-model.md` (Status: Proposed, docs only, no behavior change): trust

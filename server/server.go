@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/mkilijanek/artex/diskguard"
 	"io"
 	"log"
 	"net"
@@ -1022,7 +1023,24 @@ func (s *Server) Handler() http.Handler {
 // --- handlers ---
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"ok": true, "service": "artex", "version": BuildVersion})
+	// Disk pressure is reported but never fails liveness: "ok" stays true and the status stays 200.
+	out := map[string]any{"ok": true, "service": "artex", "version": BuildVersion}
+	if d := diskHealth(); d != nil {
+		out["disk"] = d
+		if d.State != diskguard.OK {
+			out["status"] = "degraded"
+		}
+	}
+	writeJSON(w, 200, out)
+}
+
+// diskHealth probes disk space; replaced in tests. nil means no path could be measured.
+var diskHealth = func() *diskguard.Report {
+	r := diskguard.CheckDefault()
+	if len(r.Paths) == 0 {
+		return nil
+	}
+	return &r
 }
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
@@ -1032,6 +1050,9 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	// Tool isolation status for the banner. Authenticated like the rest of /api/stats; /api/health
 	// says nothing about it.
 	out["tool_isolation"] = sandbox.Current().View()
+	if d := diskHealth(); d != nil {
+		out["disk"] = d // same numbers as /api/health, for the authenticated UI
+	}
 	if tr := s.m.Traffic(); tr != nil {
 		c, _ := tr.Count()
 		out["traffic"] = c
