@@ -288,7 +288,11 @@ unaccepted pending the live quality comparison in #33; this milestone is not yet
 complete, and PR #58 must not automatically close those two issues. `ARTEX_WORKER_CONTEXT` defaults to `0`
 in code, `.env.example` and Compose; `1`, `true`, `on` or `yes` selects the compact
 launch described below, and any other value keeps the legacy full worker overview,
-its original introduction and raw asset records. The default stays off because the
+its original introduction and raw asset records. The asset half (#2) has its own opt-in switch,
+`ARTEX_WORKER_ASSETS` (default `0`): it gates only `projectAssets` (8 KiB budget, 8 assets, 1024-byte values) in the
+worker system prompt, regardless of the compact launch. The projection applies when `ARTEX_WORKER_ASSETS`,
+`ARTEX_WORKER_CONTEXT` or `ARTEX_BOUNDED_CONTEXT` is on; with all three off the raw asset JSON is unchanged, so the
+new switch can only add bounding. Its separate token effect is pending live measurement. The default stays off because the
 compact launch changes what a worker knows about other intents' results and only
 byte counts have been measured (see "Review corrections" below).
 `ARTEX_BOUNDED_CONTEXT=0` continues to keep

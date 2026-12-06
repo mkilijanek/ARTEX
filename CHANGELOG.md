@@ -14,6 +14,15 @@ All notable changes to this project are documented in this file. The format is b
   `docs/schema-upgrade.md`, and the one live comparison of `ARTEX_WORKER_CONTEXT` recorded on #33 (v0.8.4m, n=2 legacy and
   n=1 compact), labelled preliminary and confounded. Quality equivalence is not shown; the worker-launch gate is not
   passed and the default stays 0.
+### Added: `ARTEX_WORKER_ASSETS`, a separate switch for the bounded worker asset projection (issue 2)
+
+- New opt-in env switch `ARTEX_WORKER_ASSETS` (default `0`; `1`, `true`, `on`, `yes` enable), documented next to
+  `ARTEX_WORKER_CONTEXT` in `.env.example`, both compose files and `example.env`. It gates only `projectAssets` for the
+  asset JSON appended to the worker system prompt (intent `asset_ids`), so #2 can roll out independently of the compact
+  launch (#1). Precedence: the projection applies when `ARTEX_WORKER_ASSETS`, `ARTEX_WORKER_CONTEXT` or
+  `ARTEX_BOUNDED_CONTEXT` is on; with all off the raw asset JSON is byte for byte unchanged, and nothing becomes less
+  bounded than before. Tests cover the 2x2x2 matrix, legacy byte identity, the unchanged envelope framing and the rendered
+  size. Live token effect: pending live measurement. Docs: `docs/rollout-acceptance.md`, `docs/token-audit.md`.
 
 ### Docs: ADR 0017, Signal as an inbound chat bridge (proposed, issue 9)
 
