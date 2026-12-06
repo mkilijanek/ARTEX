@@ -11,6 +11,14 @@ All notable changes to this project are documented in this file. The format is b
   in-memory long-poll on the private socket, UUID allow-list, 1:1 first, and remote approvals through a one-time code
   instead of buttons. It also compares the design with Signal as an MCP server in its own container. Status Proposed;
   open questions for the owner and a list of unverified points are in the ADR.
+- Amended with the owner's answers of 2026-12-06 (new "Decisions" section). MCP is chosen, also for inbound, with
+  restrictions: this departs from the draft's recommendation, whose analysis is kept as the risk assessment, and a design
+  (Core stays the control plane, no model-callable approval, fixed recipients for any send tool, labelled untrusted inbound
+  only via Core, no DB credentials, fail closed) with its residual risk is added. Approvals are now wanted in groups, with
+  required controls and an approver-audit prerequisite phase; the approval excerpt becomes a per-bridge opt-in. A second
+  number for a dedicated bot, silent strangers, UUID-only and the proposed limits are accepted. Phases and open questions
+  updated. Documentation only.
+
 ### Fixed: flaky `TestNotifyStatusChangeDelivery` (leaked notifier loop from `TestMgmtAPI`)
 
 - Test only, no production change. `TestMgmtAPI` built a `Server` on `context.Background()` and never closed its
