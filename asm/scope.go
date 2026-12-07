@@ -357,6 +357,15 @@ func NormalizeHost(h string) (host string, ip netip.Addr, ok bool) {
 	return "", netip.Addr{}, false
 }
 
+// hostKey is the per-host state key of the limiter and the breaker: the
+// NormalizeHost form, or the trimmed lower-case input if it does not parse.
+func hostKey(h string) string {
+	if n, _, ok := NormalizeHost(h); ok {
+		return n
+	}
+	return strings.ToLower(strings.TrimSpace(h))
+}
+
 func normalizeDomain(s string, minLabels int) (string, error) {
 	d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), "."))
 	if d == "" {

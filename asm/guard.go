@@ -244,6 +244,11 @@ func (g *Guard) CheckRedirect(ctx context.Context, base *url.URL, location strin
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return Decision{Host: u.Host, Class: ClassCandidate, Reason: reasonUnsupportedHop}, nil
 	}
+	// userinfo (https://user:pw@host/) would make net/http send an
+	// Authorization header: an authentication attempt, which is forbidden.
+	if u.User != nil {
+		return Decision{Host: u.Hostname(), Class: ClassCandidate, Reason: ReasonInvalidTarget}, nil
+	}
 	if u.Hostname() == "" {
 		return Decision{Host: location, Class: ClassCandidate, Reason: ReasonInvalidTarget}, nil
 	}

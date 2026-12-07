@@ -70,7 +70,12 @@ func NewBreaker(cfg StopConditions, clock Clock) *Breaker {
 
 // Allowed reports whether active calls to host may continue. When it returns
 // false the tool answers HOST_STOPPED and the StopInfo explains why.
+//
+// Hosts are keyed by NormalizeHost, so a model cannot get past HOST_STOPPED by
+// changing case or adding a trailing dot. Keying by name versus by checked IP
+// is not decided here (phase 4).
 func (b *Breaker) Allowed(host string) (bool, *StopInfo) {
+	host = hostKey(host)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if st := b.hosts[host]; st != nil && st.stopped != nil {
@@ -95,6 +100,7 @@ func (b *Breaker) Allowed(host string) (bool, *StopInfo) {
 //
 // Failed observations (transport errors) change no counter.
 func (b *Breaker) Record(host string, o Observation) *StopInfo {
+	host = hostKey(host)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	st := b.hosts[host]

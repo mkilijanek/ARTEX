@@ -26,6 +26,13 @@ type DiffOptions struct {
 	// Now stamps LastSeen of observed assets and FirstSeen of new ones when
 	// their own timestamps are zero. Zero Now leaves them as supplied.
 	Now time.Time
+	// Inventory is the host and IP column of inventory_export.csv (ADR 5:
+	// "compared in the same asm.Diff step"). nil means no inventory was
+	// uploaded and neither reconciliation list is computed; a non-nil empty
+	// slice is an uploaded but empty inventory. Entries that are not a valid
+	// host or IP are ignored. The CSV parsing and column mapping are not part
+	// of this package.
+	Inventory []string
 }
 
 // PortRef names a port on an asset.
@@ -101,6 +108,15 @@ type Changes struct {
 	NewFindings        []FindingRef      `json:"new_findings"`
 	ExistingFindings   []FindingRef      `json:"existing_findings"`
 	ResolvedFindings   []FindingRef      `json:"resolved_findings"`
+
+	// Inventory reconciliation (ADR 5), empty unless DiffOptions.Inventory
+	// was given. ShadowITCandidates: assets observed by this run that match
+	// no inventory entry (by host or by any of the asset's IPs).
+	// PossiblyDecommissioned: inventory entries that match no observed asset;
+	// only computed for a complete run, since "not observed" in a partial run
+	// says nothing.
+	ShadowITCandidates     []string `json:"shadow_it_candidates"`
+	PossiblyDecommissioned []string `json:"possibly_decommissioned"`
 }
 
 func (c Changes) normalised() Changes {
@@ -136,6 +152,12 @@ func (c Changes) normalised() Changes {
 	}
 	if c.ResolvedFindings == nil {
 		c.ResolvedFindings = []FindingRef{}
+	}
+	if c.ShadowITCandidates == nil {
+		c.ShadowITCandidates = []string{}
+	}
+	if c.PossiblyDecommissioned == nil {
+		c.PossiblyDecommissioned = []string{}
 	}
 	return c
 }
@@ -267,8 +289,46 @@ func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 	sortRefs(ch.ExistingFindings)
 	sortRefs(ch.ResolvedFindings)
 
+	if opts.Inventory != nil {
+		reconcile(&ch, cur, opts)
+	}
+
 	res.Changes = ch.normalised()
 	return res
+}
+
+// reconcile fills the two inventory reconciliation lists from the observed
+// assets of the current run.
+func reconcile(ch *Changes, cur map[string]Asset, opts DiffOptions) {
+	inv := map[string]bool{}
+	for _, e := range opts.Inventory {
+		if k, _, ok := NormalizeHost(e); ok {
+			inv[k] = true
+		}
+	}
+	seen := map[string]bool{}
+	for _, key := range sortedKeys(cur) {
+		a := cur[key]
+		seen[key] = true
+		matched := inv[key]
+		for _, ip := range a.IPs {
+			if k, _, ok := NormalizeHost(ip); ok {
+				seen[k] = true
+				matched = matched || inv[k]
+			}
+		}
+		if !matched {
+			ch.ShadowITCandidates = append(ch.ShadowITCandidates, key)
+		}
+	}
+	if !opts.Complete {
+		return
+	}
+	for _, k := range sortedKeys(inv) {
+		if !seen[k] {
+			ch.PossiblyDecommissioned = append(ch.PossiblyDecommissioned, k)
+		}
+	}
 }
 
 func ref(f Finding) FindingRef {

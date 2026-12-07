@@ -12,8 +12,9 @@ All notable changes to this project are documented in this file. The format is b
   per-schedule `Limits` validated against hard ceilings in code, the scope `Guard` (owned, candidate or excluded;
   exclusions win; a name is owned only if under a seed domain and every resolved address is in an owned CIDR; one
   resolve, the checked address is the one to dial; redirect-hop re-check), a token-bucket `Limiter` and a per-host
-  circuit `Breaker` on an injectable clock, the severity floor and KEV/CVE flag model, `asm.Diff` and the JSON shapes
-  of `assets.json`, `findings.json` and `changes.json`.
+  circuit `Breaker` on an injectable clock, the severity floor and KEV/CVE flag model, `asm.Diff` (including the
+  optional inventory reconciliation lists) and the JSON shapes of `assets.json`, `findings.json` and `changes.json`.
+  A redirect hop that carries userinfo is refused, so a target cannot make the client send credentials.
 - Assumptions taken from the ADR where the owner has not answered: severity is a code floor the model cannot move
   (open question 8), an asset is removed after 2 consecutive complete runs without it (open question 15, a parameter),
   a partial run never resolves findings or removes assets. The hard ceilings, the finding class list and the

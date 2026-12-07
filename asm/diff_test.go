@@ -406,7 +406,7 @@ func TestJSONShapes(t *testing.T) {
 	}
 	for _, k := range []string{"initial", "complete", "removal_after_runs", "new_assets", "removed_assets", "pending_removal",
 		"ownership_changes", "opened_ports", "closed_ports", "version_changes", "certificate_changes",
-		"new_findings", "existing_findings", "resolved_findings"} {
+		"new_findings", "existing_findings", "resolved_findings", "shadow_it_candidates", "possibly_decommissioned"} {
 		if cm[k] == nil {
 			t.Errorf("changes.json lacks or nulls %q", k)
 		}

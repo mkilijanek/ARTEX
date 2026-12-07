@@ -88,7 +88,13 @@ func (l *Limiter) host(h string, now time.Time) *hostLimiter {
 // bucket (waiting at most maxWait). The returned release function must be
 // called when the request finished. On error nothing is held and no token is
 // consumed.
+//
+// host is normalised with NormalizeHost, so case, a trailing dot and the IPv6
+// bracket or mapped forms share one bucket. Keying by name versus by checked
+// IP (two vhosts on one IP, a name and its IP literal) is NOT decided here; it
+// is left to phase 4, where the active tools are written.
 func (l *Limiter) Acquire(ctx context.Context, host string, maxWait time.Duration) (release func(), err error) {
+	host = hostKey(host)
 	l.mu.Lock()
 	hl := l.host(host, l.clock.Now())
 	l.mu.Unlock()
