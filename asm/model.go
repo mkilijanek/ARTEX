@@ -1,0 +1,205 @@
+package asm
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+)
+
+// Ownership values stored in assets.json (issue: candidates are recorded with
+// `ownership: unverified`).
+const (
+	OwnershipOwned      = "owned"
+	OwnershipUnverified = "unverified"
+)
+
+// FindingStatus is the status field of findings.json. It is computed by Diff,
+// never stated by the model (ADR 4.4).
+type FindingStatus string
+
+const (
+	StatusNew      FindingStatus = "new"
+	StatusExisting FindingStatus = "existing"
+	StatusResolved FindingStatus = "resolved"
+)
+
+// Port is one observed service endpoint on an asset.
+type Port struct {
+	Port    int    `json:"port"`
+	Proto   string `json:"proto"` // "tcp"
+	Service string `json:"service,omitempty"`
+	Version string `json:"version,omitempty"`
+}
+
+func (p Port) key() string { return fmt.Sprintf("%d/%s", p.Port, strings.ToLower(p.proto())) }
+func (p Port) proto() string {
+	if p.Proto == "" {
+		return "tcp"
+	}
+	return p.Proto
+}
+
+// TLSInfo is the certificate and protocol data of the TLS inspection.
+type TLSInfo struct {
+	Fingerprint string    `json:"fingerprint,omitempty"` // SHA-256 of the leaf certificate
+	Issuer      string    `json:"issuer,omitempty"`
+	Subject     string    `json:"subject,omitempty"`
+	SANs        []string  `json:"sans,omitempty"`
+	NotAfter    time.Time `json:"not_after,omitzero"`
+	Protocols   []string  `json:"protocols,omitempty"`
+	Ciphers     []string  `json:"ciphers,omitempty"`
+}
+
+// HTTPInfo is the capped HTTP fingerprint (no bodies are kept).
+type HTTPInfo struct {
+	Status    int               `json:"status,omitempty"`
+	Title     string            `json:"title,omitempty"`
+	Server    string            `json:"server,omitempty"`
+	Headers   map[string]string `json:"headers,omitempty"`
+	Redirects []string          `json:"redirects,omitempty"`
+}
+
+// Asset is one entry of assets.json. Host is a lower-case name or an IP
+// literal. FirstSeen/LastSeen are carried over by Diff.
+//
+// MissedRuns is bookkeeping for the removal rule (see Diff): the number of
+// consecutive complete runs that did not observe the asset. It is omitted
+// while zero, so ordinary entries match the issue's shape.
+type Asset struct {
+	Host       string    `json:"host"`
+	IPs        []string  `json:"ips"`
+	Ownership  string    `json:"ownership"`
+	Ports      []Port    `json:"ports"`
+	TLS        *TLSInfo  `json:"tls,omitempty"`
+	HTTP       *HTTPInfo `json:"http,omitempty"`
+	FirstSeen  time.Time `json:"first_seen"`
+	LastSeen   time.Time `json:"last_seen"`
+	MissedRuns int       `json:"missed_runs,omitempty"`
+}
+
+// Key is the identity of an asset across runs.
+func (a Asset) Key() string {
+	h, _, ok := NormalizeHost(a.Host)
+	if !ok {
+		return strings.ToLower(strings.TrimSpace(a.Host))
+	}
+	return h
+}
+
+// Finding is one object of findings.json, field for field as in the issue.
+// ID is the fingerprint (see Fingerprint), which is how Diff matches a finding
+// across runs. Status is set by Diff, severity and kev by Assess.
+type Finding struct {
+	ID             string        `json:"id"`
+	Asset          string        `json:"asset"`
+	Severity       Severity      `json:"severity"`
+	Title          string        `json:"title"`
+	Evidence       string        `json:"evidence"`
+	CVE            []string      `json:"cve"`
+	KEV            bool          `json:"kev"`
+	Status         FindingStatus `json:"status"`
+	Recommendation string        `json:"recommendation"`
+	TicketSummary  string        `json:"ticket_summary"`
+}
+
+// Fingerprint is the ADR 4.4 finding identity: sha256(asset_key | class |
+// stable_detail), hex encoded. The parts are joined with a NUL byte so no
+// choice of detail text can make two different triples collide. assetKey is
+// normalised like Asset.Key. stableDetail must not contain anything that
+// changes between runs (timestamps, banners with build dates, ...); choosing
+// it is the caller's job.
+func Fingerprint(assetKey string, class FindingClass, stableDetail string) string {
+	k, _, ok := NormalizeHost(assetKey)
+	if !ok {
+		k = strings.ToLower(strings.TrimSpace(assetKey))
+	}
+	sum := sha256.Sum256([]byte(k + "\x00" + string(class) + "\x00" + stableDetail))
+	return hex.EncodeToString(sum[:])
+}
+
+// Snapshot is the inventory of one run: the content of assets.json and
+// findings.json. As a baseline it is the ADR's "baseline.json view": built by
+// code from the previous complete run's two artifacts, never stored separately.
+type Snapshot struct {
+	Assets   []Asset   `json:"assets"`
+	Findings []Finding `json:"findings"`
+}
+
+// ParseSnapshot builds the baseline view from the raw bytes of a run's
+// assets.json and findings.json. Empty input means an empty list (first run).
+func ParseSnapshot(assetsJSON, findingsJSON []byte) (Snapshot, error) {
+	var s Snapshot
+	if len(bytes.TrimSpace(assetsJSON)) > 0 {
+		if err := strictUnmarshal(assetsJSON, &s.Assets); err != nil {
+			return Snapshot{}, fmt.Errorf("assets.json: %w", err)
+		}
+	}
+	if len(bytes.TrimSpace(findingsJSON)) > 0 {
+		if err := strictUnmarshal(findingsJSON, &s.Findings); err != nil {
+			return Snapshot{}, fmt.Errorf("findings.json: %w", err)
+		}
+	}
+	for i := range s.Findings {
+		if !s.Findings[i].Status.valid() && s.Findings[i].Status != "" {
+			return Snapshot{}, fmt.Errorf("findings.json: finding %q has unknown status %q", s.Findings[i].ID, s.Findings[i].Status)
+		}
+	}
+	return s, nil
+}
+
+func (s FindingStatus) valid() bool {
+	return s == StatusNew || s == StatusExisting || s == StatusResolved
+}
+
+func strictUnmarshal(data []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if dec.More() {
+		return errors.New("trailing data after JSON value")
+	}
+	return nil
+}
+
+// MarshalAssets renders assets.json: a JSON array sorted by host, never null.
+func MarshalAssets(assets []Asset) ([]byte, error) {
+	out := make([]Asset, len(assets))
+	copy(out, assets)
+	for i := range out {
+		if out[i].IPs == nil {
+			out[i].IPs = []string{}
+		}
+		if out[i].Ports == nil {
+			out[i].Ports = []Port{}
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Key() < out[j].Key() })
+	return json.MarshalIndent(out, "", "  ")
+}
+
+// MarshalFindings renders findings.json: a JSON array sorted by id, never
+// null, with cve never null.
+func MarshalFindings(findings []Finding) ([]byte, error) {
+	out := make([]Finding, len(findings))
+	copy(out, findings)
+	for i := range out {
+		if out[i].CVE == nil {
+			out[i].CVE = []string{}
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return json.MarshalIndent(out, "", "  ")
+}
+
+// MarshalChanges renders changes.json.
+func MarshalChanges(c Changes) ([]byte, error) {
+	return json.MarshalIndent(c.normalised(), "", "  ")
+}
