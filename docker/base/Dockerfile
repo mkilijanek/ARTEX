@@ -46,15 +46,15 @@ RUN apt-get update \
 ARG NUCLEI_VERSION=v3.11.1
 ARG NUCLEI_SHA256_AMD64=ea63d4ae232808cd7c6bc00d0142428e231fab59dae01042246097d195835ab6
 ARG NUCLEI_SHA256_ARM64=8044e3d9768ba0a744b2872c1a87e813006f013da97ca9f50f7661a4203bec07
-ARG HTTPX_VERSION=v1.12.0
-ARG HTTPX_SHA256_AMD64=9d8439e8b6c9aa7d1e2314817a392e00d5178da3af5652f7475f88868f418f76
-ARG HTTPX_SHA256_ARM64=fd7b123c1dfbc3d69f19f524e4eebcd6ec06b9a6cbd56813c76f11645197331e
+ARG HTTPX_VERSION=v1.13.0
+ARG HTTPX_SHA256_AMD64=8abb0789135f08b6f22033a3dd0506e5ac921634c938cc6f1f72416ebe76e4ec
+ARG HTTPX_SHA256_ARM64=57884c6a5d04d82eff35ee31a14996536f79ce9b7acccaa39a3d110ce8ab8b7d
 ARG SUBFINDER_VERSION=v2.17.0
 ARG SUBFINDER_SHA256_AMD64=a39c3e5c7a26ef3c430915c4d6cbf7716a00f26769a75e9405aba796142eba37
 ARG SUBFINDER_SHA256_ARM64=24913d49dddc1d3a5e99a4a7580da5be980959b9415b96f52c4f7f4124392190
-ARG KATANA_VERSION=v1.8.0
-ARG KATANA_SHA256_AMD64=cb027ae99d0757061b70c07a15c7a80f62c5a535ab52c4a329f80c4b0a7309d2
-ARG KATANA_SHA256_ARM64=80e269210727a855511ffac8dfb01297b2344742acec71a35e8ba4a67a90f0f2
+ARG KATANA_VERSION=v1.9.0
+ARG KATANA_SHA256_AMD64=143281b738bfc745469447930529c085ac84122cf5c94ed25ed54542f1a8f59f
+ARG KATANA_SHA256_ARM64=363fcda8823f246bab8a3ede695dd4432c22dfd2a5a958ce653e28e32e2e13db
 ARG FFUF_VERSION=v2.3.0
 ARG FFUF_SHA256_AMD64=b2a3c725fcb9da175159682f54d6e9149f2905b00d84d155e7efc5d599975ceb
 ARG FFUF_SHA256_ARM64=e2d712615d53da797ee929006e41f2df5a7960a5353133db9c150ddaa22ae4e8
@@ -63,9 +63,9 @@ ARG DALFOX_SHA256_AMD64=c11cfd2f8261973f0a2a2a1eba5a147ce77712a29acfa6343f9847fb
 ARG DALFOX_SHA256_ARM64=fd56b0b7da2d06868cd73b504f41d21314629feffcd5bdc97718db1c9dd2fa70
 # vulnx is ProjectDiscovery's vulnerability-intelligence CLI, the successor of cvemap
 # (the cvemap repository was renamed; the binary is `vulnx`).
-ARG VULNX_VERSION=v2.0.2
-ARG VULNX_SHA256_AMD64=387abd1c42b0357e1d4257b54528fc38e1d0357b12f05ab12117a4c628a5aaf8
-ARG VULNX_SHA256_ARM64=13c5888dde027b84bd3b6cf69c36c87e1e7aad7e7159bdeeb576f4962dcc1d06
+ARG VULNX_VERSION=v2.1.0
+ARG VULNX_SHA256_AMD64=91a49099d69d18362b6ee3be66776af33a827bad8cbe49e19076fc4536d815b8
+ARG VULNX_SHA256_ARM64=1d50eda75f965c0b9af08f30a7d2509b39d3368e3fbf602ba610e3b789aee87c
 ARG SQLMAP_VERSION=1.10.11
 RUN set -eux; \
     base="https://github.com"; \
@@ -181,7 +181,7 @@ RUN --mount=type=bind,source=check-tools.sh,target=/mnt/check-tools.sh \
     python -m venv /opt/bbot; \
     /opt/bbot/bin/pip install --no-cache-dir "bbot==${BBOT_VERSION}"; \
     ln -s /opt/bbot/bin/bbot /usr/local/bin/bbot; \
-    bbot -y --install-all-deps; \
+    bbot -y --install-all-deps -c modules.gowitness.version=3.2.2 -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0; \
     bbot --version >/dev/null; \
     [ -L "$bh/tools/chrome-linux" ]; \
     find /opt/ms-playwright -type f -perm /6000 -exec chmod ug-s {} +; \
@@ -234,8 +234,8 @@ RUN --mount=type=bind,source=check-tools.sh,target=/mnt/check-tools.sh \
     rm -rf /opt/bbot/lib/python3.12/site-packages/pip /opt/bbot/lib/python3.12/site-packages/pip-* \
       /opt/bbot/bin/pip /opt/bbot/bin/pip3 /opt/bbot/bin/pip3.12; \
     bbot --version >/dev/null; \
-    bbot --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness >/dev/null 2>&1 || true; \
-    bbot --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness --no-color >/tmp/bbot-dry.log 2>&1 || true; \
+    bbot -c modules.gowitness.version=3.2.2 -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0 --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness >/dev/null 2>&1 || true; \
+    bbot -c modules.gowitness.version=3.2.2 -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0 --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness --no-color >/tmp/bbot-dry.log 2>&1 || true; \
     ! grep -qE "Installing|ERRR|CRITICAL" /tmp/bbot-dry.log || { cat /tmp/bbot-dry.log; exit 1; }; \
     rm -rf "$bh/scans" "$bh/logs"; \
     chmod -R a+rX /opt/bbot-home; \
@@ -247,7 +247,7 @@ RUN --mount=type=bind,source=check-tools.sh,target=/mnt/check-tools.sh \
     chown -R -h 30002:30002 "$th"; \
     ( cd /; setpriv --reuid=30002 --regid=30002 --clear-groups --inh-caps=-all --ambient-caps=-all \
         --bounding-set=-all --no-new-privs env -i HOME="$th" PATH="$PATH" \
-        bbot --dry-run --no-deps -y -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness --no-color \
+        bbot -c modules.gowitness.version=3.2.2 -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0 --dry-run --no-deps -y -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness --no-color \
         >/tmp/bbot-tool-dry.log 2>&1 ) || { cat /tmp/bbot-tool-dry.log; exit 1; }; \
     ! grep -qE "Installing|ERRR|CRIT" /tmp/bbot-tool-dry.log || { cat /tmp/bbot-tool-dry.log; exit 1; }; \
     rm -rf "$th/.bbot/scans" "$th/.bbot/logs" "$th/.bbot/temp" "$th/.config" /tmp/*
