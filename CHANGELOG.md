@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Docs: benchmark harness, what it delivers and what needs a live run (Refs #27)
+
+- Documentation only. `docs/token-benchmark.md` maps each requirement of #27 to replay (offline) or live comparison: provider
+  tokens stay separate from the local estimate, cache in replay is simulated, cost is unknown in replay, quality exists only in
+  the live judge, and the `beam:cloud` run is NOT RUN. It says that the replay variants B and C1 to C4 are flag variants of one
+  commit, not the cohorts A, B and C of the issue (cohort A cannot be replayed). It adds a command that runs the replay offline
+  from a clean checkout (disposable PostgreSQL, `scripts/replay/gate.sh`, a report and a row comparison). No cohort is marked as run.
 ### Rollout acceptance: rollback drill and preliminary worker-launch comparison (Refs #33)
 
 - Test and documentation only, no change to the product. `replaytest.TestRollbackDrillOptInFlagsReturnToTheLegacyRequests`
