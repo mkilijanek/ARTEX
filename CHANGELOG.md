@@ -4,6 +4,23 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: ASM schedules, runs and run artifacts: schema and API, phase 2 (ADR 0018, issue 220)
+
+- Migration `5007_asm_schedules.sql` adds `asm_schedules`, `asm_runs` and `asm_run_artifacts` (downgrade-safe: new tables
+  only; guarded drop recipe `rollback-drop-5007.sql`, pin, manifest, reference catalog, expected changes and the upgrade
+  gate count updated). Nothing uses them yet except the API below: there is no scheduler, no run execution, no agent, no
+  tool and no UI.
+- Schedule API (`/api/asm/schedules`, administrator only, bearer header, JSON only): create, list, get, update (PATCH),
+  delete, inventory upload and clear, list runs, plus `/api/asm/runs/{id}`, its artifact list and the artifact download
+  (served as an attachment, never as HTML). Scope and limits are validated by `asm.ParseScope` and `asm.ParseLimits` and
+  stored in their normalised form; cron, time zone and the run window are validated too (`asm/schedule.go`). Artifacts
+  have size caps (16 MiB for `actions.log`, 32 MiB for the others, the inventory 2 MiB).
+- A schedule is created disabled, and the API refuses to enable it (409) while the scheduler is absent
+  (`asmSchedulerAvailable` in `server/asm_api.go`, flipped by the scheduler phase). The authorization record (RoE id,
+  approver, valid-until) is stored; the scheduler will enforce it. Retention defaults to the artifacts of the last 10 runs
+  and the `actions.log` of the last 3 (per-schedule integers; applied by a later phase). Passive discovery only: a
+  `wordlist` in the scope and `wordlist_max` in the limits are refused and never stored.
+
 ### Added: ASM `asm/` package, phase 1 (ADR 0018, issue 220)
 
 - New pure-Go package `asm/` with no database, server, agent, scheduler or UI wiring (nothing calls it yet): the

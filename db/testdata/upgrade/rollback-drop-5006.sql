@@ -5,9 +5,10 @@
 -- It acts only when 5006 is the newest fork migration in the ledger and its row has the name of the shipped file, and
 -- raises, changing nothing, otherwise: restore the pre-upgrade dump then. Loss is limited to the record of who decided an
 -- approval request (the channel and the approver reference); the decisions, their status and their audit JSON stay.
--- Order of the recipes on a database this release started: this file first, then rollback-drop-5005.sql, then
--- rollback-drop-5004.sql, then rollback-drop-5003.sql, then rollback-drop-5002.sql, then rollback-0004-index.sql, then
--- rollback-cleanup-ledger.sql (each of those refuses while 5006 is recorded).
+-- Order of the recipes on a database this release started: rollback-drop-5007.sql first (this file refuses while 5007 is
+-- recorded), then this file, then rollback-drop-5005.sql, then rollback-drop-5004.sql, then rollback-drop-5003.sql, then
+-- rollback-drop-5002.sql, then rollback-0004-index.sql, then rollback-cleanup-ledger.sql (each of those refuses while
+-- 5006 is recorded).
 -- This file is run by db/intercept_actor_migration_test.go.
 BEGIN;
 SELECT pg_advisory_xact_lock(7337741001);

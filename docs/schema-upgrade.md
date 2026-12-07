@@ -303,12 +303,13 @@ error and changes nothing: it **refuses while `0004`, `5002` or `5003` is record
 was edited; then the right way back is the pre-upgrade dump. The next start of the new binary adopts the baseline
 again.
 
-**Order of the recipes.** On a database that this release started (ledger `0001 0002 0003 0004 5001 5002 5003 5004 5005 5006`) run them in
+**Order of the recipes.** On a database that this release started (ledger `0001 0002 0003 0004 5001 5002 5003 5004 5005 5006 5007`) run them in
 this order, each only after the one before it succeeded, and stop at the first one that raises:
 
 | Step | Recipe | Ledger it accepts | What it refuses |
 |---|---|---|---|
-| 0 | drop `5006` (`rollback-drop-5006.sql`, see "Migration 5006") | any ledger whose newest fork version (5000 and above) is `5006` and whose `5006` row has the shipped name; afterwards `1 2 3 4 5001 5002 5003 5004 5005` | a ledger without `5006`, or with `5006` recorded under another name |
+| 0a | drop `5007` (`rollback-drop-5007.sql`, see "Migration 5007") | any ledger whose newest fork version (5000 and above) is `5007` and whose `5007` row has the shipped name; afterwards `1 2 3 4 5001 5002 5003 5004 5005 5006` | a ledger without `5007`, with a fork version above it, or with `5007` recorded under another name |
+| 0 | drop `5006` (`rollback-drop-5006.sql`, see "Migration 5006") | any ledger whose newest fork version (5000 and above) is `5006` and whose `5006` row has the shipped name; afterwards `1 2 3 4 5001 5002 5003 5004 5005` | a ledger without `5006`, with `5007` recorded, or with `5006` recorded under another name |
 | 1 | drop `5005` (`rollback-drop-5005.sql`, see "Migration 5005") | any ledger whose newest fork version (5000 and above) is `5005` and whose `5005` row has the shipped name; on a started database `1 2 3 4 5001 5002 5003 5004 5005`, afterwards `1 2 3 4 5001 5002 5003 5004` | a ledger without `5005`, with a fork version above it, or with `5005` recorded under another name |
 | 2 | drop `5004` (`rollback-drop-5004.sql`, see "Migration 5004") | any ledger whose newest fork version (5000 and above) is `5004` and whose `5004` row has the shipped name; on a started database `1 2 3 4 5001 5002 5003 5004`, afterwards `1 2 3 4 5001 5002 5003` | a ledger without `5004`, with a fork version above it, or with `5004` recorded under another name |
 | 3 | drop `5003` (`rollback-drop-5003.sql`, see "Migration 5003") | any ledger whose newest fork version (5000 and above) is `5003` and whose `5003` row has the shipped name; afterwards `1 2 3 4 5001 5002` | a ledger without `5003`, with a fork version above it (so `5004` recorded), or with `5003` recorded under another name |
@@ -458,7 +459,7 @@ and a config version) and `chat_bridge_chats` (the task a chat selected, a forei
 Issue #9, `docs/chat-bridge.md`. No row is inserted: a new install has no bridge, and a bridge is off until an
 administrator enables it.
 
-- **Ledger.** On the release that added it, a start left nine rows ending with `5005`; the ledger is now ten rows ending with `5006` (see "Migration 5006"). The reference catalog has two more tables
+- **Ledger.** On the release that added it, a start left nine rows ending with `5005`; the ledger is now eleven rows ending with `5007` (see "Migration 5007"). The reference catalog has two more tables
   (67 tables, 28 more lines).
 - **Archive.** Archiving a task keeps its `tasks` row, so the foreign key does not cascade; the archive path deletes
   the task's `chat_bridge_chats` rows itself (`db/task_archives_restore.go`, tested in `TestTaskArchiveDatabaseRoundTrip`).
@@ -482,15 +483,39 @@ not overwritten, because the approvals list filters on it.
 
 - **Downgrade-safe: yes.** Both columns are nullable with no default; older binaries neither read nor write them. A
   binary that does not ship `5006` refuses the database unless it is started with `ARTEX_SCHEMA_ALLOW_NEWER=5006`.
-- **Ledger.** Ten rows after a start, ending with `5006`. The reference catalog has two more column lines and no new
+- **Ledger.** Ten rows on the release that added it, ending with `5006` (eleven now, see "Migration 5007"). The reference catalog has two more column lines and no new
   table.
 - **Drop recipe.** `db/testdata/upgrade/rollback-drop-5006.sql` acts only when `5006` is the newest fork migration under
   its shipped name, drops the two columns and the ledger row in one transaction, and loses only the record of who decided.
-  Run it **first** of all the recipes; the others refuse while `5006` is recorded. Tested by
+  Run it right after the recipe of `5007`; the others refuse while `5006` is recorded. Tested by
   `TestMigrationInterceptActorDropRecipeIsGuardedAndReversible`.
 - **Number.** `5006` was the next free fork number on `main` when this was written. `docs/design-analyst-accounts.md`
   plans `5006_finding_assignee.sql` as the next number; whichever merges second is renumbered, with its pin, manifest entry,
   expected-changes rows, recipe and reference regenerated.
+
+### Migration 5007 (ASM schedules, runs and run artifacts)
+
+`db/migrations/5007_asm_schedules.sql` (first line `-- downgrade-safe: yes: additive (three tables); earlier releases never
+reference them`) creates `asm_schedules`, `asm_runs` and `asm_run_artifacts`, the storage of the ASM working mode
+([ADR 0018](adr/0018-asm-working-mode.md) phase 2, issue #220). Nothing reads or writes them except the schedule and run
+API of `server/asm_api.go`; there is no scheduler and no runner yet, a schedule is created disabled and the API refuses to
+enable it (`asmSchedulerAvailable`). `asm_runs.task_id` references `tasks` with `ON DELETE SET NULL`; the runs of a schedule and
+their artifacts go with the schedule (`ON DELETE CASCADE`). No row is inserted.
+
+- **Downgrade-safe: yes.** A binary that does not ship `5007` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5007`.
+- **Ledger.** Eleven rows after a start, ending with `5007`. The reference catalog has the three tables, their
+  columns, keys, the two indexes on `asm_runs` and the constraints (65 more lines); `expected-changes.json` has one
+  `schema_migrations` row per shape.
+- **Archive.** None of the three tables is archived or restored.
+- **Drop recipe (destructive for the ASM configuration).** `db/testdata/upgrade/rollback-drop-5007.sql` acts only when
+  `5007` is the newest fork migration under its shipped name and drops the three tables and the ledger row in one
+  transaction. Run it **first** of all the recipes; the others refuse while `5007` is recorded. Loss: the schedules (scope,
+  limits, authorization record, uploaded inventory), the run records and the stored run artifacts. Tested by
+  `TestMigrationAsmDropRecipeIsGuardedAndReversible`.
+- **Number.** `5007` was the first free fork number on `main` when this was written (ADR 0018 question 14: the first free
+  number at merge time); an unmerged file that collides is renumbered, with its pin, manifest entry, expected-changes rows,
+  recipe and reference regenerated.
 
 ### Migration 5004 (Signal sidecar)
 

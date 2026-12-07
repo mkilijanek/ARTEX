@@ -28,3 +28,4 @@
 /scripts/sign-release.sh  @mkilijanek
 /db/testdata/upgrade/rollback-drop-5005.sql      @mkilijanek
 /db/testdata/upgrade/rollback-drop-5006.sql      @mkilijanek
+/db/testdata/upgrade/rollback-drop-5007.sql      @mkilijanek
