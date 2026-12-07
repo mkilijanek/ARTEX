@@ -19,6 +19,15 @@ All notable changes to this project are documented in this file. The format is b
   (open question 8), an asset is removed after 2 consecutive complete runs without it (open question 15, a parameter),
   a partial run never resolves findings or removes assets. The hard ceilings, the finding class list and the
   `changes.json` field layout are this package's own choices.
+### Added: automatic detection settings card and attempt count in the UI (Refs #91, #92)
+
+- System Settings has an "Automatic detections" card for `detection_auto`, `detection_auto_after_retest`,
+  `detection_auto_retry` and `detection_auto_max_concurrent` (1 to 4), read and written through `GET`/`PUT /api/settings`.
+  It states that with both triggers on only after-retest applies, that retry is trigger-driven (no timed sweep) with a
+  hard cap of 10 attempts per finding, and that every run is a model session. The card is shown only when the server
+  reports `ARTEX_DETECTION=on`; otherwise a short note says the feature is off and stored values have no effect.
+- The finding's detections panel shows "attempt n of 10" on automatic runs. `auto_attempt` was already in the runs list
+  response, so no server change; nothing agent-facing is touched.
 
 ### Added: who decided an approval request (ADR 0017 phase A0, issue 9)
 
