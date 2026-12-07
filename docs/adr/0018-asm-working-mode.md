@@ -1,6 +1,6 @@
 # ADR 0018: ASM working mode (scheduled external attack surface management)
 
-- **Status:** Proposed (owner reviews). Design only; nothing in this document is built.
+- **Status:** Accepted with the owner decisions of section 13 (2026-12-07); delivered in phases, see section 10.
 - **Date:** 2026-12-07
 - **Issue:** #220 (scheduled work, ASM working mode, prompt template).
 - **Related:** [ADR 0016](0016-isolated-execution-threat-model.md) (E3 background tools, trust boundaries),
@@ -361,3 +361,20 @@ must not enable a schedule before 3 to 6 are in.
     or do you want the analyst-accounts design fixed first?
 15. **Removal semantics.** Report an asset as removed after one complete run without it (the issue), or after N=2
     (this ADR's proposal, to absorb scan noise)?
+
+## 13. Owner decisions (2026-12-07)
+
+The owner answered the questions of section 12: **1 to 15 as the assumptions stated in this ADR, except 13.**
+
+- Q13 (subdomain brute force): **passive discovery only in this release.** No DNS brute force and no wordlist; the tool
+  `asm_subdomain_probe` and the `wordlist_max` limit are not built. Subdomains come from certificate transparency,
+  passive DNS and the seed records. A later ADR may add brute force.
+- Q1 to Q4, Q6 to Q12, Q14, Q15: as assumed in section 12 (model chooses probes with code gating; `scope.yaml` on the
+  schedule; authorisation as a hard gate; one task per run; phases 1 to 8 may ship with the in-process guard; severity is
+  a code floor; one `asm_run_completed` summary; admin-only schedules; summary language is a per-schedule field;
+  migration number is the first free one at merge; an asset is reported removed after two consecutive complete runs).
+- Q5 (retention) and Q10 (run now outside the window) had no stated assumption. Working defaults, open to change: keep
+  the artifacts of the last 10 runs per schedule and drop `actions.log` of runs older than the last 3; "run now" outside
+  the window is allowed only for an admin, after a confirmation, and is recorded in the run.
+- Q7 (CVE and KEV source) was assumed to stay open. Until the owner names a source the guard sets no KEV flag from data;
+  the model may only quote CVE ids found in banners, marked as unverified.
