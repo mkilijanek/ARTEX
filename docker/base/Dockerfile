@@ -183,6 +183,10 @@ RUN --mount=type=bind,source=check-tools.sh,target=/mnt/check-tools.sh \
     ln -s /opt/bbot/bin/bbot /usr/local/bin/bbot; \
     bbot -y --install-all-deps -c modules.gowitness.version=3.2.2 -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0; \
     bbot --version >/dev/null; \
+    # trajan (CI/CD misconfiguration scanner) is installed by --install-all-deps for every bbot module, but no
+    # preset or skill enables it, and its binary carries Critical/High findings from an old Go toolchain (#212).
+    # Remove the binary: a scan that enables the module fails loudly instead of running a vulnerable tool.
+    rm -rf /opt/bbot-home/.bbot/tools/trajan; [ ! -e /opt/bbot-home/.bbot/tools/trajan ]; \
     [ -L "$bh/tools/chrome-linux" ]; \
     find /opt/ms-playwright -type f -perm /6000 -exec chmod ug-s {} +; \
     mv "$bh"/temp/legba-*/legba "$bh/tools/legba"; \

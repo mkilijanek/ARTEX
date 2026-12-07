@@ -149,6 +149,10 @@ RUN set -eux; \
     ln -s /opt/bbot/bin/bbot /usr/local/bin/bbot; \
     bbot -y --install-all-deps -c modules.gowitness.version=3.2.2 -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0; \
     bbot --version >/dev/null; \
+    # trajan (CI/CD misconfiguration scanner) is installed by --install-all-deps for every bbot module, but no
+    # preset or skill enables it, and its binary carries Critical/High findings from an old Go toolchain (#212).
+    # Remove the binary: a scan that enables the module fails loudly instead of running a vulnerable tool.
+    rm -rf /opt/bbot-home/.bbot/tools/trajan; [ ! -e /opt/bbot-home/.bbot/tools/trajan ]; \
     bbot -c modules.gowitness.version=3.2.2 -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0 --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness >/dev/null 2>&1 || true; \
     bbot -c modules.gowitness.version=3.2.2 -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0 --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness --no-color >/tmp/bbot-dry.log 2>&1 || true; \
     ! grep -qE "Installing|ERRR|CRITICAL" /tmp/bbot-dry.log || { cat /tmp/bbot-dry.log; exit 1; }; \
