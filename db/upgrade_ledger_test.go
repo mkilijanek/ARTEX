@@ -97,7 +97,7 @@ func TestUpgradeLedgerFreshOpenAdoptsTheBaselineWithoutEnsure(t *testing.T) {
 			t.Errorf("Open alone did not create %s", table)
 		}
 	}
-	for _, want := range []string{"[migrate] ledger absent: adopting baseline (4)", "[migrate] adopted baseline in", "[migrate] up to date (upstream=0004, fork=5005)"} {
+	for _, want := range []string{"[migrate] ledger absent: adopting baseline (4)", "[migrate] adopted baseline in", "[migrate] up to date (upstream=0004, fork=5006)"} {
 		if !strings.Contains(logs(), want) {
 			t.Errorf("the log has no %q line", want)
 		}

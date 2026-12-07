@@ -43,9 +43,11 @@ func referenceWithoutChatBridges(lines []string) []string {
 	return out
 }
 
-// dropChatBridgeMigration runs the recipe of 5005.
+// dropChatBridgeMigration runs the recipe of 5005, after the recipe of 5006 when that one is on record (it is the
+// newest fork migration on a database this release started).
 func dropChatBridgeMigration(t *testing.T, d *DB) {
 	t.Helper()
+	dropInterceptActorMigrationIfRecorded(t, d)
 	if err := rollbackRunScript(t, d.DB, rollbackDropChatBridgesFile); err != nil {
 		t.Fatalf("the 5005 drop failed (%s)", dbtest.AtomicErrorSummary(err))
 	}
@@ -80,6 +82,7 @@ func TestMigrationChatBridgeDropRecipeIsGuardedAndReversible(t *testing.T) {
 	requireEmbeddedLedger(t, readLedger(t, d.DB))
 	ctx := context.Background()
 	embedded := readLedger(t, d.DB)
+	dropInterceptActorMigrationIfRecorded(t, d) // 5006 is the newest fork migration on a started database
 
 	// A newer fork migration on record: the recipe raises and changes nothing.
 	if _, err := d.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (5999, '5999_future.sql', 'synthetic', $1)`, embedded[0].appliedAt); err != nil {

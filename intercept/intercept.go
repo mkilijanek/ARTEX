@@ -706,8 +706,13 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 
 var ErrAlreadyDecided = errors.New("approval already decided or does not exist; please refresh the list")
 
-// Decide resolves a pending request. Called by the HTTP decide endpoint.
-func (i *Interceptor) Decide(pendingID int64, allowed bool) error {
+// Decide resolves a pending request on behalf of a person. The actor (the web, or a chat approver) is recorded on the
+// row in the same statement that settles it. An actor that does not fit its channel is refused with ErrBadActor and the
+// request stays pending. Called by the HTTP decide endpoint.
+func (i *Interceptor) Decide(pendingID int64, allowed bool, actor Actor) error {
+	if err := actor.validate(); err != nil {
+		return err
+	}
 	status := "denied"
 	if allowed {
 		status = "allowed"
@@ -716,7 +721,7 @@ func (i *Interceptor) Decide(pendingID int64, allowed bool) error {
 	if allowed {
 		action, reason = "allow", "user approved execution"
 	}
-	resolved, err := i.db.ResolveIntercept(pendingID, status, action, reason)
+	resolved, err := i.db.ResolveInterceptBy(pendingID, status, action, reason, db.InterceptActor{Via: actor.Via, ApproverRef: actor.ApproverRef})
 	if err != nil {
 		return err
 	}

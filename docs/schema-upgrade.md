@@ -303,17 +303,18 @@ error and changes nothing: it **refuses while `0004`, `5002` or `5003` is record
 was edited; then the right way back is the pre-upgrade dump. The next start of the new binary adopts the baseline
 again.
 
-**Order of the recipes.** On a database that this release started (ledger `0001 0002 0003 0004 5001 5002 5003 5004 5005`) run them in
+**Order of the recipes.** On a database that this release started (ledger `0001 0002 0003 0004 5001 5002 5003 5004 5005 5006`) run them in
 this order, each only after the one before it succeeded, and stop at the first one that raises:
 
 | Step | Recipe | Ledger it accepts | What it refuses |
 |---|---|---|---|
-| 0 | drop `5005` (`rollback-drop-5005.sql`, see "Migration 5005") | any ledger whose newest fork version (5000 and above) is `5005` and whose `5005` row has the shipped name; on a started database `1 2 3 4 5001 5002 5003 5004 5005`, afterwards `1 2 3 4 5001 5002 5003 5004` | a ledger without `5005`, with a fork version above it, or with `5005` recorded under another name |
-| 1 | drop `5004` (`rollback-drop-5004.sql`, see "Migration 5004") | any ledger whose newest fork version (5000 and above) is `5004` and whose `5004` row has the shipped name; on a started database `1 2 3 4 5001 5002 5003 5004`, afterwards `1 2 3 4 5001 5002 5003` | a ledger without `5004`, with a fork version above it, or with `5004` recorded under another name |
-| 2 | drop `5003` (`rollback-drop-5003.sql`, see "Migration 5003") | any ledger whose newest fork version (5000 and above) is `5003` and whose `5003` row has the shipped name; afterwards `1 2 3 4 5001 5002` | a ledger without `5003`, with a fork version above it (so `5004` recorded), or with `5003` recorded under another name |
-| 3 | drop `5002` (`rollback-drop-5002.sql`, see "Migration 5002") | any ledger whose newest fork version (5000 and above) is `5002` and whose `5002` row has the shipped name; afterwards `1 2 3 4 5001` | a ledger without `5002`, with a fork version above it (so `5003` or `5004` recorded), or with `5002` recorded under another name |
-| 4 | `0004` (`rollback-0004-index.sql`) | exactly `1 2 3 4 5001`, `0004` under the shipped name; afterwards `1 2 3 5001` | `5002`, `5003` or `5004` recorded, `0004` not recorded, or anything else |
-| 5 | ledger cleanup (`rollback-cleanup-ledger.sql`) | exactly `1 2 3 5001`; afterwards no ledger table | `0004`, `5002`, `5003` or `5004` recorded, or anything else |
+| 0 | drop `5006` (`rollback-drop-5006.sql`, see "Migration 5006") | any ledger whose newest fork version (5000 and above) is `5006` and whose `5006` row has the shipped name; afterwards `1 2 3 4 5001 5002 5003 5004 5005` | a ledger without `5006`, or with `5006` recorded under another name |
+| 1 | drop `5005` (`rollback-drop-5005.sql`, see "Migration 5005") | any ledger whose newest fork version (5000 and above) is `5005` and whose `5005` row has the shipped name; on a started database `1 2 3 4 5001 5002 5003 5004 5005`, afterwards `1 2 3 4 5001 5002 5003 5004` | a ledger without `5005`, with a fork version above it, or with `5005` recorded under another name |
+| 2 | drop `5004` (`rollback-drop-5004.sql`, see "Migration 5004") | any ledger whose newest fork version (5000 and above) is `5004` and whose `5004` row has the shipped name; on a started database `1 2 3 4 5001 5002 5003 5004`, afterwards `1 2 3 4 5001 5002 5003` | a ledger without `5004`, with a fork version above it, or with `5004` recorded under another name |
+| 3 | drop `5003` (`rollback-drop-5003.sql`, see "Migration 5003") | any ledger whose newest fork version (5000 and above) is `5003` and whose `5003` row has the shipped name; afterwards `1 2 3 4 5001 5002` | a ledger without `5003`, with a fork version above it (so `5004` recorded), or with `5003` recorded under another name |
+| 4 | drop `5002` (`rollback-drop-5002.sql`, see "Migration 5002") | any ledger whose newest fork version (5000 and above) is `5002` and whose `5002` row has the shipped name; afterwards `1 2 3 4 5001` | a ledger without `5002`, with a fork version above it (so `5003` or `5004` recorded), or with `5002` recorded under another name |
+| 5 | `0004` (`rollback-0004-index.sql`) | exactly `1 2 3 4 5001`, `0004` under the shipped name; afterwards `1 2 3 5001` | `5002`, `5003` or `5004` recorded, `0004` not recorded, or anything else |
+| 6 | ledger cleanup (`rollback-cleanup-ledger.sql`) | exactly `1 2 3 5001`; afterwards no ledger table | `0004`, `5002`, `5003` or `5004` recorded, or anything else |
 
 Steps 3 and 4 are only needed to go back without the override; 0.5.14m and older start with none of them. A
 database that has `5002` but not `0004` (it never ran a release with the index) skips step 3. A database whose
@@ -457,7 +458,7 @@ and a config version) and `chat_bridge_chats` (the task a chat selected, a forei
 Issue #9, `docs/chat-bridge.md`. No row is inserted: a new install has no bridge, and a bridge is off until an
 administrator enables it.
 
-- **Ledger.** After a start the ledger holds nine rows and ends with `5005`. The reference catalog has two more tables
+- **Ledger.** On the release that added it, a start left nine rows ending with `5005`; the ledger is now ten rows ending with `5006` (see "Migration 5006"). The reference catalog has two more tables
   (67 tables, 28 more lines).
 - **Archive.** Archiving a task keeps its `tasks` row, so the foreign key does not cascade; the archive path deletes
   the task's `chat_bridge_chats` rows itself (`db/task_archives_restore.go`, tested in `TestTaskArchiveDatabaseRoundTrip`).
@@ -466,10 +467,30 @@ administrator enables it.
   `ARTEX_SCHEMA_ALLOW_NEWER=5005`.
 - **Drop recipe (destructive for the chat bridge configuration).** `db/testdata/upgrade/rollback-drop-5005.sql` acts
   only when `5005` is the newest fork migration under its shipped name, and drops the two tables and the ledger row in
-  one transaction. Run it **first** of all the recipes (see "Order of the recipes"); all the others refuse while `5005`
+  one transaction. Run it after the recipe of `5006`, which is recorded above it on a database this release started (see "Order of the recipes"); all the others refuse while `5005`
   is recorded. Tested by `TestMigrationChatBridgeDropRecipeIsGuardedAndReversible`; the older recipes' tests run it first.
 - **Number.** `5005` was the next free fork number on `main` when this was written; an unmerged file that collides is
   renumbered, with its pin, manifest entry, expected-changes rows, recipe and reference regenerated.
+
+### Migration 5006 (who decided an approval)
+
+`db/migrations/5006_intercept_decision_actor.sql` adds two nullable text columns to `intercept_pending`, `decided_via`
+(`web`, `chat:signal`, `chat:signal-group`) and `approver_ref` (for a chat, a keyed hash of the approver's account UUID,
+never a phone number). Phase A0 of [ADR 0017](adr/0017-signal-inbound-chat-bridge.md): a remote approval must be
+attributable before any chat can decide anything. `decision_source` keeps its meaning (what created the decision) and is
+not overwritten, because the approvals list filters on it.
+
+- **Downgrade-safe: yes.** Both columns are nullable with no default; older binaries neither read nor write them. A
+  binary that does not ship `5006` refuses the database unless it is started with `ARTEX_SCHEMA_ALLOW_NEWER=5006`.
+- **Ledger.** Ten rows after a start, ending with `5006`. The reference catalog has two more column lines and no new
+  table.
+- **Drop recipe.** `db/testdata/upgrade/rollback-drop-5006.sql` acts only when `5006` is the newest fork migration under
+  its shipped name, drops the two columns and the ledger row in one transaction, and loses only the record of who decided.
+  Run it **first** of all the recipes; the others refuse while `5006` is recorded. Tested by
+  `TestMigrationInterceptActorDropRecipeIsGuardedAndReversible`.
+- **Number.** `5006` was the next free fork number on `main` when this was written. `docs/design-analyst-accounts.md`
+  plans `5006_finding_assignee.sql` as the next number; whichever merges second is renumbered, with its pin, manifest entry,
+  expected-changes rows, recipe and reference regenerated.
 
 ### Migration 5004 (Signal sidecar)
 

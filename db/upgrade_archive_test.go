@@ -81,8 +81,11 @@ var archiveKnownRestoreDiffs = []string{
 // checked separately (TestUpgradeArchiveRestoresAfterSchemaUpgrade). The test pins them
 // exactly, as it does archiveKnownRestoreDiffs.
 //   - findings.ticket_id: added by db/schema.sql:1149 (startup).
+//   - intercept_pending.approver_ref and decided_via: added by migration 5006 (startup).
 var archiveKnownUpgradeDiffs = []string{
 	"table findings: column ticket_id added",
+	"table intercept_pending: column approver_ref added",
+	"table intercept_pending: column decided_via added",
 }
 
 // archiveTableDigests keeps the tables of the snapshot (minus the new table
