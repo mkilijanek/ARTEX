@@ -168,6 +168,29 @@ func compactWorkerLaunchEnabled() bool {
 	return false
 }
 
+// workerAssetProjectionEnabled reports whether the bounded asset projection
+// (projectAssets) replaces the raw asset JSON appended to the worker system prompt
+// for an intent's asset_ids. It is the OR of three independent switches, so the
+// dedicated ARTEX_WORKER_ASSETS switch can only ever add bounding, never remove it:
+//   - ARTEX_WORKER_ASSETS=1 (issue #2 on its own, regardless of the other two),
+//   - the compact worker launch (ARTEX_WORKER_CONTEXT=1, passed as compact),
+//   - ARTEX_BOUNDED_CONTEXT=1.
+//
+// With all three off the legacy raw asset JSON is kept byte for byte. Unset, empty
+// or unrecognised ARTEX_WORKER_ASSETS values mean off.
+func workerAssetProjectionEnabled(compact bool) bool {
+	return workerAssetsEnabled() || compact || boundedContextEnabled()
+}
+
+// workerAssetsEnabled reads only the dedicated asset switch.
+func workerAssetsEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_WORKER_ASSETS"))) {
+	case "1", "true", "on", "yes":
+		return true
+	}
+	return false
+}
+
 // addWorkerDependencyEvidence loads, by id, the facts and findings the assigned
 // intent depends on: its direct parents and everything it or a parent intent
 // yielded. The overview's recent_facts/finding_list are task-wide newest-first

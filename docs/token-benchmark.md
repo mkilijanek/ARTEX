@@ -174,7 +174,7 @@ they are bytes, not tokens.
 | `ARTEX_BOUNDED_CONTEXT` 1 vs 0 | as A, plus planner snapshot/resync counts | NOT RUN | #17–#20 |
 | `ARTEX_CACHE_PREFIX` 1 vs 0 | cache read/write tokens, cost | NOT RUN | #22 |
 | `ARTEX_COMPACTION_MEMO` 1 vs 0 | summary calls, memo hits, cost | NOT RUN | #21 |
-| `ARTEX_WORKER_CONTEXT` 1 vs 0 | task success, duplicate findings, facts recorded, turns per intent, tokens | NOT RUN | #1, #2, #33 |
+| `ARTEX_WORKER_CONTEXT` 1 vs 0 | task success, duplicate findings, facts recorded, turns per intent, tokens | PRELIMINARY, confounded, n=2 legacy / n=1 compact (v0.8.4m): input tokens -29 %, calls -22 %, turns per intent -19 %; quality equivalence NOT shown; pre-registered protocol NOT RUN. See [rollout-acceptance.md](rollout-acceptance.md) | #1, #2, #33 |
 | `ARTEX_DATA_ENVELOPE` 1 vs 0 | tokens per planner round and worker launch | NOT RUN (fixture bytes only) | - |
 | `ARTEX_UNTRUSTED_BOUNDARY` 1 vs 0 | tokens per tool result (summary trust rules apply in both modes) | NOT RUN | - |
 | Live Ollama | protocol, usage reporting, task outcome | NOT RUN (mock protocol tests only) | #33 |
