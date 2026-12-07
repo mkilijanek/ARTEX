@@ -355,7 +355,7 @@ runs (sections 2 to 4).
 | `llmreplay` | Package: the fixture format `artex.llmreplay/v1`, its strict loader, the safety linter, the wire server for the `openai-chat` and `anthropic-messages` dialects, scripted faults, observations and the report row `artex.replay-report/v1`. Standard library only; it opens no outbound connection and starts no process. |
 | `llmreplay/cmd/llmreplay` | The standalone binary: serves one fixture (section 5) and has the `rows-from-sql` and `compare` subcommands (section 1). Not part of the release build or the image. |
 | `replaytest` | Drives real ARTEX code through its normal provider construction against the replay server, so the provider adapters are inside what is measured. Holds the scenario tests, the variant table and the size ceilings. More scenarios are the `TestScenario*` tests of `./agent` and the `TestScn*` tests of `./server`. |
-| `scripts/replay/gate.sh` | Runs all of the above with `go test -json` and fails on any skip or failure, on fewer passed top-level tests than its floor (`MIN_REPLAY_TESTS`, 236), on a missing required test, or when the run takes 300 s or longer. |
+| `scripts/replay/gate.sh` | Runs all of the above with `go test -json` and fails on any skip or failure, on fewer passed top-level tests than its floor (`MIN_REPLAY_TESTS`, 237), on a missing required test, or when the run takes 300 s or longer. |
 
 ### Running it
 
