@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { CpuIcon, FlaskConicalIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
+import { CpuIcon, FlaskConicalIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon, ShieldCheckIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -13,7 +13,9 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
+import { autoModeNote, DETECTION_AUTO_ATTEMPT_CAP, DETECTION_AUTO_MAX_LIMIT, parseAutoMax } from "@/lib/detection-auto-settings";
 import type { Settings } from "@/lib/types";
+import { useDetectionEnabled } from "@/lib/use-detection-enabled";
 
 import { UserAgentCard } from "./user-agent-card";
 
@@ -43,6 +45,13 @@ export default function SystemSettingsPage() {
   const [injectWorker, setInjectWorker] = React.useState(true);
   // Experimental: noa context compaction (off by default).
   const [noaCompaction, setNoaCompaction] = React.useState(false);
+  // Automatic detection trigger (issue 92); the card exists only with ARTEX_DETECTION=on.
+  const detectionEnabled = useDetectionEnabled();
+  const [detAuto, setDetAuto] = React.useState(false);
+  const [detAfterRetest, setDetAfterRetest] = React.useState(false);
+  const [detRetry, setDetRetry] = React.useState(false);
+  const [detMax, setDetMax] = React.useState("1");
+  const [savingDet, setSavingDet] = React.useState(false);
   // Pure frontend preference: bypasses /api/settings, reads and writes localStorage directly.
   const sendMode = useChatSendMode();
 
@@ -63,7 +72,46 @@ export default function SystemSettingsPage() {
     setInjectPlanner(s.constraints_inject_planner !== false);
     setInjectWorker(s.constraints_inject_worker !== false);
     setNoaCompaction(!!s.noa_compaction);
+    setDetAuto(!!s.detection_auto);
+    setDetAfterRetest(!!s.detection_auto_after_retest);
+    setDetRetry(!!s.detection_auto_retry);
+    setDetMax(String(s.detection_auto_max_concurrent ?? 1));
   }, []);
+
+  const saveDetection = (patch: Partial<Settings>, revert: () => void) => {
+    setSavingDet(true);
+    api
+      .setSettings(patch)
+      .then((s) => {
+        apply(s);
+        toast.success("Saved the automatic detection settings");
+      })
+      .catch((e) => {
+        revert();
+        toast.error("Save failed: " + (e as Error).message);
+      })
+      .finally(() => setSavingDet(false));
+  };
+  const toggleDetAuto = (v: boolean) => {
+    setDetAuto(v);
+    saveDetection({ detection_auto: v }, () => setDetAuto(!v));
+  };
+  const toggleDetAfterRetest = (v: boolean) => {
+    setDetAfterRetest(v);
+    saveDetection({ detection_auto_after_retest: v }, () => setDetAfterRetest(!v));
+  };
+  const toggleDetRetry = (v: boolean) => {
+    setDetRetry(v);
+    saveDetection({ detection_auto_retry: v }, () => setDetRetry(!v));
+  };
+  const saveDetMax = () => {
+    const n = parseAutoMax(detMax);
+    if (n === null) {
+      toast.error(`Concurrent automatic runs must be an integer from 1 to ${DETECTION_AUTO_MAX_LIMIT}`);
+      return;
+    }
+    saveDetection({ detection_auto_max_concurrent: n }, () => undefined);
+  };
 
   const saveWorkers = () => {
     const n = Number(workers);
@@ -678,6 +726,102 @@ export default function SystemSettingsPage() {
             </div>
           </CardContent>
         </Card>
+
+        {detectionEnabled === false ? (
+          <Card className="mb-4 break-inside-avoid md:mb-6">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2 text-base">
+                <ShieldCheckIcon className="size-4" />
+                Automatic detections
+              </CardTitle>
+              <CardDescription>
+                Detection engineering is switched off on this server (<code>ARTEX_DETECTION</code> is not <code>on</code>), so these settings are not shown.
+                Stored values stay as they are and have no effect until it is switched on.
+              </CardDescription>
+            </CardHeader>
+          </Card>
+        ) : null}
+
+        {detectionEnabled === true ? (
+          <Card className="mb-4 break-inside-avoid md:mb-6">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2 text-base">
+                <ShieldCheckIcon className="size-4" />
+                Automatic detections
+              </CardTitle>
+              <CardDescription id="detection-auto-description">
+                Start a detection run for a finding without the operator. Both triggers are off by default, and each run is a model session, so it costs tokens.
+                <br />
+                <b>When both triggers are on, only after-retest applies:</b> a run starts only when a retest completes with the verdict reproduced,
+                not when a finding is created. A finding that is false positive, duplicate or ignored is skipped, and a later status change is not retried.
+                <br />
+                <b>Retry is trigger-driven:</b> there is no timed sweep. When the earlier attempts failed or were stopped, the next trigger (in practice a further reproduced
+                retest) starts a new attempt, up to a hard cap of {DETECTION_AUTO_ATTEMPT_CAP} attempts per finding.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-4">
+              <div className="flex items-center justify-between gap-4">
+                <Label htmlFor="detection-auto" className="text-sm font-normal text-muted-foreground">
+                  On new finding {detAuto ? "· on" : "· off"}
+                </Label>
+                <Switch
+                  id="detection-auto"
+                  aria-describedby="detection-auto-description"
+                  checked={detAuto}
+                  disabled={!loaded || savingDet}
+                  onCheckedChange={toggleDetAuto}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-4">
+                <Label htmlFor="detection-auto-after-retest" className="text-sm font-normal text-muted-foreground">
+                  After a reproduced retest {detAfterRetest ? "· on" : "· off"}
+                </Label>
+                <Switch
+                  id="detection-auto-after-retest"
+                  aria-describedby="detection-auto-description"
+                  checked={detAfterRetest}
+                  disabled={!loaded || savingDet}
+                  onCheckedChange={toggleDetAfterRetest}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-4">
+                <Label htmlFor="detection-auto-retry" className="text-sm font-normal text-muted-foreground">
+                  Retry after failed or stopped attempts {detRetry ? "· on" : "· off"}
+                </Label>
+                <Switch
+                  id="detection-auto-retry"
+                  aria-describedby="detection-auto-description"
+                  checked={detRetry}
+                  disabled={!loaded || savingDet}
+                  onCheckedChange={toggleDetRetry}
+                />
+              </div>
+              <p className="text-muted-foreground text-xs">
+                {autoModeNote({ detection_auto: detAuto, detection_auto_after_retest: detAfterRetest, detection_auto_retry: detRetry })}
+              </p>
+              <div className="flex flex-col gap-2">
+                <Label htmlFor="detection-auto-max" className="text-sm font-normal text-muted-foreground">
+                  Concurrent automatic runs (1 to {DETECTION_AUTO_MAX_LIMIT}, default 1). Findings over the limit wait, none is dropped.
+                </Label>
+                <div className="flex items-center gap-2">
+                  <Input
+                    id="detection-auto-max"
+                    type="number"
+                    min={1}
+                    max={DETECTION_AUTO_MAX_LIMIT}
+                    className="w-32 font-mono text-sm"
+                    value={detMax}
+                    disabled={!loaded || savingDet}
+                    onChange={(e) => setDetMax(e.target.value)}
+                  />
+                  <Button onClick={saveDetMax} disabled={!loaded || savingDet}>
+                    Save
+                  </Button>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+        ) : null}
 
         <Card className="mb-4 break-inside-avoid md:mb-6">
           <CardHeader>
