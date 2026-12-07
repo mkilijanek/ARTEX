@@ -4,6 +4,21 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: ASM `asm/` package, phase 1 (ADR 0018, issue 220)
+
+- New pure-Go package `asm/` with no database, server, agent, scheduler or UI wiring (nothing calls it yet): the
+  `scope.yaml` parser and `Scope` model (seed domains, owned CIDRs and ASNs, exclusions, custom ports, wordlist,
+  sensitive paths; private ranges need operator confirmation, loopback, link-local and similar are never owned), the
+  per-schedule `Limits` validated against hard ceilings in code, the scope `Guard` (owned, candidate or excluded;
+  exclusions win; a name is owned only if under a seed domain and every resolved address is in an owned CIDR; one
+  resolve, the checked address is the one to dial; redirect-hop re-check), a token-bucket `Limiter` and a per-host
+  circuit `Breaker` on an injectable clock, the severity floor and KEV/CVE flag model, `asm.Diff` and the JSON shapes
+  of `assets.json`, `findings.json` and `changes.json`.
+- Assumptions taken from the ADR where the owner has not answered: severity is a code floor the model cannot move
+  (open question 8), an asset is removed after 2 consecutive complete runs without it (open question 15, a parameter),
+  a partial run never resolves findings or removes assets. The hard ceilings, the finding class list and the
+  `changes.json` field layout are this package's own choices.
+
 ### Added: who decided an approval request (ADR 0017 phase A0, issue 9)
 
 - `Interceptor.Decide` now takes a decision actor (`intercept.Actor`: the channel `web`, `chat:signal` or
