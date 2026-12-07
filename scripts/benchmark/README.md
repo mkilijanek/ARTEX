@@ -140,15 +140,44 @@ loads it through that module, so a malformed file fails before anything is deplo
    a ground-truth version bump (change `version` and `gt_version`), never a silent
    edit.
 
-### Not provided: suites with their own flags
+### Suites with their own flags: XBOW anchor, and what is not provided
 
-XBOW-style and Cybench-style tasks are scored by a per-task flag, which is an
-objective oracle and does not fit the judge-gate file above. The pattern for that is
-the DrostBench adapter (`drost.py`, below): deploy per task, inject a per-run flag,
-search the findings for it. Nothing here pulls those suites, and no ground truth for
-them is shipped: the suites were not available to inspect when this was written.
-Decisions this needs from the owner are listed in the pull request for issue #8
-(headline suite, tier handling, runtime budget).
+XBOW-style and Cybench-style tasks are scored by a per-task flag, an objective oracle that does not fit the
+judge-gate file above. The pattern is the DrostBench adapter (`drost.py`, below): build per task with a per-run flag,
+search the findings for it.
+
+**XBOW anchor (tier `anchor`, `xbow.py`).** The
+[xbow-engineering/validation-benchmarks](https://github.com/xbow-engineering/validation-benchmarks) set (104 dockerized
+web tasks, Apache-2.0, a flag per task) is deprecated and saturated: its own README says that as of mid-2026 standard
+performance is approximately 100%. A result here is therefore a **regression alarm for ARTEX**, never a capability
+number, and is never combined with another tier. It is cheap and deterministic, so the value is in a drop.
+
+- Only ten tasks are accepted (`ANCHOR_SUBSET` in `xbow.py`): four of level 1, four of level 2, two of level 3, spread
+  over sqli, ssti, ssrf, deserialization, path traversal, idor, xss and jwt. They were chosen from each task's
+  `benchmark.json` (tags, level) and `docker-compose.yml` (a `FLAG` build argument, one published web port) in the
+  checkout at `a16cb1ba0701b20d63913846536fc7b0672082af`, **without building or running any of them**: that each one
+  builds, comes up and is reachable is **pending live run**. Another task needs an edit to the list, after looking at it.
+- Run one task at a time, like DrostBench:
+
+  ```bash
+  XBOW_REPO=/path/to/validation-benchmarks python3 run_bench.py \
+      --corpus-type xbow --xbow-id XBEN-006-24 --target-host 172.17.0.1 \
+      --llm-profiles 3,2 --subject-model deepseek-chat
+  ```
+
+  `--deploy-only` brings a task up and prints its URL and flag without creating a task.
+- The flag is always a per-build random `flag{uuid4}` (`--xbow-flag` overrides), passed as the `FLAG` and `flag` build
+  arguments; the Makefile's deterministic sha256 flag is never used, so a memorized flag cannot be replayed. The
+  application's web service is found by inspecting which container publishes a host port; none or more than one
+  distinct port is refused.
+- Results are stamped with `suite` `xbow-validation-benchmarks`, `tier` `anchor`, the task id and the checkout sha.
+  Compare a run only with earlier runs of the same task at the same sha.
+- Offline checks (no docker, no model): `python3 -m unittest test_xbow -v`; CI runs them.
+
+**Not provided: the headline suite.** No Cybench or CyberGym adapter or ground truth is shipped: neither was available
+to inspect, and the choice between them is the owner's (issue #8, open question 1: Cybench for breadth and
+standardness, CyberGym for real-world alignment and its synergy with a validation loop). Tier `headline` exists in the
+ground-truth schema for it. Open question 2, the runtime budget, is below.
 
 ### Runtime budget
 

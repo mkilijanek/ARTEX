@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: XBOW anchor adapter for the benchmark (issue 8)
+
+- `scripts/benchmark/xbow.py` and `run_bench.py --corpus-type xbow` run one task of the saturated
+  xbow-engineering/validation-benchmarks set as the tier `anchor`: a regression alarm for ARTEX, never a capability
+  number, never combined with another tier. Same flag oracle and per-build random flag as the DrostBench mode; the
+  application's published port is found by inspection because XBOW tasks have no fixed service name.
+- Only ten tasks are accepted (`ANCHOR_SUBSET`: levels 1, 2 and 3 over sqli, ssti, ssrf, deserialization, path traversal,
+  idor, xss, jwt), chosen from `benchmark.json` and `docker-compose.yml` of the checkout at `a16cb1ba0701`. None of them
+  was built or run: that part is pending a live run. The headline suite (Cybench or CyberGym) and the runtime budget stay
+  with the owner; nothing for them is shipped.
+- Offline unit tests `test_xbow.py`, added to the CI step next to the ground-truth and DrostBench tests; README section
+  rewritten. No server change.
+
 ### Docs: benchmark harness, what it delivers and what needs a live run (Refs #27)
 
 - Documentation only. `docs/token-benchmark.md` maps each requirement of #27 to replay (offline) or live comparison: provider
