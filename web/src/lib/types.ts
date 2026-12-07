@@ -784,6 +784,7 @@ export interface FindingDetection {
   conversation_id: number | null;
   path: "engine" | "agent";
   trigger_kind: "manual" | "auto";
+  auto_attempt?: number; // 1 to 10 for an automatic run, 0 for a manual one
   status: DetectionRunStatus;
   phase: string;
   outcome: DetectionOutcome;
@@ -1054,6 +1055,11 @@ export interface Settings {
   // platform's four agent kinds (planner/worker/main agent/chat) have context compression
   // taken over by noa, replacing built-in compaction; read once per run, applying to runs started afterwards.
   noa_compaction?: boolean;
+  // Automatic detection trigger (issue 92). Stored always, acts only with ARTEX_DETECTION=on. After-retest wins when both are on.
+  detection_auto?: boolean; // start a run for each new finding (default off)
+  detection_auto_after_retest?: boolean; // start a run after a reproduced retest (default off)
+  detection_auto_retry?: boolean; // a later trigger may start a new attempt after failed or stopped ones (default off)
+  detection_auto_max_concurrent?: number; // 1 to 4, default 1
   // ---- Vulnerability IM push (channels are a standalone resource, see /api/notify/*; only three global settings live here) ----
   notify_enabled?: boolean; // master push switch, on by default; one-click kill switch for maintenance windows
   notify_public_base_url?: string; // external base URL for vulnerability detail links; empty = messages carry no link

@@ -17,6 +17,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/u
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { api } from "@/lib/api";
+import { autoAttemptLabel } from "@/lib/detection-auto-settings";
 import {
   hitsLabel,
   isNativeVariant,
@@ -280,7 +281,10 @@ export function FindingDetectionPanel({
                       : statusLabels[item.status]}
                   </Badge>
                   <span className="text-muted-foreground text-xs">
-                    #{item.id} · {item.trigger_kind === "auto" ? "automatic · " : ""}
+                    #{item.id} ·{" "}
+                    {item.trigger_kind === "auto"
+                      ? `automatic${autoAttemptLabel(item) ? ` (${autoAttemptLabel(item)})` : ""} · `
+                      : ""}
                     {new Date(item.created_at).toLocaleString()}
                   </span>
                   {item.conversation_id != null ? (
