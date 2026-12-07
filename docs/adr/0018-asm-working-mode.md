@@ -1,0 +1,363 @@
+# ADR 0018: ASM working mode (scheduled external attack surface management)
+
+- **Status:** Proposed (owner reviews). Design only; nothing in this document is built.
+- **Date:** 2026-12-07
+- **Issue:** #220 (scheduled work, ASM working mode, prompt template).
+- **Related:** [ADR 0016](0016-isolated-execution-threat-model.md) (E3 background tools, trust boundaries),
+  [ADR 0015](0015-mcp-servers-in-separate-containers.md), [ADR 0013](0013-task-report-export.md),
+  [ADR 0004](0004-versioned-migrations-stage-2.md), [ADR 0002](0002-data-envelope-and-code-owned-rules.md),
+  [ADR 0001](0001-webfetch-destination-policy.md), [../SANDBOX.md](../SANDBOX.md),
+  [../tool-isolation.md](../tool-isolation.md), [../design-analyst-accounts.md](../design-analyst-accounts.md).
+- **Method:** statements about ARTEX come from files read on `main` at `9e5f2b3a`, cited by path. File and function names
+  were read, not run. Anything not read is marked **(to verify)**. Numbers marked "proposed" are starting values, not
+  measurements.
+
+## 1. Recon: what exists today
+
+| Area | Fact (file) | Consequence for ASM |
+|---|---|---|
+| Triggers | `db/triggers.go` `AgentTrigger`: `interval_sec` plus five event conditions, attached to a **custom agent** only. `server/scheduler.go` `Scheduler.step` calls `fireIntervals`, which calls `Server.StartTriggeredRun` (`server/conversations.go:642`). The only schedule is "every N seconds since `last_fire`": no cron, no time window, no timezone. | Reuse the tick loop and the per-agent queue. A cron plus window schedule is new. |
+| What a fire creates | `runTriggeredRun` makes a **conversation** (`pg.CreateConversation`), not a task. Interval fires have `taskID == 0`. | Findings, assets, scope, notifications and report export are task-keyed, so an ASM run needs a task row (section 3.2). |
+| Built-in agents | `db/db.go` `builtinAgents` (goals, planner, mainagent, worker, auto, pentest) are seeded with `ON CONFLICT (key) DO UPDATE`. The detector is seeded separately (`server/detection_agent.go`, advisory lock `detectorSeedLock`). | The ASM agent is seeded like the detector: own seed, editable prompt, code-owned tools. |
+| Code-enforced tool policy | `agent/restricted_chat.go`: `RestrictedProfile{Tools, Allow, DefaultPrompt}`, registered by agent key with `SetRestrictedToolProfile` (`server/detection_agent.go:60`). `ChatAgent.Chat` takes an early branch (`agent/chat.go:113`), never calls `AugmentTools`, and `newSession` (`agent/session_guard.go`) refuses the session unless the tool names equal the allow list exactly and no SDK option adds a tool (`checkRestrictedOptions`: WebFetch, WebSearch, Skills, Todos, AskUser, Plan, Memory ...). The detector has six tools, none with a run, finding or task argument; the run is resolved from the conversation id (`intercept.ConvIDFromContext`). | This is the exact precedent. The ASM agent is a second restricted profile (key `asm`). Editing the prompt cannot add a tool. |
+| E3 (background tasks) | ADR 0016 E3: the SDK adds `Monitor`, `TaskOutput`, `TaskStop`, `TaskList` unless `DisableBackgroundTasks` is true; `Monitor` runs `bash -c` and is not routed to the runner; PR #197 sets the option in `required` mode. The restricted chat path is one of the three reviewed places that set it. | A restricted profile already closes E3. ASM must not use a base-tools session in any mode. |
+| Sandbox | `ARTEX_SANDBOX=required` (default) runs agent shells in a per-task worker behind a per-task egress proxy with domain/CIDR allow lists and DNS pinning (`docs/SANDBOX.md`). DB-only tools (`report_finding`, `insert_assets`) run in the panel. | ASM tools are Go code in the panel (no shell), so the sandbox does not wrap them. Their egress needs its own guard (section 4.4). |
+| Existing network policy | `agent/webfetch_policy.go`: three checks per destination (initial URL, every redirect hop, dial hook that dials the checked addresses), control-plane denylist, `db.EvaluateEgress`. | Reuse the destination decision and pinning for HTTP probes. |
+| MCP scanners | nmap, nuclei, ffuf, sqlmap, hashcat, medusa and others are MCP servers. The MCP launcher threat model lists nmap out-of-scope scans as unmitigated (`docs/threat-model-mcp-launcher.md` row E3 of that document, a different E3 from ADR 0016: "no per-task L3 control"). | None of them can be in the ASM tool set. ASM gets its own typed, narrow tools. |
+| Scope data | `company_scope` (`db/schema.sql:116`) holds `domain`, `ip`, `cidr`, `icp`, `keyword` per company; `tasks.company_id` links a task to it. No ASN kind, no exclusion list. | Owned domains and CIDRs can come from here; ASNs, exclusions, wordlist and sensitive paths cannot (section 4.2). |
+| Findings | `findings` rows are task-keyed (`task_id`, `asset_ids`, `severity`, `status`, `evidence`, `report`), `node_id` nullable. Notifications: `notify/event.go` `Snapshot.Kind` = `finding_created` / `finding_status_changed`; `server/notifier.go` has realtime and digest steps per channel with a severity filter **(to verify the filter fields in `db` notification channels)**. | New high/critical ASM findings notify through the existing pipeline if they are written as ordinary findings. |
+| Run artifacts | No generic per-task or per-run file store in `db` or `server`. Spill files live under `<data>/spill/<kind>/<id>` (`agent/output_files.go`); report export builds a ZIP in `export-staging` (ADR 0013). | Run artifacts need their own storage (section 6). |
+| UI | `web/src/components/agent-editor.tsx` `AgentTriggersTab` (custom agents only); task list and detail under `web/src/app/(main)/function/tasks`. | New schedule editor and a run history view (section 9). |
+| Migrations | `db/migrations`: `0001`-`0004`, `5001`-`5006`. `5006_intercept_decision_actor.sql` is shipped. `db/schema.sql` is frozen and pinned by `db/schema_gate_test.go`. ADR 0004: fork migrations are numbered on `main` only, never reserved on a branch. | New tables go in a migration, not in `schema.sql`. |
+
+**Migration number collision.** `docs/design-analyst-accounts.md` lines 662 and 787 plan `5006_finding_assignee.sql` as
+"the next free fork number after 5005". That number is now taken on `main` by `5006_intercept_decision_actor.sql`. The
+analyst-accounts design has to be renumbered by its owner. This ADR reserves nothing (ADR 0004): the ASM migration takes
+the first free number at merge time, which is `5007` today, and the same rule applies to every phase below.
+
+## 2. Decision summary
+
+1. ASM is **a new schedule type that creates tasks**, not a custom agent with an interval trigger. The schedule is a new
+   table (`asm_schedules`), evaluated by a new `Scheduler.fireASM` step next to `fireIntervals`.
+2. Each run is **one task** (so findings, assets, notifications and export work) driven by **one restricted agent**,
+   key `asm`, with no task engine (no goals, planner or workers).
+3. Tool policy is **code**: a restricted profile with about a dozen typed tools. There is no shell, no WebFetch, no MCP,
+   no custom tool, no skill. Scope, ownership, rates, user agent and stop conditions are enforced inside the tools. The
+   prompt is advice; it grants nothing.
+4. Everything the issue calls computed (ownership status, `changes.json`, finding `status`, inventory reconciliation,
+   baseline carry-over, severity floor) is computed by **server code**, not by the model.
+5. Run outputs are stored in the database (`asm_run_artifacts`); the previous complete run's `assets.json` and
+   `findings.json` are the next run's baseline.
+
+## 3. Mapping onto existing triggers and agents
+
+### 3.1 Why not "a custom agent plus an interval trigger"
+
+It would work only for a prompt, which the issue forbids as the enforcement mechanism. A custom agent gets the base
+tools through `AugmentTools`; a restricted profile is selected by agent key and cannot be widened by bindings. Triggers
+also carry no scope, no run window, no baseline and no run record. A custom agent's tool bindings are editable in the
+UI; the ASM tool list must not be.
+
+### 3.2 Why a task per run, and what a "task" is here
+
+Findings, assets, company scope, notification events and the ZIP export all hang off `tasks`. A conversation has none
+of them. So `ASMRunner.Start(schedule)` creates a task (name `ASM <schedule> <date>`, `company_id` from the schedule,
+`coverage_enabled=false`) and a conversation for the `asm` agent, and records both in `asm_runs`. The task engine
+(`startTaskEngine`, planner, workers, `reconcileConcurrency`) is **not** started for it. The detector does the same for
+its run: tools resolve the run from the conversation id, never from an argument.
+
+Risk, **(to verify in phase 3)**: every code path that scans tasks by status (queue admission, timeout watcher,
+resume-on-restart, task-create trigger `NewTasksSince`) must skip ASM tasks. Proposed: a lookup `asm_runs.task_id`,
+not a new `tasks` column, so that an older binary after rollback sees an ordinary task row (it may list it, it must not
+start an engine: confirm by reading the resume path before choosing).
+
+### 3.3 Schedule semantics
+
+New in `asm_schedules`: `cron` (5-field), `timezone`, `window_start`, `window_end` (local time, may cross midnight),
+`enabled`. `fireASM` runs each tick (the existing 5 s `tick`) and starts a run when:
+
+- the cron slot since `last_slot` is due, **and** `now` is inside the window, **and** no run of this schedule is active
+  (one at a time; a run still active at the next slot is a `skipped_overlap` row, not a queue);
+- a missed slot (server down) starts at most one run when the server returns inside the window, otherwise a
+  `skipped_window` row. No catch-up burst.
+
+The window end is a hard deadline: the run context is cancelled at `window_end` and the tools refuse any active action
+after it (checked per call, in code). The conversation's own cap comes from `agentRunSeconds(agentKey)`
+(`server/conversations.go:582`); that is per agent, so ASM passes the remaining window as a per-run override
+**(to verify: a small parameter on `runConversationSync`)**.
+
+## 4. Tool policy enforced in code
+
+### 4.1 Profile
+
+Register `agent.SetRestrictedToolProfile("asm", ...)` in a new `server/asm_agent.go`, always (as the detector does), so a
+conversation of this key can never run with another list. `Allow` is the list below. `checkRestrictedOptions` already
+rejects every SDK-added tool. `agent/session_guard_arch_test.go` already covers that `newSession` is the only builder.
+
+| Tool | Class | What it does (all in Go, no subprocess) |
+|---|---|---|
+| `asm_get_context` | read | Scope summary, limits, window end, run mode (first run or not), baseline counts. No secrets. |
+| `asm_get_baseline` | read | Paged baseline (assets, findings of the previous complete run), wrapped as untrusted data (ADR 0002 envelope). |
+| `asm_ct_lookup` | passive | Certificate transparency query for a seed domain (one configured provider). |
+| `asm_dns_query` | passive/light | A, AAAA, CNAME, MX, NS, TXT, CAA for a name. Names must be under a seed domain. |
+| `asm_whois_asn` | passive | RDAP, ASN and BGP prefix lookup. |
+| `asm_dataset_search` | passive | Internet-scan dataset query with a server-held key (Shodan or ZoomEye class). Optional; off without a key. |
+| `asm_subdomain_probe` | light active | DNS resolution of `label.seed` for labels from the **configured** wordlist, capped at `wordlist_max`. The model supplies no labels. |
+| `asm_port_scan` | light active | TCP connect scan (no raw packets, no SYN) of one in-scope IP, ports = configured top-N plus the custom list. Port list is not a parameter. |
+| `asm_service_probe` | light active | Banner read and protocol handshake on an open port found by this run. |
+| `asm_tls_inspect` | light active | Handshake only: certificate chain, SANs, protocol versions, cipher suites. |
+| `asm_http_fingerprint` | light active | One GET of `/` (and `/robots.txt`, `/.well-known/security.txt`), status, title, selected headers, redirect chain re-checked per hop. No body kept beyond a capped title and header set. |
+| `asm_path_check` | light active | One unauthenticated GET per path of the **configured** sensitive-path list. Path is chosen by index into that list, not free text. |
+| `asm_record_asset` | write | Records an observation. Ownership is computed by code (4.2); the model cannot set it. |
+| `asm_record_finding` | write | Records a finding: asset, class (an enum), evidence, CVE ids, recommendation. Severity floor and `kev` come from code (4.3). |
+| `asm_finish_run` | write | Supplies the narrative part of `summary.md` and ends the run. The server composes the rest. |
+
+None of these has a run, task, schedule or target-scope parameter. Hosts and IPs are parameters, and every active tool
+passes through one function, `asmGuard.Check(action, host/ip)`, before any socket is opened.
+
+### 4.2 Allowed versus forbidden, mapped to what ARTEX has
+
+| Forbidden in the issue | How the code makes it impossible, not just discouraged |
+|---|---|
+| Exploitation, payload verification | No tool sends a payload: HTTP tools send fixed GETs, the path list is configured, there is no body or method parameter. No `Bash`, no `WebFetch`, no MCP (`sqlmap_*`, `nuclei_*` are not in `Allow`; `checkToolNames` fails the session otherwise). |
+| Authentication attempts | No credentials argument, no `task_credentials` access, no `hydra`, `medusa` or login tool. The HTTP client never follows a 401 flow and sends no `Authorization`. |
+| Directory or parameter brute force, fuzzing, crawling | `asm_path_check` takes an index into a configured list; `asm_http_fingerprint` fetches only the three fixed paths and does not parse links. `asm_subdomain_probe` uses only the configured wordlist (`wordlist_max` entries, hard cap in code). No `ffuf_*`. |
+| Load or availability impact | Token buckets per host and global (4.5), connect timeout and a per-call deadline, a ceiling on concurrent connections per host. The model cannot change them. |
+| WAF/IDS evasion | One fixed user agent from the schedule (the field is not a tool parameter), no header parameters, no fragmentation (connect scan only), no proxy rotation, no retry-around-block (4.5). |
+| Storing content beyond classification | Response bodies are not stored. Titles and selected headers are capped; evidence strings are capped (proposed 4 KiB each) and scrubbed with the ADR 0013 scrub pipeline. |
+| Leaving scope | `asmGuard` (4.3). |
+
+Allowed passive and light active actions in the issue map one to one to the tools above; "internet-scan datasets via
+provided API keys" is `asm_dataset_search`, held server-side like LLM keys.
+
+### 4.3 Scope enforcement and the "candidate / unverified" rule
+
+New package `asm/` (pure Go, table-tested, no I/O except the injected resolver and dialer):
+
+- `asm.Scope` parsed from `scope.yaml`: seed domains, owned CIDRs, owned ASNs, exclusions (domains, CIDRs, IPs),
+  custom ports, wordlist, sensitive paths. Validated at save: syntax, no
+  private or control-plane ranges in owned CIDRs unless the operator confirms.
+- `Scope.Classify(host) -> {owned | candidate/unverified | excluded}`:
+  1. exclusion list first, for the name and for every resolved IP (a later discovery does not override it);
+  2. **owned** only if the name is a seed domain or a subdomain of one **and** every resolved A/AAAA address lies in an
+     owned CIDR (ASNs are expanded to prefixes at run start by `asm_whois_asn` and the list frozen in the run row);
+  3. an IP literal is owned if inside an owned CIDR;
+  4. everything else, including a name under a seed domain that resolves outside the owned ranges (cloud, CDN, SaaS),
+     is `candidate`, `ownership: unverified`.
+- `asmGuard.Check(action, target)` is called by every `light active` tool. It allows an active action only on `owned`,
+  resolves **once**, and dials exactly the checked address (the pinning pattern of `agent/webfetch_policy.go`), so DNS
+  rebinding does not move a probe out of range. Each redirect hop is classified again; a hop to a non-owned target ends
+  the fetch and logs `skipped: left scope`. It also applies the control-plane denylist (`db.EvaluateEgress`,
+  `TARGET_CONTROL_PLANE`), so a name that resolves to 169.254.169.254 is refused even if an operator listed it.
+- `asm_record_asset` ignores any ownership the model might state: the stored `ownership` is `Classify` of the recorded
+  host at record time. A passive-only discovery that was never classified as owned is stored `candidate`.
+- Every refusal returns a short machine reason to the model (`OUT_OF_SCOPE`, `EXCLUDED`, `HOST_STOPPED`,
+  `RATE_WAIT_TIMEOUT`, `WINDOW_CLOSED`) and is written to `actions.log`.
+
+Defence in depth **(open question 6)**: the tools run in the panel, so the per-task egress proxy of `ARTEX_SANDBOX` does
+not apply. Option: dial through the per-task SOCKS5 proxy, which supports arbitrary TCP (the connect scan) and already
+enforces a CIDR allow list with DNS pinning, with the owned CIDRs as that list. This duplicates the in-process guard on
+purpose: an `asmGuard` bug then still cannot reach a foreign range. Cost: the ASM run needs a per-task proxy container
+and the runner.
+
+### 4.4 Severity and finding status are not the model's
+
+- A code table maps finding classes to a **severity floor**: exposed RDP/SMB/DB port, exposed admin console, exposed
+  `.git`/`.env`/backup path, KEV-listed CVE → critical; expired or untrusted certificate on a served host, TLS 1.0/1.1
+  only, known critical/high CVE → high; and so on, following the issue's severity criteria. The model supplies class,
+  evidence and recommendation; the server sets severity from the table (the model may propose a different value, which
+  is logged and ignored unless the owner says otherwise, **open question 8**).
+- CVE matching and the KEV flag come from a local CVE and KEV dataset, not from the model's memory
+  **(open question 7: which dataset and how it is refreshed)**.
+- `status` (`new`, `existing`, `resolved`) comes from the diff against the baseline, by a fingerprint
+  `sha256(asset_key | class | stable_detail)`. A finding present in the baseline and absent in a complete run is
+  `resolved`; in a partial run it is left as `existing` (not resolved), so a stopped run cannot close findings.
+
+### 4.5 Rate limits, user agent, stop conditions (per-task config)
+
+All in `asm_schedules.limits` (JSONB, validated server-side, hard ceilings in code that config cannot exceed):
+
+```
+{ "rps_per_host": 2, "rps_global": 20, "max_conns_per_host": 2,
+  "user_agent": "ASM-agent/1.0 (+contact)", "wordlist_max": 200, "top_ports": 1000,
+  "run_max_tool_calls": 3000, "run_max_tokens": 2000000,
+  "stop": { "consecutive_5xx": 3, "latency_factor": 5, "waf_block_statuses": [403, 429], "waf_block_count": 3 } }
+```
+
+`user_agent` must be non-empty and contain a contact (validated), and is applied by the one HTTP client constructor.
+Limits are enforced by a shared limiter in `asm/` that **blocks** the tool call until a slot is free (bounded wait, then
+`RATE_WAIT_TIMEOUT`), so the model cannot burst by calling tools in parallel.
+
+Stop conditions are a per-host circuit breaker in code: after N consecutive 5xx, a latency above `latency_factor` times
+the host's first-three-request median, or N WAF-like responses, the host moves to `stopped` for the rest of the run;
+every later active tool call on it returns `HOST_STOPPED`, with no retry path. The breaker state and the reason go to
+`actions.log` and into `summary.md` ("skipped due to stop conditions").
+
+The `asm_` tools pass through the per-run cost limits of ADR 0012 (budget and coverage ledger) **(to verify the hook)**.
+
+## 5. Baseline carry-over
+
+- Source: `asm_run_artifacts` rows `assets.json` and `findings.json` of the latest run of the same schedule with
+  `status='complete'` (a run is complete only if `asm_finish_run` was reached before `window_end`, no host-independent
+  error occurred, and the counters show the discovery phase ran). A partial or failed run never becomes the baseline.
+- First run: baseline is `{"assets":[],"findings":[]}`, `asm_get_context.first_run=true`. `changes.json` then has
+  `initial: true` and lists everything as `new`; the notification rule in section 8 does not alert on assets, only on
+  high/critical findings.
+- Delivery to the model: `asm_get_context` carries counts and the first page; `asm_get_baseline(page)` pages the rest
+  (page size proposed 200 assets). The baseline is stored data from the target (banners, titles, header values) and is
+  fed to the next model as **untrusted data** through the ADR 0002 envelope, not as prompt text. Stored prompt injection
+  that survives from run to run is a real risk of this design (section 11).
+- `baseline.json` is therefore a **view**: built by code from the two artifacts, never stored separately and never
+  writable by the model. The issue's "`baseline.json` of run N+1 = `assets.json` + `findings.json` of run N" holds by
+  construction.
+- `changes.json` is computed by `asm.Diff(baseline, current)` in Go: new and removed assets, opened and closed ports,
+  version changes, certificate changes (fingerprint, expiry, issuer), new, existing and resolved findings. The model
+  never writes it.
+- `inventory_export.csv` is stored on the schedule (size cap 2 MiB, columns `host`/`ip` mapped at upload) and compared in
+  the same `asm.Diff` step: `shadow_it_candidates` and `possibly_decommissioned` are lists in `changes.json`. It is
+  never passed to the model.
+
+## 6. Run artifacts and where they live
+
+New tables (one migration, first free fork number at merge time, header `-- downgrade-safe: yes: new tables only`):
+
+```
+asm_schedules(id, name, enabled, company_id, cron, timezone, window_start, window_end,
+              scope JSONB, limits JSONB, prompt TEXT, inventory BYTEA NULL, inventory_name TEXT,
+              last_slot TIMESTAMPTZ, created_at, updated_at)
+asm_runs(id, schedule_id, task_id, conversation_id, status, started_at, finished_at, window_end,
+         complete BOOL, owned_prefixes JSONB, counters JSONB, stop_reason TEXT)
+asm_run_artifacts(run_id, name, content BYTEA, sha256, size, truncated BOOL, created_at,
+                  PRIMARY KEY (run_id, name))
+```
+
+`asm_run_artifacts.name` is one of `actions.log`, `assets.json`, `findings.json`, `changes.json`, `summary.md`
+(plus `baseline.json` as a generated view on download). They are written by the server at run end (`actions.log` is
+appended during the run through a size-capped buffer, then compressed). Why the database and not `<data>/asm/...`: backup
+and restore already cover it, there is no path-handling surface for the tool user (cf. `agent/output_files.go`), and the
+artifacts are small relative to ordinary activity rows. Caps (proposed): `actions.log` 16 MiB then truncated with a flag,
+the JSON files 32 MiB each; retention by count per schedule (open question 5).
+
+Findings and assets are also written to the normal tables (`findings`, `assets`, with `task_id` = the run's task and
+`worker='asm'`) through the existing `db` insert paths, so the Findings and Assets pages, status workflow, ticket id and
+ADR 0013 export work unchanged. `assets.json` and `findings.json` are exports of this run's rows plus carried-over
+`first_seen`, `last_seen`. The automatic detection trigger (`autoDetect` in `Scheduler.step`) must skip findings with
+`worker='asm'`: they are exposures, not exploited vulnerabilities **(to verify in `NewFindingsSince` and
+`detection_engine.go`)**.
+
+Download: `GET /api/asm/runs/{id}/artifacts/{name}` and a ZIP of the five files (same header-only bearer rule as the ADR
+0013 route).
+
+## 7. Run window, limits and the agent prompt
+
+- The default system prompt is the template of #220, stored as `DefaultPrompt` for the `asm` profile
+  (`agent/asm_prompt.go`), with placeholders (`[organisation]`, `[RoE-ID]`, `[scanner egress IPs]`, `[N]`, `[X]`, `[Y]`,
+  user agent, window, report language) filled at run start from the schedule. The editable copy lives in `asm_schedules.prompt`; empty means the default.
+- Prompt-level text that restates a hard rule (forbidden actions, scope) stays as guidance for the model; section 4 is the
+  enforcement. A prompt edit that deletes a rule changes nothing the model can do.
+- The untrusted-content tail of `restrictedSystem` is appended as for the detector, because every tool result is target
+  data.
+
+## 8. Notification on new high/critical
+
+Findings written as ordinary findings already produce `finding_created` events through the existing notifier
+(`server/notifier.go`), subject to each channel's severity filter and realtime or digest mode. That satisfies "notify on
+new high/critical" with no change, but yields one message per finding. Proposed addition, **phase 5**: one
+`asm_run_completed` event per run, emitted by code only when the run has new `high` or `critical` findings (or ended
+abnormally), carrying schedule name, counts by severity, top three new findings and the run link. It needs an
+extension of `notify/event.go` (`Snapshot` is finding-shaped) and `Notifier.itemFor`. Per-finding events for
+`worker='asm'` can then be suppressed on channels that opt in to the summary **(open question 9)**.
+
+## 9. UI changes
+
+- Task creation (`web/src/app/(main)/function/tasks`): a mode selector "Pentest / ASM". ASM shows the schedule form
+  (cron, timezone, window, scope YAML editor with server-side validation and a dry-run "classify these hosts" box,
+  limits, prompt with "reset to default", inventory CSV upload). It creates an `asm_schedules` row, not a task.
+- A schedule list with next run, last run status, counters, enable switch, "run now" (still subject to the window
+  unless the operator confirms an out-of-window run, **open question 10**).
+- Run history per schedule: status, `complete` flag, counters, links to the task, the five artifacts, and a rendered
+  `changes.json` (new, removed, resolved).
+- ASM tasks carry a badge in the task list and open a read-only run view (no planner or worker panes).
+- No change to `AgentTriggersTab`: ASM is not a custom-agent trigger.
+
+## 10. Phased delivery (small PRs, each mergeable alone)
+
+| # | PR | Content | Acceptance (issue checklist item) | Behaviour change alone |
+|---|---|---|---|---|
+| 1 | `asm/` package | `Scope` parse and `Classify`, `asmGuard`, limiter, circuit breaker, `Diff`, unit and fuzz tests. No server wiring. | Scope rules: exclusion wins, CDN-hosted name is `candidate`, rebinding and redirect-out cases refused. Backs "tool policy blocks ... regardless of prompt" and "rate limits, user agent and stop conditions configurable" (config validation). | none |
+| 2 | Schema and `db` layer | Migration (three tables), CRUD, config validation, API for schedules and runs (no scheduling, no runs). | "Rate limits, fixed user agent and stop conditions configurable per task" (stored and validated). | none (new tables) |
+| 3 | Passive tools and the `asm` profile | `server/asm_agent.go`, `asm_get_context`, `asm_get_baseline`, `asm_ct_lookup`, `asm_dns_query`, `asm_whois_asn`, `asm_record_asset`, `asm_record_finding`, `asm_finish_run`; seeded agent; `Allow` list test mirroring `agent/restricted_chat_test.go`; test that bindings and agent-row edits cannot add a tool. | "Tool policy blocks exploitation / auth / fuzzing tools regardless of prompt": a session with `Bash`, `WebFetch`, any MCP or custom tool bound to `asm` still gets exactly the list. | none until runnable (manual run only) |
+| 4 | Active tools | `asm_subdomain_probe`, `asm_port_scan`, `asm_service_probe`, `asm_tls_inspect`, `asm_http_fingerprint`, `asm_path_check`, behind `asmGuard`; integration tests against local fixture servers (in-range, out-of-range, redirect-out, 5xx storm, slow host). | Scope and stop conditions enforced on real sockets; `actions.log` line per active action. | none (manual run only) |
+| 5 | Run orchestration and artifacts | `server/asm_run.go`: create task and conversation, run, finalise; deterministic artifacts; baseline carry-over; first-run path; partial versus complete; `asm_run_artifacts` download API. | "`baseline.json` of run N+1 = `assets.json` + `findings.json` of run N"; "`actions.log`, `assets.json`, `findings.json`, `changes.json`, `summary.md` stored as run artifacts". Test: two runs against a mutable fixture, assert `changes.json`. | manual "run now" only |
+| 6 | Scheduler | `Scheduler.fireASM`: cron, timezone, window, overlap and missed-slot rules; watermark in `last_slot`; hard stop at window end. | "Scheduler runs ASM tasks on a cron-like schedule within the configured run window". Tests with an injected clock: cross-midnight window, restart inside and outside the window, overlap. | scheduled runs start (feature enabled per schedule) |
+| 7 | Notification | `asm_run_completed` event, suppression option, tests. | "summary notification when there are new high/critical findings". | opt-in per channel |
+| 8 | UI | Mode selector, schedule editor, run history, artifact downloads, default prompt with reset. | "New task mode 'ASM' selectable ... template is the default system prompt (editable)". | UI only |
+| 9 | (optional) egress hardening | Route active tools through the per-task SOCKS5 proxy (open question 6). | Out-of-range dial fails at the proxy even with the guard disabled in a test. | none |
+
+PRs 1 to 5 can land with no scheduled run anywhere. Order 8 can move up after 2 if the owner wants the form early; it
+must not enable a schedule before 3 to 6 are in.
+
+## 11. Risks
+
+1. **A guard bug scans a third party.** The worst failure for an ASM product. Mitigation: one `Check` function used by
+   every active tool, exclusion first, single resolve and pinned dial, redirect re-check, fixture tests for rebinding,
+   CNAME to CDN and IPv6/IPv4-mapped forms, optional proxy layer (phase 9). `asm_record_asset` never trusts model-stated
+   ownership.
+2. **Stored prompt injection across runs.** Banners, titles and certificate fields reach the next run through the
+   baseline. Mitigation: data envelope, no tool can change scope or limits, the tool list is fixed, the model's output
+   (findings) is classified by code. Residual: a poisoned finding text shown to a human in the UI and in notifications
+   (scrub and cap, as in ADR 0013).
+3. **Scope and RoE data are operator input.** A wrong CIDR is an unauthorised scan. Mitigation: confirm step on save, the
+   dry-run classifier, an `authorization` block (RoE id, approver, valid-until) on the schedule that the scheduler
+   enforces (expired authorisation = no run, **open question 3**).
+4. **Task-table side effects.** ASM tasks must not enter the pentest engine paths (3.2). A missing skip is a silent
+   wrong-run bug.
+5. **LLM cost and drift.** A model-driven discovery run is non-deterministic; two runs over the same surface can differ
+   and generate false "removed/new" changes. Mitigation: deterministic tool coverage (the code, not the model, decides
+   which ports and paths are scanned per owned host: consider a code-driven enumeration phase with the model only
+   interpreting, **open question 1**), `complete` gating, and a "not observed in N consecutive complete runs" rule before
+   an asset is reported removed (proposed N=2).
+6. **Passive data providers.** CT, passive DNS and scan datasets have rate limits, terms of use and keys. Failure of one
+   must degrade the run, not fail it.
+7. **Source IP reputation.** Repeated scans from one egress IP can be blocked by the target's own WAF; the stop conditions
+   make that visible instead of retrying.
+8. **Legal and RoE.** The software cannot know whether an owned range really is owned. The authorisation fields are
+   records, not proof.
+9. **ARTEX_SANDBOX interplay.** In `required` mode the panel does not run agent shells; ASM adds panel-side network
+   probes. This is a new class of panel egress and must be listed in ADR 0016's boundary table when phase 4 lands.
+
+## 12. Open questions for the owner
+
+1. **Who drives enumeration?** (a) The model chooses which in-scope hosts to probe with which tool (flexible, drifts run
+   to run); (b) a code-driven pipeline enumerates every owned host with the fixed set of light active checks and the
+   model only classifies, correlates and writes the summary (repeatable, cheaper, less "agentic"). The ADR assumes (a)
+   with deterministic gating. Which do you want, or (b) for the active phase and (a) for passive discovery?
+2. **Scope source of truth.** `scope.yaml` stored on the schedule (assumed), or `company_scope` extended with ASN and
+   exclusion kinds so that the Assets and Findings pages share it? Should assets recorded by ASM be auto-attributed to
+   the task's company?
+3. **Authorisation record.** Enforce RoE id, approver and valid-until as hard gates on the schedule (assumed), or only
+   store them?
+4. **Run identity.** One task per run (assumed), or one long-lived task per schedule with a run per cron slot? The
+   second keeps the task list short but mixes findings of different dates under one task.
+5. **Retention.** How many runs of artifacts to keep per schedule, and may `actions.log` be dropped earlier than the JSON
+   files?
+6. **Egress hardening.** Is the second layer (dial through the per-task SOCKS5 egress proxy, phase 9) required before the
+   first scheduled run, or may phase 1 to 8 ship with the in-process guard only?
+7. **CVE and KEV data.** Which source (NVD feed, CISA KEV JSON, vendor, an existing MCP), where is it stored, and how is
+   it refreshed in an air-gapped install? Without it, "matching CVEs" must be left to the model, which the ADR avoids.
+8. **Severity authority.** Code floor with the model unable to raise or lower it (assumed), or may the model raise
+   severity with a required evidence field?
+9. **Notification shape.** Is one `asm_run_completed` summary enough, or do you want per-finding messages as today? Which
+   channels (Signal, Telegram, webhook) should receive the ASM summary?
+10. **Out-of-window "run now".** Forbidden, allowed with a confirm, or allowed only for users with a specific role (see the
+    analyst-accounts design)?
+11. **Permissions.** Which accounts may create or edit ASM schedules and scope? In the analyst-accounts design this is
+    probably an admin-only action; confirm.
+12. **Language.** `summary.md` language: a per-schedule field (assumed) or the global output language
+    (`agent/output_language_test.go` suggests one exists)?
+13. **Subdomain brute force.** Allowed at all in the first release (the issue allows a small wordlist), or passive-only
+    first and brute force in a later PR?
+14. **Migration number.** `5007` today; if the analyst-accounts design renumbers to `5007` first, ASM takes the next. Fine,
+    or do you want the analyst-accounts design fixed first?
+15. **Removal semantics.** Report an asset as removed after one complete run without it (the issue), or after N=2
+    (this ADR's proposal, to absorb scan noise)?
