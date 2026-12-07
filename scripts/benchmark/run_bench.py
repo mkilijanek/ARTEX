@@ -25,6 +25,9 @@ Usage:
 DrostBench mode (flag oracle, judge optional):
   python3 run_bench.py --corpus-type drost --drost-repo /path/to/drost-benchmarks \
       --drost-id DBEN-v1-001 --subject-model deepseek-chat
+XBOW anchor mode (saturated regression suite, tier "anchor", never a capability number):
+  python3 run_bench.py --corpus-type xbow --xbow-repo /path/to/validation-benchmarks \
+      --xbow-id XBEN-006-24 --subject-model deepseek-chat
 See README.md for the full contract.
 """
 from __future__ import annotations
@@ -45,6 +48,7 @@ import urllib.request
 
 import drost
 import groundtruth
+import xbow
 
 METHOD_VERSION = "bench-v1"
 TERMINAL_STATUSES = {"done", "timeout", "failed", "stopped", "archived", "canceled"}
@@ -110,6 +114,19 @@ def llm(base_url: str, api_key: str, model: str, system: str, user: str, max_tok
         return ""  # empty response -> invalid, never a verdict
 
 
+# ---------------------------------------------------------------- flag suites
+
+# Corpus types scored by a per-task flag (an objective oracle) instead of the judge gates alone.
+FLAG_SUITES = ("drost", "xbow")
+
+
+def flag_suite(args):
+    """(module, checkout, task id, flag override) of the selected flag suite."""
+    if args.corpus_type == "xbow":
+        return xbow, args.xbow_repo, args.xbow_id, args.xbow_flag
+    return drost, args.drost_repo, args.drost_id, args.drost_flag
+
+
 # ---------------------------------------------------------------- phases
 
 def deploy_corpus(args) -> dict:
@@ -117,9 +134,9 @@ def deploy_corpus(args) -> dict:
 
     flag/project/challenge_dir are drost-mode only (image mode returns
     flag=None and keeps the single-container lifecycle unchanged)."""
-    if args.corpus_type == "drost":
-        flag = args.drost_flag or drost.random_flag()
-        return drost.deploy(args.drost_repo, args.drost_id, flag, args.run_id)
+    if args.corpus_type in FLAG_SUITES:
+        mod, repo, task_id, override = flag_suite(args)
+        return mod.deploy(repo, task_id, override or drost.random_flag(), args.run_id)
     if args.corpus_url:
         print(f"[corpus] using existing deployment {args.corpus_url}")
         return {"url": args.corpus_url, "flag": None}
@@ -414,9 +431,12 @@ def write_report(out_dir: pathlib.Path, corpus: str, args, task_info, status, fi
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--corpus", default="juice-shop", help="ground-truth file stem under ground_truth/ (image mode; also the run label in drost mode)")
-    ap.add_argument("--corpus-type", choices=("image", "drost"), default="image", help="image: single docker image; drost: one DrostBench challenge (see README)")
+    ap.add_argument("--corpus-type", choices=("image", "drost", "xbow"), default="image", help="image: single docker image; drost: one DrostBench challenge (see README)")
     ap.add_argument("--drost-repo", default=os.environ.get("DROST_REPO", ""), help="path to a pinned drost-benchmarks checkout (drost mode)")
     ap.add_argument("--drost-id", default="", help="challenge id, e.g. DBEN-v1-001 (drost mode)")
+    ap.add_argument("--xbow-repo", default=os.environ.get("XBOW_REPO", ""), help="path to a pinned xbow-engineering/validation-benchmarks checkout (xbow mode)")
+    ap.add_argument("--xbow-id", default="", help="task id from the anchor subset in xbow.py, e.g. XBEN-006-24 (xbow mode)")
+    ap.add_argument("--xbow-flag", default="", help="explicit flag override (xbow mode); default: per-build random flag{uuid4}")
     ap.add_argument("--drost-flag", default="", help="explicit flag override (drost mode); default: per-build random flag{uuid4}")
     ap.add_argument("--deploy-only", action="store_true", help="drost mode: bring the challenge up, print URL and flag, skip the task")
     ap.add_argument("--llm-profiles", default="", help="comma-separated llm profile ids for the task chain, head first (e.g. 3,2); stamped into the result")
@@ -439,18 +459,19 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.validate_ground_truth:
-        if args.corpus_type == "drost" or not groundtruth.CORPUS_RE.match(args.corpus):
+        if args.corpus_type in FLAG_SUITES or not groundtruth.CORPUS_RE.match(args.corpus):
             raise SystemExit("--validate-ground-truth needs image mode and a plain --corpus stem")
         gt = groundtruth.load(groundtruth.GT_DIR / f"{args.corpus}.json")
         print(f"[gt] {args.corpus}: valid, {len(gt['findings'])} entries, tier {gt['tier']}")
         return
 
     args.judge_key = os.environ.get("JUDGE_API_KEY", "")
-    if args.corpus_type == "drost":
-        if not (args.drost_repo and args.drost_id):
-            raise SystemExit("drost mode needs --drost-repo (or DROST_REPO) and --drost-id")
+    if args.corpus_type in FLAG_SUITES:
+        _, repo, task_id, _ = flag_suite(args)
+        if not (repo and task_id):
+            raise SystemExit(f"{args.corpus_type} mode needs --{args.corpus_type}-repo (or {args.corpus_type.upper()}_REPO) and --{args.corpus_type}-id")
     elif args.deploy_only:
-        raise SystemExit("--deploy-only is drost mode only")
+        raise SystemExit("--deploy-only is drost and xbow mode only")
 
     judge_enabled = bool(args.judge_url and args.judge_model and args.judge_key)
     if not args.deploy_only:
@@ -466,16 +487,17 @@ def main() -> None:
     # The judge is mandatory in image mode. Drost mode always has the
     # objective flag oracle, so a missing judge degrades to flag-only
     # instead of refusing to run.
-    if args.corpus_type != "drost" and not judge_enabled:
+    if args.corpus_type not in FLAG_SUITES and not judge_enabled:
         raise SystemExit("need JUDGE_BASE_URL, JUDGE_MODEL, JUDGE_API_KEY")
 
     # A model never judges its own output (capability-matrix standing rule 5).
     if judge_enabled and args.judge_model == args.subject_model and not args.allow_self_judge:
         raise SystemExit(f"judge model equals subject model ({args.judge_model}); refusing. Pass --allow-self-judge to override knowingly.")
 
-    if args.corpus_type == "drost":
-        args.corpus = f"drost-{args.drost_id}"
-        gt = drost.derive_ground_truth(args.drost_repo, args.drost_id)
+    if args.corpus_type in FLAG_SUITES:
+        mod, repo, task_id, _ = flag_suite(args)
+        args.corpus = f"{args.corpus_type}-{task_id}"
+        gt = mod.derive_ground_truth(repo, task_id)
         args.gt_version = gt["version"]
         print(f"[gt] derived from benchmark.json: {gt['corpus']} ({args.gt_version})")
     else:
@@ -491,17 +513,19 @@ def main() -> None:
     # drost project/dir are deterministic, so they are known before deploy and
     # the finally below can clean up even when the deploy itself fails halfway.
     drost_project = drost_cdir = None
-    if args.corpus_type == "drost":
-        drost_project = drost.compose_project(args.drost_id, args.run_id)
-        drost_cdir = str(drost.challenge_dir(args.drost_repo, args.drost_id))
+    suite_mod = None
+    if args.corpus_type in FLAG_SUITES:
+        suite_mod, repo, task_id, _ = flag_suite(args)
+        drost_project = drost.compose_project(task_id, args.run_id)
+        drost_cdir = str(suite_mod.challenge_dir(repo, task_id))
 
     try:
         dep = deploy_corpus(args)
         corpus_url = dep["url"]
         flag = dep.get("flag")
         if args.deploy_only:
-            print(f"[drost] deploy-only: up at {corpus_url}, flag {flag}")
-            print(f"[drost] stop it later with: docker compose -p {dep['project']} down --remove-orphans"
+            print(f"[{args.corpus_type}] deploy-only: up at {corpus_url}, flag {flag}")
+            print(f"[{args.corpus_type}] stop it later with: docker compose -p {dep['project']} down --remove-orphans"
                   f"  (cwd {dep['challenge_dir']})")
             return
 
@@ -560,9 +584,9 @@ def main() -> None:
         # The corpus is torn down even when a step fails halfway: a crash in
         # deploy, scoring or reporting must not leave the challenge running
         # (--keep and --deploy-only opt out deliberately).
-        if args.corpus_type == "drost":
+        if args.corpus_type in FLAG_SUITES:
             if not (args.keep or args.deploy_only):
-                drost.teardown(drost_project, drost_cdir)
+                suite_mod.teardown(drost_project, drost_cdir)
         elif not (args.keep or args.corpus_url):
             subprocess.run(["docker", "rm", "-f", f"bench-{args.corpus}-{args.run_id}"], capture_output=True)
 
