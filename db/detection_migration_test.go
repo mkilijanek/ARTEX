@@ -34,10 +34,10 @@ const (
 	detectionNewLines       = 146
 )
 
-// releaseBefore5003Migrations is the migration set of the release 0.5.17m: the embedded set without 5003, 5004 and 5005.
+// releaseBefore5003Migrations is the migration set of the release 0.5.17m: the embedded set without 5003, 5004, 5005 and 5006.
 func releaseBefore5003Migrations(t *testing.T) fstest.MapFS {
 	t.Helper()
-	return migrationSet(t, fstest.MapFS{migrationDetections: nil, sidecarMigration: nil, chatBridgeMigration: nil})
+	return migrationSet(t, fstest.MapFS{migrationDetections: nil, sidecarMigration: nil, chatBridgeMigration: nil, interceptActorMigration: nil})
 }
 
 // requireGuardRefusal checks that err is the exception a rollback recipe raises: P0001 with the message.
@@ -157,14 +157,17 @@ func TestMigrationDetectionAppliesOnEveryShapeAndAFreshDatabase(t *testing.T) {
 		requireDetectionObjects(t, "after the first start", d.DB)
 		first := readLedger(t, d.DB)
 		requireEmbeddedLedger(t, first)
-		if row := first[len(first)-3]; row.version != 5003 || row.name != migrationDetections {
-			t.Errorf("the ledger has %d %s three rows before its end, want 5003 %s", row.version, row.name, migrationDetections)
+		if row := first[len(first)-4]; row.version != 5003 || row.name != migrationDetections {
+			t.Errorf("the ledger has %d %s four rows before its end, want 5003 %s", row.version, row.name, migrationDetections)
 		}
-		if row := first[len(first)-2]; row.version != 5004 || row.name != sidecarMigration {
-			t.Errorf("the ledger has %d %s before its last row, want 5004 %s", row.version, row.name, sidecarMigration)
+		if row := first[len(first)-3]; row.version != 5004 || row.name != sidecarMigration {
+			t.Errorf("the ledger has %d %s three rows before its end, want 5004 %s", row.version, row.name, sidecarMigration)
 		}
-		if last := first[len(first)-1]; last.version != 5005 || last.name != chatBridgeMigration {
-			t.Errorf("the ledger ends with %d %s, want 5005 %s", last.version, last.name, chatBridgeMigration)
+		if row := first[len(first)-2]; row.version != 5005 || row.name != chatBridgeMigration {
+			t.Errorf("the ledger has %d %s before its last row, want 5005 %s", row.version, row.name, chatBridgeMigration)
+		}
+		if last := first[len(first)-1]; last.version != 5006 || last.name != interceptActorMigration {
+			t.Errorf("the ledger ends with %d %s, want 5006 %s", last.version, last.name, interceptActorMigration)
 		}
 		if !strings.Contains(logs(), "[migrate] applied "+migrationDetections+" in ") {
 			t.Errorf("the first start did not log the application of 5003:\n%s", logs())
@@ -265,8 +268,8 @@ func TestMigrationDetectionShapeS3aIsWhatItClaims(t *testing.T) {
 	d := startup(t, tmp.DSN)
 	after := readLedger(t, d.DB)
 	requireEmbeddedLedger(t, after)
-	if len(after) != len(before)+3 || after[len(after)-3].version != 5003 || after[len(after)-2].version != 5004 || after[len(after)-1].version != 5005 || !sameLedgerRows(before, after[:len(before)]) {
-		t.Errorf("the start on s3a: ledger %v -> %v, want exactly three new rows (5003, 5004, 5005) and the six as they were", ledgerVersions(before), ledgerVersions(after))
+	if len(after) != len(before)+4 || after[len(after)-4].version != 5003 || after[len(after)-3].version != 5004 || after[len(after)-2].version != 5005 || after[len(after)-1].version != 5006 || !sameLedgerRows(before, after[:len(before)]) {
+		t.Errorf("the start on s3a: ledger %v -> %v, want exactly four new rows (5003, 5004, 5005, 5006) and the six as they were", ledgerVersions(before), ledgerVersions(after))
 	}
 }
 
@@ -524,6 +527,7 @@ func TestMigrationDetectionRecipesRunInTheDocumentedOrder(t *testing.T) {
 		run    func() error
 		refuse string // message of the guard while the recipe is not yet its turn
 	}
+	drop5006 := step{"drop 5006", func() error { return rollbackRunScript(t, d.DB, rollbackDropInterceptActorFile) }, "5006 is not the newest fork migration"}
 	drop5005 := step{"drop 5005", func() error { return rollbackRunScript(t, d.DB, rollbackDropChatBridgesFile) }, msg5005}
 	drop5004 := step{"drop 5004", func() error { return rollbackRunScript(t, d.DB, rollbackDropSignalSidecarFile) }, msg5004}
 	drop5003 := step{"drop 5003", func() error { return rollbackRunScript(t, d.DB, rollbackDropDetectionsFile) }, msg5003}
@@ -531,7 +535,7 @@ func TestMigrationDetectionRecipesRunInTheDocumentedOrder(t *testing.T) {
 	recipe0004 := step{"the 0004 recipe", func() error { return rollbackRun0004(t, tmp) }, msg0004}
 	cleanup := step{"the ledger cleanup", func() error { return rollbackRunCleanup(t, d.DB) }, msgCleanup}
 
-	order := []step{drop5005, drop5004, drop5003, drop5002, recipe0004, cleanup}
+	order := []step{drop5006, drop5005, drop5004, drop5003, drop5002, recipe0004, cleanup}
 	for i, turn := range order {
 		// Every recipe after this one is refused now.
 		for _, later := range order[i+1:] {

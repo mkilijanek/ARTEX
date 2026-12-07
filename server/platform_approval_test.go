@@ -106,7 +106,7 @@ func (c *platCall) stillBlocked() bool {
 
 func (c *platCall) decide(allow bool) actool.Result {
 	c.e.t.Helper()
-	if err := c.e.m.interceptor.Decide(c.row.ID, allow); err != nil {
+	if err := c.e.m.interceptor.Decide(c.row.ID, allow, intercept.Actor{Via: intercept.ViaWeb}); err != nil {
 		c.e.t.Fatalf("decide: %v", err)
 	}
 	return c.wait()

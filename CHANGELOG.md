@@ -4,6 +4,23 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: who decided an approval request (ADR 0017 phase A0, issue 9)
+
+- `Interceptor.Decide` now takes a decision actor (`intercept.Actor`: the channel `web`, `chat:signal` or
+  `chat:signal-group`, and for a chat an approver reference). The web endpoint passes `web`. An actor that does not fit
+  its channel (a chat without a reference, a reference that is not 32 hex characters such as a raw phone number, an
+  unknown channel) is refused with `ErrBadActor` and the request stays pending.
+- `intercept.ApproverRef(key, uuid)` builds the reference: a truncated HMAC-SHA256 of the account UUID. Where the key
+  lives is not decided (ADR 0017 section 8), so the function takes it as an argument and nothing in this change calls it
+  with a stored key.
+- Migration `5006_intercept_decision_actor.sql` adds the nullable columns `intercept_pending.decided_via` and
+  `approver_ref`, written in the same statement that settles the row, and mirrored in the audit JSON. `decision_source`
+  is not overwritten (the approvals list filters on it). Downgrade-safe: yes. Guarded drop recipe
+  `db/testdata/upgrade/rollback-drop-5006.sql`, to be run before the 5005 recipe; pin, manifest, expected changes,
+  reference catalog and upgrade gate count updated.
+- No chat can decide anything yet: the Signal transport, the approval push and the one-time code are later phases.
+  `docs/chat-bridge.md` "Deferred" and `docs/schema-upgrade.md` updated.
+
 ### Docs: ADR 0017, Signal as an inbound chat bridge (proposed, issue 9)
 
 - Documentation only, no code. `docs/adr/0017-signal-inbound-chat-bridge.md` records what `artex-signal` does with

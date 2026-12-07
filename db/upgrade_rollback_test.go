@@ -40,6 +40,9 @@ func referenceWithoutDetections(lines []string) []string {
 	var out []string
 next:
 	for _, l := range lines {
+		if isInterceptActorLine(l) {
+			continue
+		}
 		for _, tok := range append([]string{signalSidecarObjectToken, chatBridgeObjectToken}, detectionObjectTokens...) {
 			if strings.Contains(l, tok) {
 				continue next
@@ -94,9 +97,36 @@ func rollbackRunScript(t *testing.T, pool *sql.DB, file string) error {
 func rollbackRowsWithoutLedger(s *dbtest.RowSnapshot) *dbtest.RowSnapshot {
 	out := &dbtest.RowSnapshot{Tables: map[string]*dbtest.TableRows{}}
 	for name, rows := range s.Tables {
-		if name != "schema_migrations" && name != "signal_sidecar_config" && name != "signal_sidecar_status" {
-			out.Tables[name] = rows
+		if name == "schema_migrations" || name == "signal_sidecar_config" || name == "signal_sidecar_status" {
+			continue
 		}
+		if name == "intercept_pending" {
+			rows = withoutInterceptActorColumns(rows)
+		}
+		out.Tables[name] = rows
+	}
+	return out
+}
+
+// withoutInterceptActorColumns is a copy of the rows of intercept_pending without the two columns of migration 5006,
+// which a rollback to a release without it removes and the next start adds again (nullable, no default: no row
+// changes value).
+func withoutInterceptActorColumns(t *dbtest.TableRows) *dbtest.TableRows {
+	skip := map[string]bool{"decided_via": true, "approver_ref": true}
+	out := &dbtest.TableRows{PK: t.PK, Rows: map[string]map[string]*string{}}
+	for _, c := range t.Cols {
+		if !skip[c] {
+			out.Cols = append(out.Cols, c)
+		}
+	}
+	for key, row := range t.Rows {
+		kept := map[string]*string{}
+		for c, v := range row {
+			if !skip[c] {
+				kept[c] = v
+			}
+		}
+		out.Rows[key] = kept
 	}
 	return out
 }

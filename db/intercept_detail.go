@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -42,6 +43,10 @@ type InterceptAudit struct {
 	Output           string                  `json:"output,omitempty"`
 	OutputTruncated  bool                    `json:"output_truncated,omitempty"`
 	ExecutionEndedAt *time.Time              `json:"execution_ended_at,omitempty"`
+	// DecidedVia and ApproverRef say who settled the request when a person did (ADR 0017, phase A0): the channel
+	// ("web", "chat:signal", "chat:signal-group") and, for a chat, a keyed hash of the approver's account id.
+	DecidedVia  string `json:"decided_via,omitempty"`
+	ApproverRef string `json:"approver_ref,omitempty"`
 }
 
 type InterceptDetail struct {
@@ -71,24 +76,58 @@ func (d *DB) GetInterceptDetail(id int64) (*InterceptDetail, error) {
 	return &out, nil
 }
 
+// InterceptActor says who made a human decision on a pending request. The zero value is "nobody": a rule, the
+// model, a timeout or a cancelled run.
+type InterceptActor struct {
+	// Via is the channel: "web", "chat:signal" or "chat:signal-group".
+	Via string
+	// ApproverRef is an opaque reference to the person, already hashed by the caller (for a chat, a keyed hash of the
+	// account UUID). Never a phone number or a profile name. Empty when the channel has one operator account.
+	ApproverRef string
+}
+
+// Limits of the actor values: both land in a text column and in the audit JSON.
+const (
+	maxInterceptViaLen         = 32
+	maxInterceptApproverRefLen = 128
+)
+
 // ResolveIntercept atomically settles a pending request. A timeout cannot
 // overwrite a human decision and repeat decisions cannot rewrite history.
 func (d *DB) ResolveIntercept(id int64, status, action, reason string) (bool, error) {
+	return d.ResolveInterceptBy(id, status, action, reason, InterceptActor{})
+}
+
+// ResolveInterceptBy is ResolveIntercept for a human decision: the channel and the approver reference are written in
+// the same statement that settles the row, so a decision never exists without its actor. An oversized value is refused
+// before the row is touched.
+func (d *DB) ResolveInterceptBy(id int64, status, action, reason string, actor InterceptActor) (bool, error) {
+	if len(actor.Via) > maxInterceptViaLen || len(actor.ApproverRef) > maxInterceptApproverRefLen {
+		return false, fmt.Errorf("intercept decision actor is too long")
+	}
 	execution := "not_executed"
 	if action == "allow" {
 		execution = "awaiting_result"
 	}
-	patch, err := json.Marshal(map[string]any{
+	fields := map[string]any{
 		"effective_action": action, "decision_reason": reason, "execution_status": execution,
-	})
+	}
+	if actor.Via != "" {
+		fields["decided_via"] = actor.Via
+	}
+	if actor.ApproverRef != "" {
+		fields["approver_ref"] = actor.ApproverRef
+	}
+	patch, err := json.Marshal(fields)
 	if err != nil {
 		return false, err
 	}
 	r, err := d.Exec(`UPDATE intercept_pending SET status=$2, decided_at=NOW(),
+		decided_via=NULLIF($5,''), approver_ref=NULLIF($6,''),
 		audit=CASE WHEN audit IS NULL THEN NULL ELSE audit || $3::jsonb ||
         CASE WHEN $4='allow' AND audit->>'correlation' IS DISTINCT FROM 'exact'
         THEN '{"execution_status":"unknown"}'::jsonb ELSE '{}'::jsonb END END
-        WHERE id=$1 AND status='pending'`, id, status, patch, action)
+        WHERE id=$1 AND status='pending'`, id, status, patch, action, actor.Via, actor.ApproverRef)
 	if err != nil {
 		return false, err
 	}

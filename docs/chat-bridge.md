@@ -144,15 +144,19 @@ Migration `5005_chat_bridges.sql` adds two tables: `chat_bridges` (one row per t
 flag, config with the token, allowlists, `share_text`, update cursor) and `chat_bridge_chats` (the
 task each chat selected). Neither is part of a task archive; archiving a task removes its
 `chat_bridge_chats` row. The migration is downgrade-safe: older releases never read the tables. To
-drop them after a rollback use `db/testdata/upgrade/rollback-drop-5005.sql`
+drop them after a rollback use `db/testdata/upgrade/rollback-drop-5005.sql` (run `rollback-drop-5006.sql` before it: the 5005 recipe refuses while 5006 is recorded)
 ([docs/schema-upgrade.md](schema-upgrade.md)).
 
 ## Deferred
 
 - **Remote approvals** (Allow and Block buttons for pending interception requests, with one-time
-  nonces). The decision call of this release (`Interceptor.Decide`) records no approver, so a press
-  from a chat could not be attributed in the approval records the way a web decision is. This needs an
-  owner decision on the audit record first.
+  nonces). The audit prerequisite is built: `Interceptor.Decide(pendingID, allowed, actor)` now records the channel
+  (`decided_via`: `web`, `chat:signal`, `chat:signal-group`) and, for a chat, an approver reference
+  (`approver_ref`, `intercept.ApproverRef`: a keyed hash of the account UUID) on the row in the statement that settles
+  it (migration `5006`, [schema-upgrade.md](schema-upgrade.md)). Nothing calls it from a chat yet: the approval push,
+  the typed one-time code and the key that `ApproverRef` needs are phases S6 and later of
+  [ADR 0017](adr/0017-signal-inbound-chat-bridge.md), and the owner's answers on the audit content and its retention
+  are still open there (section 8, item 5).
 - **Encryption of the token at rest**, the same open item as for notification channels.
 - **A per-chat or per-user role.** Every allowed chat user has the same control as the operator over
   every task, until analyst accounts exist.
