@@ -148,7 +148,11 @@ func TestASMScheduleAPI(t *testing.T) {
 	if w = request(http.MethodGet, rbase+"/artifacts/assets.json", ""); w.Code != 200 || w.Header().Get("Content-Type") != "application/json" {
 		t.Errorf("json download = %d %v", w.Code, w.Header())
 	}
-	for _, name := range []string{"changes.json", "baseline.json", "..%2Fx", "passwd"} {
+	// baseline.json is a generated view (the first run's is empty); the other names are not files of a run.
+	if w = request(http.MethodGet, rbase+"/artifacts/baseline.json", ""); w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"assets":[],"findings":[]}` {
+		t.Errorf("baseline.json = %d %s", w.Code, w.Body)
+	}
+	for _, name := range []string{"changes.json", "..%2Fx", "passwd"} {
 		if w = request(http.MethodGet, rbase+"/artifacts/"+name, ""); w.Code != 404 {
 			t.Errorf("artifact %q = %d, want 404", name, w.Code)
 		}

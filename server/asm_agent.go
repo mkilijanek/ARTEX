@@ -41,10 +41,10 @@ import (
 //   - severity is a floor from code (question 8): a proposed severity is logged and ignored;
 //   - no CVE or KEV data source is named (question 7): the guard sets no KEV flag, the severity of a software finding
 //     comes from the class, and CVE ids are stored as quoted by the model and marked unverified;
-//   - a run's assets and findings are kept in the run's artifacts (assets.json, findings.json) in this phase. The task,
-//     the rows of the findings and assets tables and the single summary notification belong to the runner (phase 5), so
-//     nothing here can reach autoDetect or the per-finding notification path;
-//   - the run is created, set running and given its conversation by the runner (phase 5). A conversation without a
+//   - a run's assets, findings and actions.log are kept in memory (asm_buf.go) while it runs and written to the run's
+//     artifacts, with the findings and assets rows, by the runner when it ends (asm_run.go, phase 5). The counters stay
+//     in the database;
+//   - the run is created, set running and given its conversation by the runner (asm_run.go). A conversation without a
 //     running run gets a refusal from every tool.
 
 // asmToolNames is the exact list of tools the ASM model is given.
@@ -120,6 +120,15 @@ type asmRuntime struct {
 	clock    asm.Clock
 	kev      asm.KEVLookup // nil: no KEV data source is named (question 7)
 
+	// drive runs the agent of one run (asm_run.go); nil means the real chat agent. Tests inject a scripted one.
+	drive asmDriver
+
+	wg sync.WaitGroup // the goroutines of the runs this process drives (tests wait on it)
+
+	// startMu serialises the start of runs in this process (asm_run.go): the row insert, the check that an active row
+	// belongs to a live run, and the mark that this process drives it. It assumes one server process.
+	startMu sync.Mutex
+
 	// Active tools (asm_active.go). Tests replace dial and shorten the waits; zero values are the production ones.
 	dial           func(ctx context.Context, network, addr string) (net.Conn, error) // nil: net.Dialer
 	rateWait       time.Duration                                                     // 0: asmRateWait
@@ -129,6 +138,8 @@ type asmRuntime struct {
 
 	mu       sync.Mutex
 	limiters map[int64]*asm.Limiter
+	bufs     map[int64]*asmRunBuf // the run state kept in memory until the run ends (asm_buf.go)
+	active   map[int64]bool       // runs this process is driving (asm_run.go)
 }
 
 func (rt *asmRuntime) limiter(ses *asmSession) *asm.Limiter {
@@ -296,32 +307,28 @@ func (s *Server) asmCall(ctx context.Context, tool string, network bool, fn func
 	return jsonResult(res)
 }
 
-// asmLog appends one line to actions.log and adds delta to the counters. A failure is logged and does not fail the
-// tool: the artifact is a record, not a gate.
+// asmLog buffers one line of actions.log and adds delta to the counters. The line is written to the artifact when the
+// run ends (ADR 6: buffered, not rewritten on every call); only the counters, a few bytes, are updated per call. A
+// failure is logged and does not fail the tool: the artifact is a record, not a gate.
 func (s *Server) asmLog(ctx context.Context, ses *asmSession, tool, outcome string, delta asmCounters) {
 	line := asmOneLine(fmt.Sprintf("%s tool=%s %s", s.asmRT().clock.Now().UTC().Format(time.RFC3339), tool, outcome), asmLogLineMax) + "\n"
+	if b, err := s.asmBuf(ctx, ses.run.ID); err != nil {
+		log.Printf("[asm] run=%d actions.log: %v", ses.run.ID, err)
+	} else {
+		b.appendLog(line)
+	}
+	if len(delta) == 0 {
+		return
+	}
 	err := s.m.pg.WithASMRun(ctx, ses.run.ID, func(t *db.ASMRunTx) error {
-		if len(delta) > 0 {
-			c := parseASMCounters(t.Run.Counters)
-			for k, v := range delta {
-				c[k] += v
-			}
-			if err := t.SetCounters(c.marshal()); err != nil {
-				return err
-			}
+		c := parseASMCounters(t.Run.Counters)
+		for k, v := range delta {
+			c[k] += v
 		}
-		cur, truncated, _, err := t.Artifact("actions.log")
-		if err != nil {
-			return err
-		}
-		if truncated {
-			return nil // the log is at its cap; nothing more is appended
-		}
-		_, err = t.PutArtifact("actions.log", append(cur, line...))
-		return err
+		return t.SetCounters(c.marshal())
 	})
 	if err != nil {
-		log.Printf("[asm] run=%d actions.log: %v", ses.run.ID, err)
+		log.Printf("[asm] run=%d counters: %v", ses.run.ID, err)
 	}
 }
 
@@ -475,33 +482,13 @@ func (s *Server) asmBaseline(ctx context.Context, ses *asmSession) (asm.Snapshot
 	return snap, true, nil
 }
 
-// asmCurrent is what this run recorded so far (its own assets.json and findings.json).
+// asmCurrent is what this run recorded so far (the run's buffer; its artifacts are written when the run ends).
 func (s *Server) asmCurrent(ctx context.Context, runID int64) (asm.Snapshot, error) {
-	var snap asm.Snapshot
-	err := s.m.pg.WithASMRun(ctx, runID, func(t *db.ASMRunTx) error {
-		var err error
-		snap, err = asmReadCurrent(t)
-		return err
-	})
+	b, err := s.asmBuf(ctx, runID)
 	if err != nil {
 		return asm.Snapshot{}, errors.New("what this run recorded cannot be read")
 	}
-	return snap, nil
-}
-
-func asmReadCurrent(t *db.ASMRunTx) (asm.Snapshot, error) {
-	a, aTrunc, _, err := t.Artifact("assets.json")
-	if err != nil {
-		return asm.Snapshot{}, err
-	}
-	f, fTrunc, _, err := t.Artifact("findings.json")
-	if err != nil {
-		return asm.Snapshot{}, err
-	}
-	if aTrunc || fTrunc {
-		return asm.Snapshot{}, errors.New("a run artifact is truncated")
-	}
-	return asm.ParseSnapshot(a, f)
+	return b.snapshot(), nil
 }
 
 func (s *Server) toolASMBaseline() actool.CoreTool {
@@ -821,6 +808,37 @@ func (s *Server) asmRDAP(ctx context.Context, ses *asmSession, lctx context.Cont
 	return info, nil
 }
 
+// asmMergePrefixes adds the announced prefixes of one owned ASN to the frozen list have. Only a public prefix that is not
+// shorter than the sanity floor and not excluded is taken, and the list is capped. It returns the sorted list and the
+// number of prefixes taken and skipped.
+func asmMergePrefixes(base *asm.Scope, have, announced []string) (merged []string, frozen, skipped int) {
+	have = slices.Clone(have)
+	seen := map[string]bool{}
+	for _, h := range have {
+		seen[h] = true
+	}
+	for _, raw := range announced {
+		p, perr := netip.ParsePrefix(strings.TrimSpace(raw))
+		if perr != nil {
+			skipped++
+			continue
+		}
+		p = p.Masked()
+		tooShort := (p.Addr().Is4() && p.Bits() < asmMinPrefixV4) || (p.Addr().Is6() && p.Bits() < asmMinPrefixV6)
+		if _, werr := base.WithOwnedPrefixes([]netip.Prefix{p}); werr != nil || tooShort || base.IsExcludedAddr(p.Addr()) || len(have) >= asmFrozenPrefixMax {
+			skipped++
+			continue
+		}
+		if !seen[p.String()] {
+			seen[p.String()] = true
+			have = append(have, p.String())
+			frozen++
+		}
+	}
+	sort.Strings(have)
+	return have, frozen, skipped
+}
+
 // asmFreezePrefixes adds the announced prefixes of one owned ASN to the run's frozen prefixes, once per ASN. Only a
 // public prefix that is not shorter than the sanity floor is taken, and the list is capped. The caller has already
 // checked that the ASN is an owned ASN of the schedule's scope: the model cannot name another one into this list.
@@ -834,30 +852,8 @@ func (s *Server) asmFreezePrefixes(ctx context.Context, ses *asmSession, asn uin
 		if c[key] > 0 {
 			return nil // frozen once
 		}
-		have := parseASMPrefixList(t.Run.OwnedPrefixes)
-		seen := map[string]bool{}
-		for _, h := range have {
-			seen[h] = true
-		}
-		for _, raw := range announced {
-			p, perr := netip.ParsePrefix(strings.TrimSpace(raw))
-			if perr != nil {
-				skipped++
-				continue
-			}
-			p = p.Masked()
-			tooShort := (p.Addr().Is4() && p.Bits() < asmMinPrefixV4) || (p.Addr().Is6() && p.Bits() < asmMinPrefixV6)
-			if _, werr := ses.base.WithOwnedPrefixes([]netip.Prefix{p}); werr != nil || tooShort || ses.base.IsExcludedAddr(p.Addr()) || len(have) >= asmFrozenPrefixMax {
-				skipped++
-				continue
-			}
-			if !seen[p.String()] {
-				seen[p.String()] = true
-				have = append(have, p.String())
-				frozen++
-			}
-		}
-		sort.Strings(have)
+		have, f, sk := asmMergePrefixes(ses.base, parseASMPrefixList(t.Run.OwnedPrefixes), announced)
+		frozen, skipped = f, sk
 		b, _ := json.Marshal(have)
 		if err := t.SetOwnedPrefixes(b); err != nil {
 			return err
@@ -914,34 +910,25 @@ func (s *Server) toolASMRecordAsset() actool.CoreTool {
 				now := rt.clock.Now().UTC()
 				res := map[string]any{"host": d.Host, "ownership": d.Class.Ownership(), "ips": ips, "resolved": d.Reason != asm.ReasonResolveFailed}
 				var isNew bool
-				err := s.m.pg.WithASMRun(ctx, ses.run.ID, func(t *db.ASMRunTx) error {
-					cur, err := asmReadCurrent(t)
-					if err != nil {
-						return err
-					}
-					idx := slices.IndexFunc(cur.Assets, func(x asm.Asset) bool { return x.Key() == d.Host })
+				buf, err := s.asmBuf(ctx, ses.run.ID)
+				if err != nil {
+					return nil, detail, nil, errors.New("the asset cannot be stored")
+				}
+				err = buf.mutate(func(assets *[]asm.Asset, _ *[]asm.Finding, _ map[string]string) error {
+					idx := slices.IndexFunc(*assets, func(x asm.Asset) bool { return x.Key() == d.Host })
 					if idx < 0 {
-						if len(cur.Assets) >= asmMaxRunAssets {
+						if len(*assets) >= asmMaxRunAssets {
 							return refuse(asmReasonCap, "the run has recorded the most assets it may")
 						}
 						isNew = true
-						cur.Assets = append(cur.Assets, asm.Asset{Host: d.Host, FirstSeen: now})
-						idx = len(cur.Assets) - 1
+						*assets = append(*assets, asm.Asset{Host: d.Host, FirstSeen: now})
+						idx = len(*assets) - 1
 					}
-					as := &cur.Assets[idx]
+					as := &(*assets)[idx]
 					as.Ownership = d.Class.Ownership() // set by code at record time, on every call
 					as.IPs = ips
 					as.LastSeen = now
-					raw, err := asm.MarshalAssets(cur.Assets)
-					if err != nil {
-						return err
-					}
-					if _, err := t.PutArtifact("assets.json", raw); err != nil {
-						return err
-					}
-					c := parseASMCounters(t.Run.Counters)
-					c["assets"] = int64(len(cur.Assets))
-					return t.SetCounters(c.marshal())
+					return nil
 				})
 				var r *asmRefusal
 				if err != nil && !errors.As(err, &r) {
@@ -954,7 +941,11 @@ func (s *Server) toolASMRecordAsset() actool.CoreTool {
 				if d.Class != asm.ClassOwned {
 					res["note"] = "recorded as an unverified candidate: it is not provably inside the owned networks"
 				}
-				return res, detail + " ownership=" + d.Class.Ownership(), nil, nil
+				var delta asmCounters
+				if isNew {
+					delta = asmCounters{"assets": 1}
+				}
+				return res, detail + " ownership=" + d.Class.Ownership(), delta, nil
 			})
 		})
 }
@@ -1038,32 +1029,26 @@ func (s *Server) toolASMRecordFinding() actool.CoreTool {
 				if asmt.Ignored {
 					detail += " proposed_severity_ignored=" + string(asmt.Proposed)
 				}
-				err = s.m.pg.WithASMRun(ctx, ses.run.ID, func(t *db.ASMRunTx) error {
-					cur, err := asmReadCurrent(t)
-					if err != nil {
-						return err
-					}
-					if !slices.ContainsFunc(cur.Assets, func(x asm.Asset) bool { return x.Key() == host }) {
+				buf, err := s.asmBuf(ctx, ses.run.ID)
+				if err != nil {
+					return nil, detail, nil, errors.New("the finding cannot be stored")
+				}
+				newFinding := false
+				err = buf.mutate(func(assets *[]asm.Asset, findings *[]asm.Finding, classes map[string]string) error {
+					if !slices.ContainsFunc(*assets, func(x asm.Asset) bool { return x.Key() == host }) {
 						return refuse(asmReasonUnknownAsst, "record the asset with asm_record_asset first")
 					}
-					if i := slices.IndexFunc(cur.Findings, func(x asm.Finding) bool { return x.ID == id }); i >= 0 {
-						cur.Findings[i] = f
+					if i := slices.IndexFunc(*findings, func(x asm.Finding) bool { return x.ID == id }); i >= 0 {
+						(*findings)[i] = f
 					} else {
-						if len(cur.Findings) >= asmMaxRunFindings {
+						if len(*findings) >= asmMaxRunFindings {
 							return refuse(asmReasonCap, "the run has recorded the most findings it may")
 						}
-						cur.Findings = append(cur.Findings, f)
+						*findings = append(*findings, f)
+						newFinding = true
 					}
-					raw, err := asm.MarshalFindings(cur.Findings)
-					if err != nil {
-						return err
-					}
-					if _, err := t.PutArtifact("findings.json", raw); err != nil {
-						return err
-					}
-					c := parseASMCounters(t.Run.Counters)
-					c["findings"] = int64(len(cur.Findings))
-					return t.SetCounters(c.marshal())
+					classes[id] = string(class)
+					return nil
 				})
 				var r *asmRefusal
 				if err != nil && !errors.As(err, &r) {
@@ -1074,7 +1059,11 @@ func (s *Server) toolASMRecordFinding() actool.CoreTool {
 				}
 				res := map[string]any{"id": id, "severity": asmt.Severity, "kev": asmt.KEV, "status": f.Status, "cve_unverified": len(asmt.CVEs) > 0}
 				res["note"] = "the severity was set by the server from the class; the status is the status against the baseline so far and is final only when the run finishes"
-				return res, detail, nil, nil
+				var delta asmCounters
+				if newFinding {
+					delta = asmCounters{"findings": 1}
+				}
+				return res, detail, delta, nil
 			})
 		})
 }
@@ -1093,73 +1082,13 @@ func (s *Server) toolASMFinish() actool.CoreTool {
 				return toolErr(refuse(asmReasonBadInput, "summary is required"))
 			}
 			return s.asmCall(ctx, "asm_finish_run", false, func(ses *asmSession) (map[string]any, string, asmCounters, error) {
-				base, hasBase, err := s.asmBaseline(ctx, ses)
+				end, err := s.asmFinalize(ctx, ses, asmEnd{narrative: a.Summary})
 				if err != nil {
 					return nil, "", nil, err
 				}
-				now := s.asmRT().clock.Now().UTC()
-				narrative := asmClean(a.Summary, asmNarrativeMaxBytes)
-				var res map[string]any
-				var status, stop string
-				var complete bool
-				err = s.m.pg.WithASMRun(ctx, ses.run.ID, func(t *db.ASMRunTx) error {
-					if t.Run.Status != db.ASMRunRunning {
-						return refuse(asmReasonNotRunning, "the run has ended or has not started")
-					}
-					cur, err := asmReadCurrent(t)
-					if err != nil {
-						return err
-					}
-					c := parseASMCounters(t.Run.Counters)
-					complete, stop = true, ""
-					switch {
-					case ses.windowClosed(now):
-						complete, stop = false, "window_closed"
-					case c["discovery_ok"] == 0:
-						complete, stop = false, "no_discovery"
-					}
-					// Diff computes the statuses and the changes. A partial run never resolves a finding or removes an
-					// asset. The inventory CSV reconciliation (ADR 5) is not part of this phase.
-					r := asm.Diff(base, cur, asm.DiffOptions{Complete: complete, Now: now})
-					status = db.ASMRunPartial
-					if complete {
-						status = db.ASMRunComplete
-					}
-					files := map[string][]byte{}
-					if files["assets.json"], err = asm.MarshalAssets(r.Assets); err != nil {
-						return err
-					}
-					if files["findings.json"], err = asm.MarshalFindings(r.Findings); err != nil {
-						return err
-					}
-					if files["changes.json"], err = asm.MarshalChanges(r.Changes); err != nil {
-						return err
-					}
-					files["summary.md"] = []byte(asmSummary(ses, status, stop, now, hasBase, r, c, narrative))
-					for _, name := range []string{"assets.json", "findings.json", "changes.json", "summary.md"} {
-						art, err := t.PutArtifact(name, files[name])
-						if err != nil {
-							return err
-						}
-						if art.Truncated && name != "summary.md" {
-							return refuse(asmReasonCap, name+" is larger than its cap; the run cannot be finished as stored")
-						}
-					}
-					if err := t.Finish(status, complete, stop); err != nil {
-						return err
-					}
-					res = map[string]any{"status": status, "complete": complete, "stop_reason": stop, "assets": len(r.Assets), "findings": len(r.Findings),
-						"new_findings": len(r.Changes.NewFindings), "resolved_findings": len(r.Changes.ResolvedFindings)}
-					return nil
-				})
-				var rf *asmRefusal
-				if err != nil && !errors.As(err, &rf) {
-					return nil, "", nil, errors.New("the run cannot be finished")
-				}
-				if err != nil {
-					return nil, "", nil, err
-				}
-				return res, "status=" + status + " stop=" + stop, nil, nil
+				res := map[string]any{"status": end.Status, "complete": end.Complete, "stop_reason": end.Stop, "assets": end.Assets, "findings": end.Findings,
+					"new_findings": end.NewFindings, "resolved_findings": end.ResolvedFindings}
+				return res, "status=" + end.Status + " stop=" + end.Stop, nil, nil
 			})
 		})
 }
@@ -1208,6 +1137,9 @@ func asmSummary(ses *asmSession, status, stop string, now time.Time, hasBase boo
 	list("New findings", refs(r.Changes.NewFindings))
 	list("Resolved findings", refs(r.Changes.ResolvedFindings))
 	b.WriteString("## Agent notes\n\nWritten by the agent from public sources; not verified by the server.\n\n")
+	if strings.TrimSpace(narrative) == "" {
+		narrative = "(the agent wrote no notes)"
+	}
 	b.WriteString(narrative)
 	b.WriteString("\n")
 	return b.String()

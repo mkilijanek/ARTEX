@@ -191,6 +191,9 @@ func (a *asmActive) record(host string) {
 
 func (a *asmActive) log() string {
 	a.t.Helper()
+	if err := a.s.asmFlush(context.Background(), a.run); err != nil { // the run is buffered; flush to read it
+		a.t.Fatal(err)
+	}
 	art, err := a.s.m.pg.GetASMRunArtifact(context.Background(), a.run, "actions.log")
 	if err != nil {
 		a.t.Fatal(err)
@@ -200,6 +203,9 @@ func (a *asmActive) log() string {
 
 func (a *asmActive) assets() string {
 	a.t.Helper()
+	if err := a.s.asmFlush(context.Background(), a.run); err != nil { // the run is buffered; flush to read it
+		a.t.Fatal(err)
+	}
 	art, err := a.s.m.pg.GetASMRunArtifact(context.Background(), a.run, "assets.json")
 	if err != nil {
 		a.t.Fatal(err)

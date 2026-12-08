@@ -27,7 +27,6 @@ import (
 	actool "github.com/mkilijanek/Norma/tool"
 	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/asm"
-	"github.com/mkilijanek/artex/db"
 )
 
 // The light active tools of the ASM agent (ADR 0018 phase 4, section 4.1): asm_port_scan, asm_service_probe,
@@ -185,18 +184,12 @@ func (s *Server) asmActiveTarget(ctx context.Context, ses *asmSession, raw strin
 	detail = "host=" + d.Host + " ip=" + d.Checked.String()
 	var asset asm.Asset
 	var found bool
-	err := s.m.pg.WithASMRun(ctx, ses.run.ID, func(t *db.ASMRunTx) error {
-		cur, err := asmReadCurrent(t)
-		if err != nil {
-			return err
-		}
-		if i := slices.IndexFunc(cur.Assets, func(x asm.Asset) bool { return x.Key() == d.Host }); i >= 0 {
-			asset, found = cur.Assets[i], true
-		}
-		return nil
-	})
+	cur, err := s.asmCurrent(ctx, ses.run.ID) // the run's buffer, not the stored artifact
 	if err != nil {
 		return nil, detail, errors.New("what this run recorded cannot be read")
+	}
+	if i := slices.IndexFunc(cur.Assets, func(x asm.Asset) bool { return x.Key() == d.Host }); i >= 0 {
+		asset, found = cur.Assets[i], true
 	}
 	if !found {
 		return nil, detail, refuse(asmReasonUnknownAsst, "record the host with asm_record_asset before probing it")
@@ -209,24 +202,19 @@ func (s *Server) asmActiveTarget(ctx context.Context, ses *asmSession, raw strin
 	return &asmTarget{d: d, key: key, asset: asset, guard: g, host: d.Host}, detail, nil
 }
 
-// asmUpdateAsset applies mut to the recorded asset of host inside one run transaction.
+// asmUpdateAsset applies mut to the recorded asset of host in the run's buffer.
 func (s *Server) asmUpdateAsset(ctx context.Context, ses *asmSession, host string, mut func(a *asm.Asset)) error {
-	return s.m.pg.WithASMRun(ctx, ses.run.ID, func(t *db.ASMRunTx) error {
-		cur, err := asmReadCurrent(t)
-		if err != nil {
-			return err
-		}
-		i := slices.IndexFunc(cur.Assets, func(x asm.Asset) bool { return x.Key() == host })
+	buf, err := s.asmBuf(ctx, ses.run.ID)
+	if err != nil {
+		return errors.New("what this run recorded cannot be read")
+	}
+	return buf.mutate(func(assets *[]asm.Asset, _ *[]asm.Finding, _ map[string]string) error {
+		i := slices.IndexFunc(*assets, func(x asm.Asset) bool { return x.Key() == host })
 		if i < 0 {
 			return refuse(asmReasonUnknownAsst, "the asset is not recorded")
 		}
-		mut(&cur.Assets[i])
-		raw, err := asm.MarshalAssets(cur.Assets)
-		if err != nil {
-			return err
-		}
-		_, err = t.PutArtifact("assets.json", raw)
-		return err
+		mut(&(*assets)[i])
+		return nil
 	})
 }
 

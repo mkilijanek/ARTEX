@@ -1,0 +1,168 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"slices"
+	"sync"
+
+	"github.com/mkilijanek/artex/asm"
+	"github.com/mkilijanek/artex/db"
+)
+
+// asmRunBuf is the state of one running ASM run, kept in memory (ADR 0018 section 6: "buffer and write at the end").
+// Phase 3 rewrote actions.log, assets.json and findings.json in the database on every tool call, a cost that grows with
+// the square of the number of calls. The tools now change this buffer and the run's end writes the artifacts once.
+// The counters stay in the database (a few bytes per call), so a run in progress still shows its progress.
+//
+// A buffer lives from the run's first tool call (or the runner's start) until the runner finishes the run. A server
+// that dies in between loses it; the run is then failed as interrupted (asm_run.go).
+type asmRunBuf struct {
+	mu       sync.Mutex
+	assets   []asm.Asset
+	findings []asm.Finding
+	classes  map[string]string // finding id -> finding class (asm.Finding has no class field; the findings table has vulnclass)
+	log      []byte
+	logCut   bool
+	closed   bool // the run has been finalised: nothing more is recorded
+}
+
+// asmLogCap is the size of actions.log kept in memory and stored (ADR 6: 16 MiB, then truncated with a flag).
+const asmLogCap = db.ASMActionsLogMaxBytes
+
+const asmLogCutMarker = "[actions.log is at its size cap; later lines were dropped]\n"
+
+func (b *asmRunBuf) appendLog(line string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.logCut {
+		return
+	}
+	if len(b.log)+len(line)+len(asmLogCutMarker) > asmLogCap {
+		b.log = append(b.log, asmLogCutMarker...)
+		b.logCut = true
+		return
+	}
+	b.log = append(b.log, line...)
+}
+
+func (b *asmRunBuf) logBytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return bytes.Clone(b.log)
+}
+
+// snapshot is a copy of what was recorded.
+func (b *asmRunBuf) snapshot() asm.Snapshot {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.snapshotLocked()
+}
+
+func (b *asmRunBuf) snapshotLocked() asm.Snapshot {
+	return asm.Snapshot{Assets: slices.Clone(b.assets), Findings: slices.Clone(b.findings)}
+}
+
+// mutate runs fn on the recorded assets and findings under the buffer's lock. It refuses once the run is finalised.
+func (b *asmRunBuf) mutate(fn func(assets *[]asm.Asset, findings *[]asm.Finding, classes map[string]string) error) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return refuse(asmReasonNotRunning, "the run has ended or has not started")
+	}
+	if b.classes == nil {
+		b.classes = map[string]string{}
+	}
+	return fn(&b.assets, &b.findings, b.classes)
+}
+
+func (b *asmRunBuf) classOf(id string) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.classes[id]
+}
+
+// asmBuf returns the buffer of a run, created on first use from whatever artifacts the run already has (a run built by
+// a test, or one the buffer of which was lost) and closed at once when the run is no longer running.
+func (s *Server) asmBuf(ctx context.Context, runID int64) (*asmRunBuf, error) {
+	rt := s.asmRT()
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if b := rt.bufs[runID]; b != nil {
+		return b, nil
+	}
+	if rt.bufs == nil {
+		rt.bufs = map[int64]*asmRunBuf{}
+	}
+	if len(rt.bufs) > 64 {
+		for id, b := range rt.bufs {
+			b.mu.Lock()
+			done := b.closed
+			b.mu.Unlock()
+			if done && !rt.active[id] {
+				delete(rt.bufs, id)
+			}
+		}
+	}
+	b := &asmRunBuf{classes: map[string]string{}}
+	run, err := s.m.pg.GetASMRun(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	b.closed = run.Status != db.ASMRunRunning && run.Status != db.ASMRunQueued
+	read := func(name string) []byte {
+		a, err := s.m.pg.GetASMRunArtifact(ctx, runID, name)
+		if err != nil || a.Truncated {
+			return nil
+		}
+		return a.Content
+	}
+	if snap, err := asm.ParseSnapshot(read("assets.json"), read("findings.json")); err == nil {
+		b.assets, b.findings = snap.Assets, snap.Findings
+	}
+	b.log = read("actions.log")
+	if len(b.log) > asmLogCap {
+		b.log, b.logCut = b.log[:asmLogCap], true
+	}
+	rt.bufs[runID] = b
+	return b, nil
+}
+
+// asmDropBuf forgets the buffer of a finished run.
+func (s *Server) asmDropBuf(runID int64) {
+	rt := s.asmRT()
+	rt.mu.Lock()
+	delete(rt.bufs, runID)
+	rt.mu.Unlock()
+}
+
+// asmFlush writes the buffered actions.log of a run to its artifact and, while the run is not finalised, assets.json and
+// findings.json too. A finalised run's assets.json and findings.json were written by asmFinalize and must not be
+// overwritten by a later buffer. It is the end of the runner's work for actions.log, and a read barrier for a test.
+func (s *Server) asmFlush(ctx context.Context, runID int64) error {
+	b, err := s.asmBuf(ctx, runID)
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	snap, closed := b.snapshotLocked(), b.closed
+	logb := bytes.Clone(b.log)
+	b.mu.Unlock()
+	files := map[string][]byte{"actions.log": logb}
+	if !closed {
+		if files["assets.json"], err = asm.MarshalAssets(snap.Assets); err != nil {
+			return err
+		}
+		if files["findings.json"], err = asm.MarshalFindings(snap.Findings); err != nil {
+			return err
+		}
+	}
+	return s.m.pg.WithASMRun(ctx, runID, func(t *db.ASMRunTx) error {
+		for name, content := range files {
+			if _, err := t.PutArtifact(name, content); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}

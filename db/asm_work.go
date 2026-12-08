@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // ASMAgentKey is the agent key of an ASM run's conversation (ADR 0018 section 4.1, phase 3). The agent row is seeded by
@@ -105,4 +106,184 @@ func (t *ASMRunTx) Finish(status string, complete bool, stopReason string) error
 	_, err := t.tx.ExecContext(t.ctx, `UPDATE asm_runs SET status=$2, complete=$3, stop_reason=$4, finished_at=NOW() WHERE id=$1`,
 		t.Run.ID, status, complete, stopReason)
 	return err
+}
+
+// ---- run orchestration (ADR 0018 phase 5) ----------------------------------------------------------------------------
+
+// ErrASMRunActive is returned by StartASMRun when the schedule already has a queued or running run (ADR 3.3: one run
+// of a schedule at a time). The active run is returned with it.
+var ErrASMRunActive = errors.New("asm: the schedule already has an active run")
+
+// ASMRunStart is what the runner supplies to open a run.
+type ASMRunStart struct {
+	ScheduleID    int64
+	WindowEnd     time.Time
+	OwnedPrefixes []byte // JSON array of CIDR strings frozen at start
+	Counters      []byte // JSON object
+	OutOfWindow   bool
+	OutOfWindowBy string
+	StartedAt     time.Time
+}
+
+// StartASMRun inserts a queued run unless the schedule has an active one. The check and the insert are one transaction
+// that holds the schedule row locked, so two starts of one schedule (two API calls, or the API and a scheduler) can
+// never both succeed.
+func (d *DB) StartASMRun(ctx context.Context, in ASMRunStart) (*ASMRun, error) {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var locked int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM asm_schedules WHERE id=$1 FOR UPDATE`, in.ScheduleID).Scan(&locked); errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrASMNotFound
+	} else if err != nil {
+		return nil, err
+	}
+	active, err := scanASMRun(tx.QueryRowContext(ctx, `SELECT `+asmRunCols+` FROM asm_runs WHERE schedule_id=$1 AND status IN ($2,$3) ORDER BY id DESC LIMIT 1`,
+		in.ScheduleID, ASMRunQueued, ASMRunRunning))
+	if err == nil {
+		return active, ErrASMRunActive
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	prefixes, counters := string(in.OwnedPrefixes), string(in.Counters)
+	if prefixes == "" {
+		prefixes = "[]"
+	}
+	if counters == "" {
+		counters = "{}"
+	}
+	started := in.StartedAt
+	if started.IsZero() {
+		started = time.Now()
+	}
+	var win *time.Time
+	if !in.WindowEnd.IsZero() {
+		win = &in.WindowEnd
+	}
+	run, err := scanASMRun(tx.QueryRowContext(ctx, `INSERT INTO asm_runs (schedule_id, status, started_at, window_end, owned_prefixes, counters, out_of_window, out_of_window_by)
+		VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8) RETURNING `+asmRunCols,
+		in.ScheduleID, ASMRunQueued, started, win, prefixes, counters, in.OutOfWindow, in.OutOfWindowBy))
+	if err != nil {
+		return nil, err
+	}
+	return run, tx.Commit()
+}
+
+// RecordASMSkippedRun stores a skipped_overlap or skipped_window row (ADR 3.3). It has no task and no artifacts.
+func (d *DB) RecordASMSkippedRun(ctx context.Context, scheduleID int64, status, reason string, now time.Time) (*ASMRun, error) {
+	if status != ASMRunSkippedOverlap && status != ASMRunSkippedWindow {
+		return nil, fmt.Errorf("asm: %q is not a skipped status", status)
+	}
+	return d.CreateASMRun(ctx, ASMRun{ScheduleID: scheduleID, Status: status, StartedAt: now, FinishedAt: &now, StopReason: reason})
+}
+
+// LinkASMRun attaches the task and the conversation to a queued run and sets it running. It reports false when the run
+// is no longer queued (it was failed in the meantime).
+func (d *DB) LinkASMRun(ctx context.Context, runID, taskID, convID int64) (bool, error) {
+	res, err := d.ExecContext(ctx, `UPDATE asm_runs SET task_id=$2, conversation_id=$3, status=$4 WHERE id=$1 AND status=$5`,
+		runID, taskID, convID, ASMRunRunning, ASMRunQueued)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// SetASMRunTask links the task to a queued run before the rest of the start, so that the task is known as an ASM run's
+// from the moment it exists.
+func (d *DB) SetASMRunTask(ctx context.Context, runID, taskID int64) error {
+	res, err := d.ExecContext(ctx, `UPDATE asm_runs SET task_id=$2 WHERE id=$1 AND status=$3`, runID, taskID, ASMRunQueued)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrASMRunNotRunning
+	}
+	return nil
+}
+
+// FailASMRun ends a queued or running run as failed with a stop reason. It reports false when the run had already ended.
+func (d *DB) FailASMRun(ctx context.Context, runID int64, stopReason string) (bool, error) {
+	res, err := d.ExecContext(ctx, `UPDATE asm_runs SET status=$2, complete=false, stop_reason=$3, finished_at=NOW() WHERE id=$1 AND status IN ($4,$5)`,
+		runID, ASMRunFailed, stopReason, ASMRunQueued, ASMRunRunning)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// Fail ends the locked run as failed (never the baseline). Finish refuses failed, so a failure has its own method.
+func (t *ASMRunTx) Fail(stopReason string) error {
+	_, err := t.tx.ExecContext(t.ctx, `UPDATE asm_runs SET status=$2, complete=false, stop_reason=$3, finished_at=NOW() WHERE id=$1`,
+		t.Run.ID, ASMRunFailed, stopReason)
+	return err
+}
+
+// TaskIsASMRun reports whether the task is the task of an ASM run. Such a task is a record that findings, assets and
+// the export hang off, never work for the task engine (ADR 3.2).
+func (d *DB) TaskIsASMRun(ctx context.Context, taskID int64) (bool, error) {
+	var one int
+	err := d.QueryRowContext(ctx, `SELECT 1 FROM asm_runs WHERE task_id=$1 LIMIT 1`, taskID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// PruneASMArtifacts applies the retention of ADR 13 (question 5): of the runs that have artifacts, the artifacts of all
+// but the newest keepRuns are deleted, and actions.log of all but the newest keepLogRuns. The artifacts of the baseline
+// run (the newest complete run) are never deleted, however old: after a string of partial or failed runs the baseline
+// would otherwise go and every later run would find it unreadable. Run rows are kept. It returns the number of artifact
+// rows deleted.
+func (d *DB) PruneASMArtifacts(ctx context.Context, scheduleID int64, keepRuns, keepLogRuns int) (int64, error) {
+	if keepRuns < 1 {
+		keepRuns = 1
+	}
+	if keepLogRuns < 0 {
+		keepLogRuns = 0
+	}
+	var total int64
+	res, err := d.ExecContext(ctx, `
+WITH ranked AS (
+  SELECT id, ROW_NUMBER() OVER (ORDER BY id DESC) AS rn FROM asm_runs
+  WHERE schedule_id=$1 AND status NOT IN ($3,$4,$5,$6)
+), base AS (
+  SELECT id FROM asm_runs WHERE schedule_id=$1 AND status=$7 AND complete ORDER BY id DESC LIMIT 1
+)
+DELETE FROM asm_run_artifacts a USING ranked r
+WHERE a.run_id=r.id AND r.rn>$2 AND a.run_id NOT IN (SELECT id FROM base)`,
+		scheduleID, keepRuns, ASMRunSkippedOverlap, ASMRunSkippedWindow, ASMRunQueued, ASMRunRunning, ASMRunComplete)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	total += n
+	res, err = d.ExecContext(ctx, `
+WITH ranked AS (
+  SELECT id, ROW_NUMBER() OVER (ORDER BY id DESC) AS rn FROM asm_runs
+  WHERE schedule_id=$1 AND status NOT IN ($3,$4,$5,$6)
+)
+DELETE FROM asm_run_artifacts a USING ranked r
+WHERE a.run_id=r.id AND a.name='actions.log' AND r.rn>$2`,
+		scheduleID, keepLogRuns, ASMRunSkippedOverlap, ASMRunSkippedWindow, ASMRunQueued, ASMRunRunning)
+	if err != nil {
+		return total, err
+	}
+	n, _ = res.RowsAffected()
+	return total + n, nil
+}
+
+// ASMBaselineOf returns the baseline of a run: the newest complete run of the same schedule that came before it (ADR 5).
+// nil, nil when there is none (the run was the first).
+func (d *DB) ASMBaselineOf(ctx context.Context, run *ASMRun) (*ASMRun, error) {
+	r, err := scanASMRun(d.QueryRowContext(ctx, `SELECT `+asmRunCols+` FROM asm_runs
+		WHERE schedule_id=$1 AND id<$2 AND status=$3 AND complete ORDER BY id DESC LIMIT 1`, run.ScheduleID, run.ID, ASMRunComplete))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return r, err
 }

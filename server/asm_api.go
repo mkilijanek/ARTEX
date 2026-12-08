@@ -22,8 +22,8 @@ import (
 // flips this one constant; nothing else decides it.
 const asmSchedulerAvailable = false
 
-// HTTP API of the ASM schedules and runs (ADR 0018 phase 2, issue #220). Management only: no route here starts a run,
-// schedules one, calls an agent or a tool.
+// HTTP API of the ASM schedules and runs (ADR 0018 phases 2 and 5, issue #220). Management, and one manual start (run
+// now, POST .../runs, asm_run.go): no route here schedules a run, calls a tool or edits a running run.
 //
 // Permissions (ADR 0018 question 11, assumed and confirmed: admin-only): ARTEX has one operator account today, so
 // "admin" is the logged-in operator, the same rule as the chat bridge and Signal routes (docs/design-analyst-accounts.md
@@ -48,6 +48,7 @@ func (s *Server) registerASMRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/asm/schedules/{id}/inventory", s.asmRoute(s.asmPutInventory))
 	mux.HandleFunc("DELETE /api/asm/schedules/{id}/inventory", s.asmRoute(s.asmDeleteInventory))
 	mux.HandleFunc("GET /api/asm/schedules/{id}/runs", s.asmRoute(s.asmListRuns))
+	mux.HandleFunc("POST /api/asm/schedules/{id}/runs", s.asmRoute(s.asmStartRun))
 	mux.HandleFunc("GET /api/asm/runs/{id}", s.asmRoute(s.asmGetRun))
 	mux.HandleFunc("GET /api/asm/runs/{id}/artifacts", s.asmRoute(s.asmListArtifacts))
 	mux.HandleFunc("GET /api/asm/runs/{id}/artifacts/{name}", s.asmRoute(s.asmDownloadArtifact))
@@ -434,6 +435,10 @@ func (s *Server) asmDownloadArtifact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
+	if name == "baseline.json" {
+		s.asmDownloadBaseline(w, r, id)
+		return
+	}
 	if !slices.Contains(db.ASMArtifactNames, name) {
 		writeErr(w, 404, "not found")
 		return
@@ -457,4 +462,48 @@ func (s *Server) asmDownloadArtifact(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(200)
 	_, _ = w.Write(a.Content)
+}
+
+// asmDownloadBaseline serves baseline.json, a view and never a stored file (ADR 5): the assets.json and findings.json of
+// the newest complete run of the schedule before this one, side by side; empty lists for the first run. The content of the
+// two inner documents is the stored one, so "baseline.json of run N+1 = assets.json + findings.json of run N" holds.
+func (s *Server) asmDownloadBaseline(w http.ResponseWriter, r *http.Request, id int64) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	run, err := pg.GetASMRun(r.Context(), id)
+	if err != nil {
+		asmWriteFailure(w, err)
+		return
+	}
+	prev, err := pg.ASMBaselineOf(r.Context(), run)
+	if err != nil {
+		asmWriteFailure(w, err)
+		return
+	}
+	assets, findings := []byte("[]"), []byte("[]")
+	if prev != nil {
+		a, aerr := pg.GetASMRunArtifact(r.Context(), prev.ID, "assets.json")
+		f, ferr := pg.GetASMRunArtifact(r.Context(), prev.ID, "findings.json")
+		if aerr != nil || ferr != nil || a.Truncated || f.Truncated {
+			writeErr(w, http.StatusConflict, "the baseline run has no readable inventory")
+			return
+		}
+		assets, findings = a.Content, f.Content
+	}
+	body, err := json.Marshal(map[string]json.RawMessage{"assets": assets, "findings": findings})
+	if err != nil {
+		writeErr(w, 500, "the baseline cannot be composed")
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Disposition", `attachment; filename="baseline.json"`)
+	if prev != nil {
+		h.Set("X-Baseline-Run", strconv.FormatInt(prev.ID, 10))
+	}
+	w.WriteHeader(200)
+	_, _ = w.Write(body)
 }

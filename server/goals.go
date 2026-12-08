@@ -114,6 +114,12 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	if mode != "bootstrap" {
 		mode = "resume"
 	}
+	// An ASM run's task is a record for findings and assets, not work: no planner or worker may start for it (ADR 0018 3.2).
+	if id, perr := strconv.ParseInt(t.ID, 10, 64); perr == nil && s.m.pg != nil {
+		if isASM, _ := s.m.pg.TaskIsASMRun(context.Background(), id); isASM {
+			return false, fmt.Errorf("task %s is an ASM run and cannot be started", t.ID)
+		}
+	}
 	s.concMu.Lock()
 	defer s.concMu.Unlock()
 	// Delete installs its barrier under concMu as well. Re-resolve after acquiring

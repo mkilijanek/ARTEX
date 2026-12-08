@@ -423,7 +423,7 @@ type ASMRun struct {
 	Counters       json.RawMessage `json:"counters"`
 	StopReason     string          `json:"stop_reason"`
 	// OutOfWindow and OutOfWindowBy record an admin-confirmed run-now outside the window (ADR 13, question 10: admin-only
-	// with a confirmation, recorded in the run). Reserved: nothing writes them in this phase.
+	// with a confirmation, recorded in the run). Written by the runner (server/asm_run.go).
 	OutOfWindow   bool   `json:"out_of_window"`
 	OutOfWindowBy string `json:"out_of_window_by"`
 }
@@ -555,6 +555,9 @@ func putASMRunArtifact(ctx context.Context, q asmRowQuerier, runID int64, name s
 	max, ok := asmArtifactCap(name)
 	if !ok {
 		return nil, fmt.Errorf("asm: %q is not a run artifact name", name)
+	}
+	if content == nil {
+		content = []byte{} // a nil slice would be stored as NULL
 	}
 	truncated := false
 	if len(content) > max {

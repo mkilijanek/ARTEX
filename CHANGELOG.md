@@ -4,6 +4,38 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: ASM run orchestration, phase 5 (ADR 0018, issue 220)
+
+- `POST /api/asm/schedules/{id}/runs` ("run now", `server/asm_run.go`): starts one run of a schedule and returns 202 with
+  the run. The schedule need not be enabled, `asmSchedulerAvailable` stays false and nothing schedules a run yet (phase
+  6). A run creates its task (`ASM <schedule> <date>`, coverage off, no engine: `admitTask` refuses an ASM task and the
+  task-create trigger skips it), a conversation of the `asm` agent and the `asm_runs` row, freezes the owned ASNs'
+  prefixes before the agent starts, and drives the agent with the schedule's own prompt (placeholders `[organisation]`,
+  `[RoE-ID]`, `[user agent]`, `[window]`, `[report language]` and others filled; empty means the agent's default; the
+  tools stay the profile's whatever it says). Gates in `StartASMRun`, shared with the scheduler to come: the
+  authorisation record (RoE id, approver, valid-until in the future) is a hard gate, one run per schedule at a time
+  (409; a stale active row left by a dead process is failed as `interrupted`), and a run outside the run window needs
+  the operator's confirmation (`confirm_out_of_window`) and is recorded in the run (`out_of_window`, `out_of_window_by`);
+  it gets one window length. The run never outlives the window or the authorisation.
+- A run ends complete, partial or failed with a stop reason and the counters: complete only if `asm_finish_run` was
+  reached inside the window and the discovery ran; partial for a closed window, a stop or an agent that ended without
+  finishing; failed for an agent error, no LLM, or an unreadable baseline. The five artifacts (`actions.log`,
+  `assets.json`, `findings.json`, `changes.json`, `summary.md`) are written at the end, also for a partial or failed run.
+  Only the newest complete run is the baseline.
+- Rows (ADR 6): new and existing findings of the run are written to `findings` (task of the run, worker `asm`, no
+  exploration node, so `autoDetect` and the per-finding notification path never see them) and owned assets to `assets`.
+  Unverified candidates stay in `assets.json` only.
+- Buffering: the phase 3 tools no longer rewrite `actions.log`, `assets.json` and `findings.json` on every call (quadratic);
+  they change a per-run buffer (`server/asm_buf.go`) that the run's end writes once. `asmReadCurrent` is gone: read the
+  buffer through `asmBuf`.
+- Retention per schedule (`retention_runs`, default 10; `actions_log_runs`, default 3): after each run the artifacts of
+  older runs are deleted, `actions.log` of runs older than the last 3. The baseline run's inventory is kept whatever its
+  age; run rows are kept.
+- `GET /api/asm/runs/{id}/artifacts/baseline.json` is now a generated view: the `assets.json` and `findings.json` of the
+  newest complete run before this one (empty lists for the first run), as ADR 5 and the phase 5 acceptance line state.
+- `asm.WindowAt` (the run window in the schedule's zone, across midnight), `agent.WithPromptBody`, `db.StartASMRun` and
+  friends, and the `NewTasksSince` trigger query skips ASM tasks.
+
 ### Added: ASM light active tools, phase 4 (ADR 0018, issue 220)
 
 - Five tools join the `asm` profile (now thirteen, `server/asm_active.go`): `asm_port_scan`, `asm_service_probe`,

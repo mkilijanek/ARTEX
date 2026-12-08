@@ -1,0 +1,739 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/mkilijanek/artex/agent"
+	"github.com/mkilijanek/artex/asm"
+	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/intercept"
+)
+
+// Orchestration of one ASM run (ADR 0018 phase 5, issue #220): the code that turns "run this schedule" into a task, a
+// conversation of the restricted asm agent and an asm_runs row, drives the agent, and finishes the run.
+//
+// Assumptions taken from ADR 0018 (section 13: owner decisions, and the ADR's own assumptions for the rest):
+//   - one task per run (question 4, section 3.2): the task is a record for findings, assets and the export, named
+//     "ASM <schedule> <date>", with coverage off. The task engine is never started for it: admitTaskWhen refuses a task
+//     that belongs to an asm_run, and the task-create trigger skips it;
+//   - authorisation is a hard gate (question 3): a schedule without a RoE id, an approver and a valid-until in the future
+//     starts no run, whoever asks;
+//   - "run now" outside the window (question 10, working default): only the operator (the one account ARTEX has; the
+//     API route is the same bearer-header rule as the other ASM routes), only after an explicit confirmation, recorded in
+//     the run (out_of_window, out_of_window_by). Its deadline is one window length from the start. A scheduled start never
+//     has this option (phase 6);
+//   - the owned prefixes of the schedule's owned ASNs are expanded and frozen when the run starts (ADR 6, asm_runs
+//     owned_prefixes); a provider failure freezes nothing for that ASN and leaves it to asm_whois_asn during the run;
+//   - retention (question 5, working default): the artifacts of the last 10 runs per schedule, actions.log of the last 3,
+//     counted per schedule (the schedule's own retention_runs and actions_log_runs); the baseline run's inventory is kept
+//     whatever its age, and run rows are kept;
+//   - a run is complete only if asm_finish_run was reached in the window and the discovery ran (ADR 5); an error, a stop,
+//     a closed window or an agent that ended without finishing never makes a baseline.
+
+// asmDriver runs the agent of a run. The real one is the chat agent (asmChatDrive); tests inject a scripted one.
+type asmDriver func(ctx context.Context, c *db.Conversation, msg string, maxTurns int, maxDuration time.Duration, emit func(db.Activity)) (string, error)
+
+// ASMRunRequest asks for one run of a schedule.
+type ASMRunRequest struct {
+	ScheduleID int64
+	// ConfirmOutOfWindow is the operator's confirmation of a run outside the run window (question 10). Without it such a
+	// request is refused.
+	ConfirmOutOfWindow bool
+	// Actor is the operator who asked (the JWT subject); it is stored when the run is out of window.
+	Actor string
+	// RecordSkips makes a refused start leave a skipped_overlap or skipped_window row (ADR 3.3). The scheduler sets it;
+	// a person's request does not.
+	RecordSkips bool
+}
+
+// asmStartError is a refused start; Status is the HTTP status the API answers with.
+type asmStartError struct {
+	Status  int
+	Message string
+	// NeedsConfirmation is set when only an operator's confirmation is missing.
+	NeedsConfirmation bool
+	Run               *db.ASMRun // the active run, for an overlap
+}
+
+func (e *asmStartError) Error() string { return e.Message }
+
+// asmAuthorization checks the authorisation record of a schedule (ADR 11 risk 3, question 3): RoE id, approver and a
+// valid-until that has not passed. It returns the reason it fails, or "".
+func asmAuthorization(sc *db.ASMSchedule, now time.Time) string {
+	switch {
+	case strings.TrimSpace(sc.RoeID) == "":
+		return "the schedule has no RoE id"
+	case strings.TrimSpace(sc.RoeApprover) == "":
+		return "the schedule has no approver"
+	case sc.RoeValidUntil == nil:
+		return "the schedule has no authorisation valid-until date"
+	case !sc.RoeValidUntil.After(now):
+		return "the authorisation of the schedule expired on " + sc.RoeValidUntil.UTC().Format(time.RFC3339)
+	}
+	return ""
+}
+
+func (rt *asmRuntime) setActive(id int64, on bool) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.active == nil {
+		rt.active = map[int64]bool{}
+	}
+	if on {
+		rt.active[id] = true
+	} else {
+		delete(rt.active, id)
+	}
+}
+
+func (rt *asmRuntime) isActive(id int64) bool {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.active[id]
+}
+
+// StartASMRun opens a run of a schedule: it checks the gates, creates the run row, the task and the conversation, and
+// drives the agent in the background. It returns once the run is running. Every gate is here, not in a handler, so the
+// scheduler of phase 6 meets the same ones.
+func (s *Server) StartASMRun(ctx context.Context, req ASMRunRequest) (*db.ASMRun, error) {
+	pg := s.m.pg
+	rt := s.asmRT()
+	sched, err := pg.GetASMSchedule(ctx, req.ScheduleID)
+	if err != nil {
+		return nil, err
+	}
+	now := rt.clock.Now()
+	if reason := asmAuthorization(sched, now); reason != "" {
+		return nil, &asmStartError{Status: http.StatusConflict, Message: "no run without authorisation: " + reason}
+	}
+	base, limits, err := sched.Parse()
+	if err != nil {
+		return nil, &asmStartError{Status: http.StatusConflict, Message: "the scope or limits of the schedule cannot be read"}
+	}
+	in, windowEnd, length, err := asm.WindowAt(sched.Timezone, sched.WindowStart, sched.WindowEnd, now)
+	if err != nil {
+		return nil, &asmStartError{Status: http.StatusConflict, Message: "the run window of the schedule cannot be read"}
+	}
+	outOfWindow := !in
+	if outOfWindow {
+		if !req.ConfirmOutOfWindow {
+			if req.RecordSkips {
+				_, _ = pg.RecordASMSkippedRun(ctx, sched.ID, db.ASMRunSkippedWindow, "outside the run window", now)
+			}
+			return nil, &asmStartError{Status: http.StatusConflict, NeedsConfirmation: true,
+				Message: "outside the run window (" + sched.WindowStart + " to " + sched.WindowEnd + " " + sched.Timezone + "): confirm to run now anyway"}
+		}
+		if strings.TrimSpace(req.Actor) == "" {
+			return nil, &asmStartError{Status: http.StatusForbidden, Message: "a run outside the window needs an identified operator"}
+		}
+		windowEnd = now.Add(length) // a confirmed run outside the window gets one window length
+	}
+	if sched.RoeValidUntil.Before(windowEnd) {
+		windowEnd = *sched.RoeValidUntil // the authorisation also bounds the run
+	}
+
+	start := db.ASMRunStart{ScheduleID: sched.ID, WindowEnd: windowEnd, StartedAt: now, OutOfWindow: outOfWindow}
+	if outOfWindow {
+		start.OutOfWindowBy = asmOneLine(req.Actor, 120)
+	}
+	// The insert, the check that an active row belongs to a live run and the mark that this process drives the new run
+	// are one step under startMu. Otherwise a second start could read the first one's queued row in the gap before it is
+	// marked, take it for a dead process's leftover and fail a live run. This assumes one server process.
+	rt.startMu.Lock()
+	run, err := pg.StartASMRun(ctx, start)
+	if errors.Is(err, db.ErrASMRunActive) && run != nil && !rt.isActive(run.ID) {
+		// A run row that is active in the database but not in this process was left by a process that died. It would
+		// block the schedule for ever, so it ends as failed and the start is tried once more.
+		if _, ferr := pg.FailASMRun(ctx, run.ID, "interrupted"); ferr == nil {
+			run, err = pg.StartASMRun(ctx, start)
+		}
+	}
+	if err == nil {
+		rt.setActive(run.ID, true)
+	}
+	rt.startMu.Unlock()
+	if errors.Is(err, db.ErrASMRunActive) {
+		if req.RecordSkips {
+			_, _ = pg.RecordASMSkippedRun(ctx, sched.ID, db.ASMRunSkippedOverlap, "the previous run is still active", now)
+		}
+		return nil, &asmStartError{Status: http.StatusConflict, Message: "the schedule already has an active run", Run: run}
+	}
+	if err != nil {
+		return nil, err
+	}
+	started := false
+	defer func() {
+		if !started {
+			rt.setActive(run.ID, false)
+		}
+	}()
+	abort := func(reason string, cause error) (*db.ASMRun, error) {
+		log.Printf("[asm] schedule=%d run=%d start failed (%s): %v", sched.ID, run.ID, reason, cause)
+		_, _ = pg.FailASMRun(context.Background(), run.ID, reason)
+		return nil, errors.New("the run could not be started")
+	}
+
+	// Freeze the owned networks before the agent sees anything (ADR 6).
+	prefixes, counters := s.asmFreezeAtStart(ctx, run, base, limits)
+	if err := pg.WithASMRun(ctx, run.ID, func(t *db.ASMRunTx) error {
+		b, _ := json.Marshal(prefixes)
+		if err := t.SetOwnedPrefixes(b); err != nil {
+			return err
+		}
+		return t.SetCounters(counters.marshal())
+	}); err != nil {
+		return abort("start_failed", err)
+	}
+
+	task, err := s.asmCreateTask(sched, run, now)
+	if err != nil {
+		return abort("start_failed", err)
+	}
+	taskID, _ := strconv.ParseInt(task.ID, 10, 64)
+	// Link the task at once: from here a task that is an ASM run's is refused by the task engine, whatever happens next.
+	if err := pg.SetASMRunTask(ctx, run.ID, taskID); err != nil {
+		_ = s.m.SetTaskStatus(task.ID, "failed")
+		return abort("start_failed", err)
+	}
+	conv, err := pg.CreateConversation(db.ASMAgentKey, fmt.Sprintf("ASM %s run %d", sched.Name, run.ID), nil)
+	if err != nil {
+		_ = s.m.SetTaskStatus(task.ID, "failed")
+		return abort("start_failed", err)
+	}
+	if ok, err := pg.LinkASMRun(ctx, run.ID, taskID, conv.ID); err != nil || !ok {
+		_ = s.m.SetTaskStatus(task.ID, "failed")
+		return abort("start_failed", err)
+	}
+	run, err = pg.GetASMRun(ctx, run.ID)
+	if err != nil {
+		return nil, err
+	}
+	started = true
+	rt.wg.Add(1)
+	go func() {
+		defer rt.wg.Done()
+		defer rt.setActive(run.ID, false)
+		s.driveASMRun(run, sched, conv, task.ID, windowEnd)
+	}()
+	return run, nil
+}
+
+// asmCreateTask makes the run's task (ADR 3.2). It does not start an engine and does not become the manager's active
+// task, which is the task the operator last created or opened.
+func (s *Server) asmCreateTask(sched *db.ASMSchedule, run *db.ASMRun, now time.Time) (*Task, error) {
+	coverage := false
+	opts := db.TaskCreateOptions{Name: asmOneLine(fmt.Sprintf("ASM %s %s", sched.Name, now.UTC().Format("2006-01-02")), 160), CoverageEnabled: &coverage}
+	if sched.CompanyID != nil {
+		opts.CompanyIDs = []int64{*sched.CompanyID}
+	}
+	s.m.mu.RLock()
+	prev := s.m.active
+	s.m.mu.RUnlock()
+	t, err := s.m.CreateTaskWithOptions(
+		fmt.Sprintf("ASM run %d of the schedule %q: passive discovery of the external attack surface", run.ID, sched.Name),
+		"Record the assets and findings of this ASM run; they are written when the run ends. This task is a record: no planner or worker runs for it.",
+		opts)
+	if err != nil {
+		return nil, err
+	}
+	s.m.mu.Lock()
+	s.m.active = prev
+	s.m.mu.Unlock()
+	return t, nil
+}
+
+// asmFreezeAtStart expands the schedule's owned ASNs to their announced prefixes (public, not too short, not excluded)
+// and returns the frozen list with the counters that tell asm_whois_asn an ASN is already frozen. A provider failure for
+// one ASN is counted and leaves that ASN unfrozen: its networks then stay unverified candidates, never owned ones.
+func (s *Server) asmFreezeAtStart(ctx context.Context, run *db.ASMRun, base *asm.Scope, limits asm.Limits) ([]string, asmCounters) {
+	counters := asmCounters{}
+	prefixes := []string{}
+	if len(base.OwnedASNs) == 0 {
+		return prefixes, counters
+	}
+	ses := &asmSession{run: run, base: base, scope: base, limits: limits}
+	lk := s.asmRT().lookups
+	for _, n := range base.OwnedASNs {
+		announced, err := func() ([]string, error) {
+			cctx, cancel := context.WithTimeout(asmLookupCtx(ctx, ses), 45*time.Second)
+			defer cancel()
+			rel, err := s.asmAcquire(cctx, ses, lk.Host("bgp"))
+			if err != nil {
+				return nil, err
+			}
+			defer rel()
+			return lk.Prefixes(cctx, n)
+		}()
+		if err != nil && !errors.Is(err, errASMNoData) {
+			counters["asn_freeze_failed"]++
+			log.Printf("[asm] run=%d AS%d prefixes at start: %v", run.ID, n, err)
+			continue
+		}
+		var frozen int
+		prefixes, frozen, _ = asmMergePrefixes(base, prefixes, announced)
+		counters[fmt.Sprintf("asn_frozen_%d", n)] = 1
+		counters["frozen_prefixes"] += int64(frozen)
+	}
+	return prefixes, counters
+}
+
+// asmBrief is the first message of a run: the facts the model needs and the order of its first calls. Scope and limits
+// come from asm_get_context, not from this text.
+func asmBrief(sched *db.ASMSchedule, run *db.ASMRun, windowEnd time.Time) string {
+	return fmt.Sprintf("Start ASM run %d of the schedule %q. The run window closes at %s. Authorisation: RoE %s, approved by %s, valid until %s. Write the narrative in the language %q. Call asm_get_context first.",
+		run.ID, sched.Name, windowEnd.UTC().Format(time.RFC3339), asmOneLine(sched.RoeID, 120), asmOneLine(sched.RoeApprover, 120),
+		sched.RoeValidUntil.UTC().Format(time.RFC3339), sched.SummaryLanguage)
+}
+
+// asmPromptBody renders the schedule's own prompt (ADR 7): the placeholders of the issue's template are filled from the
+// schedule, and the result replaces the agent's prompt body for this run. An empty prompt means the agent's default. The
+// prompt is guidance: the tools, the scope and the limits are enforced in code whatever it says.
+func (s *Server) asmPromptBody(sched *db.ASMSchedule, limits asm.Limits, windowEnd time.Time) string {
+	if strings.TrimSpace(sched.Prompt) == "" {
+		return ""
+	}
+	org := sched.Name
+	if sched.CompanyID != nil {
+		if c, err := s.m.pg.Assets().Companies().GetCompany(*sched.CompanyID); err == nil && c != nil && c.Name != "" {
+			org = c.Name
+		}
+	}
+	return strings.NewReplacer(
+		"[organisation]", org,
+		"[organization]", org,
+		"[RoE-ID]", sched.RoeID,
+		"[scanner egress IPs]", "none: this release is passive and sends nothing to the organisation's systems",
+		"[user agent]", limits.UserAgent,
+		"[window]", fmt.Sprintf("%s to %s %s", sched.WindowStart, sched.WindowEnd, sched.Timezone),
+		"[window end]", windowEnd.UTC().Format(time.RFC3339),
+		"[report language]", sched.SummaryLanguage,
+	).Replace(sched.Prompt)
+}
+
+// asmChatDrive is the real driver: one turn of the chat agent on the run's conversation.
+func (s *Server) asmChatDrive(ctx context.Context, c *db.Conversation, msg string, maxTurns int, maxDuration time.Duration, emit func(db.Activity)) (string, error) {
+	ca := s.resolveChatAgent(c)
+	if ca == nil {
+		return "", errASMNoLLM{s.chatUnavailableReason()}
+	}
+	return ca.Chat(ctx, c.AgentKey, s.convBusyKey(c.ID), msg, maxTurns, maxDuration, false, emit)
+}
+
+type errASMNoLLM struct{ reason string }
+
+func (e errASMNoLLM) Error() string { return e.reason }
+
+// driveASMRun runs the agent to its end and finishes the run. It runs in its own goroutine and never returns an error:
+// whatever happens, the run ends in a status.
+func (s *Server) driveASMRun(run *db.ASMRun, sched *db.ASMSchedule, conv *db.Conversation, taskID string, windowEnd time.Time) {
+	rt := s.asmRT()
+	pg := s.m.pg
+	busyKey := s.convBusyKey(conv.ID)
+	ctx, cancel := context.WithCancelCause(intercept.WithConvID(s.ctx, conv.ID))
+	s.chatMu.Lock()
+	s.chatCancel[busyKey] = cancel
+	s.chatBusy[busyKey] = true
+	s.chatMu.Unlock()
+	defer func() {
+		cancel(agent.AbortChatTurnFinished)
+		s.chatMu.Lock()
+		delete(s.chatBusy, busyKey)
+		delete(s.chatCancel, busyKey)
+		s.chatMu.Unlock()
+	}()
+
+	_, limits, _ := sched.Parse()
+	remaining := windowEnd.Sub(rt.clock.Now())
+	if remaining < time.Second {
+		remaining = time.Second
+	}
+	// The window is a hard deadline for the whole run: the agent's context ends with it (ADR 3.3). The remaining time is
+	// taken on the runtime's clock, so a test clock and the real one agree on how long that is.
+	runCtx, stop := context.WithTimeout(agent.WithPromptBody(ctx, s.asmPromptBody(sched, limits, windowEnd)), remaining)
+	defer stop()
+
+	msg := asmBrief(sched, run, windowEnd)
+	if _, err := pg.AppendConvActivity(conv.ID, db.Activity{Worker: db.ASMAgentKey, Kind: "user", Summary: firstLine(msg, 200), Detail: msg}); err != nil {
+		log.Printf("[asm] run=%d append brief: %v", run.ID, err)
+	}
+	emit := func(rec db.Activity) {
+		if _, err := pg.AppendConvActivity(conv.ID, rec); err != nil {
+			log.Printf("[asm] run=%d append activity: %v", run.ID, err)
+		}
+	}
+	drive := rt.drive
+	if drive == nil {
+		drive = s.asmChatDrive
+	}
+	_, chatErr := drive(runCtx, conv, msg, s.agentMaxTurns(db.ASMAgentKey), remaining, emit)
+	if chatErr != nil && runCtx.Err() == nil {
+		_, _ = pg.AppendConvActivity(conv.ID, db.Activity{Worker: db.ASMAgentKey, Kind: "text", IsError: true, Summary: "(error: " + chatErr.Error() + ")", Detail: chatErr.Error()})
+	}
+	_ = pg.TouchConversation(conv.ID)
+
+	// From here on the run's context is not used: finishing a run must not depend on a deadline that has passed.
+	fctx, fcancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	defer fcancel()
+	s.finishASMRun(fctx, run, taskID, runCtx, ctx, chatErr)
+}
+
+// finishASMRun ends a run the agent has stopped working on, if asm_finish_run did not end it, then writes the rows,
+// the log, the task status and the retention. The status comes from why the agent stopped:
+//
+//   - the agent called asm_finish_run: that call decided complete or partial, and stays;
+//   - the run window ended or the operator stopped the run: partial (window_closed, stopped);
+//   - the agent ended without finishing: partial (no_finish: out of turns, out of time, or it just stopped);
+//   - the agent could not run or failed with an error that is not a stop: failed (llm_unavailable, agent_error).
+//
+// A partial or failed run keeps what it recorded (assets.json, findings.json, summary.md) and is never a baseline.
+func (s *Server) finishASMRun(ctx context.Context, run *db.ASMRun, taskID string, runCtx, parent context.Context, chatErr error) {
+	pg := s.m.pg
+	cur, err := pg.GetASMRun(ctx, run.ID)
+	if err != nil {
+		log.Printf("[asm] run=%d finish: %v", run.ID, err)
+		return
+	}
+	if cur.Status == db.ASMRunRunning {
+		ses, serr := s.asmSessionForRun(ctx, cur)
+		end := asmEnd{runner: true}
+		var noLLM errASMNoLLM
+		switch {
+		case parent.Err() != nil && !errors.Is(context.Cause(parent), agent.AbortChatTurnFinished) && !errors.Is(runCtx.Err(), context.DeadlineExceeded):
+			end.partial = "stopped" // the operator stopped the conversation, or the server is shutting down
+		case runCtx.Err() != nil || (cur.WindowEnd != nil && !s.asmRT().clock.Now().Before(*cur.WindowEnd)):
+			end.partial = "window_closed"
+		case errors.As(chatErr, &noLLM):
+			end.failed = "llm_unavailable"
+		case chatErr != nil:
+			end.failed = "agent_error"
+		default:
+			end.partial = "no_finish"
+		}
+		if serr != nil {
+			log.Printf("[asm] run=%d session: %v", run.ID, serr)
+			_, _ = pg.FailASMRun(ctx, run.ID, "agent_error")
+		} else if _, ferr := s.asmFinalize(ctx, ses, end); ferr != nil {
+			log.Printf("[asm] run=%d finalize: %v", run.ID, ferr)
+			_, _ = pg.FailASMRun(ctx, run.ID, "finalize_failed")
+		}
+		cur, err = pg.GetASMRun(ctx, run.ID)
+		if err != nil {
+			return
+		}
+	}
+	s.asmAfterRun(ctx, cur, taskID)
+}
+
+// asmAfterRun is the part of a run's end that does not depend on how it ended: the findings and assets rows (ADR 6), the
+// actions.log artifact, the task status, and the retention.
+func (s *Server) asmAfterRun(ctx context.Context, run *db.ASMRun, taskID string) {
+	pg := s.m.pg
+	if buf, err := s.asmBuf(ctx, run.ID); err == nil {
+		if run.TaskID != nil && run.Status != db.ASMRunFailed {
+			if err := s.asmWriteRows(ctx, run, buf); err != nil {
+				log.Printf("[asm] run=%d rows: %v", run.ID, err)
+			}
+		}
+	}
+	if err := s.asmFlush(ctx, run.ID); err != nil {
+		log.Printf("[asm] run=%d actions.log: %v", run.ID, err)
+	}
+	status := "done"
+	if run.Status == db.ASMRunFailed {
+		status = "failed"
+	}
+	if _, err := s.m.SetTaskStatusGuarded(taskID, status); err != nil {
+		log.Printf("[asm] run=%d task status: %v", run.ID, err)
+	}
+	if sc, err := pg.GetASMSchedule(ctx, run.ScheduleID); err == nil {
+		if _, err := pg.PruneASMArtifacts(ctx, sc.ID, sc.RetentionRuns, sc.ActionsLogRuns); err != nil {
+			log.Printf("[asm] run=%d retention: %v", run.ID, err)
+		}
+	}
+	s.asmDropBuf(run.ID)
+}
+
+// asmWriteRows writes what a run observed to the findings and assets tables, with the run's task and worker "asm", so
+// the Findings and Assets pages, the status workflow and the export work on it (ADR 6).
+//
+// Choices where the ADR is silent:
+//   - only findings observed in this run (status new or existing) get a row; a resolved finding is in findings.json and
+//     changes.json, and a finding carried over from the baseline by a partial run is not an observation of this run;
+//   - only OWNED assets get a row. An unverified candidate (a CDN or SaaS address, a name outside the owned ranges) stays
+//     in assets.json: the assets table is global and company attribution would call it the organisation's own;
+//   - the findings table has no "info" severity, so an info finding is stored as low;
+//   - findings are written with AddFinding and no exploration node, so autoDetect and the task triggers, which read
+//     nodes, never see them, and no per-finding notification event is written (the summary notification is phase 7).
+func (s *Server) asmWriteRows(ctx context.Context, run *db.ASMRun, buf *asmRunBuf) error {
+	pg := s.m.pg
+	art, err := pg.GetASMRunArtifact(ctx, run.ID, "findings.json")
+	if err != nil {
+		return err
+	}
+	aart, err := pg.GetASMRunArtifact(ctx, run.ID, "assets.json")
+	if err != nil {
+		return err
+	}
+	final, err := asm.ParseSnapshot(aart.Content, art.Content)
+	if err != nil {
+		return err
+	}
+	observed := buf.snapshot()
+	sched, err := pg.GetASMSchedule(ctx, run.ScheduleID)
+	if err != nil {
+		return err
+	}
+	base, _, err := sched.Parse()
+	if err != nil {
+		return err
+	}
+	taskID := *run.TaskID
+	assetIDs := map[string]int64{}
+	store := pg.Assets()
+	var firstErr error
+	note := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	for _, a := range observed.Assets {
+		if a.Ownership != asm.OwnershipOwned {
+			continue
+		}
+		h, ip, ok := asm.NormalizeHost(a.Host)
+		if !ok {
+			continue
+		}
+		var id int64
+		var err error
+		switch {
+		case ip.IsValid():
+			id, err = store.UpsertIP(db.UpsertIPReq{IP: ip.String(), TaskID: taskID})
+		case isSeedDomain(base, h):
+			id, err = store.UpsertRootDomain(db.UpsertRootDomainReq{Domain: h, TaskID: taskID})
+		default:
+			id, err = store.UpsertSubdomain(db.UpsertSubdomainReq{Domain: h, RecordType: "A", RecordValue: a.IPs, TaskID: taskID})
+		}
+		if err != nil {
+			note(fmt.Errorf("asset %s: %w", h, err))
+			continue
+		}
+		assetIDs[h] = id
+	}
+	seen := map[string]bool{}
+	for _, f := range observed.Findings {
+		seen[f.ID] = true
+	}
+	for _, f := range final.Findings {
+		if !seen[f.ID] || f.Status == asm.StatusResolved {
+			continue
+		}
+		sev := string(f.Severity)
+		if !db.ValidSeverity(sev) {
+			sev = db.SeverityLow
+		}
+		class := buf.classOf(f.ID)
+		if class == "" {
+			class = "unknown"
+		}
+		var ids []int64
+		if id, ok := assetIDs[f.Asset]; ok {
+			ids = []int64{id}
+		}
+		summary := f.TicketSummary
+		if f.Recommendation != "" {
+			summary += "\n\nRecommendation: " + f.Recommendation
+		}
+		if _, err := pg.AddFinding(taskID, 0, "asm_"+class, f.Title, sev, summary, f.Evidence, "asm", ids); err != nil {
+			note(fmt.Errorf("finding %s: %w", f.ID, err))
+		}
+	}
+	return firstErr
+}
+
+func isSeedDomain(sc *asm.Scope, host string) bool {
+	for _, d := range sc.SeedDomains {
+		if d == host {
+			return true
+		}
+	}
+	return false
+}
+
+// ---- finalisation -----------------------------------------------------------------------------------------------
+
+// asmEnd says how a run ends. The zero value is asm_finish_run's own decision (complete if it is inside the window and
+// the discovery ran, otherwise partial). The runner sets failed or partial when the agent did not finish.
+type asmEnd struct {
+	narrative string
+	runner    bool   // the runner ends the run, not the model's tool call
+	failed    string // the stop reason of a failed run
+	partial   string // the stop reason of a run that stopped early
+}
+
+type asmEnded struct {
+	Status, Stop     string
+	Complete         bool
+	Assets, Findings int
+	NewFindings      int
+	ResolvedFindings int
+}
+
+// asmFinalize ends a run: it computes the status, the diff against the baseline and the five artifacts from the run's
+// buffer, stores them and marks the run in one transaction. It is the only place a run leaves "running".
+//
+// With a baseline that exists but cannot be read, the model's finish is refused (it cannot know what is new) and the
+// runner's end becomes failed baseline_unreadable, with the inventory stored and no changes.json: a diff against an
+// empty baseline would call everything new.
+func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (*asmEnded, error) {
+	buf, err := s.asmBuf(ctx, ses.run.ID)
+	if err != nil {
+		return nil, errors.New("the run cannot be read")
+	}
+	base, hasBase, berr := s.asmBaseline(ctx, ses)
+	unreadable := berr != nil
+	if unreadable {
+		if !end.runner {
+			return nil, berr
+		}
+		base, hasBase = asm.Snapshot{}, true
+		end.failed, end.partial = "baseline_unreadable", ""
+	}
+	now := s.asmRT().clock.Now().UTC()
+	var out asmEnded
+	err = s.m.pg.WithASMRun(ctx, ses.run.ID, func(t *db.ASMRunTx) error {
+		if t.Run.Status != db.ASMRunRunning {
+			return refuse(asmReasonNotRunning, "the run has ended or has not started")
+		}
+		// The buffer is held for the whole transaction, so no tool records into a run that is being closed.
+		buf.mu.Lock()
+		defer buf.mu.Unlock()
+		cur := buf.snapshotLocked()
+		c := parseASMCounters(t.Run.Counters)
+		complete, stop := false, ""
+		switch {
+		case end.failed != "":
+			stop = end.failed
+		case end.partial != "":
+			stop = end.partial
+		case ses.windowClosed(now):
+			stop = "window_closed"
+		case c["discovery_ok"] == 0:
+			stop = "no_discovery"
+		default:
+			complete = true
+		}
+		status := db.ASMRunPartial
+		switch {
+		case end.failed != "":
+			status = db.ASMRunFailed
+		case complete:
+			status = db.ASMRunComplete
+		}
+		// Diff computes the statuses and the changes. A partial run never resolves a finding or removes an asset. The
+		// inventory CSV reconciliation (ADR 5) is not part of this phase.
+		r := asm.Diff(base, cur, asm.DiffOptions{Complete: complete, Now: now})
+		files := map[string][]byte{"actions.log": bytes.Clone(buf.log)}
+		if files["assets.json"], err = asm.MarshalAssets(r.Assets); err != nil {
+			return err
+		}
+		if files["findings.json"], err = asm.MarshalFindings(r.Findings); err != nil {
+			return err
+		}
+		if !unreadable {
+			if files["changes.json"], err = asm.MarshalChanges(r.Changes); err != nil {
+				return err
+			}
+		}
+		c["assets"], c["findings"] = int64(len(cur.Assets)), int64(len(cur.Findings))
+		files["summary.md"] = []byte(asmSummary(ses, status, stop, now, hasBase, r, c, asmClean(end.narrative, asmNarrativeMaxBytes)))
+		for _, name := range []string{"assets.json", "findings.json", "changes.json", "summary.md", "actions.log"} {
+			content, ok := files[name]
+			if !ok {
+				continue
+			}
+			art, err := t.PutArtifact(name, content)
+			if err != nil {
+				return err
+			}
+			if art.Truncated && (name == "assets.json" || name == "findings.json" || name == "changes.json") {
+				return refuse(asmReasonCap, name+" is larger than its cap; the run cannot be finished as stored")
+			}
+		}
+		if err := t.SetCounters(c.marshal()); err != nil {
+			return err
+		}
+		if status == db.ASMRunFailed {
+			err = t.Fail(stop)
+		} else {
+			err = t.Finish(status, complete, stop)
+		}
+		if err != nil {
+			return err
+		}
+		buf.closed = true
+		out = asmEnded{Status: status, Stop: stop, Complete: complete, Assets: len(r.Assets), Findings: len(r.Findings),
+			NewFindings: len(r.Changes.NewFindings), ResolvedFindings: len(r.Changes.ResolvedFindings)}
+		return nil
+	})
+	var rf *asmRefusal
+	if err != nil && !errors.As(err, &rf) {
+		return nil, errors.New("the run cannot be finished")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// asmSessionForRun builds the session of a run outside a tool call (the runner has no conversation context).
+func (s *Server) asmSessionForRun(ctx context.Context, run *db.ASMRun) (*asmSession, error) {
+	if run.ConversationID == nil {
+		return nil, errors.New("the run has no conversation")
+	}
+	return s.asmSessionFor(intercept.WithConvID(ctx, *run.ConversationID))
+}
+
+// ---- API --------------------------------------------------------------------------------------------------------
+
+// asmStartRun is POST /api/asm/schedules/{id}/runs: run now. It does not need the schedule to be enabled (an enabled
+// flag is for the scheduler; run now is a manual start) and starts at most one run per schedule.
+func (s *Server) asmStartRun(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	id, ok := asmID(w, r)
+	if pg == nil || !ok {
+		return
+	}
+	var req struct {
+		ConfirmOutOfWindow bool `json:"confirm_out_of_window"`
+	}
+	if r.ContentLength > 0 && !asmDecode(w, r, &req) {
+		return
+	}
+	run, err := s.StartASMRun(r.Context(), ASMRunRequest{ScheduleID: id, ConfirmOutOfWindow: req.ConfirmOutOfWindow, Actor: operatorSubject(r)})
+	var se *asmStartError
+	switch {
+	case errors.As(err, &se):
+		body := map[string]any{"error": se.Message}
+		if se.NeedsConfirmation {
+			body["needs_confirmation"] = "confirm_out_of_window"
+		}
+		if se.Run != nil {
+			body["active_run_id"] = se.Run.ID
+		}
+		writeJSON(w, se.Status, body)
+	case err != nil:
+		asmWriteFailure(w, err)
+	default:
+		writeJSON(w, http.StatusAccepted, run)
+	}
+}
