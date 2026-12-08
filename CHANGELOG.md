@@ -4,6 +4,22 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: ASM scheduler, phase 6 (ADR 0018, issue 220)
+
+- `Scheduler.fireASM` (`server/scheduler_asm.go`) starts the due runs of enabled ASM schedules each tick. The schedule's
+  `cron` is read in its `timezone` (`asm.LatestSlot`, `asm/cron.go`: standard 5-field rules, day-of-month or day-of-week
+  when both are restricted, DST gap slots skipped, an autumn overlap slot fires once). Only the one most recent slot
+  after `last_slot` counts, so a server that was down never replays a burst; the slot is claimed with a compare-and-set
+  on `last_slot` (`db.ClaimASMSlot`) before the start, so it fires at most once across ticks and restarts. The start is
+  `StartASMRun` with `RecordSkips`, so the gates are the ones of "run now": an expired or missing authorisation starts
+  nothing (logged), a slot outside the run window leaves a `skipped_window` row, a slot that finds the previous run
+  active leaves a `skipped_overlap` row, and a missed slot that is processed inside the window starts one run. The run
+  context still ends at the window end and the authorisation's valid-until.
+- A schedule seen for the first time (enabled with no `last_slot`) takes `last_slot = now` and runs nothing; switching a
+  schedule from disabled to enabled clears `last_slot`, so slots that came due while it was off are not run.
+- `asmSchedulerAvailable` is now true: `PATCH /api/asm/schedules/{id}` with `enabled: true` no longer answers 409. A
+  schedule is still created disabled.
+
 ### Added: ASM run orchestration, phase 5 (ADR 0018, issue 220)
 
 - `POST /api/asm/schedules/{id}/runs` ("run now", `server/asm_run.go`): starts one run of a schedule and returns 202 with

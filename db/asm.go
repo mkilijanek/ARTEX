@@ -309,7 +309,8 @@ func (d *DB) CreateASMSchedule(ctx context.Context, in ASMScheduleInput) (*ASMSc
 }
 
 // UpdateASMSchedule validates in and replaces the editable fields of schedule id. enabled is set from the argument; the
-// caller decides whether enabling is allowed. The inventory and last_slot are not touched.
+// caller decides whether enabling is allowed. The inventory is not touched; last_slot is cleared when the schedule goes from
+// disabled to enabled, so a slot that came due while it was off is not run (the scheduler takes a fresh baseline).
 func (d *DB) UpdateASMSchedule(ctx context.Context, id int64, in ASMScheduleInput, enabled bool) (*ASMSchedule, error) {
 	v, err := in.Validate()
 	if err != nil {
@@ -317,7 +318,8 @@ func (d *DB) UpdateASMSchedule(ctx context.Context, id int64, in ASMScheduleInpu
 	}
 	row := d.QueryRowContext(ctx, `UPDATE asm_schedules SET name=$2, enabled=$3, company_id=$4, cron=$5, timezone=$6, window_start=$7,
 		window_end=$8, scope=$9::jsonb, scope_allow_private=$10, limits=$11::jsonb, prompt=$12, summary_language=$13, roe_id=$14,
-		roe_approver=$15, roe_valid_until=$16, retention_runs=$17, actions_log_runs=$18, updated_at=NOW()
+		roe_approver=$15, roe_valid_until=$16, retention_runs=$17, actions_log_runs=$18, updated_at=NOW(),
+		last_slot=CASE WHEN $3 AND NOT enabled THEN NULL ELSE last_slot END
 		WHERE id=$1 RETURNING `+asmScheduleCols, id, v.Name, enabled, v.CompanyID, v.Cron, v.Timezone, v.WindowStart, v.WindowEnd,
 		string(v.Scope), v.ScopeAllowPrivate, string(v.Limits), v.Prompt, v.SummaryLanguage, v.RoeID, v.RoeApprover,
 		v.RoeValidUntil, v.RetentionRuns, v.ActionsLogRuns)
@@ -331,10 +333,24 @@ func (d *DB) UpdateASMSchedule(ctx context.Context, id int64, in ASMScheduleInpu
 	return s, nil
 }
 
-// SetASMScheduleEnabled sets only the enabled flag.
+// SetASMScheduleEnabled sets only the enabled flag (and clears last_slot on a switch on, as UpdateASMSchedule does).
 func (d *DB) SetASMScheduleEnabled(ctx context.Context, id int64, enabled bool) error {
-	res, err := d.ExecContext(ctx, `UPDATE asm_schedules SET enabled=$2, updated_at=NOW() WHERE id=$1`, id, enabled)
+	res, err := d.ExecContext(ctx, `UPDATE asm_schedules SET enabled=$2, updated_at=NOW(),
+		last_slot=CASE WHEN $2 AND NOT enabled THEN NULL ELSE last_slot END WHERE id=$1`, id, enabled)
 	return asmAffected(res, err)
+}
+
+// ClaimASMSlot moves last_slot of an enabled schedule to slot and reports whether it did: false when the schedule is
+// gone or disabled, or last_slot is already at or after slot. It is the compare-and-set that makes a slot fire once
+// (ADR 0018 section 3.3); the scheduler claims a slot before it starts the run, so a crash in between loses the run
+// rather than repeating it. A nil last_slot is a fresh baseline: pass the current time to start counting from now.
+func (d *DB) ClaimASMSlot(ctx context.Context, id int64, slot time.Time) (bool, error) {
+	res, err := d.ExecContext(ctx, `UPDATE asm_schedules SET last_slot=$2 WHERE id=$1 AND enabled AND (last_slot IS NULL OR last_slot < $2)`, id, slot)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 func asmAffected(res sql.Result, err error) error {
