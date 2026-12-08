@@ -30,6 +30,11 @@ type Filter struct {
 	// OnStatusChange decides whether the channel receives vulnerability
 	// status-change events (only meaningful in realtime mode).
 	OnStatusChange bool `json:"on_status_change"`
+	// OnASMRun decides whether the channel receives the summary of a finished ASM run (asm_run_completed). Default
+	// off, like OnStatusChange: a channel that never asked for it sees no change. MinSeverity applies to the highest
+	// severity among the run's new findings; a run that did not complete is delivered whatever the threshold, since
+	// it is the operator's cue that the inventory is not up to date (ADR 0018 section 8).
+	OnASMRun bool `json:"on_asm_run"`
 }
 
 // ParseFilter parses a channel's filter configuration.
@@ -89,6 +94,9 @@ func (f Filter) Validate() error {
 // anomaly is treated as "match". Order of checks: event kind → severity
 // threshold → task/asset scope → vulnerability class keywords.
 func Match(f Filter, s Snapshot) bool {
+	if s.Kind == EventASMRunCompleted {
+		return matchASMRun(f, s)
+	}
 	// Status-change events are only received by channels that explicitly opted
 	// in. Default is off, because the vast majority of users expect "push" to
 	// mean "a new vulnerability was found", not a running log of every status
@@ -138,4 +146,16 @@ func containsAnyFold(s string, keywords []string) bool {
 		}
 	}
 	return false
+}
+
+// matchASMRun matches the summary of an ASM run: opt-in, the severity threshold on the highest new finding (a run that
+// ended abnormally passes it), the task scope. The asset and class filters describe findings and do not apply.
+func matchASMRun(f Filter, s Snapshot) bool {
+	if !f.OnASMRun {
+		return false
+	}
+	if (s.ASMRun == nil || !s.ASMRun.Abnormal()) && !AtLeast(s.Severity, f.MinSeverity) {
+		return false
+	}
+	return len(f.TaskIDs) == 0 || slices.Contains(f.TaskIDs, s.TaskID)
 }

@@ -4,6 +4,22 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: ASM run summary notification, phase 7 (ADR 0018, issue 220)
+
+- Event `asm_run_completed` (`notify.EventASMRunCompleted`): one summary per ASM run, never one alert per finding
+  (ADR question 9). A run that completed is announced only when it has new high or critical findings, a partial or
+  failed run always (ADR section 8), including a run that failed to start. Written by `asmNotifyRun`, called from
+  `asmAfterRun` in `server/asm_run.go`, from the run's own `changes.json`: schedule name, status and stop
+  reason, new/changed/resolved assets, new/resolved findings, new findings by severity, the worst new severity. At most
+  one event per run: `DB.AddASMRunNotification` checks for the run's event under an advisory lock, so a repeated end of
+  the same run adds nothing. The event has `finding_id` 0 and carries `snapshot.asm_run`; no migration.
+- Opt-in per channel: new filter field `on_asm_run` (default false, so no channel changes behaviour). `min_severity`
+  applies to the worst new finding of the run; a partial or failed run passes the threshold, because the inventory is
+  then not up to date. `asset_ids` and `vulnclass_*` do not apply; `task_ids` does.
+- The text is built at delivery time in the schedule's `summary_language` (English and Polish; any other tag falls
+  back to English) and rendered as an ordinary item, so every channel shows it unchanged. The link is
+  `<notify_public_base_url>/function/asm/runs/detail?id=<run>`, the page of phase 8.
+
 ### Added: ASM run orchestration, phase 5 (ADR 0018, issue 220)
 
 - `POST /api/asm/schedules/{id}/runs` ("run now", `server/asm_run.go`): starts one run of a schedule and returns 202 with

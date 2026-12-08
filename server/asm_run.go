@@ -153,7 +153,10 @@ func (s *Server) StartASMRun(ctx context.Context, req ASMRunRequest) (*db.ASMRun
 	if errors.Is(err, db.ErrASMRunActive) && run != nil && !rt.isActive(run.ID) {
 		// A run row that is active in the database but not in this process was left by a process that died. It would
 		// block the schedule for ever, so it ends as failed and the start is tried once more.
-		if _, ferr := pg.FailASMRun(ctx, run.ID, "interrupted"); ferr == nil {
+		if ended, ferr := pg.FailASMRun(ctx, run.ID, "interrupted"); ferr == nil {
+			if ended {
+				s.asmNotifyRunID(ctx, run.ID)
+			}
 			run, err = pg.StartASMRun(ctx, start)
 		}
 	}
@@ -179,6 +182,7 @@ func (s *Server) StartASMRun(ctx context.Context, req ASMRunRequest) (*db.ASMRun
 	abort := func(reason string, cause error) (*db.ASMRun, error) {
 		log.Printf("[asm] schedule=%d run=%d start failed (%s): %v", sched.ID, run.ID, reason, cause)
 		_, _ = pg.FailASMRun(context.Background(), run.ID, reason)
+		s.asmNotifyRunID(context.Background(), run.ID)
 		return nil, errors.New("the run could not be started")
 	}
 
@@ -454,6 +458,7 @@ func (s *Server) asmAfterRun(ctx context.Context, run *db.ASMRun, taskID string)
 	if _, err := s.m.SetTaskStatusGuarded(taskID, status); err != nil {
 		log.Printf("[asm] run=%d task status: %v", run.ID, err)
 	}
+	s.asmNotifyRun(ctx, run) // the one summary of the run (ADR 8); once, however often the run is ended
 	if sc, err := pg.GetASMSchedule(ctx, run.ScheduleID); err == nil {
 		if _, err := pg.PruneASMArtifacts(ctx, sc.ID, sc.RetentionRuns, sc.ActionsLogRuns); err != nil {
 			log.Printf("[asm] run=%d retention: %v", run.ID, err)
@@ -472,7 +477,7 @@ func (s *Server) asmAfterRun(ctx context.Context, run *db.ASMRun, taskID string)
 //     in assets.json: the assets table is global and company attribution would call it the organisation's own;
 //   - the findings table has no "info" severity, so an info finding is stored as low;
 //   - findings are written with AddFinding and no exploration node, so autoDetect and the task triggers, which read
-//     nodes, never see them, and no per-finding notification event is written (the summary notification is phase 7).
+//     nodes, never see them, and no per-finding notification event is written (the run's one summary is asmNotifyRun).
 func (s *Server) asmWriteRows(ctx context.Context, run *db.ASMRun, buf *asmRunBuf) error {
 	pg := s.m.pg
 	art, err := pg.GetASMRunArtifact(ctx, run.ID, "findings.json")

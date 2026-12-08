@@ -33,6 +33,9 @@ const (
 const (
 	EventFindingCreated       = "finding_created"
 	EventFindingStatusChanged = "finding_status_changed"
+	// EventASMRunCompleted is the one summary of a finished ASM run (ADR 0018 section 8). It is opt-in per channel
+	// (Filter.OnASMRun).
+	EventASMRunCompleted = "asm_run_completed"
 )
 
 // InitKind is the fallback value for an empty kind in config.

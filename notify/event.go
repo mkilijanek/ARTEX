@@ -25,7 +25,36 @@ type Snapshot struct {
 	// Non-empty only when kind=finding_status_changed.
 	FromStatus string `json:"from_status,omitempty"`
 	ToStatus   string `json:"to_status,omitempty"`
+	// Set only when kind=asm_run_completed (ADR 0018 section 8): the one summary of an ASM run. Such an event is
+	// not about a finding, so FindingID is 0; TaskID is the run's task and Severity the highest severity among the
+	// run's new findings (empty when it has none).
+	ASMRun *ASMRunSummary `json:"asm_run,omitempty"`
 }
+
+// ASMRunSummary is the payload of an asm_run_completed event: numbers and names only, frozen when the run ended. The
+// text of the message is built at delivery time from these and Language (ADR 0018 question 12), so the snapshot holds
+// no model output.
+type ASMRunSummary struct {
+	RunID        int64  `json:"run_id"`
+	ScheduleID   int64  `json:"schedule_id"`
+	ScheduleName string `json:"schedule_name"`
+	// Status is complete, partial or failed; Stop is the stop reason of a run that did not complete.
+	Status string `json:"status"`
+	Stop   string `json:"stop,omitempty"`
+	// Language is the schedule's summary language (a BCP 47 tag).
+	Language string `json:"language"`
+	// Assets: new, changed (ports, versions, certificates or ownership) and resolved (removed).
+	NewAssets      int `json:"new_assets"`
+	ChangedAssets  int `json:"changed_assets"`
+	ResolvedAssets int `json:"resolved_assets"`
+	// Findings: new and resolved, and the new ones by severity.
+	NewFindings      int            `json:"new_findings"`
+	ResolvedFindings int            `json:"resolved_findings"`
+	NewBySeverity    map[string]int `json:"new_by_severity,omitempty"`
+}
+
+// Abnormal reports whether the run ended other than complete.
+func (a ASMRunSummary) Abnormal() bool { return a.Status != "complete" }
 
 // Item is a single vulnerability to be pushed, rendered by channels.
 type Item struct {
