@@ -568,9 +568,6 @@ func TestASMRunAPI(t *testing.T) {
 	if rec.Code != 401 {
 		t.Errorf("no token = %d", rec.Code)
 	}
-	if asmSchedulerAvailable {
-		t.Fatal("this test is for the phase without a scheduler")
-	}
 	w := f.request(http.MethodPost, base, ``)
 	if w.Code != 202 {
 		t.Fatalf("run now = %d %s", w.Code, w.Body)

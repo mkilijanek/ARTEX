@@ -189,3 +189,62 @@ func TestSetASMRunTaskOnlyWhileQueued(t *testing.T) {
 		t.Errorf("the first complete run has a baseline: %+v", got)
 	}
 }
+
+// ClaimASMSlot is a compare-and-set on last_slot for an enabled schedule; switching a schedule on clears last_slot.
+func TestClaimASMSlotAndEnableClearsLastSlot(t *testing.T) {
+	d := asmTestDB(t)
+	ctx := context.Background()
+	s := asmCreate(t, d, asmTestInput("asm-claim-slot"))
+	t0 := time.Date(2026, 12, 8, 2, 0, 0, 0, time.UTC)
+	if ok, err := d.ClaimASMSlot(ctx, s.ID, t0); err != nil || ok {
+		t.Fatalf("claim on a disabled schedule = %v, %v", ok, err)
+	}
+	if err := d.SetASMScheduleEnabled(ctx, s.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		at   time.Time
+		want bool
+	}{{t0, true}, {t0, false}, {t0.Add(-time.Minute), false}, {t0.Add(time.Minute), true}} {
+		if ok, err := d.ClaimASMSlot(ctx, s.ID, tc.at); err != nil || ok != tc.want {
+			t.Fatalf("claim %s = %v, %v, want %v", tc.at, ok, err, tc.want)
+		}
+	}
+	// Enabled again with no change in state keeps last_slot; off and on clears it.
+	if err := d.SetASMScheduleEnabled(ctx, s.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := d.GetASMSchedule(ctx, s.ID); got.LastSlot == nil {
+		t.Fatal("last_slot cleared by enabling an enabled schedule")
+	}
+	if err := d.SetASMScheduleEnabled(ctx, s.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := d.GetASMSchedule(ctx, s.ID); got.LastSlot == nil {
+		t.Fatal("last_slot cleared by disabling")
+	}
+	if _, err := d.UpdateASMSchedule(ctx, s.ID, asmTestInput("asm-claim-slot"), true); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := d.GetASMSchedule(ctx, s.ID); got.LastSlot != nil {
+		t.Fatalf("last_slot after off and on = %v, want nil", got.LastSlot)
+	}
+	// A new cron or timezone starts from a fresh baseline; an update that changes neither keeps last_slot.
+	if ok, _ := d.ClaimASMSlot(ctx, s.ID, t0); !ok {
+		t.Fatal("claim")
+	}
+	same := asmTestInput("asm-claim-slot")
+	if _, err := d.UpdateASMSchedule(ctx, s.ID, same, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := d.GetASMSchedule(ctx, s.ID); got.LastSlot == nil {
+		t.Fatal("last_slot cleared by an update that changed neither cron nor timezone")
+	}
+	same.Cron = "5 4 * * *"
+	if _, err := d.UpdateASMSchedule(ctx, s.ID, same, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := d.GetASMSchedule(ctx, s.ID); got.LastSlot != nil {
+		t.Fatalf("last_slot after a cron change = %v, want nil", got.LastSlot)
+	}
+}

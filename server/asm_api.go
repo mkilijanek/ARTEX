@@ -17,10 +17,10 @@ import (
 )
 
 // asmSchedulerAvailable says whether the scheduler and the runner of the ASM working mode (ADR 0018 phases 3 to 6)
-// exist in this build. It is false in the schema-and-API phase, and the API refuses to enable a schedule while it is
-// false: a stored schedule can never fire, so an "enabled" flag would only mislead. The phase that adds the scheduler
-// flips this one constant; nothing else decides it.
-const asmSchedulerAvailable = false
+// exist in this build; while it is false the API refuses to enable a schedule, because a stored schedule could never
+// fire. It is true since phase 6 (Scheduler.fireASM): the passive and active tools, the run orchestration with the
+// authorisation, window and overlap gates, and the scheduler are all in. Nothing else decides it.
+const asmSchedulerAvailable = true
 
 // HTTP API of the ASM schedules and runs (ADR 0018 phases 2 and 5, issue #220). Management, and one manual start (run
 // now, POST .../runs, asm_run.go): no route here schedules a run, calls a tool or edits a running run.

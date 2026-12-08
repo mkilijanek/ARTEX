@@ -115,6 +115,7 @@ func (sc *Scheduler) init() {
 }
 
 func (sc *Scheduler) step() {
+	sc.fireASM() // before the early return below: ASM schedules are not agent triggers
 	triggers, err := sc.pg.ListEnabledTriggers()
 	if err != nil {
 		return

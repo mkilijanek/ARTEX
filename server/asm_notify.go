@@ -16,7 +16,7 @@ import (
 // The snapshot is written by code from the run's own rows and changes.json; no model text goes into it.
 
 // asmRunUIPath is the page of one run, relative to notify_public_base_url. The ASM pages come with phase 8 of the ADR;
-// this is the path they are to serve.
+// this is the path they serve (#230).
 const asmRunUIPath = "/system/asm/run"
 
 // asmNotifyRunID is asmNotifyRun for a run ended by FailASMRun, which has no *ASMRun in hand.
