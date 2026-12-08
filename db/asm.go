@@ -310,7 +310,8 @@ func (d *DB) CreateASMSchedule(ctx context.Context, in ASMScheduleInput) (*ASMSc
 
 // UpdateASMSchedule validates in and replaces the editable fields of schedule id. enabled is set from the argument; the
 // caller decides whether enabling is allowed. The inventory is not touched; last_slot is cleared when the schedule goes from
-// disabled to enabled, so a slot that came due while it was off is not run (the scheduler takes a fresh baseline).
+// disabled to enabled or its cron or timezone changes, so a slot that came due earlier is not run (the scheduler takes a
+// fresh baseline).
 func (d *DB) UpdateASMSchedule(ctx context.Context, id int64, in ASMScheduleInput, enabled bool) (*ASMSchedule, error) {
 	v, err := in.Validate()
 	if err != nil {
@@ -319,7 +320,7 @@ func (d *DB) UpdateASMSchedule(ctx context.Context, id int64, in ASMScheduleInpu
 	row := d.QueryRowContext(ctx, `UPDATE asm_schedules SET name=$2, enabled=$3, company_id=$4, cron=$5, timezone=$6, window_start=$7,
 		window_end=$8, scope=$9::jsonb, scope_allow_private=$10, limits=$11::jsonb, prompt=$12, summary_language=$13, roe_id=$14,
 		roe_approver=$15, roe_valid_until=$16, retention_runs=$17, actions_log_runs=$18, updated_at=NOW(),
-		last_slot=CASE WHEN $3 AND NOT enabled THEN NULL ELSE last_slot END
+		last_slot=CASE WHEN ($3 AND NOT enabled) OR cron<>$5 OR timezone<>$6 THEN NULL ELSE last_slot END
 		WHERE id=$1 RETURNING `+asmScheduleCols, id, v.Name, enabled, v.CompanyID, v.Cron, v.Timezone, v.WindowStart, v.WindowEnd,
 		string(v.Scope), v.ScopeAllowPrivate, string(v.Limits), v.Prompt, v.SummaryLanguage, v.RoeID, v.RoeApprover,
 		v.RoeValidUntil, v.RetentionRuns, v.ActionsLogRuns)

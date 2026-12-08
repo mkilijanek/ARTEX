@@ -229,4 +229,22 @@ func TestClaimASMSlotAndEnableClearsLastSlot(t *testing.T) {
 	if got, _ := d.GetASMSchedule(ctx, s.ID); got.LastSlot != nil {
 		t.Fatalf("last_slot after off and on = %v, want nil", got.LastSlot)
 	}
+	// A new cron or timezone starts from a fresh baseline; an update that changes neither keeps last_slot.
+	if ok, _ := d.ClaimASMSlot(ctx, s.ID, t0); !ok {
+		t.Fatal("claim")
+	}
+	same := asmTestInput("asm-claim-slot")
+	if _, err := d.UpdateASMSchedule(ctx, s.ID, same, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := d.GetASMSchedule(ctx, s.ID); got.LastSlot == nil {
+		t.Fatal("last_slot cleared by an update that changed neither cron nor timezone")
+	}
+	same.Cron = "5 4 * * *"
+	if _, err := d.UpdateASMSchedule(ctx, s.ID, same, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := d.GetASMSchedule(ctx, s.ID); got.LastSlot != nil {
+		t.Fatalf("last_slot after a cron change = %v, want nil", got.LastSlot)
+	}
 }

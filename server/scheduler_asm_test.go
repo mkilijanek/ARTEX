@@ -190,7 +190,7 @@ func TestASMSchedulerZoneAndCrossMidnightWindow(t *testing.T) {
 	if _, err := pg.Exec(`UPDATE asm_schedules SET last_slot=$2 WHERE id=$1`, f.sched.ID, time.Date(2026, 7, 7, 22, 0, 0, 0, time.UTC)); err != nil {
 		t.Fatal(err)
 	}
-	f.tick(sc, time.Date(2026, 7, 7, 21, 30, 5, 0, time.UTC)) // 23:30 CEST on 7 Jul, after the baseline? baseline is 22:00Z: no
+	f.tick(sc, time.Date(2026, 7, 7, 21, 30, 5, 0, time.UTC)) // before the baseline: nothing
 	before := f.statuses()
 	f.tick(sc, time.Date(2026, 7, 8, 21, 30, 5, 0, time.UTC))
 	after := f.statuses()

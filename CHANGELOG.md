@@ -16,15 +16,15 @@ All notable changes to this project are documented in this file. The format is b
   active leaves a `skipped_overlap` row, and a missed slot that is processed inside the window starts one run. The run
   context still ends at the window end and the authorisation's valid-until.
 - A schedule seen for the first time (enabled with no `last_slot`) takes `last_slot = now` and runs nothing; switching a
-  schedule from disabled to enabled clears `last_slot`, so slots that came due while it was off are not run.
+  schedule from disabled to enabled, or changing its cron or timezone, clears `last_slot`, so slots that came due earlier
+  are not run.
 - `asmSchedulerAvailable` is now true: `PATCH /api/asm/schedules/{id}` with `enabled: true` no longer answers 409. A
   schedule is still created disabled.
 
 ### Added: ASM run orchestration, phase 5 (ADR 0018, issue 220)
 
 - `POST /api/asm/schedules/{id}/runs` ("run now", `server/asm_run.go`): starts one run of a schedule and returns 202 with
-  the run. The schedule need not be enabled, `asmSchedulerAvailable` stays false and nothing schedules a run yet (phase
-  6). A run creates its task (`ASM <schedule> <date>`, coverage off, no engine: `admitTask` refuses an ASM task and the
+  the run. The schedule need not be enabled (the scheduler of phase 6 starts runs through the same function). A run creates its task (`ASM <schedule> <date>`, coverage off, no engine: `admitTask` refuses an ASM task and the
   task-create trigger skips it), a conversation of the `asm` agent and the `asm_runs` row, freezes the owned ASNs'
   prefixes before the agent starts, and drives the agent with the schedule's own prompt (placeholders `[organisation]`,
   `[RoE-ID]`, `[user agent]`, `[window]`, `[report language]` and others filled; empty means the agent's default; the
