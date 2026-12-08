@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http/httptest"
 	"net/netip"
 	"slices"
 	"sort"
@@ -107,23 +108,34 @@ type asmFixture struct {
 	clock  *asmFakeClock
 	sched  *db.ASMSchedule
 	window time.Time
+	// request calls the HTTP API with the operator's bearer token.
+	request func(method, path, body string) *httptest.ResponseRecorder
 }
 
 func newASMFixture(t *testing.T, limits string) *asmFixture {
+	return newASMFixtureWith(t, limits, nil)
+}
+
+// newASMFixtureWith builds the fixture with a change to the schedule's input (the runner tests need an authorisation).
+func newASMFixtureWith(t *testing.T, limits string, mod func(*db.ASMScheduleInput)) *asmFixture {
 	t.Helper()
-	s, _, _ := trafficEvidenceServer(t)
+	s, _, request := trafficEvidenceServer(t)
 	pg := s.m.pg
 	if limits == "" {
 		limits = `{"user_agent":"ASM-agent/1.0 (+mailto:soc@asm-t.example)"}`
 	}
 	name := fmt.Sprintf("asm-t-%d", time.Now().UnixNano())
-	sched, err := pg.CreateASMSchedule(context.Background(), db.ASMScheduleInput{Name: name, Cron: "0 2 * * 1", Timezone: "UTC", WindowStart: "01:00", WindowEnd: "05:00",
-		Scope: json.RawMessage(asmTestScope), Limits: json.RawMessage(limits)})
+	in := db.ASMScheduleInput{Name: name, Cron: "0 2 * * 1", Timezone: "UTC", WindowStart: "01:00", WindowEnd: "05:00",
+		Scope: json.RawMessage(asmTestScope), Limits: json.RawMessage(limits)}
+	if mod != nil {
+		mod(&in)
+	}
+	sched, err := pg.CreateASMSchedule(context.Background(), in)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM asm_schedules WHERE id=$1`, sched.ID) })
-	f := &asmFixture{t: t, s: s, sched: sched, clock: &asmFakeClock{now: time.Date(2026, 12, 8, 2, 0, 0, 0, time.UTC)}}
+	f := &asmFixture{t: t, s: s, sched: sched, request: request, clock: &asmFakeClock{now: time.Date(2026, 12, 8, 2, 0, 0, 0, time.UTC)}}
 	f.window = f.clock.now.Add(3 * time.Hour)
 	f.look = &asmFakeLookups{dns: map[string][]string{}}
 	f.res = &asmFakeResolver{names: map[string][]string{
@@ -202,6 +214,10 @@ func (f *asmFixture) mustRefuse(ctx context.Context, name, args, reason string) 
 
 func (f *asmFixture) artifact(run *db.ASMRun, name string) string {
 	f.t.Helper()
+	// The tools buffer the artifacts and the run's end writes them; a test reads them through a flush.
+	if err := f.s.asmFlush(context.Background(), run.ID); err != nil {
+		f.t.Fatal(err)
+	}
 	a, err := f.s.m.pg.GetASMRunArtifact(context.Background(), run.ID, name)
 	if err != nil {
 		f.t.Fatalf("artifact %s: %v", name, err)

@@ -1,0 +1,148 @@
+package db
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+)
+
+func asmArtifactNames(t *testing.T, d *DB, runID int64) map[string]bool {
+	t.Helper()
+	arts, err := d.ListASMRunArtifacts(context.Background(), runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]bool{}
+	for _, a := range arts {
+		out[a.Name] = true
+	}
+	return out
+}
+
+func asmAddRun(t *testing.T, d *DB, scheduleID int64, status string, complete bool) *ASMRun {
+	t.Helper()
+	run, err := d.CreateASMRun(context.Background(), ASMRun{ScheduleID: scheduleID, Status: status, Complete: complete})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range ASMArtifactNames {
+		if _, err := d.PutASMRunArtifact(context.Background(), run.ID, n, []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return run
+}
+
+// ADR 13, question 5: the artifacts of the last 10 runs, actions.log of the last 3, per schedule.
+func TestPruneASMArtifactsDefaultsAndOtherSchedule(t *testing.T) {
+	d := asmTestDB(t)
+	ctx := context.Background()
+	s := asmCreate(t, d, asmTestInput("asm-prune"))
+	other := asmCreate(t, d, asmTestInput("asm-prune-other"))
+	var runs []*ASMRun
+	for range 12 {
+		runs = append(runs, asmAddRun(t, d, s.ID, ASMRunComplete, true))
+	}
+	otherRun := asmAddRun(t, d, other.ID, ASMRunComplete, true)
+	skipped, err := d.RecordASMSkippedRun(ctx, s.ID, ASMRunSkippedOverlap, "busy", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.PruneASMArtifacts(ctx, s.ID, s.RetentionRuns, s.ActionsLogRuns); err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range runs {
+		got := asmArtifactNames(t, d, r.ID)
+		age := len(runs) - 1 - i // 0 is the newest
+		switch {
+		case age >= 10 && i < len(runs)-1 && len(got) != 0:
+			t.Errorf("run %d (age %d) kept %v", r.ID, age, got)
+		case age < 10 && age >= 3 && (len(got) != 4 || got["actions.log"]):
+			t.Errorf("run %d (age %d): want four files and no actions.log, got %v", r.ID, age, got)
+		case age < 3 && len(got) != 5:
+			t.Errorf("run %d (age %d): want all five, got %v", r.ID, age, got)
+		}
+	}
+	// A skipped row does not count as a run and the other schedule is untouched.
+	if n := len(asmArtifactNames(t, d, otherRun.ID)); n != 5 {
+		t.Errorf("another schedule lost artifacts: %d left", n)
+	}
+	if _, err := d.GetASMRun(ctx, skipped.ID); err != nil {
+		t.Errorf("a skipped row was removed: %v", err)
+	}
+	// The run rows stay.
+	if got, _ := d.ListASMRuns(ctx, s.ID, 500); len(got) != 13 {
+		t.Errorf("run rows: %d, want 13", len(got))
+	}
+}
+
+// After a string of partial runs the baseline must keep its inventory, or every later run would find it unreadable.
+func TestPruneASMArtifactsKeepsTheBaseline(t *testing.T) {
+	d := asmTestDB(t)
+	ctx := context.Background()
+	s := asmCreate(t, d, asmTestInput("asm-prune-base"))
+	baseline := asmAddRun(t, d, s.ID, ASMRunComplete, true)
+	var partials []*ASMRun
+	for range 12 {
+		partials = append(partials, asmAddRun(t, d, s.ID, ASMRunPartial, false))
+	}
+	if _, err := d.PruneASMArtifacts(ctx, s.ID, 10, 3); err != nil {
+		t.Fatal(err)
+	}
+	got := asmArtifactNames(t, d, baseline.ID)
+	if !got["assets.json"] || !got["findings.json"] {
+		t.Errorf("the baseline lost its inventory: %v", got)
+	}
+	if got["actions.log"] {
+		t.Errorf("the baseline's actions.log is older than the last 3 runs and goes: %v", got)
+	}
+	if n := len(asmArtifactNames(t, d, partials[0].ID)); n != 0 {
+		t.Errorf("an old partial run kept %d artifacts", n)
+	}
+	if b, err := d.LatestCompleteASMRun(ctx, s.ID, 0); err != nil || b == nil || b.ID != baseline.ID {
+		t.Errorf("baseline = %+v, %v", b, err)
+	}
+}
+
+func TestStartASMRunIsExclusive(t *testing.T) {
+	d := asmTestDB(t)
+	ctx := context.Background()
+	s := asmCreate(t, d, asmTestInput("asm-start-excl"))
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	started, active := 0, 0
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := d.StartASMRun(ctx, ASMRunStart{ScheduleID: s.ID, WindowEnd: time.Now().Add(time.Hour)})
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				started++
+			case errors.Is(err, ErrASMRunActive):
+				active++
+			default:
+				t.Errorf("start: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if started != 1 || active != 7 {
+		t.Fatalf("started %d, refused %d; want 1 and 7", started, active)
+	}
+	if _, err := d.StartASMRun(ctx, ASMRunStart{ScheduleID: 0}); !errors.Is(err, ErrASMNotFound) {
+		t.Errorf("unknown schedule: %v", err)
+	}
+	// A failed run frees the schedule.
+	runs, _ := d.ListASMRuns(ctx, s.ID, 10)
+	if ok, err := d.FailASMRun(ctx, runs[0].ID, "interrupted"); err != nil || !ok {
+		t.Fatalf("fail: %v %v", ok, err)
+	}
+	if _, err := d.StartASMRun(ctx, ASMRunStart{ScheduleID: s.ID}); err != nil {
+		t.Errorf("start after a failed run: %v", err)
+	}
+}

@@ -220,6 +220,7 @@ func (d *DB) NewTasksSince(lastID int64) ([]TaskEvent, error) {
 	rows, err := d.Query(`
 SELECT id, description, goal FROM tasks
 WHERE deleted_at IS NULL AND id > $1
+  AND NOT EXISTS (SELECT 1 FROM asm_runs r WHERE r.task_id = tasks.id)
 ORDER BY id`, lastID)
 	if err != nil {
 		return nil, err

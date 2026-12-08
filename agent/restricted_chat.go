@@ -157,7 +157,7 @@ func (c *ChatAgent) chatRestricted(ctx context.Context, p RestrictedProfile, age
 	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID})
 	opts := agentcore.Options{
 		Provider:               c.prov,
-		SystemPrompt:           []string{restrictedSystem(agentKey, p)},
+		SystemPrompt:           []string{restrictedSystemFor(ctx, agentKey, p)},
 		Tools:                  tools, // never nil: a nil list would become the SDK's default tools
 		PermissionMode:         permission.ModeBypass,
 		DisableBackgroundTasks: true, // no TaskOutput, TaskStop, TaskList, Monitor (a shell)

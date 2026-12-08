@@ -22,8 +22,8 @@ import (
 // flips this one constant; nothing else decides it.
 const asmSchedulerAvailable = false
 
-// HTTP API of the ASM schedules and runs (ADR 0018 phase 2, issue #220). Management only: no route here starts a run,
-// schedules one, calls an agent or a tool.
+// HTTP API of the ASM schedules and runs (ADR 0018 phases 2 and 5, issue #220). Management, and one manual start (run
+// now, POST .../runs, asm_run.go): no route here schedules a run, calls a tool or edits a running run.
 //
 // Permissions (ADR 0018 question 11, assumed and confirmed: admin-only): ARTEX has one operator account today, so
 // "admin" is the logged-in operator, the same rule as the chat bridge and Signal routes (docs/design-analyst-accounts.md
@@ -48,6 +48,7 @@ func (s *Server) registerASMRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/asm/schedules/{id}/inventory", s.asmRoute(s.asmPutInventory))
 	mux.HandleFunc("DELETE /api/asm/schedules/{id}/inventory", s.asmRoute(s.asmDeleteInventory))
 	mux.HandleFunc("GET /api/asm/schedules/{id}/runs", s.asmRoute(s.asmListRuns))
+	mux.HandleFunc("POST /api/asm/schedules/{id}/runs", s.asmRoute(s.asmStartRun))
 	mux.HandleFunc("GET /api/asm/runs/{id}", s.asmRoute(s.asmGetRun))
 	mux.HandleFunc("GET /api/asm/runs/{id}/artifacts", s.asmRoute(s.asmListArtifacts))
 	mux.HandleFunc("GET /api/asm/runs/{id}/artifacts/{name}", s.asmRoute(s.asmDownloadArtifact))
