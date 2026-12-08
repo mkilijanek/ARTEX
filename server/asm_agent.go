@@ -247,8 +247,6 @@ func (s *Server) asmCall(ctx context.Context, tool string, network bool, fn func
 		}
 		c := parseASMCounters(t.Run.Counters)
 		if network && ses.windowClosed(now) {
-			c["refusals"]++
-			_ = t.SetCounters(c.marshal())
 			return refuse(asm.ReasonWindowClosed, "the run window has ended")
 		}
 		if tool != "asm_finish_run" && ses.limits.RunMaxToolCalls > 0 && c["tool_calls"] >= int64(ses.limits.RunMaxToolCalls) {
@@ -260,7 +258,7 @@ func (s *Server) asmCall(ctx context.Context, tool string, network bool, fn func
 	if err != nil {
 		var r *asmRefusal
 		if errors.As(err, &r) {
-			s.asmLog(ctx, ses, tool, "refused "+r.Reason, nil)
+			s.asmLog(ctx, ses, tool, "refused "+r.Reason, asmCounters{"refusals": 1}) // the gate's transaction rolled back, so count here
 			return toolErr(err)
 		}
 		return toolErr(errors.New("the run cannot be updated"))

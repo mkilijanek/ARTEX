@@ -84,6 +84,8 @@ type asmNet struct {
 	ct, rdap, bgp string
 	client        *http.Client
 	resolvConf    string
+	// dnsAddr overrides the resolver taken from resolvConf ("host:port"). Only tests set it.
+	dnsAddr string
 	// allowLocal lets the HTTP dial reach loopback and private addresses. Only tests set it.
 	allowLocal bool
 }
@@ -318,11 +320,14 @@ func (n *asmNet) DNS(ctx context.Context, name, qtype string) ([]string, error) 
 	if !ok {
 		return nil, errors.New("unsupported record type")
 	}
-	cfg, err := dns.ClientConfigFromFile(n.resolvConf)
-	if err != nil || len(cfg.Servers) == 0 {
-		return nil, errors.New("no DNS resolver is configured")
+	server := n.dnsAddr
+	if server == "" {
+		cfg, err := dns.ClientConfigFromFile(n.resolvConf)
+		if err != nil || len(cfg.Servers) == 0 {
+			return nil, errors.New("no DNS resolver is configured")
+		}
+		server = net.JoinHostPort(cfg.Servers[0], cfg.Port)
 	}
-	server := net.JoinHostPort(cfg.Servers[0], cfg.Port)
 	m := new(dns.Msg)
 	m.SetQuestion(dns.Fqdn(name), qt)
 	m.RecursionDesired = true

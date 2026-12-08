@@ -271,7 +271,8 @@ func TestASMToolListAndSchemas(t *testing.T) {
 func TestASMProfileNarrowsTools(t *testing.T) {
 	s := &Server{}
 	s.registerASMProfile()
-	t.Cleanup(func() { agent.SetRestrictedToolProfile(db.ASMAgentKey, nil) })
+	// Re-register on cleanup, never remove: the key must stay restricted for any later test.
+	t.Cleanup(func() { s.registerASMProfile() })
 	if !agent.HasRestrictedToolProfile(db.ASMAgentKey) {
 		t.Fatal("no profile registered")
 	}
@@ -327,8 +328,12 @@ func TestASMConversationAndTriggerRefusals(t *testing.T) {
 	if w := h.a.post("/api/conversations", `{"agent_key":"asm"}`); w.Code != 409 {
 		t.Fatalf("conversation route accepted the ASM key: %d %s", w.Code, w.Body)
 	}
-	if w := h.a.post(fmt.Sprintf("/api/agents/%d/triggers", a.ID), `{"kind":"interval","interval_sec":60}`); w.Code < 400 {
-		t.Fatalf("trigger route accepted the ASM agent: %d %s", w.Code, w.Body)
+	if w := h.a.post("/api/agents/asm/triggers", `{"interval_sec":60}`); w.Code != 409 || !strings.Contains(w.Body.String(), "ASM agent cannot have triggers") {
+		t.Fatalf("trigger route: %d %s", w.Code, w.Body)
+	}
+	// the control: the same route answers 409 with the detector's own message, so the path is the real one.
+	if w := h.a.post("/api/agents/detector/triggers", `{"interval_sec":60}`); w.Code != 409 || !strings.Contains(w.Body.String(), "detection agent cannot have triggers") {
+		t.Fatalf("control route: %d %s", w.Code, w.Body)
 	}
 }
 
@@ -361,6 +366,10 @@ func TestASMToolsRefuseOutsideARun(t *testing.T) {
 
 func TestASMGetContextAndBaselineFirstRun(t *testing.T) {
 	f := newASMFixture(t, "")
+	// The inventory CSV is never passed to the model (ADR 5): a sentinel host in it must not appear in any tool output.
+	if err := f.s.m.pg.SetASMInventory(context.Background(), f.sched.ID, "inv-sentinel-name.csv", []byte("host,ip\ninventory-sentinel.asm-t.example,203.0.113.77\n")); err != nil {
+		t.Fatal(err)
+	}
 	ctx, _ := f.run()
 	out := f.mustOK(ctx, "asm_get_context", `{"run_id":5,"scope":"x"}`)
 	run := out["run"].(map[string]any)
@@ -371,14 +380,28 @@ func TestASMGetContextAndBaselineFirstRun(t *testing.T) {
 	if fmt.Sprint(sc["seed_domains"]) != "[asm-t.example]" || fmt.Sprint(sc["owned_asns"]) != "[AS64500]" {
 		t.Fatalf("scope: %v", sc)
 	}
-	if strings.Contains(fmt.Sprint(out), "inventory") && !strings.Contains(fmt.Sprint(out), "inventory_") {
-		t.Log("note: the word inventory appears only in text")
-	}
 	b := f.mustOK(ctx, "asm_get_baseline", `{"kind":"assets","page":0}`)
 	if b["first_run"] != true || b["total"].(float64) != 0 {
 		t.Fatalf("baseline: %v", b)
 	}
 	f.mustRefuse(ctx, "asm_get_baseline", `{"kind":"secrets"}`, asmReasonBadInput)
+	for name, v := range map[string]any{"context": out, "baseline": b} {
+		raw, _ := json.Marshal(v)
+		for _, bad := range []string{"inventory-sentinel", "203.0.113.77", "inv-sentinel-name"} {
+			if strings.Contains(string(raw), bad) {
+				t.Errorf("%s output carries the inventory (%s)", name, bad)
+			}
+		}
+	}
+	// after a finished run the next context still carries nothing of it.
+	f.look.dns["www.asm-t.example/A"] = []string{"203.0.113.10"}
+	f.mustOK(ctx, "asm_dns_query", `{"name":"www.asm-t.example"}`)
+	f.mustOK(ctx, "asm_finish_run", `{"summary":"x"}`)
+	ctx2, _ := f.run()
+	raw, _ := json.Marshal(f.mustOK(ctx2, "asm_get_context", `{}`))
+	if strings.Contains(string(raw), "inventory-sentinel") {
+		t.Error("the second run's context carries the inventory")
+	}
 }
 
 func TestASMCTAndDNSAreScopedBeforeAnyQuery(t *testing.T) {
@@ -697,6 +720,9 @@ func TestASMPartialRunDoesNotResolveAndWindowStopsNetworkTools(t *testing.T) {
 	out := f.mustOK(ctx2, "asm_finish_run", `{"summary":"cut short"}`)
 	if out["status"] != "partial" || out["stop_reason"] != "window_closed" {
 		t.Fatalf("finish: %v", out)
+	}
+	if c := parseASMCounters(f.reload(run2).Counters); c["refusals"] != 4 {
+		t.Errorf("gate refusals not counted: %v", c)
 	}
 	// The finding of the baseline is kept as existing, not resolved, and the asset is kept.
 	snap, err := asm.ParseSnapshot([]byte(f.artifact(run2, "assets.json")), []byte(f.artifact(run2, "findings.json")))
