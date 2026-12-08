@@ -3,6 +3,8 @@
 // a few fields the backend serializes differently (e.g. created_at as a unix int)
 // are passed through and formatted at the call site.
 
+import type { ASMArtifact, ASMRun, ASMSchedule, StartRunResult } from "@/lib/asm";
+import { parseStartRun } from "@/lib/asm";
 import type { ChatMention } from "@/lib/chat-mentions";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
@@ -925,6 +927,65 @@ export const api = {
   // Purges every exchange and compacts the index; `reclaimed` is the bytes of
   // index handed back to the filesystem. Evidence bound to findings is kept.
   trafficDeleteAll: () => del<{ deleted: number; reclaimed: number }>(`/traffic/all`),
+
+  // ---- ASM schedules and runs (ADR 0018, issue #220; operator only) ----
+  asmSchedules: () => get<ASMSchedule[]>(`/asm/schedules`).then((l) => l ?? []),
+  asmSchedule: (id: number) => get<ASMSchedule>(`/asm/schedules/${id}`),
+  asmCreateSchedule: (body: Record<string, unknown>) => post<ASMSchedule>(`/asm/schedules`, body),
+  asmUpdateSchedule: (id: number, body: Record<string, unknown>) => patch<ASMSchedule>(`/asm/schedules/${id}`, body),
+  asmDeleteSchedule: (id: number) => del<void>(`/asm/schedules/${id}`),
+  asmPutInventory: (id: number, name: string, csv: string) =>
+    put<ASMSchedule>(`/asm/schedules/${id}/inventory`, { name, csv }),
+  asmDeleteInventory: (id: number) => del<void>(`/asm/schedules/${id}/inventory`),
+  asmRuns: (scheduleId: number, limit = 50) =>
+    get<ASMRun[]>(`/asm/schedules/${scheduleId}/runs?limit=${limit}`).then((l) => l ?? []),
+  asmRun: (id: number) => get<{ run: ASMRun; artifacts: ASMArtifact[] | null }>(`/asm/runs/${id}`),
+  // asmStartRun is "run now". It returns the refusal with its fields (needs_confirmation, active_run_id) instead of
+  // throwing, because a run outside the window is retried with the operator's confirmation.
+  asmStartRun: async (scheduleId: number, confirmOutOfWindow: boolean): Promise<StartRunResult> => {
+    if (MOCK) return parseStartRun(409, { error: "ASM runs are not available in the demo" });
+    const token = getToken();
+    const r = await fetch(`/api/asm/schedules/${scheduleId}/runs`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      body: JSON.stringify(confirmOutOfWindow ? { confirm_out_of_window: true } : {}),
+    });
+    if (r.status === 401) {
+      logoutOnUnauthorized();
+      throw new Error("Unauthorized");
+    }
+    let body: unknown = null;
+    try {
+      body = await r.json();
+    } catch {
+      // Keep the status-based message for an empty or non-JSON answer.
+    }
+    return parseStartRun(r.status, body);
+  },
+  // asmArtifactBlob fetches one stored file (or the baseline.json view) with the Bearer header; the server never
+  // serves it as HTML. truncated is the server's flag that the stored file was cut at its size cap.
+  asmArtifactBlob: async (runId: number, name: string) => {
+    if (MOCK) throw new Error("ASM files are not available in the demo");
+    const token = getToken();
+    const r = await fetch(`/api/asm/runs/${runId}/artifacts/${encodeURIComponent(name)}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (r.status === 401) {
+      logoutOnUnauthorized();
+      throw new Error("Unauthorized");
+    }
+    if (!r.ok) {
+      let message = `${name}: ${r.status}`;
+      try {
+        const payload = (await r.json()) as { error?: unknown };
+        if (typeof payload.error === "string" && payload.error.trim()) message = payload.error.trim();
+      } catch {
+        // Keep the status-based message.
+      }
+      throw new Error(message);
+    }
+    return { blob: await r.blob(), truncated: r.headers.get("X-Artifact-Truncated") === "true" };
+  },
 
   // ---- app settings (runtime toggles) ----
   settings: () => get<Settings>(`/settings`),

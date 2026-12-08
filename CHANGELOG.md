@@ -4,6 +4,25 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: ASM schedules UI, phase 8 (ADR 0018, issue 220)
+
+- New page System > ASM Schedules (`/system/asm`, `web/src/app/(main)/system/asm`), operator only like the API behind it.
+  A table of schedules (cron, timezone, window, authorisation record, last run, enable switch), create and edit in one
+  dialog (cron, timezone, window, scope.yaml, private-range switch, limits with the server's ceilings as hints, user
+  agent, stop conditions, RoE id, approver and valid-until, prompt with "reset to default", summary language,
+  retention), delete with a confirmation, and the runs and the inventory CSV of the selected schedule. A schedule is
+  created disabled; saving the form never sends `enabled`.
+- Enabling a schedule while the scheduler is absent (the API answers 409) shows a notice that the schedule stays
+  disabled instead of an error, so the page needs no change when the scheduler phase lands.
+- "Run now" starts a run; outside the window the server answers 409 with `needs_confirmation`, and the UI asks for a
+  confirmation before it repeats the request with `confirm_out_of_window`. An overlap answer links the active run.
+- Run view (`/system/asm/run?id=`): status, `complete` flag, counters, `stop_reason`, the out-of-window record with the
+  confirming operator, the five stored files with size, SHA-256 and truncation flag, a text preview (never rendered as
+  HTML), a rendered `changes.json` (new, removed, resolved, ports, versions, certificates, inventory reconciliation) and
+  downloads including the `baseline.json` view. Active runs refresh every 5 s.
+- `web/src/lib/asm.ts` holds the pure helpers (form to payload, client checks mirroring `asm/limits.go`, status and
+  counter labels, `changes.json` parsing) with tests in `web/src/lib/asm.test.mjs`. No Go change.
+
 ### Added: ASM run summary notification, phase 7 (ADR 0018, issue 220)
 
 - Event `asm_run_completed` (`notify.EventASMRunCompleted`): one summary per ASM run, never one alert per finding

@@ -1,0 +1,544 @@
+// Pure helpers of the ASM schedules UI (ADR 0018 phase 8, issue #220). Kept free of `@/` alias imports so `node --test`
+// can load this file directly. The server (server/asm_api.go, db/asm.go, asm/limits.go) validates everything again; the
+// checks here only save a round trip and mirror its hard ceilings for the hints next to the fields.
+
+export interface ASMSchedule {
+  id: number;
+  name: string;
+  enabled: boolean;
+  company_id: number | null;
+  cron: string;
+  timezone: string;
+  window_start: string;
+  window_end: string;
+  scope: unknown;
+  scope_allow_private: boolean;
+  limits: Record<string, unknown>;
+  prompt: string;
+  summary_language: string;
+  roe_id: string;
+  roe_approver: string;
+  roe_valid_until: string | null;
+  retention_runs: number;
+  actions_log_runs: number;
+  inventory_name: string;
+  inventory_size: number;
+  last_slot: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ASMRun {
+  id: number;
+  schedule_id: number;
+  task_id: number | null;
+  conversation_id: number | null;
+  status: string;
+  started_at: string;
+  finished_at: string | null;
+  window_end: string | null;
+  complete: boolean;
+  owned_prefixes: unknown;
+  counters: Record<string, number> | null;
+  stop_reason: string;
+  out_of_window: boolean;
+  out_of_window_by: string;
+}
+
+export interface ASMArtifact {
+  run_id: number;
+  name: string;
+  sha256: string;
+  size: number;
+  truncated: boolean;
+  created_at: string;
+}
+
+// The stored files of a run (db.ASMArtifactNames), in the order the ADR lists them. baseline.json is a download-only view.
+export const ASM_ARTIFACT_NAMES = [
+  "actions.log",
+  "assets.json",
+  "findings.json",
+  "changes.json",
+  "summary.md",
+] as const;
+export type ASMArtifactName = (typeof ASM_ARTIFACT_NAMES)[number];
+
+// Preview cap: the artifacts can be 16 to 32 MiB, the browser shows the first part only and offers the download.
+export const ASM_PREVIEW_MAX_CHARS = 200_000;
+
+// Ceilings of asm/limits.go, shown as hints. The server stays the authority.
+export const ASM_LIMIT_CEILINGS = {
+  rps_per_host: 10,
+  rps_global: 100,
+  max_conns_per_host: 4,
+  top_ports: 1000,
+  run_max_tool_calls: 20000,
+  run_max_tokens: 10_000_000,
+  consecutive_5xx: 10,
+  latency_factor_min: 2,
+  latency_factor_max: 20,
+  waf_block_count: 10,
+} as const;
+
+export const ASM_SCOPE_TEMPLATE = `seed_domains:
+  - example.com
+owned_cidrs: []
+owned_asns: []
+exclusions:
+  domains: []
+  cidrs: []
+  ips: []
+`;
+
+export interface ASMForm {
+  name: string;
+  cron: string;
+  timezone: string;
+  windowStart: string;
+  windowEnd: string;
+  scope: string;
+  scopeAllowPrivate: boolean;
+  rpsPerHost: string;
+  rpsGlobal: string;
+  maxConnsPerHost: string;
+  topPorts: string;
+  runMaxToolCalls: string;
+  runMaxTokens: string;
+  userAgent: string;
+  stop5xx: string;
+  stopLatencyFactor: string;
+  stopWafStatuses: string;
+  stopWafCount: string;
+  prompt: string;
+  summaryLanguage: string;
+  roeId: string;
+  roeApprover: string;
+  roeValidUntil: string; // yyyy-mm-dd, "" for none
+  retentionRuns: string;
+  actionsLogRuns: string;
+}
+
+export function emptyForm(): ASMForm {
+  return {
+    name: "",
+    cron: "0 2 * * *",
+    timezone: "UTC",
+    windowStart: "01:00",
+    windowEnd: "05:00",
+    scope: ASM_SCOPE_TEMPLATE,
+    scopeAllowPrivate: false,
+    rpsPerHost: "2",
+    rpsGlobal: "20",
+    maxConnsPerHost: "2",
+    topPorts: "1000",
+    runMaxToolCalls: "3000",
+    runMaxTokens: "2000000",
+    userAgent: "ASM-agent/1.0 (+security@example.com)",
+    stop5xx: "3",
+    stopLatencyFactor: "5",
+    stopWafStatuses: "403, 429",
+    stopWafCount: "3",
+    prompt: "",
+    summaryLanguage: "en",
+    roeId: "",
+    roeApprover: "",
+    roeValidUntil: "",
+    retentionRuns: "10",
+    actionsLogRuns: "3",
+  };
+}
+
+function numStr(v: unknown, fallback: string): string {
+  return typeof v === "number" && Number.isFinite(v) ? String(v) : fallback;
+}
+
+// scopeText renders a stored scope for the editor. The server keeps the canonical JSON of the parsed scope, which is
+// valid YAML, so it can go back unchanged.
+export function scopeText(scope: unknown): string {
+  if (typeof scope === "string") return scope;
+  if (scope === null || scope === undefined) return ASM_SCOPE_TEMPLATE;
+  return JSON.stringify(scope, null, 2);
+}
+
+// dateInput turns an RFC 3339 instant into the yyyy-mm-dd of a date input (UTC day).
+export function dateInput(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const m = /^(\d{4}-\d{2}-\d{2})/.exec(iso);
+  return m ? m[1] : "";
+}
+
+export function formFromSchedule(s: ASMSchedule): ASMForm {
+  const d = emptyForm();
+  const l = (s.limits ?? {}) as Record<string, unknown>;
+  const stop = (l.stop ?? {}) as Record<string, unknown>;
+  const statuses = Array.isArray(stop.waf_block_statuses)
+    ? (stop.waf_block_statuses as unknown[]).join(", ")
+    : d.stopWafStatuses;
+  return {
+    name: s.name,
+    cron: s.cron,
+    timezone: s.timezone,
+    windowStart: s.window_start,
+    windowEnd: s.window_end,
+    scope: scopeText(s.scope),
+    scopeAllowPrivate: s.scope_allow_private,
+    rpsPerHost: numStr(l.rps_per_host, d.rpsPerHost),
+    rpsGlobal: numStr(l.rps_global, d.rpsGlobal),
+    maxConnsPerHost: numStr(l.max_conns_per_host, d.maxConnsPerHost),
+    topPorts: numStr(l.top_ports, d.topPorts),
+    runMaxToolCalls: numStr(l.run_max_tool_calls, d.runMaxToolCalls),
+    runMaxTokens: numStr(l.run_max_tokens, d.runMaxTokens),
+    userAgent: typeof l.user_agent === "string" ? l.user_agent : d.userAgent,
+    stop5xx: numStr(stop.consecutive_5xx, d.stop5xx),
+    stopLatencyFactor: numStr(stop.latency_factor, d.stopLatencyFactor),
+    stopWafStatuses: statuses,
+    stopWafCount: numStr(stop.waf_block_count, d.stopWafCount),
+    prompt: s.prompt ?? "",
+    summaryLanguage: s.summary_language,
+    roeId: s.roe_id,
+    roeApprover: s.roe_approver,
+    roeValidUntil: dateInput(s.roe_valid_until),
+    retentionRuns: String(s.retention_runs),
+    actionsLogRuns: String(s.actions_log_runs),
+  };
+}
+
+function parseNum(text: string): number | null {
+  const t = text.trim();
+  if (!/^\d+(\.\d+)?$/.test(t)) return null;
+  return Number(t);
+}
+
+function parseIntStrict(text: string): number | null {
+  const t = text.trim();
+  return /^\d+$/.test(t) ? Number(t) : null;
+}
+
+// parseStatuses reads "403, 429" into HTTP statuses; null when an entry is not one.
+export function parseStatuses(text: string): number[] | null {
+  const parts = text
+    .split(/[\s,;]+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0 || parts.length > 16) return null;
+  const out: number[] = [];
+  for (const p of parts) {
+    const n = parseIntStrict(p);
+    if (n === null || n < 100 || n > 599) return null;
+    out.push(n);
+  }
+  return out;
+}
+
+const CLOCK_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+// validateForm returns the problems found on the client; an empty list means the form may be sent.
+export function validateForm(f: ASMForm): string[] {
+  const p: string[] = [];
+  const C = ASM_LIMIT_CEILINGS;
+  if (f.name.trim() === "") p.push("Name is required.");
+  if (f.cron.trim().split(/\s+/).filter(Boolean).length !== 5)
+    p.push("Cron needs 5 fields (minute hour day-of-month month day-of-week).");
+  if (f.timezone.trim() === "" || f.timezone.trim().toLowerCase() === "local")
+    p.push("Timezone must be an IANA name such as Europe/Warsaw or UTC.");
+  if (!CLOCK_RE.test(f.windowStart.trim()) || !CLOCK_RE.test(f.windowEnd.trim()))
+    p.push("Window start and end are HH:MM times.");
+  else if (f.windowStart.trim() === f.windowEnd.trim()) p.push("Window start and end must differ.");
+  if (f.scope.trim() === "") p.push("Scope is required.");
+  const inRange = (label: string, text: string, max: number, int: boolean) => {
+    const n = int ? parseIntStrict(text) : parseNum(text);
+    if (n === null || n <= 0 || n > max) p.push(`${label}: a ${int ? "whole " : ""}number above 0 and up to ${max}.`);
+  };
+  inRange("Requests per second per host", f.rpsPerHost, C.rps_per_host, false);
+  inRange("Requests per second, global", f.rpsGlobal, C.rps_global, false);
+  const perHost = parseNum(f.rpsPerHost);
+  const global = parseNum(f.rpsGlobal);
+  if (perHost !== null && global !== null && perHost > global)
+    p.push("Requests per second per host cannot exceed the global rate.");
+  inRange("Connections per host", f.maxConnsPerHost, C.max_conns_per_host, true);
+  inRange("Top ports", f.topPorts, C.top_ports, true);
+  inRange("Tool calls per run", f.runMaxToolCalls, C.run_max_tool_calls, true);
+  inRange("Tokens per run", f.runMaxTokens, C.run_max_tokens, true);
+  inRange("Stop after consecutive 5xx", f.stop5xx, C.consecutive_5xx, true);
+  inRange("WAF block count", f.stopWafCount, C.waf_block_count, true);
+  const lf = parseNum(f.stopLatencyFactor);
+  if (lf === null || lf < C.latency_factor_min || lf > C.latency_factor_max) {
+    p.push(`Latency factor: a number from ${C.latency_factor_min} to ${C.latency_factor_max}.`);
+  }
+  if (parseStatuses(f.stopWafStatuses) === null) p.push("WAF block statuses: 1 to 16 HTTP statuses, comma separated.");
+  const ua = f.userAgent.trim();
+  if (ua === "" || !(ua.includes("@") || /https?:\/\//.test(ua)))
+    p.push("User agent must contain a contact (an e-mail or an http(s) URL).");
+  if (!/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(f.summaryLanguage.trim()))
+    p.push("Summary language is a language tag such as en or pl.");
+  const keep = parseIntStrict(f.retentionRuns);
+  if (keep === null || keep < 1 || keep > 1000) p.push("Retention: keep 1 to 1000 runs.");
+  const logs = parseIntStrict(f.actionsLogRuns);
+  if (logs === null) p.push("Actions log retention is a whole number.");
+  else if (keep !== null && logs > keep) p.push("Actions log retention cannot exceed the number of runs kept.");
+  if (f.roeValidUntil !== "" && !/^\d{4}-\d{2}-\d{2}$/.test(f.roeValidUntil))
+    p.push("Authorisation valid-until is a date.");
+  return p;
+}
+
+// authorizationGaps lists what keeps a run from starting (server/asm_run.go asmAuthorization: RoE id, approver and a
+// valid-until in the future). Used to warn on the row, never to decide: the server is the gate.
+export function authorizationGaps(
+  s: Pick<ASMSchedule, "roe_id" | "roe_approver" | "roe_valid_until">,
+  now: Date = new Date(),
+): string[] {
+  const gaps: string[] = [];
+  if (s.roe_id.trim() === "") gaps.push("no RoE id");
+  if (s.roe_approver.trim() === "") gaps.push("no approver");
+  if (!s.roe_valid_until) gaps.push("no valid-until date");
+  else if (Date.parse(s.roe_valid_until) <= now.getTime()) gaps.push("authorisation expired");
+  return gaps;
+}
+
+// formToPayload builds the body of POST and PATCH /api/asm/schedules. The scope goes as a string (scope.yaml). The
+// valid-until is sent as the end of that UTC day, so the date the operator picked is the last day a run may start.
+// wordlist and wordlist_max are never sent (passive discovery only, ADR 0018 question 13).
+export function formToPayload(f: ASMForm): Record<string, unknown> {
+  const statuses = parseStatuses(f.stopWafStatuses) ?? [];
+  const body: Record<string, unknown> = {
+    name: f.name.trim(),
+    cron: f.cron.trim().split(/\s+/).join(" "),
+    timezone: f.timezone.trim(),
+    window_start: f.windowStart.trim(),
+    window_end: f.windowEnd.trim(),
+    scope: f.scope,
+    scope_allow_private: f.scopeAllowPrivate,
+    limits: {
+      rps_per_host: Number(f.rpsPerHost),
+      rps_global: Number(f.rpsGlobal),
+      max_conns_per_host: Number(f.maxConnsPerHost),
+      user_agent: f.userAgent.trim(),
+      top_ports: Number(f.topPorts),
+      run_max_tool_calls: Number(f.runMaxToolCalls),
+      run_max_tokens: Number(f.runMaxTokens),
+      stop: {
+        consecutive_5xx: Number(f.stop5xx),
+        latency_factor: Number(f.stopLatencyFactor),
+        waf_block_statuses: statuses,
+        waf_block_count: Number(f.stopWafCount),
+      },
+    },
+    prompt: f.prompt,
+    summary_language: f.summaryLanguage.trim(),
+    roe_id: f.roeId.trim(),
+    roe_approver: f.roeApprover.trim(),
+    retention_runs: Number(f.retentionRuns),
+    actions_log_runs: Number(f.actionsLogRuns),
+  };
+  if (f.roeValidUntil !== "") body.roe_valid_until = `${f.roeValidUntil}T23:59:59Z`;
+  return body;
+}
+
+// EnableFailure classifies the answer to an enable request. The server answers 409 while the scheduler is absent from
+// the build (asmSchedulerAvailable, phases 3 to 6); that is not an error of the operator and the UI says so.
+export interface EnableFailure {
+  kind: "scheduler_unavailable" | "other";
+  message: string;
+}
+
+export function enableFailure(message: string): EnableFailure {
+  if (/scheduler/i.test(message) && /(not available|unavailable|cannot be enabled)/i.test(message)) {
+    return {
+      kind: "scheduler_unavailable",
+      message:
+        "The ASM scheduler is not available in this server build, so the schedule stays disabled. You can still run it by hand.",
+    };
+  }
+  return { kind: "other", message };
+}
+
+// StartRunResult is the answer to POST /api/asm/schedules/{id}/runs, which carries more than the generic error text.
+export type StartRunResult =
+  | { ok: true; run: ASMRun }
+  | { ok: false; status: number; error: string; needsConfirmation: boolean; activeRunId: number | null };
+
+export function parseStartRun(status: number, body: unknown): StartRunResult {
+  const b = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
+  if (status >= 200 && status < 300) return { ok: true, run: b as unknown as ASMRun };
+  return {
+    ok: false,
+    status,
+    error: typeof b.error === "string" && b.error.trim() ? b.error.trim() : `HTTP ${status}`,
+    needsConfirmation: b.needs_confirmation === "confirm_out_of_window",
+    activeRunId: typeof b.active_run_id === "number" ? b.active_run_id : null,
+  };
+}
+
+export type RunTone = "ok" | "warn" | "bad" | "info" | "muted";
+
+const RUN_STATUS: Record<string, { label: string; tone: RunTone }> = {
+  queued: { label: "Queued", tone: "info" },
+  running: { label: "Running", tone: "info" },
+  complete: { label: "Complete", tone: "ok" },
+  partial: { label: "Partial", tone: "warn" },
+  failed: { label: "Failed", tone: "bad" },
+  skipped_overlap: { label: "Skipped (overlap)", tone: "muted" },
+  skipped_window: { label: "Skipped (window)", tone: "muted" },
+};
+
+export function runStatus(status: string): { label: string; tone: RunTone } {
+  return RUN_STATUS[status] ?? { label: status || "Unknown", tone: "muted" };
+}
+
+export function runIsActive(status: string): boolean {
+  return status === "queued" || status === "running";
+}
+
+const COUNTER_LABELS: Record<string, string> = {
+  tool_calls: "Tool calls",
+  active_probes: "Active probes",
+  refusals: "Refusals",
+  assets: "Assets",
+  findings: "Findings",
+  seed_domains: "Seed domains",
+  owned_asns: "Owned ASNs",
+  frozen_prefixes: "Frozen prefixes",
+  asn_freeze_failed: "ASN freeze failures",
+  discovery_ok: "Discovery ran",
+};
+
+// runCounters turns the counters object of a run into label and value rows. Known keys come first in a stable order,
+// keys of the form asn_frozen_<n> are folded away, anything else is shown under its own name.
+export function runCounters(counters: Record<string, number> | null | undefined): { label: string; value: number }[] {
+  if (!counters || typeof counters !== "object") return [];
+  const rows: { label: string; value: number }[] = [];
+  const seen = new Set<string>();
+  for (const key of Object.keys(COUNTER_LABELS)) {
+    const v = counters[key];
+    if (typeof v === "number") {
+      rows.push({ label: COUNTER_LABELS[key], value: v });
+      seen.add(key);
+    }
+  }
+  for (const key of Object.keys(counters).sort()) {
+    const v = counters[key];
+    if (seen.has(key) || typeof v !== "number" || /^asn_frozen_\d+$/.test(key)) continue;
+    rows.push({ label: key.replace(/_/g, " "), value: v });
+  }
+  return rows;
+}
+
+// outOfWindowLabel states a confirmed run outside the window and who confirmed it; "" for an ordinary run.
+export function outOfWindowLabel(run: Pick<ASMRun, "out_of_window" | "out_of_window_by">): string {
+  if (!run.out_of_window) return "";
+  return run.out_of_window_by
+    ? `Outside the run window, confirmed by ${run.out_of_window_by}`
+    : "Outside the run window";
+}
+
+// runDuration is a short "1h 02m" text for a finished run, "" while it has no end.
+export function runDuration(run: Pick<ASMRun, "started_at" | "finished_at">): string {
+  if (!run.finished_at) return "";
+  const ms = Date.parse(run.finished_at) - Date.parse(run.started_at);
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  const s = Math.round(ms / 1000);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
+  if (m > 0) return `${m}m ${String(s % 60).padStart(2, "0")}s`;
+  return `${s}s`;
+}
+
+export function formatBytes(n: number): string {
+  if (!Number.isFinite(n) || n < 0) return "";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MiB`;
+}
+
+export interface ASMChangeRow {
+  key: string;
+  label: string;
+  items: string[];
+}
+
+export interface ASMChangesView {
+  initial: boolean;
+  complete: boolean;
+  rows: ASMChangeRow[];
+}
+
+const CHANGE_SECTIONS: [string, string][] = [
+  ["new_assets", "New assets"],
+  ["removed_assets", "Removed assets"],
+  ["pending_removal", "Pending removal"],
+  ["ownership_changes", "Ownership changes"],
+  ["opened_ports", "Opened ports"],
+  ["closed_ports", "Closed ports"],
+  ["version_changes", "Version changes"],
+  ["certificate_changes", "Certificate changes"],
+  ["new_findings", "New findings"],
+  ["existing_findings", "Existing findings"],
+  ["resolved_findings", "Resolved findings"],
+  ["shadow_it_candidates", "Shadow IT candidates"],
+  ["possibly_decommissioned", "Possibly decommissioned"],
+];
+
+function describeItem(v: unknown): string {
+  if (typeof v === "string") return v;
+  if (!v || typeof v !== "object") return String(v);
+  const o = v as Record<string, unknown>;
+  if (typeof o.severity === "string" && typeof o.title === "string") {
+    return `[${o.severity}] ${o.title}${typeof o.asset === "string" ? ` (${o.asset})` : ""}`;
+  }
+  if (typeof o.missed_runs === "number") return `${String(o.asset)} (missed ${o.missed_runs} runs)`;
+  if ("from" in o && "to" in o) {
+    const where = [o.asset, o.field].filter((x) => typeof x === "string" && x).join(" ");
+    return `${where}: ${String(o.from)} -> ${String(o.to)}`;
+  }
+  return Object.entries(o)
+    .map(([k, x]) => `${k}=${typeof x === "object" ? JSON.stringify(x) : String(x)}`)
+    .join(" ");
+}
+
+// parseChanges reads the text of changes.json for the rendered view (new, removed, resolved and the rest). It returns
+// null when the text is not the document, for example a truncated file; the caller then shows the raw text.
+export function parseChanges(text: string): ASMChangesView | null {
+  let doc: unknown;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return null;
+  const o = doc as Record<string, unknown>;
+  const rows: ASMChangeRow[] = [];
+  for (const [key, label] of CHANGE_SECTIONS) {
+    const list = o[key];
+    if (Array.isArray(list)) rows.push({ key, label, items: list.map(describeItem) });
+  }
+  if (rows.length === 0) return null;
+  return { initial: o.initial === true, complete: o.complete === true, rows };
+}
+
+// previewText cuts a long artifact for display; truncated says the view is not the whole file.
+export function previewText(text: string, max: number = ASM_PREVIEW_MAX_CHARS): { text: string; truncated: boolean } {
+  return text.length > max ? { text: text.slice(0, max), truncated: true } : { text, truncated: false };
+}
+
+// prettyJson indents a JSON artifact for reading; text that is not JSON (a cut file) is returned as is.
+export function prettyJson(text: string): string {
+  try {
+    return JSON.stringify(JSON.parse(text), null, 2);
+  } catch {
+    return text;
+  }
+}
+
+// inventoryFileProblem checks the CSV before upload, the way the server does: 1 byte to 2 MiB (db.ASMInventoryMaxBytes) and a header with a host or an ip column.
+export const ASM_INVENTORY_MAX_BYTES = 2 << 20;
+
+export function inventoryProblem(csv: string): string {
+  if (csv.length === 0) return "The file is empty.";
+  if (new TextEncoder().encode(csv).length > ASM_INVENTORY_MAX_BYTES) return "The file is larger than 2 MiB.";
+  const head = csv.replace(/^﻿/, "").split(/\r?\n/, 1)[0] ?? "";
+  const cols = head.split(/[,;\t]/).map((c) => c.trim().replace(/^"|"$/g, "").toLowerCase());
+  if (!cols.includes("host") && !cols.includes("ip")) return "The header row needs a host or an ip column.";
+  return "";
+}

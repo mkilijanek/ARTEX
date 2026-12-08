@@ -1,0 +1,195 @@
+import {
+  authorizationGaps,
+  emptyForm,
+  enableFailure,
+  formFromSchedule,
+  formToPayload,
+  inventoryProblem,
+  outOfWindowLabel,
+  parseChanges,
+  parseStartRun,
+  parseStatuses,
+  previewText,
+  runCounters,
+  runDuration,
+  runStatus,
+  validateForm,
+} from "./asm.ts";
+import assert from "node:assert/strict";
+import test from "node:test";
+
+function filled() {
+  return { ...emptyForm(), name: "Weekly", roeId: "RoE-1", roeApprover: "CISO", roeValidUntil: "2027-01-31" };
+}
+
+test("the default form is valid", () => {
+  assert.deepEqual(validateForm(filled()), []);
+});
+
+test("validateForm reports the fields the server would refuse", () => {
+  const f = { ...filled(), name: " ", cron: "* * *", timezone: "Local", windowStart: "5:00", windowEnd: "05:00" };
+  const p = validateForm(f).join("\n");
+  assert.match(p, /Name is required/);
+  assert.match(p, /5 fields/);
+  assert.match(p, /IANA/);
+  assert.match(p, /HH:MM/);
+  assert.match(validateForm({ ...filled(), windowStart: "02:00", windowEnd: "02:00" }).join(), /must differ/);
+});
+
+test("validateForm applies the ceilings of asm/limits.go", () => {
+  assert.match(validateForm({ ...filled(), rpsPerHost: "11" }).join(), /per host/);
+  assert.match(validateForm({ ...filled(), rpsPerHost: "30", rpsGlobal: "20" }).join(), /cannot exceed/);
+  assert.match(validateForm({ ...filled(), maxConnsPerHost: "5" }).join(), /Connections/);
+  assert.match(validateForm({ ...filled(), maxConnsPerHost: "1.5" }).join(), /Connections/);
+  assert.match(validateForm({ ...filled(), stopLatencyFactor: "1" }).join(), /Latency/);
+  assert.match(validateForm({ ...filled(), stopWafStatuses: "403, 99" }).join(), /WAF block statuses/);
+  assert.match(validateForm({ ...filled(), retentionRuns: "0" }).join(), /Retention/);
+  assert.match(validateForm({ ...filled(), retentionRuns: "5", actionsLogRuns: "6" }).join(), /Actions log/);
+});
+
+test("the user agent needs a contact", () => {
+  assert.match(validateForm({ ...filled(), userAgent: "ASM-agent/1.0" }).join(), /contact/);
+  assert.deepEqual(validateForm({ ...filled(), userAgent: "ASM/1 (+https://example.com/asm)" }), []);
+});
+
+test("parseStatuses", () => {
+  assert.deepEqual(parseStatuses("403, 429 ;503"), [403, 429, 503]);
+  for (const bad of ["", "abc", "99", "600", "403,x"]) assert.equal(parseStatuses(bad), null, bad);
+});
+
+test("formToPayload sends the scope as a string, never a wordlist, and the end of the valid-until day", () => {
+  const body = formToPayload({ ...filled(), cron: "0   2 * * 1" });
+  assert.equal(body.cron, "0 2 * * 1");
+  assert.equal(typeof body.scope, "string");
+  assert.equal(body.roe_valid_until, "2027-01-31T23:59:59Z");
+  assert.equal("wordlist" in body, false);
+  assert.equal("wordlist_max" in body.limits, false);
+  assert.deepEqual(body.limits.stop.waf_block_statuses, [403, 429]);
+  assert.equal(body.limits.rps_per_host, 2);
+  assert.equal(body.enabled, undefined);
+  assert.equal("roe_valid_until" in formToPayload({ ...filled(), roeValidUntil: "" }), false);
+});
+
+test("formFromSchedule round-trips a stored schedule", () => {
+  const stored = {
+    id: 3,
+    name: "S",
+    enabled: false,
+    company_id: null,
+    cron: "0 3 * * *",
+    timezone: "Europe/Warsaw",
+    window_start: "22:00",
+    window_end: "04:00",
+    scope: { seed_domains: ["a.example"] },
+    scope_allow_private: true,
+    limits: {
+      rps_per_host: 1,
+      rps_global: 5,
+      max_conns_per_host: 1,
+      user_agent: "UA (+a@b.c)",
+      top_ports: 100,
+      run_max_tool_calls: 10,
+      run_max_tokens: 1000,
+      stop: { consecutive_5xx: 2, latency_factor: 3, waf_block_statuses: [403], waf_block_count: 2 },
+    },
+    prompt: "p",
+    summary_language: "pl",
+    roe_id: "R",
+    roe_approver: "A",
+    roe_valid_until: "2027-02-01T23:59:59Z",
+    retention_runs: 7,
+    actions_log_runs: 2,
+    inventory_name: "",
+    inventory_size: 0,
+    last_slot: null,
+    created_at: "",
+    updated_at: "",
+  };
+  const f = formFromSchedule(stored);
+  assert.equal(f.roeValidUntil, "2027-02-01");
+  assert.equal(f.stopWafStatuses, "403");
+  assert.match(f.scope, /a\.example/);
+  assert.deepEqual(validateForm(f), []);
+  const back = formToPayload(f);
+  assert.equal(back.limits.top_ports, 100);
+  assert.equal(back.retention_runs, 7);
+});
+
+test("authorizationGaps lists what blocks a run", () => {
+  const now = new Date("2026-12-08T00:00:00Z");
+  assert.deepEqual(
+    authorizationGaps({ roe_id: "R", roe_approver: "A", roe_valid_until: "2027-01-01T00:00:00Z" }, now),
+    [],
+  );
+  assert.deepEqual(authorizationGaps({ roe_id: "", roe_approver: " ", roe_valid_until: null }, now), [
+    "no RoE id",
+    "no approver",
+    "no valid-until date",
+  ]);
+  assert.deepEqual(
+    authorizationGaps({ roe_id: "R", roe_approver: "A", roe_valid_until: "2026-12-01T00:00:00Z" }, now),
+    ["authorisation expired"],
+  );
+});
+
+test("enableFailure treats the scheduler 409 as a notice and passes other errors through", () => {
+  const msg =
+    "a schedule cannot be enabled yet: the ASM scheduler is not available in this build, schedules stay disabled";
+  assert.equal(enableFailure(msg).kind, "scheduler_unavailable");
+  assert.match(enableFailure(msg).message, /stays disabled/);
+  assert.deepEqual(enableFailure("name already taken"), { kind: "other", message: "name already taken" });
+});
+
+test("parseStartRun reads the confirmation request and the overlap", () => {
+  const needs = parseStartRun(409, { error: "outside the run window", needs_confirmation: "confirm_out_of_window" });
+  assert.equal(needs.ok, false);
+  assert.equal(needs.needsConfirmation, true);
+  const overlap = parseStartRun(409, { error: "a run is active", active_run_id: 12 });
+  assert.equal(overlap.needsConfirmation, false);
+  assert.equal(overlap.activeRunId, 12);
+  const ok = parseStartRun(202, { id: 5, status: "running" });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.run.id, 5);
+  assert.equal(parseStartRun(500, null).error, "HTTP 500");
+});
+
+test("run helpers", () => {
+  assert.equal(runStatus("partial").tone, "warn");
+  assert.equal(runStatus("weird").label, "weird");
+  assert.equal(outOfWindowLabel({ out_of_window: false, out_of_window_by: "" }), "");
+  assert.match(outOfWindowLabel({ out_of_window: true, out_of_window_by: "admin" }), /confirmed by admin/);
+  assert.equal(runDuration({ started_at: "2026-12-08T00:00:00Z", finished_at: "2026-12-08T01:02:30Z" }), "1h 02m");
+  assert.equal(runDuration({ started_at: "2026-12-08T00:00:00Z", finished_at: null }), "");
+  const rows = runCounters({ findings: 2, tool_calls: 9, asn_frozen_64500: 1, custom_x: 4 });
+  assert.deepEqual(
+    rows.map((r) => r.label),
+    ["Tool calls", "Findings", "custom x"],
+  );
+  assert.deepEqual(runCounters(null), []);
+});
+
+test("parseChanges renders sections and refuses a cut file", () => {
+  const doc = JSON.stringify({
+    initial: false,
+    complete: true,
+    new_assets: ["a.example"],
+    removed_assets: [],
+    new_findings: [{ id: "1", asset: "a.example", severity: "high", title: "Open admin" }],
+    version_changes: [{ asset: "a.example", field: "nginx", from: "1.0", to: "1.1" }],
+  });
+  const v = parseChanges(doc);
+  assert.equal(v.complete, true);
+  assert.deepEqual(v.rows.find((r) => r.key === "new_findings").items, ["[high] Open admin (a.example)"]);
+  assert.match(v.rows.find((r) => r.key === "version_changes").items[0], /1\.0 -> 1\.1/);
+  assert.equal(parseChanges(doc.slice(0, 20)), null);
+  assert.equal(parseChanges("[]"), null);
+});
+
+test("previewText and inventoryProblem", () => {
+  assert.deepEqual(previewText("abcdef", 3), { text: "abc", truncated: true });
+  assert.equal(previewText("ab", 3).truncated, false);
+  assert.equal(inventoryProblem("host,owner\na.example,x\n"), "");
+  assert.equal(inventoryProblem("﻿IP;note\n1.2.3.4;x"), "");
+  assert.match(inventoryProblem("name,owner\n"), /host or an ip/);
+  assert.match(inventoryProblem(""), /empty/);
+});

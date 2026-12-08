@@ -1,0 +1,58 @@
+"use client";
+
+import type * as React from "react";
+
+import { Badge } from "@/components/ui/badge";
+import { type RunTone, runStatus } from "@/lib/asm";
+import { cn } from "@/lib/utils";
+
+const TONE: Record<RunTone, string> = {
+  ok: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+  warn: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  bad: "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300",
+  info: "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300",
+  muted: "text-muted-foreground",
+};
+
+export function RunStatusBadge({ status }: { status: string }) {
+  const s = runStatus(status);
+  return (
+    <Badge variant="outline" className={cn("whitespace-nowrap", TONE[s.tone])}>
+      {s.label}
+    </Badge>
+  );
+}
+
+export function when(iso: string | null | undefined): string {
+  if (!iso) return "-";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+}
+
+export function errMsg(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+export function Field({
+  id,
+  label,
+  hint,
+  className,
+  children,
+}: {
+  id: string;
+  label: string;
+  hint?: string;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className={cn("space-y-1.5", className)}>
+      <label htmlFor={id} className="text-sm font-medium">
+        {label}
+      </label>
+      {children}
+      {hint ? <p className="text-muted-foreground text-xs">{hint}</p> : null}
+    </div>
+  );
+}
