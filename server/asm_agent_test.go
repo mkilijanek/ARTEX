@@ -42,6 +42,8 @@ type asmFakeLookups struct {
 	mu       sync.Mutex
 	calls    []string
 	ct       []string
+	ctErrs   []error // consumed one per CT call before f.ct is answered; a nil entry is a success
+	ctFail   error   // when set, every CT call fails with it
 	dns      map[string][]string
 	prefixes []string
 }
@@ -53,6 +55,18 @@ func (f *asmFakeLookups) Host(kind string) string {
 }
 func (f *asmFakeLookups) CT(_ context.Context, d string) ([]string, error) {
 	f.note("ct " + d)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ctFail != nil {
+		return nil, f.ctFail
+	}
+	if len(f.ctErrs) > 0 {
+		e := f.ctErrs[0]
+		f.ctErrs = f.ctErrs[1:]
+		if e != nil {
+			return nil, e
+		}
+	}
 	return f.ct, nil
 }
 func (f *asmFakeLookups) DNS(_ context.Context, n, t string) ([]string, error) {

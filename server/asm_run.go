@@ -625,6 +625,7 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 		cur := buf.snapshotLocked()
 		c := parseASMCounters(t.Run.Counters)
 		complete, stop := false, ""
+		gate := s.asmDiscoveryGate(ctx, ses, c)
 		switch {
 		case end.failed != "":
 			stop = end.failed
@@ -632,6 +633,8 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 			stop = end.partial
 		case ses.windowClosed(now):
 			stop = "window_closed"
+		case gate != "":
+			stop = gate // a CT lookup failed or came back empty after names: the run is not a baseline
 		case c["discovery_ok"] == 0:
 			stop = "no_discovery"
 		default:
