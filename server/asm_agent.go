@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/netip"
 	"regexp"
 	"slices"
@@ -23,7 +24,7 @@ import (
 	"github.com/mkilijanek/artex/intercept"
 )
 
-// The ASM conversation agent (ADR 0018 phase 3, issue #220): one restricted profile of eight passive tools, key "asm".
+// The ASM conversation agent (ADR 0018 phase 3, issue #220): one restricted profile of thirteen tools (eight passive, five light active), key "asm".
 // It is modelled on the detector (detection_agent.go) and carries the same rules:
 //
 //   - the tool list is code (agent.RestrictedProfile): no shell, no file tools, no WebFetch, no WebSearch, no skills,
@@ -53,6 +54,11 @@ var asmToolNames = []string{
 	"asm_ct_lookup",
 	"asm_dns_query",
 	"asm_whois_asn",
+	"asm_port_scan",
+	"asm_service_probe",
+	"asm_tls_inspect",
+	"asm_http_fingerprint",
+	"asm_path_check",
 	"asm_record_asset",
 	"asm_record_finding",
 	"asm_finish_run",
@@ -123,6 +129,13 @@ type asmRuntime struct {
 	// belongs to a live run, and the mark that this process drives it. It assumes one server process.
 	startMu sync.Mutex
 
+	// Active tools (asm_active.go). Tests replace dial and shorten the waits; zero values are the production ones.
+	dial           func(ctx context.Context, network, addr string) (net.Conn, error) // nil: net.Dialer
+	rateWait       time.Duration                                                     // 0: asmRateWait
+	connectTimeout time.Duration                                                     // 0: asmConnectTimeout (port scan)
+	bannerTimeout  time.Duration                                                     // 0: asmBannerTimeout
+	breakers       map[int64]*asm.Breaker
+
 	mu       sync.Mutex
 	limiters map[int64]*asm.Limiter
 	bufs     map[int64]*asmRunBuf // the run state kept in memory until the run ends (asm_buf.go)
@@ -164,7 +177,7 @@ func (s *Server) registerASMProfile() {
 	})
 }
 
-// asmTools returns the eight tools. They are never part of hostTools().
+// asmTools returns the thirteen tools. They are never part of hostTools().
 func (s *Server) asmTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		s.toolASMContext(),
@@ -172,6 +185,11 @@ func (s *Server) asmTools() []actool.CoreTool {
 		s.toolASMCT(),
 		s.toolASMDNS(),
 		s.toolASMWhois(),
+		s.toolASMPortScan(),
+		s.toolASMServiceProbe(),
+		s.toolASMTLSInspect(),
+		s.toolASMHTTPFingerprint(),
+		s.toolASMPathCheck(),
 		s.toolASMRecordAsset(),
 		s.toolASMRecordFinding(),
 		s.toolASMFinish(),
@@ -408,14 +426,14 @@ func (s *Server) toolASMContext() actool.CoreTool {
 					"run":      map[string]any{"id": ses.run.ID, "status": ses.run.Status, "started_at": ses.run.StartedAt.UTC().Format(time.RFC3339), "window_end": windowEnd, "first_run": !hasBase},
 					"schedule": map[string]any{"name": ses.sched.Name, "summary_language": ses.sched.SummaryLanguage},
 					"scope": map[string]any{
-						"seed_domains": sc.SeedDomains, "owned_cidrs": ownedShown, "owned_cidr_count": len(owned), "owned_asns": asns,
+						"seed_domains": sc.SeedDomains, "owned_cidrs": ownedShown, "owned_cidr_count": len(owned), "owned_asns": asns, "sensitive_path_count": len(sc.SensitivePaths),
 						"frozen_asn_prefixes": len(parseASMPrefixList(ses.run.OwnedPrefixes)),
 						"exclusions":          map[string]any{"domains": sc.Exclusions.Domains, "cidrs": exCIDRs, "ips": exIPs},
 					},
-					"limits":       map[string]any{"rps_per_host": ses.limits.RPSPerHost, "rps_global": ses.limits.RPSGlobal, "run_max_tool_calls": budget, "tool_calls_left": left},
-					"baseline":     map[string]any{"first_run": !hasBase, "assets": len(base.Assets), "findings": len(base.Findings), "page_size": asmBaselinePage},
-					"recorded":     map[string]any{"assets": len(cur.Assets), "findings": len(cur.Findings)},
-					"passive_only": "this release discovers from certificate transparency, DNS, registration data and the baseline only; there is no brute force, no probing and no tool that sends a packet to the organization's hosts",
+					"limits":        map[string]any{"rps_per_host": ses.limits.RPSPerHost, "rps_global": ses.limits.RPSGlobal, "run_max_tool_calls": budget, "tool_calls_left": left},
+					"baseline":      map[string]any{"first_run": !hasBase, "assets": len(base.Assets), "findings": len(base.Findings), "page_size": asmBaselinePage},
+					"recorded":      map[string]any{"assets": len(cur.Assets), "findings": len(cur.Findings)},
+					"active_probes": "port scan, service banner, TLS handshake, HTTP fingerprint and sensitive path check run only against recorded hosts that are provably inside the owned networks, at the configured rate; discovery itself is passive (no brute force, no wordlist, no name guessing)",
 				}
 				return out, "", nil, nil
 			})
@@ -1152,7 +1170,7 @@ func (s *Server) seedASMAgent() error {
 	}
 	var id int64
 	err = tx.QueryRow(`INSERT INTO agents(key,name,description,role,builtin,enabled)
-	VALUES ($1,'Attack Surface Management','Runs one ASM discovery run from public sources only. Runs under a fixed tool profile of eight passive tools; it has no shell, no web access and never touches the target.','assistant',false,true)
+	VALUES ($1,'Attack Surface Management','Runs one ASM run: passive discovery from public sources, then light active checks of hosts provably inside the owned networks. Runs under a fixed tool profile of thirteen tools; it has no shell and no web access.','assistant',false,true)
 	ON CONFLICT (key) DO NOTHING RETURNING id`, db.ASMAgentKey).Scan(&id)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err

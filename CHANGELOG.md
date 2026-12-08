@@ -36,6 +36,25 @@ All notable changes to this project are documented in this file. The format is b
 - `asm.WindowAt` (the run window in the schedule's zone, across midnight), `agent.WithPromptBody`, `db.StartASMRun` and
   friends, and the `NewTasksSince` trigger query skips ASM tasks.
 
+### Added: ASM light active tools, phase 4 (ADR 0018, issue 220)
+
+- Five tools join the `asm` profile (now thirteen, `server/asm_active.go`): `asm_port_scan`, `asm_service_probe`,
+  `asm_tls_inspect`, `asm_http_fingerprint` and `asm_path_check`. All Go, no subprocess, no raw packets. There is still
+  no `asm_subdomain_probe`, no wordlist and no brute force (owner decision, question 13). No schema has a run, scope,
+  severity or status argument, nor a port list, URL, path text, header, method or credential: ports are the code list
+  plus `custom_ports` of the scope, paths are chosen by index into the scope's `sensitive_paths`.
+- Before any socket, every active call makes exactly one `asm.Guard.Check` (exclusions win; "owned" is a seed-domain name
+  whose resolved addresses are all inside owned CIDRs; control-plane addresses and a closed window are refused). The name
+  is resolved once and the socket is dialled to the checked address only. Redirects are never followed by `net/http`:
+  each hop goes through `Guard.CheckRedirect` and gets its own pinned dial, and a hop out of scope ends the fetch without
+  a request ("skipped: left scope" in `actions.log`). The asset must have been recorded by the run, and open ports,
+  service, TLS and HTTP results are stored on it in `assets.json`.
+- The run's limiter (`rps_per_host`, `rps_global`, `max_conns_per_host`; one slot per connection, `RATE_WAIT_TIMEOUT`) and
+  circuit breaker (5xx streak, latency, WAF statuses; `HOST_STOPPED` for the rest of the run) apply, both keyed by the
+  checked address. HTTP requests are fixed GETs with the schedule's user agent and nothing else (no cookies, no
+  `Authorization`, no body, no proxy, no compression); bodies are read only to cut a title and are not stored. Everything
+  from the target is cleaned and framed as untrusted data. `asm_get_context` reports `sensitive_path_count`.
+
 ### Added: ASM agent profile and passive tools, phase 3 (ADR 0018, issue 220)
 
 - A restricted conversation agent, key `asm` (`server/asm_agent.go`, prompt in `agent/asm_prompt.go`), registered always and
