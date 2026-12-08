@@ -435,6 +435,10 @@ func (s *Server) asmDownloadArtifact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
+	if name == "baseline.json" {
+		s.asmDownloadBaseline(w, r, id)
+		return
+	}
 	if !slices.Contains(db.ASMArtifactNames, name) {
 		writeErr(w, 404, "not found")
 		return
@@ -458,4 +462,48 @@ func (s *Server) asmDownloadArtifact(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(200)
 	_, _ = w.Write(a.Content)
+}
+
+// asmDownloadBaseline serves baseline.json, a view and never a stored file (ADR 5): the assets.json and findings.json of
+// the newest complete run of the schedule before this one, side by side; empty lists for the first run. The content of the
+// two inner documents is the stored one, so "baseline.json of run N+1 = assets.json + findings.json of run N" holds.
+func (s *Server) asmDownloadBaseline(w http.ResponseWriter, r *http.Request, id int64) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	run, err := pg.GetASMRun(r.Context(), id)
+	if err != nil {
+		asmWriteFailure(w, err)
+		return
+	}
+	prev, err := pg.ASMBaselineOf(r.Context(), run)
+	if err != nil {
+		asmWriteFailure(w, err)
+		return
+	}
+	assets, findings := []byte("[]"), []byte("[]")
+	if prev != nil {
+		a, aerr := pg.GetASMRunArtifact(r.Context(), prev.ID, "assets.json")
+		f, ferr := pg.GetASMRunArtifact(r.Context(), prev.ID, "findings.json")
+		if aerr != nil || ferr != nil || a.Truncated || f.Truncated {
+			writeErr(w, http.StatusConflict, "the baseline run has no readable inventory")
+			return
+		}
+		assets, findings = a.Content, f.Content
+	}
+	body, err := json.Marshal(map[string]json.RawMessage{"assets": assets, "findings": findings})
+	if err != nil {
+		writeErr(w, 500, "the baseline cannot be composed")
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Disposition", `attachment; filename="baseline.json"`)
+	if prev != nil {
+		h.Set("X-Baseline-Run", strconv.FormatInt(prev.ID, 10))
+	}
+	w.WriteHeader(200)
+	_, _ = w.Write(body)
 }

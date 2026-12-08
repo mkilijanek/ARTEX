@@ -119,6 +119,10 @@ type asmRuntime struct {
 
 	wg sync.WaitGroup // the goroutines of the runs this process drives (tests wait on it)
 
+	// startMu serialises the start of runs in this process (asm_run.go): the row insert, the check that an active row
+	// belongs to a live run, and the mark that this process drives it. It assumes one server process.
+	startMu sync.Mutex
+
 	mu       sync.Mutex
 	limiters map[int64]*asm.Limiter
 	bufs     map[int64]*asmRunBuf // the run state kept in memory until the run ends (asm_buf.go)

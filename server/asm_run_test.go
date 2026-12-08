@@ -342,6 +342,48 @@ func TestASMRunPartialFailedAndBaseline(t *testing.T) {
 	if b, _ := pg.LatestCompleteASMRun(context.Background(), f.sched.ID, 0); b == nil || b.ID != r5.ID {
 		t.Fatalf("baseline after run 5: %+v", b)
 	}
+
+	// baseline.json is a view: the assets.json and findings.json of the previous complete run (ADR 10, phase 5), the
+	// first run's is empty, and the partial and failed runs in between are never it.
+	type baselineView struct {
+		Assets   json.RawMessage `json:"assets"`
+		Findings json.RawMessage `json:"findings"`
+	}
+	view := func(run *db.ASMRun) baselineView {
+		t.Helper()
+		w := f.request(http.MethodGet, "/api/asm/runs/"+strconv.FormatInt(run.ID, 10)+"/artifacts/baseline.json", "")
+		if w.Code != 200 {
+			t.Fatalf("baseline.json of run %d = %d %s", run.ID, w.Code, w.Body)
+		}
+		var v baselineView
+		if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	same := func(what string, got json.RawMessage, want string) {
+		t.Helper()
+		var g, w any
+		if err := json.Unmarshal(got, &g); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal([]byte(want), &w); err != nil {
+			t.Fatal(err)
+		}
+		gb, _ := json.Marshal(g)
+		wb, _ := json.Marshal(w)
+		if string(gb) != string(wb) {
+			t.Errorf("%s: baseline.json has %s, the previous run's file is %s", what, gb, wb)
+		}
+	}
+	v5 := view(r5)
+	same("run 5 assets", v5.Assets, f.artifact(r1, "assets.json"))
+	same("run 5 findings", v5.Findings, f.artifact(r1, "findings.json"))
+	v1 := view(r1)
+	same("run 1 assets", v1.Assets, "[]")
+	same("run 1 findings", v1.Findings, "[]")
+	v4 := view(r4) // the baseline of run 4 is run 1: runs 2 and 3 were partial and failed
+	same("run 4 findings", v4.Findings, f.artifact(r1, "findings.json"))
 }
 
 // With no LLM configured the run fails with llm_unavailable and the status is recorded, on the real driver.

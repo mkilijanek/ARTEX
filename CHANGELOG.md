@@ -31,6 +31,8 @@ All notable changes to this project are documented in this file. The format is b
 - Retention per schedule (`retention_runs`, default 10; `actions_log_runs`, default 3): after each run the artifacts of
   older runs are deleted, `actions.log` of runs older than the last 3. The baseline run's inventory is kept whatever its
   age; run rows are kept.
+- `GET /api/asm/runs/{id}/artifacts/baseline.json` is now a generated view: the `assets.json` and `findings.json` of the
+  newest complete run before this one (empty lists for the first run), as ADR 5 and the phase 5 acceptance line state.
 - `asm.WindowAt` (the run window in the schedule's zone, across midnight), `agent.WithPromptBody`, `db.StartASMRun` and
   friends, and the `NewTasksSince` trigger query skips ASM tasks.
 

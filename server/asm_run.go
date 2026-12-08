@@ -145,6 +145,10 @@ func (s *Server) StartASMRun(ctx context.Context, req ASMRunRequest) (*db.ASMRun
 	if outOfWindow {
 		start.OutOfWindowBy = asmOneLine(req.Actor, 120)
 	}
+	// The insert, the check that an active row belongs to a live run and the mark that this process drives the new run
+	// are one step under startMu. Otherwise a second start could read the first one's queued row in the gap before it is
+	// marked, take it for a dead process's leftover and fail a live run. This assumes one server process.
+	rt.startMu.Lock()
 	run, err := pg.StartASMRun(ctx, start)
 	if errors.Is(err, db.ErrASMRunActive) && run != nil && !rt.isActive(run.ID) {
 		// A run row that is active in the database but not in this process was left by a process that died. It would
@@ -153,6 +157,10 @@ func (s *Server) StartASMRun(ctx context.Context, req ASMRunRequest) (*db.ASMRun
 			run, err = pg.StartASMRun(ctx, start)
 		}
 	}
+	if err == nil {
+		rt.setActive(run.ID, true)
+	}
+	rt.startMu.Unlock()
 	if errors.Is(err, db.ErrASMRunActive) {
 		if req.RecordSkips {
 			_, _ = pg.RecordASMSkippedRun(ctx, sched.ID, db.ASMRunSkippedOverlap, "the previous run is still active", now)
@@ -162,7 +170,6 @@ func (s *Server) StartASMRun(ctx context.Context, req ASMRunRequest) (*db.ASMRun
 	if err != nil {
 		return nil, err
 	}
-	rt.setActive(run.ID, true)
 	started := false
 	defer func() {
 		if !started {
@@ -192,6 +199,11 @@ func (s *Server) StartASMRun(ctx context.Context, req ASMRunRequest) (*db.ASMRun
 		return abort("start_failed", err)
 	}
 	taskID, _ := strconv.ParseInt(task.ID, 10, 64)
+	// Link the task at once: from here a task that is an ASM run's is refused by the task engine, whatever happens next.
+	if err := pg.SetASMRunTask(ctx, run.ID, taskID); err != nil {
+		_ = s.m.SetTaskStatus(task.ID, "failed")
+		return abort("start_failed", err)
+	}
 	conv, err := pg.CreateConversation(db.ASMAgentKey, fmt.Sprintf("ASM %s run %d", sched.Name, run.ID), nil)
 	if err != nil {
 		_ = s.m.SetTaskStatus(task.ID, "failed")

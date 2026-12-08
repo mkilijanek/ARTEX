@@ -192,6 +192,19 @@ func (d *DB) LinkASMRun(ctx context.Context, runID, taskID, convID int64) (bool,
 	return n > 0, nil
 }
 
+// SetASMRunTask links the task to a queued run before the rest of the start, so that the task is known as an ASM run's
+// from the moment it exists.
+func (d *DB) SetASMRunTask(ctx context.Context, runID, taskID int64) error {
+	res, err := d.ExecContext(ctx, `UPDATE asm_runs SET task_id=$2 WHERE id=$1 AND status=$3`, runID, taskID, ASMRunQueued)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrASMRunNotRunning
+	}
+	return nil
+}
+
 // FailASMRun ends a queued or running run as failed with a stop reason. It reports false when the run had already ended.
 func (d *DB) FailASMRun(ctx context.Context, runID int64, stopReason string) (bool, error) {
 	res, err := d.ExecContext(ctx, `UPDATE asm_runs SET status=$2, complete=false, stop_reason=$3, finished_at=NOW() WHERE id=$1 AND status IN ($4,$5)`,
@@ -262,4 +275,15 @@ WHERE a.run_id=r.id AND a.name='actions.log' AND r.rn>$2`,
 	}
 	n, _ = res.RowsAffected()
 	return total + n, nil
+}
+
+// ASMBaselineOf returns the baseline of a run: the newest complete run of the same schedule that came before it (ADR 5).
+// nil, nil when there is none (the run was the first).
+func (d *DB) ASMBaselineOf(ctx context.Context, run *ASMRun) (*ASMRun, error) {
+	r, err := scanASMRun(d.QueryRowContext(ctx, `SELECT `+asmRunCols+` FROM asm_runs
+		WHERE schedule_id=$1 AND id<$2 AND status=$3 AND complete ORDER BY id DESC LIMIT 1`, run.ScheduleID, run.ID, ASMRunComplete))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return r, err
 }

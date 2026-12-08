@@ -146,3 +146,46 @@ func TestStartASMRunIsExclusive(t *testing.T) {
 		t.Errorf("start after a failed run: %v", err)
 	}
 }
+
+func TestSetASMRunTaskOnlyWhileQueued(t *testing.T) {
+	d := asmTestDB(t)
+	ctx := context.Background()
+	s := asmCreate(t, d, asmTestInput("asm-set-task"))
+	run, err := d.StartASMRun(ctx, ASMRunStart{ScheduleID: s.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := d.CreateTask("asm task", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	if is, _ := d.TaskIsASMRun(ctx, task.ID); is {
+		t.Fatal("an unlinked task is an ASM run's")
+	}
+	if err := d.SetASMRunTask(ctx, run.ID, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if is, err := d.TaskIsASMRun(ctx, task.ID); err != nil || !is {
+		t.Fatalf("TaskIsASMRun = %v %v", is, err)
+	}
+	if _, err := d.FailASMRun(ctx, run.ID, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetASMRunTask(ctx, run.ID, task.ID); !errors.Is(err, ErrASMRunNotRunning) {
+		t.Errorf("a finished run took a task: %v", err)
+	}
+	// The baseline of a run is the newest complete run before it.
+	a := asmAddRun(t, d, s.ID, ASMRunComplete, true)
+	p := asmAddRun(t, d, s.ID, ASMRunPartial, false)
+	b := asmAddRun(t, d, s.ID, ASMRunComplete, true)
+	if got, _ := d.ASMBaselineOf(ctx, p); got == nil || got.ID != a.ID {
+		t.Errorf("baseline of the partial run: %+v", got)
+	}
+	if got, _ := d.ASMBaselineOf(ctx, b); got == nil || got.ID != a.ID {
+		t.Errorf("baseline of the second complete run: %+v", got)
+	}
+	if got, _ := d.ASMBaselineOf(ctx, a); got != nil {
+		t.Errorf("the first complete run has a baseline: %+v", got)
+	}
+}
