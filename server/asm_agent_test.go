@@ -249,10 +249,14 @@ func TestASMToolListAndSchemas(t *testing.T) {
 	if !slices.Equal(names, want) {
 		t.Fatalf("tools %v, want %v", names, want)
 	}
+	// Owner decision on question 13: discovery is passive only, so there is no subdomain probe, brute force or wordlist tool.
 	for _, n := range names {
-		if strings.Contains(n, "probe") || strings.Contains(n, "scan") || strings.Contains(n, "subdomain") {
-			t.Errorf("an active tool in the passive profile: %s", n)
+		if strings.Contains(n, "subdomain") || strings.Contains(n, "brute") || strings.Contains(n, "fuzz") {
+			t.Errorf("a forbidden tool in the profile: %s", n)
 		}
+	}
+	if len(names) != 13 {
+		t.Errorf("%d tools, want the 8 passive and the 5 active ones", len(names))
 	}
 	for _, tool := range s.asmTools() {
 		if tool.Name() == "asm_record_finding" {
@@ -267,7 +271,7 @@ func TestASMToolListAndSchemas(t *testing.T) {
 }
 
 // A session with the shell, WebFetch, an MCP tool, a skill, a custom tool bound to the agent and an edited prompt still
-// gets exactly the eight tools (ADR 10, phase 3 acceptance).
+// gets exactly the thirteen tools (ADR 10, phase 3 acceptance).
 func TestASMProfileNarrowsTools(t *testing.T) {
 	s := &Server{}
 	s.registerASMProfile()
@@ -342,14 +346,19 @@ func TestASMConversationAndTriggerRefusals(t *testing.T) {
 func TestASMToolsRefuseOutsideARun(t *testing.T) {
 	f := newASMFixture(t, "")
 	args := map[string]string{
-		"asm_get_context":    `{}`,
-		"asm_get_baseline":   `{"kind":"assets"}`,
-		"asm_ct_lookup":      `{"domain":"asm-t.example"}`,
-		"asm_dns_query":      `{"name":"www.asm-t.example"}`,
-		"asm_whois_asn":      `{"kind":"asn","query":"AS64500"}`,
-		"asm_record_asset":   `{"host":"www.asm-t.example"}`,
-		"asm_record_finding": `{"asset":"www.asm-t.example","class":"exposed_rdp","title":"t","evidence":"e"}`,
-		"asm_finish_run":     `{"summary":"x"}`,
+		"asm_get_context":      `{}`,
+		"asm_get_baseline":     `{"kind":"assets"}`,
+		"asm_ct_lookup":        `{"domain":"asm-t.example"}`,
+		"asm_dns_query":        `{"name":"www.asm-t.example"}`,
+		"asm_whois_asn":        `{"kind":"asn","query":"AS64500"}`,
+		"asm_port_scan":        `{"host":"www.asm-t.example"}`,
+		"asm_service_probe":    `{"host":"www.asm-t.example","port":22}`,
+		"asm_tls_inspect":      `{"host":"www.asm-t.example"}`,
+		"asm_http_fingerprint": `{"host":"www.asm-t.example"}`,
+		"asm_path_check":       `{"host":"www.asm-t.example","index":0}`,
+		"asm_record_asset":     `{"host":"www.asm-t.example"}`,
+		"asm_record_finding":   `{"asset":"www.asm-t.example","class":"exposed_rdp","title":"t","evidence":"e"}`,
+		"asm_finish_run":       `{"summary":"x"}`,
 	}
 	for _, ctx := range []context.Context{context.Background(), intercept.WithConvID(context.Background(), 987654321)} {
 		for _, tool := range f.s.asmTools() {
