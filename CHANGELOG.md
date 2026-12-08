@@ -18,7 +18,7 @@ All notable changes to this project are documented in this file. The format is b
   then not up to date. `asset_ids` and `vulnclass_*` do not apply; `task_ids` does.
 - The text is built at delivery time in the schedule's `summary_language` (English and Polish; any other tag falls
   back to English) and rendered as an ordinary item, so every channel shows it unchanged. The link is
-  `<notify_public_base_url>/function/asm/runs/detail?id=<run>`, the page of phase 8.
+  `<notify_public_base_url>/system/asm/run?id=<run>`, the page of phase 8.
 
 ### Added: ASM run orchestration, phase 5 (ADR 0018, issue 220)
 

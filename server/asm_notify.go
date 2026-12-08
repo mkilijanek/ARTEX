@@ -17,7 +17,7 @@ import (
 
 // asmRunUIPath is the page of one run, relative to notify_public_base_url. The ASM pages come with phase 8 of the ADR;
 // this is the path they are to serve.
-const asmRunUIPath = "/function/asm/runs/detail"
+const asmRunUIPath = "/system/asm/run"
 
 // asmNotifyRunID is asmNotifyRun for a run ended by FailASMRun, which has no *ASMRun in hand.
 func (s *Server) asmNotifyRunID(ctx context.Context, runID int64) {

@@ -138,7 +138,7 @@ func TestASMRunNotifiesOnceWithTheSummary(t *testing.T) {
 	}
 	text := markdownText(t, n.in.last(t))
 	for _, want := range []string{n.sched.Name, "complete", "2 new, 0 changed, 0 resolved", "1 new, 0 resolved", "1 critical",
-		"https://artex.example/function/asm/runs/detail?id="} {
+		"https://artex.example/system/asm/run?id="} {
 		if !strings.Contains(text, want) {
 			t.Errorf("message lacks %q:\n%s", want, text)
 		}
@@ -196,7 +196,7 @@ func TestASMRunItemLanguageAndLinks(t *testing.T) {
 	it := asmRunItem(sum, "high", "https://x.example")
 	if it.Name != "Przebieg ASM: Perimeter (częściowy: window_closed)" || it.Severity != "high" ||
 		it.Summary != "Ustalenia: 2 nowych, 1 rozwiązanych (2 high); zasoby: 3 nowych, 2 zmienionych, 1 rozwiązanych" ||
-		it.DetailURL != "https://x.example/function/asm/runs/detail?id=7" {
+		it.DetailURL != "https://x.example/system/asm/run?id=7" {
 		t.Errorf("pl item: %+v", it)
 	}
 	sum.Language = "xx"
