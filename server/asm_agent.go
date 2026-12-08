@@ -299,10 +299,7 @@ func (s *Server) asmCall(ctx context.Context, tool string, network bool, fn func
 		reason := "error"
 		if errors.As(err, &r) {
 			reason = "refused " + r.Reason
-			if delta == nil {
-				delta = asmCounters{}
-			}
-			delta["refusals"]++ // a tool may also report what it saw before it refused (the CT failure counters)
+			delta = asmCounters{"refusals": 1}
 		}
 		s.asmLog(ctx, ses, tool, reason+" "+detail, delta)
 		return toolErr(err)
@@ -582,16 +579,14 @@ func (s *Server) toolASMCT() actool.CoreTool {
 					return nil, "domain=" + asmStr(a.Domain, 80), nil, refuse(asm.ReasonOutOfScope, "asm_ct_lookup takes one of the seed domains of the scope")
 				}
 				raw, attempts, err := s.asmCTQuery(ctx, ses, h)
-				retried := asmCounters{"ct_retries": int64(attempts - 1)}
 				if err != nil {
-					// A failed lookup is recorded per domain: the run cannot end complete while a seed domain has no
-					// successful CT lookup (asmDiscoveryGate), so the model is told to ask again.
-					retried["ct_fail:"+h]++
+					// Nothing is counted for a failure: the run cannot end complete while a seed domain has no successful
+					// CT lookup (asmDiscoveryGate), so the model is told to ask again.
 					var rf *asmRefusal
 					if errors.As(err, &rf) { // the rate limit did not allow the call: already a refusal
-						return nil, "domain=" + h, retried, err
+						return nil, "domain=" + h, nil, err
 					}
-					return nil, fmt.Sprintf("domain=%s attempts=%d", h, attempts), retried, refuse(asmReasonProvider,
+					return nil, fmt.Sprintf("domain=%s attempts=%d", h, attempts), nil, refuse(asmReasonProvider,
 						fmt.Sprintf("the certificate transparency provider failed for %s after %d attempt(s) (%s); this is not an empty result. Call asm_ct_lookup for this domain again: the run cannot end complete without a successful lookup", h, attempts, err.Error()))
 				}
 				names, dropped := asmFilterNames(ses.scope, raw)
@@ -604,7 +599,7 @@ func (s *Server) toolASMCT() actool.CoreTool {
 					"data_envelope": strings.TrimSpace(f.Intro()), "domain": h, "names": frameJSON(f, "ct.names", names),
 					"count": len(names), "truncated": truncated, "dropped_out_of_scope": dropped,
 				}
-				delta := asmCounters{"discovery_ok": 1, "ct_ok:" + h: 1, "ct_names:" + h: int64(len(names)), "ct_retries": retried["ct_retries"]}
+				delta := asmCounters{"discovery_ok": 1, "ct_ok:" + h: 1, "ct_names:" + h: int64(len(names))}
 				detail := fmt.Sprintf("domain=%s names=%d dropped=%d attempts=%d", h, len(names), dropped, attempts)
 				if len(names) == 0 {
 					if prev := s.asmBaselineCTNames(ctx, ses, h); prev > 0 {
@@ -667,17 +662,15 @@ func (s *Server) asmBaselineCTNames(ctx context.Context, ses *asmSession, domain
 	return parseASMCounters(prev.Counters)["ct_names:"+domain]
 }
 
-// asmDiscoveryGate decides whether the discovery of a run is complete enough for the run to become a baseline. For each
-// seed domain: a CT lookup that failed and was not followed by a successful one blocks it; a successful lookup that
-// found nothing blocks it when the previous complete run found names (a real "no names" is accepted at the first run
-// and when the baseline had none; an empty answer after names is treated as an outage, see the PR of this gate); and
-// no lookup at all blocks it when the baseline had CT names. It returns the stop reason, or "".
+// asmDiscoveryGate decides whether the discovery of a run is complete enough for the run to become a baseline. It fails
+// closed: every seed domain needs a successful CT lookup (ct_ok), whatever failed or was skipped before it, so a failure
+// of the provider, a lookup the model never made and a lost counter all end the run partial. A successful lookup that
+// found no names also blocks it when the previous complete run's lookups found names under that domain: a real "no
+// names" is accepted at a first run and when the baseline had none, an empty answer after names is treated as an
+// outage. It returns the stop reason, or "".
 func (s *Server) asmDiscoveryGate(ctx context.Context, ses *asmSession, c asmCounters) string {
 	for _, d := range ses.scope.SeedDomains {
-		switch {
-		case c["ct_names:"+d] > 0:
-		case c["ct_ok:"+d] > 0 && s.asmBaselineCTNames(ctx, ses, d) > 0,
-			c["ct_ok:"+d] == 0 && (c["ct_fail:"+d] > 0 || s.asmBaselineCTNames(ctx, ses, d) > 0):
+		if c["ct_ok:"+d] == 0 || (c["ct_names:"+d] == 0 && s.asmBaselineCTNames(ctx, ses, d) > 0) {
 			return "discovery_incomplete"
 		}
 	}

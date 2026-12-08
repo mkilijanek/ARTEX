@@ -655,6 +655,7 @@ func TestASMRunTwoRunsBaselineAndFinish(t *testing.T) {
 	// Run 2: complete first baseline.
 	ctx2, run2 := f.run()
 	f.look.dns["www.asm-t.example/A"] = []string{"203.0.113.10"}
+	f.mustOK(ctx2, "asm_ct_lookup", `{"domain":"asm-t.example"}`)
 	f.mustOK(ctx2, "asm_dns_query", `{"name":"www.asm-t.example"}`)
 	f.mustOK(ctx2, "asm_record_asset", `{"host":"www.asm-t.example"}`)
 	f.mustOK(ctx2, "asm_record_asset", `{"host":"old.asm-t.example"}`)
@@ -697,6 +698,7 @@ func TestASMRunTwoRunsBaselineAndFinish(t *testing.T) {
 		t.Fatalf("page past the end: %v", empty)
 	}
 	f.look.dns["www.asm-t.example/A"] = []string{"203.0.113.10"}
+	f.mustOK(ctx3, "asm_ct_lookup", `{"domain":"asm-t.example"}`)
 	f.mustOK(ctx3, "asm_dns_query", `{"name":"www.asm-t.example"}`)
 	f.mustOK(ctx3, "asm_record_asset", `{"host":"www.asm-t.example"}`)
 	again := f.mustOK(ctx3, "asm_record_finding", `{"asset":"www.asm-t.example","class":"exposed_rdp","port":3389,"detail":"rdp","title":"RDP","evidence":"3389 open"}`)
@@ -737,6 +739,7 @@ func TestASMPartialRunDoesNotResolveAndWindowStopsNetworkTools(t *testing.T) {
 	pg := f.s.m.pg
 	ctx1, run1 := f.run()
 	f.look.dns["www.asm-t.example/A"] = []string{"203.0.113.10"}
+	f.mustOK(ctx1, "asm_ct_lookup", `{"domain":"asm-t.example"}`)
 	f.mustOK(ctx1, "asm_dns_query", `{"name":"www.asm-t.example"}`)
 	f.mustOK(ctx1, "asm_record_asset", `{"host":"www.asm-t.example"}`)
 	f.mustOK(ctx1, "asm_record_finding", `{"asset":"www.asm-t.example","class":"exposed_smb","port":445,"detail":"smb","title":"SMB","evidence":"445"}`)

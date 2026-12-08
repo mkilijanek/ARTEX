@@ -23,12 +23,17 @@ func newCTFixture(t *testing.T) *asmFixture {
 	return f
 }
 
-// finishRun does a CT lookup, records the www asset, finishes the run and returns the finished run.
-func finishCTRun(t *testing.T, f *asmFixture) *db.ASMRun {
+// finishCTRun does a CT lookup, records the given assets (www only by default), finishes the run and returns it.
+func finishCTRun(t *testing.T, f *asmFixture, hosts ...string) *db.ASMRun {
 	t.Helper()
+	if len(hosts) == 0 {
+		hosts = []string{"www"}
+	}
 	ctx, run := f.run()
 	f.call(ctx, "asm_ct_lookup", `{"domain":"asm-t.example"}`)
-	f.mustOK(ctx, "asm_record_asset", `{"host":"www.asm-t.example"}`)
+	for _, h := range hosts {
+		f.mustOK(ctx, "asm_record_asset", `{"host":"`+h+`.asm-t.example"}`)
+	}
 	f.mustOK(ctx, "asm_finish_run", `{"summary":"x"}`)
 	return f.reload(run)
 }
@@ -96,11 +101,25 @@ func TestASMCTFailureRedeemedByLaterSuccess(t *testing.T) {
 
 func TestASMCTEmptyAfterBaselineWithNamesIsPartial(t *testing.T) {
 	f := newCTFixture(t)
-	// Run 1 (first run, CT found names): complete, the baseline.
-	if r := finishCTRun(t, f); r.Status != db.ASMRunComplete {
+	missed := func(run *db.ASMRun, host string) int {
+		snap, err := asm.ParseSnapshot([]byte(f.artifact(run, "assets.json")), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range snap.Assets {
+			if a.Host == host {
+				return a.MissedRuns
+			}
+		}
+		t.Fatalf("%s is not in assets.json of run %d", host, run.ID)
+		return -1
+	}
+	// Run 1 (first run, CT found names): complete, the baseline, with www and cdn.
+	if r := finishCTRun(t, f, "www", "cdn"); r.Status != db.ASMRunComplete {
 		t.Fatalf("run 1: %+v", r)
 	}
-	// Run 2: crt.sh answers "ok names=0". The tool says so and hints to ask again; the run is partial.
+	// Run 2: crt.sh answers "ok names=0" and only www is recorded. The tool says so and hints to ask again; the run is
+	// partial, cdn is neither removed nor counted as missed, and the run is not the baseline.
 	f.look.mu.Lock()
 	f.look.ct = nil
 	f.look.mu.Unlock()
@@ -114,25 +133,23 @@ func TestASMCTEmptyAfterBaselineWithNamesIsPartial(t *testing.T) {
 	if fin["status"] != "partial" || fin["stop_reason"] != "discovery_incomplete" {
 		t.Fatalf("finish: %v", fin)
 	}
-	// Nothing is removed or counted as missed by the partial run, and it is not the baseline.
-	snap, err := asm.ParseSnapshot([]byte(f.artifact(run, "assets.json")), nil)
-	if err != nil || len(snap.Assets) != 1 {
-		t.Fatalf("partial run dropped the baseline assets: %d %v", len(snap.Assets), err)
-	}
-	for _, a := range snap.Assets {
-		if a.MissedRuns != 0 {
-			t.Errorf("missed run counted by a partial run: %+v", a)
-		}
+	if got := missed(run, "cdn.asm-t.example"); got != 0 {
+		t.Fatalf("a partial run counted a missed run: %d", got)
 	}
 	if base, _ := f.s.m.pg.LatestCompleteASMRun(ctx, f.sched.ID, 0); base == nil || base.ID == run.ID {
 		t.Fatalf("baseline moved: %+v", base)
 	}
-	// Run 3: the provider is back; the run is complete and the diff is against run 1, not the partial run.
+	// Run 3: the provider is back, only www is recorded. The diff is against run 1, so cdn has exactly one missed run:
+	// run 2 did not count.
 	f.look.mu.Lock()
-	f.look.ct = []string{"www.asm-t.example", "cdn.asm-t.example", "api.asm-t.example"}
+	f.look.ct = []string{"www.asm-t.example", "cdn.asm-t.example"}
 	f.look.mu.Unlock()
-	if r := finishCTRun(t, f); r.Status != db.ASMRunComplete {
-		t.Fatalf("run 3: %+v", r)
+	r3 := finishCTRun(t, f)
+	if r3.Status != db.ASMRunComplete {
+		t.Fatalf("run 3: %+v", r3)
+	}
+	if got := missed(r3, "cdn.asm-t.example"); got != 1 {
+		t.Fatalf("missed runs after one complete run without cdn: %d", got)
 	}
 }
 
@@ -148,7 +165,7 @@ func TestASMCTEmptyAtFirstRunIsAccepted(t *testing.T) {
 	}
 }
 
-func TestASMCTSkippedWhenBaselineHadNamesIsPartial(t *testing.T) {
+func TestASMCTSkippedIsPartial(t *testing.T) {
 	f := newCTFixture(t)
 	if r := finishCTRun(t, f); r.Status != db.ASMRunComplete {
 		t.Fatalf("run 1: %+v", r)
@@ -157,7 +174,7 @@ func TestASMCTSkippedWhenBaselineHadNamesIsPartial(t *testing.T) {
 	f.look.dns["www.asm-t.example/A"] = []string{"203.0.113.10"}
 	f.mustOK(ctx, "asm_dns_query", `{"name":"www.asm-t.example"}`)
 	f.mustOK(ctx, "asm_finish_run", `{"summary":"x"}`)
-	if r := f.reload(run); r.Status != db.ASMRunPartial {
+	if r := f.reload(run); r.Status != db.ASMRunPartial || r.StopReason != "discovery_incomplete" {
 		t.Fatalf("run without CT: %+v", r)
 	}
 }

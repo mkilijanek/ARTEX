@@ -9,12 +9,13 @@ All notable changes to this project are documented in this file. The format is b
 - `asm_ct_lookup` retries a failed provider call (a provider error or a timeout) up to three attempts with a backoff of 3 s
   and 8 s, inside the tool call, bounded by the run window and the rate limit; the failure is reported to the model as a
   provider error that says to ask again, not as an empty result.
-- A run no longer ends `complete` on a failed or suspiciously empty CT lookup. Per seed domain it ends `partial` with
-  stop reason `discovery_incomplete` (so it is not a baseline and counts for no "removal after N runs") when a CT lookup
-  failed and no later one succeeded, when a lookup answered no names while the previous complete run's lookups found
-  names, or when no lookup was made although the previous complete run found names. `names=0` stays valid for a first
-  run and for a baseline that had none. A baseline that predates the per-domain CT counters carries no CT knowledge, so
-  the empty-answer check starts with the first complete run after this change.
+- A run no longer ends `complete` on a failed or suspiciously empty CT lookup. The gate fails closed: every seed domain
+  needs a successful CT lookup, and a lookup that found no names also blocks the run when the previous complete run's
+  lookups found names under that domain. Otherwise the run ends `partial` with stop reason `discovery_incomplete`, is
+  not a baseline and counts for no "removal after N runs". `names=0` stays valid at a first run and when the baseline
+  had none. A baseline that predates the per-domain CT counters carries no CT knowledge, so the empty-answer check
+  starts with the first complete run after this change.
+- A lookup answered with no names while the previous complete run found names carries a hint telling the model to ask again.
 
 ### Added: ASM schedules UI, phase 8 (ADR 0018, issue 220)
 
