@@ -543,6 +543,15 @@ func asmArtifactCap(name string) (int, bool) {
 // the cap of its name is cut at the cap and flagged truncated; the digest and size describe what was stored. A cut JSON
 // file is not valid JSON: the runner must treat a truncated assets.json or findings.json as an incomplete run.
 func (d *DB) PutASMRunArtifact(ctx context.Context, runID int64, name string, content []byte) (*ASMArtifact, error) {
+	return putASMRunArtifact(ctx, d, runID, name, content)
+}
+
+// asmRowQuerier is what *DB and *sql.Tx share, so the artifact write is one statement in both.
+type asmRowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func putASMRunArtifact(ctx context.Context, q asmRowQuerier, runID int64, name string, content []byte) (*ASMArtifact, error) {
 	max, ok := asmArtifactCap(name)
 	if !ok {
 		return nil, fmt.Errorf("asm: %q is not a run artifact name", name)
@@ -553,7 +562,7 @@ func (d *DB) PutASMRunArtifact(ctx context.Context, runID int64, name string, co
 	}
 	sum := sha256.Sum256(content)
 	a := &ASMArtifact{RunID: runID, Name: name, SHA256: hex.EncodeToString(sum[:]), Size: int64(len(content)), Truncated: truncated}
-	err := d.QueryRowContext(ctx, `INSERT INTO asm_run_artifacts (run_id, name, content, sha256, size, truncated)
+	err := q.QueryRowContext(ctx, `INSERT INTO asm_run_artifacts (run_id, name, content, sha256, size, truncated)
 		VALUES ($1,$2,$3,$4,$5,$6)
 		ON CONFLICT (run_id, name) DO UPDATE SET content=EXCLUDED.content, sha256=EXCLUDED.sha256, size=EXCLUDED.size,
 			truncated=EXCLUDED.truncated, created_at=NOW()

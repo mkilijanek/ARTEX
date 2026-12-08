@@ -57,6 +57,10 @@ type Server struct {
 	envLLMOK bool
 	// detectValidator is the detection validation backend; nil when switched off (WithDetectionValidator).
 	detectValidator detectvalidate.Validator
+
+	// asmRuntime is the injected network side of the ASM agent's tools (asm_agent.go); built on first use, replaced by tests.
+	asmMu      sync.Mutex
+	asmRuntime *asmRuntime
 	// ARTEX's own addresses for the WebFetch egress policy (cmd/artex -addr / -proxy).
 	listenAddr, recordingProxyAddr string
 	tpMu                           sync.Mutex         // guards the captured database endpoint below
@@ -202,6 +206,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.initSideQuestions()
 	s.det = newDetectionEngine(s)
 	s.det.start(ctx)
+	s.registerASMProfile()      // the ASM conversation agent's code-owned tool profile (ADR 0018 phase 3); always on
 	s.registerDetectorProfile() // the detector conversation agent's code-owned tool profile (issue 89); on whatever the switch says
 	// Circuit-breaker thresholds/cooldowns are hot parameters on the failure path; push the global retry policy to the Registry once at startup,
 	// and again on every policy save (saveLLMRetryPolicy).
@@ -282,6 +287,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		}
 		if err := s.seedFindingDetector(); err != nil {
 			log.Printf("[detector] seed: %v", err)
+		}
+		if err := s.seedASMAgent(); err != nil {
+			log.Printf("[asm] seed: %v", err)
 		}
 		go s.evidenceStore().RunGC(s.ctx)
 		s.seedPythonInterpreter()     // custom script tool: detect the python interpreter at boot and store it (only when empty)
