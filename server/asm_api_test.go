@@ -38,19 +38,19 @@ func TestASMScheduleAPI(t *testing.T) {
 	}
 	base := "/api/asm/schedules/" + strconv.FormatInt(sched.ID, 10)
 
-	// Enabling is refused while the scheduler is absent, on create and on update, and nothing is stored.
-	if asmSchedulerAvailable {
-		t.Fatal("this test is for the phase without a scheduler")
+	// Enabling is allowed since phase 6 (the scheduler exists): by update; create always stores a disabled schedule.
+	if !asmSchedulerAvailable {
+		t.Fatal("the scheduler is part of this build")
 	}
 	w = request(http.MethodPost, "/api/asm/schedules", strings.Replace(asmAPICreateBody("asm-api-en"), `{"name"`, `{"enabled":true,"name"`, 1))
-	if w.Code != 409 {
-		t.Errorf("create enabled = %d %s, want 409", w.Code, w.Body)
+	if w.Code != 201 || !strings.Contains(w.Body.String(), `"enabled":false`) {
+		t.Errorf("create with enabled:true = %d %s, want 201 and a disabled schedule (a schedule is created disabled)", w.Code, w.Body)
 	}
-	if w = request(http.MethodPatch, base, `{"enabled":true}`); w.Code != 409 {
-		t.Errorf("enable = %d %s, want 409", w.Code, w.Body)
+	if w = request(http.MethodPatch, base, `{"enabled":true}`); w.Code != 200 {
+		t.Errorf("enable = %d %s, want 200", w.Code, w.Body)
 	}
-	if got, _ := pg.GetASMSchedule(context.Background(), sched.ID); got == nil || got.Enabled {
-		t.Errorf("the schedule is enabled after a refused request: %+v", got)
+	if got, _ := pg.GetASMSchedule(context.Background(), sched.ID); got == nil || !got.Enabled {
+		t.Errorf("the schedule is not enabled: %+v", got)
 	}
 	// Disabling is fine.
 	if w = request(http.MethodPatch, base, `{"enabled":false,"cron":"15 3 * * *"}`); w.Code != 200 || !strings.Contains(w.Body.String(), `"cron":"15 3 * * *"`) {
