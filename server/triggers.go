@@ -63,6 +63,10 @@ func (s *Server) pgCreateTrigger(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "the detection agent cannot have triggers: a detection run is started from a finding")
 		return
 	}
+	if a.Key == db.ASMAgentKey {
+		writeErr(w, 409, "the ASM agent cannot have triggers: an ASM run is started by an ASM schedule")
+		return
+	}
 	var req triggerReq
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())

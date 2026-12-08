@@ -92,6 +92,10 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "a detection conversation exists only with a run: start one from the finding details")
 		return
 	}
+	if req.AgentKey == db.ASMAgentKey {
+		writeErr(w, 409, "an ASM conversation exists only with a run: it is created by the ASM runner, not by this route")
+		return
+	}
 	if utf8.RuneCountInString(req.AgentKey) > maxConversationAgentKeyRunes {
 		writeErr(w, 400, fmt.Sprintf("agent_key must be at most %d characters", maxConversationAgentKeyRunes))
 		return

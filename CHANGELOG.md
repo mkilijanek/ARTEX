@@ -4,6 +4,38 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: ASM agent profile and passive tools, phase 3 (ADR 0018, issue 220)
+
+- A restricted conversation agent, key `asm` (`server/asm_agent.go`, prompt in `agent/asm_prompt.go`), registered always and
+  seeded like the detector (editable prompt, no tool bound). Its tool list is code: exactly `asm_get_context`,
+  `asm_get_baseline`, `asm_ct_lookup`, `asm_dns_query`, `asm_whois_asn`, `asm_record_asset`, `asm_record_finding` and
+  `asm_finish_run`. No shell, no file tools, no WebFetch, no MCP, no skill, no custom tool: a session with any of them
+  bound to `asm`, or an edited prompt, still gets only these eight (`checkRestrictedOptions` and the allow list). No
+  schema has a run, task, schedule, scope, ownership, status or severity argument; the run is resolved from the
+  conversation. A conversation of this key cannot be created through `POST /api/conversations`, and the agent cannot
+  have triggers.
+- Passive discovery only (owner decision, question 13): certificate transparency, DNS, RDAP and BGP data. There is no
+  brute force, no wordlist and no `asm_subdomain_probe`. A name is looked up only if it is a seed domain or under one and
+  not excluded, checked before any query; `asm_ct_lookup` takes exactly a seed domain and drops everything else.
+  Provider calls pass the per-run rate limiter (`RATE_WAIT_TIMEOUT`), the run window (`WINDOW_CLOSED`) and a tool call
+  budget (`run_max_tool_calls`; `asm_finish_run` is never refused for it). The providers are crt.sh, rdap.org and RIPEstat by
+  default (`ARTEX_ASM_CT_URL`, `ARTEX_ASM_RDAP_URL`, `ARTEX_ASM_BGP_URL`); their HTTP client dials public addresses only.
+  Everything third-party that reaches the model is framed as untrusted data.
+- Computed in code, not by the model: ownership of a recorded asset (the server resolves the name and classifies it with
+  `asm.Guard`; anything not provably inside the owned networks is an unverified candidate; an excluded host is refused),
+  severity (the floor of `asm.Assess`; a proposed severity is logged and ignored), the finding identity
+  (`asm.Fingerprint`), finding status and `changes.json` (`asm.Diff` against the previous complete run), and whether a run
+  is complete (finished inside the window and a discovery call succeeded; otherwise partial, which never becomes the
+  baseline and never resolves a finding). Only ASNs listed as owned in the scope can add prefixes to the run's frozen
+  owned networks, once, public prefixes only.
+- Work is kept in the run's artifacts (`assets.json`, `findings.json`, `actions.log`, then `changes.json` and
+  `summary.md` at the end), under a row lock per write. The task, the rows of the findings and assets tables and the
+  summary notification are the runner's (phase 5), so nothing here feeds `autoDetect` or per-finding notifications. No
+  scheduler, runner or UI yet: `asmSchedulerAvailable` stays false, and a run needs a runner that creates it.
+- CVE ids are stored as the agent quoted them and marked unverified, and no KEV flag is set (question 7 is open).
+- New in `db`: `ASMRunForConversation`, `LatestCompleteASMRun` and `WithASMRun` (a locked read-modify-write of a run and
+  its artifacts). `PutASMRunArtifact` is unchanged in behaviour.
+
 ### Added: ASM schedules, runs and run artifacts: schema and API, phase 2 (ADR 0018, issue 220)
 
 - Migration `5007_asm_schedules.sql` adds `asm_schedules`, `asm_runs` and `asm_run_artifacts` (downgrade-safe: new tables
