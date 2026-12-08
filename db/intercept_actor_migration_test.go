@@ -34,6 +34,7 @@ func interceptActorColumnExists(t *testing.T, d *DB, column string) bool {
 // migrations refuse a ledger whose newest fork migration is 5006, so a test of one of them starts here.
 func dropInterceptActorMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
+	dropAsmMigrationIfRecorded(t, d) // 5007 is newer and its recipe has to run first
 	var n int
 	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5006`).Scan(&n); err != nil {
 		t.Fatal(err)
@@ -106,6 +107,10 @@ func TestMigrationInterceptActorDropRecipeIsGuardedAndReversible(t *testing.T) {
 		VALUES ('Write', 'allowed', 'chat:signal', '0123456789abcdef0123456789abcdef') RETURNING id`).Scan(&pendingID); err != nil {
 		t.Fatal(err)
 	}
+
+	// The newer 5007 on record: the recipe refuses until 5007 is dropped.
+	requireGuardRefusal(t, "5006 before 5007", rollbackRunScript(t, d.DB, rollbackDropInterceptActorFile), "5006 is not the newest fork migration")
+	dropAsmMigrationIfRecorded(t, d)
 
 	// A newer fork migration on record: the recipe raises and changes nothing.
 	if _, err := d.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (5999, '5999_future.sql', 'synthetic', $1)`, embedded[0].appliedAt); err != nil {

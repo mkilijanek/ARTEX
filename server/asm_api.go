@@ -1,0 +1,460 @@
+package server
+
+import (
+	"bytes"
+	"encoding/csv"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"path"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/mkilijanek/artex/db"
+)
+
+// asmSchedulerAvailable says whether the scheduler and the runner of the ASM working mode (ADR 0018 phases 3 to 6)
+// exist in this build. It is false in the schema-and-API phase, and the API refuses to enable a schedule while it is
+// false: a stored schedule can never fire, so an "enabled" flag would only mislead. The phase that adds the scheduler
+// flips this one constant; nothing else decides it.
+const asmSchedulerAvailable = false
+
+// HTTP API of the ASM schedules and runs (ADR 0018 phase 2, issue #220). Management only: no route here starts a run,
+// schedules one, calls an agent or a tool.
+//
+// Permissions (ADR 0018 question 11, assumed and confirmed: admin-only): ARTEX has one operator account today, so
+// "admin" is the logged-in operator, the same rule as the chat bridge and Signal routes (docs/design-analyst-accounts.md
+// classifies routes later). The token is read from the Authorization header only, and every request with a body or a
+// non-GET method must be JSON, so a cross-site form cannot reach them.
+func (s *Server) asmRoute(h http.HandlerFunc) http.HandlerFunc {
+	return s.requireBearerHeader(func(w http.ResponseWriter, r *http.Request) {
+		if (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.ContentLength > 0) && !jsonMediaType(r) {
+			writeErr(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+			return
+		}
+		h(w, r)
+	})
+}
+
+func (s *Server) registerASMRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/asm/schedules", s.asmRoute(s.asmListSchedules))
+	mux.HandleFunc("POST /api/asm/schedules", s.asmRoute(s.asmCreateSchedule))
+	mux.HandleFunc("GET /api/asm/schedules/{id}", s.asmRoute(s.asmGetSchedule))
+	mux.HandleFunc("PATCH /api/asm/schedules/{id}", s.asmRoute(s.asmUpdateSchedule))
+	mux.HandleFunc("DELETE /api/asm/schedules/{id}", s.asmRoute(s.asmDeleteSchedule))
+	mux.HandleFunc("PUT /api/asm/schedules/{id}/inventory", s.asmRoute(s.asmPutInventory))
+	mux.HandleFunc("DELETE /api/asm/schedules/{id}/inventory", s.asmRoute(s.asmDeleteInventory))
+	mux.HandleFunc("GET /api/asm/schedules/{id}/runs", s.asmRoute(s.asmListRuns))
+	mux.HandleFunc("GET /api/asm/runs/{id}", s.asmRoute(s.asmGetRun))
+	mux.HandleFunc("GET /api/asm/runs/{id}/artifacts", s.asmRoute(s.asmListArtifacts))
+	mux.HandleFunc("GET /api/asm/runs/{id}/artifacts/{name}", s.asmRoute(s.asmDownloadArtifact))
+}
+
+// asmScheduleRequest is the body of create and update. On update every field is optional (a PATCH): a missing field
+// keeps the stored value. Scope is a JSON object or a string holding scope.yaml. wordlist and wordlist_max are not
+// accepted (owner decision, ADR 0018 section 13 question 13: passive discovery only).
+type asmScheduleRequest struct {
+	Name              *string          `json:"name"`
+	Enabled           *bool            `json:"enabled"`
+	CompanyID         *int64           `json:"company_id"`
+	Cron              *string          `json:"cron"`
+	Timezone          *string          `json:"timezone"`
+	WindowStart       *string          `json:"window_start"`
+	WindowEnd         *string          `json:"window_end"`
+	Scope             *json.RawMessage `json:"scope"`
+	ScopeAllowPrivate *bool            `json:"scope_allow_private"`
+	Limits            *json.RawMessage `json:"limits"`
+	Prompt            *string          `json:"prompt"`
+	SummaryLanguage   *string          `json:"summary_language"`
+	RoeID             *string          `json:"roe_id"`
+	RoeApprover       *string          `json:"roe_approver"`
+	RoeValidUntil     *time.Time       `json:"roe_valid_until"`
+	RetentionRuns     *int             `json:"retention_runs"`
+	ActionsLogRuns    *int             `json:"actions_log_runs"`
+}
+
+// asmScopeBytes accepts the scope as a JSON object or as a JSON string holding YAML.
+func asmScopeBytes(raw json.RawMessage) json.RawMessage {
+	t := bytes.TrimSpace(raw)
+	if len(t) > 0 && t[0] == '"' {
+		var str string
+		if json.Unmarshal(t, &str) == nil {
+			return json.RawMessage(str)
+		}
+	}
+	return raw
+}
+
+func asmDecode(w http.ResponseWriter, r *http.Request, v any) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		writeErr(w, 400, "request body is not valid: "+err.Error())
+		return false
+	}
+	return true
+}
+
+// asmInputOf builds the editable input from a stored schedule, so a PATCH can overlay it.
+func asmInputOf(s *db.ASMSchedule) db.ASMScheduleInput {
+	logRuns := s.ActionsLogRuns
+	return db.ASMScheduleInput{
+		Name: s.Name, CompanyID: s.CompanyID, Cron: s.Cron, Timezone: s.Timezone, WindowStart: s.WindowStart, WindowEnd: s.WindowEnd,
+		Scope: s.Scope, ScopeAllowPrivate: s.ScopeAllowPrivate, Limits: s.Limits, Prompt: s.Prompt, SummaryLanguage: s.SummaryLanguage,
+		RoeID: s.RoeID, RoeApprover: s.RoeApprover, RoeValidUntil: s.RoeValidUntil, RetentionRuns: s.RetentionRuns, ActionsLogRuns: &logRuns,
+	}
+}
+
+func (req *asmScheduleRequest) overlay(in *db.ASMScheduleInput) {
+	if req.Name != nil {
+		in.Name = *req.Name
+	}
+	if req.CompanyID != nil {
+		in.CompanyID = req.CompanyID
+	}
+	if req.Cron != nil {
+		in.Cron = *req.Cron
+	}
+	if req.Timezone != nil {
+		in.Timezone = *req.Timezone
+	}
+	if req.WindowStart != nil {
+		in.WindowStart = *req.WindowStart
+	}
+	if req.WindowEnd != nil {
+		in.WindowEnd = *req.WindowEnd
+	}
+	if req.Scope != nil {
+		in.Scope = asmScopeBytes(*req.Scope)
+	}
+	if req.ScopeAllowPrivate != nil {
+		in.ScopeAllowPrivate = *req.ScopeAllowPrivate
+	}
+	if req.Limits != nil {
+		in.Limits = *req.Limits
+	}
+	if req.Prompt != nil {
+		in.Prompt = *req.Prompt
+	}
+	if req.SummaryLanguage != nil {
+		in.SummaryLanguage = *req.SummaryLanguage
+	}
+	if req.RoeID != nil {
+		in.RoeID = *req.RoeID
+	}
+	if req.RoeApprover != nil {
+		in.RoeApprover = *req.RoeApprover
+	}
+	if req.RoeValidUntil != nil {
+		in.RoeValidUntil = req.RoeValidUntil
+	}
+	if req.RetentionRuns != nil {
+		in.RetentionRuns = *req.RetentionRuns
+	}
+	if req.ActionsLogRuns != nil {
+		in.ActionsLogRuns = req.ActionsLogRuns
+	}
+}
+
+// asmEnableRefused answers 409 when a request would enable a schedule while the scheduler is absent.
+func asmEnableRefused(w http.ResponseWriter, req *asmScheduleRequest) bool {
+	if req.Enabled != nil && *req.Enabled && !asmSchedulerAvailable {
+		writeErr(w, http.StatusConflict, "a schedule cannot be enabled yet: the ASM scheduler is not available in this build, schedules stay disabled")
+		return true
+	}
+	return false
+}
+
+func asmWriteFailure(w http.ResponseWriter, err error) {
+	var verr *db.ASMValidationError
+	switch {
+	case errors.As(err, &verr):
+		writeJSON(w, 400, map[string]any{"error": verr.Error(), "problems": verr.Problems})
+	case errors.Is(err, db.ErrASMNotFound):
+		writeErr(w, 404, "not found")
+	case errors.Is(err, db.ErrASMNameTaken):
+		writeErr(w, 409, err.Error())
+	case errors.Is(err, db.ErrASMCompanyNotFound):
+		writeErr(w, 400, "company_id: company not found")
+	default:
+		writeErr(w, 500, err.Error())
+	}
+}
+
+func (s *Server) asmListSchedules(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	out, err := pg.ListASMSchedules(r.Context())
+	if err != nil {
+		asmWriteFailure(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) asmCreateSchedule(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var req asmScheduleRequest
+	if !asmDecode(w, r, &req) {
+		return
+	}
+	if asmEnableRefused(w, &req) {
+		return
+	}
+	var in db.ASMScheduleInput
+	req.overlay(&in)
+	// A schedule is always created disabled.
+	sched, err := pg.CreateASMSchedule(r.Context(), in)
+	if err != nil {
+		asmWriteFailure(w, err)
+		return
+	}
+	writeJSON(w, 201, sched)
+}
+
+func asmID(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	id, ok := pathInt(r, "id")
+	if !ok || id < 1 {
+		writeErr(w, 404, "not found")
+		return 0, false
+	}
+	return id, true
+}
+
+func (s *Server) asmGetSchedule(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	id, ok := asmID(w, r)
+	if pg == nil || !ok {
+		return
+	}
+	sched, err := pg.GetASMSchedule(r.Context(), id)
+	if err != nil {
+		asmWriteFailure(w, err)
+		return
+	}
+	writeJSON(w, 200, sched)
+}
+
+func (s *Server) asmUpdateSchedule(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	id, ok := asmID(w, r)
+	if pg == nil || !ok {
+		return
+	}
+	var req asmScheduleRequest
+	if !asmDecode(w, r, &req) {
+		return
+	}
+	if asmEnableRefused(w, &req) {
+		return
+	}
+	cur, err := pg.GetASMSchedule(r.Context(), id)
+	if err != nil {
+		asmWriteFailure(w, err)
+		return
+	}
+	in := asmInputOf(cur)
+	req.overlay(&in)
+	enabled := cur.Enabled
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	sched, err := pg.UpdateASMSchedule(r.Context(), id, in, enabled)
+	if err != nil {
+		asmWriteFailure(w, err)
+		return
+	}
+	writeJSON(w, 200, sched)
+}
+
+func (s *Server) asmDeleteSchedule(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	id, ok := asmID(w, r)
+	if pg == nil || !ok {
+		return
+	}
+	if err := pg.DeleteASMSchedule(r.Context(), id); err != nil {
+		asmWriteFailure(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// asmInventoryRequest uploads the inventory CSV as JSON, so the route keeps the JSON-only rule of the others. The CSV
+// needs a header row with a host or an ip column (ADR 5: "columns host/ip mapped at upload"); the file is stored for the
+// diff step and is never passed to the model.
+type asmInventoryRequest struct {
+	Name string `json:"name"`
+	CSV  string `json:"csv"`
+}
+
+func (s *Server) asmPutInventory(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	id, ok := asmID(w, r)
+	if pg == nil || !ok {
+		return
+	}
+	var req asmInventoryRequest
+	r.Body = http.MaxBytesReader(w, r.Body, db.ASMInventoryMaxBytes*2+4096)
+	if !asmDecode(w, r, &req) {
+		return
+	}
+	if len(req.CSV) == 0 || len(req.CSV) > db.ASMInventoryMaxBytes {
+		writeErr(w, 400, "csv: 1 to "+strconv.Itoa(db.ASMInventoryMaxBytes)+" bytes required")
+		return
+	}
+	if err := asmCheckInventory(req.CSV); err != nil {
+		writeErr(w, 400, "csv: "+err.Error())
+		return
+	}
+	name := path.Base(strings.ReplaceAll(strings.TrimSpace(req.Name), `\`, "/"))
+	if name == "." || name == "/" || name == "" {
+		name = "inventory.csv"
+	}
+	if len(name) > 200 {
+		name = name[:200]
+	}
+	if err := pg.SetASMInventory(r.Context(), id, name, []byte(req.CSV)); err != nil {
+		asmWriteFailure(w, err)
+		return
+	}
+	sched, err := pg.GetASMSchedule(r.Context(), id)
+	if err != nil {
+		asmWriteFailure(w, err)
+		return
+	}
+	writeJSON(w, 200, sched)
+}
+
+func asmCheckInventory(content string) error {
+	rd := csv.NewReader(strings.NewReader(content))
+	rd.FieldsPerRecord = -1
+	head, err := rd.Read()
+	if err != nil {
+		return err
+	}
+	found := slices.ContainsFunc(head, func(c string) bool {
+		c = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(c, "\ufeff")))
+		return c == "host" || c == "ip"
+	})
+	if !found {
+		return errors.New("the header row needs a host or an ip column")
+	}
+	for {
+		if _, err := rd.Read(); errors.Is(err, io.EOF) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+	}
+}
+
+func (s *Server) asmDeleteInventory(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	id, ok := asmID(w, r)
+	if pg == nil || !ok {
+		return
+	}
+	if err := pg.SetASMInventory(r.Context(), id, "", nil); err != nil {
+		asmWriteFailure(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) asmListRuns(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	id, ok := asmID(w, r)
+	if pg == nil || !ok {
+		return
+	}
+	if _, err := pg.GetASMSchedule(r.Context(), id); err != nil {
+		asmWriteFailure(w, err)
+		return
+	}
+	runs, err := pg.ListASMRuns(r.Context(), id, atoiDefault(r.URL.Query().Get("limit"), 0))
+	if err != nil {
+		asmWriteFailure(w, err)
+		return
+	}
+	writeJSON(w, 200, runs)
+}
+
+func (s *Server) asmGetRun(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	id, ok := asmID(w, r)
+	if pg == nil || !ok {
+		return
+	}
+	run, err := pg.GetASMRun(r.Context(), id)
+	if err != nil {
+		asmWriteFailure(w, err)
+		return
+	}
+	arts, err := pg.ListASMRunArtifacts(r.Context(), id)
+	if err != nil {
+		asmWriteFailure(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"run": run, "artifacts": arts})
+}
+
+func (s *Server) asmListArtifacts(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	id, ok := asmID(w, r)
+	if pg == nil || !ok {
+		return
+	}
+	if _, err := pg.GetASMRun(r.Context(), id); err != nil {
+		asmWriteFailure(w, err)
+		return
+	}
+	arts, err := pg.ListASMRunArtifacts(r.Context(), id)
+	if err != nil {
+		asmWriteFailure(w, err)
+		return
+	}
+	writeJSON(w, 200, arts)
+}
+
+// asmDownloadArtifact serves one stored artifact as an attachment. The content is target data (banners, titles), so it is
+// never served as HTML: JSON as application/json, the log and the summary as text/plain, with nosniff.
+func (s *Server) asmDownloadArtifact(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	id, ok := asmID(w, r)
+	if pg == nil || !ok {
+		return
+	}
+	name := r.PathValue("name")
+	if !slices.Contains(db.ASMArtifactNames, name) {
+		writeErr(w, 404, "not found")
+		return
+	}
+	a, err := pg.GetASMRunArtifact(r.Context(), id, name)
+	if err != nil {
+		asmWriteFailure(w, err)
+		return
+	}
+	ct := "text/plain; charset=utf-8"
+	if strings.HasSuffix(name, ".json") {
+		ct = "application/json"
+	}
+	h := w.Header()
+	h.Set("Content-Type", ct)
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Disposition", `attachment; filename="`+name+`"`)
+	h.Set("X-Artifact-SHA256", a.SHA256)
+	if a.Truncated {
+		h.Set("X-Artifact-Truncated", "true")
+	}
+	w.WriteHeader(200)
+	_, _ = w.Write(a.Content)
+}

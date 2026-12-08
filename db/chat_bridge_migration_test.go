@@ -24,8 +24,12 @@ var chatBridgeTables = []string{"chat_bridges", "chat_bridge_chats"}
 
 const noChatBridges = "the releases of every shape predate migration 5005; the first start creates the two chat bridge tables, which hold no row"
 
-// withChatBridges adds the two tables of migration 5005 to the exemptions of a shape.
+// withChatBridges adds the two tables of migration 5005 to the exemptions of a shape, and the three tables of migration
+// 5007 (the newest fork migration, which the matrix shapes predate too).
 func withChatBridges(exempt map[string]string) map[string]string {
+	for _, tbl := range asmTables {
+		exempt[tbl] = noAsm
+	}
 	for _, tbl := range chatBridgeTables {
 		exempt[tbl] = noChatBridges
 	}

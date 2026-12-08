@@ -886,6 +886,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/notify/deliveries/{id}/retry", s.notifyRetryDelivery)
 	s.registerSignalRoutes(mux)
 	s.registerChatBridgeRoutes(mux)
+	s.registerASMRoutes(mux)
 	mux.HandleFunc("POST /api/settings/web-search/test", s.testWebSearch)
 	mux.HandleFunc("GET /api/report", s.getReport)
 	mux.HandleFunc("GET /api/tasks/{id}/report/export", s.taskReportExport)

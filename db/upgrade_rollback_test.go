@@ -40,7 +40,7 @@ func referenceWithoutDetections(lines []string) []string {
 	var out []string
 next:
 	for _, l := range lines {
-		if isInterceptActorLine(l) {
+		if isInterceptActorLine(l) || isAsmLine(l) {
 			continue
 		}
 		for _, tok := range append([]string{signalSidecarObjectToken, chatBridgeObjectToken}, detectionObjectTokens...) {

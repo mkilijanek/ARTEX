@@ -33,15 +33,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# Count of the top-level tests selected by PATTERN, from a run with -v: 171 (./db 115, ./db/dbtest 51, ./agent 1,
-# ./server 4): 100 upgrade tests (TestUpgrade*, TestConfigFileDSNIsNotUsed*), the 58 migration runner tests of ./db
+# Count of the top-level tests selected by PATTERN, from a run with -v: 173 (./db 117, ./db/dbtest 51, ./agent 1,
+# ./server 4): 100 upgrade tests (TestUpgrade*, TestConfigFileDSNIsNotUsed*), the 60 migration runner tests of ./db
 # (TestMigration*, TestLedger*, TestLoadMigrations*; 14 of them are those of migration 5003, TestMigrationDetection*,
 # and 2 check that the drop recipes of 5002 and 5003 refuse a ledger row recorded under another name; 2 are those of
-# migration 5005, TestMigrationChatBridge*, and 2 are those of migration 5006, TestMigrationInterceptActor*)
+# migration 5005, TestMigrationChatBridge*, 2 are those of migration 5006, TestMigrationInterceptActor*, and 2 are those of migration 5007, TestMigrationAsm*)
 # and the 13 database tests of the tool RAG table and its report (TestToolRag*: 5 of the table, 8 of
 # scripts/toolrag/report.sql), so that none of those can skip unseen. Raise the count with the tests, never lower it
 # to make the gate pass.
-MIN_UPGRADE_TESTS=171
+MIN_UPGRADE_TESTS=173
 PATTERN='^(TestUpgrade|TestConfigFileDSNIsNotUsed|TestMigration|TestLedger|TestLoadMigrations|TestToolRag)'
 PACKAGES=(./db ./db/dbtest ./agent ./server)
 
