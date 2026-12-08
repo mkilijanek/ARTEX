@@ -479,6 +479,12 @@ func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.Notificatio
 // itemFor renders an event snapshot into a notification item, also resolving
 // asset names and the detail back-link.
 func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL string) (notify.Item, error) {
+	if snap.Kind == notify.EventASMRunCompleted {
+		if snap.ASMRun == nil {
+			return notify.Item{}, fmt.Errorf("asm_run_completed event without a run summary")
+		}
+		return asmRunItem(snap.ASMRun, snap.Severity, baseURL), nil
+	}
 	assets, err := n.pg.NotificationAssetNames(ctx, snap.AssetIDs)
 	if err != nil {
 		// Failing to resolve asset names must not block delivery: missing names is

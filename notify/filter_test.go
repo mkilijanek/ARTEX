@@ -147,3 +147,36 @@ func TestMatchStatusChangeRequiresOptIn(t *testing.T) {
 		t.Fatal("creation events should not depend on on_status_change")
 	}
 }
+
+func TestMatchASMRunCompleted(t *testing.T) {
+	run := func(status, sev string) Snapshot {
+		return Snapshot{Kind: EventASMRunCompleted, TaskID: 5, Severity: sev, ASMRun: &ASMRunSummary{RunID: 1, Status: status}}
+	}
+	opt := Filter{OnASMRun: true}
+	cases := []struct {
+		name string
+		f    Filter
+		s    Snapshot
+		want bool
+	}{
+		{"not opted in", Filter{}, run("complete", "critical"), false},
+		{"opted in, no threshold", opt, run("complete", ""), true},
+		{"threshold met", Filter{OnASMRun: true, MinSeverity: "high"}, run("complete", "critical"), true},
+		{"threshold not met", Filter{OnASMRun: true, MinSeverity: "high"}, run("complete", "medium"), false},
+		{"nothing new under a threshold", Filter{OnASMRun: true, MinSeverity: "low"}, run("complete", ""), false},
+		{"partial passes the threshold", Filter{OnASMRun: true, MinSeverity: "critical"}, run("partial", ""), true},
+		{"failed passes the threshold", Filter{OnASMRun: true, MinSeverity: "critical"}, run("failed", ""), true},
+		{"task scope in", Filter{OnASMRun: true, TaskIDs: []int64{5}}, run("complete", ""), true},
+		{"task scope out", Filter{OnASMRun: true, TaskIDs: []int64{6}}, run("failed", ""), false},
+		{"class filters do not apply", Filter{OnASMRun: true, VulnClassInclude: []string{"sqli"}, AssetIDs: []int64{9}}, run("complete", ""), true},
+	}
+	for _, c := range cases {
+		if got := Match(c.f, c.s); got != c.want {
+			t.Errorf("%s: got %v", c.name, got)
+		}
+	}
+	// A finding event is unaffected by the flag.
+	if !Match(Filter{OnASMRun: true}, Snapshot{Kind: EventFindingCreated, Severity: "low"}) {
+		t.Error("OnASMRun changed the match of a finding event")
+	}
+}
