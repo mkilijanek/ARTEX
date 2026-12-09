@@ -42,6 +42,8 @@ type asmFakeLookups struct {
 	mu       sync.Mutex
 	calls    []string
 	ct       []string
+	ctErrs   []error // consumed one per CT call before f.ct is answered; a nil entry is a success
+	ctFail   error   // when set, every CT call fails with it
 	dns      map[string][]string
 	prefixes []string
 }
@@ -53,6 +55,18 @@ func (f *asmFakeLookups) Host(kind string) string {
 }
 func (f *asmFakeLookups) CT(_ context.Context, d string) ([]string, error) {
 	f.note("ct " + d)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ctFail != nil {
+		return nil, f.ctFail
+	}
+	if len(f.ctErrs) > 0 {
+		e := f.ctErrs[0]
+		f.ctErrs = f.ctErrs[1:]
+		if e != nil {
+			return nil, e
+		}
+	}
 	return f.ct, nil
 }
 func (f *asmFakeLookups) DNS(_ context.Context, n, t string) ([]string, error) {
@@ -629,11 +643,13 @@ func TestASMFindingIdentityIgnoresDetail(t *testing.T) {
 		return f.mustOK(ctx, "asm_record_finding", finding)
 	}
 	ctx1, _ := f.run()
+	f.mustOK(ctx1, "asm_ct_lookup", `{"domain":"asm-t.example"}`)
 	a := record(ctx1, `{"asset":"www.asm-t.example","class":"exposed_rdp","port":3389,"detail":"RDP open on 3389","title":"RDP","evidence":"open"}`)
 	b := f.mustOK(ctx1, "asm_record_finding", `{"asset":"www.asm-t.example","class":"exposed_sensitive_file","port":443,"resource":"/.git/config","detail":"x","title":"git","evidence":"200"}`)
 	f.mustOK(ctx1, "asm_finish_run", `{"summary":"one"}`)
 
 	ctx2, run2 := f.run()
+	f.mustOK(ctx2, "asm_ct_lookup", `{"domain":"asm-t.example"}`)
 	a2 := record(ctx2, `{"asset":"www.asm-t.example","class":"exposed_rdp","port":3389,"detail":"Remote Desktop reachable (banner changed)","title":"RDP exposed","evidence":"open again"}`)
 	b2 := f.mustOK(ctx2, "asm_record_finding", `{"asset":"www.asm-t.example","class":"exposed_sensitive_file","port":443,"resource":"/.GIT/config?v=2","detail":"totally different words","title":"git","evidence":"200"}`)
 	if a2["id"] != a["id"] || b2["id"] != b["id"] || a2["status"] != "existing" || b2["status"] != "existing" {
@@ -659,6 +675,7 @@ func TestASMFindingIdentityIgnoresDetail(t *testing.T) {
 
 	// A changed class or port is a different finding: one new, one resolved.
 	ctx3, run3 := f.run()
+	f.mustOK(ctx3, "asm_ct_lookup", `{"domain":"asm-t.example"}`)
 	record(ctx3, `{"asset":"www.asm-t.example","class":"exposed_rdp","port":3390,"detail":"RDP open on 3389","title":"RDP","evidence":"open"}`)
 	f.mustOK(ctx3, "asm_record_finding", `{"asset":"www.asm-t.example","class":"exposed_sensitive_file","port":443,"resource":"/.git/config","title":"git","evidence":"200"}`)
 	f.mustOK(ctx3, "asm_finish_run", `{"summary":"three"}`)
@@ -694,6 +711,7 @@ func TestASMRunTwoRunsBaselineAndFinish(t *testing.T) {
 	// Run 2: complete first baseline.
 	ctx2, run2 := f.run()
 	f.look.dns["www.asm-t.example/A"] = []string{"203.0.113.10"}
+	f.mustOK(ctx2, "asm_ct_lookup", `{"domain":"asm-t.example"}`)
 	f.mustOK(ctx2, "asm_dns_query", `{"name":"www.asm-t.example"}`)
 	f.mustOK(ctx2, "asm_record_asset", `{"host":"www.asm-t.example"}`)
 	f.mustOK(ctx2, "asm_record_asset", `{"host":"old.asm-t.example"}`)
@@ -736,6 +754,7 @@ func TestASMRunTwoRunsBaselineAndFinish(t *testing.T) {
 		t.Fatalf("page past the end: %v", empty)
 	}
 	f.look.dns["www.asm-t.example/A"] = []string{"203.0.113.10"}
+	f.mustOK(ctx3, "asm_ct_lookup", `{"domain":"asm-t.example"}`)
 	f.mustOK(ctx3, "asm_dns_query", `{"name":"www.asm-t.example"}`)
 	f.mustOK(ctx3, "asm_record_asset", `{"host":"www.asm-t.example"}`)
 	again := f.mustOK(ctx3, "asm_record_finding", `{"asset":"www.asm-t.example","class":"exposed_rdp","port":3389,"detail":"rdp","title":"RDP","evidence":"3389 open"}`)
@@ -776,6 +795,7 @@ func TestASMPartialRunDoesNotResolveAndWindowStopsNetworkTools(t *testing.T) {
 	pg := f.s.m.pg
 	ctx1, run1 := f.run()
 	f.look.dns["www.asm-t.example/A"] = []string{"203.0.113.10"}
+	f.mustOK(ctx1, "asm_ct_lookup", `{"domain":"asm-t.example"}`)
 	f.mustOK(ctx1, "asm_dns_query", `{"name":"www.asm-t.example"}`)
 	f.mustOK(ctx1, "asm_record_asset", `{"host":"www.asm-t.example"}`)
 	f.mustOK(ctx1, "asm_record_finding", `{"asset":"www.asm-t.example","class":"exposed_smb","port":445,"detail":"smb","title":"SMB","evidence":"445"}`)
