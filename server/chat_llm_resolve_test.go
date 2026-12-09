@@ -16,7 +16,7 @@ func TestChatUnavailableReasonDistinguishesStates(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { _ = m.Close() }) // registered first, so it runs after the profile cleanups below (a defer would close the pool before them)
 	td := t.TempDir()
 	s := New(context.Background(), m, td, td, td)
 
@@ -66,7 +66,7 @@ func TestResolveChatAgentHonoursConversationProfile(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { _ = m.Close() }) // registered first, so it runs after the profile cleanups below (a defer would close the pool before them)
 	td := t.TempDir()
 	s := New(context.Background(), m, td, td, td)
 

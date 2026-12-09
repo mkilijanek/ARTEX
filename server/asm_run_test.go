@@ -389,6 +389,11 @@ func TestASMRunPartialFailedAndBaseline(t *testing.T) {
 // With no LLM configured the run fails with llm_unavailable and the status is recorded, on the real driver.
 func TestASMRunWithoutLLMFails(t *testing.T) {
 	f := newRunFixture(t, nil)
+	// The server resolves its chat agent from the default LLM profile of the shared database at birth; a profile another
+	// test left there must not leak in, so this test states "no LLM" itself.
+	f.s.cfgMu.Lock()
+	f.s.chatAgent = nil
+	f.s.cfgMu.Unlock()
 	run := f.mustRun(ASMRunRequest{})
 	if run.Status != db.ASMRunFailed || run.StopReason != "llm_unavailable" || run.Complete {
 		t.Fatalf("run: %+v", run)
