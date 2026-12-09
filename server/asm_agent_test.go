@@ -643,11 +643,13 @@ func TestASMFindingIdentityIgnoresDetail(t *testing.T) {
 		return f.mustOK(ctx, "asm_record_finding", finding)
 	}
 	ctx1, _ := f.run()
+	f.mustOK(ctx1, "asm_ct_lookup", `{"domain":"asm-t.example"}`)
 	a := record(ctx1, `{"asset":"www.asm-t.example","class":"exposed_rdp","port":3389,"detail":"RDP open on 3389","title":"RDP","evidence":"open"}`)
 	b := f.mustOK(ctx1, "asm_record_finding", `{"asset":"www.asm-t.example","class":"exposed_sensitive_file","port":443,"resource":"/.git/config","detail":"x","title":"git","evidence":"200"}`)
 	f.mustOK(ctx1, "asm_finish_run", `{"summary":"one"}`)
 
 	ctx2, run2 := f.run()
+	f.mustOK(ctx2, "asm_ct_lookup", `{"domain":"asm-t.example"}`)
 	a2 := record(ctx2, `{"asset":"www.asm-t.example","class":"exposed_rdp","port":3389,"detail":"Remote Desktop reachable (banner changed)","title":"RDP exposed","evidence":"open again"}`)
 	b2 := f.mustOK(ctx2, "asm_record_finding", `{"asset":"www.asm-t.example","class":"exposed_sensitive_file","port":443,"resource":"/.GIT/config?v=2","detail":"totally different words","title":"git","evidence":"200"}`)
 	if a2["id"] != a["id"] || b2["id"] != b["id"] || a2["status"] != "existing" || b2["status"] != "existing" {
@@ -673,6 +675,7 @@ func TestASMFindingIdentityIgnoresDetail(t *testing.T) {
 
 	// A changed class or port is a different finding: one new, one resolved.
 	ctx3, run3 := f.run()
+	f.mustOK(ctx3, "asm_ct_lookup", `{"domain":"asm-t.example"}`)
 	record(ctx3, `{"asset":"www.asm-t.example","class":"exposed_rdp","port":3390,"detail":"RDP open on 3389","title":"RDP","evidence":"open"}`)
 	f.mustOK(ctx3, "asm_record_finding", `{"asset":"www.asm-t.example","class":"exposed_sensitive_file","port":443,"resource":"/.git/config","title":"git","evidence":"200"}`)
 	f.mustOK(ctx3, "asm_finish_run", `{"summary":"three"}`)
