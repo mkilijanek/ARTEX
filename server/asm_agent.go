@@ -1039,12 +1039,15 @@ func asmClassNames() []any {
 
 func (s *Server) toolASMRecordFinding() actool.CoreTool {
 	return wrTool("asm_record_finding",
-		"Record one finding for an asset you recorded in this run. class is from the list. The severity is set by the server from the class (a severity you propose is ignored), the status (new, existing, resolved) by comparing with the baseline, and the finding's identity from the asset, the class, the port and detail, so give a port and a short detail that stay the same from run to run. evidence is what you saw, at most 4 KiB. cve lists CVE ids quoted from evidence you saw; they are stored as unverified.",
+		"Record one finding for an asset you recorded in this run. class is from the list. The severity is set by the server from the class (a severity you propose is ignored), the status (new, existing, resolved) by comparing with the baseline, and the finding's identity from the asset, the class, the port, the protocol, the resource and the component, so give those structured fields the same way on every run. detail is free text kept only as description: it does not affect the identity. Two findings of the same class on the same asset and port need a different resource or component, otherwise the second replaces the first. evidence is what you saw, at most 4 KiB. cve lists CVE ids quoted from evidence you saw; they are stored as unverified.",
 		objSchema(map[string]any{
 			"asset":             strParam("a host you recorded with asm_record_asset"),
 			"class":             map[string]any{"type": "string", "enum": asmClassNames(), "description": "finding class"},
 			"port":              map[string]any{"type": "integer", "description": "port the finding is about, 0 if none"},
-			"detail":            strParam("short detail that is stable from run to run"),
+			"protocol":          map[string]any{"type": "string", "enum": []any{"tcp", "udp"}, "description": "transport protocol of the port, tcp if omitted"},
+			"resource":          strParam("what on the host the finding is about, for example /.git/config; a label for the finding identity only, never requested; empty if none"),
+			"component":         strParam("product or component name without version (for example openssh), empty if none"),
+			"detail":            strParam("free-text description; kept with the evidence and not part of the finding's identity"),
 			"title":             strParam("one-line title"),
 			"evidence":          strParam("what you observed"),
 			"cve":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "CVE ids quoted from evidence; stored as unverified"},
@@ -1054,10 +1057,10 @@ func (s *Server) toolASMRecordFinding() actool.CoreTool {
 		}, "asset", "class", "title", "evidence"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				Asset, Class, Detail, Title, Evidence, Recommendation, TicketSummary string
-				Port                                                                 int
-				CVE                                                                  []string `json:"cve"`
-				ProposedSeverity                                                     string   `json:"proposed_severity"`
+				Asset, Class, Detail, Protocol, Resource, Component, Title, Evidence, Recommendation, TicketSummary string
+				Port                                                                                                int
+				CVE                                                                                                 []string `json:"cve"`
+				ProposedSeverity                                                                                    string   `json:"proposed_severity"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return toolErr(refuse(asmReasonBadInput, "the arguments are not valid"))
@@ -1082,9 +1085,13 @@ func (s *Server) toolASMRecordFinding() actool.CoreTool {
 				if err != nil {
 					return nil, "asset=" + host, nil, err
 				}
-				stable := fmt.Sprintf("%d|%s", a.Port, strings.ToLower(asmStr(a.Detail, asmDetailMaxRunes)))
+				// The identity comes only from structured fields; detail is the model's prose and is not part of it.
+				stable := asm.StableDetail(a.Port, a.Protocol, asmStr(a.Resource, asmDetailMaxRunes), asmStr(a.Component, 60))
 				id := asm.Fingerprint(host, class, stable)
 				evidence := asmClean(a.Evidence, asmEvidenceMaxBytes)
+				if d := asmStr(a.Detail, asmDetailMaxRunes); d != "" {
+					evidence += "\nDetail: " + d
+				}
 				if len(asmt.CVEs) > 0 {
 					evidence += "\nCVE ids quoted by the agent, unverified (no CVE dataset is configured): " + strings.Join(asmt.CVEs, ", ")
 				}
@@ -1135,6 +1142,9 @@ func (s *Server) toolASMRecordFinding() actool.CoreTool {
 				}
 				res := map[string]any{"id": id, "severity": asmt.Severity, "kev": asmt.KEV, "status": f.Status, "cve_unverified": len(asmt.CVEs) > 0}
 				res["note"] = "the severity was set by the server from the class; the status is the status against the baseline so far and is final only when the run finishes"
+				if !newFinding {
+					res["replaced_earlier_finding_in_run"] = true
+				}
 				var delta asmCounters
 				if newFinding {
 					delta = asmCounters{"findings": 1}

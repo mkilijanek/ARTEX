@@ -31,7 +31,8 @@ const asmSchedulerAvailable = true
 // non-GET method must be JSON, so a cross-site form cannot reach them.
 func (s *Server) asmRoute(h http.HandlerFunc) http.HandlerFunc {
 	return s.requireBearerHeader(func(w http.ResponseWriter, r *http.Request) {
-		if (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.ContentLength > 0) && !jsonMediaType(r) {
+		// A request with no body at all (run now sends none) has nothing to be mistaken for a form, so it needs no type.
+		if r.ContentLength != 0 && !jsonMediaType(r) {
 			writeErr(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
 			return
 		}
@@ -207,7 +208,9 @@ func (s *Server) asmCreateSchedule(w http.ResponseWriter, r *http.Request) {
 	if !asmDecode(w, r, &req) {
 		return
 	}
-	if asmEnableRefused(w, &req) {
+	if req.Enabled != nil && *req.Enabled {
+		// Not silently ignored: a schedule is created disabled and is enabled by a PATCH once its authorisation is in.
+		writeErr(w, http.StatusUnprocessableEntity, "a schedule is created disabled: create it, then enable it with PATCH once the RoE id, approver and valid-until are set")
 		return
 	}
 	var in db.ASMScheduleInput
@@ -268,6 +271,14 @@ func (s *Server) asmUpdateSchedule(w http.ResponseWriter, r *http.Request) {
 	if req.Enabled != nil {
 		enabled = *req.Enabled
 	}
+	if req.Enabled != nil && *req.Enabled {
+		// The same check a start makes (asmAuthorization), so a schedule is not switched on only to be skipped every slot.
+		auth := &db.ASMSchedule{RoeID: in.RoeID, RoeApprover: in.RoeApprover, RoeValidUntil: in.RoeValidUntil}
+		if reason := asmAuthorization(auth, s.asmRT().clock.Now()); reason != "" {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "the schedule cannot be enabled without authorisation: " + reason, "authorization": reason})
+			return
+		}
+	}
 	sched, err := pg.UpdateASMSchedule(r.Context(), id, in, enabled)
 	if err != nil {
 		asmWriteFailure(w, err)
@@ -282,7 +293,15 @@ func (s *Server) asmDeleteSchedule(w http.ResponseWriter, r *http.Request) {
 	if pg == nil || !ok {
 		return
 	}
-	if err := pg.DeleteASMSchedule(r.Context(), id); err != nil {
+	active, err := pg.DeleteASMSchedule(r.Context(), id)
+	if errors.Is(err, db.ErrASMRunActive) && active != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":         "the schedule has an active run (#" + strconv.FormatInt(active.ID, 10) + "): wait for it to end before deleting the schedule, deleting removes all its runs and artifacts",
+			"active_run_id": active.ID,
+		})
+		return
+	}
+	if err != nil {
 		asmWriteFailure(w, err)
 		return
 	}
