@@ -17,6 +17,19 @@ All notable changes to this project are documented in this file. The format is b
   stores only the hash, not the detail). The first complete run after the upgrade therefore shows every earlier finding
   as resolved and every current one as new, once; from the next run the diff is stable.
 
+### Fixed: ASM schedule guards (ADR 0018, issue 220)
+
+- `DELETE /api/asm/schedules/{id}` refuses with 409 and `active_run_id` while the schedule has a queued or running run
+  (the check and the delete are one transaction under the schedule row lock that a start also takes), instead of
+  deleting the schedule, its runs and artifacts under a live run. The delete confirmation in the UI says that all runs
+  and stored files, the baseline included, go with the schedule, and is disabled while a run is active.
+- `PATCH enabled:true` checks the authorisation record (RoE id, approver, valid-until not passed) with the same
+  `asmAuthorization` function a run start uses, and answers 409 with the reason instead of enabling a schedule that
+  would never start. The UI keeps the reason on screen. The scheduler still enforces the gate at start.
+- `POST /api/asm/schedules` with `enabled:true` now answers 422 with an explanation instead of silently creating a
+  disabled schedule.
+- A request without a body (run now) no longer needs a `Content-Type` header; a request with a body still must be JSON.
+
 ### Added: ASM schedules UI, phase 8 (ADR 0018, issue 220)
 
 - New page System > ASM Schedules (`/system/asm`, `web/src/app/(main)/system/asm`), operator only like the API behind it.

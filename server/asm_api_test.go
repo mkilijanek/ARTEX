@@ -42,11 +42,27 @@ func TestASMScheduleAPI(t *testing.T) {
 	if !asmSchedulerAvailable {
 		t.Fatal("the scheduler is part of this build")
 	}
+	// create with enabled:true is refused with a clear message, not silently stored disabled.
 	w = request(http.MethodPost, "/api/asm/schedules", strings.Replace(asmAPICreateBody("asm-api-en"), `{"name"`, `{"enabled":true,"name"`, 1))
-	if w.Code != 201 || !strings.Contains(w.Body.String(), `"enabled":false`) {
-		t.Errorf("create with enabled:true = %d %s, want 201 and a disabled schedule (a schedule is created disabled)", w.Code, w.Body)
+	if w.Code != 422 || !strings.Contains(w.Body.String(), "created disabled") {
+		t.Errorf("create with enabled:true = %d %s, want 422 with an explanation", w.Code, w.Body)
 	}
-	if w = request(http.MethodPatch, base, `{"enabled":true}`); w.Code != 200 {
+	// Enabling needs the authorisation record, the same one a start checks: nothing, an expired date, then a valid one.
+	for name, tc := range map[string]struct{ body, want string }{
+		"no record":      {`{"enabled":true}`, "no RoE id"},
+		"no approver":    {`{"enabled":true,"roe_id":"RoE-1","roe_valid_until":"2099-01-01T00:00:00Z"}`, "no approver"},
+		"no valid-until": {`{"enabled":true,"roe_id":"RoE-1","roe_approver":"A"}`, "valid-until"},
+		"expired":        {`{"enabled":true,"roe_id":"RoE-1","roe_approver":"A","roe_valid_until":"2020-01-01T00:00:00Z"}`, "expired"},
+	} {
+		w = request(http.MethodPatch, base, tc.body)
+		if w.Code != 409 || !strings.Contains(w.Body.String(), tc.want) || !strings.Contains(w.Body.String(), `"authorization"`) {
+			t.Errorf("enable (%s) = %d %s, want 409 mentioning %q", name, w.Code, w.Body, tc.want)
+		}
+		if got, _ := pg.GetASMSchedule(context.Background(), sched.ID); got == nil || got.Enabled || got.RoeID != "" {
+			t.Errorf("enable (%s) changed the schedule: %+v", name, got)
+		}
+	}
+	if w = request(http.MethodPatch, base, `{"enabled":true,"roe_id":"RoE-1","roe_approver":"A","roe_valid_until":"2099-01-01T00:00:00Z"}`); w.Code != 200 {
 		t.Errorf("enable = %d %s, want 200", w.Code, w.Body)
 	}
 	if got, _ := pg.GetASMSchedule(context.Background(), sched.ID); got == nil || !got.Enabled {
@@ -161,6 +177,21 @@ func TestASMScheduleAPI(t *testing.T) {
 		t.Errorf("missing run = %d", w.Code)
 	}
 
+	// A queued or running run blocks the delete (409 with its id); the schedule and its runs stay.
+	active, err := pg.CreateASMRun(context.Background(), db.ASMRun{ScheduleID: sched.ID, Status: db.ASMRunRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w = request(http.MethodDelete, base, ""); w.Code != 409 || !strings.Contains(w.Body.String(), `"active_run_id":`+strconv.FormatInt(active.ID, 10)) {
+		t.Errorf("delete with an active run = %d %s, want 409 with active_run_id", w.Code, w.Body)
+	}
+	if w = request(http.MethodGet, rbase, ""); w.Code != 200 {
+		t.Errorf("run after the refused delete = %d", w.Code)
+	}
+	if _, err := pg.Exec(`UPDATE asm_runs SET status='complete' WHERE id=$1`, active.ID); err != nil {
+		t.Fatal(err)
+	}
+
 	// Delete removes the schedule and its runs.
 	if w = request(http.MethodDelete, base, ""); w.Code != 204 {
 		t.Errorf("delete = %d", w.Code)
@@ -206,6 +237,14 @@ func TestASMRoutesRequireTheBearerHeaderAndJSON(t *testing.T) {
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != 415 {
 		t.Errorf("form post = %d, want 415", w.Code)
+	}
+	// A request with no body needs no Content-Type (run now sends none): it reaches the handler (here 404, no such schedule).
+	r = httptest.NewRequest(http.MethodPost, "/api/asm/schedules/999999999/runs", nil)
+	r.Header.Set("Authorization", "Bearer "+tok)
+	w = httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != 404 {
+		t.Errorf("bodiless post without a type = %d, want 404", w.Code)
 	}
 	_ = request
 }
