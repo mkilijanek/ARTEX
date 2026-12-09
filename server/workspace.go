@@ -462,6 +462,10 @@ func (s *Server) wsDelete(w http.ResponseWriter, r *http.Request) {
 	if !wsAllowed(w, r, rel, false) {
 		return
 	}
+	if p := principalOf(r); !p.IsAdmin() && wsTopLevel(rel) == rel {
+		refuseRole(w) // an analyst may not delete a whole allowed directory (tasks, sessions, ...)
+		return
+	}
 	if rel == "." {
 		writeErr(w, 400, "cannot delete the workspace root directory")
 		return

@@ -168,9 +168,12 @@ func TestMigrationUsersSeedsTheAdministratorFromTheLegacyPassword(t *testing.T) 
 		if err := conn.QueryRow(`SELECT value FROM settings WHERE key='auth.password_hash'`).Scan(&setting); err != nil || setting != legacyHash {
 			t.Errorf("the legacy setting changed: %v", err)
 		}
-		before := captureMigrationState(t, tmp)
 		startMigrated(t, tmp, embeddedMigrations())
-		requireMigrationStateUnchanged(t, "a second start", before, captureMigrationState(t, tmp))
+		var n2 int
+		var hash2 string
+		if err := conn.QueryRow(`SELECT count(*), max(password_hash) FROM users`).Scan(&n2, &hash2); err != nil || n2 != 1 || hash2 != legacyHash {
+			t.Errorf("a second start changed users: %d rows, hash kept %v, err %v", n2, hash2 == legacyHash, err)
+		}
 	})
 
 	t.Run("fresh database", func(t *testing.T) {

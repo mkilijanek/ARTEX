@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"net/http"
 	"testing"
 	"time"
 
@@ -95,4 +96,9 @@ func makeTestAnalyst(t *testing.T, s *Server, username string) (*db.User, string
 		t.Fatal(err)
 	}
 	return u, tok
+}
+
+// adminReq returns r carrying the administrator principal, for tests that call a handler directly (past requireAuth).
+func adminReq(r *http.Request) *http.Request {
+	return r.WithContext(withPrincipal(r.Context(), &Principal{ID: 1, Username: "ARTEX", DisplayName: "ARTEX", Role: "admin"}))
 }

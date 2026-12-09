@@ -712,7 +712,11 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "token generation failed")
 		return
 	}
-	s.setDeviceCookie(w, r)
+	// Only the administrator's browser gets a device identity: a device cookie moves its holder to a separate failure
+	// counter, so an analyst who could mint cookies would get fresh free guesses at the administrator's password.
+	if u.Role == db.RoleAdmin {
+		s.setDeviceCookie(w, r)
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, 200, map[string]any{"token": tok, "must_change_password": u.MustChangePassword})
 }

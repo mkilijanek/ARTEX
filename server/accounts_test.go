@@ -604,6 +604,9 @@ func TestAccountGuardsAndIDOR(t *testing.T) {
 	if a2, _ := g.s.m.pg.AdminUser(context.Background()); !a2.Active() || a2.PasswordHash != admin.PasswordHash || a2.TokenVersion != admin.TokenVersion {
 		t.Fatal("the administrator row changed")
 	}
+	t.Cleanup(func() {
+		_, _ = g.s.m.pg.Exec(`UPDATE users SET display_name=$2 WHERE id=$1`, admin.ID, admin.DisplayName)
+	})
 	if w := g.call("PATCH", "/api/users/"+aid, g.adminTok, map[string]any{"display_name": "The Admin"}); w.Code != 200 {
 		t.Fatalf("rename admin: %d %s", w.Code, w.Body.String())
 	}
@@ -1074,5 +1077,47 @@ func TestCommentsCarryTheAccountAndItsDisplayName(t *testing.T) {
 	}
 	if seen["uma"] != "Uma Analyst" || seen["ARTEX"] != "ARTEX" {
 		t.Fatalf("authors: %v", seen)
+	}
+}
+
+// Findings of the privilege review: audit and raw-traffic routes are admin routes, an analyst gets no device cookie
+// (it would give fresh free guesses at the administrator's password), and may not delete a whole allowed directory.
+func TestAnalystHardeningFromReview(t *testing.T) {
+	g := newAcctRig(t)
+	_, pw := g.createAnalyst("vera")
+	w, _ := g.login("vera", pw)
+	if w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	for _, c := range w.Result().Cookies() {
+		if c.Name == deviceCookieName {
+			t.Fatal("an analyst login issued a device cookie")
+		}
+	}
+	aw, _ := g.login("ARTEX", testAdminPassword)
+	var got bool
+	for _, c := range aw.Result().Cookies() {
+		got = got || c.Name == deviceCookieName
+	}
+	if !got {
+		t.Fatal("the administrator login issued no device cookie")
+	}
+	_, tok2, _ := g.analystSession("wade")
+	for _, c := range []struct{ method, path string }{
+		{"GET", "/api/commands"}, {"GET", "/api/commands/stats"}, {"GET", "/api/llm/records"}, {"GET", "/api/llm/records/1"},
+		{"DELETE", "/api/llm/records"}, {"DELETE", "/api/traffic/all"}, {"DELETE", "/api/traffic/hosts"}, {"DELETE", "/api/assets"},
+	} {
+		if r := g.call(c.method, c.path, tok2, nil); r.Code != 403 {
+			t.Errorf("%s %s as an analyst = %d, want 403", c.method, c.path, r.Code)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(g.s.m.dir, "tasks", "t9"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if r := g.call("DELETE", "/api/workspace/delete?path=tasks", tok2, nil); r.Code != 403 {
+		t.Errorf("analyst delete of the tasks directory = %d, want 403", r.Code)
+	}
+	if _, err := os.Stat(filepath.Join(g.s.m.dir, "tasks", "t9")); err != nil {
+		t.Fatal("the directory was removed")
 	}
 }
