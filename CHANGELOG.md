@@ -15,7 +15,7 @@ All notable changes to this project are documented in this file. The format is b
   tokens of the run reach the limit, the agent's context is cancelled and the run ends partial with the stop reason
   `token_budget` (what it recorded is kept; it is never a baseline). The call that crosses the limit is paid for; the
   next one is not made. Cache reads are counted as part of the input, not added again.
-- No migration. The usage of a run is also fed to the engine's budget ledger under the run's task, like any task's.
+- No migration. The run's usage now also reaches the engine's budget ledger under its task (the ledger map is bounded and evicts).
 
 ### Added: ASM schedules UI, phase 8 (ADR 0018, issue 220)
 
