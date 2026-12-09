@@ -70,9 +70,13 @@ const (
 	ClassVersionDisclosure  FindingClass = "version_disclosure"
 
 	// Low / info criteria.
-	ClassMinorHeader   FindingClass = "minor_header_issue"
-	ClassFingerprint   FindingClass = "informational_fingerprint"
-	ClassNewAssetClean FindingClass = "new_asset"
+	// ClassSeedThirdParty: a subdomain of a seed domain that resolves outside the owned networks (the operator's own
+	// name served by Cloudflare, a SaaS, a hosting provider). It is not a brand name outside the seed domains, which is
+	// ClassBrandedUnverify, and does not rate high.
+	ClassSeedThirdParty FindingClass = "seed_subdomain_third_party_hosting"
+	ClassMinorHeader    FindingClass = "minor_header_issue"
+	ClassFingerprint    FindingClass = "informational_fingerprint"
+	ClassNewAssetClean  FindingClass = "new_asset"
 )
 
 // classFloor is the code table (ADR 4.4). ClassVulnerableSoftware is absent on
@@ -93,9 +97,10 @@ var classFloor = map[FindingClass]Severity{
 	ClassMissingHeaders:     SeverityMedium,
 	ClassVersionDisclosure:  SeverityMedium,
 
-	ClassMinorHeader:   SeverityLow,
-	ClassFingerprint:   SeverityInfo,
-	ClassNewAssetClean: SeverityInfo,
+	ClassSeedThirdParty: SeverityInfo,
+	ClassMinorHeader:    SeverityLow,
+	ClassFingerprint:    SeverityInfo,
+	ClassNewAssetClean:  SeverityInfo,
 }
 
 // Classes returns every known class, sorted, for building the tool enum.
@@ -170,10 +175,17 @@ type FindingInput struct {
 	// ProposedSeverity is what the model suggested. It is recorded in
 	// Assessment.Proposed and ignored.
 	ProposedSeverity Severity
+	// SeedSubdomainThirdParty is set by the server from what it recorded, not by the model: the asset is a name under a
+	// seed domain that resolves outside the owned networks. A ClassBrandedUnverify finding for such an asset is
+	// reclassified to ClassSeedThirdParty (see SeedSubdomainThirdParty).
+	SeedSubdomainThirdParty bool
 }
 
 // Assessment is the code-owned part of a finding.
 type Assessment struct {
+	// Class is the class the finding is stored under: the input class, except that a branded-asset finding for a seed
+	// subdomain hosted by a third party becomes ClassSeedThirdParty.
+	Class    FindingClass
 	Severity Severity
 	KEV      bool
 	CVEs     []string // normalised, de-duplicated, sorted
@@ -215,7 +227,11 @@ func Assess(in FindingInput, kev KEVLookup) (Assessment, error) {
 	}
 	sort.Strings(cves)
 
-	a := Assessment{CVEs: cves, Proposed: in.ProposedSeverity}
+	class := in.Class
+	if class == ClassBrandedUnverify && in.SeedSubdomainThirdParty {
+		class = ClassSeedThirdParty
+	}
+	a := Assessment{Class: class, CVEs: cves, Proposed: in.ProposedSeverity}
 	if kev != nil {
 		for _, c := range cves {
 			if kev.IsKEV(c) {
@@ -230,10 +246,17 @@ func Assess(in FindingInput, kev KEVLookup) (Assessment, error) {
 	case in.Class == ClassVulnerableSoftware:
 		a.Severity = softwareFloor(in.CVESeverity)
 	default:
-		a.Severity = classFloor[in.Class]
+		a.Severity = classFloor[class]
 	}
 	a.Ignored = in.ProposedSeverity != "" && in.ProposedSeverity != a.Severity
 	return a, nil
+}
+
+// SeedSubdomainThirdParty reports whether an asset is a name under a seed domain that was recorded as unverified
+// although it resolved: the operator's own name pointing to someone else's network (a CDN, a DNS proxy, a SaaS). A
+// name that did not resolve (no addresses) is not hosted anywhere and does not count.
+func SeedSubdomainThirdParty(sc *Scope, a Asset) bool {
+	return sc != nil && a.Ownership == OwnershipUnverified && len(a.IPs) > 0 && sc.IsUnderSeed(a.Host)
 }
 
 func softwareFloor(cve Severity) Severity {

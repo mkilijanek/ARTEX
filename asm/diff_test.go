@@ -498,3 +498,28 @@ func TestParseSnapshot(t *testing.T) {
 		}
 	}
 }
+
+func TestDiffThirdPartyAssetsAreQuiet(t *testing.T) {
+	ns := Asset{Host: "ns1.dns-provider.example", Ownership: OwnershipUnverified, ThirdParty: true}
+	own := asset("www.example.com")
+	// a third-party asset is kept in the inventory but is not a new asset
+	r := Diff(Snapshot{}, Snapshot{Assets: []Asset{own, ns}}, DiffOptions{Complete: true, Now: t1})
+	if len(r.Assets) != 2 || !reflect.DeepEqual(r.Changes.NewAssets, []string{"www.example.com"}) {
+		t.Fatalf("new run: assets %d new %v", len(r.Assets), r.Changes.NewAssets)
+	}
+	// when it disappears from complete runs it is dropped without a removal report or a pending entry
+	r2 := Diff(Snapshot{Assets: r.Assets}, Snapshot{Assets: []Asset{own}}, DiffOptions{Complete: true, Now: t1})
+	if len(r2.Changes.RemovedAssets) != 0 || len(r2.Changes.PendingRemoval) != 0 || len(r2.Assets) != 1 {
+		t.Fatalf("third-party miss reported: %+v", r2.Changes)
+	}
+	// a partial run keeps it
+	r3 := Diff(Snapshot{Assets: r.Assets}, Snapshot{Assets: []Asset{own}}, DiffOptions{Complete: false, Now: t1})
+	if len(r3.Assets) != 2 {
+		t.Fatalf("partial run lost the third-party asset")
+	}
+	// an owned asset still goes through the removal rule
+	r4 := Diff(Snapshot{Assets: []Asset{own}}, Snapshot{}, DiffOptions{Complete: true, Now: t1})
+	if len(r4.Changes.PendingRemoval) != 1 {
+		t.Fatalf("owned asset removal: %+v", r4.Changes)
+	}
+}

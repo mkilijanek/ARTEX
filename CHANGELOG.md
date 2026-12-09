@@ -4,6 +4,21 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: ASM finish reminder and branded-asset severity (ADR 0018, issue 220, D5 D7 D16)
+
+- D5: an agent that ends its turn with plain text instead of calling `asm_finish_run` is reminded by the server
+  (`driveASMRun`): up to `asmMaxFinishNudges` (2) more user messages on the run's conversation ("end the run now by
+  calling asm_finish_run"), each limited to `asmNudgeMaxTurns` turns, and only while the run is still running, the window
+  has at least 5 s left and the run was not stopped. A run whose agent ignores the reminders still ends `partial` /
+  `no_finish`; a closed window, a stop or an error are not reminded.
+- D7: `asm.Assess` rates `unverified_branded_asset` as high only for a name that is not a subdomain of a seed domain
+  or that is owned. The operator's own seed subdomain that resolves outside the owned networks (behind Cloudflare, a
+  SaaS) is rated and stored as the new class `seed_subdomain_third_party_hosting` (info). The server decides from the
+  recorded asset (`asm.SeedSubdomainThirdParty`), not from the model; a name that did not resolve stays high.
+- D16: `assets.json` entries get `third_party` (unverified and outside every seed domain, such as name servers and mail
+  hosts), set by the server. `asm.Diff` keeps them in the inventory but does not list them as new assets and does not
+  track their removal.
+
 ### Added: ASM schedules UI, phase 8 (ADR 0018, issue 220)
 
 - New page System > ASM Schedules (`/system/asm`, `web/src/app/(main)/system/asm`), operator only like the API behind it.
