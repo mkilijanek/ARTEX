@@ -17,7 +17,6 @@ import (
 
 	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/notify"
-	"golang.org/x/crypto/bcrypt"
 )
 
 const (
@@ -68,24 +67,11 @@ func newSignalRig(t *testing.T) *signalRig {
 	t.Cleanup(func() { m.Close() })
 	pg := m.pg
 
-	prev, had, err := pg.GetSetting(authPassKey)
-	if err != nil {
+	// The operator is the administrator row; its password is sigTestPassword (the same string as testAdminPassword).
+	restoreTestAdmin(t, pg)
+	if err := seedTestAdmin(pg); err != nil {
 		t.Fatal(err)
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(sigTestPassword), bcrypt.MinCost)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := pg.SetSetting(authPassKey, string(hash)); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if had {
-			_ = pg.SetSetting(authPassKey, prev)
-		} else {
-			_, _ = pg.Exec(`DELETE FROM settings WHERE key=$1`, authPassKey)
-		}
-	})
 
 	resetSignalRows(t, pg)
 	t.Cleanup(func() { resetSignalRows(t, pg) })
@@ -111,9 +97,9 @@ func newSignalRig(t *testing.T) *signalRig {
 
 	key := []byte("0123456789abcdef0123456789abcdef")
 	s := &Server{m: m, jwtKey: key}
-	mux := http.NewServeMux()
-	s.registerSignalRoutes(mux)
-	return &signalRig{t: t, s: s, pg: pg, h: s.requireAuth(mux), token: subjectTestToken(t, key, "operator-7", time.Hour), logs: logs}
+	rt := newRouter(s)
+	s.registerSignalRoutes(rt)
+	return &signalRig{t: t, s: s, pg: pg, h: s.requireAuth(rt.mux), token: subjectTestToken(t, key, "ARTEX", time.Hour), logs: logs}
 }
 
 func resetSignalRows(t *testing.T, pg *db.DB) {
@@ -257,7 +243,7 @@ func TestSignalRoutesTakeTheTokenFromTheAuthorizationHeaderOnly(t *testing.T) {
 		if w := g.req("GET", path, "", "", nil); w.Code != 401 {
 			t.Fatalf("%s without a token: %d", path, w.Code)
 		}
-		wrong := subjectTestToken(t, []byte("another-key-another-key-another-key"), "operator-7", time.Hour)
+		wrong := subjectTestToken(t, []byte("another-key-another-key-another-key"), "ARTEX", time.Hour)
 		if w := g.req("GET", path, "", "", map[string]string{"Authorization": "Bearer " + wrong}); w.Code != 401 {
 			t.Fatalf("%s with a token of another key: %d", path, w.Code)
 		}
@@ -445,7 +431,7 @@ func TestSignalLinkHappyPath(t *testing.T) {
 	if m := decodeSignalMap(t, w); m["gen"] != float64(1) {
 		t.Fatalf("link response = %s", w.Body)
 	}
-	if c := g.config(); c.desired != "link" || c.gen != 1 || c.by != "operator-7" {
+	if c := g.config(); c.desired != "link" || c.gen != 1 || c.by != "ARTEX" {
 		t.Fatalf("config after link = %+v", c)
 	}
 	// Nothing is pending until the sidecar stores the address.
@@ -476,7 +462,7 @@ func TestSignalLinkHappyPath(t *testing.T) {
 	}
 
 	logs := g.logs.String()
-	if !strings.Contains(logs, "[signal] link requested by operator-7 (generation 1)") {
+	if !strings.Contains(logs, "[signal] link requested by ARTEX (generation 1)") {
 		t.Fatalf("no audit line with the operator: %q", logs)
 	}
 	for _, leak := range []string{"SENTINELURI", "sgnl://", sigTestPassword, sigTestNumber, "5555550101"} {
@@ -614,7 +600,7 @@ func TestSignalCancelLink(t *testing.T) {
 	// The address is withheld at once, before the sidecar has cleared it.
 	wantSignalCode(t, g.get("/api/notify/signal/link"), 404, "")
 	wantSignalCode(t, g.del("/api/notify/signal/link"), 409, "")
-	if !strings.Contains(g.logs.String(), "[signal] link cancelled by operator-7") {
+	if !strings.Contains(g.logs.String(), "[signal] link cancelled by ARTEX") {
 		t.Fatalf("no audit line: %q", g.logs.String())
 	}
 }
@@ -661,7 +647,7 @@ func TestSignalConfirmAccount(t *testing.T) {
 		t.Fatalf("status = %v", m["account"])
 	}
 	logs := g.logs.String()
-	if !strings.Contains(logs, "[signal] account confirmed by operator-7") || !strings.Contains(logs, "confirmation refused for operator-7") {
+	if !strings.Contains(logs, "[signal] account confirmed by ARTEX") || !strings.Contains(logs, "confirmation refused for ARTEX") {
 		t.Fatalf("audit lines missing: %q", logs)
 	}
 	for _, leak := range []string{"550101", "000000", sigTestNumber} {
@@ -836,7 +822,7 @@ func TestSignalUnlink(t *testing.T) {
 		t.Fatalf("config after unlink = %+v", c)
 	}
 	wantSignalCode(t, g.post("/api/notify/signal/unlink", map[string]any{"password": sigTestPassword}), 409, "unlink_pending")
-	if !strings.Contains(g.logs.String(), "[signal] unlink requested by operator-7 (generation 2)") {
+	if !strings.Contains(g.logs.String(), "[signal] unlink requested by ARTEX (generation 2)") {
 		t.Fatalf("no audit line: %q", g.logs.String())
 	}
 
@@ -1149,7 +1135,8 @@ func TestSignalPasswordCheckLogsAFailedRead(t *testing.T) {
 	g.s.m.pg = closed
 	defer func() { g.s.m.pg = orig }()
 	wantSignalCode(t, g.post("/api/notify/signal/link", signalLinkBody()), 503, "")
-	if !strings.Contains(g.logs.String(), "[signal] password check") {
+	// The account lookup of the authentication layer fails first now (the same database), and it logs that.
+	if !strings.Contains(g.logs.String(), "[auth] account lookup failed") {
 		t.Fatalf("the failed read was not logged: %q", g.logs.String())
 	}
 }
@@ -1198,7 +1185,7 @@ func TestSignalLinkFetchIsAuditedOncePerGeneration(t *testing.T) {
 		wantSignalCode(t, g.get("/api/notify/signal/link"), 200, "")
 	}
 	logs := g.logs.String()
-	if n := strings.Count(logs, "link address fetched by operator-7 (generation 1)"); n != 1 {
+	if n := strings.Count(logs, "link address fetched by ARTEX (generation 1)"); n != 1 {
 		t.Fatalf("audit lines = %d, want 1:\n%s", n, logs)
 	}
 	if strings.Contains(logs, "SENTINELURI") {

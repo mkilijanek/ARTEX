@@ -228,6 +228,9 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid path")
 		return
 	}
+	if !wsAllowed(w, r, rel, true) {
+		return
+	}
 	root, err := s.wsRoot()
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -257,6 +260,9 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]wsEntry, 0, len(ents))
 	for _, e := range ents {
+		if !wsVisible(r, rel, e.Name(), e.IsDir()) {
+			continue // the root listing of a non-admin shows only the directories they may enter
+		}
 		info, err := e.Info() // lstat semantics: a link is listed as itself, never followed
 		if err != nil {
 			continue
@@ -285,6 +291,9 @@ func (s *Server) wsRead(w http.ResponseWriter, r *http.Request) {
 	rel, ok := wsClean(r.URL.Query().Get("path"))
 	if !ok {
 		writeErr(w, 400, "invalid path")
+		return
+	}
+	if !wsAllowed(w, r, rel, false) {
 		return
 	}
 	root, err := s.wsRoot()
@@ -375,6 +384,9 @@ func (s *Server) wsWrite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid path")
 		return
 	}
+	if !wsAllowed(w, r, rel, false) {
+		return
+	}
 	root, err := s.wsRoot()
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -420,6 +432,9 @@ func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid path")
 		return
 	}
+	if !wsAllowed(w, r, rel, false) {
+		return
+	}
 	root, err := s.wsRoot()
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -442,6 +457,9 @@ func (s *Server) wsDelete(w http.ResponseWriter, r *http.Request) {
 	rel, ok := wsClean(r.URL.Query().Get("path"))
 	if !ok {
 		writeErr(w, 400, "invalid path")
+		return
+	}
+	if !wsAllowed(w, r, rel, false) {
 		return
 	}
 	if rel == "." {
@@ -484,6 +502,9 @@ func (s *Server) wsDownload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid path")
 		return
 	}
+	if !wsAllowed(w, r, rel, false) {
+		return
+	}
 	root, err := s.wsRoot()
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -511,6 +532,9 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 	dirRel, ok := wsClean(r.URL.Query().Get("path"))
 	if !ok {
 		writeErr(w, 400, "invalid path")
+		return
+	}
+	if !wsAllowed(w, r, dirRel, false) {
 		return
 	}
 	root, err := s.wsRoot()
@@ -584,4 +608,43 @@ func sanitizeFilename(name string) string {
 	name = strings.ReplaceAll(name, "\n", "")
 	name = strings.ReplaceAll(name, "\r", "")
 	return name
+}
+
+// Workspace confinement for analysts (docs/design-analyst-accounts.md section 3.7, owner decision 5). The work dir is
+// the whole data directory, served by the server process. It holds directories that tool isolation closes to tool
+// processes (traffic, transcripts, evidence, archives, export-staging): every chat, the task snapshots with approval
+// inputs and recorded prompts, evidence. An analyst may use the directories that tools may traverse and nothing else;
+// the administrator keeps the whole tree. The listing of the root omits everything else.
+var wsAnalystDirs = map[string]bool{"tasks": true, "sessions": true, "spill": true, "drafts": true, "noa": true}
+
+// wsTopLevel returns the first component of a cleaned path ("" for the root).
+func wsTopLevel(rel string) string {
+	if rel == "." || rel == "" {
+		return ""
+	}
+	first, _, _ := strings.Cut(rel, string(os.PathSeparator))
+	return first
+}
+
+// wsAllowed refuses a path outside the analyst allow list with 403. The root itself is allowed only where allowRoot is
+// set (listing, which is filtered). The role comes from the principal, never from the request.
+func wsAllowed(w http.ResponseWriter, r *http.Request, rel string, allowRoot bool) bool {
+	if principalOf(r).IsAdmin() {
+		return true
+	}
+	top := wsTopLevel(rel)
+	if (top == "" && allowRoot) || wsAnalystDirs[top] {
+		return true
+	}
+	writeJSON(w, http.StatusForbidden, map[string]any{"error": "This directory is not available to analysts", "code": "workspace_restricted"})
+	return false
+}
+
+// wsVisible reports whether an entry of a listing may be shown: everything for the administrator; for an analyst, at
+// the root only the allowed directories (a file or a closed directory at the root is omitted).
+func wsVisible(r *http.Request, dirRel, name string, isDir bool) bool {
+	if principalOf(r).IsAdmin() || wsTopLevel(dirRel) != "" {
+		return true
+	}
+	return isDir && wsAnalystDirs[name]
 }

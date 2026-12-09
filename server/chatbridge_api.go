@@ -31,10 +31,10 @@ func (s *Server) chatBridgeRoute(h http.HandlerFunc) http.HandlerFunc {
 	})
 }
 
-func (s *Server) registerChatBridgeRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/chat-bridges", s.chatBridgeRoute(s.chatBridgeList))
-	mux.HandleFunc("PUT /api/chat-bridges/{kind}", s.chatBridgeRoute(s.chatBridgeSave))
-	mux.HandleFunc("POST /api/chat-bridges/{kind}/test", s.chatBridgeRoute(s.chatBridgeTest))
+func (s *Server) registerChatBridgeRoutes(rt *router) {
+	rt.Route("GET /api/chat-bridges", routeAdmin, s.chatBridgeRoute(s.chatBridgeList))
+	rt.Route("PUT /api/chat-bridges/{kind}", routeAdmin, s.chatBridgeRoute(s.chatBridgeSave))
+	rt.Route("POST /api/chat-bridges/{kind}/test", routeAdmin, s.chatBridgeRoute(s.chatBridgeTest))
 }
 
 // chatBridgeDTO is the external form of a bridge. Config is masked: the bot

@@ -30,6 +30,7 @@ func withChatBridges(exempt map[string]string) map[string]string {
 	for _, tbl := range asmTables {
 		exempt[tbl] = noAsm
 	}
+	exempt["users"] = noUsers // migration 5008
 	for _, tbl := range chatBridgeTables {
 		exempt[tbl] = noChatBridges
 	}

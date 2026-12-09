@@ -274,15 +274,15 @@ func (s *Server) signalRoute(h http.HandlerFunc) http.HandlerFunc {
 	})
 }
 
-func (s *Server) registerSignalRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/notify/signal/account", s.signalRoute(s.signalAccount))
-	mux.HandleFunc("POST /api/notify/signal/link", s.signalRoute(s.signalLink))
-	mux.HandleFunc("GET /api/notify/signal/link", s.signalRoute(s.signalLinkURI))
-	mux.HandleFunc("DELETE /api/notify/signal/link", s.signalRoute(s.signalCancelLink))
-	mux.HandleFunc("POST /api/notify/signal/account/confirm", s.signalRoute(s.signalConfirm))
-	mux.HandleFunc("POST /api/notify/signal/unlink", s.signalRoute(s.signalUnlink))
-	mux.HandleFunc("GET /api/notify/signal/groups", s.signalRoute(s.signalGroups))
-	mux.HandleFunc("POST /api/notify/signal/groups/refresh", s.signalRoute(s.signalGroupsRefresh))
+func (s *Server) registerSignalRoutes(rt *router) {
+	rt.Route("GET /api/notify/signal/account", routeAdmin, s.signalRoute(s.signalAccount))
+	rt.Route("POST /api/notify/signal/link", routeAdmin, s.signalRoute(s.signalLink))
+	rt.Route("GET /api/notify/signal/link", routeAdmin, s.signalRoute(s.signalLinkURI))
+	rt.Route("DELETE /api/notify/signal/link", routeAdmin, s.signalRoute(s.signalCancelLink))
+	rt.Route("POST /api/notify/signal/account/confirm", routeAdmin, s.signalRoute(s.signalConfirm))
+	rt.Route("POST /api/notify/signal/unlink", routeAdmin, s.signalRoute(s.signalUnlink))
+	rt.Route("GET /api/notify/signal/groups", routeAdmin, s.signalRoute(s.signalGroups))
+	rt.Route("POST /api/notify/signal/groups/refresh", routeAdmin, s.signalRoute(s.signalGroupsRefresh))
 }
 
 // signalReady answers 503 and returns nil unless the database is connected and ARTEX_SIGNAL_API is set.
@@ -425,16 +425,18 @@ func (s *Server) signalAccount(w http.ResponseWriter, r *http.Request) {
 // throttle. A reply has been written when it returns false. A wrong password is 403 with a code, never 401:
 // the web client treats 401 as a lost session.
 func (s *Server) signalCheckPassword(w http.ResponseWriter, pg *db.DB, sub *throttleSubject, operator, password string) bool {
-	hash, ok, err := pg.GetSetting(authPassKey)
-	if err != nil {
-		log.Printf("[signal] password check: cannot read the stored password: %s", signalLogText(err.Error()))
+	// The password of the account that is calling: the row of the operator, not a shared setting.
+	u, err := pg.UserByUsername(context.Background(), operator)
+	if err != nil && !errors.Is(err, db.ErrUserNotFound) {
+		log.Printf("[signal] password check: cannot read the stored password: %s", dbErrSummary(err))
 		writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
 		return false
 	}
-	if !ok || hash == "" {
+	if err != nil || !u.Active() || u.PasswordHash == "" {
 		writeErr(w, http.StatusForbidden, "Password not initialized; set a password first")
 		return false
 	}
+	hash := u.PasswordHash
 	if !sub.reserve(w) {
 		return false
 	}

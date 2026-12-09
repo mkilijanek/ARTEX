@@ -270,10 +270,10 @@ func (s *Server) sideParent(w http.ResponseWriter, r *http.Request, kind string)
 	return p, true
 }
 
-func (s *Server) registerSideRoutes(mux *http.ServeMux) {
+func (s *Server) registerSideRoutes(rt *router) {
 	for _, route := range []struct{ path, kind string }{{"/api/conversations/{id}", "conversation"}, {"/api/tasks/{id}/chat", "main"}, {"/api/tasks/{id}/intents/{iid}", "worker"}} {
 		for _, method := range []string{"GET", "POST", "DELETE"} {
-			mux.HandleFunc(method+" "+route.path+"/side-questions", func(w http.ResponseWriter, r *http.Request) {
+			rt.Route(method+" "+route.path+"/side-questions", routeAny, func(w http.ResponseWriter, r *http.Request) {
 				p, ok := s.sideParent(w, r, route.kind)
 				if ok {
 					s.handleSideQuestions(w, r, p)
@@ -281,8 +281,8 @@ func (s *Server) registerSideRoutes(mux *http.ServeMux) {
 			})
 		}
 	}
-	mux.HandleFunc("GET /api/side-questions/{requestID}/events", s.sideEvents)
-	mux.HandleFunc("POST /api/side-questions/{requestID}/cancel", s.cancelSideRequest)
+	rt.Route("GET /api/side-questions/{requestID}/events", routeAny, s.sideEvents)
+	rt.Route("POST /api/side-questions/{requestID}/cancel", routeAny, s.cancelSideRequest)
 }
 
 func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p sidequestion.Parent) {
@@ -532,7 +532,9 @@ func (s *Server) sideEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("requestID")
-	first, err := s.m.pg.SideRequest(r.Context(), id)
+	ctx, stop := s.openStream(r)
+	defer stop()
+	first, err := s.m.pg.SideRequest(ctx, id)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -553,7 +555,7 @@ func (s *Server) sideEvents(w http.ResponseWriter, r *http.Request) {
 		e := first
 		first = nil
 		if e == nil {
-			e, err = s.m.pg.SideRequest(r.Context(), id)
+			e, err = s.m.pg.SideRequest(ctx, id)
 		}
 		if err != nil {
 			return
@@ -573,7 +575,7 @@ func (s *Server) sideEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		select {
-		case <-r.Context().Done():
+		case <-ctx.Done():
 			return
 		case <-s.ctx.Done():
 			return

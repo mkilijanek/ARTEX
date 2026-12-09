@@ -1,10 +1,14 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/mkilijanek/artex/db"
 )
 
 // GetSetting distinguishes "key absent" from "read failed" only through its error:
@@ -71,12 +75,20 @@ func TestAuthInitRequiresSetupToken(t *testing.T) {
 	}
 	defer m.Close()
 	clearPassword := func() {
+		if _, err := m.pg.Exec(`DELETE FROM users`); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := m.pg.Exec(`DELETE FROM settings WHERE key=$1`, authPassKey); err != nil {
 			t.Fatal(err)
 		}
 	}
 	clearPassword()
-	defer clearPassword()
+	defer func() {
+		clearPassword()
+		if err := seedTestAdmin(m.pg); err != nil {
+			t.Fatal(err)
+		}
+	}()
 
 	s := &Server{m: m, jwtKey: []byte("0123456789abcdef0123456789abcdef")}
 	s.initSetupToken()
@@ -99,16 +111,20 @@ func TestAuthInitRequiresSetupToken(t *testing.T) {
 			t.Fatalf("%s setup token: status=%d want 403 without a token; body=%s", name, w.Code, w.Body.String())
 		}
 	}
-	if hash, _, err := m.pg.GetSetting(authPassKey); err != nil || hash != "" {
-		t.Fatalf("a rejected request changed the password state: hash set=%v err=%v", hash != "", err)
+	if _, err := m.pg.AdminUser(context.Background()); !errors.Is(err, db.ErrUserNotFound) {
+		t.Fatalf("a rejected request created an administrator: err=%v", err)
 	}
 
 	ok := `{"password":"correct horse battery","setup_token":"` + setupToken + `"}`
 	if w := post(ok); w.Code != 200 || !strings.Contains(w.Body.String(), `"token"`) {
 		t.Fatalf("right setup token: status=%d want 200 with a token; body=%s", w.Code, w.Body.String())
 	}
+	if u, err := m.pg.AdminUser(context.Background()); err != nil || u.Username != "ARTEX" || u.PasswordHash == "" {
+		t.Fatalf("administrator not stored: err=%v", err)
+	}
+	// The legacy setting is written too, for one release (a downgrade keeps the password).
 	if hash, _, err := m.pg.GetSetting(authPassKey); err != nil || hash == "" {
-		t.Fatalf("password not stored: err=%v", err)
+		t.Fatalf("legacy password setting not written: err=%v", err)
 	}
 
 	// The token is spent: even with the password row removed, it is refused.

@@ -11,8 +11,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"golang.org/x/crypto/bcrypt"
 )
 
 type fakeClock struct {
@@ -152,11 +150,9 @@ func newLoginRig(t *testing.T) *loginRig {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
 	t.Cleanup(func() { m.Close() })
-	hash, err := bcrypt.GenerateFromPassword([]byte(rigPassword), bcrypt.MinCost)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := m.pg.SetSetting(authPassKey, string(hash)); err != nil {
+	// rigPassword is the password seedTestAdmin stores for the administrator ARTEX.
+	restoreTestAdmin(t, m.pg)
+	if err := seedTestAdmin(m.pg); err != nil {
 		t.Fatal(err)
 	}
 	calls := 0

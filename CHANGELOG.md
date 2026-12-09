@@ -4,6 +4,37 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: local analyst accounts (issue 77, docs/design-analyst-accounts.md)
+
+- Accounts: the existing `ARTEX` account is the single global administrator; the administrator creates analysts (a
+  restricted role) on the new System > Users page or through `GET/POST /api/users`, `PATCH/DELETE /api/users/{id}` and
+  `POST /api/users/{id}/password`. An analyst gets a temporary password and must change it at first login (everything
+  but `GET /api/auth/me` and `POST /api/auth/change-password` answers 403 `password_change_required` until then).
+  Deleting an account is a tombstone: sessions end and the name is reserved forever. There is no role-change API and no
+  way to create a second administrator (the database allows one).
+- Login takes a user name (case-insensitive) and returns a JWT with `sub`, `uid`, `tv` (token version) and no role; the
+  role is read from the account row on every request and `GET /api/auth/me` is the only place the UI learns it. Disabling,
+  deleting, resetting or changing the password raises the token version and ends the sessions, open streams included.
+  Tokens issued before this release (only `sub`) stay valid for the administrator until the first password change.
+  `exp` is now required and only HS256 is accepted. Login failures are indistinguishable and cost one bcrypt comparison;
+  the existing per-source throttle applies to every account.
+- Authorization: every route is registered through a classifying registrar (`public`, `any`, `admin`); an unclassified
+  route does not start, `requireAuth` has an exact list of public routes (the `/api/auth/` prefix exemption is gone) and
+  `server/testdata/route_classes.txt` is a golden file that a test compares with the registered routes. An analyst gets
+  403 `forbidden_role` on every admin route (settings, LLM profiles, MCP, skills, tools, agents, logs, notifications,
+  sync, ASM, chat bridges, the approval history of platform tools and the rest). Secret-free `/api/options/*` routes
+  serve the pickers an analyst needs. The Workspace is an allowlist for analysts (tasks, sessions, spill, drafts, noa).
+  Approvals of the six platform tools are decided by the administrator only and an analyst sees them redacted.
+- Creating an analyst is refused (403 `isolation_not_enforced`) unless tool isolation is enforced or
+  `ARTEX_ALLOW_ANALYSTS_WITHOUT_ISOLATION=1` is set. Finding comments show the author's display name.
+- Web: Users page, role-aware sidebar (an unknown role sees Functions only, never System), admin-only controls hidden or
+  read-only for analysts, forced password-change dialog.
+- Migration `5008_users.sql` (`-- downgrade-safe: yes`): the `users` table, the administrator seeded from the legacy
+  setting `auth.password_hash`, which stays in sync for one release. `reset-password.sh` updates both. Guarded drop recipe
+  `rollback-drop-5008.sql`; see docs/schema-upgrade.md.
+- Not included: finding assignee (issue 78); the design's defence-in-depth "initiating principal" check inside the
+  platform tools; a model's tool-call arguments for platform tools stay visible in shared conversations.
+
 ### Fixed: ASM finish reminder and branded-asset severity (ADR 0018, issue 220, D5 D7 D16)
 
 - D5: an agent that ends its turn with plain text instead of calling `asm_finish_run` is reminded by the server

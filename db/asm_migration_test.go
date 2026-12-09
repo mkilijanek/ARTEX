@@ -42,6 +42,7 @@ func referenceWithoutAsm(lines []string) []string {
 // ledger whose newest fork migration is 5007, so a test of one of them starts here.
 func dropAsmMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
+	dropUsersMigrationIfRecorded(t, d) // 5008 is newer still and its recipe runs first
 	var n int
 	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5007`).Scan(&n); err != nil {
 		t.Fatal(err)
@@ -83,6 +84,7 @@ func TestMigrationAsmDropRecipeIsGuardedAndReversible(t *testing.T) {
 	requireEmbeddedLedger(t, readLedger(t, d.DB))
 	ctx := context.Background()
 	embedded := readLedger(t, d.DB)
+	dropUsersMigrationIfRecorded(t, d) // 5008 is newer: its recipe runs first (see users_migration_test.go)
 
 	// A newer fork migration on record: the recipe raises and changes nothing.
 	if _, err := d.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (5999, '5999_future.sql', 'synthetic', $1)`, embedded[0].appliedAt); err != nil {

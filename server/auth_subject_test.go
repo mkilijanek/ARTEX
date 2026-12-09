@@ -22,8 +22,17 @@ func subjectTestToken(t *testing.T, key []byte, sub string, exp time.Duration) s
 }
 
 func TestRequireAuthExposesVerifiedSubject(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "", testDSN())
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	defer m.Close()
+	restoreTestAdmin(t, m.pg)
+	if err := seedTestAdmin(m.pg); err != nil {
+		t.Fatal(err)
+	}
 	key := []byte("0123456789abcdef0123456789abcdef")
-	s := &Server{jwtKey: key}
+	s := &Server{m: m, jwtKey: key}
 	var got string
 	called := 0
 	h := s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -57,43 +66,49 @@ func TestRequireAuthExposesVerifiedSubject(t *testing.T) {
 		t.Fatal("a request that did not pass requireAuth must have no subject")
 	}
 
-	// A valid token with an empty subject yields no identity.
+	// A valid token with an empty subject is refused: there is no identity to resolve.
 	called = 0
-	got = "unset"
 	r = httptest.NewRequest("GET", "/api/x", nil)
 	r.Header.Set("Authorization", "Bearer "+subjectTestToken(t, key, "", time.Hour))
-	h.ServeHTTP(httptest.NewRecorder(), r)
-	if got != "" {
-		t.Fatalf("empty-subject token produced identity %q", got)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 401 || called != 0 {
+		t.Fatalf("empty-subject token: code=%d called=%d want 401/0", w.Code, called)
 	}
 }
 
-func TestVerifyJWTSubjectRejects(t *testing.T) {
+func TestParseTokenRejects(t *testing.T) {
 	key := []byte("0123456789abcdef0123456789abcdef")
 	none, err := jwt.NewWithClaims(jwt.SigningMethodNone, jwt.RegisteredClaims{Subject: "ARTEX"}).SignedString(jwt.UnsafeAllowNoneSignatureType)
 	if err != nil {
 		t.Fatal(err)
 	}
+	hs512, err := jwt.NewWithClaims(jwt.SigningMethodHS512, jwt.RegisteredClaims{
+		Subject: "ARTEX", ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+	}).SignedString(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noExp, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{Subject: "ARTEX"}).SignedString(key)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cases := map[string]string{
-		"expired": subjectTestToken(t, key, "ARTEX", -time.Hour),
-		"none":    none,
-		"garbage": "not.a.jwt",
-		"empty":   "",
+		"expired":       subjectTestToken(t, key, "ARTEX", -time.Hour),
+		"none":          none,
+		"hs512":         hs512,
+		"no expiry":     noExp,
+		"empty subject": subjectTestToken(t, key, "", time.Hour),
+		"garbage":       "not.a.jwt",
+		"empty":         "",
 	}
 	for name, tok := range cases {
-		sub, ok := verifyJWTSubject(tok, key)
-		if ok || sub != "" {
-			t.Errorf("%s: sub=%q ok=%v want empty/false", name, sub, ok)
-		}
-		if verifyJWT(tok, key) {
-			t.Errorf("%s: verifyJWT accepted", name)
+		if c, ok := parseToken(tok, key); ok || c != nil {
+			t.Errorf("%s: parseToken accepted", name)
 		}
 	}
 	good := subjectTestToken(t, key, "ARTEX", time.Hour)
-	if sub, ok := verifyJWTSubject(good, key); !ok || sub != "ARTEX" {
-		t.Errorf("good: sub=%q ok=%v", sub, ok)
-	}
-	if !verifyJWT(good, key) {
-		t.Error("verifyJWT rejected a good token")
+	if c, ok := parseToken(good, key); !ok || c.Subject != "ARTEX" {
+		t.Errorf("good: ok=%v", ok)
 	}
 }
