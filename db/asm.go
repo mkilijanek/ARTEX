@@ -391,10 +391,34 @@ func (d *DB) ListASMSchedules(ctx context.Context) ([]*ASMSchedule, error) {
 	return out, rows.Err()
 }
 
-// DeleteASMSchedule removes a schedule; its runs and their artifacts go with it (ON DELETE CASCADE).
-func (d *DB) DeleteASMSchedule(ctx context.Context, id int64) error {
-	res, err := d.ExecContext(ctx, `DELETE FROM asm_schedules WHERE id=$1`, id)
-	return asmAffected(res, err)
+// DeleteASMSchedule removes a schedule; its runs and their artifacts, the baseline included, go with it (ON DELETE
+// CASCADE). It refuses while the schedule has a queued or running run: it returns that run with ErrASMRunActive, because
+// deleting under an active run would leave it driving a task whose rows are gone. The check and the delete are one
+// transaction that holds the schedule row locked, the same lock StartASMRun takes, so a start cannot slip in between.
+func (d *DB) DeleteASMSchedule(ctx context.Context, id int64) (*ASMRun, error) {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var locked int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM asm_schedules WHERE id=$1 FOR UPDATE`, id).Scan(&locked); errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrASMNotFound
+	} else if err != nil {
+		return nil, err
+	}
+	active, err := scanASMRun(tx.QueryRowContext(ctx, `SELECT `+asmRunCols+` FROM asm_runs WHERE schedule_id=$1 AND status IN ($2,$3) ORDER BY id DESC LIMIT 1`,
+		id, ASMRunQueued, ASMRunRunning))
+	if err == nil {
+		return active, ErrASMRunActive
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	if err := asmAffected(tx.ExecContext(ctx, `DELETE FROM asm_schedules WHERE id=$1`, id)); err != nil {
+		return nil, err
+	}
+	return nil, tx.Commit()
 }
 
 // SetASMInventory stores the uploaded inventory CSV of a schedule. The cap is ASMInventoryMaxBytes, enforced here. An

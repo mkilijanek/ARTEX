@@ -1,6 +1,7 @@
 import {
   authorizationGaps,
   emptyForm,
+  deleteWarning,
   enableFailure,
   formFromSchedule,
   formToPayload,
@@ -138,6 +139,23 @@ test("enableFailure treats the scheduler 409 as a notice and passes other errors
   assert.equal(enableFailure(msg).kind, "scheduler_unavailable");
   assert.match(enableFailure(msg).message, /stays disabled/);
   assert.deepEqual(enableFailure("name already taken"), { kind: "other", message: "name already taken" });
+});
+
+test("enableFailure classifies the authorisation refusal", () => {
+  const f = enableFailure("the schedule cannot be enabled without authorisation: the schedule has no RoE id");
+  assert.equal(f.kind, "authorization");
+  assert.match(f.message, /no RoE id/);
+});
+
+test("deleteWarning names the cascade and blocks on an active run", () => {
+  const idle = deleteWarning("complete");
+  assert.equal(idle.blocked, false);
+  assert.match(idle.text, /all its runs and their stored files/);
+  assert.match(idle.text, /baseline/);
+  assert.equal(deleteWarning(null).blocked, false);
+  assert.equal(deleteWarning("running").blocked, true);
+  assert.equal(deleteWarning("queued").blocked, true);
+  assert.match(deleteWarning("running").text, /active run/);
 });
 
 test("parseStartRun reads the confirmation request and the overlap", () => {

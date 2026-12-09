@@ -22,7 +22,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
-import { type ASMRun, type ASMSchedule, authorizationGaps, enableFailure, runStatus } from "@/lib/asm";
+import { type ASMRun, type ASMSchedule, authorizationGaps, deleteWarning, enableFailure, runStatus } from "@/lib/asm";
 
 import { errMsg, RunStatusBadge, when } from "./_components/asm-bits";
 import { ScheduleDetail } from "./_components/schedule-detail";
@@ -65,7 +65,7 @@ export default function ASMSchedulesPage() {
       load();
     } catch (e) {
       const f = enableFailure(errMsg(e));
-      if (f.kind === "scheduler_unavailable") setNotice(f.message);
+      if (f.kind === "scheduler_unavailable" || f.kind === "authorization") setNotice(`${s.name}: ${f.message}`);
       else toast.error(f.message);
     } finally {
       setBusyId(null);
@@ -298,13 +298,13 @@ export default function ASMSchedulesPage() {
           <AlertDialogHeader>
             <AlertDialogTitle>Delete schedule {deleting?.name}?</AlertDialogTitle>
             <AlertDialogDescription>
-              The schedule, its inventory and its run history with the stored files are removed. Findings and assets
-              already recorded stay.
+              {deleting ? deleteWarning(lastRuns[deleting.id]?.status).text : null}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction
+              disabled={deleting ? deleteWarning(lastRuns[deleting.id]?.status).blocked : false}
               onClick={() => {
                 const s = deleting;
                 setDeleting(null);
