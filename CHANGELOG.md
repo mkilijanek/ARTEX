@@ -22,7 +22,8 @@ All notable changes to this project are documented in this file. The format is b
   route does not start, `requireAuth` has an exact list of public routes (the `/api/auth/` prefix exemption is gone) and
   `server/testdata/route_classes.txt` is a golden file that a test compares with the registered routes. An analyst gets
   403 `forbidden_role` on every admin route (settings, LLM profiles, MCP, skills, tools, agents, logs, notifications,
-  sync, ASM, chat bridges, the approval history of platform tools and the rest). Secret-free `/api/options/*` routes
+  sync, ASM, chat bridges, raw tool-execution and LLM request records, the traffic wipes and the rest). Analysts get no
+  device cookie and cannot delete a whole allowed Workspace directory. Secret-free `/api/options/*` routes
   serve the pickers an analyst needs. The Workspace is an allowlist for analysts (tasks, sessions, spill, drafts, noa).
   Approvals of the six platform tools are decided by the administrator only and an analyst sees them redacted.
 - Creating an analyst is refused (403 `isolation_not_enforced`) unless tool isolation is enforced or

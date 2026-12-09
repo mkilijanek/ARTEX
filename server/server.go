@@ -827,7 +827,7 @@ func (s *Server) Handler() http.Handler {
 	rt.Route("GET /api/assets", routeAny, s.listAssets)
 	rt.Route("GET /api/assets/counts", routeAny, s.assetCounts)
 	rt.Route("POST /api/assets", routeAny, s.insertAssets)
-	rt.Route("DELETE /api/assets", routeAdmin, s.deleteAssets)
+	rt.Route("DELETE /api/assets", routeAny, s.deleteAssets)
 
 	// company system
 	rt.Route("GET /api/companies", routeAny, s.listCompanies)
@@ -881,11 +881,11 @@ func (s *Server) Handler() http.Handler {
 	rt.Route("GET /api/traffic/blob", routeAny, s.getTrafficBlob)
 	rt.Route("POST /api/traffic/ingest", routeAny, s.ingestTraffic)
 	rt.Route("GET /api/commands", routeAdmin, s.pgListCommands)
-	rt.Route("GET /api/commands/stats", routeAdmin, s.pgToolStats) // aggregate call counts per tool
+	rt.Route("GET /api/commands/stats", routeAny, s.pgToolStats) // aggregate call counts per tool
 	rt.Route("GET /api/llm/records", routeAdmin, s.pgListLLMRecords)
 	rt.Route("DELETE /api/llm/records", routeAdmin, s.pgDeleteLLMRecords)
-	rt.Route("GET /api/llm/records/tasks", routeAdmin, s.pgLLMTasks)
-	rt.Route("GET /api/llm/records/by-model", routeAdmin, s.pgTokenByModel) // aggregate this task's token usage by model
+	rt.Route("GET /api/llm/records/tasks", routeAny, s.pgLLMTasks)
+	rt.Route("GET /api/llm/records/by-model", routeAny, s.pgTokenByModel) // aggregate this task's token usage by model
 	rt.Route("GET /api/llm/records/{id}", routeAdmin, s.pgGetLLMRecord)
 	rt.Route("GET /api/settings", routeAdmin, s.getSettings)
 	rt.Route("PUT /api/settings", routeAdmin, s.putSettings)

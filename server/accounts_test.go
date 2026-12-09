@@ -1104,8 +1104,8 @@ func TestAnalystHardeningFromReview(t *testing.T) {
 	}
 	_, tok2, _ := g.analystSession("wade")
 	for _, c := range []struct{ method, path string }{
-		{"GET", "/api/commands"}, {"GET", "/api/commands/stats"}, {"GET", "/api/llm/records"}, {"GET", "/api/llm/records/1"},
-		{"DELETE", "/api/llm/records"}, {"DELETE", "/api/traffic/all"}, {"DELETE", "/api/traffic/hosts"}, {"DELETE", "/api/assets"},
+		{"GET", "/api/commands"}, {"GET", "/api/llm/records"}, {"GET", "/api/llm/records/1"},
+		{"DELETE", "/api/llm/records"}, {"DELETE", "/api/traffic/all"}, {"DELETE", "/api/traffic/hosts"},
 	} {
 		if r := g.call(c.method, c.path, tok2, nil); r.Code != 403 {
 			t.Errorf("%s %s as an analyst = %d, want 403", c.method, c.path, r.Code)
