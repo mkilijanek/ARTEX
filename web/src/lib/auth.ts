@@ -1,5 +1,17 @@
+import type { Role } from "@/lib/access";
+
 const TOKEN_KEY = "artex_token";
 const COOKIE_MAX_AGE = 7 * 24 * 60 * 60; // 7 days (seconds)
+
+// Me is the answer of GET /api/auth/me: the authoritative current account. The role is taken from here and
+// nowhere else; the token payload is never read for it.
+export interface Me {
+  id: number;
+  username: string;
+  display_name: string;
+  role: Role;
+  must_change_password: boolean;
+}
 
 export interface CurrentUser {
   id: string;
@@ -7,7 +19,16 @@ export interface CurrentUser {
   username: string;
   email: string;
   avatar: string;
-  role: string;
+  // null while /api/auth/me has not answered: callers must treat an unknown role as no privilege.
+  role: Role | null;
+  mustChangePassword: boolean;
+}
+
+// A small client store for the loaded account (no React here; hooks/use-current-user.ts subscribes).
+let me: Me | null = null;
+const listeners = new Set<() => void>();
+function emit() {
+  for (const l of listeners) l();
 }
 
 export const auth = {
@@ -29,21 +50,38 @@ export const auth = {
   clearToken(): void {
     localStorage.removeItem(TOKEN_KEY);
     document.cookie = `${TOKEN_KEY}=; path=/; max-age=0`;
+    me = null;
+    emit();
   },
 
-  // Parse the current user from the JWT payload's sub field; display only, no signature verification.
+  getMe(): Me | null {
+    return me;
+  },
+
+  setMe(next: Me | null): void {
+    me = next;
+    emit();
+  },
+
+  subscribeMe(listener: () => void): () => void {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  },
+
+  // The current user from the loaded /api/auth/me answer; null until it has loaded. Never derived from the token.
   getCurrentUser(): CurrentUser | null {
-    const token = this.getToken();
-    if (!token) return null;
-    try {
-      const parts = token.split(".");
-      if (parts.length !== 3) return null;
-      // base64url → base64
-      const payload = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")));
-      const username: string = payload.sub ?? "ARTEX";
-      return { id: "1", name: username, username, email: "", avatar: "", role: "operator" };
-    } catch {
-      return null;
-    }
+    if (!me) return null;
+    const name = me.display_name || me.username;
+    return {
+      id: String(me.id),
+      name,
+      username: me.username,
+      email: me.username,
+      avatar: "",
+      role: me.role === "admin" || me.role === "analyst" ? me.role : null,
+      mustChangePassword: me.must_change_password,
+    };
   },
 };

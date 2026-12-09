@@ -119,6 +119,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
@@ -129,7 +130,7 @@ import type {
   Company,
   DeleteTaskOptions,
   DeleteTaskResult,
-  LLMProfile,
+  OptionLLMProfile,
   Task,
   TaskArchive,
   TaskArchiveState,
@@ -299,6 +300,7 @@ function compareTasks(left: Task, right: Task, field: TaskSortField, direction: 
 }
 
 export default function TasksPage() {
+  const currentRole = useCurrentUser().role;
   const [activeTab, setActiveTab] = React.useState("current");
   const [tasks, setTasks] = React.useState<Task[]>([]);
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
@@ -893,7 +895,8 @@ export default function TasksPage() {
                   <BulkDeleteTasksDialog ids={[...selectedIds]} onDelete={deleteTasks} />
                 </>
               )}
-              <ConcurrencySettingsDialog />
+              {/* The concurrency limit is a global setting: the write control is administrator-only. */}
+              {currentRole === "admin" && <ConcurrencySettingsDialog />}
               <CategoryManagementSheet
                 categories={categories}
                 tasks={tasks}
@@ -3073,7 +3076,7 @@ function CreateTaskSheet({
   const [description, setDescription] = React.useState("");
   const [goal, setGoal] = React.useState("");
   const [selectedTemplateID, setSelectedTemplateID] = React.useState<number | null>(null);
-  const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
+  const [profiles, setProfiles] = React.useState<OptionLLMProfile[]>([]);
   const [companies, setCompanies] = React.useState<Company[]>([]);
   const [sourceTaskIDs, setSourceTaskIDs] = React.useState<string[]>([]);
   const [companyIDs, setCompanyIDs] = React.useState<number[]>([]);
@@ -3095,7 +3098,7 @@ function CreateTaskSheet({
   // load LLM profiles once for the create-task profile picker.
   React.useEffect(() => {
     api
-      .llmProfiles()
+      .optionsLlmProfiles()
       .then(setProfiles)
       .catch(() => setProfiles([]));
     api

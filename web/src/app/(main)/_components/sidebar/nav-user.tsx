@@ -5,6 +5,7 @@ import * as React from "react";
 import { EllipsisVertical, KeyRound, LogOut } from "lucide-react";
 
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Badge } from "@/components/ui/badge";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -26,6 +27,7 @@ export function NavUser({
     readonly name: string;
     readonly email: string;
     readonly avatar: string;
+    readonly role?: string | null;
   };
 }) {
   const { isMobile } = useSidebar();
@@ -55,6 +57,11 @@ export function NavUser({
                 <span className="truncate font-medium">{user.name}</span>
                 <span className="truncate text-muted-foreground text-xs">{user.email}</span>
               </div>
+              {user.role && (
+                <Badge variant={user.role === "admin" ? "default" : "secondary"} className="capitalize">
+                  {user.role}
+                </Badge>
+              )}
               <EllipsisVertical className="ml-auto size-4" />
             </SidebarMenuButton>
           </DropdownMenuTrigger>

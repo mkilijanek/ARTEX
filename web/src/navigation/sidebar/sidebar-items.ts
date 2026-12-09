@@ -21,8 +21,11 @@ import {
   Sparkles,
   Target,
   Terminal,
+  Users,
   Wrench,
 } from "lucide-react";
+
+import type { Role } from "@/lib/access";
 
 export type NavBadge = "new" | "soon";
 
@@ -43,6 +46,8 @@ interface NavItemBase {
   badge?: NavBadge;
   disabled?: boolean;
   newTab?: boolean;
+  // Roles that may see the item; absent = every role. An unknown role sees only items without this list.
+  roles?: Role[];
 }
 
 export interface NavMainLinkItem extends NavItemBase {
@@ -60,6 +65,8 @@ export interface NavGroup {
   id: number;
   label?: string;
   items: NavMainItem[];
+  // Roles that may see the group; absent = every role. The System group is administrator-only.
+  roles?: Role[];
 }
 
 export const sidebarItems: NavGroup[] = [
@@ -82,7 +89,9 @@ export const sidebarItems: NavGroup[] = [
   {
     id: 2,
     label: "System",
+    roles: ["admin"],
     items: [
+      { id: "users", title: "Users", url: "/system/users", icon: Users },
       { id: "llm", title: "LLM", url: "/system/llm", icon: Brain },
       { id: "agents", title: "Agent", url: "/system/agents", icon: Bot },
       { id: "mcp", title: "MCP", url: "/system/mcp", icon: Plug },

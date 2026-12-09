@@ -24,18 +24,14 @@ import { Progress } from "@/components/ui/progress";
 import { api } from "@/lib/api";
 import type {
   Activity,
-  Agent,
   ConvTokenSummary,
   Finding,
   InterceptPending,
-  LLMProfile,
-  MCPServer,
-  Settings,
-  SkillItem,
+  OptionLLMProfile,
+  OptionsSummary,
   Stats,
   Task,
   TokenTotal,
-  Tool,
   TrafficExchange,
   UsageStats,
 } from "@/lib/types";
@@ -129,7 +125,8 @@ export default function DashboardPage() {
   const [tasks, setTasks] = React.useState<Task[]>([]);
   const [findings, setFindings] = React.useState<Finding[]>([]);
   const [stats, setStats] = React.useState<Stats | null>(null);
-  const [settings, setSettings] = React.useState<Settings | null>(null);
+  // Secret-free option routes: the dashboard is open to analysts, who get no keys, URLs or prompts.
+  const [settings, setSettings] = React.useState<OptionsSummary | null>(null);
   const [pending, setPending] = React.useState<InterceptPending[]>([]);
   const [activity, setActivity] = React.useState<Activity[]>([]);
   const [tokens, setTokens] = React.useState<TokenTotal | null>(null);
@@ -137,11 +134,7 @@ export default function DashboardPage() {
   const [usageStats, setUsageStats] = React.useState<UsageStats | null>(null);
   const [assetCounts, setAssetCounts] = React.useState<Record<string, number>>({});
   const [traffic, setTraffic] = React.useState<TrafficExchange[]>([]);
-  const [agents, setAgents] = React.useState<Agent[]>([]);
-  const [mcpServers, setMcpServers] = React.useState<MCPServer[]>([]);
-  const [skills, setSkills] = React.useState<SkillItem[]>([]);
-  const [tools, setTools] = React.useState<Tool[]>([]);
-  const [llmProfiles, setLLMProfiles] = React.useState<LLMProfile[]>([]);
+  const [llmProfiles, setLLMProfiles] = React.useState<OptionLLMProfile[]>([]);
 
   // The task list is the most expensive dashboard source. Poll it independently
   // so a large history cannot hold back every other dashboard panel.
@@ -185,7 +178,7 @@ export default function DashboardPage() {
         const [findings, stats, settings, pending, activity, tokens, conversationTokens] = await Promise.all([
           api.findings(),
           api.stats(),
-          api.settings(),
+          api.optionsSummary(),
           api.interceptPending(),
           api.activity(undefined, { limit: 30 }),
           api.tokenStats(),
@@ -218,23 +211,15 @@ export default function DashboardPage() {
     let alive = true;
     const load = async () => {
       try {
-        const [traf, counts, agentList, mcpList, skillList, toolList, profileList, usage] = await Promise.all([
+        const [traf, counts, profileList, usage] = await Promise.all([
           api.traffic(0, 50),
           api.assetCounts(),
-          api.agents(),
-          api.mcpServers(),
-          api.skills(),
-          api.tools(),
-          api.llmProfiles(),
+          api.optionsLlmProfiles(),
           api.usageStats(365),
         ]);
         if (!alive) return;
         setTraffic(traf.exchanges ?? []);
         setAssetCounts(counts ?? {});
-        setAgents(agentList);
-        setMcpServers(mcpList);
-        setSkills(skillList);
-        setTools(toolList);
         setLLMProfiles(profileList);
         setUsageStats(usage);
       } catch {
@@ -316,7 +301,6 @@ export default function DashboardPage() {
 
   // system
   const activeProfile = llmProfiles.find((p) => p.is_default);
-  const enabledTools = tools.filter((t) => t.enabled);
   const pendingCount = pending.length;
 
   // ── token stats per LLM profile ──────────────────────────────────────────

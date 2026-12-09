@@ -13,6 +13,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
 import type { SSProject, SSTask } from "@/lib/types";
 
@@ -98,6 +99,7 @@ function DataSourceCard({
   loading: boolean;
   onChanged: () => void;
 }) {
+  const isAdmin = useCurrentUser().role === "admin";
   const [url, setUrl] = React.useState("");
   const [apiKey, setApiKey] = React.useState("");
   const [busy, setBusy] = React.useState(false);
@@ -146,7 +148,13 @@ function DataSourceCard({
         </Button>
       </CardHeader>
       <CardContent className="space-y-3">
-        {!status?.exists ? (
+        {!isAdmin ? (
+          // The data source URL and key are administrator-only: an analyst sees the status badge and nothing to edit.
+          <p className="text-muted-foreground text-sm">
+            The data source is managed by the administrator.
+            {status?.enabled && status.tools.length > 0 ? ` ${status.tools.length} tools discovered.` : ""}
+          </p>
+        ) : !status?.exists ? (
           <div className="flex items-center justify-between gap-4">
             <p className="text-muted-foreground text-sm">
               No ScopeSentry data source yet. Creating one adds a placeholder MCP (empty URL/key, disabled).

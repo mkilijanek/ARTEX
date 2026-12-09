@@ -4,11 +4,15 @@ import { type ReactNode, useCallback, useEffect, useRef, useState } from "react"
 
 import { usePathname } from "next/navigation";
 
+import { toast } from "sonner";
+
 import { IsolationBanner } from "@/components/isolation-banner";
+import { NotAllowed } from "@/components/not-allowed";
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
+import { canViewPath } from "@/lib/access";
 import {
   displayedIsolation,
   ISOLATION_POLL_MS,
@@ -19,6 +23,7 @@ import {
 import { cn } from "@/lib/utils";
 
 import { AccountSwitcher } from "./sidebar/account-switcher";
+import { ChangePasswordDialog } from "./sidebar/change-password-dialog";
 import { LayoutControls } from "./sidebar/layout-controls";
 import { SearchDialog } from "./sidebar/search-dialog";
 import { ThemeSwitcher } from "./sidebar/theme-switcher";
@@ -46,6 +51,22 @@ export function MainContent({ children }: { children: ReactNode }) {
   const isolation = displayedIsolation(isolationState);
   // Only the newest refresh may update the state: a slow answer must not overwrite a later one.
   const refreshSeq = useRef(0);
+  const [pwOpen, setPwOpen] = useState(false);
+
+  // 403 reactions from http(): forbidden_role is an admin-only action (the session stays), password_change_required
+  // opens the change-password dialog (the account may only call /auth/me and /auth/change-password until it did).
+  useEffect(() => {
+    const onAccess = (e: Event) => {
+      const kind = (e as CustomEvent<string>).detail;
+      if (kind === "forbidden_role") toast.error("This action needs the administrator role");
+      if (kind === "password_change_required") setPwOpen(true);
+    };
+    window.addEventListener("artex:access", onAccess);
+    return () => window.removeEventListener("artex:access", onAccess);
+  }, []);
+  useEffect(() => {
+    if (currentUser.mustChangePassword) setPwOpen(true);
+  }, [currentUser.mustChangePassword]);
 
   useEffect(() => {
     api
@@ -80,6 +101,23 @@ export function MainContent({ children }: { children: ReactNode }) {
     };
   }, [refreshIsolation]);
 
+  // System pages need the administrator role. The page is not mounted for anyone else, so it makes no System calls.
+  // While the role is unknown nothing is mounted either (fail closed).
+  const allowed = canViewPath(pathname, currentUser.role);
+  const guarded = !allowed ? (
+    currentUser.role === null ? (
+      <div role="status" className="py-24 text-center text-muted-foreground text-sm">
+        Checking permissions…
+      </div>
+    ) : (
+      <NotAllowed what="This System page" />
+    )
+  ) : null;
+  const content = guarded ?? children;
+  const pwDialog = (
+    <ChangePasswordDialog open={pwOpen} onOpenChange={setPwOpen} forced={currentUser.mustChangePassword} />
+  );
+
   if (isFullBleed(pathname)) {
     return (
       <>
@@ -88,7 +126,8 @@ export function MainContent({ children }: { children: ReactNode }) {
             <IsolationBanner isolation={isolation} />
           </div>
         )}
-        {children}
+        {content}
+        {pwDialog}
       </>
     );
   }
@@ -122,8 +161,9 @@ export function MainContent({ children }: { children: ReactNode }) {
       </header>
       <div className="min-h-0 min-w-0 flex-1 overflow-x-clip p-4 has-data-[content-padding=false]:p-0 md:p-6 md:has-data-[content-padding=false]:p-0">
         <IsolationBanner isolation={isolation} />
-        {children}
+        {content}
       </div>
+      {pwDialog}
     </>
   );
 }

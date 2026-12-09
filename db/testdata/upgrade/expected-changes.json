@@ -36,6 +36,7 @@
       {"kind": "value", "table": "intercept_pending", "pk": {"id": "3"}, "column": "decided_via", "column_added": true, "after": null, "cause": "db/migrations/5006_intercept_decision_actor.sql:16-17", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5006"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5007"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
+      {"kind": "added", "table": "schema_migrations", "pk": {"version": "5008"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_config", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:38", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_status", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:39", "class": "intended"}
     ],
@@ -74,6 +75,7 @@
       {"kind": "value", "table": "intercept_pending", "pk": {"id": "3"}, "column": "decided_via", "column_added": true, "after": null, "cause": "db/migrations/5006_intercept_decision_actor.sql:16-17", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5006"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5007"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
+      {"kind": "added", "table": "schema_migrations", "pk": {"version": "5008"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_config", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:38", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_status", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:39", "class": "intended"}
     ],
@@ -110,6 +112,7 @@
       {"kind": "value", "table": "intercept_pending", "pk": {"id": "3"}, "column": "decided_via", "column_added": true, "after": null, "cause": "db/migrations/5006_intercept_decision_actor.sql:16-17", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5006"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5007"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
+      {"kind": "added", "table": "schema_migrations", "pk": {"version": "5008"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_config", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:38", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_status", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:39", "class": "intended"}
     ],
@@ -142,6 +145,7 @@
       {"kind": "value", "table": "intercept_pending", "pk": {"id": "3"}, "column": "decided_via", "column_added": true, "after": null, "cause": "db/migrations/5006_intercept_decision_actor.sql:16-17", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5006"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5007"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
+      {"kind": "added", "table": "schema_migrations", "pk": {"version": "5008"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_config", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:38", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_status", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:39", "class": "intended"}
     ],
@@ -172,6 +176,7 @@
       {"kind": "value", "table": "intercept_pending", "pk": {"id": "3"}, "column": "decided_via", "column_added": true, "after": null, "cause": "db/migrations/5006_intercept_decision_actor.sql:16-17", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5006"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5007"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
+      {"kind": "added", "table": "schema_migrations", "pk": {"version": "5008"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_config", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:38", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_status", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:39", "class": "intended"}
     ],
@@ -222,6 +227,7 @@
       {"kind": "value", "table": "intercept_pending", "pk": {"id": "4"}, "column": "decided_via", "column_added": true, "after": null, "cause": "db/migrations/5006_intercept_decision_actor.sql:16-17", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5006"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5007"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
+      {"kind": "added", "table": "schema_migrations", "pk": {"version": "5008"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_config", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:38", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_status", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:39", "class": "intended"}
     ]

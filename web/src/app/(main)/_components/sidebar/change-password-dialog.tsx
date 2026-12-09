@@ -15,14 +15,20 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { loadMe } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
+import { auth } from "@/lib/auth";
 
+// forced: the account must change its password before it can do anything else (a temporary password), so the dialog
+// cannot be dismissed until the change succeeded.
 export function ChangePasswordDialog({
   open,
   onOpenChange,
+  forced = false,
 }: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
+  readonly forced?: boolean;
 }) {
   const [oldPassword, setOldPassword] = React.useState("");
   const [newPassword, setNewPassword] = React.useState("");
@@ -51,7 +57,10 @@ export function ChangePasswordDialog({
     setSaving(true);
     api
       .changePassword(oldPassword, newPassword)
-      .then(() => {
+      .then(async (r) => {
+        // Every other session of the account ended; the answer carries a fresh token for this browser.
+        if (r.token) auth.setToken(r.token);
+        await loadMe(true);
         toast.success("Password changed");
         onOpenChange(false);
       })
@@ -60,13 +69,15 @@ export function ChangePasswordDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+    <Dialog open={open} onOpenChange={(o) => (forced && !o ? undefined : onOpenChange(o))}>
+      <DialogContent className="sm:max-w-md" showCloseButton={!forced}>
         <form onSubmit={submit}>
           <DialogHeader>
             <DialogTitle>Change password</DialogTitle>
             <DialogDescription>
-              The username is fixed as <b>ARTEX</b>. Enter the current password to verify; login tokens issued before the change stay valid until they expire.
+              {forced
+                ? "Your password was set by an administrator. Choose a new one to continue; it must differ from the current one."
+                : "Enter the current password to verify. Your other signed-in sessions end when the password changes."}
             </DialogDescription>
           </DialogHeader>
           <div className="flex flex-col gap-3 py-4">
@@ -105,9 +116,11 @@ export function ChangePasswordDialog({
             </div>
           </div>
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>
-              Cancel
-            </Button>
+            {!forced && (
+              <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>
+                Cancel
+              </Button>
+            )}
             <Button type="submit" disabled={saving}>
               {saving ? "Changing…" : "Confirm change"}
             </Button>

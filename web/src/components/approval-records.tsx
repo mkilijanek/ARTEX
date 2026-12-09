@@ -25,6 +25,8 @@ import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useCurrentUser } from "@/hooks/use-current-user";
+import { approvalNeedsAdmin } from "@/lib/access";
 import { api } from "@/lib/api";
 import type {
   InterceptApprovalFilter,
@@ -264,8 +266,20 @@ function ModelReviewContext({ input }: { input: InterceptReviewInput }) {
 
 type Decide = (id: number, decision: "allowed" | "denied") => Promise<void>;
 
+function RedactedNotice() {
+  return (
+    <p className="rounded-md border border-dashed p-3 text-muted-foreground text-xs" role="note">
+      The content of this approval is hidden: it changes skills, custom tools or MCP servers, and only the administrator
+      can see and decide it.
+    </p>
+  );
+}
+
 function DecisionActions({ row, busy, decide }: { row: InterceptApprovalRow; busy: boolean; decide: Decide }) {
+  const role = useCurrentUser().role;
   if (row.status !== "pending") return null;
+  // The server refuses an analyst's decision on a platform-tool approval; do not offer it.
+  if (approvalNeedsAdmin(row, role)) return <RedactedNotice />;
   return (
     <div className="flex flex-wrap gap-2">
       <Button size="sm" disabled={busy} onClick={() => void decide(row.id, "allowed")}>
@@ -340,10 +354,14 @@ export function ApprovalDetail({
     <div className="flex min-w-0 flex-col gap-4 p-3 sm:p-5">
       <div className="grid min-w-0 gap-5 rounded-xl border bg-muted/20 p-4 lg:grid-cols-2">
         <div className="flex min-w-0 flex-col gap-3">
-          <CodeBlock
-            label={`${current.agent_name || current.conv_agent_key || "Agent"} · tool request`}
-            text={JSON.stringify(row.tool_input ?? {}, null, 2)}
-          />
+          {row.redacted ? (
+            <RedactedNotice />
+          ) : (
+            <CodeBlock
+              label={`${current.agent_name || current.conv_agent_key || "Agent"} · tool request`}
+              text={JSON.stringify(row.tool_input ?? {}, null, 2)}
+            />
+          )}
           {command ? (
             <Collapsible>
               <CollapsibleTrigger asChild>
@@ -618,7 +636,9 @@ function ApprovalTable({
                   <MatchCell row={row} />
                 </TableCell>
                 <TableCell className="hidden xl:table-cell">
-                  <code className="block truncate text-muted-foreground text-xs">{JSON.stringify(row.tool_input)}</code>
+                  <code className="block truncate text-muted-foreground text-xs">
+                    {row.redacted ? "Hidden (administrator only)" : JSON.stringify(row.tool_input)}
+                  </code>
                 </TableCell>
                 <TableCell>
                   <StatusBadge status={row.status} />

@@ -37,7 +37,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
-import type { LLMProfile, Task } from "@/lib/types";
+import type { OptionLLMProfile, Task } from "@/lib/types";
 import { useDetectionEnabled } from "@/lib/use-detection-enabled";
 
 import { AssetsTab } from "./_tabs/assets-tab";
@@ -75,7 +75,7 @@ function taskProfileIDs(task: Task): string[] {
   return task.llm_profile_id ? [String(task.llm_profile_id)] : [];
 }
 
-function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: LLMProfile[]; onUpdated: () => void }) {
+function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: OptionLLMProfile[]; onUpdated: () => void }) {
   const [open, setOpen] = React.useState(false);
   const [profileIDs, setProfileIDs] = React.useState<string[]>(() => taskProfileIDs(task));
   const [activeProfileID, setActiveProfileID] = React.useState(
@@ -218,12 +218,12 @@ function TaskDetailInner() {
   // Detections ship switched off; the tab exists only while the server says they are on.
   const detectionEnabled = useDetectionEnabled() === true;
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
-  const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
+  const [profiles, setProfiles] = React.useState<OptionLLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
 
   React.useEffect(() => {
     api
-      .llmProfiles()
+      .optionsLlmProfiles()
       .then(setProfiles)
       .catch(() => setProfiles([]));
   }, []);
