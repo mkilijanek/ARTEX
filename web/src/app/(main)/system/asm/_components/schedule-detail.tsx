@@ -143,7 +143,7 @@ export function ScheduleDetail({
                           </Badge>
                         ) : null}
                       </TableCell>
-                      <TableCell className="whitespace-nowrap text-xs">{when(r.started_at)}</TableCell>
+                      <TableCell className="whitespace-nowrap text-xs">{when(r.started_at, schedule.timezone)}</TableCell>
                       <TableCell className="text-xs">{runDuration(r) || "-"}</TableCell>
                       <TableCell className="text-xs">{counters || "-"}</TableCell>
                     </TableRow>

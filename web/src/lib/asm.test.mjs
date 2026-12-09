@@ -3,6 +3,7 @@ import {
   emptyForm,
   deleteWarning,
   enableFailure,
+  formatWhen,
   formFromSchedule,
   formToPayload,
   inventoryProblem,
@@ -210,4 +211,16 @@ test("previewText and inventoryProblem", () => {
   assert.equal(inventoryProblem("﻿IP;note\n1.2.3.4;x"), "");
   assert.match(inventoryProblem("name,owner\n"), /host or an ip/);
   assert.match(inventoryProblem(""), /empty/);
+});
+
+test("formatWhen shows the schedule's zone, or UTC named, never the browser's", () => {
+  const iso = "2026-12-09T12:00:00Z";
+  assert.equal(formatWhen(iso, "Europe/Warsaw"), "2026-12-09 13:00:00 (Europe/Warsaw)");
+  assert.equal(formatWhen("2026-07-09T12:00:00Z", "Europe/Warsaw"), "2026-07-09 14:00:00 (Europe/Warsaw)");
+  assert.equal(formatWhen(iso, "UTC"), "2026-12-09 12:00:00 (UTC)");
+  for (const tz of ["", "local", "Not/AZone", null, undefined]) {
+    assert.equal(formatWhen(iso, tz), "2026-12-09 12:00:00 (UTC)", String(tz));
+  }
+  assert.equal(formatWhen(null, "UTC"), "-");
+  assert.equal(formatWhen("not a date", "UTC"), "not a date");
 });

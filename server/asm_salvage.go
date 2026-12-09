@@ -1,0 +1,95 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/mkilijanek/artex/asm"
+	"github.com/mkilijanek/artex/db"
+)
+
+// asmSalvageArtifacts gives a run that ended as failed (including "interrupted", a run found dead after a restart) the
+// artifacts it can have: actions.log, assets.json and findings.json from what the run's buffer or stored files hold, and a
+// summary.md with the numbers and the stop reason. It writes nothing when the run has no data at all (a run that failed
+// at its start) and nothing when the run already has its summary.md (asmFinalize wrote the five files). Files that are
+// already stored are kept. It never writes changes.json: nothing was compared with a baseline, and a failed run is never
+// a baseline, so no status, flag or baseline rule is touched here (ADR 0018 section 5).
+//
+// A process that died took its buffer with it, so an interrupted run after a restart has only its counters and whatever
+// the database already holds; the summary says so.
+func (s *Server) asmSalvageArtifacts(ctx context.Context, runID int64) error {
+	pg := s.m.pg
+	run, err := pg.GetASMRun(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if run.Status != db.ASMRunFailed {
+		return nil
+	}
+	if _, err := pg.GetASMRunArtifact(ctx, runID, "summary.md"); err == nil {
+		return nil
+	}
+	buf, err := s.asmBuf(ctx, runID)
+	if err != nil {
+		return err
+	}
+	snap, logb := buf.snapshot(), buf.logBytes()
+	c := parseASMCounters(run.Counters)
+	if len(snap.Assets) == 0 && len(snap.Findings) == 0 && len(logb) == 0 && c["tool_calls"] == 0 {
+		return nil
+	}
+	name := fmt.Sprintf("#%d", run.ScheduleID)
+	if sc, err := pg.GetASMSchedule(ctx, run.ScheduleID); err == nil {
+		name = sc.Name
+	}
+	files := map[string][]byte{"actions.log": logb}
+	if files["assets.json"], err = asm.MarshalAssets(snap.Assets); err != nil {
+		return err
+	}
+	if files["findings.json"], err = asm.MarshalFindings(snap.Findings); err != nil {
+		return err
+	}
+	files["summary.md"] = []byte(asmFailedSummary(run, name, snap, c))
+	return pg.WithASMRun(ctx, runID, func(t *db.ASMRunTx) error {
+		for _, n := range []string{"actions.log", "assets.json", "findings.json", "summary.md"} {
+			if _, _, found, err := t.Artifact(n); err != nil {
+				return err
+			} else if found && n != "summary.md" {
+				continue
+			}
+			if _, err := t.PutArtifact(n, files[n]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// asmFailedSummary is summary.md of a run that failed before asm_finish_run: numbers from the run's own rows, no model
+// text. The stop reason is the runner's fixed word.
+func asmFailedSummary(run *db.ASMRun, schedule string, snap asm.Snapshot, c asmCounters) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# ASM run %d: %s\n\n", run.ID, asmOneLine(schedule, 120))
+	fmt.Fprintf(&b, "- Status: %s (%s)\n", run.Status, asmOneLine(run.StopReason, 60))
+	if run.FinishedAt != nil {
+		fmt.Fprintf(&b, "- Finished: %s\n", run.FinishedAt.UTC().Format(time.RFC3339))
+	}
+	fmt.Fprintf(&b, "- Tool calls: %d, refusals: %d\n", c["tool_calls"], c["refusals"])
+	if c[asmCtrLLMCalls] > 0 {
+		fmt.Fprintf(&b, "- LLM calls: %d, tokens: %d in (%d cached), %d out\n", c[asmCtrLLMCalls], c[asmCtrInput], c[asmCtrCacheRead], c[asmCtrOutput])
+	}
+	owned := 0
+	for _, a := range snap.Assets {
+		if a.Ownership == asm.OwnershipOwned {
+			owned++
+		}
+	}
+	fmt.Fprintf(&b, "\n## Inventory\n\n- Assets: %d (owned %d, unverified candidates %d)\n- Findings: %d\n\n",
+		len(snap.Assets), owned, len(snap.Assets)-owned, len(snap.Findings))
+	b.WriteString("## Note\n\nThe run did not finish: it ended as failed and is never a baseline. The inventory above is what the\n" +
+		"server still held for it; it was not compared with a baseline, so there is no changes.json. A run found dead after a\n" +
+		"restart of the panel lost its in-memory inventory: only the counters survive.\n")
+	return b.String()
+}
