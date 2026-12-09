@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: ASM run token accounting and `run_max_tokens` (ADR 0018, issue 220, D6)
+
+- The LLM calls of an ASM run are now written to `llm_usage` with the run's task id (`task_id` was empty for ASM, so
+  the cost of a run could not be summed). The usage of one run is `SELECT ... FROM llm_usage WHERE task_id = <asm_runs.task_id>`.
+- `asm_runs.counters` now holds `llm_calls`, `input_tokens`, `output_tokens`, `cache_read_tokens` and
+  `cache_write_tokens`, written when the run ends (complete, partial and failed alike) and brought up to date after the
+  agent's last call. `summary.md` shows them, and the run view lists them.
+- `limits.run_max_tokens` was parsed and validated but never enforced. It is now a hard stop: when the input plus output
+  tokens of the run reach the limit, the agent's context is cancelled and the run ends partial with the stop reason
+  `token_budget` (what it recorded is kept; it is never a baseline). The call that crosses the limit is paid for; the
+  next one is not made. Cache reads are counted as part of the input, not added again.
+- No migration. The run's usage now also reaches the engine's budget ledger under its task (the ledger map is bounded and evicts).
+
 ### Fixed: ASM discovery gate, defect D4 (ADR 0018, issue 220)
 
 - `asm_ct_lookup` retries a failed provider call (a provider error or a timeout) up to three attempts with a backoff of 3 s
