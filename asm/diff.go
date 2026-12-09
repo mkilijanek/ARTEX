@@ -213,7 +213,9 @@ func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 		a := cur[key]
 		b, existed := base[key]
 		if !existed {
-			ch.NewAssets = append(ch.NewAssets, key)
+			if !a.ThirdParty {
+				ch.NewAssets = append(ch.NewAssets, key)
+			}
 			if a.FirstSeen.IsZero() {
 				a.FirstSeen = opts.Now
 			}
@@ -239,6 +241,9 @@ func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 		if !opts.Complete {
 			res.Assets = append(res.Assets, b)
 			continue
+		}
+		if b.ThirdParty {
+			continue // not the organisation's own: dropped quietly, never reported as removed or pending
 		}
 		b.MissedRuns++
 		if b.MissedRuns >= n {

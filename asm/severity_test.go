@@ -162,6 +162,57 @@ func TestFingerprint(t *testing.T) {
 	}
 }
 
+func TestAssessBrandedSeedSubdomainThirdParty(t *testing.T) {
+	// outside the seed (or unknown placement): the class floor, high
+	a, err := Assess(FindingInput{Class: ClassBrandedUnverify}, nil)
+	if err != nil || a.Severity != SeverityHigh || a.Class != ClassBrandedUnverify {
+		t.Fatalf("branded asset: %+v %v", a, err)
+	}
+	// the operator's own subdomain on third-party hosting: rated and stored as its own, lower class
+	a, err = Assess(FindingInput{Class: ClassBrandedUnverify, SeedSubdomainThirdParty: true, ProposedSeverity: SeverityCritical}, nil)
+	if err != nil || a.Severity != SeverityInfo || a.Class != ClassSeedThirdParty || !a.Ignored {
+		t.Fatalf("seed subdomain: %+v %v", a, err)
+	}
+	// the flag changes nothing for other classes
+	a, _ = Assess(FindingInput{Class: ClassExposedRDP, SeedSubdomainThirdParty: true}, nil)
+	if a.Severity != SeverityCritical || a.Class != ClassExposedRDP {
+		t.Fatalf("rdp: %+v", a)
+	}
+	// the new class is in the tool enum
+	found := false
+	for _, c := range Classes() {
+		found = found || c == ClassSeedThirdParty
+	}
+	if !found {
+		t.Error("class missing from Classes()")
+	}
+}
+
+func TestSeedSubdomainThirdParty(t *testing.T) {
+	sc := &Scope{SeedDomains: []string{"example.com"}}
+	un := func(host string, ips ...string) Asset {
+		return Asset{Host: host, IPs: ips, Ownership: OwnershipUnverified}
+	}
+	for _, tc := range []struct {
+		name string
+		a    Asset
+		want bool
+	}{
+		{"seed subdomain, resolved elsewhere", un("www.example.com", "104.16.0.1"), true},
+		{"seed apex", un("example.com", "104.16.0.1"), true},
+		{"seed subdomain, did not resolve", un("old.example.com"), false},
+		{"outside the seed", un("example-shop.net", "104.16.0.1"), false},
+		{"owned", Asset{Host: "www.example.com", IPs: []string{"192.0.2.1"}, Ownership: OwnershipOwned}, false},
+	} {
+		if got := SeedSubdomainThirdParty(sc, tc.a); got != tc.want {
+			t.Errorf("%s: %v", tc.name, got)
+		}
+	}
+	if SeedSubdomainThirdParty(nil, un("www.example.com", "104.16.0.1")) {
+		t.Error("nil scope")
+	}
+}
+
 func TestStableDetailNormalisesAndSeparates(t *testing.T) {
 	base := StableDetail(443, "", "/.Git/config/?x=1#f", " OpenSSH  ")
 	if base != StableDetail(443, "TCP", ".git/config", "openssh") {

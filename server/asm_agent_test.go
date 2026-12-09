@@ -159,6 +159,7 @@ func newASMFixtureWith(t *testing.T, limits string, mod func(*db.ASMScheduleInpu
 		"secret.asm-t.example": {"203.0.113.12"},
 		"meta.asm-t.example":   {"169.254.169.254"},
 		"other.example":        {"203.0.113.13"},
+		"asm-t-brand.example":  {"198.51.100.50"},
 		"hidden.example":       {"203.0.113.99"},
 	}}
 	s.asmMu.Lock()

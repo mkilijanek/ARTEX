@@ -1002,6 +1002,7 @@ func (s *Server) toolASMRecordAsset() actool.CoreTool {
 					}
 					as := &(*assets)[idx]
 					as.Ownership = d.Class.Ownership() // set by code at record time, on every call
+					as.ThirdParty = as.Ownership == asm.OwnershipUnverified && !ses.scope.IsUnderSeed(d.Host)
 					as.IPs = ips
 					as.LastSeen = now
 					return nil
@@ -1072,8 +1073,7 @@ func (s *Server) toolASMRecordFinding() actool.CoreTool {
 			if a.Port < 0 || a.Port > 65535 || strings.TrimSpace(a.Title) == "" || strings.TrimSpace(a.Evidence) == "" || len(a.CVE) > 50 {
 				return toolErr(refuse(asmReasonBadInput, "port must be 0 to 65535, title and evidence are required, at most 50 CVE ids"))
 			}
-			asmt, err := asm.Assess(asm.FindingInput{Class: class, CVEs: a.CVE, ProposedSeverity: asm.Severity(strings.ToLower(strings.TrimSpace(a.ProposedSeverity)))}, s.asmRT().kev)
-			if err != nil {
+			if _, err := asm.Assess(asm.FindingInput{Class: class, CVEs: a.CVE}, nil); err != nil { // reject bad CVE ids before a call is spent
 				return toolErr(refuse(asmReasonBadInput, "a CVE id is not valid"))
 			}
 			return s.asmCall(ctx, "asm_record_finding", false, func(ses *asmSession) (map[string]any, string, asmCounters, error) {
@@ -1085,6 +1085,21 @@ func (s *Server) toolASMRecordFinding() actool.CoreTool {
 				if err != nil {
 					return nil, "asset=" + host, nil, err
 				}
+				buf, err := s.asmBuf(ctx, ses.run.ID)
+				if err != nil {
+					return nil, "asset=" + host, nil, errors.New("the finding cannot be stored")
+				}
+				// The server knows where the asset resolved; the model's class for a seed subdomain hosted by a third party
+				// is rated as that, not as a brand name outside the seed domains.
+				in := asm.FindingInput{Class: class, CVEs: a.CVE, ProposedSeverity: asm.Severity(strings.ToLower(strings.TrimSpace(a.ProposedSeverity)))}
+				if i := slices.IndexFunc(buf.snapshot().Assets, func(x asm.Asset) bool { return x.Key() == host }); i >= 0 {
+					in.SeedSubdomainThirdParty = asm.SeedSubdomainThirdParty(ses.scope, buf.snapshot().Assets[i])
+				}
+				asmt, err := asm.Assess(in, s.asmRT().kev)
+				if err != nil {
+					return nil, "asset=" + host, nil, refuse(asmReasonBadInput, "a CVE id is not valid")
+				}
+				class = asmt.Class
 				// The identity comes only from structured fields; detail is the model's prose and is not part of it.
 				stable := asm.StableDetail(a.Port, a.Protocol, asmStr(a.Resource, asmDetailMaxRunes), asmStr(a.Component, 60))
 				id := asm.Fingerprint(host, class, stable)
@@ -1111,10 +1126,6 @@ func (s *Server) toolASMRecordFinding() actool.CoreTool {
 				detail := fmt.Sprintf("asset=%s class=%s severity=%s", host, class, asmt.Severity)
 				if asmt.Ignored {
 					detail += " proposed_severity_ignored=" + string(asmt.Proposed)
-				}
-				buf, err := s.asmBuf(ctx, ses.run.ID)
-				if err != nil {
-					return nil, detail, nil, errors.New("the finding cannot be stored")
 				}
 				newFinding := false
 				err = buf.mutate(func(assets *[]asm.Asset, findings *[]asm.Finding, classes map[string]string) error {

@@ -337,6 +337,27 @@ type errASMNoLLM struct{ reason string }
 
 func (e errASMNoLLM) Error() string { return e.reason }
 
+// asmMaxFinishNudges is how many times the server reminds an agent that ended its turn without asm_finish_run. Each
+// reminder is one more user message on the run's conversation, so the agent keeps its context; asmNudgeMaxTurns bounds
+// the work one reminder may start.
+const (
+	asmMaxFinishNudges = 2
+	asmNudgeMaxTurns   = 8
+	asmNudgeMinWindow  = 5 * time.Second // no reminder when less of the window is left
+)
+
+const asmFinishNudge = "You ended your turn without finishing the run. If you are done, end the run now by calling asm_finish_run with a short Markdown summary; the run is complete only if that call is reached inside the run window. If something is still unchecked, record it and then call asm_finish_run. Do not answer with text alone."
+
+// asmFinishNudgeDue reports whether the agent's turn ended while the run is still running and the run window is still
+// open (and the run was not stopped), so a reminder to call asm_finish_run can still be useful.
+func (s *Server) asmFinishNudgeDue(ctx context.Context, runID int64, runCtx, parent context.Context, windowEnd time.Time) bool {
+	if parent.Err() != nil || runCtx.Err() != nil || windowEnd.Sub(s.asmRT().clock.Now()) < asmNudgeMinWindow {
+		return false
+	}
+	cur, err := s.m.pg.GetASMRun(ctx, runID)
+	return err == nil && cur.Status == db.ASMRunRunning
+}
+
 // driveASMRun runs the agent to its end and finishes the run. It runs in its own goroutine and never returns an error:
 // whatever happens, the run ends in a status.
 func (s *Server) driveASMRun(run *db.ASMRun, sched *db.ASMSchedule, conv *db.Conversation, taskID string, windowEnd time.Time) {
@@ -387,7 +408,17 @@ func (s *Server) driveASMRun(run *db.ASMRun, sched *db.ASMSchedule, conv *db.Con
 	if drive == nil {
 		drive = s.asmChatDrive
 	}
-	_, chatErr := drive(runCtx, conv, msg, s.agentMaxTurns(db.ASMAgentKey), remaining, emit)
+	maxTurns := s.agentMaxTurns(db.ASMAgentKey)
+	_, chatErr := drive(runCtx, conv, msg, maxTurns, remaining, emit)
+	// A model that ends its turn with plain text instead of calling asm_finish_run has not finished the run: while the
+	// window is open, remind it, at most asmMaxFinishNudges times, before the run is taken for no_finish.
+	for n := 0; n < asmMaxFinishNudges && chatErr == nil && s.asmFinishNudgeDue(ctx, run.ID, runCtx, ctx, windowEnd); n++ {
+		if _, err := pg.AppendConvActivity(conv.ID, db.Activity{Worker: db.ASMAgentKey, Kind: "user", Summary: firstLine(asmFinishNudge, 200), Detail: asmFinishNudge}); err != nil {
+			log.Printf("[asm] run=%d append nudge: %v", run.ID, err)
+		}
+		remaining = windowEnd.Sub(rt.clock.Now())
+		_, chatErr = drive(runCtx, conv, asmFinishNudge, min(maxTurns, asmNudgeMaxTurns), remaining, emit)
+	}
 	if chatErr != nil && runCtx.Err() == nil {
 		_, _ = pg.AppendConvActivity(conv.ID, db.Activity{Worker: db.ASMAgentKey, Kind: "text", IsError: true, Summary: "(error: " + chatErr.Error() + ")", Detail: chatErr.Error()})
 	}

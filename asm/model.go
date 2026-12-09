@@ -81,6 +81,10 @@ type Asset struct {
 	FirstSeen  time.Time `json:"first_seen"`
 	LastSeen   time.Time `json:"last_seen"`
 	MissedRuns int       `json:"missed_runs,omitempty"`
+	// ThirdParty marks an unverified asset outside every seed domain (a name server, a mail host, a SaaS the
+	// organisation depends on). It is set by the server. Diff does not report it as a new asset and does not track its
+	// removal: such names change without the organisation doing anything.
+	ThirdParty bool `json:"third_party,omitempty"`
 }
 
 // Key is the identity of an asset across runs.
