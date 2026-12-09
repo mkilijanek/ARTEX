@@ -338,7 +338,7 @@ export function formToPayload(f: ASMForm): Record<string, unknown> {
 // EnableFailure classifies the answer to an enable request. The server answers 409 while the scheduler is absent from
 // the build (asmSchedulerAvailable, phases 3 to 6); that is not an error of the operator and the UI says so.
 export interface EnableFailure {
-  kind: "scheduler_unavailable" | "other";
+  kind: "scheduler_unavailable" | "authorization" | "other";
   message: string;
 }
 
@@ -350,7 +350,22 @@ export function enableFailure(message: string): EnableFailure {
         "The ASM scheduler is not available in this server build, so the schedule stays disabled. You can still run it by hand.",
     };
   }
+  // The server refuses to enable a schedule whose RoE id, approver or valid-until is missing or past (409); the reason
+  // stays on screen next to the row, since a toast would fade before the operator reads which field is missing.
+  if (/without authori[sz]ation/i.test(message)) return { kind: "authorization", message };
   return { kind: "other", message };
+}
+
+// deleteWarning says what the delete confirmation has to warn about: an active run (the server refuses with 409 and
+// its id) and that the delete takes every run and stored file with it, the baseline of the next run included.
+export function deleteWarning(lastRunStatus: string | null | undefined): { blocked: boolean; text: string } {
+  const text =
+    "Deleting removes the schedule, its inventory, all its runs and their stored files (assets, findings, changes, " +
+    "summary, actions log), including the baseline the next run would compare with. This cannot be undone.";
+  if (lastRunStatus && runIsActive(lastRunStatus)) {
+    return { blocked: true, text: "The schedule has an active run, so it cannot be deleted until that run ends. " + text };
+  }
+  return { blocked: false, text };
 }
 
 // StartRunResult is the answer to POST /api/asm/schedules/{id}/runs, which carries more than the generic error text.
