@@ -202,10 +202,27 @@ func TestASMScheduleUpdateInventoryDelete(t *testing.T) {
 	if got, _ = d.GetASMSchedule(ctx, s.ID); !got.Enabled {
 		t.Error("SetASMScheduleEnabled did not enable")
 	}
-	if err := d.DeleteASMSchedule(ctx, s.ID); err != nil {
+	// An active run blocks the delete and is returned; an ended one does not.
+	run, err := d.StartASMRun(ctx, ASMRunStart{ScheduleID: s.ID})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := d.DeleteASMSchedule(ctx, s.ID); !errors.Is(err, ErrASMNotFound) {
+	if act, err := d.DeleteASMSchedule(ctx, s.ID); !errors.Is(err, ErrASMRunActive) || act == nil || act.ID != run.ID {
+		t.Fatalf("delete with an active run: %v %+v", err, act)
+	}
+	if _, err := d.GetASMSchedule(ctx, s.ID); err != nil {
+		t.Fatalf("the schedule is gone after a refused delete: %v", err)
+	}
+	if _, err := d.Exec(`UPDATE asm_runs SET status='complete' WHERE id=$1`, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.DeleteASMSchedule(ctx, s.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.GetASMRun(ctx, run.ID); !errors.Is(err, ErrASMNotFound) {
+		t.Errorf("the run survived the delete: %v", err)
+	}
+	if _, err := d.DeleteASMSchedule(ctx, s.ID); !errors.Is(err, ErrASMNotFound) {
 		t.Errorf("second delete: %v", err)
 	}
 }
@@ -279,7 +296,7 @@ func TestASMRunsAndArtifacts(t *testing.T) {
 	}
 
 	// Deleting the schedule removes its runs and their artifacts.
-	if err := d.DeleteASMSchedule(ctx, s.ID); err != nil {
+	if _, err := d.DeleteASMSchedule(ctx, s.ID); err != nil {
 		t.Fatal(err)
 	}
 	var n int
