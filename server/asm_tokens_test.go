@@ -92,7 +92,7 @@ func TestASMRunTokenBudgetStopsRun(t *testing.T) {
 		a := asmTokensFrom(ctx)
 		for ctx.Err() == nil && calls < 10 {
 			calls++
-			a.observe(db.LLMUsage{InputTokens: 300, OutputTokens: 50, CacheRead: 100})
+			a.observe(db.LLMUsage{InputTokens: 400, OutputTokens: 50, CacheRead: 100})
 		}
 		return ctx.Err()
 	})
@@ -100,15 +100,53 @@ func TestASMRunTokenBudgetStopsRun(t *testing.T) {
 	if run.Status != db.ASMRunPartial || run.Complete || run.StopReason != "token_budget" {
 		t.Fatalf("run: status=%s complete=%v stop=%q", run.Status, run.Complete, run.StopReason)
 	}
-	if calls != 3 { // 350, 700, 1050: the call that crosses the limit is the last
+	if calls != 3 { // 350, 700, 1050 (input 400 less 100 cached, plus 50): the call that crosses the limit is the last
 		t.Errorf("calls made: %d", calls)
 	}
 	c := asmRunCounters(t, run)
-	if c["llm_calls"] != 3 || c["input_tokens"] != 900 || c["output_tokens"] != 150 {
+	if c["llm_calls"] != 3 || c["input_tokens"] != 1200 || c["cache_read_tokens"] != 300 || c["output_tokens"] != 150 {
 		t.Errorf("counters: %s", run.Counters)
 	}
 	if c["assets"] != 2 { // what the run recorded is kept
 		t.Errorf("counters: %s", run.Counters)
+	}
+}
+
+func TestASMRunCacheReadsDoNotCountForBudget(t *testing.T) {
+	f := newRunFixture(t, func(in *db.ASMScheduleInput) {
+		in.Limits = json.RawMessage(`{"user_agent":"ASM-agent/1.0 (+mailto:soc@asm-t.example)","run_max_tokens":1000}`)
+	})
+	f.drive(func(ctx context.Context, c *db.Conversation) error {
+		a := asmTokensFrom(ctx)
+		for i := 0; i < 5; i++ { // 5 x 5000 input, all cached, 5 x 20 output: 100 counted
+			a.observe(db.LLMUsage{InputTokens: 5000, OutputTokens: 20, CacheRead: 5000})
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return f.finishing()(ctx, c)
+	})
+	run := f.mustRun(ASMRunRequest{})
+	if run.Status != db.ASMRunComplete || run.StopReason != "" {
+		t.Fatalf("run: %s %q", run.Status, run.StopReason)
+	}
+	c := asmRunCounters(t, run)
+	if c["input_tokens"] != 25000 || c["cache_read_tokens"] != 25000 || c["output_tokens"] != 100 {
+		t.Errorf("counters must keep the reported numbers: %s", run.Counters)
+	}
+}
+
+func TestASMTokensBudgetCountsInputWithoutCache(t *testing.T) {
+	stopped := false
+	a := newASMTokens(1000, func(error) { stopped = true })
+	a.observe(db.LLMUsage{InputTokens: 100, OutputTokens: 10, CacheRead: 900}) // cache above input: input part clamps to 0
+	a.observe(db.LLMUsage{InputTokens: 2000, OutputTokens: 0, CacheRead: 2000})
+	if stopped || a.exceeded() {
+		t.Fatal("cache reads were counted")
+	}
+	a.observe(db.LLMUsage{InputTokens: 1500, OutputTokens: 500, CacheRead: 1000}) // 10 + 0 + 1000 = 1010
+	if !stopped || !a.exceeded() {
+		t.Fatal("the run was not stopped when the counted tokens reached the limit")
 	}
 }
 
