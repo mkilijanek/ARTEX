@@ -18,6 +18,18 @@ All notable changes to this project are documented in this file. The format is b
 - D16: `assets.json` entries get `third_party` (unverified and outside every seed domain, such as name servers and mail
   hosts), set by the server. `asm.Diff` keeps them in the inventory but does not list them as new assets and does not
   track their removal.
+### Fixed: ASM finding identity no longer depends on the model's free text (ADR 0018, issue 220)
+
+- The finding fingerprint `sha256(asset | class | stable_detail)` was built from `port|detail`, where `detail` is text
+  the model words differently on every run, so two runs of an unchanged scope reported "N new + N resolved" findings.
+  The stable part now comes only from structured fields, normalised in code (`asm.StableDetail`): port, protocol
+  (`tcp` default, `udp`), resource (a path-like label; lower case, no query string or trailing slash) and component (product name, no
+  version). `asm_record_finding` gained optional `protocol`, `resource` and `component`; `detail` is kept as a description
+  line in the evidence and no longer affects the identity. Two findings of the same class on the same asset and port
+  need a different resource or component, or the later one replaces the earlier one in the run (the tool says so).
+- Upgrade: identities computed by earlier versions (`port|detail`) cannot be mapped to the new ones (the baseline
+  stores only the hash, not the detail). The first complete run after the upgrade therefore shows every earlier finding
+  as resolved and every current one as new, once; from the next run the diff is stable.
 
 ### Fixed: ASM schedule guards (ADR 0018, issue 220)
 

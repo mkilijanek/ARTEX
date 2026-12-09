@@ -127,6 +127,36 @@ func Fingerprint(assetKey string, class FindingClass, stableDetail string) strin
 	return hex.EncodeToString(sum[:])
 }
 
+// StableDetail builds the stable_detail part of the finding identity from
+// structured fields only, never from model prose: the port, the transport
+// protocol (tcp unless "udp"), the URL path and the product/component name.
+// Each field is normalised (case, whitespace, query string, trailing slash) so
+// that two runs that saw the same thing produce the same string. The "v2"
+// prefix keeps it apart from the legacy "port|detail" form (see the CHANGELOG).
+func StableDetail(port int, protocol, path, component string) string {
+	proto := "tcp"
+	if strings.EqualFold(strings.TrimSpace(protocol), "udp") {
+		proto = "udp"
+	}
+	p := strings.ToLower(strings.TrimSpace(path))
+	if i := strings.IndexAny(p, "?#"); i >= 0 {
+		p = p[:i]
+	}
+	if p != "" {
+		if !strings.HasPrefix(p, "/") {
+			p = "/" + p
+		}
+		if len(p) > 1 {
+			p = strings.TrimRight(p, "/")
+			if p == "" {
+				p = "/"
+			}
+		}
+	}
+	c := strings.ToLower(strings.Join(strings.Fields(component), " "))
+	return fmt.Sprintf("v2|%d|%s|%s|%s", port, proto, p, c)
+}
+
 // Snapshot is the inventory of one run: the content of assets.json and
 // findings.json. As a baseline it is the ADR's "baseline.json view": built by
 // code from the previous complete run's two artifacts, never stored separately.

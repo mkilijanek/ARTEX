@@ -2,6 +2,7 @@ package asm
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -209,5 +210,26 @@ func TestSeedSubdomainThirdParty(t *testing.T) {
 	}
 	if SeedSubdomainThirdParty(nil, un("www.example.com", "104.16.0.1")) {
 		t.Error("nil scope")
+	}
+}
+
+func TestStableDetailNormalisesAndSeparates(t *testing.T) {
+	base := StableDetail(443, "", "/.Git/config/?x=1#f", " OpenSSH  ")
+	if base != StableDetail(443, "TCP", ".git/config", "openssh") {
+		t.Errorf("same finding, different spelling: %q", base)
+	}
+	for name, other := range map[string]string{
+		"port":      StableDetail(8443, "", "/.git/config", "openssh"),
+		"protocol":  StableDetail(443, "udp", "/.git/config", "openssh"),
+		"path":      StableDetail(443, "", "/.env", "openssh"),
+		"component": StableDetail(443, "", "/.git/config", "nginx"),
+	} {
+		if other == base {
+			t.Errorf("%s does not change the identity", name)
+		}
+	}
+	// the legacy form was "port|detail"; it can never equal a v2 string.
+	if strings.HasPrefix("3389|rdp", "v2|") || !strings.HasPrefix(StableDetail(3389, "", "", ""), "v2|") {
+		t.Error("v2 prefix")
 	}
 }
