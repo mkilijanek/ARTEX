@@ -209,7 +209,10 @@ func TestASMSchedulerOverlap(t *testing.T) {
 	release := make(chan struct{})
 	started := make(chan struct{}, 1)
 	f.drive(func(ctx context.Context, c *db.Conversation) error {
-		started <- struct{}{}
+		select { // the driver is called again for a reminder when the turn ends without asm_finish_run
+		case started <- struct{}{}:
+		default:
+		}
 		<-release
 		return nil
 	})
