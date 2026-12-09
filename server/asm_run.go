@@ -16,6 +16,7 @@ import (
 	"github.com/mkilijanek/artex/asm"
 	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/intercept"
+	"github.com/mkilijanek/artex/llmrec"
 )
 
 // Orchestration of one ASM run (ADR 0018 phase 5, issue #220): the code that turns "run this schedule" into a task, a
@@ -377,6 +378,11 @@ func (s *Server) driveASMRun(run *db.ASMRun, sched *db.ASMSchedule, conv *db.Con
 	}()
 
 	_, limits, _ := sched.Parse()
+	// The run's LLM calls are written to llm_usage under the run's task and added up for the budget (asm_tokens.go).
+	acct := newASMTokens(limits.RunMaxTokens, nil)
+	asmTokenAccts.Store(run.ID, acct)
+	defer asmTokenAccts.Delete(run.ID)
+	ctx = llmrec.WithUsageObserver(llmrec.WithTaskID(context.WithValue(ctx, asmTokensKey{}, acct), taskID), acct.observe)
 	remaining := windowEnd.Sub(rt.clock.Now())
 	if remaining < time.Second {
 		remaining = time.Second
@@ -385,6 +391,9 @@ func (s *Server) driveASMRun(run *db.ASMRun, sched *db.ASMSchedule, conv *db.Con
 	// taken on the runtime's clock, so a test clock and the real one agree on how long that is.
 	runCtx, stop := context.WithTimeout(agent.WithPromptBody(ctx, s.asmPromptBody(sched, limits, windowEnd)), remaining)
 	defer stop()
+	runCtx, cancelRun := context.WithCancelCause(runCtx)
+	defer cancelRun(nil)
+	acct.cancel = cancelRun
 
 	msg := asmBrief(sched, run, windowEnd)
 	if _, err := pg.AppendConvActivity(conv.ID, db.Activity{Worker: db.ASMAgentKey, Kind: "user", Summary: firstLine(msg, 200), Detail: msg}); err != nil {
@@ -437,6 +446,10 @@ func (s *Server) finishASMRun(ctx context.Context, run *db.ASMRun, taskID string
 		log.Printf("[asm] run=%d finish: %v", run.ID, err)
 		return
 	}
+	var acct *asmTokens
+	if v, ok := asmTokenAccts.Load(run.ID); ok {
+		acct = v.(*asmTokens)
+	}
 	if cur.Status == db.ASMRunRunning {
 		ses, serr := s.asmSessionForRun(ctx, cur)
 		end := asmEnd{runner: true}
@@ -444,6 +457,8 @@ func (s *Server) finishASMRun(ctx context.Context, run *db.ASMRun, taskID string
 		switch {
 		case parent.Err() != nil && !errors.Is(context.Cause(parent), agent.AbortChatTurnFinished) && !errors.Is(runCtx.Err(), context.DeadlineExceeded):
 			end.partial = "stopped" // the operator stopped the conversation, or the server is shutting down
+		case acct != nil && acct.exceeded():
+			end.partial = asmStopTokenBudget
 		case runCtx.Err() != nil || (cur.WindowEnd != nil && !s.asmRT().clock.Now().Before(*cur.WindowEnd)):
 			end.partial = "window_closed"
 		case errors.As(chatErr, &noLLM):
@@ -464,6 +479,9 @@ func (s *Server) finishASMRun(ctx context.Context, run *db.ASMRun, taskID string
 		if err != nil {
 			return
 		}
+	}
+	if err := s.asmSyncTokens(ctx, run.ID); err != nil {
+		log.Printf("[asm] run=%d token counters: %v", run.ID, err)
 	}
 	s.asmAfterRun(ctx, cur, taskID)
 }
@@ -694,6 +712,7 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 			}
 		}
 		c["assets"], c["findings"] = int64(len(cur.Assets)), int64(len(cur.Findings))
+		asmApplyTokens(ses.run.ID, c)
 		files["summary.md"] = []byte(asmSummary(ses, status, stop, now, hasBase, r, c, asmClean(end.narrative, asmNarrativeMaxBytes)))
 		for _, name := range []string{"assets.json", "findings.json", "changes.json", "summary.md", "actions.log"} {
 			content, ok := files[name]

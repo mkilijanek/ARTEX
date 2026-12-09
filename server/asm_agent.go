@@ -1198,7 +1198,11 @@ func asmSummary(ses *asmSession, status, stop string, now time.Time, hasBase boo
 	if stop != "" {
 		fmt.Fprintf(&b, " (%s)", stop)
 	}
-	fmt.Fprintf(&b, "\n- Finished: %s\n- First run: %v\n- Narrative language: %s\n- Tool calls: %d, refusals: %d\n\n", now.Format(time.RFC3339), !hasBase, ses.sched.SummaryLanguage, c["tool_calls"], c["refusals"])
+	fmt.Fprintf(&b, "\n- Finished: %s\n- First run: %v\n- Narrative language: %s\n- Tool calls: %d, refusals: %d\n", now.Format(time.RFC3339), !hasBase, ses.sched.SummaryLanguage, c["tool_calls"], c["refusals"])
+	if c[asmCtrLLMCalls] > 0 {
+		fmt.Fprintf(&b, "- LLM calls: %d, tokens: %d in (%d cached), %d out\n", c[asmCtrLLMCalls], c[asmCtrInput], c[asmCtrCacheRead], c[asmCtrOutput])
+	}
+	b.WriteString("\n")
 	owned := 0
 	for _, a := range r.Assets {
 		if a.Ownership == asm.OwnershipOwned {
