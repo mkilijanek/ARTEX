@@ -132,6 +132,7 @@ type asmRuntime struct {
 	// Active tools (asm_active.go). Tests replace dial and shorten the waits; zero values are the production ones.
 	dial           func(ctx context.Context, network, addr string) (net.Conn, error) // nil: net.Dialer
 	rateWait       time.Duration                                                     // 0: asmRateWait
+	ctBackoff      []time.Duration                                                   // nil: asmCTBackoff
 	connectTimeout time.Duration                                                     // 0: asmConnectTimeout (port scan)
 	bannerTimeout  time.Duration                                                     // 0: asmBannerTimeout
 	breakers       map[int64]*asm.Breaker
@@ -577,15 +578,16 @@ func (s *Server) toolASMCT() actool.CoreTool {
 				if !ok || ip.IsValid() || !slices.Contains(ses.scope.SeedDomains, h) {
 					return nil, "domain=" + asmStr(a.Domain, 80), nil, refuse(asm.ReasonOutOfScope, "asm_ct_lookup takes one of the seed domains of the scope")
 				}
-				lk := s.asmRT().lookups
-				rel, err := s.asmAcquire(ctx, ses, lk.Host("ct"))
+				raw, attempts, err := s.asmCTQuery(ctx, ses, h)
 				if err != nil {
-					return nil, "domain=" + h, nil, err
-				}
-				defer rel()
-				raw, err := lk.CT(asmLookupCtx(ctx, ses), h)
-				if err != nil && !errors.Is(err, errASMNoData) {
-					return nil, "domain=" + h, nil, asmProviderErr(err)
+					// Nothing is counted for a failure: the run cannot end complete while a seed domain has no successful
+					// CT lookup (asmDiscoveryGate), so the model is told to ask again.
+					var rf *asmRefusal
+					if errors.As(err, &rf) { // the rate limit did not allow the call: already a refusal
+						return nil, "domain=" + h, nil, err
+					}
+					return nil, fmt.Sprintf("domain=%s attempts=%d", h, attempts), nil, refuse(asmReasonProvider,
+						fmt.Sprintf("the certificate transparency provider failed for %s after %d attempt(s) (%s); this is not an empty result. Call asm_ct_lookup for this domain again: the run cannot end complete without a successful lookup", h, attempts, err.Error()))
 				}
 				names, dropped := asmFilterNames(ses.scope, raw)
 				truncated := len(names) > asmCTNamesMax
@@ -593,12 +595,86 @@ func (s *Server) toolASMCT() actool.CoreTool {
 					names = names[:asmCTNamesMax]
 				}
 				f := agent.NewDataFrame("asm")
-				return map[string]any{
+				res := map[string]any{
 					"data_envelope": strings.TrimSpace(f.Intro()), "domain": h, "names": frameJSON(f, "ct.names", names),
 					"count": len(names), "truncated": truncated, "dropped_out_of_scope": dropped,
-				}, fmt.Sprintf("domain=%s names=%d dropped=%d", h, len(names), dropped), asmCounters{"discovery_ok": 1}, nil
+				}
+				delta := asmCounters{"discovery_ok": 1, "ct_ok:" + h: 1, "ct_names:" + h: int64(len(names))}
+				detail := fmt.Sprintf("domain=%s names=%d dropped=%d attempts=%d", h, len(names), dropped, attempts)
+				if len(names) == 0 {
+					if prev := s.asmBaselineCTNames(ctx, ses, h); prev > 0 {
+						// The previous complete run found names here: an empty answer now is more likely a provider
+						// failure than a change, and the run will not be complete on it (asmDiscoveryGate).
+						res["hint"] = fmt.Sprintf("the provider returned no names for %s but the previous complete run found %d; this is probably a provider failure. Call asm_ct_lookup for this domain again", h, prev)
+						detail += " suspect_empty=1"
+					}
+				}
+				return res, detail, delta, nil
 			})
 		})
+}
+
+// asmCTBackoff is the wait before the second and the third attempt of a CT lookup. crt.sh often fails the first request
+// (a 5xx or a timeout after ~25 s) and answers the next one, so a failed attempt is retried by the server inside the
+// tool call, bounded by the attempts, the run window and the rate limit (each attempt takes its own slot).
+var asmCTBackoff = []time.Duration{3 * time.Second, 8 * time.Second}
+
+// asmCTQuery asks the CT provider for one seed domain, retrying a failure (a provider error or a timeout) after a
+// backoff while the run window allows it. It returns the number of attempts made. errASMNoData is an answer, not a
+// failure. The error is a refusal if the rate limit did not allow an attempt, otherwise the provider's last error.
+func (s *Server) asmCTQuery(ctx context.Context, ses *asmSession, domain string) (raw []string, attempts int, err error) {
+	rt := s.asmRT()
+	backoff := rt.ctBackoff
+	if backoff == nil {
+		backoff = asmCTBackoff
+	}
+	for {
+		rel, aerr := s.asmAcquire(ctx, ses, rt.lookups.Host("ct"))
+		if aerr != nil {
+			return nil, attempts, aerr
+		}
+		attempts++
+		raw, err = rt.lookups.CT(asmLookupCtx(ctx, ses), domain)
+		rel()
+		if err == nil || errors.Is(err, errASMNoData) {
+			return raw, attempts, nil
+		}
+		if attempts > len(backoff) || ctx.Err() != nil || ses.windowClosed(rt.clock.Now().Add(backoff[attempts-1])) {
+			return nil, attempts, err
+		}
+		t := time.NewTimer(backoff[attempts-1])
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, attempts, err
+		case <-t.C:
+		}
+	}
+}
+
+// asmBaselineCTNames is how many names the previous complete run's CT lookups found under a seed domain, 0 when there
+// is no baseline, it cannot be read, or it predates the counter (then nothing is known about it).
+func (s *Server) asmBaselineCTNames(ctx context.Context, ses *asmSession, domain string) int64 {
+	prev, err := s.m.pg.LatestCompleteASMRun(ctx, ses.run.ScheduleID, ses.run.ID)
+	if err != nil || prev == nil {
+		return 0
+	}
+	return parseASMCounters(prev.Counters)["ct_names:"+domain]
+}
+
+// asmDiscoveryGate decides whether the discovery of a run is complete enough for the run to become a baseline. It fails
+// closed: every seed domain needs a successful CT lookup (ct_ok), whatever failed or was skipped before it, so a failure
+// of the provider, a lookup the model never made and a lost counter all end the run partial. A successful lookup that
+// found no names also blocks it when the previous complete run's lookups found names under that domain: a real "no
+// names" is accepted at a first run and when the baseline had none, an empty answer after names is treated as an
+// outage. It returns the stop reason, or "".
+func (s *Server) asmDiscoveryGate(ctx context.Context, ses *asmSession, c asmCounters) string {
+	for _, d := range ses.scope.SeedDomains {
+		if c["ct_ok:"+d] == 0 || (c["ct_names:"+d] == 0 && s.asmBaselineCTNames(ctx, ses, d) > 0) {
+			return "discovery_incomplete"
+		}
+	}
+	return ""
 }
 
 // asmFilterNames keeps the names that are valid host names under a seed domain and not excluded, without a wildcard
@@ -963,12 +1039,15 @@ func asmClassNames() []any {
 
 func (s *Server) toolASMRecordFinding() actool.CoreTool {
 	return wrTool("asm_record_finding",
-		"Record one finding for an asset you recorded in this run. class is from the list. The severity is set by the server from the class (a severity you propose is ignored), the status (new, existing, resolved) by comparing with the baseline, and the finding's identity from the asset, the class, the port and detail, so give a port and a short detail that stay the same from run to run. evidence is what you saw, at most 4 KiB. cve lists CVE ids quoted from evidence you saw; they are stored as unverified.",
+		"Record one finding for an asset you recorded in this run. class is from the list. The severity is set by the server from the class (a severity you propose is ignored), the status (new, existing, resolved) by comparing with the baseline, and the finding's identity from the asset, the class, the port, the protocol, the resource and the component, so give those structured fields the same way on every run. detail is free text kept only as description: it does not affect the identity. Two findings of the same class on the same asset and port need a different resource or component, otherwise the second replaces the first. evidence is what you saw, at most 4 KiB. cve lists CVE ids quoted from evidence you saw; they are stored as unverified.",
 		objSchema(map[string]any{
 			"asset":             strParam("a host you recorded with asm_record_asset"),
 			"class":             map[string]any{"type": "string", "enum": asmClassNames(), "description": "finding class"},
 			"port":              map[string]any{"type": "integer", "description": "port the finding is about, 0 if none"},
-			"detail":            strParam("short detail that is stable from run to run"),
+			"protocol":          map[string]any{"type": "string", "enum": []any{"tcp", "udp"}, "description": "transport protocol of the port, tcp if omitted"},
+			"resource":          strParam("what on the host the finding is about, for example /.git/config; a label for the finding identity only, never requested; empty if none"),
+			"component":         strParam("product or component name without version (for example openssh), empty if none"),
+			"detail":            strParam("free-text description; kept with the evidence and not part of the finding's identity"),
 			"title":             strParam("one-line title"),
 			"evidence":          strParam("what you observed"),
 			"cve":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "CVE ids quoted from evidence; stored as unverified"},
@@ -978,10 +1057,10 @@ func (s *Server) toolASMRecordFinding() actool.CoreTool {
 		}, "asset", "class", "title", "evidence"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				Asset, Class, Detail, Title, Evidence, Recommendation, TicketSummary string
-				Port                                                                 int
-				CVE                                                                  []string `json:"cve"`
-				ProposedSeverity                                                     string   `json:"proposed_severity"`
+				Asset, Class, Detail, Protocol, Resource, Component, Title, Evidence, Recommendation, TicketSummary string
+				Port                                                                                                int
+				CVE                                                                                                 []string `json:"cve"`
+				ProposedSeverity                                                                                    string   `json:"proposed_severity"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return toolErr(refuse(asmReasonBadInput, "the arguments are not valid"))
@@ -1006,9 +1085,13 @@ func (s *Server) toolASMRecordFinding() actool.CoreTool {
 				if err != nil {
 					return nil, "asset=" + host, nil, err
 				}
-				stable := fmt.Sprintf("%d|%s", a.Port, strings.ToLower(asmStr(a.Detail, asmDetailMaxRunes)))
+				// The identity comes only from structured fields; detail is the model's prose and is not part of it.
+				stable := asm.StableDetail(a.Port, a.Protocol, asmStr(a.Resource, asmDetailMaxRunes), asmStr(a.Component, 60))
 				id := asm.Fingerprint(host, class, stable)
 				evidence := asmClean(a.Evidence, asmEvidenceMaxBytes)
+				if d := asmStr(a.Detail, asmDetailMaxRunes); d != "" {
+					evidence += "\nDetail: " + d
+				}
 				if len(asmt.CVEs) > 0 {
 					evidence += "\nCVE ids quoted by the agent, unverified (no CVE dataset is configured): " + strings.Join(asmt.CVEs, ", ")
 				}
@@ -1059,6 +1142,9 @@ func (s *Server) toolASMRecordFinding() actool.CoreTool {
 				}
 				res := map[string]any{"id": id, "severity": asmt.Severity, "kev": asmt.KEV, "status": f.Status, "cve_unverified": len(asmt.CVEs) > 0}
 				res["note"] = "the severity was set by the server from the class; the status is the status against the baseline so far and is final only when the run finishes"
+				if !newFinding {
+					res["replaced_earlier_finding_in_run"] = true
+				}
 				var delta asmCounters
 				if newFinding {
 					delta = asmCounters{"findings": 1}
