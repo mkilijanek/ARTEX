@@ -51,7 +51,8 @@ func (s *Server) asmSalvageArtifacts(ctx context.Context, runID int64) error {
 	if files["findings.json"], err = asm.MarshalFindings(snap.Findings); err != nil {
 		return err
 	}
-	files["summary.md"] = []byte(asmFailedSummary(run, name, snap, c))
+	lost := len(snap.Assets) == 0 && len(snap.Findings) == 0 && len(logb) == 0 // the process that held the buffer is gone
+	files["summary.md"] = []byte(asmFailedSummary(run, name, snap, c, lost))
 	return pg.WithASMRun(ctx, runID, func(t *db.ASMRunTx) error {
 		for _, n := range []string{"actions.log", "assets.json", "findings.json", "summary.md"} {
 			if _, _, found, err := t.Artifact(n); err != nil {
@@ -69,7 +70,7 @@ func (s *Server) asmSalvageArtifacts(ctx context.Context, runID int64) error {
 
 // asmFailedSummary is summary.md of a run that failed before asm_finish_run: numbers from the run's own rows, no model
 // text. The stop reason is the runner's fixed word.
-func asmFailedSummary(run *db.ASMRun, schedule string, snap asm.Snapshot, c asmCounters) string {
+func asmFailedSummary(run *db.ASMRun, schedule string, snap asm.Snapshot, c asmCounters, lost bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# ASM run %d: %s\n\n", run.ID, asmOneLine(schedule, 120))
 	fmt.Fprintf(&b, "- Status: %s (%s)\n", run.Status, asmOneLine(run.StopReason, 60))
@@ -80,6 +81,14 @@ func asmFailedSummary(run *db.ASMRun, schedule string, snap asm.Snapshot, c asmC
 	if c[asmCtrLLMCalls] > 0 {
 		fmt.Fprintf(&b, "- LLM calls: %d, tokens: %d in (%d cached), %d out\n", c[asmCtrLLMCalls], c[asmCtrInput], c[asmCtrCacheRead], c[asmCtrOutput])
 	}
+	if lost {
+		// The inventory went with the process; the counters were stored on every tool call and are the only numbers left.
+		fmt.Fprintf(&b, "\n## Inventory\n\n- Assets: %d (counted by the run; the list was lost)\n- Findings: %d (counted by the run; the list was lost)\n\n", c["assets"], c["findings"])
+		b.WriteString("## Note\n\nThe run did not finish: it ended as failed and is never a baseline. The server that ran it stopped\n" +
+			"before the end, and the inventory it held in memory was lost: assets.json and findings.json are empty and only\n" +
+			"the counters above survive.\n")
+		return b.String()
+	}
 	owned := 0
 	for _, a := range snap.Assets {
 		if a.Ownership == asm.OwnershipOwned {
@@ -89,7 +98,6 @@ func asmFailedSummary(run *db.ASMRun, schedule string, snap asm.Snapshot, c asmC
 	fmt.Fprintf(&b, "\n## Inventory\n\n- Assets: %d (owned %d, unverified candidates %d)\n- Findings: %d\n\n",
 		len(snap.Assets), owned, len(snap.Assets)-owned, len(snap.Findings))
 	b.WriteString("## Note\n\nThe run did not finish: it ended as failed and is never a baseline. The inventory above is what the\n" +
-		"server still held for it; it was not compared with a baseline, so there is no changes.json. A run found dead after a\n" +
-		"restart of the panel lost its in-memory inventory: only the counters survive.\n")
+		"server still held for it; it was not compared with a baseline, so there is no changes.json.\n")
 	return b.String()
 }

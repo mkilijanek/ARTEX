@@ -168,19 +168,27 @@ func TestASMFailedRunKeepsItsArtifacts(t *testing.T) {
 	if got.Status != db.ASMRunFailed || got.Complete || got.StopReason != "interrupted" {
 		t.Fatalf("run: %+v", got)
 	}
-	summary := f.artifact(got, "summary.md")
+	// Read the stored files directly: f.artifact flushes the still open buffer and would write them itself.
+	art := func(name string) string {
+		a, err := f.s.m.pg.GetASMRunArtifact(bg, run.ID, name)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return string(a.Content)
+	}
+	summary := art("summary.md")
 	for _, want := range []string{"Status: failed (interrupted)", "Assets: 1", "Findings: 1", "Tool calls: 2", "never a baseline"} {
 		if !strings.Contains(summary, want) {
 			t.Errorf("summary lacks %q:\n%s", want, summary)
 		}
 	}
-	if a := f.artifact(got, "assets.json"); !strings.Contains(a, "www.asm-t.example") {
+	if a := art("assets.json"); !strings.Contains(a, "www.asm-t.example") {
 		t.Errorf("assets.json: %s", a)
 	}
-	if fs := f.artifact(got, "findings.json"); !strings.Contains(fs, "RDP exposed") {
+	if fs := art("findings.json"); !strings.Contains(fs, "RDP exposed") {
 		t.Errorf("findings.json: %s", fs)
 	}
-	if log := f.artifact(got, "actions.log"); !strings.Contains(log, "asm_record_asset") {
+	if log := art("actions.log"); !strings.Contains(log, "asm_record_asset") {
 		t.Errorf("actions.log: %q", log)
 	}
 	if _, err := f.s.m.pg.GetASMRunArtifact(bg, run.ID, "changes.json"); err == nil {
@@ -200,7 +208,7 @@ func TestASMInterruptedAfterRestartGetsASummary(t *testing.T) {
 	f := newRunFixture(t, nil)
 	pg := f.s.m.pg
 	bg := context.Background()
-	stale, err := pg.StartASMRun(bg, db.ASMRunStart{ScheduleID: f.sched.ID, WindowEnd: f.window, Counters: []byte(`{"tool_calls":7,"refusals":2}`)})
+	stale, err := pg.StartASMRun(bg, db.ASMRunStart{ScheduleID: f.sched.ID, WindowEnd: f.window, Counters: []byte(`{"tool_calls":7,"refusals":2,"assets":3,"findings":1}`)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +224,7 @@ func TestASMInterruptedAfterRestartGetsASummary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("no summary.md for the interrupted run: %v", err)
 	}
-	for _, want := range []string{"failed (interrupted)", "Tool calls: 7, refusals: 2"} {
+	for _, want := range []string{"failed (interrupted)", "Tool calls: 7, refusals: 2", "Assets: 3 (counted by the run; the list was lost)", "Findings: 1 (counted by the run; the list was lost)"} {
 		if !strings.Contains(string(a.Content), want) {
 			t.Errorf("summary lacks %q:\n%s", want, a.Content)
 		}
@@ -318,6 +326,11 @@ func TestASMRunNotificationCarriesTopFindingsAndEscapesThem(t *testing.T) {
 	top := evs[0].ASMRun.TopFindings[0]
 	if top.Severity == "" || top.Asset != "www.asm-t.example" || !strings.Contains(top.Title, "alert(1)") {
 		t.Errorf("top finding: %+v", top)
+	}
+	// Not cut by a channel: the whole title is in the summary line, on one line, markup left for the channel to escape.
+	it := asmRunItem(evs[0].ASMRun, evs[0].Severity, "")
+	if !strings.Contains(it.Summary, "[critical] "+evil+" (www.asm-t.example)") || strings.ContainsAny(it.Summary, "\n\r\x00") {
+		t.Errorf("summary line: %q", it.Summary)
 	}
 	n.deliver()
 	if n.in.count() != 1 {
