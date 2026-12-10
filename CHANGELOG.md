@@ -4,6 +4,30 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: Signal as a chat bot transport (issue 9, ADR 0017 phases S2 to S4, one-to-one chats only)
+
+- **System > Chat Bot has a selector between Telegram and Signal** (Telegram is shown first). Choosing only shows that
+  app's settings: nothing is saved, each app keeps its own configuration and its own Enabled switch, and the Telegram
+  token and settings are never touched by anything done on the Signal card. Both can be on at once. Off by default.
+- **Signal bot** (`chatbridge/signal.go`): messages reach ARTEX through the existing `artex-signal` service, and replies
+  go back through it to the sender's account UUID. The bot is the account linked and confirmed under System >
+  Notifications (no token). The allowlist is account UUIDs (phone numbers are refused); an empty allowlist serves
+  and answers nobody; unknown senders get no reply and are listed in the UI (in memory, at most 20) with an Add
+  button; `refuse_reply` makes it answer them with their UUID like Telegram does. Commands and plain text work as on
+  Telegram; Signal has no buttons. A sender is limited to 20 messages a minute (burst 5), inbound text over 4096 bytes
+  is refused with one notice, replies are cut to 2000 bytes, and a message dated more than 5 minutes ahead is
+  dropped. Identifiers are masked in the logs and message text is never logged.
+- **`artex-signal`**: parses the `receive` notifications of signal-cli into plain 1:1 text messages and offers them on
+  `GET /v1/updates?offset=&wait=` over the private socket, from a bounded in-memory queue (256 entries, dedupe, nothing
+  kept while ARTEX is not polling, ids that rise across a restart). `POST /v2/send` also accepts an account UUID as a
+  recipient. `GET /v1/about` gains content-free `inbound` counters by drop reason. The sidecar's database role and
+  privileges are unchanged; no migration.
+- `chatbridge.Transport` loses its button methods to an optional `Interactive` interface; Telegram implements it,
+  Signal does not.
+- **Not verified on a live Signal account:** the `receive` envelope shapes and the use of a UUID as the recipient of a
+  reply come from the signal-cli v0.14.10 manual only. `docs/chat-bridge.md` has the steps to check them with your own
+  number. Not included: remote approvals, Signal groups, identity (safety number) checks, MCP.
+
 ### Fixed: unstable order of an intent's parents in the planner overview
 
 - `ExplorationStore.Edges` and `EdgesTouching` now return edges ordered by `(src_id, rel, dst_id)`. Without an ORDER BY

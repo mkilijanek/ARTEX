@@ -1,23 +1,30 @@
 # Chat Bot (Inbound Chat Bridge)
 
-The chat bot lets an operator talk to ARTEX from a chat app instead of the web UI. Telegram is the
-first transport. This page covers connecting a bot, who may use it, the task commands and the
-main-agent conversation ([issue #9](https://github.com/mkilijanek/ARTEX/issues/9), mirrored from
+The chat bot lets an operator talk to ARTEX from a chat app instead of the web UI. Two chat apps
+are supported, **Telegram** and **Signal**, and **System → Chat Bot** has a selector between them
+(Telegram is shown first). This page covers connecting a bot, who may use it, the task commands and
+the main-agent conversation ([issue #9](https://github.com/mkilijanek/ARTEX/issues/9), mirrored from
 upstream issue 5).
 
-**It is off by default.** A fresh install has no bot row, no token and an empty allowlist. The bot
-starts only after an administrator saves a token, switches it on and lists at least one chat. An
-empty allowlist serves no chat at all: there is no open mode.
+**It is off by default.** A fresh install has no bot row, no token and an empty allowlist. A bot
+starts only after an administrator configures it, switches it on and lists at least one chat (a
+Telegram bot also needs its token). An empty allowlist serves no chat at all: there is no open mode.
+
+**The selector only chooses which app's settings you see.** Choosing saves nothing. Each app keeps its
+own saved configuration and its own **Enabled** switch, so switching the view, or turning Signal on,
+never changes or loses the Telegram token and settings, and the other way round. Both can run at the
+same time; a chat app you do not use stays off.
 
 **Not included in this version:** remote approvals (Allow and Block buttons for pending interception
-decisions). The chat bot cannot decide an approval; decide in ARTEX. See **Deferred** at the end.
+decisions), Signal groups, and a Signal identity (safety number) check. The chat bot cannot decide an
+approval; decide in ARTEX. See **Deferred** at the end.
 
 Outbound notifications (pushing findings to a chat) are a separate feature under
 **System → Notifications** and keep working without the bot.
 
 ---
 
-## Setup
+## Setup (Telegram)
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) and copy its token. Give ARTEX a bot of
    its own: Telegram allows one consumer per token, so a token already used by another poller or by
@@ -33,6 +40,70 @@ Outbound notifications (pushing findings to a chat) are a separate feature under
    bot, not to one group: a listed user can use the bot in every allowed group.
 6. Send `/help` to see the commands. `/whoami` shows the chat ID and your user ID.
 7. Send `/tasks`, then `/task <id>` to pick the task this chat works on.
+
+## Setup (Signal)
+
+Signal uses the `artex-signal` service that already sends Signal notifications
+([../example-deployment/README.md](../example-deployment/README.md#signal-notifications-optional),
+[adr/0017-signal-inbound-chat-bridge.md](adr/0017-signal-inbound-chat-bridge.md)). There is no token and no
+address to enter: the bot is the account that is linked and confirmed under **System → Notifications**.
+
+1. Run the Signal service and link an account there (**System → Notifications**, Signal account card), then
+   confirm it. **Use a dedicated Signal number for the bot, not your personal one:** a linked device reads
+   every message of its account, and your own messages from your other devices would not reach the bot.
+2. Open **System → Chat Bot**, choose **Signal** and switch it on. The status card shows the account the bot
+   uses. **Test connection** checks that the service answers and an account is confirmed; it sends nothing.
+3. With the allowlist empty the bot serves nobody **and answers nobody**. From your own phone, send the bot's
+   number any message: the sender appears under **Unknown senders** with its account UUID (the list is in
+   memory and starts empty after a restart of ARTEX).
+4. Press **Add** next to your UUID and **Save**. From now on your messages are served. Use only a sender you
+   recognise: the display name next to a UUID is chosen by the sender.
+5. Send `/help`, then `/tasks` and `/task <id>` as with Telegram.
+
+What differs from Telegram:
+
+- **Direct chats only.** Groups are not supported yet; a group message is ignored. There is no user allowlist.
+- **The allowlist holds account UUIDs, not phone numbers.** A number can be reassigned to someone else; the UUID names
+  the account. A phone number or an upper-case UUID is refused when you save.
+- **Strangers are not answered.** Telegram refuses an unknown chat once and names its ID. Signal stays silent, so
+  nobody who finds the number learns that a bot lives there; the UUID is shown in the UI instead. The setting
+  **Answer unknown senders with their UUID** (`refuse_reply`) switches the Telegram behaviour on for Signal.
+- **No buttons.** Commands are typed. This is why remote approvals will need a typed one-time code (later phase).
+- **Limits.** A sender may send 20 messages a minute (a burst of 5 passes); the excess is dropped and the sender is
+  told once a minute. A message over 4096 bytes is not delivered and the sender is told so. A reply is cut to 2000
+  bytes on a character boundary and is never split. A message dated more than 5 minutes in the future (the sender's
+  clock decides the date) or more than 2 minutes in the past is dropped.
+- **Delivery is at most once.** The queue lives in memory in the Signal service. Messages that arrive while ARTEX is not
+  polling (bot switched off, ARTEX down for more than a minute) are lost, never replayed. A restart of the Signal
+  service loses what it had not handed over.
+- **Only plain text is read.** Attachments, stickers, reactions, quotes, edits, view-once messages and messages your
+  account sent from another device are ignored.
+
+### Check Signal with your own number
+
+The format of the messages signal-cli delivers (the `receive` notifications) and the use of an account UUID as the
+recipient of a reply are taken from the signal-cli v0.14.10 manual. **They have not been verified against a real
+account** (ADR 0017, phase S1, needs the owner's number). Nothing in the tests talks to Signal. Before you rely on
+the Signal bot, check it once, with a dedicated number:
+
+1. Link the account and confirm it (**System → Notifications**), then in **System → Chat Bot → Signal** switch the bot
+   on with an empty allowlist. The status should become **Online**.
+2. From another Signal account (your phone), send the bot's number the text `hello`. Within a few seconds your UUID
+   should appear under **Unknown senders**. If it does not, the message format differs from the manual: see step 5.
+3. **Add** your UUID, **Save**, send `/whoami`. You should get a reply with your chat ID (your UUID). If the unknown
+   sender appeared but the reply does not arrive, signal-cli did not accept the UUID as a recipient: the Chat Bot
+   status card shows the error.
+4. Also try: a message over 4096 bytes (you get "too long"), a reply after the phone was offline, and a message
+   from a second account that is not on the list (no reply, listed). Optionally change the safety number of
+   the sender and send again; ARTEX does not read the trust state yet, so note what happens.
+5. If something is dropped, the service counts it by reason without any content. Read `GET /v1/about` on the private
+   socket with any HTTP client that can use a Unix socket (the socket is `/run/artex-private/signal/api.sock` inside
+   the `artex` container and the `artex-signal` container; whether `curl` exists in the image was not checked), and
+   look at `inbound.dropped`: reasons such as `unsupported`, `no_sender`, `no_data` or
+   `empty_text` point at the field that differs. Send the (content-free) counters, and the signal-cli manual page
+   of your version, with the report. Do not paste message text or UUIDs into an issue.
+6. Record what you saw (message arrived, re-delivery after a reconnect, the long-message limit, the safety-number
+   case) in ADR 0017, section 9 "Not verified".
 
 ## Commands
 
@@ -111,6 +182,25 @@ receive what agents write about the target.
 - **Message text is not logged.** Logs (tag `[tgbot]`) record the chat, the sender and the decision,
   plus which user paused, resumed or messaged which task.
 
+Signal, in addition:
+
+- **Fail closed.** If the Signal service is down, the account is not linked or not confirmed, or its configuration is
+  stale, the bot reports an error and takes no message from anywhere else. An empty allowlist serves and answers nobody.
+- **The Signal service is untrusted input.** It parses what Signal delivers, so ARTEX checks everything it hands over
+  again: the sender must be a lower-case account UUID, text is capped at 4096 bytes, the display name is stripped of
+  control characters and cut to 64 characters and is never used for a decision. A sender who is not allowed never
+  reaches a conversation; the router drops the message before any command or agent runs.
+- **No identifiers in the logs.** The bridge's log lines (tag `[chatbridge:signal]`) name a chat by the last four
+  characters of its UUID, never by profile name, number or text. The Signal service counts what it drops by reason
+  only. The list of unknown senders is in memory, bounded to 20, and starts empty after a restart.
+- **The socket is the operator's.** The path comes only from `ARTEX_SIGNAL_API`, never from the bot's settings, and
+  only ARTEX (not the tool user) can open it. The Signal settings accept `refuse_reply` and nothing else, so a field
+  meant for Telegram (a token, an API address) is never stored for Signal.
+- **A compromised Signal service could forge a message from an allowed sender.** ARTEX cannot tell. What an allowed
+  sender can do through the bot is what the operator can do anyway; this is one reason remote approvals are not part
+  of this version.
+- **Not verified on a live account:** see [Check Signal with your own number](#check-signal-with-your-own-number).
+
 ## Configuration changes
 
 Saving the form takes effect immediately, without a restart: a poll in progress is interrupted and
@@ -135,8 +225,17 @@ a chat that can then pause tasks). Like the Signal routes they read the token fr
 
 `config` follows the notification channel convention: a masked value sent back unchanged keeps the
 stored secret, and an empty string clears a field. Telegram's fields are `bot_token` and the
-optional `base_url` (an `https` address of a self-hosted Bot API server). The live `status.state`
-is `off`, `connecting`, `online` or `error`, with `last_error` when it fails.
+optional `base_url` (an `https` address of a self-hosted Bot API server). Signal has no secret
+(`secret_keys` is `[]`); its only field is the boolean `refuse_reply`, and any other field is refused with `400`.
+`allowed_chats` for Signal are lower-case account UUIDs (a number or an upper-case UUID is `400`) and
+`allowed_users` must stay empty. The live `status.state` is `off`, `connecting`, `online` or `error`,
+with `last_error` when it fails. For Signal `status.bot.id` is the masked account (`…1234`) and
+`unknown_senders` lists the senders turned away since ARTEX started and not allowed since (`id` is the
+full UUID so the operator can allow it, which is why the route is administrator-only; `name` is the
+sender's own claim; `count`; `last_seen`).
+
+The three routes are the same for every chat app: choosing Telegram or Signal in the page adds no route
+and no request, and saving one app never writes the row of the other.
 
 ## Database
 
@@ -146,6 +245,11 @@ task each chat selected). Neither is part of a task archive; archiving a task re
 `chat_bridge_chats` row. The migration is downgrade-safe: older releases never read the tables. To
 drop them after a rollback use `db/testdata/upgrade/rollback-drop-5005.sql` (run `rollback-drop-5006.sql` before it: the 5005 recipe refuses while 5006 is recorded)
 ([docs/schema-upgrade.md](schema-upgrade.md)).
+
+Signal needs **no migration**: its row is a second row of `chat_bridges` (`kind = 'signal'`, `config` is
+`{}` or `{"refuse_reply": true}`, `allowed_chats` are UUIDs), created by the first save. `poll_offset` holds the id
+after the last Signal message taken over; the Signal service builds its ids from its start time so they only
+grow, also across its restarts. The service's database role and privileges are unchanged.
 
 ## Deferred
 
@@ -157,6 +261,9 @@ drop them after a rollback use `db/testdata/upgrade/rollback-drop-5005.sql` (run
   the typed one-time code and the key that `ApproverRef` needs are phases S6 and later of
   [ADR 0017](adr/0017-signal-inbound-chat-bridge.md), and the owner's answers on the audit content and its retention
   are still open there (section 8, item 5).
+- **Signal groups, the identity (safety number) check and the typed one-time code for approvals** (ADR 0017
+  phases G1, S5, S6 and G2), and the MCP front of the Signal service (M1 to M3). None is built.
+- **A "too long" notice for a stranger** is not sent (strangers get nothing); an allowed sender gets one.
 - **Encryption of the token at rest**, the same open item as for notification channels.
 - **A per-chat or per-user role.** Every allowed chat user has the same control as the operator over
   every task, until analyst accounts exist.
