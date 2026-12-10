@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: unstable order of an intent's parents in the planner overview
+
+- `ExplorationStore.Edges` and `EdgesTouching` now return edges ordered by `(src_id, rel, dst_id)`. Without an ORDER BY
+  the rows came back in heap order, so the `parents` list of an intent in the overview prompt could differ between two
+  identical runs (same bytes, different order). This made the replay gate test `TestVariantTable` fail now and then.
+
 ### Added: export of the coverage graph and of the assets views
 
 - The task Asset coverage graph has an Export menu: CSV (one file, `record_type` column = `node` or `edge`), JSON
