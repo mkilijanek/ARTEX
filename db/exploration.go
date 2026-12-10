@@ -976,7 +976,8 @@ func (s *ExplorationStore) EdgesTouching(ids []int64) ([]Edge, error) {
 	}
 	list := strings.Join(marks, ",")
 	rows, err := s.db.Query(`SELECT src_id, rel, dst_id FROM exploration_edges
-WHERE exploration_id=$1 AND (src_id IN (`+list+`) OR dst_id IN (`+list+`))`, args...)
+WHERE exploration_id=$1 AND (src_id IN (`+list+`) OR dst_id IN (`+list+`))
+ORDER BY src_id, rel, dst_id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -999,12 +1000,14 @@ type Edge struct {
 	To   int64
 }
 
-// Edges lists exploration edges (for graph viz).
+// Edges lists exploration edges (for graph viz and the planner overview), in a stable
+// order: a bare LIMIT would return them in heap order, which changes after an update or
+// a vacuum and made the "parents" of an intent in the overview vary from run to run.
 func (s *ExplorationStore) Edges(limit int) ([]Edge, error) {
 	if limit <= 0 {
 		limit = 5000
 	}
-	rows, err := s.db.Query(`SELECT src_id, rel, dst_id FROM exploration_edges WHERE exploration_id=$1 LIMIT $2`, s.expID, limit)
+	rows, err := s.db.Query(`SELECT src_id, rel, dst_id FROM exploration_edges WHERE exploration_id=$1 ORDER BY src_id, rel, dst_id LIMIT $2`, s.expID, limit)
 	if err != nil {
 		return nil, err
 	}

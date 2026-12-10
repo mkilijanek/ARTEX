@@ -294,3 +294,59 @@ func TestNodesPageQueryMatchesID(t *testing.T) {
 		t.Fatalf("non-existent id: total=%d nodes=%+v, want empty", total, nodes)
 	}
 }
+
+// Edges and EdgesTouching must come back in key order whatever order the rows were
+// written in: without an ORDER BY they follow the heap, which moves after an update or a
+// vacuum, and the planner overview (the "parents" of an intent) then read differently
+// from one identical run to the next.
+func TestEdgesAreReturnedInKeyOrder(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+	expID, err := d.CreateExploration("test", "edge order")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	es := d.Exploration(expID)
+	intent, err := es.AddIntent(map[string]any{"summary": "an intent"}, 1, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var facts []int64
+	for i := 0; i < 5; i++ {
+		f, err := es.AddNode("fact", map[string]any{"summary": fmt.Sprintf("fact %d", i)}, 0, "confirmed", "worker", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		facts = append(facts, f)
+	}
+	for i := len(facts) - 1; i >= 0; i-- { // newest first: the heap order is the reverse of the key order
+		if err := es.Link(facts[i], RelDerivedFrom, intent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(what string, got []Edge) {
+		t.Helper()
+		if len(got) != len(facts) {
+			t.Fatalf("%s: %d edges, want %d", what, len(got), len(facts))
+		}
+		for i, e := range got {
+			if e.From != facts[i] {
+				t.Fatalf("%s: edge %d starts at %d, want %d (key order)", what, i, e.From, facts[i])
+			}
+		}
+	}
+	all, err := es.Edges(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("Edges", all)
+	touching, err := es.EdgesTouching([]int64{intent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("EdgesTouching", touching)
+}
