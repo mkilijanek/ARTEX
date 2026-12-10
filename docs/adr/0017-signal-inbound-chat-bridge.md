@@ -2,6 +2,16 @@
 
 - **Status:** Proposed. Design only; nothing is built. The owner has answered the open questions of the first draft
   (section 0, 2026-12-06); that records decisions on direction, not approval of this text or of any implementation.
+- **Implementation status (2026-12-10):** phases S2, S3 and S4 are built on the branch `feat/chatbridge-signal-transport`
+  (1:1 only; see [../chat-bridge.md](../chat-bridge.md)). S1 (real envelopes from the owner's number), G1, S5, A0 (the
+  audit part exists in migration 5006), S6, G2 and M1 to M3 are not built. The envelope shapes the sidecar parses are
+  still **not verified on a live account**; section 9 stays open until the owner has run the check in
+  `chat-bridge.md`. Differences from this text, as built: the sidecar cursor is an **offset** (the id after the last
+  update taken over) and ids are `startTimeMilliseconds << 20 | counter`, so there is no boot id and no reset path in
+  the database; a text over 4096 bytes is offered as a stub and the sender is told once; the unknown-sender list returns
+  the **full** UUID to the administrator-only route (the "add" action needs it); the counters in `/v1/about` are by
+  reason; Signal has `refuse_reply` and nothing else in its configuration; choosing a transport in the UI is a view only
+  and both bridges keep independent `enabled` flags.
 - **Date:** 2026-12-06
 - **Issue:** #9 (mirrored upstream issue 5: drive ARTEX from a chat app). The owner uses Signal, not Telegram.
 - **Related:** [ADR 0007](0007-signal-bridge-over-private-socket.md) (private socket), [ADR 0011](0011-signal-sidecar-with-database-config.md)

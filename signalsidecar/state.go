@@ -102,6 +102,13 @@ type Machine struct {
 	cfg MachineConfig
 	st  *Store
 	sup *Supervisor
+	// inbox holds received messages for Core (ADR 0017, phase S2).
+	inbox *Inbox
+	// recv hands "receive" lines from the reader goroutine of the signal-cli
+	// client to a worker, so the reader never takes a Machine or Supervisor
+	// lock (a call waiting for an answer could otherwise be waiting for the
+	// reader that waits for the lock).
+	recv chan []byte
 
 	mu        sync.Mutex // guards the fields the readers use
 	state     string
@@ -135,8 +142,60 @@ type Machine struct {
 // NewMachine returns a machine; AwaitAuth and Run start it.
 func NewMachine(cfg MachineConfig, st *Store, sup *Supervisor) *Machine {
 	cfg.setDefaults()
-	return &Machine{cfg: cfg, st: st, sup: sup, state: StateUnknown, warned: map[string]time.Time{}}
+	m := &Machine{cfg: cfg, st: st, sup: sup, inbox: NewInbox(nil), recv: make(chan []byte, 64), state: StateUnknown, warned: map[string]time.Time{}}
+	go m.receiveWorker()
+	if sup != nil {
+		sup.SetReceiveHandler(m.onReceive)
+	}
+	return m
 }
+
+// onReceive runs on the reader goroutine of the client: it only copies the
+// line into a bounded channel. A full channel drops the message and counts it.
+func (m *Machine) onReceive(line []byte) {
+	cp := append([]byte(nil), line...)
+	select {
+	case m.recv <- cp:
+	default:
+		m.inbox.Drop(DropOverflow)
+	}
+}
+
+func (m *Machine) receiveWorker() {
+	for {
+		select {
+		case line := <-m.recv:
+			m.handleReceive(line)
+		case <-m.inbox.done:
+			return
+		}
+	}
+}
+
+// handleReceive handles one "receive" line from signal-cli. It offers the
+// message to the inbox only while the account is ready (linked, confirmed,
+// signal-cli up and the configuration fresh); the inbox does the rest.
+func (m *Machine) handleReceive(line []byte) {
+	account, reason := m.ready()
+	if reason != RefuseNone {
+		m.inbox.Drop(DropNotReady)
+		return
+	}
+	m.mu.Lock()
+	aci := m.aci
+	m.mu.Unlock()
+	m.inbox.OfferLine(line, account, aci)
+}
+
+// Updates implements UpdateSource.
+func (m *Machine) Updates(ctx context.Context, offset int64, wait time.Duration) []InboundUpdate {
+	return m.inbox.Poll(ctx, offset, wait)
+}
+
+// StopUpdates wakes every waiting update poll and stops the inbox from taking
+// text. The server calls it on shutdown, because http.Server.Shutdown does not
+// cancel a request that is waiting.
+func (m *Machine) StopUpdates() { m.inbox.Close() }
 
 func (m *Machine) logf(format string, args ...any) { m.cfg.Logf(format, args...) }
 
@@ -845,6 +904,8 @@ func (m *Machine) About(context.Context) About {
 		a.ChildDownSeconds = int64(time.Since(m.downSince) / time.Second)
 	}
 	m.mu.Unlock()
+	st := m.inbox.Stats()
+	a.Inbound = &st
 	return a
 }
 

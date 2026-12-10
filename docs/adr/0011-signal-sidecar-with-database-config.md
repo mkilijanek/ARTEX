@@ -64,6 +64,11 @@ service parses hostile input (messages, group names, Signal server answers).
    --ignore-avatars --ignore-stickers`; incoming messages are counted and dropped, never parsed beyond the method
    name, logged, stored or forwarded. Lines from the child of any length are read with a fixed buffer, and an oversize
    line is skipped.
+   **Amended by [ADR 0017](0017-signal-inbound-chat-bridge.md) section 7 (phase S2).** "Keeps nothing" becomes "keeps a
+   bounded in-memory queue for the chat bridge, never on disk or in a log": plain 1:1 text messages of the confirmed
+   account are parsed (fixed fields only) and offered to Core through `GET /v1/updates` (256 entries, oldest dropped,
+   kept only while Core polled within the last 60 s). Everything else is still counted and dropped. Message text,
+   sender ids and numbers are never logged. The DB role and its privileges are unchanged.
 7. **Native libraries out of the jar, `/tmp` noexec.** libsignal and SQLite JDBC would unpack their native libraries
    into `/tmp` at run time. The image takes them out of the verified jars at build time (checked by SHA-256, debug
    info stripped, the stripped file checked too), installs them in a root-owned read-only directory and removes them

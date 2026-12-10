@@ -173,3 +173,36 @@ The groups of the linked account, as the service last reported them (member grou
 
 Asks the service to read the list again. No body. Success: `202` with an empty body; poll `GET` until `fetched_at`
 changes. `409` `not_linked` `No account is linked`.
+
+## The private socket of the service (not an ARTEX route)
+
+Core also talks to `artex-signal` over its private Unix socket (`ARTEX_SIGNAL_API`, mode 0600, not reachable by the tool
+user). These are routes of the sidecar, not of ARTEX, and they are not in `server/testdata/route_classes.txt`. Every
+other path answers `404` with an empty body, a wrong method on a known path `405`.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/v2/send` | Send one text message. Recipients: E.164 numbers, **or account UUIDs** (canonical lower case), or exactly one `group.<id>`. |
+| `GET` | `/v1/about` | Service name, versions, state, `child_down_seconds` and, since the inbound bridge, content-free `inbound` counters. It never names an account. |
+| `GET` | `/v1/updates?offset=<id>&wait=<s>` | Received 1:1 text messages for the chat bridge ([adr/0017](adr/0017-signal-inbound-chat-bridge.md), phase S2). |
+
+`GET /v1/updates` answers `{"updates":[{"id":…,"uuid":"…","name":"…","timestamp_ms":…,"text":"…"}]}`:
+
+- `offset` (default 0) is the id after the last update Core has taken over, like Telegram's `offset`: updates with a lower
+  id are freed, the others are returned (at most 50). `wait` (default 0, at most 30) is the long-poll time in seconds; an
+  empty list after the wait is a normal answer. Any other query parameter is `400`.
+- Ids rise for ever, also across a restart of the service (they are built from the start time in milliseconds), so the
+  cursor Core keeps in Postgres can only move forward.
+- An account that is not linked, not confirmed, stale or whose signal-cli is down is refused with the same `400` / `503`
+  as a send, and nothing is queued for it. A message that arrives while no consumer has polled in the last 60 seconds is
+  dropped and counted, not kept.
+- Only plain one-to-one text messages are offered. A text over 4096 bytes is offered as a stub with `too_long` and no
+  text. Group messages, sync messages (the account's own other devices), edits, quotes, reactions, stickers,
+  attachments, view-once messages and anything without a valid sender UUID are dropped. `inbound.dropped` in
+  `/v1/about` counts the drops by reason (`no_consumer`, `not_ready`, `sync`, `own_account`, `unsupported`, `duplicate`,
+  `empty_text`, `bad_text`, `bad_time`, `no_sender`, `no_data`, `other_account`, `overflow`), never content.
+- The queue is in memory only (256 entries, oldest dropped first) and a repeated (sender, timestamp) pair is dropped.
+
+**Not verified on a live account:** the envelope shapes behind this filter come from the signal-cli v0.14.10 manual, and
+so does the assumption that signal-cli accepts an account UUID as the recipient of `send`. See
+[chat-bridge.md](chat-bridge.md#check-signal-with-your-own-number).

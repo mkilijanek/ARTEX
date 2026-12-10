@@ -1839,8 +1839,17 @@ export interface ChatBridgeIdentity {
   name: string;
 }
 
+// A sender a silent bridge (Signal) turned away; the id is the full account UUID so it can be allowed.
+export interface ChatBridgeUnknownSender {
+  id: string;
+  // The sender's own display name: untrusted text, shown but never relied on.
+  name?: string;
+  count: number;
+  last_seen: string;
+}
+
 export interface ChatBridgeStatus {
-  // off: disabled or not configured; connecting: checking the token; online: polling; error: see last_error.
+  // off: disabled or not configured; connecting: checking the token or account; online: polling; error: see last_error.
   state: "off" | "connecting" | "online" | "error";
   bot?: ChatBridgeIdentity;
   last_error?: string;
@@ -1860,5 +1869,7 @@ export interface ChatBridge {
   share_text: boolean;
   secret_keys: string[];
   status: ChatBridgeStatus;
+  // Signal only: senders turned away since the bridge started, minus those allowed since.
+  unknown_senders?: ChatBridgeUnknownSender[];
   updated_at?: string;
 }

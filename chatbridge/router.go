@@ -78,6 +78,7 @@ const (
 	DecisionRefused                 // unknown chat or group sender, refusal sent
 	DecisionMuted                   // unknown chat or group sender, already refused once
 	DecisionHandled                 // allowed chat, a command or text handler ran
+	DecisionLimited                 // allowed sender over the rate limit
 )
 
 func (d Decision) String() string {
@@ -90,6 +91,8 @@ func (d Decision) String() string {
 		return "muted"
 	case DecisionHandled:
 		return "handled"
+	case DecisionLimited:
+		return "limited"
 	default:
 		return "ignored"
 	}
@@ -112,25 +115,50 @@ type Router struct {
 	Callback CallbackFunc
 	// Now is the clock; nil uses time.Now.
 	Now func() time.Time
+	// Silent makes the router answer an unknown chat or sender with nothing
+	// at all, instead of the one refusal that names the id. The sender is
+	// still recorded for Unknown, so the operator can find the id in the UI
+	// (Signal: a reply would confirm to a stranger that a bot lives there).
+	Silent bool
+	// Limit, when set, limits the messages of each allowed sender.
+	Limit *RateLimiter
+	// MaxFuture, when positive, makes the router treat an update dated more
+	// than that far ahead of its clock as stale: the sender controls the
+	// date, and a far-future date would defeat MaxUpdateAge.
+	MaxFuture time.Duration
 
 	mu      sync.Mutex
 	refused map[string]bool
+	unknown unknownList
+}
+
+// Unknown lists the senders turned away by a Silent router, newest first.
+func (r *Router) Unknown() []UnknownSender {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.unknown.list()
 }
 
 // Route decides what to do with an update and returns the reply to send
 // (possibly empty).
 func (r *Router) Route(ctx context.Context, kind string, acc Access, u Update) (Decision, string) {
-	if u.FromBot || strings.TrimSpace(u.Text) == "" {
+	if u.FromBot || (strings.TrimSpace(u.Text) == "" && !u.TooLong) {
 		return DecisionIgnored, ""
 	}
 	now := time.Now
 	if r.Now != nil {
 		now = r.Now
 	}
-	if !u.Date.IsZero() && now().Sub(u.Date) > MaxUpdateAge {
+	if !u.Date.IsZero() && (now().Sub(u.Date) > MaxUpdateAge || (r.MaxFuture > 0 && u.Date.Sub(now()) > r.MaxFuture)) {
 		return DecisionStale, ""
 	}
 	if !contains(acc.Chats, u.ChatID) {
+		if r.Silent {
+			return r.mute(u, now())
+		}
 		return r.refuse(u.ChatID, "This chat is not allowed to use this ARTEX bot. If it is yours, add chat ID "+u.ChatID+" to the allowlist in ARTEX (System → Chat bot).")
 	}
 	if u.ChatType != ChatTypePrivate && (u.UserID == "" || !contains(acc.Users, u.UserID)) {
@@ -139,7 +167,21 @@ func (r *Router) Route(ctx context.Context, kind string, acc Access, u Update) (
 		if u.UserID == "" {
 			return DecisionIgnored, ""
 		}
+		if r.Silent {
+			return r.mute(u, now())
+		}
 		return r.refuse(u.ChatID+"/"+u.UserID, "You are not allowed to use this ARTEX bot in this group. If you should be, add user ID "+u.UserID+" to the allowed users in ARTEX (System → Chat bot).")
+	}
+	if r.Limit != nil {
+		if ok, notice := r.Limit.Allow(u.ChatID + "/" + u.UserID); !ok {
+			if notice {
+				return DecisionLimited, "Too many messages. Slow down; messages over the limit are ignored."
+			}
+			return DecisionLimited, ""
+		}
+	}
+	if u.TooLong {
+		return DecisionHandled, "That message is too long for this bot and was not delivered. Send it in shorter parts."
 	}
 
 	name, args, forOther := parseCommand(u.Text, r.BotUserName)
@@ -211,9 +253,23 @@ func (r *Router) refuse(key, text string) (Decision, string) {
 	return DecisionRefused, text
 }
 
+// mute is refuse for a Silent router: no reply, but the sender is remembered.
+// The sender's name is its own claim: it is only displayed, never decided on.
+func (r *Router) mute(u Update, at time.Time) (Decision, string) {
+	id := u.UserID
+	if id == "" {
+		id = u.ChatID
+	}
+	r.mu.Lock()
+	r.unknown.note(id, u.UserName, at)
+	r.mu.Unlock()
+	return DecisionMuted, ""
+}
+
 // KeepRefusals carries the refusal memory of a previous router over, so
 // saving the configuration of the same bot does not refuse every stranger a
-// second time. Call it before the router is in use.
+// second time. The list of unknown senders and the rate limiter come along.
+// Call it before the router is in use.
 func (r *Router) KeepRefusals(prev *Router) {
 	if prev == nil || prev == r {
 		return
@@ -225,6 +281,14 @@ func (r *Router) KeepRefusals(prev *Router) {
 	r.refused = make(map[string]bool, len(prev.refused))
 	for id := range prev.refused {
 		r.refused[id] = true
+	}
+	r.unknown.m = make(map[string]*UnknownSender, len(prev.unknown.m))
+	for id, e := range prev.unknown.m {
+		c := *e
+		r.unknown.m[id] = &c
+	}
+	if r.Limit != nil && prev.Limit != nil {
+		r.Limit = prev.Limit
 	}
 }
 

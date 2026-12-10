@@ -6,6 +6,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -74,6 +75,10 @@ type scenario struct {
 	StartsFile string `json:"starts_file"`
 	// DumpFile receives the arguments and the environment at start.
 	DumpFile string `json:"dump_file"`
+	// ReceiveFile is tailed while the process runs: every complete line
+	// appended to it is written to standard output as is, the way signal-cli
+	// writes a received message. The test appends the lines.
+	ReceiveFile string `json:"receive_file"`
 	// StderrLines are written to standard error at start.
 	StderrLines []string `json:"stderr_lines"`
 }
@@ -170,6 +175,9 @@ func main() {
 			os.Exit(4)
 		}()
 	}
+	if s.sc.ReceiveFile != "" {
+		go s.tailReceive(s.sc.ReceiveFile)
+	}
 	if s.sc.StartDelayMS > 0 {
 		time.Sleep(time.Duration(s.sc.StartDelayMS) * time.Millisecond)
 	}
@@ -228,6 +236,25 @@ func (s *server) write(v any) {
 	s.out.Lock()
 	defer s.out.Unlock()
 	_, _ = s.w.Write(append(raw, '\n'))
+}
+
+// tailReceive copies the lines appended to path to standard output.
+func (s *server) tailReceive(path string) {
+	var off int64
+	for {
+		time.Sleep(30 * time.Millisecond)
+		raw, err := os.ReadFile(path)
+		if err != nil || int64(len(raw)) <= off {
+			continue
+		}
+		chunk := raw[off:]
+		end := bytes.LastIndexByte(chunk, '\n')
+		if end < 0 {
+			continue
+		}
+		s.writeRaw(chunk[:end+1])
+		off += int64(end + 1)
+	}
 }
 
 func (s *server) writeRaw(b []byte) {

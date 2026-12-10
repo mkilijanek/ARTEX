@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -166,6 +167,8 @@ type Supervisor struct {
 	gen         uint64 // counts children that became ready
 	lastErr     string
 	changed     chan struct{}
+
+	onReceive atomic.Pointer[func(line []byte)]
 }
 
 // NewSupervisor returns a supervisor; Run starts the child.
@@ -176,6 +179,22 @@ func NewSupervisor(cfg Config) *Supervisor {
 		ctl:     make(chan ctlReq),
 		stopped: make(chan struct{}),
 		changed: make(chan struct{}),
+	}
+}
+
+// SetReceiveHandler installs the function that gets every "receive" line from
+// signal-cli (see ClientOptions.OnReceive). nil removes it.
+func (s *Supervisor) SetReceiveHandler(f func(line []byte)) {
+	if f == nil {
+		s.onReceive.Store(nil)
+		return
+	}
+	s.onReceive.Store(&f)
+}
+
+func (s *Supervisor) receive(line []byte) {
+	if f := s.onReceive.Load(); f != nil {
+		(*f)(line)
 	}
 }
 
@@ -540,7 +559,7 @@ func (s *Supervisor) start(ctx context.Context) (*child, error) {
 		close(ch.exited)
 	}()
 	go s.logStderr(errR)
-	ch.client = NewClient(outR, inW, ClientOptions{MaxLine: s.cfg.MaxLine, Logf: s.cfg.Logf})
+	ch.client = NewClient(outR, inW, ClientOptions{MaxLine: s.cfg.MaxLine, Logf: s.cfg.Logf, OnReceive: s.receive})
 
 	vctx, cancel := context.WithTimeout(ctx, s.cfg.StartTimeout)
 	defer cancel()
