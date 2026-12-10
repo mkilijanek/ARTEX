@@ -24,7 +24,12 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
+import { ExportMenu } from "@/components/export-menu";
+import { toast } from "sonner";
+
 import { api } from "@/lib/api";
+import { coverageCsv, coverageJson } from "@/lib/coverage-export";
+import { buildGraphSvg, downloadText, exportFileName, MIME, type SvgNode } from "@/lib/data-export";
 import type { CoverageAssetRef, CoverageAssetRefs, CoverageGraphEdge, CoverageGraphNode } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -631,6 +636,38 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
     if (selectedFoldId != null && !selectedFold) setSelectedFoldId(null);
   }, [selectedFoldId, selectedFold]);
 
+  // Exports use exactly the data the graph is built from (CSV/JSON: full node/edge set; SVG: the visible layout).
+  const exportData = (format: "csv" | "json" | "svg") => {
+    if (!data) return;
+    try {
+      const name = (ext: string) => exportFileName(`task-${taskId}-coverage`, ext);
+      if (format === "csv") downloadText(coverageCsv(data.nodes, data.edges, { bom: true }), name("csv"), MIME.csv);
+      else if (format === "json") downloadText(coverageJson(taskId, data.nodes, data.edges), name("json"), MIME.json);
+      else {
+        const graph = graphRef.current;
+        if (!graph || graph.destroyed) throw new Error("graph is not ready");
+        const svgNodes: SvgNode[] = [];
+        for (const n of gDataRef.current.nodes) {
+          const [x, y] = graph.getElementPosition(n.id) as number[];
+          svgNodes.push({
+            id: n.id,
+            x,
+            y,
+            size: n.size,
+            fill: nodeFill(n),
+            stroke: nodeStroke(n),
+            strokeWidth: n.fold || !n.inScope ? 1 : 1.5,
+            dashed: n.fold || !n.inScope,
+            label: n.lbl,
+          });
+        }
+        downloadText(buildGraphSvg(svgNodes, gDataRef.current.edges, { title: `Task ${taskId} asset coverage` }), name("svg"), MIME.svg);
+      }
+    } catch (reason) {
+      toast.error(`Export failed: ${String((reason as Error)?.message ?? reason)}`);
+    }
+  };
+
   const total = data?.nodes.length ?? 0;
   const tested = data?.nodes.filter((n) => n.in_scope && n.tested).length ?? 0;
   const inScope = data?.nodes.filter((n) => n.in_scope).length ?? 0;
@@ -656,9 +693,20 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
           ) : (
             <span className="text-muted-foreground">{loading ? "Loading…" : "No in-scope assets yet (anchor the task scope first)"}</span>
           )}
-          <Button variant="ghost" size="icon" className="size-6" onClick={fetchGraph} title="Refresh">
-            <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
-          </Button>
+          <div className="flex items-center gap-1">
+            <ExportMenu
+              className="h-6 px-2 text-xs"
+              disabled={total === 0}
+              items={[
+                { label: "Export CSV (nodes + edges)", onSelect: () => exportData("csv") },
+                { label: "Export JSON", onSelect: () => exportData("json") },
+                { label: "Export SVG (current graph)", onSelect: () => exportData("svg") },
+              ]}
+            />
+            <Button variant="ghost" size="icon" className="size-6" onClick={fetchGraph} title="Refresh">
+              <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
+            </Button>
+          </div>
         </div>
         <div className="flex flex-wrap gap-x-3 gap-y-1.5">
           {(Object.keys(kindMeta) as Kind[]).map((k) => {
