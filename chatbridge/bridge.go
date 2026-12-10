@@ -44,6 +44,9 @@ type Update struct {
 	// Text is the message text. Empty for updates that carry no text (stickers,
 	// photos, joins); those are ignored.
 	Text string
+	// TooLong is set instead of Text when the message exceeded the chat app's
+	// inbound limit and was not delivered; the router answers once.
+	TooLong bool
 	// Date is when the chat app received the message. A button press has no
 	// date of its own; it is zero there.
 	Date time.Time
@@ -97,6 +100,13 @@ type Transport interface {
 	// Send delivers a plain-text reply to a chat. Transports truncate text
 	// that exceeds the chat app's message limit.
 	Send(ctx context.Context, cfg map[string]any, chatID, text string) error
+}
+
+// Interactive is the optional capability of a chat app with buttons under a
+// message (Telegram). A transport without it (Signal) gets commands and plain
+// text only; the runner never asks it for a button.
+type Interactive interface {
+	Transport
 	// SendButtons sends a plain-text message with rows of buttons and
 	// returns the id of the message.
 	SendButtons(ctx context.Context, cfg map[string]any, chatID, text string, rows [][]Button) (string, error)
@@ -108,8 +118,16 @@ type Transport interface {
 	AnswerCallback(ctx context.Context, cfg map[string]any, callbackID, text string) error
 }
 
+// RouterConfigurer is the optional hook of a transport that needs its Router
+// set up differently from the default: silent strangers, an inbound rate
+// limit. It runs when the runner builds the router for a configuration.
+type RouterConfigurer interface {
+	ConfigureRouter(r *Router, cfg map[string]any)
+}
+
 var registry = map[string]Transport{
 	KindTelegram: telegramTransport{},
+	KindSignal:   signalTransport{},
 }
 
 // Get returns the transport of a kind.

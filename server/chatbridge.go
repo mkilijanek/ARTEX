@@ -132,6 +132,19 @@ func (r *chatBridgeRunner) Status(kind string) chatBridgeStatus {
 	return out
 }
 
+// Unknown lists the senders a silent bridge turned away, newest first. It is
+// empty for a bridge that is off or answers strangers with a refusal.
+func (r *chatBridgeRunner) Unknown(kind string) []chatbridge.UnknownSender {
+	if r == nil {
+		return nil
+	}
+	st := r.get(kind)
+	r.mu.Lock()
+	router := st.router
+	r.mu.Unlock()
+	return router.Unknown()
+}
+
 // Reload makes the loop of kind re-read its configuration now, interrupting
 // a poll in flight.
 func (r *chatBridgeRunner) Reload(kind string) {
@@ -228,6 +241,9 @@ func (r *chatBridgeRunner) step(ctx context.Context, kind string) time.Duration 
 		prev := router
 		h := r.handlers(kind)
 		router = &chatbridge.Router{BotUserName: me.UserName, Commands: h.Commands, Text: h.Text, Callback: h.Callback}
+		if c, ok := tr.(chatbridge.RouterConfigurer); ok {
+			c.ConfigureRouter(router, cfg)
+		}
 		if prevBot != nil && prevBot.ID == me.ID {
 			// Same bot, new settings: chats it already refused stay refused.
 			router.KeepRefusals(prev)
@@ -236,7 +252,12 @@ func (r *chatBridgeRunner) step(ctx context.Context, kind string) time.Duration 
 		st.sig, st.router = sig, router
 		st.status.Bot = &me
 		r.mu.Unlock()
-		log.Printf("%s online as @%s, %d allowed chat(s), %d allowed group user(s)", tag, me.UserName, len(b.AllowedChats), len(b.AllowedUsers))
+		if me.UserName != "" {
+			log.Printf("%s online as @%s, %d allowed chat(s), %d allowed group user(s)", tag, me.UserName, len(b.AllowedChats), len(b.AllowedUsers))
+		} else {
+			// No bot name (Signal): the identity is the masked account.
+			log.Printf("%s online as %s, %d allowed chat(s)", tag, me.ID, len(b.AllowedChats))
+		}
 	}
 
 	pollCtx, cancel := context.WithCancel(ctx)
@@ -306,26 +327,53 @@ func (r *chatBridgeRunner) step(ctx context.Context, kind string) time.Duration 
 			continue
 		}
 		decision, reply := router.Route(ctx, kind, acc, u)
+		// Signal ids are account UUIDs and a sender's name is its own claim:
+		// neither goes to the log in full (chatBridgeLogID).
+		chat, user := chatBridgeLogID(kind, u.ChatID), chatBridgeLogID(kind, u.UserID)
 		switch decision {
 		case chatbridge.DecisionRefused:
-			log.Printf("%s refused chat %s (%q, user %s @%q): not allowed", tag, u.ChatID, u.ChatType, u.UserID, u.UserName)
+			log.Printf("%s refused chat %s (%q, user %s%s): not allowed", tag, chat, u.ChatType, user, chatBridgeLogName(kind, u.UserName))
+		case chatbridge.DecisionMuted:
+			// Silent strangers: counted in the unknown-sender list, not logged per message.
 		case chatbridge.DecisionStale:
-			log.Printf("%s dropped a message from chat %s sent %s ago (older than %s)", tag, u.ChatID, now.Sub(u.Date).Round(time.Second), chatbridge.MaxUpdateAge)
+			log.Printf("%s dropped a message from chat %s sent %s ago (older than %s)", tag, chat, now.Sub(u.Date).Round(time.Second), chatbridge.MaxUpdateAge)
+		case chatbridge.DecisionLimited:
+			log.Printf("%s rate limit: dropped a message from chat %s", tag, chat)
 		case chatbridge.DecisionHandled:
 			// The message text is not logged: it can carry anything the
 			// operator typed, including target details.
-			log.Printf("%s handled a message in chat %s from user %s", tag, u.ChatID, u.UserID)
+			log.Printf("%s handled a message in chat %s from user %s", tag, chat, user)
 		}
 		if reply == "" {
 			continue
 		}
 		sendCtx, cancelSend := context.WithTimeout(ctx, chatBridgeSendWait)
 		if err := tr.Send(sendCtx, cfg, u.ChatID, reply); err != nil {
-			log.Printf("%s reply to chat %s failed: %v", tag, u.ChatID, err)
+			log.Printf("%s reply to chat %s failed: %v", tag, chat, err)
 		}
 		cancelSend()
 	}
 	return 0
+}
+
+// chatBridgeLogID is an id as it may appear in a log. Telegram ids are chat
+// numbers; a Signal id is an account UUID and is cut to its last four
+// characters.
+func chatBridgeLogID(kind, id string) string {
+	if kind == chatbridge.KindTelegram || len(id) <= 4 {
+		return id
+	}
+	return "…" + id[len(id)-4:]
+}
+
+// chatBridgeLogName is the sender's display name for a log line, with a space
+// and an @ in front. Only Telegram's is logged: a Signal profile name is
+// personal data the sender chose and nobody needs it in a log.
+func chatBridgeLogName(kind, name string) string {
+	if kind != chatbridge.KindTelegram || name == "" {
+		return ""
+	}
+	return fmt.Sprintf(" @%q", name)
 }
 
 // errChatBridgeGone reports that a message has nowhere to go any more.
@@ -392,8 +440,13 @@ func (r *chatBridgeRunner) Deliver(ctx context.Context, req chatbridge.Request, 
 
 // handleCallback routes a button press, answers it (which also stops the
 // spinner on the button) and applies the edit the handler asked for.
-func (r *chatBridgeRunner) handleCallback(ctx context.Context, tr chatbridge.Transport, cfg map[string]any, router *chatbridge.Router, acc chatbridge.Access, kind string, u chatbridge.Update) {
+func (r *chatBridgeRunner) handleCallback(ctx context.Context, trans chatbridge.Transport, cfg map[string]any, router *chatbridge.Router, acc chatbridge.Access, kind string, u chatbridge.Update) {
 	tag := chatBridgeLogTag(kind)
+	tr, ok := trans.(chatbridge.Interactive)
+	if !ok {
+		// A transport without buttons never produces a press; ignore one.
+		return
+	}
 	decision, reply := router.RouteCallback(ctx, kind, acc, u)
 	if decision == chatbridge.DecisionRefused {
 		log.Printf("%s refused a button press in chat %s (%q, user %s @%q): not allowed", tag, u.ChatID, u.ChatType, u.UserID, u.UserName)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -50,7 +51,12 @@ type chatBridgeDTO struct {
 	ShareText    bool             `json:"share_text"`
 	SecretKeys   []string         `json:"secret_keys"`
 	Status       chatBridgeStatus `json:"status"`
-	UpdatedAt    *time.Time       `json:"updated_at,omitempty"`
+	// UnknownSenders are the senders a silent bridge (Signal) turned away
+	// since it started, newest first, minus those allowed since. The id is the
+	// full account UUID so the operator can allow it; the route is
+	// administrator-only. Empty for a bridge that answers strangers.
+	UnknownSenders []chatbridge.UnknownSender `json:"unknown_senders"`
+	UpdatedAt      *time.Time                 `json:"updated_at,omitempty"`
 }
 
 type chatBridgeRequest struct {
@@ -70,9 +76,16 @@ func (s *Server) chatBridgeDTO(kind string, b *db.ChatBridge) chatBridgeDTO {
 		AllowedUsers: []string{},
 		SecretKeys:   tr.SecretKeys(),
 		Status:       s.chatBridges.Status(kind),
+
+		UnknownSenders: []chatbridge.UnknownSender{},
 	}
 	if b == nil {
 		return out
+	}
+	for _, u := range s.chatBridges.Unknown(kind) {
+		if !slices.Contains(b.AllowedChats, u.ID) {
+			out.UnknownSenders = append(out.UnknownSenders, u)
+		}
 	}
 	var cfg map[string]any
 	_ = json.Unmarshal(b.Config, &cfg)
@@ -174,8 +187,11 @@ func (s *Server) chatBridgeSave(w http.ResponseWriter, r *http.Request) {
 		share = *req.ShareText
 	}
 	// A disabled bridge may hold a partial configuration (the form is saved
-	// before the token is at hand); an enabled one must be complete.
-	if enabled || cfgHas(cfg, tr.SecretKeys()) {
+	// before the token is at hand); an enabled one must be complete. A
+	// transport with no credential has nothing partial: its settings are
+	// checked on every save, so a field meant for another transport is
+	// never stored.
+	if enabled || cfgHas(cfg, tr.SecretKeys()) || len(tr.SecretKeys()) == 0 {
 		if err := tr.Validate(cfg); err != nil {
 			writeErr(w, 400, err.Error())
 			return
@@ -211,7 +227,11 @@ func (s *Server) chatBridgeTest(w http.ResponseWriter, r *http.Request) {
 	}
 	b, err := pg.ChatBridgeByKind(r.Context(), tr.Kind())
 	if errors.Is(err, db.ErrChatBridgeNotFound) {
-		writeErr(w, 400, "save the bot token first")
+		if tr.Kind() == chatbridge.KindTelegram {
+			writeErr(w, 400, "save the bot token first")
+		} else {
+			writeErr(w, 400, "save the settings first")
+		}
 		return
 	}
 	if err != nil {
