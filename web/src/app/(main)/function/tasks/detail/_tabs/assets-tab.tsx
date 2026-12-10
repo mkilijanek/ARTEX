@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { ExportMenu } from "@/components/export-menu";
 import { AssetDslSearch } from "@/components/asset-dsl-search";
 import { ScopeTextEditor } from "@/components/scope-text-editor";
 import {
@@ -40,6 +41,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
+import { useAssetsExport } from "@/lib/use-assets-export";
 import { taskAssetSourceLabel } from "@/lib/task-assets";
 import type { Asset, NewAssetType } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -460,6 +462,16 @@ export function AssetsTab({ taskId }: { taskId: string }) {
     </Button>
   );
 
+  // Export covers every row matching the current type tab and search, not just the visible page.
+  const fetchExportPage = React.useCallback(
+    (limit: number, offset: number) => {
+      const dsl = query.trim();
+      return dsl ? api.searchTaskAssets(taskId, dsl, tab, limit, offset) : api.taskAssets(taskId, tab, limit, offset);
+    },
+    [query, tab, taskId],
+  );
+  const assetsExport = useAssetsExport(fetchExportPage, `task-${taskId}-assets-${tab}`);
+
   const commonCardProps = { loaded, onPage: setPage, onSize: setSize, page, size, total };
   const totalAll = TABS.reduce((sum, item) => sum + (counts[item.key] ?? 0), 0);
 
@@ -480,10 +492,20 @@ export function AssetsTab({ taskId }: { taskId: string }) {
           <h2 className="font-medium text-sm">Test assets</h2>
           <p className="text-muted-foreground text-xs">This task is linked to {totalAll} assets in total</p>
         </div>
-        <Button size="sm" onClick={() => setAddOpen(true)}>
-          <PlusIcon data-icon="inline-start" />
-          Add test assets
-        </Button>
+        <div className="flex items-center gap-2">
+          <ExportMenu
+            busy={assetsExport.busy}
+            busyLabel={assetsExport.progress}
+            items={[
+              { label: "Export CSV (all matching rows)", onSelect: () => void assetsExport.run("csv") },
+              { label: "Export JSON (all matching rows)", onSelect: () => void assetsExport.run("json") },
+            ]}
+          />
+          <Button size="sm" onClick={() => setAddOpen(true)}>
+            <PlusIcon data-icon="inline-start" />
+            Add test assets
+          </Button>
+        </div>
       </div>
 
       <Tabs

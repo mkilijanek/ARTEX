@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: export of the coverage graph and of the assets views
+
+- The task Asset coverage graph has an Export menu: CSV (one file, `record_type` column = `node` or `edge`), JSON
+  (nodes and edges) and a standalone SVG of the current layout. Exactly the data the graph is built from is exported.
+- The task Test assets tab and the global Assets page export all rows matching the current type tab and search (not
+  just the visible page) to CSV or JSON, fetched page by page through the existing list endpoints (same permissions),
+  with progress and an export limit of 50000 rows. Auth secrets and the free-form `extra` field are not exported.
+- Shared helper `web/src/lib/data-export.ts`: RFC 4180 CSV with formula-injection protection (leading `=`, `+`, `-`,
+  `@`, TAB, CR get an apostrophe), indented JSON, escaped SVG, Blob download.
+
 ### Added: local analyst accounts (issue 77, docs/design-analyst-accounts.md)
 
 - Accounts: the existing `ARTEX` account is the single global administrator; the administrator creates analysts (a

@@ -19,6 +19,7 @@ import {
 import { toast } from "sonner";
 
 import { AssetDslSearch } from "@/components/asset-dsl-search";
+import { ExportMenu } from "@/components/export-menu";
 import { ScopeTextEditor } from "@/components/scope-text-editor";
 import {
   AlertDialog,
@@ -60,6 +61,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
+import { useAssetsExport } from "@/lib/use-assets-export";
 import type { Asset, Company, CompanyScopeRule } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -302,6 +304,16 @@ export default function AssetsPage() {
   const currentRows = tabData(tab);
   const slice = <T,>(list: T[]) => list;
 
+  // Export covers every row matching the current type tab and search, not just the visible page.
+  const fetchExportPage = React.useCallback(
+    (limit: number, offset: number) => {
+      const dsl = query.trim();
+      return dsl ? api.searchAssets(dsl, tab, limit, offset) : api.assets(tab, limit, offset);
+    },
+    [query, tab],
+  );
+  const assetsExport = useAssetsExport(fetchExportPage, `assets-${tab}`);
+
   const searchBox = (
     <AssetDslSearch
       query={query}
@@ -327,6 +339,15 @@ export default function AssetsPage() {
               <Trash2Icon className="size-3.5" /> Delete selected ({selected.size})
             </Button>
           )}
+          <ExportMenu
+            disabled={tab === "company"}
+            busy={assetsExport.busy}
+            busyLabel={assetsExport.progress}
+            items={[
+              { label: "Export CSV (all matching rows)", onSelect: () => void assetsExport.run("csv") },
+              { label: "Export JSON (all matching rows)", onSelect: () => void assetsExport.run("json") },
+            ]}
+          />
           <Button variant="outline" size="sm" onClick={refresh} disabled={loading}>
             <RefreshCwIcon className={cn("size-4", loading && "animate-spin")} /> Refresh
           </Button>
