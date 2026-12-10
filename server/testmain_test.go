@@ -41,6 +41,14 @@ func TestMain(m *testing.M) {
 		os.Exit(m.Run())
 	}
 	defer conn.Exec(`SELECT pg_advisory_unlock(7337741002)`) //nolint:errcheck
+	// The legacy token that signJWT issues is accepted for the administrator row only: seed it (migrations run
+	// when the manager opens the database).
+	if dir, err := os.MkdirTemp("", "artex-server-test-"); err == nil {
+		if mgr, err := NewManager(dir, "", dsn); err == nil {
+			_ = seedTestAdmin(mgr.pg)
+			mgr.Close()
+		}
+	}
 	os.Exit(m.Run())
 }
 

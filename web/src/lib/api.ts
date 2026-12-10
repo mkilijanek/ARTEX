@@ -3,8 +3,10 @@
 // a few fields the backend serializes differently (e.g. created_at as a unix int)
 // are passed through and formatted at the call site.
 
+import { classifyHttpFailure, loginPayload } from "@/lib/access";
 import type { ASMArtifact, ASMRun, ASMSchedule, StartRunResult } from "@/lib/asm";
 import { parseStartRun } from "@/lib/asm";
+import type { Me } from "@/lib/auth";
 import type { ChatMention } from "@/lib/chat-mentions";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
@@ -21,8 +23,6 @@ import type {
   Asset,
   AssetInterceptRule,
   AssetInterceptRuleInput,
-  TaskCredential,
-  TaskCredentialInput,
   Audit,
   BatchCategoryItem,
   BatchControlItem,
@@ -36,34 +36,29 @@ import type {
   Conversation,
   ConvTokenSummary,
   CoverageAssetRefs,
-  SignalAccountStatus,
-  SignalConfirmRequest,
-  SignalGroups,
-  SignalLinkRequest,
-  SignalLinkURI,
   CoverageGraphData,
   DailyTokenBucket,
   DeleteTaskOptions,
   DeleteTaskResult,
+  DetectionCoverage,
+  DetectionRule,
+  DetectionStatusInfo,
   Edge,
   EvidenceBodyPreview,
   ExplorationNodePage,
   ExplorationNodeQuery,
   Finding,
   FindingAssetTree,
+  FindingComment,
+  FindingCommentsPage,
   FindingDeepenResponse,
+  FindingDetection,
   FindingGroupsPage,
   FindingQuery,
-  DetectionCoverage,
-  DetectionRule,
-  DetectionStatusInfo,
-  FindingDetection,
   FindingRetest,
   FindingStats,
   FindingStatus,
   FindingsPage,
-  FindingComment,
-  FindingCommentsPage,
   FindingTraffic,
   FindingTrafficDetail,
   IntentAsset,
@@ -89,11 +84,19 @@ import type {
   NotificationDelivery,
   NotificationFilter,
   NotificationMeta,
+  OptionAgent,
+  OptionLLMProfile,
+  OptionsSummary,
   PromptVar,
   PromptVersion,
   SessionTokenUsage,
   Settings,
   Severity,
+  SignalAccountStatus,
+  SignalConfirmRequest,
+  SignalGroups,
+  SignalLinkRequest,
+  SignalLinkURI,
   SkillCall,
   SkillItem,
   SSProject,
@@ -106,6 +109,8 @@ import type {
   TaskAssetScopeMutation,
   TaskCategory,
   TaskConstraint,
+  TaskCredential,
+  TaskCredentialInput,
   TaskGoal,
   TaskLLMResolutions,
   TaskNode,
@@ -121,6 +126,8 @@ import type {
   TrafficHost,
   TrafficResp,
   UsageStats,
+  UserAccount,
+  UsersResponse,
   WorkspaceFile,
   WorkspaceListing,
 } from "@/lib/types";
@@ -137,6 +144,11 @@ function logoutOnUnauthorized() {
     document.cookie = "artex_token=; path=/; max-age=0";
     window.location.href = "/login";
   }
+}
+
+// announceAccessFailure tells the app shell about a 403 that needs a UI reaction (a toast, the change-password dialog).
+function announceAccessFailure(kind: "forbidden_role" | "password_change_required") {
+  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("artex:access", { detail: kind }));
 }
 
 export async function http<T>(path: string, init?: RequestInit): Promise<T> {
@@ -157,15 +169,25 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   if (!r.ok) {
     const fallback = `${init?.method ?? "GET"} ${path}: ${r.status}`;
     let message = fallback;
+    let payload: unknown = null;
     try {
-      const payload = (await r.json()) as { error?: unknown };
-      if (typeof payload.error === "string" && payload.error.trim()) {
-        message = payload.error.trim();
+      payload = await r.json();
+      const err = (payload as { error?: unknown }).error;
+      if (typeof err === "string" && err.trim()) {
+        message = err.trim();
       }
     } catch {
       // Keep the status-based fallback for empty or non-JSON error responses.
     }
-    throw new Error(message);
+    // 403 is not 401: the session stays. forbidden_role is an admin-only action, password_change_required
+    // asks for the change-password dialog; any other 403 is a business rule of the handler.
+    const failure = classifyHttpFailure(r.status, payload);
+    if (failure === "forbidden_role" || failure === "password_change_required") announceAccessFailure(failure);
+    const error = new Error(message) as Error & { status?: number; code?: string };
+    error.status = r.status;
+    const code = (payload as { code?: unknown } | null)?.code;
+    if (typeof code === "string") error.code = code;
+    throw error;
   }
   if (r.status === 204) return undefined as T;
   return r.json();
@@ -283,11 +305,32 @@ export const api = {
 
   // ---- auth ----
   authStatus: () => get<{ initialized: boolean }>("/auth/status"),
-  login: (username: string, password: string) => post<{ token: string }>("/auth/login", { username, password }),
+  login: (username: string, password: string) =>
+    post<{ token: string; must_change_password?: boolean }>("/auth/login", loginPayload(username, password)),
+  me: () => get<Me>("/auth/me"),
   initPassword: (password: string, setupToken: string) =>
     post<{ token: string }>("/auth/init", { password, setup_token: setupToken }),
   changePassword: (oldPassword: string, newPassword: string) =>
-    post<{ ok: boolean }>("/auth/change-password", { old_password: oldPassword, new_password: newPassword }),
+    post<{ ok: boolean; token?: string }>("/auth/change-password", { old_password: oldPassword, new_password: newPassword }),
+
+  // ---- accounts (administrator) ----
+  users: () => get<UsersResponse>("/users"),
+  createUser: (input: { username: string; display_name?: string; password?: string }) =>
+    post<{ user: UserAccount; temporary_password?: string }>("/users", input),
+  updateUser: (id: string, patchBody: { display_name?: string; disabled?: boolean }) =>
+    patch<{ user: UserAccount; sessions_ended: number }>(`/users/${encodeURIComponent(id)}`, patchBody),
+  resetUserPassword: (id: string, password?: string) =>
+    post<{ user: UserAccount; sessions_ended: number; temporary_password?: string }>(
+      `/users/${encodeURIComponent(id)}/password`,
+      password ? { password } : {},
+    ),
+  deleteUser: (id: string) => del<{ ok: boolean; sessions_ended: number }>(`/users/${encodeURIComponent(id)}`),
+
+  // ---- secret-free options for the Functions pages (any account) ----
+  optionsLlmProfiles: () =>
+    get<{ profiles: OptionLLMProfile[] }>("/options/llm-profiles").then((r) => arr(r.profiles)),
+  optionsAgents: () => get<{ agents: OptionAgent[] }>("/options/agents").then((r) => arr(r.agents)),
+  optionsSummary: () => get<OptionsSummary>("/options/summary"),
 
   // ---- tasks ----
   tasks: () =>

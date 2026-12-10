@@ -26,15 +26,18 @@ const (
 	findingCommentLogTag          = "[finding-comments]"
 )
 
-func (s *Server) registerFindingComments(mux *http.ServeMux) {
+func (s *Server) registerFindingComments(rt *router) {
 	base := "/api/exploration/findings/{id}/comments"
-	mux.HandleFunc("GET "+base, s.listFindingComments)
-	mux.HandleFunc("POST "+base, s.createFindingComment)
+	rt.Route("GET "+base, routeAny, s.listFindingComments)
+	rt.Route("POST "+base, routeAny, s.createFindingComment)
 }
 
 type findingCommentAuthorJSON struct {
 	Kind    string `json:"kind"`
 	Subject string `json:"subject"`
+	// DisplayName is the display name of the account the subject names, resolved at read time (names are never
+	// reused, so a subject always means the same account). Empty when the subject has no account row.
+	DisplayName string `json:"display_name,omitempty"`
 }
 
 type findingCommentJSON struct {
@@ -87,8 +90,15 @@ func (s *Server) listFindingComments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := make([]findingCommentJSON, 0, len(items))
+	subjects := make([]string, 0, len(items))
 	for _, c := range items {
-		out = append(out, findingCommentToJSON(c))
+		subjects = append(subjects, c.AuthorSubject)
+	}
+	names := pg.UserDisplayNames(r.Context(), subjects)
+	for _, c := range items {
+		j := findingCommentToJSON(c)
+		j.Author.DisplayName = names[strings.ToLower(c.AuthorSubject)]
+		out = append(out, j)
 	}
 	writeJSON(w, 200, map[string]any{
 		"comments":       out,
@@ -188,5 +198,7 @@ func (s *Server) createFindingComment(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("%s created finding=%d comment=%d author=%s/%s runes=%d",
 		findingCommentLogTag, c.FindingID, c.ID, c.AuthorKind, c.AuthorSubject, utf8.RuneCountInString(c.Body))
-	writeJSON(w, 201, map[string]any{"comment": findingCommentToJSON(c)})
+	j := findingCommentToJSON(c)
+	j.Author.DisplayName = pg.UserDisplayNames(r.Context(), []string{c.AuthorSubject})[strings.ToLower(c.AuthorSubject)]
+	writeJSON(w, 201, map[string]any{"comment": j})
 }

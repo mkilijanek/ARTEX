@@ -42,20 +42,20 @@ func (s *Server) asmRoute(h http.HandlerFunc) http.HandlerFunc {
 	})
 }
 
-func (s *Server) registerASMRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/asm/schedules", s.asmRoute(s.asmListSchedules))
-	mux.HandleFunc("POST /api/asm/schedules", s.asmRoute(s.asmCreateSchedule))
-	mux.HandleFunc("GET /api/asm/schedules/{id}", s.asmRoute(s.asmGetSchedule))
-	mux.HandleFunc("PATCH /api/asm/schedules/{id}", s.asmRoute(s.asmUpdateSchedule))
-	mux.HandleFunc("DELETE /api/asm/schedules/{id}", s.asmRoute(s.asmDeleteSchedule))
-	mux.HandleFunc("PUT /api/asm/schedules/{id}/inventory", s.asmRoute(s.asmPutInventory))
-	mux.HandleFunc("DELETE /api/asm/schedules/{id}/inventory", s.asmRoute(s.asmDeleteInventory))
-	mux.HandleFunc("GET /api/asm/schedules/{id}/runs", s.asmRoute(s.asmListRuns))
-	mux.HandleFunc("POST /api/asm/schedules/{id}/runs", s.asmRoute(s.asmStartRun))
-	mux.HandleFunc("GET /api/asm/runs/{id}", s.asmRoute(s.asmGetRun))
-	mux.HandleFunc("GET /api/asm/runs/{id}/artifacts", s.asmRoute(s.asmListArtifacts))
-	mux.HandleFunc("GET /api/asm/runs/{id}/artifacts.zip", s.asmRoute(s.asmDownloadArtifactsZip))
-	mux.HandleFunc("GET /api/asm/runs/{id}/artifacts/{name}", s.asmRoute(s.asmDownloadArtifact))
+func (s *Server) registerASMRoutes(rt *router) {
+	rt.Route("GET /api/asm/schedules", routeAdmin, s.asmRoute(s.asmListSchedules))
+	rt.Route("POST /api/asm/schedules", routeAdmin, s.asmRoute(s.asmCreateSchedule))
+	rt.Route("GET /api/asm/schedules/{id}", routeAdmin, s.asmRoute(s.asmGetSchedule))
+	rt.Route("PATCH /api/asm/schedules/{id}", routeAdmin, s.asmRoute(s.asmUpdateSchedule))
+	rt.Route("DELETE /api/asm/schedules/{id}", routeAdmin, s.asmRoute(s.asmDeleteSchedule))
+	rt.Route("PUT /api/asm/schedules/{id}/inventory", routeAdmin, s.asmRoute(s.asmPutInventory))
+	rt.Route("DELETE /api/asm/schedules/{id}/inventory", routeAdmin, s.asmRoute(s.asmDeleteInventory))
+	rt.Route("GET /api/asm/schedules/{id}/runs", routeAdmin, s.asmRoute(s.asmListRuns))
+	rt.Route("POST /api/asm/schedules/{id}/runs", routeAdmin, s.asmRoute(s.asmStartRun))
+	rt.Route("GET /api/asm/runs/{id}", routeAdmin, s.asmRoute(s.asmGetRun))
+	rt.Route("GET /api/asm/runs/{id}/artifacts", routeAdmin, s.asmRoute(s.asmListArtifacts))
+	rt.Route("GET /api/asm/runs/{id}/artifacts.zip", routeAdmin, s.asmRoute(s.asmDownloadArtifactsZip))
+	rt.Route("GET /api/asm/runs/{id}/artifacts/{name}", routeAdmin, s.asmRoute(s.asmDownloadArtifact))
 }
 
 // asmScheduleRequest is the body of create and update. On update every field is optional (a PATCH): a missing field

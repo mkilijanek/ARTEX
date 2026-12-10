@@ -58,7 +58,7 @@ import { api } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { isBtwCommand } from "@/lib/side-questions";
-import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile } from "@/lib/types";
+import type { Activity, ChatAttachment, Conversation, OptionAgent as Agent, OptionLLMProfile } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { formatTokens as fmtTokens } from "@/lib/format-tokens";
 
@@ -279,7 +279,7 @@ function LLMProfileRow({
   disabled,
   rightSlot,
 }: {
-  profiles: LLMProfile[];
+  profiles: OptionLLMProfile[];
   selected: number | null;
   onChange: (id: number | null) => void;
   disabled?: boolean;
@@ -364,7 +364,7 @@ function DraftChat({
   onStarted,
 }: {
   agents: Agent[];
-  profiles: LLMProfile[];
+  profiles: OptionLLMProfile[];
   onStarted: (c: Conversation, pending?: { input?: string; attachments?: ChatAttachment[] }) => void;
 }) {
   const [agentKey, setAgentKey] = React.useState("");
@@ -481,7 +481,7 @@ function ChatView({
 }: {
   conv: Conversation;
   agents: Agent[];
-  profiles: LLMProfile[];
+  profiles: OptionLLMProfile[];
   // pending text + already-uploaded attachments handed off from a draft that
   // created this conversation via the paperclip (consumed once, on mount).
   initial?: { input?: string; attachments?: ChatAttachment[] };
@@ -1038,7 +1038,7 @@ function AgentGroupHeader({
 
 export default function ChatPage() {
   const [agents, setAgents] = React.useState<Agent[]>([]);
-  const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
+  const [profiles, setProfiles] = React.useState<OptionLLMProfile[]>([]);
   const [convs, setConvs] = React.useState<Conversation[]>([]);
   const [agentFilter, setAgentFilter] = React.useState<string | null>(null);
   const [selectedId, setSelectedId] = React.useState<number | null>(null);
@@ -1086,13 +1086,13 @@ export default function ChatPage() {
   }, []);
   React.useEffect(() => {
     api
-      .agents()
+      .optionsAgents()
       .then(setAgents)
       .catch(() => {
         /* Agent metadata is optional for rendering an existing conversation. */
       });
     api
-      .llmProfiles()
+      .optionsLlmProfiles()
       .then(setProfiles)
       .catch(() => {
         /* The conversation remains usable without profile labels. */

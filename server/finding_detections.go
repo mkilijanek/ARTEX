@@ -17,15 +17,15 @@ import (
 
 const maxDetectionNotes = 4000
 
-func (s *Server) registerFindingDetections(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/detection/status", s.detectionStatus)
-	mux.HandleFunc("POST /api/exploration/findings/{id}/detections", s.startFindingDetection)
-	mux.HandleFunc("GET /api/exploration/findings/{id}/detections", s.listFindingDetections)
-	mux.HandleFunc("GET /api/exploration/findings/{id}/detection-rules", s.listFindingDetectionRules)
-	mux.HandleFunc("GET /api/exploration/detections/{id}", s.getFindingDetection)
-	mux.HandleFunc("GET /api/exploration/detections/{id}/rules", s.listDetectionRuns)
-	mux.HandleFunc("POST /api/exploration/detections/{id}/stop", s.stopFindingDetection)
-	mux.HandleFunc("DELETE /api/exploration/detections/{id}", s.deleteFindingDetection)
+func (s *Server) registerFindingDetections(rt *router) {
+	rt.Route("GET /api/detection/status", routeAny, s.detectionStatus)
+	rt.Route("POST /api/exploration/findings/{id}/detections", routeAny, s.startFindingDetection)
+	rt.Route("GET /api/exploration/findings/{id}/detections", routeAny, s.listFindingDetections)
+	rt.Route("GET /api/exploration/findings/{id}/detection-rules", routeAny, s.listFindingDetectionRules)
+	rt.Route("GET /api/exploration/detections/{id}", routeAny, s.getFindingDetection)
+	rt.Route("GET /api/exploration/detections/{id}/rules", routeAny, s.listDetectionRuns)
+	rt.Route("POST /api/exploration/detections/{id}/stop", routeAny, s.stopFindingDetection)
+	rt.Route("DELETE /api/exploration/detections/{id}", routeAny, s.deleteFindingDetection)
 }
 
 // detectionStatus reports the switch, the concurrency, the profile a start would use (or why none resolves) and the

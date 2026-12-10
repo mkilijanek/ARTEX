@@ -51,20 +51,20 @@ func newWsFixture(t *testing.T) *wsFixture {
 
 func (f *wsFixture) get(h http.HandlerFunc, path string, q string) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
-	h(w, httptest.NewRequest("GET", path+"?path="+url.QueryEscape(q), nil))
+	h(w, adminReq(httptest.NewRequest("GET", path+"?path="+url.QueryEscape(q), nil)))
 	return w
 }
 
 func (f *wsFixture) del(q string) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
-	f.s.wsDelete(w, httptest.NewRequest("DELETE", "/api/workspace/delete?path="+url.QueryEscape(q), nil))
+	f.s.wsDelete(w, adminReq(httptest.NewRequest("DELETE", "/api/workspace/delete?path="+url.QueryEscape(q), nil)))
 	return w
 }
 
 func (f *wsFixture) post(h http.HandlerFunc, body map[string]string) *httptest.ResponseRecorder {
 	b, _ := json.Marshal(body)
 	w := httptest.NewRecorder()
-	h(w, httptest.NewRequest("POST", "/x", bytes.NewReader(b)))
+	h(w, adminReq(httptest.NewRequest("POST", "/x", bytes.NewReader(b))))
 	return w
 }
 
@@ -74,7 +74,7 @@ func (f *wsFixture) upload(dir, name, content string) *httptest.ResponseRecorder
 	fw, _ := mw.CreateFormFile("file", name)
 	fw.Write([]byte(content))
 	mw.Close()
-	r := httptest.NewRequest("POST", "/api/workspace/upload?path="+url.QueryEscape(dir), &buf)
+	r := adminReq(httptest.NewRequest("POST", "/api/workspace/upload?path="+url.QueryEscape(dir), &buf))
 	r.Header.Set("Content-Type", mw.FormDataContentType())
 	w := httptest.NewRecorder()
 	f.s.wsUpload(w, r)

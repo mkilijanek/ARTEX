@@ -18,10 +18,10 @@ import {
   ComboboxValue,
 } from "@/components/ui/combobox";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import type { LLMProfile } from "@/lib/types";
+import type { OptionLLMProfile } from "@/lib/types";
 
 interface TaskLLMProfileChainProps {
-  profiles: LLMProfile[];
+  profiles: OptionLLMProfile[];
   value: string[];
   onValueChange: (value: string[]) => void;
   activeProfileId?: string;

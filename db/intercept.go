@@ -40,6 +40,9 @@ type InterceptPending struct {
 	Reason         string          `json:"reason"` // rule message or model decision reason (prefixed with [Model])
 	DecidedAt      *time.Time      `json:"decided_at"`
 	CreatedAt      time.Time       `json:"created_at"`
+	// Redacted is set by the API, never stored: the content of the item was withheld from the caller (an analyst
+	// reading an approval of a platform tool, docs/design-analyst-accounts.md section 3.6).
+	Redacted bool `json:"redacted,omitempty"`
 }
 
 const interceptRuleCols = `id, name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action, created_at, updated_at`

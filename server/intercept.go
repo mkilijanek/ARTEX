@@ -222,6 +222,7 @@ func (s *Server) interceptListPending(w http.ResponseWriter, r *http.Request) {
 	if pending == nil {
 		pending = []db.InterceptPending{}
 	}
+	redactPendingList(r, pending)
 	writeJSON(w, 200, map[string]any{"pending": pending})
 }
 
@@ -244,6 +245,7 @@ func (s *Server) interceptGetOne(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not found")
 		return
 	}
+	redactPending(r, p)
 	writeJSON(w, 200, p)
 }
 
@@ -272,6 +274,7 @@ func (s *Server) interceptListTaskItems(w http.ResponseWriter, r *http.Request) 
 		if items == nil {
 			items = []db.InterceptApprovalRow{}
 		}
+		redactApprovalRows(r, items)
 		writeJSON(w, 200, map[string]any{"items": items, "total": len(items)})
 		return
 	}
@@ -284,6 +287,7 @@ func (s *Server) interceptListTaskItems(w http.ResponseWriter, r *http.Request) 
 	if items == nil {
 		items = []db.InterceptApprovalRow{}
 	}
+	redactApprovalRows(r, items)
 	writeJSON(w, 200, map[string]any{"items": items, "total": total, "page": page, "page_size": size})
 }
 
@@ -368,6 +372,23 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 	if req.Decision != "allowed" && req.Decision != "denied" {
 		writeErr(w, 400, "decision must be allowed or denied")
 		return
+	}
+	// A platform-tool approval is decided by the administrator only, by the tool name stored on the row, whoever
+	// started the session. A pending row that cannot be read is not decided by a non-admin either.
+	if !seesPlatformApprovals(r) {
+		pg := s.pg(w)
+		if pg == nil {
+			return
+		}
+		p, err := pg.GetInterceptPending(id)
+		if err != nil {
+			writeErr(w, 503, errDataSourceUnavailable)
+			return
+		}
+		if p != nil && isPlatformApprovalTool(p.ToolName) {
+			refuseRole(w)
+			return
+		}
 	}
 	if err := s.m.interceptor.Decide(id, req.Decision == "allowed", intercept.Actor{Via: intercept.ViaWeb}); err != nil {
 		if errors.Is(err, intercept.ErrAlreadyDecided) {
@@ -529,6 +550,7 @@ func (s *Server) interceptDetail(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not found")
 		return
 	}
+	redactDetail(r, detail)
 	writeJSON(w, 200, detail)
 }
 
@@ -542,6 +564,18 @@ func (s *Server) interceptExecution(w http.ResponseWriter, r *http.Request) {
 	if !ok || id <= 0 {
 		writeErr(w, 400, "bad approval id")
 		return
+	}
+	if !seesPlatformApprovals(r) {
+		// The recorded call and its result of a platform tool are its whole definition: not for an analyst.
+		row, err := pg.GetInterceptPending(id)
+		if err != nil {
+			writeErr(w, 503, errDataSourceUnavailable)
+			return
+		}
+		if row != nil && isPlatformApprovalTool(row.ToolName) {
+			writeJSON(w, 200, map[string]any{"redacted": true, "items": []any{}})
+			return
+		}
 	}
 	target, err := pg.GetInterceptExecution(id)
 	if errors.Is(err, db.ErrInterceptTaskDeleted) || errors.Is(err, db.ErrInterceptSessionDeleted) {

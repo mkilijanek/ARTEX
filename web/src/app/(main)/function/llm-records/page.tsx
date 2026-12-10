@@ -45,6 +45,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
+import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
 import type { LLMRecordItem, LLMRecordDetail, LLMTask } from "@/lib/types";
 
@@ -132,6 +133,8 @@ export default function LLMRecordsPage() {
 
   // Recording on/off toggle (settings.llm_record; default off). When off the
   // backend records nothing.
+  // Only the administrator may switch recording; an analyst sees the state read-only (secret-free summary route).
+  const isAdmin = useCurrentUser().role === "admin";
   const [recEnabled, setRecEnabled] = React.useState(false);
   const [recBusy, setRecBusy] = React.useState(false);
 
@@ -166,7 +169,7 @@ export default function LLMRecordsPage() {
   React.useEffect(() => {
     let alive = true;
     api
-      .settings()
+      .optionsSummary()
       .then((s) => { if (alive) setRecEnabled(!!s.llm_record); })
       .catch(() => {});
     return () => { alive = false; };
@@ -327,17 +330,20 @@ export default function LLMRecordsPage() {
 
         {/* Recording on/off — off means no LLM calls are recorded */}
         <div className="flex items-center gap-2 rounded-md border px-2.5 py-1">
-          <Switch
-            id="llm-rec-toggle"
-            size="sm"
-            checked={recEnabled}
-            onCheckedChange={toggleRecording}
-            disabled={recBusy}
-          />
+          {isAdmin && (
+            <Switch
+              id="llm-rec-toggle"
+              size="sm"
+              checked={recEnabled}
+              onCheckedChange={toggleRecording}
+              disabled={recBusy}
+            />
+          )}
           <label
             htmlFor="llm-rec-toggle"
             className={cn(
-              "cursor-pointer text-xs font-medium select-none",
+              "text-xs font-medium select-none",
+              isAdmin && "cursor-pointer",
               recEnabled ? "text-foreground" : "text-muted-foreground",
             )}
           >

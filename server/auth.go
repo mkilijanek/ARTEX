@@ -22,13 +22,14 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/mkilijanek/artex/db"
 )
 
 const (
 	jwtKeyFilename = "jwt.key"
-	authPassKey    = "auth.password_hash"
+	authPassKey    = db.LegacyPasswordSetting
 	jwtTTL         = 7 * 24 * time.Hour
 	keyChars       = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
@@ -450,90 +451,7 @@ func (sub *throttleSubject) throttleSuccess() {
 // loginCompare is bcrypt's check; a variable so tests can count the calls.
 var loginCompare = bcrypt.CompareHashAndPassword
 
-// signJWT issues a 7-day HS256 token for user ARTEX.
-func signJWT(key []byte) (string, error) {
-	return jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
-		Subject:   "ARTEX",
-		ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
-		IssuedAt:  jwt.NewNumericDate(time.Now()),
-	}).SignedString(key)
-}
-
-// verifyJWTSubject is the single validation path: it returns the subject of a
-// valid, non-expired HS256 token. The subject may be empty for a token that
-// carries none; callers that need an identity must check it.
-func verifyJWTSubject(tokenStr string, key []byte) (string, bool) {
-	t, err := jwt.Parse(tokenStr, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method")
-		}
-		return key, nil
-	})
-	if err != nil || !t.Valid {
-		return "", false
-	}
-	sub, err := t.Claims.GetSubject()
-	if err != nil {
-		return "", false
-	}
-	return sub, true
-}
-
-// verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.
-func verifyJWT(tokenStr string, key []byte) bool {
-	_, ok := verifyJWTSubject(tokenStr, key)
-	return ok
-}
-
-type ctxKey int
-
-const operatorSubjectKey ctxKey = iota
-
-// operatorSubject returns the verified JWT subject stored by requireAuth, or ""
-// when the request did not pass through it or the token carried no subject.
-func operatorSubject(r *http.Request) string {
-	sub, _ := r.Context().Value(operatorSubjectKey).(string)
-	return sub
-}
-
-// extractToken reads the JWT from Authorization: Bearer header,
-// artex_token cookie, or ?token= query param (for SSE connections).
-func extractToken(r *http.Request) string {
-	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-		return strings.TrimPrefix(h, "Bearer ")
-	}
-	if c, err := r.Cookie("artex_token"); err == nil && c.Value != "" {
-		return c.Value
-	}
-	return r.URL.Query().Get("token")
-}
-
-// requireAuth wraps h with JWT validation.
-// /api/auth/* and /api/health are exempt.
-func (s *Server) requireAuth(h http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p := r.URL.Path
-		if strings.HasPrefix(p, "/api/auth/") || p == "/api/health" {
-			h.ServeHTTP(w, r)
-			return
-		}
-		tok := extractToken(r)
-		if tok == "" {
-			w.Header().Set("Cache-Control", "no-store")
-			writeErr(w, 401, "Unauthorized")
-			return
-		}
-		sub, ok := verifyJWTSubject(tok, s.jwtKey)
-		if !ok {
-			w.Header().Set("Cache-Control", "no-store")
-			writeErr(w, 401, "token is invalid or expired")
-			return
-		}
-		h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), operatorSubjectKey, sub)))
-	})
-}
-
-// GET /api/auth/status — reports whether the admin password has been initialised.
+// GET /api/auth/status — reports whether the administrator has been initialised (an admin row exists).
 // A read failure must answer 503, not initialized:false: on initialized:false the
 // frontend ships the user to /setup to set a password (login/page.tsx); wrapping a
 // database outage in a 200 pushes the user toward overwriting the existing password.
@@ -542,22 +460,26 @@ func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
-	hash, _, err := pg.GetSetting(authPassKey)
+	_, err := pg.AdminUser(r.Context())
+	if errors.Is(err, db.ErrUserNotFound) {
+		writeJSON(w, 200, map[string]any{"initialized": false})
+		return
+	}
 	if err != nil {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"initialized": hash != ""})
+	writeJSON(w, 200, map[string]any{"initialized": true})
 }
 
-// initSetupToken generates the one-time setup token when no admin password is set
+// initSetupToken generates the one-time setup token when no administrator exists
 // and writes it to the server log. Without it, anyone who can reach the port
 // before the operator could claim the instance through POST /api/auth/init.
 func (s *Server) initSetupToken() {
 	if s.m == nil || s.m.pg == nil {
 		return
 	}
-	if hash, _, err := s.m.pg.GetSetting(authPassKey); err == nil && hash != "" {
+	if _, err := s.m.pg.AdminUser(context.Background()); err == nil {
 		return
 	}
 	buf := make([]byte, 16)
@@ -565,7 +487,7 @@ func (s *Server) initSetupToken() {
 		log.Fatalf("[auth] generate setup token: %v", err)
 	}
 	s.setupToken = hex.EncodeToString(buf)
-	log.Printf("[auth] no admin password is set. Setup token for the /setup page: %s", s.setupToken)
+	log.Printf("[auth] no administrator exists. Setup token for the /setup page: %s", s.setupToken)
 }
 
 // checkSetupToken compares got with the active setup token in constant time.
@@ -576,20 +498,18 @@ func (s *Server) checkSetupToken(got string) bool {
 	return s.setupToken != "" && subtle.ConstantTimeCompare([]byte(got), []byte(s.setupToken)) == 1
 }
 
-// POST /api/auth/init — sets the password for the first time; rejected if already set.
+// POST /api/auth/init — creates the administrator ARTEX with its first password; rejected if one exists.
 // Requires the setup token from the server log.
 func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
-	existing, _, err := pg.GetSetting(authPassKey)
-	if err != nil {
-		writeErr(w, 503, errDataSourceUnavailable)
-		return
-	}
-	if existing != "" {
+	if _, err := pg.AdminUser(r.Context()); err == nil {
 		writeErr(w, 403, "Password is already set")
+		return
+	} else if !errors.Is(err, db.ErrUserNotFound) {
+		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
 	var req struct {
@@ -614,12 +534,14 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "Password encryption failed")
 		return
 	}
-	// INSERT ... ON CONFLICT DO NOTHING instead of an upsert: the GetSetting above is
-	// only a fast-fail path; the real "first-set-only" guarantee rests on the primary
-	// key. bcrypt runs tens of milliseconds, another request may set the password meanwhile, and the read check itself can fail under an outage.
-	inserted, err := pg.InsertSettingIfAbsent(authPassKey, string(hash))
+	// INSERT ... ON CONFLICT DO NOTHING against the partial unique index (one administrator): the AdminUser read
+	// above is only a fast-fail path; the real "first-set-only" guarantee rests on the index. bcrypt runs tens of
+	// milliseconds, another request may create the administrator meanwhile, and the read check itself can fail under
+	// an outage. The legacy password setting is written in the same transaction (one release of dual write).
+	u, inserted, err := pg.CreateAdminIfAbsent(r.Context(), string(hash))
 	if err != nil {
-		writeErr(w, 500, "Save failed: "+err.Error())
+		log.Printf("[auth] create administrator failed: %s", dbErrSummary(err))
+		writeErr(w, 500, "Save failed")
 		return
 	}
 	if !inserted {
@@ -629,7 +551,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	s.setupMu.Lock()
 	s.setupToken = ""
 	s.setupMu.Unlock()
-	tok, err := signJWT(s.jwtKey)
+	tok, err := s.issueToken(u)
 	if err != nil {
 		writeErr(w, 500, "token generation failed")
 		return
@@ -637,18 +559,36 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"token": tok})
 }
 
-// POST /api/auth/change-password — changes the admin password. Requires a valid
-// token (this route is under /api/auth/* which requireAuth exempts, so the token
-// is validated here) AND the current password.
+// GET /api/auth/me — the authoritative current account. The UI takes the role from here, never from the token.
+func (s *Server) authMe(w http.ResponseWriter, r *http.Request) {
+	p := principalOf(r)
+	if p == nil {
+		writeErr(w, 401, "Unauthorized")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, 200, map[string]any{"id": p.ID, "username": p.Username, "display_name": p.DisplayName,
+		"role": p.Role, "must_change_password": p.MustChangePassword})
+}
+
+// POST /api/auth/change-password — changes the password of the CALLING account (taken from the authenticated
+// principal, never from the body). Requires the current password and is throttled like login. On success every other
+// session of the account ends (token_version is bumped) and the response carries a fresh token for this one.
 func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
-	if !verifyJWT(extractToken(r), s.jwtKey) {
-		writeErr(w, 401, "Unauthorized")
-		return
+	// Normally the principal comes from requireAuth; a request that reached the handler without it is
+	// authenticated here (the same function), so this route can never run on an unverified identity.
+	p := principalOf(r)
+	if p == nil {
+		var ok bool
+		if p, ok = s.authenticateRequest(w, r, extractToken(r)); !ok {
+			return
+		}
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	sub, ok := s.admit(w, r)
 	if !ok {
 		return
@@ -668,20 +608,24 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, msg)
 		return
 	}
-	hash, ok, err := pg.GetSetting(authPassKey)
+	if req.NewPassword == req.OldPassword {
+		writeErr(w, 400, "New password must differ from the current one")
+		return
+	}
+	u, err := pg.UserByID(r.Context(), p.ID)
 	if err != nil {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	if !ok || hash == "" {
-		writeErr(w, 403, "Password not initialized; set a password first")
+	if !u.Active() || u.PasswordHash == "" {
+		writeErr(w, 401, "Unauthorized")
 		return
 	}
 	if !sub.reserve(w) {
 		return
 	}
 	defer sub.release()
-	if err := loginCompare([]byte(hash), []byte(req.OldPassword)); err != nil {
+	if err := loginCompare([]byte(u.PasswordHash), []byte(req.OldPassword)); err != nil {
 		sub.throttleFailure()
 		writeErr(w, 401, "Current password is wrong")
 		return
@@ -692,11 +636,24 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "Password encryption failed")
 		return
 	}
-	if err := pg.SetSetting(authPassKey, string(newHash)); err != nil {
-		writeErr(w, 500, "Save failed: "+err.Error())
+	updated, err := pg.ChangeOwnPassword(r.Context(), u.ID, u.PasswordHash, string(newHash))
+	if errors.Is(err, db.ErrPasswordRace) {
+		writeErr(w, 409, "The password was changed meanwhile, retry")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true})
+	if err != nil {
+		log.Printf("[users] password change failed id=%d: %s", u.ID, dbErrSummary(err))
+		writeErr(w, 500, "Save failed")
+		return
+	}
+	s.endSessions(u.ID)
+	tok, err := s.issueToken(updated)
+	if err != nil {
+		writeErr(w, 500, "token generation failed")
+		return
+	}
+	log.Printf("[users] password changed id=%d", u.ID)
+	writeJSON(w, 200, map[string]any{"ok": true, "token": tok})
 }
 
 // POST /api/auth/login — validates username/password and returns a JWT.
@@ -716,35 +673,52 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 	if !decodeAuthBody(w, r, &req) {
 		return
 	}
-	hash, ok, err := pg.GetSetting(authPassKey)
-	if err != nil {
+	ctx := r.Context()
+	if _, err := pg.AdminUser(ctx); errors.Is(err, db.ErrUserNotFound) {
+		writeErr(w, 403, "Password not initialized; set a password first")
+		return
+	} else if err != nil {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	if !ok || hash == "" {
-		writeErr(w, 403, "Password not initialized; set a password first")
+	u, err := pg.UserByUsername(ctx, req.Username)
+	if err != nil && !errors.Is(err, db.ErrUserNotFound) {
+		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	// The hash is checked for a wrong user name too, so every failure takes the same time and
-	// the reply does not tell whether the user exists.
+	// One bcrypt comparison runs in every case: against the account's hash when it has one (a disabled account
+	// included), otherwise against a dummy hash. So an unknown, a deleted, a disabled and a wrong-password failure
+	// cost the same and answer the same; the reply never says that an account exists, is disabled or is deleted.
+	hash := dummyHash()
+	if u != nil && u.PasswordHash != "" {
+		hash = []byte(u.PasswordHash)
+	}
 	if !sub.reserve(w) {
 		return
 	}
 	defer sub.release()
-	pwErr := loginCompare([]byte(hash), []byte(req.Password))
-	if req.Username != "ARTEX" || pwErr != nil {
+	pwErr := loginCompare(hash, []byte(req.Password))
+	if pwErr != nil || u == nil || u.PasswordHash == "" || !u.Active() {
 		sub.throttleFailure()
 		writeErr(w, 401, "Incorrect username or password")
 		return
 	}
 	sub.throttleSuccess()
-	tok, err := signJWT(s.jwtKey)
+	if err := pg.TouchLastLogin(ctx, u.ID); err != nil {
+		log.Printf("[users] last login not recorded id=%d: %s", u.ID, dbErrSummary(err))
+	}
+	tok, err := s.issueToken(u)
 	if err != nil {
 		writeErr(w, 500, "token generation failed")
 		return
 	}
-	s.setDeviceCookie(w, r)
-	writeJSON(w, 200, map[string]any{"token": tok})
+	// Only the administrator's browser gets a device identity: a device cookie moves its holder to a separate failure
+	// counter, so an analyst who could mint cookies would get fresh free guesses at the administrator's password.
+	if u.Role == db.RoleAdmin {
+		s.setDeviceCookie(w, r)
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, 200, map[string]any{"token": tok, "must_change_password": u.MustChangePassword})
 }
 
 // setAsideLegacyKey renames dataDir/jwt.key out of the way. The rename moves the directory entry

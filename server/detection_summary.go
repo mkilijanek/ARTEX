@@ -47,9 +47,9 @@ func (s *Server) attachDetectionSummary(ctx context.Context, d *FindingDTO) {
 	d.DetectionSummary = one[0].DetectionSummary
 }
 
-func (s *Server) registerDetectionSummary(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/exploration/findings/detections/active", s.listActiveDetections)
-	mux.HandleFunc("GET /api/tasks/{id}/detection-coverage", s.taskDetectionCoverage)
+func (s *Server) registerDetectionSummary(rt *router) {
+	rt.Route("GET /api/exploration/findings/detections/active", routeAny, s.listActiveDetections)
+	rt.Route("GET /api/tasks/{id}/detection-coverage", routeAny, s.taskDetectionCoverage)
 }
 
 // listActiveDetections is the one lightweight poll of the Findings page: every pending or running run.

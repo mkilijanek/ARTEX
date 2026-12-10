@@ -2,8 +2,8 @@
 # =============================================================================
 # ARTEX admin password reset script
 #
-# The login username is fixed as ARTEX; the password is stored as a bcrypt hash in
-# the auth.password_hash key of the settings table. This script uses pgcrypto to
+# The administrator's login name is ARTEX; the password is a bcrypt hash in the users table (role admin) and,
+# for one release, in the auth.password_hash key of the settings table (a downgrade keeps working). This script uses pgcrypto to
 # generate the bcrypt hash in-database — compatible with the backend (x/crypto/bcrypt).
 #
 # Two deployments:
@@ -145,6 +145,22 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 INSERT INTO settings(key, value)
 VALUES ('$PASS_KEY', crypt(:'newpw', gen_salt('bf', $BCRYPT_COST)))
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now();
+-- From the release with local accounts on, the administrator's row in users is what login checks: update it too and
+-- bump token_version so every session of the administrator ends. The settings row above is kept for one release so a
+-- downgrade finds the same password. A database from before the upgrade has no users table: nothing to do there.
+DO \$\$
+BEGIN
+  IF to_regclass('public.users') IS NOT NULL THEN
+    UPDATE users SET password_hash = (SELECT value FROM settings WHERE key = '$PASS_KEY'),
+      must_change_password = false, password_changed_at = now(), token_version = token_version + 1
+    WHERE role = 'admin' AND deleted_at IS NULL;
+    INSERT INTO users (username, display_name, password_hash, role, password_changed_at)
+    SELECT 'ARTEX', 'ARTEX', value, 'admin', now() FROM settings
+    WHERE key = '$PASS_KEY'
+      AND NOT EXISTS (SELECT 1 FROM users WHERE role = 'admin' AND deleted_at IS NULL);
+  END IF;
+END
+\$\$;
 SQL
 )
 

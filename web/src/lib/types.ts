@@ -1019,6 +1019,37 @@ export interface TrafficHost {
   count: number;
 }
 
+// ---- Accounts (docs/design-analyst-accounts.md) ----
+export type UserRole = "admin" | "analyst";
+
+export interface UserAccount {
+  id: string;
+  username: string;
+  display_name: string;
+  role: UserRole;
+  status: "active" | "disabled";
+  must_change_password: boolean;
+  created_at: string;
+  last_login_at: string | null;
+  password_changed_at: string | null;
+}
+
+export interface UsersResponse {
+  users: UserAccount[];
+  isolation: { status: string; analyst_creation_allowed: boolean; override: boolean };
+}
+
+// Secret-free read variants served to every account (no key hint, base URL, proxy, prompt or environment).
+export type OptionLLMProfile = Pick<LLMProfile, "id" | "name" | "model" | "format" | "is_default">;
+export type OptionAgent = Pick<Agent, "key" | "name" | "description" | "role" | "enabled" | "builtin">;
+export interface OptionsSummary {
+  traffic_capture: boolean;
+  llm_record: boolean;
+  task_concurrency_enabled: boolean;
+  task_concurrency_limit: number;
+  counts: { agents: number; mcp_servers: number; skills: number; tools: number; tools_enabled: number };
+}
+
 // ---- App settings (runtime toggles) ----
 export interface Settings {
   traffic_capture: boolean;
@@ -1547,6 +1578,9 @@ export interface InterceptPending {
   reason: string; // the rule's message or the model's verdict reason (model verdicts carry a [model] prefix)
   decided_at?: string;
   created_at: string;
+  // true when the server withheld the content (tool input, audit, output) of a platform-tool approval from an analyst;
+  // only the administrator may decide such an item.
+  redacted?: boolean;
 }
 
 // JudgeConfig: global config for model fallback approval (the model decides only when no interception rule matches).

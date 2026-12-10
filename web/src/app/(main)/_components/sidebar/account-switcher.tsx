@@ -25,7 +25,7 @@ export function AccountSwitcher({
     readonly name: string;
     readonly email: string;
     readonly avatar: string;
-    readonly role: string;
+    readonly role: string | null;
   }>;
 }) {
   const [activeUser, setActiveUser] = useState(users[0]);
@@ -52,7 +52,7 @@ export function AccountSwitcher({
         <DropdownMenuContent className="min-w-56 space-y-1 rounded-lg" side="bottom" align="end" sideOffset={4}>
           {users.map((user) => (
             <DropdownMenuItem
-              key={user.email}
+              key={user.id}
               className={cn("p-0", user.id === activeUser.id && "bg-accent/50")}
               aria-current={user.id === activeUser.id ? "true" : undefined}
               onClick={() => setActiveUser(user)}
@@ -64,7 +64,7 @@ export function AccountSwitcher({
                 </Avatar>
                 <div className="grid min-w-0 flex-1 text-left text-sm leading-tight">
                   <span className="truncate font-semibold">{user.name}</span>
-                  <span className="truncate text-xs capitalize">{user.role}</span>
+                  <span className="truncate text-xs capitalize">{user.role ?? ""}</span>
                 </div>
                 <span
                   className={cn(

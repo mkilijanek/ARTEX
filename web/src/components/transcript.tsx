@@ -16,6 +16,8 @@ import {
   XIcon,
 } from "lucide-react";
 import { toast } from "sonner";
+import { useCurrentUser } from "@/hooks/use-current-user";
+import { approvalNeedsAdmin } from "@/lib/access";
 import { api } from "@/lib/api";
 import { Markdown } from "@/components/markdown";
 import { Badge } from "@/components/ui/badge";
@@ -238,8 +240,11 @@ function InterceptCard({
     return () => { live = false; };
   }, [pendingId, retry]);
 
+  const role = useCurrentUser().role;
+  const needsAdmin = approvalNeedsAdmin(pending, role);
+
   async function decide(decision: "allowed" | "denied") {
-    if (step.inherited || !pendingId || deciding) return;
+    if (step.inherited || !pendingId || deciding || needsAdmin) return;
     setDeciding(true);
     try {
       await api.interceptDecide(pendingId, decision);
@@ -292,6 +297,8 @@ function InterceptCard({
           }>
             {decided === "allowed" ? "Allowed" : decided === "timeout" ? "Timed out" : "Denied"}
           </span>
+        ) : needsAdmin ? (
+          <Badge variant="outline">Administrator only</Badge>
         ) : (
           <div className="flex shrink-0 gap-1.5">
             <Button

@@ -517,6 +517,29 @@ their artifacts go with the schedule (`ON DELETE CASCADE`). No row is inserted.
   number at merge time); an unmerged file that collides is renumbered, with its pin, manifest entry, expected-changes rows,
   recipe and reference regenerated.
 
+### Migration 5008 (user accounts)
+
+`db/migrations/5008_users.sql` (first line `-- downgrade-safe: yes: additive (one table)`) creates `users`, the local
+accounts of issue #77 ([design](design-analyst-accounts.md)). It seeds one row, the administrator `ARTEX`, with the hash of
+the setting `auth.password_hash` when that setting is non-empty; a fresh database gets no row and `POST /api/auth/init`
+creates the administrator. The setting is **never removed**: for one release the releases that ship `5008` write the
+administrator's password to both places (init, change-password, `reset-password.sh`), so a rollback to a binary that reads
+only the setting finds the current password.
+
+- **Downgrade-safe: yes.** A binary that does not ship `5008` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5008`. Analysts cannot log in to the older binary, which has one account. A password changed
+  on the older binary and then a re-upgrade is not synchronised into `users` (the administrator uses the password last set
+  on the newer binary; reset it with `reset-password.sh`).
+- **Ledger.** Twelve rows after a start, ending with `5008`. The reference catalog has the table, its columns,
+  constraints and the three indexes (one unique on `lower(username)`, one admitting a single non-deleted administrator).
+- **Archive.** `users` is not archived or restored.
+- **Drop recipe (destructive for the accounts).** `db/testdata/upgrade/rollback-drop-5008.sql` acts only when `5008` is the
+  newest fork migration under its shipped name and drops the table and the ledger row in one transaction. Run it **first**
+  of all the recipes; the others refuse while `5008` is recorded. Loss: the analyst accounts and the record of used names.
+  Tested by `TestMigrationUsersDropRecipeIsGuardedAndReversible`.
+- **Number.** The design document reserved `5005`; `5005` to `5007` were taken on `main`, so this is `5008` (the finding
+  assignee of issue #78 becomes `5009`).
+
 ### Migration 5004 (Signal sidecar)
 
 `db/migrations/5004_signal_sidecar.sql` (first line `-- downgrade-safe: yes: additive (two tables, one view, four

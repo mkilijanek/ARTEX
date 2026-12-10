@@ -107,8 +107,9 @@ type commentListResp struct {
 		FindingID int64  `json:"finding_id"`
 		Body      string `json:"body"`
 		Author    struct {
-			Kind    string `json:"kind"`
-			Subject string `json:"subject"`
+			Kind        string `json:"kind"`
+			Subject     string `json:"subject"`
+			DisplayName string `json:"display_name"`
 		} `json:"author"`
 		CreatedAt string `json:"created_at"`
 	} `json:"comments"`
@@ -337,7 +338,7 @@ func TestFindingCommentsRejectClientAuthor(t *testing.T) {
 	if a.count() != 0 {
 		t.Fatal("rejected request stored a row")
 	}
-	tok := subjectTestToken(t, a.s.jwtKey, "carol", time.Hour)
+	_, tok := makeTestAnalyst(t, a.s, "carol")
 	w := a.do("POST", a.base(), "application/json", `{"body":"signed by token"}`, tok)
 	if w.Code != 201 {
 		t.Fatal(w.Code, w.Body)

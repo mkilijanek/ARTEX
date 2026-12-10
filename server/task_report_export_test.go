@@ -46,6 +46,10 @@ func newExportEnv(t *testing.T, label string, opts ...Option) *exportEnv {
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir(), opts...)
 	s.archiveWG.Wait()
 	<-s.side.done
+	restoreTestAdmin(t, m.pg)
+	if err := seedTestAdmin(m.pg); err != nil {
+		t.Fatal(err)
+	}
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)

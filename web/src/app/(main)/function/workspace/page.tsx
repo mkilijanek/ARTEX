@@ -67,6 +67,12 @@ type EditState = {
   saving: boolean;
 };
 
+// workspace_restricted: an analyst asked for a directory that is not theirs (403, the session stays). Say so plainly
+// instead of "Failed ...".
+function isRestricted(e: unknown): boolean {
+  return (e as { code?: string } | null)?.code === "workspace_restricted";
+}
+
 export default function WorkspacePage() {
   const [path, setPath] = React.useState("");
   const [entries, setEntries] = React.useState<WorkspaceEntry[]>([]);
@@ -85,9 +91,17 @@ export default function WorkspacePage() {
           setEntries(r.entries);
           setPath(r.path);
         })
-        .catch((e) => toast.error(`Failed to read directory: ${(e as Error).message}`))
+        .catch((e) => {
+          if (isRestricted(e)) {
+            toast.error("This directory is not available to analysts");
+            if (p !== "") load("");
+            return;
+          }
+          toast.error(`Failed to read directory: ${(e as Error).message}`);
+        })
         .finally(() => setLoading(false));
     },
+    // biome-ignore lint/correctness/useExhaustiveDependencies: load calls itself for the fallback to the root.
     [],
   );
 
@@ -110,7 +124,9 @@ export default function WorkspacePage() {
     api
       .workspaceRead(e.path)
       .then((f) => setEdit({ file: f, content: f.content ?? "", dirty: false, saving: false }))
-      .catch((err) => toast.error(`Failed to open file: ${(err as Error).message}`));
+      .catch((err) =>
+        toast.error(isRestricted(err) ? "This file is not available to analysts" : `Failed to open file: ${(err as Error).message}`),
+      );
   };
 
   const saveFile = () => {

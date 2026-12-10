@@ -1063,6 +1063,85 @@ function parseBody(body?: BodyInit | null): Record<string, unknown> {
   }
 }
 
+// ── mock accounts: the role of the demo session. Default admin; open the site once with ?role=analyst to switch
+// (kept in sessionStorage, so it survives navigation and ends with the tab). The mock is the only place that reads it. ──
+function mockRole(): "admin" | "analyst" {
+  if (typeof window === "undefined") return "admin";
+  try {
+    const fromUrl = new URLSearchParams(window.location.search).get("role");
+    if (fromUrl === "analyst" || fromUrl === "admin") sessionStorage.setItem("artex_mock_role", fromUrl);
+    return sessionStorage.getItem("artex_mock_role") === "analyst" ? "analyst" : "admin";
+  } catch {
+    return "admin";
+  }
+}
+
+function mockForbidden(): Error {
+  const e = new Error("This action needs the administrator role") as Error & { status?: number; code?: string };
+  e.status = 403;
+  e.code = "forbidden_role";
+  return e;
+}
+
+function mockMe() {
+  return mockRole() === "analyst"
+    ? { id: 2, username: "analyst", display_name: "Demo Analyst", role: "analyst", must_change_password: false }
+    : { id: 1, username: "ARTEX", display_name: "ARTEX", role: "admin", must_change_password: false };
+}
+
+// Paths an analyst must not reach (a mirror of the server's admin class, enough for the demo).
+function isMockAdminPath(path: string): boolean {
+  if (path === "/settings" || path.startsWith("/settings/")) return true;
+  if (path === "/llm/profiles" || path.startsWith("/llm/profiles/")) return true;
+  if (path === "/mcp" || path.startsWith("/mcp/")) return true;
+  if (path === "/skills" || path.startsWith("/skills/")) return true;
+  if (path === "/tools" || path.startsWith("/tools/")) return true;
+  if (path === "/agents" || path.startsWith("/agents/")) return true;
+  return false;
+}
+
+const mockUserRows = [
+  {
+    id: "1", username: "ARTEX", display_name: "ARTEX", role: "admin", status: "active", must_change_password: false,
+    created_at: "2026-01-01T00:00:00Z", last_login_at: "2026-12-01T09:00:00Z", password_changed_at: null,
+  },
+  {
+    id: "2", username: "analyst", display_name: "Demo Analyst", role: "analyst", status: "active", must_change_password: false,
+    created_at: "2026-02-01T00:00:00Z", last_login_at: null, password_changed_at: null,
+  },
+];
+
+function mockUsers(m: string, path: string, b: Record<string, unknown>): unknown {
+  const id = path.split("/")[2];
+  const row = mockUserRows.find((u) => u.id === id);
+  if (path === "/users" && m === "GET")
+    return {
+      users: mockUserRows,
+      isolation: { status: "enforced", analyst_creation_allowed: true, override: false },
+    };
+  if (path === "/users" && m === "POST") {
+    const user = {
+      id: String(mockUserRows.length + 1), username: String(b.username ?? ""), display_name: String(b.display_name ?? b.username ?? ""),
+      role: "analyst", status: "active", must_change_password: true,
+      created_at: new Date().toISOString(), last_login_at: null, password_changed_at: null,
+    };
+    mockUserRows.push(user);
+    return { user, temporary_password: b.password ? undefined : "mock-Temp-Passw0rd" };
+  }
+  if (!row || row.role === "admin") throw new Error("User not found");
+  if (path.endsWith("/password")) return { user: row, sessions_ended: 0, temporary_password: "mock-Temp-Passw0rd" };
+  if (m === "PATCH") {
+    if (typeof b.disabled === "boolean") row.status = b.disabled ? "disabled" : "active";
+    if (typeof b.display_name === "string") row.display_name = b.display_name;
+    return { user: row, sessions_ended: 0 };
+  }
+  if (m === "DELETE") {
+    mockUserRows.splice(mockUserRows.indexOf(row), 1);
+    return { ok: true, sessions_ended: 0 };
+  }
+  return { ok: true };
+}
+
 export async function mockHandle<T>(method: string, rawPath: string, body?: BodyInit | null): Promise<T> {
   advanceMockRetests();
   advanceMockDetections();
@@ -1145,8 +1224,33 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
 
   // ── auth: let the demo go straight to the main UI ──
   if (path === "/auth/status") return { initialized: true };
-  if (path === "/auth/login" || path === "/auth/init") return { token: "mock-demo" };
-  if (path === "/auth/change-password") return { ok: true };
+  if (path === "/auth/login" || path === "/auth/init") return { token: "mock-demo", must_change_password: false };
+  if (path === "/auth/change-password") return { ok: true, token: "mock-demo" };
+  if (path === "/auth/me") return mockMe();
+  // Accounts (administrator only: an analyst session gets the same refusal the server sends).
+  if (path === "/users" || path.startsWith("/users/")) {
+    if (mockRole() !== "admin") throw mockForbidden();
+    return mockUsers(m, path, b);
+  }
+  // Secret-free options for the Functions pages.
+  if (path === "/options/llm-profiles")
+    return {
+      profiles: D.llmProfiles.map((p) => ({ id: p.id, name: p.name, model: p.model, format: p.format, is_default: p.is_default })),
+    };
+  if (path === "/options/agents")
+    return {
+      agents: D.agents.map((a) => ({ key: a.key, name: a.name, description: a.description, role: a.role, enabled: a.enabled, builtin: a.builtin })),
+    };
+  if (path === "/options/summary")
+    return {
+      traffic_capture: !!D.settings.traffic_capture,
+      llm_record: !!D.settings.llm_record,
+      task_concurrency_enabled: !!D.settings.task_concurrency_enabled,
+      task_concurrency_limit: D.settings.task_concurrency_limit ?? 5,
+      counts: { agents: D.agents.length, mcp_servers: 0, skills: 0, tools: 0, tools_enabled: 0 },
+    };
+  // Admin-only writes and secret-bearing reads refuse an analyst session.
+  if (mockRole() !== "admin" && isMockAdminPath(path)) throw mockForbidden();
 
   // ── task cold archives ──
   if (path === "/task-archives" && m === "GET") {
