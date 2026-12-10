@@ -161,6 +161,38 @@ export function scopeText(scope: unknown): string {
   return JSON.stringify(scope, null, 2);
 }
 
+// formatWhen shows an instant of the API (RFC 3339) in the schedule's own IANA timezone, the one its cron and run window
+// use, and names the zone: "2026-12-09 13:00:00 (Europe/Warsaw)". Without a usable zone it shows UTC and says so, never the
+// browser's local time, so a run's times and the schedule's window read in one zone. The stored instant is not changed.
+export function formatWhen(iso: string | null | undefined, timezone?: string | null): string {
+  if (!iso) return "-";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const render = (zone: string): string => {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: zone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(d);
+    const p = (t: string) => parts.find((x) => x.type === t)?.value ?? "";
+    return `${p("year")}-${p("month")}-${p("day")} ${p("hour")}:${p("minute")}:${p("second")} (${zone})`;
+  };
+  const zone = (timezone ?? "").trim();
+  if (zone !== "" && zone.toLowerCase() !== "local") {
+    try {
+      return render(zone);
+    } catch {
+      // An unknown zone name: fall back to UTC, named.
+    }
+  }
+  return render("UTC");
+}
+
 // dateInput turns an RFC 3339 instant into the yyyy-mm-dd of a date input (UTC day).
 export function dateInput(iso: string | null | undefined): string {
   if (!iso) return "";

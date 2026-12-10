@@ -156,6 +156,10 @@ func (s *Server) StartASMRun(ctx context.Context, req ASMRunRequest) (*db.ASMRun
 		// block the schedule for ever, so it ends as failed and the start is tried once more.
 		if ended, ferr := pg.FailASMRun(ctx, run.ID, "interrupted"); ferr == nil {
 			if ended {
+				if err := s.asmSalvageArtifacts(ctx, run.ID); err != nil {
+					log.Printf("[asm] run=%d interrupted artifacts: %v", run.ID, err)
+				}
+				s.asmDropBuf(run.ID)
 				s.asmNotifyRunID(ctx, run.ID)
 			}
 			run, err = pg.StartASMRun(ctx, start)
@@ -499,6 +503,12 @@ func (s *Server) asmAfterRun(ctx context.Context, run *db.ASMRun, taskID string)
 	}
 	if err := s.asmFlush(ctx, run.ID); err != nil {
 		log.Printf("[asm] run=%d actions.log: %v", run.ID, err)
+	}
+	if run.Status == db.ASMRunFailed {
+		// A run failed outside asmFinalize (no session, finalize error) has no summary.md yet (D10).
+		if err := s.asmSalvageArtifacts(ctx, run.ID); err != nil {
+			log.Printf("[asm] run=%d failed-run artifacts: %v", run.ID, err)
+		}
 	}
 	status := "done"
 	if run.Status == db.ASMRunFailed {

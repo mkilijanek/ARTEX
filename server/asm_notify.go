@@ -1,10 +1,12 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 
 	"github.com/mkilijanek/artex/asm"
@@ -13,7 +15,8 @@ import (
 )
 
 // The asm_run_completed notification (ADR 0018 section 8, question 9): one summary per run, never one alert per finding.
-// The snapshot is written by code from the run's own rows and changes.json; no model text goes into it.
+// The snapshot is written by code from the run's own rows and changes.json. The only text in it that began outside the
+// code is the title and asset of up to three new findings, cleaned by asmTopFindings; the model's narrative never goes in.
 
 // asmRunUIPath is the page of one run, relative to notify_public_base_url. The ASM pages come with phase 8 of the ADR;
 // this is the path they serve (#230).
@@ -95,11 +98,46 @@ func asmRunSnapshot(run *db.ASMRun, sched *db.ASMSchedule, ch asm.Changes) notif
 			top = sev
 		}
 	}
+	sum.TopFindings = asmTopFindings(ch.NewFindings)
 	snap := notify.Snapshot{Kind: notify.EventASMRunCompleted, Severity: top, ASMRun: sum}
 	if run.TaskID != nil { // a run that failed to start has no task
 		snap.TaskID = *run.TaskID
 	}
 	return snap
+}
+
+// asmNotifyTopFindings is how many new findings a notification names.
+const asmNotifyTopFindings = 3
+
+// asmTopFindings picks up to asmNotifyTopFindings of a run's new findings for the notification: the most severe first,
+// then by asset and id, so the choice is the same on every call. The refs come from changes.json, which Diff computed
+// from the stored findings; the model chooses nothing here. A title and an asset name come from the target, so each is
+// cleaned like any other stored target text (asmStr: valid UTF-8, no control characters, one line, credentials
+// redacted, cut). Markup is not removed: every channel escapes the text for its own format.
+func asmTopFindings(refs []asm.FindingRef) []notify.ASMTopFinding {
+	sorted := slices.Clone(refs)
+	slices.SortStableFunc(sorted, func(a, b asm.FindingRef) int {
+		if ra, rb := notify.SeverityRank(string(a.Severity)), notify.SeverityRank(string(b.Severity)); ra != rb {
+			return rb - ra
+		}
+		return cmp.Or(strings.Compare(a.Asset, b.Asset), strings.Compare(a.ID, b.ID))
+	})
+	var out []notify.ASMTopFinding
+	for _, f := range sorted {
+		if len(out) == asmNotifyTopFindings {
+			break
+		}
+		sev := string(f.Severity)
+		if notify.SeverityRank(sev) == 0 {
+			sev = "info"
+		}
+		title := asmStr(f.Title, 100)
+		if title == "" {
+			title = "(untitled)"
+		}
+		out = append(out, notify.ASMTopFinding{Title: title, Severity: sev, Asset: asmStr(f.Asset, 100)})
+	}
+	return out
 }
 
 // asmNotifyText is the wording of the summary in one language. A tag the table does not know falls back to English;
@@ -110,6 +148,7 @@ type asmNotifyText struct {
 	status   map[string]string
 	findings string // new, resolved
 	assets   string // new, changed, resolved
+	top      string // label of the list of the top new findings
 }
 
 var asmNotifyTexts = map[string]asmNotifyText{
@@ -119,6 +158,7 @@ var asmNotifyTexts = map[string]asmNotifyText{
 		status:   map[string]string{"complete": "complete", "partial": "partial", "failed": "failed"},
 		findings: "Findings: %d new, %d resolved",
 		assets:   "assets: %d new, %d changed, %d resolved",
+		top:      "top new",
 	},
 	"pl": {
 		title:    "Przebieg ASM: %s (%s)",
@@ -126,6 +166,7 @@ var asmNotifyTexts = map[string]asmNotifyText{
 		status:   map[string]string{"complete": "zakończony", "partial": "częściowy", "failed": "nieudany"},
 		findings: "Ustalenia: %d nowych, %d rozwiązanych",
 		assets:   "zasoby: %d nowych, %d zmienionych, %d rozwiązanych",
+		top:      "najważniejsze nowe",
 	},
 }
 
@@ -163,6 +204,19 @@ func asmRunItem(sum *notify.ASMRunSummary, severity, baseURL string) notify.Item
 		line += " (" + strings.Join(parts, ", ") + ")"
 	}
 	line += "; " + fmt.Sprintf(t.assets, sum.NewAssets, sum.ChangedAssets, sum.ResolvedAssets)
+	// The top new findings come last, after the numbers the channels have always shown first: an IM channel cuts the line
+	// (120 characters), a webhook keeps all of it.
+	if len(sum.TopFindings) > 0 {
+		var tops []string
+		for _, f := range sum.TopFindings {
+			e := "[" + f.Severity + "] " + f.Title
+			if f.Asset != "" {
+				e += " (" + f.Asset + ")"
+			}
+			tops = append(tops, e)
+		}
+		line += "; " + t.top + ": " + strings.Join(tops, ", ")
+	}
 	name := fmt.Sprintf(t.title, sum.ScheduleName, status)
 	if sum.Stop != "" && sum.Status != "complete" {
 		name = fmt.Sprintf(t.titleWhy, sum.ScheduleName, status, sum.Stop)
