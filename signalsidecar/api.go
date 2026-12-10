@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -58,6 +59,17 @@ type About struct {
 	// ChildDownSeconds is how long signal-cli has been down or silent; zero
 	// (and absent) while it works.
 	ChildDownSeconds int64 `json:"child_down_seconds,omitempty"`
+	// Inbound counts received messages by outcome, never their content. It is
+	// absent from a backend without an inbox.
+	Inbound *InboundStats `json:"inbound,omitempty"`
+}
+
+// UpdateSource is the optional part of a Backend that serves GET /v1/updates.
+// A backend that does not implement it answers 404 for that path.
+type UpdateSource interface {
+	// Updates returns the queued updates with an id of at least offset,
+	// waiting up to wait for the first one, and frees those below offset.
+	Updates(ctx context.Context, offset int64, wait time.Duration) []InboundUpdate
 }
 
 // Backend is what the API needs from the rest of the sidecar.
@@ -75,6 +87,10 @@ type Backend interface {
 var (
 	e164Re    = regexp.MustCompile(`^\+[1-9][0-9]{6,14}$`)
 	groupIDRe = regexp.MustCompile(`^group\.[A-Za-z0-9+/=_-]{1,200}$`)
+	// A recipient may also be a Signal account UUID (canonical, lower case),
+	// which is how a reply to an inbound message is addressed. NOT VERIFIED:
+	// that signal-cli v0.14.10 accepts a UUID in "recipient" of send; the
+	// manual lists phone numbers, so check it with a real account.
 )
 
 type sendRequest struct {
@@ -90,7 +106,8 @@ type api struct {
 }
 
 // NewAPI returns the handler of the socket API: POST /v2/send, which sends one
-// message, and GET /v1/about. Every other path answers 404 with an empty body,
+// message, GET /v1/about and, when the backend is an UpdateSource, GET
+// /v1/updates, which hands received messages to Core. Every other path answers 404 with an empty body,
 // and a wrong method on those two paths answers 405, in both cases without a
 // call to the backend. logf gets one line per refused or failed request, never
 // message text; it may be nil.
@@ -115,8 +132,84 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, a.b.About(r.Context()))
+	case "/v1/updates":
+		src, ok := a.b.(UpdateSource)
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, http.MethodGet)
+			return
+		}
+		a.updates(w, r, src)
 	default:
 		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+// updates serves GET /v1/updates?offset=<id>&wait=<seconds>: the queued
+// messages with an id of at least offset (default 0), waiting up to wait
+// seconds (default 0, at most MaxUpdatesWait) for the first one. Ids below
+// offset are freed. The answer is {"updates":[...]}, empty after the wait. An
+// account that is not ready is refused like a send, and nothing is buffered
+// for it.
+func (a *api) updates(w http.ResponseWriter, r *http.Request, src UpdateSource) {
+	offset, wait, problem := parseUpdatesQuery(r.URL.Query())
+	if problem != "" {
+		a.failFor(w, "updates", http.StatusBadRequest, problem)
+		return
+	}
+	if _, refusal := a.b.Ready(r.Context()); refusal != RefuseNone {
+		status, text := refusalStatus(refusal)
+		a.failFor(w, "updates", status, text)
+		return
+	}
+	ups := src.Updates(r.Context(), offset, wait)
+	if ups == nil {
+		ups = []InboundUpdate{}
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Updates []InboundUpdate `json:"updates"`
+	}{ups})
+}
+
+func parseUpdatesQuery(q url.Values) (offset int64, wait time.Duration, problem string) {
+	for k, v := range q {
+		if (k != "offset" && k != "wait") || len(v) != 1 {
+			return 0, 0, "query: only offset and wait are accepted, once each"
+		}
+	}
+	if s := q.Get("offset"); s != "" {
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || n < 0 {
+			return 0, 0, "offset must be a non-negative integer"
+		}
+		offset = n
+	}
+	if s := q.Get("wait"); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 0 || time.Duration(n)*time.Second > MaxUpdatesWait {
+			return 0, 0, "wait must be a whole number of seconds from 0 to 30"
+		}
+		wait = time.Duration(n) * time.Second
+	}
+	return offset, wait, ""
+}
+
+// refusalStatus maps a refusal to the status and text a client sees.
+func refusalStatus(r Refusal) (int, string) {
+	switch r {
+	case RefuseNotLinked:
+		return http.StatusBadRequest, "no Signal account is linked"
+	case RefuseNotConfirmed:
+		return http.StatusBadRequest, "the linked Signal account is not confirmed"
+	case RefuseConfigStale:
+		return http.StatusServiceUnavailable, "the sidecar configuration is stale"
+	case RefuseChildDown:
+		return http.StatusServiceUnavailable, "signal-cli is not running"
+	default:
+		return http.StatusServiceUnavailable, "the sidecar is not ready"
 	}
 }
 
@@ -140,8 +233,12 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 // fail answers with {"error": text}. text is scrubbed here, so a caller cannot
 // forget it.
 func (a *api) fail(w http.ResponseWriter, status int, text string) {
+	a.failFor(w, "send", status, text)
+}
+
+func (a *api) failFor(w http.ResponseWriter, op string, status int, text string) {
 	text = cutRunes(Scrub(text), maxErrorRunes)
-	a.logf("[signal] api: send refused with %d: %s", status, text)
+	a.logf("[signal] api: %s refused with %d: %s", op, status, text)
 	writeJSON(w, status, map[string]string{"error": text})
 }
 
@@ -269,11 +366,11 @@ func parseSend(raw []byte) (req sendRequest, to SendTarget, problem string) {
 	groups := 0
 	for _, r := range req.Recipients {
 		switch {
-		case e164Re.MatchString(r):
+		case e164Re.MatchString(r), uuidRe.MatchString(r):
 		case groupIDRe.MatchString(r):
 			groups++
 		default:
-			return req, to, "recipients: each must be a phone number like +15555550100 or one group.<id>"
+			return req, to, "recipients: each must be a phone number like +15555550100, an account UUID or one group.<id>"
 		}
 	}
 	switch {

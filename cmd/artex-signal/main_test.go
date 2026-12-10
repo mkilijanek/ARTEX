@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -399,9 +400,10 @@ func TestServeRunsTheSidecarEndToEnd(t *testing.T) {
 	socket := filepath.Join(sockDir, "api.sock")
 	group := "dGhpcy1pcy1hLXRlc3QtZ3JvdXAtaWQtMzItYnl0ZXM="
 	calls, starts, dump := filepath.Join(dir, "calls"), filepath.Join(dir, "starts"), filepath.Join(dir, "dump")
+	receive := filepath.Join(dir, "receive")
 	rawScenario, _ := json.Marshal(map[string]any{
-		"calls_file": calls, "starts_file": starts, "dump_file": dump,
-		"finish": map[string]any{"mode": "after", "after_ms": 100, "number": number},
+		"calls_file": calls, "starts_file": starts, "dump_file": dump, "receive_file": receive,
+		"finish": map[string]any{"mode": "after", "after_ms": 100, "number": number, "aci": "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa"},
 	})
 	scenario := filepath.Join(dir, "scenario.json")
 	if err := os.WriteFile(scenario, rawScenario, 0o600); err != nil {
@@ -479,6 +481,8 @@ func TestServeRunsTheSidecarEndToEnd(t *testing.T) {
 		t.Fatalf("signal-cli got no send:\n%s", rawCalls)
 	}
 
+	checkInbound(t, client, receive, number, logs)
+
 	// A signal ends it cleanly: socket removed, child gone.
 	pidLine, _ := os.ReadFile(starts)
 	var pid int
@@ -502,5 +506,94 @@ func TestServeRunsTheSidecarEndToEnd(t *testing.T) {
 	}
 	if got := logs.all(); strings.Contains(got, "SECRET-DSN-VALUE") || strings.Contains(got, number) {
 		t.Errorf("the log holds a secret:\n%s", got)
+	}
+}
+
+// checkInbound drives the inbound path through the whole sidecar: a "receive"
+// line written by the (fake) signal-cli reaches GET /v1/updates, once; what is
+// not a plain 1:1 text message does not; the cursor frees; and no log line
+// holds a text, a UUID or a number.
+//
+// The envelope shapes are the ones of the signal-cli v0.14.10 manual, not of a
+// real account.
+func checkInbound(t *testing.T, client *http.Client, receiveFile, number string, logs *logSink) {
+	t.Helper()
+	const peer = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb"
+	get := func(offset int64, wait int) (int, []signalsidecar.InboundUpdate) {
+		t.Helper()
+		resp, err := client.Get(fmt.Sprintf("http://sidecar/v1/updates?offset=%d&wait=%d", offset, wait))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out struct {
+			Updates []signalsidecar.InboundUpdate `json:"updates"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out.Updates
+	}
+	line := func(env map[string]any) string {
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "receive", "params": map[string]any{"envelope": env}})
+		return string(b) + "\n"
+	}
+	text := func(uuid, msg string, ts int64, extra map[string]any) string {
+		data := map[string]any{"timestamp": ts, "message": msg, "expiresInSeconds": 0, "viewOnce": false}
+		for k, v := range extra {
+			data[k] = v
+		}
+		return line(map[string]any{"sourceNumber": "+15555550102", "sourceUuid": uuid, "sourceName": "Peer", "sourceDevice": 1, "timestamp": ts, "dataMessage": data})
+	}
+
+	// Register as a consumer first: without a poll the sidecar keeps no text.
+	if code, ups := get(0, 0); code != 200 || len(ups) != 0 {
+		t.Fatalf("first poll: %d %v", code, ups)
+	}
+	lines := text(peer, "SENTINEL-INBOUND-TEXT", 1700000000001, nil) +
+		text(peer, "SENTINEL-INBOUND-TEXT", 1700000000001, nil) + // a re-delivery
+		text("aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa", "from myself", 1700000000002, nil) +
+		text(peer, "in a group", 1700000000003, map[string]any{"groupInfo": map[string]any{"groupId": "x"}}) +
+		line(map[string]any{"sourceUuid": peer, "timestamp": 5, "syncMessage": map[string]any{"sentMessage": map[string]any{"message": "x"}}}) +
+		"not json\n"
+	f, err := os.OpenFile(receiveFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(lines); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	code, ups := get(0, 10)
+	if code != 200 || len(ups) != 1 || ups[0].Text != "SENTINEL-INBOUND-TEXT" || ups[0].UUID != peer || ups[0].Name != "Peer" || ups[0].ID <= 0 {
+		t.Fatalf("updates: %d %+v", code, ups)
+	}
+	first := ups[0].ID
+	// The cursor frees what it has passed.
+	if _, again := get(first, 0); len(again) != 1 {
+		t.Fatalf("an unacknowledged update must be offered again: %+v", again)
+	}
+	if _, after := get(first+1, 0); len(after) != 0 {
+		t.Fatalf("an acknowledged update must be gone: %+v", after)
+	}
+
+	// The counters name reasons, never content.
+	resp, err := client.Get("http://sidecar/v1/about")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	for _, want := range []string{`"duplicate":1`, `"own_account":1`, `"unsupported":1`, `"sync":1`} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("about lacks %s: %s", want, raw)
+		}
+	}
+	if strings.Contains(string(raw), "SENTINEL-INBOUND-TEXT") || strings.Contains(string(raw), peer) {
+		t.Errorf("about holds content: %s", raw)
+	}
+	for _, secret := range []string{"SENTINEL-INBOUND-TEXT", peer, "from myself", "15555550102", number} {
+		if got := logs.all(); strings.Contains(got, secret) {
+			t.Errorf("the log holds %q:\n%s", secret, got)
+		}
 	}
 }

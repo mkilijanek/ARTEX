@@ -909,6 +909,10 @@ func TestSendThroughTheSocketApiNeedsAConfirmedAccount(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&about); err != nil {
 		t.Fatal(err)
 	}
+	if about.Inbound == nil {
+		t.Fatalf("about has no inbound counters: %+v", about)
+	}
+	about.Inbound = nil
 	if about != (About{Service: "artex-signal", Version: "test-version", SignalCLI: "0.14.10", State: "linked"}) {
 		t.Fatalf("about: %+v", about)
 	}

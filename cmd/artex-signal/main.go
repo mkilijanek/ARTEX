@@ -244,6 +244,8 @@ func serve(ctx context.Context, s settings, h hooks) error {
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	// Shutdown does not cancel a request that is waiting for an update; this wakes it.
+	srv.RegisterOnShutdown(machine.StopUpdates)
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 	serveErr := make(chan error, 1)

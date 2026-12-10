@@ -102,6 +102,8 @@ type Machine struct {
 	cfg MachineConfig
 	st  *Store
 	sup *Supervisor
+	// inbox holds received messages for Core (ADR 0017, phase S2).
+	inbox *Inbox
 
 	mu        sync.Mutex // guards the fields the readers use
 	state     string
@@ -135,8 +137,37 @@ type Machine struct {
 // NewMachine returns a machine; AwaitAuth and Run start it.
 func NewMachine(cfg MachineConfig, st *Store, sup *Supervisor) *Machine {
 	cfg.setDefaults()
-	return &Machine{cfg: cfg, st: st, sup: sup, state: StateUnknown, warned: map[string]time.Time{}}
+	m := &Machine{cfg: cfg, st: st, sup: sup, inbox: NewInbox(nil), state: StateUnknown, warned: map[string]time.Time{}}
+	if sup != nil {
+		sup.SetReceiveHandler(m.onReceive)
+	}
+	return m
 }
+
+// onReceive is the handler of "receive" lines from signal-cli. It offers the
+// message to the inbox only while the account is ready (linked, confirmed,
+// signal-cli up and the configuration fresh); the inbox does the rest.
+func (m *Machine) onReceive(line []byte) {
+	account, reason := m.ready()
+	if reason != RefuseNone {
+		m.inbox.Drop(DropNotReady)
+		return
+	}
+	m.mu.Lock()
+	aci := m.aci
+	m.mu.Unlock()
+	m.inbox.OfferLine(line, account, aci)
+}
+
+// Updates implements UpdateSource.
+func (m *Machine) Updates(ctx context.Context, offset int64, wait time.Duration) []InboundUpdate {
+	return m.inbox.Poll(ctx, offset, wait)
+}
+
+// StopUpdates wakes every waiting update poll and stops the inbox from taking
+// text. The server calls it on shutdown, because http.Server.Shutdown does not
+// cancel a request that is waiting.
+func (m *Machine) StopUpdates() { m.inbox.Close() }
 
 func (m *Machine) logf(format string, args ...any) { m.cfg.Logf(format, args...) }
 
@@ -845,6 +876,8 @@ func (m *Machine) About(context.Context) About {
 		a.ChildDownSeconds = int64(time.Since(m.downSince) / time.Second)
 	}
 	m.mu.Unlock()
+	st := m.inbox.Stats()
+	a.Inbound = &st
 	return a
 }
 

@@ -40,15 +40,23 @@ type ClientOptions struct {
 	// Logf receives one short line per skipped oversize line. It never gets
 	// content.
 	Logf func(format string, args ...any)
+	// OnReceive, when set, gets every notification with the method "receive"
+	// (a message signal-cli received). It runs on the reader goroutine and
+	// must return quickly; line is reused after it returns, so a handler that
+	// keeps anything copies it. Without a handler such notifications are only
+	// counted.
+	OnReceive func(line []byte)
 }
 
 // Client is a JSON-RPC 2.0 client over a pair of streams (the stdin and stdout
 // of signal-cli). Calls may run concurrently; answers are matched by id.
-// Incoming requests and notifications, which signal-cli uses for received
-// messages, are counted and dropped without being looked at.
+// Incoming requests and notifications are counted and dropped without being
+// looked at, except "receive" notifications (received messages), which go to
+// ClientOptions.OnReceive when one is set (ADR 0017, phase S2).
 type Client struct {
-	maxLine int
-	logf    func(string, ...any)
+	maxLine   int
+	logf      func(string, ...any)
+	onReceive func(line []byte)
 
 	out chan []byte // frames for the writer goroutine
 
@@ -74,11 +82,12 @@ type response struct {
 // writer that is blocked in a write.
 func NewClient(r io.Reader, w io.Writer, opts ClientOptions) *Client {
 	c := &Client{
-		maxLine: opts.MaxLine,
-		logf:    opts.Logf,
-		out:     make(chan []byte),
-		pending: make(map[uint64]chan response),
-		done:    make(chan struct{}),
+		maxLine:   opts.MaxLine,
+		logf:      opts.Logf,
+		onReceive: opts.OnReceive,
+		out:       make(chan []byte),
+		pending:   make(map[uint64]chan response),
+		done:      make(chan struct{}),
 	}
 	if c.maxLine <= 0 {
 		c.maxLine = DefaultMaxLine
@@ -313,6 +322,9 @@ func (c *Client) dispatch(line []byte) {
 	}
 	if m.Method != "" {
 		c.notifications.Add(1)
+		if m.Method == "receive" && c.onReceive != nil {
+			c.onReceive(line)
+		}
 		return
 	}
 	id, err := strconv.ParseUint(string(m.ID), 10, 64)

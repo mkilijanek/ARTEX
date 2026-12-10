@@ -388,7 +388,7 @@ func TestBadRequestsAreRefusedWithoutASend(t *testing.T) {
 		{"twogroups", sendBody(apiGroup, apiGroup)},
 		{"badnumber", sendBody("+0123456789")},
 		{"nonumberplus", sendBody("15555550102")},
-		{"uuid", sendBody("11111111-2222-4333-8444-555555555555")},
+		{"uppercaseuuid", sendBody("11111111-2222-4333-8444-55555555555A")},
 		{"username", sendBody("someone.01")},
 		{"emptygroup", sendBody("group.")},
 		{"badgroupchars", sendBody("group.abc def")},
