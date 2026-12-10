@@ -185,6 +185,8 @@ All in `asm_schedules.limits` (JSONB, validated server-side, hard ceilings in co
 ```
 
 `user_agent` must be non-empty and contain a contact (validated), and is applied by the one HTTP client constructor.
+`run_max_tokens` counts the input plus output tokens of the run's LLM calls; cache reads are not counted (each call counts
+its input without the cache read, plus its output). The `cache_read_tokens` and `cache_write_tokens` counters still report them.
 Limits are enforced by a shared limiter in `asm/` that **blocks** the tool call until a slot is free (bounded wait, then
 `RATE_WAIT_TIMEOUT`), so the model cannot burst by calling tools in parallel.
 

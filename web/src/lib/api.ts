@@ -1029,6 +1029,29 @@ export const api = {
     }
     return { blob: await r.blob(), truncated: r.headers.get("X-Artifact-Truncated") === "true" };
   },
+  // asmArtifactsZipBlob fetches the stored files of a run as one ZIP (the five run files, nothing else).
+  asmArtifactsZipBlob: async (runId: number) => {
+    if (MOCK) throw new Error("ASM files are not available in the demo");
+    const token = getToken();
+    const r = await fetch(`/api/asm/runs/${runId}/artifacts.zip`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (r.status === 401) {
+      logoutOnUnauthorized();
+      throw new Error("Unauthorized");
+    }
+    if (!r.ok) {
+      let message = `artifacts.zip: ${r.status}`;
+      try {
+        const payload = (await r.json()) as { error?: unknown };
+        if (typeof payload.error === "string" && payload.error.trim()) message = payload.error.trim();
+      } catch {
+        // Keep the status-based message.
+      }
+      throw new Error(message);
+    }
+    return await r.blob();
+  },
 
   // ---- app settings (runtime toggles) ----
   settings: () => get<Settings>(`/settings`),

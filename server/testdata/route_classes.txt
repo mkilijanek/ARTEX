@@ -23,6 +23,7 @@ admin GET /api/agents/{key}/variables
 admin GET /api/agents/{key}/visibility
 admin GET /api/asm/runs/{id}
 admin GET /api/asm/runs/{id}/artifacts
+admin GET /api/asm/runs/{id}/artifacts.zip
 admin GET /api/asm/runs/{id}/artifacts/{name}
 admin GET /api/asm/schedules
 admin GET /api/asm/schedules/{id}

@@ -51,6 +51,16 @@ type ASMRunSummary struct {
 	NewFindings      int            `json:"new_findings"`
 	ResolvedFindings int            `json:"resolved_findings"`
 	NewBySeverity    map[string]int `json:"new_by_severity,omitempty"`
+	// TopFindings are up to three of the new findings, the most severe first. The server picks them from the run's
+	// stored findings and cleans every text (they come from the target); this package only escapes them per channel.
+	TopFindings []ASMTopFinding `json:"top_findings,omitempty"`
+}
+
+// ASMTopFinding is one new finding of a run, as much as a message needs: its title, severity and asset.
+type ASMTopFinding struct {
+	Title    string `json:"title"`
+	Severity string `json:"severity"`
+	Asset    string `json:"asset"`
 }
 
 // Abnormal reports whether the run ended other than complete.

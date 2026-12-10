@@ -16,8 +16,10 @@ import (
 // Both use the one row llmrec builds for the call, so they agree.
 //
 // Choices where the ADR is silent:
-//   - the budget counts input plus output tokens of every call of the run. Cache reads are a part of the input for the
-//     providers seen so far and are reported on their own, not added again;
+//   - the budget counts input plus output tokens of every call of the run, without the cache reads (owner decision, issue
+//     220). llmrec reports input_tokens with the cache reads included (the budget ledger derives the fresh input as input
+//     minus cache read minus cache write), so each call counts max(0, input - cache read) + output. The counters
+//     input_tokens, cache_read_tokens and cache_write_tokens still hold the reported numbers unchanged;
 //   - the stop is checked when a call ends, so the call that crosses the limit is paid for and the next one is not made;
 //   - a run over its budget ends partial with the stop reason token_budget, and never complete.
 
@@ -41,6 +43,7 @@ type asmTokens struct {
 	mu                      sync.Mutex
 	in, out, cacheR, cacheW int64
 	calls                   int64
+	used                    int64 // what the budget counts: input without cache reads, plus output
 	limit                   int64 // 0: no limit
 	over                    bool
 	cancel                  context.CancelCauseFunc
@@ -69,7 +72,8 @@ func (a *asmTokens) observe(u db.LLMUsage) {
 	a.out += int64(max(0, u.OutputTokens))
 	a.cacheR += int64(max(0, u.CacheRead))
 	a.cacheW += int64(max(0, u.CacheWrite))
-	hit := !a.over && a.limit > 0 && a.in+a.out >= a.limit
+	a.used += max(0, int64(max(0, u.InputTokens))-int64(max(0, u.CacheRead))) + int64(max(0, u.OutputTokens))
+	hit := !a.over && a.limit > 0 && a.used >= a.limit
 	if hit {
 		a.over = true
 	}

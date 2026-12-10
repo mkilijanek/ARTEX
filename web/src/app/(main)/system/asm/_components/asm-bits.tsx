@@ -3,7 +3,7 @@
 import type * as React from "react";
 
 import { Badge } from "@/components/ui/badge";
-import { type RunTone, runStatus } from "@/lib/asm";
+import { formatWhen, type RunTone, runStatus } from "@/lib/asm";
 import { cn } from "@/lib/utils";
 
 const TONE: Record<RunTone, string> = {
@@ -23,10 +23,9 @@ export function RunStatusBadge({ status }: { status: string }) {
   );
 }
 
-export function when(iso: string | null | undefined): string {
-  if (!iso) return "-";
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+// when shows an instant in the schedule's timezone (or UTC, named), see formatWhen.
+export function when(iso: string | null | undefined, timezone?: string | null): string {
+  return formatWhen(iso, timezone);
 }
 
 export function errMsg(e: unknown): string {

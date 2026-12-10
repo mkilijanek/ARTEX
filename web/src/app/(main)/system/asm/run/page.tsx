@@ -56,6 +56,7 @@ function RunInner() {
   const [run, setRun] = React.useState<ASMRun | null>(null);
   const [artifacts, setArtifacts] = React.useState<ASMArtifact[]>([]);
   const [error, setError] = React.useState("");
+  const [tz, setTz] = React.useState(""); // the schedule's IANA timezone; until it is known the times show UTC, named
   const [preview, setPreview] = React.useState<Preview | null>(null);
   const [loadingName, setLoadingName] = React.useState("");
 
@@ -73,6 +74,15 @@ function RunInner() {
 
   React.useEffect(load, [load]);
 
+  const scheduleId = run?.schedule_id ?? 0;
+  React.useEffect(() => {
+    if (!scheduleId) return;
+    api
+      .asmSchedule(scheduleId)
+      .then((s) => setTz(s.timezone ?? ""))
+      .catch(() => setTz("")); // a deleted schedule: the times stay in UTC, named
+  }, [scheduleId]);
+
   const active = run ? runIsActive(run.status) : false;
   React.useEffect(() => {
     if (!active) return;
@@ -84,6 +94,14 @@ function RunInner() {
     try {
       const { blob } = await api.asmArtifactBlob(id, name);
       save(blob, name);
+    } catch (e) {
+      toast.error(`Download failed: ${errMsg(e)}`);
+    }
+  };
+
+  const downloadAll = async () => {
+    try {
+      save(await api.asmArtifactsZipBlob(id), `asm-run-${id}.zip`);
     } catch (e) {
       toast.error(`Download failed: ${errMsg(e)}`);
     }
@@ -157,11 +175,11 @@ function RunInner() {
             <dl className="grid gap-x-6 gap-y-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
               <div>
                 <dt className="text-muted-foreground text-xs">Started</dt>
-                <dd>{when(run.started_at)}</dd>
+                <dd>{when(run.started_at, tz)}</dd>
               </div>
               <div>
                 <dt className="text-muted-foreground text-xs">Finished</dt>
-                <dd>{when(run.finished_at)}</dd>
+                <dd>{when(run.finished_at, tz)}</dd>
               </div>
               <div>
                 <dt className="text-muted-foreground text-xs">Duration</dt>
@@ -169,7 +187,7 @@ function RunInner() {
               </div>
               <div>
                 <dt className="text-muted-foreground text-xs">Window end (deadline)</dt>
-                <dd>{when(run.window_end)}</dd>
+                <dd>{when(run.window_end, tz)}</dd>
               </div>
               <div>
                 <dt className="text-muted-foreground text-xs">Task</dt>
@@ -218,10 +236,16 @@ function RunInner() {
       {run ? (
         <Card>
           <CardHeader>
-            <CardTitle className="text-base">Files</CardTitle>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <CardTitle className="text-base">Files</CardTitle>
+              <Button size="sm" variant="outline" disabled={artifacts.length === 0} onClick={downloadAll}>
+                <DownloadIcon className="size-3.5" />
+                Download all (ZIP)
+              </Button>
+            </div>
             <CardDescription>
               The content comes from the targets and is shown as text only. baseline.json is composed on download from
-              the previous complete run.
+              the previous complete run; the ZIP holds the stored files only.
             </CardDescription>
           </CardHeader>
           <CardContent>

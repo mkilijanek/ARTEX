@@ -36,6 +36,34 @@ All notable changes to this project are documented in this file. The format is b
 - Not included: finding assignee (issue 78); the design's defence-in-depth "initiating principal" check inside the
   platform tools; a model's tool-call arguments for platform tools stay visible in shared conversations.
 
+### Fixed: ASM low defects D8, D10, D11, D14 (ADR 0018, issues 220 and 239)
+
+- D8: `GET /api/asm/runs/{id}/artifacts.zip` returns the stored files of a run as one ZIP. An entry is exactly the stored
+  bytes of one of the five run files (so its SHA-256 is the one of the artifact list, also sent as
+  `X-Artifact-SHA256-<name>`; `X-Artifact-Truncated` lists cut files), the entry name is only ever one of
+  `db.ASMArtifactNames` (nothing with `/`, `\` or `..`, no `baseline.json`, no manifest or other file), a run with no
+  files answers 404. The run page has a "Download all (ZIP)" button.
+- D10: a run that ends as `failed` outside `asmFinalize` (an `interrupted` leftover found at the next start, which is
+  also what a restart of the panel leaves, or a failed finalisation) now gets `actions.log`, `assets.json`,
+  `findings.json` and a `summary.md` (counts, stop reason) from what its buffer or stored files still hold, when there is
+  any data at all (`asmSalvageArtifacts`). A run that died with its process keeps only its counters. No `changes.json`,
+  no change to the status or the baseline rule: a failed or partial run is never a baseline.
+- D11: the `asm_run_completed` summary carries up to three new findings (`top_findings`: title, severity, asset), the most
+  severe first, chosen in code from `changes.json`, never by the model. Title and asset are cleaned (`asmStr`: control
+  characters, line breaks, credentials, length) and escaped by each channel; the line stays numbers first, so an IM
+  channel that cuts it at 120 characters may not show them (webhooks do).
+- D14: the times of a run in the ASM pages are shown in the timezone of its schedule with the zone named
+  (`2026-12-09 13:00:00 (Europe/Warsaw)`), or in UTC named when the zone is unknown, not in the browser's local time; the
+  authorisation date is labelled UTC. The API and the stored format are unchanged (RFC 3339 instants).
+
+### Fixed: ASM `run_max_tokens` no longer counts cache reads (ADR 0018, issue 220)
+
+- Owner decision: reading from the provider's cache does not count against `limits.run_max_tokens`. The budget is the
+  input plus output tokens of the run's calls, where each call's input is taken without its cache read (llmrec reports
+  `input_tokens` with the cache reads included, so they are subtracted, never below zero per call). A run whose cache
+  reads alone exceed the limit is not stopped. The counters `input_tokens`, `cache_read_tokens` and `cache_write_tokens`
+  in `asm_runs.counters` are unchanged and still show the reported numbers.
+
 ### Fixed: ASM finish reminder and branded-asset severity (ADR 0018, issue 220, D5 D7 D16)
 
 - D5: an agent that ends its turn with plain text instead of calling `asm_finish_run` is reminded by the server
@@ -61,7 +89,7 @@ All notable changes to this project are documented in this file. The format is b
 - `limits.run_max_tokens` was parsed and validated but never enforced. It is now a hard stop: when the input plus output
   tokens of the run reach the limit, the agent's context is cancelled and the run ends partial with the stop reason
   `token_budget` (what it recorded is kept; it is never a baseline). The call that crosses the limit is paid for; the
-  next one is not made. Cache reads are counted as part of the input, not added again.
+  next one is not made. (Cache reads are not counted, see the entry above.)
 - No migration. The run's usage now also reaches the engine's budget ledger under its task (the ledger map is bounded and evicts).
 
 ### Fixed: ASM discovery gate, defect D4 (ADR 0018, issue 220)

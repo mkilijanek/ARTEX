@@ -22,7 +22,15 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
-import { type ASMRun, type ASMSchedule, authorizationGaps, deleteWarning, enableFailure, runStatus } from "@/lib/asm";
+import {
+  type ASMRun,
+  type ASMSchedule,
+  authorizationGaps,
+  dateInput,
+  deleteWarning,
+  enableFailure,
+  runStatus,
+} from "@/lib/asm";
 
 import { errMsg, RunStatusBadge, when } from "./_components/asm-bits";
 import { ScheduleDetail } from "./_components/schedule-detail";
@@ -189,7 +197,7 @@ export default function ASMSchedulesPage() {
                       <TableCell className="text-xs">
                         {gaps.length === 0 ? (
                           <span title={`${s.roe_id}, approved by ${s.roe_approver}`}>
-                            {s.roe_id} until {when(s.roe_valid_until).split(",")[0]}
+                            {s.roe_id} until {dateInput(s.roe_valid_until)} UTC
                           </span>
                         ) : (
                           <Badge variant="destructive" title="A run does not start without the full record">
@@ -201,7 +209,7 @@ export default function ASMSchedulesPage() {
                         {last ? (
                           <span title={runStatus(last.status).label}>
                             <RunStatusBadge status={last.status} />{" "}
-                            <span className="whitespace-nowrap">{when(last.started_at)}</span>
+                            <span className="whitespace-nowrap">{when(last.started_at, s.timezone)}</span>
                           </span>
                         ) : (
                           "-"
