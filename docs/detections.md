@@ -57,7 +57,8 @@ start before the ingestion delay.
 *failed* attempt, or one stopped by a server restart, up to `detectionAutoRetryMax` (3) attempts per finding (the
 storage hard cap is 10). The attempt number is visible on the run ("attempt n of 3"). Never retried: a run an operator
 stopped (`end_code=operator_stop`), a run stopped because its finding was triaged away (`finding_excluded`), a deleted
-session (`conversation_deleted`), and a completed run, including one with a telemetry gap or without validation. The
+session (`conversation_deleted`), a completed run, including one with a telemetry gap or without validation, and a
+finding that has a newer completed run of any kind (a manual run after the failed attempt). The
 retry after the ingestion delay (`not_before`) is a separate mechanism and does not use up attempts. A start that
 fails is logged and does not stop the scheduler.
 

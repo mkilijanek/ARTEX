@@ -103,6 +103,27 @@ func TestAutoRetryNeverFollowsAStopByAnOperatorOrATriagedFindingOrACompletedRun(
 	}
 }
 
+func TestAutoRetrySkipsAFindingWithANewerCompletedManualRun(t *testing.T) {
+	x := newDetLayer(t, "auto_retry_manual")
+	f := x.finding()
+	run, _, err := x.autoMax(f, true, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.exec(`UPDATE finding_detections SET status='failed', end_code='load_error', finished_at=now() - interval '2 hours' WHERE id=$1`, run.ID)
+	if !slices.Contains(x.candidates(time.Hour, 3), f) {
+		t.Fatal("setup: the failed attempt is not a candidate")
+	}
+	manual, _, _, err := x.d.CreateFindingDetection(x.ctx, CreateDetectionInput{FindingID: f, Path: "engine"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.exec(`UPDATE finding_detections SET status='completed', finished_at=now() WHERE id=$1`, manual.ID)
+	if slices.Contains(x.candidates(time.Hour, 3), f) {
+		t.Fatal("a finding with a newer completed manual run is a retry candidate")
+	}
+}
+
 func TestAutoRetrySkipsAFindingInAnExcludedStatus(t *testing.T) {
 	x := newDetLayer(t, "auto_retry_status")
 	f := x.finding()

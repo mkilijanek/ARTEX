@@ -1697,7 +1697,8 @@ func (d *DB) DetectionAutoRunCounts(ctx context.Context, taskID int64) (*Detecti
 // mode): the latest automatic attempt failed, or was stopped by a restart, at least minAge ago; fewer than
 // maxAttempts attempts were made; no automatic attempt is active or completed; none was stopped by an operator, by a
 // finding triaged away or by a deleted session (those are never retried); and the finding is not in an excluded
-// status. A completed run, including one with a telemetry gap or no validation, is never a candidate. The
+// status, and no completed run (of any trigger, for example a manual one) is newer than the failed attempt. A
+// completed run, including one with a telemetry gap or no validation, is never a candidate. The
 // ingestion-delay retry is a different mechanism (a run's not_before) and does not appear here.
 func (d *DB) DetectionAutoRetryCandidates(ctx context.Context, minAge time.Duration, maxAttempts, limit int) ([]int64, error) {
 	if maxAttempts <= 0 || maxAttempts > maxDetectionAutoAttempts {
@@ -1712,6 +1713,8 @@ func (d *DB) DetectionAutoRetryCandidates(ctx context.Context, minAge time.Durat
 		  AND r.auto_attempt < $2
 		  AND r.finished_at IS NOT NULL AND r.finished_at <= now() - make_interval(secs => $1::float8)
 		  AND f.status NOT IN ('false_positive','duplicate','ignored')
+		  AND NOT EXISTS (SELECT 1 FROM finding_detections m WHERE m.finding_id=r.finding_id AND m.id > r.id
+		                    AND m.status='completed' AND m.deleted_at IS NULL)
 		  AND NOT EXISTS (SELECT 1 FROM finding_detections y WHERE y.finding_id=r.finding_id AND y.trigger_kind='auto'
 		                    AND (y.status IN ('pending','running','completed')
 		                         OR y.end_code IN ('operator_stop','finding_excluded','conversation_deleted')))
