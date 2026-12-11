@@ -637,6 +637,11 @@ func (s *Server) asmServeLive(w http.ResponseWriter, r *http.Request, id int64, 
 	if err != nil || run.Status != db.ASMRunRunning {
 		return false
 	}
+	// Only a run this process is driving has a buffer worth showing. For any other running row (left by a process that
+	// died) the lookup must not create one: recovery tells a lost buffer from a live one.
+	if !s.asmRT().isActive(id) {
+		return false
+	}
 	b, err := s.asmBuf(r.Context(), id)
 	if err != nil {
 		return false

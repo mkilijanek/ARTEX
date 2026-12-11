@@ -366,6 +366,20 @@ func TestASMArtifactsLiveWhileRunning(t *testing.T) {
 	}
 	rbase := "/api/asm/runs/" + strconv.FormatInt(run.ID, 10) + "/artifacts/"
 
+	// a running row that no runner of this process drives (a dead process's leftover) is not served and gets no buffer
+	if w = request(http.MethodGet, rbase+"assets.json", ""); w.Code != 404 {
+		t.Fatalf("assets.json of an undriven run = %d, want 404", w.Code)
+	}
+	rt := s.asmRT()
+	rt.mu.Lock()
+	_, made := rt.bufs[run.ID]
+	rt.mu.Unlock()
+	if made {
+		t.Fatal("the lookup created a buffer for an undriven run")
+	}
+	rt.setActive(run.ID, true)
+	t.Cleanup(func() { rt.setActive(run.ID, false) })
+
 	// nothing is stored for a running run, yet the recorded state is readable, marked as not final
 	b, err := s.asmBuf(ctx, run.ID)
 	if err != nil {
