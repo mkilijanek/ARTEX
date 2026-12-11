@@ -13,6 +13,28 @@ All notable changes to this project are documented in this file. The format is b
   helper MCP process: handshake, `tools/list`, `Close` returning nil twice. Docs: `docs/norma-sdk-scope4-review.md` gains
   the v0.23.0 row. No live-model run was made.
 
+### Added: a running ASM run can be read before it ends (#239 D9)
+
+- `GET /api/asm/runs/{id}/artifacts/{name}` answers for `assets.json`, `findings.json` and `actions.log` of a run that is
+  still running, from the run's in-memory buffer, with `X-Artifact-Partial: in_progress` and `Cache-Control: no-store`.
+  The storage model is unchanged (artifacts are written once, at the end, ADR 0018 section 6): the live view is never
+  stored and so can never become a baseline. `changes.json` and `summary.md` need the finished run and stay 404 until it
+  ends. The ZIP is still available only for finished runs.
+
+### Added: assets.json marks seed subdomains on foreign hosting (#239 D16)
+
+- An unverified name under a seed domain that resolved outside the owned networks now carries `external_hosting: true`
+  in `assets.json`, next to `third_party` for names outside the seed domains. It is information only: the diff still
+  reports such a name as new or removed, because it is the organisation's own name (a takeover candidate included).
+  Third-party assets stay in the stored inventory and baseline (the baseline view is `assets.json` plus `findings.json` of
+  the previous run), where the diff already keeps them quiet.
+
+### Documented: webhook delivery to a local address needs `ARTEX_NOTIFY_ALLOW_LOCAL=1` (#239 D13)
+
+- The refusal is deliberate and unchanged: loopback and link-local addresses are blocked at connection time for every
+  notification channel, including the ASM run summary. ADR 0018 section 8 and `.env.example` now say so, and
+  `docker-compose.yml` passes the variable through (empty means off). A test covers a name that resolves to loopback.
+
 ### Fixed: verified HTTPS failed in sandbox workers while traffic capture was on
 
 - With `ARTEX_SANDBOX=required` and traffic capture on, every tool command in a worker container got

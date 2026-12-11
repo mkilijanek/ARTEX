@@ -85,6 +85,11 @@ type Asset struct {
 	// organisation depends on). It is set by the server. Diff does not report it as a new asset and does not track its
 	// removal: such names change without the organisation doing anything.
 	ThirdParty bool `json:"third_party,omitempty"`
+	// ExternalHosting marks an unverified name under a seed domain that resolved to addresses outside the owned
+	// networks: the operator's own name on someone else's hosting (a CDN, a DNS proxy, a SaaS). It is set by the
+	// server and is information only. Unlike ThirdParty it does not change the diff: a new or removed name under a
+	// seed domain is the organisation's own change (a takeover candidate included), so it is still reported.
+	ExternalHosting bool `json:"external_hosting,omitempty"`
 }
 
 // Key is the identity of an asset across runs.
