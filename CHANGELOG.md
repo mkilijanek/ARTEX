@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed: detection validation reports its state and accepts Sigma only (issue 90, part of epic 87)
+
+- `GET /api/detection/status` has a `validation` block: `configured`, and when configured `sigma_compiler`,
+  `ingest_delay_seconds` and `samples`. It carries no credential, workspace id, path or query.
+- `detectvalidate.Standard.Validate` refuses format `kql` (result `unvalidated`, no query) unless `Options.AllowRawKQL`
+  is set; only tests set it. Engine and agent already pass Sigma only, so behaviour does not change; the guard keeps
+  "no model-written KQL" true for any later caller.
+- No migration, no new route. Not verified: any real Azure call or real pySigma compile (offline tests only).
+
 ### Added: Signal as a chat bot transport (issue 9, ADR 0017 phases S2 to S4, one-to-one chats only)
 
 - **System > Chat Bot has a selector between Telegram and Signal** (Telegram is shown first). Choosing only shows that
