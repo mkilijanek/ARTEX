@@ -70,6 +70,19 @@ All notable changes to this project are documented in this file. The format is b
 - Shared helper `web/src/lib/data-export.ts`: RFC 4180 CSV with formula-injection protection (leading `=`, `+`, `-`,
   `@`, TAB, CR get an apostrophe), indented JSON, escaped SVG, Blob download.
 
+### Added: Sigma to KQL compiler script with pinned, hashed requirements and a default table mapping (issue 90, part of epic 87)
+
+- `scripts/detect/sigma_to_kql.py` implements the `ARTEX_DETECT_SIGMA_COMPILER` contract with pySigma and its Kusto
+  backend. Table, column names and an optional fixed predicate come only from an operator-owned mapping file
+  (`scripts/detect/mapping.default.json`); the rule's logsource must equal an entry and every field must be listed, so a
+  rule cannot choose a table, function, workspace or time range. Unmapped logsources and fields, keyword detections,
+  several rules, bad YAML and oversized input are refused with a short reason.
+- `scripts/detect/requirements.txt`: exact versions with all file hashes (`pip install --require-hashes`).
+- Not in the binary or the Docker image, no Dockerfile change, no migration, no route. Off unless the operator sets
+  `ARTEX_DETECT_SIGMA_COMPILER` and `ARTEX_DETECT_SIGMA_ARGS`.
+- Not verified: the default mapping against a real workspace, any Azure call, a compile of a real finding's rule. The
+  script tests need `ARTEX_TEST_SIGMA_PYTHON` and skip in CI. The script is not a sandbox (issue 136).
+
 ### Added: local analyst accounts (issue 77, docs/design-analyst-accounts.md)
 
 - Accounts: the existing `ARTEX` account is the single global administrator; the administrator creates analysts (a

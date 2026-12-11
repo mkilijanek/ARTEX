@@ -94,7 +94,8 @@ task archives. Redaction is best effort; leave samples off unless the lab data i
 
 ## Sigma compilation
 
-ARTEX does not install Python or pySigma. `SigmaCompiler` is an interface; the binary can run an operator-provided
+ARTEX does not install Python or pySigma into the binary or the image (the script and pins below are ready to install
+by hand). `SigmaCompiler` is an interface; the binary can run an operator-provided
 executable (`ARTEX_DETECT_SIGMA_COMPILER`, fixed arguments in `ARTEX_DETECT_SIGMA_ARGS`) with this contract: the rule
 on stdin, KQL on stdout, exit 0 on success, exit 2 when the rule is invalid (reason on stderr), any other exit for a
 tool failure. The process runs with an empty environment, a 20 s limit, 64 KiB in and out, and no shell. It cannot be
@@ -104,26 +105,56 @@ scrubbed of paths and environment assignments before they are shown (`syntax_err
 Without a compiler, Sigma rules stay `unvalidated` ("Sigma compilation is not available on this server"). Raw KQL is
 not accepted at all (difference 9 below).
 
-### Required pinned tooling (not yet in the image)
+### The shipped compiler script and its pinned tooling (not in the image)
 
-The owner's rule is exact versions, no `latest`. The image or host that provides the compiler needs, pinned in a
-requirements file with hashes and listed in the SBOM:
+`scripts/detect/` has everything the compiler needs, outside the Go binary and outside the Docker image:
 
-- `pysigma` (exact version),
-- the Kusto backend for pySigma (`pysigma-backend-kusto`, exact version),
-- a pipeline package for the tables in use, or the local pipeline file below,
-- a small wrapper that implements the stdin/stdout/exit-code contract above with `yaml.safe_load` semantics.
+- `requirements.txt`: exact versions with every file hash (top level `pysigma-backend-kusto==1.0.1`, which resolves
+  `pysigma==1.5.1`), installed with `pip install --require-hashes`. No `latest`. The versions are the ones the offline
+  tests ran with, not a lab choice: the owner confirms or changes them in the lab and lists them in the SBOM.
+- `sigma_to_kql.py`: implements the contract above (stdin rule, stdout KQL, exit 2 for an invalid rule). It reads
+  nothing from the rule except its text: the **table, the column names and an optional fixed predicate come from a
+  mapping file the operator owns**, and the query is built by the script as `<Table>` newline `| where <fixed> and
+  (<compiled predicate>)`. The rule's logsource must equal one mapping entry, and every field of its detection must
+  be listed for that entry; anything else is refused with a short reason (a keyword-only detection, a second rule,
+  a field or log source without a mapping, bad YAML, too large). So a rule cannot choose a table, a function, a
+  workspace or a time range, and the model never writes KQL. The script uses pySigma's safe loader, disables the
+  `socket` module as a second line of defence, sets CPU (10 s), memory (1 GiB) and file descriptor limits, and prints
+  no traceback or path.
+- `mapping.default.json`: the default mapping for the log sources the routing offers (`webserver` to `W3CIISLog`,
+  `waf` to `AzureDiagnostics` with a fixed `Category` predicate, `windows/security` to `SecurityEvent`, `linux/auditd`
+  to `Syslog`, `firewall` to `CommonSecurityLog`). `authentication` and `database` have no entry, so rules for them
+  stay unvalidated. **It was written from public table schemas and has not been checked against any real
+  workspace**: acceptance criterion 13 depends on it.
 
-Pick the versions in the lab and record them in the image change that adds them; this change deliberately adds none.
+Field names in the mapping use letters, digits, underscore and dot only (`cs_uri_query`, not `cs-uri-query`), because
+`detect.CheckSigma` refuses anything else before a rule reaches the compiler; `TestDefaultSigmaMappingIsReachableByRulesTheCheckAccepts`
+checks every shipped entry against it without Python. **Known gap:** the model is not told which field names the
+mapping offers, so in the lab a rule can fail with "the field ... is not mapped for this log source" (a `syntax_error`)
+until the mapped names are given to the engine's prompt or the agent's context. That is a follow-up.
+
+Install and wire it (the paths are examples; no spaces, because `ARTEX_DETECT_SIGMA_ARGS` is split on spaces):
+
+```
+python3 -m venv /opt/artex-sigma
+/opt/artex-sigma/bin/pip install --require-hashes -r scripts/detect/requirements.txt
+ARTEX_DETECT_SIGMA_COMPILER=/opt/artex-sigma/bin/python
+ARTEX_DETECT_SIGMA_ARGS="/opt/artex/scripts/detect/sigma_to_kql.py --mapping /opt/artex/scripts/detect/mapping.default.json"
+```
+
+The script is not a sandbox. The network, filesystem and credential boundary is the place it runs (a container or
+host without egress, without the ARTEX data directory and without the `ARTEX_DETECT_*` values); that is the sandbox
+work of issue 136.
 
 ### Field and table mapping (configuration, not code)
 
-A compiled query only matches when the Sigma `logsource` maps to the workspace's real tables and columns. Ship one
-pipeline file per data source and pass it through `ARTEX_DETECT_SIGMA_ARGS`. An example shape for the lab:
+A compiled query only matches when the Sigma `logsource` maps to the workspace's real tables and columns. The mapping
+is the JSON file `--mapping` names (default `scripts/detect/mapping.default.json`, see above), one entry per log
+source. An example shape for the lab:
 
 | Data source (`detection_rules.data_source`) | Typical table | Notes |
 | --- | --- | --- |
-| `http_access` | `W3CIISLog`, or `AzureDiagnostics` (App Gateway, Front Door) | map `cs-uri-stem`, `cs-uri-query`, `sc-status`, `c-ip` |
+| `http_access` | `W3CIISLog`, or `AzureDiagnostics` (App Gateway, Front Door) | map `cs_uri_stem`, `cs_uri_query`, `sc_status`, `c_ip` (underscores: the Sigma check allows no hyphen in a field name) |
 | `waf` | `AzureDiagnostics` (`Category == "ApplicationGatewayFirewallLog"`), `CommonSecurityLog` | |
 | `windows_security` | `SecurityEvent` | map `EventID` |
 | `linux_audit` | `Syslog` | |
@@ -197,7 +228,12 @@ Tested with a fake Azure (httptest) and fake compilers: window computation, the 
 caching, timespan, workspace in the path, errors without secrets, timeout, row cap), compiler contract, baseline
 labelling, deferral, `telemetry_gap` logic, redaction and caps, and the environment scrub.
 
-Not tested, and not claimed: any real Azure call, a real pySigma compile, the real table mapping, the lab's ingestion
+The shipped script is tested through `ExecCompiler` with a real pySigma 1.5.1 and Kusto backend 1.0.1 only when
+`ARTEX_TEST_SIGMA_PYTHON` names a Python with the pinned requirements; CI has none, so those tests skip there. They
+compile mapped web and WAF rules, check the output against the reject list, and refuse unmapped fields and log
+sources, keyword detections, a Python YAML tag, two documents and an injected value.
+
+Not tested, and not claimed: any real Azure call, a compile of a rule from a real finding, the real table mapping, the lab's ingestion
 delay, and acceptance criterion 13 (one web finding gives a Sigma rule with a KQL variant, at least one hit in the
 attack window and none in the baseline). The owner's run must record the measured ingestion delay and set
 `ARTEX_DETECT_INGEST_DELAY` to it.
