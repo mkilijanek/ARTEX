@@ -523,3 +523,17 @@ func TestDiffThirdPartyAssetsAreQuiet(t *testing.T) {
 		t.Fatalf("owned asset removal: %+v", r4.Changes)
 	}
 }
+
+// An externally hosted seed subdomain is information only: unlike a third-party asset it stays a new asset and goes
+// through the removal rule, because a name of the organisation's own that appears or vanishes is the organisation's change.
+func TestDiffExternalHostingIsStillReported(t *testing.T) {
+	cdn := Asset{Host: "cdn.example.com", Ownership: OwnershipUnverified, ExternalHosting: true}
+	r := Diff(Snapshot{}, Snapshot{Assets: []Asset{cdn}}, DiffOptions{Complete: true, Now: t1})
+	if !reflect.DeepEqual(r.Changes.NewAssets, []string{"cdn.example.com"}) {
+		t.Fatalf("new assets: %v", r.Changes.NewAssets)
+	}
+	r2 := Diff(Snapshot{Assets: r.Assets}, Snapshot{}, DiffOptions{Complete: true, Now: t1})
+	if len(r2.Changes.PendingRemoval) != 1 {
+		t.Fatalf("removal rule skipped: %+v", r2.Changes)
+	}
+}
