@@ -4340,11 +4340,40 @@ func (s *Server) gc(w http.ResponseWriter, r *http.Request) {
 
 // --- utils ---
 
+// CORSOriginsEnv lists the web origins (comma-separated, exact scheme://host[:port]) that may call the API from a
+// browser page of another origin. Unset means none: the panel is served by the same origin as the API, so no CORS header
+// is needed, and a page on a foreign origin cannot read a response. Added for #239 D15; it replaces a fixed
+// Access-Control-Allow-Origin: *.
+const CORSOriginsEnv = "ARTEX_CORS_ORIGINS"
+
+// corsAllowlist parses CORSOriginsEnv. An entry that is not an exact origin (a path, a wildcard, an unknown scheme) is
+// dropped, so "*" in the variable never turns into allow-everything.
+func corsAllowlist(raw string) map[string]bool {
+	out := map[string]bool{}
+	for _, e := range strings.Split(raw, ",") {
+		e = strings.TrimSpace(e)
+		u, err := url.Parse(e)
+		if e == "" || err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Host != strings.TrimSpace(u.Host) ||
+			strings.ContainsAny(u.Host, "*@") || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+			continue
+		}
+		out[u.Scheme+"://"+strings.ToLower(u.Host)] = true
+	}
+	return out
+}
+
+// cors answers cross-origin browser requests only for the origins in CORSOriginsEnv. Without a match it adds no
+// Access-Control-* header, so the browser withholds the response from the foreign page; same-origin requests (the
+// panel) do not need one. The preflight of a foreign origin is answered 204 and carries no permission.
 func cors(next http.Handler) http.Handler {
+	allowed := corsAllowlist(os.Getenv(CORSOriginsEnv))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		w.Header().Add("Vary", "Origin")
+		if o := r.Header.Get("Origin"); o != "" && allowed[strings.ToLower(o)] {
+			w.Header().Set("Access-Control-Allow-Origin", o)
+			w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(204)
 			return

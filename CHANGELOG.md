@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Security: the API no longer answers `Access-Control-Allow-Origin: *` (#239 D15)
+
+- Every `/api/` response carried `Access-Control-Allow-Origin: *`. It could not expose an authenticated session (the
+  cookie is `SameSite=Strict`, and a wildcard is never honoured with credentials), but it let any page read the public
+  routes and a response obtained with a bearer token. The panel and the browser extension do not need it (same origin,
+  and extension host permissions). CORS headers are now sent only to the origins listed in `ARTEX_CORS_ORIGINS`
+  (comma-separated exact origins, no wildcard; unset means none), with `Vary: Origin` and `Authorization` allowed.
+  A separate front end on another origin must list its origin.
+
 ### Changed: operator and model provenance are separate (issue 248, Refs only)
 
 - **Origins.** Goal, hint, constraint and intent rows now record who wrote them, chosen by the server and never taken from

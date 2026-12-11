@@ -83,6 +83,7 @@ services:
       # Tool RAG observation: empty means the default (observe); "off" disables it. See docs/tool-rag-observation.md.
       ARTEX_TOOL_RAG: ${ARTEX_TOOL_RAG:-}
       ARTEX_TOOL_RAG_TOPK: ${ARTEX_TOOL_RAG_TOPK:-}
+      ARTEX_CORS_ORIGINS: ${ARTEX_CORS_ORIGINS:-}
       ARTEX_NOTIFY_ALLOW_LOCAL: ${ARTEX_NOTIFY_ALLOW_LOCAL:-}
       # Tool isolation: empty means the default (on). "off" keeps the old behaviour and
       # only adds warnings; see .env.example.
