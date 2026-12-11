@@ -26,7 +26,7 @@ const signalSidecarObjectToken = "signal_sidecar"
 func referenceWithoutSignalSidecar(lines []string) []string {
 	var out []string
 	for _, l := range lines {
-		if !strings.Contains(l, signalSidecarObjectToken) && !strings.Contains(l, chatBridgeObjectToken) && !isInterceptActorLine(l) && !isAsmLine(l) && !isUsersLine(l) && !isAssigneeLine(l) {
+		if !strings.Contains(l, signalSidecarObjectToken) && !strings.Contains(l, chatBridgeObjectToken) && !isInterceptActorLine(l) && !isAsmLine(l) && !isUsersLine(l) && !isAssigneeLine(l) && !isBenchmarkLine(l) {
 			out = append(out, l)
 		}
 	}
