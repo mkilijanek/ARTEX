@@ -1,7 +1,7 @@
 # Detection validation backend
 
 Issue 90, part of the detection engineering epic (issue 87). This is the server side of `run_detection_query`: it
-takes a Sigma or KQL rule from the detection engine, checks it against lab telemetry in one Azure Log Analytics
+takes a Sigma rule from the detection engine (raw KQL is refused, see difference 9), checks it against lab telemetry in one Azure Log Analytics
 workspace and returns hit counts. The code is the package `detectvalidate`. The engine (issue 94) calls only the
 `detectvalidate.Validator` interface. The feature is off by default and ships no Python.
 
@@ -101,8 +101,8 @@ tool failure. The process runs with an empty environment, a 20 s limit, 64 KiB i
 stopped from using the network by this code: run it where the host or image forbids that. Compiler messages are
 scrubbed of paths and environment assignments before they are shown (`syntax_error`).
 
-Without a compiler, Sigma rules stay `unvalidated` ("Sigma compilation is not available on this server") and KQL
-rules still validate.
+Without a compiler, Sigma rules stay `unvalidated` ("Sigma compilation is not available on this server"). Raw KQL is
+not accepted at all (difference 9 below).
 
 ### Required pinned tooling (not yet in the image)
 
@@ -221,6 +221,17 @@ attack window and none in the baseline). The owner's run must record the measure
 6. **Baseline handling** as described above.
 7. **Names:** `ARTEX_DETECT_INGEST_DELAY`, `ARTEX_DETECT_SAMPLES`, `ARTEX_DETECT_PROXY` follow the plan; the Sigma
    compiler and liveness variables are new.
-8. **Not done here:** the `run_detection_query` tool registration, the `detect` engine wiring (it belongs to issue 94
-   and the agent issue), the status route (`configured: true|false`), the dialer-level host pinning (hosts are fixed
-   in code and redirects are refused; the transport is not otherwise restricted).
+8. **Wiring (updated):** the `run_detection_query` registration is the detector agent's (issue 89), the engine calls
+   the validator (issue 94), and `GET /api/detection/status` has a `validation` block (below). Still not done: the
+   dialer-level host pinning (hosts are fixed in code and redirects are refused; the transport is not otherwise
+   restricted).
+9. **Sigma only, fail closed.** `Validate` refuses format `kql` unless `Options.AllowRawKQL` is set. No production path
+   sets it (the config builder does not), and the engine and the agent only ever pass `sigma`. This keeps the epic's
+   decision "no model-written KQL" true even if a caller is added later by mistake. The tests set the option to
+   exercise the query logic without a compiler.
+
+## The `validation` block of the status route
+
+`GET /api/detection/status` carries `"validation"`: `{"configured": false}` when no workspace is configured, otherwise
+`{"configured": true, "sigma_compiler": bool, "ingest_delay_seconds": n, "samples": bool}`. It holds no credential,
+workspace id, path or query.
