@@ -42,6 +42,27 @@ Notes are limited to 4000 characters. A second start while a run is active retur
 the answer is `409` (`detection is switched off on this server`); the read and delete routes work either way. The web
 panel on the task's Detections tab, the Findings menu and the finding details uses the same route.
 
+## Automatic trigger and retry (issue 92)
+
+Off by default and inert unless `ARTEX_DETECTION` is on. System Settings > Automatic detections (or `PUT /api/settings`):
+`detection_auto` (a run for each new finding, from the scheduler's own finding watermark), `detection_auto_after_retest`
+(a run when a retest completes as `reproduced`; with both on only this one applies), `detection_auto_max_concurrent`
+(1 to 4, default 1; a finding is never dropped for load, its run waits as pending) and `detection_auto_retry`.
+Each automatic run is an engine run, so a model session. `false_positive`, `duplicate` and `ignored` findings are
+skipped; a status change later is not retried. With a validation workspace configured, an automatic run does not
+start before the ingestion delay.
+
+**Retry (owner decision of 2026-11-20).** Default: block, so a failed attempt stays the only one. With
+`detection_auto_retry` on, the scheduler starts the next attempt `detectionAutoRetryDelay` (15 minutes) after a
+*failed* attempt, or one stopped by a server restart, up to `detectionAutoRetryMax` (3) attempts per finding (the
+storage hard cap is 10). The attempt number is visible on the run ("attempt n of 3"). Never retried: a run an operator
+stopped (`end_code=operator_stop`), a run stopped because its finding was triaged away (`finding_excluded`), a deleted
+session (`conversation_deleted`), and a completed run, including one with a telemetry gap or without validation. The
+retry after the ingestion delay (`not_before`) is a separate mechanism and does not use up attempts. A start that
+fails is logged and does not stop the scheduler.
+
+The delay and the cap are constants in the server (not settings): see the decisions in the pull request.
+
 ## Limits
 
 | Limit | Value |

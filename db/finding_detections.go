@@ -249,8 +249,10 @@ type CreateDetectionInput struct {
 	// AutoNext (automatic runs only, AutoAttempt 0) lets the database pick the attempt number under the
 	// finding's lock: 1 for the first automatic run; a later one only when AutoRetry is set and no automatic run of
 	// the finding is active or completed (the attempts so far all failed or were stopped).
-	AutoNext         bool
-	AutoRetry        bool
+	AutoNext  bool
+	AutoRetry bool
+	// AutoMaxAttempts caps the attempt number of a retry (0 or above 10: the hard cap of 10).
+	AutoMaxAttempts  int
 	StartedByKind    string // "" means operator
 	StartedBySubject string
 	// NotBefore keeps an engine run from being claimed before this time (the ingestion delay of an automatic run).
@@ -388,15 +390,22 @@ func (d *DB) CreateFindingDetection(ctx context.Context, in CreateDetectionInput
 	}
 	if trigger == "auto" && in.AutoNext {
 		var last int
-		var live bool
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(max(auto_attempt),0), COALESCE(bool_or(status IN ('pending','running','completed')),false)
-			FROM finding_detections WHERE finding_id=$1 AND trigger_kind='auto'`, in.FindingID).Scan(&last, &live); err != nil {
+		var live, barred bool
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(max(auto_attempt),0), COALESCE(bool_or(status IN ('pending','running','completed')),false),
+				COALESCE(bool_or(end_code IN ('operator_stop','finding_excluded','conversation_deleted')),false)
+			FROM finding_detections WHERE finding_id=$1 AND trigger_kind='auto'`, in.FindingID).Scan(&last, &live, &barred); err != nil {
 			return nil, nil, false, err
+		}
+		limit := maxDetectionAutoAttempts
+		if in.AutoMaxAttempts > 0 && in.AutoMaxAttempts < limit {
+			limit = in.AutoMaxAttempts
 		}
 		switch {
 		case last == 0:
 			in.AutoAttempt = 1
-		case !in.AutoRetry || live || last >= maxDetectionAutoAttempts:
+		// A run an operator stopped, whose finding was triaged away or whose session was deleted is never retried
+		// (owner decision on issue 92): only a failure, or a stop by a restart, is.
+		case !in.AutoRetry || live || barred || last >= limit:
 			return nil, nil, false, ErrDetectionAutoRunExists
 		default:
 			in.AutoAttempt = last + 1
@@ -1680,6 +1689,44 @@ func (d *DB) DetectionAutoRunCounts(ctx context.Context, taskID int64) (*Detecti
 			return nil, err
 		}
 		out.Tasks = append(out.Tasks, t)
+	}
+	return out, rows.Err()
+}
+
+// DetectionAutoRetryCandidates lists findings whose automatic detection should be attempted again (issue 92, retry
+// mode): the latest automatic attempt failed, or was stopped by a restart, at least minAge ago; fewer than
+// maxAttempts attempts were made; no automatic attempt is active or completed; none was stopped by an operator, by a
+// finding triaged away or by a deleted session (those are never retried); and the finding is not in an excluded
+// status. A completed run, including one with a telemetry gap or no validation, is never a candidate. The
+// ingestion-delay retry is a different mechanism (a run's not_before) and does not appear here.
+func (d *DB) DetectionAutoRetryCandidates(ctx context.Context, minAge time.Duration, maxAttempts, limit int) ([]int64, error) {
+	if maxAttempts <= 0 || maxAttempts > maxDetectionAutoAttempts {
+		maxAttempts = maxDetectionAutoAttempts
+	}
+	rows, err := d.QueryContext(ctx, `SELECT r.finding_id FROM finding_detections r
+		JOIN findings f ON f.id = r.finding_id
+		WHERE r.trigger_kind='auto' AND r.deleted_at IS NULL
+		  AND r.auto_attempt = (SELECT max(x.auto_attempt) FROM finding_detections x WHERE x.finding_id=r.finding_id AND x.trigger_kind='auto')
+		  AND r.status IN ('failed','stopped')
+		  AND r.end_code NOT IN ('operator_stop','finding_excluded','conversation_deleted')
+		  AND r.auto_attempt < $2
+		  AND r.finished_at IS NOT NULL AND r.finished_at <= now() - make_interval(secs => $1::float8)
+		  AND f.status NOT IN ('false_positive','duplicate','ignored')
+		  AND NOT EXISTS (SELECT 1 FROM finding_detections y WHERE y.finding_id=r.finding_id AND y.trigger_kind='auto'
+		                    AND (y.status IN ('pending','running','completed')
+		                         OR y.end_code IN ('operator_stop','finding_excluded','conversation_deleted')))
+		ORDER BY r.finished_at, r.id LIMIT $3`, minAge.Seconds(), maxAttempts, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
 	}
 	return out, rows.Err()
 }
