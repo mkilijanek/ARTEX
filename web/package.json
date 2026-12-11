@@ -11,6 +11,7 @@
     "format": "biome format --write",
     "check": "biome check",
     "test": "node --test src/lib/*.test.mjs",
+    "bench:bundle": "node scripts/bundle-size.mjs",
     "check:fix": "biome check --write",
     "prepare": "husky",
     "generate:presets": "ts-node -P tsconfig.scripts.json src/scripts/generate-theme-presets.ts"
