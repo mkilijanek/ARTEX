@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: verified HTTPS failed in sandbox workers while traffic capture was on
+
+- With `ARTEX_SANDBOX=required` and traffic capture on, every tool command in a worker container got
+  `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `GIT_SSL_CAINFO` and `NODE_EXTRA_CA_CERTS` pointing at the
+  recording proxy's CA (`/app/data/public/traffic-ca-cert.pem`). That file exists only in the panel container, so
+  curl, Python requests, git and Node refused every verified TLS connection (curl exit 77, "error setting certificate
+  file"); plain HTTP and SOCKS still worked. `sandbox.FilterPanelEnv` now drops these variables like it already drops
+  the panel's proxy variables: the worker's own egress proxy tunnels TLS without re-signing, so the system CA store is
+  the right one there. `ARTEX_SANDBOX=off` is unchanged (tools run in the panel container, where the file exists).
+
 ### Added: finding assignee (issue 78, continues the local accounts of issue 77)
 
 - **A finding can be assigned to an account.** Detail page: the Status card has an **Assignee** row (picker of the active
