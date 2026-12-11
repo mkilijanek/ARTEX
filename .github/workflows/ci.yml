@@ -144,6 +144,8 @@ jobs:
       - run: npx tsc --noEmit
       - run: npm test
       - run: npm run build:static
+      # Bundle budget (issue #288): needs web/out, so it must run after build:static and cannot live in npm test.
+      - run: npm run bench:bundle
 
   docker-build:
     runs-on: ubuntu-latest
