@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Security: diskcache stays out of the Sigma compiler (Dependabot alert 137, GHSA-w8v5-vhqr-4h9v)
+
+- `diskcache` (every release up to 5.6.3, no fixed version) unpickles data from its cache directory. It reaches `scripts/detect/requirements.txt` only through pySigma, which uses it for MITRE tag validation. `sigma_to_kql.py` never loads it, so the alert was dismissed as not used.
+- `TestSigmaScriptNeverLoadsDiskcache` runs the compiler and fails if `diskcache` or pySigma's MITRE modules are loaded afterwards. If a pySigma upgrade changes that, the dismissal must be revisited. Like the other script tests it runs only when `ARTEX_TEST_SIGMA_PYTHON` is set.
+
 ### Security: update klauspost/compress to 1.20.2 (Dependabot alert 136, GHSA-fpmh-frq8-7rj8)
 
 - `github.com/klauspost/compress` goes from 1.18.7 to 1.20.2. Versions before 1.20.2 panic with an out-of-range slice
