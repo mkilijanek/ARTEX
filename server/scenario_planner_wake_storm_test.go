@@ -268,7 +268,7 @@ func scnTask(t *testing.T, m *Manager, s *Server, description, goal string, prof
 // does not run (the goalless branch of Engine.plannerLoop).
 func scnGoal(t *testing.T, task *Task, text string) int64 {
 	t.Helper()
-	id, err := task.Store.AddGoal(map[string]any{"text": text}, "human")
+	id, err := task.Store.AddGoal(map[string]any{"text": text}, db.OriginOperator)
 	if err != nil {
 		t.Fatalf("AddGoal: %v", err)
 	}

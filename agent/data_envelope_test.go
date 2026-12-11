@@ -154,7 +154,7 @@ func newPlannerEnvFixture(t *testing.T) plannerEnvFixture {
 	must(ts.AddNode(db.KindFinding, map[string]any{"summary": markFindingSum + forged}, 9, "confirmed", "worker-1", nil))
 	member := must(ts.AddNode(db.KindFact, map[string]any{"summary": "digest member"}, 0, "confirmed", "worker-1", nil))
 	must(ts.AddDigest(map[string]any{"body": markDigest + forged}, []int64{member}))
-	must(ts.AddNode(db.KindHint, map[string]any{"text": markOpHint}, 0, "active", "human", nil))
+	must(ts.AddNode(db.KindHint, map[string]any{"text": markOpHint}, 0, "active", db.OriginOperator, nil))
 	must(ts.AddNode(db.KindHint, map[string]any{"text": markAgentHint + forged}, 0, "active", "worker-1", nil))
 	must(d.Exploration(source.ExplorationID).AddNode(db.KindFact, map[string]any{"summary": markRelated + forged}, 0, "confirmed", "worker-1", nil))
 	return plannerEnvFixture{ts: ts, taskID: current.ID, intentID: intent, d: d, workDir: t.TempDir()}
@@ -485,7 +485,9 @@ func TestWorkerLaunchFramesAssets(t *testing.T) {
 			if n := forgedFrames(all, envNonce); n > 0 {
 				t.Errorf("%d forged frame open(s) survived", n)
 			}
-			if !strings.Contains(outside, markIntent) || strings.Contains(inside, markIntent) {
+			// The assigned intent stays in the system prompt unframed (C15, residual). Since
+			// #248 the same summary may also appear in the overview's intent_summaries frame.
+			if !strings.Contains(outside, markIntent) {
 				t.Errorf("the intent summary is the worker's assignment: it must stay outside the frames")
 			}
 		})
