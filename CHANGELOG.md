@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Docs: add the adversarial audit report that PR 262 described but did not commit (Refs #7)
+
+- `docs/adversarial-audit-2026.md` was written for the audit of agent attack classes (ASM, chat bridge, raw MCP results, main-agent writes) but `/docs/*` is git-ignored, so it never reached `main` and `TestAgenticAuditDocTestsExist` skipped it silently. It is now tracked; the test checks every `TestName` it cites.
+
 ### Changed: operator and model provenance are separate (issue 248, Refs only)
 
 - **Origins.** Goal, hint, constraint and intent rows now record who wrote them, chosen by the server and never taken from
