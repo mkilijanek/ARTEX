@@ -1385,6 +1385,10 @@ export interface AgentDetail {
   task_timeout_wrapup_default?: string;
   task_timeout_wrapup_max_turns?: number;
   task_timeout_wrapup_max_turns_default?: number;
+  // Present only for an Agent that runs under a code-owned tool profile (the detector, the ASM agent): the exact
+  // tool names its model gets, read-only. ignored_bindings lists bindings that have no effect (detector: they also
+  // refuse a start).
+  tool_profile?: { restricted: boolean; read_only: boolean; tools: string[]; ignored_bindings: string[] };
 }
 
 // ---- MCP ----

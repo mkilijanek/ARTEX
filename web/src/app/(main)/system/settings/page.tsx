@@ -13,7 +13,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
-import { autoModeNote, DETECTION_AUTO_ATTEMPT_CAP, DETECTION_AUTO_MAX_LIMIT, parseAutoMax } from "@/lib/detection-auto-settings";
+import { autoModeNote, DETECTION_AUTO_ATTEMPT_CAP, DETECTION_AUTO_MAX_LIMIT, DETECTION_AUTO_RETRY_DELAY_MINUTES, parseAutoMax } from "@/lib/detection-auto-settings";
 import type { Settings } from "@/lib/types";
 import { useDetectionEnabled } from "@/lib/use-detection-enabled";
 
@@ -755,8 +755,9 @@ export default function SystemSettingsPage() {
                 <b>When both triggers are on, only after-retest applies:</b> a run starts only when a retest completes with the verdict reproduced,
                 not when a finding is created. A finding that is false positive, duplicate or ignored is skipped, and a later status change is not retried.
                 <br />
-                <b>Retry is trigger-driven:</b> there is no timed sweep. When the earlier attempts failed or were stopped, the next trigger (in practice a further reproduced
-                retest) starts a new attempt, up to a hard cap of {DETECTION_AUTO_ATTEMPT_CAP} attempts per finding.
+                <b>Retry</b> (off by default: a failed attempt then stays the only one) starts the next attempt {DETECTION_AUTO_RETRY_DELAY_MINUTES} minutes after a failed attempt
+                (or one stopped by a restart), up to {DETECTION_AUTO_ATTEMPT_CAP} attempts per finding. A run an operator stopped, a finding that was triaged away
+                and a run that completed (also with a telemetry gap or without validation) are never retried.
               </CardDescription>
             </CardHeader>
             <CardContent className="flex flex-col gap-4">

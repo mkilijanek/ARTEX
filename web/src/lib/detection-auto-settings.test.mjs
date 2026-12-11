@@ -24,7 +24,7 @@ test("autoModeNote states the precedence and the idle retry", () => {
 });
 
 test("autoAttemptLabel only labels automatic runs with an attempt number", () => {
-  assert.equal(autoAttemptLabel({ trigger_kind: "auto", auto_attempt: 2 }), "attempt 2 of 10");
+  assert.equal(autoAttemptLabel({ trigger_kind: "auto", auto_attempt: 2 }), "attempt 2 of 3");
   assert.equal(autoAttemptLabel({ trigger_kind: "manual", auto_attempt: 0 }), "");
   assert.equal(autoAttemptLabel({ trigger_kind: "auto" }), "");
   assert.equal(autoAttemptLabel({ trigger_kind: "auto", auto_attempt: 0 }), "");

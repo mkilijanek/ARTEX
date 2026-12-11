@@ -129,6 +129,7 @@ func (sc *Scheduler) step() {
 	}
 	if autoDetect {
 		sc.autoDetectRetests()
+		sc.autoDetectRetries()
 	}
 	if len(triggers) > 0 {
 		sc.fireIntervals(triggers)
