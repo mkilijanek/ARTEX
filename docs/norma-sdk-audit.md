@@ -2,7 +2,7 @@
 
 > **Current state (issue #102).** The SDK is no longer vendored. ARTEX requires the owner's
 > fork as an ordinary Go module: `github.com/mkilijanek/Norma` at an exact release tag
-> (v0.10.1 when this note was written; v0.22.0 since the bump recorded in the changelog), with no `replace`, checked against the checksum
+> (v0.10.1 when this note was written; v0.23.0 since the bump recorded in the changelog), with no `replace`, checked against the checksum
 > database. `scripts/check-norma-module.sh` (CI step "Norma SDK supply chain") fails on a
 > pseudo-version, a `replace`, a missing `go.sum` line, `GONOSUMDB`/`GOPRIVATE`/`GOINSECURE`
 > covering the module, `GOSUMDB=off`, a `GOFLAGS` without `-mod=readonly`, or a failing
@@ -13,7 +13,7 @@
 > first, then bump the tag here with `go get github.com/mkilijanek/Norma@<tag>`.
 >
 > The behaviour review of the SDK against ARTEX's call sites (issue #102, scope 4) is kept current in
-> [`norma-sdk-scope4-review.md`](norma-sdk-scope4-review.md) (last read against v0.22.0).
+> [`norma-sdk-scope4-review.md`](norma-sdk-scope4-review.md) (read against v0.22.0, v0.23.0 delta added).
 
 Milestone [#11](https://github.com/mkilijanek/ARTEX/milestone/11), audited
 2026-11-15. Implementation branch: `norma-sdk/upgrade-integration`, targeting

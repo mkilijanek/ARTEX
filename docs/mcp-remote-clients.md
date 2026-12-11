@@ -10,7 +10,7 @@ SSE) and the Norma SDK `mcp` package (stdio). Only the tools subset is implement
 | - | - | - | - |
 | `http` (Streamable HTTP) | `mcphttp.New` | 2026-07-28 (modern); 2025-06-18, 2025-03-26, 2024-11-05 (legacy) | `auto`: probe with `server/discover`, fall back to `initialize` |
 | `sse` (legacy GET /sse + POST /message) | `mcphttp.NewSSE` | 2024-11-05 offered; 2025-06-18 / 2025-03-26 accepted if the server selects them | legacy only (the transport is deprecated and does not exist in 2026-07-28) |
-| `stdio` | Norma `mcp.NewStdioClient` | 2024-11-05 (the SDK v0.22.0 also implements 2026-07-28, see "Stdio" below) | legacy only: ARTEX does not pass an era to the SDK |
+| `stdio` | Norma `mcp.NewStdioClient` | 2024-11-05 (the SDK (v0.22.0 and later) also implements 2026-07-28, see "Stdio" below) | legacy only: ARTEX does not pass an era to the SDK |
 
 ## Streamable HTTP profiles
 
@@ -65,7 +65,7 @@ Executable as `TestCompatibilityMatrix` in `mcphttp/modern_test.go`.
 
 ## Stdio
 
-The pinned Norma SDK (v0.22.0) already pages `tools/list` (bounded, repeated cursors detected, but on a later-page
+The pinned Norma SDK (v0.22.0, unchanged in v0.23.0) already pages `tools/list` (bounded, repeated cursors detected, but on a later-page
 failure it returns the tools read so far together with `ErrIncompleteDiscovery`; ARTEX treats any error as a failed
 discovery and ignores those tools), decodes `structuredContent` / `outputSchema` and non-text blocks like
 `mcphttp`, and offers the 2026-07-28 profile through `mcp.StdioOptions.Era` (`legacy` default, `modern`, `auto`).

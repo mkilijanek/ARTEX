@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed: Norma SDK v0.23.0 (issue 102, validation of the current SDK)
+
+- `go.mod` requires `github.com/mkilijanek/Norma` v0.23.0 (v0.22.1 and v0.22.2 are test, tooling and documentation only).
+  v0.23.0 makes `Client.Close` of a backend-started stdio MCP server return an error when termination is unconfirmed;
+  ARTEX starts local processes only, for which `Close` still returns nil. `scripts/check-norma-module.sh` passes (tag signed).
+- New test `TestConnectStdioMCPAgainstTheRealSDKClient` runs `connectStdioMCP` against the real SDK stdio client and a
+  helper MCP process: handshake, `tools/list`, `Close` returning nil twice. Docs: `docs/norma-sdk-scope4-review.md` gains
+  the v0.23.0 row. No live-model run was made.
+
 ### Fixed: verified HTTPS failed in sandbox workers while traffic capture was on
 
 - With `ARTEX_SANDBOX=required` and traffic capture on, every tool command in a worker container got
