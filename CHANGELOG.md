@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: Benchmark Center, stage 1: pure measurement and comparison contract (Refs #251)
+
+- New package `benchmark` (standard library only, no database, network or clock): sample/provenance types, nearest-rank
+  quantiles, aggregates (n_total/n_success/n_failed/n_skipped/n_missing, SD from n>=2, p99 from n>=100, warmups excluded,
+  missing is never zero), stream timings (TTFT is the first visible text, thinking is separate), and `Compare` with
+  identity/compatibility checks, frozen regression policy digest, fixed-seed bootstrap interval, per-case verdict
+  pass/fail/inconclusive/not_run/incompatible and a mandatory-oracle override. ADR 0019 records the decisions.
+- No schema change, no route, no UI yet; nothing is run and no provider is called. The durable store, API, runner and
+  Settings page follow in later PRs of the same issue.
+
 ### Changed: operator and model provenance are separate (issue 248, Refs only)
 
 - **Origins.** Goal, hint, constraint and intent rows now record who wrote them, chosen by the server and never taken from
