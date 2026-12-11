@@ -104,6 +104,7 @@ All findings with `findings.task_id` equal to the task.
 | Columns | Meaning |
 |---|---|
 | `id`, `task_id`, `node_id`, `severity`, `status`, `worker`, `created_at`, `evidence_version`, `report_evidence_version`, `vulnclass`, `name`, `ticket_id` | `findings.*` (`status` defaults to `pending`) |
+| `assignee` | display name of the account the finding is assigned to, empty when unassigned (resolved at export time) |
 | `title` | `name`, else `vulnclass`, else `Uncategorized` |
 | `report_stale` | `true` when a report exists and `evidence_version` differs from `report_evidence_version` |
 | `asset_ids`, `asset_count` | `findings.asset_ids`, `\|`-joined, and their number |

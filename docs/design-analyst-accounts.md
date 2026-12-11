@@ -659,7 +659,7 @@ Depends on #77 (accounts exist, `users` table, `GET /api/options/users`). The mo
 
 ### 5.1 Column and migration
 
-`5006_finding_assignee.sql` (next free fork number after `5005`; header `-- downgrade-safe: yes: old binaries ignore the column`):
+`5009_finding_assignee.sql` (as delivered; the number was `5006` when this was written and `5006` to `5008` were taken meanwhile; header `-- downgrade-safe: yes: old binaries ignore the column`):
 
 - `ALTER TABLE findings ADD COLUMN assignee_id BIGINT NULL REFERENCES users(id) ON DELETE SET NULL`. Nullable without a default, so the change is metadata-only on a large table; existing findings are unassigned (AC1) and the migration runs once, so a second start changes nothing.
 - No index in this issue (filtering by assignee is out of scope). The follow-up adds a partial index `WHERE assignee_id IS NOT NULL`.

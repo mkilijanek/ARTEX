@@ -40,7 +40,7 @@ func referenceWithoutDetections(lines []string) []string {
 	var out []string
 next:
 	for _, l := range lines {
-		if isInterceptActorLine(l) || isAsmLine(l) || isUsersLine(l) {
+		if isInterceptActorLine(l) || isAsmLine(l) || isUsersLine(l) || isAssigneeLine(l) {
 			continue
 		}
 		for _, tok := range append([]string{signalSidecarObjectToken, chatBridgeObjectToken}, detectionObjectTokens...) {
@@ -103,6 +103,9 @@ func rollbackRowsWithoutLedger(s *dbtest.RowSnapshot) *dbtest.RowSnapshot {
 		if name == "intercept_pending" {
 			rows = withoutInterceptActorColumns(rows)
 		}
+		if name == "findings" {
+			rows = withoutColumns(rows, "assignee_id") // migration 5009: nullable, dropped by the rollback and added again by the next start
+		}
 		out.Tables[name] = rows
 	}
 	return out
@@ -112,7 +115,15 @@ func rollbackRowsWithoutLedger(s *dbtest.RowSnapshot) *dbtest.RowSnapshot {
 // which a rollback to a release without it removes and the next start adds again (nullable, no default: no row
 // changes value).
 func withoutInterceptActorColumns(t *dbtest.TableRows) *dbtest.TableRows {
-	skip := map[string]bool{"decided_via": true, "approver_ref": true}
+	return withoutColumns(t, "decided_via", "approver_ref")
+}
+
+// withoutColumns is a copy of the rows without the named columns.
+func withoutColumns(t *dbtest.TableRows, cols ...string) *dbtest.TableRows {
+	skip := map[string]bool{}
+	for _, c := range cols {
+		skip[c] = true
+	}
 	out := &dbtest.TableRows{PK: t.PK, Rows: map[string]map[string]*string{}}
 	for _, c := range t.Cols {
 		if !skip[c] {

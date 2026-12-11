@@ -4,6 +4,33 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: finding assignee (issue 78, continues the local accounts of issue 77)
+
+- **A finding can be assigned to an account.** Detail page: the Status card has an **Assignee** row (picker of the active
+  accounts, "Unassigned", "Assign to me"; read-only for an inherited finding). List: an **Assignee** column in all
+  three presentations (all, by task, by asset) and an **Assigned to me** filter that also narrows the groups, the asset
+  tree and the export. The finding API returns `assignee: {id, name} | null`.
+- **API.** `PATCH /api/exploration/findings/{id}` accepts `assignee_id`: absent leaves it alone, `null` clears it, a number or
+  numeric string assigns; anything else is a fixed 400. The account must be active (disabled, deleted and unknown accounts
+  are one and the same `400 assignee_id: unknown or inactive account`); the assignee is written first, so a refused one
+  leaves status and the other fields untouched. With `?context_task=` an inherited finding is refused (403). New
+  `GET /api/options/users` (any account): the active accounts by display name with `is_me`, no user name, role or state.
+  `GET /api/exploration/findings?assignee=me|<id>` (list, groups, asset tree, export); any other value matches nothing.
+- **Shared findings.** As decided for #77 (design decision 6) any signed-in account may assign any finding to any active
+  account and clear it; the audit trail names the actor from the token, never from the request.
+- **Audit.** Every change writes a row to `finding_assignment_events` (finding, actor, from, to, reason `assign`, `clear`,
+  `disable` or `delete`) and a log line with account ids. There is no API to read the trail yet.
+- **Disable and delete clear assignments** in the same transaction (`findings_unassigned` in the Users API replies, shown on
+  the Users page); enabling an account restores nothing. A concurrent assignment and disable can never leave a finding
+  assigned to an account that is out of service.
+- **Operator metadata only.** Like the ticket ID, the assignee is not in the node payload, chat mentions, retest
+  snapshots, agent tools or notifications; changing it sends no notification.
+- **Exports** carry the assignee display name: findings export (JSON, CSV, Markdown), the task report export
+  (`findings.csv` column `assignee`, `docs/report-export.md`). **Archives** keep the assignment on restore only when the
+  account id and name both match an active account here; otherwise the findings are restored unassigned with one warning.
+- Migration `5009_finding_assignee.sql` (`-- downgrade-safe: yes`): `findings.assignee_id`, a partial index and the
+  `finding_assignment_events` table; drop recipe `rollback-drop-5009.sql`; see docs/schema-upgrade.md.
+
 ### Added: Cybench headline-candidate adapter and suites manifest for the benchmark (issue 8)
 
 - `scripts/benchmark/suites/manifest.json` and `suites.py` record the candidate public suites (source, licence, pinned

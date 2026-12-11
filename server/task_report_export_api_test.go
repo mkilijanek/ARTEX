@@ -25,7 +25,7 @@ var wantHeaders = map[string]string{
 	"task.csv": "id,name,category_id,status,company_id,parent_ref,created_at,first_run_at,deadline_at,completed_at,updated_at," +
 		"timeout_seconds,exploration_id,exploration_status,round_no,description,description_truncated,description_bytes,description_guarded," +
 		"goal,goal_truncated,goal_bytes,goal_guarded,source_task_ids",
-	"findings.csv": "id,task_id,node_id,severity,status,worker,created_at,evidence_version,report_evidence_version,vulnclass,name,ticket_id,title," +
+	"findings.csv": "id,task_id,node_id,severity,status,worker,created_at,evidence_version,report_evidence_version,vulnclass,name,ticket_id,assignee,title," +
 		"report_stale,asset_ids,asset_count,traffic_binding_count,summary,evidence,evidence_truncated,evidence_bytes,evidence_guarded," +
 		"report,report_truncated,report_bytes,report_guarded,dependency_status,producing_intent_ids,lineage_node_count,lineage_intent_count," +
 		"lineage_truncated,step_count,finding_anchor_activity_id,anchor_method,followup_intent_ids,proved_goal_node_ids,retest_count," +

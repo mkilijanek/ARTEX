@@ -27,7 +27,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import { MAX_TICKET_ID_LENGTH, normalizeTicketId, ticketIdErrorMessage } from "@/lib/finding-ticket";
 import { statusMeta } from "@/lib/status";
-import type { Finding, FindingStatus, Severity } from "@/lib/types";
+import type { AssigneeOption, Finding, FindingStatus, Severity } from "@/lib/types";
 
 import { FindingLineageView } from "./lineage";
 
@@ -54,6 +54,85 @@ function FieldRow({ label, children }: { label: string; children: React.ReactNod
     <div className="flex items-start justify-between gap-3 py-2.5">
       <span className="shrink-0 pt-0.5 text-xs text-muted-foreground">{label}</span>
       <div className="flex min-w-0 flex-col items-end gap-1 text-right text-sm">{children}</div>
+    </div>
+  );
+}
+
+const UNASSIGNED = "__none__";
+
+// AssigneeField shows who the finding is assigned to and changes it: a picker of the active accounts (the server
+// offers no disabled or deleted account), "Unassigned" to clear, and "Assign to me", which sends the id the server
+// marked is_me. Read-only for an inherited finding, like the other fields of this panel.
+function AssigneeField({
+  value,
+  readOnly,
+  onChange,
+}: {
+  value: Finding["assignee"];
+  readOnly: boolean;
+  onChange: (next: string | null) => Promise<void>;
+}) {
+  const [options, setOptions] = React.useState<AssigneeOption[]>([]);
+  React.useEffect(() => {
+    if (readOnly) return;
+    let live = true;
+    api
+      .optionsUsers()
+      .then((list) => {
+        if (live) setOptions(list);
+      })
+      .catch(() => {
+        if (live) setOptions([]);
+      });
+    return () => {
+      live = false;
+    };
+  }, [readOnly]);
+  const name = value?.name ?? "";
+  if (readOnly) {
+    return name ? (
+      <span className="max-w-full truncate" title={name}>
+        {name}
+      </span>
+    ) : (
+      <span className="text-muted-foreground">Unassigned</span>
+    );
+  }
+  const me = options.find((o) => o.is_me);
+  // The assignee may be an account the list no longer carries (it was just disabled): keep showing it until the next load.
+  const known = value ? options.some((o) => o.id === value.id) : true;
+  return (
+    <div className="flex min-w-0 flex-col items-end gap-1">
+      <Select
+        value={value?.id ?? UNASSIGNED}
+        onValueChange={(v) => void onChange(v === UNASSIGNED ? null : v)}
+      >
+        <SelectTrigger
+          size="sm"
+          className="h-7 w-auto max-w-full border-none px-1 shadow-none focus-visible:ring-0"
+          aria-label={name ? `Assignee: ${name}. Change` : "Assignee: unassigned. Change"}
+        >
+          <span className="max-w-[12rem] truncate" title={name || undefined}>
+            {name || <span className="text-muted-foreground">Unassigned</span>}
+          </span>
+        </SelectTrigger>
+        <SelectContent position="popper" align="end">
+          <SelectGroup>
+            <SelectItem value={UNASSIGNED}>Unassigned</SelectItem>
+            {value && !known ? <SelectItem value={value.id}>{value.name}</SelectItem> : null}
+            {options.map((o) => (
+              <SelectItem key={o.id} value={o.id}>
+                {o.is_me ? `${o.name} (me)` : o.name}
+              </SelectItem>
+            ))}
+          </SelectGroup>
+        </SelectContent>
+      </Select>
+      {me && value?.id !== me.id ? (
+        <Button size="sm" variant="ghost" className="h-6 px-1.5 text-xs" onClick={() => void onChange(me.id)}>
+          Assign to me
+        </Button>
+      ) : null}
     </div>
   );
 }
@@ -231,6 +310,23 @@ function FindingDetailInner() {
     [finding, id],
   );
 
+  const changeAssignee = React.useCallback(
+    async (next: string | null) => {
+      if (!finding || finding.inherited) return;
+      if ((next ?? null) === (finding.assignee?.id ?? null)) return;
+      const prev = finding.assignee ?? null;
+      try {
+        const updated = await api.setFindingAssignee(id, next, contextTaskId || undefined);
+        setFinding(updated);
+        toast.success(updated.assignee ? `Assigned to ${updated.assignee.name}` : "Assignee cleared");
+      } catch (e) {
+        setFinding((cur) => (cur ? { ...cur, assignee: prev } : cur));
+        toast.error("Update failed: " + (e as Error).message);
+      }
+    },
+    [contextTaskId, finding, id],
+  );
+
   if (!finding) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
@@ -370,6 +466,15 @@ function FindingDetailInner() {
                       value={finding.ticket_id ?? ""}
                       readOnly={!!finding.inherited}
                       onSave={changeTicketId}
+                    />
+                  </FieldRow>
+
+                  {/* Assignee: an account of this installation; the server checks that it is active */}
+                  <FieldRow label="Assignee">
+                    <AssigneeField
+                      value={finding.assignee}
+                      readOnly={!!finding.inherited}
+                      onChange={changeAssignee}
                     />
                   </FieldRow>
 
