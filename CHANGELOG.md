@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: Benchmark Center, stage 2: storage for durable benchmark runs (Refs #251)
+
+- Migration `5011_benchmark_center.sql` (downgrade-safe: yes): `benchmark_runs`, `benchmark_case_results`,
+  `benchmark_samples`, `benchmark_baselines`. At most one non-terminal run exists at a time (a unique partial index decides,
+  so two concurrent starts yield one run); a repeated start with the same key and plan returns the same run, the same key
+  with another plan is a conflict; samples are write-once and a missing number stays NULL; the executor writes only with
+  its current lease and fence; at start-up a run with an expired lease is marked `interrupted` and never resumed (no replay
+  of possibly billable calls). Drop recipe `rollback-drop-5011.sql`; see `docs/schema-upgrade.md`.
+- `db/benchmark.go` is the storage layer only. No route, runner or UI exists yet and nothing is executed.
+
 ### Changed: operator and model provenance are separate (issue 248, Refs only)
 
 - **Origins.** Goal, hint, constraint and intent rows now record who wrote them, chosen by the server and never taken from

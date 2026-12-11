@@ -68,7 +68,7 @@ func dropUsersMigrationIfRecorded(t *testing.T, d *DB) {
 func TestMigrationUsersOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "usersolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{usersMigration: nil, chatBridgeApprovalsMigration: nil, assigneeMigration: nil})
+	older := migrationSet(t, fstest.MapFS{usersMigration: nil, chatBridgeApprovalsMigration: nil, assigneeMigration: nil, benchmarkMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5008", usersMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
@@ -147,7 +147,7 @@ func TestMigrationUsersDropRecipeIsGuardedAndReversible(t *testing.T) {
 // row; a second start changes nothing.
 func TestMigrationUsersSeedsTheAdministratorFromTheLegacyPassword(t *testing.T) {
 	const legacyHash = "$2a$10$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234"                                           // not a real hash; only copied
-	before5008 := migrationSet(t, fstest.MapFS{usersMigration: nil, chatBridgeApprovalsMigration: nil, assigneeMigration: nil}) // 5009 and 5010 need the users table
+	before5008 := migrationSet(t, fstest.MapFS{usersMigration: nil, chatBridgeApprovalsMigration: nil, assigneeMigration: nil, benchmarkMigration: nil}) // 5009 and 5010 need the users table
 
 	t.Run("upgrade with a password", func(t *testing.T) {
 		tmp := migrationTemp(t, "usersseed")

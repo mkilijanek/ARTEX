@@ -592,6 +592,27 @@ operator metadata: it is stripped from the retest snapshot and never reaches an 
   `TestMigrationFindingAssigneeDropRecipeIsGuardedAndReversible`.
 - **Number.** The design document reserved `5006`; `5006` to `5009` were taken on `main` (`5009` by the chat approvals of issue #9, merged first), so this is `5010`.
 
+### Migration 5011 (Benchmark Center tables)
+
+`db/migrations/5011_benchmark_center.sql` (first line `-- downgrade-safe: yes: four new tables and their indexes`) adds
+`benchmark_runs` (durable jobs with an idempotency key, a plan hash, a lease and fence, and a partial unique index that
+allows one non-terminal run at a time), `benchmark_case_results`, `benchmark_samples` (write-once raw measurements, unique per
+run, case, cohort, repetition, attempt and metric, `value` NULL when there is no number) and `benchmark_baselines`
+(issue #251, [ADR 0019](adr/0019-benchmark-center.md)). Nothing references another table: `initiator_id` is a plain number.
+
+- **Downgrade-safe: yes.** A binary that does not ship `5011` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5011`; it ignores the tables.
+- **Ledger.** Fifteen rows after a start, ending with `5011`. The reference catalog has the four tables with their
+  constraints, indexes and the sample sequence (77 tables).
+- **Archive.** The tables hold no task data and are not part of a task archive.
+- **Drop recipe (destructive for benchmark history).** `db/testdata/upgrade/rollback-drop-5011.sql` acts only when `5011` is
+  the newest fork migration under its shipped name and drops the four tables and the ledger row in one transaction. Run it
+  **first** of all the recipes (before `rollback-drop-5010.sql`); the others refuse while `5011` is recorded. Loss: benchmark
+  runs, samples and baseline labels; tasks and findings are untouched. Tested by
+  `TestMigrationBenchmarkDropRecipeIsGuardedAndReversible`.
+- **Number.** `5011` was the next free number on `main` after `5010`; no open pull request carried a migration when it was
+  chosen (checked with `gh pr list`).
+
 ### Migration 5004 (Signal sidecar)
 
 `db/migrations/5004_signal_sidecar.sql` (first line `-- downgrade-safe: yes: additive (two tables, one view, four
