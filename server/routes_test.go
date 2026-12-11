@@ -196,10 +196,10 @@ func TestRouteGateOnTheRealRoutes(t *testing.T) {
 	stale, staleTok := makeTestAnalyst(t, s, "gate_stale")
 	_ = analyst
 	ctx := context.Background()
-	if _, err := s.m.pg.SetDisabled(ctx, disabled.ID, true); err != nil {
+	if _, _, err := s.m.pg.SetDisabled(ctx, 0, disabled.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.m.pg.DeleteUser(ctx, deleted.ID); err != nil {
+	if _, _, err := s.m.pg.DeleteUser(ctx, 0, deleted.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.m.pg.ResetPassword(ctx, stale.ID, "x"); err != nil { // bumps token_version

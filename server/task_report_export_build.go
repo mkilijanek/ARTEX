@@ -39,7 +39,7 @@ const (
 	colsTask = "id,name,category_id,status,company_id,parent_ref,created_at,first_run_at,deadline_at,completed_at,updated_at," +
 		"timeout_seconds,exploration_id,exploration_status,round_no,description,description_truncated,description_bytes,description_guarded," +
 		"goal,goal_truncated,goal_bytes,goal_guarded,source_task_ids"
-	colsFindings = "id,task_id,node_id,severity,status,worker,created_at,evidence_version,report_evidence_version,vulnclass,name,ticket_id,title," +
+	colsFindings = "id,task_id,node_id,severity,status,worker,created_at,evidence_version,report_evidence_version,vulnclass,name,ticket_id,assignee,title," +
 		"report_stale,asset_ids,asset_count,traffic_binding_count,summary,evidence,evidence_truncated,evidence_bytes,evidence_guarded," +
 		"report,report_truncated,report_bytes,report_guarded,dependency_status,producing_intent_ids,lineage_node_count,lineage_intent_count," +
 		"lineage_truncated,step_count,finding_anchor_activity_id,anchor_method,followup_intent_ids,proved_goal_node_ids,retest_count," +
@@ -686,7 +686,7 @@ func (b *reportBuilder) writeFindings() error {
 		}
 		cells := []report.Cell{report.Int(fd.ID), ptrIDCell(fd.TaskID), ptrIDCell(fd.NodeID), p.str(fd.Severity), p.str(fd.Status), p.str(fd.Worker),
 			report.Time(fd.CreatedAt), report.Int(fd.EvidenceVersion), report.Int(fd.ReportEvidenceVersion), p.str(fd.VulnClass), p.str(fd.Name),
-			p.str(fd.TicketID), p.str(findingTitle(fd)), report.Bool(fd.Report != "" && fd.EvidenceVersion != fd.ReportEvidenceVersion),
+			p.str(fd.TicketID), p.str(fd.AssigneeName), p.str(findingTitle(fd)), report.Bool(fd.Report != "" && fd.EvidenceVersion != fd.ReportEvidenceVersion),
 			p.list(reportIDStrings(fd.AssetIDs)), report.Int(int64(len(fd.AssetIDs))), report.Int(int64(fd.TrafficCount)), p.str(fd.Summary)}
 		cells = append(cells, p.long(fd.Evidence)...)
 		cells = append(cells, p.long(fd.Report)...)

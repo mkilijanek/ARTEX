@@ -73,6 +73,9 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time, opts ...Option)
 		if f.TicketID != "" {
 			fmt.Fprintf(&b, "- **Ticket ID**: %s\n", f.TicketID)
 		}
+		if f.AssigneeName != "" {
+			fmt.Fprintf(&b, "- **Assignee**: %s\n", f.AssigneeName)
+		}
 		if desc := strings.TrimSpace(f.TaskDescription); desc != "" {
 			fmt.Fprintf(&b, "- **Task**: %s\n", desc)
 		}
@@ -109,6 +112,9 @@ func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time, opts ...Optio
 	fmt.Fprintf(&b, "- **Status**: %s\n", nz(f.Status, "pending"))
 	if f.TicketID != "" {
 		fmt.Fprintf(&b, "- **Ticket ID**: %s\n", f.TicketID)
+	}
+	if f.AssigneeName != "" {
+		fmt.Fprintf(&b, "- **Assignee**: %s\n", f.AssigneeName)
 	}
 	if desc := strings.TrimSpace(f.TaskDescription); desc != "" {
 		fmt.Fprintf(&b, "- **Task**: %s\n", desc)
@@ -169,7 +175,7 @@ func FindingsCSV(fs []*db.DBFinding, opts ...Option) ([]byte, error) {
 
 	var buf bytes.Buffer
 	w := NewWriter(&buf, 0)
-	header := []Cell{Str("ID"), Str("Name"), Str("Class"), Str("Severity"), Str("Status"), Str("Task"), Str("Found At"), Str("Summary"), Str("Traffic Evidence Count"), Str("Traffic Evidence IDs"), Str("Ticket ID")}
+	header := []Cell{Str("ID"), Str("Name"), Str("Class"), Str("Severity"), Str("Status"), Str("Task"), Str("Found At"), Str("Summary"), Str("Traffic Evidence Count"), Str("Traffic Evidence IDs"), Str("Ticket ID"), Str("Assignee")}
 	if o.enabled {
 		for _, h := range detectionCSVColumns {
 			header = append(header, Str(h))
@@ -190,6 +196,7 @@ func FindingsCSV(fs []*db.DBFinding, opts ...Option) ([]byte, error) {
 			Str(strings.TrimSpace(f.Summary)),
 			Int(int64(len(f.TrafficBindings))), Str(findingTrafficIDs(f)),
 			Str(f.TicketID),
+			Str(f.AssigneeName),
 		}
 		if o.enabled {
 			row = append(row, detectionCSVCells(o.detections[f.ID])...)
