@@ -131,6 +131,37 @@ type Interceptor struct {
 	enabledTools map[string]bool // nil means not loaded yet
 	pending      *pendingManager
 	reviewer     Reviewer // nil = LLM fallback judge not wired
+	onPending    func(PendingInfo)
+}
+
+// PendingInfo describes a request that now waits for a person: what an approval push to a chat app needs, and no more.
+// Input is the raw tool input; it is model-influenced text and must be filtered before it goes anywhere.
+type PendingInfo struct {
+	ID       int64
+	TaskID   string
+	ToolName string
+	Input    []byte
+	// Timeout is how long the request waits before its own timeout policy applies; zero when it has none. A chat
+	// code never outlives it and never changes what happens at the end of it.
+	Timeout time.Duration
+}
+
+// SetOnPending installs the callback that is told about every new request that waits for a decision (ADR 0017, phase
+// S6: the push to a chat app). It runs in its own goroutine after the row exists and the request is still pending, so
+// it can neither delay nor change the decision. Passing nil removes it.
+func (i *Interceptor) SetOnPending(f func(PendingInfo)) {
+	i.mu.Lock()
+	i.onPending = f
+	i.mu.Unlock()
+}
+
+func (i *Interceptor) announcePending(info PendingInfo) {
+	i.mu.RLock()
+	f := i.onPending
+	i.mu.RUnlock()
+	if f != nil {
+		go f(info)
+	}
 }
 
 // SetReviewer installs the LLM fallback judge callback. Passing nil disables it.
@@ -632,6 +663,16 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		return saved.Status == "allowed" || (saved.Audit != nil && saved.Audit.EffectiveAction == "allow")
 	}
 
+	var wait time.Duration
+	if dec.TimeoutEnabled {
+		secs := dec.TimeoutSeconds
+		if secs <= 0 {
+			secs = 60
+		}
+		wait = time.Duration(secs) * time.Second
+	}
+	i.announcePending(PendingInfo{ID: pendingID, TaskID: taskID, ToolName: toolName, Input: append([]byte(nil), input...), Timeout: wait})
+
 	detail, _ := json.Marshal(map[string]any{
 		"pending_id": pendingID,
 		"tool":       toolName,
@@ -721,7 +762,7 @@ func (i *Interceptor) Decide(pendingID int64, allowed bool, actor Actor) error {
 	if allowed {
 		action, reason = "allow", "user approved execution"
 	}
-	resolved, err := i.db.ResolveInterceptBy(pendingID, status, action, reason, db.InterceptActor{Via: actor.Via, ApproverRef: actor.ApproverRef})
+	resolved, err := i.db.ResolveInterceptBy(pendingID, status, action, reason, db.InterceptActor{Via: actor.Via, ApproverRef: actor.ApproverRef, ChatRef: actor.ChatRef, ApprovalID: actor.ApprovalID})
 	if err != nil {
 		return err
 	}

@@ -40,7 +40,7 @@ func (f fakeSigma) Compile(context.Context, string) (string, error) { return f.k
 var t0 = time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 
 func newV(q QueryClient, c SigmaCompiler, mut func(*Options)) *Standard {
-	o := Options{Now: func() time.Time { return t0.Add(2 * time.Hour) }}
+	o := Options{AllowRawKQL: true, Now: func() time.Time { return t0.Add(2 * time.Hour) }}
 	if mut != nil {
 		mut(&o)
 	}

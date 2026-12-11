@@ -222,6 +222,28 @@ func (t signalTransport) Identity(ctx context.Context, _ map[string]any) (Identi
 	return Identity{ID: masked, Name: "Signal " + masked}, nil
 }
 
+// IdentityTrust asks the sidecar for the trust state of the account chatID. It is the only place the state is read; an
+// unreachable sidecar or an answer outside the three states is an error, never "trusted".
+//
+// NOT VERIFIED on a live account: what signal-cli reports after a key change (see docs/chat-bridge.md).
+func (t signalTransport) IdentityTrust(ctx context.Context, _ map[string]any, chatID string) (Trust, error) {
+	if err := t.ValidateChatID(chatID); err != nil {
+		return TrustUnknown, errors.New("the account is not a Signal account UUID")
+	}
+	var ans struct {
+		State string `json:"state"`
+	}
+	q := url.Values{"uuid": {chatID}}
+	if err := t.call(ctx, 15*time.Second, http.MethodGet, "/v1/identity", q, nil, http.StatusOK, &ans); err != nil {
+		return TrustUnknown, err
+	}
+	switch Trust(ans.State) {
+	case TrustTrusted, TrustChanged, TrustUnknown:
+		return Trust(ans.State), nil
+	}
+	return TrustUnknown, errors.New("Signal service: the identity answer is not one of the known states")
+}
+
 func (t signalTransport) waitSeconds() int {
 	if t.noWait {
 		return 0

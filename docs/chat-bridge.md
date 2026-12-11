@@ -15,9 +15,10 @@ own saved configuration and its own **Enabled** switch, so switching the view, o
 never changes or loses the Telegram token and settings, and the other way round. Both can run at the
 same time; a chat app you do not use stays off.
 
-**Not included in this version:** remote approvals (Allow and Block buttons for pending interception
-decisions), Signal groups, and a Signal identity (safety number) check. The chat bot cannot decide an
-approval; decide in ARTEX. See **Deferred** at the end.
+**Remote approvals are off by default.** An administrator can put one-to-one chats on a bridge's approval list, and
+then a pending interception request is sent to them and can be allowed or blocked from the chat. See
+[Remote approvals](#remote-approvals). **Not included in this version:** approvals from groups, a button to trust a
+changed Signal identity, Signal groups. See **Deferred** at the end.
 
 Outbound notifications (pushing findings to a chat) are a separate feature under
 **System → Notifications** and keep working without the bot.
@@ -68,7 +69,8 @@ What differs from Telegram:
 - **Strangers are not answered.** Telegram refuses an unknown chat once and names its ID. Signal stays silent, so
   nobody who finds the number learns that a bot lives there; the UUID is shown in the UI instead. The setting
   **Answer unknown senders with their UUID** (`refuse_reply`) switches the Telegram behaviour on for Signal.
-- **No buttons.** Commands are typed. This is why remote approvals will need a typed one-time code (later phase).
+- **No buttons.** Commands are typed. This is why remote approvals on Signal use a typed one-time code
+  (`/allow <id> <code>`); Telegram uses its Allow and Block buttons.
 - **Limits.** A sender may send 20 messages a minute (a burst of 5 passes); the excess is dropped and the sender is
   told once a minute. A message over 4096 bytes is not delivered and the sender is told so. A reply is cut to 2000
   bytes on a character boundary and is never split. A message dated more than 5 minutes in the future (the sender's
@@ -197,8 +199,9 @@ Signal, in addition:
   only ARTEX (not the tool user) can open it. The Signal settings accept `refuse_reply` and nothing else, so a field
   meant for Telegram (a token, an API address) is never stored for Signal.
 - **A compromised Signal service could forge a message from an allowed sender.** ARTEX cannot tell. What an allowed
-  sender can do through the bot is what the operator can do anyway; this is one reason remote approvals are not part
-  of this version.
+  sender can do through the bot is what the operator can do anyway. Approvals add a code that the Signal service sees in the
+  outgoing message, so a compromised service could read it and answer it: leave approvals off if you cannot accept
+  that (the web page always works).
 - **Not verified on a live account:** see [Check Signal with your own number](#check-signal-with-your-own-number).
 
 ## Configuration changes
@@ -220,7 +223,7 @@ a chat that can then pause tasks). Like the Signal routes they read the token fr
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/api/chat-bridges` | Every transport with its masked configuration, allowlist and live status |
-| `PUT` | `/api/chat-bridges/{kind}` | Save `enabled`, `config`, `allowed_chats`, `allowed_users` and `share_text`; omitted fields keep their stored value |
+| `PUT` | `/api/chat-bridges/{kind}` | Save `enabled`, `config`, `allowed_chats`, `allowed_users`, `share_text`, `approval_chats` and `approval_excerpt`; omitted fields keep their stored value |
 | `POST` | `/api/chat-bridges/{kind}/test` | Check the stored token and return the bot identity |
 
 `config` follows the notification channel convention: a masked value sent back unchanged keeps the
@@ -234,6 +237,12 @@ with `last_error` when it fails. For Signal `status.bot.id` is the masked accoun
 full UUID so the operator can allow it, which is why the route is administrator-only; `name` is the
 sender's own claim; `count`; `last_seen`).
 
+`approval_chats` must be a subset of `allowed_chats` and hold one-to-one chats only (a Telegram group id, which is
+negative, is `400`); a chat that leaves `allowed_chats` leaves `approval_chats` in the same save, and every unused code
+of a chat that left the list is deleted. The response also carries `approval_mode` (`buttons` or `code`) and
+`approval_notes` (the recent reasons a push was withheld, with the chat shortened). The approval key of a bridge is never
+returned. No route was added for approvals: the decision arrives as a chat message, not as an API call.
+
 The three routes are the same for every chat app: choosing Telegram or Signal in the page adds no route
 and no request, and saving one app never writes the row of the other.
 
@@ -246,23 +255,88 @@ task each chat selected). Neither is part of a task archive; archiving a task re
 drop them after a rollback use `db/testdata/upgrade/rollback-drop-5005.sql` (run `rollback-drop-5006.sql` before it: the 5005 recipe refuses while 5006 is recorded)
 ([docs/schema-upgrade.md](schema-upgrade.md)).
 
-Signal needs **no migration**: its row is a second row of `chat_bridges` (`kind = 'signal'`, `config` is
+Migration `5009_chat_bridge_approvals.sql` (remote approvals) adds three columns to `chat_bridges`
+(`approval_chats`, `approval_excerpt`, `approval_key`) and the table `chat_bridge_approvals` (one row per pending request
+and chat: the keyed hash of the code, the attempt count, `used_at`, `expires_at`). It is downgrade-safe (older releases
+never read them) and has a guarded drop recipe, `db/testdata/upgrade/rollback-drop-5009.sql`, which runs first in the
+chain ([docs/schema-upgrade.md](schema-upgrade.md)).
+
+Signal needs **no migration of its own**: its row is a second row of `chat_bridges` (`kind = 'signal'`, `config` is
 `{}` or `{"refuse_reply": true}`, `allowed_chats` are UUIDs), created by the first save. `poll_offset` holds the id
 after the last Signal message taken over; the Signal service builds its ids from its start time so they only
 grow, also across its restarts. The service's database role and privileges are unchanged.
 
+## Remote approvals
+
+A request of the interceptor that waits for a person ("ask") can be decided from a chat. Off by default: an
+administrator ticks the one-to-one chats that may decide, per bridge, under **System → Chat Bot**
+(`approval_chats`, a subset of the allowed chats). Nothing is sent and nothing is accepted for a chat that is not ticked.
+
+**What you get.** When a request is created, each ticked chat gets one message with the request number, the task, the
+tool and the rule that asked, a link back to ARTEX and how long the code lives. By default that is all: no tool input,
+no target, no evidence. The per-bridge setting **Include an excerpt of the tool input** (`approval_excerpt`, off by
+default) adds up to 200 characters of the input, run through the same filter as every other excerpt (code dropped,
+secrets masked), marked as written by the model. That text can be worded to persuade you; the allow command never takes
+anything from it.
+
+**How you decide.**
+
+- *Signal* (no buttons): the message carries `/allow <id> <code>` and `/deny <id>`. The code is eight characters from
+  an alphabet without look-alikes (`0 O 1 I` are not used), typed in any case.
+- *Telegram*: **Allow** and **Block** buttons under the message. The code travels inside the Allow button (the button
+  data), never in the text; there is no typed `/allow` on Telegram.
+- *Block needs no code* (the safe direction). It still needs the chat to have been sent that request.
+
+**What a code is bound to.** One code per (request, chat), from `crypto/rand`, stored only as an HMAC keyed with a random
+per-bridge key that never leaves the database and is never shown or logged. It is valid for the earlier of **10 minutes**
+and the request's own timeout (a code never extends a request), for **3 wrong tries**, and **once**. The hash covers the
+request number and the chat, so a code copied to another request or another chat does not work. The three counters are
+single SQL statements, so concurrent guesses cannot get a fourth try and one code cannot be used twice.
+
+**Who may decide.** The sender must be the chat itself, the chat must be one-to-one, on the approval list and still
+allowed, and it must have been sent this very request. Anything else (another chat, another sender, a group, a request
+that does not exist, a platform-tool approval, a bridge that is off) gets the same answer, "no open approval", so the bot
+cannot be used to find out which request numbers exist. Approvals of platform tools (`create_skill`, `create_mcp` and
+the like) are administrator-only in the web UI and are never sent to a chat.
+
+**Who wins.** The decision is the same `Interceptor.Decide` the web page uses. The first decision wins; the second
+channel is told "already decided" and nothing changes. A request that nobody decides ends the way it always did (its
+own timeout, deny by default): a push that fails, a code that expires or a chat that is down changes nothing. The
+decision is recorded on the row with the channel (`decided_via`: `chat:signal` or `chat:telegram`; the web records `web`
+with `approver_ref` = `user:<account id>`), a keyed hash of the approver and a keyed hash of the chat (never the
+phone number, the chat id or the profile name), and the id of the approval row, in the row and in the audit JSON.
+
+**Signal identity (safety number).** Signal keys can change under a conversation. The Signal service reads the trust state
+(`listIdentities`, a new read route `GET /v1/identity?uuid=` on the private socket) and ARTEX refuses to send an approval
+to a chat, or to accept an `/allow` from it, unless every key it holds for that account is trusted (verified, or accepted on
+first use, signal-cli's default). A changed key, an unknown account, an unknown trust level and a sidecar that cannot be
+read all count as "not trusted": nothing is sent, the allow is refused, and the UI lists the reason under the bridge
+("identity changed: verify the safety number on the phone, then decide in ARTEX"). Block is not stopped by this. There is
+**no button in ARTEX that trusts a changed key**: verify it in Signal on the phone (or with signal-cli) and the next
+push works. A password-gated trust action was left out on purpose: it is not needed for approvals to be safe (the
+failure direction is "decide in the web page"), it would add a state-changing method to the service's RPC allowlist,
+and whether trusting from a linked device behaves as the manual describes has not been tested on a live account.
+
+**What it does not protect against.** Theft of the allowed account or an unlocked phone: whoever can read the chat can use
+the code. It protects against a blind or replayed approval, a stale request, a wrong chat and a forwarded message. Keep
+approvals off if the phone is not trusted to that degree. A compromised Signal service can read the code from the outgoing
+message and answer it (the same class as a linked device reading the account); it cannot do more than an allowed chat.
+Telegram's messages are not end-to-end encrypted, so Telegram sees the request line (and the excerpt if you turned it on).
+
+**Not verified on a live account** (tests use the real wire format of the sidecar, but a scripted signal-cli): that
+`listIdentities` returns what the signal-cli v0.14.10 manual says and that a changed key shows up as `UNTRUSTED`; that
+signal-cli delivers an `/allow` reply from a linked-device account; the Telegram button flow against the real Bot API.
+Do the check in [Check Signal with your own number](#check-signal-with-your-own-number) and send yourself a pending
+approval before you rely on this.
+
 ## Deferred
 
-- **Remote approvals** (Allow and Block buttons for pending interception requests, with one-time
-  nonces). The audit prerequisite is built: `Interceptor.Decide(pendingID, allowed, actor)` now records the channel
-  (`decided_via`: `web`, `chat:signal`, `chat:signal-group`) and, for a chat, an approver reference
-  (`approver_ref`, `intercept.ApproverRef`: a keyed hash of the account UUID) on the row in the statement that settles
-  it (migration `5006`, [schema-upgrade.md](schema-upgrade.md)). Nothing calls it from a chat yet: the approval push,
-  the typed one-time code and the key that `ApproverRef` needs are phases S6 and later of
-  [ADR 0017](adr/0017-signal-inbound-chat-bridge.md), and the owner's answers on the audit content and its retention
-  are still open there (section 8, item 5).
-- **Signal groups, the identity (safety number) check and the typed one-time code for approvals** (ADR 0017
-  phases G1, S5, S6 and G2), and the MCP front of the Signal service (M1 to M3). None is built.
+- **Approvals from groups** (ADR 0017 phases G1 and G2: approver list, per-approver codes delivered one to one,
+  membership checks), **Signal groups**, a password-gated "trust this identity" action, and the MCP front of the Signal
+  service (M1 to M3). None is built.
+- **The retention of the approver reference** and the exact audit content are still open questions of
+  [ADR 0017](adr/0017-signal-inbound-chat-bridge.md) (section 8, item 5); the reference is a keyed hash and holds no
+  identifier that works without the key.
 - **A "too long" notice for a stranger** is not sent (strangers get nothing); an allowed sender gets one.
 - **Encryption of the token at rest**, the same open item as for notification channels.
 - **A per-chat or per-user role.** Every allowed chat user has the same control as the operator over

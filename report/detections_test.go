@@ -118,18 +118,18 @@ func TestFindingsOutputsWithDetections(t *testing.T) {
 		t.Fatalf("rows = %d", len(rows))
 	}
 	for _, r := range rows {
-		if len(r) != 16 {
-			t.Errorf("row has %d cells, want 11 + 5: %v", len(r), r)
+		if len(r) != 17 {
+			t.Errorf("row has %d cells, want 12 + 5: %v", len(r), r)
 		}
 	}
 	// Severity order: high (7), medium (9), none (11).
-	if got := strings.Join(rows[1][11:], "|"); !strings.HasPrefix(got, "partial|2|1|1|") || !strings.Contains(got, "T1190") {
+	if got := strings.Join(rows[1][12:], "|"); !strings.HasPrefix(got, "partial|2|1|1|") || !strings.Contains(got, "T1190") {
 		t.Errorf("cells of the finding with a run = %q", got)
 	}
-	if strings.Contains(rows[1][15], "|=") || strings.HasPrefix(rows[1][15], "=") || strings.Contains(rows[1][15], "=1+1") && !strings.Contains(rows[1][15], "'=1+1") {
-		t.Errorf("attack techniques cell is not formula-safe: %q", rows[1][15])
+	if strings.Contains(rows[1][16], "|=") || strings.HasPrefix(rows[1][16], "=") || strings.Contains(rows[1][16], "=1+1") && !strings.Contains(rows[1][16], "'=1+1") {
+		t.Errorf("attack techniques cell is not formula-safe: %q", rows[1][16])
 	}
-	if got := strings.Join(rows[2][11:], "|"); got != "none|0|0|0|" {
+	if got := strings.Join(rows[2][12:], "|"); got != "none|0|0|0|" {
 		t.Errorf("cells of a finding without a run = %q", got)
 	}
 

@@ -14,7 +14,7 @@ import (
 
 // SigmaCompiler turns a Sigma rule into KQL. The engine and the validator only know this interface: ARTEX ships no
 // Python and no pySigma, so the compiler is optional tooling the operator provides (see docs/detection-validation.md
-// for the pinned versions, the pipeline and the field and table mapping). Without one, KQL rules still validate.
+// for the pinned versions, the pipeline and the field and table mapping). Without one, Sigma rules stay unvalidated (raw KQL is refused, Options.AllowRawKQL).
 type SigmaCompiler interface {
 	Compile(ctx context.Context, sigmaYAML string) (kql string, err error)
 }

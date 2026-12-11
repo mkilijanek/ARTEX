@@ -173,12 +173,14 @@ export default function FindingsPage() {
   // Detections ship switched off: while they are, the column, the filter, the row action and this poll do not exist.
   const detectionEnabled = useDetectionEnabled() === true;
   const [detectionFilter, setDetectionFilter] = React.useState<DetectionFilter>("all");
+  // "me" narrows every view (flat, by task, by asset, export) to the findings assigned to the signed-in account.
+  const [assignee, setAssignee] = React.useState<"all" | "me">("all");
   const [detectionFinding, setDetectionFinding] = React.useState<Finding | null>(null);
   const [activeDetections, setActiveDetections] = React.useState<Record<string, ActiveFindingDetection>>({});
   const activeDetectionKey = activeDetectionFingerprint(Object.values(activeDetections));
   const [deepenDescription, setDeepenDescription] = React.useState("");
   const [deepening, setDeepening] = React.useState(false);
-  const filterFingerprint = JSON.stringify([severity, status, vulnclass, task, sort, query, detectionFilter]);
+  const filterFingerprint = JSON.stringify([severity, status, vulnclass, task, sort, query, detectionFilter, assignee]);
   const activeFilterFingerprint = React.useRef(filterFingerprint);
   activeFilterFingerprint.current = filterFingerprint;
 
@@ -333,7 +335,7 @@ export default function FindingsPage() {
       await api.exportFindings({
         format: exportFormat,
         scope: exportScope,
-        filters: { severity, status, vulnclass, task, query, sort, detection: detectionFilter },
+        filters: { severity, status, vulnclass, task, query, sort, detection: detectionFilter, assignee },
         ids: [...selectedIds],
       });
       setExportOpen(false);
@@ -378,6 +380,7 @@ export default function FindingsPage() {
         query,
         sort,
         detection: detectionFilter,
+        assignee,
         assetScope: activeAssetScope ?? undefined,
       });
       if (request !== flatRequest.current || activeFilterFingerprint.current !== requestFilter) return;
@@ -389,6 +392,7 @@ export default function FindingsPage() {
     }
   }, [
     activeAssetScope,
+    assignee,
     detectionFilter,
     filterFingerprint,
     flatPage,
@@ -409,7 +413,7 @@ export default function FindingsPage() {
     const request = ++assetTreeRequest.current;
     setAssetTree((current) => ({ ...current, loading: true }));
     try {
-      const result = await api.findingAssetTree({ severity, status, vulnclass, task, query, sort, detection: detectionFilter });
+      const result = await api.findingAssetTree({ severity, status, vulnclass, task, query, sort, detection: detectionFilter, assignee });
       if (request !== assetTreeRequest.current || activeFilterFingerprint.current !== requestFilter) return;
       setAssetTree({
         nodes: result.nodes ?? [],
@@ -424,7 +428,7 @@ export default function FindingsPage() {
       setAssetTree((current) => ({ ...current, loading: false }));
       toast.error(`Failed to load the asset tree: ${(e as Error).message}`);
     }
-  }, [detectionFilter, filterFingerprint, severity, status, vulnclass, task, query, sort]);
+  }, [assignee, detectionFilter, filterFingerprint, severity, status, vulnclass, task, query, sort]);
 
   const refreshGroups = React.useCallback(async () => {
     const requestFilter = filterFingerprint;
@@ -441,6 +445,7 @@ export default function FindingsPage() {
         query,
         sort,
         detection: detectionFilter,
+        assignee,
       });
       if (request !== groupsRequest.current || activeFilterFingerprint.current !== requestFilter) return;
       setGroups(result.items);
@@ -449,7 +454,7 @@ export default function FindingsPage() {
     } catch {
       // Polling keeps the last successful snapshot visible.
     }
-  }, [detectionFilter, filterFingerprint, page, pageSize, severity, status, vulnclass, task, query, sort]);
+  }, [assignee, detectionFilter, filterFingerprint, page, pageSize, severity, status, vulnclass, task, query, sort]);
 
   const loadGroup = React.useCallback(
     async (key: string, groupPage: number, groupPageSize: number) => {
@@ -479,6 +484,7 @@ export default function FindingsPage() {
           query,
           sort,
           detection: detectionFilter,
+          assignee,
         });
         if (groupRequests.current[key] !== request || activeFilterFingerprint.current !== requestFilter) return;
         setGroupFindings((current) => ({
@@ -509,7 +515,7 @@ export default function FindingsPage() {
         }));
       }
     },
-    [detectionFilter, filterFingerprint, severity, status, vulnclass, query, sort],
+    [assignee, detectionFilter, filterFingerprint, severity, status, vulnclass, query, sort],
   );
 
   React.useEffect(() => {
@@ -1003,6 +1009,16 @@ export default function FindingsPage() {
                   </SelectItem>
                 );
               })}
+            </SelectContent>
+          </Select>
+
+          <Select value={assignee} onValueChange={(v) => setAssignee(v === "me" ? "me" : "all")}>
+            <SelectTrigger size="sm" className="w-44" aria-label="Filter by assignee">
+              <SelectValue placeholder="Assignee" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All assignees</SelectItem>
+              <SelectItem value="me">Assigned to me</SelectItem>
             </SelectContent>
           </Select>
 

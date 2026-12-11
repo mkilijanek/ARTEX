@@ -258,6 +258,14 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	if err != nil {
 		return nil, err
 	}
+	var unassigned int
+	remappedTables["findings"], unassigned, err = normalizeArchivedFindingAssignees(tx, remappedTables["findings"])
+	if err != nil {
+		return nil, err
+	}
+	if unassigned > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d findings were restored unassigned because their account is no longer active or is not the account of this instance", unassigned))
+	}
 	// Insert graph rows in foreign-key order. The archived stub has no graph rows,
 	// so an ID conflict signals external corruption and must stop the restore.
 	for _, table := range []string{"exploration_nodes", "exploration_edges", "exploration_anchors", "task_constraints", "activity"} {

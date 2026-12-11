@@ -31,8 +31,8 @@ every download is byte-identical to a release without the feature. Stored runs s
 | `ARTEX_DETECTION_CONCURRENCY` | Number of engine runs at once, `1` to `4`. | `2` |
 | `ARTEX_DETECT_*` | The validation backend: workspace, service principal, ingestion delay, samples, proxy, Sigma compiler. See [detection-validation.md](detection-validation.md#configuration). Without them every rule stays `unvalidated`. | off |
 
-`GET /api/detection/status` answers the mode, the concurrency, the model profile a start would use and the queue
-counts. It returns no value from the environment. An engine run is stopped after 10 minutes and one model call of the engine after 120 seconds; the sweep fails an engine run whose claim is older than 20 minutes. These timeouts are the engine's; the `detector` conversation agent is bounded by its agent settings and ends with its conversation, a stop or a server restart.
+`GET /api/detection/status` answers the mode, the concurrency, the model profile a start would use, the queue
+counts and a `validation` block (is a workspace configured, is a Sigma compiler present, the ingestion delay, are samples on). It returns no value from the environment. An engine run is stopped after 10 minutes and one model call of the engine after 120 seconds; the sweep fails an engine run whose claim is older than 20 minutes. These timeouts are the engine's; the `detector` conversation agent is bounded by its agent settings and ends with its conversation, a stop or a server restart.
 
 ## Where a run starts
 
@@ -41,6 +41,35 @@ counts. It returns no value from the environment. An engine run is stopped after
 Notes are limited to 4000 characters. A second start while a run is active returns the active run. With the switch off
 the answer is `409` (`detection is switched off on this server`); the read and delete routes work either way. The web
 panel on the task's Detections tab, the Findings menu and the finding details uses the same route.
+
+## The detector's tool profile: decisions of issue 97
+
+The `detector` agent has a code-owned profile of six task-scoped tools (`agent.RestrictedProfile`) instead of the
+specification's eight bound tools and its `409` binding check. The five differences are decided as follows. They are
+recommendations taken from the issue for the owner to approve or reverse.
+
+1. **Existing read tools stay as they are; the detector keeps its own scoped tools.** `get_finding_traffic` and the
+   trace tools are not task-scoped for a chat agent today. Scoping them would change the behaviour of every existing chat
+   agent, which this milestone does not need. That wider question stays open outside the milestone.
+2. **Agent management shows the profile read-only.** `GET /api/agents/{key}` has a `tool_profile` object for an agent
+   under a profile (`tools`, `read_only`, `ignored_bindings`), and the Tools tab renders it above the binding list. There
+   is no route that writes it: the profile is chosen by the agent key in code, so neither the UI nor a binding nor a
+   deferred or MCP tool can widen it. No tool is optional.
+3. **A stale binding still refuses the start (`409`, names listed), and is now also shown.** Bindings have no effect, so
+   a warning would be enough for safety; the refusal keeps the configuration honest and is already in `main`. The
+   alternative, starting with a warning, would let an operator believe a tool is available. The view in (2) lists the
+   ignored bindings so the refusal is explained before anyone starts a run.
+4. **No cross-task trace search.** `search_all_worker_traces` is withheld: a detector reads the traces of its finding's
+   task only, so data of one engagement does not flow into the rules of another.
+5. **The duplication is the authorization layer, not the queries.** The detector's tools call the same database and
+   evidence functions as the existing read tools (`ListByKind`, `GetTrafficEvidenceSnapshot`, `readEvidencePreview`);
+   what differs is the scope (the run's finding and task, resolved from the conversation) and the frozen snapshot. They
+   are not merged: that would be (1).
+
+Tests: `TestAgentManagementShowsTheDetectorProfileReadOnly` (the view equals the six tools, a bound tool does not change
+it and refuses a start), `TestAgentWithoutAProfileHasNoProfileView`, `TestDetectorAgentFullRunAndExactToolList` (the
+exact tool names the model receives), `TestDetectorAgentBoundToolRefusesTheStart`,
+`TestDetectorAgentToolsAreScopedToTheConversation`, `TestDetectorAgentStartTwiceReturnsTheSameRun` (202 then 200).
 
 ## Limits
 
@@ -138,6 +167,28 @@ Task archives carry `finding_detections` and `detection_rules`, so archiving a t
   refuses format 4 anyway) and do not archive tasks that have detections (the cascade removes them unpackaged).
 - Archives always carry existing detections, whatever the switch says: dropping data because a switch is off would
   lose it.
+
+## Automatic trigger and retry (issue 92)
+
+Off by default and inert unless `ARTEX_DETECTION` is on. System Settings > Automatic detections (or `PUT /api/settings`):
+`detection_auto` (a run for each new finding, from the scheduler's own finding watermark), `detection_auto_after_retest`
+(a run when a retest completes as `reproduced`; with both on only this one applies), `detection_auto_max_concurrent`
+(1 to 4, default 1; a finding is never dropped for load, its run waits as pending) and `detection_auto_retry`.
+Each automatic run is an engine run, so a model session. `false_positive`, `duplicate` and `ignored` findings are
+skipped; a status change later is not retried. With a validation workspace configured, an automatic run does not
+start before the ingestion delay.
+
+**Retry (owner decision of 2026-11-20).** Default: block, so a failed attempt stays the only one. With
+`detection_auto_retry` on, the scheduler starts the next attempt `detectionAutoRetryDelay` (15 minutes) after a
+*failed* attempt, or one stopped by a server restart, up to `detectionAutoRetryMax` (3) attempts per finding (the
+storage hard cap is 10). The attempt number is visible on the run ("attempt n of 3"). Never retried: a run an operator
+stopped (`end_code=operator_stop`), a run stopped because its finding was triaged away (`finding_excluded`), a deleted
+session (`conversation_deleted`), a completed run, including one with a telemetry gap or without validation, and a
+finding that has a newer completed run of any kind (a manual run after the failed attempt). The
+retry after the ingestion delay (`not_before`) is a separate mechanism and does not use up attempts. A start that
+fails is logged and does not stop the scheduler.
+
+The delay and the cap are constants in the server (not settings): see the decisions in the pull request.
 
 ## Data handling
 

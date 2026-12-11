@@ -165,7 +165,7 @@ PR 1 recorded these protections as already in place. Nothing was changed for the
      session history carry the old nonce.
    - The declared fact `source` is chosen by the model and can be wrong or spoofed.
      `prove_goal` ignores it (refusal deferred to the goal-proof iteration).
-   - The finding detail in a planning trigger is not length-capped.
+   - The finding detail in a planning trigger was not length-capped; it is capped at 800 runes inside its frame (with the envelope on) since the 2026 audit pass, see [adversarial-audit-2026.md](adversarial-audit-2026.md) row A5.
 
 Also residual: a custom http tool with a templated host sends its operator-set headers
 to any host that an enabled task allow rule matches. Those hosts are targets, and a

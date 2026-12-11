@@ -215,6 +215,11 @@ export default function UsersPage() {
     void load();
   }, [load]);
 
+  // unassignedNote tells how many findings lost their assignee when the account went out of service.
+  function unassignedNote(n: number | undefined): string {
+    return n ? `; ${n} finding${n === 1 ? " was" : "s were"} unassigned` : "";
+  }
+
   async function enable(u: UserAccount) {
     try {
       await api.updateUser(u.id, { disabled: false });
@@ -237,10 +242,10 @@ export default function UsersPage() {
         }
       } else if (pending.kind === "disable") {
         const r = await api.updateUser(pending.user.id, { disabled: true });
-        toast.success(`${pending.user.username} disabled; ${r.sessions_ended} open stream(s) closed`);
+        toast.success(`${pending.user.username} disabled; ${r.sessions_ended} open stream(s) closed${unassignedNote(r.findings_unassigned)}`);
       } else {
-        await api.deleteUser(pending.user.id);
-        toast.success(`${pending.user.username} deleted`);
+        const r = await api.deleteUser(pending.user.id);
+        toast.success(`${pending.user.username} deleted${unassignedNote(r.findings_unassigned)}`);
       }
       setPending(null);
       await load();
@@ -391,9 +396,9 @@ export default function UsersPage() {
               {pending?.kind === "reset" &&
                 "A new temporary password is generated and shown once. The account's sessions end and the user must change the password at the next sign-in."}
               {pending?.kind === "disable" &&
-                "The account's sessions end at once and it cannot sign in until it is enabled again. Running tasks and agent runs the account started continue."}
+                "The account's sessions end at once and it cannot sign in until it is enabled again. Running tasks and agent runs the account started continue. Findings assigned to the account become unassigned, and enabling it again does not restore them."}
               {pending?.kind === "delete" &&
-                "The account's sessions end and it can never sign in again. Running tasks and agent runs it started continue. The user name stays reserved and cannot be reused, so comments keep their author."}
+                "The account's sessions end and it can never sign in again. Running tasks and agent runs it started continue. Findings assigned to the account become unassigned. The user name stays reserved and cannot be reused, so comments keep their author."}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

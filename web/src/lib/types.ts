@@ -488,6 +488,19 @@ export interface FindingAsset {
   label: string;
 }
 
+// FindingAssignee is the account a finding is assigned to: the immutable account id and the display name.
+export interface FindingAssignee {
+  id: string;
+  name: string;
+}
+
+// AssigneeOption is one entry of the assignee picker (active accounts only); is_me marks the signed-in account.
+export interface AssigneeOption {
+  id: string;
+  name: string;
+  is_me: boolean;
+}
+
 export interface Finding {
   traffic_count?: number;
   evidence_version?: number;
@@ -500,6 +513,7 @@ export interface Finding {
   severity: Severity;
   status: FindingStatus;
   ticket_id: string; // external ticket reference (Jira, ServiceNow, ...); empty string when unset
+  assignee?: FindingAssignee | null; // account the finding is assigned to; null or absent when unassigned
   detection_summary?: DetectionSummary; // latest detection run; absent when the finding has none
   summary: string;
   evidence: string;
@@ -582,6 +596,7 @@ export interface FindingQuery {
   query?: string;
   sort?: "severity" | "time";
   detection?: DetectionFilter; // state of the latest detection run
+  assignee?: "all" | "me"; // "me" = only the findings assigned to the signed-in account (the server resolves it)
   // asset tree node key; selecting a node selects its whole subtree. Empty = no asset filter.
   assetScope?: string;
 }
@@ -1385,6 +1400,10 @@ export interface AgentDetail {
   task_timeout_wrapup_default?: string;
   task_timeout_wrapup_max_turns?: number;
   task_timeout_wrapup_max_turns_default?: number;
+  // Present only for an Agent that runs under a code-owned tool profile (the detector, the ASM agent): the exact
+  // tool names its model gets, read-only. ignored_bindings lists bindings that have no effect (detector: they also
+  // refuse a start).
+  tool_profile?: { restricted: boolean; read_only: boolean; tools: string[]; ignored_bindings: string[] };
 }
 
 // ---- MCP ----
@@ -1871,5 +1890,12 @@ export interface ChatBridge {
   status: ChatBridgeStatus;
   // Signal only: senders turned away since the bridge started, minus those allowed since.
   unknown_senders?: ChatBridgeUnknownSender[];
+  // Remote approvals: the allowed one-to-one chats that get pending approvals and may decide them (off: empty), whether a
+  // push carries a filtered excerpt of the tool input, how the app decides (buttons or a typed code), and the recent reasons
+  // a push was withheld (for example an identity that changed).
+  approval_chats: string[];
+  approval_excerpt: boolean;
+  approval_mode: "buttons" | "code";
+  approval_notes: { chat: string; reason: string; at: string }[];
   updated_at?: string;
 }

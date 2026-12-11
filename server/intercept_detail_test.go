@@ -115,9 +115,9 @@ func TestInterceptDetailHTTP(t *testing.T) {
 	if r := do(http.MethodPost, decisionPath, `{"decision":"denied"}`, true); r.Code != 200 {
 		t.Fatalf("decide: %d %s", r.Code, r.Body.String())
 	}
-	// The web decision records its channel and, with one operator account, no approver (ADR 0017, phase A0).
+	// The web decision records its channel and the logged-in account by id (ADR 0017, phase A0).
 	var via, approver sql.NullString
-	if err := d.QueryRow(`SELECT decided_via, approver_ref FROM intercept_pending WHERE id=$1`, id).Scan(&via, &approver); err != nil || via.String != "web" || approver.Valid {
+	if err := d.QueryRow(`SELECT decided_via, approver_ref FROM intercept_pending WHERE id=$1`, id).Scan(&via, &approver); err != nil || via.String != "web" || !strings.HasPrefix(approver.String, "user:") {
 		t.Fatalf("web decision actor = %+v %+v (%v)", via, approver, err)
 	}
 	if r := do(http.MethodPost, decisionPath, `{"decision":"allowed"}`, true); r.Code != 409 {

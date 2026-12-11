@@ -21,6 +21,7 @@ import type {
   AgentTrigger,
   ArchiveBatchItem,
   Asset,
+  AssigneeOption,
   AssetInterceptRule,
   AssetInterceptRuleInput,
   Audit,
@@ -268,6 +269,7 @@ function findingFilterParams(q: Omit<FindingQuery, "page" | "pageSize">): URLSea
   if (q.query?.trim()) p.set("q", q.query.trim());
   if (q.sort) p.set("sort", q.sort);
   if (q.detection && q.detection !== "all") p.set("detection", q.detection);
+  if (q.assignee === "me") p.set("assignee", "me");
   if (q.assetScope) p.set("asset_scope", q.assetScope);
   return p;
 }
@@ -318,19 +320,21 @@ export const api = {
   createUser: (input: { username: string; display_name?: string; password?: string }) =>
     post<{ user: UserAccount; temporary_password?: string }>("/users", input),
   updateUser: (id: string, patchBody: { display_name?: string; disabled?: boolean }) =>
-    patch<{ user: UserAccount; sessions_ended: number }>(`/users/${encodeURIComponent(id)}`, patchBody),
+    patch<{ user: UserAccount; sessions_ended: number; findings_unassigned?: number }>(`/users/${encodeURIComponent(id)}`, patchBody),
   resetUserPassword: (id: string, password?: string) =>
     post<{ user: UserAccount; sessions_ended: number; temporary_password?: string }>(
       `/users/${encodeURIComponent(id)}/password`,
       password ? { password } : {},
     ),
-  deleteUser: (id: string) => del<{ ok: boolean; sessions_ended: number }>(`/users/${encodeURIComponent(id)}`),
+  deleteUser: (id: string) => del<{ ok: boolean; sessions_ended: number; findings_unassigned?: number }>(`/users/${encodeURIComponent(id)}`),
 
   // ---- secret-free options for the Functions pages (any account) ----
   optionsLlmProfiles: () =>
     get<{ profiles: OptionLLMProfile[] }>("/options/llm-profiles").then((r) => arr(r.profiles)),
   optionsAgents: () => get<{ agents: OptionAgent[] }>("/options/agents").then((r) => arr(r.agents)),
   optionsSummary: () => get<OptionsSummary>("/options/summary"),
+  // The assignee picker: active accounts only, by display name; no user name or role.
+  optionsUsers: () => get<{ users: AssigneeOption[] }>("/options/users").then((r) => arr(r.users)),
 
   // ---- tasks ----
   tasks: () =>
@@ -804,6 +808,12 @@ export const api = {
   setFindingSeverity: (id: string, severity: Severity) => patch<Finding>(`/exploration/findings/${id}`, { severity }),
   setFindingTicketId: (id: string, ticketId: string) =>
     patch<Finding>(`/exploration/findings/${id}`, { ticket_id: ticketId }),
+  // Assign the finding to an account id, or clear it with null. Only the id travels; the server checks the account.
+  setFindingAssignee: (id: string, assigneeId: string | null, contextTaskId?: string) =>
+    patch<Finding>(
+      `/exploration/findings/${id}${contextTaskId ? `?context_task=${encodeURIComponent(contextTaskId)}` : ""}`,
+      { assignee_id: assigneeId === null ? null : Number(assigneeId) },
+    ),
   // Save a vulnerability's name/class/severity in one call (inline edit in the findings list); only present fields are sent.
   updateFinding: (
     id: string,
@@ -1119,6 +1129,8 @@ export const api = {
       allowed_chats?: string[];
       allowed_users?: string[];
       share_text?: boolean;
+      approval_chats?: string[];
+      approval_excerpt?: boolean;
     },
   ) => put<ChatBridge>(`/chat-bridges/${encodeURIComponent(kind)}`, payload),
   // Asks the chat app which bot the stored token belongs to; sends no message. The server requires a JSON body on POST.

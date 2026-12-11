@@ -34,6 +34,9 @@ type sidecarBackend struct {
 	texts   []string
 	sendErr error
 	sendRes signalsidecar.SendResult
+	// trust and trustErr script the identity route (S5).
+	trust    map[string]string
+	trustErr error
 }
 
 func (b *sidecarBackend) Ready(context.Context) (string, signalsidecar.Refusal) {

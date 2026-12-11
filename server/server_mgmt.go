@@ -502,7 +502,7 @@ func (s *Server) pgGetAgent(w http.ResponseWriter, r *http.Request) {
 			"id": p.ID, "name": p.Name, "model": p.Model, "is_default": p.IsDefault,
 		})
 	}
-	writeJSON(w, 200, map[string]any{
+	out := map[string]any{
 		"agent": agentDTO(a), "prompt": cur, "variables": vars, "versions": vers,
 		"visibility":   map[string]any{"mcp": mcp, "skill": sk},
 		"llm_profiles": llmProfiles, // bindable LLM profile candidates
@@ -517,7 +517,21 @@ func (s *Server) pgGetAgent(w http.ResponseWriter, r *http.Request) {
 		"task_timeout_wrapup_default":           agent.TaskTimeoutWrapupDefault(a.Key),
 		"task_timeout_wrapup_max_turns":         a.TaskTimeoutWrapupMaxTurns,
 		"task_timeout_wrapup_max_turns_default": agent.WrapupTurnsDefault(a.Key),
-	})
+	}
+	// An agent under a code-owned tool profile (the detector, the ASM agent) gets a read-only view of the tools it
+	// really has. Nothing here can be saved: the profile is chosen by the agent key in code, and bindings, skills and
+	// MCP servers have no effect on it (issue 97). For the detector the bindings that would be ignored are listed, so
+	// that a stale binding is visible; a start is refused while one exists.
+	if tools, ok := agent.RestrictedToolNames(a.Key); ok {
+		prof := map[string]any{"restricted": true, "read_only": true, "tools": tools, "ignored_bindings": []string{}}
+		if a.Key == db.FindingDetectionAgentKey {
+			if names, err := s.detectorForeignBindings(a); err == nil && len(names) > 0 {
+				prof["ignored_bindings"] = names
+			}
+		}
+		out["tool_profile"] = prof
+	}
+	writeJSON(w, 200, out)
 }
 
 func (s *Server) pgSavePrompt(w http.ResponseWriter, r *http.Request) {

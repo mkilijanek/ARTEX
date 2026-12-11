@@ -211,19 +211,45 @@ UPDATE users SET display_name=$2 WHERE id=$1 AND deleted_at IS NULL RETURNING `+
 	return u, err
 }
 
-// SetDisabled disables or re-enables an analyst. Disabling bumps token_version (every session ends); enabling does not.
-// The administrator and a deleted account are refused.
-func (d *DB) SetDisabled(ctx context.Context, id int64, disabled bool) (*User, error) {
+// SetDisabled disables or re-enables an analyst. Disabling bumps token_version (every session ends) and, in the same
+// transaction, clears the account's finding assignments (issue #78, design decision 3); the number is returned. Enabling
+// does not bump it and restores no assignment. The administrator and a deleted account are refused. actorID is the
+// administrator who acts (recorded in the assignment audit trail).
+func (d *DB) SetDisabled(ctx context.Context, actorID, id int64, disabled bool) (*User, int64, error) {
 	q := `UPDATE users SET disabled_at = NULL WHERE id=$1 AND role <> 'admin' AND deleted_at IS NULL RETURNING ` + userCols
 	if disabled {
 		q = `UPDATE users SET disabled_at = COALESCE(disabled_at, now()), token_version = token_version + 1
 WHERE id=$1 AND role <> 'admin' AND deleted_at IS NULL RETURNING ` + userCols
 	}
-	u, err := scanUser(d.QueryRowContext(ctx, q, id))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, d.classifyRefusal(ctx, id)
+	return d.takeOutOfService(ctx, q, id, actorID, disabled, AssignReasonDisable)
+}
+
+// takeOutOfService runs the guarded account UPDATE and, when clear is set, unassigns the account's findings before the
+// commit. The UPDATE takes the row lock first, so a concurrent AssignFinding (which reads the account FOR SHARE) either
+// finished before it, and its assignment is cleared here, or waits and then sees an inactive account.
+func (d *DB) takeOutOfService(ctx context.Context, q string, id, actorID int64, clear bool, reason string) (*User, int64, error) {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, 0, err
 	}
-	return u, err
+	defer tx.Rollback() //nolint:errcheck
+	u, err := scanUser(tx.QueryRowContext(ctx, q, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, 0, d.classifyRefusal(ctx, id)
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	var n int64
+	if clear {
+		if n, err = clearAssignmentsTx(ctx, tx, id, actorID, reason); err != nil {
+			return nil, 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, 0, err
+	}
+	return u, n, nil
 }
 
 // classifyRefusal says why a guarded UPDATE touched no row.
@@ -279,15 +305,12 @@ WHERE id=$1 AND password_hash=$2 AND password_hash <> '' AND disabled_at IS NULL
 }
 
 // DeleteUser tombstones an analyst: deleted_at is set, the hash is cleared, token_version is bumped, the row and the
-// name are kept. The administrator is refused. Deleting an already deleted account is ErrUserNotFound.
-func (d *DB) DeleteUser(ctx context.Context, id int64) (*User, error) {
-	u, err := scanUser(d.QueryRowContext(ctx, `
+// name are kept, and the account's finding assignments are cleared in the same transaction (the number is returned).
+// The administrator is refused. Deleting an already deleted account is ErrUserNotFound.
+func (d *DB) DeleteUser(ctx context.Context, actorID, id int64) (*User, int64, error) {
+	return d.takeOutOfService(ctx, `
 UPDATE users SET deleted_at=now(), password_hash='', must_change_password=false, token_version=token_version+1
-WHERE id=$1 AND role <> 'admin' AND deleted_at IS NULL RETURNING `+userCols, id))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, d.classifyRefusal(ctx, id)
-	}
-	return u, err
+WHERE id=$1 AND role <> 'admin' AND deleted_at IS NULL RETURNING `+userCols, id, actorID, true, AssignReasonDelete)
 }
 
 // TouchLastLogin records a successful login.

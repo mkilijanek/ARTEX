@@ -54,6 +54,7 @@ func (s *Server) detectionStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out["queue"] = map[string]any{"pending": pending, "running": running}
+	out["validation"] = s.detectionValidationStatus()
 	// The automatic trigger: the settings in force, the cap, and the number of automatic runs (in total and per
 	// task; ?task_id= narrows the per-task list), so the cost of switching it on is visible.
 	taskID, _ := strconv.ParseInt(r.URL.Query().Get("task_id"), 10, 64)

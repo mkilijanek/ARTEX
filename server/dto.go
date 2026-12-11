@@ -323,6 +323,8 @@ type FindingDTO struct {
 	Evidence  string `json:"evidence"`
 	Report    string `json:"report,omitempty"` // detailed report (Markdown); returned only by the detail endpoint, empty in lists
 	TicketID  string `json:"ticket_id"`        // operator-entered external ticket reference; always present, "" when unset
+	// Assignee is the account the finding is assigned to (issue #78); null when unassigned. HTTP views only.
+	Assignee *FindingAssigneeDTO `json:"assignee"`
 	// DetectionSummary is the state of the finding's latest detection run. Only the HTTP handlers set it (see
 	// attachDetectionSummaries); no agent tool or prompt builds a FindingDTO from these paths. Absent without a run.
 	DetectionSummary *db.DetectionSummary `json:"detection_summary,omitempty"`
@@ -428,6 +430,7 @@ func findingDTOsForOwner(taskID, description string, in []*db.Node, meta map[int
 			d.FindingID = i64s(m.ID)
 			d.Status = m.Status
 			d.TicketID = m.TicketID
+			d.Assignee = assigneeDTO(m.AssigneeID, m.AssigneeName)
 			d.TrafficCount = m.TrafficCount
 			d.Assets = findingAssetDTOs(m.AssetIDs, assets)
 		}
@@ -468,6 +471,7 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		Evidence:  f.Evidence,
 		Report:    f.Report,
 		TicketID:  f.TicketID,
+		Assignee:  assigneeDTO(f.AssigneeID, f.AssigneeName),
 		TS:        rfc3339(f.CreatedAt),
 	}
 	d.Assets = findingAssetDTOs(f.AssetIDs, assets)

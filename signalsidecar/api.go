@@ -143,6 +143,17 @@ func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.updates(w, r, src)
+	case "/v1/identity":
+		src, ok := a.b.(IdentitySource)
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, http.MethodGet)
+			return
+		}
+		a.identity(w, r, src)
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
