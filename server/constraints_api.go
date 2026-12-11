@@ -76,12 +76,12 @@ func (s *Server) addConstraint(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "kind must be allow or deny")
 		return
 	}
-	id, err := t.Store.AddConstraint(kind, text, "human")
+	id, err := t.Store.AddConstraint(kind, text, db.OriginOperator)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, ConstraintDTO{ID: strconv.FormatInt(id, 10), Kind: kind, Text: text, Origin: "human"})
+	writeJSON(w, 200, ConstraintDTO{ID: strconv.FormatInt(id, 10), Kind: kind, Text: text, Origin: db.OriginOperator})
 }
 
 // editConstraint manually edits one constraint (kind + text). Does not notify the planner.

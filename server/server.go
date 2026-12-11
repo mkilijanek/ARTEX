@@ -4189,7 +4189,9 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 			taskDir := filepath.Join(s.m.dir, "tasks", t.ID)
 			agentMsg := composeAgentMessage(agentMessage, turn.Attachments, taskDir)
 			s.engine.BeginLLMCall(t.ID)
-			out, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
+			out, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, emit, t.Notify, resume,
+				func(texts []string) { t.NotifyGoalFrom(db.OriginMainAgent, texts) },
+				func(texts []string) { t.NotifyHintFrom(db.OriginMainAgent, texts) })
 			s.engine.EndLLMCall(t.ID)
 			answer = out
 			if err != nil {
@@ -4267,11 +4269,11 @@ func (s *Server) fallbackChat(t *Task, msg string) string {
 	switch {
 	case strings.HasPrefix(m, "intent") || strings.HasPrefix(lower, "intent"):
 		text := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(m, "intent"), "intent"))
-		_, _ = t.Store.AddIntent(map[string]any{"summary": text}, 9, nil, "human")
+		_, _ = t.Store.AddIntent(map[string]any{"summary": text}, 9, nil, db.OriginOperator)
 		return "Injected one high-priority intent: " + text
 	case strings.HasPrefix(m, "hint") || strings.HasPrefix(lower, "hint"):
 		text := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(m, "hint"), "hint"))
-		_, _ = t.Store.AddNode(db.KindHint, map[string]any{"text": text}, 0, "active", "human", nil)
+		_, _ = t.Store.AddNode(db.KindHint, map[string]any{"text": text}, 0, "active", db.OriginOperator, nil)
 		return "Hint recorded; the planner will read it next time: " + text
 	default:
 		assetCounts, _ := s.m.Assets().CountsByType()
