@@ -231,6 +231,9 @@ type migrationState struct {
 func captureMigrationState(t *testing.T, tmp *dbtest.Temp) migrationState {
 	t.Helper()
 	conn := tmp.Conn(t)
+	// tmp.Conn closes its pool only when the test ends and this helper runs once or twice per recipe in loops, so close
+	// it here: the documented-order test took 2 x 45 pools and ran into max_connections (SQLSTATE 53300).
+	defer conn.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	digests, err := dbtest.TakeDigests(ctx, conn)
