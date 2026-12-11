@@ -127,6 +127,12 @@ rules still validate.
   stay unvalidated. **It was written from public table schemas and has not been checked against any real
   workspace**: acceptance criterion 13 depends on it.
 
+Field names in the mapping use letters, digits, underscore and dot only (`cs_uri_query`, not `cs-uri-query`), because
+`detect.CheckSigma` refuses anything else before a rule reaches the compiler; `TestDefaultSigmaMappingIsReachableByRulesTheCheckAccepts`
+checks every shipped entry against it without Python. **Known gap:** the model is not told which field names the
+mapping offers, so in the lab a rule can fail with "the field ... is not mapped for this log source" (a `syntax_error`)
+until the mapped names are given to the engine's prompt or the agent's context. That is a follow-up.
+
 Install and wire it (the paths are examples; no spaces, because `ARTEX_DETECT_SIGMA_ARGS` is split on spaces):
 
 ```
@@ -148,7 +154,7 @@ source. An example shape for the lab:
 
 | Data source (`detection_rules.data_source`) | Typical table | Notes |
 | --- | --- | --- |
-| `http_access` | `W3CIISLog`, or `AzureDiagnostics` (App Gateway, Front Door) | map `cs-uri-stem`, `cs-uri-query`, `sc-status`, `c-ip` |
+| `http_access` | `W3CIISLog`, or `AzureDiagnostics` (App Gateway, Front Door) | map `cs_uri_stem`, `cs_uri_query`, `sc_status`, `c_ip` (underscores: the Sigma check allows no hyphen in a field name) |
 | `waf` | `AzureDiagnostics` (`Category == "ApplicationGatewayFirewallLog"`), `CommonSecurityLog` | |
 | `windows_security` | `SecurityEvent` | map `EventID` |
 | `linux_audit` | `Syslog` | |

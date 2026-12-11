@@ -6,9 +6,9 @@
       "table": "W3CIISLog",
       "where": "",
       "fields": {
-        "c-ip": "cIP", "cs-method": "csMethod", "cs-uri-stem": "csUriStem", "cs-uri-query": "csUriQuery",
-        "cs-user-agent": "csUserAgent", "cs-referer": "csReferer", "cs-host": "csHost", "cs-username": "csUserName",
-        "sc-status": "scStatus", "s-ip": "sIP", "s-port": "sPort"
+        "c_ip": "cIP", "cs_method": "csMethod", "cs_uri_stem": "csUriStem", "cs_uri_query": "csUriQuery",
+        "cs_user_agent": "csUserAgent", "cs_referer": "csReferer", "cs_host": "csHost", "cs_username": "csUserName",
+        "sc_status": "scStatus", "s_ip": "sIP", "s_port": "sPort"
       }
     },
     {
@@ -16,7 +16,7 @@
       "table": "AzureDiagnostics",
       "where": "Category == \"ApplicationGatewayFirewallLog\"",
       "fields": {
-        "c-ip": "clientIp_s", "cs-uri-stem": "requestUri_s", "rule-id": "ruleId_s", "action": "action_s",
+        "c_ip": "clientIp_s", "cs_uri_stem": "requestUri_s", "rule_id": "ruleId_s", "action": "action_s",
         "message": "Message", "details": "details_message_s", "host": "hostname_s"
       }
     },

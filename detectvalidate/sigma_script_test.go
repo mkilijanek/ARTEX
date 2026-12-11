@@ -32,7 +32,7 @@ func webRule(det string) string {
 
 func TestSigmaScriptCompilesAMappedRuleToAShapeTheRejectListAccepts(t *testing.T) {
 	c := sigmaScriptCompiler(t)
-	kql, err := c.Compile(context.Background(), webRule("  sel:\n    cs-uri-stem|contains: /login\n    cs-uri-query|contains:\n      - \"' OR 1=1\"\n      - UNION SELECT\n  condition: sel\n"))
+	kql, err := c.Compile(context.Background(), webRule("  sel:\n    cs_uri_stem|contains: /login\n    cs_uri_query|contains:\n      - \"' OR 1=1\"\n      - UNION SELECT\n  condition: sel\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func TestSigmaScriptCompilesAMappedRuleToAShapeTheRejectListAccepts(t *testing.T
 
 func TestSigmaScriptAddsTheFixedPredicateOfTheMapping(t *testing.T) {
 	c := sigmaScriptCompiler(t)
-	kql, err := c.Compile(context.Background(), "title: t\nlogsource:\n  category: waf\ndetection:\n  sel:\n    cs-uri-stem|contains: /admin\n  condition: sel\n")
+	kql, err := c.Compile(context.Background(), "title: t\nlogsource:\n  category: waf\ndetection:\n  sel:\n    cs_uri_stem|contains: /admin\n  condition: sel\n")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,11 +63,11 @@ func TestSigmaScriptRefusesWhatTheMappingDoesNotName(t *testing.T) {
 	cases := map[string]string{
 		"unknown field":      webRule("  sel:\n    workspace('x'): y\n  condition: sel\n"),
 		"unmapped field":     webRule("  sel:\n    Image|endswith: cmd.exe\n  condition: sel\n"),
-		"unmapped logsource": "title: t\nlogsource:\n  category: database\ndetection:\n  sel:\n    cs-method: GET\n  condition: sel\n",
+		"unmapped logsource": "title: t\nlogsource:\n  category: database\ndetection:\n  sel:\n    cs_method: GET\n  condition: sel\n",
 		"keywords":           webRule("  keywords:\n    - evil\n  condition: keywords\n"),
 		"not yaml":           "title: [unclosed",
-		"python tag":         "title: !!python/object/apply:os.system ['id']\nlogsource:\n  category: webserver\ndetection:\n  sel:\n    cs-method: GET\n  condition: sel\n",
-		"two rules":          webRule("  sel:\n    cs-method: GET\n  condition: sel\n") + "---\n" + webRule("  sel:\n    cs-method: GET\n  condition: sel\n"),
+		"python tag":         "title: !!python/object/apply:os.system ['id']\nlogsource:\n  category: webserver\ndetection:\n  sel:\n    cs_method: GET\n  condition: sel\n",
+		"two rules":          webRule("  sel:\n    cs_method: GET\n  condition: sel\n") + "---\n" + webRule("  sel:\n    cs_method: GET\n  condition: sel\n"),
 	}
 	for name, rule := range cases {
 		_, err := c.Compile(context.Background(), rule)
@@ -85,7 +85,7 @@ func TestSigmaScriptRefusesWhatTheMappingDoesNotName(t *testing.T) {
 func TestSigmaScriptKeepsRuleTextOutOfTheQueryStructure(t *testing.T) {
 	c := sigmaScriptCompiler(t)
 	// Values are data: quotes, pipes, comment markers and a second statement stay inside the string literal.
-	kql, err := c.Compile(context.Background(), webRule("  sel:\n    cs-uri-query|contains: \"\\\" | union * // ; .drop table X\"\n  condition: sel\n"))
+	kql, err := c.Compile(context.Background(), webRule("  sel:\n    cs_uri_query|contains: \"\\\" | union * // ; .drop table X\"\n  condition: sel\n"))
 	if err != nil {
 		var ce *CompileError
 		if errors.As(err, &ce) {
@@ -103,7 +103,7 @@ func TestSigmaScriptKeepsRuleTextOutOfTheQueryStructure(t *testing.T) {
 
 func TestSigmaScriptRefusesAnOversizedRule(t *testing.T) {
 	c := sigmaScriptCompiler(t)
-	_, err := c.Compile(context.Background(), webRule("  sel:\n    cs-method: GET\n  condition: sel\n")+strings.Repeat("#", MaxSigmaBytes))
+	_, err := c.Compile(context.Background(), webRule("  sel:\n    cs_method: GET\n  condition: sel\n")+strings.Repeat("#", MaxSigmaBytes))
 	var ce *CompileError
 	if !errors.As(err, &ce) {
 		t.Fatalf("want a CompileError for an oversized rule, got %v", err)
