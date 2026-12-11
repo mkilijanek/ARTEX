@@ -101,8 +101,8 @@ tool failure. The process runs with an empty environment, a 20 s limit, 64 KiB i
 stopped from using the network by this code: run it where the host or image forbids that. Compiler messages are
 scrubbed of paths and environment assignments before they are shown (`syntax_error`).
 
-Without a compiler, Sigma rules stay `unvalidated` ("Sigma compilation is not available on this server") and KQL
-rules still validate.
+Without a compiler, Sigma rules stay `unvalidated` ("Sigma compilation is not available on this server"). Raw KQL is
+not accepted at all (difference 9 below).
 
 ### Required pinned tooling (not yet in the image)
 
