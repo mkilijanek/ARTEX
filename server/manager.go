@@ -1924,12 +1924,17 @@ func (t *Task) NotifyFinding(intentID int64, summary string) {
 // the overview. One call → one trigger event (one set_goals batch counts as a single event, no per-goal spam).
 // The event survives an early-returning terminal round (drain happens after the gate),
 // so a set_goals that revives a done task still surfaces it once the task is running.
-func (t *Task) NotifyGoal(texts []string) {
+func (t *Task) NotifyGoal(texts []string) { t.NotifyGoalFrom(pgdb.OriginOperator, texts) }
+
+// NotifyGoalFrom is NotifyGoal with the writer origin stamped by the server: the
+// operator API passes pgdb.OriginOperator, the main-agent session db.OriginMainAgent.
+// The planner frames the texts of any other origin as data (#248).
+func (t *Task) NotifyGoalFrom(origin string, texts []string) {
 	if len(texts) == 0 {
 		return
 	}
 	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "goal", Goals: texts})
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "goal", Goals: texts, Origin: origin})
 	t.trigMu.Unlock()
 	t.Notify()
 }
@@ -1939,12 +1944,15 @@ func (t *Task) NotifyGoal(texts []string) {
 // planner, so the next round is told "the human added N strategy hints: ..." and looks at them
 // directly instead of having to spot the new hint folded into the graph overview.
 // One call → one trigger event (a batched add_hint counts as one, not one per hint).
-func (t *Task) NotifyHint(texts []string) {
+func (t *Task) NotifyHint(texts []string) { t.NotifyHintFrom(pgdb.OriginOperator, texts) }
+
+// NotifyHintFrom is NotifyHint with the writer origin stamped by the server (#248).
+func (t *Task) NotifyHintFrom(origin string, texts []string) {
 	if len(texts) == 0 {
 		return
 	}
 	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "hint", Hints: texts})
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "hint", Hints: texts, Origin: origin})
 	t.trigMu.Unlock()
 	t.Notify()
 }

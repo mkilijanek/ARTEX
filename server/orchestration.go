@@ -166,8 +166,8 @@ func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick fu
 	if s.m.Assets() != nil {
 		tsx.SetAssetStore(s.m.Assets(), s.m.Assets().Companies())
 	}
-	tsx.SetNotify(t.Notify)         // generic wake-up (write ops without a dedicated callback go through it; no-op for read tools)
-	tsx.SetNotifyHint(t.NotifyHint) // add_hint → records a "human added N strategic hints: ..." entry and wakes the planner
+	tsx.SetNotify(t.Notify)                                                                    // generic wake-up (write ops without a dedicated callback go through it; no-op for read tools)
+	tsx.SetNotifyHint(func(texts []string) { t.NotifyHintFrom(db.OriginOrchestrator, texts) }) // add_hint → records a model-written hint trigger and wakes the planner
 	return pick(tsx).Call(ctx, inner, nil)
 }
 
