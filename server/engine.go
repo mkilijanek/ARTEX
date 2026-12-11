@@ -405,6 +405,36 @@ func (e *Engine) completionHolds(ctx context.Context, t *Task) bool {
 	return true
 }
 
+// persistDone writes the terminal "done" status and then re-reads the goal predicate.
+// completionHolds ran before the write; a goal added in between would otherwise leave a
+// finished task with an open goal (the add handler only revives a task that is already
+// terminal when it looks). If the goal set changed, the previous status is restored and
+// the planner is woken, so the new goal is judged. Reports whether the task is done.
+func (e *Engine) persistDone(ctx context.Context, t *Task, setStatus func(id, status string) error) bool {
+	prev := t.lifecycleSnapshot().Status
+	if err := setStatus(t.ID, "done"); err != nil {
+		log.Printf("[planner] task %s failed to persist completion: %v", t.ID, err)
+		return true // unchanged behaviour: the round still judged the task complete
+	}
+	v, err := t.Store.GoalCompletion(context.WithoutCancel(ctx))
+	if err == nil && v.Complete {
+		return true
+	}
+	if err != nil {
+		log.Printf("[planner] task %s completion re-check failed: code=store_error", t.ID)
+	} else {
+		log.Printf("[planner] task %s completion withdrawn: code=%s open=%d total=%d", t.ID, v.Reason, v.Open, v.Total)
+	}
+	if prev == "" || prev == "done" {
+		prev = "running"
+	}
+	if err := setStatus(t.ID, prev); err != nil {
+		log.Printf("[planner] task %s failed to restore status %q: %v", t.ID, prev, err)
+	}
+	t.Notify()
+	return false
+}
+
 // IsPaused reports whether a task is user-paused.
 func (e *Engine) IsPaused(taskID string) bool {
 	v, ok := e.paused.Load(taskID)
@@ -1010,8 +1040,8 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		case met:
 			log.Printf("[planner] task %s judged all goals met: %s", t.ID, reason)
 			// All goals met → persist the task state as done (the frontend DTO shows this terminal state first).
-			if err := e.m.SetTaskStatus(t.ID, "done"); err != nil {
-				log.Printf("[planner] task %s failed to persist completion: %v", t.ID, err)
+			if !e.persistDone(ectx, t, e.m.SetTaskStatus) {
+				break // a goal appeared while "done" was being written: not complete, no cancel
 			}
 			// Task judged complete → cancel the running workers at once: whatever their
 			// in-flight intents produce no longer matters. The next worker-loop pass claims

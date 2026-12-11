@@ -75,13 +75,23 @@ var factSourcesAsEvidence = map[string]bool{
 	"third_party_intel": true,
 }
 
+// nonWorkerOrigins are the server-set writers that are not a worker: the planner that
+// judges the goal, the operator-facing main agent and UI ("human"), the orchestrator and
+// the system. Worker names are built by the engine ("work#N"), so a prefix cannot be
+// used; an unknown writer name is treated as a worker and the other checks still apply.
+var nonWorkerOrigins = map[string]bool{"": true, "planner": true, "human": true, "system": true, "orchestrator": true, "main": true}
+
+func workerOrigin(origin string) bool {
+	return !nonWorkerOrigins[strings.ToLower(strings.TrimSpace(origin))]
+}
+
 // EvidenceEligibility decides, from server-held metadata only, whether a stored node
 // may prove a goal. It returns "" when eligible, otherwise a short reason. The model's
 // reason string never reaches it.
 //
-//   - finding: needs a findings row that was not triaged away (false positive, ignored,
+//   - finding: written by a worker, and needs a findings row that was not triaged away (false positive, ignored,
 //     duplicate). The row is written by report_finding, not by the declared payload.
-//   - fact: not the task root; written by a worker (server-set origin); a declared
+//   - fact: not the task root; written by a worker (server-set origin, see workerOrigin); a declared
 //     source that names an observation (not inference); confidence "observed".
 //
 // A node that fails is review-required, not rejected as false: the operator can still
@@ -89,6 +99,9 @@ var factSourcesAsEvidence = map[string]bool{
 func EvidenceEligibility(kind, state, origin string, payload json.RawMessage, findingStatus string, hasFindingRow bool) string {
 	switch kind {
 	case KindFinding:
+		if !workerOrigin(origin) {
+			return "finding was not written by a worker"
+		}
 		if !hasFindingRow {
 			return "finding has no stored finding record"
 		}
@@ -101,7 +114,7 @@ func EvidenceEligibility(kind, state, origin string, payload json.RawMessage, fi
 		if state == StateOrigin {
 			return "the task root fact is operator input, not evidence"
 		}
-		if !strings.HasPrefix(origin, "worker") {
+		if !workerOrigin(origin) {
 			return "fact was not written by a worker"
 		}
 		var p struct {

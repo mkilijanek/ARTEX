@@ -16,7 +16,7 @@ All notable changes to this project are documented in this file. The format is b
   Before this, any fact or finding proved any goal.
 - **The task is complete only when the server says so.** `goal_met` and the automatic completion read every goal (the old
   check looked at 1000) and refuse with `goals_open` or `no_goals`; the free-text reason cannot override it. A task with no
-  goals is not complete. The engine re-checks before it persists `done` and does not do so for a paused or deleted task.
+  goals is not complete. The engine re-checks before it persists `done` and again after writing it (a goal added in between withdraws the completion), and does not do so for a paused or deleted task.
 - **Not done:** no operator "complete task" endpoint with an audit row, no retest-verified proof, no migration. See
   `docs/adr/0019-goal-completion.md`. This is structural enforcement, not a claim of resistance to a live model.
 

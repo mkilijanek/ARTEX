@@ -113,6 +113,8 @@ func TestProveGoalEvidenceEligibility(t *testing.T) {
 		want     string // "" = accepted, else the refusal code
 	}{
 		{"observed target response by a worker", func() int64 { return observedFact(t, f.ts, "worker-1", "target_response", "observed") }, ""},
+		{"observed fact by an engine-named worker", func() int64 { return observedFact(t, f.ts, "work#4", "target_response", "observed") }, ""},
+		{"orchestrator-written fact", func() int64 { return observedFact(t, f.ts, "orchestrator", "target_response", "observed") }, db.GoalReasonEvidenceIneligible},
 		{"observed tool output by a worker", func() int64 { return observedFact(t, f.ts, "worker-1", "tool_output", "observed") }, ""},
 		{"observed fact of a directly related task", func() int64 { return observedFact(t, f.srcTS, "worker-2", "target_response", "observed") }, ""},
 		{"inference source", func() int64 { return observedFact(t, f.ts, "worker-1", "inference", "observed") }, db.GoalReasonEvidenceIneligible},
