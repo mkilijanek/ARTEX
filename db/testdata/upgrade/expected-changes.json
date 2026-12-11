@@ -37,6 +37,9 @@
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5006"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5007"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5008"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
+      {"kind": "added", "table": "schema_migrations", "pk": {"version": "5009"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
+      {"kind": "value", "table": "findings", "pk": {"id": "1"}, "column": "assignee_id", "column_added": true, "after": null, "cause": "db/migrations/5009_finding_assignee.sql:15", "class": "intended"},
+      {"kind": "value", "table": "findings", "pk": {"id": "2"}, "column": "assignee_id", "column_added": true, "after": null, "cause": "db/migrations/5009_finding_assignee.sql:15", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_config", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:38", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_status", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:39", "class": "intended"}
     ],
@@ -76,6 +79,9 @@
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5006"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5007"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5008"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
+      {"kind": "added", "table": "schema_migrations", "pk": {"version": "5009"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
+      {"kind": "value", "table": "findings", "pk": {"id": "1"}, "column": "assignee_id", "column_added": true, "after": null, "cause": "db/migrations/5009_finding_assignee.sql:15", "class": "intended"},
+      {"kind": "value", "table": "findings", "pk": {"id": "2"}, "column": "assignee_id", "column_added": true, "after": null, "cause": "db/migrations/5009_finding_assignee.sql:15", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_config", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:38", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_status", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:39", "class": "intended"}
     ],
@@ -113,6 +119,9 @@
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5006"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5007"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5008"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
+      {"kind": "added", "table": "schema_migrations", "pk": {"version": "5009"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
+      {"kind": "value", "table": "findings", "pk": {"id": "1"}, "column": "assignee_id", "column_added": true, "after": null, "cause": "db/migrations/5009_finding_assignee.sql:15", "class": "intended"},
+      {"kind": "value", "table": "findings", "pk": {"id": "2"}, "column": "assignee_id", "column_added": true, "after": null, "cause": "db/migrations/5009_finding_assignee.sql:15", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_config", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:38", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_status", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:39", "class": "intended"}
     ],
@@ -146,6 +155,9 @@
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5006"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5007"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5008"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
+      {"kind": "added", "table": "schema_migrations", "pk": {"version": "5009"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
+      {"kind": "value", "table": "findings", "pk": {"id": "1"}, "column": "assignee_id", "column_added": true, "after": null, "cause": "db/migrations/5009_finding_assignee.sql:15", "class": "intended"},
+      {"kind": "value", "table": "findings", "pk": {"id": "2"}, "column": "assignee_id", "column_added": true, "after": null, "cause": "db/migrations/5009_finding_assignee.sql:15", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_config", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:38", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_status", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:39", "class": "intended"}
     ],
@@ -177,6 +189,9 @@
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5006"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5007"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5008"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
+      {"kind": "added", "table": "schema_migrations", "pk": {"version": "5009"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
+      {"kind": "value", "table": "findings", "pk": {"id": "1"}, "column": "assignee_id", "column_added": true, "after": null, "cause": "db/migrations/5009_finding_assignee.sql:15", "class": "intended"},
+      {"kind": "value", "table": "findings", "pk": {"id": "2"}, "column": "assignee_id", "column_added": true, "after": null, "cause": "db/migrations/5009_finding_assignee.sql:15", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_config", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:38", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_status", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:39", "class": "intended"}
     ],
@@ -228,6 +243,9 @@
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5006"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5007"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
       {"kind": "added", "table": "schema_migrations", "pk": {"version": "5008"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
+      {"kind": "added", "table": "schema_migrations", "pk": {"version": "5009"}, "cause": "db/migrate.go:681; db/migrate.go:715-733", "class": "intended"},
+      {"kind": "value", "table": "findings", "pk": {"id": "1"}, "column": "assignee_id", "column_added": true, "after": null, "cause": "db/migrations/5009_finding_assignee.sql:15", "class": "intended"},
+      {"kind": "value", "table": "findings", "pk": {"id": "2"}, "column": "assignee_id", "column_added": true, "after": null, "cause": "db/migrations/5009_finding_assignee.sql:15", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_config", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:38", "class": "intended"},
       {"kind": "added", "table": "signal_sidecar_status", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:39", "class": "intended"}
     ]

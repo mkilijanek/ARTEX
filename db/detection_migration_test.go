@@ -157,20 +157,13 @@ func TestMigrationDetectionAppliesOnEveryShapeAndAFreshDatabase(t *testing.T) {
 		requireDetectionObjects(t, "after the first start", d.DB)
 		first := readLedger(t, d.DB)
 		requireEmbeddedLedger(t, first)
-		if row := first[len(first)-6]; row.version != 5003 || row.name != migrationDetections {
-			t.Errorf("the ledger has %d %s six rows before its end, want 5003 %s", row.version, row.name, migrationDetections)
-		}
-		if row := first[len(first)-5]; row.version != 5004 || row.name != sidecarMigration {
-			t.Errorf("the ledger has %d %s five rows before its end, want 5004 %s", row.version, row.name, sidecarMigration)
-		}
-		if row := first[len(first)-4]; row.version != 5005 || row.name != chatBridgeMigration {
-			t.Errorf("the ledger has %d %s four rows before its end, want 5005 %s", row.version, row.name, chatBridgeMigration)
-		}
-		if row := first[len(first)-3]; row.version != 5006 || row.name != interceptActorMigration {
-			t.Errorf("the ledger has %d %s three rows before its end, want 5006 %s", row.version, row.name, interceptActorMigration)
-		}
-		if row := first[len(first)-2]; row.version != 5007 || row.name != asmMigration {
-			t.Errorf("the ledger has %d %s before its last row, want 5007 %s", row.version, row.name, asmMigration)
+		for i, want := range []struct {
+			version int
+			name    string
+		}{{5003, migrationDetections}, {5004, sidecarMigration}, {5005, chatBridgeMigration}, {5006, interceptActorMigration}, {5007, asmMigration}, {5008, usersMigration}} {
+			if row := first[len(first)-7+i]; row.version != want.version || row.name != want.name {
+				t.Errorf("the ledger has %d %s %d rows before its end, want %d %s", row.version, row.name, 7-i, want.version, want.name)
+			}
 		}
 		if last := first[len(first)-1]; last.version != 5009 || last.name != assigneeMigration {
 			t.Errorf("the ledger ends with %d %s, want 5009 %s", last.version, last.name, assigneeMigration)
@@ -309,7 +302,7 @@ func detectionRunRunner(t *testing.T, pool *sql.DB) error {
 // 1a-3: the runner called directly (not through Open), with the timeout shortened, while another session holds an
 // open transaction that wrote a row to conversations (or to findings): the migration fails with a lock timeout
 // that names the table and leaves no object and no ledger row; after the session ends it applies. A session that
-// holds only SELECT ... FOR UPDATE rows does not block it.
+// holds only SELECT ... FOR UPDATE rows does not block 5003 (it blocks 5009, which alters findings).
 func TestMigrationDetectionLockTimeoutNamesTheTableAndLeavesNothing(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -353,11 +346,21 @@ func TestMigrationDetectionLockTimeoutNamesTheTableAndLeavesNothing(t *testing.T
 			withMigrationLockTimeout(t, 300*time.Millisecond)
 			logs := dbtest.CaptureLog(t)
 			if tc.blocked == "" {
+				// 5003 and every migration up to 5008 add tables only, and FOR UPDATE rows (a ROW SHARE table lock) do not
+				// block them. 5009 adds a column to findings (ACCESS EXCLUSIVE), so it is the one that waits and times out;
+				// once the session ends it applies.
+				err := detectionRunRunner(t, runner)
+				var pgErr *pgconn.PgError
+				if !errors.As(err, &pgErr) || pgErr.Code != "55P03" || !strings.Contains(err.Error(), assigneeMigration) {
+					t.Fatalf("want the lock timeout of %s only, got: %v", assigneeMigration, err)
+				}
+				requireLedgerOf(t, readLedger(t, conn), 1, 2, 3, 4, 5001, 5002, 5003, 5004, 5005, 5006, 5007, 5008)
+				requireDetectionObjects(t, "after the migration beside a FOR UPDATE session", conn)
+				release()
 				if err := detectionRunRunner(t, runner); err != nil {
-					t.Fatalf("a session holding only FOR UPDATE rows blocked the migration (%s)", dbtest.AtomicErrorSummary(err))
+					t.Fatalf("5009 did not apply after the session ended (%s)", dbtest.AtomicErrorSummary(err))
 				}
 				requireEmbeddedLedger(t, readLedger(t, conn))
-				requireDetectionObjects(t, "after the migration beside a FOR UPDATE session", conn)
 				return
 			}
 

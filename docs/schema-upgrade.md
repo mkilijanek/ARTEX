@@ -557,8 +557,8 @@ only the setting finds the current password.
   constraints and the three indexes (one unique on `lower(username)`, one admitting a single non-deleted administrator).
 - **Archive.** `users` is not archived or restored.
 - **Drop recipe (destructive for the accounts).** `db/testdata/upgrade/rollback-drop-5008.sql` acts only when `5008` is the
-  newest fork migration under its shipped name and drops the table and the ledger row in one transaction. Run it **first**
-  of all the recipes; the others refuse while `5008` is recorded. Loss: the analyst accounts and the record of used names.
+  newest fork migration under its shipped name and drops the table and the ledger row in one transaction. Run it after
+  `rollback-drop-5009.sql` and before all the other recipes; the others refuse while `5008` is recorded. Loss: the analyst accounts and the record of used names.
   Tested by `TestMigrationUsersDropRecipeIsGuardedAndReversible`.
 - **Number.** The design document reserved `5005`; `5005` to `5007` were taken on `main`, so this is `5008` (the finding
   assignee of issue #78 is `5009`).

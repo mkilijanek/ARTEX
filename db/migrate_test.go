@@ -231,6 +231,7 @@ type migrationState struct {
 func captureMigrationState(t *testing.T, tmp *dbtest.Temp) migrationState {
 	t.Helper()
 	conn := tmp.Conn(t)
+	defer conn.Close() // the pool would otherwise live until the test ends: the recipe-order test captures dozens of times
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	digests, err := dbtest.TakeDigests(ctx, conn)

@@ -62,17 +62,17 @@ func dropUsersMigrationIfRecorded(t *testing.T, d *DB) {
 	}
 }
 
-// A binary that does not ship 5008 refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5008,
+// A binary that does not ship 5009 refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5009,
 // leaving the table and the ledger as they are.
 func TestMigrationUsersOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "usersolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{usersMigration: nil, assigneeMigration: nil}) // 5009 needs the users table
+	older := migrationSet(t, fstest.MapFS{assigneeMigration: nil}) // a binary that ships 5008 but not 5009
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
-	requireRefusal(t, tmp, older, "unknown", "5008", usersMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
+	requireRefusal(t, tmp, older, "unknown", "5009", assigneeMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5008")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5009")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	if !migrationTableExists(t, conn, "users") {
