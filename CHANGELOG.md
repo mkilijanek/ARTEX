@@ -28,6 +28,7 @@ All notable changes to this project are documented in this file. The format is b
 - **Not verified on a live account:** the `listIdentities` answer and the behaviour after a key change (signal-cli
   v0.14.10 manual only), a Signal reply `/allow` from a linked device, and the Telegram button flow. Not included:
   approvals in groups, a password-gated trust action, MCP.
+
 ### Added: adversarial audit of the 2026 agentic attack classes (issue 7, docs/adversarial-audit-2026.md)
 
 - **New report** `docs/adversarial-audit-2026.md`: maps memory poisoning, plan hijacking, goal drift and tool abuse onto
