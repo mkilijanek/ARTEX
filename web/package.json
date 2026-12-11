@@ -13,7 +13,10 @@
     "test": "node --test src/lib/*.test.mjs",
     "check:fix": "biome check --write",
     "prepare": "husky",
-    "generate:presets": "ts-node -P tsconfig.scripts.json src/scripts/generate-theme-presets.ts"
+    "generate:presets": "ts-node -P tsconfig.scripts.json src/scripts/generate-theme-presets.ts",
+    "build:mock": "NEXT_PUBLIC_MOCK=1 NEXT_EXPORT=1 next build",
+    "e2e:install": "playwright install chromium firefox",
+    "e2e:a11y": "playwright test"
   },
   "lint-staged": {
     "*.{js,ts,jsx,tsx}": [
@@ -65,7 +68,9 @@
     "zustand": "^5.0.14"
   },
   "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
     "@biomejs/biome": "^2.5.1",
+    "@playwright/test": "1.66.0",
     "@tailwindcss/postcss": "^4.3.2",
     "@types/d3-geo": "^3.1.0",
     "@types/node": "^22.20.0",
