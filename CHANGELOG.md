@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Documented: webhook delivery to a local address needs `ARTEX_NOTIFY_ALLOW_LOCAL=1` (#239 D13)
+
+- The refusal is deliberate and unchanged: loopback and link-local addresses are blocked at connection time for every
+  notification channel, including the ASM run summary. ADR 0018 section 8 and `.env.example` now say so, and
+  `docker-compose.yml` passes the variable through (empty means off). A test covers a name that resolves to loopback.
+
 ### Fixed: verified HTTPS failed in sandbox workers while traffic capture was on
 
 - With `ARTEX_SANDBOX=required` and traffic capture on, every tool command in a worker container got

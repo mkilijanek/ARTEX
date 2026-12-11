@@ -270,6 +270,15 @@ abnormally), carrying schedule name, counts by severity, top three new findings 
 extension of `notify/event.go` (`Snapshot` is finding-shaped) and `Notifier.itemFor`. Per-finding events for
 `worker='asm'` can then be suppressed on channels that opt in to the summary **(open question 9)**.
 
+**Webhook to a local address (#239 D13).** A webhook, chat or e-mail channel whose address is loopback or link-local
+(`127.0.0.1`, `localhost`, `169.254.169.254`) is refused at connection time, so the summary reaches a local receiver only
+when the operator sets `ARTEX_NOTIFY_ALLOW_LOCAL=1` (`docker-compose.yml` passes it through; unset means off). This is
+deliberate and stays the default: the notification address is admin-configured, but a hijacked admin session could
+otherwise aim it at the metadata endpoint or another local service and read the start of the answer from the delivery
+history. The check runs at dial time, so a name that resolves to a local address after configuration is caught too;
+private (RFC 1918) addresses are allowed, since an intranet Mattermost or relay is the usual use. The refusal message
+names the variable. Nothing in the ASM path widens this: the summary uses the same channels and the same guard.
+
 ## 9. UI changes
 
 - Task creation (`web/src/app/(main)/function/tasks`): a mode selector "Pentest / ASM". ASM shows the schedule form
