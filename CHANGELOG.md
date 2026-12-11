@@ -13,6 +13,22 @@ All notable changes to this project are documented in this file. The format is b
   helper MCP process: handshake, `tools/list`, `Close` returning nil twice. Docs: `docs/norma-sdk-scope4-review.md` gains
   the v0.23.0 row. No live-model run was made.
 
+### Changed: operator and model provenance are separate (issue 248, Refs only)
+
+- **Origins.** Goal, hint, constraint and intent rows now record who wrote them, chosen by the server and never taken from
+  tool arguments: `operator` (console/API, no-LLM steering), `main_agent`, `orchestrator`. Rows stored as `human` before
+  this change cannot be attributed (operator or main agent) and are read as legacy/ambiguous; they are not rewritten and
+  no migration is needed. The main agent's intents are now recorded as `main_agent`, not `planner`.
+- **Planner and worker input.** Only operator-written (and code-seeded) goals and hints stay outside the data frames;
+  main-agent, orchestrator and legacy goals and hints go into `agent_goals` / `agent_hints` frames, and their trigger
+  lines are framed and no longer attributed to the human. Intent summaries and `stagnation_warning.directions` are framed
+  (`intent_summaries`, `stagnation_directions`); ids, states, assets and the code-owned instruction stay plain. The
+  worker's own assigned intent is unchanged. `ARTEX_DATA_ENVELOPE=0` still restores the pre-envelope text.
+- **Constraints (G1).** An `allow` constraint written by the main agent, the orchestrator or stored as legacy `human` is
+  no longer shown as "highest priority" authorization; it is listed as an unverified, non-authorizing suggestion. A `deny`
+  from the same origins still binds. Behaviour change: legacy `human` allow constraints stop authorizing until re-entered
+  in the console.
+
 ### Added: a running ASM run can be read before it ends (#239 D9)
 
 - `GET /api/asm/runs/{id}/artifacts/{name}` answers for `assets.json`, `findings.json` and `actions.log` of a run that is
