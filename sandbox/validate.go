@@ -71,8 +71,13 @@ func FilterPanelEnv(kvs []string) map[string]string {
 			continue
 		}
 		// Never override worker proxy or home variables from panel process env.
+		// The CA bundle variables belong to the panel's recording proxy (set while traffic
+		// capture is on) and name a file inside the panel container; the worker has no such
+		// file and its own egress proxy keeps the real certificates, so passing them on would
+		// break every verified TLS connection in the worker (curl exit 77).
 		switch strings.ToUpper(k) {
-		case "PATH", "HOME", "XDG_CACHE_HOME", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY":
+		case "PATH", "HOME", "XDG_CACHE_HOME", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+			"SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS":
 			continue
 		}
 		out[k] = v
