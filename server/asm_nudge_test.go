@@ -152,15 +152,20 @@ func TestASMThirdPartyAssetMarked(t *testing.T) {
 	f.mustOK(ctx, "asm_record_asset", `{"host":"asm-t-brand.example"}`)
 	f.mustOK(ctx, "asm_record_asset", `{"host":"cdn.asm-t.example"}`)
 	f.mustOK(ctx, "asm_record_asset", `{"host":"www.asm-t.example"}`)
+	f.mustOK(ctx, "asm_record_asset", `{"host":"unresolved.asm-t.example"}`)
 	var as []asm.Asset
 	if err := json.Unmarshal([]byte(f.artifact(run, "assets.json")), &as); err != nil {
 		t.Fatal(err)
 	}
-	got := map[string]bool{}
+	third, external := map[string]bool{}, map[string]bool{}
 	for _, a := range as {
-		got[a.Host] = a.ThirdParty
+		third[a.Host], external[a.Host] = a.ThirdParty, a.ExternalHosting
 	}
-	if !got["asm-t-brand.example"] || got["cdn.asm-t.example"] || got["www.asm-t.example"] {
-		t.Errorf("third_party flags: %v (outside the seed and unverified only)", got)
+	if !third["asm-t-brand.example"] || third["cdn.asm-t.example"] || third["www.asm-t.example"] {
+		t.Errorf("third_party flags: %v (outside the seed and unverified only)", third)
+	}
+	// D16: a seed subdomain that resolved outside the owned networks is flagged as externally hosted, and only that.
+	if !external["cdn.asm-t.example"] || external["www.asm-t.example"] || external["asm-t-brand.example"] || external["unresolved.asm-t.example"] {
+		t.Errorf("external_hosting flags: %v (seed subdomain resolving outside the owned networks only)", external)
 	}
 }
