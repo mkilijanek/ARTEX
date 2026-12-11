@@ -30,6 +30,43 @@ All notable changes to this project are documented in this file. The format is b
   account id and name both match an active account here; otherwise the findings are restored unassigned with one warning.
 - Migration `5010_finding_assignee.sql` (`-- downgrade-safe: yes`): `findings.assignee_id`, a partial index and the
   `finding_assignment_events` table; drop recipe `rollback-drop-5010.sql`; see docs/schema-upgrade.md.
+### Added: remote approvals from a chat (issue 9, ADR 0017 phases A0, S5 and S6, one-to-one chats only)
+
+- **A pending interception request can be allowed or blocked from Telegram or Signal.** Off by default: an
+  administrator ticks the direct chats that may decide, per bridge, in System > Chat Bot (`approval_chats`). Each
+  ticked chat gets one message with the request, the task, the tool and the rule, and a link; no tool input unless the
+  per-bridge setting `approval_excerpt` is on (then at most 200 characters, filtered, marked as model text).
+  Telegram decides with Allow and Block buttons, Signal with `/allow <id> <code>` and `/deny <id>`. Block needs no code.
+- **The code** is eight characters from `crypto/rand`, one per request and chat, stored only as a keyed hash, valid for the
+  earlier of 10 minutes and the request's own timeout, for 3 wrong tries, and once. It is bound to the request and the
+  chat. A reply from another chat, another sender, a group, an unknown request, a platform-tool approval or a bridge that
+  is off all get the same "no open approval". The first decision wins (web, chat or timeout); a push that fails, a code
+  that expires or a chat that is down changes nothing, and no code, hash or tool input is logged.
+- **Audit (A0):** `Interceptor.Decide` already took a decision actor; the row now also gets `chat:telegram` as a channel, the
+  web decision records `user:<account id>` in `approver_ref`, and a chat decision writes keyed hashes of the approver
+  and the chat and the approval row id to the audit JSON (never a number, a chat id or a name).
+- **Signal identity check (S5):** the Signal service reads signal-cli's identity trust (`listIdentities`) on
+  `GET /v1/identity?uuid=` over the private socket. ARTEX sends no approval to, and accepts no `/allow` from, an
+  account whose key is changed, unknown or unreadable; the UI lists why. There is no "trust this key" button: verify it
+  on the phone.
+- **Migration 5009** (`chat_bridge_approvals`, three columns on `chat_bridges`): additive, downgrade-safe, with a guarded
+  drop recipe, a pin, the reference catalog and the gate counts updated ([docs/schema-upgrade.md](docs/schema-upgrade.md)).
+- **Not verified on a live account:** the `listIdentities` answer and the behaviour after a key change (signal-cli
+  v0.14.10 manual only), a Signal reply `/allow` from a linked device, and the Telegram button flow. Not included:
+  approvals in groups, a password-gated trust action, MCP.
+
+### Security: diskcache stays out of the Sigma compiler (Dependabot alert 137, GHSA-w8v5-vhqr-4h9v)
+
+- `diskcache` (every release up to 5.6.3, no fixed version) unpickles data from its cache directory. It reaches `scripts/detect/requirements.txt` only through pySigma, which uses it for MITRE tag validation. `sigma_to_kql.py` never loads it, so the alert was dismissed as not used.
+- `TestSigmaScriptNeverLoadsDiskcache` runs the compiler and fails if `diskcache` or pySigma's MITRE modules are loaded afterwards. If a pySigma upgrade changes that, the dismissal must be revisited. Like the other script tests it runs only when `ARTEX_TEST_SIGMA_PYTHON` is set.
+
+### Security: update klauspost/compress to 1.20.2 (Dependabot alert 136, GHSA-fpmh-frq8-7rj8)
+
+- `github.com/klauspost/compress` goes from 1.18.7 to 1.20.2. Versions before 1.20.2 panic with an out-of-range slice
+  index on a crafted two-block zstd frame instead of returning a decode error. ARTEX decodes zstd in two places that can
+  see data it did not write: skill zip upload (`server/skill_zip.go`, `zstd.ZipDecompressor`) and task archive restore
+  (`server/task_archive_package.go`, `zstd.NewReader`). Only `go.mod` and `go.sum` change; no ARTEX code changed.
+
 ### Added: adversarial audit of the 2026 agentic attack classes (issue 7, docs/adversarial-audit-2026.md)
 
 - **New report** `docs/adversarial-audit-2026.md`: maps memory poisoning, plan hijacking, goal drift and tool abuse onto
@@ -80,11 +117,33 @@ All notable changes to this project are documented in this file. The format is b
   reply come from the signal-cli v0.14.10 manual only. `docs/chat-bridge.md` has the steps to check them with your own
   number. Not included: remote approvals, Signal groups, identity (safety number) checks, MCP.
 
+### Added: the detector's tool profile is visible read-only in Agent management, with the decisions of issue 97 (epic 87)
+
+- `GET /api/agents/{key}` has a `tool_profile` object (`restricted`, `read_only`, `tools`, `ignored_bindings`) for an
+  agent under a code-owned tool profile (the detector, the ASM agent); other agents do not have it. The Tools tab shows
+  it above the binding list, with the ignored bindings of the detector (a start is still refused while one exists).
+  Nothing can be saved through it: the profile is chosen by the agent key in code.
+- `docs/detections.md` records the five differences from the specification as decisions to approve or reverse.
+- New tests: the profile view, a stale binding, and 202 then 200 for a second agent-path start.
+- No migration, no new route. Not verified: the Tools tab in a browser (tsc, node tests and `build:static` only; the
+  repository's `npm run lint` does not run in this environment).
+
 ### Fixed: unstable order of an intent's parents in the planner overview
 
 - `ExplorationStore.Edges` and `EdgesTouching` now return edges ordered by `(src_id, rel, dst_id)`. Without an ORDER BY
   the rows came back in heap order, so the `parents` list of an intent in the overview prompt could differ between two
   identical runs (same bytes, different order). This made the replay gate test `TestVariantTable` fail now and then.
+
+### Fixed: automatic detection retry follows the owner's decision (issue 92, part of epic 87)
+
+- **Retry mode now retries.** With `detection_auto_retry` on, the scheduler starts the next automatic attempt 15 minutes
+  after a failed attempt (or one stopped by a restart), up to 3 attempts per finding. Before, a retry happened only when a
+  further reproduced retest triggered it, with a cap of 10 and no delay. Default (retry off) is unchanged: block.
+- **A stop by an operator, a finding triaged away or a deleted session is never retried**, nor is a completed run
+  (also with a telemetry gap or no validation). Before, an operator stop counted like a failure.
+- The Automatic detections card and the "attempt n of 3" label say so. New `docs/detections.md` section "Automatic
+  trigger and retry".
+- No migration, no new route. The delay (15 minutes) and the cap (3) are constants, not settings.
 
 ### Added: export of the coverage graph and of the assets views
 
@@ -95,6 +154,19 @@ All notable changes to this project are documented in this file. The format is b
   with progress and an export limit of 50000 rows. Auth secrets and the free-form `extra` field are not exported.
 - Shared helper `web/src/lib/data-export.ts`: RFC 4180 CSV with formula-injection protection (leading `=`, `+`, `-`,
   `@`, TAB, CR get an apostrophe), indented JSON, escaped SVG, Blob download.
+
+### Added: Sigma to KQL compiler script with pinned, hashed requirements and a default table mapping (issue 90, part of epic 87)
+
+- `scripts/detect/sigma_to_kql.py` implements the `ARTEX_DETECT_SIGMA_COMPILER` contract with pySigma and its Kusto
+  backend. Table, column names and an optional fixed predicate come only from an operator-owned mapping file
+  (`scripts/detect/mapping.default.json`); the rule's logsource must equal an entry and every field must be listed, so a
+  rule cannot choose a table, function, workspace or time range. Unmapped logsources and fields, keyword detections,
+  several rules, bad YAML and oversized input are refused with a short reason.
+- `scripts/detect/requirements.txt`: exact versions with all file hashes (`pip install --require-hashes`).
+- Not in the binary or the Docker image, no Dockerfile change, no migration, no route. Off unless the operator sets
+  `ARTEX_DETECT_SIGMA_COMPILER` and `ARTEX_DETECT_SIGMA_ARGS`.
+- Not verified: the default mapping against a real workspace, any Azure call, a compile of a real finding's rule. The
+  script tests need `ARTEX_TEST_SIGMA_PYTHON` and skip in CI. The script is not a sandbox (issue 136).
 
 ### Added: local analyst accounts (issue 77, docs/design-analyst-accounts.md)
 

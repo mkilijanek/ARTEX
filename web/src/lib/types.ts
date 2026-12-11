@@ -1400,6 +1400,10 @@ export interface AgentDetail {
   task_timeout_wrapup_default?: string;
   task_timeout_wrapup_max_turns?: number;
   task_timeout_wrapup_max_turns_default?: number;
+  // Present only for an Agent that runs under a code-owned tool profile (the detector, the ASM agent): the exact
+  // tool names its model gets, read-only. ignored_bindings lists bindings that have no effect (detector: they also
+  // refuse a start).
+  tool_profile?: { restricted: boolean; read_only: boolean; tools: string[]; ignored_bindings: string[] };
 }
 
 // ---- MCP ----
@@ -1886,5 +1890,12 @@ export interface ChatBridge {
   status: ChatBridgeStatus;
   // Signal only: senders turned away since the bridge started, minus those allowed since.
   unknown_senders?: ChatBridgeUnknownSender[];
+  // Remote approvals: the allowed one-to-one chats that get pending approvals and may decide them (off: empty), whether a
+  // push carries a filtered excerpt of the tool input, how the app decides (buttons or a typed code), and the recent reasons
+  // a push was withheld (for example an identity that changed).
+  approval_chats: string[];
+  approval_excerpt: boolean;
+  approval_mode: "buttons" | "code";
+  approval_notes: { chat: string; reason: string; at: string }[];
   updated_at?: string;
 }

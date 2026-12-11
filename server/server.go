@@ -307,6 +307,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		s.chatBridges = newChatBridgeRunner(m.pg)
 		s.chatBridges.handlers = s.chatBridgeHandlers
 		go s.chatBridges.Run(s.ctx)
+		// A request that waits for a person is offered to the chats on a bridge's approval list (ADR 0017, phase S6).
+		// Nothing is offered until an administrator names a chat; the web UI and the request's own timeout keep working.
+		m.interceptor.SetOnPending(s.offerApproval)
 		logSink.SetDB(ctx, m.pg) // restore last 100 log rows and enable async persistence
 	}
 	// precedence: persisted DB config > env.

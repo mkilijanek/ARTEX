@@ -390,7 +390,7 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.m.interceptor.Decide(id, req.Decision == "allowed", intercept.Actor{Via: intercept.ViaWeb}); err != nil {
+	if err := s.m.interceptor.Decide(id, req.Decision == "allowed", intercept.Actor{Via: intercept.ViaWeb, ApproverRef: webApproverRef(r)}); err != nil {
 		if errors.Is(err, intercept.ErrAlreadyDecided) {
 			writeErr(w, 409, err.Error())
 			return
@@ -609,4 +609,13 @@ func (s *Server) interceptExecution(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"conversation_id": target.ConversationID, "task_id": target.TaskID, "session": target.Session, "seq": target.Seq, "items": activityDTOs(target.Items)})
+}
+
+// webApproverRef names the logged-in account that decides in the web UI (ADR 0017, phase A0), by account id. A request
+// that did not pass through account authentication records the channel only.
+func webApproverRef(r *http.Request) string {
+	if p := principalOf(r); p != nil {
+		return intercept.WebApproverRef(p.ID)
+	}
+	return ""
 }

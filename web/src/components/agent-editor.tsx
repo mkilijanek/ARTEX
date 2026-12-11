@@ -622,7 +622,33 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
 
       {/* Tools bindings */}
       <TabsContent value="tools" className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">
-        <p className="text-muted-foreground mb-3 text-xs">Check the built-in tools bound to this Agent.</p>
+        {detail?.tool_profile && (
+          <div className="mb-4 grid gap-2 rounded-md border p-3" data-testid="tool-profile">
+            <p className="text-sm font-medium">Fixed tool profile (read-only)</p>
+            <p className="text-muted-foreground text-xs">
+              This Agent runs under a profile chosen in code. These are exactly the tools its model receives; bindings,
+              skills and MCP servers have no effect on it and cannot be added here.
+            </p>
+            <ul className="flex flex-wrap gap-1">
+              {detail.tool_profile.tools.map((n) => (
+                <li key={n}>
+                  <Badge variant="secondary" className="font-mono text-[10px]">{n}</Badge>
+                </li>
+              ))}
+            </ul>
+            {detail.tool_profile.ignored_bindings.length > 0 && (
+              <p className="text-destructive text-xs" data-testid="tool-profile-ignored">
+                Ignored bindings (they do nothing and a start is refused until they are removed):{" "}
+                <span className="font-mono">{detail.tool_profile.ignored_bindings.join(", ")}</span>
+              </p>
+            )}
+          </div>
+        )}
+        <p className="text-muted-foreground mb-3 text-xs">
+          {detail?.tool_profile
+            ? "Bindings below are not used by this Agent."
+            : "Check the built-in tools bound to this Agent."}
+        </p>
         <div className="grid gap-2">
           {tools.map((t) => {
             const isTraffic = TRAFFIC_TOOL_KEYS.has(t.key);

@@ -117,6 +117,7 @@ func TestMigrationFindingAssigneeDropRecipeIsGuardedAndReversible(t *testing.T) 
 	}
 
 	// The older recipes refuse while 5010 is on record.
+	requireGuardRefusal(t, "the 5009 recipe before 5010", rollbackRunScript(t, d.DB, rollbackDropChatBridgeApprovalsFile), "5009 is not the newest fork migration")
 	requireGuardRefusal(t, "the 5008 recipe before 5010", rollbackRunScript(t, d.DB, rollbackDropUsersFile), "5008 is not the newest fork migration")
 
 	if err := rollbackRunScript(t, d.DB, rollbackDropAssigneeFile); err != nil {

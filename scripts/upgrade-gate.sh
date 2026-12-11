@@ -37,11 +37,11 @@ cd "$(dirname "$0")/.."
 # ./server 4): 100 upgrade tests (TestUpgrade*, TestConfigFileDSNIsNotUsed*), the 60 migration runner tests of ./db
 # (TestMigration*, TestLedger*, TestLoadMigrations*; 14 of them are those of migration 5003, TestMigrationDetection*,
 # and 2 check that the drop recipes of 5002 and 5003 refuse a ledger row recorded under another name; 2 are those of
-# migration 5005, TestMigrationChatBridge*, 2 are those of migration 5006, TestMigrationInterceptActor*, 2 are those of migration 5007, TestMigrationAsm*, and 4 are those of migration 5008, TestMigrationUsers*, and 4 are those of migration 5010, TestMigrationFindingAssignee*)
+# migration 5005, TestMigrationChatBridge*, 2 are those of migration 5006, TestMigrationInterceptActor*, 2 are those of migration 5007, TestMigrationAsm*, 4 are those of migration 5008, TestMigrationUsers*, 2 are those of migration 5009, TestMigrationChatBridgeApprovals*, and 4 are those of migration 5010, TestMigrationFindingAssignee*)
 # and the 13 database tests of the tool RAG table and its report (TestToolRag*: 5 of the table, 8 of
 # scripts/toolrag/report.sql), so that none of those can skip unseen. Raise the count with the tests, never lower it
 # to make the gate pass.
-MIN_UPGRADE_TESTS=181
+MIN_UPGRADE_TESTS=183
 PATTERN='^(TestUpgrade|TestConfigFileDSNIsNotUsed|TestMigration|TestLedger|TestLoadMigrations|TestToolRag)'
 PACKAGES=(./db ./db/dbtest ./agent ./server)
 

@@ -1129,6 +1129,8 @@ export const api = {
       allowed_chats?: string[];
       allowed_users?: string[];
       share_text?: boolean;
+      approval_chats?: string[];
+      approval_excerpt?: boolean;
     },
   ) => put<ChatBridge>(`/chat-bridges/${encodeURIComponent(kind)}`, payload),
   // Asks the chat app which bot the stored token belongs to; sends no message. The server requires a JSON body on POST.

@@ -16,7 +16,7 @@ import (
 // historical Go DDL of the old releases is pinned per recorded shape (TestUpgradeFixtureChecksums).
 const (
 	currentSchemaSQLSHA256 = "951f3d0c88597f494b5fc1a87ca6694daa9d35e490d3f131d4fb36a2f49f963a"
-	currentReferenceSHA256 = "ac64ef4f25367cbd17d7540b5a9785ab2834a8e9b89ee96b2ff26748a5d609cf"
+	currentReferenceSHA256 = "4219a67148135fd13d76daa10cce960759c8dcffb4c65baa5846ac72e4113e6a"
 )
 
 const referenceFile = "reference-catalog-pg16.txt"

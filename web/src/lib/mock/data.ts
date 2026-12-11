@@ -3107,6 +3107,19 @@ export const agents: Agent[] = [
     tool_count: 2,
   },
   {
+    id: "1002",
+    key: "detector",
+    name: "Detection Engineering",
+    role: "assistant",
+    builtin: false,
+    enabled: true,
+    description: "Started from a finding; writes and validates detection rules and never touches the target",
+    max_turns: 0,
+    mcp_count: 0,
+    skill_count: 0,
+    tool_count: 0,
+  },
+  {
     id: "1",
     key: "goals",
     name: "Goal decomposer",
@@ -3203,6 +3216,23 @@ export function agentDetail(key: string): AgentDetail {
     task_timeout_wrapup_supported: a.key === "worker" || a.key === "planner",
     task_timeout_wrapup_default: "Task timed out; wrap up immediately and persist the current conclusions.",
     task_timeout_wrapup_max_turns_default: 2,
+    ...(a.key === "detector"
+      ? {
+          tool_profile: {
+            restricted: true,
+            read_only: true,
+            tools: [
+              "get_detection_trace",
+              "get_detection_traffic",
+              "get_finding_detection_context",
+              "record_detection_result",
+              "record_detection_rule",
+              "run_detection_query",
+            ],
+            ignored_bindings: [],
+          },
+        }
+      : {}),
   };
 }
 

@@ -27,7 +27,7 @@ const (
 // without 0004 and without the fork migrations 5002, 5003 and 5004, which came after it.
 func previousReleaseMigrations(t *testing.T) fstest.MapFS {
 	t.Helper()
-	return migrationSet(t, fstest.MapFS{migration0004: nil, migrationToolRag: nil, migrationDetections: nil, sidecarMigration: nil, chatBridgeMigration: nil, interceptActorMigration: nil, asmMigration: nil, usersMigration: nil, assigneeMigration: nil})
+	return migrationSet(t, fstest.MapFS{migration0004: nil, migrationToolRag: nil, migrationDetections: nil, sidecarMigration: nil, chatBridgeMigration: nil, interceptActorMigration: nil, asmMigration: nil, usersMigration: nil, chatBridgeApprovalsMigration: nil, assigneeMigration: nil})
 }
 
 // startPrevious runs one start of the release before 0004 on the database and closes it.
@@ -146,8 +146,8 @@ func TestMigration0004IsByteIdenticalToUpstreamAndNotBaseline(t *testing.T) {
 			t.Errorf("the baseline migrations hold %s", migration0004)
 		}
 	}
-	if len(baseline) != 4 || len(all) != 13 {
-		t.Errorf("%d baseline and %d embedded migrations, want 4 and 13 (the baseline, 0004, 5002, 5003, 5004, 5005, 5006, 5007, 5008 and 5010)", len(baseline), len(all))
+	if len(baseline) != 4 || len(all) != 14 {
+		t.Errorf("%d baseline and %d embedded migrations, want 4 and 14 (the baseline, 0004, 5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009 and 5010)", len(baseline), len(all))
 	}
 }
 
@@ -202,7 +202,7 @@ func TestUpgradeS2aAppliesTheIndexAfterTheForkMigration(t *testing.T) {
 	d := startup(t, tmp.DSN)
 	after := readLedger(t, d.DB)
 	requireEmbeddedLedger(t, after)
-	if len(after) != 13 || !sameLedgerRows(before[:3], after[:3]) || !sameLedgerRows(before[3:], after[4:5]) {
+	if len(after) != 14 || !sameLedgerRows(before[:3], after[:3]) || !sameLedgerRows(before[3:], after[4:5]) {
 		t.Fatalf("the start changed a baseline row of the ledger: before %v, after %v", ledgerVersions(before), ledgerVersions(after))
 	}
 	if after[3].version != 4 || after[4].version != 5001 || !after[3].appliedAt.After(after[4].appliedAt) {

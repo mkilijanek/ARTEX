@@ -1,4 +1,4 @@
-import { addAllowedID, initialTransport, invalidSignalIDs, isSignalUUID, parseIDs, shortUUID } from "./chat-bridge.ts";
+import { addAllowedID, canApproveFrom, pruneApprovalChats, toggleApprovalChat, initialTransport, invalidSignalIDs, isSignalUUID, parseIDs, shortUUID } from "./chat-bridge.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -62,4 +62,25 @@ test("only lower-case account UUIDs are valid Signal chats", () => {
 test("a UUID is shortened for a list", () => {
   assert.equal(shortUUID(A), "bbbbbbbb…bbbb");
   assert.equal(shortUUID("abc"), "abc");
+});
+
+test("only direct chats can be put on the approval list", () => {
+  assert.equal(canApproveFrom("telegram", "100"), true);
+  assert.equal(canApproveFrom("telegram", "-1001"), false);
+  assert.equal(canApproveFrom("telegram", "0"), false);
+  assert.equal(canApproveFrom("telegram", "abc"), false);
+  assert.equal(canApproveFrom("signal", A), true);
+  assert.equal(canApproveFrom("signal", "+15555550102"), false);
+});
+
+test("the approval list follows the allowlist", () => {
+  assert.deepEqual(pruneApprovalChats("signal", [A, B], A), [A]);
+  assert.deepEqual(pruneApprovalChats("telegram", ["100", "-1001"], "100\n-1001"), ["100"]);
+  assert.deepEqual(pruneApprovalChats("signal", [A], ""), []);
+});
+
+test("a chat is added to the approval list once and removed cleanly", () => {
+  assert.deepEqual(toggleApprovalChat([], A, true), [A]);
+  assert.deepEqual(toggleApprovalChat([A], A, true), [A]);
+  assert.deepEqual(toggleApprovalChat([A, B], A, false), [B]);
 });

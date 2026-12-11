@@ -13,9 +13,10 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import { addAllowedID, invalidSignalIDs, parseIDs, shortUUID } from "@/lib/chat-bridge";
+import { addAllowedID, invalidSignalIDs, parseIDs, pruneApprovalChats, shortUUID } from "@/lib/chat-bridge";
 import type { ChatBridge, ChatBridgeStatus, SignalAccountStatus } from "@/lib/types";
 
+import { ApprovalSettings } from "./approvals";
 import { StatusBadge } from "./shared";
 
 const KIND = "signal";
@@ -25,6 +26,8 @@ interface Form {
   enabled: boolean;
   chats: string; // one account UUID per line
   refuseReply: boolean; // answer a stranger with its UUID instead of staying silent
+  approvalChats: string[];
+  approvalExcerpt: boolean;
   shareText: boolean;
 }
 
@@ -33,6 +36,8 @@ function formFrom(b: ChatBridge | undefined): Form {
     enabled: b?.enabled ?? false,
     chats: (b?.allowed_chats ?? []).join("\n"),
     refuseReply: b?.config.refuse_reply === true,
+    approvalChats: b?.approval_chats ?? [],
+    approvalExcerpt: b?.approval_excerpt ?? false,
     shareText: b?.share_text ?? false,
   };
 }
@@ -107,6 +112,8 @@ export function SignalCard({
         config: { refuse_reply: form.refuseReply },
         allowed_chats: parseIDs(form.chats),
         share_text: form.shareText,
+        approval_chats: pruneApprovalChats(KIND, form.approvalChats, form.chats),
+        approval_excerpt: form.approvalExcerpt,
       });
       onSaved(saved);
       setForm(formFrom(saved));
@@ -264,6 +271,17 @@ export function SignalCard({
             </p>
           </div>
 
+          <ApprovalSettings
+            kind="signal"
+            bridge={bridge}
+            chatsText={form.chats}
+            approvalChats={form.approvalChats}
+            excerpt={form.approvalExcerpt}
+            disabled={!loaded}
+            onChats={(next) => setForm((f) => ({ ...f, approvalChats: next }))}
+            onExcerpt={(on) => setForm((f) => ({ ...f, approvalExcerpt: on }))}
+          />
+
           <div className="grid gap-2">
             <div className="flex items-center gap-3">
               <Switch
@@ -293,7 +311,7 @@ export function SignalCard({
           </div>
           <p className="text-muted-foreground text-xs">
             {
-              "Signal has no buttons, so there are no approval buttons: commands are typed. Commands: /tasks, /task <id>, /pause, /resume, /findings. Any other message goes to the main agent of the chat's selected task. A sender is limited to 20 messages a minute, and messages over 4096 bytes are not delivered."
+              "Signal has no buttons, so approvals are typed (/allow <id> <code>, /deny <id>). Commands: /tasks, /task <id>, /pause, /resume, /findings. Any other message goes to the main agent of the chat's selected task. A sender is limited to 20 messages a minute, and messages over 4096 bytes are not delivered."
             }
           </p>
         </CardContent>

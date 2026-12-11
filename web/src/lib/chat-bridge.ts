@@ -46,3 +46,23 @@ export function invalidSignalIDs(raw: string): string[] {
 export function shortUUID(id: string): string {
   return id.length > 13 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id;
 }
+
+// A chat that can be put on the approval list: one-to-one only. A Telegram group has a negative number; every Signal chat
+// in this version is a direct chat. The server checks again.
+export function canApproveFrom(kind: ChatTransportKind, id: string): boolean {
+  if (kind === "telegram") return /^[1-9][0-9]*$/.test(id);
+  return isSignalUUID(id);
+}
+
+// The approval list after the allowlist text changed: a chat that left the allowlist or cannot approve drops off, so the
+// form never sends a list the server would refuse.
+export function pruneApprovalChats(kind: ChatTransportKind, approval: string[], allowedRaw: string): string[] {
+  const allowed = parseIDs(allowedRaw);
+  return approval.filter((id) => allowed.includes(id) && canApproveFrom(kind, id));
+}
+
+// Adds or removes one chat of the approval list.
+export function toggleApprovalChat(approval: string[], id: string, on: boolean): string[] {
+  const rest = approval.filter((c) => c !== id);
+  return on ? [...rest, id] : rest;
+}
