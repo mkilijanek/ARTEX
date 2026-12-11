@@ -22,7 +22,7 @@ import (
 // server/orchestration.go); server/capability_test.go keeps this list in step with the server.
 var (
 	platformMutationTools = []string{"create_skill", "update_skill_file", "create_custom_tool", "update_custom_tool", "create_mcp", "update_mcp", "delete_assets_by_host"}
-	orchestrationToolsSet = []string{"list_tasks", "list_llm_profiles", "spawn_task", "pause_task", "get_task_graph", "list_task_findings", "add_task_hint", "get_task_worker_trace", "list_task_worker_traces", "search_task_worker_traces", "get_task_node_detail", "update_finding_report", "get_finding_traffic", "bind_finding_traffic"}
+	orchestrationToolsSet = []string{"list_tasks", "list_llm_profiles", "spawn_task", "pause_task", "get_task_graph", "list_task_findings", "add_task_hint", "get_task_worker_trace", "list_task_worker_traces", "search_task_worker_traces", "get_task_node_detail", "update_finding_report"}
 )
 
 // sessionToolNames builds a session over the tools and returns the tool names the model is offered.
@@ -61,7 +61,7 @@ func TestCapabilityProfileDropsOrchestrationAndPlatformToolsFromTaskBoundRoles(t
 		t.Run(info.Kind+"/"+string(info.Role), func(t *testing.T) {
 			ran := map[string]*int{}
 			var tools []actool.CoreTool
-			for _, n := range append(append([]string{"get_note", "mcp__srv__read"}, denied...), "mcp_status", "ask_operator") {
+			for _, n := range append(append([]string{"get_note", "mcp__srv__read"}, denied...), "mcp_status", "ask_operator", "get_finding_traffic") {
 				c := new(int)
 				ran[n] = c
 				tools = append(tools, recordTool(n, c))
@@ -73,7 +73,7 @@ func TestCapabilityProfileDropsOrchestrationAndPlatformToolsFromTaskBoundRoles(t
 				}
 			}
 			// what is not a platform or cross-task tool stays: the profile narrows, it does not empty the session
-			for _, n := range []string{"get_note", "mcp__srv__read", "mcp_status", "ask_operator"} {
+			for _, n := range []string{"get_note", "mcp__srv__read", "mcp_status", "ask_operator", "get_finding_traffic"} {
 				if !slices.Contains(have, n) {
 					t.Errorf("%s/%s lost %s", info.Kind, info.Role, n)
 				}
@@ -269,6 +269,9 @@ func TestCapabilityProfileTable(t *testing.T) {
 		p := profileForRole(w.role)
 		got := row{w.role, p.permits(ClassOrchestration), p.permits(ClassPlatform), p.permits(ClassOperatorIO),
 			p.permits(ClassShell), p.permits(ClassFile), p.permits(ClassWeb), p.permits(ClassOther), p.permits(ClassBackground)}
+		if !p.permits(ClassFindingRead) {
+			t.Errorf("role %s lost the finding evidence tools, which the default bindings give to workers and planners", w.role)
+		}
 		if got != w {
 			t.Errorf("role %s: got %+v, want %+v", w.role, got, w)
 		}
@@ -281,6 +284,7 @@ func TestToolClassOfNames(t *testing.T) {
 		"Bash": ClassShell, "Monitor": ClassBackground, "TaskStop": ClassBackground, "Read": ClassFile, "Grep": ClassFile,
 		"WebFetch": ClassWeb, "WebSearch": ClassWeb, "shell_open": ClassInteractive, "spawn_task": ClassOrchestration,
 		"pause_task": ClassOrchestration, "create_mcp": ClassPlatform, "delete_assets_by_host": ClassPlatform,
+		"get_finding_traffic": ClassFindingRead, "bind_finding_traffic": ClassFindingRead,
 		"mcp_status": ClassOperatorIO, "ask_operator": ClassOperatorIO, "mcp__srv__create_mcp": ClassOther, "anything": ClassOther,
 	}
 	for name, want := range cases {

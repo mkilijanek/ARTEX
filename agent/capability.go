@@ -46,15 +46,16 @@ const (
 type ToolClass string
 
 const (
-	ClassShell         ToolClass = "shell"         // Bash
-	ClassBackground    ToolClass = "background"    // Monitor, TaskOutput, TaskStop, TaskList: dropped separately when the sandbox is required
-	ClassFile          ToolClass = "file"          // Read, Write, Edit, MultiEdit, LS, Glob, Grep
-	ClassInteractive   ToolClass = "interactive"   // shell_open and the other PTY tools
-	ClassWeb           ToolClass = "web"           // WebFetch, WebSearch
-	ClassOrchestration ToolClass = "orchestration" // cross-task tools that take a task id from the model (server/orchestration.go)
-	ClassPlatform      ToolClass = "platform"      // tools that change the platform: skills, custom tools, MCP servers, the asset library
-	ClassOperatorIO    ToolClass = "operator-io"   // platform read/ask tools an executor may use: mcp_status, ask_operator
-	ClassOther         ToolClass = "other"         // domain, MCP, skill and custom tools: everything not named above
+	ClassShell         ToolClass = "shell"            // Bash
+	ClassBackground    ToolClass = "background"       // Monitor, TaskOutput, TaskStop, TaskList: dropped separately when the sandbox is required
+	ClassFile          ToolClass = "file"             // Read, Write, Edit, MultiEdit, LS, Glob, Grep
+	ClassInteractive   ToolClass = "interactive"      // shell_open and the other PTY tools
+	ClassWeb           ToolClass = "web"              // WebFetch, WebSearch
+	ClassOrchestration ToolClass = "orchestration"    // cross-task tools that take a task id from the model (server/orchestration.go)
+	ClassPlatform      ToolClass = "platform"         // tools that change the platform: skills, custom tools, MCP servers, the asset library
+	ClassFindingRead   ToolClass = "finding-evidence" // finding traffic evidence; the tool authorizes the finding against the run's task itself
+	ClassOperatorIO    ToolClass = "operator-io"      // platform read/ask tools an executor may use: mcp_status, ask_operator
+	ClassOther         ToolClass = "other"            // domain, MCP, skill and custom tools: everything not named above
 )
 
 // toolClassByName is the code-owned classification. The server test TestCapabilityClassesMatchTheServersToolSets keeps
@@ -75,7 +76,10 @@ var toolClassByName = map[string]ToolClass{
 	"add_task_hint": ClassOrchestration, "get_task_worker_trace": ClassOrchestration,
 	"list_task_worker_traces": ClassOrchestration, "search_task_worker_traces": ClassOrchestration,
 	"get_task_node_detail": ClassOrchestration, "update_finding_report": ClassOrchestration,
-	"get_finding_traffic": ClassOrchestration, "bind_finding_traffic": ClassOrchestration,
+	// Also in orchestrationTools, but not cross-task by a model-supplied task id: they take a finding id and check it
+	// against the run's own task on the server (server/finding_workflow.go agentFindingTrafficAccess). get_finding_traffic
+	// is bound to worker and planner by default, so it must stay available to them.
+	"get_finding_traffic": ClassFindingRead, "bind_finding_traffic": ClassFindingRead,
 
 	// server/platform_tools.go: platformTools (platformToolKeys), the ones that change the platform
 	"create_skill": ClassPlatform, "update_skill_file": ClassPlatform, "create_custom_tool": ClassPlatform,
@@ -127,7 +131,7 @@ func (p capabilityProfile) permitsName(name string) bool { return p.permits(Tool
 func profileForRole(r Role) capabilityProfile {
 	permitted := map[ToolClass]bool{
 		ClassShell: true, ClassBackground: true, ClassFile: true, ClassInteractive: true, ClassWeb: true,
-		ClassOperatorIO: true, ClassOther: true,
+		ClassOperatorIO: true, ClassFindingRead: true, ClassOther: true,
 	}
 	if r == RoleChat {
 		permitted[ClassOrchestration] = true
