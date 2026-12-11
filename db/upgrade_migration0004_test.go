@@ -27,7 +27,7 @@ const (
 // without 0004 and without the fork migrations 5002, 5003 and 5004, which came after it.
 func previousReleaseMigrations(t *testing.T) fstest.MapFS {
 	t.Helper()
-	return migrationSet(t, fstest.MapFS{migration0004: nil, migrationToolRag: nil, migrationDetections: nil, sidecarMigration: nil, chatBridgeMigration: nil, interceptActorMigration: nil, asmMigration: nil, usersMigration: nil})
+	return migrationSet(t, fstest.MapFS{migration0004: nil, migrationToolRag: nil, migrationDetections: nil, sidecarMigration: nil, chatBridgeMigration: nil, interceptActorMigration: nil, asmMigration: nil, usersMigration: nil, chatBridgeApprovalsMigration: nil})
 }
 
 // startPrevious runs one start of the release before 0004 on the database and closes it.
@@ -146,8 +146,8 @@ func TestMigration0004IsByteIdenticalToUpstreamAndNotBaseline(t *testing.T) {
 			t.Errorf("the baseline migrations hold %s", migration0004)
 		}
 	}
-	if len(baseline) != 4 || len(all) != 12 {
-		t.Errorf("%d baseline and %d embedded migrations, want 4 and 12 (the baseline, 0004, 5002, 5003, 5004, 5005, 5006, 5007 and 5008)", len(baseline), len(all))
+	if len(baseline) != 4 || len(all) != 13 {
+		t.Errorf("%d baseline and %d embedded migrations, want 4 and 13 (the baseline, 0004, 5002, 5003, 5004, 5005, 5006, 5007, 5008 and 5009)", len(baseline), len(all))
 	}
 }
 
@@ -202,7 +202,7 @@ func TestUpgradeS2aAppliesTheIndexAfterTheForkMigration(t *testing.T) {
 	d := startup(t, tmp.DSN)
 	after := readLedger(t, d.DB)
 	requireEmbeddedLedger(t, after)
-	if len(after) != 12 || !sameLedgerRows(before[:3], after[:3]) || !sameLedgerRows(before[3:], after[4:5]) {
+	if len(after) != 13 || !sameLedgerRows(before[:3], after[:3]) || !sameLedgerRows(before[3:], after[4:5]) {
 		t.Fatalf("the start changed a baseline row of the ledger: before %v, after %v", ledgerVersions(before), ledgerVersions(after))
 	}
 	if after[3].version != 4 || after[4].version != 5001 || !after[3].appliedAt.After(after[4].appliedAt) {
@@ -214,8 +214,8 @@ func TestUpgradeS2aAppliesTheIndexAfterTheForkMigration(t *testing.T) {
 	if !regexp.MustCompile(`\[migrate\] applied ` + regexp.QuoteMeta(migration0004) + ` in [0-9]+ms`).MatchString(log) {
 		t.Errorf("the log has no \"[migrate] applied %s in <n>ms\" line:\n%s", migration0004, log)
 	}
-	if strings.Contains(log, "ledger absent") || !strings.Contains(log, "[migrate] up to date (upstream=0004, fork=5008)") {
-		t.Errorf("the log of the start on s2a is not \"up to date (upstream=0004, fork=5008)\" without an adoption:\n%s", log)
+	if strings.Contains(log, "ledger absent") || !strings.Contains(log, "[migrate] up to date (upstream=0004, fork=5009)") {
+		t.Errorf("the log of the start on s2a is not \"up to date (upstream=0004, fork=5009)\" without an adoption:\n%s", log)
 	}
 	dbtest.AssertNoSecret(t, "log output", log)
 

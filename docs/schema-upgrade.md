@@ -308,6 +308,7 @@ this order, each only after the one before it succeeded, and stop at the first o
 
 | Step | Recipe | Ledger it accepts | What it refuses |
 |---|---|---|---|
+| 0b | drop `5009` (`rollback-drop-5009.sql`, see "Migration 5009"), then the recipe of `5008` | any ledger whose newest fork version (5000 and above) is `5009` and whose `5009` row has the shipped name; afterwards the ledger ends with `5008` | a ledger without `5009`, with a fork version above it, or with `5009` recorded under another name |
 | 0a | drop `5007` (`rollback-drop-5007.sql`, see "Migration 5007") | any ledger whose newest fork version (5000 and above) is `5007` and whose `5007` row has the shipped name; afterwards `1 2 3 4 5001 5002 5003 5004 5005 5006` | a ledger without `5007`, with a fork version above it, or with `5007` recorded under another name |
 | 0 | drop `5006` (`rollback-drop-5006.sql`, see "Migration 5006") | any ledger whose newest fork version (5000 and above) is `5006` and whose `5006` row has the shipped name; afterwards `1 2 3 4 5001 5002 5003 5004 5005` | a ledger without `5006`, with `5007` recorded, or with `5006` recorded under another name |
 | 1 | drop `5005` (`rollback-drop-5005.sql`, see "Migration 5005") | any ledger whose newest fork version (5000 and above) is `5005` and whose `5005` row has the shipped name; on a started database `1 2 3 4 5001 5002 5003 5004 5005`, afterwards `1 2 3 4 5001 5002 5003 5004` | a ledger without `5005`, with a fork version above it, or with `5005` recorded under another name |
@@ -476,8 +477,8 @@ administrator enables it.
 ### Migration 5006 (who decided an approval)
 
 `db/migrations/5006_intercept_decision_actor.sql` adds two nullable text columns to `intercept_pending`, `decided_via`
-(`web`, `chat:signal`, `chat:signal-group`) and `approver_ref` (for a chat, a keyed hash of the approver's account UUID,
-never a phone number). Phase A0 of [ADR 0017](adr/0017-signal-inbound-chat-bridge.md): a remote approval must be
+(`web`, `chat:telegram`, `chat:signal`, `chat:signal-group`) and `approver_ref` (for a chat, a keyed hash of the approver's account
+UUID, never a phone number; for the web, `user:<account id>` since migration 5008 gave the web accounts). Phase A0 of [ADR 0017](adr/0017-signal-inbound-chat-bridge.md): a remote approval must be
 attributable before any chat can decide anything. `decision_source` keeps its meaning (what created the decision) and is
 not overwritten, because the approvals list filters on it.
 

@@ -86,7 +86,7 @@ type InterceptActor struct {
 	// Via is the channel: "web", "chat:signal" or "chat:signal-group".
 	Via string
 	// ApproverRef is an opaque reference to the person, already hashed by the caller (for a chat, a keyed hash of the
-	// account UUID). Never a phone number or a profile name. Empty when the channel has one operator account.
+	// account UUID). Never a phone number or a profile name. For the web it is "user:<account id>", and empty when the request carried no account.
 	ApproverRef string
 	// ChatRef (a keyed hash of the chat) and ApprovalID (the chat_bridge_approvals row that authorized the decision)
 	// are written to the audit JSON only. Zero values are left out.

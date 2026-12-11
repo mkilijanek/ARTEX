@@ -1,6 +1,7 @@
 # ADR 0017: Signal as an inbound chat bridge (commands and remote approvals)
 
-- **Status:** Proposed. Design only; nothing is built. The owner has answered the open questions of the first draft
+- **Status:** Proposed; remote approvals for one-to-one chats (A0, S5, S6) are implemented, everything else in this ADR is
+  design only. Not verified on a live account. The owner has answered the open questions of the first draft
   (section 0, 2026-12-06); that records decisions on direction, not approval of this text or of any implementation.
 - **Implementation status (2026-12-11, remote approvals):** phases A0, S5 and S6 are built on the branch
   `feat/chatbridge-remote-approvals`, for **one-to-one chats only** (G1, G2 and M1 to M3 are not built). A0: the

@@ -631,3 +631,36 @@ func TestNormalizeApprovalChats(t *testing.T) {
 		t.Fatal("the list must not be nil")
 	}
 }
+
+// The typed /allow goes through the real Router: a stranger's chat is muted before any handler runs, so even the
+// right code from a chat that is not allowed decides nothing; the allowed chat decides.
+func TestAllowThroughTheRouterOnlyFromTheAllowedChat(t *testing.T) {
+	r := newApprovalRig(t, false)
+	id := r.pending(t, "Bash", `{"command":"id"}`)
+	r.offer(t, id, "Bash", `{"command":"id"}`, 0)
+	code := r.codeOf(t)
+	router := &chatbridge.Router{Silent: true, Commands: []chatbridge.Command{
+		{Name: "allow", Run: r.s.bridgeAllow},
+		{Name: "deny", Run: r.s.bridgeDeny},
+	}}
+	acc := chatbridge.Access{Chats: []string{"100"}}
+	text := fmt.Sprintf("/allow %d %s", id, code)
+	send := func(chat, user string) (chatbridge.Decision, string) {
+		return router.Route(context.Background(), r.kind, acc, chatbridge.Update{ChatID: chat, ChatType: chatbridge.ChatTypePrivate, UserID: user, Text: text, Date: time.Now()})
+	}
+	for _, chat := range []string{"999", "1000"} {
+		if dec, reply := send(chat, chat); dec == chatbridge.DecisionHandled || reply != "" {
+			t.Fatalf("stranger %s: decision %v reply %q, want it muted", chat, dec, reply)
+		}
+	}
+	if r.status(t, id) != "pending" {
+		t.Fatalf("a stranger decided: status %q", r.status(t, id))
+	}
+	dec, reply := send("100", "100")
+	if dec != chatbridge.DecisionHandled || !strings.Contains(reply, "allowed") {
+		t.Fatalf("allowed chat: decision %v reply %q", dec, reply)
+	}
+	if r.status(t, id) != "allowed" {
+		t.Fatalf("status %q", r.status(t, id))
+	}
+}

@@ -17,6 +17,8 @@ const (
 	rollbackDropChatBridgeApprovalsFile = "rollback-drop-5009.sql"
 )
 
+const noChatBridgeApprovals = "the releases of every shape predate migration 5009; the first start creates the table, which holds no row"
+
 var chatBridgeApprovalColumns = []string{"approval_chats", "approval_excerpt", "approval_key"}
 
 // dropChatBridgeApprovalsMigrationIfRecorded runs the recipe of 5009 when the ledger has it. The recipes of the older

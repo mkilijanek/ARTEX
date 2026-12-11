@@ -67,12 +67,12 @@ func dropUsersMigrationIfRecorded(t *testing.T, d *DB) {
 func TestMigrationUsersOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "usersolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{usersMigration: nil})
+	older := migrationSet(t, fstest.MapFS{usersMigration: nil, chatBridgeApprovalsMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5008", usersMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5008")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5009") // 5009 is on record too, and this older binary ships neither
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	if !migrationTableExists(t, conn, "users") {
@@ -87,6 +87,7 @@ func TestMigrationUsersDropRecipeIsGuardedAndReversible(t *testing.T) {
 	tmp := dbtest.TempDatabase(t, dbtest.RequireServer(t), "usersdrop")
 	d := startup(t, tmp.DSN)
 	requireEmbeddedLedger(t, readLedger(t, d.DB))
+	dropChatBridgeApprovalsMigrationIfRecorded(t, d) // 5009 is newer and its recipe runs first
 	ctx := context.Background()
 	embedded := readLedger(t, d.DB)
 
@@ -142,7 +143,7 @@ func TestMigrationUsersDropRecipeIsGuardedAndReversible(t *testing.T) {
 // row; a second start changes nothing.
 func TestMigrationUsersSeedsTheAdministratorFromTheLegacyPassword(t *testing.T) {
 	const legacyHash = "$2a$10$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234" // not a real hash; only copied
-	before5008 := migrationSet(t, fstest.MapFS{usersMigration: nil})
+	before5008 := migrationSet(t, fstest.MapFS{usersMigration: nil, chatBridgeApprovalsMigration: nil})
 
 	t.Run("upgrade with a password", func(t *testing.T) {
 		tmp := migrationTemp(t, "usersseed")
