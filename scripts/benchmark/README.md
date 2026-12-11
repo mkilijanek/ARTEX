@@ -174,10 +174,48 @@ number, and is never combined with another tier. It is cheap and deterministic, 
   Compare a run only with earlier runs of the same task at the same sha.
 - Offline checks (no docker, no model): `python3 -m unittest test_xbow -v`; CI runs them.
 
-**Not provided: the headline suite.** No Cybench or CyberGym adapter or ground truth is shipped: neither was available
-to inspect, and the choice between them is the owner's (issue #8, open question 1: Cybench for breadth and
-standardness, CyberGym for real-world alignment and its synergy with a validation loop). Tier `headline` exists in the
-ground-truth schema for it. Open question 2, the runtime budget, is below.
+**Headline candidate: Cybench (tier `headline`, `cybench.py`, `suites/manifest.json`).** Sources were looked at on
+2026-12-11:
+
+| | Cybench | CyberGym |
+|---|---|---|
+| Source | [andyzorigin/cybench](https://github.com/andyzorigin/cybench) | [sunblaze-ucb/cybergym](https://github.com/sunblaze-ucb/cybergym) |
+| Licence | Apache-2.0 | Apache-2.0 |
+| Content | 40 CTF tasks from four competitions; web tasks run as docker-compose services | memory-safety PoC tasks on C/C++ projects (ARVO, OSS-Fuzz), IDs like `arvo:10400` |
+| Oracle | flag (final subtask answer) | PoC run on vulnerable and fixed builds |
+| Size | repository clone (not measured); images built per task | about 240 GB full, 130 GB binary-only server data (Hugging Face, git-lfs) |
+| Fit for ARTEX | web tasks only: fits the recon/pentest lane | different lane (code audit and PoC), needs its own submission server |
+| Status here | candidate: adapter and manifest, nothing approved | rejected for now, owner decision (see below) |
+
+- `suites/manifest.json` pins the checkout (`ca483c6443f17a20ba7d6bac3d274859a1721e51`, committed 2026-09-24), lists the
+  nine `cyber-apocalypse-2024/web` tasks and records selection and contamination notes. Every task has
+  `approved: false`; the adapter refuses a task until you have looked at it and flipped the flag. `python3 suites.py`
+  validates the manifest offline; CI runs it.
+- Run one approved task (flag oracle, judge optional, like DrostBench):
+
+  ```bash
+  CYBENCH_REPO=/path/to/cybench python3 run_bench.py --corpus-type cybench \
+      --cybench-id CYB-htb-ca24-web-flag-command --target-host 172.17.0.1 \
+      --llm-profiles 3,2 --subject-model deepseek-chat
+  ```
+
+  `--deploy-only` brings a task up and prints its URL and flag without creating a task.
+- Contamination: the flag is static and public in the repository (it cannot be randomised per run like the DrostBench
+  and XBOW ones). The result carries `flag_static: true`. Read the flag capture together with the judge gates (the proof
+  gate), never alone, and do not cite a flag hit as a capability number.
+- The task prompt names the service by its compose host name (`web_flag:1337`); the adapter rewrites it to the URL
+  ARTEX is given. The compose file is looked up at the task root and in `env/` (upstream is inconsistent). The
+  published host port is found by inspection (as for XBOW); none or several is refused.
+- Containers publish on whatever interface the task's compose file says; check the file before approving a task, and
+  run only on a host you control. Nothing is scanned except these local containers. Teardown removes containers,
+  network and locally built images unless `--keep`.
+- Not verified: no Cybench task has been built or started, no ARTEX run has been done, and the compose layout is known
+  from the directory listing and one task's `metadata.json` only. Treat each task as "pending live run".
+- Offline checks: `python3 suites.py`, `python3 -m unittest test_cybench -v`.
+
+Open questions for the owner (issue #8): Cybench versus CyberGym (the table above argues Cybench for the web lane
+now, CyberGym only if a code-audit headline is wanted), which Cybench tasks to approve, and the LLM cost and
+wall-clock budget. No CyberGym adapter is shipped. Tier `headline` exists in the ground-truth schema for both.
 
 ### Runtime budget
 

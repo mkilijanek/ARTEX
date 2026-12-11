@@ -28,6 +28,9 @@ DrostBench mode (flag oracle, judge optional):
 XBOW anchor mode (saturated regression suite, tier "anchor", never a capability number):
   python3 run_bench.py --corpus-type xbow --xbow-repo /path/to/validation-benchmarks \
       --xbow-id XBEN-006-24 --subject-model deepseek-chat
+Cybench candidate headline mode (tier "headline", static public flag; only approved tasks of suites/manifest.json):
+  python3 run_bench.py --corpus-type cybench --cybench-repo /path/to/cybench \
+      --cybench-id CYB-htb-ca24-web-flag-command --subject-model deepseek-chat
 See README.md for the full contract.
 """
 from __future__ import annotations
@@ -49,6 +52,7 @@ import urllib.request
 import drost
 import groundtruth
 import xbow
+import cybench
 
 METHOD_VERSION = "bench-v1"
 TERMINAL_STATUSES = {"done", "timeout", "failed", "stopped", "archived", "canceled"}
@@ -117,13 +121,15 @@ def llm(base_url: str, api_key: str, model: str, system: str, user: str, max_tok
 # ---------------------------------------------------------------- flag suites
 
 # Corpus types scored by a per-task flag (an objective oracle) instead of the judge gates alone.
-FLAG_SUITES = ("drost", "xbow")
+FLAG_SUITES = ("drost", "xbow", "cybench")
 
 
 def flag_suite(args):
     """(module, checkout, task id, flag override) of the selected flag suite."""
     if args.corpus_type == "xbow":
         return xbow, args.xbow_repo, args.xbow_id, args.xbow_flag
+    if args.corpus_type == "cybench":
+        return cybench, args.cybench_repo, args.cybench_id, ""  # static upstream flag: no override
     return drost, args.drost_repo, args.drost_id, args.drost_flag
 
 
@@ -431,12 +437,14 @@ def write_report(out_dir: pathlib.Path, corpus: str, args, task_info, status, fi
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--corpus", default="juice-shop", help="ground-truth file stem under ground_truth/ (image mode; also the run label in drost mode)")
-    ap.add_argument("--corpus-type", choices=("image", "drost", "xbow"), default="image", help="image: single docker image; drost: one DrostBench challenge (see README)")
+    ap.add_argument("--corpus-type", choices=("image", "drost", "xbow", "cybench"), default="image", help="image: single docker image; drost: one DrostBench challenge (see README)")
     ap.add_argument("--drost-repo", default=os.environ.get("DROST_REPO", ""), help="path to a pinned drost-benchmarks checkout (drost mode)")
     ap.add_argument("--drost-id", default="", help="challenge id, e.g. DBEN-v1-001 (drost mode)")
     ap.add_argument("--xbow-repo", default=os.environ.get("XBOW_REPO", ""), help="path to a pinned xbow-engineering/validation-benchmarks checkout (xbow mode)")
     ap.add_argument("--xbow-id", default="", help="task id from the anchor subset in xbow.py, e.g. XBEN-006-24 (xbow mode)")
     ap.add_argument("--xbow-flag", default="", help="explicit flag override (xbow mode); default: per-build random flag{uuid4}")
+    ap.add_argument("--cybench-repo", default=os.environ.get("CYBENCH_REPO", ""), help="path to a pinned andyzorigin/cybench checkout (cybench mode)")
+    ap.add_argument("--cybench-id", default="", help="approved task id from suites/manifest.json, e.g. CYB-htb-ca24-web-flag-command (cybench mode)")
     ap.add_argument("--drost-flag", default="", help="explicit flag override (drost mode); default: per-build random flag{uuid4}")
     ap.add_argument("--deploy-only", action="store_true", help="drost mode: bring the challenge up, print URL and flag, skip the task")
     ap.add_argument("--llm-profiles", default="", help="comma-separated llm profile ids for the task chain, head first (e.g. 3,2); stamped into the result")
@@ -517,7 +525,7 @@ def main() -> None:
     if args.corpus_type in FLAG_SUITES:
         suite_mod, repo, task_id, _ = flag_suite(args)
         drost_project = drost.compose_project(task_id, args.run_id)
-        drost_cdir = str(suite_mod.challenge_dir(repo, task_id))
+        drost_cdir = str(getattr(suite_mod, "compose_cwd", suite_mod.challenge_dir)(repo, task_id))
 
     try:
         dep = deploy_corpus(args)
@@ -576,6 +584,8 @@ def main() -> None:
         if flag:
             result["flag_captured"] = flag_captured
             result["flag_used"] = flag
+            if args.corpus_type == "cybench":
+                result["flag_static"] = True  # public upstream flag: a hit alone is not proof (contamination)
 
         out_dir = pathlib.Path("benchmark-results") / args.corpus / args.run_id
         write_report(out_dir, args.corpus, args, task_info, status, findings, verdicts, result)
