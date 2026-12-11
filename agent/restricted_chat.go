@@ -60,6 +60,18 @@ func HasRestrictedToolProfile(agentKey string) bool {
 	return ok
 }
 
+// RestrictedToolNames returns a copy of the exact tool names the key's profile allows, sorted, and whether the key
+// has a profile. It is the read-only view Agent management shows (issue 97): nothing can be added through it.
+func RestrictedToolNames(agentKey string) ([]string, bool) {
+	p, ok := restrictedProfile(agentKey)
+	if !ok {
+		return nil, false
+	}
+	out := append([]string(nil), p.Allow...)
+	sort.Strings(out)
+	return out, true
+}
+
 func restrictedProfile(agentKey string) (RestrictedProfile, bool) {
 	restrictedProfiles.RLock()
 	defer restrictedProfiles.RUnlock()

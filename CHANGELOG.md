@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: the detector's tool profile is visible read-only in Agent management, with the decisions of issue 97 (epic 87)
+
+- `GET /api/agents/{key}` has a `tool_profile` object (`restricted`, `read_only`, `tools`, `ignored_bindings`) for an
+  agent under a code-owned tool profile (the detector, the ASM agent); other agents do not have it. The Tools tab shows
+  it above the binding list, with the ignored bindings of the detector (a start is still refused while one exists).
+  Nothing can be saved through it: the profile is chosen by the agent key in code.
+- `docs/detections.md` records the five differences from the specification as decisions to approve or reverse.
+- New tests: the profile view, a stale binding, and 202 then 200 for a second agent-path start.
+- No migration, no new route. Not verified: the Tools tab in a browser (tsc, node tests and `build:static` only; the
+  repository's `npm run lint` does not run in this environment).
+
 ### Added: Signal as a chat bot transport (issue 9, ADR 0017 phases S2 to S4, one-to-one chats only)
 
 - **System > Chat Bot has a selector between Telegram and Signal** (Telegram is shown first). Choosing only shows that
