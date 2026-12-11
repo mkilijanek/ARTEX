@@ -3,7 +3,7 @@
 Scope: #21 and #22, on `token-opt/phase-c-completion`, based on released main
 `b166efd` (0.5.8m). Experimental flags remain off. This delivers the implementation,
 repeatable scheduler audit and physical provider-wire verification; production
-quality, actual cache hits and billed-cost acceptance remain Phase E/F (#33).
+quality, actual cache hits and billed-cost acceptance remain Phase E/F (#33; status when written, now #217, see the "Acceptance ledger" in [rollout-acceptance.md](rollout-acceptance.md)).
 No model credentials or representative production archive were supplied in this
 session; no live inference or deployment comparison was run.
 
