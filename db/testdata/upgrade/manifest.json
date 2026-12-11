@@ -44,7 +44,7 @@
   "current": {
     "schema_sql_sha256": "951f3d0c88597f494b5fc1a87ca6694daa9d35e490d3f131d4fb36a2f49f963a",
     "reference": "reference-catalog-pg16.txt",
-    "reference_sha256": "4219a67148135fd13d76daa10cce960759c8dcffb4c65baa5846ac72e4113e6a",
+    "reference_sha256": "02ccf5886a4dd077b387d7aa7c54a4019372c9cba4ef12510c30d0b540024c12",
     "migrations": [
       {"version": 1, "name": "0001_llm_records.sql", "sha256": "202d1b5f84f8091f5e676526b15fb66c888f39f73ddab60f46c251f19e19aa1e"},
       {"version": 2, "name": "0002_llm_usage.sql", "sha256": "3b3aece1c4c80bceef74d15652e1c97c972275d7c738a41938945f00588c8d39"},
@@ -59,7 +59,8 @@
       {"version": 5007, "name": "5007_asm_schedules.sql", "sha256": "d83a0bfb8f0ebffd420b42b7f792ab65449081cc84b9438f76b2746231aab392"},
       {"version": 5008, "name": "5008_users.sql", "sha256": "d8f134a8938d95272534090dcf295ce62c6af7cff361a92567a82d2e8570bd5e"},
       {"version": 5009, "name": "5009_chat_bridge_approvals.sql", "sha256": "25e02da144b0614a84f5b172f62dbb178b3b17380a07db7faf245e59dc4d3874"},
-      {"version": 5010, "name": "5010_finding_assignee.sql", "sha256": "2704f5c8c3b1384847f3732e172e1b3424618488a6b0afbd3446ed97005f5672"}
+      {"version": 5010, "name": "5010_finding_assignee.sql", "sha256": "2704f5c8c3b1384847f3732e172e1b3424618488a6b0afbd3446ed97005f5672"},
+      {"version": 5011, "name": "5011_benchmark_center.sql", "sha256": "f724d0df8cffca6443ec1343efd8efe4d1cedcd6d520d2a83c79f5734af62aee"}
     ]
   }
 }

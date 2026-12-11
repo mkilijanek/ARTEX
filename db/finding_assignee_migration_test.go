@@ -44,6 +44,7 @@ func referenceWithoutAssignee(lines []string) []string {
 // a ledger whose newest fork migration is 5010, so a test of one of them starts here.
 func dropAssigneeMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
+	dropBenchmarkMigrationIfRecorded(t, d) // 5011 is newer still and its recipe runs first
 	var n int
 	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5010`).Scan(&n); err != nil {
 		t.Fatal(err)
@@ -70,7 +71,7 @@ func columnExists(t *testing.T, d *DB, table, column string) bool {
 func TestMigrationFindingAssigneeOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "assigneeolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{assigneeMigration: nil})
+	older := migrationSet(t, fstest.MapFS{assigneeMigration: nil, benchmarkMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5010", assigneeMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
@@ -90,6 +91,9 @@ func TestMigrationFindingAssigneeDropRecipeIsGuardedAndReversible(t *testing.T) 
 	tmp := dbtest.TempDatabase(t, dbtest.RequireServer(t), "assigneedrop")
 	d := startup(t, tmp.DSN)
 	requireEmbeddedLedger(t, readLedger(t, d.DB))
+	// 5011 is newer than 5010: its recipe runs first and the 5010 recipe refuses while 5011 is on record.
+	requireGuardRefusal(t, "5010 with 5011 on record", rollbackRunScript(t, d.DB, rollbackDropAssigneeFile), "5010 is not the newest fork migration")
+	dropBenchmarkMigrationIfRecorded(t, d)
 	ctx := context.Background()
 	embedded := readLedger(t, d.DB)
 	if _, err := d.Exec(`INSERT INTO findings (vulnclass, severity, summary, evidence, worker) VALUES ('xss', 'low', 's', 'e', 'w')`); err != nil {
@@ -150,7 +154,7 @@ func TestMigrationFindingAssigneeDropRecipeIsGuardedAndReversible(t *testing.T) 
 // Upgrade from the release before 5010: findings that exist stay unassigned and unchanged, a second start changes nothing.
 func TestMigrationFindingAssigneeExistingFindingsStayUnassigned(t *testing.T) {
 	tmp := migrationTemp(t, "assigneeupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{assigneeMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{assigneeMigration: nil, benchmarkMigration: nil}))
 	conn := tmp.Conn(t)
 	if _, err := conn.Exec(`INSERT INTO findings (vulnclass, severity, summary, evidence, worker) VALUES ('xss', 'high', 's', 'e', 'w'), ('sqli', 'low', 's2', 'e2', 'w')`); err != nil {
 		t.Fatal(err)
