@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: assets.json marks seed subdomains on foreign hosting (#239 D16)
+
+- An unverified name under a seed domain that resolved outside the owned networks now carries `external_hosting: true`
+  in `assets.json`, next to `third_party` for names outside the seed domains. It is information only: the diff still
+  reports such a name as new or removed, because it is the organisation's own name (a takeover candidate included).
+  Third-party assets stay in the stored inventory and baseline (the baseline view is `assets.json` plus `findings.json` of
+  the previous run), where the diff already keeps them quiet.
+
 ### Documented: webhook delivery to a local address needs `ARTEX_NOTIFY_ALLOW_LOCAL=1` (#239 D13)
 
 - The refusal is deliberate and unchanged: loopback and link-local addresses are blocked at connection time for every

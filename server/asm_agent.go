@@ -1004,6 +1004,7 @@ func (s *Server) toolASMRecordAsset() actool.CoreTool {
 					as.Ownership = d.Class.Ownership() // set by code at record time, on every call
 					as.ThirdParty = as.Ownership == asm.OwnershipUnverified && !ses.scope.IsUnderSeed(d.Host)
 					as.IPs = ips
+					as.ExternalHosting = asm.SeedSubdomainThirdParty(ses.scope, *as)
 					as.LastSeen = now
 					return nil
 				})
