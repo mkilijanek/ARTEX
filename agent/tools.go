@@ -252,6 +252,26 @@ func NewToolSet(ts *db.ExplorationStore, worker string) *ToolSet {
 	return &ToolSet{ts: ts, worker: worker}
 }
 
+// writerOrigin is the origin recorded on goal, hint and constraint rows this ToolSet
+// writes. It comes from the ToolSet identity the server chose at construction (the
+// worker name: main_agent, orchestrator, ...), never from tool arguments, so a model
+// cannot claim operator authorship. An unnamed ToolSet records "system".
+func (t *ToolSet) writerOrigin() string {
+	if t.worker == "" {
+		return "system"
+	}
+	return t.worker
+}
+
+// intentOrigin is the origin of intents this ToolSet writes: the planner (and the
+// default) record "planner"; the main agent and orchestrator record their own identity.
+func (t *ToolSet) intentOrigin() string {
+	if t.worker == db.OriginMainAgent || t.worker == db.OriginOrchestrator {
+		return t.worker
+	}
+	return "planner"
+}
+
 // SetTaskID sets the PG task id on this ToolSet so that report_finding can
 // dual-write to the standalone findings table (which survives task deletion).
 func (t *ToolSet) SetTaskID(id int64) { t.taskID = id }
@@ -447,7 +467,13 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	for _, g := range goals {
 		var p map[string]any
 		_ = json.Unmarshal(g.Payload, &p)
-		gsum = append(gsum, map[string]any{"id": g.ID, "state": g.State, "text": p["text"]})
+		goal := map[string]any{"id": g.ID, "state": g.State, "text": p["text"]}
+		// origin lets the renderers frame goals the operator did not write (#248); only
+		// with the envelope on, so ARTEX_DATA_ENVELOPE=0 stays byte-identical.
+		if dataEnvelopeEnabled() {
+			goal["origin"] = g.Origin
+		}
+		gsum = append(gsum, goal)
 	}
 	out["goals"] = gsum
 	// hints: strategic hints attached to the graph by the human/main agent via
@@ -1205,7 +1231,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors
 	}
-	id, err := t.ts.AddIntent(payload, priority, anchors, "planner")
+	id, err := t.ts.AddIntent(payload, priority, anchors, t.intentOrigin())
 	if err != nil {
 		return 0, err
 	}
@@ -1633,7 +1659,7 @@ func (t *ToolSet) addOneHint(it hintItem) (int64, error) {
 	// Waking the planner is not done here per item — addHint fires it once after the
 	// whole batch is written (carrying the hint texts), so one add_hint with multiple
 	// hints doesn't spam the planner's trigger lines one by one.
-	return t.ts.AddNode(db.KindHint, payload, 0, "active", "human", anchors)
+	return t.ts.AddNode(db.KindHint, payload, 0, "active", t.writerOrigin(), anchors)
 }
 
 type goalItem struct {
@@ -1655,11 +1681,7 @@ func (t *ToolSet) addOneGoal(it goalItem) (int64, error) {
 	if vc := strings.TrimSpace(it.VulnClass); vc != "" {
 		payload["vulnclass"] = vc
 	}
-	origin := t.worker
-	if origin == "" {
-		origin = "system"
-	}
-	id, err := t.ts.AddNode(db.KindGoal, payload, 0, "open", origin, nil)
+	id, err := t.ts.AddNode(db.KindGoal, payload, 0, "open", t.writerOrigin(), nil)
 	if err != nil {
 		return 0, err
 	}
@@ -1764,7 +1786,7 @@ func (t *ToolSet) addOneConstraint(it constraintItem) (int64, error) {
 	if kind != "allow" && kind != "deny" {
 		return 0, fmt.Errorf("type must be allow or deny")
 	}
-	return t.ts.AddConstraint(kind, text, t.worker)
+	return t.ts.AddConstraint(kind, text, t.writerOrigin())
 }
 
 // setConstraints adds operation constraints to [this task] (allow = what's permitted

@@ -102,7 +102,7 @@ func TestFactSourceEnum(t *testing.T) {
 		t.Errorf("record_fact schema source enum = %v, want %v (operator_input is not offered to models)", enum, wantFactSources)
 	}
 
-	for _, writer := range []string{"worker-3", "planner", "human"} { // human is the main agent's origin (C14)
+	for _, writer := range []string{"worker-3", "planner", db.OriginMainAgent} { // the main agent's server-set origin (C14)
 		tsx := NewToolSet(ts, writer)
 		for _, want := range wantFactSources {
 			t.Run(writer+"/accepts "+want, func(t *testing.T) {

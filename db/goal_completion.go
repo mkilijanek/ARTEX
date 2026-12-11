@@ -76,10 +76,11 @@ var factSourcesAsEvidence = map[string]bool{
 }
 
 // nonWorkerOrigins are the server-set writers that are not a worker: the planner that
-// judges the goal, the operator-facing main agent and UI ("human"), the orchestrator and
+// judges the goal, the operator and the main agent (`operator`, `main_agent`, legacy `human`), the orchestrator and
 // the system. Worker names are built by the engine ("work#N"), so a prefix cannot be
 // used; an unknown writer name is treated as a worker and the other checks still apply.
-var nonWorkerOrigins = map[string]bool{"": true, "planner": true, "human": true, "system": true, "orchestrator": true, "main": true}
+var nonWorkerOrigins = map[string]bool{"": true, "planner": true, "system": true, "main": true,
+	OriginOperator: true, OriginMainAgent: true, OriginOrchestrator: true, OriginLegacyHuman: true, "goals": true, "seed": true}
 
 func workerOrigin(origin string) bool {
 	return !nonWorkerOrigins[strings.ToLower(strings.TrimSpace(origin))]

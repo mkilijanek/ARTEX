@@ -20,6 +20,44 @@ All notable changes to this project are documented in this file. The format is b
 - **Not done:** no operator "complete task" endpoint with an audit row, no retest-verified proof, no migration. See
   `docs/adr/0019-goal-completion.md`. This is structural enforcement, not a claim of resistance to a live model.
 
+### Changed: operator and model provenance are separate (issue 248, Refs only)
+
+- **Origins.** Goal, hint, constraint and intent rows now record who wrote them, chosen by the server and never taken from
+  tool arguments: `operator` (console/API, no-LLM steering), `main_agent`, `orchestrator`. Rows stored as `human` before
+  this change cannot be attributed (operator or main agent) and are read as legacy/ambiguous; they are not rewritten and
+  no migration is needed. The main agent's intents are now recorded as `main_agent`, not `planner`.
+- **Planner and worker input.** Only operator-written (and code-seeded) goals and hints stay outside the data frames;
+  main-agent, orchestrator and legacy goals and hints go into `agent_goals` / `agent_hints` frames, and their trigger
+  lines are framed and no longer attributed to the human. Intent summaries and `stagnation_warning.directions` are framed
+  (`intent_summaries`, `stagnation_directions`); ids, states, assets and the code-owned instruction stay plain. The
+  worker's own assigned intent is unchanged. `ARTEX_DATA_ENVELOPE=0` still restores the pre-envelope text.
+- **Constraints (G1).** An `allow` constraint written by the main agent, the orchestrator or stored as legacy `human` is
+  no longer shown as "highest priority" authorization; it is listed as an unverified, non-authorizing suggestion. A `deny`
+  from the same origins still binds. Behaviour change: legacy `human` allow constraints stop authorizing until re-entered
+  in the console.
+
+### Added: a running ASM run can be read before it ends (#239 D9)
+
+- `GET /api/asm/runs/{id}/artifacts/{name}` answers for `assets.json`, `findings.json` and `actions.log` of a run that is
+  still running, from the run's in-memory buffer, with `X-Artifact-Partial: in_progress` and `Cache-Control: no-store`.
+  The storage model is unchanged (artifacts are written once, at the end, ADR 0018 section 6): the live view is never
+  stored and so can never become a baseline. `changes.json` and `summary.md` need the finished run and stay 404 until it
+  ends. The ZIP is still available only for finished runs.
+
+### Added: assets.json marks seed subdomains on foreign hosting (#239 D16)
+
+- An unverified name under a seed domain that resolved outside the owned networks now carries `external_hosting: true`
+  in `assets.json`, next to `third_party` for names outside the seed domains. It is information only: the diff still
+  reports such a name as new or removed, because it is the organisation's own name (a takeover candidate included).
+  Third-party assets stay in the stored inventory and baseline (the baseline view is `assets.json` plus `findings.json` of
+  the previous run), where the diff already keeps them quiet.
+
+### Documented: webhook delivery to a local address needs `ARTEX_NOTIFY_ALLOW_LOCAL=1` (#239 D13)
+
+- The refusal is deliberate and unchanged: loopback and link-local addresses are blocked at connection time for every
+  notification channel, including the ASM run summary. ADR 0018 section 8 and `.env.example` now say so, and
+  `docker-compose.yml` passes the variable through (empty means off). A test covers a name that resolves to loopback.
+
 ### Fixed: verified HTTPS failed in sandbox workers while traffic capture was on
 
 - With `ARTEX_SANDBOX=required` and traffic capture on, every tool command in a worker container got

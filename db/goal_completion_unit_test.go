@@ -30,6 +30,8 @@ func TestEvidenceEligibility(t *testing.T) {
 		{"human origin", KindFact, "confirmed", "human", fact("tool_output", "observed"), "", false, false},
 		{"orchestrator origin", KindFact, "confirmed", "orchestrator", fact("tool_output", "observed"), "", false, false},
 		{"system origin", KindFact, "confirmed", "system", fact("tool_output", "observed"), "", false, false},
+		{"operator origin", KindFact, "confirmed", OriginOperator, fact("tool_output", "observed"), "", false, false},
+		{"main_agent origin", KindFact, "confirmed", OriginMainAgent, fact("tool_output", "observed"), "", false, false},
 		{"empty origin", KindFact, "confirmed", "", fact("tool_output", "observed"), "", false, false},
 		{"planner finding", KindFinding, "confirmed", "planner", nil, FindingConfirmed, true, false},
 		{"task root", KindFact, StateOrigin, "work#3", fact("tool_output", "observed"), "", false, false},

@@ -443,7 +443,7 @@ the S4/S5 security review and the docs.
 | Q2 | Denylist breadth | Metadata ranges plus ARTEX's own ports only (§4 D1); other loopback and private allowed |
 | Q3 | Direct retry with capture on and no global proxy | Kept and logged; disabled whenever a global proxy is configured |
 | Q4 | Guard hooks on planner and main sessions | Deferred to a D.1 follow-up |
-| Q5 | `main_agent` origin instead of `human` | Deferred to a D.1 follow-up (data/UI note) |
+| Q5 | `main_agent` origin instead of `human` | Done in issue 248: `operator` / `main_agent` / `orchestrator` origins, legacy `human` read as ambiguous, no migration |
 | Q6 | Server-checkable goal proof (retest "reproduced" or operator confirmation) | Separate goal-proof iteration; partly done in issue 249 (atomic proof, eligibility from server-held metadata, server-owned completion predicate). Retest or operator confirmation is still open |
 | Q7 | `confidence=observed` rule for `prove_goal` | Done in issue 249 (`docs/adr/0019-goal-completion.md`) |
 | Q8 | `prove_goal` refusal of `target_response` facts | Moved out of D.1 to the goal-proof iteration (done in issue 249 as a combined origin, source and confidence check, not a source refusal alone). D.1 kept the `source` enum, `origin`/`source` display, the `operator_input` refusal and the schema refresh. Task completion does not change |
