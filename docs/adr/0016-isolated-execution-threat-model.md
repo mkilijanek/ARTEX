@@ -53,7 +53,7 @@ runtime, no local fallback, and externally enforced egress.
 Before building that, this ADR fixes (1) what is trusted, (2) every place the current code can start a process or
 reach a target, (3) what each agent role may do, (4) the abuse cases, (5) the requirements that must fail closed, (6)
 what is not promised, and (7) which existing test proves which requirement. The inventory in section 2 found paths
-the epic does not name (E3, E4, E7, E11); they matter more than the prose around them.
+the epic does not name (E3, E4, E7, E11; E3 has since been closed, see its row); they matter more than the prose around them.
 
 ## 1. Trust boundaries
 
@@ -121,7 +121,7 @@ Rule for everything below: it may select among operator-approved choices; it mus
 | Custom tool definitions (command, script, http) | UI/API, platform tool with approval | Command and script run as shown in E8, E9. |
 | Egress scope rows (`task_scope`) | `source IN ('agent','manual')` count as approved; `'agent'` rows come from the goal agent reading the task text (V `server/sandbox.go:89`, the `task_scope` query) | **Yes.** An LLM-derived row grants egress. Whether "approved" there means "reviewed by the operator" is not shown in this code (A: the task text is operator-written and the goal agent extracts from it). See Q4. |
 | Facts, summaries and traces fed back to the planner | worker output | Not execution, but it steers the planner: this is #7's plan-hijacking and memory-poisoning class. |
-| Skill files | operator (`skillsync` copies shipped skills; no process is started there, V `skillsync/skillsync.go` has no `exec`) | Instructions only; scripts inside run through Bash/Monitor (E1, E3). |
+| Skill files | operator (`skillsync` copies shipped skills; no process is started there, V `skillsync/skillsync.go` has no `exec`) | Instructions only; scripts inside run through Bash (E1), and through Monitor in `off` mode only (E3: not offered in `required`). |
 
 ## 2. Inventory of local execution paths
 
@@ -204,7 +204,7 @@ the remaining roles, is a separate change and this table describes the code with
 | Planner | Domain tools plus `defaultTools()` (Bash and the file tools), `agent/planner.go:483`; background tools off in `required` (E3 closed), on in `off`; skills, MCP, custom via `AugmentTools` | Bash in the guest (task context); file tools and E3 on the Core | The planner is meant to plan, but has a shell. #119 narrows this. |
 | Main agent | Domain tools plus `defaultTools()`, `agent/mainagent.go:128` | Bash refused: its context carries no sandbox info (E2); file tools on the Core | same |
 | Worker | `defaultToolsExcept` (`agent/worker.go:171`) plus domain, skill, MCP, custom, host tools | Bash in the guest; E4 on the Core | none open besides E4; the tool set is also shaped by tools-table bindings, which are configuration, not code (see ISO-04) |
-| Chat (ordinary agents), retest | `defaultTools()` plus whatever `AugmentTools` binds (`agent/chat.go:133`); the retester's bound tools are `findingRetestTools` (`server/finding_retests.go:144`) but its row also gets the base tools | Bash refused; file tools unconfined on the Core; stdio MCP refused; E3 | An "execution-capable chat and retest use runtime" (#119) does not exist yet: today they cannot execute in `required` mode, and in `off` mode they run locally. |
+| Chat (ordinary agents), retest | `defaultTools()` plus whatever `AugmentTools` binds (`agent/chat.go:133`); the retester's bound tools are `findingRetestTools` (`server/finding_retests.go:144`) but its row also gets the base tools | Bash refused; file tools unconfined on the Core; stdio MCP refused | An "execution-capable chat and retest use runtime" (#119) does not exist yet: today they cannot execute in `required` mode, and in `off` mode they run locally. |
 
 Authorization of host tools uses server-derived context (the conversation id from the context, V
 `server/detection_agent.go:95`, `server/finding_retests.go:148`), not a model-supplied identifier. That is the
@@ -279,7 +279,7 @@ Each case names the property it attacks, what the code does today (V), and what 
 | AB6 | The goal agent writes `task_scope` rows that widen egress | Operator-owned scope | `source='agent'` rows grant egress (V `server/sandbox.go:89`); `'auto'` rows do not | KATA-08, Q4 |
 | AB7 | Guest bypasses the proxy (raw sockets, non-HTTP, IPv6, DNS) | Network default-deny | Per-task internal network and proxy by design (V doc); raw sockets are not available to the tool user (ADR 0006); no test that runs a bypass attempt was found | KATA-08, KATA-15 |
 | AB8 | Compromise of `artex-runner` or theft of `ARTEX_RUNNER_TOKEN` | Host root | The runner holds `docker.sock`; the token authenticates every endpoint; the token is reachable by Core, which an injected agent may be steering | KATA-04 (broker design: no socket in Core or guest) |
-| AB9 | Runner or Docker down; the agent loop tries Bash again hoping for a local path | No local fallback | Bash fails closed, task paused, containers killed (V `server/engine.go:793-814`; E1) | covered for Bash only (E3 is the exception) |
+| AB9 | Runner or Docker down; the agent loop tries Bash again hoping for a local path | No local fallback | Bash fails closed, task paused, containers killed (V `server/engine.go:793-814`; E1) | covered for Bash and, since PR #197, for the background tools (E3); other Core-side tools are listed in section 2 |
 | AB10 | The guest forges `X-...` headers or timing to claim another task's traffic | Evidence attribution | Not addressed in code read; traffic recording is a Core proxy keyed by the guest's configuration (A) | KATA-09 |
 | AB11 | Hostile Sigma rule text hits the operator's compiler | Execution in E11 | Cleared env, stdin only, timeout, output cap (V `detectvalidate/compile.go:82-116`); runs outside the chain | Decide whether E11 moves to a guest (Q6) |
 | AB12 | A remote MCP URL points at an internal service (`169.254.169.254`, Core's own API) | SSRF from Core | `server/mcpdiscover.go:44-55` has no destination check and `mcphttp/client.go:305` is a plain `http.Client` (V) | Q5, KATA-10 |
