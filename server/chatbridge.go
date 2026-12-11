@@ -56,6 +56,9 @@ type chatBridgeState struct {
 	router *chatbridge.Router
 	sig    string // hash of the config the router and identity were built for
 	retry  time.Duration
+	// approvalNotes are the recent reasons a pending approval was not pushed or an allow was refused (identity not
+	// trusted); shown in the UI, bounded.
+	approvalNotes []chatBridgeApprovalNote
 }
 
 type chatBridgeRunner struct {

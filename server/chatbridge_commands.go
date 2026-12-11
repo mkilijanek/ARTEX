@@ -51,7 +51,17 @@ func (s *Server) chatBridgeHandlers(kind string) chatBridgeHandlerSet {
 		chatbridge.Command{Name: "resume", Usage: "[id]", Summary: "resume the task", Run: s.bridgeResume},
 		chatbridge.Command{Name: "findings", Usage: "[id]", Summary: "the task's findings, most severe first", Run: s.bridgeFindings},
 	)
-	return chatBridgeHandlerSet{Commands: cmds, Text: s.bridgeText}
+	// A chat app without buttons decides with typed commands and a one-time code; one with buttons decides with them
+	// and has no typed path to approve (chatbridge_approvals.go).
+	if tr, ok := chatbridge.Get(kind); ok {
+		if _, buttons := tr.(chatbridge.Interactive); !buttons {
+			cmds = append(cmds,
+				chatbridge.Command{Name: "allow", Usage: "<id> <code>", Summary: "allow a pending approval with the code from its message", Run: s.bridgeAllow},
+				chatbridge.Command{Name: "deny", Usage: "<id>", Summary: "block a pending approval", Run: s.bridgeDeny},
+			)
+		}
+	}
+	return chatBridgeHandlerSet{Commands: cmds, Text: s.bridgeText, Callback: s.bridgeApprovalCallback}
 }
 
 const bridgeNoTaskReply = "No task selected. Send /tasks to see the tasks, then /task <id>. After that, messages without a slash go to that task's main agent."

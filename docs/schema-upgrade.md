@@ -308,6 +308,7 @@ this order, each only after the one before it succeeded, and stop at the first o
 
 | Step | Recipe | Ledger it accepts | What it refuses |
 |---|---|---|---|
+| 0b | drop `5009` (`rollback-drop-5009.sql`, see "Migration 5009"), then the recipe of `5008` | any ledger whose newest fork version (5000 and above) is `5009` and whose `5009` row has the shipped name; afterwards the ledger ends with `5008` | a ledger without `5009`, with a fork version above it, or with `5009` recorded under another name |
 | 0a | drop `5007` (`rollback-drop-5007.sql`, see "Migration 5007") | any ledger whose newest fork version (5000 and above) is `5007` and whose `5007` row has the shipped name; afterwards `1 2 3 4 5001 5002 5003 5004 5005 5006` | a ledger without `5007`, with a fork version above it, or with `5007` recorded under another name |
 | 0 | drop `5006` (`rollback-drop-5006.sql`, see "Migration 5006") | any ledger whose newest fork version (5000 and above) is `5006` and whose `5006` row has the shipped name; afterwards `1 2 3 4 5001 5002 5003 5004 5005` | a ledger without `5006`, with `5007` recorded, or with `5006` recorded under another name |
 | 1 | drop `5005` (`rollback-drop-5005.sql`, see "Migration 5005") | any ledger whose newest fork version (5000 and above) is `5005` and whose `5005` row has the shipped name; on a started database `1 2 3 4 5001 5002 5003 5004 5005`, afterwards `1 2 3 4 5001 5002 5003 5004` | a ledger without `5005`, with a fork version above it, or with `5005` recorded under another name |
@@ -476,8 +477,8 @@ administrator enables it.
 ### Migration 5006 (who decided an approval)
 
 `db/migrations/5006_intercept_decision_actor.sql` adds two nullable text columns to `intercept_pending`, `decided_via`
-(`web`, `chat:signal`, `chat:signal-group`) and `approver_ref` (for a chat, a keyed hash of the approver's account UUID,
-never a phone number). Phase A0 of [ADR 0017](adr/0017-signal-inbound-chat-bridge.md): a remote approval must be
+(`web`, `chat:telegram`, `chat:signal`, `chat:signal-group`) and `approver_ref` (for a chat, a keyed hash of the approver's account
+UUID, never a phone number; for the web, `user:<account id>` since migration 5008 gave the web accounts). Phase A0 of [ADR 0017](adr/0017-signal-inbound-chat-bridge.md): a remote approval must be
 attributable before any chat can decide anything. `decision_source` keeps its meaning (what created the decision) and is
 not overwritten, because the approvals list filters on it.
 
@@ -539,6 +540,33 @@ only the setting finds the current password.
   Tested by `TestMigrationUsersDropRecipeIsGuardedAndReversible`.
 - **Number.** The design document reserved `5005`; `5005` to `5007` were taken on `main`, so this is `5008` (the finding
   assignee of issue #78 becomes `5009`).
+
+### Migration 5009 (remote approvals from a chat)
+
+`db/migrations/5009_chat_bridge_approvals.sql` (first line `-- downgrade-safe: yes: three defaulted columns on chat_bridges
+and one new table; ...`) adds `chat_bridges.approval_chats` (JSON array, default `[]`), `approval_excerpt` (boolean, default
+false) and `approval_key` (nullable bytes, the per-bridge key for code hashes and approver references), and creates
+`chat_bridge_approvals` (one row per pending request and chat: keyed hash of the one-time code, attempt count, `used_at`,
+`expires_at`; `ON DELETE CASCADE` from the request and from the bridge). It is [ADR 0017](adr/0017-signal-inbound-chat-bridge.md)
+phase S6; the decision actor of phase A0 is migration `5006`. No row is inserted, and with `approval_chats` empty (the
+default) nothing is pushed and no chat can decide.
+
+- **Downgrade-safe: yes.** A binary that does not ship `5009` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5009`; it ignores the columns (its own save statement does not name them, so they keep their
+  defaults) and the table.
+- **Ledger.** Thirteen rows after a start, ending with `5009`. The reference catalog has the table, its columns, keys and
+  index and the three columns of `chat_bridges`.
+- **Archive.** `chat_bridge_approvals` is not archived; its rows go with the request.
+- **Drop recipe (destructive for open codes only).** `db/testdata/upgrade/rollback-drop-5009.sql` acts only when `5009` is the
+  newest fork migration under its shipped name and drops the table, the three columns and the ledger row in one
+  transaction. Run it **first** of all the recipes; the others refuse while `5009` is recorded. Loss: open approval codes, the
+  approval chat list, the excerpt setting and the key; the decisions already recorded on `intercept_pending` stay. Tested by
+  `TestMigrationChatBridgeApprovalsDropRecipeIsGuardedAndReversible`.
+- **Key.** Losing `approval_key` (the recipe, or a manual `UPDATE`) is not data loss: open codes stop working, and the
+  approver references of later decisions differ from earlier ones (they are keyed hashes, kept only to tell approvers apart).
+- **Number.** `5009` was the first free fork number on `main` when this was written; the note under 5008 reserved it for the
+  finding assignee of issue #78, which renumbers if it merges after this one (renumber the file, its pin, manifest entry,
+  expected-changes rows, recipe and reference).
 
 ### Migration 5004 (Signal sidecar)
 

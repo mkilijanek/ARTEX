@@ -297,6 +297,12 @@ func (s *Supervisor) ListGroups(ctx context.Context, account string) (g []Group,
 	return
 }
 
+// ListIdentities lists the identity keys of the account's contacts.
+func (s *Supervisor) ListIdentities(ctx context.Context, account string) (l []Identity, err error) {
+	err = s.do(ctx, func(ctx context.Context, c *Client) (e error) { l, e = c.ListIdentities(ctx, account); return })
+	return
+}
+
 // Send sends a text message to one group.
 func (s *Supervisor) Send(ctx context.Context, account, groupID, message string) (r SendResult, err error) {
 	err = s.do(ctx, func(ctx context.Context, c *Client) (e error) { r, e = c.Send(ctx, account, groupID, message); return })

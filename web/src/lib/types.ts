@@ -1875,5 +1875,12 @@ export interface ChatBridge {
   status: ChatBridgeStatus;
   // Signal only: senders turned away since the bridge started, minus those allowed since.
   unknown_senders?: ChatBridgeUnknownSender[];
+  // Remote approvals: the allowed one-to-one chats that get pending approvals and may decide them (off: empty), whether a
+  // push carries a filtered excerpt of the tool input, how the app decides (buttons or a typed code), and the recent reasons
+  // a push was withheld (for example an identity that changed).
+  approval_chats: string[];
+  approval_excerpt: boolean;
+  approval_mode: "buttons" | "code";
+  approval_notes: { chat: string; reason: string; at: string }[];
   updated_at?: string;
 }

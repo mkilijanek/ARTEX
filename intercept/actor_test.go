@@ -38,13 +38,19 @@ func TestActorValidation(t *testing.T) {
 		ok   bool
 	}{
 		{"web", Actor{Via: ViaWeb}, true},
-		{"web with approver", Actor{Via: ViaWeb, ApproverRef: ref}, false},
+		{"web with a chat reference", Actor{Via: ViaWeb, ApproverRef: ref}, false},
+		{"web with an account", Actor{Via: ViaWeb, ApproverRef: WebApproverRef(7)}, true},
+		{"web with a user name", Actor{Via: ViaWeb, ApproverRef: "user:admin"}, false},
+		{"web with a bare number", Actor{Via: ViaWeb, ApproverRef: "7"}, false},
+		{"telegram", Actor{Via: ViaTelegram, ApproverRef: ref}, true},
+		{"telegram without approver", Actor{Via: ViaTelegram}, false},
 		{"signal", Actor{Via: ViaSignal, ApproverRef: ref}, true},
 		{"signal group", Actor{Via: ViaSignalGroup, ApproverRef: ref}, true},
 		{"signal without approver", Actor{Via: ViaSignal}, false},
 		{"signal with a raw phone number", Actor{Via: ViaSignal, ApproverRef: "+48123456789"}, false},
 		{"signal with an upper-case reference", Actor{Via: ViaSignal, ApproverRef: strings.ToUpper(ref)}, false},
 		{"unknown channel", Actor{Via: "telegram", ApproverRef: ref}, false},
+		{"web channel with a chat via", Actor{Via: "chat:web", ApproverRef: ref}, false},
 		{"zero value", Actor{}, false},
 	}
 	for _, c := range cases {
@@ -55,5 +61,15 @@ func TestActorValidation(t *testing.T) {
 		if !c.ok && !errors.Is(err, ErrBadActor) {
 			t.Errorf("%s: err = %v, want ErrBadActor", c.name, err)
 		}
+	}
+}
+
+func TestChatRefDiffersFromApproverRef(t *testing.T) {
+	key := []byte("0123456789abcdef-test-key")
+	if ChatRef(key, "x") == ApproverRef(key, "x") || ChatRef(key, "x") == "" {
+		t.Fatal("chat and approver references must be distinct and non-empty")
+	}
+	if WebApproverRef(0) != "" || WebApproverRef(-3) != "" {
+		t.Fatal("a missing account must give no reference")
 	}
 }

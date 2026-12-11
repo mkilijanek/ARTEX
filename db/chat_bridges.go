@@ -23,8 +23,13 @@ type ChatBridge struct {
 	AllowedUsers []string `json:"allowed_users"`
 	// ShareText allows filtered excerpts of free-form text (main-agent
 	// answers, task descriptions) in what the bot sends. Off by default.
-	ShareText  bool  `json:"share_text"`
-	PollOffset int64 `json:"poll_offset"`
+	ShareText bool `json:"share_text"`
+	// ApprovalChats are the allowed chats that receive pending-approval pushes and may decide them (migration 5009,
+	// ADR 0017 phase S6): always a subset of AllowedChats, empty by default. ApprovalExcerpt adds a filtered excerpt of
+	// the tool input to a push; off, a push is fixed wording.
+	ApprovalChats   []string `json:"approval_chats"`
+	ApprovalExcerpt bool     `json:"approval_excerpt"`
+	PollOffset      int64    `json:"poll_offset"`
 	// ConfigVersion grows on every save; SetChatBridgeOffset only writes for
 	// the version the poller read.
 	ConfigVersion int64     `json:"config_version"`
@@ -35,12 +40,12 @@ type ChatBridge struct {
 // ErrChatBridgeNotFound is returned when no row exists for a kind.
 var ErrChatBridgeNotFound = errors.New("chat bridge not configured")
 
-const chatBridgeCols = `id, kind, enabled, config, allowed_chats, allowed_users, share_text, poll_offset, config_version, created_at, updated_at`
+const chatBridgeCols = `id, kind, enabled, config, allowed_chats, allowed_users, share_text, approval_chats, approval_excerpt, poll_offset, config_version, created_at, updated_at`
 
 func scanChatBridge(sc interface{ Scan(...any) error }) (*ChatBridge, error) {
 	var b ChatBridge
-	var cfg, allowed, users string
-	if err := sc.Scan(&b.ID, &b.Kind, &b.Enabled, &cfg, &allowed, &users, &b.ShareText, &b.PollOffset, &b.ConfigVersion, &b.CreatedAt, &b.UpdatedAt); err != nil {
+	var cfg, allowed, users, approval string
+	if err := sc.Scan(&b.ID, &b.Kind, &b.Enabled, &cfg, &allowed, &users, &b.ShareText, &approval, &b.ApprovalExcerpt, &b.PollOffset, &b.ConfigVersion, &b.CreatedAt, &b.UpdatedAt); err != nil {
 		return nil, err
 	}
 	b.Config = json.RawMessage(cfg)
@@ -55,6 +60,12 @@ func scanChatBridge(sc interface{ Scan(...any) error }) (*ChatBridge, error) {
 	}
 	if b.AllowedUsers == nil {
 		b.AllowedUsers = []string{}
+	}
+	if err := json.Unmarshal([]byte(approval), &b.ApprovalChats); err != nil {
+		return nil, err
+	}
+	if b.ApprovalChats == nil {
+		b.ApprovalChats = []string{}
 	}
 	return &b, nil
 }
@@ -83,6 +94,13 @@ func (d *DB) SaveChatBridge(ctx context.Context, b *ChatBridge, resetOffset bool
 	if b.AllowedUsers == nil {
 		b.AllowedUsers = []string{}
 	}
+	if b.ApprovalChats == nil {
+		b.ApprovalChats = []string{}
+	}
+	approval, err := json.Marshal(b.ApprovalChats)
+	if err != nil {
+		return nil, err
+	}
 	cfg := string(b.Config)
 	allowed, err := json.Marshal(b.AllowedChats)
 	if err != nil {
@@ -92,14 +110,15 @@ func (d *DB) SaveChatBridge(ctx context.Context, b *ChatBridge, resetOffset bool
 	if err != nil {
 		return nil, err
 	}
-	row := d.QueryRowContext(ctx, `INSERT INTO chat_bridges(kind, enabled, config, allowed_chats, allowed_users, share_text)
-VALUES($1, $2, $3::jsonb, $4::jsonb, $6::jsonb, $7)
+	row := d.QueryRowContext(ctx, `INSERT INTO chat_bridges(kind, enabled, config, allowed_chats, allowed_users, share_text, approval_chats, approval_excerpt)
+VALUES($1, $2, $3::jsonb, $4::jsonb, $6::jsonb, $7, $8::jsonb, $9)
 ON CONFLICT (kind) DO UPDATE SET
     enabled=EXCLUDED.enabled, config=EXCLUDED.config, allowed_chats=EXCLUDED.allowed_chats,
     allowed_users=EXCLUDED.allowed_users, share_text=EXCLUDED.share_text,
+    approval_chats=EXCLUDED.approval_chats, approval_excerpt=EXCLUDED.approval_excerpt,
     poll_offset=CASE WHEN $5 THEN 0 ELSE chat_bridges.poll_offset END,
     config_version=chat_bridges.config_version+1, updated_at=NOW()
-RETURNING `+chatBridgeCols, b.Kind, b.Enabled, cfg, string(allowed), resetOffset, string(users), b.ShareText)
+RETURNING `+chatBridgeCols, b.Kind, b.Enabled, cfg, string(allowed), resetOffset, string(users), b.ShareText, string(approval), b.ApprovalExcerpt)
 	return scanChatBridge(row)
 }
 

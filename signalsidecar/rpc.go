@@ -144,12 +144,13 @@ func (c *Client) closedErr() error {
 // else is refused before a byte is written: methods such as unregister with
 // deleteAccount would delete the operator's Signal account.
 var allowedMethods = map[string]bool{
-	"version":      true,
-	"listAccounts": true,
-	"startLink":    true,
-	"finishLink":   true,
-	"listGroups":   true,
-	"send":         true,
+	"version":        true,
+	"listAccounts":   true,
+	"startLink":      true,
+	"finishLink":     true,
+	"listGroups":     true,
+	"listIdentities": true,
+	"send":           true,
 }
 
 // ErrMethodNotAllowed is returned for a method outside the allowlist.
@@ -445,6 +446,26 @@ func (c *Client) ListGroups(ctx context.Context, account string) ([]Group, error
 	}
 	var out []Group
 	if err := c.call(ctx, "listGroups", map[string]string{"account": account}, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// Identity is the part of a listIdentities entry the sidecar keeps: the account it belongs to and its trust level.
+// The fingerprint and the safety number stay in the answer and are never decoded.
+type Identity struct {
+	UUID       string `json:"uuid"`
+	TrustLevel string `json:"trustLevel"`
+}
+
+// ListIdentities lists the identity keys signal-cli knows for the account's contacts. NOT VERIFIED against a live
+// account: the shape (a JSON array of objects with uuid and trustLevel) is taken from the signal-cli v0.14.10 manual.
+func (c *Client) ListIdentities(ctx context.Context, account string) ([]Identity, error) {
+	if account == "" {
+		return nil, ErrNoAccount
+	}
+	var out []Identity
+	if err := c.call(ctx, "listIdentities", map[string]string{"account": account}, &out); err != nil {
 		return nil, err
 	}
 	return out, nil

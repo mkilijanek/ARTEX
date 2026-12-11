@@ -44,9 +44,13 @@ type InterceptAudit struct {
 	OutputTruncated  bool                    `json:"output_truncated,omitempty"`
 	ExecutionEndedAt *time.Time              `json:"execution_ended_at,omitempty"`
 	// DecidedVia and ApproverRef say who settled the request when a person did (ADR 0017, phase A0): the channel
-	// ("web", "chat:signal", "chat:signal-group") and, for a chat, a keyed hash of the approver's account id.
+	// ("web", "chat:telegram", "chat:signal", "chat:signal-group") and, for a chat, a keyed hash of the approver's account id.
 	DecidedVia  string `json:"decided_via,omitempty"`
 	ApproverRef string `json:"approver_ref,omitempty"`
+	// ChatRef is a keyed hash of the chat a chat decision came from, ApprovalID the chat_bridge_approvals row that
+	// authorized it.
+	ChatRef    string `json:"chat_ref,omitempty"`
+	ApprovalID int64  `json:"approval_id,omitempty"`
 }
 
 type InterceptDetail struct {
@@ -82,8 +86,12 @@ type InterceptActor struct {
 	// Via is the channel: "web", "chat:signal" or "chat:signal-group".
 	Via string
 	// ApproverRef is an opaque reference to the person, already hashed by the caller (for a chat, a keyed hash of the
-	// account UUID). Never a phone number or a profile name. Empty when the channel has one operator account.
+	// account UUID). Never a phone number or a profile name. For the web it is "user:<account id>", and empty when the request carried no account.
 	ApproverRef string
+	// ChatRef (a keyed hash of the chat) and ApprovalID (the chat_bridge_approvals row that authorized the decision)
+	// are written to the audit JSON only. Zero values are left out.
+	ChatRef    string
+	ApprovalID int64
 }
 
 // Limits of the actor values: both land in a text column and in the audit JSON.
@@ -102,7 +110,7 @@ func (d *DB) ResolveIntercept(id int64, status, action, reason string) (bool, er
 // the same statement that settles the row, so a decision never exists without its actor. An oversized value is refused
 // before the row is touched.
 func (d *DB) ResolveInterceptBy(id int64, status, action, reason string, actor InterceptActor) (bool, error) {
-	if len(actor.Via) > maxInterceptViaLen || len(actor.ApproverRef) > maxInterceptApproverRefLen {
+	if len(actor.Via) > maxInterceptViaLen || len(actor.ApproverRef) > maxInterceptApproverRefLen || len(actor.ChatRef) > maxInterceptApproverRefLen {
 		return false, fmt.Errorf("intercept decision actor is too long")
 	}
 	execution := "not_executed"
@@ -117,6 +125,12 @@ func (d *DB) ResolveInterceptBy(id int64, status, action, reason string, actor I
 	}
 	if actor.ApproverRef != "" {
 		fields["approver_ref"] = actor.ApproverRef
+	}
+	if actor.ChatRef != "" {
+		fields["chat_ref"] = actor.ChatRef
+	}
+	if actor.ApprovalID > 0 {
+		fields["approval_id"] = actor.ApprovalID
 	}
 	patch, err := json.Marshal(fields)
 	if err != nil {

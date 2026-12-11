@@ -1,10 +1,25 @@
 # ADR 0017: Signal as an inbound chat bridge (commands and remote approvals)
 
-- **Status:** Proposed. Design only; nothing is built. The owner has answered the open questions of the first draft
+- **Status:** Proposed; remote approvals for one-to-one chats (A0, S5, S6) are implemented, everything else in this ADR is
+  design only. Not verified on a live account. The owner has answered the open questions of the first draft
   (section 0, 2026-12-06); that records decisions on direction, not approval of this text or of any implementation.
+- **Implementation status (2026-12-11, remote approvals):** phases A0, S5 and S6 are built on the branch
+  `feat/chatbridge-remote-approvals`, for **one-to-one chats only** (G1, G2 and M1 to M3 are not built). A0: the
+  decision actor, `decided_via` and `approver_ref` (migration 5006) were already on `main`; this change adds the
+  channel `chat:telegram`, records the logged-in web account (`user:<id>`) through the same field, and writes a keyed
+  chat hash and the approval row id to the audit JSON. S5, reduced to what S6 needs: `listIdentities` in the RPC
+  allowlist, `GET /v1/identity?uuid=` on the private socket, and a refusal to push or accept for an identity that is not
+  trusted; the password-gated trust action is **not built** (the recovery is to verify on the phone and decide in the
+  web page meanwhile). S6: migration 5009 (`chat_bridge_approvals`, `approval_chats`, `approval_excerpt`, `approval_key`),
+  push, `/allow` `/deny` with the code on Signal, Allow and Block buttons on Telegram (the code travels in the button
+  data), expiry, single use, 3 tries, fail closed. Differences from sections 2.7 and 2.12 as built: the HMAC key is a random
+  per-bridge value stored in `chat_bridges.approval_key` (the open question of section 8 and "Not verified"); the code
+  hash covers `id || chat || code` (no sender, because in a direct chat the sender is the chat; the sender field arrives
+  with groups); Telegram uses buttons and shares the table, the limits and the checks; `/deny` needs a row for the chat
+  but not an unexpired code. **Nothing of this has run against a live Signal or Telegram account**; see
+  [../chat-bridge.md](../chat-bridge.md) "Remote approvals".
 - **Implementation status (2026-12-10):** phases S2, S3 and S4 are built on the branch `feat/chatbridge-signal-transport`
-  (1:1 only; see [../chat-bridge.md](../chat-bridge.md)). S1 (real envelopes from the owner's number), G1, S5, A0 (the
-  audit part exists in migration 5006), S6, G2 and M1 to M3 are not built. The envelope shapes the sidecar parses are
+  (1:1 only; see [../chat-bridge.md](../chat-bridge.md)). S1 (real envelopes from the owner's number), G1, G2 and M1 to M3 are not built (S5, A0 and S6: see the entry above). The envelope shapes the sidecar parses are
   still **not verified on a live account**; section 9 stays open until the owner has run the check in
   `chat-bridge.md`. Differences from this text, as built: the sidecar cursor is an **offset** (the id after the last
   update taken over) and ids are `startTimeMilliseconds << 20 | counter`, so there is no boot id and no reset path in

@@ -44,7 +44,7 @@
   "current": {
     "schema_sql_sha256": "951f3d0c88597f494b5fc1a87ca6694daa9d35e490d3f131d4fb36a2f49f963a",
     "reference": "reference-catalog-pg16.txt",
-    "reference_sha256": "e71e423cc3f173f902bec606ca933d573cc3769071908bab8e350df72b801e8f",
+    "reference_sha256": "47045dea0788c37abab6383a8417e376e98a1adb28724e07dd36d2f709f8d528",
     "migrations": [
       {"version": 1, "name": "0001_llm_records.sql", "sha256": "202d1b5f84f8091f5e676526b15fb66c888f39f73ddab60f46c251f19e19aa1e"},
       {"version": 2, "name": "0002_llm_usage.sql", "sha256": "3b3aece1c4c80bceef74d15652e1c97c972275d7c738a41938945f00588c8d39"},
@@ -57,7 +57,8 @@
       {"version": 5005, "name": "5005_chat_bridges.sql", "sha256": "b5df402e43e908b469563be729859b9dd660e54394af70162f9e2e7c60669fea"},
       {"version": 5006, "name": "5006_intercept_decision_actor.sql", "sha256": "0422e984b4fa61cec5a55c7f9c3dfc572f47f0c7731171a5fa590c92fd54c7c1"},
       {"version": 5007, "name": "5007_asm_schedules.sql", "sha256": "d83a0bfb8f0ebffd420b42b7f792ab65449081cc84b9438f76b2746231aab392"},
-      {"version": 5008, "name": "5008_users.sql", "sha256": "d8f134a8938d95272534090dcf295ce62c6af7cff361a92567a82d2e8570bd5e"}
+      {"version": 5008, "name": "5008_users.sql", "sha256": "d8f134a8938d95272534090dcf295ce62c6af7cff361a92567a82d2e8570bd5e"},
+      {"version": 5009, "name": "5009_chat_bridge_approvals.sql", "sha256": "25e02da144b0614a84f5b172f62dbb178b3b17380a07db7faf245e59dc4d3874"}
     ]
   }
 }

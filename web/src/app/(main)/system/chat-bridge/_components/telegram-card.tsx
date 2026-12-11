@@ -12,9 +12,10 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import { parseIDs } from "@/lib/chat-bridge";
+import { parseIDs, pruneApprovalChats } from "@/lib/chat-bridge";
 import type { ChatBridge, ChatBridgeStatus } from "@/lib/types";
 
+import { ApprovalSettings } from "./approvals";
 import { StatusBadge } from "./shared";
 
 const KIND = "telegram";
@@ -25,6 +26,8 @@ interface Form {
   baseURL: string;
   chats: string; // one chat ID per line
   users: string; // one user ID per line, for groups
+  approvalChats: string[];
+  approvalExcerpt: boolean;
   shareText: boolean; // send filtered excerpts of free-form text
 }
 
@@ -35,6 +38,8 @@ function formFrom(b: ChatBridge | undefined): Form {
     baseURL: typeof b?.config.base_url === "string" ? b.config.base_url : "",
     chats: (b?.allowed_chats ?? []).join("\n"),
     users: (b?.allowed_users ?? []).join("\n"),
+    approvalChats: b?.approval_chats ?? [],
+    approvalExcerpt: b?.approval_excerpt ?? false,
     shareText: b?.share_text ?? false,
   };
 }
@@ -76,6 +81,8 @@ export function TelegramCard({
         allowed_chats: parseIDs(form.chats),
         allowed_users: parseIDs(form.users),
         share_text: form.shareText,
+        approval_chats: pruneApprovalChats(KIND, form.approvalChats, form.chats),
+        approval_excerpt: form.approvalExcerpt,
       });
       onSaved(saved);
       setForm(formFrom(saved));
@@ -214,6 +221,17 @@ export function TelegramCard({
               </p>
             )}
           </div>
+
+          <ApprovalSettings
+            kind="telegram"
+            bridge={bridge}
+            chatsText={form.chats}
+            approvalChats={form.approvalChats}
+            excerpt={form.approvalExcerpt}
+            disabled={!loaded}
+            onChats={(next) => setForm((f) => ({ ...f, approvalChats: next }))}
+            onExcerpt={(on) => setForm((f) => ({ ...f, approvalExcerpt: on }))}
+          />
 
           <div className="grid gap-2">
             <div className="flex items-center gap-3">
