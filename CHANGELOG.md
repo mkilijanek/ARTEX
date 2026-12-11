@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Docs: threat model and invariants for isolated execution, revision 2 (issue 118, Refs only)
+
+- **ADR 0016 extended, not replaced.** Re-based on `a0c1d85e`: E3 (`Monitor` and the background tools) recorded as closed by
+  PR #197; stale file and line references corrected; the ASM profile, artifacts (E17) and the LLM provider (E18) added to
+  the inventory; an entry-point matrix (principal, data, trusted policy, failure action, owner); restart, revocation and
+  shared-host resources; abuse cases AB16 to AB19; `ISO-NN` invariants mapped to the FC requirements and the #131 checks;
+  secure, `required` and LAB modes; what a mock proves versus a real KVM run; the result of each cited test (60 pass, 4
+  skipped with reasons, none failed). The status stays Proposed. No behaviour change.
+- **Test.** `agent/kata_adr_doc_test.go` fails when the ADR cites a test that does not exist, points at a file or line that
+  does not exist, or defines an invariant with no row in the test mapping.
+
 ### Changed: operator and model provenance are separate (issue 248, Refs only)
 
 - **Origins.** Goal, hint, constraint and intent rows now record who wrote them, chosen by the server and never taken from
