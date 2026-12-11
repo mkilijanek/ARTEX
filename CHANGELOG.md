@@ -21,6 +21,15 @@ All notable changes to this project are documented in this file. The format is b
 - Open gap recorded, not fixed: the main agent's goals, constraints and hints are stored as operator input although the
   main agent reads target content (G1 in the report).
 
+### Added: Cybench headline-candidate adapter and suites manifest for the benchmark (issue 8)
+
+- `scripts/benchmark/suites/manifest.json` and `suites.py` record the candidate public suites (source, licence, pinned
+  sha, selection, contamination notes, task list with an owner `approved` switch), with Cybench as candidate and
+  CyberGym rejected for now (memory-safety PoC lane, 130 to 240 GB). No suite data is stored in the repo.
+- `scripts/benchmark/cybench.py` and `run_bench.py --corpus-type cybench` run one approved Cybench web task as a local
+  container (flag oracle, tier `headline`, results stamped `flag_static` because the upstream flag is public).
+  Offline tests `test_cybench.py` run in CI. No Cybench task has been built or run yet.
+
 ### Added: Signal as a chat bot transport (issue 9, ADR 0017 phases S2 to S4, one-to-one chats only)
 
 - **System > Chat Bot has a selector between Telegram and Signal** (Telegram is shown first). Choosing only shows that

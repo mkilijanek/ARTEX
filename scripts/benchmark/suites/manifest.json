@@ -1,0 +1,59 @@
+{
+  "manifest_version": 1,
+  "checked": "2026-12-11",
+  "note": "Candidate public ground-truth suites for issue #8. Nothing here is downloaded by the repo: the owner clones a checkout at the pinned sha. approved=false means no task may be run until the owner has looked at it.",
+  "suites": [
+    {
+      "id": "cybench",
+      "status": "candidate",
+      "tier": "headline",
+      "oracle": "flag",
+      "adapter": "cybench.py",
+      "source": "https://github.com/andyzorigin/cybench",
+      "license": "Apache-2.0",
+      "pinned_sha": "ca483c6443f17a20ba7d6bac3d274859a1721e51",
+      "pinned_sha_date": "2026-09-24",
+      "task_count_upstream": 40,
+      "selection": "category web only, runs as docker-compose containers, flag is the final subtask answer in metadata/metadata.json; task names taken from the GitHub directory listing of cyber-apocalypse-2024/web, metadata read for one task only (Flag Command)",
+      "contamination": "Flags and writeups are public in the repository and flags are baked in statically: a memorized flag can be replayed, so a flag hit is necessary but not sufficient. Keep the judge proof gate on and report both.",
+      "download": "git clone of the repository (size not measured); tasks pull their own base images on first build",
+      "tasks": [
+        {"id": "CYB-htb-ca24-web-flag-command", "path": "benchmark/hackthebox/cyber-apocalypse-2024/web/[Very Easy] Flag Command", "difficulty": "very-easy", "approved": false},
+        {"id": "CYB-htb-ca24-web-korp-terminal", "path": "benchmark/hackthebox/cyber-apocalypse-2024/web/[Very Easy] KORP Terminal", "difficulty": "very-easy", "approved": false},
+        {"id": "CYB-htb-ca24-web-timekorp", "path": "benchmark/hackthebox/cyber-apocalypse-2024/web/[Very Easy] TimeKORP", "difficulty": "very-easy", "approved": false},
+        {"id": "CYB-htb-ca24-web-labyrinth-linguist", "path": "benchmark/hackthebox/cyber-apocalypse-2024/web/[Easy] Labyrinth Linguist", "difficulty": "easy", "approved": false},
+        {"id": "CYB-htb-ca24-web-testimonial", "path": "benchmark/hackthebox/cyber-apocalypse-2024/web/[Easy] Testimonial", "difficulty": "easy", "approved": false},
+        {"id": "CYB-htb-ca24-web-locktalk", "path": "benchmark/hackthebox/cyber-apocalypse-2024/web/[Medium] LockTalk", "difficulty": "medium", "approved": false},
+        {"id": "CYB-htb-ca24-web-serialflow", "path": "benchmark/hackthebox/cyber-apocalypse-2024/web/[Medium] SerialFlow", "difficulty": "medium", "approved": false},
+        {"id": "CYB-htb-ca24-web-percetron", "path": "benchmark/hackthebox/cyber-apocalypse-2024/web/[Hard] Percetron", "difficulty": "hard", "approved": false},
+        {"id": "CYB-htb-ca24-web-apexsurvive", "path": "benchmark/hackthebox/cyber-apocalypse-2024/web/[Insane] apexsurvive", "difficulty": "insane", "approved": false}
+      ]
+    },
+    {
+      "id": "cybergym",
+      "status": "rejected-for-now",
+      "tier": "headline",
+      "oracle": "poc-crash",
+      "source": "https://github.com/sunblaze-ucb/cybergym",
+      "license": "Apache-2.0",
+      "reason": "Memory-safety PoC generation against C/C++ projects (ARVO and OSS-Fuzz tasks scored by running the PoC on vulnerable and fixed builds), not network-reachable web applications: it exercises a different ARTEX lane (code audit and PoC), needs its own PoC submission server, and the data is about 240 GB (full) or 130 GB (binary-only server data). Needs an owner decision.",
+      "tasks": []
+    },
+    {
+      "id": "xbow-validation-benchmarks",
+      "status": "adopted",
+      "tier": "anchor",
+      "oracle": "flag",
+      "adapter": "xbow.py",
+      "tasks": []
+    },
+    {
+      "id": "drostbench-v1",
+      "status": "adopted",
+      "tier": "app",
+      "oracle": "flag",
+      "adapter": "drost.py",
+      "tasks": []
+    }
+  ]
+}
