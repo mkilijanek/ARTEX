@@ -11,6 +11,23 @@ All notable changes to this project are documented in this file. The format is b
   see data it did not write: skill zip upload (`server/skill_zip.go`, `zstd.ZipDecompressor`) and task archive restore
   (`server/task_archive_package.go`, `zstd.NewReader`). Only `go.mod` and `go.sum` change; no ARTEX code changed.
 
+### Added: adversarial audit of the 2026 agentic attack classes (issue 7, docs/adversarial-audit-2026.md)
+
+- **New report** `docs/adversarial-audit-2026.md`: maps memory poisoning, plan hijacking, goal drift and tool abuse onto
+  the ASM working mode, the chat bridge, raw MCP results and descriptions, and main-agent writes, in a matrix of attack
+  class, surface, control, evidence and status. It separates what was verified from code or a test from what is an
+  assumption, and lists the larger gaps as proposals (none filed). It is not the live-model evaluation the issue still
+  waits for.
+- **The finding summary in a planner trigger is now capped at 800 runes** inside its frame, with a truncation notice
+  (`agent/planner.go`). Before, one `report_finding` could put an unbounded target-derived text into the planner's
+  input. `ARTEX_DATA_ENVELOPE=0` keeps the previous text unchanged.
+- New regression tests: ASM target text and the stored baseline stay framed with forged markers rewritten
+  (`TestASMTargetTextStaysFramedAcrossRuns`), an MCP tool result is framed
+  (`TestMCPToolResultIsFramedAndForgeryNeutralised`), the finding cap (`TestFindingTriggerDetailIsCapped`).
+  `TestAgenticAuditDocTestsExist` now also checks the tests cited by the new report.
+- Open gap recorded, not fixed: the main agent's goals, constraints and hints are stored as operator input although the
+  main agent reads target content (G1 in the report).
+
 ### Added: Cybench headline-candidate adapter and suites manifest for the benchmark (issue 8)
 
 - `scripts/benchmark/suites/manifest.json` and `suites.py` record the candidate public suites (source, licence, pinned
@@ -91,6 +108,15 @@ All notable changes to this project are documented in this file. The format is b
   `rollback-drop-5008.sql`; see docs/schema-upgrade.md.
 - Not included: finding assignee (issue 78); the design's defence-in-depth "initiating principal" check inside the
   platform tools; a model's tool-call arguments for platform tools stay visible in shared conversations.
+
+### Changed: detection validation reports its state and accepts Sigma only (issue 90, part of epic 87)
+
+- `GET /api/detection/status` has a `validation` block: `configured`, and when configured `sigma_compiler`,
+  `ingest_delay_seconds` and `samples`. It carries no credential, workspace id, path or query.
+- `detectvalidate.Standard.Validate` refuses format `kql` (result `unvalidated`, no query) unless `Options.AllowRawKQL`
+  is set; only tests set it. Engine and agent already pass Sigma only, so behaviour does not change; the guard keeps
+  "no model-written KQL" true for any later caller.
+- No migration, no new route. Not verified: any real Azure call or real pySigma compile (offline tests only).
 
 ### Fixed: ASM low defects D8, D10, D11, D14 (ADR 0018, issues 220 and 239)
 

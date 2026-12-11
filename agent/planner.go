@@ -225,7 +225,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent, env *dataEnvelo
 			b.WriteString(fmt.Sprintf("\n- The human edited a goal, from \"%s\" to \"%s\" — please adjust exploration directions to the new goal (stop dispatching the old directions if they no longer apply).", ev.OldGoal, ev.NewGoal))
 		case "finding":
 			if env != nil {
-				b.WriteString(fmt.Sprintf("\n- The worker of intent #%d (%s) reported a finding:\n%s", ev.IntentID, intentSummary(ts, ev.IntentID), env.wrap("finding", ev.Detail)))
+				b.WriteString(fmt.Sprintf("\n- The worker of intent #%d (%s) reported a finding:\n%s", ev.IntentID, intentSummary(ts, ev.IntentID), env.wrap("finding", truncFinding(ev.Detail, findingTriggerRunes))))
 			} else {
 				b.WriteString(fmt.Sprintf("\n- The worker of intent #%d (%s) reported a finding: %s", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 			}
@@ -304,6 +304,21 @@ func workerOutput(ts *db.ExplorationStore, id int64) string {
 		out = pick.Summary
 	}
 	return truncOutput(out, 800)
+}
+
+// findingTriggerRunes caps the finding summary a planning trigger carries. The summary is
+// written by a worker from target-influenced content and had no cap, so one finding could
+// fill the planner's input with attacker text. Only the framed (envelope on) path is capped:
+// ARTEX_DATA_ENVELOPE=0 keeps the pre-envelope bytes.
+const findingTriggerRunes = 800
+
+// truncFinding cuts a finding summary to n runes and says where the rest is.
+func truncFinding(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + " …(truncated; full text via list_findings)"
 }
 
 // truncOutput caps a worker-output blob so the trigger context doesn't bloat the

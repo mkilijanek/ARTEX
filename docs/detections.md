@@ -31,8 +31,8 @@ every download is byte-identical to a release without the feature. Stored runs s
 | `ARTEX_DETECTION_CONCURRENCY` | Number of engine runs at once, `1` to `4`. | `2` |
 | `ARTEX_DETECT_*` | The validation backend: workspace, service principal, ingestion delay, samples, proxy, Sigma compiler. See [detection-validation.md](detection-validation.md#configuration). Without them every rule stays `unvalidated`. | off |
 
-`GET /api/detection/status` answers the mode, the concurrency, the model profile a start would use and the queue
-counts. It returns no value from the environment. An engine run is stopped after 10 minutes and one model call of the engine after 120 seconds; the sweep fails an engine run whose claim is older than 20 minutes. These timeouts are the engine's; the `detector` conversation agent is bounded by its agent settings and ends with its conversation, a stop or a server restart.
+`GET /api/detection/status` answers the mode, the concurrency, the model profile a start would use, the queue
+counts and a `validation` block (is a workspace configured, is a Sigma compiler present, the ingestion delay, are samples on). It returns no value from the environment. An engine run is stopped after 10 minutes and one model call of the engine after 120 seconds; the sweep fails an engine run whose claim is older than 20 minutes. These timeouts are the engine's; the `detector` conversation agent is bounded by its agent settings and ends with its conversation, a stop or a server restart.
 
 ## Where a run starts
 
