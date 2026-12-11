@@ -1,0 +1,49 @@
+{
+  "_comment": "Default log source to table and column mapping for scripts/detect/sigma_to_kql.py. It is a starting point written from the public Azure Monitor table schemas and has NOT been checked against any real workspace: the owner's lab must confirm the tables and the column names (docs/detection-validation.md). A log source with no entry here is refused by the compiler, so the rule stays unvalidated. 'match' must equal the rule's logsource exactly (detect.LogSource), 'where' is a fixed predicate the operator owns, 'fields' lists every Sigma field a rule may use for that source.",
+  "logsources": [
+    {
+      "match": {"category": "webserver"},
+      "table": "W3CIISLog",
+      "where": "",
+      "fields": {
+        "c-ip": "cIP", "cs-method": "csMethod", "cs-uri-stem": "csUriStem", "cs-uri-query": "csUriQuery",
+        "cs-user-agent": "csUserAgent", "cs-referer": "csReferer", "cs-host": "csHost", "cs-username": "csUserName",
+        "sc-status": "scStatus", "s-ip": "sIP", "s-port": "sPort"
+      }
+    },
+    {
+      "match": {"category": "waf"},
+      "table": "AzureDiagnostics",
+      "where": "Category == \"ApplicationGatewayFirewallLog\"",
+      "fields": {
+        "c-ip": "clientIp_s", "cs-uri-stem": "requestUri_s", "rule-id": "ruleId_s", "action": "action_s",
+        "message": "Message", "details": "details_message_s", "host": "hostname_s"
+      }
+    },
+    {
+      "match": {"product": "windows", "service": "security"},
+      "table": "SecurityEvent",
+      "where": "",
+      "fields": {
+        "EventID": "EventID", "TargetUserName": "TargetUserName", "SubjectUserName": "SubjectUserName",
+        "IpAddress": "IpAddress", "LogonType": "LogonType", "WorkstationName": "WorkstationName",
+        "Computer": "Computer", "Account": "Account", "Activity": "Activity"
+      }
+    },
+    {
+      "match": {"product": "linux", "service": "auditd"},
+      "table": "Syslog",
+      "where": "",
+      "fields": {"message": "SyslogMessage", "process": "ProcessName", "host": "Computer", "facility": "Facility"}
+    },
+    {
+      "match": {"category": "firewall"},
+      "table": "CommonSecurityLog",
+      "where": "",
+      "fields": {
+        "src_ip": "SourceIP", "dst_ip": "DestinationIP", "dst_port": "DestinationPort", "action": "DeviceAction",
+        "url": "RequestURL", "message": "Message", "activity": "Activity"
+      }
+    }
+  ]
+}
