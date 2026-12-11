@@ -190,7 +190,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	if err != nil {
 		return "", err
 	}
-	s, closeSession, err := newSession(ctx, opts, SessionInfo{Kind: "chat", ID: sessionID, NoaDir: noaSessionDir(c.workDir, "chat-"+sessionID), Emit: func(r db.Activity) {
+	s, closeSession, err := newSession(ctx, opts, SessionInfo{Kind: "chat", Role: chatRole(agentKey), ID: sessionID, NoaDir: noaSessionDir(c.workDir, "chat-"+sessionID), Emit: func(r db.Activity) {
 		if emit != nil {
 			r.Worker = agentKey
 			emit(r)
@@ -217,4 +217,14 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		}
 	})
 	return text, err
+}
+
+// chatRole is the capability role of an ordinary conversation, chosen from the agent key the server resolved (never
+// from the agent row's settings): the finding retest agent is a task-bound role, every other conversation agent is an
+// operator conversation.
+func chatRole(agentKey string) Role {
+	if agentKey == db.FindingRetestAgentKey {
+		return RoleRetest
+	}
+	return RoleChat
 }
