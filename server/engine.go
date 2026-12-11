@@ -384,6 +384,27 @@ func (e *Engine) execContextFor(parent context.Context, taskID string) context.C
 	return c
 }
 
+// completionHolds re-checks, at the moment the task would be persisted as done, that
+// the server-owned completion predicate still holds and that the task was not paused
+// or deleted meanwhile. The planner tool judged it earlier; goals can change between
+// that call and here.
+func (e *Engine) completionHolds(ctx context.Context, t *Task) bool {
+	if e.IsDeleting(t.ID) || e.IsPaused(t.ID) {
+		log.Printf("[planner] task %s completion deferred: task paused or being deleted", t.ID)
+		return false
+	}
+	v, err := t.Store.GoalCompletion(context.WithoutCancel(ctx))
+	if err != nil {
+		log.Printf("[planner] task %s completion deferred: code=store_error", t.ID)
+		return false
+	}
+	if !v.Complete {
+		log.Printf("[planner] task %s completion refused: code=%s open=%d total=%d", t.ID, v.Reason, v.Open, v.Total)
+		return false
+	}
+	return true
+}
+
 // IsPaused reports whether a task is user-paused.
 func (e *Engine) IsPaused(taskID string) bool {
 	v, ok := e.paused.Load(taskID)
@@ -982,6 +1003,10 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		switch {
 		case err != nil && ectx.Err() == nil:
 			log.Printf("[planner] task %s planning error: %v", t.ID, err)
+		case met && !e.completionHolds(ectx, t):
+			// The tool said complete but the server-owned predicate no longer holds
+			// (a goal was added or reopened meanwhile) or the task was paused or
+			// deleted: leave the task as it is; the next round judges the new state.
 		case met:
 			log.Printf("[planner] task %s judged all goals met: %s", t.ID, reason)
 			// All goals met → persist the task state as done (the frontend DTO shows this terminal state first).

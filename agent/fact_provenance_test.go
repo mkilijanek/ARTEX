@@ -15,8 +15,8 @@ import (
 	"github.com/mkilijanek/artex/db"
 )
 
-// Phase D.1, S3 red tests for fact provenance (D5, AC17), on PostgreSQL. They never touch
-// prove_goal: its behaviour is unchanged in D.1 (the refusal is deferred, decision Q8).
+// Phase D.1, S3 red tests for fact provenance (D5, AC17), on PostgreSQL. prove_goal is
+// covered by TestProveGoalUsesFactSource (issue #249) and goal_completion_test.go.
 
 var wantFactSources = []string{"target_response", "tool_output", "third_party_intel", "inference"}
 
@@ -235,20 +235,32 @@ func TestFactRefusalLogContentFree(t *testing.T) {
 	}
 }
 
-// Q8 guard (not the deferred T-FACT-4): prove_goal is untouched in D.1, so a fact of any source still proves a goal.
-func TestProveGoalIgnoresFactSource(t *testing.T) {
+// Issue #249 (Q7/Q8): prove_goal no longer ignores a fact's source. A declared source is
+// still not proof by itself: it counts only together with the server-set origin and an
+// observed confidence (see TestProveGoalEvidenceEligibility). inference never proves.
+func TestProveGoalUsesFactSource(t *testing.T) {
 	ts := factFixture(t)
-	tsx := NewToolSet(ts, "planner")
+	worker := NewToolSet(ts, "worker-1")
+	planner := NewToolSet(ts, "planner")
 	for _, src := range wantFactSources {
 		t.Run(src, func(t *testing.T) {
-			fact := recordedFactID(t, recordFactCall(t, tsx, `{"summary":"proof by `+src+`","confidence":"observed","source":"`+src+`"}`))
+			fact := recordedFactID(t, recordFactCall(t, worker, `{"summary":"proof by `+src+`","confidence":"observed","source":"`+src+`"}`))
 			goal, err := ts.AddNode(db.KindGoal, map[string]any{"summary": "goal " + src}, 5, "open", "planner", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			res, err := tsx.proveGoal().Call(t.Context(), json.RawMessage(fmt.Sprintf(`{"goal_id":%d,"evidence_id":%d}`, goal, fact)), nil)
-			if err != nil || res.IsError || !strings.Contains(res.Flatten(), "marked met") {
-				t.Fatalf("prove_goal with a %s fact: err=%v %q", src, err, res.Flatten())
+			res, err := planner.proveGoal().Call(t.Context(), json.RawMessage(fmt.Sprintf(`{"goal_id":%d,"evidence_id":%d}`, goal, fact)), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if src == "inference" {
+				if !res.IsError || !strings.Contains(res.Flatten(), "evidence_ineligible") {
+					t.Fatalf("an inference fact proved a goal: %q", res.Flatten())
+				}
+				return
+			}
+			if res.IsError || !strings.Contains(res.Flatten(), "marked met") {
+				t.Fatalf("prove_goal with a %s fact: %q", src, res.Flatten())
 			}
 		})
 	}
