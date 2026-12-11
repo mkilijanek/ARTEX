@@ -277,7 +277,8 @@ deliberate and stays the default: the notification address is admin-configured, 
 otherwise aim it at the metadata endpoint or another local service and read the start of the answer from the delivery
 history. The check runs at dial time, so a name that resolves to a local address after configuration is caught too;
 private (RFC 1918) addresses are allowed, since an intranet Mattermost or relay is the usual use. The refusal message
-names the variable. Nothing in the ASM path widens this: the summary uses the same channels and the same guard.
+names the variable. Under Docker `127.0.0.1` is the container itself; a receiver on the host is reached at a private
+gateway address (for example `host.docker.internal`), which needs no opt-in. Nothing in the ASM path widens this: the summary uses the same channels and the same guard.
 
 ## 9. UI changes
 

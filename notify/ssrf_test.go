@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -222,9 +223,9 @@ func TestEmailDialGuardAllowsLoopbackWhenOptedIn(t *testing.T) {
 // even though the address passed configuration-time validation, which only sees
 // literals. Opting in with ARTEX_NOTIFY_ALLOW_LOCAL=1 is the only way through.
 func TestWebhookDialGuardCoversNameResolvingToLoopback(t *testing.T) {
-	var hits int
+	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		hits++
+		hits.Add(1)
 		w.WriteHeader(200)
 	}))
 	defer srv.Close()
@@ -240,15 +241,15 @@ func TestWebhookDialGuardCoversNameResolvingToLoopback(t *testing.T) {
 
 	t.Setenv(AllowLocalTargetsEnv, "")
 	_, err = (webhookChannel{}).Send(context.Background(), cfg, singleMsg())
-	if err == nil || hits != 0 {
-		t.Fatalf("delivery to a name resolving to loopback must be refused by default (err=%v, hits=%d)", err, hits)
+	if err == nil || hits.Load() != 0 {
+		t.Fatalf("delivery to a name resolving to loopback must be refused by default (err=%v, hits=%d)", err, hits.Load())
 	}
 	if !strings.Contains(err.Error(), AllowLocalTargetsEnv) {
 		t.Errorf("the refusal should name the opt-in: %v", err)
 	}
 
 	t.Setenv(AllowLocalTargetsEnv, "1")
-	if _, err := (webhookChannel{}).Send(context.Background(), cfg, singleMsg()); err != nil || hits != 1 {
-		t.Fatalf("delivery must work once opted in (err=%v, hits=%d)", err, hits)
+	if _, err := (webhookChannel{}).Send(context.Background(), cfg, singleMsg()); err != nil || hits.Load() != 1 {
+		t.Fatalf("delivery must work once opted in (err=%v, hits=%d)", err, hits.Load())
 	}
 }
