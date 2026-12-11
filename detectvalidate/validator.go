@@ -204,6 +204,10 @@ type Options struct {
 	SampleRows int
 	// NoisyThreshold: clean baseline hits above this make a rule noisy (default 0).
 	NoisyThreshold int
+	// AllowRawKQL lets Validate run a Request of format "kql" as it is. It is off in every production path: the
+	// epic's decision is that only server-checked Sigma is compiled and run, and no model-written KQL ever is. The
+	// tests set it to exercise the query logic without a compiler.
+	AllowRawKQL bool
 	// Liveness maps a data source to a KQL query that selects any row of its table (for example "W3CIISLog"). It
 	// is operator configuration, checked with ValidateKQL, and run over the attack window only.
 	Liveness map[string]string
@@ -241,6 +245,21 @@ func NewStandard(c SigmaCompiler, q QueryClient, o Options) *Standard {
 }
 
 func (s *Standard) Enabled() bool { return s.Client != nil }
+
+// Status is what an operator may see about the validation backend: whether it is configured and which optional
+// parts exist. It carries no credential, workspace id, path or query.
+type Status struct {
+	Configured         bool `json:"configured"`
+	SigmaCompiler      bool `json:"sigma_compiler"`
+	IngestDelaySeconds int  `json:"ingest_delay_seconds"`
+	Samples            bool `json:"samples"`
+}
+
+// Status reports the configuration the validator runs with.
+func (s *Standard) Status() Status {
+	_, none := s.Compiler.(UnavailableCompiler)
+	return Status{Configured: s.Enabled(), SigmaCompiler: !none, IngestDelaySeconds: int(s.Opt.MinAge / time.Second), Samples: s.Opt.SampleRows > 0}
+}
 
 func unval(reason string) Result { return Result{Validation: Unvalidated, Reason: reason} }
 
@@ -322,6 +341,10 @@ func (s *Standard) Validate(ctx context.Context, req Request) Result {
 	var kql string
 	switch req.Format {
 	case FormatKQL:
+		if !s.Opt.AllowRawKQL {
+			res.Validation, res.Reason = Unvalidated, "unsupported format for validation (only sigma is compiled and run)"
+			return res
+		}
 		kql = strings.TrimSpace(req.Body)
 	case FormatSigma:
 		k, cerr := s.Compiler.Compile(ctx, req.Body)
@@ -339,7 +362,7 @@ func (s *Standard) Validate(ctx context.Context, req Request) Result {
 		}
 		kql = k
 	default:
-		res.Validation, res.Reason = Unvalidated, "unsupported format for validation (only sigma and kql)"
+		res.Validation, res.Reason = Unvalidated, "unsupported format for validation (only sigma is compiled and run)"
 		return res
 	}
 	res.CompiledQuery = kql
