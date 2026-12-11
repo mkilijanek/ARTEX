@@ -12,3 +12,19 @@ func WithDetectionValidator(v detectvalidate.Validator) Option {
 
 // DetectionValidator returns the validator, or nil when validation is off.
 func (s *Server) DetectionValidator() detectvalidate.Validator { return s.detectValidator }
+
+// detectionValidationStatus is the "validation" block of GET /api/detection/status: whether a validation workspace
+// is configured and which optional parts exist. It never carries a credential, an id, a path or a query. A validator
+// that cannot report its parts (a test double) is shown as configured when it says it is enabled.
+func (s *Server) detectionValidationStatus() map[string]any {
+	v := s.detectValidator
+	if v == nil || !v.Enabled() {
+		return map[string]any{"configured": false}
+	}
+	if r, ok := v.(interface{ Status() detectvalidate.Status }); ok {
+		st := r.Status()
+		return map[string]any{"configured": st.Configured, "sigma_compiler": st.SigmaCompiler,
+			"ingest_delay_seconds": st.IngestDelaySeconds, "samples": st.Samples}
+	}
+	return map[string]any{"configured": true}
+}
