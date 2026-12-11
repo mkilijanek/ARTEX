@@ -4,14 +4,14 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
-### Changed: detection validation reports its state and accepts Sigma only (issue 90, part of epic 87)
+### Added: Cybench headline-candidate adapter and suites manifest for the benchmark (issue 8)
 
-- `GET /api/detection/status` has a `validation` block: `configured`, and when configured `sigma_compiler`,
-  `ingest_delay_seconds` and `samples`. It carries no credential, workspace id, path or query.
-- `detectvalidate.Standard.Validate` refuses format `kql` (result `unvalidated`, no query) unless `Options.AllowRawKQL`
-  is set; only tests set it. Engine and agent already pass Sigma only, so behaviour does not change; the guard keeps
-  "no model-written KQL" true for any later caller.
-- No migration, no new route. Not verified: any real Azure call or real pySigma compile (offline tests only).
+- `scripts/benchmark/suites/manifest.json` and `suites.py` record the candidate public suites (source, licence, pinned
+  sha, selection, contamination notes, task list with an owner `approved` switch), with Cybench as candidate and
+  CyberGym rejected for now (memory-safety PoC lane, 130 to 240 GB). No suite data is stored in the repo.
+- `scripts/benchmark/cybench.py` and `run_bench.py --corpus-type cybench` run one approved Cybench web task as a local
+  container (flag oracle, tier `headline`, results stamped `flag_static` because the upstream flag is public).
+  Offline tests `test_cybench.py` run in CI. No Cybench task has been built or run yet.
 
 ### Added: Signal as a chat bot transport (issue 9, ADR 0017 phases S2 to S4, one-to-one chats only)
 
@@ -84,6 +84,15 @@ All notable changes to this project are documented in this file. The format is b
   `rollback-drop-5008.sql`; see docs/schema-upgrade.md.
 - Not included: finding assignee (issue 78); the design's defence-in-depth "initiating principal" check inside the
   platform tools; a model's tool-call arguments for platform tools stay visible in shared conversations.
+
+### Changed: detection validation reports its state and accepts Sigma only (issue 90, part of epic 87)
+
+- `GET /api/detection/status` has a `validation` block: `configured`, and when configured `sigma_compiler`,
+  `ingest_delay_seconds` and `samples`. It carries no credential, workspace id, path or query.
+- `detectvalidate.Standard.Validate` refuses format `kql` (result `unvalidated`, no query) unless `Options.AllowRawKQL`
+  is set; only tests set it. Engine and agent already pass Sigma only, so behaviour does not change; the guard keeps
+  "no model-written KQL" true for any later caller.
+- No migration, no new route. Not verified: any real Azure call or real pySigma compile (offline tests only).
 
 ### Fixed: ASM low defects D8, D10, D11, D14 (ADR 0018, issues 220 and 239)
 
