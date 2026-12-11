@@ -78,6 +78,17 @@ All notable changes to this project are documented in this file. The format is b
   the rows came back in heap order, so the `parents` list of an intent in the overview prompt could differ between two
   identical runs (same bytes, different order). This made the replay gate test `TestVariantTable` fail now and then.
 
+### Fixed: automatic detection retry follows the owner's decision (issue 92, part of epic 87)
+
+- **Retry mode now retries.** With `detection_auto_retry` on, the scheduler starts the next automatic attempt 15 minutes
+  after a failed attempt (or one stopped by a restart), up to 3 attempts per finding. Before, a retry happened only when a
+  further reproduced retest triggered it, with a cap of 10 and no delay. Default (retry off) is unchanged: block.
+- **A stop by an operator, a finding triaged away or a deleted session is never retried**, nor is a completed run
+  (also with a telemetry gap or no validation). Before, an operator stop counted like a failure.
+- The Automatic detections card and the "attempt n of 3" label say so. New `docs/detections.md` section "Automatic
+  trigger and retry".
+- No migration, no new route. The delay (15 minutes) and the cap (3) are constants, not settings.
+
 ### Added: export of the coverage graph and of the assets views
 
 - The task Asset coverage graph has an Export menu: CSV (one file, `record_type` column = `node` or `edge`), JSON

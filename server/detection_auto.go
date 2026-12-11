@@ -45,9 +45,19 @@ const (
 	detectionAutoRetestSettle = 2 * time.Second
 	detectionAutoRetestBatch  = 200
 
+	// Retry mode (issue 92, owner decision of 2026-11-20): at most detectionAutoRetryMax automatic attempts per
+	// finding, detectionAutoRetryDelay between the end of one attempt and the next. Fixed values, not settings (see
+	// docs/detections.md); a run an operator stopped, a finding triaged away and a completed run are never retried.
+	detectionAutoRetryMax   = 3
+	detectionAutoRetryBatch = 20
+
 	// detectionIngestDelayDefault applies when validation is configured but the validator does not name its delay.
 	detectionIngestDelayDefault = 10 * time.Minute
 )
+
+// detectionAutoRetryDelay is the wait between the end of a failed automatic attempt and the next one (a variable for
+// the test).
+var detectionAutoRetryDelay = 15 * time.Minute
 
 // detectionAutoTickBudget is how long one scheduler tick spends on starting runs before it hands the rest of a
 // burst of findings to the next tick (a variable for the test).
@@ -143,7 +153,7 @@ func (s *Server) startAutoDetection(findingID int64, subject string, retry bool)
 		return false
 	}
 	_, _, made, err := pg.CreateFindingDetection(ctx, db.CreateDetectionInput{
-		FindingID: findingID, Path: "engine", TriggerKind: "auto", AutoNext: true, AutoRetry: retry,
+		FindingID: findingID, Path: "engine", TriggerKind: "auto", AutoNext: true, AutoRetry: retry, AutoMaxAttempts: detectionAutoRetryMax,
 		StartedByKind: "system", StartedBySubject: subject, NotBefore: s.autoNotBefore(time.Now()),
 	})
 	var limit *db.DetectionLimitError
@@ -162,6 +172,36 @@ func (s *Server) startAutoDetection(findingID int64, subject string, retry bool)
 		s.det.notify()
 	}
 	return made
+}
+
+// autoDetectRetries is the retry half: with detection_auto_retry on and an automatic mode on, a finding whose latest
+// automatic attempt failed (or was stopped by a restart) gets the next attempt after detectionAutoRetryDelay, up to
+// detectionAutoRetryMax attempts. The default (retry off) blocks: a failed attempt stays the only one. Each start goes
+// through the same transaction as the first one, so the active-run and attempt rules hold, and a failure to start
+// one finding is logged and does not stop the others or the scheduler.
+func (sc *Scheduler) autoDetectRetries() {
+	s := sc.s
+	if !s.detectionAutoLive() {
+		return
+	}
+	cfg := s.detectionAutoConfig()
+	if !cfg.Retry || (!cfg.Creation && !cfg.AfterRetest) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, detectionAutoStartTimeout)
+	defer cancel()
+	ids, err := sc.pg.DetectionAutoRetryCandidates(ctx, detectionAutoRetryDelay, detectionAutoRetryMax, detectionAutoRetryBatch)
+	if err != nil {
+		log.Printf("[detect] automatic retry could not read the candidates")
+		return
+	}
+	subject := settingDetectionAuto
+	if cfg.AfterRetest {
+		subject = settingDetectionAutoAfterRetest
+	}
+	for _, id := range ids {
+		s.startAutoDetection(id, subject, true)
+	}
 }
 
 // autoDetectFinding is the finding half of the trigger, called by the scheduler for one event of the shared

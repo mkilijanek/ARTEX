@@ -4,8 +4,10 @@
 
 export const DETECTION_AUTO_MAX_MIN = 1;
 export const DETECTION_AUTO_MAX_LIMIT = 4;
-// Hard cap of automatic attempts per finding (the server numbers them 1 to 10).
-export const DETECTION_AUTO_ATTEMPT_CAP = 10;
+// Cap of automatic attempts per finding in retry mode (the server numbers them 1 to 3) and the wait before the next
+// attempt after a failure. Both are fixed in the server (detectionAutoRetryMax, detectionAutoRetryDelay).
+export const DETECTION_AUTO_ATTEMPT_CAP = 3;
+export const DETECTION_AUTO_RETRY_DELAY_MINUTES = 15;
 
 // parseAutoMax returns the concurrency as an integer in 1 to 4, or null when the text is not one.
 export function parseAutoMax(text: string): number | null {
@@ -48,7 +50,7 @@ export function autoModeNote(s: DetectionAutoFlags): string {
   return note;
 }
 
-// autoAttemptLabel is the "attempt n of 10" text of an automatic run; "" for a manual run or no attempt number.
+// autoAttemptLabel is the "attempt n of 3" text of an automatic run; "" for a manual run or no attempt number.
 export function autoAttemptLabel(run: { trigger_kind: string; auto_attempt?: number | null }): string {
   if (run.trigger_kind !== "auto") return "";
   const n = run.auto_attempt ?? 0;
