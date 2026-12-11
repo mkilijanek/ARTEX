@@ -47,8 +47,8 @@ func loadReference(t *testing.T) []string {
 // finding_detections, detection_rules, detection_steps and detection_query_results (migration 5003,
 // docs/detector-plan.md section 5), and the two tables signal_sidecar_config and signal_sidecar_status (migration 5004),
 // which come with exactly one view, signal_sidecar_config_v, and the two tables chat_bridges and chat_bridge_chats
-// (migration 5005), and the three tables asm_schedules, asm_runs and asm_run_artifacts (migration 5007), the table users (migration 5008), and the table chat_bridge_approvals (migration 5009).
-const expectedTables = 72
+// (migration 5005), and the three tables asm_schedules, asm_runs and asm_run_artifacts (migration 5007), the table users (migration 5008), the table chat_bridge_approvals (migration 5009), and the table finding_assignment_events (migration 5010).
+const expectedTables = 73
 
 // AC2: startup on an empty database succeeds and the catalog listing equals the
 // committed reference.

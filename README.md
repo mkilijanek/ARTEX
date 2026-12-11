@@ -402,6 +402,10 @@ On first start, the new backend pre-creates an editable "Vulnerability Retest" (
 
 Each vulnerability can carry an optional "Ticket ID" that points to an external ticketing system (one line of text, up to 128 characters, no format rule). Click the field in the Status card of the vulnerability details to edit it: Enter or leaving the field saves, Esc cancels, and an empty value clears it. The value is shown in the vulnerability list, included in JSON, CSV and Markdown exports and in task archives, and is never sent to agents or models or included in outgoing notifications. The API field is `ticket_id` on `PATCH /api/exploration/findings/{id}`.
 
+### Finding assignee
+
+A vulnerability can be assigned to one of the accounts of this installation. In the Status card of the vulnerability details pick an account, choose "Unassigned" to clear it, or press "Assign to me"; an inherited finding is read-only there. The list has an Assignee column and an "Assigned to me" filter. Findings are shared between accounts, so any signed-in account may assign any finding to any active account; every change is recorded with the account that made it. When an account is disabled or deleted its findings become unassigned (the Users page tells how many), and enabling it again does not restore them. The assignee is shown in the exports and never sent to agents, models or notifications. The API field is `assignee_id` (a number, a numeric string, or `null` to clear; absent leaves it alone) on `PATCH /api/exploration/findings/{id}`, the picker is `GET /api/options/users`, and the list filter is `assignee=me` or `assignee=<account id>`.
+
 ### Finding comments
 
 The "Comments" panel in the vulnerability details lets analysts add plain-text, append-only notes. Comments are attributed to the signed-in operator account, are kept across retests and status changes, travel with task archives, and are never sent to agents or included in exports. See [docs/finding-comments.md](docs/finding-comments.md) for the API, limits and rollback notes.

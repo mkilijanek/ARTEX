@@ -554,7 +554,8 @@ func (s *ReportSnapshot) Findings() ([]DBFinding, error) {
 	err := s.each("read findings", `
 SELECT f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary, f.evidence, f.worker,
        f.asset_ids::text, COALESCE(f.status, 'pending'), f.report, f.created_at, f.evidence_version, f.report_evidence_version,
-       (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id = f.id), f.ticket_id
+       (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id = f.id), f.ticket_id,
+       COALESCE((SELECT COALESCE(NULLIF(u.display_name, ''), u.username) FROM users u WHERE u.id = f.assignee_id), '')
   FROM findings f
  WHERE f.task_id = $1
  ORDER BY CASE lower(f.severity) WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, f.id`,
@@ -563,7 +564,7 @@ SELECT f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity
 			var task, node sql.NullInt64
 			var assets string
 			if err := r.Scan(&f.ID, &task, &node, &f.VulnClass, &f.Name, &f.Severity, &f.Summary, &f.Evidence, &f.Worker,
-				&assets, &f.Status, &f.Report, &f.CreatedAt, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TicketID); err != nil {
+				&assets, &f.Status, &f.Report, &f.CreatedAt, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TicketID, &f.AssigneeName); err != nil {
 				return s.scanErr("read findings", err)
 			}
 			f.TaskID, f.NodeID = nullInt64Ptr(task), nullInt64Ptr(node)

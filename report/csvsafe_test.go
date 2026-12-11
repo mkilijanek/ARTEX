@@ -319,14 +319,14 @@ func TestOLD_FindingsCSV(t *testing.T) {
 	if len(recs) != 2 {
 		t.Fatalf("rows: %d", len(recs))
 	}
-	hdr := []string{"ID", "Name", "Class", "Severity", "Status", "Task", "Found At", "Summary", "Traffic Evidence Count", "Traffic Evidence IDs", "Ticket ID"}
+	hdr := []string{"ID", "Name", "Class", "Severity", "Status", "Task", "Found At", "Summary", "Traffic Evidence Count", "Traffic Evidence IDs", "Ticket ID", "Assignee"}
 	for i, h := range hdr {
 		if recs[0][i] != h {
 			t.Errorf("header %d = %q", i, recs[0][i])
 		}
 	}
 	row := recs[1]
-	want := []string{"7", "'=HYPERLINK(\"http://example.com\")", "xss", "high", "confirmed", "'+task", "2025-05-06 07:08:09", "'@sum", "2", "11,12", "'-T1"}
+	want := []string{"7", "'=HYPERLINK(\"http://example.com\")", "xss", "high", "confirmed", "'+task", "2025-05-06 07:08:09", "'@sum", "2", "11,12", "'-T1", ""}
 	if len(row) != len(want) {
 		t.Fatalf("cols %d", len(row))
 	}

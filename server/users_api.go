@@ -52,6 +52,7 @@ func (s *Server) registerAccountRoutes(rt *router) {
 	rt.Route("GET /api/options/llm-profiles", routeAny, s.optionsLLMProfiles)
 	rt.Route("GET /api/options/agents", routeAny, s.optionsAgents)
 	rt.Route("GET /api/options/summary", routeAny, s.optionsSummary)
+	rt.Route("GET /api/options/users", routeAny, s.optionsUsers)
 }
 
 // isolationStatus is the tool isolation status; a variable so tests can set it (it is never enforced in CI).
@@ -323,18 +324,19 @@ func (s *Server) usersPatch(w http.ResponseWriter, r *http.Request) {
 	var u *db.User
 	var err error
 	ended := 0
+	var unassigned int64
 	if req.Disabled != nil {
 		if id == p.ID {
 			s.usersFail(w, "patch", db.ErrUserProtected)
 			return
 		}
-		if u, err = pg.SetDisabled(r.Context(), id, *req.Disabled); err != nil {
+		if u, unassigned, err = pg.SetDisabled(r.Context(), p.ID, id, *req.Disabled); err != nil {
 			s.usersFail(w, "patch", err)
 			return
 		}
 		if *req.Disabled {
 			ended = s.endSessions(id)
-			log.Printf("[users] disabled id=%d by id=%d sessions_ended=%d", id, p.ID, ended)
+			log.Printf("[users] disabled id=%d by id=%d sessions_ended=%d findings_unassigned=%d", id, p.ID, ended, unassigned)
 		} else {
 			log.Printf("[users] enabled id=%d by id=%d", id, p.ID)
 		}
@@ -346,7 +348,7 @@ func (s *Server) usersPatch(w http.ResponseWriter, r *http.Request) {
 		}
 		log.Printf("[users] renamed id=%d by id=%d", id, p.ID)
 	}
-	writeJSON(w, 200, map[string]any{"user": toUserDTO(u), "sessions_ended": ended})
+	writeJSON(w, 200, map[string]any{"user": toUserDTO(u), "sessions_ended": ended, "findings_unassigned": unassigned})
 }
 
 // POST /api/users/{id}/password — resets an analyst's password: a temporary one the administrator types or the server
@@ -412,11 +414,12 @@ func (s *Server) usersDelete(w http.ResponseWriter, r *http.Request) {
 		s.usersFail(w, "delete", db.ErrUserProtected)
 		return
 	}
-	if _, err := pg.DeleteUser(r.Context(), id); err != nil {
+	_, unassigned, err := pg.DeleteUser(r.Context(), p.ID, id)
+	if err != nil {
 		s.usersFail(w, "delete", err)
 		return
 	}
 	ended := s.endSessions(id)
-	log.Printf("[users] deleted id=%d by id=%d sessions_ended=%d", id, p.ID, ended)
-	writeJSON(w, 200, map[string]any{"ok": true, "sessions_ended": ended})
+	log.Printf("[users] deleted id=%d by id=%d sessions_ended=%d findings_unassigned=%d", id, p.ID, ended, unassigned)
+	writeJSON(w, 200, map[string]any{"ok": true, "sessions_ended": ended, "findings_unassigned": unassigned})
 }

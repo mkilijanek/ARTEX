@@ -488,6 +488,19 @@ export interface FindingAsset {
   label: string;
 }
 
+// FindingAssignee is the account a finding is assigned to: the immutable account id and the display name.
+export interface FindingAssignee {
+  id: string;
+  name: string;
+}
+
+// AssigneeOption is one entry of the assignee picker (active accounts only); is_me marks the signed-in account.
+export interface AssigneeOption {
+  id: string;
+  name: string;
+  is_me: boolean;
+}
+
 export interface Finding {
   traffic_count?: number;
   evidence_version?: number;
@@ -500,6 +513,7 @@ export interface Finding {
   severity: Severity;
   status: FindingStatus;
   ticket_id: string; // external ticket reference (Jira, ServiceNow, ...); empty string when unset
+  assignee?: FindingAssignee | null; // account the finding is assigned to; null or absent when unassigned
   detection_summary?: DetectionSummary; // latest detection run; absent when the finding has none
   summary: string;
   evidence: string;
@@ -582,6 +596,7 @@ export interface FindingQuery {
   query?: string;
   sort?: "severity" | "time";
   detection?: DetectionFilter; // state of the latest detection run
+  assignee?: "all" | "me"; // "me" = only the findings assigned to the signed-in account (the server resolves it)
   // asset tree node key; selecting a node selects its whole subtree. Empty = no asset filter.
   assetScope?: string;
 }

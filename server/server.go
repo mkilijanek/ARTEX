@@ -2202,7 +2202,7 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		}
 		page := findingPaginationParam(q.Get("page"), 1, 0)
 		limit := findingPaginationParam(q.Get("limit"), 20, 200)
-		fs, total, err := s.m.pg.ListFindingsPage(findingFilterFromQuery(q), page, limit)
+		fs, total, err := s.m.pg.ListFindingsPage(findingFilterFromRequest(r), page, limit)
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -2401,7 +2401,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 	case "all":
 		// empty filter = no conditions added.
 	case "filtered", "":
-		filter = findingFilterFromQuery(q)
+		filter = findingFilterFromRequest(r)
 	default:
 		writeErr(w, 400, "bad scope: "+scope)
 		return
@@ -2557,13 +2557,15 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		Name      *string `json:"name"`
 		VulnClass *string `json:"vulnclass"`
 		TicketID  *string `json:"ticket_id"`
+		// Assignee is tri-state (absent / null / id), see optionalAssignee. A smuggled assignee_username or role is ignored.
+		Assignee optionalAssignee `json:"assignee_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
-	if body.Status == nil && body.Severity == nil && body.Name == nil && body.VulnClass == nil && body.TicketID == nil {
-		writeErr(w, 400, "nothing to update: provide status/severity/name/vulnclass/ticket_id")
+	if body.Status == nil && body.Severity == nil && body.Name == nil && body.VulnClass == nil && body.TicketID == nil && !body.Assignee.Set {
+		writeErr(w, 400, "nothing to update: provide status/severity/name/vulnclass/ticket_id/assignee_id")
 		return
 	}
 	// Validated before any write so a bad ticket id cannot leave a half-applied request.
@@ -2576,11 +2578,20 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if body.Status != nil && !db.ValidFindingStatus(*body.Status) {
+		writeErr(w, 400, "bad status: "+*body.Status)
+		return
+	}
+	if body.Severity != nil && !db.ValidSeverity(*body.Severity) {
+		writeErr(w, 400, "bad severity: "+*body.Severity)
+		return
+	}
+	// The assignee goes first, after every field that can be refused by value has been checked: a refused assignee
+	// (inactive account, inherited finding, no such finding) must leave status and the rest untouched.
+	if body.Assignee.Set && !s.applyAssigneePatch(w, r, id, body.Assignee) {
+		return
+	}
 	if body.Status != nil {
-		if !db.ValidFindingStatus(*body.Status) {
-			writeErr(w, 400, "bad status: "+*body.Status)
-			return
-		}
 		// Use the notifying variant: the status update and the "status-change push event" land in the same transaction,
 		// avoiding a window where the status changed but the push event was lost. Event-registration failure does not affect the status update,
 		// so it is only logged, not reported to the caller.

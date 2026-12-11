@@ -78,6 +78,9 @@ func TestMigrationChatBridgeApprovalsDropRecipeIsGuardedAndReversible(t *testing
 	tmp := dbtest.TempDatabase(t, dbtest.RequireServer(t), "cbadrop")
 	d := startup(t, tmp.DSN)
 	requireEmbeddedLedger(t, readLedger(t, d.DB))
+	// 5010 is newer than 5009: its recipe runs first and the 5009 recipe refuses while 5010 is on record.
+	requireGuardRefusal(t, "5009 with 5010 on record", rollbackRunScript(t, d.DB, rollbackDropChatBridgeApprovalsFile), "5009 is not the newest fork migration")
+	dropAssigneeMigrationIfRecorded(t, d)
 	ctx := context.Background()
 	embedded := readLedger(t, d.DB)
 

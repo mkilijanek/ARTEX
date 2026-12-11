@@ -200,6 +200,7 @@ any GET /api/llm/records/tasks
 any GET /api/options/agents
 any GET /api/options/llm-profiles
 any GET /api/options/summary
+any GET /api/options/users
 any GET /api/report
 any GET /api/side-questions/{requestID}/events
 any GET /api/stats

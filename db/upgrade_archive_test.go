@@ -82,7 +82,9 @@ var archiveKnownRestoreDiffs = []string{
 // exactly, as it does archiveKnownRestoreDiffs.
 //   - findings.ticket_id: added by db/schema.sql:1149 (startup).
 //   - intercept_pending.approver_ref and decided_via: added by migration 5006 (startup).
+//   - findings.assignee_id: added by migration 5010 (startup); NULL for every restored finding of an older package.
 var archiveKnownUpgradeDiffs = []string{
+	"table findings: column assignee_id added",
 	"table findings: column ticket_id added",
 	"table intercept_pending: column approver_ref added",
 	"table intercept_pending: column decided_via added",
@@ -139,8 +141,17 @@ func TestUpgradeArchiveRestoresAfterSchemaUpgrade(t *testing.T) {
 	if _, err := conn.ExecContext(ctx, archiveFindingCommentsDDL(t)); err != nil {
 		t.Fatalf("create the temporary finding_comments failed (%s)", dbtest.AtomicErrorSummary(err))
 	}
+	// The findings snapshot of the current code also names users and findings.assignee_id (migrations 5008 and
+	// 5010), which the r0509 shape lacks: both exist for the duration of the snapshot only, and the two keys are
+	// removed from the package afterwards, which is what a package of an older binary looks like.
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE users (id BIGINT PRIMARY KEY, username TEXT); ALTER TABLE findings ADD COLUMN assignee_id BIGINT`); err != nil {
+		t.Fatalf("create the temporary users table failed (%s)", dbtest.AtomicErrorSummary(err))
+	}
 	var llmRecords bytes.Buffer
 	snapshot, err := old.SnapshotTaskArchiveWithLLMRecords(archiveTaskID, &llmRecords)
+	if _, dropErr := conn.ExecContext(ctx, `ALTER TABLE findings DROP COLUMN assignee_id; DROP TABLE users`); dropErr != nil {
+		t.Fatalf("drop the temporary users table failed (%s)", dbtest.AtomicErrorSummary(dropErr))
+	}
 	if _, dropErr := conn.ExecContext(ctx, `DROP TABLE finding_comments`); dropErr != nil {
 		t.Fatalf("drop the temporary finding_comments failed (%s)", dbtest.AtomicErrorSummary(dropErr))
 	}
@@ -153,6 +164,7 @@ func TestUpgradeArchiveRestoresAfterSchemaUpgrade(t *testing.T) {
 	if rawRowCount(snapshot.Tables["finding_comments"]) != 0 {
 		t.Fatal("the temporary finding_comments table was not empty")
 	}
+	snapshot.Tables["findings"] = withoutJSONKeys(t, snapshot.Tables["findings"], "assignee_id", "assignee_username")
 	delete(snapshot.Tables, "finding_comments")
 	delete(snapshot.DataCounts, "finding_comments")
 	if bytes.Contains(snapshot.Tables["findings"], []byte(`"ticket_id"`)) {
@@ -324,4 +336,23 @@ func TestUpgradeArchiveColumnsSurviveUpgrade(t *testing.T) {
 	if violations := dbtest.ArchiveColumnGuard(oldCols, curCols, archiveRestoreDefaults); len(violations) > 0 {
 		t.Errorf("archived columns are not compatible with packages of the r0509 shape:\n  %s", strings.Join(violations, "\n  "))
 	}
+}
+
+// withoutJSONKeys removes the named keys from every object of a JSON array of objects.
+func withoutJSONKeys(t *testing.T, raw json.RawMessage, keys ...string) json.RawMessage {
+	t.Helper()
+	var rows []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		for _, k := range keys {
+			delete(r, k)
+		}
+	}
+	out, err := json.Marshal(rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }

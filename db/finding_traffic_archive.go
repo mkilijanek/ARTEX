@@ -110,3 +110,61 @@ func normalizeArchivedFindingTicketIDs(raw json.RawMessage) (json.RawMessage, er
 	}
 	return json.Marshal(rows)
 }
+
+// normalizeArchivedFindingAssignees keeps an archived finding's assignee only when the account still exists here and is
+// active, and the snapshot's assignee_username matches that account's name. Account ids are stable only inside one
+// instance, so id and name must both match; anything else (the account is disabled or deleted, or the archive comes
+// from another instance, or it has no assignee_username) restores the finding unassigned instead of violating the
+// foreign key, which would fail the whole restore, or assigning it to a stranger. The accounts read are locked FOR SHARE
+// so that a concurrent disable cannot slip between this check and the insert. It returns the number of findings that
+// lost their assignee, for one warning.
+func normalizeArchivedFindingAssignees(tx *sql.Tx, raw json.RawMessage) (json.RawMessage, int, error) {
+	rows, err := decodeArchiveRows(raw)
+	if err != nil {
+		return nil, 0, err
+	}
+	var ids []int64
+	for _, row := range rows {
+		if id, ok := jsonInt64(row["assignee_id"]); ok && id > 0 {
+			ids = append(ids, id)
+		}
+	}
+	active := map[int64]string{}
+	if len(ids) > 0 {
+		idsJSON, _ := json.Marshal(ids)
+		q, err := tx.Query(`SELECT id, username FROM users WHERE id IN (SELECT jsonb_array_elements_text($1::jsonb)::bigint) AND disabled_at IS NULL AND deleted_at IS NULL FOR SHARE`, string(idsJSON))
+		if err != nil {
+			return nil, 0, err
+		}
+		for q.Next() {
+			var id int64
+			var name string
+			if err := q.Scan(&id, &name); err != nil {
+				q.Close()
+				return nil, 0, err
+			}
+			active[id] = name
+		}
+		if err := q.Err(); err != nil {
+			q.Close()
+			return nil, 0, err
+		}
+		q.Close()
+	}
+	dropped := 0
+	for _, row := range rows {
+		id, ok := jsonInt64(row["assignee_id"])
+		name, _ := row["assignee_username"].(string)
+		delete(row, "assignee_username")
+		if !ok || id <= 0 {
+			row["assignee_id"] = nil
+			continue
+		}
+		if want, found := active[id]; !found || name == "" || want != name {
+			row["assignee_id"] = nil
+			dropped++
+		}
+	}
+	out, err := json.Marshal(rows)
+	return out, dropped, err
+}

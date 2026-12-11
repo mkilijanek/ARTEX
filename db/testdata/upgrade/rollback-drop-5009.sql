@@ -8,7 +8,7 @@
 -- the list of chats that may decide approvals, the excerpt setting and the per-bridge approval key; the bridges, their
 -- allowlists and the decisions already recorded on intercept_pending (decided_via, approver_ref) stay. After this, no chat
 -- can decide a request: the web page and the request timeouts are unaffected.
--- Order of the recipes on a database this release started: this file first, then rollback-drop-5008.sql, then
+-- Order of the recipes on a database this release started: rollback-drop-5010.sql first (this file refuses while 5010 is recorded), then this file, then rollback-drop-5008.sql, then
 -- rollback-drop-5007.sql, then rollback-drop-5006.sql, then rollback-drop-5005.sql, then rollback-drop-5004.sql, then
 -- rollback-drop-5003.sql, then rollback-drop-5002.sql, then rollback-0004-index.sql, then rollback-cleanup-ledger.sql
 -- (each of those refuses while 5009 is recorded).

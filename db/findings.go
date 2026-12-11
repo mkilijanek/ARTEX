@@ -39,6 +39,10 @@ type DBFinding struct {
 	// TicketID is operator metadata (reference to an external ticketing system). It is excluded from JSON on
 	// purpose: DBFinding is serialised whole into LLM prompts (chat mentions), and agents must never see it.
 	TicketID string `json:"-"`
+	// AssigneeID and AssigneeName are operator metadata too (issue #78): the account the finding is assigned to and its
+	// display name, resolved by the same query. Excluded from JSON for the same reason as TicketID.
+	AssigneeID   *int64 `json:"-"`
+	AssigneeName string `json:"-"`
 }
 
 // Finding triage states (findings.status).
@@ -130,7 +134,8 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,
 	       f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), f.created_at,
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
- (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id), f.ticket_id`
+ (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id), f.ticket_id,
+	       f.assignee_id, COALESCE((SELECT COALESCE(NULLIF(u.display_name, ''), u.username) FROM users u WHERE u.id = f.assignee_id), '')`
 
 // scanFindings materializes rows selected via findingSelectCols.
 func scanFindings(rows interface {
@@ -143,7 +148,7 @@ func scanFindings(rows interface {
 		f := &DBFinding{}
 		var aidsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TicketID); err != nil {
+			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TicketID, &f.AssigneeID, &f.AssigneeName); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
@@ -188,6 +193,9 @@ type FindingFilter struct {
 	// __none__); selecting a node means selecting its whole subtree.
 	// Empty = do not filter by asset.
 	AssetScope string
+	// Assignee narrows to the findings assigned to that account id (issue #78); 0 = do not filter. The caller resolves
+	// "me" from the authenticated principal, never from the request. A negative value matches no finding.
+	Assignee int64
 
 	// The three below are resolved from AssetScope by applyAssetScope; callers
 	// do not set them.
@@ -246,6 +254,10 @@ func (f FindingFilter) where() (string, []any) {
 	case len(f.assetIDs) > 0:
 		args = append(args, assetIDContainments(f.assetIDs))
 		conds = append(conds, fmt.Sprintf("f.asset_ids @> ANY($%d::jsonb[])", len(args)))
+	}
+	if f.Assignee != 0 {
+		args = append(args, f.Assignee)
+		conds = append(conds, fmt.Sprintf("f.assignee_id = $%d", len(args)))
 	}
 	if c := detectionCondition(f.Detection); c != "" {
 		conds = append(conds, c)
@@ -550,7 +562,7 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 		var aidsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TicketID, &f.Report); err != nil {
+			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TicketID, &f.AssigneeID, &f.AssigneeName, &f.Report); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
@@ -680,7 +692,7 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 		WHERE f.id = $1`, id).Scan(
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TicketID, &f.Report)
+		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.TicketID, &f.AssigneeID, &f.AssigneeName, &f.Report)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -815,6 +827,9 @@ type FindingMeta struct {
 	Status   string
 	TicketID string
 	AssetIDs []int64
+	// AssigneeID / AssigneeName: the assignee (nil when unassigned), for the HTTP view only (issue #78).
+	AssigneeID   *int64
+	AssigneeName string
 }
 
 // FindingMetaByNodeID maps a task's finding node ids to their standalone-row
@@ -833,7 +848,8 @@ func (d *DB) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
 	if taskID <= 0 {
 		return out, nil
 	}
-	rows, err := d.Query(`SELECT node_id, id, COALESCE(status,'pending'), asset_ids, (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=findings.id), ticket_id FROM findings
+	rows, err := d.Query(`SELECT node_id, id, COALESCE(status,'pending'), asset_ids, (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=findings.id), ticket_id,
+		assignee_id, COALESCE((SELECT COALESCE(NULLIF(u.display_name, ''), u.username) FROM users u WHERE u.id = findings.assignee_id), '') FROM findings
 		WHERE task_id=$1 AND node_id IS NOT NULL`, taskID)
 	if err != nil {
 		return out, err
@@ -843,7 +859,7 @@ func (d *DB) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
 		var nid int64
 		var m FindingMeta
 		var aidsJSON string
-		if err := rows.Scan(&nid, &m.ID, &m.Status, &aidsJSON, &m.TrafficCount, &m.TicketID); err != nil {
+		if err := rows.Scan(&nid, &m.ID, &m.Status, &aidsJSON, &m.TrafficCount, &m.TicketID, &m.AssigneeID, &m.AssigneeName); err != nil {
 			return out, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &m.AssetIDs)

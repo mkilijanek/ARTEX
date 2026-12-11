@@ -813,7 +813,7 @@ func TestStreamsEndWhenTheSessionsEnd(t *testing.T) {
 	t.Cleanup(func() { streamRecheckInterval = old })
 	ctx2, stop2 := open()
 	defer stop2()
-	if _, err := g.s.m.pg.SetDisabled(context.Background(), id, true); err != nil { // no registry call
+	if _, _, err := g.s.m.pg.SetDisabled(context.Background(), 0, id, true); err != nil { // no registry call
 		t.Fatal(err)
 	}
 	select {
@@ -822,7 +822,7 @@ func TestStreamsEndWhenTheSessionsEnd(t *testing.T) {
 		t.Fatal("the re-check did not end the stream of a disabled account")
 	}
 	// Disabling through the API ends the registered stream too.
-	if _, err := g.s.m.pg.SetDisabled(context.Background(), id, false); err != nil {
+	if _, _, err := g.s.m.pg.SetDisabled(context.Background(), 0, id, false); err != nil {
 		t.Fatal(err)
 	}
 	streamRecheckInterval = time.Hour

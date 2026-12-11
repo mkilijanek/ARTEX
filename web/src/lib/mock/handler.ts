@@ -528,6 +528,12 @@ function mockFilterFindings(q: URLSearchParams): (typeof mockFindings)[number][]
   const vulnclass = q.get("vulnclass");
   const taskID = q.get("task_id");
   const detection = q.get("detection");
+  const assignee = q.get("assignee");
+  // "me" is the demo session's account; any other value matches nothing, as on the server.
+  if (assignee) {
+    const mine = assignee === "me" ? String(mockMe().id) : assignee;
+    list = list.filter((finding) => finding.assignee?.id === mine);
+  }
   if (detection) list = list.filter((finding) => mockDetectionMatches(mockFindingNumber(finding.id), detection));
   if (severity) list = list.filter((finding) => finding.severity === severity);
   if (status) list = list.filter((finding) => finding.status === status);
@@ -1111,6 +1117,18 @@ const mockUserRows = [
   },
 ];
 
+// mockUnassignAccount clears the assignee of every finding assigned to the account and returns how many there were.
+function mockUnassignAccount(accountID: string): number {
+  let n = 0;
+  for (const f of mockFindings) {
+    if (f.assignee?.id === accountID) {
+      f.assignee = null;
+      n++;
+    }
+  }
+  return n;
+}
+
 function mockUsers(m: string, path: string, b: Record<string, unknown>): unknown {
   const id = path.split("/")[2];
   const row = mockUserRows.find((u) => u.id === id);
@@ -1131,13 +1149,18 @@ function mockUsers(m: string, path: string, b: Record<string, unknown>): unknown
   if (!row || row.role === "admin") throw new Error("User not found");
   if (path.endsWith("/password")) return { user: row, sessions_ended: 0, temporary_password: "mock-Temp-Passw0rd" };
   if (m === "PATCH") {
-    if (typeof b.disabled === "boolean") row.status = b.disabled ? "disabled" : "active";
+    let unassigned = 0;
+    if (typeof b.disabled === "boolean") {
+      row.status = b.disabled ? "disabled" : "active";
+      if (b.disabled) unassigned = mockUnassignAccount(row.id);
+    }
     if (typeof b.display_name === "string") row.display_name = b.display_name;
-    return { user: row, sessions_ended: 0 };
+    return { user: row, sessions_ended: 0, findings_unassigned: unassigned };
   }
   if (m === "DELETE") {
+    const unassigned = mockUnassignAccount(row.id);
     mockUserRows.splice(mockUserRows.indexOf(row), 1);
-    return { ok: true, sessions_ended: 0 };
+    return { ok: true, sessions_ended: 0, findings_unassigned: unassigned };
   }
   return { ok: true };
 }
@@ -1241,6 +1264,14 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return {
       agents: D.agents.map((a) => ({ key: a.key, name: a.name, description: a.description, role: a.role, enabled: a.enabled, builtin: a.builtin })),
     };
+  if (path === "/options/users") {
+    const me = mockMe().id;
+    return {
+      users: mockUserRows
+        .filter((u) => u.status === "active")
+        .map((u) => ({ id: u.id, name: u.display_name || u.username, is_me: u.id === String(me) })),
+    };
+  }
   if (path === "/options/summary")
     return {
       traffic_capture: !!D.settings.traffic_capture,
@@ -2308,6 +2339,15 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       if (typeof b.name === "string") f.name = b.name;
       if (typeof b.vulnclass === "string") f.vulnclass = b.vulnclass;
       if (ticket?.ok) f.ticket_id = ticket.value;
+      if ("assignee_id" in b) {
+        // Same rules as the server: null clears, an id of an active account assigns, anything else is refused.
+        if (b.assignee_id === null) f.assignee = null;
+        else {
+          const row = mockUserRows.find((u) => u.id === String(b.assignee_id) && u.status === "active");
+          if (!row) throw new Error("assignee_id: unknown or inactive account");
+          f.assignee = { id: row.id, name: row.display_name || row.username };
+        }
+      }
     }
     const contextTaskId = q.get("context_task");
     const contextTask = contextTaskId ? mockTasks.find((item) => item.id === contextTaskId) : undefined;

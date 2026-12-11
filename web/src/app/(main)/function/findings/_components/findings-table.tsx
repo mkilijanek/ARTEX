@@ -88,7 +88,7 @@ export function fmtTime(ts: string) {
   });
 }
 
-const COLUMN_COUNT = 10; // 11 with the Detection column, which exists only while detections are on
+const COLUMN_COUNT = 11; // 12 with the Detection column, which exists only while detections are on
 
 interface FindingsTableProps {
   items: Finding[];
@@ -151,8 +151,8 @@ export function FindingsTable({
 
   return (
     /* Fixed column widths keep expanded content from stretching the table; narrow screens scroll horizontally inside the table only.
-       The Detection column and the wider Actions column add 9rem, so the Vulnerability column keeps its width. */
-    <Table className={cn("table-fixed", detectionEnabled ? "min-w-[77rem]" : "min-w-[68rem]")}>
+       The Assignee column adds 8rem; the Detection column and the wider Actions column add 9rem, so the Vulnerability column keeps its width. */
+    <Table className={cn("table-fixed", detectionEnabled ? "min-w-[85rem]" : "min-w-[76rem]")}>
       <TableHeader>
         <TableRow>
           <TableHead className="w-8">
@@ -169,6 +169,7 @@ export function FindingsTable({
           <TableHead className="w-28">Status</TableHead>
           {detectionEnabled ? <TableHead className="w-28">Detection</TableHead> : null}
           <TableHead className="w-32">Ticket ID</TableHead>
+          <TableHead className="w-32">Assignee</TableHead>
           <TableHead className="w-32">Task</TableHead>
           <TableHead className="w-24">Time</TableHead>
           <TableHead className={detectionEnabled ? "w-56" : "w-48"}>Actions</TableHead>
@@ -280,6 +281,15 @@ export function FindingsTable({
                   {f.ticket_id ? (
                     <span className="block truncate" title={f.ticket_id}>
                       {f.ticket_id}
+                    </span>
+                  ) : (
+                    <span className="text-muted-foreground">—</span>
+                  )}
+                </TableCell>
+                <TableCell>
+                  {f.assignee ? (
+                    <span className="block truncate" title={f.assignee.name}>
+                      {f.assignee.name}
                     </span>
                   ) : (
                     <span className="text-muted-foreground">—</span>
