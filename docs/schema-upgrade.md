@@ -517,28 +517,28 @@ their artifacts go with the schedule (`ON DELETE CASCADE`). No row is inserted.
   number at merge time); an unmerged file that collides is renumbered, with its pin, manifest entry, expected-changes rows,
   recipe and reference regenerated.
 
-### Migration 5009 (finding assignee)
+### Migration 5010 (finding assignee)
 
-`db/migrations/5009_finding_assignee.sql` (first line `-- downgrade-safe: yes: one nullable column, one table and one partial
+`db/migrations/5010_finding_assignee.sql` (first line `-- downgrade-safe: yes: one nullable column, one table and one partial
 index`) adds `findings.assignee_id` (nullable, `REFERENCES users(id) ON DELETE SET NULL`, no default, so every existing
 finding is unassigned and the change is metadata-only), the partial index `idx_findings_assignee` (`WHERE assignee_id IS NOT
 NULL`) and the audit table `finding_assignment_events` (issue #78, [design](design-analyst-accounts.md) section 5). The column is
 operator metadata: it is stripped from the retest snapshot and never reaches an agent.
 
-- **Downgrade-safe: yes.** A binary that does not ship `5009` refuses the database unless it is started with
-  `ARTEX_SCHEMA_ALLOW_NEWER=5009`; it ignores the column and the table.
-- **Ledger.** Thirteen rows after a start, ending with `5009`. The reference catalog has the column, its foreign key and
+- **Downgrade-safe: yes.** A binary that does not ship `5010` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5010`; it ignores the column and the table.
+- **Ledger.** Thirteen rows after a start, ending with `5010`. The reference catalog has the column, its foreign key and
   index, and the new table with its constraints, index and sequence (72 tables).
 - **Archive.** The findings snapshot carries `assignee_id` and, next to it, `assignee_username`. A restore keeps the
   assignment only when id and name both match an active account of this instance; otherwise the finding is restored
   unassigned and the restore reports one warning. The archive `format_version` does not change. The audit table is not
   archived.
-- **Drop recipe (destructive for the assignments).** `db/testdata/upgrade/rollback-drop-5009.sql` acts only when `5009` is the
+- **Drop recipe (destructive for the assignments).** `db/testdata/upgrade/rollback-drop-5010.sql` acts only when `5010` is the
   newest fork migration under its shipped name and drops the table, the index, the column and the ledger row in one
-  transaction. Run it **first** of all the recipes (before `rollback-drop-5008.sql`); the others refuse while `5009` is
+  transaction. Run it **first** of all the recipes (before `rollback-drop-5008.sql`); the others refuse while `5010` is
   recorded. Loss: the assignments and their history; findings are untouched. Tested by
   `TestMigrationFindingAssigneeDropRecipeIsGuardedAndReversible`.
-- **Number.** The design document reserved `5006`; `5006` to `5008` were taken on `main`, so this is `5009`.
+- **Number.** The design document reserved `5006`; `5006` to `5008` were taken on `main`, so this is `5010`.
 
 ### Migration 5008 (user accounts)
 
@@ -558,10 +558,10 @@ only the setting finds the current password.
 - **Archive.** `users` is not archived or restored.
 - **Drop recipe (destructive for the accounts).** `db/testdata/upgrade/rollback-drop-5008.sql` acts only when `5008` is the
   newest fork migration under its shipped name and drops the table and the ledger row in one transaction. Run it after
-  `rollback-drop-5009.sql` and before all the other recipes; the others refuse while `5008` is recorded. Loss: the analyst accounts and the record of used names.
+  `rollback-drop-5010.sql` and before all the other recipes; the others refuse while `5008` is recorded. Loss: the analyst accounts and the record of used names.
   Tested by `TestMigrationUsersDropRecipeIsGuardedAndReversible`.
 - **Number.** The design document reserved `5005`; `5005` to `5007` were taken on `main`, so this is `5008` (the finding
-  assignee of issue #78 is `5009`).
+  assignee of issue #78 is `5010`).
 
 ### Migration 5004 (Signal sidecar)
 

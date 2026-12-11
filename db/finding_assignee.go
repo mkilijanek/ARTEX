@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// Finding assignee (issue #78, docs/design-analyst-accounts.md section 5, migration 5009). The assignee is operator
+// Finding assignee (issue #78, docs/design-analyst-accounts.md section 5, migration 5010). The assignee is operator
 // metadata: DBFinding keeps it out of JSON, and nothing here is read by an agent tool.
 
 // ErrAssigneeInactive reports that the account to assign does not exist, is disabled or is deleted. The caller cannot

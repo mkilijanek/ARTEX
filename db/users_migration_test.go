@@ -49,7 +49,7 @@ func referenceWithoutUsers(lines []string) []string {
 // ledger whose newest fork migration is 5008, so a test of one of them starts here.
 func dropUsersMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
-	dropAssigneeMigrationIfRecorded(t, d) // 5009 is newer: its recipe runs first
+	dropAssigneeMigrationIfRecorded(t, d) // 5010 is newer: its recipe runs first
 	var n int
 	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5008`).Scan(&n); err != nil {
 		t.Fatal(err)
@@ -62,17 +62,17 @@ func dropUsersMigrationIfRecorded(t *testing.T, d *DB) {
 	}
 }
 
-// A binary that does not ship 5009 refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5009,
+// A binary that does not ship 5010 refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5010,
 // leaving the table and the ledger as they are.
 func TestMigrationUsersOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "usersolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{assigneeMigration: nil}) // a binary that ships 5008 but not 5009
+	older := migrationSet(t, fstest.MapFS{assigneeMigration: nil}) // a binary that ships 5008 but not 5010
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
-	requireRefusal(t, tmp, older, "unknown", "5009", assigneeMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
+	requireRefusal(t, tmp, older, "unknown", "5010", assigneeMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5009")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5010")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	if !migrationTableExists(t, conn, "users") {
@@ -89,8 +89,8 @@ func TestMigrationUsersDropRecipeIsGuardedAndReversible(t *testing.T) {
 	requireEmbeddedLedger(t, readLedger(t, d.DB))
 	ctx := context.Background()
 	embedded := readLedger(t, d.DB)
-	// 5009 is newer than 5008: its recipe runs first (see finding_assignee_migration_test.go).
-	requireGuardRefusal(t, "5008 with 5009 on record", rollbackRunScript(t, d.DB, rollbackDropUsersFile), "5008 is not the newest fork migration")
+	// 5010 is newer than 5008: its recipe runs first (see finding_assignee_migration_test.go).
+	requireGuardRefusal(t, "5008 with 5010 on record", rollbackRunScript(t, d.DB, rollbackDropUsersFile), "5008 is not the newest fork migration")
 	dropAssigneeMigrationIfRecorded(t, d)
 
 	// A newer fork migration on record: the recipe raises and changes nothing.
@@ -145,7 +145,7 @@ func TestMigrationUsersDropRecipeIsGuardedAndReversible(t *testing.T) {
 // row; a second start changes nothing.
 func TestMigrationUsersSeedsTheAdministratorFromTheLegacyPassword(t *testing.T) {
 	const legacyHash = "$2a$10$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234"        // not a real hash; only copied
-	before5008 := migrationSet(t, fstest.MapFS{usersMigration: nil, assigneeMigration: nil}) // 5009 needs the users table
+	before5008 := migrationSet(t, fstest.MapFS{usersMigration: nil, assigneeMigration: nil}) // 5010 needs the users table
 
 	t.Run("upgrade with a password", func(t *testing.T) {
 		tmp := migrationTemp(t, "usersseed")

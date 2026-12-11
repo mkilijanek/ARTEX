@@ -8,7 +8,7 @@
 -- the administrator created, their display names and the record of which names were used. The administrator's password
 -- is kept in settings.auth.password_hash by the releases that ship 5008 (dual write), so the older binary accepts the
 -- current one. Comments written by an analyst keep their author name; the older binary shows it as plain text.
--- Order of the recipes on a database this release started: rollback-drop-5009.sql first (this file refuses while 5009 is recorded), then this file, then rollback-drop-5007.sql, then
+-- Order of the recipes on a database this release started: rollback-drop-5010.sql first (this file refuses while 5010 is recorded), then this file, then rollback-drop-5007.sql, then
 -- rollback-drop-5006.sql, then rollback-drop-5005.sql, then rollback-drop-5004.sql, then rollback-drop-5003.sql, then
 -- rollback-drop-5002.sql, then rollback-0004-index.sql, then rollback-cleanup-ledger.sql (each of those refuses while 5008
 -- is recorded).

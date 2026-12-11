@@ -104,7 +104,7 @@ func rollbackRowsWithoutLedger(s *dbtest.RowSnapshot) *dbtest.RowSnapshot {
 			rows = withoutInterceptActorColumns(rows)
 		}
 		if name == "findings" {
-			rows = withoutColumns(rows, "assignee_id") // migration 5009: nullable, dropped by the rollback and added again by the next start
+			rows = withoutColumns(rows, "assignee_id") // migration 5010: nullable, dropped by the rollback and added again by the next start
 		}
 		out.Tables[name] = rows
 	}

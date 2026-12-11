@@ -28,8 +28,8 @@ All notable changes to this project are documented in this file. The format is b
 - **Exports** carry the assignee display name: findings export (JSON, CSV, Markdown), the task report export
   (`findings.csv` column `assignee`, `docs/report-export.md`). **Archives** keep the assignment on restore only when the
   account id and name both match an active account here; otherwise the findings are restored unassigned with one warning.
-- Migration `5009_finding_assignee.sql` (`-- downgrade-safe: yes`): `findings.assignee_id`, a partial index and the
-  `finding_assignment_events` table; drop recipe `rollback-drop-5009.sql`; see docs/schema-upgrade.md.
+- Migration `5010_finding_assignee.sql` (`-- downgrade-safe: yes`): `findings.assignee_id`, a partial index and the
+  `finding_assignment_events` table; drop recipe `rollback-drop-5010.sql`; see docs/schema-upgrade.md.
 ### Added: adversarial audit of the 2026 agentic attack classes (issue 7, docs/adversarial-audit-2026.md)
 
 - **New report** `docs/adversarial-audit-2026.md`: maps memory poisoning, plan hijacking, goal drift and tool abuse onto

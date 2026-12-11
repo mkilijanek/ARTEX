@@ -300,10 +300,10 @@ func TestDetectionAddsNoFindingColumnOrField(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := append([]string(nil), findingColumnsBeforeDetections...)
-	want = append(want, "assignee_id") // migration 5009 (issue 78), unrelated to detections
+	want = append(want, "assignee_id") // migration 5010 (issue 78), unrelated to detections
 	sort.Strings(want)
 	if !reflect.DeepEqual(got, want) {
-		t.Errorf("columns of findings = %v, want %v (migration 5003 adds none; 5009 adds assignee_id)", got, want)
+		t.Errorf("columns of findings = %v, want %v (migration 5003 adds none; 5010 adds assignee_id)", got, want)
 	}
 
 	// DBFinding, the struct every finding query fills and chat mentions serialise whole, has no detection field.

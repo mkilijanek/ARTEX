@@ -52,7 +52,7 @@ var migrationPins = []migrationPin{
 	{"5006_intercept_decision_actor.sql", "0422e984b4fa61cec5a55c7f9c3dfc572f47f0c7731171a5fa590c92fd54c7c1", "yes", ""},
 	{"5007_asm_schedules.sql", "d83a0bfb8f0ebffd420b42b7f792ab65449081cc84b9438f76b2746231aab392", "yes", ""},
 	{"5008_users.sql", "d8f134a8938d95272534090dcf295ce62c6af7cff361a92567a82d2e8570bd5e", "yes", ""},
-	{"5009_finding_assignee.sql", "2704f5c8c3b1384847f3732e172e1b3424618488a6b0afbd3446ed97005f5672", "yes", ""},
+	{"5010_finding_assignee.sql", "2704f5c8c3b1384847f3732e172e1b3424618488a6b0afbd3446ed97005f5672", "yes", ""},
 }
 
 var migrationDowngradeRE = regexp.MustCompile(`^-- downgrade-safe: (yes|no): \S.*$`)

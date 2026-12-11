@@ -9,27 +9,27 @@ import (
 	"github.com/mkilijanek/artex/db/dbtest"
 )
 
-// Migration 5009 (the finding assignee column, its partial index and the assignment audit table, issue #78,
-// docs/design-analyst-accounts.md section 5) and its guarded drop recipe testdata/upgrade/rollback-drop-5009.sql. A
-// database this release started has 5009 as its newest fork migration, so the recipes of every earlier migration refuse it
-// until 5009 is dropped.
+// Migration 5010 (the finding assignee column, its partial index and the assignment audit table, issue #78,
+// docs/design-analyst-accounts.md section 5) and its guarded drop recipe testdata/upgrade/rollback-drop-5010.sql. A
+// database this release started has 5010 as its newest fork migration, so the recipes of every earlier migration refuse it
+// until 5010 is dropped.
 
 const (
-	assigneeMigration         = "5009_finding_assignee.sql"
-	rollbackDropAssigneeFile  = "rollback-drop-5009.sql"
-	noAssignee                = "the releases of every shape predate migration 5009; the first start creates the table and adds the column to findings"
+	assigneeMigration         = "5010_finding_assignee.sql"
+	rollbackDropAssigneeFile  = "rollback-drop-5010.sql"
+	noAssignee                = "the releases of every shape predate migration 5010; the first start creates the table and adds the column to findings"
 	assigneeEventsTableName   = "finding_assignment_events"
 	assigneeEventsTableTokens = "finding_assignment_events"
 )
 
-// isAssigneeLine reports whether a reference catalog line belongs to an object of migration 5009: the findings column and
+// isAssigneeLine reports whether a reference catalog line belongs to an object of migration 5010: the findings column and
 // its foreign key and partial index (every one carries "assignee"), and the audit table with its columns, constraints,
 // index and sequence (every one carries the table name).
 func isAssigneeLine(l string) bool {
 	return strings.Contains(l, "assignee") || strings.Contains(l, assigneeEventsTableTokens)
 }
 
-// referenceWithoutAssignee removes the lines of the objects that migration 5009 creates.
+// referenceWithoutAssignee removes the lines of the objects that migration 5010 creates.
 func referenceWithoutAssignee(lines []string) []string {
 	var out []string
 	for _, l := range lines {
@@ -40,19 +40,19 @@ func referenceWithoutAssignee(lines []string) []string {
 	return out
 }
 
-// dropAssigneeMigrationIfRecorded runs the recipe of 5009 when the ledger has it. The recipes of the older migrations refuse
-// a ledger whose newest fork migration is 5009, so a test of one of them starts here.
+// dropAssigneeMigrationIfRecorded runs the recipe of 5010 when the ledger has it. The recipes of the older migrations refuse
+// a ledger whose newest fork migration is 5010, so a test of one of them starts here.
 func dropAssigneeMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
 	var n int
-	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5009`).Scan(&n); err != nil {
+	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5010`).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n == 0 {
 		return
 	}
 	if err := rollbackRunScript(t, d.DB, rollbackDropAssigneeFile); err != nil {
-		t.Fatalf("the 5009 drop failed (%s)", dbtest.AtomicErrorSummary(err))
+		t.Fatalf("the 5010 drop failed (%s)", dbtest.AtomicErrorSummary(err))
 	}
 }
 
@@ -65,7 +65,7 @@ func columnExists(t *testing.T, d *DB, table, column string) bool {
 	return n == 1
 }
 
-// A binary that does not ship 5009 refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5009,
+// A binary that does not ship 5010 refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5010,
 // leaving the column, the table and the ledger as they are.
 func TestMigrationFindingAssigneeOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "assigneeolder")
@@ -73,9 +73,9 @@ func TestMigrationFindingAssigneeOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	older := migrationSet(t, fstest.MapFS{assigneeMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
-	requireRefusal(t, tmp, older, "unknown", "5009", assigneeMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
+	requireRefusal(t, tmp, older, "unknown", "5010", assigneeMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5009")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5010")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	if !migrationTableExists(t, conn, assigneeEventsTableName) {
@@ -84,7 +84,7 @@ func TestMigrationFindingAssigneeOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	requireEmbeddedLedger(t, readLedger(t, conn))
 }
 
-// The guarded drop removes the column, the index, the table and the ledger row, only when 5009 is the newest fork migration
+// The guarded drop removes the column, the index, the table and the ledger row, only when 5010 is the newest fork migration
 // under its shipped name; findings stay; the next start applies it again.
 func TestMigrationFindingAssigneeDropRecipeIsGuardedAndReversible(t *testing.T) {
 	tmp := dbtest.TempDatabase(t, dbtest.RequireServer(t), "assigneedrop")
@@ -101,26 +101,26 @@ func TestMigrationFindingAssigneeDropRecipeIsGuardedAndReversible(t *testing.T) 
 		t.Fatal(err)
 	}
 	before := captureMigrationState(t, tmp)
-	requireGuardRefusal(t, "5009 with 5999 on record", rollbackRunScript(t, d.DB, rollbackDropAssigneeFile), "5009 is not the newest fork migration")
+	requireGuardRefusal(t, "5010 with 5999 on record", rollbackRunScript(t, d.DB, rollbackDropAssigneeFile), "5010 is not the newest fork migration")
 	requireMigrationStateUnchanged(t, "after the refused recipe", before, captureMigrationState(t, tmp))
 	if _, err := d.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = 5999`); err != nil {
 		t.Fatal(err)
 	}
 
 	// Recorded under another name: refused.
-	if _, err := d.Exec(`UPDATE schema_migrations SET name = '5009_renamed.sql' WHERE version = 5009`); err != nil {
+	if _, err := d.Exec(`UPDATE schema_migrations SET name = '5010_renamed.sql' WHERE version = 5010`); err != nil {
 		t.Fatal(err)
 	}
-	requireGuardRefusal(t, "5009 under another name", rollbackRunScript(t, d.DB, rollbackDropAssigneeFile), "5009 is recorded under another name")
-	if _, err := d.Exec(`UPDATE schema_migrations SET name = $1 WHERE version = 5009`, assigneeMigration); err != nil {
+	requireGuardRefusal(t, "5010 under another name", rollbackRunScript(t, d.DB, rollbackDropAssigneeFile), "5010 is recorded under another name")
+	if _, err := d.Exec(`UPDATE schema_migrations SET name = $1 WHERE version = 5010`, assigneeMigration); err != nil {
 		t.Fatal(err)
 	}
 
-	// The older recipes refuse while 5009 is on record.
-	requireGuardRefusal(t, "the 5008 recipe before 5009", rollbackRunScript(t, d.DB, rollbackDropUsersFile), "5008 is not the newest fork migration")
+	// The older recipes refuse while 5010 is on record.
+	requireGuardRefusal(t, "the 5008 recipe before 5010", rollbackRunScript(t, d.DB, rollbackDropUsersFile), "5008 is not the newest fork migration")
 
 	if err := rollbackRunScript(t, d.DB, rollbackDropAssigneeFile); err != nil {
-		t.Fatalf("the 5009 drop failed (%s)", dbtest.AtomicErrorSummary(err))
+		t.Fatalf("the 5010 drop failed (%s)", dbtest.AtomicErrorSummary(err))
 	}
 	if migrationTableExists(t, d.DB, assigneeEventsTableName) || columnExists(t, d, "findings", "assignee_id") {
 		t.Error("the recipe left the audit table or the column")
@@ -129,14 +129,14 @@ func TestMigrationFindingAssigneeDropRecipeIsGuardedAndReversible(t *testing.T) 
 	if err := d.QueryRow(`SELECT count(*) FROM findings`).Scan(&n); err != nil || n != 1 {
 		t.Errorf("findings has %d rows after the recipe (%v), want the 1 it had", n, err)
 	}
-	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5009`).Scan(&n); err != nil || n != 0 {
-		t.Errorf("the ledger row of 5009 is still there (%d, %v)", n, err)
+	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5010`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("the ledger row of 5010 is still there (%d, %v)", n, err)
 	}
 	if granted, waiting, err := dbtest.AtomicAdvisoryLocks(ctx, d.DB, schemaMigrationLockKey); err != nil || granted != 0 || waiting != 0 {
 		t.Errorf("after the recipe: %d granted and %d waiting locks (err %v), want 0 and 0", granted, waiting, err)
 	}
 	if err := rollbackRunScript(t, d.DB, rollbackDropAssigneeFile); err == nil {
-		t.Error("a second run of the recipe succeeded on a ledger without 5009")
+		t.Error("a second run of the recipe succeeded on a ledger without 5010")
 	}
 
 	d2 := startup(t, tmp.DSN)
@@ -146,7 +146,7 @@ func TestMigrationFindingAssigneeDropRecipeIsGuardedAndReversible(t *testing.T) 
 	}
 }
 
-// Upgrade from the release before 5009: findings that exist stay unassigned and unchanged, a second start changes nothing.
+// Upgrade from the release before 5010: findings that exist stay unassigned and unchanged, a second start changes nothing.
 func TestMigrationFindingAssigneeExistingFindingsStayUnassigned(t *testing.T) {
 	tmp := migrationTemp(t, "assigneeupg")
 	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{assigneeMigration: nil}))

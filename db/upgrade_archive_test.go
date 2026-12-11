@@ -82,7 +82,7 @@ var archiveKnownRestoreDiffs = []string{
 // exactly, as it does archiveKnownRestoreDiffs.
 //   - findings.ticket_id: added by db/schema.sql:1149 (startup).
 //   - intercept_pending.approver_ref and decided_via: added by migration 5006 (startup).
-//   - findings.assignee_id: added by migration 5009 (startup); NULL for every restored finding of an older package.
+//   - findings.assignee_id: added by migration 5010 (startup); NULL for every restored finding of an older package.
 var archiveKnownUpgradeDiffs = []string{
 	"table findings: column assignee_id added",
 	"table findings: column ticket_id added",
@@ -142,7 +142,7 @@ func TestUpgradeArchiveRestoresAfterSchemaUpgrade(t *testing.T) {
 		t.Fatalf("create the temporary finding_comments failed (%s)", dbtest.AtomicErrorSummary(err))
 	}
 	// The findings snapshot of the current code also names users and findings.assignee_id (migrations 5008 and
-	// 5009), which the r0509 shape lacks: both exist for the duration of the snapshot only, and the two keys are
+	// 5010), which the r0509 shape lacks: both exist for the duration of the snapshot only, and the two keys are
 	// removed from the package afterwards, which is what a package of an older binary looks like.
 	if _, err := conn.ExecContext(ctx, `CREATE TABLE users (id BIGINT PRIMARY KEY, username TEXT); ALTER TABLE findings ADD COLUMN assignee_id BIGINT`); err != nil {
 		t.Fatalf("create the temporary users table failed (%s)", dbtest.AtomicErrorSummary(err))
