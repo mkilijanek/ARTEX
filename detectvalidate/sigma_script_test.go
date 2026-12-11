@@ -1,9 +1,11 @@
 package detectvalidate
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -107,5 +109,34 @@ func TestSigmaScriptRefusesAnOversizedRule(t *testing.T) {
 	var ce *CompileError
 	if !errors.As(err, &ce) {
 		t.Fatalf("want a CompileError for an oversized rule, got %v", err)
+	}
+}
+
+// pySigma pulls in diskcache (all versions up to 5.6.3 unpickle data from the cache directory, GHSA-w8v5-vhqr-4h9v, no
+// fixed release), but only its MITRE tag validation uses it. The compiler must never load it: this runs the script
+// to the end and fails if diskcache or pySigma's MITRE modules are in sys.modules afterwards. If a pySigma upgrade
+// starts importing it, the dismissed Dependabot alert no longer holds and must be looked at again.
+func TestSigmaScriptNeverLoadsDiskcache(t *testing.T) {
+	c := sigmaScriptCompiler(t)
+	const wrapper = `import runpy, sys
+sys.argv = sys.argv[1:]
+code = 0
+try:
+    runpy.run_path(sys.argv[0], run_name="__main__")
+except SystemExit as e:
+    code = e.code or 0
+loaded = sorted(m for m in sys.modules if m == "diskcache" or m.startswith("diskcache.") or m.startswith("sigma.data.mitre"))
+if loaded:
+    sys.stderr.write("loaded: " + ",".join(loaded))
+    sys.exit(3)
+sys.exit(code)
+`
+	args := append([]string{"-I", "-c", wrapper}, c.Args...)
+	cmd := exec.Command(c.Path, args...)
+	cmd.Stdin = strings.NewReader(webRule("  sel:\n    cs_uri_stem|contains: /login\n  condition: sel\n"))
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("compiler run: %v (%s)", err, stderr.String())
 	}
 }
