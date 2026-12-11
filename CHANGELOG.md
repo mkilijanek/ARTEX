@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Security: update klauspost/compress to 1.20.2 (Dependabot alert 136, GHSA-fpmh-frq8-7rj8)
+
+- `github.com/klauspost/compress` goes from 1.18.7 to 1.20.2. Versions before 1.20.2 panic with an out-of-range slice
+  index on a crafted two-block zstd frame instead of returning a decode error. ARTEX decodes zstd in two places that can
+  see data it did not write: skill zip upload (`server/skill_zip.go`, `zstd.ZipDecompressor`) and task archive restore
+  (`server/task_archive_package.go`, `zstd.NewReader`). Only `go.mod` and `go.sum` change; no ARTEX code changed.
+
 ### Added: Cybench headline-candidate adapter and suites manifest for the benchmark (issue 8)
 
 - `scripts/benchmark/suites/manifest.json` and `suites.py` record the candidate public suites (source, licence, pinned
