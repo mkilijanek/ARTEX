@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed: acceptance ledger for the token-optimization flags (issue 250, Refs only)
+
+- **Docs only, no default or code change.** `docs/rollout-acceptance.md` has a new "Acceptance ledger": per setting the
+  default, implementation, offline evidence, live evidence, gate and owner issue; the comparisons not measured
+  separately (asset projection vs compact launch, bounded context, cache prefix, memo, envelope overhead, Tool RAG
+  locked/unlocked, billed cost, live Ollama); and the original criteria of #1, #2, #25, #27 and #33 that remain
+  open, now owned by #217 (live runs), #251 (runner) and #102 (SDK). No row is marked accepted; no default-change decision
+  is recorded. `docs/token-benchmark.md` gets a "Current status" section; the 2026-11-26 status stays as a dated historical
+  record; the preliminary -29 % result is scoped (v0.8.4m, n=2/1, input tokens including cache reads, not a billed saving).
+- **Guard.** `TestRolloutAcceptanceDocMatchesCodeAndCompose` fails when the ledger defaults differ from
+  `docker-compose.yml` or the code, or a row loses its owner or claims an accepted state.
+- **Fixed.** Twelve stale `file:line` anchors in `docs/token-audit.md` were repaired with `scripts/check-doc-anchors.sh --update`.
+
 ### Changed: operator and model provenance are separate (issue 248, Refs only)
 
 - **Origins.** Goal, hint, constraint and intent rows now record who wrote them, chosen by the server and never taken from

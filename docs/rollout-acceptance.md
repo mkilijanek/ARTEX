@@ -1,7 +1,8 @@
 # Rollout acceptance and rollback
 
 This page is the acceptance checklist for the settings that change what ARTEX sends to a model (#33). It also
-holds the gate for the default of the compact worker launch (#1, #2). Measurements are recorded in
+holds the gate for the default of the compact worker launch (#1, #2). Live acceptance is owned by #217 and the
+current status of every setting is in the "Acceptance ledger" below. Measurements are recorded in
 [token-benchmark.md](token-benchmark.md) ("Results"); the token paths are listed in [token-audit.md](token-audit.md).
 
 Rules:
@@ -9,6 +10,82 @@ Rules:
   recorded in the benchmark results. Mock protocol tests and byte fixtures validate the implementation only.
 - No setting below changes its default without a recorded comparison and an owner decision.
 - Checked boxes record operator actions that were carried out. An unchecked box is not a claim either way.
+
+## Acceptance ledger (current status)
+
+Status of the record at [`a0c1d85e61dff6a74937e09d06f68dfd696aa8fa`](https://github.com/mkilijanek/ARTEX/tree/a0c1d85e61dff6a74937e09d06f68dfd696aa8fa) (`main`, 2026-12-11). The ledger separates six states.
+A GitHub issue being closed is **not** a rollout decision: #1, #2, #25, #27 and #33 were closed by the owner after their
+code and documentation were delivered; their live acceptance was moved to #217 (and #102 for the SDK). No default listed
+below has been changed, and no row of this page asserts production readiness.
+
+| State | Meaning |
+| --- | --- |
+| Merged | The code is on `main`. Says nothing about quality, tokens or cost. |
+| Replay-verified | Offline tests or the replay harness checked requests in bytes and counts. Never tokens, cost or quality. |
+| Preliminary live | One recorded live observation with known confounders (see "Preliminary live comparison"). Not a gate result. |
+| Accepted | A comparison with pinned inputs passed its gate **and** the owner decided. **No row is in this state.** |
+| Deferred | Not done; an open issue owns it. |
+| Owner-accepted exclusion | The owner closed the question with a recorded decision. |
+
+### Per setting
+
+Defaults are read from the code and from `docker-compose.yml` (a test, `TestRolloutAcceptanceDocMatchesCodeAndCompose`,
+fails when this page, Compose and the code disagree). Rollback steps are in "Settings" and "Rollback checklist" below.
+
+| Implementation | Default | Offline evidence | Live evidence | Gate | Owner issue |
+| --- | --- | --- | --- | --- | --- |
+| `ARTEX_BOUNDED_CONTEXT` (planner snapshot, request-local references, trace paging; #17-#20, `phase-b-completion.md`) | `0` | Merged; replay variant `C2`; `TestRollbackDrill`; byte fixtures | NOT RUN | 1 vs 0, alone, with quality, scope, evidence, provider usage and cache | #217 (deferred) |
+| `ARTEX_CACHE_PREFIX` (stable cached prefix; #22, `phase-c-completion.md`) | `0` | Merged; physical wire check of cache markers; replay `C3`; drill | NOT RUN. Cache hits and billing are **not measured** | 1 vs 0, alone, with provider cache read/write tokens | #217 (deferred) |
+| `ARTEX_COMPACTION_MEMO` (summary memo; #21) | `0` | Merged; replay `C4`; `TestScenarioCompactionMemoCountsWireRequests`; **not** covered by the rollback drill | NOT RUN | 1 vs 0, alone, with summary calls and memo hits | #217 (deferred) |
+| `ARTEX_WORKER_CONTEXT` (compact worker launch; #1, PR #58) | `0` | Merged; replay `C1`; drill; prompt byte budgets | **Preliminary live**: `v0.8.4m`, n=2 legacy / n=1 compact, one target, one model, confounded; task success inconclusive; quality equivalence NOT shown | Pre-registered protocol of `replay-harness.md` (3 baseline runs, 5 pairs) on a target that does not block the scanner | #217 (deferred) |
+| `ARTEX_WORKER_ASSETS` (asset projection alone; #2, PR #204) | `0` | Merged; `TestWorkerAssetProjectionSwitchMatrix`, `TestWorkerAssetsSwitchRenderedPrompt`; no replay variant of its own | **NOT measured separately.** The preliminary run changed launch and asset projection together | Asset-only arm against all three switches off | #217 (deferred) |
+| `ARTEX_DATA_ENVELOPE` (#23, ADR 0002) | `1` | Merged; byte budgets; security tests | Token effect NOT RUN | Default-on per [ADR 0002](adr/0002-data-envelope-and-code-owned-rules.md) (Accepted). Security control, not a token rollout; turning it off is a security decision. Isolated token overhead NOT RUN; no benchmark issue exists and none is created (a follow-up is for the owner to ask for) | ADR 0002; no open issue |
+| `ARTEX_UNTRUSTED_BOUNDARY` (#23) | `1` | As above | Token effect NOT RUN | As above | ADR 0002; no open issue |
+| `ARTEX_TOOL_RAG` (observation only; #25) | observe | Merged; subset check B.1 | **Observed live** on two instances (staging 14 days, production 9 days, final report on #25): no run would have had a tool hidden at `k = 12`. Observation is not a filter | No filter mode exists. Locked/unlocked comparison has **no data** | Owner-accepted exclusion: "no data" (closing note of #25, 2026-12-07); any live runs: #217 |
+| `ARTEX_BUDGET` (observe-only ledger; #26) | observe | Merged; `budget-and-coverage.md` | NOT RUN against provider invoices | Ledger against provider-reported usage and cost | #217 (spend row) |
+
+Interactions of the worker switches (code: `agent/worker.go`, `agent/context_projection.go`):
+
+- The compact launch is `ARTEX_WORKER_CONTEXT` only. `ARTEX_BOUNDED_CONTEXT=1` without it keeps the older projection
+  (`workerContext`) and adds the reference framing and trace paging.
+- The asset projection applies when **any** of `ARTEX_WORKER_ASSETS`, `ARTEX_WORKER_CONTEXT` or `ARTEX_BOUNDED_CONTEXT`
+  is on. So `ARTEX_WORKER_CONTEXT=1` already includes it, and a comparison of `ARTEX_WORKER_ASSETS` alone must have
+  the other two off.
+- `ARTEX_WORKER_CONTEXT` and `ARTEX_WORKER_ASSETS` accept `1`, `true`, `on`, `yes`. `ARTEX_BOUNDED_CONTEXT`,
+  `ARTEX_CACHE_PREFIX` and `ARTEX_COMPACTION_MEMO` accept exactly `1`. Anything else means off.
+
+### Comparisons not measured separately
+
+No comparison below exists. An aggregate arm (replay `C-all`, or a live run with several flags on) **cannot** pass the gate
+of any single flag. Each needs its own attribution, or an explicit owner decision recorded here that accepts the
+aggregate. No such decision exists today.
+
+| Effect | State |
+| --- | --- |
+| Compact launch alone against asset projection alone | NOT MEASURED. The preliminary run enabled both |
+| Bounded context alone | NOT MEASURED live |
+| Cache prefix alone (cache read/write, cost) | NOT MEASURED live |
+| Compaction memo alone | NOT MEASURED live |
+| Data envelope and untrusted boundary overhead | NOT MEASURED (fixture bytes only) |
+| Tool RAG locked vs unlocked tools | NO DATA (no instance had locked deferred tools) |
+| Billed cost, retries, cache behaviour of any flag | NOT RUN. Input tokens include cache reads (about 97 % in the preliminary run), so an input-token reduction is not a billed saving |
+| Live Ollama (`beam:cloud`) | NOT RUN (mock protocol tests only) |
+
+### Original acceptance criteria that remain open
+
+| Source | Criterion | State | Owner |
+| --- | --- | --- | --- |
+| #27 | A/B/C runs on a live model | Harness merged (PR #115); live runs deferred | #217; integrated runner: #251 |
+| #1, #2, #33 | Worker launch default decision; task success, scope safety, evidence quality | Preliminary only; no default decision | #217; the default change needs an owner decision |
+| #33 | Live Ollama, spend and cache acceptance | NOT RUN | #217 |
+| #25 | Tool RAG locked/unlocked comparison | Owner-accepted "no data"; revisit only with live runs | #217 |
+| #102 | Current SDK behaviour on ARTEX call sites (`go.mod`: `mkilijanek/Norma` v0.22.0) | Review in `norma-sdk-scope4-review.md`; no live-model run; `norma-sdk-audit.md` is historical | #102 |
+| Whole page | Decision to change any default | **None recorded** | Owner |
+
+Historical records stay as written, with their dates and SHAs: the GitHub milestones "Token Efficiency", "Phase B", "Phase C",
+"Phase E" and "Phase F" (their descriptions are not edited by this page), `phase-b-completion.md`, `phase-c-completion.md`, `phase-d1-plan.md`, `token-audit.md`
+and the "Baseline A" and "Implementation status (2026-11-26)" parts of [token-benchmark.md](token-benchmark.md). Their
+statements about open issues describe the day they were written. The current state is this ledger.
 
 ## Acceptance criteria
 
@@ -28,6 +105,11 @@ Results for the code of `v0.7.0m` (`b462710`), run at `3990ab9` (the code is ide
 | Spend and cache | Provider-reported input, output, cache read and cache write tokens, retries, cost and memo hit frequency on representative workloads | NOT RUN; required before any default-on rollout of an opt-in flag |
 
 ## Preliminary live comparison: `ARTEX_WORKER_CONTEXT` 0 vs 1 (not a gate result)
+
+_Historical record, posted on #33 on 2026-12-07 for `v0.8.4m`; the text and table below are kept as recorded. Scope of the
+-29 % figure: `v0.8.4m`, n=2 legacy / n=1 compact, one target, model `glm-5.3`, the first 40 minutes. The input-token
+totals include cache reads (17.95 M, 16.46 M and 12.23 M, from the report on #33), so it is not a billed saving and says
+nothing about quality. It is not a production savings claim._
 
 One live comparison exists, recorded on #33. It is **preliminary and confounded**: n=2 legacy runs and n=1 compact run,
 one target, so it neither passes nor fails the worker-launch gate. It is also not the pre-registered protocol of
@@ -71,11 +153,11 @@ effective environment of the deployment. The shipped `docker-compose.yml` forwar
 
 | Setting | Default | What it changes | Enable | Rollback | State left behind | Status |
 | --- | --- | --- | --- | --- | --- | --- |
-| `ARTEX_BOUNDED_CONTEXT` | `0` | Planner snapshot and deltas, request-local references, trace byte caps and paging | `1` | `0` or unset | `planner_context_checkpoints` rows stay and are read and resynchronized when the flag is enabled again | Opt-in; comparison NOT RUN |
-| `ARTEX_CACHE_PREFIX` | `0` | Code-owned rules move into a stable cached prefix; planner goal placed after the static rules | `1` | `0` or unset | None | Opt-in; comparison NOT RUN |
-| `ARTEX_COMPACTION_MEMO` | `0` | In-memory memo (64 entries) for source-identical cold-graph summaries | `1` | `0` or unset; restart clears the memo | None | Opt-in; comparison NOT RUN |
-| `ARTEX_WORKER_CONTEXT` | `0` | Compact worker launch data and projected target assets (the asset projection also applies here) | `1`, `true`, `on` or `yes` | `0` or unset | None | Opt-in; comparison NOT RUN (#1, #2) |
-| `ARTEX_WORKER_ASSETS` | `0` | Bounded projection of the target assets appended to the worker system prompt (#2) only; independent of #1 | `1`, `true`, `on` or `yes` | `0` or unset | None | Opt-in; live token effect pending live measurement |
+| `ARTEX_BOUNDED_CONTEXT` | `0` | Planner snapshot and deltas, request-local references, trace byte caps and paging | `1` | `0` or unset | `planner_context_checkpoints` rows stay and are read and resynchronized when the flag is enabled again | Opt-in; comparison NOT RUN (#217) |
+| `ARTEX_CACHE_PREFIX` | `0` | Code-owned rules move into a stable cached prefix; planner goal placed after the static rules | `1` | `0` or unset | None | Opt-in; comparison NOT RUN (#217) |
+| `ARTEX_COMPACTION_MEMO` | `0` | In-memory memo (64 entries) for source-identical cold-graph summaries | `1` | `0` or unset; restart clears the memo | None | Opt-in; comparison NOT RUN (#217) |
+| `ARTEX_WORKER_CONTEXT` | `0` | Compact worker launch data and projected target assets (the asset projection also applies here) | `1`, `true`, `on` or `yes` | `0` or unset | None | Opt-in; preliminary live only, comparison owned by #217 |
+| `ARTEX_WORKER_ASSETS` | `0` | Bounded projection of the target assets appended to the worker system prompt (#2) only; independent of #1 | `1`, `true`, `on` or `yes` | `0` or unset | None | Opt-in; not measured separately, owned by #217 |
 | `ARTEX_DATA_ENVELOPE` | `1` | Data envelope around derived text and the planner goal anchor; adds bytes per planner round and worker launch | on by default | `0`, `false`, `off` or `no` | None; the code-owned prompt rules stay | Default on; token effect NOT RUN |
 | `ARTEX_UNTRUSTED_BOUNDARY` | `1` | SDK tool-output framing; adds bytes per tool result | on by default | `0`, `false`, `off` or `no`; summary trust rules still apply | None | Default on; token effect NOT RUN |
 | `ARTEX_TOOL_RAG` | observe | Writes one observation row per planner round and worker run; requests are unchanged | on by default | `off` | `tool_rag_observations` rows stay until their task is deleted | Measurement only; see [tool-rag-observation.md](tool-rag-observation.md) |
@@ -97,7 +179,7 @@ previous one, and the new switch never makes anything less bounded. To measure i
 all three off. Keep the other flags at their defaults for each comparison; validate the intended
 combination separately before a rollout. Never infer benefits from synthetic reuse. The measurement protocol
 (cohorts, usage buckets, pricing) is in [token-benchmark.md](token-benchmark.md); the Phase E benchmark harness
-(#27-#29) is the intended way to produce comparable runs.
+(#27-#29) is the intended way to produce comparable runs (#217 owns the live runs; #251 is the planned integrated runner).
 
 ## Rollback drill (offline)
 

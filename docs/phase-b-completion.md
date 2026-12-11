@@ -130,7 +130,7 @@ existing Phase A ledger. Fixtures test reported-usage plumbing with a synthetic
 123-token provider value; that value is not a live-model measurement.
 
 Representative live-model quality/cost comparisons, default-on rollout and
-production rollback acceptance remain tracked in Phase E/F and #1/#2/#33. They
+production rollback acceptance remain tracked in Phase E/F and #1/#2/#33 (status when written; since 2026-12-07 the live part is owned by #217, see the "Acceptance ledger" in [rollout-acceptance.md](rollout-acceptance.md)). They
 are not prerequisites for exercising the opt-in transport and are not marked done
 by this implementation.
 

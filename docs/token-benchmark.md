@@ -143,7 +143,20 @@ permissions, loses evidence, double counts attempts or changes task outcomes.
 Leave additive columns in place on rollback; do not drop usage rows. Historical
 pre-fix echoed-token rows cannot be reconstructed safely without provider data.
 
-## Implementation status (2026-11-26)
+## Current status
+
+The current acceptance state of every setting (implementation, default, offline evidence, live evidence, gate, owner
+issue) is the "Acceptance ledger" in [rollout-acceptance.md](rollout-acceptance.md), checked at `main`
+[`a0c1d85e61dff6a74937e09d06f68dfd696aa8fa`](https://github.com/mkilijanek/ARTEX/tree/a0c1d85e61dff6a74937e09d06f68dfd696aa8fa) (2026-12-11). In short: #1, #2, #25, #27 and #33 are closed on GitHub because
+their code and documentation were delivered; their remaining live acceptance (A/B/C runs, worker comparison, live
+Ollama, spend and cache, Tool RAG locked/unlocked) is **deferred to #217**, with #251 as the planned integrated runner and
+#102 for the SDK. No default has been changed, no comparison is accepted, and no live token or cost saving has been
+established. A closed issue is not a rollout decision.
+
+## Implementation status (2026-11-26, historical record)
+
+_This section is kept as written on 2026-11-26. Its statements about open issues were true on that date and are
+superseded by "Current status" above._
 
 Phases 0–C (#34–#37), translation #39, SDK integration #47, follow-ups
 #56–#58 and #60, Phase C completion #61 and DB performance #63 are merged into
@@ -152,13 +165,15 @@ changes that alter request content: the data envelope and planner goal anchor
 (Phase D.1, on by default, `ARTEX_DATA_ENVELOPE`) and the code-owned untrusted
 content rules. Tool RAG observation (Phase D.3) leaves requests unchanged.
 Implementation and local regression evidence do not constitute live rollout
-acceptance. #1 and #2 remain open for the worker comparison/default decision;
-#33 remains open for task quality, live Ollama and spend/cache acceptance.
-No live token savings have been measured.
+acceptance. On that date #1 and #2 were open for the worker comparison/default decision and
+#33 was open for task quality, live Ollama and spend/cache acceptance.
+No live token savings had been measured.
 
 ## Results
 
-No comparable live measurement exists. Each row stays NOT RUN until a run with
+No comparable live measurement exists (the one preliminary observation is labelled as such below). The "Issue" column
+names the issue that owned the row when it was written; since 2026-12-07 the live part of every row is owned by #217
+(see [rollout-acceptance.md](rollout-acceptance.md)). Each row stays NOT RUN until a run with
 pinned source SHA, SDK version, model, flags and inputs is recorded here with
 its command and raw output location. The result fields are those of the report
 row of the replay harness (`artex.replay-report/v1`, see
@@ -168,17 +183,19 @@ they are bytes, not tokens.
 
 | Cohort / comparison | Measure | Status | Issue |
 | --- | --- | --- | --- |
-| A: fork before changes (`fc35ddd`) | provider tokens, calls, cost, outcome | NOT RUN (only test counts exist) | #32 |
-| B: dependency-reviewed upstream ports | as A | NOT RUN | #32 |
-| C: ports plus context changes | as A | NOT RUN | #32 |
-| `ARTEX_BOUNDED_CONTEXT` 1 vs 0 | as A, plus planner snapshot/resync counts | NOT RUN | #17–#20 |
-| `ARTEX_CACHE_PREFIX` 1 vs 0 | cache read/write tokens, cost | NOT RUN | #22 |
-| `ARTEX_COMPACTION_MEMO` 1 vs 0 | summary calls, memo hits, cost | NOT RUN | #21 |
-| `ARTEX_WORKER_CONTEXT` 1 vs 0 | task success, duplicate findings, facts recorded, turns per intent, tokens | PRELIMINARY, confounded, n=2 legacy / n=1 compact (v0.8.4m): input tokens -29 %, calls -22 %, turns per intent -19 %; quality equivalence NOT shown; pre-registered protocol NOT RUN. See [rollout-acceptance.md](rollout-acceptance.md) | #1, #2, #33 |
-| `ARTEX_DATA_ENVELOPE` 1 vs 0 | tokens per planner round and worker launch | NOT RUN (fixture bytes only) | - |
-| `ARTEX_UNTRUSTED_BOUNDARY` 1 vs 0 | tokens per tool result (summary trust rules apply in both modes) | NOT RUN | - |
-| Live Ollama | protocol, usage reporting, task outcome | NOT RUN (mock protocol tests only) | #33 |
-| Spend and cache | provider-reported input/output/cache read/cache write, retries, cost | NOT RUN | #33 |
+| A: fork before changes (`fc35ddd`) | provider tokens, calls, cost, outcome | NOT RUN (only test counts exist) | #32 (closed), now #217 |
+| B: dependency-reviewed upstream ports | as A | NOT RUN | #32 (closed), now #217 |
+| C: ports plus context changes | as A | NOT RUN | #32 (closed), now #217 |
+| `ARTEX_BOUNDED_CONTEXT` 1 vs 0 | as A, plus planner snapshot/resync counts | NOT RUN | #17–#20 (closed), now #217 |
+| `ARTEX_CACHE_PREFIX` 1 vs 0 | cache read/write tokens, cost | NOT RUN | #22 (closed), now #217 |
+| `ARTEX_COMPACTION_MEMO` 1 vs 0 | summary calls, memo hits, cost | NOT RUN | #21 (closed), now #217 |
+| `ARTEX_WORKER_CONTEXT` 1 vs 0 | task success, duplicate findings, facts recorded, turns per intent, tokens | PRELIMINARY, confounded, n=2 legacy / n=1 compact (v0.8.4m): input tokens -29 %, calls -22 %, turns per intent -19 %; quality equivalence NOT shown; pre-registered protocol NOT RUN. See [rollout-acceptance.md](rollout-acceptance.md) | #1, #2, #33 (closed), now #217 |
+| `ARTEX_WORKER_ASSETS` 1 vs all three worker switches 0 | tokens per worker launch, asset bytes | NOT MEASURED separately (the preliminary run changed launch and asset projection together) | #2 (closed), now #217 |
+| `ARTEX_TOOL_RAG` observation | would-hide count, miss rate at smaller `k`, locked/unlocked | Observed live on two instances (see [tool-rag-observation.md](tool-rag-observation.md) "Results of the observation window"): nothing would be hidden at `k = 12`; locked/unlocked: NO DATA, owner accepted | #25 (closed), live runs #217 |
+| `ARTEX_DATA_ENVELOPE` 1 vs 0 | tokens per planner round and worker launch | NOT RUN (fixture bytes only); security control, no benchmark issue | ADR 0002, see ledger |
+| `ARTEX_UNTRUSTED_BOUNDARY` 1 vs 0 | tokens per tool result (summary trust rules apply in both modes) | NOT RUN; security control, no benchmark issue | ADR 0002, see ledger |
+| Live Ollama | protocol, usage reporting, task outcome | NOT RUN (mock protocol tests only) | #33 (closed), now #217 |
+| Spend and cache | provider-reported input/output/cache read/cache write, retries, cost | NOT RUN | #33 (closed), now #217 |
 
 ## Review acceptance checklist and rollback (#33)
 
