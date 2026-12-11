@@ -49,6 +49,7 @@ func referenceWithoutUsers(lines []string) []string {
 // ledger whose newest fork migration is 5008, so a test of one of them starts here.
 func dropUsersMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
+	dropChatBridgeApprovalsMigrationIfRecorded(t, d) // 5009 is newer still and its recipe runs first
 	var n int
 	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5008`).Scan(&n); err != nil {
 		t.Fatal(err)

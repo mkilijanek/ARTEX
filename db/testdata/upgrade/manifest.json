@@ -57,7 +57,8 @@
       {"version": 5005, "name": "5005_chat_bridges.sql", "sha256": "b5df402e43e908b469563be729859b9dd660e54394af70162f9e2e7c60669fea"},
       {"version": 5006, "name": "5006_intercept_decision_actor.sql", "sha256": "0422e984b4fa61cec5a55c7f9c3dfc572f47f0c7731171a5fa590c92fd54c7c1"},
       {"version": 5007, "name": "5007_asm_schedules.sql", "sha256": "d83a0bfb8f0ebffd420b42b7f792ab65449081cc84b9438f76b2746231aab392"},
-      {"version": 5008, "name": "5008_users.sql", "sha256": "d8f134a8938d95272534090dcf295ce62c6af7cff361a92567a82d2e8570bd5e"}
+      {"version": 5008, "name": "5008_users.sql", "sha256": "d8f134a8938d95272534090dcf295ce62c6af7cff361a92567a82d2e8570bd5e"},
+      {"version": 5009, "name": "5009_chat_bridge_approvals.sql", "sha256": "25e02da144b0614a84f5b172f62dbb178b3b17380a07db7faf245e59dc4d3874"}
     ]
   }
 }

@@ -56,7 +56,15 @@ type chatBridgeDTO struct {
 	// full account UUID so the operator can allow it; the route is
 	// administrator-only. Empty for a bridge that answers strangers.
 	UnknownSenders []chatbridge.UnknownSender `json:"unknown_senders"`
-	UpdatedAt      *time.Time                 `json:"updated_at,omitempty"`
+	// ApprovalChats are the allowed one-to-one chats that get pending approvals and may decide them (off: empty).
+	// ApprovalExcerpt adds a filtered excerpt of the tool input to a push; off, a push is fixed wording.
+	// ApprovalNotes are the recent reasons a push was withheld (an identity that changed).
+	ApprovalChats   []string                 `json:"approval_chats"`
+	ApprovalExcerpt bool                     `json:"approval_excerpt"`
+	ApprovalNotes   []chatBridgeApprovalNote `json:"approval_notes"`
+	// ApprovalMode says how the transport decides: "buttons" or "code".
+	ApprovalMode string     `json:"approval_mode"`
+	UpdatedAt    *time.Time `json:"updated_at,omitempty"`
 }
 
 type chatBridgeRequest struct {
@@ -65,6 +73,9 @@ type chatBridgeRequest struct {
 	AllowedChats *[]string      `json:"allowed_chats"`
 	AllowedUsers *[]string      `json:"allowed_users"`
 	ShareText    *bool          `json:"share_text"`
+	// ApprovalChats must be a subset of the allowed chats; ApprovalExcerpt is the per-bridge excerpt setting.
+	ApprovalChats   *[]string `json:"approval_chats"`
+	ApprovalExcerpt *bool     `json:"approval_excerpt"`
 }
 
 func (s *Server) chatBridgeDTO(kind string, b *db.ChatBridge) chatBridgeDTO {
@@ -78,6 +89,15 @@ func (s *Server) chatBridgeDTO(kind string, b *db.ChatBridge) chatBridgeDTO {
 		Status:       s.chatBridges.Status(kind),
 
 		UnknownSenders: []chatbridge.UnknownSender{},
+		ApprovalChats:  []string{},
+		ApprovalNotes:  s.chatBridges.ApprovalNotes(kind),
+		ApprovalMode:   "code",
+	}
+	if _, buttons := tr.(chatbridge.Interactive); buttons {
+		out.ApprovalMode = "buttons"
+	}
+	if out.ApprovalNotes == nil {
+		out.ApprovalNotes = []chatBridgeApprovalNote{}
 	}
 	if b == nil {
 		return out
@@ -95,6 +115,8 @@ func (s *Server) chatBridgeDTO(kind string, b *db.ChatBridge) chatBridgeDTO {
 	out.AllowedChats = b.AllowedChats
 	out.AllowedUsers = b.AllowedUsers
 	out.ShareText = b.ShareText
+	out.ApprovalChats = b.ApprovalChats
+	out.ApprovalExcerpt = b.ApprovalExcerpt
 	updated := b.UpdatedAt
 	out.UpdatedAt = &updated
 	return out
@@ -152,7 +174,9 @@ func (s *Server) chatBridgeSave(w http.ResponseWriter, r *http.Request) {
 	storedCfg := map[string]any{}
 	allowed, users := []string{}, []string{}
 	enabled, share := false, false
+	approval, excerpt := []string{}, false
 	if stored != nil {
+		approval, excerpt = stored.ApprovalChats, stored.ApprovalExcerpt
 		_ = json.Unmarshal(stored.Config, &storedCfg)
 		allowed, users = stored.AllowedChats, stored.AllowedUsers
 		enabled, share = stored.Enabled, stored.ShareText
@@ -186,6 +210,19 @@ func (s *Server) chatBridgeSave(w http.ResponseWriter, r *http.Request) {
 	if req.ShareText != nil {
 		share = *req.ShareText
 	}
+	if req.ApprovalExcerpt != nil {
+		excerpt = *req.ApprovalExcerpt
+	}
+	if req.ApprovalChats != nil {
+		approval = *req.ApprovalChats
+	}
+	// The approval list is a subset of the allowed chats and holds one-to-one chats only: a chat that left the allow
+	// list leaves the approval list in the same save, and a group can never be put on it.
+	approval, err = normalizeApprovalChats(kind, approval, allowed, req.ApprovalChats != nil)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	// A disabled bridge may hold a partial configuration (the form is saved
 	// before the token is at hand); an enabled one must be complete. A
 	// transport with no credential has nothing partial: its settings are
@@ -205,8 +242,13 @@ func (s *Server) chatBridgeSave(w http.ResponseWriter, r *http.Request) {
 	}
 	// Update ids are per bot: a new token makes the old cursor meaningless,
 	// so it is cleared in the same statement that stores the token.
-	saved, err := pg.SaveChatBridge(r.Context(), &db.ChatBridge{Kind: kind, Enabled: enabled, Config: raw, AllowedChats: allowed, AllowedUsers: users, ShareText: share}, secretsChanged(tr, storedCfg, cfg))
+	saved, err := pg.SaveChatBridge(r.Context(), &db.ChatBridge{Kind: kind, Enabled: enabled, Config: raw, AllowedChats: allowed, AllowedUsers: users, ShareText: share, ApprovalChats: approval, ApprovalExcerpt: excerpt}, secretsChanged(tr, storedCfg, cfg))
 	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	// A chat that left the approval list cannot use a code it already holds.
+	if err := pg.RevokeChatBridgeApprovals(r.Context(), kind, approval); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -270,4 +312,28 @@ func secretsChanged(tr chatbridge.Transport, before, after map[string]any) bool 
 		}
 	}
 	return false
+}
+
+// normalizeApprovalChats checks the approval list of a save. When the client sent a list (explicit), an entry outside
+// the allowed chats or a group is an error the client can fix. When it did not, entries that are no longer allowed
+// are dropped quietly: removing a chat from the allow list also removes it here.
+func normalizeApprovalChats(kind string, list, allowed []string, explicit bool) ([]string, error) {
+	out := []string{}
+	for _, raw := range list {
+		id := strings.TrimSpace(raw)
+		if id == "" || slices.Contains(out, id) {
+			continue
+		}
+		if !slices.Contains(allowed, id) {
+			if explicit {
+				return nil, fmt.Errorf("approval chat %q must be one of the allowed chats", id)
+			}
+			continue
+		}
+		if !privateChatID(kind, id) {
+			return nil, fmt.Errorf("approval chat %q is not a one-to-one chat: approvals from groups are not supported", id)
+		}
+		out = append(out, id)
+	}
+	return out, nil
 }

@@ -118,6 +118,27 @@ type Interactive interface {
 	AnswerCallback(ctx context.Context, cfg map[string]any, callbackID, text string) error
 }
 
+// Trust is the state of a sender's identity key as the chat app reports it.
+type Trust string
+
+const (
+	// TrustTrusted: the key is trusted (verified, or accepted on first use).
+	TrustTrusted Trust = "trusted"
+	// TrustChanged: the key changed and nobody verified the new one.
+	TrustChanged Trust = "changed"
+	// TrustUnknown: no key is known, or the state is not one this code knows. It is treated like TrustChanged.
+	TrustUnknown Trust = "unknown"
+)
+
+// IdentityChecker is the optional capability of a chat app with end-to-end keys that can change under a conversation
+// (Signal safety numbers). A remote approval is pushed to, and accepted from, a chat only while its identity is
+// TrustTrusted; an error is not a state and also means no approval (ADR 0017, phase S5). A transport without keys
+// (Telegram) does not implement it.
+type IdentityChecker interface {
+	Transport
+	IdentityTrust(ctx context.Context, cfg map[string]any, chatID string) (Trust, error)
+}
+
 // RouterConfigurer is the optional hook of a transport that needs its Router
 // set up differently from the default: silent strangers, an inbound rate
 // limit. It runs when the runner builds the router for a configuration.

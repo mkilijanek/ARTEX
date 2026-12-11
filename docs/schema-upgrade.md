@@ -540,6 +540,33 @@ only the setting finds the current password.
 - **Number.** The design document reserved `5005`; `5005` to `5007` were taken on `main`, so this is `5008` (the finding
   assignee of issue #78 becomes `5009`).
 
+### Migration 5009 (remote approvals from a chat)
+
+`db/migrations/5009_chat_bridge_approvals.sql` (first line `-- downgrade-safe: yes: three defaulted columns on chat_bridges
+and one new table; ...`) adds `chat_bridges.approval_chats` (JSON array, default `[]`), `approval_excerpt` (boolean, default
+false) and `approval_key` (nullable bytes, the per-bridge key for code hashes and approver references), and creates
+`chat_bridge_approvals` (one row per pending request and chat: keyed hash of the one-time code, attempt count, `used_at`,
+`expires_at`; `ON DELETE CASCADE` from the request and from the bridge). It is [ADR 0017](adr/0017-signal-inbound-chat-bridge.md)
+phase S6; the decision actor of phase A0 is migration `5006`. No row is inserted, and with `approval_chats` empty (the
+default) nothing is pushed and no chat can decide.
+
+- **Downgrade-safe: yes.** A binary that does not ship `5009` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5009`; it ignores the columns (its own save statement does not name them, so they keep their
+  defaults) and the table.
+- **Ledger.** Thirteen rows after a start, ending with `5009`. The reference catalog has the table, its columns, keys and
+  index and the three columns of `chat_bridges`.
+- **Archive.** `chat_bridge_approvals` is not archived; its rows go with the request.
+- **Drop recipe (destructive for open codes only).** `db/testdata/upgrade/rollback-drop-5009.sql` acts only when `5009` is the
+  newest fork migration under its shipped name and drops the table, the three columns and the ledger row in one
+  transaction. Run it **first** of all the recipes; the others refuse while `5009` is recorded. Loss: open approval codes, the
+  approval chat list, the excerpt setting and the key; the decisions already recorded on `intercept_pending` stay. Tested by
+  `TestMigrationChatBridgeApprovalsDropRecipeIsGuardedAndReversible`.
+- **Key.** Losing `approval_key` (the recipe, or a manual `UPDATE`) is not data loss: open codes stop working, and the
+  approver references of later decisions differ from earlier ones (they are keyed hashes, kept only to tell approvers apart).
+- **Number.** `5009` was the first free fork number on `main` when this was written; the note under 5008 reserved it for the
+  finding assignee of issue #78, which renumbers if it merges after this one (renumber the file, its pin, manifest entry,
+  expected-changes rows, recipe and reference).
+
 ### Migration 5004 (Signal sidecar)
 
 `db/migrations/5004_signal_sidecar.sql` (first line `-- downgrade-safe: yes: additive (two tables, one view, four

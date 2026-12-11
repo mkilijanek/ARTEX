@@ -4,6 +4,31 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: remote approvals from a chat (issue 9, ADR 0017 phases A0, S5 and S6, one-to-one chats only)
+
+- **A pending interception request can be allowed or blocked from Telegram or Signal.** Off by default: an
+  administrator ticks the direct chats that may decide, per bridge, in System > Chat Bot (`approval_chats`). Each
+  ticked chat gets one message with the request, the task, the tool and the rule, and a link; no tool input unless the
+  per-bridge setting `approval_excerpt` is on (then at most 200 characters, filtered, marked as model text).
+  Telegram decides with Allow and Block buttons, Signal with `/allow <id> <code>` and `/deny <id>`. Block needs no code.
+- **The code** is eight characters from `crypto/rand`, one per request and chat, stored only as a keyed hash, valid for the
+  earlier of 10 minutes and the request's own timeout, for 3 wrong tries, and once. It is bound to the request and the
+  chat. A reply from another chat, another sender, a group, an unknown request, a platform-tool approval or a bridge that
+  is off all get the same "no open approval". The first decision wins (web, chat or timeout); a push that fails, a code
+  that expires or a chat that is down changes nothing, and no code, hash or tool input is logged.
+- **Audit (A0):** `Interceptor.Decide` already took a decision actor; the row now also gets `chat:telegram` as a channel, the
+  web decision records `user:<account id>` in `approver_ref`, and a chat decision writes keyed hashes of the approver
+  and the chat and the approval row id to the audit JSON (never a number, a chat id or a name).
+- **Signal identity check (S5):** the Signal service reads signal-cli's identity trust (`listIdentities`) on
+  `GET /v1/identity?uuid=` over the private socket. ARTEX sends no approval to, and accepts no `/allow` from, an
+  account whose key is changed, unknown or unreadable; the UI lists why. There is no "trust this key" button: verify it
+  on the phone.
+- **Migration 5009** (`chat_bridge_approvals`, three columns on `chat_bridges`): additive, downgrade-safe, with a guarded
+  drop recipe, a pin, the reference catalog and the gate counts updated ([docs/schema-upgrade.md](docs/schema-upgrade.md)).
+- **Not verified on a live account:** the `listIdentities` answer and the behaviour after a key change (signal-cli
+  v0.14.10 manual only), a Signal reply `/allow` from a linked device, and the Telegram button flow. Not included:
+  approvals in groups, a password-gated trust action, MCP.
+
 ### Added: Signal as a chat bot transport (issue 9, ADR 0017 phases S2 to S4, one-to-one chats only)
 
 - **System > Chat Bot has a selector between Telegram and Signal** (Telegram is shown first). Choosing only shows that
