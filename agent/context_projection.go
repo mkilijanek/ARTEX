@@ -39,7 +39,7 @@ func projectOverview(data map[string]any) map[string]any {
 		"scope": true, "stagnation_warning": true, "coverage": true,
 		"intent_context": true, "intent_id": true, "scope_required_before_action": true, "task_credentials": true, "task_credentials_note": true,
 		// agent_hints is the hint subset the data envelope frames outside the journal (D3); hints stay mandatory.
-		"agent_hints": true}
+		"agent_hints": true, "agent_goals": true, "stagnation_directions": true}
 	if normalized["intent_id"] != nil {
 		mandatory["recent_facts"], mandatory["finding_list"] = true, true
 		mandatory["recent_facts_filtered_unrelated"], mandatory["finding_list_filtered_unrelated"] = true, true
@@ -106,7 +106,7 @@ func projectOverview(data map[string]any) map[string]any {
 			keys = append(keys, k)
 		}
 	}
-	priority := map[string]int{"recent_facts": 0, "finding_list": 1, "running_intents": 2, "open_intents": 3, "recent_done_intents": 4, "related_tasks": 90}
+	priority := map[string]int{"recent_facts": 0, "finding_list": 1, "intent_summaries": 2, "running_intents": 2, "open_intents": 3, "recent_done_intents": 4, "related_tasks": 90}
 	sort.Slice(keys, func(i, j int) bool {
 		a, ok := priority[keys[i]]
 		if !ok {

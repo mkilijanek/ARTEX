@@ -192,6 +192,39 @@ type TriggerEvent struct {
 	OldGoal  string   // Kind=="goal_edited" only: the goal text before the edit
 	NewGoal  string   // Kind=="goal_edited" only: the goal text after the edit
 	Hints    []string // Kind=="hint" only: the hint texts added by this add_hint call (one or more)
+	// Origin is who wrote the goal/hint texts, stamped by the server (db.Origin*), never
+	// by a tool argument. Only db.OriginOperator text stays outside the data frame; an
+	// empty or any other origin (main agent, orchestrator, legacy) is framed (#248).
+	Origin string
+}
+
+// triggerWho names the writer of a goal/hint trigger. With the envelope off the
+// pre-change wording is kept for every origin (the opt-out is byte-identical); with it
+// on, only a direct operator write is attributed to the human.
+func triggerWho(origin string, env *dataEnvelope) string {
+	switch {
+	case env == nil:
+		return "The human (main agent)"
+	case origin == db.OriginOperator:
+		return "The human"
+	case origin == db.OriginOrchestrator:
+		return "The orchestration agent (a model, not the operator)"
+	case origin == db.OriginMainAgent:
+		return "The main agent (a model; its text may paraphrase the operator but is not operator-authored)"
+	default:
+		return "An entry of unknown or legacy origin"
+	}
+}
+
+// triggerTexts joins goal/hint texts for a trigger line. Text from an origin other
+// than the operator (main agent, orchestrator, legacy or unset) goes inside the data
+// frame; operator text and the opt-out (env == nil) stay literal.
+func triggerTexts(texts []string, origin, field string, env *dataEnvelope) string {
+	joined := strings.Join(texts, "; ")
+	if env == nil || origin == db.OriginOperator {
+		return joined
+	}
+	return env.wrap(field, joined)
 }
 
 // renderTriggers spells out the change(s) that fired this round: for a finished
@@ -208,16 +241,18 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent, env *dataEnvelo
 	for _, ev := range evs {
 		switch ev.Kind {
 		case "goal":
+			who, texts := triggerWho(ev.Origin, env), triggerTexts(ev.Goals, ev.Origin, "agent_goal", env)
 			if len(ev.Goals) == 1 {
-				b.WriteString(fmt.Sprintf("\n- The human (main agent) added a goal: %s — a new goal to be met; please add exploration directions accordingly (if no corresponding intent exists yet).", ev.Goals[0]))
+				b.WriteString(fmt.Sprintf("\n- %s added a goal: %s — a new goal to be met; please add exploration directions accordingly (if no corresponding intent exists yet).", who, texts))
 			} else {
-				b.WriteString(fmt.Sprintf("\n- The human (main agent) added %d goals: %s — all are new goals to be met; please add exploration directions for each goal that has no corresponding intent yet.", len(ev.Goals), strings.Join(ev.Goals, "; ")))
+				b.WriteString(fmt.Sprintf("\n- %s added %d goals: %s — all are new goals to be met; please add exploration directions for each goal that has no corresponding intent yet.", who, len(ev.Goals), texts))
 			}
 		case "hint":
+			who, texts := triggerWho(ev.Origin, env), triggerTexts(ev.Hints, ev.Origin, "agent_hint", env)
 			if len(ev.Hints) == 1 {
-				b.WriteString(fmt.Sprintf("\n- The human (main agent) added a strategic hint: %s — already attached to the exploration graph; please adjust/add exploration directions accordingly (if no corresponding intent exists yet).", ev.Hints[0]))
+				b.WriteString(fmt.Sprintf("\n- %s added a strategic hint: %s — already attached to the exploration graph; please adjust/add exploration directions accordingly (if no corresponding intent exists yet).", who, texts))
 			} else {
-				b.WriteString(fmt.Sprintf("\n- The human (main agent) added %d strategic hints: %s — all are attached to the exploration graph; please adjust/add exploration directions accordingly, one by one.", len(ev.Hints), strings.Join(ev.Hints, "; ")))
+				b.WriteString(fmt.Sprintf("\n- %s added %d strategic hints: %s — all are attached to the exploration graph; please adjust/add exploration directions accordingly, one by one.", who, len(ev.Hints), texts))
 			}
 		case "goal_deleted":
 			b.WriteString(fmt.Sprintf("\n- The human deleted this goal: %s — the goal has been removed; re-judge the remaining goals/directions accordingly (no need to dispatch intents for it anymore).", ev.Detail))
