@@ -210,14 +210,14 @@ func TestBoundedPlannerInputBudgetsPerPart(t *testing.T) {
 		t.Errorf("framing overhead %d bytes is not small and fixed", overhead)
 	}
 
-	// Trigger text: worker_output is capped, the finding detail is passed through whole.
+	// Trigger text: worker_output and the finding detail are both capped (issue 7 audit, row A5).
 	wo, _ := frameBody(input, envNonce, "worker_output")
 	fd, _ := frameBody(input, envNonce, "finding")
-	t.Logf("trigger frames: worker_output=%d bytes (cap 800 runes + notice), finding=%d bytes (uncapped)", len(wo), len(fd))
+	t.Logf("trigger frames: worker_output=%d bytes (cap 800 runes + notice), finding=%d bytes (cap %d runes + notice)", len(wo), len(fd), findingTriggerRunes)
 	if len(wo) > 800+120 {
 		t.Errorf("worker_output frame %d bytes is over the truncOutput cap", len(wo))
 	}
-	if len(fd) < len(findingDetail) {
-		t.Errorf("finding detail was truncated (%d < %d): update the documented bound", len(fd), len(findingDetail))
+	if len(fd) > findingTriggerRunes*4+120 || len(fd) >= len(findingDetail) {
+		t.Errorf("finding frame is %d bytes for a %d byte detail: the cap of %d runes did not apply", len(fd), len(findingDetail), findingTriggerRunes)
 	}
 }

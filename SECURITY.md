@@ -241,8 +241,7 @@ These are not fixed, and the destination checks above do not cover them:
     nonce;
   - the declared fact `source` is spoofable, and `prove_goal` accepts a fact of any
     source;
-  - the RSI lessons block is not framed;
-  - the finding detail in a planning trigger is not length-capped.
+  - the RSI lessons block is not framed.
 
 The per-class status is in
 [docs/agentic-attack-audit.md](docs/agentic-attack-audit.md).

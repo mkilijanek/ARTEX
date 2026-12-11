@@ -4,6 +4,23 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: adversarial audit of the 2026 agentic attack classes (issue 7, docs/adversarial-audit-2026.md)
+
+- **New report** `docs/adversarial-audit-2026.md`: maps memory poisoning, plan hijacking, goal drift and tool abuse onto
+  the ASM working mode, the chat bridge, raw MCP results and descriptions, and main-agent writes, in a matrix of attack
+  class, surface, control, evidence and status. It separates what was verified from code or a test from what is an
+  assumption, and lists the larger gaps as proposals (none filed). It is not the live-model evaluation the issue still
+  waits for.
+- **The finding summary in a planner trigger is now capped at 800 runes** inside its frame, with a truncation notice
+  (`agent/planner.go`). Before, one `report_finding` could put an unbounded target-derived text into the planner's
+  input. `ARTEX_DATA_ENVELOPE=0` keeps the previous text unchanged.
+- New regression tests: ASM target text and the stored baseline stay framed with forged markers rewritten
+  (`TestASMTargetTextStaysFramedAcrossRuns`), an MCP tool result is framed
+  (`TestMCPToolResultIsFramedAndForgeryNeutralised`), the finding cap (`TestFindingTriggerDetailIsCapped`).
+  `TestAgenticAuditDocTestsExist` now also checks the tests cited by the new report.
+- Open gap recorded, not fixed: the main agent's goals, constraints and hints are stored as operator input although the
+  main agent reads target content (G1 in the report).
+
 ### Added: Signal as a chat bot transport (issue 9, ADR 0017 phases S2 to S4, one-to-one chats only)
 
 - **System > Chat Bot has a selector between Telegram and Signal** (Telegram is shown first). Choosing only shows that

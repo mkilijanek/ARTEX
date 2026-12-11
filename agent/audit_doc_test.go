@@ -16,21 +16,27 @@ var auditDocExternalTests = map[string]bool{
 }
 
 // TestAgenticAuditDocTestsExist keeps the evidence column of
-// docs/agentic-attack-audit.md honest: every `TestName` it cites must still be
+// docs/agentic-attack-audit.md and docs/adversarial-audit-2026.md honest: every `TestName` they cite must still be
 // declared in a _test.go file of this repository.
 func TestAgenticAuditDocTestsExist(t *testing.T) {
 	root := filepath.Join("..")
-	doc, err := os.ReadFile(filepath.Join(root, "docs", "agentic-attack-audit.md"))
-	if err != nil {
-		t.Skipf("audit report not present: %v", err)
+	// The 2026 audit (issue #7) is a second report with its own evidence column.
+	cited := map[string]string{}
+	for _, name := range []string{"agentic-attack-audit.md", "adversarial-audit-2026.md"} {
+		doc, err := os.ReadFile(filepath.Join(root, "docs", name))
+		if err != nil {
+			t.Skipf("audit report %s not present: %v", name, err)
+		}
+		n := 0
+		for _, m := range regexp.MustCompile("`(Test[A-Za-z0-9_]+)`").FindAllStringSubmatch(string(doc), -1) {
+			cited[m[1]] = name
+			n++
+		}
+		if n < 10 {
+			t.Fatalf("expected %s to cite many tests, found %d", name, n)
+		}
 	}
-	cited := map[string]bool{}
-	for _, m := range regexp.MustCompile("`(Test[A-Za-z0-9_]+)`").FindAllStringSubmatch(string(doc), -1) {
-		cited[m[1]] = true
-	}
-	if len(cited) < 10 {
-		t.Fatalf("expected the report to cite many tests, found %d", len(cited))
-	}
+	var err error
 	declared := map[string]bool{}
 	decl := regexp.MustCompile(`(?m)^func (Test[A-Za-z0-9_]+)\(`)
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
@@ -55,9 +61,9 @@ func TestAgenticAuditDocTestsExist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name := range cited {
+	for name, doc := range cited {
 		if !declared[name] && !auditDocExternalTests[name] {
-			t.Errorf("docs/agentic-attack-audit.md cites %s, which is not declared in any _test.go file", name)
+			t.Errorf("docs/%s cites %s, which is not declared in any _test.go file", doc, name)
 		}
 	}
 }
