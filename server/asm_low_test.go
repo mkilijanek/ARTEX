@@ -344,3 +344,69 @@ func TestASMRunNotificationCarriesTopFindingsAndEscapesThem(t *testing.T) {
 		t.Errorf("message:\n%s", text)
 	}
 }
+
+// ---- D9: a run in progress shows what it has recorded ---------------------------------------------------------------
+
+func TestASMArtifactsLiveWhileRunning(t *testing.T) {
+	s, _, request := trafficEvidenceServer(t)
+	pg := s.m.pg
+	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM asm_schedules WHERE name LIKE 'asm-live-%'`) })
+	w := request(http.MethodPost, "/api/asm/schedules", asmAPICreateBody("asm-live-one"))
+	if w.Code != 201 {
+		t.Fatalf("create = %d %s", w.Code, w.Body)
+	}
+	var sched db.ASMSchedule
+	if err := json.Unmarshal(w.Body.Bytes(), &sched); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	run, err := pg.CreateASMRun(ctx, db.ASMRun{ScheduleID: sched.ID, Status: db.ASMRunRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rbase := "/api/asm/runs/" + strconv.FormatInt(run.ID, 10) + "/artifacts/"
+
+	// nothing is stored for a running run, yet the recorded state is readable, marked as not final
+	b, err := s.asmBuf(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.mutate(func(assets *[]asm.Asset, _ *[]asm.Finding, _ map[string]string) error {
+		*assets = append(*assets, asm.Asset{Host: "live.example.com", Ownership: asm.OwnershipUnverified})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b.appendLog("one action\n")
+	for name, want := range map[string]string{"assets.json": "live.example.com", "findings.json": "[]", "actions.log": "one action"} {
+		w = request(http.MethodGet, rbase+name, "")
+		if w.Code != 200 || !strings.Contains(w.Body.String(), want) {
+			t.Fatalf("%s while running = %d %q", name, w.Code, w.Body)
+		}
+		if w.Header().Get("X-Artifact-Partial") != "in_progress" || w.Header().Get("Cache-Control") != "no-store" {
+			t.Errorf("%s: headers %v", name, w.Header())
+		}
+	}
+	// the files that need the finished run are not faked
+	for _, name := range []string{"changes.json", "summary.md"} {
+		if w = request(http.MethodGet, rbase+name, ""); w.Code != 404 {
+			t.Errorf("%s while running = %d, want 404", name, w.Code)
+		}
+	}
+	// the live view is never stored: nothing in the database, so it can never be read back as a baseline
+	if arts, err := pg.ListASMRunArtifacts(ctx, run.ID); err != nil || len(arts) != 0 {
+		t.Fatalf("stored artifacts of a running run: %v %v", arts, err)
+	}
+
+	// once the run has ended the stored artifact is served, with no partial marker
+	if _, err := pg.PutASMRunArtifact(ctx, run.ID, "assets.json", []byte("[]")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.Exec(`UPDATE asm_runs SET status=$1 WHERE id=$2`, db.ASMRunComplete, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	w = request(http.MethodGet, rbase+"assets.json", "")
+	if w.Code != 200 || w.Body.String() != "[]" || w.Header().Get("X-Artifact-Partial") != "" {
+		t.Fatalf("after the run: %d %q %v", w.Code, w.Body, w.Header())
+	}
+}

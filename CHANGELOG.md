@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: a running ASM run can be read before it ends (#239 D9)
+
+- `GET /api/asm/runs/{id}/artifacts/{name}` answers for `assets.json`, `findings.json` and `actions.log` of a run that is
+  still running, from the run's in-memory buffer, with `X-Artifact-Partial: in_progress` and `Cache-Control: no-store`.
+  The storage model is unchanged (artifacts are written once, at the end, ADR 0018 section 6): the live view is never
+  stored and so can never become a baseline. `changes.json` and `summary.md` need the finished run and stay 404 until it
+  ends. The ZIP is still available only for finished runs.
+
 ### Added: assets.json marks seed subdomains on foreign hosting (#239 D16)
 
 - An unverified name under a seed domain that resolved outside the owned networks now carries `external_hosting: true`
