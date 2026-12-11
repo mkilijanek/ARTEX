@@ -71,6 +71,12 @@ type detectionAutoConfig struct {
 	Max         int  // automatic runs that may run at once
 }
 
+// detectionAutoEnabled reports whether either automatic mode is on. The claim stops waiting automatic runs while
+// it is not (see db.ClaimFindingDetectionAuto).
+func detectionAutoEnabled(pg *db.DB) bool {
+	return pg.GetBool(settingDetectionAuto, false) || pg.GetBool(settingDetectionAutoAfterRetest, false)
+}
+
 func (s *Server) detectionAutoConfig() detectionAutoConfig {
 	pg := s.m.pg
 	c := detectionAutoConfig{

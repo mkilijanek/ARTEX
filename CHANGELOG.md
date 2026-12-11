@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: queued automatic detection runs no longer start after the trigger is switched off (issue 92, part of epic 87)
+
+- Switching both `detection_auto` and `detection_auto_after_retest` off now stops the automatic runs that are still
+  waiting (behind the concurrency cap or the ingestion delay) instead of starting them later: they end `stopped` with
+  `end_code=operator_stop`, are never retried and free the finding's active slot. Manual runs are unaffected. No schema
+  change.
+
 ### Fixed: verified HTTPS failed in sandbox workers while traffic capture was on
 
 - With `ARTEX_SANDBOX=required` and traffic capture on, every tool command in a worker container got
