@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: user documentation of roles and accounts (issue 77, acceptance criterion 11)
+
+- docs/user-accounts.md states the two roles and what each can do, how the admin manages accounts, the upgrade notes
+  (the existing account is the admin, earlier sessions stay valid until they expire or the first admin password change)
+  and the stated limits of the separation (the agent shell, isolation not active, shared chats, Workspace and the
+  visible LLM Recording and Tool Execution pages). The README links it. A test keeps the page in step with the code
+  (platform tools, Workspace directories, the isolation switch, the error codes).
+
 ### Fixed: verified HTTPS failed in sandbox workers while traffic capture was on
 
 - With `ARTEX_SANDBOX=required` and traffic capture on, every tool command in a worker container got
