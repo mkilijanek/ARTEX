@@ -146,8 +146,8 @@ func TestMigration0004IsByteIdenticalToUpstreamAndNotBaseline(t *testing.T) {
 			t.Errorf("the baseline migrations hold %s", migration0004)
 		}
 	}
-	if len(baseline) != 4 || len(all) != 14 {
-		t.Errorf("%d baseline and %d embedded migrations, want 4 and 14 (the baseline, 0004, 5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010 and 5011)", len(baseline), len(all))
+	if len(baseline) != 4 || len(all) != 15 {
+		t.Errorf("%d baseline and %d embedded migrations, want 4 and 15 (the baseline, 0004, 5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010 and 5011)", len(baseline), len(all))
 	}
 }
 
@@ -202,7 +202,7 @@ func TestUpgradeS2aAppliesTheIndexAfterTheForkMigration(t *testing.T) {
 	d := startup(t, tmp.DSN)
 	after := readLedger(t, d.DB)
 	requireEmbeddedLedger(t, after)
-	if len(after) != 14 || !sameLedgerRows(before[:3], after[:3]) || !sameLedgerRows(before[3:], after[4:5]) {
+	if len(after) != 15 || !sameLedgerRows(before[:3], after[:3]) || !sameLedgerRows(before[3:], after[4:5]) {
 		t.Fatalf("the start changed a baseline row of the ledger: before %v, after %v", ledgerVersions(before), ledgerVersions(after))
 	}
 	if after[3].version != 4 || after[4].version != 5001 || !after[3].appliedAt.After(after[4].appliedAt) {

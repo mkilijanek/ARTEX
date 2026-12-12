@@ -66,7 +66,7 @@ func columnExists(t *testing.T, d *DB, table, column string) bool {
 	return n == 1
 }
 
-// A binary that does not ship 5010 refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5010,
+// A binary that does not ship 5010 refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5011 (5011 is on record too),
 // leaving the column, the table and the ledger as they are.
 func TestMigrationFindingAssigneeOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "assigneeolder")
@@ -76,7 +76,7 @@ func TestMigrationFindingAssigneeOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5010", assigneeMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5010")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5011")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	if !migrationTableExists(t, conn, assigneeEventsTableName) {
