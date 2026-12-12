@@ -11,6 +11,7 @@ import { toast } from "sonner";
 import { CopyButton } from "@/components/copy-button";
 import { FindingCommentsPanel } from "@/components/finding-comments-panel";
 import { FindingDetectionPanel } from "@/components/finding-detection-panel";
+import { FindingReportExport } from "@/components/finding-report-export";
 import { FindingRetestPanel } from "@/components/finding-retest-panel";
 import { FindingTrafficPanel } from "@/components/finding-traffic-panel";
 import { Markdown } from "@/components/markdown";
@@ -565,7 +566,10 @@ function FindingDetailInner() {
               <Card>
                 <CardHeader className="flex-row items-center justify-between">
                   <CardTitle className="text-sm">Detailed report</CardTitle>
-                  {finding.report && <CopyButton text={finding.report} successMessage="Detailed report copied" />}
+                  <div className="flex items-center gap-2">
+                    <FindingReportExport finding={finding} />
+                    {finding.report && <CopyButton text={finding.report} successMessage="Detailed report copied" />}
+                  </div>
                 </CardHeader>
                 <CardContent>
                   {finding.report_stale ? (

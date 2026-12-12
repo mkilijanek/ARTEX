@@ -141,9 +141,8 @@ export function buildGraphSvg(
   return `${out.join("\n")}\n`;
 }
 
-// Browser download via Blob + a[download]; the object URL is revoked right after the click.
-export function downloadText(content: string, fileName: string, mime: string): void {
-  const blob = new Blob([content], { type: `${mime};charset=utf-8` });
+// Browser download of a Blob via a temporary a[download]; the object URL is revoked shortly after the click.
+export function downloadBlob(blob: Blob, fileName: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -155,7 +154,12 @@ export function downloadText(content: string, fileName: string, mime: string): v
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export const MIME = { csv: "text/csv", json: "application/json", svg: "image/svg+xml" } as const;
+// Browser download via Blob + a[download]; the object URL is revoked right after the click.
+export function downloadText(content: string, fileName: string, mime: string): void {
+  downloadBlob(new Blob([content], { type: `${mime};charset=utf-8` }), fileName);
+}
+
+export const MIME = { csv: "text/csv", json: "application/json", svg: "image/svg+xml", md: "text/markdown" } as const;
 
 export type PageResult<T> = { assets: T[]; total: number };
 export type FetchAllResult<T> = { rows: T[]; total: number; truncated: boolean };

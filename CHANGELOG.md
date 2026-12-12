@@ -4,6 +4,29 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: export a finding's Detailed report as PDF or Markdown (#311, Refs #286)
+
+- Findings > finding > Overview > Detailed report has an **Export** menu next to Copy with **PDF (.pdf)** and **Markdown
+  (.md)**. Both files are named `[SEVERITY] finding-<id> - <title>.<ext>` (uppercase severity in literal brackets, stable id,
+  title = name, else vulnerability class, else "Uncategorized"; path separators, Windows reserved characters, controls,
+  bidi/zero-width characters and trailing dots/spaces are replaced or removed, the name is bounded to 200 UTF-8 bytes
+  without splitting a character, Unicode such as Polish letters is kept). An unknown severity or format is an explicit
+  error, never LOW. The name is only the `download` attribute of an anchor, never a path.
+- Markdown is the stored report byte for byte as UTF-8 (`text/markdown;charset=utf-8`, no BOM, no added header). The PDF
+  is generated in the browser from the same stored report (A4 portrait, embedded Geist subset so Polish letters work,
+  selectable text, headings, lists, quotes, tables with repeated header row, code, wrapped long URLs, page numbers, severity
+  and id in the header). No LLM call, no upload, no remote converter, no print dialog and no headless browser. The report is
+  untrusted: raw HTML is drawn as text, links and images are text (no link annotation, no action), characters the font lacks
+  become `?` and the PDF says so. Reports over 1 MiB, blank reports and PDFs over 300 pages are rejected with a message,
+  never clipped. A stale report is exported as stored and the operator is told so; the existing warning stays.
+- The PDF writer is a small in-repo module (`web/src/lib/finding-report-pdf.mjs`) instead of a library: pdf-lib + fontkit
+  alone is 548 KB gzip against a 79 KB (5 percent) bundle budget even when lazily loaded. It is loaded with a dynamic
+  import, so no page's first load grows. Only parser packages already shipped by react-markdown (`unified`, `remark-parse`)
+  become direct dependencies, pinned. Fonts are three static same-origin files in `web/public/fonts/pdf/` (Geist, SIL OFL
+  1.1, licence included), part of `web/out` only. One export runs at a time; the busy state is released after success and
+  error. Tests: unit (file names, Markdown round trip, PDF structure and text extraction) and Playwright real downloads in
+  Chromium and Firefox on synthetic mock fixtures (f-4, f-7).
+
 ### Fixed: CI race step no longer fails on the default 10 minute test timeout
 
 - `go test -race` in `.github/workflows/ci.yml` now runs with `-timeout 25m`. `./db` takes close to the 10 minute default under `-race` on a shared runner; a timeout there failed the `go` job (seen on #306) without any test failing, and the same code had passed on `main`. No test or code change.
