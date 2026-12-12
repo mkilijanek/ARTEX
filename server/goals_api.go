@@ -60,7 +60,7 @@ func (s *Server) addGoal(w http.ResponseWriter, r *http.Request) {
 	if vc := strings.TrimSpace(body.VulnClass); vc != "" {
 		payload["vulnclass"] = vc
 	}
-	id, err := t.Store.AddGoal(payload, "human")
+	id, err := t.Store.AddGoal(payload, db.OriginOperator)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

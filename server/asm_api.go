@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mkilijanek/artex/asm"
 	"github.com/mkilijanek/artex/db"
 )
 
@@ -465,6 +466,9 @@ func (s *Server) asmDownloadArtifact(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not found")
 		return
 	}
+	if s.asmServeLive(w, r, id, name) {
+		return
+	}
 	a, err := pg.GetASMRunArtifact(r.Context(), id, name)
 	if err != nil {
 		asmWriteFailure(w, err)
@@ -617,4 +621,54 @@ func (s *Server) asmDownloadBaseline(w http.ResponseWriter, r *http.Request, id 
 	}
 	w.WriteHeader(200)
 	_, _ = w.Write(body)
+}
+
+// asmServeLive serves what a run in progress has recorded so far (D9). The artifacts are stored once, when the run ends
+// (ADR 0018 section 6), so for a running run the three files that grow during it (assets.json, findings.json,
+// actions.log) are composed from the run's in-memory buffer. The answer is a snapshot: X-Artifact-Partial: in_progress
+// says it is not final, it is never stored, never cached and never a baseline (a baseline is read only from a stored
+// artifact of a complete run). changes.json and summary.md need the finished run and are not offered. It reports whether
+// it answered.
+func (s *Server) asmServeLive(w http.ResponseWriter, r *http.Request, id int64, name string) bool {
+	if name != "assets.json" && name != "findings.json" && name != "actions.log" {
+		return false
+	}
+	run, err := s.m.pg.GetASMRun(r.Context(), id)
+	if err != nil || run.Status != db.ASMRunRunning {
+		return false
+	}
+	// Only a run this process is driving has a buffer worth showing. For any other running row (left by a process that
+	// died) the lookup must not create one: recovery tells a lost buffer from a live one.
+	if !s.asmRT().isActive(id) {
+		return false
+	}
+	b, err := s.asmBuf(r.Context(), id)
+	if err != nil {
+		return false
+	}
+	var body []byte
+	switch name {
+	case "assets.json":
+		body, err = asm.MarshalAssets(b.snapshot().Assets)
+	case "findings.json":
+		body, err = asm.MarshalFindings(b.snapshot().Findings)
+	default:
+		body = b.logBytes()
+	}
+	if err != nil {
+		return false
+	}
+	ct := "text/plain; charset=utf-8"
+	if strings.HasSuffix(name, ".json") {
+		ct = "application/json"
+	}
+	h := w.Header()
+	h.Set("Content-Type", ct)
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Artifact-Partial", "in_progress")
+	h.Set("Content-Disposition", `attachment; filename="`+name+`"`)
+	w.WriteHeader(200)
+	_, _ = w.Write(body)
+	return true
 }
