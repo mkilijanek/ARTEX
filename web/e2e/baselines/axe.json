@@ -1,0 +1,469 @@
+{
+  "version": 1,
+  "tags": ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"],
+  "engine": "chromium",
+  "counts": {
+    "admin|dark|/": {
+      "aria-allowed-attr": 1,
+      "button-name": 4,
+      "color-contrast": 4
+    },
+    "admin|dark|/chat/": {
+      "aria-allowed-attr": 2,
+      "button-name": 2,
+      "color-contrast": 4
+    },
+    "admin|dark|/dashboard/": {
+      "aria-allowed-attr": 1,
+      "aria-progressbar-name": 4,
+      "button-name": 1
+    },
+    "admin|dark|/function/assets/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|dark|/function/commands/": {
+      "aria-allowed-attr": 1,
+      "button-name": 4,
+      "color-contrast": 4
+    },
+    "admin|dark|/function/findings/": {
+      "aria-allowed-attr": 1,
+      "aria-valid-attr-value": 1,
+      "button-name": 23,
+      "nested-interactive": 17,
+      "target-size": 51
+    },
+    "admin|dark|/function/findings/detail/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|dark|/function/llm-records/": {
+      "aria-allowed-attr": 1,
+      "button-name": 5,
+      "color-contrast": 3
+    },
+    "admin|dark|/function/sync/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|dark|/function/tasks/": {
+      "aria-allowed-attr": 1,
+      "button-name": 4
+    },
+    "admin|dark|/function/tasks/detail/": {
+      "aria-allowed-attr": 1,
+      "label-content-name-mismatch": 1,
+      "link-name": 1,
+      "scrollable-region-focusable": 1
+    },
+    "admin|dark|/function/traffic/": {
+      "aria-allowed-attr": 1,
+      "button-name": 6
+    },
+    "admin|dark|/function/workspace/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|dark|/login/": {
+      "aria-allowed-attr": 1,
+      "button-name": 4
+    },
+    "admin|dark|/not-allowed/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|dark|/setup/": {
+      "aria-allowed-attr": 1,
+      "button-name": 4
+    },
+    "admin|dark|/system/agents/": {
+      "aria-allowed-attr": 1,
+      "button-name": 4
+    },
+    "admin|dark|/system/agents/detail/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "link-name": 1
+    },
+    "admin|dark|/system/asm/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|dark|/system/asm/run/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|dark|/system/chat-bridge/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|dark|/system/intercept/": {
+      "aria-allowed-attr": 1,
+      "button-name": 7
+    },
+    "admin|dark|/system/intercept/approvals/": {
+      "aria-allowed-attr": 1,
+      "button-name": 2
+    },
+    "admin|dark|/system/intercept/assets/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|dark|/system/llm/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "nested-interactive": 2
+    },
+    "admin|dark|/system/logs/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|dark|/system/mcp/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|dark|/system/notify/": {
+      "document-title": 1,
+      "html-has-lang": 1
+    },
+    "admin|dark|/system/settings/": {
+      "aria-allowed-attr": 1,
+      "button-name": 2,
+      "color-contrast": 2
+    },
+    "admin|dark|/system/skills/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|dark|/system/tools/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|dark|/system/users/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|light|/": {
+      "aria-allowed-attr": 1,
+      "button-name": 4,
+      "color-contrast": 4
+    },
+    "admin|light|/chat/": {
+      "aria-allowed-attr": 2,
+      "button-name": 2,
+      "color-contrast": 4
+    },
+    "admin|light|/dashboard/": {
+      "aria-allowed-attr": 1,
+      "aria-progressbar-name": 4,
+      "button-name": 1,
+      "color-contrast": 49
+    },
+    "admin|light|/function/assets/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|light|/function/commands/": {
+      "aria-allowed-attr": 1,
+      "button-name": 4,
+      "color-contrast": 5
+    },
+    "admin|light|/function/findings/": {
+      "aria-allowed-attr": 1,
+      "aria-valid-attr-value": 1,
+      "button-name": 23,
+      "color-contrast": 32,
+      "nested-interactive": 17,
+      "target-size": 51
+    },
+    "admin|light|/function/findings/detail/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|light|/function/llm-records/": {
+      "aria-allowed-attr": 1,
+      "button-name": 5,
+      "color-contrast": 4
+    },
+    "admin|light|/function/sync/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    },
+    "admin|light|/function/tasks/": {
+      "aria-allowed-attr": 1,
+      "button-name": 4,
+      "color-contrast": 4
+    },
+    "admin|light|/function/tasks/detail/": {
+      "aria-allowed-attr": 1,
+      "color-contrast": 9,
+      "label-content-name-mismatch": 1,
+      "link-name": 1,
+      "scrollable-region-focusable": 1
+    },
+    "admin|light|/function/traffic/": {
+      "aria-allowed-attr": 1,
+      "button-name": 6,
+      "color-contrast": 13
+    },
+    "admin|light|/function/workspace/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|light|/login/": {
+      "aria-allowed-attr": 1,
+      "button-name": 4,
+      "color-contrast": 4
+    },
+    "admin|light|/not-allowed/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|light|/setup/": {
+      "aria-allowed-attr": 1,
+      "button-name": 4,
+      "color-contrast": 4
+    },
+    "admin|light|/system/agents/": {
+      "aria-allowed-attr": 1,
+      "button-name": 4
+    },
+    "admin|light|/system/agents/detail/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "link-name": 1
+    },
+    "admin|light|/system/asm/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|light|/system/asm/run/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|light|/system/chat-bridge/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|light|/system/intercept/": {
+      "aria-allowed-attr": 1,
+      "button-name": 7,
+      "color-contrast": 2
+    },
+    "admin|light|/system/intercept/approvals/": {
+      "aria-allowed-attr": 1,
+      "button-name": 2,
+      "color-contrast": 2
+    },
+    "admin|light|/system/intercept/assets/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|light|/system/llm/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 2,
+      "nested-interactive": 2
+    },
+    "admin|light|/system/logs/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 2
+    },
+    "admin|light|/system/mcp/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|light|/system/notify/": {
+      "document-title": 1,
+      "html-has-lang": 1
+    },
+    "admin|light|/system/settings/": {
+      "aria-allowed-attr": 1,
+      "button-name": 2,
+      "color-contrast": 2
+    },
+    "admin|light|/system/skills/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    },
+    "admin|light|/system/tools/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|light|/system/users/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    },
+    "analyst|light|/": {
+      "aria-allowed-attr": 1,
+      "button-name": 4,
+      "color-contrast": 5
+    },
+    "analyst|light|/chat/": {
+      "aria-allowed-attr": 2,
+      "button-name": 2,
+      "color-contrast": 5
+    },
+    "analyst|light|/dashboard/": {
+      "aria-allowed-attr": 1,
+      "aria-progressbar-name": 4,
+      "button-name": 1,
+      "color-contrast": 50
+    },
+    "analyst|light|/function/assets/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    },
+    "analyst|light|/function/commands/": {
+      "aria-allowed-attr": 1,
+      "button-name": 4,
+      "color-contrast": 6
+    },
+    "analyst|light|/function/findings/": {
+      "aria-allowed-attr": 1,
+      "aria-valid-attr-value": 1,
+      "button-name": 23,
+      "color-contrast": 33,
+      "nested-interactive": 17,
+      "target-size": 51
+    },
+    "analyst|light|/function/findings/detail/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    },
+    "analyst|light|/function/llm-records/": {
+      "aria-allowed-attr": 1,
+      "button-name": 5,
+      "color-contrast": 5
+    },
+    "analyst|light|/function/sync/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 2
+    },
+    "analyst|light|/function/tasks/": {
+      "aria-allowed-attr": 1,
+      "button-name": 4,
+      "color-contrast": 5
+    },
+    "analyst|light|/function/tasks/detail/": {
+      "aria-allowed-attr": 1,
+      "color-contrast": 10,
+      "label-content-name-mismatch": 1,
+      "link-name": 1,
+      "scrollable-region-focusable": 1
+    },
+    "analyst|light|/function/traffic/": {
+      "aria-allowed-attr": 1,
+      "button-name": 6,
+      "color-contrast": 14
+    },
+    "analyst|light|/function/workspace/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    },
+    "analyst|light|/login/": {
+      "aria-allowed-attr": 1,
+      "button-name": 4,
+      "color-contrast": 5
+    },
+    "analyst|light|/not-allowed/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    },
+    "analyst|light|/setup/": {
+      "aria-allowed-attr": 1,
+      "button-name": 4,
+      "color-contrast": 5
+    },
+    "analyst|light|/system/agents/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    },
+    "analyst|light|/system/agents/detail/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    },
+    "analyst|light|/system/asm/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    },
+    "analyst|light|/system/asm/run/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    },
+    "analyst|light|/system/chat-bridge/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    },
+    "analyst|light|/system/intercept/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    },
+    "analyst|light|/system/intercept/approvals/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    },
+    "analyst|light|/system/intercept/assets/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    },
+    "analyst|light|/system/llm/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    },
+    "analyst|light|/system/logs/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    },
+    "analyst|light|/system/mcp/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    },
+    "analyst|light|/system/notify/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    },
+    "analyst|light|/system/settings/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    },
+    "analyst|light|/system/skills/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    },
+    "analyst|light|/system/tools/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    },
+    "analyst|light|/system/users/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    }
+  }
+}
