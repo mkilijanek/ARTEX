@@ -14,7 +14,10 @@
     "bench:bundle": "node scripts/bundle-size.mjs",
     "check:fix": "biome check --write",
     "prepare": "husky",
-    "generate:presets": "ts-node -P tsconfig.scripts.json src/scripts/generate-theme-presets.ts"
+    "generate:presets": "ts-node -P tsconfig.scripts.json src/scripts/generate-theme-presets.ts",
+    "build:fixture": "NEXT_EXPORT=1 next build && rm -rf out-fixture && cp -r out out-fixture",
+    "bench:ux": "node e2e/perf/run.mjs",
+    "e2e:install": "playwright install chromium firefox"
   },
   "lint-staged": {
     "*.{js,ts,jsx,tsx}": [
@@ -67,6 +70,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.5.1",
+    "@playwright/test": "1.66.0",
     "@tailwindcss/postcss": "^4.3.2",
     "@types/d3-geo": "^3.1.0",
     "@types/node": "^22.20.0",

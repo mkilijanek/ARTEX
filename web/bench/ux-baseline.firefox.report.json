@@ -1,0 +1,198 @@
+{
+  "schema": "ux-bench-report/1",
+  "manifest": {
+    "sourceSha": "329f5d31c62a214a76e1529d17148d955e212af5",
+    "node": "v22.23.5",
+    "os": "Linux 6.8.0-155-generic x64",
+    "cpu": "Intel(R) Xeon(R) CPU E5-1650 v2 @ 3.50GHz",
+    "ramBytes": 101173194752,
+    "browser": "firefox 162.0",
+    "viewport": "1280x720",
+    "role": "admin",
+    "fixtureVersion": "ux-bench-fixtures/1",
+    "seed": 42,
+    "size": "full"
+  },
+  "aggregates": {
+    "filter-scroll": {
+      "n": 8,
+      "failures": 0,
+      "metrics": {
+        "durationMs": {
+          "known": 8,
+          "p50": 617.1,
+          "p95": null
+        },
+        "interactions": {
+          "known": 8,
+          "p50": 2,
+          "p95": null
+        },
+        "requests": {
+          "known": 8,
+          "p50": 17,
+          "p95": null
+        },
+        "payloadBytes": {
+          "known": 8,
+          "p50": 339128,
+          "p95": null
+        },
+        "heapBytes": {
+          "known": 0,
+          "p50": null,
+          "p95": null
+        },
+        "longTasks": {
+          "known": 0,
+          "p50": null,
+          "p95": null
+        }
+      }
+    },
+    "find-known-finding": {
+      "n": 8,
+      "failures": 0,
+      "metrics": {
+        "durationMs": {
+          "known": 8,
+          "p50": 597.4,
+          "p95": null
+        },
+        "interactions": {
+          "known": 8,
+          "p50": 1,
+          "p95": null
+        },
+        "requests": {
+          "known": 8,
+          "p50": 17,
+          "p95": null
+        },
+        "payloadBytes": {
+          "known": 8,
+          "p50": 333308,
+          "p95": null
+        },
+        "heapBytes": {
+          "known": 0,
+          "p50": null,
+          "p95": null
+        },
+        "longTasks": {
+          "known": 0,
+          "p50": null,
+          "p95": null
+        }
+      }
+    },
+    "findings-cold-load": {
+      "n": 8,
+      "failures": 0,
+      "metrics": {
+        "durationMs": {
+          "known": 8,
+          "p50": 782.2,
+          "p95": null
+        },
+        "interactions": {
+          "known": 8,
+          "p50": 1,
+          "p95": null
+        },
+        "requests": {
+          "known": 8,
+          "p50": 43,
+          "p95": null
+        },
+        "payloadBytes": {
+          "known": 8,
+          "p50": 2879980,
+          "p95": null
+        },
+        "heapBytes": {
+          "known": 0,
+          "p50": null,
+          "p95": null
+        },
+        "longTasks": {
+          "known": 0,
+          "p50": null,
+          "p95": null
+        }
+      }
+    },
+    "route-nav-findings-to-traffic": {
+      "n": 8,
+      "failures": 0,
+      "metrics": {
+        "durationMs": {
+          "known": 8,
+          "p50": 423.8,
+          "p95": null
+        },
+        "interactions": {
+          "known": 8,
+          "p50": 1,
+          "p95": null
+        },
+        "requests": {
+          "known": 8,
+          "p50": 25,
+          "p95": null
+        },
+        "payloadBytes": {
+          "known": 8,
+          "p50": 502729,
+          "p95": null
+        },
+        "heapBytes": {
+          "known": 0,
+          "p50": null,
+          "p95": null
+        },
+        "longTasks": {
+          "known": 0,
+          "p50": null,
+          "p95": null
+        }
+      }
+    },
+    "traffic-cold-load": {
+      "n": 8,
+      "failures": 0,
+      "metrics": {
+        "durationMs": {
+          "known": 8,
+          "p50": 579.3,
+          "p95": null
+        },
+        "interactions": {
+          "known": 8,
+          "p50": 1,
+          "p95": null
+        },
+        "requests": {
+          "known": 8,
+          "p50": 41,
+          "p95": null
+        },
+        "payloadBytes": {
+          "known": 8,
+          "p50": 2714872,
+          "p95": null
+        },
+        "heapBytes": {
+          "known": 0,
+          "p50": null,
+          "p95": null
+        },
+        "longTasks": {
+          "known": 0,
+          "p50": null,
+          "p95": null
+        }
+      }
+    }
+  }
+}
