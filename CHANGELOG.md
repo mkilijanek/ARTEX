@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: CI race step no longer fails on the default 10 minute test timeout
+
+- `go test -race` in `.github/workflows/ci.yml` now runs with `-timeout 25m`. `./db` takes close to the 10 minute default under `-race` on a shared runner; a timeout there failed the `go` job (seen on #306) without any test failing, and the same code had passed on `main`. No test or code change.
+
 ### Added: frontend benchmark harness and bundle-size budget (#288 UX-025, Refs only)
 
 - `web/scripts/bundle-size.mjs` measures gzip bytes per route and in total from `build:static`; the committed

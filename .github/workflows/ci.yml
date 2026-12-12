@@ -106,6 +106,8 @@ jobs:
           python3 suites.py
           python3 -m unittest test_groundtruth test_drost test_xbow test_cybench
       - name: go test -race
+        # -timeout 25m: ./db alone takes close to the 10 minute default under -race on a
+        # shared runner, and a timeout there fails the job without any test failing.
         # Race detector on the packages that pass under -race today. ./server is
         # left out until it has been checked with -race against postgres.
         # Its own database: the plain run above leaves rows behind and the db tests
@@ -114,7 +116,7 @@ jobs:
           ARTEX_PG_DSN: postgres://artex:testpass@localhost:5432/artextest_race?sslmode=disable
 
         run: >-
-          go test -race -p 1 ./agent ./cmd/artex ./config ./db ./db/dbtest ./evidence ./guard
+          go test -race -timeout 25m -p 1 ./agent ./cmd/artex ./config ./db ./db/dbtest ./evidence ./guard
           ./intercept ./llmpool ./llmrec ./mcphttp ./notify ./sidequestion ./traffic ./llmreplay/... ./replaytest
       - name: Norma server adapter races
         run: go test -race ./server -run 'TestNormaRetry|TestNormaOpaque|TestFixedEndpointConnection' -timeout=180s
