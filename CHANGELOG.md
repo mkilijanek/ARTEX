@@ -14,6 +14,46 @@ All notable changes to this project are documented in this file. The format is b
 - No schema change, no route, no UI yet; nothing is run and no provider is called. The durable store, API, runner and
   Settings page follow in later PRs of the same issue.
 
+### Fixed: CI race step no longer fails on the default 10 minute test timeout
+
+- `go test -race` in `.github/workflows/ci.yml` now runs with `-timeout 25m`. `./db` takes close to the 10 minute default under `-race` on a shared runner; a timeout there failed the `go` job (seen on #306) without any test failing, and the same code had passed on `main`. No test or code change.
+
+### Added: frontend benchmark harness and bundle-size budget (#288 UX-025, Refs only)
+
+- `web/scripts/bundle-size.mjs` measures gzip bytes per route and in total from `build:static`; the committed
+  `web/bench/bundle-baseline.json` is the real baseline and `npm run bench:bundle` (new CI step after `build:static`)
+  fails on growth beyond a provisional 5 percent. `web/src/lib/ux-bench/` holds seeded fixtures (10k findings, 100k
+  traffic), journey oracles and the raw-sample/aggregate/report-recomputation code, tested in `npm test`. Browser
+  journeys, latency, heap, long tasks and the human usability test are NOT_RUN (no browser tooling); no thresholds are
+  frozen. See `docs/ux-performance-benchmark.md`.
+
+### Added: UX benchmark browser runner and first measured baseline (#288 UX-025, Refs only)
+
+- `web/e2e/perf/run.mjs` (Playwright, devDependency `@playwright/test` 1.66.0 pinned) drives five journeys on the non-mock
+  static export with the #302 fixtures (10k findings, 100k traffic) served by an in-test fake API, and writes
+  `ux-bench-raw/1` samples. Baseline for Chromium (20 measured runs) and Firefox (8) is committed in `web/bench/` and
+  recomputed by a test in `npm test`. Journeys, timings, requests, payload, heap, long tasks and React commits; 8 journeys
+  stay NOT_RUN. Thresholds are not set. CI: separate `web-perf-e2e.yml`, only for `web/**`, small fixtures, oracles only.
+  Not in the production image. Details: `docs/ux-performance-benchmark.md`.
+
+### Added: static accessibility regression suite for the web UI (#287 UX-024, Refs only)
+
+- `web/src/lib/a11y-static.mjs` scans every `.tsx` with the TypeScript compiler API for seven WCAG-mapped rules (image
+  alt, icon-only names, click on static elements, positive tabindex, outline removal, unnamed controls, custom dialogs).
+  `a11y-baseline.json` ratchets the counts per rule and file: new violations fail `npm test`, fixes require tightening the
+  baseline. No dependency added. The rendered layer (keyboard, focus restore, contrast, zoom, axe, screen reader) is
+  NOT_RUN: the repo has no browser tooling. Method, baseline and the blocker: `docs/ux-accessibility-baseline.md`.
+  Known defect recorded, not fixed: no global `prefers-reduced-motion` rule (only the shimmer utility honors it).
+
+### Added: rendered accessibility suite, Playwright and axe, WCAG 2.2 AA tags (#287 UX-024, Refs only)
+
+- `web/e2e/` runs axe (wcag2a, wcag2aa, wcag21a, wcag21aa, wcag22aa) on all 33 static routes of the mock-mode export as
+  admin light, admin dark and analyst light, plus keyboard traversal, dialog focus return, focus across polling,
+  role refusal and 200/400 percent reflow checks. Violations are ratcheted per rule and route in `web/e2e/baselines/`;
+  nothing is fixed here and the baseline is not conformance. Chromium is the primary profile, Firefox a compatibility one.
+- New devDependencies with exact versions: `@playwright/test` 1.66.0, `@axe-core/playwright` 4.14.1. Not in the
+  production image. CI: separate workflow `web-a11y-e2e.yml`, only for `web/**`. Details: `docs/ux-accessibility-baseline.md`.
+
 ### Changed: operator and model provenance are separate (issue 248, Refs only)
 
 - **Origins.** Goal, hint, constraint and intent rows now record who wrote them, chosen by the server and never taken from
