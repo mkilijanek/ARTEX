@@ -208,3 +208,42 @@ func TestReproducedRetestsSinceListsOnlyReproducedAndSettled(t *testing.T) {
 		t.Fatalf("limit: %+v %v", one, err)
 	}
 }
+
+// Issue 92: with both automatic settings off, a waiting automatic run is stopped at the claim (as an operator stop,
+// which the retry mode never repeats) and is never started; a manual run behind it is still claimed, and the finding's
+// active slot is free again.
+func TestAutoDetectionQueuedRunIsStoppedWhenTheTriggerIsSwitchedOff(t *testing.T) {
+	x := newDetLayer(t, "auto_switched_off")
+	f := x.finding()
+	queued, _, err := x.auto(f, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manual := x.create(x.finding(), "engine")
+
+	c, err := x.d.ClaimFindingDetectionAuto(x.ctx, 2, false)
+	if err != nil || c == nil || c.ID != manual.ID {
+		t.Fatalf("with the trigger off the claim must take the manual run: %v %v", c, err)
+	}
+	if st, code := x.status(queued.ID), x.text(`SELECT end_code FROM finding_detections WHERE id=$1`, queued.ID); st != "stopped" || code != "operator_stop" {
+		t.Fatalf("queued automatic run: status=%s end_code=%s", st, code)
+	}
+	if got := x.count(`SELECT count(*) FROM finding_detections WHERE id=$1 AND finished_at IS NOT NULL AND error<>''`, queued.ID); got != 1 {
+		t.Fatal("the stopped run carries no reason or finish time")
+	}
+	if got := x.candidates(0, 3); len(got) != 0 {
+		t.Fatalf("a run stopped by the switch must never be retried: %v", got)
+	}
+	// The slot is free: an operator can start a run for the finding.
+	slot := x.create(f, "engine") // fails the test if the stopped run still held the slot
+	x.exec(`UPDATE finding_detections SET status='stopped', end_code='operator_stop', finished_at=now() WHERE id=$1`, slot.ID)
+	// With the trigger on the same claim starts an automatic run, as before.
+	g := x.finding()
+	auto, _, err := x.auto(g, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, err := x.d.ClaimFindingDetectionAuto(x.ctx, 2, true); err != nil || c == nil || c.ID != auto.ID {
+		t.Fatalf("with the trigger on the claim must take the automatic run: %v %v", c, err)
+	}
+}

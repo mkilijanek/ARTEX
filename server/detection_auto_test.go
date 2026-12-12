@@ -441,3 +441,25 @@ func TestAutoDetectionLongBurstIsHandedOnAcrossTicksWithoutLoss(t *testing.T) {
 		}
 	}
 }
+
+// Issue 92: switching both automatic settings off stops the runs that were still waiting (the ingestion delay can keep
+// one pending for many minutes); a manual run is still executed.
+func TestAutoDetectionSwitchedOffStopsQueuedRunsAndLeavesManualOnes(t *testing.T) {
+	h, sc := autoHarness(t)
+	h.setAuto(settingDetectionAuto, true)
+	f := h.extraFinding("queued then switched off")
+	sc.step()
+	runs := h.autoRuns(f)
+	if len(runs) != 1 || runs[0].Status != "pending" {
+		t.Fatalf("expected one pending automatic run: %+v", runs)
+	}
+	h.setAuto(settingDetectionAuto, false)
+	h.startWorkers()
+	run := h.wait(runs[0].ID, "stopped", "completed", "failed")
+	if run.Status != "stopped" || run.EndCode != "operator_stop" {
+		t.Fatalf("the queued automatic run: status=%s end_code=%s", run.Status, run.EndCode)
+	}
+	if h.model.count() != 0 {
+		t.Fatalf("the model was called %d times for a switched-off trigger", h.model.count())
+	}
+}

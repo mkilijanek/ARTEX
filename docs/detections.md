@@ -178,6 +178,12 @@ Each automatic run is an engine run, so a model session. `false_positive`, `dupl
 skipped; a status change later is not retried. With a validation workspace configured, an automatic run does not
 start before the ingestion delay.
 
+**Switching the trigger off.** When both `detection_auto` and `detection_auto_after_retest` are off, the automatic
+runs that are still waiting (behind the cap or the ingestion delay) are stopped the next time an engine worker looks
+for work: status `stopped`, `end_code=operator_stop`, error "Automatic detection was switched off." They never call a
+model, they are not retried (not even if the trigger is switched on again later), and the finding's single active slot
+is free for a manual run. Manual runs are not affected.
+
 **Retry (owner decision of 2026-11-20).** Default: block, so a failed attempt stays the only one. With
 `detection_auto_retry` on, the scheduler starts the next attempt `detectionAutoRetryDelay` (15 minutes) after a
 *failed* attempt, or one stopped by a server restart, up to `detectionAutoRetryMax` (3) attempts per finding (the
