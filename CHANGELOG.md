@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: static accessibility regression suite for the web UI (#287 UX-024, Refs only)
+
+- `web/src/lib/a11y-static.mjs` scans every `.tsx` with the TypeScript compiler API for seven WCAG-mapped rules (image
+  alt, icon-only names, click on static elements, positive tabindex, outline removal, unnamed controls, custom dialogs).
+  `a11y-baseline.json` ratchets the counts per rule and file: new violations fail `npm test`, fixes require tightening the
+  baseline. No dependency added. The rendered layer (keyboard, focus restore, contrast, zoom, axe, screen reader) is
+  NOT_RUN: the repo has no browser tooling. Method, baseline and the blocker: `docs/ux-accessibility-baseline.md`.
+  Known defect recorded, not fixed: no global `prefers-reduced-motion` rule (only the shimmer utility honors it).
+
 ### Changed: operator and model provenance are separate (issue 248, Refs only)
 
 - **Origins.** Goal, hint, constraint and intent rows now record who wrote them, chosen by the server and never taken from
