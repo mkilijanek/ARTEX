@@ -13,6 +13,15 @@ All notable changes to this project are documented in this file. The format is b
   journeys, latency, heap, long tasks and the human usability test are NOT_RUN (no browser tooling); no thresholds are
   frozen. See `docs/ux-performance-benchmark.md`.
 
+### Added: UX benchmark browser runner and first measured baseline (#288 UX-025, Refs only)
+
+- `web/e2e/perf/run.mjs` (Playwright, devDependency `@playwright/test` 1.66.0 pinned) drives five journeys on the non-mock
+  static export with the #302 fixtures (10k findings, 100k traffic) served by an in-test fake API, and writes
+  `ux-bench-raw/1` samples. Baseline for Chromium (20 measured runs) and Firefox (8) is committed in `web/bench/` and
+  recomputed by a test in `npm test`. Journeys, timings, requests, payload, heap, long tasks and React commits; 8 journeys
+  stay NOT_RUN. Thresholds are not set. CI: separate `web-perf-e2e.yml`, only for `web/**`, small fixtures, oracles only.
+  Not in the production image. Details: `docs/ux-performance-benchmark.md`.
+
 ### Changed: operator and model provenance are separate (issue 248, Refs only)
 
 - **Origins.** Goal, hint, constraint and intent rows now record who wrote them, chosen by the server and never taken from

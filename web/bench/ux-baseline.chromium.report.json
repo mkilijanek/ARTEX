@@ -1,0 +1,198 @@
+{
+  "schema": "ux-bench-report/1",
+  "manifest": {
+    "sourceSha": "329f5d31c62a214a76e1529d17148d955e212af5",
+    "node": "v22.23.5",
+    "os": "Linux 6.8.0-155-generic x64",
+    "cpu": "Intel(R) Xeon(R) CPU E5-1650 v2 @ 3.50GHz",
+    "ramBytes": 101173194752,
+    "browser": "chromium 160.0.8195.19",
+    "viewport": "1280x720",
+    "role": "admin",
+    "fixtureVersion": "ux-bench-fixtures/1",
+    "seed": 42,
+    "size": "full"
+  },
+  "aggregates": {
+    "filter-scroll": {
+      "n": 20,
+      "failures": 0,
+      "metrics": {
+        "durationMs": {
+          "known": 20,
+          "p50": 424.5,
+          "p95": 462.2
+        },
+        "interactions": {
+          "known": 20,
+          "p50": 2,
+          "p95": 2
+        },
+        "requests": {
+          "known": 20,
+          "p50": 17,
+          "p95": 17
+        },
+        "payloadBytes": {
+          "known": 20,
+          "p50": 339128,
+          "p95": 339128
+        },
+        "heapBytes": {
+          "known": 20,
+          "p50": 12795388,
+          "p95": 12796848
+        },
+        "longTasks": {
+          "known": 20,
+          "p50": 2,
+          "p95": 2
+        }
+      }
+    },
+    "find-known-finding": {
+      "n": 20,
+      "failures": 0,
+      "metrics": {
+        "durationMs": {
+          "known": 20,
+          "p50": 472.5,
+          "p95": 509.9
+        },
+        "interactions": {
+          "known": 20,
+          "p50": 1,
+          "p95": 1
+        },
+        "requests": {
+          "known": 20,
+          "p50": 17,
+          "p95": 17
+        },
+        "payloadBytes": {
+          "known": 20,
+          "p50": 333308,
+          "p95": 333308
+        },
+        "heapBytes": {
+          "known": 20,
+          "p50": 9538188,
+          "p95": 9546664
+        },
+        "longTasks": {
+          "known": 20,
+          "p50": 1,
+          "p95": 1
+        }
+      }
+    },
+    "findings-cold-load": {
+      "n": 20,
+      "failures": 0,
+      "metrics": {
+        "durationMs": {
+          "known": 20,
+          "p50": 491.2,
+          "p95": 519
+        },
+        "interactions": {
+          "known": 20,
+          "p50": 1,
+          "p95": 1
+        },
+        "requests": {
+          "known": 20,
+          "p50": 40,
+          "p95": 40
+        },
+        "payloadBytes": {
+          "known": 20,
+          "p50": 2372827,
+          "p95": 2372827
+        },
+        "heapBytes": {
+          "known": 20,
+          "p50": 12623564,
+          "p95": 12841652
+        },
+        "longTasks": {
+          "known": 20,
+          "p50": 2,
+          "p95": 2
+        }
+      }
+    },
+    "route-nav-findings-to-traffic": {
+      "n": 20,
+      "failures": 0,
+      "metrics": {
+        "durationMs": {
+          "known": 20,
+          "p50": 220.2,
+          "p95": 234.8
+        },
+        "interactions": {
+          "known": 20,
+          "p50": 1,
+          "p95": 1
+        },
+        "requests": {
+          "known": 20,
+          "p50": 25,
+          "p95": 25
+        },
+        "payloadBytes": {
+          "known": 20,
+          "p50": 502729,
+          "p95": 502729
+        },
+        "heapBytes": {
+          "known": 20,
+          "p50": 10252372,
+          "p95": 10253312
+        },
+        "longTasks": {
+          "known": 20,
+          "p50": 1,
+          "p95": 1
+        }
+      }
+    },
+    "traffic-cold-load": {
+      "n": 20,
+      "failures": 0,
+      "metrics": {
+        "durationMs": {
+          "known": 20,
+          "p50": 368,
+          "p95": 400.6
+        },
+        "interactions": {
+          "known": 20,
+          "p50": 1,
+          "p95": 1
+        },
+        "requests": {
+          "known": 20,
+          "p50": 39,
+          "p95": 39
+        },
+        "payloadBytes": {
+          "known": 20,
+          "p50": 2207721,
+          "p95": 2207721
+        },
+        "heapBytes": {
+          "known": 20,
+          "p50": 8589032,
+          "p95": 8589268
+        },
+        "longTasks": {
+          "known": 20,
+          "p50": 1,
+          "p95": 2
+        }
+      }
+    }
+  }
+}
