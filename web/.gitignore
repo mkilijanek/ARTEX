@@ -40,3 +40,4 @@ next-env.d.ts
 /playwright-report/
 /test-results/
 /blob-report/
+/out-fixture/
