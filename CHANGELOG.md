@@ -4,6 +4,22 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed: goal completion needs stored evidence and is atomic (issue 249)
+
+- **`prove_goal` is one transaction.** The proof edge and the goal state are written together after the server has checked
+  the goal and the evidence; a failed write rolls back both and the tool returns an error instead of "marked met". Retries
+  are idempotent (one edge, one state change).
+- **Evidence must be an eligible stored observation.** A finding needs its stored record and must not be triaged as false
+  positive, ignored or duplicate. A fact needs a worker origin, a declared source that is not `inference`, and
+  `confidence=observed`. The task root, the planner's own facts, inferences, other tasks' nodes and anything the model
+  merely asserts are refused with a stable code (`evidence_ineligible`, `evidence_not_visible`, ...) and change nothing.
+  Before this, any fact or finding proved any goal.
+- **The task is complete only when the server says so.** `goal_met` and the automatic completion read every goal (the old
+  check looked at 1000) and refuse with `goals_open` or `no_goals`; the free-text reason cannot override it. A task with no
+  goals is not complete. The engine re-checks before it persists `done` and again after writing it (a goal added in between withdraws the completion), and does not do so for a paused or deleted task.
+- **Not done:** no operator "complete task" endpoint with an audit row, no retest-verified proof, no migration. See
+  `docs/adr/0020-goal-completion.md`. This is structural enforcement, not a claim of resistance to a live model.
+
 ### Changed: operator and model provenance are separate (issue 248, Refs only)
 
 - **Origins.** Goal, hint, constraint and intent rows now record who wrote them, chosen by the server and never taken from

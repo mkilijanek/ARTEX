@@ -1321,13 +1321,13 @@ func (t *ToolSet) listGoals() actool.CoreTool {
 }
 
 func (t *ToolSet) proveGoal() actool.CoreTool {
-	return t.writeExpTool("prove_goal", "Call when you judge that a finding/fact proves a goal met: links the evidence node to the goal node and marks the goal met.",
+	return t.writeExpTool("prove_goal", "Call when you judge that a finding/fact proves a goal met: the server checks the evidence and, if it is eligible, links it to the goal node and marks the goal met in one step. Eligible evidence is a stored observation: a finding that was not triaged away, or a fact written by a worker with an observed confidence and a source that is not inference. Anything else is refused with a code (evidence_ineligible etc.) and changes nothing; the reason you give is only a note.",
 		obj(map[string]any{
 			"goal_id":     idp("goal node id"),
 			"evidence_id": idp("id of the finding/fact node that proves it"),
 			"reason":      str("why this evidence satisfies the goal"),
 		}, "goal_id", "evidence_id"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				GoalID     json.RawMessage `json:"goal_id"`
 				EvidenceID json.RawMessage `json:"evidence_id"`
@@ -1338,46 +1338,62 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			if goal == 0 || ev == 0 {
 				return actool.Errorf("goal_id and evidence_id are required"), nil
 			}
-			goalNode, err := t.ts.GetNode(goal)
-			if err != nil || goalNode == nil || goalNode.Kind != db.KindGoal {
-				return actool.Errorf("goal_id must be a goal node of this task (related-task goals are read-only)"), nil
-			}
-			evidenceNode, err := t.ts.GetNodeWithSources(ev)
-			if err != nil || evidenceNode == nil || (evidenceNode.Kind != db.KindFact && evidenceNode.Kind != db.KindFinding) {
-				return actool.Errorf("evidence_id must be a fact/finding node of this task or a directly related task"), nil
-			}
-			_ = t.ts.Link(ev, db.RelProves, goal)
-			_ = t.ts.SetNodeState(goal, "met")
-			// Each time a goal is marked met, check whether [all goals] of this task are
-			// met; if so, automatically judge the task complete (set GoalMet) — no need to
-			// rely on the model explicitly calling goal_met.
-			if goals, err := t.ts.ListByKind(db.KindGoal, 1000); err == nil && len(goals) > 0 {
-				allMet := true
-				for _, g := range goals {
-					if g.State != "met" {
-						allMet = false
-						break
-					}
+			// Validation, the proves edge and the goal state are one transaction in the
+			// store: a failed write leaves neither, and no success is reported.
+			proof, err := t.ts.ProveGoal(ctx, goal, ev)
+			if err != nil {
+				if code := db.GoalProofCode(err); code != "" {
+					log.Printf("[goals] prove_refused code=%s", code)
+					return actool.Errorf("prove_goal refused: " + err.Error()), nil
 				}
-				if allMet {
-					t.GoalMet = true
-					t.Reason = fmt.Sprintf("all %d goals are met (last triggered by goal %d)", len(goals), goal)
-					return actool.Text(fmt.Sprintf("goal %d marked met; all goals of this task are met — the task is automatically judged complete", goal)), nil
-				}
+				log.Printf("[goals] prove_failed code=store_error")
+				return actool.Errorf("prove_goal failed: code=store_error; nothing was changed, retry later"), nil
 			}
-			return actool.Text(fmt.Sprintf("goal %d marked met", goal)), nil
+			verdict, err := t.ts.GoalCompletion(ctx)
+			if err != nil {
+				log.Printf("[goals] completion_check_failed code=store_error")
+				return actool.Errorf(fmt.Sprintf("goal %d is marked met, but the completion check failed (code=store_error); the task is not judged complete", goal)), nil
+			}
+			msg := fmt.Sprintf("goal %d marked met", goal)
+			if !proof.Changed {
+				msg = fmt.Sprintf("goal %d was already proven by this evidence (no change)", goal)
+			}
+			if verdict.Complete {
+				t.GoalMet = true
+				t.Reason = fmt.Sprintf("all %d goals are met (last triggered by goal %d)", verdict.Total, goal)
+				return actool.Text(msg + "; all goals of this task are met — the task is automatically judged complete"), nil
+			}
+			return actool.Text(msg + fmt.Sprintf("; %d of %d goals still open", verdict.Open, verdict.Total)), nil
 		})
 }
 
+// goalMet is the model-facing completion call. It carries no authority of its own:
+// the reason is a note, and the task is judged complete only when the server-owned
+// predicate holds (every goal met, at least one goal). Otherwise it is refused with a
+// stable code. An operator ends a task by hand through the task controls, which stay
+// separate from this automated path.
 func (t *ToolSet) goalMet() actool.CoreTool {
-	return writeTool("goal_met", "[End the entire task immediately] — call only when you are sure [all of the task's goals are truly met and it is complete overall] (note: the task as a [whole]; having met just one goal / one flag / one finding [does not count] — in that case mark that goal with prove_goal). ⚠️ It is NOT for \"ending this planning round\": if there is no new intent to dispatch this round, or you're waiting on worker output, [just end the round — do NOT call this tool] (0 intents is a perfectly normal outcome). Prefer prove_goal to prove goals one by one; goal_met is only a means to skip per-goal proofs and complete the task globally.",
-		obj(map[string]any{"reason": str("grounds for completion (must be evidence that the goals are truly met, not a round-ending reason like 'no new directions this round')")}, "reason"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+	return writeTool("goal_met", "[End the entire task] — call only when all of the task's goals are truly met and it is complete overall (note: the task as a [whole]; having met just one goal / one flag / one finding [does not count] — in that case mark that goal with prove_goal). The server checks the goal states itself and refuses (code goals_open or no_goals) unless every goal is already met through prove_goal; your reason cannot override that. ⚠️ It is NOT for \"ending this planning round\": if there is no new intent to dispatch this round, or you're waiting on worker output, [just end the round — do NOT call this tool] (0 intents is a perfectly normal outcome). Prove goals one by one with prove_goal.",
+		obj(map[string]any{"reason": str("a note on why the task is complete (not a round-ending reason like 'no new directions this round'); it is not evidence")}, "reason"),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct{ Reason string }
 			_ = json.Unmarshal(in, &a)
+			if t.ts == nil {
+				log.Printf("[goals] goal_met_refused code=unavailable")
+				return actool.Errorf("goal_met refused: code=unavailable; no task context to check the goals against"), nil
+			}
+			verdict, err := t.ts.GoalCompletion(ctx)
+			if err != nil {
+				log.Printf("[goals] goal_met_refused code=store_error")
+				return actool.Errorf("goal_met refused: code=store_error; the goal states could not be read"), nil
+			}
+			if !verdict.Complete {
+				log.Printf("[goals] goal_met_refused code=%s open=%d total=%d", verdict.Reason, verdict.Open, verdict.Total)
+				return actool.Errorf(fmt.Sprintf("goal_met refused: code=%s open=%d total=%d; prove each goal with prove_goal, or leave completion to the operator", verdict.Reason, verdict.Open, verdict.Total)), nil
+			}
 			t.GoalMet = true
 			t.Reason = a.Reason
-			return actool.Text("acknowledged: goal marked met"), nil
+			return actool.Text("acknowledged: all goals are met; the task is judged complete"), nil
 		})
 }
 
