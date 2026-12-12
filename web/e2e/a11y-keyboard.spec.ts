@@ -101,8 +101,20 @@ test("focus: a polling refresh does not move focus", async ({ page }) => {
   await search.focus();
   await page.keyboard.type("scan");
   await expect(search).toBeFocused();
+  // Count DOM mutations so the test proves a timer really fired and re-rendered (mock data is identical on every poll).
+  await page.evaluate(() => {
+    const w = window as unknown as { __mutations: number };
+    w.__mutations = 0;
+    new MutationObserver((m) => {
+      w.__mutations += m.length;
+    }).observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
+  });
   // Run several poll periods of the list (and the 1 s clock tick) in virtual time.
   for (let i = 0; i < 6; i++) await page.clock.runFor(10_000);
+  expect(
+    await page.evaluate(() => (window as unknown as { __mutations: number }).__mutations),
+    "no timer-driven update happened",
+  ).toBeGreaterThan(0);
   await expect(search).toBeFocused();
   await expect(search).toHaveValue("scan");
 });
