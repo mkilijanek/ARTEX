@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: frontend benchmark harness and bundle-size budget (#288 UX-025, Refs only)
+
+- `web/scripts/bundle-size.mjs` measures gzip bytes per route and in total from `build:static`; the committed
+  `web/bench/bundle-baseline.json` is the real baseline and `npm run bench:bundle` (new CI step after `build:static`)
+  fails on growth beyond a provisional 5 percent. `web/src/lib/ux-bench/` holds seeded fixtures (10k findings, 100k
+  traffic), journey oracles and the raw-sample/aggregate/report-recomputation code, tested in `npm test`. Browser
+  journeys, latency, heap, long tasks and the human usability test are NOT_RUN (no browser tooling); no thresholds are
+  frozen. See `docs/ux-performance-benchmark.md`.
+
 ### Added: static accessibility regression suite for the web UI (#287 UX-024, Refs only)
 
 - `web/src/lib/a11y-static.mjs` scans every `.tsx` with the TypeScript compiler API for seven WCAG-mapped rules (image
