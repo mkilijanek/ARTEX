@@ -27,6 +27,16 @@ All notable changes to this project are documented in this file. The format is b
   error. Tests: unit (file names, Markdown round trip, PDF structure and text extraction) and Playwright real downloads in
   Chromium and Firefox on synthetic mock fixtures (f-4, f-7).
 
+### Added: Benchmark Center, stage 1: pure measurement and comparison contract (Refs #251)
+
+- New package `benchmark` (standard library only, no database, network or clock): sample/provenance types, nearest-rank
+  quantiles, aggregates (n_total/n_success/n_failed/n_skipped/n_missing, SD from n>=2, p99 from n>=100, warmups excluded,
+  missing is never zero), stream timings (TTFT is the first visible text, thinking is separate), and `Compare` with
+  identity/compatibility checks, frozen regression policy digest, fixed-seed bootstrap interval, per-case verdict
+  pass/fail/inconclusive/not_run/incompatible and a mandatory-oracle override. ADR 0019 records the decisions.
+- No schema change, no route, no UI yet; nothing is run and no provider is called. The durable store, API, runner and
+  Settings page follow in later PRs of the same issue.
+
 ### Fixed: CI race step no longer fails on the default 10 minute test timeout
 
 - `go test -race` in `.github/workflows/ci.yml` now runs with `-timeout 25m`. `./db` takes close to the 10 minute default under `-race` on a shared runner; a timeout there failed the `go` job (seen on #306) without any test failing, and the same code had passed on `main`. No test or code change.
