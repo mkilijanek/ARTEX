@@ -54,6 +54,9 @@ func TestCORSAllowlistedOriginOnly(t *testing.T) {
 	if w.Header().Get("Access-Control-Allow-Origin") != "https://panel.example.com" || w.Header().Get("Access-Control-Allow-Headers") != "Content-Type, Authorization" {
 		t.Fatalf("allowed origin: %v", w.Header())
 	}
+	if w.Header().Get("Access-Control-Allow-Methods") != "GET,POST,PUT,PATCH,DELETE,OPTIONS" {
+		t.Fatalf("allowed methods: %q", w.Header().Get("Access-Control-Allow-Methods"))
+	}
 	if w.Header().Get("Access-Control-Allow-Credentials") != "" {
 		t.Error("credentials must not be allowed cross-origin")
 	}
