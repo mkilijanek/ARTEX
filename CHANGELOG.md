@@ -4,6 +4,27 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: code-owned capability profiles for agent sessions (issue 119, Refs only)
+
+- **What.** Every session now gets a capability profile chosen in code from its kind and role (worker, planner, main agent,
+  operator chat, finding retest; an unknown kind gets the restrictive default). It is applied in `newSession` to the final
+  tool list and the deferred-tool names, after `AugmentTools`, the tools table, MCP, custom tools and every SDK option
+  rewrite, and again on each call by the name of the tool that would run (a deferred tool reaches the hook under its own
+  name). A denied tool is absent from the session, a call to it is refused, and its implementation never runs; the removal
+  is logged and shown in the session's activity trace.
+- **Closed.** Cross-task (`spawn_task`, `pause_task`, `get_task_graph`, ...) and platform-changing tools (`create_mcp`,
+  `update_mcp`, `create_skill`, `create_custom_tool`, `delete_assets_by_host`, ...) can no longer reach a worker, planner,
+  main-agent or retest session through a tools-table binding, a custom tool of the same name or an MCP server. They stay
+  available to ordinary operator chats (the built-in Auto agent). `mcp_status` and `ask_operator` stay available to executors.
+  Behaviour change: an operator who had bound one of those tools to a worker, planner, main agent or the retester loses it
+  there; the default bindings (Auto only) are unchanged.
+- **Not changed.** The shell, file, web and background classes stay permitted for the roles that have them today; narrowing
+  the planner and main agent to domain tools is an owner decision (ADR 0016 Q7). Detector and ASM keep their exact allow
+  lists. A nil tool list is still refused. No migration.
+- **Tests.** `agent/capability_test.go` (table-driven per role, dynamic bindings, deferred dispatch, per-call refusal, call
+  count zero, emptied list never becomes the SDK defaults, the profile table pinned) and
+  `TestCapabilityClassesMatchTheServersToolSets` (the class lists equal the server's real tool sets).
+
 ### Changed: operator and model provenance are separate (issue 248, Refs only)
 
 - **Origins.** Goal, hint, constraint and intent rows now record who wrote them, chosen by the server and never taken from
