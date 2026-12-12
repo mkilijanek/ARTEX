@@ -93,11 +93,17 @@ export function normalizeFormat(format) {
 }
 
 function truncateToBytes(text, maxBytes) {
-  if (utf8Length(text) <= maxBytes) return text;
-  const chars = Array.from(text);
-  while (chars.length > 0 && utf8Length(chars.join("")) > maxBytes) chars.pop();
+  let bytes = 0;
+  let end = 0;
+  for (const ch of text) {
+    const n = utf8Length(ch);
+    if (bytes + n > maxBytes) break;
+    bytes += n;
+    end += ch.length;
+  }
+  if (end === text.length) return text;
   // Do not leave a dangling combining mark / joiner at the cut.
-  return chars.join("").replace(/[\p{M}\u{200d}]+$/u, "");
+  return text.slice(0, end).replace(/[\p{M}\u{200d}]+$/u, "");
 }
 
 // findingReportFilename({id, name, vulnclass, severity}, "pdf" | "md") -> "[HIGH] finding-1043 - Access control issue.md".
@@ -108,7 +114,8 @@ export function findingReportFilename(finding, format) {
   const id = sanitizeId(finding?.id);
   const prefix = `[${severity.toUpperCase()}] finding-${id} - `;
   const suffix = `.${ext}`;
-  const budget = MAX_FILENAME_BYTES - utf8Length(prefix) - utf8Length(suffix);
+  // Reserve the longest supported extension for both formats: their base names must agree even at the limit.
+  const budget = MAX_FILENAME_BYTES - utf8Length(prefix) - Math.max(...FINDING_REPORT_FORMATS.map((ext) => utf8Length("." + ext)));
   let title = truncateToBytes(sanitizeTitle(findingDisplayTitle(finding ?? {})), budget);
   title = trimEnds(title);
   if (title === "") title = FALLBACK_TITLE;

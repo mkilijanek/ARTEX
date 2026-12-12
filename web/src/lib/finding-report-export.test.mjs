@@ -39,6 +39,17 @@ test("both formats share the same base name", () => {
   assert.equal(pdf.slice(0, -4), md.slice(0, -3));
 });
 
+test("long titles have identical PDF/Markdown base names, including the byte limit", () => {
+  for (const unit of ["A", "ą", "日", "😀", "é"]) {
+    const record = f({ name: unit.repeat(100_000) });
+    const pdf = findingReportFilename(record, "pdf");
+    const md = findingReportFilename(record, "md");
+    assert.equal(pdf.slice(0, -4), md.slice(0, -3));
+    assert.ok(utf8Length(pdf) <= MAX_FILENAME_BYTES);
+    assert.ok(utf8Length(md) <= MAX_FILENAME_BYTES);
+  }
+});
+
 test("identical titles with different ids give different names; a changed severity or title changes the name", () => {
   const a = findingReportFilename(f({ id: "1" }), "pdf");
   const b = findingReportFilename(f({ id: "2" }), "pdf");
