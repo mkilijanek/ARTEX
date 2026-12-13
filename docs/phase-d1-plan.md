@@ -52,7 +52,7 @@ advisory while `curl` is available. No doc will say "destinations are enforced".
 - The shell and recording-proxy egress gate (D.1 follow-up; decision Q1).
 - Live-model evaluation.
 - Defaults of `ARTEX_BOUNDED_CONTEXT`, `ARTEX_CACHE_PREFIX`, `ARTEX_COMPACTION_MEMO` and `ARTEX_WORKER_CONTEXT`
-  (#1, #2, #33 stay open).
+  (#1, #2, #33 stay open; status when written. They are closed since 2026-12-07 and their live acceptance is owned by #217, see the "Acceptance ledger" in [rollout-acceptance.md](rollout-acceptance.md)).
 - Any `third_party/norma` patch. The hooks exist (`agentcore.go:111-120`).
 - Guard hooks for planner and main sessions, and the `main_agent` origin (D.1 follow-up; Q4, Q5).
 - Server-checkable goal proof, the `prove_goal` refusal and `confidence=observed` (goal-proof iteration; Q6–Q8).
