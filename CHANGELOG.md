@@ -12,20 +12,29 @@ All notable changes to this project are documented in this file. The format is b
   bidi/zero-width characters and trailing dots/spaces are replaced or removed, the name is bounded to 200 UTF-8 bytes
   without splitting a character, Unicode such as Polish letters is kept). An unknown severity or format is an explicit
   error, never LOW. The name is only the `download` attribute of an anchor, never a path.
-- Markdown is the stored report byte for byte as UTF-8 (`text/markdown;charset=utf-8`, no BOM, no added header). The PDF
-  is generated in the browser from the same stored report (A4 portrait, embedded Geist subset so Polish letters work,
-  selectable text, headings, lists, quotes, tables with repeated header row, code, wrapped long URLs, page numbers, severity
-  and id in the header). No LLM call, no upload, no remote converter, no print dialog and no headless browser. The report is
-  untrusted: raw HTML is drawn as text, links and images are text (no link annotation, no action), characters the font lacks
-  become `?` and the PDF says so. Reports over 1 MiB, blank reports and PDFs over 300 pages are rejected with a message,
-  never clipped. A stale report is exported as stored and the operator is told so; the existing warning stays.
-- The PDF writer is a small in-repo module (`web/src/lib/finding-report-pdf.mjs`) instead of a library: pdf-lib + fontkit
-  alone is 548 KB gzip against a 79 KB (5 percent) bundle budget even when lazily loaded. It is loaded with a dynamic
-  import, so no page's first load grows. Only parser packages already shipped by react-markdown (`unified`, `remark-parse`)
-  become direct dependencies, pinned. Fonts are three static same-origin files in `web/public/fonts/pdf/` (Geist, SIL OFL
-  1.1, licence included), part of `web/out` only. One export runs at a time; the busy state is released after success and
-  error. Tests: unit (file names, Markdown round trip, PDF structure and text extraction) and Playwright real downloads in
-  Chromium and Firefox on synthetic mock fixtures (f-4, f-7).
+- Markdown is the stored report byte for byte as UTF-8 (`text/markdown;charset=utf-8`, no BOM, no added header) and never
+  loads any PDF code. The PDF is generated in the browser, in a dedicated lazy Web Worker that starts only when PDF is
+  chosen, with the maintained library pdfmake 0.3.16 (MIT; pdfkit/fontkit inside) at an exact pinned version. The report
+  is mapped from the Markdown AST into a narrow data-only model (headings, paragraphs, lists, quotes, tables, literal code,
+  plain text) and only then into a whitelisted pdfmake definition: no report-supplied definition, HTML/CSS, URL, image,
+  SVG, remote font, link, action, attachment or script ever reaches the renderer; URL access and local file access are
+  denied and the http(s) protocol handlers are removed. Fonts are three fixed same-origin Geist files (SIL OFL 1.1,
+  403,388 bytes, recorded with source package, version, integrity and SHA-256 in `web/public/fonts/pdf/FONTS.json`,
+  reproducible with `node scripts/sync-pdf-fonts.mjs --check`), read with a streamed, capped, abortable fetch
+  (`redirect: "error"`, size and SHA-256 verified).
+- One 30 s deadline counts from the click and covers worker start, font download, parse, layout and serialisation; the
+  worker is terminated on timeout, cancel, unmount, another finding or account change, late or foreign replies are ignored
+  and nothing is downloaded for a stale context. Limits: 1 MiB UTF-8 input, 300 pages, Markdown node, table-cell and
+  layout-line caps, output size cap; every limit is an explicit error, nothing is clipped.
+- Fidelity: Markdown stays authoritative. Nothing is normalised or collapsed in code; tabs, repeated and leading spaces are
+  kept. Invisible, control, bidirectional, combining and unsupported characters (Arabic, Hebrew, CJK, ...) are written as a
+  highlighted `[U+XXXX]` once per occurrence and counted in a notice, so NFC and NFD stay distinguishable and no glyph
+  collapses in the text layer; full Unicode is NOT supported. Tables use a fixed-width grid only when every token fits,
+  otherwise a vertical "Column: value" layout (also for tall headers/rows); long tokens wrap, none is clipped.
+- The previous in-repo PDF engine is removed. PDF assets (worker, renderer, fonts) are requested only after choosing PDF;
+  the Playwright suite proves this in Chromium and Firefox with a server-side request log. Poppler and qpdf now validate
+  every PDF in CI (required, not optional). The size-budget exception for the lazy PDF payload is the owner decision
+  recorded in #288; the baseline was not changed.
 
 ### Added: Benchmark Center, stage 1: pure measurement and comparison contract (Refs #251)
 

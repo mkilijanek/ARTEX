@@ -1,0 +1,35 @@
+{
+  "schema": "artex-pdf-fonts/1",
+  "source": {
+    "package": "geist",
+    "version": "1.7.2",
+    "resolved": "https://registry.npmjs.org/geist/-/geist-1.7.2.tgz",
+    "integrity": "sha512-Gu5lDFa3pLRyoBlBPf0QIFHVdWAnpco7fS1bJm41jyLPFoguBgiubseUN2oLXMgqZ7uxAxDoXcHMhCY/fOTTgg=="
+  },
+  "license": {
+    "spdx": "OFL-1.1",
+    "file": "LICENSE-Geist-OFL.txt",
+    "copyright": "Copyright (c) 2023 Vercel, in collaboration with basement.studio"
+  },
+  "totalBytes": 403388,
+  "files": {
+    "Geist-Regular.ttf": {
+      "slot": "regular",
+      "bytes": 126048,
+      "sha256": "5c8968eafb98a4c4f47033daf29e38e284a6f2a82eb017d171ab040fe7c4b615",
+      "from": "geist/dist/fonts/geist-sans/Geist-Regular.ttf"
+    },
+    "Geist-Bold.ttf": {
+      "slot": "bold",
+      "bytes": 128824,
+      "sha256": "e866b423b755233cae8bce6a37519f6fe630be9772fa08fc3114bff15bc8580f",
+      "from": "geist/dist/fonts/geist-sans/Geist-Bold.ttf"
+    },
+    "GeistMono-Regular.ttf": {
+      "slot": "mono",
+      "bytes": 148516,
+      "sha256": "42d8ad2e610238e64e8abfcde3037c63f7850a73928742b7ab7229d897bcb155",
+      "from": "geist/dist/fonts/geist-mono/GeistMono-Regular.ttf"
+    }
+  }
+}
