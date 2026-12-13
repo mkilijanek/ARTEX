@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: bounded offline OpenAPI 3.0/3.1 structural normalization (issue 321, part of issue 314)
+
+- New pure-Go `asm.NormalizeOfflineOpenAPI`: strict bounded JSON (bytes, depth, nodes, duplicate keys, trailing data,
+  UTF-8) to a deterministic, declared-only result with operation and parameter IDs from `APIOperationKey` and
+  `APIParameterKey`, path/operation parameter override, request body and response (status selector, media type, headers)
+  structure, typed nested property and array nodes with requiredness, and bounded local `$ref` resolution with cycle,
+  depth and count limits. Compositions and unsupported keywords are `partial`/`unknown`, never flattened. External
+  references, servers, examples, defaults, descriptions, security data and vendor extensions are never fetched or
+  copied; omissions and truncation are reported in an explicit coverage block. No DB, no network, no stored documents.
+
 ### Fixed: queued automatic detection runs no longer start after the trigger is switched off (issue 92, part of epic 87)
 
 - Switching both `detection_auto` and `detection_auto_after_retest` off now stops the automatic runs that are still

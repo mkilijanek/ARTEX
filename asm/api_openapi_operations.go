@@ -8,17 +8,17 @@ import (
 
 // OfflineAPIOperation is a declared fact, never evidence of reachability.
 type OfflineAPIOperation struct {
-	ID string
+	ID     string
 	Method string
-	Path string
+	Path   string
 }
 
 // OfflineAPIOperations is intentionally partial until parameter, schema and
 // reference normalization are implemented. It contains no raw document data.
 type OfflineAPIOperations struct {
-	Origin APIOrigin
+	Origin     APIOrigin
 	Operations []OfflineAPIOperation
-	Partial bool
+	Partial    bool
 }
 
 // NormalizeOfflineAPIOperations requires an explicit trusted origin and a
