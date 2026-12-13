@@ -16,6 +16,104 @@ All notable changes to this project are documented in this file. The format is b
   excepted. Raw measurements and the attributed asset list are printed. New pure tests in `src/lib/bundle-gate.test.mjs`
   and a Playwright request check `web/e2e/pdf-assets.spec.ts` (PDF assets must not load on navigation, idle or Export menu).
 
+### Fixed: queued automatic detection runs no longer start after the trigger is switched off (issue 92, part of epic 87)
+
+- Switching both `detection_auto` and `detection_auto_after_retest` off now stops the automatic runs that are still
+  waiting (behind the concurrency cap or the ingestion delay) instead of starting them later: they end `stopped` with
+  `end_code=operator_stop`, are never retried and free the finding's active slot. Manual runs are unaffected. No schema
+  change.
+
+### Added: user documentation of roles and accounts (issue 77, acceptance criterion 11)
+
+- docs/user-accounts.md states the two roles and what each can do, how the admin manages accounts, the upgrade notes
+  (the existing account is the admin, earlier sessions stay valid until they expire or the first admin password change)
+  and the stated limits of the separation (the agent shell, isolation not active, shared chats, Workspace and the
+  visible LLM Recording and Tool Execution pages). The README links it. A test keeps the page in step with the code
+  (platform tools, Workspace directories, the isolation switch, the error codes).
+
+### Security: the API no longer answers `Access-Control-Allow-Origin: *` (#239 D15)
+
+- Every `/api/` response carried `Access-Control-Allow-Origin: *`. It could not expose an authenticated session (the
+  cookie is `SameSite=Strict`, and a wildcard is never honoured with credentials), but it let any page read the public
+  routes and a response obtained with a bearer token. The panel and the browser extension do not need it (same origin,
+  and extension host permissions). CORS headers are now sent only to the origins listed in `ARTEX_CORS_ORIGINS`
+  (comma-separated exact origins, no wildcard; unset means none), with `Vary: Origin` and `Authorization` allowed.
+  A separate front end on another origin must list its origin.
+
+### Changed: Norma SDK v0.23.0 (issue 102, validation of the current SDK)
+
+- `go.mod` requires `github.com/mkilijanek/Norma` v0.23.0 (v0.22.1 and v0.22.2 are test, tooling and documentation only).
+  v0.23.0 makes `Client.Close` of a backend-started stdio MCP server return an error when termination is unconfirmed;
+  ARTEX starts local processes only, for which `Close` still returns nil. `scripts/check-norma-module.sh` passes (tag signed).
+- New test `TestConnectStdioMCPAgainstTheRealSDKClient` runs `connectStdioMCP` against the real SDK stdio client and a
+  helper MCP process: handshake, `tools/list`, `Close` returning nil twice. Docs: `docs/norma-sdk-scope4-review.md` gains
+  the v0.23.0 row. No live-model run was made.
+
+### Changed: acceptance ledger for the token-optimization flags (issue 250, Refs only)
+
+- **Docs only, no default or code change.** `docs/rollout-acceptance.md` has a new "Acceptance ledger": per setting the
+  default, implementation, offline evidence, live evidence, gate and owner issue; the comparisons not measured
+  separately (asset projection vs compact launch, bounded context, cache prefix, memo, envelope overhead, Tool RAG
+  locked/unlocked, billed cost, live Ollama); and the original criteria of #1, #2, #25, #27 and #33 that remain
+  open, now owned by #217 (live runs), #251 (runner) and #102 (SDK). No row is marked accepted; no default-change decision
+  is recorded. `docs/token-benchmark.md` gets a "Current status" section; the 2026-11-26 status stays as a dated historical
+  record; the preliminary -29 % result is scoped (v0.8.4m, n=2/1, input tokens including cache reads, not a billed saving).
+- **Guard.** `TestRolloutAcceptanceDocMatchesCodeAndCompose` fails when the ledger defaults differ from
+  `docker-compose.yml` or the code, or a row loses its owner or claims an accepted state.
+- **Fixed.** Twelve stale `file:line` anchors in `docs/token-audit.md` were repaired with `scripts/check-doc-anchors.sh --update`.
+
+### Docs: add the adversarial audit report that PR 262 described but did not commit (Refs #7)
+
+- `docs/adversarial-audit-2026.md` was written for the audit of agent attack classes (ASM, chat bridge, raw MCP results, main-agent writes) but `/docs/*` is git-ignored, so it never reached `main` and `TestAgenticAuditDocTestsExist` skipped it silently. It is now tracked; the test checks every `TestName` it cites.
+
+### Docs: threat model and invariants for isolated execution, revision 2 (issue 118, Refs only)
+
+- **ADR 0016 extended, not replaced.** Re-based on `a0c1d85e`: E3 (`Monitor` and the background tools) recorded as closed by
+  PR #197; stale file and line references corrected; the ASM profile, artifacts (E17) and the LLM provider (E18) added to
+  the inventory; an entry-point matrix (principal, data, trusted policy, failure action, owner); restart, revocation and
+  shared-host resources; abuse cases AB16 to AB19; `ISO-NN` invariants mapped to the FC requirements and the #131 checks;
+  secure, `required` and LAB modes; what a mock proves versus a real KVM run; the result of each cited test (60 pass, 4
+  skipped with reasons, none failed). The status stays Proposed. No behaviour change.
+- **Test.** `agent/kata_adr_doc_test.go` fails when the ADR cites a test that does not exist, points at a file or line that
+  does not exist, or defines an invariant with no row in the test mapping.
+
+### Changed: goal completion needs stored evidence and is atomic (issue 249)
+
+- **`prove_goal` is one transaction.** The proof edge and the goal state are written together after the server has checked
+  the goal and the evidence; a failed write rolls back both and the tool returns an error instead of "marked met". Retries
+  are idempotent (one edge, one state change).
+- **Evidence must be an eligible stored observation.** A finding needs its stored record and must not be triaged as false
+  positive, ignored or duplicate. A fact needs a worker origin, a declared source that is not `inference`, and
+  `confidence=observed`. The task root, the planner's own facts, inferences, other tasks' nodes and anything the model
+  merely asserts are refused with a stable code (`evidence_ineligible`, `evidence_not_visible`, ...) and change nothing.
+  Before this, any fact or finding proved any goal.
+- **The task is complete only when the server says so.** `goal_met` and the automatic completion read every goal (the old
+  check looked at 1000) and refuse with `goals_open` or `no_goals`; the free-text reason cannot override it. A task with no
+  goals is not complete. The engine re-checks before it persists `done` and again after writing it (a goal added in between withdraws the completion), and does not do so for a paused or deleted task.
+- **Not done:** no operator "complete task" endpoint with an audit row, no retest-verified proof, no migration. See
+  `docs/adr/0020-goal-completion.md`. This is structural enforcement, not a claim of resistance to a live model.
+
+### Added: code-owned capability profiles for agent sessions (issue 119, Refs only)
+
+- **What.** Every session now gets a capability profile chosen in code from its kind and role (worker, planner, main agent,
+  operator chat, finding retest; an unknown kind gets the restrictive default). It is applied in `newSession` to the final
+  tool list and the deferred-tool names, after `AugmentTools`, the tools table, MCP, custom tools and every SDK option
+  rewrite, and again on each call by the name of the tool that would run (a deferred tool reaches the hook under its own
+  name). A denied tool is absent from the session, a call to it is refused, and its implementation never runs; the removal
+  is logged and shown in the session's activity trace.
+- **Closed.** Cross-task (`spawn_task`, `pause_task`, `get_task_graph`, ...) and platform-changing tools (`create_mcp`,
+  `update_mcp`, `create_skill`, `create_custom_tool`, `delete_assets_by_host`, ...) can no longer reach a worker, planner,
+  main-agent or retest session through a tools-table binding, a custom tool of the same name or an MCP server. They stay
+  available to ordinary operator chats (the built-in Auto agent). `mcp_status` and `ask_operator` stay available to executors.
+  Behaviour change: an operator who had bound one of those tools to a worker, planner, main agent or the retester loses it
+  there; the default bindings (Auto only) are unchanged.
+- **Not changed.** The shell, file, web and background classes stay permitted for the roles that have them today; narrowing
+  the planner and main agent to domain tools is an owner decision (ADR 0016 Q7). Detector and ASM keep their exact allow
+  lists. A nil tool list is still refused. No migration.
+- **Tests.** `agent/capability_test.go` (table-driven per role, dynamic bindings, deferred dispatch, per-call refusal, call
+  count zero, emptied list never becomes the SDK defaults, the profile table pinned) and
+  `TestCapabilityClassesMatchTheServersToolSets` (the class lists equal the server's real tool sets).
+
 ### Added: Benchmark Center, stage 1: pure measurement and comparison contract (Refs #251)
 
 - New package `benchmark` (standard library only, no database, network or clock): sample/provenance types, nearest-rank
@@ -25,6 +123,15 @@ All notable changes to this project are documented in this file. The format is b
   pass/fail/inconclusive/not_run/incompatible and a mandatory-oracle override. ADR 0019 records the decisions.
 - No schema change, no route, no UI yet; nothing is run and no provider is called. The durable store, API, runner and
   Settings page follow in later PRs of the same issue.
+### Added: Benchmark Center, stage 2: storage for durable benchmark runs (Refs #251)
+
+- Migration `5011_benchmark_center.sql` (downgrade-safe: yes): `benchmark_runs`, `benchmark_case_results`,
+  `benchmark_samples`, `benchmark_baselines`. At most one non-terminal run exists at a time (a unique partial index decides,
+  so two concurrent starts yield one run); a repeated start with the same key and plan returns the same run, the same key
+  with another plan is a conflict; samples are write-once and a missing number stays NULL; the executor writes only with
+  its current lease and fence; at start-up a run with an expired lease is marked `interrupted` and never resumed (no replay
+  of possibly billable calls). Drop recipe `rollback-drop-5011.sql`; see `docs/schema-upgrade.md`.
+- `db/benchmark.go` is the storage layer only. No route, runner or UI exists yet and nothing is executed.
 
 ### Fixed: CI race step no longer fails on the default 10 minute test timeout
 
