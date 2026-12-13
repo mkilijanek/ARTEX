@@ -32,6 +32,9 @@ var errNilToolList = errors.New("session options carry no tool list: every sessi
 type SessionInfo struct {
 	Kind string // worker, chat, main, run
 	ID   string
+	// Role is the code-known role behind the session; it selects the capability profile (capability.go). The code that
+	// builds the session sets it. Empty means "derive it from Kind"; it is never read from an agent row or a binding.
+	Role Role
 	// Emit receives the warning record the guard adds to the session's activity trace when
 	// isolation is not enforced. It may be nil.
 	Emit func(db.Activity)
@@ -63,6 +66,18 @@ func newSession(ctx context.Context, opts agentcore.Options, info SessionInfo) (
 		if err := checkRestrictedOptions(opts, info.ToolAllow); err != nil {
 			return nil, nil, err
 		}
+	}
+	// The capability profile of the session's role applies to the final list: whatever AugmentTools, the tools table,
+	// an MCP server, a custom tool or a deferred binding put there, a tool of a class the role does not permit is removed
+	// here, and the per-call check in guardHooks refuses it again by name.
+	info.Role = resolveRole(info)
+	{
+		kept, keptDeferred, dropped := applyCapabilityProfile(profileForRole(info.Role), opts.Tools, opts.DeferredTools)
+		opts.Tools = kept
+		if opts.DeferredTools != nil {
+			opts.DeferredTools = keptDeferred
+		}
+		reportDroppedTools(info, info.Role, dropped)
 	}
 	if SandboxRequired() {
 		// The SDK's Monitor and TaskOutput/TaskStop/TaskList run bash -c on the Core host and
@@ -169,15 +184,22 @@ func registerPostToolUse(name string, fn PostToolUseFunc) (remove func()) {
 // guardHooks composes the session's own hooks (workers and chats have a registry; the planner,
 // main agent, goals and the connection test have none) with the PostToolUse registry.
 type guardHooks struct {
-	inner harness.HookRunner
-	info  SessionInfo
+	inner   harness.HookRunner
+	info    SessionInfo
+	profile capabilityProfile
 }
 
 func newGuardHooks(inner harness.HookRunner, info SessionInfo) *guardHooks {
-	return &guardHooks{inner: inner, info: info}
+	info.Role = resolveRole(info)
+	return &guardHooks{inner: inner, info: info, profile: profileForRole(info.Role)}
 }
 
 func (h *guardHooks) PreToolUse(ctx context.Context, name string, input []byte) (bool, string, []byte) {
+	// The capability profile is checked first and by the name of the tool that would run (a deferred tool reaches here
+	// under its own name as well as the dispatcher's). A refused call never reaches the session's own hooks or the tool.
+	if reason := capabilityDenied(h.profile, name); reason != "" {
+		return true, reason, nil
+	}
 	if h.inner == nil {
 		return false, "", nil
 	}
