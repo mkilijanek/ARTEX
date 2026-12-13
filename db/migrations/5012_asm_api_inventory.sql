@@ -21,15 +21,21 @@
 -- body path). The composite foreign key (schedule_id, operation_id) keeps a parameter inside its operation's schedule.
 -- asm_api_sources: one row per source (a specification or an observation stream) of a schedule. last_seq is the revision
 -- counter; the ingest takes this row FOR UPDATE, which serializes concurrent revisions of one source.
--- asm_api_source_revisions: the immutable ledger. A revision is identified by (schedule, source, revision id); its digest
--- covers its metadata and membership, so an exact replay is a no-op and a different content under the same id is a conflict.
+-- asm_api_source_revisions: the immutable, compact revision ledger. A revision is identified by (schedule, source, revision
+-- id); its digest covers its metadata, origins and membership, so an exact replay is a no-op and a different content under
+-- the same id is a conflict. The ledger row SURVIVES the retention of the details: retention deletes only the observations
+-- and changes of an old revision and stamps details_pruned_at; the row (id, digest, coverage, scope/parser/policy revision,
+-- counts, seq) stays, so a replay of a revision whose details were pruned is still a no-op and never a new revision. The
+-- ledger has its own limit (the ingest refuses the 10001st revision of a source with ErrAPILedgerFull; a row costs a few
+-- hundred bytes) and is removed only with its source or schedule (ON DELETE CASCADE).
 -- coverage is complete, partial, failed or not_tested; comparison and baseline_revision_id record what the diff of
 -- asm.DiffAPIRevision said (initial, compared or incomparable). run_id is optional provenance (composite foreign key to
 -- asm_runs, cleared when the run is deleted). fact_kind (documented for a specification, observed for an observation) is
 -- copied into the child rows by composite foreign key, so a documented revision can never hold an observed fact.
 -- asm_api_operation_observations and asm_api_parameter_observations: the membership of each revision with the opaque
 -- reference of the restricted evidence (evidence_ref, never evidence content). Bounded by the ingest (2000 operations and
--- 20000 parameters per revision) and by the retention of the newest revisions per source.
+-- 20000 parameters per revision, 50000 operations and 500000 parameters per schedule) and by the retention of the details
+-- of the newest revisions per source.
 -- asm_api_revision_changes: the added_to_source and documented_removed events of a revision. documented_removed exists only
 -- for a documented (specification) revision, by CHECK.
 CREATE UNIQUE INDEX IF NOT EXISTS asm_api_runs_scope_uq ON asm_runs (id, schedule_id);
@@ -126,6 +132,7 @@ CREATE TABLE IF NOT EXISTS asm_api_source_revisions (
     run_id               BIGINT,
     observed_at          TIMESTAMPTZ NOT NULL,
     recorded_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    details_pruned_at    TIMESTAMPTZ,
     PRIMARY KEY (schedule_id, source_id, revision_id),
     CONSTRAINT asm_api_source_revisions_seq_uq UNIQUE (schedule_id, source_id, seq),
     CONSTRAINT asm_api_source_revisions_fact_uq UNIQUE (schedule_id, source_id, revision_id, fact_kind),

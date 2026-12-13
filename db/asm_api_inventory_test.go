@@ -523,14 +523,13 @@ func TestAPIInventoryFailedIngestLeavesNothing(t *testing.T) {
 
 	// A failure in the middle of the transaction (after the inventory and the revision are written).
 	for _, stage := range []string{"after_inventory", "before_commit"} {
-		apiIngestFault = func(s string) error {
+		opt := apiIngestOptions{fault: func(s string) error {
 			if s == stage {
 				return errors.New("injected failure")
 			}
 			return nil
-		}
-		_, err := d.IngestAPIRevision(context.Background(), in)
-		apiIngestFault = nil
+		}}
+		_, err := d.ingestAPIRevision(context.Background(), in, opt)
 		if err == nil || !strings.Contains(err.Error(), "injected") {
 			t.Fatalf("%s: %v, want the injected failure", stage, err)
 		}
@@ -599,7 +598,7 @@ func TestAPIInventoryOperationKeepsItsOrigin(t *testing.T) {
 	}
 }
 
-func TestAPIInventoryRetentionKeepsNewestAndLatestComplete(t *testing.T) {
+func TestAPIInventoryRetentionPrunesDetailsAndKeepsTheLedger(t *testing.T) {
 	d := apiTestDB(t, "apiinvretain")
 	ctx := context.Background()
 	sid := apiTestSchedule(t, d, "retain")
@@ -615,42 +614,76 @@ func TestAPIInventoryRetentionKeepsNewestAndLatestComplete(t *testing.T) {
 	for i := 2; i <= 6; i++ {
 		ingest(fmt.Sprintf("r%d", i), "partial", 1)
 	}
+	// The ledger keeps every revision; only the details of the old ones are gone.
 	revs, _, err := d.ListAPISourceRevisions(ctx, sid, "spec", 0, 20)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var ids []string
+	var ids, pruned []string
 	for _, v := range revs {
 		ids = append(ids, v.RevisionID)
+		if v.DetailsPruned {
+			pruned = append(pruned, v.RevisionID)
+		}
 	}
-	if fmt.Sprint(ids) != "[r6 r5 r1]" {
-		t.Fatalf("kept revisions %v, want [r6 r5 r1] (the newest two and the latest complete)", ids)
+	if fmt.Sprint(ids) != "[r6 r5 r4 r3 r2 r1]" {
+		t.Fatalf("ledger %v, want every revision [r6 r5 r4 r3 r2 r1]", ids)
 	}
-	// The observations of the pruned revisions are gone with them; the inventory itself stays.
-	var obs int
-	if err := d.QueryRow(`SELECT count(*) FROM asm_api_operation_observations WHERE schedule_id = $1 AND revision_id IN ('r2','r3','r4')`, sid).Scan(&obs); err != nil || obs != 0 {
-		t.Errorf("%d observations of pruned revisions remain (%v)", obs, err)
+	if fmt.Sprint(pruned) != "[r4 r3 r2]" {
+		t.Fatalf("details pruned for %v, want [r4 r3 r2] (r6 and r5 are the newest two, r1 is the latest complete)", pruned)
+	}
+	for _, r := range []string{"r2", "r3", "r4"} {
+		var obs, chg int
+		if err := d.QueryRow(`SELECT (SELECT count(*) FROM asm_api_operation_observations WHERE schedule_id = $1 AND revision_id = $2),
+(SELECT count(*) FROM asm_api_parameter_observations WHERE schedule_id = $1 AND revision_id = $2),
+(SELECT count(*) FROM asm_api_revision_changes WHERE schedule_id = $1 AND revision_id = $2)`, sid, r).Scan(&obs, new(int), &chg); err != nil || obs != 0 || chg != 0 {
+			t.Errorf("%s: %d observations and %d changes remain after the pruning (%v)", r, obs, chg, err)
+		}
+	}
+	for _, r := range []string{"r1", "r5", "r6"} {
+		if n := apiRevisionObservations(t, d, sid, r); n == 0 {
+			t.Errorf("%s lost its observations", r)
+		}
 	}
 	if n := len(apiAllOps(t, d, sid)); n != 3 {
 		t.Errorf("%d operations after the retention, want 3", n)
 	}
-	// A pruned baseline reference is cleared, not dangling; the newest revision keeps a valid baseline.
-	var dangling int
-	if err := d.QueryRow(`SELECT count(*) FROM asm_api_source_revisions r WHERE r.baseline_revision_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM asm_api_source_revisions b WHERE b.schedule_id = r.schedule_id AND b.source_id = r.source_id AND b.revision_id = r.baseline_revision_id)`).Scan(&dangling); err != nil || dangling != 0 {
-		t.Errorf("%d dangling baselines (%v)", dangling, err)
-	}
-	// The explicit prune keeps at least what it is told and refuses zero.
+	// The explicit prune prunes details only, refuses zero, and is idempotent.
 	n, err := d.PruneAPISourceRevisions(ctx, sid, "spec", 1)
 	if err != nil || n != 1 {
-		t.Errorf("prune to 1 removed %d (%v), want 1 (r5)", n, err)
+		t.Errorf("prune to 1 pruned %d (%v), want 1 (r5)", n, err)
+	}
+	if n, err := d.PruneAPISourceRevisions(ctx, sid, "spec", 1); err != nil || n != 0 {
+		t.Errorf("a second prune pruned %d (%v), want 0", n, err)
 	}
 	if _, err := d.PruneAPISourceRevisions(ctx, sid, "spec", 0); err == nil {
 		t.Error("a retention of zero revisions was accepted")
 	}
 	revs, _, _ = d.ListAPISourceRevisions(ctx, sid, "spec", 0, 20)
-	if len(revs) != 2 || revs[0].RevisionID != "r6" || revs[1].RevisionID != "r1" {
+	if len(revs) != 6 || revs[0].DetailsPruned || !revs[1].DetailsPruned || revs[5].DetailsPruned {
 		t.Errorf("after the explicit prune: %+v", revs)
 	}
+	if got := apiLastSeq(t, d, sid, "spec"); got != 6 {
+		t.Errorf("last_seq %d, want 6", got)
+	}
+}
+
+func apiRevisionObservations(t *testing.T, d *DB, sid int64, rev string) int {
+	t.Helper()
+	var n int
+	if err := d.QueryRow(`SELECT count(*) FROM asm_api_operation_observations WHERE schedule_id = $1 AND revision_id = $2`, sid, rev).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func apiLastSeq(t *testing.T, d *DB, sid int64, source string) int64 {
+	t.Helper()
+	var n int64
+	if err := d.QueryRow(`SELECT last_seq FROM asm_api_sources WHERE schedule_id = $1 AND source_id = $2`, sid, source).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
 }
 
 func TestAPIInventoryDeletingARunKeepsTheRevisionWithoutProvenance(t *testing.T) {
