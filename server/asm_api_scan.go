@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log"
 	"mime"
@@ -72,6 +73,45 @@ func asmAPIFieldPolicy(_ []asm.APIPathSegment, name string) bool {
 	return true
 }
 
+const asmAPIMaxChildren = 32
+
+// asmAPIDropDynamicKeys removes the subtree below every object with more than asmAPIMaxChildren distinct direct
+// children: such keys are data (a map keyed by names or ids), not field names. The parent node itself stays.
+func asmAPIDropDynamicKeys(fields []asm.APIObservedField) ([]asm.APIObservedField, bool) {
+	key := func(p []asm.APIPathSegment) string { b, _ := json.Marshal(p); return string(b) }
+	children := map[string]map[string]bool{}
+	for _, f := range fields {
+		if len(f.Path) == 0 {
+			continue
+		}
+		k := key(f.Path[:len(f.Path)-1])
+		if children[k] == nil {
+			children[k] = map[string]bool{}
+		}
+		children[k][key(f.Path[len(f.Path)-1:])] = true
+	}
+	wide := map[string]bool{}
+	for k, c := range children {
+		if len(c) > asmAPIMaxChildren {
+			wide[k] = true
+		}
+	}
+	if len(wide) == 0 {
+		return fields, false
+	}
+	out := make([]asm.APIObservedField, 0, len(fields))
+	for _, f := range fields {
+		drop := false
+		for i := 0; i < len(f.Path) && !drop; i++ { // any ancestor (proper prefix) that is wide drops the node
+			drop = wide[key(f.Path[:i])]
+		}
+		if !drop {
+			out = append(out, f)
+		}
+	}
+	return out, true
+}
+
 // asmAPIJSONMedia returns the bare media type when the response is JSON.
 func asmAPIJSONMedia(h http.Header) (string, bool) {
 	mt, _, err := mime.ParseMediaType(h.Get("Content-Type"))
@@ -98,6 +138,11 @@ type asmAPIObservation struct {
 func asmAPIExtract(ctx context.Context, scheduleID int64, host string, u *url.URL, resp *asmHTTPResp) (*asmAPIObservation, string) {
 	if resp == nil || resp.Status < 100 || resp.Status > 599 {
 		return nil, "no_response"
+	}
+	switch resp.Status {
+	case 404, 405, 410, 501:
+		// A framework's JSON error does not prove that the probed path is an operation.
+		return nil, "status_not_operation"
 	}
 	media, ok := asmAPIJSONMedia(resp.Header)
 	if !ok {
@@ -143,11 +188,11 @@ func asmAPIExtract(ctx context.Context, scheduleID int64, host string, u *url.UR
 			obs.note = "body_unparsed"
 			break
 		}
-		fields := shape.Fields
+		fields, dynamic := asmAPIDropDynamicKeys(shape.Fields)
 		if len(fields) > asmAPIMaxBodyFields {
 			fields, obs.note = fields[:asmAPIMaxBodyFields], "body_fields_capped"
 		}
-		if shape.Redacted && obs.note == "" {
+		if (shape.Redacted || dynamic) && obs.note == "" {
 			obs.note = "body_redacted"
 		}
 		for _, f := range fields {

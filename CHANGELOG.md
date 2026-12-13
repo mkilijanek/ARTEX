@@ -17,6 +17,9 @@ All notable changes to this project are documented in this file. The format is b
   scheme/host/port origin, the status, the media type, an allow list of response header names and JSON field names through a
   conservative name policy (secret-like and value-like names suppress the subtree). A truncated, invalid or unread body keeps the
   operation and claims no body field. Scans never claim `complete` coverage, so absence never means removal.
+- A JSON 404/405/410/501 does not prove a probed path is an operation and is not inventoried (`status_not_operation`); 401/403
+  and other statuses are. An object with more than 32 distinct direct children is treated as a map keyed by data: its subtree is
+  dropped (the parent stays) and the observation is noted `body_redacted`.
 - Ingestion is best effort: an error is logged and counted (`api_inventory_failures`) and never changes the probe result.
   New counter `api_observations`. Replaying the same observation in a run is a no-op.
 - Not yet: declared metadata discovery (A22), observed JSON types, per-source stop reasons, request-side parameters.
