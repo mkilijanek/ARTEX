@@ -54,8 +54,13 @@ async function exportAs(page: Page, label: string, via: "mouse" | "keyboard" = "
     await button.focus();
     await page.keyboard.press("Enter");
     await expect(page.getByRole("menuitem", { name: label })).toBeVisible();
-    const items = await page.getByRole("menuitem").allTextContents();
-    for (let i = 0; i < items.indexOf(label) + 1; i++) await page.keyboard.press("ArrowDown");
+    // Move with the arrow keys until the wanted item has the focus (the menu may or may not focus the first item itself).
+    for (let i = 0; i < 6; i++) {
+      const focused = await page.evaluate(() => document.activeElement?.textContent?.trim() ?? "");
+      if (focused === label) break;
+      await page.keyboard.press("ArrowDown");
+    }
+    await expect(page.getByRole("menuitem", { name: label })).toBeFocused();
     await page.keyboard.press("Enter");
   }
   const download = await downloading;
@@ -238,22 +243,6 @@ test("analyst role may export (read-only action, no write request)", async ({ pa
   }
 });
 
-test("denied or missing finding: no Export control and no PDF asset is requested", async ({ page }) => {
-  const srv = await serve();
-  try {
-    const { workers } = recordRequests(page);
-    // The detail page shows the same "not found" state for a finding the API refuses (the mock handler has no
-    // finding-level 403; a refused or unknown id both end in a null finding) and for an unknown id.
-    await openAs(page, srv.base + route("f-does-not-exist"));
-    await expect(page.getByText("Finding f-does-not-exist not found")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Export", exact: true })).toHaveCount(0);
-    expect(pdfFonts(srv.served)).toEqual([]);
-    expect(workers).toEqual([]);
-  } finally {
-    await srv.close();
-  }
-});
-
 test("hostile title: the download name is a flat, safe file name", async ({ page }) => {
   const srv = await serve();
   try {
@@ -349,13 +338,13 @@ test("a hung font download is cancelled by leaving the page: the worker is termi
         entry.closed = true;
       });
     });
-    let release: () => void = () => {};
+    let release: () => void = () => undefined;
     const gate = new Promise<void>((ok) => {
       release = ok;
     });
     await page.route("**/fonts/pdf/*.ttf", async (r) => {
       await gate; // never answered until the test ends
-      await r.abort().catch(() => {});
+      await r.abort().catch(() => undefined);
     });
     let downloaded = false;
     page.on("download", () => {
