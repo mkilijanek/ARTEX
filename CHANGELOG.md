@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: queued automatic detection runs no longer start after the trigger is switched off (issue 92, part of epic 87)
+
+- Switching both `detection_auto` and `detection_auto_after_retest` off now stops the automatic runs that are still
+  waiting (behind the concurrency cap or the ingestion delay) instead of starting them later: they end `stopped` with
+  `end_code=operator_stop`, are never retried and free the finding's active slot. Manual runs are unaffected. No schema
+  change.
+
 ### Added: user documentation of roles and accounts (issue 77, acceptance criterion 11)
 
 - docs/user-accounts.md states the two roles and what each can do, how the admin manages accounts, the upgrade notes
