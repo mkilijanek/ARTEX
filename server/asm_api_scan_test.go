@@ -1,0 +1,316 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mkilijanek/artex/asm"
+	"github.com/mkilijanek/artex/db"
+)
+
+// Issue 322, acceptance A21/A23/A28 of 314: a real authorized run against local fixtures, no imported specification,
+// stores a partial observed API inventory from responses the existing tools already receive.
+
+const (
+	asmAPISentinelHeader = "SENTINEL-HDR-VALUE-7731"
+	asmAPISentinelValue  = "SENTINEL-BODY-VALUE-4417"
+	asmAPISentinelKey    = "SENTINELKEY123456789"
+	asmAPIFixtureBody    = `{"service":"orders","items":[{"id":1,"name":"` + asmAPISentinelValue + `"}],` +
+		`"api_token":"` + asmAPISentinelValue + `","` + asmAPISentinelKey + `":"` + asmAPISentinelValue + `","meta":{"page":1,"owner@example.com":true}}`
+)
+
+func fixtureHeader(ct string) http.Header {
+	h := http.Header{}
+	if ct != "" {
+		h.Set("Content-Type", ct)
+	}
+	return h
+}
+
+func TestASMAPIExtractIsValueFreeAndConservative(t *testing.T) {
+	u, _ := url.Parse("http://www.asm-t.example/")
+	resp := &asmHTTPResp{Status: 200, Header: fixtureHeader("application/json; charset=utf-8"), Body: []byte(asmAPIFixtureBody)}
+	resp.Header.Set("X-Api-Token", asmAPISentinelHeader)
+	resp.Header.Set("Set-Cookie", "session="+asmAPISentinelHeader)
+	obs, note := asmAPIExtract(context.Background(), 7, "www.asm-t.example", u, resp)
+	if obs == nil || note != "body_redacted" {
+		t.Fatalf("observation %v note %q", obs, note)
+	}
+	if obs.op.Method != "GET" || obs.op.SafePath != "/" || obs.op.Kind != asm.APIObservedSafePath || obs.origin.Host != "www.asm-t.example" || obs.origin.Scheme != "http" {
+		t.Fatalf("operation %+v origin %+v", obs.op, obs.origin)
+	}
+	raw, _ := json.Marshal(obs)
+	for _, bad := range []string{asmAPISentinelHeader, asmAPISentinelValue, asmAPISentinelKey, "api_token", "owner@example.com", "x-api-token", "set-cookie"} {
+		if strings.Contains(strings.ToLower(string(raw)), strings.ToLower(bad)) {
+			t.Fatalf("%q reached the observation: %s", bad, raw)
+		}
+	}
+	var names, body []string
+	for _, p := range obs.params {
+		if p.ResponseSelector != "200" || p.Direction != "response" {
+			t.Fatalf("parameter %+v", p)
+		}
+		if p.Location == "header" {
+			names = append(names, p.Name)
+		} else {
+			b, _ := json.Marshal(p.BodyPath)
+			body = append(body, string(b))
+		}
+	}
+	if strings.Join(names, ",") != "Content-Type" {
+		t.Fatalf("header names %v", names)
+	}
+	if all := strings.Join(body, "|"); len(body) == 0 || !strings.Contains(all, `"service"`) || !strings.Contains(all, `"page"`) {
+		t.Fatalf("body fields %v", body)
+	}
+}
+
+func TestASMAPIExtractRefusesWhatIsNotProvenApi(t *testing.T) {
+	u, _ := url.Parse("https://www.asm-t.example:8443/.well-known/x")
+	ctx := context.Background()
+	cases := map[string]*asmHTTPResp{
+		"not_json":    {Status: 200, Header: fixtureHeader("text/html"), Body: []byte(`<html>{"a":1}</html>`)},
+		"no_response": nil,
+		"bad_status":  {Status: 99, Header: fixtureHeader("application/json")},
+	}
+	for name, r := range cases {
+		if obs, _ := asmAPIExtract(ctx, 7, "www.asm-t.example", u, r); obs != nil {
+			t.Errorf("%s produced an observation", name)
+		}
+	}
+	// Truncated, unparsable and not-read bodies keep the operation and the header names but claim no body field.
+	for want, r := range map[string]*asmHTTPResp{
+		"body_truncated": {Status: 200, Header: fixtureHeader("application/json"), Body: []byte(`{"a":`), BodyCapped: true},
+		"body_unparsed":  {Status: 200, Header: fixtureHeader("application/json"), Body: []byte(`{"a":`)},
+		"body_not_read":  {Status: 403, Header: fixtureHeader("application/vnd.api+json")},
+	} {
+		obs, note := asmAPIExtract(ctx, 7, "www.asm-t.example", u, r)
+		if obs == nil || note != want {
+			t.Fatalf("%s: %v %q", want, obs, note)
+		}
+		for _, p := range obs.params {
+			if p.Location == "body" {
+				t.Errorf("%s produced a body field", want)
+			}
+		}
+		if obs.origin.Port != 8443 || obs.op.SafePath != "/.well-known/x" {
+			t.Errorf("%s: origin %+v op %+v", want, obs.origin, obs.op)
+		}
+	}
+}
+
+// apiDump reads the whole inventory of the schedule as text, to look for leaked sentinels.
+func apiDump(t *testing.T, pg *db.DB, schedule int64) string {
+	t.Helper()
+	var sb strings.Builder
+	for _, table := range []string{"asm_api_origins", "asm_api_operations", "asm_api_parameters", "asm_api_source_revisions",
+		"asm_api_operation_observations", "asm_api_parameter_observations"} {
+		rows, err := pg.Query(`SELECT row_to_json(t)::text FROM `+table+` t WHERE schedule_id=$1`, schedule)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var s string
+			if err := rows.Scan(&s); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			sb.WriteString(s + "\n")
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		rows.Close()
+	}
+	return sb.String()
+}
+
+func apiCount(t *testing.T, pg *db.DB, table string, schedule int64) int {
+	t.Helper()
+	var n int
+	if err := pg.QueryRow(`SELECT count(*) FROM `+table+` WHERE schedule_id=$1`, schedule).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestASMAPIScanLifecycleE2E(t *testing.T) {
+	const scope = `{"seed_domains":["asm-t.example"],"owned_cidrs":["203.0.113.0/24"],"exclusions":{"domains":["secret.asm-t.example"]},"sensitive_paths":["/.env","/boom","/boom2"]}`
+	f := newRunFixture(t, func(in *db.ASMScheduleInput) {
+		in.Scope = json.RawMessage(scope)
+		in.Limits = json.RawMessage(`{"user_agent":"` + asmActiveUA + `","top_ports":5}`)
+	})
+	web := &asmWeb{clock: f.clock, mode: "api"}
+	cdn := &asmWeb{clock: f.clock}
+	plain, cdnSrv := httptest.NewServer(web), httptest.NewServer(cdn)
+	t.Cleanup(func() { plain.Close(); cdnSrv.Close() })
+	nf := &asmNetFix{routes: map[string]string{}}
+	nf.route("203.0.113.10:80", plain)
+	nf.route("198.51.100.7:80", cdnSrv)
+	f.s.asmRT().dial = nf.dial
+	f.s.asmRT().connectTimeout = time.Second
+	pg := f.s.m.pg
+	ctx0 := context.Background()
+
+	scan := func(extra ...[2]string) *db.ASMRun {
+		f.drive(func(ctx context.Context, _ *db.Conversation) error {
+			calls := [][2]string{
+				{"asm_ct_lookup", `{"domain":"asm-t.example"}`},
+				{"asm_record_asset", `{"host":"www.asm-t.example"}`},
+				{"asm_http_fingerprint", `{"host":"www.asm-t.example","scheme":"http"}`},
+				{"asm_path_check", `{"host":"www.asm-t.example","scheme":"http","index":2}`},
+				{"asm_path_check", `{"host":"www.asm-t.example","scheme":"http","index":0}`}, // /.env: not JSON, not inventoried
+			}
+			calls = append(calls, extra...)
+			calls = append(calls, [2]string{"asm_finish_run", `{"summary":"done"}`})
+			return f.callAll(ctx, calls...)
+		})
+		return f.mustRun(ASMRunRequest{})
+	}
+
+	run1 := scan()
+	if run1.Status != db.ASMRunComplete {
+		t.Fatalf("run1: %+v", run1)
+	}
+	ops, _, err := pg.ListAPIOperations(ctx0, f.sched.ID, "", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]db.APIOperationRow{}
+	for _, o := range ops {
+		got[o.Method+" "+o.SafePath] = o
+	}
+	if len(ops) != 2 || got["GET /"].ID == "" || got["GET /boom2"].ID == "" {
+		t.Fatalf("operations %+v", ops)
+	}
+	root := got["GET /"]
+	if root.Kind != asm.APIObservedSafePath || root.OriginID == "" || root.ObservedFirstAt == nil || root.DocumentedFirstAt != nil {
+		t.Fatalf("root operation %+v", root)
+	}
+	org, err := asm.NewAPIOrigin(asm.APIOriginIdentity{ScheduleID: f.sched.ID, Scheme: "http", Host: "www.asm-t.example", BasePath: "/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root.OriginID != org.ID || root.ServiceID != org.ID || got["GET /boom2"].OriginID != org.ID {
+		t.Fatalf("origin %s vs %+v", org.ID, root)
+	}
+	params, _, err := pg.ListAPIParameters(ctx0, f.sched.ID, root.ID, "", 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawBody, sawHeader bool
+	for _, p := range params {
+		sawBody = sawBody || (p.Location == "body" && p.ResponseSelector == "200" && p.MediaType == "application/json")
+		sawHeader = sawHeader || (p.Location == "header" && p.Name == "content-type")
+	}
+	if !sawBody || !sawHeader {
+		t.Fatalf("parameters of the root: %+v", params)
+	}
+	if p401, _, _ := pg.ListAPIParameters(ctx0, f.sched.ID, got["GET /boom2"].ID, "", 50); len(p401) == 0 || p401[0].ResponseSelector != "401" {
+		t.Fatalf("401 parameters: %+v", p401)
+	}
+
+	// Revisions: partial observation per origin source, attributed to the run; never complete.
+	srcID := "scan-" + org.ID
+	revs, _, err := pg.ListAPISourceRevisions(ctx0, f.sched.ID, srcID, 0, 50)
+	if err != nil || len(revs) != 2 {
+		t.Fatalf("revisions %v %+v", err, revs)
+	}
+	for _, r := range revs {
+		if r.Coverage != "partial" || r.FactKind != "observed" || r.RunID == nil || *r.RunID != run1.ID || r.SourceKind != "observation" {
+			t.Fatalf("revision %+v", r)
+		}
+	}
+	// No value of the target is anywhere in the inventory, nor a secret-like name.
+	dump := apiDump(t, pg, f.sched.ID)
+	for _, bad := range []string{asmAPISentinelHeader, asmAPISentinelValue, asmAPISentinelKey, "api_token", "owner@example.com", "x-api-token", "set-cookie", "secret"} {
+		if strings.Contains(strings.ToLower(dump), strings.ToLower(bad)) {
+			t.Fatalf("%q is in the inventory:\n%s", bad, dump)
+		}
+	}
+	// The evidence reference names the run and the tool; actions.log carries the same reference.
+	ref := "run-" + strconv.FormatInt(run1.ID, 10) + "-asm_http_fingerprint"
+	if !strings.Contains(dump, ref) || !strings.Contains(f.artifact(run1, "actions.log"), "evidence="+ref) {
+		t.Errorf("evidence attribution missing\n%s", dump)
+	}
+
+	// A repeat scan that also names an out-of-scope host: it is never dialled, no row appears for it, and the repeat
+	// scan enriches history: same operations, more revisions, nothing removed.
+	before := nf.count()
+	opsBefore := apiCount(t, pg, "asm_api_operations", f.sched.ID)
+	scan([2]string{"asm_record_asset", `{"host":"cdn.asm-t.example"}`}, [2]string{"asm_http_fingerprint", `{"host":"cdn.asm-t.example","scheme":"http"}`})
+	for _, d := range nf.addrs()[before:] {
+		if !strings.HasPrefix(d, "203.0.113.10:") {
+			t.Fatalf("dialled %s", d)
+		}
+	}
+	if cdn.hits.Load() != 0 {
+		t.Fatal("the out-of-scope fixture was contacted")
+	}
+	if n := apiCount(t, pg, "asm_api_operations", f.sched.ID); n != opsBefore {
+		t.Fatalf("operations %d -> %d", opsBefore, n)
+	}
+	if n := apiCount(t, pg, "asm_api_origins", f.sched.ID); n != 1 {
+		t.Fatalf("origins: %d", n)
+	}
+	revs2, _, _ := pg.ListAPISourceRevisions(ctx0, f.sched.ID, srcID, 0, 50)
+	if len(revs2) != len(revs) {
+		// The same content in another run is another revision id (the id names the run).
+		t.Logf("revisions %d -> %d", len(revs), len(revs2))
+	}
+	if len(revs2) <= len(revs) {
+		t.Fatalf("a repeat scan did not add revisions: %d -> %d", len(revs), len(revs2))
+	}
+	ops2, _, _ := pg.ListAPIOperations(ctx0, f.sched.ID, "", 100)
+	for _, o := range ops2 {
+		if o.ID == root.ID && o.ObservedLastAt.Before(*root.ObservedLastAt) {
+			t.Errorf("last seen moved backwards: %+v", o)
+		}
+	}
+	for _, r := range revs2 {
+		ch, _, err := pg.ListAPIRevisionChanges(ctx0, f.sched.ID, srcID, r.RevisionID, db.APIChangeCursor{}, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range ch {
+			if strings.Contains(c.Kind, "removed") {
+				t.Fatalf("scan produced a removal: %+v", c)
+			}
+		}
+	}
+
+	// Interrupted run: it ends before any probe, and the inventory keeps everything.
+	f.drive(func(ctx context.Context, _ *db.Conversation) error { return context.Canceled })
+	f.mustRun(ASMRunRequest{})
+	if n := apiCount(t, pg, "asm_api_operations", f.sched.ID); n != opsBefore {
+		t.Fatalf("an interrupted run changed the operations: %d", n)
+	}
+
+	// Replay: the same response twice in one run is one revision and one counted observation.
+	f.drive(func(ctx context.Context, _ *db.Conversation) error {
+		return f.callAll(ctx, [][2]string{
+			{"asm_record_asset", `{"host":"www.asm-t.example"}`},
+			{"asm_path_check", `{"host":"www.asm-t.example","scheme":"http","index":2}`},
+			{"asm_path_check", `{"host":"www.asm-t.example","scheme":"http","index":2}`},
+			{"asm_finish_run", `{"summary":"done"}`},
+		}...)
+	})
+	nRev := apiCount(t, pg, "asm_api_source_revisions", f.sched.ID)
+	run4 := f.mustRun(ASMRunRequest{})
+	if d := apiCount(t, pg, "asm_api_source_revisions", f.sched.ID) - nRev; d != 1 {
+		t.Fatalf("two identical probes added %d revisions, want 1", d)
+	}
+	var counters map[string]int64
+	_ = json.Unmarshal(run4.Counters, &counters)
+	if counters["api_observations"] != 1 || counters["api_inventory_failures"] != 0 {
+		t.Fatalf("counters %s", run4.Counters)
+	}
+}
