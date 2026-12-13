@@ -10,6 +10,10 @@ cd "$(dirname "$0")"
 cleanup() { kill 0 2>/dev/null || true; }
 trap cleanup EXIT INT TERM
 
+# In dev the browser opens the SSE streams straight on :8787 (see web/src/lib/api.ts), a foreign origin; list the dev
+# front end so the API sends it CORS headers (production is same-origin and needs none).
+export ARTEX_CORS_ORIGINS="${ARTEX_CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000}"
+
 # Backend (plain go run, frontend not embedded); the concurrent work agent count is configured under "System Settings".
 go run ./cmd/artex -addr :8787 -proxy 127.0.0.1:8788 &
 
