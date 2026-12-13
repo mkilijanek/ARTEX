@@ -639,7 +639,7 @@ The tables hold sanitized identity metadata and opaque evidence references only.
   recorded. Loss: the inventory and its revision history; schedules, runs and artifacts are untouched. Tested by
   `TestMigrationAPIInventoryDropRecipeIsGuardedAndReversible`.
 - **Number.** `5012` was the next free number on `main` after `5011`; no open pull request carried a migration when it was
-  chosen (checked with `gh pr list` and `git ls-tree origin/main`).
+  chosen (checked with `gh pr list --repo mkilijanek/ARTEX` and `git ls-tree origin/main`). The migration needs PostgreSQL 15 or later (`ON DELETE SET NULL (column)`); CI and the reference catalog use 16..
 
 ### Migration 5004 (Signal sidecar)
 
