@@ -4,6 +4,21 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: durable, schedule-scoped API inventory and source revision ledger (#320, Refs #314, Refs #328)
+
+- Migration `5012_asm_api_inventory.sql` (downgrade-safe: yes): `asm_api_origins`, `asm_api_operations`,
+  `asm_api_parameters`, `asm_api_sources`, `asm_api_source_revisions`, `asm_api_operation_observations`,
+  `asm_api_parameter_observations` and `asm_api_revision_changes`, plus a unique index on `asm_runs (id, schedule_id)`
+  for run provenance. Every key starts with the schedule and every foreign key between the tables is composite, so the
+  database refuses a row that points into another schedule. Documented (specification) and observed (scan) facts are
+  separate columns and separate revisions; only sanitized identity metadata and opaque evidence references are stored,
+  never a raw value, body or specification text. Drop recipe `rollback-drop-5012.sql`; see `docs/schema-upgrade.md`.
+- `db/asm_api_inventory.go` is the storage layer only (no route, no network access): one-transaction ingest of an
+  `asm.APIRevision`, exact replay is a no-op, the same revision id with other content is rejected, concurrent revisions
+  of a source are serialized by a row lock, first/last seen only move outwards, the changes of `asm.DiffAPIRevision` are
+  stored with the revision, a scan or an incomplete import never removes an operation, retention keeps the newest
+  revisions per source and the latest complete one, and the reads are scoped keyset pages.
+
 ### Fixed: queued automatic detection runs no longer start after the trigger is switched off (issue 92, part of epic 87)
 
 - Switching both `detection_auto` and `detection_auto_after_retest` off now stops the automatic runs that are still

@@ -613,6 +613,34 @@ run, case, cohort, repetition, attempt and metric, `value` NULL when there is no
 - **Number.** `5011` was the next free number on `main` after `5010`; no open pull request carried a migration when it was
   chosen (checked with `gh pr list`).
 
+### Migration 5012 (ASM API inventory tables)
+
+`db/migrations/5012_asm_api_inventory.sql` (first line `-- downgrade-safe: yes: eight new tables, one unique index on
+asm_runs, ...`) adds the durable API inventory of issue #320 (parent #314): `asm_api_origins`, `asm_api_operations`,
+`asm_api_parameters`, `asm_api_sources`, `asm_api_source_revisions` (the immutable revision ledger),
+`asm_api_operation_observations`, `asm_api_parameter_observations` and `asm_api_revision_changes`, and the unique index
+`asm_api_runs_scope_uq` on `asm_runs (id, schedule_id)` that lets a revision name its run through a composite foreign key.
+The tables hold sanitized identity metadata and opaque evidence references only.
+
+- **Downgrade-safe: yes.** A binary that does not ship `5012` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5012`; it ignores the tables. No existing column changes.
+- **Ledger.** Sixteen rows after a start, ending with `5012`. The reference catalog has the eight tables with their
+  constraints and indexes plus the index on `asm_runs` (85 tables).
+- **Scope.** Every primary key starts with `schedule_id`; every foreign key between the tables is composite. Deleting a
+  schedule cascades through all of them. Deleting a run clears the run reference of its revisions only.
+- **Retention.** The ingest keeps the newest 100 revisions per source and the latest complete one (the baseline of the
+  comparison); the observations and changes of a pruned revision go with it. Operations and parameters are never removed:
+  absence from a scan or an incomplete import is not removal. A revision that was pruned and is delivered again is stored as
+  a new revision.
+- **Archive.** The tables are not part of a task archive.
+- **Drop recipe (destructive for the API inventory).** `db/testdata/upgrade/rollback-drop-5012.sql` acts only when `5012` is
+  the newest fork migration under its shipped name and drops the eight tables, the index and the ledger row in one
+  transaction. Run it **first** of all the recipes (before `rollback-drop-5011.sql`); the others refuse while `5012` is
+  recorded. Loss: the inventory and its revision history; schedules, runs and artifacts are untouched. Tested by
+  `TestMigrationAPIInventoryDropRecipeIsGuardedAndReversible`.
+- **Number.** `5012` was the next free number on `main` after `5011`; no open pull request carried a migration when it was
+  chosen (checked with `gh pr list` and `git ls-tree origin/main`).
+
 ### Migration 5004 (Signal sidecar)
 
 `db/migrations/5004_signal_sidecar.sql` (first line `-- downgrade-safe: yes: additive (two tables, one view, four

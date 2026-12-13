@@ -40,6 +40,7 @@ func referenceWithoutBenchmark(lines []string) []string {
 // refuse a ledger whose newest fork migration is 5011, so a test of one of them starts here.
 func dropBenchmarkMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
+	dropAPIInventoryMigrationIfRecorded(t, d) // 5012 is newer still and its recipe runs first
 	var n int
 	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5011`).Scan(&n); err != nil {
 		t.Fatal(err)
@@ -57,12 +58,12 @@ func dropBenchmarkMigrationIfRecorded(t *testing.T, d *DB) {
 func TestMigrationBenchmarkOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "bencholder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{benchmarkMigration: nil})
+	older := migrationSet(t, fstest.MapFS{benchmarkMigration: nil, apiInventoryMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5011", benchmarkMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5011")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5012")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	for _, tbl := range benchmarkTables {
@@ -89,6 +90,9 @@ func TestMigrationBenchmarkDropRecipeIsGuardedAndReversible(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// 5012 is newer than 5011: its recipe runs first and the 5011 recipe refuses while 5012 is on record.
+	requireGuardRefusal(t, "5011 with 5012 on record", rollbackRunScript(t, d.DB, rollbackDropBenchmarkFile), "5011 is not the newest fork migration")
+	dropAPIInventoryMigrationIfRecorded(t, d)
 	if _, err := d.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (5999, '5999_future.sql', 'synthetic', $1)`, embedded[0].appliedAt); err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +148,7 @@ func TestMigrationBenchmarkDropRecipeIsGuardedAndReversible(t *testing.T) {
 // Upgrade from the release before 5011: the tables are created empty and a second start changes nothing.
 func TestMigrationBenchmarkUpgradeCreatesEmptyTables(t *testing.T) {
 	tmp := migrationTemp(t, "benchupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{benchmarkMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{benchmarkMigration: nil, apiInventoryMigration: nil}))
 	startMigrated(t, tmp, embeddedMigrations())
 	conn := tmp.Conn(t)
 	for _, tbl := range benchmarkTables {
