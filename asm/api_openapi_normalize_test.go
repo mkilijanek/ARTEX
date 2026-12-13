@@ -455,21 +455,77 @@ func TestOpenAPIResourceLimits(t *testing.T) {
 	if _, err := NormalizeOfflineOpenAPI(context.Background(), []byte(spec), lim, oaOrigin, oaPolicy()); err == nil {
 		t.Fatal("limit above ceiling accepted")
 	}
-	// Deep schema is capped at the 64-segment identity ceiling.
-	deep := `{"type":"string"}`
-	for i := 0; i < 70; i++ {
-		deep = `{"type":"array","items":` + deep + `}`
+	// JSON ceilings follow #314 and cannot be raised by callers.
+	for name, mut := range map[string]func(*OfflineOpenAPILimits){
+		"bytes": func(l *OfflineOpenAPILimits) { l.JSON.MaxBytes = 2<<20 + 1 },
+		"depth": func(l *OfflineOpenAPILimits) { l.JSON.MaxDepth = 65 },
+		"nodes": func(l *OfflineOpenAPILimits) { l.JSON.MaxNodes = 50001 },
+	} {
+		lim = DefaultOfflineOpenAPILimits()
+		mut(&lim)
+		if _, err := NormalizeOfflineOpenAPI(context.Background(), []byte(spec), lim, oaOrigin, oaPolicy()); err == nil {
+			t.Fatalf("%s ceiling raised", name)
+		}
 	}
-	dspec := `{"openapi":"3.1.0","paths":{"/x":{"post":{"requestBody":{"content":{"application/json":{"schema":` + deep + `}}}}}}}`
-	lim = DefaultOfflineOpenAPILimits()
-	lim.JSON.MaxDepth = 128
-	r, err = NormalizeOfflineOpenAPI(context.Background(), []byte(dspec), lim, oaOrigin, oaPolicy())
+}
+
+// A schema path deeper than the 64-segment identity ceiling, reached through a
+// chain of local refs within JSON depth 64 and 32 hops, is cut with a reason.
+func TestOpenAPIPathDepthCeiling(t *testing.T) {
+	var comps strings.Builder
+	const hops = 25
+	for i := 0; i < hops; i++ {
+		fmt.Fprintf(&comps, `"S%d":{"type":"array","items":{"type":"array","items":{"type":"array","items":{"$ref":"#/components/schemas/S%d"}}}},`, i, i+1)
+	}
+	comps.WriteString(`"S25":{"type":"string"}`)
+	spec := `{"openapi":"3.1.0","paths":{"/x":{"post":{"requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/S0"}}}}}}},"components":{"schemas":{` + comps.String() + `}}}`
+	r := oaNorm(t, spec)
+	b := oaBody(t, oaOp(t, r, "POST", "/x"), "application/json")
+	if len(b.Nodes) != 65 {
+		t.Fatalf("want 65 nodes (path lengths 0..64), got %d", len(b.Nodes))
+	}
+	last := b.Nodes[len(b.Nodes)-1]
+	if len(last.Path) != 64 || !oaContains(last.Reasons, "depth_limit") || last.Status != OfflineOpenAPIPartial || oaOmitted(r, "depth_limit") != 1 {
+		t.Fatalf("depth cut not explicit: %+v", last)
+	}
+}
+
+// Suppressed names and shared refs must not amplify work beyond the budget.
+func TestOpenAPIWorkAmplificationBounded(t *testing.T) {
+	var bad strings.Builder
+	for i := 0; i < 3000; i++ {
+		fmt.Fprintf(&bad, `"secret%d":{"type":"string"},`, i)
+	}
+	bad.WriteString(`"ok":{"type":"string"}`)
+	var refs strings.Builder
+	for i := 0; i < 500; i++ {
+		fmt.Fprintf(&refs, `"r%d":{"$ref":"#/components/schemas/B"},`, i)
+	}
+	refs.WriteString(`"last":{"type":"string"}`)
+	spec := `{"openapi":"3.1.0","paths":{"/x":{"post":{"requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{` + refs.String() + `}}}}}}}},
+		"components":{"schemas":{"B":{"type":"object","properties":{` + bad.String() + `}}}}}`
+	lim := DefaultOfflineOpenAPILimits()
+	lim.MaxSchemaNodes = 1000
+	var calls int
+	pol := oaPolicy()
+	allow := pol.ApproveName
+	pol.ApproveName = func(p []APIPathSegment, name string) bool { calls++; return allow(p, name) }
+	r, err := NormalizeOfflineOpenAPI(context.Background(), []byte(spec), lim, oaOrigin, pol)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := oaBody(t, oaOp(t, r, "POST", "/x"), "application/json")
-	if len(b.Nodes) > 65 || !r.Coverage.Partial {
-		t.Fatalf("deep schema not bounded: %d", len(b.Nodes))
+	if !r.Coverage.Truncated || oaOmitted(r, "schema_node_limit") == 0 {
+		t.Fatalf("budget not reported: %+v", r.Coverage)
+	}
+	if calls > 4*lim.MaxSchemaNodes {
+		t.Fatalf("policy called %d times, budget %d", calls, 4*lim.MaxSchemaNodes)
+	}
+	// The cancelled-context check follows; the
+	// walk itself also honours cancellation.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := NormalizeOfflineOpenAPI(ctx, []byte(spec), lim, oaOrigin, pol); err == nil {
+		t.Fatal("cancelled context accepted")
 	}
 }
 

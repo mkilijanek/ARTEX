@@ -53,7 +53,8 @@ func DefaultOfflineOpenAPILimits() OfflineOpenAPILimits {
 
 func (l OfflineOpenAPILimits) valid() bool {
 	in := func(v, max int) bool { return v > 0 && v <= max }
-	return in(l.MaxOperations, 2000) && in(l.MaxParameters, 20000) && in(l.MaxSchemaNodes, 20000) &&
+	return in(l.JSON.MaxBytes, 2<<20) && in(l.JSON.MaxDepth, 64) && in(l.JSON.MaxNodes, 50000) &&
+		in(l.MaxOperations, 2000) && in(l.MaxParameters, 20000) && in(l.MaxSchemaNodes, 20000) &&
 		in(l.MaxRefs, 20000) && in(l.MaxRefDepth, 32)
 }
 
@@ -151,12 +152,41 @@ type oaNormalizer struct {
 	omitTotal  int
 	refs       int
 	params     int
-	nodes      int
+	nodes      int // emitted schema nodes
+	work       int // schema entries examined, including suppressed ones
+	ctx        context.Context
 	truncated  bool
 	redacted   bool
 }
 
+func offlineAPISupportedVersion(version string) bool {
+	parts := strings.Split(version, ".")
+	if len(parts) != 3 || parts[0] != "3" || (parts[1] != "0" && parts[1] != "1") || len(parts[2]) == 0 || len(parts[2]) > 6 {
+		return false
+	}
+	for _, c := range parts[2] {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func (n *oaNormalizer) omit(code string) { n.omissions[code]++; n.omitTotal++ }
+
+// charge accounts for schema work that does not emit a node (examined names,
+// required entries, visits), so shared references cannot amplify cost.
+func (n *oaNormalizer) charge(k int) bool {
+	if n.work > 4*n.lim.MaxSchemaNodes-k || n.ctx.Err() != nil {
+		if n.work <= 4*n.lim.MaxSchemaNodes {
+			n.work = 4*n.lim.MaxSchemaNodes + 1
+			n.limit("schema_node_limit")
+		}
+		return false
+	}
+	n.work += k
+	return true
+}
 
 func (n *oaNormalizer) limit(code string) { n.truncated = true; n.omit(code) }
 
@@ -191,7 +221,7 @@ func NormalizeOfflineOpenAPI(ctx context.Context, data []byte, limits OfflineOpe
 		return OfflineOpenAPIResult{}, errors.New("missing or invalid OpenAPI paths")
 	}
 	n := &oaNormalizer{lim: limits, pol: policy, origin: o, v31: strings.HasPrefix(version, "3.1"),
-		components: map[string]map[string]any{}, omissions: map[string]int{}}
+		components: map[string]map[string]any{}, omissions: map[string]int{}, ctx: ctx}
 	comps, _ := doc["components"].(map[string]any)
 	for _, kind := range []string{"schemas", "parameters", "requestBodies", "responses", "headers"} {
 		if m, ok := comps[kind].(map[string]any); ok {
@@ -278,6 +308,9 @@ func NormalizeOfflineOpenAPI(ctx context.Context, data []byte, limits OfflineOpe
 			}
 			res.Operations = append(res.Operations, op)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return OfflineOpenAPIResult{}, err
 	}
 	codes := make([]string, 0, len(n.omissions))
 	for c := range n.omissions {
@@ -765,6 +798,9 @@ func (n *oaNormalizer) walk(o *oaSchemaOut, v any, path []APIPathSegment, requir
 		n.limit("schema_node_limit")
 		return
 	}
+	if !n.charge(1) {
+		return
+	}
 	id := ""
 	if o.key != nil {
 		var err error
@@ -859,6 +895,9 @@ func (n *oaNormalizer) walk(o *oaSchemaOut, v any, path []APIPathSegment, requir
 		req := map[string]bool{}
 		if rl, has := m["required"]; has {
 			list, ok := rl.([]any)
+			if ok && !n.charge(len(list)) {
+				list = nil
+			}
 			if !ok {
 				reasons["required_invalid"] = true
 			}
@@ -876,6 +915,9 @@ func (n *oaNormalizer) walk(o *oaSchemaOut, v any, path []APIPathSegment, requir
 		}
 		sort.Strings(names)
 		for _, name := range names {
+			if !n.charge(1) {
+				break
+			}
 			if !apiSafeText(name, 256) || !n.pol.ApproveName(append([]APIPathSegment{}, path...), name) {
 				n.redacted = true
 				n.omit("name_unapproved")
