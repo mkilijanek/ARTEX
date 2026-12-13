@@ -1,0 +1,81 @@
+# Accounts and roles
+
+ARTEX has two roles. This page is the operator's reference: who can do what, how accounts are managed, what changes
+when you upgrade, and the limits of the separation between the roles. The design and the threat model are in
+[design-analyst-accounts.md](design-analyst-accounts.md); the route table that enforces the roles is the golden file
+`server/testdata/route_classes.txt`.
+
+## Roles
+
+| Role | Who | Access |
+|---|---|---|
+| Admin | The account created at first-run setup (user name `ARTEX`). There is exactly one. | Everything, including the System section and account management. |
+| Analyst | Local accounts the admin creates (System, Users). | The Functions section of the menu: Dashboard, Chat, Tasks, Findings, Traffic, Tool Execution, LLM Recording, Assets, Asset Sync, Workspace. No System section. |
+
+An analyst can create and run tasks and choose among the LLM profiles the admin defined, triage findings, comment, set
+ticket IDs, assign findings and export. An analyst cannot read or change LLM profiles and their keys, agents and
+prompts, MCP servers, skills, custom tools, notification channels, interception rules, system settings or accounts.
+The enforcement is on the server: every route is classified `public`, `any` or `admin`, an analyst gets `403` with the
+code `forbidden_role` on an admin route, and a route without a class does not start. Hiding a menu entry is not the
+control. An analyst who opens a System URL directly sees a "not allowed" page. Pickers on Functions pages (LLM
+profiles, agents, skills) use secret-free `/api/options/*` routes.
+
+## Managing accounts (admin)
+
+- System, Users (or `GET/POST /api/users`, `PATCH/DELETE /api/users/{id}`, `POST /api/users/{id}/password`): create,
+  disable, re-enable, delete and reset the password of analysts. An analyst changes their own password from the user
+  menu.
+- A new or reset account gets a temporary password that you type or let ARTEX generate. It is shown once and never
+  logged. The analyst must change it at first login: until then the server answers `403 password_change_required` to
+  everything except `GET /api/auth/me` and `POST /api/auth/change-password`.
+- Login takes a user name (case-insensitive) and a password. Failures are indistinguishable and the per-source throttle
+  applies to every account.
+- Disabling, deleting or resetting the password ends the account's sessions at once, open streams included. The role is
+  read from the account on every request, so there is no token to wait out.
+- Deleting is a tombstone: the name is reserved for ever and cannot be reused. The admin cannot be disabled or deleted,
+  nobody deletes their own account, and there is no role-change API and no second admin.
+- Findings assigned to a disabled or deleted account become unassigned (the Users page reports how many); enabling the
+  account again does not restore them.
+- Creating an analyst is refused (`403 isolation_not_enforced`) unless tool isolation is enforced, or the server
+  environment sets `ARTEX_ALLOW_ANALYSTS_WITHOUT_ISOLATION=1`. See the limits below.
+
+Actions that record an author (finding comments, finding assignment changes) use the real account; comments written
+before the upgrade keep their stored author.
+
+## Upgrade notes
+
+- The existing account becomes the admin with no action and no data loss (migration `5008_users.sql`; the administrator
+  is seeded from the stored password hash). Details and the rollback recipe: [schema-upgrade.md](schema-upgrade.md).
+- Sessions issued before the upgrade stay valid for the admin until they expire (at most 7 days) or until the first
+  admin password change, whichever comes first. They carry no account id, so they are accepted for the admin only.
+- The legacy `auth.password_hash` setting is kept in step for one release so a downgrade brings back no old password.
+  `reset-password.sh` updates both places.
+- Chats, tasks and findings are shared: every analyst sees every task, chat and finding. Per-user or per-task
+  permissions, teams, custom roles, SSO and an audit log beyond the attribution above are not part of this release.
+
+## Limits of the separation
+
+The roles separate the API. They do not make an analyst unable to run code:
+
+1. **Analysts keep an unprivileged host shell.** Chat and task agents have Bash and the file tools. With tool
+   isolation `active` the shell cannot read `jwt.key`, `config.json`, the server environment or the database, so it
+   cannot become an admin session or read a stored LLM key. It can still read the environment values an admin gave to
+   MCP servers and custom tools while those processes run, the workspaces of all tasks and chats, and everything the
+   panel host can reach on the network. "An analyst cannot see MCP credentials" is therefore true for the API and false
+   for a determined analyst with an agent shell. See [tool-isolation.md](tool-isolation.md).
+2. **With isolation not `active`** (degraded or unavailable, or `ARTEX_SANDBOX=off`) the separation does not exist: a
+   shell can read the signing key and the database credentials. This is why creating analysts needs isolation or the
+   explicit override above.
+3. **Platform tools need the admin.** The six tools that change skills, custom tools and MCP servers
+   (`create_skill`, `update_skill_file`, `create_custom_tool`, `update_custom_tool`, `create_mcp`, `update_mcp`) stop at
+   an approval that only the admin can decide; an analyst sees the item with its content redacted. Because sessions
+   have no owner, an analyst can still post into a conversation an admin started, and a model's tool-call arguments
+   for these tools are visible in shared conversations.
+4. **Workspace** is limited for analysts to `tasks`, `sessions`, `spill`, `drafts` and `noa`; the admin sees the whole
+   data directory.
+5. **LLM Recording and Tool Execution** are visible to analysts and show raw prompts and command lines (the recorder
+   stores no API keys).
+6. Analysts can run the destructive global deletes on Functions pages (for example deleting all assets) and the
+   task-level asset interception rules. Changing a setting on a Functions page (the LLM Recording switch, the task
+   concurrency limit) is admin-only.
+7. Asset Sync: the admin configures the data source; analysts may run a sync with the stored key and cannot read it.

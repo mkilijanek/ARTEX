@@ -1,0 +1,46 @@
+package server
+
+import (
+	"os"
+	"sort"
+	"strings"
+	"testing"
+)
+
+// Issue 77, acceptance criterion 11: the user documentation states the roles, the upgrade notes and the limits. The
+// facts that the page names are the ones the code enforces, so this test keeps the page from drifting: a tool,
+// a workspace directory, a switch or an error code that changes in code has to change in docs/user-accounts.md.
+func TestUserAccountsDocumentationNamesWhatTheCodeEnforces(t *testing.T) {
+	raw, err := os.ReadFile("../docs/user-accounts.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(raw)
+	var want []string
+	for name := range platformApprovalTools {
+		want = append(want, name)
+	}
+	for dir := range wsAnalystDirs {
+		want = append(want, "`"+dir+"`")
+	}
+	want = append(want, envAllowAnalystsWithoutIsolation, codeIsolationNotActive, codeForbiddenRole, codePasswordChangeRequired,
+		"route_classes.txt", "5008_users.sql", "reset-password.sh", "tool-isolation.md")
+	sort.Strings(want)
+	for _, w := range want {
+		if !strings.Contains(doc, w) {
+			t.Errorf("docs/user-accounts.md does not mention %s", w)
+		}
+	}
+	readme, err := os.ReadFile("../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(readme), "docs/user-accounts.md") {
+		t.Error("README.md does not link docs/user-accounts.md")
+	}
+	for _, link := range []string{"design-analyst-accounts.md", "schema-upgrade.md", "tool-isolation.md"} {
+		if _, err := os.Stat("../docs/" + link); err != nil {
+			t.Errorf("docs/user-accounts.md links %s: %v", link, err)
+		}
+	}
+}

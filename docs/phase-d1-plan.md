@@ -52,7 +52,7 @@ advisory while `curl` is available. No doc will say "destinations are enforced".
 - The shell and recording-proxy egress gate (D.1 follow-up; decision Q1).
 - Live-model evaluation.
 - Defaults of `ARTEX_BOUNDED_CONTEXT`, `ARTEX_CACHE_PREFIX`, `ARTEX_COMPACTION_MEMO` and `ARTEX_WORKER_CONTEXT`
-  (#1, #2, #33 stay open).
+  (#1, #2, #33 stay open; status when written. They are closed since 2026-12-07 and their live acceptance is owned by #217, see the "Acceptance ledger" in [rollout-acceptance.md](rollout-acceptance.md)).
 - Any `third_party/norma` patch. The hooks exist (`agentcore.go:111-120`).
 - Guard hooks for planner and main sessions, and the `main_agent` origin (D.1 follow-up; Q4, Q5).
 - Server-checkable goal proof, the `prove_goal` refusal and `confidence=observed` (goal-proof iteration; Q6–Q8).
@@ -444,9 +444,9 @@ the S4/S5 security review and the docs.
 | Q3 | Direct retry with capture on and no global proxy | Kept and logged; disabled whenever a global proxy is configured |
 | Q4 | Guard hooks on planner and main sessions | Deferred to a D.1 follow-up |
 | Q5 | `main_agent` origin instead of `human` | Done in issue 248: `operator` / `main_agent` / `orchestrator` origins, legacy `human` read as ambiguous, no migration |
-| Q6 | Server-checkable goal proof (retest "reproduced" or operator confirmation) | Separate goal-proof iteration |
-| Q7 | `confidence=observed` rule for `prove_goal` | In the goal-proof iteration |
-| Q8 | `prove_goal` refusal of `target_response` facts | Moved out of D.1 to the goal-proof iteration. D.1 keeps the `source` enum, `origin`/`source` display, the `operator_input` refusal and the schema refresh. Task completion does not change |
+| Q6 | Server-checkable goal proof (retest "reproduced" or operator confirmation) | Separate goal-proof iteration; partly done in issue 249 (atomic proof, eligibility from server-held metadata, server-owned completion predicate). Retest or operator confirmation is still open |
+| Q7 | `confidence=observed` rule for `prove_goal` | Done in issue 249 (`docs/adr/0020-goal-completion.md`) |
+| Q8 | `prove_goal` refusal of `target_response` facts | Moved out of D.1 to the goal-proof iteration (done in issue 249 as a combined origin, source and confidence check, not a source refusal alone). D.1 kept the `source` enum, `origin`/`source` display, the `operator_input` refusal and the schema refresh. Task completion does not change |
 | Delivery | One PR or two | Two PRs, network first: PR 1 on this branch (S0, S1-net, S4, S5, S5b plus tests, docs, audit rows); PR 2 later (S2, S3, S6, S7) |
 
 ## 10a. PR 1 as built (deviations from this plan)
