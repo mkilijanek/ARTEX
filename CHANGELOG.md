@@ -36,6 +36,18 @@ All notable changes to this project are documented in this file. The format is b
   every PDF in CI (required, not optional). The size-budget exception for the lazy PDF payload is the owner decision
   recorded in #288; the baseline was not changed.
 
+### Added: bundle gate, scoped PDF export exception (Refs #288, Refs #311)
+
+- `web/scripts/bundle-size.mjs` gains an owner-approved, narrowly scoped exception for the PDF export module, configured in
+  the versioned `web/bench/bundle-exception-pdf.json`. The original baseline, the default +5% tolerance and the route/CSS
+  checks are unchanged, and without the config (or while the approved module is not in the build) the gate behaves exactly as
+  before. Ceilings are hard-coded and a config cannot raise them: PDF-exclusive lazy JS <= 768000 B gzip, PDF-only fonts <=
+  524288 B on disk, raw total JS <= baseline x 1.05 + 768000; ordinary JS, CSS and every route first-load stay <= baseline x 1.05.
+- Attribution uses the emitted load graph (chunk load groups incl. worker descendants, HTML/prefetch and route first-load
+  references), each asset counted once. Shared, eager, prefetched, unclassified or ambiguous assets are ordinary JS and never
+  excepted. Raw measurements and the attributed asset list are printed. New pure tests in `src/lib/bundle-gate.test.mjs`
+  and a Playwright request check `web/e2e/pdf-assets.spec.ts` (PDF assets must not load on navigation, idle or Export menu).
+
 ### Added: Benchmark Center, stage 1: pure measurement and comparison contract (Refs #251)
 
 - New package `benchmark` (standard library only, no database, network or clock): sample/provenance types, nearest-rank

@@ -22,9 +22,13 @@ export interface PdfRenderRequest {
   stale: boolean;
   findingId: string;
 }
+// Unique marker of this worker entry, sent with every reply so that minification keeps it: the bundle gate
+// (scripts/bundle-size.mjs, bench/bundle-exception-pdf.json) finds the worker chunk by it. Must not appear elsewhere.
+const ENTRY_MARKER = "artex-pdf-export-entry/v1";
+
 export type PdfWorkerReply =
-  | { type: "result"; id: string; bytes: ArrayBuffer; pages: number }
-  | { type: "error"; id: string; message: string; kind: "limit" | "failed" };
+  | { type: "result"; id: string; bytes: ArrayBuffer; pages: number; entry: string }
+  | { type: "error"; id: string; message: string; kind: "limit" | "failed"; entry: string };
 
 interface WorkerScope {
   postMessage(message: unknown, transfer?: Transferable[]): void;
@@ -60,7 +64,10 @@ scope.addEventListener("message", (ev) => {
         fonts,
       );
       const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-      scope.postMessage({ type: "result", id: req.id, bytes: buffer, pages } satisfies PdfWorkerReply, [buffer]);
+      scope.postMessage(
+        { type: "result", id: req.id, bytes: buffer, pages, entry: ENTRY_MARKER } satisfies PdfWorkerReply,
+        [buffer],
+      );
     } catch (e) {
       const limit = e instanceof ReportLimitError;
       const message = e instanceof Error ? e.message : "The PDF could not be generated.";
@@ -69,6 +76,7 @@ scope.addEventListener("message", (ev) => {
         id: req.id,
         message: message.slice(0, 300),
         kind: limit ? "limit" : "failed",
+        entry: ENTRY_MARKER,
       } satisfies PdfWorkerReply);
     }
   })();
