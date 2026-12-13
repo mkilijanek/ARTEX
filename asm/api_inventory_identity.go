@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"mime"
+	"net"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -13,7 +15,7 @@ import (
 
 // APIInventoryKeyVersion is separate from finding fingerprints. Changing it
 // requires an explicit migration/alias policy; existing finding IDs are untouched.
-const APIInventoryKeyVersion = "api-inventory/v1"
+const APIInventoryKeyVersion = "api-inventory/v2"
 
 const (
 	APIDeclaredTemplate = "declared_template"
@@ -40,10 +42,81 @@ type APIPathSegment struct {
 	Name string // empty for array_item; an empty property name is valid
 }
 
+// APIOriginIdentity describes an approved, already-sanitized logical origin.
+// IP observations and evidence provenance belong to separate records. This
+// constructor does not authorize requests or infer ownership.
+type APIOriginIdentity struct {
+	ScheduleID int64
+	Scheme string
+	Host string
+	Port int // zero means scheme default
+	BasePath string // explicitly known application context, empty means root
+	VHost string // optional separately established virtual host
+}
+
+type APIOrigin struct {
+	ID string `json:"id"`
+	ScheduleID int64 `json:"schedule_id"`
+	Scheme string `json:"scheme"`
+	Host string `json:"host"`
+	Port int `json:"port"`
+	BasePath string `json:"base_path"`
+	VHost string `json:"vhost,omitempty"`
+	URL string `json:"url"`
+}
+
+func NewAPIOrigin(v APIOriginIdentity) (APIOrigin, error) {
+	if v.ScheduleID <= 0 || (v.Scheme != "https" && v.Scheme != "http") {
+		return APIOrigin{}, errors.New("invalid API origin")
+	}
+	host, _, ok := NormalizeHost(v.Host)
+	if !ok {
+		return APIOrigin{}, errors.New("invalid API origin host")
+	}
+	port := v.Port
+	defaultPort := 443
+	if v.Scheme == "http" {
+		defaultPort = 80
+	}
+	if port == 0 {
+		port = defaultPort
+	}
+	if port < 1 || port > 65535 {
+		return APIOrigin{}, errors.New("invalid API origin port")
+	}
+	path := v.BasePath
+	if path == "" {
+		path = "/"
+	}
+	if !apiSafePath(path) || strings.ContainsAny(path, "{}") {
+		return APIOrigin{}, errors.New("invalid API origin base path")
+	}
+	vhost := ""
+	if v.VHost != "" {
+		vhost, _, ok = NormalizeHost(v.VHost)
+		if !ok {
+			return APIOrigin{}, errors.New("invalid API virtual host")
+		}
+	}
+	id, err := apiKey(APIInventoryKeyVersion, "origin", v.ScheduleID, v.Scheme, host, port, path, vhost)
+	if err != nil {
+		return APIOrigin{}, err
+	}
+	authority := host
+	if port != defaultPort {
+		authority = net.JoinHostPort(host, strconv.Itoa(port))
+	} else if strings.Contains(host, ":") {
+		authority = "[" + host + "]"
+	}
+	return APIOrigin{ID: id, ScheduleID: v.ScheduleID, Scheme: v.Scheme, Host: host,
+		Port: port, BasePath: path, VHost: vhost, URL: v.Scheme + "://" + authority + path}, nil
+}
+
 type APIParameterIdentity struct {
 	ScheduleID  int64
 	OperationID string
 	Direction   string // request or response
+	ResponseSelector string // response only: 100..599, 1XX..5XX, default or unknown
 	Location    string // path, query, header, cookie or body
 	Name        string // non-body parameter name
 	MediaType   string // body only
@@ -153,6 +226,27 @@ func APIParameterKey(v APIParameterIdentity) (string, error) {
 	if v.Direction != "request" && v.Direction != "response" {
 		return "", errors.New("invalid API parameter direction")
 	}
+	selector := v.ResponseSelector
+	if v.Direction == "request" {
+		if selector != "" {
+			return "", errors.New("request parameter cannot have response selector")
+		}
+	} else {
+		if selector == "" {
+			selector = "unknown"
+		}
+		valid := selector == "unknown" || selector == "default"
+		if len(selector) == 3 && selector[0] >= '1' && selector[0] <= '5' {
+			valid = valid || selector[1:] == "XX" ||
+				(selector[1] >= '0' && selector[1] <= '9' && selector[2] >= '0' && selector[2] <= '9')
+		}
+		if !valid {
+			return "", errors.New("invalid API response selector")
+		}
+		if v.Location != "header" && v.Location != "body" {
+			return "", errors.New("invalid API response parameter location")
+		}
+	}
 	name, media := v.Name, ""
 	path := []APIPathSegment{}
 	switch v.Location {
@@ -191,5 +285,5 @@ func APIParameterKey(v APIParameterIdentity) (string, error) {
 		return "", errors.New("invalid API parameter location")
 	}
 	return apiKey(APIInventoryKeyVersion, "parameter", v.ScheduleID, v.OperationID,
-		v.Direction, v.Location, name, media, path)
+		v.Direction, selector, v.Location, name, media, path)
 }

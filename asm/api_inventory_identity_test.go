@@ -100,7 +100,8 @@ func TestAPIParameterIdentity(t *testing.T) {
 		t.Fatal("query case collapsed")
 	}
 	v.Direction = "response"
-	if mustAPIParameterKey(t, v) == query {
+	v.Location = "header"
+	if mustAPIParameterKey(t, v) == want {
 		t.Fatal("direction collapsed")
 	}
 	v = base
@@ -156,5 +157,71 @@ func TestAPIParameterRejectsInvalidMetadata(t *testing.T) {
 		if err == nil || key != "" || strings.Contains(err.Error(), "SECRET_SENTINEL") {
 			t.Fatal("invalid parameter accepted or echoed")
 		}
+	}
+}
+
+func TestAPIOriginIdentity(t *testing.T) {
+	base := APIOriginIdentity{ScheduleID: 1, Scheme: "https", Host: "API.example.test", BasePath: "/api"}
+	a, err := NewAPIOrigin(base)
+	if err != nil || a.URL != "https://api.example.test/api" || a.Port != 443 {
+		t.Fatalf("unexpected origin: %+v, %v", a, err)
+	}
+	base.Port = 443
+	b, err := NewAPIOrigin(base)
+	if err != nil || b.ID != a.ID {
+		t.Fatal("explicit default port changed origin identity")
+	}
+	for _, change := range []func(*APIOriginIdentity){
+		func(v *APIOriginIdentity) { v.Scheme = "http" },
+		func(v *APIOriginIdentity) { v.Port = 8443 },
+		func(v *APIOriginIdentity) { v.ScheduleID++ },
+		func(v *APIOriginIdentity) { v.BasePath = "/API" },
+		func(v *APIOriginIdentity) { v.VHost = "other.example.test" },
+	} {
+		v := base
+		change(&v)
+		got, err := NewAPIOrigin(v)
+		if err != nil || got.ID == a.ID {
+			t.Fatal("distinct origin not retained")
+		}
+	}
+	v := base
+	v.Host = "2001:db8::1"
+	v.Port = 8443
+	got, err := NewAPIOrigin(v)
+	if err != nil || got.URL != "https://[2001:db8::1]:8443/api" {
+		t.Fatalf("IPv6 origin: %+v, %v", got, err)
+	}
+	v = base
+	v.BasePath = "/api?token=SECRET_SENTINEL"
+	if _, err := NewAPIOrigin(v); err == nil || strings.Contains(err.Error(), "SECRET_SENTINEL") {
+		t.Fatal("unsafe origin accepted or echoed")
+	}
+}
+
+func TestAPIResponseSelectorIdentity(t *testing.T) {
+	base := APIParameterIdentity{ScheduleID: 1, OperationID: mustAPIOperationKey(t, apiTestOperation()),
+		Direction: "response", Location: "body", MediaType: "application/json"}
+	keys := map[string]bool{}
+	for _, selector := range []string{"200", "400", "2XX", "default", "unknown"} {
+		v := base
+		v.ResponseSelector = selector
+		key := mustAPIParameterKey(t, v)
+		if keys[key] {
+			t.Fatal("response selector collision")
+		}
+		keys[key] = true
+	}
+	for _, selector := range []string{"000", "600", "2xx", "999", "200 OK"} {
+		v := base
+		v.ResponseSelector = selector
+		if _, err := APIParameterKey(v); err == nil {
+			t.Fatal("invalid selector accepted")
+		}
+	}
+	base.Direction = "request"
+	base.ResponseSelector = "200"
+	if _, err := APIParameterKey(base); err == nil {
+		t.Fatal("response selector accepted on request")
 	}
 }
