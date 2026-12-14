@@ -502,3 +502,55 @@ func TestASMAcceptanceZeroOutOfScopeNetwork(t *testing.T) {
 	}
 	x.assertOnlyInScope(t)
 }
+
+// A03 (#314) through asmRecordAPI with PostgreSQL: after a run stored GET /v1/items, the same response recorded for the
+// same route with other query values and another query order is a replay of the same revision (the revision id has no
+// query in it), the inventory is unchanged, and none of the query names or values is stored anywhere.
+func TestASMAcceptanceA03QueryValuesAndOrderShareOperation(t *testing.T) {
+	const qv1, qv2 = asmFXSentinel + "-A03-qv1", asmFXSentinel + "-A03-qv2"
+	x := newASMFXFixture(t)
+	run, res := x.scan(asmFXRecord("api"), x.pathCheck("api", "/v1/items"))
+	asmFXNoRefusal(t, res)
+	inv := asmFXInventory(t, x)
+	key := "http://" + asmFXHost("api") + ":80 GET /v1/items"
+	op, ok := inv[key]
+	if !ok {
+		t.Fatalf("operations %v, want %s", asmFXKeys(inv), key)
+	}
+	params := asmFXParams(t, x, op.ID)
+	before := asmFXTableDump(t, x.asmFixture)
+
+	sched, err := x.s.m.pg.GetASMSchedule(context.Background(), x.sched.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, limits, err := sched.Parse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ses := &asmSession{run: x.reload(run), sched: sched, base: base, scope: base, limits: limits}
+	rec := httptest.NewRecorder()
+	x.app.ServeHTTP(rec, httptest.NewRequest("GET", "http://"+asmFXHost("api")+"/v1/items", nil))
+	resp := &asmHTTPResp{Status: rec.Code, Header: rec.Result().Header} // asm_path_check reads no body
+	for _, q := range []string{"?zz_name=" + qv1 + "&page=1", "?page=2&zz_name=" + qv2, "?page=2&page=" + qv1 + "&zz_name="} {
+		u, err := url.Parse("http://" + asmFXHost("api") + "/v1/items" + q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		x.advance(time.Minute)
+		note, delta := x.s.asmRecordAPI(context.Background(), ses, "asm_path_check", asmFXHost("api"), u, resp)
+		if !strings.HasPrefix(note, "api_inventory=replay") || len(delta) != 0 {
+			t.Fatalf("%s: %q %v, want a replay of the stored observation", q, note, delta)
+		}
+	}
+	if after := asmFXTableDump(t, x.asmFixture); after != before {
+		t.Fatalf("other query values changed the inventory\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+	inv2 := asmFXInventory(t, x)
+	if !slices.Equal(asmFXKeys(inv2), asmFXKeys(inv)) || inv2[key].ID != op.ID || !slices.Equal(asmFXParams(t, x, op.ID), params) {
+		t.Fatalf("operations %v", asmFXKeys(inv2))
+	}
+	if hits := asmFXSweep(t, x.asmFixture, qv1, qv2, "zz_name"); len(hits) != 0 {
+		t.Fatalf("query names or values were stored:\n%s", strings.Join(hits, "\n"))
+	}
+}

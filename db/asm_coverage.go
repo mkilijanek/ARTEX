@@ -124,10 +124,16 @@ func recordASMCoverage(ctx context.Context, tx *sql.Tx, runID int64, e asm.Cover
 		return err
 	}
 	if len(next.Attempts) > len(cur.Attempts) {
-		// The attempt would be retained: is there room in the run? The per-run counter answers without a scan.
+		// The attempt would be retained: is there room in the run? The per-run counter answers without a scan. A run
+		// without the counter row has no coverage marker (a historical run, ADR 0022 C4): the writer never creates
+		// the row, which would mark the run (ASMRunCoverageVersion), so its retained attempts are counted from its
+		// rows, at most asm.MaxCoverageEntries.
 		var total int
 		err := tx.QueryRowContext(ctx, `SELECT attempts FROM asm_run_coverage_totals WHERE run_id=$1`, runID).Scan(&total)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		if errors.Is(err, sql.ErrNoRows) {
+			err = tx.QueryRowContext(ctx, `SELECT COALESCE(sum(jsonb_array_length(attempts)), 0) FROM asm_run_coverage WHERE run_id=$1`, runID).Scan(&total)
+		}
+		if err != nil {
 			return err
 		}
 		if total >= asm.MaxCoverageEntries {
@@ -156,12 +162,32 @@ ON CONFLICT (run_id, check_name, target) DO UPDATE SET outcome = EXCLUDED.outcom
 	if err != nil {
 		return err
 	}
-	// Advance the run's retained total by what this write retained (nothing for a truncated attempt).
+	// Advance the run's retained total by what this write retained (nothing for a truncated attempt). Only an existing
+	// counter row moves: the row is the run's coverage marker, written by StartASMRun alone (#381).
 	if added := len(next.Attempts) - len(cur.Attempts); added > 0 {
-		_, err = tx.ExecContext(ctx, `INSERT INTO asm_run_coverage_totals (run_id, attempts) VALUES ($1, $2)
-ON CONFLICT (run_id) DO UPDATE SET attempts = asm_run_coverage_totals.attempts + EXCLUDED.attempts`, runID, added)
+		_, err = tx.ExecContext(ctx, `UPDATE asm_run_coverage_totals SET attempts = attempts + $2 WHERE run_id=$1`, runID, added)
 	}
 	return err
+}
+
+// ASMRunCoverageVersion returns the coverage version of the run (ADR 0022 C4): asm.DiffCoverageVersion when the run has
+// its coverage totals row, which StartASMRun writes in the transaction that creates the run, and 0 when it has none, a
+// historical run created by a release without coverage support (or a skipped run, which is never diffed).
+// ErrASMNotFound when the run does not exist.
+func (d *DB) ASMRunCoverageVersion(ctx context.Context, runID int64) (int, error) {
+	var marked sql.NullBool
+	err := d.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM asm_run_coverage_totals WHERE run_id=r.id) FROM asm_runs r WHERE r.id=$1`,
+		runID).Scan(&marked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrASMNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	if marked.Bool {
+		return asm.DiffCoverageVersion, nil
+	}
+	return 0, nil
 }
 
 // ASMRunCoverage returns the stored coverage manifest of the run, attempts included (entries ordered by check, then

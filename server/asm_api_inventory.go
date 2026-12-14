@@ -58,6 +58,8 @@ func (s *Server) registerASMAPIInventoryRoutes(rt *router) {
 	rt.Route(base+"/api_inventory.json", routeAdmin, s.asmRoute(s.apiInvCanonicalExport))
 	rt.Route(base+"/openapi.json", routeAdmin, s.asmRoute(s.apiInvOpenAPIExport))
 	rt.Route(base+"/graph.svg", routeAdmin, s.asmRoute(s.apiInvSVGExport))
+	rt.Route(base+"/api_operations.csv", routeAdmin, s.asmRoute(s.apiInvOperationsCSVExport))
+	rt.Route(base+"/api_parameters.csv", routeAdmin, s.asmRoute(s.apiInvParametersCSVExport))
 }
 
 // apiInvPage is the envelope of every list. Truncated is true when more rows follow (next_cursor is set). Partial is true

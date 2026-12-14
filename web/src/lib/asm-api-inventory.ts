@@ -158,14 +158,23 @@ export const apiInvPaths = {
 
 // ---- Exports (server/asm_api_inventory_export.go and apiInvGraph in server/asm_api_inventory.go) ----
 
-// The four export routes, by their file name under /api/asm/schedules/{id}/api-inventory/ (route_classes.txt).
-export type APIInvExportFormat = "api_inventory.json" | "openapi.json" | "graph.json" | "graph.svg";
+// The export routes, by their file name under /api/asm/schedules/{id}/api-inventory/ (route_classes.txt). The two CSV
+// tables are formula-safe flat views of the canonical projection (server/asm_api_inventory_export.go documents the columns).
+export type APIInvExportFormat =
+  | "api_inventory.json"
+  | "openapi.json"
+  | "graph.json"
+  | "graph.svg"
+  | "api_operations.csv"
+  | "api_parameters.csv";
 
 export const API_INV_EXPORT_FORMATS: readonly APIInvExportFormat[] = [
   "api_inventory.json",
   "openapi.json",
   "graph.json",
   "graph.svg",
+  "api_operations.csv",
+  "api_parameters.csv",
 ];
 
 export const API_INV_EXPORT_LABEL: Record<APIInvExportFormat, string> = {
@@ -173,6 +182,8 @@ export const API_INV_EXPORT_LABEL: Record<APIInvExportFormat, string> = {
   "openapi.json": "OpenAPI 3.1",
   "graph.json": "Graph JSON",
   "graph.svg": "Graph SVG",
+  "api_operations.csv": "Operations CSV",
+  "api_parameters.csv": "Parameters CSV",
 };
 
 // The selection of an export: the whole schedule, one service or one operation (?service= / ?operation=, never both).
@@ -234,6 +245,8 @@ export function apiInvExportTarget(
     "openapi.json": "openapi.json",
     "graph.json": "graph.json",
     "graph.svg": "graph.svg",
+    "api_operations.csv": "operations.csv",
+    "api_parameters.csv": "parameters.csv",
   };
   const qs = p.toString();
   return { path: `${BASE(schedule)}/${format}${qs ? `?${qs}` : ""}`, filename: `${name}_${kind[format]}` };

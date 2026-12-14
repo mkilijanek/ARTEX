@@ -3,12 +3,14 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,7 +19,8 @@ import (
 )
 
 // Exports of the stored ASM API inventory (issue #324 slice 2, parent #314 sections 10.3 and 10.4): the canonical
-// api_inventory.json, a reconstructed OpenAPI 3.1 document per origin, and an inert SVG drawing of the graph.
+// api_inventory.json, a reconstructed OpenAPI 3.1 document per origin, an inert SVG drawing of the graph, and the
+// formula-safe CSV tables api_operations.csv and api_parameters.csv (#314 A18).
 //
 // Every export has the authorization, schedule binding and selection of the graph JSON export of slice 1
 // (apiInvLoadSelection): admin-only, ?operation=<id>, ?service=<id> or the whole schedule, an id of another schedule is a
@@ -749,4 +752,210 @@ func (s *Server) apiInvSVGExport(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", apiSVGCSP)
 	}
 	apiExportWrite(w, r, body, err, "image/svg+xml", "api_graph.svg")
+}
+
+// ---- CSV: api_operations.csv and api_parameters.csv ----
+
+// The CSV exports are two flat tables of the same authorized projection as api_inventory.json: the same selection
+// (?operation=<id>, ?service=<id> or the whole schedule), the same bounds (413, never a cut file), the same deadline (503)
+// and, for the parameters, the same schema claims (apiExportClaims.canonical). They carry stable ids and allowlisted
+// structural fields only: no evidence reference, no source, no constraint, format or other claim value, no example,
+// default or observed value. They carry no envelope either: coverage, the partial flag, sources, relationships and the
+// projection omissions are in api_inventory.json, the complete record; a CSV is a view of it, never a completeness claim.
+//
+// Encoding: RFC 4180 (encoding/csv, CRLF line ends, quoting where needed), UTF-8 without a byte order mark, one header
+// row. Every cell that starts with "=", "+", "-", "@", a tab or a carriage return is prefixed with "'" so a spreadsheet
+// reads it as text, never as a formula (apiCSVCell). Rows are ordered by their stable id, times are RFC 3339 UTC and empty
+// when never set: the same stored state gives the same bytes.
+//
+// api_operations.csv, one row per operation of the selection:
+//
+//	operation_id      stable operation id (64 hex)
+//	service_id        service id
+//	origin_id         origin id (64 hex), empty when the operation has none
+//	origin_status     known, or unknown when the operation names no origin of the export
+//	method            HTTP method (or "unknown")
+//	kind              declared_template or observed_safe_path
+//	safe_path         the stored safe path or template (never a query, fragment or raw concrete value)
+//	identity          verified when the id equals the key recomputed from the stored identity, otherwise mismatch
+//	parameter_count   number of exported parameters of the operation
+//	documented_first_at, documented_last_at, observed_first_at, observed_last_at
+//
+// api_parameters.csv, one row per parameter of the selection:
+//
+//	parameter_id      stable parameter id (64 hex)
+//	operation_id      the operation it belongs to
+//	direction         request or response
+//	response_selector response status selector (response only)
+//	location          path, query, header, cookie or body
+//	name              parameter name (non-body)
+//	media_type        media type (body only)
+//	body_path         the stored typed body path as JSON (body only; "[]" for the body root)
+//	identity          verified or mismatch, as for operations
+//	requiredness      required, optional, unknown (documenting sources disagree) or not_exported (none documents it)
+//	type_documented   documented type tokens, sorted and joined with "|"
+//	type_observed     observed type tokens, sorted and joined with "|"
+//	type_conflict     true when documenting sources state different types
+//	documented_first_at, documented_last_at, observed_first_at, observed_last_at
+
+var apiCSVOperationColumns = []string{"operation_id", "service_id", "origin_id", "origin_status", "method", "kind", "safe_path", "identity",
+	"parameter_count", "documented_first_at", "documented_last_at", "observed_first_at", "observed_last_at"}
+
+var apiCSVParameterColumns = []string{"parameter_id", "operation_id", "direction", "response_selector", "location", "name", "media_type",
+	"body_path", "identity", "requiredness", "type_documented", "type_observed", "type_conflict",
+	"documented_first_at", "documented_last_at", "observed_first_at", "observed_last_at"}
+
+// apiCSVCell makes one cell inert in a spreadsheet: a leading "=", "+", "-", "@", tab or carriage return gets a "'".
+func apiCSVCell(s string) string {
+	if s != "" && strings.ContainsRune("=+-@\t\r", rune(s[0])) {
+		return "'" + s
+	}
+	return s
+}
+
+func apiCSVTime(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+// apiCSVEncode writes the header and the rows, every cell through apiCSVCell, and refuses a file over apiExportMaxBytes.
+func apiCSVEncode(header []string, rows [][]string) ([]byte, error) {
+	var b bytes.Buffer
+	w := csv.NewWriter(&b)
+	w.UseCRLF = true
+	cells := make([]string, len(header))
+	write := func(row []string) error {
+		if len(row) != len(header) {
+			return errors.New("an API inventory CSV row does not match its header")
+		}
+		for i, c := range row {
+			cells[i] = apiCSVCell(c)
+		}
+		return w.Write(cells)
+	}
+	if err := write(header); err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		if err := write(r); err != nil {
+			return nil, err
+		}
+		if b.Len() > apiExportMaxBytes {
+			return nil, errAPIExportTooLarge
+		}
+	}
+	w.Flush()
+	if err := w.Error(); err != nil {
+		return nil, err
+	}
+	if b.Len() > apiExportMaxBytes {
+		return nil, errAPIExportTooLarge
+	}
+	return b.Bytes(), nil
+}
+
+// apiOperationsCSV builds api_operations.csv from the stored rows of the selection.
+func apiOperationsCSV(x apiInvSelected) ([]byte, error) {
+	if err := apiExportComplete(x); err != nil {
+		return nil, err
+	}
+	origins := map[string]bool{}
+	for _, o := range x.snap.Origins {
+		origins[o.ID] = true
+	}
+	counts := map[string]int{}
+	for _, p := range x.snap.Parameters {
+		counts[p.OperationID]++
+	}
+	ops := append([]db.APIProjectionOperationRow(nil), x.snap.Operations...)
+	sort.Slice(ops, func(i, j int) bool { return ops[i].ID < ops[j].ID })
+	rows := make([][]string, 0, len(ops))
+	for _, o := range ops {
+		key, err := asm.APIOperationKey(asm.APIOperationIdentity{ScheduleID: x.schedule, ServiceID: o.ServiceID, Method: o.Method, Kind: o.Kind, SafePath: o.SafePath})
+		status := "known"
+		if o.OriginID == "" || !origins[o.OriginID] {
+			status = "unknown"
+		}
+		rows = append(rows, []string{o.ID, o.ServiceID, o.OriginID, status, o.Method, o.Kind, o.SafePath, apiIdentityStatus(err == nil && key == o.ID),
+			strconv.Itoa(counts[o.ID]), apiCSVTime(o.DocumentedFirstAt), apiCSVTime(o.DocumentedLastAt), apiCSVTime(o.ObservedFirstAt), apiCSVTime(o.ObservedLastAt)})
+	}
+	return apiCSVEncode(apiCSVOperationColumns, rows)
+}
+
+// apiCSVTypes splits the type claims of a parameter into its documented and observed tokens, each sorted and distinct.
+func apiCSVTypes(set apiCanonClaimSet) (documented, observed string) {
+	by := map[string]map[string]bool{}
+	for _, c := range set.Claims {
+		if by[c.Provenance] == nil {
+			by[c.Provenance] = map[string]bool{}
+		}
+		by[c.Provenance][c.Value] = true
+	}
+	join := func(m map[string]bool) string {
+		out := make([]string, 0, len(m))
+		for v := range m {
+			out = append(out, v)
+		}
+		sort.Strings(out)
+		return strings.Join(out, "|")
+	}
+	return join(by[asm.APISchemaFactDocumented]), join(by[asm.APISchemaFactObserved])
+}
+
+// apiParametersCSV builds api_parameters.csv from the stored rows of the selection and their schema claims.
+func apiParametersCSV(x apiInvSelected, claims apiExportClaims) ([]byte, error) {
+	if err := apiExportComplete(x); err != nil {
+		return nil, err
+	}
+	params := append([]db.APIProjectionParameterRow(nil), x.snap.Parameters...)
+	sort.Slice(params, func(i, j int) bool { return params[i].ID < params[j].ID })
+	rows := make([][]string, 0, len(params))
+	for _, p := range params {
+		var path []asm.APIPathSegment
+		verified := json.Unmarshal(p.BodyPath, &path) == nil
+		if verified {
+			key, err := asm.APIParameterKey(asm.APIParameterIdentity{ScheduleID: x.schedule, OperationID: p.OperationID, Direction: p.Direction,
+				ResponseSelector: p.ResponseSelector, Location: p.Location, Name: p.Name, MediaType: p.MediaType, BodyPath: path})
+			verified = err == nil && key == p.ID
+		}
+		bodyPath := ""
+		if p.Location == "body" {
+			bodyPath = string(p.BodyPath)
+		}
+		schema := claims.canonical(p.ID)
+		documented, observed := apiCSVTypes(schema.Type)
+		rows = append(rows, []string{p.ID, p.OperationID, p.Direction, p.ResponseSelector, p.Location, p.Name, p.MediaType, bodyPath,
+			apiIdentityStatus(verified), schema.Requiredness, documented, observed, strconv.FormatBool(schema.Type.Conflict),
+			apiCSVTime(p.DocumentedFirstAt), apiCSVTime(p.DocumentedLastAt), apiCSVTime(p.ObservedFirstAt), apiCSVTime(p.ObservedLastAt)})
+	}
+	return apiCSVEncode(apiCSVParameterColumns, rows)
+}
+
+const apiCSVContentType = "text/csv; charset=utf-8"
+
+func (s *Server) apiInvOperationsCSVExport(w http.ResponseWriter, r *http.Request) {
+	r, cancel, x, ok := s.apiExportLoad(w, r)
+	defer cancel()
+	if !ok {
+		return
+	}
+	body, err := apiOperationsCSV(x)
+	apiExportWrite(w, r, body, err, apiCSVContentType, "api_operations.csv")
+}
+
+func (s *Server) apiInvParametersCSVExport(w http.ResponseWriter, r *http.Request) {
+	r, cancel, x, ok := s.apiExportLoad(w, r)
+	defer cancel()
+	if !ok {
+		return
+	}
+	claims, err := apiExportLoadClaims(r.Context(), x)
+	if err != nil {
+		apiExportFailure(w, err)
+		return
+	}
+	body, err := apiParametersCSV(x, claims)
+	apiExportWrite(w, r, body, err, apiCSVContentType, "api_parameters.csv")
 }
