@@ -455,3 +455,69 @@ func mapASMInventoryError(err error) error {
 	}
 	return err
 }
+
+// ---- read side (#386 [ASM-CORE-M3], ADR 0022 C7) ---------------------------------------------------------------------
+
+// ASMRunObservation is one stored observation of a run, with the asset (and endpoint) it is about: the input of the
+// assets.json projection (server/asm_projection.go). The asset classification and its first/last seen are the
+// schedule-wide values of the asset row, not of this run. Endpoint fields are zero for an asset observation.
+type ASMRunObservation struct {
+	Host            string
+	Ownership       string
+	ThirdParty      bool
+	ExternalHosting bool
+	AssetFirstSeen  time.Time
+	AssetLastSeen   time.Time
+
+	EndpointKey string // empty for an asset observation
+	IP          netip.Addr
+	Port        int
+	Transport   string
+	Scheme      string
+	VHost       string
+
+	Kind        string
+	Basis       string // observed|inferred
+	Source      string
+	Fields      map[string]any
+	EvidenceRef string
+	ObservedAt  time.Time
+}
+
+// ListASMRunObservations returns the observations of one run of a schedule in a fixed order (host, kind, endpoint key).
+// A run of another schedule has none.
+func (d *DB) ListASMRunObservations(ctx context.Context, scheduleID, runID int64) ([]ASMRunObservation, error) {
+	rows, err := d.QueryContext(ctx, `SELECT a.host, a.ownership, a.third_party, a.external_hosting, a.first_seen, a.last_seen,
+  COALESCE(o.endpoint_key, ''), COALESCE(host(e.ip), ''), COALESCE(e.port, 0), COALESCE(e.transport, ''), COALESCE(e.scheme, ''),
+  COALESCE(e.vhost, ''), o.kind, o.basis, o.source, o.fields::text, o.evidence_ref, o.observed_at
+FROM asm_observations o
+JOIN asm_assets a ON a.schedule_id = o.schedule_id AND a.asset_key = o.asset_key
+LEFT JOIN asm_endpoints e ON e.schedule_id = o.schedule_id AND e.endpoint_key = o.endpoint_key
+WHERE o.schedule_id = $1 AND o.run_id = $2
+ORDER BY a.host, o.kind, COALESCE(o.endpoint_key, '')`, scheduleID, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ASMRunObservation
+	for rows.Next() {
+		var r ASMRunObservation
+		var ip, fields string
+		if err := rows.Scan(&r.Host, &r.Ownership, &r.ThirdParty, &r.ExternalHosting, &r.AssetFirstSeen, &r.AssetLastSeen,
+			&r.EndpointKey, &ip, &r.Port, &r.Transport, &r.Scheme, &r.VHost, &r.Kind, &r.Basis, &r.Source, &fields,
+			&r.EvidenceRef, &r.ObservedAt); err != nil {
+			return nil, err
+		}
+		if ip != "" {
+			if r.IP, err = netip.ParseAddr(ip); err != nil {
+				return nil, err
+			}
+		}
+		if err := json.Unmarshal([]byte(fields), &r.Fields); err != nil {
+			return nil, err
+		}
+		r.AssetFirstSeen, r.AssetLastSeen, r.ObservedAt = r.AssetFirstSeen.UTC(), r.AssetLastSeen.UTC(), r.ObservedAt.UTC()
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
