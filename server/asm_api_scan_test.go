@@ -3,9 +3,11 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -46,7 +48,12 @@ func TestASMAPIExtractIsValueFreeAndConservative(t *testing.T) {
 	if obs.op.Method != "GET" || obs.op.SafePath != "/" || obs.op.Kind != asm.APIObservedSafePath || obs.origin.Host != "www.asm-t.example" || obs.origin.Scheme != "http" {
 		t.Fatalf("operation %+v origin %+v", obs.op, obs.origin)
 	}
-	raw, _ := json.Marshal(obs)
+	// asmAPIObservation has only unexported fields: json.Marshal gives {} and would check nothing, so every field is
+	// dumped with %#v. The dump must hold what the observation is known to carry, or the sweep would be empty again.
+	raw := fmt.Sprintf("%#v %#v %#v %#v %q %q", obs.origin, obs.op, obs.params, obs.types, obs.media, obs.note)
+	if !strings.Contains(raw, `"service"`) || !strings.Contains(raw, "Content-Type") || !strings.Contains(raw, "www.asm-t.example") {
+		t.Fatalf("the observation dump is missing known fields: %s", raw)
+	}
 	for _, bad := range []string{asmAPISentinelHeader, asmAPISentinelValue, asmAPISentinelKey, "api_token", "owner@example.com", "x-api-token", "set-cookie"} {
 		if strings.Contains(strings.ToLower(string(raw)), strings.ToLower(bad)) {
 			t.Fatalf("%q reached the observation: %s", bad, raw)
@@ -369,5 +376,57 @@ func TestASMAPIRevisionIDKeysIdentityOnly(t *testing.T) {
 	}
 	if len(a) > 128 {
 		t.Errorf("id %q", a)
+	}
+}
+
+// A03 (#314) on the scanner path, without a database: one response of the same route requested with different query
+// values and a different query order is one operation with the same parameters. The query is not part of the safe path
+// (url.URL.EscapedPath) and the scanner keys no query parameter at all, names included; no value reaches the observation.
+func TestASMAPIExtractQueryValuesShareOperation(t *testing.T) {
+	const s1, s2 = "SENTQ-VAL-1f2e", "SENTQ-VAL-9a8b"
+	var ops []asm.APIOperationIdentity
+	var keys [][]string
+	for _, raw := range []string{
+		"http://www.asm-t.example/v1/items?token=" + s1 + "&b=1",
+		"http://www.asm-t.example/v1/items?b=2&token=" + s2,
+		"http://www.asm-t.example/v1/items?b=2&token=" + s2 + "#frag-" + s1,
+	} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := &asmHTTPResp{Status: 200, Header: fixtureHeader("application/json"), Body: []byte(`{"items":[{"id":1,"name":"x"}],"page":2}`)}
+		obs, note := asmAPIExtract(context.Background(), 7, "www.asm-t.example", u, resp)
+		if obs == nil || note != "ok" {
+			t.Fatalf("%s: %v %q", raw, obs, note)
+		}
+		// asmAPIObservation has only unexported fields, so its parts are dumped one by one.
+		dump := fmt.Sprintf("%#v %#v %#v %#v %q", obs.origin, obs.op, obs.params, obs.types, obs.media)
+		for _, bad := range []string{s1, s2, "token", "frag", "?", "b=", "#"} {
+			if strings.Contains(dump, bad) {
+				t.Fatalf("%q reached the observation of %s: %s", bad, raw, dump)
+			}
+		}
+		var k []string
+		for _, p := range obs.params {
+			if p.Location == "query" {
+				t.Fatalf("a query parameter was keyed: %+v", p)
+			}
+			id, err := asm.APIParameterKey(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			k = append(k, id)
+		}
+		slices.Sort(k)
+		ops, keys = append(ops, obs.op), append(keys, k)
+	}
+	for i := 1; i < len(ops); i++ {
+		if ops[i] != ops[0] || !slices.Equal(keys[i], keys[0]) {
+			t.Fatalf("request %d: operation %+v params %v, want %+v %v", i, ops[i], keys[i], ops[0], keys[0])
+		}
+	}
+	if ops[0].SafePath != "/v1/items" || len(keys[0]) == 0 {
+		t.Fatalf("operation %+v params %v", ops[0], keys[0])
 	}
 }
