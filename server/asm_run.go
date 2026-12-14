@@ -153,12 +153,10 @@ func (s *Server) StartASMRun(ctx context.Context, req ASMRunRequest) (*db.ASMRun
 	run, err := pg.StartASMRun(ctx, start)
 	if errors.Is(err, db.ErrASMRunActive) && run != nil && !rt.isActive(run.ID) {
 		// A run row that is active in the database but not in this process was left by a process that died. It would
-		// block the schedule for ever, so it ends as failed and the start is tried once more.
-		if ended, ferr := pg.FailASMRun(ctx, run.ID, "interrupted"); ferr == nil {
+		// block the schedule for ever, so it is ended and the start is tried once more.
+		// A run it was driving is recovered from its durable observations as partial (#385); see asmEndStaleRun.
+		if ended, ferr := s.asmEndStaleRun(ctx, run); ferr == nil {
 			if ended {
-				if err := s.asmSalvageArtifacts(ctx, run.ID); err != nil {
-					log.Printf("[asm] run=%d interrupted artifacts: %v", run.ID, err)
-				}
 				s.asmDropBuf(run.ID)
 				s.asmNotifyRunID(ctx, run.ID)
 			}
