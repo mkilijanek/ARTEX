@@ -23,6 +23,15 @@ export function RunStatusBadge({ status }: { status: string }) {
   );
 }
 
+// ToneBadge is a label in one of the run tones (used by the API inventory for coverage and provenance).
+export function ToneBadge({ tone, children, title }: { tone: RunTone; children: React.ReactNode; title?: string }) {
+  return (
+    <Badge variant="outline" className={cn("whitespace-nowrap", TONE[tone])} title={title}>
+      {children}
+    </Badge>
+  );
+}
+
 // when shows an instant in the schedule's timezone (or UTC, named), see formatWhen.
 export function when(iso: string | null | undefined, timezone?: string | null): string {
   return formatWhen(iso, timezone);

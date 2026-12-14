@@ -102,7 +102,12 @@ export function ScheduleDetail({
       <Card className="lg:col-span-2">
         <CardHeader>
           <CardTitle className="text-base">Runs of {schedule.name}</CardTitle>
-          <CardDescription>Newest first. Open a run for its counters and the stored files.</CardDescription>
+          <CardDescription>
+            Newest first. Open a run for its counters and the stored files.{" "}
+            <Link className="text-primary underline-offset-4 hover:underline" href={`/system/asm/apis?schedule=${id}`}>
+              API inventory
+            </Link>
+          </CardDescription>
         </CardHeader>
         <CardContent>
           {error ? <p className="text-destructive text-sm">{error}</p> : null}
