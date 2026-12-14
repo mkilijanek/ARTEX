@@ -7,7 +7,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 
@@ -15,29 +14,17 @@ import (
 	"github.com/mkilijanek/artex/db"
 )
 
-// asmCovRuns marks runs as created with coverage support (#381): asmRuntime.coverageVersion returns
-// asm.DiffCoverageVersion for a marked run and 0 (a historical run) for every other one.
-type asmCovRuns struct {
-	mu  sync.Mutex
-	ids map[int64]bool
-}
+// asmCovRuns marks runs as created with coverage support (#381): it writes the run's coverage marker, the coverage
+// totals row db.StartASMRun writes with the run. A run of the fixture (db.CreateASMRun) has none: a historical run.
+type asmCovRuns struct{ f *asmFixture }
 
-func (c *asmCovRuns) install(f *asmFixture) {
-	c.ids = map[int64]bool{}
-	f.s.asmRT().coverageVersion = func(r *db.ASMRun) int {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if c.ids[r.ID] {
-			return asm.DiffCoverageVersion
-		}
-		return 0
-	}
-}
+func (c *asmCovRuns) install(f *asmFixture) { c.f = f }
 
 func (c *asmCovRuns) mark(run *db.ASMRun) {
-	c.mu.Lock()
-	c.ids[run.ID] = true
-	c.mu.Unlock()
+	c.f.t.Helper()
+	if _, err := c.f.s.m.pg.Exec(`INSERT INTO asm_run_coverage_totals (run_id, attempts) VALUES ($1, 0)`, run.ID); err != nil {
+		c.f.t.Fatal(err)
+	}
 }
 
 // asmCover records one coverage attempt of the run, as the tool calls will (#378).
@@ -115,6 +102,10 @@ func asmCovPass(f *asmFixture, cov *asmCovRuns, oldOutcome asm.CoverageOutcome) 
 	f.mustOK(ctx, "asm_ct_lookup", `{"domain":"asm-t.example"}`)
 	f.mustOK(ctx, "asm_dns_query", `{"name":"www.asm-t.example"}`)
 	f.mustOK(ctx, "asm_record_asset", `{"host":"www.asm-t.example"}`)
+	if cov == nil {
+		// A historical run: no marker and no coverage (any coverage write creates the run's totals row, the marker).
+		return run, f.mustOK(ctx, "asm_finish_run", `{"summary":"pass"}`)
+	}
 	f.asmCover(run, asm.CheckDNS, "www.asm-t.example", asm.CoverageOK, "")
 	if oldOutcome != "" {
 		f.asmCover(run, asm.CheckDNS, asmCovOld, oldOutcome, "")
@@ -248,8 +239,8 @@ func TestASMCoverageDiffMissingManifestFailsClosed(t *testing.T) {
 	}
 }
 
-// C4: a historical run (coverage version 0) keeps the legacy rule even with coverage rows stored, and its changes.json
-// has no coverage field.
+// C4: a historical run (no coverage marker, coverage version 0) keeps the legacy rule, and its changes.json has no
+// coverage field.
 func TestASMCoverageDiffLegacyRunUnchanged(t *testing.T) {
 	f := newASMFixture(t, "")
 	var cov asmCovRuns
@@ -363,5 +354,52 @@ func TestASMCoverageDiffFilteredHostClosesNothing(t *testing.T) {
 	slices.Sort(closed)
 	if !slices.Equal(closed, basePorts) || len(unverifiedOf(ch3, asm.FactPort, host)) != 0 {
 		t.Fatalf("full scan closed %v unverified %+v, want %v closed", closed, ch3.Unverified, basePorts)
+	}
+}
+
+// A run started by the runner (db.StartASMRun) carries the coverage marker. Without any recorded coverage it fails
+// closed: partial with coverage_missing, and it is not a baseline. This is why enabling the marker depends on the tool
+// calls recording coverage (#378). With coverage recorded during the run (here through db.RecordASMCoverage, the
+// write #378 makes per tool call) the manifest is not empty and the run completes and becomes the baseline.
+func TestASMCoverageDiffRunnerRunsCarryTheMarker(t *testing.T) {
+	f := newRunFixture(t, nil)
+	pg := f.s.m.pg
+	f.drive(f.finishing())
+	r1 := f.mustRun(ASMRunRequest{})
+	if v, err := pg.ASMRunCoverageVersion(context.Background(), r1.ID); err != nil || v != asm.DiffCoverageVersion {
+		t.Fatalf("started run: coverage version %d, %v", v, err)
+	}
+	if r1.Status != db.ASMRunPartial || r1.Complete || r1.StopReason != asm.CoverageMissing {
+		t.Fatalf("run without coverage: %+v", r1)
+	}
+	if b, _ := pg.LatestCompleteASMRun(context.Background(), f.sched.ID, 0); b != nil {
+		t.Fatalf("a coverage_missing run became the baseline: %+v", b)
+	}
+	if ch, _ := f.changesOf(r1); ch.CoverageError != asm.CoverageMissing {
+		t.Fatalf("changes.json coverage_error %q", ch.CoverageError)
+	}
+
+	f.drive(func(ctx context.Context, c *db.Conversation) error {
+		run, err := pg.ASMRunForConversation(ctx, c.ID)
+		if err != nil {
+			return err
+		}
+		for _, h := range []string{"www.asm-t.example", "cdn.asm-t.example"} {
+			if err := pg.RecordASMCoverage(ctx, run.ID, asm.CoverageEntry{Check: asm.CheckDNS, Target: h, Outcome: asm.CoverageOK}); err != nil {
+				return err
+			}
+		}
+		return f.finishing()(ctx, c)
+	})
+	r2 := f.mustRun(ASMRunRequest{})
+	m, err := pg.ASMRunCoverage(context.Background(), r2.ID)
+	if err != nil || len(m.Entries) != 2 {
+		t.Fatalf("manifest %+v, %v; want the two recorded entries", m, err)
+	}
+	if r2.Status != db.ASMRunComplete || !r2.Complete {
+		t.Fatalf("run with coverage: %+v", r2)
+	}
+	if b, _ := pg.LatestCompleteASMRun(context.Background(), f.sched.ID, 0); b == nil || b.ID != r2.ID {
+		t.Fatalf("baseline %+v, want run %d", b, r2.ID)
 	}
 }

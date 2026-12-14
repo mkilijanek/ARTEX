@@ -498,6 +498,8 @@ func scanASMRun(sc interface{ Scan(...any) error }) (*ASMRun, error) {
 }
 
 // CreateASMRun inserts a run record. It is the write path of the runner phase; this phase only has tests call it.
+// It writes no coverage marker (see ASMRunCoverageVersion): the rows it makes are skipped runs, which are never diffed,
+// and test rows, which stand for historical runs unless the test records the marker itself.
 func (d *DB) CreateASMRun(ctx context.Context, r ASMRun) (*ASMRun, error) {
 	if !asmRunStatuses[r.Status] {
 		return nil, fmt.Errorf("asm: unknown run status %q", r.Status)

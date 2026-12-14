@@ -164,6 +164,26 @@ ON CONFLICT (run_id) DO UPDATE SET attempts = asm_run_coverage_totals.attempts +
 	return err
 }
 
+// ASMRunCoverageVersion returns the coverage version of the run (ADR 0022 C4): asm.DiffCoverageVersion when the run has
+// its coverage totals row, which StartASMRun writes in the transaction that creates the run, and 0 when it has none, a
+// historical run created by a release without coverage support (or a skipped run, which is never diffed).
+// ErrASMNotFound when the run does not exist.
+func (d *DB) ASMRunCoverageVersion(ctx context.Context, runID int64) (int, error) {
+	var marked sql.NullBool
+	err := d.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM asm_run_coverage_totals WHERE run_id=r.id) FROM asm_runs r WHERE r.id=$1`,
+		runID).Scan(&marked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrASMNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	if marked.Bool {
+		return asm.DiffCoverageVersion, nil
+	}
+	return 0, nil
+}
+
 // ASMRunCoverage returns the stored coverage manifest of the run, attempts included (entries ordered by check, then
 // target). ErrASMNotFound when the run does not exist; a run without entries has an empty manifest. Stored rows that
 // the asm model refuses, or more than asm.MaxCoverageEntries rows, are an error.
