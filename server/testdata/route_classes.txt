@@ -27,7 +27,10 @@ admin GET /api/asm/runs/{id}/artifacts.zip
 admin GET /api/asm/runs/{id}/artifacts/{name}
 admin GET /api/asm/schedules
 admin GET /api/asm/schedules/{id}
+admin GET /api/asm/schedules/{id}/api-inventory/api_inventory.json
 admin GET /api/asm/schedules/{id}/api-inventory/graph.json
+admin GET /api/asm/schedules/{id}/api-inventory/graph.svg
+admin GET /api/asm/schedules/{id}/api-inventory/openapi.json
 admin GET /api/asm/schedules/{id}/api-inventory/operations
 admin GET /api/asm/schedules/{id}/api-inventory/operations/{op}
 admin GET /api/asm/schedules/{id}/api-inventory/operations/{op}/parameters

@@ -1,0 +1,574 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/mkilijanek/artex/asm"
+	"github.com/mkilijanek/artex/db"
+)
+
+// Exports of the stored ASM API inventory (issue #324 slice 2, parent #314 sections 10.3 and 10.4): the canonical
+// api_inventory.json, a reconstructed OpenAPI 3.1 document per origin, and an inert SVG drawing of the graph.
+//
+// Every export has the authorization, schedule binding and selection of the graph JSON export of slice 1
+// (apiInvLoadSelection): admin-only, ?operation=<id>, ?service=<id> or the whole schedule, an id of another schedule is a
+// bare 404. Unlike the graph JSON, these exports are never cut: a selection over the bounds below (or a document over
+// apiExportMaxBytes, or an SVG over apiSVGMaxNodes nodes) is refused with 413 and an explicit message, never answered with
+// a truncated document. A read or build that overruns apiExportTimeout is refused with 503. Nothing here contacts a target,
+// starts a scan, reads evidence content or calls a model; the same stored state gives the same bytes (no export time).
+
+const (
+	// apiExportMaxBytes bounds one encoded export (the projection bound of package asm).
+	apiExportMaxBytes = 16 << 20
+	// apiSVGMaxNodes bounds the nodes one SVG drawing holds; a larger selection is refused, not drawn in part.
+	apiSVGMaxNodes = 5000
+	// apiExportMaxSources bounds the source list a canonical export carries.
+	apiExportMaxSources = 2000
+
+	apiCanonicalSchema = "artex-api-inventory/1"
+)
+
+// The bounds are variables so the tests can reach them without storing thousands of rows; production never changes them.
+var (
+	apiExportMaxOperations = apiGraphMaxOperations
+	apiExportMaxParameters = apiGraphMaxParameters
+	apiExportTimeout       = 10 * time.Second
+)
+
+var errAPIExportTooLarge = errors.New("the selection exceeds the bounds of an API inventory export")
+
+// apiExportBounds states the bounds an export was produced under.
+type apiExportBounds struct {
+	MaxOperations int `json:"max_operations"`
+	MaxParameters int `json:"max_parameters"`
+	MaxBytes      int `json:"max_bytes"`
+}
+
+func apiExportBoundsOf() apiExportBounds {
+	return apiExportBounds{MaxOperations: apiExportMaxOperations, MaxParameters: apiExportMaxParameters, MaxBytes: apiExportMaxBytes}
+}
+
+// apiExportComplete refuses a snapshot a bound cut: these exports are whole or not at all.
+func apiExportComplete(x apiInvSelected) error {
+	if x.snap.OperationsTruncated || x.snap.ParametersTruncated {
+		return errAPIExportTooLarge
+	}
+	return nil
+}
+
+// apiExportContext bounds the whole export (reads and build) by apiExportTimeout.
+func apiExportContext(r *http.Request) (*http.Request, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(r.Context(), apiExportTimeout)
+	return r.WithContext(ctx), cancel
+}
+
+// apiExportFailure answers an export that could not be produced.
+func apiExportFailure(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errAPIExportTooLarge):
+		writeErr(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("the selection exceeds the bounds of this export (%d operations, %d parameters, %d bytes, %d SVG nodes): select a service or an operation",
+			apiExportMaxOperations, apiExportMaxParameters, apiExportMaxBytes, apiSVGMaxNodes))
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		writeErr(w, http.StatusServiceUnavailable, "the API inventory export exceeded its time limit")
+	default:
+		apiInvFailure(w, err)
+	}
+}
+
+// apiExportWrite answers a built export as an attachment.
+func apiExportWrite(w http.ResponseWriter, r *http.Request, body []byte, err error, contentType, filename string) {
+	if err == nil {
+		err = r.Context().Err()
+	}
+	if err != nil {
+		apiExportFailure(w, err)
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", contentType)
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}
+
+// apiExportLoad is the common start of an export: the deadline, then the authorized selection under the export bounds.
+func (s *Server) apiExportLoad(w http.ResponseWriter, r *http.Request) (*http.Request, context.CancelFunc, apiInvSelected, bool) {
+	r, cancel := apiExportContext(r)
+	if err := r.Context().Err(); err != nil {
+		apiExportFailure(w, err)
+		return r, cancel, apiInvSelected{}, false
+	}
+	x, ok := s.apiInvLoadSelection(w, r, apiExportMaxOperations, apiExportMaxParameters)
+	return r, cancel, x, ok
+}
+
+// ---- canonical api_inventory.json ----
+
+// apiCanonicalExport is api_inventory.json, the canonical export of a selection of the stored inventory. It is the lossless
+// representation of the sanitized known metadata of the selection: every stored record is listed, those the graph and
+// OpenAPI projections leave out included (with the reason in projection_omissions), and what is not known is said so.
+//
+// Schema "artex-api-inventory/1" (schema_version 1):
+//   - schedule_id, selection ({"operation": id} or {"service": id} or {} for the whole schedule), bounds;
+//   - partial: false only when every source's latest revision reported complete coverage and every operation has an origin;
+//   - coverage: what the sources reported (db.APIInventoryCoverage), sources: every source of the schedule;
+//   - origins, services, operations, parameters: the stored records ordered by id, with first/last documented and
+//     observed times, identity ("verified" when the stored id equals the key recomputed from the stored identity,
+//     otherwise "mismatch"), the latest retained evidence reference (source and opaque reference, never content) and
+//     the facts this version does not reconstruct as "unknown" (operation origin_status and authentication, parameter
+//     requiredness and type);
+//   - relationships: typed edges exposes (origin to operation), has_parameter (operation to parameter) and contains
+//     (body field to nested field), ordered by from, to, kind; no edge names a record outside the export;
+//   - limitations: what this version does not carry.
+//
+// It holds no export time: the same stored state gives the same bytes. A change of shape is a new schema version.
+type apiCanonicalExport struct {
+	Schema              string                  `json:"schema"`
+	SchemaVersion       int                     `json:"schema_version"`
+	ScheduleID          int64                   `json:"schedule_id"`
+	Selection           map[string]string       `json:"selection"`
+	Partial             bool                    `json:"partial"`
+	Bounds              apiExportBounds         `json:"bounds"`
+	Coverage            db.APIInventoryCoverage `json:"coverage"`
+	Sources             []db.APISourceRow       `json:"sources"`
+	Origins             []apiCanonOrigin        `json:"origins"`
+	Services            []apiCanonService       `json:"services"`
+	Operations          []apiCanonOperation     `json:"operations"`
+	Parameters          []apiCanonParameter     `json:"parameters"`
+	Relationships       []asm.APIGraphEdge      `json:"relationships"`
+	ProjectionOmissions []apiOmission           `json:"projection_omissions"`
+	Limitations         []string                `json:"limitations"`
+}
+
+type apiCanonOrigin struct {
+	db.APIOriginRow
+	URL      string `json:"url,omitempty"`
+	Identity string `json:"identity"`
+}
+
+type apiCanonService struct {
+	ID         string   `json:"id"`
+	Operations []string `json:"operation_ids"`
+}
+
+type apiCanonEvidence struct {
+	SourceID    string `json:"source_id"`
+	EvidenceRef string `json:"evidence_ref"`
+}
+
+type apiCanonOperation struct {
+	db.APIOperationRow
+	OriginStatus   string            `json:"origin_status"`
+	Identity       string            `json:"identity"`
+	Authentication string            `json:"authentication"`
+	Evidence       *apiCanonEvidence `json:"latest_evidence"`
+}
+
+type apiCanonParameter struct {
+	db.APIParameterRow
+	Identity     string            `json:"identity"`
+	Requiredness string            `json:"requiredness"`
+	Type         string            `json:"type"`
+	Evidence     *apiCanonEvidence `json:"latest_evidence"`
+}
+
+var apiCanonicalLimitations = []string{
+	"Schema claims, schema nodes and value types are not part of this version: every parameter has type unknown.",
+	"Requiredness and authentication are not reconstructed: they are unknown, never assumed.",
+	"Evidence is named by its opaque reference only; evidence content and observed values are not exported.",
+	"Coverage is what the sources reported, not a completeness guarantee of the inventory.",
+}
+
+func apiCanonEvidenceOf(source, ref string) *apiCanonEvidence {
+	if source == "" || ref == "" {
+		return nil
+	}
+	return &apiCanonEvidence{SourceID: source, EvidenceRef: ref}
+}
+
+func apiIdentityStatus(ok bool) string {
+	if ok {
+		return "verified"
+	}
+	return "mismatch"
+}
+
+// apiCanonicalDocument builds api_inventory.json from the stored rows of the selection (not from the graph projection, so
+// nothing the projection omits is lost).
+func apiCanonicalDocument(x apiInvSelected, sources []db.APISourceRow) ([]byte, error) {
+	if err := apiExportComplete(x); err != nil {
+		return nil, err
+	}
+	id, snap := x.schedule, x.snap
+	out := apiCanonicalExport{Schema: apiCanonicalSchema, SchemaVersion: 1, ScheduleID: id, Selection: x.selection,
+		Partial: x.coverage.Status != "latest_revisions_complete", Bounds: apiExportBoundsOf(), Coverage: x.coverage,
+		Sources: nonNil(sources), Origins: []apiCanonOrigin{}, Services: []apiCanonService{}, Operations: []apiCanonOperation{},
+		Parameters: []apiCanonParameter{}, Relationships: []asm.APIGraphEdge{}, ProjectionOmissions: nonNil(x.omitted),
+		Limitations: apiCanonicalLimitations}
+	if out.Selection == nil {
+		out.Selection = map[string]string{}
+	}
+	origins := map[string]bool{}
+	for _, o := range snap.Origins {
+		v, err := asm.NewAPIOrigin(asm.APIOriginIdentity{ScheduleID: id, Scheme: o.Scheme, Host: o.Host, Port: o.Port, BasePath: o.BasePath, VHost: o.VHost})
+		c := apiCanonOrigin{APIOriginRow: o, Identity: apiIdentityStatus(err == nil && v.ID == o.ID)}
+		if c.Identity == "verified" {
+			c.URL = v.URL
+		}
+		origins[o.ID] = true
+		out.Origins = append(out.Origins, c)
+	}
+	services := map[string][]string{}
+	for _, o := range snap.Operations {
+		key, err := asm.APIOperationKey(asm.APIOperationIdentity{ScheduleID: id, ServiceID: o.ServiceID, Method: o.Method, Kind: o.Kind, SafePath: o.SafePath})
+		c := apiCanonOperation{APIOperationRow: o.APIOperationRow, OriginStatus: "known", Identity: apiIdentityStatus(err == nil && key == o.ID),
+			Authentication: "unknown", Evidence: apiCanonEvidenceOf(o.SourceID, o.EvidenceRef)}
+		if o.OriginID == "" || !origins[o.OriginID] {
+			c.OriginStatus = "unknown"
+			out.Partial = true
+		} else {
+			out.Relationships = append(out.Relationships, asm.APIGraphEdge{From: o.OriginID, To: o.ID, Kind: "exposes"})
+		}
+		services[o.ServiceID] = append(services[o.ServiceID], o.ID)
+		out.Operations = append(out.Operations, c)
+	}
+	svcIDs := make([]string, 0, len(services))
+	for s := range services {
+		svcIDs = append(svcIDs, s)
+	}
+	sort.Strings(svcIDs)
+	for _, s := range svcIDs {
+		ops := services[s]
+		sort.Strings(ops)
+		out.Services = append(out.Services, apiCanonService{ID: s, Operations: ops})
+	}
+	params := map[string]bool{}
+	for _, p := range snap.Parameters {
+		params[p.ID] = true
+	}
+	for _, p := range snap.Parameters {
+		var path []asm.APIPathSegment
+		ident := asm.APIParameterIdentity{ScheduleID: id, OperationID: p.OperationID, Direction: p.Direction, ResponseSelector: p.ResponseSelector,
+			Location: p.Location, Name: p.Name, MediaType: p.MediaType}
+		verified := json.Unmarshal(p.BodyPath, &path) == nil
+		if verified {
+			ident.BodyPath = path
+			key, err := asm.APIParameterKey(ident)
+			verified = err == nil && key == p.ID
+		}
+		out.Parameters = append(out.Parameters, apiCanonParameter{APIParameterRow: p.APIParameterRow, Identity: apiIdentityStatus(verified),
+			Requiredness: "unknown", Type: "unknown", Evidence: apiCanonEvidenceOf(p.SourceID, p.EvidenceRef)})
+		out.Relationships = append(out.Relationships, asm.APIGraphEdge{From: p.OperationID, To: p.ID, Kind: "has_parameter"})
+		if verified && p.Location == "body" && len(path) > 0 {
+			parent := ident
+			parent.BodyPath = path[:len(path)-1]
+			if pk, err := asm.APIParameterKey(parent); err == nil && params[pk] {
+				out.Relationships = append(out.Relationships, asm.APIGraphEdge{From: pk, To: p.ID, Kind: "contains"})
+			}
+		}
+	}
+	sort.Slice(out.Relationships, func(i, j int) bool {
+		a, b := out.Relationships[i], out.Relationships[j]
+		if a.From != b.From {
+			return a.From < b.From
+		}
+		if a.To != b.To {
+			return a.To < b.To
+		}
+		return a.Kind < b.Kind
+	})
+	data, err := json.Marshal(out)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > apiExportMaxBytes {
+		return nil, errAPIExportTooLarge
+	}
+	return data, nil
+}
+
+// apiExportSources reads every source of the schedule, page by page, up to apiExportMaxSources.
+func apiExportSources(ctx context.Context, pg *db.DB, schedule int64) ([]db.APISourceRow, error) {
+	var all []db.APISourceRow
+	after := ""
+	for {
+		rows, next, err := pg.ListAPISources(ctx, schedule, after, db.APIListMax)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, rows...)
+		if len(all) > apiExportMaxSources {
+			return nil, errAPIExportTooLarge
+		}
+		if next == "" {
+			return all, nil
+		}
+		after = next
+	}
+}
+
+func (s *Server) apiInvCanonicalExport(w http.ResponseWriter, r *http.Request) {
+	r, cancel, x, ok := s.apiExportLoad(w, r)
+	defer cancel()
+	if !ok {
+		return
+	}
+	sources, err := apiExportSources(r.Context(), x.pg, x.schedule)
+	if err != nil {
+		apiExportFailure(w, err)
+		return
+	}
+	body, err := apiCanonicalDocument(x, sources)
+	apiExportWrite(w, r, body, err, "application/json", "api_inventory.json")
+}
+
+// ---- OpenAPI 3.1 ----
+
+// apiOpenAPIDocument is the OpenAPI 3.1 projection (asm.BuildAPIOpenAPI31) of the selection for one origin, with the
+// export context added to its x-artex-inventory extension: the schedule, the selection, the coverage and the records left
+// out before the projection (export_omissions; the projection's own losses stay in omissions). The caller checked the
+// origin is one of the selection.
+func apiOpenAPIDocument(x apiInvSelected, originID string) ([]byte, error) {
+	if err := apiExportComplete(x); err != nil {
+		return nil, err
+	}
+	proj, err := asm.BuildAPIOpenAPI31(x.input, originID)
+	if err != nil {
+		// The records were validated one by one (apiProjectionInput) and the origin is known: what is left is a bound.
+		return nil, errAPIExportTooLarge
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(proj.Document, &doc); err != nil {
+		return nil, err
+	}
+	inv, ok := doc["x-artex-inventory"].(map[string]any)
+	if !ok {
+		return nil, errors.New("the OpenAPI projection lacks its inventory extension")
+	}
+	selection := x.selection
+	if selection == nil {
+		selection = map[string]string{}
+	}
+	inv["schedule_id"] = x.schedule
+	inv["selection"] = selection
+	inv["coverage"] = x.coverage
+	inv["export_omissions"] = nonNil(x.omitted)
+	inv["canonical_export"] = "api_inventory.json"
+	data, err := json.Marshal(doc)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > apiExportMaxBytes {
+		return nil, errAPIExportTooLarge
+	}
+	return data, nil
+}
+
+// apiInvOpenAPIExport answers the OpenAPI 3.1 document of one origin of the selection: ?origin=<id>, which may be left out
+// when the selection has exactly one origin. Origins are never mixed in one document; an origin that is not one of the
+// selection (another schedule's included) is a bare 404, and a selection without any origin has no document (404).
+func (s *Server) apiInvOpenAPIExport(w http.ResponseWriter, r *http.Request) {
+	r, cancel, x, ok := s.apiExportLoad(w, r)
+	defer cancel()
+	if !ok {
+		return
+	}
+	originID := r.URL.Query().Get("origin")
+	known := map[string]bool{}
+	for _, o := range x.input.Origins {
+		known[o.ID] = true
+	}
+	switch {
+	case originID != "":
+		if !apiInvDigestRE.MatchString(originID) || !known[originID] {
+			writeErr(w, http.StatusNotFound, "not found")
+			return
+		}
+	case len(x.input.Origins) == 1:
+		originID = x.input.Origins[0].ID
+	case len(x.input.Origins) == 0:
+		writeErr(w, http.StatusNotFound, "not found")
+		return
+	default:
+		writeErr(w, http.StatusBadRequest, "the selection spans several origins: select one with ?origin=<id>")
+		return
+	}
+	body, err := apiOpenAPIDocument(x, originID)
+	apiExportWrite(w, r, body, err, "application/json", "openapi-"+originID[:16]+".json")
+}
+
+// ---- inert SVG ----
+
+// The SVG drawing is inert by construction: it is written element by element from fixed markup (svg, title, desc, g,
+// rect, line, text) with fixed numeric or literal attributes; it has no script, no event attribute, no foreignObject, no
+// link, no href, no id and no style element. Stored text (origins, paths, names, media types) appears only as element text,
+// XML-escaped. It is served as an attachment with a CSP that forbids every fetch and script.
+const (
+	apiSVGWidth   = 1300
+	apiSVGColumn  = 420
+	apiSVGBoxW    = 400
+	apiSVGRow     = 28
+	apiSVGBoxH    = 22
+	apiSVGTop     = 70
+	apiSVGMarginX = 20
+)
+
+const apiSVGCSP = "default-src 'none'; style-src 'unsafe-inline'"
+
+func apiSVGColumnOf(kind string) int {
+	switch kind {
+	case "origin":
+		return 0
+	case "operation":
+		return 1
+	default:
+		return 2
+	}
+}
+
+// apiSVGLabel is the drawn text of a node, unescaped.
+func apiSVGLabel(n asm.APIGraphNode) string {
+	switch {
+	case n.Origin != nil:
+		l := n.Origin.URL
+		if n.Origin.VHost != "" {
+			l += " (vhost " + n.Origin.VHost + ")"
+		}
+		return l
+	case n.Operation != nil:
+		return n.Operation.Identity.Method + " " + n.Operation.Identity.SafePath + " [" + n.Operation.Identity.Kind + "]"
+	case n.Parameter != nil:
+		p := n.Parameter.Identity
+		var b strings.Builder
+		b.WriteString(p.Direction)
+		if p.Direction == "response" {
+			b.WriteString(" " + p.ResponseSelector)
+		}
+		b.WriteString(" " + p.Location + " ")
+		if p.Location == "body" {
+			b.WriteString(p.MediaType)
+			for _, seg := range p.BodyPath {
+				if seg.Kind == "array_item" {
+					b.WriteString("[]")
+				} else {
+					b.WriteString("." + seg.Name)
+				}
+			}
+		} else {
+			b.WriteString(p.Name)
+		}
+		return b.String()
+	}
+	return n.Kind
+}
+
+func apiSVGText(b *bytes.Buffer, s string) {
+	_ = xml.EscapeText(b, []byte(s))
+}
+
+// apiGraphSVG draws the graph: origins, operations and parameters in three columns, each in id order, and every edge as a
+// line (contains edges dashed). It refuses a graph over apiSVGMaxNodes nodes or apiExportMaxBytes bytes.
+func apiGraphSVG(schedule int64, g asm.APIInventoryGraph, omitted int) ([]byte, error) {
+	if len(g.Nodes) > apiSVGMaxNodes {
+		return nil, errAPIExportTooLarge
+	}
+	type pos struct{ col, row int }
+	at := make(map[string]pos, len(g.Nodes))
+	rows := [3]int{}
+	for _, n := range g.Nodes {
+		c := apiSVGColumnOf(n.Kind)
+		at[n.ID] = pos{c, rows[c]}
+		rows[c]++
+	}
+	maxRows := max(rows[0], rows[1], rows[2], 1)
+	height := apiSVGTop + maxRows*apiSVGRow + 20
+	x := func(col int) int { return apiSVGMarginX + col*apiSVGColumn }
+	y := func(row int) int { return apiSVGTop + row*apiSVGRow }
+
+	var b bytes.Buffer
+	fmt.Fprintf(&b, `<?xml version="1.0" encoding="UTF-8"?>`+"\n"+
+		`<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="%d" height="%d" viewBox="0 0 %d %d" font-family="monospace" font-size="11">`+"\n",
+		apiSVGWidth, height, apiSVGWidth, height)
+	b.WriteString("<title>ARTEX API inventory graph</title>\n<desc>")
+	apiSVGText(&b, fmt.Sprintf("Schedule %d: %d nodes, %d edges, reconstructed and partial; %d records omitted from the graph are listed in api_inventory.json.",
+		schedule, len(g.Nodes), len(g.Edges), omitted))
+	b.WriteString("</desc>\n")
+	fmt.Fprintf(&b, `<rect x="0" y="0" width="%d" height="%d" fill="#ffffff"/>`+"\n", apiSVGWidth, height)
+	fmt.Fprintf(&b, `<text x="%d" y="24" font-size="14" fill="#111111">`, apiSVGMarginX)
+	apiSVGText(&b, fmt.Sprintf("ARTEX API inventory graph, schedule %d (reconstructed, partial)", schedule))
+	b.WriteString("</text>\n")
+	fmt.Fprintf(&b, `<text x="%d" y="46" fill="#444444">`, apiSVGMarginX)
+	apiSVGText(&b, fmt.Sprintf("%d nodes, %d edges; %d records omitted from the graph (see api_inventory.json)", len(g.Nodes), len(g.Edges), omitted))
+	b.WriteString("</text>\n")
+
+	b.WriteString(`<g stroke="#8a8a8a" stroke-width="1" fill="none">` + "\n")
+	for _, e := range g.Edges {
+		from, okF := at[e.From]
+		to, okT := at[e.To]
+		if !okF || !okT {
+			continue
+		}
+		mid := apiSVGBoxH / 2
+		if from.col == to.col {
+			xr := x(from.col) + apiSVGBoxW + 6
+			fmt.Fprintf(&b, `<line x1="%d" y1="%d" x2="%d" y2="%d" stroke-dasharray="3 2"/>`+"\n", xr, y(from.row)+mid, xr, y(to.row)+mid)
+			continue
+		}
+		fmt.Fprintf(&b, `<line x1="%d" y1="%d" x2="%d" y2="%d"/>`+"\n", x(from.col)+apiSVGBoxW, y(from.row)+mid, x(to.col), y(to.row)+mid)
+	}
+	b.WriteString("</g>\n")
+
+	fill := [3]string{"#e8f0fe", "#e6f4ea", "#fef7e0"}
+	for _, n := range g.Nodes {
+		p := at[n.ID]
+		b.WriteString("<g><title>")
+		apiSVGText(&b, n.Kind+" "+n.ID)
+		b.WriteString("</title>")
+		fmt.Fprintf(&b, `<rect x="%d" y="%d" width="%d" height="%d" rx="3" fill="%s" stroke="#5f6368"/>`, x(p.col), y(p.row), apiSVGBoxW, apiSVGBoxH, fill[p.col])
+		fmt.Fprintf(&b, `<text x="%d" y="%d" fill="#111111">`, x(p.col)+6, y(p.row)+15)
+		apiSVGText(&b, apiSVGLabel(n))
+		b.WriteString("</text></g>\n")
+		if b.Len() > apiExportMaxBytes {
+			return nil, errAPIExportTooLarge
+		}
+	}
+	b.WriteString("</svg>\n")
+	if b.Len() > apiExportMaxBytes {
+		return nil, errAPIExportTooLarge
+	}
+	return b.Bytes(), nil
+}
+
+// apiInvSVGExport answers the SVG drawing of the graph of the selection (the graph of graph.json, never cut).
+func (s *Server) apiInvSVGExport(w http.ResponseWriter, r *http.Request) {
+	r, cancel, x, ok := s.apiExportLoad(w, r)
+	defer cancel()
+	if !ok {
+		return
+	}
+	var body []byte
+	err := apiExportComplete(x)
+	if err == nil {
+		var g asm.APIInventoryGraph
+		if g, err = asm.BuildAPIInventoryGraph(x.input, ""); err != nil {
+			err = errAPIExportTooLarge
+		} else {
+			body, err = apiGraphSVG(x.schedule, g, len(x.omitted))
+		}
+	}
+	if err == nil {
+		w.Header().Set("Content-Security-Policy", apiSVGCSP)
+	}
+	apiExportWrite(w, r, body, err, "image/svg+xml", "api_graph.svg")
+}
