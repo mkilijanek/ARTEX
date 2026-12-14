@@ -586,3 +586,76 @@ func apiCapExplainRolledBack(t *testing.T, d *DB, q string) []string {
 	}
 	return out
 }
+
+// TestAPIInventoryCapacityPruneSteadyState measures the ingest of a max-size revision (2000 x 10, re-observation, complete
+// coverage) when the in-ingest retention prunes exactly one max-size revision per ingest: the per-ingest work of a source of
+// max-size revisions past its retention (default 100). Retain=1 reaches that state from the second ingest on. The same
+// shape with the default retention (nothing pruned) is the control. Same gate as TestAPIInventoryCapacity; results go to
+// ARTEX_API_CAPACITY_PRUNE_OUT (default api-inventory-capacity-prune.json).
+func TestAPIInventoryCapacityPruneSteadyState(t *testing.T) {
+	if os.Getenv("ARTEX_API_CAPACITY") != "1" {
+		t.Skip("capacity measurement runs only with ARTEX_API_CAPACITY=1")
+	}
+	out := os.Getenv("ARTEX_API_CAPACITY_PRUNE_OUT")
+	if out == "" {
+		out = "api-inventory-capacity-prune.json"
+	}
+	d := apiTestDB(t, "apicapprune")
+	ctx := context.Background()
+	sid := apiTestSchedule(t, d, "capprune")
+	const paramsPerOp, fillOps, n = 10, 5000, 11
+	for from, i := 0, 0; from < fillOps; i++ {
+		k := min(apiMaxOperationsPerRevision, fillOps-from)
+		if _, err := d.IngestAPIRevision(ctx, apiShapeRevision(sid, "scan", fmt.Sprintf("f%d", i), from, k, 0, paramsPerOp)); err != nil {
+			t.Fatal(err)
+		}
+		from += k
+	}
+	results := map[string]any{"operations": fillOps, "parameters": fillOps * paramsPerOp, "load_start": apiCapLoad()}
+	run := func(source string, retain int) map[string]any {
+		var withPrune, first apiCapDur
+		var prunedTotal int
+		for i := 0; i < n; i++ {
+			in := apiShapeRevision(sid, source, fmt.Sprintf("r%d", i), 0, apiMaxOperationsPerRevision, 0, paramsPerOp)
+			in.Coverage = "complete"
+			in.ObservedAt = apiT0.Add(time.Duration(i) * time.Minute)
+			in.Retain = retain
+			var before int
+			if err := d.QueryRow(`SELECT count(*) FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND details_pruned_at IS NOT NULL`, sid, source).Scan(&before); err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			if _, err := d.IngestAPIRevision(ctx, in); err != nil {
+				t.Fatal(err)
+			}
+			el := time.Since(start)
+			var after int
+			if err := d.QueryRow(`SELECT count(*) FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND details_pruned_at IS NOT NULL`, sid, source).Scan(&after); err != nil {
+				t.Fatal(err)
+			}
+			pruned := after - before
+			prunedTotal += pruned
+			if i == 0 {
+				first = append(first, el)
+				continue
+			}
+			if retain == 1 && pruned != 1 {
+				t.Fatalf("ingest %d of %s pruned %d revisions, want exactly 1", i, source, pruned)
+			}
+			withPrune = append(withPrune, el)
+		}
+		return map[string]any{"source": source, "retain": retain, "first_ingest": first.summary(), "ingests_2_to_n": withPrune.summary(), "revisions_pruned": prunedTotal}
+	}
+	results["control_default_retention"] = run("max-default", 0)
+	results["prune_one_per_ingest_retain1"] = run("max-retain1", 1)
+	results["load_end"] = apiCapLoad()
+	results["memory"] = apiCapMem()
+	b, err := json.MarshalIndent(results, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(out, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%s", b)
+}

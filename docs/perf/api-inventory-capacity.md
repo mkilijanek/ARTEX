@@ -3,8 +3,8 @@
 Scope: the schedule-scoped API inventory and revision ledger (migration 5012, `db/asm_api_inventory.go`, issues #320/#328),
 measured against the ceilings of #314. Measurements only. Nothing in production code was changed.
 
-- Benchmark: `db/asm_api_inventory_capacity_test.go`, `TestAPIInventoryCapacity`. It is opt-in (`ARTEX_API_CAPACITY=1`) and skips in the default run.
-- Raw results: `docs/perf/api-inventory-capacity.json`, written by the test.
+- Benchmark: `db/asm_api_inventory_capacity_test.go`, with `TestAPIInventoryCapacity` and `TestAPIInventoryCapacityPruneSteadyState`. It is opt-in (`ARTEX_API_CAPACITY=1`) and skips in the default run.
+- Raw results: `docs/perf/api-inventory-capacity.json` and `docs/perf/api-inventory-capacity-prune.json`, written by the tests.
 
 Every number in the tables is **MEASURED** unless it is marked *estimate* or *inference*.
 
@@ -19,15 +19,23 @@ Every number in the tables is **MEASURED** unless it is marked *estimate* or *in
 | shared machine | **Other agents' workloads ran on the same host during the whole run**, including other PostgreSQL 16 containers (`artex-agentA-pg`, `artex-agentC-pg`, `artex-coord-pg`, ...). Load average (1/5/15 min): **4.14/4.28/4.63 at start, 6.07/5.81/5.68 at end**. The table under Memory gives the load per level. Latency tails (p95/max) are inflated by this contention to an unknown degree. |
 | vacuum | No manual VACUUM/ANALYZE. Autovacuum ran normally. `pg_stat_user_tables` per level is in the raw JSON. |
 
-Exact commands:
+Exact commands. `$S` is the agent's scratch directory; the uptime files recorded the load before and after.
 
 ```sh
 docker run -d --name artex-agentB-pg -e POSTGRES_PASSWORD=bench -e POSTGRES_DB=artexb_db -p 127.0.0.1:55492:5432 postgres:16 \
   -c shared_preload_libraries=pg_stat_statements -c pg_stat_statements.track=all
-cd db && go test -c -o /tmp/db.test .
+cd db && go test -c -o $S/db.test .
+uptime > $S/agentB-uptime-before.txt
 ARTEX_PG_DSN='postgres://postgres:bench@127.0.0.1:55492/artexb_db?sslmode=disable' ARTEX_API_CAPACITY=1 \
-  ARTEX_API_CAPACITY_OUT=api-inventory-capacity.json \
-  /usr/bin/time -v /tmp/db.test -test.run 'TestAPIInventoryCapacity$' -test.v -test.count=1 -test.timeout 120m
+  ARTEX_API_CAPACITY_OUT=$S/agentB-api-capacity.json \
+  /usr/bin/time -v $S/db.test -test.run 'TestAPIInventoryCapacity$' -test.v -test.count=1 -test.timeout 120m > $S/agentB-capacity-run.log 2>&1
+uptime > $S/agentB-uptime-after.txt
+# second, shorter run (steady-state retention, see below)
+uptime > $S/agentB-prune-uptime-before.txt
+ARTEX_PG_DSN='postgres://postgres:bench@127.0.0.1:55492/artexb_db?sslmode=disable' ARTEX_API_CAPACITY=1 \
+  ARTEX_API_CAPACITY_PRUNE_OUT=$S/agentB-api-capacity-prune.json \
+  /usr/bin/time -v $S/db.test -test.run 'TestAPIInventoryCapacityPruneSteadyState$' -test.v -test.count=1 -test.timeout 60m > $S/agentB-prune-run.log 2>&1
+uptime > $S/agentB-prune-uptime-after.txt
 docker rm -f artex-agentB-pg
 ```
 
@@ -77,15 +85,15 @@ Filling the schedule from 0 to 100 % took 182 s in total, across 27 revisions.
 
 ### One more ingest at that occupancy (re-observation, 20 ingests each)
 
-| level | 100x10 p50 / p95 ms | count share (100x10) | 2000x10 p50 / p95 / max ms | count share (2000x10) | count check mean ms inside ingest | count check standalone p50 / p95 ms |
+| level | 100x10 p50 / p95 ms | count share of stmt / wall time (100x10) | 2000x10 p50 / p95 / max (mean) ms | count share of stmt / wall time (2000x10) | count check mean ms inside ingest (100x10 / 2000x10) | count check standalone p50 / p95 ms |
 |---|---|---|---|---|---|---|
-| 1% | 273 / 368 | 0.6% | n/a | n/a | 1.0 | 1.8 / 2.6 |
-| 10% | 269 / 354 | 4.5% | 4,804 / 5,671 / 6,670 | 0.3% | 8.1 | 12.3 / 19.0 |
-| 50% | 489 / 691 | 22.3% | 6,515 / **15,217** / 15,738 | 1.3% | 63.7 | 47.0 / 61.2 |
-| 100% | 571 / 781 | 23.9% | 8,318 / **20,385** / 23,015 | 2.0% | 65.7 | 56.8 / 66.1 |
+| 1% | 273 / 368 | 0.6% / 0.4% | n/a | n/a | 1.0 / - | 1.8 / 2.6 |
+| 10% | 269 / 354 | 4.5% / 2.9% | 4,804 / 5,671 / 6,670 (4,920) | 0.3% / 0.3% | 8.1 / 14.5 | 12.3 / 19.0 |
+| 50% | 489 / 691 | 22.3% / 13.3% | 6,515 / **15,217** / 15,738 (8,157) | 1.3% / 1.3% | 63.7 / 105.2 | 47.0 / 61.2 |
+| 100% | 571 / 781 | 23.9% / 11.1% | 8,318 / **20,385** / 23,015 (**10,783**) | 2.0% / 1.9% | 65.7 / 200.0 | 56.8 / 66.1 |
 
 The 2000x10 p50 corresponds to about 5,300 rows written/s at 100 %: 44,001 rows / 8.3 s. "Count share" is the schedule-wide `count(*)` limit check's `total_exec_time` divided by
-the sum of `total_exec_time` over all statements of the batch, from `pg_stat_statements`. The total wall time also includes client and commit time.
+the sum of `total_exec_time` over all statements of the batch, from `pg_stat_statements`. The wall-time share is the count check's mean execution time inside the ingest divided by the mean client-side wall time of an ingest. Wall time also includes Go-side preparation, round trips and commit.
 
 Where the statement time goes, for the 2000x10 probes at 100 % (20 ingests, 203 s of statement time in total):
 
@@ -111,7 +119,7 @@ At 100 %, one new operation is refused (`ErrAPIInventoryLimit`, nothing written)
 | 50% | 0.54 / 0.75 | 0.67 / 0.84 | 0.28 / 0.32 | 186 / 239 | 291 / 377 |
 | 100% | 0.42 / 0.53 | 0.57 / 0.85 | 0.23 / 0.31 | 240 / 432 | 254 / 458 |
 
-Prune of details to `keep=1`, rolled back:
+Prune of details to `keep=1`, rolled back (the steady-state in-ingest case is in "Retention inside the ingest" below):
 
 | level | source | revisions pruned | op + param observations deleted | time |
 |---|---|---|---|---|
@@ -130,7 +138,7 @@ The prune time is proportional to (operations x parameters) per pruned revision,
 - `scan` revisions of 2000x10: about 7-10 s each.
 
 The mechanism is visible in the plan of the `ON DELETE CASCADE` lookup from `asm_api_operation_observations` to
-`asm_api_parameter_observations`. This is a plain `EXPLAIN` (not ANALYZE) taken on the live benchmark database during the 100 % prune:
+`asm_api_parameter_observations`. The plan below is a plain `EXPLAIN` (not ANALYZE) of a hand-written query equivalent to that lookup (`SELECT 1 ... WHERE schedule_id, source_id, revision_id, operation_id = ...`), run on the live benchmark database during the 100 % prune. It is not the trigger's own plan:
 
 ```
 Index Scan using asm_api_parameter_observations_pkey on asm_api_parameter_observations  (cost=0.55..11188.23 rows=1 width=4)
@@ -140,6 +148,21 @@ Index Scan using asm_api_parameter_observations_pkey on asm_api_parameter_observ
 
 Each deleted operation observation scans all parameter observations of its revision. For a 2000x10 revision that is 2,000 lookups x 20,000
 index entries.
+
+### Retention inside the ingest (steady state, MEASURED)
+
+`TestAPIInventoryCapacityPruneSteadyState` uses a fresh database filled to 10 % (5,000 / 50,000). It runs 11 ingests of 2000x10, each a re-observation with complete coverage and a new revision id.
+- Control source: default retention, so nothing is pruned.
+- Second source: `Retain=1`, so from the 2nd ingest on each ingest prunes exactly one 2000x10 revision. The test asserts that exactly one revision was pruned per ingest.
+
+The load average was 6.34 at the start and 6.97 at the end.
+
+| source | first ingest ms | ingests 2..11 p50 / p95 / max ms | revisions pruned |
+|---|---|---|---|
+| default retention (control) | 5,284 | 4,961 / 5,488 / 5,488 | 0 |
+| Retain=1 (one max-size revision pruned per ingest) | 4,821 | **14,648 / 16,585 / 16,585** | 10 |
+
+Raw results: `docs/perf/api-inventory-capacity-prune.json`. Peak RSS: 129.7 MiB.
 
 ### Sizes at the end of each level (MiB total including indexes, index part in parentheses)
 
@@ -223,18 +246,21 @@ Peak RSS is reached with the first 2000x10 revisions and does not grow with occu
 The targets in #314 are the per-import ceilings (2,000 operations / 20,000 parameter entries), list pages of 100/200 rows,
 and a proposed **10 s import deadline**. Against those targets:
 
-1. **Yes: a max-size revision against the 10 s import deadline.**
+1. **Yes, in the tail: a max-size revision against the 10 s import deadline.**
    - Storing one revision at the per-import ceiling (2,000 x 10) takes p50 4.8 / 6.5 / 8.3 s at 10 / 50 / 100 % occupancy.
    - Its p95 is 5.7 / **15.2** / **20.4** s (max 23.0 s). A full-size fill revision at 100 % has p95 13.9 s.
-   - The database stage alone therefore exceeds 10 s at p95 from 50 % occupancy on, and its p50 approaches 10 s at 100 %. This is on a shared machine with load 4-6 on 12 threads, which inflates the tail.
+   - The p50 stays under 10 s at every level. On this shared host (load 4-6 on 12 threads), the p95 of the database stage alone exceeds 10 s from 50 % occupancy on, and the mean exceeds it at 100 % (10.8 s). p95 is the 19th of 20 values.
+   - Checkpoints: `pg_stat_bgwriter` counted 12 requested and 5 timed checkpoints over the container's life (`max_wal_size` 1GB). Whether they overlapped the probe batches was not determined, because the container log has no checkpoint lines.
    - The cost is in the two parameter writes, 78-81 % of statement time: the `asm_api_parameters` upsert and the `asm_api_parameter_observations` insert. The schedule-wide `count(*)` is 0.3-2 % of it.
-2. **Yes: retention of the details of a max-size revision.**
-   - Pruning one 2000x10 revision takes about 10 s, MEASURED in rolled-back prunes of 19/39/59 revisions: 191/391/590 s.
-   - The time is driven by the per-row `ON DELETE CASCADE` lookup shown above.
-   - *Inference, not measured as such:* the ingest prunes one revision per ingest once a source holds more than 100 revisions. A source of max-size revisions past that point would add about 10 s to every ingest. No source in this run reached that state with max-size revisions.
+2. **Yes: a max-size ingest that also prunes one max-size revision, against the 10 s import deadline.**
+   - Measured directly in `TestAPIInventoryCapacityPruneSteadyState`, at 10 % occupancy (5,000 / 50,000).
+   - Each 2000x10 ingest that pruned exactly one 2000x10 revision took **p50 14.6 / p95 16.6 s** (n=10), against p50 5.0 / p95 5.5 s without pruning.
+   - That is the per-ingest work of a source of max-size revisions once it holds more than the default retention of 100 revisions.
+   - The extra 9-10 s matches the rolled-back prune of about 10 s per max-size revision. That cost was flat across 10/50/100 % occupancy, which is why 10 % stands in for the other levels.
+   - The cost is in the per-row `ON DELETE CASCADE` lookup shown above.
 
 Not demonstrated as a bottleneck:
-- The schedule-wide `count(*)` limit check: 57-66 ms at 50-100 %. It is about 23 % of a small (100x10) ingest's statement time, but that ingest stays under 0.8 s at p95.
+- The schedule-wide `count(*)` limit check: 57-66 ms at 50-100 %. It is about 23 % of a small (100x10) ingest's statement time, and 11-13 % of its wall time, but that ingest stays under 0.8 s at p95.
 - Keyset pagination: under 1 ms p95 at every level, first page and deep page.
 - The revision ledger up to its 10,000 limit: next ingest p95 at most 153 ms, pages under 3 ms, about 444 B per revision.
 - No-op replays: under 0.5 s.
