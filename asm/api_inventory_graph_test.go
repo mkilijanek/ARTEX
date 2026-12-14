@@ -84,3 +84,30 @@ func TestAPIInventoryGraphRejectsInvalidScopeAndReferences(t *testing.T) {
 		t.Fatal("unknown selection accepted")
 	}
 }
+
+// An operation whose opaque service ID is not an origin ID hangs off the origin named by OriginID (the stored shape).
+func TestAPIInventoryGraphExplicitOrigin(t *testing.T) {
+	in, _ := apiGraphFixture(t)
+	origin := in.Origins[0]
+	op := APIOperationIdentity{ScheduleID: 1, ServiceID: "svc1", Method: "GET", Kind: APIObservedSafePath, SafePath: "/api/other"}
+	id, err := APIOperationKey(op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.Operations = append(in.Operations, APIProjectionOperation{Identity: op, OriginID: origin.ID, SourceID: "src-1", EvidenceID: "ev-3"})
+	g, err := BuildAPIInventoryGraph(in, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(g.Nodes) != 2 || len(g.Edges) != 1 || g.Edges[0] != (APIGraphEdge{From: origin.ID, To: id, Kind: "exposes"}) {
+		t.Fatalf("selection = %+v", g)
+	}
+	in.Operations[len(in.Operations)-1].OriginID = ""
+	if _, err := BuildAPIInventoryGraph(in, ""); err == nil {
+		t.Fatal("an operation whose service is not an origin and that names no origin was accepted")
+	}
+	in.Operations[len(in.Operations)-1].OriginID = "0000000000000000000000000000000000000000000000000000000000000000"
+	if _, err := BuildAPIInventoryGraph(in, ""); err == nil {
+		t.Fatal("an operation naming an origin outside the snapshot was accepted")
+	}
+}

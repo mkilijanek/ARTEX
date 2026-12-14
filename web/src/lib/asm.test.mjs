@@ -187,6 +187,27 @@ test("run helpers", () => {
   assert.deepEqual(runCounters(null), []);
 });
 
+test("runCounters labels the interrupted and filtered-host counters and still shows unknown keys", () => {
+  const rows = runCounters({
+    filtered_hosts: 2,
+    zz_new_counter: 7,
+    interrupted_not_started: 1,
+    tool_calls: 9,
+    interrupted: 3,
+  });
+  assert.deepEqual(rows, [
+    { label: "Tool calls", value: 9 },
+    { label: "Interrupted tool calls", value: 3 },
+    { label: "Interrupted before start", value: 1 },
+    { label: "Filtered hosts (partial port scan)", value: 2 },
+    { label: "zz new counter", value: 7 },
+  ]);
+  // A zero is still a number and is shown; a non-number value is skipped as before.
+  assert.deepEqual(runCounters({ interrupted: 0, filtered_hosts: "2" }), [
+    { label: "Interrupted tool calls", value: 0 },
+  ]);
+});
+
 test("parseChanges renders sections and refuses a cut file", () => {
   const doc = JSON.stringify({
     initial: false,

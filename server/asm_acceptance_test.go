@@ -1,0 +1,503 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mkilijanek/artex/asm"
+	"github.com/mkilijanek/artex/db"
+)
+
+// End-to-end acceptance of the scanner-first API inventory (issue 325) on main code, with no imported specification.
+// Each test names the acceptance rows of issue 314 it evidences; rows it does not evidence are listed in the PR.
+// The fixture is asm_fixture_test.go.
+
+// asmFXOp is a stored operation with its origin spelled out.
+type asmFXOp struct {
+	db.APIOperationRow
+	Origin string // scheme://host:port
+}
+
+// asmFXInventory returns the stored operations of the schedule keyed "scheme://host:port METHOD path".
+func asmFXInventory(t *testing.T, x *asmFXFixture) map[string]asmFXOp {
+	t.Helper()
+	pg := x.s.m.pg
+	origins := map[string]string{}
+	rows, err := pg.Query(`SELECT origin_id, scheme, host, port FROM asm_api_origins WHERE schedule_id=$1`, x.sched.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var id, scheme, host string
+		var port int
+		if err := rows.Scan(&id, &scheme, &host, &port); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		origins[id] = fmt.Sprintf("%s://%s:%d", scheme, host, port)
+	}
+	rows.Close()
+	ops, next, err := pg.ListAPIOperations(context.Background(), x.sched.ID, "", 500)
+	if err != nil || next != "" {
+		t.Fatalf("operations: %v (next %q)", err, next)
+	}
+	out := map[string]asmFXOp{}
+	for _, o := range ops {
+		org, ok := origins[o.OriginID]
+		if !ok {
+			t.Fatalf("operation %s has no stored origin", o.ID)
+		}
+		out[org+" "+o.Method+" "+o.SafePath] = asmFXOp{APIOperationRow: o, Origin: org}
+	}
+	return out
+}
+
+// asmFXParams returns the parameters of one operation as "selector location name body_path" lines, sorted.
+func asmFXParams(t *testing.T, x *asmFXFixture, opID string) []string {
+	t.Helper()
+	ps, next, err := x.s.m.pg.ListAPIParameters(context.Background(), x.sched.ID, opID, "", 500)
+	if err != nil || next != "" {
+		t.Fatalf("parameters: %v (next %q)", err, next)
+	}
+	var out []string
+	for _, p := range ps {
+		out = append(out, strings.Join([]string{p.Direction, p.ResponseSelector, p.Location, p.Name, p.MediaType, string(p.BodyPath)}, " "))
+	}
+	slices.Sort(out)
+	return out
+}
+
+func asmFXKeys[V any](m map[string]V) []string {
+	k := make([]string, 0, len(m))
+	for key := range m {
+		k = append(k, key)
+	}
+	slices.Sort(k)
+	return k
+}
+
+// asmFXNoRemoval fails when any revision of any source of the schedule recorded a removal.
+func asmFXNoRemoval(t *testing.T, x *asmFXFixture) int {
+	t.Helper()
+	pg := x.s.m.pg
+	rows, err := pg.Query(`SELECT source_id FROM asm_api_sources WHERE schedule_id=$1`, x.sched.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sources []string
+	for rows.Next() {
+		var s string
+		_ = rows.Scan(&s)
+		sources = append(sources, s)
+	}
+	rows.Close()
+	n := 0
+	for _, src := range sources {
+		revs, _, err := pg.ListAPISourceRevisions(context.Background(), x.sched.ID, src, 0, 200)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range revs {
+			n++
+			if r.Coverage != "partial" || r.FactKind != "observed" || r.SourceKind != "observation" || r.RunID == nil {
+				t.Errorf("scan revision is not a partial observed revision of a run: %+v", r)
+			}
+			ch, _, err := pg.ListAPIRevisionChanges(context.Background(), x.sched.ID, src, r.RevisionID, db.APIChangeCursor{}, 500)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range ch {
+				if strings.Contains(c.Kind, "remov") {
+					t.Errorf("a scan revision recorded a removal: %+v", c)
+				}
+			}
+		}
+	}
+	return n
+}
+
+func asmFXNoRefusal(t *testing.T, res []asmFXResult) {
+	t.Helper()
+	for _, r := range res {
+		if r.Refused {
+			t.Errorf("%s %s refused: %s", r.Tool, r.Args, r.Text)
+		}
+	}
+}
+
+// A21 (and the scanner side of A02, A13, A17, A23, A24): a real authorized run against the local synthetic API, with no
+// imported specification, stores a durable observed inventory: the origin, method and exact path, the response
+// metadata it could observe, the evidence of the run and tool, and explicit partial coverage. Only JSON answers of
+// paths the server chose become operations; 404/405, HTML and redirects do not.
+func TestASMAcceptanceA21ObservedInventory(t *testing.T) {
+	x := newASMFXFixture(t)
+	calls := [][2]string{asmFXRecord("api"), asmFXRecord("big"), asmFXRecord("map"), asmFXRecord("hop"),
+		asmFXFingerprint("api", "http", 0), asmFXFingerprint("api", "https", 0), asmFXFingerprint("api", "http", 8080)}
+	for _, p := range x.scope {
+		calls = append(calls, x.pathCheck("api", p))
+	}
+	calls = append(calls, asmFXFingerprint("big", "http", 0), asmFXFingerprint("map", "http", 0), asmFXFingerprint("hop", "http", 0))
+	run, res := x.scan(calls...)
+	asmFXNoRefusal(t, res)
+	if run.Status != db.ASMRunComplete {
+		t.Fatalf("run %+v", run)
+	}
+
+	inv := asmFXInventory(t, x)
+	api, apiS, apiP := "http://"+asmFXHost("api")+":80", "https://"+asmFXHost("api")+":443", "http://"+asmFXHost("api")+":8080"
+	big, mp := "http://"+asmFXHost("big")+":80", "http://"+asmFXHost("map")+":80"
+	want := []string{
+		api + " GET /", api + " GET /v1/items", api + " GET /v1/Items", api + " GET /v1/items/", api + " GET /v1/private", api + " GET /v1/admin",
+		apiS + " GET /", apiP + " GET /", big + " GET /", mp + " GET /",
+	}
+	slices.Sort(want)
+	if got := asmFXKeys(inv); !slices.Equal(got, want) {
+		t.Fatalf("operations\n got %v\nwant %v", got, want)
+	}
+	// A24 (scanner side): the same path on another scheme or port is another origin, never conflated.
+	if inv[api+" GET /"].OriginID == inv[apiS+" GET /"].OriginID || inv[api+" GET /"].OriginID == inv[apiP+" GET /"].OriginID {
+		t.Error("distinct scheme/port origins were conflated")
+	}
+	// A02 (scanner side): case and trailing slash are distinct operations with distinct ids.
+	if ids := map[string]bool{inv[api+" GET /v1/items"].ID: true, inv[api+" GET /v1/Items"].ID: true, inv[api+" GET /v1/items/"].ID: true}; len(ids) != 3 {
+		t.Error("case or trailing slash variants share an operation id")
+	}
+	for k, o := range inv {
+		if o.Kind != asm.APIObservedSafePath || o.ObservedFirstAt == nil || o.ObservedLastAt == nil || o.DocumentedFirstAt != nil || o.DocumentedLastAt != nil {
+			t.Errorf("%s: not a purely observed operation: %+v", k, o.APIOperationRow)
+		}
+	}
+
+	// Response metadata: status selector, media type, allow-listed header names, value-free JSON field paths.
+	root := strings.Join(asmFXParams(t, x, inv[api+" GET /"].ID), "\n")
+	for _, w := range []string{"response 200 header content-type", "response 200 header content-length", `"service"`, `"team"`, `"links"`, "application/json"} {
+		if !strings.Contains(root, w) {
+			t.Errorf("root parameters lack %q:\n%s", w, root)
+		}
+	}
+	for _, bad := range []string{"access_token", "password", "fxsentkey", "x-api-token", "set-cookie", "server "} {
+		if strings.Contains(strings.ToLower(root), bad) {
+			t.Errorf("root parameters contain %q:\n%s", bad, root)
+		}
+	}
+	for path, sel := range map[string]string{"/v1/private": "401", "/v1/admin": "403", "/v1/items": "200"} {
+		ps := asmFXParams(t, x, inv[api+" GET "+path].ID)
+		if len(ps) == 0 {
+			t.Errorf("%s has no parameters", path)
+		}
+		for _, p := range ps {
+			// asm_path_check reads no body: header names only, under the observed status.
+			if !strings.HasPrefix(p, "response "+sel+" header ") {
+				t.Errorf("%s parameter %q", path, p)
+			}
+		}
+	}
+	if ps := strings.Join(asmFXParams(t, x, inv[api+" GET /v1/private"].ID), "\n"); !strings.Contains(ps, "www-authenticate") {
+		t.Errorf("401 parameters lack the challenge header name:\n%s", ps)
+	}
+	// A17 (scanner side): the body over the read cap keeps the operation and claims no body field.
+	for _, p := range asmFXParams(t, x, inv[big+" GET /"].ID) {
+		if strings.Contains(p, " body ") {
+			t.Errorf("a truncated body produced a field: %s", p)
+		}
+	}
+	// The map keyed by data keeps its parent and none of its keys.
+	mps := strings.Join(asmFXParams(t, x, inv[mp+" GET /"].ID), "\n")
+	if !strings.Contains(mps, `"tenants"`) || !strings.Contains(mps, `"count"`) || strings.Contains(mps, asmFXMapKeyPfx) || strings.Contains(mps, `"plan"`) {
+		t.Errorf("map-keyed object parameters:\n%s", mps)
+	}
+
+	// Evidence provenance: every observation names this run and the tool; actions.log carries the same reference and
+	// the explicit partial notes.
+	var bad int
+	if err := x.s.m.pg.QueryRow(`SELECT count(*) FROM asm_api_operation_observations WHERE schedule_id=$1 AND evidence_ref NOT IN ($2,$3)`,
+		x.sched.ID, "run-"+strconv.FormatInt(run.ID, 10)+"-asm_http_fingerprint", "run-"+strconv.FormatInt(run.ID, 10)+"-asm_path_check").Scan(&bad); err != nil || bad != 0 {
+		t.Errorf("observations without the run/tool evidence: %d %v", bad, err)
+	}
+	logs := x.artifact(run, "actions.log")
+	for _, w := range []string{"evidence=run-" + strconv.FormatInt(run.ID, 10) + "-asm_http_fingerprint", "evidence=run-" + strconv.FormatInt(run.ID, 10) + "-asm_path_check",
+		"note=body_truncated", "note=body_redacted", "api_inventory=skipped(status_not_operation)", "api_inventory=skipped(not_json)"} {
+		if !strings.Contains(logs, w) {
+			t.Errorf("actions.log lacks %q", w)
+		}
+	}
+	// Explicit partial coverage: every revision is partial, observed, and attributed to the run; never a removal.
+	if n := asmFXNoRemoval(t, x); n == 0 {
+		t.Fatal("no revision was stored")
+	}
+	var counters map[string]int64
+	_ = json.Unmarshal(x.reload(run).Counters, &counters)
+	if counters["api_observations"] != int64(len(want)) || counters["api_inventory_failures"] != 0 {
+		t.Errorf("counters %s", x.reload(run).Counters)
+	}
+
+	// A13 (scanner side): no sentinel (header value, cookie, auth challenge, body value, secret body key, redirect
+	// query, large body) and no map key is anywhere in the database or in any artifact.
+	if hits := asmFXSweep(t, x.asmFixture, asmFXSentinel, asmFXMapKeyPfx); len(hits) != 0 {
+		t.Fatalf("secret sentinels were stored:\n%s", strings.Join(hits, "\n"))
+	}
+	if dump := strings.ToLower(asmFXTableDump(t, x.asmFixture)); strings.Contains(dump, "access_token") || strings.Contains(dump, "password") {
+		t.Fatal("a secret-looking field name reached the inventory")
+	}
+	// A23 (part): the in-scope redirect was followed and only the approved paths were requested.
+	x.assertOnlyInScope(t)
+}
+
+// A28 / A09 / A11 (scanner side): a repeat scan keeps stable ids and enriches history; an endpoint that stops answering
+// (missing observation), an interrupted run and an out-of-order observation time never remove anything, and last_seen
+// never moves backwards.
+func TestASMAcceptanceRepeatScanEnrichesAndNeverRemoves(t *testing.T) {
+	x := newASMFXFixture(t)
+	calls := [][2]string{asmFXRecord("api"), asmFXFingerprint("api", "http", 0),
+		x.pathCheck("api", "/v1/items"), x.pathCheck("api", "/v1/Items"), x.pathCheck("api", "/v1/private"), x.pathCheck("api", "/v1/admin")}
+	api := "http://" + asmFXHost("api") + ":80"
+
+	run1, res := x.scan(calls...)
+	asmFXNoRefusal(t, res)
+	inv1 := asmFXInventory(t, x)
+	if len(inv1) != 5 || run1.Status != db.ASMRunComplete {
+		t.Fatalf("first run %s: %v", run1.Status, asmFXKeys(inv1))
+	}
+	params1 := map[string][]string{}
+	for k, o := range inv1 {
+		params1[k] = asmFXParams(t, x, o.ID)
+	}
+	revs1 := asmFXNoRemoval(t, x)
+
+	// The same scan again: identical ids, first_seen kept, last_seen advanced, more history.
+	x.advance(5 * time.Minute)
+	_, res = x.scan(calls...)
+	asmFXNoRefusal(t, res)
+	inv2 := asmFXInventory(t, x)
+	if !slices.Equal(asmFXKeys(inv2), asmFXKeys(inv1)) {
+		t.Fatalf("operations changed: %v -> %v", asmFXKeys(inv1), asmFXKeys(inv2))
+	}
+	for k, o := range inv2 {
+		p := inv1[k]
+		if o.ID != p.ID || o.OriginID != p.OriginID || !o.ObservedFirstAt.Equal(*p.ObservedFirstAt) || !o.ObservedLastAt.After(*p.ObservedLastAt) {
+			t.Errorf("%s: %+v -> %+v", k, p.APIOperationRow, o.APIOperationRow)
+		}
+		if got := asmFXParams(t, x, o.ID); !slices.Equal(got, params1[k]) {
+			t.Errorf("%s parameters changed on an identical scan: %v -> %v", k, params1[k], got)
+		}
+	}
+	revs2 := asmFXNoRemoval(t, x)
+	if revs2 <= revs1 {
+		t.Fatalf("history did not grow: %d -> %d revisions", revs1, revs2)
+	}
+
+	// The application changes: the root gains a field, /v1/items now answers 404. The new field is added; the 404 is a
+	// missing observation, so the operation and its parameters stay, and its last_seen does not move.
+	x.advance(5 * time.Minute)
+	x.app.setV2(true)
+	_, res = x.scan(calls...)
+	asmFXNoRefusal(t, res)
+	inv3 := asmFXInventory(t, x)
+	if !slices.Equal(asmFXKeys(inv3), asmFXKeys(inv1)) {
+		t.Fatalf("operations changed: %v -> %v", asmFXKeys(inv1), asmFXKeys(inv3))
+	}
+	items := api + " GET /v1/items"
+	if !inv3[items].ObservedLastAt.Equal(*inv2[items].ObservedLastAt) {
+		t.Errorf("a 404 refreshed last_seen of %s: %v -> %v", items, inv2[items].ObservedLastAt, inv3[items].ObservedLastAt)
+	}
+	if got := asmFXParams(t, x, inv3[items].ID); !slices.Equal(got, params1[items]) {
+		t.Errorf("a missing observation changed the parameters of %s: %v -> %v", items, params1[items], got)
+	}
+	rootV2 := asmFXParams(t, x, inv3[api+" GET /"].ID)
+	for _, p := range params1[api+" GET /"] {
+		if !slices.Contains(rootV2, p) {
+			t.Errorf("an enriched scan dropped the root parameter %q", p)
+		}
+	}
+	if !strings.Contains(strings.Join(rootV2, "\n"), `"region"`) || len(rootV2) <= len(params1[api+" GET /"]) {
+		t.Errorf("the new field was not added:\n%s", strings.Join(rootV2, "\n"))
+	}
+	if !inv3[api+" GET /"].ObservedLastAt.After(*inv2[api+" GET /"].ObservedLastAt) {
+		t.Error("the root's last_seen did not advance")
+	}
+	revs3 := asmFXNoRemoval(t, x)
+
+	// An interrupted run: one probe, then the driver is cancelled before asm_finish_run. What it observed is kept as
+	// a partial revision; nothing else changes.
+	x.advance(5 * time.Minute)
+	run4, res := x.interrupted(asmFXRecord("api"), asmFXFingerprint("api", "http", 0))
+	asmFXNoRefusal(t, res)
+	if run4.Status == db.ASMRunComplete {
+		t.Fatalf("an interrupted run is complete: %+v", run4)
+	}
+	inv4 := asmFXInventory(t, x)
+	if !slices.Equal(asmFXKeys(inv4), asmFXKeys(inv1)) {
+		t.Fatalf("an interrupted run changed the operations: %v", asmFXKeys(inv4))
+	}
+	for k, o := range inv4 {
+		if o.ObservedLastAt.Before(*inv3[k].ObservedLastAt) || !o.ObservedFirstAt.Equal(*inv1[k].ObservedFirstAt) {
+			t.Errorf("%s: timestamps moved backwards: %+v", k, o.APIOperationRow)
+		}
+		if got := asmFXParams(t, x, o.ID); len(got) < len(params1[k]) {
+			t.Errorf("%s lost parameters in an interrupted run", k)
+		}
+	}
+	var r4 int
+	if err := x.s.m.pg.QueryRow(`SELECT count(*) FROM asm_api_source_revisions WHERE schedule_id=$1 AND run_id=$2 AND coverage='partial'`, x.sched.ID, run4.ID).Scan(&r4); err != nil || r4 != 1 {
+		t.Errorf("interrupted run revisions: %d %v", r4, err)
+	}
+	if revs4 := asmFXNoRemoval(t, x); revs4 != revs3+1 {
+		t.Errorf("revisions %d -> %d, want one more", revs3, revs4)
+	}
+
+	// A09 out-of-order time: a later run whose clock is earlier than the last observation (still inside the window)
+	// never moves last_seen backwards and removes nothing.
+	x.clock.set(inv4[api+" GET /"].ObservedLastAt.Add(-30 * time.Minute))
+	_, res = x.scan(calls...)
+	asmFXNoRefusal(t, res)
+	inv5 := asmFXInventory(t, x)
+	if !slices.Equal(asmFXKeys(inv5), asmFXKeys(inv1)) {
+		t.Fatalf("an out-of-order run changed the operations: %v", asmFXKeys(inv5))
+	}
+	for k, o := range inv5 {
+		if o.ObservedLastAt.Before(*inv4[k].ObservedLastAt) {
+			t.Errorf("%s: last_seen moved backwards on an out-of-order observation: %v -> %v", k, inv4[k].ObservedLastAt, o.ObservedLastAt)
+		}
+		if o.ID != inv1[k].ID {
+			t.Errorf("%s: id changed", k)
+		}
+	}
+	asmFXNoRemoval(t, x)
+	if hits := asmFXSweep(t, x.asmFixture, asmFXSentinel); len(hits) != 0 {
+		t.Fatalf("secret sentinels were stored:\n%s", strings.Join(hits, "\n"))
+	}
+	x.assertOnlyInScope(t)
+}
+
+// A09 / A15 (replay and restart part): the same observation twice in one run is one revision; delivering it again after
+// the run, through a session rebuilt from the database as a restarted process would, is a replay that writes nothing.
+func TestASMAcceptanceReplayAndRestartAreIdempotent(t *testing.T) {
+	x := newASMFXFixture(t)
+	run, res := x.scan(asmFXRecord("api"), x.pathCheck("api", "/v1/items"), x.pathCheck("api", "/v1/items"), asmFXFingerprint("api", "http", 0))
+	asmFXNoRefusal(t, res)
+	var revs int
+	if err := x.s.m.pg.QueryRow(`SELECT count(*) FROM asm_api_source_revisions WHERE schedule_id=$1`, x.sched.ID).Scan(&revs); err != nil || revs != 2 {
+		t.Fatalf("revisions %d %v, want 2 (items once, root once)", revs, err)
+	}
+	if !strings.Contains(x.artifact(run, "actions.log"), "api_inventory=replay") {
+		t.Error("the duplicate probe is not logged as a replay")
+	}
+	var counters map[string]int64
+	_ = json.Unmarshal(run.Counters, &counters)
+	if counters["api_observations"] != 2 {
+		t.Errorf("counters %s", run.Counters)
+	}
+
+	before := asmFXTableDump(t, x.asmFixture)
+	sched, err := x.s.m.pg.GetASMSchedule(context.Background(), x.sched.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, limits, err := sched.Parse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ses := &asmSession{run: x.reload(run), sched: sched, base: base, scope: base, limits: limits}
+	// The response the fixture gives to the same request, rebuilt without any network.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "http://"+asmFXHost("api")+"/v1/items", nil)
+	x.app.ServeHTTP(rec, req)
+	resp := &asmHTTPResp{Status: rec.Code, Header: rec.Result().Header} // asm_path_check reads no body
+	u, _ := url.Parse("http://" + asmFXHost("api") + "/v1/items")
+	for i := 0; i < 2; i++ {
+		x.advance(time.Minute)
+		note, delta := x.s.asmRecordAPI(context.Background(), ses, "asm_path_check", asmFXHost("api"), u, resp)
+		if !strings.HasPrefix(note, "api_inventory=replay") || len(delta) != 0 {
+			t.Fatalf("redelivery %d after restart: %q %v", i, note, delta)
+		}
+	}
+	if after := asmFXTableDump(t, x.asmFixture); after != before {
+		t.Fatalf("a replay changed the inventory\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+}
+
+// A23 (scope part) / A11 (changed policy): out-of-scope and excluded hosts, redirects to them, and a host whose scope
+// was revoked between runs are never contacted; the inventory gets no row for them and keeps what it had.
+func TestASMAcceptanceZeroOutOfScopeNetwork(t *testing.T) {
+	x := newASMFXFixture(t)
+	denied := []string{"out", "excluded", "hidden"}
+	calls := [][2]string{asmFXRecord("api"), asmFXRecord("leave"), asmFXRecord("leavex"), asmFXRecord("hop"), asmFXFingerprint("api", "http", 0)}
+	for _, h := range denied {
+		calls = append(calls, asmFXRecord(h), asmFXFingerprint(h, "http", 0), asmFXFingerprint(h, "https", 0), x.pathCheck(h, "/v1/items"))
+	}
+	calls = append(calls, [2]string{"asm_http_fingerprint", `{"host":"192.0.2.200","scheme":"http"}`}, [2]string{"asm_http_fingerprint", `{"host":"192.0.2.99","scheme":"http"}`},
+		asmFXFingerprint("leave", "http", 0), asmFXFingerprint("leavex", "http", 0), asmFXFingerprint("hop", "http", 0))
+	run, res := x.scan(calls...)
+	for _, r := range res {
+		targetsDenied := strings.Contains(r.Args, "192.0.2.200") || strings.Contains(r.Args, "192.0.2.99")
+		for _, h := range denied {
+			targetsDenied = targetsDenied || strings.Contains(r.Args, `"`+asmFXHost(h)+`"`)
+		}
+		probe := r.Tool == "asm_http_fingerprint" || r.Tool == "asm_path_check"
+		if probe && targetsDenied && !r.Refused {
+			t.Errorf("a probe of a denied host was not refused: %+v", r)
+		}
+		if probe && !targetsDenied && r.Refused {
+			t.Errorf("an in-scope probe was refused: %+v", r)
+		}
+	}
+	byHost := map[string]string{}
+	for _, r := range res {
+		if r.Tool == "asm_http_fingerprint" {
+			byHost[r.Args] = r.Text
+		}
+	}
+	if !strings.Contains(byHost[asmFXFingerprint("leave", "http", 0)[1]], asm.ReasonOutOfScope) ||
+		!strings.Contains(byHost[asmFXFingerprint("leavex", "http", 0)[1]], asm.ReasonExcluded) {
+		t.Errorf("redirects out of scope were not stopped: %v", byHost)
+	}
+	x.assertOnlyInScope(t)
+	logs := x.artifact(run, "actions.log")
+	for _, w := range []string{"refused OUT_OF_SCOPE", "refused EXCLUDED", "left scope OUT_OF_SCOPE", "left scope EXCLUDED"} {
+		if !strings.Contains(logs, w) {
+			t.Errorf("actions.log lacks %q", w)
+		}
+	}
+	inv := asmFXInventory(t, x)
+	want := []string{"http://" + asmFXHost("api") + ":80 GET /"}
+	if got := asmFXKeys(inv); !slices.Equal(got, want) {
+		t.Fatalf("operations %v, want %v (no row for denied hosts or redirect-only roots)", got, want)
+	}
+
+	// Revoke the api host by adding it to the exclusions; the next run never contacts it and removes nothing.
+	dials, reqs := x.nf.count(), len(x.app.requests())
+	revoked := strings.Replace(string(asmFXTestdata(t, "scope.json")), `"domains": ["excluded.`+asmFXDomain+`"]`,
+		`"domains": ["excluded.`+asmFXDomain+`", "`+asmFXHost("api")+`"]`, 1)
+	if !strings.Contains(revoked, `"`+asmFXHost("api")+`"`) {
+		t.Fatal("the revoked scope was not built")
+	}
+	if _, err := x.s.m.pg.Exec(`UPDATE asm_schedules SET scope=$1::jsonb WHERE id=$2`, revoked, x.sched.ID); err != nil {
+		t.Fatal(err)
+	}
+	x.advance(5 * time.Minute)
+	_, res = x.scan(asmFXRecord("api"), asmFXFingerprint("api", "http", 0), x.pathCheck("api", "/v1/items"))
+	for _, r := range res {
+		if (r.Tool == "asm_http_fingerprint" || r.Tool == "asm_path_check") && (!r.Refused || !strings.HasPrefix(r.Text, asm.ReasonExcluded)) {
+			t.Errorf("a revoked host was probed: %+v", r)
+		}
+	}
+	if x.nf.count() != dials || len(x.app.requests()) != reqs {
+		t.Fatalf("a revoked host was contacted: %v", x.nf.addrs()[dials:])
+	}
+	if got := asmFXKeys(asmFXInventory(t, x)); !slices.Equal(got, want) {
+		t.Fatalf("a scope change removed or added operations: %v", got)
+	}
+	asmFXNoRemoval(t, x)
+	if hits := asmFXSweep(t, x.asmFixture, asmFXSentinel); len(hits) != 0 {
+		t.Fatalf("secret sentinels were stored:\n%s", strings.Join(hits, "\n"))
+	}
+	x.assertOnlyInScope(t)
+}

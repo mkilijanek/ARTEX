@@ -1279,6 +1279,9 @@ func asmSummary(ses *asmSession, status, stop string, now time.Time, hasBase boo
 	if c[asmCtrLLMCalls] > 0 {
 		fmt.Fprintf(&b, "- LLM calls: %d, tokens: %d in (%d cached), %d out\n", c[asmCtrLLMCalls], c[asmCtrInput], c[asmCtrCacheRead], c[asmCtrOutput])
 	}
+	if c["filtered_hosts"] > 0 { // a complete run can become the baseline while these hosts were only partly scanned
+		fmt.Fprintf(&b, "- Filtered hosts (partial port scan): %d\n", c["filtered_hosts"])
+	}
 	b.WriteString("\n")
 	owned := 0
 	for _, a := range r.Assets {

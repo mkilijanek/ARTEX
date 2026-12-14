@@ -111,7 +111,7 @@ func BuildAPIOpenAPI31(in APIProjectionInput, originID string) (APIOpenAPIProjec
 	pathMethods := map[string]int{}
 	shapePaths := map[string]map[string]bool{}
 	for _, n := range g.Nodes {
-		if n.Kind != "operation" || n.Operation.Identity.ServiceID != originID {
+		if n.Kind != "operation" || n.Operation.originOf() != originID {
 			continue
 		}
 		op := n.Operation.Identity
