@@ -128,12 +128,14 @@ func (s *Server) asmBuf(ctx context.Context, runID int64) (*asmRunBuf, error) {
 	return b, nil
 }
 
-// asmDropBuf forgets the buffer of a finished run.
+// asmDropBuf forgets the buffer of a finished run and closes its call ledger (asm_agent.go): a call that returns later
+// is late and does not rebuild the buffer from the database.
 func (s *Server) asmDropBuf(runID int64) {
 	rt := s.asmRT()
 	rt.mu.Lock()
 	delete(rt.bufs, runID)
 	rt.mu.Unlock()
+	rt.dropLedger(runID)
 }
 
 // asmFlush writes the buffered actions.log of a run to its artifact and, while the run is not finalised, assets.json and
