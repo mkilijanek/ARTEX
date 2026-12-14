@@ -321,3 +321,90 @@ func TestOfflineImportAuthClaimsStoredAndExported(t *testing.T) {
 		t.Errorf("round trip: %d operations, want %d", len(back.Operations), len(asmAuthWant))
 	}
 }
+
+// Two documenting sources that disagree on one operation's auth: the canonical JSON states the conflict with both claims
+// and their sources, and the OpenAPI projection states neither as fact (no security, x-artex-authentication conflict). An
+// operation both sources agree on stays documented.
+func TestOfflineImportAuthClaimsConflictAcrossSources(t *testing.T) {
+	f := newAPIInvFixture(t)
+	pg, ctx, sid := f.s.m.pg, context.Background(), f.e
+	mapping := asm.APIOriginIdentity{ScheduleID: sid, Scheme: "https", Host: "www.asm-t.example", BasePath: "/"}
+	doc := func(getSecurity string) string {
+		return `{"openapi":"3.1.0","info":{"title":"t","version":"1"},
+ "components":{"securitySchemes":{"be":{"type":"http","scheme":"bearer"},"ba":{"type":"http","scheme":"basic"}}},
+ "paths":{"/alpha":{"get":{"security":` + getSecurity + `,"responses":{"200":{"description":"ok"}}},
+                    "post":{"security":[{"ba":[]}],"responses":{"200":{"description":"ok"}}}}}}`
+	}
+	first, _ := asmAuthImport(t, doc(`[{"be":[]}]`), sid, mapping)
+	second, _ := asmAuthImport(t, doc(`[]`), sid, mapping)
+	second.SourceID = first.SourceID + "-second"
+	for _, in := range []db.APIRevisionInput{first, second} {
+		if _, err := pg.IngestAPIRevision(ctx, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, names := asmAuthByOp(t, first)
+
+	base := f.base(sid)
+	var c struct {
+		Operations []struct {
+			ID                   string           `json:"id"`
+			Authentication       string           `json:"authentication"`
+			AuthenticationClaims apiCanonClaimSet `json:"authentication_claims"`
+		} `json:"operations"`
+	}
+	if w := f.get(t, base+"/api_inventory.json"); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &c) != nil {
+		t.Fatalf("canonical: %d %s", w.Code, w.Body)
+	}
+	seen := map[string]bool{}
+	for _, o := range c.Operations {
+		k := names[o.ID]
+		var got []string
+		for _, cl := range o.AuthenticationClaims.Claims {
+			got = append(got, cl.SourceID+"="+cl.Value)
+		}
+		switch k {
+		case "GET /alpha":
+			seen[k] = true
+			want := first.SourceID + "=http-bearer," + second.SourceID + "=none"
+			if o.Authentication != "conflict" || o.AuthenticationClaims.Status != "claimed" || !o.AuthenticationClaims.Conflict || strings.Join(got, ",") != want {
+				t.Errorf("GET /alpha: %s %+v, want conflict with %s", o.Authentication, o.AuthenticationClaims, want)
+			}
+		case "POST /alpha":
+			seen[k] = true
+			if o.Authentication != "documented" || o.AuthenticationClaims.Conflict || len(got) != 2 {
+				t.Errorf("POST /alpha: %s %+v, want documented by both sources", o.Authentication, o.AuthenticationClaims)
+			}
+		}
+	}
+	if len(seen) != 2 {
+		t.Fatalf("the canonical export lacks an operation: %v", seen)
+	}
+
+	org, _ := asm.NewAPIOrigin(mapping)
+	w := f.get(t, base+"/openapi.json?origin="+org.ID)
+	var m map[string]any
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &m) != nil {
+		t.Fatalf("openapi: %d %s", w.Code, w.Body)
+	}
+	paths, _ := m["paths"].(map[string]any)
+	item, _ := paths["/alpha"].(map[string]any)
+	get, _ := item["get"].(map[string]any)
+	post, _ := item["post"].(map[string]any)
+	if get == nil || post == nil {
+		t.Fatalf("the OpenAPI export lacks /alpha: %v", paths)
+	}
+	if _, ok := get["security"]; ok || get["x-artex-authentication"] != "conflict" {
+		t.Errorf("GET /alpha in OpenAPI: security %v, x-artex-authentication %v; want no security and conflict", get["security"], get["x-artex-authentication"])
+	}
+	if sec, _ := json.Marshal(post["security"]); string(sec) != `[{"artex_http_basic":[]}]` || post["x-artex-authentication"] != "documented" {
+		t.Errorf("POST /alpha in OpenAPI: security %s, x-artex-authentication %v", sec, post["x-artex-authentication"])
+	}
+	schemes, _ := m["components"].(map[string]any)["securitySchemes"].(map[string]any)
+	if _, ok := schemes["artex_http_bearer"]; ok || len(schemes) != 1 {
+		t.Errorf("the conflicting token became a scheme: %v", schemes)
+	}
+	if strings.Contains(w.Body.String(), "http_bearer") {
+		t.Error("the OpenAPI export states the conflicting bearer claim")
+	}
+}
