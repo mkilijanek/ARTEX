@@ -660,11 +660,53 @@ The tables hold sanitized identity metadata and opaque evidence references only.
 - **Archive.** The tables are not part of a task archive.
 - **Drop recipe (destructive for the API inventory).** `db/testdata/upgrade/rollback-drop-5012.sql` acts only when `5012` is
   the newest fork migration under its shipped name and drops the eight tables, the index and the ledger row in one
-  transaction. Run it **first** of all the recipes (before `rollback-drop-5011.sql`); the others refuse while `5012` is
-  recorded. Loss: the inventory and its revision history; schedules, runs and artifacts are untouched. Tested by
+  transaction. Run it right after `rollback-drop-5014.sql` and before `rollback-drop-5011.sql`; the others refuse while
+  `5012` is recorded. Loss: the inventory and its revision history; schedules, runs and artifacts are untouched. Tested by
   `TestMigrationAPIInventoryDropRecipeIsGuardedAndReversible`.
 - **Number.** `5012` was the next free number on `main` after `5011`; no open pull request carried a migration when it was
   chosen (checked with `gh pr list --repo mkilijanek/ARTEX` and `git ls-tree origin/main`). The migration needs PostgreSQL 15 or later (`ON DELETE SET NULL (column)`); CI and the reference catalog use 16..
+
+### Migration 5014 (ASM run coverage manifest)
+
+`db/migrations/5014_asm_run_coverage.sql` (first line `-- downgrade-safe: yes: one new table, ...`) adds
+`asm_run_coverage` (issue #377, part of #246 step 1, ADR 0022 with its clarification 3): the durable `asm.CoverageManifest`
+of a run, one row per `(run_id, check_name, target)`. The row holds the effective attempt (`outcome`, one of the nine
+`asm.CoverageOutcome` values by CHECK; `detail`, a fixed token of at most 64 bytes; `evidence`, an opaque reference of at
+most 128 bytes), `observed` (any attempt was ok), `attempts` (every attempt in recording order, a JSON array of 1 to 16
+`{seq, outcome, detail?, evidence?}` by CHECK, outcomes checked by a jsonpath CHECK), `attempts_truncated` and
+`recorded_at`. Only fixed tokens are stored: a lower-case check name, a normalized host key or an endpoint key, never an
+observed value or evidence content.
+
+- **Downgrade-safe: yes.** A binary that does not ship `5014` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5014`; it ignores the table. No existing table, column or constraint changes (`asm_runs` is
+  only referenced).
+- **Ledger.** Seventeen rows after a start, ending with `5014`. The reference catalog has the table with its constraints
+  and primary key index (86 tables).
+- **Writes.** `db.RecordASMCoverage` (own transaction) and `ASMRunTx.RecordCoverage` (inside `WithASMRun`) record one
+  attempt by applying `asm.MergeCoverageAttempt` to the stored row (read, merge, write). The rule is the asm one, not a copy
+  in SQL:
+  - The attempt is retained in order (a failed attempt followed by a successful retry stays auditable).
+  - The effective outcome is the precedence over all attempts (failed > timeout > interrupted > budget_exhausted >
+    out_of_scope > partial > ok > empty > not_run), so a worse outcome replaces a better one and never the reverse.
+  - `observed` keeps any ok attempt.
+  - An attempt identical to a retained one is a replay and writes nothing.
+  - Past 16 attempts of a pair, attempts are counted in `attempts_truncated` and still decide the effective outcome and
+    `observed`.
+- **Bound.** A run retains at most `asm.MaxCoverageEntries` attempts (which also bounds its pairs). A new pair beyond the
+  bound is `ErrASMCoverageFull`; an attempt of an existing pair is merged and counted as truncated.
+- **Concurrency.** Lock order: the run row, then the per-run advisory lock `pg_advisory_xact_lock(0x41434f56, run_id)`. That
+  lock serializes the read-merge-write and makes the bound exact under concurrent writers.
+- **Reads.** `db.ASMRunCoverage` reads the manifest back with its attempts and validates it (`ErrASMNotFound` for an
+  unknown run). The result is identical to the in-memory manifest built from the same attempts.
+- **Cascade.** Deleting a run or its schedule deletes its coverage.
+- **Drop recipe (destructive for the coverage manifests only).** `db/testdata/upgrade/rollback-drop-5014.sql` acts only
+  when `5014` is the newest fork migration under its shipped name and drops the table and the ledger row in one
+  transaction. Run it **first** of all the recipes (before `rollback-drop-5012.sql`); the others refuse while `5014` is
+  recorded. Schedules, runs, artifacts and the API inventory stay. Tested by
+  `TestMigrationASMRunCoverageDropRecipeIsGuardedAndReversible`.
+- **Number.** `5014` is provisional. `main` ends at `5012`, and the open pull request #406 (#323) takes `5013`, so this
+  migration skips it. A gap is fine: the runner refuses only a pending version below the newest applied one. If the
+  order of merges changes, this file is renumbered at its final rebase onto `main`.
 
 ### Migration 5004 (Signal sidecar)
 

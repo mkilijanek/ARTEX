@@ -4,6 +4,24 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: durable per-run ASM coverage manifest (#377, Refs #246, Refs #362)
+
+- Migration `5014_asm_run_coverage.sql` (downgrade-safe: yes): table `asm_run_coverage`, one row per (run, check, target).
+  It holds the effective outcome (closed set by CHECK), an optional fixed detail token and an evidence reference,
+  `observed`, every attempt in recording order (`attempts`, 1 to 16 by CHECK) and `attempts_truncated`. Deleting a run
+  cascades. Drop recipe `rollback-drop-5014.sql`; see `docs/schema-upgrade.md`. The number is provisional until merge.
+- `db.RecordASMCoverage`, `ASMRunTx.RecordCoverage` and `db.ASMRunCoverage`: each write applies
+  `asm.MergeCoverageAttempt` (ADR 0022 clarification 3).
+  - Attempts are retained and auditable.
+  - The effective outcome is the precedence over the attempts.
+  - A positive observation is never discarded.
+  - A replay writes nothing.
+  - Retained attempts are bounded by `asm.MaxCoverageEntries` per run (`ErrASMCoverageFull`, exact under concurrent
+    writers).
+  - The read-back reproduces the manifest exactly.
+
+  Storage only: no tool call writes coverage yet.
+
 ### Added: scanner-side partial API inventory from the authorized ASM scan lifecycle (#322, Refs #314, Refs #328)
 
 - `asm_http_fingerprint` (the root request) and `asm_path_check` now derive sanitized API metadata from the response they

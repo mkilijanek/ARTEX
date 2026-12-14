@@ -39,6 +39,7 @@ func withChatBridges(exempt map[string]string) map[string]string {
 	for _, tbl := range apiInventoryTables {
 		exempt[tbl] = noAPIInventory // migration 5012
 	}
+	exempt[runCoverageTable] = noRunCoverage // migration 5014
 	for _, tbl := range chatBridgeTables {
 		exempt[tbl] = noChatBridges
 	}
