@@ -70,12 +70,12 @@ func TestMigrationASMInventoryCatalogLinesAreOwned(t *testing.T) {
 func TestMigrationASMInventoryOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "asminvolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{assetInventoryMigration: nil, runCoverageMigration: nil})
+	older := migrationSet(t, fstest.MapFS{assetInventoryMigration: nil, runCoverageMigration: nil, pruneIndexMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5015", assetInventoryMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5016")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5017")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	for _, tbl := range assetInventoryTables {
@@ -106,7 +106,7 @@ func TestMigrationASMInventoryDropRecipeIsGuardedAndReversible(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 5016 is newer than 5015: its recipe runs first and the 5015 recipe refuses while 5016 is on record.
+	// 5016 (and 5017) are newer than 5015: their recipes run first and the 5015 recipe refuses while 5016 is on record.
 	requireGuardRefusal(t, "5015 with 5016 on record", rollbackRunScript(t, d.DB, rollbackDropAssetInventoryFile), "5015 is not the newest fork migration")
 	dropRunCoverageMigrationIfRecorded(t, d)
 
@@ -179,7 +179,7 @@ func TestMigrationASMInventoryDropRecipeIsGuardedAndReversible(t *testing.T) {
 // empty, the old data is untouched and usable (a new observation can name the old run), and a second start changes nothing.
 func TestMigrationASMInventoryUpgradeKeepsPriorSnapshotUsable(t *testing.T) {
 	tmp := migrationTemp(t, "asminvupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{assetInventoryMigration: nil, runCoverageMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{assetInventoryMigration: nil, runCoverageMigration: nil, pruneIndexMigration: nil}))
 	conn := tmp.Conn(t)
 	var sid, runID int64
 	if err := conn.QueryRow(`INSERT INTO asm_schedules(name, cron, window_start, window_end, scope, limits) VALUES ('prior', '0 3 * * *', '01:00', '05:00', '{}', '{}') RETURNING id`).Scan(&sid); err != nil {
