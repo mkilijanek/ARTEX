@@ -162,6 +162,23 @@ func asmWorkCoverage(w asm.DurableWorkItem) (check, target string, pinned bool) 
 	return "", "", false
 }
 
+// asmWorkTargets is every (check, target) an item would record coverage under: one for a discovery item with a host
+// target and for a service item, one per planned step for a schemed endpoint_probe item (asmEndpointSteps), none for
+// seed_domain and rdap_asn.
+func (s *Server) asmWorkTargets(ses *asmSession, w asm.DurableWorkItem) [][2]string {
+	if w.Item.Kind == asm.WorkEndpointProbe && w.Item.Endpoint.Scheme != "" {
+		var out [][2]string
+		for _, st := range asmEndpointSteps(ses, w.Item.Endpoint) {
+			out = append(out, [2]string{st.check, st.target})
+		}
+		return out
+	}
+	if check, target, _ := asmWorkCoverage(w); check != "" && target != "" {
+		return [][2]string{{check, target}}
+	}
+	return nil
+}
+
 // asmCheckRDAPASN names the call of an rdap_asn item for its classification only; no coverage entry is written for it
 // (an ASN is not a host target).
 const asmCheckRDAPASN = "rdap_asn"
@@ -176,41 +193,23 @@ type asmWorkExec struct {
 	err      error // the gate could not decide the call (for example the database failed): the executor stops with it
 }
 
-// asmExecWork executes one claimed item through its tool's gated path and returns the outcome of that call.
-func (s *Server) asmExecWork(ctx context.Context, w asm.DurableWorkItem) asmWorkExec {
-	if w.Item.Kind == asm.WorkSeedDomain {
-		return asmWorkExec{outcome: asm.CoverageOK, detail: asmWorkDetailSeed}
-	}
-	check, target, pinned := asmWorkCoverage(w)
-	evidence := asmWorkEvidence(w)
+// asmGatedCall runs one call of tool through asmCall with the body mk builds for the call's context: the coverage plan
+// (check, target; pinned keeps target as given), the evidence reference and, when scopeTarget is not empty, a check of
+// scopeTarget against the run's current scope before the body (a refusal OUT_OF_SCOPE before any lookup or dial). It
+// returns the outcome the coverage attempt of the call recorded (also for a call without a target).
+func (s *Server) asmGatedCall(ctx context.Context, tool, check, target string, pinned bool, evidence, scopeTarget string,
+	mk func(cctx context.Context) func(*asmSession) (map[string]any, string, asmCounters, error)) asmWorkExec {
 	cov := &asmCallCov{check: check, target: target, pinned: pinned}
 	cctx := context.WithValue(context.WithValue(ctx, asmToolUseKey{}, evidence), asmCovKey{}, cov)
-
-	var tool string
-	var body func(*asmSession) (map[string]any, string, asmCounters, error)
-	var names []string
-	switch w.Item.Kind {
-	case asm.WorkCTNames:
-		tool, body = "asm_ct_lookup", s.asmCTCall(cctx, w.Item.Target, &names)
-	case asm.WorkDNSResolve:
-		tool, body = "asm_record_asset", s.asmRecordAssetCall(cctx, w.Item.Target, asmWorkSource)
-	case asm.WorkRDAPASN:
-		tool, body = "asm_whois_asn", s.asmWhoisCall(cctx, "asn", w.Item.Target)
-	case asm.WorkEndpointProbe:
-		host := w.Item.Endpoint.VHost
-		if host == "" {
-			host = w.Item.Endpoint.IP.String()
+	inner := mk(cctx)
+	body := inner
+	if scopeTarget != "" {
+		body = func(ses *asmSession) (map[string]any, string, asmCounters, error) {
+			if !asmDiscoveryInScope(ses.scope)(scopeTarget) {
+				return nil, "target=" + asmStr(scopeTarget, 120), nil, refuse(asm.ReasonOutOfScope, "the work item's target is not in the scope of this run")
+			}
+			return inner(ses)
 		}
-		tool, body = "asm_service_probe", s.asmServiceProbeCall(cctx, host, w.Item.Endpoint.Port)
-	default:
-		return asmWorkExec{outcome: asm.CoverageFailed, detail: "UNKNOWN_KIND", evidence: evidence}
-	}
-	inner := body
-	body = func(ses *asmSession) (map[string]any, string, asmCounters, error) {
-		if !asmDiscoveryInScope(ses.scope)(w.Item.Target) {
-			return nil, "target=" + asmStr(w.Item.Target, 120), nil, refuse(asm.ReasonOutOfScope, "the work item's target is not in the scope of this run")
-		}
-		return inner(ses)
 	}
 	res, _ := s.asmCall(cctx, tool, true, body)
 	ex := asmWorkExec{outcome: cov.result, detail: cov.resultDetail, evidence: evidence}
@@ -229,6 +228,39 @@ func (s *Server) asmExecWork(ctx context.Context, w asm.DurableWorkItem) asmWork
 			ex.err = fmt.Errorf("the gate could not run %s: %s", tool, asmOneLine(t, 120))
 		}
 	}
+	return ex
+}
+
+// asmExecWork executes one claimed item through its tool's gated path and returns the outcome of that call. An
+// endpoint_probe item runs its probe plan (asmExecEndpoint, asm_fingerprint.go).
+func (s *Server) asmExecWork(ctx context.Context, w asm.DurableWorkItem) asmWorkExec {
+	switch w.Item.Kind {
+	case asm.WorkSeedDomain:
+		return asmWorkExec{outcome: asm.CoverageOK, detail: asmWorkDetailSeed}
+	case asm.WorkEndpointProbe:
+		return s.asmExecEndpoint(ctx, w)
+	}
+	check, target, pinned := asmWorkCoverage(w)
+	var tool string
+	var names []string
+	var mk func(context.Context) func(*asmSession) (map[string]any, string, asmCounters, error)
+	switch w.Item.Kind {
+	case asm.WorkCTNames:
+		tool, mk = "asm_ct_lookup", func(c context.Context) func(*asmSession) (map[string]any, string, asmCounters, error) {
+			return s.asmCTCall(c, w.Item.Target, &names)
+		}
+	case asm.WorkDNSResolve:
+		tool, mk = "asm_record_asset", func(c context.Context) func(*asmSession) (map[string]any, string, asmCounters, error) {
+			return s.asmRecordAssetCall(c, w.Item.Target, asmWorkSource)
+		}
+	case asm.WorkRDAPASN:
+		tool, mk = "asm_whois_asn", func(c context.Context) func(*asmSession) (map[string]any, string, asmCounters, error) {
+			return s.asmWhoisCall(c, "asn", w.Item.Target)
+		}
+	default:
+		return asmWorkExec{outcome: asm.CoverageFailed, detail: "UNKNOWN_KIND", evidence: asmWorkEvidence(w)}
+	}
+	ex := s.asmGatedCall(ctx, tool, check, target, pinned, asmWorkEvidence(w), w.Item.Target, mk)
 	if (ex.outcome == asm.CoverageOK || ex.outcome == asm.CoverageEmpty) && w.Item.Kind == asm.WorkCTNames {
 		for _, n := range names {
 			ex.children = append(ex.children, asm.WorkItem{Kind: asm.WorkDNSResolve, Target: n, Origin: w.Item.Key(), Depth: w.Item.Depth + 1})
@@ -242,29 +274,11 @@ func (s *Server) asmExecWork(ctx context.Context, w asm.DurableWorkItem) asmWork
 // error when the run was stopped (the planned items stay resumable). The session's run must have a conversation: the
 // gated calls resolve the run from it, as the tools do.
 func (s *Server) asmRunDiscovery(ctx context.Context, ses *asmSession) error {
-	if ses == nil || ses.run == nil || ses.run.ConversationID == nil {
-		return errors.New("asm: the discovery executor needs a run with a conversation")
-	}
-	ctx, stop := asmDiscoveryContext(intercept.WithConvID(ctx, *ses.run.ConversationID))
-	defer stop()
-	pg, rt, runID := s.m.pg, s.asmRT(), ses.run.ID
-	rev, err := asmDiscoveryRevision(ses)
+	ctx, stop, rev, err := s.asmWorkBegin(ctx, ses)
 	if err != nil {
 		return err
 	}
-	write := func() (context.Context, context.CancelFunc) {
-		return context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
-	}
-	wctx, cancel := write()
-	if _, err := pg.RetireStaleASMWork(wctx, runID, rev); err != nil {
-		cancel()
-		return fmt.Errorf("retire stale work: %w", err)
-	}
-	if _, err := pg.RecoverASMWork(wctx, runID); err != nil {
-		cancel()
-		return fmt.Errorf("recover work: %w", err)
-	}
-	cancel()
+	defer stop()
 	q, err := asm.NewDiscoveryQueue(asm.DiscoveryOptions{Limits: ses.limits, SeedDomains: ses.base.SeedDomains,
 		InScope: asmDiscoveryInScope(ses.base), ScheduleID: ses.run.ScheduleID})
 	if err != nil {
@@ -273,6 +287,38 @@ func (s *Server) asmRunDiscovery(ctx context.Context, ses *asmSession) error {
 	if err := s.asmPlanWork(ctx, ses, rev, q, asm.SeedDiscovery(ses.base)); err != nil {
 		return err
 	}
+	return s.asmWorkLoop(ctx, ses, rev, q)
+}
+
+// asmWorkBegin prepares an executor of the run of ses: its context (asmDiscoveryContext, with the run's conversation),
+// the run's current revision, the items of other revisions closed STALE_REVISION and the running items a previous
+// process left interrupted. stop releases the context.
+func (s *Server) asmWorkBegin(ctx context.Context, ses *asmSession) (context.Context, func(), asm.WorkRevision, error) {
+	if ses == nil || ses.run == nil || ses.run.ConversationID == nil {
+		return nil, nil, asm.WorkRevision{}, errors.New("asm: the work executor needs a run with a conversation")
+	}
+	rev, err := asmDiscoveryRevision(ses)
+	if err != nil {
+		return nil, nil, asm.WorkRevision{}, err
+	}
+	ctx, stop := asmDiscoveryContext(intercept.WithConvID(ctx, *ses.run.ConversationID))
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
+	defer cancel()
+	if _, err := s.m.pg.RetireStaleASMWork(wctx, ses.run.ID, rev); err != nil {
+		stop()
+		return nil, nil, rev, fmt.Errorf("retire stale work: %w", err)
+	}
+	if _, err := s.m.pg.RecoverASMWork(wctx, ses.run.ID); err != nil {
+		stop()
+		return nil, nil, rev, fmt.Errorf("recover work: %w", err)
+	}
+	return ctx, stop, rev, nil
+}
+
+// asmWorkLoop claims the run's planned items of rev one at a time in the claim order and executes them, planning the
+// items they produce through q, until nothing is left, the window closes, the tool budget is spent or the run ends.
+func (s *Server) asmWorkLoop(ctx context.Context, ses *asmSession, rev asm.WorkRevision, q *asm.DiscoveryQueue) error {
+	pg, rt, runID := s.m.pg, s.asmRT(), ses.run.ID
 	for {
 		if ses.windowClosed(rt.clock.Now()) {
 			return s.asmCloseWork(ctx, ses, rev, asm.ReasonWindowClosed)
@@ -413,20 +459,25 @@ func (s *Server) asmCloseWork(ctx context.Context, ses *asmSession, rev asm.Work
 		if _, err := s.m.pg.SkipASMWork(wctx, ses.run.ID, w.ID, asm.CoverageNotRun, reason); err != nil {
 			return fmt.Errorf("close work: %w", err)
 		}
-		if check, target, _ := asmWorkCoverage(w); check != "" && target != "" {
+		for _, ct := range s.asmWorkTargets(ses, w) {
 			failed = asmAddDelta(failed, s.asmRecordCoverage(wctx, ses.run.ID, asmWorkTool,
-				asm.CoverageEntry{Check: check, Target: target, Outcome: asm.CoverageNotRun, Detail: reason}))
+				asm.CoverageEntry{Check: ct[0], Target: ct[1], Outcome: asm.CoverageNotRun, Detail: reason}))
 		}
 	}
 	if len(failed) == 0 {
 		return nil
 	}
-	return s.m.pg.WithASMRun(wctx, ses.run.ID, func(t *db.ASMRunTx) error {
+	return s.asmAddCounters(wctx, ses.run.ID, failed)
+}
+
+// asmAddCounters adds delta to the counters of a running run (a no-op once it has ended).
+func (s *Server) asmAddCounters(wctx context.Context, runID int64, delta asmCounters) error {
+	return s.m.pg.WithASMRun(wctx, runID, func(t *db.ASMRunTx) error {
 		if t.Run.Status != db.ASMRunRunning {
 			return nil
 		}
 		c := parseASMCounters(t.Run.Counters)
-		for k, v := range failed {
+		for k, v := range delta {
 			c[k] += v
 		}
 		return t.SetCounters(c.marshal())
