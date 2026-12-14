@@ -29,6 +29,13 @@ const (
 
 	offlineOpenAPIBasis = "declared"
 
+	// OfflineOpenAPISource names the source family for comparable-source
+	// reconciliation. OfflineOpenAPIParserVersion must change whenever output
+	// semantics change, so a differently parsed revision is never compared as
+	// if it were the same one.
+	OfflineOpenAPISource        = "offline_openapi"
+	OfflineOpenAPIParserVersion = "offline-openapi/1"
+
 	oaMaxPathSegments = 64 // APIParameterKey body path ceiling
 )
 
@@ -132,11 +139,13 @@ type OfflineOpenAPICoverage struct {
 }
 
 type OfflineOpenAPIResult struct {
-	Basis      string                    `json:"basis"`
-	Version    string                    `json:"version"` // 3.0 or 3.1
-	Origin     APIOrigin                 `json:"origin"`
-	Operations []OfflineOpenAPIOperation `json:"operations"`
-	Coverage   OfflineOpenAPICoverage    `json:"coverage"`
+	Basis         string                    `json:"basis"`
+	Source        string                    `json:"source"`
+	ParserVersion string                    `json:"parser_version"`
+	Version       string                    `json:"version"` // 3.0 or 3.1
+	Origin        APIOrigin                 `json:"origin"`
+	Operations    []OfflineOpenAPIOperation `json:"operations"`
+	Coverage      OfflineOpenAPICoverage    `json:"coverage"`
 }
 
 // CanonicalJSON is deterministic: all collections are sorted at construction.
@@ -238,7 +247,7 @@ func NormalizeOfflineOpenAPI(ctx context.Context, data []byte, limits OfflineOpe
 		n.omit("security_not_extracted")
 	}
 
-	res := OfflineOpenAPIResult{Basis: offlineOpenAPIBasis, Version: version[:3], Origin: o, Operations: []OfflineOpenAPIOperation{}}
+	res := OfflineOpenAPIResult{Basis: offlineOpenAPIBasis, Source: OfflineOpenAPISource, ParserVersion: OfflineOpenAPIParserVersion, Version: version[:3], Origin: o, Operations: []OfflineOpenAPIOperation{}}
 	opsOmitted := 0
 	keys := make([]string, 0, len(paths))
 	for p := range paths {

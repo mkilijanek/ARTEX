@@ -827,3 +827,26 @@ func FuzzNormalizeOfflineOpenAPI(f *testing.F) {
 		}
 	})
 }
+
+// Provenance: the result names its source family and parser revision so a
+// later comparison can refuse to reconcile across parser changes. It carries
+// no document text, hash or caller-supplied string.
+func TestOpenAPIProvenance(t *testing.T) {
+	r := oaNorm(t, `{"openapi":"3.0.3","info":{"title":"`+oaSentinel+`","version":"`+oaSentinel+`"},"paths":{}}`)
+	if r.Source != OfflineOpenAPISource || r.ParserVersion != OfflineOpenAPIParserVersion || r.Source == "" || r.ParserVersion == "" {
+		t.Fatalf("missing provenance: %q %q", r.Source, r.ParserVersion)
+	}
+	raw, _ := r.CanonicalJSON()
+	if strings.Contains(string(raw), oaSentinel) {
+		t.Fatal("document text leaked into provenance")
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil || m["source"] != "offline_openapi" || m["parser_version"] == nil {
+		t.Fatalf("canonical JSON lacks provenance: %v %s", err, raw)
+	}
+	// Provenance does not depend on the document.
+	r2 := oaNorm(t, `{"openapi":"3.1.0","paths":{"/a":{"get":{}}}}`)
+	if r2.Source != r.Source || r2.ParserVersion != r.ParserVersion {
+		t.Fatal("provenance varies with document")
+	}
+}
