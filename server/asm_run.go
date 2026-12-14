@@ -538,6 +538,36 @@ func (s *Server) asmSettleCalls(ctx context.Context, run *db.ASMRun, runCtx cont
 		for _, r := range notStarted {
 			log.Printf("[asm] run=%d late tool result after finalize: tool=%s interrupted %s not_started host=%s", run.ID, r.tool, reason, r.host)
 		}
+		return
+	}
+	// Each not-started call with a target records not_run for it (#378); a failed write is counted like asmLog does.
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWriteTimeout)
+	defer cancel()
+	var failed asmCounters
+	for _, r := range notStarted {
+		if r.check == "" || r.target == "" {
+			continue
+		}
+		e := asm.CoverageEntry{Check: r.check, Target: r.target, Outcome: asm.CoverageNotRun, Detail: reason}
+		if asmEvidenceRefRE.MatchString(r.id) {
+			e.Evidence = r.id // one attempt per call: two calls of one target are not a replay
+		}
+		failed = asmAddDelta(failed, s.asmRecordCoverage(wctx, run.ID, r.tool, e))
+	}
+	if len(failed) == 0 {
+		return
+	}
+	if err := s.m.pg.WithASMRun(wctx, run.ID, func(t *db.ASMRunTx) error {
+		if t.Run.Status != db.ASMRunRunning {
+			return nil
+		}
+		c := parseASMCounters(t.Run.Counters)
+		for k, v := range failed {
+			c[k] += v
+		}
+		return t.SetCounters(c.marshal())
+	}); err != nil {
+		log.Printf("[asm] run=%d settle coverage counters: %v", run.ID, err)
 	}
 }
 
@@ -780,6 +810,7 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 		end.failed, end.partial = "baseline_unreadable", ""
 	}
 	now := s.asmRT().clock.Now().UTC()
+	covLost := s.asmRT().coverageLost(ses.run.ID) // read before the buffer is locked (lock order: rt.mu, then a buffer)
 	var out asmEnded
 	err = s.m.pg.WithASMRun(ctx, ses.run.ID, func(t *db.ASMRunTx) error {
 		if t.Run.Status != db.ASMRunRunning {
@@ -803,6 +834,8 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 			stop = "no_discovery"
 		case gate != "":
 			stop = gate // a CT lookup failed or came back empty after names: the run is not a baseline
+		case covLost || c[asmCoverageWriteFailures] > 0:
+			stop = asm.CoverageMissing // a coverage attempt was not stored (#378): the manifest is incomplete
 		default:
 			complete = true
 		}

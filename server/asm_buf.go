@@ -134,6 +134,7 @@ func (s *Server) asmDropBuf(runID int64) {
 	rt := s.asmRT()
 	rt.mu.Lock()
 	delete(rt.bufs, runID)
+	delete(rt.covLost, runID)
 	rt.mu.Unlock()
 	rt.dropLedger(runID)
 }

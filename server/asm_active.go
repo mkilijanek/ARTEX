@@ -642,6 +642,23 @@ func (s *Server) toolASMPortScan() actool.CoreTool {
 				if stopWhy != "" {
 					res["stopped_early"] = stopWhy
 				}
+				// Coverage (#378): ok or empty, without a detail, only for a scan that completed a dial to every port of its
+				// list. A filtered host is partial (the ports after the first k were not probed); every other stop names why.
+				switch {
+				case stopWhy == "" && len(scanned) == len(ports):
+					ses.cov.set(asm.CoverageEmpty, "")
+					if len(open) > 0 {
+						ses.cov.set(asm.CoverageOK, "")
+					}
+				case stopWhy == asmStopFiltered:
+					ses.cov.set(asm.CoveragePartial, asmStopFiltered)
+				case stopWhy == asm.ReasonRateWaitTimeout:
+					ses.cov.set(asm.CoverageBudgetExhausted, stopWhy)
+				case stopWhy == asm.ReasonWindowClosed:
+					ses.cov.set(asm.CoverageInterrupted, stopWhy)
+				default: // the scan's own deadline (asmScanMax) cut it; a cut of the call's context is interrupted (asmCall)
+					ses.cov.set(asm.CoverageTimeout, "SCAN_MAX")
+				}
 				return res, fmt.Sprintf("%s scanned=%d/%d open=%d stopped=%s", detail, len(scanned), len(ports), len(open), stopWhy), delta, nil
 			})
 		})
@@ -712,6 +729,7 @@ func (s *Server) toolASMServiceProbe() actool.CoreTool {
 					return nil, detail, nil, err
 				}
 				detail += " port=" + strconv.Itoa(a.Port)
+				ses.cov.endpoint(ses.run.ScheduleID, tg.host, tg.d.Checked, a.Port, "")
 				if !slices.ContainsFunc(tg.asset.Ports, func(p asm.Port) bool { return p.Port == a.Port }) {
 					return nil, detail, nil, refuse(asmReasonPortNotOpen, "the port was not found open by asm_port_scan in this run")
 				}
@@ -724,17 +742,19 @@ func (s *Server) toolASMServiceProbe() actool.CoreTool {
 				addr := tg.d.DialAddr(strconv.Itoa(a.Port))
 				conn, err := rt.dialTCP(ctx, addr, asmConnectTimeout)
 				if err != nil {
+					ses.cov.fail(err, asmReasonConnect)
 					return nil, detail, nil, refuse(asmReasonConnect, "the port did not accept a connection")
 				}
 				defer conn.Close()
 				var banner string
+				var hsErr error
 				mode := "banner"
 				switch {
 				case asmTLSPorts[a.Port]:
 					mode = "tls_handshake"
 					tc := tls.Client(conn, asmTLSConfig(tg.host, 0))
 					_ = tc.SetDeadline(time.Now().Add(asmTLSTimeout))
-					if err := tc.HandshakeContext(ctx); err == nil {
+					if hsErr = tc.HandshakeContext(ctx); hsErr == nil {
 						banner = "TLS " + asmTLSVersionName(tc.ConnectionState().Version)
 					}
 				default:
@@ -773,6 +793,17 @@ func (s *Server) toolASMServiceProbe() actool.CoreTool {
 					return nil, detail, nil, err
 				}
 				obsDelta := s.asmRecordObservations(ctx, ses, "asm_service_probe", now, asmServiceObservation(asmObsAsset(rec), tg.d.Checked, a.Port, banner, service))
+				// Coverage (#378): a banner (or a completed handshake) is ok. A connection that sent nothing proves nothing absent
+				// (RDP, databases and others wait for the client to speak first): partial. A failed handshake on a TLS port
+				// observed nothing about the service: failed.
+				switch {
+				case hsErr != nil:
+					ses.cov.fail(hsErr, "TLS_HANDSHAKE")
+				case banner != "":
+					ses.cov.set(asm.CoverageOK, "")
+				default:
+					ses.cov.set(asm.CoveragePartial, "NO_BANNER")
+				}
 				f := agent.NewDataFrame("asm")
 				return map[string]any{
 					"data_envelope": strings.TrimSpace(f.Intro()), "host": tg.host, "port": a.Port, "mode": mode,
@@ -862,13 +893,15 @@ func (s *Server) toolASMTLSInspect() actool.CoreTool {
 					return nil, detail, nil, err
 				}
 				detail += " port=" + strconv.Itoa(a.Port)
+				ses.cov.endpoint(ses.run.ScheduleID, tg.host, tg.d.Checked, a.Port, "")
 				rt := s.asmRT()
 				addr := tg.d.DialAddr(strconv.Itoa(a.Port))
 				var (
-					chain     []*x509.Certificate
-					protocols []string
-					ciphers   []string
-					stop      string
+					chain      []*x509.Certificate
+					protocols  []string
+					ciphers    []string
+					stop       string
+					dialFailed int // versions whose dial failed: not tried, so not known to be refused
 				)
 				for i, v := range asmTLSVersions {
 					if !s.asmWindowOpen(ses) {
@@ -892,8 +925,10 @@ func (s *Server) toolASMTLSInspect() actool.CoreTool {
 					if derr != nil {
 						rel()
 						if i == 0 {
+							ses.cov.fail(derr, asmReasonConnect)
 							return nil, detail, nil, refuse(asmReasonConnect, "the port did not accept a connection")
 						}
+						dialFailed++
 						continue
 					}
 					tc := tls.Client(conn, asmTLSConfig(tg.host, v.v))
@@ -975,6 +1010,17 @@ func (s *Server) toolASMTLSInspect() actool.CoreTool {
 				if stop != "" {
 					res["stopped_early"] = stop
 				}
+				// Coverage (#378): ok only for a sweep that tried every version.
+				switch {
+				case stop == asm.ReasonWindowClosed:
+					ses.cov.set(asm.CoverageInterrupted, stop)
+				case stop != "":
+					ses.cov.set(asm.CoverageBudgetExhausted, stop)
+				case dialFailed > 0:
+					ses.cov.set(asm.CoveragePartial, "DIAL_FAILED")
+				default:
+					ses.cov.set(asm.CoverageOK, "")
+				}
 				return res, fmt.Sprintf("%s protocols=%s trusted=%t", detail, strings.Join(protocols, ","), verr == nil), asmAddDelta(asmCounters{"active_probes": 1}, obsDelta), nil
 			})
 		})
@@ -1051,6 +1097,7 @@ func (s *Server) asmGet(ctx context.Context, ses *asmSession, d asm.Decision, u 
 	start := rt.clock.Now()
 	resp, err := cl.Do(req)
 	if err != nil {
+		ses.cov.fail(err, asmReasonConnect)
 		note, _ := s.asmObserve(ses, key, asm.Observation{Failed: true})
 		return nil, note, refuse(asmReasonConnect, "the request failed")
 	}
@@ -1136,6 +1183,7 @@ func (s *Server) toolASMHTTPFingerprint() actool.CoreTool {
 				}
 				base, _ := asmHTTPTarget(tg.host, a.Scheme, a.Port)
 				detail += " url=" + asmSafeURL(base)
+				ses.cov.endpoint(ses.run.ScheduleID, tg.host, tg.d.Checked, asmURLPort(base), base.Scheme)
 				d, cur := tg.d, base
 				var chain []string
 				var own, rootResp *asmHTTPResp // rootResp: the answer to base itself, the one URL this tool chose
@@ -1238,6 +1286,18 @@ func (s *Server) toolASMHTTPFingerprint() actool.CoreTool {
 				if apiNote != "" {
 					out += " " + apiNote
 				}
+				// Coverage (#378): ok only when the root, its in-scope redirects and both status requests were answered.
+				var rr *asmRefusal
+				switch {
+				case rootErr != nil && errors.As(rootErr, &rr):
+					ses.cov.set(asm.CoveragePartial, rr.Reason)
+				case rootErr != nil:
+					ses.cov.set(asm.CoveragePartial, "ERROR")
+				case left != "":
+					ses.cov.set(asm.CoveragePartial, left)
+				default:
+					ses.cov.set(asm.CoverageOK, "")
+				}
 				delta := asmCounters{"active_probes": 1}
 				for k, v := range apiDelta {
 					delta[k] += v
@@ -1281,9 +1341,23 @@ func (s *Server) toolASMPathCheck() actool.CoreTool {
 				u, _ := asmHTTPTarget(tg.host, a.Scheme, a.Port)
 				u.Path = paths[idx]
 				detail += " url=" + asmSafeURL(u)
+				ses.cov.endpoint(ses.run.ScheduleID, tg.host, tg.d.Checked, asmURLPort(u), u.Scheme)
 				resp, note, err := s.asmGet(ctx, ses, tg.d, u, false)
 				if err != nil {
 					return nil, detail, nil, err
+				}
+				// Coverage (#378): a 2xx served the path (ok); 401, 403, 404 and 410 show it is not served unauthenticated
+				// (empty); a 5xx is a failure, not an absence; any other answer (a redirect, which is not followed, a 429, ...)
+				// proves nothing about the path (partial).
+				switch {
+				case resp.Status >= 500:
+					ses.cov.set(asm.CoverageFailed, "HTTP_5XX")
+				case resp.Status >= 200 && resp.Status < 300:
+					ses.cov.set(asm.CoverageOK, "")
+				case resp.Status == 401 || resp.Status == 403 || resp.Status == 404 || resp.Status == 410:
+					ses.cov.set(asm.CoverageEmpty, "")
+				default:
+					ses.cov.set(asm.CoveragePartial, fmt.Sprintf("HTTP_%dXX", resp.Status/100))
 				}
 				f := agent.NewDataFrame("asm")
 				obs := map[string]string{"content_type": asmStr(resp.Header.Get("Content-Type"), asmHeaderValueMax), "content_length": asmStr(resp.Header.Get("Content-Length"), 20)}
