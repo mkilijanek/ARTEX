@@ -39,6 +39,10 @@ export function ScheduleDetail({
   const [busy, setBusy] = React.useState(false);
   const fileRef = React.useRef<HTMLInputElement>(null);
   const id = schedule.id;
+  // The API inventory link is built only from a positive safe integer id, through URLSearchParams, so no text from the
+  // response can reach the href as markup or as another URL part.
+  const apisHref =
+    Number.isSafeInteger(id) && id > 0 ? `/system/asm/apis?${new URLSearchParams({ schedule: String(id) })}` : null;
 
   const load = React.useCallback(() => {
     api
@@ -103,10 +107,15 @@ export function ScheduleDetail({
         <CardHeader>
           <CardTitle className="text-base">Runs of {schedule.name}</CardTitle>
           <CardDescription>
-            Newest first. Open a run for its counters and the stored files.{" "}
-            <Link className="text-primary underline-offset-4 hover:underline" href={`/system/asm/apis?schedule=${id}`}>
-              API inventory
-            </Link>
+            Newest first. Open a run for its counters and the stored files.
+            {apisHref ? (
+              <>
+                {" "}
+                <Link className="text-primary underline-offset-4 hover:underline" href={apisHref}>
+                  API inventory
+                </Link>
+              </>
+            ) : null}
           </CardDescription>
         </CardHeader>
         <CardContent>
