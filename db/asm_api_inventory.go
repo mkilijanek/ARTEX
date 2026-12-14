@@ -2,9 +2,7 @@ package db
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -211,8 +209,10 @@ type apiPrepared struct {
 	origins []apiOriginRec
 	ops     []apiOpRec
 	params  []apiParamRec
-	digest  string
-	fact    string
+	// digestInput is the canonical content of the revision; the digest is its SHA-256, computed by PostgreSQL inside the
+	// transaction (sha256(bytea)) so that the content identity is one value of the ledger, not a Go-side password-style hash.
+	digestInput []byte
+	fact        string
 }
 
 func factKind(sourceKind string) string {
@@ -305,14 +305,14 @@ func prepareAPIRevision(in APIRevisionInput) (*apiPrepared, error) {
 	sort.Slice(p.origins, func(i, j int) bool { return p.origins[i].OriginID < p.origins[j].OriginID })
 	sort.Slice(p.ops, func(i, j int) bool { return p.ops[i].OperationID < p.ops[j].OperationID })
 	sort.Slice(p.params, func(i, j int) bool { return p.params[i].ParameterID < p.params[j].ParameterID })
-	p.digest = apiRevisionDigest(p)
+	p.digestInput = apiRevisionDigestInput(p)
 	return p, nil
 }
 
-// apiRevisionDigest is the content identity of a revision: source kind, scope/parser/policy revision, coverage, the
+// apiRevisionDigestInput is the canonical content identity of a revision: source kind, scope/parser/policy revision, coverage, the
 // operations with their origin and the parameters with their operation. Evidence references are provenance pointers, not
 // content, and the observation time is delivery metadata: neither is part of the digest.
-func apiRevisionDigest(p *apiPrepared) string {
+func apiRevisionDigestInput(p *apiPrepared) []byte {
 	ops := make([][2]string, len(p.ops))
 	for i, o := range p.ops {
 		origin := ""
@@ -329,8 +329,7 @@ func apiRevisionDigest(p *apiPrepared) string {
 	}
 	sort.Slice(params, func(i, j int) bool { return params[i][0] < params[j][0] })
 	b, _ := json.Marshal([]any{"api-revision/v2", p.in.SourceKind, p.in.ScopeRevision, p.in.ParserRevision, p.in.PolicyRevision, p.in.Coverage, ops, params})
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
+	return b
 }
 
 // mapAPIError turns the constraint errors that mean "wrong scope" into ErrAPIScheduleNotFound and leaves the others.
@@ -409,6 +408,10 @@ ON CONFLICT DO NOTHING`, in.ScheduleID, in.SourceID, in.SourceKind); err != nil 
 	if kind != in.SourceKind {
 		return res, ErrAPIRevisionConflict
 	}
+	var digest string
+	if err = tx.QueryRowContext(ctx, `SELECT encode(sha256($1::bytea), 'hex')`, p.digestInput).Scan(&digest); err != nil {
+		return res, err
+	}
 	// The ledger lookup comes first and does not depend on the details: a revision whose details were pruned is found here.
 	var oldDigest, oldCoverage string
 	var oldSeq int64
@@ -416,7 +419,7 @@ ON CONFLICT DO NOTHING`, in.ScheduleID, in.SourceID, in.SourceKind); err != nil 
 	switch qerr := tx.QueryRowContext(ctx, `SELECT digest, coverage, seq, details_pruned_at FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND revision_id = $3`,
 		in.ScheduleID, in.SourceID, in.RevisionID).Scan(&oldDigest, &oldCoverage, &oldSeq, &oldPruned); {
 	case qerr == nil:
-		if oldDigest != p.digest || oldCoverage != in.Coverage {
+		if oldDigest != digest || oldCoverage != in.Coverage {
 			return res, ErrAPIRevisionConflict
 		}
 		err = tx.Commit() // nothing was written
@@ -464,7 +467,7 @@ ON CONFLICT DO NOTHING`, in.ScheduleID, in.SourceID, in.SourceKind); err != nil 
 scope_revision, parser_revision, policy_revision, coverage, digest, operation_count, parameter_count, comparison, baseline_revision_id, run_id, observed_at)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
 		in.ScheduleID, in.SourceID, in.RevisionID, seq, in.SourceKind, p.fact, in.ScopeRevision, in.ParserRevision, in.PolicyRevision,
-		in.Coverage, p.digest, len(p.ops), len(p.params), diff.Comparison, baseline, in.RunID, in.ObservedAt); err != nil {
+		in.Coverage, digest, len(p.ops), len(p.params), diff.Comparison, baseline, in.RunID, in.ObservedAt); err != nil {
 		return res, mapAPIError(err)
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE asm_api_sources SET last_seq = $3 WHERE schedule_id = $1 AND source_id = $2`, in.ScheduleID, in.SourceID, seq); err != nil {
