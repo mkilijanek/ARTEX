@@ -75,7 +75,8 @@ func asmToolUseID(ctx context.Context) string {
 }
 
 // asmTool builds one ASM tool. It puts the tool use id of the call into the context. concurrent says whether Norma may
-// run two calls of this tool at the same time; every ASM tool is sequential for now.
+// run two calls of this tool at the same time: only asm_port_scan is concurrent (#337), and how many of its calls scan at
+// once is bounded by the run's scan slot (asmTakeScanSlot); every other ASM tool is sequential.
 func asmTool(name, desc string, schema map[string]any, concurrent bool, run func(context.Context, json.RawMessage) (actool.Result, error)) actool.CoreTool {
 	return actool.Build(actool.Spec{
 		Name: name, Description: desc, Schema: schema,
@@ -175,11 +176,12 @@ type asmRuntime struct {
 	settleGrace    time.Duration                                                     // 0: asmSettleGrace
 	breakers       map[int64]*asm.Breaker
 
-	mu       sync.Mutex
-	limiters map[int64]*asm.Limiter
-	bufs     map[int64]*asmRunBuf // the run state kept in memory until the run ends (asm_buf.go)
-	active   map[int64]bool       // runs this process is driving (asm_run.go)
-	ledgers  map[int64]*asmLedger // the call ledgers of the runs this process drives (asm_run.go)
+	mu        sync.Mutex
+	limiters  map[int64]*asm.Limiter
+	scanSlots map[int64]chan struct{} // the scan slot of each run (asm_active.go, #337)
+	bufs      map[int64]*asmRunBuf    // the run state kept in memory until the run ends (asm_buf.go)
+	active    map[int64]bool          // runs this process is driving (asm_run.go)
+	ledgers   map[int64]*asmLedger    // the call ledgers of the runs this process drives (asm_run.go)
 }
 
 func (rt *asmRuntime) limiter(ses *asmSession) *asm.Limiter {
@@ -667,7 +669,7 @@ func (s *Server) toolASMContext() actool.CoreTool {
 						"frozen_asn_prefixes": len(parseASMPrefixList(ses.run.OwnedPrefixes)),
 						"exclusions":          map[string]any{"domains": sc.Exclusions.Domains, "cidrs": exCIDRs, "ips": exIPs},
 					},
-					"limits":        map[string]any{"rps_per_host": ses.limits.RPSPerHost, "rps_global": ses.limits.RPSGlobal, "run_max_tool_calls": budget, "tool_calls_left": left},
+					"limits":        map[string]any{"rps_per_host": ses.limits.RPSPerHost, "rps_global": ses.limits.RPSGlobal, "parallel_scans": cap(s.asmRT().scanSlot(ses)), "run_max_tool_calls": budget, "tool_calls_left": left},
 					"baseline":      map[string]any{"first_run": !hasBase, "assets": len(base.Assets), "findings": len(base.Findings), "page_size": asmBaselinePage},
 					"recorded":      map[string]any{"assets": len(cur.Assets), "findings": len(cur.Findings)},
 					"active_probes": "port scan, service banner, TLS handshake, HTTP fingerprint and sensitive path check run only against recorded hosts that are provably inside the owned networks, at the configured rate; discovery itself is passive (no brute force, no wordlist, no name guessing)",
