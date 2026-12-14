@@ -1082,8 +1082,8 @@ export const api = {
     get<unknown>(apiInvPaths.revisions(scheduleId, source, cursor)),
   asmApiInvChanges: (scheduleId: number, source: string, revision: string, cursor?: string) =>
     get<unknown>(apiInvPaths.changes(scheduleId, source, revision, cursor)),
-  // asmApiInvExportBlob downloads one export of the stored API inventory (api_inventory.json, openapi.json, graph.json or
-  // graph.svg) of the whole schedule, a service or an operation. The server contacts no target. Every id is validated by
+  // asmApiInvExportBlob downloads one export of the stored API inventory (api_inventory.json, openapi.json, graph.json,
+  // graph.svg, api_operations.csv or api_parameters.csv) of the whole schedule, a service or an operation. The server contacts no target. Every id is validated by
   // apiInvExportTarget before it is put in the URL; the body is saved, never rendered.
   asmApiInvExportBlob: async (
     scheduleId: number,

@@ -88,7 +88,7 @@ func asmTool(name, desc string, schema map[string]any, concurrent bool, run func
 			if tc != nil && tc.ToolUseID != "" {
 				ctx = context.WithValue(ctx, asmToolUseKey{}, tc.ToolUseID)
 			}
-			return run(ctx, in)
+			return run(asmWithCoverage(ctx, name, in), in) // the (check, target) of the call (asm_coverage.go, #378)
 		},
 	})
 }
@@ -176,11 +176,7 @@ type asmRuntime struct {
 	settleGrace    time.Duration                                                     // 0: asmSettleGrace
 	breakers       map[int64]*asm.Breaker
 	recordObs      asmObsWriter // nil: db.RecordASMObservation (asm_observe.go)
-
-	// coverageVersion is the coverage version of a run (ADR 0022 C4, asm.DiffOptions.CoverageVersion); nil is 0 for
-	// every run, the legacy rule. Production runs stay at 0 until the coverage of every tool call is recorded (#378)
-	// and a per-run version is written at run start; until then only tests set it (asm_coverage_diff.go, #381).
-	coverageVersion func(run *db.ASMRun) int
+	recordCov      asmCovWriter // nil: db.RecordASMCoverage (asm_coverage.go)
 
 	mu        sync.Mutex
 	limiters  map[int64]*asm.Limiter
@@ -188,6 +184,7 @@ type asmRuntime struct {
 	bufs      map[int64]*asmRunBuf    // the run state kept in memory until the run ends (asm_buf.go)
 	active    map[int64]bool          // runs this process is driving (asm_run.go)
 	ledgers   map[int64]*asmLedger    // the call ledgers of the runs this process drives (asm_run.go)
+	covLost   map[int64]bool          // runs with a coverage attempt that could not be stored (asm_coverage.go)
 }
 
 func (rt *asmRuntime) limiter(ses *asmSession) *asm.Limiter {
@@ -253,6 +250,7 @@ type asmSession struct {
 	base   *asm.Scope // the schedule's scope
 	scope  *asm.Scope // base plus the prefixes frozen in the run
 	limits asm.Limits
+	cov    *asmCallCov // the coverage of the tool call (asm_coverage.go); nil outside a call
 }
 
 func (a *asmSession) windowClosed(now time.Time) bool {
@@ -275,25 +273,35 @@ func (s *Server) asmSessionFor(ctx context.Context) (*asmSession, error) {
 	if err != nil {
 		return nil, errors.New("the scope or limits of this run cannot be read")
 	}
-	scope := base
+	scope, err := asmRunScope(base, run)
+	if err != nil {
+		return nil, err
+	}
+	return &asmSession{run: run, sched: sched, base: base, scope: scope, limits: limits}, nil
+}
+
+// asmRunScope is the scope a run works in: the schedule's scope base with the run's frozen owned prefixes added.
+func asmRunScope(base *asm.Scope, run *db.ASMRun) (*asm.Scope, error) {
 	var raw []string
 	if err := json.Unmarshal(run.OwnedPrefixes, &raw); err != nil {
 		return nil, errors.New("the frozen prefixes of this run cannot be read")
 	}
-	if len(raw) > 0 {
-		var ps []netip.Prefix
-		for _, r := range raw {
-			p, err := netip.ParsePrefix(r)
-			if err != nil {
-				return nil, errors.New("the frozen prefixes of this run cannot be read")
-			}
-			ps = append(ps, p)
-		}
-		if scope, err = base.WithOwnedPrefixes(ps); err != nil {
-			return nil, errors.New("the frozen prefixes of this run are not valid")
-		}
+	if len(raw) == 0 {
+		return base, nil
 	}
-	return &asmSession{run: run, sched: sched, base: base, scope: scope, limits: limits}, nil
+	var ps []netip.Prefix
+	for _, r := range raw {
+		p, err := netip.ParsePrefix(r)
+		if err != nil {
+			return nil, errors.New("the frozen prefixes of this run cannot be read")
+		}
+		ps = append(ps, p)
+	}
+	scope, err := base.WithOwnedPrefixes(ps)
+	if err != nil {
+		return nil, errors.New("the frozen prefixes of this run are not valid")
+	}
+	return scope, nil
 }
 
 type asmCounters map[string]int64
@@ -317,6 +325,7 @@ func (s *Server) asmCall(ctx context.Context, tool string, network bool, fn func
 	if err != nil {
 		return toolErr(err)
 	}
+	ses.cov = asmCoverageOf(ctx)
 	// A call of a run whose calls are being settled (asmSettleCalls) does not start: it is not counted and leaves no
 	// line; settling accounts for it as not started when the harness answered it with an error after the run's end.
 	if led := s.asmRT().ledgerOf(ses.run.ID); led != nil {
@@ -344,10 +353,13 @@ func (s *Server) asmCall(ctx context.Context, tool string, network bool, fn func
 	if err != nil {
 		var r *asmRefusal
 		if ctx.Err() != nil { // the call was cut off before it started: not a refusal of the gate
-			s.asmLog(ctx, ses, tool, "interrupted "+s.asmInterruptReason(ctx, ses)+" before the call started", asmCounters{"interrupted": 1})
+			outcome := "interrupted " + s.asmInterruptReason(ctx, ses)
+			ses.cov.settle(ctx, outcome)
+			s.asmLog(ctx, ses, tool, outcome+" before the call started", asmCounters{"interrupted": 1})
 			return toolErr(errors.New("the run cannot be updated"))
 		}
 		if errors.As(err, &r) {
+			ses.cov.settle(ctx, "refused "+r.Reason)
 			s.asmLog(ctx, ses, tool, "refused "+r.Reason, asmCounters{"refusals": 1}) // the gate's transaction rolled back, so count here
 			return toolErr(err)
 		}
@@ -371,6 +383,7 @@ func (s *Server) asmCall(ctx context.Context, tool string, network bool, fn func
 		}
 		delta = merged
 	}
+	ses.cov.settle(ctx, outcome)
 	s.asmLog(ctx, ses, tool, outcome+" "+detail, delta)
 	if err != nil {
 		return toolErr(err)
@@ -414,6 +427,20 @@ func (s *Server) asmLog(ctx context.Context, ses *asmSession, tool, outcome stri
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWriteTimeout)
 	defer cancel()
+	// The call's coverage attempt (#378), before its counters, so a failed write is counted with them.
+	if ses.cov != nil && ses.cov.entry != nil {
+		e := *ses.cov.entry
+		ses.cov.entry = nil
+		if extra := s.asmRecordCoverage(ctx, ses.run.ID, tool, e); extra != nil {
+			merged := asmCounters{}
+			for _, d := range []asmCounters{delta, extra} {
+				for k, v := range d {
+					merged[k] += v
+				}
+			}
+			delta = merged
+		}
+	}
 	line := asmOneLine(fmt.Sprintf("%s tool=%s %s", s.asmRT().clock.Now().UTC().Format(time.RFC3339), tool, outcome), asmLogLineMax) + "\n"
 	if b, err := s.asmBuf(ctx, ses.run.ID); err != nil {
 		log.Printf("[asm] run=%d actions.log: %v", ses.run.ID, err)
@@ -464,7 +491,9 @@ type asmLedger struct {
 	dropped      atomic.Bool           // the runner dropped the run's buffer; the ledger is kept only as a closed marker
 }
 
-type asmRequest struct{ tool, host string }
+// asmRequest is one requested call: its tool, the target named in its input (for the log), its coverage plan and its
+// tool use id.
+type asmRequest struct{ tool, host, check, target, id string }
 
 func newASMLedger() *asmLedger {
 	return &asmLedger{requested: map[string]asmRequest{}, errAfterDone: map[string]bool{}, started: map[string]bool{}}
@@ -553,7 +582,8 @@ func (l *asmLedger) note(rec db.Activity, runDone bool) {
 		if _, seen := l.requested[rec.ToolUseID]; seen || !slices.Contains(asmToolNames, rec.Tool) {
 			return
 		}
-		l.requested[rec.ToolUseID] = asmRequest{tool: rec.Tool, host: asmRequestHost(rec.Detail)}
+		check, target := asmCoveragePlan(rec.Tool, json.RawMessage(rec.Detail))
+		l.requested[rec.ToolUseID] = asmRequest{tool: rec.Tool, host: asmRequestHost(rec.Detail), check: check, target: target, id: rec.ToolUseID}
 		l.order = append(l.order, rec.ToolUseID)
 	case "tool_result":
 		if rec.IsError && runDone {
@@ -832,6 +862,7 @@ func (s *Server) toolASMCT() actool.CoreTool {
 				}
 				raw, attempts, err := s.asmCTQuery(ctx, ses, h)
 				if err != nil {
+					ses.cov.fail(err, asmReasonProvider)
 					// Nothing is counted for a failure: the run cannot end complete while a seed domain has no successful
 					// CT lookup (asmDiscoveryGate), so the model is told to ask again.
 					var rf *asmRefusal
@@ -852,6 +883,10 @@ func (s *Server) toolASMCT() actool.CoreTool {
 					"count": len(names), "truncated": truncated, "dropped_out_of_scope": dropped,
 				}
 				delta := asmCounters{"discovery_ok": 1, "ct_ok:" + h: 1, "ct_names:" + h: int64(len(names))}
+				ses.cov.set(asm.CoverageEmpty, "")
+				if len(names) > 0 {
+					ses.cov.set(asm.CoverageOK, "")
+				}
 				detail := fmt.Sprintf("domain=%s names=%d dropped=%d attempts=%d", h, len(names), dropped, attempts)
 				if len(names) == 0 {
 					if prev := s.asmBaselineCTNames(ctx, ses, h); prev > 0 {
@@ -993,7 +1028,20 @@ func (s *Server) toolASMDNS() actool.CoreTool {
 				recs, err := s.asmRT().lookups.DNS(ctx, h, qt)
 				empty := errors.Is(err, errASMNoData)
 				if err != nil && !empty {
+					ses.cov.fail(err, asmReasonProvider)
 					return nil, "name=" + h, nil, asmProviderErr(err)
+				}
+				// dns_resolve (A, AAAA) is empty only for a name that does not exist (NXDOMAIN): a name that answers without
+				// records of this type still exists, and this query did not ask for the other family (#378).
+				switch {
+				case empty:
+					ses.cov.set(asm.CoverageEmpty, "NXDOMAIN")
+				case len(recs) > 0:
+					ses.cov.set(asm.CoverageOK, "")
+				case ses.cov.is(asm.CheckDNS):
+					ses.cov.set(asm.CoveragePartial, "NODATA")
+				default:
+					ses.cov.set(asm.CoverageEmpty, "NODATA")
 				}
 				if recs == nil {
 					recs = []string{}
@@ -1052,6 +1100,7 @@ func (s *Server) toolASMWhois() actool.CoreTool {
 						return nil, "domain=" + h, nil, err
 					}
 					out["query"], out["rdap"] = h, frameJSON(f, "rdap", info)
+					ses.cov.set(asm.CoverageOK, "")
 					return out, "domain=" + h, asmCounters{"discovery_ok": 1}, nil
 				case "ip":
 					addr, err := netip.ParseAddr(strings.TrimSpace(a.Query))
@@ -1076,9 +1125,11 @@ func (s *Server) toolASMWhois() actool.CoreTool {
 					defer rel()
 					origin, oerr := lk.Origin(lctx, addr)
 					if oerr != nil && !errors.Is(oerr, errASMNoData) {
+						ses.cov.fail(oerr, asmReasonProvider)
 						return nil, "ip=" + addr.String(), nil, asmProviderErr(oerr)
 					}
 					out["query"], out["rdap"], out["origin"] = addr.String(), frameJSON(f, "rdap", info), frameJSON(f, "origin", origin)
+					ses.cov.set(asm.CoverageOK, "")
 					return out, "ip=" + addr.String(), asmCounters{"discovery_ok": 1}, nil
 				default:
 					n, err := asm.ParseASN(a.Query)
@@ -1133,6 +1184,7 @@ func (s *Server) asmRDAP(ctx context.Context, ses *asmSession, lctx context.Cont
 		return &asmRDAPInfo{}, nil
 	}
 	if err != nil {
+		ses.cov.fail(err, asmReasonProvider)
 		return nil, asmProviderErr(err)
 	}
 	return info, nil
@@ -1231,6 +1283,19 @@ func (s *Server) toolASMRecordAsset() actool.CoreTool {
 					return nil, detail, nil, refuse(asm.ReasonExcluded, "the host is excluded and is not recorded")
 				case asm.ReasonWindowClosed:
 					return nil, detail, nil, refuse(asm.ReasonWindowClosed, "the run window has ended")
+				}
+				// dns_resolve of the name (#378): the guard's one resolution. It cannot tell a name that does not exist from a
+				// failed lookup, so a name that did not resolve is failed, never empty. A name outside the seed domains, or one
+				// that resolves into the control plane, is out of scope for it.
+				switch {
+				case d.Reason == asm.ReasonResolveFailed:
+					ses.cov.set(asm.CoverageFailed, asm.ReasonResolveFailed)
+				case d.Reason == asm.ReasonControlPlane:
+					ses.cov.set(asm.CoverageOutOfScope, asm.ReasonControlPlane)
+				case len(d.Addrs) > 0 && (d.Allowed || ses.scope.IsUnderSeed(d.Host)):
+					ses.cov.set(asm.CoverageOK, "")
+				default:
+					ses.cov.set(asm.CoverageOutOfScope, asm.ReasonOutOfScope)
 				}
 				ips := []string{}
 				if d.Reason != asm.ReasonControlPlane { // a name that resolves into the control plane keeps no address
