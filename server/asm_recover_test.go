@@ -339,3 +339,32 @@ func TestASMRestartRecoversARunningRunOnce(t *testing.T) {
 		t.Fatalf("stale run after a second recovery: %+v", r)
 	}
 }
+
+// A running run whose recovery cannot be done (here its frozen prefixes are unreadable) still ends, as failed with
+// stop reason interrupted: never partial, never complete, so a schedule is never blocked and nothing looks covered.
+func TestASMRecoveryFailureEndsTheRunAsFailed(t *testing.T) {
+	f := newRunFixture(t, nil)
+	pg := f.s.m.pg
+	bg := context.Background()
+	w := f.window
+	run, err := pg.CreateASMRun(bg, db.ASMRun{ScheduleID: f.sched.ID, Status: db.ASMRunRunning, StartedAt: f.clock.Now(), WindowEnd: &w,
+		OwnedPrefixes: json.RawMessage(`["not-a-prefix"]`), Counters: json.RawMessage(`{"tool_calls":2}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nn asmNoNet
+	nn.install(f.s)
+	if ended, err := f.s.asmEndStaleRun(bg, run); err != nil || !ended {
+		t.Fatalf("end: ended=%v err=%v", ended, err)
+	}
+	if n := nn.n.Load(); n != 0 {
+		t.Fatalf("%d network operations or writes", n)
+	}
+	got := f.reload(run)
+	if got.Status != db.ASMRunFailed || got.StopReason != "interrupted" || got.Complete {
+		t.Fatalf("run: %+v", got)
+	}
+	if ended, err := f.s.asmEndStaleRun(bg, got); err != nil || ended {
+		t.Fatalf("second end: ended=%v err=%v", ended, err)
+	}
+}
