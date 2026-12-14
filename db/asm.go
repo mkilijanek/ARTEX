@@ -62,7 +62,9 @@ var asmRunStatuses = map[string]bool{
 }
 
 // ASMArtifactNames are the files of a run (ADR 6). baseline.json is a view generated on download, never stored.
-var ASMArtifactNames = []string{"actions.log", "assets.json", "findings.json", "changes.json", "summary.md"}
+// coverage.json (ADR 0022 section 2.1, #379) is the run's coverage manifest; a run without a coverage version (a
+// historical run) has none.
+var ASMArtifactNames = []string{"actions.log", "assets.json", "findings.json", "changes.json", "summary.md", "coverage.json"}
 
 // ErrASMNotFound is returned when a schedule, run or artifact does not exist.
 var ErrASMNotFound = errors.New("asm: not found")
@@ -576,7 +578,7 @@ func asmArtifactCap(name string) (int, bool) {
 	switch name {
 	case "actions.log":
 		return ASMActionsLogMaxBytes, true
-	case "assets.json", "findings.json", "changes.json", "summary.md":
+	case "assets.json", "findings.json", "changes.json", "summary.md", "coverage.json":
 		return ASMJSONArtifactMaxBytes, true
 	}
 	return 0, false

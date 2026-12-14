@@ -1514,7 +1514,8 @@ func (s *Server) toolASMFinish() actool.CoreTool {
 }
 
 // asmSummary composes summary.md. Every number and list is code; the model's narrative is the last section, labelled.
-func asmSummary(ses *asmSession, status, stop string, now time.Time, hasBase bool, r asm.Result, c asmCounters, narrative string) string {
+// cov is the run's coverage report (#379): its section follows the header; nil writes none.
+func asmSummary(ses *asmSession, status, stop string, now time.Time, hasBase bool, r asm.Result, c asmCounters, narrative string, cov *asmCoverageReport) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# ASM run %d: %s\n\n", ses.run.ID, ses.sched.Name)
 	fmt.Fprintf(&b, "- Status: %s", status)
@@ -1533,6 +1534,7 @@ func asmSummary(ses *asmSession, status, stop string, now time.Time, hasBase boo
 	}
 	asmSummaryCoverage(&b, r) // coverage version, coverage_missing and the unverified counts (#381)
 	b.WriteString("\n")
+	asmSummaryCoverageCounts(&b, cov) // entries per outcome, overall and per check (#379)
 	owned := 0
 	for _, a := range r.Assets {
 		if a.Ownership == asm.OwnershipOwned {
