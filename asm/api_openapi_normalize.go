@@ -48,6 +48,12 @@ type OfflineOpenAPILimits struct {
 	MaxSchemaNodes int // <= 20000
 	MaxRefs        int // <= 20000 reference resolutions
 	MaxRefDepth    int // <= 32 reference hops in one chain
+
+	// RejectOnBudget selects the #314 MVP policy "reject atomically": when any
+	// count budget or identity ceiling (operations, parameters, schema nodes,
+	// refs, ref depth, 64-segment or 4 KiB schema path) is exceeded, an error
+	// without content is returned instead of a truncated partial result.
+	RejectOnBudget bool
 }
 
 // DefaultOfflineOpenAPILimits returns the #314 initial hard ceilings.
@@ -320,6 +326,9 @@ func NormalizeOfflineOpenAPI(ctx context.Context, data []byte, limits OfflineOpe
 	}
 	if err := ctx.Err(); err != nil {
 		return OfflineOpenAPIResult{}, err
+	}
+	if limits.RejectOnBudget && (n.truncated || n.omissions["depth_limit"] > 0 || n.omissions["schema_path_unkeyable"] > 0) {
+		return OfflineOpenAPIResult{}, errors.New("offline OpenAPI exceeds processing limits")
 	}
 	codes := make([]string, 0, len(n.omissions))
 	for c := range n.omissions {
