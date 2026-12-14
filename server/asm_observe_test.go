@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http/httptest"
 	"net/netip"
 	"slices"
@@ -441,6 +442,41 @@ func TestASMObservationsParallelScans(t *testing.T) {
 	slices.Sort(got)
 	if fmt.Sprint(got) != "[203.0.113.10:22 203.0.113.10:443 203.0.113.10:80 203.0.113.20:80]" {
 		t.Fatalf("port_open rows %v", got)
+	}
+	if c := a.counters(); c[asmObservationWriteFailures] != 0 {
+		t.Fatalf("counters %v", c)
+	}
+}
+
+// A TLS sweep cut by the end of the window did not observe the accepted protocol set: the tls row keeps the certificate
+// fields of the completed handshake and leaves the protocols out.
+func TestASMObservationCutTLSSweepHasNoProtocols(t *testing.T) {
+	a := newASMActive(t, "")
+	a.record("www.asm-t.example")
+	var once sync.Once
+	a.s.asmRT().dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := a.nf.dial(ctx, network, addr)
+		if addr == "203.0.113.10:443" {
+			once.Do(func() { a.clock.set(a.window.Add(time.Second)) }) // the window ends during the first handshake
+		}
+		return c, err
+	}
+	out := a.mustOK(a.ctx, "asm_tls_inspect", `{"host":"www.asm-t.example"}`)
+	if out["stopped_early"] != asm.ReasonWindowClosed {
+		t.Fatalf("tls inspect %v", out)
+	}
+	rows := a.observations()
+	var tl []asmObsRow
+	for _, r := range rows {
+		if r.Kind == "tls" {
+			tl = append(tl, r)
+		}
+	}
+	if len(tl) != 1 || tl[0].Fields["fingerprint"] == nil || tl[0].Fields["not_after"] == nil {
+		t.Fatalf("tls rows %+v", tl)
+	}
+	if _, ok := tl[0].Fields["protocols"]; ok {
+		t.Fatalf("a cut sweep stored protocols: %v", tl[0].Fields)
 	}
 	if c := a.counters(); c[asmObservationWriteFailures] != 0 {
 		t.Fatalf("counters %v", c)

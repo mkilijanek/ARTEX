@@ -942,11 +942,16 @@ func (s *Server) toolASMTLSInspect() actool.CoreTool {
 				if err != nil {
 					return nil, detail, nil, err
 				}
-				// Durable observation (#384): the digest, expiry, accepted protocols and SAN count; no certificate text.
+				// Durable observation (#384): the digest, expiry, accepted protocols and SAN count; no certificate text. A sweep
+				// cut before every version was tried (window, rate wait, cancellation) did not observe the accepted set, so the
+				// protocols are left out; the certificate fields come from a completed handshake and stay.
+				tlsFields := map[string]any{"fingerprint": info.Fingerprint, "not_after": info.NotAfter.Format(time.RFC3339),
+					"san_count": min(len(leaf.DNSNames)+len(leaf.IPAddresses), 10000)}
+				if stop == "" && ctx.Err() == nil {
+					tlsFields["protocols"] = slices.Clone(protocols)
+				}
 				obsDelta := s.asmRecordObservations(ctx, ses, "asm_tls_inspect", seen, []db.ASMObservationInput{{
-					Asset: asmObsAsset(rec), Endpoint: asmObsEndpoint(tg.d.Checked, a.Port), Kind: "tls",
-					Fields: map[string]any{"fingerprint": info.Fingerprint, "not_after": info.NotAfter.Format(time.RFC3339),
-						"protocols": slices.Clone(protocols), "san_count": min(len(leaf.DNSNames)+len(leaf.IPAddresses), 10000)},
+					Asset: asmObsAsset(rec), Endpoint: asmObsEndpoint(tg.d.Checked, a.Port), Kind: "tls", Fields: tlsFields,
 				}})
 				var chainNames []string
 				for _, c := range chain[:min(len(chain), asmChainMax)] {
