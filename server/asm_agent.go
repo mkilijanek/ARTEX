@@ -620,7 +620,7 @@ func asmStr(s string, maxRunes int) string { return asmOneLine(asmClean(s, 4*max
 
 func (s *Server) toolASMContext() actool.CoreTool {
 	return asmTool("asm_get_context",
-		"Read what this ASM run knows: the scope (seed domains, owned networks and ASNs, exclusions), the limits, the end of the run window, whether this is the first run, the counts of the baseline and of what you recorded so far. No parameters; only the run of this conversation can be read. Call it first.",
+		"Read what this ASM run knows: the scope (seed domains, owned networks and ASNs, exclusions), the limits, the end of the run window and the seconds left in it, the estimated seconds of one port scan, whether this is the first run, the counts of the baseline and of what you recorded so far. No parameters; only the run of this conversation can be read. Call it first.",
 		objSchema(map[string]any{}),
 		false, // sequential
 		func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
@@ -661,15 +661,21 @@ func (s *Server) toolASMContext() actool.CoreTool {
 				}
 				budget := ses.limits.RunMaxToolCalls
 				left := int64(budget) - c["tool_calls"]
+				rt := s.asmRT()
+				now := rt.clock.Now()
+				parallel := cap(rt.scanSlot(ses))
 				out := map[string]any{
-					"run":      map[string]any{"id": ses.run.ID, "status": ses.run.Status, "started_at": ses.run.StartedAt.UTC().Format(time.RFC3339), "window_end": windowEnd, "first_run": !hasBase},
-					"schedule": map[string]any{"name": ses.sched.Name, "summary_language": ses.sched.SummaryLanguage},
+					"run": map[string]any{"id": ses.run.ID, "status": ses.run.Status, "started_at": ses.run.StartedAt.UTC().Format(time.RFC3339), "window_end": windowEnd, "first_run": !hasBase,
+						"now": now.UTC().Format(time.RFC3339), "window_left_seconds": asmWindowLeft(ses, now)},
+					// the cost of one asm_port_scan, so the agent can plan the scans that end inside the window (#338)
+					"port_scan": asmPortScanHint(sc, ses.limits, asmFilteredProbe(), parallel, rt.scanConnectTimeout()),
+					"schedule":  map[string]any{"name": ses.sched.Name, "summary_language": ses.sched.SummaryLanguage},
 					"scope": map[string]any{
 						"seed_domains": sc.SeedDomains, "owned_cidrs": ownedShown, "owned_cidr_count": len(owned), "owned_asns": asns, "sensitive_path_count": len(sc.SensitivePaths),
 						"frozen_asn_prefixes": len(parseASMPrefixList(ses.run.OwnedPrefixes)),
 						"exclusions":          map[string]any{"domains": sc.Exclusions.Domains, "cidrs": exCIDRs, "ips": exIPs},
 					},
-					"limits":        map[string]any{"rps_per_host": ses.limits.RPSPerHost, "rps_global": ses.limits.RPSGlobal, "parallel_scans": cap(s.asmRT().scanSlot(ses)), "run_max_tool_calls": budget, "tool_calls_left": left},
+					"limits":        map[string]any{"rps_per_host": ses.limits.RPSPerHost, "rps_global": ses.limits.RPSGlobal, "parallel_scans": parallel, "run_max_tool_calls": budget, "tool_calls_left": left},
 					"baseline":      map[string]any{"first_run": !hasBase, "assets": len(base.Assets), "findings": len(base.Findings), "page_size": asmBaselinePage},
 					"recorded":      map[string]any{"assets": len(cur.Assets), "findings": len(cur.Findings)},
 					"active_probes": "port scan, service banner, TLS handshake, HTTP fingerprint and sensitive path check run only against recorded hosts that are provably inside the owned networks, at the configured rate; discovery itself is passive (no brute force, no wordlist, no name guessing)",
