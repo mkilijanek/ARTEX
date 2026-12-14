@@ -372,6 +372,9 @@ func TestASMCoverageDiffFilteredHostClosesNothing(t *testing.T) {
 func TestASMCoverageDiffRunnerRunsCarryTheMarker(t *testing.T) {
 	f := newRunFixture(t, nil)
 	pg := f.s.m.pg
+	// Run 1: every tool call records its attempt (#378), so a run without coverage is one whose coverage writes stored
+	// nothing (a writer that keeps no row and reports no failure). Its manifest is missing: fail closed (ADR 0022 C4).
+	f.s.asmRT().recordCov = func(context.Context, int64, asm.CoverageEntry) error { return nil }
 	f.drive(f.finishing())
 	r1 := f.mustRun(ASMRunRequest{})
 	if v, err := pg.ASMRunCoverageVersion(context.Background(), r1.ID); err != nil || v != asm.DiffCoverageVersion {
@@ -387,22 +390,18 @@ func TestASMCoverageDiffRunnerRunsCarryTheMarker(t *testing.T) {
 		t.Fatalf("changes.json coverage_error %q", ch.CoverageError)
 	}
 
-	f.drive(func(ctx context.Context, c *db.Conversation) error {
-		run, err := pg.ASMRunForConversation(ctx, c.ID)
-		if err != nil {
-			return err
-		}
-		for _, h := range []string{"www.asm-t.example", "cdn.asm-t.example"} {
-			if err := pg.RecordASMCoverage(ctx, run.ID, asm.CoverageEntry{Check: asm.CheckDNS, Target: h, Outcome: asm.CoverageOK}); err != nil {
-				return err
-			}
-		}
-		return f.finishing()(ctx, c)
-	})
+	// Run 2: the tool calls record their coverage; the run has a manifest and completes.
+	f.s.asmRT().recordCov = nil
+	f.drive(f.finishing())
 	r2 := f.mustRun(ASMRunRequest{})
 	m, err := pg.ASMRunCoverage(context.Background(), r2.ID)
-	if err != nil || len(m.Entries) != 2 {
-		t.Fatalf("manifest %+v, %v; want the two recorded entries", m, err)
+	if err != nil || len(m.Entries) == 0 {
+		t.Fatalf("manifest %+v, %v; want the entries the tool calls recorded", m, err)
+	}
+	for _, h := range []string{"www.asm-t.example", "cdn.asm-t.example"} {
+		if o, ok := m.Outcome(asm.CheckDNS, h); !ok || o != asm.CoverageOK {
+			t.Fatalf("dns_resolve %s: %q %v; manifest %+v", h, o, ok, m.Entries)
+		}
 	}
 	if r2.Status != db.ASMRunComplete || !r2.Complete {
 		t.Fatalf("run with coverage: %+v", r2)

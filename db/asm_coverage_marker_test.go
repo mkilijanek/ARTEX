@@ -75,3 +75,44 @@ func TestStartASMRunMarkerFailureRollsBack(t *testing.T) {
 		t.Fatalf("start after the failure: %v", err)
 	}
 }
+
+// Recording coverage never marks a run: a historical run (no marker) stays version 0 however much coverage is written
+// for it, and its bound is still enforced, counted from its rows.
+func TestRecordASMCoverageNeverWritesTheMarker(t *testing.T) {
+	d := apiTestDB(t, "covmarkwrite")
+	sid := apiTestSchedule(t, d, "covmarkwrite")
+	ctx := context.Background()
+	legacy, err := d.CreateASMRun(ctx, ASMRun{ScheduleID: sid, Status: ASMRunRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"a.example.test", "b.example.test"} {
+		if err := d.RecordASMCoverage(ctx, legacy.ID, asm.CoverageEntry{Check: asm.CheckDNS, Target: target, Outcome: asm.CoverageOK}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if v, err := d.ASMRunCoverageVersion(ctx, legacy.ID); err != nil || v != 0 {
+		t.Fatalf("a historical run with coverage written: version %d, %v; want 0", v, err)
+	}
+	if m, err := d.ASMRunCoverage(ctx, legacy.ID); err != nil || len(m.Entries) != 2 {
+		t.Fatalf("manifest %+v, %v; want two entries", m, err)
+	}
+	coverageBulkRows(t, d, legacy.ID, asm.MaxCoverageEntries-2)
+	err = d.RecordASMCoverage(ctx, legacy.ID, asm.CoverageEntry{Check: asm.CheckDNS, Target: "c.example.test", Outcome: asm.CoverageOK})
+	if !errors.Is(err, ErrASMCoverageFull) {
+		t.Fatalf("a new pair of a full historical run: %v, want ErrASMCoverageFull", err)
+	}
+	if v, _ := d.ASMRunCoverageVersion(ctx, legacy.ID); v != 0 {
+		t.Fatalf("the full historical run was marked: version %d", v)
+	}
+}
+
+// coverageBulkRows inserts n pairs of one ok attempt each and leaves the run's counter row alone (none for a
+// historical run).
+func coverageBulkRows(t *testing.T, d *DB, runID int64, n int) {
+	t.Helper()
+	if _, err := d.Exec(`INSERT INTO asm_run_coverage(run_id, check_name, target, outcome, observed, attempts)
+SELECT $1, 'bulk', 'h' || g || '.example.test', 'ok', true, '[{"seq":1,"outcome":"ok"}]'::jsonb FROM generate_series(1, $2) g`, runID, n); err != nil {
+		t.Fatal(err)
+	}
+}
