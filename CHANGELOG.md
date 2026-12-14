@@ -4,6 +4,20 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: durable, schedule-scoped ASM assets, endpoints and observations (#383, Refs #246, Refs #362)
+
+- Migration `5015_asm_inventory.sql` (downgrade-safe: yes; the number is provisional and is renumbered to the next free
+  `50xx` at the final rebase): `asm_assets`, `asm_endpoints` and `asm_observations`. Keys are the digests of
+  `asm.AssetKey` and `asm.EndpointKey`; every primary key starts with the schedule and every foreign key between the
+  tables (and to `asm_runs`) is composite, so the database refuses a row that points into another schedule. Asset
+  classification (ownership, third party, external hosting) and observed facts are separate columns; an observation's
+  `basis` is `observed` or, for `service_hint` (a service guessed from the port number), `inferred`. Observation fields
+  are a fixed allow-list per kind, at most 1024 bytes; raw values stay behind the evidence reference. Deleting a run
+  removes only its observations. Drop recipe `rollback-drop-5015.sql`; see `docs/schema-upgrade.md`.
+- `db/asm_inventory.go` is the storage layer only (no route, no network access): `RecordASMObservation` upserts the asset
+  and endpoint and inserts the observation in one transaction; an exact replay is a no-op, other content under the same
+  key is rejected, first/last seen only move outwards and an out-of-order delivery never rolls the classification back.
+
 ### Added: scanner-side partial API inventory from the authorized ASM scan lifecycle (#322, Refs #314, Refs #328)
 
 - `asm_http_fingerprint` (the root request) and `asm_path_check` now derive sanitized API metadata from the response they

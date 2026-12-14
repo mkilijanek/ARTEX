@@ -613,6 +613,31 @@ run, case, cohort, repetition, attempt and metric, `value` NULL when there is no
 - **Number.** `5011` was the next free number on `main` after `5010`; no open pull request carried a migration when it was
   chosen (checked with `gh pr list`).
 
+### Migration 5015 (ASM asset, endpoint and observation tables)
+
+`db/migrations/5015_asm_inventory.sql` (first line `-- downgrade-safe: yes: three new tables, ...`) adds the durable
+inventory of issue #383 (ADR 0022 decision 4): `asm_assets`, `asm_endpoints` and `asm_observations`. The number is
+provisional: migration numbers are not reserved, and it is renumbered to the next free `50xx` at its final rebase.
+
+- **Downgrade-safe: yes.** A binary that does not ship `5015` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5015`; it ignores the tables. No existing table or column changes.
+- **Ledger.** Seventeen rows after a start, ending with `5015`. The reference catalog has the three tables with their
+  constraints and indexes (88 tables).
+- **Scope.** Every primary key starts with `schedule_id`; every foreign key between the tables is composite, and the
+  observation's run reference `(run_id, schedule_id)` uses the index `asm_api_runs_scope_uq` of `5012`. Deleting a
+  schedule cascades through all of them. Deleting a run removes only that run's observations; assets and endpoints keep
+  their first/last seen history.
+- **Evidence and assumption.** Asset classification (`ownership`, `third_party`, `external_hosting`) is the server's
+  assessment and follows the newest observation; `first_seen`/`last_seen` only move outwards. An observation's `basis`
+  is fixed by its kind (`inferred` only for `service_hint`). `fields` is an allow-listed JSON object (at most 1024 bytes
+  from the write path, 2048 bytes by CHECK); raw values are never stored.
+- **Archive.** The tables are not part of a task archive.
+- **Drop recipe (destructive for the asset inventory).** `db/testdata/upgrade/rollback-drop-5015.sql` acts only when
+  `5015` is the newest fork migration under its shipped name and drops the three tables and the ledger row in one
+  transaction. Run it **first** of all the recipes (before `rollback-drop-5012.sql`); the others refuse while `5015` is
+  recorded. Loss: the assets, endpoints and observations; schedules, runs, artifacts and the API inventory are
+  untouched. Tested by `TestMigrationASMInventoryDropRecipeIsGuardedAndReversible`.
+
 ### Migration 5012 (ASM API inventory tables)
 
 `db/migrations/5012_asm_api_inventory.sql` (first line `-- downgrade-safe: yes: eight new tables, one unique index on
@@ -660,7 +685,7 @@ The tables hold sanitized identity metadata and opaque evidence references only.
 - **Archive.** The tables are not part of a task archive.
 - **Drop recipe (destructive for the API inventory).** `db/testdata/upgrade/rollback-drop-5012.sql` acts only when `5012` is
   the newest fork migration under its shipped name and drops the eight tables, the index and the ledger row in one
-  transaction. Run it **first** of all the recipes (before `rollback-drop-5011.sql`); the others refuse while `5012` is
+  transaction. Run it after `rollback-drop-5015.sql` and before `rollback-drop-5011.sql`; the others refuse while `5012` is
   recorded. Loss: the inventory and its revision history; schedules, runs and artifacts are untouched. Tested by
   `TestMigrationAPIInventoryDropRecipeIsGuardedAndReversible`.
 - **Number.** `5012` was the next free number on `main` after `5011`; no open pull request carried a migration when it was
