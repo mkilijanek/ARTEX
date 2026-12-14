@@ -259,7 +259,7 @@ func TestASMAPIInventoryCanonicalExport(t *testing.T) {
 	if err := json.Unmarshal(w1.Body.Bytes(), &c); err != nil {
 		t.Fatal(err)
 	}
-	if c.Schema != apiCanonicalSchema || c.SchemaVersion != 2 || c.ScheduleID != f.a || len(c.Selection) != 0 || !c.Partial || len(c.Limitations) == 0 {
+	if c.Schema != apiCanonicalSchema || c.SchemaVersion != 3 || c.ScheduleID != f.a || len(c.Selection) != 0 || !c.Partial || len(c.Limitations) == 0 {
 		t.Fatalf("envelope = %+v", c)
 	}
 	// Lossless: every stored record, the operation without an origin included (unknown, not guessed).
@@ -540,6 +540,8 @@ func TestAPIInventoryCanonicalClaims(t *testing.T) {
 	rows := []asm.APISchemaClaim{
 		doc(p, "import-x", "d2", "type", "integer"), doc(p, "import-x", "d2", "requiredness", "required"),
 		doc(p, "import-x", "d2", "constraint", "nullable"), doc(p, "import-x", "d2", "media_type", "application/json"),
+		doc(p, "import-x", "d2", "format", "int64"), doc(p, "import-x", "d2", "constraint", "read_only"),
+		doc(p, "import-x", "d2", "constraint", "has_pattern"), doc(p, "import-x", "d2", "constraint", "min_length=3"),
 		obs(p, "scan-b", "type", "number", "medium"), obs(p, "scan-a", "type", "number", "high"), obs(p, "scan-a", "media_type", "application/json", "high"),
 		doc(q, "spec-a", "a1", "type", "string"), doc(q, "spec-b", "b1", "type", "integer"),
 		doc(q, "spec-a", "a1", "requiredness", "required"), doc(q, "spec-b", "b1", "requiredness", "optional"),
@@ -556,6 +558,12 @@ func TestAPIInventoryCanonicalClaims(t *testing.T) {
 		return string(b)
 	}
 	none := `{"status":"not_exported","conflict":false,"claims":[]}`
+	// The format and the presence flags (schema version 3); a bound constraint (min_length=3) has no export slot.
+	flag := func(v string) string {
+		return `{"status":"claimed","conflict":false,"claims":[{"value":"` + v + `","provenance":"documented","confidence":"high","source_id":"import-x","revision_id":"d2"}]}`
+	}
+	noFlags := `,"deprecated":` + none + `,"read_only":` + none + `,"write_only":` + none + `,"unique_items":` + none + `,"has_pattern":` + none +
+		`,"has_enum":` + none + `,"has_default":` + none
 	want := map[string]string{
 		p: `{"requiredness":"required",` +
 			`"type":{"status":"claimed","conflict":false,"claims":[{"value":"integer","provenance":"documented","confidence":"high","source_id":"import-x","revision_id":"d2"},` +
@@ -563,14 +571,17 @@ func TestAPIInventoryCanonicalClaims(t *testing.T) {
 			`"requiredness_claims":{"status":"claimed","conflict":false,"claims":[{"value":"required","provenance":"documented","confidence":"high","source_id":"import-x","revision_id":"d2"}]},` +
 			`"media_type":{"status":"claimed","conflict":false,"claims":[{"value":"application/json","provenance":"documented","confidence":"high","source_id":"import-x","revision_id":"d2"},` +
 			`{"value":"application/json","provenance":"observed","confidence":"high","source_id":"scan-a"}]},` +
-			`"nullable":{"status":"claimed","conflict":false,"claims":[{"value":"nullable","provenance":"documented","confidence":"high","source_id":"import-x","revision_id":"d2"}]}}`,
+			`"nullable":{"status":"claimed","conflict":false,"claims":[{"value":"nullable","provenance":"documented","confidence":"high","source_id":"import-x","revision_id":"d2"}]},` +
+			`"format":` + flag("int64") + `,"deprecated":` + none + `,"read_only":` + flag("read_only") + `,"write_only":` + none +
+			`,"unique_items":` + none + `,"has_pattern":` + flag("has_pattern") + `,"has_enum":` + none + `,"has_default":` + none + `}`,
 		q: `{"requiredness":"unknown",` +
 			`"type":{"status":"claimed","conflict":true,"claims":[{"value":"string","provenance":"documented","confidence":"high","source_id":"spec-a","revision_id":"a1"},` +
 			`{"value":"integer","provenance":"documented","confidence":"high","source_id":"spec-b","revision_id":"b1"}]},` +
 			`"requiredness_claims":{"status":"claimed","conflict":true,"claims":[{"value":"required","provenance":"documented","confidence":"high","source_id":"spec-a","revision_id":"a1"},` +
 			`{"value":"optional","provenance":"documented","confidence":"high","source_id":"spec-b","revision_id":"b1"}]},` +
-			`"media_type":` + none + `,"nullable":` + none + `}`,
-		r: `{"requiredness":"not_exported","type":` + none + `,"requiredness_claims":` + none + `,"media_type":` + none + `,"nullable":` + none + `}`,
+			`"media_type":` + none + `,"nullable":` + none + `,"format":` + none + noFlags + `}`,
+		r: `{"requiredness":"not_exported","type":` + none + `,"requiredness_claims":` + none + `,"media_type":` + none + `,"nullable":` + none +
+			`,"format":` + none + noFlags + `}`,
 	}
 	for id, w := range want {
 		if g := got(id); g != w {
@@ -599,8 +610,8 @@ func apiSchemaOf(v any) map[string]any {
 	return s
 }
 
-// The exports carry the stored claims (#323/#324): an import's documented types and requiredness (of its latest revision),
-// a scan's observed types as observed only, never a bound, format or document value; the canonical JSON is deterministic;
+// The exports carry the stored claims (#323/#324): an import's documented types, requiredness, formats and presence flags
+// (of its latest revision), a scan's observed types as observed only, never a bound or document value; the canonical JSON is deterministic;
 // the OpenAPI document round-trips through the offline importer with the documented types and requiredness; the SVG has
 // no claim.
 func TestASMAPIInventoryExportsCarryClaims(t *testing.T) {
@@ -666,7 +677,8 @@ func TestASMAPIInventoryExportsCarryClaims(t *testing.T) {
 			t.Fatalf("GET %s = %d, deterministic %v: %s", p, w1.Code, w1.Body.String() == w2.Body.String(), w1.Body)
 		}
 		low := strings.ToLower(w1.Body.String())
-		for _, bad := range []string{strings.ToLower(asmImportSentinel), strings.ToLower(apiInvSentinel), "max_length", "=77", "uuid", `"format"`} {
+		// Since schema version 3 an allowlisted format (uuid) and the presence flags are exported; a bound never is.
+		for _, bad := range []string{strings.ToLower(asmImportSentinel), strings.ToLower(apiInvSentinel), "max_length", "=77"} {
 			if strings.Contains(low, bad) {
 				t.Errorf("GET %s holds %q", p, bad)
 			}
@@ -700,10 +712,16 @@ func TestASMAPIInventoryExportsCarryClaims(t *testing.T) {
 		"request||path|itemId|| type": "claimed[documented:string:high]",
 		"response|200|body||" + asmClaimsJSON + "|note nullable": "claimed[documented:nullable:high]",
 		"response|200|body||" + asmClaimsJSON + "|bad type":      "not_exported[]",
-		"specX q type":     "claimed[documented:string:medium]",
-		"specX q required": "not_exported",
-		"obsX q type":      "claimed[observed:boolean:low]",
-		"obsX q required":  "not_exported",
+		"specX q type":                       "claimed[documented:string:medium]",
+		"specX q format":                     "claimed[documented:uuid:medium]",
+		"obsX q format":                      "not_exported[]",
+		"request||query|limit|| has_default": "claimed[documented:has_default:high]",
+		"request||query|limit|| has_pattern": "not_exported[]",
+		"response|200|body||" + asmClaimsJSON + "|note has_pattern": "claimed[documented:has_pattern:high]",
+		reqID + " has_enum": "claimed[documented:has_enum:high]",
+		"specX q required":  "not_exported",
+		"obsX q type":       "claimed[observed:boolean:low]",
+		"obsX q required":   "not_exported",
 	} {
 		i := strings.LastIndex(name, " ")
 		key, kind := name[:i], name[i+1:]
@@ -712,7 +730,8 @@ func TestASMAPIInventoryExportsCarryClaims(t *testing.T) {
 			t.Errorf("%s: not exported", key)
 			continue
 		}
-		got := map[string]string{"type": vals(s.Type), "media": vals(s.MediaType), "nullable": vals(s.Nullable), "required": s.Requiredness}[kind]
+		got := map[string]string{"type": vals(s.Type), "media": vals(s.MediaType), "nullable": vals(s.Nullable), "required": s.Requiredness,
+			"format": vals(s.Format), "has_default": vals(s.HasDefault), "has_pattern": vals(s.HasPattern), "has_enum": vals(s.HasEnum)}[kind]
 		if got != want {
 			t.Errorf("%s: %s, want %s", name, got, want)
 		}
@@ -734,11 +753,11 @@ func TestASMAPIInventoryExportsCarryClaims(t *testing.T) {
 		s := apiSchemaOf(get["parameters"].([]any)[0])
 		switch get["x-artex-id"] {
 		case specOps[0]:
-			if s["type"] != "string" || s["x-artex-observed-types"] != nil {
+			if s["type"] != "string" || s["format"] != "uuid" || s["x-artex-observed-types"] != nil {
 				t.Errorf("%s spec parameter schema %v", p, s)
 			}
 		default:
-			if _, typed := s["type"]; typed || fmt.Sprint(s["x-artex-observed-types"]) != "[boolean]" {
+			if _, typed := s["type"]; typed || s["format"] != nil || fmt.Sprint(s["x-artex-observed-types"]) != "[boolean]" {
 				t.Errorf("%s observed parameter schema %v", p, s)
 			}
 		}
@@ -751,6 +770,9 @@ func TestASMAPIInventoryExportsCarryClaims(t *testing.T) {
 		t.Fatal(err)
 	}
 	apiOpenAPIWalk(t, imp, "$")
+	if !strings.Contains(bodies[paths[1]], `"x-artex-documented-constraints":["has_default"]`) {
+		t.Errorf("the documented presence flag of the limit parameter is not in the OpenAPI document: %s", bodies[paths[1]])
+	}
 	rt, err := asm.NormalizeOfflineOpenAPI(ctx, []byte(bodies[paths[1]]), asm.DefaultOfflineOpenAPILimits(), mapping,
 		asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy})
 	if err != nil {
@@ -758,7 +780,7 @@ func TestASMAPIInventoryExportsCarryClaims(t *testing.T) {
 	}
 	got := map[string]string{}
 	node := func(n asm.OfflineOpenAPISchemaNode, required bool) string {
-		return fmt.Sprintf("%s %v nullable=%v required=%v", n.Status, n.Types, n.Nullable, required)
+		return fmt.Sprintf("%s %v nullable=%v required=%v format=%q flags=%v", n.Status, n.Types, n.Nullable, required, n.Format, n.Constraints)
 	}
 	for _, op := range rt.Operations {
 		for _, p := range op.Parameters {
@@ -788,12 +810,14 @@ func TestASMAPIInventoryExportsCarryClaims(t *testing.T) {
 	}
 	complete := asm.OfflineOpenAPIComplete
 	for k, want := range map[string]string{
-		"GET path itemId":                    complete + " [string] nullable=false required=true",
-		"POST path itemId":                   complete + " [string] nullable=false required=true",
-		"GET query limit":                    complete + " [integer] nullable=false required=false",
-		"GET 200 header x-rate-limit":        complete + " [integer] nullable=false required=true",
-		"GET 200 body " + asmClaimsJSON:      complete + " [object] nullable=false required=false",
-		"POST request body " + asmClaimsJSON: complete + " [object] nullable=false required=true",
+		"GET path itemId":  complete + ` [string] nullable=false required=true format="" flags=[]`,
+		"POST path itemId": complete + ` [string] nullable=false required=true format="" flags=[]`,
+		// has_default is exported as x-artex-documented-constraints only (the value is never stored), so it is lost by
+		// design on the way back: an extension is inert to the importer.
+		"GET query limit":                    complete + ` [integer] nullable=false required=false format="" flags=[]`,
+		"GET 200 header x-rate-limit":        complete + ` [integer] nullable=false required=true format="" flags=[]`,
+		"GET 200 body " + asmClaimsJSON:      complete + ` [object] nullable=false required=false format="" flags=[]`,
+		"POST request body " + asmClaimsJSON: complete + ` [object] nullable=false required=true format="" flags=[]`,
 	} {
 		if got[k] != want {
 			t.Errorf("round trip %s: %q, want %q", k, got[k], want)

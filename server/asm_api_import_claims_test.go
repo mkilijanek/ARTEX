@@ -77,22 +77,24 @@ func asmClaimsImportInput(t *testing.T, doc string, sid int64) db.APIRevisionInp
 
 const asmClaimsJSON = "application/json"
 
-// asmClaimsWant are the documented claims of asmClaimsDoc by parameter. A parameter not listed has none.
+// asmClaimsWant are the documented claims of asmClaimsDoc by parameter. A parameter not listed has none. Since
+// offline-openapi/2 a declared default, enum or pattern is claimed as its presence flag only (never its value), and the
+// maxLength bound is not claimed at all.
 var asmClaimsWant = map[string]string{
 	"request||path|itemId||":                               "requiredness=required,type=string",
-	"request||query|limit||":                               "type=integer",
+	"request||query|limit||":                               "constraint=has_default,type=integer",
 	"response|200|header|x-rate-limit||":                   "requiredness=required,type=integer",
 	"response|200|body||" + asmClaimsJSON + "|":            "media_type=application/json,type=object",
-	"response|200|body||" + asmClaimsJSON + "|id":          "media_type=application/json,requiredness=required,type=integer",
-	"response|200|body||" + asmClaimsJSON + "|note":        "constraint=nullable,media_type=application/json,requiredness=optional,type=string",
+	"response|200|body||" + asmClaimsJSON + "|id":          "constraint=has_default,constraint=has_enum,media_type=application/json,requiredness=required,type=integer",
+	"response|200|body||" + asmClaimsJSON + "|note":        "constraint=has_pattern,constraint=nullable,media_type=application/json,requiredness=optional,type=string",
 	"response|200|body||" + asmClaimsJSON + "|tags":        "media_type=application/json,requiredness=optional,type=array",
-	"response|200|body||" + asmClaimsJSON + "|tags.[]":     "media_type=application/json,type=string",
+	"response|200|body||" + asmClaimsJSON + "|tags.[]":     "constraint=has_default,media_type=application/json,type=string",
 	"response|200|body||" + asmClaimsJSON + "|loose.inner": "media_type=application/json,type=string",
 	"request||body||" + asmClaimsJSON + "|":                "media_type=application/json,requiredness=required,type=object",
-	"request||body||" + asmClaimsJSON + "|id":              "media_type=application/json,requiredness=required,type=integer",
-	"request||body||" + asmClaimsJSON + "|note":            "constraint=nullable,media_type=application/json,requiredness=optional,type=string",
+	"request||body||" + asmClaimsJSON + "|id":              "constraint=has_default,constraint=has_enum,media_type=application/json,requiredness=required,type=integer",
+	"request||body||" + asmClaimsJSON + "|note":            "constraint=has_pattern,constraint=nullable,media_type=application/json,requiredness=optional,type=string",
 	"request||body||" + asmClaimsJSON + "|tags":            "media_type=application/json,requiredness=optional,type=array",
-	"request||body||" + asmClaimsJSON + "|tags.[]":         "media_type=application/json,type=string",
+	"request||body||" + asmClaimsJSON + "|tags.[]":         "constraint=has_default,media_type=application/json,type=string",
 	"request||body||" + asmClaimsJSON + "|loose.inner":     "media_type=application/json,type=string",
 }
 
@@ -325,8 +327,13 @@ func TestOfflineImportStoresDocumentedClaims(t *testing.T) {
 	if !strings.Contains(dump, `"claim_kind":"requiredness"`) {
 		t.Fatalf("the sweep saw no claim row:\n%s", dump)
 	}
-	if strings.Contains(dump, strings.ToLower(asmImportSentinel)) || strings.Contains(dump, "max_length") || strings.Contains(dump, "has_") {
+	// Since offline-openapi/2 the presence flags has_pattern, has_enum and has_default are claimed (never their values); a
+	// bound (maxLength 77) is still never claimed, neither as a name nor as a value.
+	if strings.Contains(dump, strings.ToLower(asmImportSentinel)) || strings.Contains(dump, "max_length") || strings.Contains(dump, "=77") {
 		t.Fatalf("a document value or an unclaimed constraint is in the inventory:\n%s", dump)
+	}
+	if !strings.Contains(dump, `"claim_value":"has_pattern"`) || !strings.Contains(dump, `"claim_value":"has_enum"`) {
+		t.Fatalf("the presence flags were not stored:\n%s", dump)
 	}
 
 	// Replay: no row changes.
@@ -352,7 +359,7 @@ func TestOfflineImportStoresDocumentedClaims(t *testing.T) {
 	in2 := asmClaimsImportInput(t, asmClaimsDocRetyped, sid)
 	got2 := asmClaimsByKey(t, in2, asmClaimsRows(t, pg, sid, rid2))
 	for _, k := range []string{"response|200|body||" + asmClaimsJSON + "|id", "request||body||" + asmClaimsJSON + "|id"} {
-		if want := "media_type=application/json,requiredness=required,type=string"; got2[k] != want {
+		if want := "constraint=has_default,constraint=has_enum,media_type=application/json,requiredness=required,type=string"; got2[k] != want {
 			t.Errorf("retyped %s: %q, want %q", k, got2[k], want)
 		}
 	}

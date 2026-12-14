@@ -88,6 +88,7 @@ var oaFuzzSeeds = []string{
 	`{"openapi":"3.1.0","paths":{"/a/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],"post":{"requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/T"}}}},"responses":{"200":{"$ref":"#/components/responses/R"},"default":{"description":"d"}}}}},"components":{"schemas":{"T":{"type":["object","null"],"properties":{"t":{"$ref":"#/components/schemas/T"},"l":{"type":"array","items":{"$ref":"#/components/schemas/T"}}}}},"responses":{"R":{"description":"r","headers":{"X-A":{"schema":{"type":"integer"}}}}}}}`,
 	`{"openapi":"3.1.0","paths":{"/a":{"get":{"parameters":[{"$ref":"https://x.test/p"},{"name":"a","in":"query"},{"name":"a","in":"query"}],"responses":{"2XX":{"content":{"*/*":{"schema":{"oneOf":[{}]}}}}}}}}}`,
 	`{"openapi":"3.1.0","paths":{"/a":{"get":{"x":1}}},"paths":{}}`,
+	`{"openapi":"3.1.0","security":[{"k":[]}],"components":{"securitySchemes":{"k":{"type":"http","scheme":"bearer"}}},"paths":{"/a":{"get":{"security":[],"parameters":[{"name":"q","in":"query","schema":{"type":"string","format":"date-time","pattern":"x","enum":["x"],"default":"x","readOnly":true,"minLength":2}}]}}}}`,
 	"{\"openapi\":\"3.1.0\",\"paths\":{\"/\xff\":{}}}",
 }
 
@@ -137,8 +138,20 @@ func FuzzOfflineOpenAPIInvariants(f *testing.F) {
 		// Only fields the policy covers are checked; media types are not
 		// policy-filtered and may legitimately contain any safe text.
 		bad := func(s string) bool { return strings.Contains(strings.ToLower(s), "secret") }
+		// #323: a carried format is an allowlisted token and every constraint a presence flag (never a value).
+		tokens := func(n OfflineOpenAPISchemaNode) {
+			if n.Format != "" && !apiSchemaFormats[n.Format] {
+				t.Fatalf("format outside the allowlist: %q", n.Format)
+			}
+			for _, c := range n.Constraints {
+				if !apiSchemaFlagConstraints[c] || c == "nullable" {
+					t.Fatalf("constraint is not a presence flag: %q", c)
+				}
+			}
+		}
 		nodes := func(ns []OfflineOpenAPISchemaNode) {
 			for _, n := range ns {
+				tokens(n)
 				for _, seg := range n.Path {
 					if bad(seg.Name) {
 						t.Fatal("policy-suppressed property name emitted")
@@ -160,6 +173,7 @@ func FuzzOfflineOpenAPIInvariants(f *testing.F) {
 				bodies = append(bodies, rs.Bodies...)
 			}
 			for _, p := range ps {
+				tokens(p.Schema)
 				if bad(p.Name) {
 					t.Fatal("policy-suppressed parameter name emitted")
 				}
