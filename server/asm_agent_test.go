@@ -1054,9 +1054,5 @@ func TestASMToolPutsTheToolUseIDInTheContext(t *testing.T) {
 	if tool.IsConcurrencySafe(nil) {
 		t.Fatal("concurrent=false builds a concurrent tool")
 	}
-	for _, at := range (&Server{}).asmTools() {
-		if at.IsConcurrencySafe(nil) {
-			t.Fatalf("%s is concurrent in S1", at.Name())
-		}
-	}
+	// Which ASM tools are concurrent is TestASMToolConcurrencyFlags (#337).
 }

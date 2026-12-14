@@ -315,6 +315,71 @@ func (s *Server) asmSlot(ctx context.Context, ses *asmSession, key string) (func
 	return rel, nil
 }
 
+// ---- the scan slot (#337) -----------------------------------------------------------------------------------------
+
+// asmParallelScansMax is the highest number of scans of one run that run at once. It equals Norma's default
+// MaxConcurrency: more could not run at once anyway.
+const asmParallelScansMax = 10
+
+// asmParallelScans is the size of a run's scan slot: floor(rps_global / rps_per_host), clamped to [1,
+// asmParallelScansMax]. At the full per-host rate that many hosts fill the global bucket; more scans would only wait on
+// it and end in RATE_WAIT_TIMEOUT. ARTEX_ASM_PARALLEL_SCANS overrides it (the kill switch): a whole number is clamped
+// to [1, asmParallelScansMax], so 1 (or less) scans one host at a time; anything else keeps the computed value.
+func asmParallelScans(l asm.Limits) int {
+	return asmParseParallelScans(os.Getenv("ARTEX_ASM_PARALLEL_SCANS"), l)
+}
+
+func asmParseParallelScans(v string, l asm.Limits) int {
+	if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+		return max(1, min(n, asmParallelScansMax))
+	}
+	if !(l.RPSPerHost > 0) || !(l.RPSGlobal > 0) {
+		return 1
+	}
+	return max(1, min(int(l.RPSGlobal/l.RPSPerHost), asmParallelScansMax))
+}
+
+// scanSlot is the scan slot of a run: a buffered channel of asmParallelScans(limits) places, made at its first use, so
+// the environment switch applies to runs whose first scan (or asm_get_context) comes after it is set. A slot is dropped
+// only when it is idle, so a live run never gets a second one while a scan holds the first.
+func (rt *asmRuntime) scanSlot(ses *asmSession) chan struct{} {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.scanSlots == nil {
+		rt.scanSlots = map[int64]chan struct{}{}
+	}
+	ch := rt.scanSlots[ses.run.ID]
+	if ch == nil {
+		if len(rt.scanSlots) > 64 {
+			for id, c := range rt.scanSlots {
+				if len(c) == 0 && !rt.active[id] {
+					delete(rt.scanSlots, id)
+				}
+			}
+		}
+		ch = make(chan struct{}, asmParallelScans(ses.limits))
+		rt.scanSlots[ses.run.ID] = ch
+	}
+	return ch
+}
+
+// asmTakeScanSlot takes one place in the run's scan slot (ADR 0022 2.6: every parallel scan of a run goes through it).
+// It waits as long as ctx allows; the place must be released when the scan returns. The per-host and global rate
+// limits and the breaker still apply to every probe of the scan: the slot only bounds how many hosts are scanned at once.
+func (s *Server) asmTakeScanSlot(ctx context.Context, ses *asmSession) (func(), error) {
+	ch := s.asmRT().scanSlot(ses) // fetched under rt.mu, waited on without it
+	select {
+	case ch <- struct{}{}:
+	case <-ctx.Done():
+		return nil, errors.New("the scan was cancelled before it started")
+	}
+	if ctx.Err() != nil {
+		<-ch
+		return nil, errors.New("the scan was cancelled before it started")
+	}
+	return func() { <-ch }, nil
+}
+
 // asmWindowOpen reports whether the run window still allows a probe, by the runtime clock.
 func (s *Server) asmWindowOpen(ses *asmSession) bool {
 	return !ses.windowClosed(s.asmRT().clock.Now())
@@ -347,9 +412,9 @@ func asmPortOK(p int) bool { return p >= 1 && p <= 65535 }
 
 func (s *Server) toolASMPortScan() actool.CoreTool {
 	return asmTool("asm_port_scan",
-		"TCP connect scan of one recorded, owned host. The ports are the server's configured list (the most common service ports, then the custom ports of the scope): you cannot choose or add ports. Connect only: no raw packets, no payload. Open ports are stored on the asset. The scan is rate limited and may stop early when the run window or the rate limit does not allow more, or with stopped_early FILTERED when none of the first ports answers (a filtered host: the rest of the common ports is skipped, the custom ports are still probed); the answer says how many ports were scanned.",
+		"TCP connect scan of one recorded, owned host. The ports are the server's configured list (the most common service ports, then the custom ports of the scope): you cannot choose or add ports. Connect only: no raw packets, no payload. Open ports are stored on the asset. The scan is rate limited and may stop early when the run window or the rate limit does not allow more, or with stopped_early FILTERED when none of the first ports answers (a filtered host: the rest of the common ports is skipped, the custom ports are still probed); the answer says how many ports were scanned. Several asm_port_scan calls in one turn run in parallel (up to parallel_scans in asm_get_context); a host that drops packets is answered FILTERED after a few ports. Any other tool called in the same turn waits for the scans before it and holds back the calls after it, so record a host before scanning it and finish the run after the scans.",
 		objSchema(map[string]any{"host": strParam("a host you recorded with asm_record_asset")}, "host"),
-		false, // sequential
+		true, // concurrent across hosts, bounded by the run's scan slot (#337)
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			host, err := asmHostArg(in, nil)
 			if err != nil {
@@ -360,6 +425,13 @@ func (s *Server) toolASMPortScan() actool.CoreTool {
 				if err != nil {
 					return nil, detail, nil, err
 				}
+				// The scan slot bounds how many hosts of the run are scanned at once. A scan cut while it waits returns the
+				// detail of its target, so asmCall logs it as interrupted with its host, and counts no active probe.
+				release, err := s.asmTakeScanSlot(ctx, ses)
+				if err != nil {
+					return nil, detail, nil, err
+				}
+				defer release()
 				rt := s.asmRT()
 				ports := asmPortsToScan(ses.scope, ses.limits.TopPorts)
 				sctx, cancel := context.WithTimeout(ctx, asmScanMax)
