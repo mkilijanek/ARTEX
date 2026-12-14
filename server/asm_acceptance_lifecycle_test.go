@@ -401,16 +401,53 @@ func TestASMAcceptanceLifecycleTwoNativeRuns(t *testing.T) {
 	if maxParams(byRun[run2.ID]) != len(rootPs) || maxParams(byRun[run1.ID]) != len(params1[api+"/"]) {
 		t.Errorf("root revisions carry %d -> %d parameters, want %d -> %d", maxParams(byRun[run1.ID]), maxParams(byRun[run2.ID]), len(params1[api+"/"]), len(rootPs))
 	}
-	// The recorded change list of each run-2 revision, as the changes route answers it. Not asserted: on main a scan
-	// revision is never compared (see the PR: GAP for the "added_to_source" change of a native rescan).
-	for _, r := range byRun[run2.ID] {
-		path := "/api/asm/schedules/" + strconv.FormatInt(sid, 10) + "/api-inventory/sources/" + src + "/revisions/" + r.RevisionID + "/changes"
-		w := x.request(http.MethodGet, path, "")
-		if w.Code != http.StatusOK {
-			t.Fatalf("GET %s = %d", path, w.Code)
+	// The recorded change list of every revision, as the changes route answers it (#422, gap G1). Run 1 is the baseline:
+	// each of its revisions is no_baseline with no change. In run 2 each revision is compared with what the scan source
+	// observed in earlier runs: the root records exactly the new "region" field, the unchanged /v1/private nothing, the new
+	// /v1/orders its operation and every parameter; the missing /v1/items has no revision and nothing records a removal.
+	for _, r := range byRun[run1.ID] {
+		if status, _, items := asmLCChanges(t, x, sid, src, r.RevisionID); status != "no_baseline" || len(items) != 0 {
+			t.Errorf("run 1 revision %s: %q %+v, want no_baseline and no change", r.RevisionID, status, items)
 		}
-		t.Logf("run 2 revision seq=%d params=%d comparison=%q baseline=%q changes=%d", r.Seq, r.Parameters, r.Comparison, r.BaselineID,
-			len(asmLCItems(t, path, w.Body.String())))
+	}
+	want := map[string][]asm.APIRevisionChange{
+		root.ID:                    {{Kind: "added_to_source", Entity: "parameter", ID: rootPs[added[0]].ID, ParentID: root.ID}},
+		inv2[api+"/v1/private"].ID: nil,
+		orders.ID:                  {{Kind: "added_to_source", Entity: "operation", ID: orders.ID}},
+	}
+	for _, p := range asmLCParams(t, pg, sid, orders.ID) {
+		want[orders.ID] = append(want[orders.ID], asm.APIRevisionChange{Kind: "added_to_source", Entity: "parameter", ID: p.ID, ParentID: orders.ID})
+	}
+	ops2 := asmLCRevisionOps(t, pg, sid, src, run2.ID)
+	if len(ops2) != 3 {
+		t.Fatalf("run 2 revisions observed %d operations, want 3", len(ops2))
+	}
+	for rev, op := range ops2 {
+		w, ok := want[op]
+		if !ok {
+			t.Errorf("run 2 revision %s observed an unexpected operation %s", rev, op)
+			continue
+		}
+		status, row, got := asmLCChanges(t, x, sid, src, rev)
+		asmLCSortChanges(got)
+		asmLCSortChanges(w)
+		if status != "recorded" || row.Comparison != "compared" || row.BaselineID == "" || row.BaselineCoverage != "partial" ||
+			fmt.Sprint(got) != fmt.Sprint(w) {
+			t.Errorf("run 2 revision %s (%s): %q %+v changes %+v, want recorded %+v", rev, op, status, row, got, w)
+		}
+	}
+
+	// An identical third run records nothing.
+	x.advance(10 * time.Minute)
+	run3, _ := asmLCScan(t, x, calls...)
+	ops3 := asmLCRevisionOps(t, pg, sid, src, run3.ID)
+	if len(ops3) != 3 {
+		t.Fatalf("run 3 wrote %d revisions, want 3", len(ops3))
+	}
+	for rev := range ops3 {
+		if status, _, items := asmLCChanges(t, x, sid, src, rev); status != "recorded" || len(items) != 0 {
+			t.Errorf("identical run 3 revision %s: %q %+v", rev, status, items)
+		}
 	}
 	asmFXNoRemoval(t, x)
 	if hits := asmFXSweep(t, x.asmFixture, asmFXSentinel, asmFXMapKeyPfx); len(hits) != 0 {
@@ -859,4 +896,58 @@ func TestASMAcceptanceLifecycleSecretSweep(t *testing.T) {
 		}
 	}
 	x.assertOnlyInScope(t)
+}
+
+// asmLCChanges answers the changes route of one revision: its changes_status, the revision row and every change.
+func asmLCChanges(t *testing.T, x *asmFXFixture, sid int64, src, rev string) (string, db.APISourceRevisionRow, []asm.APIRevisionChange) {
+	t.Helper()
+	path := "/api/asm/schedules/" + strconv.FormatInt(sid, 10) + "/api-inventory/sources/" + src + "/revisions/" + rev + "/changes?limit=" + strconv.Itoa(db.APIListMax)
+	w := x.request(http.MethodGet, path, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d %s", path, w.Code, w.Body.String())
+	}
+	var p struct {
+		Items         []asm.APIRevisionChange `json:"items"`
+		Truncated     bool                    `json:"truncated"`
+		ChangesStatus string                  `json:"changes_status"`
+		Revision      db.APISourceRevisionRow `json:"revision"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &p); err != nil || p.Truncated {
+		t.Fatalf("GET %s: %v truncated=%v", path, err, p.Truncated)
+	}
+	return p.ChangesStatus, p.Revision, p.Items
+}
+
+func asmLCSortChanges(c []asm.APIRevisionChange) {
+	slices.SortFunc(c, func(a, b asm.APIRevisionChange) int {
+		if a.Entity != b.Entity {
+			return strings.Compare(a.Entity, b.Entity)
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+}
+
+// asmLCRevisionOps maps each revision a run wrote for the source to the single operation it observed (a scan writes one
+// revision per observed operation).
+func asmLCRevisionOps(t *testing.T, pg *db.DB, sid int64, src string, run int64) map[string]string {
+	t.Helper()
+	rows, err := pg.Query(`SELECT r.revision_id, o.operation_id FROM asm_api_source_revisions r
+JOIN asm_api_operation_observations o ON o.schedule_id = r.schedule_id AND o.source_id = r.source_id AND o.revision_id = r.revision_id
+WHERE r.schedule_id = $1 AND r.source_id = $2 AND r.run_id = $3`, sid, src, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var rev, op string
+		if err := rows.Scan(&rev, &op); err != nil {
+			t.Fatal(err)
+		}
+		if _, dup := out[rev]; dup {
+			t.Fatalf("revision %s observed more than one operation", rev)
+		}
+		out[rev] = op
+	}
+	return out
 }

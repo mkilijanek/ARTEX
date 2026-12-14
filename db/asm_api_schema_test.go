@@ -517,8 +517,8 @@ func TestAPISchemaClaimsPartialOrFailedSpecificationNeverRemoves(t *testing.T) {
 }
 
 // A scan source is partial only (it never declares complete coverage), so it has no complete baseline. Its observed type
-// unions still grow revision by revision: the field-level diff of an observation is anchored on the newest earlier
-// revision of the source, while the membership diff keeps its complete-only baseline (absence is never removal).
+// unions still grow revision by revision: the field-level diff and the membership diff (#422) of an observation are
+// anchored on the newest earlier kept revision of the source, and record additions only (absence is never removal).
 func TestAPISchemaPartialObservationSourceRecordsTypeGrowth(t *testing.T) {
 	d := apiTestDB(t, "apiclaimpartialobs")
 	ctx := context.Background()
@@ -530,7 +530,8 @@ func TestAPISchemaPartialObservationSourceRecordsTypeGrowth(t *testing.T) {
 		t.Fatalf("o1: %+v, %v", res.SchemaDiff, err)
 	}
 	res, err = d.IngestAPIRevision(ctx, apiClaimRevision(sid, "scan", "o2", "partial", "observation", 1, num))
-	if err != nil || res.Diff.Comparison != "initial" || res.SchemaDiff.Comparison != "compared" || res.SchemaDiff.BaselineID != "o1" ||
+	if err != nil || res.Diff.Comparison != "compared" || res.Diff.BaselineID != "o1" || len(res.Diff.Changes) != 0 ||
+		res.SchemaDiff.Comparison != "compared" || res.SchemaDiff.BaselineID != "o1" ||
 		len(res.SchemaDiff.Changes) != 1 || res.SchemaDiff.Changes[0].Kind != asm.APISchemaTypeUnionChanged || fmt.Sprint(res.SchemaDiff.Changes[0].Added) != "[number]" {
 		t.Fatalf("o2: membership %+v, schema %+v, %v", res.Diff, res.SchemaDiff, err)
 	}
@@ -546,10 +547,10 @@ func TestAPISchemaPartialObservationSourceRecordsTypeGrowth(t *testing.T) {
 			t.Fatalf("%s: %+v, %v", rev.RevisionID, res.SchemaDiff, err)
 		}
 	}
-	// No membership change was recorded against a partial anchor.
+	// The membership is the same in every revision, so no membership change was recorded against the partial anchor.
 	var n int
-	if err := d.QueryRow(`SELECT count(*) FROM asm_api_source_revisions WHERE schedule_id = $1 AND baseline_revision_id IS NOT NULL`, sid).Scan(&n); err != nil || n != 0 {
-		t.Errorf("%d revisions name a partial baseline (%v)", n, err)
+	if err := d.QueryRow(`SELECT count(*) FROM asm_api_revision_changes WHERE schedule_id = $1`, sid).Scan(&n); err != nil || n != 0 {
+		t.Errorf("%d membership changes recorded for an unchanged membership (%v)", n, err)
 	}
 	// A partial specification still compares with its complete baseline only.
 	spec := apiClaimRevision(sid, "spec", "s1", "partial", "specification", 1, str)

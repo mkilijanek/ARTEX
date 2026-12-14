@@ -322,8 +322,10 @@ func (s *Server) apiInvListRevisions(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// apiInvListChanges answers the recorded changes of one revision. When the retention removed the details of the revision
-// the list is empty and changes_status says the changes are unknown, so an empty list is never read as "nothing changed".
+// apiInvListChanges answers the recorded changes of one revision. changes_status (db.APISourceRevisionRow.ChangesStatus)
+// says what the list means: recorded only when the revision was compared with a baseline; no_baseline, incomparable or
+// unknown_details_pruned otherwise, so an empty list is never read as "nothing changed" (#422). The revision carries
+// baseline_coverage and baseline_details_pruned.
 func (s *Server) apiInvListChanges(w http.ResponseWriter, r *http.Request) {
 	pg, id, ok := s.apiInvSchedule(w, r)
 	if !ok {
@@ -335,10 +337,7 @@ func (s *Server) apiInvListChanges(w http.ResponseWriter, r *http.Request) {
 		apiInvFailure(w, err)
 		return
 	}
-	page := &apiInvPage{Revision: rev, ChangesStatus: "recorded"}
-	if rev.DetailsPruned {
-		page.ChangesStatus = "unknown_details_pruned"
-	}
+	page := &apiInvPage{Revision: rev, ChangesStatus: rev.ChangesStatus()}
 	s.apiInvListIn(w, r, pg, id, "changes", source+apiCursorSep2+revision, page, func(pg *db.DB, id int64, after string, limit int) (any, string, error) {
 		var cur db.APIChangeCursor
 		if after != "" {
