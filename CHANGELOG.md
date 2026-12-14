@@ -42,6 +42,23 @@ All notable changes to this project are documented in this file. The format is b
   `APISourceRevisionRow.PartialReason`. Not in the digest: stored revisions replay as no-ops. Drop recipe
   `rollback-drop-5014.sql` runs right after `rollback-drop-5015.sql`.
 
+### Added: durable discovery work items (#388, Refs #246, Refs #362)
+
+- Migration `5017_asm_discovery_work.sql` (downgrade-safe: yes; the next number after `5016`, ADR 0022 C10; it was `5019` until its final sync): table
+  `asm_discovery_work`, one row per (run, item), with a stable item identity, schedule and run attribution, the target,
+  the check type, the effective scope and policy revision, the lifecycle state (`planned`, `running`, `done`, `failed`,
+  `skipped`), a bounded retry policy (attempts and cap), the coverage outcome and an evidence reference (ADR 0022 C5);
+  table `asm_discovery_work_totals` keeps the run's accepted and truncated counts. Deleting a run cascades. Drop recipe
+  `rollback-drop-5017.sql` runs first of all recipes; see `docs/schema-upgrade.md`.
+- `asm.DurableWorkItem` and its transitions (`Claim`, `Settle`, `Interrupt`, `Skip`, `Truncate`); `db.EnqueueASMWork`,
+  `ClaimASMWork`, `SettleASMWork`, `RecoverASMWork`, `RetireStaleASMWork` and `ASMRunWork`. Enqueue is idempotent, a
+  restart resumes the pending items without repeating done ones, a settle of an older claim is fenced, items of another
+  revision are never claimed, and the cap is explicit item by item. No executor (#389).
+- Behaviour change of the discovery queue (#387): an `endpoint_probe` item is identified by `asm.EndpointKey` (#382), not
+  by `host:port`. It carries its `EndpointIdentity`, its target is derived as `ip:port` (a host name is no longer an
+  endpoint target), two virtual hosts on one ip:port are two items (the classifier still decides on the ip:port), and an
+  endpoint of another schedule is refused (`CROSS_SCHEDULE`).
+
 ### Added: durable, schedule-scoped ASM assets, endpoints and observations (#383, Refs #246, Refs #362)
 
 - Migration `5015_asm_inventory.sql` (downgrade-safe: yes; the next number after `5014`, ADR 0022 C10): `asm_assets`,

@@ -23,7 +23,7 @@ const (
 	WorkCTNames       WorkKind = "ct_names"       // certificate transparency names of a seed domain; target: the seed domain
 	WorkDNSResolve    WorkKind = "dns_resolve"    // DNS resolution of a name; target: the domain
 	WorkRDAPASN       WorkKind = "rdap_asn"       // RDAP lookup of an autonomous system; target: "AS<number>"
-	WorkEndpointProbe WorkKind = "endpoint_probe" // probe of one endpoint; target: "host:port" (net.JoinHostPort)
+	WorkEndpointProbe WorkKind = "endpoint_probe" // probe of one endpoint; target: "ip:port" (net.JoinHostPort) of its Endpoint
 )
 
 func (k WorkKind) valid() bool {
@@ -49,6 +49,8 @@ const (
 	PushCTNotSeed   = "CT_NOT_SEED"  // a ct_names item for a target that is not a seed domain (as asm_ct_lookup)
 	PushTruncated   = "TRUNCATED"    // the queue had accepted its cap of items: counted in Truncated
 	PushUnknownKind = "UNKNOWN_KIND" // not one of the five WorkKind values
+	// PushCrossSchedule: an endpoint_probe item whose endpoint identity belongs to another schedule than the queue's.
+	PushCrossSchedule = "CROSS_SCHEDULE"
 )
 
 // maxDiscoveryRefusals bounds the refused (kind, target) pairs a queue remembers (so that a re-push is answered
@@ -58,15 +60,32 @@ const (
 const maxDiscoveryRefusals = 4 * MaxToolCalls
 
 // WorkItem is one unit of discovery work. Origin is the Key of the item that produced it (empty for a seed item).
+//
+// An endpoint_probe item names its endpoint by Endpoint, the identity of #382 (schedule, asset key, IP, port,
+// transport, scheme and virtual host); its Target is derived from it as "ip:port" and is only what the classifier and
+// the gate check, not its identity (#388). Two virtual hosts on one ip:port are two items. Every other kind has a zero
+// Endpoint.
 type WorkItem struct {
-	Kind   WorkKind
-	Target string
-	Origin string
-	Depth  int
+	Kind     WorkKind
+	Target   string
+	Origin   string
+	Depth    int
+	Endpoint EndpointIdentity
 }
 
-// Key is the identity of the item: kind and canonical target. Two items with the same key are duplicates.
-func (w WorkItem) Key() string { return string(w.Kind) + ":" + w.Target }
+// Key is the identity of the item: kind and canonical target, or for an endpoint_probe item kind and asm.EndpointKey of
+// its endpoint. Two items with the same key are duplicates. The key of an endpoint_probe item whose endpoint is not
+// valid is the kind and the target with an "invalid" marker: such an item is never accepted (Push, NewDurableWork).
+func (w WorkItem) Key() string {
+	if w.Kind == WorkEndpointProbe {
+		k, err := EndpointKey(w.Endpoint)
+		if err != nil {
+			return string(w.Kind) + ":invalid:" + w.Target
+		}
+		return string(w.Kind) + ":" + k
+	}
+	return string(w.Kind) + ":" + w.Target
+}
 
 func (w WorkItem) String() string {
 	return fmt.Sprintf("%s@%d<-%s", w.Key(), w.Depth, w.Origin)
@@ -108,7 +127,48 @@ func normalizeWorkTarget(k WorkKind, t string) (string, bool) {
 	return "", false
 }
 
-// workLess is the order of Next: depth, then kind, then target.
+// normalizeWorkItem returns the canonical form of it for a queue or a durable plan of schedule scheduleID, or a refusal
+// reason (PushUnknownKind, ReasonInvalidTarget, PushCrossSchedule). An endpoint_probe item needs a valid Endpoint of
+// that schedule (EndpointKey accepts it); its IP is unmapped, its virtual host normalized and its Target derived as
+// "ip:port" (a Target the caller gave must name the same ip:port). Any other kind needs a zero Endpoint.
+func normalizeWorkItem(it WorkItem, scheduleID int64) (WorkItem, string) {
+	if !it.Kind.valid() {
+		return it, PushUnknownKind
+	}
+	if it.Kind != WorkEndpointProbe {
+		if it.Endpoint != (EndpointIdentity{}) {
+			return it, ReasonInvalidTarget
+		}
+		t, ok := normalizeWorkTarget(it.Kind, it.Target)
+		if !ok {
+			return it, ReasonInvalidTarget
+		}
+		it.Target = t
+		return it, ""
+	}
+	e := it.Endpoint
+	if _, err := EndpointKey(e); err != nil {
+		return it, ReasonInvalidTarget
+	}
+	if e.ScheduleID != scheduleID {
+		return it, PushCrossSchedule
+	}
+	e.IP = e.IP.Unmap()
+	if e.VHost != "" {
+		e.VHost, _ = identityHost(e.VHost) // EndpointKey accepted it
+	}
+	t := net.JoinHostPort(e.IP.String(), strconv.Itoa(e.Port))
+	if it.Target != "" {
+		if given, ok := normalizeWorkTarget(WorkEndpointProbe, it.Target); !ok || given != t {
+			return it, ReasonInvalidTarget
+		}
+	}
+	it.Endpoint, it.Target = e, t
+	return it, ""
+}
+
+// workLess is the order of Next: depth, then kind, then target, then (endpoint_probe items on one ip:port) transport,
+// scheme, virtual host and asset key, so that the order never depends on the push order.
 func workLess(a, b WorkItem) bool {
 	if a.Depth != b.Depth {
 		return a.Depth < b.Depth
@@ -116,7 +176,20 @@ func workLess(a, b WorkItem) bool {
 	if a.Kind != b.Kind {
 		return a.Kind < b.Kind
 	}
-	return a.Target < b.Target
+	if a.Target != b.Target {
+		return a.Target < b.Target
+	}
+	ea, eb := a.Endpoint, b.Endpoint
+	if ea.Transport != eb.Transport {
+		return ea.Transport < eb.Transport
+	}
+	if ea.Scheme != eb.Scheme {
+		return ea.Scheme < eb.Scheme
+	}
+	if ea.VHost != eb.VHost {
+		return ea.VHost < eb.VHost
+	}
+	return ea.AssetKey < eb.AssetKey
 }
 
 type workHeap []WorkItem
@@ -142,14 +215,21 @@ type DiscoveryOptions struct {
 	// SeedDomains are the seed domains of the scope: a ct_names item is accepted only for one of them (exactly, after
 	// NormalizeHost), as asm_ct_lookup accepts only a seed domain. Data, not a scope decision.
 	SeedDomains []string
-	// InScope is the caller's scope decision for a canonical target (a domain, "AS<number>" or "host:port"); the
-	// caller passes the run's Guard. Required. Called at most once per accepted or remembered (kind, target).
+	// InScope is the caller's scope decision for a canonical target (a domain, "AS<number>" or "ip:port"); the
+	// caller passes the run's Guard. Required. Called at most once per accepted or remembered item key; for an
+	// endpoint_probe item it is asked about its "ip:port" only (the virtual host is part of the identity, not of the
+	// scope decision here; the run-time gate decides it, #389). Two items on one ip:port with different virtual hosts
+	// are two keys, so each is asked about.
 	InScope func(target string) bool
+	// ScheduleID is the schedule of the queue's run: an endpoint_probe item is accepted only with an endpoint identity
+	// of this schedule (PushCrossSchedule otherwise).
+	ScheduleID int64
 }
 
 // DiscoveryQueue is a bounded, deduplicated queue of work items. Not safe for concurrent use.
 type DiscoveryQueue struct {
 	inScope  func(string) bool
+	schedule int64
 	seeds    map[string]bool
 	cap      int
 	maxDepth int
@@ -180,7 +260,7 @@ func NewDiscoveryQueue(o DiscoveryOptions) (*DiscoveryQueue, error) {
 	if d > MaxDiscoveryDepth {
 		d = MaxDiscoveryDepth
 	}
-	q := &DiscoveryQueue{inScope: o.InScope, seeds: map[string]bool{}, cap: c, maxDepth: d, seen: map[string]string{}}
+	q := &DiscoveryQueue{inScope: o.InScope, schedule: o.ScheduleID, seeds: map[string]bool{}, cap: c, maxDepth: d, seen: map[string]string{}}
 	for _, s := range o.SeedDomains {
 		if h, ok := normalizeWorkTarget(WorkSeedDomain, s); ok {
 			q.seeds[h] = true
@@ -198,20 +278,18 @@ func (q *DiscoveryQueue) MaxDepth() int { return q.maxDepth }
 // Len is the number of pending items.
 func (q *DiscoveryQueue) Len() int { return len(q.pending) }
 
-// Push offers an item. It is refused, with a reason, when its kind is unknown or its target malformed, when its
-// (kind, canonical target) was offered before (PushDuplicate, or the reason it was refused then), when its depth is
+// Push offers an item. It is refused, with a reason, when its kind is unknown or its target malformed (for an
+// endpoint_probe item: its endpoint identity invalid, or PushCrossSchedule for another schedule's), when its key was
+// offered before (PushDuplicate, or the reason it was refused then), when its depth is
 // outside the limit, when it is a ct_names item for a target that is not a seed domain, when the classifier refuses
 // its target (ReasonOutOfScope), or when the queue already accepted Cap items (PushTruncated, counted in Truncated).
-// An accepted item is stored with its canonical target.
+// An accepted item is stored in its canonical form (normalizeWorkItem).
 func (q *DiscoveryQueue) Push(it WorkItem) (accepted bool, reason string) {
-	if !it.Kind.valid() {
-		return false, PushUnknownKind
+	it, reason = normalizeWorkItem(it, q.schedule)
+	if reason != "" {
+		return false, reason
 	}
-	t, ok := normalizeWorkTarget(it.Kind, it.Target)
-	if !ok {
-		return false, ReasonInvalidTarget
-	}
-	it.Target = t
+	t := it.Target
 	k := it.Key()
 	if r, seen := q.seen[k]; seen {
 		if r == "" {
