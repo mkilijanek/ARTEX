@@ -50,11 +50,30 @@ All notable changes to this project are documented in this file. The format is b
   classification (ownership, third party, external hosting) and observed facts are separate columns; an observation's
   `basis` is `observed` or, for `service_hint` (a service guessed from the port number), `inferred`. Observation fields
   are a fixed allow-list per kind, at most 1024 bytes; raw values stay behind the evidence reference. Deleting a run
-  removes only its observations. Drop recipe `rollback-drop-5015.sql` runs first of all recipes; see
+  removes only its observations. Drop recipe `rollback-drop-5015.sql` runs right after `rollback-drop-5016.sql`; see
   `docs/schema-upgrade.md`.
 - `db/asm_inventory.go` is the storage layer only (no route, no network access): `RecordASMObservation` upserts the asset
   and endpoint and inserts the observation in one transaction; an exact replay is a no-op, other content under the same
   key is rejected, first/last seen only move outwards and an out-of-order delivery never rolls the classification back.
+### Added: durable per-run ASM coverage manifest (#377, Refs #246, Refs #362)
+
+- Migration `5016_asm_run_coverage.sql` (downgrade-safe: yes; the next number after `5015`, ADR 0022 C10): table
+  `asm_run_coverage`, one row per (run, check, target). It holds the effective outcome (closed set by CHECK), an optional
+  fixed detail token and an evidence reference, `observed`, every attempt in recording order (`attempts`, 1 to 16 by
+  CHECK) and `attempts_truncated`; table `asm_run_coverage_totals` keeps the run's retained-attempt total so the bound is
+  checked without scanning the run. Deleting a run cascades. Drop recipe `rollback-drop-5016.sql` runs first of all
+  recipes; see `docs/schema-upgrade.md`.
+- `db.RecordASMCoverage`, `ASMRunTx.RecordCoverage` and `db.ASMRunCoverage`: each write applies
+  `asm.MergeCoverageAttempt` (ADR 0022 clarification 3).
+  - Attempts are retained and auditable.
+  - The effective outcome is the precedence over the attempts.
+  - A positive observation is never discarded.
+  - A replay writes nothing.
+  - Retained attempts are bounded by `asm.MaxCoverageEntries` per run (`ErrASMCoverageFull`, exact under concurrent
+    writers).
+  - The read-back reproduces the manifest exactly.
+
+  Storage only: no tool call writes coverage yet.
 
 ### Added: scanner-side partial API inventory from the authorized ASM scan lifecycle (#322, Refs #314, Refs #328)
 
