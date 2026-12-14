@@ -338,6 +338,12 @@ function RunInner() {
                     The run is partial: removals and resolved findings are not concluded.
                   </p>
                 ) : null}
+                {preview.changes.coverageError ? (
+                  <p className="text-destructive text-xs">
+                    Coverage error: {preview.changes.coverageError}. The run had no usable coverage manifest, so nothing
+                    was removed, closed or resolved.
+                  </p>
+                ) : null}
                 {preview.changes.rows.map((row) => (
                   <details
                     key={row.key}

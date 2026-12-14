@@ -616,6 +616,7 @@ func (s *Server) toolASMPortScan() actool.CoreTool {
 				if err != nil {
 					return nil, detail, nil, err
 				}
+				s.asmNotePortScan(wctx, ses, tg.host, scanned, filtered || stopWhy != "") // the port set the diff may qualify (#381)
 				if open == nil {
 					open = []int{}
 				}
