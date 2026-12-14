@@ -437,8 +437,9 @@ The decisions above are unchanged. This section records how the run's execution 
   during the custom ports wins over `FILTERED`. The scan adds 1 to the run counter `filtered_hosts`. `summary.md` gets
   the line `Filtered hosts (partial port scan): N` when that counter is > 0.
 - A FILTERED scan removes a known port from the asset only on a refused connect; a full scan keeps the old rule.
-- Limitation: a complete run can still become the baseline while these hosts were only partly scanned. ADR 0021
-  decides how filtered items are treated, but its implementation (#340) has not started.
+- Limitation: `filtered_hosts` does not affect whether a run is complete (`server/asm_run.go`, `asmFinalize`). A
+  complete run can therefore become the baseline (`db/asm_work.go`, `LatestCompleteASMRun`) while these hosts were only
+  partly scanned. ADR 0021 decides how filtered items are treated, but its implementation (#340) has not started.
 
 ### 14.3 Parallel port scans and the scan slot (S3 #337)
 

@@ -8,11 +8,12 @@ All notable changes to this project are documented in this file. The format is b
 
 - Interrupted calls are counted. A call cut off by the window end, a stop or the token budget is logged as
   `interrupted <REASON>` and adds to the run counter `interrupted`. Calls that never started are settled before the run
-  is finalised and also add to `interrupted_not_started`. When either happens, `summary.md` shows the line
+  is finalised. While the run is still running, they also add to `interrupted_not_started`. After `asm_finish_run`,
+  they appear only in the server log. When either kind is counted, `summary.md` shows the line
   `Interrupted at window close`.
 - A port scan stops early on a host whose first 16 common ports all time out (`stopped_early: "FILTERED"`). It still
   probes the scope's custom ports and adds to the counter `filtered_hosts` (summary line `Filtered hosts (partial port
-  scan)`). `ARTEX_ASM_FILTERED_PROBE` changes K; 0 turns the stop off.
+  scan)`). `ARTEX_ASM_FILTERED_PROBE` changes the number of ports probed first (16); 0 turns the stop off.
 - `asm_port_scan` calls in one turn now run in parallel across hosts. Each run has a scan slot that bounds them, sized
   floor(rps_global / rps_per_host) and clamped to 1..10. The rate limits and the breaker are unchanged.
   `ARTEX_ASM_PARALLEL_SCANS` overrides the slot size; 1 scans one host at a time.
