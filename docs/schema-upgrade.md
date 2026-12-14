@@ -616,13 +616,14 @@ run, case, cohort, repetition, attempt and metric, `value` NULL when there is no
 ### Migration 5015 (ASM asset, endpoint and observation tables)
 
 `db/migrations/5015_asm_inventory.sql` (first line `-- downgrade-safe: yes: three new tables, ...`) adds the durable
-inventory of issue #383 (ADR 0022 decision 4): `asm_assets`, `asm_endpoints` and `asm_observations`. The number is
-provisional: migration numbers are not reserved, and it is renumbered to the next free `50xx` at its final rebase.
+inventory of issue #383 (ADR 0022 decision 4): `asm_assets`, `asm_endpoints` and `asm_observations`. **Number.** `5015`
+is the next free number after `5014` of the pull request that merges before it (ADR 0022 C10: numbers are assigned at
+merge time and a pull request renumbers at its final sync).
 
 - **Downgrade-safe: yes.** A binary that does not ship `5015` refuses the database unless it is started with
   `ARTEX_SCHEMA_ALLOW_NEWER=5015`; it ignores the tables. No existing table or column changes.
-- **Ledger.** Seventeen rows after a start, ending with `5015`. The reference catalog has the three tables with their
-  constraints and indexes (88 tables).
+- **Ledger.** Nineteen rows after a start, ending with `5015`. The reference catalog has the three tables with their
+  constraints and indexes (90 tables).
 - **Scope.** Every primary key starts with `schedule_id`; every foreign key between the tables is composite, and the
   observation's run reference `(run_id, schedule_id)` uses the index `asm_api_runs_scope_uq` of `5012`. Deleting a
   schedule cascades through all of them. Deleting a run removes only that run's observations; assets and endpoints keep
@@ -634,7 +635,7 @@ provisional: migration numbers are not reserved, and it is renumbered to the nex
 - **Archive.** The tables are not part of a task archive.
 - **Drop recipe (destructive for the asset inventory).** `db/testdata/upgrade/rollback-drop-5015.sql` acts only when
   `5015` is the newest fork migration under its shipped name and drops the three tables and the ledger row in one
-  transaction. Run it **first** of all the recipes (before `rollback-drop-5012.sql`); the others refuse while `5015` is
+  transaction. Run it **first** of all the recipes (before `rollback-drop-5014.sql`); the others refuse while `5015` is
   recorded. Loss: the assets, endpoints and observations; schedules, runs, artifacts and the API inventory are
   untouched. Tested by `TestMigrationASMInventoryDropRecipeIsGuardedAndReversible`.
 
@@ -685,11 +686,71 @@ The tables hold sanitized identity metadata and opaque evidence references only.
 - **Archive.** The tables are not part of a task archive.
 - **Drop recipe (destructive for the API inventory).** `db/testdata/upgrade/rollback-drop-5012.sql` acts only when `5012` is
   the newest fork migration under its shipped name and drops the eight tables, the index and the ledger row in one
-  transaction. Run it after `rollback-drop-5015.sql` and before `rollback-drop-5011.sql`; the others refuse while `5012` is
-  recorded. Loss: the inventory and its revision history; schedules, runs and artifacts are untouched. Tested by
+  transaction. Run it right after `rollback-drop-5013.sql` and before `rollback-drop-5011.sql`; the others refuse while `5012` is recorded. Loss: the inventory and its revision history; schedules, runs and artifacts are untouched. Tested by
   `TestMigrationAPIInventoryDropRecipeIsGuardedAndReversible`.
 - **Number.** `5012` was the next free number on `main` after `5011`; no open pull request carried a migration when it was
   chosen (checked with `gh pr list --repo mkilijanek/ARTEX` and `git ls-tree origin/main`). The migration needs PostgreSQL 15 or later (`ON DELETE SET NULL (column)`); CI and the reference catalog use 16..
+
+### Migration 5013 (ASM API schema claims)
+
+`db/migrations/5013_asm_api_schema_claims.sql` (first line `-- downgrade-safe: yes: two new tables, ...`) adds the schema
+claims of issue #323 (parent #314, decisions D1-D5 on #323): `asm_api_schema_claims` (one sanitized claim per revision,
+parameter, kind and value: a type, format, constraint name with an integer bound, requiredness, auth scheme, media type or
+the parameter id of a referenced schema node; never a sample, example, enum member, pattern or default) and
+`asm_api_claim_changes` (the field-level changes of `asm.DiffAPISchema`, kept apart from `asm_api_revision_changes`, whose
+CHECK is not altered).
+
+- **Downgrade-safe: yes.** A binary that does not ship `5013` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5013`; it ignores the tables. No existing table, column or constraint changes.
+  Such a binary computes every digest as `api-revision/v2`, so a replay of a revision that was stored **with** claims is
+  `ErrAPIRevisionConflict` there (revisions without claims replay as before), and its retention does not delete
+  `asm_api_claim_changes` rows (they stay until the newer binary prunes or the schedule is deleted).
+- **Ledger.** Seventeen rows after a start, ending with `5013`. The reference catalog has the two tables with their
+  constraints and the index `asm_api_schema_claims_param_idx` (87 tables).
+- **Scope and membership.** A claim carries the composite foreign key `(schedule_id, source_id, revision_id,
+  parameter_id)` to `asm_api_parameter_observations`: the database refuses a claim for a parameter that is not a member of
+  the same revision of the same schedule. `fact_kind` is copied from the revision by composite foreign key; an observed
+  claim is only a type, a media type or an auth scheme (CHECK). `claim_value` admits only `^[a-z0-9][a-z0-9_.+/=-]{0,127}$`;
+  a `ref` value is a 64-hex parameter id, and the ingest requires it to name a parameter of the same revision.
+- **Digest (D1).** A revision without claims is hashed exactly as before (`api-revision/v2`, byte for byte), so every stored
+  revision replays as a no-op after the upgrade (`TestMigrationAPISchemaClaimsUpgradeKeepsStoredRevisionsReplayable`, golden
+  digest in `db/asm_api_schema_test.go`). A revision with claims is hashed as `api-revision/v3` with its sorted claims
+  (parameter, kind, value, confidence); the same revision id with other claims is `ErrAPIRevisionConflict`.
+- **Retention.** Claims follow the details of their revision: `pruneAPIDetails` deletes the operation observations, which
+  cascade to the parameter observations and on to the claims, and deletes the claim changes explicitly. The ledger row stays.
+- **Reads.** Keyset pages only: `ListAPISchemaClaims` (one parameter of one schedule) and `ListAPIClaimChanges` (one
+  revision), page size 100 by default and at most 200.
+- **Drop recipe (destructive for the claims only).** `db/testdata/upgrade/rollback-drop-5013.sql` acts only when `5013` is
+  the newest fork migration under its shipped name and drops the two tables and the ledger row in one transaction. Run it
+  right after `rollback-drop-5014.sql` and before `rollback-drop-5012.sql`; the others refuse while `5013` is recorded. The inventory
+  of 5012 and the revision ledger stay; a revision whose claims were dropped keeps its digest, so its replay with the same
+  claims is still a no-op. Tested by `TestMigrationAPISchemaClaimsDropRecipeIsGuardedAndReversible`.
+- **Number.** `5013` was the next free number on `main` after `5012` (checked with `git ls-tree origin/main db/migrations`).
+
+### Migration 5014 (ASM API partial reason)
+
+`db/migrations/5014_asm_api_partial_reason.sql` (first line `-- downgrade-safe: yes: one added column ...`) adds
+`asm_api_source_revisions.partial_reason` (issue #323 S4, parent #314): why an observation revision of the API inventory
+is partial, as a fixed token. **Number.** `5014` was the next free number on `main`
+after `5013` (checked with `git ls-tree origin/main db/migrations`).
+
+- **Downgrade-safe: yes.** `TEXT NOT NULL DEFAULT ''` plus two CHECKs: `partial_reason ~ '^[a-z_]{0,32}$'` and
+  `coverage <> 'complete' OR partial_reason = ''`. An older binary neither reads nor writes the column; its inserts get
+  `''`. It refuses the database unless started with `ARTEX_SCHEMA_ALLOW_NEWER=5014`.
+- **Values.** Only the tokens the scanner-side inventory produces (`db.APIPartial*`: `body_not_read`, `body_truncated`,
+  `body_unparsed`, `body_fields_capped`, `body_redacted`), checked by `IngestAPIRevision`, and only on a `partial` revision.
+  `''` means no reason recorded: a complete revision, a partial one without a reason, and every revision stored before
+  this migration. Never target text.
+- **Digest.** The reason is not part of the revision digest, so every stored revision replays as a no-op after the upgrade,
+  also when the replay carries a reason (it is not backfilled). Leaving it out lets no two different revisions collide: the
+  scanner keys its note into the revision id, and the same revision id with a different recorded reason is
+  `ErrAPIRevisionConflict`, like a different coverage.
+- **Ledger.** Eighteen rows after a start, ending with `5014`. The reference catalog gains the column and its two
+  constraints (87 tables, unchanged).
+- **Drop recipe (destructive for the reasons only).** `db/testdata/upgrade/rollback-drop-5014.sql` acts only when `5014`
+  is the newest fork migration under its shipped name and drops the column, its constraints and the ledger row in one
+  transaction. Run it right after `rollback-drop-5015.sql` and before `rollback-drop-5013.sql`; the others refuse while
+  `5014` is recorded. The revisions and their digests stay. Tested by `TestMigrationAPIPartialReasonDropRecipeIsGuardedAndReversible`.
 
 ### Migration 5004 (Signal sidecar)
 

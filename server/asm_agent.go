@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -171,12 +172,14 @@ type asmRuntime struct {
 	ctBackoff      []time.Duration                                                   // nil: asmCTBackoff
 	connectTimeout time.Duration                                                     // 0: asmConnectTimeout (port scan)
 	bannerTimeout  time.Duration                                                     // 0: asmBannerTimeout
+	settleGrace    time.Duration                                                     // 0: asmSettleGrace
 	breakers       map[int64]*asm.Breaker
 
 	mu       sync.Mutex
 	limiters map[int64]*asm.Limiter
 	bufs     map[int64]*asmRunBuf // the run state kept in memory until the run ends (asm_buf.go)
 	active   map[int64]bool       // runs this process is driving (asm_run.go)
+	ledgers  map[int64]*asmLedger // the call ledgers of the runs this process drives (asm_run.go)
 }
 
 func (rt *asmRuntime) limiter(ses *asmSession) *asm.Limiter {
@@ -306,6 +309,15 @@ func (s *Server) asmCall(ctx context.Context, tool string, network bool, fn func
 	if err != nil {
 		return toolErr(err)
 	}
+	// A call of a run whose calls are being settled (asmSettleCalls) does not start: it is not counted and leaves no
+	// line; settling accounts for it as not started when the harness answered it with an error after the run's end.
+	if led := s.asmRT().ledgerOf(ses.run.ID); led != nil {
+		if !led.enter(asmToolUseID(ctx)) {
+			log.Printf("[asm] run=%d late tool result after finalize: tool=%s not started", ses.run.ID, tool)
+			return toolErr(refuse(asmReasonNotRunning, "the run has ended or has not started"))
+		}
+		defer led.leave()
+	}
 	now := s.asmRT().clock.Now()
 	err = s.m.pg.WithASMRun(ctx, ses.run.ID, func(t *db.ASMRunTx) error {
 		if t.Run.Status != db.ASMRunRunning {
@@ -377,7 +389,21 @@ func (s *Server) asmInterruptReason(ctx context.Context, ses *asmSession) string
 //
 // The writes use a context that keeps the values of ctx but not its cancellation: a call that ends because the run was
 // stopped or its window closed must still leave its line and its counters.
+//
+// For a run with a call ledger (driven by this process), the check that the ledger is closed, the line and the counter
+// update are one step under the ledger's lock: a write is either fully done before asmSettleCalls closes the ledger or
+// fully late. A late write (after settling, or after the runner dropped the run's buffer) leaves one server log line
+// and touches neither the buffer nor the counters, and never rebuilds a dropped buffer from the database. The counter
+// update is also a no-op on a run that is no longer running, so nothing changes the counters asmFinalize stored.
 func (s *Server) asmLog(ctx context.Context, ses *asmSession, tool, outcome string, delta asmCounters) {
+	if led := s.asmRT().ledgerOf(ses.run.ID); led != nil {
+		led.mu.Lock()
+		defer led.mu.Unlock()
+		if led.closed {
+			log.Printf("[asm] run=%d late tool result after finalize: tool=%s %s", ses.run.ID, tool, asmOneLine(outcome, asmLogLineMax))
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWriteTimeout)
 	defer cancel()
 	line := asmOneLine(fmt.Sprintf("%s tool=%s %s", s.asmRT().clock.Now().UTC().Format(time.RFC3339), tool, outcome), asmLogLineMax) + "\n"
@@ -390,6 +416,9 @@ func (s *Server) asmLog(ctx context.Context, ses *asmSession, tool, outcome stri
 		return
 	}
 	err := s.m.pg.WithASMRun(ctx, ses.run.ID, func(t *db.ASMRunTx) error {
+		if t.Run.Status != db.ASMRunRunning {
+			return nil // the run's counters were stored when it ended
+		}
 		c := parseASMCounters(t.Run.Counters)
 		for k, v := range delta {
 			c[k] += v
@@ -399,6 +428,144 @@ func (s *Server) asmLog(ctx context.Context, ses *asmSession, tool, outcome stri
 	if err != nil {
 		log.Printf("[asm] run=%d counters: %v", ses.run.ID, err)
 	}
+}
+
+// ---- the call ledger (#331) -------------------------------------------------------------------------------------
+
+// asmSettleGrace is how long the end of a run waits for ASM calls still running before it settles the run's calls: a
+// tool that ignores cancellation must not hold the run's end for ever.
+const asmSettleGrace = 10 * time.Second
+
+// asmLedger accounts for every ASM tool call the model asked for in one run this process drives, so that each is counted
+// exactly once: by its own asmCall (ok, error, refused, interrupted) or, when the harness answered it with an error after
+// the run's context was done and it never entered asmCall, by asmSettleCalls as interrupted and not started.
+//
+// The key is the tool use id (asmToolUseID, the id of the tool_use block). A tool_use or tool_result without an id has no
+// ledger entry: such a call cannot be matched, so it is never settled and is counted only by its own asmCall, if it
+// enters it. A call without an id that enters asmCall is still waited for (inflight).
+type asmLedger struct {
+	mu           sync.Mutex
+	requested    map[string]asmRequest // tool_use of an ASM tool, by id
+	order        []string              // the ids of requested, in the order the model asked for them
+	errAfterDone map[string]bool       // ids whose tool_result was an error that arrived when the run's context was done
+	started      map[string]bool       // ids that entered asmCall
+	inflight     int                   // calls inside asmCall
+	idle         chan struct{}         // closed when inflight drops to 0 while settling
+	settling     bool                  // no new call enters asmCall
+	closed       bool                  // the calls are settled: every later write is late
+	dropped      atomic.Bool           // the runner dropped the run's buffer; the ledger is kept only as a closed marker
+}
+
+type asmRequest struct{ tool, host string }
+
+func newASMLedger() *asmLedger {
+	return &asmLedger{requested: map[string]asmRequest{}, errAfterDone: map[string]bool{}, started: map[string]bool{}}
+}
+
+// openLedger makes the ledger of a run this process is about to drive.
+func (rt *asmRuntime) openLedger(runID int64) *asmLedger {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.ledgers == nil {
+		rt.ledgers = map[int64]*asmLedger{}
+	}
+	if len(rt.ledgers) > 64 {
+		for id, l := range rt.ledgers {
+			if l.dropped.Load() && !rt.active[id] {
+				delete(rt.ledgers, id)
+			}
+		}
+	}
+	l := newASMLedger()
+	rt.ledgers[runID] = l
+	return l
+}
+
+// ledgerOf is the ledger of a run, nil for a run this process does not drive (a run built by a test, or one left by a
+// process that died): its calls are written as they come, as before the ledger.
+func (rt *asmRuntime) ledgerOf(runID int64) *asmLedger {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.ledgers[runID]
+}
+
+// dropLedger closes the ledger of a run whose buffer is dropped and keeps it as a marker, so a call that returns later is
+// late and does not rebuild the buffer from the database. It must not be called with rt.mu held: asmLog holds the
+// ledger's lock while it takes rt.mu (asmBuf).
+func (rt *asmRuntime) dropLedger(runID int64) {
+	l := rt.ledgerOf(runID)
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.settling, l.closed = true, true
+	l.requested, l.errAfterDone, l.started, l.order = nil, nil, nil, nil
+	l.mu.Unlock()
+	l.dropped.Store(true)
+}
+
+// enter registers a call in asmCall; false once settling began.
+func (l *asmLedger) enter(id string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.settling {
+		return false
+	}
+	l.inflight++
+	if id != "" {
+		l.started[id] = true
+	}
+	return true
+}
+
+func (l *asmLedger) leave() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.inflight--
+	if l.inflight == 0 && l.idle != nil {
+		close(l.idle)
+		l.idle = nil
+	}
+}
+
+// note fills the ledger from the conversation's activity records (agent/capture.go): the tool_use of an ASM tool, and
+// a tool_result that is an error and arrived when the run's context was already done. Nothing is classified here: a
+// call the harness answered with an error can still enter asmCall afterwards. A record seen twice counts once.
+func (l *asmLedger) note(rec db.Activity, runDone bool) {
+	if rec.ToolUseID == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.settling {
+		return
+	}
+	switch rec.Kind {
+	case "tool_use":
+		if _, seen := l.requested[rec.ToolUseID]; seen || !slices.Contains(asmToolNames, rec.Tool) {
+			return
+		}
+		l.requested[rec.ToolUseID] = asmRequest{tool: rec.Tool, host: asmRequestHost(rec.Detail)}
+		l.order = append(l.order, rec.ToolUseID)
+	case "tool_result":
+		if rec.IsError && runDone {
+			l.errAfterDone[rec.ToolUseID] = true
+		}
+	}
+}
+
+// asmRequestHost is the target named in a tool's input (host, domain or name), cleaned for a log line.
+func asmRequestHost(in string) string {
+	var a struct{ Host, Domain, Name string }
+	if json.Unmarshal([]byte(in), &a) != nil {
+		return ""
+	}
+	for _, v := range []string{a.Host, a.Domain, a.Name} {
+		if v != "" {
+			return asmStr(v, 120)
+		}
+	}
+	return ""
 }
 
 // ---- text helpers ----------------------------------------------------------------------------------------------
@@ -1276,8 +1443,14 @@ func asmSummary(ses *asmSession, status, stop string, now time.Time, hasBase boo
 		fmt.Fprintf(&b, " (%s)", stop)
 	}
 	fmt.Fprintf(&b, "\n- Finished: %s\n- First run: %v\n- Narrative language: %s\n- Tool calls: %d, refusals: %d\n", now.Format(time.RFC3339), !hasBase, ses.sched.SummaryLanguage, c["tool_calls"], c["refusals"])
+	if c["interrupted"] > 0 {
+		fmt.Fprintf(&b, "- Interrupted at window close: %d tool calls (%d never started)\n", c["interrupted"], c["interrupted_not_started"])
+	}
 	if c[asmCtrLLMCalls] > 0 {
 		fmt.Fprintf(&b, "- LLM calls: %d, tokens: %d in (%d cached), %d out\n", c[asmCtrLLMCalls], c[asmCtrInput], c[asmCtrCacheRead], c[asmCtrOutput])
+	}
+	if c["filtered_hosts"] > 0 { // a complete run can become the baseline while these hosts were only partly scanned
+		fmt.Fprintf(&b, "- Filtered hosts (partial port scan): %d\n", c["filtered_hosts"])
 	}
 	b.WriteString("\n")
 	owned := 0

@@ -80,3 +80,18 @@ func TestAPIOpenAPI31UnknownAndConflicting(t *testing.T) {
 		t.Fatal("conflicting method silently merged")
 	}
 }
+
+// An operation that names its origin with OriginID (an opaque service id, the stored shape) is part of that origin's
+// document, as it is part of that origin's graph.
+func TestAPIOpenAPI31ExplicitOrigin(t *testing.T) {
+	in, _ := apiGraphFixture(t)
+	op := APIOperationIdentity{ScheduleID: 1, ServiceID: "svc1", Method: "DELETE", Kind: APIObservedSafePath, SafePath: "/api/other"}
+	in.Operations = append(in.Operations, APIProjectionOperation{Identity: op, OriginID: in.Origins[0].ID, SourceID: "src-1", EvidenceID: "ev-3"})
+	got, err := BuildAPIOpenAPI31(in, in.Origins[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got.Document), `"/other"`) || !strings.Contains(string(got.Document), `"delete"`) {
+		t.Fatalf("the operation of the explicit origin is missing: %s", got.Document)
+	}
+}

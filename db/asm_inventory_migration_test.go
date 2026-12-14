@@ -122,6 +122,8 @@ func TestMigrationASMInventoryDropRecipeIsGuardedAndReversible(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	requireGuardRefusal(t, "the 5014 recipe before 5015", rollbackRunScript(t, d.DB, rollbackDropPartialReasonFile), "5014 is not the newest fork migration")
+	requireGuardRefusal(t, "the 5013 recipe before 5015", rollbackRunScript(t, d.DB, rollbackDropSchemaClaimsFile), "5013 is not the newest fork migration")
 	requireGuardRefusal(t, "the 5012 recipe before 5015", rollbackRunScript(t, d.DB, rollbackDropAPIInventoryFile), "5012 is not the newest fork migration")
 	requireGuardRefusal(t, "the 5011 recipe before 5015", rollbackRunScript(t, d.DB, rollbackDropBenchmarkFile), "5011 is not the newest fork migration")
 

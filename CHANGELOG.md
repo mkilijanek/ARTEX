@@ -4,16 +4,33 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: observed schema claims from the ASM scan (#323 S4, Refs #314, Refs #328)
+
+- The scanner-side API inventory now stores the observed JSON types of every body field it keeps (the union seen in the
+  sample: null, boolean, number, string, object, array) and the media type of the response as observed claims
+  (`APIIngestParameter.Claims`, confidence `high`). Never a value; header names carry no claim. No new request.
+- The evidence reference of a scan observation is per observation (`run-<id>-<tool>-<12 hex of the revision id>`), the
+  same token actions.log prints. An observation without types keeps its pre-S4 revision id, so stored revisions replay.
+- An observation source with no complete revision (a scan is always partial) now records the growth of its observed
+  type unions (`type_added`, `type_union_changed`) against the newest earlier kept revision of the source; the
+  membership diff keeps its complete-only baseline, and nothing is ever removed.
+- Migration `5014_asm_api_partial_reason.sql` (downgrade-safe: yes):
+  `asm_api_source_revisions.partial_reason`, the fixed token for why a scan revision is partial (`body_not_read`,
+  `body_truncated`, `body_unparsed`, `body_fields_capped`, `body_redacted`; `''` for none and always for a complete
+  revision, by CHECK). Written by `IngestAPIRevision` (`APIRevisionInput.PartialReason`, Go allowlist), read on
+  `APISourceRevisionRow.PartialReason`. Not in the digest: stored revisions replay as no-ops. Drop recipe
+  `rollback-drop-5014.sql` runs right after `rollback-drop-5015.sql`.
+
 ### Added: durable, schedule-scoped ASM assets, endpoints and observations (#383, Refs #246, Refs #362)
 
-- Migration `5015_asm_inventory.sql` (downgrade-safe: yes; the number is provisional and is renumbered to the next free
-  `50xx` at the final rebase): `asm_assets`, `asm_endpoints` and `asm_observations`. Keys are the digests of
-  `asm.AssetKey` and `asm.EndpointKey`; every primary key starts with the schedule and every foreign key between the
+- Migration `5015_asm_inventory.sql` (downgrade-safe: yes; the next number after `5014`, ADR 0022 C10): `asm_assets`,
+  `asm_endpoints` and `asm_observations`. Keys are the digests of `asm.AssetKey` and `asm.EndpointKey`; every primary key starts with the schedule and every foreign key between the
   tables (and to `asm_runs`) is composite, so the database refuses a row that points into another schedule. Asset
   classification (ownership, third party, external hosting) and observed facts are separate columns; an observation's
   `basis` is `observed` or, for `service_hint` (a service guessed from the port number), `inferred`. Observation fields
   are a fixed allow-list per kind, at most 1024 bytes; raw values stay behind the evidence reference. Deleting a run
-  removes only its observations. Drop recipe `rollback-drop-5015.sql`; see `docs/schema-upgrade.md`.
+  removes only its observations. Drop recipe `rollback-drop-5015.sql` runs first of all recipes; see
+  `docs/schema-upgrade.md`.
 - `db/asm_inventory.go` is the storage layer only (no route, no network access): `RecordASMObservation` upserts the asset
   and endpoint and inserts the observation in one transaction; an exact replay is a no-op, other content under the same
   key is rejected, first/last seen only move outwards and an out-of-order delivery never rolls the classification back.
@@ -49,6 +66,33 @@ All notable changes to this project are documented in this file. The format is b
   copied; omissions are reported in an explicit coverage block. No DB, no network, no stored documents.
 - An import over any budget or identity ceiling is rejected atomically by default (`RejectOnBudget`, #314 MVP policy);
   truncate-with-coverage is an explicit opt-out, never a fallback.
+
+### Added: authorized read routes and graph JSON export of the API inventory (#324 slice 1, Refs #314, Refs #328)
+
+- Nine admin-only GET routes under `/api/asm/schedules/{id}/api-inventory/`: `origins`, `services`, `operations`,
+  `operations/{op}` (with its evidence references), `operations/{op}/parameters`, `sources`,
+  `sources/{source}/revisions`, `sources/{source}/revisions/{revision}/changes` and `graph.json`
+  (`?operation=` or `?service=` selects a part). Every route is bound to the schedule: an id of another schedule is 404
+  with no data. Lists are keyset pages (100 rows by default, 200 at most) with an opaque cursor bound to the schedule
+  and the list, so a malformed or foreign cursor is 400. Every answer carries the coverage the sources reported; a
+  revision whose details the retention removed says its changes are unknown. `graph.json` is the projection of
+  `asm.BuildAPIInventoryGraph` over the stored records, bounded at 2,000 operations and 20,000 parameters with explicit
+  truncation flags, and names every record it leaves out (unknown origin, no evidence reference) in an omission
+  manifest. No route contacts a target. `asm.APIProjectionOperation` gains an optional `OriginID`, so an operation
+  whose opaque service id is not an origin id hangs off its stored origin. No migration.
+
+### Added: schema claims of the API inventory (#323, Refs #314)
+
+- Migration `5013_asm_api_schema_claims.sql` (downgrade-safe: yes): `asm_api_schema_claims` and `asm_api_claim_changes`,
+  schedule-scoped, with a composite foreign key from every claim to the parameter observation of its revision (a claim for
+  a parameter outside the revision or the schedule is refused by the database). Drop recipe `rollback-drop-5013.sql`.
+- `APIIngestParameter.Claims` carries sanitized claims (`asm.APISchemaClaim` kinds and values, confidence
+  low|medium|high|unknown); they are written in the transaction of `IngestAPIRevision`, with the field-level changes of
+  `asm.DiffAPISchema` against the same baseline as the membership changes. A revision without claims keeps its digest
+  byte for byte (`api-revision/v2`), so stored revisions replay as no-ops; claims version it to `api-revision/v3`.
+  Claims and claim changes are pruned with the details of a revision; the ledger row stays. Keyset reads
+  `ListAPISchemaClaims` and `ListAPIClaimChanges`.
+
 
 ### Added: durable, schedule-scoped API inventory and source revision ledger (#320, Refs #314, Refs #328)
 
