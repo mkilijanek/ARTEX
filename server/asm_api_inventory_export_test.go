@@ -607,8 +607,7 @@ func TestASMAPIInventoryExportsCarryClaims(t *testing.T) {
 	f := newAPIInvFixture(t)
 	pg, ctx, sid := f.s.m.pg, context.Background(), f.e
 	// Two imports of one source: the second retypes "id" (the export shows the latest document only). The origin has the
-	// root base path: the projection omits an imported operation under another base path (unrepresentable_path_or_base),
-	// because the import stores paths relative to the base.
+	// root base path; a non-root base path is TestASMAPIInventoryOpenAPIBasePath's (#431).
 	mapping := asm.APIOriginIdentity{ScheduleID: sid, Scheme: "https", Host: "www.asm-t.example", BasePath: "/"}
 	importInput := func(doc string) db.APIRevisionInput {
 		t.Helper()
@@ -810,5 +809,126 @@ func TestASMAPIInventoryExportsCarryClaims(t *testing.T) {
 		if strings.Contains(bodies[paths[3]], bad) {
 			t.Errorf("the SVG holds %q", bad)
 		}
+	}
+}
+
+// Issue 431: an import mapped to a /api/v2 origin and a native scan of the same host. The import's OpenAPI document has
+// the base path in its server URL and the import's relative paths, once each, and round-trips through the offline importer
+// to the same operation identities with the documented types and requiredness; the scan's observation is in the root
+// origin's document at its absolute path, once, and not in the import's.
+func TestASMAPIInventoryOpenAPIBasePath(t *testing.T) {
+	f := newAPIInvFixture(t)
+	pg, ctx, sid := f.s.m.pg, context.Background(), f.e
+	mapping := asm.APIOriginIdentity{ScheduleID: sid, Scheme: "https", Host: "www.asm-t.example", BasePath: "/api/v2"}
+	policy := asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy}
+	res, err := asm.NormalizeOfflineOpenAPI(ctx, []byte(asmClaimsDoc), asm.DefaultOfflineOpenAPILimits(), mapping, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imp, err := asmImportRevision(res, mapping, strings.Repeat("d", 64), time.Unix(1700000000, 0).UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.IngestAPIRevision(ctx, imp); err != nil {
+		t.Fatal(err)
+	}
+	// The scanner's shape: the root base path and the absolute request path of an observed operation.
+	scanOrigin := asm.APIOriginIdentity{ScheduleID: sid, Scheme: "https", Host: "www.asm-t.example", BasePath: "/"}
+	root, err := asm.NewAPIOrigin(scanOrigin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanOp := asm.APIOperationIdentity{ScheduleID: sid, ServiceID: root.ID, Method: http.MethodGet, Kind: asm.APIObservedSafePath, SafePath: "/api/v2/items/42"}
+	scanID, err := asm.APIOperationKey(scanOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.IngestAPIRevision(ctx, db.APIRevisionInput{ScheduleID: sid, SourceID: "scan-" + root.ID, SourceKind: "observation",
+		RevisionID: strings.Repeat("e", 64), ScopeRevision: "scope1", ParserRevision: "parser1", PolicyRevision: "policy1", Coverage: "partial",
+		ObservedAt: time.Unix(1700000100, 0).UTC(), Operations: []db.APIIngestOperation{{Identity: scanOp, Origin: &scanOrigin, EvidenceRef: "ev-scan"}}}); err != nil {
+		t.Fatal(err)
+	}
+
+	type opRef struct{ method, path, id string }
+	document := func(origin string) (map[string]any, []opRef) {
+		t.Helper()
+		w := f.get(t, f.base(sid)+"/openapi.json?origin="+origin)
+		if w.Code != 200 {
+			t.Fatalf("GET openapi %s = %d %s", origin[:8], w.Code, w.Body)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		apiOpenAPIWalk(t, doc, "$")
+		var ops []opRef
+		for p, item := range doc["paths"].(map[string]any) {
+			for m, op := range item.(map[string]any) {
+				ops = append(ops, opRef{m, p, op.(map[string]any)["x-artex-id"].(string)})
+			}
+		}
+		sort.Slice(ops, func(i, j int) bool { return ops[i].method+ops[i].path < ops[j].method+ops[j].path })
+		return doc, ops
+	}
+
+	doc, ops := document(res.Origin.ID)
+	if u := doc["servers"].([]any)[0].(map[string]any)["url"]; u != "https://www.asm-t.example/api/v2" {
+		t.Fatalf("server url %v", u)
+	}
+	want := []opRef{{"get", "/items/{itemId}", res.Operations[0].ID}, {"post", "/items/{itemId}", res.Operations[1].ID}}
+	if res.Operations[0].Method != "GET" || fmt.Sprint(ops) != fmt.Sprint(want) {
+		t.Fatalf("import origin operations %v, want %v", ops, want)
+	}
+	inv := doc["x-artex-inventory"].(map[string]any)
+	for _, o := range inv["omissions"].([]any) {
+		if r := o.(map[string]any)["reason"]; r == "unrepresentable_path_or_base" || r == "conflicting_base_path" {
+			t.Errorf("import origin omission %v", o)
+		}
+	}
+	body := f.get(t, f.base(sid)+"/openapi.json?origin="+res.Origin.ID).Body.Bytes()
+	rt, err := asm.NormalizeOfflineOpenAPI(ctx, body, asm.DefaultOfflineOpenAPILimits(), mapping, policy)
+	if err != nil {
+		t.Fatalf("round trip: %v", err)
+	}
+	got := map[string]string{}
+	for _, op := range rt.Operations {
+		got[op.Method+" "+op.Path] = op.ID
+		for _, p := range op.Parameters {
+			got[op.Method+" "+p.Location+" "+p.Name] = fmt.Sprintf("%v nullable=%v required=%v", p.Schema.Types, p.Schema.Nullable, p.Required)
+		}
+		for _, r := range op.Responses {
+			for _, h := range r.Headers {
+				got[op.Method+" "+r.Selector+" header "+h.Name] = fmt.Sprintf("%v required=%v", h.Schema.Types, h.Required)
+			}
+		}
+		if rb := op.RequestBody; rb != nil {
+			for _, b := range rb.Bodies {
+				for _, n := range b.Nodes {
+					if len(n.Path) == 0 {
+						got[op.Method+" request body"] = fmt.Sprintf("%v required=%v", n.Types, rb.Required)
+					}
+				}
+			}
+		}
+	}
+	for k, w := range map[string]string{
+		"GET /items/{itemId}":         res.Operations[0].ID,
+		"POST /items/{itemId}":        res.Operations[1].ID,
+		"GET path itemId":             "[string] nullable=false required=true",
+		"GET query limit":             "[integer] nullable=false required=false",
+		"GET 200 header x-rate-limit": "[integer] required=true",
+		"POST request body":           "[object] required=true",
+	} {
+		if got[k] != w {
+			t.Errorf("round trip %s: %q, want %q", k, got[k], w)
+		}
+	}
+	if len(rt.Operations) != 2 {
+		t.Errorf("round trip has %d operations", len(rt.Operations))
+	}
+
+	_, ops = document(root.ID)
+	if fmt.Sprint(ops) != fmt.Sprint([]opRef{{"get", "/api/v2/items/42", scanID}}) {
+		t.Fatalf("root origin operations %v", ops)
 	}
 }

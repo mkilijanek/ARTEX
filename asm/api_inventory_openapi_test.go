@@ -10,7 +10,7 @@ func TestAPIOpenAPI31Projection(t *testing.T) {
 	in, id := apiGraphFixture(t)
 	op := in.Operations[0].Identity
 	op.Kind = APIDeclaredTemplate
-	op.SafePath = "/api/items/{id}"
+	op.SafePath = "/items/{id}" // a declared template keyed by its origin is relative to the base path (#431)
 	in.Operations[0].Identity = op
 	newID, err := APIOperationKey(op)
 	if err != nil {
@@ -72,6 +72,7 @@ func TestAPIOpenAPI31UnknownAndConflicting(t *testing.T) {
 	}
 	in.Operations[0].Identity = in.Operations[1].Identity
 	in.Operations[0].Identity.Kind = APIDeclaredTemplate
+	in.Operations[0].Identity.SafePath = "/items" // relative to its origin's /api base (#431): the same operation as POST /api/items
 	got, err = BuildAPIOpenAPI31(in, in.Origins[0].ID)
 	if err != nil {
 		t.Fatal(err)
