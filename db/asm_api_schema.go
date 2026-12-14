@@ -23,8 +23,11 @@ import (
 // The field-level changes (asm.DiffAPISchema) are computed against the same baseline as the membership changes (the
 // latest complete revision of the source) and stored in asm_api_claim_changes (D2). An observation source that has no
 // complete revision (a scan is always partial, #323 S4) anchors them on its newest earlier kept partial revision instead;
-// observed changes only add types, so a partial anchor never turns absence into removal. The previous snapshot holds the
-// claims of the source only: claims of other sources (asm.APISchemaSnapshot.Context) are not loaded, so a conflict
+// observed changes only add types, so a partial anchor never turns absence into removal. A specification that has no
+// complete revision (an offline import, always partial) anchors them on its previous revision when both carry claims
+// (#323 G2) and records the values the newer document states that the previous one did not; as for any partial source,
+// nothing is recorded as removed (#314 A11), not a replaced value and not a slot or parameter it no longer states. The
+// previous snapshot holds the claims of the source only: claims of other sources (asm.APISchemaSnapshot.Context) are not loaded, so a conflict
 // between two specifications is not reported as conflict_opened by the ingest; the aggregate of the stored claims
 // (asm.AggregateAPISchemaClaims over ListAPISchemaClaims) still shows it.
 
@@ -153,7 +156,8 @@ FROM jsonb_to_recordset($5::jsonb) AS r(kind text, parameter_id text, claim_kind
 }
 
 // diffSchema compares the claims of the revision with those of the baseline (the latest complete revision of the source,
-// the baseline of the membership diff; for an observation source without one, the anchor the caller chose). The previous snapshot holds the claims of the baseline itself, plus, for an
+// the baseline of the membership diff; for an observation source or a specification without one, the anchor the caller
+// chose). The previous snapshot holds the claims of the baseline itself, plus, for an
 // observation source, the observed claims of the earlier revisions of the source whose details are kept (an observed
 // union only grows), limited to the parameters this revision makes claims about. When that history exceeds
 // apiMaxClaimHistory the diff is skipped and reported Partial with no change, never computed from a truncated history.
@@ -326,4 +330,63 @@ func unmarshalClaimValues(b []byte, out *[]string) error {
 		*out = v
 	}
 	return nil
+}
+
+// LoadAPIExportClaims reads the schema claims the exports of #324 carry for the given parameters of one schedule, in one
+// deterministic order (parameter, fact, kind, value, source, confidence):
+//   - documented claims of the LATEST revision (by sequence, partial or complete coverage) of every specification source
+//     only: a newer document replaces the documented claims of its source, so a parameter that revision does not
+//     describe completely has no documented claim, whatever an older document said;
+//   - observed claims of every kept revision, one row per parameter, source, kind, value and confidence (the newest such
+//     row): an observed union only grows;
+//   - only the kinds type, requiredness and media_type and the presence flag constraint "nullable". Other constraints
+//     (bounds), formats, auth and refs are never read, so no bound value can reach an export.
+//
+// More than maxClaims rows is reported as truncated with no rows: an export is whole or refused, never cut.
+func (d *DB) LoadAPIExportClaims(ctx context.Context, scheduleID int64, parameterIDs []string, maxClaims int) (rows []asm.APISchemaClaim, truncated bool, err error) {
+	if len(parameterIDs) == 0 || maxClaims < 1 {
+		return nil, false, nil
+	}
+	for _, id := range parameterIDs {
+		if !apiDigestRE.MatchString(id) {
+			return nil, false, ErrAPICursor
+		}
+	}
+	r, err := d.QueryContext(ctx, `WITH latest AS (
+  SELECT DISTINCT ON (source_id) source_id, revision_id FROM asm_api_source_revisions
+  WHERE schedule_id = $1 AND fact_kind = 'documented' AND coverage IN ('partial', 'complete')
+  ORDER BY source_id, seq DESC
+), claims AS (
+  SELECT c.parameter_id, c.fact_kind, c.claim_kind, c.claim_value, c.confidence, c.source_id, c.revision_id, c.observed_at
+  FROM asm_api_schema_claims c JOIN latest l ON l.source_id = c.source_id AND l.revision_id = c.revision_id
+  WHERE c.schedule_id = $1 AND c.fact_kind = 'documented' AND c.parameter_id = ANY($2::text[])
+    AND (c.claim_kind IN ('type', 'requiredness', 'media_type') OR (c.claim_kind = 'constraint' AND c.claim_value = 'nullable'))
+  UNION ALL
+  SELECT * FROM (SELECT DISTINCT ON (c.parameter_id, c.source_id, c.claim_kind, c.claim_value, c.confidence)
+      c.parameter_id, c.fact_kind, c.claim_kind, c.claim_value, c.confidence, c.source_id, c.revision_id, c.observed_at
+    FROM asm_api_schema_claims c
+    WHERE c.schedule_id = $1 AND c.fact_kind = 'observed' AND c.parameter_id = ANY($2::text[]) AND c.claim_kind IN ('type', 'media_type')
+    ORDER BY c.parameter_id, c.source_id, c.claim_kind, c.claim_value, c.confidence, c.observed_at DESC, c.revision_id DESC) o
+)
+SELECT parameter_id, fact_kind, claim_kind, claim_value, confidence, source_id, revision_id, observed_at FROM claims
+ORDER BY parameter_id, fact_kind, claim_kind, claim_value, source_id, confidence LIMIT $3`, scheduleID, pqStringArray(parameterIDs), maxClaims+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer r.Close()
+	for r.Next() {
+		var c asm.APISchemaClaim
+		if err = r.Scan(&c.ParameterID, &c.Fact, &c.Kind, &c.Value, &c.Confidence, &c.SourceID, &c.RevisionID, &c.ObservedAt); err != nil {
+			return nil, false, err
+		}
+		c.ObservedAt = c.ObservedAt.UTC()
+		rows = append(rows, c)
+	}
+	if err = r.Err(); err != nil {
+		return nil, false, err
+	}
+	if len(rows) > maxClaims {
+		return nil, true, nil
+	}
+	return rows, false, nil
 }

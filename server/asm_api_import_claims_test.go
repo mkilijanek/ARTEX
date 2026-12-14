@@ -146,8 +146,8 @@ func TestOfflineImportClaimsMapping(t *testing.T) {
 		t.Fatal("a changed declared type kept the revision id (the digest would conflict)")
 	}
 
-	// The field-level diff of the two import revisions records the documented type change (asm level: the repository
-	// anchors a documented source's claim diff only on a complete revision, and an import is always partial).
+	// The field-level diff of the two import revisions records the documented type change (the repository anchors an
+	// import's claim diff on its previous revision, #323 G2; TestOfflineImportRecordsClaimChanges covers the stored rows).
 	snap := func(in db.APIRevisionInput) asm.APISchemaSnapshot {
 		rev := asm.APIRevision{ScheduleID: in.ScheduleID, SourceID: in.SourceID, SourceKind: in.SourceKind, RevisionID: in.RevisionID,
 			ScopeRevision: in.ScopeRevision, ParserRevision: in.ParserRevision, PolicyRevision: in.PolicyRevision, Coverage: in.Coverage}
@@ -451,5 +451,66 @@ func TestOfflineImportPreClaimsRevisionReplays(t *testing.T) {
 	if len(asmClaimsRows(t, pg, sid, rid)) == 0 {
 		t.Fatal("the new revision stored no claims")
 	}
+	// The pre-claims revision says nothing about claims: nothing is recorded as changed against it.
+	if n := apiCount(t, pg, "asm_api_claim_changes", sid); n != 0 {
+		t.Fatalf("%d claim changes against a revision without claims", n)
+	}
 	assertNoop(g, asmClaimsDoc, rid)
+}
+
+// #323 G2 through the import path: the first import of a source records no claim change (no_baseline); a second import
+// that retypes a declared field records documented_changed rows against the first import (added only: an import is
+// partial, #314 A11); its replay changes nothing.
+func TestOfflineImportRecordsClaimChanges(t *testing.T) {
+	f := newASMFixtureWith(t, "", nil)
+	pg, ctx, sid := f.s.m.pg, context.Background(), f.sched.ID
+	mapping := asmImportMapping(sid)
+	rid, err := f.s.asmImportOfflineOpenAPI(ctx, sid, []byte(asmClaimsDoc), mapping)
+	if err != nil {
+		t.Fatal(err)
+	}
+	org, _ := asm.NewAPIOrigin(mapping)
+	src := "import-" + org.ID
+	row, err := pg.GetAPISourceRevision(ctx, sid, src, rid)
+	if err != nil || row.ChangesStatus() != "no_baseline" || apiCount(t, pg, "asm_api_claim_changes", sid) != 0 {
+		t.Fatalf("first import: %+v %v, %d claim changes", row, err, apiCount(t, pg, "asm_api_claim_changes", sid))
+	}
+	rid2, err := f.s.asmImportOfflineOpenAPI(ctx, sid, []byte(asmClaimsDocRetyped), mapping)
+	if err != nil || rid2 == rid {
+		t.Fatalf("retyped import: %q %v", rid2, err)
+	}
+	if row, err = pg.GetAPISourceRevision(ctx, sid, src, rid2); err != nil || row.ChangesStatus() != "incomparable" || row.BaselineID != rid {
+		t.Fatalf("second import ledger: %+v %v", row, err)
+	}
+	changes, next, err := pg.ListAPIClaimChanges(ctx, sid, src, rid2, db.APIClaimChangeCursor{}, db.APIListMax)
+	if err != nil || next != nil {
+		t.Fatal(err)
+	}
+	in := asmClaimsImportInput(t, asmClaimsDocRetyped, sid)
+	names := map[string]string{}
+	for _, p := range in.Parameters {
+		id, _ := asm.APIParameterKey(p.Identity)
+		names[id] = asmClaimsParamKey(p.Identity)
+	}
+	var got []string
+	for _, c := range changes {
+		got = append(got, fmt.Sprintf("%s %s %s %v %v", names[c.ParameterID], c.Kind, c.ClaimKind, c.Added, c.Removed))
+	}
+	sort.Strings(got)
+	want := []string{
+		"request||body||" + asmClaimsJSON + "|id documented_changed type [string] []",
+		"response|200|body||" + asmClaimsJSON + "|id documented_changed type [string] []",
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("claim changes:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	before := asmImportCounts(t, pg, sid)
+	if again, err := f.s.asmImportOfflineOpenAPI(ctx, sid, []byte(asmClaimsDocRetyped), mapping); err != nil || again != rid2 {
+		t.Fatalf("replay: %q %v", again, err)
+	}
+	for k, n := range asmImportCounts(t, pg, sid) {
+		if before[k] != n {
+			t.Errorf("the replay changed %s: %d -> %d", k, before[k], n)
+		}
+	}
 }
