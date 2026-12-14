@@ -321,6 +321,107 @@ func coverageBulk(t *testing.T, d *DB, runID int64, n int) {
 SELECT $1, 'bulk', 'h' || g || '.example.test', 'ok', true, '[{"seq":1,"outcome":"ok"}]'::jsonb FROM generate_series(1, $2) g`, runID, n); err != nil {
 		t.Fatal(err)
 	}
+	// The rows bypass RecordASMCoverage: keep the run's counter equal to its retained attempts, as the store does.
+	if _, err := d.Exec(`INSERT INTO asm_run_coverage_totals (run_id, attempts) VALUES ($1, $2)
+ON CONFLICT (run_id) DO UPDATE SET attempts = asm_run_coverage_totals.attempts + EXCLUDED.attempts`, runID, n); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// coverageCounter returns the run's stored retained-attempt counter and the sum of its rows' attempt arrays.
+func coverageCounter(t *testing.T, d *DB, runID int64) (counter, sum int) {
+	t.Helper()
+	if err := d.QueryRow(`SELECT COALESCE((SELECT attempts FROM asm_run_coverage_totals WHERE run_id=$1), 0),
+  COALESCE((SELECT sum(jsonb_array_length(attempts)) FROM asm_run_coverage WHERE run_id=$1), 0)`, runID).Scan(&counter, &sum); err != nil {
+		t.Fatal(err)
+	}
+	return counter, sum
+}
+
+// The bound is decided by the per-run counter alone, not by a scan of the run's rows: with one stored row and the
+// counter set to the cap, a new pair is refused and a new attempt of the existing pair is counted as truncated. A
+// scan of the rows would have found room for both.
+func TestASMCoverageBoundReadsTheCounterNotTheRows(t *testing.T) {
+	d, run := coverageTestRun(t, "covcounter")
+	ctx := context.Background()
+	mustRecord(t, d, run, asm.CoverageEntry{Check: "asm_dns", Target: "a.example.test", Outcome: asm.CoverageOK})
+	if c, s := coverageCounter(t, d, run); c != 1 || s != 1 {
+		t.Fatalf("counter %d and sum %d after one attempt, want 1 and 1", c, s)
+	}
+	if _, err := d.Exec(`UPDATE asm_run_coverage_totals SET attempts=$2 WHERE run_id=$1`, run, asm.MaxCoverageEntries); err != nil {
+		t.Fatal(err)
+	}
+	err := d.RecordASMCoverage(ctx, run, asm.CoverageEntry{Check: "asm_dns", Target: "b.example.test", Outcome: asm.CoverageOK})
+	if !errors.Is(err, ErrASMCoverageFull) {
+		t.Errorf("a new pair with the counter at the cap: %v, want ErrASMCoverageFull", err)
+	}
+	mustRecord(t, d, run, asm.CoverageEntry{Check: "asm_dns", Target: "a.example.test", Outcome: asm.CoverageFailed})
+	if e := coverageStored(t, d, run, "asm_dns", "a.example.test"); len(e.Attempts) != 1 || e.AttemptsTruncated != 1 || e.Outcome != asm.CoverageFailed {
+		t.Errorf("an attempt of an existing pair with the counter at the cap: %+v, want 1 retained, 1 truncated, failed", e)
+	}
+	if n := coverageRows(t, d, run); n != 1 {
+		t.Errorf("%d rows, want 1", n)
+	}
+	if c, _ := coverageCounter(t, d, run); c != asm.MaxCoverageEntries {
+		t.Errorf("the counter moved to %d on refused and truncated writes, want %d", c, asm.MaxCoverageEntries)
+	}
+}
+
+// The counter equals the retained attempts of the run after new pairs, retries, replays, truncation at the attempt cap
+// and concurrent writers; a write rolled back with WithASMRun leaves it unchanged, and deleting the run deletes it.
+func TestASMCoverageCounterMatchesTheRows(t *testing.T) {
+	d, run := coverageTestRun(t, "covcountsum")
+	ctx := context.Background()
+	check := func(when string) {
+		t.Helper()
+		if c, s := coverageCounter(t, d, run); c != s {
+			t.Errorf("%s: counter %d, retained attempts %d", when, c, s)
+		}
+	}
+	e := asm.CoverageEntry{Check: "asm_dns", Target: "a.example.test", Outcome: asm.CoverageOK}
+	mustRecord(t, d, run, e)
+	mustRecord(t, d, run, e) // replay
+	check("after a replay")
+	for i := 0; i < asm.MaxCoverageAttempts+3; i++ {
+		mustRecord(t, d, run, asm.CoverageEntry{Check: "asm_http", Target: "b.example.test", Outcome: coverageOutcomes[i%len(coverageOutcomes)], Detail: fmt.Sprintf("d%d", i)})
+	}
+	if st := coverageStored(t, d, run, "asm_http", "b.example.test"); st.AttemptsTruncated == 0 {
+		t.Fatalf("the attempt cap was not reached: %+v", st)
+	}
+	check("after the attempt cap")
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if err := d.RecordASMCoverage(ctx, run, asm.CoverageEntry{Check: "asm_tls", Target: fmt.Sprintf("c%d.example.test", i%3), Outcome: coverageOutcomes[i%len(coverageOutcomes)]}); err != nil {
+				t.Error(err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	check("after concurrent writers")
+	before, _ := coverageCounter(t, d, run)
+	boom := errors.New("boom")
+	if err := d.WithASMRun(ctx, run, func(tx *ASMRunTx) error {
+		if err := tx.RecordCoverage(asm.CoverageEntry{Check: "asm_dns", Target: "z.example.test", Outcome: asm.CoverageOK}); err != nil {
+			return err
+		}
+		return boom
+	}); !errors.Is(err, boom) {
+		t.Fatalf("got %v, want boom", err)
+	}
+	if after, _ := coverageCounter(t, d, run); after != before {
+		t.Errorf("a rolled-back write moved the counter from %d to %d", before, after)
+	}
+	check("after a rollback")
+	if _, err := d.Exec(`DELETE FROM asm_runs WHERE id=$1`, run); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := d.QueryRow(`SELECT count(*) FROM asm_run_coverage_totals WHERE run_id=$1`, run).Scan(&n); err != nil || n != 0 {
+		t.Errorf("the counter of a deleted run is still there (%d, %v)", n, err)
+	}
 }
 
 // A run retains at most asm.MaxCoverageEntries attempts: the next new pair is refused (nothing written), an attempt of

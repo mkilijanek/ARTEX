@@ -22,7 +22,9 @@ import (
 //     not a copy in SQL, so the database and an in-memory manifest cannot disagree.
 //   - Bound. The retained attempts of a run are at most asm.MaxCoverageEntries (which bounds the pairs as well). A new
 //     pair over it is ErrASMCoverageFull and writes nothing; an attempt of an existing pair over it is merged and counted
-//     in attempts_truncated (as asm.CoverageManifest.Add does).
+//     in attempts_truncated (as asm.CoverageManifest.Add does). The run's retained total is one row of
+//     asm_run_coverage_totals, read and advanced in the same transaction under the per-run lock, so a write costs O(1)
+//     and never scans the coverage rows of the run.
 //   - Concurrency. Lock order: the run row (FOR KEY SHARE here, FOR UPDATE inside WithASMRun), then the per-run advisory
 //     lock (asmCoverageLockClass, run id), then the coverage rows. The advisory lock serializes the read-merge-write of
 //     one run, so concurrent writers of one pair end as some sequential order and the bound is exact. Inside WithASMRun
@@ -122,9 +124,10 @@ func recordASMCoverage(ctx context.Context, tx *sql.Tx, runID int64, e asm.Cover
 		return err
 	}
 	if len(next.Attempts) > len(cur.Attempts) {
-		// The attempt would be retained: is there room in the run?
+		// The attempt would be retained: is there room in the run? The per-run counter answers without a scan.
 		var total int
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(sum(jsonb_array_length(attempts)), 0) FROM asm_run_coverage WHERE run_id=$1`, runID).Scan(&total); err != nil {
+		err := tx.QueryRowContext(ctx, `SELECT attempts FROM asm_run_coverage_totals WHERE run_id=$1`, runID).Scan(&total)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		if total >= asm.MaxCoverageEntries {
@@ -149,6 +152,14 @@ ON CONFLICT (run_id, check_name, target) DO UPDATE SET outcome = EXCLUDED.outcom
 	var pe *pgconn.PgError
 	if errors.As(err, &pe) && pe.Code == "23503" {
 		return ErrASMNotFound
+	}
+	if err != nil {
+		return err
+	}
+	// Advance the run's retained total by what this write retained (nothing for a truncated attempt).
+	if added := len(next.Attempts) - len(cur.Attempts); added > 0 {
+		_, err = tx.ExecContext(ctx, `INSERT INTO asm_run_coverage_totals (run_id, attempts) VALUES ($1, $2)
+ON CONFLICT (run_id) DO UPDATE SET attempts = asm_run_coverage_totals.attempts + EXCLUDED.attempts`, runID, added)
 	}
 	return err
 }

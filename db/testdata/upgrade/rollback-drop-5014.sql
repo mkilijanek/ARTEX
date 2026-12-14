@@ -23,5 +23,6 @@ BEGIN
   END IF;
 END $$;
 DELETE FROM schema_migrations WHERE version = 5014 AND name = '5014_asm_run_coverage.sql';
+DROP TABLE IF EXISTS asm_run_coverage_totals;
 DROP TABLE IF EXISTS asm_run_coverage;
 COMMIT;

@@ -1,4 +1,4 @@
--- downgrade-safe: yes: one new table, no change to an existing table, column or constraint; earlier releases neither read nor write it
+-- downgrade-safe: yes: two new tables, no change to an existing table, column or constraint; earlier releases neither read nor write it
 -- ASM run coverage manifest (issue #377, part of #246 step 1, ADR 0022 with its clarification 3): the durable form of
 -- asm.CoverageManifest, one row per (run, check, target), so a crash does not lose what a run already checked. Only fixed
 -- tokens are stored: check_name is a lower-case tool or check name, target a normalized host key (asm.NormalizeHost) or an
@@ -13,7 +13,9 @@
 -- attempts_truncated and still decide outcome and observed. observed is true when any attempt was ok: a positive
 -- observation is never discarded because another attempt failed. db.RecordASMCoverage applies asm.MergeCoverageAttempt
 -- under a per-run advisory lock, so an exact replay of an attempt writes nothing and the retained attempts of one run are
--- bounded by asm.MaxCoverageEntries exactly under concurrent writers. Deleting a run (or its schedule) deletes its coverage.
+-- bounded by asm.MaxCoverageEntries exactly under concurrent writers. asm_run_coverage_totals keeps the number of retained
+-- attempts of a run (the sum of the attempt arrays of its rows), advanced in the same transaction under that lock, so the
+-- bound is checked without scanning the run. Deleting a run (or its schedule) deletes its coverage and its total.
 CREATE TABLE IF NOT EXISTS asm_run_coverage (
     run_id             BIGINT      NOT NULL REFERENCES asm_runs(id) ON DELETE CASCADE,
     check_name         TEXT        NOT NULL CHECK (check_name ~ '^[a-z0-9_.-]{1,64}$'),
@@ -30,4 +32,9 @@ CREATE TABLE IF NOT EXISTS asm_run_coverage (
     CONSTRAINT asm_run_coverage_attempts_check CHECK (jsonb_typeof(attempts) = 'array'
         AND jsonb_array_length(attempts) BETWEEN 1 AND 16 AND length(attempts::text) <= 8192
         AND NOT jsonb_path_exists(attempts, '$[*] ? (!exists(@.seq) || !exists(@.outcome) || !(@.outcome like_regex "^(ok|empty|partial|failed|timeout|out_of_scope|budget_exhausted|interrupted|not_run)$"))'))
+);
+
+CREATE TABLE IF NOT EXISTS asm_run_coverage_totals (
+    run_id   BIGINT  PRIMARY KEY REFERENCES asm_runs(id) ON DELETE CASCADE,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 200000)
 );
