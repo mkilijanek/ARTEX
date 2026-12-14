@@ -82,8 +82,8 @@ All notable changes to this project are documented in this file. The format is b
   `asm_run_coverage`, one row per (run, check, target). It holds the effective outcome (closed set by CHECK), an optional
   fixed detail token and an evidence reference, `observed`, every attempt in recording order (`attempts`, 1 to 16 by
   CHECK) and `attempts_truncated`; table `asm_run_coverage_totals` keeps the run's retained-attempt total so the bound is
-  checked without scanning the run. Deleting a run cascades. Drop recipe `rollback-drop-5016.sql` runs first of all
-  recipes; see `docs/schema-upgrade.md`.
+  checked without scanning the run. Deleting a run cascades. Drop recipe `rollback-drop-5016.sql` runs right after
+  `rollback-drop-5019.sql`; see `docs/schema-upgrade.md`.
 - `db.RecordASMCoverage`, `ASMRunTx.RecordCoverage` and `db.ASMRunCoverage`: each write applies
   `asm.MergeCoverageAttempt` (ADR 0022 clarification 3).
   - Attempts are retained and auditable.
