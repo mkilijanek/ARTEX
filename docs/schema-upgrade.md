@@ -660,11 +660,47 @@ The tables hold sanitized identity metadata and opaque evidence references only.
 - **Archive.** The tables are not part of a task archive.
 - **Drop recipe (destructive for the API inventory).** `db/testdata/upgrade/rollback-drop-5012.sql` acts only when `5012` is
   the newest fork migration under its shipped name and drops the eight tables, the index and the ledger row in one
-  transaction. Run it **first** of all the recipes (before `rollback-drop-5011.sql`); the others refuse while `5012` is
-  recorded. Loss: the inventory and its revision history; schedules, runs and artifacts are untouched. Tested by
+  transaction. Run it right after `rollback-drop-5013.sql` and before
+  `rollback-drop-5011.sql`; the others refuse while `5012` is recorded. Loss: the inventory and its revision history; schedules, runs and artifacts are untouched. Tested by
   `TestMigrationAPIInventoryDropRecipeIsGuardedAndReversible`.
 - **Number.** `5012` was the next free number on `main` after `5011`; no open pull request carried a migration when it was
   chosen (checked with `gh pr list --repo mkilijanek/ARTEX` and `git ls-tree origin/main`). The migration needs PostgreSQL 15 or later (`ON DELETE SET NULL (column)`); CI and the reference catalog use 16..
+
+### Migration 5013 (ASM API schema claims)
+
+`db/migrations/5013_asm_api_schema_claims.sql` (first line `-- downgrade-safe: yes: two new tables, ...`) adds the schema
+claims of issue #323 (parent #314, decisions D1-D5 on #323): `asm_api_schema_claims` (one sanitized claim per revision,
+parameter, kind and value: a type, format, constraint name with an integer bound, requiredness, auth scheme, media type or
+the parameter id of a referenced schema node; never a sample, example, enum member, pattern or default) and
+`asm_api_claim_changes` (the field-level changes of `asm.DiffAPISchema`, kept apart from `asm_api_revision_changes`, whose
+CHECK is not altered).
+
+- **Downgrade-safe: yes.** A binary that does not ship `5013` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5013`; it ignores the tables. No existing table, column or constraint changes.
+  Such a binary computes every digest as `api-revision/v2`, so a replay of a revision that was stored **with** claims is
+  `ErrAPIRevisionConflict` there (revisions without claims replay as before), and its retention does not delete
+  `asm_api_claim_changes` rows (they stay until the newer binary prunes or the schedule is deleted).
+- **Ledger.** Seventeen rows after a start, ending with `5013`. The reference catalog has the two tables with their
+  constraints and the index `asm_api_schema_claims_param_idx` (87 tables).
+- **Scope and membership.** A claim carries the composite foreign key `(schedule_id, source_id, revision_id,
+  parameter_id)` to `asm_api_parameter_observations`: the database refuses a claim for a parameter that is not a member of
+  the same revision of the same schedule. `fact_kind` is copied from the revision by composite foreign key; an observed
+  claim is only a type, a media type or an auth scheme (CHECK). `claim_value` admits only `^[a-z0-9][a-z0-9_.+/=-]{0,127}$`;
+  a `ref` value is a 64-hex parameter id, and the ingest requires it to name a parameter of the same revision.
+- **Digest (D1).** A revision without claims is hashed exactly as before (`api-revision/v2`, byte for byte), so every stored
+  revision replays as a no-op after the upgrade (`TestMigrationAPISchemaClaimsUpgradeKeepsStoredRevisionsReplayable`, golden
+  digest in `db/asm_api_schema_test.go`). A revision with claims is hashed as `api-revision/v3` with its sorted claims
+  (parameter, kind, value, confidence); the same revision id with other claims is `ErrAPIRevisionConflict`.
+- **Retention.** Claims follow the details of their revision: `pruneAPIDetails` deletes the operation observations, which
+  cascade to the parameter observations and on to the claims, and deletes the claim changes explicitly. The ledger row stays.
+- **Reads.** Keyset pages only: `ListAPISchemaClaims` (one parameter of one schedule) and `ListAPIClaimChanges` (one
+  revision), page size 100 by default and at most 200.
+- **Drop recipe (destructive for the claims only).** `db/testdata/upgrade/rollback-drop-5013.sql` acts only when `5013` is
+  the newest fork migration under its shipped name and drops the two tables and the ledger row in one transaction. Run it
+  **first** of all the recipes (before `rollback-drop-5012.sql`); the others refuse while `5013` is recorded. The inventory
+  of 5012 and the revision ledger stay; a revision whose claims were dropped keeps its digest, so its replay with the same
+  claims is still a no-op. Tested by `TestMigrationAPISchemaClaimsDropRecipeIsGuardedAndReversible`.
+- **Number.** `5013` was the next free number on `main` after `5012` (checked with `git ls-tree origin/main db/migrations`).
 
 ### Migration 5004 (Signal sidecar)
 
