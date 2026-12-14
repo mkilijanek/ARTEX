@@ -10,8 +10,8 @@ import (
 )
 
 // Migration 5013 (the ASM API schema claims, issue #323) and its guarded drop recipe
-// testdata/upgrade/rollback-drop-5013.sql. A database this release started has 5013 as its newest fork migration, so the
-// recipes of every earlier migration refuse it until 5013 is dropped.
+// testdata/upgrade/rollback-drop-5013.sql. 5014 (the partial reason) is newer and its recipe runs first; the recipes of
+// every earlier migration refuse until 5013 is dropped.
 
 const (
 	schemaClaimsMigration        = "5013_asm_api_schema_claims.sql"
@@ -21,9 +21,11 @@ const (
 
 var schemaClaimsTables = []string{"asm_api_schema_claims", "asm_api_claim_changes"}
 
-// dropSchemaClaimsMigrationIfRecorded runs the recipe of 5013 when the ledger has it (it is the newest, so it runs first).
+// dropSchemaClaimsMigrationIfRecorded runs the recipe of 5013 when the ledger has it, after the recipe of 5014 (which is
+// newer and runs first).
 func dropSchemaClaimsMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
+	dropPartialReasonMigrationIfRecorded(t, d)
 	var n int
 	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5013`).Scan(&n); err != nil {
 		t.Fatal(err)
@@ -41,12 +43,12 @@ func dropSchemaClaimsMigrationIfRecorded(t *testing.T, d *DB) {
 func TestMigrationAPISchemaClaimsOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "apiclaimolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{schemaClaimsMigration: nil})
+	older := migrationSet(t, fstest.MapFS{schemaClaimsMigration: nil, partialReasonMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5013", schemaClaimsMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5013")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5014") // 5014 is on record too
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	for _, tbl := range append(append([]string{}, schemaClaimsTables...), apiInventoryTables...) {
@@ -72,6 +74,9 @@ func TestMigrationAPISchemaClaimsDropRecipeIsGuardedAndReversible(t *testing.T) 
 		t.Fatal(err)
 	}
 
+	// 5014 is newer than 5013: its recipe runs first and the 5013 recipe refuses while 5014 is on record.
+	requireGuardRefusal(t, "5013 with 5014 on record", rollbackRunScript(t, d.DB, rollbackDropSchemaClaimsFile), "5013 is not the newest fork migration")
+	dropPartialReasonMigrationIfRecorded(t, d)
 	if _, err := d.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (5999, '5999_future.sql', 'synthetic', $1)`, embedded[0].appliedAt); err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +142,7 @@ func TestMigrationAPISchemaClaimsDropRecipeIsGuardedAndReversible(t *testing.T) 
 // digest has no claims and is unchanged, D1 of #323), the new tables are empty, and a second start changes nothing.
 func TestMigrationAPISchemaClaimsUpgradeKeepsStoredRevisionsReplayable(t *testing.T) {
 	tmp := migrationTemp(t, "apiclaimupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{schemaClaimsMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{schemaClaimsMigration: nil, partialReasonMigration: nil}))
 	conn := tmp.Conn(t)
 	for _, tbl := range schemaClaimsTables {
 		if migrationTableExists(t, conn, tbl) {
@@ -150,13 +155,15 @@ func TestMigrationAPISchemaClaimsUpgradeKeepsStoredRevisionsReplayable(t *testin
 	// The revision as the release before 5013 stores it: the first revision of a source touches no table of 5013, so the
 	// ingest runs on the old schema; its digest is the golden value computed by that release.
 	in := apiTestRevision(apiGoldenSchedule, "spec", "r1", "complete", "specification", 2)
-	pre, err := openWithMigrations(tmp.DSN, migrationSet(t, fstest.MapFS{schemaClaimsMigration: nil}))
+	pre, err := openWithMigrations(tmp.DSN, migrationSet(t, fstest.MapFS{schemaClaimsMigration: nil, partialReasonMigration: nil}))
 	if err != nil {
 		t.Fatalf("start of the release before 5013 failed (%s)", dbtest.AtomicErrorSummary(err))
 	}
-	if _, err := pre.IngestAPIRevision(context.Background(), in); err != nil {
-		t.Fatalf("ingest on the release before 5013: %v", err)
-	}
+	withPre5014Shim(t, conn, func() {
+		if _, err := pre.IngestAPIRevision(context.Background(), in); err != nil {
+			t.Fatalf("ingest on the release before 5013: %v", err)
+		}
+	})
 	if err := pre.Close(); err != nil {
 		t.Fatal(err)
 	}

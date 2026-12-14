@@ -51,12 +51,12 @@ func dropAPIInventoryMigrationIfRecorded(t *testing.T, d *DB) {
 func TestMigrationAPIInventoryOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "apiinvolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{apiInventoryMigration: nil, schemaClaimsMigration: nil})
+	older := migrationSet(t, fstest.MapFS{apiInventoryMigration: nil, schemaClaimsMigration: nil, partialReasonMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5012", apiInventoryMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5013") // 5013 is on record too
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5014") // 5013 and 5014 are on record too
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	for _, tbl := range apiInventoryTables {

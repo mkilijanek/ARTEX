@@ -697,10 +697,35 @@ CHECK is not altered).
   revision), page size 100 by default and at most 200.
 - **Drop recipe (destructive for the claims only).** `db/testdata/upgrade/rollback-drop-5013.sql` acts only when `5013` is
   the newest fork migration under its shipped name and drops the two tables and the ledger row in one transaction. Run it
-  **first** of all the recipes (before `rollback-drop-5012.sql`); the others refuse while `5013` is recorded. The inventory
+  right after `rollback-drop-5016.sql` and before `rollback-drop-5012.sql`; the others refuse while `5013` is recorded. The inventory
   of 5012 and the revision ledger stay; a revision whose claims were dropped keeps its digest, so its replay with the same
   claims is still a no-op. Tested by `TestMigrationAPISchemaClaimsDropRecipeIsGuardedAndReversible`.
 - **Number.** `5013` was the next free number on `main` after `5012` (checked with `git ls-tree origin/main db/migrations`).
+
+### Migration 5016 (ASM API partial reason)
+
+`db/migrations/5016_asm_api_partial_reason.sql` (first line `-- downgrade-safe: yes: one added column ...`) adds
+`asm_api_source_revisions.partial_reason` (issue #323 S4, parent #314): why an observation revision of the API inventory
+is partial, as a fixed token. **Number.** `5014` was the next free number on `main`
+after `5013` (checked with `git ls-tree origin/main db/migrations`).
+
+- **Downgrade-safe: yes.** `TEXT NOT NULL DEFAULT ''` plus two CHECKs: `partial_reason ~ '^[a-z_]{0,32}$'` and
+  `coverage <> 'complete' OR partial_reason = ''`. An older binary neither reads nor writes the column; its inserts get
+  `''`. It refuses the database unless started with `ARTEX_SCHEMA_ALLOW_NEWER=5016`.
+- **Values.** Only the tokens the scanner-side inventory produces (`db.APIPartial*`: `body_not_read`, `body_truncated`,
+  `body_unparsed`, `body_fields_capped`, `body_redacted`), checked by `IngestAPIRevision`, and only on a `partial` revision.
+  `''` means no reason recorded: a complete revision, a partial one without a reason, and every revision stored before
+  this migration. Never target text.
+- **Digest.** The reason is not part of the revision digest, so every stored revision replays as a no-op after the upgrade,
+  also when the replay carries a reason (it is not backfilled). Leaving it out lets no two different revisions collide: the
+  scanner keys its note into the revision id, and the same revision id with a different recorded reason is
+  `ErrAPIRevisionConflict`, like a different coverage.
+- **Ledger.** Eighteen rows after a start, ending with `5016`. The reference catalog gains the column and its two
+  constraints (87 tables, unchanged).
+- **Drop recipe (destructive for the reasons only).** `db/testdata/upgrade/rollback-drop-5016.sql` acts only when `5016`
+  is the newest fork migration under its shipped name and drops the column, its constraints and the ledger row in one
+  transaction. Run it **first** of all the recipes (before `rollback-drop-5013.sql`); the others refuse while `5016` is
+  recorded. The revisions and their digests stay. Tested by `TestMigrationAPIPartialReasonDropRecipeIsGuardedAndReversible`.
 
 ### Migration 5004 (Signal sidecar)
 

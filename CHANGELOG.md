@@ -4,6 +4,23 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: observed schema claims from the ASM scan (#323 S4, Refs #314, Refs #328)
+
+- The scanner-side API inventory now stores the observed JSON types of every body field it keeps (the union seen in the
+  sample: null, boolean, number, string, object, array) and the media type of the response as observed claims
+  (`APIIngestParameter.Claims`, confidence `high`). Never a value; header names carry no claim. No new request.
+- The evidence reference of a scan observation is per observation (`run-<id>-<tool>-<12 hex of the revision id>`), the
+  same token actions.log prints. An observation without types keeps its pre-S4 revision id, so stored revisions replay.
+- An observation source with no complete revision (a scan is always partial) now records the growth of its observed
+  type unions (`type_added`, `type_union_changed`) against the newest earlier kept revision of the source; the
+  membership diff keeps its complete-only baseline, and nothing is ever removed.
+- Migration `5014_asm_api_partial_reason.sql` (downgrade-safe: yes):
+  `asm_api_source_revisions.partial_reason`, the fixed token for why a scan revision is partial (`body_not_read`,
+  `body_truncated`, `body_unparsed`, `body_fields_capped`, `body_redacted`; `''` for none and always for a complete
+  revision, by CHECK). Written by `IngestAPIRevision` (`APIRevisionInput.PartialReason`, Go allowlist), read on
+  `APISourceRevisionRow.PartialReason`. Not in the digest: stored revisions replay as no-ops. Drop recipe
+  `rollback-drop-5014.sql` runs first of all recipes.
+
 ### Added: scanner-side partial API inventory from the authorized ASM scan lifecycle (#322, Refs #314, Refs #328)
 
 - `asm_http_fingerprint` (the root request) and `asm_path_check` now derive sanitized API metadata from the response they

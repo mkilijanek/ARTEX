@@ -162,13 +162,29 @@ type APIRevisionInput struct {
 	ParserRevision string
 	PolicyRevision string
 	Coverage       string // complete, partial, failed, not_tested
-	RunID          *int64 // optional provenance; must belong to ScheduleID
-	ObservedAt     time.Time
-	Operations     []APIIngestOperation
-	Parameters     []APIIngestParameter
+	// PartialReason is why a partial revision is partial: "" or one of the APIPartial* fixed tokens (migration 5014).
+	// Only a partial revision may carry one. It is not part of the digest (see IngestAPIRevision).
+	PartialReason string
+	RunID         *int64 // optional provenance; must belong to ScheduleID
+	ObservedAt    time.Time
+	Operations    []APIIngestOperation
+	Parameters    []APIIngestParameter
 	// Retain is the number of newest revisions kept for the source; zero means APIRetainRevisions.
 	Retain int
 }
+
+// Partial reasons (migration 5014): why an observation revision is partial. Fixed tokens only, never target text; these
+// are exactly the reasons the scanner-side inventory produces for a revision it stores (server/asm_api_scan.go).
+const (
+	APIPartialBodyNotRead      = "body_not_read"      // the probe reads no body (header names only)
+	APIPartialBodyTruncated    = "body_truncated"     // the body was cut by the read cap: no body field is claimed
+	APIPartialBodyUnparsed     = "body_unparsed"      // the body is not valid JSON: no body field is claimed
+	APIPartialBodyFieldsCapped = "body_fields_capped" // more body fields than the per-observation cap: the rest is omitted
+	APIPartialBodyRedacted     = "body_redacted"      // a subtree was suppressed (secret-like or value-like names, a map keyed by data)
+)
+
+var apiPartialReasons = map[string]bool{APIPartialBodyNotRead: true, APIPartialBodyTruncated: true, APIPartialBodyUnparsed: true,
+	APIPartialBodyFieldsCapped: true, APIPartialBodyRedacted: true}
 
 // APIIngestResult says what the ingest did.
 type APIIngestResult struct {
@@ -178,7 +194,9 @@ type APIIngestResult struct {
 	DetailsPruned bool
 	Seq           int64               // sequence of the revision in its source
 	Diff          asm.APIRevisionDiff // the comparison with the latest complete revision (empty for a replay)
-	// SchemaDiff is the field-level comparison of the claims with the same baseline (empty for a replay).
+	// SchemaDiff is the field-level comparison of the claims with the same baseline (empty for a replay). An observation
+	// source without a complete revision compares its observed types with the newest earlier kept partial revision
+	// instead, so SchemaDiff.BaselineID may name a revision that Diff does not.
 	SchemaDiff asm.APISchemaDiff
 }
 
@@ -242,6 +260,9 @@ func prepareAPIRevision(in APIRevisionInput) (*apiPrepared, error) {
 		return bad()
 	}
 	if in.SourceKind != "specification" && in.SourceKind != "observation" {
+		return bad()
+	}
+	if in.PartialReason != "" && (in.Coverage != "partial" || !apiPartialReasons[in.PartialReason]) {
 		return bad()
 	}
 	p := &apiPrepared{in: in, fact: factKind(in.SourceKind)}
@@ -443,13 +464,16 @@ ON CONFLICT DO NOTHING`, in.ScheduleID, in.SourceID, in.SourceKind); err != nil 
 		return res, err
 	}
 	// The ledger lookup comes first and does not depend on the details: a revision whose details were pruned is found here.
-	var oldDigest, oldCoverage string
+	var oldDigest, oldCoverage, oldReason string
 	var oldSeq int64
 	var oldPruned sql.NullTime
-	switch qerr := tx.QueryRowContext(ctx, `SELECT digest, coverage, seq, details_pruned_at FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND revision_id = $3`,
-		in.ScheduleID, in.SourceID, in.RevisionID).Scan(&oldDigest, &oldCoverage, &oldSeq, &oldPruned); {
+	switch qerr := tx.QueryRowContext(ctx, `SELECT digest, coverage, partial_reason, seq, details_pruned_at FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND revision_id = $3`,
+		in.ScheduleID, in.SourceID, in.RevisionID).Scan(&oldDigest, &oldCoverage, &oldReason, &oldSeq, &oldPruned); {
 	case qerr == nil:
-		if oldDigest != digest || oldCoverage != in.Coverage {
+		// The partial reason is not in the digest: a revision stored before migration 5014 has none (""), so its replay
+		// with a reason is still a no-op (the reason is not backfilled). Two different recorded reasons for one revision
+		// id are a conflict, like two coverages.
+		if oldDigest != digest || oldCoverage != in.Coverage || (oldReason != "" && oldReason != in.PartialReason) {
 			return res, ErrAPIRevisionConflict
 		}
 		err = tx.Commit() // nothing was written
@@ -495,10 +519,11 @@ ON CONFLICT DO NOTHING`, in.ScheduleID, in.SourceID, in.SourceKind); err != nil 
 		baseline = &diff.BaselineID
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO asm_api_source_revisions(schedule_id, source_id, revision_id, seq, source_kind, fact_kind,
-scope_revision, parser_revision, policy_revision, coverage, digest, operation_count, parameter_count, comparison, baseline_revision_id, run_id, observed_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+scope_revision, parser_revision, policy_revision, coverage, digest, operation_count, parameter_count, comparison, baseline_revision_id, run_id, observed_at,
+partial_reason)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
 		in.ScheduleID, in.SourceID, in.RevisionID, seq, in.SourceKind, p.fact, in.ScopeRevision, in.ParserRevision, in.PolicyRevision,
-		in.Coverage, digest, len(p.ops), len(p.params), diff.Comparison, baseline, in.RunID, in.ObservedAt); err != nil {
+		in.Coverage, digest, len(p.ops), len(p.params), diff.Comparison, baseline, in.RunID, in.ObservedAt, in.PartialReason); err != nil {
 		return res, mapAPIError(err)
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE asm_api_sources SET last_seq = $3 WHERE schedule_id = $1 AND source_id = $2`, in.ScheduleID, in.SourceID, seq); err != nil {
@@ -512,7 +537,17 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $
 	}
 	// The schema claims and their changes are written in the same transaction, after the parameter observations that
 	// their foreign key names.
-	schemaDiff, err := p.diffSchema(ctx, tx, prev)
+	schemaPrev := prev
+	if schemaPrev == nil && p.fact == asm.APISchemaFactObserved && len(p.claims) > 0 {
+		// An observation source that never had a complete revision (a scan is always partial) still records the growth of
+		// its observed type unions: the field-level diff is anchored on the newest earlier revision of the source whose
+		// details are kept. Observed changes are additive only, so a partial anchor never turns absence into removal; the
+		// membership diff above keeps its complete-only baseline.
+		if schemaPrev, err = loadAPIObservedAnchor(ctx, tx, in.ScheduleID, in.SourceID, in.RevisionID); err != nil {
+			return res, err
+		}
+	}
+	schemaDiff, err := p.diffSchema(ctx, tx, schemaPrev)
 	if err != nil {
 		return res, err
 	}
@@ -543,10 +578,23 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $
 
 // loadAPIBaseline rebuilds the latest complete revision of the source from the ledger, or nil.
 func loadAPIBaseline(ctx context.Context, tx *sql.Tx, schedule int64, source string) (*asm.APIRevision, error) {
+	return loadAPIRevision(ctx, tx, schedule, source, `SELECT revision_id, source_kind, scope_revision, parser_revision, policy_revision, coverage, details_pruned_at
+FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND coverage = 'complete' ORDER BY seq DESC LIMIT 1`)
+}
+
+// loadAPIObservedAnchor rebuilds the newest partial revision of the source other than exclude whose details are kept,
+// or nil. It anchors the field-level diff of an observation source that has no complete revision (see the caller).
+func loadAPIObservedAnchor(ctx context.Context, tx *sql.Tx, schedule int64, source, exclude string) (*asm.APIRevision, error) {
+	return loadAPIRevision(ctx, tx, schedule, source, `SELECT revision_id, source_kind, scope_revision, parser_revision, policy_revision, coverage, details_pruned_at
+FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND revision_id <> $3 AND coverage = 'partial' AND details_pruned_at IS NULL
+ORDER BY seq DESC LIMIT 1`, exclude)
+}
+
+// loadAPIRevision rebuilds the revision the query selects (schedule and source are $1 and $2) with its membership.
+func loadAPIRevision(ctx context.Context, tx *sql.Tx, schedule int64, source, query string, extra ...any) (*asm.APIRevision, error) {
 	v := asm.APIRevision{ScheduleID: schedule, SourceID: source}
 	var pruned sql.NullTime
-	err := tx.QueryRowContext(ctx, `SELECT revision_id, source_kind, scope_revision, parser_revision, policy_revision, coverage, details_pruned_at
-FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND coverage = 'complete' ORDER BY seq DESC LIMIT 1`, schedule, source).
+	err := tx.QueryRowContext(ctx, query, append([]any{schedule, source}, extra...)...).
 		Scan(&v.RevisionID, &v.SourceKind, &v.ScopeRevision, &v.ParserRevision, &v.PolicyRevision, &v.Coverage, &pruned)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -799,6 +847,7 @@ type APISourceRevisionRow struct {
 	ParserRevision string    `json:"parser_revision"`
 	PolicyRevision string    `json:"policy_revision"`
 	Coverage       string    `json:"coverage"`
+	PartialReason  string    `json:"partial_reason,omitempty"` // "" when none was recorded (always for a complete revision)
 	Operations     int       `json:"operations"`
 	Parameters     int       `json:"parameters"`
 	Comparison     string    `json:"comparison"`
@@ -903,7 +952,7 @@ func (d *DB) ListAPISourceRevisions(ctx context.Context, scheduleID int64, sourc
 		beforeSeq = 1<<62 - 1
 	}
 	n := apiPageLimit(limit)
-	r, err := d.QueryContext(ctx, `SELECT source_id, revision_id, seq, source_kind, fact_kind, scope_revision, parser_revision, policy_revision, coverage,
+	r, err := d.QueryContext(ctx, `SELECT source_id, revision_id, seq, source_kind, fact_kind, scope_revision, parser_revision, policy_revision, coverage, partial_reason,
 operation_count, parameter_count, comparison, COALESCE(baseline_revision_id, ''), run_id, observed_at, details_pruned_at IS NOT NULL
 FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND seq < $3 ORDER BY seq DESC LIMIT $4`, scheduleID, sourceID, beforeSeq, n+1)
 	if err != nil {
@@ -912,7 +961,7 @@ FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND seq 
 	defer r.Close()
 	for r.Next() {
 		var v APISourceRevisionRow
-		if err = r.Scan(&v.SourceID, &v.RevisionID, &v.Seq, &v.SourceKind, &v.FactKind, &v.ScopeRevision, &v.ParserRevision, &v.PolicyRevision, &v.Coverage,
+		if err = r.Scan(&v.SourceID, &v.RevisionID, &v.Seq, &v.SourceKind, &v.FactKind, &v.ScopeRevision, &v.ParserRevision, &v.PolicyRevision, &v.Coverage, &v.PartialReason,
 			&v.Operations, &v.Parameters, &v.Comparison, &v.BaselineID, &v.RunID, &v.ObservedAt, &v.DetailsPruned); err != nil {
 			return nil, 0, err
 		}
