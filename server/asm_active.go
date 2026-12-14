@@ -30,6 +30,7 @@ import (
 	actool "github.com/mkilijanek/Norma/tool"
 	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/asm"
+	"github.com/mkilijanek/artex/db"
 )
 
 // The light active tools of the ASM agent (ADR 0018 phase 4, section 4.1): asm_port_scan, asm_service_probe,
@@ -589,6 +590,8 @@ func (s *Server) toolASMPortScan() actool.CoreTool {
 				// The probes were already sent; storing them sends nothing, so it must not depend on ctx still being live.
 				wctx, wcancel := context.WithTimeout(context.WithoutCancel(ctx), asmWriteTimeout)
 				defer wcancel()
+				now := rt.clock.Now().UTC()
+				var rec asm.Asset
 				err = s.asmUpdateAsset(wctx, ses, tg.host, func(a *asm.Asset) {
 					var keep []asm.Port
 					for _, p := range a.Ports {
@@ -607,7 +610,8 @@ func (s *Server) toolASMPortScan() actool.CoreTool {
 					}
 					sort.Slice(keep, func(i, j int) bool { return keep[i].Port < keep[j].Port })
 					a.Ports = keep
-					a.LastSeen = rt.clock.Now().UTC()
+					a.LastSeen = now
+					rec = *a
 				})
 				var r *asmRefusal
 				if err != nil && !errors.As(err, &r) {
@@ -616,13 +620,19 @@ func (s *Server) toolASMPortScan() actool.CoreTool {
 				if err != nil {
 					return nil, detail, nil, err
 				}
+				// Durable observations (#384): one port_open per port whose dial completed open; a cut dial yields none.
+				var obs []db.ASMObservationInput
+				for _, p := range open {
+					obs = append(obs, db.ASMObservationInput{Asset: asmObsAsset(rec), Endpoint: asmObsEndpoint(tg.d.Checked, p), Kind: "port_open"})
+				}
+				obsDelta := s.asmRecordObservations(ctx, ses, "asm_port_scan", now, obs)
 				s.asmNotePortScan(wctx, ses, tg.host, scanned, filtered || stopWhy != "") // the port set the diff may qualify (#381)
 				if open == nil {
 					open = []int{}
 				}
 				res := map[string]any{"host": tg.host, "ip": tg.key, "open_ports": open, "scanned": len(scanned), "total_ports": len(ports), "complete": !filtered && len(scanned) == len(ports),
 					"window_left_seconds": asmWindowLeft(ses, rt.clock.Now())} // time left after the scan (#338)
-				delta := asmCounters{"active_probes": 1}
+				delta := asmAddDelta(asmCounters{"active_probes": 1}, obsDelta)
 				if filtered {
 					res["filtered"] = true
 					delta["filtered_hosts"] = 1
@@ -745,13 +755,16 @@ func (s *Server) toolASMServiceProbe() actool.CoreTool {
 				banner = asmClean(banner, asmBannerMax)
 				service, version := asmGuessService(a.Port, banner)
 				service, version = asmStr(service, 40), asmStr(version, asmDetailMaxRunes)
+				now := rt.clock.Now().UTC()
+				var rec asm.Asset
 				err = s.asmUpdateAsset(ctx, ses, tg.host, func(as *asm.Asset) {
 					for i := range as.Ports {
 						if as.Ports[i].Port == a.Port {
 							as.Ports[i].Service, as.Ports[i].Version = service, version
 						}
 					}
-					as.LastSeen = rt.clock.Now().UTC()
+					as.LastSeen = now
+					rec = *as
 				})
 				var r *asmRefusal
 				if err != nil && !errors.As(err, &r) {
@@ -760,11 +773,12 @@ func (s *Server) toolASMServiceProbe() actool.CoreTool {
 				if err != nil {
 					return nil, detail, nil, err
 				}
+				obsDelta := s.asmRecordObservations(ctx, ses, "asm_service_probe", now, asmServiceObservation(asmObsAsset(rec), tg.d.Checked, a.Port, banner, service))
 				f := agent.NewDataFrame("asm")
 				return map[string]any{
 					"data_envelope": strings.TrimSpace(f.Intro()), "host": tg.host, "port": a.Port, "mode": mode,
 					"observed": frameJSON(f, "service.observed", map[string]string{"banner": banner, "service": service, "version": version}),
-				}, fmt.Sprintf("%s mode=%s service=%s", detail, mode, service), asmCounters{"active_probes": 1}, nil
+				}, fmt.Sprintf("%s mode=%s service=%s", detail, mode, service), asmAddDelta(asmCounters{"active_probes": 1}, obsDelta), nil
 			})
 		})
 }
@@ -919,7 +933,9 @@ func (s *Server) toolASMTLSInspect() actool.CoreTool {
 					Fingerprint: hex.EncodeToString(sum[:]), Issuer: asmCertName(leaf.Issuer.String()), Subject: asmCertName(leaf.Subject.String()),
 					SANs: sans, NotAfter: leaf.NotAfter.UTC(), Protocols: protocols, Ciphers: ciphers,
 				}
-				err = s.asmUpdateAsset(ctx, ses, tg.host, func(as *asm.Asset) { as.TLS = info; as.LastSeen = rt.clock.Now().UTC() })
+				seen := rt.clock.Now().UTC()
+				var rec asm.Asset
+				err = s.asmUpdateAsset(ctx, ses, tg.host, func(as *asm.Asset) { as.TLS = info; as.LastSeen = seen; rec = *as })
 				var r *asmRefusal
 				if err != nil && !errors.As(err, &r) {
 					return nil, detail, nil, errors.New("the certificate data cannot be stored")
@@ -927,6 +943,17 @@ func (s *Server) toolASMTLSInspect() actool.CoreTool {
 				if err != nil {
 					return nil, detail, nil, err
 				}
+				// Durable observation (#384): the digest, expiry, accepted protocols and SAN count; no certificate text. A sweep
+				// cut before every version was tried (window, rate wait, cancellation) did not observe the accepted set, so the
+				// protocols are left out; the certificate fields come from a completed handshake and stay.
+				tlsFields := map[string]any{"fingerprint": info.Fingerprint, "not_after": info.NotAfter.Format(time.RFC3339),
+					"san_count": min(len(leaf.DNSNames)+len(leaf.IPAddresses), 10000)}
+				if stop == "" && ctx.Err() == nil {
+					tlsFields["protocols"] = slices.Clone(protocols)
+				}
+				obsDelta := s.asmRecordObservations(ctx, ses, "asm_tls_inspect", seen, []db.ASMObservationInput{{
+					Asset: asmObsAsset(rec), Endpoint: asmObsEndpoint(tg.d.Checked, a.Port), Kind: "tls", Fields: tlsFields,
+				}})
 				var chainNames []string
 				for _, c := range chain[:min(len(chain), asmChainMax)] {
 					chainNames = append(chainNames, asmCertName(c.Subject.String()))
@@ -949,7 +976,7 @@ func (s *Server) toolASMTLSInspect() actool.CoreTool {
 				if stop != "" {
 					res["stopped_early"] = stop
 				}
-				return res, fmt.Sprintf("%s protocols=%s trusted=%t", detail, strings.Join(protocols, ","), verr == nil), asmCounters{"active_probes": 1}, nil
+				return res, fmt.Sprintf("%s protocols=%s trusted=%t", detail, strings.Join(protocols, ","), verr == nil), asmAddDelta(asmCounters{"active_probes": 1}, obsDelta), nil
 			})
 		})
 }
@@ -1112,7 +1139,7 @@ func (s *Server) toolASMHTTPFingerprint() actool.CoreTool {
 				detail += " url=" + asmSafeURL(base)
 				d, cur := tg.d, base
 				var chain []string
-				var own *asmHTTPResp
+				var own, rootResp *asmHTTPResp // rootResp: the answer to base itself, the one URL this tool chose
 				var left, notes, apiNote string
 				var apiDelta asmCounters
 				var rootErr error
@@ -1129,6 +1156,7 @@ func (s *Server) toolASMHTTPFingerprint() actool.CoreTool {
 						break
 					}
 					if hop == 0 { // the root request is the one URL this tool chose; a redirect target is the target's choice
+						rootResp = resp
 						apiNote, apiDelta = s.asmRecordAPI(ctx, ses, "asm_http_fingerprint", tg.host, cur, resp)
 					}
 					chain = append(chain, fmt.Sprintf("%d %s", resp.Status, asmSafeURL(cur)))
@@ -1179,7 +1207,9 @@ func (s *Server) toolASMHTTPFingerprint() actool.CoreTool {
 					}
 				}
 				info := &asm.HTTPInfo{Status: own.Status, Title: own.Title, Server: headers["Server"], Headers: headers, Redirects: chain}
-				err = s.asmUpdateAsset(ctx, ses, tg.host, func(as *asm.Asset) { as.HTTP = info; as.LastSeen = s.asmRT().clock.Now().UTC() })
+				seen := s.asmRT().clock.Now().UTC()
+				var rec asm.Asset
+				err = s.asmUpdateAsset(ctx, ses, tg.host, func(as *asm.Asset) { as.HTTP = info; as.LastSeen = seen; rec = *as })
 				var r *asmRefusal
 				if err != nil && !errors.As(err, &r) {
 					return nil, detail, nil, errors.New("the fingerprint cannot be stored")
@@ -1187,6 +1217,7 @@ func (s *Server) toolASMHTTPFingerprint() actool.CoreTool {
 				if err != nil {
 					return nil, detail, nil, err
 				}
+				obsDelta := s.asmRecordObservations(ctx, ses, "asm_http_fingerprint", seen, asmHTTPObservation(asmObsAsset(rec), tg.d.Checked, base, rootResp, len(chain)))
 				f := agent.NewDataFrame("asm")
 				res := map[string]any{
 					"data_envelope": strings.TrimSpace(f.Intro()), "host": tg.host,
@@ -1212,7 +1243,7 @@ func (s *Server) toolASMHTTPFingerprint() actool.CoreTool {
 				for k, v := range apiDelta {
 					delta[k] += v
 				}
-				return res, out, delta, nil
+				return res, out, asmAddDelta(delta, obsDelta), nil
 			})
 		})
 }
