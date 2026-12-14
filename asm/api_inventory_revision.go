@@ -129,8 +129,12 @@ func equalAPIRevisionMembership(a, b apiRevisionIndex) bool {
 	return true
 }
 
-// DiffAPIRevision compares a source only with its own comparable complete
-// baseline. Additions are source-relative (not globally new inventory).
+// DiffAPIRevision compares a source only with its own comparable baseline.
+// A specification is compared only with a complete baseline. An observation
+// source (a scan, always partial) is also compared with a partial baseline
+// (#422, ADR 0021 2.3), which the repository builds from what the source
+// already knew: against it only additions are recorded, never a removal.
+// Additions are source-relative (not globally new inventory).
 // Absence can establish documented removal ONLY between complete revisions
 // of the same specification. Even a complete scan cannot prove removal.
 // Initial or incomparable input publishes no invented change events.
@@ -163,12 +167,19 @@ func DiffAPIRevision(previous *APIRevision, current APIRevision) (APIRevisionDif
 		out.Comparison = "replay"
 		return out, nil
 	}
-	if previous.Coverage != "complete" || current.Coverage == "failed" || current.Coverage == "not_tested" {
+	switch {
+	case current.Coverage == "failed", current.Coverage == "not_tested":
+		out.Comparison = "incomparable"
+		return out, nil
+	case previous.Coverage == "complete":
+	case previous.Coverage == "partial" && current.SourceKind == "observation":
+		// Positive changes only: NegativeAllowed below is false for every observation source.
+	default:
 		out.Comparison = "incomparable"
 		return out, nil
 	}
 	out.Comparison = "compared"
-	out.NegativeAllowed = current.SourceKind == "specification" && current.Coverage == "complete"
+	out.NegativeAllowed = current.SourceKind == "specification" && current.Coverage == "complete" && previous.Coverage == "complete"
 	for id := range now.ops {
 		if !old.ops[id] {
 			out.Changes = append(out.Changes, APIRevisionChange{Kind: "added_to_source", Entity: "operation", ID: id})
