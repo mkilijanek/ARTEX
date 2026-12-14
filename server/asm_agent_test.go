@@ -922,3 +922,141 @@ func TestASMParallelRecordsKeepEveryAsset(t *testing.T) {
 		t.Fatalf("counters: %v", c)
 	}
 }
+
+// ---- detached writes and interrupted outcomes (#331 S1) ---------------------------------------------------------
+
+func TestASMLogSurvivesCancelledContext(t *testing.T) {
+	f := newASMFixture(t, "")
+	ctx, run := f.run()
+	ses, err := f.s.asmSessionFor(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cctx, cancel := context.WithCancelCause(ctx)
+	cancel(context.Canceled)
+	f.s.asmLog(cctx, ses, "asm_ct_lookup", "ok after the stop", asmCounters{"active_probes": 1})
+	if got := f.artifact(run, "actions.log"); strings.Count(got, "tool=asm_ct_lookup ok after the stop") != 1 {
+		t.Fatalf("actions.log: %q", got)
+	}
+	if c := parseASMCounters(f.reload(run).Counters); c["active_probes"] != 1 {
+		t.Fatalf("counters: %v", c)
+	}
+}
+
+func TestASMInterruptedStopAndTokenBudget(t *testing.T) {
+	cases := []struct {
+		name   string
+		cancel func(context.CancelCauseFunc, *asmFixture)
+		want   string
+	}{
+		{"operator stop", func(c context.CancelCauseFunc, _ *asmFixture) { c(context.Canceled) }, "interrupted STOPPED"},
+		{"token budget", func(c context.CancelCauseFunc, _ *asmFixture) { c(errASMTokenBudget) }, "interrupted TOKEN_BUDGET"},
+		{"clock past the window", func(c context.CancelCauseFunc, f *asmFixture) {
+			f.clock.set(f.window.Add(time.Second))
+			c(context.Canceled)
+		}, "interrupted WINDOW_CLOSED"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newASMFixture(t, "")
+			ctx, run := f.run()
+			cctx, cancel := context.WithCancelCause(ctx)
+			defer cancel(nil)
+			// A local tool that is cut while it runs: asm_get_context never looks at ctx after the gate, so the cut is
+			// made inside the call through the baseline read, which is not network but is the frame under test.
+			res, err := f.s.asmCall(cctx, "asm_get_context", false, func(*asmSession) (map[string]any, string, asmCounters, error) {
+				tc.cancel(cancel, f)
+				return map[string]any{"ok": true}, "detail", asmCounters{"assets": 2}, nil
+			})
+			if err != nil || res.IsError {
+				t.Fatalf("the model must still get fn's result: %v %v", res, err)
+			}
+			got := f.artifact(run, "actions.log")
+			if strings.Count(got, "tool=asm_get_context "+tc.want+" detail") != 1 {
+				t.Fatalf("actions.log: %q", got)
+			}
+			c := parseASMCounters(f.reload(run).Counters)
+			if c["interrupted"] != 1 || c["assets"] != 2 || c["tool_calls"] != 1 {
+				t.Fatalf("counters: %v", c)
+			}
+		})
+	}
+
+	t.Run("not cancelled is not interrupted", func(t *testing.T) {
+		f := newASMFixture(t, "")
+		ctx, run := f.run()
+		cctx, cancel := context.WithCancelCause(ctx)
+		res, err := f.s.asmCall(cctx, "asm_get_context", false, func(*asmSession) (map[string]any, string, asmCounters, error) {
+			return map[string]any{"ok": true}, "detail", asmCounters{"assets": 1}, nil
+		})
+		cancel(context.Canceled) // after the call returned: too late to matter
+		if err != nil || res.IsError {
+			t.Fatal(res, err)
+		}
+		got := f.artifact(run, "actions.log")
+		if strings.Contains(got, "interrupted") || strings.Count(got, "tool=asm_get_context ok detail") != 1 {
+			t.Fatalf("actions.log: %q", got)
+		}
+		if c := parseASMCounters(f.reload(run).Counters); c["interrupted"] != 0 || c["assets"] != 1 {
+			t.Fatalf("counters: %v", c)
+		}
+	})
+
+	t.Run("cut before the gate", func(t *testing.T) {
+		f := newASMFixture(t, "")
+		ctx, run := f.run()
+		cctx, cancel := context.WithCancelCause(ctx)
+		// The clock is read after the session and right before the gate: the run is cut exactly there.
+		f.s.asmRT().clock = &asmCutClock{asmFakeClock: f.clock, cut: func() { cancel(errASMTokenBudget) }}
+		ran := false
+		res, _ := f.s.asmCall(cctx, "asm_get_context", false, func(*asmSession) (map[string]any, string, asmCounters, error) {
+			ran = true
+			return nil, "", nil, nil
+		})
+		if ran || !res.IsError {
+			t.Fatalf("fn ran after a cut gate: %v %v", ran, res)
+		}
+		got := f.artifact(run, "actions.log")
+		if strings.Count(got, "tool=asm_get_context interrupted TOKEN_BUDGET") != 1 {
+			t.Fatalf("actions.log: %q", got)
+		}
+		if c := parseASMCounters(f.reload(run).Counters); c["interrupted"] != 1 || c["tool_calls"] != 0 {
+			t.Fatalf("counters: %v", c)
+		}
+	})
+}
+
+// asmCutClock runs cut once, on the first reading of the time.
+type asmCutClock struct {
+	*asmFakeClock
+	once sync.Once
+	cut  func()
+}
+
+func (c *asmCutClock) Now() time.Time {
+	c.once.Do(c.cut)
+	return c.asmFakeClock.Now()
+}
+
+func TestASMToolPutsTheToolUseIDInTheContext(t *testing.T) {
+	var got string
+	tool := asmTool("asm_x", "d", objSchema(map[string]any{}), false, func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
+		got = asmToolUseID(ctx)
+		return actool.Result{}, nil
+	})
+	if _, err := tool.Call(context.Background(), json.RawMessage(`{}`), &actool.ToolContext{ToolUseID: "toolu_01"}); err != nil || got != "toolu_01" {
+		t.Fatalf("tool use id %q err %v", got, err)
+	}
+	got = "x"
+	if _, err := tool.Call(context.Background(), json.RawMessage(`{}`), nil); err != nil || got != "" {
+		t.Fatalf("no tool context: %q %v", got, err)
+	}
+	if tool.IsConcurrencySafe(nil) {
+		t.Fatal("concurrent=false builds a concurrent tool")
+	}
+	for _, at := range (&Server{}).asmTools() {
+		if at.IsConcurrencySafe(nil) {
+			t.Fatalf("%s is concurrent in S1", at.Name())
+		}
+	}
+}
