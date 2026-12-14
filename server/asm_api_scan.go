@@ -2,8 +2,6 @@ package server
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -218,11 +216,13 @@ func (s *Server) asmRecordAPI(ctx context.Context, ses *asmSession, tool, host s
 		return "api_inventory=skipped(bad_origin)", nil
 	}
 	opID, _ := asm.APIOperationKey(obs.op)
+	// The scope revision is the opaque key of the stored scope document (operator configuration, not an observation).
+	scopeRev := asm.APIScopeRevision(ses.sched.Scope)
 	ids := make([]string, 0, len(obs.params))
 	in := db.APIRevisionInput{
 		ScheduleID: ses.sched.ID, SourceKind: "observation", Coverage: "partial",
 		SourceID:       "scan-" + org.ID,
-		ScopeRevision:  asmAPIDigest(ses.sched.Scope),
+		ScopeRevision:  scopeRev,
 		ParserRevision: asmAPIParserRevision, PolicyRevision: asmAPIPolicyRevision,
 		RunID: &ses.run.ID, ObservedAt: s.asmRT().clock.Now().UTC(),
 	}
@@ -239,7 +239,11 @@ func (s *Server) asmRecordAPI(ctx context.Context, ses *asmSession, tool, host s
 	sort.Strings(ids)
 	// The revision id names the run and the content, so a restart or replay of the same observation is a no-op and a
 	// different observation of the same run is another revision, never a conflict.
-	in.RevisionID = fmt.Sprintf("r%d-%s", ses.run.ID, asmAPIDigest([]byte(opID + "|" + strings.Join(ids, ",") + "|" + note))[:40])
+	rid, err := asmAPIRevisionID(ses.run.ID, opID, ids, note)
+	if err != nil {
+		return "api_inventory=skipped(bad_revision_key)", nil
+	}
+	in.RevisionID = rid
 	res, err := s.m.pg.IngestAPIRevision(ctx, in)
 	if err != nil {
 		log.Printf("[asm] run=%d api inventory: %v", ses.run.ID, err)
@@ -251,7 +255,14 @@ func (s *Server) asmRecordAPI(ctx context.Context, ses *asmSession, tool, host s
 	return fmt.Sprintf("api_inventory=partial params=%d note=%s evidence=%s", len(in.Parameters), note, evidence), asmCounters{"api_observations": 1}
 }
 
-func asmAPIDigest(b []byte) string {
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
+// asmAPIRevisionID is the revision id of one observation: the run and the content, so a replay of the same observation
+// is a no-op and a different observation of the same run is another revision. Only the opaque operation key, the sorted
+// opaque parameter keys and the fixed note token are keyed; no observed value can reach the id.
+func asmAPIRevisionID(runID int64, opID string, sortedIDs []string, note string) (string, error) {
+	members := append(append([]string{opID, "params"}, sortedIDs...), "note", note)
+	k, err := asm.APIRevisionContentKey("scan", members...)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("r%d-%s", runID, k[:40]), nil
 }

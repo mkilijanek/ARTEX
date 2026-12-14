@@ -314,3 +314,38 @@ func TestASMAPIScanLifecycleE2E(t *testing.T) {
 		t.Fatalf("counters %s", run4.Counters)
 	}
 }
+
+func TestASMAPIRevisionIDKeysIdentityOnly(t *testing.T) {
+	op := strings.Repeat("a", 64)
+	p1, p2 := strings.Repeat("b", 64), strings.Repeat("c", 64)
+	a, err := asmAPIRevisionID(7, op, []string{p1, p2}, "ok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := asmAPIRevisionID(7, op, []string{p1, p2}, "ok"); a != b {
+		t.Fatal("same observation of the same run must give the same id (replay no-op)")
+	}
+	for name, got := range map[string][2]any{
+		"other params": {[]string{p1}, "ok"}, "other note": {[]string{p1, p2}, "body_redacted"},
+	} {
+		id, err := asmAPIRevisionID(7, op, got[0].([]string), got[1].(string))
+		if err != nil || id == a {
+			t.Errorf("%s: distinct observation must be a new revision (%q, %v)", name, id, err)
+		}
+	}
+	if id, _ := asmAPIRevisionID(8, op, []string{p1, p2}, "ok"); id == a {
+		t.Error("another run shares the id")
+	}
+	// An observed value (a header value, a body value, a token) is not an identity key and is refused, never keyed.
+	for _, v := range []string{"Bearer eyJhbGciOi.abc", "password=hunter2", "user@example.com"} {
+		if _, err := asmAPIRevisionID(7, op, []string{p1}, v); err == nil {
+			t.Errorf("observed value %q reached the revision id", v)
+		}
+		if _, err := asmAPIRevisionID(7, op, []string{v}, "ok"); err == nil {
+			t.Errorf("observed value %q reached the revision id as a parameter key", v)
+		}
+	}
+	if len(a) > 128 {
+		t.Errorf("id %q", a)
+	}
+}

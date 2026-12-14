@@ -225,3 +225,28 @@ func TestAPIResponseSelectorIdentity(t *testing.T) {
 		t.Fatal("response selector accepted on request")
 	}
 }
+
+func TestAPIRevisionContentKey(t *testing.T) {
+	op := mustAPIOperationKey(t, apiTestOperation())
+	a, err := APIRevisionContentKey("scan", op, "body_redacted")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := APIRevisionContentKey("scan", op, "body_redacted"); a != b {
+		t.Fatal("not deterministic")
+	}
+	if c, _ := APIRevisionContentKey("scan", op, "ok"); a == c {
+		t.Fatal("a different observation shares a key")
+	}
+	if d, _ := APIRevisionContentKey("scan", op, "body_redacted", op); a == d {
+		t.Fatal("membership ignored")
+	}
+	for _, bad := range []string{"Bearer abc.def", "password=hunter2", "", "a b", strings.Repeat("a", 65), "Www-Authenticate"} {
+		if _, err := APIRevisionContentKey("scan", bad); err == nil {
+			t.Errorf("member %q accepted", bad)
+		}
+	}
+	if _, err := APIRevisionContentKey("Scan x"); err == nil {
+		t.Error("bad label accepted")
+	}
+}

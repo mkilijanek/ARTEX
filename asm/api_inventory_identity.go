@@ -7,6 +7,7 @@ import (
 	"errors"
 	"mime"
 	"net"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
@@ -286,4 +287,29 @@ func APIParameterKey(v APIParameterIdentity) (string, error) {
 	}
 	return apiKey(APIInventoryKeyVersion, "parameter", v.ScheduleID, v.OperationID,
 		v.Direction, selector, v.Location, name, media, path)
+}
+
+// APIRevisionContentKey is the opaque, deterministic key of one scanner revision: the label names the kind of key, and the
+// members are the opaque keys of the operation and parameters (APIOperationKey, APIParameterKey) and short fixed
+// tokens. It hashes identity keys only, never an observed value: every member must be a lowercase 64-digit key or a short
+// token of [a-z0-9_], anything else is refused. Members are sorted by the caller where order is not meaningful.
+func APIRevisionContentKey(label string, members ...string) (string, error) {
+	if !apiRevisionMemberRE.MatchString(label) {
+		return "", errors.New("invalid API revision key label")
+	}
+	for _, m := range members {
+		if !apiRevisionMemberRE.MatchString(m) {
+			return "", errors.New("invalid API revision key member")
+		}
+	}
+	return apiKey(APIInventoryKeyVersion, "revision-content", label, members)
+}
+
+var apiRevisionMemberRE = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+
+// APIScopeRevision is the opaque revision id of a stored scope document. The document is operator configuration (the
+// authorized targets), never an observation; equal documents give equal ids.
+func APIScopeRevision(document []byte) string {
+	k, _ := apiKey(APIInventoryKeyVersion, "scope-document", string(document))
+	return k
 }
