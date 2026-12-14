@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/mkilijanek/artex/agent"
@@ -72,6 +74,42 @@ func newCredLab(t *testing.T, addr string, useTLS bool) *credLab {
 	if err != nil {
 		t.Fatalf("lab listen %s: %v", addr, err)
 	}
+	return newCredLabOn(t, ln, useTLS)
+}
+
+// newCredLabPair starts two plain labs on the same port, one on each address. The port is
+// chosen by the kernel for the first address; when the second address already has that port
+// taken by another process (seen on a shared CI runner: "bind: address already in use"), the
+// pair is retried on a fresh port instead of failing the test. Only EADDRINUSE is retried (bounded, 20 tries); any
+// other error fails at once. Both listeners stay owned from bind to Close: the first port is assigned by the OS and
+// held while the second address is bound, so there is no select-then-bind window on the first address. The two
+// addresses must share one port, which the OS cannot assign atomically; that is why the second bind can collide.
+func newCredLabPair(t *testing.T, first, second string) (*credLab, *credLab) {
+	t.Helper()
+	var lastErr error
+	for range 20 {
+		ln1, err := net.Listen("tcp", net.JoinHostPort(first, "0"))
+		if err != nil {
+			t.Fatalf("lab listen %s: %v", first, err)
+		}
+		_, port, _ := net.SplitHostPort(ln1.Addr().String())
+		ln2, err := net.Listen("tcp", net.JoinHostPort(second, port))
+		if err != nil {
+			ln1.Close()
+			if !errors.Is(err, syscall.EADDRINUSE) {
+				t.Fatalf("lab listen %s:%s: %v", second, port, err)
+			}
+			lastErr = err
+			continue
+		}
+		return newCredLabOn(t, ln1, false), newCredLabOn(t, ln2, false)
+	}
+	t.Fatalf("no common free port on %s and %s after 20 tries: %v", first, second, lastErr)
+	return nil, nil
+}
+
+func newCredLabOn(t *testing.T, ln net.Listener, useTLS bool) *credLab {
+	t.Helper()
 	lab := &credLab{}
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(lab.serve))
 	srv.Listener = credCountingListener{ln, &lab.conns}
@@ -506,8 +544,7 @@ func TestCustomHTTPInitialURLPolicy(t *testing.T) {
 		// The database host is resolved through the same injected resolver. Pin the DSN to an
 		// address literal so an ambient DSN on "localhost" (hosted CI) cannot use up an answer.
 		t.Setenv("ARTEX_PG_DSN", "postgres://artex:pw@10.77.0.9:5432/artex?sslmode=disable")
-		pinned := newCredLab(t, "127.0.0.2:0", false)
-		trap := newCredLab(t, "127.0.0.1:"+pinned.port, false)
+		pinned, trap := newCredLabPair(t, "127.0.0.2", "127.0.0.1")
 		res := newCredResolver(map[string][]string{})
 		res.seq["localhost"] = [][]string{{"127.0.0.2"}, {"127.0.0.1"}}
 		setCredPolicy(t, credStaticRules(nil, nil), "1", res)
