@@ -491,7 +491,7 @@ func (s *Server) asmDownloadArtifact(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(a.Content)
 }
 
-// asmDownloadArtifactsZip serves the stored files of a run as one ZIP: only the five names of db.ASMArtifactNames, each
+// asmDownloadArtifactsZip serves the stored files of a run as one ZIP: only the names of db.ASMArtifactNames, each
 // entry exactly the stored bytes (so its SHA-256 is the one in the artifact list and in X-Artifact-SHA256-<name>), no
 // directories and no other file. baseline.json is a view of another run and is not in it.
 func (s *Server) asmDownloadArtifactsZip(w http.ResponseWriter, r *http.Request) {
@@ -550,7 +550,7 @@ func (s *Server) asmDownloadArtifactsZip(w http.ResponseWriter, r *http.Request)
 	_, _ = w.Write(buf.Bytes())
 }
 
-// asmZipEntryName is the name an artifact has in the ZIP: the artifact name itself when it is one of the five run files,
+// asmZipEntryName is the name an artifact has in the ZIP: the artifact name itself when it is one of the run files,
 // otherwise nothing. A name is never built from anything else, so "../x", an absolute path or a separator cannot get in.
 func asmZipEntryName(name string) (string, bool) {
 	if !slices.Contains(db.ASMArtifactNames, name) || name != path.Base(name) || strings.ContainsAny(name, `/\`) {

@@ -176,7 +176,7 @@ func TestOfflineImportStoresDocumentedRevisionAndReplays(t *testing.T) {
 	}
 	r := revs[0]
 	if r.RevisionID != rid || r.SourceKind != "specification" || r.FactKind != "documented" || r.Coverage != "partial" ||
-		r.ParserRevision != "offline-openapi-1" || r.PolicyRevision != asmImportPolicyRevision || r.RunID != nil ||
+		r.ParserRevision != "offline-openapi-2" || r.PolicyRevision != asmImportPolicyRevision || r.RunID != nil ||
 		r.Operations != 2 || r.Parameters != 10 || r.ScopeRevision == "" {
 		t.Fatalf("revision %+v (id %s)", r, rid)
 	}
@@ -351,10 +351,12 @@ func TestOfflineImportPathPolicyAndRevisionID(t *testing.T) {
 	if err != nil || len(a) > 128 {
 		t.Fatalf("%q %v", a, err)
 	}
-	// A result without claims keys exactly as before claims were carried (golden id of the pre-claims function), so an
-	// import stored by an older binary replays as a no-op.
-	if want := "imp-387117e38525dc621bae6d0f040547a542bf284e"; a != want {
-		t.Errorf("claim-less revision id %q, want the pre-claims id %q", a, want)
+	// A result without claims keys exactly as before claims were carried (golden id of the pre-claims function, under the
+	// parser revision it ran with), so an import stored by an older binary of the same parser replays as a no-op. The
+	// parser revision is keyed: offline-openapi/2 gives every document one new id once.
+	if old, err := asmImportRevisionID(org.ID, scope, "offline-openapi/1", []string{op}, []string{p1, p2}, nil); err != nil ||
+		old != "imp-387117e38525dc621bae6d0f040547a542bf284e" {
+		t.Errorf("claim-less revision id %q %v, want the pre-claims id", old, err)
 	}
 	if b, _ := asmImportRevisionID(org.ID, scope, asm.OfflineOpenAPIParserVersion, []string{op}, []string{p2, p1}, map[string][]db.APIIngestClaim{}); a != b {
 		t.Error("an empty claim map changed the id")
@@ -363,7 +365,7 @@ func TestOfflineImportPathPolicyAndRevisionID(t *testing.T) {
 		t.Error("member order changed the id")
 	}
 	for name, args := range map[string][3]string{
-		"other scope": {strings.Repeat("e", 64), asm.OfflineOpenAPIParserVersion, p2}, "other parser": {scope, "offline-openapi/2", p2},
+		"other scope": {strings.Repeat("e", 64), asm.OfflineOpenAPIParserVersion, p2}, "other parser": {scope, "offline-openapi/1", p2},
 		"other params": {scope, asm.OfflineOpenAPIParserVersion, strings.Repeat("f", 64)},
 	} {
 		if id, err := asmImportRevisionID(org.ID, args[0], args[1], []string{op}, []string{p1, args[2]}, nil); err != nil || id == a {
