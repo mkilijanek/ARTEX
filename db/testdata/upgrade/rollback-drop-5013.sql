@@ -7,7 +7,8 @@
 -- claim changes. The API inventory of 5012 (origins, operations, parameters, the revision ledger, observations and
 -- changes) stays; a revision whose claims are dropped keeps its ledger row and its digest, so a replay of it with the same
 -- claims is still a no-op.
--- Order of the recipes on a database this release started: rollback-drop-5016.sql first, then rollback-drop-5015.sql,
+-- Order of the recipes on a database this release started: rollback-drop-5019.sql first, then rollback-drop-5016.sql,
+-- then rollback-drop-5015.sql,
 -- then rollback-drop-5014.sql (this file refuses while any of them is recorded), then this file, then rollback-drop-5012.sql, then
 -- rollback-drop-5011.sql, then rollback-drop-5010.sql, then rollback-drop-5009.sql, then rollback-drop-5008.sql, then
 -- rollback-drop-5007.sql, then rollback-drop-5006.sql, then rollback-drop-5005.sql, then rollback-drop-5004.sql, then
