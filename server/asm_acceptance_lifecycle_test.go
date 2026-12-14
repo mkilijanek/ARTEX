@@ -419,7 +419,7 @@ func TestASMAcceptanceLifecycleTwoNativeRuns(t *testing.T) {
 	x.assertOnlyInScope(t)
 }
 
-// A14 / A16 (route side) / A20: after both runs and the import, every read route answers exactly the stored rows (lists,
+// A14 / A20 (graph JSON only): after both runs and the import, every read route answers exactly the stored rows (lists,
 // detail, parameters, revisions, changes) and the graph JSON holds every stored operation and parameter with no
 // omission. A second schedule with its own data sees none of the first's rows and gets a bare 404 for every id of it
 // (and the other way round); an analyst gets 403 and an anonymous caller 401 on every route, with no data.
@@ -622,7 +622,9 @@ func TestASMAcceptanceLifecycleReadRoutesMatchStore(t *testing.T) {
 	}
 }
 
-// A08 / A15 / A22 (offline part) / A28: an offline import and native scans of the same origin coexist. They share the
+// A28, and in part A08 (facts kept apart, no conflicting claims), A15 (store failure, not concurrency) and A22 (the
+// declared operations get the scanned origin and their own source; no request to a declared route): an offline import
+// and native scans of the same origin coexist. They share the
 // origin and keep separate sources and facts: the import is a documented specification revision, the scans are observed
 // revisions of their runs; neither side writes the other's timestamps, a scan after the import changes no documented
 // fact and the import changed no observed fact. A rejected import (bad document, foreign, excluded or cross-schedule
@@ -663,7 +665,7 @@ func TestASMAcceptanceLifecycleImportAndScanCoexist(t *testing.T) {
 		if a, b := asmLCMarshal(t, []db.APIOperationRow{inv2[k].APIOperationRow}), asmLCMarshal(t, []db.APIOperationRow{o.APIOperationRow}); !slices.Equal(a, b) {
 			t.Errorf("the import changed the observed operation %s: %v -> %v", k, b, a)
 		}
-		if got := asmLCParams(t, pg, sid, o.ID); fmt.Sprint(asmLCMarshal(t, mapValues(got))) != fmt.Sprint(asmLCMarshal(t, mapValues(params1[k]))) {
+		if got := asmLCParams(t, pg, sid, o.ID); fmt.Sprint(asmLCMarshal(t, asmLCValues(got))) != fmt.Sprint(asmLCMarshal(t, asmLCValues(params1[k]))) {
 			t.Errorf("the import changed the observed parameters of %s", k)
 		}
 	}
@@ -802,7 +804,7 @@ END $$`); err != nil {
 	x.assertOnlyInScope(t)
 }
 
-func mapValues[K comparable, V any](m map[K]V) []V {
+func asmLCValues[K comparable, V any](m map[K]V) []V {
 	keys := make([]string, 0, len(m))
 	byKey := map[string]V{}
 	for k, v := range m {
@@ -836,7 +838,7 @@ func TestASMAcceptanceLifecycleSecretSweep(t *testing.T) {
 	if len(bodies) < 20 {
 		t.Fatalf("only %d route answers were swept", len(bodies))
 	}
-	seen := strings.ToLower(strings.Join(mapValues(bodies), "\n"))
+	seen := strings.ToLower(strings.Join(asmLCValues(bodies), "\n"))
 	// The sweep saw the inventory: the observed and declared paths and a body field of both runs are there.
 	for _, w := range []string{"/v1/private", "/v1/orders", "/v1/orders/{orderid}", `"region"`, `"page"`, sc.importRev} {
 		if !strings.Contains(seen, strings.ToLower(w)) {
