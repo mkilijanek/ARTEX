@@ -11,17 +11,20 @@ import (
 	"github.com/mkilijanek/artex/db/dbtest"
 )
 
-// Migration 5014 (the partial reason of the ASM API revision ledger, issue #323 S4) and its guarded drop recipe testdata/upgrade/rollback-drop-5014.sql. A database this release started has
-// 5014 as its newest fork migration, so the recipes of every earlier migration refuse it until 5014 is dropped.
+// Migration 5014 (the partial reason of the ASM API revision ledger, issue #323 S4) and its guarded drop recipe
+// testdata/upgrade/rollback-drop-5014.sql. 5015 is newer and its recipe runs first; the recipes of every earlier migration
+// refuse until 5014 is dropped.
 
 const (
 	partialReasonMigration        = "5014_asm_api_partial_reason.sql"
 	rollbackDropPartialReasonFile = "rollback-drop-5014.sql"
 )
 
-// dropPartialReasonMigrationIfRecorded runs the recipe of 5014 when the ledger has it (it is the newest, so it runs first).
+// dropPartialReasonMigrationIfRecorded runs the recipe of 5014 when the ledger has it, after the recipe of 5015 (which is
+// newer and runs first).
 func dropPartialReasonMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
+	dropAssetInventoryMigrationIfRecorded(t, d)
 	var n int
 	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5014`).Scan(&n); err != nil {
 		t.Fatal(err)
@@ -63,12 +66,12 @@ func partialReasonColumnExists(t *testing.T, q *sql.DB) bool {
 func TestMigrationAPIPartialReasonOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "apireasonolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{partialReasonMigration: nil})
+	older := migrationSet(t, fstest.MapFS{partialReasonMigration: nil, assetInventoryMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5014", partialReasonMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5014")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5015") // 5015 is on record too
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	if !partialReasonColumnExists(t, conn) {
@@ -91,6 +94,10 @@ func TestMigrationAPIPartialReasonDropRecipeIsGuardedAndReversible(t *testing.T)
 	if _, err := d.IngestAPIRevision(ctx, in); err != nil {
 		t.Fatal(err)
 	}
+
+	// 5015 is newer than 5014: its recipe runs first and the 5014 recipe refuses while 5015 is on record.
+	requireGuardRefusal(t, "5014 with 5015 on record", rollbackRunScript(t, d.DB, rollbackDropPartialReasonFile), "5014 is not the newest fork migration")
+	dropAssetInventoryMigrationIfRecorded(t, d)
 
 	if _, err := d.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (5999, '5999_future.sql', 'synthetic', $1)`, embedded[0].appliedAt); err != nil {
 		t.Fatal(err)
@@ -150,7 +157,7 @@ func TestMigrationAPIPartialReasonDropRecipeIsGuardedAndReversible(t *testing.T)
 // start changes nothing.
 func TestMigrationAPIPartialReasonUpgradeKeepsStoredRevisionsReplayable(t *testing.T) {
 	tmp := migrationTemp(t, "apireasonupg")
-	pre := migrationSet(t, fstest.MapFS{partialReasonMigration: nil})
+	pre := migrationSet(t, fstest.MapFS{partialReasonMigration: nil, assetInventoryMigration: nil})
 	startMigrated(t, tmp, pre)
 	conn := tmp.Conn(t)
 	if partialReasonColumnExists(t, conn) {

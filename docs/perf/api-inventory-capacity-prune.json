@@ -1,0 +1,56 @@
+{
+  "control_default_retention": {
+    "first_ingest": {
+      "max_ms": 5283.622,
+      "mean_ms": 5283.622,
+      "n": 1,
+      "p50_ms": 5283.622,
+      "p95_ms": 5283.622,
+      "total_ms": 5283.622
+    },
+    "ingests_2_to_n": {
+      "max_ms": 5488.214,
+      "mean_ms": 5007.2037,
+      "n": 10,
+      "p50_ms": 4960.929,
+      "p95_ms": 5488.214,
+      "total_ms": 50072.037
+    },
+    "retain": 0,
+    "revisions_pruned": 0,
+    "source": "max-default"
+  },
+  "load_end": "6.97 6.06 5.79 4/3641 2085967",
+  "load_start": "6.34 5.78 5.67 2/3629 2072658",
+  "memory": {
+    "VmHWM_kib": "133024",
+    "VmRSS_kib": "133024",
+    "heap_alloc_mib": 89,
+    "heap_sys_mib": 123,
+    "sys_mib": 131,
+    "total_alloc_mib": 3663
+  },
+  "operations": 5000,
+  "parameters": 50000,
+  "prune_one_per_ingest_retain1": {
+    "first_ingest": {
+      "max_ms": 4820.557,
+      "mean_ms": 4820.557,
+      "n": 1,
+      "p50_ms": 4820.557,
+      "p95_ms": 4820.557,
+      "total_ms": 4820.557
+    },
+    "ingests_2_to_n": {
+      "max_ms": 16585.298,
+      "mean_ms": 14879.722099999999,
+      "n": 10,
+      "p50_ms": 14648.434,
+      "p95_ms": 16585.298,
+      "total_ms": 148797.221
+    },
+    "retain": 1,
+    "revisions_pruned": 10,
+    "source": "max-retain1"
+  }
+}
