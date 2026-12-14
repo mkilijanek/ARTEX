@@ -14,7 +14,7 @@ func TestOpenAPISemanticBudgetBoundaries(t *testing.T) {
 		"/a":{"get":{"parameters":[{"name":"q","in":"query","schema":{"type":"string"}}]}},
 		"/b":{"get":{"parameters":[{"name":"q","in":"query","schema":{"type":"string"}}]}}}}`
 	run := func(mut func(*OfflineOpenAPILimits)) OfflineOpenAPIResult {
-		lim := DefaultOfflineOpenAPILimits()
+		lim := oaLaxLimits()
 		mut(&lim)
 		r, err := NormalizeOfflineOpenAPI(context.Background(), []byte(spec), lim, oaOrigin, oaPolicy())
 		if err != nil {
@@ -209,7 +209,7 @@ func TestOpenAPISchemaPathByteBoundary(t *testing.T) {
 		return `{"openapi":"3.1.0","paths":{"/p":{"post":{"requestBody":{"content":{"application/json":{"schema":` +
 			open.String() + `{"type":"string"}` + closeS.String() + `}}}}}}}`
 	}
-	lim := DefaultOfflineOpenAPILimits()
+	lim := oaLaxLimits()
 	lim.JSON.MaxDepth = 64
 	r, err := NormalizeOfflineOpenAPI(context.Background(), []byte(spec(edge)), lim, oaOrigin, oaPolicy())
 	if err != nil {

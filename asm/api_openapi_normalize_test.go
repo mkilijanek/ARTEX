@@ -33,6 +33,23 @@ func oaNorm(t *testing.T, spec string) OfflineOpenAPIResult {
 	return res
 }
 
+// oaLaxLimits is the explicit truncate-with-coverage opt-out. Tests of the
+// truncation and partial-coverage reporting use it; the default rejects (#314 MVP).
+func oaLaxLimits() OfflineOpenAPILimits {
+	l := DefaultOfflineOpenAPILimits()
+	l.RejectOnBudget = false
+	return l
+}
+
+func oaNormLax(t *testing.T, spec string) OfflineOpenAPIResult {
+	t.Helper()
+	res, err := NormalizeOfflineOpenAPI(context.Background(), []byte(spec), oaLaxLimits(), oaOrigin, oaPolicy())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return res
+}
+
 func oaOp(t *testing.T, r OfflineOpenAPIResult, method, path string) OfflineOpenAPIOperation {
 	t.Helper()
 	for _, op := range r.Operations {
@@ -385,12 +402,15 @@ func TestOpenAPIRefBudgets(t *testing.T) {
 	}
 	comps.WriteString(`"S40":{"type":"string"}`)
 	spec := `{"openapi":"3.1.0","paths":{"/d":{"post":{"requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/S0"}}}}}}},"components":{"schemas":{` + comps.String() + `}}}`
-	r := oaNorm(t, spec)
+	if _, err := NormalizeOfflineOpenAPI(context.Background(), []byte(spec), DefaultOfflineOpenAPILimits(), oaOrigin, oaPolicy()); err == nil {
+		t.Fatal("default limits must reject a reference chain over 32 hops atomically (#314 MVP)")
+	}
+	r := oaNormLax(t, spec)
 	n, _ := oaNode(oaBody(t, oaOp(t, r, "POST", "/d"), "application/json").Nodes)
 	if n.Status != OfflineOpenAPIUnknown || !oaContains(n.Reasons, "ref_depth_limit") {
 		t.Fatalf("depth: %+v", n)
 	}
-	lim := DefaultOfflineOpenAPILimits()
+	lim := oaLaxLimits()
 	lim.MaxRefs = 3
 	spec2 := `{"openapi":"3.1.0","paths":{"/d":{"post":{"requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{
 		"a":{"$ref":"#/components/schemas/A"},"b":{"$ref":"#/components/schemas/A"},"c":{"$ref":"#/components/schemas/A"},"d":{"$ref":"#/components/schemas/A"},"e":{"$ref":"#/components/schemas/A"}}}}}}}}},
@@ -410,14 +430,14 @@ func TestOpenAPIResourceLimits(t *testing.T) {
 		fmt.Fprintf(&paths, `"/p%d":{"get":{"parameters":[{"name":"a","in":"query","schema":{"type":"string"}},{"name":"b","in":"query","schema":{"type":"string"}}]}}`, i)
 	}
 	spec := `{"openapi":"3.1.0","paths":{` + paths.String() + `}}`
-	lim := DefaultOfflineOpenAPILimits()
+	lim := oaLaxLimits()
 	lim.MaxOperations = 2
 	r, err := NormalizeOfflineOpenAPI(context.Background(), []byte(spec), lim, oaOrigin, oaPolicy())
 	if err != nil || len(r.Operations) != 2 || !r.Coverage.Truncated || oaOmitted(r, "operation_limit") != 3 ||
 		r.Coverage.OperationsOmitted != 3 {
 		t.Fatalf("ops: err=%v n=%d cov=%+v", err, len(r.Operations), r.Coverage)
 	}
-	lim = DefaultOfflineOpenAPILimits()
+	lim = oaLaxLimits()
 	lim.MaxParameters = 3
 	r, err = NormalizeOfflineOpenAPI(context.Background(), []byte(spec), lim, oaOrigin, oaPolicy())
 	total := 0
@@ -427,30 +447,30 @@ func TestOpenAPIResourceLimits(t *testing.T) {
 	if err != nil || total != 3 || !r.Coverage.Truncated || oaOmitted(r, "parameter_limit") != 7 {
 		t.Fatalf("params: err=%v total=%d omitted=%d", err, total, oaOmitted(r, "parameter_limit"))
 	}
-	lim = DefaultOfflineOpenAPILimits()
+	lim = oaLaxLimits()
 	lim.MaxSchemaNodes = 2
 	r, err = NormalizeOfflineOpenAPI(context.Background(), []byte(spec), lim, oaOrigin, oaPolicy())
 	if err != nil || !r.Coverage.Truncated || oaOmitted(r, "schema_node_limit") == 0 {
 		t.Fatalf("nodes: err=%v cov=%+v", err, r.Coverage)
 	}
 	// Structural limits are hard errors.
-	lim = DefaultOfflineOpenAPILimits()
+	lim = oaLaxLimits()
 	lim.JSON.MaxBytes = len(spec) - 1
 	if _, err := NormalizeOfflineOpenAPI(context.Background(), []byte(spec), lim, oaOrigin, oaPolicy()); err == nil {
 		t.Fatal("byte limit accepted cap+1")
 	}
-	lim = DefaultOfflineOpenAPILimits()
+	lim = oaLaxLimits()
 	lim.JSON.MaxDepth = 4
 	if _, err := NormalizeOfflineOpenAPI(context.Background(), []byte(spec), lim, oaOrigin, oaPolicy()); err == nil {
 		t.Fatal("depth limit accepted")
 	}
-	lim = DefaultOfflineOpenAPILimits()
+	lim = oaLaxLimits()
 	lim.JSON.MaxNodes = 10
 	if _, err := NormalizeOfflineOpenAPI(context.Background(), []byte(spec), lim, oaOrigin, oaPolicy()); err == nil {
 		t.Fatal("node limit accepted")
 	}
 	// Limits above the documented ceilings are rejected.
-	lim = DefaultOfflineOpenAPILimits()
+	lim = oaLaxLimits()
 	lim.MaxOperations = 2001
 	if _, err := NormalizeOfflineOpenAPI(context.Background(), []byte(spec), lim, oaOrigin, oaPolicy()); err == nil {
 		t.Fatal("limit above ceiling accepted")
@@ -461,7 +481,7 @@ func TestOpenAPIResourceLimits(t *testing.T) {
 		"depth": func(l *OfflineOpenAPILimits) { l.JSON.MaxDepth = 65 },
 		"nodes": func(l *OfflineOpenAPILimits) { l.JSON.MaxNodes = 50001 },
 	} {
-		lim = DefaultOfflineOpenAPILimits()
+		lim = oaLaxLimits()
 		mut(&lim)
 		if _, err := NormalizeOfflineOpenAPI(context.Background(), []byte(spec), lim, oaOrigin, oaPolicy()); err == nil {
 			t.Fatalf("%s ceiling raised", name)
@@ -479,7 +499,7 @@ func TestOpenAPIPathDepthCeiling(t *testing.T) {
 	}
 	comps.WriteString(`"S25":{"type":"string"}`)
 	spec := `{"openapi":"3.1.0","paths":{"/x":{"post":{"requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/S0"}}}}}}},"components":{"schemas":{` + comps.String() + `}}}`
-	r := oaNorm(t, spec)
+	r := oaNormLax(t, spec)
 	b := oaBody(t, oaOp(t, r, "POST", "/x"), "application/json")
 	if len(b.Nodes) != 65 {
 		t.Fatalf("want 65 nodes (path lengths 0..64), got %d", len(b.Nodes))
@@ -504,7 +524,7 @@ func TestOpenAPIWorkAmplificationBounded(t *testing.T) {
 	refs.WriteString(`"last":{"type":"string"}`)
 	spec := `{"openapi":"3.1.0","paths":{"/x":{"post":{"requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{` + refs.String() + `}}}}}}}},
 		"components":{"schemas":{"B":{"type":"object","properties":{` + bad.String() + `}}}}}`
-	lim := DefaultOfflineOpenAPILimits()
+	lim := oaLaxLimits()
 	lim.MaxSchemaNodes = 1000
 	var calls int
 	pol := oaPolicy()

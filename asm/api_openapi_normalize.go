@@ -56,11 +56,14 @@ type OfflineOpenAPILimits struct {
 	RejectOnBudget bool
 }
 
-// DefaultOfflineOpenAPILimits returns the #314 initial hard ceilings.
+// DefaultOfflineOpenAPILimits returns the #314 initial hard ceilings with the
+// #314 MVP policy: an oversized import is rejected atomically (RejectOnBudget).
+// Truncate-with-coverage is an explicit opt-out for callers under a reviewed policy.
 func DefaultOfflineOpenAPILimits() OfflineOpenAPILimits {
 	return OfflineOpenAPILimits{
 		JSON:          OfflineAPIJSONLimits{MaxBytes: 2 << 20, MaxDepth: 64, MaxNodes: 50000},
 		MaxOperations: 2000, MaxParameters: 20000, MaxSchemaNodes: 20000, MaxRefs: 20000, MaxRefDepth: 32,
+		RejectOnBudget: true,
 	}
 }
 
