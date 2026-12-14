@@ -6,6 +6,7 @@ import (
 	"errors"
 	"mime"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -16,7 +17,10 @@ import (
 // supplied document (#/components/{schemas,parameters,requestBodies,responses,
 // headers}/Name), and the document's own servers, externalDocs, examples,
 // defaults, enums, descriptions, links, callbacks, webhooks, security data
-// and vendor extensions are inert and never copied to the result.
+// and vendor extensions are inert and never copied to the result. Of a schema,
+// only the allowlisted format, the integer bounds the claim model accepts and
+// the presence of a pattern, enum or default (never its content) are carried. Security requirements are not extracted:
+// the claim model has no operation-level claim to hold them (#323).
 //
 // The result contains declared facts only (Basis "declared"). It is never
 // merged with APIObservedShape data and never asserts that the live API is
@@ -33,8 +37,11 @@ const (
 	// reconciliation. OfflineOpenAPIParserVersion must change whenever output
 	// semantics change, so a differently parsed revision is never compared as
 	// if it were the same one.
-	OfflineOpenAPISource        = "offline_openapi"
-	OfflineOpenAPIParserVersion = "offline-openapi/1"
+	OfflineOpenAPISource = "offline_openapi"
+	// offline-openapi/2 (#323) adds the declared format (closed allowlist), the
+	// integer bounds and the presence flags of a schema node; every import keys
+	// a new revision once.
+	OfflineOpenAPIParserVersion = "offline-openapi/2"
 
 	oaMaxPathSegments = 64 // APIParameterKey body path ceiling
 )
@@ -91,6 +98,17 @@ type OfflineOpenAPISchemaNode struct {
 	Required bool             `json:"required"`
 	Status   string           `json:"status"`
 	Reasons  []string         `json:"reasons"`
+	// Format is the declared format only when it is a member of the claim
+	// model's closed format allowlist; any other format is not carried.
+	Format string `json:"format,omitempty"`
+	// Constraints are the sorted constraint claims the node declares, in the
+	// claim model's spelling: the presence flags deprecated, has_default,
+	// has_enum, has_pattern, read_only, unique_items, write_only (never the
+	// pattern, enum members or default themselves) and the integer bounds
+	// "name=N" (minimum, maximum, exclusive_minimum, exclusive_maximum,
+	// min_length, max_length, min_items, max_items, min_properties,
+	// max_properties, multiple_of). Nullable is the Nullable field.
+	Constraints []string `json:"constraints,omitempty"`
 }
 
 type OfflineOpenAPIParameter struct {
@@ -873,6 +891,7 @@ func (n *oaNormalizer) walk(o *oaSchemaOut, v any, path []APIPathSegment, requir
 		}
 	}
 	node.Types, node.Nullable = n.schemaTypes(m, reasons)
+	node.Format, node.Constraints = oaSchemaAnnotations(m, reasons, n.v31)
 	composed := false
 	for _, k := range oaComposition {
 		if _, has := m[k]; has {
@@ -1008,4 +1027,131 @@ func (n *oaNormalizer) schemaTypes(m map[string]any, reasons map[string]bool) ([
 		types = []string{"null"}
 	}
 	return types, nullable
+}
+
+// oaFlagKeywords maps a schema keyword to the claim model's presence flag. A
+// boolean keyword documents its flag only when it is true; a value keyword
+// (pattern, enum, default) documents only that the document declares one.
+var oaFlagKeywords = []struct {
+	key, flag string
+	boolean   bool
+}{
+	{"default", "has_default", false}, {"deprecated", "deprecated", true}, {"enum", "has_enum", false},
+	{"pattern", "has_pattern", false}, {"readOnly", "read_only", true}, {"uniqueItems", "unique_items", true},
+	{"writeOnly", "write_only", true},
+}
+
+// oaBoundKeywords maps a numeric schema keyword to the claim model's bound
+// constraint name; nonNeg bounds must be >= 0, positive ones > 0 (JSON Schema).
+var oaBoundKeywords = []struct {
+	key, name        string
+	nonNeg, positive bool
+}{
+	{"maxItems", "max_items", true, false}, {"maxLength", "max_length", true, false}, {"maxProperties", "max_properties", true, false},
+	{"maximum", "maximum", false, false}, {"minItems", "min_items", true, false}, {"minLength", "min_length", true, false},
+	{"minProperties", "min_properties", true, false}, {"minimum", "minimum", false, false}, {"multipleOf", "multiple_of", false, true},
+}
+
+// oaBound returns the claim spelling "name=N" of a declared bound, or false
+// when the value is not an integer literal the claim model accepts (a
+// fraction, an exponent, more than 9 digits, a negative length).
+func oaBound(name string, raw any, nonNeg, positive bool) (string, bool) {
+	num, ok := raw.(json.Number)
+	if !ok {
+		return "", false
+	}
+	v, err := strconv.ParseInt(num.String(), 10, 64)
+	if err != nil || (nonNeg && v < 0) || (positive && v <= 0) {
+		return "", false
+	}
+	c := name + "=" + strconv.FormatInt(v, 10)
+	return c, validAPISchemaConstraint(c)
+}
+
+// oaSchemaAnnotations returns the allowlisted declared format and the sorted
+// constraint claims (presence flags and integer bounds) of a schema object.
+// Of a pattern, enum or default only its presence is read. A format outside the
+// allowlist is simply not carried, while a keyword of the wrong kind (a
+// non-string format or pattern, a non-array enum, a non-boolean flag, a bound
+// that is not an integer in the claim model's range) is malformed and makes
+// the node partial ("format_invalid", "constraint_invalid"), so the node
+// carries no claim at all. exclusiveMinimum/exclusiveMaximum are numbers in
+// 3.1 and booleans qualifying minimum/maximum in 3.0; both are spelled as the
+// 3.1 bound (exclusive_minimum=N).
+func oaSchemaAnnotations(m map[string]any, reasons map[string]bool, v31 bool) (string, []string) {
+	format := ""
+	if raw, has := m["format"]; has {
+		f, ok := raw.(string)
+		switch {
+		case !ok:
+			reasons["format_invalid"] = true
+		case apiSchemaFormats[f]:
+			format = f
+		}
+	}
+	var flags []string
+	for _, k := range oaFlagKeywords {
+		raw, has := m[k.key]
+		if !has {
+			continue
+		}
+		ok, set := true, true
+		switch {
+		case k.boolean:
+			set, ok = raw.(bool)
+		case k.key == "pattern":
+			_, ok = raw.(string)
+		case k.key == "enum":
+			_, ok = raw.([]any)
+		}
+		if !ok {
+			reasons["constraint_invalid"] = true
+			continue
+		}
+		if set && validAPISchemaConstraint(k.flag) {
+			flags = append(flags, k.flag)
+		}
+	}
+	bounds := map[string]string{} // keyword -> claim
+	for _, k := range oaBoundKeywords {
+		raw, has := m[k.key]
+		if !has {
+			continue
+		}
+		c, ok := oaBound(k.name, raw, k.nonNeg, k.positive)
+		if !ok {
+			reasons["constraint_invalid"] = true
+			continue
+		}
+		bounds[k.key] = c
+	}
+	for _, ex := range []struct{ key, base, name string }{{"exclusiveMinimum", "minimum", "exclusive_minimum"}, {"exclusiveMaximum", "maximum", "exclusive_maximum"}} {
+		raw, has := m[ex.key]
+		if !has {
+			continue
+		}
+		if v31 {
+			c, ok := oaBound(ex.name, raw, false, false)
+			if !ok {
+				reasons["constraint_invalid"] = true
+				continue
+			}
+			bounds[ex.key] = c
+			continue
+		}
+		on, ok := raw.(bool)
+		if !ok {
+			reasons["constraint_invalid"] = true
+			continue
+		}
+		if base, has := bounds[ex.base]; on && has {
+			delete(bounds, ex.base)
+			bounds[ex.key] = ex.name + "=" + strings.TrimPrefix(base, ex.base+"=")
+		}
+	}
+	for _, c := range bounds {
+		flags = append(flags, c)
+	}
+	sort.Strings(flags)
+	return format, flags
 }
