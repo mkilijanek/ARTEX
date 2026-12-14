@@ -519,6 +519,9 @@ export interface ASMChangeRow {
 export interface ASMChangesView {
   initial: boolean;
   complete: boolean;
+  // coverageError is changes.json's coverage_error (#381): "coverage_missing" when a run created with coverage support
+  // had no usable coverage manifest and failed closed; empty otherwise (and for every run before coverage support).
+  coverageError: string;
   rows: ASMChangeRow[];
 }
 
@@ -536,6 +539,7 @@ const CHANGE_SECTIONS: [string, string][] = [
   ["resolved_findings", "Resolved findings"],
   ["shadow_it_candidates", "Shadow IT candidates"],
   ["possibly_decommissioned", "Possibly decommissioned"],
+  ["unverified", "Unverified absences (carried over, not changes)"],
 ];
 
 function describeItem(v: unknown): string {
@@ -544,6 +548,12 @@ function describeItem(v: unknown): string {
   const o = v as Record<string, unknown>;
   if (typeof o.severity === "string" && typeof o.title === "string") {
     return `[${o.severity}] ${o.title}${typeof o.asset === "string" ? ` (${o.asset})` : ""}`;
+  }
+  if (typeof o.kind === "string" && typeof o.reason === "string") {
+    // An unverified absence (#381): the fact, then why its absence was not proven.
+    const port = typeof o.port === "number" ? ` ${o.port}/${String(o.proto ?? "")}` : "";
+    const finding = typeof o.finding_id === "string" ? ` finding ${o.finding_id.slice(0, 12)}` : "";
+    return `${o.kind} ${String(o.asset)}${port}${finding}: ${String(o.status ?? "")} ${o.reason}`;
   }
   if (typeof o.missed_runs === "number") return `${String(o.asset)} (missed ${o.missed_runs} runs)`;
   if ("from" in o && "to" in o) {
@@ -572,7 +582,8 @@ export function parseChanges(text: string): ASMChangesView | null {
     if (Array.isArray(list)) rows.push({ key, label, items: list.map(describeItem) });
   }
   if (rows.length === 0) return null;
-  return { initial: o.initial === true, complete: o.complete === true, rows };
+  const coverageError = typeof o.coverage_error === "string" ? o.coverage_error : "";
+  return { initial: o.initial === true, complete: o.complete === true, coverageError, rows };
 }
 
 // previewText cuts a long artifact for display; truncated says the view is not the whole file.
