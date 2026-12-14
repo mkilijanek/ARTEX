@@ -297,6 +297,11 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			log.Printf("[asm] seed: %v", err)
 		}
 		go s.evidenceStore().RunGC(s.ctx)
+		// The one-time import of the legacy ASM history (#386): once per schedule, bounded, retried at the next start on a
+		// failure. It skips the runs the durable path writes, so the scheduler need not wait for it.
+		if asmLegacyImportAtStart.Load() {
+			go s.asmImportLegacyHistory(s.ctx)
+		}
 		s.seedPythonInterpreter()     // custom script tool: detect the python interpreter at boot and store it (only when empty)
 		go newScheduler(s).Run(s.ctx) // P3 trigger scheduling (scheduled/finding/goal events), custom agents only
 		// Vulnerability IM push delivery engine. Sits beside the Scheduler but independent: push latency demands (3s)

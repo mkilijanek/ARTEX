@@ -367,17 +367,9 @@ func (d *DB) RecordASMObservation(ctx context.Context, in ASMObservationInput) (
 }
 
 func (d *DB) recordASMObservationOnce(ctx context.Context, p *asmPrepared) (res ASMObservationResult, err error) {
-	in := p.in
-	res = ASMObservationResult{AssetKey: p.assetKey, EndpointKey: p.endpointKey}
-	subjectKey := p.assetKey
-	var endpointKey *string
-	if p.endpointKey != "" {
-		subjectKey = p.endpointKey
-		endpointKey = &p.endpointKey
-	}
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
-		return res, err
+		return ASMObservationResult{}, err
 	}
 	defer func() {
 		if err != nil {
@@ -385,8 +377,35 @@ func (d *DB) recordASMObservationOnce(ctx context.Context, p *asmPrepared) (res 
 		}
 	}()
 	// Lock order: the schedule advisory lock, then the asset, the endpoint and the observation rows.
-	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(asmInventoryLockClass), int32(in.ScheduleID)); err != nil {
+	if err = lockASMInventory(ctx, tx, p.in.ScheduleID); err != nil {
+		return ASMObservationResult{}, err
+	}
+	if res, err = recordASMObservationTx(ctx, tx, p); err != nil {
 		return res, err
+	}
+	err = tx.Commit()
+	if err != nil {
+		err = mapASMInventoryError(err)
+	}
+	return res, err
+}
+
+// lockASMInventory takes the transaction-scoped advisory lock that serializes the inventory writes of one schedule.
+func lockASMInventory(ctx context.Context, tx *sql.Tx, scheduleID int64) error {
+	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(asmInventoryLockClass), int32(scheduleID))
+	return err
+}
+
+// recordASMObservationTx writes one prepared observation in tx, which holds the schedule's inventory lock. It neither
+// commits nor rolls back: on an error the caller must roll back.
+func recordASMObservationTx(ctx context.Context, tx *sql.Tx, p *asmPrepared) (res ASMObservationResult, err error) {
+	in := p.in
+	res = ASMObservationResult{AssetKey: p.assetKey, EndpointKey: p.endpointKey}
+	subjectKey := p.assetKey
+	var endpointKey *string
+	if p.endpointKey != "" {
+		subjectKey = p.endpointKey
+		endpointKey = &p.endpointKey
 	}
 	var runOK bool
 	if err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM asm_runs WHERE id = $1 AND schedule_id = $2)`, in.RunID, in.ScheduleID).Scan(&runOK); err != nil {
@@ -405,9 +424,8 @@ FROM asm_observations WHERE schedule_id = $1 AND run_id = $2 AND subject_kind = 
 			err = ErrASMObservationConflict
 			return res, err
 		}
-		res.Replay = true
-		err = tx.Commit() // nothing was written
-		return res, err
+		res.Replay = true // nothing was written
+		return res, nil
 	case !errors.Is(qerr, sql.ErrNoRows):
 		err = qerr
 		return res, err
@@ -439,11 +457,7 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12)`,
 		in.ScheduleID, in.RunID, p.spec.subject, subjectKey, in.Kind, p.assetKey, endpointKey, p.spec.basis, in.Source, string(p.fields), in.EvidenceRef, p.observedAt); err != nil {
 		return res, mapASMInventoryError(err)
 	}
-	err = tx.Commit()
-	if err != nil {
-		err = mapASMInventoryError(err)
-	}
-	return res, err
+	return res, nil
 }
 
 // mapASMInventoryError turns a foreign key violation (a schedule or run that does not exist or belongs elsewhere) into

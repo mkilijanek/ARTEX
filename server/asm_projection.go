@@ -38,7 +38,8 @@ import (
 // last_seen (asm.Diff logic, not observations). Every entry of assets.json carries at least one of those (its Diff
 // times), so asmFinalize keeps writing assets.json from asm.Diff over the buffer, unchanged. The projection is the
 // durable view of the same run, equal to the buffer on the fields above (tested). Switching the diff to the durable
-// model is a separate decision (#386 non-goal).
+// model is a separate decision (#386 non-goal). asmProjectionGaps (asm_legacy_import_test.go) lists these differences;
+// its parity test fails when one appears or disappears, so the list stays the exact condition of a producer switch.
 //
 // Observed and inferred stay apart: assets.json has one service field, so the projection reports in Inferred every
 // value it filled from an inferred observation (service_hint), and never lets an inferred value replace an observed one.

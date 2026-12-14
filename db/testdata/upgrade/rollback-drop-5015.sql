@@ -6,8 +6,8 @@
 -- raises, changing nothing, otherwise: restore the pre-upgrade dump then. Loss is limited to the durable asset inventory:
 -- assets, endpoints and their observations. No schedule, run, artifact, API inventory row, task or finding changes; the
 -- unique index asm_api_runs_scope_uq on asm_runs belongs to migration 5012 and stays.
--- Order of the recipes on a database this release started: rollback-drop-5016.sql first (this file refuses while 5016 is
--- recorded), then this file, then rollback-drop-5014.sql, then
+-- Order of the recipes on a database this release started: rollback-drop-5020.sql first, then rollback-drop-5016.sql (this
+-- file refuses while either is recorded), then this file, then rollback-drop-5014.sql, then
 -- rollback-drop-5013.sql, then rollback-drop-5012.sql, then
 -- rollback-drop-5011.sql, then rollback-drop-5010.sql, then rollback-drop-5009.sql, then rollback-drop-5008.sql, then
 -- rollback-drop-5007.sql, then rollback-drop-5006.sql, then rollback-drop-5005.sql, then rollback-drop-5004.sql, then
