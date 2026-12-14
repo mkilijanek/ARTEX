@@ -50,6 +50,12 @@ import (
 // patterns and bounds are never claimed; the normalizer does not carry formats or constraint bounds yet. A result with more
 // claims than one revision may hold (asmImportMaxClaims) is imported without claims, never with a truncated set.
 //
+// Claim changes (#323 G2): a second import of the same source records, against its previous import revision, the declared
+// values the new document states that the previous one did not (documented_changed, added only). An import is partial, and
+// a partial source never states a removal (#314 A11): a replaced value, a slot or a parameter no longer
+// stated are not recorded as removed; the exports show the latest document's claims instead. The first import of a source
+// and an import after a revision without claims record none (db.IngestAPIRevision).
+//
 // What the repository cannot carry yet: the complete/partial/unknown status of a parameter or schema node and the omission
 // manifest of the import.
 

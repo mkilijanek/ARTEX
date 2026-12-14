@@ -552,13 +552,99 @@ func TestAPISchemaPartialObservationSourceRecordsTypeGrowth(t *testing.T) {
 	if err := d.QueryRow(`SELECT count(*) FROM asm_api_revision_changes WHERE schedule_id = $1`, sid).Scan(&n); err != nil || n != 0 {
 		t.Errorf("%d membership changes recorded for an unchanged membership (%v)", n, err)
 	}
-	// A partial specification still compares with its complete baseline only.
+	// A partial specification without a complete revision (#323 G2) compares its documented claims with its previous
+	// revision: the restated type is recorded as added only (a partial source never states a removal, #314 A11). Its
+	// membership stays incomparable against that partial baseline. See TestAPISchemaPartialSpecificationClaimChanges.
 	spec := apiClaimRevision(sid, "spec", "s1", "partial", "specification", 1, str)
 	if res, err := d.IngestAPIRevision(ctx, spec); err != nil || res.SchemaDiff.Comparison != "initial" {
 		t.Fatalf("s1: %+v, %v", res.SchemaDiff, err)
 	}
 	if res, err := d.IngestAPIRevision(ctx, apiClaimRevision(sid, "spec", "s2", "partial", "specification", 1, num)); err != nil ||
-		res.SchemaDiff.Comparison != "initial" || len(res.SchemaDiff.Changes) != 0 {
-		t.Fatalf("s2: %+v, %v", res.SchemaDiff, err)
+		res.Diff.Comparison != "incomparable" || res.Diff.BaselineID != "s1" || res.SchemaDiff.Comparison != "compared" ||
+		len(res.SchemaDiff.Changes) != 1 || fmt.Sprint(res.SchemaDiff.Changes[0].Added, res.SchemaDiff.Changes[0].Removed) != "[number] []" {
+		t.Fatalf("s2: %+v %+v, %v", res.Diff, res.SchemaDiff, err)
+	}
+}
+
+// #323 G2: the documented claim changes of a specification that has no complete revision (an offline import). The first
+// revision has no baseline; a second one records, against its previous revision, the values it states that the previous
+// one did not (added only: an import is partial, and a partial source never states a removal, #314 A11, so neither a
+// replaced value nor a slot or parameter no longer stated is removed); a replay is a no-op; a revision without claims is
+// never compared (in either direction); observation sources are unchanged (the tests of #422).
+func TestAPISchemaPartialSpecificationClaimChanges(t *testing.T) {
+	d := apiTestDB(t, "apiclaimpartialspec")
+	ctx := context.Background()
+	sid := apiTestSchedule(t, d, "partialspec")
+	claim := func(kind, value string) APIIngestClaim {
+		return APIIngestClaim{Kind: kind, Value: value, Confidence: "high"}
+	}
+	ingest := func(in APIRevisionInput) APIIngestResult {
+		t.Helper()
+		res, err := d.IngestAPIRevision(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	status := func(rev string) string {
+		t.Helper()
+		row, err := d.GetAPISourceRevision(ctx, sid, "imp", rev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return row.ChangesStatus() + "/" + row.BaselineID
+	}
+	// r1: two parameters, p0 integer required nullable, p1 string.
+	r1 := apiClaimRevision(sid, "imp", "r1", "partial", "specification", 2)
+	ids := apiParamIDs(t, r1)
+	r1.Parameters[0].Claims = []APIIngestClaim{claim("type", "integer"), claim("requiredness", "required"), claim("constraint", "nullable")}
+	r1.Parameters[1].Claims = []APIIngestClaim{claim("type", "string")}
+	if res := ingest(r1); res.SchemaDiff.Comparison != "initial" || len(res.SchemaDiff.Changes) != 0 || status("r1") != "no_baseline/" {
+		t.Fatalf("r1: %+v %s", res.SchemaDiff, status("r1"))
+	}
+	if n := apiCount(t, d, "asm_api_claim_changes", sid); n != 0 {
+		t.Fatalf("the first import recorded %d claim changes", n)
+	}
+	// r2: p0 retyped and optional, its nullable flag and p1's type no longer stated (p1's node unreadable): additions only.
+	r2 := apiClaimRevision(sid, "imp", "r2", "partial", "specification", 2)
+	r2.Parameters[0].Claims = []APIIngestClaim{claim("type", "string"), claim("requiredness", "optional")}
+	res := ingest(r2)
+	want := fmt.Sprint([]asm.APISchemaClaimChange{
+		{Kind: asm.APISchemaDocumentedChanged, ParameterID: ids[0], ClaimKind: "requiredness", Added: []string{"optional"}},
+		{Kind: asm.APISchemaDocumentedChanged, ParameterID: ids[0], ClaimKind: "type", Added: []string{"string"}},
+	})
+	if res.SchemaDiff.Comparison != "compared" || res.SchemaDiff.BaselineID != "r1" || fmt.Sprint(res.SchemaDiff.Changes) != want {
+		t.Fatalf("r2: %+v\nwant %s", res.SchemaDiff, want)
+	}
+	if got := fmt.Sprint(apiAllClaimChanges(t, d, sid, "imp", "r2")); got != want {
+		t.Errorf("stored r2 changes %s, want %s", got, want)
+	}
+	if res.Diff.Comparison != "incomparable" || len(res.Diff.Changes) != 0 || status("r2") != "incomparable/r1" {
+		t.Errorf("r2 membership %+v, status %s", res.Diff, status("r2"))
+	}
+	// Replay of r2: a no-op.
+	before := apiClaimTotals(t, d, sid)
+	if res := ingest(r2); !res.Replay || len(res.SchemaDiff.Changes) != 0 {
+		t.Fatalf("replay: %+v", res)
+	}
+	if after := apiClaimTotals(t, d, sid); fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Errorf("replay changed rows: %v -> %v", before, after)
+	}
+	// r3 without any claim (over the claim limit, or an older binary): not compared. r4 with claims after it: not
+	// compared either (its previous revision says nothing about claims), so nothing is invented as added.
+	ingest(apiClaimRevision(sid, "imp", "r3", "partial", "specification", 2))
+	r4 := apiClaimRevision(sid, "imp", "r4", "partial", "specification", 2)
+	r4.Parameters[0].Claims = []APIIngestClaim{claim("type", "boolean")}
+	if res := ingest(r4); res.SchemaDiff.Comparison != "initial" || len(res.SchemaDiff.Changes) != 0 || status("r4") != "incomparable/r3" {
+		t.Fatalf("r4 after a claim-less revision: %+v %s", res.SchemaDiff, status("r4"))
+	}
+	if n := apiCount(t, d, "asm_api_claim_changes", sid); n != 2 {
+		t.Errorf("%d claim change rows, want the 2 of r2", n)
+	}
+	// A parameter the document no longer lists removes nothing either.
+	r5 := apiClaimRevision(sid, "imp", "r5", "partial", "specification", 1)
+	r5.Parameters[0].Claims = []APIIngestClaim{claim("type", "boolean")}
+	if res := ingest(r5); res.SchemaDiff.Comparison != "compared" || len(res.SchemaDiff.Changes) != 0 {
+		t.Fatalf("r5 without p1: %+v", res.SchemaDiff)
 	}
 }

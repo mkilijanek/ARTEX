@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -117,11 +118,14 @@ func TestAPIInventorySVGIsInertWithHostileLabels(t *testing.T) {
 func TestAPIInventoryExportsRefuseACutSnapshot(t *testing.T) {
 	for name, snap := range map[string]db.APIProjectionSnapshot{"operations": {OperationsTruncated: true}, "parameters": {ParametersTruncated: true}} {
 		x := apiInvSelected{schedule: 1, snap: snap}
-		if _, err := apiCanonicalDocument(x, nil); !errors.Is(err, errAPIExportTooLarge) {
+		if _, err := apiCanonicalDocument(x, nil, apiExportClaims{}); !errors.Is(err, errAPIExportTooLarge) {
 			t.Errorf("%s: canonical = %v", name, err)
 		}
-		if _, err := apiOpenAPIDocument(x, strings.Repeat("a", 64)); !errors.Is(err, errAPIExportTooLarge) {
+		if _, err := apiOpenAPIDocument(x, strings.Repeat("a", 64), apiExportClaims{}); !errors.Is(err, errAPIExportTooLarge) {
 			t.Errorf("%s: openapi = %v", name, err)
+		}
+		if _, err := apiExportLoadClaims(context.Background(), x); !errors.Is(err, errAPIExportTooLarge) {
+			t.Errorf("%s: claims = %v", name, err)
 		}
 	}
 	w := httptest.NewRecorder()
@@ -229,11 +233,10 @@ type apiCanonTest struct {
 		} `json:"latest_evidence"`
 	} `json:"operations"`
 	Parameters []struct {
-		ID           string `json:"id"`
-		OperationID  string `json:"operation_id"`
-		Identity     string `json:"identity"`
-		Requiredness string `json:"requiredness"`
-		Type         string `json:"type"`
+		ID          string         `json:"id"`
+		OperationID string         `json:"operation_id"`
+		Identity    string         `json:"identity"`
+		Schema      apiCanonSchema `json:"schema"`
 	} `json:"parameters"`
 	Relationships       []asm.APIGraphEdge `json:"relationships"`
 	ProjectionOmissions []apiOmission      `json:"projection_omissions"`
@@ -256,7 +259,7 @@ func TestASMAPIInventoryCanonicalExport(t *testing.T) {
 	if err := json.Unmarshal(w1.Body.Bytes(), &c); err != nil {
 		t.Fatal(err)
 	}
-	if c.Schema != apiCanonicalSchema || c.SchemaVersion != 1 || c.ScheduleID != f.a || len(c.Selection) != 0 || !c.Partial || len(c.Limitations) == 0 {
+	if c.Schema != apiCanonicalSchema || c.SchemaVersion != 2 || c.ScheduleID != f.a || len(c.Selection) != 0 || !c.Partial || len(c.Limitations) == 0 {
 		t.Fatalf("envelope = %+v", c)
 	}
 	// Lossless: every stored record, the operation without an origin included (unknown, not guessed).
@@ -282,7 +285,10 @@ func TestASMAPIInventoryCanonicalExport(t *testing.T) {
 	}
 	for _, p := range c.Parameters {
 		ids[p.ID] = true
-		if p.Identity != "verified" || p.Requiredness != "not_exported" || p.Type != "not_exported" {
+		// The fixture stores no schema claim: every kind is not_exported, nothing is guessed.
+		sc := p.Schema
+		if p.Identity != "verified" || sc.Requiredness != "not_exported" || sc.Type.Status != "not_exported" || sc.RequirednessClaim.Status != "not_exported" ||
+			sc.MediaType.Status != "not_exported" || sc.Nullable.Status != "not_exported" || len(sc.Type.Claims) != 0 {
 			t.Errorf("parameter %+v", p)
 		}
 	}
@@ -514,5 +520,415 @@ func TestASMAPIInventoryExportBoundsAndDeadline(t *testing.T) {
 		if w := f.get(t, path); w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "time limit") {
 			t.Errorf("GET %s past the deadline = %d %s", path, w.Code, w.Body)
 		}
+	}
+}
+
+// The canonical schema of a parameter from stored claims (#323/#324), without a database: documented and observed claims
+// side by side with provenance, confidence and source; a documented conflict is flagged and leaves requiredness unknown;
+// a kind without a claim is not_exported; observations never set requiredness.
+func TestAPIInventoryCanonicalClaims(t *testing.T) {
+	p, q, r := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
+	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	doc := func(param, source, rev, kind, value string) asm.APISchemaClaim {
+		return asm.APISchemaClaim{ParameterID: param, Fact: asm.APISchemaFactDocumented, Kind: kind, Value: value, Confidence: "high",
+			SourceID: source, RevisionID: rev, ObservedAt: at}
+	}
+	obs := func(param, source, kind, value, conf string) asm.APISchemaClaim {
+		return asm.APISchemaClaim{ParameterID: param, Fact: asm.APISchemaFactObserved, Kind: kind, Value: value, Confidence: conf,
+			SourceID: source, RevisionID: "o1", ObservedAt: at}
+	}
+	rows := []asm.APISchemaClaim{
+		doc(p, "import-x", "d2", "type", "integer"), doc(p, "import-x", "d2", "requiredness", "required"),
+		doc(p, "import-x", "d2", "constraint", "nullable"), doc(p, "import-x", "d2", "media_type", "application/json"),
+		obs(p, "scan-b", "type", "number", "medium"), obs(p, "scan-a", "type", "number", "high"), obs(p, "scan-a", "media_type", "application/json", "high"),
+		doc(q, "spec-a", "a1", "type", "string"), doc(q, "spec-b", "b1", "type", "integer"),
+		doc(q, "spec-a", "a1", "requiredness", "required"), doc(q, "spec-b", "b1", "requiredness", "optional"),
+	}
+	c, err := apiExportClaimsOf(rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := func(id string) string {
+		b, err := json.Marshal(c.canonical(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	none := `{"status":"not_exported","conflict":false,"claims":[]}`
+	want := map[string]string{
+		p: `{"requiredness":"required",` +
+			`"type":{"status":"claimed","conflict":false,"claims":[{"value":"integer","provenance":"documented","confidence":"high","source_id":"import-x","revision_id":"d2"},` +
+			`{"value":"number","provenance":"observed","confidence":"high","source_id":"scan-a"},{"value":"number","provenance":"observed","confidence":"medium","source_id":"scan-b"}]},` +
+			`"requiredness_claims":{"status":"claimed","conflict":false,"claims":[{"value":"required","provenance":"documented","confidence":"high","source_id":"import-x","revision_id":"d2"}]},` +
+			`"media_type":{"status":"claimed","conflict":false,"claims":[{"value":"application/json","provenance":"documented","confidence":"high","source_id":"import-x","revision_id":"d2"},` +
+			`{"value":"application/json","provenance":"observed","confidence":"high","source_id":"scan-a"}]},` +
+			`"nullable":{"status":"claimed","conflict":false,"claims":[{"value":"nullable","provenance":"documented","confidence":"high","source_id":"import-x","revision_id":"d2"}]}}`,
+		q: `{"requiredness":"unknown",` +
+			`"type":{"status":"claimed","conflict":true,"claims":[{"value":"string","provenance":"documented","confidence":"high","source_id":"spec-a","revision_id":"a1"},` +
+			`{"value":"integer","provenance":"documented","confidence":"high","source_id":"spec-b","revision_id":"b1"}]},` +
+			`"requiredness_claims":{"status":"claimed","conflict":true,"claims":[{"value":"required","provenance":"documented","confidence":"high","source_id":"spec-a","revision_id":"a1"},` +
+			`{"value":"optional","provenance":"documented","confidence":"high","source_id":"spec-b","revision_id":"b1"}]},` +
+			`"media_type":` + none + `,"nullable":` + none + `}`,
+		r: `{"requiredness":"not_exported","type":` + none + `,"requiredness_claims":` + none + `,"media_type":` + none + `,"nullable":` + none + `}`,
+	}
+	for id, w := range want {
+		if g := got(id); g != w {
+			t.Errorf("%s:\n got %s\nwant %s", id[:1], g, w)
+		}
+	}
+	// The same rows in another order give the same bytes.
+	rev := append([]asm.APISchemaClaim{}, rows...)
+	sort.Slice(rev, func(i, j int) bool { return i > j })
+	c2, err := apiExportClaimsOf(rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id := range want {
+		a, _ := json.Marshal(c2.canonical(id))
+		if string(a) != got(id) {
+			t.Errorf("%s: order-dependent canonical schema", id[:1])
+		}
+	}
+}
+
+// apiSchemaOf is the schema object of an OpenAPI parameter, header or media type object.
+func apiSchemaOf(v any) map[string]any {
+	m, _ := v.(map[string]any)
+	s, _ := m["schema"].(map[string]any)
+	return s
+}
+
+// The exports carry the stored claims (#323/#324): an import's documented types and requiredness (of its latest revision),
+// a scan's observed types as observed only, never a bound, format or document value; the canonical JSON is deterministic;
+// the OpenAPI document round-trips through the offline importer with the documented types and requiredness; the SVG has
+// no claim.
+func TestASMAPIInventoryExportsCarryClaims(t *testing.T) {
+	f := newAPIInvFixture(t)
+	pg, ctx, sid := f.s.m.pg, context.Background(), f.e
+	// Two imports of one source: the second retypes "id" (the export shows the latest document only). The origin has the
+	// root base path; a non-root base path is TestASMAPIInventoryOpenAPIBasePath's (#431).
+	mapping := asm.APIOriginIdentity{ScheduleID: sid, Scheme: "https", Host: "www.asm-t.example", BasePath: "/"}
+	importInput := func(doc string) db.APIRevisionInput {
+		t.Helper()
+		res, err := asm.NormalizeOfflineOpenAPI(ctx, []byte(doc), asm.DefaultOfflineOpenAPILimits(), mapping,
+			asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy})
+		if err != nil {
+			t.Fatal(err)
+		}
+		in, err := asmImportRevision(res, mapping, strings.Repeat("d", 64), time.Unix(1700000000, 0).UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return in
+	}
+	first := importInput(asmClaimsDoc)
+	if _, err := pg.IngestAPIRevision(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	latest := importInput(asmClaimsDocRetyped)
+	latest.ObservedAt = first.ObservedAt.Add(time.Hour)
+	res, err := pg.IngestAPIRevision(ctx, latest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.SchemaDiff.Changes) != 2 {
+		t.Fatalf("the second import recorded %+v", res.SchemaDiff)
+	}
+	// A specification with a bound, a format and a type on its query parameter, and a scan with an observed type.
+	spec, specOps := apiInvRevision(t, sid, "specX", "specification", "x1", "partial", "svcX", "q", []int{1}, true)
+	spec.Parameters[0].Claims = []db.APIIngestClaim{{Kind: "type", Value: "string", Confidence: "medium"},
+		{Kind: "constraint", Value: "max_length=77", Confidence: "medium"}, {Kind: "format", Value: "uuid", Confidence: "medium"}}
+	if _, err := pg.IngestAPIRevision(ctx, spec); err != nil {
+		t.Fatal(err)
+	}
+	scan, _ := apiInvRevision(t, sid, "obsX", "observation", "y1", "partial", "svcY", "q", []int{2}, true)
+	scan.Parameters[0].Claims = []db.APIIngestClaim{{Kind: "type", Value: "boolean", Confidence: "low"}}
+	if _, err := pg.IngestAPIRevision(ctx, scan); err != nil {
+		t.Fatal(err)
+	}
+	specQ, _ := asm.APIParameterKey(spec.Parameters[0].Identity)
+	scanQ, _ := asm.APIParameterKey(scan.Parameters[0].Identity)
+	names := map[string]string{specQ: "specX q", scanQ: "obsX q"}
+	for _, p := range latest.Parameters {
+		id, _ := asm.APIParameterKey(p.Identity)
+		names[id] = asmClaimsParamKey(p.Identity)
+	}
+
+	base := f.base(sid)
+	importOrigin, _ := asm.NewAPIOrigin(mapping)
+	paths := []string{base + "/api_inventory.json", base + "/openapi.json?origin=" + importOrigin.ID,
+		base + "/openapi.json?origin=" + apiInvFixtureOrigin(t, sid), base + "/graph.svg"}
+	bodies := map[string]string{}
+	for _, p := range paths {
+		w1, w2 := f.get(t, p), f.get(t, p)
+		if w1.Code != 200 || w1.Body.String() != w2.Body.String() {
+			t.Fatalf("GET %s = %d, deterministic %v: %s", p, w1.Code, w1.Body.String() == w2.Body.String(), w1.Body)
+		}
+		low := strings.ToLower(w1.Body.String())
+		for _, bad := range []string{strings.ToLower(asmImportSentinel), strings.ToLower(apiInvSentinel), "max_length", "=77", "uuid", `"format"`} {
+			if strings.Contains(low, bad) {
+				t.Errorf("GET %s holds %q", p, bad)
+			}
+		}
+		bodies[p] = w1.Body.String()
+	}
+
+	// Canonical: the claims by parameter.
+	var c apiCanonTest
+	if err := json.Unmarshal([]byte(bodies[paths[0]]), &c); err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]apiCanonSchema{}
+	for _, p := range c.Parameters {
+		if n, ok := names[p.ID]; ok {
+			byName[n] = p.Schema
+		}
+	}
+	vals := func(s apiCanonClaimSet) string {
+		var out []string
+		for _, x := range s.Claims {
+			out = append(out, x.Provenance+":"+x.Value+":"+x.Confidence)
+		}
+		return s.Status + "[" + strings.Join(out, ",") + "]"
+	}
+	reqID := "request||body||" + asmClaimsJSON + "|id"
+	for name, want := range map[string]string{
+		reqID + " type":               "claimed[documented:string:high]",
+		reqID + " media":              "claimed[documented:application/json:high]",
+		reqID + " required":           "required",
+		"request||path|itemId|| type": "claimed[documented:string:high]",
+		"response|200|body||" + asmClaimsJSON + "|note nullable": "claimed[documented:nullable:high]",
+		"response|200|body||" + asmClaimsJSON + "|bad type":      "not_exported[]",
+		"specX q type":     "claimed[documented:string:medium]",
+		"specX q required": "not_exported",
+		"obsX q type":      "claimed[observed:boolean:low]",
+		"obsX q required":  "not_exported",
+	} {
+		i := strings.LastIndex(name, " ")
+		key, kind := name[:i], name[i+1:]
+		s, ok := byName[key]
+		if !ok {
+			t.Errorf("%s: not exported", key)
+			continue
+		}
+		got := map[string]string{"type": vals(s.Type), "media": vals(s.MediaType), "nullable": vals(s.Nullable), "required": s.Requiredness}[kind]
+		if got != want {
+			t.Errorf("%s: %s, want %s", name, got, want)
+		}
+	}
+	for _, x := range byName[reqID].Type.Claims {
+		if x.RevisionID != latest.RevisionID || x.SourceID != latest.SourceID {
+			t.Errorf("documented claim provenance %+v, want the latest import %s", x, latest.RevisionID)
+		}
+	}
+
+	// OpenAPI of the scan/spec origin: the documented type is normative, the observed one is an extension only.
+	var other map[string]any
+	if err := json.Unmarshal([]byte(bodies[paths[2]]), &other); err != nil {
+		t.Fatal(err)
+	}
+	apiOpenAPIWalk(t, other, "$")
+	for p, item := range other["paths"].(map[string]any) {
+		get := item.(map[string]any)["get"].(map[string]any)
+		s := apiSchemaOf(get["parameters"].([]any)[0])
+		switch get["x-artex-id"] {
+		case specOps[0]:
+			if s["type"] != "string" || s["x-artex-observed-types"] != nil {
+				t.Errorf("%s spec parameter schema %v", p, s)
+			}
+		default:
+			if _, typed := s["type"]; typed || fmt.Sprint(s["x-artex-observed-types"]) != "[boolean]" {
+				t.Errorf("%s observed parameter schema %v", p, s)
+			}
+		}
+	}
+
+	// OpenAPI of the import origin round-trips through the offline importer with the documented facts of the latest
+	// document (nested nodes are not projected, so only parameters, headers and body roots are compared).
+	var imp map[string]any
+	if err := json.Unmarshal([]byte(bodies[paths[1]]), &imp); err != nil {
+		t.Fatal(err)
+	}
+	apiOpenAPIWalk(t, imp, "$")
+	rt, err := asm.NormalizeOfflineOpenAPI(ctx, []byte(bodies[paths[1]]), asm.DefaultOfflineOpenAPILimits(), mapping,
+		asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy})
+	if err != nil {
+		t.Fatalf("round trip: %v", err)
+	}
+	got := map[string]string{}
+	node := func(n asm.OfflineOpenAPISchemaNode, required bool) string {
+		return fmt.Sprintf("%s %v nullable=%v required=%v", n.Status, n.Types, n.Nullable, required)
+	}
+	for _, op := range rt.Operations {
+		for _, p := range op.Parameters {
+			got[op.Method+" "+p.Location+" "+p.Name] = node(p.Schema, p.Required)
+		}
+		if rb := op.RequestBody; rb != nil {
+			for _, b := range rb.Bodies {
+				for _, n := range b.Nodes {
+					if len(n.Path) == 0 {
+						got[op.Method+" request body "+b.MediaType] = node(n, rb.Required)
+					}
+				}
+			}
+		}
+		for _, r := range op.Responses {
+			for _, h := range r.Headers {
+				got[op.Method+" "+r.Selector+" header "+h.Name] = node(h.Schema, h.Required)
+			}
+			for _, b := range r.Bodies {
+				for _, n := range b.Nodes {
+					if len(n.Path) == 0 {
+						got[op.Method+" "+r.Selector+" body "+b.MediaType] = node(n, false)
+					}
+				}
+			}
+		}
+	}
+	complete := asm.OfflineOpenAPIComplete
+	for k, want := range map[string]string{
+		"GET path itemId":                    complete + " [string] nullable=false required=true",
+		"POST path itemId":                   complete + " [string] nullable=false required=true",
+		"GET query limit":                    complete + " [integer] nullable=false required=false",
+		"GET 200 header x-rate-limit":        complete + " [integer] nullable=false required=true",
+		"GET 200 body " + asmClaimsJSON:      complete + " [object] nullable=false required=false",
+		"POST request body " + asmClaimsJSON: complete + " [object] nullable=false required=true",
+	} {
+		if got[k] != want {
+			t.Errorf("round trip %s: %q, want %q", k, got[k], want)
+		}
+	}
+	// The cursor parameter (declared through content, no claim) stays unknown: nothing is guessed back.
+	if g := got["GET query cursor"]; strings.Contains(g, complete) {
+		t.Errorf("round trip cursor: %s", g)
+	}
+	// The SVG draws identities only.
+	assertInertSVG(t, []byte(bodies[paths[3]]))
+	for _, bad := range []string{"integer", "boolean", "x-artex", "documented"} {
+		if strings.Contains(bodies[paths[3]], bad) {
+			t.Errorf("the SVG holds %q", bad)
+		}
+	}
+}
+
+// Issue 431: an import mapped to a /api/v2 origin and a native scan of the same host. The import's OpenAPI document has
+// the base path in its server URL and the import's relative paths, once each, and round-trips through the offline importer
+// to the same operation identities with the documented types and requiredness; the scan's observation is in the root
+// origin's document at its absolute path, once, and not in the import's.
+func TestASMAPIInventoryOpenAPIBasePath(t *testing.T) {
+	f := newAPIInvFixture(t)
+	pg, ctx, sid := f.s.m.pg, context.Background(), f.e
+	mapping := asm.APIOriginIdentity{ScheduleID: sid, Scheme: "https", Host: "www.asm-t.example", BasePath: "/api/v2"}
+	policy := asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy}
+	res, err := asm.NormalizeOfflineOpenAPI(ctx, []byte(asmClaimsDoc), asm.DefaultOfflineOpenAPILimits(), mapping, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imp, err := asmImportRevision(res, mapping, strings.Repeat("d", 64), time.Unix(1700000000, 0).UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.IngestAPIRevision(ctx, imp); err != nil {
+		t.Fatal(err)
+	}
+	// The scanner's shape: the root base path and the absolute request path of an observed operation.
+	scanOrigin := asm.APIOriginIdentity{ScheduleID: sid, Scheme: "https", Host: "www.asm-t.example", BasePath: "/"}
+	root, err := asm.NewAPIOrigin(scanOrigin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanOp := asm.APIOperationIdentity{ScheduleID: sid, ServiceID: root.ID, Method: http.MethodGet, Kind: asm.APIObservedSafePath, SafePath: "/api/v2/items/42"}
+	scanID, err := asm.APIOperationKey(scanOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.IngestAPIRevision(ctx, db.APIRevisionInput{ScheduleID: sid, SourceID: "scan-" + root.ID, SourceKind: "observation",
+		RevisionID: strings.Repeat("e", 64), ScopeRevision: "scope1", ParserRevision: "parser1", PolicyRevision: "policy1", Coverage: "partial",
+		ObservedAt: time.Unix(1700000100, 0).UTC(), Operations: []db.APIIngestOperation{{Identity: scanOp, Origin: &scanOrigin, EvidenceRef: "ev-scan"}}}); err != nil {
+		t.Fatal(err)
+	}
+
+	type opRef struct{ method, path, id string }
+	document := func(origin string) (map[string]any, []opRef) {
+		t.Helper()
+		w := f.get(t, f.base(sid)+"/openapi.json?origin="+origin)
+		if w.Code != 200 {
+			t.Fatalf("GET openapi %s = %d %s", origin[:8], w.Code, w.Body)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		apiOpenAPIWalk(t, doc, "$")
+		var ops []opRef
+		for p, item := range doc["paths"].(map[string]any) {
+			for m, op := range item.(map[string]any) {
+				ops = append(ops, opRef{m, p, op.(map[string]any)["x-artex-id"].(string)})
+			}
+		}
+		sort.Slice(ops, func(i, j int) bool { return ops[i].method+ops[i].path < ops[j].method+ops[j].path })
+		return doc, ops
+	}
+
+	doc, ops := document(res.Origin.ID)
+	if u := doc["servers"].([]any)[0].(map[string]any)["url"]; u != "https://www.asm-t.example/api/v2" {
+		t.Fatalf("server url %v", u)
+	}
+	want := []opRef{{"get", "/items/{itemId}", res.Operations[0].ID}, {"post", "/items/{itemId}", res.Operations[1].ID}}
+	if res.Operations[0].Method != "GET" || fmt.Sprint(ops) != fmt.Sprint(want) {
+		t.Fatalf("import origin operations %v, want %v", ops, want)
+	}
+	inv := doc["x-artex-inventory"].(map[string]any)
+	for _, o := range inv["omissions"].([]any) {
+		if r := o.(map[string]any)["reason"]; r == "unrepresentable_path_or_base" || r == "conflicting_base_path" {
+			t.Errorf("import origin omission %v", o)
+		}
+	}
+	body := f.get(t, f.base(sid)+"/openapi.json?origin="+res.Origin.ID).Body.Bytes()
+	rt, err := asm.NormalizeOfflineOpenAPI(ctx, body, asm.DefaultOfflineOpenAPILimits(), mapping, policy)
+	if err != nil {
+		t.Fatalf("round trip: %v", err)
+	}
+	got := map[string]string{}
+	for _, op := range rt.Operations {
+		got[op.Method+" "+op.Path] = op.ID
+		for _, p := range op.Parameters {
+			got[op.Method+" "+p.Location+" "+p.Name] = fmt.Sprintf("%v nullable=%v required=%v", p.Schema.Types, p.Schema.Nullable, p.Required)
+		}
+		for _, r := range op.Responses {
+			for _, h := range r.Headers {
+				got[op.Method+" "+r.Selector+" header "+h.Name] = fmt.Sprintf("%v required=%v", h.Schema.Types, h.Required)
+			}
+		}
+		if rb := op.RequestBody; rb != nil {
+			for _, b := range rb.Bodies {
+				for _, n := range b.Nodes {
+					if len(n.Path) == 0 {
+						got[op.Method+" request body"] = fmt.Sprintf("%v required=%v", n.Types, rb.Required)
+					}
+				}
+			}
+		}
+	}
+	for k, w := range map[string]string{
+		"GET /items/{itemId}":         res.Operations[0].ID,
+		"POST /items/{itemId}":        res.Operations[1].ID,
+		"GET path itemId":             "[string] nullable=false required=true",
+		"GET query limit":             "[integer] nullable=false required=false",
+		"GET 200 header x-rate-limit": "[integer] required=true",
+		"POST request body":           "[object] required=true",
+	} {
+		if got[k] != w {
+			t.Errorf("round trip %s: %q, want %q", k, got[k], w)
+		}
+	}
+	if len(rt.Operations) != 2 {
+		t.Errorf("round trip has %d operations", len(rt.Operations))
+	}
+
+	_, ops = document(root.ID)
+	if fmt.Sprint(ops) != fmt.Sprint([]opRef{{"get", "/api/v2/items/42", scanID}}) {
+		t.Fatalf("root origin operations %v", ops)
 	}
 }
