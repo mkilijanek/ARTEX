@@ -487,3 +487,31 @@ func TestAPISchemaClaimsOutOfOrderObservedAtKeepsLastSeenMonotonic(t *testing.T)
 		t.Errorf("aggregate field: %+v", f)
 	}
 }
+
+// A10/A11: a partial specification after a complete one reports additions only (no removal), and a failed one is
+// incomparable and records no claim change.
+func TestAPISchemaClaimsPartialOrFailedSpecificationNeverRemoves(t *testing.T) {
+	d := apiTestDB(t, "apiclaimpartial")
+	ctx := context.Background()
+	sid := apiTestSchedule(t, d, "partial")
+	uuid := APIIngestClaim{Kind: "format", Value: "uuid", Confidence: "high"}
+	email := APIIngestClaim{Kind: "format", Value: "email", Confidence: "high"}
+	if _, err := d.IngestAPIRevision(ctx, apiClaimRevision(sid, "spec", "r1", "complete", "specification", 1, uuid)); err != nil {
+		t.Fatal(err)
+	}
+	res, err := d.IngestAPIRevision(ctx, apiClaimRevision(sid, "spec", "r2", "partial", "specification", 1, email))
+	if err != nil || res.SchemaDiff.Comparison != "compared" || res.SchemaDiff.NegativeAllowed {
+		t.Fatalf("partial r2: %+v, %v", res.SchemaDiff, err)
+	}
+	changes := apiAllClaimChanges(t, d, sid, "spec", "r2")
+	if len(changes) != 1 || changes[0].Kind != asm.APISchemaDocumentedChanged || fmt.Sprint(changes[0].Added) != "[email]" || len(changes[0].Removed) != 0 {
+		t.Errorf("partial r2 changes: %+v, want email added and nothing removed", changes)
+	}
+	res, err = d.IngestAPIRevision(ctx, apiTestRevision(sid, "spec", "r3", "failed", "specification", 0))
+	if err != nil || res.SchemaDiff.Comparison != "incomparable" || len(res.SchemaDiff.Changes) != 0 {
+		t.Fatalf("failed r3: %+v, %v", res.SchemaDiff, err)
+	}
+	if n := len(apiAllClaimChanges(t, d, sid, "spec", "r3")); n != 0 {
+		t.Errorf("failed r3 recorded %d claim changes, want none", n)
+	}
+}

@@ -677,6 +677,9 @@ CHECK is not altered).
 
 - **Downgrade-safe: yes.** A binary that does not ship `5013` refuses the database unless it is started with
   `ARTEX_SCHEMA_ALLOW_NEWER=5013`; it ignores the tables. No existing table, column or constraint changes.
+  Such a binary computes every digest as `api-revision/v2`, so a replay of a revision that was stored **with** claims is
+  `ErrAPIRevisionConflict` there (revisions without claims replay as before), and its retention does not delete
+  `asm_api_claim_changes` rows (they stay until the newer binary prunes or the schedule is deleted).
 - **Ledger.** Seventeen rows after a start, ending with `5013`. The reference catalog has the two tables with their
   constraints and the index `asm_api_schema_claims_param_idx` (87 tables).
 - **Scope and membership.** A claim carries the composite foreign key `(schedule_id, source_id, revision_id,
