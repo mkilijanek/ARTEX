@@ -10,8 +10,8 @@ import (
 )
 
 // Migration 5012 (the ASM API inventory tables, issue #320) and its guarded drop recipe
-// testdata/upgrade/rollback-drop-5012.sql. 5014 (the run coverage) is newer and its recipe runs first; the recipes of
-// every earlier migration refuse until 5012 is dropped.
+// testdata/upgrade/rollback-drop-5012.sql. 5013 (the schema claims) to 5016 are newer and their recipes run first
+// (newest first); the recipes of every earlier migration refuse until 5012 is dropped.
 
 const (
 	apiInventoryMigration         = "5012_asm_api_inventory.sql"
@@ -29,11 +29,11 @@ var apiInventoryTables = []string{
 // constraint, index of it carries "asm_api_".
 func isAPIInventoryLine(l string) bool { return strings.Contains(l, apiInventoryObjectTokenPrefix) }
 
-// dropAPIInventoryMigrationIfRecorded runs the recipe of 5012 when the ledger has it, after the recipe of 5014 (which is
-// newer and runs first).
+// dropAPIInventoryMigrationIfRecorded runs the recipe of 5012 when the ledger has it, after the recipes of 5016 down to
+// 5013 (newer; they run first, newest first).
 func dropAPIInventoryMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
-	dropRunCoverageMigrationIfRecorded(t, d)
+	dropSchemaClaimsMigrationIfRecorded(t, d)
 	var n int
 	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5012`).Scan(&n); err != nil {
 		t.Fatal(err)
@@ -46,17 +46,17 @@ func dropAPIInventoryMigrationIfRecorded(t *testing.T, d *DB) {
 	}
 }
 
-// A binary that does not ship 5012 refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5012,
+// A binary that does not ship 5012 (nor 5013 to 5015) refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5015,
 // leaving the tables and the ledger as they are.
 func TestMigrationAPIInventoryOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "apiinvolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{apiInventoryMigration: nil, runCoverageMigration: nil})
+	older := migrationSet(t, fstest.MapFS{apiInventoryMigration: nil, schemaClaimsMigration: nil, partialReasonMigration: nil, assetInventoryMigration: nil, runCoverageMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5012", apiInventoryMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5014") // 5014 is on record too
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5016") // 5013 to 5016 are on record too
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	for _, tbl := range apiInventoryTables {
@@ -87,9 +87,9 @@ func TestMigrationAPIInventoryDropRecipeIsGuardedAndReversible(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 5014 is newer than 5012: its recipe runs first and the 5012 recipe refuses while 5014 is on record.
-	requireGuardRefusal(t, "5012 with 5014 on record", rollbackRunScript(t, d.DB, rollbackDropAPIInventoryFile), "5012 is not the newest fork migration")
-	dropRunCoverageMigrationIfRecorded(t, d)
+	// 5013 is newer than 5012: its recipe runs first and the 5012 recipe refuses while 5013 is on record.
+	requireGuardRefusal(t, "5012 with 5013 on record", rollbackRunScript(t, d.DB, rollbackDropAPIInventoryFile), "5012 is not the newest fork migration")
+	dropSchemaClaimsMigrationIfRecorded(t, d)
 	if _, err := d.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (5999, '5999_future.sql', 'synthetic', $1)`, embedded[0].appliedAt); err != nil {
 		t.Fatal(err)
 	}

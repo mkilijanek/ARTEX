@@ -9,33 +9,35 @@ import (
 	"github.com/mkilijanek/artex/db/dbtest"
 )
 
-// Migration 5014 (the ASM run coverage manifest, issue #377) and its guarded drop recipe
-// testdata/upgrade/rollback-drop-5014.sql. A database this release started has 5014 as its newest fork migration, so the
-// recipes of every earlier migration refuse it until 5014 is dropped.
+// Migration 5016 (the ASM run coverage manifest, issue #377) and its guarded drop recipe
+// testdata/upgrade/rollback-drop-5016.sql (renumbered from 5014 at its final sync, ADR 0022 C10). A database this release
+// started has 5016 as its newest fork migration, so the recipes of every earlier migration refuse it until 5016 is
+// dropped.
 
 const (
-	runCoverageMigration        = "5014_asm_run_coverage.sql"
-	rollbackDropRunCoverageFile = "rollback-drop-5014.sql"
+	runCoverageMigration        = "5016_asm_run_coverage.sql"
+	rollbackDropRunCoverageFile = "rollback-drop-5016.sql"
 	runCoverageTable            = "asm_run_coverage"
-	noRunCoverage               = "the releases of every shape predate migration 5014; the first start creates the table, which holds no row"
+	runCoverageTotalsTable      = "asm_run_coverage_totals"
+	noRunCoverage               = "the releases of every shape predate migration 5016; the first start creates the tables, which hold no row"
 )
 
-// dropRunCoverageMigrationIfRecorded runs the recipe of 5014 when the ledger has it (it is the newest, so it runs first).
+// dropRunCoverageMigrationIfRecorded runs the recipe of 5016 when the ledger has it (it is the newest, so it runs first).
 func dropRunCoverageMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
 	var n int
-	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5014`).Scan(&n); err != nil {
+	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5016`).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n == 0 {
 		return
 	}
 	if err := rollbackRunScript(t, d.DB, rollbackDropRunCoverageFile); err != nil {
-		t.Fatalf("the 5014 drop failed (%s)", dbtest.AtomicErrorSummary(err))
+		t.Fatalf("the 5016 drop failed (%s)", dbtest.AtomicErrorSummary(err))
 	}
 }
 
-// A binary that does not ship 5014 refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5014,
+// A binary that does not ship 5016 refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5016,
 // leaving the table and the ledger as they are.
 func TestMigrationASMRunCoverageOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "runcovolder")
@@ -43,9 +45,9 @@ func TestMigrationASMRunCoverageOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	older := migrationSet(t, fstest.MapFS{runCoverageMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
-	requireRefusal(t, tmp, older, "unknown", "5014", runCoverageMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
+	requireRefusal(t, tmp, older, "unknown", "5016", runCoverageMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5014")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5016")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	for _, tbl := range append([]string{runCoverageTable}, apiInventoryTables...) {
@@ -56,7 +58,7 @@ func TestMigrationASMRunCoverageOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	requireEmbeddedLedger(t, readLedger(t, conn))
 }
 
-// The guarded drop removes the table and the ledger row, only when 5014 is the newest fork migration under its shipped
+// The guarded drop removes the table and the ledger row, only when 5016 is the newest fork migration under its shipped
 // name; schedules, runs and the API inventory stay; the next start applies it again.
 func TestMigrationASMRunCoverageDropRecipeIsGuardedAndReversible(t *testing.T) {
 	tmp := dbtest.TempDatabase(t, dbtest.RequireServer(t), "runcovdrop")
@@ -80,28 +82,33 @@ func TestMigrationASMRunCoverageDropRecipeIsGuardedAndReversible(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := captureMigrationState(t, tmp)
-	requireGuardRefusal(t, "5014 with 5999 on record", rollbackRunScript(t, d.DB, rollbackDropRunCoverageFile), "5014 is not the newest fork migration")
+	requireGuardRefusal(t, "5016 with 5999 on record", rollbackRunScript(t, d.DB, rollbackDropRunCoverageFile), "5016 is not the newest fork migration")
 	requireMigrationStateUnchanged(t, "after the refused recipe", before, captureMigrationState(t, tmp))
 	if _, err := d.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = 5999`); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := d.Exec(`UPDATE schema_migrations SET name = '5014_renamed.sql' WHERE version = 5014`); err != nil {
+	if _, err := d.Exec(`UPDATE schema_migrations SET name = '5016_renamed.sql' WHERE version = 5016`); err != nil {
 		t.Fatal(err)
 	}
-	requireGuardRefusal(t, "5014 under another name", rollbackRunScript(t, d.DB, rollbackDropRunCoverageFile), "5014 is recorded under another name")
-	if _, err := d.Exec(`UPDATE schema_migrations SET name = $1 WHERE version = 5014`, runCoverageMigration); err != nil {
+	requireGuardRefusal(t, "5016 under another name", rollbackRunScript(t, d.DB, rollbackDropRunCoverageFile), "5016 is recorded under another name")
+	if _, err := d.Exec(`UPDATE schema_migrations SET name = $1 WHERE version = 5016`, runCoverageMigration); err != nil {
 		t.Fatal(err)
 	}
 
-	requireGuardRefusal(t, "the 5012 recipe before 5014", rollbackRunScript(t, d.DB, rollbackDropAPIInventoryFile), "5012 is not the newest fork migration")
-	requireGuardRefusal(t, "the 5011 recipe before 5014", rollbackRunScript(t, d.DB, rollbackDropBenchmarkFile), "5011 is not the newest fork migration")
+	requireGuardRefusal(t, "the 5015 recipe before 5016", rollbackRunScript(t, d.DB, rollbackDropAssetInventoryFile), "5015 is not the newest fork migration")
+	requireGuardRefusal(t, "the 5014 recipe before 5016", rollbackRunScript(t, d.DB, rollbackDropPartialReasonFile), "5014 is not the newest fork migration")
+	requireGuardRefusal(t, "the 5013 recipe before 5016", rollbackRunScript(t, d.DB, rollbackDropSchemaClaimsFile), "5013 is not the newest fork migration")
+	requireGuardRefusal(t, "the 5012 recipe before 5016", rollbackRunScript(t, d.DB, rollbackDropAPIInventoryFile), "5012 is not the newest fork migration")
+	requireGuardRefusal(t, "the 5011 recipe before 5016", rollbackRunScript(t, d.DB, rollbackDropBenchmarkFile), "5011 is not the newest fork migration")
 
 	if err := rollbackRunScript(t, d.DB, rollbackDropRunCoverageFile); err != nil {
-		t.Fatalf("the 5014 drop failed (%s)", dbtest.AtomicErrorSummary(err))
+		t.Fatalf("the 5016 drop failed (%s)", dbtest.AtomicErrorSummary(err))
 	}
-	if migrationTableExists(t, d.DB, runCoverageTable) {
-		t.Errorf("the recipe left %s", runCoverageTable)
+	for _, tbl := range []string{runCoverageTable, runCoverageTotalsTable} {
+		if migrationTableExists(t, d.DB, tbl) {
+			t.Errorf("the recipe left %s", tbl)
+		}
 	}
 	for _, tbl := range apiInventoryTables {
 		if !migrationTableExists(t, d.DB, tbl) {
@@ -115,27 +122,29 @@ func TestMigrationASMRunCoverageDropRecipeIsGuardedAndReversible(t *testing.T) {
 	if err := d.QueryRow(`SELECT count(*) FROM asm_api_source_revisions WHERE schedule_id = $1`, sid).Scan(&n); err != nil || n != 1 {
 		t.Errorf("the API ledger has %d revisions after the recipe (%v), want the 1 it had", n, err)
 	}
-	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5014`).Scan(&n); err != nil || n != 0 {
-		t.Errorf("the ledger row of 5014 is still there (%d, %v)", n, err)
+	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5016`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("the ledger row of 5016 is still there (%d, %v)", n, err)
 	}
 	if granted, waiting, err := dbtest.AtomicAdvisoryLocks(ctx, d.DB, schemaMigrationLockKey); err != nil || granted != 0 || waiting != 0 {
 		t.Errorf("after the recipe: %d granted and %d waiting locks (err %v), want 0 and 0", granted, waiting, err)
 	}
 	if err := rollbackRunScript(t, d.DB, rollbackDropRunCoverageFile); err == nil {
-		t.Error("a second run of the recipe succeeded on a ledger without 5014")
+		t.Error("a second run of the recipe succeeded on a ledger without 5016")
 	}
 
 	d2 := startup(t, tmp.DSN)
 	requireEmbeddedLedger(t, readLedger(t, d2.DB))
-	if !migrationTableExists(t, d2.DB, runCoverageTable) {
-		t.Errorf("the start after the recipe did not re-create %s", runCoverageTable)
+	for _, tbl := range []string{runCoverageTable, runCoverageTotalsTable} {
+		if !migrationTableExists(t, d2.DB, tbl) {
+			t.Errorf("the start after the recipe did not re-create %s", tbl)
+		}
 	}
 	if err := d2.RecordASMCoverage(ctx, run.ID, asm.CoverageEntry{Check: "asm_dns", Target: "a.example.test", Outcome: asm.CoverageFailed}); err != nil {
 		t.Errorf("recording after the re-creation: %v", err)
 	}
 }
 
-// Upgrade from the release before 5014: runs stored by that release stay, the new table is empty, their coverage can be
+// Upgrade from the release before 5016: runs stored by that release stay, the new table is empty, their coverage can be
 // recorded, and a second start changes nothing.
 func TestMigrationASMRunCoverageUpgradeKeepsRuns(t *testing.T) {
 	tmp := migrationTemp(t, "runcovupg")
@@ -160,10 +169,10 @@ func TestMigrationASMRunCoverageUpgradeKeepsRuns(t *testing.T) {
 	d := startup(t, tmp.DSN)
 	ctx := context.Background()
 	if m, err := d.ASMRunCoverage(ctx, runID); err != nil || len(m.Entries) != 0 {
-		t.Errorf("the coverage of a run of the release before 5014: %+v, %v; want an empty manifest", m.Entries, err)
+		t.Errorf("the coverage of a run of the release before 5016: %+v, %v; want an empty manifest", m.Entries, err)
 	}
 	if err := d.RecordASMCoverage(ctx, runID, asm.CoverageEntry{Check: "asm_dns", Target: "a.example.test", Outcome: asm.CoverageEmpty}); err != nil {
-		t.Errorf("recording on a run of the release before 5014: %v", err)
+		t.Errorf("recording on a run of the release before 5016: %v", err)
 	}
 	startMigrated(t, tmp, embeddedMigrations())
 	requireEmbeddedLedger(t, readLedger(t, conn))

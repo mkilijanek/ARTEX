@@ -44,7 +44,7 @@
   "current": {
     "schema_sql_sha256": "951f3d0c88597f494b5fc1a87ca6694daa9d35e490d3f131d4fb36a2f49f963a",
     "reference": "reference-catalog-pg16.txt",
-    "reference_sha256": "a7f176e28f7097ed41b23258280f50735f1c11042024b5218c81f88c83b8e384",
+    "reference_sha256": "f8a4baee060f3824b577e7496c271ecb422746e2b205577ffc2b9a491774ee84",
     "migrations": [
       {"version": 1, "name": "0001_llm_records.sql", "sha256": "202d1b5f84f8091f5e676526b15fb66c888f39f73ddab60f46c251f19e19aa1e"},
       {"version": 2, "name": "0002_llm_usage.sql", "sha256": "3b3aece1c4c80bceef74d15652e1c97c972275d7c738a41938945f00588c8d39"},
@@ -62,7 +62,10 @@
       {"version": 5010, "name": "5010_finding_assignee.sql", "sha256": "2704f5c8c3b1384847f3732e172e1b3424618488a6b0afbd3446ed97005f5672"},
       {"version": 5011, "name": "5011_benchmark_center.sql", "sha256": "f724d0df8cffca6443ec1343efd8efe4d1cedcd6d520d2a83c79f5734af62aee"},
       {"version": 5012, "name": "5012_asm_api_inventory.sql", "sha256": "199f75bff28abcbf14333424d10aa45e7af812b5ac8f1747cf0d5be016dc7dcf"},
-      {"version": 5014, "name": "5014_asm_run_coverage.sql", "sha256": "975594a68bbec641117c630e6a8371ea185ffcb6bed368db7b76e201df82e404"}
+      {"version": 5013, "name": "5013_asm_api_schema_claims.sql", "sha256": "259853fb3817e266c05382bbc836d29bbc8de988dd2fb7f0d38deb5a46054cac"},
+      {"version": 5014, "name": "5014_asm_api_partial_reason.sql", "sha256": "5e930406d318dd302cccb9faf1ae768f1086c58f2aeec5ca60c5ccc47ee5fa8b"},
+      {"version": 5015, "name": "5015_asm_inventory.sql", "sha256": "46341c50b5ba8e3dc0b8df31ac10fcd78dab84b34924601be9a20ed9009dbfd6"},
+      {"version": 5016, "name": "5016_asm_run_coverage.sql", "sha256": "fad8320b7597ac11f4c529af17f9b6878a729916cd756f02cff904524744b8d4"}
     ]
   }
 }

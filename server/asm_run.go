@@ -403,7 +403,11 @@ func (s *Server) driveASMRun(run *db.ASMRun, sched *db.ASMSchedule, conv *db.Con
 	if _, err := pg.AppendConvActivity(conv.ID, db.Activity{Worker: db.ASMAgentKey, Kind: "user", Summary: firstLine(msg, 200), Detail: msg}); err != nil {
 		log.Printf("[asm] run=%d append brief: %v", run.ID, err)
 	}
+	// The call ledger (asm_agent.go) learns from the activity records which ASM calls the model asked for and which of
+	// them the harness answered with an error after the run's context was done; asmSettleCalls uses it below.
+	led := rt.openLedger(run.ID)
 	emit := func(rec db.Activity) {
+		led.note(rec, runCtx.Err() != nil)
 		if _, err := pg.AppendConvActivity(conv.ID, rec); err != nil {
 			log.Printf("[asm] run=%d append activity: %v", run.ID, err)
 		}
@@ -431,7 +435,110 @@ func (s *Server) driveASMRun(run *db.ASMRun, sched *db.ASMSchedule, conv *db.Con
 	// From here on the run's context is not used: finishing a run must not depend on a deadline that has passed.
 	fctx, fcancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	defer fcancel()
+	// Every end path settles the run's calls before the counters are frozen by asmFinalize.
+	s.asmSettleCalls(fctx, run, runCtx)
 	s.finishASMRun(fctx, run, taskID, runCtx, ctx, chatErr)
+}
+
+// asmSettleCalls accounts for the ASM calls of a run whose agent has stopped, before the run is finalised:
+//
+//  1. no new call enters asmCall (a call that tries is late: server log line only);
+//  2. it waits until the calls in asmCall have returned, or rt.settleGrace (asmSettleGrace) has passed;
+//  3. the calls the model asked for, that the harness answered with an error after the run's context was done and that
+//     never entered asmCall, are not started;
+//  4. while the run is running, each not-started call gets one actions.log line "interrupted <REASON> not_started" and
+//     the counters interrupted and interrupted_not_started; when the model already ended the run with asm_finish_run,
+//     its stored summary.md, counters and actions.log stay as they are and each not-started call is only a server log
+//     line;
+//  5. the ledger is closed: a call that returns later is late (asmLog).
+//
+// It runs once per run; a second call does nothing.
+func (s *Server) asmSettleCalls(ctx context.Context, run *db.ASMRun, runCtx context.Context) {
+	rt := s.asmRT()
+	led := rt.ledgerOf(run.ID)
+	if led == nil {
+		return
+	}
+	led.mu.Lock()
+	if led.settling {
+		led.mu.Unlock()
+		return
+	}
+	led.settling = true
+	var idle chan struct{}
+	if led.inflight > 0 {
+		idle = make(chan struct{})
+		led.idle = idle
+	}
+	led.mu.Unlock()
+	if idle != nil {
+		grace := rt.settleGrace
+		if grace <= 0 {
+			grace = asmSettleGrace
+		}
+		t := time.NewTimer(grace)
+		select {
+		case <-idle:
+		case <-t.C:
+		}
+		t.Stop()
+	}
+
+	led.mu.Lock()
+	defer led.mu.Unlock()
+	if led.closed {
+		return
+	}
+	led.closed = true
+	if led.inflight > 0 {
+		log.Printf("[asm] run=%d %d tool calls still running at the run's end; their results are late", run.ID, led.inflight)
+	}
+	var notStarted []asmRequest
+	for _, id := range led.order {
+		if led.errAfterDone[id] && !led.started[id] {
+			notStarted = append(notStarted, led.requested[id])
+		}
+	}
+	if len(notStarted) == 0 {
+		return
+	}
+	reason := s.asmInterruptReason(runCtx, &asmSession{run: run})
+	stamp := rt.clock.Now().UTC().Format(time.RFC3339)
+	buf, err := s.asmBuf(ctx, run.ID)
+	if err != nil {
+		log.Printf("[asm] run=%d actions.log: %v", run.ID, err)
+		return
+	}
+	finished := false
+	err = s.m.pg.WithASMRun(ctx, run.ID, func(t *db.ASMRunTx) error {
+		if t.Run.Status != db.ASMRunRunning {
+			finished = true
+			return nil
+		}
+		c := parseASMCounters(t.Run.Counters)
+		c["interrupted"] += int64(len(notStarted))
+		c["interrupted_not_started"] += int64(len(notStarted))
+		if err := t.SetCounters(c.marshal()); err != nil {
+			return err
+		}
+		for _, r := range notStarted {
+			line := fmt.Sprintf("%s tool=%s interrupted %s not_started", stamp, r.tool, reason)
+			if r.host != "" {
+				line += " host=" + r.host
+			}
+			buf.appendLog(asmOneLine(line, asmLogLineMax) + "\n")
+		}
+		return nil
+	})
+	if err != nil {
+		log.Printf("[asm] run=%d settle not-started calls: %v", run.ID, err)
+		return
+	}
+	if finished {
+		for _, r := range notStarted {
+			log.Printf("[asm] run=%d late tool result after finalize: tool=%s interrupted %s not_started host=%s", run.ID, r.tool, reason, r.host)
+		}
+	}
 }
 
 // finishASMRun ends a run the agent has stopped working on, if asm_finish_run did not end it, then writes the rows,

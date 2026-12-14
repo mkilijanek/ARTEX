@@ -12,7 +12,7 @@ import (
 )
 
 // Durable coverage manifest of a run (issue #377, ADR 0022 with its clarification 3): the rows of asm_run_coverage
-// (migration 5014) are the asm.CoverageManifest of the run, written attempt by attempt as checks finish so that a crash
+// (migration 5016) are the asm.CoverageManifest of the run, written attempt by attempt as checks finish so that a crash
 // keeps what was checked.
 //
 //   - Merge rule. Every write applies asm.MergeCoverageAttempt to the stored entry of the pair: the attempt is retained
