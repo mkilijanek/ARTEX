@@ -270,3 +270,77 @@ func TestAPICompleteSpecificationDiffIsUnchanged(t *testing.T) {
 		t.Errorf("s4 ledger %+v status %q", row, st)
 	}
 }
+
+// The first run of a source records no change: what it observes is first observed, not changed, and every revision of
+// that run is initial (no_baseline). Run 2 records each operation and field first observed since run 1 exactly once.
+func TestAPIPartialObservationFirstRunIsTheBaseline(t *testing.T) {
+	d := apiTestDB(t, "apipartialfirstrun")
+	ctx := context.Background()
+	sid := apiTestSchedule(t, d, "partialfirstrun")
+	newRun := func() *int64 {
+		t.Helper()
+		run, err := d.CreateASMRun(ctx, ASMRun{ScheduleID: sid, Status: ASMRunQueued})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &run.ID
+	}
+	ingest := func(run *int64, in APIRevisionInput) APIIngestResult {
+		t.Helper()
+		in.RunID = run
+		res, err := d.IngestAPIRevision(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	run1 := newRun()
+	for i := 1; i <= 3; i++ {
+		rev := fmt.Sprintf("a%d", i)
+		if res := ingest(run1, apiTestRevisionOps(sid, "scan", rev, "partial", "observation", []int{i})); res.Diff.Comparison != "initial" || len(res.Diff.Changes) != 0 {
+			t.Errorf("run 1 %s: %+v, want initial", rev, res.Diff)
+		}
+		if _, st := apiChangesStatus(t, d, sid, "scan", rev); st != "no_baseline" {
+			t.Errorf("run 1 %s changes_status %q, want no_baseline", rev, st)
+		}
+	}
+	if n := apiCount(t, d, "asm_api_revision_changes", sid); n != 0 {
+		t.Fatalf("the first run recorded %d changes", n)
+	}
+
+	run2 := newRun()
+	o2, o4 := apiTestOpKey(t, sid, "observation", 2), apiTestOpKey(t, sid, "observation", 4)
+	// o1 unchanged: compared with run 1, nothing added.
+	if res := ingest(run2, apiTestRevisionOps(sid, "scan", "b1", "partial", "observation", []int{1})); res.Diff.Comparison != "compared" ||
+		res.Diff.BaselineID != "a3" || len(res.Diff.Changes) != 0 {
+		t.Errorf("unchanged o1: %+v", res.Diff)
+	}
+	// o4 is new: the operation and its parameter, once.
+	b4 := apiTestRevisionOps(sid, "scan", "b4", "partial", "observation", []int{4})
+	want := apiSortedChanges([]asm.APIRevisionChange{
+		{Kind: "added_to_source", Entity: "operation", ID: o4},
+		{Kind: "added_to_source", Entity: "parameter", ID: apiTestParamKey(t, sid, o4, "q"), ParentID: o4},
+	})
+	if res := ingest(run2, b4); res.Diff.Comparison != "compared" || apiSortedChanges(res.Diff.Changes) != want {
+		t.Errorf("new o4: %+v, want %s", res.Diff, want)
+	}
+	// A replay of b4 is a no-op.
+	if res := ingest(run2, b4); !res.Replay || len(res.Diff.Changes) != 0 {
+		t.Errorf("replay of b4: %+v", res)
+	}
+	// o4 observed again later in run 2 (another revision): not added a second time.
+	if res := ingest(run2, apiTestRevisionOps(sid, "scan", "b4again", "partial", "observation", []int{4})); res.Diff.Comparison != "compared" ||
+		len(res.Diff.Changes) != 0 {
+		t.Errorf("o4 again in run 2: %+v, want no change", res.Diff)
+	}
+	// o2 gains a field.
+	b2 := apiTestRevisionOps(sid, "scan", "b2", "partial", "observation", []int{2})
+	b2.Parameters = append(b2.Parameters, APIIngestParameter{Identity: asm.APIParameterIdentity{ScheduleID: sid, OperationID: o2, Direction: "request", Location: "query", Name: "limit"}})
+	want = apiSortedChanges([]asm.APIRevisionChange{{Kind: "added_to_source", Entity: "parameter", ID: apiTestParamKey(t, sid, o2, "limit"), ParentID: o2}})
+	if res := ingest(run2, b2); apiSortedChanges(res.Diff.Changes) != want {
+		t.Errorf("o2 with a new field: %+v, want %s", res.Diff, want)
+	}
+	if n := apiCount(t, d, "asm_api_revision_changes", sid); n != 3 {
+		t.Errorf("%d change rows, want 3 (o4, its parameter, the new field)", n)
+	}
+}

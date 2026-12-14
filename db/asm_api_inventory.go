@@ -34,8 +34,8 @@ import (
 //     of the operation.
 //   - Baselines (#422). A specification revision is compared with the latest complete revision of the source. An
 //     observation revision (a scan, always partial) is compared with what the source already knew (loadAPIObservedKnowledge:
-//     the newest earlier partial or complete revision as the recorded baseline, the observed inventory as its membership)
-//     and records additions only, never a removal. The ledger row stores the comparison and the baseline. Stored revisions
+//     the newest earlier partial or complete revision of another run as the recorded baseline, the observed inventory as
+//     its membership) and records additions only, never a removal; the first run of a source records none. The ledger row stores the comparison and the baseline. Stored revisions
 //     are never recomputed.
 //   - Documented (specification) and observed (scan) facts are separate columns and separate revisions.
 //   - Schema claims (migration 5013, issue #323) are part of the revision: they are in its digest (only when present, see
@@ -509,7 +509,7 @@ ON CONFLICT DO NOTHING`, in.ScheduleID, in.SourceID, in.SourceKind); err != nil 
 	// anchor of #409 (the newest earlier kept revision).
 	var prev, schemaPrev *asm.APIRevision
 	if p.fact == asm.APISchemaFactObserved {
-		if prev, err = loadAPIObservedKnowledge(ctx, tx, p.rev, in.RevisionID); err == nil {
+		if prev, err = loadAPIObservedKnowledge(ctx, tx, p.rev, in.RevisionID, in.RunID); err == nil {
 			schemaPrev, err = loadAPIObservedAnchor(ctx, tx, in.ScheduleID, in.SourceID, in.RevisionID)
 		}
 	} else {
@@ -598,24 +598,27 @@ FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND revi
 ORDER BY seq DESC LIMIT 1`, exclude)
 }
 
-// loadAPIObservedKnowledge is the membership baseline of an observation revision cur (#422): what the source already knew
-// before it. A scan writes one revision per observed operation, so its newest earlier revision is usually another
+// loadAPIObservedKnowledge is the membership baseline of an observation revision cur of run (#422): what the source already
+// knew before it. A scan writes one revision per observed operation, so its newest earlier revision is usually another
 // operation; comparing with that one revision would report every operation as added. The baseline is therefore:
 //   - the identity (revision id, scope, parser and policy revision, coverage) of the newest earlier revision of the source
-//     with partial or complete coverage, whatever the retention did to its details (nil when there is none: initial);
+//     with partial or complete coverage from ANOTHER run (or without a run), whatever the retention did to its details.
+//     There is none in the first run of a source: every revision of that run is initial and records no change, since
+//     what a first run observes is first observed, not changed;
 //   - as membership, the operations and parameters of cur that the inventory already holds as observed. The inventory
 //     rows are never pruned, so the comparison survives the retention of the details. It is read before cur writes the
 //     inventory, under the schedule lock.
 //
-// Against it asm.DiffAPIRevision records exactly the operations and parameters observed for the first time, and never a
-// removal (an item not observed again is not in cur and stays in the inventory). An observed operation belongs to one
+// Against it asm.DiffAPIRevision records exactly the operations and parameters observed for the first time since the
+// earlier runs, each once (a later revision of the same run already finds it in the inventory), and never a removal (an item not observed again is not in cur and stays in the inventory). An observed operation belongs to one
 // origin (writeInventory refuses another), and a scan source is per origin, so "first observed" is first observed by the
 // source.
-func loadAPIObservedKnowledge(ctx context.Context, tx *sql.Tx, cur asm.APIRevision, exclude string) (*asm.APIRevision, error) {
+func loadAPIObservedKnowledge(ctx context.Context, tx *sql.Tx, cur asm.APIRevision, exclude string, run *int64) (*asm.APIRevision, error) {
 	v := asm.APIRevision{ScheduleID: cur.ScheduleID, SourceID: cur.SourceID}
 	err := tx.QueryRowContext(ctx, `SELECT revision_id, source_kind, scope_revision, parser_revision, policy_revision, coverage
 FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND revision_id <> $3 AND coverage IN ('partial', 'complete')
-ORDER BY seq DESC LIMIT 1`, cur.ScheduleID, cur.SourceID, exclude).
+  AND ($4::bigint IS NULL OR run_id IS DISTINCT FROM $4::bigint)
+ORDER BY seq DESC LIMIT 1`, cur.ScheduleID, cur.SourceID, exclude, run).
 		Scan(&v.RevisionID, &v.SourceKind, &v.ScopeRevision, &v.ParserRevision, &v.PolicyRevision, &v.Coverage)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

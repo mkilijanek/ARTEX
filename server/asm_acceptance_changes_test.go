@@ -16,9 +16,10 @@ import (
 )
 
 // A28 / A10 (issue 422, gap G1 of the lifecycle acceptance of issue 325): two native runs, no imported specification.
-// What run 2 adds (a new endpoint, a new response field) is recorded as added_to_source against what the scan source
-// already knew and is served by the changes route as "recorded"; an unchanged endpoint records nothing; an endpoint that
-// stopped answering records no removal and stays in the inventory; an identical third run records nothing.
+// Run 1 is the baseline: every revision is no_baseline with no change. What run 2 adds (a new endpoint, a new response
+// field) is recorded as added_to_source against what the scan source observed in earlier runs and is served by the
+// changes route as "recorded"; an unchanged endpoint records nothing; an endpoint that stopped answering records no
+// removal and stays in the inventory; an identical third run records nothing.
 // This stands in for the run-2 change expectations of TestASMAcceptanceLifecycleTwoNativeRuns (PR 421) until it merges.
 func TestASMAcceptanceNativeRunsRecordPositiveChanges(t *testing.T) {
 	x := newASMFXFixture(t)
@@ -110,8 +111,11 @@ WHERE r.schedule_id = $1 AND r.source_id = $2 AND r.run_id = $3`, sid, src, run)
 	if err != nil || len(revs1) != 3 {
 		t.Fatalf("run 1 ledger: %d revisions (%v)", len(revs1), err)
 	}
-	if first := changes(revs1[len(revs1)-1].RevisionID); first.ChangesStatus != "no_baseline" || len(first.Items) != 0 {
-		t.Errorf("the first revision of the source: %q %+v, want no_baseline", first.ChangesStatus, first.Items)
+	// The first run of the source is the baseline: every revision is no_baseline with no change.
+	for _, r := range revs1 {
+		if p := changes(r.RevisionID); p.ChangesStatus != "no_baseline" || len(p.Items) != 0 {
+			t.Errorf("run 1 revision %s: %q %+v, want no_baseline and no change", r.RevisionID, p.ChangesStatus, p.Items)
+		}
 	}
 
 	x.advance(10 * time.Minute)
