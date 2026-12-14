@@ -145,13 +145,171 @@ export const apiInvPaths = {
     `${BASE(schedule)}/sources/${encodeURIComponent(source)}/revisions${query(cursor)}`,
   changes: (schedule: number, source: string, revision: string, cursor?: string) =>
     `${BASE(schedule)}/sources/${encodeURIComponent(source)}/revisions/${encodeURIComponent(revision)}/changes${query(cursor)}`,
+  // graph is the graph.json export path (see apiInvExportTarget, which validates every id); it throws on an invalid one.
   graph: (schedule: number, sel: { operation?: string; service?: string }) => {
-    const extra: Record<string, string> = {};
-    if (sel.operation) extra.operation = sel.operation;
-    else if (sel.service) extra.service = sel.service;
-    return `${BASE(schedule)}/graph.json${query(undefined, extra)}`;
+    let s: APIInvExportSelection = { kind: "schedule" };
+    if (sel.operation) s = { kind: "operation", id: sel.operation };
+    else if (sel.service) s = { kind: "service", id: sel.service };
+    const t = apiInvExportTarget(schedule, "graph.json", s);
+    if (!t) throw new Error("invalid API inventory export selection");
+    return t.path;
   },
 };
+
+// ---- Exports (server/asm_api_inventory_export.go and apiInvGraph in server/asm_api_inventory.go) ----
+
+// The four export routes, by their file name under /api/asm/schedules/{id}/api-inventory/ (route_classes.txt).
+export type APIInvExportFormat = "api_inventory.json" | "openapi.json" | "graph.json" | "graph.svg";
+
+export const API_INV_EXPORT_FORMATS: readonly APIInvExportFormat[] = [
+  "api_inventory.json",
+  "openapi.json",
+  "graph.json",
+  "graph.svg",
+];
+
+export const API_INV_EXPORT_LABEL: Record<APIInvExportFormat, string> = {
+  "api_inventory.json": "Canonical JSON",
+  "openapi.json": "OpenAPI 3.1",
+  "graph.json": "Graph JSON",
+  "graph.svg": "Graph SVG",
+};
+
+// The selection of an export: the whole schedule, one service or one operation (?service= / ?operation=, never both).
+export type APIInvExportSelection =
+  | { kind: "schedule" }
+  | { kind: "service"; id: string }
+  | { kind: "operation"; id: string };
+
+// The id grammars of the server (apiInvDigestRE, apiInvIDRE): an id outside them is never put in a URL.
+const DIGEST_RE = /^[0-9a-f]{64}$/;
+const SERVICE_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+export const isDigestId = (v: unknown): v is string => typeof v === "string" && DIGEST_RE.test(v);
+export const isServiceId = (v: unknown): v is string => typeof v === "string" && SERVICE_RE.test(v);
+export const isScheduleId = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
+
+export interface APIInvExportTarget {
+  path: string; // under /api, as http() and the export helper expect it
+  filename: string; // built from validated values only
+}
+
+// apiInvExportTarget builds the path and the download name of one export, or null when any part is not a valid id: the
+// schedule (positive safe integer), the operation or origin (64 hex digest) or the service (server service grammar).
+// openapi.json always carries an explicit ?origin=: the view never relies on the server picking one.
+export function apiInvExportTarget(
+  schedule: number,
+  format: APIInvExportFormat,
+  sel: APIInvExportSelection | null | undefined,
+  origin?: string,
+): APIInvExportTarget | null {
+  if (!isScheduleId(schedule) || !API_INV_EXPORT_FORMATS.includes(format)) return null;
+  const p = new URLSearchParams();
+  let name = `api_inventory_schedule_${schedule}`;
+  switch (sel?.kind) {
+    case "schedule":
+      break;
+    case "service":
+      if (!isServiceId(sel.id)) return null;
+      p.set("service", sel.id);
+      name += `_service_${sel.id}`;
+      break;
+    case "operation":
+      if (!isDigestId(sel.id)) return null;
+      p.set("operation", sel.id);
+      name += `_operation_${sel.id.slice(0, 16)}`;
+      break;
+    default:
+      return null;
+  }
+  if (format === "openapi.json") {
+    if (!isDigestId(origin)) return null;
+    p.set("origin", origin);
+    name += `_origin_${origin.slice(0, 16)}`;
+  } else if (origin !== undefined) {
+    return null;
+  }
+  const kind: Record<APIInvExportFormat, string> = {
+    "api_inventory.json": "canonical.json",
+    "openapi.json": "openapi.json",
+    "graph.json": "graph.json",
+    "graph.svg": "graph.svg",
+  };
+  const qs = p.toString();
+  return { path: `${BASE(schedule)}/${format}${qs ? `?${qs}` : ""}`, filename: `${name}_${kind[format]}` };
+}
+
+// OriginChoice: the origin an OpenAPI export of a selection is for, or why there is none to offer. The view never guesses.
+export type OriginChoice = { origin: string; reason: null } | { origin: null; reason: string };
+
+// operationOpenAPIOrigin: an operation's OpenAPI export is for its stored origin; without one there is no document.
+export function operationOpenAPIOrigin(op: { origin_id?: string } | null | undefined): OriginChoice {
+  if (op && isDigestId(op.origin_id)) return { origin: op.origin_id, reason: null };
+  return { origin: null, reason: "This operation has no stored origin, so there is no OpenAPI document for it." };
+}
+
+// branchOpenAPIOrigin: the OpenAPI export of a service is offered per origin branch of the tree, for that origin only.
+export function branchOpenAPIOrigin(originId: string | null | undefined): OriginChoice {
+  if (isDigestId(originId)) return { origin: originId, reason: null };
+  return { origin: null, reason: "These operations have no stored origin, so there is no OpenAPI document for them." };
+}
+
+// The selection-level OpenAPI button never picks an origin: a document is per origin, chosen in the origin list or tree.
+export const OPENAPI_PICK_ORIGIN =
+  "An OpenAPI document covers one origin: export it from an origin (Origins table or the origin rows of a service).";
+
+export interface ExportError {
+  title: string;
+  message: string;
+}
+
+// exportError maps a failed export (Error with .status) to what the view says. Nothing is saved on a failure: in
+// particular 413 is a refusal of the whole export, never a partial file.
+const EXPORT_ERRORS: Record<number, ExportError> = {
+  403: { title: "Administrator only", message: "API inventory exports are available to administrators only." },
+  404: {
+    title: "Not found",
+    message:
+      "The schedule, the selection or the origin is not part of this schedule's stored inventory (an origin no exported operation names has no OpenAPI document).",
+  },
+  413: {
+    title: "Too large for one export",
+    message:
+      "The selection exceeds the bounds of one export and nothing was downloaded (exports are never cut). Select a service or an operation.",
+  },
+  503: {
+    title: "Export timed out",
+    message:
+      "The export exceeded its time limit and nothing was downloaded. Try again, or select a service or an operation.",
+  },
+};
+
+export function exportError(e: unknown): ExportError {
+  const raw = isObj(e) || e instanceof Error ? (e as { status?: unknown }).status : undefined;
+  const msg = e instanceof Error ? e.message : String(e);
+  if (typeof raw === "number" && Object.hasOwn(EXPORT_ERRORS, raw)) return EXPORT_ERRORS[raw];
+  // 400 carries the server's reason (both selections at once, several origins without ?origin=).
+  if (raw === 400) return { title: "Export refused", message: msg };
+  return { title: "Export failed", message: msg };
+}
+
+// graphJSONTruncated reads the truncated flag of a graph.json export (apiGraphExport.truncated): the graph JSON is the one
+// export the server cuts at its bounds instead of refusing, so the view says so. An unreadable body is reported as unknown.
+export function graphJSONTruncated(text: string): boolean | null {
+  try {
+    const v: unknown = JSON.parse(text);
+    if (isObj(v) && typeof v.truncated === "boolean") return v.truncated;
+  } catch {
+    // fall through
+  }
+  return null;
+}
+
+// downloadBlob re-types an export as an opaque byte stream before it is saved, so a browser never renders it (the SVG in
+// particular is a file to save, not an image of this page).
+export function downloadBlob(body: Blob): Blob {
+  return new Blob([body], { type: "application/octet-stream" });
+}
 
 // ---- Parsing: a malformed or missing envelope is "unavailable", never an empty inventory ----
 

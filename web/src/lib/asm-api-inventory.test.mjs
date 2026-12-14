@@ -1,17 +1,24 @@
 // Tests of the ASM API inventory view model (issue #282 slice "Inventory -> APIs"). The fixtures are shaped like the JSON
 // of server/asm_api_inventory.go (apiInvPage) and the db row structs of db/asm_api_inventory.go, field by field.
 import {
+  API_INV_EXPORT_FORMATS,
   API_INV_MAX_LOADED,
+  apiInvExportTarget,
   apiInvPaths,
   appendList,
   bodyPathText,
+  branchOpenAPIOrigin,
   buildServiceTree,
   changesView,
   coverageView,
+  downloadBlob,
+  exportError,
   firstList,
+  graphJSONTruncated,
   groupParameters,
   inventoryError,
   loadedOf,
+  operationOpenAPIOrigin,
   originLabel,
   parameterLabel,
   parseChange,
@@ -418,4 +425,131 @@ test("hostile strings in paths and names stay plain text", () => {
   assert.deepEqual(hrefs, ['"/system/asm"']);
   // Read-only: the page calls no target and offers no request builder.
   assert.doesNotMatch(page, /\bfetch\(|XMLHttpRequest|WebSocket|EventSource/);
+});
+
+// ---- exports (server/asm_api_inventory_export.go, issue #282 follow-up) ----
+
+const BASE7 = "/asm/schedules/7/api-inventory";
+
+test("export paths: every format for the schedule, a service and an operation, ids validated", () => {
+  const sels = [
+    [{ kind: "schedule" }, "", "api_inventory_schedule_7"],
+    [{ kind: "service", id: "svc_1-a" }, "service=svc_1-a", "api_inventory_schedule_7_service_svc_1-a"],
+    [{ kind: "operation", id: OP1 }, `operation=${OP1}`, `api_inventory_schedule_7_operation_${OP1.slice(0, 16)}`],
+  ];
+  const files = {
+    "api_inventory.json": "canonical.json",
+    "graph.json": "graph.json",
+    "graph.svg": "graph.svg",
+  };
+  for (const [sel, q, name] of sels) {
+    for (const f of ["api_inventory.json", "graph.json", "graph.svg"]) {
+      assert.deepEqual(apiInvExportTarget(7, f, sel), {
+        path: `${BASE7}/${f}${q ? `?${q}` : ""}`,
+        filename: `${name}_${files[f]}`,
+      });
+      // Only OpenAPI takes an origin.
+      assert.equal(apiInvExportTarget(7, f, sel, ORIGIN), null);
+    }
+    // OpenAPI always names its origin explicitly; without a valid one there is no URL, whatever the selection.
+    assert.equal(apiInvExportTarget(7, "openapi.json", sel), null);
+    assert.equal(apiInvExportTarget(7, "openapi.json", sel, ""), null);
+    assert.equal(apiInvExportTarget(7, "openapi.json", sel, "D".repeat(64)), null);
+    assert.deepEqual(apiInvExportTarget(7, "openapi.json", sel, ORIGIN), {
+      path: `${BASE7}/openapi.json?${q ? `${q}&` : ""}origin=${ORIGIN}`,
+      filename: `${name}_origin_${ORIGIN.slice(0, 16)}_openapi.json`,
+    });
+  }
+  assert.deepEqual([...API_INV_EXPORT_FORMATS], ["api_inventory.json", "openapi.json", "graph.json", "graph.svg"]);
+  assert.equal(apiInvExportTarget(7, "graph.html", { kind: "schedule" }), null);
+  assert.equal(apiInvExportTarget(7, "graph.json", { kind: "both", id: OP1 }), null);
+  assert.equal(apiInvExportTarget(7, "graph.json", null), null);
+  // The graph path of the read contract goes through the same validation.
+  assert.equal(apiInvPaths.graph(7, { service: "s1" }), `${BASE7}/graph.json?service=s1`);
+  assert.equal(apiInvPaths.graph(7, {}), `${BASE7}/graph.json`);
+  assert.throws(() => apiInvPaths.graph(7, { operation: "../x" }));
+});
+
+test("export paths: hostile schedule, operation, service and origin ids are rejected, never encoded into a URL", () => {
+  for (const schedule of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53, "7", null, undefined]) {
+    assert.equal(apiInvExportTarget(schedule, "graph.svg", { kind: "schedule" }), null, String(schedule));
+  }
+  const badDigests = [
+    "../x",
+    `${"a".repeat(63)}/`,
+    "a?b=c",
+    "%2F",
+    "A".repeat(64),
+    "a".repeat(63),
+    "a".repeat(65),
+    `${"a".repeat(63)}g`,
+    `${"a".repeat(64)}\n`,
+    "<svg onload=alert(1)>",
+    "javascript:alert(1)",
+    "",
+    42,
+    null,
+  ];
+  for (const id of badDigests) {
+    assert.equal(apiInvExportTarget(7, "api_inventory.json", { kind: "operation", id }), null, String(id));
+    assert.equal(apiInvExportTarget(7, "openapi.json", { kind: "schedule" }, id), null, String(id));
+    assert.equal(operationOpenAPIOrigin({ origin_id: id }).origin, null, String(id));
+    assert.equal(branchOpenAPIOrigin(id).origin, null, String(id));
+  }
+  const badServices = ["a b", "a/b", "../x", "a?b", "a&operation=x", "s\u00e9", "\u0000", "", "x".repeat(129), 3, null];
+  for (const id of badServices) {
+    assert.equal(apiInvExportTarget(7, "graph.json", { kind: "service", id }), null, String(id));
+  }
+  assert.notEqual(apiInvExportTarget(7, "graph.json", { kind: "service", id: "x".repeat(128) }), null);
+});
+
+test("OpenAPI origin: the operation's stored origin or an explicit origin branch, never a guess", () => {
+  assert.deepEqual(operationOpenAPIOrigin({ id: OP1, origin_id: ORIGIN }), { origin: ORIGIN, reason: null });
+  const none = operationOpenAPIOrigin({ id: OP1 });
+  assert.equal(none.origin, null);
+  assert.match(none.reason, /no stored origin/);
+  assert.equal(operationOpenAPIOrigin(null).origin, null);
+  assert.deepEqual(branchOpenAPIOrigin(ORIGIN), { origin: ORIGIN, reason: null });
+  assert.equal(branchOpenAPIOrigin(null).origin, null);
+  assert.match(branchOpenAPIOrigin(null).reason, /no stored origin/);
+});
+
+test("export errors: 403, 404, 413 and 503 are explicit; 413 says too large and that nothing was saved", () => {
+  const err = (status, message = "server text") => Object.assign(new Error(message), { status });
+  assert.equal(exportError(err(403)).title, "Administrator only");
+  assert.equal(exportError(err(404)).title, "Not found");
+  const big = exportError(err(413, "the selection exceeds the bounds of this export"));
+  assert.equal(big.title, "Too large for one export");
+  assert.match(big.message, /nothing was downloaded/);
+  assert.match(big.message, /never cut/);
+  const slow = exportError(err(503));
+  assert.equal(slow.title, "Export timed out");
+  assert.match(slow.message, /nothing was downloaded/);
+  const multi = exportError(err(400, "the selection spans several origins: select one with ?origin=<id>"));
+  assert.equal(multi.title, "Export refused");
+  assert.match(multi.message, /several origins/);
+  assert.equal(exportError(err(500, "boom")).message, "boom");
+  assert.equal(exportError(new Error("network")).title, "Export failed");
+});
+
+test("graph JSON truncation is read from the export, and every export is saved as opaque bytes", async () => {
+  assert.equal(graphJSONTruncated(JSON.stringify({ truncated: true, graph: {} })), true);
+  assert.equal(graphJSONTruncated(JSON.stringify({ truncated: false })), false);
+  assert.equal(graphJSONTruncated("{"), null);
+  assert.equal(graphJSONTruncated("[]"), null);
+  const svg = new Blob(['<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'], {
+    type: "image/svg+xml",
+  });
+  const saved = downloadBlob(svg);
+  assert.equal(saved.type, "application/octet-stream");
+  assert.equal(await saved.text(), await svg.text());
+});
+
+test("the page saves exports as files: no inline SVG, no frame or image of an export, no fetch of its own", () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const page = readFileSync(join(here, "..", "app", "(main)", "system", "asm", "apis", "page.tsx"), "utf8");
+  assert.doesNotMatch(page, /<(svg|img|object|embed|iframe)\b|window\.open|srcDoc|\bsrc=|image\/svg/i);
+  assert.doesNotMatch(page, /dangerouslySetInnerHTML|innerHTML|outerHTML|insertAdjacentHTML|createContextualFragment/);
+  assert.doesNotMatch(page, /\bfetch\(/);
+  assert.match(page, /save\(downloadBlob\(blob\), filename\)/);
 });
