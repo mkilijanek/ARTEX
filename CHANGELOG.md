@@ -17,18 +17,6 @@ All notable changes to this project are documented in this file. The format is b
 - Not stored yet: the reason a scan revision is partial (`body_truncated`, `body_redacted`, ...). It is keyed into the
   revision id and logged, but `asm_api_source_revisions` has no column for it (needs a migration).
 
-### Added: schema claims of the API inventory (#323, Refs #314)
-
-- Migration `5013_asm_api_schema_claims.sql` (downgrade-safe: yes): `asm_api_schema_claims` and `asm_api_claim_changes`,
-  schedule-scoped, with a composite foreign key from every claim to the parameter observation of its revision (a claim for
-  a parameter outside the revision or the schedule is refused by the database). Drop recipe `rollback-drop-5013.sql`.
-- `APIIngestParameter.Claims` carries sanitized claims (`asm.APISchemaClaim` kinds and values, confidence
-  low|medium|high|unknown); they are written in the transaction of `IngestAPIRevision`, with the field-level changes of
-  `asm.DiffAPISchema` against the same baseline as the membership changes. A revision without claims keeps its digest
-  byte for byte (`api-revision/v2`), so stored revisions replay as no-ops; claims version it to `api-revision/v3`.
-  Claims and claim changes are pruned with the details of a revision; the ledger row stays. Keyset reads
-  `ListAPISchemaClaims` and `ListAPIClaimChanges`.
-
 ### Added: scanner-side partial API inventory from the authorized ASM scan lifecycle (#322, Refs #314, Refs #328)
 
 - `asm_http_fingerprint` (the root request) and `asm_path_check` now derive sanitized API metadata from the response they
@@ -60,6 +48,19 @@ All notable changes to this project are documented in this file. The format is b
   copied; omissions are reported in an explicit coverage block. No DB, no network, no stored documents.
 - An import over any budget or identity ceiling is rejected atomically by default (`RejectOnBudget`, #314 MVP policy);
   truncate-with-coverage is an explicit opt-out, never a fallback.
+
+### Added: schema claims of the API inventory (#323, Refs #314)
+
+- Migration `5013_asm_api_schema_claims.sql` (downgrade-safe: yes): `asm_api_schema_claims` and `asm_api_claim_changes`,
+  schedule-scoped, with a composite foreign key from every claim to the parameter observation of its revision (a claim for
+  a parameter outside the revision or the schedule is refused by the database). Drop recipe `rollback-drop-5013.sql`.
+- `APIIngestParameter.Claims` carries sanitized claims (`asm.APISchemaClaim` kinds and values, confidence
+  low|medium|high|unknown); they are written in the transaction of `IngestAPIRevision`, with the field-level changes of
+  `asm.DiffAPISchema` against the same baseline as the membership changes. A revision without claims keeps its digest
+  byte for byte (`api-revision/v2`), so stored revisions replay as no-ops; claims version it to `api-revision/v3`.
+  Claims and claim changes are pruned with the details of a revision; the ledger row stays. Keyset reads
+  `ListAPISchemaClaims` and `ListAPIClaimChanges`.
+
 
 ### Added: durable, schedule-scoped API inventory and source revision ledger (#320, Refs #314, Refs #328)
 
