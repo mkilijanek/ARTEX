@@ -4,6 +4,25 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed: ASM run execution and accounting (#330, #331; slices of #333, PRs #374, #400, #415, #397, #419, #403)
+
+- Interrupted calls are counted. A call cut off by the window end, a stop or the token budget is logged as
+  `interrupted <REASON>` and adds to the run counter `interrupted`. Calls that never started are settled before the run
+  is finalised and also add to `interrupted_not_started`. When either happens, `summary.md` shows the line
+  `Interrupted at window close`.
+- A port scan stops early on a host whose first 16 common ports all time out (`stopped_early: "FILTERED"`). It still
+  probes the scope's custom ports and adds to the counter `filtered_hosts` (summary line `Filtered hosts (partial port
+  scan)`). `ARTEX_ASM_FILTERED_PROBE` changes K; 0 turns the stop off.
+- `asm_port_scan` calls in one turn now run in parallel across hosts. Each run has a scan slot that bounds them, sized
+  floor(rps_global / rps_per_host) and clamped to 1..10. The rate limits and the breaker are unchanged.
+  `ARTEX_ASM_PARALLEL_SCANS` overrides the slot size; 1 scans one host at a time.
+- `asm_get_context` now reports `run.now`, `run.window_left_seconds`, `limits.parallel_scans` and a `port_scan` cost
+  block, and `asm_port_scan` results include `window_left_seconds`. These are hints only: nothing is refused because
+  of them.
+- The panel shows labels for the new counters.
+- Operator note: `docker-compose.yml` does not pass the two new variables to the container. See ADR 0018 section 14
+  and `.env.example`.
+
 ### Added: observed schema claims from the ASM scan (#323 S4, Refs #314, Refs #328)
 
 - The scanner-side API inventory now stores the observed JSON types of every body field it keeps (the union seen in the
