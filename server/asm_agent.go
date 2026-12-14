@@ -855,50 +855,59 @@ func (s *Server) toolASMCT() actool.CoreTool {
 			if err := json.Unmarshal(in, &a); err != nil {
 				return toolErr(refuse(asmReasonBadInput, "domain is required"))
 			}
-			return s.asmCall(ctx, "asm_ct_lookup", true, func(ses *asmSession) (map[string]any, string, asmCounters, error) {
-				h, ip, ok := asm.NormalizeHost(a.Domain)
-				if !ok || ip.IsValid() || !slices.Contains(ses.scope.SeedDomains, h) {
-					return nil, "domain=" + asmStr(a.Domain, 80), nil, refuse(asm.ReasonOutOfScope, "asm_ct_lookup takes one of the seed domains of the scope")
-				}
-				raw, attempts, err := s.asmCTQuery(ctx, ses, h)
-				if err != nil {
-					ses.cov.fail(err, asmReasonProvider)
-					// Nothing is counted for a failure: the run cannot end complete while a seed domain has no successful
-					// CT lookup (asmDiscoveryGate), so the model is told to ask again.
-					var rf *asmRefusal
-					if errors.As(err, &rf) { // the rate limit did not allow the call: already a refusal
-						return nil, "domain=" + h, nil, err
-					}
-					return nil, fmt.Sprintf("domain=%s attempts=%d", h, attempts), nil, refuse(asmReasonProvider,
-						fmt.Sprintf("the certificate transparency provider failed for %s after %d attempt(s) (%s); this is not an empty result. Call asm_ct_lookup for this domain again: the run cannot end complete without a successful lookup", h, attempts, err.Error()))
-				}
-				names, dropped := asmFilterNames(ses.scope, raw)
-				truncated := len(names) > asmCTNamesMax
-				if truncated {
-					names = names[:asmCTNamesMax]
-				}
-				f := agent.NewDataFrame("asm")
-				res := map[string]any{
-					"data_envelope": strings.TrimSpace(f.Intro()), "domain": h, "names": frameJSON(f, "ct.names", names),
-					"count": len(names), "truncated": truncated, "dropped_out_of_scope": dropped,
-				}
-				delta := asmCounters{"discovery_ok": 1, "ct_ok:" + h: 1, "ct_names:" + h: int64(len(names))}
-				ses.cov.set(asm.CoverageEmpty, "")
-				if len(names) > 0 {
-					ses.cov.set(asm.CoverageOK, "")
-				}
-				detail := fmt.Sprintf("domain=%s names=%d dropped=%d attempts=%d", h, len(names), dropped, attempts)
-				if len(names) == 0 {
-					if prev := s.asmBaselineCTNames(ctx, ses, h); prev > 0 {
-						// The previous complete run found names here: an empty answer now is more likely a provider
-						// failure than a change, and the run will not be complete on it (asmDiscoveryGate).
-						res["hint"] = fmt.Sprintf("the provider returned no names for %s but the previous complete run found %d; this is probably a provider failure. Call asm_ct_lookup for this domain again", h, prev)
-						detail += " suspect_empty=1"
-					}
-				}
-				return res, detail, delta, nil
-			})
+			return s.asmCall(ctx, "asm_ct_lookup", true, s.asmCTCall(ctx, a.Domain, nil))
 		})
+}
+
+// asmCTCall is the gated body of asm_ct_lookup for one domain (run by asmCall). found, when not nil, receives the names
+// it kept (the discovery executor, asm_discovery.go).
+func (s *Server) asmCTCall(ctx context.Context, domain string, found *[]string) func(ses *asmSession) (map[string]any, string, asmCounters, error) {
+	return func(ses *asmSession) (map[string]any, string, asmCounters, error) {
+		h, ip, ok := asm.NormalizeHost(domain)
+		if !ok || ip.IsValid() || !slices.Contains(ses.scope.SeedDomains, h) {
+			return nil, "domain=" + asmStr(domain, 80), nil, refuse(asm.ReasonOutOfScope, "asm_ct_lookup takes one of the seed domains of the scope")
+		}
+		raw, attempts, err := s.asmCTQuery(ctx, ses, h)
+		if err != nil {
+			ses.cov.fail(err, asmReasonProvider)
+			// Nothing is counted for a failure: the run cannot end complete while a seed domain has no successful
+			// CT lookup (asmDiscoveryGate), so the model is told to ask again.
+			var rf *asmRefusal
+			if errors.As(err, &rf) { // the rate limit did not allow the call: already a refusal
+				return nil, "domain=" + h, nil, err
+			}
+			return nil, fmt.Sprintf("domain=%s attempts=%d", h, attempts), nil, refuse(asmReasonProvider,
+				fmt.Sprintf("the certificate transparency provider failed for %s after %d attempt(s) (%s); this is not an empty result. Call asm_ct_lookup for this domain again: the run cannot end complete without a successful lookup", h, attempts, err.Error()))
+		}
+		names, dropped := asmFilterNames(ses.scope, raw)
+		truncated := len(names) > asmCTNamesMax
+		if truncated {
+			names = names[:asmCTNamesMax]
+		}
+		if found != nil {
+			*found = names
+		}
+		f := agent.NewDataFrame("asm")
+		res := map[string]any{
+			"data_envelope": strings.TrimSpace(f.Intro()), "domain": h, "names": frameJSON(f, "ct.names", names),
+			"count": len(names), "truncated": truncated, "dropped_out_of_scope": dropped,
+		}
+		delta := asmCounters{"discovery_ok": 1, "ct_ok:" + h: 1, "ct_names:" + h: int64(len(names))}
+		ses.cov.set(asm.CoverageEmpty, "")
+		if len(names) > 0 {
+			ses.cov.set(asm.CoverageOK, "")
+		}
+		detail := fmt.Sprintf("domain=%s names=%d dropped=%d attempts=%d", h, len(names), dropped, attempts)
+		if len(names) == 0 {
+			if prev := s.asmBaselineCTNames(ctx, ses, h); prev > 0 {
+				// The previous complete run found names here: an empty answer now is more likely a provider
+				// failure than a change, and the run will not be complete on it (asmDiscoveryGate).
+				res["hint"] = fmt.Sprintf("the provider returned no names for %s but the previous complete run found %d; this is probably a provider failure. Call asm_ct_lookup for this domain again", h, prev)
+				detail += " suspect_empty=1"
+			}
+		}
+		return res, detail, delta, nil
+	}
 }
 
 // asmCTBackoff is the wait before the second and the third attempt of a CT lookup. crt.sh often fails the first request
@@ -1079,97 +1088,105 @@ func (s *Server) toolASMWhois() actool.CoreTool {
 			if err := json.Unmarshal(in, &a); err != nil || (a.Kind != "domain" && a.Kind != "ip" && a.Kind != "asn") {
 				return toolErr(refuse(asmReasonBadInput, "kind must be domain, ip or asn, and query is required"))
 			}
-			return s.asmCall(ctx, "asm_whois_asn", true, func(ses *asmSession) (map[string]any, string, asmCounters, error) {
-				lk := s.asmRT().lookups
-				lctx := asmLookupCtx(ctx, ses)
-				f := agent.NewDataFrame("asm")
-				out := map[string]any{"data_envelope": strings.TrimSpace(f.Intro()), "kind": a.Kind}
-				switch a.Kind {
-				case "domain":
-					h, ip, ok := asm.NormalizeHost(a.Query)
-					switch {
-					case !ok || ip.IsValid():
-						return nil, "domain=" + asmStr(a.Query, 80), nil, refuse(asm.ReasonInvalidTarget, "a domain name is required")
-					case ses.scope.IsExcludedName(h):
-						return nil, "domain=" + h, nil, refuse(asm.ReasonExcluded, "the name is on the exclusion list")
-					case !ses.scope.IsUnderSeed(h):
-						return nil, "domain=" + h, nil, refuse(asm.ReasonOutOfScope, "the name is not under a seed domain")
-					}
-					info, err := s.asmRDAP(ctx, ses, lctx, "domain", h)
-					if err != nil {
-						return nil, "domain=" + h, nil, err
-					}
-					out["query"], out["rdap"] = h, frameJSON(f, "rdap", info)
-					ses.cov.set(asm.CoverageOK, "")
-					return out, "domain=" + h, asmCounters{"discovery_ok": 1}, nil
-				case "ip":
-					addr, err := netip.ParseAddr(strings.TrimSpace(a.Query))
-					if err != nil {
-						return nil, "ip=" + asmStr(a.Query, 80), nil, refuse(asm.ReasonInvalidTarget, "an IP address is required")
-					}
-					addr = addr.Unmap()
-					switch {
-					case ses.scope.IsExcludedAddr(addr):
-						return nil, "ip=" + addr.String(), nil, refuse(asm.ReasonExcluded, "the address is on the exclusion list")
-					case !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLinkLocalUnicast():
-						return nil, "ip=" + addr.String(), nil, refuse(asm.ReasonControlPlane, "only public addresses are looked up")
-					}
-					info, err := s.asmRDAP(ctx, ses, lctx, "ip", addr.String())
-					if err != nil {
-						return nil, "ip=" + addr.String(), nil, err
-					}
-					rel, err := s.asmAcquire(ctx, ses, lk.Host("bgp"))
-					if err != nil {
-						return nil, "ip=" + addr.String(), nil, err
-					}
-					defer rel()
-					origin, oerr := lk.Origin(lctx, addr)
-					if oerr != nil && !errors.Is(oerr, errASMNoData) {
-						ses.cov.fail(oerr, asmReasonProvider)
-						return nil, "ip=" + addr.String(), nil, asmProviderErr(oerr)
-					}
-					out["query"], out["rdap"], out["origin"] = addr.String(), frameJSON(f, "rdap", info), frameJSON(f, "origin", origin)
-					ses.cov.set(asm.CoverageOK, "")
-					return out, "ip=" + addr.String(), asmCounters{"discovery_ok": 1}, nil
-				default:
-					n, err := asm.ParseASN(a.Query)
-					if err != nil {
-						return nil, "asn=" + asmStr(a.Query, 40), nil, refuse(asm.ReasonInvalidTarget, "an ASN such as AS64500 is required")
-					}
-					info, err := s.asmRDAP(ctx, ses, lctx, "autnum", fmt.Sprint(n))
-					if err != nil {
-						return nil, fmt.Sprintf("asn=AS%d", n), nil, err
-					}
-					rel, err := s.asmAcquire(ctx, ses, lk.Host("bgp"))
-					if err != nil {
-						return nil, fmt.Sprintf("asn=AS%d", n), nil, err
-					}
-					defer rel()
-					prefixes, perr := lk.Prefixes(lctx, n)
-					if perr != nil && !errors.Is(perr, errASMNoData) {
-						return nil, fmt.Sprintf("asn=AS%d", n), nil, asmProviderErr(perr)
-					}
-					shown := prefixes
-					if len(shown) > asmResultListMax {
-						shown = shown[:asmResultListMax]
-					}
-					out["query"], out["rdap"] = fmt.Sprintf("AS%d", n), frameJSON(f, "rdap", info)
-					out["announced_prefixes"], out["announced_count"] = frameJSON(f, "bgp.prefixes", shown), len(prefixes)
-					owned := slices.Contains(ses.base.OwnedASNs, n)
-					out["owned_asn"] = owned
-					detail := fmt.Sprintf("asn=AS%d prefixes=%d owned=%v", n, len(prefixes), owned)
-					if owned {
-						frozen, skipped, err := s.asmFreezePrefixes(ctx, ses, n, prefixes)
-						if err != nil {
-							return nil, detail, nil, err
-						}
-						out["frozen_prefixes"], out["skipped_prefixes"] = frozen, skipped
-						detail += fmt.Sprintf(" frozen=%d skipped=%d", frozen, skipped)
-					}
-					return out, detail, asmCounters{"discovery_ok": 1}, nil
-				}
-			})
+			return s.asmCall(ctx, "asm_whois_asn", true, s.asmWhoisCall(ctx, a.Kind, a.Query))
 		})
+}
+
+// asmWhoisCall is the gated body of asm_whois_asn for one query (run by asmCall).
+func (s *Server) asmWhoisCall(ctx context.Context, kind, query string) func(ses *asmSession) (map[string]any, string, asmCounters, error) {
+	return func(ses *asmSession) (map[string]any, string, asmCounters, error) {
+		lk := s.asmRT().lookups
+		lctx := asmLookupCtx(ctx, ses)
+		f := agent.NewDataFrame("asm")
+		out := map[string]any{"data_envelope": strings.TrimSpace(f.Intro()), "kind": kind}
+		switch kind {
+		case "domain":
+			h, ip, ok := asm.NormalizeHost(query)
+			switch {
+			case !ok || ip.IsValid():
+				return nil, "domain=" + asmStr(query, 80), nil, refuse(asm.ReasonInvalidTarget, "a domain name is required")
+			case ses.scope.IsExcludedName(h):
+				return nil, "domain=" + h, nil, refuse(asm.ReasonExcluded, "the name is on the exclusion list")
+			case !ses.scope.IsUnderSeed(h):
+				return nil, "domain=" + h, nil, refuse(asm.ReasonOutOfScope, "the name is not under a seed domain")
+			}
+			info, err := s.asmRDAP(ctx, ses, lctx, "domain", h)
+			if err != nil {
+				return nil, "domain=" + h, nil, err
+			}
+			out["query"], out["rdap"] = h, frameJSON(f, "rdap", info)
+			ses.cov.set(asm.CoverageOK, "")
+			return out, "domain=" + h, asmCounters{"discovery_ok": 1}, nil
+		case "ip":
+			addr, err := netip.ParseAddr(strings.TrimSpace(query))
+			if err != nil {
+				return nil, "ip=" + asmStr(query, 80), nil, refuse(asm.ReasonInvalidTarget, "an IP address is required")
+			}
+			addr = addr.Unmap()
+			switch {
+			case ses.scope.IsExcludedAddr(addr):
+				return nil, "ip=" + addr.String(), nil, refuse(asm.ReasonExcluded, "the address is on the exclusion list")
+			case !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLinkLocalUnicast():
+				return nil, "ip=" + addr.String(), nil, refuse(asm.ReasonControlPlane, "only public addresses are looked up")
+			}
+			info, err := s.asmRDAP(ctx, ses, lctx, "ip", addr.String())
+			if err != nil {
+				return nil, "ip=" + addr.String(), nil, err
+			}
+			rel, err := s.asmAcquire(ctx, ses, lk.Host("bgp"))
+			if err != nil {
+				return nil, "ip=" + addr.String(), nil, err
+			}
+			defer rel()
+			origin, oerr := lk.Origin(lctx, addr)
+			if oerr != nil && !errors.Is(oerr, errASMNoData) {
+				ses.cov.fail(oerr, asmReasonProvider)
+				return nil, "ip=" + addr.String(), nil, asmProviderErr(oerr)
+			}
+			out["query"], out["rdap"], out["origin"] = addr.String(), frameJSON(f, "rdap", info), frameJSON(f, "origin", origin)
+			ses.cov.set(asm.CoverageOK, "")
+			return out, "ip=" + addr.String(), asmCounters{"discovery_ok": 1}, nil
+		default:
+			n, err := asm.ParseASN(query)
+			if err != nil {
+				return nil, "asn=" + asmStr(query, 40), nil, refuse(asm.ReasonInvalidTarget, "an ASN such as AS64500 is required")
+			}
+			info, err := s.asmRDAP(ctx, ses, lctx, "autnum", fmt.Sprint(n))
+			if err != nil {
+				return nil, fmt.Sprintf("asn=AS%d", n), nil, err
+			}
+			rel, err := s.asmAcquire(ctx, ses, lk.Host("bgp"))
+			if err != nil {
+				return nil, fmt.Sprintf("asn=AS%d", n), nil, err
+			}
+			defer rel()
+			prefixes, perr := lk.Prefixes(lctx, n)
+			if perr != nil && !errors.Is(perr, errASMNoData) {
+				return nil, fmt.Sprintf("asn=AS%d", n), nil, asmProviderErr(perr)
+			}
+			shown := prefixes
+			if len(shown) > asmResultListMax {
+				shown = shown[:asmResultListMax]
+			}
+			out["query"], out["rdap"] = fmt.Sprintf("AS%d", n), frameJSON(f, "rdap", info)
+			out["announced_prefixes"], out["announced_count"] = frameJSON(f, "bgp.prefixes", shown), len(prefixes)
+			owned := slices.Contains(ses.base.OwnedASNs, n)
+			out["owned_asn"] = owned
+			detail := fmt.Sprintf("asn=AS%d prefixes=%d owned=%v", n, len(prefixes), owned)
+			if owned {
+				frozen, skipped, err := s.asmFreezePrefixes(ctx, ses, n, prefixes)
+				if err != nil {
+					return nil, detail, nil, err
+				}
+				out["frozen_prefixes"], out["skipped_prefixes"] = frozen, skipped
+				detail += fmt.Sprintf(" frozen=%d skipped=%d", frozen, skipped)
+			}
+			// The lookup ran to completion. An ASN query has no host target, so the tool records no coverage entry for it;
+			// the outcome only classifies the call for the discovery executor's rdap_asn item (asm_discovery.go).
+			ses.cov.set(asm.CoverageOK, "")
+			return out, detail, asmCounters{"discovery_ok": 1}, nil
+		}
+	}
 }
 
 func (s *Server) asmRDAP(ctx context.Context, ses *asmSession, lctx context.Context, kind, query string) (*asmRDAPInfo, error) {
@@ -1268,94 +1285,99 @@ func (s *Server) toolASMRecordAsset() actool.CoreTool {
 			if err := json.Unmarshal(in, &a); err != nil || strings.TrimSpace(a.Host) == "" {
 				return toolErr(refuse(asmReasonBadInput, "host is required"))
 			}
-			return s.asmCall(ctx, "asm_record_asset", true, func(ses *asmSession) (map[string]any, string, asmCounters, error) {
-				rt := s.asmRT()
-				opts := []asm.GuardOption{asm.WithClock(rt.clock)}
-				if ses.run.WindowEnd != nil {
-					opts = append(opts, asm.WithWindowEnd(*ses.run.WindowEnd))
-				}
-				d := asm.NewGuard(ses.scope, rt.resolver, opts...).Check(ctx, a.Host)
-				detail := "host=" + asmStr(d.Host, 120) + " source=" + asmStr(a.Source, 40)
-				switch d.Reason {
-				case asm.ReasonInvalidTarget:
-					return nil, detail, nil, refuse(asm.ReasonInvalidTarget, "not a host name or an IP address")
-				case asm.ReasonExcluded:
-					return nil, detail, nil, refuse(asm.ReasonExcluded, "the host is excluded and is not recorded")
-				case asm.ReasonWindowClosed:
-					return nil, detail, nil, refuse(asm.ReasonWindowClosed, "the run window has ended")
-				}
-				// dns_resolve of the name (#378): the guard's one resolution. It cannot tell a name that does not exist from a
-				// failed lookup, so a name that did not resolve is failed, never empty. A name outside the seed domains, or one
-				// that resolves into the control plane, is out of scope for it.
-				switch {
-				case d.Reason == asm.ReasonResolveFailed:
-					ses.cov.set(asm.CoverageFailed, asm.ReasonResolveFailed)
-				case d.Reason == asm.ReasonControlPlane:
-					ses.cov.set(asm.CoverageOutOfScope, asm.ReasonControlPlane)
-				case len(d.Addrs) > 0 && (d.Allowed || ses.scope.IsUnderSeed(d.Host)):
-					ses.cov.set(asm.CoverageOK, "")
-				default:
-					ses.cov.set(asm.CoverageOutOfScope, asm.ReasonOutOfScope)
-				}
-				ips := []string{}
-				if d.Reason != asm.ReasonControlPlane { // a name that resolves into the control plane keeps no address
-					for _, ad := range d.Addrs {
-						ips = append(ips, ad.String())
-					}
-				}
-				now := rt.clock.Now().UTC()
-				res := map[string]any{"host": d.Host, "ownership": d.Class.Ownership(), "ips": ips, "resolved": d.Reason != asm.ReasonResolveFailed}
-				var isNew bool
-				var rec asm.Asset // the asset as recorded, for its durable observation
-				buf, err := s.asmBuf(ctx, ses.run.ID)
-				if err != nil {
-					return nil, detail, nil, errors.New("the asset cannot be stored")
-				}
-				err = buf.mutate(func(assets *[]asm.Asset, _ *[]asm.Finding, _ map[string]string) error {
-					idx := slices.IndexFunc(*assets, func(x asm.Asset) bool { return x.Key() == d.Host })
-					if idx < 0 {
-						if len(*assets) >= asmMaxRunAssets {
-							return refuse(asmReasonCap, "the run has recorded the most assets it may")
-						}
-						isNew = true
-						*assets = append(*assets, asm.Asset{Host: d.Host, FirstSeen: now})
-						idx = len(*assets) - 1
-					}
-					as := &(*assets)[idx]
-					as.Ownership = d.Class.Ownership() // set by code at record time, on every call
-					as.ThirdParty = as.Ownership == asm.OwnershipUnverified && !ses.scope.IsUnderSeed(d.Host)
-					as.IPs = ips
-					as.ExternalHosting = asm.SeedSubdomainThirdParty(ses.scope, *as)
-					as.LastSeen = now
-					rec = *as
-					return nil
-				})
-				var r *asmRefusal
-				if err != nil && !errors.As(err, &r) {
-					return nil, detail, nil, errors.New("the asset cannot be stored")
-				}
-				if err != nil {
-					return nil, detail, nil, err
-				}
-				res["new_in_run"] = isNew
-				if d.Class != asm.ClassOwned {
-					res["note"] = "recorded as an unverified candidate: it is not provably inside the owned networks"
-				}
-				var delta asmCounters
-				if isNew {
-					delta = asmCounters{"assets": 1}
-				}
-				// Durable observation (#384): only the resolution of an owned host the guard allowed; a candidate is not stored.
-				if d.Allowed && d.Class == asm.ClassOwned {
-					obs, overflow := asmResolutionObservations(asmObsAsset(rec), d.Addrs)
-					delta = asmAddDelta(delta, s.asmRecordObservations(ctx, ses, "asm_record_asset", now, obs))
-					if overflow > 0 {
-						delta = asmAddDelta(delta, asmCounters{asmObservationWriteFailures: overflow})
-					}
-				}
-				return res, detail + " ownership=" + d.Class.Ownership(), delta, nil
-			})
+			return s.asmCall(ctx, "asm_record_asset", true, s.asmRecordAssetCall(ctx, a.Host, a.Source))
 		})
+}
+
+// asmRecordAssetCall is the gated body of asm_record_asset for one host (run by asmCall).
+func (s *Server) asmRecordAssetCall(ctx context.Context, host, source string) func(ses *asmSession) (map[string]any, string, asmCounters, error) {
+	return func(ses *asmSession) (map[string]any, string, asmCounters, error) {
+		rt := s.asmRT()
+		opts := []asm.GuardOption{asm.WithClock(rt.clock)}
+		if ses.run.WindowEnd != nil {
+			opts = append(opts, asm.WithWindowEnd(*ses.run.WindowEnd))
+		}
+		d := asm.NewGuard(ses.scope, rt.resolver, opts...).Check(ctx, host)
+		detail := "host=" + asmStr(d.Host, 120) + " source=" + asmStr(source, 40)
+		switch d.Reason {
+		case asm.ReasonInvalidTarget:
+			return nil, detail, nil, refuse(asm.ReasonInvalidTarget, "not a host name or an IP address")
+		case asm.ReasonExcluded:
+			return nil, detail, nil, refuse(asm.ReasonExcluded, "the host is excluded and is not recorded")
+		case asm.ReasonWindowClosed:
+			return nil, detail, nil, refuse(asm.ReasonWindowClosed, "the run window has ended")
+		}
+		// dns_resolve of the name (#378): the guard's one resolution. It cannot tell a name that does not exist from a
+		// failed lookup, so a name that did not resolve is failed, never empty. A name outside the seed domains, or one
+		// that resolves into the control plane, is out of scope for it.
+		switch {
+		case d.Reason == asm.ReasonResolveFailed:
+			ses.cov.set(asm.CoverageFailed, asm.ReasonResolveFailed)
+		case d.Reason == asm.ReasonControlPlane:
+			ses.cov.set(asm.CoverageOutOfScope, asm.ReasonControlPlane)
+		case len(d.Addrs) > 0 && (d.Allowed || ses.scope.IsUnderSeed(d.Host)):
+			ses.cov.set(asm.CoverageOK, "")
+		default:
+			ses.cov.set(asm.CoverageOutOfScope, asm.ReasonOutOfScope)
+		}
+		ips := []string{}
+		if d.Reason != asm.ReasonControlPlane { // a name that resolves into the control plane keeps no address
+			for _, ad := range d.Addrs {
+				ips = append(ips, ad.String())
+			}
+		}
+		now := rt.clock.Now().UTC()
+		res := map[string]any{"host": d.Host, "ownership": d.Class.Ownership(), "ips": ips, "resolved": d.Reason != asm.ReasonResolveFailed}
+		var isNew bool
+		var rec asm.Asset // the asset as recorded, for its durable observation
+		buf, err := s.asmBuf(ctx, ses.run.ID)
+		if err != nil {
+			return nil, detail, nil, errors.New("the asset cannot be stored")
+		}
+		err = buf.mutate(func(assets *[]asm.Asset, _ *[]asm.Finding, _ map[string]string) error {
+			idx := slices.IndexFunc(*assets, func(x asm.Asset) bool { return x.Key() == d.Host })
+			if idx < 0 {
+				if len(*assets) >= asmMaxRunAssets {
+					return refuse(asmReasonCap, "the run has recorded the most assets it may")
+				}
+				isNew = true
+				*assets = append(*assets, asm.Asset{Host: d.Host, FirstSeen: now})
+				idx = len(*assets) - 1
+			}
+			as := &(*assets)[idx]
+			as.Ownership = d.Class.Ownership() // set by code at record time, on every call
+			as.ThirdParty = as.Ownership == asm.OwnershipUnverified && !ses.scope.IsUnderSeed(d.Host)
+			as.IPs = ips
+			as.ExternalHosting = asm.SeedSubdomainThirdParty(ses.scope, *as)
+			as.LastSeen = now
+			rec = *as
+			return nil
+		})
+		var r *asmRefusal
+		if err != nil && !errors.As(err, &r) {
+			return nil, detail, nil, errors.New("the asset cannot be stored")
+		}
+		if err != nil {
+			return nil, detail, nil, err
+		}
+		res["new_in_run"] = isNew
+		if d.Class != asm.ClassOwned {
+			res["note"] = "recorded as an unverified candidate: it is not provably inside the owned networks"
+		}
+		var delta asmCounters
+		if isNew {
+			delta = asmCounters{"assets": 1}
+		}
+		// Durable observation (#384): only the resolution of an owned host the guard allowed; a candidate is not stored.
+		if d.Allowed && d.Class == asm.ClassOwned {
+			obs, overflow := asmResolutionObservations(asmObsAsset(rec), d.Addrs)
+			delta = asmAddDelta(delta, s.asmRecordObservations(ctx, ses, "asm_record_asset", now, obs))
+			if overflow > 0 {
+				delta = asmAddDelta(delta, asmCounters{asmObservationWriteFailures: overflow})
+			}
+		}
+		return res, detail + " ownership=" + d.Class.Ownership(), delta, nil
+	}
 }
 
 // ---- record_finding ---------------------------------------------------------------------------------------------
