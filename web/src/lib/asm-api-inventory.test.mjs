@@ -469,9 +469,11 @@ test("export paths: every format for the schedule, a service and an operation, i
     "api_inventory.json": "canonical.json",
     "graph.json": "graph.json",
     "graph.svg": "graph.svg",
+    "api_operations.csv": "operations.csv",
+    "api_parameters.csv": "parameters.csv",
   };
   for (const [sel, q, name] of sels) {
-    for (const f of ["api_inventory.json", "graph.json", "graph.svg"]) {
+    for (const f of Object.keys(files)) {
       assert.deepEqual(apiInvExportTarget(7, f, sel), {
         path: `${BASE7}/${f}${q ? `?${q}` : ""}`,
         filename: `${name}_${files[f]}`,
@@ -488,7 +490,16 @@ test("export paths: every format for the schedule, a service and an operation, i
       filename: `${name}_origin_${ORIGIN.slice(0, 16)}_openapi.json`,
     });
   }
-  assert.deepEqual([...API_INV_EXPORT_FORMATS], ["api_inventory.json", "openapi.json", "graph.json", "graph.svg"]);
+  assert.deepEqual([...API_INV_EXPORT_FORMATS], [
+    "api_inventory.json",
+    "openapi.json",
+    "graph.json",
+    "graph.svg",
+    "api_operations.csv",
+    "api_parameters.csv",
+  ]);
+  assert.equal(apiInvExportTarget(7, "graph.csv", { kind: "schedule" }), null);
+  assert.equal(apiInvExportTarget(7, "api_operations.CSV", { kind: "schedule" }), null);
   assert.equal(apiInvExportTarget(7, "graph.html", { kind: "schedule" }), null);
   assert.equal(apiInvExportTarget(7, "graph.json", { kind: "both", id: OP1 }), null);
   assert.equal(apiInvExportTarget(7, "graph.json", null), null);
@@ -520,6 +531,8 @@ test("export paths: hostile schedule, operation, service and origin ids are reje
   ];
   for (const id of badDigests) {
     assert.equal(apiInvExportTarget(7, "api_inventory.json", { kind: "operation", id }), null, String(id));
+    assert.equal(apiInvExportTarget(7, "api_operations.csv", { kind: "operation", id }), null, String(id));
+    assert.equal(apiInvExportTarget(7, "api_parameters.csv", { kind: "operation", id }), null, String(id));
     assert.equal(apiInvExportTarget(7, "openapi.json", { kind: "schedule" }, id), null, String(id));
     assert.equal(operationOpenAPIOrigin({ origin_id: id }).origin, null, String(id));
     assert.equal(branchOpenAPIOrigin(id).origin, null, String(id));
@@ -527,6 +540,7 @@ test("export paths: hostile schedule, operation, service and origin ids are reje
   const badServices = ["a b", "a/b", "../x", "a?b", "a&operation=x", "s\u00e9", "\u0000", "", "x".repeat(129), 3, null];
   for (const id of badServices) {
     assert.equal(apiInvExportTarget(7, "graph.json", { kind: "service", id }), null, String(id));
+    assert.equal(apiInvExportTarget(7, "api_parameters.csv", { kind: "service", id }), null, String(id));
   }
   assert.notEqual(apiInvExportTarget(7, "graph.json", { kind: "service", id: "x".repeat(128) }), null);
 });
