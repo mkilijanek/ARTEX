@@ -221,8 +221,33 @@ test("parseChanges renders sections and refuses a cut file", () => {
   assert.equal(v.complete, true);
   assert.deepEqual(v.rows.find((r) => r.key === "new_findings").items, ["[high] Open admin (a.example)"]);
   assert.match(v.rows.find((r) => r.key === "version_changes").items[0], /1\.0 -> 1\.1/);
+  assert.equal(v.coverageError, "");
+  assert.equal(v.rows.find((r) => r.key === "unverified"), undefined);
   assert.equal(parseChanges(doc.slice(0, 20)), null);
   assert.equal(parseChanges("[]"), null);
+});
+
+test("parseChanges shows coverage_missing and the unverified absences (#381)", () => {
+  const v = parseChanges(
+    JSON.stringify({
+      initial: false,
+      complete: false,
+      removed_assets: [],
+      coverage_version: 1,
+      coverage_error: "coverage_missing",
+      unverified: [
+        { kind: "asset", asset: "old.example.test", status: "unverified", reason: "coverage_missing", missed_runs: 1 },
+        { kind: "port", asset: "www.example.test", port: 8443, proto: "tcp", status: "unverified", reason: "coverage_missing" },
+        { kind: "finding", asset: "www.example.test", finding_id: "0123456789abcdef", status: "unverified", reason: "no_target" },
+      ],
+    }),
+  );
+  assert.equal(v.coverageError, "coverage_missing");
+  assert.deepEqual(v.rows.find((r) => r.key === "unverified").items, [
+    "asset old.example.test: unverified coverage_missing",
+    "port www.example.test 8443/tcp: unverified coverage_missing",
+    "finding www.example.test finding 0123456789ab: unverified no_target",
+  ]);
 });
 
 test("previewText and inventoryProblem", () => {
