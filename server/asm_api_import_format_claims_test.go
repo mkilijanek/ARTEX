@@ -30,6 +30,8 @@ const asmFmtDoc = `{"openapi":"3.1.0","info":{"title":"t","version":"1","descrip
    {"name":"bounded","in":"query","schema":{"type":"integer","format":"int32","minimum":4471,"maximum":4472}},
    {"name":"rich","in":"query","schema":{"type":"string","pattern":"` + asmImportSentinel + `","enum":["` + asmImportSentinel + `"],
      "default":"` + asmImportSentinel + `","example":"` + asmImportSentinel + `","deprecated":true,"readOnly":true,"maxLength":4473}},
+   {"name":"counted","in":"query","schema":{"type":"integer","example":5517,"minimum":-5,"exclusiveMaximum":100}},
+   {"name":"ranged","in":"query","schema":{"type":"string","maxLength":1234567890}},
    {"name":"badflag","in":"query","schema":{"type":"string","readOnly":"` + asmImportSentinel + `"}},
    {"name":"badformat","in":"query","schema":{"type":"string","format":7}}],
    "responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object","properties":{
@@ -42,8 +44,9 @@ const asmFmtDoc = `{"openapi":"3.1.0","info":{"title":"t","version":"1","descrip
 var asmFmtWant = map[string]string{
 	"request||query|when||":                            "format=date-time,type=string",
 	"request||query|odd||":                             "type=string",
-	"request||query|bounded||":                         "format=int32,type=integer",
-	"request||query|rich||":                            "constraint=deprecated,constraint=has_default,constraint=has_enum,constraint=has_pattern,constraint=read_only,type=string",
+	"request||query|bounded||":                         "constraint=maximum=4472,constraint=minimum=4471,format=int32,type=integer",
+	"request||query|rich||":                            "constraint=deprecated,constraint=has_default,constraint=has_enum,constraint=has_pattern,constraint=max_length=4473,constraint=read_only,type=string",
+	"request||query|counted||":                         "constraint=exclusive_maximum=100,constraint=minimum=-5,type=integer",
 	"response|200|body||" + asmClaimsJSON + "|":        "media_type=application/json,type=object",
 	"response|200|body||" + asmClaimsJSON + "|mail":    "constraint=write_only,format=email,media_type=application/json,requiredness=optional,type=string",
 	"response|200|body||" + asmClaimsJSON + "|tags":    "constraint=unique_items,media_type=application/json,requiredness=optional,type=array",
@@ -51,8 +54,9 @@ var asmFmtWant = map[string]string{
 	"request||body||" + asmClaimsJSON + "|":            "format=binary,media_type=application/json,requiredness=required,type=string",
 }
 
-// asmFmtBad are strings no claim, row or export may hold: the sentinel and the bound values.
-var asmFmtBad = []string{strings.ToLower(asmImportSentinel), "4471", "4472", "4473"}
+// asmFmtBad are strings no claim, row or export may hold: the sentinel and the numeric example 5517 (a declared bound is
+// claimed; an example never is).
+var asmFmtBad = []string{strings.ToLower(asmImportSentinel), "=5517", ":5517"}
 
 func TestOfflineImportFormatAndFlagClaims(t *testing.T) {
 	in := asmClaimsImportInput(t, asmFmtDoc, 7)
@@ -119,10 +123,16 @@ func TestOfflineImportClaimTokens(t *testing.T) {
 	}
 	check(asm.APISchemaKindFormat, formats)
 	check(asm.APISchemaKindConstraint, flags)
+	check(asm.APISchemaKindConstraint, []string{"min_length=3", "min_length=30", "minimum=-5", "minimum=5", "exclusive_minimum=5",
+		"maximum=999999999", "multiple_of=7", "max_properties=0"})
+	if tok, _ := asmImportClaimToken(db.APIIngestClaim{Kind: asm.APISchemaKindConstraint, Value: "minimum=-5"}); tok != "c_minimum_n5" {
+		t.Errorf("bound token %q", tok)
+	}
 	if tok, _ := asmImportClaimToken(db.APIIngestClaim{Kind: asm.APISchemaKindConstraint, Value: "nullable"}); tok != "c_nullable" {
 		t.Errorf("the nullable token changed: %q (stored revision ids would change)", tok)
 	}
-	for _, c := range []db.APIIngestClaim{{Kind: asm.APISchemaKindConstraint, Value: "min_length=3"}, {Kind: asm.APISchemaKindFormat, Value: "date_time"},
+	for _, c := range []db.APIIngestClaim{{Kind: asm.APISchemaKindConstraint, Value: "min_length=1.5"}, {Kind: asm.APISchemaKindConstraint, Value: "min_length=1234567890"},
+		{Kind: asm.APISchemaKindConstraint, Value: "pattern=a"}, {Kind: asm.APISchemaKindConstraint, Value: "minimum=-0"}, {Kind: asm.APISchemaKindFormat, Value: "date_time"},
 		{Kind: asm.APISchemaKindFormat, Value: "UUID"}, {Kind: asm.APISchemaKindType, Value: "int32"}, {Kind: asm.APISchemaKindAuth, Value: "none"},
 		{Kind: asm.APISchemaKindFormat, Value: ""}} {
 		if tok, ok := asmImportClaimToken(c); ok {
@@ -156,7 +166,10 @@ func TestOfflineImportFormatClaimsStoredAndExported(t *testing.T) {
 		}
 	}
 	dump := strings.ToLower(asmImportSweep(t, pg, sid))
-	for _, bad := range append([]string{`"claim_kind":"auth"`, "max_length", "minimum"}, asmFmtBad...) {
+	if !strings.Contains(dump, `"claim_value":"max_length=4473"`) || !strings.Contains(dump, `"claim_value":"minimum=-5"`) {
+		t.Error("the declared bounds were not stored")
+	}
+	for _, bad := range append([]string{`"claim_kind":"auth"`, "1234567890"}, asmFmtBad...) {
 		if strings.Contains(dump, bad) {
 			t.Errorf("the inventory holds %q", bad)
 		}
@@ -205,6 +218,9 @@ func TestOfflineImportFormatClaimsStoredAndExported(t *testing.T) {
 		"rich write_only": {one(rich.WriteOnly), "not_exported"},
 		"mail write_only": {one(byName["response|200|body||"+asmClaimsJSON+"|mail"].WriteOnly), "write_only"},
 		"tags unique":     {one(byName["response|200|body||"+asmClaimsJSON+"|tags"].UniqueItems), "unique_items"},
+		"rich max_length": {one(rich.Bounds["max_length"]), "max_length=4473"},
+		"counted minimum": {one(byName["request||query|counted||"].Bounds["minimum"]), "minimum=-5"},
+		"ranged bound":    {one(byName["request||query|ranged||"].Bounds["max_length"]), "not_exported"},
 	} {
 		if pair[0] != pair[1] {
 			t.Errorf("canonical %s: %s, want %s", name, pair[0], pair[1])
@@ -213,12 +229,13 @@ func TestOfflineImportFormatClaimsStoredAndExported(t *testing.T) {
 	// OpenAPI: the format and the boolean keywords; pattern, enum and default are named without a value.
 	body := openapi.Body.String()
 	for _, want := range []string{`"format":"date-time"`, `"format":"int32"`, `"deprecated":true`, `"readOnly":true`,
-		`"x-artex-documented-constraints":["has_default","has_enum","has_pattern"]`, `"format":"binary"`} {
+		`"x-artex-documented-constraints":["has_default","has_enum","has_pattern"]`, `"format":"binary"`, `"maxLength":4473`,
+		`"minimum":4471`, `"maximum":4472`, `"minimum":-5`, `"exclusiveMaximum":100`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("the OpenAPI document lacks %s", want)
 		}
 	}
-	for _, bad := range []string{`"pattern"`, `"enum"`, `"default":"`, `"minimum"`, `"maxLength"`} {
+	for _, bad := range []string{`"pattern"`, `"enum"`, `"default":"`, `"example"`, "1234567890"} {
 		if strings.Contains(body, bad) {
 			t.Errorf("the OpenAPI document holds %s", bad)
 		}

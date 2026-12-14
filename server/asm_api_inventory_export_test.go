@@ -558,12 +558,25 @@ func TestAPIInventoryCanonicalClaims(t *testing.T) {
 		return string(b)
 	}
 	none := `{"status":"not_exported","conflict":false,"claims":[]}`
-	// The format and the presence flags (schema version 3); a bound constraint (min_length=3) has no export slot.
+	// The format, the presence flags and the integer bounds (schema version 3): every bound name has a slot, by name.
 	flag := func(v string) string {
 		return `{"status":"claimed","conflict":false,"claims":[{"value":"` + v + `","provenance":"documented","confidence":"high","source_id":"import-x","revision_id":"d2"}]}`
 	}
 	noFlags := `,"deprecated":` + none + `,"read_only":` + none + `,"write_only":` + none + `,"unique_items":` + none + `,"has_pattern":` + none +
 		`,"has_enum":` + none + `,"has_default":` + none
+	bounds := func(claimed map[string]string) string {
+		names := []string{"exclusive_maximum", "exclusive_minimum", "max_items", "max_length", "max_properties", "maximum", "min_items",
+			"min_length", "min_properties", "minimum", "multiple_of"}
+		var parts []string
+		for _, n := range names {
+			v := none
+			if c, ok := claimed[n]; ok {
+				v = flag(c)
+			}
+			parts = append(parts, `"`+n+`":`+v)
+		}
+		return `,"bounds":{` + strings.Join(parts, ",") + `}`
+	}
 	want := map[string]string{
 		p: `{"requiredness":"required",` +
 			`"type":{"status":"claimed","conflict":false,"claims":[{"value":"integer","provenance":"documented","confidence":"high","source_id":"import-x","revision_id":"d2"},` +
@@ -573,15 +586,16 @@ func TestAPIInventoryCanonicalClaims(t *testing.T) {
 			`{"value":"application/json","provenance":"observed","confidence":"high","source_id":"scan-a"}]},` +
 			`"nullable":{"status":"claimed","conflict":false,"claims":[{"value":"nullable","provenance":"documented","confidence":"high","source_id":"import-x","revision_id":"d2"}]},` +
 			`"format":` + flag("int64") + `,"deprecated":` + none + `,"read_only":` + flag("read_only") + `,"write_only":` + none +
-			`,"unique_items":` + none + `,"has_pattern":` + flag("has_pattern") + `,"has_enum":` + none + `,"has_default":` + none + `}`,
+			`,"unique_items":` + none + `,"has_pattern":` + flag("has_pattern") + `,"has_enum":` + none + `,"has_default":` + none +
+			bounds(map[string]string{"min_length": "min_length=3"}) + `}`,
 		q: `{"requiredness":"unknown",` +
 			`"type":{"status":"claimed","conflict":true,"claims":[{"value":"string","provenance":"documented","confidence":"high","source_id":"spec-a","revision_id":"a1"},` +
 			`{"value":"integer","provenance":"documented","confidence":"high","source_id":"spec-b","revision_id":"b1"}]},` +
 			`"requiredness_claims":{"status":"claimed","conflict":true,"claims":[{"value":"required","provenance":"documented","confidence":"high","source_id":"spec-a","revision_id":"a1"},` +
 			`{"value":"optional","provenance":"documented","confidence":"high","source_id":"spec-b","revision_id":"b1"}]},` +
-			`"media_type":` + none + `,"nullable":` + none + `,"format":` + none + noFlags + `}`,
+			`"media_type":` + none + `,"nullable":` + none + `,"format":` + none + noFlags + bounds(nil) + `}`,
 		r: `{"requiredness":"not_exported","type":` + none + `,"requiredness_claims":` + none + `,"media_type":` + none + `,"nullable":` + none +
-			`,"format":` + none + noFlags + `}`,
+			`,"format":` + none + noFlags + bounds(nil) + `}`,
 	}
 	for id, w := range want {
 		if g := got(id); g != w {
@@ -677,8 +691,9 @@ func TestASMAPIInventoryExportsCarryClaims(t *testing.T) {
 			t.Fatalf("GET %s = %d, deterministic %v: %s", p, w1.Code, w1.Body.String() == w2.Body.String(), w1.Body)
 		}
 		low := strings.ToLower(w1.Body.String())
-		// Since schema version 3 an allowlisted format (uuid) and the presence flags are exported; a bound never is.
-		for _, bad := range []string{strings.ToLower(asmImportSentinel), strings.ToLower(apiInvSentinel), "max_length", "=77"} {
+		// Since schema version 3 an allowlisted format (uuid), the presence flags and the integer bounds are exported; no
+		// document value is.
+		for _, bad := range []string{strings.ToLower(asmImportSentinel), strings.ToLower(apiInvSentinel), "=4499", ":4499"} {
 			if strings.Contains(low, bad) {
 				t.Errorf("GET %s holds %q", p, bad)
 			}
@@ -712,16 +727,18 @@ func TestASMAPIInventoryExportsCarryClaims(t *testing.T) {
 		"request||path|itemId|| type": "claimed[documented:string:high]",
 		"response|200|body||" + asmClaimsJSON + "|note nullable": "claimed[documented:nullable:high]",
 		"response|200|body||" + asmClaimsJSON + "|bad type":      "not_exported[]",
-		"specX q type":                       "claimed[documented:string:medium]",
-		"specX q format":                     "claimed[documented:uuid:medium]",
-		"obsX q format":                      "not_exported[]",
-		"request||query|limit|| has_default": "claimed[documented:has_default:high]",
-		"request||query|limit|| has_pattern": "not_exported[]",
+		"specX q type":       "claimed[documented:string:medium]",
+		"specX q format":     "claimed[documented:uuid:medium]",
+		"specX q max_length": "claimed[documented:max_length=77:medium]",
+		"response|200|body||" + asmClaimsJSON + "|note max_length": "claimed[documented:max_length=77:high]",
+		"obsX q format":                                             "not_exported[]",
+		"request||query|limit|| has_default":                        "claimed[documented:has_default:high]",
+		"request||query|limit|| has_pattern":                        "not_exported[]",
 		"response|200|body||" + asmClaimsJSON + "|note has_pattern": "claimed[documented:has_pattern:high]",
-		reqID + " has_enum": "claimed[documented:has_enum:high]",
-		"specX q required":  "not_exported",
-		"obsX q type":       "claimed[observed:boolean:low]",
-		"obsX q required":   "not_exported",
+		reqID + " has_enum":                                         "claimed[documented:has_enum:high]",
+		"specX q required":                                          "not_exported",
+		"obsX q type":                                               "claimed[observed:boolean:low]",
+		"obsX q required":                                           "not_exported",
 	} {
 		i := strings.LastIndex(name, " ")
 		key, kind := name[:i], name[i+1:]
@@ -731,7 +748,8 @@ func TestASMAPIInventoryExportsCarryClaims(t *testing.T) {
 			continue
 		}
 		got := map[string]string{"type": vals(s.Type), "media": vals(s.MediaType), "nullable": vals(s.Nullable), "required": s.Requiredness,
-			"format": vals(s.Format), "has_default": vals(s.HasDefault), "has_pattern": vals(s.HasPattern), "has_enum": vals(s.HasEnum)}[kind]
+			"format": vals(s.Format), "has_default": vals(s.HasDefault), "has_pattern": vals(s.HasPattern), "has_enum": vals(s.HasEnum),
+			"max_length": vals(s.Bounds["max_length"])}[kind]
 		if got != want {
 			t.Errorf("%s: %s, want %s", name, got, want)
 		}
@@ -753,7 +771,7 @@ func TestASMAPIInventoryExportsCarryClaims(t *testing.T) {
 		s := apiSchemaOf(get["parameters"].([]any)[0])
 		switch get["x-artex-id"] {
 		case specOps[0]:
-			if s["type"] != "string" || s["format"] != "uuid" || s["x-artex-observed-types"] != nil {
+			if s["type"] != "string" || s["format"] != "uuid" || s["maxLength"] != float64(77) || s["x-artex-observed-types"] != nil {
 				t.Errorf("%s spec parameter schema %v", p, s)
 			}
 		default:

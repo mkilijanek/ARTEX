@@ -20,7 +20,7 @@ import (
 const asmClaimsDoc = `{"openapi":"3.1.0","info":{"title":"t","version":"1","description":"` + asmImportSentinel + `"},
  "components":{"schemas":{"Item":{"type":"object","required":["id"],"properties":{
   "id":{"type":"integer","example":"` + asmImportSentinel + `","default":"` + asmImportSentinel + `","enum":["` + asmImportSentinel + `"]},
-  "note":{"type":["string","null"],"pattern":"` + asmImportSentinel + `","maxLength":77},
+  "note":{"type":["string","null"],"pattern":"` + asmImportSentinel + `","maxLength":77,"example":4499},
   "bad":{"type":"` + asmImportSentinel + `"},
   "mix":{"oneOf":[{"type":"string"},{"type":"integer"}]},
   "tags":{"type":"array","items":{"type":"string","default":"` + asmImportSentinel + `"}},
@@ -79,20 +79,20 @@ const asmClaimsJSON = "application/json"
 
 // asmClaimsWant are the documented claims of asmClaimsDoc by parameter. A parameter not listed has none. Since
 // offline-openapi/2 a declared default, enum or pattern is claimed as its presence flag only (never its value), and the
-// maxLength bound is not claimed at all.
+// integer bound maxLength 77 is claimed as max_length=77; the numeric example 4499 never is.
 var asmClaimsWant = map[string]string{
 	"request||path|itemId||":                               "requiredness=required,type=string",
 	"request||query|limit||":                               "constraint=has_default,type=integer",
 	"response|200|header|x-rate-limit||":                   "requiredness=required,type=integer",
 	"response|200|body||" + asmClaimsJSON + "|":            "media_type=application/json,type=object",
 	"response|200|body||" + asmClaimsJSON + "|id":          "constraint=has_default,constraint=has_enum,media_type=application/json,requiredness=required,type=integer",
-	"response|200|body||" + asmClaimsJSON + "|note":        "constraint=has_pattern,constraint=nullable,media_type=application/json,requiredness=optional,type=string",
+	"response|200|body||" + asmClaimsJSON + "|note":        "constraint=has_pattern,constraint=max_length=77,constraint=nullable,media_type=application/json,requiredness=optional,type=string",
 	"response|200|body||" + asmClaimsJSON + "|tags":        "media_type=application/json,requiredness=optional,type=array",
 	"response|200|body||" + asmClaimsJSON + "|tags.[]":     "constraint=has_default,media_type=application/json,type=string",
 	"response|200|body||" + asmClaimsJSON + "|loose.inner": "media_type=application/json,type=string",
 	"request||body||" + asmClaimsJSON + "|":                "media_type=application/json,requiredness=required,type=object",
 	"request||body||" + asmClaimsJSON + "|id":              "constraint=has_default,constraint=has_enum,media_type=application/json,requiredness=required,type=integer",
-	"request||body||" + asmClaimsJSON + "|note":            "constraint=has_pattern,constraint=nullable,media_type=application/json,requiredness=optional,type=string",
+	"request||body||" + asmClaimsJSON + "|note":            "constraint=has_pattern,constraint=max_length=77,constraint=nullable,media_type=application/json,requiredness=optional,type=string",
 	"request||body||" + asmClaimsJSON + "|tags":            "media_type=application/json,requiredness=optional,type=array",
 	"request||body||" + asmClaimsJSON + "|tags.[]":         "constraint=has_default,media_type=application/json,type=string",
 	"request||body||" + asmClaimsJSON + "|loose.inner":     "media_type=application/json,type=string",
@@ -113,7 +113,7 @@ func TestOfflineImportClaimsMapping(t *testing.T) {
 				t.Errorf("%s: confidence %q", k, c.Confidence)
 			}
 			v := strings.ToLower(c.Kind + "=" + c.Value)
-			if strings.Contains(v, strings.ToLower(asmImportSentinel)) || strings.Contains(v, "77") {
+			if strings.Contains(v, strings.ToLower(asmImportSentinel)) || strings.Contains(v, "4499") {
 				t.Errorf("%s: a document value reached a claim: %s", k, v)
 			}
 		}
@@ -327,12 +327,13 @@ func TestOfflineImportStoresDocumentedClaims(t *testing.T) {
 	if !strings.Contains(dump, `"claim_kind":"requiredness"`) {
 		t.Fatalf("the sweep saw no claim row:\n%s", dump)
 	}
-	// Since offline-openapi/2 the presence flags has_pattern, has_enum and has_default are claimed (never their values); a
-	// bound (maxLength 77) is still never claimed, neither as a name nor as a value.
-	if strings.Contains(dump, strings.ToLower(asmImportSentinel)) || strings.Contains(dump, "max_length") || strings.Contains(dump, "=77") {
+	// Since offline-openapi/2 the presence flags has_pattern, has_enum and has_default are claimed (never their values) and
+	// the declared bound maxLength 77 is claimed as max_length=77; a value in an example (4499) is never stored.
+	if strings.Contains(dump, strings.ToLower(asmImportSentinel)) || strings.Contains(dump, "=4499") || strings.Contains(dump, ":4499") {
 		t.Fatalf("a document value or an unclaimed constraint is in the inventory:\n%s", dump)
 	}
-	if !strings.Contains(dump, `"claim_value":"has_pattern"`) || !strings.Contains(dump, `"claim_value":"has_enum"`) {
+	if !strings.Contains(dump, `"claim_value":"has_pattern"`) || !strings.Contains(dump, `"claim_value":"has_enum"`) ||
+		!strings.Contains(dump, `"claim_value":"max_length=77"`) {
 		t.Fatalf("the presence flags were not stored:\n%s", dump)
 	}
 

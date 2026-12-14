@@ -138,14 +138,15 @@ func FuzzOfflineOpenAPIInvariants(f *testing.F) {
 		// Only fields the policy covers are checked; media types are not
 		// policy-filtered and may legitimately contain any safe text.
 		bad := func(s string) bool { return strings.Contains(strings.ToLower(s), "secret") }
-		// #323: a carried format is an allowlisted token and every constraint a presence flag (never a value).
+		// #323: a carried format is an allowlisted token and every constraint a claim-model constraint (a presence flag or
+		// an integer bound), never nullable (its own field).
 		tokens := func(n OfflineOpenAPISchemaNode) {
 			if n.Format != "" && !apiSchemaFormats[n.Format] {
 				t.Fatalf("format outside the allowlist: %q", n.Format)
 			}
 			for _, c := range n.Constraints {
-				if !apiSchemaFlagConstraints[c] || c == "nullable" {
-					t.Fatalf("constraint is not a presence flag: %q", c)
+				if !validAPISchemaConstraint(c) || c == "nullable" {
+					t.Fatalf("constraint is not a claim-model constraint: %q", c)
 				}
 			}
 		}

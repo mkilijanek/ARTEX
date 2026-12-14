@@ -339,9 +339,9 @@ func unmarshalClaimValues(b []byte, out *[]string) error {
 //     describe completely has no documented claim, whatever an older document said;
 //   - observed claims of every kept revision, one row per parameter, source, kind, value and confidence (the newest such
 //     row): an observed union only grows;
-//   - only the kinds type, requiredness, media_type and format (an allowlisted token) and the presence flag constraints
-//     (nullable, deprecated, read_only, write_only, unique_items, has_pattern, has_enum, has_default). Bound constraints
-//     ("name=N"), auth and refs are never read, so no bound value can reach an export.
+//   - only the kinds type, requiredness, media_type and format (an allowlisted token), the presence flag constraints
+//     (nullable, deprecated, read_only, write_only, unique_items, has_pattern, has_enum, has_default) and the integer
+//     bound constraints ("name=N", the reviewed structural bounds of #314). Auth and refs are never read.
 //
 // More than maxClaims rows is reported as truncated with no rows: an export is whole or refused, never cut.
 func (d *DB) LoadAPIExportClaims(ctx context.Context, scheduleID int64, parameterIDs []string, maxClaims int) (rows []asm.APISchemaClaim, truncated bool, err error) {
@@ -362,7 +362,8 @@ func (d *DB) LoadAPIExportClaims(ctx context.Context, scheduleID int64, paramete
   FROM asm_api_schema_claims c JOIN latest l ON l.source_id = c.source_id AND l.revision_id = c.revision_id
   WHERE c.schedule_id = $1 AND c.fact_kind = 'documented' AND c.parameter_id = ANY($2::text[])
     AND (c.claim_kind IN ('type', 'requiredness', 'media_type', 'format') OR (c.claim_kind = 'constraint' AND c.claim_value IN
-      ('nullable', 'deprecated', 'read_only', 'write_only', 'unique_items', 'has_pattern', 'has_enum', 'has_default')))
+      ('nullable', 'deprecated', 'read_only', 'write_only', 'unique_items', 'has_pattern', 'has_enum', 'has_default'))
+      OR (c.claim_kind = 'constraint' AND c.claim_value ~ '^(minimum|maximum|exclusive_minimum|exclusive_maximum|min_length|max_length|min_items|max_items|min_properties|max_properties|multiple_of)=-?[0-9]{1,9}$'))
   UNION ALL
   SELECT * FROM (SELECT DISTINCT ON (c.parameter_id, c.source_id, c.claim_kind, c.claim_value, c.confidence)
       c.parameter_id, c.fact_kind, c.claim_kind, c.claim_value, c.confidence, c.source_id, c.revision_id, c.observed_at

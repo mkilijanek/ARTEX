@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -317,7 +318,7 @@ func BuildAPIOpenAPI31WithClaims(in APIProjectionInput, originID string, fields 
 		"paths":   paths,
 		"x-artex-inventory": map[string]any{"reconstructed": true, "partial": true,
 			"origin_id": origin.ID, "omissions": omissions, "schema_projection": "identity_and_documented_claims",
-			"limitation": "Known identities; type, format, required and the boolean keywords deprecated, readOnly, writeOnly and uniqueItems come only from documented schema claims (the latest revision of each specification source); a declared pattern, enum or default is named in x-artex-documented-constraints without its value; observed types only from x-artex-observed-types, never as type; bounds, authentication and nested schemas are not reconstructed."},
+			"limitation": "Known identities; type, format, required, the integer bounds and the boolean keywords deprecated, readOnly, writeOnly and uniqueItems come only from documented schema claims (the latest revision of each specification source); a declared pattern, enum or default is named in x-artex-documented-constraints without its value; observed types only from x-artex-observed-types, never as type; authentication and nested schemas are not reconstructed."},
 	}
 	data, err := json.Marshal(doc)
 	if err != nil || len(data) > apiProjectionMaxBytes {
@@ -357,7 +358,7 @@ func apiOpenAPIDocumentedValues(f *APISchemaField, kind, name string) []string {
 // apiOpenAPISchema is the schema object of one parameter: "type" from the
 // documented type slot without conflict only, "format" from a documented format
 // slot without conflict holding one value, the boolean keywords of documented
-// presence flags, x-artex-observed-types for the observed union, and explicit
+// presence flags, the numeric keywords of documented integer bounds, x-artex-observed-types for the observed union, and explicit
 // conflict markers. Nothing is guessed: no field means an empty (unknown)
 // schema.
 func apiOpenAPISchema(f *APISchemaField) map[string]any {
@@ -406,6 +407,18 @@ func apiOpenAPISchema(f *APISchemaField) map[string]any {
 	if len(valueless) > 0 {
 		s["x-artex-documented-constraints"] = valueless
 	}
+	// A documented integer bound without conflict, stated once, becomes its
+	// numeric keyword (3.1 spelling: exclusiveMinimum is a number).
+	for _, b := range apiOpenAPIBoundKeywords {
+		vals := apiOpenAPIDocumentedValues(f, APISchemaKindConstraint, b[0])
+		if len(vals) != 1 {
+			continue
+		}
+		_, bound, _ := strings.Cut(vals[0], "=")
+		if n, err := strconv.ParseInt(bound, 10, 64); err == nil {
+			s[b[1]] = n
+		}
+	}
 	for _, slot := range f.Documented {
 		if slot.Kind == APISchemaKindType && slot.Conflict {
 			s["x-artex-documented-type-conflict"] = true
@@ -418,6 +431,13 @@ func apiOpenAPISchema(f *APISchemaField) map[string]any {
 		s["x-artex-observed-types"] = append([]string{}, f.ObservedTypes...)
 	}
 	return s
+}
+
+// apiOpenAPIBoundKeywords maps a bound constraint name to its JSON Schema keyword.
+var apiOpenAPIBoundKeywords = [][2]string{
+	{"minimum", "minimum"}, {"maximum", "maximum"}, {"exclusive_minimum", "exclusiveMinimum"}, {"exclusive_maximum", "exclusiveMaximum"},
+	{"min_length", "minLength"}, {"max_length", "maxLength"}, {"min_items", "minItems"}, {"max_items", "maxItems"},
+	{"min_properties", "minProperties"}, {"max_properties", "maxProperties"}, {"multiple_of", "multipleOf"},
 }
 
 // apiOpenAPIFlagKeywords maps a boolean presence flag to its JSON Schema keyword.

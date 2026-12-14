@@ -26,7 +26,7 @@ import (
 //     webhooks, security data and vendor extensions are inert (the normalizer never copies them), and the origin mapping
 //     is checked against the schedule's scope offline (no DNS);
 //   - the raw document is never stored, logged or hashed: the revision id keys only the opaque identity keys of the
-//     normalized result, fixed tokens and closed claim tokens (types, requiredness, flags, formats), so a low-entropy secret in the document cannot be confirmed from it;
+//     normalized result, fixed tokens and closed claim tokens (types, requiredness, flags, formats, integer bounds), so a low-entropy secret in the document cannot be confirmed from it;
 //   - documented facts only: SourceKind "specification" writes the documented_* columns and fact_kind "documented"; the
 //     observed side is never touched;
 //   - coverage is always "partial": a declared document never proves the live API complete, so an import never produces a
@@ -47,12 +47,14 @@ import (
 //   - format: the declared format, only when it is in the claim model's closed allowlist (asm.OfflineOpenAPISchemaNode.Format);
 //   - constraint presence flags (offline-openapi/2): deprecated, read_only, write_only, unique_items when declared true, and
 //     has_pattern, has_enum, has_default when the document declares one. Only the flag is claimed, never the pattern, the
-//     enum members or the default.
+//     enum members or the default;
+//   - integer bounds (offline-openapi/2), a reviewed non-sensitive structural constraint (#314): minimum, maximum,
+//     exclusive_minimum, exclusive_maximum, min/max_length, min/max_items, min/max_properties and multiple_of as "name=N",
+//     only an integer within the claim model's range; any other bound makes the node partial.
 //
 // A partial or unknown node gets no claim at all: a claim is never a guess. Every claim is checked by the claim model before
-// it is attached, and a claim the model refuses is dropped (the parameter stays). Examples, defaults, enum members,
-// patterns and bound values are never claimed; a bound (minimum, maxLength, ...) has no presence token in the claim model,
-// so it is not claimed at all. Authentication is not claimed: the claim model holds parameter claims only, and the security
+// it is attached, and a claim the model refuses is dropped (the parameter stays). Examples, defaults, enum members and
+// patterns are never claimed. Authentication is not claimed: the claim model holds parameter claims only, and the security
 // requirement of an operation has no parameter to belong to. A result with more claims than one revision may hold
 // (asmImportMaxClaims) is imported without claims, never with a truncated set.
 //
@@ -334,8 +336,10 @@ func asmImportClaimOK(c db.APIIngestClaim) bool {
 
 // asmImportClaimToken spells a keyed claim as a revision key member. Only closed tokens are keyed (types, requiredness,
 // presence flags and allowlisted formats); the media type is not keyed, it is part of the parameter key. ok is false for
-// anything else. A constraint flag keeps its underscores ("c_has_pattern"). A format is spelled with '-' as '_'
-// ("f_date_time"); that is injective because the format allowlist has no '_' (a format holding one is refused).
+// anything else. A constraint flag keeps its underscores ("c_has_pattern"); a bound "name=N" is spelled "c_name_N" with a
+// minus as 'n' ("c_minimum_n5"), injective because no flag holds a digit and no bound name ends in "_<digits>". A format is
+// spelled with '-' as '_' ("f_date_time"); that is injective because the format allowlist has no '_' (a format holding one
+// is refused).
 func asmImportClaimToken(c db.APIIngestClaim) (string, bool) {
 	prefix := map[string]string{asm.APISchemaKindType: "t_", asm.APISchemaKindRequiredness: "r_", asm.APISchemaKindConstraint: "c_",
 		asm.APISchemaKindFormat: "f_"}[c.Kind]
@@ -345,7 +349,14 @@ func asmImportClaimToken(c db.APIIngestClaim) (string, bool) {
 	if prefix == "" || c.Value == "" {
 		return "", false
 	}
-	b := []byte(c.Value)
+	value := c.Value
+	if name, bound, ok := strings.Cut(value, "="); ok && c.Kind == asm.APISchemaKindConstraint {
+		if !asmImportClaimOK(db.APIIngestClaim{Kind: c.Kind, Value: value, Confidence: asmImportClaimConfidence}) {
+			return "", false
+		}
+		return prefix + name + "_" + strings.Replace(bound, "-", "n", 1), true
+	}
+	b := []byte(value)
 	for i, ch := range b {
 		switch {
 		case ch >= 'a' && ch <= 'z':

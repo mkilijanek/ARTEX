@@ -8,8 +8,9 @@ import (
 	"testing"
 )
 
-// #323: the declared format (closed allowlist) and the presence flags of a schema node. The sentinel stands in every value
-// place (a non-allowlisted format, pattern, enum member, default, example, description, scheme name and URL).
+// #323: the declared format (closed allowlist), the integer bounds and the presence flags of a schema node. The sentinel
+// stands in every value place (a non-allowlisted format, pattern, enum member, default, example, description, scheme name
+// and URL); 5517 is a numeric example that must never be carried.
 const oaFmtDoc = `{"openapi":"3.1.0","info":{"title":"t","version":"1","description":"` + oaSentinel + `"},
  "security":[{"k` + oaSentinel + `":[]}],
  "components":{"securitySchemes":{
@@ -25,7 +26,15 @@ const oaFmtDoc = `{"openapi":"3.1.0","info":{"title":"t","version":"1","descript
    {"name":"upper","in":"query","schema":{"type":"string","format":"UUID"}},
    {"name":"bounded","in":"query","schema":{"type":"integer","format":"int32","minimum":4471,"maximum":4472,"multipleOf":3}},
    {"name":"rich","in":"query","schema":{"type":"string","pattern":"` + oaSentinel + `","enum":["` + oaSentinel + `"],"default":"` + oaSentinel + `",
-     "example":"` + oaSentinel + `","deprecated":true,"readOnly":true,"writeOnly":false,"maxLength":4473}},
+     "example":5517,"examples":["` + oaSentinel + `"],"deprecated":true,"readOnly":true,"writeOnly":false,"maxLength":4473}},
+   {"name":"excl","in":"query","schema":{"type":"integer","exclusiveMinimum":-3,"exclusiveMaximum":10,"minItems":0}},
+   {"name":"frac","in":"query","schema":{"type":"number","minimum":1.5}},
+   {"name":"exp","in":"query","schema":{"type":"number","maximum":1e3}},
+   {"name":"huge","in":"query","schema":{"type":"string","maxLength":1234567890}},
+   {"name":"neglen","in":"query","schema":{"type":"string","minLength":-1}},
+   {"name":"zeromul","in":"query","schema":{"type":"integer","multipleOf":0}},
+   {"name":"strbound","in":"query","schema":{"type":"integer","maximum":"5"}},
+   {"name":"excbool","in":"query","schema":{"type":"integer","minimum":1,"exclusiveMinimum":true}},
    {"name":"badpattern","in":"query","schema":{"type":"string","pattern":5}},
    {"name":"badenum","in":"query","schema":{"type":"string","enum":"` + oaSentinel + `"}},
    {"name":"badflag","in":"query","schema":{"type":"string","readOnly":"yes"}},
@@ -52,8 +61,16 @@ func TestOfflineOpenAPIFormatAndFlags(t *testing.T) {
 		"when":       `complete "date-time" []`,
 		"odd":        `complete "" []`, // well-typed, outside the allowlist: not carried, not malformed
 		"upper":      `complete "" []`, // the allowlist is exact
-		"bounded":    `complete "int32" []`,
-		"rich":       `complete "" [deprecated has_default has_enum has_pattern read_only]`,
+		"bounded":    `complete "int32" [maximum=4472 minimum=4471 multiple_of=3]`,
+		"rich":       `complete "" [deprecated has_default has_enum has_pattern max_length=4473 read_only]`,
+		"excl":       `complete "" [exclusive_maximum=10 exclusive_minimum=-3 min_items=0]`,
+		"frac":       `partial "" []`,          // not an integer
+		"exp":        `partial "" []`,          // not an integer literal
+		"huge":       `partial "" []`,          // beyond the claim model's 9 digits
+		"neglen":     `partial "" []`,          // a length is never negative
+		"zeromul":    `partial "" []`,          // multipleOf is positive
+		"strbound":   `partial "" []`,          // wrong JSON kind
+		"excbool":    `partial "" [minimum=1]`, // a 3.0 boolean in a 3.1 document; a partial node gets no claim
 		"badpattern": `partial "" []`,
 		"badenum":    `partial "" []`,
 		"badflag":    `partial "" []`,
@@ -65,7 +82,8 @@ func TestOfflineOpenAPIFormatAndFlags(t *testing.T) {
 			t.Errorf("%s: %s, want %s", name, got, want)
 		}
 	}
-	for name, reason := range map[string]string{"badpattern": "constraint_invalid", "badenum": "constraint_invalid",
+	for name, reason := range map[string]string{"badpattern": "constraint_invalid", "badenum": "constraint_invalid", "frac": "constraint_invalid",
+		"huge": "constraint_invalid", "strbound": "constraint_invalid",
 		"badflag": "constraint_invalid", "badformat": "format_invalid"} {
 		if !oaContains(oaFmtParam(t, get, name).Schema.Reasons, reason) {
 			t.Errorf("%s: reasons %v, want %s", name, oaFmtParam(t, get, name).Schema.Reasons, reason)
@@ -93,7 +111,7 @@ func TestOfflineOpenAPIFormatAndFlags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, bad := range []string{oaSentinel, "4471", "4472", "4473", "UUID", "mutualTLS", "apiKey", "bearer", "oauth", "auth"} {
+	for _, bad := range []string{oaSentinel, "=5517", ":5517", "UUID", "mutualTLS", "apiKey", "bearer", "oauth", "auth"} {
 		if strings.Contains(string(raw), bad) {
 			t.Errorf("normalized result holds %q", bad)
 		}
@@ -119,8 +137,8 @@ func oaFmtTokens(t *testing.T, n OfflineOpenAPISchemaNode) {
 		t.Errorf("format %q is not an allowlisted token", n.Format)
 	}
 	for _, c := range n.Constraints {
-		if !apiSchemaFlagConstraints[c] || c == "nullable" {
-			t.Errorf("constraint %q is not a presence flag", c)
+		if !validAPISchemaConstraint(c) || c == "nullable" {
+			t.Errorf("constraint %q is not a claim-model constraint", c)
 		}
 	}
 }
@@ -129,7 +147,9 @@ func oaFmtTokens(t *testing.T, n OfflineOpenAPISchemaNode) {
 func TestOfflineOpenAPIFormatFlags30AndRef(t *testing.T) {
 	r := oaNorm(t, `{"openapi":"3.0.3","paths":{"/a":{"get":{"parameters":[
 	 {"name":"r","in":"query","schema":{"$ref":"#/components/schemas/Id"}},
-	 {"name":"n","in":"query","schema":{"type":"string","nullable":true,"format":"byte","deprecated":true}}]}}},
+	 {"name":"n","in":"query","schema":{"type":"string","nullable":true,"format":"byte","deprecated":true}},
+	 {"name":"x","in":"query","schema":{"type":"integer","minimum":5,"exclusiveMinimum":true,"maximum":9,"exclusiveMaximum":false}},
+	 {"name":"y","in":"query","schema":{"type":"integer","exclusiveMaximum":10}}]}}},
 	 "components":{"schemas":{"Id":{"type":"string","format":"uuid","readOnly":true}}}}`)
 	get := oaOp(t, r, "GET", "/a")
 	if s := oaFmtParam(t, get, "r").Schema; s.Status != OfflineOpenAPIComplete || s.Format != "uuid" || fmt.Sprint(s.Constraints) != "[read_only]" {
@@ -137,6 +157,13 @@ func TestOfflineOpenAPIFormatFlags30AndRef(t *testing.T) {
 	}
 	if s := oaFmtParam(t, get, "n").Schema; !s.Nullable || s.Format != "byte" || fmt.Sprint(s.Constraints) != "[deprecated]" {
 		t.Errorf("3.0: %+v", s)
+	}
+	// 3.0: exclusiveMinimum true qualifies minimum (spelled as the 3.1 bound); false leaves maximum as it is.
+	if s := oaFmtParam(t, get, "x").Schema; s.Status != OfflineOpenAPIComplete || fmt.Sprint(s.Constraints) != "[exclusive_minimum=5 maximum=9]" {
+		t.Errorf("3.0 exclusive: %+v", s)
+	}
+	if s := oaFmtParam(t, get, "y").Schema; s.Status != OfflineOpenAPIPartial || len(s.Constraints) != 0 {
+		t.Errorf("3.0 numeric exclusiveMaximum must be malformed: %+v", s)
 	}
 }
 
@@ -162,6 +189,8 @@ func TestAPIOpenAPI31FormatAndFlags(t *testing.T) {
 		docClaim(rich, "constraint", "write_only", "spec-a", "a1", 0), docClaim(rich, "constraint", "deprecated", "spec-a", "a1", 0),
 		docClaim(rich, "constraint", "has_pattern", "spec-a", "a1", 0), docClaim(rich, "constraint", "has_enum", "spec-a", "a1", 0),
 		docClaim(rich, "constraint", "has_default", "spec-a", "a1", 0), docClaim(rich, "constraint", "min_length=4471", "spec-a", "a1", 0),
+		docClaim(rich, "constraint", "exclusive_minimum=-3", "spec-a", "a1", 0), docClaim(rich, "constraint", "multiple_of=7", "spec-a", "a1", 0),
+		docClaim(clash, "constraint", "max_length=5", "spec-a", "a1", 0), docClaim(clash, "constraint", "max_length=6", "spec-b", "b1", 0),
 		docClaim(clash, "type", "string", "spec-a", "a1", 0), docClaim(clash, "format", "uuid", "spec-a", "a1", 0),
 		docClaim(clash, "format", "email", "spec-b", "b1", 0),
 	}
@@ -185,16 +214,18 @@ func TestAPIOpenAPI31FormatAndFlags(t *testing.T) {
 		schemas[m["name"].(string)] = string(b)
 	}
 	for name, want := range map[string]string{
-		"when":  `{"format":"date-time","type":"string","uniqueItems":true}`,
-		"rich":  `{"deprecated":true,"readOnly":true,"type":"string","writeOnly":true,"x-artex-documented-constraints":["has_default","has_enum","has_pattern"]}`,
+		"when": `{"format":"date-time","type":"string","uniqueItems":true}`,
+		"rich": `{"deprecated":true,"exclusiveMinimum":-3,"minLength":4471,"multipleOf":7,"readOnly":true,"type":"string","writeOnly":true,` +
+			`"x-artex-documented-constraints":["has_default","has_enum","has_pattern"]}`,
 		"clash": `{"type":"string","x-artex-documented-format-conflict":true}`,
 	} {
 		if schemas[name] != want {
 			t.Errorf("%s: %s, want %s", name, schemas[name], want)
 		}
 	}
-	if strings.Contains(string(got.Document), "4471") || strings.Contains(string(got.Document), "min_length") {
-		t.Fatalf("a bound reached the document: %s", got.Document)
+	// A bound is its numeric keyword, never the claim spelling; a conflicting bound (clash max_length) is not emitted.
+	if strings.Contains(string(got.Document), "min_length") || strings.Contains(string(got.Document), `"maxLength"`) {
+		t.Fatalf("a claim spelling or a conflicting bound reached the document: %s", got.Document)
 	}
 	rt, err := NormalizeOfflineOpenAPI(context.Background(), got.Document, DefaultOfflineOpenAPILimits(),
 		APIOriginIdentity{ScheduleID: 1, Scheme: "https", Host: "api.example.test", Port: 8443, BasePath: "/api"}, oaPolicy())
@@ -203,7 +234,7 @@ func TestAPIOpenAPI31FormatAndFlags(t *testing.T) {
 	}
 	back := oaOp(t, rt, "GET", "/items")
 	for name, want := range map[string]string{
-		"when": `complete "date-time" [unique_items]`, "rich": `complete "" [deprecated read_only write_only]`, "clash": `complete "" []`,
+		"when": `complete "date-time" [unique_items]`, "rich": `complete "" [deprecated exclusive_minimum=-3 min_length=4471 multiple_of=7 read_only write_only]`, "clash": `complete "" []`,
 	} {
 		s := oaFmtParam(t, back, name).Schema
 		if g := fmt.Sprintf("%s %q %v", s.Status, s.Format, s.Constraints); g != want {
