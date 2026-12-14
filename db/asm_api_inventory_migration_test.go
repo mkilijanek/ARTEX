@@ -56,7 +56,7 @@ func TestMigrationAPIInventoryOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5012", apiInventoryMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5017") // 5013 to 5017 are on record too
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5018") // 5013 to 5018 are on record too
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	for _, tbl := range apiInventoryTables {

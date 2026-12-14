@@ -75,7 +75,7 @@ func TestMigrationASMInventoryOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5015", assetInventoryMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5017")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5018")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	for _, tbl := range assetInventoryTables {
@@ -106,7 +106,7 @@ func TestMigrationASMInventoryDropRecipeIsGuardedAndReversible(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 5016 (and 5017) are newer than 5015: their recipes run first and the 5015 recipe refuses while 5016 is on record.
+	// 5016 (and 5018) are newer than 5015: their recipes run first and the 5015 recipe refuses while 5016 is on record.
 	requireGuardRefusal(t, "5015 with 5016 on record", rollbackRunScript(t, d.DB, rollbackDropAssetInventoryFile), "5015 is not the newest fork migration")
 	dropRunCoverageMigrationIfRecorded(t, d)
 

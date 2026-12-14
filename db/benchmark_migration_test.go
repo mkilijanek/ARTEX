@@ -63,7 +63,7 @@ func TestMigrationBenchmarkOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5011", benchmarkMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5017")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5018")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	for _, tbl := range benchmarkTables {

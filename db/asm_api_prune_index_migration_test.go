@@ -11,13 +11,13 @@ import (
 	"github.com/mkilijanek/artex/db/dbtest"
 )
 
-// Migration 5017 (the index of the operation-observation foreign key of asm_api_parameter_observations, issue #425) and
-// its guarded drop recipe testdata/upgrade/rollback-drop-5017.sql. A database this release started has 5017 as its
-// newest fork migration, so the recipes of every earlier migration refuse it until 5017 is dropped.
+// Migration 5018 (the index of the operation-observation foreign key of asm_api_parameter_observations, issue #425) and
+// its guarded drop recipe testdata/upgrade/rollback-drop-5018.sql. A database this release started has 5018 as its
+// newest fork migration, so the recipes of every earlier migration refuse it until 5018 is dropped.
 
 const (
-	pruneIndexMigration        = "5017_asm_api_parameter_observation_fk_index.sql"
-	rollbackDropPruneIndexFile = "rollback-drop-5017.sql"
+	pruneIndexMigration        = "5018_asm_api_parameter_observation_fk_index.sql"
+	rollbackDropPruneIndexFile = "rollback-drop-5018.sql"
 	pruneIndexName             = "asm_api_parameter_observations_opobs_idx"
 )
 
@@ -25,18 +25,18 @@ const (
 // asm_api_operation_observations, in its order.
 var pruneIndexColumns = []string{"schedule_id", "source_id", "revision_id", "operation_id"}
 
-// dropPruneIndexMigrationIfRecorded runs the recipe of 5017 when the ledger has it (it is the newest, so it runs first).
+// dropPruneIndexMigrationIfRecorded runs the recipe of 5018 when the ledger has it (it is the newest, so it runs first).
 func dropPruneIndexMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
 	var n int
-	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5017`).Scan(&n); err != nil {
+	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5018`).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n == 0 {
 		return
 	}
 	if err := rollbackRunScript(t, d.DB, rollbackDropPruneIndexFile); err != nil {
-		t.Fatalf("the 5017 drop failed (%s)", dbtest.AtomicErrorSummary(err))
+		t.Fatalf("the 5018 drop failed (%s)", dbtest.AtomicErrorSummary(err))
 	}
 }
 
@@ -83,7 +83,7 @@ GROUP BY c.oid`).Scan(&cols); err != nil {
 	}
 }
 
-// A binary that does not ship 5017 refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5017,
+// A binary that does not ship 5018 refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5018,
 // leaving the index and the ledger as they are.
 func TestMigrationAPIPruneIndexOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "pruneidxolder")
@@ -91,16 +91,16 @@ func TestMigrationAPIPruneIndexOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	older := migrationSet(t, fstest.MapFS{pruneIndexMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
-	requireRefusal(t, tmp, older, "unknown", "5017", pruneIndexMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
+	requireRefusal(t, tmp, older, "unknown", "5018", pruneIndexMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5017")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5018")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	requirePruneIndex(t, "after the older binary start", conn, true)
 	requireEmbeddedLedger(t, readLedger(t, conn))
 }
 
-// The guarded drop removes the index and the ledger row, only when 5017 is the newest fork migration under its shipped
+// The guarded drop removes the index and the ledger row, only when 5018 is the newest fork migration under its shipped
 // name; every row of the API inventory stays; every earlier recipe refuses until it ran; the next start applies it again.
 func TestMigrationAPIPruneIndexDropRecipeIsGuardedAndReversible(t *testing.T) {
 	tmp := dbtest.TempDatabase(t, dbtest.RequireServer(t), "pruneidxdrop")
@@ -130,43 +130,43 @@ func TestMigrationAPIPruneIndexDropRecipeIsGuardedAndReversible(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := captureMigrationState(t, tmp)
-	requireGuardRefusal(t, "5017 with 5999 on record", rollbackRunScript(t, d.DB, rollbackDropPruneIndexFile), "5017 is not the newest fork migration")
+	requireGuardRefusal(t, "5018 with 5999 on record", rollbackRunScript(t, d.DB, rollbackDropPruneIndexFile), "5018 is not the newest fork migration")
 	requireMigrationStateUnchanged(t, "after the refused recipe", before, captureMigrationState(t, tmp))
 	if _, err := d.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = 5999`); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := d.Exec(`UPDATE schema_migrations SET name = '5017_renamed.sql' WHERE version = 5017`); err != nil {
+	if _, err := d.Exec(`UPDATE schema_migrations SET name = '5018_renamed.sql' WHERE version = 5018`); err != nil {
 		t.Fatal(err)
 	}
-	requireGuardRefusal(t, "5017 under another name", rollbackRunScript(t, d.DB, rollbackDropPruneIndexFile), "5017 is recorded under another name")
+	requireGuardRefusal(t, "5018 under another name", rollbackRunScript(t, d.DB, rollbackDropPruneIndexFile), "5018 is recorded under another name")
 	requirePruneIndex(t, "after the refusal under another name", d.DB, true)
-	if _, err := d.Exec(`UPDATE schema_migrations SET name = $1 WHERE version = 5017`, pruneIndexMigration); err != nil {
+	if _, err := d.Exec(`UPDATE schema_migrations SET name = $1 WHERE version = 5018`, pruneIndexMigration); err != nil {
 		t.Fatal(err)
 	}
 
-	requireGuardRefusal(t, "the 5016 recipe before 5017", rollbackRunScript(t, d.DB, rollbackDropRunCoverageFile), "5016 is not the newest fork migration")
-	requireGuardRefusal(t, "the 5015 recipe before 5017", rollbackRunScript(t, d.DB, rollbackDropAssetInventoryFile), "5015 is not the newest fork migration")
-	requireGuardRefusal(t, "the 5014 recipe before 5017", rollbackRunScript(t, d.DB, rollbackDropPartialReasonFile), "5014 is not the newest fork migration")
-	requireGuardRefusal(t, "the 5013 recipe before 5017", rollbackRunScript(t, d.DB, rollbackDropSchemaClaimsFile), "5013 is not the newest fork migration")
-	requireGuardRefusal(t, "the 5012 recipe before 5017", rollbackRunScript(t, d.DB, rollbackDropAPIInventoryFile), "5012 is not the newest fork migration")
+	requireGuardRefusal(t, "the 5016 recipe before 5018", rollbackRunScript(t, d.DB, rollbackDropRunCoverageFile), "5016 is not the newest fork migration")
+	requireGuardRefusal(t, "the 5015 recipe before 5018", rollbackRunScript(t, d.DB, rollbackDropAssetInventoryFile), "5015 is not the newest fork migration")
+	requireGuardRefusal(t, "the 5014 recipe before 5018", rollbackRunScript(t, d.DB, rollbackDropPartialReasonFile), "5014 is not the newest fork migration")
+	requireGuardRefusal(t, "the 5013 recipe before 5018", rollbackRunScript(t, d.DB, rollbackDropSchemaClaimsFile), "5013 is not the newest fork migration")
+	requireGuardRefusal(t, "the 5012 recipe before 5018", rollbackRunScript(t, d.DB, rollbackDropAPIInventoryFile), "5012 is not the newest fork migration")
 
 	if err := rollbackRunScript(t, d.DB, rollbackDropPruneIndexFile); err != nil {
-		t.Fatalf("the 5017 drop failed (%s)", dbtest.AtomicErrorSummary(err))
+		t.Fatalf("the 5018 drop failed (%s)", dbtest.AtomicErrorSummary(err))
 	}
 	requirePruneIndex(t, "after the recipe", d.DB, false)
 	if got := counts(); !slices.Equal(got, rows) {
 		t.Errorf("the recipe changed the API inventory rows: %v -> %v (%v)", rows, got, apiInventoryTables)
 	}
 	var n int
-	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5017`).Scan(&n); err != nil || n != 0 {
-		t.Errorf("the ledger row of 5017 is still there (%d, %v)", n, err)
+	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5018`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("the ledger row of 5018 is still there (%d, %v)", n, err)
 	}
 	if granted, waiting, err := dbtest.AtomicAdvisoryLocks(ctx, d.DB, schemaMigrationLockKey); err != nil || granted != 0 || waiting != 0 {
 		t.Errorf("after the recipe: %d granted and %d waiting locks (err %v), want 0 and 0", granted, waiting, err)
 	}
 	if err := rollbackRunScript(t, d.DB, rollbackDropPruneIndexFile); err == nil {
-		t.Error("a second run of the recipe succeeded on a ledger without 5017")
+		t.Error("a second run of the recipe succeeded on a ledger without 5018")
 	}
 	// Without the index the prune still works (it is only slower): the data path does not depend on it.
 	if _, err := d.PruneAPISourceRevisions(ctx, sid, "src", 1); err != nil {
@@ -178,7 +178,7 @@ func TestMigrationAPIPruneIndexDropRecipeIsGuardedAndReversible(t *testing.T) {
 	requirePruneIndex(t, "after the start that follows the recipe", d2.DB, true)
 }
 
-// Upgrade from the release before 5017: the stored API inventory stays row for row, the index is built over it, a prune
+// Upgrade from the release before 5018: the stored API inventory stays row for row, the index is built over it, a prune
 // afterwards removes exactly the details of the revisions past the retention, and a second start changes nothing.
 func TestMigrationAPIPruneIndexUpgradeKeepsRowsAndPrunes(t *testing.T) {
 	tmp := migrationTemp(t, "pruneidxupg")
@@ -237,7 +237,7 @@ func TestMigrationAPIPruneIndexUpgradeKeepsRowsAndPrunes(t *testing.T) {
 }
 
 // openWithoutMigrating wraps a connection to the temporary database without running any migration, so the fixture is
-// written on the schema the release before 5017 left (the ingest code it shares with this release does not use 5017).
+// written on the schema the release before 5018 left (the ingest code it shares with this release does not use 5018).
 func openWithoutMigrating(t *testing.T, tmp *dbtest.Temp) *DB {
 	t.Helper()
 	return &DB{DB: tmp.Conn(t)}
