@@ -833,6 +833,11 @@ type asmHTTPResp struct {
 	Header  http.Header
 	Title   string
 	Latency time.Duration
+	// Body is the part of the body that was already read for the title (at most asmBodyForTitle bytes) when the
+	// caller asked for it. It stays inside the server: it is never returned to the model and never stored.
+	// BodyCapped is true when the cap was reached, so the body may be longer than what was read.
+	Body       []byte
+	BodyCapped bool
 }
 
 var asmTitleRE = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
@@ -899,6 +904,7 @@ func (s *Server) asmGet(ctx context.Context, ses *asmSession, d asm.Decision, u 
 	out := &asmHTTPResp{Status: resp.StatusCode, Header: resp.Header}
 	if wantTitle {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, asmBodyForTitle))
+		out.Body, out.BodyCapped = body, len(body) >= asmBodyForTitle
 		if m := asmTitleRE.FindSubmatch(body); m != nil {
 			out.Title = asmStr(html.UnescapeString(string(m[1])), asmTitleMaxRunes)
 		}
@@ -979,7 +985,8 @@ func (s *Server) toolASMHTTPFingerprint() actool.CoreTool {
 				d, cur := tg.d, base
 				var chain []string
 				var own *asmHTTPResp
-				var left, notes string
+				var left, notes, apiNote string
+				var apiDelta asmCounters
 				var rootErr error
 				for hop := 0; ; hop++ {
 					resp, note, err := s.asmGet(ctx, ses, d, cur, true)
@@ -992,6 +999,9 @@ func (s *Server) toolASMHTTPFingerprint() actool.CoreTool {
 						}
 						rootErr = err
 						break
+					}
+					if hop == 0 { // the root request is the one URL this tool chose; a redirect target is the target's choice
+						apiNote, apiDelta = s.asmRecordAPI(ctx, ses, "asm_http_fingerprint", tg.host, cur, resp)
 					}
 					chain = append(chain, fmt.Sprintf("%d %s", resp.Status, asmSafeURL(cur)))
 					if h, _, ok := asm.NormalizeHost(cur.Hostname()); ok && h == tg.host {
@@ -1067,7 +1077,14 @@ func (s *Server) toolASMHTTPFingerprint() actool.CoreTool {
 					res["breaker"] = strings.TrimSuffix(notes, "; ")
 					out += " breaker=" + asmStr(notes, 120)
 				}
-				return res, out, asmCounters{"active_probes": 1}, nil
+				if apiNote != "" {
+					out += " " + apiNote
+				}
+				delta := asmCounters{"active_probes": 1}
+				for k, v := range apiDelta {
+					delta[k] += v
+				}
+				return res, out, delta, nil
 			})
 		})
 }
@@ -1126,7 +1143,13 @@ func (s *Server) toolASMPathCheck() actool.CoreTool {
 					res["breaker"] = note
 					out += " breaker=" + asmStr(note, 120)
 				}
-				return res, out, asmCounters{"active_probes": 1}, nil
+				delta := asmCounters{"active_probes": 1}
+				apiNote, apiDelta := s.asmRecordAPI(ctx, ses, "asm_path_check", tg.host, u, resp)
+				out += " " + apiNote
+				for k, v := range apiDelta {
+					delta[k] += v
+				}
+				return res, out, delta, nil
 			})
 		})
 }

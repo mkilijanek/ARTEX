@@ -74,6 +74,21 @@ func (w *asmWeb) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	w.mu.Unlock()
 	rw.Header().Set("Server", "fixture/1.0")
 	rw.Header().Set("Set-Cookie", "session=SECRET")
+	if mode == "api" { // a JSON API fixture with sentinels in a header value, a body key and body values
+		rw.Header().Set("X-Api-Token", asmAPISentinelHeader)
+		rw.Header().Set("Content-Type", "application/json; charset=utf-8")
+		switch r.URL.Path {
+		case "/":
+			_, _ = fmt.Fprint(rw, asmAPIFixtureBody)
+			return
+		case "/boom2":
+			rw.Header().Set("Content-Type", "application/problem+json")
+			rw.WriteHeader(http.StatusUnauthorized)
+			_, _ = fmt.Fprint(rw, `{"error":"`+asmAPISentinelValue+`"}`)
+			return
+		}
+		rw.Header().Del("Content-Type")
+	}
 	switch r.URL.Path {
 	case "/":
 		switch mode {

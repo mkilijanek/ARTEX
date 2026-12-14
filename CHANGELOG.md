@@ -4,6 +4,38 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: scanner-side partial API inventory from the authorized ASM scan lifecycle (#322, Refs #314, Refs #328)
+
+- `asm_http_fingerprint` (the root request) and `asm_path_check` now derive sanitized API metadata from the response they
+  already received and store it through `db.IngestAPIRevision` as a `partial` observation revision, one source per original
+  origin (`scan-<origin id>`), attributed to the run (`run_id` and an `evidence=run-<id>-<tool>` reference in `actions.log`).
+  No imported specification is needed (#314 A21).
+- No new network operation, tool, route or permission: nothing is sent that was not sent before, only the bytes `asmGet` already
+  read for the title (64 KiB) are used, and `asm_path_check` still reads no body. A response is inventoried only when its media
+  type is JSON; only paths the server chose are keyed (never a `Location`); redirect hops are not inventoried.
+- Values are never stored: header values, cookies, query and body values are dropped. Kept are the method, the safe path, the
+  scheme/host/port origin, the status, the media type, an allow list of response header names and JSON field names through a
+  conservative name policy (secret-like and value-like names suppress the subtree). A truncated, invalid or unread body keeps the
+  operation and claims no body field. Scans never claim `complete` coverage, so absence never means removal.
+- A JSON 404/405/410/501 does not prove a probed path is an operation and is not inventoried (`status_not_operation`); 401/403
+  and other statuses are. An object with more than 32 distinct direct children is treated as a map keyed by data: its subtree is
+  dropped (the parent stays) and the observation is noted `body_redacted`.
+- Ingestion is best effort: an error is logged and counted (`api_inventory_failures`) and never changes the probe result.
+  New counter `api_observations`. Replaying the same observation in a run is a no-op.
+- Not yet: declared metadata discovery (A22), observed JSON types, per-source stop reasons, request-side parameters.
+
+### Added: bounded offline OpenAPI 3.0/3.1 structural normalization (issue 321, part of issue 314)
+
+- New pure-Go `asm.NormalizeOfflineOpenAPI`: strict bounded JSON (bytes, depth, nodes, duplicate keys, trailing data,
+  UTF-8) to a deterministic, declared-only result with operation and parameter IDs from `APIOperationKey` and
+  `APIParameterKey`, path/operation parameter override, request body and response (status selector, media type, headers)
+  structure, typed nested property and array nodes with requiredness, and bounded local `$ref` resolution with cycle,
+  depth and count limits. Compositions and unsupported keywords are `partial`/`unknown`, never flattened. External
+  references, servers, examples, defaults, descriptions, security data and vendor extensions are never fetched or
+  copied; omissions are reported in an explicit coverage block. No DB, no network, no stored documents.
+- An import over any budget or identity ceiling is rejected atomically by default (`RejectOnBudget`, #314 MVP policy);
+  truncate-with-coverage is an explicit opt-out, never a fallback.
+
 ### Added: durable, schedule-scoped API inventory and source revision ledger (#320, Refs #314, Refs #328)
 
 - Migration `5012_asm_api_inventory.sql` (downgrade-safe: yes): `asm_api_origins`, `asm_api_operations`,
