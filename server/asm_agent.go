@@ -175,6 +175,12 @@ type asmRuntime struct {
 	bannerTimeout  time.Duration                                                     // 0: asmBannerTimeout
 	settleGrace    time.Duration                                                     // 0: asmSettleGrace
 	breakers       map[int64]*asm.Breaker
+	recordObs      asmObsWriter // nil: db.RecordASMObservation (asm_observe.go)
+
+	// coverageVersion is the coverage version of a run (ADR 0022 C4, asm.DiffOptions.CoverageVersion); nil is 0 for
+	// every run, the legacy rule. Production runs stay at 0 until the coverage of every tool call is recorded (#378)
+	// and a per-run version is written at run start; until then only tests set it (asm_coverage_diff.go, #381).
+	coverageVersion func(run *db.ASMRun) int
 
 	mu        sync.Mutex
 	limiters  map[int64]*asm.Limiter
@@ -1235,6 +1241,7 @@ func (s *Server) toolASMRecordAsset() actool.CoreTool {
 				now := rt.clock.Now().UTC()
 				res := map[string]any{"host": d.Host, "ownership": d.Class.Ownership(), "ips": ips, "resolved": d.Reason != asm.ReasonResolveFailed}
 				var isNew bool
+				var rec asm.Asset // the asset as recorded, for its durable observation
 				buf, err := s.asmBuf(ctx, ses.run.ID)
 				if err != nil {
 					return nil, detail, nil, errors.New("the asset cannot be stored")
@@ -1255,6 +1262,7 @@ func (s *Server) toolASMRecordAsset() actool.CoreTool {
 					as.IPs = ips
 					as.ExternalHosting = asm.SeedSubdomainThirdParty(ses.scope, *as)
 					as.LastSeen = now
+					rec = *as
 					return nil
 				})
 				var r *asmRefusal
@@ -1271,6 +1279,14 @@ func (s *Server) toolASMRecordAsset() actool.CoreTool {
 				var delta asmCounters
 				if isNew {
 					delta = asmCounters{"assets": 1}
+				}
+				// Durable observation (#384): only the resolution of an owned host the guard allowed; a candidate is not stored.
+				if d.Allowed && d.Class == asm.ClassOwned {
+					obs, overflow := asmResolutionObservations(asmObsAsset(rec), d.Addrs)
+					delta = asmAddDelta(delta, s.asmRecordObservations(ctx, ses, "asm_record_asset", now, obs))
+					if overflow > 0 {
+						delta = asmAddDelta(delta, asmCounters{asmObservationWriteFailures: overflow})
+					}
 				}
 				return res, detail + " ownership=" + d.Class.Ownership(), delta, nil
 			})
@@ -1460,6 +1476,7 @@ func asmSummary(ses *asmSession, status, stop string, now time.Time, hasBase boo
 	if c["filtered_hosts"] > 0 { // a complete run can become the baseline while these hosts were only partly scanned
 		fmt.Fprintf(&b, "- Filtered hosts (partial port scan): %d\n", c["filtered_hosts"])
 	}
+	asmSummaryCoverage(&b, r) // coverage version, coverage_missing and the unverified counts (#381)
 	b.WriteString("\n")
 	owned := 0
 	for _, a := range r.Assets {
@@ -1495,6 +1512,7 @@ func asmSummary(ses *asmSession, status, stop string, now time.Time, hasBase boo
 	}
 	list("New findings", refs(r.Changes.NewFindings))
 	list("Resolved findings", refs(r.Changes.ResolvedFindings))
+	asmSummaryUnverified(&b, r)
 	b.WriteString("## Agent notes\n\nWritten by the agent from public sources; not verified by the server.\n\n")
 	if strings.TrimSpace(narrative) == "" {
 		narrative = "(the agent wrote no notes)"

@@ -153,6 +153,18 @@ type Changes struct {
 	// says nothing.
 	ShadowITCandidates     []string `json:"shadow_it_candidates"`
 	PossiblyDecommissioned []string `json:"possibly_decommissioned"`
+
+	// Coverage qualification (ADR 0022 C1, C4). All three are omitted for a
+	// legacy run (DiffOptions.CoverageVersion 0), so its changes.json is
+	// byte-identical to the legacy output. CoverageVersion is the version the
+	// run was diffed with; CoverageError is Result.CoverageError (the run
+	// failed closed); Unverified is Result.Unverified: every fact carried over
+	// because its absence was not proven, with the reason (no_target is a
+	// fact the caller named no check target for, a missing mapping). Unlike
+	// the lists above, Unverified is omitted when empty.
+	CoverageVersion int                 `json:"coverage_version,omitempty"`
+	CoverageError   string              `json:"coverage_error,omitempty"`
+	Unverified      []UnverifiedAbsence `json:"unverified,omitempty"`
 }
 
 func (c Changes) normalised() Changes {
@@ -383,22 +395,27 @@ func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 	sortRefs(ch.ResolvedFindings)
 
 	if opts.Inventory != nil {
-		reconcile(&ch, cur, opts)
+		reconcile(&ch, cur, opts, cov)
 	}
 
-	res.Changes = ch.normalised()
 	if cov != nil {
 		res.Unverified = cov.sorted()
 		if cov.missing {
 			res.CoverageError = CoverageMissing
 		}
+		ch.CoverageVersion, ch.CoverageError, ch.Unverified = opts.CoverageVersion, res.CoverageError, res.Unverified
 	}
+	res.Changes = ch.normalised()
 	return res
 }
 
 // reconcile fills the two inventory reconciliation lists from the observed
-// assets of the current run.
-func reconcile(ch *Changes, cur map[string]Asset, opts DiffOptions) {
+// assets of the current run. With coverage (cov not nil) an inventory entry
+// not observed is possibly decommissioned only on qualifying negative
+// evidence for it, as for a missed asset: a dns_resolve of the entry that
+// ran to completion in a complete run (an IP literal never qualifies).
+// Otherwise it is listed in Result.Unverified, once per entry.
+func reconcile(ch *Changes, cur map[string]Asset, opts DiffOptions, cov *coverageDiff) {
 	inv := map[string]bool{}
 	for _, e := range opts.Inventory {
 		if k, _, ok := NormalizeHost(e); ok {
@@ -419,6 +436,14 @@ func reconcile(ch *Changes, cur map[string]Asset, opts DiffOptions) {
 		if !matched {
 			ch.ShadowITCandidates = append(ch.ShadowITCandidates, key)
 		}
+	}
+	if cov != nil {
+		for _, k := range sortedKeys(inv) {
+			if !seen[k] && cov.inventoryAbsent(k) {
+				ch.PossiblyDecommissioned = append(ch.PossiblyDecommissioned, k)
+			}
+		}
+		return
 	}
 	if !opts.Complete {
 		return
