@@ -1,0 +1,776 @@
+"use client";
+
+import * as React from "react";
+
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+
+import { ArrowLeftIcon, ChevronDownIcon, ChevronRightIcon, DownloadIcon } from "lucide-react";
+import { toast } from "sonner";
+
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { api } from "@/lib/api";
+import type { ASMSchedule } from "@/lib/asm";
+import {
+  type APIInvPage,
+  type APIObservationRow,
+  type APIOperationRow,
+  type APIOriginRow,
+  type APIParameterRow,
+  type APIRevisionChange,
+  type APIServiceRow,
+  type APISourceRevisionRow,
+  type APISourceRow,
+  appendList,
+  buildServiceTree,
+  changeKindLabel,
+  changesView,
+  coverageView,
+  firstList,
+  groupParameters,
+  type InventoryError,
+  inventoryError,
+  type LoadedList,
+  loadedOf,
+  operationKindLabel,
+  originLabel,
+  PROVENANCE_LABEL,
+  parameterLabel,
+  parseChange,
+  parseObservation,
+  parseOperation,
+  parseOrigin,
+  parsePage,
+  parseParameter,
+  parseRevision,
+  parseService,
+  parseSource,
+  provenance,
+  revisionCoverage,
+  scheduleIdParam,
+  UNAVAILABLE_PAGE,
+} from "@/lib/asm-api-inventory";
+
+import { errMsg, ToneBadge, when } from "../_components/asm-bits";
+
+// ---- one paginated list (cursor kept per list and parent; "Load more" is explicit, never a loop) ----
+
+interface ListState<T> {
+  list: LoadedList<T> | null;
+  page: APIInvPage<T> | null; // the last page, for its envelope (coverage, operation, revision, changes_status)
+  error: InventoryError | null;
+  loading: boolean;
+}
+
+function useInvList<T>(
+  fetchPage: ((cursor?: string) => Promise<unknown>) | null,
+  parseItem: (v: Record<string, unknown>) => T | null,
+  key?: (t: T) => string,
+) {
+  const [state, setState] = React.useState<ListState<T>>({ list: null, page: null, error: null, loading: false });
+  const gen = React.useRef(0);
+
+  const load = React.useCallback(
+    async (cursor?: string) => {
+      if (!fetchPage) return;
+      const mine = ++gen.current;
+      setState((s) => ({ ...s, loading: true, error: null }));
+      try {
+        const page = parsePage(await fetchPage(cursor), parseItem);
+        if (mine !== gen.current) return;
+        if (!page) {
+          setState({ list: null, page: null, error: UNAVAILABLE_PAGE, loading: false });
+          return;
+        }
+        setState((s) => ({
+          list: cursor && s.list ? appendList(s.list, page, key) : firstList(page),
+          page,
+          error: null,
+          loading: false,
+        }));
+      } catch (e) {
+        if (mine !== gen.current) return;
+        setState((s) => ({ ...s, error: inventoryError(e), loading: false }));
+      }
+    },
+    [fetchPage, parseItem, key],
+  );
+
+  React.useEffect(() => {
+    gen.current++;
+    setState({ list: null, page: null, error: null, loading: false });
+    if (fetchPage) void load();
+  }, [fetchPage, load]);
+
+  return {
+    ...state,
+    reload: () => void load(),
+    more: () => {
+      if (state.list?.cursor) void load(state.list.cursor);
+    },
+  };
+}
+
+function ListFooter<T>({ s, noun }: { s: ReturnType<typeof useInvList<T>>; noun: string }) {
+  return (
+    <div className="mt-2 space-y-2">
+      {s.error ? <ErrorBox error={s.error} onRetry={s.reload} /> : null}
+      {s.loading ? <p className="text-muted-foreground text-xs">Loading...</p> : null}
+      {s.list?.capped ? (
+        <p className="text-amber-700 text-xs dark:text-amber-300">
+          More {noun} exist; the view stops at {s.list.items.length} to stay bounded. Use a narrower view.
+        </p>
+      ) : null}
+      {s.list?.cursor && !s.loading ? (
+        <Button size="sm" variant="outline" onClick={s.more}>
+          Load more {noun}
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+function ErrorBox({ error, onRetry }: { error: InventoryError; onRetry?: () => void }) {
+  return (
+    <Alert variant={error.kind === "unavailable" ? "default" : "destructive"}>
+      <AlertTitle>{error.title}</AlertTitle>
+      <AlertDescription>
+        <span>{error.message}</span>
+        {onRetry && (error.kind === "invalid_cursor" || error.kind === "other") ? (
+          <Button size="sm" variant="outline" className="mt-2" onClick={onRetry}>
+            Reload from the start
+          </Button>
+        ) : null}
+      </AlertDescription>
+    </Alert>
+  );
+}
+
+function Unavailable({ what }: { what: string }) {
+  return <span className="text-muted-foreground italic">{what} unavailable</span>;
+}
+
+function Seen({ first, last, tz }: { first?: string; last?: string; tz: string }) {
+  if (!first && !last) return <Unavailable what="first/last seen" />;
+  return (
+    <span className="whitespace-nowrap">
+      {when(first, tz)} to {when(last, tz)}
+    </span>
+  );
+}
+
+function ProvenanceCell({ row, tz }: { row: APIOperationRow | APIParameterRow; tz: string }) {
+  const p = provenance(row);
+  return (
+    <div className="space-y-1 text-xs">
+      <ToneBadge tone={p === "unknown" ? "muted" : "info"}>{PROVENANCE_LABEL[p]}</ToneBadge>
+      {row.documented_first_at || row.documented_last_at ? (
+        <div>
+          declared: <Seen first={row.documented_first_at} last={row.documented_last_at} tz={tz} />
+        </div>
+      ) : null}
+      {row.observed_first_at || row.observed_last_at ? (
+        <div>
+          observed: <Seen first={row.observed_first_at} last={row.observed_last_at} tz={tz} />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function save(blob: Blob, name: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+const opKey = (o: APIObservationRow) => `${o.source_id}\u001e${o.revision_id}`;
+const changeKey = (c: APIRevisionChange) => `${c.kind}\u001e${c.entity}\u001e${c.id}`;
+const revKey = (r: APISourceRevisionRow) => r.revision_id;
+
+// ---- operation detail: observations (evidence references) and grouped parameters ----
+
+function OperationDetail({ scheduleId, opId, tz }: { scheduleId: number; opId: string; tz: string }) {
+  const fetchOp = React.useCallback((c?: string) => api.asmApiInvOperation(scheduleId, opId, c), [scheduleId, opId]);
+  const fetchParams = React.useCallback(
+    (c?: string) => api.asmApiInvParameters(scheduleId, opId, c),
+    [scheduleId, opId],
+  );
+  const obs = useInvList(fetchOp, parseObservation, opKey);
+  const params = useInvList(fetchParams, parseParameter);
+  const op = obs.page?.operation ?? null;
+  const groups = React.useMemo(() => groupParameters(params.list?.items ?? []), [params.list]);
+
+  const download = async () => {
+    try {
+      save(
+        await api.asmApiInvGraphBlob(scheduleId, { operation: opId }),
+        `api_graph_operation_${opId.slice(0, 12)}.json`,
+      );
+    } catch (e) {
+      toast.error(`Download failed: ${errMsg(e)}`);
+    }
+  };
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">Operation</CardTitle>
+        <CardDescription>
+          Stored records only. Nothing here sends a request to the target; there is no "try it out".
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4 text-sm">
+        {obs.error && !op ? <ErrorBox error={obs.error} onRetry={obs.reload} /> : null}
+        {op ? (
+          <div className="space-y-2">
+            <p className="break-all font-mono">
+              <span className="font-semibold">{op.method || "?"}</span> {op.safe_path}
+            </p>
+            <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 text-xs">
+              <dt className="text-muted-foreground">Kind</dt>
+              <dd>{operationKindLabel(op.kind)}</dd>
+              <dt className="text-muted-foreground">Service</dt>
+              <dd className="break-all font-mono">{op.service_id || <Unavailable what="service" />}</dd>
+              <dt className="text-muted-foreground">Origin</dt>
+              <dd className="break-all font-mono">{op.origin_id ?? <Unavailable what="origin" />}</dd>
+              <dt className="text-muted-foreground">Id</dt>
+              <dd className="break-all font-mono">{op.id}</dd>
+              <dt className="text-muted-foreground">Provenance</dt>
+              <dd>
+                <ProvenanceCell row={op} tz={tz} />
+              </dd>
+              <dt className="text-muted-foreground">Schemas</dt>
+              <dd>
+                <Unavailable what="Request and response schemas (no schema read route yet)" />
+              </dd>
+            </dl>
+            <Button size="sm" variant="outline" onClick={download}>
+              <DownloadIcon className="size-3.5" />
+              Graph JSON of this operation
+            </Button>
+          </div>
+        ) : null}
+
+        <section aria-label="Evidence references" className="space-y-1">
+          <h3 className="font-medium">Source and evidence</h3>
+          <p className="text-muted-foreground text-xs">
+            Retained observations of this operation: the source, revision and opaque evidence reference. Evidence
+            content is not served here.
+          </p>
+          {obs.list && obs.list.items.length === 0 ? (
+            <p className="text-muted-foreground text-xs">
+              No retained observation (the retention may have removed them).
+            </p>
+          ) : null}
+          {obs.list && obs.list.items.length > 0 ? (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Source</TableHead>
+                  <TableHead>Revision</TableHead>
+                  <TableHead>Fact</TableHead>
+                  <TableHead>Evidence</TableHead>
+                  <TableHead>Observed</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {obs.list.items.map((o) => (
+                  <TableRow key={opKey(o)}>
+                    <TableCell className="break-all font-mono text-xs">{o.source_id}</TableCell>
+                    <TableCell className="break-all font-mono text-xs">{o.revision_id}</TableCell>
+                    <TableCell className="text-xs">{o.fact_kind || <Unavailable what="fact" />}</TableCell>
+                    <TableCell className="break-all font-mono text-xs">
+                      {o.evidence_ref ?? <Unavailable what="reference" />}
+                    </TableCell>
+                    <TableCell className="whitespace-nowrap text-xs">{when(o.observed_at, tz)}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          ) : null}
+          {op ? <ListFooter s={obs} noun="observations" /> : null}
+        </section>
+
+        <section aria-label="Parameters" className="space-y-2">
+          <h3 className="font-medium">Parameters</h3>
+          <p className="text-muted-foreground text-xs">
+            Grouped by direction, response status, location and media type. Per-parameter evidence references and schema
+            types are not exposed by the read API and are shown as unavailable.
+          </p>
+          {params.list && params.list.items.length === 0 ? (
+            <p className="text-muted-foreground text-xs">No parameter stored for this operation.</p>
+          ) : null}
+          {groups.map((g) => (
+            <div key={g.key} className="space-y-1">
+              <h4 className="break-all font-mono font-semibold text-xs">{g.title}</h4>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Name / body path</TableHead>
+                    <TableHead>Provenance and first/last seen</TableHead>
+                    <TableHead>Evidence</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {g.params.map((p) => (
+                    <TableRow key={p.id}>
+                      <TableCell className="break-all font-mono text-xs">{parameterLabel(p)}</TableCell>
+                      <TableCell>
+                        <ProvenanceCell row={p} tz={tz} />
+                      </TableCell>
+                      <TableCell className="text-xs">
+                        <Unavailable what="Reference" />
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          ))}
+          <ListFooter s={params} noun="parameters" />
+        </section>
+      </CardContent>
+    </Card>
+  );
+}
+
+// ---- sources, revisions and their changes ----
+
+function RevisionChanges({
+  scheduleId,
+  source,
+  revision,
+  opNames,
+}: {
+  scheduleId: number;
+  source: string;
+  revision: string;
+  opNames: Map<string, string>;
+}) {
+  const fetchPage = React.useCallback(
+    (c?: string) => api.asmApiInvChanges(scheduleId, source, revision, c),
+    [scheduleId, source, revision],
+  );
+  const s = useInvList(fetchPage, parseChange, changeKey);
+  const items = s.list?.items ?? [];
+  const view = s.page
+    ? changesView(s.page.changes_status, s.page.revision, items.length, Boolean(s.list?.cursor || s.list?.capped))
+    : null;
+  return (
+    <div className="space-y-1 pl-4">
+      {view ? <ToneBadge tone={view.tone}>{view.label}</ToneBadge> : null}
+      {items.length > 0 ? (
+        <ul className="space-y-0.5 text-xs">
+          {items.map((c) => (
+            <li key={changeKey(c)} className="break-all">
+              {changeKindLabel(c.kind)}: {c.entity}{" "}
+              <span className="font-mono">{c.entity === "operation" ? (opNames.get(c.id) ?? c.id) : c.id}</span>
+              {c.parent_id ? (
+                <span className="text-muted-foreground"> (operation {opNames.get(c.parent_id) ?? c.parent_id})</span>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      <ListFooter s={s} noun="changes" />
+    </div>
+  );
+}
+
+function SourceRevisions({
+  scheduleId,
+  source,
+  tz,
+  opNames,
+}: {
+  scheduleId: number;
+  source: string;
+  tz: string;
+  opNames: Map<string, string>;
+}) {
+  const fetchPage = React.useCallback(
+    (c?: string) => api.asmApiInvRevisions(scheduleId, source, c),
+    [scheduleId, source],
+  );
+  const s = useInvList(fetchPage, parseRevision, revKey);
+  const [open, setOpen] = React.useState<string | null>(null);
+  return (
+    <div className="space-y-1 pl-4">
+      {s.list && s.list.items.length === 0 ? <p className="text-muted-foreground text-xs">No revision.</p> : null}
+      <ul className="space-y-1">
+        {(s.list?.items ?? []).map((r) => {
+          const cov = revisionCoverage(r.coverage);
+          const expanded = open === r.revision_id;
+          return (
+            <li key={r.revision_id} className="text-xs">
+              <button
+                type="button"
+                aria-expanded={expanded}
+                className="flex flex-wrap items-center gap-2 text-left"
+                onClick={() => setOpen(expanded ? null : r.revision_id)}
+              >
+                {expanded ? <ChevronDownIcon className="size-3" /> : <ChevronRightIcon className="size-3" />}
+                <span>#{r.seq}</span>
+                <span className="break-all font-mono">{r.revision_id}</span>
+                <ToneBadge tone={cov.tone}>{cov.label}</ToneBadge>
+                <span>
+                  {r.operations} operations, {r.parameters} parameters reported
+                </span>
+                <span className="text-muted-foreground">{when(r.observed_at, tz)}</span>
+                {r.run_id ? <span className="text-muted-foreground">run #{r.run_id}</span> : null}
+              </button>
+              {expanded ? (
+                <RevisionChanges scheduleId={scheduleId} source={source} revision={r.revision_id} opNames={opNames} />
+              ) : null}
+            </li>
+          );
+        })}
+      </ul>
+      <ListFooter s={s} noun="revisions" />
+    </div>
+  );
+}
+
+// ---- page ----
+
+function ApisInner() {
+  const params = useSearchParams();
+  const scheduleId = scheduleIdParam(params.get("schedule"));
+  const [schedule, setSchedule] = React.useState<ASMSchedule | null>(null);
+  const [scheduleError, setScheduleError] = React.useState<InventoryError | null>(null);
+  const [expanded, setExpanded] = React.useState<Set<string>>(new Set());
+  const [selectedOp, setSelectedOp] = React.useState<string | null>(null);
+  const [openSource, setOpenSource] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    setSchedule(null);
+    setScheduleError(null);
+    setExpanded(new Set());
+    setSelectedOp(null);
+    setOpenSource(null);
+    if (!scheduleId) return;
+    api
+      .asmSchedule(scheduleId)
+      .then(setSchedule)
+      .catch((e) => setScheduleError(inventoryError(e)));
+  }, [scheduleId]);
+
+  const ok = scheduleId > 0 && scheduleError === null;
+  const fOrigins = React.useMemo(
+    () => (ok ? (c?: string) => api.asmApiInvList(scheduleId, "origins", c) : null),
+    [ok, scheduleId],
+  );
+  const fServices = React.useMemo(
+    () => (ok ? (c?: string) => api.asmApiInvList(scheduleId, "services", c) : null),
+    [ok, scheduleId],
+  );
+  const fOps = React.useMemo(
+    () => (ok ? (c?: string) => api.asmApiInvList(scheduleId, "operations", c) : null),
+    [ok, scheduleId],
+  );
+  const fSources = React.useMemo(
+    () => (ok ? (c?: string) => api.asmApiInvList(scheduleId, "sources", c) : null),
+    [ok, scheduleId],
+  );
+  const origins = useInvList<APIOriginRow>(fOrigins, parseOrigin);
+  const services = useInvList<APIServiceRow>(fServices, parseService);
+  const ops = useInvList<APIOperationRow>(fOps, parseOperation);
+  const sources = useInvList<APISourceRow>(fSources, parseSource);
+
+  const tz = schedule?.timezone ?? "";
+  const tree = React.useMemo(
+    () => buildServiceTree(services.list?.items ?? [], ops.list?.items ?? [], origins.list?.items ?? []),
+    [services.list, ops.list, origins.list],
+  );
+  const opNames = React.useMemo(
+    () => new Map((ops.list?.items ?? []).map((o) => [o.id, `${o.method} ${o.safe_path}`])),
+    [ops.list],
+  );
+  const envelope = ops.page ?? services.page ?? origins.page ?? sources.page;
+  const cov = envelope ? coverageView(envelope.coverage, envelope.partial) : null;
+  const opsMore = Boolean(ops.list?.cursor || ops.list?.capped);
+
+  const toggle = (k: string) =>
+    setExpanded((s) => {
+      const n = new Set(s);
+      if (n.has(k)) n.delete(k);
+      else n.add(k);
+      return n;
+    });
+
+  const downloadService = async (service: string) => {
+    try {
+      save(await api.asmApiInvGraphBlob(scheduleId, { service }), "api_graph_service.json");
+    } catch (e) {
+      toast.error(`Download failed: ${errMsg(e)}`);
+    }
+  };
+
+  if (!scheduleId) return <p className="text-sm">No schedule selected.</p>;
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center gap-3">
+        <Button asChild variant="ghost" size="icon" aria-label="Back to schedules">
+          <Link href="/system/asm">
+            <ArrowLeftIcon className="size-4" />
+            <span className="sr-only">Back to schedules</span>
+          </Link>
+        </Button>
+        <div>
+          <h1 className="font-semibold text-xl tracking-tight">
+            API inventory{schedule ? ` of ${schedule.name}` : ` of schedule #${scheduleId}`}
+          </h1>
+          <p className="text-muted-foreground text-sm">
+            Read-only view of the stored API inventory of this schedule: services, origins, operations and parameters
+            with their provenance and coverage. No request is sent to any target from this page.
+          </p>
+        </div>
+      </div>
+
+      {scheduleError ? <ErrorBox error={scheduleError} /> : null}
+
+      {ok ? (
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              Coverage {cov ? <ToneBadge tone={cov.tone}>{cov.label}</ToneBadge> : null}
+            </CardTitle>
+            <CardDescription>{cov ? cov.detail : "Loading..."}</CardDescription>
+          </CardHeader>
+          {envelope ? (
+            <CardContent className="text-sm">
+              Stored: {envelope.coverage.operations} operations, {envelope.coverage.parameters} parameters (server
+              counts).
+            </CardContent>
+          ) : null}
+        </Card>
+      ) : null}
+
+      {ok ? (
+        <div className="grid gap-4 lg:grid-cols-2">
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-base">Services and operations</CardTitle>
+              <CardDescription>
+                Service, then origin, then method and URI template. Operations:{" "}
+                {ops.list ? loadedOf(ops.list.items.length, envelope?.coverage.operations ?? null, opsMore) : "loading"}
+                .
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="text-sm">
+              {services.error ? <ErrorBox error={services.error} onRetry={services.reload} /> : null}
+              {ops.error && !services.error ? <ErrorBox error={ops.error} onRetry={ops.reload} /> : null}
+              {services.list && ops.list && tree.length === 0 ? (
+                <p className="text-muted-foreground">
+                  No API operation stored for this schedule. Coverage is {cov?.label.toLowerCase() ?? "unknown"}, so
+                  this does not mean the targets expose no API.
+                </p>
+              ) : null}
+              <ul aria-label="API services" className="space-y-1">
+                {tree.map((svc) => {
+                  const sk = `s:${svc.id}`;
+                  const open = expanded.has(sk);
+                  return (
+                    <li key={svc.id}>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          aria-expanded={open}
+                          className="flex min-w-0 items-center gap-1 text-left font-medium"
+                          onClick={() => toggle(sk)}
+                        >
+                          {open ? <ChevronDownIcon className="size-4" /> : <ChevronRightIcon className="size-4" />}
+                          <span className="break-all font-mono">{svc.id || "(service unknown)"}</span>
+                        </button>
+                        <span className="text-muted-foreground text-xs">
+                          {loadedOf(svc.loaded, svc.total, opsMore)}
+                        </span>
+                        {svc.id ? (
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            aria-label={`Graph JSON of service ${svc.id}`}
+                            title="Graph JSON of this service"
+                            onClick={() => downloadService(svc.id)}
+                          >
+                            <DownloadIcon className="size-3.5" />
+                          </Button>
+                        ) : null}
+                      </div>
+                      {open ? (
+                        <ul className="space-y-1 pl-5">
+                          {svc.origins.length === 0 ? (
+                            <li className="text-muted-foreground text-xs">No operation of this service loaded yet.</li>
+                          ) : null}
+                          {svc.origins.map((o) => {
+                            const ok2 = `o:${svc.id}:${o.originId ?? ""}`;
+                            const oOpen = expanded.has(ok2);
+                            return (
+                              <li key={ok2}>
+                                <button
+                                  type="button"
+                                  aria-expanded={oOpen}
+                                  className="flex items-center gap-1 text-left text-xs"
+                                  onClick={() => toggle(ok2)}
+                                >
+                                  {oOpen ? (
+                                    <ChevronDownIcon className="size-3" />
+                                  ) : (
+                                    <ChevronRightIcon className="size-3" />
+                                  )}
+                                  <span className="break-all font-mono">{o.label}</span>
+                                  <span className="text-muted-foreground">({o.operations.length})</span>
+                                </button>
+                                {oOpen ? (
+                                  <ul className="space-y-0.5 pl-5">
+                                    {o.operations.map((op) => {
+                                      const p = provenance(op);
+                                      return (
+                                        <li key={op.id}>
+                                          <button
+                                            type="button"
+                                            aria-pressed={selectedOp === op.id}
+                                            className="flex w-full items-center gap-2 rounded px-1 text-left text-xs hover:bg-muted aria-pressed:bg-muted"
+                                            onClick={() => setSelectedOp(op.id)}
+                                          >
+                                            <span className="w-14 shrink-0 font-mono font-semibold">
+                                              {op.method || "?"}
+                                            </span>
+                                            <span className="min-w-0 break-all font-mono">{op.safe_path}</span>
+                                            <ToneBadge tone={p === "unknown" ? "muted" : "info"}>
+                                              {PROVENANCE_LABEL[p]}
+                                            </ToneBadge>
+                                          </button>
+                                        </li>
+                                      );
+                                    })}
+                                  </ul>
+                                ) : null}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ul>
+              <ListFooter s={services} noun="services" />
+              <ListFooter s={ops} noun="operations" />
+            </CardContent>
+          </Card>
+
+          {selectedOp ? (
+            <OperationDetail key={selectedOp} scheduleId={scheduleId} opId={selectedOp} tz={tz} />
+          ) : (
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-base">Operation</CardTitle>
+                <CardDescription>Select an operation in the tree for its parameters and evidence.</CardDescription>
+              </CardHeader>
+            </Card>
+          )}
+        </div>
+      ) : null}
+
+      {ok ? (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">Origins</CardTitle>
+            <CardDescription>Application origins as stored. They are text here, not links.</CardDescription>
+          </CardHeader>
+          <CardContent>
+            {origins.list && origins.list.items.length === 0 ? (
+              <p className="text-muted-foreground text-sm">No origin stored.</p>
+            ) : null}
+            {origins.list && origins.list.items.length > 0 ? (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Origin</TableHead>
+                    <TableHead>Virtual host</TableHead>
+                    <TableHead>First / last seen</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {origins.list.items.map((o) => (
+                    <TableRow key={o.id}>
+                      <TableCell className="break-all font-mono text-xs">{originLabel(o)}</TableCell>
+                      <TableCell className="break-all font-mono text-xs">{o.vhost ?? "-"}</TableCell>
+                      <TableCell className="text-xs">
+                        <Seen first={o.first_seen_at} last={o.last_seen_at} tz={tz} />
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            ) : null}
+            <ListFooter s={origins} noun="origins" />
+          </CardContent>
+        </Card>
+      ) : null}
+
+      {ok ? (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">Sources and revision changes</CardTitle>
+            <CardDescription>
+              Each source (a specification or an observation) with its revisions, the coverage each revision reported
+              and the changes recorded against the previous one.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="text-sm">
+            {sources.list && sources.list.items.length === 0 ? (
+              <p className="text-muted-foreground">No source recorded.</p>
+            ) : null}
+            <ul aria-label="API sources" className="space-y-1">
+              {(sources.list?.items ?? []).map((src) => {
+                const cov2 = revisionCoverage(src.latest_coverage);
+                const open = openSource === src.id;
+                return (
+                  <li key={src.id}>
+                    <button
+                      type="button"
+                      aria-expanded={open}
+                      className="flex flex-wrap items-center gap-2 text-left"
+                      onClick={() => setOpenSource(open ? null : src.id)}
+                    >
+                      {open ? <ChevronDownIcon className="size-4" /> : <ChevronRightIcon className="size-4" />}
+                      <span className="break-all font-mono">{src.id}</span>
+                      <span className="text-muted-foreground text-xs">{src.kind || "kind unknown"}</span>
+                      <span className="text-xs">{src.revisions} revisions</span>
+                      <ToneBadge tone={cov2.tone} title="Coverage of the latest revision">
+                        latest: {cov2.label}
+                      </ToneBadge>
+                    </button>
+                    {open ? (
+                      <SourceRevisions scheduleId={scheduleId} source={src.id} tz={tz} opNames={opNames} />
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+            <ListFooter s={sources} noun="sources" />
+          </CardContent>
+        </Card>
+      ) : null}
+    </div>
+  );
+}
+
+// useSearchParams must sit under a Suspense boundary for static export.
+export default function ASMApisPage() {
+  return (
+    <React.Suspense fallback={null}>
+      <ApisInner />
+    </React.Suspense>
+  );
+}

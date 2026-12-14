@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -25,7 +26,8 @@ import (
 // sources reported and evidence references only: the store holds no raw query, header, cookie or body value and these
 // routes read no evidence content. Nothing here contacts a target, starts a scan or calls a model.
 //
-// Out of this slice: the OpenAPI export (#318), the SVG export, schema claims (#323) and the UI (#282).
+// The canonical JSON, OpenAPI 3.1 and SVG exports (slice 2) are in asm_api_inventory_export.go. Out of these slices:
+// schema claims (#323) and the UI (#282).
 
 const (
 	// apiGraphMaxOperations and apiGraphMaxParameters bound one graph export (the hard ceilings of #314: 2,000 operations
@@ -52,6 +54,10 @@ func (s *Server) registerASMAPIInventoryRoutes(rt *router) {
 	rt.Route(base+"/sources/{source}/revisions", routeAdmin, s.asmRoute(s.apiInvListRevisions))
 	rt.Route(base+"/sources/{source}/revisions/{revision}/changes", routeAdmin, s.asmRoute(s.apiInvListChanges))
 	rt.Route(base+"/graph.json", routeAdmin, s.asmRoute(s.apiInvGraph))
+	// The exports of slice 2 (asm_api_inventory_export.go): same authorization, schedule binding and selection.
+	rt.Route(base+"/api_inventory.json", routeAdmin, s.asmRoute(s.apiInvCanonicalExport))
+	rt.Route(base+"/openapi.json", routeAdmin, s.asmRoute(s.apiInvOpenAPIExport))
+	rt.Route(base+"/graph.svg", routeAdmin, s.asmRoute(s.apiInvSVGExport))
 }
 
 // apiInvPage is the envelope of every list. Truncated is true when more rows follow (next_cursor is set). Partial is true
@@ -75,6 +81,8 @@ func apiInvFailure(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusBadRequest, "invalid cursor")
 	case errors.Is(err, db.ErrAPINotFound), errors.Is(err, db.ErrASMNotFound), errors.Is(err, db.ErrAPIScheduleNotFound):
 		writeErr(w, http.StatusNotFound, "not found")
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		writeErr(w, http.StatusServiceUnavailable, "the API inventory read exceeded its time limit")
 	default:
 		log.Printf("[asm] api inventory read: %v", err)
 		writeErr(w, http.StatusInternalServerError, "the API inventory cannot be read")
@@ -381,50 +389,11 @@ type apiGraphBounds struct {
 // apiInvGraph exports the graph JSON of one operation (?operation=<id>), one service (?service=<id>) or the whole schedule
 // (no selection). A selected operation brings its origin and all its stored parameters, not only what a view shows.
 func (s *Server) apiInvGraph(w http.ResponseWriter, r *http.Request) {
-	pg, id, ok := s.apiInvSchedule(w, r)
+	x, ok := s.apiInvLoadSelection(w, r, apiGraphMaxOperations, apiGraphMaxParameters)
 	if !ok {
 		return
 	}
-	q := r.URL.Query()
-	sel := db.APIProjectionSelection{OperationID: q.Get("operation"), ServiceID: q.Get("service")}
-	if sel.OperationID != "" && sel.ServiceID != "" {
-		writeErr(w, http.StatusBadRequest, "select an operation or a service, not both")
-		return
-	}
-	selection := map[string]string{}
-	switch {
-	case sel.OperationID != "":
-		if !apiInvDigestRE.MatchString(sel.OperationID) {
-			writeErr(w, http.StatusNotFound, "not found")
-			return
-		}
-		if _, err := pg.GetAPIOperation(r.Context(), id, sel.OperationID); err != nil {
-			apiInvFailure(w, err)
-			return
-		}
-		selection["operation"] = sel.OperationID
-	case sel.ServiceID != "":
-		if !apiInvIDRE.MatchString(sel.ServiceID) {
-			writeErr(w, http.StatusNotFound, "not found")
-			return
-		}
-		selection["service"] = sel.ServiceID
-	}
-	snap, err := pg.LoadAPIProjection(r.Context(), id, sel, apiGraphMaxOperations, apiGraphMaxParameters)
-	if err != nil {
-		apiInvFailure(w, err)
-		return
-	}
-	if sel.ServiceID != "" && len(snap.Operations) == 0 {
-		writeErr(w, http.StatusNotFound, "not found")
-		return
-	}
-	cov, err := pg.APIInventoryCoverageOf(r.Context(), id)
-	if err != nil {
-		apiInvFailure(w, err)
-		return
-	}
-	in, omitted := apiProjectionInput(id, snap)
+	id, selection, snap, cov, in, omitted := x.schedule, x.selection, x.snap, x.coverage, x.input, x.omitted
 	g, err := asm.BuildAPIInventoryGraph(in, "")
 	if err != nil {
 		// The input was validated record by record above, so what is left is the byte bound of the projection.
@@ -441,6 +410,68 @@ func (s *Server) apiInvGraph(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Content-Disposition", `attachment; filename="api_graph.json"`)
 	writeJSON(w, http.StatusOK, out)
+}
+
+// apiInvSelected is one authorized, schedule-bound read of a selection: what every export of the inventory starts from.
+type apiInvSelected struct {
+	pg        *db.DB
+	schedule  int64
+	selection map[string]string
+	snap      db.APIProjectionSnapshot
+	coverage  db.APIInventoryCoverage
+	input     asm.APIProjectionInput
+	omitted   []apiOmission
+}
+
+// apiInvLoadSelection resolves the schedule of the path and the selection of the query (?operation=<id>, ?service=<id> or
+// none for the whole schedule) and reads it with LoadAPIProjection under the given bounds. A selection that names nothing
+// of the schedule (an id of another schedule included) is answered 404 with no data, both selections at once 400.
+func (s *Server) apiInvLoadSelection(w http.ResponseWriter, r *http.Request, maxOperations, maxParameters int) (apiInvSelected, bool) {
+	pg, id, ok := s.apiInvSchedule(w, r)
+	if !ok {
+		return apiInvSelected{}, false
+	}
+	q := r.URL.Query()
+	sel := db.APIProjectionSelection{OperationID: q.Get("operation"), ServiceID: q.Get("service")}
+	if sel.OperationID != "" && sel.ServiceID != "" {
+		writeErr(w, http.StatusBadRequest, "select an operation or a service, not both")
+		return apiInvSelected{}, false
+	}
+	selection := map[string]string{}
+	switch {
+	case sel.OperationID != "":
+		if !apiInvDigestRE.MatchString(sel.OperationID) {
+			writeErr(w, http.StatusNotFound, "not found")
+			return apiInvSelected{}, false
+		}
+		if _, err := pg.GetAPIOperation(r.Context(), id, sel.OperationID); err != nil {
+			apiInvFailure(w, err)
+			return apiInvSelected{}, false
+		}
+		selection["operation"] = sel.OperationID
+	case sel.ServiceID != "":
+		if !apiInvIDRE.MatchString(sel.ServiceID) {
+			writeErr(w, http.StatusNotFound, "not found")
+			return apiInvSelected{}, false
+		}
+		selection["service"] = sel.ServiceID
+	}
+	snap, err := pg.LoadAPIProjection(r.Context(), id, sel, maxOperations, maxParameters)
+	if err != nil {
+		apiInvFailure(w, err)
+		return apiInvSelected{}, false
+	}
+	if sel.ServiceID != "" && len(snap.Operations) == 0 {
+		writeErr(w, http.StatusNotFound, "not found")
+		return apiInvSelected{}, false
+	}
+	cov, err := pg.APIInventoryCoverageOf(r.Context(), id)
+	if err != nil {
+		apiInvFailure(w, err)
+		return apiInvSelected{}, false
+	}
+	in, omitted := apiProjectionInput(id, snap)
+	return apiInvSelected{pg: pg, schedule: id, selection: selection, snap: snap, coverage: cov, input: in, omitted: omitted}, true
 }
 
 // apiProjectionInput turns the stored snapshot into the projection input. Every key is recomputed from the stored
