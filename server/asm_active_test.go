@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -72,6 +74,21 @@ func (w *asmWeb) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	w.mu.Unlock()
 	rw.Header().Set("Server", "fixture/1.0")
 	rw.Header().Set("Set-Cookie", "session=SECRET")
+	if mode == "api" { // a JSON API fixture with sentinels in a header value, a body key and body values
+		rw.Header().Set("X-Api-Token", asmAPISentinelHeader)
+		rw.Header().Set("Content-Type", "application/json; charset=utf-8")
+		switch r.URL.Path {
+		case "/":
+			_, _ = fmt.Fprint(rw, asmAPIFixtureBody)
+			return
+		case "/boom2":
+			rw.Header().Set("Content-Type", "application/problem+json")
+			rw.WriteHeader(http.StatusUnauthorized)
+			_, _ = fmt.Fprint(rw, `{"error":"`+asmAPISentinelValue+`"}`)
+			return
+		}
+		rw.Header().Del("Content-Type")
+	}
 	switch r.URL.Path {
 	case "/":
 		switch mode {
@@ -155,12 +172,19 @@ type asmActive struct {
 // http on 80 and tls on 443. cdn.asm-t.example is 198.51.100.7 (outside the owned CIDR) with a hit counter.
 func newASMActive(t *testing.T, limits string) *asmActive {
 	t.Helper()
+	return newASMActiveScope(t, limits, asmActiveScope)
+}
+
+const asmActiveScope = `{"seed_domains":["asm-t.example"],"owned_cidrs":["203.0.113.0/24"],"owned_asns":["AS64500"],"exclusions":{"domains":["secret.asm-t.example"],"ips":["203.0.113.99"]},"sensitive_paths":["/.env","/boom","/boom2","/boom3","/slow"],"custom_ports":[2222]}`
+
+// newASMActiveScope is newASMActive with another scope (set before the run starts, so its prefixes are frozen).
+func newASMActiveScope(t *testing.T, limits, scope string) *asmActive {
+	t.Helper()
 	if limits == "" {
 		limits = `{"user_agent":"` + asmActiveUA + `","top_ports":5}`
 	}
 	f := newASMFixture(t, limits)
-	_, err := f.s.m.pg.Exec(`UPDATE asm_schedules SET scope=$1::jsonb WHERE id=$2`,
-		`{"seed_domains":["asm-t.example"],"owned_cidrs":["203.0.113.0/24"],"owned_asns":["AS64500"],"exclusions":{"domains":["secret.asm-t.example"],"ips":["203.0.113.99"]},"sensitive_paths":["/.env","/boom","/boom2","/boom3","/slow"],"custom_ports":[2222]}`, f.sched.ID)
+	_, err := f.s.m.pg.Exec(`UPDATE asm_schedules SET scope=$1::jsonb WHERE id=$2`, scope, f.sched.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -543,5 +567,496 @@ func TestASMActiveRateWaitTimeout(t *testing.T) {
 	out := a.mustOK(a.ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`)
 	if out["stopped_early"] != asm.ReasonRateWaitTimeout || out["complete"] != false {
 		t.Fatalf("scan %v", out)
+	}
+}
+
+// ---- interrupted calls (#331 S1) ---------------------------------------------------------------------------------
+
+// asmCutDial wraps the fixture dialer: once armed, the dial of addr announces itself with onCut and then waits until
+// the scan context is done, like a connect that is still in flight when the window closes or the run is stopped.
+type asmCutDial struct {
+	nf    *asmNetFix
+	addr  string
+	armed atomic.Bool
+	onCut func()
+}
+
+func (c *asmCutDial) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	if c.armed.Load() && addr == c.addr {
+		if c.onCut != nil {
+			c.onCut()
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return c.nf.dial(ctx, network, addr)
+}
+
+func (a *asmActive) openPorts(host string) []int {
+	a.t.Helper()
+	snap, err := asm.ParseSnapshot([]byte(a.assets()), nil)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	var out []int
+	for _, as := range snap.Assets {
+		if as.Key() == host {
+			for _, p := range as.Ports {
+				out = append(out, p.Port)
+			}
+		}
+	}
+	return out
+}
+
+func (a *asmActive) counters() asmCounters {
+	a.t.Helper()
+	r, err := a.s.m.pg.GetASMRun(context.Background(), a.run)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	return parseASMCounters(r.Counters)
+}
+
+func (a *asmActive) scanLines() []string {
+	var out []string
+	for _, l := range strings.Split(a.log(), "\n") {
+		if strings.Contains(l, "tool=asm_port_scan") {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// asmScannedOf reads x from "scanned=x/y" of an actions.log line.
+func asmScannedOf(t *testing.T, line string) (x, y int) {
+	t.Helper()
+	i := strings.Index(line, "scanned=")
+	if i < 0 {
+		t.Fatalf("no scanned= in %q", line)
+	}
+	if _, err := fmt.Sscanf(line[i:], "scanned=%d/%d", &x, &y); err != nil {
+		t.Fatalf("scanned= in %q: %v", line, err)
+	}
+	return x, y
+}
+
+// newASMCutScan builds a run whose host is already scanned once (ssh on 22 and http on 80 are known open), then arms
+// the dial of 22 to hang until the scan context is done.
+func newASMCutScan(t *testing.T) (*asmActive, *asmCutDial) {
+	a := newASMActive(t, "")
+	a.record("www.asm-t.example")
+	out := a.mustOK(a.ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`)
+	if out["complete"] != true {
+		t.Fatalf("first scan: %v", out)
+	}
+	if got := a.openPorts("www.asm-t.example"); !slices.Contains(got, 22) || !slices.Contains(got, 80) {
+		t.Fatalf("known ports after the first scan: %v", got)
+	}
+	cd := &asmCutDial{nf: a.nf, addr: "203.0.113.10:22"}
+	a.s.asmRT().dial = cd.dial
+	a.s.asmRT().connectTimeout = time.Minute // the cut must come from the context, not from the connect timeout
+	cd.armed.Store(true)
+	return a, cd
+}
+
+func TestASMInterruptedExecutingCallIsLogged(t *testing.T) {
+	a, _ := newASMCutScan(t)
+	before := a.counters()
+	// The run's deadline passes while the dial of port 22 is in flight.
+	ctx, cancel := context.WithTimeout(a.ctx, 2*time.Second)
+	defer cancel()
+	out, ref := a.call(ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`)
+	if ref != "" || out == nil { // the model still gets the result of the scan
+		t.Fatalf("result after the cut: %v %q", out, ref)
+	}
+	lines := a.scanLines()
+	if len(lines) != 2 {
+		t.Fatalf("want the first scan and one more line, got %q", lines)
+	}
+	cut := lines[1]
+	if !strings.Contains(cut, "tool=asm_port_scan interrupted WINDOW_CLOSED host=www.asm-t.example") {
+		t.Fatalf("line: %q", cut)
+	}
+	if x, y := asmScannedOf(t, cut); x >= y {
+		t.Fatalf("a cut scan reports %d/%d", x, y)
+	}
+	if strings.Contains(lines[0], "interrupted") {
+		t.Fatalf("the completed first call is marked interrupted: %q", lines[0])
+	}
+	after := a.counters()
+	if after["interrupted"] != 1 || after["interrupted"]-before["interrupted"] != 1 {
+		t.Fatalf("interrupted counter: %v", after)
+	}
+	if after["active_probes"]-before["active_probes"] != 1 || after["tool_calls"]-before["tool_calls"] != 1 {
+		t.Fatalf("counters moved by more than one call: before %v after %v", before, after)
+	}
+	if got := a.openPorts("www.asm-t.example"); !slices.Contains(got, 80) {
+		t.Fatalf("a port found before the cut was not stored: %v", got)
+	}
+}
+
+func TestASMPortScanCutDialKeepsKnownPort(t *testing.T) {
+	a, _ := newASMCutScan(t)
+	ctx, cancel := context.WithTimeout(a.ctx, 2*time.Second)
+	defer cancel()
+	a.mustOK(ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`)
+	if got := a.openPorts("www.asm-t.example"); !slices.Contains(got, 22) {
+		t.Fatalf("the known port 22 was dropped by a cut dial: %v", got)
+	}
+	lines := a.scanLines()
+	x, y := asmScannedOf(t, lines[len(lines)-1])
+	if x >= y {
+		t.Fatalf("scanned %d/%d: the cut dial counted as scanned", x, y)
+	}
+
+	// Contrast: a dial that really fails (not cut) still removes a port that is no longer open.
+	a.s.asmRT().dial = a.nf.dial
+	delete(a.nf.routes, "203.0.113.10:22")
+	out := a.mustOK(a.ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`)
+	if out["complete"] != true {
+		t.Fatalf("scan: %v", out)
+	}
+	if got := a.openPorts("www.asm-t.example"); slices.Contains(got, 22) {
+		t.Fatalf("a completed refused dial kept port 22: %v", got)
+	}
+}
+
+func TestASMScanNotCutIsNotInterrupted(t *testing.T) {
+	a := newASMActive(t, "")
+	a.record("www.asm-t.example")
+	// A deadline far away, never reached: the call completes and is an ordinary ok.
+	ctx, cancel := context.WithTimeout(a.ctx, time.Hour)
+	defer cancel()
+	a.mustOK(ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`)
+	// A context cancelled only after the call returned changes nothing.
+	cancel()
+	for _, l := range a.scanLines() {
+		if strings.Contains(l, "interrupted") || !strings.Contains(l, "tool=asm_port_scan ok ") {
+			t.Fatalf("line of a completed call: %q", l)
+		}
+	}
+	if c := a.counters(); c["interrupted"] != 0 || c["active_probes"] != 1 {
+		t.Fatalf("counters: %v", c)
+	}
+}
+
+// ---- filtered hosts (#330 S4) ------------------------------------------------------------------------------------
+
+// asmFilterLimits scans the whole asmTopPorts (top_ports 1000 is clamped to it) at the highest per-host rate.
+const asmFilterLimits = `{"user_agent":"` + asmActiveUA + `","rps_per_host":10,"rps_global":20}`
+
+// asmFilterDial answers every dial without waiting: an address in open goes to the fixture dialer, one in refused fails
+// with ECONNREFUSED (a RST), one in other fails with an unreachable network, and every other address times out at once
+// (a host that drops the SYN). It records every address it was asked for, in order.
+type asmFilterDial struct {
+	nf      *asmNetFix
+	mu      sync.Mutex
+	open    map[string]bool
+	refused map[string]bool
+	other   map[string]bool
+	dials   []string
+}
+
+func (d *asmFilterDial) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	d.mu.Lock()
+	d.dials = append(d.dials, addr)
+	o, r, x := d.open[addr], d.refused[addr], d.other[addr]
+	d.mu.Unlock()
+	switch {
+	case o:
+		return d.nf.dial(ctx, network, addr)
+	case r:
+		return nil, &net.OpError{Op: "dial", Net: network, Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
+	case x:
+		return nil, &net.OpError{Op: "dial", Net: network, Err: os.NewSyscallError("connect", syscall.ENETUNREACH)}
+	}
+	return nil, &net.OpError{Op: "dial", Net: network, Err: context.DeadlineExceeded}
+}
+
+func (d *asmFilterDial) addrs() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Clone(d.dials)
+}
+
+// asmFilterAddrs is "ip:port" (or "[ip]:port") for each port.
+func asmFilterAddrs(ip string, ports ...int) []string {
+	out := make([]string, 0, len(ports))
+	for _, p := range ports {
+		out = append(out, net.JoinHostPort(ip, fmt.Sprint(p)))
+	}
+	return out
+}
+
+func asmSet(addrs ...string) map[string]bool {
+	m := map[string]bool{}
+	for _, a := range addrs {
+		m[a] = true
+	}
+	return m
+}
+
+// assertFilteredScan checks a scan that stopped FILTERED after exactly the first k top ports plus the custom port 2222.
+func assertFilteredScan(t *testing.T, ip string, k int, out map[string]any, dials []string) {
+	t.Helper()
+	if out["stopped_early"] != asmStopFiltered || out["filtered"] != true || out["complete"] != false {
+		t.Fatalf("result: %v", out)
+	}
+	if out["scanned"] != float64(k+1) || out["total_ports"] != float64(len(asmTopPorts)) {
+		t.Fatalf("scanned %v of %v, want %d of %d", out["scanned"], out["total_ports"], k+1, len(asmTopPorts))
+	}
+	if len(dials) != k+1 {
+		t.Fatalf("%d dials, want %d top ports plus the custom port: %v", len(dials), k, dials)
+	}
+	got := slices.Clone(dials[:k])
+	want := asmFilterAddrs(ip, asmTopPorts[:k]...)
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("the first %d dials are %v, want the first %d top ports %v", k, dials[:k], k, want)
+	}
+	// 2222 is in asmTopPorts too (far after k), and it is the scope's custom port: it is still probed, last.
+	if dials[k] != net.JoinHostPort(ip, "2222") {
+		t.Fatalf("last dial %s, want the custom port 2222", dials[k])
+	}
+}
+
+// AC4: every port times out. The scan stops after exactly K = 16 top ports (no env: the default), still probes the
+// custom port, says FILTERED, counts filtered_hosts, and removes no known port on a timeout (only on a RST).
+func TestASMPortScanFilteredStopsEarly(t *testing.T) {
+	a := newASMActive(t, asmFilterLimits)
+	a.record("www.asm-t.example")
+	a.nf.route("203.0.113.10:2222", asmBannerServer(t, "SSH-2.0-OpenSSH_9.6p1\r\n"))
+	// A full scan first: 80 is open among the first K, so the rule is off; 22, 80, 443 and 2222 become known.
+	out := a.mustOK(a.ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`)
+	if out["complete"] != true || out["filtered"] != nil || out["stopped_early"] != nil {
+		t.Fatalf("full scan: %v", out)
+	}
+	if got := a.openPorts("www.asm-t.example"); !slices.Equal(got, []int{22, 80, 443, 2222}) {
+		t.Fatalf("known ports: %v", got)
+	}
+	before := a.counters()
+
+	fd := &asmFilterDial{nf: a.nf, refused: asmSet("203.0.113.10:2222")}
+	a.s.asmRT().dial = fd.dial
+	out = a.mustOK(a.ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`)
+	assertFilteredScan(t, "203.0.113.10", asmFilteredProbeDefault, out, fd.addrs())
+
+	// 22, 80 and 443 are among the first K and timed out: kept. The custom port 2222 answered RST: removed.
+	if got := a.openPorts("www.asm-t.example"); !slices.Equal(got, []int{22, 80, 443}) {
+		t.Fatalf("known ports after the FILTERED scan: %v", got)
+	}
+	lines := a.scanLines()
+	last := lines[len(lines)-1]
+	if !strings.Contains(last, "tool=asm_port_scan ok host=www.asm-t.example") || !strings.Contains(last, "scanned=17/128") || !strings.HasSuffix(strings.TrimSpace(last), "stopped=FILTERED") {
+		t.Fatalf("line: %q", last)
+	}
+	after := a.counters()
+	if after["filtered_hosts"]-before["filtered_hosts"] != 1 || after["interrupted"] != 0 || after["active_probes"]-before["active_probes"] != 1 {
+		t.Fatalf("counters: before %v after %v", before, after)
+	}
+}
+
+// Exactly K-1 timeouts and then a RST (or an open port, or another error) among the first K: the host is scanned in
+// full, with today's reconcile.
+func TestASMPortScanRSTDisablesFiltered(t *testing.T) {
+	a := newASMActive(t, asmFilterLimits)
+	a.record("www.asm-t.example")
+	k := asmFilteredProbeDefault
+	ip := "203.0.113.10"
+	cases := map[string]*asmFilterDial{
+		"RST at the K-th port":    {nf: a.nf, refused: asmSet(asmFilterAddrs(ip, asmTopPorts[k-1])...)},
+		"open first port":         {nf: a.nf, open: asmSet(ip + ":80")},
+		"unreachable at port K-2": {nf: a.nf, other: asmSet(asmFilterAddrs(ip, asmTopPorts[k-2])...)},
+	}
+	for name, fd := range cases {
+		a.s.asmRT().dial = fd.dial
+		out := a.mustOK(a.ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`)
+		if out["complete"] != true || out["filtered"] != nil || out["stopped_early"] != nil {
+			t.Fatalf("%s: %v", name, out)
+		}
+		if n := len(fd.addrs()); n != len(asmTopPorts) {
+			t.Fatalf("%s: %d dials, want the full %d", name, n, len(asmTopPorts))
+		}
+	}
+	if c := a.counters(); c["filtered_hosts"] != 0 {
+		t.Fatalf("counters: %v", c)
+	}
+	for _, l := range a.scanLines() {
+		if strings.Contains(l, "FILTERED") {
+			t.Fatalf("line: %q", l)
+		}
+	}
+}
+
+// A dial cut by the scan context (window end) is not a timeout: the cut scan is interrupted, never FILTERED.
+func TestASMPortScanCancelIsNotTimeout(t *testing.T) {
+	a := newASMActive(t, asmFilterLimits)
+	a.record("www.asm-t.example")
+	a.s.asmRT().connectTimeout = time.Minute // only the context can end a dial
+	a.s.asmRT().dial = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: ctx.Err()}
+	}
+	ctx, cancel := context.WithTimeout(a.ctx, time.Second)
+	defer cancel()
+	out, ref := a.call(ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`)
+	if ref != "" || out == nil {
+		t.Fatalf("result: %v %q", out, ref)
+	}
+	if out["filtered"] != nil || out["stopped_early"] == asmStopFiltered || out["scanned"] != float64(0) {
+		t.Fatalf("a cut scan: %v", out)
+	}
+	lines := a.scanLines()
+	if len(lines) != 1 || !strings.Contains(lines[0], "tool=asm_port_scan interrupted ") || strings.Contains(lines[0], "FILTERED") {
+		t.Fatalf("lines: %q", lines)
+	}
+	if c := a.counters(); c["filtered_hosts"] != 0 || c["interrupted"] != 1 {
+		t.Fatalf("counters: %v", c)
+	}
+}
+
+// ARTEX_ASM_FILTERED_PROBE=0 scans in full, and a full scan keeps today's reconcile: known ports that now time out are
+// dropped as closed. Another K is honoured.
+func TestASMPortScanFilteredProbeEnv(t *testing.T) {
+	a := newASMActive(t, asmFilterLimits)
+	a.record("www.asm-t.example")
+	a.mustOK(a.ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`)
+	if got := a.openPorts("www.asm-t.example"); !slices.Equal(got, []int{22, 80, 443}) {
+		t.Fatalf("known ports: %v", got)
+	}
+
+	t.Setenv("ARTEX_ASM_FILTERED_PROBE", "0")
+	fd := &asmFilterDial{nf: a.nf}
+	a.s.asmRT().dial = fd.dial
+	out := a.mustOK(a.ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`)
+	if out["complete"] != true || out["filtered"] != nil || len(fd.addrs()) != len(asmTopPorts) {
+		t.Fatalf("off: %v after %d dials", out, len(fd.addrs()))
+	}
+	if got := a.openPorts("www.asm-t.example"); len(got) != 0 {
+		t.Fatalf("a full scan kept ports that time out: %v", got)
+	}
+
+	t.Setenv("ARTEX_ASM_FILTERED_PROBE", "4")
+	fd = &asmFilterDial{nf: a.nf}
+	a.s.asmRT().dial = fd.dial
+	out = a.mustOK(a.ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`)
+	assertFilteredScan(t, "203.0.113.10", 4, out, fd.addrs())
+	if c := a.counters(); c["filtered_hosts"] != 1 {
+		t.Fatalf("counters: %v", c)
+	}
+}
+
+// With no more than K top ports there is nothing to skip: every port times out and the scan is complete, not FILTERED.
+func TestASMPortScanFilteredNeedsPortsToSkip(t *testing.T) {
+	a := newASMActive(t, `{"user_agent":"`+asmActiveUA+`","top_ports":16,"rps_per_host":10,"rps_global":20}`)
+	a.record("www.asm-t.example")
+	fd := &asmFilterDial{nf: a.nf}
+	a.s.asmRT().dial = fd.dial
+	out := a.mustOK(a.ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`)
+	if out["complete"] != true || out["filtered"] != nil || out["stopped_early"] != nil || len(fd.addrs()) != 17 {
+		t.Fatalf("result %v after %d dials", out, len(fd.addrs()))
+	}
+}
+
+// An IPv6 host behaves the same: K top ports, then the custom port, dialled to the checked [address]:port.
+func TestASMPortScanFilteredIPv6(t *testing.T) {
+	scope := strings.Replace(asmActiveScope, `"owned_cidrs":["203.0.113.0/24"]`, `"owned_cidrs":["203.0.113.0/24","2001:db8::/32"]`, 1)
+	a := newASMActiveScope(t, asmFilterLimits, scope)
+	a.res.names["v6.asm-t.example"] = []string{"2001:db8::10"}
+	a.record("v6.asm-t.example")
+	fd := &asmFilterDial{nf: a.nf}
+	a.s.asmRT().dial = fd.dial
+	out := a.mustOK(a.ctx, "asm_port_scan", `{"host":"v6.asm-t.example"}`)
+	if out["ip"] != "2001:db8::10" {
+		t.Fatalf("ip: %v", out["ip"])
+	}
+	assertFilteredScan(t, "2001:db8::10", asmFilteredProbeDefault, out, fd.addrs())
+	if c := a.counters(); c["filtered_hosts"] != 1 {
+		t.Fatalf("counters: %v", c)
+	}
+}
+
+// The dial classification, the K rule and the env value as pure functions.
+func TestASMFilteredRulePure(t *testing.T) {
+	opErr := func(err error) error { return &net.OpError{Op: "dial", Net: "tcp", Err: err} }
+	cut := context.DeadlineExceeded
+	cases := []struct {
+		name         string
+		err, scanErr error
+		want         asmDialClass
+	}{
+		{"connected", nil, nil, asmDialOpen},
+		{"connected as the scan ended", nil, cut, asmDialOpen},
+		{"attempt deadline", opErr(context.DeadlineExceeded), nil, asmDialTimeout},
+		{"i/o timeout", opErr(asmTimeoutErr{}), nil, asmDialTimeout},
+		{"RST", opErr(os.NewSyscallError("connect", syscall.ECONNREFUSED)), nil, asmDialRefused},
+		{"unreachable", opErr(os.NewSyscallError("connect", syscall.EHOSTUNREACH)), nil, asmDialOther},
+		{"plain error", errors.New("connection refused"), nil, asmDialOther},
+		{"window deadline", opErr(context.DeadlineExceeded), cut, asmDialCut},
+		{"stop", opErr(context.Canceled), context.Canceled, asmDialCut},
+		{"RST as the scan ended", opErr(os.NewSyscallError("connect", syscall.ECONNREFUSED)), cut, asmDialCut},
+	}
+	for _, c := range cases {
+		if got := asmClassifyDial(c.err, c.scanErr); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+
+	first := asmTopPorts[:16]
+	all := func(c asmDialClass, n int) map[int]asmDialClass {
+		m := map[int]asmDialClass{}
+		for _, p := range first[:n] {
+			m[p] = c
+		}
+		return m
+	}
+	if !asmFilteredStop(first, all(asmDialTimeout, 16)) {
+		t.Error("16 timeouts of 16 do not stop")
+	}
+	if asmFilteredStop(first, all(asmDialTimeout, 15)) {
+		t.Error("15 timeouts (one probe did not complete) stop")
+	}
+	for _, c := range []asmDialClass{asmDialOpen, asmDialRefused, asmDialOther} {
+		m := all(asmDialTimeout, 16)
+		m[first[15]] = c
+		if asmFilteredStop(first, m) {
+			t.Errorf("class %v among the first K stops", c)
+		}
+	}
+	if asmFilteredStop(nil, nil) {
+		t.Error("no probe stops")
+	}
+	sc := &asm.Scope{CustomPorts: []int{2222, 80, 0, 70000, 2222, 8443}}
+	if got := asmCustomPortsAfter(sc, first); !slices.Equal(got, []int{2222, 8443}) {
+		t.Errorf("custom ports after the stop: %v", got)
+	}
+
+	for v, want := range map[string]int{"": 16, "0": 0, "8": 8, " 32 ": 32, "128": 128, "500": 128, "-1": 16, "x": 16} {
+		if got := asmParseFilteredProbe(v); got != want {
+			t.Errorf("ARTEX_ASM_FILTERED_PROBE=%q: %d, want %d", v, got, want)
+		}
+	}
+}
+
+type asmTimeoutErr struct{}
+
+func (asmTimeoutErr) Error() string   { return "i/o timeout" }
+func (asmTimeoutErr) Timeout() bool   { return true }
+func (asmTimeoutErr) Temporary() bool { return true }
+
+// summary.md names the filtered hosts only when there are any; otherwise it is unchanged.
+func TestASMSummaryFilteredHostsLine(t *testing.T) {
+	ses := &asmSession{run: &db.ASMRun{ID: 7}, sched: &db.ASMSchedule{Name: "nightly"}}
+	now := time.Date(2026, 12, 8, 4, 0, 0, 0, time.UTC)
+	base := asmSummary(ses, "complete", "", now, true, asm.Result{}, asmCounters{"tool_calls": 3}, "")
+	if strings.Contains(base, "Filtered hosts") {
+		t.Fatalf("summary without filtered hosts:\n%s", base)
+	}
+	got := asmSummary(ses, "complete", "", now, true, asm.Result{}, asmCounters{"tool_calls": 3, "filtered_hosts": 2}, "")
+	line := "- Filtered hosts (partial port scan): 2\n"
+	if !strings.Contains(got, line) || strings.Replace(got, line, "", 1) != base {
+		t.Fatalf("summary:\n%s", got)
 	}
 }

@@ -243,8 +243,14 @@ func TestRetryDoesNotKillWhileALeaseIsHeld(t *testing.T) {
 	if _, err := l.Sweep(ctx, false); err != nil {
 		t.Fatal(err)
 	}
+	// Count from the moment the lease is held. A retry sweep the ticker starts before Acquire
+	// holds the sweep slot, so Acquire waits for it; its kill happens before the lease exists
+	// and must not be counted (sampling before Acquire made this test flaky, #398).
+	ls, err := l.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	before := k.kills()
-	ls, _ := l.Acquire(ctx)
 	time.Sleep(40 * time.Millisecond)
 	if k.kills() != before {
 		t.Fatalf("killed %d more times while a lease was held", k.kills()-before)

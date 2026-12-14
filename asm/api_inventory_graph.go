@@ -21,9 +21,20 @@ type APIProjectionInput struct {
 }
 
 type APIProjectionOperation struct {
-	Identity   APIOperationIdentity
+	Identity APIOperationIdentity
+	// OriginID names the stored origin that serves the operation. The service ID is an opaque, separately keyed
+	// identifier, so it is only used as the origin when OriginID is empty (callers that key services by origin).
+	OriginID   string `json:",omitempty"`
 	SourceID   string
 	EvidenceID string
+}
+
+// originOf is the origin node an operation hangs off: OriginID when it is set, otherwise the service ID.
+func (o APIProjectionOperation) originOf() string {
+	if o.OriginID != "" {
+		return o.OriginID
+	}
+	return o.Identity.ServiceID
 }
 
 type APIProjectionParameter struct {
@@ -96,7 +107,7 @@ func BuildAPIInventoryGraph(in APIProjectionInput, selectedOperation string) (AP
 			!apiProjectionSource(o.SourceID, o.EvidenceID) {
 			return APIInventoryGraph{}, apiProjectionError()
 		}
-		if _, exists := origins[o.Identity.ServiceID]; !exists {
+		if _, exists := origins[o.originOf()]; !exists {
 			return APIInventoryGraph{}, apiProjectionError()
 		}
 		if _, exists := ops[id]; exists {
@@ -126,7 +137,7 @@ func BuildAPIInventoryGraph(in APIProjectionInput, selectedOperation string) (AP
 		if !exists {
 			return APIInventoryGraph{}, apiProjectionError()
 		}
-		originFilter = o.Identity.ServiceID
+		originFilter = o.originOf()
 	}
 	for id, origin := range origins {
 		if originFilter != "" && id != originFilter {
@@ -141,7 +152,7 @@ func BuildAPIInventoryGraph(in APIProjectionInput, selectedOperation string) (AP
 		}
 		o := op
 		g.Nodes = append(g.Nodes, APIGraphNode{ID: id, Kind: "operation", Operation: &o})
-		g.Edges = append(g.Edges, APIGraphEdge{From: op.Identity.ServiceID, To: id, Kind: "exposes"})
+		g.Edges = append(g.Edges, APIGraphEdge{From: op.originOf(), To: id, Kind: "exposes"})
 	}
 	for id, param := range params {
 		if selectedOperation != "" && param.Identity.OperationID != selectedOperation {
