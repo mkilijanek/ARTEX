@@ -752,6 +752,38 @@ after `5013` (checked with `git ls-tree origin/main db/migrations`).
   transaction. Run it right after `rollback-drop-5015.sql` and before `rollback-drop-5013.sql`; the others refuse while
   `5014` is recorded. The revisions and their digests stay. Tested by `TestMigrationAPIPartialReasonDropRecipeIsGuardedAndReversible`.
 
+### Migration 5019 (ASM API documented operation auth claims)
+
+`db/migrations/5019_asm_api_operation_claims.sql` (first line `-- downgrade-safe: yes: two new tables, ...`) adds the
+documented operation-level auth claims of the API inventory (issue #442, Refs #323, #314, #324):
+
+- `asm_api_operation_claims`: one row per `(schedule, source, revision, operation, claim_kind, claim_value)`. `fact_kind`
+  is `documented` only and `claim_kind` is `auth` only (CHECK); `claim_value` is one of the closed tokens `apiKey-header`,
+  `apiKey-query`, `apiKey-cookie`, `http-basic`, `http-bearer`, `http-other`, `oauth2`, `openIdConnect`, `mutualTLS`,
+  `none` (CHECK). Each row is one alternative of the operation's documented security. Scoped like `5013`: composite
+  foreign keys to the revision (with its fact kind, so an observed revision cannot carry one) and to the operation's
+  observation in that revision (so a claim names a member operation), both `ON DELETE CASCADE`, and a deferred one to
+  the schedule's operation. No scheme name, description, URL, scope or header name is stored.
+- `asm_api_operation_claim_changes`: the change of an operation's tokens against the previous revision of the source,
+  `kind = 'documented_changed'`, `added` a JSON array of 1 to 10 tokens. Additions only (#314 A11): there is no removed
+  column. A change is recorded only when both revisions carry operation claims.
+
+- **Downgrade-safe: yes.** A binary that does not ship `5019` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5019`; it ignores the tables. No existing table, column or constraint changes.
+- **Ledger.** Twenty-one rows after a start, ending with `5019`. The reference catalog has the two tables with their
+  constraints and indexes (94 tables).
+- **Digest.** A revision with operation claims is digested as `api-revision/v4`; without them the v2/v3 digest is
+  unchanged byte for byte, so revisions stored before `5019` replay as no-ops after the upgrade. The offline import's
+  revision id gains an auth section only when an operation carries a claim.
+- **Retention.** Pruning a revision's details deletes its operation claims and changes; the ledger row stays and replays.
+- **Drop recipe (destructive for the operation auth claims only).** `db/testdata/upgrade/rollback-drop-5019.sql` acts only
+  when `5019` is the newest fork migration under its shipped name and drops the two tables and the ledger row in one
+  transaction. Run it **first** of all the recipes (before `rollback-drop-5016.sql`); the others refuse while `5019` is
+  recorded. The API inventory, its schema claims and the revision ledger stay. Tested by
+  `TestMigrationAPIOperationClaimsDropRecipeIsGuardedAndReversible`.
+- **Number.** `5019` is provisional: the final number is assigned at merge (ADR 0022 C10) and may change; `5017` and
+  `5018` are taken by pull requests that merge before it.
+
 ### Migration 5016 (ASM run coverage manifest)
 
 `db/migrations/5016_asm_run_coverage.sql` (first line `-- downgrade-safe: yes: two new tables, ...`) adds
@@ -790,7 +822,7 @@ observed value or evidence content.
 - **Cascade.** Deleting a run or its schedule deletes its coverage and its total.
 - **Drop recipe (destructive for the coverage manifests only).** `db/testdata/upgrade/rollback-drop-5016.sql` acts only
   when `5016` is the newest fork migration under its shipped name and drops the two tables and the ledger row in one
-  transaction. Run it **first** of all the recipes (before `rollback-drop-5015.sql`); the others refuse while `5016` is
+  transaction. Run it right after `rollback-drop-5019.sql` and before `rollback-drop-5015.sql`; the others refuse while `5016` is
   recorded. Schedules, runs, artifacts and the API inventory stay. Tested by
   `TestMigrationASMRunCoverageDropRecipeIsGuardedAndReversible`.
 - **Number.** `5016` is the next free number after `5015` of the pull request that merges before it (ADR 0022 C10); it

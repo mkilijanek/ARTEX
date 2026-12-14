@@ -58,12 +58,12 @@ func dropBenchmarkMigrationIfRecorded(t *testing.T, d *DB) {
 func TestMigrationBenchmarkOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "bencholder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{benchmarkMigration: nil, apiInventoryMigration: nil, schemaClaimsMigration: nil, partialReasonMigration: nil, assetInventoryMigration: nil, runCoverageMigration: nil})
+	older := migrationSet(t, fstest.MapFS{benchmarkMigration: nil, apiInventoryMigration: nil, schemaClaimsMigration: nil, partialReasonMigration: nil, assetInventoryMigration: nil, runCoverageMigration: nil, operationClaimsMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5011", benchmarkMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5016")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5019")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	for _, tbl := range benchmarkTables {
@@ -148,7 +148,7 @@ func TestMigrationBenchmarkDropRecipeIsGuardedAndReversible(t *testing.T) {
 // Upgrade from the release before 5011: the tables are created empty and a second start changes nothing.
 func TestMigrationBenchmarkUpgradeCreatesEmptyTables(t *testing.T) {
 	tmp := migrationTemp(t, "benchupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{benchmarkMigration: nil, apiInventoryMigration: nil, schemaClaimsMigration: nil, partialReasonMigration: nil, assetInventoryMigration: nil, runCoverageMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{benchmarkMigration: nil, apiInventoryMigration: nil, schemaClaimsMigration: nil, partialReasonMigration: nil, assetInventoryMigration: nil, runCoverageMigration: nil, operationClaimsMigration: nil}))
 	startMigrated(t, tmp, embeddedMigrations())
 	conn := tmp.Conn(t)
 	for _, tbl := range benchmarkTables {

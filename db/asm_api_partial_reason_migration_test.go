@@ -66,12 +66,12 @@ func partialReasonColumnExists(t *testing.T, q *sql.DB) bool {
 func TestMigrationAPIPartialReasonOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "apireasonolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{partialReasonMigration: nil, assetInventoryMigration: nil, runCoverageMigration: nil})
+	older := migrationSet(t, fstest.MapFS{partialReasonMigration: nil, assetInventoryMigration: nil, runCoverageMigration: nil, operationClaimsMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5014", partialReasonMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5016") // 5015 and 5016 are on record too
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5019") // 5015, 5016 and 5019 are on record too
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	if !partialReasonColumnExists(t, conn) {
@@ -157,7 +157,7 @@ func TestMigrationAPIPartialReasonDropRecipeIsGuardedAndReversible(t *testing.T)
 // start changes nothing.
 func TestMigrationAPIPartialReasonUpgradeKeepsStoredRevisionsReplayable(t *testing.T) {
 	tmp := migrationTemp(t, "apireasonupg")
-	pre := migrationSet(t, fstest.MapFS{partialReasonMigration: nil, assetInventoryMigration: nil, runCoverageMigration: nil})
+	pre := migrationSet(t, fstest.MapFS{partialReasonMigration: nil, assetInventoryMigration: nil, runCoverageMigration: nil, operationClaimsMigration: nil})
 	startMigrated(t, tmp, pre)
 	conn := tmp.Conn(t)
 	if partialReasonColumnExists(t, conn) {
