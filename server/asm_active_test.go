@@ -72,6 +72,21 @@ func (w *asmWeb) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	w.mu.Unlock()
 	rw.Header().Set("Server", "fixture/1.0")
 	rw.Header().Set("Set-Cookie", "session=SECRET")
+	if mode == "api" { // a JSON API fixture with sentinels in a header value, a body key and body values
+		rw.Header().Set("X-Api-Token", asmAPISentinelHeader)
+		rw.Header().Set("Content-Type", "application/json; charset=utf-8")
+		switch r.URL.Path {
+		case "/":
+			_, _ = fmt.Fprint(rw, asmAPIFixtureBody)
+			return
+		case "/boom2":
+			rw.Header().Set("Content-Type", "application/problem+json")
+			rw.WriteHeader(http.StatusUnauthorized)
+			_, _ = fmt.Fprint(rw, `{"error":"`+asmAPISentinelValue+`"}`)
+			return
+		}
+		rw.Header().Del("Content-Type")
+	}
 	switch r.URL.Path {
 	case "/":
 		switch mode {
@@ -543,5 +558,176 @@ func TestASMActiveRateWaitTimeout(t *testing.T) {
 	out := a.mustOK(a.ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`)
 	if out["stopped_early"] != asm.ReasonRateWaitTimeout || out["complete"] != false {
 		t.Fatalf("scan %v", out)
+	}
+}
+
+// ---- interrupted calls (#331 S1) ---------------------------------------------------------------------------------
+
+// asmCutDial wraps the fixture dialer: once armed, the dial of addr announces itself with onCut and then waits until
+// the scan context is done, like a connect that is still in flight when the window closes or the run is stopped.
+type asmCutDial struct {
+	nf    *asmNetFix
+	addr  string
+	armed atomic.Bool
+	onCut func()
+}
+
+func (c *asmCutDial) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	if c.armed.Load() && addr == c.addr {
+		if c.onCut != nil {
+			c.onCut()
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return c.nf.dial(ctx, network, addr)
+}
+
+func (a *asmActive) openPorts(host string) []int {
+	a.t.Helper()
+	snap, err := asm.ParseSnapshot([]byte(a.assets()), nil)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	var out []int
+	for _, as := range snap.Assets {
+		if as.Key() == host {
+			for _, p := range as.Ports {
+				out = append(out, p.Port)
+			}
+		}
+	}
+	return out
+}
+
+func (a *asmActive) counters() asmCounters {
+	a.t.Helper()
+	r, err := a.s.m.pg.GetASMRun(context.Background(), a.run)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	return parseASMCounters(r.Counters)
+}
+
+func (a *asmActive) scanLines() []string {
+	var out []string
+	for _, l := range strings.Split(a.log(), "\n") {
+		if strings.Contains(l, "tool=asm_port_scan") {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// asmScannedOf reads x from "scanned=x/y" of an actions.log line.
+func asmScannedOf(t *testing.T, line string) (x, y int) {
+	t.Helper()
+	i := strings.Index(line, "scanned=")
+	if i < 0 {
+		t.Fatalf("no scanned= in %q", line)
+	}
+	if _, err := fmt.Sscanf(line[i:], "scanned=%d/%d", &x, &y); err != nil {
+		t.Fatalf("scanned= in %q: %v", line, err)
+	}
+	return x, y
+}
+
+// newASMCutScan builds a run whose host is already scanned once (ssh on 22 and http on 80 are known open), then arms
+// the dial of 22 to hang until the scan context is done.
+func newASMCutScan(t *testing.T) (*asmActive, *asmCutDial) {
+	a := newASMActive(t, "")
+	a.record("www.asm-t.example")
+	out := a.mustOK(a.ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`)
+	if out["complete"] != true {
+		t.Fatalf("first scan: %v", out)
+	}
+	if got := a.openPorts("www.asm-t.example"); !slices.Contains(got, 22) || !slices.Contains(got, 80) {
+		t.Fatalf("known ports after the first scan: %v", got)
+	}
+	cd := &asmCutDial{nf: a.nf, addr: "203.0.113.10:22"}
+	a.s.asmRT().dial = cd.dial
+	a.s.asmRT().connectTimeout = time.Minute // the cut must come from the context, not from the connect timeout
+	cd.armed.Store(true)
+	return a, cd
+}
+
+func TestASMInterruptedExecutingCallIsLogged(t *testing.T) {
+	a, _ := newASMCutScan(t)
+	before := a.counters()
+	// The run's deadline passes while the dial of port 22 is in flight.
+	ctx, cancel := context.WithTimeout(a.ctx, 2*time.Second)
+	defer cancel()
+	out, ref := a.call(ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`)
+	if ref != "" || out == nil { // the model still gets the result of the scan
+		t.Fatalf("result after the cut: %v %q", out, ref)
+	}
+	lines := a.scanLines()
+	if len(lines) != 2 {
+		t.Fatalf("want the first scan and one more line, got %q", lines)
+	}
+	cut := lines[1]
+	if !strings.Contains(cut, "tool=asm_port_scan interrupted WINDOW_CLOSED host=www.asm-t.example") {
+		t.Fatalf("line: %q", cut)
+	}
+	if x, y := asmScannedOf(t, cut); x >= y {
+		t.Fatalf("a cut scan reports %d/%d", x, y)
+	}
+	if strings.Contains(lines[0], "interrupted") {
+		t.Fatalf("the completed first call is marked interrupted: %q", lines[0])
+	}
+	after := a.counters()
+	if after["interrupted"] != 1 || after["interrupted"]-before["interrupted"] != 1 {
+		t.Fatalf("interrupted counter: %v", after)
+	}
+	if after["active_probes"]-before["active_probes"] != 1 || after["tool_calls"]-before["tool_calls"] != 1 {
+		t.Fatalf("counters moved by more than one call: before %v after %v", before, after)
+	}
+	if got := a.openPorts("www.asm-t.example"); !slices.Contains(got, 80) {
+		t.Fatalf("a port found before the cut was not stored: %v", got)
+	}
+}
+
+func TestASMPortScanCutDialKeepsKnownPort(t *testing.T) {
+	a, _ := newASMCutScan(t)
+	ctx, cancel := context.WithTimeout(a.ctx, 2*time.Second)
+	defer cancel()
+	a.mustOK(ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`)
+	if got := a.openPorts("www.asm-t.example"); !slices.Contains(got, 22) {
+		t.Fatalf("the known port 22 was dropped by a cut dial: %v", got)
+	}
+	lines := a.scanLines()
+	x, y := asmScannedOf(t, lines[len(lines)-1])
+	if x >= y {
+		t.Fatalf("scanned %d/%d: the cut dial counted as scanned", x, y)
+	}
+
+	// Contrast: a dial that really fails (not cut) still removes a port that is no longer open.
+	a.s.asmRT().dial = a.nf.dial
+	delete(a.nf.routes, "203.0.113.10:22")
+	out := a.mustOK(a.ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`)
+	if out["complete"] != true {
+		t.Fatalf("scan: %v", out)
+	}
+	if got := a.openPorts("www.asm-t.example"); slices.Contains(got, 22) {
+		t.Fatalf("a completed refused dial kept port 22: %v", got)
+	}
+}
+
+func TestASMScanNotCutIsNotInterrupted(t *testing.T) {
+	a := newASMActive(t, "")
+	a.record("www.asm-t.example")
+	// A deadline far away, never reached: the call completes and is an ordinary ok.
+	ctx, cancel := context.WithTimeout(a.ctx, time.Hour)
+	defer cancel()
+	a.mustOK(ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`)
+	// A context cancelled only after the call returned changes nothing.
+	cancel()
+	for _, l := range a.scanLines() {
+		if strings.Contains(l, "interrupted") || !strings.Contains(l, "tool=asm_port_scan ok ") {
+			t.Fatalf("line of a completed call: %q", l)
+		}
+	}
+	if c := a.counters(); c["interrupted"] != 0 || c["active_probes"] != 1 {
+		t.Fatalf("counters: %v", c)
 	}
 }
