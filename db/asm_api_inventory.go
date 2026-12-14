@@ -509,7 +509,17 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $
 	}
 	// The schema claims and their changes are written in the same transaction, after the parameter observations that
 	// their foreign key names.
-	schemaDiff, err := p.diffSchema(ctx, tx, prev)
+	schemaPrev := prev
+	if schemaPrev == nil && p.fact == asm.APISchemaFactObserved && len(p.claims) > 0 {
+		// An observation source that never had a complete revision (a scan is always partial) still records the growth of
+		// its observed type unions: the field-level diff is anchored on the newest earlier revision of the source whose
+		// details are kept. Observed changes are additive only, so a partial anchor never turns absence into removal; the
+		// membership diff above keeps its complete-only baseline.
+		if schemaPrev, err = loadAPIRevision(ctx, tx, in.ScheduleID, in.SourceID, false, in.RevisionID); err != nil {
+			return res, err
+		}
+	}
+	schemaDiff, err := p.diffSchema(ctx, tx, schemaPrev)
 	if err != nil {
 		return res, err
 	}
@@ -540,10 +550,18 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $
 
 // loadAPIBaseline rebuilds the latest complete revision of the source from the ledger, or nil.
 func loadAPIBaseline(ctx context.Context, tx *sql.Tx, schedule int64, source string) (*asm.APIRevision, error) {
+	return loadAPIRevision(ctx, tx, schedule, source, true, "")
+}
+
+// loadAPIRevision rebuilds the newest revision of the source other than exclude from the ledger, or nil: the newest
+// complete one when completeOnly, otherwise the newest complete or partial one whose details are kept.
+func loadAPIRevision(ctx context.Context, tx *sql.Tx, schedule int64, source string, completeOnly bool, exclude string) (*asm.APIRevision, error) {
 	v := asm.APIRevision{ScheduleID: schedule, SourceID: source}
 	var pruned sql.NullTime
 	err := tx.QueryRowContext(ctx, `SELECT revision_id, source_kind, scope_revision, parser_revision, policy_revision, coverage, details_pruned_at
-FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND coverage = 'complete' ORDER BY seq DESC LIMIT 1`, schedule, source).
+FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND revision_id <> $4
+  AND (coverage = 'complete' OR (NOT $3 AND coverage = 'partial' AND details_pruned_at IS NULL)) ORDER BY seq DESC LIMIT 1`,
+		schedule, source, completeOnly, exclude).
 		Scan(&v.RevisionID, &v.SourceKind, &v.ScopeRevision, &v.ParserRevision, &v.PolicyRevision, &v.Coverage, &pruned)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: observed schema claims from the ASM scan (#323 S4, Refs #314, Refs #328)
+
+- The scanner-side API inventory now stores the observed JSON types of every body field it keeps (the union seen in the
+  sample: null, boolean, number, string, object, array) and the media type of the response as observed claims
+  (`APIIngestParameter.Claims`, confidence `high`). Never a value; header names carry no claim. No new request.
+- The evidence reference of a scan observation is per observation (`run-<id>-<tool>-<12 hex of the revision id>`), the
+  same token actions.log prints. An observation without types keeps its pre-S4 revision id, so stored revisions replay.
+- An observation source with no complete revision (a scan is always partial) now records the growth of its observed
+  type unions (`type_added`, `type_union_changed`) against the newest earlier kept revision of the source; the
+  membership diff keeps its complete-only baseline, and nothing is ever removed.
+- Not stored yet: the reason a scan revision is partial (`body_truncated`, `body_redacted`, ...). It is keyed into the
+  revision id and logged, but `asm_api_source_revisions` has no column for it (needs a migration).
+
 ### Added: schema claims of the API inventory (#323, Refs #314)
 
 - Migration `5013_asm_api_schema_claims.sql` (downgrade-safe: yes): `asm_api_schema_claims` and `asm_api_claim_changes`,

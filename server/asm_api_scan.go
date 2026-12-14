@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"mime"
@@ -37,15 +38,25 @@ import (
 //   - a body cut by the read cap, invalid JSON or a redacted subtree makes no claim: the operation stays, the body
 //     parameters are omitted, and the revision is always "partial" (a scan never declares complete coverage, so its
 //     absence never means removal);
+//   - every body field carries its observed JSON types (null, boolean, number, string, object, array: the union seen
+//     in this sample) and the media type of the response as observed schema claims (issue 323, migration 5013), with
+//     the fixed confidence asmAPIClaimConfidence. A claim is a closed token, never a value;
+//   - the evidence reference of an observation is per observation: the run, the tool and a short suffix of the
+//     revision id, the same token actions.log prints;
 //   - ingestion never fails or changes a probe: an error is logged and counted.
 //
-// What the repository cannot carry yet (needs changes in the db layer of #320/#329, see the PR): the observed JSON
-// types of a field, the reason a source is partial (truncated, budget, out of scope) and a per-observation evidence id.
+// What the repository still cannot carry (no column for it in migrations 5012/5013, needs a migration): the reason a
+// revision is partial (the note: body_truncated, body_redacted, body_unparsed, ...). It is keyed into the revision id
+// and printed in actions.log next to the evidence reference, but it is not stored as a column.
 
 const (
 	asmAPIParserRevision = "asm-observed-json-v1"
 	asmAPIPolicyRevision = "asm-existing-observations-v1"
 	asmAPIMaxBodyFields  = 500
+	// asmAPIClaimConfidence is the confidence (issue 323, D3) of an observed claim: the type or media type was read
+	// directly from a complete, parsed sample, so the claim is certain for that sample. It says nothing about other
+	// responses; the union over revisions is the aggregation's job.
+	asmAPIClaimConfidence = "high"
 )
 
 // asmAPIHeaderNames is the allow list of response header names that are kept as parameters (names only).
@@ -128,7 +139,10 @@ type asmAPIObservation struct {
 	origin asm.APIOriginIdentity
 	op     asm.APIOperationIdentity
 	params []asm.APIParameterIdentity
-	note   string
+	// types[i] are the observed JSON types of params[i] (body fields only; nil for a header name).
+	types [][]string
+	media string
+	note  string
 }
 
 // asmAPIExtract turns one response of a server-built request URL into an observation, or reports why none was made.
@@ -167,12 +181,13 @@ func asmAPIExtract(ctx context.Context, scheduleID int64, host string, u *url.UR
 	if err != nil {
 		return nil, "unsafe_path"
 	}
-	obs := &asmAPIObservation{origin: origin, op: op}
+	obs := &asmAPIObservation{origin: origin, op: op, media: media}
 	selector := strconv.Itoa(resp.Status)
 	for _, name := range asmAPIHeaderNames {
 		if resp.Header.Get(name) != "" {
 			obs.params = append(obs.params, asm.APIParameterIdentity{ScheduleID: scheduleID, OperationID: opID, Direction: "response",
 				ResponseSelector: selector, Location: "header", Name: name})
+			obs.types = append(obs.types, nil)
 		}
 	}
 	switch {
@@ -196,6 +211,7 @@ func asmAPIExtract(ctx context.Context, scheduleID int64, host string, u *url.UR
 		for _, f := range fields {
 			obs.params = append(obs.params, asm.APIParameterIdentity{ScheduleID: scheduleID, OperationID: opID, Direction: "response",
 				ResponseSelector: selector, Location: "body", MediaType: media, BodyPath: f.Path})
+			obs.types = append(obs.types, append([]string(nil), f.Types...))
 		}
 	}
 	if obs.note == "" {
@@ -223,6 +239,31 @@ func (s *Server) asmRecordAPI(ctx context.Context, ses *asmSession, tool, host s
 		return "api_inventory=skipped(no_scope)", nil
 	}
 	ids := make([]string, 0, len(obs.params))
+	types := map[string][]string{}
+	params := make([]db.APIIngestParameter, 0, len(obs.params))
+	for i, p := range obs.params {
+		id, err := asm.APIParameterKey(p)
+		if err != nil {
+			continue // not representable: omitted, never guessed
+		}
+		ids = append(ids, id)
+		ip := db.APIIngestParameter{Identity: p}
+		if len(obs.types[i]) > 0 {
+			types[id] = obs.types[i]
+			for _, t := range obs.types[i] {
+				ip.Claims = append(ip.Claims, db.APIIngestClaim{Kind: asm.APISchemaKindType, Value: t, Confidence: asmAPIClaimConfidence})
+			}
+			ip.Claims = append(ip.Claims, db.APIIngestClaim{Kind: asm.APISchemaKindMediaType, Value: obs.media, Confidence: asmAPIClaimConfidence})
+		}
+		params = append(params, ip)
+	}
+	sort.Strings(ids)
+	// The revision id names the run and the content, so a restart or replay of the same observation is a no-op and a
+	// different observation of the same run is another revision, never a conflict.
+	rid, err := asmAPIRevisionID(ses.run.ID, opID, ids, types, note)
+	if err != nil {
+		return "api_inventory=skipped(bad_revision_key)", nil
+	}
 	in := db.APIRevisionInput{
 		ScheduleID: ses.sched.ID, SourceKind: "observation", Coverage: "partial",
 		SourceID:       "scan-" + org.ID,
@@ -230,24 +271,14 @@ func (s *Server) asmRecordAPI(ctx context.Context, ses *asmSession, tool, host s
 		ParserRevision: asmAPIParserRevision, PolicyRevision: asmAPIPolicyRevision,
 		RunID: &ses.run.ID, ObservedAt: s.asmRT().clock.Now().UTC(),
 	}
-	evidence := fmt.Sprintf("run-%d-%s", ses.run.ID, tool)
-	in.Operations = []db.APIIngestOperation{{Identity: obs.op, Origin: &obs.origin, EvidenceRef: evidence}}
-	for _, p := range obs.params {
-		id, err := asm.APIParameterKey(p)
-		if err != nil {
-			continue // not representable: omitted, never guessed
-		}
-		ids = append(ids, id)
-		in.Parameters = append(in.Parameters, db.APIIngestParameter{Identity: p, EvidenceRef: evidence})
-	}
-	sort.Strings(ids)
-	// The revision id names the run and the content, so a restart or replay of the same observation is a no-op and a
-	// different observation of the same run is another revision, never a conflict.
-	rid, err := asmAPIRevisionID(ses.run.ID, opID, ids, note)
-	if err != nil {
-		return "api_inventory=skipped(bad_revision_key)", nil
-	}
 	in.RevisionID = rid
+	// One evidence reference per observation: the run, the tool and the tail of the revision id (opaque hex).
+	evidence := fmt.Sprintf("run-%d-%s-%s", ses.run.ID, tool, rid[len(rid)-asmAPIEvidenceSuffix:])
+	in.Operations = []db.APIIngestOperation{{Identity: obs.op, Origin: &obs.origin, EvidenceRef: evidence}}
+	for i := range params {
+		params[i].EvidenceRef = evidence
+	}
+	in.Parameters = params
 	res, err := s.m.pg.IngestAPIRevision(ctx, in)
 	if err != nil {
 		log.Printf("[asm] run=%d api inventory: %v", ses.run.ID, err)
@@ -259,11 +290,36 @@ func (s *Server) asmRecordAPI(ctx context.Context, ses *asmSession, tool, host s
 	return fmt.Sprintf("api_inventory=partial params=%d note=%s evidence=%s", len(in.Parameters), note, evidence), asmCounters{"api_observations": 1}
 }
 
+const asmAPIEvidenceSuffix = 12
+
+// asmAPIObservedTypes is the closed set of JSON types the extractor reports; nothing else is keyed or claimed.
+var asmAPIObservedTypes = map[string]bool{"null": true, "boolean": true, "number": true, "string": true, "object": true, "array": true}
+
+var errASMAPIType = errors.New("not an observed JSON type")
+
 // asmAPIRevisionID is the revision id of one observation: the run and the content, so a replay of the same observation
 // is a no-op and a different observation of the same run is another revision. Only the opaque operation key, the sorted
-// opaque parameter keys and the fixed note token are keyed; no observed value can reach the id.
-func asmAPIRevisionID(runID int64, opID string, sortedIDs []string, note string) (string, error) {
-	members := append(append([]string{opID, "params"}, sortedIDs...), "note", note)
+// opaque parameter keys, the closed observed type tokens of those parameters and the fixed note token are keyed; no
+// observed value can reach the id. An observation without types keys exactly as before the types were carried, so a
+// stored revision of an older binary replays as a no-op. The media type needs no member: it is part of the parameter key.
+func asmAPIRevisionID(runID int64, opID string, sortedIDs []string, types map[string][]string, note string) (string, error) {
+	members := append([]string{opID, "params"}, sortedIDs...)
+	if len(types) > 0 {
+		members = append(members, "types")
+		for _, id := range sortedIDs {
+			if t := types[id]; len(t) > 0 {
+				ts := append([]string(nil), t...)
+				sort.Strings(ts)
+				for _, v := range ts {
+					if !asmAPIObservedTypes[v] {
+						return "", fmt.Errorf("asm api inventory: %w", errASMAPIType)
+					}
+				}
+				members = append(members, id, "t_"+strings.Join(ts, "_"))
+			}
+		}
+	}
+	members = append(members, "note", note)
 	k, err := asm.APIRevisionContentKey("scan", members...)
 	if err != nil {
 		return "", err

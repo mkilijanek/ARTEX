@@ -318,30 +318,52 @@ func TestASMAPIScanLifecycleE2E(t *testing.T) {
 func TestASMAPIRevisionIDKeysIdentityOnly(t *testing.T) {
 	op := strings.Repeat("a", 64)
 	p1, p2 := strings.Repeat("b", 64), strings.Repeat("c", 64)
-	a, err := asmAPIRevisionID(7, op, []string{p1, p2}, "ok")
+	a, err := asmAPIRevisionID(7, op, []string{p1, p2}, nil, "ok")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if b, _ := asmAPIRevisionID(7, op, []string{p1, p2}, "ok"); a != b {
+	if b, _ := asmAPIRevisionID(7, op, []string{p1, p2}, nil, "ok"); a != b {
 		t.Fatal("same observation of the same run must give the same id (replay no-op)")
 	}
 	for name, got := range map[string][2]any{
 		"other params": {[]string{p1}, "ok"}, "other note": {[]string{p1, p2}, "body_redacted"},
 	} {
-		id, err := asmAPIRevisionID(7, op, got[0].([]string), got[1].(string))
+		id, err := asmAPIRevisionID(7, op, got[0].([]string), nil, got[1].(string))
 		if err != nil || id == a {
 			t.Errorf("%s: distinct observation must be a new revision (%q, %v)", name, id, err)
 		}
 	}
-	if id, _ := asmAPIRevisionID(8, op, []string{p1, p2}, "ok"); id == a {
+	if id, _ := asmAPIRevisionID(8, op, []string{p1, p2}, nil, "ok"); id == a {
 		t.Error("another run shares the id")
+	}
+	// An observation without types keys exactly as before types were carried (issue 323 S4), so a stored revision of an
+	// older binary replays as a no-op; observed types are keyed, in any order, and other types are another revision.
+	k, err := asm.APIRevisionContentKey("scan", op, "params", p1, p2, "note", "ok")
+	if err != nil || a != "r7-"+k[:40] {
+		t.Errorf("an observation without types changed its id: %q vs %q (%v)", a, "r7-"+k[:40], err)
+	}
+	if id, _ := asmAPIRevisionID(7, op, []string{p1, p2}, map[string][]string{}, "ok"); id != a {
+		t.Error("an empty type map changed the id")
+	}
+	t1, _ := asmAPIRevisionID(7, op, []string{p1, p2}, map[string][]string{p1: {"number", "string"}}, "ok")
+	t2, _ := asmAPIRevisionID(7, op, []string{p1, p2}, map[string][]string{p1: {"string", "number"}}, "ok")
+	t3, _ := asmAPIRevisionID(7, op, []string{p1, p2}, map[string][]string{p1: {"string"}}, "ok")
+	t4, _ := asmAPIRevisionID(7, op, []string{p1, p2}, map[string][]string{p2: {"number", "string"}}, "ok")
+	if t1 == "" || t1 != t2 || t1 == a || t1 == t3 || t1 == t4 {
+		t.Errorf("type keying: %q %q %q %q (untyped %q)", t1, t2, t3, t4, a)
+	}
+	// A type token that is not a closed JSON type is refused, never keyed.
+	for _, v := range []string{"Bearer x", "password", "integer"} {
+		if _, err := asmAPIRevisionID(7, op, []string{p1}, map[string][]string{p1: {v}}, "ok"); err == nil {
+			t.Errorf("%q reached the revision id as a type", v)
+		}
 	}
 	// An observed value (a header value, a body value, a token) is not an identity key and is refused, never keyed.
 	for _, v := range []string{"Bearer eyJhbGciOi.abc", "password=hunter2", "user@example.com"} {
-		if _, err := asmAPIRevisionID(7, op, []string{p1}, v); err == nil {
+		if _, err := asmAPIRevisionID(7, op, []string{p1}, nil, v); err == nil {
 			t.Errorf("observed value %q reached the revision id", v)
 		}
-		if _, err := asmAPIRevisionID(7, op, []string{v}, "ok"); err == nil {
+		if _, err := asmAPIRevisionID(7, op, []string{v}, nil, "ok"); err == nil {
 			t.Errorf("observed value %q reached the revision id as a parameter key", v)
 		}
 	}
