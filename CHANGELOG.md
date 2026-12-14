@@ -24,6 +24,18 @@ All notable changes to this project are documented in this file. The format is b
   New counter `api_observations`. Replaying the same observation in a run is a no-op.
 - Not yet: declared metadata discovery (A22), observed JSON types, per-source stop reasons, request-side parameters.
 
+### Added: bounded offline OpenAPI 3.0/3.1 structural normalization (issue 321, part of issue 314)
+
+- New pure-Go `asm.NormalizeOfflineOpenAPI`: strict bounded JSON (bytes, depth, nodes, duplicate keys, trailing data,
+  UTF-8) to a deterministic, declared-only result with operation and parameter IDs from `APIOperationKey` and
+  `APIParameterKey`, path/operation parameter override, request body and response (status selector, media type, headers)
+  structure, typed nested property and array nodes with requiredness, and bounded local `$ref` resolution with cycle,
+  depth and count limits. Compositions and unsupported keywords are `partial`/`unknown`, never flattened. External
+  references, servers, examples, defaults, descriptions, security data and vendor extensions are never fetched or
+  copied; omissions are reported in an explicit coverage block. No DB, no network, no stored documents.
+- An import over any budget or identity ceiling is rejected atomically by default (`RejectOnBudget`, #314 MVP policy);
+  truncate-with-coverage is an explicit opt-out, never a fallback.
+
 ### Added: durable, schedule-scoped API inventory and source revision ledger (#320, Refs #314, Refs #328)
 
 - Migration `5012_asm_api_inventory.sql` (downgrade-safe: yes): `asm_api_origins`, `asm_api_operations`,
