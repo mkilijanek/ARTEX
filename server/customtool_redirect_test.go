@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/mkilijanek/artex/agent"
@@ -78,7 +80,10 @@ func newCredLab(t *testing.T, addr string, useTLS bool) *credLab {
 // newCredLabPair starts two plain labs on the same port, one on each address. The port is
 // chosen by the kernel for the first address; when the second address already has that port
 // taken by another process (seen on a shared CI runner: "bind: address already in use"), the
-// pair is retried on a fresh port instead of failing the test.
+// pair is retried on a fresh port instead of failing the test. Only EADDRINUSE is retried (bounded, 20 tries); any
+// other error fails at once. Both listeners stay owned from bind to Close: the first port is assigned by the OS and
+// held while the second address is bound, so there is no select-then-bind window on the first address. The two
+// addresses must share one port, which the OS cannot assign atomically; that is why the second bind can collide.
 func newCredLabPair(t *testing.T, first, second string) (*credLab, *credLab) {
 	t.Helper()
 	var lastErr error
@@ -90,8 +95,11 @@ func newCredLabPair(t *testing.T, first, second string) (*credLab, *credLab) {
 		_, port, _ := net.SplitHostPort(ln1.Addr().String())
 		ln2, err := net.Listen("tcp", net.JoinHostPort(second, port))
 		if err != nil {
-			lastErr = err
 			ln1.Close()
+			if !errors.Is(err, syscall.EADDRINUSE) {
+				t.Fatalf("lab listen %s:%s: %v", second, port, err)
+			}
+			lastErr = err
 			continue
 		}
 		return newCredLabOn(t, ln1, false), newCredLabOn(t, ln2, false)
