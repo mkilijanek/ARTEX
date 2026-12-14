@@ -26,7 +26,7 @@ import (
 //     webhooks, security data and vendor extensions are inert (the normalizer never copies them), and the origin mapping
 //     is checked against the schedule's scope offline (no DNS);
 //   - the raw document is never stored, logged or hashed: the revision id keys only the opaque identity keys of the
-//     normalized result and fixed tokens, so a low-entropy secret in the document cannot be confirmed from it;
+//     normalized result, fixed tokens and closed claim tokens (types, requiredness, flags), so a low-entropy secret in the document cannot be confirmed from it;
 //   - documented facts only: SourceKind "specification" writes the documented_* columns and fact_kind "documented"; the
 //     observed side is never touched;
 //   - coverage is always "partial": a declared document never proves the live API complete, so an import never produces a
@@ -34,13 +34,35 @@ import (
 //   - provenance: the source id names the import source of the mapped origin, the revision id names the normalized
 //     content, the parser revision is asm.OfflineOpenAPIParserVersion (spelled as an opaque id).
 //
-// What the repository cannot carry yet (no column in migration 5012): the declared types, requiredness and the
-// complete/partial/unknown status of a parameter or schema node, and the omission manifest of the import.
+// Documented schema claims (issue 323, migration 5013, gap G2 of #325/#328): every parameter or body node whose normalized
+// status is "complete" carries what the document declares about it as documented claims (asmImportClaims):
+//   - type: each declared type of the node (the normalizer's closed set);
+//   - constraint "nullable": the node is declared nullable (a presence flag, never a value);
+//   - requiredness: "required" for a parameter, response header or request body declared required; for a property,
+//     "required" or "optional" from the parent object's required list, only when the parent node is complete as well
+//     (a malformed list makes the parent partial). A parameter, header or request body that is not declared required
+//     gets no requiredness claim: the normalizer reads a malformed "required" as false, so false is not proof of
+//     "optional". A body root and an array item have no requiredness of their own and get none;
+//   - media_type: the media type of a body node (already part of its parameter key).
+//
+// A partial or unknown node gets no claim at all: a claim is never a guess. Every claim is checked by the claim model before
+// it is attached, and a claim the model refuses is dropped (the parameter stays). Examples, defaults, enum members,
+// patterns and bounds are never claimed; the normalizer does not carry formats or constraint bounds yet. A result with more
+// claims than one revision may hold (asmImportMaxClaims) is imported without claims, never with a truncated set.
+//
+// What the repository cannot carry yet: the complete/partial/unknown status of a parameter or schema node and the omission
+// manifest of the import.
 
 const (
 	asmImportPolicyRevision = "asm-offline-openapi-import-v1"
 	// asmImportTimeout is the #314 initial import deadline (normalization and ingest).
 	asmImportTimeout = 10 * time.Second
+	// asmImportClaimConfidence is the confidence (issue 323, D3) of a documented claim: the claim restates exactly what the
+	// approved document declares for a node the normalizer read completely. It says nothing about the live API; that is
+	// the fact "documented", not the confidence.
+	asmImportClaimConfidence = "high"
+	// asmImportMaxClaims is the claim limit of one revision in the repository (db apiMaxClaimsPerRevision).
+	asmImportMaxClaims = 40000
 )
 
 // Errors of the import. None of them echoes document content.
@@ -143,7 +165,7 @@ func asmImportRevision(res asm.OfflineOpenAPIResult, mapping asm.APIOriginIdenti
 		ScopeRevision: scopeRev, ParserRevision: asmImportParserRevision(res.ParserVersion), PolicyRevision: asmImportPolicyRevision, ObservedAt: now}
 	seen := map[string]bool{}
 	var opIDs, paramIDs []string
-	addParam := func(id string, p asm.APIParameterIdentity) error {
+	addParam := func(id string, p asm.APIParameterIdentity, claims []db.APIIngestClaim) error {
 		key, err := asm.APIParameterKey(p)
 		if err != nil || key != id {
 			return errors.New("parameter identity mismatch")
@@ -153,20 +175,46 @@ func asmImportRevision(res asm.OfflineOpenAPIResult, mapping asm.APIOriginIdenti
 		}
 		seen[key] = true
 		paramIDs = append(paramIDs, key)
-		in.Parameters = append(in.Parameters, db.APIIngestParameter{Identity: p})
+		in.Parameters = append(in.Parameters, db.APIIngestParameter{Identity: p, Claims: claims})
 		return nil
 	}
-	addBodies := func(base asm.APIParameterIdentity, bodies []asm.OfflineOpenAPIBody) error {
+	addBodies := func(base asm.APIParameterIdentity, bodies []asm.OfflineOpenAPIBody, rootRequired bool) error {
 		for _, b := range bodies {
+			byPath := make(map[string]asm.OfflineOpenAPISchemaNode, len(b.Nodes))
+			for _, n := range b.Nodes {
+				byPath[asmImportPathKey(n.Path)] = n
+			}
 			for _, n := range b.Nodes {
 				p := base
 				p.Location, p.MediaType, p.BodyPath = "body", b.MediaType, n.Path
-				if err := addParam(n.ID, p); err != nil {
+				req := ""
+				switch {
+				case len(n.Path) == 0:
+					if rootRequired {
+						req = asm.APISchemaRequired
+					}
+				case n.Path[len(n.Path)-1].Kind == "property":
+					// The requiredness of a property is a statement of its parent object's required list.
+					if parent, ok := byPath[asmImportPathKey(n.Path[:len(n.Path)-1])]; ok && parent.Status == asm.OfflineOpenAPIComplete {
+						req = asm.APISchemaOptional
+						if n.Required {
+							req = asm.APISchemaRequired
+						}
+					}
+				}
+				if err := addParam(n.ID, p, asmImportClaims(n, req, b.MediaType)); err != nil {
 					return err
 				}
 			}
 		}
 		return nil
+	}
+	paramClaims := func(q asm.OfflineOpenAPIParameter) []db.APIIngestClaim {
+		req := ""
+		if q.Required {
+			req = asm.APISchemaRequired
+		}
+		return asmImportClaims(q.Schema, req, "")
 	}
 	origin := mapping
 	for _, op := range res.Operations {
@@ -179,28 +227,43 @@ func asmImportRevision(res asm.OfflineOpenAPIResult, mapping asm.APIOriginIdenti
 		opIDs = append(opIDs, key)
 		in.Operations = append(in.Operations, db.APIIngestOperation{Identity: ident, Origin: &origin})
 		for _, p := range op.Parameters {
-			if err := addParam(p.ID, asm.APIParameterIdentity{ScheduleID: sid, OperationID: key, Direction: "request", Location: p.Location, Name: p.Name}); err != nil {
+			if err := addParam(p.ID, asm.APIParameterIdentity{ScheduleID: sid, OperationID: key, Direction: "request", Location: p.Location, Name: p.Name},
+				paramClaims(p)); err != nil {
 				return db.APIRevisionInput{}, err
 			}
 		}
-		if op.RequestBody != nil {
-			if err := addBodies(asm.APIParameterIdentity{ScheduleID: sid, OperationID: key, Direction: "request"}, op.RequestBody.Bodies); err != nil {
+		if rb := op.RequestBody; rb != nil {
+			rootRequired := rb.Required && rb.Status == asm.OfflineOpenAPIComplete
+			if err := addBodies(asm.APIParameterIdentity{ScheduleID: sid, OperationID: key, Direction: "request"}, rb.Bodies, rootRequired); err != nil {
 				return db.APIRevisionInput{}, err
 			}
 		}
 		for _, r := range op.Responses {
 			for _, h := range r.Headers {
 				if err := addParam(h.ID, asm.APIParameterIdentity{ScheduleID: sid, OperationID: key, Direction: "response", ResponseSelector: r.Selector,
-					Location: "header", Name: h.Name}); err != nil {
+					Location: "header", Name: h.Name}, paramClaims(h)); err != nil {
 					return db.APIRevisionInput{}, err
 				}
 			}
-			if err := addBodies(asm.APIParameterIdentity{ScheduleID: sid, OperationID: key, Direction: "response", ResponseSelector: r.Selector}, r.Bodies); err != nil {
+			if err := addBodies(asm.APIParameterIdentity{ScheduleID: sid, OperationID: key, Direction: "response", ResponseSelector: r.Selector}, r.Bodies, false); err != nil {
 				return db.APIRevisionInput{}, err
 			}
 		}
 	}
-	rid, err := asmImportRevisionID(org.ID, scopeRev, in.ParserRevision, opIDs, paramIDs)
+	// Claims are all or nothing: a result over the repository's claim limit is imported without claims, never truncated.
+	n := 0
+	for _, p := range in.Parameters {
+		n += len(p.Claims)
+	}
+	claims := map[string][]db.APIIngestClaim{}
+	for i := range in.Parameters {
+		if n > asmImportMaxClaims {
+			in.Parameters[i].Claims = nil
+		} else if len(in.Parameters[i].Claims) > 0 {
+			claims[paramIDs[i]] = in.Parameters[i].Claims
+		}
+	}
+	rid, err := asmImportRevisionID(org.ID, scopeRev, in.ParserRevision, opIDs, paramIDs, claims)
 	if err != nil {
 		return db.APIRevisionInput{}, err
 	}
@@ -212,6 +275,73 @@ func asmImportRevision(res asm.OfflineOpenAPIResult, mapping asm.APIOriginIdenti
 		in.Parameters[i].EvidenceRef = rid
 	}
 	return in, nil
+}
+
+// asmImportClaims are the documented claims of one normalized node: its declared types, the nullable flag, the given
+// requiredness ("" for none) and the given media type ("" for none). A node that is not complete has none. A claim the
+// claim model refuses is dropped.
+func asmImportClaims(n asm.OfflineOpenAPISchemaNode, requiredness, media string) []db.APIIngestClaim {
+	if n.Status != asm.OfflineOpenAPIComplete {
+		return nil
+	}
+	var cand []db.APIIngestClaim
+	for _, t := range n.Types {
+		cand = append(cand, db.APIIngestClaim{Kind: asm.APISchemaKindType, Value: t})
+	}
+	if n.Nullable {
+		cand = append(cand, db.APIIngestClaim{Kind: asm.APISchemaKindConstraint, Value: "nullable"})
+	}
+	if requiredness != "" {
+		cand = append(cand, db.APIIngestClaim{Kind: asm.APISchemaKindRequiredness, Value: requiredness})
+	}
+	if media != "" {
+		cand = append(cand, db.APIIngestClaim{Kind: asm.APISchemaKindMediaType, Value: media})
+	}
+	var out []db.APIIngestClaim
+	for _, c := range cand {
+		c.Confidence = asmImportClaimConfidence
+		if asmImportClaimOK(c) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// asmImportClaimOK reports whether c is a valid documented claim, by the claim model's own rules.
+func asmImportClaimOK(c db.APIIngestClaim) bool {
+	_, err := asm.AggregateAPISchemaClaims([]asm.APISchemaClaim{{ParameterID: strings.Repeat("0", 64), Fact: asm.APISchemaFactDocumented,
+		Kind: c.Kind, Value: c.Value, Confidence: c.Confidence, SourceID: "import", RevisionID: "probe", ObservedAt: time.Unix(1, 0).UTC()}})
+	return c.Value != "" && err == nil
+}
+
+// asmImportClaimToken spells a keyed claim as a revision key member. Only closed tokens are keyed (types, requiredness
+// and presence flags); the media type is not keyed, it is part of the parameter key. ok is false for anything else.
+func asmImportClaimToken(c db.APIIngestClaim) (string, bool) {
+	prefix := map[string]string{asm.APISchemaKindType: "t_", asm.APISchemaKindRequiredness: "r_", asm.APISchemaKindConstraint: "c_"}[c.Kind]
+	if c.Kind == asm.APISchemaKindMediaType {
+		return "", true
+	}
+	if prefix == "" {
+		return "", false
+	}
+	for i := 0; i < len(c.Value); i++ {
+		if ch := c.Value[i]; !(ch >= 'a' && ch <= 'z') {
+			return "", false
+		}
+	}
+	return prefix + c.Value, true
+}
+
+// asmImportPathKey is a map key of a schema path.
+func asmImportPathKey(p []asm.APIPathSegment) string {
+	var sb strings.Builder
+	for _, s := range p {
+		sb.WriteString(s.Kind)
+		sb.WriteByte(0)
+		sb.WriteString(s.Name)
+		sb.WriteByte(0)
+	}
+	return sb.String()
 }
 
 // asmImportParserRevision spells the normalizer's parser version ("offline-openapi/1") as the opaque id the ledger
@@ -239,13 +369,38 @@ func asmImportToken(s string) string {
 // (spelled as tokens) and the sorted opaque keys of the operations and parameters. It covers every input of the
 // repository's content digest, so the same normalized content is a replay and other content (or another scope or parser)
 // is another revision, never a conflict. No document byte reaches it.
-func asmImportRevisionID(originID, scopeRev, parser string, opIDs, paramIDs []string) (string, error) {
+//
+// The claims (by parameter id) are keyed too, because they are part of the repository's content digest: two documents
+// that differ only in a declared type are two revisions, never a conflict. A result without claims keys exactly as before
+// claims were carried, so a revision stored by an older binary replays as a no-op; a revision of an older binary whose
+// document now yields claims is another revision of the same source (with the claims), never a conflict.
+func asmImportRevisionID(originID, scopeRev, parser string, opIDs, paramIDs []string, claims map[string][]db.APIIngestClaim) (string, error) {
 	ops := append([]string(nil), opIDs...)
 	params := append([]string(nil), paramIDs...)
 	sort.Strings(ops)
 	sort.Strings(params)
 	members := append([]string{"origin", originID, "scope", scopeRev, "parser", asmImportToken(parser), "policy", asmImportToken(asmImportPolicyRevision), "ops"}, ops...)
 	members = append(append(members, "params"), params...)
+	if len(claims) > 0 {
+		members = append(members, "claims")
+		for _, id := range params {
+			var toks []string
+			for _, c := range claims[id] {
+				tok, ok := asmImportClaimToken(c)
+				if !ok {
+					return "", errors.New("claim not keyable")
+				}
+				if tok != "" {
+					toks = append(toks, tok)
+				}
+			}
+			if len(toks) == 0 {
+				continue
+			}
+			sort.Strings(toks)
+			members = append(append(members, id), toks...)
+		}
+	}
 	k, err := asm.APIRevisionContentKey("offline_import", members...)
 	if err != nil {
 		return "", err
