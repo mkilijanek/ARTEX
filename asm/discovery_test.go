@@ -44,10 +44,32 @@ func testDiscoveryScope() *Scope {
 	}
 }
 
+// testScheduleID is the schedule of testQueue and of the endpoints of testEndpoint.
+const testScheduleID = 7
+
+// testEndpoint is the endpoint identity (#382) of ip:port over TCP of the asset www.example.test of testScheduleID,
+// with an optional virtual host.
+func testEndpoint(t *testing.T, ip string, port int, vhost string) EndpointIdentity {
+	t.Helper()
+	ak, err := AssetKey(testScheduleID, "www.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return EndpointIdentity{ScheduleID: testScheduleID, AssetKey: ak, IP: netip.MustParseAddr(ip), Port: port, Transport: "tcp", VHost: vhost}
+}
+
+// testProbe is an endpoint_probe item of testEndpoint(ip, port, vhost) at the given depth, without a Target (the queue
+// derives it).
+func testProbe(t *testing.T, ip string, port int, vhost string, depth int) WorkItem {
+	t.Helper()
+	return WorkItem{Kind: WorkEndpointProbe, Endpoint: testEndpoint(t, ip, port, vhost), Depth: depth}
+}
+
 func testQueue(t *testing.T, maxItems, maxDepth int) (*DiscoveryQueue, *testClassifier) {
 	t.Helper()
 	c := &testClassifier{}
 	q, err := NewDiscoveryQueue(DiscoveryOptions{
+		ScheduleID:  testScheduleID,
 		Limits:      Limits{RunMaxToolCalls: maxItems},
 		MaxDepth:    maxDepth,
 		SeedDomains: testDiscoveryScope().SeedDomains,
@@ -111,8 +133,8 @@ func TestDiscoveryQueueOrderIsDeterministic(t *testing.T) {
 	items := append(SeedDiscovery(testDiscoveryScope()),
 		WorkItem{Kind: WorkDNSResolve, Target: "www.example.test", Origin: "ct_names:example.test", Depth: 2},
 		WorkItem{Kind: WorkDNSResolve, Target: "api.example.test", Origin: "ct_names:example.test", Depth: 2},
-		WorkItem{Kind: WorkEndpointProbe, Target: "192.0.2.10:443", Origin: "dns_resolve:www.example.test", Depth: 3},
-		WorkItem{Kind: WorkEndpointProbe, Target: "192.0.2.10:80", Origin: "dns_resolve:www.example.test", Depth: 3},
+		WorkItem{Kind: WorkEndpointProbe, Target: "192.0.2.10:443", Origin: "dns_resolve:www.example.test", Depth: 3, Endpoint: testEndpoint(t, "192.0.2.10", 443, "")},
+		WorkItem{Kind: WorkEndpointProbe, Target: "192.0.2.10:80", Origin: "dns_resolve:www.example.test", Depth: 3, Endpoint: testEndpoint(t, "192.0.2.10", 80, "")},
 	)
 	var first []WorkItem
 	rng := rand.New(rand.NewSource(1))
@@ -134,7 +156,8 @@ func TestDiscoveryQueueOrderIsDeterministic(t *testing.T) {
 	}
 	for i := 1; i < len(first); i++ {
 		a, b := first[i-1], first[i]
-		if a.Depth > b.Depth || a.Depth == b.Depth && a.Key() >= b.Key() {
+		// Within a depth: kind, then target (an endpoint_probe key is a digest, so the order is not the key order).
+		if a.Depth > b.Depth || a.Depth == b.Depth && !workLess(a, b) {
 			t.Errorf("items %d and %d out of order: %v then %v", i-1, i, a, b)
 		}
 	}
@@ -183,16 +206,16 @@ func TestDiscoveryQueueDuplicatesIgnored(t *testing.T) {
 		t.Errorf("a re-push after Next: %v %q, want %s", ok, reason, PushDuplicate)
 	}
 	mustPush(t, q, WorkItem{Kind: WorkSeedDomain, Target: "www.example.test"})
-	if ok, _ := q.Push(WorkItem{Kind: WorkEndpointProbe, Target: "[2001:db8::1]:443", Depth: 1}); !ok {
-		t.Fatal("endpoint refused")
+	if ok, reason := q.Push(WorkItem{Kind: WorkEndpointProbe, Target: "[2001:db8::1]:443", Depth: 1, Endpoint: testEndpoint(t, "2001:db8::1", 443, "")}); !ok {
+		t.Fatalf("endpoint refused: %s", reason)
 	}
-	if ok, reason := q.Push(WorkItem{Kind: WorkEndpointProbe, Target: "[2001:0db8:0:0::1]:443", Depth: 1}); ok || reason != PushDuplicate {
+	if ok, reason := q.Push(WorkItem{Kind: WorkEndpointProbe, Target: "[2001:0db8:0:0::1]:443", Depth: 1, Endpoint: testEndpoint(t, "2001:0db8:0:0::1", 443, "")}); ok || reason != PushDuplicate {
 		t.Errorf("another spelling of the same endpoint: %v %q, want %s", ok, reason, PushDuplicate)
 	}
-	if ok, reason := q.Push(WorkItem{Kind: WorkEndpointProbe, Target: "[::ffff:192.0.2.1]:443", Depth: 1}); !ok {
+	if ok, reason := q.Push(WorkItem{Kind: WorkEndpointProbe, Target: "[::ffff:192.0.2.1]:443", Depth: 1, Endpoint: testEndpoint(t, "::ffff:192.0.2.1", 443, "")}); !ok {
 		t.Fatalf("a mapped IPv4 endpoint refused: %s", reason)
 	}
-	if ok, reason := q.Push(WorkItem{Kind: WorkEndpointProbe, Target: "192.0.2.1:443", Depth: 1}); ok || reason != PushDuplicate {
+	if ok, reason := q.Push(WorkItem{Kind: WorkEndpointProbe, Target: "192.0.2.1:443", Depth: 1, Endpoint: testEndpoint(t, "192.0.2.1", 443, "")}); ok || reason != PushDuplicate {
 		t.Errorf("the unmapped form of the same endpoint: %v %q, want %s", ok, reason, PushDuplicate)
 	}
 	// A duplicate never reaches the classifier again.
@@ -215,7 +238,7 @@ func TestDiscoveryQueueClassifierRefusesExcluded(t *testing.T) {
 		{Kind: WorkDNSResolve, Target: "excluded.example.test", Depth: 1},
 		{Kind: WorkDNSResolve, Target: "a.excluded.example.test", Depth: 1},
 		{Kind: WorkDNSResolve, Target: "www.example.org", Depth: 1},
-		{Kind: WorkEndpointProbe, Target: "198.51.100.1:443", Depth: 2},
+		{Kind: WorkEndpointProbe, Target: "198.51.100.1:443", Depth: 2, Endpoint: testEndpoint(t, "198.51.100.1", 443, "")},
 		{Kind: WorkRDAPASN, Target: "AS65000"},
 	} {
 		if ok, reason := q.Push(it); ok || reason != ReasonOutOfScope {
@@ -365,6 +388,15 @@ func TestDiscoveryQueueRejectsMalformedItems(t *testing.T) {
 		{Kind: WorkEndpointProbe, Target: "192.0.2.1:65536"},
 		{Kind: WorkEndpointProbe, Target: "[fe80::1%eth0]:443"},
 		{Kind: WorkEndpointProbe, Target: "bad host:443"},
+		// An endpoint_probe item is named by its endpoint identity (#382, #388); the target only restates its ip:port.
+		{Kind: WorkEndpointProbe, Target: "192.0.2.1:443"}, // no endpoint identity
+		{Kind: WorkEndpointProbe, Target: "192.0.2.1:80", Endpoint: testEndpoint(t, "192.0.2.1", 443, "")},
+		{Kind: WorkEndpointProbe, Target: "WWW.Example.Test.:8443", Endpoint: testEndpoint(t, "192.0.2.1", 8443, "")}, // a name is not the target
+		{Kind: WorkEndpointProbe, Endpoint: testEndpoint(t, "fe80::1%eth0", 443, "")},
+		{Kind: WorkEndpointProbe, Endpoint: func() EndpointIdentity { e := testEndpoint(t, "192.0.2.1", 443, ""); e.Transport = "sctp"; return e }()},
+		{Kind: WorkEndpointProbe, Endpoint: func() EndpointIdentity { e := testEndpoint(t, "192.0.2.1", 443, ""); e.AssetKey = "x"; return e }()},
+		{Kind: WorkEndpointProbe, Endpoint: testEndpoint(t, "192.0.2.1", 443, "bad host")},
+		{Kind: WorkDNSResolve, Target: "www.example.test", Endpoint: testEndpoint(t, "192.0.2.1", 443, "")}, // only endpoint_probe has one
 	} {
 		if ok, reason := q.Push(it); ok || (reason != ReasonInvalidTarget && reason != PushUnknownKind) {
 			t.Errorf("push %+v: %v %q, want refused as invalid", it, ok, reason)
@@ -373,11 +405,65 @@ func TestDiscoveryQueueRejectsMalformedItems(t *testing.T) {
 	if len(c.asked) != 0 {
 		t.Errorf("the classifier saw malformed targets: %v", c.asked)
 	}
-	// Accepted forms are stored canonical.
+	// Accepted forms are stored canonical: an endpoint's target is the ip:port of its (unmapped) IP and its virtual
+	// host is normalized.
 	mustPush(t, q, WorkItem{Kind: WorkRDAPASN, Target: "as64496"})
-	mustPush(t, q, WorkItem{Kind: WorkEndpointProbe, Target: "WWW.Example.Test.:8443", Depth: 1})
+	mustPush(t, q, testProbe(t, "::ffff:192.0.2.1", 8443, "WWW.Example.Test.", 1))
 	got := drain(q)
-	if got[0].Target != "AS64496" || got[1].Target != "www.example.test:8443" {
+	if got[0].Target != "AS64496" || got[1].Target != "192.0.2.1:8443" || got[1].Endpoint.VHost != "www.example.test" ||
+		got[1].Endpoint.IP != netip.MustParseAddr("192.0.2.1") {
 		t.Errorf("canonical targets %v", got)
+	}
+}
+
+// An endpoint identity of another schedule is refused before the classifier sees it.
+func TestDiscoveryQueueRefusesCrossScheduleEndpoint(t *testing.T) {
+	q, c := testQueue(t, 10, 3)
+	e := testEndpoint(t, "192.0.2.1", 443, "")
+	e.ScheduleID = testScheduleID + 1
+	if ok, reason := q.Push(WorkItem{Kind: WorkEndpointProbe, Endpoint: e, Depth: 1}); ok || reason != PushCrossSchedule {
+		t.Errorf("an endpoint of another schedule: %v %q, want refused as %s", ok, reason, PushCrossSchedule)
+	}
+	if len(c.asked) != 0 {
+		t.Errorf("the classifier saw a cross-schedule endpoint: %v", c.asked)
+	}
+}
+
+// Two virtual hosts on one ip:port are two items (the identity is the EndpointKey, #382), not one host:port item: both
+// are accepted and both reach Next. The classifier is asked about the ip:port, the target the gate checks; an
+// out-of-scope ip:port refuses every virtual host on it.
+func TestDiscoveryQueueVHostsOnOneIPPortAreTwoItems(t *testing.T) {
+	q, c := testQueue(t, 10, 3)
+	mustPush(t, q, testProbe(t, "192.0.2.10", 443, "a.example.test", 2))
+	mustPush(t, q, testProbe(t, "192.0.2.10", 443, "b.example.test", 2))
+	mustPush(t, q, testProbe(t, "192.0.2.10", 443, "", 2))
+	if ok, reason := q.Push(testProbe(t, "192.0.2.10", 443, "A.Example.Test.", 2)); ok || reason != PushDuplicate {
+		t.Errorf("another spelling of a virtual host: %v %q, want %s", ok, reason, PushDuplicate)
+	}
+	if ok, reason := q.Push(testProbe(t, "198.51.100.1", 443, "a.example.test", 2)); ok || reason != ReasonOutOfScope {
+		t.Errorf("a virtual host on an out-of-scope ip:port: %v %q, want %s", ok, reason, ReasonOutOfScope)
+	}
+	got := drain(q)
+	if len(got) != 3 {
+		t.Fatalf("items %v, want 3", got)
+	}
+	keys := map[string]bool{}
+	for _, it := range got {
+		if it.Target != "192.0.2.10:443" {
+			t.Errorf("target %q, want the ip:port", it.Target)
+		}
+		keys[it.Key()] = true
+	}
+	if len(keys) != 3 {
+		t.Errorf("%d distinct keys, want 3", len(keys))
+	}
+	// Deterministic order on one ip:port: the item without a virtual host first, then by virtual host.
+	if got[0].Endpoint.VHost != "" || got[1].Endpoint.VHost != "a.example.test" || got[2].Endpoint.VHost != "b.example.test" {
+		t.Errorf("order %v", got)
+	}
+	for _, a := range c.asked {
+		if a != "192.0.2.10:443" && a != "198.51.100.1:443" {
+			t.Errorf("the classifier was asked about %q, want only ip:port targets", a)
+		}
 	}
 }
