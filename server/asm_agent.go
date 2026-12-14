@@ -175,6 +175,7 @@ type asmRuntime struct {
 	bannerTimeout  time.Duration                                                     // 0: asmBannerTimeout
 	settleGrace    time.Duration                                                     // 0: asmSettleGrace
 	breakers       map[int64]*asm.Breaker
+	recordObs      asmObsWriter // nil: db.RecordASMObservation (asm_observe.go)
 
 	mu        sync.Mutex
 	limiters  map[int64]*asm.Limiter
@@ -1235,6 +1236,7 @@ func (s *Server) toolASMRecordAsset() actool.CoreTool {
 				now := rt.clock.Now().UTC()
 				res := map[string]any{"host": d.Host, "ownership": d.Class.Ownership(), "ips": ips, "resolved": d.Reason != asm.ReasonResolveFailed}
 				var isNew bool
+				var rec asm.Asset // the asset as recorded, for its durable observation
 				buf, err := s.asmBuf(ctx, ses.run.ID)
 				if err != nil {
 					return nil, detail, nil, errors.New("the asset cannot be stored")
@@ -1255,6 +1257,7 @@ func (s *Server) toolASMRecordAsset() actool.CoreTool {
 					as.IPs = ips
 					as.ExternalHosting = asm.SeedSubdomainThirdParty(ses.scope, *as)
 					as.LastSeen = now
+					rec = *as
 					return nil
 				})
 				var r *asmRefusal
@@ -1271,6 +1274,14 @@ func (s *Server) toolASMRecordAsset() actool.CoreTool {
 				var delta asmCounters
 				if isNew {
 					delta = asmCounters{"assets": 1}
+				}
+				// Durable observation (#384): only the resolution of an owned host the guard allowed; a candidate is not stored.
+				if d.Allowed && d.Class == asm.ClassOwned {
+					obs, overflow := asmResolutionObservations(asmObsAsset(rec), d.Addrs)
+					delta = asmAddDelta(delta, s.asmRecordObservations(ctx, ses, "asm_record_asset", now, obs))
+					if overflow > 0 {
+						delta = asmAddDelta(delta, asmCounters{asmObservationWriteFailures: overflow})
+					}
 				}
 				return res, detail + " ownership=" + d.Class.Ownership(), delta, nil
 			})
