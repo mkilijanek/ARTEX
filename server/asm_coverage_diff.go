@@ -13,7 +13,7 @@ import (
 
 // Coverage-qualified run diff (#381, ADR 0022 sections 2.1 and 2.2: C1, C2 and C4).
 //
-// A run with a coverage version (asmRuntime.coverageVersion) is diffed with its stored coverage manifest
+// A run with a coverage version (its coverage marker, db.ASMRunCoverageVersion) is diffed with its stored coverage manifest
 // (db.ASMRunCoverage): a baseline asset, port, service or finding the run did not see is removed, closed, cleared or
 // resolved only on qualifying negative evidence for it (asm.Diff). A run with coverage version 0 is a historical run
 // and keeps the legacy rule unchanged.
@@ -30,12 +30,17 @@ import (
 //     over and listed as unverified with reason no_target, in changes.json and summary.md: a missing mapping is
 //     visible, never silent.
 
-// asmCoverageVersion is the coverage version of run (0: the legacy rule).
-func (s *Server) asmCoverageVersion(run *db.ASMRun) int {
-	if f := s.asmRT().coverageVersion; f != nil {
-		return f(run)
+// asmCoverageVersion is the coverage version of run (ADR 0022 C4): db.ASMRunCoverageVersion, 1 for a run started with
+// its coverage marker (db.StartASMRun), 0 for a historical run without one (the legacy rule). A lookup that fails
+// cannot prove the run historical, so it fails closed: the version is asm.DiffCoverageVersion and the diff then runs
+// without a manifest (coverage_missing).
+func (s *Server) asmCoverageVersion(ctx context.Context, run *db.ASMRun) int {
+	v, err := s.m.pg.ASMRunCoverageVersion(ctx, run.ID)
+	if err != nil {
+		log.Printf("[asm] run=%d coverage version: %v; the diff fails closed (%s)", run.ID, err, asm.CoverageMissing)
+		return asm.DiffCoverageVersion
 	}
-	return 0
+	return v
 }
 
 // asmNotePortScan records in the run's buffer the ports one port scan of host completed a dial to, and whether the
@@ -54,7 +59,7 @@ func (s *Server) asmNotePortScan(ctx context.Context, ses *asmSession, host stri
 
 // asmCoverageOptions sets the coverage fields of opts for run. buf is the run's buffer, locked by the caller.
 func (s *Server) asmCoverageOptions(ctx context.Context, run *db.ASMRun, buf *asmRunBuf, opts *asm.DiffOptions) {
-	v := s.asmCoverageVersion(run)
+	v := s.asmCoverageVersion(ctx, run)
 	if v == 0 {
 		return
 	}
