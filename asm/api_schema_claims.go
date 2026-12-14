@@ -66,6 +66,12 @@ var (
 		"api_key_header": true, "api_key_query": true, "api_key_cookie": true,
 		"oauth2": true, "openid_connect": true, "mutual_tls": true,
 	}
+	// IANA top-level media types; the subtype is a bounded structural token,
+	// the same one the parameter key already carries.
+	apiSchemaMediaTops = map[string]bool{
+		"application": true, "text": true, "image": true, "audio": true, "video": true,
+		"multipart": true, "font": true, "model": true, "message": true,
+	}
 	// Constraint names with a bounded integer bound ("name=N").
 	apiSchemaBoundConstraints = map[string]bool{
 		"min_length": true, "max_length": true, "min_items": true, "max_items": true,
@@ -192,7 +198,7 @@ func validAPISchemaMediaType(v string) bool {
 		return false
 	}
 	top, sub, ok := strings.Cut(v, "/")
-	return ok && validAPISchemaMediaPart(top) && validAPISchemaMediaPart(sub)
+	return ok && apiSchemaMediaTops[top] && validAPISchemaMediaPart(sub)
 }
 
 func validAPISchemaValue(fact, kind, v string) bool {

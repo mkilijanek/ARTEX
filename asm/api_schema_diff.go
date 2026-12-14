@@ -190,6 +190,11 @@ func DiffAPISchema(previous *APISchemaSnapshot, current APISchemaSnapshot) (APIS
 		return out, nil
 	}
 	if prevRev.RevisionID == curRev.RevisionID {
+		oldIdx, _ := indexAPIRevision(prevRev)
+		newIdx, _ := indexAPIRevision(curRev)
+		if !equalAPIRevisionMembership(oldIdx, newIdx) {
+			return APISchemaDiff{}, apiSchemaError()
+		}
 		a, err := ownAPISchemaClaims(*previous)
 		if err != nil {
 			return APISchemaDiff{}, err

@@ -3,7 +3,6 @@ package asm
 import (
 	"encoding/json"
 	"fmt"
-	"math/rand"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +20,25 @@ func obsClaim(param, kind, value, rev string, at int) APISchemaClaim {
 func docClaim(param, kind, value, source, rev string, at int) APISchemaClaim {
 	return APISchemaClaim{ParameterID: param, Fact: APISchemaFactDocumented, Kind: kind, Value: value,
 		Confidence: "medium", SourceID: source, RevisionID: rev, ObservedAt: apiSchemaT0.Add(time.Duration(at) * time.Hour)}
+}
+
+// apiSchemaPermute deterministically reorders claims (rotation, then reversal
+// of every other block) so tests need no random source.
+func apiSchemaPermute(in []APISchemaClaim, seed int) {
+	if len(in) == 0 {
+		return
+	}
+	k := (seed*7 + 1) % len(in)
+	rotated := append(append([]APISchemaClaim{}, in[k:]...), in[:k]...)
+	copy(in, rotated)
+	if seed%2 == 1 {
+		for i, j := 0, len(in)-1; i < j; i, j = i+1, j-1 {
+			in[i], in[j] = in[j], in[i]
+		}
+	}
+	for i := 0; i+1 < len(in); i += 3 {
+		in[i], in[i+1] = in[i+1], in[i]
+	}
 }
 
 func mustAggregate(t *testing.T, claims []APISchemaClaim) APISchemaAggregate {
@@ -192,11 +210,10 @@ func TestAPISchemaOrderIndependentAndIdempotent(t *testing.T) {
 		docClaim(r, "ref", p, "spec-a", "a1", 0), docClaim(r, "constraint", "has_pattern", "spec-a", "a1", 0),
 	}
 	want, _ := json.Marshal(mustAggregate(t, base))
-	rng := rand.New(rand.NewSource(7))
 	for i := 0; i < 20; i++ {
 		in := append([]APISchemaClaim{}, base...)
-		in = append(in, base[rng.Intn(len(base))], base[rng.Intn(len(base))])
-		rng.Shuffle(len(in), func(i, j int) { in[i], in[j] = in[j], in[i] })
+		in = append(in, base[i%len(base)], base[(i*5+3)%len(base)])
+		apiSchemaPermute(in, i)
 		got, _ := json.Marshal(mustAggregate(t, in))
 		if string(got) != string(want) {
 			t.Fatalf("order/duplicate dependent:\n%s\n%s", got, want)
@@ -235,6 +252,8 @@ func TestAPISchemaRefusesSampleAndSecretValues(t *testing.T) {
 		docClaim(p, "media_type", "Application/JSON", "spec-a", "a1", 0),
 		docClaim(p, "media_type", "application/*", "spec-a", "a1", 0),
 		docClaim(p, "media_type", "application/sk_live_51habcdef", "spec-a", "a1", 0),
+		docClaim(p, "media_type", "x-token/json", "spec-a", "a1", 0),
+		docClaim(p, "media_type", "application/"+strings.Repeat("ab12", 17), "spec-a", "a1", 0),
 		docClaim(p, "ref", "../definitions/User", "spec-a", "a1", 0),
 		docClaim(p, "requiredness", "unknown", "spec-a", "a1", 0),
 		docClaim(p, "example", "x", "spec-a", "a1", 0),
@@ -272,6 +291,9 @@ func TestAPISchemaRefusesSampleAndSecretValues(t *testing.T) {
 		mustAggregate(t, []APISchemaClaim{docClaim(p, "constraint", v, "spec-a", "a1", 0)})
 	}
 	mustAggregate(t, []APISchemaClaim{docClaim(p, "media_type", "application/vnd.api+json", "spec-a", "a1", 0)})
+	// Known residual: a lowercase alphanumeric subtype up to 64 bytes is a
+	// structural token and passes, exactly as it does in the parameter key.
+	mustAggregate(t, []APISchemaClaim{docClaim(p, "media_type", "text/"+strings.Repeat("0f", 20), "spec-a", "a1", 0)})
 }
 
 func TestAPISchemaCapsArePartialNotSilent(t *testing.T) {
@@ -286,8 +308,7 @@ func TestAPISchemaCapsArePartialNotSilent(t *testing.T) {
 		t.Fatalf("source cap: partial=%v omitted=%d", agg.Partial, agg.Omitted)
 	}
 	// Order independent under the cap: the same sources are kept.
-	rng := rand.New(rand.NewSource(3))
-	rng.Shuffle(len(claims), func(i, j int) { claims[i], claims[j] = claims[j], claims[i] })
+	apiSchemaPermute(claims, 3)
 	a, _ := json.Marshal(agg)
 	b, _ := json.Marshal(mustAggregate(t, claims))
 	if string(a) != string(b) {

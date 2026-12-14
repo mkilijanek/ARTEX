@@ -153,6 +153,11 @@ func TestAPISchemaDiffInitialReplayAndInvalid(t *testing.T) {
 	if d := mustDiff(t, &prev, prev); d.Comparison != "replay" || len(d.Changes) != 0 {
 		t.Fatalf("replay: %+v", d)
 	}
+	grown := prev
+	grown.Revision = apiSchemaRevision("specification", "a1", "complete", apiSchemaID('a'), apiSchemaID('b'))
+	if _, err := DiffAPISchema(&prev, grown); err == nil {
+		t.Fatal("same revision with other membership accepted")
+	}
 	other := prev
 	other.Claims = []APISchemaClaim{docClaim(apiSchemaID('a'), "constraint", "max_length=1", "spec-a", "a1", 0)}
 	if _, err := DiffAPISchema(&prev, other); err == nil {
