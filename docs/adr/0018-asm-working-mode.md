@@ -390,3 +390,96 @@ The owner answered the questions of section 12: **1 to 15 as the assumptions sta
   the window is allowed only for an admin, after a confirmation, and is recorded in the run.
 - Q7 (CVE and KEV source) was assumed to stay open. Until the owner names a source the guard sets no KEV flag from data;
   the model may only quote CVE ids found in banners, marked as unverified.
+
+## 14. Amendments
+
+The decisions above are unchanged. This section records how the run's execution and accounting changed with #330 and
+#331 (slices S1 to S6 of tracker #333, PRs #374, #400, #415, #397, #419, #403). It was checked against `main` at
+`7785c4a3`; files and symbols are cited by path. Baseline modes for partial runs are in
+[ADR 0021](0021-asm-partial-run-baseline.md), and per-item coverage and the deterministic core are in
+[ADR 0022](0022-deterministic-asm-core.md). Neither is restated here.
+
+### 14.1 Interrupted calls (S1 #334, S2 #335)
+
+- A call whose context is done while it runs (window end, operator stop or shutdown, token budget) is logged in
+  `actions.log` as `interrupted <REASON>` and adds 1 to the run counter `interrupted`, on top of its own counters
+  (`server/asm_agent.go`, `asmCall`). `<REASON>` is `WINDOW_CLOSED`, `TOKEN_BUDGET` or `STOPPED` (`asmInterruptReason`).
+  The model still gets the call's result.
+- A call cut off at the gate, before it started, is logged as `interrupted <REASON> before the call started` and adds 1
+  to `interrupted` only (`asmCall`).
+- The log line and the counter update use a context without the call's cancellation, bounded by `asmWriteTimeout`
+  (5 s), so a call cut by the window still leaves its record (`asmLog`). Updates are skipped once the run is no longer
+  running.
+- A per-run call ledger (`asmLedger`, keyed by the tool use id) counts each requested call once. Before the run is
+  finalised, `asmSettleCalls` (`server/asm_run.go`) does the following:
+  1. stops new calls;
+  2. waits for running calls up to `asmSettleGrace` (10 s);
+  3. counts the calls that the harness answered with an error after the run's context was done, and that never entered
+     `asmCall`, as not started.
+
+  While the run is still running, each such call gets an `actions.log` line `interrupted <REASON> not_started` and adds
+  1 to both `interrupted` and `interrupted_not_started`. If the model had already ended the run with `asm_finish_run`,
+  these calls are only server log lines and the stored counters are unchanged. A call without a tool use id cannot be
+  matched and is never settled.
+- `summary.md` gets the line `Interrupted at window close: N tool calls (M never started)` when `interrupted` > 0
+  (`asmSummary`). M is `interrupted_not_started`, so calls cut at the gate count in N but not in M. The line says
+  "window close" whatever the reason was.
+- Limitation: the ledger is in memory, so only runs driven by the current process are settled.
+
+### 14.2 Filtered-host stop (S4 #336)
+
+- `asm_port_scan` first probes the first K ports of `asmTopPorts` on their own. If every one of them timed out, the
+  rest of the top ports is skipped and only the scope's custom ports not already probed are scanned
+  (`server/asm_active.go`, `asmFilteredStop`, `asmCustomPortsAfter`). The stop applies only when 0 < K < the effective
+  `top_ports`.
+- K defaults to 16 (`asmFilteredProbeDefault`). `ARTEX_ASM_FILTERED_PROBE` overrides it; see `.env.example`.
+- Such a scan returns `filtered: true`, `complete: false` and `stopped_early: "FILTERED"`. A window, rate or cancel stop
+  during the custom ports wins over `FILTERED`. The scan adds 1 to the run counter `filtered_hosts`. `summary.md` gets
+  the line `Filtered hosts (partial port scan): N` when that counter is > 0.
+- A FILTERED scan removes a known port from the asset only on a refused connect; a full scan keeps the old rule.
+- Limitation: `filtered_hosts` does not affect whether a run is complete (`server/asm_run.go`, `asmFinalize`). A
+  complete run can therefore become the baseline (`db/asm_work.go`, `LatestCompleteASMRun`) while these hosts were only
+  partly scanned. ADR 0021 decides how filtered items are treated, but its implementation (#340) has not started.
+
+### 14.3 Parallel port scans and the scan slot (S3 #337)
+
+This qualifies section 4.5 ("the model cannot burst by calling tools in parallel"):
+
+- `asm_port_scan` is the only ASM tool marked concurrent (`server/asm_agent.go`, `asmTool`, `Concurrent`). Several
+  of its calls in one model turn can run at once. Every other ASM tool is sequential.
+- Per the tool description, any other tool called in the same turn waits for the scans requested before it and holds
+  back the calls after it. This keeps "record before scan" and "scan before finish" in order.
+- How many hosts of one run are scanned at once is bounded by the run's scan slot (`asmTakeScanSlot`, `scanSlot`). The
+  size is `floor(rps_global / rps_per_host)`, clamped to [1, `asmParallelScansMax` = 10] (`asmParseParallelScans`).
+  With the default limits (20 / 2) that is 10.
+- Each run's slot is sized once, at its first `asm_port_scan` or `asm_get_context`. `ARTEX_ASM_PARALLEL_SCANS` is the
+  kill switch: `1` scans one host at a time. See `.env.example`.
+- The per-host and global rate limits, `max_conns_per_host` and the breaker still apply to every probe. The slot does
+  not raise any rate.
+- A scan cut while it waits for the slot is logged as interrupted with its host, and counts no `active_probes`.
+
+### 14.4 Time and cost hints (S5 #338)
+
+- `asm_get_context` reports the following (`server/asm_agent.go`, the `asm_get_context` tool):
+  - `run.now` (RFC 3339, UTC) and `run.window_left_seconds`;
+  - `limits.parallel_scans`;
+  - a `port_scan` block (`asmPortScanHint`): `ports`, `workers`, `connect_timeout_seconds`, `parallel_scans`,
+    `filtered_probe_ports`, `est_seconds_responsive`, `est_seconds_full_filtered`, `est_seconds_filtered` and a fixed
+    `note`.
+- `window_left_seconds` (`asmWindowLeft`) is a whole number of seconds to the window end. It is 0 once the end has
+  passed and `null` when the run has no window end. Besides `asm_get_context`, it appears only in the result of
+  `asm_port_scan`, measured after the scan.
+- The estimates are formulas from the scope and limits (see the comment on `asmPortScanHint`), not measurements.
+- These are hints only. Nothing is refused because of them. The only time-based refusal is still the existing
+  `WINDOW_CLOSED` gate (section 7; `asmCall`, `asm.Guard`).
+
+### 14.5 Configuration
+
+`docker-compose.yml` and `example-deployment/docker-compose.yml` pass `ARTEX_ASM_PARALLEL_SCANS` and
+`ARTEX_ASM_FILTERED_PROBE` to the artex container as `${VAR:-}`. An empty value is not a whole number, so both fall
+back to the code's default: the computed slot size (`asmParseParallelScans`) and K = 16 (`asmParseFilteredProbe`).
+
+### 14.6 Panel labels (S6 #339)
+
+The run view labels the counters `interrupted`, `interrupted_not_started` and `filtered_hosts`
+(`web/src/lib/asm.ts`, `runCounters`). Unknown counter keys are still shown.
