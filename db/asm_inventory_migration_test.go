@@ -10,8 +10,7 @@ import (
 )
 
 // Migration 5015 (the ASM asset, endpoint and observation tables, issue #383) and its guarded drop recipe
-// testdata/upgrade/rollback-drop-5015.sql. 5019 (the operation claims) and 5016 (the run coverage) are newer and their
-// recipes run first, newest first; the recipes of every
+// testdata/upgrade/rollback-drop-5015.sql. 5016 (the run coverage), 5017 (the discovery work items) and 5019 (the operation claims) are newer and their recipes run first; the recipes of every
 // earlier migration refuse until 5015 is dropped.
 
 const (
@@ -33,7 +32,7 @@ func isAssetInventoryLine(l string) bool {
 	return false
 }
 
-// dropAssetInventoryMigrationIfRecorded runs the recipe of 5015 when the ledger has it, after the recipes of 5019 and 5016
+// dropAssetInventoryMigrationIfRecorded runs the recipe of 5015 when the ledger has it, after the recipes of 5019, 5017 and 5016
 // (which are newer and run first).
 func dropAssetInventoryMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
@@ -71,7 +70,7 @@ func TestMigrationASMInventoryCatalogLinesAreOwned(t *testing.T) {
 func TestMigrationASMInventoryOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "asminvolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{assetInventoryMigration: nil, runCoverageMigration: nil, operationClaimsMigration: nil})
+	older := migrationSet(t, fstest.MapFS{assetInventoryMigration: nil, runCoverageMigration: nil, discoveryWorkMigration: nil, operationClaimsMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5015", assetInventoryMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
@@ -107,8 +106,8 @@ func TestMigrationASMInventoryDropRecipeIsGuardedAndReversible(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 5019 and 5016 are newer than 5015: their recipes run first and the 5015 recipe refuses while they are on record.
-	requireGuardRefusal(t, "5015 with 5016 and 5019 on record", rollbackRunScript(t, d.DB, rollbackDropAssetInventoryFile), "5015 is not the newest fork migration")
+	// 5016, 5017 and 5019 are newer than 5015: their recipes run first and the 5015 recipe refuses while any is on record.
+	requireGuardRefusal(t, "5015 with 5016, 5017 and 5019 on record", rollbackRunScript(t, d.DB, rollbackDropAssetInventoryFile), "5015 is not the newest fork migration")
 	dropRunCoverageMigrationIfRecorded(t, d)
 
 	if _, err := d.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (5999, '5999_future.sql', 'synthetic', $1)`, embedded[0].appliedAt); err != nil {
@@ -180,7 +179,7 @@ func TestMigrationASMInventoryDropRecipeIsGuardedAndReversible(t *testing.T) {
 // empty, the old data is untouched and usable (a new observation can name the old run), and a second start changes nothing.
 func TestMigrationASMInventoryUpgradeKeepsPriorSnapshotUsable(t *testing.T) {
 	tmp := migrationTemp(t, "asminvupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{assetInventoryMigration: nil, runCoverageMigration: nil, operationClaimsMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{assetInventoryMigration: nil, runCoverageMigration: nil, discoveryWorkMigration: nil, operationClaimsMigration: nil}))
 	conn := tmp.Conn(t)
 	var sid, runID int64
 	if err := conn.QueryRow(`INSERT INTO asm_schedules(name, cron, window_start, window_end, scope, limits) VALUES ('prior', '0 3 * * *', '01:00', '05:00', '{}', '{}') RETURNING id`).Scan(&sid); err != nil {

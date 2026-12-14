@@ -273,25 +273,35 @@ func (s *Server) asmSessionFor(ctx context.Context) (*asmSession, error) {
 	if err != nil {
 		return nil, errors.New("the scope or limits of this run cannot be read")
 	}
-	scope := base
+	scope, err := asmRunScope(base, run)
+	if err != nil {
+		return nil, err
+	}
+	return &asmSession{run: run, sched: sched, base: base, scope: scope, limits: limits}, nil
+}
+
+// asmRunScope is the scope a run works in: the schedule's scope base with the run's frozen owned prefixes added.
+func asmRunScope(base *asm.Scope, run *db.ASMRun) (*asm.Scope, error) {
 	var raw []string
 	if err := json.Unmarshal(run.OwnedPrefixes, &raw); err != nil {
 		return nil, errors.New("the frozen prefixes of this run cannot be read")
 	}
-	if len(raw) > 0 {
-		var ps []netip.Prefix
-		for _, r := range raw {
-			p, err := netip.ParsePrefix(r)
-			if err != nil {
-				return nil, errors.New("the frozen prefixes of this run cannot be read")
-			}
-			ps = append(ps, p)
-		}
-		if scope, err = base.WithOwnedPrefixes(ps); err != nil {
-			return nil, errors.New("the frozen prefixes of this run are not valid")
-		}
+	if len(raw) == 0 {
+		return base, nil
 	}
-	return &asmSession{run: run, sched: sched, base: base, scope: scope, limits: limits}, nil
+	var ps []netip.Prefix
+	for _, r := range raw {
+		p, err := netip.ParsePrefix(r)
+		if err != nil {
+			return nil, errors.New("the frozen prefixes of this run cannot be read")
+		}
+		ps = append(ps, p)
+	}
+	scope, err := base.WithOwnedPrefixes(ps)
+	if err != nil {
+		return nil, errors.New("the frozen prefixes of this run are not valid")
+	}
+	return scope, nil
 }
 
 type asmCounters map[string]int64

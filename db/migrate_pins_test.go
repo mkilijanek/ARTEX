@@ -60,6 +60,7 @@ var migrationPins = []migrationPin{
 	{"5014_asm_api_partial_reason.sql", "5e930406d318dd302cccb9faf1ae768f1086c58f2aeec5ca60c5ccc47ee5fa8b", "yes", ""},
 	{"5015_asm_inventory.sql", "46341c50b5ba8e3dc0b8df31ac10fcd78dab84b34924601be9a20ed9009dbfd6", "yes", ""},
 	{"5016_asm_run_coverage.sql", "fad8320b7597ac11f4c529af17f9b6878a729916cd756f02cff904524744b8d4", "yes", ""},
+	{"5017_asm_discovery_work.sql", "5dfcb92d3fe4618eed42c4a7cc854a7e785acfcd2c6dfd175244106660b57c7f", "yes", ""},
 	{"5019_asm_api_operation_claims.sql", "54461c9f4ab52f0f1818080b1fd9824b5614b6039e0557309066e301d4193a81", "yes", ""},
 }
 

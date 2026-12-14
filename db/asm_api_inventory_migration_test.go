@@ -10,7 +10,7 @@ import (
 )
 
 // Migration 5012 (the ASM API inventory tables, issue #320) and its guarded drop recipe
-// testdata/upgrade/rollback-drop-5012.sql. 5013 (the schema claims) to 5016 and 5019 are newer and their recipes run first
+// testdata/upgrade/rollback-drop-5012.sql. 5013 (the schema claims) to 5017 and 5019 are newer and their recipes run first
 // (newest first); the recipes of every earlier migration refuse until 5012 is dropped.
 
 const (
@@ -29,8 +29,8 @@ var apiInventoryTables = []string{
 // constraint, index of it carries "asm_api_".
 func isAPIInventoryLine(l string) bool { return strings.Contains(l, apiInventoryObjectTokenPrefix) }
 
-// dropAPIInventoryMigrationIfRecorded runs the recipe of 5012 when the ledger has it, after the recipes of 5019 and 5016 down to
-// 5013 (newer; they run first, newest first).
+// dropAPIInventoryMigrationIfRecorded runs the recipe of 5012 when the ledger has it, after the recipes of 5019, 5017 and 5016 down
+// to 5013 (newer; they run first, newest first).
 func dropAPIInventoryMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
 	dropSchemaClaimsMigrationIfRecorded(t, d)
@@ -51,12 +51,12 @@ func dropAPIInventoryMigrationIfRecorded(t *testing.T, d *DB) {
 func TestMigrationAPIInventoryOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "apiinvolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{apiInventoryMigration: nil, schemaClaimsMigration: nil, partialReasonMigration: nil, assetInventoryMigration: nil, runCoverageMigration: nil, operationClaimsMigration: nil})
+	older := migrationSet(t, fstest.MapFS{apiInventoryMigration: nil, schemaClaimsMigration: nil, partialReasonMigration: nil, assetInventoryMigration: nil, runCoverageMigration: nil, discoveryWorkMigration: nil, operationClaimsMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5012", apiInventoryMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5019") // 5013 to 5016 and 5019 are on record too
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5019") // 5013 to 5016 5017 and 5019 are on record too
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	for _, tbl := range apiInventoryTables {
