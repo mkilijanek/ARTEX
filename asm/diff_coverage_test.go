@@ -63,6 +63,8 @@ func TestDiffCoverageMixedRun(t *testing.T) {
 			finding("f-path", "e.example.test", SeverityCritical),     // path check empty on its endpoint
 			finding("f-connect", "e.example.test", SeverityCritical),  // TCP connect cannot resolve a finding
 			finding("f-unlinked", "e.example.test", SeverityLow),      // no coverage link
+			finding("f-tls-failed", "e.example.test", SeverityHigh),   // capable check failed
+			finding("f-tls-timeout", "e.example.test", SeverityHigh),  // capable check timed out
 		},
 	}
 	cur := Snapshot{Assets: []Asset{hostCNow, hostENow}}
@@ -76,6 +78,8 @@ func TestDiffCoverageMixedRun(t *testing.T) {
 	mustAdd(t, &m, CoverageEntry{Check: CheckPortScan, Target: "e.example.test", Outcome: CoverageOK})
 	mustAdd(t, &m, CoverageEntry{Check: CheckHTTP, Target: epKey("d"), Outcome: CoverageOK}) // the other endpoint
 	mustAdd(t, &m, CoverageEntry{Check: CheckPath, Target: epKey("e"), Outcome: CoverageEmpty})
+	mustAdd(t, &m, CoverageEntry{Check: CheckTLS, Target: epKey("7"), Outcome: CoverageFailed})
+	mustAdd(t, &m, CoverageEntry{Check: CheckTLS, Target: epKey("8"), Outcome: CoverageTimeout})
 	// A successful DNS lookup of e.example.test qualifies none of its ports.
 	mustAdd(t, &m, CoverageEntry{Check: CheckDNS, Target: "e.example.test", Outcome: CoverageOK})
 
@@ -83,9 +87,11 @@ func TestDiffCoverageMixedRun(t *testing.T) {
 	opts.ScannedPorts = map[string][]int{"c.example.test": {22, 8080}, "e.example.test": {80, 3306}}
 	opts.EndpointTargets = map[PortRef]string{{Asset: "c.example.test", Port: 22, Proto: "tcp"}: epKey("c")}
 	opts.FindingCoverage = map[string]FindingCoverageRef{
-		"f-other-ep": {Class: ClassExposedAdminPanel, Check: CheckHTTP, Target: epKey("f")},
-		"f-path":     {Class: ClassExposedSensitive, Check: CheckPath, Target: epKey("e")},
-		"f-connect":  {Class: ClassExposedRDP, Check: CheckPortScan, Target: "e.example.test"},
+		"f-other-ep":    {Class: ClassExposedAdminPanel, Check: CheckHTTP, Target: epKey("f")},
+		"f-path":        {Class: ClassExposedSensitive, Check: CheckPath, Target: epKey("e")},
+		"f-connect":     {Class: ClassExposedRDP, Check: CheckPortScan, Target: "e.example.test"},
+		"f-tls-failed":  {Class: ClassCertInvalid, Check: CheckTLS, Target: epKey("7")},
+		"f-tls-timeout": {Class: ClassLegacyTLSOnly, Check: CheckTLS, Target: epKey("8")},
 	}
 	res := Diff(base, cur, opts)
 	ch := res.Changes
@@ -105,7 +111,7 @@ func TestDiffCoverageMixedRun(t *testing.T) {
 	if got := refIDs(ch.ResolvedFindings); !reflect.DeepEqual(got, []string{"f-path"}) {
 		t.Errorf("resolved %v, want [f-path]", got)
 	}
-	for _, id := range []string{"f-other-ep", "f-connect", "f-unlinked"} {
+	for _, id := range []string{"f-other-ep", "f-connect", "f-unlinked", "f-tls-failed", "f-tls-timeout"} {
 		if s := findingStatus(res.Findings, id); s != StatusExisting {
 			t.Errorf("finding %s status %q, want existing", id, s)
 		}
@@ -131,6 +137,8 @@ func TestDiffCoverageMixedRun(t *testing.T) {
 		{Kind: FactAsset, Asset: "h.example.test", Check: CheckDNS, Target: "h.example.test", Outcome: CoverageOutOfScope, Status: AbsenceOutOfScope, Reason: AbsenceReasonOutOfScope},
 		{Kind: FactFinding, Asset: "c.example.test", FindingID: "f-other-ep", Check: CheckHTTP, Target: epKey("f"), Status: AbsenceUnverified, Reason: AbsenceReasonNoEntry},
 		{Kind: FactFinding, Asset: "e.example.test", FindingID: "f-connect", Check: CheckPortScan, Target: "e.example.test", Status: AbsenceUnverified, Reason: AbsenceReasonNotCapable},
+		{Kind: FactFinding, Asset: "e.example.test", FindingID: "f-tls-failed", Check: CheckTLS, Target: epKey("7"), Outcome: CoverageFailed, Status: AbsenceUnverified, Reason: AbsenceReasonFailed},
+		{Kind: FactFinding, Asset: "e.example.test", FindingID: "f-tls-timeout", Check: CheckTLS, Target: epKey("8"), Outcome: CoverageTimeout, Status: AbsenceUnverified, Reason: AbsenceReasonFailed},
 		{Kind: FactFinding, Asset: "e.example.test", FindingID: "f-unlinked", Status: AbsenceUnverified, Reason: AbsenceReasonNoTarget},
 		{Kind: FactPort, Asset: "c.example.test", Port: 8080, Proto: "tcp", Check: CheckPortScan, Target: "c.example.test", Outcome: CoverageOK, Status: AbsenceUnverified, Reason: AbsenceReasonCoverageNotAchieved},
 		{Kind: FactService, Asset: "c.example.test", Port: 22, Proto: "tcp", Check: CheckService, Target: epKey("c"), Outcome: CoverageInterrupted, Status: AbsenceUnverified, Reason: AbsenceReasonIncomplete},
@@ -305,19 +313,28 @@ func TestDiffCoverageTargetNormalization(t *testing.T) {
 // TestDiffCoverageServiceQualified: a qualifying service probe clears the
 // service as the legacy rule does; a port whose endpoint is unknown keeps it.
 func TestDiffCoverageServiceQualified(t *testing.T) {
-	b := asset("s.example.test", port(22, "ssh", "8.0"), port(25, "smtp", "x"))
-	c := asset("s.example.test", port(22, "", ""), port(25, "", ""))
+	// 22: cleared, qualified; 25: cleared, no endpoint target; 26: version
+	// only cleared, no endpoint target; 27: a different service observed.
+	b := asset("s.example.test", port(22, "ssh", "8.0"), port(25, "smtp", "x"), port(26, "ssh", "8.0"), port(27, "ssh", "8.0"))
+	c := asset("s.example.test", port(22, "", ""), port(25, "", ""), port(26, "ssh", ""), port(27, "http", ""))
 	var m CoverageManifest
 	mustAdd(t, &m, CoverageEntry{Check: CheckService, Target: epKey("1"), Outcome: CoverageEmpty})
 	opts := covOpts(&m)
 	opts.EndpointTargets = map[PortRef]string{{Asset: "S.example.test.", Port: 22, Proto: "TCP"}: epKey("1")}
 	res := Diff(Snapshot{Assets: []Asset{b}}, Snapshot{Assets: []Asset{c}}, opts)
-	want := []VersionChange{{Asset: "s.example.test", Port: 22, Proto: "tcp", FromService: "ssh", FromVersion: "8.0"}}
+	want := []VersionChange{
+		{Asset: "s.example.test", Port: 22, Proto: "tcp", FromService: "ssh", FromVersion: "8.0"},
+		{Asset: "s.example.test", Port: 27, Proto: "tcp", FromService: "ssh", ToService: "http", FromVersion: "8.0"},
+	}
 	if !reflect.DeepEqual(res.Changes.VersionChanges, want) {
 		t.Fatalf("version changes %+v, want %+v", res.Changes.VersionChanges, want)
 	}
-	if got := res.Assets[0].Ports; !reflect.DeepEqual(got, []Port{port(22, "", ""), port(25, "smtp", "x")}) {
-		t.Fatalf("ports %+v", got)
+	wantPorts := []Port{port(22, "", ""), port(25, "smtp", "x"), port(26, "ssh", "8.0"), port(27, "http", "")}
+	if got := res.Assets[0].Ports; !reflect.DeepEqual(got, wantPorts) {
+		t.Fatalf("ports %+v, want %+v", got, wantPorts)
+	}
+	if len(res.Unverified) != 2 || res.Unverified[0].Port != 25 || res.Unverified[1].Port != 26 {
+		t.Fatalf("unverified %+v, want ports 25 and 26", res.Unverified)
 	}
 }
 

@@ -262,8 +262,9 @@ type Result struct {
 // Fact targets: an asset is checked by dns_resolve on its key; a port by
 // port_scan on the asset key, only for a TCP port in ScannedPorts and a scan
 // entry without a stop detail (a FILTERED or otherwise stopped scan did not
-// cover its port set); a service (an open port whose service and version are
-// both empty in the current run) by service on EndpointTargets; a finding by
+// cover its port set); a service (an open port whose service or version
+// went from a value to empty, with no other value observed) by service on
+// EndpointTargets; a finding by
 // the check and target of FindingCoverage. A finding still needs no
 // MissedRuns threshold: as in the legacy rule one complete run resolves it,
 // now only with qualifying evidence.
@@ -481,7 +482,7 @@ func diffAsset(ch *Changes, key string, b, a Asset, complete bool, cov *coverage
 			continue
 		}
 		if old.Service != p.Service || old.Version != p.Version {
-			if cov != nil && p.Service == "" && p.Version == "" && !cov.serviceAbsent(key, old) {
+			if cov != nil && serviceCleared(old, p) && !cov.serviceAbsent(key, old) {
 				restored[k] = old
 				continue
 			}
@@ -533,6 +534,13 @@ func diffAsset(ch *Changes, key string, b, a Asset, complete bool, cov *coverage
 		add("not_after", fmtTime(bt.NotAfter), fmtTime(at.NotAfter))
 	}
 	return a
+}
+
+// serviceCleared reports whether the change from old to p only clears
+// fields (each changed field went from a value to empty): an absence, not an
+// observed change.
+func serviceCleared(old, p Port) bool {
+	return (p.Service == "" || p.Service == old.Service) && (p.Version == "" || p.Version == old.Version)
 }
 
 func fmtTime(t time.Time) string {
