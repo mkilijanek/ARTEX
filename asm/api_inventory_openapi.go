@@ -20,15 +20,23 @@ type APIOpenAPIProjection struct {
 }
 
 // apiOpenAPIPath returns a path relative to the evidenced application base.
-// An exact base-path operation cannot be represented without changing its
-// trailing slash, so it is intentionally omitted rather than rewritten.
-func apiOpenAPIPath(origin APIOrigin, op APIOperationIdentity) (string, []string, string, bool) {
+// A relative path (see BuildAPIOpenAPI31WithClaims) is used as it is; an
+// absolute one has the base stripped. An exact base-path operation cannot be
+// represented without changing its trailing slash, and a base path that ends
+// in a slash would double it when a path is appended, so both are
+// intentionally omitted rather than rewritten.
+func apiOpenAPIPath(origin APIOrigin, op APIOperationIdentity, relative bool) (string, []string, string, bool) {
 	p := op.SafePath
 	if origin.BasePath != "/" {
-		if strings.HasSuffix(origin.BasePath, "/") || !strings.HasPrefix(p, origin.BasePath+"/") {
+		if strings.HasSuffix(origin.BasePath, "/") {
 			return "", nil, "", false
 		}
-		p = p[len(origin.BasePath):]
+		if !relative {
+			if !strings.HasPrefix(p, origin.BasePath+"/") {
+				return "", nil, "", false
+			}
+			p = p[len(origin.BasePath):]
+		}
 	}
 	if !apiSafePath(p) {
 		return "", nil, "", false
@@ -88,13 +96,38 @@ type apiOpenAPICandidate struct {
 // conflicting records. The canonical graph retains the entire known structure.
 // The caller must enforce evidence ACL and sanitization before invoking it.
 func BuildAPIOpenAPI31(in APIProjectionInput, originID string) (APIOpenAPIProjection, error) {
+	return BuildAPIOpenAPI31WithClaims(in, originID, nil)
+}
+
+// BuildAPIOpenAPI31WithClaims is BuildAPIOpenAPI31 with the aggregated schema
+// claims of the parameters (AggregateAPISchemaClaims, at most one field per
+// parameter). Only DOCUMENTED claims are normative (#324): a documented type
+// slot without conflict becomes the schema "type" (a 3.1 type array with
+// "null" when the nullable flag is documented without conflict), and a
+// documented "required" sets "required" on a parameter, a response header and
+// the request body (when every request body media type is required).
+// Observed types never become "type": they are listed in the schema extension
+// x-artex-observed-types. Nested body nodes stay omitted. A field of a
+// parameter outside the input is ignored.
+func BuildAPIOpenAPI31WithClaims(in APIProjectionInput, originID string, fields []APISchemaField) (APIOpenAPIProjection, error) {
 	g, err := BuildAPIInventoryGraph(in, "")
 	if err != nil {
 		return APIOpenAPIProjection{}, err
 	}
+	claims := make(map[string]*APISchemaField, len(fields))
+	for i := range fields {
+		if _, dup := claims[fields[i].ParameterID]; dup {
+			return APIOpenAPIProjection{}, apiProjectionError()
+		}
+		claims[fields[i].ParameterID] = &fields[i]
+	}
 	var origin *APIOrigin
+	origins := map[string]*APIOrigin{}
 	params := map[string][]APIGraphNode{}
 	for _, n := range g.Nodes {
+		if n.Kind == "origin" {
+			origins[n.ID] = n.Origin
+		}
 		if n.Kind == "origin" && n.ID == originID {
 			origin = n.Origin
 		}
@@ -120,7 +153,19 @@ func BuildAPIOpenAPI31(in APIProjectionInput, originID string) (APIOpenAPIProjec
 			omit(n.ID, "unsupported_or_unknown_method")
 			continue
 		}
-		path, vars, shape, ok := apiOpenAPIPath(*origin, op)
+		// The frame of a path (#431). An observed safe path is the absolute request path. A declared template whose
+		// service is keyed by an origin (the offline import's shape: the importer keeps the document's path keys and
+		// ignores its servers) is relative to the base path of that origin, so it is kept as it is; served by an origin
+		// with another base path, its absolute path is not known. Any other declared template is absolute.
+		relative := false
+		if decl, keyed := origins[op.ServiceID]; keyed && op.Kind == APIDeclaredTemplate {
+			if decl.BasePath != origin.BasePath {
+				omit(n.ID, "conflicting_base_path")
+				continue
+			}
+			relative = true
+		}
+		path, vars, shape, ok := apiOpenAPIPath(*origin, op, relative)
 		if !ok {
 			omit(n.ID, "unrepresentable_path_or_base")
 			continue
@@ -160,6 +205,7 @@ func BuildAPIOpenAPI31(in APIProjectionInput, originID string) (APIOpenAPIProjec
 			"x-artex-authentication": "unknown"}
 		parameters := []any{}
 		requestContent := map[string]any{}
+		var requestRequired []string
 		responses := map[string]any{}
 		for _, n := range params[id] {
 			p := n.Parameter.Identity
@@ -174,9 +220,10 @@ func BuildAPIOpenAPI31(in APIProjectionInput, originID string) (APIOpenAPIProjec
 				}
 				provenance["name"] = p.Name
 				provenance["in"] = p.Location
-				provenance["schema"] = map[string]any{}
-				provenance["x-artex-requiredness"] = "unknown"
-				if p.Location == "path" {
+				provenance["schema"] = apiOpenAPISchema(claims[n.ID])
+				req := apiOpenAPIRequiredness(claims[n.ID])
+				provenance["x-artex-requiredness"] = req
+				if p.Location == "path" || req == APISchemaRequired {
 					provenance["required"] = true
 				}
 				parameters = append(parameters, provenance)
@@ -191,9 +238,10 @@ func BuildAPIOpenAPI31(in APIProjectionInput, originID string) (APIOpenAPIProjec
 					omit(n.ID, "nested_schema_projection_pending")
 					continue
 				}
-				provenance["schema"] = map[string]any{}
+				provenance["schema"] = apiOpenAPISchema(claims[n.ID])
 				if p.Direction == "request" {
 					requestContent[p.MediaType] = provenance
+					requestRequired = append(requestRequired, apiOpenAPIRequiredness(claims[n.ID]))
 				} else {
 					r := apiOpenAPIResponse(responses, p.ResponseSelector)
 					content, ok := r["content"].(map[string]any)
@@ -214,7 +262,12 @@ func BuildAPIOpenAPI31(in APIProjectionInput, originID string) (APIOpenAPIProjec
 					headers = map[string]any{}
 					r["headers"] = headers
 				}
-				provenance["schema"] = map[string]any{}
+				provenance["schema"] = apiOpenAPISchema(claims[n.ID])
+				req := apiOpenAPIRequiredness(claims[n.ID])
+				provenance["x-artex-requiredness"] = req
+				if req == APISchemaRequired {
+					provenance["required"] = true
+				}
 				headers[strings.ToLower(p.Name)] = provenance
 			}
 		}
@@ -222,7 +275,17 @@ func BuildAPIOpenAPI31(in APIProjectionInput, originID string) (APIOpenAPIProjec
 			operation["parameters"] = parameters
 		}
 		if len(requestContent) > 0 {
-			operation["requestBody"] = map[string]any{"content": requestContent, "x-artex-requiredness": "unknown"}
+			body := map[string]any{"content": requestContent, "x-artex-requiredness": "unknown"}
+			// The request body is required only when the document declares it for every media type it lists.
+			all := true
+			for _, r := range requestRequired {
+				all = all && r == APISchemaRequired
+			}
+			if all {
+				body["required"] = true
+				body["x-artex-requiredness"] = APISchemaRequired
+			}
+			operation["requestBody"] = body
 		}
 		if len(responses) == 0 {
 			responses["default"] = map[string]any{"description": "Response metadata not known", "x-artex-placeholder": true}
@@ -253,8 +316,8 @@ func BuildAPIOpenAPI31(in APIProjectionInput, originID string) (APIOpenAPIProjec
 		"servers": []any{map[string]any{"url": serverURL, "x-artex-origin-id": origin.ID}},
 		"paths":   paths,
 		"x-artex-inventory": map[string]any{"reconstructed": true, "partial": true,
-			"origin_id": origin.ID, "omissions": omissions, "schema_projection": "identity_only",
-			"limitation": "Known identities only; types, requiredness, authentication and nested schemas are not reconstructed by this slice."},
+			"origin_id": origin.ID, "omissions": omissions, "schema_projection": "identity_and_documented_claims",
+			"limitation": "Known identities; type and required come only from documented schema claims (the latest revision of each specification source), observed types only from x-artex-observed-types, never as type; authentication and nested schemas are not reconstructed."},
 	}
 	data, err := json.Marshal(doc)
 	if err != nil || len(data) > apiProjectionMaxBytes {
@@ -270,4 +333,73 @@ func apiOpenAPIResponse(responses map[string]any, selector string) map[string]an
 		responses[selector] = r
 	}
 	return r
+}
+
+// apiOpenAPIDocumentedValues returns the values of the documented slot
+// kind/name when it is stated without conflict, otherwise nil.
+func apiOpenAPIDocumentedValues(f *APISchemaField, kind, name string) []string {
+	if f == nil {
+		return nil
+	}
+	for _, slot := range f.Documented {
+		if slot.Kind != kind || slot.Name != name || slot.Conflict || len(slot.Sources) == 0 {
+			continue
+		}
+		out := make([]string, 0, len(slot.Sources[0].Values))
+		for _, v := range slot.Sources[0].Values {
+			out = append(out, v.Value)
+		}
+		return out
+	}
+	return nil
+}
+
+// apiOpenAPISchema is the schema object of one parameter: "type" from the
+// documented type slot without conflict only, x-artex-observed-types for the
+// observed union, and an explicit conflict marker. Nothing is guessed: no
+// field means an empty (unknown) schema.
+func apiOpenAPISchema(f *APISchemaField) map[string]any {
+	s := map[string]any{}
+	if f == nil {
+		return s
+	}
+	types := apiOpenAPIDocumentedValues(f, APISchemaKindType, "")
+	if len(types) > 0 {
+		nullable := false
+		for _, v := range apiOpenAPIDocumentedValues(f, APISchemaKindConstraint, "nullable") {
+			nullable = nullable || v == "nullable"
+		}
+		set := map[string]bool{}
+		for _, t := range types {
+			set[t] = true
+		}
+		if nullable {
+			set["null"] = true
+		}
+		sorted := apiSchemaSortedSet(set)
+		if len(sorted) == 1 {
+			s["type"] = sorted[0]
+		} else {
+			s["type"] = sorted
+		}
+	}
+	for _, slot := range f.Documented {
+		if slot.Kind == APISchemaKindType && slot.Conflict {
+			s["x-artex-documented-type-conflict"] = true
+		}
+	}
+	if len(f.ObservedTypes) > 0 {
+		s["x-artex-observed-types"] = append([]string{}, f.ObservedTypes...)
+	}
+	return s
+}
+
+// apiOpenAPIRequiredness is the documented requiredness of a parameter
+// (required or optional, agreed by every documenting source) or unknown.
+// Observations never set it.
+func apiOpenAPIRequiredness(f *APISchemaField) string {
+	if f == nil || (f.Requiredness != APISchemaRequired && f.Requiredness != APISchemaOptional) {
+		return APISchemaRequirednessNone
+	}
+	return f.Requiredness
 }

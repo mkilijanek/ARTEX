@@ -24,7 +24,55 @@ type asmRunBuf struct {
 	classes  map[string]string // finding id -> finding class (asm.Finding has no class field; the findings table has vulnclass)
 	log      []byte
 	logCut   bool
-	closed   bool // the run has been finalised: nothing more is recorded
+	closed   bool                    // the run has been finalised: nothing more is recorded
+	scans    map[string]*asmPortScan // host key -> what its port scans covered (#381); in memory only
+}
+
+// asmPortScan is what the port scans of one host in a run covered: the ports whose dial completed, and whether any
+// scan of the host stopped early (FILTERED, window, rate limit, stop). A stopped scan did not cover its port set (ADR
+// 0022 C1, #428), so the host then names no scanned port at all, not even the ones it probed.
+type asmPortScan struct {
+	ports   map[int]bool
+	stopped bool
+}
+
+// notePortScan records one finished port scan of host. Nothing is recorded once the run is finalised.
+func (b *asmRunBuf) notePortScan(host string, ports []int, stopped bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	if b.scans == nil {
+		b.scans = map[string]*asmPortScan{}
+	}
+	sc := b.scans[host]
+	if sc == nil {
+		sc = &asmPortScan{ports: map[int]bool{}}
+		b.scans[host] = sc
+	}
+	sc.stopped = sc.stopped || stopped
+	for _, p := range ports {
+		sc.ports[p] = true
+	}
+}
+
+// scannedPortsLocked is asm.DiffOptions.ScannedPorts: the ports each host's scans covered, sorted, for every host none
+// of whose scans stopped early. A buffer rebuilt after a restart has none: no port absence is then qualified.
+func (b *asmRunBuf) scannedPortsLocked() map[string][]int {
+	out := map[string][]int{}
+	for host, sc := range b.scans {
+		if sc.stopped {
+			continue
+		}
+		ps := make([]int, 0, len(sc.ports))
+		for p := range sc.ports {
+			ps = append(ps, p)
+		}
+		slices.Sort(ps)
+		out[host] = ps
+	}
+	return out
 }
 
 // asmLogCap is the size of actions.log kept in memory and stored (ADR 6: 16 MiB, then truncated with a flag).

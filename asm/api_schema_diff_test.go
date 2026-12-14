@@ -145,6 +145,32 @@ func TestAPISchemaDiffNoFalseRemoval(t *testing.T) {
 	}
 }
 
+// A partial specification (an offline import) that restates a slot with another value records the addition only: a
+// partial source never states a removal (#314 A11), not even of a value it replaced. The conflict gate is kept too.
+func TestAPISchemaDiffPartialSpecificationRecordsAdditionsOnly(t *testing.T) {
+	p, q := apiSchemaID('a'), apiSchemaID('b')
+	prev := APISchemaSnapshot{Revision: apiSchemaRevision("specification", "a1", "partial", p, q), Claims: []APISchemaClaim{
+		docClaim(p, "type", "integer", "spec-a", "a1", 0), docClaim(p, "requiredness", "required", "spec-a", "a1", 0),
+		docClaim(p, "constraint", "nullable", "spec-a", "a1", 0), docClaim(q, "type", "string", "spec-a", "a1", 0)}}
+	cur := APISchemaSnapshot{Revision: apiSchemaRevision("specification", "a2", "partial", p, q), Claims: []APISchemaClaim{
+		docClaim(p, "type", "string", "spec-a", "a2", 1), docClaim(p, "requiredness", "optional", "spec-a", "a2", 1)}}
+	d := mustDiff(t, &prev, cur)
+	got, _ := json.Marshal(d.Changes)
+	want := `[{"kind":"documented_changed","parameter_id":"` + p + `","claim_kind":"requiredness","added":["optional"]},` +
+		`{"kind":"documented_changed","parameter_id":"` + p + `","claim_kind":"type","added":["string"]}]`
+	if d.Comparison != "compared" || d.NegativeAllowed || string(got) != want {
+		t.Fatalf("partial retype: %s %+v\nwant %s", got, d, want)
+	}
+	// A restated slot that now agrees with another source resolves nothing.
+	prev, cur = apiSchemaConflictFixture()
+	prev.Revision.Coverage, cur.Revision.Coverage = "partial", "partial"
+	cur.Claims = []APISchemaClaim{docClaim(p, "constraint", "max_length=64", "spec-a", "a2", 1)}
+	d = mustDiff(t, &prev, cur)
+	if got, _ := json.Marshal(apiSchemaKinds(d)); string(got) != `["documented_changed:constraint:max_length"]` || len(d.Changes[0].Removed) != 0 {
+		t.Fatalf("partial restated conflict slot: %s %+v", got, d)
+	}
+}
+
 func TestAPISchemaDiffInitialReplayAndInvalid(t *testing.T) {
 	prev, cur := apiSchemaConflictFixture()
 	if d := mustDiff(t, nil, prev); d.Comparison != "initial" || len(d.Changes) != 0 {
