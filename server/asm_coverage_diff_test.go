@@ -195,6 +195,11 @@ func TestASMCoverageDiffMissingManifestFailsClosed(t *testing.T) {
 
 			ctx, run := f.run()
 			cov.mark(run)
+			if name != "invalid stored row" {
+				// Every tool call records its attempt (#378), so a manifest without entries (ADR 0022 C4: missing) is a
+				// run whose coverage writes stored nothing: a writer that keeps no row and reports no failure.
+				f.s.asmRT().recordCov = func(context.Context, int64, asm.CoverageEntry) error { return nil }
+			}
 			f.mustOK(ctx, "asm_ct_lookup", `{"domain":"asm-t.example"}`)
 			f.mustOK(ctx, "asm_dns_query", `{"name":"www.asm-t.example"}`)
 			f.mustOK(ctx, "asm_record_asset", `{"host":"www.asm-t.example"}`)
@@ -312,7 +317,10 @@ func TestASMCoverageDiffFilteredHostClosesNothing(t *testing.T) {
 		t.Fatalf("scan: %v", out)
 	}
 	a.asmCover(run, asm.CheckDNS, host, asm.CoverageOK, "")
-	a.asmCover(run, asm.CheckPortScan, host, asm.CoverageOK, "") // no FILTERED detail: the scanned set alone must hold
+	// The scan itself recorded its attempt as partial FILTERED (#378). An ok attempt added without a detail does not
+	// change the effective outcome: partial wins over ok (ADR 0022 section 2.1 precedence), so the ports are
+	// unverified as incomplete, never closed.
+	a.asmCover(run, asm.CheckPortScan, host, asm.CoverageOK, "")
 	if out := a.mustOK(ctx, "asm_finish_run", `{"summary":"filtered"}`); out["status"] != "complete" {
 		t.Fatalf("finish: %v", out)
 	}
@@ -334,8 +342,8 @@ func TestASMCoverageDiffFilteredHostClosesNothing(t *testing.T) {
 		t.Fatalf("unverified ports %+v, want 4", us)
 	}
 	for _, u := range us {
-		if u.Reason != asm.AbsenceReasonCoverageNotAchieved {
-			t.Errorf("port %d reason %s", u.Port, u.Reason)
+		if u.Reason != asm.AbsenceReasonIncomplete || u.Outcome != asm.CoveragePartial {
+			t.Errorf("port %d reason %s outcome %s, want incomplete partial", u.Port, u.Reason, u.Outcome)
 		}
 	}
 
