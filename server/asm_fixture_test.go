@@ -14,7 +14,8 @@ package server
 //     JSON endpoints, 401/403/404/405 and an HTML page on the scope's sensitive paths), big.* (a JSON root larger than
 //     the 64 KiB read cap), map.* (a map-keyed object with more children than the field policy accepts), hop.* (an
 //     in-scope redirect with a sentinel in its query), leave.* / leavex.* (redirects to an out-of-scope and to an
-//     excluded host). setV2 switches the api root to a richer body and makes /v1/items a 404 (missing observation).
+//     excluded host). setV2 switches the api root to a richer body, makes /v1/items a 404 (missing observation)
+//     and makes /v1/orders, a 404 before, a new JSON endpoint.
 //   - a second asmFXApp (denied) behind every out-of-scope and excluded address: any request to it is a failure.
 //   - every request is recorded (listener, host, method, path, query) by asmFXApp and every dial by asmNetFix, so a
 //     test can assert zero out-of-scope connections and that only the approved fixed paths were requested.
@@ -200,6 +201,12 @@ func (a *asmFXApp) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 			a.write(rw, 405, js, a.bodies["problem.json"])
 		case "/v1/page":
 			a.write(rw, 200, "text/html; charset=utf-8", []byte("<html><body>page</body></html>"))
+		case "/v1/orders":
+			if a.v2.Load() { // a new endpoint of the second version; before it, a 404 (not an operation)
+				a.write(rw, 200, js, a.bodies["items.json"])
+				return
+			}
+			a.write(rw, 404, js, a.bodies["problem.json"])
 		default:
 			a.write(rw, 404, js, a.bodies["problem.json"])
 		}
