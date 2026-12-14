@@ -1,0 +1,135 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"sort"
+	"strings"
+
+	"github.com/mkilijanek/artex/asm"
+	"github.com/mkilijanek/artex/db"
+)
+
+// Coverage-qualified run diff (#381, ADR 0022 sections 2.1 and 2.2: C1, C2 and C4).
+//
+// A run with a coverage version (asmRuntime.coverageVersion) is diffed with its stored coverage manifest
+// (db.ASMRunCoverage): a baseline asset, port, service or finding the run did not see is removed, closed, cleared or
+// resolved only on qualifying negative evidence for it (asm.Diff). A run with coverage version 0 is a historical run
+// and keeps the legacy rule unchanged.
+//
+//   - Fail closed (C4). A run with a coverage version whose manifest cannot be read, is invalid, or has no entry at
+//     all is diffed with no manifest: asm.Diff then removes, resolves and closes nothing and returns coverage_missing.
+//     The run is finalised as partial (never complete, so never a baseline), with stop reason coverage_missing unless
+//     it already stopped for another reason, and the marker is in changes.json and summary.md.
+//   - Ports (#428). DiffOptions.ScannedPorts names, per host, the ports the run's port scans completed a dial to
+//     (asmRunBuf.notePortScan). A host any of whose scans stopped early, FILTERED included, names none: a filtered host
+//     never closes a port and never counts a miss for one.
+//   - Mappings. The run does not yet record which endpoint a service probe addressed or which check and endpoint would
+//     re-test a finding, so EndpointTargets and FindingCoverage are empty. Every such absence is therefore carried
+//     over and listed as unverified with reason no_target, in changes.json and summary.md: a missing mapping is
+//     visible, never silent.
+
+// asmCoverageVersion is the coverage version of run (0: the legacy rule).
+func (s *Server) asmCoverageVersion(run *db.ASMRun) int {
+	if f := s.asmRT().coverageVersion; f != nil {
+		return f(run)
+	}
+	return 0
+}
+
+// asmNotePortScan records in the run's buffer the ports one port scan of host completed a dial to, and whether the
+// scan stopped early. Without a buffer nothing is recorded, and the diff qualifies no port of the host.
+func (s *Server) asmNotePortScan(ctx context.Context, ses *asmSession, host string, scanned map[int]asmDialClass, stopped bool) {
+	buf, err := s.asmBuf(ctx, ses.run.ID)
+	if err != nil {
+		return
+	}
+	ports := make([]int, 0, len(scanned))
+	for p := range scanned {
+		ports = append(ports, p)
+	}
+	buf.notePortScan(host, ports, stopped)
+}
+
+// asmCoverageOptions sets the coverage fields of opts for run. buf is the run's buffer, locked by the caller.
+func (s *Server) asmCoverageOptions(ctx context.Context, run *db.ASMRun, buf *asmRunBuf, opts *asm.DiffOptions) {
+	v := s.asmCoverageVersion(run)
+	if v == 0 {
+		return
+	}
+	opts.CoverageVersion = v
+	opts.ScannedPorts = buf.scannedPortsLocked()
+	m, err := s.m.pg.ASMRunCoverage(ctx, run.ID)
+	switch {
+	case err != nil:
+		log.Printf("[asm] run=%d coverage manifest: %v; the diff fails closed (%s)", run.ID, err, asm.CoverageMissing)
+	case len(m.Entries) == 0:
+		log.Printf("[asm] run=%d coverage manifest has no entry; the diff fails closed (%s)", run.ID, asm.CoverageMissing)
+	default:
+		opts.Coverage = &m
+	}
+}
+
+// asmSummaryCoverage writes the coverage lines of summary.md's header: nothing for a legacy run.
+func asmSummaryCoverage(b *strings.Builder, r asm.Result) {
+	if r.Changes.CoverageVersion == 0 {
+		return
+	}
+	fmt.Fprintf(b, "- Coverage version: %d\n", r.Changes.CoverageVersion)
+	if r.CoverageError != "" {
+		fmt.Fprintf(b, "- Coverage error: %s (fail closed: nothing was removed, closed or resolved, and the run is not complete)\n", r.CoverageError)
+	}
+	byReason := map[string]int{}
+	for _, u := range r.Unverified {
+		byReason[u.Reason]++
+	}
+	reasons := make([]string, 0, len(byReason))
+	for k := range byReason {
+		reasons = append(reasons, k)
+	}
+	sort.Strings(reasons)
+	parts := make([]string, 0, len(reasons))
+	for _, k := range reasons {
+		parts = append(parts, fmt.Sprintf("%s %d", k, byReason[k]))
+	}
+	fmt.Fprintf(b, "- Unverified absences (carried over, not changes): %d", len(r.Unverified))
+	if len(parts) > 0 {
+		fmt.Fprintf(b, " (%s)", strings.Join(parts, ", "))
+	}
+	b.WriteString("\n")
+	if n := byReason[asm.AbsenceReasonNoTarget]; n > 0 {
+		fmt.Fprintf(b, "- Missing check mapping (no_target): %d facts have no check target to qualify their absence\n", n)
+	}
+}
+
+// asmSummaryUnverified writes the section listing the unverified absences (at most 50): nothing for a legacy run.
+func asmSummaryUnverified(b *strings.Builder, r asm.Result) {
+	if r.Changes.CoverageVersion == 0 {
+		return
+	}
+	fmt.Fprintf(b, "## Unverified absences (%d)\n\n", len(r.Unverified))
+	for i, u := range r.Unverified {
+		if i == 50 {
+			fmt.Fprintf(b, "- ... %d more (changes.json lists them all)\n", len(r.Unverified)-50)
+			break
+		}
+		what := u.Asset
+		if u.Port != 0 {
+			what = fmt.Sprintf("%s %d/%s", u.Asset, u.Port, u.Proto)
+		}
+		if u.FindingID != "" {
+			what += " finding " + u.FindingID[:min(12, len(u.FindingID))]
+		}
+		line := fmt.Sprintf("- %s %s: %s %s", u.Kind, asmOneLine(what, 160), u.Status, u.Reason)
+		if u.Check != "" {
+			line += " (check " + u.Check
+			if u.Outcome != "" {
+				line += " " + string(u.Outcome)
+			}
+			line += ")"
+		}
+		b.WriteString(line + "\n")
+	}
+	b.WriteString("\n")
+}
