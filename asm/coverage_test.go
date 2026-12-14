@@ -174,6 +174,21 @@ func TestCoverageCheckAndDetailValidation(t *testing.T) {
 	}
 }
 
+// effectiveProjection is the manifest without its attempt history: the part that must not depend on the recording order.
+func effectiveProjection(t *testing.T, m CoverageManifest) []byte {
+	t.Helper()
+	p := CoverageManifest{}
+	for _, e := range m.Entries {
+		p.Entries = append(p.Entries, CoverageEntry{Check: e.Check, Target: e.Target, Outcome: e.Outcome, Detail: e.Detail, Evidence: e.Evidence, Observed: e.Observed})
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// The effective outcome, detail and Observed do not depend on the recording order; the attempts keep that order.
 func TestCoverageEqualOutcomeDetailIsOrderIndependent(t *testing.T) {
 	a := CoverageEntry{Check: "c", Target: "example.test", Outcome: CoverageFailed, Detail: "waf_block"}
 	b := CoverageEntry{Check: "c", Target: "example.test", Outcome: CoverageFailed, Detail: "consecutive_5xx"}
@@ -182,13 +197,20 @@ func TestCoverageEqualOutcomeDetailIsOrderIndependent(t *testing.T) {
 	mustAdd(t, &m1, b)
 	mustAdd(t, &m2, b)
 	mustAdd(t, &m2, a)
-	j1, _ := json.Marshal(m1)
-	j2, _ := json.Marshal(m2)
-	if !bytes.Equal(j1, j2) {
-		t.Errorf("order dependent:\n%s\n%s", j1, j2)
+	if p1, p2 := effectiveProjection(t, m1), effectiveProjection(t, m2); !bytes.Equal(p1, p2) {
+		t.Errorf("order dependent:\n%s\n%s", p1, p2)
+	}
+	if m1.Entries[0].Detail != "consecutive_5xx" {
+		t.Errorf("effective detail %q, want consecutive_5xx", m1.Entries[0].Detail)
+	}
+	at1, at2 := m1.Entries[0].Attempts, m2.Entries[0].Attempts
+	if len(at1) != 2 || at1[0].Detail != "waf_block" || at1[1].Detail != "consecutive_5xx" || at2[0].Detail != "consecutive_5xx" || at2[1].Detail != "waf_block" {
+		t.Errorf("attempts not kept in recording order: %+v / %+v", at1, at2)
 	}
 }
 
+// The same recording gives byte-identical JSON, entries sorted by check and target; a shuffled recording gives the same
+// effective projection (only the attempt order follows the recording).
 func TestCoverageJSONDeterministic(t *testing.T) {
 	var entries []CoverageEntry
 	for i, o := range allCoverageOutcomes {
@@ -197,26 +219,35 @@ func TestCoverageJSONDeterministic(t *testing.T) {
 		}
 	}
 	entries = append(entries, CoverageEntry{Check: "asm_port_scan", Target: "192.0.2.7", Outcome: CoverageOK},
-		CoverageEntry{Check: "asm_port_scan", Target: "2001:db8::7", Outcome: CoverageTimeout, Detail: "deadline"})
+		CoverageEntry{Check: "asm_port_scan", Target: "2001:db8::7", Outcome: CoverageTimeout, Detail: "deadline", Evidence: "run-1-ev-7"})
 
-	var want []byte
+	build := func(es []CoverageEntry) CoverageManifest {
+		var m CoverageManifest
+		for _, e := range es {
+			mustAdd(t, &m, e)
+		}
+		return m
+	}
+	var want, wantProj []byte
 	rng := rand.New(rand.NewSource(1))
 	for round := 0; round < 20; round++ {
 		rng.Shuffle(len(entries), func(i, j int) { entries[i], entries[j] = entries[j], entries[i] })
-		var m CoverageManifest
-		for _, e := range entries {
-			mustAdd(t, &m, e)
-		}
+		m := build(entries)
 		got, err := json.Marshal(m)
 		if err != nil {
 			t.Fatal(err)
 		}
+		again, err := json.Marshal(build(entries))
+		if err != nil || !bytes.Equal(got, again) {
+			t.Fatalf("round %d: the same recording gave different JSON:\n%s\n%s", round, got, again)
+		}
+		proj := effectiveProjection(t, m)
 		if round == 0 {
-			want = got
+			want, wantProj = got, proj
 			continue
 		}
-		if !bytes.Equal(got, want) {
-			t.Fatalf("round %d differs:\n%s\n%s", round, got, want)
+		if !bytes.Equal(proj, wantProj) {
+			t.Fatalf("round %d: the effective coverage differs:\n%s\n%s", round, proj, wantProj)
 		}
 	}
 	var decoded struct {
@@ -229,6 +260,13 @@ func TestCoverageJSONDeterministic(t *testing.T) {
 		p, c := decoded.Entries[i-1], decoded.Entries[i]
 		if p.Check > c.Check || p.Check == c.Check && p.Target >= c.Target {
 			t.Fatalf("not sorted at %d: %+v then %+v", i, p, c)
+		}
+	}
+	for _, e := range decoded.Entries {
+		for i := 1; i < len(e.Attempts); i++ {
+			if e.Attempts[i].Seq <= e.Attempts[i-1].Seq {
+				t.Fatalf("attempts of (%s, %s) not in seq order: %+v", e.Check, e.Target, e.Attempts)
+			}
 		}
 	}
 	var empty CoverageManifest
