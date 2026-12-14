@@ -5,7 +5,7 @@
 -- allowlist. The empty string means "no reason recorded" (a complete revision, a revision without a reason, and every
 -- revision stored before this migration). A complete revision never has a reason (CHECK). The reason is not part of the
 -- revision digest: a revision stored before this migration replays as a no-op.
--- Provisional number: renumbered at the final rebase if an earlier number is free.
+-- Number: 5014 was the next free number on main after 5013 when it was chosen.
 ALTER TABLE asm_api_source_revisions ADD COLUMN IF NOT EXISTS partial_reason TEXT NOT NULL DEFAULT ''
     CONSTRAINT asm_api_source_revisions_partial_reason_check CHECK (partial_reason ~ '^[a-z_]{0,32}$');
 -- Idempotent like the other fork migrations (a start may re-run it on a schema that already has it): drop, then add.

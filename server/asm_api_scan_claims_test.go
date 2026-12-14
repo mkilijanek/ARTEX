@@ -210,7 +210,7 @@ func TestASMAPIScanFeedsObservedSchemaClaims(t *testing.T) {
 		t.Fatalf("observed claims after run 1: %v", types)
 	}
 	revs, _, err := pg.ListAPISourceRevisions(ctx0, f.sched.ID, srcID, 0, 50)
-	// A secret-like name was suppressed: the revision is partial for that fixed reason (migration 5016).
+	// A secret-like name was suppressed: the revision is partial for that fixed reason (migration 5014).
 	if err != nil || len(revs) != 1 || revs[0].Coverage != "partial" || revs[0].PartialReason != db.APIPartialBodyRedacted {
 		t.Fatalf("revisions after run 1 (two identical probes must be one revision): %+v %v", revs, err)
 	}

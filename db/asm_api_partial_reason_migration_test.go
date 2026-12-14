@@ -11,35 +11,34 @@ import (
 	"github.com/mkilijanek/artex/db/dbtest"
 )
 
-// Migration 5016 (the partial reason of the ASM API revision ledger, issue #323 S4; provisional number, renumbered at the
-// final rebase) and its guarded drop recipe testdata/upgrade/rollback-drop-5016.sql. A database this release started has
-// 5016 as its newest fork migration, so the recipes of every earlier migration refuse it until 5016 is dropped.
+// Migration 5014 (the partial reason of the ASM API revision ledger, issue #323 S4) and its guarded drop recipe testdata/upgrade/rollback-drop-5014.sql. A database this release started has
+// 5014 as its newest fork migration, so the recipes of every earlier migration refuse it until 5014 is dropped.
 
 const (
-	partialReasonMigration        = "5016_asm_api_partial_reason.sql"
-	rollbackDropPartialReasonFile = "rollback-drop-5016.sql"
+	partialReasonMigration        = "5014_asm_api_partial_reason.sql"
+	rollbackDropPartialReasonFile = "rollback-drop-5014.sql"
 )
 
-// dropPartialReasonMigrationIfRecorded runs the recipe of 5016 when the ledger has it (it is the newest, so it runs first).
+// dropPartialReasonMigrationIfRecorded runs the recipe of 5014 when the ledger has it (it is the newest, so it runs first).
 func dropPartialReasonMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
 	var n int
-	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5016`).Scan(&n); err != nil {
+	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5014`).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n == 0 {
 		return
 	}
 	if err := rollbackRunScript(t, d.DB, rollbackDropPartialReasonFile); err != nil {
-		t.Fatalf("the 5016 drop failed (%s)", dbtest.AtomicErrorSummary(err))
+		t.Fatalf("the 5014 drop failed (%s)", dbtest.AtomicErrorSummary(err))
 	}
 }
 
-// withPre5016Shim runs fn, an ingest of the current code standing in for a release before 5016, on a schema without the
+// withPre5014Shim runs fn, an ingest of the current code standing in for a release before 5014, on a schema without the
 // column: the current code reads and writes partial_reason, the older release does not. The shim adds the bare column
 // (no CHECK) for fn and drops it afterwards, so the row is stored exactly as the older release stores it (the column did
-// not exist; its value is gone) and the upgrade applies 5016 to the pre-5016 schema.
-func withPre5016Shim(t *testing.T, conn *sql.DB, fn func()) {
+// not exist; its value is gone) and the upgrade applies 5014 to the pre-5014 schema.
+func withPre5014Shim(t *testing.T, conn *sql.DB, fn func()) {
 	t.Helper()
 	if _, err := conn.Exec(`ALTER TABLE asm_api_source_revisions ADD COLUMN partial_reason TEXT NOT NULL DEFAULT ''`); err != nil {
 		t.Fatal(err)
@@ -59,7 +58,7 @@ func partialReasonColumnExists(t *testing.T, q *sql.DB) bool {
 	return n == 1
 }
 
-// A binary that does not ship 5016 refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5016,
+// A binary that does not ship 5014 refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5014,
 // leaving the column and the ledger as they are.
 func TestMigrationAPIPartialReasonOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "apireasonolder")
@@ -67,9 +66,9 @@ func TestMigrationAPIPartialReasonOlderBinaryRefusesUnlessAllowed(t *testing.T) 
 	older := migrationSet(t, fstest.MapFS{partialReasonMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
-	requireRefusal(t, tmp, older, "unknown", "5016", partialReasonMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
+	requireRefusal(t, tmp, older, "unknown", "5014", partialReasonMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5016")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5014")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	if !partialReasonColumnExists(t, conn) {
@@ -78,8 +77,8 @@ func TestMigrationAPIPartialReasonOlderBinaryRefusesUnlessAllowed(t *testing.T) 
 	requireEmbeddedLedger(t, readLedger(t, conn))
 }
 
-// The guarded drop removes the column, its CHECKs and the ledger row, only when 5016 is the newest fork migration under its
-// shipped name; the revisions (with their digests) stay, so a replay is still a no-op; the next start applies 5016 again.
+// The guarded drop removes the column, its CHECKs and the ledger row, only when 5014 is the newest fork migration under its
+// shipped name; the revisions (with their digests) stay, so a replay is still a no-op; the next start applies 5014 again.
 func TestMigrationAPIPartialReasonDropRecipeIsGuardedAndReversible(t *testing.T) {
 	tmp := dbtest.TempDatabase(t, dbtest.RequireServer(t), "apireasondrop")
 	d := startup(t, tmp.DSN)
@@ -97,23 +96,23 @@ func TestMigrationAPIPartialReasonDropRecipeIsGuardedAndReversible(t *testing.T)
 		t.Fatal(err)
 	}
 	before := captureMigrationState(t, tmp)
-	requireGuardRefusal(t, "5016 with 5999 on record", rollbackRunScript(t, d.DB, rollbackDropPartialReasonFile), "5016 is not the newest fork migration")
+	requireGuardRefusal(t, "5014 with 5999 on record", rollbackRunScript(t, d.DB, rollbackDropPartialReasonFile), "5014 is not the newest fork migration")
 	requireMigrationStateUnchanged(t, "after the refused recipe", before, captureMigrationState(t, tmp))
 	if _, err := d.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = 5999`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec(`UPDATE schema_migrations SET name = '5016_renamed.sql' WHERE version = 5016`); err != nil {
+	if _, err := d.Exec(`UPDATE schema_migrations SET name = '5014_renamed.sql' WHERE version = 5014`); err != nil {
 		t.Fatal(err)
 	}
-	requireGuardRefusal(t, "5016 under another name", rollbackRunScript(t, d.DB, rollbackDropPartialReasonFile), "5016 is recorded under another name")
-	if _, err := d.Exec(`UPDATE schema_migrations SET name = $1 WHERE version = 5016`, partialReasonMigration); err != nil {
+	requireGuardRefusal(t, "5014 under another name", rollbackRunScript(t, d.DB, rollbackDropPartialReasonFile), "5014 is recorded under another name")
+	if _, err := d.Exec(`UPDATE schema_migrations SET name = $1 WHERE version = 5014`, partialReasonMigration); err != nil {
 		t.Fatal(err)
 	}
-	requireGuardRefusal(t, "the 5013 recipe before 5016", rollbackRunScript(t, d.DB, rollbackDropSchemaClaimsFile), "5013 is not the newest fork migration")
-	requireGuardRefusal(t, "the 5012 recipe before 5016", rollbackRunScript(t, d.DB, rollbackDropAPIInventoryFile), "5012 is not the newest fork migration")
+	requireGuardRefusal(t, "the 5013 recipe before 5014", rollbackRunScript(t, d.DB, rollbackDropSchemaClaimsFile), "5013 is not the newest fork migration")
+	requireGuardRefusal(t, "the 5012 recipe before 5014", rollbackRunScript(t, d.DB, rollbackDropAPIInventoryFile), "5012 is not the newest fork migration")
 
 	if err := rollbackRunScript(t, d.DB, rollbackDropPartialReasonFile); err != nil {
-		t.Fatalf("the 5016 drop failed (%s)", dbtest.AtomicErrorSummary(err))
+		t.Fatalf("the 5014 drop failed (%s)", dbtest.AtomicErrorSummary(err))
 	}
 	if partialReasonColumnExists(t, d.DB) {
 		t.Error("the recipe left the column")
@@ -125,14 +124,14 @@ func TestMigrationAPIPartialReasonDropRecipeIsGuardedAndReversible(t *testing.T)
 	if err := d.QueryRow(`SELECT count(*) FROM asm_api_source_revisions WHERE schedule_id = $1`, sid).Scan(&n); err != nil || n != 1 {
 		t.Errorf("the ledger has %d revisions after the recipe (%v), want the 1 it had", n, err)
 	}
-	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5016`).Scan(&n); err != nil || n != 0 {
-		t.Errorf("the ledger row of 5016 is still there (%d, %v)", n, err)
+	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5014`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("the ledger row of 5014 is still there (%d, %v)", n, err)
 	}
 	if granted, waiting, err := dbtest.AtomicAdvisoryLocks(ctx, d.DB, schemaMigrationLockKey); err != nil || granted != 0 || waiting != 0 {
 		t.Errorf("after the recipe: %d granted and %d waiting locks (err %v), want 0 and 0", granted, waiting, err)
 	}
 	if err := rollbackRunScript(t, d.DB, rollbackDropPartialReasonFile); err == nil {
-		t.Error("a second run of the recipe succeeded on a ledger without 5016")
+		t.Error("a second run of the recipe succeeded on a ledger without 5014")
 	}
 
 	d2 := startup(t, tmp.DSN)
@@ -146,7 +145,7 @@ func TestMigrationAPIPartialReasonDropRecipeIsGuardedAndReversible(t *testing.T)
 	}
 }
 
-// Upgrade from the release before 5016: a revision stored by that release (no reason) replays as a no-op after the
+// Upgrade from the release before 5014: a revision stored by that release (no reason) replays as a no-op after the
 // upgrade, also when the replay now carries a reason (the reason is not in the digest and is not backfilled); a second
 // start changes nothing.
 func TestMigrationAPIPartialReasonUpgradeKeepsStoredRevisionsReplayable(t *testing.T) {
@@ -165,12 +164,12 @@ func TestMigrationAPIPartialReasonUpgradeKeepsStoredRevisionsReplayable(t *testi
 	spec := apiTestRevision(sid, "spec", "r1", "complete", "specification", 1)
 	d0, err := openWithMigrations(tmp.DSN, pre)
 	if err != nil {
-		t.Fatalf("start of the release before 5016 failed (%s)", dbtest.AtomicErrorSummary(err))
+		t.Fatalf("start of the release before 5014 failed (%s)", dbtest.AtomicErrorSummary(err))
 	}
-	withPre5016Shim(t, conn, func() {
+	withPre5014Shim(t, conn, func() {
 		for _, in := range []APIRevisionInput{old, spec} {
 			if _, err := d0.IngestAPIRevision(context.Background(), in); err != nil {
-				t.Fatalf("ingest on the release before 5016: %v", err)
+				t.Fatalf("ingest on the release before 5014: %v", err)
 			}
 		}
 	})

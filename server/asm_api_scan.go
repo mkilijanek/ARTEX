@@ -45,7 +45,7 @@ import (
 //   - the evidence reference of an observation is per observation: the run, the tool and a short suffix of the
 //     revision id, the same token actions.log prints;
 //   - the reason a revision is partial (the note: body_not_read, body_truncated, body_unparsed, body_fields_capped,
-//     body_redacted; the db.APIPartial* constants) is stored as the partial_reason of the revision (migration 5016), keyed into
+//     body_redacted; the db.APIPartial* constants) is stored as the partial_reason of the revision (migration 5014), keyed into
 //     the revision id and printed in actions.log; a note of "ok" stores no reason;
 //   - ingestion never fails or changes a probe: an error is logged and counted.
 

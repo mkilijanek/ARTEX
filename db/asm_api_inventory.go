@@ -162,7 +162,7 @@ type APIRevisionInput struct {
 	ParserRevision string
 	PolicyRevision string
 	Coverage       string // complete, partial, failed, not_tested
-	// PartialReason is why a partial revision is partial: "" or one of the APIPartial* fixed tokens (migration 5016).
+	// PartialReason is why a partial revision is partial: "" or one of the APIPartial* fixed tokens (migration 5014).
 	// Only a partial revision may carry one. It is not part of the digest (see IngestAPIRevision).
 	PartialReason string
 	RunID         *int64 // optional provenance; must belong to ScheduleID
@@ -173,7 +173,7 @@ type APIRevisionInput struct {
 	Retain int
 }
 
-// Partial reasons (migration 5016): why an observation revision is partial. Fixed tokens only, never target text; these
+// Partial reasons (migration 5014): why an observation revision is partial. Fixed tokens only, never target text; these
 // are exactly the reasons the scanner-side inventory produces for a revision it stores (server/asm_api_scan.go).
 const (
 	APIPartialBodyNotRead      = "body_not_read"      // the probe reads no body (header names only)
@@ -470,7 +470,7 @@ ON CONFLICT DO NOTHING`, in.ScheduleID, in.SourceID, in.SourceKind); err != nil 
 	switch qerr := tx.QueryRowContext(ctx, `SELECT digest, coverage, partial_reason, seq, details_pruned_at FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND revision_id = $3`,
 		in.ScheduleID, in.SourceID, in.RevisionID).Scan(&oldDigest, &oldCoverage, &oldReason, &oldSeq, &oldPruned); {
 	case qerr == nil:
-		// The partial reason is not in the digest: a revision stored before migration 5016 has none (""), so its replay
+		// The partial reason is not in the digest: a revision stored before migration 5014 has none (""), so its replay
 		// with a reason is still a no-op (the reason is not backfilled). Two different recorded reasons for one revision
 		// id are a conflict, like two coverages.
 		if oldDigest != digest || oldCoverage != in.Coverage || (oldReason != "" && oldReason != in.PartialReason) {

@@ -706,8 +706,8 @@ CHECK is not altered).
 
 `db/migrations/5016_asm_api_partial_reason.sql` (first line `-- downgrade-safe: yes: one added column ...`) adds
 `asm_api_source_revisions.partial_reason` (issue #323 S4, parent #314): why an observation revision of the API inventory
-is partial, as a fixed token. **Provisional number**: 5014 and 5015 are held by other open pull requests; the file is
-renumbered at the final rebase.
+is partial, as a fixed token. **Number.** `5014` was the next free number on `main`
+after `5013` (checked with `git ls-tree origin/main db/migrations`).
 
 - **Downgrade-safe: yes.** `TEXT NOT NULL DEFAULT ''` plus two CHECKs: `partial_reason ~ '^[a-z_]{0,32}$'` and
   `coverage <> 'complete' OR partial_reason = ''`. An older binary neither reads nor writes the column; its inserts get

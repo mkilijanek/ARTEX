@@ -73,7 +73,7 @@ func TestMigrationUsersOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5008", usersMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5016") // 5009, 5010, 5011, 5012, 5013 and 5016 are on record too
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5014") // 5009, 5010, 5011, 5012, 5013 and 5014 are on record too
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	if !migrationTableExists(t, conn, "users") {

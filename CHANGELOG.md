@@ -14,12 +14,12 @@ All notable changes to this project are documented in this file. The format is b
 - An observation source with no complete revision (a scan is always partial) now records the growth of its observed
   type unions (`type_added`, `type_union_changed`) against the newest earlier kept revision of the source; the
   membership diff keeps its complete-only baseline, and nothing is ever removed.
-- Migration `5016_asm_api_partial_reason.sql` (provisional number, renumbered at the final rebase; downgrade-safe: yes):
+- Migration `5014_asm_api_partial_reason.sql` (downgrade-safe: yes):
   `asm_api_source_revisions.partial_reason`, the fixed token for why a scan revision is partial (`body_not_read`,
   `body_truncated`, `body_unparsed`, `body_fields_capped`, `body_redacted`; `''` for none and always for a complete
   revision, by CHECK). Written by `IngestAPIRevision` (`APIRevisionInput.PartialReason`, Go allowlist), read on
   `APISourceRevisionRow.PartialReason`. Not in the digest: stored revisions replay as no-ops. Drop recipe
-  `rollback-drop-5016.sql` runs first of all recipes.
+  `rollback-drop-5014.sql` runs first of all recipes.
 
 ### Added: scanner-side partial API inventory from the authorized ASM scan lifecycle (#322, Refs #314, Refs #328)
 

@@ -218,8 +218,9 @@ func TestASMAcceptanceA21ObservedInventory(t *testing.T) {
 	// Evidence provenance: every observation names this run and the tool; actions.log carries the same reference and
 	// the explicit partial notes.
 	var bad int
-	if err := x.s.m.pg.QueryRow(`SELECT count(*) FROM asm_api_operation_observations WHERE schedule_id=$1 AND evidence_ref NOT IN ($2,$3)`,
-		x.sched.ID, "run-"+strconv.FormatInt(run.ID, 10)+"-asm_http_fingerprint", "run-"+strconv.FormatInt(run.ID, 10)+"-asm_path_check").Scan(&bad); err != nil || bad != 0 {
+	// The reference is per observation (#323 S4): the run, the tool and 12 hex of the revision id.
+	if err := x.s.m.pg.QueryRow(`SELECT count(*) FROM asm_api_operation_observations WHERE schedule_id=$1 AND evidence_ref !~ $2`,
+		x.sched.ID, "^run-"+strconv.FormatInt(run.ID, 10)+"-(asm_http_fingerprint|asm_path_check)-[0-9a-f]{12}$").Scan(&bad); err != nil || bad != 0 {
 		t.Errorf("observations without the run/tool evidence: %d %v", bad, err)
 	}
 	logs := x.artifact(run, "actions.log")
