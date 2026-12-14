@@ -142,24 +142,22 @@ func asmWorkEvidence(w asm.DurableWorkItem) string {
 	return "work-" + w.ID[:min(32, len(w.ID))] + "-" + strconv.Itoa(w.Attempts)
 }
 
-// asmWorkCoverage is the (check, target) an item's call records its coverage under, and whether that target is pinned
-// (an endpoint key the tool must not replace). An empty target records nothing (seed_domain, rdap_asn).
-func asmWorkCoverage(w asm.DurableWorkItem) (check, target string, pinned bool) {
+// asmWorkCoverage is the (check, target) an item's call plans its coverage under. An empty target records nothing
+// (seed_domain, rdap_asn). For the service step of an endpoint_probe item it is the endpoint key the tool itself gives
+// (asmEndpointTarget: the asset, the address and the port, no virtual host), which the tool replaces with the key of
+// the address it actually dialled; it is the key the service observation (#384) and the diff mapping (#381) use.
+func asmWorkCoverage(w asm.DurableWorkItem) (check, target string) {
 	switch w.Item.Kind {
 	case asm.WorkCTNames:
-		return asmCheckCT, w.Item.Target, false
+		return asmCheckCT, w.Item.Target
 	case asm.WorkDNSResolve:
-		return asm.CheckDNS, w.Item.Target, false
+		return asm.CheckDNS, w.Item.Target
 	case asm.WorkRDAPASN:
-		return asmCheckRDAPASN, "", false
+		return asmCheckRDAPASN, ""
 	case asm.WorkEndpointProbe:
-		k, err := asm.EndpointKey(w.Item.Endpoint)
-		if err != nil {
-			return asm.CheckService, "", false
-		}
-		return asm.CheckService, k, true
+		return asm.CheckService, asmItemServiceTarget(w.Item.Endpoint)
 	}
-	return "", "", false
+	return "", ""
 }
 
 // asmWorkTargets is every (check, target) an item would record coverage under: one for a discovery item with a host
@@ -173,10 +171,20 @@ func (s *Server) asmWorkTargets(ses *asmSession, w asm.DurableWorkItem) [][2]str
 		}
 		return out
 	}
-	if check, target, _ := asmWorkCoverage(w); check != "" && target != "" {
+	if check, target := asmWorkCoverage(w); check != "" && target != "" {
 		return [][2]string{{check, target}}
 	}
 	return nil
+}
+
+// asmItemServiceTarget is the service coverage target of an endpoint: asmEndpointTarget of its host (the virtual host,
+// else the address), its address and port, without a scheme.
+func asmItemServiceTarget(ep asm.EndpointIdentity) string {
+	host := ep.VHost
+	if host == "" {
+		host = ep.IP.String()
+	}
+	return asmEndpointTarget(ep.ScheduleID, host, ep.IP, ep.Port, "")
 }
 
 // asmCheckRDAPASN names the call of an rdap_asn item for its classification only; no coverage entry is written for it
@@ -194,12 +202,12 @@ type asmWorkExec struct {
 }
 
 // asmGatedCall runs one call of tool through asmCall with the body mk builds for the call's context: the coverage plan
-// (check, target; pinned keeps target as given), the evidence reference and, when scopeTarget is not empty, a check of
+// (check, target; a tool that dials replaces target with the endpoint key it dialled), the evidence reference and, when scopeTarget is not empty, a check of
 // scopeTarget against the run's current scope before the body (a refusal OUT_OF_SCOPE before any lookup or dial). It
 // returns the outcome the coverage attempt of the call recorded (also for a call without a target).
-func (s *Server) asmGatedCall(ctx context.Context, tool, check, target string, pinned bool, evidence, scopeTarget string,
+func (s *Server) asmGatedCall(ctx context.Context, tool, check, target, evidence, scopeTarget string,
 	mk func(cctx context.Context) func(*asmSession) (map[string]any, string, asmCounters, error)) asmWorkExec {
-	cov := &asmCallCov{check: check, target: target, pinned: pinned}
+	cov := &asmCallCov{check: check, target: target}
 	cctx := context.WithValue(context.WithValue(ctx, asmToolUseKey{}, evidence), asmCovKey{}, cov)
 	inner := mk(cctx)
 	body := inner
@@ -240,7 +248,7 @@ func (s *Server) asmExecWork(ctx context.Context, w asm.DurableWorkItem) asmWork
 	case asm.WorkEndpointProbe:
 		return s.asmExecEndpoint(ctx, w)
 	}
-	check, target, pinned := asmWorkCoverage(w)
+	check, target := asmWorkCoverage(w)
 	var tool string
 	var names []string
 	var mk func(context.Context) func(*asmSession) (map[string]any, string, asmCounters, error)
@@ -260,7 +268,7 @@ func (s *Server) asmExecWork(ctx context.Context, w asm.DurableWorkItem) asmWork
 	default:
 		return asmWorkExec{outcome: asm.CoverageFailed, detail: "UNKNOWN_KIND", evidence: asmWorkEvidence(w)}
 	}
-	ex := s.asmGatedCall(ctx, tool, check, target, pinned, asmWorkEvidence(w), w.Item.Target, mk)
+	ex := s.asmGatedCall(ctx, tool, check, target, asmWorkEvidence(w), w.Item.Target, mk)
 	if (ex.outcome == asm.CoverageOK || ex.outcome == asm.CoverageEmpty) && w.Item.Kind == asm.WorkCTNames {
 		for _, n := range names {
 			ex.children = append(ex.children, asm.WorkItem{Kind: asm.WorkDNSResolve, Target: n, Origin: w.Item.Key(), Depth: w.Item.Depth + 1})

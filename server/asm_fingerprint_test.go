@@ -151,7 +151,7 @@ func TestASMFingerprintRunsThePlanWithoutTheLLM(t *testing.T) {
 			}
 			for _, p := range []int{22, 80, 443} {
 				w := fpItems(t, a)[fmt.Sprintf("%d/", p)]
-				e := fpCovEntry(t, a, asm.CheckService, fpItemKey(t, a, p, ""))
+				e := fpCovEntry(t, a, asm.CheckService, fpEP(a, p, ""))
 				if e.Outcome != asm.CoverageOK || e.Evidence != w.Evidence || len(e.Attempts) != 1 {
 					t.Fatalf("service %d: %+v item %+v", p, e, w)
 				}
@@ -185,7 +185,7 @@ func TestASMFingerprintIsDeterministic(t *testing.T) {
 	if err := a.s.asmRunFingerprint(context.Background(), ses); err != nil {
 		t.Fatal(err)
 	}
-	items1, cov1 := fpSummary(t, a), fpCov(t, a)
+	items1, cov1, inv1 := fpSummary(t, a), fpCov(t, a), fpInventory(t, a)
 	if _, err := a.s.m.pg.FailASMRun(context.Background(), a.run, "test"); err != nil { // one active run per schedule
 		t.Fatal(err)
 	}
@@ -194,9 +194,32 @@ func TestASMFingerprintIsDeterministic(t *testing.T) {
 	if err := a.s.asmRunFingerprint(context.Background(), fpSession(t, a)); err != nil {
 		t.Fatal(err)
 	}
-	if items2, cov2 := fpSummary(t, a), fpCov(t, a); !slices.Equal(items1, items2) || !slices.Equal(cov1, cov2) {
-		t.Fatalf("runs differ:\n%v\n%v\n%v\n%v", items1, items2, cov1, cov2)
+	items2, cov2, inv2 := fpSummary(t, a), fpCov(t, a), fpInventory(t, a)
+	if !slices.Equal(items1, items2) || !slices.Equal(cov1, cov2) || !slices.Equal(inv1, inv2) {
+		t.Fatalf("runs differ:\n%v\n%v\n%v\n%v\n%v\n%v", items1, items2, cov1, cov2, inv1, inv2)
 	}
+	if len(inv1) != 1 || !strings.Contains(inv1[0], "22/tcp/ssh") || !strings.Contains(inv1[0], "443/tcp/") {
+		t.Fatalf("inventory %v", inv1)
+	}
+}
+
+// fpInventory is the run's recorded assets with their ports and services (assets.json).
+func fpInventory(t *testing.T, a *asmActive) []string {
+	t.Helper()
+	snap, err := asm.ParseSnapshot([]byte(a.assets()), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, as := range snap.Assets {
+		var ps []string
+		for _, p := range as.Ports {
+			ps = append(ps, fmt.Sprintf("%d/%s/%s/%s", p.Port, p.Proto, p.Service, p.Version))
+		}
+		out = append(out, fmt.Sprintf("%s %s %v %v", as.Host, as.Ownership, as.IPs, ps))
+	}
+	slices.Sort(out)
+	return out
 }
 
 // fpDialHook wraps the fixture's dialer: hook runs before each dial with the number of earlier dials to the address.
@@ -285,8 +308,16 @@ func TestASMFingerprintBreakerStoppedHost(t *testing.T) {
 			t.Fatalf("dialled %s", d)
 		}
 	}
-	if w := fpItems(t, a)["80/http"]; w.Outcome != asm.CoverageBudgetExhausted {
+	// The stopped host's items are closed, not retried: a second pass makes no call at all.
+	if w := fpItems(t, a)["80/http"]; w.State != asm.WorkSkipped || w.Outcome != asm.CoverageNotRun || w.Detail != asm.ReasonHostStopped || w.Attempts != 1 {
 		t.Fatalf("item after the stop %+v", w)
+	}
+	c1, dials := a.counters(), a.nf.count()
+	if err := a.s.asmRunFingerprint(context.Background(), ses); err != nil {
+		t.Fatal(err)
+	}
+	if c2 := a.counters(); c2["tool_calls"] != c1["tool_calls"] || c2["refusals"] != c1["refusals"] || a.nf.count() != dials {
+		t.Fatalf("calls after the stop: %v -> %v", c1, c2)
 	}
 }
 
@@ -384,7 +415,7 @@ func TestASMFingerprintRestartDoesNotRepeatWork(t *testing.T) {
 		t.Fatalf("resumed item %+v", w)
 	}
 	once := [][2]string{{asm.CheckPortScan, "www.asm-t.example"}, {asm.CheckTLS, fpEP(a, 443, "")},
-		{asm.CheckService, fpItemKey(t, a, 22, "")}, {asm.CheckService, fpItemKey(t, a, 80, "")}, {asm.CheckService, fpItemKey(t, a, 443, "")}}
+		{asm.CheckService, fpEP(a, 22, "")}, {asm.CheckService, fpEP(a, 80, "")}, {asm.CheckService, fpEP(a, 443, "")}}
 	for _, c := range once {
 		if e := fpCovEntry(t, a, c[0], c[1]); len(e.Attempts) != 1 {
 			t.Fatalf("%s repeated: %+v", c[0], e)
@@ -435,7 +466,7 @@ func TestASMFingerprintConcurrentExecutorsClaimEachItemOnce(t *testing.T) {
 		}
 	}
 	for _, p := range []int{22, 80, 443} {
-		if e := fpCovEntry(t, a, asm.CheckService, fpItemKey(t, a, p, "")); len(e.Attempts) != 1 {
+		if e := fpCovEntry(t, a, asm.CheckService, fpEP(a, p, "")); len(e.Attempts) != 1 {
 			t.Fatalf("service %d probed %d times", p, len(e.Attempts))
 		}
 	}
@@ -463,7 +494,7 @@ func TestASMFingerprintEndpointTargetsQualifyServiceAbsences(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if targets[asm.PortRef{Asset: "www.asm-t.example", Port: 22, Proto: "tcp"}] != fpItemKey(t, a, 22, "") || len(targets) != 4 {
+	if targets[asm.PortRef{Asset: "www.asm-t.example", Port: 22, Proto: "tcp"}] != fpEP(a, 22, "") || len(targets) != 4 {
 		t.Fatalf("targets %v", targets)
 	}
 	m := a.coverage(a.run)
@@ -481,5 +512,62 @@ func TestASMFingerprintEndpointTargetsQualifyServiceAbsences(t *testing.T) {
 	}
 	if _, ok := reasons[22]; ok || reasons[8443] == "" || reasons[8443] == asm.AbsenceReasonNoTarget || reasons[9000] != asm.AbsenceReasonNoTarget {
 		t.Fatalf("service absences %v (all: %+v)", reasons, res.Unverified)
+	}
+}
+
+// A host scan cut by a stop is scanned again once at the restart, and never again after its finished attempt (the
+// entry's outcome stays interrupted by precedence, #376; a finished attempt is what counts).
+func TestASMFingerprintCutScanIsRepeatedOnlyUntilFinished(t *testing.T) {
+	a, ses := fpFixture(t, fpOnePathScope)
+	ctx, cancel := context.WithCancelCause(context.Background())
+	fpDialHook(a, func(dctx context.Context, addr string, n int) error {
+		if addr == "203.0.113.10:21" && n == 0 {
+			cancel(errors.New("operator stop"))
+			<-dctx.Done()
+			return dctx.Err()
+		}
+		return nil
+	})
+	if err := a.s.asmRunFingerprint(ctx, ses); !errors.Is(err, context.Canceled) {
+		t.Fatalf("stopped executor: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := a.s.asmRunFingerprint(context.Background(), ses); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n21 := 0
+	for _, d := range a.nf.addrs() {
+		if d == "203.0.113.10:21" {
+			n21++
+		}
+	}
+	e := fpCovEntry(t, a, asm.CheckPortScan, "www.asm-t.example")
+	if n21 != 1 || len(e.Attempts) != 2 || e.Attempts[0].Outcome != asm.CoverageInterrupted {
+		t.Fatalf("port 21 dialled %d times (the cut dial is refused before the fixture), scan %+v", n21, e)
+	}
+}
+
+// The host scans the run's tool budget cuts are each recorded, not only the first.
+func TestASMScanPlanRecordsEveryCutHost(t *testing.T) {
+	var eps []asm.EndpointIdentity
+	for i, h := range []string{"a.example.test", "b.example.test", "c.example.test"} {
+		ak, err := asm.AssetKey(7, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eps = append(eps, asm.EndpointIdentity{ScheduleID: 7, AssetKey: ak, IP: netip.AddrFrom4([4]byte{192, 0, 2, byte(10 + i)}), Port: 1, Transport: "tcp", VHost: h})
+	}
+	steps, cut := asmScanPlan(eps, asm.Limits{RunMaxToolCalls: 1})
+	if len(steps) != 1 || len(cut) != 2 {
+		t.Fatalf("steps %v cut %v", steps, cut)
+	}
+	for _, st := range append(steps, cut...) {
+		if st.Kind != asm.ProbePortScan || st.Args["host"] == "" {
+			t.Fatalf("step %+v", st)
+		}
+	}
+	if steps, cut := asmScanPlan(eps, asm.Limits{RunMaxToolCalls: 10}); len(steps) != 3 || len(cut) != 0 {
+		t.Fatalf("uncut plan %v %v", steps, cut)
 	}
 }

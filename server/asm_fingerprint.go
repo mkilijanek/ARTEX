@@ -20,11 +20,13 @@ import (
 //     tool's own body (asmPortScanCall: asmActiveTarget and the Guard, the limiter, the breaker, the window, the tool
 //     budget and the #337 scan slot). The scans are started together and the scan slot alone bounds how many run at
 //     once (the only parallelism, ADR 0022 2.6). A host whose port_scan coverage entry in this run is already ok, empty
-//     or partial is not scanned again (a restart, or a scan the model made). A plan cut by the tool budget records the
-//     cut hosts budget_exhausted.
+//     or partial attempt is not scanned again (a restart, or a scan the model made). The scans cut by the tool budget
+//     are each recorded budget_exhausted PLAN_BUDGET. Scans are not durable items: two executors of one run started
+//     together could both scan a host (the executor is meant to run once per run, #392).
 //   - Endpoint items. Each open TCP port of an owned asset becomes one durable endpoint_probe item: the asset's host as
 //     the virtual host (the tools address a recorded asset by its name), the asset's first owned address, no scheme. Its
-//     execution is the service step of asm.PlanProbes (asm_service_probe, coverage pinned to the item's EndpointKey).
+//     execution is the service step of asm.PlanProbes (asm_service_probe, its coverage keyed by the tool: the endpoint
+//     key of the dialled address, as the service observation of #384).
 //   - Scheme, from evidence only. The scheme of an endpoint is never guessed from the port number (#390): a service
 //     probe whose TLS handshake completed proves https, one answered by an HTTP status line proves http. Only then is a
 //     schemed endpoint_probe item planned (a child of the service item, its own EndpointKey); its execution runs the
@@ -34,8 +36,10 @@ import (
 //   - Restart and retries. Each step's coverage attempt carries the evidence reference of its item, attempt and step
 //     (asmStepEvidence). A step whose coverage in this run already has an ok, empty or partial attempt of this item is
 //     not run again, so a retried or resumed item never repeats a finished step. Retries are the item's (MaxAttempts).
-//   - Stops. After a step refused HOST_STOPPED (the breaker stopped the host) or when the window has closed, the
-//     endpoint's remaining steps are recorded budget_exhausted HOST_STOPPED or not_run WINDOW_CLOSED without any call. A
+//   - Stops. When the breaker has stopped the host (checked before each step, read from the gate's own breaker) or a
+//     step was refused HOST_STOPPED, the endpoint's remaining steps are recorded budget_exhausted HOST_STOPPED without
+//     any call and the item is closed not_run HOST_STOPPED, never retried. When the window has closed, the remaining
+//     steps are recorded not_run WINDOW_CLOSED without any call. A
 //     step cut by the window is interrupted (asmCall). A plan cut by the run's tool budget (asm.ProbeBudgetExhausted)
 //     records the cut steps budget_exhausted.
 //   - Item outcome. The worst outcome of its steps (asmStepRank): an item with an interrupted, budget_exhausted,
@@ -126,19 +130,22 @@ func (s *Server) asmHostScans(ctx context.Context, ses *asmSession) (ended bool,
 	if err != nil {
 		return false, err
 	}
-	hostOf := map[string]string{}
 	var eps []asm.EndpointIdentity
 	for i, a := range assets {
 		ak, err := asm.AssetKey(ses.run.ScheduleID, a.Host)
 		if err != nil {
 			continue
 		}
-		hostOf[ak] = a.Key()
 		// PlanHostScans reads the asset key and the host argument of an endpoint; a scan covers the whole host, so the
 		// asset is named by its address at a nominal port.
 		eps = append(eps, asm.EndpointIdentity{ScheduleID: ses.run.ScheduleID, AssetKey: ak, IP: ips[i], Port: 1, Transport: "tcp", VHost: a.Key()})
 	}
-	steps := asm.PlanHostScans(eps, ses.limits)
+	steps, cut := asmScanPlan(eps, ses.limits)
+	var cutHosts [][2]string
+	for _, st := range cut {
+		cutHosts = append(cutHosts, [2]string{asm.CheckPortScan, st.Args["host"]})
+	}
+	s.asmRecordSteps(ctx, ses, cutHosts, asm.CoverageBudgetExhausted, asmFPDetailPlanBudget)
 	man, err := s.m.pg.ASMRunCoverage(ctx, ses.run.ID)
 	if err != nil {
 		return false, fmt.Errorf("read coverage: %w", err)
@@ -149,20 +156,16 @@ func (s *Server) asmHostScans(ctx context.Context, ses *asmSession) (ended bool,
 		results []asmWorkExec
 	)
 	for _, st := range steps {
-		if st.Kind == asm.ProbeBudgetExhausted {
-			s.asmRecordSteps(ctx, ses, [][2]string{{asm.CheckPortScan, hostOf[st.Endpoint]}}, asm.CoverageBudgetExhausted, asmFPDetailPlanBudget)
-			continue
-		}
 		host := st.Args["host"]
-		e, ok := asmCovLookup(man, asm.CheckPortScan, host)
-		if ok && asmStepFinished(e.Outcome) {
-			continue
+		e, _ := asmCovLookup(man, asm.CheckPortScan, host)
+		if slices.ContainsFunc(e.Attempts, func(a asm.CoverageAttempt) bool { return asmStepFinished(a.Outcome) }) {
+			continue // an attempt finished it (the entry's own outcome keeps a worse attempt by precedence, #376)
 		}
 		evidence := "scan-" + st.Endpoint[:32] + "-" + strconv.Itoa(len(e.Attempts)+1)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ex := s.asmGatedCall(ctx, "asm_port_scan", asm.CheckPortScan, host, false, evidence, "",
+			ex := s.asmGatedCall(ctx, "asm_port_scan", asm.CheckPortScan, host, evidence, "",
 				func(c context.Context) func(*asmSession) (map[string]any, string, asmCounters, error) {
 					return s.asmPortScanCall(c, host)
 				})
@@ -179,6 +182,24 @@ func (s *Server) asmHostScans(ctx context.Context, ses *asmSession) (ended bool,
 		ended = ended || ex.ended
 	}
 	return ended, nil
+}
+
+// asmScanPlan is the host scan plan of eps (asm.PlanHostScans) without its budget marker, and the scans the run's tool
+// budget cut from it (each to be recorded budget_exhausted, not only the first one the marker names).
+func asmScanPlan(eps []asm.EndpointIdentity, lim asm.Limits) (steps, cut []asm.ProbeStep) {
+	full := lim
+	full.RunMaxToolCalls = asm.MaxToolCalls
+	all := asm.PlanHostScans(eps, full)
+	if n := len(all); n > 0 && all[n-1].Kind == asm.ProbeBudgetExhausted {
+		all = all[:n-1]
+	}
+	planned := asm.PlanHostScans(eps, lim)
+	n := len(planned)
+	if n > 0 && planned[n-1].Kind == asm.ProbeBudgetExhausted {
+		n--
+	}
+	n = min(n, len(all))
+	return all[:n], all[n:]
 }
 
 // asmCovLookup returns the entry (check, target) of a manifest.
@@ -301,19 +322,34 @@ var asmStepRank = map[asm.CoverageOutcome]int{
 }
 
 // asmExecEndpoint executes one endpoint_probe item: its service step (no scheme), or the rest of its plan (a scheme).
+// A host the breaker has stopped is not called again: the item's remaining steps are recorded budget_exhausted
+// HOST_STOPPED and the item ends not_run HOST_STOPPED (closed, never retried: the breaker stops a host for the run).
 func (s *Server) asmExecEndpoint(ctx context.Context, w asm.DurableWorkItem) asmWorkExec {
 	ep := w.Item.Endpoint
 	host := ep.VHost
 	if host == "" {
 		host = ep.IP.String()
 	}
+	ses, err := s.asmSessionFor(ctx)
+	if err != nil {
+		return asmWorkExec{outcome: asm.CoverageInterrupted, detail: asmReasonNotRunning, err: fmt.Errorf("read the run's session: %w", err)}
+	}
+	stopped := func() bool { ok, _ := s.asmRT().breaker(ses).Allowed(ep.IP.String()); return !ok }
+	hostStopped := asmWorkExec{outcome: asm.CoverageNotRun, detail: asm.ReasonHostStopped, evidence: asmWorkEvidence(w)}
 	if ep.Scheme == "" {
-		check, target, pinned := asmWorkCoverage(w)
+		check, target := asmWorkCoverage(w)
+		if stopped() {
+			s.asmRecordSteps(ctx, ses, [][2]string{{check, target}}, asm.CoverageBudgetExhausted, asm.ReasonHostStopped)
+			return hostStopped
+		}
 		var ev asmServiceEvidence
-		ex := s.asmGatedCall(ctx, "asm_service_probe", check, target, pinned, asmWorkEvidence(w), w.Item.Target,
+		ex := s.asmGatedCall(ctx, "asm_service_probe", check, target, asmWorkEvidence(w), w.Item.Target,
 			func(c context.Context) func(*asmSession) (map[string]any, string, asmCounters, error) {
 				return s.asmServiceProbeCall(c, host, ep.Port, &ev)
 			})
+		if ex.detail == asm.ReasonHostStopped && ex.err == nil && !ex.ended {
+			return hostStopped
+		}
 		if asmStepFinished(ex.outcome) && (ev.TLS || ev.HTTP) {
 			child := ep
 			child.Scheme = "http"
@@ -323,10 +359,6 @@ func (s *Server) asmExecEndpoint(ctx context.Context, w asm.DurableWorkItem) asm
 			ex.children = append(ex.children, asm.WorkItem{Kind: asm.WorkEndpointProbe, Depth: w.Item.Depth + 1, Origin: w.Item.Key(), Endpoint: child})
 		}
 		return ex
-	}
-	ses, err := s.asmSessionFor(ctx)
-	if err != nil {
-		return asmWorkExec{outcome: asm.CoverageInterrupted, detail: asmReasonNotRunning, ended: true}
 	}
 	steps, cut := asmEndpointPlan(ses, ep)
 	man, err := s.m.pg.ASMRunCoverage(ctx, ses.run.ID)
@@ -339,7 +371,6 @@ func (s *Server) asmExecEndpoint(ctx context.Context, w asm.DurableWorkItem) asm
 			res.outcome, res.detail = o, d
 		}
 	}
-	windowShut := false
 	for i, st := range steps {
 		if a, ok := asmStepDoneBefore(man, w, st, i); ok {
 			take(a.Outcome, a.Detail)
@@ -347,34 +378,40 @@ func (s *Server) asmExecEndpoint(ctx context.Context, w asm.DurableWorkItem) asm
 		}
 		if ses.windowClosed(s.asmRT().clock.Now()) {
 			// The window closed between steps: the rest is not run, and the item ends interrupted by the window.
-			windowShut = true
 			take(asm.CoverageInterrupted, asm.ReasonWindowClosed)
 			s.asmCloseSteps(ctx, ses, steps[i:], asm.CoverageNotRun, asm.ReasonWindowClosed)
-			break
+			return res
+		}
+		if stopped() {
+			s.asmCloseSteps(ctx, ses, append(steps[i:len(steps):len(steps)], cut...), asm.CoverageBudgetExhausted, asm.ReasonHostStopped)
+			return hostStopped
 		}
 		tool, mk := s.asmStepCall(host, ep, st)
-		ex := s.asmGatedCall(ctx, tool, st.check, st.target, false, asmStepEvidence(w, w.Attempts, i), w.Item.Target, mk)
+		ex := s.asmGatedCall(ctx, tool, st.check, st.target, asmStepEvidence(w, w.Attempts, i), w.Item.Target, mk)
 		if ex.err != nil || ex.ended {
 			return ex
 		}
 		take(ex.outcome, ex.detail)
-		switch ex.detail {
-		case asm.ReasonHostStopped:
-			s.asmCloseSteps(ctx, ses, steps[i+1:], asm.CoverageBudgetExhausted, asm.ReasonHostStopped)
-			return res
-		case asmReasonBudget: // the run's tool budget is spent: the loop ends the run's work
-			s.asmCloseSteps(ctx, ses, steps[i+1:], asm.CoverageBudgetExhausted, asmReasonBudget)
+		rest := append(steps[i+1:len(steps):len(steps)], cut...)
+		switch {
+		case ex.detail == asm.ReasonHostStopped:
+			s.asmCloseSteps(ctx, ses, rest, asm.CoverageBudgetExhausted, asm.ReasonHostStopped)
+			return hostStopped
+		case ex.detail == asmReasonBudget: // the run's tool budget is spent: the loop ends the run's work
+			s.asmCloseSteps(ctx, ses, rest, asm.CoverageBudgetExhausted, asmReasonBudget)
 			res.outcome, res.detail = asm.CoverageBudgetExhausted, asmReasonBudget
 			return res
-		}
-		if ex.outcome == asm.CoverageInterrupted || ex.outcome == asm.CoverageOutOfScope {
-			if ex.outcome == asm.CoverageInterrupted && ses.windowClosed(s.asmRT().clock.Now()) {
-				s.asmCloseSteps(ctx, ses, steps[i+1:], asm.CoverageNotRun, asm.ReasonWindowClosed)
-			}
+		case ex.outcome == asm.CoverageOutOfScope: // the gate refused the endpoint: so would it every later step
+			s.asmCloseSteps(ctx, ses, rest, asm.CoverageOutOfScope, ex.detail)
 			return res
+		case ex.outcome == asm.CoverageInterrupted:
+			if ses.windowClosed(s.asmRT().clock.Now()) {
+				s.asmCloseSteps(ctx, ses, rest, asm.CoverageNotRun, asm.ReasonWindowClosed)
+			}
+			return res // a stop leaves the rest to the item's next attempt
 		}
 	}
-	if len(cut) > 0 && !windowShut {
+	if len(cut) > 0 {
 		s.asmCloseSteps(ctx, ses, cut, asm.CoverageBudgetExhausted, asmFPDetailPlanBudget)
 		take(asm.CoverageBudgetExhausted, asmFPDetailPlanBudget)
 	}
@@ -430,7 +467,7 @@ func (s *Server) asmRecordSteps(ctx context.Context, ses *asmSession, pairs [][2
 }
 
 // asmEndpointTargets is the diff's endpoint mapping (DiffOptions.EndpointTargets, #381) of a run: for each (asset,
-// port) whose service the executor probed, the coverage target of that service step (the item's EndpointKey). When
+// port) whose service the executor probed, the coverage target of that service step (asmItemServiceTarget). When
 // several items address one (asset, port) (several addresses), the least proven one is kept, so a missing service is
 // never cleared on the evidence of another address.
 func (s *Server) asmEndpointTargets(ctx context.Context, runID int64) (map[asm.PortRef]string, error) {
@@ -445,8 +482,8 @@ func (s *Server) asmEndpointTargets(ctx context.Context, runID int64) (map[asm.P
 		if w.Item.Kind != asm.WorkEndpointProbe || ep.Scheme != "" || ep.VHost == "" || ep.Transport != "tcp" {
 			continue
 		}
-		k, err := asm.EndpointKey(ep)
-		if err != nil {
+		k := asmItemServiceTarget(ep)
+		if k == "" {
 			continue
 		}
 		r := asm.PortRef{Asset: ep.VHost, Port: ep.Port, Proto: "tcp"}

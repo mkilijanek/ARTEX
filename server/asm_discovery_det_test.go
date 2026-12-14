@@ -157,7 +157,7 @@ func TestASMDiscoveryRunsWithoutTheLLMAndPastTheTokenBudget(t *testing.T) {
 			}
 			for _, k := range []string{"dns_resolve www.asm-t.example", "ct_names asm-t.example"} {
 				w := items[k]
-				check, target, _ := asmWorkCoverage(w)
+				check, target := asmWorkCoverage(w)
 				e := f.covEntry(run.ID, check, target)
 				if e.Outcome != w.Outcome || e.Evidence != asmWorkEvidence(w) || w.Evidence != e.Evidence {
 					t.Fatalf("%s: coverage %+v, item %+v", k, e, w)
@@ -222,7 +222,7 @@ func TestASMDiscoveryWindowClosedBeforeStart(t *testing.T) {
 		discMustState(t, items, k, asm.WorkSkipped, asm.CoverageNotRun, asm.ReasonWindowClosed)
 	}
 	for _, k := range []string{"ct_names asm-t.example", "dns_resolve asm-t.example"} {
-		check, target, _ := asmWorkCoverage(items[k])
+		check, target := asmWorkCoverage(items[k])
 		if e := f.covEntry(run.ID, check, target); e.Outcome != asm.CoverageNotRun || e.Detail != asm.ReasonWindowClosed {
 			t.Fatalf("%s: %+v", k, e)
 		}
@@ -374,8 +374,9 @@ func TestASMDiscoveryNeverRunsAStaleRevision(t *testing.T) {
 }
 
 // endpoint_probe items: an out-of-scope endpoint is refused by the gate before any dial and recorded out_of_scope under
-// its endpoint key; an in-scope one (its port open in the run) is dialled through asm_service_probe and its coverage is
-// under its own endpoint key (the virtual host is part of it), with the item's evidence.
+// the endpoint key of its address; an in-scope one (its port open in the run) is dialled through asm_service_probe and its
+// coverage is under the endpoint key the tool gives the dialled address (asmItemServiceTarget: the key of the service
+// observation of #384 and of the diff mapping of #381, #391), with the item's evidence.
 func TestASMDiscoveryEndpointProbeGateAndCoverageKey(t *testing.T) {
 	a := newASMActive(t, "")
 	a.look.ct = []string{"www.asm-t.example"}
@@ -424,20 +425,19 @@ func TestASMDiscoveryEndpointProbeGateAndCoverageKey(t *testing.T) {
 		t.Fatal("the out-of-scope server was reached")
 	}
 	for _, w := range []asm.DurableWorkItem{wOut, wIn} {
-		k, err := asm.EndpointKey(w.Item.Endpoint)
-		if err != nil {
-			t.Fatal(err)
-		}
-		e := a.covEntry(run.ID, asm.CheckService, k)
+		e := a.covEntry(run.ID, asm.CheckService, asmItemServiceTarget(w.Item.Endpoint))
 		if e.Outcome != w.Outcome || e.Evidence != "work-"+w.ID[:32]+"-1" || (w.State == asm.WorkDone && w.Evidence != e.Evidence) {
 			t.Fatalf("%s: coverage %+v item %+v", w.Item.Target, e, w)
 		}
 	}
-	// The bare ip:port endpoint key of the service probe (no virtual host) is not used for the item.
-	bare := asmEndpointTarget(a.sched.ID, "www.asm-t.example", netip.MustParseAddr("203.0.113.10"), 22, "")
+	// The item's own identity key (with the virtual host) is not a coverage target: the tool keys what it dialled.
+	vk, err := asm.EndpointKey(wIn.Item.Endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, e := range a.coverage(run.ID).Entries {
-		if e.Check == asm.CheckService && e.Target == bare && e.Evidence == "work-"+wIn.ID[:32]+"-1" {
-			t.Fatalf("the item was recorded under the bare endpoint: %+v", e)
+		if e.Target == vk {
+			t.Fatalf("coverage under the item's identity key: %+v", e)
 		}
 	}
 }
