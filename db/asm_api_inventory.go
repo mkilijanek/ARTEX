@@ -321,10 +321,13 @@ func apiRevisionDigest(p *apiPrepared) string {
 		}
 		ops[i] = [2]string{o.OperationID, origin}
 	}
-	params := make([][2]string, len(p.params))
-	for i, q := range p.params {
-		params[i] = [2]string{q.ParameterID, q.OperationID}
+	// The members are taken from the sanitized membership of the revision (opaque digests of identities), not from the
+	// parameter records that carry names.
+	params := make([][2]string, len(p.rev.Parameters))
+	for i, q := range p.rev.Parameters {
+		params[i] = [2]string{q.ID, q.OperationID}
 	}
+	sort.Slice(params, func(i, j int) bool { return params[i][0] < params[j][0] })
 	b, _ := json.Marshal([]any{"api-revision/v2", p.in.SourceKind, p.in.ScopeRevision, p.in.ParserRevision, p.in.PolicyRevision, p.in.Coverage, ops, params})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
