@@ -13,8 +13,8 @@ All notable changes to this project are documented in this file. The format is b
   more than 16 alternatives or `mutualTLS` in a 3.0 document leave the operation partial with no auth claim. Scheme
   names, descriptions, header/query/cookie names, URLs, scopes and bearer formats are never kept. No parser bump beyond
   `offline-openapi/2` (#441, which merges first).
-- Migration `5019_asm_api_operation_claims.sql` (downgrade-safe: yes; provisional number, assigned at merge, ADR 0022
-  C10): `asm_api_operation_claims` (documented, one row per operation and token, CHECK on the closed set, scoped like
+- Migration `5019_asm_api_operation_claims.sql` (downgrade-safe: yes; the next number after `5018`,
+  ADR 0022 C10): `asm_api_operation_claims` (documented, one row per operation and token, CHECK on the closed set, scoped like
   `5013` with composite foreign keys to the revision and its operation observation) and
   `asm_api_operation_claim_changes` (additions only, #314 A11). Operation claims enter the revision digest
   (`api-revision/v4`) only when present, so stored v2/v3 revisions replay as no-ops; the import revision id gains an
@@ -24,6 +24,14 @@ All notable changes to this project are documented in this file. The format is b
   two sources disagree) with `authentication_claims`, and stays `unknown` without a claim. The OpenAPI projection emits
   per-operation `security` and `components.securitySchemes` under synthetic `artex_*` names with placeholder fields
   (`x-artex-synthetic`), never a root `security`. CSV and the graph carry no auth field and are unchanged.
+
+### Changed: fast pruning of API inventory revision details (#425, Refs #328)
+
+- Migration `5018_asm_api_parameter_observation_fk_index.sql` (downgrade-safe: yes; the next number after `5017`, ADR 0022
+  C10): index `asm_api_parameter_observations_opobs_idx` on `(schedule_id, source_id, revision_id, operation_id)`, the
+  columns of the cascading foreign key to `asm_api_operation_observations`. Pruning a revision no longer scans its whole
+  parameter-observation range once per operation. The prune code is unchanged. Drop recipe `rollback-drop-5018.sql` runs
+  right after `rollback-drop-5019.sql`; see `docs/schema-upgrade.md`.
 
 ### Changed: ASM run execution and accounting (#330, #331; slices of #333, PRs #374, #400, #415, #397, #419, #403)
 
@@ -70,7 +78,7 @@ All notable changes to this project are documented in this file. The format is b
   the check type, the effective scope and policy revision, the lifecycle state (`planned`, `running`, `done`, `failed`,
   `skipped`), a bounded retry policy (attempts and cap), the coverage outcome and an evidence reference (ADR 0022 C5);
   table `asm_discovery_work_totals` keeps the run's accepted and truncated counts. Deleting a run cascades. Drop recipe
-  `rollback-drop-5017.sql` runs right after `rollback-drop-5019.sql`; see `docs/schema-upgrade.md`.
+  `rollback-drop-5017.sql` runs right after `rollback-drop-5018.sql`; see `docs/schema-upgrade.md`.
 - `asm.DurableWorkItem` and its transitions (`Claim`, `Settle`, `Interrupt`, `Skip`, `Truncate`); `db.EnqueueASMWork`,
   `ClaimASMWork`, `SettleASMWork`, `RecoverASMWork`, `RetireStaleASMWork` and `ASMRunWork`. Enqueue is idempotent, a
   restart resumes the pending items without repeating done ones, a settle of an older claim is fenced, items of another

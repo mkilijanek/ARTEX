@@ -87,7 +87,7 @@ func TestASMArtifactsZipAPI(t *testing.T) {
 	}
 	want := map[string]string{
 		"actions.log": "line <script>alert(1)</script>\n", "assets.json": "[]", "findings.json": "[]",
-		"changes.json": `{"new_findings":[]}`, "summary.md": "# s\n",
+		"changes.json": `{"new_findings":[]}`, "summary.md": "# s\n", "coverage.json": `{"schema":"asm-coverage/1"}`,
 	}
 	for name, body := range want {
 		if _, err := pg.PutASMRunArtifact(ctx, run.ID, name, []byte(body)); err != nil {
@@ -107,8 +107,8 @@ func TestASMArtifactsZipAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(zr.File) != 5 {
-		t.Fatalf("%d entries, want the five run files", len(zr.File))
+	if len(zr.File) != len(db.ASMArtifactNames) {
+		t.Fatalf("%d entries, want the %d run files", len(zr.File), len(db.ASMArtifactNames))
 	}
 	list, err := pg.ListASMRunArtifacts(ctx, run.ID)
 	if err != nil {

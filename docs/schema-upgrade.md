@@ -814,7 +814,7 @@ documented operation-level auth claims of the API inventory (issue #442, Refs #3
 
 - **Downgrade-safe: yes.** A binary that does not ship `5019` refuses the database unless it is started with
   `ARTEX_SCHEMA_ALLOW_NEWER=5019`; it ignores the tables. No existing table, column or constraint changes.
-- **Ledger.** Twenty-two rows after a start, ending with `5019`. The reference catalog has the two tables with their
+- **Ledger.** Twenty-three rows after a start, ending with `5019`. The reference catalog has the two tables with their
   constraints and indexes (96 tables).
 - **Digest.** A revision with operation claims is digested as `api-revision/v4`; without them the v2/v3 digest is
   unchanged byte for byte, so revisions stored before `5019` replay as no-ops after the upgrade. The offline import's
@@ -822,11 +822,10 @@ documented operation-level auth claims of the API inventory (issue #442, Refs #3
 - **Retention.** Pruning a revision's details deletes its operation claims and changes; the ledger row stays and replays.
 - **Drop recipe (destructive for the operation auth claims only).** `db/testdata/upgrade/rollback-drop-5019.sql` acts only
   when `5019` is the newest fork migration under its shipped name and drops the two tables and the ledger row in one
-  transaction. Run it **first** of all the recipes (before `rollback-drop-5017.sql`); the others refuse while `5019` is
+  transaction. Run it **first** of all the recipes (before `rollback-drop-5018.sql`); the others refuse while `5019` is
   recorded. The API inventory, its schema claims and the revision ledger stay. Tested by
   `TestMigrationAPIOperationClaimsDropRecipeIsGuardedAndReversible`.
-- **Number.** `5019` is provisional: the final number is assigned at merge (ADR 0022 C10) and may change; `5017` is on
-  main and `5018` is taken by a pull request that merges before it.
+- **Number.** `5019` is the next free number after `5018` (ADR 0022 C10).
 
 ### Migration 5017 (ASM durable discovery work items)
 
@@ -870,10 +869,33 @@ partial; a failed row has spent its attempts). Only fixed tokens are stored.
 - **Cascade.** Deleting a run or its schedule deletes its work items and its totals.
 - **Drop recipe (destructive for the work items only).** `db/testdata/upgrade/rollback-drop-5017.sql` acts only when
   `5017` is the newest fork migration under its shipped name and drops the two tables and the ledger row in one
-  transaction. Run it right after `rollback-drop-5019.sql` and before `rollback-drop-5016.sql`; the others refuse while `5017` is
+  transaction. Run it right after `rollback-drop-5018.sql` (before `rollback-drop-5016.sql`); the others refuse while `5017` is
   recorded. Schedules, runs, artifacts, coverage manifests and the API inventory stay. Tested by
   `TestMigrationASMDiscoveryWorkDropRecipeIsGuardedAndReversible`.
 - **Number.** `5017` is the next free number after `5016` (ADR 0022 C10); it was `5019` until its final sync.
+
+### Migration 5018 (index of the parameter-observation foreign key)
+
+`db/migrations/5018_asm_api_parameter_observation_fk_index.sql` (first line `-- downgrade-safe: yes: one new index on an
+existing table, ...`) adds `asm_api_parameter_observations_opobs_idx` on `asm_api_parameter_observations (schedule_id,
+source_id, revision_id, operation_id)` (issue #425, measured in #424). Those are the columns, in order, of the table's
+`ON DELETE CASCADE` foreign key to `asm_api_operation_observations`. Without the index, every operation observation that
+`db.pruneAPIDetails` deletes made the cascade scan the revision's whole primary-key range of parameter observations
+(about 9 to 13 seconds for one revision of 2,000 operations and 20,000 parameters); with it each lookup is an index-only
+scan of a few pages. The prune code is unchanged.
+
+- **Downgrade-safe: yes.** A binary that does not ship `5018` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5018`; nothing it does depends on the index. No table, column, constraint or row changes.
+- **Ledger.** Twenty-two rows after a start, ending with `5018`. The reference catalog has the one new index (92 tables).
+- **Cost.** About 18 bytes per parameter observation (about 720 KiB per 40,000 rows); no visible change to the ingest
+  cost (#425).
+- **Build.** A plain `CREATE INDEX IF NOT EXISTS` inside the migration transaction: it blocks writes to
+  `asm_api_parameter_observations` while it builds, which is bounded by the table size at the upgrade.
+- **Drop recipe (no data loss).** `db/testdata/upgrade/rollback-drop-5018.sql` acts only when `5018` is the newest fork
+  migration under its shipped name and drops the index and the ledger row in one transaction. Run it right after
+  `rollback-drop-5019.sql` (before `rollback-drop-5017.sql`); the others refuse while `5018` is recorded. Tested by
+  `TestMigrationAPIPruneIndexDropRecipeIsGuardedAndReversible`.
+- **Number.** `5018` is the next free number after `5017` (ADR 0022 C10); it was `5017` until its final sync.
 
 ### Migration 5004 (Signal sidecar)
 

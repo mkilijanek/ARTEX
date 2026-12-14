@@ -11,7 +11,7 @@ import (
 )
 
 // Migration 5019 (the ASM API operation claims, issue #442) and its guarded drop recipe
-// testdata/upgrade/rollback-drop-5019.sql. The number is provisional (ADR 0022 C10): it is the newest fork migration, so
+// testdata/upgrade/rollback-drop-5019.sql. 5019 is the next free number after 5018 (ADR 0022 C10) and the newest fork migration, so
 // its recipe runs first and the recipes of every earlier migration refuse until 5019 is dropped.
 
 const (
@@ -113,6 +113,7 @@ func TestMigrationAPIOperationClaimsDropRecipeIsGuardedAndReversible(t *testing.
 		t.Fatal(err)
 	}
 
+	requireGuardRefusal(t, "the 5018 recipe before 5019", rollbackRunScript(t, d.DB, rollbackDropPruneIndexFile), "5018 is not the newest fork migration")
 	requireGuardRefusal(t, "the 5017 recipe before 5019", rollbackRunScript(t, d.DB, rollbackDropDiscoveryWorkFile), "5017 is not the newest fork migration")
 	requireGuardRefusal(t, "the 5016 recipe before 5019", rollbackRunScript(t, d.DB, rollbackDropRunCoverageFile), "5016 is not the newest fork migration")
 	requireGuardRefusal(t, "the 5015 recipe before 5019", rollbackRunScript(t, d.DB, rollbackDropAssetInventoryFile), "5015 is not the newest fork migration")
