@@ -210,7 +210,8 @@ func TestASMAPIScanFeedsObservedSchemaClaims(t *testing.T) {
 		t.Fatalf("observed claims after run 1: %v", types)
 	}
 	revs, _, err := pg.ListAPISourceRevisions(ctx0, f.sched.ID, srcID, 0, 50)
-	if err != nil || len(revs) != 1 || revs[0].Coverage != "partial" {
+	// A secret-like name was suppressed: the revision is partial for that fixed reason (migration 5016).
+	if err != nil || len(revs) != 1 || revs[0].Coverage != "partial" || revs[0].PartialReason != db.APIPartialBodyRedacted {
 		t.Fatalf("revisions after run 1 (two identical probes must be one revision): %+v %v", revs, err)
 	}
 	claimsAfter1 := apiCount(t, pg, "asm_api_schema_claims", f.sched.ID)
@@ -273,7 +274,7 @@ func TestASMAPIScanFeedsObservedSchemaClaims(t *testing.T) {
 	}
 	sort.Slice(revs, func(i, j int) bool { return revs[i].Seq < revs[j].Seq })
 	last := revs[len(revs)-1]
-	if last.Coverage != "partial" || last.Parameters == 0 {
+	if last.Coverage != "partial" || last.Parameters == 0 || last.PartialReason != db.APIPartialBodyTruncated {
 		t.Errorf("truncated revision %+v", last)
 	}
 	var bodyParams int
@@ -284,7 +285,7 @@ WHERE o.schedule_id=$1 AND o.revision_id=$2 AND p.location='body'`, f.sched.ID, 
 	if bodyParams != 0 || apiCount(t, pg, "asm_api_schema_claims", f.sched.ID) != nClaims {
 		t.Errorf("a truncated body made %d body fields and %d claims", bodyParams, apiCount(t, pg, "asm_api_schema_claims", f.sched.ID)-nClaims)
 	}
-	// The partial reason is keyed into the revision id and logged; the inventory has no column for it (see the PR).
+	// The partial reason is stored (above), keyed into the revision id and logged with the same token.
 	if !strings.Contains(f.artifact(run3, "actions.log"), "note=body_truncated") {
 		t.Error("the partial reason is not in actions.log")
 	}
@@ -319,6 +320,11 @@ WHERE c.schedule_id=$1 AND p.media_type='application/a~b+json' ORDER BY 1`, f.sc
 	}
 	if strings.Join(odd, ",") != "type=boolean,type=object" {
 		t.Errorf("claims of the odd media type: %v", odd)
+	}
+	// A body parsed in full with nothing suppressed stores no partial reason (the revision is still partial coverage).
+	revs, _, _ = pg.ListAPISourceRevisions(ctx0, f.sched.ID, srcID, 0, 1)
+	if len(revs) != 1 || revs[0].Coverage != "partial" || revs[0].PartialReason != "" {
+		t.Errorf("revision of a fully parsed body: %+v", revs)
 	}
 
 	// No value, secret-like name or header value of the target is in any claim or claim change, nor in the inventory.

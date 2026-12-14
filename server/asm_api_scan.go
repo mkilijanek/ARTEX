@@ -44,11 +44,10 @@ import (
 //     the fixed confidence asmAPIClaimConfidence. A claim is a closed token, never a value;
 //   - the evidence reference of an observation is per observation: the run, the tool and a short suffix of the
 //     revision id, the same token actions.log prints;
+//   - the reason a revision is partial (the note: body_not_read, body_truncated, body_unparsed, body_fields_capped,
+//     body_redacted; the db.APIPartial* constants) is stored as the partial_reason of the revision (migration 5016), keyed into
+//     the revision id and printed in actions.log; a note of "ok" stores no reason;
 //   - ingestion never fails or changes a probe: an error is logged and counted.
-//
-// What the repository still cannot carry (no column for it in migrations 5012/5013, needs a migration): the reason a
-// revision is partial (the note: body_truncated, body_redacted, body_unparsed, ...). It is keyed into the revision id
-// and printed in actions.log next to the evidence reference, but it is not stored as a column.
 
 const (
 	asmAPIParserRevision = "asm-observed-json-v1"
@@ -193,21 +192,21 @@ func asmAPIExtract(ctx context.Context, scheduleID int64, host string, u *url.UR
 	}
 	switch {
 	case resp.Body == nil:
-		obs.note = "body_not_read"
+		obs.note = db.APIPartialBodyNotRead
 	case resp.BodyCapped:
-		obs.note = "body_truncated"
+		obs.note = db.APIPartialBodyTruncated
 	default:
 		shape, err := asm.ExtractAPIObservedJSONShape(ctx, resp.Body, asmAPIFieldPolicy)
 		if err != nil {
-			obs.note = "body_unparsed"
+			obs.note = db.APIPartialBodyUnparsed
 			break
 		}
 		fields, dynamic := asmAPIDropDynamicKeys(shape.Fields)
 		if len(fields) > asmAPIMaxBodyFields {
-			fields, obs.note = fields[:asmAPIMaxBodyFields], "body_fields_capped"
+			fields, obs.note = fields[:asmAPIMaxBodyFields], db.APIPartialBodyFieldsCapped
 		}
 		if (shape.Redacted || dynamic) && obs.note == "" {
-			obs.note = "body_redacted"
+			obs.note = db.APIPartialBodyRedacted
 		}
 		for _, f := range fields {
 			obs.params = append(obs.params, asm.APIParameterIdentity{ScheduleID: scheduleID, OperationID: opID, Direction: "response",
@@ -278,6 +277,9 @@ func (s *Server) asmRecordAPI(ctx context.Context, ses *asmSession, tool, host s
 		RunID: &ses.run.ID, ObservedAt: s.asmRT().clock.Now().UTC(),
 	}
 	in.RevisionID = rid
+	if note != "ok" {
+		in.PartialReason = note // one of the fixed tokens of asmAPIExtract; the ingest refuses anything else
+	}
 	// One evidence reference per observation: the run, the tool and the tail of the revision id (opaque hex).
 	evidence := fmt.Sprintf("run-%d-%s-%s", ses.run.ID, tool, rid[len(rid)-asmAPIEvidenceSuffix:])
 	in.Operations = []db.APIIngestOperation{{Identity: obs.op, Origin: &obs.origin, EvidenceRef: evidence}}
