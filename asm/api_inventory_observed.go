@@ -11,23 +11,23 @@ import (
 )
 
 const (
-	apiShapeMaxBytes = 2 << 20
-	apiShapeMaxDepth = 64
-	apiShapeMaxNodes = 50000
-	apiShapeMaxFields = 20000
+	apiShapeMaxBytes     = 2 << 20
+	apiShapeMaxDepth     = 64
+	apiShapeMaxNodes     = 50000
+	apiShapeMaxFields    = 20000
 	apiShapeMaxPathBytes = 4096
 )
 
 // APIObservedField contains only the structural types seen in a JSON sample.
 // It never records values, requiredness, format, enum or schema completeness.
 type APIObservedField struct {
-	Path []APIPathSegment `json:"path"`
-	Types []string `json:"observed_types"`
+	Path  []APIPathSegment `json:"path"`
+	Types []string         `json:"observed_types"`
 }
 
 type APIObservedShape struct {
-	Fields []APIObservedField `json:"fields"`
-	Redacted bool `json:"redacted"`
+	Fields   []APIObservedField `json:"fields"`
+	Redacted bool               `json:"redacted"`
 	// Always partial: even a successfully parsed sample is not a full API schema.
 	Partial bool `json:"partial"`
 }
@@ -38,12 +38,12 @@ type APIObservedShape struct {
 type APIFieldPolicy func(parent []APIPathSegment, name string) bool
 
 type apiShapeParser struct {
-	ctx context.Context
-	dec *json.Decoder
-	allow APIFieldPolicy
-	nodes int
+	ctx      context.Context
+	dec      *json.Decoder
+	allow    APIFieldPolicy
+	nodes    int
 	redacted bool
-	fields map[string]*APIObservedField
+	fields   map[string]*APIObservedField
 }
 
 func apiShapeError() error { return errors.New("invalid or oversized API JSON observation") }
@@ -56,8 +56,8 @@ func ExtractAPIObservedJSONShape(ctx context.Context, data []byte, allow APIFiel
 	if ctx == nil || allow == nil || len(data) == 0 || len(data) > apiShapeMaxBytes || !utf8.Valid(data) {
 		return APIObservedShape{}, apiShapeError()
 	}
-	p := &apiShapeParser{ctx:ctx, dec:json.NewDecoder(bytes.NewReader(data)), allow:allow,
-		fields:make(map[string]*APIObservedField)}
+	p := &apiShapeParser{ctx: ctx, dec: json.NewDecoder(bytes.NewReader(data)), allow: allow,
+		fields: make(map[string]*APIObservedField)}
 	p.dec.UseNumber()
 	if err := p.value([]APIPathSegment{}, 0, true); err != nil {
 		return APIObservedShape{}, err
@@ -70,7 +70,7 @@ func ExtractAPIObservedJSONShape(ctx context.Context, data []byte, allow APIFiel
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	out := APIObservedShape{Fields:make([]APIObservedField,0,len(keys)), Redacted:p.redacted, Partial:true}
+	out := APIObservedShape{Fields: make([]APIObservedField, 0, len(keys)), Redacted: p.redacted, Partial: true}
 	for _, k := range keys {
 		f := p.fields[k]
 		sort.Strings(f.Types)
@@ -97,7 +97,7 @@ func (p *apiShapeParser) record(path []APIPathSegment, kind string) error {
 		if len(p.fields) >= apiShapeMaxFields {
 			return apiShapeError()
 		}
-		f = &APIObservedField{Path:append([]APIPathSegment{}, path...)}
+		f = &APIObservedField{Path: append([]APIPathSegment{}, path...)}
 		p.fields[key] = f
 	}
 	for _, t := range f.Types {
@@ -168,7 +168,7 @@ func (p *apiShapeParser) value(path []APIPathSegment, depth int, keep bool) erro
 			approved := keep && apiSafeText(name, 256) && p.allow(append([]APIPathSegment{}, path...), name)
 			child := path
 			if approved {
-				child = apiShapePath(path, APIPathSegment{Kind:"property", Name:name})
+				child = apiShapePath(path, APIPathSegment{Kind: "property", Name: name})
 			} else if keep {
 				p.redacted = true
 			}
@@ -183,7 +183,7 @@ func (p *apiShapeParser) value(path []APIPathSegment, depth int, keep bool) erro
 	case "array":
 		child := path
 		if keep {
-			child = apiShapePath(path, APIPathSegment{Kind:"array_item"})
+			child = apiShapePath(path, APIPathSegment{Kind: "array_item"})
 		}
 		for p.dec.More() {
 			if err := p.value(child, depth+1, keep); err != nil {

@@ -15,50 +15,50 @@ const apiProjectionMaxBytes = 16 << 20
 // by the caller. This is not a storage, discovery or authorization API.
 type APIProjectionInput struct {
 	ScheduleID int64
-	Origins []APIOrigin
+	Origins    []APIOrigin
 	Operations []APIProjectionOperation
 	Parameters []APIProjectionParameter
 }
 
 type APIProjectionOperation struct {
-	Identity APIOperationIdentity
-	SourceID string
+	Identity   APIOperationIdentity
+	SourceID   string
 	EvidenceID string
 }
 
 type APIProjectionParameter struct {
-	Identity APIParameterIdentity
-	SourceID string
+	Identity   APIParameterIdentity
+	SourceID   string
 	EvidenceID string
 }
 
 type APIGraphNode struct {
-	ID string `json:"id"`
-	Kind string `json:"kind"`
-	Origin *APIOrigin `json:"origin,omitempty"`
+	ID        string                  `json:"id"`
+	Kind      string                  `json:"kind"`
+	Origin    *APIOrigin              `json:"origin,omitempty"`
 	Operation *APIProjectionOperation `json:"operation,omitempty"`
 	Parameter *APIProjectionParameter `json:"parameter,omitempty"`
 }
 
 type APIGraphEdge struct {
 	From string `json:"from"`
-	To string `json:"to"`
+	To   string `json:"to"`
 	Kind string `json:"kind"`
 }
 
 type APIInventoryGraph struct {
-	Schema string `json:"schema"`
-	ScheduleID int64 `json:"schedule_id"`
-	Partial bool `json:"partial"`
-	Nodes []APIGraphNode `json:"nodes"`
-	Edges []APIGraphEdge `json:"edges"`
+	Schema     string         `json:"schema"`
+	ScheduleID int64          `json:"schedule_id"`
+	Partial    bool           `json:"partial"`
+	Nodes      []APIGraphNode `json:"nodes"`
+	Edges      []APIGraphEdge `json:"edges"`
 }
 
 func apiProjectionError() error { return errors.New("invalid or oversized API inventory projection") }
 
 func apiProjectionOrigin(v APIOrigin) bool {
-	canonical, err := NewAPIOrigin(APIOriginIdentity{ScheduleID:v.ScheduleID, Scheme:v.Scheme,
-		Host:v.Host, Port:v.Port, BasePath:v.BasePath, VHost:v.VHost})
+	canonical, err := NewAPIOrigin(APIOriginIdentity{ScheduleID: v.ScheduleID, Scheme: v.Scheme,
+		Host: v.Host, Port: v.Port, BasePath: v.BasePath, VHost: v.VHost})
 	return err == nil && canonical == v
 }
 
@@ -76,8 +76,8 @@ func BuildAPIInventoryGraph(in APIProjectionInput, selectedOperation string) (AP
 		len(in.Operations) > apiProjectionMaxOperations || len(in.Parameters) > apiProjectionMaxParameters {
 		return APIInventoryGraph{}, apiProjectionError()
 	}
-	g := APIInventoryGraph{Schema:"artex-api-graph/1", ScheduleID:in.ScheduleID, Partial:true,
-		Nodes:[]APIGraphNode{}, Edges:[]APIGraphEdge{}}
+	g := APIInventoryGraph{Schema: "artex-api-graph/1", ScheduleID: in.ScheduleID, Partial: true,
+		Nodes: []APIGraphNode{}, Edges: []APIGraphEdge{}}
 	origins := make(map[string]APIOrigin)
 	ops := make(map[string]APIProjectionOperation)
 	params := make(map[string]APIProjectionParameter)
@@ -133,23 +133,23 @@ func BuildAPIInventoryGraph(in APIProjectionInput, selectedOperation string) (AP
 			continue
 		}
 		o := origin
-		g.Nodes = append(g.Nodes, APIGraphNode{ID:id, Kind:"origin", Origin:&o})
+		g.Nodes = append(g.Nodes, APIGraphNode{ID: id, Kind: "origin", Origin: &o})
 	}
 	for id, op := range ops {
 		if selectedOperation != "" && id != selectedOperation {
 			continue
 		}
 		o := op
-		g.Nodes = append(g.Nodes, APIGraphNode{ID:id, Kind:"operation", Operation:&o})
-		g.Edges = append(g.Edges, APIGraphEdge{From:op.Identity.ServiceID, To:id, Kind:"exposes"})
+		g.Nodes = append(g.Nodes, APIGraphNode{ID: id, Kind: "operation", Operation: &o})
+		g.Edges = append(g.Edges, APIGraphEdge{From: op.Identity.ServiceID, To: id, Kind: "exposes"})
 	}
 	for id, param := range params {
 		if selectedOperation != "" && param.Identity.OperationID != selectedOperation {
 			continue
 		}
 		p := param
-		g.Nodes = append(g.Nodes, APIGraphNode{ID:id, Kind:"parameter", Parameter:&p})
-		g.Edges = append(g.Edges, APIGraphEdge{From:p.Identity.OperationID, To:id, Kind:"has_parameter"})
+		g.Nodes = append(g.Nodes, APIGraphNode{ID: id, Kind: "parameter", Parameter: &p})
+		g.Edges = append(g.Edges, APIGraphEdge{From: p.Identity.OperationID, To: id, Kind: "has_parameter"})
 		if p.Identity.Location == "body" && len(p.Identity.BodyPath) > 0 {
 			parent := p.Identity
 			parent.BodyPath = parent.BodyPath[:len(parent.BodyPath)-1]
@@ -158,15 +158,19 @@ func BuildAPIInventoryGraph(in APIProjectionInput, selectedOperation string) (AP
 				return APIInventoryGraph{}, apiProjectionError()
 			}
 			if _, exists := params[parentID]; exists {
-				g.Edges = append(g.Edges, APIGraphEdge{From:parentID, To:id, Kind:"contains"})
+				g.Edges = append(g.Edges, APIGraphEdge{From: parentID, To: id, Kind: "contains"})
 			}
 		}
 	}
-	sort.Slice(g.Nodes, func(i,j int) bool { return g.Nodes[i].ID < g.Nodes[j].ID })
-	sort.Slice(g.Edges, func(i,j int) bool {
-		a,b := g.Edges[i],g.Edges[j]
-		if a.From != b.From { return a.From < b.From }
-		if a.To != b.To { return a.To < b.To }
+	sort.Slice(g.Nodes, func(i, j int) bool { return g.Nodes[i].ID < g.Nodes[j].ID })
+	sort.Slice(g.Edges, func(i, j int) bool {
+		a, b := g.Edges[i], g.Edges[j]
+		if a.From != b.From {
+			return a.From < b.From
+		}
+		if a.To != b.To {
+			return a.To < b.To
+		}
 		return a.Kind < b.Kind
 	})
 	// Bound actual normalized projection, not just record count. Marshal each
@@ -174,15 +178,23 @@ func BuildAPIInventoryGraph(in APIProjectionInput, selectedOperation string) (AP
 	size := 256
 	for _, n := range g.Nodes {
 		b, err := json.Marshal(n)
-		if err != nil { return APIInventoryGraph{}, apiProjectionError() }
-		size += len(b)+1
-		if size > apiProjectionMaxBytes { return APIInventoryGraph{}, apiProjectionError() }
+		if err != nil {
+			return APIInventoryGraph{}, apiProjectionError()
+		}
+		size += len(b) + 1
+		if size > apiProjectionMaxBytes {
+			return APIInventoryGraph{}, apiProjectionError()
+		}
 	}
 	for _, e := range g.Edges {
 		b, err := json.Marshal(e)
-		if err != nil { return APIInventoryGraph{}, apiProjectionError() }
-		size += len(b)+1
-		if size > apiProjectionMaxBytes { return APIInventoryGraph{}, apiProjectionError() }
+		if err != nil {
+			return APIInventoryGraph{}, apiProjectionError()
+		}
+		size += len(b) + 1
+		if size > apiProjectionMaxBytes {
+			return APIInventoryGraph{}, apiProjectionError()
+		}
 	}
-	return g,nil
+	return g, nil
 }

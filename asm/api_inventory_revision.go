@@ -37,11 +37,11 @@ type APIRevisionChange struct {
 }
 
 type APIRevisionDiff struct {
-	Comparison     string              `json:"comparison"`
-	BaselineID     string              `json:"baseline_id,omitempty"`
-	RevisionID     string              `json:"revision_id"`
-	NegativeAllowed bool               `json:"negative_allowed"`
-	Changes        []APIRevisionChange `json:"changes"`
+	Comparison      string              `json:"comparison"`
+	BaselineID      string              `json:"baseline_id,omitempty"`
+	RevisionID      string              `json:"revision_id"`
+	NegativeAllowed bool                `json:"negative_allowed"`
+	Changes         []APIRevisionChange `json:"changes"`
 }
 
 const (
