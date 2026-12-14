@@ -306,6 +306,34 @@ test("revision changes: pruned, replayed or incomparable revisions are not 'no c
   assert.equal(changesView("recorded", { ...rev, comparison: "replay" }, 0, false).known, false);
   assert.equal(changesView("recorded", { ...rev, comparison: "incomparable" }, 0, false).known, false);
   assert.equal(changesView(undefined, null, 0, false).known, false);
+  // changes_status of #423: no_baseline, incomparable, and any status the view does not know.
+  const first = changesView(
+    "no_baseline",
+    { ...rev, comparison: "initial", baseline_revision_id: undefined },
+    0,
+    false,
+  );
+  assert.deepEqual(first, {
+    label: "First observation \u2014 no earlier run to compare with",
+    tone: "info",
+    known: false,
+  });
+  assert.doesNotMatch(first.label, /no change|unavailable|error/i);
+  assert.deepEqual(changesView("incomparable", { ...rev, comparison: "incomparable" }, 0, false), {
+    label: "Not comparable with the earlier revision",
+    tone: "muted",
+    known: false,
+  });
+  assert.deepEqual(changesView("recorded", rev, 0, false), {
+    label: "No change recorded against the previous revision",
+    tone: "info",
+    known: true,
+  });
+  assert.deepEqual(changesView("something_new", rev, 0, false), {
+    label: "Changes unavailable",
+    tone: "muted",
+    known: false,
+  });
   assert.deepEqual(parseChange({ kind: "added_to_source", entity: "parameter", id: OP2, parent_id: OP1 }), {
     kind: "added_to_source",
     entity: "parameter",

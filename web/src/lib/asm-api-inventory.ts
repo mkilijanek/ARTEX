@@ -600,6 +600,12 @@ export function changesView(
       tone: "muted",
       known: false,
     };
+  // no_baseline and incomparable (#423, db.APISourceRevisionRow.ChangesStatus): nothing was compared, so an empty list is
+  // neither an error nor "no change".
+  if (status === "no_baseline")
+    return { label: "First observation \u2014 no earlier run to compare with", tone: "info", known: false };
+  if (status === "incomparable")
+    return { label: "Not comparable with the earlier revision", tone: "muted", known: false };
   if (status !== "recorded") return { label: "Changes unavailable", tone: "muted", known: false };
   if (revision && revision.comparison !== "compared") {
     let why = `comparison ${revision.comparison || "unknown"}`;
