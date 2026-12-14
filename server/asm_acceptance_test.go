@@ -252,7 +252,8 @@ func TestASMAcceptanceA21ObservedInventory(t *testing.T) {
 }
 
 // A28 / A09 / A11 (scanner side): a repeat scan keeps stable ids and enriches history; an endpoint that stops answering
-// (missing observation) and an interrupted run never remove anything, and last_seen never moves backwards.
+// (missing observation), an interrupted run and an out-of-order observation time never remove anything, and last_seen
+// never moves backwards.
 func TestASMAcceptanceRepeatScanEnrichesAndNeverRemoves(t *testing.T) {
 	x := newASMFXFixture(t)
 	calls := [][2]string{asmFXRecord("api"), asmFXFingerprint("api", "http", 0),
@@ -351,6 +352,25 @@ func TestASMAcceptanceRepeatScanEnrichesAndNeverRemoves(t *testing.T) {
 	if revs4 := asmFXNoRemoval(t, x); revs4 != revs3+1 {
 		t.Errorf("revisions %d -> %d, want one more", revs3, revs4)
 	}
+
+	// A09 out-of-order time: a later run whose clock is earlier than the last observation (still inside the window)
+	// never moves last_seen backwards and removes nothing.
+	x.clock.set(inv4[api+" GET /"].ObservedLastAt.Add(-30 * time.Minute))
+	_, res = x.scan(calls...)
+	asmFXNoRefusal(t, res)
+	inv5 := asmFXInventory(t, x)
+	if !slices.Equal(asmFXKeys(inv5), asmFXKeys(inv1)) {
+		t.Fatalf("an out-of-order run changed the operations: %v", asmFXKeys(inv5))
+	}
+	for k, o := range inv5 {
+		if o.ObservedLastAt.Before(*inv4[k].ObservedLastAt) {
+			t.Errorf("%s: last_seen moved backwards on an out-of-order observation: %v -> %v", k, inv4[k].ObservedLastAt, o.ObservedLastAt)
+		}
+		if o.ID != inv1[k].ID {
+			t.Errorf("%s: id changed", k)
+		}
+	}
+	asmFXNoRemoval(t, x)
 	if hits := asmFXSweep(t, x.asmFixture, asmFXSentinel); len(hits) != 0 {
 		t.Fatalf("secret sentinels were stored:\n%s", strings.Join(hits, "\n"))
 	}

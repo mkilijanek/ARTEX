@@ -23,11 +23,12 @@ package server
 //   - asmFXSweep: a whole-database search (every public table, text and bytea hex) plus every run artifact for the
 //     sentinel prefix "FXSENT", which every secret value of the fixture carries.
 //
-// Reuse by later slices: #323 (S4 schema claims) and #324 (read routes and exporters) call newASMFXFixture, run
-// scan(...) to obtain a durable observed inventory, then read it through their own repository or HTTP API and reuse
-// asmFXSweep and assertOnlyInScope on their outputs; #282 (UI) can serve the same inventory to Playwright tests; #393
-// adds cases by extending asmFXApp.ServeHTTP (a new Host or path) and scope.json, never by adding a real network path.
-// Keep the sentinel prefix on every new secret value so the sweep keeps covering it.
+// Reuse by later slices: #323 (schema observations and conflicts) and #324 (read routes and exporters) call
+// newASMFXFixture, run scan(...) to obtain a durable observed inventory, then read it through their own repository or
+// HTTP API and reuse asmFXSweep and assertOnlyInScope on their outputs; #282 (UI) can serve the same inventory to its
+// browser tests; #393 (deterministic replay/restart acceptance) reuses scan/interrupted, the dial and request recorders
+// and asmFXTableDump. New cases extend asmFXApp.ServeHTTP (a new Host or path) and scope.json, never a real network
+// path. Keep the sentinel prefix on every new secret value so the sweep keeps covering it.
 
 import (
 	"context"
@@ -344,7 +345,19 @@ func (x *asmFXFixture) scan(calls ...[2]string) (*db.ASMRun, []asmFXResult) {
 	x.t.Helper()
 	res := x.script(true, nil, calls...)
 	run := x.mustRun(ASMRunRequest{})
+	x.noSentinelInResults(*res)
 	return run, *res
+}
+
+// noSentinelInResults fails when a tool result (what the model would see and production stores in the conversation)
+// carries a fixture secret; the scripted driver stores no conversation, so the database sweep cannot see these.
+func (x *asmFXFixture) noSentinelInResults(res []asmFXResult) {
+	x.t.Helper()
+	for _, r := range res {
+		if strings.Contains(strings.ToLower(r.Text), strings.ToLower(asmFXSentinel)) || strings.Contains(r.Text, asmFXMapKeyPfx) {
+			x.t.Errorf("a tool result carries a fixture secret: %s %s -> %s", r.Tool, r.Args, r.Text)
+		}
+	}
 }
 
 // interrupted runs the calls, then the driver fails with context.Canceled before asm_finish_run.
@@ -352,6 +365,7 @@ func (x *asmFXFixture) interrupted(calls ...[2]string) (*db.ASMRun, []asmFXResul
 	x.t.Helper()
 	res := x.script(false, context.Canceled, calls...)
 	run := x.mustRun(ASMRunRequest{})
+	x.noSentinelInResults(*res)
 	return run, *res
 }
 
