@@ -48,7 +48,7 @@ func TestMigrationAPISchemaClaimsOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5013", schemaClaimsMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5019") // 5014 to 5016 and 5019 are on record too
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5017") // 5014 to 5016 and 5017 are on record too
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	for _, tbl := range append(append([]string{}, schemaClaimsTables...), apiInventoryTables...) {

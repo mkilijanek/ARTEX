@@ -44,12 +44,12 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added: durable discovery work items (#388, Refs #246, Refs #362)
 
-- Migration `5019_asm_discovery_work.sql` (downgrade-safe: yes; provisional number, ADR 0022 C10): table
+- Migration `5017_asm_discovery_work.sql` (downgrade-safe: yes; the next number after `5016`, ADR 0022 C10; it was `5019` until its final sync): table
   `asm_discovery_work`, one row per (run, item), with a stable item identity, schedule and run attribution, the target,
   the check type, the effective scope and policy revision, the lifecycle state (`planned`, `running`, `done`, `failed`,
   `skipped`), a bounded retry policy (attempts and cap), the coverage outcome and an evidence reference (ADR 0022 C5);
   table `asm_discovery_work_totals` keeps the run's accepted and truncated counts. Deleting a run cascades. Drop recipe
-  `rollback-drop-5019.sql` runs first of all recipes; see `docs/schema-upgrade.md`.
+  `rollback-drop-5017.sql` runs first of all recipes; see `docs/schema-upgrade.md`.
 - `asm.DurableWorkItem` and its transitions (`Claim`, `Settle`, `Interrupt`, `Skip`, `Truncate`); `db.EnqueueASMWork`,
   `ClaimASMWork`, `SettleASMWork`, `RecoverASMWork`, `RetireStaleASMWork` and `ASMRunWork`. Enqueue is idempotent, a
   restart resumes the pending items without repeating done ones, a settle of an older claim is fenced, items of another

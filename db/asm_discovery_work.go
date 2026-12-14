@@ -13,7 +13,7 @@ import (
 )
 
 // Durable discovery work items of a run (issue #388, ADR 0022 section 2.5 and C5): the rows of asm_discovery_work
-// (migration 5019) are the asm.DurableWorkItem of the run, so a restart resumes the pending items without repeating the
+// (migration 5017) are the asm.DurableWorkItem of the run, so a restart resumes the pending items without repeating the
 // done ones. No executor here (#389): these functions only record what a caller planned, claimed and settled.
 //
 //   - Transitions. Every change is an asm transition (Claim, Settle, Interrupt, Skip, Truncate) applied to the stored

@@ -66,7 +66,7 @@
       {"version": 5014, "name": "5014_asm_api_partial_reason.sql", "sha256": "5e930406d318dd302cccb9faf1ae768f1086c58f2aeec5ca60c5ccc47ee5fa8b"},
       {"version": 5015, "name": "5015_asm_inventory.sql", "sha256": "46341c50b5ba8e3dc0b8df31ac10fcd78dab84b34924601be9a20ed9009dbfd6"},
       {"version": 5016, "name": "5016_asm_run_coverage.sql", "sha256": "fad8320b7597ac11f4c529af17f9b6878a729916cd756f02cff904524744b8d4"},
-      {"version": 5019, "name": "5019_asm_discovery_work.sql", "sha256": "5dfcb92d3fe4618eed42c4a7cc854a7e785acfcd2c6dfd175244106660b57c7f"}
+      {"version": 5017, "name": "5017_asm_discovery_work.sql", "sha256": "5dfcb92d3fe4618eed42c4a7cc854a7e785acfcd2c6dfd175244106660b57c7f"}
     ]
   }
 }

@@ -147,7 +147,7 @@ func TestMigration0004IsByteIdenticalToUpstreamAndNotBaseline(t *testing.T) {
 		}
 	}
 	if len(baseline) != 4 || len(all) != 21 {
-		t.Errorf("%d baseline and %d embedded migrations, want 4 and 21 (the baseline, 0004, 5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010, 5011, 5012, 5013, 5014, 5015, 5016 and 5019)", len(baseline), len(all))
+		t.Errorf("%d baseline and %d embedded migrations, want 4 and 21 (the baseline, 0004, 5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010, 5011, 5012, 5013, 5014, 5015, 5016 and 5017)", len(baseline), len(all))
 	}
 }
 
@@ -214,8 +214,8 @@ func TestUpgradeS2aAppliesTheIndexAfterTheForkMigration(t *testing.T) {
 	if !regexp.MustCompile(`\[migrate\] applied ` + regexp.QuoteMeta(migration0004) + ` in [0-9]+ms`).MatchString(log) {
 		t.Errorf("the log has no \"[migrate] applied %s in <n>ms\" line:\n%s", migration0004, log)
 	}
-	if strings.Contains(log, "ledger absent") || !strings.Contains(log, "[migrate] up to date (upstream=0004, fork=5019)") {
-		t.Errorf("the log of the start on s2a is not \"up to date (upstream=0004, fork=5019)\" without an adoption:\n%s", log)
+	if strings.Contains(log, "ledger absent") || !strings.Contains(log, "[migrate] up to date (upstream=0004, fork=5017)") {
+		t.Errorf("the log of the start on s2a is not \"up to date (upstream=0004, fork=5017)\" without an adoption:\n%s", log)
 	}
 	dbtest.AssertNoSecret(t, "log output", log)
 

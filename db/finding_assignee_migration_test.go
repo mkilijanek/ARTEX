@@ -76,7 +76,7 @@ func TestMigrationFindingAssigneeOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5010", assigneeMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5019")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5017")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	if !migrationTableExists(t, conn, assigneeEventsTableName) {

@@ -790,15 +790,15 @@ observed value or evidence content.
 - **Cascade.** Deleting a run or its schedule deletes its coverage and its total.
 - **Drop recipe (destructive for the coverage manifests only).** `db/testdata/upgrade/rollback-drop-5016.sql` acts only
   when `5016` is the newest fork migration under its shipped name and drops the two tables and the ledger row in one
-  transaction. Run it right after `rollback-drop-5019.sql` (before `rollback-drop-5015.sql`); the others refuse while
+  transaction. Run it right after `rollback-drop-5017.sql` (before `rollback-drop-5015.sql`); the others refuse while
   `5016` is recorded. Schedules, runs, artifacts and the API inventory stay. Tested by
   `TestMigrationASMRunCoverageDropRecipeIsGuardedAndReversible`.
 - **Number.** `5016` is the next free number after `5015` of the pull request that merges before it (ADR 0022 C10); it
   was `5014` until its final sync.
 
-### Migration 5019 (ASM durable discovery work items)
+### Migration 5017 (ASM durable discovery work items)
 
-`db/migrations/5019_asm_discovery_work.sql` (first line `-- downgrade-safe: yes: two new tables, ...`) adds
+`db/migrations/5017_asm_discovery_work.sql` (first line `-- downgrade-safe: yes: two new tables, ...`) adds
 `asm_discovery_work` (issue #388, part of #246 step 5, ADR 0022 section 2.5 with its clarification C5): the durable
 `asm.DurableWorkItem` of a run, one row per `(run_id, item_id)`. `item_id` is `asm.WorkItemID`, a digest of the schedule,
 the scope and policy revision and the item key; for `endpoint_probe` the key is `asm.EndpointKey` (#382), so two virtual
@@ -811,10 +811,10 @@ the last settled attempt (one of the nine `asm.CoverageOutcome` values), an opti
 `evidence` reference. A CHECK ties state, attempts and outcome together (a done row has an attempt and ok, empty or
 partial; a failed row has spent its attempts). Only fixed tokens are stored.
 
-- **Downgrade-safe: yes.** A binary that does not ship `5019` refuses the database unless it is started with
-  `ARTEX_SCHEMA_ALLOW_NEWER=5019`; it ignores the tables. No existing table, column or constraint changes (`asm_runs` and
+- **Downgrade-safe: yes.** A binary that does not ship `5017` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5017`; it ignores the tables. No existing table, column or constraint changes (`asm_runs` and
   `asm_schedules` are only referenced).
-- **Ledger.** Twenty-one rows after a start, ending with `5019`. The reference catalog has the two tables with their
+- **Ledger.** Twenty-one rows after a start, ending with `5017`. The reference catalog has the two tables with their
   constraints, primary key indexes and the claim index `asm_discovery_work_claim_idx` (94 tables).
 - **Writes.** `db.EnqueueASMWork` records the items a running run planned (an item already there is a duplicate and
   changes nothing, so a replay is a no-op); `ClaimASMWork` claims planned items of the current revision in the order of
@@ -836,14 +836,12 @@ partial; a failed row has spent its attempts). Only fixed tokens are stored.
 - **Reads.** `db.ASMRunWork` returns the items in the claim order with the totals; every row is validated by the asm
   model (its ID and endpoint key are re-derived).
 - **Cascade.** Deleting a run or its schedule deletes its work items and its totals.
-- **Drop recipe (destructive for the work items only).** `db/testdata/upgrade/rollback-drop-5019.sql` acts only when
-  `5019` is the newest fork migration under its shipped name and drops the two tables and the ledger row in one
-  transaction. Run it **first** of all the recipes (before `rollback-drop-5016.sql`); the others refuse while `5019` is
+- **Drop recipe (destructive for the work items only).** `db/testdata/upgrade/rollback-drop-5017.sql` acts only when
+  `5017` is the newest fork migration under its shipped name and drops the two tables and the ledger row in one
+  transaction. Run it **first** of all the recipes (before `rollback-drop-5016.sql`); the others refuse while `5017` is
   recorded. Schedules, runs, artifacts, coverage manifests and the API inventory stay. Tested by
   `TestMigrationASMDiscoveryWorkDropRecipeIsGuardedAndReversible`.
-- **Number.** `5019` is provisional (ADR 0022 C10): `5017` and `5018` are allocated to open pull requests. At merge the
-  file, the ledger guard, the drop recipe, the pins and the tests take the next free number above the newest migration
-  on `main`.
+- **Number.** `5017` is the next free number after `5016` (ADR 0022 C10); it was `5019` until its final sync.
 
 ### Migration 5004 (Signal sidecar)
 

@@ -10,7 +10,7 @@ import (
 )
 
 // Migration 5016 (the ASM run coverage manifest, issue #377) and its guarded drop recipe
-// testdata/upgrade/rollback-drop-5016.sql (renumbered from 5014 at its final sync, ADR 0022 C10). 5019 (the discovery
+// testdata/upgrade/rollback-drop-5016.sql (renumbered from 5014 at its final sync, ADR 0022 C10). 5017 (the discovery
 // work items) is newer and its recipe runs first; the recipes of every earlier migration refuse until 5016 is dropped.
 
 const (
@@ -21,7 +21,7 @@ const (
 	noRunCoverage               = "the releases of every shape predate migration 5016; the first start creates the tables, which hold no row"
 )
 
-// dropRunCoverageMigrationIfRecorded runs the recipe of 5016 when the ledger has it, after the recipe of 5019 (which is
+// dropRunCoverageMigrationIfRecorded runs the recipe of 5016 when the ledger has it, after the recipe of 5017 (which is
 // newer and runs first).
 func dropRunCoverageMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
@@ -48,7 +48,7 @@ func TestMigrationASMRunCoverageOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5016", runCoverageMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5019")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5017")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	for _, tbl := range append([]string{runCoverageTable}, apiInventoryTables...) {
@@ -79,8 +79,8 @@ func TestMigrationASMRunCoverageDropRecipeIsGuardedAndReversible(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 5019 is newer than 5016: its recipe runs first and the 5016 recipe refuses while 5019 is on record.
-	requireGuardRefusal(t, "5016 with 5019 on record", rollbackRunScript(t, d.DB, rollbackDropRunCoverageFile), "5016 is not the newest fork migration")
+	// 5017 is newer than 5016: its recipe runs first and the 5016 recipe refuses while 5017 is on record.
+	requireGuardRefusal(t, "5016 with 5017 on record", rollbackRunScript(t, d.DB, rollbackDropRunCoverageFile), "5016 is not the newest fork migration")
 	dropDiscoveryWorkMigrationIfRecorded(t, d)
 
 	if _, err := d.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (5999, '5999_future.sql', 'synthetic', $1)`, embedded[0].appliedAt); err != nil {

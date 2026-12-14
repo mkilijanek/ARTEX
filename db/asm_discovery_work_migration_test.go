@@ -10,36 +10,36 @@ import (
 	"github.com/mkilijanek/artex/db/dbtest"
 )
 
-// Migration 5019 (the ASM durable discovery work items, issue #388) and its guarded drop recipe
-// testdata/upgrade/rollback-drop-5019.sql. 5019 is provisional (ADR 0022 C10: 5017 and 5018 are allocated to open pull
-// requests; the final number is the next free one at merge). A database this release started has 5019 as its newest
-// fork migration, so the recipes of every earlier migration refuse it until 5019 is dropped.
+// Migration 5017 (the ASM durable discovery work items, issue #388) and its guarded drop recipe
+// testdata/upgrade/rollback-drop-5017.sql. 5017 is the next free number after 5016 (ADR 0022 C10; it was 5019
+// until its final sync). A database this release started has 5017 as its newest
+// fork migration, so the recipes of every earlier migration refuse it until 5017 is dropped.
 
 const (
-	discoveryWorkMigration        = "5019_asm_discovery_work.sql"
-	rollbackDropDiscoveryWorkFile = "rollback-drop-5019.sql"
-	noDiscoveryWork               = "the releases of every shape predate migration 5019; the first start creates the tables, which hold no row"
+	discoveryWorkMigration        = "5017_asm_discovery_work.sql"
+	rollbackDropDiscoveryWorkFile = "rollback-drop-5017.sql"
+	noDiscoveryWork               = "the releases of every shape predate migration 5017; the first start creates the tables, which hold no row"
 )
 
 var discoveryWorkTables = []string{"asm_discovery_work", "asm_discovery_work_totals"}
 
-// dropDiscoveryWorkMigrationIfRecorded runs the recipe of 5019 when the ledger has it (it is the newest, so it runs
+// dropDiscoveryWorkMigrationIfRecorded runs the recipe of 5017 when the ledger has it (it is the newest, so it runs
 // first).
 func dropDiscoveryWorkMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
 	var n int
-	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5019`).Scan(&n); err != nil {
+	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5017`).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n == 0 {
 		return
 	}
 	if err := rollbackRunScript(t, d.DB, rollbackDropDiscoveryWorkFile); err != nil {
-		t.Fatalf("the 5019 drop failed (%s)", dbtest.AtomicErrorSummary(err))
+		t.Fatalf("the 5017 drop failed (%s)", dbtest.AtomicErrorSummary(err))
 	}
 }
 
-// A binary that does not ship 5019 refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5019,
+// A binary that does not ship 5017 refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5017,
 // leaving the tables and the ledger as they are.
 func TestMigrationASMDiscoveryWorkOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "discworkolder")
@@ -47,9 +47,9 @@ func TestMigrationASMDiscoveryWorkOlderBinaryRefusesUnlessAllowed(t *testing.T) 
 	older := migrationSet(t, fstest.MapFS{discoveryWorkMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
-	requireRefusal(t, tmp, older, "unknown", "5019", discoveryWorkMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
+	requireRefusal(t, tmp, older, "unknown", "5017", discoveryWorkMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5019")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5017")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	for _, tbl := range append(append([]string{runCoverageTable}, discoveryWorkTables...), apiInventoryTables...) {
@@ -60,7 +60,7 @@ func TestMigrationASMDiscoveryWorkOlderBinaryRefusesUnlessAllowed(t *testing.T) 
 	requireEmbeddedLedger(t, readLedger(t, conn))
 }
 
-// The guarded drop removes the two tables and the ledger row, only when 5019 is the newest fork migration under its
+// The guarded drop removes the two tables and the ledger row, only when 5017 is the newest fork migration under its
 // shipped name; schedules, runs, the coverage manifest and the API inventory stay; the next start applies it again.
 func TestMigrationASMDiscoveryWorkDropRecipeIsGuardedAndReversible(t *testing.T) {
 	tmp := dbtest.TempDatabase(t, dbtest.RequireServer(t), "discworkdrop")
@@ -87,28 +87,28 @@ func TestMigrationASMDiscoveryWorkDropRecipeIsGuardedAndReversible(t *testing.T)
 		t.Fatal(err)
 	}
 	before := captureMigrationState(t, tmp)
-	requireGuardRefusal(t, "5019 with 5999 on record", rollbackRunScript(t, d.DB, rollbackDropDiscoveryWorkFile), "5019 is not the newest fork migration")
+	requireGuardRefusal(t, "5017 with 5999 on record", rollbackRunScript(t, d.DB, rollbackDropDiscoveryWorkFile), "5017 is not the newest fork migration")
 	requireMigrationStateUnchanged(t, "after the refused recipe", before, captureMigrationState(t, tmp))
 	if _, err := d.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = 5999`); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := d.Exec(`UPDATE schema_migrations SET name = '5019_renamed.sql' WHERE version = 5019`); err != nil {
+	if _, err := d.Exec(`UPDATE schema_migrations SET name = '5017_renamed.sql' WHERE version = 5017`); err != nil {
 		t.Fatal(err)
 	}
-	requireGuardRefusal(t, "5019 under another name", rollbackRunScript(t, d.DB, rollbackDropDiscoveryWorkFile), "5019 is recorded under another name")
-	if _, err := d.Exec(`UPDATE schema_migrations SET name = $1 WHERE version = 5019`, discoveryWorkMigration); err != nil {
+	requireGuardRefusal(t, "5017 under another name", rollbackRunScript(t, d.DB, rollbackDropDiscoveryWorkFile), "5017 is recorded under another name")
+	if _, err := d.Exec(`UPDATE schema_migrations SET name = $1 WHERE version = 5017`, discoveryWorkMigration); err != nil {
 		t.Fatal(err)
 	}
 
-	requireGuardRefusal(t, "the 5016 recipe before 5019", rollbackRunScript(t, d.DB, rollbackDropRunCoverageFile), "5016 is not the newest fork migration")
-	requireGuardRefusal(t, "the 5015 recipe before 5019", rollbackRunScript(t, d.DB, rollbackDropAssetInventoryFile), "5015 is not the newest fork migration")
-	requireGuardRefusal(t, "the 5014 recipe before 5019", rollbackRunScript(t, d.DB, rollbackDropPartialReasonFile), "5014 is not the newest fork migration")
-	requireGuardRefusal(t, "the 5013 recipe before 5019", rollbackRunScript(t, d.DB, rollbackDropSchemaClaimsFile), "5013 is not the newest fork migration")
-	requireGuardRefusal(t, "the 5012 recipe before 5019", rollbackRunScript(t, d.DB, rollbackDropAPIInventoryFile), "5012 is not the newest fork migration")
+	requireGuardRefusal(t, "the 5016 recipe before 5017", rollbackRunScript(t, d.DB, rollbackDropRunCoverageFile), "5016 is not the newest fork migration")
+	requireGuardRefusal(t, "the 5015 recipe before 5017", rollbackRunScript(t, d.DB, rollbackDropAssetInventoryFile), "5015 is not the newest fork migration")
+	requireGuardRefusal(t, "the 5014 recipe before 5017", rollbackRunScript(t, d.DB, rollbackDropPartialReasonFile), "5014 is not the newest fork migration")
+	requireGuardRefusal(t, "the 5013 recipe before 5017", rollbackRunScript(t, d.DB, rollbackDropSchemaClaimsFile), "5013 is not the newest fork migration")
+	requireGuardRefusal(t, "the 5012 recipe before 5017", rollbackRunScript(t, d.DB, rollbackDropAPIInventoryFile), "5012 is not the newest fork migration")
 
 	if err := rollbackRunScript(t, d.DB, rollbackDropDiscoveryWorkFile); err != nil {
-		t.Fatalf("the 5019 drop failed (%s)", dbtest.AtomicErrorSummary(err))
+		t.Fatalf("the 5017 drop failed (%s)", dbtest.AtomicErrorSummary(err))
 	}
 	for _, tbl := range discoveryWorkTables {
 		if migrationTableExists(t, d.DB, tbl) {
@@ -127,14 +127,14 @@ func TestMigrationASMDiscoveryWorkDropRecipeIsGuardedAndReversible(t *testing.T)
 		t.Errorf("the coverage of the run after the recipe: %d entries, %v; want the 1 it had", len(m.Entries), err)
 	}
 	var n int
-	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5019`).Scan(&n); err != nil || n != 0 {
-		t.Errorf("the ledger row of 5019 is still there (%d, %v)", n, err)
+	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5017`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("the ledger row of 5017 is still there (%d, %v)", n, err)
 	}
 	if granted, waiting, err := dbtest.AtomicAdvisoryLocks(ctx, d.DB, schemaMigrationLockKey); err != nil || granted != 0 || waiting != 0 {
 		t.Errorf("after the recipe: %d granted and %d waiting locks (err %v), want 0 and 0", granted, waiting, err)
 	}
 	if err := rollbackRunScript(t, d.DB, rollbackDropDiscoveryWorkFile); err == nil {
-		t.Error("a second run of the recipe succeeded on a ledger without 5019")
+		t.Error("a second run of the recipe succeeded on a ledger without 5017")
 	}
 
 	d2 := startup(t, tmp.DSN)
@@ -149,7 +149,7 @@ func TestMigrationASMDiscoveryWorkDropRecipeIsGuardedAndReversible(t *testing.T)
 	}
 }
 
-// Upgrade from the release before 5019: runs stored by that release stay, the new tables are empty, work can be
+// Upgrade from the release before 5017: runs stored by that release stay, the new tables are empty, work can be
 // enqueued for their runs, and a second start changes nothing.
 func TestMigrationASMDiscoveryWorkUpgradeKeepsRuns(t *testing.T) {
 	tmp := migrationTemp(t, "discworkupg")
@@ -182,11 +182,11 @@ func TestMigrationASMDiscoveryWorkUpgradeKeepsRuns(t *testing.T) {
 	ctx := context.Background()
 	for _, id := range []int64{done, runID} {
 		if items, totals, err := d.ASMRunWork(ctx, id); err != nil || len(items) != 0 || totals != (ASMWorkTotals{}) {
-			t.Errorf("the work of run %d of the release before 5019: %v %+v %v; want none", id, items, totals, err)
+			t.Errorf("the work of run %d of the release before 5017: %v %+v %v; want none", id, items, totals, err)
 		}
 	}
 	if r, err := d.EnqueueASMWork(ctx, runID, workTestRev, 10, 0, []asm.WorkItem{{Kind: asm.WorkSeedDomain, Target: "example.test"}}); err != nil || r.Inserted != 1 {
-		t.Errorf("enqueueing on a run of the release before 5019: %+v %v", r, err)
+		t.Errorf("enqueueing on a run of the release before 5017: %+v %v", r, err)
 	}
 	startMigrated(t, tmp, embeddedMigrations())
 	requireEmbeddedLedger(t, readLedger(t, conn))
