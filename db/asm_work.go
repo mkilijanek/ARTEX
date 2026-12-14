@@ -169,6 +169,11 @@ func (d *DB) StartASMRun(ctx context.Context, in ASMRunStart) (*ASMRun, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The coverage marker (ADR 0022 C4, #381): a run started here is created with coverage support. The marker is the
+	// run's coverage totals row, written in the same transaction as the run, so a run never exists without it.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO asm_run_coverage_totals (run_id, attempts) VALUES ($1, 0)`, run.ID); err != nil {
+		return nil, err
+	}
 	return run, tx.Commit()
 }
 

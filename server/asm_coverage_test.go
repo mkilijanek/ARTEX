@@ -490,7 +490,10 @@ func TestASMCoverageCapRefusalIsSurfaced(t *testing.T) {
 	f := newASMFixture(t, "")
 	ctx, run := f.run()
 	f.mustOK(withID(ctx, "toolu_c1"), "asm_ct_lookup", `{"domain":"asm-t.example"}`)
-	if _, err := f.s.m.pg.Exec(`UPDATE asm_run_coverage_totals SET attempts=$1 WHERE run_id=$2`, asm.MaxCoverageEntries, run.ID); err != nil {
+	// The run is created with coverage support (its marker, the counter row StartASMRun writes, #381), with the
+	// counter at the cap.
+	if _, err := f.s.m.pg.Exec(`INSERT INTO asm_run_coverage_totals (run_id, attempts) VALUES ($2, $1)
+ON CONFLICT (run_id) DO UPDATE SET attempts = EXCLUDED.attempts`, asm.MaxCoverageEntries, run.ID); err != nil {
 		t.Fatal(err)
 	}
 	f.look.dns["www.asm-t.example/A"] = []string{"203.0.113.10"}

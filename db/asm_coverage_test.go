@@ -22,13 +22,17 @@ var coverageOutcomes = []asm.CoverageOutcome{
 	asm.CoverageOutOfScope, asm.CoverageBudgetExhausted, asm.CoverageInterrupted, asm.CoverageNotRun,
 }
 
-// coverageTestRun returns a fresh database and a running run of a new schedule.
+// coverageTestRun returns a fresh database and a running run of a new schedule, created with coverage support: it has
+// its coverage marker, the counter row StartASMRun writes (#381), which RecordASMCoverage advances but never creates.
 func coverageTestRun(t *testing.T, label string) (*DB, int64) {
 	t.Helper()
 	d := apiTestDB(t, label)
 	sid := apiTestSchedule(t, d, label)
 	run, err := d.CreateASMRun(context.Background(), ASMRun{ScheduleID: sid, Status: ASMRunRunning})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO asm_run_coverage_totals (run_id, attempts) VALUES ($1, 0)`, run.ID); err != nil {
 		t.Fatal(err)
 	}
 	return d, run.ID

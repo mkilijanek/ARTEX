@@ -1,6 +1,7 @@
 package asm
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -287,5 +288,45 @@ func TestAPIScopeRevisionKeysTypedCanonicalScope(t *testing.T) {
 	}
 	if _, err := APIScopeRevision(nil); err == nil {
 		t.Fatal("nil scope must have no revision")
+	}
+}
+
+// A03 (#314): the same safe route and the same parameter names, with different query values or a different query order,
+// give the same operation and the same parameter keys. The identity has no value field at all, and a safe path can never
+// carry a query or fragment, so no value can reach a key.
+func TestAPIIdentityIgnoresQueryValuesAndOrder(t *testing.T) {
+	op := apiTestOperation()
+	op.Kind = APIObservedSafePath
+	op.SafePath = "/api/items"
+	opID := mustAPIOperationKey(t, op)
+	for _, path := range []string{"/api/items?a=1&b=2", "/api/items?b=SENTINEL-77&a=9", "/api/items?", "/api/items#a=1"} {
+		v := op
+		v.SafePath = path
+		if k, err := APIOperationKey(v); err == nil {
+			t.Fatalf("a query or fragment reached an operation key: %q -> %s", path, k)
+		}
+	}
+	// The query parameters of two requests, in their order of appearance: names only ever reach the identity.
+	keys := func(names ...string) []string {
+		var out []string
+		for _, n := range names {
+			out = append(out, mustAPIParameterKey(t, APIParameterIdentity{ScheduleID: op.ScheduleID, OperationID: opID, Direction: "request",
+				Location: "query", Name: n}))
+		}
+		slices.Sort(out)
+		return out
+	}
+	first, second := keys("a", "b"), keys("b", "a")
+	if !slices.Equal(first, second) || first[0] == first[1] {
+		t.Fatalf("query order changed the parameter keys: %v vs %v", first, second)
+	}
+	for _, k := range append(first, opID) {
+		if strings.Contains(k, "SENTINEL") || len(k) != 64 {
+			t.Fatalf("key %q", k)
+		}
+	}
+	// A value spelled into the name is a different name, never folded into the same one (no value parsing in the key).
+	if slices.Equal(first, keys("a=1", "b")) {
+		t.Fatal("a name carrying a value collapsed into the bare name")
 	}
 }

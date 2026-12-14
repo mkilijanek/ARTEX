@@ -178,11 +178,6 @@ type asmRuntime struct {
 	recordObs      asmObsWriter // nil: db.RecordASMObservation (asm_observe.go)
 	recordCov      asmCovWriter // nil: db.RecordASMCoverage (asm_coverage.go)
 
-	// coverageVersion is the coverage version of a run (ADR 0022 C4, asm.DiffOptions.CoverageVersion); nil is 0 for
-	// every run, the legacy rule. Production runs stay at 0 until the coverage of every tool call is recorded (#378)
-	// and a per-run version is written at run start; until then only tests set it (asm_coverage_diff.go, #381).
-	coverageVersion func(run *db.ASMRun) int
-
 	mu        sync.Mutex
 	limiters  map[int64]*asm.Limiter
 	scanSlots map[int64]chan struct{} // the scan slot of each run (asm_active.go, #337)
