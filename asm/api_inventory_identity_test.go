@@ -250,3 +250,42 @@ func TestAPIRevisionContentKey(t *testing.T) {
 		t.Error("bad label accepted")
 	}
 }
+
+func TestAPIScopeRevisionKeysTypedCanonicalScope(t *testing.T) {
+	parse := func(doc string) *Scope {
+		t.Helper()
+		sc, err := ParseScope([]byte(doc), ScopeOptions{})
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		return sc
+	}
+	a := parse("seed_domains: [b.example.test, a.example.test]\nowned_cidrs: [192.0.2.0/24]\ncustom_ports: [8443, 8080]\n")
+	// Same typed content: a comment carrying a secret-like sentinel, other formatting and list order.
+	b := parse("# SENTINEL-not-a-real-token-5f2b\nseed_domains:\n  - a.example.test\n  - b.example.test\nowned_cidrs: [ 192.0.2.0/24 ]\ncustom_ports: [8080, 8443]\n")
+	ka, err := APIScopeRevision(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kb, err := APIScopeRevision(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ka != kb {
+		t.Fatal("comments, formatting or list order changed the scope revision")
+	}
+	if strings.Contains(ka, "SENTINEL") || len(ka) != 64 {
+		t.Fatalf("scope revision is not an opaque key: %q", ka)
+	}
+	c := parse("seed_domains: [a.example.test, b.example.test]\nowned_cidrs: [192.0.2.0/24]\ncustom_ports: [8080, 8443]\nexclusions:\n  domains: [x.a.example.test]\n")
+	kc, err := APIScopeRevision(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kc == ka {
+		t.Fatal("an added exclusion did not change the scope revision")
+	}
+	if _, err := APIScopeRevision(nil); err == nil {
+		t.Fatal("nil scope must have no revision")
+	}
+}

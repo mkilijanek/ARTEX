@@ -216,8 +216,12 @@ func (s *Server) asmRecordAPI(ctx context.Context, ses *asmSession, tool, host s
 		return "api_inventory=skipped(bad_origin)", nil
 	}
 	opID, _ := asm.APIOperationKey(obs.op)
-	// The scope revision is the opaque key of the stored scope document (operator configuration, not an observation).
-	scopeRev := asm.APIScopeRevision(ses.sched.Scope)
+	// The scope revision keys the typed canonical form of the schedule's parsed scope (operator configuration, not an
+	// observation); the raw document, comments included, never reaches it.
+	scopeRev, err := asm.APIScopeRevision(ses.base)
+	if err != nil {
+		return "api_inventory=skipped(no_scope)", nil
+	}
 	ids := make([]string, 0, len(obs.params))
 	in := db.APIRevisionInput{
 		ScheduleID: ses.sched.ID, SourceKind: "observation", Coverage: "partial",

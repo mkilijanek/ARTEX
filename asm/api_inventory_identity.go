@@ -7,7 +7,9 @@ import (
 	"errors"
 	"mime"
 	"net"
+	"net/netip"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -307,9 +309,37 @@ func APIRevisionContentKey(label string, members ...string) (string, error) {
 
 var apiRevisionMemberRE = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 
-// APIScopeRevision is the opaque revision id of a stored scope document. The document is operator configuration (the
-// authorized targets), never an observation; equal documents give equal ids.
-func APIScopeRevision(document []byte) string {
-	k, _ := apiKey(APIInventoryKeyVersion, "scope-document", string(document))
-	return k
+// APIScopeRevision is the opaque revision id of a parsed, validated scope (operator configuration: the authorized
+// targets, never an observation). It keys a typed canonical form, not the stored document: only the typed fields of
+// Scope (domains, prefixes, ASNs, exclusions, ports, wordlist, sensitive paths) are included, each list sorted, so YAML
+// comments, formatting and key order neither reach the key nor change it. A nil scope has no revision.
+func APIScopeRevision(sc *Scope) (string, error) {
+	if sc == nil {
+		return "", errors.New("no scope")
+	}
+	prefixes := func(in []netip.Prefix) []string {
+		out := make([]string, 0, len(in))
+		for _, p := range in {
+			out = append(out, p.String())
+		}
+		sort.Strings(out)
+		return out
+	}
+	sorted := func(in []string) []string {
+		out := append([]string(nil), in...)
+		sort.Strings(out)
+		return out
+	}
+	ips := make([]string, 0, len(sc.Exclusions.IPs))
+	for _, a := range sc.Exclusions.IPs {
+		ips = append(ips, a.String())
+	}
+	sort.Strings(ips)
+	asns := append([]uint32(nil), sc.OwnedASNs...)
+	sort.Slice(asns, func(i, j int) bool { return asns[i] < asns[j] })
+	ports := append([]int(nil), sc.CustomPorts...)
+	sort.Ints(ports)
+	return apiKey(APIInventoryKeyVersion, "scope", sorted(sc.SeedDomains), prefixes(sc.OwnedCIDRs), asns,
+		sorted(sc.Exclusions.Domains), prefixes(sc.Exclusions.CIDRs), ips, ports, sorted(sc.Wordlist),
+		sorted(sc.SensitivePaths))
 }
