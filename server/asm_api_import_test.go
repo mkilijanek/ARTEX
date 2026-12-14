@@ -45,9 +45,9 @@ const asmImportDoc = `{"openapi":"3.1.0",
   "/admin/12345678abcdef0123456789":{"get":{"responses":{"200":{"description":"x"}}}}},
  "webhooks":{"` + asmImportSentinel + `":{}}}`
 
-// asmImportTables are all tables of the API inventory (migration 5012); every one has a schedule_id column.
+// asmImportTables are all tables of the API inventory (migrations 5012 and 5013); every one has a schedule_id column.
 var asmImportTables = []string{"asm_api_sources", "asm_api_source_revisions", "asm_api_origins", "asm_api_operations", "asm_api_parameters",
-	"asm_api_operation_observations", "asm_api_parameter_observations", "asm_api_revision_changes"}
+	"asm_api_operation_observations", "asm_api_parameter_observations", "asm_api_revision_changes", "asm_api_schema_claims", "asm_api_claim_changes"}
 
 func asmImportCounts(t *testing.T, pg *db.DB, schedule int64) map[string]int {
 	t.Helper()
@@ -67,7 +67,7 @@ func asmImportAssertEmpty(t *testing.T, pg *db.DB, schedule int64, what string) 
 	}
 }
 
-// asmImportSweep returns every inventory row of the schedule as text, all eight tables.
+// asmImportSweep returns every inventory row of the schedule as text, all ten tables.
 func asmImportSweep(t *testing.T, pg *db.DB, schedule int64) string {
 	t.Helper()
 	var sb strings.Builder
@@ -347,23 +347,31 @@ func TestOfflineImportPathPolicyAndRevisionID(t *testing.T) {
 		t.Fatal(err)
 	}
 	scope, op, p1, p2 := strings.Repeat("d", 64), strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
-	a, err := asmImportRevisionID(org.ID, scope, asm.OfflineOpenAPIParserVersion, []string{op}, []string{p1, p2})
+	a, err := asmImportRevisionID(org.ID, scope, asm.OfflineOpenAPIParserVersion, []string{op}, []string{p1, p2}, nil)
 	if err != nil || len(a) > 128 {
 		t.Fatalf("%q %v", a, err)
 	}
-	if b, _ := asmImportRevisionID(org.ID, scope, asm.OfflineOpenAPIParserVersion, []string{op}, []string{p2, p1}); a != b {
+	// A result without claims keys exactly as before claims were carried (golden id of the pre-claims function), so an
+	// import stored by an older binary replays as a no-op.
+	if want := "imp-387117e38525dc621bae6d0f040547a542bf284e"; a != want {
+		t.Errorf("claim-less revision id %q, want the pre-claims id %q", a, want)
+	}
+	if b, _ := asmImportRevisionID(org.ID, scope, asm.OfflineOpenAPIParserVersion, []string{op}, []string{p2, p1}, map[string][]db.APIIngestClaim{}); a != b {
+		t.Error("an empty claim map changed the id")
+	}
+	if b, _ := asmImportRevisionID(org.ID, scope, asm.OfflineOpenAPIParserVersion, []string{op}, []string{p2, p1}, nil); a != b {
 		t.Error("member order changed the id")
 	}
 	for name, args := range map[string][3]string{
 		"other scope": {strings.Repeat("e", 64), asm.OfflineOpenAPIParserVersion, p2}, "other parser": {scope, "offline-openapi/2", p2},
 		"other params": {scope, asm.OfflineOpenAPIParserVersion, strings.Repeat("f", 64)},
 	} {
-		if id, err := asmImportRevisionID(org.ID, args[0], args[1], []string{op}, []string{p1, args[2]}); err != nil || id == a {
+		if id, err := asmImportRevisionID(org.ID, args[0], args[1], []string{op}, []string{p1, args[2]}, nil); err != nil || id == a {
 			t.Errorf("%s: %q %v", name, id, err)
 		}
 	}
 	// A document value is not an identity key and is refused, never keyed.
-	if _, err := asmImportRevisionID(org.ID, scope, asm.OfflineOpenAPIParserVersion, []string{op}, []string{asmImportSentinel}); err == nil {
+	if _, err := asmImportRevisionID(org.ID, scope, asm.OfflineOpenAPIParserVersion, []string{op}, []string{asmImportSentinel}, nil); err == nil {
 		t.Error("a document value reached the revision id")
 	}
 }
