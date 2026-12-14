@@ -282,7 +282,7 @@ func TestASMAPIInventoryCanonicalExport(t *testing.T) {
 	}
 	for _, p := range c.Parameters {
 		ids[p.ID] = true
-		if p.Identity != "verified" || p.Requiredness != "unknown" || p.Type != "unknown" {
+		if p.Identity != "verified" || p.Requiredness != "not_exported" || p.Type != "not_exported" {
 			t.Errorf("parameter %+v", p)
 		}
 	}

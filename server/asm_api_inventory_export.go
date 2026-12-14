@@ -115,9 +115,9 @@ func (s *Server) apiExportLoad(w http.ResponseWriter, r *http.Request) (*http.Re
 
 // ---- canonical api_inventory.json ----
 
-// apiCanonicalExport is api_inventory.json, the canonical export of a selection of the stored inventory. It is the lossless
-// representation of the sanitized known metadata of the selection: every stored record is listed, those the graph and
-// OpenAPI projections leave out included (with the reason in projection_omissions), and what is not known is said so.
+// apiCanonicalExport is api_inventory.json, the canonical export of a selection of the stored inventory: every stored
+// operation and parameter of the selection and the origins they name, those the graph and OpenAPI projections leave out
+// included (with the reason in projection_omissions). What it does not carry is listed in limitations, never implied.
 //
 // Schema "artex-api-inventory/1" (schema_version 1):
 //   - schedule_id, selection ({"operation": id} or {"service": id} or {} for the whole schedule), bounds;
@@ -125,9 +125,9 @@ func (s *Server) apiExportLoad(w http.ResponseWriter, r *http.Request) (*http.Re
 //   - coverage: what the sources reported (db.APIInventoryCoverage), sources: every source of the schedule;
 //   - origins, services, operations, parameters: the stored records ordered by id, with first/last documented and
 //     observed times, identity ("verified" when the stored id equals the key recomputed from the stored identity,
-//     otherwise "mismatch"), the latest retained evidence reference (source and opaque reference, never content) and
-//     the facts this version does not reconstruct as "unknown" (operation origin_status and authentication, parameter
-//     requiredness and type);
+//     otherwise "mismatch") and the latest retained evidence reference (source and opaque reference, never content);
+//     operation origin_status and authentication are "unknown" when nothing stored says otherwise, parameter
+//     requiredness and type are "not_exported" (schema claims of #323 may hold them; this version does not export them);
 //   - relationships: typed edges exposes (origin to operation), has_parameter (operation to parameter) and contains
 //     (body field to nested field), ordered by from, to, kind; no edge names a record outside the export;
 //   - limitations: what this version does not carry.
@@ -184,8 +184,10 @@ type apiCanonParameter struct {
 }
 
 var apiCanonicalLimitations = []string{
-	"Schema claims, schema nodes and value types are not part of this version: every parameter has type unknown.",
-	"Requiredness and authentication are not reconstructed: they are unknown, never assumed.",
+	"Schema claims (#323), schema nodes, value types and requiredness are not exported by this version: parameters say not_exported.",
+	"Authentication is not reconstructed: it is unknown, never assumed.",
+	"Only the latest retained evidence reference of each record is exported; the observation history is at /operations/{op}.",
+	"Origins are those named by the exported operations; an origin no operation names is not listed.",
 	"Evidence is named by its opaque reference only; evidence content and observed values are not exported.",
 	"Coverage is what the sources reported, not a completeness guarantee of the inventory.",
 }
@@ -268,7 +270,7 @@ func apiCanonicalDocument(x apiInvSelected, sources []db.APISourceRow) ([]byte, 
 			verified = err == nil && key == p.ID
 		}
 		out.Parameters = append(out.Parameters, apiCanonParameter{APIParameterRow: p.APIParameterRow, Identity: apiIdentityStatus(verified),
-			Requiredness: "unknown", Type: "unknown", Evidence: apiCanonEvidenceOf(p.SourceID, p.EvidenceRef)})
+			Requiredness: "not_exported", Type: "not_exported", Evidence: apiCanonEvidenceOf(p.SourceID, p.EvidenceRef)})
 		out.Relationships = append(out.Relationships, asm.APIGraphEdge{From: p.OperationID, To: p.ID, Kind: "has_parameter"})
 		if verified && p.Location == "body" && len(path) > 0 {
 			parent := ident
