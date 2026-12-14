@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/mkilijanek/artex/asm"
 	"github.com/mkilijanek/artex/db"
@@ -241,6 +242,9 @@ func (s *Server) asmRecordAPI(ctx context.Context, ses *asmSession, tool, host s
 	ids := make([]string, 0, len(obs.params))
 	types := map[string][]string{}
 	params := make([]db.APIIngestParameter, 0, len(obs.params))
+	// The parameter key accepts any parseable media type; the claim takes a narrower token. A media type the claim
+	// cannot carry is dropped from the claims (it stays in the parameter key), never a reason to lose the observation.
+	mediaClaim := asmAPIMediaClaimOK(obs.media)
 	for i, p := range obs.params {
 		id, err := asm.APIParameterKey(p)
 		if err != nil {
@@ -253,7 +257,9 @@ func (s *Server) asmRecordAPI(ctx context.Context, ses *asmSession, tool, host s
 			for _, t := range obs.types[i] {
 				ip.Claims = append(ip.Claims, db.APIIngestClaim{Kind: asm.APISchemaKindType, Value: t, Confidence: asmAPIClaimConfidence})
 			}
-			ip.Claims = append(ip.Claims, db.APIIngestClaim{Kind: asm.APISchemaKindMediaType, Value: obs.media, Confidence: asmAPIClaimConfidence})
+			if mediaClaim {
+				ip.Claims = append(ip.Claims, db.APIIngestClaim{Kind: asm.APISchemaKindMediaType, Value: obs.media, Confidence: asmAPIClaimConfidence})
+			}
 		}
 		params = append(params, ip)
 	}
@@ -291,6 +297,14 @@ func (s *Server) asmRecordAPI(ctx context.Context, ses *asmSession, tool, host s
 }
 
 const asmAPIEvidenceSuffix = 12
+
+// asmAPIMediaClaimOK reports whether media is a valid observed media_type claim value, by the claim model's own rules.
+func asmAPIMediaClaimOK(media string) bool {
+	_, err := asm.AggregateAPISchemaClaims([]asm.APISchemaClaim{{ParameterID: strings.Repeat("0", 64), Fact: asm.APISchemaFactObserved,
+		Kind: asm.APISchemaKindMediaType, Value: media, Confidence: asmAPIClaimConfidence, SourceID: "scan", RevisionID: "probe",
+		ObservedAt: time.Unix(1, 0).UTC()}})
+	return media != "" && err == nil
+}
 
 // asmAPIObservedTypes is the closed set of JSON types the extractor reports; nothing else is keyed or claimed.
 var asmAPIObservedTypes = map[string]bool{"null": true, "boolean": true, "number": true, "string": true, "object": true, "array": true}

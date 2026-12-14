@@ -21,7 +21,9 @@ import (
 // IngestAPIRevision and are pruned with the details of the revision; the ledger row stays.
 //
 // The field-level changes (asm.DiffAPISchema) are computed against the same baseline as the membership changes (the
-// latest complete revision of the source) and stored in asm_api_claim_changes (D2). The previous snapshot holds the
+// latest complete revision of the source) and stored in asm_api_claim_changes (D2). An observation source that has no
+// complete revision (a scan is always partial, #323 S4) anchors them on its newest earlier kept partial revision instead;
+// observed changes only add types, so a partial anchor never turns absence into removal. The previous snapshot holds the
 // claims of the source only: claims of other sources (asm.APISchemaSnapshot.Context) are not loaded, so a conflict
 // between two specifications is not reported as conflict_opened by the ingest; the aggregate of the stored claims
 // (asm.AggregateAPISchemaClaims over ListAPISchemaClaims) still shows it.
@@ -151,7 +153,7 @@ FROM jsonb_to_recordset($5::jsonb) AS r(kind text, parameter_id text, claim_kind
 }
 
 // diffSchema compares the claims of the revision with those of the baseline (the latest complete revision of the source,
-// the baseline of the membership diff). The previous snapshot holds the claims of the baseline itself, plus, for an
+// the baseline of the membership diff; for an observation source without one, the anchor the caller chose). The previous snapshot holds the claims of the baseline itself, plus, for an
 // observation source, the observed claims of the earlier revisions of the source whose details are kept (an observed
 // union only grows), limited to the parameters this revision makes claims about. When that history exceeds
 // apiMaxClaimHistory the diff is skipped and reported Partial with no change, never computed from a truncated history.

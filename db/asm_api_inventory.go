@@ -175,7 +175,9 @@ type APIIngestResult struct {
 	DetailsPruned bool
 	Seq           int64               // sequence of the revision in its source
 	Diff          asm.APIRevisionDiff // the comparison with the latest complete revision (empty for a replay)
-	// SchemaDiff is the field-level comparison of the claims with the same baseline (empty for a replay).
+	// SchemaDiff is the field-level comparison of the claims with the same baseline (empty for a replay). An observation
+	// source without a complete revision compares its observed types with the newest earlier kept partial revision
+	// instead, so SchemaDiff.BaselineID may name a revision that Diff does not.
 	SchemaDiff asm.APISchemaDiff
 }
 
@@ -515,7 +517,7 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $
 		// its observed type unions: the field-level diff is anchored on the newest earlier revision of the source whose
 		// details are kept. Observed changes are additive only, so a partial anchor never turns absence into removal; the
 		// membership diff above keeps its complete-only baseline.
-		if schemaPrev, err = loadAPIRevision(ctx, tx, in.ScheduleID, in.SourceID, false, in.RevisionID); err != nil {
+		if schemaPrev, err = loadAPIObservedAnchor(ctx, tx, in.ScheduleID, in.SourceID, in.RevisionID); err != nil {
 			return res, err
 		}
 	}
@@ -550,18 +552,23 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $
 
 // loadAPIBaseline rebuilds the latest complete revision of the source from the ledger, or nil.
 func loadAPIBaseline(ctx context.Context, tx *sql.Tx, schedule int64, source string) (*asm.APIRevision, error) {
-	return loadAPIRevision(ctx, tx, schedule, source, true, "")
+	return loadAPIRevision(ctx, tx, schedule, source, `SELECT revision_id, source_kind, scope_revision, parser_revision, policy_revision, coverage, details_pruned_at
+FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND coverage = 'complete' ORDER BY seq DESC LIMIT 1`)
 }
 
-// loadAPIRevision rebuilds the newest revision of the source other than exclude from the ledger, or nil: the newest
-// complete one when completeOnly, otherwise the newest complete or partial one whose details are kept.
-func loadAPIRevision(ctx context.Context, tx *sql.Tx, schedule int64, source string, completeOnly bool, exclude string) (*asm.APIRevision, error) {
+// loadAPIObservedAnchor rebuilds the newest partial revision of the source other than exclude whose details are kept,
+// or nil. It anchors the field-level diff of an observation source that has no complete revision (see the caller).
+func loadAPIObservedAnchor(ctx context.Context, tx *sql.Tx, schedule int64, source, exclude string) (*asm.APIRevision, error) {
+	return loadAPIRevision(ctx, tx, schedule, source, `SELECT revision_id, source_kind, scope_revision, parser_revision, policy_revision, coverage, details_pruned_at
+FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND revision_id <> $3 AND coverage = 'partial' AND details_pruned_at IS NULL
+ORDER BY seq DESC LIMIT 1`, exclude)
+}
+
+// loadAPIRevision rebuilds the revision the query selects (schedule and source are $1 and $2) with its membership.
+func loadAPIRevision(ctx context.Context, tx *sql.Tx, schedule int64, source, query string, extra ...any) (*asm.APIRevision, error) {
 	v := asm.APIRevision{ScheduleID: schedule, SourceID: source}
 	var pruned sql.NullTime
-	err := tx.QueryRowContext(ctx, `SELECT revision_id, source_kind, scope_revision, parser_revision, policy_revision, coverage, details_pruned_at
-FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND revision_id <> $4
-  AND (coverage = 'complete' OR (NOT $3 AND coverage = 'partial' AND details_pruned_at IS NULL)) ORDER BY seq DESC LIMIT 1`,
-		schedule, source, completeOnly, exclude).
+	err := tx.QueryRowContext(ctx, query, append([]any{schedule, source}, extra...)...).
 		Scan(&v.RevisionID, &v.SourceKind, &v.ScopeRevision, &v.ParserRevision, &v.PolicyRevision, &v.Coverage, &pruned)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

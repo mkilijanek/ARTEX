@@ -20,6 +20,17 @@ import (
 // Issue 323 S4: the scanner feeds the observed JSON types (and the media type) of every body field it keeps as observed
 // schema claims, from the response the existing tool already received. Never a value.
 
+func TestASMAPIMediaClaimFollowsTheClaimModel(t *testing.T) {
+	for media, want := range map[string]bool{
+		"application/json": true, "application/vnd.api+json": true, "application/problem+json": true,
+		"application/a~b+json": false, "application/" + strings.Repeat("x", 70) + "+json": false, "": false,
+	} {
+		if got := asmAPIMediaClaimOK(media); got != want {
+			t.Errorf("%q: %v, want %v", media, got, want)
+		}
+	}
+}
+
 func TestASMAPIExtractCarriesObservedTypeUnions(t *testing.T) {
 	u, _ := url.Parse("http://www.asm-t.example/")
 	body := `{"items":[1,"` + asmAPISentinelValue + `",null,{"k":true}],"count":3,"api_token":"` + asmAPISentinelValue + `"}`
@@ -53,19 +64,24 @@ func TestASMAPIExtractCarriesObservedTypeUnions(t *testing.T) {
 
 // asmClaimWeb is a JSON fixture whose root body the test changes between scans.
 type asmClaimWeb struct {
-	mu   sync.Mutex
-	body string
+	mu       sync.Mutex
+	body, ct string
 }
 
 func (w *asmClaimWeb) set(b string) { w.mu.Lock(); w.body = b; w.mu.Unlock() }
 
+func (w *asmClaimWeb) setCT(ct string) { w.mu.Lock(); w.ct = ct; w.mu.Unlock() }
+
 func (w *asmClaimWeb) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	w.mu.Lock()
-	body := w.body
+	body, ct := w.body, w.ct
 	w.mu.Unlock()
+	if ct == "" {
+		ct = "application/json; charset=utf-8"
+	}
 	rw.Header().Set("X-Api-Token", asmAPISentinelHeader)
 	rw.Header().Set("Set-Cookie", "session="+asmAPISentinelHeader)
-	rw.Header().Set("Content-Type", "application/json; charset=utf-8")
+	rw.Header().Set("Content-Type", ct)
 	if r.URL.Path != "/" {
 		http.NotFound(rw, r)
 		return
@@ -271,6 +287,38 @@ WHERE o.schedule_id=$1 AND o.revision_id=$2 AND p.location='body'`, f.sched.ID, 
 	// The partial reason is keyed into the revision id and logged; the inventory has no column for it (see the PR).
 	if !strings.Contains(f.artifact(run3, "actions.log"), "note=body_truncated") {
 		t.Error("the partial reason is not in actions.log")
+	}
+
+	// Run 4: a JSON media type the parameter key accepts but the claim model does not (a target-chosen token) keeps the
+	// observation and its type claims; only the media claim is dropped.
+	web.setCT("application/a~b+json")
+	web.set(`{"ok":true}`)
+	run4 := scan(fingerprint)
+	_ = json.Unmarshal(run4.Counters, &counters)
+	if counters["api_observations"] != 1 || counters["api_inventory_failures"] != 0 {
+		t.Fatalf("counters with an odd media type: %s", run4.Counters)
+	}
+	var odd []string
+	if err := func() error {
+		rows, err := pg.Query(`SELECT c.claim_kind || '=' || c.claim_value FROM asm_api_schema_claims c JOIN asm_api_parameters p USING (schedule_id, parameter_id)
+WHERE c.schedule_id=$1 AND p.media_type='application/a~b+json' ORDER BY 1`, f.sched.ID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var v string
+			if err := rows.Scan(&v); err != nil {
+				return err
+			}
+			odd = append(odd, v)
+		}
+		return rows.Err()
+	}(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(odd, ",") != "type=boolean,type=object" {
+		t.Errorf("claims of the odd media type: %v", odd)
 	}
 
 	// No value, secret-like name or header value of the target is in any claim or claim change, nor in the inventory.
