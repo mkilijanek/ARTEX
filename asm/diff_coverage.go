@@ -185,6 +185,34 @@ func (c *coverageDiff) missedAsset(ch *Changes, key string, b Asset, n int) (Ass
 	return b, true
 }
 
+// inventoryAbsent reports whether the inventory entry k (a NormalizeHost key)
+// that matches no observed asset may be listed as possibly decommissioned:
+// the same qualification as a missed asset (#380). A name that dns_resolve
+// observed is not listed and not unverified. An unqualified entry is reported
+// unless a missed baseline asset of the same key already was.
+func (c *coverageDiff) inventoryAbsent(k string) bool {
+	if !c.missing {
+		if e, ok := c.entry(CheckDNS, k); ok && (e.Observed || e.Outcome == CoverageOK) {
+			return false // positive observation: the name resolves, it is not decommissioned
+		}
+	}
+	u := UnverifiedAbsence{Kind: FactAsset, Asset: k, Check: CheckDNS, Target: k}
+	if _, ip, _ := NormalizeHost(k); ip.IsValid() {
+		u.Check, u.Target = "", ""
+	}
+	reason := c.qualify(&u, "", nil)
+	if reason == "" {
+		return true
+	}
+	for _, o := range c.out {
+		if o.Kind == FactAsset && o.Asset == k {
+			return false
+		}
+	}
+	c.report(u, reason)
+	return false
+}
+
 // portAbsent reports whether the baseline port p of asset key, not seen by
 // the current run, may be reported closed.
 func (c *coverageDiff) portAbsent(key string, p Port) bool {

@@ -626,6 +626,7 @@ func (s *Server) toolASMPortScan() actool.CoreTool {
 					obs = append(obs, db.ASMObservationInput{Asset: asmObsAsset(rec), Endpoint: asmObsEndpoint(tg.d.Checked, p), Kind: "port_open"})
 				}
 				obsDelta := s.asmRecordObservations(ctx, ses, "asm_port_scan", now, obs)
+				s.asmNotePortScan(wctx, ses, tg.host, scanned, filtered || stopWhy != "") // the port set the diff may qualify (#381)
 				if open == nil {
 					open = []int{}
 				}

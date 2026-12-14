@@ -34,7 +34,13 @@ const (
 	// apiExportMaxSources bounds the source list a canonical export carries.
 	apiExportMaxSources = 2000
 
-	apiCanonicalSchema = "artex-api-inventory/1"
+	apiCanonicalSchema = "artex-api-inventory/2"
+	// apiCanonicalSchemaVersion is the schema_version of api_inventory.json. 2: parameters carry their schema claims
+	// (#323) instead of the not_exported placeholders of version 1.
+	apiCanonicalSchemaVersion = 2
+	// apiExportMaxClaims bounds the schema claims one export reads (the hard input cap of asm.AggregateAPISchemaClaims);
+	// a selection with more is refused, never exported with a cut claim set.
+	apiExportMaxClaims = 100000
 )
 
 // The bounds are variables so the tests can reach them without storing thousands of rows; production never changes them.
@@ -119,15 +125,18 @@ func (s *Server) apiExportLoad(w http.ResponseWriter, r *http.Request) (*http.Re
 // operation and parameter of the selection and the origins they name, those the graph and OpenAPI projections leave out
 // included (with the reason in projection_omissions). What it does not carry is listed in limitations, never implied.
 //
-// Schema "artex-api-inventory/1" (schema_version 1):
+// Schema "artex-api-inventory/2" (schema_version 2; version 1 had requiredness and type "not_exported" on every
+// parameter):
 //   - schedule_id, selection ({"operation": id} or {"service": id} or {} for the whole schedule), bounds;
 //   - partial: false only when every source's latest revision reported complete coverage and every operation has an origin;
 //   - coverage: what the sources reported (db.APIInventoryCoverage), sources: every source of the schedule;
 //   - origins, services, operations, parameters: the stored records ordered by id, with first/last documented and
 //     observed times, identity ("verified" when the stored id equals the key recomputed from the stored identity,
 //     otherwise "mismatch") and the latest retained evidence reference (source and opaque reference, never content);
-//     operation origin_status and authentication are "unknown" when nothing stored says otherwise, parameter
-//     requiredness and type are "not_exported" (schema claims of #323 may hold them; this version does not export them);
+//     operation origin_status and authentication are "unknown" when nothing stored says otherwise;
+//   - parameter schema (apiCanonSchema): per parameter, the stored schema claims of #323 for type, requiredness, media
+//     type and the nullable flag, each claim with its provenance (documented or observed), confidence and source
+//     (LoadAPIExportClaims says which claims); a kind with no claim is "not_exported", never guessed;
 //   - relationships: typed edges exposes (origin to operation), has_parameter (operation to parameter) and contains
 //     (body field to nested field), ordered by from, to, kind; no edge names a record outside the export;
 //   - limitations: what this version does not carry.
@@ -177,14 +186,45 @@ type apiCanonOperation struct {
 
 type apiCanonParameter struct {
 	db.APIParameterRow
-	Identity     string            `json:"identity"`
-	Requiredness string            `json:"requiredness"`
-	Type         string            `json:"type"`
-	Evidence     *apiCanonEvidence `json:"latest_evidence"`
+	Identity string            `json:"identity"`
+	Schema   apiCanonSchema    `json:"schema"`
+	Evidence *apiCanonEvidence `json:"latest_evidence"`
+}
+
+// apiCanonSchema is what the stored schema claims say about one parameter, kind by kind. Requiredness is documented only
+// (an observation never proves it); the summary requiredness is required or optional only when every documenting source
+// agrees, unknown when they disagree, and not_exported when no source documents it.
+type apiCanonSchema struct {
+	Requiredness      string           `json:"requiredness"`
+	Type              apiCanonClaimSet `json:"type"`
+	RequirednessClaim apiCanonClaimSet `json:"requiredness_claims"`
+	MediaType         apiCanonClaimSet `json:"media_type"`
+	Nullable          apiCanonClaimSet `json:"nullable"`
+}
+
+// apiCanonClaimSet holds the claims of one kind: status "claimed" or "not_exported" (no claim), conflict true when
+// documenting sources state different values, and the claims, documented first, each in a fixed order.
+type apiCanonClaimSet struct {
+	Status   string          `json:"status"`
+	Conflict bool            `json:"conflict"`
+	Claims   []apiCanonClaim `json:"claims"`
+}
+
+// apiCanonClaim is one claim: a closed token (never a sample), its provenance (documented or observed), the confidence of
+// its source and the source; a documented claim also names the revision of the document that states it.
+type apiCanonClaim struct {
+	Value      string `json:"value"`
+	Provenance string `json:"provenance"`
+	Confidence string `json:"confidence"`
+	SourceID   string `json:"source_id"`
+	RevisionID string `json:"revision_id,omitempty"`
 }
 
 var apiCanonicalLimitations = []string{
-	"Schema claims (#323), schema nodes, value types and requiredness are not exported by this version: parameters say not_exported.",
+	"Schema claims are exported for type, requiredness, media type and the nullable flag only; formats, constraint bounds, authentication claims, references and nested schema nodes are not exported, and no sample or example value is stored.",
+	"Documented claims are those of the latest revision of each specification source: a parameter that revision does not describe completely has none, even if an older document did, and re-importing an older document unchanged replays it without making it the latest again.",
+	"Observed claims are the union over the retained revisions of each observation source; an observation never establishes requiredness.",
+	"An import over the claim limit is stored without claims, so the parameters of that source are not_exported until a document within the limit is imported.",
 	"Authentication is not reconstructed: it is unknown, never assumed.",
 	"Only the latest retained evidence reference of each record is exported; the observation history is at /operations/{op}.",
 	"Origins are those named by the exported operations; an origin no operation names is not listed.",
@@ -208,12 +248,12 @@ func apiIdentityStatus(ok bool) string {
 
 // apiCanonicalDocument builds api_inventory.json from the stored rows of the selection (not from the graph projection, so
 // nothing the projection omits is lost).
-func apiCanonicalDocument(x apiInvSelected, sources []db.APISourceRow) ([]byte, error) {
+func apiCanonicalDocument(x apiInvSelected, sources []db.APISourceRow, claims apiExportClaims) ([]byte, error) {
 	if err := apiExportComplete(x); err != nil {
 		return nil, err
 	}
 	id, snap := x.schedule, x.snap
-	out := apiCanonicalExport{Schema: apiCanonicalSchema, SchemaVersion: 1, ScheduleID: id, Selection: x.selection,
+	out := apiCanonicalExport{Schema: apiCanonicalSchema, SchemaVersion: apiCanonicalSchemaVersion, ScheduleID: id, Selection: x.selection,
 		Partial: x.coverage.Status != "latest_revisions_complete", Bounds: apiExportBoundsOf(), Coverage: x.coverage,
 		Sources: nonNil(sources), Origins: []apiCanonOrigin{}, Services: []apiCanonService{}, Operations: []apiCanonOperation{},
 		Parameters: []apiCanonParameter{}, Relationships: []asm.APIGraphEdge{}, ProjectionOmissions: nonNil(x.omitted),
@@ -270,7 +310,7 @@ func apiCanonicalDocument(x apiInvSelected, sources []db.APISourceRow) ([]byte, 
 			verified = err == nil && key == p.ID
 		}
 		out.Parameters = append(out.Parameters, apiCanonParameter{APIParameterRow: p.APIParameterRow, Identity: apiIdentityStatus(verified),
-			Requiredness: "not_exported", Type: "not_exported", Evidence: apiCanonEvidenceOf(p.SourceID, p.EvidenceRef)})
+			Schema: claims.canonical(p.ID), Evidence: apiCanonEvidenceOf(p.SourceID, p.EvidenceRef)})
 		out.Relationships = append(out.Relationships, asm.APIGraphEdge{From: p.OperationID, To: p.ID, Kind: "has_parameter"})
 		if verified && p.Location == "body" && len(path) > 0 {
 			parent := ident
@@ -331,8 +371,115 @@ func (s *Server) apiInvCanonicalExport(w http.ResponseWriter, r *http.Request) {
 		apiExportFailure(w, err)
 		return
 	}
-	body, err := apiCanonicalDocument(x, sources)
+	claims, err := apiExportLoadClaims(r.Context(), x)
+	if err != nil {
+		apiExportFailure(w, err)
+		return
+	}
+	body, err := apiCanonicalDocument(x, sources, claims)
 	apiExportWrite(w, r, body, err, "application/json", "api_inventory.json")
+}
+
+// ---- schema claims ----
+
+// apiExportClaims are the schema claims of the parameters of a selection (db.LoadAPIExportClaims): their aggregate
+// (documented slots, conflicts, requiredness) and, by parameter, the observed claims with their confidence, which the
+// aggregate does not keep.
+type apiExportClaims struct {
+	agg      asm.APISchemaAggregate
+	fields   map[string]*asm.APISchemaField
+	observed map[string][]asm.APISchemaClaim
+}
+
+// apiExportLoadClaims reads and aggregates the claims of the selection's parameters. A selection with more claims than
+// an export carries, or whose aggregate had to drop any, is refused (errAPIExportTooLarge), never exported in part.
+func apiExportLoadClaims(ctx context.Context, x apiInvSelected) (apiExportClaims, error) {
+	if err := apiExportComplete(x); err != nil {
+		return apiExportClaims{}, err
+	}
+	ids := make([]string, 0, len(x.snap.Parameters))
+	for _, p := range x.snap.Parameters {
+		ids = append(ids, p.ID)
+	}
+	rows, truncated, err := x.pg.LoadAPIExportClaims(ctx, x.schedule, ids, apiExportMaxClaims)
+	if err != nil {
+		return apiExportClaims{}, err
+	}
+	if truncated {
+		return apiExportClaims{}, errAPIExportTooLarge
+	}
+	return apiExportClaimsOf(rows)
+}
+
+func apiExportClaimsOf(rows []asm.APISchemaClaim) (apiExportClaims, error) {
+	agg, err := asm.AggregateAPISchemaClaims(rows)
+	if err != nil {
+		return apiExportClaims{}, err
+	}
+	if agg.Partial {
+		return apiExportClaims{}, errAPIExportTooLarge
+	}
+	out := apiExportClaims{agg: agg, fields: make(map[string]*asm.APISchemaField, len(agg.Fields)), observed: map[string][]asm.APISchemaClaim{}}
+	for i := range out.agg.Fields {
+		out.fields[out.agg.Fields[i].ParameterID] = &out.agg.Fields[i]
+	}
+	for _, c := range rows {
+		if c.Fact == asm.APISchemaFactObserved {
+			out.observed[c.ParameterID] = append(out.observed[c.ParameterID], c)
+		}
+	}
+	return out, nil
+}
+
+// canonical is the apiCanonSchema of one parameter.
+func (c apiExportClaims) canonical(param string) apiCanonSchema {
+	f := c.fields[param]
+	set := func(kind, name string) apiCanonClaimSet {
+		s := apiCanonClaimSet{Status: "not_exported", Claims: []apiCanonClaim{}}
+		if f != nil {
+			for _, slot := range f.Documented {
+				if slot.Kind != kind || slot.Name != name {
+					continue
+				}
+				s.Conflict = slot.Conflict
+				for _, src := range slot.Sources {
+					for _, v := range src.Values {
+						s.Claims = append(s.Claims, apiCanonClaim{Value: v.Value, Provenance: asm.APISchemaFactDocumented, Confidence: v.Confidence,
+							SourceID: src.SourceID, RevisionID: src.RevisionID})
+					}
+				}
+			}
+		}
+		if name == "" {
+			var obs []apiCanonClaim
+			for _, o := range c.observed[param] {
+				if o.Kind == kind {
+					obs = append(obs, apiCanonClaim{Value: o.Value, Provenance: asm.APISchemaFactObserved, Confidence: o.Confidence, SourceID: o.SourceID})
+				}
+			}
+			sort.Slice(obs, func(i, j int) bool {
+				a, b := obs[i], obs[j]
+				if a.Value != b.Value {
+					return a.Value < b.Value
+				}
+				if a.SourceID != b.SourceID {
+					return a.SourceID < b.SourceID
+				}
+				return a.Confidence < b.Confidence
+			})
+			s.Claims = append(s.Claims, obs...)
+		}
+		if len(s.Claims) > 0 {
+			s.Status = "claimed"
+		}
+		return s
+	}
+	out := apiCanonSchema{Requiredness: "not_exported", Type: set(asm.APISchemaKindType, ""), RequirednessClaim: set(asm.APISchemaKindRequiredness, ""),
+		MediaType: set(asm.APISchemaKindMediaType, ""), Nullable: set(asm.APISchemaKindConstraint, "nullable")}
+	if out.RequirednessClaim.Status == "claimed" {
+		out.Requiredness = f.Requiredness
+	}
+	return out
 }
 
 // ---- OpenAPI 3.1 ----
@@ -341,11 +488,11 @@ func (s *Server) apiInvCanonicalExport(w http.ResponseWriter, r *http.Request) {
 // export context added to its x-artex-inventory extension: the schedule, the selection, the coverage and the records left
 // out before the projection (export_omissions; the projection's own losses stay in omissions). The caller checked the
 // origin is one of the selection.
-func apiOpenAPIDocument(x apiInvSelected, originID string) ([]byte, error) {
+func apiOpenAPIDocument(x apiInvSelected, originID string, claims apiExportClaims) ([]byte, error) {
 	if err := apiExportComplete(x); err != nil {
 		return nil, err
 	}
-	proj, err := asm.BuildAPIOpenAPI31(x.input, originID)
+	proj, err := asm.BuildAPIOpenAPI31WithClaims(x.input, originID, claims.agg.Fields)
 	if err != nil {
 		// The records were validated one by one (apiProjectionInput) and the origin is known: what is left is a bound.
 		return nil, errAPIExportTooLarge
@@ -406,7 +553,12 @@ func (s *Server) apiInvOpenAPIExport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "the selection spans several origins: select one with ?origin=<id>")
 		return
 	}
-	body, err := apiOpenAPIDocument(x, originID)
+	claims, err := apiExportLoadClaims(r.Context(), x)
+	if err != nil {
+		apiExportFailure(w, err)
+		return
+	}
+	body, err := apiOpenAPIDocument(x, originID, claims)
 	apiExportWrite(w, r, body, err, "application/json", "openapi-"+originID[:16]+".json")
 }
 

@@ -847,8 +847,17 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 			status = db.ASMRunComplete
 		}
 		// Diff computes the statuses and the changes. A partial run never resolves a finding or removes an asset. The
-		// inventory CSV reconciliation (ADR 5) is not part of this phase.
-		r := asm.Diff(base, cur, asm.DiffOptions{Complete: complete, Now: now})
+		// inventory CSV reconciliation (ADR 5) is not part of this phase. A run with a coverage version is diffed with
+		// its coverage manifest (asm_coverage_diff.go); without a usable one it fails closed and is not complete.
+		opts := asm.DiffOptions{Complete: complete, Now: now}
+		s.asmCoverageOptions(ctx, t.Run, buf, &opts)
+		r := asm.Diff(base, cur, opts)
+		if r.CoverageError != "" && status != db.ASMRunFailed {
+			if complete {
+				stop = r.CoverageError
+			}
+			complete, status = false, db.ASMRunPartial
+		}
 		files := map[string][]byte{"actions.log": bytes.Clone(buf.log)}
 		if files["assets.json"], err = asm.MarshalAssets(r.Assets); err != nil {
 			return err
