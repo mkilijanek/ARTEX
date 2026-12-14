@@ -77,7 +77,7 @@ function CoverageView({ view, text }: { view: ASMCoverageView; text: string }) {
             </TableHeader>
             <TableBody>
               <TableRow>
-                <TableCell className="text-xs font-medium">All checks</TableCell>
+                <TableCell className="font-medium text-xs">All checks</TableCell>
                 <TableCell className="font-mono text-xs">{formatOutcomeCounts(view.totals)}</TableCell>
               </TableRow>
               {view.checks.map((c) => (
