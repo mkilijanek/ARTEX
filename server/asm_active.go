@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -380,6 +381,62 @@ func (s *Server) asmTakeScanSlot(ctx context.Context, ses *asmSession) (func(), 
 	return func() { <-ch }, nil
 }
 
+// ---- time and cost hints (#338) -----------------------------------------------------------------------------------
+
+// asmPortScanNote is the note of the port_scan block of asm_get_context (OD4: a hint, nothing is refused because of it).
+const asmPortScanNote = "Port scans of one turn run in parallel up to parallel_scans. Request only work that can end before window_end, and call asm_finish_run before it: a run is complete only if asm_finish_run is reached inside the window."
+
+// scanConnectTimeout is the connect timeout of one port of asm_port_scan: the test override or asmConnectTimeout.
+func (rt *asmRuntime) scanConnectTimeout() time.Duration {
+	if rt.connectTimeout > 0 {
+		return rt.connectTimeout
+	}
+	return asmConnectTimeout
+}
+
+// asmWindowLeft is window_left_seconds of a run at now: the whole seconds to the window end, 0 once it has passed, and
+// nil (JSON null) when the run has no window end.
+func asmWindowLeft(ses *asmSession, now time.Time) any {
+	if ses.run.WindowEnd == nil {
+		return nil
+	}
+	return max(0, int64(ses.run.WindowEnd.Sub(now)/time.Second))
+}
+
+// asmPortScanHint is the port_scan block of asm_get_context: the cost of one asm_port_scan for the scope and limits of a
+// run, with K filtered probe ports, a scan slot of parallel places and the connect timeout t (design 4.3 of #338):
+//
+//	ports = len(asmPortsToScan(scope, top_ports)), workers = max(1, max_conns_per_host), T = connect timeout (s)
+//	est_seconds_responsive    = ceil(ports / rps_per_host)
+//	est_seconds_full_filtered = ceil(ports / workers) * T
+//	est_seconds_filtered      = ceil((min(K, top) + custom) / workers) * T  (full_filtered when the early stop is off)
+//
+// custom counts the custom ports a FILTERED scan still probes after the first K (asmCustomPortsAfter). The early stop
+// applies only when 0 < K < top, as in the scan itself; otherwise est_seconds_filtered equals est_seconds_full_filtered.
+func asmPortScanHint(sc *asm.Scope, l asm.Limits, k, parallel int, t time.Duration) map[string]any {
+	ports := asmPortsToScan(sc, l.TopPorts)
+	n := len(ports)
+	workers := max(1, l.MaxConnsPerHost)
+	secs := t.Seconds()
+	waves := func(probes int) int64 { // ceil(probes / workers) * T, rounded up to whole seconds
+		return int64(math.Ceil(float64((probes+workers-1)/workers) * secs))
+	}
+	var responsive any // nil only for limits that never validate (rps_per_host <= 0)
+	if l.RPSPerHost > 0 {
+		responsive = int64(math.Ceil(float64(n) / l.RPSPerHost))
+	}
+	full := waves(n)
+	filtered := full
+	if topN := max(0, min(l.TopPorts, len(asmTopPorts))); k > 0 && topN > k {
+		filtered = waves(k + len(asmCustomPortsAfter(sc, ports[:k])))
+	}
+	return map[string]any{
+		"ports": n, "workers": workers, "connect_timeout_seconds": secs, "parallel_scans": parallel, "filtered_probe_ports": k,
+		"est_seconds_responsive": responsive, "est_seconds_full_filtered": full, "est_seconds_filtered": filtered,
+		"note": asmPortScanNote,
+	}
+}
+
 // asmWindowOpen reports whether the run window still allows a probe, by the runtime clock.
 func (s *Server) asmWindowOpen(ses *asmSession) bool {
 	return !ses.windowClosed(s.asmRT().clock.Now())
@@ -436,10 +493,7 @@ func (s *Server) toolASMPortScan() actool.CoreTool {
 				ports := asmPortsToScan(ses.scope, ses.limits.TopPorts)
 				sctx, cancel := context.WithTimeout(ctx, asmScanMax)
 				defer cancel()
-				timeout := rt.connectTimeout
-				if timeout <= 0 {
-					timeout = asmConnectTimeout
-				}
+				timeout := rt.scanConnectTimeout()
 				var (
 					mu      sync.Mutex
 					scanned = map[int]asmDialClass{} // only ports whose dial completed (never asmDialCut)
@@ -565,7 +619,8 @@ func (s *Server) toolASMPortScan() actool.CoreTool {
 				if open == nil {
 					open = []int{}
 				}
-				res := map[string]any{"host": tg.host, "ip": tg.key, "open_ports": open, "scanned": len(scanned), "total_ports": len(ports), "complete": !filtered && len(scanned) == len(ports)}
+				res := map[string]any{"host": tg.host, "ip": tg.key, "open_ports": open, "scanned": len(scanned), "total_ports": len(ports), "complete": !filtered && len(scanned) == len(ports),
+					"window_left_seconds": asmWindowLeft(ses, rt.clock.Now())} // time left after the scan (#338)
 				delta := asmCounters{"active_probes": 1}
 				if filtered {
 					res["filtered"] = true

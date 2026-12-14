@@ -537,6 +537,9 @@ func TestASMActiveStopsAScanWhenTheWindowCloses(t *testing.T) {
 	if out["stopped_early"] != asm.ReasonWindowClosed || out["complete"] != false {
 		t.Fatalf("scan did not stop at the window: %v", out)
 	}
+	if out["window_left_seconds"] != float64(0) { // #338: the scan ended at or after window_end
+		t.Fatalf("window_left_seconds %v after the window closed, want 0", out["window_left_seconds"])
+	}
 }
 
 func TestASMActiveRateLimit(t *testing.T) {
@@ -802,6 +805,9 @@ func assertFilteredScan(t *testing.T, ip string, k int, out map[string]any, dial
 	t.Helper()
 	if out["stopped_early"] != asmStopFiltered || out["filtered"] != true || out["complete"] != false {
 		t.Fatalf("result: %v", out)
+	}
+	if v, ok := out["window_left_seconds"].(float64); !ok || v < 0 { // #338: every scan result carries it
+		t.Fatalf("window_left_seconds %v", out["window_left_seconds"])
 	}
 	if out["scanned"] != float64(k+1) || out["total_ports"] != float64(len(asmTopPorts)) {
 		t.Fatalf("scanned %v of %v, want %d of %d", out["scanned"], out["total_ports"], k+1, len(asmTopPorts))
