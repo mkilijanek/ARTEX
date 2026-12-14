@@ -53,7 +53,6 @@ func (s *Server) registerASMRoutes(rt *router) {
 	rt.Route("DELETE /api/asm/schedules/{id}/inventory", routeAdmin, s.asmRoute(s.asmDeleteInventory))
 	rt.Route("GET /api/asm/schedules/{id}/runs", routeAdmin, s.asmRoute(s.asmListRuns))
 	rt.Route("POST /api/asm/schedules/{id}/runs", routeAdmin, s.asmRoute(s.asmStartRun))
-	rt.Route("POST /api/asm/schedules/{id}/legacy-import", routeAdmin, s.asmRoute(s.asmLegacyImport))
 	rt.Route("GET /api/asm/runs/{id}", routeAdmin, s.asmRoute(s.asmGetRun))
 	rt.Route("GET /api/asm/runs/{id}/artifacts", routeAdmin, s.asmRoute(s.asmListArtifacts))
 	rt.Route("GET /api/asm/runs/{id}/artifacts.zip", routeAdmin, s.asmRoute(s.asmDownloadArtifactsZip))

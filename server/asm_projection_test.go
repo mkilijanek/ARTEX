@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"math/rand"
-	"net/http"
-	"net/http/httptest"
 	"net/netip"
 	"os"
 	"slices"
@@ -284,64 +282,5 @@ func TestASMProjectionEqualsBufferArtifact(t *testing.T) {
 	assets, err := a.s.asmProjectAssets(context.Background(), a.sched.ID, a.run)
 	if err != nil || asmSubsetJSON(t, assets) != asmSubsetJSON(t, p.Assets) {
 		t.Fatalf("asmProjectAssets: %v", err)
-	}
-}
-
-// The legacy import is an explicit administrator route: refused without a token, 422 for a bad artifact with nothing
-// written, idempotent otherwise.
-func TestASMLegacyImportRoute(t *testing.T) {
-	s, _, request := trafficEvidenceServer(t)
-	pg := s.m.pg
-	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM asm_schedules WHERE name LIKE 'asm-legacy-%'`) })
-	w := request(http.MethodPost, "/api/asm/schedules", asmAPICreateBody("asm-legacy-one"))
-	if w.Code != 201 {
-		t.Fatalf("create = %d %s", w.Code, w.Body)
-	}
-	var sched db.ASMSchedule
-	if err := json.Unmarshal(w.Body.Bytes(), &sched); err != nil {
-		t.Fatal(err)
-	}
-	path := "/api/asm/schedules/" + strconv.FormatInt(sched.ID, 10) + "/legacy-import"
-
-	r := httptest.NewRequest(http.MethodPost, path, nil)
-	rw := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rw, r)
-	if rw.Code != 401 {
-		t.Fatalf("without a token = %d", rw.Code)
-	}
-
-	ctx := context.Background()
-	fin := time.Date(2026, 12, 8, 22, 0, 0, 0, time.UTC)
-	run, err := pg.CreateASMRun(ctx, db.ASMRun{ScheduleID: sched.ID, Status: db.ASMRunComplete, Complete: true, FinishedAt: &fin})
-	if err != nil {
-		t.Fatal(err)
-	}
-	first := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
-	doc, _ := asm.MarshalAssets([]asm.Asset{{Host: "www.example.test", Ownership: asm.OwnershipOwned, FirstSeen: first, LastSeen: fin}})
-	if _, err := pg.PutASMRunArtifact(ctx, run.ID, "assets.json", doc); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pg.Exec(`UPDATE asm_run_artifacts SET truncated = true WHERE run_id = $1`, run.ID); err != nil {
-		t.Fatal(err)
-	}
-	if w := request(http.MethodPost, path, ""); w.Code != 422 {
-		t.Fatalf("truncated artifact = %d %s", w.Code, w.Body)
-	}
-	var n int
-	if err := pg.QueryRow(`SELECT count(*) FROM asm_assets WHERE schedule_id = $1`, sched.ID).Scan(&n); err != nil || n != 0 {
-		t.Fatalf("rows after a refused import: %d %v", n, err)
-	}
-	if _, err := pg.Exec(`UPDATE asm_run_artifacts SET truncated = false WHERE run_id = $1`, run.ID); err != nil {
-		t.Fatal(err)
-	}
-	for i, want := range []db.ASMLegacyImportResult{{RunID: run.ID, Inserted: 1}, {RunID: run.ID, Unchanged: 1}} {
-		w := request(http.MethodPost, path, "")
-		var got db.ASMLegacyImportResult
-		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got != want {
-			t.Fatalf("import %d = %d %s, want %+v", i, w.Code, w.Body, want)
-		}
-	}
-	if w := request(http.MethodPost, "/api/asm/schedules/999999999/legacy-import", ""); w.Code != 404 {
-		t.Fatalf("unknown schedule = %d", w.Code)
 	}
 }

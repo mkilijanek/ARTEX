@@ -2,9 +2,6 @@ package server
 
 import (
 	"context"
-	"errors"
-	"log"
-	"net/http"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -212,28 +209,4 @@ func asmAppendUnique(dst []string, vals ...string) []string {
 		}
 	}
 	return dst
-}
-
-// asmLegacyImport imports the asset history of a schedule's legacy assets.json into the durable model
-// (db.ImportLegacyASMAssets). Admin only, explicit, idempotent; never run at startup.
-func (s *Server) asmLegacyImport(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	id, ok := asmID(w, r)
-	if pg == nil || !ok {
-		return
-	}
-	res, err := pg.ImportLegacyASMAssets(r.Context(), id)
-	switch {
-	case errors.Is(err, db.ErrASMLegacyArtifactInvalid):
-		log.Printf("[asm] schedule=%d legacy import refused: %v", id, err)
-		writeErr(w, http.StatusUnprocessableEntity, err.Error())
-		return
-	case err != nil:
-		log.Printf("[asm] schedule=%d legacy import: %v", id, err)
-		asmWriteFailure(w, err)
-		return
-	}
-	log.Printf("[asm] schedule=%d legacy import of run %d: inserted=%d extended=%d unchanged=%d skipped_unverified=%d skipped_no_times=%d",
-		id, res.RunID, res.Inserted, res.Extended, res.Unchanged, res.SkippedUnverified, res.SkippedNoTimes)
-	writeJSON(w, http.StatusOK, res)
 }
