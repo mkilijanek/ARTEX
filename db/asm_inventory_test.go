@@ -1,0 +1,400 @@
+package db
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"testing"
+	"time"
+
+	"github.com/mkilijanek/artex/asm"
+	"github.com/mkilijanek/artex/db/dbtest"
+)
+
+var asmT0 = time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+
+// asmTestObservation is an asset observation (dns_a) of host by run.
+func asmTestObservation(sid, runID int64, host string, at time.Time) ASMObservationInput {
+	return ASMObservationInput{ScheduleID: sid, RunID: runID, Kind: "dns_a", Source: "dns", ObservedAt: at,
+		Asset:       ASMAssetInput{Host: host, Ownership: asm.OwnershipOwned},
+		Fields:      map[string]any{"addrs": []string{"192.0.2.10"}},
+		EvidenceRef: "ev-1"}
+}
+
+// asmTestEndpointObservation is an endpoint observation of kind on host's https endpoint at ip.
+func asmTestEndpointObservation(sid, runID int64, host, ip, kind string, fields map[string]any, at time.Time) ASMObservationInput {
+	return ASMObservationInput{ScheduleID: sid, RunID: runID, Kind: kind, Source: "active_scan", ObservedAt: at,
+		Asset:    ASMAssetInput{Host: host, Ownership: asm.OwnershipOwned},
+		Endpoint: &ASMEndpointInput{IP: netip.MustParseAddr(ip), Port: 443, Transport: "tcp", Scheme: "https", VHost: host},
+		Fields:   fields}
+}
+
+func asmInvTestDB(t *testing.T, label string) (*DB, int64, int64) {
+	t.Helper()
+	d := startup(t, dbtest.TempDatabase(t, dbtest.RequireServer(t), label).DSN)
+	sid := apiTestSchedule(t, d, label)
+	run, err := d.CreateASMRun(context.Background(), ASMRun{ScheduleID: sid, Status: "running"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d, sid, run.ID
+}
+
+// asmTestCounts returns the row counts of the three tables.
+func asmTestCounts(t *testing.T, d *DB) [3]int {
+	t.Helper()
+	var c [3]int
+	for i, tbl := range assetInventoryTables {
+		if err := d.QueryRow(`SELECT count(*) FROM ` + tbl).Scan(&c[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return c
+}
+
+type asmTestAssetRow struct {
+	ownership            string
+	thirdParty, external bool
+	firstSeen, lastSeen  time.Time
+}
+
+func asmTestAsset(t *testing.T, d *DB, sid int64, key string) asmTestAssetRow {
+	t.Helper()
+	var r asmTestAssetRow
+	if err := d.QueryRow(`SELECT ownership, third_party, external_hosting, first_seen, last_seen FROM asm_assets WHERE schedule_id = $1 AND asset_key = $2`, sid, key).
+		Scan(&r.ownership, &r.thirdParty, &r.external, &r.firstSeen, &r.lastSeen); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func asmTestEndpointSeen(t *testing.T, d *DB, sid int64, key string) (time.Time, time.Time) {
+	t.Helper()
+	var first, last time.Time
+	if err := d.QueryRow(`SELECT first_seen, last_seen FROM asm_endpoints WHERE schedule_id = $1 AND endpoint_key = $2`, sid, key).Scan(&first, &last); err != nil {
+		t.Fatal(err)
+	}
+	return first, last
+}
+
+// The keys are those of asm.AssetKey and asm.EndpointKey; the identity is stored normalized; the fields canonical.
+func TestASMInventoryRecordsAssetEndpointAndObservation(t *testing.T) {
+	d, sid, run := asmInvTestDB(t, "asminvrec")
+	ctx := context.Background()
+	res, err := d.RecordASMObservation(ctx, asmTestEndpointObservation(sid, run, "WWW.Example.TEST.", "::ffff:192.0.2.10", "tls",
+		map[string]any{"fingerprint": fmt.Sprintf("%064x", 7), "protocols": []any{"TLS1.2", "TLS1.3"}, "san_count": float64(2), "not_after": "2027-01-01T00:00:00+02:00"}, asmT0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAsset, _ := asm.AssetKey(sid, "www.example.test")
+	wantEndpoint, _ := asm.EndpointKey(asm.EndpointIdentity{ScheduleID: sid, AssetKey: wantAsset, IP: netip.MustParseAddr("192.0.2.10"),
+		Port: 443, Transport: "tcp", Scheme: "https", VHost: "www.example.test"})
+	if res.AssetKey != wantAsset || res.EndpointKey != wantEndpoint || res.Replay {
+		t.Fatalf("result %+v, want asset %s endpoint %s", res, wantAsset, wantEndpoint)
+	}
+	var host, ip, vhost string
+	if err := d.QueryRow(`SELECT a.host, host(e.ip), e.vhost FROM asm_assets a JOIN asm_endpoints e USING (schedule_id, asset_key) WHERE a.schedule_id = $1`, sid).Scan(&host, &ip, &vhost); err != nil {
+		t.Fatal(err)
+	}
+	if host != "www.example.test" || ip != "192.0.2.10" || vhost != "www.example.test" {
+		t.Errorf("stored identity %q %q %q, want the normalized forms", host, ip, vhost)
+	}
+	var fields, basis, subject string
+	if err := d.QueryRow(`SELECT fields::text, basis, subject_key FROM asm_observations WHERE schedule_id = $1 AND kind = 'tls'`, sid).Scan(&fields, &basis, &subject); err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"not_after": "2026-12-31T22:00:00Z", "protocols": ["TLS1.2", "TLS1.3"], "san_count": 2, "fingerprint": "` + fmt.Sprintf("%064x", 7) + `"}`; fields != want || basis != "observed" || subject != wantEndpoint {
+		t.Errorf("observation fields %s basis %s subject %s, want %s observed %s", fields, basis, subject, want, wantEndpoint)
+	}
+
+	// The same endpoint has an observed service and an inferred hint side by side, never one for the other.
+	if _, err := d.RecordASMObservation(ctx, asmTestEndpointObservation(sid, run, "www.example.test", "192.0.2.10", "service_hint", map[string]any{"name": "https"}, asmT0)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.RecordASMObservation(ctx, asmTestEndpointObservation(sid, run, "www.example.test", "192.0.2.10", "service", map[string]any{"name": "http", "product": "nginx", "version": "1.25.3"}, asmT0)); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := d.Query(`SELECT kind, basis FROM asm_observations WHERE schedule_id = $1 AND subject_key = $2 ORDER BY kind`, sid, wantEndpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var k, b string
+		if err := rows.Scan(&k, &b); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, k+"="+b)
+	}
+	if fmt.Sprint(got) != "[service=observed service_hint=inferred tls=observed]" {
+		t.Errorf("observations of the endpoint: %v", got)
+	}
+	if c := asmTestCounts(t, d); c != [3]int{1, 1, 3} {
+		t.Errorf("row counts %v, want 1 asset, 1 endpoint, 3 observations", c)
+	}
+}
+
+// A replay is a no-op: nothing changes, not even recorded_at; other content under the same key is a conflict.
+func TestASMInventoryReplayIsNoOp(t *testing.T) {
+	d, sid, run := asmInvTestDB(t, "asminvreplay")
+	ctx := context.Background()
+	in := asmTestEndpointObservation(sid, run, "www.example.test", "192.0.2.10", "http", map[string]any{"status": 200, "redirect_count": 1}, asmT0.Add(time.Nanosecond*1500))
+	first, err := d.RecordASMObservation(ctx, in)
+	if err != nil || first.Replay {
+		t.Fatalf("first delivery: %+v %v", first, err)
+	}
+	snapshot := func() string {
+		var s string
+		if err := d.QueryRow(`SELECT (SELECT string_agg(row(a.*)::text, '|') FROM asm_assets a) || (SELECT string_agg(row(e.*)::text, '|') FROM asm_endpoints e) || (SELECT string_agg(row(o.*)::text, '|') FROM asm_observations o)`).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	before := snapshot()
+	// The same delivery with the field map spelled another way (float, other order) is the same observation.
+	again := in
+	again.Fields = map[string]any{"redirect_count": float64(1), "status": float64(200)}
+	res, err := d.RecordASMObservation(ctx, again)
+	if err != nil || !res.Replay || res.AssetKey != first.AssetKey || res.EndpointKey != first.EndpointKey {
+		t.Fatalf("replay: %+v %v, want a no-op replay", res, err)
+	}
+	if after := snapshot(); after != before {
+		t.Errorf("the replay changed the tables:\n%s\n%s", before, after)
+	}
+	for name, mod := range map[string]func(*ASMObservationInput){
+		"other fields":      func(o *ASMObservationInput) { o.Fields = map[string]any{"status": 404} },
+		"other evidence":    func(o *ASMObservationInput) { o.EvidenceRef = "ev-2" },
+		"other source":      func(o *ASMObservationInput) { o.Source = "other" },
+		"other observed_at": func(o *ASMObservationInput) { o.ObservedAt = asmT0.Add(time.Hour) },
+	} {
+		c := in
+		mod(&c)
+		if _, err := d.RecordASMObservation(ctx, c); !errors.Is(err, ErrASMObservationConflict) {
+			t.Errorf("%s under the same key: %v, want ErrASMObservationConflict", name, err)
+		}
+	}
+	if after := snapshot(); after != before {
+		t.Errorf("a refused conflict changed the tables:\n%s\n%s", before, after)
+	}
+}
+
+// Out-of-order deliveries: first/last seen only move outwards and an older delivery does not roll the classification back.
+func TestASMInventoryOutOfOrderKeepsLastSeenMonotonic(t *testing.T) {
+	d, sid, run1 := asmInvTestDB(t, "asminvorder")
+	ctx := context.Background()
+	run2, err := d.CreateASMRun(ctx, ASMRun{ScheduleID: sid, Status: "running"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run3, err := d.CreateASMRun(ctx, ASMRun{ScheduleID: sid, Status: "running"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer := asmTestEndpointObservation(sid, run1, "app.example.test", "2001:db8::10", "port_open", nil, asmT0.Add(2*time.Hour))
+	newer.Asset = ASMAssetInput{Host: "app.example.test", Ownership: asm.OwnershipUnverified, ExternalHosting: true}
+	res, err := d.RecordASMObservation(ctx, newer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An older delivery that arrives later, with another classification.
+	older := asmTestEndpointObservation(sid, run2.ID, "app.example.test", "2001:db8::10", "port_open", nil, asmT0)
+	if _, err := d.RecordASMObservation(ctx, older); err != nil {
+		t.Fatal(err)
+	}
+	a := asmTestAsset(t, d, sid, res.AssetKey)
+	if !a.firstSeen.Equal(asmT0) || !a.lastSeen.Equal(asmT0.Add(2*time.Hour)) {
+		t.Errorf("asset seen %v..%v, want %v..%v", a.firstSeen, a.lastSeen, asmT0, asmT0.Add(2*time.Hour))
+	}
+	if a.ownership != asm.OwnershipUnverified || !a.external || a.thirdParty {
+		t.Errorf("the older delivery rolled the classification back: %+v", a)
+	}
+	if f, l := asmTestEndpointSeen(t, d, sid, res.EndpointKey); !f.Equal(asmT0) || !l.Equal(asmT0.Add(2*time.Hour)) {
+		t.Errorf("endpoint seen %v..%v", f, l)
+	}
+	// A newer delivery takes the classification over.
+	latest := asmTestEndpointObservation(sid, run3.ID, "app.example.test", "2001:db8::10", "port_open", nil, asmT0.Add(3*time.Hour))
+	if _, err := d.RecordASMObservation(ctx, latest); err != nil {
+		t.Fatal(err)
+	}
+	if a := asmTestAsset(t, d, sid, res.AssetKey); a.ownership != asm.OwnershipOwned || a.external || !a.lastSeen.Equal(asmT0.Add(3*time.Hour)) || !a.firstSeen.Equal(asmT0) {
+		t.Errorf("after the newest delivery: %+v", a)
+	}
+}
+
+// A run of another schedule, an unknown run and an unknown schedule are refused and write nothing.
+func TestASMInventoryCrossScheduleRejected(t *testing.T) {
+	d, sidA, runA := asmInvTestDB(t, "asminvcross")
+	ctx := context.Background()
+	sidB := apiTestSchedule(t, d, "other")
+	runB, err := d.CreateASMRun(ctx, ASMRun{ScheduleID: sidB, Status: "running"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, in := range map[string]ASMObservationInput{
+		"a run of another schedule": asmTestObservation(sidA, runB.ID, "www.example.test", asmT0),
+		"an unknown run":            asmTestObservation(sidA, runA+1000, "www.example.test", asmT0),
+		"an unknown schedule":       asmTestObservation(sidB+1000, runA, "www.example.test", asmT0),
+	} {
+		if _, err := d.RecordASMObservation(ctx, in); !errors.Is(err, ErrASMInventoryNotFound) {
+			t.Errorf("%s: %v, want ErrASMInventoryNotFound", name, err)
+		}
+	}
+	if c := asmTestCounts(t, d); c != [3]int{} {
+		t.Errorf("a refused delivery wrote rows: %v", c)
+	}
+	// The same host in two schedules is two assets with different keys.
+	ra, err := d.RecordASMObservation(ctx, asmTestObservation(sidA, runA, "www.example.test", asmT0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, err := d.RecordASMObservation(ctx, asmTestObservation(sidB, runB.ID, "www.example.test", asmT0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ra.AssetKey == rb.AssetKey {
+		t.Error("the same host has the same key in two schedules")
+	}
+	// The key of schedule A cannot be used under schedule B (composite foreign key).
+	if _, err := d.Exec(`INSERT INTO asm_endpoints(schedule_id, endpoint_key, asset_key, ip, port, transport, first_seen, last_seen) VALUES ($1, $2, $3, '192.0.2.1', 80, 'tcp', now(), now())`,
+		sidB, ra.AssetKey, ra.AssetKey); err == nil {
+		t.Error("an endpoint of schedule B under an asset of schedule A was accepted")
+	}
+}
+
+// Fields over the byte cap, too many addresses, a field that is not allow-listed and an unknown kind are refused before
+// any database access.
+func TestASMInventoryInvalidObservationsRejected(t *testing.T) {
+	d, sid, run := asmInvTestDB(t, "asminvbad")
+	ctx := context.Background()
+	long := make([]string, asmMaxAddrs)
+	for i := range long {
+		long[i] = fmt.Sprintf("2001:db8:1111:2222:3333:4444:5555:%x", 0x1000+i)
+	}
+	tooMany := make([]string, asmMaxAddrs+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("192.0.2.%d", i+1)
+	}
+	cases := map[string]func(*ASMObservationInput){
+		"fields over the byte cap": func(o *ASMObservationInput) { o.Kind = "dns_aaaa"; o.Fields = map[string]any{"addrs": long} },
+		"too many addresses":       func(o *ASMObservationInput) { o.Fields = map[string]any{"addrs": tooMany} },
+		"an address of the other family": func(o *ASMObservationInput) {
+			o.Fields = map[string]any{"addrs": []string{"2001:db8::1"}}
+		},
+		"an address with a zone": func(o *ASMObservationInput) {
+			o.Kind = "dns_aaaa"
+			o.Fields = map[string]any{"addrs": []string{"fe80::1%eth0"}}
+		},
+		"an unknown kind":          func(o *ASMObservationInput) { o.Kind = "whois" },
+		"an empty kind":            func(o *ASMObservationInput) { o.Kind = "" },
+		"a field not allow-listed": func(o *ASMObservationInput) { o.Fields = map[string]any{"addrs": []string{"192.0.2.1"}, "banner": "x"} },
+		"a missing required field": func(o *ASMObservationInput) { o.Fields = nil },
+		"an endpoint kind on an asset": func(o *ASMObservationInput) {
+			o.Kind = "port_open"
+			o.Fields = nil
+		},
+		"a raw evidence value":   func(o *ASMObservationInput) { o.EvidenceRef = "Server: nginx/1.0" },
+		"an invalid source":      func(o *ASMObservationInput) { o.Source = "DNS lookup" },
+		"no observed_at":         func(o *ASMObservationInput) { o.ObservedAt = time.Time{} },
+		"an unknown ownership":   func(o *ASMObservationInput) { o.Asset.Ownership = "mine" },
+		"an owned third party":   func(o *ASMObservationInput) { o.Asset.ThirdParty = true },
+		"an invalid host":        func(o *ASMObservationInput) { o.Asset.Host = "" },
+		"an IP with a zone host": func(o *ASMObservationInput) { o.Asset.Host = "fe80::1%eth0" },
+	}
+	for name, mod := range cases {
+		in := asmTestObservation(sid, run, "www.example.test", asmT0)
+		mod(&in)
+		if _, err := d.RecordASMObservation(ctx, in); !errors.Is(err, ErrASMObservationInvalid) {
+			t.Errorf("%s: %v, want ErrASMObservationInvalid", name, err)
+		}
+	}
+	endpointCases := map[string]func(*ASMObservationInput){
+		"an asset kind on an endpoint": func(o *ASMObservationInput) {
+			o.Kind = "dns_a"
+			o.Fields = map[string]any{"addrs": []string{"192.0.2.1"}}
+		},
+		"an HTTP status out of range": func(o *ASMObservationInput) { o.Fields = map[string]any{"status": 99} },
+		"a fractional HTTP status":    func(o *ASMObservationInput) { o.Fields = map[string]any{"status": 200.5} },
+		"a raw header":                func(o *ASMObservationInput) { o.Fields = map[string]any{"status": 200, "server": "nginx"} },
+		"an unknown transport":        func(o *ASMObservationInput) { o.Endpoint.Transport = "sctp" },
+		"port 0":                      func(o *ASMObservationInput) { o.Endpoint.Port = 0 },
+		"an IP with a zone":           func(o *ASMObservationInput) { o.Endpoint.IP = netip.MustParseAddr("fe80::1%eth0") },
+	}
+	for name, mod := range endpointCases {
+		in := asmTestEndpointObservation(sid, run, "www.example.test", "192.0.2.10", "http", map[string]any{"status": 200}, asmT0)
+		mod(&in)
+		if _, err := d.RecordASMObservation(ctx, in); !errors.Is(err, ErrASMObservationInvalid) {
+			t.Errorf("%s: %v, want ErrASMObservationInvalid", name, err)
+		}
+	}
+	if c := asmTestCounts(t, d); c != [3]int{} {
+		t.Errorf("a refused delivery wrote rows: %v", c)
+	}
+	// The boundary: the full number of IPv4 addresses fits under the cap.
+	in := asmTestObservation(sid, run, "www.example.test", asmT0)
+	in.Fields = map[string]any{"addrs": tooMany[:asmMaxAddrs]}
+	if _, err := d.RecordASMObservation(ctx, in); err != nil {
+		t.Errorf("%d IPv4 addresses: %v", asmMaxAddrs, err)
+	}
+}
+
+// Deleting a run removes only that run's observations: assets and endpoints keep their history, the other run's
+// observations, the schedule, the other runs and the API inventory are untouched.
+func TestASMInventoryRunDeleteKeepsAssetsAndEndpoints(t *testing.T) {
+	d, sid, run1 := asmInvTestDB(t, "asminvrundel")
+	ctx := context.Background()
+	run2, err := d.CreateASMRun(ctx, ASMRun{ScheduleID: sid, Status: "running"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiIn := apiTestRevision(sid, "src", "r1", "complete", "specification", 1)
+	apiIn.RunID = &run1
+	if _, err := d.IngestAPIRevision(ctx, apiIn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.RecordASMObservation(ctx, asmTestObservation(sid, run1, "www.example.test", asmT0)); err != nil {
+		t.Fatal(err)
+	}
+	res, err := d.RecordASMObservation(ctx, asmTestEndpointObservation(sid, run1, "www.example.test", "192.0.2.10", "port_open", nil, asmT0.Add(time.Hour)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.RecordASMObservation(ctx, asmTestObservation(sid, run2.ID, "www.example.test", asmT0.Add(-time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	beforeAsset := asmTestAsset(t, d, sid, res.AssetKey)
+	beforeFirst, beforeLast := asmTestEndpointSeen(t, d, sid, res.EndpointKey)
+
+	if _, err := d.Exec(`DELETE FROM asm_runs WHERE id = $1`, run1); err != nil {
+		t.Fatal(err)
+	}
+	if c := asmTestCounts(t, d); c != [3]int{1, 1, 1} {
+		t.Errorf("after the run delete: %v, want the asset, the endpoint and the other run's observation", c)
+	}
+	var n int
+	if err := d.QueryRow(`SELECT count(*) FROM asm_observations WHERE run_id = $1`, run2.ID).Scan(&n); err != nil || n != 1 {
+		t.Errorf("the other run has %d observations (%v), want 1", n, err)
+	}
+	if a := asmTestAsset(t, d, sid, res.AssetKey); a != beforeAsset {
+		t.Errorf("the asset changed: %+v -> %+v", beforeAsset, a)
+	}
+	if f, l := asmTestEndpointSeen(t, d, sid, res.EndpointKey); !f.Equal(beforeFirst) || !l.Equal(beforeLast) {
+		t.Errorf("the endpoint history changed: %v..%v -> %v..%v", beforeFirst, beforeLast, f, l)
+	}
+	var revRun *int64
+	if err := d.QueryRow(`SELECT run_id FROM asm_api_source_revisions WHERE schedule_id = $1`, sid).Scan(&revRun); err != nil || revRun != nil {
+		t.Errorf("the API revision after the run delete: run %v (%v), want kept with its run cleared", revRun, err)
+	}
+	if got, err := d.GetASMRun(ctx, run2.ID); err != nil || got.ScheduleID != sid {
+		t.Errorf("the other run is gone or changed: %v", err)
+	}
+	// The kept assets still take new observations of a new run.
+	run3, err := d.CreateASMRun(ctx, ASMRun{ScheduleID: sid, Status: "running"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.RecordASMObservation(ctx, asmTestObservation(sid, run3.ID, "www.example.test", asmT0.Add(5*time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+}

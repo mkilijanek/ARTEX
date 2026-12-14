@@ -4,6 +4,27 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed: ASM run execution and accounting (#330, #331; slices of #333, PRs #374, #400, #415, #397, #419, #403)
+
+- Interrupted calls are counted. A call cut off by the window end, a stop or the token budget is logged as
+  `interrupted <REASON>` and adds to the run counter `interrupted`. Calls that never started are settled before the run
+  is finalised. While the run is still running, they also add to `interrupted_not_started`. After `asm_finish_run`,
+  they appear only in the server log. When either kind is counted, `summary.md` shows the line
+  `Interrupted at window close`.
+- A port scan stops early on a host whose first 16 common ports all time out (`stopped_early: "FILTERED"`). It still
+  probes the scope's custom ports and adds to the counter `filtered_hosts` (summary line `Filtered hosts (partial port
+  scan)`). `ARTEX_ASM_FILTERED_PROBE` changes the number of ports probed first (16); 0 turns the stop off.
+- `asm_port_scan` calls in one turn now run in parallel across hosts. Each run has a scan slot that bounds them, sized
+  floor(rps_global / rps_per_host) and clamped to 1..10. The rate limits and the breaker are unchanged.
+  `ARTEX_ASM_PARALLEL_SCANS` overrides the slot size; 1 scans one host at a time.
+- `asm_get_context` now reports `run.now`, `run.window_left_seconds`, `limits.parallel_scans` and a `port_scan` cost
+  block, and `asm_port_scan` results include `window_left_seconds`. These are hints only: nothing is refused because
+  of them.
+- The panel shows labels for the new counters.
+- `docker-compose.yml` and `example-deployment/docker-compose.yml` pass `ARTEX_ASM_PARALLEL_SCANS` and
+  `ARTEX_ASM_FILTERED_PROBE` to the artex container (`${VAR:-}`). An empty value keeps the code's default. See ADR 0018
+  section 14 and `.env.example`.
+
 ### Added: observed schema claims from the ASM scan (#323 S4, Refs #314, Refs #328)
 
 - The scanner-side API inventory now stores the observed JSON types of every body field it keeps (the union seen in the
@@ -19,7 +40,21 @@ All notable changes to this project are documented in this file. The format is b
   `body_truncated`, `body_unparsed`, `body_fields_capped`, `body_redacted`; `''` for none and always for a complete
   revision, by CHECK). Written by `IngestAPIRevision` (`APIRevisionInput.PartialReason`, Go allowlist), read on
   `APISourceRevisionRow.PartialReason`. Not in the digest: stored revisions replay as no-ops. Drop recipe
-  `rollback-drop-5014.sql` runs first of all recipes.
+  `rollback-drop-5014.sql` runs right after `rollback-drop-5015.sql`.
+
+### Added: durable, schedule-scoped ASM assets, endpoints and observations (#383, Refs #246, Refs #362)
+
+- Migration `5015_asm_inventory.sql` (downgrade-safe: yes; the next number after `5014`, ADR 0022 C10): `asm_assets`,
+  `asm_endpoints` and `asm_observations`. Keys are the digests of `asm.AssetKey` and `asm.EndpointKey`; every primary key starts with the schedule and every foreign key between the
+  tables (and to `asm_runs`) is composite, so the database refuses a row that points into another schedule. Asset
+  classification (ownership, third party, external hosting) and observed facts are separate columns; an observation's
+  `basis` is `observed` or, for `service_hint` (a service guessed from the port number), `inferred`. Observation fields
+  are a fixed allow-list per kind, at most 1024 bytes; raw values stay behind the evidence reference. Deleting a run
+  removes only its observations. Drop recipe `rollback-drop-5015.sql` runs first of all recipes; see
+  `docs/schema-upgrade.md`.
+- `db/asm_inventory.go` is the storage layer only (no route, no network access): `RecordASMObservation` upserts the asset
+  and endpoint and inserts the observation in one transaction; an exact replay is a no-op, other content under the same
+  key is rejected, first/last seen only move outwards and an out-of-order delivery never rolls the classification back.
 
 ### Added: scanner-side partial API inventory from the authorized ASM scan lifecycle (#322, Refs #314, Refs #328)
 

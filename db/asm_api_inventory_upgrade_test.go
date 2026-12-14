@@ -9,11 +9,11 @@ import (
 	"github.com/mkilijanek/artex/db/dbtest"
 )
 
-// Upgrade from the release before 5012 (a prior snapshot with a schedule, a run and an artifact): the tables are created
+// Upgrade from the release before 5012 (and 5013 to 5015, which need its tables or its index on asm_runs) (a prior snapshot with a schedule, a run and an artifact): the tables are created
 // empty, the old data is untouched and usable (a new revision can name the old run), and a second start changes nothing.
 func TestMigrationAPIInventoryUpgradeKeepsPriorSnapshotUsable(t *testing.T) {
 	tmp := migrationTemp(t, "apiinvupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{apiInventoryMigration: nil, schemaClaimsMigration: nil, partialReasonMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{apiInventoryMigration: nil, schemaClaimsMigration: nil, partialReasonMigration: nil, assetInventoryMigration: nil}))
 	conn := tmp.Conn(t)
 	var sid, runID int64
 	if err := conn.QueryRow(`INSERT INTO asm_schedules(name, cron, window_start, window_end, scope, limits) VALUES ('prior', '0 3 * * *', '01:00', '05:00', '{}', '{}') RETURNING id`).Scan(&sid); err != nil {

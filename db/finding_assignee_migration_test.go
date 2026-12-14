@@ -71,12 +71,12 @@ func columnExists(t *testing.T, d *DB, table, column string) bool {
 func TestMigrationFindingAssigneeOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "assigneeolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{assigneeMigration: nil, benchmarkMigration: nil, apiInventoryMigration: nil, schemaClaimsMigration: nil, partialReasonMigration: nil})
+	older := migrationSet(t, fstest.MapFS{assigneeMigration: nil, benchmarkMigration: nil, apiInventoryMigration: nil, schemaClaimsMigration: nil, partialReasonMigration: nil, assetInventoryMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5010", assigneeMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5014")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5015")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	if !migrationTableExists(t, conn, assigneeEventsTableName) {
@@ -154,7 +154,7 @@ func TestMigrationFindingAssigneeDropRecipeIsGuardedAndReversible(t *testing.T) 
 // Upgrade from the release before 5010: findings that exist stay unassigned and unchanged, a second start changes nothing.
 func TestMigrationFindingAssigneeExistingFindingsStayUnassigned(t *testing.T) {
 	tmp := migrationTemp(t, "assigneeupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{assigneeMigration: nil, benchmarkMigration: nil, apiInventoryMigration: nil, schemaClaimsMigration: nil, partialReasonMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{assigneeMigration: nil, benchmarkMigration: nil, apiInventoryMigration: nil, schemaClaimsMigration: nil, partialReasonMigration: nil, assetInventoryMigration: nil}))
 	conn := tmp.Conn(t)
 	if _, err := conn.Exec(`INSERT INTO findings (vulnclass, severity, summary, evidence, worker) VALUES ('xss', 'high', 's', 'e', 'w'), ('sqli', 'low', 's2', 'e2', 'w')`); err != nil {
 		t.Fatal(err)
