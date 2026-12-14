@@ -20,15 +20,23 @@ type APIOpenAPIProjection struct {
 }
 
 // apiOpenAPIPath returns a path relative to the evidenced application base.
-// An exact base-path operation cannot be represented without changing its
-// trailing slash, so it is intentionally omitted rather than rewritten.
-func apiOpenAPIPath(origin APIOrigin, op APIOperationIdentity) (string, []string, string, bool) {
+// A relative path (see BuildAPIOpenAPI31WithClaims) is used as it is; an
+// absolute one has the base stripped. An exact base-path operation cannot be
+// represented without changing its trailing slash, and a base path that ends
+// in a slash would double it when a path is appended, so both are
+// intentionally omitted rather than rewritten.
+func apiOpenAPIPath(origin APIOrigin, op APIOperationIdentity, relative bool) (string, []string, string, bool) {
 	p := op.SafePath
 	if origin.BasePath != "/" {
-		if strings.HasSuffix(origin.BasePath, "/") || !strings.HasPrefix(p, origin.BasePath+"/") {
+		if strings.HasSuffix(origin.BasePath, "/") {
 			return "", nil, "", false
 		}
-		p = p[len(origin.BasePath):]
+		if !relative {
+			if !strings.HasPrefix(p, origin.BasePath+"/") {
+				return "", nil, "", false
+			}
+			p = p[len(origin.BasePath):]
+		}
 	}
 	if !apiSafePath(p) {
 		return "", nil, "", false
@@ -114,8 +122,12 @@ func BuildAPIOpenAPI31WithClaims(in APIProjectionInput, originID string, fields 
 		claims[fields[i].ParameterID] = &fields[i]
 	}
 	var origin *APIOrigin
+	origins := map[string]*APIOrigin{}
 	params := map[string][]APIGraphNode{}
 	for _, n := range g.Nodes {
+		if n.Kind == "origin" {
+			origins[n.ID] = n.Origin
+		}
 		if n.Kind == "origin" && n.ID == originID {
 			origin = n.Origin
 		}
@@ -141,7 +153,19 @@ func BuildAPIOpenAPI31WithClaims(in APIProjectionInput, originID string, fields 
 			omit(n.ID, "unsupported_or_unknown_method")
 			continue
 		}
-		path, vars, shape, ok := apiOpenAPIPath(*origin, op)
+		// The frame of a path (#431). An observed safe path is the absolute request path. A declared template whose
+		// service is keyed by an origin (the offline import's shape: the importer keeps the document's path keys and
+		// ignores its servers) is relative to the base path of that origin, so it is kept as it is; served by an origin
+		// with another base path, its absolute path is not known. Any other declared template is absolute.
+		relative := false
+		if decl, keyed := origins[op.ServiceID]; keyed && op.Kind == APIDeclaredTemplate {
+			if decl.BasePath != origin.BasePath {
+				omit(n.ID, "conflicting_base_path")
+				continue
+			}
+			relative = true
+		}
+		path, vars, shape, ok := apiOpenAPIPath(*origin, op, relative)
 		if !ok {
 			omit(n.ID, "unrepresentable_path_or_base")
 			continue
