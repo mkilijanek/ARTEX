@@ -456,9 +456,9 @@ func TestASMRunRetention(t *testing.T) {
 		switch age := len(runs) - 1 - i; {
 		case age >= 3 && len(names) != 0:
 			t.Errorf("run %d (age %d) kept %v", i, age, names)
-		case age == 0 && len(names) != 5:
+		case age == 0 && len(names) != len(db.ASMArtifactNames): // runner runs carry the coverage marker: coverage.json too
 			t.Errorf("newest run lost files: %v", names)
-		case age > 0 && age < 3 && (len(names) != 4 || names["actions.log"]):
+		case age > 0 && age < 3 && (len(names) != len(db.ASMArtifactNames)-1 || names["actions.log"]):
 			t.Errorf("run %d (age %d): %v", i, age, names)
 		}
 	}
@@ -1001,12 +1001,12 @@ func TestASMInterruptedParallelScansCountedOnce(t *testing.T) {
 func TestASMInterruptedSummaryLine(t *testing.T) {
 	ses := &asmSession{run: &db.ASMRun{ID: 7}, sched: &db.ASMSchedule{Name: "s", SummaryLanguage: "en"}}
 	now := time.Date(2026, 12, 8, 5, 0, 0, 0, time.UTC)
-	base := asmSummary(ses, db.ASMRunPartial, "window_closed", now, true, asm.Result{}, asmCounters{"tool_calls": 4}, "n")
-	zero := asmSummary(ses, db.ASMRunPartial, "window_closed", now, true, asm.Result{}, asmCounters{"tool_calls": 4, "interrupted": 0, "interrupted_not_started": 0}, "n")
+	base := asmSummary(ses, db.ASMRunPartial, "window_closed", now, true, asm.Result{}, asmCounters{"tool_calls": 4}, "n", nil)
+	zero := asmSummary(ses, db.ASMRunPartial, "window_closed", now, true, asm.Result{}, asmCounters{"tool_calls": 4, "interrupted": 0, "interrupted_not_started": 0}, "n", nil)
 	if base != zero || strings.Contains(base, "Interrupted") {
 		t.Fatalf("summary changed with no interruption:\n%s\n---\n%s", base, zero)
 	}
-	got := asmSummary(ses, db.ASMRunPartial, "window_closed", now, true, asm.Result{}, asmCounters{"tool_calls": 4, "interrupted": 5, "interrupted_not_started": 2}, "n")
+	got := asmSummary(ses, db.ASMRunPartial, "window_closed", now, true, asm.Result{}, asmCounters{"tool_calls": 4, "interrupted": 5, "interrupted_not_started": 2}, "n", nil)
 	want := "- Tool calls: 4, refusals: 0\n- Interrupted at window close: 5 tool calls (2 never started)\n"
 	if !strings.Contains(got, want) || strings.Replace(got, "- Interrupted at window close: 5 tool calls (2 never started)\n", "", 1) != base {
 		t.Fatalf("summary:\n%s", got)

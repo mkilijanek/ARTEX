@@ -1056,11 +1056,11 @@ func (asmTimeoutErr) Temporary() bool { return true }
 func TestASMSummaryFilteredHostsLine(t *testing.T) {
 	ses := &asmSession{run: &db.ASMRun{ID: 7}, sched: &db.ASMSchedule{Name: "nightly"}}
 	now := time.Date(2026, 12, 8, 4, 0, 0, 0, time.UTC)
-	base := asmSummary(ses, "complete", "", now, true, asm.Result{}, asmCounters{"tool_calls": 3}, "")
+	base := asmSummary(ses, "complete", "", now, true, asm.Result{}, asmCounters{"tool_calls": 3}, "", nil)
 	if strings.Contains(base, "Filtered hosts") {
 		t.Fatalf("summary without filtered hosts:\n%s", base)
 	}
-	got := asmSummary(ses, "complete", "", now, true, asm.Result{}, asmCounters{"tool_calls": 3, "filtered_hosts": 2}, "")
+	got := asmSummary(ses, "complete", "", now, true, asm.Result{}, asmCounters{"tool_calls": 3, "filtered_hosts": 2}, "", nil)
 	line := "- Filtered hosts (partial port scan): 2\n"
 	if !strings.Contains(got, line) || strings.Replace(got, line, "", 1) != base {
 		t.Fatalf("summary:\n%s", got)
