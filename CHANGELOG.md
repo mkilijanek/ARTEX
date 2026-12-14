@@ -21,8 +21,9 @@ All notable changes to this project are documented in this file. The format is b
   block, and `asm_port_scan` results include `window_left_seconds`. These are hints only: nothing is refused because
   of them.
 - The panel shows labels for the new counters.
-- Operator note: `docker-compose.yml` does not pass the two new variables to the container. See ADR 0018 section 14
-  and `.env.example`.
+- `docker-compose.yml` and `example-deployment/docker-compose.yml` pass `ARTEX_ASM_PARALLEL_SCANS` and
+  `ARTEX_ASM_FILTERED_PROBE` to the artex container (`${VAR:-}`). An empty value keeps the code's default. See ADR 0018
+  section 14 and `.env.example`.
 
 ### Added: observed schema claims from the ASM scan (#323 S4, Refs #314, Refs #328)
 

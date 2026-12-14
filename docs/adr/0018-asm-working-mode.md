@@ -473,7 +473,13 @@ This qualifies section 4.5 ("the model cannot burst by calling tools in parallel
 - These are hints only. Nothing is refused because of them. The only time-based refusal is still the existing
   `WINDOW_CLOSED` gate (section 7; `asmCall`, `asm.Guard`).
 
-### 14.5 Panel labels (S6 #339)
+### 14.5 Configuration
+
+`docker-compose.yml` and `example-deployment/docker-compose.yml` pass `ARTEX_ASM_PARALLEL_SCANS` and
+`ARTEX_ASM_FILTERED_PROBE` to the artex container as `${VAR:-}`. An empty value is not a whole number, so both fall
+back to the code's default: the computed slot size (`asmParseParallelScans`) and K = 16 (`asmParseFilteredProbe`).
+
+### 14.6 Panel labels (S6 #339)
 
 The run view labels the counters `interrupted`, `interrupted_not_started` and `filtered_hosts`
 (`web/src/lib/asm.ts`, `runCounters`). Unknown counter keys are still shown.
