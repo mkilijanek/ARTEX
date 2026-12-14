@@ -4,6 +4,18 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: schema claims of the API inventory (#323, Refs #314)
+
+- Migration `5013_asm_api_schema_claims.sql` (downgrade-safe: yes): `asm_api_schema_claims` and `asm_api_claim_changes`,
+  schedule-scoped, with a composite foreign key from every claim to the parameter observation of its revision (a claim for
+  a parameter outside the revision or the schedule is refused by the database). Drop recipe `rollback-drop-5013.sql`.
+- `APIIngestParameter.Claims` carries sanitized claims (`asm.APISchemaClaim` kinds and values, confidence
+  low|medium|high|unknown); they are written in the transaction of `IngestAPIRevision`, with the field-level changes of
+  `asm.DiffAPISchema` against the same baseline as the membership changes. A revision without claims keeps its digest
+  byte for byte (`api-revision/v2`), so stored revisions replay as no-ops; claims version it to `api-revision/v3`.
+  Claims and claim changes are pruned with the details of a revision; the ledger row stays. Keyset reads
+  `ListAPISchemaClaims` and `ListAPIClaimChanges`.
+
 ### Added: durable, schedule-scoped API inventory and source revision ledger (#320, Refs #314, Refs #328)
 
 - Migration `5012_asm_api_inventory.sql` (downgrade-safe: yes): `asm_api_origins`, `asm_api_operations`,

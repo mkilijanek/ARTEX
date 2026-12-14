@@ -6,7 +6,8 @@
 -- raises, changing nothing, otherwise: restore the pre-upgrade dump then. Loss is limited to the API inventory: origins,
 -- operations, parameters, the source revision ledger, its observations and changes. No schedule, run, artifact, task or
 -- finding changes; the unique index asm_api_runs_scope_uq on asm_runs is dropped with the tables.
--- Order of the recipes on a database this release started: this file first, then rollback-drop-5011.sql, then
+-- Order of the recipes on a database this release started: rollback-drop-5013.sql first (this file refuses while 5013 is
+-- recorded), then this file, then rollback-drop-5011.sql, then
 -- rollback-drop-5010.sql, then rollback-drop-5009.sql, then rollback-drop-5008.sql, then rollback-drop-5007.sql, then
 -- rollback-drop-5006.sql, then rollback-drop-5005.sql, then rollback-drop-5004.sql, then rollback-drop-5003.sql, then
 -- rollback-drop-5002.sql, then rollback-0004-index.sql, then rollback-cleanup-ledger.sql (each of those refuses while 5012

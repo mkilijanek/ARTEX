@@ -33,6 +33,8 @@ import (
 //     revision's change list (only between complete revisions of one specification, by asm.DiffAPIRevision), not a mutation
 //     of the operation.
 //   - Documented (specification) and observed (scan) facts are separate columns and separate revisions.
+//   - Schema claims (migration 5013, issue #323) are part of the revision: they are in its digest (only when present, see
+//     apiRevisionDigestInput), stored with it in the same transaction and pruned with its details (asm_api_schema.go).
 //   - Retention is split in two. The DETAILS of a revision (its observations and changes) are kept for the newest
 //     revisions per source plus the latest complete one (the baseline of the comparison); operations and parameters are
 //     kept. The compact LEDGER row of a revision (id, digest, coverage, scope/parser/policy revision, counts, seq)
@@ -141,6 +143,9 @@ type APIIngestOperation struct {
 type APIIngestParameter struct {
 	Identity    asm.APIParameterIdentity
 	EvidenceRef string
+	// Claims are the sanitized schema claims of the parameter in this revision (migration 5013, issue #323). Their fact is
+	// the fact of the revision (documented for a specification, observed for an observation); see APIIngestClaim.
+	Claims []APIIngestClaim
 }
 
 // APIRevisionInput is one already authorized source revision. The repository does not authorize the source; the caller
@@ -170,6 +175,8 @@ type APIIngestResult struct {
 	DetailsPruned bool
 	Seq           int64               // sequence of the revision in its source
 	Diff          asm.APIRevisionDiff // the comparison with the latest complete revision (empty for a replay)
+	// SchemaDiff is the field-level comparison of the claims with the same baseline (empty for a replay).
+	SchemaDiff asm.APISchemaDiff
 }
 
 type apiOpRec struct {
@@ -213,6 +220,8 @@ type apiPrepared struct {
 	// transaction (sha256(bytea)) so that the content identity is one value of the ledger, not a Go-side password-style hash.
 	digestInput []byte
 	fact        string
+	// claims are the deduplicated schema claims of the revision, sorted by parameter, kind and value.
+	claims []asm.APISchemaClaim
 }
 
 func factKind(sourceKind string) string {
@@ -294,9 +303,15 @@ func prepareAPIRevision(in APIRevisionInput) (*apiPrepared, error) {
 		p.params = append(p.params, apiParamRec{ParameterID: id, OperationID: q.Identity.OperationID, Direction: q.Identity.Direction,
 			ResponseSelector: selector, Location: q.Identity.Location, Name: name, MediaType: media, BodyPath: raw, EvidenceRef: q.EvidenceRef})
 		p.rev.Parameters = append(p.rev.Parameters, asm.APIRevisionParameter{ID: id, OperationID: q.Identity.OperationID})
+		if err := p.addClaims(id, q.Claims); err != nil {
+			return bad()
+		}
 	}
 	// Membership, coverage, enums and parent links are validated by the contract of #319.
 	if _, err := asm.DiffAPIRevision(nil, p.rev); err != nil {
+		return bad()
+	}
+	if err := p.validateClaims(); err != nil {
 		return bad()
 	}
 	for _, o := range origins {
@@ -312,6 +327,10 @@ func prepareAPIRevision(in APIRevisionInput) (*apiPrepared, error) {
 // apiRevisionDigestInput is the canonical content identity of a revision: source kind, scope/parser/policy revision, coverage, the
 // operations with their origin and the parameters with their operation. Evidence references are provenance pointers, not
 // content, and the observation time is delivery metadata: neither is part of the digest.
+//
+// Versioning (D1 of #323): a revision without schema claims is hashed exactly as before migration 5013 ("api-revision/v2",
+// byte for byte), so every stored revision replays as a no-op. A revision with claims is hashed as "api-revision/v3" with
+// the sorted claims (parameter, kind, value, confidence) appended; the same revision id with other claims is a conflict.
 func apiRevisionDigestInput(p *apiPrepared) []byte {
 	ops := make([][2]string, len(p.ops))
 	for i, o := range p.ops {
@@ -328,7 +347,15 @@ func apiRevisionDigestInput(p *apiPrepared) []byte {
 		params[i] = [2]string{q.ID, q.OperationID}
 	}
 	sort.Slice(params, func(i, j int) bool { return params[i][0] < params[j][0] })
-	b, _ := json.Marshal([]any{"api-revision/v2", p.in.SourceKind, p.in.ScopeRevision, p.in.ParserRevision, p.in.PolicyRevision, p.in.Coverage, ops, params})
+	if len(p.claims) == 0 {
+		b, _ := json.Marshal([]any{"api-revision/v2", p.in.SourceKind, p.in.ScopeRevision, p.in.ParserRevision, p.in.PolicyRevision, p.in.Coverage, ops, params})
+		return b
+	}
+	claims := make([][4]string, len(p.claims))
+	for i, c := range p.claims {
+		claims[i] = [4]string{c.ParameterID, c.Kind, c.Value, c.Confidence}
+	}
+	b, _ := json.Marshal([]any{"api-revision/v3", p.in.SourceKind, p.in.ScopeRevision, p.in.ParserRevision, p.in.PolicyRevision, p.in.Coverage, ops, params, claims})
 	return b
 }
 
@@ -424,7 +451,8 @@ ON CONFLICT DO NOTHING`, in.ScheduleID, in.SourceID, in.SourceKind); err != nil 
 		}
 		err = tx.Commit() // nothing was written
 		return APIIngestResult{Replay: true, DetailsPruned: oldPruned.Valid, Seq: oldSeq,
-			Diff: asm.APIRevisionDiff{Comparison: "replay", RevisionID: in.RevisionID, Changes: []asm.APIRevisionChange{}}}, err
+			Diff:       asm.APIRevisionDiff{Comparison: "replay", RevisionID: in.RevisionID, Changes: []asm.APIRevisionChange{}},
+			SchemaDiff: asm.APISchemaDiff{Comparison: "replay", RevisionID: in.RevisionID, Changes: []asm.APISchemaClaimChange{}}}, err
 	case !errors.Is(qerr, sql.ErrNoRows):
 		err = qerr
 		return res, err
@@ -479,6 +507,21 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $
 	if err = p.writeChanges(ctx, tx, diff); err != nil {
 		return res, err
 	}
+	// The schema claims and their changes are written in the same transaction, after the parameter observations that
+	// their foreign key names.
+	schemaDiff, err := p.diffSchema(ctx, tx, prev)
+	if err != nil {
+		return res, err
+	}
+	if err = p.writeClaims(ctx, tx); err != nil {
+		return res, err
+	}
+	if err = opt.stage("after_claims"); err != nil {
+		return res, err
+	}
+	if err = p.writeClaimChanges(ctx, tx, schemaDiff); err != nil {
+		return res, err
+	}
 	if err = opt.stage("before_commit"); err != nil {
 		return res, err
 	}
@@ -492,7 +535,7 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $
 	if err = tx.Commit(); err != nil {
 		return res, err
 	}
-	return APIIngestResult{Seq: seq, Diff: diff}, nil
+	return APIIngestResult{Seq: seq, Diff: diff, SchemaDiff: schemaDiff}, nil
 }
 
 // loadAPIBaseline rebuilds the latest complete revision of the source from the ledger, or nil.
@@ -635,9 +678,9 @@ FROM jsonb_to_recordset($5::jsonb) AS r(kind text, entity text, id text, parent_
 	return mapAPIError(err)
 }
 
-// pruneAPIDetails applies the retention of the DETAILS of a source: the observations and changes of every revision older
-// than the newest keep, except the latest complete revision (the baseline), are deleted and the ledger row is stamped
-// details_pruned_at. The ledger row itself, and the operations and parameters, stay. It returns the number of revisions
+// pruneAPIDetails applies the retention of the DETAILS of a source: the observations, changes, schema claims and claim
+// changes of every revision older than the newest keep, except the latest complete revision (the baseline), are deleted
+// and the ledger row is stamped details_pruned_at. The ledger row itself, and the operations and parameters, stay. It returns the number of revisions
 // whose details were pruned. The caller holds the schedule lock and the lock of the source row.
 func pruneAPIDetails(ctx context.Context, tx *sql.Tx, schedule int64, source string, keep int) (int64, error) {
 	if keep < 1 {
@@ -674,6 +717,12 @@ RETURNING r.revision_id`, schedule, source, keep)
 		return 0, err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM asm_api_revision_changes WHERE schedule_id = $1 AND source_id = $2 AND revision_id = ANY($3)`,
+		schedule, source, pqStringArray(ids)); err != nil {
+		return 0, err
+	}
+	// The schema claims went with the parameter observations (ON DELETE CASCADE, migration 5013); the claim changes hang
+	// only off the ledger row, which stays, so they are deleted here.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM asm_api_claim_changes WHERE schedule_id = $1 AND source_id = $2 AND revision_id = ANY($3)`,
 		schedule, source, pqStringArray(ids)); err != nil {
 		return 0, err
 	}
