@@ -50,7 +50,6 @@ func TestPlanProbesFullHTTPSPlan(t *testing.T) {
 	got := PlanProbes(probeEP("192.0.2.10", 443, "https"), []int{80, 443}, lim, probeTestPaths)
 	ep := "192.0.2.10:443"
 	want := []ProbeStep{
-		{Kind: ProbePortScan, Endpoint: ep, Args: map[string]string{"host": "192.0.2.10"}},
 		{Kind: ProbeService, Endpoint: ep, Args: map[string]string{"host": "192.0.2.10", "port": "443"}},
 		{Kind: ProbeTLS, Endpoint: ep, Args: map[string]string{"host": "192.0.2.10", "port": "443"}},
 		{Kind: ProbeHTTP, Endpoint: ep, Args: map[string]string{"host": "192.0.2.10", "scheme": "https", "port": "443"}},
@@ -94,8 +93,8 @@ func TestPlanProbesClosedPortHasNoServiceTLSOrHTTP(t *testing.T) {
 	lim := DefaultLimits("scanner@example.test")
 	for _, open := range [][]int{nil, {}, {80, 8443}, {0, -443, 65536}} {
 		got := PlanProbes(probeEP("192.0.2.10", 443, "https"), open, lim, probeTestPaths)
-		if k := probeKinds(got); !reflect.DeepEqual(k, []string{ProbePortScan}) {
-			t.Fatalf("open %v: kinds %v, want only port_scan", open, k)
+		if len(got) != 0 {
+			t.Fatalf("open %v: plan %+v, want empty", open, got)
 		}
 	}
 }
@@ -104,11 +103,11 @@ func TestPlanProbesSchemeGating(t *testing.T) {
 	lim := DefaultLimits("scanner@example.test")
 	open := []int{80, 443}
 	// No scheme: never guessed from the port, so no tls, http or path even on 443 with paths configured.
-	if k := probeKinds(PlanProbes(probeEP("192.0.2.10", 443, ""), open, lim, probeTestPaths)); !reflect.DeepEqual(k, []string{ProbePortScan, ProbeService}) {
+	if k := probeKinds(PlanProbes(probeEP("192.0.2.10", 443, ""), open, lim, probeTestPaths)); !reflect.DeepEqual(k, []string{ProbeService}) {
 		t.Fatalf("no scheme: kinds %v", k)
 	}
 	// Plain http: no tls step.
-	want := []string{ProbePortScan, ProbeService, ProbeHTTP, ProbePath, ProbePath, ProbePath}
+	want := []string{ProbeService, ProbeHTTP, ProbePath, ProbePath, ProbePath}
 	if k := probeKinds(PlanProbes(probeEP("192.0.2.10", 80, "http"), open, lim, probeTestPaths)); !reflect.DeepEqual(k, want) {
 		t.Fatalf("http: kinds %v, want %v", k, want)
 	}
@@ -141,9 +140,9 @@ func TestPlanProbesPathsLimitedToSensitivePaths(t *testing.T) {
 func TestPlanProbesBudget(t *testing.T) {
 	ep := probeEP("192.0.2.10", 443, "https")
 	full := PlanProbes(ep, []int{443}, DefaultLimits("scanner@example.test"), probeTestPaths)
-	n := len(full) // port_scan, service, tls, http, 3 x path
-	if n != 7 {
-		t.Fatalf("full plan has %d steps, want 7", n)
+	n := len(full) // service, tls, http, 3 x path
+	if n != 6 {
+		t.Fatalf("full plan has %d steps, want 6", n)
 	}
 	for _, s := range full {
 		if s.Kind == ProbeBudgetExhausted {
@@ -168,7 +167,7 @@ func TestPlanProbesBudget(t *testing.T) {
 	}
 
 	lim.RunMaxToolCalls = 1
-	if k := probeKinds(PlanProbes(ep, []int{443}, lim, probeTestPaths)); !reflect.DeepEqual(k, []string{ProbePortScan, ProbeBudgetExhausted}) {
+	if k := probeKinds(PlanProbes(ep, []int{443}, lim, probeTestPaths)); !reflect.DeepEqual(k, []string{ProbeService, ProbeBudgetExhausted}) {
 		t.Fatalf("budget 1: kinds %v", k)
 	}
 
@@ -236,5 +235,84 @@ func TestPlanProbesInvalidEndpointHasEmptyPlan(t *testing.T) {
 		if got := PlanProbes(ep, append(open, ep.Port), lim, probeTestPaths); len(got) != 0 {
 			t.Errorf("%s: plan %+v, want empty", name, got)
 		}
+	}
+}
+
+func TestPlanProbesNeverPlansPortScan(t *testing.T) {
+	lim := DefaultLimits("scanner@example.test")
+	for _, scheme := range []string{"", "http", "https"} {
+		for _, s := range PlanProbes(probeEP("192.0.2.10", 443, scheme), []int{443}, lim, probeTestPaths) {
+			if s.Kind == ProbePortScan {
+				t.Fatalf("scheme %q: PlanProbes planned a port_scan: %+v", scheme, s)
+			}
+		}
+	}
+}
+
+const probeTestAssetKey2 = "0000000000000000000000000000000000000000000000000000000000000002"
+
+func TestPlanHostScansOnePerAsset(t *testing.T) {
+	lim := DefaultLimits("scanner@example.test")
+	// Five endpoints of one asset (ports, schemes, an IPv6 address and a vhost): exactly one port scan.
+	var eps []EndpointIdentity
+	for _, p := range []int{22, 80, 443, 8080, 8443} {
+		eps = append(eps, probeEP("192.0.2.10", p, "https"))
+	}
+	eps[1].Scheme = "http"
+	eps[3].IP = netip.MustParseAddr("2001:db8::10")
+	got := PlanHostScans(eps, lim)
+	want := []ProbeStep{{Kind: ProbePortScan, Endpoint: probeTestAssetKey, Args: map[string]string{"host": "192.0.2.10"}}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("5 endpoints, 1 asset:\n got %+v\nwant %+v", got, want)
+	}
+
+	// Two assets, input order reversed: one scan each, sorted by asset key, same result whatever the order.
+	other := probeEP("2001:db8::20", 443, "https")
+	other.AssetKey = probeTestAssetKey2
+	other.VHost = "WWW.Example.TEST"
+	in := append([]EndpointIdentity{other}, eps...)
+	orig := slices.Clone(in)
+	got = PlanHostScans(in, lim)
+	want = append(want, ProbeStep{Kind: ProbePortScan, Endpoint: probeTestAssetKey2, Args: map[string]string{"host": "www.example.test"}})
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("2 assets:\n got %+v\nwant %+v", got, want)
+	}
+	slices.Reverse(in)
+	if got := PlanHostScans(in, lim); !reflect.DeepEqual(got, want) {
+		t.Fatalf("reversed input changed the plan:\n got %+v\nwant %+v", got, want)
+	}
+	slices.Reverse(in)
+	if !reflect.DeepEqual(in, orig) {
+		t.Fatal("endpoints modified")
+	}
+
+	// Invalid endpoints and invalid asset keys are skipped; nothing valid gives an empty plan.
+	udp := probeEP("192.0.2.30", 53, "")
+	udp.Transport = "udp"
+	badKey := probeEP("192.0.2.31", 443, "https")
+	badKey.AssetKey = "not-a-key"
+	if got := PlanHostScans([]EndpointIdentity{udp, badKey}, lim); len(got) != 0 {
+		t.Fatalf("invalid endpoints: %+v, want empty", got)
+	}
+	if got := PlanHostScans(nil, lim); len(got) != 0 {
+		t.Fatalf("no endpoints: %+v, want empty", got)
+	}
+}
+
+func TestPlanHostScansBudget(t *testing.T) {
+	a, b := probeEP("192.0.2.10", 443, "https"), probeEP("192.0.2.20", 443, "https")
+	b.AssetKey = probeTestAssetKey2
+	lim := DefaultLimits("scanner@example.test")
+	lim.RunMaxToolCalls = 2
+	if k := probeKinds(PlanHostScans([]EndpointIdentity{a, b}, lim)); !reflect.DeepEqual(k, []string{ProbePortScan, ProbePortScan}) {
+		t.Fatalf("budget 2: kinds %v", k)
+	}
+	lim.RunMaxToolCalls = 1
+	got := PlanHostScans([]EndpointIdentity{a, b}, lim)
+	if k := probeKinds(got); !reflect.DeepEqual(k, []string{ProbePortScan, ProbeBudgetExhausted}) {
+		t.Fatalf("budget 1: kinds %v", k)
+	}
+	if got[1].Endpoint != probeTestAssetKey2 || len(got[1].Args) != 0 {
+		t.Fatalf("budget 1: marker %+v", got[1])
 	}
 }
