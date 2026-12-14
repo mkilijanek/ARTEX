@@ -48,7 +48,12 @@ func TestASMAPIExtractIsValueFreeAndConservative(t *testing.T) {
 	if obs.op.Method != "GET" || obs.op.SafePath != "/" || obs.op.Kind != asm.APIObservedSafePath || obs.origin.Host != "www.asm-t.example" || obs.origin.Scheme != "http" {
 		t.Fatalf("operation %+v origin %+v", obs.op, obs.origin)
 	}
-	raw, _ := json.Marshal(obs)
+	// asmAPIObservation has only unexported fields: json.Marshal gives {} and would check nothing, so every field is
+	// dumped with %#v. The dump must hold what the observation is known to carry, or the sweep would be empty again.
+	raw := fmt.Sprintf("%#v %#v %#v %#v %q %q", obs.origin, obs.op, obs.params, obs.types, obs.media, obs.note)
+	if !strings.Contains(raw, `"service"`) || !strings.Contains(raw, "Content-Type") || !strings.Contains(raw, "www.asm-t.example") {
+		t.Fatalf("the observation dump is missing known fields: %s", raw)
+	}
 	for _, bad := range []string{asmAPISentinelHeader, asmAPISentinelValue, asmAPISentinelKey, "api_token", "owner@example.com", "x-api-token", "set-cookie"} {
 		if strings.Contains(strings.ToLower(string(raw)), strings.ToLower(bad)) {
 			t.Fatalf("%q reached the observation: %s", bad, raw)
