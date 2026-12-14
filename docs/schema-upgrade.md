@@ -613,6 +613,59 @@ run, case, cohort, repetition, attempt and metric, `value` NULL when there is no
 - **Number.** `5011` was the next free number on `main` after `5010`; no open pull request carried a migration when it was
   chosen (checked with `gh pr list`).
 
+### Migration 5012 (ASM API inventory tables)
+
+`db/migrations/5012_asm_api_inventory.sql` (first line `-- downgrade-safe: yes: eight new tables, one unique index on
+asm_runs, ...`) adds the durable API inventory of issue #320 (parent #314): `asm_api_origins`, `asm_api_operations`,
+`asm_api_parameters`, `asm_api_sources`, `asm_api_source_revisions` (the immutable revision ledger),
+`asm_api_operation_observations`, `asm_api_parameter_observations` and `asm_api_revision_changes`, and the unique index
+`asm_api_runs_scope_uq` on `asm_runs (id, schedule_id)` that lets a revision name its run through a composite foreign key.
+The tables hold sanitized identity metadata and opaque evidence references only.
+
+- **Downgrade-safe: yes.** A binary that does not ship `5012` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5012`; it ignores the tables. No existing column changes.
+- **Ledger.** Sixteen rows after a start, ending with `5012`. The reference catalog has the eight tables with their
+  constraints and indexes plus the index on `asm_runs` (85 tables).
+- **Scope.** Every primary key starts with `schedule_id`; every foreign key between the tables is composite. Deleting a
+  schedule cascades through all of them. Deleting a run clears the run reference of its revisions only.
+- **Retention and replay.** Two layers with two bounds. The *details* of a revision (its operation and parameter
+  observations and its change list) are kept for the newest 100 revisions per source and for the latest complete one (the
+  baseline of the comparison); older details are deleted and the ledger row is stamped `details_pruned_at`. The *ledger
+  row* (`asm_api_source_revisions`: revision id, digest, coverage, scope/parser/policy revision, counts, sequence)
+  **survives** the retention of the details and is removed only with its source or schedule. The ledger has its own
+  documented limit, `APILedgerMaxRevisions` = 10000 revisions per source: the 10001st new revision id is refused with
+  `ErrAPILedgerFull` (an identity is never forgotten to make room; the operator starts a new source id). A row costs a few
+  hundred bytes. Consequence for idempotency: a replay of a revision whose details were pruned finds its ledger row and is an
+  exact-replay **no-op** (same sequence, `Replay` and `DetailsPruned` set, no row written, `last_seq` unchanged); the same
+  revision id with another digest, coverage or origin is `ErrAPIRevisionConflict`. A revision is **never** stored again as a
+  new revision. A replay does not restore pruned details. The digest (`api-revision/v2`) covers the source kind, scope,
+  parser and policy revision, coverage, the operations with their origin and the parameters with their operation; evidence
+  references and the observation time are not content. Operations and parameters are never removed: absence from a scan or an
+  incomplete import is not removal.
+- **Concurrency.** Default READ COMMITTED with explicit locks. Fixed lock order: the per-schedule advisory lock
+  `pg_advisory_xact_lock(0x4150494e, schedule_id)`, then the `asm_api_sources` row `FOR UPDATE`, then the inventory rows.
+  The schedule lock serializes the ingests of one schedule (the per-schedule limits of 50000 operations and 500000
+  parameters are therefore exact; two sources of one schedule cannot both pass the check) and removes upsert deadlocks
+  between sources; other schedules do not wait. A transaction the database aborts as a deadlock (40P01) or a serialization
+  failure (40001) is repeated as a whole at most 3 times (the ingest is idempotent per revision) and then fails with
+  `ErrAPIIngestAborted`, with nothing written; a canceled context is never retried. Conflicts are explicit errors:
+  `ErrAPIRevisionConflict` (same id, other content; an operation under another origin; another source kind),
+  `ErrAPIInventoryLimit`, `ErrAPILedgerFull`.
+- **Trust contract.** The repository is not an authority for authorization or completeness. It stores a sanitized revision
+  that an already authorized caller hands it; it does not know whether the source or the scope revision is authorized for the
+  schedule, and it takes `coverage` as claimed. A successful ingest means "stored", never "authorized" or "complete". It does
+  enforce structure, sanitization and schedule isolation (identities of another schedule are refused, foreign keys are
+  composite). Documented by `TestAPIInventoryRepositoryIsNotAnAuthorizationOrCompletenessAuthority`.
+- **Reads.** Keyset pages only (`WHERE key > cursor ORDER BY key LIMIT n`, page size at most 200, no OFFSET).
+- **Archive.** The tables are not part of a task archive.
+- **Drop recipe (destructive for the API inventory).** `db/testdata/upgrade/rollback-drop-5012.sql` acts only when `5012` is
+  the newest fork migration under its shipped name and drops the eight tables, the index and the ledger row in one
+  transaction. Run it **first** of all the recipes (before `rollback-drop-5011.sql`); the others refuse while `5012` is
+  recorded. Loss: the inventory and its revision history; schedules, runs and artifacts are untouched. Tested by
+  `TestMigrationAPIInventoryDropRecipeIsGuardedAndReversible`.
+- **Number.** `5012` was the next free number on `main` after `5011`; no open pull request carried a migration when it was
+  chosen (checked with `gh pr list --repo mkilijanek/ARTEX` and `git ls-tree origin/main`). The migration needs PostgreSQL 15 or later (`ON DELETE SET NULL (column)`); CI and the reference catalog use 16..
+
 ### Migration 5004 (Signal sidecar)
 
 `db/migrations/5004_signal_sidecar.sql` (first line `-- downgrade-safe: yes: additive (two tables, one view, four

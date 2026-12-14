@@ -14,6 +14,26 @@ All notable changes to this project are documented in this file. The format is b
   references, servers, examples, defaults, descriptions, security data and vendor extensions are never fetched or
   copied; omissions and truncation are reported in an explicit coverage block. No DB, no network, no stored documents.
 
+### Added: durable, schedule-scoped API inventory and source revision ledger (#320, Refs #314, Refs #328)
+
+- Migration `5012_asm_api_inventory.sql` (downgrade-safe: yes): `asm_api_origins`, `asm_api_operations`,
+  `asm_api_parameters`, `asm_api_sources`, `asm_api_source_revisions`, `asm_api_operation_observations`,
+  `asm_api_parameter_observations` and `asm_api_revision_changes`, plus a unique index on `asm_runs (id, schedule_id)`
+  for run provenance. Every key starts with the schedule and every foreign key between the tables is composite, so the
+  database refuses a row that points into another schedule. Documented (specification) and observed (scan) facts are
+  separate columns and separate revisions; only sanitized identity metadata and opaque evidence references are stored,
+  never a raw value, body or specification text. Drop recipe `rollback-drop-5012.sql`; see `docs/schema-upgrade.md`.
+- `db/asm_api_inventory.go` is the storage layer only (no route, no network access): one-transaction ingest of an
+  `asm.APIRevision`, exact replay is a no-op, the same revision id with other content is rejected, concurrent revisions
+  of a schedule are serialized by a per-schedule advisory lock then a source row lock (fixed order; deadlock/serialization
+  aborts are retried 3 times, then `ErrAPIIngestAborted`), the per-schedule limits (50000 operations, 500000 parameters)
+  are exact under parallel ingest, first/last seen only move outwards, the changes of `asm.DiffAPIRevision` are stored
+  with the revision, a scan or an incomplete import never removes an operation, and the reads are scoped keyset pages.
+  Retention prunes only the details (observations, changes) of old revisions; the compact ledger row (id, digest,
+  coverage, scope/parser/policy revision) survives with its own limit of 10000 revisions per source (`ErrAPILedgerFull`),
+  so a replay of a pruned revision is still a no-op and never a new revision. The repository does not authorize sources or
+  verify completeness; the caller does. The fault hook and the limits are injected per call, not through package state.
+
 ### Fixed: queued automatic detection runs no longer start after the trigger is switched off (issue 92, part of epic 87)
 
 - Switching both `detection_auto` and `detection_auto_after_retest` off now stops the automatic runs that are still
