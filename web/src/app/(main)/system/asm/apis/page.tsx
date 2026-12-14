@@ -6,7 +6,6 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 
 import { ArrowLeftIcon, ChevronDownIcon, ChevronRightIcon, DownloadIcon } from "lucide-react";
-import { toast } from "sonner";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -15,6 +14,10 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { api } from "@/lib/api";
 import type { ASMSchedule } from "@/lib/asm";
 import {
+  API_INV_EXPORT_FORMATS,
+  API_INV_EXPORT_LABEL,
+  type APIInvExportFormat,
+  type APIInvExportSelection,
   type APIInvPage,
   type APIObservationRow,
   type APIOperationRow,
@@ -25,17 +28,27 @@ import {
   type APISourceRevisionRow,
   type APISourceRow,
   appendList,
+  branchOpenAPIOrigin,
   buildServiceTree,
   changeKindLabel,
   changesView,
   coverageView,
+  downloadBlob,
+  type ExportError,
+  exportError,
   firstList,
+  graphJSONTruncated,
   groupParameters,
   type InventoryError,
   inventoryError,
+  isDigestId,
+  isServiceId,
   type LoadedList,
   loadedOf,
+  OPENAPI_PICK_ORIGIN,
+  type OriginChoice,
   operationKindLabel,
+  operationOpenAPIOrigin,
   originLabel,
   PROVENANCE_LABEL,
   parameterLabel,
@@ -54,7 +67,7 @@ import {
   UNAVAILABLE_PAGE,
 } from "@/lib/asm-api-inventory";
 
-import { errMsg, ToneBadge, when } from "../_components/asm-bits";
+import { ToneBadge, when } from "../_components/asm-bits";
 
 // ---- one paginated list (cursor kept per list and parent; "Load more" is explicit, never a loop) ----
 
@@ -190,6 +203,129 @@ function save(blob: Blob, name: string) {
   URL.revokeObjectURL(url);
 }
 
+// ---- exports: saved as files (opaque bytes), never rendered; nothing is saved on a failure ----
+
+function useExport(scheduleId: number) {
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState<ExportError | null>(null);
+  const [notice, setNotice] = React.useState<string | null>(null);
+  const run = async (format: APIInvExportFormat, sel: APIInvExportSelection, origin?: string) => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const { blob, filename } = await api.asmApiInvExportBlob(scheduleId, format, sel, origin);
+      if (format === "graph.json") {
+        const cut = graphJSONTruncated(await blob.text());
+        if (cut === true)
+          setNotice(
+            "This graph JSON was cut at the server bounds (truncated: true; the file names the bounds hit). Canonical JSON is never cut: use it, or select a service or an operation.",
+          );
+        else if (cut === null)
+          setNotice("The graph JSON does not say whether it was cut; treat it as possibly partial.");
+      }
+      save(downloadBlob(blob), filename);
+    } catch (e) {
+      setError(exportError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return { busy, error, notice, run };
+}
+
+function ExportStatus({ x }: { x: ReturnType<typeof useExport> }) {
+  return (
+    <div aria-live="polite" className="space-y-1">
+      {x.error ? (
+        <Alert variant="destructive">
+          <AlertTitle>{x.error.title}</AlertTitle>
+          <AlertDescription>{x.error.message}</AlertDescription>
+        </Alert>
+      ) : null}
+      {x.notice ? <p className="text-amber-700 text-xs dark:text-amber-300">{x.notice}</p> : null}
+    </div>
+  );
+}
+
+// ExportActions offers the four exports of one selection. OpenAPI is per origin: without a single known origin it is
+// disabled and says why, never guessed.
+function ExportActions({
+  scheduleId,
+  sel,
+  what,
+  openapi,
+}: {
+  scheduleId: number;
+  sel: APIInvExportSelection;
+  what: string;
+  openapi: OriginChoice;
+}) {
+  const x = useExport(scheduleId);
+  const reasonId = React.useId();
+  return (
+    <div className="space-y-1">
+      <fieldset className="flex flex-wrap items-center gap-2">
+        <legend className="sr-only">Exports of {what}</legend>
+        {API_INV_EXPORT_FORMATS.map((f) => {
+          const isOpenAPI = f === "openapi.json";
+          const disabled = x.busy || (isOpenAPI && openapi.origin === null);
+          return (
+            <Button
+              key={f}
+              size="sm"
+              variant="outline"
+              disabled={disabled}
+              aria-label={`${API_INV_EXPORT_LABEL[f]} of ${what}`}
+              aria-describedby={isOpenAPI && openapi.origin === null ? reasonId : undefined}
+              onClick={() => void x.run(f, sel, isOpenAPI ? (openapi.origin ?? undefined) : undefined)}
+            >
+              <DownloadIcon className="size-3.5" />
+              {API_INV_EXPORT_LABEL[f]}
+            </Button>
+          );
+        })}
+      </fieldset>
+      {openapi.origin === null ? (
+        <p id={reasonId} className="text-muted-foreground text-xs">
+          OpenAPI 3.1 unavailable here: {openapi.reason}
+        </p>
+      ) : null}
+      <ExportStatus x={x} />
+    </div>
+  );
+}
+
+// OpenAPIOriginExport offers the OpenAPI 3.1 export of one origin of a selection (the whole schedule or a service).
+function OpenAPIOriginExport({
+  scheduleId,
+  sel,
+  originId,
+  what,
+}: {
+  scheduleId: number;
+  sel: APIInvExportSelection;
+  originId: string;
+  what: string;
+}) {
+  const x = useExport(scheduleId);
+  return (
+    <div className="space-y-1">
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={x.busy}
+        aria-label={`OpenAPI 3.1 of ${what}`}
+        onClick={() => void x.run("openapi.json", sel, originId)}
+      >
+        <DownloadIcon className="size-3.5" />
+        OpenAPI 3.1
+      </Button>
+      <ExportStatus x={x} />
+    </div>
+  );
+}
+
 const opKey = (o: APIObservationRow) => `${o.source_id}\u001e${o.revision_id}`;
 const changeKey = (c: APIRevisionChange) => `${c.kind}\u001e${c.entity}\u001e${c.id}`;
 const revKey = (r: APISourceRevisionRow) => r.revision_id;
@@ -206,17 +342,6 @@ function OperationDetail({ scheduleId, opId, tz }: { scheduleId: number; opId: s
   const params = useInvList(fetchParams, parseParameter);
   const op = obs.page?.operation ?? null;
   const groups = React.useMemo(() => groupParameters(params.list?.items ?? []), [params.list]);
-
-  const download = async () => {
-    try {
-      save(
-        await api.asmApiInvGraphBlob(scheduleId, { operation: opId }),
-        `api_graph_operation_${opId.slice(0, 12)}.json`,
-      );
-    } catch (e) {
-      toast.error(`Download failed: ${errMsg(e)}`);
-    }
-  };
 
   return (
     <Card>
@@ -251,10 +376,19 @@ function OperationDetail({ scheduleId, opId, tz }: { scheduleId: number; opId: s
                 <Unavailable what="Request and response schemas (no schema read route yet)" />
               </dd>
             </dl>
-            <Button size="sm" variant="outline" onClick={download}>
-              <DownloadIcon className="size-3.5" />
-              Graph JSON of this operation
-            </Button>
+            <section aria-label="Exports of this operation" className="space-y-1">
+              <h3 className="font-medium">Export</h3>
+              <p className="text-muted-foreground text-xs">
+                The stored records of this operation with its origin and parameters, saved as files. Nothing is sent to
+                the target.
+              </p>
+              <ExportActions
+                scheduleId={scheduleId}
+                sel={{ kind: "operation", id: op.id }}
+                what="this operation"
+                openapi={operationOpenAPIOrigin(op)}
+              />
+            </section>
           </div>
         ) : null}
 
@@ -505,14 +639,6 @@ function ApisInner() {
       return n;
     });
 
-  const downloadService = async (service: string) => {
-    try {
-      save(await api.asmApiInvGraphBlob(scheduleId, { service }), "api_graph_service.json");
-    } catch (e) {
-      toast.error(`Download failed: ${errMsg(e)}`);
-    }
-  };
-
   if (!scheduleId) return <p className="text-sm">No schedule selected.</p>;
 
   return (
@@ -545,12 +671,27 @@ function ApisInner() {
             </CardTitle>
             <CardDescription>{cov ? cov.detail : "Loading..."}</CardDescription>
           </CardHeader>
-          {envelope ? (
-            <CardContent className="text-sm">
-              Stored: {envelope.coverage.operations} operations, {envelope.coverage.parameters} parameters (server
-              counts).
-            </CardContent>
-          ) : null}
+          <CardContent className="space-y-3 text-sm">
+            {envelope ? (
+              <p>
+                Stored: {envelope.coverage.operations} operations, {envelope.coverage.parameters} parameters (server
+                counts).
+              </p>
+            ) : null}
+            <section aria-label="Exports of the whole schedule" className="space-y-1">
+              <h2 className="font-medium">Export the whole schedule</h2>
+              <p className="text-muted-foreground text-xs">
+                Canonical JSON, OpenAPI 3.1 and the SVG drawing are whole or refused (too large: select a service or an
+                operation). The graph JSON may be cut at its bounds and says so. Files are saved, not shown.
+              </p>
+              <ExportActions
+                scheduleId={scheduleId}
+                sel={{ kind: "schedule" }}
+                what="the whole schedule"
+                openapi={{ origin: null, reason: OPENAPI_PICK_ORIGIN }}
+              />
+            </section>
+          </CardContent>
         </Card>
       ) : null}
 
@@ -593,18 +734,17 @@ function ApisInner() {
                         <span className="text-muted-foreground text-xs">
                           {loadedOf(svc.loaded, svc.total, opsMore)}
                         </span>
-                        {svc.id ? (
-                          <Button
-                            size="icon"
-                            variant="ghost"
-                            aria-label={`Graph JSON of service ${svc.id}`}
-                            title="Graph JSON of this service"
-                            onClick={() => downloadService(svc.id)}
-                          >
-                            <DownloadIcon className="size-3.5" />
-                          </Button>
-                        ) : null}
                       </div>
+                      {open && isServiceId(svc.id) ? (
+                        <div className="py-1 pl-5">
+                          <ExportActions
+                            scheduleId={scheduleId}
+                            sel={{ kind: "service", id: svc.id }}
+                            what={`service ${svc.id}`}
+                            openapi={{ origin: null, reason: OPENAPI_PICK_ORIGIN }}
+                          />
+                        </div>
+                      ) : null}
                       {open ? (
                         <ul className="space-y-1 pl-5">
                           {svc.origins.length === 0 ? (
@@ -629,6 +769,22 @@ function ApisInner() {
                                   <span className="break-all font-mono">{o.label}</span>
                                   <span className="text-muted-foreground">({o.operations.length})</span>
                                 </button>
+                                {oOpen && isServiceId(svc.id) ? (
+                                  <div className="py-1 pl-5">
+                                    {isDigestId(o.originId) ? (
+                                      <OpenAPIOriginExport
+                                        scheduleId={scheduleId}
+                                        sel={{ kind: "service", id: svc.id }}
+                                        originId={o.originId}
+                                        what={`service ${svc.id} at origin ${o.label}`}
+                                      />
+                                    ) : (
+                                      <p className="text-muted-foreground text-xs">
+                                        OpenAPI 3.1 unavailable here: {branchOpenAPIOrigin(o.originId).reason}
+                                      </p>
+                                    )}
+                                  </div>
+                                ) : null}
                                 {oOpen ? (
                                   <ul className="space-y-0.5 pl-5">
                                     {o.operations.map((op) => {
@@ -698,6 +854,7 @@ function ApisInner() {
                     <TableHead>Origin</TableHead>
                     <TableHead>Virtual host</TableHead>
                     <TableHead>First / last seen</TableHead>
+                    <TableHead>Export (whole schedule)</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -707,6 +864,18 @@ function ApisInner() {
                       <TableCell className="break-all font-mono text-xs">{o.vhost ?? "-"}</TableCell>
                       <TableCell className="text-xs">
                         <Seen first={o.first_seen_at} last={o.last_seen_at} tz={tz} />
+                      </TableCell>
+                      <TableCell>
+                        {isDigestId(o.id) ? (
+                          <OpenAPIOriginExport
+                            scheduleId={scheduleId}
+                            sel={{ kind: "schedule" }}
+                            originId={o.id}
+                            what={`origin ${originLabel(o)}`}
+                          />
+                        ) : (
+                          <Unavailable what="Export (invalid origin id)" />
+                        )}
                       </TableCell>
                     </TableRow>
                   ))}
