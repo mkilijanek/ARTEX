@@ -53,6 +53,20 @@ All notable changes to this project are documented in this file. The format is b
 - An import over any budget or identity ceiling is rejected atomically by default (`RejectOnBudget`, #314 MVP policy);
   truncate-with-coverage is an explicit opt-out, never a fallback.
 
+### Added: authorized read routes and graph JSON export of the API inventory (#324 slice 1, Refs #314, Refs #328)
+
+- Nine admin-only GET routes under `/api/asm/schedules/{id}/api-inventory/`: `origins`, `services`, `operations`,
+  `operations/{op}` (with its evidence references), `operations/{op}/parameters`, `sources`,
+  `sources/{source}/revisions`, `sources/{source}/revisions/{revision}/changes` and `graph.json`
+  (`?operation=` or `?service=` selects a part). Every route is bound to the schedule: an id of another schedule is 404
+  with no data. Lists are keyset pages (100 rows by default, 200 at most) with an opaque cursor bound to the schedule
+  and the list, so a malformed or foreign cursor is 400. Every answer carries the coverage the sources reported; a
+  revision whose details the retention removed says its changes are unknown. `graph.json` is the projection of
+  `asm.BuildAPIInventoryGraph` over the stored records, bounded at 2,000 operations and 20,000 parameters with explicit
+  truncation flags, and names every record it leaves out (unknown origin, no evidence reference) in an omission
+  manifest. No route contacts a target. `asm.APIProjectionOperation` gains an optional `OriginID`, so an operation
+  whose opaque service id is not an origin id hangs off its stored origin. No migration.
+
 ### Added: schema claims of the API inventory (#323, Refs #314)
 
 - Migration `5013_asm_api_schema_claims.sql` (downgrade-safe: yes): `asm_api_schema_claims` and `asm_api_claim_changes`,

@@ -57,6 +57,7 @@ func (s *Server) registerASMRoutes(rt *router) {
 	rt.Route("GET /api/asm/runs/{id}/artifacts", routeAdmin, s.asmRoute(s.asmListArtifacts))
 	rt.Route("GET /api/asm/runs/{id}/artifacts.zip", routeAdmin, s.asmRoute(s.asmDownloadArtifactsZip))
 	rt.Route("GET /api/asm/runs/{id}/artifacts/{name}", routeAdmin, s.asmRoute(s.asmDownloadArtifact))
+	s.registerASMAPIInventoryRoutes(rt)
 }
 
 // asmScheduleRequest is the body of create and update. On update every field is optional (a PATCH): a missing field

@@ -441,6 +441,12 @@ const COUNTER_LABELS: Record<string, string> = {
   tool_calls: "Tool calls",
   active_probes: "Active probes",
   refusals: "Refusals",
+  // Tool calls cut by the run's end (window close, operator stop, token budget); the second counts those of them that
+  // never started. Both are written by the server since #334/#335.
+  interrupted: "Interrupted tool calls",
+  interrupted_not_started: "Interrupted before start",
+  // Hosts whose port scan stopped early as FILTERED (no answer on the first ports), so only partly scanned (#336).
+  filtered_hosts: "Filtered hosts (partial port scan)",
   llm_calls: "LLM calls",
   input_tokens: "Input tokens",
   output_tokens: "Output tokens",

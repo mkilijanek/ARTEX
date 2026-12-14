@@ -71,6 +71,9 @@ var (
 	// ErrAPIIngestAborted: the database aborted the transaction (deadlock or serialization failure) on every attempt.
 	// Nothing was written; the caller may retry later.
 	ErrAPIIngestAborted = errors.New("asm api inventory: ingest aborted by the database after retries")
+	// ErrAPINotFound: the operation, source or revision does not exist in the schedule (another schedule's ids are
+	// indistinguishable from ids that do not exist).
+	ErrAPINotFound = errors.New("asm api inventory: not found")
 )
 
 const (
@@ -1006,4 +1009,406 @@ ORDER BY kind, entity, entity_id LIMIT $7`, scheduleID, sourceID, revisionID, af
 		next = &APIChangeCursor{Kind: last.Kind, Entity: last.Entity, ID: last.ID}
 	}
 	return rows, next, nil
+}
+
+// The reads below serve the scoped read API (issue #324). Every query is bound to one schedule by its primary key prefix,
+// every list is a keyset page bounded by apiPageLimit, and nothing here reads or returns evidence content: evidence is
+// named by its opaque reference only.
+
+// APIOriginRow is a stored origin.
+type APIOriginRow struct {
+	ID          string    `json:"id"`
+	Scheme      string    `json:"scheme"`
+	Host        string    `json:"host"`
+	Port        int       `json:"port"`
+	BasePath    string    `json:"base_path"`
+	VHost       string    `json:"vhost,omitempty"`
+	FirstSeenAt time.Time `json:"first_seen_at"`
+	LastSeenAt  time.Time `json:"last_seen_at"`
+}
+
+// ListAPIOrigins is a keyset page of the origins of one schedule ordered by id; after is the last id of the previous page.
+func (d *DB) ListAPIOrigins(ctx context.Context, scheduleID int64, after string, limit int) (rows []APIOriginRow, next string, err error) {
+	if err = apiCursor(after); err != nil {
+		return nil, "", err
+	}
+	n := apiPageLimit(limit)
+	r, err := d.QueryContext(ctx, `SELECT origin_id, scheme, host, port, base_path, vhost, first_seen_at, last_seen_at
+FROM asm_api_origins WHERE schedule_id = $1 AND origin_id > $2 ORDER BY origin_id LIMIT $3`, scheduleID, after, n+1)
+	if err != nil {
+		return nil, "", err
+	}
+	defer r.Close()
+	for r.Next() {
+		var o APIOriginRow
+		if err = r.Scan(&o.ID, &o.Scheme, &o.Host, &o.Port, &o.BasePath, &o.VHost, &o.FirstSeenAt, &o.LastSeenAt); err != nil {
+			return nil, "", err
+		}
+		rows = append(rows, o)
+	}
+	if err = r.Err(); err != nil {
+		return nil, "", err
+	}
+	if len(rows) > n {
+		rows = rows[:n]
+		next = rows[n-1].ID
+	}
+	return rows, next, nil
+}
+
+// APIServiceRow is one service id of a schedule with the number of its stored operations.
+type APIServiceRow struct {
+	ID         string `json:"id"`
+	Operations int    `json:"operations"`
+}
+
+// ListAPIServices is a keyset page of the distinct service ids of the operations of one schedule, ordered by id.
+func (d *DB) ListAPIServices(ctx context.Context, scheduleID int64, after string, limit int) (rows []APIServiceRow, next string, err error) {
+	if after != "" && !apiIDRE.MatchString(after) {
+		return nil, "", ErrAPICursor
+	}
+	n := apiPageLimit(limit)
+	r, err := d.QueryContext(ctx, `SELECT service_id, count(*) FROM asm_api_operations WHERE schedule_id = $1 AND service_id > $2
+GROUP BY service_id ORDER BY service_id LIMIT $3`, scheduleID, after, n+1)
+	if err != nil {
+		return nil, "", err
+	}
+	defer r.Close()
+	for r.Next() {
+		var v APIServiceRow
+		if err = r.Scan(&v.ID, &v.Operations); err != nil {
+			return nil, "", err
+		}
+		rows = append(rows, v)
+	}
+	if err = r.Err(); err != nil {
+		return nil, "", err
+	}
+	if len(rows) > n {
+		rows = rows[:n]
+		next = rows[n-1].ID
+	}
+	return rows, next, nil
+}
+
+// APISourceRow is a source of a schedule with the coverage of its latest revision ("" when it has none yet).
+type APISourceRow struct {
+	ID               string `json:"id"`
+	Kind             string `json:"kind"`
+	Revisions        int64  `json:"revisions"`
+	LatestRevisionID string `json:"latest_revision_id,omitempty"`
+	LatestCoverage   string `json:"latest_coverage,omitempty"`
+}
+
+// ListAPISources is a keyset page of the sources of one schedule ordered by id.
+func (d *DB) ListAPISources(ctx context.Context, scheduleID int64, after string, limit int) (rows []APISourceRow, next string, err error) {
+	if after != "" && !apiIDRE.MatchString(after) {
+		return nil, "", ErrAPICursor
+	}
+	n := apiPageLimit(limit)
+	r, err := d.QueryContext(ctx, `SELECT s.source_id, s.source_kind, s.last_seq, COALESCE(v.revision_id, ''), COALESCE(v.coverage, '')
+FROM asm_api_sources s LEFT JOIN asm_api_source_revisions v ON v.schedule_id = s.schedule_id AND v.source_id = s.source_id AND v.seq = s.last_seq
+WHERE s.schedule_id = $1 AND s.source_id > $2 ORDER BY s.source_id LIMIT $3`, scheduleID, after, n+1)
+	if err != nil {
+		return nil, "", err
+	}
+	defer r.Close()
+	for r.Next() {
+		var v APISourceRow
+		if err = r.Scan(&v.ID, &v.Kind, &v.Revisions, &v.LatestRevisionID, &v.LatestCoverage); err != nil {
+			return nil, "", err
+		}
+		rows = append(rows, v)
+	}
+	if err = r.Err(); err != nil {
+		return nil, "", err
+	}
+	if len(rows) > n {
+		rows = rows[:n]
+		next = rows[n-1].ID
+	}
+	return rows, next, nil
+}
+
+// APIInventoryCoverage summarizes the coverage the sources of a schedule reported for their latest revisions. It is what the
+// sources said, not a completeness claim of the store (see the trust note at the top of this file).
+type APIInventoryCoverage struct {
+	// Status is unknown (no source revision), partial (a latest revision is not complete) or latest_revisions_complete.
+	Status     string         `json:"status"`
+	Sources    map[string]int `json:"sources_by_latest_coverage"`
+	Operations int            `json:"operations"`
+	Parameters int            `json:"parameters"`
+}
+
+// APIInventoryCoverageOf returns the coverage summary of one schedule.
+func (d *DB) APIInventoryCoverageOf(ctx context.Context, scheduleID int64) (APIInventoryCoverage, error) {
+	c := APIInventoryCoverage{Status: "unknown", Sources: map[string]int{}}
+	r, err := d.QueryContext(ctx, `SELECT COALESCE(v.coverage, 'none'), count(*)
+FROM asm_api_sources s LEFT JOIN asm_api_source_revisions v ON v.schedule_id = s.schedule_id AND v.source_id = s.source_id AND v.seq = s.last_seq
+WHERE s.schedule_id = $1 GROUP BY 1 ORDER BY 1`, scheduleID)
+	if err != nil {
+		return c, err
+	}
+	defer r.Close()
+	total, complete := 0, 0
+	for r.Next() {
+		var k string
+		var n int
+		if err := r.Scan(&k, &n); err != nil {
+			return c, err
+		}
+		c.Sources[k] = n
+		total += n
+		if k == "complete" {
+			complete = n
+		}
+	}
+	if err := r.Err(); err != nil {
+		return c, err
+	}
+	switch {
+	case total == 0 || total == c.Sources["none"]:
+		c.Status = "unknown"
+	case complete == total:
+		c.Status = "latest_revisions_complete"
+	default:
+		c.Status = "partial"
+	}
+	err = d.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM asm_api_operations WHERE schedule_id = $1), (SELECT count(*) FROM asm_api_parameters WHERE schedule_id = $1)`,
+		scheduleID).Scan(&c.Operations, &c.Parameters)
+	return c, err
+}
+
+// GetAPIOperation returns one operation of one schedule, or ErrAPINotFound.
+func (d *DB) GetAPIOperation(ctx context.Context, scheduleID int64, operationID string) (*APIOperationRow, error) {
+	if !apiDigestRE.MatchString(operationID) {
+		return nil, ErrAPINotFound
+	}
+	var o APIOperationRow
+	err := d.QueryRowContext(ctx, `SELECT operation_id, service_id, COALESCE(origin_id, ''), method, kind, safe_path,
+documented_first_at, documented_last_at, observed_first_at, observed_last_at
+FROM asm_api_operations WHERE schedule_id = $1 AND operation_id = $2`, scheduleID, operationID).
+		Scan(&o.ID, &o.ServiceID, &o.OriginID, &o.Method, &o.Kind, &o.SafePath, &o.DocumentedFirstAt, &o.DocumentedLastAt, &o.ObservedFirstAt, &o.ObservedLastAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrAPINotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &o, nil
+}
+
+// GetAPISourceRevision returns one ledger row of one source of one schedule, or ErrAPINotFound.
+func (d *DB) GetAPISourceRevision(ctx context.Context, scheduleID int64, sourceID, revisionID string) (*APISourceRevisionRow, error) {
+	if !apiIDRE.MatchString(sourceID) || !apiIDRE.MatchString(revisionID) {
+		return nil, ErrAPINotFound
+	}
+	var v APISourceRevisionRow
+	err := d.QueryRowContext(ctx, `SELECT source_id, revision_id, seq, source_kind, fact_kind, scope_revision, parser_revision, policy_revision, coverage,
+operation_count, parameter_count, comparison, COALESCE(baseline_revision_id, ''), run_id, observed_at, details_pruned_at IS NOT NULL
+FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND revision_id = $3`, scheduleID, sourceID, revisionID).
+		Scan(&v.SourceID, &v.RevisionID, &v.Seq, &v.SourceKind, &v.FactKind, &v.ScopeRevision, &v.ParserRevision, &v.PolicyRevision, &v.Coverage,
+			&v.Operations, &v.Parameters, &v.Comparison, &v.BaselineID, &v.RunID, &v.ObservedAt, &v.DetailsPruned)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrAPINotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
+// APISourceExists reports whether the source exists in the schedule.
+func (d *DB) APISourceExists(ctx context.Context, scheduleID int64, sourceID string) (bool, error) {
+	if !apiIDRE.MatchString(sourceID) {
+		return false, nil
+	}
+	var ok bool
+	err := d.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM asm_api_sources WHERE schedule_id = $1 AND source_id = $2)`, scheduleID, sourceID).Scan(&ok)
+	return ok, err
+}
+
+// APIObservationRow is one retained observation of an operation: which source revision listed it and the opaque reference
+// of the restricted evidence (never evidence content). Observations of revisions whose details were pruned are gone.
+type APIObservationRow struct {
+	SourceID    string    `json:"source_id"`
+	RevisionID  string    `json:"revision_id"`
+	FactKind    string    `json:"fact_kind"`
+	EvidenceRef string    `json:"evidence_ref,omitempty"`
+	ObservedAt  time.Time `json:"observed_at"`
+}
+
+// APIObservationCursor is the position after the last observation of a page.
+type APIObservationCursor struct{ SourceID, RevisionID string }
+
+// ListAPIOperationObservations is a keyset page of the retained observations of one operation, ordered by source and revision.
+func (d *DB) ListAPIOperationObservations(ctx context.Context, scheduleID int64, operationID string, after APIObservationCursor, limit int) (rows []APIObservationRow, next *APIObservationCursor, err error) {
+	if (after.SourceID != "" || after.RevisionID != "") && (!apiIDRE.MatchString(after.SourceID) || !apiIDRE.MatchString(after.RevisionID)) {
+		return nil, nil, ErrAPICursor
+	}
+	if !apiDigestRE.MatchString(operationID) {
+		return nil, nil, ErrAPICursor
+	}
+	n := apiPageLimit(limit)
+	r, err := d.QueryContext(ctx, `SELECT source_id, revision_id, fact_kind, evidence_ref, observed_at FROM asm_api_operation_observations
+WHERE schedule_id = $1 AND operation_id = $2 AND (source_id, revision_id) > ($3, $4) ORDER BY source_id, revision_id LIMIT $5`,
+		scheduleID, operationID, after.SourceID, after.RevisionID, n+1)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer r.Close()
+	for r.Next() {
+		var v APIObservationRow
+		if err = r.Scan(&v.SourceID, &v.RevisionID, &v.FactKind, &v.EvidenceRef, &v.ObservedAt); err != nil {
+			return nil, nil, err
+		}
+		rows = append(rows, v)
+	}
+	if err = r.Err(); err != nil {
+		return nil, nil, err
+	}
+	if len(rows) > n {
+		rows = rows[:n]
+		last := rows[n-1]
+		next = &APIObservationCursor{SourceID: last.SourceID, RevisionID: last.RevisionID}
+	}
+	return rows, next, nil
+}
+
+// APIProjectionSelection selects what LoadAPIProjection reads: one operation, one service, or (both empty) the schedule.
+type APIProjectionSelection struct {
+	OperationID string
+	ServiceID   string
+}
+
+// APIProjectionOperationRow is an operation of a projection snapshot with its latest retained evidence reference.
+type APIProjectionOperationRow struct {
+	APIOperationRow
+	SourceID    string // source of the newest retained observation with an evidence reference; "" when none
+	EvidenceRef string
+}
+
+// APIProjectionParameterRow is a parameter of a projection snapshot with its latest retained evidence reference.
+type APIProjectionParameterRow struct {
+	APIParameterRow
+	SourceID    string
+	EvidenceRef string
+}
+
+// APIProjectionSnapshot is a bounded, consistent read of the selected part of one schedule's inventory. Operations and
+// parameters are ordered by id; Truncated says a bound cut them (the first maxOperations/maxParameters by id are kept).
+type APIProjectionSnapshot struct {
+	Origins             []APIOriginRow
+	Operations          []APIProjectionOperationRow
+	Parameters          []APIProjectionParameterRow
+	OperationsTruncated bool
+	ParametersTruncated bool
+}
+
+// LoadAPIProjection reads the selected operations (at most maxOperations), their parameters (at most maxParameters) and the
+// origins they name, in one read-only REPEATABLE READ transaction so the three reads see one state. The evidence of each
+// row is the newest retained observation with a non-empty reference (ties broken by source and revision id).
+func (d *DB) LoadAPIProjection(ctx context.Context, scheduleID int64, sel APIProjectionSelection, maxOperations, maxParameters int) (snap APIProjectionSnapshot, err error) {
+	if sel.OperationID != "" && !apiDigestRE.MatchString(sel.OperationID) || sel.ServiceID != "" && !apiIDRE.MatchString(sel.ServiceID) || maxOperations < 1 || maxParameters < 1 {
+		return snap, ErrAPINotFound
+	}
+	tx, err := d.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return snap, err
+	}
+	defer tx.Rollback()
+	r, err := tx.QueryContext(ctx, `SELECT o.operation_id, o.service_id, COALESCE(o.origin_id, ''), o.method, o.kind, o.safe_path,
+o.documented_first_at, o.documented_last_at, o.observed_first_at, o.observed_last_at, COALESCE(e.source_id, ''), COALESCE(e.evidence_ref, '')
+FROM asm_api_operations o
+LEFT JOIN LATERAL (SELECT b.source_id, b.evidence_ref FROM asm_api_operation_observations b
+  WHERE b.schedule_id = o.schedule_id AND b.operation_id = o.operation_id AND b.evidence_ref <> ''
+  ORDER BY b.observed_at DESC, b.source_id, b.revision_id LIMIT 1) e ON true
+WHERE o.schedule_id = $1 AND ($2 = '' OR o.operation_id = $2) AND ($3 = '' OR o.service_id = $3)
+ORDER BY o.operation_id LIMIT $4`, scheduleID, sel.OperationID, sel.ServiceID, maxOperations+1)
+	if err != nil {
+		return snap, err
+	}
+	for r.Next() {
+		var o APIProjectionOperationRow
+		if err = r.Scan(&o.ID, &o.ServiceID, &o.OriginID, &o.Method, &o.Kind, &o.SafePath, &o.DocumentedFirstAt, &o.DocumentedLastAt,
+			&o.ObservedFirstAt, &o.ObservedLastAt, &o.SourceID, &o.EvidenceRef); err != nil {
+			r.Close()
+			return snap, err
+		}
+		snap.Operations = append(snap.Operations, o)
+	}
+	if err = r.Err(); err != nil {
+		r.Close()
+		return snap, err
+	}
+	r.Close()
+	if len(snap.Operations) > maxOperations {
+		snap.Operations = snap.Operations[:maxOperations]
+		snap.OperationsTruncated = true
+	}
+	if len(snap.Operations) == 0 {
+		return snap, tx.Commit()
+	}
+	opIDs := make([]string, 0, len(snap.Operations))
+	originSet := map[string]bool{}
+	var originIDs []string
+	for _, o := range snap.Operations {
+		opIDs = append(opIDs, o.ID)
+		if o.OriginID != "" && !originSet[o.OriginID] {
+			originSet[o.OriginID] = true
+			originIDs = append(originIDs, o.OriginID)
+		}
+	}
+	pr, err := tx.QueryContext(ctx, `SELECT p.parameter_id, p.operation_id, p.direction, p.response_selector, p.location, p.name, p.media_type, p.body_path,
+p.documented_first_at, p.documented_last_at, p.observed_first_at, p.observed_last_at, COALESCE(e.source_id, ''), COALESCE(e.evidence_ref, '')
+FROM asm_api_parameters p
+LEFT JOIN LATERAL (SELECT b.source_id, b.evidence_ref FROM asm_api_parameter_observations b
+  WHERE b.schedule_id = p.schedule_id AND b.parameter_id = p.parameter_id AND b.evidence_ref <> ''
+  ORDER BY b.observed_at DESC, b.source_id, b.revision_id LIMIT 1) e ON true
+WHERE p.schedule_id = $1 AND p.operation_id = ANY($2) ORDER BY p.parameter_id LIMIT $3`, scheduleID, pqStringArray(opIDs), maxParameters+1)
+	if err != nil {
+		return snap, err
+	}
+	for pr.Next() {
+		var q APIProjectionParameterRow
+		var bp []byte
+		if err = pr.Scan(&q.ID, &q.OperationID, &q.Direction, &q.ResponseSelector, &q.Location, &q.Name, &q.MediaType, &bp,
+			&q.DocumentedFirstAt, &q.DocumentedLastAt, &q.ObservedFirstAt, &q.ObservedLastAt, &q.SourceID, &q.EvidenceRef); err != nil {
+			pr.Close()
+			return snap, err
+		}
+		q.BodyPath = bp
+		snap.Parameters = append(snap.Parameters, q)
+	}
+	if err = pr.Err(); err != nil {
+		pr.Close()
+		return snap, err
+	}
+	pr.Close()
+	if len(snap.Parameters) > maxParameters {
+		snap.Parameters = snap.Parameters[:maxParameters]
+		snap.ParametersTruncated = true
+	}
+	if len(originIDs) > 0 {
+		sort.Strings(originIDs)
+		or, err := tx.QueryContext(ctx, `SELECT origin_id, scheme, host, port, base_path, vhost, first_seen_at, last_seen_at
+FROM asm_api_origins WHERE schedule_id = $1 AND origin_id = ANY($2) ORDER BY origin_id`, scheduleID, pqStringArray(originIDs))
+		if err != nil {
+			return snap, err
+		}
+		for or.Next() {
+			var o APIOriginRow
+			if err = or.Scan(&o.ID, &o.Scheme, &o.Host, &o.Port, &o.BasePath, &o.VHost, &o.FirstSeenAt, &o.LastSeenAt); err != nil {
+				or.Close()
+				return snap, err
+			}
+			snap.Origins = append(snap.Origins, o)
+		}
+		if err = or.Err(); err != nil {
+			or.Close()
+			return snap, err
+		}
+		or.Close()
+	}
+	return snap, tx.Commit()
 }

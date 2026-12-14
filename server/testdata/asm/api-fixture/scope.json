@@ -1,0 +1,6 @@
+{
+  "seed_domains": ["asm-fx.example.test"],
+  "owned_cidrs": ["192.0.2.0/25"],
+  "exclusions": {"domains": ["excluded.asm-fx.example.test"], "ips": ["192.0.2.99"]},
+  "sensitive_paths": ["/v1/items", "/v1/Items", "/v1/items/", "/v1/private", "/v1/admin", "/v1/missing", "/v1/method", "/v1/page"]
+}
