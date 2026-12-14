@@ -6,6 +6,7 @@
 import { classifyHttpFailure, loginPayload } from "@/lib/access";
 import type { ASMArtifact, ASMRun, ASMSchedule, StartRunResult } from "@/lib/asm";
 import { parseStartRun } from "@/lib/asm";
+import { type APIInvList, apiInvPaths } from "@/lib/asm-api-inventory";
 import type { Me } from "@/lib/auth";
 import type { ChatMention } from "@/lib/chat-mentions";
 import { MOCK } from "@/lib/mock/enabled";
@@ -1059,6 +1060,45 @@ export const api = {
         // Keep the status-based message.
       }
       throw new Error(message);
+    }
+    return await r.blob();
+  },
+  // ---- ASM API inventory (issue #324 slice 1 read contract; admin only, schedule-scoped, GET only) ----
+  // The answers are returned raw and checked by parsePage in lib/asm-api-inventory, so a body that is not an inventory
+  // page (the demo's {} for an unknown route) is shown as unavailable, never as an empty inventory.
+  asmApiInvList: (scheduleId: number, list: APIInvList, cursor?: string) =>
+    get<unknown>(apiInvPaths.list(scheduleId, list, cursor)),
+  asmApiInvOperation: (scheduleId: number, op: string, cursor?: string) =>
+    get<unknown>(apiInvPaths.operation(scheduleId, op, cursor)),
+  asmApiInvParameters: (scheduleId: number, op: string, cursor?: string) =>
+    get<unknown>(apiInvPaths.parameters(scheduleId, op, cursor)),
+  asmApiInvRevisions: (scheduleId: number, source: string, cursor?: string) =>
+    get<unknown>(apiInvPaths.revisions(scheduleId, source, cursor)),
+  asmApiInvChanges: (scheduleId: number, source: string, revision: string, cursor?: string) =>
+    get<unknown>(apiInvPaths.changes(scheduleId, source, revision, cursor)),
+  // asmApiInvGraphBlob downloads the graph JSON export of one operation or one service (the stored records only; the
+  // server contacts no target). The body is never rendered, only saved.
+  asmApiInvGraphBlob: async (scheduleId: number, sel: { operation?: string; service?: string }) => {
+    if (MOCK) throw new Error("ASM exports are not available in the demo");
+    const token = getToken();
+    const r = await fetch(`/api${apiInvPaths.graph(scheduleId, sel)}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (r.status === 401) {
+      logoutOnUnauthorized();
+      throw new Error("Unauthorized");
+    }
+    if (!r.ok) {
+      let message = `graph.json: ${r.status}`;
+      try {
+        const payload = (await r.json()) as { error?: unknown };
+        if (typeof payload.error === "string" && payload.error.trim()) message = payload.error.trim();
+      } catch {
+        // Keep the status-based message.
+      }
+      const error = new Error(message) as Error & { status?: number };
+      error.status = r.status;
+      throw error;
     }
     return await r.blob();
   },
