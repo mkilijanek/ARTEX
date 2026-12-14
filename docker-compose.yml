@@ -100,6 +100,10 @@ services:
       ARTEX_INTENT_BUDGET_TOKENS: ${ARTEX_INTENT_BUDGET_TOKENS:-}
       ARTEX_INTENT_BUDGET_TURNS: ${ARTEX_INTENT_BUDGET_TURNS:-}
       ARTEX_INTENT_BUDGET_TOOL_CALLS: ${ARTEX_INTENT_BUDGET_TOOL_CALLS:-}
+      # ASM port scans (ADR 0018 section 14): empty means the code's default (parallel scans from the schedule's
+      # rate limits, filtered-host probe 16). See .env.example.
+      ARTEX_ASM_PARALLEL_SCANS: ${ARTEX_ASM_PARALLEL_SCANS:-}
+      ARTEX_ASM_FILTERED_PROBE: ${ARTEX_ASM_FILTERED_PROBE:-}
       # Detection validation backend (issue 90), off unless ARTEX_DETECT_VALIDATION=1 and the four credential
       # values (or ARTEX_DETECT_CREDENTIALS_FILE) are set. Read once at startup and removed from the environment.
       # See docs/detection-validation.md.

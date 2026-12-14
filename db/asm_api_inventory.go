@@ -32,6 +32,11 @@ import (
 //   - A row is never deleted or hidden because a later revision does not list it. documented_removed is history in the
 //     revision's change list (only between complete revisions of one specification, by asm.DiffAPIRevision), not a mutation
 //     of the operation.
+//   - Baselines (#422). A specification revision is compared with the latest complete revision of the source. An
+//     observation revision (a scan, always partial) is compared with what the source already knew (loadAPIObservedKnowledge:
+//     the newest earlier partial or complete revision of another run as the recorded baseline, the observed inventory as
+//     its membership) and records additions only, never a removal; the first run of a source records none. The ledger row stores the comparison and the baseline. Stored revisions
+//     are never recomputed.
 //   - Documented (specification) and observed (scan) facts are separate columns and separate revisions.
 //   - Schema claims (migration 5013, issue #323) are part of the revision: they are in its digest (only when present, see
 //     apiRevisionDigestInput), stored with it in the same transaction and pruned with its details (asm_api_schema.go).
@@ -392,8 +397,8 @@ func mapAPIError(err error) error {
 	return err
 }
 
-// IngestAPIRevision stores one source revision, its membership, observations and the changes against the latest complete
-// revision of the same source, in one transaction. See the contract at the top of this file.
+// IngestAPIRevision stores one source revision, its membership, observations and the changes against the baseline of the
+// same source (the contract at the top of this file says which), in one transaction.
 func (d *DB) IngestAPIRevision(ctx context.Context, in APIRevisionInput) (APIIngestResult, error) {
 	return d.ingestAPIRevision(ctx, in, apiIngestOptions{})
 }
@@ -498,7 +503,19 @@ ON CONFLICT DO NOTHING`, in.ScheduleID, in.SourceID, in.SourceKind); err != nil 
 			return res, err
 		}
 	}
-	prev, err := loadAPIBaseline(ctx, tx, in.ScheduleID, in.SourceID)
+	// The baseline (#422, ADR 0021 2.3). A specification is compared with its latest complete revision, and that revision
+	// also anchors its schema claim diff. An observation source (a scan, always partial) is compared with what it already
+	// knew: loadAPIObservedKnowledge, read before this revision writes the inventory. Its schema claim diff keeps the
+	// anchor of #409 (the newest earlier kept revision).
+	var prev, schemaPrev *asm.APIRevision
+	if p.fact == asm.APISchemaFactObserved {
+		if prev, err = loadAPIObservedKnowledge(ctx, tx, p.rev, in.RevisionID, in.RunID); err == nil {
+			schemaPrev, err = loadAPIObservedAnchor(ctx, tx, in.ScheduleID, in.SourceID, in.RevisionID)
+		}
+	} else {
+		prev, err = loadAPIBaseline(ctx, tx, in.ScheduleID, in.SourceID)
+		schemaPrev = prev
+	}
 	if err != nil {
 		return res, err
 	}
@@ -537,16 +554,6 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $
 	}
 	// The schema claims and their changes are written in the same transaction, after the parameter observations that
 	// their foreign key names.
-	schemaPrev := prev
-	if schemaPrev == nil && p.fact == asm.APISchemaFactObserved && len(p.claims) > 0 {
-		// An observation source that never had a complete revision (a scan is always partial) still records the growth of
-		// its observed type unions: the field-level diff is anchored on the newest earlier revision of the source whose
-		// details are kept. Observed changes are additive only, so a partial anchor never turns absence into removal; the
-		// membership diff above keeps its complete-only baseline.
-		if schemaPrev, err = loadAPIObservedAnchor(ctx, tx, in.ScheduleID, in.SourceID, in.RevisionID); err != nil {
-			return res, err
-		}
-	}
 	schemaDiff, err := p.diffSchema(ctx, tx, schemaPrev)
 	if err != nil {
 		return res, err
@@ -582,12 +589,85 @@ func loadAPIBaseline(ctx context.Context, tx *sql.Tx, schedule int64, source str
 FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND coverage = 'complete' ORDER BY seq DESC LIMIT 1`)
 }
 
-// loadAPIObservedAnchor rebuilds the newest partial revision of the source other than exclude whose details are kept,
-// or nil. It anchors the field-level diff of an observation source that has no complete revision (see the caller).
+// loadAPIObservedAnchor rebuilds the newest revision of the source other than exclude with partial or complete coverage
+// whose details are kept, or nil. It anchors the schema claim diff of an observation source (#409); failed and not tested
+// revisions hold no membership and are never an anchor.
 func loadAPIObservedAnchor(ctx context.Context, tx *sql.Tx, schedule int64, source, exclude string) (*asm.APIRevision, error) {
 	return loadAPIRevision(ctx, tx, schedule, source, `SELECT revision_id, source_kind, scope_revision, parser_revision, policy_revision, coverage, details_pruned_at
-FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND revision_id <> $3 AND coverage = 'partial' AND details_pruned_at IS NULL
+FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND revision_id <> $3 AND coverage IN ('partial', 'complete') AND details_pruned_at IS NULL
 ORDER BY seq DESC LIMIT 1`, exclude)
+}
+
+// loadAPIObservedKnowledge is the membership baseline of an observation revision cur of run (#422): what the source already
+// knew before it. A scan writes one revision per observed operation, so its newest earlier revision is usually another
+// operation; comparing with that one revision would report every operation as added. The baseline is therefore:
+//   - the identity (revision id, scope, parser and policy revision, coverage) of the newest earlier revision of the source
+//     with partial or complete coverage from ANOTHER run (or without a run), whatever the retention did to its details.
+//     There is none in the first run of a source: every revision of that run is initial and records no change, since
+//     what a first run observes is first observed, not changed;
+//   - as membership, the operations and parameters of cur that the inventory already holds as observed. The inventory
+//     rows are never pruned, so the comparison survives the retention of the details. It is read before cur writes the
+//     inventory, under the schedule lock.
+//
+// Against it asm.DiffAPIRevision records exactly the operations and parameters observed for the first time since the
+// earlier runs, each once (a later revision of the same run already finds it in the inventory), and never a removal (an item not observed again is not in cur and stays in the inventory). An observed operation belongs to one
+// origin (writeInventory refuses another), and a scan source is per origin, so "first observed" is first observed by the
+// source.
+func loadAPIObservedKnowledge(ctx context.Context, tx *sql.Tx, cur asm.APIRevision, exclude string, run *int64) (*asm.APIRevision, error) {
+	v := asm.APIRevision{ScheduleID: cur.ScheduleID, SourceID: cur.SourceID}
+	err := tx.QueryRowContext(ctx, `SELECT revision_id, source_kind, scope_revision, parser_revision, policy_revision, coverage
+FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND revision_id <> $3 AND coverage IN ('partial', 'complete')
+  AND ($4::bigint IS NULL OR run_id IS DISTINCT FROM $4::bigint)
+ORDER BY seq DESC LIMIT 1`, cur.ScheduleID, cur.SourceID, exclude, run).
+		Scan(&v.RevisionID, &v.SourceKind, &v.ScopeRevision, &v.ParserRevision, &v.PolicyRevision, &v.Coverage)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(cur.Operations) == 0 {
+		return &v, nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT operation_id FROM asm_api_operations
+WHERE schedule_id = $1 AND operation_id = ANY($2::text[]) AND observed_first_at IS NOT NULL ORDER BY operation_id`, cur.ScheduleID, pqStringArray(cur.Operations))
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		v.Operations = append(v.Operations, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	if len(cur.Parameters) == 0 {
+		return &v, nil
+	}
+	ids := make([]string, len(cur.Parameters))
+	for i, q := range cur.Parameters {
+		ids[i] = q.ID
+	}
+	prows, err := tx.QueryContext(ctx, `SELECT parameter_id, operation_id FROM asm_api_parameters
+WHERE schedule_id = $1 AND parameter_id = ANY($2::text[]) AND observed_first_at IS NOT NULL ORDER BY parameter_id`, cur.ScheduleID, pqStringArray(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer prows.Close()
+	for prows.Next() {
+		var q asm.APIRevisionParameter
+		if err := prows.Scan(&q.ID, &q.OperationID); err != nil {
+			return nil, err
+		}
+		v.Parameters = append(v.Parameters, q)
+	}
+	return &v, prows.Err()
 }
 
 // loadAPIRevision rebuilds the revision the query selects (schedule and source are $1 and $2) with its membership.
@@ -838,26 +918,62 @@ type APIParameterRow struct {
 
 // APISourceRevisionRow is one entry of the revision ledger.
 type APISourceRevisionRow struct {
-	SourceID       string    `json:"source_id"`
-	RevisionID     string    `json:"revision_id"`
-	Seq            int64     `json:"seq"`
-	SourceKind     string    `json:"source_kind"`
-	FactKind       string    `json:"fact_kind"`
-	ScopeRevision  string    `json:"scope_revision"`
-	ParserRevision string    `json:"parser_revision"`
-	PolicyRevision string    `json:"policy_revision"`
-	Coverage       string    `json:"coverage"`
-	PartialReason  string    `json:"partial_reason,omitempty"` // "" when none was recorded (always for a complete revision)
-	Operations     int       `json:"operations"`
-	Parameters     int       `json:"parameters"`
-	Comparison     string    `json:"comparison"`
-	BaselineID     string    `json:"baseline_revision_id,omitempty"`
-	RunID          *int64    `json:"run_id,omitempty"`
-	ObservedAt     time.Time `json:"observed_at"`
+	SourceID       string `json:"source_id"`
+	RevisionID     string `json:"revision_id"`
+	Seq            int64  `json:"seq"`
+	SourceKind     string `json:"source_kind"`
+	FactKind       string `json:"fact_kind"`
+	ScopeRevision  string `json:"scope_revision"`
+	ParserRevision string `json:"parser_revision"`
+	PolicyRevision string `json:"policy_revision"`
+	Coverage       string `json:"coverage"`
+	PartialReason  string `json:"partial_reason,omitempty"` // "" when none was recorded (always for a complete revision)
+	Operations     int    `json:"operations"`
+	Parameters     int    `json:"parameters"`
+	Comparison     string `json:"comparison"`
+	BaselineID     string `json:"baseline_revision_id,omitempty"`
+	// BaselineCoverage is the coverage of the baseline revision ("partial" means only additions were recorded) and
+	// BaselineDetailsPruned says the retention has since removed its details. Both are read from the ledger row of the
+	// baseline; empty/false without a baseline.
+	BaselineCoverage      string    `json:"baseline_coverage,omitempty"`
+	BaselineDetailsPruned bool      `json:"baseline_details_pruned,omitempty"`
+	RunID                 *int64    `json:"run_id,omitempty"`
+	ObservedAt            time.Time `json:"observed_at"`
 	// DetailsPruned: the observations and changes of the revision were removed by the retention. The ledger row (and so
 	// the identity and digest of the revision) remains; an empty change list of such a revision means "unknown".
 	DetailsPruned bool `json:"details_pruned"`
 }
+
+// ChangesStatus says what the change list of the revision means, so that an empty list is never read as "nothing changed"
+// when no comparison was possible (#422):
+//   - recorded: the revision was compared with its baseline; the list is every recorded change.
+//   - unknown_details_pruned: the retention removed the details of the revision; its changes are unknown.
+//   - no_baseline: there was no baseline to compare with (the first revision of the source, or a revision stored before
+//     #422 that was not compared; stored history is never recomputed).
+//   - incomparable: the baseline was not comparable (other scope, parser or policy revision, failed or not tested
+//     coverage, a partial specification baseline); nothing was compared.
+//
+// That the retention later removed the details of the baseline does not change the recorded list; the row says it in
+// baseline_details_pruned.
+func (v APISourceRevisionRow) ChangesStatus() string {
+	switch {
+	case v.DetailsPruned:
+		return "unknown_details_pruned"
+	case v.Comparison == "compared":
+		return "recorded"
+	case v.Comparison == "initial":
+		return "no_baseline"
+	}
+	return "incomparable"
+}
+
+// apiBaselineJoin and apiBaselineColumns read the ledger row of the baseline of a revision r (aliased b): its coverage and
+// whether its details were pruned.
+const (
+	apiBaselineJoin = `LEFT JOIN asm_api_source_revisions b ON b.schedule_id = r.schedule_id AND b.source_id = r.source_id
+  AND b.revision_id = r.baseline_revision_id`
+	apiBaselineColumns = `COALESCE(b.coverage, ''), COALESCE(b.details_pruned_at IS NOT NULL, false)`
+)
 
 func apiPageLimit(limit int) int {
 	if limit <= 0 {
@@ -952,9 +1068,9 @@ func (d *DB) ListAPISourceRevisions(ctx context.Context, scheduleID int64, sourc
 		beforeSeq = 1<<62 - 1
 	}
 	n := apiPageLimit(limit)
-	r, err := d.QueryContext(ctx, `SELECT source_id, revision_id, seq, source_kind, fact_kind, scope_revision, parser_revision, policy_revision, coverage, partial_reason,
-operation_count, parameter_count, comparison, COALESCE(baseline_revision_id, ''), run_id, observed_at, details_pruned_at IS NOT NULL
-FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND seq < $3 ORDER BY seq DESC LIMIT $4`, scheduleID, sourceID, beforeSeq, n+1)
+	r, err := d.QueryContext(ctx, `SELECT r.source_id, r.revision_id, r.seq, r.source_kind, r.fact_kind, r.scope_revision, r.parser_revision, r.policy_revision, r.coverage, r.partial_reason,
+r.operation_count, r.parameter_count, r.comparison, COALESCE(r.baseline_revision_id, ''), r.run_id, r.observed_at, r.details_pruned_at IS NOT NULL, `+apiBaselineColumns+`
+FROM asm_api_source_revisions r `+apiBaselineJoin+` WHERE r.schedule_id = $1 AND r.source_id = $2 AND r.seq < $3 ORDER BY r.seq DESC LIMIT $4`, scheduleID, sourceID, beforeSeq, n+1)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -962,7 +1078,8 @@ FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND seq 
 	for r.Next() {
 		var v APISourceRevisionRow
 		if err = r.Scan(&v.SourceID, &v.RevisionID, &v.Seq, &v.SourceKind, &v.FactKind, &v.ScopeRevision, &v.ParserRevision, &v.PolicyRevision, &v.Coverage, &v.PartialReason,
-			&v.Operations, &v.Parameters, &v.Comparison, &v.BaselineID, &v.RunID, &v.ObservedAt, &v.DetailsPruned); err != nil {
+			&v.Operations, &v.Parameters, &v.Comparison, &v.BaselineID, &v.RunID, &v.ObservedAt, &v.DetailsPruned,
+			&v.BaselineCoverage, &v.BaselineDetailsPruned); err != nil {
 			return nil, 0, err
 		}
 		rows = append(rows, v)
@@ -1204,11 +1321,12 @@ func (d *DB) GetAPISourceRevision(ctx context.Context, scheduleID int64, sourceI
 		return nil, ErrAPINotFound
 	}
 	var v APISourceRevisionRow
-	err := d.QueryRowContext(ctx, `SELECT source_id, revision_id, seq, source_kind, fact_kind, scope_revision, parser_revision, policy_revision, coverage,
-operation_count, parameter_count, comparison, COALESCE(baseline_revision_id, ''), run_id, observed_at, details_pruned_at IS NOT NULL
-FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND revision_id = $3`, scheduleID, sourceID, revisionID).
+	err := d.QueryRowContext(ctx, `SELECT r.source_id, r.revision_id, r.seq, r.source_kind, r.fact_kind, r.scope_revision, r.parser_revision, r.policy_revision, r.coverage,
+r.operation_count, r.parameter_count, r.comparison, COALESCE(r.baseline_revision_id, ''), r.run_id, r.observed_at, r.details_pruned_at IS NOT NULL, `+apiBaselineColumns+`
+FROM asm_api_source_revisions r `+apiBaselineJoin+` WHERE r.schedule_id = $1 AND r.source_id = $2 AND r.revision_id = $3`, scheduleID, sourceID, revisionID).
 		Scan(&v.SourceID, &v.RevisionID, &v.Seq, &v.SourceKind, &v.FactKind, &v.ScopeRevision, &v.ParserRevision, &v.PolicyRevision, &v.Coverage,
-			&v.Operations, &v.Parameters, &v.Comparison, &v.BaselineID, &v.RunID, &v.ObservedAt, &v.DetailsPruned)
+			&v.Operations, &v.Parameters, &v.Comparison, &v.BaselineID, &v.RunID, &v.ObservedAt, &v.DetailsPruned,
+			&v.BaselineCoverage, &v.BaselineDetailsPruned)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrAPINotFound
 	}

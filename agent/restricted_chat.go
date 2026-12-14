@@ -14,6 +14,7 @@ import (
 	"github.com/mkilijanek/Norma/permission"
 	actool "github.com/mkilijanek/Norma/tool"
 	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/sandbox"
 )
 
 // A restricted tool profile (issue 89) is a code-owned tool list for one conversation agent key. A conversation
@@ -100,6 +101,26 @@ func restrictedTools(agentKey string, p RestrictedProfile) ([]actool.CoreTool, e
 		return nil, fmt.Errorf("restricted tool profile of %q: %w", agentKey, err)
 	}
 	return tools, nil
+}
+
+// RestrictedSessionTools returns the tool list a restricted chat session of agentKey is built with: the profile's tools
+// after the panic guard, the capability profile of the chat role and, when isolation is on, the file-tool wrapper, the
+// same steps chatRestricted and newSession apply. It is the read-only view the contract tests use (#337: which tools
+// Norma may run concurrently); it builds no session.
+func RestrictedSessionTools(agentKey string) ([]actool.CoreTool, error) {
+	p, ok := restrictedProfile(agentKey)
+	if !ok {
+		return nil, fmt.Errorf("agent %q has no restricted tool profile", agentKey)
+	}
+	tools, err := restrictedTools(agentKey, p)
+	if err != nil {
+		return nil, err
+	}
+	kept, _, _ := applyCapabilityProfile(profileForRole(resolveRole(SessionInfo{Kind: "chat"})), tools, nil)
+	if sandbox.Current().On() {
+		kept = isolateSessionTools(kept)
+	}
+	return kept, nil
 }
 
 func toolNames(tools []actool.CoreTool) []string {

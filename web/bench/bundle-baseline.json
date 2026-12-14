@@ -30,6 +30,7 @@
     "/system/agents": 464352,
     "/system/agents/detail": 460213,
     "/system/asm": 414222,
+    "/system/asm/apis": 416744,
     "/system/asm/run": 407495,
     "/system/chat-bridge": 412616,
     "/system/intercept": 414082,
