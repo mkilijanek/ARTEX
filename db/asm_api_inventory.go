@@ -32,7 +32,9 @@ import (
 //   - A row is never deleted or hidden because a later revision does not list it. documented_removed is history in the
 //     revision's change list (only between complete revisions of one specification, by asm.DiffAPIRevision), not a mutation
 //     of the operation.
-//   - Baselines (#422). A specification revision is compared with the latest complete revision of the source. An
+//   - Baselines (#422). A specification revision is compared with the latest complete revision of the source; one that has
+//     none (an offline import is always partial, #323 G2) records its previous revision as the baseline, against which the
+//     membership is incomparable and the documented schema claims are compared (loadAPIDocumentedAnchor). An
 //     observation revision (a scan, always partial) is compared with what the source already knew (loadAPIObservedKnowledge:
 //     the newest earlier partial or complete revision of another run as the recorded baseline, the observed inventory as
 //     its membership) and records additions only, never a removal; the first run of a source records none. The ledger row stores the comparison and the baseline. Stored revisions
@@ -515,6 +517,24 @@ ON CONFLICT DO NOTHING`, in.ScheduleID, in.SourceID, in.SourceKind); err != nil 
 	} else {
 		prev, err = loadAPIBaseline(ctx, tx, in.ScheduleID, in.SourceID)
 		schemaPrev = prev
+		if err == nil && prev == nil {
+			// A specification without a complete revision (an offline import is always partial, #323 G2): its previous
+			// revision is the recorded baseline, against which the membership is incomparable (a partial specification
+			// proves no removal) and the documented claims are compared (additions only, #314 A11). The claims
+			// are compared only when both revisions carry claims: a revision without any (stored before claims were
+			// carried, or over the claim limit) says nothing about them, and comparing with it would invent changes.
+			var last *asm.APIRevision
+			if last, err = loadAPIDocumentedAnchor(ctx, tx, in.ScheduleID, in.SourceID, in.RevisionID); err == nil && last != nil {
+				prev = last
+				var has bool
+				if len(p.claims) > 0 {
+					has, err = apiRevisionHasClaims(ctx, tx, in.ScheduleID, in.SourceID, last.RevisionID)
+				}
+				if has {
+					schemaPrev = last
+				}
+			}
+		}
 	}
 	if err != nil {
 		return res, err
@@ -596,6 +616,24 @@ func loadAPIObservedAnchor(ctx context.Context, tx *sql.Tx, schedule int64, sour
 	return loadAPIRevision(ctx, tx, schedule, source, `SELECT revision_id, source_kind, scope_revision, parser_revision, policy_revision, coverage, details_pruned_at
 FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND revision_id <> $3 AND coverage IN ('partial', 'complete') AND details_pruned_at IS NULL
 ORDER BY seq DESC LIMIT 1`, exclude)
+}
+
+// loadAPIDocumentedAnchor rebuilds the newest revision of a specification source other than exclude with partial or
+// complete coverage, or nil when there is none or the retention removed its details (an older revision is never taken
+// instead: it is not the document the new one replaces). It is the baseline of a specification that has no complete
+// revision (#323 G2).
+func loadAPIDocumentedAnchor(ctx context.Context, tx *sql.Tx, schedule int64, source, exclude string) (*asm.APIRevision, error) {
+	return loadAPIRevision(ctx, tx, schedule, source, `SELECT revision_id, source_kind, scope_revision, parser_revision, policy_revision, coverage, details_pruned_at
+FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND details_pruned_at IS NULL AND seq = (
+  SELECT max(seq) FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND revision_id <> $3 AND coverage IN ('partial', 'complete'))`, exclude)
+}
+
+// apiRevisionHasClaims reports whether the revision stored any schema claim.
+func apiRevisionHasClaims(ctx context.Context, tx *sql.Tx, schedule int64, source, revision string) (bool, error) {
+	var ok bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM asm_api_schema_claims WHERE schedule_id = $1 AND source_id = $2 AND revision_id = $3)`,
+		schedule, source, revision).Scan(&ok)
+	return ok, err
 }
 
 // loadAPIObservedKnowledge is the membership baseline of an observation revision cur of run (#422): what the source already
@@ -951,7 +989,9 @@ type APISourceRevisionRow struct {
 //   - no_baseline: there was no baseline to compare with (the first revision of the source, or a revision stored before
 //     #422 that was not compared; stored history is never recomputed).
 //   - incomparable: the baseline was not comparable (other scope, parser or policy revision, failed or not tested
-//     coverage, a partial specification baseline); nothing was compared.
+//     coverage, a partial specification baseline); no membership was compared. The status describes the membership
+//     changes only: the schema claims of a specification without a complete revision are still compared with its
+//     partial baseline (#323 G2) and recorded in asm_api_claim_changes.
 //
 // That the retention later removed the details of the baseline does not change the recorded list; the row says it in
 // baseline_details_pruned.
