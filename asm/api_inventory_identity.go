@@ -47,22 +47,22 @@ type APIPathSegment struct {
 // constructor does not authorize requests or infer ownership.
 type APIOriginIdentity struct {
 	ScheduleID int64
-	Scheme string
-	Host string
-	Port int // zero means scheme default
-	BasePath string // explicitly known application context, empty means root
-	VHost string // optional separately established virtual host
+	Scheme     string
+	Host       string
+	Port       int    // zero means scheme default
+	BasePath   string // explicitly known application context, empty means root
+	VHost      string // optional separately established virtual host
 }
 
 type APIOrigin struct {
-	ID string `json:"id"`
-	ScheduleID int64 `json:"schedule_id"`
-	Scheme string `json:"scheme"`
-	Host string `json:"host"`
-	Port int `json:"port"`
-	BasePath string `json:"base_path"`
-	VHost string `json:"vhost,omitempty"`
-	URL string `json:"url"`
+	ID         string `json:"id"`
+	ScheduleID int64  `json:"schedule_id"`
+	Scheme     string `json:"scheme"`
+	Host       string `json:"host"`
+	Port       int    `json:"port"`
+	BasePath   string `json:"base_path"`
+	VHost      string `json:"vhost,omitempty"`
+	URL        string `json:"url"`
 }
 
 func NewAPIOrigin(v APIOriginIdentity) (APIOrigin, error) {
@@ -113,14 +113,14 @@ func NewAPIOrigin(v APIOriginIdentity) (APIOrigin, error) {
 }
 
 type APIParameterIdentity struct {
-	ScheduleID  int64
-	OperationID string
-	Direction   string // request or response
+	ScheduleID       int64
+	OperationID      string
+	Direction        string // request or response
 	ResponseSelector string // response only: 100..599, 1XX..5XX, default or unknown
-	Location    string // path, query, header, cookie or body
-	Name        string // non-body parameter name
-	MediaType   string // body only
-	BodyPath    []APIPathSegment
+	Location         string // path, query, header, cookie or body
+	Name             string // non-body parameter name
+	MediaType        string // body only
+	BodyPath         []APIPathSegment
 }
 
 func apiSafeText(s string, max int) bool {

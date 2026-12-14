@@ -35,9 +35,14 @@ All notable changes to this project are documented in this file. The format is b
   never a raw value, body or specification text. Drop recipe `rollback-drop-5012.sql`; see `docs/schema-upgrade.md`.
 - `db/asm_api_inventory.go` is the storage layer only (no route, no network access): one-transaction ingest of an
   `asm.APIRevision`, exact replay is a no-op, the same revision id with other content is rejected, concurrent revisions
-  of a source are serialized by a row lock, first/last seen only move outwards, the changes of `asm.DiffAPIRevision` are
-  stored with the revision, a scan or an incomplete import never removes an operation, retention keeps the newest
-  revisions per source and the latest complete one, and the reads are scoped keyset pages.
+  of a schedule are serialized by a per-schedule advisory lock then a source row lock (fixed order; deadlock/serialization
+  aborts are retried 3 times, then `ErrAPIIngestAborted`), the per-schedule limits (50000 operations, 500000 parameters)
+  are exact under parallel ingest, first/last seen only move outwards, the changes of `asm.DiffAPIRevision` are stored
+  with the revision, a scan or an incomplete import never removes an operation, and the reads are scoped keyset pages.
+  Retention prunes only the details (observations, changes) of old revisions; the compact ledger row (id, digest,
+  coverage, scope/parser/policy revision) survives with its own limit of 10000 revisions per source (`ErrAPILedgerFull`),
+  so a replay of a pruned revision is still a no-op and never a new revision. The repository does not authorize sources or
+  verify completeness; the caller does. The fault hook and the limits are injected per call, not through package state.
 
 ### Fixed: queued automatic detection runs no longer start after the trigger is switched off (issue 92, part of epic 87)
 

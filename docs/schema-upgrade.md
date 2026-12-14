@@ -628,10 +628,35 @@ The tables hold sanitized identity metadata and opaque evidence references only.
   constraints and indexes plus the index on `asm_runs` (85 tables).
 - **Scope.** Every primary key starts with `schedule_id`; every foreign key between the tables is composite. Deleting a
   schedule cascades through all of them. Deleting a run clears the run reference of its revisions only.
-- **Retention.** The ingest keeps the newest 100 revisions per source and the latest complete one (the baseline of the
-  comparison); the observations and changes of a pruned revision go with it. Operations and parameters are never removed:
-  absence from a scan or an incomplete import is not removal. A revision that was pruned and is delivered again is stored as
-  a new revision.
+- **Retention and replay.** Two layers with two bounds. The *details* of a revision (its operation and parameter
+  observations and its change list) are kept for the newest 100 revisions per source and for the latest complete one (the
+  baseline of the comparison); older details are deleted and the ledger row is stamped `details_pruned_at`. The *ledger
+  row* (`asm_api_source_revisions`: revision id, digest, coverage, scope/parser/policy revision, counts, sequence)
+  **survives** the retention of the details and is removed only with its source or schedule. The ledger has its own
+  documented limit, `APILedgerMaxRevisions` = 10000 revisions per source: the 10001st new revision id is refused with
+  `ErrAPILedgerFull` (an identity is never forgotten to make room; the operator starts a new source id). A row costs a few
+  hundred bytes. Consequence for idempotency: a replay of a revision whose details were pruned finds its ledger row and is an
+  exact-replay **no-op** (same sequence, `Replay` and `DetailsPruned` set, no row written, `last_seq` unchanged); the same
+  revision id with another digest, coverage or origin is `ErrAPIRevisionConflict`. A revision is **never** stored again as a
+  new revision. A replay does not restore pruned details. The digest (`api-revision/v2`) covers the source kind, scope,
+  parser and policy revision, coverage, the operations with their origin and the parameters with their operation; evidence
+  references and the observation time are not content. Operations and parameters are never removed: absence from a scan or an
+  incomplete import is not removal.
+- **Concurrency.** Default READ COMMITTED with explicit locks. Fixed lock order: the per-schedule advisory lock
+  `pg_advisory_xact_lock(0x4150494e, schedule_id)`, then the `asm_api_sources` row `FOR UPDATE`, then the inventory rows.
+  The schedule lock serializes the ingests of one schedule (the per-schedule limits of 50000 operations and 500000
+  parameters are therefore exact; two sources of one schedule cannot both pass the check) and removes upsert deadlocks
+  between sources; other schedules do not wait. A transaction the database aborts as a deadlock (40P01) or a serialization
+  failure (40001) is repeated as a whole at most 3 times (the ingest is idempotent per revision) and then fails with
+  `ErrAPIIngestAborted`, with nothing written; a canceled context is never retried. Conflicts are explicit errors:
+  `ErrAPIRevisionConflict` (same id, other content; an operation under another origin; another source kind),
+  `ErrAPIInventoryLimit`, `ErrAPILedgerFull`.
+- **Trust contract.** The repository is not an authority for authorization or completeness. It stores a sanitized revision
+  that an already authorized caller hands it; it does not know whether the source or the scope revision is authorized for the
+  schedule, and it takes `coverage` as claimed. A successful ingest means "stored", never "authorized" or "complete". It does
+  enforce structure, sanitization and schedule isolation (identities of another schedule are refused, foreign keys are
+  composite). Documented by `TestAPIInventoryRepositoryIsNotAnAuthorizationOrCompletenessAuthority`.
+- **Reads.** Keyset pages only (`WHERE key > cursor ORDER BY key LIMIT n`, page size at most 200, no OFFSET).
 - **Archive.** The tables are not part of a task archive.
 - **Drop recipe (destructive for the API inventory).** `db/testdata/upgrade/rollback-drop-5012.sql` acts only when `5012` is
   the newest fork migration under its shipped name and drops the eight tables, the index and the ledger row in one

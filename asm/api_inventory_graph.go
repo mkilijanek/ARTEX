@@ -1,0 +1,200 @@
+package asm
+
+import (
+	"encoding/json"
+	"errors"
+	"sort"
+)
+
+const apiProjectionMaxOperations = 2000
+const apiProjectionMaxParameters = 20000
+const apiProjectionMaxBytes = 16 << 20
+
+// APIProjectionInput is a single authorized schedule snapshot of reviewed
+// metadata. Every record must already have been scope/ACL and redaction checked
+// by the caller. This is not a storage, discovery or authorization API.
+type APIProjectionInput struct {
+	ScheduleID int64
+	Origins    []APIOrigin
+	Operations []APIProjectionOperation
+	Parameters []APIProjectionParameter
+}
+
+type APIProjectionOperation struct {
+	Identity   APIOperationIdentity
+	SourceID   string
+	EvidenceID string
+}
+
+type APIProjectionParameter struct {
+	Identity   APIParameterIdentity
+	SourceID   string
+	EvidenceID string
+}
+
+type APIGraphNode struct {
+	ID        string                  `json:"id"`
+	Kind      string                  `json:"kind"`
+	Origin    *APIOrigin              `json:"origin,omitempty"`
+	Operation *APIProjectionOperation `json:"operation,omitempty"`
+	Parameter *APIProjectionParameter `json:"parameter,omitempty"`
+}
+
+type APIGraphEdge struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+	Kind string `json:"kind"`
+}
+
+type APIInventoryGraph struct {
+	Schema     string         `json:"schema"`
+	ScheduleID int64          `json:"schedule_id"`
+	Partial    bool           `json:"partial"`
+	Nodes      []APIGraphNode `json:"nodes"`
+	Edges      []APIGraphEdge `json:"edges"`
+}
+
+func apiProjectionError() error { return errors.New("invalid or oversized API inventory projection") }
+
+func apiProjectionOrigin(v APIOrigin) bool {
+	canonical, err := NewAPIOrigin(APIOriginIdentity{ScheduleID: v.ScheduleID, Scheme: v.Scheme,
+		Host: v.Host, Port: v.Port, BasePath: v.BasePath, VHost: v.VHost})
+	return err == nil && canonical == v
+}
+
+func apiProjectionSource(source, evidence string) bool {
+	return apiOpaqueID(source) && apiOpaqueID(evidence)
+}
+
+// BuildAPIInventoryGraph returns a deterministic structural projection. A selected
+// operation includes its origin and all supplied parameters, not just visible
+// UI nodes. This initial projection deliberately marks coverage partial: it
+// cannot establish complete discovery or verify provenance on its own.
+// Empty selectedOperation returns the whole supplied authorized snapshot.
+func BuildAPIInventoryGraph(in APIProjectionInput, selectedOperation string) (APIInventoryGraph, error) {
+	if in.ScheduleID <= 0 || len(in.Origins) > apiProjectionMaxOperations ||
+		len(in.Operations) > apiProjectionMaxOperations || len(in.Parameters) > apiProjectionMaxParameters {
+		return APIInventoryGraph{}, apiProjectionError()
+	}
+	g := APIInventoryGraph{Schema: "artex-api-graph/1", ScheduleID: in.ScheduleID, Partial: true,
+		Nodes: []APIGraphNode{}, Edges: []APIGraphEdge{}}
+	origins := make(map[string]APIOrigin)
+	ops := make(map[string]APIProjectionOperation)
+	params := make(map[string]APIProjectionParameter)
+	for _, o := range in.Origins {
+		if o.ScheduleID != in.ScheduleID || !apiProjectionOrigin(o) {
+			return APIInventoryGraph{}, apiProjectionError()
+		}
+		if _, exists := origins[o.ID]; exists {
+			return APIInventoryGraph{}, apiProjectionError()
+		}
+		origins[o.ID] = o
+	}
+	for _, o := range in.Operations {
+		id, err := APIOperationKey(o.Identity)
+		if err != nil || o.Identity.ScheduleID != in.ScheduleID ||
+			!apiProjectionSource(o.SourceID, o.EvidenceID) {
+			return APIInventoryGraph{}, apiProjectionError()
+		}
+		if _, exists := origins[o.Identity.ServiceID]; !exists {
+			return APIInventoryGraph{}, apiProjectionError()
+		}
+		if _, exists := ops[id]; exists {
+			return APIInventoryGraph{}, apiProjectionError()
+		}
+		ops[id] = o
+	}
+	for _, p := range in.Parameters {
+		id, err := APIParameterKey(p.Identity)
+		if err != nil || p.Identity.ScheduleID != in.ScheduleID ||
+			!apiProjectionSource(p.SourceID, p.EvidenceID) {
+			return APIInventoryGraph{}, apiProjectionError()
+		}
+		if _, exists := ops[p.Identity.OperationID]; !exists {
+			return APIInventoryGraph{}, apiProjectionError()
+		}
+		if _, exists := params[id]; exists {
+			return APIInventoryGraph{}, apiProjectionError()
+		}
+		// Copy typed path, so callers cannot mutate the returned graph by modifying input.
+		p.Identity.BodyPath = append([]APIPathSegment{}, p.Identity.BodyPath...)
+		params[id] = p
+	}
+	originFilter := ""
+	if selectedOperation != "" {
+		o, exists := ops[selectedOperation]
+		if !exists {
+			return APIInventoryGraph{}, apiProjectionError()
+		}
+		originFilter = o.Identity.ServiceID
+	}
+	for id, origin := range origins {
+		if originFilter != "" && id != originFilter {
+			continue
+		}
+		o := origin
+		g.Nodes = append(g.Nodes, APIGraphNode{ID: id, Kind: "origin", Origin: &o})
+	}
+	for id, op := range ops {
+		if selectedOperation != "" && id != selectedOperation {
+			continue
+		}
+		o := op
+		g.Nodes = append(g.Nodes, APIGraphNode{ID: id, Kind: "operation", Operation: &o})
+		g.Edges = append(g.Edges, APIGraphEdge{From: op.Identity.ServiceID, To: id, Kind: "exposes"})
+	}
+	for id, param := range params {
+		if selectedOperation != "" && param.Identity.OperationID != selectedOperation {
+			continue
+		}
+		p := param
+		g.Nodes = append(g.Nodes, APIGraphNode{ID: id, Kind: "parameter", Parameter: &p})
+		g.Edges = append(g.Edges, APIGraphEdge{From: p.Identity.OperationID, To: id, Kind: "has_parameter"})
+		if p.Identity.Location == "body" && len(p.Identity.BodyPath) > 0 {
+			parent := p.Identity
+			parent.BodyPath = parent.BodyPath[:len(parent.BodyPath)-1]
+			parentID, err := APIParameterKey(parent)
+			if err != nil {
+				return APIInventoryGraph{}, apiProjectionError()
+			}
+			if _, exists := params[parentID]; exists {
+				g.Edges = append(g.Edges, APIGraphEdge{From: parentID, To: id, Kind: "contains"})
+			}
+		}
+	}
+	sort.Slice(g.Nodes, func(i, j int) bool { return g.Nodes[i].ID < g.Nodes[j].ID })
+	sort.Slice(g.Edges, func(i, j int) bool {
+		a, b := g.Edges[i], g.Edges[j]
+		if a.From != b.From {
+			return a.From < b.From
+		}
+		if a.To != b.To {
+			return a.To < b.To
+		}
+		return a.Kind < b.Kind
+	})
+	// Bound actual normalized projection, not just record count. Marshal each
+	// node/edge independently so this check does not allocate the entire output.
+	size := 256
+	for _, n := range g.Nodes {
+		b, err := json.Marshal(n)
+		if err != nil {
+			return APIInventoryGraph{}, apiProjectionError()
+		}
+		size += len(b) + 1
+		if size > apiProjectionMaxBytes {
+			return APIInventoryGraph{}, apiProjectionError()
+		}
+	}
+	for _, e := range g.Edges {
+		b, err := json.Marshal(e)
+		if err != nil {
+			return APIInventoryGraph{}, apiProjectionError()
+		}
+		size += len(b) + 1
+		if size > apiProjectionMaxBytes {
+			return APIInventoryGraph{}, apiProjectionError()
+		}
+	}
+	return g, nil
+}
