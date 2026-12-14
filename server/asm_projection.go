@@ -1,0 +1,239 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/mkilijanek/artex/asm"
+	"github.com/mkilijanek/artex/db"
+)
+
+// assets.json as a projection of the durable model (#386 [ASM-CORE-M3], parent #246 step 4, ADR 0022 C7).
+//
+// asmProjectAssets builds, from the observations one run wrote to the inventory tables (#383, #384), the assets that run
+// observed, in the shape of assets.json (asm.Asset). It is the durable counterpart of the run's buffer snapshot, the
+// "current" input of asm.Diff; asm.MarshalAssets renders it deterministically (sorted, byte-stable for the same model
+// state). The contract is schema and semantic compatibility with the buffer, not byte compatibility.
+//
+// What the durable model reproduces, and so what the projection fills:
+//
+//	host, ownership, third_party, external_hosting  the asset row (its newest classification, #383)
+//	ips                                             dns_a and dns_aaaa of the run (an IP literal: none, as in #384)
+//	ports[].port, ports[].proto                     port_open of the run, one entry per (port, transport) over all addresses
+//	ports[].service                                 service (observed) of the endpoint, else service_hint (inferred)
+//	tls.fingerprint, tls.not_after, tls.protocols   tls of the run
+//	http.status                                     http of the run
+//	first_seen                                      the asset row's first_seen (schedule-wide)
+//	last_seen                                       the newest observed_at of the run for the asset
+//
+// What it cannot reproduce, because the durable model does not store it (no raw observed values, ADR 0022 C7), and so
+// what the producer keeps taking from the run's buffer: ports[].version (banner text); udp ports; tls.issuer,
+// tls.subject, tls.sans (only a count is stored), tls.ciphers; http.title, http.server, http.headers, http.redirects
+// (only a count is stored); the ips of an IP-literal asset (no dns row is written for it); unverified candidates (#384
+// writes no row for them); missed_runs, the carry-over of baseline assets and the Diff stamping of first_seen and
+// last_seen (asm.Diff logic, not observations). Every entry of assets.json carries at least one of those (its Diff
+// times), so asmFinalize keeps writing assets.json from asm.Diff over the buffer, unchanged. The projection is the
+// durable view of the same run, equal to the buffer on the fields above (tested). Switching the diff to the durable
+// model is a separate decision (#386 non-goal).
+//
+// Observed and inferred stay apart: assets.json has one service field, so the projection reports in Inferred every
+// value it filled from an inferred observation (service_hint), and never lets an inferred value replace an observed one.
+
+// asmProjection is the projection of one run.
+type asmProjection struct {
+	Assets []asm.Asset
+	// Inferred lists the values taken from an inferred observation, as "host port/transport service=name".
+	Inferred []string
+}
+
+// asmProjectAssets is the assets.json view of what run runID of schedule scheduleID observed, from the durable model.
+func (s *Server) asmProjectAssets(ctx context.Context, scheduleID, runID int64) ([]asm.Asset, error) {
+	p, err := s.asmProjectRun(ctx, scheduleID, runID)
+	if err != nil {
+		return nil, err
+	}
+	return p.Assets, nil
+}
+
+func (s *Server) asmProjectRun(ctx context.Context, scheduleID, runID int64) (asmProjection, error) {
+	obs, err := s.m.pg.ListASMRunObservations(ctx, scheduleID, runID)
+	if err != nil {
+		return asmProjection{}, err
+	}
+	return asmProject(obs), nil
+}
+
+// asmProject is the pure projection of a run's observations (in the order db.ListASMRunObservations returns them).
+// Where several observations of the run fill one value (a port probed on two addresses), the observed one wins over
+// the inferred one, then the newest, then the smallest endpoint key, so the result does not depend on row order.
+func asmProject(obs []db.ASMRunObservation) asmProjection {
+	type portAcc struct {
+		port      asm.Port
+		svcBasis  string
+		svcAt     time.Time
+		svcKey    string
+		inferred  bool
+		hasPortOp bool
+	}
+	type assetAcc struct {
+		a      asm.Asset
+		v4, v6 []string
+		ports  map[string]*portAcc
+		tlsAt  time.Time
+		tlsKey string
+		httpAt time.Time
+		httpK  string
+	}
+	newer := func(at time.Time, key string, curAt time.Time, curKey string) bool {
+		return at.After(curAt) || (at.Equal(curAt) && (curKey == "" || key < curKey))
+	}
+	byHost := map[string]*assetAcc{}
+	var order []string
+	for _, o := range obs {
+		acc := byHost[o.Host]
+		if acc == nil {
+			acc = &assetAcc{a: asm.Asset{Host: o.Host, Ownership: o.Ownership, ThirdParty: o.ThirdParty,
+				ExternalHosting: o.ExternalHosting, FirstSeen: o.AssetFirstSeen}, ports: map[string]*portAcc{}}
+			byHost[o.Host] = acc
+			order = append(order, o.Host)
+		}
+		if o.ObservedAt.After(acc.a.LastSeen) {
+			acc.a.LastSeen = o.ObservedAt
+		}
+		pk := func() *portAcc {
+			k := strings.ToLower(o.Transport) + "/" + strconv.Itoa(o.Port)
+			p := acc.ports[k]
+			if p == nil {
+				p = &portAcc{port: asm.Port{Port: o.Port, Proto: o.Transport}}
+				acc.ports[k] = p
+			}
+			return p
+		}
+		switch o.Kind {
+		case "dns_a":
+			acc.v4 = asmAppendUnique(acc.v4, asmFieldStrings(o.Fields["addrs"])...)
+		case "dns_aaaa":
+			acc.v6 = asmAppendUnique(acc.v6, asmFieldStrings(o.Fields["addrs"])...)
+		case "port_open":
+			pk().hasPortOp = true
+		case "service", "service_hint":
+			p := pk()
+			name, _ := o.Fields["name"].(string)
+			if name == "" {
+				continue
+			}
+			observed := o.Basis == "observed"
+			switch {
+			case p.svcBasis == "observed" && !observed:
+				continue // an inferred name never replaces an observed one
+			case p.svcBasis == o.Basis && !newer(o.ObservedAt, o.EndpointKey, p.svcAt, p.svcKey):
+				continue
+			}
+			p.port.Service, p.svcBasis, p.svcAt, p.svcKey, p.inferred = name, o.Basis, o.ObservedAt, o.EndpointKey, !observed
+		case "tls":
+			if !newer(o.ObservedAt, o.EndpointKey, acc.tlsAt, acc.tlsKey) {
+				continue
+			}
+			t := &asm.TLSInfo{Protocols: asmFieldStrings(o.Fields["protocols"])}
+			t.Fingerprint, _ = o.Fields["fingerprint"].(string)
+			if s, ok := o.Fields["not_after"].(string); ok {
+				if na, err := time.Parse(time.RFC3339, s); err == nil {
+					t.NotAfter = na.UTC()
+				}
+			}
+			acc.a.TLS, acc.tlsAt, acc.tlsKey = t, o.ObservedAt, o.EndpointKey
+		case "http":
+			if !newer(o.ObservedAt, o.EndpointKey, acc.httpAt, acc.httpK) {
+				continue
+			}
+			st, _ := o.Fields["status"].(float64)
+			acc.a.HTTP, acc.httpAt, acc.httpK = &asm.HTTPInfo{Status: int(st)}, o.ObservedAt, o.EndpointKey
+		}
+	}
+	var out asmProjection
+	for _, h := range order {
+		acc := byHost[h]
+		acc.a.IPs = append(append([]string{}, acc.v4...), acc.v6...)
+		acc.a.Ports = []asm.Port{}
+		keys := make([]string, 0, len(acc.ports))
+		for k, p := range acc.ports {
+			if p.hasPortOp { // a service, tls or http row alone does not open a port: only a completed dial does
+				keys = append(keys, k)
+			}
+		}
+		slices.SortFunc(keys, func(a, b string) int {
+			pa, pb := acc.ports[a].port, acc.ports[b].port
+			if pa.Port != pb.Port {
+				return pa.Port - pb.Port
+			}
+			return strings.Compare(pa.Proto, pb.Proto)
+		})
+		for _, k := range keys {
+			p := acc.ports[k]
+			acc.a.Ports = append(acc.a.Ports, p.port)
+			if p.inferred {
+				out.Inferred = append(out.Inferred, acc.a.Host+" "+strconv.Itoa(p.port.Port)+"/"+p.port.Proto+" service="+p.port.Service)
+			}
+		}
+		out.Assets = append(out.Assets, acc.a)
+	}
+	slices.SortStableFunc(out.Assets, func(a, b asm.Asset) int { return strings.Compare(a.Key(), b.Key()) })
+	return out
+}
+
+func asmFieldStrings(v any) []string {
+	in, _ := v.([]any)
+	out := make([]string, 0, len(in))
+	for _, e := range in {
+		if s, ok := e.(string); ok {
+			if a, err := netip.ParseAddr(s); err == nil {
+				s = a.String()
+			}
+			out = append(out, s)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func asmAppendUnique(dst []string, vals ...string) []string {
+	for _, v := range vals {
+		if !slices.Contains(dst, v) {
+			dst = append(dst, v)
+		}
+	}
+	return dst
+}
+
+// asmLegacyImport imports the asset history of a schedule's legacy assets.json into the durable model
+// (db.ImportLegacyASMAssets). Admin only, explicit, idempotent; never run at startup.
+func (s *Server) asmLegacyImport(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	id, ok := asmID(w, r)
+	if pg == nil || !ok {
+		return
+	}
+	res, err := pg.ImportLegacyASMAssets(r.Context(), id)
+	switch {
+	case errors.Is(err, db.ErrASMLegacyArtifactInvalid):
+		log.Printf("[asm] schedule=%d legacy import refused: %v", id, err)
+		writeErr(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	case err != nil:
+		log.Printf("[asm] schedule=%d legacy import: %v", id, err)
+		asmWriteFailure(w, err)
+		return
+	}
+	log.Printf("[asm] schedule=%d legacy import of run %d: inserted=%d extended=%d unchanged=%d skipped_unverified=%d skipped_no_times=%d",
+		id, res.RunID, res.Inserted, res.Extended, res.Unchanged, res.SkippedUnverified, res.SkippedNoTimes)
+	writeJSON(w, http.StatusOK, res)
+}

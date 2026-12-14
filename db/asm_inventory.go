@@ -455,3 +455,215 @@ func mapASMInventoryError(err error) error {
 	}
 	return err
 }
+
+// ---- read side and legacy import (#386 [ASM-CORE-M3], ADR 0022 C7) ----------------------------------------------------
+
+// ASMRunObservation is one stored observation of a run, with the asset (and endpoint) it is about: the input of the
+// assets.json projection (server/asm_projection.go). The asset classification and its first/last seen are the
+// schedule-wide values of the asset row, not of this run. Endpoint fields are zero for an asset observation.
+type ASMRunObservation struct {
+	Host            string
+	Ownership       string
+	ThirdParty      bool
+	ExternalHosting bool
+	AssetFirstSeen  time.Time
+	AssetLastSeen   time.Time
+
+	EndpointKey string // empty for an asset observation
+	IP          netip.Addr
+	Port        int
+	Transport   string
+	Scheme      string
+	VHost       string
+
+	Kind        string
+	Basis       string // observed|inferred
+	Source      string
+	Fields      map[string]any
+	EvidenceRef string
+	ObservedAt  time.Time
+}
+
+// ListASMRunObservations returns the observations of one run of a schedule in a fixed order (host, kind, endpoint key).
+// A run of another schedule has none.
+func (d *DB) ListASMRunObservations(ctx context.Context, scheduleID, runID int64) ([]ASMRunObservation, error) {
+	rows, err := d.QueryContext(ctx, `SELECT a.host, a.ownership, a.third_party, a.external_hosting, a.first_seen, a.last_seen,
+  COALESCE(o.endpoint_key, ''), COALESCE(host(e.ip), ''), COALESCE(e.port, 0), COALESCE(e.transport, ''), COALESCE(e.scheme, ''),
+  COALESCE(e.vhost, ''), o.kind, o.basis, o.source, o.fields::text, o.evidence_ref, o.observed_at
+FROM asm_observations o
+JOIN asm_assets a ON a.schedule_id = o.schedule_id AND a.asset_key = o.asset_key
+LEFT JOIN asm_endpoints e ON e.schedule_id = o.schedule_id AND e.endpoint_key = o.endpoint_key
+WHERE o.schedule_id = $1 AND o.run_id = $2
+ORDER BY a.host, o.kind, COALESCE(o.endpoint_key, '')`, scheduleID, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ASMRunObservation
+	for rows.Next() {
+		var r ASMRunObservation
+		var ip, fields string
+		if err := rows.Scan(&r.Host, &r.Ownership, &r.ThirdParty, &r.ExternalHosting, &r.AssetFirstSeen, &r.AssetLastSeen,
+			&r.EndpointKey, &ip, &r.Port, &r.Transport, &r.Scheme, &r.VHost, &r.Kind, &r.Basis, &r.Source, &fields,
+			&r.EvidenceRef, &r.ObservedAt); err != nil {
+			return nil, err
+		}
+		if ip != "" {
+			if r.IP, err = netip.ParseAddr(ip); err != nil {
+				return nil, err
+			}
+		}
+		if err := json.Unmarshal([]byte(fields), &r.Fields); err != nil {
+			return nil, err
+		}
+		r.AssetFirstSeen, r.AssetLastSeen, r.ObservedAt = r.AssetFirstSeen.UTC(), r.AssetLastSeen.UTC(), r.ObservedAt.UTC()
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ErrASMLegacyArtifactInvalid: the assets.json of the newest complete run is missing, truncated or not a valid
+// inventory. The import is refused and writes nothing.
+var ErrASMLegacyArtifactInvalid = errors.New("asm legacy import: the stored assets.json cannot be imported")
+
+// ASMLegacyImportResult counts what ImportLegacyASMAssets did with the entries of the artifact.
+type ASMLegacyImportResult struct {
+	// RunID is the run whose assets.json was read; 0 when the schedule has no complete run (nothing to import).
+	RunID int64 `json:"run_id"`
+	// Inserted: owned assets that had no row and now have one, with the artifact's own first_seen and last_seen.
+	Inserted int `json:"inserted"`
+	// Extended: rows that existed and whose first_seen moved earlier or last_seen later.
+	Extended int `json:"extended"`
+	// Unchanged: rows that already covered the artifact's times (a repeated import lands here).
+	Unchanged int `json:"unchanged"`
+	// SkippedUnverified: candidates (ownership unverified, third party, external hosting). The live path (#384) stores no
+	// row for them either.
+	SkippedUnverified int `json:"skipped_unverified"`
+	// SkippedNoTimes: entries without a usable first_seen/last_seen pair (zero, or first after last). No time is
+	// invented for them.
+	SkippedNoTimes int `json:"skipped_no_times"`
+}
+
+type asmLegacyRow struct {
+	key, host   string
+	first, last time.Time
+}
+
+// ImportLegacyASMAssets imports the asset history of a schedule's legacy assets.json into asm_assets: the artifact of
+// the newest complete run (the baseline, which carries first_seen through every earlier run by asm.Diff). It is run
+// explicitly (an admin route), never at startup.
+//
+// Contract (ADR 0022 C7):
+//   - Only asm_assets rows are written, and only for owned hosts, with the host, the artifact's ownership and the
+//     artifact's own first_seen and last_seen. No observation, endpoint, coverage row or evidence reference is written:
+//     the legacy ports are not tied to an address, so an endpoint identity would be invented, and an observation row
+//     would state a fact as observed by a run. An imported row is so recognisable as one without observations; its
+//     coverage is unverified because no coverage row exists for it (C1: no entry, unverified absence).
+//   - An existing row keeps its classification (it follows the newest live observation, #384); its first_seen only
+//     moves earlier and its last_seen only later. An import repeated, or run after live observations, changes nothing
+//     the artifact does not extend.
+//   - All or nothing: a missing, truncated or unparsable artifact, or an entry with an invalid host or ownership, is
+//     ErrASMLegacyArtifactInvalid and nothing is written. The writes are one transaction under the schedule's inventory
+//     lock.
+func (d *DB) ImportLegacyASMAssets(ctx context.Context, scheduleID int64) (ASMLegacyImportResult, error) {
+	var res ASMLegacyImportResult
+	if _, err := d.GetASMSchedule(ctx, scheduleID); err != nil {
+		return res, err
+	}
+	run, err := d.LatestCompleteASMRun(ctx, scheduleID, 0)
+	if err != nil || run == nil {
+		return res, err
+	}
+	res.RunID = run.ID
+	art, err := d.GetASMRunArtifact(ctx, run.ID, "assets.json")
+	if errors.Is(err, ErrASMNotFound) {
+		return res, fmt.Errorf("%w: run %d has no assets.json", ErrASMLegacyArtifactInvalid, run.ID)
+	}
+	if err != nil {
+		return res, err
+	}
+	if art.Truncated {
+		return res, fmt.Errorf("%w: the assets.json of run %d is truncated", ErrASMLegacyArtifactInvalid, run.ID)
+	}
+	snap, err := asm.ParseSnapshot(art.Content, nil)
+	if err != nil {
+		return res, fmt.Errorf("%w: run %d: %v", ErrASMLegacyArtifactInvalid, run.ID, err)
+	}
+	var rows []asmLegacyRow
+	for _, a := range snap.Assets {
+		h, _, ok := asm.NormalizeHost(a.Host)
+		key, kerr := asm.AssetKey(scheduleID, a.Host)
+		if !ok || kerr != nil || len(h) > 255 {
+			return res, fmt.Errorf("%w: run %d: an entry has an invalid host", ErrASMLegacyArtifactInvalid, run.ID)
+		}
+		switch {
+		case a.Ownership != asm.OwnershipOwned && a.Ownership != asm.OwnershipUnverified:
+			return res, fmt.Errorf("%w: run %d: an entry has an invalid ownership", ErrASMLegacyArtifactInvalid, run.ID)
+		case a.Ownership != asm.OwnershipOwned || a.ThirdParty || a.ExternalHosting:
+			res.SkippedUnverified++
+			continue
+		}
+		first, last := a.FirstSeen.UTC().Truncate(time.Microsecond), a.LastSeen.UTC().Truncate(time.Microsecond)
+		if a.FirstSeen.IsZero() || a.LastSeen.IsZero() || first.After(last) {
+			res.SkippedNoTimes++
+			continue
+		}
+		rows = append(rows, asmLegacyRow{key: key, host: h, first: first, last: last})
+	}
+	for attempt := 1; ; attempt++ {
+		r := res
+		err := d.importLegacyASMAssetsOnce(ctx, scheduleID, rows, &r)
+		if err == nil {
+			return r, nil
+		}
+		if !apiRetryable(err) || ctx.Err() != nil {
+			return res, err
+		}
+		if attempt >= asmInventoryAttempts {
+			return res, fmt.Errorf("%w (%d attempts): %v", ErrASMInventoryAborted, attempt, err)
+		}
+		select {
+		case <-ctx.Done():
+			return res, ctx.Err()
+		case <-time.After(time.Duration(attempt) * 20 * time.Millisecond):
+		}
+	}
+}
+
+func (d *DB) importLegacyASMAssetsOnce(ctx context.Context, scheduleID int64, rows []asmLegacyRow, res *ASMLegacyImportResult) (err error) {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(asmInventoryLockClass), int32(scheduleID)); err != nil {
+		return err
+	}
+	for _, r := range rows {
+		var inserted bool
+		qerr := tx.QueryRowContext(ctx, `INSERT INTO asm_assets AS a (schedule_id, asset_key, host, ownership, third_party, external_hosting, first_seen, last_seen)
+VALUES ($1, $2, $3, 'owned', false, false, $4, $5)
+ON CONFLICT (schedule_id, asset_key) DO UPDATE SET
+  first_seen = LEAST(a.first_seen, EXCLUDED.first_seen),
+  last_seen  = GREATEST(a.last_seen, EXCLUDED.last_seen)
+WHERE a.first_seen > EXCLUDED.first_seen OR a.last_seen < EXCLUDED.last_seen
+RETURNING (xmax = 0)`, scheduleID, r.key, r.host, r.first, r.last).Scan(&inserted)
+		switch {
+		case errors.Is(qerr, sql.ErrNoRows):
+			res.Unchanged++
+		case qerr != nil:
+			err = mapASMInventoryError(qerr)
+			return err
+		case inserted:
+			res.Inserted++
+		default:
+			res.Extended++
+		}
+	}
+	err = tx.Commit()
+	return err
+}

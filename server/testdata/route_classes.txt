@@ -88,6 +88,7 @@ admin POST /api/agents/{key}/triggers
 admin POST /api/agents/{key}/wrapup/reset
 admin POST /api/agents/{key}/wrapup/task-timeout/reset
 admin POST /api/asm/schedules
+admin POST /api/asm/schedules/{id}/legacy-import
 admin POST /api/asm/schedules/{id}/runs
 admin POST /api/asset-intercept/rules
 admin POST /api/asset-intercept/rules/{id}/toggle
