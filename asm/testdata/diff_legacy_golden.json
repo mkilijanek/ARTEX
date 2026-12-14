@@ -1,0 +1,1167 @@
+[
+  {
+    "name": "complete",
+    "changes": {
+      "initial": false,
+      "complete": true,
+      "removal_after_runs": 2,
+      "new_assets": [
+        "new.example.test"
+      ],
+      "removed_assets": [
+        "twice.example.test"
+      ],
+      "pending_removal": [
+        {
+          "asset": "2001:db8::10",
+          "missed_runs": 1
+        },
+        {
+          "asset": "gone.example.test",
+          "missed_runs": 1
+        },
+        {
+          "asset": "pending.example.test",
+          "missed_runs": 1
+        }
+      ],
+      "ownership_changes": [
+        {
+          "asset": "claimed.example.test",
+          "from": "unverified",
+          "to": "owned"
+        }
+      ],
+      "opened_ports": [
+        {
+          "asset": "www.example.test",
+          "port": 8443,
+          "proto": "tcp"
+        }
+      ],
+      "closed_ports": [
+        {
+          "asset": "www.example.test",
+          "port": 53,
+          "proto": "udp"
+        },
+        {
+          "asset": "www.example.test",
+          "port": 80,
+          "proto": "tcp"
+        }
+      ],
+      "version_changes": [
+        {
+          "asset": "www.example.test",
+          "port": 22,
+          "proto": "tcp",
+          "from_service": "ssh",
+          "to_service": "ssh",
+          "from_version": "8.0",
+          "to_version": "9.0"
+        },
+        {
+          "asset": "www.example.test",
+          "port": 443,
+          "proto": "tcp",
+          "from_service": "https",
+          "to_service": "",
+          "from_version": "nginx",
+          "to_version": ""
+        }
+      ],
+      "certificate_changes": [
+        {
+          "asset": "www.example.test",
+          "field": "fingerprint",
+          "from": "aa",
+          "to": "bb"
+        },
+        {
+          "asset": "www.example.test",
+          "field": "not_after",
+          "from": "2026-12-01T22:00:00Z",
+          "to": "2026-12-08T22:00:00Z"
+        }
+      ],
+      "new_findings": [
+        {
+          "id": "f-new",
+          "asset": "new.example.test",
+          "severity": "low",
+          "title": "t-f-new"
+        }
+      ],
+      "existing_findings": [
+        {
+          "id": "f-keep",
+          "asset": "www.example.test",
+          "severity": "high",
+          "title": "t-f-keep"
+        }
+      ],
+      "resolved_findings": [
+        {
+          "id": "f-gone",
+          "asset": "www.example.test",
+          "severity": "medium",
+          "title": "t-f-gone"
+        },
+        {
+          "id": "f-ip",
+          "asset": "2001:db8::10",
+          "severity": "critical",
+          "title": "t-f-ip"
+        }
+      ],
+      "shadow_it_candidates": [],
+      "possibly_decommissioned": []
+    },
+    "assets": [
+      {
+        "host": "2001:DB8::10",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [
+          {
+            "port": 3389,
+            "proto": "tcp",
+            "service": "rdp"
+          }
+        ],
+        "first_seen": "2026-12-01T22:00:00Z",
+        "last_seen": "2026-12-01T22:00:00Z",
+        "missed_runs": 1
+      },
+      {
+        "host": "claimed.example.test",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [],
+        "first_seen": "2026-12-01T22:00:00Z",
+        "last_seen": "2026-12-08T22:00:00Z"
+      },
+      {
+        "host": "gone.example.test",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [
+          {
+            "port": 25,
+            "proto": "tcp",
+            "service": "smtp"
+          }
+        ],
+        "first_seen": "2026-12-01T22:00:00Z",
+        "last_seen": "2026-12-01T22:00:00Z",
+        "missed_runs": 1
+      },
+      {
+        "host": "new.example.test",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [
+          {
+            "port": 80,
+            "proto": "tcp",
+            "service": "http"
+          }
+        ],
+        "first_seen": "2026-12-08T22:00:00Z",
+        "last_seen": "2026-12-08T22:00:00Z"
+      },
+      {
+        "host": "pending.example.test",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [],
+        "first_seen": "2026-12-01T22:00:00Z",
+        "last_seen": "2026-12-01T22:00:00Z",
+        "missed_runs": 1
+      },
+      {
+        "host": "www.example.test",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [
+          {
+            "port": 22,
+            "proto": "tcp",
+            "service": "ssh",
+            "version": "9.0"
+          },
+          {
+            "port": 443,
+            "proto": "tcp"
+          },
+          {
+            "port": 8443,
+            "proto": "tcp",
+            "service": "https"
+          }
+        ],
+        "tls": {
+          "fingerprint": "bb",
+          "issuer": "CA1",
+          "not_after": "2026-12-08T22:00:00Z"
+        },
+        "first_seen": "2026-12-01T22:00:00Z",
+        "last_seen": "2026-12-08T22:00:00Z"
+      }
+    ],
+    "findings": [
+      {
+        "id": "f-gone",
+        "asset": "www.example.test",
+        "severity": "medium",
+        "title": "t-f-gone",
+        "evidence": "",
+        "cve": [],
+        "kev": false,
+        "status": "resolved",
+        "recommendation": "",
+        "ticket_summary": ""
+      },
+      {
+        "id": "f-ip",
+        "asset": "2001:db8::10",
+        "severity": "critical",
+        "title": "t-f-ip",
+        "evidence": "",
+        "cve": [],
+        "kev": false,
+        "status": "resolved",
+        "recommendation": "",
+        "ticket_summary": ""
+      },
+      {
+        "id": "f-keep",
+        "asset": "www.example.test",
+        "severity": "high",
+        "title": "t-f-keep",
+        "evidence": "",
+        "cve": [],
+        "kev": false,
+        "status": "existing",
+        "recommendation": "",
+        "ticket_summary": ""
+      },
+      {
+        "id": "f-new",
+        "asset": "new.example.test",
+        "severity": "low",
+        "title": "t-f-new",
+        "evidence": "",
+        "cve": [],
+        "kev": false,
+        "status": "new",
+        "recommendation": "",
+        "ticket_summary": ""
+      }
+    ]
+  },
+  {
+    "name": "complete_n1_inventory",
+    "changes": {
+      "initial": false,
+      "complete": true,
+      "removal_after_runs": 1,
+      "new_assets": [
+        "new.example.test"
+      ],
+      "removed_assets": [
+        "2001:db8::10",
+        "gone.example.test",
+        "pending.example.test",
+        "twice.example.test"
+      ],
+      "pending_removal": [],
+      "ownership_changes": [
+        {
+          "asset": "claimed.example.test",
+          "from": "unverified",
+          "to": "owned"
+        }
+      ],
+      "opened_ports": [
+        {
+          "asset": "www.example.test",
+          "port": 8443,
+          "proto": "tcp"
+        }
+      ],
+      "closed_ports": [
+        {
+          "asset": "www.example.test",
+          "port": 53,
+          "proto": "udp"
+        },
+        {
+          "asset": "www.example.test",
+          "port": 80,
+          "proto": "tcp"
+        }
+      ],
+      "version_changes": [
+        {
+          "asset": "www.example.test",
+          "port": 22,
+          "proto": "tcp",
+          "from_service": "ssh",
+          "to_service": "ssh",
+          "from_version": "8.0",
+          "to_version": "9.0"
+        },
+        {
+          "asset": "www.example.test",
+          "port": 443,
+          "proto": "tcp",
+          "from_service": "https",
+          "to_service": "",
+          "from_version": "nginx",
+          "to_version": ""
+        }
+      ],
+      "certificate_changes": [
+        {
+          "asset": "www.example.test",
+          "field": "fingerprint",
+          "from": "aa",
+          "to": "bb"
+        },
+        {
+          "asset": "www.example.test",
+          "field": "not_after",
+          "from": "2026-12-01T22:00:00Z",
+          "to": "2026-12-08T22:00:00Z"
+        }
+      ],
+      "new_findings": [
+        {
+          "id": "f-new",
+          "asset": "new.example.test",
+          "severity": "low",
+          "title": "t-f-new"
+        }
+      ],
+      "existing_findings": [
+        {
+          "id": "f-keep",
+          "asset": "www.example.test",
+          "severity": "high",
+          "title": "t-f-keep"
+        }
+      ],
+      "resolved_findings": [
+        {
+          "id": "f-gone",
+          "asset": "www.example.test",
+          "severity": "medium",
+          "title": "t-f-gone"
+        },
+        {
+          "id": "f-ip",
+          "asset": "2001:db8::10",
+          "severity": "critical",
+          "title": "t-f-ip"
+        }
+      ],
+      "shadow_it_candidates": [
+        "claimed.example.test",
+        "new.example.test"
+      ],
+      "possibly_decommissioned": [
+        "198.51.100.7",
+        "decom.example.test"
+      ]
+    },
+    "assets": [
+      {
+        "host": "claimed.example.test",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [],
+        "first_seen": "2026-12-01T22:00:00Z",
+        "last_seen": "2026-12-08T22:00:00Z"
+      },
+      {
+        "host": "new.example.test",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [
+          {
+            "port": 80,
+            "proto": "tcp",
+            "service": "http"
+          }
+        ],
+        "first_seen": "2026-12-08T22:00:00Z",
+        "last_seen": "2026-12-08T22:00:00Z"
+      },
+      {
+        "host": "www.example.test",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [
+          {
+            "port": 22,
+            "proto": "tcp",
+            "service": "ssh",
+            "version": "9.0"
+          },
+          {
+            "port": 443,
+            "proto": "tcp"
+          },
+          {
+            "port": 8443,
+            "proto": "tcp",
+            "service": "https"
+          }
+        ],
+        "tls": {
+          "fingerprint": "bb",
+          "issuer": "CA1",
+          "not_after": "2026-12-08T22:00:00Z"
+        },
+        "first_seen": "2026-12-01T22:00:00Z",
+        "last_seen": "2026-12-08T22:00:00Z"
+      }
+    ],
+    "findings": [
+      {
+        "id": "f-gone",
+        "asset": "www.example.test",
+        "severity": "medium",
+        "title": "t-f-gone",
+        "evidence": "",
+        "cve": [],
+        "kev": false,
+        "status": "resolved",
+        "recommendation": "",
+        "ticket_summary": ""
+      },
+      {
+        "id": "f-ip",
+        "asset": "2001:db8::10",
+        "severity": "critical",
+        "title": "t-f-ip",
+        "evidence": "",
+        "cve": [],
+        "kev": false,
+        "status": "resolved",
+        "recommendation": "",
+        "ticket_summary": ""
+      },
+      {
+        "id": "f-keep",
+        "asset": "www.example.test",
+        "severity": "high",
+        "title": "t-f-keep",
+        "evidence": "",
+        "cve": [],
+        "kev": false,
+        "status": "existing",
+        "recommendation": "",
+        "ticket_summary": ""
+      },
+      {
+        "id": "f-new",
+        "asset": "new.example.test",
+        "severity": "low",
+        "title": "t-f-new",
+        "evidence": "",
+        "cve": [],
+        "kev": false,
+        "status": "new",
+        "recommendation": "",
+        "ticket_summary": ""
+      }
+    ]
+  },
+  {
+    "name": "partial_inventory",
+    "changes": {
+      "initial": false,
+      "complete": false,
+      "removal_after_runs": 2,
+      "new_assets": [
+        "new.example.test"
+      ],
+      "removed_assets": [],
+      "pending_removal": [],
+      "ownership_changes": [
+        {
+          "asset": "claimed.example.test",
+          "from": "unverified",
+          "to": "owned"
+        }
+      ],
+      "opened_ports": [
+        {
+          "asset": "www.example.test",
+          "port": 8443,
+          "proto": "tcp"
+        }
+      ],
+      "closed_ports": [],
+      "version_changes": [
+        {
+          "asset": "www.example.test",
+          "port": 22,
+          "proto": "tcp",
+          "from_service": "ssh",
+          "to_service": "ssh",
+          "from_version": "8.0",
+          "to_version": "9.0"
+        },
+        {
+          "asset": "www.example.test",
+          "port": 443,
+          "proto": "tcp",
+          "from_service": "https",
+          "to_service": "",
+          "from_version": "nginx",
+          "to_version": ""
+        }
+      ],
+      "certificate_changes": [
+        {
+          "asset": "www.example.test",
+          "field": "fingerprint",
+          "from": "aa",
+          "to": "bb"
+        },
+        {
+          "asset": "www.example.test",
+          "field": "not_after",
+          "from": "2026-12-01T22:00:00Z",
+          "to": "2026-12-08T22:00:00Z"
+        }
+      ],
+      "new_findings": [
+        {
+          "id": "f-new",
+          "asset": "new.example.test",
+          "severity": "low",
+          "title": "t-f-new"
+        }
+      ],
+      "existing_findings": [
+        {
+          "id": "f-gone",
+          "asset": "www.example.test",
+          "severity": "medium",
+          "title": "t-f-gone"
+        },
+        {
+          "id": "f-ip",
+          "asset": "2001:db8::10",
+          "severity": "critical",
+          "title": "t-f-ip"
+        },
+        {
+          "id": "f-keep",
+          "asset": "www.example.test",
+          "severity": "high",
+          "title": "t-f-keep"
+        }
+      ],
+      "resolved_findings": [],
+      "shadow_it_candidates": [
+        "claimed.example.test",
+        "new.example.test"
+      ],
+      "possibly_decommissioned": []
+    },
+    "assets": [
+      {
+        "host": "2001:DB8::10",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [
+          {
+            "port": 3389,
+            "proto": "tcp",
+            "service": "rdp"
+          }
+        ],
+        "first_seen": "2026-12-01T22:00:00Z",
+        "last_seen": "2026-12-01T22:00:00Z"
+      },
+      {
+        "host": "claimed.example.test",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [],
+        "first_seen": "2026-12-01T22:00:00Z",
+        "last_seen": "2026-12-08T22:00:00Z"
+      },
+      {
+        "host": "gone.example.test",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [
+          {
+            "port": 25,
+            "proto": "tcp",
+            "service": "smtp"
+          }
+        ],
+        "first_seen": "2026-12-01T22:00:00Z",
+        "last_seen": "2026-12-01T22:00:00Z"
+      },
+      {
+        "host": "new.example.test",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [
+          {
+            "port": 80,
+            "proto": "tcp",
+            "service": "http"
+          }
+        ],
+        "first_seen": "2026-12-08T22:00:00Z",
+        "last_seen": "2026-12-08T22:00:00Z"
+      },
+      {
+        "host": "ns1.provider.test",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [],
+        "first_seen": "2026-12-01T22:00:00Z",
+        "last_seen": "2026-12-01T22:00:00Z",
+        "third_party": true
+      },
+      {
+        "host": "pending.example.test",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [],
+        "first_seen": "2026-12-01T22:00:00Z",
+        "last_seen": "2026-12-01T22:00:00Z"
+      },
+      {
+        "host": "twice.example.test",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [],
+        "first_seen": "2026-12-01T22:00:00Z",
+        "last_seen": "2026-12-01T22:00:00Z",
+        "missed_runs": 1
+      },
+      {
+        "host": "www.example.test",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [
+          {
+            "port": 22,
+            "proto": "tcp",
+            "service": "ssh",
+            "version": "9.0"
+          },
+          {
+            "port": 443,
+            "proto": "tcp"
+          },
+          {
+            "port": 8443,
+            "proto": "tcp",
+            "service": "https"
+          }
+        ],
+        "tls": {
+          "fingerprint": "bb",
+          "issuer": "CA1",
+          "not_after": "2026-12-08T22:00:00Z"
+        },
+        "first_seen": "2026-12-01T22:00:00Z",
+        "last_seen": "2026-12-08T22:00:00Z"
+      }
+    ],
+    "findings": [
+      {
+        "id": "f-gone",
+        "asset": "www.example.test",
+        "severity": "medium",
+        "title": "t-f-gone",
+        "evidence": "",
+        "cve": [],
+        "kev": false,
+        "status": "existing",
+        "recommendation": "",
+        "ticket_summary": ""
+      },
+      {
+        "id": "f-ip",
+        "asset": "2001:db8::10",
+        "severity": "critical",
+        "title": "t-f-ip",
+        "evidence": "",
+        "cve": [],
+        "kev": false,
+        "status": "existing",
+        "recommendation": "",
+        "ticket_summary": ""
+      },
+      {
+        "id": "f-keep",
+        "asset": "www.example.test",
+        "severity": "high",
+        "title": "t-f-keep",
+        "evidence": "",
+        "cve": [],
+        "kev": false,
+        "status": "existing",
+        "recommendation": "",
+        "ticket_summary": ""
+      },
+      {
+        "id": "f-new",
+        "asset": "new.example.test",
+        "severity": "low",
+        "title": "t-f-new",
+        "evidence": "",
+        "cve": [],
+        "kev": false,
+        "status": "new",
+        "recommendation": "",
+        "ticket_summary": ""
+      }
+    ]
+  },
+  {
+    "name": "complete_zero_now",
+    "changes": {
+      "initial": false,
+      "complete": true,
+      "removal_after_runs": 2,
+      "new_assets": [
+        "new.example.test"
+      ],
+      "removed_assets": [
+        "twice.example.test"
+      ],
+      "pending_removal": [
+        {
+          "asset": "2001:db8::10",
+          "missed_runs": 1
+        },
+        {
+          "asset": "gone.example.test",
+          "missed_runs": 1
+        },
+        {
+          "asset": "pending.example.test",
+          "missed_runs": 1
+        }
+      ],
+      "ownership_changes": [
+        {
+          "asset": "claimed.example.test",
+          "from": "unverified",
+          "to": "owned"
+        }
+      ],
+      "opened_ports": [
+        {
+          "asset": "www.example.test",
+          "port": 8443,
+          "proto": "tcp"
+        }
+      ],
+      "closed_ports": [
+        {
+          "asset": "www.example.test",
+          "port": 53,
+          "proto": "udp"
+        },
+        {
+          "asset": "www.example.test",
+          "port": 80,
+          "proto": "tcp"
+        }
+      ],
+      "version_changes": [
+        {
+          "asset": "www.example.test",
+          "port": 22,
+          "proto": "tcp",
+          "from_service": "ssh",
+          "to_service": "ssh",
+          "from_version": "8.0",
+          "to_version": "9.0"
+        },
+        {
+          "asset": "www.example.test",
+          "port": 443,
+          "proto": "tcp",
+          "from_service": "https",
+          "to_service": "",
+          "from_version": "nginx",
+          "to_version": ""
+        }
+      ],
+      "certificate_changes": [
+        {
+          "asset": "www.example.test",
+          "field": "fingerprint",
+          "from": "aa",
+          "to": "bb"
+        },
+        {
+          "asset": "www.example.test",
+          "field": "not_after",
+          "from": "2026-12-01T22:00:00Z",
+          "to": "2026-12-08T22:00:00Z"
+        }
+      ],
+      "new_findings": [
+        {
+          "id": "f-new",
+          "asset": "new.example.test",
+          "severity": "low",
+          "title": "t-f-new"
+        }
+      ],
+      "existing_findings": [
+        {
+          "id": "f-keep",
+          "asset": "www.example.test",
+          "severity": "high",
+          "title": "t-f-keep"
+        }
+      ],
+      "resolved_findings": [
+        {
+          "id": "f-gone",
+          "asset": "www.example.test",
+          "severity": "medium",
+          "title": "t-f-gone"
+        },
+        {
+          "id": "f-ip",
+          "asset": "2001:db8::10",
+          "severity": "critical",
+          "title": "t-f-ip"
+        }
+      ],
+      "shadow_it_candidates": [],
+      "possibly_decommissioned": []
+    },
+    "assets": [
+      {
+        "host": "2001:DB8::10",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [
+          {
+            "port": 3389,
+            "proto": "tcp",
+            "service": "rdp"
+          }
+        ],
+        "first_seen": "2026-12-01T22:00:00Z",
+        "last_seen": "2026-12-01T22:00:00Z",
+        "missed_runs": 1
+      },
+      {
+        "host": "claimed.example.test",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [],
+        "first_seen": "2026-12-01T22:00:00Z",
+        "last_seen": "2026-12-01T22:00:00Z"
+      },
+      {
+        "host": "gone.example.test",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [
+          {
+            "port": 25,
+            "proto": "tcp",
+            "service": "smtp"
+          }
+        ],
+        "first_seen": "2026-12-01T22:00:00Z",
+        "last_seen": "2026-12-01T22:00:00Z",
+        "missed_runs": 1
+      },
+      {
+        "host": "new.example.test",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [
+          {
+            "port": 80,
+            "proto": "tcp",
+            "service": "http"
+          }
+        ],
+        "first_seen": "2026-12-08T22:00:00Z",
+        "last_seen": "2026-12-08T22:00:00Z"
+      },
+      {
+        "host": "pending.example.test",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [],
+        "first_seen": "2026-12-01T22:00:00Z",
+        "last_seen": "2026-12-01T22:00:00Z",
+        "missed_runs": 1
+      },
+      {
+        "host": "www.example.test",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [
+          {
+            "port": 22,
+            "proto": "tcp",
+            "service": "ssh",
+            "version": "9.0"
+          },
+          {
+            "port": 443,
+            "proto": "tcp"
+          },
+          {
+            "port": 8443,
+            "proto": "tcp",
+            "service": "https"
+          }
+        ],
+        "tls": {
+          "fingerprint": "bb",
+          "issuer": "CA1",
+          "not_after": "2026-12-08T22:00:00Z"
+        },
+        "first_seen": "2026-12-01T22:00:00Z",
+        "last_seen": "2026-12-01T22:00:00Z"
+      }
+    ],
+    "findings": [
+      {
+        "id": "f-gone",
+        "asset": "www.example.test",
+        "severity": "medium",
+        "title": "t-f-gone",
+        "evidence": "",
+        "cve": [],
+        "kev": false,
+        "status": "resolved",
+        "recommendation": "",
+        "ticket_summary": ""
+      },
+      {
+        "id": "f-ip",
+        "asset": "2001:db8::10",
+        "severity": "critical",
+        "title": "t-f-ip",
+        "evidence": "",
+        "cve": [],
+        "kev": false,
+        "status": "resolved",
+        "recommendation": "",
+        "ticket_summary": ""
+      },
+      {
+        "id": "f-keep",
+        "asset": "www.example.test",
+        "severity": "high",
+        "title": "t-f-keep",
+        "evidence": "",
+        "cve": [],
+        "kev": false,
+        "status": "existing",
+        "recommendation": "",
+        "ticket_summary": ""
+      },
+      {
+        "id": "f-new",
+        "asset": "new.example.test",
+        "severity": "low",
+        "title": "t-f-new",
+        "evidence": "",
+        "cve": [],
+        "kev": false,
+        "status": "new",
+        "recommendation": "",
+        "ticket_summary": ""
+      }
+    ]
+  },
+  {
+    "name": "initial",
+    "changes": {
+      "initial": true,
+      "complete": true,
+      "removal_after_runs": 2,
+      "new_assets": [
+        "claimed.example.test",
+        "new.example.test",
+        "www.example.test"
+      ],
+      "removed_assets": [],
+      "pending_removal": [],
+      "ownership_changes": [],
+      "opened_ports": [],
+      "closed_ports": [],
+      "version_changes": [],
+      "certificate_changes": [],
+      "new_findings": [
+        {
+          "id": "f-keep",
+          "asset": "www.example.test",
+          "severity": "high",
+          "title": "t-f-keep"
+        },
+        {
+          "id": "f-new",
+          "asset": "new.example.test",
+          "severity": "low",
+          "title": "t-f-new"
+        }
+      ],
+      "existing_findings": [],
+      "resolved_findings": [],
+      "shadow_it_candidates": [],
+      "possibly_decommissioned": []
+    },
+    "assets": [
+      {
+        "host": "claimed.example.test",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [],
+        "first_seen": "2026-12-01T22:00:00Z",
+        "last_seen": "2026-12-08T22:00:00Z"
+      },
+      {
+        "host": "new.example.test",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [
+          {
+            "port": 80,
+            "proto": "tcp",
+            "service": "http"
+          }
+        ],
+        "first_seen": "2026-12-08T22:00:00Z",
+        "last_seen": "2026-12-08T22:00:00Z"
+      },
+      {
+        "host": "www.example.test",
+        "ips": [
+          "203.0.113.1"
+        ],
+        "ownership": "owned",
+        "ports": [
+          {
+            "port": 22,
+            "proto": "tcp",
+            "service": "ssh",
+            "version": "9.0"
+          },
+          {
+            "port": 443,
+            "proto": "tcp"
+          },
+          {
+            "port": 8443,
+            "proto": "tcp",
+            "service": "https"
+          }
+        ],
+        "tls": {
+          "fingerprint": "bb",
+          "issuer": "CA1",
+          "not_after": "2026-12-08T22:00:00Z"
+        },
+        "first_seen": "2026-12-01T22:00:00Z",
+        "last_seen": "2026-12-08T22:00:00Z"
+      }
+    ],
+    "findings": [
+      {
+        "id": "f-keep",
+        "asset": "www.example.test",
+        "severity": "high",
+        "title": "t-f-keep",
+        "evidence": "",
+        "cve": [],
+        "kev": false,
+        "status": "new",
+        "recommendation": "",
+        "ticket_summary": ""
+      },
+      {
+        "id": "f-new",
+        "asset": "new.example.test",
+        "severity": "low",
+        "title": "t-f-new",
+        "evidence": "",
+        "cve": [],
+        "kev": false,
+        "status": "new",
+        "recommendation": "",
+        "ticket_summary": ""
+      }
+    ]
+  }
+]
