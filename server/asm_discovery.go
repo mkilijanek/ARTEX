@@ -294,13 +294,14 @@ func (s *Server) asmRunDiscovery(ctx context.Context, ses *asmSession) error {
 	}
 	// Fair planning (#484): the baseline re-check gets at most asmBaselineShare of the queue's cap here, before new
 	// discovery is planned, so a large baseline cannot use up the cap (and with it the tool budget) before the names CT
-	// finds. The rest of the baseline waits for asmRunBaselineRest, after the fingerprint stage.
+	// finds. The rest of the baseline waits for asmRunBaselineRest, after the fingerprint stage. The share never wraps
+	// past the end of the sorted baseline, so its items are claimed in rotation order (asmBaselineRotation).
 	seeds := asm.SeedDiscovery(ses.base)
-	base, _, err := s.asmBaselineRotation(ctx, ses)
+	base, cur, err := s.asmBaselineRotation(ctx, ses)
 	if err != nil {
 		return err
 	}
-	share := min(len(base), asmBaselineShare(q.Cap(), len(seeds)))
+	share := asmBaselineFirst(len(base), cur, asmBaselineShare(q.Cap(), len(seeds)))
 	if err := s.asmPlanWork(ctx, ses, rev, q, append(seeds, base[:share]...)); err != nil {
 		return err
 	}
@@ -311,8 +312,8 @@ func (s *Server) asmRunDiscovery(ctx context.Context, ses *asmSession) error {
 // new discovery and its fingerprinting had their turn. As many as the run's item cap and tool budget still allow are
 // re-checked, and the fingerprint stage runs again for the ones that resolved; the others are recorded
 // budget_exhausted PLAN_BUDGET (asmDeferWork). A host new discovery already planned (CT named it too), or one this run
-// already deferred (a pass before a restart), is not planned again. At its end the stage records where the next run's
-// rotation starts (asmBaselineNext).
+// already deferred (a pass before a restart), is not planned again. The items are planned and executed in two batches,
+// before and after the rotation wraps past the end of the sorted baseline, so they are claimed in rotation order.
 func (s *Server) asmRunBaselineRest(ctx context.Context, ses *asmSession) error {
 	ctx, stop, rev, err := s.asmWorkBegin(ctx, ses)
 	if err != nil {
@@ -328,7 +329,7 @@ func (s *Server) asmRunBaselineRest(ctx context.Context, ses *asmSession) error 
 	if err != nil || len(base) == 0 {
 		return err
 	}
-	share := min(len(base), asmBaselineShare(q.Cap(), len(asm.SeedDiscovery(ses.base))))
+	share := asmBaselineFirst(len(base), cur, asmBaselineShare(q.Cap(), len(asm.SeedDiscovery(ses.base))))
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
 	items, totals, err := s.m.pg.ASMRunWork(wctx, ses.run.ID)
 	var man asm.CoverageManifest
@@ -345,9 +346,13 @@ func (s *Server) asmRunBaselineRest(ctx context.Context, ses *asmSession) error 
 	}
 	deferred := asmPlanDeferred(man)
 	var rest []asm.WorkItem
-	for _, it := range base[share:] {
+	wrap := 0 // how many items of rest come before the rotation wraps
+	for i, it := range base[share:] {
 		if !planned[it.Key()] && !deferred[asm.CheckDNS+" "+it.Target] {
 			rest = append(rest, it)
+			if share+i < len(base)-cur {
+				wrap++
+			}
 		}
 	}
 	room := 0
@@ -355,38 +360,43 @@ func (s *Server) asmRunBaselineRest(ctx context.Context, ses *asmSession) error 
 		room = min(len(rest), q.Cap()-totals.Items, calls)
 	}
 	if room > 0 {
-		if err := s.asmPlanWork(ctx, ses, rev, q, rest[:room]); err != nil {
-			return err
-		}
-		if err := s.asmWorkLoop(ctx, ses, rev, q); err != nil {
-			return err
+		for _, batch := range [][]asm.WorkItem{rest[:min(wrap, room)], rest[min(wrap, room):room]} {
+			if len(batch) == 0 {
+				continue
+			}
+			if err := s.asmPlanWork(ctx, ses, rev, q, batch); err != nil {
+				return err
+			}
+			if err := s.asmWorkLoop(ctx, ses, rev, q); err != nil {
+				return err
+			}
 		}
 		if err := s.asmRunFingerprint(ctx, ses); err != nil {
 			return err
 		}
 	}
-	if err := s.asmDeferWork(ctx, ses, rest[max(room, 0):]); err != nil {
-		return err
-	}
-	return s.asmBaselineNext(ctx, ses, base, cur)
+	return s.asmDeferWork(ctx, ses, rest[max(room, 0):])
 }
 
-// Counters of the baseline rotation (#484), each written once per run (asmSetCountersOnce): baseline_cursor is the
-// position in the sorted in-scope baseline where the run's re-check starts, baseline_next where the next run's starts.
-const (
-	asmCtrBaseCursor = "baseline_cursor"
-	asmCtrBaseNext   = "baseline_next"
-)
+// asmBaselineFirst is how many items of a rotation of n from cur asmRunDiscovery plans: the share, never past the
+// wrap at the end of the sorted baseline.
+func asmBaselineFirst(n, cur, share int) int { return min(n, share, n-cur) }
+
+// asmCtrBaseCursor is the counter of the baseline rotation (#484), written once per run (asmSetCountersOnce): the
+// position in the sorted in-scope baseline where the run's re-check starts.
+const asmCtrBaseCursor = "baseline_cursor"
 
 // asmBaselineRotation is the run's baseline re-check items in the order they are planned (#484): the sorted in-scope
 // baseline rotated to start at the run's cursor, so that consecutive runs re-check consecutive parts of a baseline too
-// large for one run and every host is re-checked within ceil(baseline / share) healthy runs. The cursor comes from
-// durable state only: the run's own baseline_cursor (a pass after a restart), else the previous run's baseline_next
-// (where it stopped), else the previous run's baseline_cursor (it was cut before its end: its part again), else 0;
-// taken modulo the baseline's size and recorded as the run's baseline_cursor. Equal baseline and cursor, equal order.
+// large for one run. The cursor is the run's own baseline_cursor (a pass after a restart); otherwise it is derived from
+// the last earlier run with one: its rotation from its cursor, advanced past every host it actually re-checked, up to
+// the first one its durable dns_resolve work never reached (asmBaselineReached), whatever stage the run was cut in
+// (window, budget, crash). Without such a run it is 0. It is taken modulo the baseline's size and recorded as the run's
+// baseline_cursor. Equal baseline and cursor, equal order.
 func (s *Server) asmBaselineRotation(ctx context.Context, ses *asmSession) ([]asm.WorkItem, int, error) {
 	base := s.asmBaselineWork(ctx, ses)
-	if len(base) == 0 {
+	n := len(base)
+	if n == 0 {
 		return nil, 0, nil
 	}
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
@@ -396,59 +406,61 @@ func (s *Server) asmBaselineRotation(ctx context.Context, ses *asmSession) ([]as
 		return nil, 0, fmt.Errorf("read run: %w", err)
 	}
 	v, ok := parseASMCounters(run.Counters)[asmCtrBaseCursor]
+	cur := int((v%int64(n) + int64(n)) % int64(n))
 	if !ok {
+		cur = 0
 		runs, err := s.m.pg.ListASMRuns(wctx, ses.run.ScheduleID, 50)
 		if err != nil {
 			return nil, 0, fmt.Errorf("read runs: %w", err)
 		}
 		for _, r := range runs {
-			if r.ID >= ses.run.ID {
+			pv, ok := parseASMCounters(r.Counters)[asmCtrBaseCursor]
+			if r.ID >= ses.run.ID || !ok {
 				continue
 			}
-			c := parseASMCounters(r.Counters)
-			if v, ok = c[asmCtrBaseNext]; !ok {
-				v = c[asmCtrBaseCursor]
+			items, _, err := s.m.pg.ASMRunWork(wctx, r.ID)
+			if err != nil {
+				return nil, 0, fmt.Errorf("read work of run %d: %w", r.ID, err)
+			}
+			reached := asmBaselineReached(items)
+			pc := int((pv%int64(n) + int64(n)) % int64(n))
+			cur = pc
+			for i := 0; i < n; i++ {
+				if h := base[(pc+i)%n].Target; !reached[h] {
+					cur = (pc + i) % n
+					break
+				}
 			}
 			break
 		}
 	}
-	cur := int(((v % int64(len(base))) + int64(len(base))) % int64(len(base)))
 	if err := s.asmSetCountersOnce(wctx, ses.run.ID, asmCounters{asmCtrBaseCursor: int64(cur)}); err != nil {
 		return nil, 0, fmt.Errorf("record the baseline cursor: %w", err)
 	}
 	return append(slices.Clone(base[cur:]), base[:cur]...), cur, nil
 }
 
-// asmBaselineNext records where the next run's rotation starts: at the first host of base (the run's rotation from cur)
-// without an attempted dns_resolve in this run (ok, empty, partial, failed or timeout; never one only not_run,
-// budget_exhausted or interrupted), so that no host is skipped; cur again when every host was attempted.
-func (s *Server) asmBaselineNext(ctx context.Context, ses *asmSession, base []asm.WorkItem, cur int) error {
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
-	defer cancel()
-	man, err := s.m.pg.ASMRunCoverage(wctx, ses.run.ID)
-	if err != nil {
-		return fmt.Errorf("read coverage: %w", err)
-	}
-	attempted := map[string]bool{}
-	for _, e := range man.Entries {
-		if e.Check != asm.CheckDNS {
+// asmBaselineReached is the hosts whose dns_resolve item of a run reached a check (#484): done, failed, or attempted
+// with a check outcome (ok, empty, partial, failed, timeout). A failed or timed-out re-check counts as visited (its
+// coverage says so and C2 keeps the host's counter), so no single bad host holds the rotation; an item only planned,
+// skipped not_run, budget_exhausted or interrupted was never reached.
+func asmBaselineReached(items []asm.DurableWorkItem) map[string]bool {
+	out := map[string]bool{}
+	for _, w := range items {
+		if w.Item.Kind != asm.WorkDNSResolve {
 			continue
 		}
-		for _, a := range e.Attempts {
-			switch a.Outcome {
+		switch {
+		case w.State == asm.WorkDone || w.State == asm.WorkFailed:
+			out[w.Item.Target] = true
+		case w.Attempts > 0:
+			switch w.Outcome {
 			case asm.CoverageOK, asm.CoverageEmpty, asm.CoveragePartial, asm.CoverageFailed, asm.CoverageTimeout:
-				attempted[e.Target] = true
+				out[w.Item.Target] = true
 			}
 		}
 	}
-	next := cur
-	for i, it := range base {
-		if !attempted[it.Target] {
-			next = (cur + i) % len(base)
-			break
-		}
-	}
-	return s.asmSetCountersOnce(wctx, ses.run.ID, asmCounters{asmCtrBaseNext: int64(next)})
+	return out
 }
 
 // asmSetCountersOnce sets the counters of kv that the running run does not have yet (a later pass of the same run, after
