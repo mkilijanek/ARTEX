@@ -1007,8 +1007,8 @@ replaced by another on the same table, ...`) builds `asm_api_parameter_observati
   40,000 claims, `TestAPIInventoryFirstImportFKPlan`).** Three revisions into an empty schedule, on a shared host
   (load average 4–13), n=1 each:
   - before (main `8333bbd7`): 196.1 s, 175.1 s, 23.1 s. After the first ingest the check used the `5018` index with
-    `Rows Removed by Filter: 19999`, 19,889 buffers and 8.4 ms per call. The second ingest was still slow because its
-    plan was built before autoanalyze ran.
+    `Rows Removed by Filter: 19999`, 19,889 buffers and 8.4 ms per call. *Inference* (not measured): the second ingest was
+    still slow because its plan was built before autoanalyze ran; the statistics were only read after each ingest.
   - after (this migration): 17.2 s, 21.7 s, 22.2 s. The check used `asm_api_parameter_observations_param_idx` (index
     condition on `parameter_id`, 5 buffers, 0.06 ms) with no statistics at all. The prune cascade used the new index
     (0.08–0.09 ms). One `ANALYZE` of the table took 247–277 ms; nothing runs it.
