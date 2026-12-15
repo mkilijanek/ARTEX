@@ -1,4 +1,5 @@
 import {
+  ageText,
   authorizationGaps,
   emptyForm,
   deleteWarning,
@@ -16,6 +17,7 @@ import {
   previewText,
   runCounters,
   runDuration,
+  runOverview,
   runStatus,
   validateForm,
 } from "./asm.ts";
@@ -338,4 +340,62 @@ test("parseCoverage refuses other documents", () => {
   assert.equal(parseCoverage(JSON.stringify({ ...coverageDoc, totals: { ok: -1 } })), null);
   assert.equal(parseCoverage(JSON.stringify({ ...coverageDoc, checks: "x" })), null);
   assert.equal(parseCoverage(JSON.stringify({ ...coverageDoc, entries_total: "3" })), null);
+});
+
+function run(id, status, complete, extra = {}) {
+  return {
+    id,
+    schedule_id: 1,
+    task_id: null,
+    conversation_id: null,
+    status,
+    started_at: "2026-12-08T02:00:00Z",
+    finished_at: "2026-12-08T03:00:00Z",
+    window_end: null,
+    complete,
+    owned_prefixes: null,
+    counters: null,
+    stop_reason: "",
+    out_of_window: false,
+    out_of_window_by: "",
+    ...extra,
+  };
+}
+
+test("runOverview keeps the last complete baseline apart from the latest run", () => {
+  // Out of order on purpose: the overview sorts by id.
+  const o = runOverview([run(11, "complete", true), run(13, "partial", false), run(12, "failed", false)]);
+  assert.equal(o.latest.id, 13);
+  assert.equal(o.lastComplete.id, 11);
+  assert.equal(o.latestIsBaseline, false);
+  assert.equal(o.noBaseline, "");
+  const same = runOverview([run(5, "complete", true), run(4, "partial", false)]);
+  assert.equal(same.latestIsBaseline, true);
+});
+
+test("a baseline is the complete flag, never the status alone", () => {
+  // A run whose status says complete but that is not a baseline (for example it finished outside its window).
+  const o = runOverview([run(3, "complete", false), run(2, "partial", false)]);
+  assert.equal(o.lastComplete, null);
+  assert.equal(o.noBaseline, "None of the 2 runs of this schedule.");
+});
+
+test("no baseline is worded by what was loaded, never as no complete run", () => {
+  const full = Array.from({ length: 50 }, (_, i) => run(100 - i, "partial", false));
+  assert.equal(runOverview(full).noBaseline, "None in the last 50 runs; older runs are not loaded here.");
+  assert.equal(runOverview(full.slice(0, 1)).noBaseline, "None of the 1 run of this schedule.");
+  assert.equal(runOverview([]).noBaseline, "No run yet.");
+  assert.equal(runOverview([]).latest, null);
+  for (const n of [0, 1, 50]) assert.doesNotMatch(runOverview(full.slice(0, n)).noBaseline, /no complete run/i);
+});
+
+test("ageText is relative to the given now and never negative", () => {
+  const now = Date.parse("2026-12-10T12:00:00Z");
+  assert.equal(ageText("2026-12-10T11:59:30Z", now), "just now");
+  assert.equal(ageText("2026-12-10T11:59:00Z", now), "1 minute ago");
+  assert.equal(ageText("2026-12-10T10:00:00Z", now), "2 hours ago");
+  assert.equal(ageText("2026-12-08T12:00:00Z", now), "2 days ago");
+  assert.equal(ageText("2026-12-11T12:00:00Z", now), "in the future (clock skew)");
+  assert.equal(ageText(null, now), "time unknown");
+  assert.equal(ageText("not a time", now), "time unknown");
 });
