@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net/netip"
 	"strings"
 	"testing"
@@ -81,7 +82,7 @@ func TestASMFindingCheckMapping(t *testing.T) {
 				}
 				return
 			}
-			want := asm.FindingCheck{Version: asm.FindingCheckVersion, Class: c.class, Check: c.check, Target: c.tgt}
+			want := asm.FindingCheck{Version: asm.FindingCheckVersion, Class: c.class, Check: c.check, Target: c.tgt, Producer: asm.FindingProducerModel}
 			if got == nil || *got != want {
 				t.Fatalf("mapped %+v, want %+v", got, want)
 			}
@@ -89,9 +90,16 @@ func TestASMFindingCheckMapping(t *testing.T) {
 	}
 }
 
+// Evidence references of a model tool call (its tool use id) and of a fingerprint executor step (asmStepEvidence).
+const (
+	asmTestModelRef = "toolu_01findingcheck"
+	asmTestExecRef  = "work-0123456789abcdef0123456789abcdef-1-s0"
+)
+
 // asmFindingRunPass is one complete coverage run after the baseline: it records www and old again (both observed) and
-// records the given tls outcome on old's endpoint ("" records none). The model does not report the findings again.
-func asmFindingRunPass(f *asmFixture, cov *asmCovRuns, tlsKey string, tls asm.CoverageOutcome) *db.ASMRun {
+// records the given tls outcome on old's endpoint with evidence reference ref (tls "": none). The model does not
+// report the findings again.
+func asmFindingRunPass(f *asmFixture, cov *asmCovRuns, tlsKey string, tls asm.CoverageOutcome, ref string) *db.ASMRun {
 	f.t.Helper()
 	ctx, run := f.run()
 	cov.mark(run)
@@ -102,7 +110,9 @@ func asmFindingRunPass(f *asmFixture, cov *asmCovRuns, tlsKey string, tls asm.Co
 	f.asmCover(run, asm.CheckDNS, "www.asm-t.example", asm.CoverageOK, "")
 	f.asmCover(run, asm.CheckDNS, asmCovOld, asm.CoverageOK, "")
 	if tls != "" {
-		f.asmCover(run, asm.CheckTLS, tlsKey, tls, "")
+		if err := f.s.m.pg.RecordASMCoverage(context.Background(), run.ID, asm.CoverageEntry{Check: asm.CheckTLS, Target: tlsKey, Outcome: tls, Evidence: ref}); err != nil {
+			f.t.Fatal(err)
+		}
 	}
 	if out := f.mustOK(ctx, "asm_finish_run", `{"summary":"pass"}`); out["status"] != "complete" {
 		f.t.Fatalf("finish: %v", out)
@@ -125,8 +135,9 @@ func asmFindingsOf(f *asmFixture, run *db.ASMRun) map[string]asm.Finding {
 
 // #468 end to end: asm_record_finding stores the tls check and endpoint of a finding the run's TLS inspection observed
 // in findings.json, and leaves a finding no check observed unmapped. Run after run, the mapped finding counts only the
-// qualifying misses of its own check on its own endpoint, keeps its counter through a failed or interrupted check, and
-// is resolved at the threshold (2); the unmapped one stays no_target and is never resolved.
+// qualifying misses of its own check on its own endpoint that the model made (a clean executor-only or LLM-off check is
+// producer_not_run), keeps its counter through a failed or interrupted check, and is resolved at the threshold (2); the
+// unmapped one stays no_target and is never resolved.
 func TestASMFindingCheckResolution(t *testing.T) {
 	f := newASMFixture(t, "")
 	var cov asmCovRuns
@@ -155,7 +166,7 @@ func TestASMFindingCheckResolution(t *testing.T) {
 		t.Fatalf("baseline: %v", out)
 	}
 	fs := asmFindingsOf(f, base)
-	want := asm.FindingCheck{Version: asm.FindingCheckVersion, Class: asm.ClassCertInvalid, Check: asm.CheckTLS, Target: tlsKey}
+	want := asm.FindingCheck{Version: asm.FindingCheckVersion, Class: asm.ClassCertInvalid, Check: asm.CheckTLS, Target: tlsKey, Producer: asm.FindingProducerModel}
 	if c := fs[mapped].Coverage; c == nil || *c != want {
 		t.Fatalf("mapped finding coverage %+v, want %+v", c, want)
 	}
@@ -169,19 +180,31 @@ func TestASMFindingCheckResolution(t *testing.T) {
 	steps := []struct {
 		name     string
 		tls      asm.CoverageOutcome
-		missed   int // the mapped finding's missed_runs after the run (-1: resolved)
+		ref      string // the tls attempt's evidence reference ("": the model's)
+		missed   int    // the mapped finding's missed_runs after the run
 		reason   string
 		pending  bool
 		resolved bool
 	}{
+		// Executor-only or LLM-off runs: the check ran clean, but the model did not look again (ADR 0022 C1).
+		{name: "executor only", tls: asm.CoverageEmpty, ref: asmTestExecRef, missed: 0, reason: asm.AbsenceReasonProducerNotRun},
+		{name: "llm off, no reference", tls: asm.CoverageOK, ref: "-", missed: 0, reason: asm.AbsenceReasonProducerNotRun},
 		{name: "tls failed", tls: asm.CoverageFailed, missed: 0, reason: asm.AbsenceReasonFailed},
 		{name: "qualifying miss", tls: asm.CoverageEmpty, missed: 1, pending: true},
+		{name: "executor only again", tls: asm.CoverageOK, ref: asmTestExecRef, missed: 1, reason: asm.AbsenceReasonProducerNotRun},
 		{name: "tls interrupted", tls: asm.CoverageInterrupted, missed: 1, reason: asm.AbsenceReasonIncomplete},
 		{name: "no tls entry", missed: 1, reason: asm.AbsenceReasonNoEntry},
 		{name: "threshold", tls: asm.CoverageOK, missed: 2, resolved: true},
 	}
 	for _, s := range steps {
-		run := asmFindingRunPass(f, &cov, tlsKey, s.tls)
+		ref := s.ref
+		switch ref {
+		case "":
+			ref = asmTestModelRef
+		case "-":
+			ref = ""
+		}
+		run := asmFindingRunPass(f, &cov, tlsKey, s.tls, ref)
 		ch, _ := f.changesOf(run)
 		got := asmFindingsOf(f, run)
 		m := got[mapped]
@@ -219,6 +242,18 @@ func TestASMFindingCheckResolution(t *testing.T) {
 		sum := f.artifact(run, "summary.md")
 		if s.pending != strings.Contains(sum, "- Findings pending resolution (qualifying misses below the threshold of 2 runs): 1") {
 			t.Fatalf("%s: summary.md:\n%s", s.name, sum)
+		}
+	}
+}
+
+// asmModelAttempt tells a model tool call's attempt from the deterministic executors' (#468).
+func TestASMModelAttempt(t *testing.T) {
+	for ref, want := range map[string]bool{
+		asmTestModelRef: true, "call_abc123": true,
+		asmTestExecRef: false, "work-0123456789abcdef0123456789abcdef-2": false, "scan-0123456789abcdef0123456789abcdef-1": false, "": false,
+	} {
+		if got := asmModelAttempt(asm.CoverageAttempt{Outcome: asm.CoverageOK, Evidence: ref}); got != want {
+			t.Errorf("asmModelAttempt(%q) = %v, want %v", ref, got, want)
 		}
 	}
 }

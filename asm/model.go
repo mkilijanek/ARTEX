@@ -135,16 +135,37 @@ type Finding struct {
 const FindingCheckVersion = 1
 
 // FindingCheck is the coverage reference of a finding in findings.json: the
-// finding's class, the check type that observed it and the exact coverage
+// finding's class, the check type that observed it, the exact coverage
 // target that check addressed (an endpoint key, or the host for a host-level
-// check). Version is FindingCheckVersion. A findings.json without it (every
-// file before #468) still parses: the field is optional.
+// check) and the producer that decided the finding. Version is
+// FindingCheckVersion. A findings.json without it (every file before #468)
+// still parses: the field is optional.
 type FindingCheck struct {
-	Version int          `json:"v"`
-	Class   FindingClass `json:"class"`
-	Check   string       `json:"check"`
-	Target  string       `json:"target"`
+	Version  int          `json:"v"`
+	Class    FindingClass `json:"class"`
+	Check    string       `json:"check"`
+	Target   string       `json:"target"`
+	Producer string       `json:"producer"`
 }
+
+// Producers of a finding (FindingCheck.Producer, FindingCoverageRef.Producer).
+//
+// A clean run of a check is negative evidence for a finding only if the
+// producer that decides the finding looked at that check's result again (ADR
+// 0022 C1): a check that never emits the finding itself cannot prove it gone.
+//
+//   - FindingProducerModel: the model judged the finding from the check's
+//     output (asm_record_finding). A miss counts only when, in that run, an
+//     ok or empty attempt of the (check, target) came from a model-driven
+//     tool call (DiffOptions.ModelAttempt). Every finding today is of this
+//     kind, and so is any other or empty value: the strictest rule applies.
+//   - FindingProducerCheck: the check itself emits the finding, with no
+//     model judgement; its own qualifying outcome is enough. No finding
+//     class is produced this way today.
+const (
+	FindingProducerModel = "model"
+	FindingProducerCheck = "check"
+)
 
 // Fingerprint is the ADR 4.4 finding identity: sha256(asset_key | class |
 // stable_detail), hex encoded. The parts are joined with a NUL byte so no

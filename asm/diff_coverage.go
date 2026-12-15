@@ -26,6 +26,7 @@ const (
 	AbsenceReasonOutOfScope          = "out_of_scope"          // the guard refused the target
 	AbsenceReasonCoverageNotAchieved = "coverage_not_achieved" // ok/empty, but the required coverage was not achieved
 	AbsenceReasonRunIncomplete       = "run_incomplete"        // qualifying evidence, but the run is not complete
+	AbsenceReasonProducerNotRun      = "producer_not_run"      // the check ran clean, but the finding's producer (the model) did not look again
 )
 
 // UnverifiedAbsence is a fact the run did not observe and could not prove
@@ -55,6 +56,7 @@ type coverageDiff struct {
 	scanned   map[string]map[int]bool
 	endpoints map[PortRef]string
 	findings  map[string]FindingCoverageRef
+	model     func(CoverageAttempt) bool
 	out       []UnverifiedAbsence
 }
 
@@ -92,6 +94,7 @@ func newCoverageDiff(opts DiffOptions) *coverageDiff {
 		c.endpoints[portRefKey(r.Asset, Port{Port: r.Port, Proto: r.Proto})] = t
 	}
 	c.findings = opts.FindingCoverage
+	c.model = opts.ModelAttempt
 	return c
 }
 
@@ -252,7 +255,7 @@ func (c *coverageDiff) findingRef(f Finding) FindingCoverageRef {
 		return r
 	}
 	if r := f.Coverage; r != nil && r.Version == FindingCheckVersion {
-		return FindingCoverageRef{Class: r.Class, Check: r.Check, Target: r.Target}
+		return FindingCoverageRef{Class: r.Class, Check: r.Check, Target: r.Target, Producer: r.Producer}
 	}
 	return FindingCoverageRef{}
 }
@@ -262,12 +265,36 @@ func (c *coverageDiff) findingRef(f Finding) FindingCoverageRef {
 func (c *coverageDiff) findingAbsent(f Finding) bool {
 	r := c.findingRef(f)
 	u := UnverifiedAbsence{Kind: FactFinding, Asset: assetKeyOf(f.Asset), FindingID: f.ID, Check: r.Check, Target: r.Target}
-	if reason := c.qualify(&u, r.Class, nil); reason != "" {
+	reason := c.qualify(&u, r.Class, nil)
+	if reason == "" && r.Producer != FindingProducerCheck && !c.modelLooked(r.Check, r.Target) {
+		reason = AbsenceReasonProducerNotRun
+	}
+	if reason != "" {
 		u.MissedRuns = f.MissedRuns
 		c.report(u, reason)
 		return false
 	}
 	return true
+}
+
+// modelLooked reports whether the (check, target) entry has an ok or empty
+// attempt made by a model-driven tool call (DiffOptions.ModelAttempt): the
+// producer of a model finding evaluated the check's result in this run. An
+// attempt beyond the retained ones is not known, so it does not count.
+func (c *coverageDiff) modelLooked(check, target string) bool {
+	if c.model == nil {
+		return false
+	}
+	e, ok := c.entry(check, target)
+	if !ok {
+		return false
+	}
+	for _, a := range e.Attempts {
+		if (a.Outcome == CoverageOK || a.Outcome == CoverageEmpty) && c.model(a) {
+			return true
+		}
+	}
+	return false
 }
 
 // sorted returns the unverified absences in a fixed order.

@@ -61,6 +61,13 @@ type DiffOptions struct {
 	// the reference the finding carries itself (Finding.Coverage, #468); a
 	// finding with neither is never resolved (no_target).
 	FindingCoverage map[string]FindingCoverageRef
+	// ModelAttempt reports whether a coverage attempt was made by a
+	// model-driven tool call, as opposed to a deterministic executor item.
+	// A finding whose producer is the model (FindingProducerModel) counts a
+	// miss only when its (check, target) has an ok or empty attempt for which
+	// ModelAttempt is true: the model looked again and did not report it. nil
+	// treats no attempt as the model's, so no model finding counts a miss.
+	ModelAttempt func(CoverageAttempt) bool
 }
 
 // FindingCoverageRef names the check that re-tests a finding and the exact
@@ -70,6 +77,9 @@ type FindingCoverageRef struct {
 	Class  FindingClass
 	Check  string
 	Target string
+	// Producer is FindingProducerModel (also when empty or unknown) or
+	// FindingProducerCheck; see FindingCheck.
+	Producer string
 }
 
 // PortRef names a port on an asset.

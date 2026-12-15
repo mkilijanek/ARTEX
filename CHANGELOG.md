@@ -6,8 +6,9 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed: coverage-qualified finding resolution (#468, Refs #381, Refs #246, Refs #362)
 
-- `findings.json` entries get two optional fields. `coverage` is `{"v": 1, "class", "check", "target"}`: the finding's
-  class, the check (`service`, `tls`, `http` or `path`) and the exact coverage target (endpoint key) that observed it.
+- `findings.json` entries get two optional fields. `coverage` is `{"v": 1, "class", "check", "target", "producer"}`: the
+  finding's class, the check (`service`, `tls`, `http` or `path`) and the exact coverage target (endpoint key) that
+  observed it, and who decided the finding (`model` for every finding today; no class is emitted by a check alone).
   `missed_runs` counts its consecutive qualifying misses (ADR 0022 C2). Both are attributes, not identity: finding ids
   are unchanged. Both are omitted when absent, so a `findings.json` written before this change still parses, and an
   unmapped finding is written byte for byte as before. An older binary refuses a `findings.json` that has them, as it
@@ -19,8 +20,11 @@ All notable changes to this project are documented in this file. The format is b
   change, has no mapping. Such a finding stays `no_target` and is never resolved by a run with a coverage version.
 - Behaviour change for runs with a coverage version: a finding is now resolved only when its own check ran `ok` or
   `empty` on its own target in `RemovalAfterRuns` consecutive complete runs (default 2), like an asset is removed. Before
-  that it stays existing, and `changes.json` lists it in `pending_resolution` (omitted when empty). `summary.md` shows
-  the count, and the run view lists them. A failed, timed-out, partial, interrupted, out-of-scope or missing check
+  that it stays existing, and `changes.json` lists it in `pending_resolution` (omitted when empty). A miss of a model
+  finding counts only if the model itself re-ran that check on that target in the run (an `ok` or `empty` attempt
+  whose evidence reference is a tool use id, not a `work-`/`scan-` executor item; ADR 0022 C1): an executor-only or
+  LLM-off run carries it over unchanged as unverified `producer_not_run`. `summary.md` shows the number of pending
+  findings, and the run view lists them. A failed, timed-out, partial, interrupted, out-of-scope or missing check
   leaves the counter unchanged, and a report of the finding resets it. Historical runs (coverage version 0) keep the
   legacy rule: one complete run resolves.
 

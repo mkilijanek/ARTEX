@@ -14,8 +14,23 @@ import (
 
 func mappedFinding(id, host string, class FindingClass, check, target string) Finding {
 	f := finding(id, host, SeverityHigh)
-	f.Coverage = &FindingCheck{Version: FindingCheckVersion, Class: class, Check: check, Target: target}
+	f.Coverage = &FindingCheck{Version: FindingCheckVersion, Class: class, Check: check, Target: target, Producer: FindingProducerModel}
 	return f
+}
+
+// Evidence references of the tests: a model tool call (its tool use id) and a deterministic executor item.
+const (
+	modelRef = "toolu_01model"
+	execRef  = "work-0123456789abcdef0123456789abcdef-1-s0"
+)
+
+func testModelAttempt(a CoverageAttempt) bool { return strings.HasPrefix(a.Evidence, "toolu_") }
+
+// modelOpts is covOpts with the model attempt classifier of the tests.
+func modelOpts(m *CoverageManifest) DiffOptions {
+	o := covOpts(m)
+	o.ModelAttempt = testModelAttempt
+	return o
 }
 
 func findingByID(t *testing.T, fs []Finding, id string) Finding {
@@ -52,7 +67,7 @@ func TestFindingCheckResolvedAcrossThreshold(t *testing.T) {
 			h := asset("a.example.test", port(443, "https", ""))
 			base := Snapshot{Assets: []Asset{h}, Findings: []Finding{mappedFinding("f", "a.example.test", ClassCertInvalid, CheckTLS, epKey("a"))}}
 			cur := Snapshot{Assets: []Asset{h}}
-			opts := covOpts(manifestOf(t, CoverageEntry{Check: CheckTLS, Target: epKey("a"), Outcome: outcome}))
+			opts := modelOpts(manifestOf(t, CoverageEntry{Check: CheckTLS, Target: epKey("a"), Outcome: outcome, Evidence: modelRef}))
 
 			r1 := Diff(base, cur, opts)
 			if len(r1.Changes.ResolvedFindings) != 0 {
@@ -116,12 +131,12 @@ func TestFindingCheckUnqualifiedKeepsCounter(t *testing.T) {
 			var m *CoverageManifest
 			if c.entry.Outcome != "" {
 				e := c.entry
-				e.Check, e.Target = CheckHTTP, epKey("b")
+				e.Check, e.Target, e.Evidence = CheckHTTP, epKey("b"), modelRef
 				m = manifestOf(t, e)
 			} else {
 				m = manifestOf(t, CoverageEntry{Check: CheckDNS, Target: "a.example.test", Outcome: CoverageOK})
 			}
-			opts := covOpts(m)
+			opts := modelOpts(m)
 			opts.RemovalAfterRuns = 2
 			opts.Complete = !c.partial
 			r := Diff(base, Snapshot{Assets: []Asset{h}}, opts)
@@ -153,7 +168,7 @@ func TestFindingCheckRetryAfterFailureNotQualifying(t *testing.T) {
 		CoverageEntry{Check: CheckService, Target: epKey("c"), Outcome: CoverageOK})
 	f := mappedFinding("f", "a.example.test", ClassExposedRDP, CheckService, epKey("c"))
 	f.MissedRuns = 1
-	r := Diff(Snapshot{Findings: []Finding{f}}, Snapshot{}, covOpts(m))
+	r := Diff(Snapshot{Findings: []Finding{f}}, Snapshot{}, modelOpts(m))
 	if got := findingByID(t, r.Findings, "f"); got.Status != StatusExisting || got.MissedRuns != 1 {
 		t.Fatalf("stored %+v, want existing with missed_runs 1", got)
 	}
@@ -175,7 +190,7 @@ func TestFindingCheckUnrelatedSuccessQualifiesNothing(t *testing.T) {
 	)
 	base := Snapshot{Assets: []Asset{h}, Findings: []Finding{f}}
 	for run := 1; run <= 3; run++ {
-		r := Diff(base, Snapshot{Assets: []Asset{h}}, covOpts(m))
+		r := Diff(base, Snapshot{Assets: []Asset{h}}, modelOpts(m))
 		if len(r.Changes.ResolvedFindings) != 0 || len(r.Changes.PendingResolution) != 0 {
 			t.Fatalf("run %d: resolved %v pending %+v", run, refIDs(r.Changes.ResolvedFindings), r.Changes.PendingResolution)
 		}
@@ -191,7 +206,7 @@ func TestFindingCheckUnrelatedSuccessQualifiesNothing(t *testing.T) {
 
 	// A mapping to a check that is not capable of the class qualifies nothing either.
 	g := mappedFinding("g", "a.example.test", ClassExposedSensitive, CheckTLS, epKey("d"))
-	r := Diff(Snapshot{Findings: []Finding{g}}, Snapshot{}, covOpts(m))
+	r := Diff(Snapshot{Findings: []Finding{g}}, Snapshot{}, modelOpts(m))
 	if len(r.Unverified) != 1 || r.Unverified[0].Reason != AbsenceReasonNotCapable || findingStatus(r.Findings, "g") != StatusExisting {
 		t.Fatalf("not capable mapping: %+v %+v", r.Unverified, r.Findings)
 	}
@@ -212,7 +227,7 @@ func TestFindingCheckUnmappedNeverResolved(t *testing.T) {
 	}
 	es = append(es, CoverageEntry{Check: CheckDNS, Target: "a.example.test", Outcome: CoverageOK},
 		CoverageEntry{Check: CheckPortScan, Target: "a.example.test", Outcome: CoverageOK})
-	opts := covOpts(manifestOf(t, es...))
+	opts := modelOpts(manifestOf(t, es...))
 	opts.RemovalAfterRuns = 1
 	base := Snapshot{Assets: []Asset{h}, Findings: []Finding{llm, future}}
 	for run := 1; run <= 3; run++ {
@@ -251,7 +266,7 @@ func TestFindingCheckReobservedResets(t *testing.T) {
 	c := mappedFinding("f", "a.example.test", ClassCertInvalid, CheckTLS, epKey("b"))
 	c.MissedRuns = 7 // whatever the producer wrote, the diff stores 0
 	c2 := finding("g", "a.example.test", SeverityHigh)
-	r := Diff(Snapshot{Findings: []Finding{b, b2}}, Snapshot{Findings: []Finding{c, c2}}, covOpts(manifestOf(t, CoverageEntry{Check: CheckTLS, Target: epKey("a"), Outcome: CoverageEmpty})))
+	r := Diff(Snapshot{Findings: []Finding{b, b2}}, Snapshot{Findings: []Finding{c, c2}}, modelOpts(manifestOf(t, CoverageEntry{Check: CheckTLS, Target: epKey("a"), Outcome: CoverageEmpty})))
 	f := findingByID(t, r.Findings, "f")
 	if f.Status != StatusExisting || f.MissedRuns != 0 || f.Coverage.Target != epKey("b") {
 		t.Fatalf("f stored %+v", f)
@@ -321,14 +336,14 @@ func TestFindingCheckMixedCoverage(t *testing.T) {
 	// The current run still sees every host and port; only the findings are gone.
 	cur := Snapshot{Assets: []Asset{hA, hB, hC}}
 	m := manifestOf(t,
-		CoverageEntry{Check: CheckTLS, Target: epKey("1"), Outcome: CoverageEmpty},
-		CoverageEntry{Check: CheckService, Target: epKey("2"), Outcome: CoverageOK},
+		CoverageEntry{Check: CheckTLS, Target: epKey("1"), Outcome: CoverageEmpty, Evidence: modelRef},
+		CoverageEntry{Check: CheckService, Target: epKey("2"), Outcome: CoverageOK, Evidence: modelRef},
 		CoverageEntry{Check: CheckPath, Target: epKey("3"), Outcome: CoverageInterrupted},
 		CoverageEntry{Check: CheckService, Target: epKey("4"), Outcome: CoverageFailed},
 		CoverageEntry{Check: CheckHTTP, Target: epKey("6"), Outcome: CoverageOK},
 		CoverageEntry{Check: CheckHTTP, Target: epKey("3"), Outcome: CoverageOK}, // b's http ran: not the path check
 	)
-	opts := covOpts(m)
+	opts := modelOpts(m)
 	opts.RemovalAfterRuns = 2
 	r := Diff(base, cur, opts)
 
@@ -415,5 +430,106 @@ func TestFindingChecks(t *testing.T) {
 		if got := FindingChecks(class); !reflect.DeepEqual(got, want) {
 			t.Errorf("FindingChecks(%s) = %v, want %v", class, got, want)
 		}
+	}
+}
+
+// TestFindingProducerNotRunNeverResolves: an LLM-off or executor-only run whose
+// deterministic checks ran clean on the finding's own target never counts a
+// miss for a model finding, whatever the number of runs: it is carried over
+// unchanged as producer_not_run. Also without a classifier at all.
+func TestFindingProducerNotRunNeverResolves(t *testing.T) {
+	for _, name := range []string{"executor attempts", "no evidence", "no classifier"} {
+		t.Run(name, func(t *testing.T) {
+			ev := execRef
+			if name == "no evidence" {
+				ev = ""
+			}
+			m := manifestOf(t,
+				CoverageEntry{Check: CheckTLS, Target: epKey("a"), Outcome: CoverageEmpty, Evidence: ev},
+				CoverageEntry{Check: CheckTLS, Target: epKey("a"), Outcome: CoverageOK, Evidence: "scan-0123"})
+			opts := modelOpts(m)
+			if name == "no classifier" {
+				m = manifestOf(t, CoverageEntry{Check: CheckTLS, Target: epKey("a"), Outcome: CoverageEmpty, Evidence: modelRef})
+				opts = covOpts(m)
+			}
+			opts.RemovalAfterRuns = 1
+			f := mappedFinding("f", "a.example.test", ClassCertInvalid, CheckTLS, epKey("a"))
+			f.MissedRuns = 1
+			base := Snapshot{Findings: []Finding{f}}
+			for run := 1; run <= 5; run++ {
+				r := Diff(base, Snapshot{}, opts)
+				got := findingByID(t, r.Findings, "f")
+				if got.Status != StatusExisting || got.MissedRuns != 1 || len(r.Changes.ResolvedFindings)+len(r.Changes.PendingResolution) != 0 {
+					t.Fatalf("run %d: %+v resolved %v pending %+v", run, got, refIDs(r.Changes.ResolvedFindings), r.Changes.PendingResolution)
+				}
+				want := []UnverifiedAbsence{{Kind: FactFinding, Asset: "a.example.test", FindingID: "f", Check: CheckTLS, Target: epKey("a"),
+					Outcome: m.Entries[0].Outcome, Status: AbsenceUnverified, Reason: AbsenceReasonProducerNotRun, MissedRuns: 1}}
+				if !reflect.DeepEqual(r.Unverified, want) {
+					t.Fatalf("run %d unverified\n got %+v\nwant %+v", run, r.Unverified, want)
+				}
+				base = nextBaseline(r)
+			}
+		})
+	}
+}
+
+// TestFindingProducerMixedRuns: executor-only runs and runs in which the model
+// re-ran the check alternate; only the model runs count a miss, the others
+// keep the counter, and the finding is resolved at the threshold.
+func TestFindingProducerMixedRuns(t *testing.T) {
+	exec := modelOpts(manifestOf(t, CoverageEntry{Check: CheckService, Target: epKey("c"), Outcome: CoverageEmpty, Evidence: execRef}))
+	llm := modelOpts(manifestOf(t,
+		CoverageEntry{Check: CheckService, Target: epKey("c"), Outcome: CoverageEmpty, Evidence: execRef},
+		CoverageEntry{Check: CheckService, Target: epKey("c"), Outcome: CoverageOK, Evidence: modelRef}))
+	exec.RemovalAfterRuns, llm.RemovalAfterRuns = 2, 2
+	base := Snapshot{Findings: []Finding{mappedFinding("f", "a.example.test", ClassExposedRDP, CheckService, epKey("c"))}}
+	steps := []struct {
+		name   string
+		opts   DiffOptions
+		missed int // -1: resolved
+	}{
+		{"executor only", exec, 0},
+		{"llm", llm, 1},
+		{"executor only", exec, 1},
+		{"executor only", exec, 1},
+		{"llm", llm, -1},
+	}
+	for i, s := range steps {
+		r := Diff(base, Snapshot{}, s.opts)
+		got := findingByID(t, r.Findings, "f")
+		if s.missed < 0 {
+			if got.Status != StatusResolved || !reflect.DeepEqual(refIDs(r.Changes.ResolvedFindings), []string{"f"}) {
+				t.Fatalf("step %d %s: %+v, want resolved", i, s.name, got)
+			}
+			break
+		}
+		if got.Status != StatusExisting || got.MissedRuns != s.missed {
+			t.Fatalf("step %d %s: %+v, want existing with missed_runs %d", i, s.name, got, s.missed)
+		}
+		base = nextBaseline(r)
+	}
+}
+
+// TestFindingProducerCheckResolvesOnItsOwnCheck: a finding the check itself
+// emits (FindingProducerCheck; no class is produced that way today) resolves
+// on the check's own qualifying outcome, executor attempts included.
+func TestFindingProducerCheckResolvesOnItsOwnCheck(t *testing.T) {
+	f := mappedFinding("f", "a.example.test", ClassLegacyTLSOnly, CheckTLS, epKey("a"))
+	f.Coverage.Producer = FindingProducerCheck
+	opts := modelOpts(manifestOf(t, CoverageEntry{Check: CheckTLS, Target: epKey("a"), Outcome: CoverageEmpty, Evidence: execRef}))
+	opts.RemovalAfterRuns = 2
+	r := Diff(Snapshot{Findings: []Finding{f}}, Snapshot{}, opts)
+	if got := findingByID(t, r.Findings, "f"); got.MissedRuns != 1 || len(r.Unverified) != 0 {
+		t.Fatalf("run 1: %+v unverified %+v", got, r.Unverified)
+	}
+	r = Diff(nextBaseline(r), Snapshot{}, opts)
+	if !reflect.DeepEqual(refIDs(r.Changes.ResolvedFindings), []string{"f"}) {
+		t.Fatalf("run 2 resolved %v", refIDs(r.Changes.ResolvedFindings))
+	}
+	// An unknown producer is treated as the model's.
+	f.Coverage.Producer = "someone"
+	r = Diff(Snapshot{Findings: []Finding{f}}, Snapshot{}, opts)
+	if len(r.Unverified) != 1 || r.Unverified[0].Reason != AbsenceReasonProducerNotRun {
+		t.Fatalf("unknown producer: %+v", r.Unverified)
 	}
 }

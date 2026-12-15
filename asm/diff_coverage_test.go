@@ -93,6 +93,8 @@ func TestDiffCoverageMixedRun(t *testing.T) {
 		"f-tls-failed":  {Class: ClassCertInvalid, Check: CheckTLS, Target: epKey("7")},
 		"f-tls-timeout": {Class: ClassLegacyTLSOnly, Check: CheckTLS, Target: epKey("8")},
 	}
+	// Every attempt counts as the model's here; the producer gate (#468) is tested in diff_finding_check_test.go.
+	opts.ModelAttempt = func(CoverageAttempt) bool { return true }
 	res := Diff(base, cur, opts)
 	ch := res.Changes
 
@@ -434,6 +436,8 @@ func fullCoverage(t *testing.T) DiffOptions {
 		"f-gone": {Class: ClassExposedSensitive, Check: CheckPath, Target: epKey("6")},
 		"f-ip":   {Class: ClassExposedRDP, Check: CheckService, Target: epKey("5")},
 	}
+	// Every attempt counts as the model's here; the producer gate (#468) is tested in diff_finding_check_test.go.
+	opts.ModelAttempt = func(CoverageAttempt) bool { return true }
 	return opts
 }
 

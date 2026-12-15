@@ -72,6 +72,7 @@ func (s *Server) asmCoverageOptions(ctx context.Context, run *db.ASMRun, buf *as
 	}
 	opts.CoverageVersion = v
 	opts.ScannedPorts = buf.scannedPortsLocked()
+	opts.ModelAttempt = asmModelAttempt // a model finding counts a miss only when the model looked again (#468)
 	m, err := s.m.pg.ASMRunCoverage(ctx, run.ID)
 	switch {
 	case err != nil:
