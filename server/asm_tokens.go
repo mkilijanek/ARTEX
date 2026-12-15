@@ -21,9 +21,11 @@ import (
 //     minus cache read minus cache write), so each call counts max(0, input - cache read) + output. The counters
 //     input_tokens, cache_read_tokens and cache_write_tokens still hold the reported numbers unchanged;
 //   - the stop is checked when a call ends, so the call that crosses the limit is paid for and the next one is not made;
-//   - a run over its budget ends partial with the stop reason token_budget, and never complete.
+//   - the budget bounds only the model: when it is used up the LLM stage ends with the status token_budget
+//     (llm_stage:token_budget) and the run finalizes on its deterministic coverage, complete or partial
+//     (asm_pipeline.go, ADR 0022 C6).
 
-// errASMTokenBudget is the cancellation cause of a run that used its token budget.
+// errASMTokenBudget is the cancellation cause of the LLM stage of a run that used its token budget.
 var errASMTokenBudget = errors.New("the run used its token budget")
 
 // asmStopTokenBudget is the stop reason of a run that used its token budget.
