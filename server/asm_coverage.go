@@ -68,9 +68,6 @@ type asmCallCov struct {
 	detail        string
 	taken         bool // the attempt was handed to asmLog
 	entry         *asm.CoverageEntry
-	// pinned keeps target as the plan named it: the discovery executor keys an endpoint_probe item by its own
-	// asm.EndpointKey (virtual host and scheme included), which endpoint must not replace (asm_discovery.go).
-	pinned bool
 	// result is the outcome of the call as settle classified it, also for a call without a target (an ASN query), so
 	// the discovery executor settles its work item with exactly the outcome the coverage attempt records; "" before.
 	result       asm.CoverageOutcome
@@ -162,7 +159,7 @@ func asmEndpointTarget(scheduleID int64, host string, ip netip.Addr, port int, s
 
 // endpoint keys the call by the endpoint it dialled (see asmEndpointTarget); the host stays when no key can be built.
 func (c *asmCallCov) endpoint(scheduleID int64, host string, ip netip.Addr, port int, scheme string) {
-	if c == nil || c.check == "" || c.pinned {
+	if c == nil || c.check == "" {
 		return
 	}
 	if k := asmEndpointTarget(scheduleID, host, ip, port, scheme); k != "" {

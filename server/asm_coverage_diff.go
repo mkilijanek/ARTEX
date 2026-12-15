@@ -25,10 +25,12 @@ import (
 //   - Ports (#428). DiffOptions.ScannedPorts names, per host, the ports the run's port scans completed a dial to
 //     (asmRunBuf.notePortScan). A host any of whose scans stopped early, FILTERED included, names none: a filtered host
 //     never closes a port and never counts a miss for one.
-//   - Mappings. The run does not yet record which endpoint a service probe addressed or which check and endpoint would
-//     re-test a finding, so EndpointTargets and FindingCoverage are empty. Every such absence is therefore carried
-//     over and listed as unverified with reason no_target, in changes.json and summary.md: a missing mapping is
-//     visible, never silent.
+//   - Mappings. EndpointTargets names, for each (asset, port) whose service the fingerprint executor probed
+//     (asm_fingerprint.go, #391), the coverage target of that probe, so the absence of that service is qualified by
+//     the probe's outcome. A service no executor item probed (for example one only the model probed) and every
+//     finding (FindingCoverage: a finding records neither its check nor its endpoint) have no mapping: such an
+//     absence is carried over and listed as unverified with reason no_target, in changes.json and summary.md: a
+//     missing mapping is visible, never silent.
 
 // asmCoverageVersion is the coverage version of run (ADR 0022 C4): db.ASMRunCoverageVersion, 1 for a run started with
 // its coverage marker (db.StartASMRun), 0 for a historical run without one (the legacy rule). A lookup that fails
@@ -76,6 +78,13 @@ func (s *Server) asmCoverageOptions(ctx context.Context, run *db.ASMRun, buf *as
 		log.Printf("[asm] run=%d coverage manifest has no entry; the diff fails closed (%s)", run.ID, asm.CoverageMissing)
 	default:
 		opts.Coverage = &m
+	}
+	// The endpoint mapping of the services the fingerprint executor probed (#391). A failed read leaves it empty: every
+	// service absence is then carried over as no_target, never cleared.
+	if t, err := s.asmEndpointTargets(ctx, run.ID); err != nil {
+		log.Printf("[asm] run=%d endpoint mapping: %v; service absences stay unverified", run.ID, err)
+	} else if len(t) > 0 {
+		opts.EndpointTargets = t
 	}
 	return v, &m
 }
