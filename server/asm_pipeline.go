@@ -109,6 +109,8 @@ func (s *Server) asmRunPipeline(ctx context.Context, ses *asmSession) string {
 		stop = asmStageStop("discovery", ctx, err)
 	} else if err := s.asmRunFingerprint(ctx, ses); err != nil {
 		stop = asmStageStop("fingerprint", ctx, err)
+	} else if err := s.asmRunBaselineRest(ctx, ses); err != nil {
+		stop = asmStageStop("baseline", ctx, err)
 	}
 	if stop == "" {
 		stop = s.asmWorkCut(ctx, ses)

@@ -15,6 +15,7 @@ import {
 } from "@/lib/asm-api-inventory";
 import type { Me } from "@/lib/auth";
 import type { ChatMention } from "@/lib/chat-mentions";
+import { mockASMArtifact } from "@/lib/mock/asm";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
 import { reportExportFilename, reportExportUrl } from "@/lib/report-export.mjs";
@@ -1025,7 +1026,12 @@ export const api = {
   // asmArtifactBlob fetches one stored file (or the baseline.json view) with the Bearer header; the server never
   // serves it as HTML. truncated is the server's flag that the stored file was cut at its size cap.
   asmArtifactBlob: async (runId: number, name: string) => {
-    if (MOCK) throw new Error("ASM files are not available in the demo");
+    if (MOCK) {
+      // The demo runs' synthetic files (lib/mock/asm.ts); anything else is not in the demo.
+      const text = mockASMArtifact(runId, name);
+      if (text === undefined) throw new Error("ASM files are not available in the demo");
+      return { blob: new Blob([text], { type: "application/octet-stream" }), truncated: false };
+    }
     const token = getToken();
     const r = await fetch(`/api/asm/runs/${runId}/artifacts/${encodeURIComponent(name)}`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},

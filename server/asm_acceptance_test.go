@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -552,5 +553,178 @@ func TestASMAcceptanceA03QueryValuesAndOrderShareOperation(t *testing.T) {
 	}
 	if hits := asmFXSweep(t, x.asmFixture, qv1, qv2, "zz_name"); len(hits) != 0 {
 		t.Fatalf("query names or values were stored:\n%s", strings.Join(hits, "\n"))
+	}
+}
+
+// A22 (declared-metadata discovery lifecycle, #464, slices #462 and #463 of #322): native runs of the production pipeline
+// (no modelOnly override, no LLM) against the synthetic application with declared documents on.
+//   - Discovery and attribution: the declared operations of api.*'s /openapi.json are stored on the api origin under a
+//     documented-discovered source (disc-<origin>-<path digest>) whose revision names the run.
+//   - Coexistence: an offline import (documented-imported) and the scans (observed) on the same origin keep their own
+//     sources, revisions and observations; nothing is merged across them.
+//   - Field-level changes: a second run with a retyped field records additions-only claim changes against the first
+//     revision (a documented source is partial, #314 A11).
+//   - Denials: the redirect of /swagger.json out of scope is refused (out_of_scope, nothing dialled); the malformed
+//     /v3/api-docs and the oversized big.*/openapi.json are coverage limitations that store nothing; no request ever
+//     reaches a declared route (the fixture's request log), and no inert document value is stored.
+//
+// A21, A23 and A28 are the tests above (TestASMAcceptanceA21ObservedInventory, TestASMAcceptanceZeroOutOfScopeNetwork,
+// TestASMAcceptanceRepeatScanEnrichesAndNeverRemoves) and asm_acceptance_lifecycle_test.go; they run unchanged.
+func TestASMAcceptanceA22DeclaredMetadataLifecycle(t *testing.T) {
+	x := newASMFXFixture(t)
+	x.s.asmRT().pipeline = nil // the production pipeline (asm_run.go), not the fixture's modelOnly override
+	x.noLLM()
+	x.app.docs.Store(1)
+	pg, sid, ctx := x.s.m.pg, x.sched.ID, context.Background()
+	org := asmLCAPIOrigin(t, sid)
+	discSrc := "disc-" + org.ID + "-" + asmAPIDocPathDigest("/openapi.json")
+	declKey := "http://" + asmFXHost("api") + ":80 " + asm.APIDeclaredTemplate + " "
+
+	// The imported side, mapped to the same origin before the runs.
+	rid, err := x.s.asmImportOfflineOpenAPI(ctx, sid, []byte(asmLCImportDoc), asm.APIOriginIdentity{ScheduleID: sid, Scheme: "http", Host: asmFXHost("api")})
+	if err != nil {
+		t.Fatalf("import: %v", err)
+	}
+
+	run1 := x.mustRun(ASMRunRequest{})
+	if run1.Status != db.ASMRunComplete && run1.Status != db.ASMRunPartial {
+		t.Fatalf("run 1: %+v", run1)
+	}
+	if c := x.counters(run1); c["api_doc_revisions"] < 1 {
+		t.Fatalf("run 1 stored no declared document: %v", c)
+	}
+
+	// Discovery and attribution.
+	inv := asmLCInventory(t, pg, sid)
+	declared := []string{declKey + "GET /v1/declared/{itemId}", declKey + "POST /v1/declared-admin"}
+	for _, k := range declared {
+		o, ok := inv[k]
+		if !ok {
+			t.Fatalf("no declared %s; operations %v", k, asmFXKeys(inv))
+		}
+		if o.OriginID != org.ID || o.DocumentedFirstAt == nil || o.ObservedFirstAt != nil {
+			t.Errorf("declared %s: %+v", k, o.APIOperationRow)
+		}
+		obs, _, err := pg.ListAPIOperationObservations(ctx, sid, o.ID, db.APIObservationCursor{}, db.APIListMax)
+		if err != nil || len(obs) != 1 || obs[0].SourceID != discSrc || obs[0].FactKind != "documented" ||
+			asm.APISourceProvenance(obs[0].SourceID) != asm.APIProvenanceDocumentedDiscovered {
+			t.Errorf("declared %s observations %v %+v", k, err, obs)
+		}
+	}
+	revs := asmLCRevisions(t, pg, sid, discSrc)
+	if len(revs) != 1 || revs[0].RunID == nil || *revs[0].RunID != run1.ID || revs[0].FactKind != "documented" || revs[0].SourceKind != "specification" {
+		t.Fatalf("discovered revisions %+v", revs)
+	}
+	rid1 := revs[0].RevisionID
+
+	// Coexistence: three kinds of source on one origin, each operation observed only by its own kind.
+	srcs, _, err := pg.ListAPISources(ctx, sid, "", db.APIListMax)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prov := map[string]string{}
+	for _, s := range srcs {
+		prov[s.ID] = asm.APISourceProvenance(s.ID)
+	}
+	if prov["scan-"+org.ID] != asm.APIProvenanceObserved || prov["import-"+org.ID] != asm.APIProvenanceDocumentedImported || prov[discSrc] != asm.APIProvenanceDocumentedDiscovered {
+		t.Fatalf("sources by provenance %v", prov)
+	}
+	if r := asmLCRevisions(t, pg, sid, "import-"+org.ID); len(r) != 1 || r[0].RevisionID != rid {
+		t.Fatalf("the run changed the import's ledger: %+v", r)
+	}
+	for k, o := range inv {
+		obs, _, err := pg.ListAPIOperationObservations(ctx, sid, o.ID, db.APIObservationCursor{}, db.APIListMax)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kinds := map[string]bool{}
+		for _, ob := range obs {
+			kinds[asm.APISourceProvenance(ob.SourceID)] = true
+		}
+		want := asm.APIProvenanceObserved
+		switch {
+		case o.Kind == asm.APIDeclaredTemplate && strings.HasPrefix(o.SafePath, "/v1/declared"): // http:80 and https:443 serve it
+			want = asm.APIProvenanceDocumentedDiscovered
+		case o.Kind == asm.APIDeclaredTemplate:
+			want = asm.APIProvenanceDocumentedImported
+		}
+		if len(kinds) != 1 || !kinds[want] {
+			t.Errorf("%s is observed by %v, want only %s", k, kinds, want)
+		}
+	}
+
+	// Denials and limitations, from the coverage of run 1.
+	ep := func(host string, ip string, port int, scheme string) string {
+		return asmEndpointTarget(sid, host, netip.MustParseAddr(ip), port, scheme)
+	}
+	cov := map[string]string{}
+	for _, e := range x.coverage(run1.ID).Entries {
+		cov[e.Check+" "+e.Target] = string(e.Outcome) + "/" + e.Detail
+	}
+	apiHTTP := ep(asmFXHost("api"), "192.0.2.10", 80, "http")
+	for _, c := range []struct{ path, target, want string }{
+		{"/openapi.json", apiHTTP, "ok/" + asmDocIngested},
+		{"/swagger.json", apiHTTP, string(asm.CoverageOutOfScope) + "/"},
+		{"/v3/api-docs", apiHTTP, "failed/" + asmDocInvalid},
+		{"/openapi.json", ep(asmFXHost("big"), "192.0.2.11", 80, "http"), "failed/" + asmDocTooLarge},
+	} {
+		got, ok := cov[asmAPIDocCheckName(c.path)+" "+c.target]
+		if !ok || !strings.HasPrefix(got, c.want) {
+			t.Errorf("coverage of %s on %s: %q, want %s", c.path, c.target, got, c.want)
+		}
+	}
+	for _, s := range srcs {
+		bigOrg, _ := asm.NewAPIOrigin(asm.APIOriginIdentity{ScheduleID: sid, Scheme: "http", Host: asmFXHost("big"), BasePath: "/"})
+		if s.ID == "disc-"+org.ID+"-"+asmAPIDocPathDigest("/v3/api-docs") || strings.HasPrefix(s.ID, "disc-"+bigOrg.ID) {
+			t.Errorf("a rejected document stored the source %s", s.ID)
+		}
+	}
+	for _, d := range x.nf.addrs() {
+		if strings.HasPrefix(d, "192.0.2.200:") {
+			t.Errorf("the out-of-scope redirect target was dialled: %s", d)
+		}
+	}
+	if r := x.denied.requests(); len(r) != 0 {
+		t.Errorf("the denied listener received %d requests: %+v", len(r), r)
+	}
+
+	// Run 2 with the retyped document: one more revision, additions-only claim changes.
+	x.advance(5 * time.Minute)
+	x.app.docs.Store(2)
+	run2 := x.mustRun(ASMRunRequest{})
+	if run2.Status != db.ASMRunComplete && run2.Status != db.ASMRunPartial {
+		t.Fatalf("run 2: %+v", run2)
+	}
+	revs = asmLCRevisions(t, pg, sid, discSrc)
+	if len(revs) != 2 || revs[1].RevisionID != rid1 || revs[0].RunID == nil || *revs[0].RunID != run2.ID {
+		t.Fatalf("discovered revisions after run 2 %+v", revs)
+	}
+	row, err := pg.GetAPISourceRevision(ctx, sid, discSrc, revs[0].RevisionID)
+	if err != nil || row.BaselineID != rid1 {
+		t.Fatalf("run 2 revision %+v %v", row, err)
+	}
+	changes, _, err := pg.ListAPIClaimChanges(ctx, sid, discSrc, revs[0].RevisionID, db.APIClaimChangeCursor{}, db.APIListMax)
+	if err != nil || len(changes) == 0 {
+		t.Fatalf("claim changes of run 2: %v %+v", err, changes)
+	}
+	for _, c := range changes {
+		if len(c.Added) == 0 || len(c.Removed) != 0 || !slices.Contains(c.Added, "string") {
+			t.Errorf("a claim change of a partial source is not additions only: %+v", c)
+		}
+	}
+	for _, k := range declared {
+		if _, ok := asmLCInventory(t, pg, sid)[k]; !ok {
+			t.Errorf("run 2 removed the declared %s", k)
+		}
+	}
+
+	// No request reached a declared route (either document's, or the import's template) and nothing wrote.
+	for _, r := range x.app.requests() {
+		if strings.HasPrefix(r.Path, "/v1/declared") || strings.HasPrefix(r.Path, "/v1/orders/") || (r.Method != "GET" && r.Method != "HEAD") {
+			t.Errorf("a request reached a declared route or was not a read: %+v", r)
+		}
+	}
+	if hits := asmFXSweep(t, x.asmFixture, asmFXDocSentinel, asmLCImportSentinel); len(hits) != 0 {
+		t.Fatalf("inert document values were stored:\n%s", strings.Join(hits, "\n"))
 	}
 }
