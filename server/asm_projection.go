@@ -34,14 +34,17 @@ import (
 //
 // assets.json is asm.Diff(baseline, current).Assets; the projection is the durable counterpart of current only, so
 // first_seen, last_seen, missed_runs and the carry-over of baseline entries are stamped by Diff whichever input it gets.
-// What a switched producer would still lack (asmProjectionGaps in asm_legacy_import_test.go, with the classification of
-// each, #386): values the durable model must never hold (ports[].version, tls.issuer, tls.subject, tls.sans,
-// http.title, http.server, http.headers, http.redirects; Diff would read the omitted version and issuer as a change
-// against a baseline that has them); unverified candidates and an owned IP literal recorded without an open port (#384
-// writes no row for either); and the first_seen of an asset that returns to the baseline after its removal (the
-// durable first sighting, where the buffer restarts it). So asmFinalize keeps writing assets.json from asm.Diff over
-// the buffer, unchanged. The parity test (Diff over the buffer against Diff over the projection, assets and changes)
-// fails when a difference appears or disappears, so the list stays the exact condition of a producer switch.
+// What a switched producer would still lack (asmProjectionBlockers and asmProjectionAccepted in
+// asm_legacy_import_test.go, with the classification of each, #386). Blockers: unverified candidates and an owned IP
+// literal (#384 writes no row for a candidate, and no observation records an IP literal before its first open port);
+// ports[].version and tls.issuer (values the model must never hold, but Diff reads an omitted one as a change against a
+// baseline that has it); the first_seen of an asset that returns to the baseline after its removal (the durable first
+// sighting, where the buffer restarts it). Accepted (c) omissions, which no consumer decides anything from:
+// tls.subject, tls.sans, http.title, http.server, http.headers, http.redirects, and the protocols and suites of a cut
+// TLS sweep. So asmFinalize keeps writing assets.json from asm.Diff over the buffer, unchanged. The parity test (Diff
+// over the buffer against Diff over the projection, assets and changes) fails when a difference appears that is in
+// neither list or a listed one disappears, so the lists stay the exact condition of a switch.
+// asmRecoverInterrupted (asm_salvage.go) already writes a recovered run's assets.json as Diff over this projection.
 //
 // Observed and inferred stay apart: assets.json has one service field, so the projection reports in Inferred every
 // value it filled from an inferred observation (service_hint), and never lets an inferred value replace an observed one.
