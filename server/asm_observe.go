@@ -75,23 +75,26 @@ func (s *Server) asmRecordObservations(ctx context.Context, ses *asmSession, sou
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWriteTimeout)
 	defer cancel()
 	var failed int64
-	for i, in := range obs {
-		in.ScheduleID, in.RunID, in.Source, in.EvidenceRef, in.ObservedAt = ses.run.ScheduleID, ses.run.ID, source, ref, at.UTC()
-		if wctx.Err() != nil { // the write budget of the unit is spent: the rest is not stored
-			failed += int64(len(obs) - i)
-			log.Printf("[asm] run=%d observation %s/%s not stored: %v (%d left)", ses.run.ID, source, in.Kind, wctx.Err(), len(obs)-i)
-			break
+	// The observations of a call that returns after the run's end are late (asm_pipeline.go): none is stored.
+	s.asmUnlessSettled(ses.run.ID, func() {
+		for i, in := range obs {
+			in.ScheduleID, in.RunID, in.Source, in.EvidenceRef, in.ObservedAt = ses.run.ScheduleID, ses.run.ID, source, ref, at.UTC()
+			if wctx.Err() != nil { // the write budget of the unit is spent: the rest is not stored
+				failed += int64(len(obs) - i)
+				log.Printf("[asm] run=%d observation %s/%s not stored: %v (%d left)", ses.run.ID, source, in.Kind, wctx.Err(), len(obs)-i)
+				break
+			}
+			_, err := s.asmObsWrite(wctx, in)
+			switch {
+			case err == nil:
+			case errors.Is(err, db.ErrASMObservationConflict):
+				log.Printf("[asm] run=%d observation %s/%s already stored in this run with other content; the first is kept", ses.run.ID, source, in.Kind)
+			default:
+				failed++
+				log.Printf("[asm] run=%d observation %s/%s not stored: %v", ses.run.ID, source, in.Kind, err)
+			}
 		}
-		_, err := s.asmObsWrite(wctx, in)
-		switch {
-		case err == nil:
-		case errors.Is(err, db.ErrASMObservationConflict):
-			log.Printf("[asm] run=%d observation %s/%s already stored in this run with other content; the first is kept", ses.run.ID, source, in.Kind)
-		default:
-			failed++
-			log.Printf("[asm] run=%d observation %s/%s not stored: %v", ses.run.ID, source, in.Kind, err)
-		}
-	}
+	})
 	if failed == 0 {
 		return nil
 	}

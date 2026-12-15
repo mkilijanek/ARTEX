@@ -84,10 +84,16 @@ func asmAwait(pipe <-chan string, d time.Duration) bool {
 	}
 }
 
-// asmUnlessSettled runs write, an executor's own write to the run (a coverage attempt, a work item closed), unless the
-// runner has settled the run's calls (asmSettleCalls): a write after that is late and is not made, so nothing changes
-// a run that is being finalized. As in asmLog, the check and the write are one step under the ledger's lock; a run
-// without a ledger (not driven by this process) is written as before. It reports whether write ran.
+// asmUnlessSettled runs write, an executor's own write to the run (a coverage attempt, a work item closed or settled,
+// an observation), unless the run's calls are settled: a write after that is late and is not made, so nothing changes
+// a run that is being finalized or is finalized. As in asmLog, the check and the write are one step under the ledger's
+// lock. It reports whether write ran.
+//
+// Invariant (Q05 of #393): an executor of this process may outlive its run's end (the runner's wait for it is
+// bounded) and the run's closed ledger (openLedger's sweep forgets it), and the database takes a coverage attempt, a
+// work item change or an observation of a run that is no longer running. So a run without a ledger here is written
+// only while its stored status is running (asmEndedWithoutLedger): that is a run this process does not drive (one of a
+// process that died, being recovered; one built by a test), and a run's end is final, so the check holds for the write.
 func (s *Server) asmUnlessSettled(runID int64, write func()) bool {
 	if led := s.asmRT().ledgerOf(runID); led != nil {
 		led.mu.Lock()
@@ -96,9 +102,21 @@ func (s *Server) asmUnlessSettled(runID int64, write func()) bool {
 			log.Printf("[asm] run=%d late executor write after the run's calls were settled: not made", runID)
 			return false
 		}
+	} else if s.asmEndedWithoutLedger(runID) {
+		log.Printf("[asm] run=%d late executor write after the run ended: not made", runID)
+		return false
 	}
 	write()
 	return true
+}
+
+// asmEndedWithoutLedger reports whether a run that has no call ledger in this process is not running (or cannot be
+// read): a write to it is late. See asmUnlessSettled.
+func (s *Server) asmEndedWithoutLedger(runID int64) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), asmWriteTimeout)
+	defer cancel()
+	run, err := s.m.pg.GetASMRun(ctx, runID)
+	return err != nil || run.Status != db.ASMRunRunning
 }
 
 // asmRunPipeline runs the deterministic stages of the run of ses in order and returns "" when they reached their end,

@@ -207,18 +207,22 @@ func (s *Server) asmRunAPIDocs(ctx context.Context, ses *asmSession, stop string
 	record := func(check, target string, o asm.CoverageOutcome, detail string) {
 		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
 		defer cancel()
-		delta := s.asmRecordCoverage(wctx, ses.run.ID, asmAPIDocTool, asm.CoverageEntry{Check: check, Target: target, Outcome: o, Detail: detail})
-		if len(delta) > 0 {
-			_ = s.m.pg.WithASMRun(wctx, ses.run.ID, func(t *db.ASMRunTx) error {
-				if t.Run.Status != db.ASMRunRunning {
-					return nil
-				}
-				c := parseASMCounters(t.Run.Counters)
-				for k, v := range delta {
-					c[k] += v
-				}
-				return t.SetCounters(c.marshal())
-			})
+		if !s.asmUnlessSettled(ses.run.ID, func() { // a pair closed after the run's end is late (asm_pipeline.go)
+			delta := s.asmRecordCoverage(wctx, ses.run.ID, asmAPIDocTool, asm.CoverageEntry{Check: check, Target: target, Outcome: o, Detail: detail})
+			if len(delta) > 0 {
+				_ = s.m.pg.WithASMRun(wctx, ses.run.ID, func(t *db.ASMRunTx) error {
+					if t.Run.Status != db.ASMRunRunning {
+						return nil
+					}
+					c := parseASMCounters(t.Run.Counters)
+					for k, v := range delta {
+						c[k] += v
+					}
+					return t.SetCounters(c.marshal())
+				})
+			}
+		}) {
+			return
 		}
 		sum.Skipped++
 	}
