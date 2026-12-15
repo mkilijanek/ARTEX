@@ -319,7 +319,7 @@ func (s *Server) asmPromptBody(sched *db.ASMSchedule, limits asm.Limits, windowE
 		"[organisation]", org,
 		"[organization]", org,
 		"[RoE-ID]", sched.RoeID,
-		"[scanner egress IPs]", "none: this release is passive and sends nothing to the organisation's systems",
+		"[scanner egress IPs]", "the egress address of this ARTEX server (port scans, service, TLS, HTTP and path probes of in-scope hosts)",
 		"[user agent]", limits.UserAgent,
 		"[window]", fmt.Sprintf("%s to %s %s", sched.WindowStart, sched.WindowEnd, sched.Timezone),
 		"[window end]", windowEnd.UTC().Format(time.RFC3339),
