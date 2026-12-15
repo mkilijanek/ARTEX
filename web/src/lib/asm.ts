@@ -397,7 +397,10 @@ export function deleteWarning(lastRunStatus: string | null | undefined): { block
     "Deleting removes the schedule, its inventory, all its runs and their stored files (assets, findings, changes, " +
     "summary, actions log), including the baseline the next run would compare with. This cannot be undone.";
   if (lastRunStatus && runIsActive(lastRunStatus)) {
-    return { blocked: true, text: "The schedule has an active run, so it cannot be deleted until that run ends. " + text };
+    return {
+      blocked: true,
+      text: "The schedule has an active run, so it cannot be deleted until that run ends. " + text,
+    };
   }
   return { blocked: false, text };
 }
@@ -518,6 +521,17 @@ export interface RunOverview {
   // noBaseline says why there is no lastComplete, bounded by what was loaded: never "no complete run" when older runs
   // may exist beyond the list.
   noBaseline: string;
+}
+
+// idHref is a link to pathname with ?param=id, built only from a positive safe integer id (a run, a task), as a URL
+// object, so no text of a response can reach the href as markup or as another URL part. null: render the id as text.
+export function idHref(
+  pathname: string,
+  param: string,
+  id: unknown,
+): { pathname: string; query: Record<string, string> } | null {
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) return null;
+  return { pathname, query: { [param]: String(id) } };
 }
 
 // runOverview reads the loaded runs (newest first; sorted again by id here). A partial, failed or skipped run is never

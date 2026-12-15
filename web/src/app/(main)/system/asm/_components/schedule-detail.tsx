@@ -16,6 +16,7 @@ import {
   type ASMSchedule,
   ageText,
   formatBytes,
+  idHref,
   inventoryProblem,
   outOfWindowLabel,
   runCounters,
@@ -147,12 +148,7 @@ export function ScheduleDetail({
                   return (
                     <TableRow key={r.id}>
                       <TableCell>
-                        <Link
-                          className="text-primary underline-offset-4 hover:underline"
-                          href={`/system/asm/run?id=${r.id}`}
-                        >
-                          #{r.id}
-                        </Link>
+                        <RunLink run={r} label={`#${r.id}`} />
                       </TableCell>
                       <TableCell className="space-x-1">
                         <RunStatusBadge status={r.status} />
@@ -162,7 +158,9 @@ export function ScheduleDetail({
                           </Badge>
                         ) : null}
                       </TableCell>
-                      <TableCell className="whitespace-nowrap text-xs">{when(r.started_at, schedule.timezone)}</TableCell>
+                      <TableCell className="whitespace-nowrap text-xs">
+                        {when(r.started_at, schedule.timezone)}
+                      </TableCell>
                       <TableCell className="text-xs">{runDuration(r) || "-"}</TableCell>
                       <TableCell className="text-xs">{counters || "-"}</TableCell>
                     </TableRow>
@@ -218,10 +216,14 @@ export function ScheduleDetail({
   );
 }
 
-function RunLink({ run }: { run: ASMRun }) {
+// RunLink links a run only by a validated id (idHref); any other id is shown as text.
+function RunLink({ run, label }: { run: ASMRun; label?: string }) {
+  const text = label ?? `run #${run.id}`;
+  const href = idHref("/system/asm/run", "id", run.id);
+  if (!href) return <span>{text}</span>;
   return (
-    <Link className="text-primary underline-offset-4 hover:underline" href={`/system/asm/run?id=${run.id}`}>
-      run #{run.id}
+    <Link className="text-primary underline-offset-4 hover:underline" href={href}>
+      {text}
     </Link>
   );
 }

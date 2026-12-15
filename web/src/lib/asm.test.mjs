@@ -1,13 +1,14 @@
 import {
   ageText,
   authorizationGaps,
-  emptyForm,
   deleteWarning,
+  emptyForm,
   enableFailure,
   formatOutcomeCounts,
   formatWhen,
   formFromSchedule,
   formToPayload,
+  idHref,
   inventoryProblem,
   outOfWindowLabel,
   parseChanges,
@@ -226,7 +227,10 @@ test("parseChanges renders sections and refuses a cut file", () => {
   assert.deepEqual(v.rows.find((r) => r.key === "new_findings").items, ["[high] Open admin (a.example)"]);
   assert.match(v.rows.find((r) => r.key === "version_changes").items[0], /1\.0 -> 1\.1/);
   assert.equal(v.coverageError, "");
-  assert.equal(v.rows.find((r) => r.key === "unverified"), undefined);
+  assert.equal(
+    v.rows.find((r) => r.key === "unverified"),
+    undefined,
+  );
   assert.equal(parseChanges(doc.slice(0, 20)), null);
   assert.equal(parseChanges("[]"), null);
 });
@@ -241,8 +245,21 @@ test("parseChanges shows coverage_missing and the unverified absences (#381)", (
       coverage_error: "coverage_missing",
       unverified: [
         { kind: "asset", asset: "old.example.test", status: "unverified", reason: "coverage_missing", missed_runs: 1 },
-        { kind: "port", asset: "www.example.test", port: 8443, proto: "tcp", status: "unverified", reason: "coverage_missing" },
-        { kind: "finding", asset: "www.example.test", finding_id: "0123456789abcdef", status: "unverified", reason: "no_target" },
+        {
+          kind: "port",
+          asset: "www.example.test",
+          port: 8443,
+          proto: "tcp",
+          status: "unverified",
+          reason: "coverage_missing",
+        },
+        {
+          kind: "finding",
+          asset: "www.example.test",
+          finding_id: "0123456789abcdef",
+          status: "unverified",
+          reason: "no_target",
+        },
       ],
     }),
   );
@@ -414,4 +431,28 @@ test("ageText is relative to the given now and never negative", () => {
   assert.equal(ageText("2026-12-11T12:00:00Z", now), "in the future (clock skew)");
   assert.equal(ageText(null, now), "time unknown");
   assert.equal(ageText("not a time", now), "time unknown");
+});
+
+test("idHref links only a positive safe integer id, as a URL object; anything else is text (CodeQL js/xss-through-dom)", () => {
+  assert.deepEqual(idHref("/system/asm/run", "id", 13), { pathname: "/system/asm/run", query: { id: "13" } });
+  assert.deepEqual(idHref("/function/tasks/detail", "id", Number.MAX_SAFE_INTEGER), {
+    pathname: "/function/tasks/detail",
+    query: { id: String(Number.MAX_SAFE_INTEGER) },
+  });
+  for (const bad of [
+    0,
+    -1,
+    1.5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.MAX_SAFE_INTEGER + 1,
+    "13",
+    '13"><img src=x onerror=alert(1)>',
+    "javascript:alert(1)",
+    null,
+    undefined,
+    {},
+    [13],
+  ])
+    assert.equal(idHref("/system/asm/run", "id", bad), null, String(bad));
 });
