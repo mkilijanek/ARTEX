@@ -18,10 +18,13 @@ import {
   ASM_ARTIFACT_NAMES,
   type ASMArtifact,
   type ASMChangesView,
+  type ASMCoverageView,
   type ASMRun,
   formatBytes,
+  formatOutcomeCounts,
   outOfWindowLabel,
   parseChanges,
+  parseCoverage,
   prettyJson,
   previewText,
   runCounters,
@@ -37,6 +40,7 @@ interface Preview {
   cut: boolean; // the view is not the whole stored file
   storedTruncated: boolean; // the server cut the file at its size cap
   changes: ASMChangesView | null;
+  coverage: ASMCoverageView | null;
 }
 
 function save(blob: Blob, name: string) {
@@ -48,6 +52,54 @@ function save(blob: Blob, name: string) {
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
+}
+
+// CoverageView renders coverage.json (#379): the counts per effective outcome, overall and per check.
+function CoverageView({ view, text }: { view: ASMCoverageView; text: string }) {
+  return (
+    <div className="space-y-3">
+      {view.coverageError ? <p className="text-destructive text-xs">Coverage error: {view.coverageError}.</p> : null}
+      {view.available ? (
+        <>
+          <p className="text-muted-foreground text-xs">
+            {view.entriesTotal} checked pairs (check, target); attempts retained {view.attemptsRetained}, beyond the cap{" "}
+            {view.attemptsTruncated}.
+            {view.truncated
+              ? ` The entries list was cut at the file's size cap (${view.entriesOmitted} omitted); the counts are exact.`
+              : ""}
+          </p>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Check</TableHead>
+                <TableHead>Entries by effective outcome</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <TableRow>
+                <TableCell className="font-medium text-xs">All checks</TableCell>
+                <TableCell className="font-mono text-xs">{formatOutcomeCounts(view.totals)}</TableCell>
+              </TableRow>
+              {view.checks.map((c) => (
+                <TableRow key={c.check}>
+                  <TableCell className="font-mono text-xs">{c.check}</TableCell>
+                  <TableCell className="font-mono text-xs">{formatOutcomeCounts(c.counts)}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </>
+      ) : (
+        <p className="text-destructive text-xs">The coverage manifest could not be read, so no counts are reported.</p>
+      )}
+      <details>
+        <summary className="text-muted-foreground cursor-pointer text-xs">Raw file</summary>
+        <pre className="bg-muted mt-2 max-h-[60vh] overflow-auto rounded-md p-3 text-xs whitespace-pre-wrap break-all">
+          {text}
+        </pre>
+      </details>
+    </div>
+  );
 }
 
 function RunInner() {
@@ -119,6 +171,7 @@ function RunInner() {
         cut,
         storedTruncated: truncated,
         changes: name === "changes.json" ? parseChanges(full) : null,
+        coverage: name === "coverage.json" ? parseCoverage(full) : null,
       });
     } catch (e) {
       toast.error(`Preview failed: ${errMsg(e)}`);
@@ -326,7 +379,8 @@ function RunInner() {
             ) : null}
           </CardHeader>
           <CardContent>
-            {preview.changes ? (
+            {preview.coverage ? <CoverageView view={preview.coverage} text={preview.text} /> : null}
+            {!preview.coverage && preview.changes ? (
               <div className="space-y-3">
                 {preview.changes.initial ? (
                   <p className="text-muted-foreground text-xs">
@@ -370,7 +424,8 @@ function RunInner() {
                   </pre>
                 </details>
               </div>
-            ) : (
+            ) : null}
+            {preview.coverage || preview.changes ? null : (
               <pre className="bg-muted max-h-[70vh] overflow-auto rounded-md p-3 text-xs whitespace-pre-wrap break-all">
                 {preview.text}
               </pre>

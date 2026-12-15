@@ -166,6 +166,20 @@ func TestASMRecoverInterruptedRunFromDurableObservations(t *testing.T) {
 			t.Errorf("no %s", n)
 		}
 	}
+	// A run with a coverage version gets its coverage.json from the stored manifest (#379); a historical run gets none.
+	if v, err := pg.ASMRunCoverageVersion(bg, a.run); err != nil {
+		t.Fatal(err)
+	} else if cj, ok := arts["coverage.json"]; (v != 0) != ok {
+		t.Errorf("coverage version %d, coverage.json present=%v", v, ok)
+	} else if ok {
+		var head struct {
+			RunID           int64 `json:"run_id"`
+			CoverageVersion int   `json:"coverage_version"`
+		}
+		if err := json.Unmarshal([]byte(cj), &head); err != nil || head.RunID != a.run || head.CoverageVersion != v {
+			t.Errorf("coverage.json of the recovered run: %+v %v", head, err)
+		}
+	}
 	snap, err := asm.ParseSnapshot([]byte(arts["assets.json"]), []byte(arts["findings.json"]))
 	if err != nil {
 		t.Fatal(err)
@@ -366,5 +380,49 @@ func TestASMRecoveryFailureEndsTheRunAsFailed(t *testing.T) {
 	}
 	if ended, err := f.s.asmEndStaleRun(bg, got); err != nil || ended {
 		t.Fatalf("second end: ended=%v err=%v", ended, err)
+	}
+}
+
+// A recovered run of the current coverage version (every run StartASMRun creates) gets its coverage.json from the stored
+// manifest (#379): the attempts the dead process stored, available, never reinterpreted as complete.
+func TestASMRecoveredRunWritesCoverageJSON(t *testing.T) {
+	a := newASMActive(t, "")
+	pg := a.s.m.pg
+	bg := context.Background()
+	if _, err := pg.Exec(`INSERT INTO asm_run_coverage_totals (run_id, attempts) VALUES ($1, 0)`, a.run); err != nil {
+		t.Fatal(err) // the marker StartASMRun writes with the run
+	}
+	ctx, cancel := context.WithCancel(a.ctx)
+	a.mustOK(ctx, "asm_record_asset", `{"host":"www.asm-t.example"}`)
+	a.mustOK(ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`)
+	cancel()
+	a.s.asmDropBuf(a.run)
+
+	ended, err := a.s.asmRecoverInterrupted(bg, a.run)
+	if err != nil || !ended {
+		t.Fatalf("recovery: ended=%v err=%v", ended, err)
+	}
+	arts := asmStoredArtifacts(t, a.s, a.run)
+	cj, ok := arts["coverage.json"]
+	if !ok {
+		t.Fatalf("no coverage.json; artifacts: %v", slices.Sorted(maps.Keys(arts)))
+	}
+	var doc struct {
+		RunID           int64 `json:"run_id"`
+		CoverageVersion int   `json:"coverage_version"`
+		Available       bool  `json:"available"`
+		EntriesTotal    int   `json:"entries_total"`
+	}
+	if err := json.Unmarshal([]byte(cj), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.RunID != a.run || doc.CoverageVersion != asm.DiffCoverageVersion || !doc.Available || doc.EntriesTotal == 0 {
+		t.Fatalf("coverage.json of the recovered run: %+v\n%s", doc, cj)
+	}
+	if again, err := a.s.asmRecoverInterrupted(bg, a.run); err != nil || again {
+		t.Fatalf("second recovery: ended=%v err=%v", again, err)
+	}
+	if after := asmStoredArtifacts(t, a.s, a.run); after["coverage.json"] != cj {
+		t.Fatal("the second recovery changed coverage.json")
 	}
 }
