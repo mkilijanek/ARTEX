@@ -29,13 +29,13 @@ import (
 func newRunFixture(t *testing.T, mod func(*db.ASMScheduleInput)) *asmFixture {
 	t.Helper()
 	until := time.Date(2027, 6, 1, 0, 0, 0, 0, time.UTC)
-	f := newASMFixtureWith(t, "", func(in *db.ASMScheduleInput) {
+	// The service context is live from New on and never reassigned: startup goroutines read s.ctx (#504).
+	f := buildASMFixture(t, "", true, func(in *db.ASMScheduleInput) {
 		in.RoeID, in.RoeApprover, in.RoeValidUntil = "RoE-2026-7", "J. Doe", &until
 		if mod != nil {
 			mod(in)
 		}
 	})
-	f.s.ctx = context.Background() // the fixture's service context is cancelled at birth
 	f.look.prefixes = []string{"192.0.2.0/24"}
 	f.look.ct = []string{"www.asm-t.example", "cdn.asm-t.example"}
 	pg := f.s.m.pg
