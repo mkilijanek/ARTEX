@@ -1452,8 +1452,10 @@ func (s *Server) toolASMRecordFinding() actool.CoreTool {
 				// The server knows where the asset resolved; the model's class for a seed subdomain hosted by a third party
 				// is rated as that, not as a brand name outside the seed domains.
 				in := asm.FindingInput{Class: class, CVEs: a.CVE, ProposedSeverity: asm.Severity(strings.ToLower(strings.TrimSpace(a.ProposedSeverity)))}
+				var recorded asm.Asset
 				if i := slices.IndexFunc(buf.snapshot().Assets, func(x asm.Asset) bool { return x.Key() == host }); i >= 0 {
-					in.SeedSubdomainThirdParty = asm.SeedSubdomainThirdParty(ses.scope, buf.snapshot().Assets[i])
+					recorded = buf.snapshot().Assets[i]
+					in.SeedSubdomainThirdParty = asm.SeedSubdomainThirdParty(ses.scope, recorded)
 				}
 				asmt, err := asm.Assess(in, s.asmRT().kev)
 				if err != nil {
@@ -1478,6 +1480,9 @@ func (s *Server) toolASMRecordFinding() actool.CoreTool {
 				f := asm.Finding{
 					ID: id, Asset: host, Severity: asmt.Severity, Title: title, Evidence: evidence, CVE: asmt.CVEs, KEV: asmt.KEV,
 					Recommendation: asmCutRunes(asmClean(a.Recommendation, 4*asmRecoMaxRunes), asmRecoMaxRunes), TicketSummary: ticket,
+				}
+				if recorded.Host != "" {
+					f.Coverage = s.asmFindingCheckOf(ctx, ses, recorded, class, a.Port, a.Protocol) // #468; nil: no_target
 				}
 				f.Status = asm.StatusNew
 				if slices.ContainsFunc(base.Findings, func(b asm.Finding) bool { return b.ID == id && b.Status != asm.StatusResolved }) {
