@@ -1,7 +1,7 @@
 // Mock ASM data for the demo build (NEXT_PUBLIC_MOCK=1) and its browser tests: one synthetic schedule with a small API
 // inventory, shaped like the JSON of server/asm_api_inventory.go (apiInvPage) and db/asm_api_inventory.go. Every name is
-// clearly fake: hosts under example.test (RFC 2606), addresses in 192.0.2.0/24 (RFC 5737). It is reachable only by its
-// id (MOCK_ASM_SCHEDULE_ID); the schedule list stays empty, so no other demo page changes.
+// clearly fake: hosts under example.test (RFC 2606), addresses in 192.0.2.0/24 (RFC 5737). The schedule list holds it,
+// with three runs (the newest partial, then a complete baseline, then a failed one) for the run overview (#282).
 
 export const MOCK_ASM_SCHEDULE_ID = 9001;
 
@@ -34,7 +34,7 @@ export const mockASMSchedule = {
   summary_language: "en",
   roe_id: "ROE-DEMO",
   roe_approver: "demo approver",
-  roe_valid_until: null,
+  roe_valid_until: "2099-12-31T23:59:59Z", // far future: the demo shows an authorised schedule
   retention_runs: 10,
   actions_log_runs: 3,
   inventory_name: "",
@@ -132,11 +132,45 @@ const sources = [
   { id: `import-${ORIGIN_HTTPS}`, kind: "specification", revisions: 1, latest_coverage: "partial" },
 ];
 
+function mockRun(id: number, status: string, complete: boolean, finished: string, stop: string) {
+  return {
+    id,
+    schedule_id: MOCK_ASM_SCHEDULE_ID,
+    task_id: null,
+    conversation_id: null,
+    status,
+    started_at: finished.replace("T03:", "T02:"),
+    finished_at: finished,
+    window_end: finished.replace("T03:", "T05:"),
+    complete,
+    owned_prefixes: null,
+    counters: { tool_calls: 12, assets: 3, findings: 0 },
+    stop_reason: stop,
+    out_of_window: false,
+    out_of_window_by: "",
+  };
+}
+
+// Newest first, as the server lists them (ORDER BY id DESC).
+export const mockASMRuns = [
+  mockRun(13, "partial", false, "2026-12-08T03:40:00Z", "The run window closed before every host was scanned (demo)."),
+  mockRun(12, "complete", true, "2026-12-07T03:20:00Z", ""),
+  mockRun(11, "failed", false, "2026-12-06T03:05:00Z", "The demo target did not answer (synthetic failure)."),
+];
+
 // mockASM answers the routes of the synthetic schedule, or undefined for any other path (the caller's fallback runs).
 export function mockASM(m: string, seg: string[]): unknown {
-  if (seg[0] !== "asm" || seg[1] !== "schedules" || seg[2] !== String(MOCK_ASM_SCHEDULE_ID)) return undefined;
+  if (seg[0] !== "asm") return undefined;
+  if (seg[1] === "runs" && seg.length === 3 && m === "GET") {
+    const run = mockASMRuns.find((r) => String(r.id) === seg[2]);
+    return run ? { run, artifacts: [] } : undefined;
+  }
+  if (seg[1] !== "schedules") return undefined;
+  if (seg.length === 2 && m === "GET") return [mockASMSchedule];
+  if (seg[2] !== String(MOCK_ASM_SCHEDULE_ID)) return undefined;
   if (m !== "GET") throw new Error("ASM changes are not available in the demo");
   if (seg.length === 3) return mockASMSchedule;
+  if (seg.length === 4 && seg[3] === "runs") return mockASMRuns;
   if (seg[3] !== "api-inventory") return undefined;
   const rest = seg.slice(4);
   if (rest.length === 1) {
