@@ -3,7 +3,10 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"maps"
+	"net/netip"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,33 +20,69 @@ import (
 // The one-time legacy history import seen from the server (#386 [ASM-CORE-M3], ADR 0022 C7), and the parity of the
 // assets.json projection with the legacy producer.
 
-// asmProjectionGaps is every difference between the legacy assets.json producer (asm.Diff over the run's buffer) and
-// the projection of the durable model of the same run (asmProject over what #384 writes): the fields the durable model
-// does not store. While this list is not empty the producer stays the legacy one (asmFinalize). The parity test fails
-// when a difference appears that is not listed, and when a listed one no longer appears, so closing a gap updates this
-// list (and, once it is empty, the producer can switch).
+// The assets.json contract of a producer switch (ADR 0022 C7): assets.json is asm.Diff(baseline, current).Assets, and
+// a switch replaces only the current input, the run's buffer, with the projection of the run's durable observations.
+// The parity test therefore compares Diff over the buffer with Diff over the projection, for the same baseline and the
+// same options, on the assets and on the changes Diff reports from them (the consumers of assets.json are the next
+// run's Diff, through the baseline, and the readers of the artifact). first_seen, last_seen, missed_runs and the
+// carry-over of baseline entries are stamped by Diff in both paths and are not gaps.
+//
+// Each gap is classified (#386):
+//   - (a) closed in the projection from data the model holds: the ips of an IP literal (the literal itself, as the
+//     guard records it); tls.ciphers (b, now written by asm_tls_inspect as a fixed vocabulary next to the protocols);
+//     udp ports (no live tool records a udp port in the buffer: the port scan of asm_active.go records tcp only, so both paths
+//     agree, and a udp port of a legacy baseline is carried or closed by Diff in both alike).
+//   - (b) data the writers do not store and cannot store under the existing kinds: candidates (#384 writes no row for
+//     an asset the guard did not prove owned, by rule) and an owned IP literal recorded without an open port (no
+//     observation kind records an unresolved asset, so it has no row; a new kind needs a migration).
+//   - (c) values the durable model must never hold (raw text, ADR 0022 C7): ports[].version (banner text),
+//     tls.issuer, tls.subject, tls.sans (only a count is stored), http.title, http.server, http.headers,
+//     http.redirects (only a count is stored). The projection omits them, and the consumer does not treat an omitted
+//     value as unknown: Diff reports a version change and an issuer change against a baseline that has them. That is
+//     why they block the switch, and they are checked through the changes too.
+//   - first_seen of an asset new to the baseline that the durable model saw before (removed after its missed runs,
+//     then back): the projection keeps the schedule's first sighting, the buffer restarts it at the run's record time.
+//     A meaning to decide, not a model gap; open.
+//
+// While asmProjectionGaps is not empty the producer stays the buffer (asmFinalize). The test fails on a difference that
+// is not listed and on a listed one that no longer appears, so the list stays the exact condition of the switch.
 var asmProjectionGaps = []string{
 	"candidates: an unverified asset has no row (#384 writes none)",
-	"first_seen: stamped by asm.Diff from the baseline, not an observation",
+	"first_seen of a returning asset: the durable first sighting, not the run's record time",
 	"http.headers", "http.redirects", "http.server", "http.title",
-	"ips of an IP literal: no dns row is written for it",
-	"last_seen: stamped by asm.Diff at the end of the run, not an observation",
-	"missed_runs: a carried-over baseline entry is not an observation of the run",
+	"ip literal without an open port: record_asset writes no observation for it",
 	"ports[].version: banner text",
-	"tls.ciphers", "tls.issuer", "tls.sans", "tls.subject",
-	"udp ports: no udp check writes them",
+	"tls.issuer", "tls.sans", "tls.subject",
 }
 
 // asmLegacyImportGaps is what the projection of an imported legacy run lacks compared with that run's assets.json, on
 // top of the raw values the durable model never stores: what the artifact does not pin to an endpoint is not imported
-// (db.ImportASMLegacyHistory).
+// (db.ImportASMLegacyHistory), and an entry the run did not observe (carried over from its baseline) is not an
+// observation of it. None of these can be filled without manufacturing an endpoint or an observation (ADR 0022 C7).
 var asmLegacyImportGaps = []string{
 	"candidates: an unverified asset has no row (#384 writes none)",
 	"http: no endpoint in the artifact",
-	"ips of an IP literal: no dns row is written for it",
+	"ip literal without an open port: record_asset writes no observation for it",
 	"missed_runs: a carried-over baseline entry is not an observation of the run",
 	"ports of a host name: no endpoint in the artifact",
 	"tls: no endpoint in the artifact",
+}
+
+const (
+	asmGapCandidates = "candidates: an unverified asset has no row (#384 writes none)"
+	asmGapIPLiteral  = "ip literal without an open port: record_asset writes no observation for it"
+)
+
+// asmParityAssetGap is the gap that explains any difference on the whole entry of legacy asset l, or "" when its
+// entry must match field by field.
+func asmParityAssetGap(l asm.Asset) string {
+	if l.Ownership != asm.OwnershipOwned {
+		return asmGapCandidates
+	}
+	if _, lit, _ := asm.NormalizeHost(l.Host); lit.IsValid() && len(l.Ports) == 0 {
+		return asmGapIPLiteral
+	}
+	return ""
 }
 
 // asmParityGaps compares the legacy assets.json entries with the projected ones and names every difference: a listed
@@ -58,10 +97,13 @@ func asmParityGaps(legacy, projected []asm.Asset) []string {
 	for _, l := range legacy {
 		p, ok := byKey[l.Key()]
 		delete(byKey, l.Key())
-		switch {
-		case !ok && l.Ownership != asm.OwnershipOwned:
-			add("candidates: an unverified asset has no row (#384 writes none)")
+		if g := asmParityAssetGap(l); g != "" {
+			if !ok || !reflect.DeepEqual(l, p) {
+				add(g)
+			}
 			continue
+		}
+		switch {
 		case !ok && l.MissedRuns > 0:
 			add("missed_runs: a carried-over baseline entry is not an observation of the run")
 			continue
@@ -69,19 +111,24 @@ func asmParityGaps(legacy, projected []asm.Asset) []string {
 			add("UNEXPECTED missing asset " + l.Host)
 			continue
 		}
-		_, lit, _ := asm.NormalizeHost(l.Host)
 		if !slices.Equal(slices.Sorted(slices.Values(l.IPs)), slices.Sorted(slices.Values(p.IPs))) {
-			if lit.IsValid() && len(p.IPs) == 0 {
-				add("ips of an IP literal: no dns row is written for it")
-			} else {
-				add("UNEXPECTED ips of " + l.Host)
-			}
+			add("UNEXPECTED ips of " + l.Host)
 		}
 		if !l.FirstSeen.Equal(p.FirstSeen) {
-			add("first_seen: stamped by asm.Diff from the baseline, not an observation")
+			if p.FirstSeen.Before(l.FirstSeen) {
+				add("first_seen of a returning asset: the durable first sighting, not the run's record time")
+			} else {
+				add("UNEXPECTED first_seen of " + l.Host)
+			}
 		}
 		if !l.LastSeen.Equal(p.LastSeen) {
-			add("last_seen: stamped by asm.Diff at the end of the run, not an observation")
+			add("UNEXPECTED last_seen of " + l.Host)
+		}
+		if l.MissedRuns != p.MissedRuns {
+			add("UNEXPECTED missed_runs of " + l.Host)
+		}
+		if l.Ownership != p.Ownership || l.ThirdParty != p.ThirdParty || l.ExternalHosting != p.ExternalHosting {
+			add("UNEXPECTED classification of " + l.Host)
 		}
 		pp := map[string]asm.Port{}
 		for _, x := range p.Ports {
@@ -95,18 +142,20 @@ func asmParityGaps(legacy, projected []asm.Asset) []string {
 			y, ok := pp[strconv.Itoa(x.Port)+"/"+proto]
 			delete(pp, strconv.Itoa(x.Port)+"/"+proto)
 			switch {
-			case !ok && len(p.Ports) == 0 && !lit.IsValid():
+			case !ok && len(p.Ports) == 0 && l.MissedRuns == 0:
 				add("ports of a host name: no endpoint in the artifact")
-			case !ok && proto == "udp":
-				add("udp ports: no udp check writes them")
 			case !ok:
-				add("UNEXPECTED missing port " + strconv.Itoa(x.Port) + " of " + l.Host)
+				add("UNEXPECTED missing port " + strconv.Itoa(x.Port) + "/" + proto + " of " + l.Host)
 			default:
 				if x.Service != y.Service {
 					add("UNEXPECTED service of " + l.Host)
 				}
-				if x.Version != "" && y.Version == "" {
+				switch {
+				case x.Version == y.Version:
+				case y.Version == "":
 					add("ports[].version: banner text")
+				default:
+					add("UNEXPECTED version of " + l.Host)
 				}
 			}
 		}
@@ -119,11 +168,12 @@ func asmParityGaps(legacy, projected []asm.Asset) []string {
 		case l.TLS != nil && p.TLS == nil:
 			add("tls: no endpoint in the artifact")
 		case l.TLS != nil:
-			if l.TLS.Fingerprint != p.TLS.Fingerprint || !l.TLS.NotAfter.Equal(p.TLS.NotAfter) || !slices.Equal(l.TLS.Protocols, p.TLS.Protocols) {
+			if l.TLS.Fingerprint != p.TLS.Fingerprint || !l.TLS.NotAfter.Equal(p.TLS.NotAfter) || !slices.Equal(l.TLS.Protocols, p.TLS.Protocols) ||
+				!slices.Equal(l.TLS.Ciphers, p.TLS.Ciphers) {
 				add("UNEXPECTED tls of " + l.Host)
 			}
 			for name, gap := range map[string]bool{"tls.issuer": l.TLS.Issuer != p.TLS.Issuer, "tls.subject": l.TLS.Subject != p.TLS.Subject,
-				"tls.sans": len(l.TLS.SANs) != len(p.TLS.SANs), "tls.ciphers": len(l.TLS.Ciphers) != len(p.TLS.Ciphers)} {
+				"tls.sans": !slices.Equal(l.TLS.SANs, p.TLS.SANs)} {
 				if gap {
 					add(name)
 				}
@@ -139,7 +189,7 @@ func asmParityGaps(legacy, projected []asm.Asset) []string {
 				add("UNEXPECTED http status of " + l.Host)
 			}
 			for name, gap := range map[string]bool{"http.title": l.HTTP.Title != p.HTTP.Title, "http.server": l.HTTP.Server != p.HTTP.Server,
-				"http.headers": len(l.HTTP.Headers) != len(p.HTTP.Headers), "http.redirects": len(l.HTTP.Redirects) != len(p.HTTP.Redirects)} {
+				"http.headers": !reflect.DeepEqual(l.HTTP.Headers, p.HTTP.Headers), "http.redirects": !slices.Equal(l.HTTP.Redirects, p.HTTP.Redirects)} {
 				if gap {
 					add(name)
 				}
@@ -149,17 +199,87 @@ func asmParityGaps(legacy, projected []asm.Asset) []string {
 	for k := range byKey {
 		add("UNEXPECTED extra asset " + k)
 	}
-	return slices.Sorted(func(yield func(string) bool) {
-		for k := range set {
-			if !yield(k) {
-				return
+	return slices.Sorted(maps.Keys(set))
+}
+
+// asmParityChangeGaps compares the changes Diff reports over the buffer (legacy) and over the projection, element by
+// element, and names every difference: the gap of the asset it is about (a candidate, an IP literal without a port),
+// the (c) value whose omission Diff reads as a change (a version, an issuer), or "UNEXPECTED ...".
+func asmParityChangeGaps(legacy, projected asm.Changes, assets []asm.Asset) []string {
+	set := map[string]bool{}
+	byKey := map[string]asm.Asset{}
+	for _, a := range assets {
+		byKey[a.Key()] = a
+	}
+	elems := func(c asm.Changes) map[string]map[string]bool {
+		raw, err := json.Marshal(c)
+		if err != nil {
+			panic(err)
+		}
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &m); err != nil {
+			panic(err)
+		}
+		out := map[string]map[string]bool{}
+		for field, v := range m {
+			out[field] = map[string]bool{}
+			var list []json.RawMessage
+			if json.Unmarshal(v, &list) != nil {
+				out[field][string(v)] = true // a scalar (initial, complete, removal_after_runs)
+				continue
+			}
+			for _, e := range list {
+				out[field][string(e)] = true
 			}
 		}
-	})
+		return out
+	}
+	le, pe := elems(legacy), elems(projected)
+	explain := func(field, e string) string {
+		var ref struct {
+			Asset       string `json:"asset"`
+			Field       string `json:"field"`
+			FromService string `json:"from_service"`
+			ToService   string `json:"to_service"`
+			FromVersion string `json:"from_version"`
+			ToVersion   string `json:"to_version"`
+		}
+		if json.Unmarshal([]byte(e), &ref) != nil {
+			if err := json.Unmarshal([]byte(e), &ref.Asset); err != nil {
+				return "UNEXPECTED " + field + " " + e
+			}
+		}
+		if a, ok := byKey[ref.Asset]; ok {
+			if g := asmParityAssetGap(a); g != "" {
+				return g
+			}
+		}
+		switch {
+		case field == "version_changes" && ref.FromService == ref.ToService && (ref.FromVersion == "" || ref.ToVersion == ""):
+			return "ports[].version: banner text"
+		case field == "certificate_changes" && ref.Field == "issuer":
+			return "tls.issuer"
+		}
+		return "UNEXPECTED " + field + " " + e
+	}
+	for field := range le {
+		for e := range le[field] {
+			if !pe[field][e] {
+				set[explain(field, e)] = true
+			}
+		}
+		for e := range pe[field] {
+			if !le[field][e] {
+				set[explain(field, e)] = true
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(set))
 }
 
 // asmLegacyFixtures are the legacy Diff golden cases and one synthetic run that has every field the legacy producer
-// writes (udp, versions, certificate and HTTP text, an IP literal, a candidate, a carried-over entry).
+// writes (udp, versions, certificate and HTTP text, IP literals with and without a port, a candidate, a carried-over
+// entry).
 func asmLegacyFixtures(t *testing.T) map[string][]asm.Asset {
 	t.Helper()
 	raw, err := os.ReadFile("../asm/testdata/diff_legacy_golden.json")
@@ -182,40 +302,99 @@ func asmLegacyFixtures(t *testing.T) map[string][]asm.Asset {
 		{Host: "www.example.test", IPs: []string{"203.0.113.10", "2001:db8::10"}, Ownership: asm.OwnershipOwned,
 			Ports: []asm.Port{{Port: 22, Proto: "tcp", Service: "ssh", Version: "OpenSSH_9.6"}, {Port: 443, Proto: "tcp", Service: "https"}, {Port: 161, Proto: "udp", Service: "snmp"}},
 			TLS: &asm.TLSInfo{Fingerprint: strings.Repeat("ab", 32), Issuer: "CN=CA", Subject: "CN=www", SANs: []string{"www.example.test"},
-				NotAfter: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), Protocols: []string{"TLS1.3"}, Ciphers: []string{"TLS_AES_128_GCM_SHA256"}},
+				NotAfter: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), Protocols: []string{"TLS1.2", "TLS1.3"},
+				Ciphers: []string{"TLS1.2 TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "TLS1.3 TLS_AES_128_GCM_SHA256"}},
 			HTTP:      &asm.HTTPInfo{Status: 200, Title: "Home", Server: "nginx", Headers: map[string]string{"x-frame-options": "DENY"}, Redirects: []string{"https://www.example.test/"}},
 			FirstSeen: first, LastSeen: seen},
 		{Host: "203.0.113.20", IPs: []string{"203.0.113.20"}, Ownership: asm.OwnershipOwned, Ports: []asm.Port{{Port: 8080, Proto: "tcp", Service: "http"}},
 			FirstSeen: first, LastSeen: seen},
+		{Host: "203.0.113.21", IPs: []string{"203.0.113.21"}, Ownership: asm.OwnershipOwned, Ports: []asm.Port{}, FirstSeen: first, LastSeen: seen},
 		{Host: "cdn.example.net", IPs: []string{"198.51.100.7"}, Ownership: asm.OwnershipUnverified, ThirdParty: true, FirstSeen: seen, LastSeen: seen},
 		{Host: "old.example.test", IPs: []string{"203.0.113.30"}, Ownership: asm.OwnershipOwned, FirstSeen: first, LastSeen: first, MissedRuns: 1},
 	}
 	return out
 }
 
-// Parity of the projection with the legacy producer (ADR 0022 C7): for every legacy fixture, the projection of what the
-// durable path (#384) writes for the run differs from the legacy assets.json exactly by the listed gaps, so the
-// producer is not switched (#386: the model does not yet carry what the assets.json contract needs).
+// asmParityRun is one run of a parity case: the buffer as the live tools fill it, and the projection of what #384
+// writes for it.
+func asmParityRun(legacy []asm.Asset, at, durableFirst time.Time) (buffer, projected []asm.Asset) {
+	var obs []db.ASMRunObservation
+	for _, a := range legacy {
+		if a.MissedRuns > 0 {
+			continue // carried over from the baseline: not in the run's buffer, not an observation of the run
+		}
+		// The buffer of a new run starts empty: an entry is recorded at at (first_seen and last_seen), the ips of an IP
+		// literal are the literal (asm_record_asset stores the guard's addresses, and the guard does not resolve a
+		// literal; the Diff golden cases have hand-written ips there), and only tcp ports are recorded by a live tool
+		// (asm_active.go, the port scan).
+		b := a
+		b.FirstSeen, b.LastSeen, b.MissedRuns = at, at, 0
+		if _, lit, _ := asm.NormalizeHost(a.Host); lit.IsValid() {
+			b.IPs = []string{lit.String()}
+		}
+		b.Ports = slices.DeleteFunc(slices.Clone(a.Ports), func(p asm.Port) bool { return p.Proto != "" && p.Proto != "tcp" })
+		buffer = append(buffer, b)
+		if a.Ownership != asm.OwnershipOwned {
+			continue // #384 writes nothing for a candidate
+		}
+		for _, o := range asmObservationsOf(b, at) {
+			o.AssetFirstSeen = durableFirst
+			obs = append(obs, o)
+		}
+	}
+	return buffer, asmProject(obs).Assets
+}
+
+// Parity of the producer switch with the legacy producer (ADR 0022 C7): for every legacy fixture, with an empty
+// baseline, with the fixture as the baseline and with an asset the durable model saw before, complete and partial,
+// Diff over the projection differs from Diff over the buffer exactly by the listed gaps, in the assets and in the
+// changes. The producer is not switched while a gap is listed (#386).
 func TestASMProjectionParityWithLegacyProducer(t *testing.T) {
-	at := time.Date(2026, 12, 8, 2, 30, 0, 0, time.UTC) // a tool's completion time, before the diff stamps the run's end
+	at := time.Date(2026, 12, 8, 2, 30, 0, 0, time.UTC) // a tool's completion time, the buffer's record time
+	end := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC) // the run's end, Diff's Now
 	union := map[string]bool{}
 	for name, legacy := range asmLegacyFixtures(t) {
-		var obs []db.ASMRunObservation
+		var baseline []asm.Asset
 		for _, a := range legacy {
-			if a.Ownership != asm.OwnershipOwned || a.MissedRuns > 0 {
-				continue // #384 writes nothing for a candidate, and nothing for an entry the run did not observe
+			b := a
+			if b.MissedRuns > 0 {
+				b.MissedRuns--
 			}
-			for _, o := range asmObservationsOf(a, at) {
-				o.AssetFirstSeen = at // the first observation of the asset in the durable model
-				obs = append(obs, o)
-			}
+			baseline = append(baseline, b)
 		}
-		gaps := asmParityGaps(legacy, asmProject(obs).Assets)
-		for _, g := range gaps {
-			if !slices.Contains(asmProjectionGaps, g) {
-				t.Errorf("%s: a difference that is not a listed gap: %s", name, g)
+		for _, c := range []struct {
+			name         string
+			baseline     []asm.Asset
+			durableFirst time.Time
+		}{
+			{"first run", nil, at},
+			{"with baseline", baseline, at},
+			{"returning assets", nil, at.Add(-30 * 24 * time.Hour)},
+		} {
+			buffer, projected := asmParityRun(legacy, at, c.durableFirst)
+			for _, complete := range []bool{true, false} {
+				opts := asm.DiffOptions{Complete: complete, Now: end}
+				base := asm.Snapshot{Assets: c.baseline}
+				l := asm.Diff(base, asm.Snapshot{Assets: buffer}, opts)
+				p := asm.Diff(base, asm.Snapshot{Assets: projected}, opts)
+				all := append(append([]asm.Asset{}, legacy...), buffer...)
+				gaps := append(asmParityGaps(l.Assets, p.Assets), asmParityChangeGaps(l.Changes, p.Changes, all)...)
+				for _, g := range gaps {
+					if !slices.Contains(asmProjectionGaps, g) {
+						t.Errorf("%s, %s, complete=%v: a difference that is not a listed gap: %s", name, c.name, complete, g)
+					}
+					union[g] = true
+				}
+				// Byte stability: the switched producer renders the same bytes for the same model state, whatever the
+				// order the observations are read in.
+				rev := slices.Clone(projected)
+				slices.Reverse(rev)
+				b1, err1 := asm.MarshalAssets(p.Assets)
+				b2, err2 := asm.MarshalAssets(asm.Diff(base, asm.Snapshot{Assets: rev}, opts).Assets)
+				if err1 != nil || err2 != nil || string(b1) != string(b2) {
+					t.Errorf("%s, %s: the projected assets.json is not byte-stable (%v %v)", name, c.name, err1, err2)
+				}
 			}
-			union[g] = true
 		}
 	}
 	for _, g := range asmProjectionGaps {
@@ -225,6 +404,38 @@ func TestASMProjectionParityWithLegacyProducer(t *testing.T) {
 	}
 	if len(asmProjectionGaps) == 0 {
 		t.Error("no gap is left: switch the assets.json producer to the projection (#386) and remove this guard")
+	}
+}
+
+// The ips of an IP literal come from its key (the guard records the literal itself), tls.ciphers from the stored suite
+// list; the projection never fills them for a host name without a dns row, nor from an inferred value.
+func TestASMProjectionIPLiteralAndCiphers(t *testing.T) {
+	at := time.Date(2026, 12, 8, 2, 30, 0, 0, time.UTC)
+	base := db.ASMRunObservation{Ownership: asm.OwnershipOwned, ObservedAt: at, AssetFirstSeen: at, Basis: "observed", Source: "fixture",
+		EndpointKey: "ep", Port: 443, Transport: "tcp"}
+	lit := base
+	lit.Host, lit.IP, lit.Kind, lit.Fields = "2001:db8::5", netip.MustParseAddr("2001:db8::5"), "port_open", map[string]any{}
+	tlsObs := lit
+	tlsObs.Kind, tlsObs.Fields = "tls", map[string]any{"fingerprint": strings.Repeat("cd", 32), "protocols": []any{"TLS1.3"}, "ciphers": []any{"TLS1.3 TLS_AES_256_GCM_SHA384"}}
+	name := base
+	name.Host, name.IP, name.Kind, name.Fields = "nodns.example.test", netip.MustParseAddr("203.0.113.9"), "port_open", map[string]any{}
+	got := asmProject([]db.ASMRunObservation{lit, tlsObs, name}).Assets
+	if len(got) != 2 {
+		t.Fatalf("assets %+v", got)
+	}
+	for _, a := range got {
+		switch a.Host {
+		case "2001:db8::5":
+			if !slices.Equal(a.IPs, []string{"2001:db8::5"}) || a.TLS == nil || !slices.Equal(a.TLS.Ciphers, []string{"TLS1.3 TLS_AES_256_GCM_SHA384"}) {
+				t.Errorf("IP literal: %+v %+v", a.IPs, a.TLS)
+			}
+		case "nodns.example.test":
+			if len(a.IPs) != 0 {
+				t.Errorf("a host name without a dns row has ips %v: an address it was dialled on is not its resolution", a.IPs)
+			}
+		default:
+			t.Errorf("unexpected asset %s", a.Host)
+		}
 	}
 }
 

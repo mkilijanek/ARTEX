@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/netip"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -97,7 +98,7 @@ var asmObservationKinds = map[string]asmKindSpec{
 	"port_open":    {subject: "endpoint", basis: "observed", fields: map[string]asmFieldRule{}},
 	"service":      {subject: "endpoint", basis: "observed", fields: map[string]asmFieldRule{"name": asmMatch(asmServiceRE), "product": asmMatch(asmProductRE), "version": asmMatch(asmVersionRE)}, required: []string{"name"}},
 	"service_hint": {subject: "endpoint", basis: "inferred", fields: map[string]asmFieldRule{"name": asmMatch(asmServiceRE)}, required: []string{"name"}},
-	"tls":          {subject: "endpoint", basis: "observed", fields: map[string]asmFieldRule{"fingerprint": asmMatch(apiDigestRE), "not_after": asmTimeRule, "protocols": asmTLSProtocols, "san_count": asmIntRule(0, 10000)}},
+	"tls":          {subject: "endpoint", basis: "observed", fields: map[string]asmFieldRule{"fingerprint": asmMatch(apiDigestRE), "not_after": asmTimeRule, "protocols": asmTLSProtocols, "ciphers": asmTLSCiphers, "san_count": asmIntRule(0, 10000)}},
 	"http":         {subject: "endpoint", basis: "observed", fields: map[string]asmFieldRule{"status": asmIntRule(100, 599), "redirect_count": asmIntRule(0, 20)}, required: []string{"status"}},
 }
 
@@ -205,6 +206,31 @@ func asmTLSProtocols(v any) (any, bool) {
 		if !asmTLSVersion[s] {
 			return nil, false
 		}
+	}
+	return in, true
+}
+
+// asmTLSCipherRE is one negotiated suite of a protocol version: the version and the suite's standard name
+// (crypto/tls.CipherSuiteName, or its 0xXXXX form for a suite Go does not name). A fixed vocabulary, no certificate or
+// server text.
+var asmTLSCipherRE = regexp.MustCompile(`^TLS1\.[0-3] (TLS_[A-Z0-9_]{1,64}|0x[0-9A-F]{4})$`)
+
+// asmTLSCiphers is the suite each accepted protocol version negotiated, at most one per version.
+func asmTLSCiphers(v any) (any, bool) {
+	in, ok := asmStrings(v)
+	if !ok || len(in) > len(asmTLSVersion) {
+		return nil, false
+	}
+	seen := map[string]bool{}
+	for _, s := range in {
+		if !asmTLSCipherRE.MatchString(s) {
+			return nil, false
+		}
+		ver, _, _ := strings.Cut(s, " ")
+		if !asmTLSVersion[ver] || seen[ver] {
+			return nil, false
+		}
+		seen[ver] = true
 	}
 	return in, true
 }
