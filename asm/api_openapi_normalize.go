@@ -16,11 +16,20 @@ import (
 // mapping. Nothing here performs I/O: references are resolved only inside the
 // supplied document (#/components/{schemas,parameters,requestBodies,responses,
 // headers}/Name), and the document's own servers, externalDocs, examples,
-// defaults, enums, descriptions, links, callbacks, webhooks, security data
-// and vendor extensions are inert and never copied to the result. Of a schema,
-// only the allowlisted format, the integer bounds the claim model accepts and
-// the presence of a pattern, enum or default (never its content) are carried. Security requirements are not extracted:
-// the claim model has no operation-level claim to hold them (#323).
+// defaults, enums, descriptions, links, callbacks, webhooks and vendor
+// extensions are inert and never copied to the result. Of a schema, only the
+// allowlisted format, the integer bounds the claim model accepts and the
+// presence of a pattern, enum or default (never its content) are carried.
+//
+// Security requirements (#442) are reduced to the closed token set of
+// APIOperationClaim (OfflineOpenAPIOperation.Auth): an operation's own
+// "security" overrides the root one, an empty list is "none", and every
+// alternative names exactly one scheme of components.securitySchemes whose
+// type (and, for apiKey, its "in"; for http, its "scheme") is classified. The
+// scheme names, the apiKey parameter name, URLs, flows, scopes and
+// descriptions are never read into the result. An undefined, referenced,
+// unknown or malformed scheme, or an alternative that combines several
+// schemes, makes the operation's security partial with no token.
 //
 // The result contains declared facts only (Basis "declared"). It is never
 // merged with APIObservedShape data and never asserts that the live API is
@@ -44,6 +53,9 @@ const (
 	OfflineOpenAPIParserVersion = "offline-openapi/2"
 
 	oaMaxPathSegments = 64 // APIParameterKey body path ceiling
+	// oaMaxSecurityAlternatives bounds the alternatives of one security
+	// requirement list; a longer list makes the operation's security partial.
+	oaMaxSecurityAlternatives = 16
 )
 
 // OfflineOpenAPILimits adds semantic budgets to the structural JSON limits.
@@ -148,6 +160,19 @@ type OfflineOpenAPIOperation struct {
 	Parameters  []OfflineOpenAPIParameter  `json:"parameters"`
 	RequestBody *OfflineOpenAPIRequestBody `json:"request_body,omitempty"`
 	Responses   []OfflineOpenAPIResponse   `json:"responses"`
+	// Auth is the documented security of the operation (#442); nil when
+	// neither the operation nor the document root declares "security".
+	Auth *OfflineOpenAPIAuth `json:"auth,omitempty"`
+}
+
+// OfflineOpenAPIAuth is the documented security requirement of one
+// operation. Status "complete" carries the sorted, distinct tokens of the
+// closed set (one per alternative, APIAuthNone for the anonymous one);
+// "partial" carries none and names why in Reasons.
+type OfflineOpenAPIAuth struct {
+	Status  string   `json:"status"`
+	Reasons []string `json:"reasons"`
+	Tokens  []string `json:"tokens,omitempty"`
 }
 
 type OfflineOpenAPIOmission struct {
@@ -193,6 +218,11 @@ type oaNormalizer struct {
 	ctx        context.Context
 	truncated  bool
 	redacted   bool
+	// rootSecurity is the document's root "security" (hasRootSecurity says it
+	// is declared); schemes are components.securitySchemes (nil when absent).
+	rootSecurity    any
+	hasRootSecurity bool
+	schemes         map[string]any
 }
 
 func offlineAPISupportedVersion(version string) bool {
@@ -265,14 +295,14 @@ func NormalizeOfflineOpenAPI(ctx context.Context, data []byte, limits OfflineOpe
 		}
 	}
 	// Inert metadata is never interpreted; make its absence from the result explicit.
-	for _, k := range []string{"servers", "webhooks", "security"} {
+	for _, k := range []string{"servers", "webhooks"} {
 		if _, ok := doc[k]; ok {
-			n.omit(map[string]string{"servers": "servers_ignored", "webhooks": "webhooks_ignored", "security": "security_not_extracted"}[k])
+			n.omit(map[string]string{"servers": "servers_ignored", "webhooks": "webhooks_ignored"}[k])
 		}
 	}
-	if _, ok := comps["securitySchemes"]; ok {
-		n.omit("security_not_extracted")
-	}
+	// Security is classified per operation (n.security); only the scheme objects are kept for lookup.
+	n.rootSecurity, n.hasRootSecurity = doc["security"]
+	n.schemes, _ = comps["securitySchemes"].(map[string]any)
 
 	res := OfflineOpenAPIResult{Basis: offlineOpenAPIBasis, Source: OfflineOpenAPISource, ParserVersion: OfflineOpenAPIParserVersion, Version: version[:3], Origin: o, Operations: []OfflineOpenAPIOperation{}}
 	opsOmitted := 0
@@ -408,9 +438,7 @@ func (n *oaNormalizer) operation(method, path string, opm map[string]any, pathPa
 	if _, ok := opm["callbacks"]; ok {
 		n.omit("callbacks_ignored")
 	}
-	if _, ok := opm["security"]; ok {
-		n.omit("security_not_extracted")
-	}
+	op.Auth = n.security(opm)
 	merged := map[string]*oaParam{}
 	for k, p := range pathParams.items {
 		merged[k] = p
@@ -1154,4 +1182,104 @@ func oaSchemaAnnotations(m map[string]any, reasons map[string]bool, v31 bool) (s
 	}
 	sort.Strings(flags)
 	return format, flags
+}
+
+// security classifies the documented security requirement of one operation:
+// its own "security" when declared, otherwise the root one, otherwise none at
+// all (nil: no statement, never "none"). Every failure is counted once as an
+// omission of the operation, so the operation is partial too.
+func (n *oaNormalizer) security(opm map[string]any) *OfflineOpenAPIAuth {
+	raw, has := opm["security"]
+	if !has {
+		if !n.hasRootSecurity {
+			return nil
+		}
+		raw = n.rootSecurity
+	}
+	fail := func(code string) *OfflineOpenAPIAuth {
+		n.omit(code)
+		return &OfflineOpenAPIAuth{Status: OfflineOpenAPIPartial, Reasons: []string{code}}
+	}
+	list, ok := raw.([]any)
+	if !ok {
+		return fail("security_invalid")
+	}
+	if len(list) > oaMaxSecurityAlternatives {
+		return fail("security_alternatives_limit")
+	}
+	tokens := map[string]bool{}
+	if len(list) == 0 {
+		tokens[APIAuthNone] = true
+	}
+	for _, el := range list {
+		req, ok := el.(map[string]any)
+		switch {
+		case !ok:
+			return fail("security_invalid")
+		case len(req) == 0:
+			tokens[APIAuthNone] = true // the anonymous alternative
+			continue
+		case len(req) > 1:
+			// All of these schemes are required at once: one token cannot say that, and two would say "any of".
+			return fail("security_combined_schemes")
+		}
+		for name, scopes := range req {
+			if _, ok := scopes.([]any); !ok {
+				return fail("security_invalid")
+			}
+			tok, code := n.schemeToken(name)
+			if code != "" {
+				return fail(code)
+			}
+			tokens[tok] = true
+		}
+	}
+	return &OfflineOpenAPIAuth{Status: OfflineOpenAPIComplete, Reasons: []string{}, Tokens: apiSchemaSortedSet(tokens)}
+}
+
+// schemeToken classifies the security scheme the requirement names. It reads
+// only "type", "in" (apiKey) and "scheme" (http); it returns a token of the
+// closed set, or the omission code of the failure.
+func (n *oaNormalizer) schemeToken(name string) (string, string) {
+	sch, ok := n.schemes[name].(map[string]any)
+	if !ok {
+		return "", "security_scheme_undefined"
+	}
+	if _, ref := sch["$ref"]; ref {
+		return "", "security_scheme_ref_unsupported"
+	}
+	typ, _ := sch["type"].(string)
+	switch typ {
+	case "apiKey":
+		switch in, _ := sch["in"].(string); in {
+		case "header":
+			return APIAuthAPIKeyHeader, ""
+		case "query":
+			return APIAuthAPIKeyQuery, ""
+		case "cookie":
+			return APIAuthAPIKeyCookie, ""
+		}
+		return "", "security_scheme_invalid"
+	case "http":
+		s, ok := sch["scheme"].(string)
+		if !ok || len(s) > 64 || !apiToken(s) {
+			return "", "security_scheme_invalid"
+		}
+		switch strings.ToLower(s) {
+		case "basic":
+			return APIAuthHTTPBasic, ""
+		case "bearer":
+			return APIAuthHTTPBearer, ""
+		}
+		return APIAuthHTTPOther, ""
+	case "oauth2":
+		return APIAuthOAuth2, ""
+	case "openIdConnect":
+		return APIAuthOpenIDConnect, ""
+	case "mutualTLS":
+		if n.v31 {
+			return APIAuthMutualTLS, ""
+		}
+	}
+	return "", "security_scheme_unsupported"
 }

@@ -45,9 +45,10 @@ const asmImportDoc = `{"openapi":"3.1.0",
   "/admin/12345678abcdef0123456789":{"get":{"responses":{"200":{"description":"x"}}}}},
  "webhooks":{"` + asmImportSentinel + `":{}}}`
 
-// asmImportTables are all tables of the API inventory (migrations 5012 and 5013); every one has a schedule_id column.
+// asmImportTables are all tables of the API inventory (migrations 5012, 5013 and 5019); every one has a schedule_id column.
 var asmImportTables = []string{"asm_api_sources", "asm_api_source_revisions", "asm_api_origins", "asm_api_operations", "asm_api_parameters",
-	"asm_api_operation_observations", "asm_api_parameter_observations", "asm_api_revision_changes", "asm_api_schema_claims", "asm_api_claim_changes"}
+	"asm_api_operation_observations", "asm_api_parameter_observations", "asm_api_revision_changes", "asm_api_schema_claims", "asm_api_claim_changes",
+	"asm_api_operation_claims", "asm_api_operation_claim_changes"}
 
 func asmImportCounts(t *testing.T, pg *db.DB, schedule int64) map[string]int {
 	t.Helper()
@@ -67,7 +68,7 @@ func asmImportAssertEmpty(t *testing.T, pg *db.DB, schedule int64, what string) 
 	}
 }
 
-// asmImportSweep returns every inventory row of the schedule as text, all ten tables.
+// asmImportSweep returns every inventory row of the schedule as text, all twelve tables.
 func asmImportSweep(t *testing.T, pg *db.DB, schedule int64) string {
 	t.Helper()
 	var sb strings.Builder
