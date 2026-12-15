@@ -2,6 +2,7 @@ package server
 
 import (
 	"database/sql"
+	"fmt"
 	"os"
 	"testing"
 
@@ -21,6 +22,9 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	sandbox.SkillSnapshotRoot = snap
+	// The tests share one database: an import pass started by one test's server would import the legacy-looking runs
+	// of another test's schedule. The import tests call it for their own schedules (asm_legacy_import_test.go).
+	asmLegacyImportAtStart.Store(false)
 	// Backlog B-1: with ARTEX_PG_DSN unset, db.DSN() would fall back to the config
 	// file, which names the operator's own database. Tests must never use it.
 	dbtest.MustIsolateFromConfigFile()
@@ -32,22 +36,37 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		os.Exit(m.Run())
 	}
+	// Open the manager first: it creates the per-package database when it does not exist yet (a fresh cluster, as
+	// in every CI run) and migrates it. Issue #416: the ping below used to run first, failed on a fresh cluster,
+	// and skipped both the lock and the administrator seed, so the legacy token of signJWT was refused (401) until
+	// some test's cleanup happened to seed the row.
+	dir, err := os.MkdirTemp("", "artex-server-test-")
+	if err != nil {
+		panic(err)
+	}
+	mgr, err := NewManager(dir, "", dsn)
+	if err != nil {
+		os.Exit(m.Run())
+	}
 	conn, err := sql.Open("pgx", dsn)
 	if err != nil || conn.Ping() != nil {
+		mgr.Close()
 		os.Exit(m.Run())
 	}
 	defer conn.Close()
 	if _, err := conn.Exec(`SELECT pg_advisory_lock(7337741002)`); err != nil {
+		mgr.Close()
 		os.Exit(m.Run())
 	}
 	defer conn.Exec(`SELECT pg_advisory_unlock(7337741002)`) //nolint:errcheck
-	// The legacy token that signJWT issues is accepted for the administrator row only: seed it (migrations run
-	// when the manager opens the database).
-	if dir, err := os.MkdirTemp("", "artex-server-test-"); err == nil {
-		if mgr, err := NewManager(dir, "", dsn); err == nil {
-			_ = seedTestAdmin(mgr.pg)
-			mgr.Close()
-		}
+	// The legacy token that signJWT issues is accepted for the administrator row only: seed it. The database is
+	// reachable here, so a failed seed is a failure of the suite, not a silent skip.
+	err = seedTestAdmin(mgr.pg)
+	mgr.Close()
+	_ = os.RemoveAll(dir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "server tests: seeding the test administrator:", err)
+		os.Exit(1)
 	}
 	os.Exit(m.Run())
 }

@@ -136,7 +136,8 @@ test("a hung font request is stopped by the abort signal and the other requests 
   await assert.rejects(loadPdfFonts({ fetchImpl: f, signal: ctl.signal }), /aborted/); // already aborted: no request at all
 });
 
-test("without crypto.subtle (plain http page) the exact size still has to match", async () => {
-  const fonts = await loadPdfFonts({ fetchImpl: fakeFetch(), subtle: null });
-  assert.equal(fonts.regular.length, FONT_SPECS.regular.bytes);
+test("without crypto.subtle the export fails before fetching fonts", async () => {
+  const f = fakeFetch();
+  await assert.rejects(loadPdfFonts({ fetchImpl: f, subtle: null }), /requires Web Crypto/);
+  assert.equal(f.calls.length, 0);
 });

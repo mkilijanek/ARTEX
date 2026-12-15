@@ -67,7 +67,10 @@ jobs:
         # them in parallel makes packages delete each other's rows (observed
         # as rotating failures in the agent package). Serial package execution
         # keeps the database state deterministic.
-        run: go test -p 1 ./...
+        # -timeout 25m: ./db takes 390-550 s on a shared runner (measured on green main
+        # runs of 2026-12-14) against the 10 minute default, so a slow runner fails the job
+        # with "panic: test timed out" while no test fails. Same limit as the race step.
+        run: go test -timeout 25m -p 1 ./...
       - name: go test (root-only tests, run as root)
         # The runner user is not root, so the plain step above skips every test that needs
         # root (ownership hand-over to the tool user, root-owned script directories). Run

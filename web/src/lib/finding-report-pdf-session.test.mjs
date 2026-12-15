@@ -1,4 +1,5 @@
 import {
+  assertPdfDownloadCurrent,
   isPdfExportRunning,
   MAX_RESULT_BYTES,
   PDF_DEADLINE_MS,
@@ -72,13 +73,13 @@ test("a hung worker is terminated at the deadline and the busy state is released
 
 test("the deadline counts from the click, not from the worker start", async () => {
   const w = fakeWorker();
-  const startedAt = Date.now() - 100; // the click was 100 ms ago; 120 ms budget -> about 20 ms left
-  const t0 = Date.now();
+  const startedAt = performance.now() - 100; // the click was 100 ms ago; 120 ms budget -> about 20 ms left
+  const t0 = performance.now();
   await assert.rejects(run(w, { timeoutMs: 120, startedAt }), (e) => e.code === "timeout");
-  assert.ok(Date.now() - t0 < 100, `timed out after ${Date.now() - t0} ms`);
+  assert.ok(performance.now() - t0 < 100, `timed out after ${performance.now() - t0} ms`);
   // already over budget when the worker would start: it never starts
   const w2 = fakeWorker();
-  await assert.rejects(run(w2, { timeoutMs: 50, startedAt: Date.now() - 1000 }), (e) => e.code === "timeout");
+  await assert.rejects(run(w2, { timeoutMs: 50, startedAt: performance.now() - 1000 }), (e) => e.code === "timeout");
   assert.equal(w2.sent.length, 0);
   assert.equal(isPdfExportRunning(), false);
 });
@@ -185,4 +186,31 @@ test("a worker that cannot be created releases the busy state", async () => {
     /no worker support/,
   );
   assert.equal(isPdfExportRunning(), false);
+});
+
+test("elapsed deadline rejects even when the timer has not run", async () => {
+  const w = fakeWorker();
+  let time = 10;
+  const p = run(w, { startedAt: time, now: () => time });
+  time += PDF_DEADLINE_MS;
+  w.emit("message", { type: "result", id: w.sent[0].id, bytes: pdfBytes(), pages: 1 });
+  await assert.rejects(p, (e) => e.code === "timeout");
+  assert.equal(w.terminated, 1);
+  assert.equal(isPdfExportRunning(), false);
+});
+
+test("rejects out-of-range pages and malformed PDF envelope", async () => {
+  for (const [pages, bytes] of [[0, pdfBytes()], [301, pdfBytes()], [1, new TextEncoder().encode("not pdf %%EOF")], [1, new TextEncoder().encode("%PDF-1.7 truncated")]]) {
+    const w = fakeWorker();
+    const p = run(w);
+    w.emit("message", { type: "result", id: w.sent[0].id, bytes, pages });
+    await assert.rejects(p, (e) => e.code === "invalid");
+    assert.equal(w.terminated, 1);
+  }
+});
+
+test("final download boundary checks both elapsed time and context", () => {
+  assert.doesNotThrow(() => assertPdfDownloadCurrent({ startedAt: 0, now: () => 29999 }));
+  assert.throws(() => assertPdfDownloadCurrent({ startedAt: 0, now: () => 30000 }), (e) => e.code === "timeout");
+  assert.throws(() => assertPdfDownloadCurrent({ startedAt: 0, now: () => 1, isCurrent: () => false }), (e) => e.code === "stale");
 });

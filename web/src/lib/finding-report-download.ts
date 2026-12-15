@@ -11,7 +11,7 @@ import {
   findingReportFilename,
   normalizeSeverity,
 } from "@/lib/finding-report-export.mjs";
-import { runPdfExport } from "@/lib/finding-report-pdf-session.mjs";
+import { assertPdfDownloadCurrent, runPdfExport } from "@/lib/finding-report-pdf-session.mjs";
 
 export type FindingReportFormat = "pdf" | "md";
 
@@ -40,11 +40,12 @@ export async function exportFindingReport(
   format: FindingReportFormat,
   context: FindingReportExportContext = {},
 ): Promise<string> {
-  const startedAt = context.startedAt ?? Date.now();
+  const startedAt = context.startedAt ?? performance.now();
   assertExportableReport(snapshot.report);
   const fileName: string = findingReportFilename(snapshot, format);
   if (format === "md") {
     // The original Markdown, UTF-8, no re-formatting, no BOM, no added header.
+    if (context.signal?.aborted || context.isCurrent?.() === false) throw new Error("The page changed; nothing was downloaded.");
     downloadText(snapshot.report, fileName, MIME.md);
     return fileName;
   }
@@ -61,6 +62,8 @@ export async function exportFindingReport(
     isCurrent: context.isCurrent,
     startedAt,
   });
-  downloadBlob(new Blob([bytes as BlobPart], { type: "application/pdf" }), fileName);
+  const blob = new Blob([bytes as BlobPart], { type: "application/pdf" });
+  assertPdfDownloadCurrent({ startedAt, signal: context.signal, isCurrent: context.isCurrent });
+  downloadBlob(blob, fileName);
   return fileName;
 }

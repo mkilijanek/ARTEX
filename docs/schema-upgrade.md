@@ -187,6 +187,9 @@ database in which **unknown** migrations are applied, as long as every unknown v
   name or checksum, or an out-of-order migration.
 - **It expires at the next newer version:** an unknown version above the value is refused again, so a forgotten
   setting stops working when the next release adds a migration.
+- The value each "Migration" section below names (`ARTEX_SCHEMA_ALLOW_NEWER=50NN`) holds while `50NN` is the newest
+  migration recorded. On a database with later fork migrations the value must be the highest one recorded (for
+  example `5019` on a database this release started), since every unknown version must be at most the value.
 - This binary then runs its own `schema.sql` and its own pending migrations, leaves the unknown rows alone, and
   logs one warning per unknown version **on every start** while the override applies.
 - Unset or blank means not set. Any other value that is not four digits (a sign, zero, letters, a different length)
@@ -303,11 +306,13 @@ error and changes nothing: it **refuses while `0004`, `5002` or `5003` is record
 was edited; then the right way back is the pre-upgrade dump. The next start of the new binary adopts the baseline
 again.
 
-**Order of the recipes.** On a database that this release started (ledger `0001 0002 0003 0004 5001 5002 5003 5004 5005 5006 5007`) run them in
-this order, each only after the one before it succeeded, and stop at the first one that raises:
+**Order of the recipes.** On a database that this release started (ledger `0001 0002 0003 0004 5001` and `5002` through
+`5022`, 26 rows) run them in this order, each only after the one before it succeeded, and stop at the first one that
+raises. The headers of `rollback-drop-5022.sql` and `rollback-drop-5012.sql` give the same order:
 
 | Step | Recipe | Ledger it accepts | What it refuses |
 |---|---|---|---|
+| 0d | drop `5022`, then `5021`, `5020`, `5019`, `5018`, `5017`, `5016`, `5015`, `5014`, `5013`, `5012` and `5011` (`rollback-drop-5022.sql` down to `rollback-drop-5011.sql`, see each "Migration" section), newest first | each accepts any ledger whose newest fork version (5000 and above) is its own and whose row has the shipped name; afterwards the ledger ends with `5010` | a ledger without its version, with a fork version above it, or with its version recorded under another name |
 | 0c | drop `5010` (`rollback-drop-5010.sql`, see "Migration 5010") | any ledger whose newest fork version (5000 and above) is `5010` and whose `5010` row has the shipped name; afterwards the ledger ends with `5009` | a ledger without `5010`, with a fork version above it, or with `5010` recorded under another name |
 | 0b | drop `5009` (`rollback-drop-5009.sql`, see "Migration 5009"), then the recipe of `5008` | any ledger whose newest fork version (5000 and above) is `5009` and whose `5009` row has the shipped name; afterwards the ledger ends with `5008` | a ledger without `5009`, with a fork version above it, or with `5009` recorded under another name |
 | 0a | drop `5007` (`rollback-drop-5007.sql`, see "Migration 5007") | any ledger whose newest fork version (5000 and above) is `5007` and whose `5007` row has the shipped name; afterwards `1 2 3 4 5001 5002 5003 5004 5005 5006` | a ledger without `5007`, with a fork version above it, or with `5007` recorded under another name |
@@ -461,7 +466,7 @@ and a config version) and `chat_bridge_chats` (the task a chat selected, a forei
 Issue #9, `docs/chat-bridge.md`. No row is inserted: a new install has no bridge, and a bridge is off until an
 administrator enables it.
 
-- **Ledger.** On the release that added it, a start left nine rows ending with `5005`; the ledger is now eleven rows ending with `5007` (see "Migration 5007"). The reference catalog has two more tables
+- **Ledger.** On the release that added it, a start left nine rows ending with `5005`; the ledger now has 26 rows ending with `5022` (see "Order of the recipes"). The reference catalog has two more tables
   (67 tables, 28 more lines).
 - **Archive.** Archiving a task keeps its `tasks` row, so the foreign key does not cascade; the archive path deletes
   the task's `chat_bridge_chats` rows itself (`db/task_archives_restore.go`, tested in `TestTaskArchiveDatabaseRoundTrip`).
@@ -485,7 +490,7 @@ not overwritten, because the approvals list filters on it.
 
 - **Downgrade-safe: yes.** Both columns are nullable with no default; older binaries neither read nor write them. A
   binary that does not ship `5006` refuses the database unless it is started with `ARTEX_SCHEMA_ALLOW_NEWER=5006`.
-- **Ledger.** Ten rows on the release that added it, ending with `5006` (eleven now, see "Migration 5007"). The reference catalog has two more column lines and no new
+- **Ledger.** Ten rows on the release that added it, ending with `5006` (23 now, see "Order of the recipes"). The reference catalog has two more column lines and no new
   table.
 - **Drop recipe.** `db/testdata/upgrade/rollback-drop-5006.sql` acts only when `5006` is the newest fork migration under
   its shipped name, drops the two columns and the ledger row in one transaction, and loses only the record of who decided.
@@ -499,9 +504,10 @@ not overwritten, because the approvals list filters on it.
 
 `db/migrations/5007_asm_schedules.sql` (first line `-- downgrade-safe: yes: additive (three tables); earlier releases never
 reference them`) creates `asm_schedules`, `asm_runs` and `asm_run_artifacts`, the storage of the ASM working mode
-([ADR 0018](adr/0018-asm-working-mode.md) phase 2, issue #220). Nothing reads or writes them except the schedule and run
-API of `server/asm_api.go`; there is no scheduler and no runner yet, a schedule is created disabled and the API refuses to
-enable it (`asmSchedulerAvailable`). `asm_runs.task_id` references `tasks` with `ON DELETE SET NULL`; the runs of a schedule and
+([ADR 0018](adr/0018-asm-working-mode.md) phase 2, issue #220). When it shipped, only the schedule and run API of
+`server/asm_api.go` used them and the API refused to enable a schedule. Since phase 6 the scheduler and the runner
+exist (`asmSchedulerAvailable` is true in `server/asm_api.go`): the run orchestration (`server/asm_run.go`) and the
+ASM storage of `db/` read and write them, and an administrator can enable a schedule (it is still created disabled). `asm_runs.task_id` references `tasks` with `ON DELETE SET NULL`; the runs of a schedule and
 their artifacts go with the schedule (`ON DELETE CASCADE`). No row is inserted.
 
 - **Downgrade-safe: yes.** A binary that does not ship `5007` refuses the database unless it is started with
@@ -512,7 +518,7 @@ their artifacts go with the schedule (`ON DELETE CASCADE`). No row is inserted.
 - **Archive.** None of the three tables is archived or restored.
 - **Drop recipe (destructive for the ASM configuration).** `db/testdata/upgrade/rollback-drop-5007.sql` acts only when
   `5007` is the newest fork migration under its shipped name and drops the three tables and the ledger row in one
-  transaction. Run it **first** of all the recipes; the others refuse while `5007` is recorded. Loss: the schedules (scope,
+  transaction. Run it right after `rollback-drop-5008.sql` and before `rollback-drop-5006.sql` (see "Order of the recipes"); it refuses while a later fork migration is recorded, and the older recipes refuse while `5007` is recorded. Loss: the schedules (scope,
   limits, authorization record, uploaded inventory), the run records and the stored run artifacts. Tested by
   `TestMigrationAsmDropRecipeIsGuardedAndReversible`.
 - **Number.** `5007` was the first free fork number on `main` when this was written (ADR 0018 question 14: the first free
@@ -536,8 +542,8 @@ only the setting finds the current password.
   constraints and the three indexes (one unique on `lower(username)`, one admitting a single non-deleted administrator).
 - **Archive.** `users` is not archived or restored.
 - **Drop recipe (destructive for the accounts).** `db/testdata/upgrade/rollback-drop-5008.sql` acts only when `5008` is the
-  newest fork migration under its shipped name and drops the table and the ledger row in one transaction. Run it after
-  `rollback-drop-5010.sql` and `rollback-drop-5009.sql` and before all the other recipes; the others refuse while `5008` is recorded. Loss: the analyst accounts and the record of used names.
+  newest fork migration under its shipped name and drops the table and the ledger row in one transaction. Run it right after
+  `rollback-drop-5009.sql` and before `rollback-drop-5007.sql` (see "Order of the recipes"); the others refuse while `5008` is recorded. Loss: the analyst accounts and the record of used names.
   Tested by `TestMigrationUsersDropRecipeIsGuardedAndReversible`.
 - **Number.** The design document reserved `5005`; `5005` to `5007` were taken on `main`, so this is `5008` (the finding
   assignee of issue #78 is `5010`).
@@ -560,7 +566,7 @@ default) nothing is pushed and no chat can decide.
 - **Archive.** `chat_bridge_approvals` is not archived; its rows go with the request.
 - **Drop recipe (destructive for open codes only).** `db/testdata/upgrade/rollback-drop-5009.sql` acts only when `5009` is the
   newest fork migration under its shipped name and drops the table, the three columns and the ledger row in one
-  transaction. Run it after `rollback-drop-5010.sql` and before all the other recipes; the others refuse while `5009` is recorded. Loss: open approval codes, the
+  transaction. Run it right after `rollback-drop-5010.sql` and before `rollback-drop-5008.sql` (see "Order of the recipes"); the others refuse while `5009` is recorded. Loss: open approval codes, the
   approval chat list, the excerpt setting and the key; the decisions already recorded on `intercept_pending` stay. Tested by
   `TestMigrationChatBridgeApprovalsDropRecipeIsGuardedAndReversible`.
 - **Key.** Losing `approval_key` (the recipe, or a manual `UPDATE`) is not data loss: open codes stop working, and the
@@ -587,7 +593,7 @@ operator metadata: it is stripped from the retest snapshot and never reaches an 
   archived.
 - **Drop recipe (destructive for the assignments).** `db/testdata/upgrade/rollback-drop-5010.sql` acts only when `5010` is the
   newest fork migration under its shipped name and drops the table, the index, the column and the ledger row in one
-  transaction. Run it **first** of all the recipes (before `rollback-drop-5009.sql`); the others refuse while `5010` is
+  transaction. Run it right after `rollback-drop-5011.sql` and before `rollback-drop-5009.sql`; the others refuse while `5010` is
   recorded. Loss: the assignments and their history; findings are untouched. Tested by
   `TestMigrationFindingAssigneeDropRecipeIsGuardedAndReversible`.
 - **Number.** The design document reserved `5006`; `5006` to `5009` were taken on `main` (`5009` by the chat approvals of issue #9, merged first), so this is `5010`.
@@ -607,11 +613,419 @@ run, case, cohort, repetition, attempt and metric, `value` NULL when there is no
 - **Archive.** The tables hold no task data and are not part of a task archive.
 - **Drop recipe (destructive for benchmark history).** `db/testdata/upgrade/rollback-drop-5011.sql` acts only when `5011` is
   the newest fork migration under its shipped name and drops the four tables and the ledger row in one transaction. Run it
-  **first** of all the recipes (before `rollback-drop-5010.sql`); the others refuse while `5011` is recorded. Loss: benchmark
+  right after `rollback-drop-5012.sql` and before `rollback-drop-5010.sql`; the others refuse while `5011` is recorded. Loss: benchmark
   runs, samples and baseline labels; tasks and findings are untouched. Tested by
   `TestMigrationBenchmarkDropRecipeIsGuardedAndReversible`.
 - **Number.** `5011` was the next free number on `main` after `5010`; no open pull request carried a migration when it was
   chosen (checked with `gh pr list`).
+
+### Migration 5015 (ASM asset, endpoint and observation tables)
+
+`db/migrations/5015_asm_inventory.sql` (first line `-- downgrade-safe: yes: three new tables, ...`) adds the durable
+inventory of issue #383 (ADR 0022 decision 4): `asm_assets`, `asm_endpoints` and `asm_observations`. **Number.** `5015`
+is the next free number after `5014` of the pull request that merges before it (ADR 0022 C10: numbers are assigned at
+merge time and a pull request renumbers at its final sync).
+
+- **Downgrade-safe: yes.** A binary that does not ship `5015` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5015`; it ignores the tables. No existing table or column changes.
+- **Ledger.** Nineteen rows after a start, ending with `5015`. The reference catalog has the three tables with their
+  constraints and indexes (90 tables).
+- **Scope.** Every primary key starts with `schedule_id`; every foreign key between the tables is composite, and the
+  observation's run reference `(run_id, schedule_id)` uses the index `asm_api_runs_scope_uq` of `5012`. Deleting a
+  schedule cascades through all of them. Deleting a run removes only that run's observations; assets and endpoints keep
+  their first/last seen history.
+- **Evidence and assumption.** Asset classification (`ownership`, `third_party`, `external_hosting`) is the server's
+  assessment and follows the newest observation; `first_seen`/`last_seen` only move outwards. An observation's `basis`
+  is fixed by its kind (`inferred` only for `service_hint`). `fields` is an allow-listed JSON object (at most 1024 bytes
+  from the write path, 2048 bytes by CHECK); raw values are never stored.
+- **Archive.** The tables are not part of a task archive.
+- **Drop recipe (destructive for the asset inventory).** `db/testdata/upgrade/rollback-drop-5015.sql` acts only when
+  `5015` is the newest fork migration under its shipped name and drops the three tables and the ledger row in one
+  transaction. Run it right after `rollback-drop-5016.sql` and before `rollback-drop-5014.sql`; the others refuse while `5015` is
+  recorded. Loss: the assets, endpoints and observations; schedules, runs, artifacts and the API inventory are
+  untouched. Tested by `TestMigrationASMInventoryDropRecipeIsGuardedAndReversible`.
+
+### Migration 5012 (ASM API inventory tables)
+
+`db/migrations/5012_asm_api_inventory.sql` (first line `-- downgrade-safe: yes: eight new tables, one unique index on
+asm_runs, ...`) adds the durable API inventory of issue #320 (parent #314): `asm_api_origins`, `asm_api_operations`,
+`asm_api_parameters`, `asm_api_sources`, `asm_api_source_revisions` (the immutable revision ledger),
+`asm_api_operation_observations`, `asm_api_parameter_observations` and `asm_api_revision_changes`, and the unique index
+`asm_api_runs_scope_uq` on `asm_runs (id, schedule_id)` that lets a revision name its run through a composite foreign key.
+The tables hold sanitized identity metadata and opaque evidence references only.
+
+- **Downgrade-safe: yes.** A binary that does not ship `5012` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5012`; it ignores the tables. No existing column changes.
+- **Ledger.** Sixteen rows after a start, ending with `5012`. The reference catalog has the eight tables with their
+  constraints and indexes plus the index on `asm_runs` (85 tables).
+- **Scope.** Every primary key starts with `schedule_id`; every foreign key between the tables is composite. Deleting a
+  schedule cascades through all of them. Deleting a run clears the run reference of its revisions only.
+- **Retention and replay.** Two layers with two bounds. The *details* of a revision (its operation and parameter
+  observations and its change list) are kept for the newest 100 revisions per source and for the latest complete one (the
+  baseline of the comparison); older details are deleted and the ledger row is stamped `details_pruned_at`. The *ledger
+  row* (`asm_api_source_revisions`: revision id, digest, coverage, scope/parser/policy revision, counts, sequence)
+  **survives** the retention of the details and is removed only with its source or schedule. The ledger has its own
+  documented limit, `APILedgerMaxRevisions` = 10000 revisions per source: the 10001st new revision id is refused with
+  `ErrAPILedgerFull` (an identity is never forgotten to make room; the operator starts a new source id). A row costs a few
+  hundred bytes. Consequence for idempotency: a replay of a revision whose details were pruned finds its ledger row and is an
+  exact-replay **no-op** (same sequence, `Replay` and `DetailsPruned` set, no row written, `last_seq` unchanged); the same
+  revision id with another digest, coverage or origin is `ErrAPIRevisionConflict`. A revision is **never** stored again as a
+  new revision. A replay does not restore pruned details. The digest (`api-revision/v2`) covers the source kind, scope,
+  parser and policy revision, coverage, the operations with their origin and the parameters with their operation; evidence
+  references and the observation time are not content. Operations and parameters are never removed: absence from a scan or an
+  incomplete import is not removal.
+- **Concurrency.** Default READ COMMITTED with explicit locks. Fixed lock order: the per-schedule advisory lock
+  `pg_advisory_xact_lock(0x4150494e, schedule_id)`, then the `asm_api_sources` row `FOR UPDATE`, then the inventory rows.
+  The schedule lock serializes the ingests of one schedule (the per-schedule limits of 50000 operations and 500000
+  parameters are therefore exact; two sources of one schedule cannot both pass the check) and removes upsert deadlocks
+  between sources; other schedules do not wait. A transaction the database aborts as a deadlock (40P01) or a serialization
+  failure (40001) is tried at most 3 times in all (two retries; the ingest is idempotent per revision) and then fails with
+  `ErrAPIIngestAborted`, with nothing written; a canceled context is never retried. Conflicts are explicit errors:
+  `ErrAPIRevisionConflict` (same id, other content; an operation under another origin; another source kind),
+  `ErrAPIInventoryLimit`, `ErrAPILedgerFull`.
+- **Trust contract.** The repository is not an authority for authorization or completeness. It stores a sanitized revision
+  that an already authorized caller hands it; it does not know whether the source or the scope revision is authorized for the
+  schedule, and it takes `coverage` as claimed. A successful ingest means "stored", never "authorized" or "complete". It does
+  enforce structure, sanitization and schedule isolation (identities of another schedule are refused, foreign keys are
+  composite). Documented by `TestAPIInventoryRepositoryIsNotAnAuthorizationOrCompletenessAuthority`.
+- **Reads.** Keyset pages only (`WHERE key > cursor ORDER BY key LIMIT n`, page size at most 200, no OFFSET).
+- **Archive.** The tables are not part of a task archive.
+- **Drop recipe (destructive for the API inventory).** `db/testdata/upgrade/rollback-drop-5012.sql` acts only when `5012` is
+  the newest fork migration under its shipped name and drops the eight tables, the index and the ledger row in one
+  transaction. Run it right after `rollback-drop-5013.sql` and before `rollback-drop-5011.sql`; the others refuse while `5012` is recorded. Loss: the inventory and its revision history; schedules, runs and artifacts are untouched. Tested by
+  `TestMigrationAPIInventoryDropRecipeIsGuardedAndReversible`.
+- **Number.** `5012` was the next free number on `main` after `5011`; no open pull request carried a migration when it was
+  chosen (checked with `gh pr list --repo mkilijanek/ARTEX` and `git ls-tree origin/main`). The migration needs PostgreSQL 15 or later (`ON DELETE SET NULL (column)`); CI and the reference catalog use 16..
+
+### Migration 5013 (ASM API schema claims)
+
+`db/migrations/5013_asm_api_schema_claims.sql` (first line `-- downgrade-safe: yes: two new tables, ...`) adds the schema
+claims of issue #323 (parent #314, decisions D1-D5 on #323): `asm_api_schema_claims` (one sanitized claim per revision,
+parameter, kind and value: a type, format, constraint name with an integer bound, requiredness, auth scheme, media type or
+the parameter id of a referenced schema node; never a sample, example, enum member, pattern or default) and
+`asm_api_claim_changes` (the field-level changes of `asm.DiffAPISchema`, kept apart from `asm_api_revision_changes`, whose
+CHECK is not altered).
+
+- **Downgrade-safe: yes.** A binary that does not ship `5013` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5013`; it ignores the tables. No existing table, column or constraint changes.
+  Such a binary computes every digest as `api-revision/v2`, so a replay of a revision that was stored **with** claims is
+  `ErrAPIRevisionConflict` there (revisions without claims replay as before), and its retention does not delete
+  `asm_api_claim_changes` rows (they stay until the newer binary prunes or the schedule is deleted).
+- **Ledger.** Seventeen rows after a start, ending with `5013`. The reference catalog has the two tables with their
+  constraints and the index `asm_api_schema_claims_param_idx` (87 tables).
+- **Scope and membership.** A claim carries the composite foreign key `(schedule_id, source_id, revision_id,
+  parameter_id)` to `asm_api_parameter_observations`: the database refuses a claim for a parameter that is not a member of
+  the same revision of the same schedule. `fact_kind` is copied from the revision by composite foreign key; an observed
+  claim is only a type, a media type or an auth scheme (CHECK). `claim_value` admits only `^[a-z0-9][a-z0-9_.+/=-]{0,127}$`;
+  a `ref` value is a 64-hex parameter id, and the ingest requires it to name a parameter of the same revision.
+- **Digest (D1).** A revision without claims is hashed exactly as before (`api-revision/v2`, byte for byte), so every stored
+  revision replays as a no-op after the upgrade (`TestMigrationAPISchemaClaimsUpgradeKeepsStoredRevisionsReplayable`, golden
+  digest in `db/asm_api_schema_test.go`). A revision with claims is hashed as `api-revision/v3` with its sorted claims
+  (parameter, kind, value, confidence); the same revision id with other claims is `ErrAPIRevisionConflict`.
+- **Retention.** Claims follow the details of their revision: `pruneAPIDetails` deletes the operation observations, which
+  cascade to the parameter observations and on to the claims, and deletes the claim changes explicitly. The ledger row stays.
+- **Reads.** Keyset pages only: `ListAPISchemaClaims` (one parameter of one schedule) and `ListAPIClaimChanges` (one
+  revision), page size 100 by default and at most 200.
+- **Drop recipe (destructive for the claims only).** `db/testdata/upgrade/rollback-drop-5013.sql` acts only when `5013` is
+  the newest fork migration under its shipped name and drops the two tables and the ledger row in one transaction. Run it
+  right after `rollback-drop-5014.sql` and before `rollback-drop-5012.sql`; the others refuse while `5013` is recorded. The inventory
+  of 5012 and the revision ledger stay; a revision whose claims were dropped keeps its digest, so its replay with the same
+  claims is still a no-op. Tested by `TestMigrationAPISchemaClaimsDropRecipeIsGuardedAndReversible`.
+- **Number.** `5013` was the next free number on `main` after `5012` (checked with `git ls-tree origin/main db/migrations`).
+
+### Migration 5014 (ASM API partial reason)
+
+`db/migrations/5014_asm_api_partial_reason.sql` (first line `-- downgrade-safe: yes: one added column ...`) adds
+`asm_api_source_revisions.partial_reason` (issue #323 S4, parent #314): why an observation revision of the API inventory
+is partial, as a fixed token. **Number.** `5014` was the next free number on `main`
+after `5013` (checked with `git ls-tree origin/main db/migrations`).
+
+- **Downgrade-safe: yes.** `TEXT NOT NULL DEFAULT ''` plus two CHECKs: `partial_reason ~ '^[a-z_]{0,32}$'` and
+  `coverage <> 'complete' OR partial_reason = ''`. An older binary neither reads nor writes the column; its inserts get
+  `''`. It refuses the database unless started with `ARTEX_SCHEMA_ALLOW_NEWER=5014`.
+- **Values.** Only the tokens the scanner-side inventory produces (`db.APIPartial*`: `body_not_read`, `body_truncated`,
+  `body_unparsed`, `body_fields_capped`, `body_redacted`), checked by `IngestAPIRevision`, and only on a `partial` revision.
+  `''` means no reason recorded: a complete revision, a partial one without a reason, and every revision stored before
+  this migration. Never target text.
+- **Digest.** The reason is not part of the revision digest, so every stored revision replays as a no-op after the upgrade,
+  also when the replay carries a reason (it is not backfilled). Leaving it out lets no two different revisions collide: the
+  scanner keys its note into the revision id, and the same revision id with a different recorded reason is
+  `ErrAPIRevisionConflict`, like a different coverage.
+- **Ledger.** Eighteen rows after a start, ending with `5014`. The reference catalog gains the column and its two
+  constraints (87 tables, unchanged).
+- **Drop recipe (destructive for the reasons only).** `db/testdata/upgrade/rollback-drop-5014.sql` acts only when `5014`
+  is the newest fork migration under its shipped name and drops the column, its constraints and the ledger row in one
+  transaction. Run it right after `rollback-drop-5015.sql` and before `rollback-drop-5013.sql`; the others refuse while
+  `5014` is recorded. The revisions and their digests stay. Tested by `TestMigrationAPIPartialReasonDropRecipeIsGuardedAndReversible`.
+
+### Migration 5016 (ASM run coverage manifest)
+
+`db/migrations/5016_asm_run_coverage.sql` (first line `-- downgrade-safe: yes: two new tables, ...`) adds
+`asm_run_coverage` (issue #377, part of #246 step 1, ADR 0022 with its clarification 3): the durable `asm.CoverageManifest`
+of a run, one row per `(run_id, check_name, target)`. The row holds the effective attempt (`outcome`, one of the nine
+`asm.CoverageOutcome` values by CHECK; `detail`, a fixed token of at most 64 bytes; `evidence`, an opaque reference of at
+most 128 bytes), `observed` (any attempt was ok), `attempts` (every attempt in recording order, a JSON array of 1 to 16
+`{seq, outcome, detail?, evidence?}` by CHECK, outcomes checked by a jsonpath CHECK), `attempts_truncated` and
+`recorded_at`. Only fixed tokens are stored: a lower-case check name, a normalized host key or an endpoint key, never an
+observed value or evidence content.
+
+- **Downgrade-safe: yes.** A binary that does not ship `5016` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5016`; it ignores the tables. No existing table, column or constraint changes (`asm_runs` is
+  only referenced).
+- **Ledger.** Twenty rows after a start, ending with `5016`. The reference catalog has the two tables with their
+  constraints and primary key indexes (92 tables).
+- **Writes.** `db.RecordASMCoverage` (own transaction) and `ASMRunTx.RecordCoverage` (inside `WithASMRun`) record one
+  attempt by applying `asm.MergeCoverageAttempt` to the stored row (read, merge, write). The rule is the asm one, not a copy
+  in SQL:
+  - The attempt is retained in order (a failed attempt followed by a successful retry stays auditable).
+  - The effective outcome is the precedence over all attempts (failed > timeout > interrupted > budget_exhausted >
+    out_of_scope > partial > ok > empty > not_run), so a worse outcome replaces a better one and never the reverse.
+  - `observed` keeps any ok attempt.
+  - An attempt identical to a retained one is a replay and writes nothing.
+  - Past 16 attempts of a pair, attempts are counted in `attempts_truncated` and still decide the effective outcome and
+    `observed`.
+- **Bound.** A run retains at most `asm.MaxCoverageEntries` attempts (which also bounds its pairs). A new pair beyond the
+  bound is `ErrASMCoverageFull`; an attempt of an existing pair is merged and counted as truncated. The run's retained
+  total is one row of `asm_run_coverage_totals` (`run_id`, `attempts`, CHECK 0 to 200000), read and advanced in the
+  write's transaction under the per-run lock, so a write costs O(1) and never scans the run's coverage rows. Truncated,
+  refused and replayed attempts do not move it.
+- **Concurrency.** Lock order: the run row, then the per-run advisory lock `pg_advisory_xact_lock(0x41434f56, run_id)`. That
+  lock serializes the read-merge-write and makes the bound exact under concurrent writers.
+- **Reads.** `db.ASMRunCoverage` reads the manifest back with its attempts and validates it (`ErrASMNotFound` for an
+  unknown run). The result is identical to the in-memory manifest built from the same attempts.
+- **Cascade.** Deleting a run or its schedule deletes its coverage and its total.
+- **Drop recipe (destructive for the coverage manifests only).** `db/testdata/upgrade/rollback-drop-5016.sql` acts only
+  when `5016` is the newest fork migration under its shipped name and drops the two tables and the ledger row in one
+  transaction. Run it right after `rollback-drop-5017.sql` (before `rollback-drop-5015.sql`); the others refuse while
+  `5016` is recorded. Schedules, runs, artifacts and the API inventory stay. Tested by
+  `TestMigrationASMRunCoverageDropRecipeIsGuardedAndReversible`.
+- **Number.** `5016` is the next free number after `5015` of the pull request that merges before it (ADR 0022 C10); it
+  was `5014` until its final sync.
+
+### Migration 5019 (ASM API documented operation auth claims)
+
+`db/migrations/5019_asm_api_operation_claims.sql` (first line `-- downgrade-safe: yes: two new tables, ...`) adds the
+documented operation-level auth claims of the API inventory (issue #442, Refs #323, #314, #324):
+
+- `asm_api_operation_claims`: one row per `(schedule, source, revision, operation, claim_kind, claim_value)`. `fact_kind`
+  is `documented` only and `claim_kind` is `auth` only (CHECK); `claim_value` is one of the closed tokens `apiKey-header`,
+  `apiKey-query`, `apiKey-cookie`, `http-basic`, `http-bearer`, `http-other`, `oauth2`, `openIdConnect`, `mutualTLS`,
+  `none` (CHECK). Each row is one alternative of the operation's documented security. Scoped like `5013`: composite
+  foreign keys to the revision (with its fact kind, so an observed revision cannot carry one) and to the operation's
+  observation in that revision (so a claim names a member operation), both `ON DELETE CASCADE`, and a deferred one to
+  the schedule's operation. No scheme name, description, URL, scope or header name is stored.
+- `asm_api_operation_claim_changes`: the change of an operation's tokens against the baseline revision of the source (the latest complete revision,
+  otherwise the documented anchor of the membership diff),
+  `kind = 'documented_changed'`, `added` a JSON array of 1 to 10 tokens. Additions only (#314 A11): there is no removed
+  column. A change is recorded only when both revisions carry operation claims.
+
+- **Downgrade-safe: yes.** A binary that does not ship `5019` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5019`; it ignores the tables. No existing table, column or constraint changes.
+- **Ledger.** Twenty-three rows after a start, ending with `5019`. The reference catalog has the two tables with their
+  constraints and indexes (96 tables).
+- **Digest.** A revision with operation claims is digested as `api-revision/v4`; without them the v2/v3 digest is
+  unchanged byte for byte, so revisions stored before `5019` replay as no-ops after the upgrade. The offline import's
+  revision id gains an auth section only when an operation carries a claim.
+- **Retention.** Pruning a revision's details deletes its operation claims and changes; the ledger row stays and replays.
+- **Drop recipe (destructive for the operation auth claims only).** `db/testdata/upgrade/rollback-drop-5019.sql` acts only
+  when `5019` is the newest fork migration under its shipped name and drops the two tables and the ledger row in one
+  transaction. Run it right after `rollback-drop-5021.sql` and `rollback-drop-5020.sql` (it refuses while either is recorded) and before
+  `rollback-drop-5018.sql`; the older recipes refuse while `5019` is recorded. The API inventory, its schema claims and the revision ledger stay. Tested by
+  `TestMigrationAPIOperationClaimsDropRecipeIsGuardedAndReversible`.
+- **Number.** `5019` is the next free number after `5018` (ADR 0022 C10).
+
+### Migration 5017 (ASM durable discovery work items)
+
+`db/migrations/5017_asm_discovery_work.sql` (first line `-- downgrade-safe: yes: two new tables, ...`) adds
+`asm_discovery_work` (issue #388, part of #246 step 5, ADR 0022 section 2.5 with its clarification C5): the durable
+`asm.DurableWorkItem` of a run, one row per `(run_id, item_id)`. `item_id` is `asm.WorkItemID`, a digest of the schedule,
+the scope and policy revision and the item key; for `endpoint_probe` the key is `asm.EndpointKey` (#382), so two virtual
+hosts on one ip:port are two rows, and `target` (`ip:port`) is only what the classifier and the gate check. The row
+holds the attribution (`schedule_id`, `run_id`), the check type (`kind`, closed set), the target, the producing item
+(`origin`) and `depth`, the parts of an endpoint identity (`endpoint_key`, `asset_key`, `transport`, `scheme`, `vhost`;
+only on `endpoint_probe`, by CHECK), the effective `scope_revision` and `policy_revision`, the lifecycle `state`
+(`planned`, `running`, `done`, `failed`, `skipped`), `attempts` and `max_attempts` (1 to 16), the coverage `outcome` of
+the last settled attempt (one of the nine `asm.CoverageOutcome` values), an optional fixed `detail` token and an opaque
+`evidence` reference. A CHECK ties state, attempts and outcome together (a done row has an attempt and ok, empty or
+partial; a failed row has spent its attempts). Only fixed tokens are stored.
+
+- **Downgrade-safe: yes.** A binary that does not ship `5017` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5017`; it ignores the tables. No existing table, column or constraint changes (`asm_runs` and
+  `asm_schedules` are only referenced).
+- **Ledger.** Twenty-one rows after a start, ending with `5017`. The reference catalog has the two tables with their
+  constraints, primary key indexes and the claim index `asm_discovery_work_claim_idx` (94 tables).
+- **Writes.** `db.EnqueueASMWork` records the items a running run planned (an item already there is a duplicate and
+  changes nothing, so a replay is a no-op); `ClaimASMWork` claims planned items of the current revision in the order of
+  `asm.SortWork` (depth, kind, target, endpoint fields, ID); `SettleASMWork` ends a claim with its coverage outcome;
+  `RecoverASMWork` interrupts the running items after a restart; `RetireStaleASMWork` closes planned items of another
+  revision as `skipped` / `not_run` / `STALE_REVISION`. Every change is the asm transition (`Claim`, `Settle`,
+  `Interrupt`, `Skip`, `Truncate`) and the UPDATE repeats the state and attempt it was computed from.
+- **Claim fence and retry bound.** The attempt number is the claim generation: a settle that names an older attempt is
+  `asm.ErrWorkFenced`; a terminal item never changes (`asm.ErrWorkTransition`). A retryable outcome (failed, timeout,
+  interrupted, budget_exhausted) plans the item again while attempts remain, and fails it when they are spent.
+- **Revision.** An item is claimed only under the scope and policy revision it was planned under; under a new revision the
+  same item is a new row, so nothing done under the old revision counts under the new one (ADR 0021 mode C).
+- **Bound.** A run accepts at most its cap of items (at most `asm.MaxToolCalls`). A new item over the cap is recorded as
+  `skipped` / `budget_exhausted` / `TRUNCATED` (at most the cap again); further offers are only counted.
+  `asm_discovery_work_totals` (`items`, `truncated`, CHECK 0 to 20000; `truncated_unrecorded`) is read and advanced under
+  the per-run lock, so the cap is checked without scanning the run.
+- **Concurrency.** Lock order: the run row (FOR KEY SHARE), then the per-run advisory lock
+  `pg_advisory_xact_lock(0x4157524b, run_id)`, then the item rows. Two concurrent claimers get disjoint items.
+- **Reads.** `db.ASMRunWork` returns the items in the claim order with the totals; every row is validated by the asm
+  model (its ID and endpoint key are re-derived).
+- **Cascade.** Deleting a run or its schedule deletes its work items and its totals.
+- **Drop recipe (destructive for the work items only).** `db/testdata/upgrade/rollback-drop-5017.sql` acts only when
+  `5017` is the newest fork migration under its shipped name and drops the two tables and the ledger row in one
+  transaction. Run it right after `rollback-drop-5018.sql` (before `rollback-drop-5016.sql`); the others refuse while `5017` is
+  recorded. Schedules, runs, artifacts, coverage manifests and the API inventory stay. Tested by
+  `TestMigrationASMDiscoveryWorkDropRecipeIsGuardedAndReversible`.
+- **Number.** `5017` is the next free number after `5016` (ADR 0022 C10); it was `5019` until its final sync.
+
+### Migration 5018 (index of the parameter-observation foreign key)
+
+`db/migrations/5018_asm_api_parameter_observation_fk_index.sql` (first line `-- downgrade-safe: yes: one new index on an
+existing table, ...`) adds `asm_api_parameter_observations_opobs_idx` on `asm_api_parameter_observations (schedule_id,
+source_id, revision_id, operation_id)` (issue #425, measured in #424). Those are the columns, in order, of the table's
+`ON DELETE CASCADE` foreign key to `asm_api_operation_observations`. Without the index, every operation observation that
+`db.pruneAPIDetails` deletes made the cascade scan the revision's whole primary-key range of parameter observations
+(about 9 to 13 seconds for one revision of 2,000 operations and 20,000 parameters); with it each lookup is an index-only
+scan of a few pages. The prune code is unchanged.
+
+- **Downgrade-safe: yes.** A binary that does not ship `5018` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5018`; nothing it does depends on the index. No table, column, constraint or row changes.
+- **Ledger.** Twenty-two rows after a start, ending with `5018`. The reference catalog has the one new index (94 tables, unchanged).
+- **Cost.** About 26 bytes per parameter observation as measured (7.96 MB for an index grown by inserts after the
+  migration, about 25.7 bytes per row; about 1 MiB per 40,000 rows); the earlier estimate of 18 bytes per row was low.
+  No visible change to the ingest cost (#425).
+- **Build.** A plain `CREATE INDEX IF NOT EXISTS` inside the migration transaction: it blocks writes to
+  `asm_api_parameter_observations` while it builds, which is bounded by the table size at the upgrade.
+- **Drop recipe (no data loss).** `db/testdata/upgrade/rollback-drop-5018.sql` acts only when `5018` is the newest fork
+  migration under its shipped name and drops the index and the ledger row in one transaction. Run it right after
+  `rollback-drop-5019.sql` (before `rollback-drop-5017.sql`); the others refuse while `5018` is recorded. Tested by
+  `TestMigrationAPIPruneIndexDropRecipeIsGuardedAndReversible`.
+- **Number.** `5018` is the next free number after `5017` (ADR 0022 C10); it was `5017` until its final sync.
+- **Replaced by `5022`.** `5022` drops this index and builds the same four columns in another order (see "Migration
+  5022"). The file of `5018` is unchanged; on a database this release started, the index of `5018` exists only between
+  the two migrations of the first start, or after `rollback-drop-5022.sql`, which builds it again.
+
+### Migration 5020 (ASM legacy history import: provenance and marker)
+
+`db/migrations/5020_asm_legacy_import.sql` (first line `-- downgrade-safe: yes: two new tables, ...`) adds the provenance
+of the one-time import of the legacy ASM history (issue #386, parent #246 step 4, ADR 0022 C7): `asm_legacy_imports`, one
+row per imported schedule (the marker: `source` = `legacy_import` and `coverage` = `unverified` by CHECK, `counts` the
+JSON report of the import, `over_cap`, `completed_at`), and `asm_legacy_import_runs`, one row per imported run (the
+source run of its imported observations, the sha256 of the `assets.json` that was read, the number of observations).
+
+- **Downgrade-safe: yes.** A binary that does not ship `5020` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5020`; it ignores the tables. No existing table, column or constraint changes (`asm_schedules`
+  and `asm_runs` are only referenced, the latter through the unique index `asm_api_runs_scope_uq` of `5012`).
+- **Ledger.** Twenty-four rows after a start, ending with `5020`. The reference catalog has the two tables with their
+  constraints and indexes (98 tables, with the two of `5019`).
+- **The import (`db.ImportASMLegacyHistory`, started by the server at every start for the schedules without a marker).**
+  - *Once per schedule.* One transaction per schedule, under the schedule's inventory lock: the marker is re-read under the
+    lock and written with the imported rows, so concurrent starts import a schedule once and a schedule with a marker is a
+    no-op. A failure (a database error, an `assets.json` that does not parse) rolls the schedule back, leaves no marker and
+    no imported row, is logged, and is retried at the next start; the other schedules go on.
+  - *Legacy runs only.* Runs with a coverage marker or with an observation of another source (the durable path), runs
+    that have not ended, runs without an `assets.json` and truncated artifacts are skipped and counted.
+  - *Nothing manufactured.* An entry is an observation of its run only when the run's diff stamped it (`missed_runs` 0
+    and `last_seen` not before the run's start); `observed_at` is that `last_seen`; the asset's `first_seen` is lowered to
+    the artifact's `first_seen`. Every imported observation has source `legacy_import` and an empty evidence reference.
+    No coverage row and no coverage marker is written: an imported run keeps coverage version 0 and an imported fact never
+    qualifies an absence in the coverage diff.
+  - *What the artifact pins down.* Owned assets only. A host name's `ips` become `dns_a`/`dns_aaaa`; only an IP
+    literal's ports become `port_open` rows (the artifact names no address for the ports of a host name); service names
+    become `service_hint` (inferred, the artifact does not record whether a banner named the service). The ports of host
+    names and every `tls` and `http` block (no port, no scheme) are counted as unattributed.
+  - *Bounded.* At most 500 runs (the newest), 5000 assets per run and 20000 observations per schedule
+    (`db.DefaultASMLegacyImportLimits`), and at most 10 minutes per start. A bound that bites is counted and sets
+    `over_cap`; a run is never imported in part. A run that is still queued or running when its schedule is imported is
+    counted in `runs_unfinished` and is not imported later.
+  - *Lock.* The import of a schedule holds its inventory lock for the whole transaction (measured: about 30 s per 10000
+    observations on a loaded local PostgreSQL 16, so up to about a minute at the bound). A live observation write of the
+    same schedule waits; one that waits longer than 5 s (`asmWriteTimeout`) is counted in the run's
+    `observation_write_failures`. This happens at most once per schedule, at the first start after the upgrade.
+- **Cascade.** Deleting a run deletes its provenance row (and, through `5015`, its observations); deleting a schedule
+  deletes its marker and provenance.
+- **Drop recipe (destructive for the markers and provenance only).** `db/testdata/upgrade/rollback-drop-5020.sql` acts
+  only when `5020` is the newest fork migration under its shipped name and drops the two tables and the ledger row in one
+  transaction. Run it right after `rollback-drop-5021.sql` (it refuses while `5021` is recorded) and before
+  `rollback-drop-5019.sql`; the older recipes refuse while `5020` is
+  recorded. The imported observations stay in the tables of `5015`; after a re-upgrade the import runs again and every
+  identical observation is a replay that writes nothing. Tested by
+  `TestMigrationASMLegacyImportDropRecipeIsGuardedAndReversible`.
+- **Number.** `5020` is the next free number after `5019` (ADR 0022 C10); it was provisional until its final sync with
+  `5019` (#461) on main.
+
+### Migration 5021 (host-scan work kind)
+
+`db/migrations/5021_asm_discovery_work_host_scan.sql` (first line `-- downgrade-safe: yes: widens one CHECK of
+asm_discovery_work by one kind; ...`) replaces the kind CHECK of `asm_discovery_work` (migration 5017,
+`asm_discovery_work_kind_check`, same name) with one that also accepts `host_scan` (issue #474, part of #392): the one
+port scan of an owned asset of a run, as a durable work item. Its target is the asset's host (a name, or an address for
+an asset recorded by its address); like every kind but `endpoint_probe` it has no endpoint fields, which the endpoint
+CHECK of 5017 already enforces. The fingerprint executor plans one item per owned host under the run's revision, claims
+them together with `db.ClaimASMWorkKind` (the claim of `ClaimASMWork` restricted to one kind) and settles each with its
+scan's coverage outcome, so a host is scanned once per run across executors and restarts: a done scan is never claimed
+again, and a scan cut by a stop or a restart is interrupted, planned again and resumed within its retry bound.
+
+- **Downgrade-safe: yes.** A binary that does not ship `5021` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5021`. It never writes `host_scan` and refuses to read a stored `host_scan` item; it reads
+  work items only while their run is running, so only a run still running across the rollback meets one (its executor
+  then stops with an error); finished runs keep their done items unread. No table, column, row or other constraint
+  changes.
+- **Ledger.** Twenty-five rows after a start, ending with `5021`. The reference catalog has the one changed constraint
+  line (98 tables).
+- **Build.** Two `ALTER TABLE` statements inside the migration transaction; adding the CHECK validates the existing rows
+  (all of them pass: they hold only the kinds of 5017) under an exclusive lock of `asm_discovery_work` while it scans.
+- **Drop recipe (destructive for the host_scan items only).** `db/testdata/upgrade/rollback-drop-5021.sql` acts only
+  when `5021` is the newest fork migration under its shipped name; in one transaction it deletes the `host_scan` items,
+  restores the 5017 definition of the CHECK and deletes the ledger row. The port-scan coverage attempts, the scanned ports
+  and the actions.log lines stay; `asm_discovery_work_totals` keeps counting the deleted items, so a run's cap stays
+  conservative. Run it right after `rollback-drop-5022.sql` (it refuses while `5022` is recorded) and before
+  `rollback-drop-5020.sql`; the others refuse while `5021` is recorded. Tested by `TestMigrationASMHostScanWorkDropRecipeIsGuardedAndReversible`.
+- **Number.** `5021` is the next free number after `5020` (ADR 0022 C10); it was provisional until its final sync with
+  `5019` (#461) and `5020` (#469) on main.
+
+### Migration 5022 (index order of the parameter observations)
+
+`db/migrations/5022_asm_api_parameter_observation_index_order.sql` (first line `-- downgrade-safe: yes: one index
+replaced by another on the same table, ...`) builds `asm_api_parameter_observations_op_rev_idx` on
+`asm_api_parameter_observations (schedule_id, operation_id, source_id, revision_id)` and drops the `5018` index
+`asm_api_parameter_observations_opobs_idx` (issue #501, measured in #426 / PR #499).
+
+- **Why.** The foreign key check of `asm_api_schema_claims` looks up `(schedule_id, source_id, revision_id,
+  parameter_id)`, the primary key of the table. The `5018` index starts with the same three columns. While the table has
+  no statistics (a new deployment, until autoanalyze has run), the planner rates every index whose leading columns the
+  check binds by equality at one row, and it chose the `5018` index and filtered `parameter_id` over the whole revision:
+  about 20,000 rows per check, 40,000 checks per maximum import. A unique index in the exact foreign key order does not
+  win that tie (measured), so adding an index cannot fix it; the `5018` index has to go. The new index has the same
+  columns, so the `ON DELETE CASCADE` lookup from `asm_api_operation_observations` (all four columns by equality) still
+  uses it, but the claims check can bind only `schedule_id` as its leading column, so it is never rated as a one-row path
+  for that check.
+- **Measured (PostgreSQL 16, fresh database, maximum import-shape revision of 2,000 operations, 20,000 parameters and
+  40,000 claims, `TestAPIInventoryFirstImportFKPlan`).** Three revisions into an empty schedule, on a shared host
+  (load average 4–13), n=1 each:
+  - before (main `8333bbd7`): 196.1 s, 175.1 s, 23.1 s. After the first ingest the check used the `5018` index with
+    `Rows Removed by Filter: 19999`, 19,889 buffers and 8.4 ms per call. *Inference* (not measured): the second ingest was
+    still slow because its plan was built before autoanalyze ran; the statistics were only read after each ingest.
+  - after (this migration): 17.2 s, 21.7 s, 22.2 s. The check used `asm_api_parameter_observations_param_idx` (index
+    condition on `parameter_id`, 5 buffers, 0.06 ms) with no statistics at all. The prune cascade used the new index
+    (0.08–0.09 ms). One `ANALYZE` of the table took 247–277 ms; nothing runs it.
+- **Downgrade-safe: yes.** A binary that does not ship `5022` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5022`; nothing it does depends on either index (its drift report lists the new index as
+  `extra` and the `5018` index as `missing`). No table, column, constraint or row changes.
+- **Ledger.** Twenty-six rows after a start, ending with `5022`. The reference catalog has the new index instead of the
+  `5018` index (98 tables, unchanged).
+- **Build.** A plain `CREATE INDEX IF NOT EXISTS` and `DROP INDEX IF EXISTS` inside the migration transaction: it blocks
+  writes to `asm_api_parameter_observations` while it builds, which is bounded by the table size at the upgrade. The
+  index has the same columns and about the size of the `5018` index.
+- **Drop recipe (no data loss).** `db/testdata/upgrade/rollback-drop-5022.sql` acts only when `5022` is the newest fork
+  migration under its shipped name; in one transaction it deletes the ledger row, builds the `5018` index again and drops
+  the `5022` index, which is the schema of `5021`. Run it **first** of all the recipes (before `rollback-drop-5021.sql`);
+  the others refuse while `5022` is recorded. Tested by `TestMigrationAPIIndexOrderDropRecipeIsGuardedAndReversible`.
+- **Number.** `5022` is the next free number after `5021` (ADR 0022 C10); it was provisional until its final sync with
+  `5021` (#481) on main.
 
 ### Migration 5004 (Signal sidecar)
 

@@ -1,5 +1,7 @@
 import { type BrowserContext, expect, type Page, test } from "@playwright/test";
 
+import { createStaticServer } from "./static-server-lib.mjs";
+import type { AddressInfo } from "node:net";
 import { openAs } from "./support";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -12,7 +14,7 @@ import { pathToFileURL } from "node:url";
 
 // The Playwright runner loads specs as CommonJS and the gate is an ES module that uses import.meta, so it is imported
 // through a native dynamic import (the Function wrapper keeps the transpiler from rewriting it into require).
-type Classification = { active: boolean; notes: string[]; pdfJs: string[]; pdfFonts: string[] };
+type Classification = { active: boolean; notes: string[]; pdfJs: string[]; pdfFonts: string[]; reservedFonts: string[]; ordinaryWorkerJs: string[] };
 type Gate = {
   classify: (model: unknown, cfg: unknown) => Classification;
   collectBuild: (out?: string, next?: string, marker?: string | null) => unknown;
@@ -95,30 +97,42 @@ test("opening the Export menu does not fetch PDF assets", async ({ page, context
 
 // The finding report Export menu of #311: choosing Markdown (and opening the menu, and idling) requests no attributed PDF
 // asset; choosing PDF is the only step that does, and every attributed font and worker chunk is then really requested.
-test("PDF choice loads only attributed PDF assets", async ({ page, context }) => {
-  test.skip(real.pdfJs.length === 0, `no PDF module in this build (${real.notes.join("; ")})`);
-  const seen = record(context);
-  await openAs(page, "/function/findings/detail/?id=f-4");
-  await page.getByRole("button", { name: "Export", exact: true }).click();
-  await expect(page.getByRole("menuitem", { name: "PDF (.pdf)" })).toBeVisible();
-  await idle(page);
-  expect(validateRequests(real, seen)).toEqual([]);
-  const md = page.waitForEvent("download");
-  await page.getByRole("menuitem", { name: "Markdown (.md)" }).click();
-  await md;
-  await idle(page);
-  expect(validateRequests(real, seen)).toEqual([]);
+test("PDF choice loads only attributed PDF assets", async ({ page }) => {
+  expect(real.active, real.notes.join("; ")).toBe(true);
+  expect(real.pdfJs.length).toBeGreaterThan(0);
+  expect(real.reservedFonts.length).toBe(3);
+  const served: string[] = [];
+  const server = createStaticServer(join(__dirname, "..", "out"), (p: string) => served.push(p));
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    await openAs(page, origin + "/function/findings/detail/?id=f-4");
+    await page.getByRole("button", { name: "Export", exact: true }).click();
+    await expect(page.getByRole("menuitem", { name: "PDF (.pdf)" })).toBeVisible();
+    await idle(page);
+    expect(validateRequests(real, served)).toEqual([]);
+    const md = page.waitForEvent("download");
+    await page.getByRole("menuitem", { name: "Markdown (.md)" }).click();
+    await md;
+    await idle(page);
+    expect(validateRequests(real, served)).toEqual([]);
 
-  const pdf = page.waitForEvent("download");
-  await page.getByRole("button", { name: "Export", exact: true }).click();
-  await page.getByRole("menuitem", { name: "PDF (.pdf)" }).click();
-  await pdf;
-  expect(validateRequests(real, seen, { allowPdf: true })).toEqual([]);
-  const requested = new Set(seen.map((p) => p.replace(/^\//, "")));
-  for (const f of real.pdfFonts)
-    expect(requested.has(f.replace(/^\//, "")), `font ${f} requested by the PDF choice`).toBe(true);
-  expect(
-    real.pdfJs.some((f) => requested.has(f.replace(/^\//, ""))),
-    "an attributed PDF chunk was requested",
-  ).toBe(true);
+    await page.getByRole("button", { name: "Export", exact: true }).click();
+    const before = new Set(served);
+    const pdf = page.waitForEvent("download");
+    const workers: string[] = [];
+    page.on("worker", (w) => workers.push(new URL(w.url()).pathname.replace(/^\//, "")));
+    await page.getByRole("menuitem", { name: "PDF (.pdf)" }).click();
+    await pdf;
+    const delta = new Set(served.filter((p) => !before.has(p)).map((p) => p.replace(/^\//, "")));
+    const allowed = new Set([...real.pdfJs, ...real.pdfFonts, ...real.reservedFonts, ...real.ordinaryWorkerJs]);
+    const assets = [...delta].filter((p) => /\.(?:js|mjs|cjs|ttf|otf|woff2?)$/.test(p));
+    expect(assets.filter((p) => !allowed.has(p)), "unclassified PDF-choice assets").toEqual([]);
+    for (const f of real.reservedFonts) expect(delta.has(f), `font ${f} requested`).toBe(true);
+    expect(workers.length).toBe(1);
+    expect(allowed.has(workers[0]), "worker bootstrap accounted for").toBe(true);
+    expect(real.pdfJs.some((f) => delta.has(f)), "attributed PDF JS actually requested").toBe(true);
+  } finally {
+    await new Promise<void>((ok) => server.close(() => ok()));
+  }
 });

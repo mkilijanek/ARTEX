@@ -59,14 +59,14 @@ func TestPruneASMArtifactsDefaultsAndOtherSchedule(t *testing.T) {
 		switch {
 		case age >= 10 && i < len(runs)-1 && len(got) != 0:
 			t.Errorf("run %d (age %d) kept %v", r.ID, age, got)
-		case age < 10 && age >= 3 && (len(got) != 4 || got["actions.log"]):
-			t.Errorf("run %d (age %d): want four files and no actions.log, got %v", r.ID, age, got)
-		case age < 3 && len(got) != 5:
-			t.Errorf("run %d (age %d): want all five, got %v", r.ID, age, got)
+		case age < 10 && age >= 3 && (len(got) != len(ASMArtifactNames)-1 || got["actions.log"]):
+			t.Errorf("run %d (age %d): want every file but actions.log, got %v", r.ID, age, got)
+		case age < 3 && len(got) != len(ASMArtifactNames):
+			t.Errorf("run %d (age %d): want all %d, got %v", r.ID, age, len(ASMArtifactNames), got)
 		}
 	}
 	// A skipped row does not count as a run and the other schedule is untouched.
-	if n := len(asmArtifactNames(t, d, otherRun.ID)); n != 5 {
+	if n := len(asmArtifactNames(t, d, otherRun.ID)); n != len(ASMArtifactNames) {
 		t.Errorf("another schedule lost artifacts: %d left", n)
 	}
 	if _, err := d.GetASMRun(ctx, skipped.ID); err != nil {

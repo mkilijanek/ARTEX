@@ -115,7 +115,57 @@ type Finding struct {
 	Status         FindingStatus `json:"status"`
 	Recommendation string        `json:"recommendation"`
 	TicketSummary  string        `json:"ticket_summary"`
+
+	// Coverage names the deterministic check and target that produced the
+	// finding (#468, ADR 0022 C1): an attribute, not part of the identity.
+	// nil (omitted) for a finding no capable check could be tied to, such as
+	// one the model reported from nothing a check observed, and for every
+	// finding written before this field existed: such a finding is never
+	// resolved by a run with a coverage version (no_target).
+	Coverage *FindingCheck `json:"coverage,omitempty"`
+	// MissedRuns counts the consecutive qualifying misses of the finding in
+	// runs with a coverage version (ADR 0022 C2), like Asset.MissedRuns. It is
+	// omitted while zero and never set by the legacy rule.
+	MissedRuns int `json:"missed_runs,omitempty"`
 }
+
+// FindingCheckVersion is the version of FindingCheck this package writes and
+// understands. A finding whose Coverage has another version is parsed but
+// treated as unmapped (no_target) by Diff.
+const FindingCheckVersion = 1
+
+// FindingCheck is the coverage reference of a finding in findings.json: the
+// finding's class, the check type that observed it, the exact coverage
+// target that check addressed (an endpoint key, or the host for a host-level
+// check) and the producer that decided the finding. Version is
+// FindingCheckVersion. A findings.json without it (every file before #468)
+// still parses: the field is optional.
+type FindingCheck struct {
+	Version  int          `json:"v"`
+	Class    FindingClass `json:"class"`
+	Check    string       `json:"check"`
+	Target   string       `json:"target"`
+	Producer string       `json:"producer"`
+}
+
+// Producers of a finding (FindingCheck.Producer, FindingCoverageRef.Producer).
+//
+// A clean run of a check is negative evidence for a finding only if the
+// producer that decides the finding looked at that check's result again (ADR
+// 0022 C1): a check that never emits the finding itself cannot prove it gone.
+//
+//   - FindingProducerModel: the model judged the finding from the check's
+//     output (asm_record_finding). A miss counts only when, in that run, an
+//     ok or empty attempt of the (check, target) came from a model-driven
+//     tool call (DiffOptions.ModelAttempt). Every finding today is of this
+//     kind, and so is any other or empty value: the strictest rule applies.
+//   - FindingProducerCheck: the check itself emits the finding, with no
+//     model judgement; its own qualifying outcome is enough. No finding
+//     class is produced this way today.
+const (
+	FindingProducerModel = "model"
+	FindingProducerCheck = "check"
+)
 
 // Fingerprint is the ADR 4.4 finding identity: sha256(asset_key | class |
 // stable_detail), hex encoded. The parts are joined with a NUL byte so no

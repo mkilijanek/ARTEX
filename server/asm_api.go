@@ -28,9 +28,9 @@ const asmSchedulerAvailable = true
 // HTTP API of the ASM schedules and runs (ADR 0018 phases 2 and 5, issue #220). Management, and one manual start (run
 // now, POST .../runs, asm_run.go): no route here schedules a run, calls a tool or edits a running run.
 //
-// Permissions (ADR 0018 question 11, assumed and confirmed: admin-only): ARTEX has one operator account today, so
-// "admin" is the logged-in operator, the same rule as the chat bridge and Signal routes (docs/design-analyst-accounts.md
-// classifies routes later). The token is read from the Authorization header only, and every request with a body or a
+// Permissions (ADR 0018 question 11, assumed and confirmed: admin-only): every ASM route is routeAdmin, so only the
+// administrator account reaches it and an analyst account is refused (403), the same rule as the chat bridge and Signal
+// routes (docs/design-analyst-accounts.md). The token is read from the Authorization header only, and every request with a body or a
 // non-GET method must be JSON, so a cross-site form cannot reach them.
 func (s *Server) asmRoute(h http.HandlerFunc) http.HandlerFunc {
 	return s.requireBearerHeader(func(w http.ResponseWriter, r *http.Request) {
@@ -57,6 +57,7 @@ func (s *Server) registerASMRoutes(rt *router) {
 	rt.Route("GET /api/asm/runs/{id}/artifacts", routeAdmin, s.asmRoute(s.asmListArtifacts))
 	rt.Route("GET /api/asm/runs/{id}/artifacts.zip", routeAdmin, s.asmRoute(s.asmDownloadArtifactsZip))
 	rt.Route("GET /api/asm/runs/{id}/artifacts/{name}", routeAdmin, s.asmRoute(s.asmDownloadArtifact))
+	s.registerASMAPIInventoryRoutes(rt)
 }
 
 // asmScheduleRequest is the body of create and update. On update every field is optional (a PATCH): a missing field
@@ -490,7 +491,7 @@ func (s *Server) asmDownloadArtifact(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(a.Content)
 }
 
-// asmDownloadArtifactsZip serves the stored files of a run as one ZIP: only the five names of db.ASMArtifactNames, each
+// asmDownloadArtifactsZip serves the stored files of a run as one ZIP: only the names of db.ASMArtifactNames, each
 // entry exactly the stored bytes (so its SHA-256 is the one in the artifact list and in X-Artifact-SHA256-<name>), no
 // directories and no other file. baseline.json is a view of another run and is not in it.
 func (s *Server) asmDownloadArtifactsZip(w http.ResponseWriter, r *http.Request) {
@@ -549,7 +550,7 @@ func (s *Server) asmDownloadArtifactsZip(w http.ResponseWriter, r *http.Request)
 	_, _ = w.Write(buf.Bytes())
 }
 
-// asmZipEntryName is the name an artifact has in the ZIP: the artifact name itself when it is one of the five run files,
+// asmZipEntryName is the name an artifact has in the ZIP: the artifact name itself when it is one of the run files,
 // otherwise nothing. A name is never built from anything else, so "../x", an absolute path or a separator cannot get in.
 func asmZipEntryName(name string) (string, bool) {
 	if !slices.Contains(db.ASMArtifactNames, name) || name != path.Base(name) || strings.ContainsAny(name, `/\`) {

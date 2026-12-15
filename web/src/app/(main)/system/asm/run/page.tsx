@@ -12,16 +12,30 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
 import {
   ASM_ARTIFACT_NAMES,
+  ASM_COVERAGE_ENTRIES_PAGE,
+  ASM_COVERAGE_OUTCOMES,
   type ASMArtifact,
   type ASMChangesView,
+  type ASMCoverageView,
   type ASMRun,
+  COVERAGE_UNKNOWN_OUTCOME,
+  coverageChecks,
+  coverageDetailLabel,
+  coverageEntriesNotice,
+  coverageOutcomeLabel,
+  filterCoverageEntries,
   formatBytes,
+  formatOutcomeCounts,
+  groupCoverageEntries,
+  idHref,
   outOfWindowLabel,
   parseChanges,
+  parseCoverage,
   prettyJson,
   previewText,
   runCounters,
@@ -29,7 +43,8 @@ import {
   runIsActive,
 } from "@/lib/asm";
 
-import { errMsg, RunStatusBadge, when } from "../_components/asm-bits";
+import { errMsg, RunStatusBadge, ToneBadge, when } from "../_components/asm-bits";
+import { ASMSections } from "../_components/asm-sections";
 
 interface Preview {
   name: string;
@@ -37,6 +52,7 @@ interface Preview {
   cut: boolean; // the view is not the whole stored file
   storedTruncated: boolean; // the server cut the file at its size cap
   changes: ASMChangesView | null;
+  coverage: ASMCoverageView | null;
 }
 
 function save(blob: Blob, name: string) {
@@ -48,6 +64,182 @@ function save(blob: Blob, name: string) {
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
+}
+
+// CoverageEntries lists the (check, target) entries of coverage.json for analysts (#282): grouped by effective outcome,
+// filtered by check and outcome, drawn in bounded steps. Every value is text from the validated manifest.
+function CoverageEntries({ view }: { view: ASMCoverageView }) {
+  const [check, setCheck] = React.useState("");
+  const [outcome, setOutcome] = React.useState("");
+  const [limit, setLimit] = React.useState(ASM_COVERAGE_ENTRIES_PAGE);
+  const checks = React.useMemo(() => coverageChecks(view.entries), [view.entries]);
+  const matching = React.useMemo(
+    () => filterCoverageEntries(view.entries, { check, outcome }),
+    [view.entries, check, outcome],
+  );
+  const groups = React.useMemo(() => groupCoverageEntries(matching, limit), [matching, limit]);
+  const shown = groups.reduce((n, g) => n + g.entries.length, 0);
+  const notice = coverageEntriesNotice(view, shown, matching.length);
+  const filter = (set: (v: string) => void) => (e: React.ChangeEvent<HTMLSelectElement>) => {
+    set(e.target.value);
+    setLimit(ASM_COVERAGE_ENTRIES_PAGE);
+  };
+  return (
+    <section aria-labelledby="coverage-entries-title" className="space-y-3">
+      <h3 id="coverage-entries-title" className="font-semibold text-sm">
+        Entries (check, target)
+      </h3>
+      <div className="space-y-1 text-muted-foreground text-xs">
+        <p>
+          Each entry is how one check ran against one target, with its effective outcome (the highest of its attempts).
+        </p>
+        <p>
+          ok or empty is evidence that something is absent only when the check can establish that absence and its
+          required coverage was achieved (for a port scan: the port was in the scanned set and the host was not
+          filtered). ok or empty from any other check is a successful run, not evidence.
+        </p>
+        <p>
+          failed, timeout, interrupted, budget_exhausted, partial and not_run (and a filtered host) never count as
+          removal evidence: the absence stays unverified. out_of_scope means the target was not authorized to check; it
+          is never removed.
+        </p>
+      </div>
+      <div className="flex flex-wrap items-end gap-3">
+        <div className="space-y-1 text-xs">
+          <span className="block" aria-hidden="true">
+            Check
+          </span>
+          <NativeSelect size="sm" value={check} onChange={filter(setCheck)} aria-label="Filter by check">
+            <NativeSelectOption value="">All checks</NativeSelectOption>
+            {checks.map((c) => (
+              <NativeSelectOption key={c} value={c}>
+                {c}
+              </NativeSelectOption>
+            ))}
+          </NativeSelect>
+        </div>
+        <div className="space-y-1 text-xs">
+          <span className="block" aria-hidden="true">
+            Outcome
+          </span>
+          <NativeSelect size="sm" value={outcome} onChange={filter(setOutcome)} aria-label="Filter by outcome">
+            <NativeSelectOption value="">All outcomes</NativeSelectOption>
+            {ASM_COVERAGE_OUTCOMES.map((o) => (
+              <NativeSelectOption key={o} value={o}>
+                {o}
+              </NativeSelectOption>
+            ))}
+            <NativeSelectOption value={COVERAGE_UNKNOWN_OUTCOME}>unknown outcomes</NativeSelectOption>
+          </NativeSelect>
+        </div>
+        <p className="text-xs" aria-live="polite">
+          {matching.length} of {view.entries.length} listed entries match.
+        </p>
+      </div>
+      {notice ? <p className="text-amber-700 text-xs dark:text-amber-300">{notice}</p> : null}
+      {view.entries.length === 0 ? <p className="text-muted-foreground text-xs">The file lists no entry.</p> : null}
+      {groups.map((g) => (
+        <section key={g.outcome} aria-label={`Entries with outcome ${g.label}`} className="space-y-1">
+          <h4 className="font-mono font-semibold text-xs">
+            {g.label} <span className="font-normal text-muted-foreground">({g.total})</span>
+          </h4>
+          {g.entries.length > 0 ? (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Target</TableHead>
+                  <TableHead>Check</TableHead>
+                  <TableHead>Outcome</TableHead>
+                  <TableHead>Detail</TableHead>
+                  <TableHead>Attempts</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {g.entries.map((e) => (
+                  <TableRow key={`${e.check}\u001e${e.target}`}>
+                    <TableCell className="max-w-72 whitespace-normal break-all font-mono text-xs">{e.target}</TableCell>
+                    <TableCell className="font-mono text-xs">{e.check}</TableCell>
+                    <TableCell className="font-mono text-xs">
+                      {coverageOutcomeLabel(e.outcome)}
+                      {e.observed ? <span className="text-muted-foreground"> (observed)</span> : null}
+                    </TableCell>
+                    <TableCell className="whitespace-normal break-all font-mono text-xs">
+                      {coverageDetailLabel(e.detail)}
+                    </TableCell>
+                    <TableCell className="whitespace-normal font-mono text-xs">
+                      {e.attempts.length === 0 && e.attemptsTruncated === 0
+                        ? "-"
+                        : e.attempts
+                            .map(
+                              (a) =>
+                                `#${a.seq ?? "?"} ${coverageOutcomeLabel(a.outcome)}${a.detail ? ` ${coverageDetailLabel(a.detail)}` : ""}`,
+                            )
+                            .join("; ")}
+                      {e.attemptsTruncated > 0 ? ` (+${e.attemptsTruncated} beyond the cap)` : ""}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          ) : null}
+        </section>
+      ))}
+      {shown < matching.length ? (
+        <Button size="sm" variant="outline" onClick={() => setLimit((n) => n + ASM_COVERAGE_ENTRIES_PAGE)}>
+          Show {Math.min(ASM_COVERAGE_ENTRIES_PAGE, matching.length - shown)} more entries
+        </Button>
+      ) : null}
+    </section>
+  );
+}
+
+// CoverageView renders coverage.json (#379): the counts per effective outcome, overall and per check.
+function CoverageView({ view, text }: { view: ASMCoverageView; text: string }) {
+  return (
+    <div className="space-y-3">
+      {view.coverageError ? <p className="text-destructive text-xs">Coverage error: {view.coverageError}.</p> : null}
+      {view.available ? (
+        <>
+          <p className="text-muted-foreground text-xs">
+            {view.entriesTotal} checked pairs (check, target); attempts retained {view.attemptsRetained}, beyond the cap{" "}
+            {view.attemptsTruncated}.
+            {view.truncated
+              ? ` The entries list was cut at the file's size cap (${view.entriesOmitted} omitted); the counts are exact.`
+              : ""}
+          </p>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Check</TableHead>
+                <TableHead>Entries by effective outcome</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <TableRow>
+                <TableCell className="font-medium text-xs">All checks</TableCell>
+                <TableCell className="font-mono text-xs">{formatOutcomeCounts(view.totals)}</TableCell>
+              </TableRow>
+              {view.checks.map((c) => (
+                <TableRow key={c.check}>
+                  <TableCell className="font-mono text-xs">{c.check}</TableCell>
+                  <TableCell className="font-mono text-xs">{formatOutcomeCounts(c.counts)}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+          <CoverageEntries view={view} />
+        </>
+      ) : (
+        <p className="text-destructive text-xs">The coverage manifest could not be read, so no counts are reported.</p>
+      )}
+      <details>
+        <summary className="text-muted-foreground cursor-pointer text-xs">Raw file</summary>
+        <pre className="bg-muted mt-2 max-h-[60vh] overflow-auto rounded-md p-3 text-xs whitespace-pre-wrap break-all">
+          {text}
+        </pre>
+      </details>
+    </div>
+  );
 }
 
 function RunInner() {
@@ -119,6 +311,7 @@ function RunInner() {
         cut,
         storedTruncated: truncated,
         changes: name === "changes.json" ? parseChanges(full) : null,
+        coverage: name === "coverage.json" ? parseCoverage(full) : null,
       });
     } catch (e) {
       toast.error(`Preview failed: ${errMsg(e)}`);
@@ -126,6 +319,16 @@ function RunInner() {
       setLoadingName("");
     }
   };
+
+  // #coverage (the change explorer's coverage link, #513) opens the run's coverage.json once it is listed as stored.
+  const coverageStored = artifacts.some((a) => a.name === "coverage.json");
+  const openedCoverage = React.useRef(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: show is recreated each render; the ref runs it once.
+  React.useEffect(() => {
+    if (openedCoverage.current || !coverageStored || window.location.hash !== "#coverage") return;
+    openedCoverage.current = true;
+    void show("coverage.json");
+  }, [coverageStored]);
 
   if (!id) return <p className="text-sm">No run selected.</p>;
   const stored = new Map(artifacts.map((a) => [a.name, a]));
@@ -146,6 +349,8 @@ function RunInner() {
         </div>
       </div>
 
+      {run ? <ASMSections scheduleId={run.schedule_id} current="runs" /> : null}
+
       {error ? (
         <Alert variant="destructive">
           <AlertTitle>The run cannot be loaded</AlertTitle>
@@ -163,7 +368,7 @@ function RunInner() {
               ) : (
                 <Badge variant="outline">not a baseline</Badge>
               )}
-              {oow ? <Badge variant="destructive">out of window</Badge> : null}
+              {oow ? <ToneBadge tone="bad">out of window</ToneBadge> : null}
             </CardTitle>
             <CardDescription>
               {run.complete
@@ -192,16 +397,7 @@ function RunInner() {
               <div>
                 <dt className="text-muted-foreground text-xs">Task</dt>
                 <dd>
-                  {run.task_id ? (
-                    <Link
-                      className="text-primary underline-offset-4 hover:underline"
-                      href={`/function/tasks/detail?id=${run.task_id}`}
-                    >
-                      #{run.task_id}
-                    </Link>
-                  ) : (
-                    "-"
-                  )}
+                  <TaskLink id={run.task_id} />
                 </dd>
               </div>
             </dl>
@@ -326,7 +522,8 @@ function RunInner() {
             ) : null}
           </CardHeader>
           <CardContent>
-            {preview.changes ? (
+            {preview.coverage ? <CoverageView view={preview.coverage} text={preview.text} /> : null}
+            {!preview.coverage && preview.changes ? (
               <div className="space-y-3">
                 {preview.changes.initial ? (
                   <p className="text-muted-foreground text-xs">
@@ -336,6 +533,12 @@ function RunInner() {
                 {!preview.changes.complete ? (
                   <p className="text-muted-foreground text-xs">
                     The run is partial: removals and resolved findings are not concluded.
+                  </p>
+                ) : null}
+                {preview.changes.coverageError ? (
+                  <p className="text-destructive text-xs">
+                    Coverage error: {preview.changes.coverageError}. The run had no usable coverage manifest, so nothing
+                    was removed, closed or resolved.
                   </p>
                 ) : null}
                 {preview.changes.rows.map((row) => (
@@ -364,7 +567,8 @@ function RunInner() {
                   </pre>
                 </details>
               </div>
-            ) : (
+            ) : null}
+            {preview.coverage || preview.changes ? null : (
               <pre className="bg-muted max-h-[70vh] overflow-auto rounded-md p-3 text-xs whitespace-pre-wrap break-all">
                 {preview.text}
               </pre>
@@ -377,6 +581,18 @@ function RunInner() {
 }
 
 // useSearchParams must sit under a Suspense boundary for static export.
+// TaskLink links the run's task only by a validated id (idHref); any other id is shown as text.
+function TaskLink({ id }: { id: number | null }) {
+  if (!id) return <>-</>;
+  const href = idHref("/function/tasks/detail", "id", id);
+  if (!href) return <>#{id}</>;
+  return (
+    <Link className="text-primary underline-offset-4 hover:underline" href={href}>
+      #{id}
+    </Link>
+  );
+}
+
 export default function ASMRunPage() {
   return (
     <React.Suspense fallback={null}>

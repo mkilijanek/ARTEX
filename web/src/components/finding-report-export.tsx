@@ -23,7 +23,7 @@ export function FindingReportExport({ finding }: { finding: Finding }) {
 
   // Cleanup runs on unmount and whenever the finding id changes.
   // biome-ignore lint/correctness/useExhaustiveDependencies: finding.id is the trigger, not a value used inside
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     return () => controller.current?.abort();
   }, [finding.id]);
 
@@ -38,7 +38,7 @@ export function FindingReportExport({ finding }: { finding: Finding }) {
   const run = async (format: FindingReportFormat) => {
     if (running.current) return;
     running.current = true;
-    const startedAt = Date.now();
+    const startedAt = performance.now();
     const ctl = new AbortController();
     controller.current = ctl;
     accountAtClick.current = auth.getMe()?.id ?? null;

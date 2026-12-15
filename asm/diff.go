@@ -33,6 +33,53 @@ type DiffOptions struct {
 	// host or IP are ignored. The CSV parsing and column mapping are not part
 	// of this package.
 	Inventory []string
+
+	// CoverageVersion is the run's coverage version, written at run start
+	// (ADR 0022 C4). 0 is a historical run without coverage support: Diff
+	// applies the legacy rule (Complete and RemovalAfterRuns only) and
+	// ignores every coverage field below. DiffCoverageVersion makes removal
+	// and resolution coverage-qualified (see Diff). Any other value, or
+	// DiffCoverageVersion with a nil or invalid Coverage, fails closed:
+	// nothing is removed, resolved or closed, no MissedRuns is incremented,
+	// the run is treated as not complete and Result.CoverageError is
+	// CoverageMissing.
+	CoverageVersion int
+	// Coverage is the run's coverage manifest. Diff only reads it.
+	Coverage *CoverageManifest
+	// ScannedPorts is the TCP port set each port scan covered, by asset key
+	// (Asset.Key form). A port absence qualifies only if the port was in
+	// its host's scanned set (ADR 0022 C1 required coverage); an asset with
+	// no entry has no port absence qualified.
+	ScannedPorts map[string][]int
+	// EndpointTargets is the coverage target (the endpoint key) of the
+	// endpoint behind a port of an asset, for the per-endpoint checks. A
+	// port with no entry has no service absence qualified: a host-level
+	// outcome says nothing about one of its endpoints (ADR 0022 C3).
+	EndpointTargets map[PortRef]string
+	// FindingCoverage links a baseline finding (by ID) to the check and
+	// target that would re-observe it. An entry here takes precedence over
+	// the reference the finding carries itself (Finding.Coverage, #468); a
+	// finding with neither is never resolved (no_target).
+	FindingCoverage map[string]FindingCoverageRef
+	// ModelAttempt reports whether a coverage attempt was made by a
+	// model-driven tool call, as opposed to a deterministic executor item.
+	// A finding whose producer is the model (FindingProducerModel) counts a
+	// miss only when its (check, target) has an ok or empty attempt for which
+	// ModelAttempt is true: the model looked again and did not report it. nil
+	// treats no attempt as the model's, so no model finding counts a miss.
+	ModelAttempt func(CoverageAttempt) bool
+}
+
+// FindingCoverageRef names the check that re-tests a finding and the exact
+// target it addresses. Resolution needs Check to be capable of Class (see
+// CoverageCapable) and the (Check, Target) entry to qualify.
+type FindingCoverageRef struct {
+	Class  FindingClass
+	Check  string
+	Target string
+	// Producer is FindingProducerModel (also when empty or unknown) or
+	// FindingProducerCheck; see FindingCheck.
+	Producer string
 }
 
 // PortRef names a port on an asset.
@@ -72,6 +119,14 @@ type OwnershipChange struct {
 
 // PendingRemoval is an asset missed by a complete run but not yet removed.
 type PendingRemoval struct {
+	Asset      string `json:"asset"`
+	MissedRuns int    `json:"missed_runs"`
+}
+
+// PendingResolution is a finding with qualifying misses (ADR 0022 C2) that
+// has not yet reached the threshold: it stays existing.
+type PendingResolution struct {
+	ID         string `json:"id"`
 	Asset      string `json:"asset"`
 	MissedRuns int    `json:"missed_runs"`
 }
@@ -117,6 +172,23 @@ type Changes struct {
 	// says nothing.
 	ShadowITCandidates     []string `json:"shadow_it_candidates"`
 	PossiblyDecommissioned []string `json:"possibly_decommissioned"`
+
+	// Coverage qualification (ADR 0022 C1, C4). All three are omitted for a
+	// legacy run (DiffOptions.CoverageVersion 0), so its changes.json is
+	// byte-identical to the legacy output. CoverageVersion is the version the
+	// run was diffed with; CoverageError is Result.CoverageError (the run
+	// failed closed); Unverified is Result.Unverified: every fact carried over
+	// because its absence was not proven, with the reason (no_target is a
+	// fact the caller named no check target for, a missing mapping). Unlike
+	// the lists above, Unverified is omitted when empty.
+	CoverageVersion int                 `json:"coverage_version,omitempty"`
+	CoverageError   string              `json:"coverage_error,omitempty"`
+	Unverified      []UnverifiedAbsence `json:"unverified,omitempty"`
+	// PendingResolution lists, for a run with a coverage version, the
+	// baseline findings this run missed with qualifying negative evidence
+	// that have not yet reached RemovalAfterRuns misses (C2); they stay in
+	// ExistingFindings. Sorted by ID, omitted when empty.
+	PendingResolution []PendingResolution `json:"pending_resolution,omitempty"`
 }
 
 func (c Changes) normalised() Changes {
@@ -175,6 +247,15 @@ type Result struct {
 	// "resolved" (complete runs only), and, for a partial run, baseline
 	// findings that were not re-observed, kept as "existing".
 	Findings []Finding
+
+	// Unverified lists, for a run with a coverage version, every fact the
+	// run did not observe whose absence was not established by qualifying
+	// negative evidence: it is carried over unchanged and is not a change.
+	// Sorted; nil for a legacy run.
+	Unverified []UnverifiedAbsence
+	// CoverageError is CoverageMissing when the run has a coverage version
+	// but no usable manifest (fail closed, ADR 0022 C4); empty otherwise.
+	CoverageError string
 }
 
 // Diff compares the baseline (the previous complete run) with the current
@@ -194,10 +275,47 @@ type Result struct {
 // removed and dropped from the inventory, before that it is reported as
 // pending. Absent from a partial run -> kept unchanged. The current slice is
 // not modified.
+//
+// The rules above are the legacy rule, applied exactly when
+// opts.CoverageVersion is 0. With a coverage version (ADR 0022 C1, C2, C4)
+// every removal and resolution also needs qualifying negative evidence for
+// that fact in this run; coverage only ever withholds a change the legacy
+// rule would make, never adds one. Per fact not seen in the current run:
+//
+//   - positive observation (an asset whose dns_resolve entry has an ok
+//     attempt, Observed, even if another attempt failed): MissedRuns reset to
+//     0, the asset kept;
+//   - qualifying negative evidence (the effective outcome of a check capable
+//     of that fact, see CoverageCapable, is ok or empty for the exact target,
+//     with its required coverage achieved) in a complete run: the legacy
+//     effect (MissedRuns+1 and removal at the threshold, port closed, service
+//     cleared) and, for a finding, Finding.MissedRuns+1 and resolution at the
+//     same threshold;
+//   - anything else (no entry, an unrelated check, partial, failed, timeout,
+//     interrupted, budget_exhausted, not_run, out_of_scope, a partial run):
+//     the fact is carried over unchanged, MissedRuns neither incremented nor
+//     reset, and it is listed in Result.Unverified.
+//
+// Fact targets: an asset is checked by dns_resolve on its key; a port by
+// port_scan on the asset key, only for a TCP port in ScannedPorts and a scan
+// entry without a stop detail (a FILTERED or otherwise stopped scan did not
+// cover its port set); a service (an open port whose service or version
+// went from a value to empty, with no other value observed) by service on
+// EndpointTargets; a finding by the check and target of FindingCoverage, else
+// of the finding's own Coverage reference (#468). Unlike the legacy rule (one
+// complete run resolves a finding), a finding is resolved only once its
+// MissedRuns reaches RemovalAfterRuns (ADR 0022 C2); before that it stays
+// existing and is listed in Changes.PendingResolution. A finding the current
+// run reports again is a positive observation: it is stored as reported, with
+// MissedRuns 0.
 func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 	n := opts.RemovalAfterRuns
 	if n < 1 {
 		n = DefaultRemovalRuns
+	}
+	cov := newCoverageDiff(opts)
+	if cov != nil && cov.missing {
+		opts.Complete = false // fail closed: a run without its manifest is not complete
 	}
 	ch := Changes{
 		Complete:         opts.Complete,
@@ -224,7 +342,7 @@ func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 			if a.FirstSeen.IsZero() {
 				a.FirstSeen = opts.Now
 			}
-			diffAsset(&ch, key, b, a, opts.Complete)
+			a = diffAsset(&ch, key, b, a, opts.Complete, cov)
 		}
 		if a.LastSeen.IsZero() || !opts.Now.IsZero() {
 			a.LastSeen = opts.Now
@@ -238,6 +356,12 @@ func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 			continue
 		}
 		b := base[key]
+		if cov != nil {
+			if kept, keep := cov.missedAsset(&ch, key, b, n); keep {
+				res.Assets = append(res.Assets, kept)
+			}
+			continue
+		}
 		if !opts.Complete {
 			res.Assets = append(res.Assets, b)
 			continue
@@ -267,6 +391,9 @@ func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 	}
 	for _, id := range sortedKeys(curF) {
 		f := curF[id]
+		if cov != nil {
+			f.MissedRuns = 0 // positive observation (C2)
+		}
 		if _, ok := baseF[id]; ok {
 			f.Status = StatusExisting
 			ch.ExistingFindings = append(ch.ExistingFindings, ref(f))
@@ -281,7 +408,18 @@ func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 			continue
 		}
 		f := baseF[id]
-		if opts.Complete {
+		resolve := opts.Complete
+		if cov != nil {
+			resolve = false
+			if cov.findingAbsent(f) { // also requires a complete run
+				f.MissedRuns++
+				resolve = f.MissedRuns >= n
+				if !resolve {
+					ch.PendingResolution = append(ch.PendingResolution, PendingResolution{ID: f.ID, Asset: f.Asset, MissedRuns: f.MissedRuns})
+				}
+			}
+		}
+		if resolve {
 			f.Status = StatusResolved
 			ch.ResolvedFindings = append(ch.ResolvedFindings, ref(f))
 		} else {
@@ -295,16 +433,27 @@ func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 	sortRefs(ch.ResolvedFindings)
 
 	if opts.Inventory != nil {
-		reconcile(&ch, cur, opts)
+		reconcile(&ch, cur, opts, cov)
 	}
 
+	if cov != nil {
+		res.Unverified = cov.sorted()
+		if cov.missing {
+			res.CoverageError = CoverageMissing
+		}
+		ch.CoverageVersion, ch.CoverageError, ch.Unverified = opts.CoverageVersion, res.CoverageError, res.Unverified
+	}
 	res.Changes = ch.normalised()
 	return res
 }
 
 // reconcile fills the two inventory reconciliation lists from the observed
-// assets of the current run.
-func reconcile(ch *Changes, cur map[string]Asset, opts DiffOptions) {
+// assets of the current run. With coverage (cov not nil) an inventory entry
+// not observed is possibly decommissioned only on qualifying negative
+// evidence for it, as for a missed asset: a dns_resolve of the entry that
+// ran to completion in a complete run (an IP literal never qualifies).
+// Otherwise it is listed in Result.Unverified, once per entry.
+func reconcile(ch *Changes, cur map[string]Asset, opts DiffOptions, cov *coverageDiff) {
 	inv := map[string]bool{}
 	for _, e := range opts.Inventory {
 		if k, _, ok := NormalizeHost(e); ok {
@@ -325,6 +474,14 @@ func reconcile(ch *Changes, cur map[string]Asset, opts DiffOptions) {
 		if !matched {
 			ch.ShadowITCandidates = append(ch.ShadowITCandidates, key)
 		}
+	}
+	if cov != nil {
+		for _, k := range sortedKeys(inv) {
+			if !seen[k] && cov.inventoryAbsent(k) {
+				ch.PossiblyDecommissioned = append(ch.PossiblyDecommissioned, k)
+			}
+		}
+		return
 	}
 	if !opts.Complete {
 		return
@@ -361,7 +518,12 @@ func sortedKeys[V any](m map[string]V) []string {
 	return k
 }
 
-func diffAsset(ch *Changes, key string, b, a Asset, complete bool) {
+// diffAsset records the changes between the baseline b and the current a of
+// the asset key and returns a as it is stored. Without coverage (cov nil) a
+// is returned unchanged; with coverage, baseline ports and services whose
+// absence is unverified are carried into the returned copy (a.Ports of the
+// input is never modified).
+func diffAsset(ch *Changes, key string, b, a Asset, complete bool, cov *coverageDiff) Asset {
 	if b.Ownership != a.Ownership && b.Ownership != "" && a.Ownership != "" {
 		ch.OwnershipChanges = append(ch.OwnershipChanges, OwnershipChange{Asset: key, From: b.Ownership, To: a.Ownership})
 	}
@@ -373,6 +535,8 @@ func diffAsset(ch *Changes, key string, b, a Asset, complete bool) {
 	for _, p := range a.Ports {
 		ap[p.key()] = p
 	}
+	restored := map[string]Port{} // coverage: ports whose unverified service is kept from the baseline
+	var carried []Port            // coverage: baseline ports whose absence is unverified
 	for _, k := range sortedKeys(ap) {
 		p := ap[k]
 		old, had := bp[k]
@@ -381,6 +545,10 @@ func diffAsset(ch *Changes, key string, b, a Asset, complete bool) {
 			continue
 		}
 		if old.Service != p.Service || old.Version != p.Version {
+			if cov != nil && serviceCleared(old, p) && !cov.serviceAbsent(key, old) {
+				restored[k] = old
+				continue
+			}
 			ch.VersionChanges = append(ch.VersionChanges, VersionChange{
 				Asset: key, Port: p.Port, Proto: p.proto(),
 				FromService: old.Service, ToService: p.Service,
@@ -388,13 +556,27 @@ func diffAsset(ch *Changes, key string, b, a Asset, complete bool) {
 			})
 		}
 	}
-	if complete {
+	if complete || cov != nil {
 		for _, k := range sortedKeys(bp) {
 			if _, still := ap[k]; !still {
 				p := bp[k]
+				if cov != nil && !cov.portAbsent(key, p) {
+					carried = append(carried, p)
+					continue
+				}
 				ch.ClosedPorts = append(ch.ClosedPorts, PortRef{Asset: key, Port: p.Port, Proto: p.proto()})
 			}
 		}
+	}
+	if len(restored) > 0 || len(carried) > 0 {
+		ports := make([]Port, 0, len(a.Ports)+len(carried))
+		for _, p := range a.Ports {
+			if old, ok := restored[p.key()]; ok {
+				p.Service, p.Version = old.Service, old.Version
+			}
+			ports = append(ports, p)
+		}
+		a.Ports = append(ports, carried...)
 	}
 
 	if b.TLS != nil || a.TLS != nil {
@@ -414,6 +596,14 @@ func diffAsset(ch *Changes, key string, b, a Asset, complete bool) {
 		add("issuer", bt.Issuer, at.Issuer)
 		add("not_after", fmtTime(bt.NotAfter), fmtTime(at.NotAfter))
 	}
+	return a
+}
+
+// serviceCleared reports whether the change from old to p only clears
+// fields (each changed field went from a value to empty): an absence, not an
+// observed change.
+func serviceCleared(old, p Port) bool {
+	return (p.Service == "" || p.Service == old.Service) && (p.Version == "" || p.Version == old.Version)
 }
 
 func fmtTime(t time.Time) string {

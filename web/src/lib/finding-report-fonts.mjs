@@ -51,6 +51,7 @@ export async function loadPdfFonts({
   subtle = globalThis.crypto?.subtle,
   maxTotal = MAX_FONT_BYTES_TOTAL,
 } = {}) {
+  if (typeof subtle?.digest !== "function") throw new Error("PDF font integrity verification requires Web Crypto (HTTPS or localhost).");
   const budget = { left: maxTotal };
   const controller = new AbortController();
   const onAbort = () => controller.abort();
@@ -71,10 +72,8 @@ export async function loadPdfFonts({
         if (budget.left < 0) throw new Error("PDF fonts exceed the allowed total size");
         const bytes = await readCapped(res, cap, controller.signal, spec);
         if (bytes.byteLength !== spec.bytes) throw new Error(`PDF font ${spec.path} has an unexpected size`);
-        if (subtle) {
-          const digest = hex(await subtle.digest("SHA-256", bytes));
-          if (digest !== spec.sha256) throw new Error(`PDF font ${spec.path} does not match its recorded checksum`);
-        }
+        const digest = hex(await subtle.digest("SHA-256", bytes));
+        if (digest !== spec.sha256) throw new Error(`PDF font ${spec.path} does not match its recorded checksum`);
         return [slot, bytes];
       }),
     );

@@ -149,7 +149,10 @@ type Server struct {
 	// channel coalesces enqueue bursts; the database remains the source of truth.
 	archiveWake chan struct{}
 	archiveWG   sync.WaitGroup
-	side        *sideQuestionState
+	// startWG tracks the one-shot startup goroutines that read the s.ctx field (the MCP auto-discovery and the first
+	// concurrency reconcile). Nothing in production waits on it; a test that replaces s.ctx after New waits first.
+	startWG sync.WaitGroup
+	side    *sideQuestionState
 	// det is the detection engine (issue #94). It always exists; its workers run only with ARTEX_DETECTION=on.
 	det *detectionEngine
 }
@@ -297,6 +300,11 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			log.Printf("[asm] seed: %v", err)
 		}
 		go s.evidenceStore().RunGC(s.ctx)
+		// The one-time import of the legacy ASM history (#386): once per schedule, bounded, retried at the next start on a
+		// failure. It skips the runs the durable path writes, so the scheduler need not wait for it.
+		if asmLegacyImportAtStart.Load() {
+			go s.asmImportLegacyHistory(s.ctx)
+		}
 		s.seedPythonInterpreter()     // custom script tool: detect the python interpreter at boot and store it (only when empty)
 		go newScheduler(s).Run(s.ctx) // P3 trigger scheduling (scheduled/finding/goal events), custom agents only
 		// Vulnerability IM push delivery engine. Sits beside the Scheduler but independent: push latency demands (3s)
@@ -330,9 +338,16 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	}
 	// Fill the tool cache for any enabled MCP that has none yet (notably the
 	// seeded browser MCP on first run). Async so it never blocks startup.
-	go s.discoverEmptyMCPsOnStartup()
+	s.startWG.Add(2)
+	go func() {
+		defer s.startWG.Done()
+		s.discoverEmptyMCPsOnStartup()
+	}()
 	s.restoreTaskRuntimes()
-	go s.reconcileConcurrency()
+	go func() {
+		defer s.startWG.Done()
+		s.reconcileConcurrency()
+	}()
 	s.startTaskArchiveWorker()
 	s.wireInterceptReviewer() // LLM fallback approval: commands that hit no interception rule go to the model for judgment
 	return s

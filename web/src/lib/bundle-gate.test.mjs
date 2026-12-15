@@ -156,3 +156,29 @@ test("browser request validation flags PDF assets outside the PDF choice", () =>
   assert.equal(validateRequests(c, ["/_next/static/chunks/worker.js", `/${font("pdf")}`]).length, 2);
   assert.deepEqual(validateRequests(c, ["/_next/static/chunks/worker.js"], { allowPdf: true }), []);
 });
+
+test("malformed string arrays do not create an attributed load group", () => {
+  const known = new Set([p("anchor"), p("worker")]);
+  const malformed = '[""' + ' ""'.repeat(20000) + ' "' + p("anchor") + '"';
+  const groups = loadGroups(p("main"), malformed, known);
+  assert.deepEqual(groups, [{ holder: p("main"), members: [p("anchor")] }]);
+  assert.deepEqual(loadGroups(p("main"), '["'+p("anchor")+'" "'+p("worker")+'"]', known),
+    [{ holder: p("main"), members: [p("anchor")] }, { holder: p("main"), members: [p("worker")] }]);
+});
+
+test("reserved local PDF fonts count and cannot be requested during ordinary navigation", () => {
+  const path = "fonts/pdf/Geist-Regular.ttf";
+  const m = model({ pdf: 700_000, extraFiles: { [path]: { kind: "font", raw: 524289, gzip: 1 } }, eager: [path] });
+  const c = classify(m, CFG);
+  assert.deepEqual(c.reservedFonts, [path]);
+  assert.match(gate(m).join("\n"), /PDF-only fonts: 524289/);
+  assert.equal(validateRequests(c, ["/"+path]).length, 1);
+  assert.deepEqual(loadGroups(p("anchor"), 'fetch("/'+path+'")', new Set([path])), [{ holder: p("anchor"), members: [path] }]);
+});
+
+test("shared worker siblings stay ordinary and are reported separately", () => {
+  const m = model({ pdf: 700_000, eager: [p("worker")] });
+  const c = classify(m, CFG);
+  assert.deepEqual(c.ordinaryWorkerJs, [p("worker")]);
+  assert.ok(!c.pdfJs.includes(p("worker")));
+});

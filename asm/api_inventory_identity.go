@@ -7,6 +7,9 @@ import (
 	"errors"
 	"mime"
 	"net"
+	"net/netip"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -47,22 +50,22 @@ type APIPathSegment struct {
 // constructor does not authorize requests or infer ownership.
 type APIOriginIdentity struct {
 	ScheduleID int64
-	Scheme string
-	Host string
-	Port int // zero means scheme default
-	BasePath string // explicitly known application context, empty means root
-	VHost string // optional separately established virtual host
+	Scheme     string
+	Host       string
+	Port       int    // zero means scheme default
+	BasePath   string // explicitly known application context, empty means root
+	VHost      string // optional separately established virtual host
 }
 
 type APIOrigin struct {
-	ID string `json:"id"`
-	ScheduleID int64 `json:"schedule_id"`
-	Scheme string `json:"scheme"`
-	Host string `json:"host"`
-	Port int `json:"port"`
-	BasePath string `json:"base_path"`
-	VHost string `json:"vhost,omitempty"`
-	URL string `json:"url"`
+	ID         string `json:"id"`
+	ScheduleID int64  `json:"schedule_id"`
+	Scheme     string `json:"scheme"`
+	Host       string `json:"host"`
+	Port       int    `json:"port"`
+	BasePath   string `json:"base_path"`
+	VHost      string `json:"vhost,omitempty"`
+	URL        string `json:"url"`
 }
 
 func NewAPIOrigin(v APIOriginIdentity) (APIOrigin, error) {
@@ -113,14 +116,14 @@ func NewAPIOrigin(v APIOriginIdentity) (APIOrigin, error) {
 }
 
 type APIParameterIdentity struct {
-	ScheduleID  int64
-	OperationID string
-	Direction   string // request or response
+	ScheduleID       int64
+	OperationID      string
+	Direction        string // request or response
 	ResponseSelector string // response only: 100..599, 1XX..5XX, default or unknown
-	Location    string // path, query, header, cookie or body
-	Name        string // non-body parameter name
-	MediaType   string // body only
-	BodyPath    []APIPathSegment
+	Location         string // path, query, header, cookie or body
+	Name             string // non-body parameter name
+	MediaType        string // body only
+	BodyPath         []APIPathSegment
 }
 
 func apiSafeText(s string, max int) bool {
@@ -286,4 +289,66 @@ func APIParameterKey(v APIParameterIdentity) (string, error) {
 	}
 	return apiKey(APIInventoryKeyVersion, "parameter", v.ScheduleID, v.OperationID,
 		v.Direction, selector, v.Location, name, media, path)
+}
+
+// APIRevisionContentKey is the opaque, deterministic key of one scanner revision: the label names the kind of key, and the
+// members are the opaque keys of the operation and parameters (APIOperationKey, APIParameterKey) and short fixed
+// tokens. It hashes identity keys only, never an observed value: every member must be a lowercase 64-digit key or a short
+// token of [a-z0-9_], anything else is refused. Members are sorted by the caller where order is not meaningful.
+func APIRevisionContentKey(label string, members ...string) (string, error) {
+	if !apiRevisionMemberRE.MatchString(label) {
+		return "", errors.New("invalid API revision key label")
+	}
+	for _, m := range members {
+		if !apiRevisionMemberRE.MatchString(m) {
+			return "", errors.New("invalid API revision key member")
+		}
+	}
+	return apiKey(APIInventoryKeyVersion, "revision-content", label, members)
+}
+
+var apiRevisionMemberRE = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+
+// APIScopeRevision is the opaque revision id of a parsed, validated scope (operator configuration: the authorized
+// targets, never an observation). It keys a typed canonical form, not the stored document: only the typed fields of
+// Scope (domains, prefixes, ASNs, exclusions, ports, wordlist, sensitive paths) are included, each list sorted, so YAML
+// comments, formatting and key order neither reach the key nor change it. A nil scope has no revision.
+//
+// The approved declared-metadata paths (api_doc_paths, #462) take part as the ordered effective list, but only when it
+// differs from DefaultAPIDocPaths: a scope without the key, or with the default list, keeps the revision it had before
+// the key existed, so an upgrade does not make every stored revision and work item stale. Any other list, including
+// the empty one (disabled) and a reordering of the default, changes the revision.
+func APIScopeRevision(sc *Scope) (string, error) {
+	if sc == nil {
+		return "", errors.New("no scope")
+	}
+	prefixes := func(in []netip.Prefix) []string {
+		out := make([]string, 0, len(in))
+		for _, p := range in {
+			out = append(out, p.String())
+		}
+		sort.Strings(out)
+		return out
+	}
+	sorted := func(in []string) []string {
+		out := append([]string(nil), in...)
+		sort.Strings(out)
+		return out
+	}
+	ips := make([]string, 0, len(sc.Exclusions.IPs))
+	for _, a := range sc.Exclusions.IPs {
+		ips = append(ips, a.String())
+	}
+	sort.Strings(ips)
+	asns := append([]uint32(nil), sc.OwnedASNs...)
+	sort.Slice(asns, func(i, j int) bool { return asns[i] < asns[j] })
+	ports := append([]int(nil), sc.CustomPorts...)
+	sort.Ints(ports)
+	parts := []any{APIInventoryKeyVersion, "scope", sorted(sc.SeedDomains), prefixes(sc.OwnedCIDRs), asns,
+		sorted(sc.Exclusions.Domains), prefixes(sc.Exclusions.CIDRs), ips, ports, sorted(sc.Wordlist),
+		sorted(sc.SensitivePaths)}
+	if !sc.apiDocPathsAreDefault() {
+		parts = append(parts, "api_doc_paths", sc.EffectiveAPIDocPaths())
+	}
+	return apiKey(parts...)
 }

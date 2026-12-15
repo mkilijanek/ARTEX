@@ -6,6 +6,7 @@
 // another finding, account change) and after the answer. A reply with another id, a message of an unknown shape or one
 // that arrives after the end is ignored. Only one export may run; the guard is released in `finally`.
 export const PDF_DEADLINE_MS = 30_000;
+export const MAX_PDF_PAGES = 300;
 export const MAX_RESULT_BYTES = 48 * 1024 * 1024;
 
 export class PdfExportError extends Error {
@@ -14,6 +15,17 @@ export class PdfExportError extends Error {
     this.name = "PdfExportError";
     this.code = code; // "busy" | "timeout" | "aborted" | "stale" | "worker" | "limit" | "invalid"
   }
+}
+
+// Both callers and the worker receiver use the same monotonic clock on the main thread.
+export function assertPdfDownloadCurrent({ startedAt, now = () => performance.now(), timeoutMs = PDF_DEADLINE_MS, signal, isCurrent = () => true }) {
+  if (signal?.aborted || !isCurrent()) throw new PdfExportError("The page changed while the PDF was being generated; nothing was downloaded.", "stale");
+  if (now() - startedAt >= timeoutMs) throw new PdfExportError("The PDF export timed out.", "timeout");
+}
+
+function validPdfEnvelope(bytes) {
+  return String.fromCharCode(...bytes.subarray(0, 5)) === "%PDF-" &&
+    /%%EOF[\r\n\t ]*$/.test(String.fromCharCode(...bytes.subarray(-32)));
 }
 
 let running = false;
@@ -37,9 +49,9 @@ export function runPdfExport({
   payload,
   signal,
   isCurrent = () => true,
-  startedAt = Date.now(),
+  startedAt = performance.now(),
   timeoutMs = PDF_DEADLINE_MS,
-  now = Date.now,
+  now = () => performance.now(),
 }) {
   if (running) return Promise.reject(new PdfExportError("Another export is still running.", "busy"));
   running = true;
@@ -89,12 +101,15 @@ export function runPdfExport({
           !(bytes instanceof Uint8Array) ||
           bytes.byteLength === 0 ||
           bytes.byteLength > MAX_RESULT_BYTES ||
-          !Number.isInteger(m.pages)
+          !Number.isInteger(m.pages) || m.pages < 1 || m.pages > MAX_PDF_PAGES || !validPdfEnvelope(bytes)
         ) {
           fail("The PDF generator returned an invalid result.", "invalid");
-        } else if (signal?.aborted || !isCurrent()) {
-          fail("The page changed while the PDF was being generated; nothing was downloaded.", "stale");
         } else {
+          try {
+            assertPdfDownloadCurrent({ startedAt, now, timeoutMs, signal, isCurrent });
+          } catch (e) {
+            return finish(reject, e);
+          }
           finish(resolve, { bytes, pages: m.pages });
         }
       }
