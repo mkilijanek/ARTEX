@@ -708,6 +708,7 @@ const schemaPage = envelope(
     next_cursor: "c1",
     truncated_by: "max_bytes",
     max_bytes: 4194304,
+    relationships: [{ from: OP3, to: OP2, kind: "contains" }, { from: 1, to: OP2, kind: "contains" }],
     schema: {
       schema: "artex-api-operation-schema/1",
       canonical_schema_version: 4,
@@ -786,6 +787,7 @@ test("#486 schema page: canonical parameters, the operation header, groups and a
   assert.equal(page.max_bytes, 4194304);
   assert.equal(page.schema.operation.authentication, "documented");
   assert.equal(page.schema.groups[1].status, "200");
+  assert.deepEqual(page.relationships, [{ from: OP3, to: OP2, kind: "contains" }]); // a malformed edge is dropped
   const q = page.items[0];
   assert.equal(q.schema.type.conflict, true);
   assert.deepEqual(

@@ -10,11 +10,14 @@ All notable changes to this project are documented in this file. The format is b
   parameters in schema order (direction, status, media type, location, id). Each item is the same entry
   `api_inventory.json?operation=<op>` carries for that parameter: its documented and observed claims, each with its
   provenance, any conflicts, and `not_exported` for unknown kinds. The header holds the operation's canonical entry,
-  with its documented authentication, and a bounded list of parameter groups.
+  with its documented authentication, and a bounded list of parameter groups. `relationships` gives the nesting of
+  body fields. It holds the `contains` edges the export draws, from the enclosing field (which may be on another
+  page) to each nested field of the page.
 - `GET .../operations/{op}/claim-changes` (with optional `?source=&revision=[&from=]`) and
   `GET .../sources/{source}/revisions/{revision}/claim-changes` (with optional `?from=`) list the recorded schema claim
   changes (#423) and documented auth claim changes (#442). The scope is one operation, one revision, or the revision
-  pair: every revision after `from`, up to and including `revision`. Nothing is diffed on the fly. When retention
+  pair: every revision after `from`, up to and including `revision`. Each entry is relative to the anchor its own
+  revision was compared with, which can precede `from`; it is not relative to `from`. Nothing is diffed on the fly. When retention
   pruned the details of a revision in the selection, `claim_changes_status` is `details_pruned`.
 - `GET .../operations/{op}/parameters/{param}/evidence` lists the retained observations of one parameter. Each one
   has its source, provenance kind, source kind, revision, run, observation time, first and last seen per source, and

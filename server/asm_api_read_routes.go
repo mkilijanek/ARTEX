@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/mkilijanek/artex/asm"
 	"github.com/mkilijanek/artex/db"
 )
 
@@ -18,12 +19,15 @@ import (
 //     provenance, documented and observed apart, conflict flags, "not_exported" for a kind no source states, and the
 //     latest evidence reference), in schema order (direction, status, media type, location, id) so the members of one
 //     group are contiguous across pages; the header carries the operation's canonical entry (its documented
-//     authentication included) and the bounded list of its groups.
+//     authentication included) and the bounded list of its groups. The nesting of body fields is the page's
+//     relationships: a contains edge from the enclosing field (wherever it is paged) to each nested field of the page,
+//     the edges api_inventory.json draws for them.
 //   - GET .../operations/{op}/claim-changes (optionally ?source=&revision=[&from=]) and
 //     GET .../sources/{source}/revisions/{revision}/claim-changes (optionally ?from=): the recorded schema claim changes
 //     of the parameters (#423) and the documented auth claim changes of the operations (#442), of one operation, one
 //     revision, or a revision pair (every revision of the source after from up to the revision). Each revision recorded
-//     its changes against the anchor its ingest chose (db/asm_api_schema.go); nothing is diffed on the fly.
+//     its changes against the anchor its ingest chose (db/asm_api_schema.go), so every entry is relative to its own
+//     revision's anchor, which may precede from, not to from; nothing is diffed on the fly.
 //     claim_changes_status says whether a revision of the selection lost its details to retention.
 //   - GET .../operations/{op}/parameters/{param}/evidence: the retained observations of one parameter with their
 //     provenance (source, provenance kind, revision, run, first and last seen per source, evidence reference).
@@ -159,9 +163,18 @@ func (s *Server) apiInvOperationSchema(w http.ResponseWriter, r *http.Request) {
 			by = "max_claims"
 		}
 		items := make([]apiCanonParameter, 0, n)
+		parents := make([]string, 0, n) // the key of the enclosing body field of each item, "" for none
 		for _, p := range rows[:n] {
-			c, _, _, _ := apiCanonParameterOf(id, p, pc)
+			c, ident, path, verified := apiCanonParameterOf(id, p, pc)
 			items = append(items, c)
+			parent := ""
+			if verified && p.Location == "body" && len(path) > 0 {
+				ident.BodyPath = path[:len(path)-1]
+				if pk, err := asm.APIParameterKey(ident); err == nil {
+					parent = pk
+				}
+			}
+			parents = append(parents, parent)
 		}
 		fit, err := apiReadFit(items)
 		if err != nil {
@@ -169,6 +182,24 @@ func (s *Server) apiInvOperationSchema(w http.ResponseWriter, r *http.Request) {
 		}
 		if fit < len(items) {
 			items, by = items[:fit], "max_bytes"
+		}
+		// The nesting: a contains edge from the enclosing body field (wherever it is paged) to each item of this page, for
+		// a stored parent only, exactly as api_inventory.json draws it.
+		var want []string
+		for _, pk := range parents[:len(items)] {
+			if pk != "" {
+				want = append(want, pk)
+			}
+		}
+		stored, err := pg.APIOperationParametersIn(ctx, id, op.ID, want)
+		if err != nil {
+			return nil, "", err
+		}
+		page.Relationships = []asm.APIGraphEdge{}
+		for i, it := range items {
+			if pk := parents[i]; pk != "" && stored[pk] {
+				page.Relationships = append(page.Relationships, asm.APIGraphEdge{From: pk, To: it.ID, Kind: "contains"})
+			}
 		}
 		if len(items) < len(rows) {
 			next = items[len(items)-1].ID

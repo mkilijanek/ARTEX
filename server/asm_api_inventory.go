@@ -94,6 +94,8 @@ type apiInvPage struct {
 	// ClaimChangesStatus is "recorded", or "details_pruned" when a revision of the selection lost its details (and its
 	// claim changes) to retention.
 	ClaimChangesStatus string `json:"claim_changes_status,omitempty"`
+	// Relationships are the contains edges of the nested body fields of a schema page (nil, so absent, elsewhere).
+	Relationships []asm.APIGraphEdge `json:"relationships,omitempty"`
 }
 
 func apiInvFailure(w http.ResponseWriter, err error) {

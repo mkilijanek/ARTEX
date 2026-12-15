@@ -130,6 +130,16 @@ export interface APIInvPage<T> {
   selection?: Record<string, string>;
   parameter?: APIParameterRow;
   claim_changes_status?: string; // "recorded", or "details_pruned": the selection lost changes to retention
+  // The contains edges of the nested body fields of a schema page: from the enclosing field (possibly on another page)
+  // to a field of this page. Absent means none.
+  relationships?: APIRelationship[];
+}
+
+// asm.APIGraphEdge (a relationship of api_inventory.json).
+export interface APIRelationship {
+  from: string;
+  to: string;
+  kind: string;
 }
 
 // ---- Per-operation reads (#486): the entries of api_inventory.json, a claim-change list, parameter evidence ----
@@ -531,6 +541,12 @@ export function parsePage<T>(raw: unknown, item: (v: Record<string, unknown>) =>
   }
   if (isObj(raw.parameter)) page.parameter = parseParameter(raw.parameter) ?? undefined;
   if (typeof raw.claim_changes_status === "string") page.claim_changes_status = raw.claim_changes_status;
+  if (Array.isArray(raw.relationships)) {
+    page.relationships = raw.relationships
+      .filter(isObj)
+      .filter((e) => typeof e.from === "string" && typeof e.to === "string" && typeof e.kind === "string")
+      .map((e) => ({ from: e.from as string, to: e.to as string, kind: e.kind as string }));
+  }
   return page;
 }
 

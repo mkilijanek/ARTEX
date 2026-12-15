@@ -111,6 +111,37 @@ ORDER BY p.direction, p.response_selector, p.media_type, p.location, p.parameter
 	return rows, next, nil
 }
 
+// APIOperationParametersIn returns which of ids are parameters of one operation of one schedule (the parents a schema
+// page links its nested body fields to).
+func (d *DB) APIOperationParametersIn(ctx context.Context, scheduleID int64, operationID string, ids []string) (map[string]bool, error) {
+	out := map[string]bool{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	if !apiDigestRE.MatchString(operationID) {
+		return nil, ErrAPICursor
+	}
+	for _, id := range ids {
+		if !apiDigestRE.MatchString(id) {
+			return nil, ErrAPICursor
+		}
+	}
+	r, err := d.QueryContext(ctx, `SELECT parameter_id FROM asm_api_parameters WHERE schedule_id = $1 AND operation_id = $2 AND parameter_id = ANY($3::text[])`,
+		scheduleID, operationID, pqStringArray(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	for r.Next() {
+		var id string
+		if err = r.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, r.Err()
+}
+
 // APIClaimChangeFilter selects the claim changes ListAPIClaimChangeEntries reads: those of one operation (its parameters'
 // schema claim changes and its own auth claim changes), those of a range of revisions of one source (FromSeq < seq <=
 // ToSeq: one revision, or every revision after one up to another), or both at once. At least one of OperationID and

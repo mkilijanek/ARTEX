@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -110,6 +111,7 @@ type apiReadPage struct {
 	Parameter          *db.APIParameterRow      `json:"parameter"`
 	Operation          *db.APIOperationRow      `json:"operation"`
 	ClaimChangesStatus string                   `json:"claim_changes_status"`
+	Relationships      []asm.APIGraphEdge       `json:"relationships"`
 }
 
 func apiReadDecode(t *testing.T, path string, w *httptest.ResponseRecorder) apiReadPage {
@@ -245,30 +247,35 @@ func TestASMAPIReadRoutesAuthorizationAndScoping(t *testing.T) {
 }
 
 // apiReadCanon decodes a canonical export of one operation into raw entries by id.
-func apiReadCanon(t *testing.T, f *apiInvFixture, sid int64, op string) (json.RawMessage, map[string]json.RawMessage, []string) {
+func apiReadCanon(t *testing.T, f *apiInvFixture, sid int64, op string) (json.RawMessage, map[string]json.RawMessage, []asm.APIGraphEdge) {
 	t.Helper()
 	w := f.get(t, f.base(sid)+"/api_inventory.json?operation="+op)
 	if w.Code != 200 {
 		t.Fatalf("export = %d %s", w.Code, w.Body)
 	}
 	var doc struct {
-		Operations []json.RawMessage `json:"operations"`
-		Parameters []json.RawMessage `json:"parameters"`
+		Operations    []json.RawMessage  `json:"operations"`
+		Parameters    []json.RawMessage  `json:"parameters"`
+		Relationships []asm.APIGraphEdge `json:"relationships"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &doc); err != nil || len(doc.Operations) != 1 {
 		t.Fatalf("export: %v %s", err, w.Body)
 	}
 	params := map[string]json.RawMessage{}
-	var ids []string
 	for _, p := range doc.Parameters {
 		var row struct {
 			ID string `json:"id"`
 		}
 		_ = json.Unmarshal(p, &row)
 		params[row.ID] = p
-		ids = append(ids, row.ID)
 	}
-	return doc.Operations[0], params, ids
+	var contains []asm.APIGraphEdge
+	for _, e := range doc.Relationships {
+		if e.Kind == "contains" {
+			contains = append(contains, e)
+		}
+	}
+	return doc.Operations[0], params, contains
 }
 
 func apiReadSameJSON(t *testing.T, a, b json.RawMessage) bool {
@@ -292,12 +299,23 @@ func TestASMAPIReadSchemaMatchesCanonicalExport(t *testing.T) {
 	}
 	targets := []target{{d.sid, d.op1}, {d.sid, d.op2}, {d.sid, d.empty}, {f.a, f.aOps[0]}, {f.a, f.noOrig}}
 	for _, tg := range targets {
-		canonOp, canonParams, _ := apiReadCanon(t, f, tg.sid, tg.op)
+		canonOp, canonParams, canonContains := apiReadCanon(t, f, tg.sid, tg.op)
 		for _, limit := range []string{"1", "2", "200"} {
 			path := f.base(tg.sid) + "/operations/" + tg.op + "/schema?limit=" + limit
 			items, pages := f.walk(t, path)
 			if len(items) != len(canonParams) {
 				t.Fatalf("GET %s: %d parameters, the export has %d", path, len(items), len(canonParams))
+			}
+			// The nesting: the contains edges of all pages are the export's, whatever the page size.
+			var edges []asm.APIGraphEdge
+			for _, p := range pages {
+				edges = append(edges, p.Relationships...)
+			}
+			sort.Slice(edges, func(i, j int) bool { return edges[i].From+edges[i].To < edges[j].From+edges[j].To })
+			want := append([]asm.APIGraphEdge(nil), canonContains...)
+			sort.Slice(want, func(i, j int) bool { return want[i].From+want[i].To < want[j].From+want[j].To })
+			if len(edges) != len(want) || (len(want) > 0 && !reflect.DeepEqual(edges, want)) {
+				t.Fatalf("GET %s: nesting %+v, the export has %+v", path, edges, want)
 			}
 			for _, p := range pages {
 				if p.Schema == nil || p.Schema.Schema != apiOperationSchemaName || !apiReadSameJSON(t, p.Schema.Operation, canonOp) {
@@ -324,6 +342,9 @@ func TestASMAPIReadSchemaMatchesCanonicalExport(t *testing.T) {
 		}
 	}
 
+	if _, _, contains := apiReadCanon(t, f, d.sid, d.op1); len(contains) != 1 || contains[0].From != d.root {
+		t.Fatalf("op1 nesting = %+v", contains)
+	}
 	// The groups of op1: one request group, one response group of status 200.
 	p := apiReadDecode(t, "schema", f.get(t, f.base(d.sid)+"/operations/"+d.op1+"/schema"))
 	want := []db.APISchemaGroupRow{{Direction: "request", Location: "query", Parameters: 1},
