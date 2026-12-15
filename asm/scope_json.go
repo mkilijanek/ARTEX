@@ -16,6 +16,8 @@ type scopeDoc struct {
 	} `json:"exclusions"`
 	CustomPorts    []int    `json:"custom_ports"`
 	SensitivePaths []string `json:"sensitive_paths"`
+	// APIDocPaths is written only when the scope declares the key; an explicit empty list stays [] (disabled).
+	APIDocPaths *[]string `json:"api_doc_paths,omitempty"`
 }
 
 // CanonicalJSON renders the validated scope in the layout ParseScope reads (JSON is
@@ -48,5 +50,9 @@ func (s *Scope) CanonicalJSON() ([]byte, error) {
 	}
 	d.CustomPorts = append([]int{}, s.CustomPorts...)
 	d.SensitivePaths = append([]string{}, s.SensitivePaths...)
+	if s.APIDocPaths != nil {
+		docPaths := append([]string{}, s.APIDocPaths...)
+		d.APIDocPaths = &docPaths
+	}
 	return json.Marshal(d)
 }

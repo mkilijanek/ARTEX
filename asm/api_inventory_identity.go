@@ -313,6 +313,11 @@ var apiRevisionMemberRE = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 // targets, never an observation). It keys a typed canonical form, not the stored document: only the typed fields of
 // Scope (domains, prefixes, ASNs, exclusions, ports, wordlist, sensitive paths) are included, each list sorted, so YAML
 // comments, formatting and key order neither reach the key nor change it. A nil scope has no revision.
+//
+// The approved declared-metadata paths (api_doc_paths, #462) take part as the ordered effective list, but only when it
+// differs from DefaultAPIDocPaths: a scope without the key, or with the default list, keeps the revision it had before
+// the key existed, so an upgrade does not make every stored revision and work item stale. Any other list, including
+// the empty one (disabled) and a reordering of the default, changes the revision.
 func APIScopeRevision(sc *Scope) (string, error) {
 	if sc == nil {
 		return "", errors.New("no scope")
@@ -339,7 +344,11 @@ func APIScopeRevision(sc *Scope) (string, error) {
 	sort.Slice(asns, func(i, j int) bool { return asns[i] < asns[j] })
 	ports := append([]int(nil), sc.CustomPorts...)
 	sort.Ints(ports)
-	return apiKey(APIInventoryKeyVersion, "scope", sorted(sc.SeedDomains), prefixes(sc.OwnedCIDRs), asns,
+	parts := []any{APIInventoryKeyVersion, "scope", sorted(sc.SeedDomains), prefixes(sc.OwnedCIDRs), asns,
 		sorted(sc.Exclusions.Domains), prefixes(sc.Exclusions.CIDRs), ips, ports, sorted(sc.Wordlist),
-		sorted(sc.SensitivePaths))
+		sorted(sc.SensitivePaths)}
+	if !sc.apiDocPathsAreDefault() {
+		parts = append(parts, "api_doc_paths", sc.EffectiveAPIDocPaths())
+	}
+	return apiKey(parts...)
 }

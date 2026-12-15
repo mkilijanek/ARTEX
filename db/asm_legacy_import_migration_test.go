@@ -103,6 +103,8 @@ FROM asm_observations WHERE schedule_id = $1`, h.sid).Scan(&s); err != nil {
 		t.Fatal(err)
 	}
 
+	requireGuardRefusal(t, "the 5018 recipe before 5020", rollbackRunScript(t, d.DB, rollbackDropPruneIndexFile), "5018 is not the newest fork migration")
+	requireGuardRefusal(t, "the 5017 recipe before 5020", rollbackRunScript(t, d.DB, rollbackDropDiscoveryWorkFile), "5017 is not the newest fork migration")
 	requireGuardRefusal(t, "the 5016 recipe before 5020", rollbackRunScript(t, d.DB, rollbackDropRunCoverageFile), "5016 is not the newest fork migration")
 	requireGuardRefusal(t, "the 5015 recipe before 5020", rollbackRunScript(t, d.DB, rollbackDropAssetInventoryFile), "5015 is not the newest fork migration")
 	requireGuardRefusal(t, "the 5014 recipe before 5020", rollbackRunScript(t, d.DB, rollbackDropPartialReasonFile), "5014 is not the newest fork migration")

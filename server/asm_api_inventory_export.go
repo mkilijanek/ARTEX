@@ -37,10 +37,11 @@ const (
 	// apiExportMaxSources bounds the source list a canonical export carries.
 	apiExportMaxSources = 2000
 
-	apiCanonicalSchema = "artex-api-inventory/2"
+	apiCanonicalSchema = "artex-api-inventory/3"
 	// apiCanonicalSchemaVersion is the schema_version of api_inventory.json. 2: parameters carry their schema claims
-	// (#323) instead of the not_exported placeholders of version 1.
-	apiCanonicalSchemaVersion = 2
+	// (#323) instead of the not_exported placeholders of version 1. 3: the parameter schema also carries the format, the
+	// presence-flag constraints and the integer bounds (#323, offline-openapi/2).
+	apiCanonicalSchemaVersion = 3
 	// apiExportMaxClaims bounds the schema claims one export reads (the hard input cap of asm.AggregateAPISchemaClaims);
 	// a selection with more is refused, never exported with a cut claim set.
 	apiExportMaxClaims = 100000
@@ -128,8 +129,8 @@ func (s *Server) apiExportLoad(w http.ResponseWriter, r *http.Request) (*http.Re
 // operation and parameter of the selection and the origins they name, those the graph and OpenAPI projections leave out
 // included (with the reason in projection_omissions). What it does not carry is listed in limitations, never implied.
 //
-// Schema "artex-api-inventory/2" (schema_version 2; version 1 had requiredness and type "not_exported" on every
-// parameter):
+// Schema "artex-api-inventory/3" (schema_version 3; version 2 had no format, no bounds and no flag constraints other than nullable,
+// version 1 had requiredness and type "not_exported" on every parameter):
 //   - schedule_id, selection ({"operation": id} or {"service": id} or {} for the whole schedule), bounds;
 //   - partial: false only when every source's latest revision reported complete coverage and every operation has an origin;
 //   - coverage: what the sources reported (db.APIInventoryCoverage), sources: every source of the schedule;
@@ -138,7 +139,9 @@ func (s *Server) apiExportLoad(w http.ResponseWriter, r *http.Request) (*http.Re
 //     otherwise "mismatch") and the latest retained evidence reference (source and opaque reference, never content);
 //     operation origin_status and authentication are "unknown" when nothing stored says otherwise;
 //   - parameter schema (apiCanonSchema): per parameter, the stored schema claims of #323 for type, requiredness, media
-//     type and the nullable flag, each claim with its provenance (documented or observed), confidence and source
+//     type, format and the presence-flag constraints (nullable, deprecated, read_only, write_only, unique_items,
+//     has_pattern, has_enum, has_default; never a pattern, an enum member or a default) and the integer bounds (bounds,
+//     by bound name, each value "name=N"), each claim with its provenance (documented or observed), confidence and source
 //     (LoadAPIExportClaims says which claims); a kind with no claim is "not_exported", never guessed;
 //   - relationships: typed edges exposes (origin to operation), has_parameter (operation to parameter) and contains
 //     (body field to nested field), ordered by from, to, kind; no edge names a record outside the export;
@@ -203,7 +206,21 @@ type apiCanonSchema struct {
 	RequirednessClaim apiCanonClaimSet `json:"requiredness_claims"`
 	MediaType         apiCanonClaimSet `json:"media_type"`
 	Nullable          apiCanonClaimSet `json:"nullable"`
+	Format            apiCanonClaimSet `json:"format"`
+	Deprecated        apiCanonClaimSet `json:"deprecated"`
+	ReadOnly          apiCanonClaimSet `json:"read_only"`
+	WriteOnly         apiCanonClaimSet `json:"write_only"`
+	UniqueItems       apiCanonClaimSet `json:"unique_items"`
+	HasPattern        apiCanonClaimSet `json:"has_pattern"`
+	HasEnum           apiCanonClaimSet `json:"has_enum"`
+	HasDefault        apiCanonClaimSet `json:"has_default"`
+	// Bounds holds one claim set per bound name of the claim model (apiCanonBoundNames), each value "name=N".
+	Bounds map[string]apiCanonClaimSet `json:"bounds"`
 }
+
+// apiCanonBoundNames are the integer bound constraints of the claim model (asm.APISchemaClaim, "name=N").
+var apiCanonBoundNames = []string{"minimum", "maximum", "exclusive_minimum", "exclusive_maximum", "min_length", "max_length",
+	"min_items", "max_items", "min_properties", "max_properties", "multiple_of"}
 
 // apiCanonClaimSet holds the claims of one kind: status "claimed" or "not_exported" (no claim), conflict true when
 // documenting sources state different values, and the claims, documented first, each in a fixed order.
@@ -224,7 +241,7 @@ type apiCanonClaim struct {
 }
 
 var apiCanonicalLimitations = []string{
-	"Schema claims are exported for type, requiredness, media type and the nullable flag only; formats, constraint bounds, authentication claims, references and nested schema nodes are not exported, and no sample or example value is stored.",
+	"Schema claims are exported for type, requiredness, media type, format, the presence flags nullable, deprecated, read_only, write_only, unique_items, has_pattern, has_enum and has_default, and the integer bounds only; authentication claims and references are not exported, and no sample, example, pattern, enum member or default value is stored.",
 	"Documented claims are those of the latest revision of each specification source: a parameter that revision does not describe completely has none, even if an older document did, and re-importing an older document unchanged replays it without making it the latest again.",
 	"Observed claims are the union over the retained revisions of each observation source; an observation never establishes requiredness.",
 	"An import over the claim limit is stored without claims, so the parameters of that source are not_exported until a document within the limit is imported.",
@@ -478,7 +495,14 @@ func (c apiExportClaims) canonical(param string) apiCanonSchema {
 		return s
 	}
 	out := apiCanonSchema{Requiredness: "not_exported", Type: set(asm.APISchemaKindType, ""), RequirednessClaim: set(asm.APISchemaKindRequiredness, ""),
-		MediaType: set(asm.APISchemaKindMediaType, ""), Nullable: set(asm.APISchemaKindConstraint, "nullable")}
+		MediaType: set(asm.APISchemaKindMediaType, ""), Nullable: set(asm.APISchemaKindConstraint, "nullable"), Format: set(asm.APISchemaKindFormat, ""),
+		Deprecated: set(asm.APISchemaKindConstraint, "deprecated"), ReadOnly: set(asm.APISchemaKindConstraint, "read_only"),
+		WriteOnly: set(asm.APISchemaKindConstraint, "write_only"), UniqueItems: set(asm.APISchemaKindConstraint, "unique_items"),
+		HasPattern: set(asm.APISchemaKindConstraint, "has_pattern"), HasEnum: set(asm.APISchemaKindConstraint, "has_enum"),
+		HasDefault: set(asm.APISchemaKindConstraint, "has_default"), Bounds: map[string]apiCanonClaimSet{}}
+	for _, b := range apiCanonBoundNames {
+		out.Bounds[b] = set(asm.APISchemaKindConstraint, b)
+	}
 	if out.RequirednessClaim.Status == "claimed" {
 		out.Requiredness = f.Requiredness
 	}

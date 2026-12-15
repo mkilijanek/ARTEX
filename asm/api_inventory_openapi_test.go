@@ -146,7 +146,7 @@ func TestAPIOpenAPI31WithClaims(t *testing.T) {
 		params[m["name"].(string)] = string(b)
 	}
 	want := map[string]string{
-		"limit": `{"req":"required","required":true,"schema":{"type":["integer","null"],"x-artex-observed-types":["number"]}}`,
+		"limit": `{"req":"required","required":true,"schema":{"maxLength":77,"type":["integer","null"],"x-artex-observed-types":["number"]}}`,
 		"seen":  `{"req":"unknown","required":null,"schema":{"x-artex-observed-types":["string"]}}`,
 		"clash": `{"req":"unknown","required":null,"schema":{"x-artex-documented-type-conflict":true}}`,
 		"bare":  `{"req":"unknown","required":null,"schema":{}}`,
@@ -171,7 +171,7 @@ func TestAPIOpenAPI31WithClaims(t *testing.T) {
 	if s := r200["content"].(map[string]any)["application/json"].(map[string]any)["schema"].(map[string]any); s["type"] != "array" {
 		t.Errorf("response body schema %v", s)
 	}
-	// No bound or other constraint value reaches the document; the same input gives the same bytes.
+	// A documented bound is its numeric keyword (maxLength 77), never the claim spelling; the same input gives the same bytes.
 	if strings.Contains(string(got.Document), "=77") || strings.Contains(string(got.Document), "max_length") {
 		t.Fatalf("a constraint value reached the document: %s", got.Document)
 	}

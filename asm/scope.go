@@ -32,6 +32,9 @@ type Scope struct {
 	CustomPorts    []int
 	Wordlist       []string
 	SensitivePaths []string
+	// APIDocPaths is the declared api_doc_paths list (#462), in order. nil means the key is absent and the default
+	// applies; a non-nil empty list disables declared-metadata discovery. Read it through EffectiveAPIDocPaths.
+	APIDocPaths []string
 }
 
 // Exclusions is the explicit exclusion list. Exclusions always win over
@@ -66,6 +69,8 @@ type scopeFile struct {
 	CustomPorts    []int    `yaml:"custom_ports"`
 	Wordlist       []string `yaml:"wordlist"`
 	SensitivePaths []string `yaml:"sensitive_paths"`
+	// APIDocPaths is a pointer so that an absent key (nil) and an explicit empty list differ.
+	APIDocPaths *[]string `yaml:"api_doc_paths"`
 }
 
 // ParseScope parses and validates scope.yaml. All problems are reported
@@ -182,6 +187,15 @@ func ParseScope(data []byte, opts ScopeOptions) (*Scope, error) {
 				continue
 			}
 			s.SensitivePaths = appendUnique(s.SensitivePaths, p)
+		}
+	}
+	if f.APIDocPaths != nil {
+		if pe := validateAPIDocPaths(*f.APIDocPaths); len(pe) > 0 {
+			for _, e := range pe {
+				add("%v", e)
+			}
+		} else {
+			s.APIDocPaths = append([]string{}, *f.APIDocPaths...)
 		}
 	}
 	if len(s.SeedDomains) == 0 && len(s.OwnedCIDRs) == 0 && len(s.OwnedASNs) == 0 && len(errs) == 0 {

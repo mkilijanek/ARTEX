@@ -8,7 +8,8 @@
 -- per-run provenance rows. The imported observations (source legacy_import) stay in the tables of migration 5015, which
 -- this recipe does not touch; the next start of a release that ships 5020 imports the history again, and an identical
 -- observation is a replay that writes nothing. No schedule, run, artifact, coverage row, task or finding changes.
--- Order of the recipes on a database this release started: this file first, then rollback-drop-5016.sql, then
+-- Order of the recipes on a database this release started: this file first, then rollback-drop-5018.sql, then
+-- rollback-drop-5017.sql, then rollback-drop-5016.sql, then
 -- rollback-drop-5015.sql, then rollback-drop-5014.sql, then rollback-drop-5013.sql, then rollback-drop-5012.sql, then
 -- rollback-drop-5011.sql, then rollback-drop-5010.sql, then rollback-drop-5009.sql, then rollback-drop-5008.sql, then
 -- rollback-drop-5007.sql, then rollback-drop-5006.sql, then rollback-drop-5005.sql, then rollback-drop-5004.sql, then

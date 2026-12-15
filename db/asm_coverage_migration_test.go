@@ -10,8 +10,8 @@ import (
 )
 
 // Migration 5016 (the ASM run coverage manifest, issue #377) and its guarded drop recipe
-// testdata/upgrade/rollback-drop-5016.sql (renumbered from 5014 at its final sync, ADR 0022 C10). 5020 (the legacy
-// import) is newer and its recipe runs first; the recipes of every earlier migration refuse until 5016 is dropped.
+// testdata/upgrade/rollback-drop-5016.sql (renumbered from 5014 at its final sync, ADR 0022 C10). 5017 (the discovery
+// work items) is newer and its recipe runs first; the recipes of every earlier migration refuse until 5016 is dropped.
 
 const (
 	runCoverageMigration        = "5016_asm_run_coverage.sql"
@@ -21,11 +21,11 @@ const (
 	noRunCoverage               = "the releases of every shape predate migration 5016; the first start creates the tables, which hold no row"
 )
 
-// dropRunCoverageMigrationIfRecorded runs the recipe of 5016 when the ledger has it, after the recipe of 5020 (which is
+// dropRunCoverageMigrationIfRecorded runs the recipe of 5016 when the ledger has it, after the recipe of 5017 (which is
 // newer and runs first).
 func dropRunCoverageMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
-	dropLegacyImportMigrationIfRecorded(t, d)
+	dropDiscoveryWorkMigrationIfRecorded(t, d)
 	var n int
 	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5016`).Scan(&n); err != nil {
 		t.Fatal(err)
@@ -43,7 +43,7 @@ func dropRunCoverageMigrationIfRecorded(t *testing.T, d *DB) {
 func TestMigrationASMRunCoverageOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "runcovolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{runCoverageMigration: nil, legacyImportMigration: nil})
+	older := migrationSet(t, fstest.MapFS{runCoverageMigration: nil, discoveryWorkMigration: nil, pruneIndexMigration: nil, legacyImportMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5016", runCoverageMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
@@ -79,9 +79,9 @@ func TestMigrationASMRunCoverageDropRecipeIsGuardedAndReversible(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 5020 is newer than 5016: its recipe runs first and the 5016 recipe refuses while 5020 is on record.
-	requireGuardRefusal(t, "5016 with 5020 on record", rollbackRunScript(t, d.DB, rollbackDropRunCoverageFile), "5016 is not the newest fork migration")
-	dropLegacyImportMigrationIfRecorded(t, d)
+	// 5017 is newer than 5016: its recipe runs first and the 5016 recipe refuses while 5017 is on record.
+	requireGuardRefusal(t, "5016 with 5017 on record", rollbackRunScript(t, d.DB, rollbackDropRunCoverageFile), "5016 is not the newest fork migration")
+	dropDiscoveryWorkMigrationIfRecorded(t, d)
 
 	if _, err := d.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (5999, '5999_future.sql', 'synthetic', $1)`, embedded[0].appliedAt); err != nil {
 		t.Fatal(err)
@@ -153,7 +153,7 @@ func TestMigrationASMRunCoverageDropRecipeIsGuardedAndReversible(t *testing.T) {
 // recorded, and a second start changes nothing.
 func TestMigrationASMRunCoverageUpgradeKeepsRuns(t *testing.T) {
 	tmp := migrationTemp(t, "runcovupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{runCoverageMigration: nil, legacyImportMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{runCoverageMigration: nil, discoveryWorkMigration: nil, pruneIndexMigration: nil, legacyImportMigration: nil}))
 	conn := tmp.Conn(t)
 	if migrationTableExists(t, conn, runCoverageTable) {
 		t.Fatalf("%s exists before the upgrade", runCoverageTable)

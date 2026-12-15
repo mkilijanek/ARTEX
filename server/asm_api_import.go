@@ -26,7 +26,7 @@ import (
 //     webhooks, security data and vendor extensions are inert (the normalizer never copies them), and the origin mapping
 //     is checked against the schedule's scope offline (no DNS);
 //   - the raw document is never stored, logged or hashed: the revision id keys only the opaque identity keys of the
-//     normalized result, fixed tokens and closed claim tokens (types, requiredness, flags), so a low-entropy secret in the document cannot be confirmed from it;
+//     normalized result, fixed tokens and closed claim tokens (types, requiredness, flags, formats, integer bounds), so a low-entropy secret in the document cannot be confirmed from it;
 //   - documented facts only: SourceKind "specification" writes the documented_* columns and fact_kind "documented"; the
 //     observed side is never touched;
 //   - coverage is always "partial": a declared document never proves the live API complete, so an import never produces a
@@ -43,12 +43,20 @@ import (
 //     (a malformed list makes the parent partial). A parameter, header or request body that is not declared required
 //     gets no requiredness claim: the normalizer reads a malformed "required" as false, so false is not proof of
 //     "optional". A body root and an array item have no requiredness of their own and get none;
-//   - media_type: the media type of a body node (already part of its parameter key).
+//   - media_type: the media type of a body node (already part of its parameter key);
+//   - format: the declared format, only when it is in the claim model's closed allowlist (asm.OfflineOpenAPISchemaNode.Format);
+//   - constraint presence flags (offline-openapi/2): deprecated, read_only, write_only, unique_items when declared true, and
+//     has_pattern, has_enum, has_default when the document declares one. Only the flag is claimed, never the pattern, the
+//     enum members or the default;
+//   - integer bounds (offline-openapi/2), a reviewed non-sensitive structural constraint (#314): minimum, maximum,
+//     exclusive_minimum, exclusive_maximum, min/max_length, min/max_items, min/max_properties and multiple_of as "name=N",
+//     only an integer within the claim model's range; any other bound makes the node partial.
 //
 // A partial or unknown node gets no claim at all: a claim is never a guess. Every claim is checked by the claim model before
-// it is attached, and a claim the model refuses is dropped (the parameter stays). Examples, defaults, enum members,
-// patterns and bounds are never claimed; the normalizer does not carry formats or constraint bounds yet. A result with more
-// claims than one revision may hold (asmImportMaxClaims) is imported without claims, never with a truncated set.
+// it is attached, and a claim the model refuses is dropped (the parameter stays). Examples, defaults, enum members and
+// patterns are never claimed. Authentication is not claimed: the claim model holds parameter claims only, and the security
+// requirement of an operation has no parameter to belong to. A result with more claims than one revision may hold
+// (asmImportMaxClaims) is imported without claims, never with a truncated set.
 //
 // Claim changes (#323 G2): a second import of the same source records, against its previous import revision, the declared
 // values the new document states that the previous one did not (documented_changed, added only). An import is partial, and
@@ -284,7 +292,7 @@ func asmImportRevision(res asm.OfflineOpenAPIResult, mapping asm.APIOriginIdenti
 }
 
 // asmImportClaims are the documented claims of one normalized node: its declared types, the nullable flag, the given
-// requiredness ("" for none) and the given media type ("" for none). A node that is not complete has none. A claim the
+// requiredness ("" for none), the given media type ("" for none), its allowlisted format and its presence flags. A node that is not complete has none. A claim the
 // claim model refuses is dropped.
 func asmImportClaims(n asm.OfflineOpenAPISchemaNode, requiredness, media string) []db.APIIngestClaim {
 	if n.Status != asm.OfflineOpenAPIComplete {
@@ -303,6 +311,12 @@ func asmImportClaims(n asm.OfflineOpenAPISchemaNode, requiredness, media string)
 	if media != "" {
 		cand = append(cand, db.APIIngestClaim{Kind: asm.APISchemaKindMediaType, Value: media})
 	}
+	if n.Format != "" {
+		cand = append(cand, db.APIIngestClaim{Kind: asm.APISchemaKindFormat, Value: n.Format})
+	}
+	for _, f := range n.Constraints {
+		cand = append(cand, db.APIIngestClaim{Kind: asm.APISchemaKindConstraint, Value: f})
+	}
 	var out []db.APIIngestClaim
 	for _, c := range cand {
 		c.Confidence = asmImportClaimConfidence
@@ -320,22 +334,41 @@ func asmImportClaimOK(c db.APIIngestClaim) bool {
 	return c.Value != "" && err == nil
 }
 
-// asmImportClaimToken spells a keyed claim as a revision key member. Only closed tokens are keyed (types, requiredness
-// and presence flags); the media type is not keyed, it is part of the parameter key. ok is false for anything else.
+// asmImportClaimToken spells a keyed claim as a revision key member. Only closed tokens are keyed (types, requiredness,
+// presence flags and allowlisted formats); the media type is not keyed, it is part of the parameter key. ok is false for
+// anything else. A constraint flag keeps its underscores ("c_has_pattern"); a bound "name=N" is spelled "c_name_N" with a
+// minus as 'n' ("c_minimum_n5"), injective because no flag holds a digit and no bound name ends in "_<digits>". A format is
+// spelled with '-' as '_' ("f_date_time"); that is injective because the format allowlist has no '_' (a format holding one
+// is refused).
 func asmImportClaimToken(c db.APIIngestClaim) (string, bool) {
-	prefix := map[string]string{asm.APISchemaKindType: "t_", asm.APISchemaKindRequiredness: "r_", asm.APISchemaKindConstraint: "c_"}[c.Kind]
+	prefix := map[string]string{asm.APISchemaKindType: "t_", asm.APISchemaKindRequiredness: "r_", asm.APISchemaKindConstraint: "c_",
+		asm.APISchemaKindFormat: "f_"}[c.Kind]
 	if c.Kind == asm.APISchemaKindMediaType {
 		return "", true
 	}
-	if prefix == "" {
+	if prefix == "" || c.Value == "" {
 		return "", false
 	}
-	for i := 0; i < len(c.Value); i++ {
-		if ch := c.Value[i]; !(ch >= 'a' && ch <= 'z') {
+	value := c.Value
+	if name, bound, ok := strings.Cut(value, "="); ok && c.Kind == asm.APISchemaKindConstraint {
+		if !asmImportClaimOK(db.APIIngestClaim{Kind: c.Kind, Value: value, Confidence: asmImportClaimConfidence}) {
+			return "", false
+		}
+		return prefix + name + "_" + strings.Replace(bound, "-", "n", 1), true
+	}
+	b := []byte(value)
+	for i, ch := range b {
+		switch {
+		case ch >= 'a' && ch <= 'z':
+		case ch == '_' && c.Kind == asm.APISchemaKindConstraint:
+		case ch >= '0' && ch <= '9' && c.Kind == asm.APISchemaKindFormat:
+		case ch == '-' && c.Kind == asm.APISchemaKindFormat:
+			b[i] = '_'
+		default:
 			return "", false
 		}
 	}
-	return prefix + c.Value, true
+	return prefix + string(b), true
 }
 
 // asmImportPathKey is a map key of a schema path.
@@ -350,8 +383,8 @@ func asmImportPathKey(p []asm.APIPathSegment) string {
 	return sb.String()
 }
 
-// asmImportParserRevision spells the normalizer's parser version ("offline-openapi/1") as the opaque id the ledger
-// requires ("offline-openapi-1").
+// asmImportParserRevision spells the normalizer's parser version ("offline-openapi/2") as the opaque id the ledger
+// requires ("offline-openapi-2").
 func asmImportParserRevision(v string) string {
 	return strings.Map(func(r rune) rune {
 		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' {
@@ -378,8 +411,9 @@ func asmImportToken(s string) string {
 //
 // The claims (by parameter id) are keyed too, because they are part of the repository's content digest: two documents
 // that differ only in a declared type are two revisions, never a conflict. A result without claims keys exactly as before
-// claims were carried, so a revision stored by an older binary replays as a no-op; a revision of an older binary whose
-// document now yields claims is another revision of the same source (with the claims), never a conflict.
+// claims were carried, given the same parser revision. The parser revision is keyed, so a parser bump
+// (offline-openapi/2 added formats and presence flags) gives every document one new revision id once; importing it again
+// after that is a replay, and a revision stored by an older parser is never a conflict.
 func asmImportRevisionID(originID, scopeRev, parser string, opIDs, paramIDs []string, claims map[string][]db.APIIngestClaim) (string, error) {
 	ops := append([]string(nil), opIDs...)
 	params := append([]string(nil), paramIDs...)
