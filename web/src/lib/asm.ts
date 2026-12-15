@@ -661,6 +661,216 @@ export function parseChanges(text: string): ASMChangesView | null {
   return { initial: o.initial === true, complete: o.complete === true, coverageError, rows };
 }
 
+// ---- Cross-run change explorer of one schedule (#513, gap 2 of #282) ----
+// It concatenates the per-run changes.json records the server's diff wrote; it never compares runs itself, so no
+// removal or resolution is ever computed here. A removal is shown only when the diff recorded one, and an unverified or
+// pending record is labelled as such, never as removed or resolved (ADR 0022 C1).
+
+// The change kinds of the explorer's filter. "inventory" is the inventory reconciliation (shadow IT, possibly
+// decommissioned): a comparison with the operator's CSV, not a change between runs.
+export const ASM_CHANGE_KINDS = ["added", "removed", "changed", "unverified", "inventory"] as const;
+export type ASMChangeKind = (typeof ASM_CHANGE_KINDS)[number];
+
+export const ASM_CHANGE_KIND_LABELS: Record<ASMChangeKind, string> = {
+  added: "added",
+  removed: "removed",
+  changed: "changed",
+  unverified: "unverified / pending (not resolved)",
+  inventory: "inventory reconciliation",
+};
+
+// The kind of every changes.json section the explorer lists. existing_findings is absent on purpose: a finding that is
+// still there is not a change.
+export const ASM_CHANGE_SECTION_KIND: Record<string, ASMChangeKind> = {
+  new_assets: "added",
+  opened_ports: "added",
+  new_findings: "added",
+  removed_assets: "removed",
+  closed_ports: "removed",
+  resolved_findings: "removed",
+  ownership_changes: "changed",
+  version_changes: "changed",
+  certificate_changes: "changed",
+  unverified: "unverified",
+  pending_removal: "unverified",
+  pending_resolution: "unverified",
+  shadow_it_candidates: "inventory",
+  possibly_decommissioned: "inventory",
+};
+
+// Runs whose changes.json is fetched per "load more" step, and the change rows drawn per "show more" step.
+export const ASM_CHANGES_RUNS_PAGE = 10;
+export const ASM_CHANGES_ROWS_PAGE = 200;
+
+export interface ASMChangeRecord {
+  runId: number;
+  section: string; // the changes.json key
+  sectionLabel: string;
+  kind: ASMChangeKind;
+  asset: string; // the asset the record names, "" when it names none
+  endpoint: string; // "asset port/proto" for a port record, "" otherwise
+  text: string; // the describeItem text of the record
+  // concluded is false for a record of a run whose diff is not complete or failed closed (coverage_error): the
+  // server records no removal then, and anything it lists is not a concluded state.
+  concluded: boolean;
+}
+
+// ASMRunChanges is what the explorer knows of one run's changes.json: its records, or why there are none.
+export type ASMRunChangesState =
+  | "loaded" // read; records may be empty (the diff recorded no change)
+  | "unreadable" // fetched but not the changes document (cut at the size cap, or another format)
+  | "unavailable" // the fetch failed (not stored, removed by retention, a server error): error holds the reason
+  | "not_applicable"; // the run is queued, running or skipped: no diff to read
+
+export interface ASMRunChanges {
+  run: ASMRun;
+  state: ASMRunChangesState;
+  error: string;
+  storedTruncated: boolean; // the server's flag that the stored file was cut at its size cap
+  initial: boolean;
+  complete: boolean; // changes.json's complete flag
+  coverageError: string;
+  records: ASMChangeRecord[];
+}
+
+// runHasNoDiff: a run that writes no changes.json (still active, or skipped before it started).
+export function runHasNoDiff(status: string): boolean {
+  return runIsActive(status) || status === "skipped_overlap" || status === "skipped_window";
+}
+
+function recordAsset(v: unknown): { asset: string; endpoint: string } {
+  if (typeof v === "string") return { asset: v, endpoint: "" };
+  if (!v || typeof v !== "object" || Array.isArray(v)) return { asset: "", endpoint: "" };
+  const o = v as Record<string, unknown>;
+  const asset = typeof o.asset === "string" ? o.asset : "";
+  const endpoint =
+    asset !== "" && typeof o.port === "number" && Number.isInteger(o.port)
+      ? `${asset} ${o.port}/${typeof o.proto === "string" ? o.proto : ""}`
+      : "";
+  return { asset, endpoint };
+}
+
+// runChanges reads one run's changes.json into explorer records, through parseChanges. A text that parseChanges refuses
+// (a file cut at its size cap, anything that is not the document) is "unreadable", never a run without changes.
+export function runChanges(run: ASMRun, text: string, storedTruncated = false): ASMRunChanges {
+  const base: ASMRunChanges = {
+    run,
+    state: "unreadable",
+    error: "",
+    storedTruncated,
+    initial: false,
+    complete: false,
+    coverageError: "",
+    records: [],
+  };
+  const view = parseChanges(text);
+  if (!view) return base;
+  const doc = JSON.parse(text) as Record<string, unknown>;
+  const concluded = view.complete && view.coverageError === "" && run.complete === true;
+  const records: ASMChangeRecord[] = [];
+  for (const row of view.rows) {
+    const kind = ASM_CHANGE_SECTION_KIND[row.key];
+    if (!kind) continue;
+    const raw = doc[row.key] as unknown[];
+    row.items.forEach((text, i) => {
+      records.push({
+        runId: run.id,
+        section: row.key,
+        sectionLabel: row.label,
+        kind,
+        ...recordAsset(raw[i]),
+        text,
+        concluded,
+      });
+    });
+  }
+  return {
+    ...base,
+    state: "loaded",
+    initial: view.initial,
+    complete: view.complete,
+    coverageError: view.coverageError,
+    records,
+  };
+}
+
+// runChangesUnavailable is the state of a run whose changes.json could not be fetched, or that writes none.
+export function runChangesUnavailable(run: ASMRun, error: string): ASMRunChanges {
+  return {
+    run,
+    state: runHasNoDiff(run.status) ? "not_applicable" : "unavailable",
+    error,
+    storedTruncated: false,
+    initial: false,
+    complete: false,
+    coverageError: "",
+    records: [],
+  };
+}
+
+// aggregateChanges concatenates the records of the loaded runs, newest run first (by id), then in the section order of
+// changes.json and the file's order within a section. Runs are never compared with each other.
+export function aggregateChanges(runs: readonly ASMRunChanges[]): ASMChangeRecord[] {
+  const sorted = [...runs].sort((a, b) => b.run.id - a.run.id);
+  const order = new Map(CHANGE_SECTIONS.map(([k], i) => [k, i]));
+  const out: ASMChangeRecord[] = [];
+  for (const r of sorted) {
+    const recs = r.records
+      .map((rec, i) => ({ rec, i }))
+      .sort((a, b) => (order.get(a.rec.section) ?? 0) - (order.get(b.rec.section) ?? 0) || a.i - b.i);
+    for (const { rec } of recs) out.push(rec);
+  }
+  return out;
+}
+
+export interface ASMChangeFilter {
+  kind: ASMChangeKind | ""; // "" for every kind
+  asset: string; // a case-insensitive part of the asset, endpoint or record text; "" for every record
+  fromRun: number; // lowest run id included; 0 for no bound
+  toRun: number; // highest run id included; 0 for no bound
+}
+
+// filterChanges applies the explorer's filters. The asset text is matched as plain text (never as a pattern).
+export function filterChanges(records: readonly ASMChangeRecord[], f: ASMChangeFilter): ASMChangeRecord[] {
+  const needle = f.asset.trim().toLowerCase();
+  return records.filter(
+    (r) =>
+      (f.kind === "" || r.kind === f.kind) &&
+      (f.fromRun <= 0 || r.runId >= f.fromRun) &&
+      (f.toRun <= 0 || r.runId <= f.toRun) &&
+      (needle === "" ||
+        r.asset.toLowerCase().includes(needle) ||
+        r.endpoint.toLowerCase().includes(needle) ||
+        r.text.toLowerCase().includes(needle)),
+  );
+}
+
+// changeStatusLabel is the word the explorer shows next to a record. Only a recorded, concluded removal reads
+// "removed" (or "resolved" for a finding); an unverified or pending record says so and is never "resolved".
+export function changeStatusLabel(r: Pick<ASMChangeRecord, "kind" | "section" | "concluded">): string {
+  if (r.kind === "removed") {
+    if (!r.concluded) return "removal recorded by a run that is not complete (not concluded)";
+    return r.section === "resolved_findings" ? "resolved" : "removed";
+  }
+  if (r.kind === "unverified") {
+    if (r.section === "pending_removal") return "pending removal (still present, not removed)";
+    if (r.section === "pending_resolution") return "pending resolution (still open, not resolved)";
+    return "unverified (absence not proven, not resolved)";
+  }
+  if (r.kind === "inventory")
+    return r.section === "possibly_decommissioned" ? "possibly decommissioned (inventory)" : "shadow IT candidate";
+  return r.kind;
+}
+
+// changesRunsNotice says which runs the explorer has not read: runs beyond the loaded list, and runs of the list whose
+// changes.json is not loaded yet. null: every run of the schedule is read.
+export function changesRunsNotice(listed: number, listLimit: number, fetched: number): string | null {
+  const parts: string[] = [];
+  if (fetched < listed) parts.push(`the changes of ${fetched} of the ${listed} newest runs are loaded`);
+  if (listed >= listLimit) parts.push(`runs older than the ${listed} newest are not listed here`);
+  return parts.length ? `Not every run is read: ${parts.join("; ")}.` : null;
+}
+
 // The coverage outcomes in the server's precedence order (asm.CoverageOutcomes), the fixed order of every count list.
 export const ASM_COVERAGE_OUTCOMES = [
   "failed",

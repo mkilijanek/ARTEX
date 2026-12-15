@@ -47,6 +47,7 @@ export function ScheduleDetail({
   // response can reach the href as markup or as another URL part.
   const apisHref =
     Number.isSafeInteger(id) && id > 0 ? `/system/asm/apis?${new URLSearchParams({ schedule: String(id) })}` : null;
+  const changesHref = idHref("/system/asm/changes", "schedule", id);
 
   const load = React.useCallback(() => {
     api
@@ -119,6 +120,14 @@ export function ScheduleDetail({
                 {" "}
                 <Link className="text-primary underline-offset-4 hover:underline" href={apisHref}>
                   API inventory
+                </Link>
+              </>
+            ) : null}
+            {changesHref ? (
+              <>
+                {" "}
+                <Link className="text-primary underline-offset-4 hover:underline" href={changesHref}>
+                  Changes across runs
                 </Link>
               </>
             ) : null}

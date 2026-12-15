@@ -1,9 +1,13 @@
 import {
   ageText,
+  aggregateChanges,
   authorizationGaps,
+  changeStatusLabel,
+  changesRunsNotice,
   deleteWarning,
   emptyForm,
   enableFailure,
+  filterChanges,
   formatOutcomeCounts,
   formatWhen,
   formFromSchedule,
@@ -16,6 +20,8 @@ import {
   parseStartRun,
   parseStatuses,
   previewText,
+  runChanges,
+  runChangesUnavailable,
   runCounters,
   runDuration,
   runOverview,
@@ -455,4 +461,160 @@ test("idHref links only a positive safe integer id, as a URL object; anything el
     [13],
   ])
     assert.equal(idHref("/system/asm/run", "id", bad), null, String(bad));
+});
+
+// ---- Cross-run change explorer (#513) ----
+
+const xRun = (id, complete, status = complete ? "complete" : "partial") => ({
+  id,
+  schedule_id: 1,
+  task_id: null,
+  conversation_id: null,
+  status,
+  started_at: "2026-12-01T02:00:00Z",
+  finished_at: "2026-12-01T03:00:00Z",
+  window_end: null,
+  complete,
+  owned_prefixes: null,
+  counters: null,
+  stop_reason: "",
+  out_of_window: false,
+  out_of_window_by: "",
+});
+
+const completeDoc = JSON.stringify({
+  initial: false,
+  complete: true,
+  new_assets: ["a.example.test"],
+  removed_assets: ["gone.example.test"],
+  closed_ports: [{ asset: "192.0.2.10", port: 8080, proto: "tcp" }],
+  version_changes: [{ asset: "a.example.test", port: 443, proto: "tcp", from_version: "1", to_version: "2" }],
+  existing_findings: [{ id: "1", asset: "a.example.test", severity: "low", title: "still there" }],
+  resolved_findings: [{ id: "2", asset: "192.0.2.10", severity: "medium", title: "Listing" }],
+  pending_removal: [{ asset: "old.example.test", missed_runs: 1 }],
+  shadow_it_candidates: ["shadow.example.test"],
+});
+
+const partialDoc = JSON.stringify({
+  initial: false,
+  complete: false,
+  new_assets: ["b.example.test"],
+  removed_assets: [],
+  resolved_findings: [],
+  coverage_version: 1,
+  unverified: [
+    { kind: "port", asset: "192.0.2.11", port: 22, proto: "tcp", status: "unverified", reason: "filtered_host" },
+    {
+      kind: "finding",
+      asset: "a.example.test",
+      finding_id: "0123456789abcdef",
+      status: "unverified",
+      reason: "no_target",
+    },
+  ],
+  pending_resolution: [{ id: "0123456789abcdef", asset: "a.example.test", missed_runs: 1 }],
+});
+
+test("runChanges maps sections to kinds, skips existing findings and keeps the asset and endpoint", () => {
+  const r = runChanges(xRun(12, true), completeDoc);
+  assert.equal(r.state, "loaded");
+  const by = (section) => r.records.filter((x) => x.section === section);
+  assert.equal(by("existing_findings").length, 0);
+  assert.equal(by("new_assets")[0].kind, "added");
+  assert.equal(by("removed_assets")[0].kind, "removed");
+  assert.equal(by("resolved_findings")[0].kind, "removed");
+  assert.equal(by("version_changes")[0].kind, "changed");
+  assert.equal(by("pending_removal")[0].kind, "unverified");
+  assert.equal(by("shadow_it_candidates")[0].kind, "inventory");
+  assert.equal(by("closed_ports")[0].asset, "192.0.2.10");
+  assert.equal(by("closed_ports")[0].endpoint, "192.0.2.10 8080/tcp");
+  assert.equal(by("removed_assets")[0].asset, "gone.example.test");
+  assert.ok(r.records.every((x) => x.runId === 12 && x.concluded));
+  assert.equal(changeStatusLabel(by("removed_assets")[0]), "removed");
+  assert.equal(changeStatusLabel(by("resolved_findings")[0]), "resolved");
+});
+
+test("unverified and pending records are never removed or resolved, in any run", () => {
+  for (const [doc, run] of [
+    [partialDoc, xRun(13, false)],
+    [partialDoc, xRun(14, true)],
+    [completeDoc, xRun(12, true)],
+  ]) {
+    for (const rec of runChanges(run, doc).records) {
+      if (!["unverified", "pending_removal", "pending_resolution"].includes(rec.section)) continue;
+      assert.equal(rec.kind, "unverified", rec.section);
+      const label = changeStatusLabel(rec);
+      assert.doesNotMatch(label, /^(removed|resolved)$/, label);
+      assert.match(label, /not (resolved|removed)/, label);
+    }
+  }
+  // A removal listed by a diff that is not complete, or by a run that is not a baseline, is not concluded.
+  const odd = JSON.stringify({ complete: false, removed_assets: ["x.example.test"] });
+  const rec = runChanges(xRun(15, false), odd).records[0];
+  assert.equal(rec.concluded, false);
+  assert.match(changeStatusLabel(rec), /not concluded/);
+  const failedClosed = JSON.stringify({
+    complete: true,
+    coverage_error: "coverage_missing",
+    resolved_findings: [{ id: "9", asset: "y", severity: "low", title: "t" }],
+  });
+  assert.match(changeStatusLabel(runChanges(xRun(16, true), failedClosed).records[0]), /not concluded/);
+});
+
+test("a cut or foreign changes.json is unreadable and an unfetched one unavailable, never empty", () => {
+  const cut = runChanges(xRun(12, true), completeDoc.slice(0, 40), true);
+  assert.equal(cut.state, "unreadable");
+  assert.equal(cut.storedTruncated, true);
+  assert.equal(runChanges(xRun(12, true), "[]").state, "unreadable");
+  const missing = runChangesUnavailable(xRun(11, false, "failed"), "not found");
+  assert.equal(missing.state, "unavailable");
+  assert.equal(missing.error, "not found");
+  assert.equal(runChangesUnavailable(xRun(17, false, "running"), "").state, "not_applicable");
+  assert.equal(runChangesUnavailable(xRun(18, false, "skipped_window"), "").state, "not_applicable");
+});
+
+test("aggregateChanges orders newest run first, then by section, and filterChanges applies every filter", () => {
+  const runs = [runChanges(xRun(12, true), completeDoc), runChanges(xRun(13, false), partialDoc)];
+  const all = aggregateChanges(runs);
+  assert.deepEqual(
+    all.map((r) => `${r.runId} ${r.section}`),
+    [
+      "13 new_assets",
+      "13 pending_resolution",
+      "13 unverified",
+      "13 unverified",
+      "12 new_assets",
+      "12 removed_assets",
+      "12 pending_removal",
+      "12 closed_ports",
+      "12 version_changes",
+      "12 resolved_findings",
+      "12 shadow_it_candidates",
+    ],
+  );
+  // The same records whatever order the runs were loaded in.
+  assert.deepEqual(aggregateChanges([...runs].reverse()), all);
+  const f = { kind: "", asset: "", fromRun: 0, toRun: 0 };
+  assert.equal(filterChanges(all, f).length, all.length);
+  assert.deepEqual(
+    filterChanges(all, { ...f, kind: "removed" }).map((r) => r.section),
+    ["removed_assets", "closed_ports", "resolved_findings"],
+  );
+  assert.ok(filterChanges(all, { ...f, kind: "unverified" }).every((r) => r.kind === "unverified"));
+  assert.deepEqual(
+    filterChanges(all, { ...f, asset: "192.0.2.1" }).map((r) => `${r.runId} ${r.section}`),
+    ["13 unverified", "12 closed_ports", "12 resolved_findings"],
+  );
+  assert.equal(filterChanges(all, { ...f, asset: "8080/TCP" }).length, 1);
+  // Plain text, never a pattern.
+  assert.equal(filterChanges(all, { ...f, asset: ".*" }).length, 0);
+  assert.ok(filterChanges(all, { ...f, fromRun: 13 }).every((r) => r.runId === 13));
+  assert.ok(filterChanges(all, { ...f, toRun: 12 }).every((r) => r.runId === 12));
+  assert.equal(filterChanges(all, { ...f, fromRun: 13, toRun: 12 }).length, 0);
+});
+
+test("changesRunsNotice says which runs are not read", () => {
+  assert.equal(changesRunsNotice(3, 50, 3), null);
+  assert.match(changesRunsNotice(30, 50, 10), /10 of the 30 newest runs/);
+  assert.match(changesRunsNotice(50, 50, 50), /older than the 50 newest/);
 });
