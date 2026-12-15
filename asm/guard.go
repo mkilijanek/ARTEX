@@ -85,6 +85,32 @@ func (n NetResolver) Resolve(ctx context.Context, name string) (Resolution, erro
 	return res, nil
 }
 
+// CNAMEResolver is implemented by a Resolver that can read the CNAME record of a name itself (#480): a name whose own
+// CNAME points to a target that does not exist still exists in DNS (a dangling CNAME), so its not-found answer is not
+// the absence of the name.
+type CNAMEResolver interface {
+	// LookupCNAME returns the target of name's own CNAME record, "" when the name has none. A name that does not
+	// exist is a not-found error.
+	LookupCNAME(ctx context.Context, name string) (string, error)
+}
+
+// LookupCNAME implements CNAMEResolver.
+func (n NetResolver) LookupCNAME(ctx context.Context, name string) (string, error) {
+	r := n.R
+	if r == nil {
+		r = net.DefaultResolver
+	}
+	cn, err := r.LookupCNAME(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	cn = strings.ToLower(strings.TrimSuffix(cn, "."))
+	if cn == strings.ToLower(strings.TrimSuffix(name, ".")) {
+		return "", nil // net.Resolver answers the name itself when it has no CNAME
+	}
+	return cn, nil
+}
+
 // Decision is the outcome of Guard.Check. If Allowed is false, Reason is one
 // of the Reason* constants and no socket may be opened.
 type Decision struct {
@@ -94,6 +120,9 @@ type Decision struct {
 	Reason  string       // machine reason when !Allowed
 	Addrs   []netip.Addr // every address the name resolved to (checked)
 	Checked netip.Addr   // the one address to dial (pinned); zero when !Allowed
+	// ResolveErr is the resolver's error when Reason is ReasonResolveFailed; nil there means the name resolved
+	// without an error to no address (#480: the caller tells a name that does not exist from a failed lookup).
+	ResolveErr error
 }
 
 // DialAddr returns "ip:port" for the pinned address. The caller must dial
@@ -200,7 +229,7 @@ func (g *Guard) Check(ctx context.Context, host string) Decision {
 		}
 		res, err := g.resolver.Resolve(ctx, h)
 		if err != nil || len(res.Addrs) == 0 {
-			d.Class, d.Reason = ClassCandidate, ReasonResolveFailed
+			d.Class, d.Reason, d.ResolveErr = ClassCandidate, ReasonResolveFailed, err
 			return d
 		}
 		if len(res.Addrs) > maxResolvedAddrsPerHit {
