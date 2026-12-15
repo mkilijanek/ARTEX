@@ -201,6 +201,42 @@ func (c *asmCallCov) fail(err error, detail string) {
 	c.set(asm.CoverageFailed, detail)
 }
 
+// asmDNSOutcome is the coverage outcome of one name resolution (#378, #480), the one mapping of the model's
+// asm_dns_query and of the guard's resolution (asm_record_asset, the executor's dns_resolve items):
+//   - addresses or records: ok;
+//   - an authoritative NXDOMAIN (the provider's errASMNoData, a resolver's not-found answer): empty NXDOMAIN, a
+//     qualifying absence;
+//   - no error and no record: empty NODATA when the query asked every family (nodataQualifies: the guard's lookup of
+//     both families, or a record type of its own check), else partial NODATA (an A query says nothing of AAAA);
+//   - a timeout: timeout; SERVFAIL, refused, a network error or anything else: failed. failDetail is their detail.
+//
+// Neither failed nor timeout ever qualifies an absence (ADR 0022 C1, C2).
+func asmDNSOutcome(err error, records int, nodataQualifies bool, failDetail string) (asm.CoverageOutcome, string) {
+	switch {
+	case err == nil && records > 0:
+		return asm.CoverageOK, ""
+	case err == nil && nodataQualifies:
+		return asm.CoverageEmpty, "NODATA"
+	case err == nil:
+		return asm.CoveragePartial, "NODATA"
+	case asmIsNXDOMAIN(err):
+		return asm.CoverageEmpty, "NXDOMAIN"
+	case asmIsTimeout(err):
+		return asm.CoverageTimeout, failDetail
+	}
+	return asm.CoverageFailed, failDetail
+}
+
+// asmIsNXDOMAIN reports whether err is an answer that the name does not exist: the provider's errASMNoData, or a
+// resolver's not-found error that is neither a timeout nor temporary (a SERVFAIL is temporary).
+func asmIsNXDOMAIN(err error) bool {
+	if errors.Is(err, errASMNoData) {
+		return true
+	}
+	var de *net.DNSError
+	return errors.As(err, &de) && de.IsNotFound && !de.IsTimeout && !de.IsTemporary
+}
+
 func asmIsTimeout(err error) bool {
 	var ne net.Error
 	return err != nil && (errors.Is(err, context.DeadlineExceeded) || errors.As(err, &ne) && ne.Timeout())

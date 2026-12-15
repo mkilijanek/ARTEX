@@ -1041,21 +1041,13 @@ func (s *Server) toolASMDNS() actool.CoreTool {
 				defer rel()
 				recs, err := s.asmRT().lookups.DNS(ctx, h, qt)
 				empty := errors.Is(err, errASMNoData)
+				// One mapping with the guard's resolution (asmDNSOutcome, #480). dns_resolve (A, AAAA) is empty only for a
+				// name that does not exist (NXDOMAIN): a name that answers without records of this type still exists, and
+				// this query did not ask for the other family (#378).
+				o, det := asmDNSOutcome(err, len(recs), !ses.cov.is(asm.CheckDNS), asmReasonProvider)
+				ses.cov.set(o, det)
 				if err != nil && !empty {
-					ses.cov.fail(err, asmReasonProvider)
 					return nil, "name=" + h, nil, asmProviderErr(err)
-				}
-				// dns_resolve (A, AAAA) is empty only for a name that does not exist (NXDOMAIN): a name that answers without
-				// records of this type still exists, and this query did not ask for the other family (#378).
-				switch {
-				case empty:
-					ses.cov.set(asm.CoverageEmpty, "NXDOMAIN")
-				case len(recs) > 0:
-					ses.cov.set(asm.CoverageOK, "")
-				case ses.cov.is(asm.CheckDNS):
-					ses.cov.set(asm.CoveragePartial, "NODATA")
-				default:
-					ses.cov.set(asm.CoverageEmpty, "NODATA")
 				}
 				if recs == nil {
 					recs = []string{}
@@ -1290,12 +1282,14 @@ func (s *Server) toolASMRecordAsset() actool.CoreTool {
 			if err := json.Unmarshal(in, &a); err != nil || strings.TrimSpace(a.Host) == "" {
 				return toolErr(refuse(asmReasonBadInput, "host is required"))
 			}
-			return s.asmCall(ctx, "asm_record_asset", true, s.asmRecordAssetCall(ctx, a.Host, a.Source))
+			return s.asmCall(ctx, "asm_record_asset", true, s.asmRecordAssetCall(ctx, a.Host, a.Source, false))
 		})
 }
 
 // asmRecordAssetCall is the gated body of asm_record_asset for one host (run by asmCall).
-func (s *Server) asmRecordAssetCall(ctx context.Context, host, source string) func(ses *asmSession) (map[string]any, string, asmCounters, error) {
+// recheck is set for the executor's re-check of a baseline host (asmBaselineOrigin), which records nothing when the name
+// did not resolve.
+func (s *Server) asmRecordAssetCall(ctx context.Context, host, source string, recheck bool) func(ses *asmSession) (map[string]any, string, asmCounters, error) {
 	return func(ses *asmSession) (map[string]any, string, asmCounters, error) {
 		rt := s.asmRT()
 		opts := []asm.GuardOption{asm.WithClock(rt.clock)}
@@ -1312,12 +1306,16 @@ func (s *Server) asmRecordAssetCall(ctx context.Context, host, source string) fu
 		case asm.ReasonWindowClosed:
 			return nil, detail, nil, refuse(asm.ReasonWindowClosed, "the run window has ended")
 		}
-		// dns_resolve of the name (#378): the guard's one resolution. It cannot tell a name that does not exist from a
-		// failed lookup, so a name that did not resolve is failed, never empty. A name outside the seed domains, or one
-		// that resolves into the control plane, is out of scope for it.
+		// dns_resolve of the name (#378): the guard's one resolution, mapped as asm_dns_query maps it (asmDNSOutcome,
+		// #480): a name that does not exist (NXDOMAIN, or no address of either family) is empty, a failed lookup is
+		// failed or timeout. A name outside the seed domains, or one that resolves into the control plane, is out of
+		// scope for it.
+		resolveOutcome := asm.CoverageOK
 		switch {
 		case d.Reason == asm.ReasonResolveFailed:
-			ses.cov.set(asm.CoverageFailed, asm.ReasonResolveFailed)
+			o, det := asmDNSOutcome(d.ResolveErr, 0, true, asm.ReasonResolveFailed)
+			resolveOutcome = o
+			ses.cov.set(o, det)
 		case d.Reason == asm.ReasonControlPlane:
 			ses.cov.set(asm.CoverageOutOfScope, asm.ReasonControlPlane)
 		case len(d.Addrs) > 0 && (d.Allowed || ses.scope.IsUnderSeed(d.Host)):
@@ -1333,6 +1331,13 @@ func (s *Server) asmRecordAssetCall(ctx context.Context, host, source string) fu
 		}
 		now := rt.clock.Now().UTC()
 		res := map[string]any{"host": d.Host, "ownership": d.Class.Ownership(), "ips": ips, "resolved": d.Reason != asm.ReasonResolveFailed}
+		// A name that does not exist is not an asset of this run (#480): recording it would make a baseline host look
+		// present and never let its qualifying absence count. A baseline host whose re-check failed is not recorded
+		// either: the diff carries it over unchanged, its miss counter neither counted nor reset (ADR 0022 C2).
+		if resolveOutcome == asm.CoverageEmpty || recheck && d.Reason == asm.ReasonResolveFailed {
+			res["recorded"], res["no_such_name"] = false, resolveOutcome == asm.CoverageEmpty
+			return res, detail + " not_recorded=" + string(resolveOutcome), nil, nil
+		}
 		var isNew bool
 		var rec asm.Asset // the asset as recorded, for its durable observation
 		buf, err := s.asmBuf(ctx, ses.run.ID)

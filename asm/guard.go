@@ -94,6 +94,9 @@ type Decision struct {
 	Reason  string       // machine reason when !Allowed
 	Addrs   []netip.Addr // every address the name resolved to (checked)
 	Checked netip.Addr   // the one address to dial (pinned); zero when !Allowed
+	// ResolveErr is the resolver's error when Reason is ReasonResolveFailed; nil there means the name resolved
+	// without an error to no address (#480: the caller tells a name that does not exist from a failed lookup).
+	ResolveErr error
 }
 
 // DialAddr returns "ip:port" for the pinned address. The caller must dial
@@ -200,7 +203,7 @@ func (g *Guard) Check(ctx context.Context, host string) Decision {
 		}
 		res, err := g.resolver.Resolve(ctx, h)
 		if err != nil || len(res.Addrs) == 0 {
-			d.Class, d.Reason = ClassCandidate, ReasonResolveFailed
+			d.Class, d.Reason, d.ResolveErr = ClassCandidate, ReasonResolveFailed, err
 			return d
 		}
 		if len(res.Addrs) > maxResolvedAddrsPerHit {
