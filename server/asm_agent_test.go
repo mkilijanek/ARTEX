@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http/httptest"
 	"net/netip"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -90,9 +92,19 @@ func (f *asmFakeLookups) Origin(_ context.Context, ip netip.Addr) (*asmOriginInf
 }
 
 type asmFakeResolver struct {
-	mu    sync.Mutex
-	names map[string][]string
-	calls []string
+	mu         sync.Mutex
+	names      map[string][]string
+	calls      []string
+	cnames     map[string]string // a name's own CNAME target (#480); none by default
+	cnameCalls []string
+}
+
+// LookupCNAME implements asm.CNAMEResolver: the scripted CNAME of name, "" when it has none.
+func (r *asmFakeResolver) LookupCNAME(_ context.Context, name string) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cnameCalls = append(r.cnameCalls, name)
+	return r.cnames[name], nil
 }
 
 func (r *asmFakeResolver) Resolve(_ context.Context, name string) (asm.Resolution, error) {
@@ -122,6 +134,7 @@ type asmFixture struct {
 	clock  *asmFakeClock
 	sched  *db.ASMSchedule
 	window time.Time
+	dials  *asmDialLog // the default dialer's record (no fixture dials out)
 	// request calls the HTTP API with the operator's bearer token.
 	request func(method, path, body string) *httptest.ResponseRecorder
 }
@@ -133,7 +146,13 @@ func newASMFixture(t *testing.T, limits string) *asmFixture {
 // newASMFixtureWith builds the fixture with a change to the schedule's input (the runner tests need an authorisation).
 func newASMFixtureWith(t *testing.T, limits string, mod func(*db.ASMScheduleInput)) *asmFixture {
 	t.Helper()
-	s, _, request := trafficEvidenceServer(t)
+	return buildASMFixture(t, limits, false, mod)
+}
+
+// buildASMFixture builds the fixture; live gives the server a live service context from New on (the runner needs one).
+func buildASMFixture(t *testing.T, limits string, live bool, mod func(*db.ASMScheduleInput)) *asmFixture {
+	t.Helper()
+	s, _, request := newTrafficEvidenceServer(t, live)
 	pg := s.m.pg
 	if limits == "" {
 		limits = `{"user_agent":"ASM-agent/1.0 (+mailto:soc@asm-t.example)"}`
@@ -162,10 +181,32 @@ func newASMFixtureWith(t *testing.T, limits string, mod func(*db.ASMScheduleInpu
 		"asm-t-brand.example":  {"198.51.100.50"},
 		"hidden.example":       {"203.0.113.99"},
 	}}
+	f.dials = &asmDialLog{}
 	s.asmMu.Lock()
-	s.asmRuntime = &asmRuntime{lookups: f.look, resolver: f.res, clock: f.clock}
+	// No test dials out: the run's deterministic stages scan the owned assets, so every fixture has a dialer that
+	// refuses each connection and records it. The active fixtures replace it with their listeners.
+	s.asmRuntime = &asmRuntime{lookups: f.look, resolver: f.res, clock: f.clock, dial: f.dials.refuse}
 	s.asmMu.Unlock()
 	return f
+}
+
+// asmDialLog records the addresses a fixture was asked to dial and refuses every connection.
+type asmDialLog struct {
+	mu    sync.Mutex
+	addrs []string
+}
+
+func (d *asmDialLog) refuse(_ context.Context, _, addr string) (net.Conn, error) {
+	d.mu.Lock()
+	d.addrs = append(d.addrs, addr)
+	d.mu.Unlock()
+	return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+}
+
+func (d *asmDialLog) list() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.addrs...)
 }
 
 // run creates a running run of the fixture's schedule with its own conversation and returns the tool context.
@@ -921,4 +962,138 @@ func TestASMParallelRecordsKeepEveryAsset(t *testing.T) {
 	if c := parseASMCounters(f.reload(run).Counters); c["tool_calls"] != n || c["assets"] != n {
 		t.Fatalf("counters: %v", c)
 	}
+}
+
+// ---- detached writes and interrupted outcomes (#331 S1) ---------------------------------------------------------
+
+func TestASMLogSurvivesCancelledContext(t *testing.T) {
+	f := newASMFixture(t, "")
+	ctx, run := f.run()
+	ses, err := f.s.asmSessionFor(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cctx, cancel := context.WithCancelCause(ctx)
+	cancel(context.Canceled)
+	f.s.asmLog(cctx, ses, "asm_ct_lookup", "ok after the stop", asmCounters{"active_probes": 1})
+	if got := f.artifact(run, "actions.log"); strings.Count(got, "tool=asm_ct_lookup ok after the stop") != 1 {
+		t.Fatalf("actions.log: %q", got)
+	}
+	if c := parseASMCounters(f.reload(run).Counters); c["active_probes"] != 1 {
+		t.Fatalf("counters: %v", c)
+	}
+}
+
+func TestASMInterruptedStopAndTokenBudget(t *testing.T) {
+	cases := []struct {
+		name   string
+		cancel func(context.CancelCauseFunc, *asmFixture)
+		want   string
+	}{
+		{"operator stop", func(c context.CancelCauseFunc, _ *asmFixture) { c(context.Canceled) }, "interrupted STOPPED"},
+		{"token budget", func(c context.CancelCauseFunc, _ *asmFixture) { c(errASMTokenBudget) }, "interrupted TOKEN_BUDGET"},
+		{"clock past the window", func(c context.CancelCauseFunc, f *asmFixture) {
+			f.clock.set(f.window.Add(time.Second))
+			c(context.Canceled)
+		}, "interrupted WINDOW_CLOSED"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newASMFixture(t, "")
+			ctx, run := f.run()
+			cctx, cancel := context.WithCancelCause(ctx)
+			defer cancel(nil)
+			// A local tool that is cut while it runs: asm_get_context never looks at ctx after the gate, so the cut is
+			// made inside the call through the baseline read, which is not network but is the frame under test.
+			res, err := f.s.asmCall(cctx, "asm_get_context", false, func(*asmSession) (map[string]any, string, asmCounters, error) {
+				tc.cancel(cancel, f)
+				return map[string]any{"ok": true}, "detail", asmCounters{"assets": 2}, nil
+			})
+			if err != nil || res.IsError {
+				t.Fatalf("the model must still get fn's result: %v %v", res, err)
+			}
+			got := f.artifact(run, "actions.log")
+			if strings.Count(got, "tool=asm_get_context "+tc.want+" detail") != 1 {
+				t.Fatalf("actions.log: %q", got)
+			}
+			c := parseASMCounters(f.reload(run).Counters)
+			if c["interrupted"] != 1 || c["assets"] != 2 || c["tool_calls"] != 1 {
+				t.Fatalf("counters: %v", c)
+			}
+		})
+	}
+
+	t.Run("not cancelled is not interrupted", func(t *testing.T) {
+		f := newASMFixture(t, "")
+		ctx, run := f.run()
+		cctx, cancel := context.WithCancelCause(ctx)
+		res, err := f.s.asmCall(cctx, "asm_get_context", false, func(*asmSession) (map[string]any, string, asmCounters, error) {
+			return map[string]any{"ok": true}, "detail", asmCounters{"assets": 1}, nil
+		})
+		cancel(context.Canceled) // after the call returned: too late to matter
+		if err != nil || res.IsError {
+			t.Fatal(res, err)
+		}
+		got := f.artifact(run, "actions.log")
+		if strings.Contains(got, "interrupted") || strings.Count(got, "tool=asm_get_context ok detail") != 1 {
+			t.Fatalf("actions.log: %q", got)
+		}
+		if c := parseASMCounters(f.reload(run).Counters); c["interrupted"] != 0 || c["assets"] != 1 {
+			t.Fatalf("counters: %v", c)
+		}
+	})
+
+	t.Run("cut before the gate", func(t *testing.T) {
+		f := newASMFixture(t, "")
+		ctx, run := f.run()
+		cctx, cancel := context.WithCancelCause(ctx)
+		// The clock is read after the session and right before the gate: the run is cut exactly there.
+		f.s.asmRT().clock = &asmCutClock{asmFakeClock: f.clock, cut: func() { cancel(errASMTokenBudget) }}
+		ran := false
+		res, _ := f.s.asmCall(cctx, "asm_get_context", false, func(*asmSession) (map[string]any, string, asmCounters, error) {
+			ran = true
+			return nil, "", nil, nil
+		})
+		if ran || !res.IsError {
+			t.Fatalf("fn ran after a cut gate: %v %v", ran, res)
+		}
+		got := f.artifact(run, "actions.log")
+		if strings.Count(got, "tool=asm_get_context interrupted TOKEN_BUDGET") != 1 {
+			t.Fatalf("actions.log: %q", got)
+		}
+		if c := parseASMCounters(f.reload(run).Counters); c["interrupted"] != 1 || c["tool_calls"] != 0 {
+			t.Fatalf("counters: %v", c)
+		}
+	})
+}
+
+// asmCutClock runs cut once, on the first reading of the time.
+type asmCutClock struct {
+	*asmFakeClock
+	once sync.Once
+	cut  func()
+}
+
+func (c *asmCutClock) Now() time.Time {
+	c.once.Do(c.cut)
+	return c.asmFakeClock.Now()
+}
+
+func TestASMToolPutsTheToolUseIDInTheContext(t *testing.T) {
+	var got string
+	tool := asmTool("asm_x", "d", objSchema(map[string]any{}), false, func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
+		got = asmToolUseID(ctx)
+		return actool.Result{}, nil
+	})
+	if _, err := tool.Call(context.Background(), json.RawMessage(`{}`), &actool.ToolContext{ToolUseID: "toolu_01"}); err != nil || got != "toolu_01" {
+		t.Fatalf("tool use id %q err %v", got, err)
+	}
+	got = "x"
+	if _, err := tool.Call(context.Background(), json.RawMessage(`{}`), nil); err != nil || got != "" {
+		t.Fatalf("no tool context: %q %v", got, err)
+	}
+	if tool.IsConcurrencySafe(nil) {
+		t.Fatal("concurrent=false builds a concurrent tool")
+	}
+	// Which ASM tools are concurrent is TestASMToolConcurrencyFlags (#337).
 }

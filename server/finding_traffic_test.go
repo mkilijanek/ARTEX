@@ -22,6 +22,14 @@ import (
 
 func trafficEvidenceServer(t *testing.T) (*Server, *db.RecordedFinding, func(string, string, string) *httptest.ResponseRecorder) {
 	t.Helper()
+	return newTrafficEvidenceServer(t, false)
+}
+
+// newTrafficEvidenceServer builds the evidence fixture. With live unset the service context is cancelled before New,
+// so every startup goroutine exits at once. With live set New gets a live service context that the test's cleanup
+// cancels: a test that needs one must not assign s.ctx after New, because startup goroutines read it (#504).
+func newTrafficEvidenceServer(t *testing.T, live bool) (*Server, *db.RecordedFinding, func(string, string, string) *httptest.ResponseRecorder) {
+	t.Helper()
 	m, err := NewManager(t.TempDir(), "", testDSN())
 	if err != nil {
 		t.Fatal(err)
@@ -38,12 +46,23 @@ func trafficEvidenceServer(t *testing.T) (*Server, *db.RecordedFinding, func(str
 	tid, _ := strconv.ParseInt(task.ID, 10, 64)
 	t.Cleanup(func() { m.pg.Exec(`DELETE FROM task_archives WHERE task_id=$1`, tid); m.pg.DeleteTask(tid) })
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	if !live {
+		cancel()
+	}
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
-	s.archiveWG.Wait()
-	// The archive test below replaces the cancelled service context. Wait for
-	// the side-question snapshot writer too before reusing this fixture.
-	<-s.side.done
+	stop := func() {
+		cancel()
+		s.archiveWG.Wait()
+		<-s.side.done
+		s.startWG.Wait()
+	}
+	if live {
+		// Registered before the test's own cleanups, so it runs after them: they still see a live context.
+		t.Cleanup(stop)
+	} else {
+		// Wait for every startup goroutine that reads the s.ctx field, so a test may replace it (#504).
+		stop()
+	}
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)
@@ -246,10 +265,36 @@ func TestFindingTrafficAPIAndExport(t *testing.T) {
 	}
 }
 
+// awaitTaskArchiveJob wakes the live archive worker until the job leaves its queued and active states, and returns it
+// (nil once a restore has consumed the row).
+func awaitTaskArchiveJob(t *testing.T, s *Server, id int64) *db.TaskArchive {
+	t.Helper()
+	deadline := time.Now().Add(time.Minute)
+	for {
+		s.notifyTaskArchiveWorker()
+		job, err := s.m.pg.GetTaskArchive(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job == nil {
+			return nil
+		}
+		switch job.State {
+		case db.ArchiveQueued, db.Archiving, db.RestoreQueued, db.Restoring:
+		default:
+			return job
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("archive job %d still %s", id, job.State)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// The server's own archive worker runs the jobs: the service context is live from New on and never reassigned (#504).
 func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
-	s, f, _ := trafficEvidenceServer(t)
+	s, f, _ := newTrafficEvidenceServer(t, true)
 	ctx := context.Background()
-	s.ctx = ctx
 	body := []byte("evidence without original traffic\x00\xff")
 	seedServerEvidenceFlow(t, s, "original", body)
 	list, err := s.evidenceStore().Bind(ctx, f.FindingID, []db.TrafficRef{{TrafficID: "original", Role: "proof", Note: "keep note"}})
@@ -284,8 +329,8 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	if err = s.m.pg.EditFindingTraffic(ctx, f.FindingID, list.Bindings[0].ID, 1, nil, nil, true, nil); err == nil {
 		t.Fatal("write allowed after archive queued")
 	}
-	if err = s.runOneTaskArchiveJob(); err != nil {
-		t.Fatal(err)
+	if got := awaitTaskArchiveJob(t, s, job.ID); got == nil || got.State != db.ArchiveReady {
+		t.Fatalf("archive job: %+v", got)
 	}
 	if got, _ := s.m.pg.GetFinding(f.FindingID); got != nil {
 		t.Fatal("archive retained hot finding")
@@ -302,10 +347,8 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	}); err != nil {
 		t.Fatal("shared body deleted", err)
 	}
-	if _, err = s.m.pg.QueueTaskArchiveRestore(job.ID); err != nil {
-		t.Fatal(err)
-	}
-	// Force a database error after validated body installation; then retry normally.
+	// Force a database error after validated body installation; then retry normally. The trigger exists before the
+	// restore is queued, so the worker's first attempt meets it.
 	if _, err = s.m.pg.Exec(`CREATE FUNCTION fail_evidence_restore_test() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'restore fixture failure'; END $$`); err != nil {
 		t.Fatal(err)
 	}
@@ -313,8 +356,11 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.m.pg.Exec(`DROP FUNCTION IF EXISTS fail_evidence_restore_test() CASCADE`)
-	if err = s.runOneTaskArchiveJob(); err == nil {
-		t.Fatal("expected restore failure")
+	if _, err = s.m.pg.QueueTaskArchiveRestore(job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := awaitTaskArchiveJob(t, s, job.ID); got == nil || got.State != db.RestoreFailed || got.Error == "" {
+		t.Fatalf("expected restore failure: %+v", got)
 	}
 	if got, _ := s.m.pg.GetFinding(f.FindingID); got != nil {
 		t.Fatal("partial restore")
@@ -325,8 +371,8 @@ func TestFindingTrafficArchiveV3RoundTripAndRetry(t *testing.T) {
 	if _, err = s.m.pg.QueueTaskArchiveRestore(job.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.runOneTaskArchiveJob(); err != nil {
-		t.Fatal(err)
+	if got := awaitTaskArchiveJob(t, s, job.ID); got != nil {
+		t.Fatalf("restore retry: %+v", got)
 	}
 	restored, err := s.m.pg.GetFindingTraffic(ctx, f.FindingID)
 	if err != nil {

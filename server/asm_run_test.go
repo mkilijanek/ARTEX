@@ -4,14 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	actool "github.com/mkilijanek/Norma/tool"
 	"github.com/mkilijanek/artex/asm"
 	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/intercept"
@@ -24,13 +29,13 @@ import (
 func newRunFixture(t *testing.T, mod func(*db.ASMScheduleInput)) *asmFixture {
 	t.Helper()
 	until := time.Date(2027, 6, 1, 0, 0, 0, 0, time.UTC)
-	f := newASMFixtureWith(t, "", func(in *db.ASMScheduleInput) {
+	// The service context is live from New on and never reassigned: startup goroutines read s.ctx (#504).
+	f := buildASMFixture(t, "", true, func(in *db.ASMScheduleInput) {
 		in.RoeID, in.RoeApprover, in.RoeValidUntil = "RoE-2026-7", "J. Doe", &until
 		if mod != nil {
 			mod(in)
 		}
 	})
-	f.s.ctx = context.Background() // the fixture's service context is cancelled at birth
 	f.look.prefixes = []string{"192.0.2.0/24"}
 	f.look.ct = []string{"www.asm-t.example", "cdn.asm-t.example"}
 	pg := f.s.m.pg
@@ -195,8 +200,13 @@ func TestASMRunComplete(t *testing.T) {
 	}
 	var counters map[string]int64
 	_ = json.Unmarshal(run.Counters, &counters)
-	if counters["tool_calls"] != int64(len(asmHappy)+1) || counters["assets"] != 2 || counters["findings"] != 1 || counters["asn_frozen_64500"] != 1 {
-		t.Errorf("counters: %s", run.Counters)
+	// The deterministic stages (ADR 0022 C8) make their calls before the model's, through the same asmCall: every call
+	// is counted once and has its actions.log line, the model's calls among them. Their number depends on the discovery
+	// executor's retry policy (#389), so it is not pinned here. The assets are www (owned), cdn (candidate) and the
+	// seed domain, which discovery resolves and records as an unverified candidate.
+	if lines := int64(strings.Count(f.artifact(run, "actions.log"), " tool=")); counters["tool_calls"] != lines || lines < int64(len(asmHappy)+1) ||
+		counters["assets"] != 3 || counters["findings"] != 1 || counters["asn_frozen_64500"] != 1 || counters[asmCtrLLMStage+asmLLMFinished] != 1 {
+		t.Errorf("counters: %s (actions.log lines %d)", run.Counters, lines)
 	}
 
 	// The task: one per run, named, coverage off, a record (done), and the engine refuses it.
@@ -272,10 +282,14 @@ func TestASMRunPartialFailedAndBaseline(t *testing.T) {
 		t.Fatalf("run 1: %+v", r1)
 	}
 
-	// Run 2: the agent ends without asm_finish_run (out of turns or time): partial, stop no_finish, inventory kept.
+	// Run 2: the window closes during discovery (a deterministic stage is cut): partial, stop window_closed, inventory
+	// kept. (The model ending without asm_finish_run, failing, or being cut by the window no longer makes a run
+	// partial: the run is decided by its deterministic stages, ADR 0022 C8, asm_pipeline_test.go.)
 	f.drive(func(ctx context.Context, _ *db.Conversation) error { return f.callAll(ctx, asmHappy...) })
+	restore := f.windowClosesInDiscovery()
 	r2 := f.mustRun(ASMRunRequest{})
-	if r2.Status != db.ASMRunPartial || r2.Complete || r2.StopReason != "no_finish" {
+	restore()
+	if r2.Status != db.ASMRunPartial || r2.Complete || r2.StopReason != "window_closed" {
 		t.Fatalf("run 2: %+v", r2)
 	}
 	for _, n := range []string{"assets.json", "findings.json", "changes.json", "summary.md", "actions.log"} {
@@ -290,13 +304,21 @@ func TestASMRunPartialFailedAndBaseline(t *testing.T) {
 		t.Errorf("partial run task status %s", task.Status)
 	}
 
-	// Run 3: an error that is not a stop: failed, never a baseline, no finding rows, task failed.
+	// Run 3: failed (the baseline cannot be read; a model error no longer fails a run, ADR 0022 C8): never a baseline,
+	// no finding rows, task failed. The baseline is readable again afterwards.
+	good := f.artifact(r1, "findings.json")
+	if _, err := pg.PutASMRunArtifact(context.Background(), r1.ID, "findings.json", []byte("{not json")); err != nil {
+		t.Fatal(err)
+	}
 	f.drive(func(ctx context.Context, _ *db.Conversation) error {
 		_ = f.callAll(ctx, asmHappy...)
 		return errors.New("provider exploded")
 	})
 	r3 := f.mustRun(ASMRunRequest{})
-	if r3.Status != db.ASMRunFailed || r3.Complete || r3.StopReason != "agent_error" {
+	if _, err := pg.PutASMRunArtifact(context.Background(), r1.ID, "findings.json", []byte(good)); err != nil {
+		t.Fatal(err)
+	}
+	if r3.Status != db.ASMRunFailed || r3.Complete || r3.StopReason != "baseline_unreadable" {
 		t.Fatalf("run 3: %+v", r3)
 	}
 	if task, _ := pg.GetTask(*r3.TaskID); task.Status != "failed" {
@@ -306,8 +328,10 @@ func TestASMRunPartialFailedAndBaseline(t *testing.T) {
 		t.Errorf("a failed run wrote %d finding rows", len(fs))
 	}
 
-	// Run 4: the window closes before asm_finish_run: partial window_closed, and the baseline is still run 1, so
-	// the diff of run 4 is against run 1 and the finding is not resolved by a partial run (the agent records nothing).
+	// Run 4: a run without deterministic stages (the legacy model-only path) whose window closes before
+	// asm_finish_run: partial window_closed, and the baseline is still run 1, so the diff of run 4 is against run 1
+	// and the finding is not resolved by a partial run (the agent records nothing).
+	f.modelOnly()
 	f.drive(func(ctx context.Context, _ *db.Conversation) error {
 		if err := f.callAll(ctx, asmHappy[:2]...); err != nil {
 			return err
@@ -321,6 +345,7 @@ func TestASMRunPartialFailedAndBaseline(t *testing.T) {
 	})
 	r4 := f.mustRun(ASMRunRequest{})
 	f.clock.set(time.Date(2026, 12, 8, 2, 0, 0, 0, time.UTC))
+	f.s.asmRT().pipeline = nil // the deterministic stages again from run 5
 	if r4.Status != db.ASMRunPartial || r4.StopReason != "window_closed" {
 		t.Fatalf("run 4: %+v", r4)
 	}
@@ -386,8 +411,9 @@ func TestASMRunPartialFailedAndBaseline(t *testing.T) {
 	same("run 4 findings", v4.Findings, f.artifact(r1, "findings.json"))
 }
 
-// With no LLM configured the run fails with llm_unavailable and the status is recorded, on the real driver.
-func TestASMRunWithoutLLMFails(t *testing.T) {
+// With no LLM configured the run still runs its deterministic stages and completes on them (ADR 0022 C8): the LLM
+// stage's status is recorded as unavailable, and the run is not active afterwards. On the real driver.
+func TestASMRunWithoutLLMCompletes(t *testing.T) {
 	f := newRunFixture(t, nil)
 	// The server resolves its chat agent from the default LLM profile of the shared database at birth; a profile another
 	// test left there must not leak in, so this test states "no LLM" itself.
@@ -395,14 +421,17 @@ func TestASMRunWithoutLLMFails(t *testing.T) {
 	f.s.chatAgent = nil
 	f.s.cfgMu.Unlock()
 	run := f.mustRun(ASMRunRequest{})
-	if run.Status != db.ASMRunFailed || run.StopReason != "llm_unavailable" || run.Complete {
+	if run.Status != db.ASMRunComplete || run.StopReason != "" || !run.Complete {
 		t.Fatalf("run: %+v", run)
 	}
-	if f.artifact(run, "summary.md") == "" {
-		t.Error("a failed run has no summary.md")
+	if c := parseASMCounters(run.Counters); c[asmCtrLLMStage+asmLLMUnavailable] != 1 || c["discovery_ok"] == 0 {
+		t.Fatalf("counters: %s", run.Counters)
+	}
+	if sum := f.artifact(run, "summary.md"); !strings.Contains(sum, "LLM analysis (optional): unavailable") {
+		t.Errorf("summary.md: %s", sum)
 	}
 	if f.s.asmRT().isActive(run.ID) {
-		t.Error("a failed run is still active in the process")
+		t.Error("a finished run is still active in the process")
 	}
 }
 
@@ -451,9 +480,9 @@ func TestASMRunRetention(t *testing.T) {
 		switch age := len(runs) - 1 - i; {
 		case age >= 3 && len(names) != 0:
 			t.Errorf("run %d (age %d) kept %v", i, age, names)
-		case age == 0 && len(names) != 5:
+		case age == 0 && len(names) != len(db.ASMArtifactNames): // runner runs carry the coverage marker: coverage.json too
 			t.Errorf("newest run lost files: %v", names)
-		case age > 0 && age < 3 && (len(names) != 4 || names["actions.log"]):
+		case age > 0 && age < 3 && (len(names) != len(db.ASMArtifactNames)-1 || names["actions.log"]):
 			t.Errorf("run %d (age %d): %v", i, age, names)
 		}
 	}
@@ -716,5 +745,569 @@ func TestASMLogCap(t *testing.T) {
 	got := b.logBytes()
 	if len(got) > asmLogCap || !b.logCut || !strings.HasSuffix(string(got), asmLogCutMarker) {
 		t.Errorf("log %d bytes, cut %v", len(got), b.logCut)
+	}
+}
+
+// ---- the call ledger, settling and the finalize order (#331 S2) ---------------------------------------------------
+
+// asmLogSink captures the server log of one test.
+type asmLogSink struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (w *asmLogSink) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.Write(p)
+}
+
+func (w *asmLogSink) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.String()
+}
+
+func asmCaptureLog(t *testing.T) *asmLogSink {
+	t.Helper()
+	prev := log.Writer()
+	sink := &asmLogSink{}
+	log.SetOutput(sink)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	return sink
+}
+
+// asmToolUse and asmToolResult are the activity records agent/capture.go writes for a tool call and its result.
+func asmToolUse(id, tool, in string) db.Activity {
+	return db.Activity{Kind: "tool_use", Tool: tool, ToolUseID: id, Summary: tool + " " + in, Detail: in}
+}
+
+func asmToolResult(id, tool string, isErr bool, out string) db.Activity {
+	return db.Activity{Kind: "tool_result", Tool: tool, ToolUseID: id, IsError: isErr, Summary: out, Detail: out}
+}
+
+// toolID calls one tool of the profile as the harness does, with the tool use id in the tool context.
+func (f *asmFixture) toolID(ctx context.Context, id, name, args string) (text string, isErr bool) {
+	for _, tl := range f.s.asmTools() {
+		if tl.Name() == name {
+			res, err := tl.Call(ctx, json.RawMessage(args), &actool.ToolContext{ToolUseID: id})
+			if err != nil {
+				return err.Error(), true
+			}
+			return asmResultText(res), res.IsError
+		}
+	}
+	return "no tool " + name, true
+}
+
+// driveEmit installs a driver that also gets the run's emit, like the chat agent.
+func (f *asmFixture) driveEmit(fn func(ctx context.Context, c *db.Conversation, emit func(db.Activity)) error) {
+	f.s.asmRT().drive = func(ctx context.Context, c *db.Conversation, _ string, _ int, _ time.Duration, emit func(db.Activity)) (string, error) {
+		return "", fn(intercept.WithConvID(ctx, c.ID), c, emit)
+	}
+}
+
+// shortWindow puts the fixture's clock d before the end of the schedule's window, so a run started now has d left.
+func (f *asmFixture) shortWindow(d time.Duration) {
+	f.clock.set(time.Date(2026, 12, 8, 5, 0, 0, 0, time.UTC).Add(-d))
+}
+
+func (f *asmFixture) ledgerFor(ctx context.Context, c *db.Conversation) *asmLedger {
+	run, err := f.s.m.pg.ASMRunForConversation(context.WithoutCancel(ctx), c.ID)
+	if err != nil {
+		return nil
+	}
+	return f.s.asmRT().ledgerOf(run.ID)
+}
+
+func (l *asmLedger) state() (inflight int, settling bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.inflight, l.settling
+}
+
+// asmWaitFor polls cond until it holds or the time is up.
+func asmWaitFor(d time.Duration, cond func() bool) bool {
+	end := time.Now().Add(d)
+	for time.Now().Before(end) {
+		if cond() {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return cond()
+}
+
+func asmLines(text, substr string) int {
+	n := 0
+	for _, l := range strings.Split(text, "\n") {
+		if strings.Contains(l, substr) {
+			n++
+		}
+	}
+	return n
+}
+
+// asmErrorResults is the set of tool use ids whose tool_result activity in the conversation is an error.
+func (f *asmFixture) asmErrorResults(convID int64) map[string]bool {
+	f.t.Helper()
+	acts, _, err := f.s.m.pg.ConvActivityList(convID, 0, 1000)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	out := map[string]bool{}
+	for _, a := range acts {
+		if a.Kind == "tool_result" && a.IsError && a.ToolUseID != "" {
+			out[a.ToolUseID] = true
+		}
+	}
+	return out
+}
+
+// AC7: calls the harness answered with an error after the deadline, that never entered asmCall, each get one line
+// "interrupted WINDOW_CLOSED not_started"; a record seen twice counts once; a tool_use without an id has no entry.
+func TestASMInterruptedQueuedCallsAreLogged(t *testing.T) {
+	logs := asmCaptureLog(t)
+	f := newRunFixture(t, nil)
+	f.shortWindow(2 * time.Second)
+	f.modelOnly() // the subject is the model's own calls at the window's end
+	var convID int64
+	f.driveEmit(func(ctx context.Context, c *db.Conversation, emit func(db.Activity)) error {
+		convID = c.ID
+		emit(asmToolUse("toolu_rec", "asm_record_asset", `{"host":"www.asm-t.example"}`))
+		text, isErr := f.toolID(ctx, "toolu_rec", "asm_record_asset", `{"host":"www.asm-t.example"}`)
+		emit(asmToolResult("toolu_rec", "asm_record_asset", isErr, text))
+		emit(asmToolUse("toolu_q1", "asm_port_scan", `{"host":"www.asm-t.example"}`))
+		emit(asmToolUse("toolu_q1", "asm_port_scan", `{"host":"www.asm-t.example"}`)) // the same record twice
+		emit(asmToolUse("toolu_q2", "asm_dns_query", `{"name":"cdn.asm-t.example"}`))
+		emit(asmToolUse("toolu_q3", "asm_tls_inspect", `{"host":"www.asm-t.example"}`))
+		emit(asmToolUse("", "asm_port_scan", `{"host":"www.asm-t.example"}`)) // no id: no ledger entry
+		emit(asmToolUse("toolu_other", "Bash", `{"command":"true"}`))         // not an ASM tool
+		<-ctx.Done()
+		const interrupted = "tool execution interrupted"
+		emit(asmToolResult("toolu_q1", "asm_port_scan", true, interrupted))
+		emit(asmToolResult("toolu_q1", "asm_port_scan", true, interrupted)) // twice
+		emit(asmToolResult("toolu_q2", "asm_dns_query", true, interrupted))
+		emit(asmToolResult("", "asm_port_scan", true, interrupted))
+		emit(asmToolResult("toolu_other", "Bash", true, interrupted))
+		// The harness can still run a call after its synthetic result: with the run's context done it does not start.
+		text, isErr = f.toolID(ctx, "toolu_q3", "asm_tls_inspect", `{"host":"www.asm-t.example"}`)
+		emit(asmToolResult("toolu_q3", "asm_tls_inspect", isErr, text))
+		if !isErr {
+			return errors.New("asm_tls_inspect ran after the deadline")
+		}
+		return ctx.Err()
+	})
+	run := f.mustRun(ASMRunRequest{})
+	if run.Status != db.ASMRunPartial || run.StopReason != "window_closed" {
+		t.Fatalf("run: %s %s", run.Status, run.StopReason)
+	}
+	got := f.artifact(run, "actions.log")
+	for _, want := range []string{
+		"tool=asm_port_scan interrupted WINDOW_CLOSED not_started host=www.asm-t.example",
+		"tool=asm_dns_query interrupted WINDOW_CLOSED not_started host=cdn.asm-t.example",
+		"tool=asm_tls_inspect interrupted WINDOW_CLOSED not_started host=www.asm-t.example",
+	} {
+		if asmLines(got, want) != 1 {
+			t.Errorf("want one line %q in actions.log:\n%s", want, got)
+		}
+	}
+	if n := asmLines(got, "not_started"); n != 3 {
+		t.Errorf("%d not_started lines, want 3:\n%s", n, got)
+	}
+	c := parseASMCounters(run.Counters)
+	if c["interrupted"] != 3 || c["interrupted_not_started"] != 3 || int(c["interrupted"]) != asmLines(got, " interrupted ") {
+		t.Errorf("counters %v, actions.log:\n%s", c, got)
+	}
+	// One interrupted line per interrupted ASM tool_result of the conversation that has an id.
+	asmErr := 0
+	for id := range f.asmErrorResults(convID) {
+		if strings.HasPrefix(id, "toolu_q") {
+			asmErr++
+		}
+	}
+	if asmErr != asmLines(got, " interrupted ") {
+		t.Errorf("%d interrupted tool results, %d interrupted lines", asmErr, asmLines(got, " interrupted "))
+	}
+	if sum := f.artifact(run, "summary.md"); !strings.Contains(sum, "- Interrupted at window close: 3 tool calls (3 never started)\n") {
+		t.Errorf("summary.md:\n%s", sum)
+	}
+	if strings.Contains(logs.String(), "counters: context deadline exceeded") {
+		t.Errorf("server log: %s", logs.String())
+	}
+}
+
+// AC7: twelve scans running in parallel are cut at the deadline, one queued call never starts and one queued call
+// tries to start after settling began; every call is counted exactly once.
+func TestASMInterruptedParallelScansCountedOnce(t *testing.T) {
+	logs := asmCaptureLog(t)
+	f := newRunFixture(t, nil)
+	f.shortWindow(3 * time.Second)
+	f.modelOnly() // the subject is the model's own calls at the window's end
+	const scans = 12
+	var dials atomic.Int32
+	f.s.asmRT().dial = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		dials.Add(1)
+		<-ctx.Done() // in flight until the run's deadline
+		return nil, ctx.Err()
+	}
+	var late sync.WaitGroup
+	t.Cleanup(late.Wait)
+	scan := `{"host":"www.asm-t.example"}`
+	f.driveEmit(func(ctx context.Context, c *db.Conversation, emit func(db.Activity)) error {
+		if text, isErr := f.toolID(ctx, "toolu_rec", "asm_record_asset", scan); isErr {
+			return errors.New(text)
+		}
+		for i := range scans {
+			emit(asmToolUse(fmt.Sprintf("toolu_s%d", i), "asm_port_scan", scan))
+		}
+		emit(asmToolUse("toolu_q0", "asm_port_scan", scan))
+		emit(asmToolUse("toolu_q1", "asm_port_scan", scan))
+		var wg sync.WaitGroup
+		for i := range scans {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				id := fmt.Sprintf("toolu_s%d", i)
+				text, isErr := f.toolID(ctx, id, "asm_port_scan", scan)
+				emit(asmToolResult(id, "asm_port_scan", isErr, text))
+			}()
+		}
+		led := f.ledgerFor(ctx, c)
+		if led == nil || !asmWaitFor(2*time.Second, func() bool { n, _ := led.state(); return n == scans }) {
+			return errors.New("the scans did not all start before the deadline")
+		}
+		<-ctx.Done()
+		wg.Wait()
+		emit(asmToolResult("toolu_q0", "asm_port_scan", true, "tool execution interrupted"))
+		emit(asmToolResult("toolu_q1", "asm_port_scan", true, "tool execution interrupted"))
+		// q1 enters asmCall once settling began: it is not logged again.
+		late.Add(1)
+		go func() {
+			defer late.Done()
+			if !asmWaitFor(5*time.Second, func() bool { _, s := led.state(); return s }) {
+				return
+			}
+			_, _ = f.toolID(context.WithoutCancel(ctx), "toolu_q1", "asm_port_scan", scan)
+		}()
+		return ctx.Err()
+	})
+	run := f.mustRun(ASMRunRequest{})
+	late.Wait()
+	if dials.Load() == 0 {
+		t.Fatal("no scan dialled")
+	}
+	got := f.artifact(f.reload(run), "actions.log")
+	run = f.reload(run)
+	if n := asmLines(got, "tool=asm_port_scan interrupted WINDOW_CLOSED host="); n != scans {
+		t.Errorf("%d cut scans, want %d:\n%s", n, scans, got)
+	}
+	if n := asmLines(got, "tool=asm_port_scan interrupted WINDOW_CLOSED not_started"); n != 2 {
+		t.Errorf("%d not-started scans, want 2:\n%s", n, got)
+	}
+	if n := asmLines(got, "tool=asm_port_scan"); n != scans+2 {
+		t.Errorf("%d asm_port_scan lines, want exactly one per call (%d):\n%s", n, scans+2, got)
+	}
+	c := parseASMCounters(run.Counters)
+	if c["interrupted"] != scans+2 || c["interrupted_not_started"] != 2 || int(c["interrupted"]) != asmLines(got, " interrupted ") {
+		t.Errorf("counters %v", c)
+	}
+	if c["tool_calls"] != scans+1 { // the record and the twelve scans; the late call took nothing
+		t.Errorf("tool_calls %d", c["tool_calls"])
+	}
+	if n := strings.Count(logs.String(), "late tool result after finalize: tool=asm_port_scan not started"); n != 1 {
+		t.Errorf("late call logged %d times:\n%s", n, logs.String())
+	}
+	if strings.Contains(logs.String(), "counters: context deadline exceeded") {
+		t.Errorf("server log: %s", logs.String())
+	}
+}
+
+// AC9: the interrupted line is in summary.md when interrupted > 0, and the summary is unchanged otherwise.
+func TestASMInterruptedSummaryLine(t *testing.T) {
+	ses := &asmSession{run: &db.ASMRun{ID: 7}, sched: &db.ASMSchedule{Name: "s", SummaryLanguage: "en"}}
+	now := time.Date(2026, 12, 8, 5, 0, 0, 0, time.UTC)
+	base := asmSummary(ses, db.ASMRunPartial, "window_closed", now, true, asm.Result{}, asmCounters{"tool_calls": 4}, "n", nil)
+	zero := asmSummary(ses, db.ASMRunPartial, "window_closed", now, true, asm.Result{}, asmCounters{"tool_calls": 4, "interrupted": 0, "interrupted_not_started": 0}, "n", nil)
+	if base != zero || strings.Contains(base, "Interrupted") {
+		t.Fatalf("summary changed with no interruption:\n%s\n---\n%s", base, zero)
+	}
+	got := asmSummary(ses, db.ASMRunPartial, "window_closed", now, true, asm.Result{}, asmCounters{"tool_calls": 4, "interrupted": 5, "interrupted_not_started": 2}, "n", nil)
+	want := "- Tool calls: 4, refusals: 0\n- Interrupted at window close: 5 tool calls (2 never started)\n"
+	if !strings.Contains(got, want) || strings.Replace(got, "- Interrupted at window close: 5 tool calls (2 never started)\n", "", 1) != base {
+		t.Fatalf("summary:\n%s", got)
+	}
+}
+
+// asmHoldDial is a dialer that ignores cancellation: it returns only when released.
+type asmHoldDial struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func newASMHoldDial() *asmHoldDial {
+	return &asmHoldDial{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (h *asmHoldDial) dial(context.Context, string, string) (net.Conn, error) {
+	h.once.Do(func() { close(h.entered) })
+	<-h.release
+	return nil, errors.New("connection refused")
+}
+
+// asmHeldScan drives a run whose one scan is in a dial that ignores cancellation when the deadline passes; the driver
+// returns at the deadline, as the harness does, and the scan goes on in its own goroutine.
+func asmHeldScan(t *testing.T, f *asmFixture, h *asmHoldDial, done *sync.WaitGroup) {
+	f.s.asmRT().dial = h.dial
+	f.s.asmRT().connectTimeout = time.Minute
+	scan := `{"host":"www.asm-t.example"}`
+	f.driveEmit(func(ctx context.Context, c *db.Conversation, emit func(db.Activity)) error {
+		if text, isErr := f.toolID(ctx, "toolu_rec", "asm_record_asset", scan); isErr {
+			return errors.New(text)
+		}
+		emit(asmToolUse("toolu_scan", "asm_port_scan", scan))
+		done.Add(1)
+		go func() {
+			defer done.Done()
+			text, isErr := f.toolID(ctx, "toolu_scan", "asm_port_scan", scan)
+			emit(asmToolResult("toolu_scan", "asm_port_scan", isErr, text))
+		}()
+		<-h.entered
+		<-ctx.Done()
+		return ctx.Err()
+	})
+}
+
+// AC10: the run's end waits for a call still running, so its line and counters are in what asmFinalize stores; a write
+// in progress when settling starts is fully counted, and a write after settling is fully late.
+func TestASMFinalizeWaitsForInflightCalls(t *testing.T) {
+	t.Run("waits for the call", func(t *testing.T) {
+		f := newRunFixture(t, nil)
+		f.shortWindow(2 * time.Second)
+		f.modelOnly() // the subject is the model's call in flight (the pipeline's: TestASMPipelineFinalizeBoundsAHeldScan)
+		f.s.asmRT().settleGrace = 20 * time.Second
+		h := newASMHoldDial()
+		var scans sync.WaitGroup
+		asmHeldScan(t, f, h, &scans)
+		run, err := f.start(ASMRunRequest{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-h.entered
+		// Release the dial once the run's end is settling, that is, waiting for the scan.
+		if !asmWaitFor(10*time.Second, func() bool {
+			led := f.s.asmRT().ledgerOf(run.ID)
+			if led == nil {
+				return false
+			}
+			_, s := led.state()
+			return s
+		}) {
+			t.Fatal("the run's end did not start settling")
+		}
+		close(h.release)
+		run = f.runDone(run)
+		scans.Wait()
+		stored, err := f.s.m.pg.GetASMRunArtifact(context.Background(), run.ID, "actions.log")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if asmLines(string(stored.Content), "tool=asm_port_scan interrupted WINDOW_CLOSED host=") != 1 {
+			t.Fatalf("actions.log:\n%s", stored.Content)
+		}
+		if c := parseASMCounters(run.Counters); c["interrupted"] != 1 || c["interrupted_not_started"] != 0 {
+			t.Fatalf("counters %v", c)
+		}
+		if sum := f.artifact(run, "summary.md"); !strings.Contains(sum, "- Interrupted at window close: 1 tool calls (0 never started)\n") {
+			t.Fatalf("summary.md:\n%s", sum)
+		}
+	})
+
+	t.Run("write in progress when settling starts", func(t *testing.T) {
+		logs := asmCaptureLog(t)
+		f := newASMFixture(t, "")
+		ctx, run := f.run()
+		ses, err := f.s.asmSessionFor(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		led := f.s.asmRT().openLedger(run.ID)
+		buf, err := f.s.asmBuf(ctx, run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf.mu.Lock() // the write below stops inside, holding the ledger
+		wrote := make(chan struct{})
+		go func() {
+			defer close(wrote)
+			f.s.asmLog(ctx, ses, "asm_dns_query", "ok in progress", asmCounters{"active_probes": 1})
+		}()
+		if !asmWaitFor(5*time.Second, func() bool {
+			if led.mu.TryLock() {
+				led.mu.Unlock()
+				return false
+			}
+			return true
+		}) {
+			t.Fatal("the write did not start")
+		}
+		dctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		settled := make(chan struct{})
+		go func() {
+			defer close(settled)
+			f.s.asmSettleCalls(context.Background(), run, dctx)
+		}()
+		time.Sleep(50 * time.Millisecond)
+		buf.mu.Unlock()
+		<-wrote
+		<-settled
+		got := f.artifact(run, "actions.log")
+		if asmLines(got, "tool=asm_dns_query ok in progress") != 1 {
+			t.Fatalf("the write in progress was not fully done: %q", got)
+		}
+		if c := parseASMCounters(f.reload(run).Counters); c["active_probes"] != 1 {
+			t.Fatalf("counters %v", c)
+		}
+		// After settling, a write is late: no line, no counter, one server log line.
+		f.s.asmLog(ctx, ses, "asm_dns_query", "ok too late", asmCounters{"active_probes": 1})
+		if got := f.artifact(run, "actions.log"); strings.Contains(got, "too late") {
+			t.Fatalf("a late write reached actions.log: %q", got)
+		}
+		if c := parseASMCounters(f.reload(run).Counters); c["active_probes"] != 1 {
+			t.Fatalf("a late write changed the counters: %v", c)
+		}
+		if n := strings.Count(logs.String(), fmt.Sprintf("[asm] run=%d late tool result after finalize: tool=asm_dns_query ok too late", run.ID)); n != 1 {
+			t.Fatalf("server log:\n%s", logs.String())
+		}
+	})
+}
+
+// AC10: a call that returns after the grace and after asmDropBuf changes neither the stored counters nor the stored
+// actions.log, and leaves one server log line.
+func TestASMLateCallAfterDropBuf(t *testing.T) {
+	logs := asmCaptureLog(t)
+	f := newRunFixture(t, nil)
+	f.shortWindow(2 * time.Second)
+	f.modelOnly() // the subject is the model's own call at the window's end
+	f.s.asmRT().settleGrace = 200 * time.Millisecond
+	h := newASMHoldDial()
+	var scans sync.WaitGroup
+	asmHeldScan(t, f, h, &scans)
+	run := f.mustRun(ASMRunRequest{})
+	if run.Status != db.ASMRunPartial {
+		t.Fatalf("run %s %s", run.Status, run.StopReason)
+	}
+	read := func() (string, string, json.RawMessage) {
+		lg, err := f.s.m.pg.GetASMRunArtifact(context.Background(), run.ID, "actions.log")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum, err := f.s.m.pg.GetASMRunArtifact(context.Background(), run.ID, "summary.md")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(lg.Content), string(sum.Content), f.reload(run).Counters
+	}
+	log0, sum0, c0 := read()
+	if f.s.asmRT().ledgerOf(run.ID) == nil || !f.s.asmRT().ledgerOf(run.ID).dropped.Load() {
+		t.Fatal("the run's ledger was not closed when its buffer was dropped")
+	}
+	close(h.release) // the scan returns after the run's end
+	scans.Wait()
+	log1, sum1, c1 := read()
+	if log1 != log0 || sum1 != sum0 || string(c1) != string(c0) {
+		t.Fatalf("a late call changed the stored run:\n%s\n%s\n%s -> %s", log0, log1, c0, c1)
+	}
+	if strings.Contains(log1, "tool=asm_port_scan") {
+		t.Fatalf("the late scan is in actions.log:\n%s", log1)
+	}
+	if n := strings.Count(logs.String(), fmt.Sprintf("[asm] run=%d late tool result after finalize: tool=asm_port_scan", run.ID)); n != 1 {
+		t.Fatalf("server log:\n%s", logs.String())
+	}
+	if strings.Contains(logs.String(), "counters: context deadline exceeded") {
+		t.Errorf("server log: %s", logs.String())
+	}
+}
+
+// AC10b: when asm_finish_run already ended the run, settling writes no line and no counter, only server log lines.
+//
+// The window is generous (asmSettleTestWindow of real time), so the calls before asm_finish_run never race it under load
+// (#445). Once the run is finished, the driver ends the window itself instead of waiting for it: the run's clock is moved
+// to the window's end and the run's context is cancelled with the cause the deadline would give (DeadlineExceeded), so
+// the settle sees exactly the window end. The test still waits for the settle (the run's goroutine) and fails if it does
+// not happen, or happens with another reason or twice.
+func TestASMSettleAfterModelFinished(t *testing.T) {
+	logs := asmCaptureLog(t)
+	f := newRunFixture(t, nil)
+	f.shortWindow(asmSettleTestWindow)
+	f.modelOnly() // the subject is the model's own call at the window's end
+	f.driveEmit(func(ctx context.Context, c *db.Conversation, emit func(db.Activity)) error {
+		if err := f.callAll(ctx, asmHappy...); err != nil {
+			return err
+		}
+		emit(asmToolUse("toolu_q", "asm_port_scan", `{"host":"www.asm-t.example"}`))
+		if text, isErr := f.toolID(ctx, "toolu_fin", "asm_finish_run", `{"summary":"done"}`); isErr {
+			return errors.New(text)
+		}
+		// The window ends now: on the run's clock, and as the deadline of the run's context.
+		f.clock.set(time.Date(2026, 12, 8, 5, 0, 0, 0, time.UTC))
+		acct := asmTokensFrom(ctx)
+		if acct == nil || acct.cancel == nil {
+			return errors.New("the run's context has no cancel")
+		}
+		acct.cancel(context.DeadlineExceeded)
+		<-ctx.Done()
+		emit(asmToolResult("toolu_q", "asm_port_scan", true, "tool execution interrupted"))
+		return ctx.Err()
+	})
+	run := f.mustRun(ASMRunRequest{})
+	if run.Status != db.ASMRunComplete {
+		t.Fatalf("run %s %s", run.Status, run.StopReason)
+	}
+	got := f.artifact(run, "actions.log")
+	if strings.Contains(got, "not_started") || strings.Contains(got, "interrupted") {
+		t.Fatalf("actions.log of a finished run:\n%s", got)
+	}
+	c := parseASMCounters(run.Counters)
+	if c["interrupted"] != 0 || c["interrupted_not_started"] != 0 {
+		t.Fatalf("counters %v", c)
+	}
+	if sum := f.artifact(run, "summary.md"); strings.Contains(sum, "Interrupted") {
+		t.Fatalf("summary.md:\n%s", sum)
+	}
+	if n := strings.Count(logs.String(), fmt.Sprintf("[asm] run=%d late tool result after finalize: tool=asm_port_scan interrupted WINDOW_CLOSED not_started host=www.asm-t.example", run.ID)); n != 1 {
+		t.Fatalf("server log:\n%s", logs.String())
+	}
+}
+
+// asmSettleTestWindow is the real time a settle test's run has before its window ends: generous, so that the calls
+// made before the test ends the window itself never race it on a loaded host.
+const asmSettleTestWindow = 2 * time.Minute
+
+// Settling runs once: a second call (a retry of the run's end) adds no line and no counter.
+func TestASMSettleIsIdempotent(t *testing.T) {
+	f := newASMFixture(t, "")
+	_, run := f.run()
+	led := f.s.asmRT().openLedger(run.ID)
+	led.note(asmToolUse("toolu_a", "asm_ct_lookup", `{"domain":"asm-t.example"}`), false)
+	led.note(asmToolUse("", "asm_ct_lookup", `{"domain":"asm-t.example"}`), false) // no id: no entry
+	led.note(asmToolResult("toolu_a", "asm_ct_lookup", true, "interrupted"), true)
+	led.note(asmToolResult("", "asm_ct_lookup", true, "interrupted"), true)
+	if len(led.requested) != 1 || len(led.errAfterDone) != 1 {
+		t.Fatalf("ledger %v %v", led.requested, led.errAfterDone)
+	}
+	dctx, cancel := context.WithCancelCause(context.Background())
+	cancel(errASMTokenBudget)
+	for range 2 {
+		f.s.asmSettleCalls(context.Background(), run, dctx)
+	}
+	got := f.artifact(run, "actions.log")
+	if asmLines(got, "tool=asm_ct_lookup interrupted TOKEN_BUDGET not_started host=asm-t.example") != 1 || asmLines(got, "not_started") != 1 {
+		t.Fatalf("actions.log:\n%s", got)
+	}
+	if c := parseASMCounters(f.reload(run).Counters); c["interrupted"] != 1 || c["interrupted_not_started"] != 1 {
+		t.Fatalf("counters %v", c)
 	}
 }

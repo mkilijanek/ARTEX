@@ -115,10 +115,12 @@ export function normalizeAsset(p) {
   return s;
 }
 
-const REF = /["'`(]((?:\/?_next\/|\.next\/)?static\/(?:chunks|media)\/[^"'`)\s\\,\]]+?\.(?:js|css|woff2?|ttf|otf|ts))["'`)]/g;
-const ARRAY = /\[\s*(?:"[^"\]]*"\s*,?\s*)+\]/g;
+// Require explicit comma separators; disallow escaped or nested bracket literals in load arrays.
+// Ambiguous expressions are not treated as load groups. No optional repeated string/space pattern.
+const REF = /["'`(]((?:\/?_next\/|\.next\/)?static\/(?:chunks|media)\/[^"'\`)\s\\,\]]+?\.(?:js|css|woff2?|ttf|otf|ts)|\/?fonts\/pdf\/[A-Za-z0-9._-]+\.(?:ttf|otf|woff2?))["'`)]/g;
+const ARRAY = /\[\s*"[^"\\[\]]*"(?:\s*,\s*"[^"\\[\]]*")*\s*,?\s*\]/g;
 
-/** Extracts the load groups of one emitted file; an array of chunk paths (plus a worker bootstrap right before it) loads together. */
+/** Extracts literal load groups; scan covered ranges in order rather than rescanning them for each reference. */
 export function loadGroups(holder, text, known) {
   const groups = [];
   const covered = [];
@@ -132,7 +134,11 @@ export function loadGroups(holder, text, known) {
     add(before ? [before[1], ...lits] : lits);
     covered.push([before ? a.index - before[0].length : a.index, a.index + a[0].length]);
   }
-  for (const r of text.matchAll(REF)) if (!covered.some(([s, e]) => r.index >= s && r.index < e)) add([r[1]]);
+  let i = 0;
+  for (const r of text.matchAll(REF)) {
+    while (i < covered.length && covered[i][1] <= r.index) i++;
+    if (i === covered.length || r.index < covered[i][0]) add([r[1]]);
+  }
   return groups;
 }
 
@@ -141,7 +147,7 @@ export function collectBuild(outDir = out, nextDir = join(root, ".next"), marker
   const files = {};
   const texts = {};
   const eager = new Set();
-  const anyRef = /(?:\/?_next\/|\.next\/)?static\/(?:chunks|media)\/[^"'`)\s\\,\]<>]+?\.(?:js|css|woff2?|ttf|otf)/g;
+  const anyRef = /\/?fonts\/pdf\/[A-Za-z0-9._-]+\.(?:ttf|otf|woff2?)|(?:\/?_next\/|\.next\/)?static\/(?:chunks|media)\/[^"'`)\s\\,\]<>]+?\.(?:js|css|woff2?|ttf|otf)/g;
   const walkAll = (d) => {
     for (const e of readdirSync(join(outDir, d), { withFileTypes: true })) {
       const rel = d ? `${d}/${e.name}` : e.name;
@@ -169,7 +175,8 @@ export function collectBuild(outDir = out, nextDir = join(root, ".next"), marker
  * anchors: [path] }. Returns { active, notes, pdfJs, pdfFonts, pdfJsGzip, pdfFontBytes }; inactive means nothing is excepted.
  */
 export function classify(model, cfg) {
-  const none = (notes) => ({ active: false, notes, pdfJs: [], pdfFonts: [], unattributedFonts: [], pdfJsGzip: 0, pdfFontBytes: 0 });
+  const reservedFonts = Object.keys(model.files).filter((p) => p.startsWith("fonts/pdf/") && model.files[p].kind === "font").sort();
+  const none = (notes) => ({ active: false, notes, pdfJs: [], pdfFonts: [], reservedFonts, unattributedFonts: [], ordinaryWorkerJs: [], pdfJsGzip: 0, pdfFontBytes: 0 });
   if (!cfg) return none(["exception config absent"]);
   const anchors = [...new Set(model.anchors ?? [])].filter((a) => model.files[a]);
   if (anchors.length === 0) return none(["approved PDF module not found in the build"]);
@@ -199,13 +206,17 @@ export function classify(model, cfg) {
   // Exactly one loader outside the PDF set may load the anchor. Several unrelated holders mean the anchor chunk is shared.
   const loaders = [...new Set(model.groups.filter((g) => g.members.includes(anchor) && !S.has(g.holder)).map((g) => g.holder))];
   if (loaders.length !== 1) return none([`PDF entry chunk ${anchor} is loaded by ${loaders.length} chunks outside the PDF set (${loaders.join(", ")}): shared or unreachable, nothing is excepted`]);
+  // Entry-loader siblings excluded as shared/eager remain ordinary; the browser can request these
+  // on the PDF choice, but their bytes are never subtracted from the ordinary budget.
+  const ordinaryWorkerJs = [...new Set(model.groups.filter((g) => g.members.includes(anchor) || S.has(g.holder)).flatMap((g) => g.members))]
+    .filter((p) => !S.has(p) && model.files[p].kind === "js").sort();
   const pdfJs = [...S].filter((p) => model.files[p].kind === "js").sort();
   const pdfFonts = [...S].filter((p) => model.files[p].kind === "font").sort();
   // Fonts have no ordinary bucket in the baseline, so a deployed font that is neither eager nor referenced by a stylesheet
   // and that the graph cannot attribute to the PDF set still counts toward the PDF font cap (fail closed).
   const cssHeld = new Set(model.groups.filter((g) => model.files[g.holder]?.kind === "css").flatMap((g) => g.members));
   const unattributedFonts = Object.keys(model.files)
-    .filter((p) => model.files[p].kind === "font" && !S.has(p) && !eager.has(p) && !cssHeld.has(p))
+    .filter((p) => model.files[p].kind === "font" && !S.has(p) && (reservedFonts.includes(p) || (!eager.has(p) && !cssHeld.has(p))))
     .sort();
   const raw = (list) => list.reduce((n, p) => n + model.files[p].raw, 0);
   return {
@@ -213,6 +224,8 @@ export function classify(model, cfg) {
     notes: [`approved PDF module anchored in ${anchor}, loaded by ${loaders[0]}`],
     pdfJs,
     pdfFonts,
+    reservedFonts,
+    ordinaryWorkerJs,
     unattributedFonts,
     pdfJsGzip: pdfJs.reduce((n, p) => n + model.files[p].gzip, 0),
     pdfFontBytes: raw(pdfFonts) + raw(unattributedFonts),
@@ -234,7 +247,7 @@ export function compareWithException(base, cur, cls) {
 /** Browser request validation: a scenario that did not choose PDF may not request any PDF-exclusive asset. */
 export function validateRequests(cls, requested, { allowPdf = false } = {}) {
   if (allowPdf) return [];
-  const pdf = new Set([...cls.pdfJs, ...cls.pdfFonts]);
+  const pdf = new Set([...cls.pdfJs, ...cls.pdfFonts, ...(cls.reservedFonts ?? [])]);
   return [...new Set(requested.map(normalizeAsset))].filter((p) => pdf.has(p)).map((p) => `PDF asset requested outside the PDF choice: ${p}`);
 }
 
@@ -269,6 +282,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     // `cur.totalJsGzip` walks _next/static only; the unique deployable total covers every .js in the export. The larger counts.
     const effective = cls.active ? Math.max(cur.totalJsGzip, total) : cur.totalJsGzip; // inactive: exactly the old measurement
     const bad = compareWithException(base, { ...cur, totalJsGzip: effective }, cls);
+    if (existsSync(join(root, "..", PDF_APPROVED.module)) && !cls.active)
+      bad.push("PDF export is present but its assets cannot be attributed");
     console.log(`raw measurements: unique deployable JS ${total} gzip bytes (_next/static only ${cur.totalJsGzip}), CSS ${cur.totalCssGzip}`);
     console.log(`PDF exception ${cls.active ? "active" : "inactive"}: ${cls.notes.join("; ")}`);
     if (cls.active) {

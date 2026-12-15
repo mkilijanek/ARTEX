@@ -1,6 +1,7 @@
 package asm
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -223,5 +224,109 @@ func TestAPIResponseSelectorIdentity(t *testing.T) {
 	base.ResponseSelector = "200"
 	if _, err := APIParameterKey(base); err == nil {
 		t.Fatal("response selector accepted on request")
+	}
+}
+
+func TestAPIRevisionContentKey(t *testing.T) {
+	op := mustAPIOperationKey(t, apiTestOperation())
+	a, err := APIRevisionContentKey("scan", op, "body_redacted")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := APIRevisionContentKey("scan", op, "body_redacted"); a != b {
+		t.Fatal("not deterministic")
+	}
+	if c, _ := APIRevisionContentKey("scan", op, "ok"); a == c {
+		t.Fatal("a different observation shares a key")
+	}
+	if d, _ := APIRevisionContentKey("scan", op, "body_redacted", op); a == d {
+		t.Fatal("membership ignored")
+	}
+	for _, bad := range []string{"Bearer abc.def", "password=hunter2", "", "a b", strings.Repeat("a", 65), "Www-Authenticate"} {
+		if _, err := APIRevisionContentKey("scan", bad); err == nil {
+			t.Errorf("member %q accepted", bad)
+		}
+	}
+	if _, err := APIRevisionContentKey("Scan x"); err == nil {
+		t.Error("bad label accepted")
+	}
+}
+
+func TestAPIScopeRevisionKeysTypedCanonicalScope(t *testing.T) {
+	parse := func(doc string) *Scope {
+		t.Helper()
+		sc, err := ParseScope([]byte(doc), ScopeOptions{})
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		return sc
+	}
+	a := parse("seed_domains: [b.example.test, a.example.test]\nowned_cidrs: [192.0.2.0/24]\ncustom_ports: [8443, 8080]\n")
+	// Same typed content: a comment carrying a secret-like sentinel, other formatting and list order.
+	b := parse("# SENTINEL-not-a-real-token-5f2b\nseed_domains:\n  - a.example.test\n  - b.example.test\nowned_cidrs: [ 192.0.2.0/24 ]\ncustom_ports: [8080, 8443]\n")
+	ka, err := APIScopeRevision(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kb, err := APIScopeRevision(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ka != kb {
+		t.Fatal("comments, formatting or list order changed the scope revision")
+	}
+	if strings.Contains(ka, "SENTINEL") || len(ka) != 64 {
+		t.Fatalf("scope revision is not an opaque key: %q", ka)
+	}
+	c := parse("seed_domains: [a.example.test, b.example.test]\nowned_cidrs: [192.0.2.0/24]\ncustom_ports: [8080, 8443]\nexclusions:\n  domains: [x.a.example.test]\n")
+	kc, err := APIScopeRevision(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kc == ka {
+		t.Fatal("an added exclusion did not change the scope revision")
+	}
+	if _, err := APIScopeRevision(nil); err == nil {
+		t.Fatal("nil scope must have no revision")
+	}
+}
+
+// A03 (#314): the same safe route and the same parameter names, with different query values or a different query order,
+// give the same operation and the same parameter keys. The identity has no value field at all, and a safe path can never
+// carry a query or fragment, so no value can reach a key.
+func TestAPIIdentityIgnoresQueryValuesAndOrder(t *testing.T) {
+	op := apiTestOperation()
+	op.Kind = APIObservedSafePath
+	op.SafePath = "/api/items"
+	opID := mustAPIOperationKey(t, op)
+	for _, path := range []string{"/api/items?a=1&b=2", "/api/items?b=SENTINEL-77&a=9", "/api/items?", "/api/items#a=1"} {
+		v := op
+		v.SafePath = path
+		if k, err := APIOperationKey(v); err == nil {
+			t.Fatalf("a query or fragment reached an operation key: %q -> %s", path, k)
+		}
+	}
+	// The query parameters of two requests, in their order of appearance: names only ever reach the identity.
+	keys := func(names ...string) []string {
+		var out []string
+		for _, n := range names {
+			out = append(out, mustAPIParameterKey(t, APIParameterIdentity{ScheduleID: op.ScheduleID, OperationID: opID, Direction: "request",
+				Location: "query", Name: n}))
+		}
+		slices.Sort(out)
+		return out
+	}
+	first, second := keys("a", "b"), keys("b", "a")
+	if !slices.Equal(first, second) || first[0] == first[1] {
+		t.Fatalf("query order changed the parameter keys: %v vs %v", first, second)
+	}
+	for _, k := range append(first, opID) {
+		if strings.Contains(k, "SENTINEL") || len(k) != 64 {
+			t.Fatalf("key %q", k)
+		}
+	}
+	// A value spelled into the name is a different name, never folded into the same one (no value parsing in the key).
+	if slices.Equal(first, keys("a=1", "b")) {
+		t.Fatal("a name carrying a value collapsed into the bare name")
 	}
 }

@@ -55,12 +55,14 @@ export interface ASMArtifact {
 }
 
 // The stored files of a run (db.ASMArtifactNames), in the order the ADR lists them. baseline.json is a download-only view.
+// coverage.json (#379) is the run's coverage manifest; a run created before coverage support has none.
 export const ASM_ARTIFACT_NAMES = [
   "actions.log",
   "assets.json",
   "findings.json",
   "changes.json",
   "summary.md",
+  "coverage.json",
 ] as const;
 export type ASMArtifactName = (typeof ASM_ARTIFACT_NAMES)[number];
 
@@ -395,7 +397,10 @@ export function deleteWarning(lastRunStatus: string | null | undefined): { block
     "Deleting removes the schedule, its inventory, all its runs and their stored files (assets, findings, changes, " +
     "summary, actions log), including the baseline the next run would compare with. This cannot be undone.";
   if (lastRunStatus && runIsActive(lastRunStatus)) {
-    return { blocked: true, text: "The schedule has an active run, so it cannot be deleted until that run ends. " + text };
+    return {
+      blocked: true,
+      text: "The schedule has an active run, so it cannot be deleted until that run ends. " + text,
+    };
   }
   return { blocked: false, text };
 }
@@ -441,6 +446,12 @@ const COUNTER_LABELS: Record<string, string> = {
   tool_calls: "Tool calls",
   active_probes: "Active probes",
   refusals: "Refusals",
+  // Tool calls cut by the run's end (window close, operator stop, token budget); the second counts those of them that
+  // never started. Both are written by the server since #334/#335.
+  interrupted: "Interrupted tool calls",
+  interrupted_not_started: "Interrupted before start",
+  // Hosts whose port scan stopped early as FILTERED (no answer on the first ports), so only partly scanned (#336).
+  filtered_hosts: "Filtered hosts (partial port scan)",
   llm_calls: "LLM calls",
   input_tokens: "Input tokens",
   output_tokens: "Output tokens",
@@ -497,6 +508,71 @@ export function runDuration(run: Pick<ASMRun, "started_at" | "finished_at">): st
   return `${s}s`;
 }
 
+// ---- Run overview of a schedule: the last complete baseline and the latest run, kept apart (#282) ----
+
+// ASM_RUNS_LIST_LIMIT is how many runs the schedule view loads (api.asmRuns, newest first by id).
+export const ASM_RUNS_LIST_LIMIT = 50;
+
+export interface RunOverview {
+  latest: ASMRun | null; // the newest run, whatever its status
+  lastComplete: ASMRun | null; // the newest run that is a complete baseline (ASMRun.complete, not the status)
+  latestIsBaseline: boolean; // latest and lastComplete are the same run
+  loaded: number; // how many runs the overview looked at
+  // noBaseline says why there is no lastComplete, bounded by what was loaded: never "no complete run" when older runs
+  // may exist beyond the list.
+  noBaseline: string;
+}
+
+// idHref is a link to pathname with ?param=id, built only from a positive safe integer id (a run, a task), as a URL
+// object, so no text of a response can reach the href as markup or as another URL part. null: render the id as text.
+export function idHref(
+  pathname: string,
+  param: string,
+  id: unknown,
+): { pathname: string; query: Record<string, string> } | null {
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) return null;
+  return { pathname, query: { [param]: String(id) } };
+}
+
+// runOverview reads the loaded runs (newest first; sorted again by id here). A partial, failed or skipped run is never
+// a baseline, and a run that is not complete concludes no absence and resolves nothing.
+export function runOverview(runs: readonly ASMRun[], limit: number = ASM_RUNS_LIST_LIMIT): RunOverview {
+  const sorted = [...runs].sort((a, b) => b.id - a.id);
+  const latest = sorted[0] ?? null;
+  const lastComplete = sorted.find((r) => r.complete === true) ?? null;
+  let noBaseline = "";
+  if (!lastComplete) {
+    if (sorted.length === 0) noBaseline = "No run yet.";
+    else if (sorted.length >= limit)
+      noBaseline = `None in the last ${sorted.length} runs; older runs are not loaded here.`;
+    else noBaseline = `None of the ${sorted.length} run${sorted.length === 1 ? "" : "s"} of this schedule.`;
+  }
+  return {
+    latest,
+    lastComplete,
+    latestIsBaseline: latest !== null && lastComplete !== null && latest.id === lastComplete.id,
+    loaded: sorted.length,
+    noBaseline,
+  };
+}
+
+// ageText says how long ago an instant was, against now: "3 days ago", "5 hours ago", "12 minutes ago", "just now". An
+// unreadable or missing instant is "time unknown"; an instant after now (clock skew) is "in the future", never negative.
+export function ageText(iso: string | null | undefined, now: number): string {
+  if (!iso) return "time unknown";
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return "time unknown";
+  const ms = now - t;
+  if (ms < 0) return "in the future (clock skew)";
+  const min = Math.floor(ms / 60_000);
+  if (min < 1) return "just now";
+  const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"} ago`;
+  if (min < 60) return plural(min, "minute");
+  const h = Math.floor(min / 60);
+  if (h < 48) return plural(h, "hour");
+  return plural(Math.floor(h / 24), "day");
+}
+
 export function formatBytes(n: number): string {
   if (!Number.isFinite(n) || n < 0) return "";
   if (n < 1024) return `${n} B`;
@@ -513,10 +589,14 @@ export interface ASMChangeRow {
 export interface ASMChangesView {
   initial: boolean;
   complete: boolean;
+  // coverageError is changes.json's coverage_error (#381): "coverage_missing" when a run created with coverage support
+  // had no usable coverage manifest and failed closed; empty otherwise (and for every run before coverage support).
+  coverageError: string;
   rows: ASMChangeRow[];
 }
 
-const CHANGE_SECTIONS: [string, string][] = [
+// The changes.json sections in display order, with their labels (also the order of the change explorer, asm-changes.ts).
+export const CHANGE_SECTIONS: [string, string][] = [
   ["new_assets", "New assets"],
   ["removed_assets", "Removed assets"],
   ["pending_removal", "Pending removal"],
@@ -528,8 +608,10 @@ const CHANGE_SECTIONS: [string, string][] = [
   ["new_findings", "New findings"],
   ["existing_findings", "Existing findings"],
   ["resolved_findings", "Resolved findings"],
+  ["pending_resolution", "Pending resolution"],
   ["shadow_it_candidates", "Shadow IT candidates"],
   ["possibly_decommissioned", "Possibly decommissioned"],
+  ["unverified", "Unverified absences (carried over, not changes)"],
 ];
 
 function describeItem(v: unknown): string {
@@ -538,6 +620,16 @@ function describeItem(v: unknown): string {
   const o = v as Record<string, unknown>;
   if (typeof o.severity === "string" && typeof o.title === "string") {
     return `[${o.severity}] ${o.title}${typeof o.asset === "string" ? ` (${o.asset})` : ""}`;
+  }
+  if (typeof o.kind === "string" && typeof o.reason === "string") {
+    // An unverified absence (#381): the fact, then why its absence was not proven.
+    const port = typeof o.port === "number" ? ` ${o.port}/${String(o.proto ?? "")}` : "";
+    const finding = typeof o.finding_id === "string" ? ` finding ${o.finding_id.slice(0, 12)}` : "";
+    return `${o.kind} ${String(o.asset)}${port}${finding}: ${String(o.status ?? "")} ${o.reason}`;
+  }
+  if (typeof o.missed_runs === "number" && typeof o.id === "string") {
+    // A finding pending resolution (#468): qualifying misses below the threshold.
+    return `${String(o.asset)} finding ${o.id.slice(0, 12)} (missed ${o.missed_runs} runs)`;
   }
   if (typeof o.missed_runs === "number") return `${String(o.asset)} (missed ${o.missed_runs} runs)`;
   if ("from" in o && "to" in o) {
@@ -566,7 +658,270 @@ export function parseChanges(text: string): ASMChangesView | null {
     if (Array.isArray(list)) rows.push({ key, label, items: list.map(describeItem) });
   }
   if (rows.length === 0) return null;
-  return { initial: o.initial === true, complete: o.complete === true, rows };
+  const coverageError = typeof o.coverage_error === "string" ? o.coverage_error : "";
+  return { initial: o.initial === true, complete: o.complete === true, coverageError, rows };
+}
+
+// The coverage outcomes in the server's precedence order (asm.CoverageOutcomes), the fixed order of every count list.
+export const ASM_COVERAGE_OUTCOMES = [
+  "failed",
+  "timeout",
+  "interrupted",
+  "budget_exhausted",
+  "out_of_scope",
+  "partial",
+  "ok",
+  "empty",
+  "not_run",
+] as const;
+
+export interface ASMOutcomeCount {
+  outcome: string;
+  count: number;
+}
+
+export interface ASMCoverageView {
+  version: number;
+  // available is false when the run's coverage manifest could not be read: there are no counts then, never zeros.
+  available: boolean;
+  coverageError: string;
+  entriesTotal: number;
+  attemptsRetained: number;
+  attemptsTruncated: number;
+  // truncated: the entries list was cut at the file's cap; the counts below are still exact.
+  truncated: boolean;
+  entriesOmitted: number;
+  totals: ASMOutcomeCount[];
+  checks: { check: string; counts: ASMOutcomeCount[] }[];
+  // The (check, target) entries the file lists (all of them unless truncated), in the file's order (check, then target).
+  entries: ASMCoverageEntry[];
+  // Entries of the list that are not an entry object with a string check and target: counted, never guessed.
+  entriesUnreadable: number;
+}
+
+// One attempt of an entry (asm.CoverageAttempt).
+export interface ASMCoverageAttempt {
+  seq: number | null;
+  outcome: string;
+  detail: string;
+}
+
+// One (check, target) entry of coverage.json (asm.CoverageEntry): its effective outcome, detail token, opaque evidence
+// reference, whether any attempt observed something, and the retained attempts (attemptsTruncated more were not kept).
+export interface ASMCoverageEntry {
+  check: string;
+  target: string;
+  outcome: string;
+  detail: string;
+  evidence: string;
+  observed: boolean;
+  attempts: ASMCoverageAttempt[];
+  attemptsTruncated: number;
+}
+
+function outcomeCounts(v: unknown): ASMOutcomeCount[] | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const o = v as Record<string, unknown>;
+  const out: ASMOutcomeCount[] = [];
+  for (const outcome of ASM_COVERAGE_OUTCOMES) {
+    const n = o[outcome];
+    if (n === undefined) continue;
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 0) return null;
+    if (n > 0) out.push({ outcome, count: n });
+  }
+  return out;
+}
+
+function count(v: unknown): number | null {
+  return typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null;
+}
+
+// parseCoverage reads the text of coverage.json (schema asm-coverage/1) for the rendered coverage summary: the counts
+// per effective outcome, overall and per check. It returns null when the text is not that document; the caller then
+// shows the raw text.
+export function parseCoverage(text: string): ASMCoverageView | null {
+  let doc: unknown;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return null;
+  const o = doc as Record<string, unknown>;
+  if (o.schema !== "asm-coverage/1" || typeof o.available !== "boolean") return null;
+  const version = count(o.coverage_version);
+  const entriesTotal = count(o.entries_total);
+  const attemptsRetained = count(o.attempts_retained);
+  const attemptsTruncated = count(o.attempts_truncated);
+  const entriesOmitted = count(o.entries_omitted);
+  if (
+    version === null ||
+    entriesTotal === null ||
+    attemptsRetained === null ||
+    attemptsTruncated === null ||
+    entriesOmitted === null
+  ) {
+    return null;
+  }
+  const view: ASMCoverageView = {
+    version,
+    available: o.available,
+    coverageError: typeof o.coverage_error === "string" ? o.coverage_error : "",
+    entriesTotal,
+    attemptsRetained,
+    attemptsTruncated,
+    truncated: o.truncated === true,
+    entriesOmitted,
+    totals: [],
+    checks: [],
+    entries: [],
+    entriesUnreadable: 0,
+  };
+  if (!view.available) return view;
+  const totals = outcomeCounts(o.totals);
+  if (!totals || !Array.isArray(o.checks)) return null;
+  view.totals = totals;
+  for (const c of o.checks) {
+    if (!c || typeof c !== "object") return null;
+    const r = c as Record<string, unknown>;
+    const counts = outcomeCounts(r.totals);
+    if (typeof r.check !== "string" || !counts) return null;
+    view.checks.push({ check: r.check, counts });
+  }
+  if (o.entries !== undefined && !Array.isArray(o.entries)) return null;
+  for (const e of (o.entries as unknown[] | undefined) ?? []) {
+    const entry = parseCoverageEntry(e);
+    if (entry) view.entries.push(entry);
+    else view.entriesUnreadable++;
+  }
+  return view;
+}
+
+const str = (v: unknown): string => (typeof v === "string" ? v : "");
+
+function parseCoverageEntry(v: unknown): ASMCoverageEntry | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const e = v as Record<string, unknown>;
+  if (typeof e.check !== "string" || typeof e.target !== "string") return null;
+  const attempts: ASMCoverageAttempt[] = [];
+  if (Array.isArray(e.attempts)) {
+    for (const a of e.attempts) {
+      if (!a || typeof a !== "object" || Array.isArray(a)) continue;
+      const r = a as Record<string, unknown>;
+      attempts.push({ seq: count(r.seq), outcome: str(r.outcome), detail: str(r.detail) });
+    }
+  }
+  return {
+    check: e.check,
+    target: e.target,
+    outcome: str(e.outcome),
+    detail: str(e.detail),
+    evidence: str(e.evidence),
+    observed: e.observed === true,
+    attempts,
+    attemptsTruncated: count(e.attempts_truncated) ?? 0,
+  };
+}
+
+// ---- Coverage entries for analysts (#282 on coverage.json of #379/#444) ----
+
+// isCoverageOutcome: one of the nine outcomes of asm.CoverageOutcomes. Any other value is never mapped to one of them.
+export const isCoverageOutcome = (v: string): boolean => (ASM_COVERAGE_OUTCOMES as readonly string[]).includes(v);
+
+// coverageOutcomeLabel: a known outcome as is, anything else "unknown <token>".
+export function coverageOutcomeLabel(outcome: string): string {
+  return isCoverageOutcome(outcome) ? outcome : `unknown ${outcome || "(none)"}`;
+}
+
+// The grammar of a coverage detail token (asm validCoverageDetail): A-Z, a-z, 0-9, '_', '.', ':', '-', at most 64 bytes.
+// Details are fixed tokens of the checks (no closed list); a value outside the grammar is shown as unknown.
+const COVERAGE_DETAIL_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+
+// coverageDetailLabel: "-" for no detail, a token as is, anything else "unknown <text>".
+export function coverageDetailLabel(detail: string): string {
+  if (detail === "") return "-";
+  return COVERAGE_DETAIL_RE.test(detail) ? detail : `unknown ${detail}`;
+}
+
+// The outcome filter value of the unknown group (not a server token: it has a space).
+export const COVERAGE_UNKNOWN_OUTCOME = "unknown outcome";
+
+export interface CoverageEntryFilter {
+  check: string; // "" for every check
+  outcome: string; // "" for every outcome; COVERAGE_UNKNOWN_OUTCOME for the outcomes outside the nine
+}
+
+export function filterCoverageEntries(
+  entries: readonly ASMCoverageEntry[],
+  f: CoverageEntryFilter,
+): ASMCoverageEntry[] {
+  return entries.filter(
+    (e) =>
+      (f.check === "" || e.check === f.check) &&
+      (f.outcome === "" ||
+        (f.outcome === COVERAGE_UNKNOWN_OUTCOME ? !isCoverageOutcome(e.outcome) : e.outcome === f.outcome)),
+  );
+}
+
+export interface CoverageEntryGroup {
+  outcome: string; // a known outcome, or COVERAGE_UNKNOWN_OUTCOME
+  label: string;
+  entries: ASMCoverageEntry[];
+  total: number; // entries of the group before the display bound
+}
+
+// groupCoverageEntries groups entries by effective outcome in the server's precedence order, then one group of every
+// unknown outcome; within a group the file's order is kept. limit bounds the entries drawn over all groups (in group
+// order); total keeps each group's full count, so the view can say how many are not drawn.
+export function groupCoverageEntries(entries: readonly ASMCoverageEntry[], limit = Infinity): CoverageEntryGroup[] {
+  const by = new Map<string, ASMCoverageEntry[]>();
+  for (const e of entries) {
+    const k = isCoverageOutcome(e.outcome) ? e.outcome : COVERAGE_UNKNOWN_OUTCOME;
+    const list = by.get(k);
+    if (list) list.push(e);
+    else by.set(k, [e]);
+  }
+  let left = Math.max(0, limit);
+  const out: CoverageEntryGroup[] = [];
+  for (const k of [...ASM_COVERAGE_OUTCOMES, COVERAGE_UNKNOWN_OUTCOME]) {
+    const list = by.get(k);
+    if (!list) continue;
+    const shown = list.slice(0, left);
+    left -= shown.length;
+    out.push({
+      outcome: k,
+      label: k === COVERAGE_UNKNOWN_OUTCOME ? "unknown outcomes" : k,
+      entries: shown,
+      total: list.length,
+    });
+  }
+  return out;
+}
+
+// coverageChecks lists the checks of the entries, sorted, once each (the check filter's options).
+export function coverageChecks(entries: readonly ASMCoverageEntry[]): string[] {
+  return [...new Set(entries.map((e) => e.check))].sort();
+}
+
+// The entries drawn at first, and added by each "show more".
+export const ASM_COVERAGE_ENTRIES_PAGE = 200;
+
+// coverageEntriesNotice says what the list does not show: entries the file left out at its size cap (entries_omitted,
+// the totals stay exact), entries that could not be read, and entries past the display bound. null: nothing missing.
+export function coverageEntriesNotice(view: ASMCoverageView, shown: number, matching: number): string | null {
+  const parts: string[] = [];
+  if (view.truncated)
+    parts.push(
+      `the file lists ${view.entries.length + view.entriesUnreadable} of ${view.entriesTotal} entries: ${view.entriesOmitted} were left out at its size cap (the counts above are exact; download the file for what it holds)`,
+    );
+  if (view.entriesUnreadable > 0) parts.push(`${view.entriesUnreadable} entries could not be read and are not listed`);
+  if (shown < matching) parts.push(`${shown} of ${matching} matching entries are shown`);
+  return parts.length ? `Not every entry is listed: ${parts.join("; ")}.` : null;
+}
+
+// formatOutcomeCounts lists counts as "failed 1, ok 3"; "none" for an empty list.
+export function formatOutcomeCounts(counts: ASMOutcomeCount[]): string {
+  return counts.length === 0 ? "none" : counts.map((c) => `${c.outcome} ${c.count}`).join(", ");
 }
 
 // previewText cuts a long artifact for display; truncated says the view is not the whole file.

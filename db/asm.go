@@ -62,7 +62,9 @@ var asmRunStatuses = map[string]bool{
 }
 
 // ASMArtifactNames are the files of a run (ADR 6). baseline.json is a view generated on download, never stored.
-var ASMArtifactNames = []string{"actions.log", "assets.json", "findings.json", "changes.json", "summary.md"}
+// coverage.json (ADR 0022 section 2.1, #379) is the run's coverage manifest; a run without a coverage version (a
+// historical run) has none.
+var ASMArtifactNames = []string{"actions.log", "assets.json", "findings.json", "changes.json", "summary.md", "coverage.json"}
 
 // ErrASMNotFound is returned when a schedule, run or artifact does not exist.
 var ErrASMNotFound = errors.New("asm: not found")
@@ -498,6 +500,8 @@ func scanASMRun(sc interface{ Scan(...any) error }) (*ASMRun, error) {
 }
 
 // CreateASMRun inserts a run record. It is the write path of the runner phase; this phase only has tests call it.
+// It writes no coverage marker (see ASMRunCoverageVersion): the rows it makes are skipped runs, which are never diffed,
+// and test rows, which stand for historical runs unless the test records the marker itself.
 func (d *DB) CreateASMRun(ctx context.Context, r ASMRun) (*ASMRun, error) {
 	if !asmRunStatuses[r.Status] {
 		return nil, fmt.Errorf("asm: unknown run status %q", r.Status)
@@ -574,7 +578,7 @@ func asmArtifactCap(name string) (int, bool) {
 	switch name {
 	case "actions.log":
 		return ASMActionsLogMaxBytes, true
-	case "assets.json", "findings.json", "changes.json", "summary.md":
+	case "assets.json", "findings.json", "changes.json", "summary.md", "coverage.json":
 		return ASMJSONArtifactMaxBytes, true
 	}
 	return 0, false

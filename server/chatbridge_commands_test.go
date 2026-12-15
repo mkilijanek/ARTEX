@@ -35,8 +35,10 @@ func bridgeCommandServer(t *testing.T) (*Server, *Task, *fakeBridgeTransport) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	// Wait for every startup goroutine that reads the s.ctx field, so a test may replace it (#504).
 	s.archiveWG.Wait()
 	<-s.side.done
+	s.startWG.Wait()
 
 	fake := &fakeBridgeTransport{}
 	s.chatBridges.transport = func(kind string) (chatbridge.Transport, bool) { return fake, kind == fakeBridgeKind }

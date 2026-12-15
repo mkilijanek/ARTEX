@@ -99,6 +99,10 @@ services:
       ARTEX_INTENT_BUDGET_TOKENS: ${ARTEX_INTENT_BUDGET_TOKENS:-}
       ARTEX_INTENT_BUDGET_TURNS: ${ARTEX_INTENT_BUDGET_TURNS:-}
       ARTEX_INTENT_BUDGET_TOOL_CALLS: ${ARTEX_INTENT_BUDGET_TOOL_CALLS:-}
+      # ASM port scans (ADR 0018 section 14): empty means the code's default (parallel scans from the schedule's
+      # rate limits, filtered-host probe 16). See .env.example.
+      ARTEX_ASM_PARALLEL_SCANS: ${ARTEX_ASM_PARALLEL_SCANS:-}
+      ARTEX_ASM_FILTERED_PROBE: ${ARTEX_ASM_FILTERED_PROBE:-}
     ports:
       - "${ARTEX_BIND_ADDR:-127.0.0.1}:8787:8787"
       - "127.0.0.1:8788:8788"

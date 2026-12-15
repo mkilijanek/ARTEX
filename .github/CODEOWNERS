@@ -30,3 +30,10 @@
 /db/testdata/upgrade/rollback-drop-5006.sql      @mkilijanek
 /db/testdata/upgrade/rollback-drop-5007.sql      @mkilijanek
 /db/testdata/upgrade/rollback-drop-5009.sql      @mkilijanek
+/db/testdata/upgrade/rollback-drop-5015.sql      @mkilijanek
+/db/testdata/upgrade/rollback-drop-5017.sql      @mkilijanek
+/db/testdata/upgrade/rollback-drop-5018.sql      @mkilijanek
+/db/testdata/upgrade/rollback-drop-5019.sql      @mkilijanek
+/db/testdata/upgrade/rollback-drop-5020.sql      @mkilijanek
+/db/testdata/upgrade/rollback-drop-5021.sql      @mkilijanek
+/db/testdata/upgrade/rollback-drop-5022.sql      @mkilijanek

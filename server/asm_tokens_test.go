@@ -80,7 +80,7 @@ func TestASMRunTokensSummedAndAttributed(t *testing.T) {
 	}
 }
 
-func TestASMRunTokenBudgetStopsRun(t *testing.T) {
+func TestASMRunTokenBudgetStopsTheModel(t *testing.T) {
 	f := newRunFixture(t, func(in *db.ASMScheduleInput) {
 		in.Limits = json.RawMessage(`{"user_agent":"ASM-agent/1.0 (+mailto:soc@asm-t.example)","run_max_tokens":1000}`)
 	})
@@ -97,8 +97,10 @@ func TestASMRunTokenBudgetStopsRun(t *testing.T) {
 		return ctx.Err()
 	})
 	run := f.mustRun(ASMRunRequest{})
-	if run.Status != db.ASMRunPartial || run.Complete || run.StopReason != "token_budget" {
-		t.Fatalf("run: status=%s complete=%v stop=%q", run.Status, run.Complete, run.StopReason)
+	// The budget stops the model, not the run: the run is decided by its deterministic stages (ADR 0022 C6, C8), and the
+	// LLM stage's status is token_budget.
+	if run.Status != db.ASMRunComplete || !run.Complete || run.StopReason != "" || asmRunCounters(t, run)[asmCtrLLMStage+asmLLMTokens] != 1 {
+		t.Fatalf("run: status=%s complete=%v stop=%q counters %s", run.Status, run.Complete, run.StopReason, run.Counters)
 	}
 	if calls != 3 { // 350, 700, 1050 (input 400 less 100 cached, plus 50): the call that crosses the limit is the last
 		t.Errorf("calls made: %d", calls)
@@ -107,7 +109,7 @@ func TestASMRunTokenBudgetStopsRun(t *testing.T) {
 	if c["llm_calls"] != 3 || c["input_tokens"] != 1200 || c["cache_read_tokens"] != 300 || c["output_tokens"] != 150 {
 		t.Errorf("counters: %s", run.Counters)
 	}
-	if c["assets"] != 2 { // what the run recorded is kept
+	if c["assets"] != 3 { // what the run recorded is kept (www, cdn and the seed domain discovery recorded)
 		t.Errorf("counters: %s", run.Counters)
 	}
 }

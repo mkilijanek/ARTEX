@@ -16,6 +16,364 @@ All notable changes to this project are documented in this file. The format is b
   excepted. Raw measurements and the attributed asset list are printed. New pure tests in `src/lib/bundle-gate.test.mjs`
   and a Playwright request check `web/e2e/pdf-assets.spec.ts` (PDF assets must not load on navigation, idle or Export menu).
 
+### Fixed: per-format omission semantics of the API inventory exports (#512 review, Refs #324)
+
+- A stored schema claim the export cannot interpret is reported only where a format has an omission manifest:
+  `api_inventory.json` (`projection_omissions`) and `openapi.json` (`x-artex-inventory.export_omissions`) list it as
+  `parameter_schema` / `schema_claim_invalid`, with the parameter's schema unknown. The earlier note that every export
+  lists it overstated this.
+- The other formats have no schema and no omission manifest, and never state the withheld claim:
+  - `graph.json` and `graph.svg` carry no claim, so a withheld claim never changes their bytes. Their `omitted` list
+    and "records omitted" count cover the graph projection only.
+  - `api_operations.csv` carries no claim.
+  - In `api_parameters.csv`, a parameter whose claims were withheld has the same row as a parameter without claims
+    (`not_exported`, no type). `api_inventory.json` tells the two apart.
+
+  No format contract changed.
+- A withheld claim leaves every neighbouring record as it was: the valid sibling parameters, the operation and its
+  documented authentication, the other operations, `coverage` and `partial`. An export omission is not a scan
+  coverage gap.
+- ASM Inventory -> APIs: the OpenAPI omission manifest is shown only for the exact scope it was read for (schedule,
+  selection and origin, as the document echoes them).
+  - Moving the tree focus cancels a read in flight and drops its late answer, and a read can also be cancelled by hand.
+  - A failed read shows a typed error.
+  - A missing manifest says so, never "none".
+  - A document that states another scope is not shown.
+  - The export takes no revision. The manifest is the latest stored revision of each source at the time it is read.
+
+### Changed: durable per-host port-scan claim (#474, Refs #392)
+
+- Migration `5021_asm_discovery_work_host_scan.sql` (downgrade-safe: yes; the next number after `5020`, ADR 0022 C10):
+  the kind CHECK of `asm_discovery_work` also accepts `host_scan`. An older binary started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5021` never writes the kind; it reads work items only of a running run, so only a run still
+  running across the rollback meets a `host_scan` item it refuses. Drop recipe `rollback-drop-5021.sql` (deletes the
+  `host_scan` items, restores the 5017 CHECK) runs first of all recipes; see `docs/schema-upgrade.md`.
+- The fingerprint executor's host scans are durable work items instead of an in-process claim: one `host_scan` item per
+  owned host, claimed together in the database (`db.ClaimASMWorkKind`), fenced by the claim's attempt and settled with
+  the scan's coverage outcome. A host is scanned once per run across executors and restarts; a scan cut by a stop or a
+  restart is resumed within the item's retry bound, and a finished one is never repeated.
+
+### Added: per-operation read routes for API schemas, claim changes and parameter evidence (#486, #324, #282)
+
+- `GET /api/asm/schedules/{id}/api-inventory/operations/{op}/schema` returns the operation's request and response
+  parameters in schema order (direction, status, media type, location, id). Each item is the same entry
+  `api_inventory.json?operation=<op>` carries for that parameter: its documented and observed claims, each with its
+  provenance, any conflicts, and `not_exported` for unknown kinds. The header holds the operation's canonical entry,
+  with its documented authentication, and a bounded list of parameter groups. `relationships` gives the nesting of
+  body fields. It holds the `contains` edges the export draws, from the enclosing field (which may be on another
+  page) to each nested field of the page.
+- `GET .../operations/{op}/claim-changes` (with optional `?source=&revision=[&from=]`) and
+  `GET .../sources/{source}/revisions/{revision}/claim-changes` (with optional `?from=`) list the recorded schema claim
+  changes (#423) and documented auth claim changes (#442). The scope is one operation, one revision, or the revision
+  pair: every revision after `from`, up to and including `revision`. Each entry is relative to the anchor its own
+  revision was compared with, which can precede `from`; it is not relative to `from`. Nothing is diffed on the fly. When retention
+  pruned the details of a revision in the selection, `claim_changes_status` is `details_pruned`.
+- `GET .../operations/{op}/parameters/{param}/evidence` lists the retained observations of one parameter. Each one
+  has its source, provenance kind, source kind, revision, run, observation time, first and last seen per source, and
+  opaque evidence reference.
+- These routes follow the same rules as the other inventory reads. They are admin-only, and SQL binds every path id
+  to the schedule, so an id from another schedule gets a bare 404. They use keyset cursors bound to the route and
+  its parent. Page sizes are bounded in rows, in bytes (4 MiB) and, for the schema route, in claims. A page cut by a
+  bound names it in `truncated_by`. A single record over a bound is answered 413. The typed client is in
+  `web/src/lib/asm-api-inventory.ts`; there is no UI yet. No migration.
+
+### Added: guarded retrieval of declared API metadata from in-scope targets (#463, A22 slice 2 of #322)
+
+- Declared-metadata retrieval runs at the end of the deterministic executors' work items (discovery, #389, and
+  fingerprint, #391, which share the claim loop), so the run pipeline (#392) reaches it after the HTTP(S) origins are
+  fingerprinted; a pair already fetched in the run is not fetched again. It fetches the approved `api_doc_paths` (#462) from every HTTP(S) origin the run observed (its durable `http`
+  observations), bound to the observed address (a name that now resolves elsewhere is `not_run ENDPOINT_CHANGED`). No
+  LLM decision is involved. Each (origin, path) is one gated call (`asm_api_doc_fetch`, not a model tool): the run's tool budget and
+  window, the Guard, the recorded asset, the breaker, the limiter and the pinned dial of the existing guarded GET
+  (`asmFetch`, factored out of `asmGet`). Every redirect hop is authorized before it is dialled: out of scope is refused
+  and recorded `out_of_scope`; another origin or an unapproved path is not followed. The #462 budget counts every hop.
+- The body is read through a cap+1 reader at the import's 2 MiB cap. An oversized, encoded, unreadable or YAML body is
+  never parsed. A valid OpenAPI 3 JSON document goes through the offline import's normalizer and its atomic ingestion
+  (factored as `asmIngestSpec`; the import's revision ids are unchanged). The normalizer never resolves an external
+  `$ref`, and no declared operation or server is ever requested.
+- Provenance: `source_kind` stays `specification`. The documented-discovered source is `disc-<origin id>-<path digest>`
+  with policy `asm-api-doc-discovery-v1` and `dsc-` revision ids, and it carries the run, the observation time and a
+  content-derived evidence reference. Refetching the same document is a replay and changes nothing.
+- Readers see four provenance kinds: documented-discovered, documented-imported, observed and inferred. The kind is
+  derived from the server-built source id by `asm.APISourceProvenance` and is never stored; there is no migration. It
+  appears as `provenance_kind` in the read API (sources, revisions, observations), the canonical JSON (sources, latest
+  evidence, claims) and the CSV exports (`latest_provenance_kind`, the token only, never the source id). The OpenAPI
+  export carries it as `x-artex-source-kind` and the graph export as the node's `SourceKind`. The web inventory view
+  labels sources and observations with it. No source produces inferred facts yet, and an unrecognized source id is
+  `unknown`, never a documented kind.
+- Coverage: one attempt per pair, check `api_doc.<path digest>` on the observed endpoint key, with the detail `INGESTED`,
+  `REPLAY`, `NOT_FOUND`, `ACCESS_DENIED`, `INVALID_DOCUMENT`, `TOO_LARGE`, `UNSUPPORTED_FORMAT`, `API_DOC_BUDGET`,
+  `REDIRECT_*`, `ENDPOINT_CHANGED`, and so on. A window or tool budget that ends the executor records the pairs not yet
+  tried `not_run`. The check is not in the capability table, so a missing or rejected document is never absence
+  evidence: a rejected document writes nothing, and nothing is ever removed. No migration.
+
+### Changed: coverage-qualified finding resolution (#468, Refs #381, Refs #246, Refs #362)
+
+- `findings.json` entries get two optional fields. `coverage` is `{"v": 1, "class", "check", "target", "producer"}`: the
+  finding's class, the check (`service`, `tls`, `http` or `path`) and the exact coverage target (endpoint key) that
+  observed it, and who decided the finding (`model` for every finding today; no class is emitted by a check alone).
+  `missed_runs` counts its consecutive qualifying misses (ADR 0022 C2). Both are attributes, not identity: finding ids
+  are unchanged. Both are omitted when absent, so a `findings.json` written before this change still parses, and an
+  unmapped finding is written byte for byte as before. An older binary refuses a `findings.json` that has them, as it
+  refused `third_party` before.
+- `asm_record_finding` stores `coverage` only when the server can tie the finding to one check target: the finding names
+  a TCP port, a check is capable of its class, and that check observed (an `ok` attempt) the asset's endpoint on that
+  port in this run. If several targets of the same check observed it, the finding is ambiguous and stays unmapped. Any
+  other finding, including one the model reports with nothing a check observed, and every finding recorded before this
+  change, has no mapping. Such a finding stays `no_target` and is never resolved by a run with a coverage version.
+- Behaviour change for runs with a coverage version: a finding is now resolved only when its own check ran `ok` or
+  `empty` on its own target in `RemovalAfterRuns` consecutive complete runs (default 2), like an asset is removed. Before
+  that it stays existing, and `changes.json` lists it in `pending_resolution` (omitted when empty). A miss of a model
+  finding counts only if the model itself re-ran that check on that target in the run (an `ok` or `empty` attempt
+  whose evidence reference is a model tool use id, `toolu_…` or `call_…`; executor items and any other form never
+  count; ADR 0022 C1): an executor-only or LLM-off run carries it over unchanged as unverified `producer_not_run`.
+  `summary.md` shows the number of pending findings, and the run view lists them. A failed, timed-out, partial, interrupted, out-of-scope or missing check
+  leaves the counter unchanged, and a report of the finding resets it. Historical runs (coverage version 0) keep the
+  legacy rule: one complete run resolves.
+
+### Added: documented operation-level auth claims in the API inventory (#442, Refs #323, Refs #314, Refs #324)
+
+- The offline OpenAPI normalizer classifies the documented `security` of every operation (the operation's own list
+  overrides the document root; `[]` and `{}` are `none`) into a closed token set: `apiKey-header`, `apiKey-query`,
+  `apiKey-cookie`, `http-basic`, `http-bearer`, `http-other`, `oauth2`, `openIdConnect`, `mutualTLS`, `none`. Each token
+  is one alternative. An unknown, undefined, malformed or `$ref` scheme, a requirement combining several schemes (AND),
+  more than 16 alternatives or `mutualTLS` in a 3.0 document leave the operation partial with no auth claim. Scheme
+  names, descriptions, header/query/cookie names, URLs, scopes and bearer formats are never kept. No parser bump beyond
+  `offline-openapi/2` (#441, which merges first).
+- Migration `5019_asm_api_operation_claims.sql` (downgrade-safe: yes; the next number after `5018`,
+  ADR 0022 C10): `asm_api_operation_claims` (documented, one row per operation and token, CHECK on the closed set, scoped like
+  `5013` with composite foreign keys to the revision and its operation observation) and
+  `asm_api_operation_claim_changes` (additions only, #314 A11). Operation claims enter the revision digest
+  (`api-revision/v4`) only when present, so stored v2/v3 revisions replay as no-ops; the import revision id gains an
+  auth section only when an operation has a claim. Drop recipe `rollback-drop-5019.sql` runs right after `rollback-drop-5020.sql`; see
+  `docs/schema-upgrade.md`.
+- Exports: `api_inventory.json` is schema 4; `authentication` is `documented` (or `conflict` when the latest revisions of
+  two sources disagree) with `authentication_claims`, and stays `unknown` without a claim. The OpenAPI projection emits
+  per-operation `security` and `components.securitySchemes` under synthetic `artex_*` names with placeholder fields
+  (`x-artex-synthetic`), never a root `security`. CSV and the graph carry no auth field and are unchanged.
+
+### Added: approved declared-metadata path profile and budget (#462, A22 slice 1 of #322)
+
+- Scope key `api_doc_paths`: the ordered list of absolute paths from which an authorized run may fetch an API
+  description document. It holds at most 8 entries, each 1 to 128 bytes, starting with `/`. Rejected at scope
+  validation, never trimmed: a scheme or a host (`//`), a query or a fragment, `.` or `..` segments, an encoded `/`, `\`
+  or `.`, an invalid `%` escape, whitespace, control or non-ASCII bytes, and duplicates. Without the key, the default
+  `/openapi.json`, `/swagger.json`, `/v3/api-docs`, `/openapi.yaml` applies. An explicit `[]` disables discovery. The
+  stored scope keeps the key only when it was declared.
+- The effective list takes part in the scope revision only when it differs from the default, so existing schedules
+  keep their revision (and their work items, #388) after the upgrade, while any other list, including `[]` or a
+  reordered default, makes earlier work stale.
+- Per-run budget `asm.DefaultAPIDocBudget`: at most 8 fetches per origin and 64 in total
+  (`APIDocFetchesPerOrigin`, `APIDocFetchesPerRun`). The document limits are `DefaultOfflineOpenAPILimits`, including
+  its 2 MiB size cap. `asm.APIDocFetchBudget` counts the fetches. There is no network code: fetching and ingestion are
+  #463.
+
+### Changed: stable plan for the first API imports into a new database (#501, Refs #426, Refs #425)
+
+- Migration `5022_asm_api_parameter_observation_index_order.sql` (downgrade-safe: yes; the next number after `5021`, ADR
+  0022 C10): index `asm_api_parameter_observations_op_rev_idx` on `(schedule_id, operation_id, source_id, revision_id)`
+  replaces the `5018` index `asm_api_parameter_observations_opobs_idx` (same columns, other order). While the table had
+  no statistics, the foreign key check of the schema claims used the `5018` index and filtered `parameter_id` over the
+  whole revision. Measured on a fresh database (n=1, shared host): the first maximum-size import (2,000 operations,
+  40,000 claims) took 196.1 s before and 17.2 s after; with no statistics the check now uses an index condition on
+  `parameter_id`. The prune cascade uses the new index. Drop recipe `rollback-drop-5022.sql` runs first of all the
+  recipes and builds the `5018` index again; see `docs/schema-upgrade.md`.
+
+### Changed: fast pruning of API inventory revision details (#425, Refs #328)
+
+- Migration `5018_asm_api_parameter_observation_fk_index.sql` (downgrade-safe: yes; the next number after `5017`, ADR 0022
+  C10): index `asm_api_parameter_observations_opobs_idx` on `(schedule_id, source_id, revision_id, operation_id)`, the
+  columns of the cascading foreign key to `asm_api_operation_observations`. Pruning a revision no longer scans its whole
+  parameter-observation range once per operation. The prune code is unchanged. Drop recipe `rollback-drop-5018.sql` runs
+  right after `rollback-drop-5019.sql`; see `docs/schema-upgrade.md`.
+
+### Changed: ASM run execution and accounting (#330, #331; slices of #333, PRs #374, #400, #415, #397, #419, #403)
+
+- Interrupted calls are counted. A call cut off by the window end, a stop or the token budget is logged as
+  `interrupted <REASON>` and adds to the run counter `interrupted`. Calls that never started are settled before the run
+  is finalised. While the run is still running, they also add to `interrupted_not_started`. After `asm_finish_run`,
+  they appear only in the server log. When either kind is counted, `summary.md` shows the line
+  `Interrupted at window close`.
+- A port scan stops early on a host whose first 16 common ports all time out (`stopped_early: "FILTERED"`). It still
+  probes the scope's custom ports and adds to the counter `filtered_hosts` (summary line `Filtered hosts (partial port
+  scan)`). `ARTEX_ASM_FILTERED_PROBE` changes the number of ports probed first (16); 0 turns the stop off.
+- `asm_port_scan` calls in one turn now run in parallel across hosts. Each run has a scan slot that bounds them, sized
+  floor(rps_global / rps_per_host) and clamped to 1..10. The rate limits and the breaker are unchanged.
+  `ARTEX_ASM_PARALLEL_SCANS` overrides the slot size; 1 scans one host at a time.
+- `asm_get_context` now reports `run.now`, `run.window_left_seconds`, `limits.parallel_scans` and a `port_scan` cost
+  block, and `asm_port_scan` results include `window_left_seconds`. These are hints only: nothing is refused because
+  of them.
+- The panel shows labels for the new counters.
+- `docker-compose.yml` and `example-deployment/docker-compose.yml` pass `ARTEX_ASM_PARALLEL_SCANS` and
+  `ARTEX_ASM_FILTERED_PROBE` to the artex container (`${VAR:-}`). An empty value keeps the code's default. See ADR 0018
+  section 14 and `.env.example`.
+
+### Added: observed schema claims from the ASM scan (#323 S4, Refs #314, Refs #328)
+
+- The scanner-side API inventory now stores the observed JSON types of every body field it keeps (the union seen in the
+  sample: null, boolean, number, string, object, array) and the media type of the response as observed claims
+  (`APIIngestParameter.Claims`, confidence `high`). Never a value; header names carry no claim. No new request.
+- The evidence reference of a scan observation is per observation (`run-<id>-<tool>-<12 hex of the revision id>`), the
+  same token actions.log prints. An observation without types keeps its pre-S4 revision id, so stored revisions replay.
+- An observation source with no complete revision (a scan is always partial) now records the growth of its observed
+  type unions (`type_added`, `type_union_changed`) against the newest earlier kept revision of the source; the
+  membership diff keeps its complete-only baseline, and nothing is ever removed.
+- Migration `5014_asm_api_partial_reason.sql` (downgrade-safe: yes):
+  `asm_api_source_revisions.partial_reason`, the fixed token for why a scan revision is partial (`body_not_read`,
+  `body_truncated`, `body_unparsed`, `body_fields_capped`, `body_redacted`; `''` for none and always for a complete
+  revision, by CHECK). Written by `IngestAPIRevision` (`APIRevisionInput.PartialReason`, Go allowlist), read on
+  `APISourceRevisionRow.PartialReason`. Not in the digest: stored revisions replay as no-ops. Drop recipe
+  `rollback-drop-5014.sql` runs right after `rollback-drop-5015.sql`.
+
+### Added: durable discovery work items (#388, Refs #246, Refs #362)
+
+- Migration `5017_asm_discovery_work.sql` (downgrade-safe: yes; the next number after `5016`, ADR 0022 C10; it was `5019` until its final sync): table
+  `asm_discovery_work`, one row per (run, item), with a stable item identity, schedule and run attribution, the target,
+  the check type, the effective scope and policy revision, the lifecycle state (`planned`, `running`, `done`, `failed`,
+  `skipped`), a bounded retry policy (attempts and cap), the coverage outcome and an evidence reference (ADR 0022 C5);
+  table `asm_discovery_work_totals` keeps the run's accepted and truncated counts. Deleting a run cascades. Drop recipe
+  `rollback-drop-5017.sql` runs right after `rollback-drop-5018.sql`; see `docs/schema-upgrade.md`.
+- `asm.DurableWorkItem` and its transitions (`Claim`, `Settle`, `Interrupt`, `Skip`, `Truncate`); `db.EnqueueASMWork`,
+  `ClaimASMWork`, `SettleASMWork`, `RecoverASMWork`, `RetireStaleASMWork` and `ASMRunWork`. Enqueue is idempotent, a
+  restart resumes the pending items without repeating done ones, a settle of an older claim is fenced, items of another
+  revision are never claimed, and the cap is explicit item by item. No executor (#389).
+- Behaviour change of the discovery queue (#387): an `endpoint_probe` item is identified by `asm.EndpointKey` (#382), not
+  by `host:port`. It carries its `EndpointIdentity`, its target is derived as `ip:port` (a host name is no longer an
+  endpoint target), two virtual hosts on one ip:port are two items (the classifier still decides on the ip:port), and an
+  endpoint of another schedule is refused (`CROSS_SCHEDULE`).
+
+### Added: durable, schedule-scoped ASM assets, endpoints and observations (#383, Refs #246, Refs #362)
+
+- Migration `5015_asm_inventory.sql` (downgrade-safe: yes; the next number after `5014`, ADR 0022 C10): `asm_assets`,
+  `asm_endpoints` and `asm_observations`. Keys are the digests of `asm.AssetKey` and `asm.EndpointKey`; every primary key starts with the schedule and every foreign key between the
+  tables (and to `asm_runs`) is composite, so the database refuses a row that points into another schedule. Asset
+  classification (ownership, third party, external hosting) and observed facts are separate columns; an observation's
+  `basis` is `observed` or, for `service_hint` (a service guessed from the port number), `inferred`. Observation fields
+  are a fixed allow-list per kind, at most 1024 bytes; raw values stay behind the evidence reference. Deleting a run
+  removes only its observations. Drop recipe `rollback-drop-5015.sql` runs right after `rollback-drop-5016.sql`; see
+  `docs/schema-upgrade.md`.
+- `db/asm_inventory.go` is the storage layer only (no route, no network access): `RecordASMObservation` upserts the asset
+  and endpoint and inserts the observation in one transaction; an exact replay is a no-op, other content under the same
+  key is rejected, first/last seen only move outwards and an out-of-order delivery never rolls the classification back.
+### Added: durable per-run ASM coverage manifest (#377, Refs #246, Refs #362)
+
+- Migration `5016_asm_run_coverage.sql` (downgrade-safe: yes; the next number after `5015`, ADR 0022 C10): table
+  `asm_run_coverage`, one row per (run, check, target). It holds the effective outcome (closed set by CHECK), an optional
+  fixed detail token and an evidence reference, `observed`, every attempt in recording order (`attempts`, 1 to 16 by
+  CHECK) and `attempts_truncated`; table `asm_run_coverage_totals` keeps the run's retained-attempt total so the bound is
+  checked without scanning the run. Deleting a run cascades. Drop recipe `rollback-drop-5016.sql` runs right after
+  `rollback-drop-5017.sql`; see `docs/schema-upgrade.md`.
+- `db.RecordASMCoverage`, `ASMRunTx.RecordCoverage` and `db.ASMRunCoverage`: each write applies
+  `asm.MergeCoverageAttempt` (ADR 0022 clarification 3).
+  - Attempts are retained and auditable.
+  - The effective outcome is the precedence over the attempts.
+  - A positive observation is never discarded.
+  - A replay writes nothing.
+  - Retained attempts are bounded by `asm.MaxCoverageEntries` per run (`ErrASMCoverageFull`, exact under concurrent
+    writers).
+  - The read-back reproduces the manifest exactly.
+
+  Storage only: no tool call writes coverage yet.
+
+### Added: one-time import of the legacy ASM history into the durable model (#386, Refs #246, Refs #362)
+
+- Migration `5020_asm_legacy_import.sql` (downgrade-safe: yes; the next number after `5019`, ADR 0022 C10):
+  `asm_legacy_imports` (one marker per imported schedule, with the import's counts and `over_cap`) and
+  `asm_legacy_import_runs` (the source run of the imported observations and the sha256 of the `assets.json` read).
+  `source` = `legacy_import` and `coverage` = `unverified` are fixed by CHECK. Drop recipe `rollback-drop-5020.sql` runs
+  first of all the recipes; it keeps the imported observations, and a re-import after a re-upgrade is a replay.
+- At every start the server imports, once per schedule, the `assets.json` history of the runs written before the durable
+  model (`db.ImportASMLegacyHistory`): one transaction per schedule, so a failure leaves no partial state and is retried
+  at the next start; bounded (500 runs, 5000 assets per run, 20000 observations per schedule, 10 minutes per start), a
+  bound that bites is counted, never silent. While a schedule is imported its inventory lock is held (up to about a
+  minute at the bound); a live observation write of that schedule that waits longer than 5 s is counted in
+  `observation_write_failures`, once per schedule, at the first start after the upgrade. Imported observations keep the run's own `last_seen` as `observed_at`, the
+  asset keeps the artifact's `first_seen`, and nothing is manufactured: carried-over entries, candidates and runs of the
+  durable path are skipped, only an IP literal's ports get an endpoint, service names are `service_hint` (inferred), and
+  no coverage row or marker is written, so an imported fact never qualifies an absence in the coverage diff.
+- The `assets.json` producer is not switched: the durable model still lacks fields of the consumer contract. A parity
+  test (`TestASMProjectionParityWithLegacyProducer`) lists every remaining difference between the projection and the
+  legacy producer and fails when one appears or disappears.
+
+### Added: scanner-side partial API inventory from the authorized ASM scan lifecycle (#322, Refs #314, Refs #328)
+
+- `asm_http_fingerprint` (the root request) and `asm_path_check` now derive sanitized API metadata from the response they
+  already received and store it through `db.IngestAPIRevision` as a `partial` observation revision, one source per original
+  origin (`scan-<origin id>`), attributed to the run (`run_id` and an `evidence=run-<id>-<tool>` reference in `actions.log`).
+  No imported specification is needed (#314 A21).
+- No new network operation, tool, route or permission: nothing is sent that was not sent before, only the bytes `asmGet` already
+  read for the title (64 KiB) are used, and `asm_path_check` still reads no body. A response is inventoried only when its media
+  type is JSON; only paths the server chose are keyed (never a `Location`); redirect hops are not inventoried.
+- Values are never stored: header values, cookies, query and body values are dropped. Kept are the method, the safe path, the
+  scheme/host/port origin, the status, the media type, an allow list of response header names and JSON field names through a
+  conservative name policy (secret-like and value-like names suppress the subtree). A truncated, invalid or unread body keeps the
+  operation and claims no body field. Scans never claim `complete` coverage, so absence never means removal.
+- A JSON 404/405/410/501 does not prove a probed path is an operation and is not inventoried (`status_not_operation`); 401/403
+  and other statuses are. An object with more than 32 distinct direct children is treated as a map keyed by data: its subtree is
+  dropped (the parent stays) and the observation is noted `body_redacted`.
+- Ingestion is best effort: an error is logged and counted (`api_inventory_failures`) and never changes the probe result.
+  New counter `api_observations`. Replaying the same observation in a run is a no-op.
+- Not yet: declared metadata discovery (A22), observed JSON types, per-source stop reasons, request-side parameters.
+
+### Added: bounded offline OpenAPI 3.0/3.1 structural normalization (issue 321, part of issue 314)
+
+- New pure-Go `asm.NormalizeOfflineOpenAPI`: strict bounded JSON (bytes, depth, nodes, duplicate keys, trailing data,
+  UTF-8) to a deterministic, declared-only result with operation and parameter IDs from `APIOperationKey` and
+  `APIParameterKey`, path/operation parameter override, request body and response (status selector, media type, headers)
+  structure, typed nested property and array nodes with requiredness, and bounded local `$ref` resolution with cycle,
+  depth and count limits. Compositions and unsupported keywords are `partial`/`unknown`, never flattened. External
+  references, servers, examples, defaults, descriptions, security data and vendor extensions are never fetched or
+  copied; omissions are reported in an explicit coverage block. No DB, no network, no stored documents.
+- An import over any budget or identity ceiling is rejected atomically by default (`RejectOnBudget`, #314 MVP policy);
+  truncate-with-coverage is an explicit opt-out, never a fallback.
+
+### Added: authorized read routes and graph JSON export of the API inventory (#324 slice 1, Refs #314, Refs #328)
+
+- Nine admin-only GET routes under `/api/asm/schedules/{id}/api-inventory/`: `origins`, `services`, `operations`,
+  `operations/{op}` (with its evidence references), `operations/{op}/parameters`, `sources`,
+  `sources/{source}/revisions`, `sources/{source}/revisions/{revision}/changes` and `graph.json`
+  (`?operation=` or `?service=` selects a part). Every route is bound to the schedule: an id of another schedule is 404
+  with no data. Lists are keyset pages (100 rows by default, 200 at most) with an opaque cursor bound to the schedule
+  and the list, so a malformed or foreign cursor is 400. Every answer carries the coverage the sources reported; a
+  revision whose details the retention removed says its changes are unknown. `graph.json` is the projection of
+  `asm.BuildAPIInventoryGraph` over the stored records, bounded at 2,000 operations and 20,000 parameters with explicit
+  truncation flags, and names every record it leaves out (unknown origin, no evidence reference) in an omission
+  manifest. No route contacts a target. `asm.APIProjectionOperation` gains an optional `OriginID`, so an operation
+  whose opaque service id is not an origin id hangs off its stored origin. No migration.
+
+### Added: schema claims of the API inventory (#323, Refs #314)
+
+- Migration `5013_asm_api_schema_claims.sql` (downgrade-safe: yes): `asm_api_schema_claims` and `asm_api_claim_changes`,
+  schedule-scoped, with a composite foreign key from every claim to the parameter observation of its revision (a claim for
+  a parameter outside the revision or the schedule is refused by the database). Drop recipe `rollback-drop-5013.sql`.
+- `APIIngestParameter.Claims` carries sanitized claims (`asm.APISchemaClaim` kinds and values, confidence
+  low|medium|high|unknown); they are written in the transaction of `IngestAPIRevision`, with the field-level changes of
+  `asm.DiffAPISchema` against the same baseline as the membership changes. A revision without claims keeps its digest
+  byte for byte (`api-revision/v2`), so stored revisions replay as no-ops; claims version it to `api-revision/v3`.
+  Claims and claim changes are pruned with the details of a revision; the ledger row stays. Keyset reads
+  `ListAPISchemaClaims` and `ListAPIClaimChanges`.
+
+
+### Added: durable, schedule-scoped API inventory and source revision ledger (#320, Refs #314, Refs #328)
+
+- Migration `5012_asm_api_inventory.sql` (downgrade-safe: yes): `asm_api_origins`, `asm_api_operations`,
+  `asm_api_parameters`, `asm_api_sources`, `asm_api_source_revisions`, `asm_api_operation_observations`,
+  `asm_api_parameter_observations` and `asm_api_revision_changes`, plus a unique index on `asm_runs (id, schedule_id)`
+  for run provenance. Every key starts with the schedule and every foreign key between the tables is composite, so the
+  database refuses a row that points into another schedule. Documented (specification) and observed (scan) facts are
+  separate columns and separate revisions; only sanitized identity metadata and opaque evidence references are stored,
+  never a raw value, body or specification text. Drop recipe `rollback-drop-5012.sql`; see `docs/schema-upgrade.md`.
+- `db/asm_api_inventory.go` is the storage layer only (no route, no network access): one-transaction ingest of an
+  `asm.APIRevision`, exact replay is a no-op, the same revision id with other content is rejected, concurrent revisions
+  of a schedule are serialized by a per-schedule advisory lock then a source row lock (fixed order; deadlock/serialization
+  aborts are retried 3 times, then `ErrAPIIngestAborted`), the per-schedule limits (50000 operations, 500000 parameters)
+  are exact under parallel ingest, first/last seen only move outwards, the changes of `asm.DiffAPIRevision` are stored
+  with the revision, a scan or an incomplete import never removes an operation, and the reads are scoped keyset pages.
+  Retention prunes only the details (observations, changes) of old revisions; the compact ledger row (id, digest,
+  coverage, scope/parser/policy revision) survives with its own limit of 10000 revisions per source (`ErrAPILedgerFull`),
+  so a replay of a pruned revision is still a no-op and never a new revision. The repository does not authorize sources or
+  verify completeness; the caller does. The fault hook and the limits are injected per call, not through package state.
+
 ### Fixed: queued automatic detection runs no longer start after the trigger is switched off (issue 92, part of epic 87)
 
 - Switching both `detection_auto` and `detection_auto_after_retest` off now stops the automatic runs that are still

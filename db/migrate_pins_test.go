@@ -55,6 +55,17 @@ var migrationPins = []migrationPin{
 	{"5009_chat_bridge_approvals.sql", "25e02da144b0614a84f5b172f62dbb178b3b17380a07db7faf245e59dc4d3874", "yes", ""},
 	{"5010_finding_assignee.sql", "2704f5c8c3b1384847f3732e172e1b3424618488a6b0afbd3446ed97005f5672", "yes", ""},
 	{"5011_benchmark_center.sql", "f724d0df8cffca6443ec1343efd8efe4d1cedcd6d520d2a83c79f5734af62aee", "yes", ""},
+	{"5012_asm_api_inventory.sql", "199f75bff28abcbf14333424d10aa45e7af812b5ac8f1747cf0d5be016dc7dcf", "yes", ""},
+	{"5013_asm_api_schema_claims.sql", "259853fb3817e266c05382bbc836d29bbc8de988dd2fb7f0d38deb5a46054cac", "yes", ""},
+	{"5014_asm_api_partial_reason.sql", "5e930406d318dd302cccb9faf1ae768f1086c58f2aeec5ca60c5ccc47ee5fa8b", "yes", ""},
+	{"5015_asm_inventory.sql", "46341c50b5ba8e3dc0b8df31ac10fcd78dab84b34924601be9a20ed9009dbfd6", "yes", ""},
+	{"5016_asm_run_coverage.sql", "fad8320b7597ac11f4c529af17f9b6878a729916cd756f02cff904524744b8d4", "yes", ""},
+	{"5017_asm_discovery_work.sql", "5dfcb92d3fe4618eed42c4a7cc854a7e785acfcd2c6dfd175244106660b57c7f", "yes", ""},
+	{"5018_asm_api_parameter_observation_fk_index.sql", "5fe052c76d4804d8c93b6d68900e0a2628ea91724ef89a652a6de4d7bcf6c796", "yes", ""},
+	{"5019_asm_api_operation_claims.sql", "54461c9f4ab52f0f1818080b1fd9824b5614b6039e0557309066e301d4193a81", "yes", ""},
+	{"5020_asm_legacy_import.sql", "e495a890996fa512cc285b1cdd189c975704e61f9382b2f63ecf198b2e52535b", "yes", ""},
+	{"5021_asm_discovery_work_host_scan.sql", "dc33395edd867ca6a78516be3fbe9f557e99591627f35e82a6044db07b7a3e78", "yes", ""},
+	{"5022_asm_api_parameter_observation_index_order.sql", "ff86a32a59d303bc52239dd08e46db7355dc8db95a0736dbd9aea954ef004f65", "yes", ""},
 }
 
 var migrationDowngradeRE = regexp.MustCompile(`^-- downgrade-safe: (yes|no): \S.*$`)

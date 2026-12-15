@@ -37,8 +37,9 @@ import (
 //   - retention (question 5, working default): the artifacts of the last 10 runs per schedule, actions.log of the last 3,
 //     counted per schedule (the schedule's own retention_runs and actions_log_runs); the baseline run's inventory is kept
 //     whatever its age, and run rows are kept;
-//   - a run is complete only if asm_finish_run was reached in the window and the discovery ran (ADR 5); an error, a stop,
-//     a closed window or an agent that ended without finishing never makes a baseline.
+//   - a run is complete only if its deterministic stages reached their end in the window, the discovery ran and its
+//     coverage qualifies (ADR 5, ADR 0022 C8; asm_pipeline.go); a stop, a closed window or a cut deterministic stage
+//     never makes a baseline. How the optional LLM stage ended does not decide it.
 
 // asmDriver runs the agent of a run. The real one is the chat agent (asmChatDrive); tests inject a scripted one.
 type asmDriver func(ctx context.Context, c *db.Conversation, msg string, maxTurns int, maxDuration time.Duration, emit func(db.Activity)) (string, error)
@@ -153,12 +154,10 @@ func (s *Server) StartASMRun(ctx context.Context, req ASMRunRequest) (*db.ASMRun
 	run, err := pg.StartASMRun(ctx, start)
 	if errors.Is(err, db.ErrASMRunActive) && run != nil && !rt.isActive(run.ID) {
 		// A run row that is active in the database but not in this process was left by a process that died. It would
-		// block the schedule for ever, so it ends as failed and the start is tried once more.
-		if ended, ferr := pg.FailASMRun(ctx, run.ID, "interrupted"); ferr == nil {
+		// block the schedule for ever, so it is ended and the start is tried once more.
+		// A run it was driving is recovered from its durable observations as partial (#385); see asmEndStaleRun.
+		if ended, ferr := s.asmEndStaleRun(ctx, run); ferr == nil {
 			if ended {
-				if err := s.asmSalvageArtifacts(ctx, run.ID); err != nil {
-					log.Printf("[asm] run=%d interrupted artifacts: %v", run.ID, err)
-				}
 				s.asmDropBuf(run.ID)
 				s.asmNotifyRunID(ctx, run.ID)
 			}
@@ -320,7 +319,7 @@ func (s *Server) asmPromptBody(sched *db.ASMSchedule, limits asm.Limits, windowE
 		"[organisation]", org,
 		"[organization]", org,
 		"[RoE-ID]", sched.RoeID,
-		"[scanner egress IPs]", "none: this release is passive and sends nothing to the organisation's systems",
+		"[scanner egress IPs]", "the egress address of this ARTEX server (port scans, service, TLS, HTTP and path probes of in-scope hosts)",
 		"[user agent]", limits.UserAgent,
 		"[window]", fmt.Sprintf("%s to %s %s", sched.WindowStart, sched.WindowEnd, sched.Timezone),
 		"[window end]", windowEnd.UTC().Format(time.RFC3339),
@@ -362,8 +361,9 @@ func (s *Server) asmFinishNudgeDue(ctx context.Context, runID int64, runCtx, par
 	return err == nil && cur.Status == db.ASMRunRunning
 }
 
-// driveASMRun runs the agent to its end and finishes the run. It runs in its own goroutine and never returns an error:
-// whatever happens, the run ends in a status.
+// driveASMRun runs the run's pipeline (asm_pipeline.go): the deterministic stages, then the optional LLM stage in what
+// is left of the window, and finishes the run. It runs in its own goroutine and never returns an error: whatever
+// happens, the run ends in a status.
 func (s *Server) driveASMRun(run *db.ASMRun, sched *db.ASMSchedule, conv *db.Conversation, taskID string, windowEnd time.Time) {
 	rt := s.asmRT()
 	pg := s.m.pg
@@ -391,86 +391,285 @@ func (s *Server) driveASMRun(run *db.ASMRun, sched *db.ASMSchedule, conv *db.Con
 	if remaining < time.Second {
 		remaining = time.Second
 	}
-	// The window is a hard deadline for the whole run: the agent's context ends with it (ADR 3.3). The remaining time is
-	// taken on the runtime's clock, so a test clock and the real one agree on how long that is.
+	// The window is a hard deadline for the whole run, shared by every stage (ADR 3.3, ADR 0022 C8). The remaining time
+	// is taken on the runtime's clock, so a test clock and the real one agree on how long that is.
 	runCtx, stop := context.WithTimeout(agent.WithPromptBody(ctx, s.asmPromptBody(sched, limits, windowEnd)), remaining)
 	defer stop()
 	runCtx, cancelRun := context.WithCancelCause(runCtx)
 	defer cancelRun(nil)
 	acct.cancel = cancelRun
 
-	msg := asmBrief(sched, run, windowEnd)
-	if _, err := pg.AppendConvActivity(conv.ID, db.Activity{Worker: db.ASMAgentKey, Kind: "user", Summary: firstLine(msg, 200), Detail: msg}); err != nil {
-		log.Printf("[asm] run=%d append brief: %v", run.ID, err)
+	// The call ledger (asm_agent.go) learns from the activity records which ASM calls the model asked for and which of
+	// them the harness answered with an error after the run's context was done; asmSettleCalls uses it below. It is open
+	// before the deterministic stages, whose calls go through the same asmCall.
+	led := rt.openLedger(run.ID)
+
+	// The deterministic stages first; they never wait for, and are never charged to, the LLM. They run in their own
+	// goroutine so that the window or a stop ends the wait for them even while one of their calls is in flight: that
+	// call is then settled like a model's call (asmSettleCalls, bounded by the settle grace), and finalize is not held
+	// up by it.
+	pipe := make(chan string, 1)
+	if ses, err := s.asmSessionForRun(ctx, run); err != nil {
+		log.Printf("[asm] run=%d pipeline session: %v", run.ID, err)
+		pipe <- "pipeline_error"
+	} else {
+		stages := s.asmRunPipeline
+		if rt.pipeline != nil {
+			stages = rt.pipeline
+		}
+		rt.wg.Add(1)
+		go func() {
+			defer rt.wg.Done()
+			pipe <- stages(runCtx, ses)
+		}()
 	}
-	emit := func(rec db.Activity) {
-		if _, err := pg.AppendConvActivity(conv.ID, rec); err != nil {
-			log.Printf("[asm] run=%d append activity: %v", run.ID, err)
+	detStop, piped := "", false
+	select {
+	case detStop = <-pipe:
+		piped = true
+	case <-runCtx.Done():
+		select {
+		case detStop = <-pipe: // it ended at the same time
+			piped = true
+		default:
+			detStop = "window_closed"
+			if !errors.Is(context.Cause(runCtx), context.DeadlineExceeded) {
+				detStop = "stopped"
+			}
 		}
 	}
-	drive := rt.drive
-	if drive == nil {
-		drive = s.asmChatDrive
-	}
-	maxTurns := s.agentMaxTurns(db.ASMAgentKey)
-	_, chatErr := drive(runCtx, conv, msg, maxTurns, remaining, emit)
-	// A model that ends its turn with plain text instead of calling asm_finish_run has not finished the run: while the
-	// window is open, remind it, at most asmMaxFinishNudges times, before the run is taken for no_finish.
-	for n := 0; n < asmMaxFinishNudges && chatErr == nil && s.asmFinishNudgeDue(ctx, run.ID, runCtx, ctx, windowEnd); n++ {
-		if _, err := pg.AppendConvActivity(conv.ID, db.Activity{Worker: db.ASMAgentKey, Kind: "user", Summary: firstLine(asmFinishNudge, 200), Detail: asmFinishNudge}); err != nil {
-			log.Printf("[asm] run=%d append nudge: %v", run.ID, err)
+
+	// The optional LLM stage in what is left of the same window: nothing was reserved for it.
+	var chatErr error
+	llmStatus := ""
+	remaining = windowEnd.Sub(rt.clock.Now())
+	switch {
+	case ctx.Err() != nil || detStop == "stopped":
+		llmStatus = asmLLMStopped
+	case !piped || runCtx.Err() != nil || remaining <= 0:
+		llmStatus = asmLLMNoWindow
+	default:
+		msg := asmBrief(sched, run, windowEnd)
+		if _, err := pg.AppendConvActivity(conv.ID, db.Activity{Worker: db.ASMAgentKey, Kind: "user", Summary: firstLine(msg, 200), Detail: msg}); err != nil {
+			log.Printf("[asm] run=%d append brief: %v", run.ID, err)
 		}
-		remaining = windowEnd.Sub(rt.clock.Now())
-		_, chatErr = drive(runCtx, conv, asmFinishNudge, min(maxTurns, asmNudgeMaxTurns), remaining, emit)
-	}
-	if chatErr != nil && runCtx.Err() == nil {
-		_, _ = pg.AppendConvActivity(conv.ID, db.Activity{Worker: db.ASMAgentKey, Kind: "text", IsError: true, Summary: "(error: " + chatErr.Error() + ")", Detail: chatErr.Error()})
+		emit := func(rec db.Activity) {
+			led.note(rec, runCtx.Err() != nil)
+			if _, err := pg.AppendConvActivity(conv.ID, rec); err != nil {
+				log.Printf("[asm] run=%d append activity: %v", run.ID, err)
+			}
+		}
+		drive := rt.drive
+		if drive == nil {
+			drive = s.asmChatDrive
+		}
+		maxTurns := s.agentMaxTurns(db.ASMAgentKey)
+		_, chatErr = drive(runCtx, conv, msg, maxTurns, remaining, emit)
+		// A model that ends its turn with plain text instead of calling asm_finish_run has not finished its analysis:
+		// while the window is open, remind it, at most asmMaxFinishNudges times.
+		for n := 0; n < asmMaxFinishNudges && chatErr == nil && s.asmFinishNudgeDue(ctx, run.ID, runCtx, ctx, windowEnd); n++ {
+			if _, err := pg.AppendConvActivity(conv.ID, db.Activity{Worker: db.ASMAgentKey, Kind: "user", Summary: firstLine(asmFinishNudge, 200), Detail: asmFinishNudge}); err != nil {
+				log.Printf("[asm] run=%d append nudge: %v", run.ID, err)
+			}
+			remaining = windowEnd.Sub(rt.clock.Now())
+			_, chatErr = drive(runCtx, conv, asmFinishNudge, min(maxTurns, asmNudgeMaxTurns), remaining, emit)
+		}
+		if chatErr != nil && runCtx.Err() == nil {
+			_, _ = pg.AppendConvActivity(conv.ID, db.Activity{Worker: db.ASMAgentKey, Kind: "text", IsError: true, Summary: "(error: " + chatErr.Error() + ")", Detail: chatErr.Error()})
+		}
+		llmStatus = s.asmLLMStatus(context.WithoutCancel(ctx), run.ID, runCtx, windowEnd, acct, chatErr)
 	}
 	_ = pg.TouchConversation(conv.ID)
 
-	// From here on the run's context is not used: finishing a run must not depend on a deadline that has passed.
-	fctx, fcancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	// From here on the run's context is not used: finishing a run must not depend on a deadline that has passed. This
+	// is the finalize margin: its own context, after the window, that no stage can use up.
+	fctx, fcancel := context.WithTimeout(context.WithoutCancel(ctx), asmFinalizeTimeout)
 	defer fcancel()
-	s.finishASMRun(fctx, run, taskID, runCtx, ctx, chatErr)
+	// When the window closed or the run was stopped during a deterministic stage, the executors get a bounded moment to
+	// see it and close their items (not_run WINDOW_CLOSED); their calls still in flight are then settled like the
+	// model's, and the runner waits once more, bounded, for an executor a call held up. A coverage write an executor
+	// makes after the calls are settled is late and dropped (asmLedgerClosed).
+	if !piped {
+		piped = asmAwait(pipe, asmPipelineDrain)
+	}
+	// Every end path settles the run's calls before the counters are frozen by asmFinalize.
+	s.asmSettleCalls(fctx, run, runCtx)
+	if !piped {
+		asmAwait(pipe, asmPipelineDrain)
+	}
+	s.finishASMRun(fctx, run, taskID, runCtx, ctx, detStop, llmStatus)
 }
 
-// finishASMRun ends a run the agent has stopped working on, if asm_finish_run did not end it, then writes the rows,
-// the log, the task status and the retention. The status comes from why the agent stopped:
+// asmSettleCalls accounts for the ASM calls of a run whose agent has stopped, before the run is finalised:
 //
-//   - the agent called asm_finish_run: that call decided complete or partial, and stays;
-//   - the run window ended or the operator stopped the run: partial (window_closed, stopped);
-//   - the agent ended without finishing: partial (no_finish: out of turns, out of time, or it just stopped);
-//   - the agent could not run or failed with an error that is not a stop: failed (llm_unavailable, agent_error).
+//  1. no new call enters asmCall (a call that tries is late: server log line only);
+//  2. it waits until the calls in asmCall have returned, or rt.settleGrace (asmSettleGrace) has passed;
+//  3. the calls the model asked for, that the harness answered with an error after the run's context was done and that
+//     never entered asmCall, are not started;
+//  4. while the run is running, each not-started call gets one actions.log line "interrupted <REASON> not_started" and
+//     the counters interrupted and interrupted_not_started; when the model already ended the run with asm_finish_run,
+//     its stored summary.md, counters and actions.log stay as they are and each not-started call is only a server log
+//     line;
+//  5. the ledger is closed: a call that returns later is late (asmLog).
+//
+// It runs once per run; a second call does nothing.
+func (s *Server) asmSettleCalls(ctx context.Context, run *db.ASMRun, runCtx context.Context) {
+	rt := s.asmRT()
+	led := rt.ledgerOf(run.ID)
+	if led == nil {
+		return
+	}
+	led.mu.Lock()
+	if led.settling {
+		led.mu.Unlock()
+		return
+	}
+	led.settling = true
+	var idle chan struct{}
+	if led.inflight > 0 {
+		idle = make(chan struct{})
+		led.idle = idle
+	}
+	led.mu.Unlock()
+	if idle != nil {
+		grace := rt.settleGrace
+		if grace <= 0 {
+			grace = asmSettleGrace
+		}
+		t := time.NewTimer(grace)
+		select {
+		case <-idle:
+		case <-t.C:
+		}
+		t.Stop()
+	}
+
+	led.mu.Lock()
+	defer led.mu.Unlock()
+	if led.closed {
+		return
+	}
+	led.closed = true
+	if led.inflight > 0 {
+		log.Printf("[asm] run=%d %d tool calls still running at the run's end; their results are late", run.ID, led.inflight)
+	}
+	var notStarted []asmRequest
+	for _, id := range led.order {
+		if led.errAfterDone[id] && !led.started[id] {
+			notStarted = append(notStarted, led.requested[id])
+		}
+	}
+	if len(notStarted) == 0 {
+		return
+	}
+	reason := s.asmInterruptReason(runCtx, &asmSession{run: run})
+	stamp := rt.clock.Now().UTC().Format(time.RFC3339)
+	buf, err := s.asmBuf(ctx, run.ID)
+	if err != nil {
+		log.Printf("[asm] run=%d actions.log: %v", run.ID, err)
+		return
+	}
+	finished := false
+	err = s.m.pg.WithASMRun(ctx, run.ID, func(t *db.ASMRunTx) error {
+		if t.Run.Status != db.ASMRunRunning {
+			finished = true
+			return nil
+		}
+		c := parseASMCounters(t.Run.Counters)
+		c["interrupted"] += int64(len(notStarted))
+		c["interrupted_not_started"] += int64(len(notStarted))
+		if err := t.SetCounters(c.marshal()); err != nil {
+			return err
+		}
+		for _, r := range notStarted {
+			line := fmt.Sprintf("%s tool=%s interrupted %s not_started", stamp, r.tool, reason)
+			if r.host != "" {
+				line += " host=" + r.host
+			}
+			buf.appendLog(asmOneLine(line, asmLogLineMax) + "\n")
+		}
+		return nil
+	})
+	if err != nil {
+		log.Printf("[asm] run=%d settle not-started calls: %v", run.ID, err)
+		return
+	}
+	if finished {
+		for _, r := range notStarted {
+			log.Printf("[asm] run=%d late tool result after finalize: tool=%s interrupted %s not_started host=%s", run.ID, r.tool, reason, r.host)
+		}
+		return
+	}
+	// Each not-started call with a target records not_run for it (#378); a failed write is counted like asmLog does.
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWriteTimeout)
+	defer cancel()
+	var failed asmCounters
+	for _, r := range notStarted {
+		if r.check == "" || r.target == "" {
+			continue
+		}
+		e := asm.CoverageEntry{Check: r.check, Target: r.target, Outcome: asm.CoverageNotRun, Detail: reason}
+		if asmEvidenceRefRE.MatchString(r.id) {
+			e.Evidence = r.id // one attempt per call: two calls of one target are not a replay
+		}
+		failed = asmAddDelta(failed, s.asmRecordCoverage(wctx, run.ID, r.tool, e))
+	}
+	if len(failed) == 0 {
+		return
+	}
+	if err := s.m.pg.WithASMRun(wctx, run.ID, func(t *db.ASMRunTx) error {
+		if t.Run.Status != db.ASMRunRunning {
+			return nil
+		}
+		c := parseASMCounters(t.Run.Counters)
+		for k, v := range failed {
+			c[k] += v
+		}
+		return t.SetCounters(c.marshal())
+	}); err != nil {
+		log.Printf("[asm] run=%d settle coverage counters: %v", run.ID, err)
+	}
+}
+
+// finishASMRun ends a run whose stages have stopped, if the model's asm_finish_run did not end it, then writes the rows,
+// the log, the task status and the retention. The status comes from the deterministic stages (ADR 0022 C8), never from
+// how the optional LLM stage ended:
+//
+//   - the model called asm_finish_run: that call decided complete or partial (never complete when a deterministic
+//     stage was cut, asmFinalize), and stays;
+//   - the operator stopped the run or the server is shutting down: partial (stopped);
+//   - a deterministic stage did not reach its end: partial with its reason (window_closed, tool_budget, ...);
+//   - the run window ended before the deterministic stages reached their end: partial (window_closed); a window that
+//     only cut the LLM stage is the LLM stage's status (window_closed) and leaves the run to its coverage;
+//   - otherwise the run is finalized on its deterministic coverage: complete when the discovery ran, its gates pass and
+//     the coverage manifest is whole (asmFinalize), partial otherwise. The LLM being unavailable, failing, using its
+//     token budget or ending without asm_finish_run is the LLM stage's status (llmStatus), not the run's.
 //
 // A partial or failed run keeps what it recorded (assets.json, findings.json, summary.md) and is never a baseline.
-func (s *Server) finishASMRun(ctx context.Context, run *db.ASMRun, taskID string, runCtx, parent context.Context, chatErr error) {
+func (s *Server) finishASMRun(ctx context.Context, run *db.ASMRun, taskID string, runCtx, parent context.Context, detStop, llmStatus string) {
 	pg := s.m.pg
 	cur, err := pg.GetASMRun(ctx, run.ID)
 	if err != nil {
 		log.Printf("[asm] run=%d finish: %v", run.ID, err)
 		return
 	}
-	var acct *asmTokens
-	if v, ok := asmTokenAccts.Load(run.ID); ok {
-		acct = v.(*asmTokens)
-	}
 	if cur.Status == db.ASMRunRunning {
+		// The LLM stage's status goes into the counters before finalize, so summary.md shows it.
+		s.asmRecordLLMStage(ctx, run.ID, llmStatus)
 		ses, serr := s.asmSessionForRun(ctx, cur)
 		end := asmEnd{runner: true}
-		var noLLM errASMNoLLM
+		// A window that closed after the deterministic stages reached their end only cut the optional LLM stage
+		// (llm_stage:window_closed): the run is decided by its deterministic coverage (ADR 0022 C8).
+		detDone := parseASMCounters(cur.Counters)[asmCtrDetDone] > 0
+		windowDone := !detDone && (errors.Is(context.Cause(runCtx), context.DeadlineExceeded) ||
+			(cur.WindowEnd != nil && !s.asmRT().clock.Now().Before(*cur.WindowEnd)))
 		switch {
 		case parent.Err() != nil && !errors.Is(context.Cause(parent), agent.AbortChatTurnFinished) && !errors.Is(runCtx.Err(), context.DeadlineExceeded):
 			end.partial = "stopped" // the operator stopped the conversation, or the server is shutting down
-		case acct != nil && acct.exceeded():
-			end.partial = asmStopTokenBudget
-		case runCtx.Err() != nil || (cur.WindowEnd != nil && !s.asmRT().clock.Now().Before(*cur.WindowEnd)):
+		case detStop != "":
+			end.partial = detStop
+		case windowDone:
 			end.partial = "window_closed"
-		case errors.As(chatErr, &noLLM):
-			end.failed = "llm_unavailable"
-		case chatErr != nil:
-			end.failed = "agent_error"
-		default:
-			end.partial = "no_finish"
 		}
 		if serr != nil {
 			log.Printf("[asm] run=%d session: %v", run.ID, serr)
@@ -483,6 +682,8 @@ func (s *Server) finishASMRun(ctx context.Context, run *db.ASMRun, taskID string
 		if err != nil {
 			return
 		}
+	} else {
+		s.asmRecordLLMStage(ctx, run.ID, llmStatus)
 	}
 	if err := s.asmSyncTokens(ctx, run.ID); err != nil {
 		log.Printf("[asm] run=%d token counters: %v", run.ID, err)
@@ -652,7 +853,7 @@ type asmEnded struct {
 	ResolvedFindings int
 }
 
-// asmFinalize ends a run: it computes the status, the diff against the baseline and the five artifacts from the run's
+// asmFinalize ends a run: it computes the status, the diff against the baseline and the artifacts from the run's
 // buffer, stores them and marks the run in one transaction. It is the only place a run leaves "running".
 //
 // With a baseline that exists but cannot be read, the model's finish is refused (it cannot know what is new) and the
@@ -673,6 +874,7 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 		end.failed, end.partial = "baseline_unreadable", ""
 	}
 	now := s.asmRT().clock.Now().UTC()
+	covLost := s.asmRT().coverageLost(ses.run.ID) // read before the buffer is locked (lock order: rt.mu, then a buffer)
 	var out asmEnded
 	err = s.m.pg.WithASMRun(ctx, ses.run.ID, func(t *db.ASMRunTx) error {
 		if t.Run.Status != db.ASMRunRunning {
@@ -690,12 +892,16 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 			stop = end.failed
 		case end.partial != "":
 			stop = end.partial
-		case ses.windowClosed(now):
-			stop = "window_closed"
+		case ses.windowClosed(now) && c[asmCtrDetDone] == 0:
+			stop = "window_closed" // after deterministic_done the window only cut the optional LLM stage (C8)
+		case c[asmCtrDetIncomplete] > 0:
+			stop = asmDetStopOf(c) // a deterministic stage was cut: the model's finish cannot make the run complete
 		case c["discovery_ok"] == 0:
 			stop = "no_discovery"
 		case gate != "":
 			stop = gate // a CT lookup failed or came back empty after names: the run is not a baseline
+		case covLost || c[asmCoverageWriteFailures] > 0:
+			stop = asm.CoverageMissing // a coverage attempt was not stored (#378): the manifest is incomplete
 		default:
 			complete = true
 		}
@@ -707,8 +913,27 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 			status = db.ASMRunComplete
 		}
 		// Diff computes the statuses and the changes. A partial run never resolves a finding or removes an asset. The
-		// inventory CSV reconciliation (ADR 5) is not part of this phase.
-		r := asm.Diff(base, cur, asm.DiffOptions{Complete: complete, Now: now})
+		// inventory CSV reconciliation (ADR 5) is not part of this phase. A run with a coverage version is diffed with
+		// its coverage manifest (asm_coverage_diff.go); without a usable one it fails closed and is not complete.
+		opts := asm.DiffOptions{Complete: complete, Now: now}
+		covVersion, manifest := s.asmCoverageOptions(ctx, t.Run, buf, &opts)
+		r := asm.Diff(base, cur, opts)
+		if r.CoverageError != "" && status != db.ASMRunFailed {
+			if complete {
+				stop = r.CoverageError
+			}
+			complete, status = false, db.ASMRunPartial
+		}
+		// coverage.json and the summary's coverage section (#379) describe the manifest the diff used. A manifest
+		// missing an attempt that was not stored is published as it is, with its coverage error.
+		covErr := r.CoverageError
+		if covErr == "" && (covLost || c[asmCoverageWriteFailures] > 0) {
+			covErr = asm.CoverageMissing
+		}
+		cov, err := asmCoverageReportOf(ses.run.ID, covVersion, manifest, covErr)
+		if err != nil {
+			return err
+		}
 		files := map[string][]byte{"actions.log": bytes.Clone(buf.log)}
 		if files["assets.json"], err = asm.MarshalAssets(r.Assets); err != nil {
 			return err
@@ -723,8 +948,11 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 		}
 		c["assets"], c["findings"] = int64(len(cur.Assets)), int64(len(cur.Findings))
 		asmApplyTokens(ses.run.ID, c)
-		files["summary.md"] = []byte(asmSummary(ses, status, stop, now, hasBase, r, c, asmClean(end.narrative, asmNarrativeMaxBytes)))
-		for _, name := range []string{"assets.json", "findings.json", "changes.json", "summary.md", "actions.log"} {
+		if cov.File != nil {
+			files["coverage.json"] = cov.File
+		}
+		files["summary.md"] = []byte(asmSummary(ses, status, stop, now, hasBase, r, c, asmClean(end.narrative, asmNarrativeMaxBytes), cov))
+		for _, name := range []string{"assets.json", "findings.json", "changes.json", "coverage.json", "summary.md", "actions.log"} {
 			content, ok := files[name]
 			if !ok {
 				continue
@@ -733,7 +961,7 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 			if err != nil {
 				return err
 			}
-			if art.Truncated && (name == "assets.json" || name == "findings.json" || name == "changes.json") {
+			if art.Truncated && (name == "assets.json" || name == "findings.json" || name == "changes.json" || name == "coverage.json") {
 				return refuse(asmReasonCap, name+" is larger than its cap; the run cannot be finished as stored")
 			}
 		}

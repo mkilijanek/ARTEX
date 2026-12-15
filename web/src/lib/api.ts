@@ -6,10 +6,16 @@
 import { classifyHttpFailure, loginPayload } from "@/lib/access";
 import type { ASMArtifact, ASMRun, ASMSchedule, StartRunResult } from "@/lib/asm";
 import { parseStartRun } from "@/lib/asm";
+import {
+  type APIInvExportFormat,
+  type APIInvExportSelection,
+  type APIInvList,
+  apiInvExportTarget,
+  apiInvPaths,
+} from "@/lib/asm-api-inventory";
 import type { Me } from "@/lib/auth";
 import type { ChatMention } from "@/lib/chat-mentions";
 import { MOCK } from "@/lib/mock/enabled";
-import { mockHandle } from "@/lib/mock/handler";
 import { reportExportFilename, reportExportUrl } from "@/lib/report-export.mjs";
 import { signalRequest } from "@/lib/signal-account";
 import type {
@@ -153,7 +159,11 @@ function announceAccessFailure(kind: "forbidden_role" | "password_change_require
 }
 
 export async function http<T>(path: string, init?: RequestInit): Promise<T> {
-  if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
+  // The demo dataset (lib/mock) is loaded on demand: a static import would ship it on every route of the real build.
+  if (MOCK) {
+    const { mockHandle } = await import("@/lib/mock/handler");
+    return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
+  }
   const token = getToken();
   const r = await fetch(`/api${path}`, {
     ...init,
@@ -1018,7 +1028,13 @@ export const api = {
   // asmArtifactBlob fetches one stored file (or the baseline.json view) with the Bearer header; the server never
   // serves it as HTML. truncated is the server's flag that the stored file was cut at its size cap.
   asmArtifactBlob: async (runId: number, name: string) => {
-    if (MOCK) throw new Error("ASM files are not available in the demo");
+    if (MOCK) {
+      // The demo runs' synthetic files (lib/mock/asm.ts); anything else is not in the demo.
+      const { mockASMArtifact } = await import("@/lib/mock/asm");
+      const text = mockASMArtifact(runId, name);
+      if (text === undefined) throw new Error("ASM files are not available in the demo");
+      return { blob: new Blob([text], { type: "application/octet-stream" }), truncated: false };
+    }
     const token = getToken();
     const r = await fetch(`/api/asm/runs/${runId}/artifacts/${encodeURIComponent(name)}`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
@@ -1061,6 +1077,60 @@ export const api = {
       throw new Error(message);
     }
     return await r.blob();
+  },
+  // ---- ASM API inventory (issue #324 slice 1 read contract; admin only, schedule-scoped, GET only) ----
+  // The answers are returned raw and checked by parsePage in lib/asm-api-inventory, so a body that is not an inventory
+  // page (the demo's {} for an unknown route) is shown as unavailable, never as an empty inventory.
+  asmApiInvList: (scheduleId: number, list: APIInvList, cursor?: string) =>
+    get<unknown>(apiInvPaths.list(scheduleId, list, cursor)),
+  asmApiInvOperation: (scheduleId: number, op: string, cursor?: string) =>
+    get<unknown>(apiInvPaths.operation(scheduleId, op, cursor)),
+  asmApiInvParameters: (scheduleId: number, op: string, cursor?: string) =>
+    get<unknown>(apiInvPaths.parameters(scheduleId, op, cursor)),
+  asmApiInvRevisions: (scheduleId: number, source: string, cursor?: string) =>
+    get<unknown>(apiInvPaths.revisions(scheduleId, source, cursor)),
+  asmApiInvChanges: (scheduleId: number, source: string, revision: string, cursor?: string) =>
+    get<unknown>(apiInvPaths.changes(scheduleId, source, revision, cursor)),
+  // #486: the schema of one operation, its claim changes and the evidence of one of its parameters (admin only, GET only).
+  asmApiInvSchema: (scheduleId: number, op: string, cursor?: string) =>
+    get<unknown>(apiInvPaths.schema(scheduleId, op, cursor)),
+  asmApiInvOperationClaimChanges: (scheduleId: number, op: string, cursor?: string) =>
+    get<unknown>(apiInvPaths.operationClaimChanges(scheduleId, op, undefined, cursor)),
+  asmApiInvParameterEvidence: (scheduleId: number, op: string, param: string, cursor?: string) =>
+    get<unknown>(apiInvPaths.parameterEvidence(scheduleId, op, param, cursor)),
+  // asmApiInvExportBlob downloads one export of the stored API inventory (api_inventory.json, openapi.json, graph.json,
+  // graph.svg, api_operations.csv or api_parameters.csv) of the whole schedule, a service or an operation. The server contacts no target. Every id is validated by
+  // apiInvExportTarget before it is put in the URL; the body is saved, never rendered.
+  asmApiInvExportBlob: async (
+    scheduleId: number,
+    format: APIInvExportFormat,
+    sel: APIInvExportSelection,
+    origin?: string,
+  ) => {
+    if (MOCK) throw new Error("ASM exports are not available in the demo");
+    const target = apiInvExportTarget(scheduleId, format, sel, origin);
+    if (!target) throw new Error("invalid API inventory export selection");
+    const token = getToken();
+    const r = await fetch(`/api${target.path}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (r.status === 401) {
+      logoutOnUnauthorized();
+      throw new Error("Unauthorized");
+    }
+    if (!r.ok) {
+      let message = `${format}: ${r.status}`;
+      try {
+        const payload = (await r.json()) as { error?: unknown };
+        if (typeof payload.error === "string" && payload.error.trim()) message = payload.error.trim();
+      } catch {
+        // Keep the status-based message.
+      }
+      const error = new Error(message) as Error & { status?: number };
+      error.status = r.status;
+      throw error;
+    }
+    return { blob: await r.blob(), filename: target.filename };
   },
 
   // ---- app settings (runtime toggles) ----
