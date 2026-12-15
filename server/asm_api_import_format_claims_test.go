@@ -263,6 +263,55 @@ func TestOfflineImportFormatClaimsStoredAndExported(t *testing.T) {
 			t.Errorf("the OpenAPI document holds %s", bad)
 		}
 	}
+	// #511: the nested response body of the canonical export is inlined at its body paths, each nested schema naming its
+	// canonical record by x-artex-id, with the stored documented claims and no projection omission.
+	var doc struct {
+		Paths map[string]map[string]struct {
+			Responses map[string]struct {
+				Content map[string]struct {
+					Schema map[string]any `json:"schema"`
+				} `json:"content"`
+			} `json:"responses"`
+		} `json:"paths"`
+		Inventory struct {
+			Omissions []asm.APIProjectionOmission `json:"omissions"`
+		} `json:"x-artex-inventory"`
+	}
+	if err := json.Unmarshal(openapi.Body.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Inventory.Omissions) != 0 {
+		t.Errorf("projection omissions %+v", doc.Inventory.Omissions)
+	}
+	root := doc.Paths["/things"]["get"].Responses["200"].Content["application/json"].Schema
+	var strip func(s map[string]any, path string) map[string]any
+	strip = func(s map[string]any, path string) map[string]any {
+		out := map[string]any{}
+		for k, v := range s {
+			switch k {
+			case "x-artex-id":
+				if want := "response|200|body||" + asmClaimsJSON + "|" + path; names[v.(string)] != want {
+					t.Errorf("nested schema at %q names %s, want the record %s", path, names[v.(string)], want)
+				}
+			case "x-artex-source", "x-artex-source-kind", "x-artex-evidence":
+			case "properties":
+				props := map[string]any{}
+				for n, c := range v.(map[string]any) {
+					props[n] = strip(c.(map[string]any), strings.TrimPrefix(path+"."+n, "."))
+				}
+				out[k] = props
+			case "items":
+				out[k] = strip(v.(map[string]any), path+".[]")
+			default:
+				out[k] = v
+			}
+		}
+		return out
+	}
+	nestedJSON, _ := json.Marshal(strip(root, ""))
+	if want := `{"properties":{"mail":{"format":"email","type":"string","writeOnly":true,"x-artex-requiredness":"optional"},"tags":{"items":{"format":"uuid","type":"string","x-artex-requiredness":"unknown"},"type":"array","uniqueItems":true,"x-artex-requiredness":"optional"}},"type":"object"}`; string(nestedJSON) != want {
+		t.Errorf("nested response schema\n got %s\nwant %s", nestedJSON, want)
+	}
 }
 
 // The parser bump (offline-openapi/2) gives a document stored by the previous parser one new revision (never a conflict);

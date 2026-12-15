@@ -108,8 +108,9 @@ func BuildAPIOpenAPI31(in APIProjectionInput, originID string) (APIOpenAPIProjec
 // documented "required" sets "required" on a parameter, a response header and
 // the request body (when every request body media type is required).
 // Observed types never become "type": they are listed in the schema extension
-// x-artex-observed-types. Nested body nodes stay omitted. A field of a
-// parameter outside the input is ignored.
+// x-artex-observed-types. Nested body records are inlined under their root
+// body schema (apiOpenAPINested). A field of a parameter outside the input is
+// ignored.
 func BuildAPIOpenAPI31WithClaims(in APIProjectionInput, originID string, fields []APISchemaField) (APIOpenAPIProjection, error) {
 	return BuildAPIOpenAPI31WithAuth(in, originID, fields, nil)
 }
@@ -166,6 +167,10 @@ func apiAuthSchemeObject(tok string) map[string]any {
 // without claims inherits nothing. An entry with a token outside the closed set
 // is refused.
 func BuildAPIOpenAPI31WithAuth(in APIProjectionInput, originID string, fields []APISchemaField, auth map[string]APIOperationAuth) (APIOpenAPIProjection, error) {
+	return buildAPIOpenAPI31(in, originID, fields, auth, apiOpenAPIDefaultNestedBounds())
+}
+
+func buildAPIOpenAPI31(in APIProjectionInput, originID string, fields []APISchemaField, auth map[string]APIOperationAuth, bounds apiOpenAPINestedBounds) (APIOpenAPIProjection, error) {
 	for _, a := range auth {
 		if !a.Conflict && len(a.Tokens) == 0 {
 			return APIOpenAPIProjection{}, apiProjectionError()
@@ -245,6 +250,7 @@ func BuildAPIOpenAPI31WithAuth(in APIProjectionInput, originID string, fields []
 	}
 	paths := map[string]any{}
 	schemes := map[string]any{}
+	nested := &apiOpenAPINested{claims: claims, bounds: bounds, omit: omit}
 	for _, c := range candidates {
 		id := c.node.ID
 		if pathMethods[c.path+"\x00"+c.method] != 1 || len(shapePaths[c.shape]) > 1 {
@@ -293,10 +299,10 @@ func BuildAPIOpenAPI31WithAuth(in APIProjectionInput, originID string, fields []
 		requestContent := map[string]any{}
 		var requestRequired []string
 		responses := map[string]any{}
+		bodies := map[apiOpenAPIBodyKey]*apiOpenAPIBodyNode{}
 		for _, n := range params[id] {
 			p := n.Parameter.Identity
-			provenance := map[string]any{"x-artex-id": n.ID, "x-artex-source": n.Parameter.SourceID,
-				"x-artex-source-kind": APISourceProvenance(n.Parameter.SourceID), "x-artex-evidence": n.Parameter.EvidenceID}
+			provenance := apiOpenAPIProvenance(n)
 			if p.Direction == "request" && p.Location != "body" {
 				if p.Location == "header" {
 					switch strings.ToLower(p.Name) {
@@ -321,23 +327,12 @@ func BuildAPIOpenAPI31WithAuth(in APIProjectionInput, originID string, fields []
 				continue
 			}
 			if p.Location == "body" {
-				if len(p.BodyPath) != 0 {
-					omit(n.ID, "nested_schema_projection_pending")
-					continue
+				// Every body record joins the tree of its media type; the trees are rendered below, in sorted order.
+				k := apiOpenAPIBodyKey{direction: p.Direction, selector: p.ResponseSelector, media: p.MediaType}
+				if bodies[k] == nil {
+					bodies[k] = &apiOpenAPIBodyNode{}
 				}
-				provenance["schema"] = apiOpenAPISchema(claims[n.ID])
-				if p.Direction == "request" {
-					requestContent[p.MediaType] = provenance
-					requestRequired = append(requestRequired, apiOpenAPIRequiredness(claims[n.ID]))
-				} else {
-					r := apiOpenAPIResponse(responses, p.ResponseSelector)
-					content, ok := r["content"].(map[string]any)
-					if !ok {
-						content = map[string]any{}
-						r["content"] = content
-					}
-					content[p.MediaType] = provenance
-				}
+				bodies[k].insert(p.BodyPath, n)
 			} else if p.Direction == "response" && p.Location == "header" {
 				if strings.EqualFold(p.Name, "content-type") {
 					omit(n.ID, "reserved_openapi_response_header")
@@ -357,6 +352,28 @@ func BuildAPIOpenAPI31WithAuth(in APIProjectionInput, originID string, fields []
 				}
 				headers[strings.ToLower(p.Name)] = provenance
 			}
+		}
+		for _, k := range apiOpenAPISortedBodyKeys(bodies) {
+			root := bodies[k]
+			entry := map[string]any{"x-artex-placeholder": true}
+			req := APISchemaRequirednessNone
+			if root.param != nil {
+				entry = apiOpenAPIProvenance(*root.param)
+				req = apiOpenAPIRequiredness(claims[root.param.ID])
+			}
+			entry["schema"] = nested.schema(root, 0)
+			if k.direction == "request" {
+				requestContent[k.media] = entry
+				requestRequired = append(requestRequired, req)
+				continue
+			}
+			r := apiOpenAPIResponse(responses, k.selector)
+			content, ok := r["content"].(map[string]any)
+			if !ok {
+				content = map[string]any{}
+				r["content"] = content
+			}
+			content[k.media] = entry
 		}
 		if len(parameters) > 0 {
 			operation["parameters"] = parameters
@@ -404,7 +421,7 @@ func BuildAPIOpenAPI31WithAuth(in APIProjectionInput, originID string, fields []
 		"paths":   paths,
 		"x-artex-inventory": map[string]any{"reconstructed": true, "partial": true,
 			"origin_id": origin.ID, "omissions": omissions, "schema_projection": "identity_and_documented_claims",
-			"limitation": "Known identities; type, format, required, the integer bounds and the boolean keywords deprecated, readOnly, writeOnly and uniqueItems come only from documented schema claims (the latest revision of each specification source); a declared pattern, enum or default is named in x-artex-documented-constraints without its value; observed types only from x-artex-observed-types, never as type; operation security comes only from documented auth claims, under synthetic scheme names with no scopes, parameter names or URLs (x-artex-authentication is unknown without a claim); nested schemas are not reconstructed."},
+			"limitation": "Known identities; type, format, required, the integer bounds and the boolean keywords deprecated, readOnly, writeOnly and uniqueItems come only from documented schema claims (the latest revision of each specification source); a declared pattern, enum or default is named in x-artex-documented-constraints without its value; observed types only from x-artex-observed-types, never as type; operation security comes only from documented auth claims, under synthetic scheme names with no scopes, parameter names or URLs (x-artex-authentication is unknown without a claim); nested body schemas are inlined from the stored body paths as properties and items (no $ref), with no type, format or requiredness beyond the documented claims of each nested record; a nested property is in its parent's required list only when documented as required; a nested schema without a documented type, or standing for a record that is not stored, is an x-artex-placeholder; a nested record without a documented type, under a record that is not stored, or cut by the depth or node bound, is listed in omissions."},
 	}
 	if len(schemes) > 0 {
 		doc["components"] = map[string]any{"securitySchemes": schemes}
