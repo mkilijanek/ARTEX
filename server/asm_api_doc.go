@@ -9,6 +9,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -50,7 +51,7 @@ import (
 //     carries the run (run_id), the observation time and the content-derived evidence reference; the coverage attempt
 //     carries the per-run evidence reference. The origin is the observed origin that was requested, never a declared
 //     server URL.
-//   - Coverage. One attempt per (origin, path): check "api_doc.<index of the path>", target the endpoint key of the
+//   - Coverage. One attempt per (origin, path): check "api_doc.<digest of the path>", target the endpoint key of the
 //     observed origin. The check is not in the capability table (asm/coverage_capability.go), so no outcome of it ever
 //     qualifies the removal of anything. A missing (NOT_FOUND), refused (ACCESS_DENIED), invalid (INVALID_DOCUMENT),
 //     oversized (TOO_LARGE), unsupported or unreadable document is an explicit limitation, never evidence that no API
@@ -68,35 +69,36 @@ const (
 
 // Fixed detail tokens of the coverage attempts of declared-metadata fetches.
 const (
-	asmDocIngested     = "INGESTED"
-	asmDocReplay       = "REPLAY"
-	asmDocNotFound     = "NOT_FOUND"
-	asmDocDenied       = "ACCESS_DENIED"
-	asmDocHTTP5xx      = "HTTP_5XX"
-	asmDocTooLarge     = "TOO_LARGE"
-	asmDocInvalid      = "INVALID_DOCUMENT"
-	asmDocUnsupported  = "UNSUPPORTED_FORMAT"
-	asmDocEncoded      = "ENCODED_BODY"
-	asmDocReadFailed   = "READ_FAILED"
-	asmDocStoreFailed  = "STORE_FAILED"
-	asmDocBudget       = "API_DOC_BUDGET"
-	asmDocRedirectOut  = "REDIRECT_OTHER_ORIGIN"
-	asmDocRedirectPath = "REDIRECT_UNAPPROVED"
-	asmDocRedirects    = "TOO_MANY_REDIRECTS"
+	asmDocIngested        = "INGESTED"
+	asmDocReplay          = "REPLAY"
+	asmDocNotFound        = "NOT_FOUND"
+	asmDocDenied          = "ACCESS_DENIED"
+	asmDocHTTP5xx         = "HTTP_5XX"
+	asmDocTooLarge        = "TOO_LARGE"
+	asmDocInvalid         = "INVALID_DOCUMENT"
+	asmDocUnsupported     = "UNSUPPORTED_FORMAT"
+	asmDocEncoded         = "ENCODED_BODY"
+	asmDocReadFailed      = "READ_FAILED"
+	asmDocStoreFailed     = "STORE_FAILED"
+	asmDocBudget          = "API_DOC_BUDGET"
+	asmDocRedirectOut     = "REDIRECT_OTHER_ORIGIN"
+	asmDocRedirectPath    = "REDIRECT_UNAPPROVED"
+	asmDocRedirects       = "TOO_MANY_REDIRECTS"
+	asmDocEndpointChanged = "ENDPOINT_CHANGED"
 )
 
 // asmAPIDocOrigin is one HTTP(S) origin the run observed: the endpoint key of the observation and the URL parts.
 type asmAPIDocOrigin struct {
 	endpointKey string
 	scheme      string
-	host        string // the virtual host, or the address of an IP endpoint
+	host        string     // the virtual host, or the address of an IP endpoint
+	ip          netip.Addr // the observed address: a fetch is made only when the guard checks the same one
 	port        int
 }
 
 // asmAPIDocSource is the documented-discovered source of one (origin, approved path).
 func asmAPIDocSource(path string, runID int64) asmSpecSource {
-	sum := sha256.Sum256([]byte("asm-api-doc-path\x00" + path))
-	pd := hex.EncodeToString(sum[:8])
+	pd := asmAPIDocPathDigest(path)
 	run := runID
 	return asmSpecSource{
 		SourceID: func(originID string) string { return "disc-" + originID + "-" + pd },
@@ -105,8 +107,15 @@ func asmAPIDocSource(path string, runID int64) asmSpecSource {
 	}
 }
 
-// asmAPIDocCheckName is the coverage check of the path at index i of the effective list.
-func asmAPIDocCheckName(i int) string { return asmAPIDocCheck + "." + strconv.Itoa(i) }
+// asmAPIDocPathDigest is the stable identity of an approved path: the coverage check and the source id key it, so
+// reordering api_doc_paths never changes either.
+func asmAPIDocPathDigest(path string) string {
+	sum := sha256.Sum256([]byte("asm-api-doc-path\x00" + path))
+	return hex.EncodeToString(sum[:8])
+}
+
+// asmAPIDocCheckName is the coverage check of an approved path: "api_doc.<path digest>".
+func asmAPIDocCheckName(path string) string { return asmAPIDocCheck + "." + asmAPIDocPathDigest(path) }
 
 // asmAPIDocOrigins returns the run's observed HTTP(S) origins (kind http, #384) in endpoint key order, one per endpoint.
 func (s *Server) asmAPIDocOrigins(ctx context.Context, ses *asmSession) ([]asmAPIDocOrigin, error) {
@@ -126,7 +135,7 @@ func (s *Server) asmAPIDocOrigins(ctx context.Context, ses *asmSession) ([]asmAP
 		if host == "" {
 			host = o.IP.Unmap().String()
 		}
-		out = append(out, asmAPIDocOrigin{endpointKey: o.EndpointKey, scheme: o.Scheme, host: host, port: o.Port})
+		out = append(out, asmAPIDocOrigin{endpointKey: o.EndpointKey, scheme: o.Scheme, host: host, port: o.Port, ip: o.IP.Unmap()})
 	}
 	slices.SortFunc(out, func(a, b asmAPIDocOrigin) int { return strings.Compare(a.endpointKey, b.endpointKey) })
 	return out, nil
@@ -156,12 +165,13 @@ func (s *Server) asmRunAPIDocDiscovery(ctx context.Context, ses *asmSession) (as
 	}
 	ctx, stop := asmDiscoveryContext(intercept.WithConvID(ctx, *ses.run.ConversationID))
 	defer stop()
-	return s.asmRunAPIDocs(ctx, ses)
+	return s.asmRunAPIDocs(ctx, ses, "")
 }
 
 // asmRunAPIDocs fetches every approved path from every observed origin of the run (see the top of this file). ctx must
-// carry the run's conversation. It returns the context's error when the run was stopped.
-func (s *Server) asmRunAPIDocs(ctx context.Context, ses *asmSession) (asmAPIDocSummary, error) {
+// carry the run's conversation. It returns the context's error when the run was stopped. A non-empty stop (the window
+// closed, the run's tool budget is spent) fetches nothing and records every pair not_run with that reason.
+func (s *Server) asmRunAPIDocs(ctx context.Context, ses *asmSession, stop string) (asmAPIDocSummary, error) {
 	var sum asmAPIDocSummary
 	paths := ses.base.EffectiveAPIDocPaths()
 	if len(paths) == 0 {
@@ -212,10 +222,10 @@ func (s *Server) asmRunAPIDocs(ctx context.Context, ses *asmSession) (asmAPIDocS
 		}
 		sum.Skipped++
 	}
-	stopReason := ""
+	stopReason := stop
 	for _, o := range origins {
-		for i, p := range paths {
-			check := asmAPIDocCheckName(i)
+		for _, p := range paths {
+			check := asmAPIDocCheckName(p)
 			key := [2]string{check, o.endpointKey}
 			if done[key] {
 				continue
@@ -238,7 +248,7 @@ func (s *Server) asmRunAPIDocs(ctx context.Context, ses *asmSession) (asmAPIDocS
 				record(check, o.endpointKey, asm.CoverageBudgetExhausted, asmDocBudget)
 				continue
 			}
-			cov, detail, ended, err := s.asmAPIDocCall(ctx, o, i, p, budget)
+			cov, detail, ended, err := s.asmAPIDocCall(ctx, o, p, budget)
 			sum.Attempted++
 			switch {
 			case err != nil:
@@ -261,8 +271,8 @@ func (s *Server) asmRunAPIDocs(ctx context.Context, ses *asmSession) (asmAPIDocS
 
 // asmAPIDocCall makes the one gated call of (origin, path) and returns the outcome its coverage attempt records. ended
 // is true when the run is not running any more; err when the gate could not decide the call.
-func (s *Server) asmAPIDocCall(ctx context.Context, o asmAPIDocOrigin, index int, path string, budget *asm.APIDocFetchBudget) (asm.CoverageOutcome, string, bool, error) {
-	cov := &asmCallCov{check: asmAPIDocCheckName(index), target: o.endpointKey, pinned: true}
+func (s *Server) asmAPIDocCall(ctx context.Context, o asmAPIDocOrigin, path string, budget *asm.APIDocFetchBudget) (asm.CoverageOutcome, string, bool, error) {
+	cov := &asmCallCov{check: asmAPIDocCheckName(path), target: o.endpointKey, pinned: true}
 	// The evidence reference of the attempt: the pair, so a replay of the same pair in this run is the same attempt.
 	ev := sha256.Sum256([]byte(o.endpointKey + "\x00" + path))
 	cctx := context.WithValue(context.WithValue(ctx, asmCovKey{}, cov), asmToolUseKey{}, "apidoc-"+hex.EncodeToString(ev[:12]))
@@ -329,6 +339,12 @@ func (s *Server) asmAPIDocFetch(ctx context.Context, ses *asmSession, o asmAPIDo
 	tg, detail, err := s.asmActiveTarget(ctx, ses, o.host)
 	if err != nil {
 		return nil, detail, nil, err
+	}
+	// The fetch is bound to the observed endpoint: a name that now resolves elsewhere is not fetched (its coverage is
+	// keyed by the observed endpoint, and the new address was never observed by this run).
+	if tg.d.Checked.Unmap() != o.ip {
+		ses.cov.set(asm.CoverageNotRun, asmDocEndpointChanged)
+		return nil, detail + " " + asmDocEndpointChanged, nil, nil
 	}
 	base, err := asmHTTPTarget(tg.host, o.scheme, o.port)
 	if err != nil {
@@ -414,7 +430,7 @@ func (s *Server) asmAPIDocFetch(ctx context.Context, ses *asmSession, o asmAPIDo
 	}
 	detail += " bytes=" + strconv.Itoa(len(doc.data))
 	mapping := asm.APIOriginIdentity{ScheduleID: ses.sched.ID, Scheme: base.Scheme, Host: tg.host, Port: asmURLPort(base), BasePath: "/"}
-	rid, replay, err := s.asmIngestSpec(ctx, ses.base, doc.data, mapping, asmAPIDocSource(path, ses.run.ID))
+	rid, replay, err := s.asmIngestSpec(ctx, ses.scope, ses.base, doc.data, mapping, asmAPIDocSource(path, ses.run.ID))
 	doc.data = nil
 	switch {
 	case errors.Is(err, errASMImportScope): // the guard allowed the host; the offline scope check is a second fence

@@ -132,7 +132,7 @@ func (s *Server) asmImportOfflineOpenAPI(ctx context.Context, scheduleID int64, 
 	if err != nil {
 		return "", errASMImportSchedule
 	}
-	rid, _, err := s.asmIngestSpec(ctx, base, doc, mapping, asmImportSource)
+	rid, _, err := s.asmIngestSpec(ctx, base, base, doc, mapping, asmImportSource)
 	return rid, err
 }
 
@@ -160,12 +160,14 @@ var asmImportSource = asmSpecSource{
 	Evidence: func(rid string) string { return rid },
 }
 
-// asmIngestSpec normalizes doc under the default limits, checks the mapped origin against the scope base offline, maps
+// asmIngestSpec normalizes doc under the default limits, checks the mapped origin against scope offline (the scope the
+// caller authorized the origin under: the schedule's for the import, the run's for discovery), keys the revision by the
+// schedule's scope base, maps
 // the result to one documented revision of src and ingests it in one transaction. It returns the revision id and
 // whether the ingest was a replay (the same content already stored: nothing changed). Any error leaves no row and
 // carries no document content.
-func (s *Server) asmIngestSpec(ctx context.Context, base *asm.Scope, doc []byte, mapping asm.APIOriginIdentity, src asmSpecSource) (revisionID string, replay bool, err error) {
-	if !asmImportInScope(base, mapping.Host) || (mapping.VHost != "" && !asmImportInScope(base, mapping.VHost)) {
+func (s *Server) asmIngestSpec(ctx context.Context, scope, base *asm.Scope, doc []byte, mapping asm.APIOriginIdentity, src asmSpecSource) (revisionID string, replay bool, err error) {
+	if !asmImportInScope(scope, mapping.Host) || (mapping.VHost != "" && !asmImportInScope(scope, mapping.VHost)) {
 		return "", false, errASMImportScope
 	}
 	scopeRev, err := asm.APIScopeRevision(base)

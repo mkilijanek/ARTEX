@@ -133,19 +133,32 @@ func (x *asmDocFix) endpoint() string {
 	return k
 }
 
-// docCov is the coverage of every api_doc check of the run, "check outcome/detail".
+// chk is the coverage check of the default approved path at index i.
+func chk(i int) string { return asmAPIDocCheckName(asm.DefaultAPIDocPaths()[i]) }
+
+// docCov is the coverage of every api_doc check of the run, "api_doc.<index of the default path> outcome/detail", in
+// the order of the default paths.
 func (x *asmDocFix) docCov(runID int64) []string {
 	x.t.Helper()
-	var out []string
+	byCheck := map[string]string{}
 	for _, e := range x.coverage(runID).Entries {
 		if strings.HasPrefix(e.Check, asmAPIDocCheck+".") {
 			if e.Target != x.endpoint() {
 				x.t.Fatalf("api_doc coverage under target %q", e.Target)
 			}
-			out = append(out, fmt.Sprintf("%s %s/%s", e.Check, e.Outcome, e.Detail))
+			byCheck[e.Check] = fmt.Sprintf("%s/%s", e.Outcome, e.Detail)
 		}
 	}
-	slices.Sort(out)
+	var out []string
+	for i := range asm.DefaultAPIDocPaths() {
+		if v, ok := byCheck[chk(i)]; ok {
+			out = append(out, fmt.Sprintf("api_doc.%d %s", i, v))
+			delete(byCheck, chk(i))
+		}
+	}
+	if len(byCheck) != 0 {
+		x.t.Fatalf("unexpected api_doc checks %v", byCheck)
+	}
 	return out
 }
 
@@ -227,7 +240,7 @@ func TestASMAPIDocIngestsAValidSpecWithProvenance(t *testing.T) {
 	if got := x.docCov(x.run); !slices.Equal(got, want) {
 		t.Fatalf("coverage %v, want %v", got, want)
 	}
-	if e := x.covEntry(x.run, "api_doc.0", x.endpoint()); !strings.HasPrefix(e.Evidence, "apidoc-") {
+	if e := x.covEntry(x.run, chk(0), x.endpoint()); !strings.HasPrefix(e.Evidence, "apidoc-") {
 		t.Fatalf("coverage evidence %+v", e)
 	}
 	// Provenance: a documented (specification) revision of the documented-discovered source of this origin and path.
@@ -407,7 +420,7 @@ func TestASMAPIDocNotFoundRemovesNothingAndReplayIsANoOp(t *testing.T) {
 	if got := x.sources(); !slices.Equal(got, srcs) {
 		t.Fatalf("a replay changed the sources: %v -> %v", srcs, got)
 	}
-	if e := x.covEntry(r2, "api_doc.0", x.endpoint()); e.Outcome != asm.CoverageOK || e.Detail != asmDocReplay {
+	if e := x.covEntry(r2, chk(0), x.endpoint()); e.Outcome != asm.CoverageOK || e.Detail != asmDocReplay {
 		t.Fatalf("replay coverage %+v", e)
 	}
 	// Third run, the document is gone: NOT_FOUND, and the documented operations stay.
@@ -416,7 +429,7 @@ func TestASMAPIDocNotFoundRemovesNothingAndReplayIsANoOp(t *testing.T) {
 	if sum := x.discover(r3); sum.Ingested != 0 || sum.Replayed != 0 {
 		t.Fatalf("third run %+v", sum)
 	}
-	if e := x.covEntry(r3, "api_doc.0", x.endpoint()); e.Outcome != asm.CoveragePartial || e.Detail != asmDocNotFound {
+	if e := x.covEntry(r3, chk(0), x.endpoint()); e.Outcome != asm.CoveragePartial || e.Detail != asmDocNotFound {
 		t.Fatalf("404 coverage %+v", e)
 	}
 	if got := x.sources(); !slices.Equal(got, srcs) {
@@ -427,7 +440,7 @@ func TestASMAPIDocNotFoundRemovesNothingAndReplayIsANoOp(t *testing.T) {
 	}
 	// The check qualifies nothing: it is not in the capability table.
 	for _, k := range []asm.FactKind{asm.FactAsset, asm.FactPort, asm.FactService, asm.FactFinding} {
-		if asm.CoverageCapable("api_doc.0", k, "") {
+		if asm.CoverageCapable(chk(0), k, "") {
 			t.Fatalf("api_doc qualifies the removal of %s", k)
 		}
 	}
@@ -463,7 +476,7 @@ func TestASMAPIDocBudgetHolds(t *testing.T) {
 	if got := x2.doc.requests()[before:]; !slices.Equal(got, []string{"GET /openapi.json"}) {
 		t.Fatalf("requests %v", got)
 	}
-	if e := x2.covEntry(x2.run, "api_doc.0", x2.endpoint()); e.Outcome != asm.CoverageBudgetExhausted || e.Detail != asmDocBudget {
+	if e := x2.covEntry(x2.run, chk(0), x2.endpoint()); e.Outcome != asm.CoverageBudgetExhausted || e.Detail != asmDocBudget {
 		t.Fatalf("hop over the budget %+v", e)
 	}
 	if srcs := x2.sources(); len(srcs) != 0 {
@@ -484,7 +497,7 @@ func TestASMAPIDocRunsInTheExecutorWithoutTheLLM(t *testing.T) {
 		t.Fatal(err)
 	}
 	x.assertOnlyApproved(before)
-	if e := x.covEntry(x.run, "api_doc.0", x.endpoint()); e.Outcome != asm.CoverageOK || e.Detail != asmDocIngested {
+	if e := x.covEntry(x.run, chk(0), x.endpoint()); e.Outcome != asm.CoverageOK || e.Detail != asmDocIngested {
 		t.Fatalf("coverage %+v", e)
 	}
 	if srcs := x.sources(); len(srcs) != 1 || !strings.HasPrefix(srcs[0], "disc-") {
@@ -519,5 +532,54 @@ func TestASMAPIDocImportIdentityUnchanged(t *testing.T) {
 	}
 	if a, b := asmAPIDocSource("/openapi.json", 1).SourceID("o"), asmAPIDocSource("/openapi.json", 2).SourceID("o"); a != b {
 		t.Fatal("the source id depends on the run")
+	}
+}
+
+// A fetch is bound to the observed endpoint: when the observed name resolves elsewhere at fetch time, nothing is
+// dialled and every pair is recorded not_run ENDPOINT_CHANGED.
+func TestASMAPIDocBindsToTheObservedEndpoint(t *testing.T) {
+	x := newASMDocFix(t)
+	x.doc.set("/openapi.json", asmDocJSON(asmDocSpec))
+	x.observe(x.ctx)
+	x.res.mu.Lock()
+	x.res.names["api.asm-t.example"] = []string{"203.0.113.31"} // still owned, never observed
+	x.res.mu.Unlock()
+	before, dials := len(x.doc.requests()), len(x.nf.addrs())
+	x.discover(x.run)
+	if len(x.doc.requests()) != before || len(x.nf.addrs()) != dials {
+		t.Fatalf("fetched after the endpoint changed: %v", x.nf.addrs()[dials:])
+	}
+	for i, got := range x.docCov(x.run) {
+		if want := fmt.Sprintf("api_doc.%d not_run/%s", i, asmDocEndpointChanged); got != want {
+			t.Fatalf("coverage %q, want %q", got, want)
+		}
+	}
+	if srcs := x.sources(); len(srcs) != 0 {
+		t.Fatalf("sources %v", srcs)
+	}
+}
+
+// A window that closed before the executor started records every declared-metadata pair not_run WINDOW_CLOSED and
+// fetches nothing.
+func TestASMAPIDocWindowClosedRecordsNotRun(t *testing.T) {
+	x := newASMDocFix(t)
+	x.doc.set("/openapi.json", asmDocJSON(asmDocSpec))
+	x.observe(x.ctx)
+	before := len(x.doc.requests())
+	x.clock.set(x.window)
+	if err := x.s.asmRunDiscovery(context.Background(), x.session(x.run)); err != nil {
+		t.Fatal(err)
+	}
+	if len(x.doc.requests()) != before {
+		t.Fatal("fetched after the window")
+	}
+	got := x.docCov(x.run)
+	if len(got) != 4 {
+		t.Fatalf("coverage %v", got)
+	}
+	for i, g := range got {
+		if want := fmt.Sprintf("api_doc.%d not_run/%s", i, asm.ReasonWindowClosed); g != want {
+			t.Fatalf("coverage %q, want %q", g, want)
+		}
 	}
 }
