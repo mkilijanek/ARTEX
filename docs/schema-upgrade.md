@@ -307,12 +307,12 @@ was edited; then the right way back is the pre-upgrade dump. The next start of t
 again.
 
 **Order of the recipes.** On a database that this release started (ledger `0001 0002 0003 0004 5001` and `5002` through
-`5019`, 23 rows) run them in this order, each only after the one before it succeeded, and stop at the first one that
-raises. The headers of `rollback-drop-5019.sql` and `rollback-drop-5012.sql` give the same order:
+`5021`, 25 rows) run them in this order, each only after the one before it succeeded, and stop at the first one that
+raises. The headers of `rollback-drop-5021.sql` and `rollback-drop-5012.sql` give the same order:
 
 | Step | Recipe | Ledger it accepts | What it refuses |
 |---|---|---|---|
-| 0d | drop `5019`, then `5018`, `5017`, `5016`, `5015`, `5014`, `5013`, `5012` and `5011` (`rollback-drop-5019.sql` down to `rollback-drop-5011.sql`, see each "Migration" section), newest first | each accepts any ledger whose newest fork version (5000 and above) is its own and whose row has the shipped name; afterwards the ledger ends with `5010` | a ledger without its version, with a fork version above it, or with its version recorded under another name |
+| 0d | drop `5021`, then `5020`, `5019`, `5018`, `5017`, `5016`, `5015`, `5014`, `5013`, `5012` and `5011` (`rollback-drop-5021.sql` down to `rollback-drop-5011.sql`, see each "Migration" section), newest first | each accepts any ledger whose newest fork version (5000 and above) is its own and whose row has the shipped name; afterwards the ledger ends with `5010` | a ledger without its version, with a fork version above it, or with its version recorded under another name |
 | 0c | drop `5010` (`rollback-drop-5010.sql`, see "Migration 5010") | any ledger whose newest fork version (5000 and above) is `5010` and whose `5010` row has the shipped name; afterwards the ledger ends with `5009` | a ledger without `5010`, with a fork version above it, or with `5010` recorded under another name |
 | 0b | drop `5009` (`rollback-drop-5009.sql`, see "Migration 5009"), then the recipe of `5008` | any ledger whose newest fork version (5000 and above) is `5009` and whose `5009` row has the shipped name; afterwards the ledger ends with `5008` | a ledger without `5009`, with a fork version above it, or with `5009` recorded under another name |
 | 0a | drop `5007` (`rollback-drop-5007.sql`, see "Migration 5007") | any ledger whose newest fork version (5000 and above) is `5007` and whose `5007` row has the shipped name; afterwards `1 2 3 4 5001 5002 5003 5004 5005 5006` | a ledger without `5007`, with a fork version above it, or with `5007` recorded under another name |
@@ -829,7 +829,7 @@ documented operation-level auth claims of the API inventory (issue #442, Refs #3
 - **Retention.** Pruning a revision's details deletes its operation claims and changes; the ledger row stays and replays.
 - **Drop recipe (destructive for the operation auth claims only).** `db/testdata/upgrade/rollback-drop-5019.sql` acts only
   when `5019` is the newest fork migration under its shipped name and drops the two tables and the ledger row in one
-  transaction. Run it right after `rollback-drop-5020.sql` (it refuses while `5020` is recorded) and before
+  transaction. Run it right after `rollback-drop-5021.sql` and `rollback-drop-5020.sql` (it refuses while either is recorded) and before
   `rollback-drop-5018.sql`; the older recipes refuse while `5019` is recorded. The API inventory, its schema claims and the revision ledger stay. Tested by
   `TestMigrationAPIOperationClaimsDropRecipeIsGuardedAndReversible`.
 - **Number.** `5019` is the next free number after `5018` (ADR 0022 C10).
@@ -946,12 +946,43 @@ source run of its imported observations, the sha256 of the `assets.json` that wa
   deletes its marker and provenance.
 - **Drop recipe (destructive for the markers and provenance only).** `db/testdata/upgrade/rollback-drop-5020.sql` acts
   only when `5020` is the newest fork migration under its shipped name and drops the two tables and the ledger row in one
-  transaction. Run it **first** of all the recipes (before `rollback-drop-5019.sql`); the others refuse while `5020` is
+  transaction. Run it right after `rollback-drop-5021.sql` (it refuses while `5021` is recorded) and before
+  `rollback-drop-5019.sql`; the older recipes refuse while `5020` is
   recorded. The imported observations stay in the tables of `5015`; after a re-upgrade the import runs again and every
   identical observation is a replay that writes nothing. Tested by
   `TestMigrationASMLegacyImportDropRecipeIsGuardedAndReversible`.
 - **Number.** `5020` is the next free number after `5019` (ADR 0022 C10); it was provisional until its final sync with
   `5019` (#461) on main.
+
+### Migration 5021 (host-scan work kind)
+
+`db/migrations/5021_asm_discovery_work_host_scan.sql` (first line `-- downgrade-safe: yes: widens one CHECK of
+asm_discovery_work by one kind; ...`) replaces the kind CHECK of `asm_discovery_work` (migration 5017,
+`asm_discovery_work_kind_check`, same name) with one that also accepts `host_scan` (issue #474, part of #392): the one
+port scan of an owned asset of a run, as a durable work item. Its target is the asset's host (a name, or an address for
+an asset recorded by its address); like every kind but `endpoint_probe` it has no endpoint fields, which the endpoint
+CHECK of 5017 already enforces. The fingerprint executor plans one item per owned host under the run's revision, claims
+them together with `db.ClaimASMWorkKind` (the claim of `ClaimASMWork` restricted to one kind) and settles each with its
+scan's coverage outcome, so a host is scanned once per run across executors and restarts: a done scan is never claimed
+again, and a scan cut by a stop or a restart is interrupted, planned again and resumed within its retry bound.
+
+- **Downgrade-safe: yes.** A binary that does not ship `5021` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5021`. It never writes `host_scan` and refuses to read a stored `host_scan` item; it reads
+  work items only while their run is running, so only a run still running across the rollback meets one (its executor
+  then stops with an error); finished runs keep their done items unread. No table, column, row or other constraint
+  changes.
+- **Ledger.** Twenty-five rows after a start, ending with `5021`. The reference catalog has the one changed constraint
+  line (98 tables).
+- **Build.** Two `ALTER TABLE` statements inside the migration transaction; adding the CHECK validates the existing rows
+  (all of them pass: they hold only the kinds of 5017) under an exclusive lock of `asm_discovery_work` while it scans.
+- **Drop recipe (destructive for the host_scan items only).** `db/testdata/upgrade/rollback-drop-5021.sql` acts only
+  when `5021` is the newest fork migration under its shipped name; in one transaction it deletes the `host_scan` items,
+  restores the 5017 definition of the CHECK and deletes the ledger row. The port-scan coverage attempts, the scanned ports
+  and the actions.log lines stay; `asm_discovery_work_totals` keeps counting the deleted items, so a run's cap stays
+  conservative. Run it **first** of all the recipes (before `rollback-drop-5020.sql`); the others refuse while `5021`
+  is recorded. Tested by `TestMigrationASMHostScanWorkDropRecipeIsGuardedAndReversible`.
+- **Number.** `5021` is the next free number after `5020` (ADR 0022 C10); it was provisional until its final sync with
+  `5019` (#461) and `5020` (#469) on main.
 
 ### Migration 5004 (Signal sidecar)
 

@@ -12,8 +12,9 @@ import (
 )
 
 // Migration 5020 (the provenance and the once-per-schedule marker of the legacy ASM history import, issue #386) and its
-// guarded drop recipe testdata/upgrade/rollback-drop-5020.sql. A database this release started has 5020 as its newest
-// fork migration, so the recipes of every earlier migration (5019 first) refuse it until 5020 is dropped. 5020 is the
+// guarded drop recipe testdata/upgrade/rollback-drop-5020.sql. A database this release started has 5021 (the host-scan
+// work kind) on record as well, whose recipe runs first; the recipes of every earlier migration (5019 first) refuse until
+// 5020 is dropped. 5020 is the
 // next number after 5019 (ADR 0022 C10).
 
 const (
@@ -24,9 +25,11 @@ const (
 
 var legacyImportTables = []string{"asm_legacy_imports", "asm_legacy_import_runs"}
 
-// dropLegacyImportMigrationIfRecorded runs the recipe of 5020 when the ledger has it (it is the newest, so it runs first).
+// dropLegacyImportMigrationIfRecorded runs the recipe of 5020 when the ledger has it, after the recipe of 5021 (which is
+// newer).
 func dropLegacyImportMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
+	dropHostScanMigrationIfRecorded(t, d)
 	var n int
 	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5020`).Scan(&n); err != nil {
 		t.Fatal(err)
@@ -44,12 +47,12 @@ func dropLegacyImportMigrationIfRecorded(t *testing.T, d *DB) {
 func TestMigrationASMLegacyImportOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "legacyolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{legacyImportMigration: nil})
+	older := migrationSet(t, fstest.MapFS{legacyImportMigration: nil, hostScanMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5020", legacyImportMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5020")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5021")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	for _, tbl := range append(append([]string{}, legacyImportTables...), assetInventoryTables...) {
@@ -84,6 +87,10 @@ FROM asm_observations WHERE schedule_id = $1`, h.sid).Scan(&s); err != nil {
 		return s
 	}
 	imported := observations(d)
+
+	// 5021 is newer than 5020: its recipe runs first and the 5020 recipe refuses while 5021 is on record.
+	requireGuardRefusal(t, "5020 with 5021 on record", rollbackRunScript(t, d.DB, rollbackDropLegacyImportFile), "5020 is not the newest fork migration")
+	dropHostScanMigrationIfRecorded(t, d)
 
 	if _, err := d.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (5999, '5999_future.sql', 'synthetic', $1)`, embedded[0].appliedAt); err != nil {
 		t.Fatal(err)
@@ -164,7 +171,7 @@ FROM asm_observations WHERE schedule_id = $1`, h.sid).Scan(&s); err != nil {
 // tables are created empty, the history is untouched, the import of it then works, and a second start changes nothing.
 func TestMigrationASMLegacyImportUpgradeImportsPriorHistory(t *testing.T) {
 	tmp := migrationTemp(t, "legacyupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{legacyImportMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{legacyImportMigration: nil, hostScanMigration: nil}))
 	conn := tmp.Conn(t)
 	for _, tbl := range legacyImportTables {
 		if migrationTableExists(t, conn, tbl) {
