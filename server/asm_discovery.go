@@ -739,16 +739,22 @@ func (s *Server) asmSettleWork(ctx context.Context, runID int64, w asm.DurableWo
 }
 
 // asmCloseWork closes the run's planned items that were never attempted as skipped not_run with reason (the window
-// closed, the tool budget is spent), each with a not_run coverage attempt for its target, so that every item ends with
-// an explicit outcome. An item already attempted keeps its last outcome (for example interrupted by the window), except
-// the item whose attempt the tool budget refused (budget_exhausted): with reason asmReasonBudget it is skipped too, so
-// that no item is left planned (#484); its coverage already holds that budget_exhausted attempt.
+// closed, the tool budget is spent), each with a coverage attempt for its targets, so that every item ends with an
+// explicit outcome: not_run with reason, or budget_exhausted TOOL_BUDGET when the tool budget is spent (#493: an
+// endpoint item the fingerprint stage planned but could not claim is budget_exhausted, like the steps the budget cuts
+// inside an item). An item already attempted keeps its last outcome (for example interrupted by the window), except the
+// item whose attempt the tool budget refused (budget_exhausted): with reason asmReasonBudget it is skipped too, so that
+// no item is left planned (#484); its coverage already holds that budget_exhausted attempt.
 func (s *Server) asmCloseWork(ctx context.Context, ses *asmSession, rev asm.WorkRevision, reason string) error {
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
 	defer cancel()
 	items, _, err := s.m.pg.ASMRunWork(wctx, ses.run.ID)
 	if err != nil {
 		return fmt.Errorf("read work: %w", err)
+	}
+	outcome := asm.CoverageNotRun
+	if reason == asmReasonBudget {
+		outcome = asm.CoverageBudgetExhausted // the budget, not the window, kept it from running (#493)
 	}
 	var failed asmCounters
 	for _, w := range items {
@@ -768,7 +774,7 @@ func (s *Server) asmCloseWork(ctx context.Context, ses *asmSession, rev asm.Work
 					break // its coverage already holds the budget_exhausted attempt
 				}
 				failed = asmAddDelta(failed, s.asmRecordCoverage(wctx, ses.run.ID, asmWorkTool,
-					asm.CoverageEntry{Check: ct[0], Target: ct[1], Outcome: asm.CoverageNotRun, Detail: reason}))
+					asm.CoverageEntry{Check: ct[0], Target: ct[1], Outcome: outcome, Detail: reason}))
 			}
 		}) {
 			return nil
