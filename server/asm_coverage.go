@@ -68,6 +68,10 @@ type asmCallCov struct {
 	detail        string
 	taken         bool // the attempt was handed to asmLog
 	entry         *asm.CoverageEntry
+	// result is the outcome of the call as settle classified it, also for a call without a target (an ASN query), so
+	// the discovery executor settles its work item with exactly the outcome the coverage attempt records; "" before.
+	result       asm.CoverageOutcome
+	resultDetail string
 }
 
 // asmWithCoverage puts the coverage plan of a call into its context (asmTool).
@@ -265,6 +269,15 @@ func (c *asmCallCov) settle(ctx context.Context, outcome string) {
 		return
 	}
 	c.taken = true
+	if c.check != "" {
+		probe := *c
+		if probe.target == "" {
+			probe.target = "-" // classify a call without a target too; nothing is recorded for it
+		}
+		if r, ok := asmCoverageFor(&probe, outcome); ok {
+			c.result, c.resultDetail = r.Outcome, r.Detail
+		}
+	}
 	e, ok := asmCoverageFor(c, outcome)
 	if !ok {
 		return

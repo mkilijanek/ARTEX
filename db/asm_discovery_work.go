@@ -306,6 +306,16 @@ func (d *DB) SettleASMWork(ctx context.Context, runID int64, itemID string, atte
 	})
 }
 
+// SkipASMWork closes one planned item of the run without a further attempt (asm.DurableWorkItem.Skip): outcome
+// out_of_scope, or not_run with a fixed detail token (for example the run window closed before the item was due).
+// asm.ErrWorkTransition when the item is not planned (a running or terminal item never changes here); ErrASMNotFound
+// for an unknown run or item. The run need not be running: the executor closes its remaining items at the window's end.
+func (d *DB) SkipASMWork(ctx context.Context, runID int64, itemID string, outcome asm.CoverageOutcome, detail string) (asm.DurableWorkItem, error) {
+	return d.changeASMWork(ctx, runID, itemID, func(w asm.DurableWorkItem) (asm.DurableWorkItem, error) {
+		return w.Skip(outcome, detail)
+	})
+}
+
 // changeASMWork applies f to one stored item of the run under the lock and stores the result.
 func (d *DB) changeASMWork(ctx context.Context, runID int64, itemID string, f func(asm.DurableWorkItem) (asm.DurableWorkItem, error)) (asm.DurableWorkItem, error) {
 	tx, err := d.BeginTx(ctx, nil)
