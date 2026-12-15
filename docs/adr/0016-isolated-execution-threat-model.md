@@ -188,7 +188,7 @@ principal beyond what E1 or E6 already list and are omitted.
 
 Evidence for "code-owned, exact allow-list": `agent.RestrictedProfile` (`agent/restricted_chat.go:32`), registered by
 the server for the detector (`server/detection_agent.go:60`, six tools) and for the ASM agent
-(`server/asm_agent.go:176`, thirteen tools, never part of `hostTools()`), checked on every turn by `restrictedTools`
+(`server/asm_agent.go:225`, thirteen tools, never part of `hostTools()`), checked on every turn by `restrictedTools`
 (`agent/restricted_chat.go:91`) and again in `newSession` through `SessionInfo.ToolAllow`
 (`agent/session_guard.go:62`), with `checkRestrictedOptions` (`agent/restricted_chat.go:133`) also forbidding options
 that make the SDK add tools. It is selected by agent key, not by an agent row or a binding. Every other role is **not**
@@ -198,7 +198,7 @@ the remaining roles, is a separate change and this table describes the code with
 | Role | Tool surface today (V) | Execution reach in `required` | Gap against the epic |
 |---|---|---|---|
 | Detector | Exactly six domain tools; no shell, no files, no web, no background tools | None | The model to copy. Its Sigma compile is E11. |
-| ASM agent | Exactly thirteen domain tools (`server/asm_agent.go:176`), same restricted-profile mechanism | None | none found; the tool bodies were not reviewed here |
+| ASM agent | Exactly thirteen domain tools (`server/asm_agent.go:225`), same restricted-profile mechanism | None | none found; the tool bodies were not reviewed here |
 | Goal decomposer | Three domain tools; background tools disabled (`agent/goals.go:162`) | None | none found |
 | Provider connection test | Empty tool list, background off | None | none; test exists |
 | Planner | Domain tools plus `defaultTools()` (Bash and the file tools), `agent/planner.go:483`; background tools off in `required` (E3 closed), on in `off`; skills, MCP, custom via `AugmentTools` | Bash in the guest (task context); file tools and E3 on the Core | The planner is meant to plan, but has a shell. #119 narrows this. |

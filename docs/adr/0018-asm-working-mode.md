@@ -12,6 +12,46 @@
   were read, not run. Anything not read is marked **(to verify)**. Numbers marked "proposed" are starting values, not
   measurements.
 
+## Implementation status (update 2026-12, `main` at `f98992d8`)
+
+This ADR records the decisions of 2026-12-07; the text below is kept as decided. What `main` does differently, or
+did not build, is listed here; [ADR 0022](0022-deterministic-asm-core.md) and [ADR 0021](0021-asm-partial-run-baseline.md)
+amend it formally. "Pending #N" means an open pull request, not shipped behaviour.
+
+- **Run pipeline.** A run is no longer driven by the agent alone: deterministic planning, discovery and fingerprint stages
+  run first, then an optional LLM stage, then finalize (`server/asm_pipeline.go`, ADR 0022 C8). Completeness depends on
+  the deterministic stages, the CT check of every seed domain (`asmDiscoveryGate`) and the coverage manifest, not on
+  `asm_finish_run` (section 4.5). A run without an LLM still produces inventory, coverage, diff and summary, but no new
+  findings, and it resolves none (ADR 0022 C8 update).
+- **Tools not built:** `asm_dataset_search` (sections 4.1, 4.3) and `asm_subdomain_probe` (question 13: passive discovery
+  only). There is no passive-DNS provider: names come from CT and DNS records under the seed domains.
+- **Scope and guard.** Control-plane ranges are always refused as owned CIDRs; only private ranges can be allowed, with
+  confirmation (`scope_allow_private`). Owned ASNs are frozen by the runner at start (`asmFreezeAtStart`);
+  `asm_whois_asn` is the fallback. The guard uses its own forbidden-address list (`isForbiddenAddr`), not
+  `db.EvaluateEgress`. Active tools probe only hosts the run recorded. Evidence is cleaned by `asmClean`, not the ADR 0013
+  pipeline.
+- **Baseline and findings (section 5).** Removal and resolution are coverage-qualified (`MissedRuns`, ADR 0022 C1/C2), and a
+  model finding resolves only after a model-driven re-check (`producer_not_run` otherwise). The inventory CSV
+  reconciliation is not wired: `DiffOptions.Inventory` is never set (`server/asm_run.go`), so `shadow_it_candidates` and
+  `possibly_decommissioned` are always empty. ASM findings have no exploration node and emit no per-finding
+  `finding_created` event; the run summary is the notification, opt-in per channel (`on_asm_run`).
+- **Artifacts (section 6).** Six files: `coverage.json` (the coverage manifest) joins the other five and the ZIP;
+  `actions.log` is stored uncompressed. `asm_get_context` returns baseline counts and the page size, not a first page.
+- **Prompt.** `ASMDefaultPrompt` is fixed text with no placeholders; placeholders are filled only in a schedule's own
+  prompt.
+- **UI (section 9).** ASM has its own page (`/system/asm`, runs at `/system/asm/run`, API inventory at
+  `/system/asm/apis`); there is no Pentest/ASM mode selector, no dry-run classifier, no next-run column and no ASM badge
+  in the task list. Pending #487: a last-complete-baseline vs latest-run card; pending #490: the API operation detail.
+- **Added since:** the API inventory (#314; migrations 5012-5014, 5018, 5019; read routes and exports under
+  `/api/asm/schedules/{id}/api-inventory`), the schedule-scoped asset, endpoint and observation tables (5015), the
+  coverage manifest (5016), durable discovery work items (5017), the `api_doc_paths` scope key, stale-run recovery
+  (`asmEndStaleRun`, #385), and the RoE, retention, language and out-of-window columns of `asm_schedules`. A newly enabled
+  schedule sets `last_slot` to now and does not start a run at once; `roe_valid_until` also caps every run. Pending #472:
+  guarded retrieval of the approved `api_doc_paths` during a run (section 4.2 "bodies not stored" then has that
+  exception); pending #489: per-operation schema, claim-change and evidence read routes.
+- **Migrations.** ASM shipped as 5007 and 5012-5019 (see [schema-upgrade.md](../schema-upgrade.md)); section 1 lists the
+  ledger as it was at `9e5f2b3a`.
+
 ## 1. Recon: what exists today
 
 | Area | Fact (file) | Consequence for ASM |
