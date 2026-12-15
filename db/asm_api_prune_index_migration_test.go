@@ -12,8 +12,10 @@ import (
 )
 
 // Migration 5018 (the index of the operation-observation foreign key of asm_api_parameter_observations, issue #425) and
-// its guarded drop recipe testdata/upgrade/rollback-drop-5018.sql. 5019 (the operation claims) and 5020 (the legacy import) are newer and their recipes run
-// first; the recipes of every earlier migration refuse until 5018 is dropped.
+// its guarded drop recipe testdata/upgrade/rollback-drop-5018.sql. 5019 (the operation claims), 5020 (the legacy import),
+// 5021 (the host-scan work kind) and 5022 (the index order) are newer and their recipes run first; the recipes of every earlier migration refuse until
+// 5018 is dropped. 5022 replaces the index of 5018 (issue #501), so the tests that check the index itself run on the
+// migration set of the release before 5022 (release5018Migrations).
 
 const (
 	pruneIndexMigration        = "5018_asm_api_parameter_observation_fk_index.sql"
@@ -25,11 +27,17 @@ const (
 // asm_api_operation_observations, in its order.
 var pruneIndexColumns = []string{"schedule_id", "source_id", "revision_id", "operation_id"}
 
-// dropPruneIndexMigrationIfRecorded runs the recipe of 5018 when the ledger has it, after the recipes of 5020 and 5019 (which are
-// newer and run first).
+// release5018Migrations is the embedded set without 5022: the schema in which the index of 5018 exists.
+func release5018Migrations(t *testing.T) fstest.MapFS {
+	t.Helper()
+	return migrationSet(t, fstest.MapFS{indexOrderMigration: nil})
+}
+
+// dropPruneIndexMigrationIfRecorded runs the recipe of 5018 when the ledger has it, after the recipes of 5022, 5021,
+// 5020 and 5019 (which are newer and run first, newest first).
 func dropPruneIndexMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
-	dropOperationClaimsMigrationIfRecorded(t, d) // runs the 5020 recipe first
+	dropOperationClaimsMigrationIfRecorded(t, d) // runs the 5022, 5021 and 5020 recipes first
 	var n int
 	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5018`).Scan(&n); err != nil {
 		t.Fatal(err)
@@ -70,10 +78,12 @@ WHERE x.relname = $1 AND x.relnamespace = 'public'::regnamespace`, pruneIndexNam
 // The index covers the foreign key it is for: the key's columns in the catalog are the index columns, in order. If 5012
 // ever changes that key, this fails instead of leaving an index that no cascade uses.
 func TestMigrationAPIPruneIndexMatchesTheForeignKey(t *testing.T) {
-	d := startup(t, dbtest.TempDatabase(t, dbtest.RequireServer(t), "pruneidxfk").DSN)
-	requirePruneIndex(t, "after a start", d.DB, true)
+	tmp := migrationTemp(t, "pruneidxfk")
+	startMigrated(t, tmp, release5018Migrations(t))
+	conn := tmp.Conn(t)
+	requirePruneIndex(t, "after a start", conn, true)
 	var cols string
-	if err := d.QueryRow(`SELECT string_agg(a.attname, ',' ORDER BY k.ord)
+	if err := conn.QueryRow(`SELECT string_agg(a.attname, ',' ORDER BY k.ord)
 FROM pg_constraint c, unnest(c.conkey) WITH ORDINALITY k(attnum, ord), pg_attribute a
 WHERE c.conrelid = 'asm_api_parameter_observations'::regclass AND c.confrelid = 'asm_api_operation_observations'::regclass
   AND c.contype = 'f' AND a.attrelid = c.conrelid AND a.attnum = k.attnum
@@ -85,12 +95,13 @@ GROUP BY c.oid`).Scan(&cols); err != nil {
 	}
 }
 
-// A binary that does not ship 5018 refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5018,
-// leaving the index and the ledger as they are.
+// A binary that does not ship 5018 refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5021,
+// leaving the index and the ledger as they are (on the schema of the release before 5022, which still has the index).
 func TestMigrationAPIPruneIndexOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "pruneidxolder")
-	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil})
+	release := release5018Migrations(t)
+	startMigrated(t, tmp, release)
+	older := migrationSet(t, fstest.MapFS{pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil, indexOrderMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5018", pruneIndexMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
@@ -99,7 +110,9 @@ func TestMigrationAPIPruneIndexOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	requirePruneIndex(t, "after the older binary start", conn, true)
-	requireEmbeddedLedger(t, readLedger(t, conn))
+	if got := ledgerVersions(readLedger(t, conn)); got[len(got)-1] != 5021 {
+		t.Errorf("the ledger after the older binary start ends with %d, want 5021 (%v)", got[len(got)-1], got)
+	}
 }
 
 // The guarded drop removes the index and the ledger row, only when 5018 is the newest fork migration under its shipped
@@ -128,8 +141,8 @@ func TestMigrationAPIPruneIndexDropRecipeIsGuardedAndReversible(t *testing.T) {
 		t.Fatal("the fixture stored no parameter observation")
 	}
 
-	// 5019 and 5020 are newer than 5018: their recipes run first and the 5018 recipe refuses while either is on record.
-	requireGuardRefusal(t, "5018 with 5019 and 5020 on record", rollbackRunScript(t, d.DB, rollbackDropPruneIndexFile), "5018 is not the newest fork migration")
+	// 5019, 5020, 5021 and 5022 are newer than 5018: their recipes run first and the 5018 recipe refuses while any is on record.
+	requireGuardRefusal(t, "5018 with 5019, 5020, 5021 and 5022 on record", rollbackRunScript(t, d.DB, rollbackDropPruneIndexFile), "5018 is not the newest fork migration")
 	dropOperationClaimsMigrationIfRecorded(t, d)
 
 	if _, err := d.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (5999, '5999_future.sql', 'synthetic', $1)`, embedded[0].appliedAt); err != nil {
@@ -177,29 +190,31 @@ func TestMigrationAPIPruneIndexDropRecipeIsGuardedAndReversible(t *testing.T) {
 	}
 	d2 := startup(t, tmp.DSN)
 	requireEmbeddedLedger(t, readLedger(t, d2.DB))
-	requirePruneIndex(t, "after the start that follows the recipe", d2.DB, true)
+	// The start applies 5018 again and then 5022, which replaces its index.
+	requirePruneIndex(t, "after the start that follows the recipe", d2.DB, false)
+	requireIndexOrderIndex(t, "after the start that follows the recipe", d2.DB, true)
 
-	// Without the index the prune still works (it is only slower): the data path does not depend on it. The check runs
-	// on the full schema with only the index dropped, because the prune of this binary also uses the tables of 5019,
+	// Without either index the prune still works (it is only slower): the data path does not depend on them. The check
+	// runs on the full schema with only the index dropped, because the prune of this binary also uses the tables of 5019,
 	// which the recipe of 5018 needs dropped first. The index is rebuilt afterwards.
-	if _, err := d2.ExecContext(ctx, `DROP INDEX `+pruneIndexName); err != nil {
+	if _, err := d2.ExecContext(ctx, `DROP INDEX `+indexOrderIndexName); err != nil {
 		t.Fatal(err)
 	}
-	requirePruneIndex(t, "after dropping the index alone", d2.DB, false)
+	requireIndexOrderIndex(t, "after dropping the index alone", d2.DB, false)
 	if _, err := d2.PruneAPISourceRevisions(ctx, sid, "src", 1); err != nil {
 		t.Errorf("prune without the index: %v", err)
 	}
-	if _, err := d2.ExecContext(ctx, `CREATE INDEX `+pruneIndexName+` ON asm_api_parameter_observations (`+strings.Join(pruneIndexColumns, ", ")+`)`); err != nil {
+	if _, err := d2.ExecContext(ctx, `CREATE INDEX `+indexOrderIndexName+` ON asm_api_parameter_observations (`+strings.Join(indexOrderColumns, ", ")+`)`); err != nil {
 		t.Fatal(err)
 	}
-	requirePruneIndex(t, "after the rebuild", d2.DB, true)
+	requireIndexOrderIndex(t, "after the rebuild", d2.DB, true)
 }
 
 // Upgrade from the release before 5018: the stored API inventory stays row for row, the index is built over it, a prune
 // afterwards removes exactly the details of the revisions past the retention, and a second start changes nothing.
 func TestMigrationAPIPruneIndexUpgradeKeepsRowsAndPrunes(t *testing.T) {
 	tmp := migrationTemp(t, "pruneidxupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil, indexOrderMigration: nil}))
 	conn := tmp.Conn(t)
 	requirePruneIndex(t, "before the upgrade", conn, false)
 	d := openWithoutMigrating(t, tmp)
@@ -219,9 +234,9 @@ func TestMigrationAPIPruneIndexUpgradeKeepsRowsAndPrunes(t *testing.T) {
 		before[tbl] = [2]int{apiCount(t, d, tbl, sid), apiCount(t, d, tbl, other)}
 	}
 
-	startMigrated(t, tmp, embeddedMigrations())
+	release := release5018Migrations(t)
+	startMigrated(t, tmp, release)
 	requirePruneIndex(t, "after the upgrade", conn, true)
-	requireEmbeddedLedger(t, readLedger(t, conn))
 	for _, tbl := range apiInventoryTables {
 		if got := [2]int{apiCount(t, d, tbl, sid), apiCount(t, d, tbl, other)}; got != before[tbl] {
 			t.Errorf("%s: %v rows after the upgrade, want %v", tbl, got, before[tbl])
@@ -248,8 +263,7 @@ func TestMigrationAPIPruneIndexUpgradeKeepsRowsAndPrunes(t *testing.T) {
 		t.Errorf("the revision ledger has %d rows after the prune, want the %d it had", got, before["asm_api_source_revisions"][0])
 	}
 
-	startMigrated(t, tmp, embeddedMigrations())
-	requireEmbeddedLedger(t, readLedger(t, conn))
+	startMigrated(t, tmp, release)
 	requirePruneIndex(t, "after the second start", conn, true)
 }
 

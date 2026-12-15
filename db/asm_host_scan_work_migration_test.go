@@ -13,7 +13,8 @@ import (
 
 // Migration 5021 (the host_scan kind of the durable work items, issue #474) and its guarded drop recipe
 // testdata/upgrade/rollback-drop-5021.sql. 5021 is the next number after 5020 (ADR 0022 C10). A database this release
-// started has 5021 as its newest fork migration, so the recipes of every earlier migration (5020 first) refuse it until
+// started has 5022 (the index order of the parameter observations) on record as well, whose recipe runs first; the
+// recipes of every earlier migration (5020 first) refuse until
 // 5021 is dropped.
 
 const (
@@ -22,9 +23,11 @@ const (
 	hostScanKindCheck        = "asm_discovery_work_kind_check"
 )
 
-// dropHostScanMigrationIfRecorded runs the recipe of 5021 when the ledger has it (it is the newest, so it runs first).
+// dropHostScanMigrationIfRecorded runs the recipe of 5021 when the ledger has it, after the recipe of 5022 (which is
+// newer and runs first).
 func dropHostScanMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
+	dropIndexOrderMigrationIfRecorded(t, d)
 	var n int
 	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5021`).Scan(&n); err != nil {
 		t.Fatal(err)
@@ -55,19 +58,19 @@ func insertHostScanRow(q *sql.DB, run, sid int64, id, host string) error {
 	return err
 }
 
-// A binary that does not ship 5021 refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5021,
+// A binary that does not ship 5021 (nor 5022) refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5022,
 // leaving the constraint, the work items and the ledger as they are.
 func TestMigrationASMHostScanWorkOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "hostscanolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{hostScanMigration: nil})
+	older := migrationSet(t, fstest.MapFS{hostScanMigration: nil, indexOrderMigration: nil})
 	conn := tmp.Conn(t)
 	want := kindCheckDef(t, conn)
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5021", hostScanMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5021")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5022")
 	startMigrated(t, tmp, older)
 	if got := kindCheckDef(t, conn); got != want {
 		t.Errorf("the older binary start changed the kind CHECK: %s -> %s", want, got)
@@ -100,6 +103,10 @@ func TestMigrationASMHostScanWorkDropRecipeIsGuardedAndReversible(t *testing.T) 
 	if err := d.RecordASMCoverage(ctx, run.ID, asm.CoverageEntry{Check: asm.CheckPortScan, Target: "h00.example.test", Outcome: asm.CoverageOK}); err != nil {
 		t.Fatal(err)
 	}
+
+	// 5022 is newer than 5021: its recipe runs first and the 5021 recipe refuses while 5022 is on record.
+	requireGuardRefusal(t, "5021 with 5022 on record", rollbackRunScript(t, d.DB, rollbackDropHostScanFile), "5021 is not the newest fork migration")
+	dropIndexOrderMigrationIfRecorded(t, d)
 
 	if _, err := d.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (5999, '5999_future.sql', 'synthetic', $1)`, embedded[0].appliedAt); err != nil {
 		t.Fatal(err)
@@ -154,7 +161,7 @@ func TestMigrationASMHostScanWorkDropRecipeIsGuardedAndReversible(t *testing.T) 
 	}
 	// The recipe leaves the schema of the release before 5021: its catalog is the catalog that release starts with.
 	pre := migrationTemp(t, "hostscandroppre")
-	startMigrated(t, pre, migrationSet(t, fstest.MapFS{hostScanMigration: nil}))
+	startMigrated(t, pre, migrationSet(t, fstest.MapFS{hostScanMigration: nil, indexOrderMigration: nil}))
 	if got, want := kindCheckDef(t, d.DB), kindCheckDef(t, pre.Conn(t)); got != want {
 		t.Errorf("the kind CHECK after the recipe is %s, the release before 5021 has %s", got, want)
 	}
@@ -170,7 +177,7 @@ func TestMigrationASMHostScanWorkDropRecipeIsGuardedAndReversible(t *testing.T) 
 // can be enqueued for its running run, and a second start changes nothing.
 func TestMigrationASMHostScanWorkUpgradeKeepsItems(t *testing.T) {
 	tmp := migrationTemp(t, "hostscanupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{hostScanMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{hostScanMigration: nil, indexOrderMigration: nil}))
 	conn := tmp.Conn(t)
 	d := openWithoutMigrating(t, tmp)
 	ctx := context.Background()

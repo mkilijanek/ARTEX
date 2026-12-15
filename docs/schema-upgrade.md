@@ -307,12 +307,12 @@ was edited; then the right way back is the pre-upgrade dump. The next start of t
 again.
 
 **Order of the recipes.** On a database that this release started (ledger `0001 0002 0003 0004 5001` and `5002` through
-`5021`, 25 rows) run them in this order, each only after the one before it succeeded, and stop at the first one that
-raises. The headers of `rollback-drop-5021.sql` and `rollback-drop-5012.sql` give the same order:
+`5022`, 26 rows) run them in this order, each only after the one before it succeeded, and stop at the first one that
+raises. The headers of `rollback-drop-5022.sql` and `rollback-drop-5012.sql` give the same order:
 
 | Step | Recipe | Ledger it accepts | What it refuses |
 |---|---|---|---|
-| 0d | drop `5021`, then `5020`, `5019`, `5018`, `5017`, `5016`, `5015`, `5014`, `5013`, `5012` and `5011` (`rollback-drop-5021.sql` down to `rollback-drop-5011.sql`, see each "Migration" section), newest first | each accepts any ledger whose newest fork version (5000 and above) is its own and whose row has the shipped name; afterwards the ledger ends with `5010` | a ledger without its version, with a fork version above it, or with its version recorded under another name |
+| 0d | drop `5022`, then `5021`, `5020`, `5019`, `5018`, `5017`, `5016`, `5015`, `5014`, `5013`, `5012` and `5011` (`rollback-drop-5022.sql` down to `rollback-drop-5011.sql`, see each "Migration" section), newest first | each accepts any ledger whose newest fork version (5000 and above) is its own and whose row has the shipped name; afterwards the ledger ends with `5010` | a ledger without its version, with a fork version above it, or with its version recorded under another name |
 | 0c | drop `5010` (`rollback-drop-5010.sql`, see "Migration 5010") | any ledger whose newest fork version (5000 and above) is `5010` and whose `5010` row has the shipped name; afterwards the ledger ends with `5009` | a ledger without `5010`, with a fork version above it, or with `5010` recorded under another name |
 | 0b | drop `5009` (`rollback-drop-5009.sql`, see "Migration 5009"), then the recipe of `5008` | any ledger whose newest fork version (5000 and above) is `5009` and whose `5009` row has the shipped name; afterwards the ledger ends with `5008` | a ledger without `5009`, with a fork version above it, or with `5009` recorded under another name |
 | 0a | drop `5007` (`rollback-drop-5007.sql`, see "Migration 5007") | any ledger whose newest fork version (5000 and above) is `5007` and whose `5007` row has the shipped name; afterwards `1 2 3 4 5001 5002 5003 5004 5005 5006` | a ledger without `5007`, with a fork version above it, or with `5007` recorded under another name |
@@ -466,7 +466,7 @@ and a config version) and `chat_bridge_chats` (the task a chat selected, a forei
 Issue #9, `docs/chat-bridge.md`. No row is inserted: a new install has no bridge, and a bridge is off until an
 administrator enables it.
 
-- **Ledger.** On the release that added it, a start left nine rows ending with `5005`; the ledger now has 23 rows ending with `5019` (see "Order of the recipes"). The reference catalog has two more tables
+- **Ledger.** On the release that added it, a start left nine rows ending with `5005`; the ledger now has 26 rows ending with `5022` (see "Order of the recipes"). The reference catalog has two more tables
   (67 tables, 28 more lines).
 - **Archive.** Archiving a task keeps its `tasks` row, so the foreign key does not cascade; the archive path deletes
   the task's `chat_bridge_chats` rows itself (`db/task_archives_restore.go`, tested in `TestTaskArchiveDatabaseRoundTrip`).
@@ -904,6 +904,9 @@ scan of a few pages. The prune code is unchanged.
   `rollback-drop-5019.sql` (before `rollback-drop-5017.sql`); the others refuse while `5018` is recorded. Tested by
   `TestMigrationAPIPruneIndexDropRecipeIsGuardedAndReversible`.
 - **Number.** `5018` is the next free number after `5017` (ADR 0022 C10); it was `5017` until its final sync.
+- **Replaced by `5022`.** `5022` drops this index and builds the same four columns in another order (see "Migration
+  5022"). The file of `5018` is unchanged; on a database this release started, the index of `5018` exists only between
+  the two migrations of the first start, or after `rollback-drop-5022.sql`, which builds it again.
 
 ### Migration 5020 (ASM legacy history import: provenance and marker)
 
@@ -979,10 +982,50 @@ again, and a scan cut by a stop or a restart is interrupted, planned again and r
   when `5021` is the newest fork migration under its shipped name; in one transaction it deletes the `host_scan` items,
   restores the 5017 definition of the CHECK and deletes the ledger row. The port-scan coverage attempts, the scanned ports
   and the actions.log lines stay; `asm_discovery_work_totals` keeps counting the deleted items, so a run's cap stays
-  conservative. Run it **first** of all the recipes (before `rollback-drop-5020.sql`); the others refuse while `5021`
-  is recorded. Tested by `TestMigrationASMHostScanWorkDropRecipeIsGuardedAndReversible`.
+  conservative. Run it right after `rollback-drop-5022.sql` (it refuses while `5022` is recorded) and before
+  `rollback-drop-5020.sql`; the others refuse while `5021` is recorded. Tested by `TestMigrationASMHostScanWorkDropRecipeIsGuardedAndReversible`.
 - **Number.** `5021` is the next free number after `5020` (ADR 0022 C10); it was provisional until its final sync with
   `5019` (#461) and `5020` (#469) on main.
+
+### Migration 5022 (index order of the parameter observations)
+
+`db/migrations/5022_asm_api_parameter_observation_index_order.sql` (first line `-- downgrade-safe: yes: one index
+replaced by another on the same table, ...`) builds `asm_api_parameter_observations_op_rev_idx` on
+`asm_api_parameter_observations (schedule_id, operation_id, source_id, revision_id)` and drops the `5018` index
+`asm_api_parameter_observations_opobs_idx` (issue #501, measured in #426 / PR #499).
+
+- **Why.** The foreign key check of `asm_api_schema_claims` looks up `(schedule_id, source_id, revision_id,
+  parameter_id)`, the primary key of the table. The `5018` index starts with the same three columns. While the table has
+  no statistics (a new deployment, until autoanalyze has run), the planner rates every index whose leading columns the
+  check binds by equality at one row, and it chose the `5018` index and filtered `parameter_id` over the whole revision:
+  about 20,000 rows per check, 40,000 checks per maximum import. A unique index in the exact foreign key order does not
+  win that tie (measured), so adding an index cannot fix it; the `5018` index has to go. The new index has the same
+  columns, so the `ON DELETE CASCADE` lookup from `asm_api_operation_observations` (all four columns by equality) still
+  uses it, but the claims check can bind only `schedule_id` as its leading column, so it is never rated as a one-row path
+  for that check.
+- **Measured (PostgreSQL 16, fresh database, maximum import-shape revision of 2,000 operations, 20,000 parameters and
+  40,000 claims, `TestAPIInventoryFirstImportFKPlan`).** Three revisions into an empty schedule, on a shared host
+  (load average 4–13), n=1 each:
+  - before (main `8333bbd7`): 196.1 s, 175.1 s, 23.1 s. After the first ingest the check used the `5018` index with
+    `Rows Removed by Filter: 19999`, 19,889 buffers and 8.4 ms per call. *Inference* (not measured): the second ingest was
+    still slow because its plan was built before autoanalyze ran; the statistics were only read after each ingest.
+  - after (this migration): 17.2 s, 21.7 s, 22.2 s. The check used `asm_api_parameter_observations_param_idx` (index
+    condition on `parameter_id`, 5 buffers, 0.06 ms) with no statistics at all. The prune cascade used the new index
+    (0.08–0.09 ms). One `ANALYZE` of the table took 247–277 ms; nothing runs it.
+- **Downgrade-safe: yes.** A binary that does not ship `5022` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5022`; nothing it does depends on either index (its drift report lists the new index as
+  `extra` and the `5018` index as `missing`). No table, column, constraint or row changes.
+- **Ledger.** Twenty-six rows after a start, ending with `5022`. The reference catalog has the new index instead of the
+  `5018` index (98 tables, unchanged).
+- **Build.** A plain `CREATE INDEX IF NOT EXISTS` and `DROP INDEX IF EXISTS` inside the migration transaction: it blocks
+  writes to `asm_api_parameter_observations` while it builds, which is bounded by the table size at the upgrade. The
+  index has the same columns and about the size of the `5018` index.
+- **Drop recipe (no data loss).** `db/testdata/upgrade/rollback-drop-5022.sql` acts only when `5022` is the newest fork
+  migration under its shipped name; in one transaction it deletes the ledger row, builds the `5018` index again and drops
+  the `5022` index, which is the schema of `5021`. Run it **first** of all the recipes (before `rollback-drop-5021.sql`);
+  the others refuse while `5022` is recorded. Tested by `TestMigrationAPIIndexOrderDropRecipeIsGuardedAndReversible`.
+- **Number.** `5022` is the next free number after `5021` (ADR 0022 C10); it was provisional until its final sync with
+  `5021` (#481) on main.
 
 ### Migration 5004 (Signal sidecar)
 

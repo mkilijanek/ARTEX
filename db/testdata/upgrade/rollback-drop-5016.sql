@@ -5,7 +5,7 @@
 -- It acts only when 5016 is the newest fork migration in the ledger and its row has the name of the shipped file, and
 -- raises, changing nothing, otherwise: restore the pre-upgrade dump then. Loss is limited to the per-run coverage
 -- manifests and their per-run totals. No schedule, run, artifact, API inventory row, task or finding changes.
--- Order of the recipes on a database this release started: rollback-drop-5021.sql first, then rollback-drop-5020.sql, then rollback-drop-5019.sql, then rollback-drop-5018.sql, then rollback-drop-5017.sql (this file refuses while any
+-- Order of the recipes on a database this release started: rollback-drop-5022.sql first, then rollback-drop-5021.sql, then rollback-drop-5020.sql, then rollback-drop-5019.sql, then rollback-drop-5018.sql, then rollback-drop-5017.sql (this file refuses while any
 -- of them is recorded), then this file, then rollback-drop-5015.sql, then
 -- rollback-drop-5014.sql, then rollback-drop-5013.sql, then rollback-drop-5012.sql, then
 -- rollback-drop-5011.sql, then rollback-drop-5010.sql, then rollback-drop-5009.sql, then rollback-drop-5008.sql, then

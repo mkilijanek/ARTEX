@@ -156,6 +156,17 @@ All notable changes to this project are documented in this file. The format is b
   its 2 MiB size cap. `asm.APIDocFetchBudget` counts the fetches. There is no network code: fetching and ingestion are
   #463.
 
+### Changed: stable plan for the first API imports into a new database (#501, Refs #426, Refs #425)
+
+- Migration `5022_asm_api_parameter_observation_index_order.sql` (downgrade-safe: yes; the next number after `5021`, ADR
+  0022 C10): index `asm_api_parameter_observations_op_rev_idx` on `(schedule_id, operation_id, source_id, revision_id)`
+  replaces the `5018` index `asm_api_parameter_observations_opobs_idx` (same columns, other order). While the table had
+  no statistics, the foreign key check of the schema claims used the `5018` index and filtered `parameter_id` over the
+  whole revision. Measured on a fresh database (n=1, shared host): the first maximum-size import (2,000 operations,
+  40,000 claims) took 196.1 s before and 17.2 s after; with no statistics the check now uses an index condition on
+  `parameter_id`. The prune cascade uses the new index. Drop recipe `rollback-drop-5022.sql` runs first of all the
+  recipes and builds the `5018` index again; see `docs/schema-upgrade.md`.
+
 ### Changed: fast pruning of API inventory revision details (#425, Refs #328)
 
 - Migration `5018_asm_api_parameter_observation_fk_index.sql` (downgrade-safe: yes; the next number after `5017`, ADR 0022
