@@ -54,12 +54,13 @@ func newTrafficEvidenceServer(t *testing.T, live bool) (*Server, *db.RecordedFin
 		cancel()
 		s.archiveWG.Wait()
 		<-s.side.done
+		s.startWG.Wait()
 	}
 	if live {
 		// Registered before the test's own cleanups, so it runs after them: they still see a live context.
 		t.Cleanup(stop)
 	} else {
-		// Startup goroutines have exited; wait for the side-question snapshot writer too before reusing this fixture.
+		// Wait for every startup goroutine that reads the s.ctx field, so a test may replace it (#504).
 		stop()
 	}
 	token, err := signJWT(s.jwtKey)

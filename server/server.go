@@ -149,7 +149,10 @@ type Server struct {
 	// channel coalesces enqueue bursts; the database remains the source of truth.
 	archiveWake chan struct{}
 	archiveWG   sync.WaitGroup
-	side        *sideQuestionState
+	// startWG tracks the one-shot startup goroutines that read the s.ctx field (the MCP auto-discovery and the first
+	// concurrency reconcile). Nothing in production waits on it; a test that replaces s.ctx after New waits first.
+	startWG sync.WaitGroup
+	side    *sideQuestionState
 	// det is the detection engine (issue #94). It always exists; its workers run only with ARTEX_DETECTION=on.
 	det *detectionEngine
 }
@@ -335,9 +338,16 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	}
 	// Fill the tool cache for any enabled MCP that has none yet (notably the
 	// seeded browser MCP on first run). Async so it never blocks startup.
-	go s.discoverEmptyMCPsOnStartup()
+	s.startWG.Add(2)
+	go func() {
+		defer s.startWG.Done()
+		s.discoverEmptyMCPsOnStartup()
+	}()
 	s.restoreTaskRuntimes()
-	go s.reconcileConcurrency()
+	go func() {
+		defer s.startWG.Done()
+		s.reconcileConcurrency()
+	}()
 	s.startTaskArchiveWorker()
 	s.wireInterceptReviewer() // LLM fallback approval: commands that hit no interception rule go to the model for judgment
 	return s
