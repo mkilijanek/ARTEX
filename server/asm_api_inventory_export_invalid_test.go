@@ -166,17 +166,95 @@ func TestASMAPIInventoryExportsInvalidStoredSchema(t *testing.T) {
 		t.Fatalf("CSV parameters %d", seen)
 	}
 
-	// Not an export (#512 follow-up, out of scope here): the operation schema read route still refuses the whole page.
+	// The operation schema read route degrades like the export: every item equals its canonical entry (the corrupt
+	// parameter's schema unknown), and the page lists the withheld schema with the export's omission.
 	var op string
 	for _, o := range in.Operations {
 		if op, err = asm.APIOperationKey(o.Identity); err != nil {
 			t.Fatal(err)
 		}
 	}
-	w := f.request(http.MethodGet, b+"/operations/"+op+"/schema", "")
-	t.Logf("operation schema read route with a corrupt claim: %d", w.Code)
-	if strings.Contains(w.Body.String(), apiInvalidValue) {
-		t.Errorf("the read route holds the corrupt value")
+	var rawCanon struct {
+		Parameters []json.RawMessage `json:"parameters"`
+	}
+	if err := json.Unmarshal([]byte(bodies["api_inventory.json"]), &rawCanon); err != nil {
+		t.Fatal(err)
+	}
+	canonParams := map[string]json.RawMessage{}
+	for _, raw := range rawCanon.Parameters {
+		var row struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(raw, &row)
+		canonParams[row.ID] = raw
+	}
+	for _, limit := range []string{"1", "200"} {
+		path := b + "/operations/" + op + "/schema?limit=" + limit
+		items, _ := f.walk(t, path)
+		if len(items) != 2 {
+			t.Fatalf("GET %s: %d items", path, len(items))
+		}
+		for _, it := range items {
+			var row struct {
+				ID string `json:"id"`
+			}
+			_ = json.Unmarshal(it, &row)
+			if !apiReadSameJSON(t, it, canonParams[row.ID]) {
+				t.Errorf("GET %s: parameter %s differs from the export:\n%s\n%s", path, row.ID, it, canonParams[row.ID])
+			}
+		}
+	}
+	w := f.get(t, b+"/operations/"+op+"/schema?limit=200")
+	var page struct {
+		Omissions []apiOmission `json:"omissions"`
+	}
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &page) != nil {
+		t.Fatalf("schema read route = %d %s", w.Code, w.Body)
+	}
+	if strings.Contains(w.Body.String(), apiInvalidValue) || len(page.Omissions) != 1 || page.Omissions[0] != want {
+		t.Errorf("schema read route omissions %+v", page.Omissions)
+	}
+
+	// A corrupt operation auth claim cannot be stored: the CHECK of asm_api_operation_claims is the closed token set
+	// (TestAPIExportCorruptOperationAuth covers the read side should one ever be read).
+	if _, err := pg.ExecContext(ctx, `INSERT INTO asm_api_operation_claims (schedule_id, source_id, revision_id, operation_id, fact_kind,
+  claim_kind, claim_value, confidence, observed_at) VALUES ($1, $2, $3, $4, 'documented', 'auth', $5, 'medium', $6)`,
+		sid, in.SourceID, in.RevisionID, op, apiInvalidValue, in.ObservedAt); err == nil {
+		t.Fatal("the store accepted an auth claim outside the closed token set")
+	}
+}
+
+// TestAPIExportCorruptOperationAuth: an operation claim the model refuses withholds every claim of its operation, in the
+// exports and the operation schema read route alike (they share addOperationClaims). Its authentication stays "unknown",
+// never "none" or "documented", it gets no OpenAPI security, and it is returned for the omissions; another operation keeps
+// its claims.
+func TestAPIExportCorruptOperationAuth(t *testing.T) {
+	opBad, opGood := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	at := time.Unix(1700000000, 0).UTC()
+	claim := func(op, v, src string) asm.APIOperationClaim {
+		return asm.APIOperationClaim{OperationID: op, Kind: asm.APIOperationClaimKindAuth, Value: v, Confidence: "medium",
+			SourceID: src, RevisionID: "r1", ObservedAt: at}
+	}
+	var c apiExportClaims
+	invalid := c.addOperationClaims([]asm.APIOperationClaim{
+		claim(opBad, asm.APIAuthNone, "spec-a"), claim(opBad, apiInvalidValue, "spec-b"), claim(opGood, asm.APIAuthHTTPBearer, "spec-a"),
+	})
+	if len(invalid) != 1 || invalid[0] != opBad {
+		t.Fatalf("invalid operations %v", invalid)
+	}
+	if auth, set := c.authentication(opBad); auth != "unknown" || set.Status != "not_exported" || len(set.Claims) != 0 {
+		t.Errorf("the corrupt operation's authentication %s %+v", auth, set)
+	}
+	if auth, _ := c.authentication(opGood); auth != "documented" {
+		t.Errorf("a valid operation's authentication %s", auth)
+	}
+	pa := c.projectionAuth()
+	if _, ok := pa[opBad]; ok || len(pa[opGood].Tokens) != 1 {
+		t.Errorf("OpenAPI auth %+v", pa)
+	}
+	list := apiAddOmissions(nil, "operation_auth", "auth_claim_invalid", invalid)
+	if len(list) != 1 || list[0] != (apiOmission{Entity: "operation_auth", ID: opBad, Reason: "auth_claim_invalid"}) {
+		t.Errorf("omissions %+v", list)
 	}
 }
 

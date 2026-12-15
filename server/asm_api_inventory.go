@@ -97,6 +97,10 @@ type apiInvPage struct {
 	ClaimChangesStatus string `json:"claim_changes_status,omitempty"`
 	// Relationships are the contains edges of the nested body fields of a schema page (nil, so absent, elsewhere).
 	Relationships []asm.APIGraphEdge `json:"relationships,omitempty"`
+	// Omissions of a schema page (#512), as api_inventory.json lists them: the operation's authentication withheld
+	// ("operation_auth", "auth_claim_invalid") and the withheld schemas of the page's items ("parameter_schema",
+	// "schema_claim_invalid"). Absent when there is none.
+	Omissions []apiOmission `json:"omissions,omitempty"`
 }
 
 func apiInvFailure(w http.ResponseWriter, err error) {

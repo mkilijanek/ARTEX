@@ -108,8 +108,9 @@ func (s *Server) apiInvOperationSchema(w http.ResponseWriter, r *http.Request) {
 		err = errAPIReadTooLarge
 	}
 	var claims apiExportClaims
+	var omitted []apiOmission
 	if err == nil {
-		err = claims.addOperationClaims(opClaims)
+		omitted = apiAddOmissions(nil, "operation_auth", "auth_claim_invalid", claims.addOperationClaims(opClaims))
 	}
 	if err != nil {
 		apiInvFailure(w, err)
@@ -150,6 +151,7 @@ func (s *Server) apiInvOperationSchema(w http.ResponseWriter, r *http.Request) {
 		// parameter over the bound cannot be answered in part and is refused.
 		n := len(rows)
 		var pc apiExportClaims
+		var invalid map[string]bool
 		for n > 0 {
 			ids := make([]string, 0, n)
 			for _, p := range rows[:n] {
@@ -160,7 +162,10 @@ func (s *Server) apiInvOperationSchema(w http.ResponseWriter, r *http.Request) {
 				return nil, "", err
 			}
 			if !cut {
-				if pc, err = apiExportClaimsOf(cr); err == nil {
+				// A claim the export cannot interpret withholds its parameter's claims, as in api_inventory.json (#512).
+				kept, bad := apiWithholdInvalidClaims(cr)
+				if pc, err = apiExportClaimsOf(kept); err == nil {
+					invalid = apiStringSetOf(bad)
 					break
 				} else if !errors.Is(err, errAPIExportTooLarge) {
 					return nil, "", err
@@ -205,6 +210,14 @@ func (s *Server) apiInvOperationSchema(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return nil, "", err
 		}
+		// The omissions of the page: the operation's withheld authentication and the withheld schemas of its items.
+		var withheld []string
+		for _, it := range items {
+			if invalid[it.ID] {
+				withheld = append(withheld, it.ID)
+			}
+		}
+		page.Omissions = apiAddOmissions(append([]apiOmission(nil), omitted...), "parameter_schema", "schema_claim_invalid", withheld)
 		page.Relationships = []asm.APIGraphEdge{}
 		for i, it := range items {
 			if pk := parents[i]; pk != "" && stored[pk] {
@@ -399,4 +412,12 @@ func (s *Server) apiInvParameterEvidence(w http.ResponseWriter, r *http.Request)
 		}
 		return nonNil(rows), pos, nil
 	})
+}
+
+func apiStringSetOf(in []string) map[string]bool {
+	out := make(map[string]bool, len(in))
+	for _, v := range in {
+		out[v] = true
+	}
+	return out
 }

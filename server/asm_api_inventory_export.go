@@ -465,9 +465,10 @@ type apiExportClaims struct {
 
 // apiExportLoadClaims reads and aggregates the claims of the selection's parameters. A selection with more claims than
 // an export carries, or whose aggregate had to drop any, is refused (errAPIExportTooLarge), never exported in part.
-// A stored claim the export cannot interpret (asm.ValidAPISchemaClaim, #512) withholds every claim of its parameter, so
-// that parameter's schema is unknown, never half-stated; the parameter is added to x.omitted as entity
-// "parameter_schema", reason "schema_claim_invalid".
+// A stored claim the export cannot interpret (#512) withholds every claim of its parameter or operation, so that schema
+// or authentication is unknown, never half-stated (an operation's auth is never read as "none"): the record is added to
+// x.omitted as entity "parameter_schema", reason "schema_claim_invalid" (asm.ValidAPISchemaClaim), or entity
+// "operation_auth", reason "auth_claim_invalid" (asm.ValidateAPIOperationClaim).
 func apiExportLoadClaims(ctx context.Context, x *apiInvSelected) (apiExportClaims, error) {
 	if err := apiExportComplete(*x); err != nil {
 		return apiExportClaims{}, err
@@ -483,7 +484,8 @@ func apiExportLoadClaims(ctx context.Context, x *apiInvSelected) (apiExportClaim
 	if truncated {
 		return apiExportClaims{}, errAPIExportTooLarge
 	}
-	rows = apiExportWithholdInvalid(x, rows)
+	rows, invalid := apiWithholdInvalidClaims(rows)
+	x.omitted = apiAddOmissions(x.omitted, "parameter_schema", "schema_claim_invalid", invalid)
 	out, err := apiExportClaimsOf(rows)
 	if err != nil {
 		return apiExportClaims{}, err
@@ -499,49 +501,74 @@ func apiExportLoadClaims(ctx context.Context, x *apiInvSelected) (apiExportClaim
 	if truncated {
 		return apiExportClaims{}, errAPIExportTooLarge
 	}
-	return out, out.addOperationClaims(opRows)
+	x.omitted = apiAddOmissions(x.omitted, "operation_auth", "auth_claim_invalid", out.addOperationClaims(opRows))
+	return out, nil
 }
 
-// apiExportWithholdInvalid drops every claim of a parameter that has a claim asm.ValidAPISchemaClaim refuses and lists
-// that parameter in x.omitted, in the order of apiProjectionInput.
-func apiExportWithholdInvalid(x *apiInvSelected, rows []asm.APISchemaClaim) []asm.APISchemaClaim {
-	invalid := map[string]bool{}
+// apiWithholdInvalidClaims drops every claim of a parameter that has a claim asm.ValidAPISchemaClaim refuses; invalid are
+// those parameters, sorted.
+func apiWithholdInvalidClaims(rows []asm.APISchemaClaim) (kept []asm.APISchemaClaim, invalid []string) {
+	bad := map[string]bool{}
 	for _, c := range rows {
 		if !asm.ValidAPISchemaClaim(c) {
-			invalid[c.ParameterID] = true
+			bad[c.ParameterID] = true
 		}
 	}
-	if len(invalid) == 0 {
-		return rows
+	if len(bad) == 0 {
+		return rows, nil
 	}
-	kept := make([]asm.APISchemaClaim, 0, len(rows))
+	kept = make([]asm.APISchemaClaim, 0, len(rows))
 	for _, c := range rows {
-		if !invalid[c.ParameterID] {
+		if !bad[c.ParameterID] {
 			kept = append(kept, c)
 		}
 	}
-	for id := range invalid {
-		x.omitted = append(x.omitted, apiOmission{Entity: "parameter_schema", ID: id, Reason: "schema_claim_invalid"})
-	}
-	sort.Slice(x.omitted, func(i, j int) bool {
-		if x.omitted[i].Entity != x.omitted[j].Entity {
-			return x.omitted[i].Entity < x.omitted[j].Entity
-		}
-		return x.omitted[i].ID < x.omitted[j].ID
-	})
-	return kept
+	return kept, apiSortedKeys(bad)
 }
 
-// addOperationClaims adds the documented operation claims, each validated by the operation claim model.
-func (c *apiExportClaims) addOperationClaims(rows []asm.APIOperationClaim) error {
+func apiSortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// apiAddOmissions adds one omission per id to list, in the order of apiProjectionInput (entity, then id).
+func apiAddOmissions(list []apiOmission, entity, reason string, ids []string) []apiOmission {
+	if len(ids) == 0 {
+		return list
+	}
+	for _, id := range ids {
+		list = append(list, apiOmission{Entity: entity, ID: id, Reason: reason})
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].Entity != list[j].Entity {
+			return list[i].Entity < list[j].Entity
+		}
+		return list[i].ID < list[j].ID
+	})
+	return list
+}
+
+// addOperationClaims adds the documented operation claims, each validated by the operation claim model. An operation with
+// a claim the model refuses keeps none of its claims, so its authentication stays "unknown" (never "none"); those
+// operations are returned, sorted, for the caller's omissions (#512).
+func (c *apiExportClaims) addOperationClaims(rows []asm.APIOperationClaim) (invalid []string) {
+	bad := map[string]bool{}
+	for _, r := range rows {
+		if asm.ValidateAPIOperationClaim(r) != nil {
+			bad[r.OperationID] = true
+		}
+	}
 	c.ops = map[string][]asm.APIOperationClaim{}
 	for _, r := range rows {
-		if err := asm.ValidateAPIOperationClaim(r); err != nil {
-			return err
+		if !bad[r.OperationID] {
+			c.ops[r.OperationID] = append(c.ops[r.OperationID], r)
 		}
-		c.ops[r.OperationID] = append(c.ops[r.OperationID], r)
 	}
-	return nil
+	return apiSortedKeys(bad)
 }
 
 // apiExportAuthSets groups the documented auth values of one operation by source and reports whether the sources state
