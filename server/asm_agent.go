@@ -189,6 +189,7 @@ type asmRuntime struct {
 	active    map[int64]bool          // runs this process is driving (asm_run.go)
 	ledgers   map[int64]*asmLedger    // the call ledgers of the runs this process drives (asm_run.go)
 	covLost   map[int64]bool          // runs with a coverage attempt that could not be stored (asm_coverage.go)
+	executors map[int64]int           // the work executors of each run active in this process (asmWorkBegin)
 }
 
 func (rt *asmRuntime) limiter(ses *asmSession) *asm.Limiter {
