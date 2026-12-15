@@ -436,19 +436,16 @@ func e2ePorts(f *asmFixture, run *db.ASMRun, host string) []int {
 // hosts and ports, every run on the production pipeline. From a legacy baseline (coverage version 0: the upgrade keeps
 // its history) with old.asm-t.example (port 25 and a finding):
 //   - A: the CT source fails: partial, nothing removed or resolved, the absences listed unverified, not a baseline.
-//   - B: LLM disabled: old is not rediscovered; no check covered it (no_entry), so it is kept with its counter; www and
-//     db are found.
+//   - B: old is no longer in CT; the pipeline re-checks it (#480) and the lookup SERVFAILs: failed, so it is kept
+//     with its counter (unverified failed); www and db are found.
 //   - C: www:80 now refuses (a qualifying scan: closed), db only times out (partial FILTERED: its port 22 is kept,
-//     unverified incomplete), and the model's asm_dns_query proves old NXDOMAIN (empty): one qualifying miss, pending
+//     unverified incomplete), and the pipeline's re-check of old gets NXDOMAIN (empty): one qualifying miss, pending
 //     removal.
 //   - D: the same: the second qualifying miss removes old. db:22 is still kept.
 //
 // The finding on old has no capable check (no_target) and is never resolved by A-C.
 //
-// Finding (#393, reported, not changed here): the deterministic stages alone never establish an asset absent. Their
-// dns_resolve is the guard's resolution, which records a name that does not resolve as failed RESOLVE_FAILED, never
-// empty (asmRecordAssetCall), and a name no longer in CT gets no entry; only the model's asm_dns_query records
-// NXDOMAIN as empty. So with the LLM disabled no asset is ever removed; C and D use the fake model for that one call.
+// Every run has the LLM disabled: no model call takes part in any removal (#480 fixed the gap #393 found).
 func TestASME2ERemovalOnlyWithQualifyingCoverage(t *testing.T) {
 	t.Setenv("ARTEX_ASM_FILTERED_PROBE", "2") // the first 2 top ports (80, 443) decide a filtered host
 	f, nf := newPipelineFixture(t, "")
@@ -465,9 +462,7 @@ func TestASME2ERemovalOnlyWithQualifyingCoverage(t *testing.T) {
 	legacy, _ := asmAddBaseline(t, f, legacyAt)
 	const old = "old.asm-t.example"
 	at := func(i int) { f.clock.set(start.Add(time.Duration(i) * time.Minute)) }
-	modelNXDOMAIN := func(ctx context.Context, _ *db.Conversation) error {
-		return f.callAll(ctx, [2]string{"asm_dns_query", `{"name":"` + old + `"}`}, [2]string{"asm_finish_run", `{"summary":"old is gone"}`})
-	}
+	dns := asmInstallDNSAnswers(f)
 	noRemovalOrResolution := func(name string, ch asm.Changes) {
 		t.Helper()
 		if len(ch.RemovedAssets) != 0 || len(ch.ResolvedFindings) != 0 {
@@ -501,7 +496,8 @@ func TestASME2ERemovalOnlyWithQualifyingCoverage(t *testing.T) {
 		t.Fatalf("A: the partial run became the baseline: %+v", b)
 	}
 
-	// B: LLM disabled, CT back: old has no qualifying coverage.
+	// B: CT back; the re-check of old fails (SERVFAIL).
+	dns.set(old, asmSERVFAIL)
 	at(2)
 	runB := f.mustRun(ASMRunRequest{})
 	if runB.Status != db.ASMRunComplete {
@@ -513,14 +509,14 @@ func TestASME2ERemovalOnlyWithQualifyingCoverage(t *testing.T) {
 		!slices.Equal(e2ePorts(f, runB, old), []int{25}) {
 		t.Fatalf("B: old kept=%v %+v, pending %v", ok, o, chB.PendingRemoval)
 	}
-	if got := e2eUnverified(chB, asm.FactAsset, old); !slices.Equal(got, []string{asm.AbsenceReasonNoEntry}) {
+	if got := e2eUnverified(chB, asm.FactAsset, old); !slices.Equal(got, []string{asm.AbsenceReasonFailed}) {
 		t.Fatalf("B: old unverified %v", got)
 	}
 	if w, d := e2ePorts(f, runB, "www.asm-t.example"), e2ePorts(f, runB, "db.asm-t.example"); !slices.Equal(w, []int{22, 80, 443}) || !slices.Equal(d, []int{22}) {
 		t.Fatalf("B: www %v db %v", w, d)
 	}
 
-	// C and D: www:80 refuses, db times out, the model proves old NXDOMAIN.
+	// C and D: www:80 refuses, db times out, the re-check of old gets NXDOMAIN (no model).
 	rt.dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		switch {
 		case addr == "203.0.113.10:80":
@@ -531,7 +527,7 @@ func TestASME2ERemovalOnlyWithQualifyingCoverage(t *testing.T) {
 		}
 		return nf.dial(ctx, network, addr)
 	}
-	f.drive(modelNXDOMAIN)
+	dns.set(old, asmNXDOMAIN)
 	at(3)
 	runC := f.mustRun(ASMRunRequest{})
 	if runC.Status != db.ASMRunComplete {
@@ -565,6 +561,11 @@ func TestASME2ERemovalOnlyWithQualifyingCoverage(t *testing.T) {
 		t.Fatalf("D: %+v", runD)
 	}
 	chD, _ := f.changesOf(runD)
+	for _, r := range []*db.ASMRun{runA, runB, runC, runD} {
+		if c := f.counters(r); c[asmCtrLLMCalls] != 0 || c[asmCtrLLMStage+asmLLMUnavailable] != 1 {
+			t.Fatalf("run %d is not LLM-disabled: %v", r.ID, c)
+		}
+	}
 	if !slices.Equal(chD.RemovedAssets, []string{old}) {
 		t.Fatalf("D: removed %v, want %s (pending %+v unverified %+v)", chD.RemovedAssets, old, chD.PendingRemoval, chD.Unverified)
 	}
@@ -771,9 +772,10 @@ func TestASME2ELLMEnabledSameCorePlusModelFindings(t *testing.T) {
 				reasons = append(reasons, u.Reason)
 			}
 		}
-		// No check of the executors is mapped to a model finding (C1): it is carried over, visibly unverified.
-		if !slices.Equal(reasons, []string{asm.AbsenceReasonNoTarget}) {
-			t.Fatalf("executor-only run %d: the model's finding is unverified %v, want [no_target] (%+v)", k, reasons, ch.Unverified)
+		// The executors' own check ran clean on the finding's target, but its producer, the model,
+		// did not look again (#468/#470, C1): it is carried over, visibly unverified, never resolved.
+		if !slices.Equal(reasons, []string{asm.AbsenceReasonProducerNotRun}) {
+			t.Fatalf("executor-only run %d: the model's finding is unverified %v, want [producer_not_run] (%+v)", k, reasons, ch.Unverified)
 		}
 	}
 }
