@@ -478,191 +478,196 @@ func (s *Server) toolASMPortScan() actool.CoreTool {
 			if err != nil {
 				return toolErr(err)
 			}
-			return s.asmCall(ctx, "asm_port_scan", true, func(ses *asmSession) (map[string]any, string, asmCounters, error) {
-				tg, detail, err := s.asmActiveTarget(ctx, ses, host)
-				if err != nil {
-					return nil, detail, nil, err
-				}
-				// The scan slot bounds how many hosts of the run are scanned at once. A scan cut while it waits returns the
-				// detail of its target, so asmCall logs it as interrupted with its host, and counts no active probe.
-				release, err := s.asmTakeScanSlot(ctx, ses)
-				if err != nil {
-					return nil, detail, nil, err
-				}
-				defer release()
-				rt := s.asmRT()
-				ports := asmPortsToScan(ses.scope, ses.limits.TopPorts)
-				sctx, cancel := context.WithTimeout(ctx, asmScanMax)
-				defer cancel()
-				timeout := rt.scanConnectTimeout()
-				var (
-					mu      sync.Mutex
-					scanned = map[int]asmDialClass{} // only ports whose dial completed (never asmDialCut)
-					open    []int
-					stopWhy string
-				)
-				workers := max(1, ses.limits.MaxConnsPerHost)
-				// scan probes list with the workers and returns when every probe of it ended or the scan stopped.
-				scan := func(list []int) {
-					var (
-						wg   sync.WaitGroup
-						next int
-					)
-					for range workers {
-						wg.Add(1)
-						go func() {
-							defer wg.Done()
-							for {
-								mu.Lock()
-								if next >= len(list) || stopWhy != "" {
-									mu.Unlock()
-									return
-								}
-								p := list[next]
-								next++
-								mu.Unlock()
-								if !s.asmWindowOpen(ses) {
-									mu.Lock()
-									stopWhy = asm.ReasonWindowClosed
-									mu.Unlock()
-									return
-								}
-								rel, err := s.asmSlot(sctx, ses, tg.key)
-								if err != nil {
-									mu.Lock()
-									if stopWhy == "" {
-										stopWhy = asm.ReasonRateWaitTimeout
-										if !strings.Contains(err.Error(), asm.ReasonRateWaitTimeout) {
-											stopWhy = "CANCELLED"
-										}
-									}
-									mu.Unlock()
-									return
-								}
-								if !s.asmWindowOpen(ses) { // a rate wait can run past the end of the window
-									rel()
-									mu.Lock()
-									stopWhy = asm.ReasonWindowClosed
-									mu.Unlock()
-									return
-								}
-								conn, derr := rt.dialTCP(sctx, tg.d.DialAddr(strconv.Itoa(p)), timeout)
-								if derr == nil {
-									_ = conn.Close()
-								}
-								rel()
-								c := asmClassifyDial(derr, sctx.Err())
-								mu.Lock()
-								// A dial that failed because the scan context is done (window end, stop) did not complete: the port is
-								// not scanned, so what the asset already knows about it stays.
-								if c != asmDialCut {
-									scanned[p] = c
-								}
-								if c == asmDialOpen {
-									open = append(open, p)
-								}
-								mu.Unlock()
-							}
-						}()
-					}
-					wg.Wait()
-				}
-				// A filtered host (#330): the first k top ports are probed on their own, so exactly k are probed before the
-				// decision. When every one of them timed out the rest of the top ports is skipped and only the scope's custom
-				// ports are still probed (OD2). Otherwise, or with nothing left to skip, the scan goes on in full.
-				k := asmFilteredProbe()
-				filtered := false
-				if topN := max(0, min(ses.limits.TopPorts, len(asmTopPorts))); k > 0 && topN > k {
-					first := ports[:k] // asmPortsToScan keeps asmTopPorts first, in order
-					scan(first)
-					if stopWhy == "" {
-						rest := ports[k:]
-						if asmFilteredStop(first, scanned) {
-							filtered = true
-							rest = asmCustomPortsAfter(ses.scope, first)
-						}
-						scan(rest)
-					}
-				} else {
-					scan(ports)
-				}
-				sort.Ints(open)
-				// The probes were already sent; storing them sends nothing, so it must not depend on ctx still being live.
-				wctx, wcancel := context.WithTimeout(context.WithoutCancel(ctx), asmWriteTimeout)
-				defer wcancel()
-				now := rt.clock.Now().UTC()
-				var rec asm.Asset
-				err = s.asmUpdateAsset(wctx, ses, tg.host, func(a *asm.Asset) {
-					var keep []asm.Port
-					for _, p := range a.Ports {
-						c, done := scanned[p.Port]
-						// A scan that ended FILTERED removes a known port only on a refused connect: a timeout or any other
-						// error there says nothing about the port. A full scan keeps the plain rule (scanned and not open).
-						gone := done && (!filtered || c == asmDialRefused)
-						if !gone || slices.Contains(open, p.Port) {
-							keep = append(keep, p)
-						}
-					}
-					for _, p := range open {
-						if !slices.ContainsFunc(keep, func(x asm.Port) bool { return x.Port == p }) {
-							keep = append(keep, asm.Port{Port: p, Proto: "tcp"})
-						}
-					}
-					sort.Slice(keep, func(i, j int) bool { return keep[i].Port < keep[j].Port })
-					a.Ports = keep
-					a.LastSeen = now
-					rec = *a
-				})
-				var r *asmRefusal
-				if err != nil && !errors.As(err, &r) {
-					return nil, detail, nil, errors.New("the open ports cannot be stored")
-				}
-				if err != nil {
-					return nil, detail, nil, err
-				}
-				// Durable observations (#384): one port_open per port whose dial completed open; a cut dial yields none.
-				var obs []db.ASMObservationInput
-				for _, p := range open {
-					obs = append(obs, db.ASMObservationInput{Asset: asmObsAsset(rec), Endpoint: asmObsEndpoint(tg.d.Checked, p), Kind: "port_open"})
-				}
-				obsDelta := s.asmRecordObservations(ctx, ses, "asm_port_scan", now, obs)
-				s.asmNotePortScan(wctx, ses, tg.host, scanned, filtered || stopWhy != "") // the port set the diff may qualify (#381)
-				if open == nil {
-					open = []int{}
-				}
-				res := map[string]any{"host": tg.host, "ip": tg.key, "open_ports": open, "scanned": len(scanned), "total_ports": len(ports), "complete": !filtered && len(scanned) == len(ports),
-					"window_left_seconds": asmWindowLeft(ses, rt.clock.Now())} // time left after the scan (#338)
-				delta := asmAddDelta(asmCounters{"active_probes": 1}, obsDelta)
-				if filtered {
-					res["filtered"] = true
-					delta["filtered_hosts"] = 1
-					if stopWhy == "" { // a hard stop (window, rate, cancel) during the custom ports wins
-						stopWhy = asmStopFiltered
-					}
-				}
-				if stopWhy != "" {
-					res["stopped_early"] = stopWhy
-				}
-				// Coverage (#378): ok or empty, without a detail, only for a scan that completed a dial to every port of its
-				// list. A filtered host is partial (the ports after the first k were not probed); every other stop names why.
-				switch {
-				case stopWhy == "" && len(scanned) == len(ports):
-					ses.cov.set(asm.CoverageEmpty, "")
-					if len(open) > 0 {
-						ses.cov.set(asm.CoverageOK, "")
-					}
-				case stopWhy == asmStopFiltered:
-					ses.cov.set(asm.CoveragePartial, asmStopFiltered)
-				case stopWhy == asm.ReasonRateWaitTimeout:
-					ses.cov.set(asm.CoverageBudgetExhausted, stopWhy)
-				case stopWhy == asm.ReasonWindowClosed:
-					ses.cov.set(asm.CoverageInterrupted, stopWhy)
-				default: // the scan's own deadline (asmScanMax) cut it; a cut of the call's context is interrupted (asmCall)
-					ses.cov.set(asm.CoverageTimeout, "SCAN_MAX")
-				}
-				return res, fmt.Sprintf("%s scanned=%d/%d open=%d stopped=%s", detail, len(scanned), len(ports), len(open), stopWhy), delta, nil
-			})
+			return s.asmCall(ctx, "asm_port_scan", true, s.asmPortScanCall(ctx, host))
 		})
+}
+
+// asmPortScanCall is the gated body of asm_port_scan for one host (run by asmCall).
+func (s *Server) asmPortScanCall(ctx context.Context, host string) func(ses *asmSession) (map[string]any, string, asmCounters, error) {
+	return func(ses *asmSession) (map[string]any, string, asmCounters, error) {
+		tg, detail, err := s.asmActiveTarget(ctx, ses, host)
+		if err != nil {
+			return nil, detail, nil, err
+		}
+		// The scan slot bounds how many hosts of the run are scanned at once. A scan cut while it waits returns the
+		// detail of its target, so asmCall logs it as interrupted with its host, and counts no active probe.
+		release, err := s.asmTakeScanSlot(ctx, ses)
+		if err != nil {
+			return nil, detail, nil, err
+		}
+		defer release()
+		rt := s.asmRT()
+		ports := asmPortsToScan(ses.scope, ses.limits.TopPorts)
+		sctx, cancel := context.WithTimeout(ctx, asmScanMax)
+		defer cancel()
+		timeout := rt.scanConnectTimeout()
+		var (
+			mu      sync.Mutex
+			scanned = map[int]asmDialClass{} // only ports whose dial completed (never asmDialCut)
+			open    []int
+			stopWhy string
+		)
+		workers := max(1, ses.limits.MaxConnsPerHost)
+		// scan probes list with the workers and returns when every probe of it ended or the scan stopped.
+		scan := func(list []int) {
+			var (
+				wg   sync.WaitGroup
+				next int
+			)
+			for range workers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for {
+						mu.Lock()
+						if next >= len(list) || stopWhy != "" {
+							mu.Unlock()
+							return
+						}
+						p := list[next]
+						next++
+						mu.Unlock()
+						if !s.asmWindowOpen(ses) {
+							mu.Lock()
+							stopWhy = asm.ReasonWindowClosed
+							mu.Unlock()
+							return
+						}
+						rel, err := s.asmSlot(sctx, ses, tg.key)
+						if err != nil {
+							mu.Lock()
+							if stopWhy == "" {
+								stopWhy = asm.ReasonRateWaitTimeout
+								if !strings.Contains(err.Error(), asm.ReasonRateWaitTimeout) {
+									stopWhy = "CANCELLED"
+								}
+							}
+							mu.Unlock()
+							return
+						}
+						if !s.asmWindowOpen(ses) { // a rate wait can run past the end of the window
+							rel()
+							mu.Lock()
+							stopWhy = asm.ReasonWindowClosed
+							mu.Unlock()
+							return
+						}
+						conn, derr := rt.dialTCP(sctx, tg.d.DialAddr(strconv.Itoa(p)), timeout)
+						if derr == nil {
+							_ = conn.Close()
+						}
+						rel()
+						c := asmClassifyDial(derr, sctx.Err())
+						mu.Lock()
+						// A dial that failed because the scan context is done (window end, stop) did not complete: the port is
+						// not scanned, so what the asset already knows about it stays.
+						if c != asmDialCut {
+							scanned[p] = c
+						}
+						if c == asmDialOpen {
+							open = append(open, p)
+						}
+						mu.Unlock()
+					}
+				}()
+			}
+			wg.Wait()
+		}
+		// A filtered host (#330): the first k top ports are probed on their own, so exactly k are probed before the
+		// decision. When every one of them timed out the rest of the top ports is skipped and only the scope's custom
+		// ports are still probed (OD2). Otherwise, or with nothing left to skip, the scan goes on in full.
+		k := asmFilteredProbe()
+		filtered := false
+		if topN := max(0, min(ses.limits.TopPorts, len(asmTopPorts))); k > 0 && topN > k {
+			first := ports[:k] // asmPortsToScan keeps asmTopPorts first, in order
+			scan(first)
+			if stopWhy == "" {
+				rest := ports[k:]
+				if asmFilteredStop(first, scanned) {
+					filtered = true
+					rest = asmCustomPortsAfter(ses.scope, first)
+				}
+				scan(rest)
+			}
+		} else {
+			scan(ports)
+		}
+		sort.Ints(open)
+		// The probes were already sent; storing them sends nothing, so it must not depend on ctx still being live.
+		wctx, wcancel := context.WithTimeout(context.WithoutCancel(ctx), asmWriteTimeout)
+		defer wcancel()
+		now := rt.clock.Now().UTC()
+		var rec asm.Asset
+		err = s.asmUpdateAsset(wctx, ses, tg.host, func(a *asm.Asset) {
+			var keep []asm.Port
+			for _, p := range a.Ports {
+				c, done := scanned[p.Port]
+				// A scan that ended FILTERED removes a known port only on a refused connect: a timeout or any other
+				// error there says nothing about the port. A full scan keeps the plain rule (scanned and not open).
+				gone := done && (!filtered || c == asmDialRefused)
+				if !gone || slices.Contains(open, p.Port) {
+					keep = append(keep, p)
+				}
+			}
+			for _, p := range open {
+				if !slices.ContainsFunc(keep, func(x asm.Port) bool { return x.Port == p }) {
+					keep = append(keep, asm.Port{Port: p, Proto: "tcp"})
+				}
+			}
+			sort.Slice(keep, func(i, j int) bool { return keep[i].Port < keep[j].Port })
+			a.Ports = keep
+			a.LastSeen = now
+			rec = *a
+		})
+		var r *asmRefusal
+		if err != nil && !errors.As(err, &r) {
+			return nil, detail, nil, errors.New("the open ports cannot be stored")
+		}
+		if err != nil {
+			return nil, detail, nil, err
+		}
+		// Durable observations (#384): one port_open per port whose dial completed open; a cut dial yields none.
+		var obs []db.ASMObservationInput
+		for _, p := range open {
+			obs = append(obs, db.ASMObservationInput{Asset: asmObsAsset(rec), Endpoint: asmObsEndpoint(tg.d.Checked, p), Kind: "port_open"})
+		}
+		obsDelta := s.asmRecordObservations(ctx, ses, "asm_port_scan", now, obs)
+		s.asmNotePortScan(wctx, ses, tg.host, scanned, filtered || stopWhy != "") // the port set the diff may qualify (#381)
+		if open == nil {
+			open = []int{}
+		}
+		res := map[string]any{"host": tg.host, "ip": tg.key, "open_ports": open, "scanned": len(scanned), "total_ports": len(ports), "complete": !filtered && len(scanned) == len(ports),
+			"window_left_seconds": asmWindowLeft(ses, rt.clock.Now())} // time left after the scan (#338)
+		delta := asmAddDelta(asmCounters{"active_probes": 1}, obsDelta)
+		if filtered {
+			res["filtered"] = true
+			delta["filtered_hosts"] = 1
+			if stopWhy == "" { // a hard stop (window, rate, cancel) during the custom ports wins
+				stopWhy = asmStopFiltered
+			}
+		}
+		if stopWhy != "" {
+			res["stopped_early"] = stopWhy
+		}
+		// Coverage (#378): ok or empty, without a detail, only for a scan that completed a dial to every port of its
+		// list. A filtered host is partial (the ports after the first k were not probed); every other stop names why.
+		switch {
+		case stopWhy == "" && len(scanned) == len(ports):
+			ses.cov.set(asm.CoverageEmpty, "")
+			if len(open) > 0 {
+				ses.cov.set(asm.CoverageOK, "")
+			}
+		case stopWhy == asmStopFiltered:
+			ses.cov.set(asm.CoveragePartial, asmStopFiltered)
+		case stopWhy == asm.ReasonRateWaitTimeout:
+			ses.cov.set(asm.CoverageBudgetExhausted, stopWhy)
+		case stopWhy == asm.ReasonWindowClosed:
+			ses.cov.set(asm.CoverageInterrupted, stopWhy)
+		default: // the scan's own deadline (asmScanMax) cut it; a cut of the call's context is interrupted (asmCall)
+			ses.cov.set(asm.CoverageTimeout, "SCAN_MAX")
+		}
+		return res, fmt.Sprintf("%s scanned=%d/%d open=%d stopped=%s", detail, len(scanned), len(ports), len(open), stopWhy), delta, nil
+	}
 }
 
 // ---- asm_service_probe ------------------------------------------------------------------------------------------
@@ -724,12 +729,21 @@ func (s *Server) toolASMServiceProbe() actool.CoreTool {
 			if !asmPortOK(a.Port) {
 				return toolErr(refuse(asmReasonBadInput, "port must be 1 to 65535"))
 			}
-			return s.asmCall(ctx, "asm_service_probe", true, s.asmServiceProbeCall(ctx, host, a.Port))
+			return s.asmCall(ctx, "asm_service_probe", true, s.asmServiceProbeCall(ctx, host, a.Port, nil))
 		})
 }
 
-// asmServiceProbeCall is the gated body of asm_service_probe for one host and port (run by asmCall).
-func (s *Server) asmServiceProbeCall(ctx context.Context, host string, port int) func(ses *asmSession) (map[string]any, string, asmCounters, error) {
+// asmServiceEvidence is what one service probe proved about the protocol of its endpoint, from the exchange itself
+// (never from the port number): a TLS handshake that completed, or an answer that is an HTTP status line. The
+// fingerprint executor (asm_fingerprint.go) derives an endpoint's scheme from it.
+type asmServiceEvidence struct {
+	TLS  bool // the TLS handshake completed
+	HTTP bool // the plain exchange answered with an HTTP status line
+}
+
+// asmServiceProbeCall is the gated body of asm_service_probe for one host and port (run by asmCall). ev, when not nil,
+// receives the protocol evidence of the probe.
+func (s *Server) asmServiceProbeCall(ctx context.Context, host string, port int, ev *asmServiceEvidence) func(ses *asmSession) (map[string]any, string, asmCounters, error) {
 	return func(ses *asmSession) (map[string]any, string, asmCounters, error) {
 		tg, detail, err := s.asmActiveTarget(ctx, ses, host)
 		if err != nil {
@@ -803,6 +817,10 @@ func (s *Server) asmServiceProbeCall(ctx context.Context, host string, port int)
 		// Coverage (#378): a banner (or a completed handshake) is ok. A connection that sent nothing proves nothing absent
 		// (RDP, databases and others wait for the client to speak first): partial. A failed handshake on a TLS port
 		// observed nothing about the service: failed.
+		if ev != nil {
+			ev.TLS = mode == "tls_handshake" && hsErr == nil
+			ev.HTTP = mode != "tls_handshake" && strings.HasPrefix(strings.TrimSpace(banner), "HTTP/")
+		}
 		switch {
 		case hsErr != nil:
 			ses.cov.fail(hsErr, "TLS_HANDSHAKE")
@@ -893,143 +911,148 @@ func (s *Server) toolASMTLSInspect() actool.CoreTool {
 			if !asmPortOK(a.Port) {
 				return toolErr(refuse(asmReasonBadInput, "port must be 1 to 65535"))
 			}
-			return s.asmCall(ctx, "asm_tls_inspect", true, func(ses *asmSession) (map[string]any, string, asmCounters, error) {
-				tg, detail, err := s.asmActiveTarget(ctx, ses, host)
-				if err != nil {
-					return nil, detail, nil, err
-				}
-				detail += " port=" + strconv.Itoa(a.Port)
-				ses.cov.endpoint(ses.run.ScheduleID, tg.host, tg.d.Checked, a.Port, "")
-				rt := s.asmRT()
-				addr := tg.d.DialAddr(strconv.Itoa(a.Port))
-				var (
-					chain      []*x509.Certificate
-					protocols  []string
-					ciphers    []string
-					stop       string
-					dialFailed int // versions whose dial failed: not tried, so not known to be refused
-				)
-				for i, v := range asmTLSVersions {
-					if !s.asmWindowOpen(ses) {
-						stop = asm.ReasonWindowClosed
-						break
-					}
-					rel, err := s.asmSlot(ctx, ses, tg.key)
-					if err != nil {
-						if i == 0 {
-							return nil, detail, nil, err
-						}
-						stop = asm.ReasonRateWaitTimeout
-						break
-					}
-					if !s.asmWindowOpen(ses) {
-						rel()
-						stop = asm.ReasonWindowClosed
-						break
-					}
-					conn, derr := rt.dialTCP(ctx, addr, asmConnectTimeout)
-					if derr != nil {
-						rel()
-						if i == 0 {
-							ses.cov.fail(derr, asmReasonConnect)
-							return nil, detail, nil, refuse(asmReasonConnect, "the port did not accept a connection")
-						}
-						dialFailed++
-						continue
-					}
-					tc := tls.Client(conn, asmTLSConfig(tg.host, v.v))
-					_ = tc.SetDeadline(time.Now().Add(asmTLSTimeout))
-					herr := tc.HandshakeContext(ctx)
-					st := tc.ConnectionState()
-					_ = tc.Close()
-					rel()
-					if herr != nil {
-						continue
-					}
-					protocols = append(protocols, v.name)
-					ciphers = append(ciphers, v.name+" "+tls.CipherSuiteName(st.CipherSuite))
-					if chain == nil {
-						chain = st.PeerCertificates
-					}
-				}
-				if len(protocols) == 0 {
-					return nil, detail, nil, refuse(asmReasonConnect, "no TLS handshake succeeded on this port")
-				}
-				now := rt.clock.Now()
-				leaf := chain[0]
-				sum := sha256.Sum256(leaf.Raw)
-				var sans []string
-				for _, n := range leaf.DNSNames {
-					sans = append(sans, asmCertName(n))
-				}
-				for _, ip := range leaf.IPAddresses {
-					sans = append(sans, ip.String())
-				}
-				if len(sans) > asmSANMax {
-					sans = sans[:asmSANMax]
-				}
-				verr := asmVerifyChain(tg.host, chain, now)
-				info := &asm.TLSInfo{
-					Fingerprint: hex.EncodeToString(sum[:]), Issuer: asmCertName(leaf.Issuer.String()), Subject: asmCertName(leaf.Subject.String()),
-					SANs: sans, NotAfter: leaf.NotAfter.UTC(), Protocols: protocols, Ciphers: ciphers,
-				}
-				seen := rt.clock.Now().UTC()
-				var rec asm.Asset
-				err = s.asmUpdateAsset(ctx, ses, tg.host, func(as *asm.Asset) { as.TLS = info; as.LastSeen = seen; rec = *as })
-				var r *asmRefusal
-				if err != nil && !errors.As(err, &r) {
-					return nil, detail, nil, errors.New("the certificate data cannot be stored")
-				}
-				if err != nil {
-					return nil, detail, nil, err
-				}
-				// Durable observation (#384): the digest, expiry, accepted protocols and SAN count; no certificate text. A sweep
-				// cut before every version was tried (window, rate wait, cancellation) did not observe the accepted set, so the
-				// protocols are left out; the certificate fields come from a completed handshake and stay.
-				tlsFields := map[string]any{"fingerprint": info.Fingerprint, "not_after": info.NotAfter.Format(time.RFC3339),
-					"san_count": min(len(leaf.DNSNames)+len(leaf.IPAddresses), 10000)}
-				if stop == "" && ctx.Err() == nil {
-					tlsFields["protocols"] = slices.Clone(protocols)
-				}
-				obsDelta := s.asmRecordObservations(ctx, ses, "asm_tls_inspect", seen, []db.ASMObservationInput{{
-					Asset: asmObsAsset(rec), Endpoint: asmObsEndpoint(tg.d.Checked, a.Port), Kind: "tls", Fields: tlsFields,
-				}})
-				var chainNames []string
-				for _, c := range chain[:min(len(chain), asmChainMax)] {
-					chainNames = append(chainNames, asmCertName(c.Subject.String()))
-				}
-				legacyOnly := len(protocols) > 0 && !slices.Contains(protocols, "TLS1.2") && !slices.Contains(protocols, "TLS1.3")
-				obs := map[string]any{
-					"subject": info.Subject, "issuer": info.Issuer, "sans": sans, "chain": chainNames, "protocols": protocols, "ciphers": ciphers,
-					"fingerprint_sha256": info.Fingerprint, "not_after": info.NotAfter.Format(time.RFC3339), "not_before": leaf.NotBefore.UTC().Format(time.RFC3339),
-				}
-				f := agent.NewDataFrame("asm")
-				res := map[string]any{
-					"data_envelope": strings.TrimSpace(f.Intro()), "host": tg.host, "port": a.Port,
-					"observed": frameJSON(f, "tls.observed", obs),
-					"expired":  now.After(leaf.NotAfter), "days_left": int(leaf.NotAfter.Sub(now).Hours() / 24),
-					"trusted_for_host": verr == nil, "legacy_protocols_only": legacyOnly,
-				}
-				if verr != nil {
-					res["verify_error"] = asmStr(verr.Error(), 160)
-				}
-				if stop != "" {
-					res["stopped_early"] = stop
-				}
-				// Coverage (#378): ok only for a sweep that tried every version.
-				switch {
-				case stop == asm.ReasonWindowClosed:
-					ses.cov.set(asm.CoverageInterrupted, stop)
-				case stop != "":
-					ses.cov.set(asm.CoverageBudgetExhausted, stop)
-				case dialFailed > 0:
-					ses.cov.set(asm.CoveragePartial, "DIAL_FAILED")
-				default:
-					ses.cov.set(asm.CoverageOK, "")
-				}
-				return res, fmt.Sprintf("%s protocols=%s trusted=%t", detail, strings.Join(protocols, ","), verr == nil), asmAddDelta(asmCounters{"active_probes": 1}, obsDelta), nil
-			})
+			return s.asmCall(ctx, "asm_tls_inspect", true, s.asmTLSInspectCall(ctx, host, a.Port))
 		})
+}
+
+// asmTLSInspectCall is the gated body of asm_tls_inspect for one host and port (run by asmCall).
+func (s *Server) asmTLSInspectCall(ctx context.Context, host string, port int) func(ses *asmSession) (map[string]any, string, asmCounters, error) {
+	return func(ses *asmSession) (map[string]any, string, asmCounters, error) {
+		tg, detail, err := s.asmActiveTarget(ctx, ses, host)
+		if err != nil {
+			return nil, detail, nil, err
+		}
+		detail += " port=" + strconv.Itoa(port)
+		ses.cov.endpoint(ses.run.ScheduleID, tg.host, tg.d.Checked, port, "")
+		rt := s.asmRT()
+		addr := tg.d.DialAddr(strconv.Itoa(port))
+		var (
+			chain      []*x509.Certificate
+			protocols  []string
+			ciphers    []string
+			stop       string
+			dialFailed int // versions whose dial failed: not tried, so not known to be refused
+		)
+		for i, v := range asmTLSVersions {
+			if !s.asmWindowOpen(ses) {
+				stop = asm.ReasonWindowClosed
+				break
+			}
+			rel, err := s.asmSlot(ctx, ses, tg.key)
+			if err != nil {
+				if i == 0 {
+					return nil, detail, nil, err
+				}
+				stop = asm.ReasonRateWaitTimeout
+				break
+			}
+			if !s.asmWindowOpen(ses) {
+				rel()
+				stop = asm.ReasonWindowClosed
+				break
+			}
+			conn, derr := rt.dialTCP(ctx, addr, asmConnectTimeout)
+			if derr != nil {
+				rel()
+				if i == 0 {
+					ses.cov.fail(derr, asmReasonConnect)
+					return nil, detail, nil, refuse(asmReasonConnect, "the port did not accept a connection")
+				}
+				dialFailed++
+				continue
+			}
+			tc := tls.Client(conn, asmTLSConfig(tg.host, v.v))
+			_ = tc.SetDeadline(time.Now().Add(asmTLSTimeout))
+			herr := tc.HandshakeContext(ctx)
+			st := tc.ConnectionState()
+			_ = tc.Close()
+			rel()
+			if herr != nil {
+				continue
+			}
+			protocols = append(protocols, v.name)
+			ciphers = append(ciphers, v.name+" "+tls.CipherSuiteName(st.CipherSuite))
+			if chain == nil {
+				chain = st.PeerCertificates
+			}
+		}
+		if len(protocols) == 0 {
+			return nil, detail, nil, refuse(asmReasonConnect, "no TLS handshake succeeded on this port")
+		}
+		now := rt.clock.Now()
+		leaf := chain[0]
+		sum := sha256.Sum256(leaf.Raw)
+		var sans []string
+		for _, n := range leaf.DNSNames {
+			sans = append(sans, asmCertName(n))
+		}
+		for _, ip := range leaf.IPAddresses {
+			sans = append(sans, ip.String())
+		}
+		if len(sans) > asmSANMax {
+			sans = sans[:asmSANMax]
+		}
+		verr := asmVerifyChain(tg.host, chain, now)
+		info := &asm.TLSInfo{
+			Fingerprint: hex.EncodeToString(sum[:]), Issuer: asmCertName(leaf.Issuer.String()), Subject: asmCertName(leaf.Subject.String()),
+			SANs: sans, NotAfter: leaf.NotAfter.UTC(), Protocols: protocols, Ciphers: ciphers,
+		}
+		seen := rt.clock.Now().UTC()
+		var rec asm.Asset
+		err = s.asmUpdateAsset(ctx, ses, tg.host, func(as *asm.Asset) { as.TLS = info; as.LastSeen = seen; rec = *as })
+		var r *asmRefusal
+		if err != nil && !errors.As(err, &r) {
+			return nil, detail, nil, errors.New("the certificate data cannot be stored")
+		}
+		if err != nil {
+			return nil, detail, nil, err
+		}
+		// Durable observation (#384): the digest, expiry, accepted protocols and SAN count; no certificate text. A sweep
+		// cut before every version was tried (window, rate wait, cancellation) did not observe the accepted set, so the
+		// protocols are left out; the certificate fields come from a completed handshake and stay.
+		tlsFields := map[string]any{"fingerprint": info.Fingerprint, "not_after": info.NotAfter.Format(time.RFC3339),
+			"san_count": min(len(leaf.DNSNames)+len(leaf.IPAddresses), 10000)}
+		if stop == "" && ctx.Err() == nil {
+			tlsFields["protocols"] = slices.Clone(protocols)
+		}
+		obsDelta := s.asmRecordObservations(ctx, ses, "asm_tls_inspect", seen, []db.ASMObservationInput{{
+			Asset: asmObsAsset(rec), Endpoint: asmObsEndpoint(tg.d.Checked, port), Kind: "tls", Fields: tlsFields,
+		}})
+		var chainNames []string
+		for _, c := range chain[:min(len(chain), asmChainMax)] {
+			chainNames = append(chainNames, asmCertName(c.Subject.String()))
+		}
+		legacyOnly := len(protocols) > 0 && !slices.Contains(protocols, "TLS1.2") && !slices.Contains(protocols, "TLS1.3")
+		obs := map[string]any{
+			"subject": info.Subject, "issuer": info.Issuer, "sans": sans, "chain": chainNames, "protocols": protocols, "ciphers": ciphers,
+			"fingerprint_sha256": info.Fingerprint, "not_after": info.NotAfter.Format(time.RFC3339), "not_before": leaf.NotBefore.UTC().Format(time.RFC3339),
+		}
+		f := agent.NewDataFrame("asm")
+		res := map[string]any{
+			"data_envelope": strings.TrimSpace(f.Intro()), "host": tg.host, "port": port,
+			"observed": frameJSON(f, "tls.observed", obs),
+			"expired":  now.After(leaf.NotAfter), "days_left": int(leaf.NotAfter.Sub(now).Hours() / 24),
+			"trusted_for_host": verr == nil, "legacy_protocols_only": legacyOnly,
+		}
+		if verr != nil {
+			res["verify_error"] = asmStr(verr.Error(), 160)
+		}
+		if stop != "" {
+			res["stopped_early"] = stop
+		}
+		// Coverage (#378): ok only for a sweep that tried every version.
+		switch {
+		case stop == asm.ReasonWindowClosed:
+			ses.cov.set(asm.CoverageInterrupted, stop)
+		case stop != "":
+			ses.cov.set(asm.CoverageBudgetExhausted, stop)
+		case dialFailed > 0:
+			ses.cov.set(asm.CoveragePartial, "DIAL_FAILED")
+		default:
+			ses.cov.set(asm.CoverageOK, "")
+		}
+		return res, fmt.Sprintf("%s protocols=%s trusted=%t", detail, strings.Join(protocols, ","), verr == nil), asmAddDelta(asmCounters{"active_probes": 1}, obsDelta), nil
+	}
 }
 
 // ---- HTTP -------------------------------------------------------------------------------------------------------
@@ -1196,135 +1219,140 @@ func (s *Server) toolASMHTTPFingerprint() actool.CoreTool {
 			if _, err := asmHTTPTarget("x", a.Scheme, a.Port); err != nil {
 				return toolErr(err)
 			}
-			return s.asmCall(ctx, "asm_http_fingerprint", true, func(ses *asmSession) (map[string]any, string, asmCounters, error) {
-				tg, detail, err := s.asmActiveTarget(ctx, ses, host)
-				if err != nil {
-					return nil, detail, nil, err
-				}
-				base, _ := asmHTTPTarget(tg.host, a.Scheme, a.Port)
-				detail += " url=" + asmSafeURL(base)
-				ses.cov.endpoint(ses.run.ScheduleID, tg.host, tg.d.Checked, asmURLPort(base), base.Scheme)
-				d, cur := tg.d, base
-				var chain []string
-				var own, rootResp *asmHTTPResp // rootResp: the answer to base itself, the one URL this tool chose
-				var left, notes, apiNote string
-				var apiDelta asmCounters
-				var rootErr error
-				for hop := 0; ; hop++ {
-					resp, note, err := s.asmGet(ctx, ses, d, cur, true)
-					if note != "" {
-						notes += note + "; "
-					}
-					if err != nil {
-						if hop == 0 {
-							return nil, detail, nil, err
-						}
-						rootErr = err
-						break
-					}
-					if hop == 0 { // the root request is the one URL this tool chose; a redirect target is the target's choice
-						rootResp = resp
-						apiNote, apiDelta = s.asmRecordAPI(ctx, ses, "asm_http_fingerprint", tg.host, cur, resp)
-					}
-					chain = append(chain, fmt.Sprintf("%d %s", resp.Status, asmSafeURL(cur)))
-					if h, _, ok := asm.NormalizeHost(cur.Hostname()); ok && h == tg.host {
-						own = resp
-					}
-					loc := resp.Header.Get("Location")
-					if resp.Status < 300 || resp.Status > 399 || loc == "" {
-						break
-					}
-					if hop >= asmMaxRedirects {
-						left = "TOO_MANY_REDIRECTS"
-						break
-					}
-					nd, nu := tg.guard.CheckRedirect(ctx, cur, loc)
-					if !nd.Allowed {
-						left = nd.Reason
-						break
-					}
-					d, cur = nd, nu
-				}
-				if own == nil {
-					return nil, detail, nil, refuse(asmReasonConnect, "the host itself did not answer; it only redirected out")
-				}
-				robots, sectxt := 0, 0
-				if left == "" && rootErr == nil {
-					for _, p := range []struct {
-						path string
-						out  *int
-					}{{"/robots.txt", &robots}, {"/.well-known/security.txt", &sectxt}} {
-						u2 := *base
-						u2.Path = p.path
-						r, note, err := s.asmGet(ctx, ses, tg.d, &u2, false)
-						if note != "" {
-							notes += note + "; "
-						}
-						if err != nil {
-							rootErr = err
-							break
-						}
-						*p.out = r.Status
-					}
-				}
-				headers := map[string]string{}
-				for _, k := range asmKeepHeaders {
-					if v := own.Header.Get(k); v != "" {
-						headers[k] = asmStr(v, asmHeaderValueMax)
-					}
-				}
-				info := &asm.HTTPInfo{Status: own.Status, Title: own.Title, Server: headers["Server"], Headers: headers, Redirects: chain}
-				seen := s.asmRT().clock.Now().UTC()
-				var rec asm.Asset
-				err = s.asmUpdateAsset(ctx, ses, tg.host, func(as *asm.Asset) { as.HTTP = info; as.LastSeen = seen; rec = *as })
-				var r *asmRefusal
-				if err != nil && !errors.As(err, &r) {
-					return nil, detail, nil, errors.New("the fingerprint cannot be stored")
-				}
-				if err != nil {
-					return nil, detail, nil, err
-				}
-				obsDelta := s.asmRecordObservations(ctx, ses, "asm_http_fingerprint", seen, asmHTTPObservation(asmObsAsset(rec), tg.d.Checked, base, rootResp, len(chain)))
-				f := agent.NewDataFrame("asm")
-				res := map[string]any{
-					"data_envelope": strings.TrimSpace(f.Intro()), "host": tg.host,
-					"observed":      frameJSON(f, "http.observed", info),
-					"robots_status": robots, "security_txt_status": sectxt,
-				}
-				out := detail + fmt.Sprintf(" status=%d hops=%d", own.Status, len(chain))
-				if left != "" {
-					res["redirect_stopped"] = left
-					out += " skipped: left scope " + left
-				}
-				if rootErr != nil {
-					res["stopped_early"] = asmStr(rootErr.Error(), 120)
-				}
-				if notes != "" {
-					res["breaker"] = strings.TrimSuffix(notes, "; ")
-					out += " breaker=" + asmStr(notes, 120)
-				}
-				if apiNote != "" {
-					out += " " + apiNote
-				}
-				// Coverage (#378): ok only when the root, its in-scope redirects and both status requests were answered.
-				var rr *asmRefusal
-				switch {
-				case rootErr != nil && errors.As(rootErr, &rr):
-					ses.cov.set(asm.CoveragePartial, rr.Reason)
-				case rootErr != nil:
-					ses.cov.set(asm.CoveragePartial, "ERROR")
-				case left != "":
-					ses.cov.set(asm.CoveragePartial, left)
-				default:
-					ses.cov.set(asm.CoverageOK, "")
-				}
-				delta := asmCounters{"active_probes": 1}
-				for k, v := range apiDelta {
-					delta[k] += v
-				}
-				return res, out, asmAddDelta(delta, obsDelta), nil
-			})
+			return s.asmCall(ctx, "asm_http_fingerprint", true, s.asmHTTPFingerprintCall(ctx, host, a))
 		})
+}
+
+// asmHTTPFingerprintCall is the gated body of asm_http_fingerprint for one host (run by asmCall).
+func (s *Server) asmHTTPFingerprintCall(ctx context.Context, host string, a asmHTTPArgs) func(ses *asmSession) (map[string]any, string, asmCounters, error) {
+	return func(ses *asmSession) (map[string]any, string, asmCounters, error) {
+		tg, detail, err := s.asmActiveTarget(ctx, ses, host)
+		if err != nil {
+			return nil, detail, nil, err
+		}
+		base, _ := asmHTTPTarget(tg.host, a.Scheme, a.Port)
+		detail += " url=" + asmSafeURL(base)
+		ses.cov.endpoint(ses.run.ScheduleID, tg.host, tg.d.Checked, asmURLPort(base), base.Scheme)
+		d, cur := tg.d, base
+		var chain []string
+		var own, rootResp *asmHTTPResp // rootResp: the answer to base itself, the one URL this tool chose
+		var left, notes, apiNote string
+		var apiDelta asmCounters
+		var rootErr error
+		for hop := 0; ; hop++ {
+			resp, note, err := s.asmGet(ctx, ses, d, cur, true)
+			if note != "" {
+				notes += note + "; "
+			}
+			if err != nil {
+				if hop == 0 {
+					return nil, detail, nil, err
+				}
+				rootErr = err
+				break
+			}
+			if hop == 0 { // the root request is the one URL this tool chose; a redirect target is the target's choice
+				rootResp = resp
+				apiNote, apiDelta = s.asmRecordAPI(ctx, ses, "asm_http_fingerprint", tg.host, cur, resp)
+			}
+			chain = append(chain, fmt.Sprintf("%d %s", resp.Status, asmSafeURL(cur)))
+			if h, _, ok := asm.NormalizeHost(cur.Hostname()); ok && h == tg.host {
+				own = resp
+			}
+			loc := resp.Header.Get("Location")
+			if resp.Status < 300 || resp.Status > 399 || loc == "" {
+				break
+			}
+			if hop >= asmMaxRedirects {
+				left = "TOO_MANY_REDIRECTS"
+				break
+			}
+			nd, nu := tg.guard.CheckRedirect(ctx, cur, loc)
+			if !nd.Allowed {
+				left = nd.Reason
+				break
+			}
+			d, cur = nd, nu
+		}
+		if own == nil {
+			return nil, detail, nil, refuse(asmReasonConnect, "the host itself did not answer; it only redirected out")
+		}
+		robots, sectxt := 0, 0
+		if left == "" && rootErr == nil {
+			for _, p := range []struct {
+				path string
+				out  *int
+			}{{"/robots.txt", &robots}, {"/.well-known/security.txt", &sectxt}} {
+				u2 := *base
+				u2.Path = p.path
+				r, note, err := s.asmGet(ctx, ses, tg.d, &u2, false)
+				if note != "" {
+					notes += note + "; "
+				}
+				if err != nil {
+					rootErr = err
+					break
+				}
+				*p.out = r.Status
+			}
+		}
+		headers := map[string]string{}
+		for _, k := range asmKeepHeaders {
+			if v := own.Header.Get(k); v != "" {
+				headers[k] = asmStr(v, asmHeaderValueMax)
+			}
+		}
+		info := &asm.HTTPInfo{Status: own.Status, Title: own.Title, Server: headers["Server"], Headers: headers, Redirects: chain}
+		seen := s.asmRT().clock.Now().UTC()
+		var rec asm.Asset
+		err = s.asmUpdateAsset(ctx, ses, tg.host, func(as *asm.Asset) { as.HTTP = info; as.LastSeen = seen; rec = *as })
+		var r *asmRefusal
+		if err != nil && !errors.As(err, &r) {
+			return nil, detail, nil, errors.New("the fingerprint cannot be stored")
+		}
+		if err != nil {
+			return nil, detail, nil, err
+		}
+		obsDelta := s.asmRecordObservations(ctx, ses, "asm_http_fingerprint", seen, asmHTTPObservation(asmObsAsset(rec), tg.d.Checked, base, rootResp, len(chain)))
+		f := agent.NewDataFrame("asm")
+		res := map[string]any{
+			"data_envelope": strings.TrimSpace(f.Intro()), "host": tg.host,
+			"observed":      frameJSON(f, "http.observed", info),
+			"robots_status": robots, "security_txt_status": sectxt,
+		}
+		out := detail + fmt.Sprintf(" status=%d hops=%d", own.Status, len(chain))
+		if left != "" {
+			res["redirect_stopped"] = left
+			out += " skipped: left scope " + left
+		}
+		if rootErr != nil {
+			res["stopped_early"] = asmStr(rootErr.Error(), 120)
+		}
+		if notes != "" {
+			res["breaker"] = strings.TrimSuffix(notes, "; ")
+			out += " breaker=" + asmStr(notes, 120)
+		}
+		if apiNote != "" {
+			out += " " + apiNote
+		}
+		// Coverage (#378): ok only when the root, its in-scope redirects and both status requests were answered.
+		var rr *asmRefusal
+		switch {
+		case rootErr != nil && errors.As(rootErr, &rr):
+			ses.cov.set(asm.CoveragePartial, rr.Reason)
+		case rootErr != nil:
+			ses.cov.set(asm.CoveragePartial, "ERROR")
+		case left != "":
+			ses.cov.set(asm.CoveragePartial, left)
+		default:
+			ses.cov.set(asm.CoverageOK, "")
+		}
+		delta := asmCounters{"active_probes": 1}
+		for k, v := range apiDelta {
+			delta[k] += v
+		}
+		return res, out, asmAddDelta(delta, obsDelta), nil
+	}
 }
 
 // ---- asm_path_check ---------------------------------------------------------------------------------------------
@@ -1349,59 +1377,64 @@ func (s *Server) toolASMPathCheck() actool.CoreTool {
 				return toolErr(err)
 			}
 			idx := *a.Index
-			return s.asmCall(ctx, "asm_path_check", true, func(ses *asmSession) (map[string]any, string, asmCounters, error) {
-				paths := ses.scope.SensitivePaths
-				if idx >= len(paths) {
-					return nil, fmt.Sprintf("index=%d", idx), nil, refuse(asmReasonBadInput, fmt.Sprintf("index must be below %d (the configured sensitive paths)", len(paths)))
-				}
-				tg, detail, err := s.asmActiveTarget(ctx, ses, host)
-				if err != nil {
-					return nil, detail, nil, err
-				}
-				u, _ := asmHTTPTarget(tg.host, a.Scheme, a.Port)
-				u.Path = paths[idx]
-				detail += " url=" + asmSafeURL(u)
-				ses.cov.endpoint(ses.run.ScheduleID, tg.host, tg.d.Checked, asmURLPort(u), u.Scheme)
-				resp, note, err := s.asmGet(ctx, ses, tg.d, u, false)
-				if err != nil {
-					return nil, detail, nil, err
-				}
-				// Coverage (#378): a 2xx served the path (ok); 401, 403, 404 and 410 show it is not served unauthenticated
-				// (empty); a 5xx is a failure, not an absence; any other answer (a redirect, which is not followed, a 429, ...)
-				// proves nothing about the path (partial).
-				switch {
-				case resp.Status >= 500:
-					ses.cov.set(asm.CoverageFailed, "HTTP_5XX")
-				case resp.Status >= 200 && resp.Status < 300:
-					ses.cov.set(asm.CoverageOK, "")
-				case resp.Status == 401 || resp.Status == 403 || resp.Status == 404 || resp.Status == 410:
-					ses.cov.set(asm.CoverageEmpty, "")
-				default:
-					ses.cov.set(asm.CoveragePartial, fmt.Sprintf("HTTP_%dXX", resp.Status/100))
-				}
-				f := agent.NewDataFrame("asm")
-				obs := map[string]string{"content_type": asmStr(resp.Header.Get("Content-Type"), asmHeaderValueMax), "content_length": asmStr(resp.Header.Get("Content-Length"), 20)}
-				if loc := resp.Header.Get("Location"); loc != "" {
-					if lu, err := url.Parse(loc); err == nil {
-						obs["location"] = asmSafeURL(lu)
-					}
-				}
-				res := map[string]any{
-					"data_envelope": strings.TrimSpace(f.Intro()), "host": tg.host, "index": idx, "path": paths[idx], "count": len(paths),
-					"status": resp.Status, "observed": frameJSON(f, "path.observed", obs),
-				}
-				out := fmt.Sprintf("%s status=%d", detail, resp.Status)
-				if note != "" {
-					res["breaker"] = note
-					out += " breaker=" + asmStr(note, 120)
-				}
-				delta := asmCounters{"active_probes": 1}
-				apiNote, apiDelta := s.asmRecordAPI(ctx, ses, "asm_path_check", tg.host, u, resp)
-				out += " " + apiNote
-				for k, v := range apiDelta {
-					delta[k] += v
-				}
-				return res, out, delta, nil
-			})
+			return s.asmCall(ctx, "asm_path_check", true, s.asmPathCheckCall(ctx, host, idx, a))
 		})
+}
+
+// asmPathCheckCall is the gated body of asm_path_check for one host and sensitive path index (run by asmCall).
+func (s *Server) asmPathCheckCall(ctx context.Context, host string, idx int, a asmHTTPArgs) func(ses *asmSession) (map[string]any, string, asmCounters, error) {
+	return func(ses *asmSession) (map[string]any, string, asmCounters, error) {
+		paths := ses.scope.SensitivePaths
+		if idx >= len(paths) {
+			return nil, fmt.Sprintf("index=%d", idx), nil, refuse(asmReasonBadInput, fmt.Sprintf("index must be below %d (the configured sensitive paths)", len(paths)))
+		}
+		tg, detail, err := s.asmActiveTarget(ctx, ses, host)
+		if err != nil {
+			return nil, detail, nil, err
+		}
+		u, _ := asmHTTPTarget(tg.host, a.Scheme, a.Port)
+		u.Path = paths[idx]
+		detail += " url=" + asmSafeURL(u)
+		ses.cov.endpoint(ses.run.ScheduleID, tg.host, tg.d.Checked, asmURLPort(u), u.Scheme)
+		resp, note, err := s.asmGet(ctx, ses, tg.d, u, false)
+		if err != nil {
+			return nil, detail, nil, err
+		}
+		// Coverage (#378): a 2xx served the path (ok); 401, 403, 404 and 410 show it is not served unauthenticated
+		// (empty); a 5xx is a failure, not an absence; any other answer (a redirect, which is not followed, a 429, ...)
+		// proves nothing about the path (partial).
+		switch {
+		case resp.Status >= 500:
+			ses.cov.set(asm.CoverageFailed, "HTTP_5XX")
+		case resp.Status >= 200 && resp.Status < 300:
+			ses.cov.set(asm.CoverageOK, "")
+		case resp.Status == 401 || resp.Status == 403 || resp.Status == 404 || resp.Status == 410:
+			ses.cov.set(asm.CoverageEmpty, "")
+		default:
+			ses.cov.set(asm.CoveragePartial, fmt.Sprintf("HTTP_%dXX", resp.Status/100))
+		}
+		f := agent.NewDataFrame("asm")
+		obs := map[string]string{"content_type": asmStr(resp.Header.Get("Content-Type"), asmHeaderValueMax), "content_length": asmStr(resp.Header.Get("Content-Length"), 20)}
+		if loc := resp.Header.Get("Location"); loc != "" {
+			if lu, err := url.Parse(loc); err == nil {
+				obs["location"] = asmSafeURL(lu)
+			}
+		}
+		res := map[string]any{
+			"data_envelope": strings.TrimSpace(f.Intro()), "host": tg.host, "index": idx, "path": paths[idx], "count": len(paths),
+			"status": resp.Status, "observed": frameJSON(f, "path.observed", obs),
+		}
+		out := fmt.Sprintf("%s status=%d", detail, resp.Status)
+		if note != "" {
+			res["breaker"] = note
+			out += " breaker=" + asmStr(note, 120)
+		}
+		delta := asmCounters{"active_probes": 1}
+		apiNote, apiDelta := s.asmRecordAPI(ctx, ses, "asm_path_check", tg.host, u, resp)
+		out += " " + apiNote
+		for k, v := range apiDelta {
+			delta[k] += v
+		}
+		return res, out, delta, nil
+	}
 }
