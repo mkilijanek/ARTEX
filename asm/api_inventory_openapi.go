@@ -111,6 +111,71 @@ func BuildAPIOpenAPI31(in APIProjectionInput, originID string) (APIOpenAPIProjec
 // x-artex-observed-types. Nested body nodes stay omitted. A field of a
 // parameter outside the input is ignored.
 func BuildAPIOpenAPI31WithClaims(in APIProjectionInput, originID string, fields []APISchemaField) (APIOpenAPIProjection, error) {
+	return BuildAPIOpenAPI31WithAuth(in, originID, fields, nil)
+}
+
+// APIOperationAuth is the documented authentication of one operation for the
+// OpenAPI projection (#442): the tokens of the closed set its documenting
+// sources agree on, or Conflict when they state different sets.
+type APIOperationAuth struct {
+	Tokens   []string
+	Conflict bool
+}
+
+// apiAuthSchemeName is the synthetic security scheme name of a token. The
+// document's own scheme names are never stored, so they cannot be restored.
+func apiAuthSchemeName(tok string) string {
+	return "artex_" + strings.ToLower(strings.ReplaceAll(tok, "-", "_"))
+}
+
+// apiAuthSchemeObject is the synthetic security scheme of a token. A field
+// OpenAPI requires but the claim never stores (the apiKey parameter name, the
+// scheme of http-other, the OAuth2 flows, the OpenID Connect URL) is a fixed
+// placeholder named by an x-artex-*-not-stored marker; re-normalizing the
+// object gives the same token.
+func apiAuthSchemeObject(tok string) map[string]any {
+	m := map[string]any{"x-artex-synthetic": true}
+	switch tok {
+	case APIAuthAPIKeyHeader, APIAuthAPIKeyQuery, APIAuthAPIKeyCookie:
+		m["type"], m["in"] = "apiKey", strings.TrimPrefix(tok, "apiKey-")
+		m["name"], m["x-artex-name-not-stored"] = "artex-name-not-stored", true
+	case APIAuthHTTPBasic, APIAuthHTTPBearer:
+		m["type"], m["scheme"] = "http", strings.TrimPrefix(tok, "http-")
+	case APIAuthHTTPOther:
+		m["type"], m["scheme"], m["x-artex-scheme-not-stored"] = "http", "artex-other", true
+	case APIAuthOAuth2:
+		m["type"], m["flows"], m["x-artex-flows-not-stored"] = "oauth2", map[string]any{}, true
+	case APIAuthOpenIDConnect:
+		m["type"], m["openIdConnectUrl"], m["x-artex-url-not-stored"] = "openIdConnect", "https://artex.invalid/openid-connect-url-not-stored", true
+	case APIAuthMutualTLS:
+		m["type"] = "mutualTLS"
+	default:
+		return nil
+	}
+	return m
+}
+
+// BuildAPIOpenAPI31WithAuth is BuildAPIOpenAPI31WithClaims with the documented
+// authentication of the operations (by operation id, #442). An operation with
+// agreed tokens gets an operation-level "security" with one alternative per
+// token ("none" is the anonymous alternative {}, and "none" alone is an empty
+// list) under synthetic scheme names, declared in components.securitySchemes;
+// x-artex-authentication is "documented". Conflicting sources give no
+// "security" and x-artex-authentication "conflict"; an operation without an
+// entry stays "unknown". A root "security" is never emitted, so an operation
+// without claims inherits nothing. An entry with a token outside the closed set
+// is refused.
+func BuildAPIOpenAPI31WithAuth(in APIProjectionInput, originID string, fields []APISchemaField, auth map[string]APIOperationAuth) (APIOpenAPIProjection, error) {
+	for _, a := range auth {
+		if !a.Conflict && len(a.Tokens) == 0 {
+			return APIOpenAPIProjection{}, apiProjectionError()
+		}
+		for _, tok := range a.Tokens {
+			if !ValidAPIAuthToken(tok) {
+				return APIOpenAPIProjection{}, apiProjectionError()
+			}
+		}
+	}
 	g, err := BuildAPIInventoryGraph(in, "")
 	if err != nil {
 		return APIOpenAPIProjection{}, err
@@ -179,6 +244,7 @@ func BuildAPIOpenAPI31WithClaims(in APIProjectionInput, originID string, fields 
 		shapePaths[shape][path] = true
 	}
 	paths := map[string]any{}
+	schemes := map[string]any{}
 	for _, c := range candidates {
 		id := c.node.ID
 		if pathMethods[c.path+"\x00"+c.method] != 1 || len(shapePaths[c.shape]) > 1 {
@@ -205,6 +271,24 @@ func BuildAPIOpenAPI31WithClaims(in APIProjectionInput, originID string, fields 
 			"x-artex-evidence":       c.node.Operation.EvidenceID,
 			"x-artex-identity-kind":  c.node.Operation.Identity.Kind,
 			"x-artex-authentication": "unknown"}
+		if a, ok := auth[id]; ok && a.Conflict {
+			operation["x-artex-authentication"] = "conflict"
+		} else if ok {
+			operation["x-artex-authentication"] = "documented"
+			security := []any{}
+			if len(a.Tokens) != 1 || a.Tokens[0] != APIAuthNone {
+				for _, tok := range apiSchemaSortedSet(apiStringSet(a.Tokens)) {
+					if tok == APIAuthNone {
+						security = append(security, map[string]any{})
+						continue
+					}
+					name := apiAuthSchemeName(tok)
+					schemes[name] = apiAuthSchemeObject(tok)
+					security = append(security, map[string]any{name: []any{}})
+				}
+			}
+			operation["security"] = security
+		}
 		parameters := []any{}
 		requestContent := map[string]any{}
 		var requestRequired []string
@@ -320,7 +404,10 @@ func BuildAPIOpenAPI31WithClaims(in APIProjectionInput, originID string, fields 
 		"paths":   paths,
 		"x-artex-inventory": map[string]any{"reconstructed": true, "partial": true,
 			"origin_id": origin.ID, "omissions": omissions, "schema_projection": "identity_and_documented_claims",
-			"limitation": "Known identities; type, format, required, the integer bounds and the boolean keywords deprecated, readOnly, writeOnly and uniqueItems come only from documented schema claims (the latest revision of each specification source); a declared pattern, enum or default is named in x-artex-documented-constraints without its value; observed types only from x-artex-observed-types, never as type; authentication and nested schemas are not reconstructed."},
+			"limitation": "Known identities; type, format, required, the integer bounds and the boolean keywords deprecated, readOnly, writeOnly and uniqueItems come only from documented schema claims (the latest revision of each specification source); a declared pattern, enum or default is named in x-artex-documented-constraints without its value; observed types only from x-artex-observed-types, never as type; operation security comes only from documented auth claims, under synthetic scheme names with no scopes, parameter names or URLs (x-artex-authentication is unknown without a claim); nested schemas are not reconstructed."},
+	}
+	if len(schemes) > 0 {
+		doc["components"] = map[string]any{"securitySchemes": schemes}
 	}
 	data, err := json.Marshal(doc)
 	if err != nil || len(data) > apiProjectionMaxBytes {
@@ -455,4 +542,12 @@ func apiOpenAPIRequiredness(f *APISchemaField) string {
 		return APISchemaRequirednessNone
 	}
 	return f.Requiredness
+}
+
+func apiStringSet(in []string) map[string]bool {
+	out := make(map[string]bool, len(in))
+	for _, v := range in {
+		out[v] = true
+	}
+	return out
 }

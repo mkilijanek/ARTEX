@@ -42,6 +42,7 @@ import (
 //   - Documented (specification) and observed (scan) facts are separate columns and separate revisions.
 //   - Schema claims (migration 5013, issue #323) are part of the revision: they are in its digest (only when present, see
 //     apiRevisionDigestInput), stored with it in the same transaction and pruned with its details (asm_api_schema.go).
+//     So are the documented operation claims (migration 5019, issue #442; asm_api_operation_claims.go).
 //   - Retention is split in two. The DETAILS of a revision (its observations and changes) are kept for the newest
 //     revisions per source plus the latest complete one (the baseline of the comparison); operations and parameters are
 //     kept. The compact LEDGER row of a revision (id, digest, coverage, scope/parser/policy revision, counts, seq)
@@ -147,6 +148,10 @@ type APIIngestOperation struct {
 	Identity    asm.APIOperationIdentity
 	Origin      *asm.APIOriginIdentity
 	EvidenceRef string
+	// Claims are the documented operation claims of the operation in this revision (migration 5019, issue #442): Kind
+	// asm.APIOperationClaimKindAuth with a token of the closed set asm.APIAuthTokens. Only a specification revision may
+	// carry them.
+	Claims []APIIngestClaim
 }
 
 // APIIngestParameter is one parameter of a revision; its identity names the operation, which must be in the revision.
@@ -205,6 +210,9 @@ type APIIngestResult struct {
 	// source without a complete revision compares its observed types with the newest earlier kept partial revision
 	// instead, so SchemaDiff.BaselineID may name a revision that Diff does not.
 	SchemaDiff asm.APISchemaDiff
+	// OperationClaimChanges are the documented operation claim values this revision adds against its baseline (migration
+	// 5019, asm.DiffAPIOperationClaims); empty for a replay, a first revision or a baseline without operation claims.
+	OperationClaimChanges []asm.APIOperationClaimChange
 }
 
 type apiOpRec struct {
@@ -250,6 +258,8 @@ type apiPrepared struct {
 	fact        string
 	// claims are the deduplicated schema claims of the revision, sorted by parameter, kind and value.
 	claims []asm.APISchemaClaim
+	// opClaims are the deduplicated documented operation claims of the revision, sorted by operation, kind and value.
+	opClaims []asm.APIOperationClaim
 }
 
 func factKind(sourceKind string) string {
@@ -299,6 +309,9 @@ func prepareAPIRevision(in APIRevisionInput) (*apiPrepared, error) {
 		}
 		p.ops = append(p.ops, rec)
 		p.rev.Operations = append(p.rev.Operations, id)
+		if err := p.addOperationClaims(id, o.Claims); err != nil {
+			return bad()
+		}
 	}
 	for _, q := range in.Parameters {
 		if q.Identity.ScheduleID != in.ScheduleID || !apiEvidence.MatchString(q.EvidenceRef) {
@@ -345,6 +358,9 @@ func prepareAPIRevision(in APIRevisionInput) (*apiPrepared, error) {
 	if err := p.validateClaims(); err != nil {
 		return bad()
 	}
+	if err := p.validateOperationClaims(); err != nil {
+		return bad()
+	}
 	for _, o := range origins {
 		p.origins = append(p.origins, o)
 	}
@@ -362,6 +378,9 @@ func prepareAPIRevision(in APIRevisionInput) (*apiPrepared, error) {
 // Versioning (D1 of #323): a revision without schema claims is hashed exactly as before migration 5013 ("api-revision/v2",
 // byte for byte), so every stored revision replays as a no-op. A revision with claims is hashed as "api-revision/v3" with
 // the sorted claims (parameter, kind, value, confidence) appended; the same revision id with other claims is a conflict.
+// A revision with documented operation claims (migration 5019, #442) is hashed as "api-revision/v4" with the parameter
+// claims (possibly none) and the sorted operation claims (operation, kind, value, confidence) appended; one without any
+// keeps its v2 or v3 hash, byte for byte, so the revisions stored before 5019 still replay as no-ops.
 func apiRevisionDigestInput(p *apiPrepared) []byte {
 	ops := make([][2]string, len(p.ops))
 	for i, o := range p.ops {
@@ -378,7 +397,7 @@ func apiRevisionDigestInput(p *apiPrepared) []byte {
 		params[i] = [2]string{q.ID, q.OperationID}
 	}
 	sort.Slice(params, func(i, j int) bool { return params[i][0] < params[j][0] })
-	if len(p.claims) == 0 {
+	if len(p.claims) == 0 && len(p.opClaims) == 0 {
 		b, _ := json.Marshal([]any{"api-revision/v2", p.in.SourceKind, p.in.ScopeRevision, p.in.ParserRevision, p.in.PolicyRevision, p.in.Coverage, ops, params})
 		return b
 	}
@@ -386,7 +405,15 @@ func apiRevisionDigestInput(p *apiPrepared) []byte {
 	for i, c := range p.claims {
 		claims[i] = [4]string{c.ParameterID, c.Kind, c.Value, c.Confidence}
 	}
-	b, _ := json.Marshal([]any{"api-revision/v3", p.in.SourceKind, p.in.ScopeRevision, p.in.ParserRevision, p.in.PolicyRevision, p.in.Coverage, ops, params, claims})
+	if len(p.opClaims) == 0 {
+		b, _ := json.Marshal([]any{"api-revision/v3", p.in.SourceKind, p.in.ScopeRevision, p.in.ParserRevision, p.in.PolicyRevision, p.in.Coverage, ops, params, claims})
+		return b
+	}
+	opClaims := make([][4]string, len(p.opClaims))
+	for i, c := range p.opClaims {
+		opClaims[i] = [4]string{c.OperationID, c.Kind, c.Value, c.Confidence}
+	}
+	b, _ := json.Marshal([]any{"api-revision/v4", p.in.SourceKind, p.in.ScopeRevision, p.in.ParserRevision, p.in.PolicyRevision, p.in.Coverage, ops, params, claims, opClaims})
 	return b
 }
 
@@ -587,6 +614,22 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $
 	if err = p.writeClaimChanges(ctx, tx, schemaDiff); err != nil {
 		return res, err
 	}
+	// The documented operation claims (#442) follow the operation observations their foreign key names. Their changes are
+	// computed against the baseline of the membership diff (the latest complete revision, else the previous revision of a
+	// specification) when that revision carries operation claims too: one without any says nothing about them.
+	opChanges, err := p.diffOperationClaims(ctx, tx, prev)
+	if err != nil {
+		return res, err
+	}
+	if err = p.writeOperationClaims(ctx, tx); err != nil {
+		return res, err
+	}
+	if err = opt.stage("after_operation_claims"); err != nil {
+		return res, err
+	}
+	if err = p.writeOperationClaimChanges(ctx, tx, opChanges); err != nil {
+		return res, err
+	}
 	if err = opt.stage("before_commit"); err != nil {
 		return res, err
 	}
@@ -600,7 +643,7 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $
 	if err = tx.Commit(); err != nil {
 		return res, err
 	}
-	return APIIngestResult{Seq: seq, Diff: diff, SchemaDiff: schemaDiff}, nil
+	return APIIngestResult{Seq: seq, Diff: diff, SchemaDiff: schemaDiff, OperationClaimChanges: opChanges}, nil
 }
 
 // loadAPIBaseline rebuilds the latest complete revision of the source from the ledger, or nil.
@@ -892,6 +935,11 @@ RETURNING r.revision_id`, schedule, source, keep)
 	// The schema claims went with the parameter observations (ON DELETE CASCADE, migration 5013); the claim changes hang
 	// only off the ledger row, which stays, so they are deleted here.
 	if _, err := tx.ExecContext(ctx, `DELETE FROM asm_api_claim_changes WHERE schedule_id = $1 AND source_id = $2 AND revision_id = ANY($3)`,
+		schedule, source, pqStringArray(ids)); err != nil {
+		return 0, err
+	}
+	// Likewise the operation claims went with the operation observations (migration 5019); their changes are deleted here.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM asm_api_operation_claim_changes WHERE schedule_id = $1 AND source_id = $2 AND revision_id = ANY($3)`,
 		schedule, source, pqStringArray(ids)); err != nil {
 		return 0, err
 	}

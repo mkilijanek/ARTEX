@@ -90,6 +90,8 @@ var oaFuzzSeeds = []string{
 	`{"openapi":"3.1.0","paths":{"/a":{"get":{"x":1}}},"paths":{}}`,
 	`{"openapi":"3.1.0","security":[{"k":[]}],"components":{"securitySchemes":{"k":{"type":"http","scheme":"bearer"}}},"paths":{"/a":{"get":{"security":[],"parameters":[{"name":"q","in":"query","schema":{"type":"string","format":"date-time","pattern":"x","enum":["x"],"default":"x","readOnly":true,"minLength":2}}]}}}}`,
 	"{\"openapi\":\"3.1.0\",\"paths\":{\"/\xff\":{}}}",
+	// #442: every scheme kind, an anonymous alternative, a combined requirement, an undefined and a referenced scheme.
+	`{"openapi":"3.1.0","security":[{"a":["s"]},{}],"components":{"securitySchemes":{"a":{"type":"apiKey","in":"cookie","name":"secret"},"h":{"type":"http","scheme":"Digest"},"o":{"type":"oauth2"},"i":{"type":"openIdConnect"},"m":{"type":"mutualTLS"},"r":{"$ref":"#/components/securitySchemes/a"}}},"paths":{"/a":{"get":{}},"/b":{"get":{"security":[{"h":[]},{"o":[]},{"i":[]},{"m":[]}]}},"/c":{"get":{"security":[{"a":[],"h":[]}]}},"/d":{"get":{"security":[{"x":[]}]}},"/e":{"get":{"security":[{"r":[]}]}},"/f":{"get":{"security":{}}}}}`,
 }
 
 // FuzzOfflineOpenAPIInvariants asserts the safety invariants for arbitrary
@@ -163,6 +165,22 @@ func FuzzOfflineOpenAPIInvariants(f *testing.F) {
 		for _, op := range r1.Operations {
 			if bad(op.Path) {
 				t.Fatal("policy-suppressed path emitted")
+			}
+			// #442: documented security is a token of the closed set, sorted and distinct, and only on complete security.
+			if a := op.Auth; a != nil {
+				switch {
+				case a.Status == OfflineOpenAPIComplete && (len(a.Tokens) == 0 || len(a.Reasons) != 0):
+					t.Fatalf("complete auth without tokens or with reasons: %+v", a)
+				case a.Status == OfflineOpenAPIPartial && (len(a.Tokens) != 0 || len(a.Reasons) != 1 || op.Status != OfflineOpenAPIPartial):
+					t.Fatalf("partial auth with tokens, or on a complete operation: %+v", a)
+				case a.Status != OfflineOpenAPIComplete && a.Status != OfflineOpenAPIPartial:
+					t.Fatalf("auth status %q", a.Status)
+				}
+				for i, tok := range a.Tokens {
+					if !ValidAPIAuthToken(tok) || (i > 0 && a.Tokens[i-1] >= tok) {
+						t.Fatalf("auth tokens outside the closed set or unsorted: %v", a.Tokens)
+					}
+				}
 			}
 			ps := append([]OfflineOpenAPIParameter{}, op.Parameters...)
 			bodies := []OfflineOpenAPIBody{}

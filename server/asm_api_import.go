@@ -23,10 +23,11 @@ import (
 //
 // Rules:
 //   - no network: the document's servers, externalDocs, examples, defaults, enums, descriptions, links, callbacks,
-//     webhooks, security data and vendor extensions are inert (the normalizer never copies them), and the origin mapping
-//     is checked against the schedule's scope offline (no DNS);
+//     webhooks, security scheme names, URLs and scopes, and vendor extensions are inert (the normalizer never copies them),
+//     and the origin mapping is checked against the schedule's scope offline (no DNS);
 //   - the raw document is never stored, logged or hashed: the revision id keys only the opaque identity keys of the
-//     normalized result, fixed tokens and closed claim tokens (types, requiredness, flags, formats, integer bounds), so a low-entropy secret in the document cannot be confirmed from it;
+//     normalized result, fixed tokens and closed claim tokens (types, requiredness, flags, formats, integer bounds, auth
+//     tokens), so a low-entropy secret in the document cannot be confirmed from it;
 //   - documented facts only: SourceKind "specification" writes the documented_* columns and fact_kind "documented"; the
 //     observed side is never touched;
 //   - coverage is always "partial": a declared document never proves the live API complete, so an import never produces a
@@ -54,9 +55,15 @@ import (
 //
 // A partial or unknown node gets no claim at all: a claim is never a guess. Every claim is checked by the claim model before
 // it is attached, and a claim the model refuses is dropped (the parameter stays). Examples, defaults, enum members and
-// patterns are never claimed. Authentication is not claimed: the claim model holds parameter claims only, and the security
-// requirement of an operation has no parameter to belong to. A result with more claims than one revision may hold
-// (asmImportMaxClaims) is imported without claims, never with a truncated set.
+// patterns are never claimed. A result with more claims than one revision may hold (asmImportMaxClaims) is imported without
+// parameter claims, never with a truncated set.
+//
+// Documented operation claims (issue 442, migration 5019): an operation whose security the normalizer classified completely
+// (asm.OfflineOpenAPIOperation.Auth, the operation's own requirement overriding the root one) carries one auth claim per
+// alternative, a token of the closed set asm.APIAuthTokens ("none" for `security: []` or the anonymous alternative). An
+// operation without any declared security, or whose security is partial (an unknown, undefined or malformed scheme, or
+// an alternative combining schemes), carries none. Scheme names, apiKey parameter names, URLs, scopes and descriptions
+// are never claimed. They are bounded by construction (at most ten distinct tokens per operation).
 //
 // Claim changes (#323 G2): a second import of the same source records, against its previous import revision, the declared
 // values the new document states that the previous one did not (documented_changed, added only). An import is partial, and
@@ -275,6 +282,7 @@ func asmSpecRevision(res asm.OfflineOpenAPIResult, mapping asm.APIOriginIdentity
 		return asmImportClaims(q.Schema, req, "")
 	}
 	origin := mapping
+	opClaims := map[string][]db.APIIngestClaim{}
 	for _, op := range res.Operations {
 		ident := asm.APIOperationIdentity{ScheduleID: sid, ServiceID: org.ID, Method: op.Method, Kind: asm.APIDeclaredTemplate, SafePath: op.Path}
 		key, err := asm.APIOperationKey(ident)
@@ -283,7 +291,10 @@ func asmSpecRevision(res asm.OfflineOpenAPIResult, mapping asm.APIOriginIdentity
 		}
 		seen[key] = true
 		opIDs = append(opIDs, key)
-		in.Operations = append(in.Operations, db.APIIngestOperation{Identity: ident, Origin: &origin})
+		in.Operations = append(in.Operations, db.APIIngestOperation{Identity: ident, Origin: &origin, Claims: asmImportAuthClaims(op.Auth)})
+		if len(in.Operations[len(in.Operations)-1].Claims) > 0 {
+			opClaims[key] = in.Operations[len(in.Operations)-1].Claims
+		}
 		for _, p := range op.Parameters {
 			if err := addParam(p.ID, asm.APIParameterIdentity{ScheduleID: sid, OperationID: key, Direction: "request", Location: p.Location, Name: p.Name},
 				paramClaims(p)); err != nil {
@@ -321,7 +332,7 @@ func asmSpecRevision(res asm.OfflineOpenAPIResult, mapping asm.APIOriginIdentity
 			claims[paramIDs[i]] = in.Parameters[i].Claims
 		}
 	}
-	rid, err := asmSpecRevisionID(src, org.ID, scopeRev, in.ParserRevision, opIDs, paramIDs, claims)
+	rid, err := asmSpecRevisionID(src, org.ID, scopeRev, in.ParserRevision, opIDs, paramIDs, claims, opClaims)
 	if err != nil {
 		return db.APIRevisionInput{}, err
 	}
@@ -370,6 +381,29 @@ func asmImportClaims(n asm.OfflineOpenAPISchemaNode, requiredness, media string)
 		}
 	}
 	return out
+}
+
+// asmImportAuthClaims are the documented auth claims of one operation: one per token of a complete security
+// classification, none otherwise. A token the operation claim model refuses is never attached (it cannot occur: the
+// normalizer only emits the closed set).
+func asmImportAuthClaims(a *asm.OfflineOpenAPIAuth) []db.APIIngestClaim {
+	if a == nil || a.Status != asm.OfflineOpenAPIComplete {
+		return nil
+	}
+	var out []db.APIIngestClaim
+	for _, tok := range a.Tokens {
+		if asm.ValidAPIAuthToken(tok) {
+			out = append(out, db.APIIngestClaim{Kind: asm.APIOperationClaimKindAuth, Value: tok, Confidence: asmImportClaimConfidence})
+		}
+	}
+	return out
+}
+
+// asmImportAuthTokens spell the closed auth tokens as revision key members ([a-z0-9_]); the map is injective.
+var asmImportAuthTokens = map[string]string{
+	asm.APIAuthAPIKeyHeader: "s_apikey_header", asm.APIAuthAPIKeyQuery: "s_apikey_query", asm.APIAuthAPIKeyCookie: "s_apikey_cookie",
+	asm.APIAuthHTTPBasic: "s_http_basic", asm.APIAuthHTTPBearer: "s_http_bearer", asm.APIAuthHTTPOther: "s_http_other",
+	asm.APIAuthOAuth2: "s_oauth2", asm.APIAuthOpenIDConnect: "s_openidconnect", asm.APIAuthMutualTLS: "s_mutualtls", asm.APIAuthNone: "s_none",
 }
 
 // asmImportClaimOK reports whether c is a valid documented claim, by the claim model's own rules.
@@ -460,12 +494,20 @@ func asmImportToken(s string) string {
 // (offline-openapi/2 added formats and presence flags) gives every document one new revision id once; importing it again
 // after that is a replay, and a revision stored by an older parser is never a conflict.
 func asmImportRevisionID(originID, scopeRev, parser string, opIDs, paramIDs []string, claims map[string][]db.APIIngestClaim) (string, error) {
-	return asmSpecRevisionID(asmImportSource, originID, scopeRev, parser, opIDs, paramIDs, claims)
+	return asmSpecRevisionID(asmImportSource, originID, scopeRev, parser, opIDs, paramIDs, claims, nil)
 }
 
-// asmSpecRevisionID is asmImportRevisionID for the source src: its policy is keyed, its domain and prefix name the id.
-// For asmImportSource it is exactly the import's revision id.
-func asmSpecRevisionID(src asmSpecSource, originID, scopeRev, parser string, opIDs, paramIDs []string, claims map[string][]db.APIIngestClaim) (string, error) {
+// asmImportRevisionIDWithAuth is asmImportRevisionID with the documented auth claims of the operations (by operation id,
+// #442) keyed too, after the parameter claims, because they are part of the repository's content digest: two documents
+// that differ only in their security are two revisions, never a conflict. A result without auth claims keys exactly as
+// asmImportRevisionID did before #442, so re-importing such a document is a replay.
+func asmImportRevisionIDWithAuth(originID, scopeRev, parser string, opIDs, paramIDs []string, claims, opClaims map[string][]db.APIIngestClaim) (string, error) {
+	return asmSpecRevisionID(asmImportSource, originID, scopeRev, parser, opIDs, paramIDs, claims, opClaims)
+}
+
+// asmSpecRevisionID is asmImportRevisionIDWithAuth for the source src: its policy is keyed, its domain and prefix name
+// the id. For asmImportSource it is exactly the import's revision id.
+func asmSpecRevisionID(src asmSpecSource, originID, scopeRev, parser string, opIDs, paramIDs []string, claims, opClaims map[string][]db.APIIngestClaim) (string, error) {
 	ops := append([]string(nil), opIDs...)
 	params := append([]string(nil), paramIDs...)
 	sort.Strings(ops)
@@ -484,6 +526,24 @@ func asmSpecRevisionID(src asmSpecSource, originID, scopeRev, parser string, opI
 				if tok != "" {
 					toks = append(toks, tok)
 				}
+			}
+			if len(toks) == 0 {
+				continue
+			}
+			sort.Strings(toks)
+			members = append(append(members, id), toks...)
+		}
+	}
+	if len(opClaims) > 0 {
+		members = append(members, "op_claims")
+		for _, id := range ops {
+			var toks []string
+			for _, c := range opClaims[id] {
+				tok, ok := asmImportAuthTokens[c.Value]
+				if !ok || c.Kind != asm.APIOperationClaimKindAuth {
+					return "", errors.New("operation claim not keyable")
+				}
+				toks = append(toks, tok)
 			}
 			if len(toks) == 0 {
 				continue

@@ -523,7 +523,7 @@ func TestASMAPIDocImportIdentityUnchanged(t *testing.T) {
 	if got != "imp-"+k[:40] {
 		t.Fatalf("import revision id changed: %s", got)
 	}
-	disc, err := asmSpecRevisionID(asmAPIDocSource("/openapi.json", 1), strings.Repeat("b", 64), strings.Repeat("c", 64), "offline-openapi-2", members, nil, nil)
+	disc, err := asmSpecRevisionID(asmAPIDocSource("/openapi.json", 1), strings.Repeat("b", 64), strings.Repeat("c", 64), "offline-openapi-2", members, nil, nil, nil)
 	if err != nil || disc == got || !strings.HasPrefix(disc, "dsc-") {
 		t.Fatalf("discovered id %q %v", disc, err)
 	}

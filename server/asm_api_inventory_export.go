@@ -37,14 +37,18 @@ const (
 	// apiExportMaxSources bounds the source list a canonical export carries.
 	apiExportMaxSources = 2000
 
-	apiCanonicalSchema = "artex-api-inventory/3"
+	apiCanonicalSchema = "artex-api-inventory/4"
 	// apiCanonicalSchemaVersion is the schema_version of api_inventory.json. 2: parameters carry their schema claims
 	// (#323) instead of the not_exported placeholders of version 1. 3: the parameter schema also carries the format, the
-	// presence-flag constraints and the integer bounds (#323, offline-openapi/2).
-	apiCanonicalSchemaVersion = 3
+	// presence-flag constraints and the integer bounds (#323, offline-openapi/2). 4: operations carry their documented
+	// auth claims (authentication_claims) and authentication is built from them (#442).
+	apiCanonicalSchemaVersion = 4
 	// apiExportMaxClaims bounds the schema claims one export reads (the hard input cap of asm.AggregateAPISchemaClaims);
 	// a selection with more is refused, never exported with a cut claim set.
 	apiExportMaxClaims = 100000
+	// apiExportMaxOperationClaims bounds the documented operation claims one export reads: every token of the closed set
+	// for every exported operation of every specification source the export lists; a selection with more is refused.
+	apiExportMaxOperationClaims = 100000
 )
 
 // The bounds are variables so the tests can reach them without storing thousands of rows; production never changes them.
@@ -129,15 +133,22 @@ func (s *Server) apiExportLoad(w http.ResponseWriter, r *http.Request) (*http.Re
 // operation and parameter of the selection and the origins they name, those the graph and OpenAPI projections leave out
 // included (with the reason in projection_omissions). What it does not carry is listed in limitations, never implied.
 //
-// Schema "artex-api-inventory/3" (schema_version 3; version 2 had no format, no bounds and no flag constraints other than nullable,
-// version 1 had requiredness and type "not_exported" on every parameter):
+// Schema "artex-api-inventory/4" (schema_version 4; version 3 had authentication "unknown" on every operation and no
+// authentication_claims, version 2 had no format, no bounds and no flag constraints other than nullable, version 1 had
+// requiredness and type "not_exported" on every parameter):
 //   - schedule_id, selection ({"operation": id} or {"service": id} or {} for the whole schedule), bounds;
 //   - partial: false only when every source's latest revision reported complete coverage and every operation has an origin;
 //   - coverage: what the sources reported (db.APIInventoryCoverage), sources: every source of the schedule;
 //   - origins, services, operations, parameters: the stored records ordered by id, with first/last documented and
 //     observed times, identity ("verified" when the stored id equals the key recomputed from the stored identity,
 //     otherwise "mismatch") and the latest retained evidence reference (source and opaque reference, never content);
-//     operation origin_status and authentication are "unknown" when nothing stored says otherwise;
+//     operation origin_status is "unknown" when nothing stored says otherwise;
+//   - operation authentication (#442): authentication_claims holds the documented auth claims of the operation (tokens of
+//     the closed set asm.APIAuthTokens, one per alternative of its requirement list, "none" for the anonymous one) of the
+//     latest revision of each specification source (db.LoadAPIExportOperationClaims), each with its source, revision and
+//     confidence, status "claimed" or "not_exported"; authentication is "documented" when the documenting sources agree,
+//     "conflict" when they state different sets, and "unknown" when no source states one. Scheme names, parameter names,
+//     URLs and scopes are never stored, so never exported;
 //   - parameter schema (apiCanonSchema): per parameter, the stored schema claims of #323 for type, requiredness, media
 //     type, format and the presence-flag constraints (nullable, deprecated, read_only, write_only, unique_items,
 //     has_pattern, has_enum, has_default; never a pattern, an enum member or a default) and the integer bounds (bounds,
@@ -187,10 +198,11 @@ type apiCanonEvidence struct {
 
 type apiCanonOperation struct {
 	db.APIOperationRow
-	OriginStatus   string            `json:"origin_status"`
-	Identity       string            `json:"identity"`
-	Authentication string            `json:"authentication"`
-	Evidence       *apiCanonEvidence `json:"latest_evidence"`
+	OriginStatus         string            `json:"origin_status"`
+	Identity             string            `json:"identity"`
+	Authentication       string            `json:"authentication"`
+	AuthenticationClaims apiCanonClaimSet  `json:"authentication_claims"`
+	Evidence             *apiCanonEvidence `json:"latest_evidence"`
 }
 
 type apiCanonParameter struct {
@@ -247,11 +259,11 @@ type apiCanonClaim struct {
 }
 
 var apiCanonicalLimitations = []string{
-	"Schema claims are exported for type, requiredness, media type, format, the presence flags nullable, deprecated, read_only, write_only, unique_items, has_pattern, has_enum and has_default, and the integer bounds only; authentication claims and references are not exported, and no sample, example, pattern, enum member or default value is stored.",
+	"Schema claims are exported for type, requiredness, media type, format, the presence flags nullable, deprecated, read_only, write_only, unique_items, has_pattern, has_enum and has_default, and the integer bounds only; parameter-level auth claims and references are not exported, and no sample, example, pattern, enum member or default value is stored.",
 	"Documented claims are those of the latest revision of each specification source: a parameter that revision does not describe completely has none, even if an older document did, and re-importing an older document unchanged replays it without making it the latest again.",
 	"Observed claims are the union over the retained revisions of each observation source; an observation never establishes requiredness.",
 	"An import over the claim limit is stored without claims, so the parameters of that source are not_exported until a document within the limit is imported.",
-	"Authentication is not reconstructed: it is unknown, never assumed.",
+	"Operation authentication is only what a specification documents, as the kind of each security scheme (closed tokens); scheme names, parameter names, URLs, flows and scopes are not stored, an alternative that combines several schemes is not claimed, and an operation no source documents stays unknown, never assumed.",
 	"Only the latest retained evidence reference of each record is exported; the observation history is at /operations/{op}.",
 	"Origins are those named by the exported operations; an origin no operation names is not listed.",
 	"Evidence is named by its opaque reference only; evidence content and observed values are not exported.",
@@ -300,8 +312,9 @@ func apiCanonicalDocument(x apiInvSelected, sources []db.APISourceRow, claims ap
 	services := map[string][]string{}
 	for _, o := range snap.Operations {
 		key, err := asm.APIOperationKey(asm.APIOperationIdentity{ScheduleID: id, ServiceID: o.ServiceID, Method: o.Method, Kind: o.Kind, SafePath: o.SafePath})
+		auth, authClaims := claims.authentication(o.ID)
 		c := apiCanonOperation{APIOperationRow: o.APIOperationRow, OriginStatus: "known", Identity: apiIdentityStatus(err == nil && key == o.ID),
-			Authentication: "unknown", Evidence: apiCanonEvidenceOf(o.SourceID, o.EvidenceRef)}
+			Authentication: auth, AuthenticationClaims: authClaims, Evidence: apiCanonEvidenceOf(o.SourceID, o.EvidenceRef)}
 		if o.OriginID == "" || !origins[o.OriginID] {
 			c.OriginStatus = "unknown"
 			out.Partial = true
@@ -415,6 +428,9 @@ type apiExportClaims struct {
 	agg      asm.APISchemaAggregate
 	fields   map[string]*asm.APISchemaField
 	observed map[string][]asm.APISchemaClaim
+	// ops are the documented operation claims (#442) of the selection's operations, by operation, in the order of
+	// db.LoadAPIExportOperationClaims (source, kind, value).
+	ops map[string][]asm.APIOperationClaim
 }
 
 // apiExportLoadClaims reads and aggregates the claims of the selection's parameters. A selection with more claims than
@@ -434,7 +450,109 @@ func apiExportLoadClaims(ctx context.Context, x apiInvSelected) (apiExportClaims
 	if truncated {
 		return apiExportClaims{}, errAPIExportTooLarge
 	}
-	return apiExportClaimsOf(rows)
+	out, err := apiExportClaimsOf(rows)
+	if err != nil {
+		return apiExportClaims{}, err
+	}
+	opIDs := make([]string, 0, len(x.snap.Operations))
+	for _, o := range x.snap.Operations {
+		opIDs = append(opIDs, o.ID)
+	}
+	opRows, truncated, err := x.pg.LoadAPIExportOperationClaims(ctx, x.schedule, opIDs, apiExportMaxOperationClaims)
+	if err != nil {
+		return apiExportClaims{}, err
+	}
+	if truncated {
+		return apiExportClaims{}, errAPIExportTooLarge
+	}
+	return out, out.addOperationClaims(opRows)
+}
+
+// addOperationClaims adds the documented operation claims, each validated by the operation claim model.
+func (c *apiExportClaims) addOperationClaims(rows []asm.APIOperationClaim) error {
+	c.ops = map[string][]asm.APIOperationClaim{}
+	for _, r := range rows {
+		if err := asm.ValidateAPIOperationClaim(r); err != nil {
+			return err
+		}
+		c.ops[r.OperationID] = append(c.ops[r.OperationID], r)
+	}
+	return nil
+}
+
+// apiExportAuthSets groups the documented auth values of one operation by source and reports whether the sources state
+// different sets; tokens is the agreed set (nil on a conflict or without any claim).
+func (c apiExportClaims) apiExportAuthSets(op string) (tokens []string, conflict, claimed bool) {
+	bySource := map[string]map[string]bool{}
+	var sources []string
+	for _, r := range c.ops[op] {
+		if r.Kind != asm.APIOperationClaimKindAuth {
+			continue
+		}
+		if bySource[r.SourceID] == nil {
+			bySource[r.SourceID] = map[string]bool{}
+			sources = append(sources, r.SourceID)
+		}
+		bySource[r.SourceID][r.Value] = true
+	}
+	if len(sources) == 0 {
+		return nil, false, false
+	}
+	sort.Strings(sources)
+	join := func(m map[string]bool) string {
+		out := make([]string, 0, len(m))
+		for v := range m {
+			out = append(out, v)
+		}
+		sort.Strings(out)
+		return strings.Join(out, " ")
+	}
+	first := join(bySource[sources[0]])
+	for _, s := range sources[1:] {
+		if join(bySource[s]) != first {
+			return nil, true, true
+		}
+	}
+	return strings.Fields(first), false, true
+}
+
+// authentication is the canonical authentication of one operation: "unknown" without a documented auth claim,
+// "conflict" when the documenting sources state different sets, "documented" otherwise, with the claims themselves.
+func (c apiExportClaims) authentication(op string) (string, apiCanonClaimSet) {
+	set := apiCanonClaimSet{Status: "not_exported", Claims: []apiCanonClaim{}}
+	_, conflict, claimed := c.apiExportAuthSets(op)
+	if !claimed {
+		return "unknown", set
+	}
+	for _, r := range c.ops[op] {
+		if r.Kind == asm.APIOperationClaimKindAuth {
+			set.Claims = append(set.Claims, apiCanonClaim{Value: r.Value, Provenance: asm.APISchemaFactDocumented, Confidence: r.Confidence,
+				SourceID: r.SourceID, RevisionID: r.RevisionID})
+		}
+	}
+	sort.SliceStable(set.Claims, func(i, j int) bool {
+		a, b := set.Claims[i], set.Claims[j]
+		if a.SourceID != b.SourceID {
+			return a.SourceID < b.SourceID
+		}
+		return a.Value < b.Value
+	})
+	set.Status, set.Conflict = "claimed", conflict
+	if conflict {
+		return "conflict", set
+	}
+	return "documented", set
+}
+
+// projectionAuth is the documented authentication of the operations for the OpenAPI projection.
+func (c apiExportClaims) projectionAuth() map[string]asm.APIOperationAuth {
+	out := map[string]asm.APIOperationAuth{}
+	for op := range c.ops {
+		if tokens, conflict, claimed := c.apiExportAuthSets(op); claimed {
+			out[op] = asm.APIOperationAuth{Tokens: tokens, Conflict: conflict}
+		}
+	}
+	return out
 }
 
 func apiExportClaimsOf(rows []asm.APISchemaClaim) (apiExportClaims, error) {
@@ -526,7 +644,7 @@ func apiOpenAPIDocument(x apiInvSelected, originID string, claims apiExportClaim
 	if err := apiExportComplete(x); err != nil {
 		return nil, err
 	}
-	proj, err := asm.BuildAPIOpenAPI31WithClaims(x.input, originID, claims.agg.Fields)
+	proj, err := asm.BuildAPIOpenAPI31WithAuth(x.input, originID, claims.agg.Fields, claims.projectionAuth())
 	if err != nil {
 		// The records were validated one by one (apiProjectionInput) and the origin is known: what is left is a bound.
 		return nil, errAPIExportTooLarge
