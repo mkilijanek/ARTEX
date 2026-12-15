@@ -22,6 +22,14 @@ import (
 
 func trafficEvidenceServer(t *testing.T) (*Server, *db.RecordedFinding, func(string, string, string) *httptest.ResponseRecorder) {
 	t.Helper()
+	return newTrafficEvidenceServer(t, false)
+}
+
+// newTrafficEvidenceServer builds the evidence fixture. With live unset the service context is cancelled before New,
+// so every startup goroutine exits at once. With live set New gets a live service context that the test's cleanup
+// cancels: a test that needs one must not assign s.ctx after New, because startup goroutines read it (#504).
+func newTrafficEvidenceServer(t *testing.T, live bool) (*Server, *db.RecordedFinding, func(string, string, string) *httptest.ResponseRecorder) {
+	t.Helper()
 	m, err := NewManager(t.TempDir(), "", testDSN())
 	if err != nil {
 		t.Fatal(err)
@@ -38,12 +46,23 @@ func trafficEvidenceServer(t *testing.T) (*Server, *db.RecordedFinding, func(str
 	tid, _ := strconv.ParseInt(task.ID, 10, 64)
 	t.Cleanup(func() { m.pg.Exec(`DELETE FROM task_archives WHERE task_id=$1`, tid); m.pg.DeleteTask(tid) })
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	if !live {
+		cancel()
+	}
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
-	s.archiveWG.Wait()
-	// The archive test below replaces the cancelled service context. Wait for
-	// the side-question snapshot writer too before reusing this fixture.
-	<-s.side.done
+	stop := func() {
+		cancel()
+		s.archiveWG.Wait()
+		<-s.side.done
+	}
+	if live {
+		// Registered before the test's own cleanups, so it runs after them: they still see a live context.
+		t.Cleanup(stop)
+	} else {
+		// The archive test below replaces the cancelled service context. Wait for
+		// the side-question snapshot writer too before reusing this fixture.
+		stop()
+	}
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)
