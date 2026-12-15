@@ -1,13 +1,9 @@
 import {
   ageText,
-  aggregateChanges,
   authorizationGaps,
-  changeStatusLabel,
-  changesRunsNotice,
   deleteWarning,
   emptyForm,
   enableFailure,
-  filterChanges,
   formatOutcomeCounts,
   formatWhen,
   formFromSchedule,
@@ -20,8 +16,6 @@ import {
   parseStartRun,
   parseStatuses,
   previewText,
-  runChanges,
-  runChangesUnavailable,
   runCounters,
   runDuration,
   runOverview,
@@ -29,7 +23,20 @@ import {
   validateForm,
 } from "./asm.ts";
 import { parseCron, staleness } from "./asm-cadence.ts";
+import {
+  aggregateChanges,
+  changeStatusLabel,
+  changesEmptyText,
+  changesRunsNotice,
+  changesSummary,
+  explorerRuns,
+  filterChanges,
+  mergeRunChanges,
+  runChanges,
+  runChangesUnavailable,
+} from "./asm-changes.ts";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 function filled() {
@@ -569,7 +576,7 @@ test("a cut or foreign changes.json is unreadable and an unfetched one unavailab
   assert.equal(runChanges(xRun(12, true), "[]").state, "unreadable");
   const missing = runChangesUnavailable(xRun(11, false, "failed"), "not found");
   assert.equal(missing.state, "unavailable");
-  assert.equal(missing.error, "not found");
+  assert.match(missing.error, /not stored for this run/);
   assert.equal(runChangesUnavailable(xRun(17, false, "running"), "").state, "not_applicable");
   assert.equal(runChangesUnavailable(xRun(18, false, "skipped_window"), "").state, "not_applicable");
 });
@@ -612,6 +619,110 @@ test("aggregateChanges orders newest run first, then by section, and filterChang
   assert.ok(filterChanges(all, { ...f, fromRun: 13 }).every((r) => r.runId === 13));
   assert.ok(filterChanges(all, { ...f, toRun: 12 }).every((r) => r.runId === 12));
   assert.equal(filterChanges(all, { ...f, fromRun: 13, toRun: 12 }).length, 0);
+});
+
+// The explorer is a projection of the server's changes.json (asm/testdata/diff_legacy_golden.json holds documents the
+// Go diff wrote): every record of a listed section appears once, nothing is added, existing findings are left out.
+test("runChanges projects the server's legacy changes.json documents one to one", () => {
+  const golden = JSON.parse(
+    readFileSync(new URL("../../../asm/testdata/diff_legacy_golden.json", import.meta.url), "utf8"),
+  );
+  assert.ok(golden.length > 0);
+  for (const { name, changes } of golden) {
+    const r = runChanges(xRun(40, changes.complete === true), JSON.stringify(changes));
+    assert.equal(r.state, "loaded", name);
+    let want = 0;
+    for (const [k, v] of Object.entries(changes))
+      if (Array.isArray(v) && k !== "existing_findings" && k !== "unverified" && k !== "pending_resolution")
+        want += v.length;
+    want += (changes.unverified ?? []).length + (changes.pending_resolution ?? []).length;
+    assert.equal(r.records.length, want, name);
+    assert.ok(!r.records.some((x) => x.section === "existing_findings"), name);
+    assert.equal(new Set(r.records.map((x) => x.key)).size, r.records.length, name);
+    // A legacy document has no coverage_version: nothing unverified is invented.
+    assert.equal(r.coverageError, "", name);
+  }
+});
+
+test("record keys are stable and unique across runs and reloads", () => {
+  const a = runChanges(xRun(12, true), completeDoc).records.map((x) => x.key);
+  const b = runChanges(xRun(12, true), completeDoc).records.map((x) => x.key);
+  assert.deepEqual(a, b);
+  const all = aggregateChanges([runChanges(xRun(12, true), completeDoc), runChanges(xRun(13, false), partialDoc)]);
+  assert.equal(new Set(all.map((x) => x.key)).size, all.length);
+  for (const rec of all) assert.ok(rec.key.startsWith(`${rec.runId}:${rec.section}:`), rec.key);
+});
+
+test("a partial run's positive changes are listed as added, its absences are never concluded", () => {
+  const r = runChanges(xRun(13, false), partialDoc);
+  const added = r.records.filter((x) => x.kind === "added");
+  assert.ok(added.length > 0);
+  for (const x of added) {
+    assert.equal(changeStatusLabel(x), "added");
+    assert.equal(x.runId, 13); // its run and coverage links are built from this id
+  }
+  assert.ok(r.records.every((x) => !x.concluded));
+  assert.equal(filterChanges(r.records, { kind: "removed", asset: "", fromRun: 0, toRun: 0 }).length, 0);
+});
+
+test("a cut, malformed or missing changes.json is unknown, never zero changes", () => {
+  // Cut at the size cap but still parseable: the server's flag wins.
+  assert.equal(
+    runChanges(xRun(12, true), JSON.stringify({ complete: true, new_assets: [] }), true).state,
+    "unreadable",
+  );
+  // A known section that is not a list, or a complete flag that is not a boolean.
+  assert.equal(
+    runChanges(xRun(12, true), JSON.stringify({ complete: true, new_assets: [], removed_assets: {} })).state,
+    "unreadable",
+  );
+  assert.equal(runChanges(xRun(12, true), JSON.stringify({ complete: "yes", new_assets: [] })).state, "unreadable");
+  // The server's 404 (never stored, or the run removed by retention) is worded as such.
+  const gone = runChangesUnavailable(xRun(11, false, "failed"), "not found");
+  assert.equal(gone.state, "unavailable");
+  assert.match(gone.error, /retention/);
+  assert.equal(runChangesUnavailable(xRun(11, false, "failed"), "boom: 500").error, "boom: 500");
+
+  const empty = runChanges(xRun(12, true), JSON.stringify({ complete: true, new_assets: [], removed_assets: [] }));
+  assert.equal(empty.state, "loaded");
+  const readOnly = changesSummary([empty]);
+  assert.deepEqual(readOnly, { read: 1, readEmpty: 1, unknown: 0, noDiff: 0 });
+  assert.match(changesEmptyText(0, readOnly), /recorded no change/);
+  assert.doesNotMatch(changesEmptyText(0, readOnly), /unknown/);
+  const mixed = changesSummary([empty, gone, runChangesUnavailable(xRun(17, false, "running"), "")]);
+  assert.deepEqual(mixed, { read: 1, readEmpty: 1, unknown: 1, noDiff: 1 });
+  assert.match(changesEmptyText(0, mixed), /1 run are unknown .*not zero/);
+  const none = changesSummary([gone]);
+  assert.match(changesEmptyText(0, none), /^No changes\.json was read\. .*unknown/);
+  assert.equal(changesEmptyText(5, mixed), "No change record matches the filters.");
+});
+
+test("explorerRuns keeps only the schedule's runs, once each, newest first, within the history bound", () => {
+  const own = (id) => ({ ...xRun(id, true), schedule_id: 7 });
+  const other = { ...xRun(99, true), schedule_id: 8 };
+  const r = explorerRuns([own(3), other, own(5), own(3), own(4)], 7, 50);
+  assert.deepEqual(
+    r.runs.map((x) => x.id),
+    [5, 4, 3],
+  );
+  assert.equal(r.foreign, 1);
+  const many = Array.from({ length: 60 }, (_, i) => own(i + 1));
+  const capped = explorerRuns(many, 7, 50);
+  assert.equal(capped.runs.length, 50);
+  assert.equal(capped.runs[0].id, 60);
+});
+
+test("mergeRunChanges never adds a run twice or a run of another schedule (stale answer after a switch)", () => {
+  const at = (id, sid) => runChanges({ ...xRun(id, true), schedule_id: sid }, completeDoc);
+  let loaded = mergeRunChanges([], [at(5, 7), at(4, 7)], 7);
+  loaded = mergeRunChanges(loaded, [at(4, 7), at(3, 7)], 7); // a repeated "load more"
+  loaded = mergeRunChanges(loaded, [at(9, 8)], 7); // schedule 8's answer arriving late
+  assert.deepEqual(
+    loaded.map((r) => r.run.id),
+    [5, 4, 3],
+  );
+  const recs = aggregateChanges(loaded);
+  assert.equal(new Set(recs.map((x) => x.key)).size, recs.length);
 });
 
 test("changesRunsNotice says which runs are not read", () => {
