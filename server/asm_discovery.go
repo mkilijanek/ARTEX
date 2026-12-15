@@ -549,16 +549,35 @@ func (s *Server) asmDeferWork(ctx context.Context, ses *asmSession, items []asm.
 			if len(targets) > 0 && done[targets[0][0]+" "+targets[0][1]] {
 				continue // already deferred by an earlier pass of this run (before a restart): recorded once (#484)
 			}
-			delta[asmCtrPlanDeferred]++
-			for _, ct := range targets {
-				delta = asmAddDelta(delta, s.asmRecordCoverage(wctx, ses.run.ID, asmWorkTool,
-					asm.CoverageEntry{Check: ct[0], Target: ct[1], Outcome: asm.CoverageBudgetExhausted, Detail: asmFPDetailPlanBudget}))
+			if len(targets) == 0 {
+				delta[asmCtrPlanDeferred]++ // nothing to record (a seed the queue cut, #484): counted as before
+				continue
+			}
+			if s.asmRecordDeferral(wctx, ses.run.ID, targets, delta) {
+				delta[asmCtrPlanDeferred]++
 			}
 		}
 	}) {
 		return nil
 	}
 	return s.asmAddCounters(wctx, ses.run.ID, delta)
+}
+
+// asmRecordDeferral writes a budget_exhausted PLAN_BUDGET attempt for each (check, target) of one deferred item, adds
+// the failed writes to delta and reports whether any attempt was new. The item is counted in plan_budget_deferred only
+// then, so it is counted exactly once whichever path records it first (asmDeferWork, asmScansTruncated, a pass after a
+// restart): the coverage merge is serialized per run, and a later identical attempt is a replay (#503).
+func (s *Server) asmRecordDeferral(wctx context.Context, runID int64, targets [][2]string, delta asmCounters) bool {
+	anyNew := false
+	for _, ct := range targets {
+		isNew, failed := s.asmRecordCoverageNew(wctx, runID, asmWorkTool,
+			asm.CoverageEntry{Check: ct[0], Target: ct[1], Outcome: asm.CoverageBudgetExhausted, Detail: asmFPDetailPlanBudget})
+		for k, v := range failed {
+			delta[k] += v
+		}
+		anyNew = anyNew || isNew
+	}
+	return anyNew
 }
 
 // asmDeferTargets is every (check, target) a deferred item would have recorded coverage under: asmWorkTargets, except

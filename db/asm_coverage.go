@@ -53,32 +53,42 @@ func asmCoverageKey(e asm.CoverageEntry) (string, string, error) {
 // ErrASMNotFound when the run does not exist, ErrASMCoverageFull when the attempt is a new pair and the run is full; an
 // invalid attempt is an error. Nothing is written on an error.
 func (d *DB) RecordASMCoverage(ctx context.Context, runID int64, e asm.CoverageEntry) error {
+	_, err := d.RecordASMCoverageNew(ctx, runID, e)
+	return err
+}
+
+// RecordASMCoverageNew is RecordASMCoverage that also reports whether the write changed the stored entry: false for a
+// replay (an attempt identical to a retained one), which writes nothing. Callers that count an attempt once, whichever
+// path writes it first, count only a new one (#503).
+func (d *DB) RecordASMCoverageNew(ctx context.Context, runID int64, e asm.CoverageEntry) (bool, error) {
 	if _, _, err := asmCoverageKey(e); err != nil {
-		return err
+		return false, err
 	}
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback() //nolint:errcheck
 	var one int
 	err = tx.QueryRowContext(ctx, `SELECT 1 FROM asm_runs WHERE id=$1 FOR KEY SHARE`, runID).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
-		return ErrASMNotFound
+		return false, ErrASMNotFound
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
-	if err := recordASMCoverage(ctx, tx, runID, e); err != nil {
-		return err
+	changed, err := recordASMCoverage(ctx, tx, runID, e)
+	if err != nil {
+		return false, err
 	}
-	return tx.Commit()
+	return changed, tx.Commit()
 }
 
 // RecordCoverage records one coverage attempt of the locked run, like RecordASMCoverage, in the transaction of
 // WithASMRun.
 func (t *ASMRunTx) RecordCoverage(e asm.CoverageEntry) error {
-	return recordASMCoverage(t.ctx, t.tx, t.Run.ID, e)
+	_, err := recordASMCoverage(t.ctx, t.tx, t.Run.ID, e)
+	return err
 }
 
 const asmCoverageCols = `check_name, target, outcome, detail, evidence, observed, attempts, attempts_truncated`
@@ -97,31 +107,32 @@ func scanASMCoverage(sc interface{ Scan(...any) error }) (asm.CoverageEntry, err
 	return e, nil
 }
 
-// recordASMCoverage merges the attempt e inside tx, which already holds a lock on the run row.
-func recordASMCoverage(ctx context.Context, tx *sql.Tx, runID int64, e asm.CoverageEntry) error {
+// recordASMCoverage merges the attempt e inside tx, which already holds a lock on the run row; changed is false for a
+// replay, which writes nothing.
+func recordASMCoverage(ctx context.Context, tx *sql.Tx, runID int64, e asm.CoverageEntry) (changed bool, err error) {
 	check, target, err := asmCoverageKey(e)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(asmCoverageLockClass), int32(runID)); err != nil {
-		return err
+		return false, err
 	}
 	cur, err := scanASMCoverage(tx.QueryRowContext(ctx, `SELECT `+asmCoverageCols+` FROM asm_run_coverage WHERE run_id=$1 AND check_name=$2 AND target=$3`,
 		runID, check, target))
 	exists := err == nil
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
+		return false, err
 	}
 	if exists {
 		if err := (asm.CoverageManifest{Entries: []asm.CoverageEntry{cur}}).Validate(); err != nil {
-			return fmt.Errorf("asm: stored coverage of run %d: %w", runID, err)
+			return false, fmt.Errorf("asm: stored coverage of run %d: %w", runID, err)
 		}
 	} else {
 		cur = asm.CoverageEntry{}
 	}
 	next, changed, err := asm.MergeCoverageAttempt(cur, exists, e, true)
 	if err != nil || !changed {
-		return err
+		return false, err
 	}
 	if len(next.Attempts) > len(cur.Attempts) {
 		// The attempt would be retained: is there room in the run? The per-run counter answers without a scan. A run
@@ -134,20 +145,20 @@ func recordASMCoverage(ctx context.Context, tx *sql.Tx, runID int64, e asm.Cover
 			err = tx.QueryRowContext(ctx, `SELECT COALESCE(sum(jsonb_array_length(attempts)), 0) FROM asm_run_coverage WHERE run_id=$1`, runID).Scan(&total)
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 		if total >= asm.MaxCoverageEntries {
 			if next, _, err = asm.MergeCoverageAttempt(cur, exists, e, false); err != nil {
 				if errors.Is(err, asm.ErrCoverageFull) {
-					return fmt.Errorf("%w: %w", ErrASMCoverageFull, err)
+					return false, fmt.Errorf("%w: %w", ErrASMCoverageFull, err)
 				}
-				return err
+				return false, err
 			}
 		}
 	}
 	attempts, err := json.Marshal(next.Attempts)
 	if err != nil {
-		return err
+		return false, err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO asm_run_coverage (run_id, `+asmCoverageCols+`, recorded_at)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, now())
@@ -157,17 +168,19 @@ ON CONFLICT (run_id, check_name, target) DO UPDATE SET outcome = EXCLUDED.outcom
 		runID, next.Check, next.Target, string(next.Outcome), next.Detail, next.Evidence, next.Observed, string(attempts), next.AttemptsTruncated)
 	var pe *pgconn.PgError
 	if errors.As(err, &pe) && pe.Code == "23503" {
-		return ErrASMNotFound
+		return false, ErrASMNotFound
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	// Advance the run's retained total by what this write retained (nothing for a truncated attempt). Only an existing
 	// counter row moves: the row is the run's coverage marker, written by StartASMRun alone (#381).
 	if added := len(next.Attempts) - len(cur.Attempts); added > 0 {
-		_, err = tx.ExecContext(ctx, `UPDATE asm_run_coverage_totals SET attempts = attempts + $2 WHERE run_id=$1`, runID, added)
+		if _, err = tx.ExecContext(ctx, `UPDATE asm_run_coverage_totals SET attempts = attempts + $2 WHERE run_id=$1`, runID, added); err != nil {
+			return false, err
+		}
 	}
-	return err
+	return true, nil
 }
 
 // ASMRunCoverageVersion returns the coverage version of the run (ADR 0022 C4): asm.DiffCoverageVersion when the run has

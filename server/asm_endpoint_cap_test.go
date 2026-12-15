@@ -200,3 +200,64 @@ func TestASMEndpointCutByTheCapIsUnverifiedInTheDiff(t *testing.T) {
 		t.Fatalf("removed %v, assets %+v", res.Changes.RemovedAssets, res.Assets)
 	}
 }
+
+// A host_scan item cut by the cap is seen by two paths: asmPlanWork's deferral of the cap's cut and asmScansTruncated.
+// Whichever records it first, it has one budget_exhausted PLAN_BUDGET port_scan attempt and plan_budget_deferred counts
+// it exactly once (the count follows a new coverage write, not the path).
+func TestASMHostScanCutByTheCapIsCountedOnceByEitherPath(t *testing.T) {
+	const host = "cut.asm-t.example"
+	for _, tc := range []struct {
+		name  string
+		paths func(a *asmActive, ses *asmSession, rev asm.WorkRevision, items []asm.WorkItem) error
+	}{
+		{"plan_then_scans", func(a *asmActive, ses *asmSession, rev asm.WorkRevision, items []asm.WorkItem) error {
+			capPlan(t, a, ses, rev, items)
+			return a.s.asmScansTruncated(context.Background(), ses, rev, items)
+		}},
+		{"scans_then_restart_then_plan", func(a *asmActive, ses *asmSession, rev asm.WorkRevision, items []asm.WorkItem) error {
+			// The cap stored the cut item and the process stopped before its deferral was written.
+			if _, err := a.s.m.pg.EnqueueASMWork(context.Background(), a.run, rev, ses.limits.RunMaxToolCalls, asm.DefaultWorkAttempts, items); err != nil {
+				return err
+			}
+			if err := a.s.asmScansTruncated(context.Background(), ses, rev, items); err != nil {
+				return err
+			}
+			_, stop, _, err := a.s.asmWorkBegin(context.Background(), ses)
+			if err != nil {
+				return err
+			}
+			stop()
+			capPlan(t, a, ses, rev, items)
+			return nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, ses, rev := capFixture(t, 0)
+			before := parseASMCounters(a.reload(&db.ASMRun{ID: a.run}).Counters)[asmCtrPlanDeferred]
+			items := []asm.WorkItem{{Kind: asm.WorkHostScan, Target: host, Depth: asmFPScanDepth}}
+			if err := tc.paths(a, ses, rev, items); err != nil {
+				t.Fatal(err)
+			}
+			_, totals, err := a.s.m.pg.ASMRunWork(context.Background(), a.run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if totals.Truncated != 1 {
+				t.Fatalf("truncated %d, want 1 (the item must be cut by the durable cap)", totals.Truncated)
+			}
+			e, ok := asmCovLookup(a.coverage(a.run), asm.CheckPortScan, host)
+			n := 0
+			for _, at := range e.Attempts {
+				if at.Outcome == asm.CoverageBudgetExhausted && at.Detail == asmFPDetailPlanBudget {
+					n++
+				}
+			}
+			if !ok || n != 1 {
+				t.Fatalf("port_scan %s: %d PLAN_BUDGET attempts (entry %v)", host, n, ok)
+			}
+			if got := parseASMCounters(a.reload(&db.ASMRun{ID: a.run}).Counters)[asmCtrPlanDeferred] - before; got != 1 {
+				t.Fatalf("plan_budget_deferred counted %d times, want 1", got)
+			}
+		})
+	}
+}
