@@ -1,10 +1,12 @@
 package server
 
 // Deterministic end-to-end acceptance of the ASM run with the production pipeline on (#393 [ASM-CORE-E1], #246 steps
-// 1-6, ADR 0022). Every run here is started with StartASMRun and driven by the production pipeline (asmRunPipeline,
-// asm_pipeline.go): no test sets asmRuntime.pipeline, and the API test removes the modelOnly override its shared fixture
-// installs. "LLM disabled" is the real driver with no chat agent (noLLM); "LLM enabled" is a scripted fake model (drive).
-// Synthetic data only (asm-t.example, 203.0.113.0/24, asm-fx.example.test, 192.0.2.0/24); no test dials out: every dial
+// 1-6, ADR 0022). Every run here is driven by the production pipeline (asmRunPipeline, asm_pipeline.go): no test sets
+// asmRuntime.pipeline, and the API test removes the modelOnly override its shared fixture installs. Runs are started
+// with StartASMRun, except the crashed run of the restart test: that one is a running run row whose pipeline is called
+// directly (as driveASMRun calls it) so the "process" can die mid-run, and whose recovery is asmEndStaleRun, the entry
+// a restarted process uses. "LLM disabled" is the real driver with no chat agent (noLLM); "LLM enabled" is a scripted
+// fake model (drive). Synthetic data only (asm-t.example, 203.0.113.0/24, asm-fx.example.test, 192.0.2.0/24); no test dials out: every dial
 // goes to a recorded fixture dialer.
 
 import (
@@ -82,9 +84,9 @@ func e2eIdentities(f *asmFixture) []string {
 	return out
 }
 
-// e2eVolatile names the coverage.json fields that differ between two identical runs by construction: the run's id, the
-// times, and the evidence references (work item ids name the run).
-var e2eVolatile = regexp.MustCompile(`^(run_id|.*_at|at|time|evidence|evidence_ref|.*_time)$`)
+// e2eVolatile names the artifact fields that differ between two identical runs by construction: the run's id, the
+// times (first/last seen included: the second run is a minute later), and the evidence references (work item ids).
+var e2eVolatile = regexp.MustCompile(`^(run_id|.*_at|at|time|evidence|evidence_ref|.*_time|first_seen|last_seen)$`)
 
 // e2eCanonical is a JSON artifact with the volatile fields removed, re-encoded with sorted keys.
 func e2eCanonical(t *testing.T, doc string) string {
@@ -144,8 +146,9 @@ func e2eHosts(f *asmFixture, run *db.ASMRun) []string {
 const e2eAdminFinding = `{"asset":"www.asm-t.example","class":"exposed_admin_console","port":443,"detail":"admin","title":"Admin console","evidence":"/admin 200"}`
 
 // 1. LLM disabled: the production pipeline alone makes a complete run (discovery, port scan, fingerprinting, durable
-// observations, inventory, coverage.json). A second identical run gives the identical inventory, coverage and
-// canonical coverage.json, the same observations under the same asset and endpoint identities, and no change.
+// observations, inventory, coverage.json). A second identical run gives the identical canonical assets.json,
+// findings.json and coverage.json (only e2eVolatile removed), the same observations under the same asset and endpoint
+// identities, and a changes.json without any change. (changes.json itself differs by design: run 1 is the initial run.)
 func TestASME2ELLMDisabledDeterministicReplay(t *testing.T) {
 	f, nf := newPipelineFixture(t, "")
 	f.noLLM()
@@ -194,6 +197,11 @@ func TestASME2ELLMDisabledDeterministicReplay(t *testing.T) {
 	}
 	if a, b := e2eCanonical(t, f.artifact(run1, "coverage.json")), e2eCanonical(t, f.artifact(run2, "coverage.json")); a != b {
 		t.Fatalf("canonical coverage.json differs:\n 1 %s\n 2 %s", a, b)
+	}
+	for _, n := range []string{"assets.json", "findings.json"} {
+		if a, b := e2eCanonical(t, f.artifact(run1, n)), e2eCanonical(t, f.artifact(run2, n)); a != b {
+			t.Fatalf("canonical %s differs:\n 1 %s\n 2 %s", n, a, b)
+		}
 	}
 	if a, b := e2eObservations(f, run1.ID), e2eObservations(f, run2.ID); !slices.Equal(a, b) {
 		t.Fatalf("observations differ:\n 1 %v\n 2 %v", a, b)
@@ -431,8 +439,8 @@ func e2ePorts(f *asmFixture, run *db.ASMRun, host string) []int {
 //   - B: LLM disabled: old is not rediscovered; no check covered it (no_entry), so it is kept with its counter; www and
 //     db are found.
 //   - C: www:80 now refuses (a qualifying scan: closed), db only times out (partial FILTERED: its port 22 is kept,
-//     unverified incomplete),
-//     and the model's asm_dns_query proves old NXDOMAIN (empty): one qualifying miss, pending removal.
+//     unverified incomplete), and the model's asm_dns_query proves old NXDOMAIN (empty): one qualifying miss, pending
+//     removal.
 //   - D: the same: the second qualifying miss removes old. db:22 is still kept.
 //
 // The finding on old has no capable check (no_target) and is never resolved by A-C.
