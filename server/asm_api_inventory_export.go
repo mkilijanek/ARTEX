@@ -311,12 +311,8 @@ func apiCanonicalDocument(x apiInvSelected, sources []db.APISourceRow, claims ap
 	}
 	services := map[string][]string{}
 	for _, o := range snap.Operations {
-		key, err := asm.APIOperationKey(asm.APIOperationIdentity{ScheduleID: id, ServiceID: o.ServiceID, Method: o.Method, Kind: o.Kind, SafePath: o.SafePath})
-		auth, authClaims := claims.authentication(o.ID)
-		c := apiCanonOperation{APIOperationRow: o.APIOperationRow, OriginStatus: "known", Identity: apiIdentityStatus(err == nil && key == o.ID),
-			Authentication: auth, AuthenticationClaims: authClaims, Evidence: apiCanonEvidenceOf(o.SourceID, o.EvidenceRef)}
-		if o.OriginID == "" || !origins[o.OriginID] {
-			c.OriginStatus = "unknown"
+		c := apiCanonOperationOf(id, o, origins, claims)
+		if c.OriginStatus == "unknown" {
 			out.Partial = true
 		} else {
 			out.Relationships = append(out.Relationships, asm.APIGraphEdge{From: o.OriginID, To: o.ID, Kind: "exposes"})
@@ -339,17 +335,8 @@ func apiCanonicalDocument(x apiInvSelected, sources []db.APISourceRow, claims ap
 		params[p.ID] = true
 	}
 	for _, p := range snap.Parameters {
-		var path []asm.APIPathSegment
-		ident := asm.APIParameterIdentity{ScheduleID: id, OperationID: p.OperationID, Direction: p.Direction, ResponseSelector: p.ResponseSelector,
-			Location: p.Location, Name: p.Name, MediaType: p.MediaType}
-		verified := json.Unmarshal(p.BodyPath, &path) == nil
-		if verified {
-			ident.BodyPath = path
-			key, err := asm.APIParameterKey(ident)
-			verified = err == nil && key == p.ID
-		}
-		out.Parameters = append(out.Parameters, apiCanonParameter{APIParameterRow: p.APIParameterRow, Identity: apiIdentityStatus(verified),
-			Schema: claims.canonical(p.ID), Evidence: apiCanonEvidenceOf(p.SourceID, p.EvidenceRef)})
+		c, ident, path, verified := apiCanonParameterOf(id, p, claims)
+		out.Parameters = append(out.Parameters, c)
 		out.Relationships = append(out.Relationships, asm.APIGraphEdge{From: p.OperationID, To: p.ID, Kind: "has_parameter"})
 		if verified && p.Location == "body" && len(path) > 0 {
 			parent := ident
@@ -377,6 +364,36 @@ func apiCanonicalDocument(x apiInvSelected, sources []db.APISourceRow, claims ap
 		return nil, errAPIExportTooLarge
 	}
 	return data, nil
+}
+
+// apiCanonOperationOf is the canonical entry of one stored operation: what api_inventory.json and the operation schema
+// read route (#486) both answer for it. origins holds the ids of the stored origins read with it; an operation whose
+// origin is not among them has origin_status "unknown".
+func apiCanonOperationOf(schedule int64, o db.APIProjectionOperationRow, origins map[string]bool, claims apiExportClaims) apiCanonOperation {
+	key, err := asm.APIOperationKey(asm.APIOperationIdentity{ScheduleID: schedule, ServiceID: o.ServiceID, Method: o.Method, Kind: o.Kind, SafePath: o.SafePath})
+	auth, authClaims := claims.authentication(o.ID)
+	c := apiCanonOperation{APIOperationRow: o.APIOperationRow, OriginStatus: "known", Identity: apiIdentityStatus(err == nil && key == o.ID),
+		Authentication: auth, AuthenticationClaims: authClaims, Evidence: apiCanonEvidenceOf(o.SourceID, o.EvidenceRef)}
+	if o.OriginID == "" || !origins[o.OriginID] {
+		c.OriginStatus = "unknown"
+	}
+	return c
+}
+
+// apiCanonParameterOf is the canonical entry of one stored parameter (api_inventory.json and the operation schema read
+// route), with the identity recomputed from the stored fields, its body path and whether the stored id equals its key.
+func apiCanonParameterOf(schedule int64, p db.APIProjectionParameterRow, claims apiExportClaims) (apiCanonParameter, asm.APIParameterIdentity, []asm.APIPathSegment, bool) {
+	var path []asm.APIPathSegment
+	ident := asm.APIParameterIdentity{ScheduleID: schedule, OperationID: p.OperationID, Direction: p.Direction, ResponseSelector: p.ResponseSelector,
+		Location: p.Location, Name: p.Name, MediaType: p.MediaType}
+	verified := json.Unmarshal(p.BodyPath, &path) == nil
+	if verified {
+		ident.BodyPath = path
+		key, err := asm.APIParameterKey(ident)
+		verified = err == nil && key == p.ID
+	}
+	return apiCanonParameter{APIParameterRow: p.APIParameterRow, Identity: apiIdentityStatus(verified), Schema: claims.canonical(p.ID),
+		Evidence: apiCanonEvidenceOf(p.SourceID, p.EvidenceRef)}, ident, path, verified
 }
 
 // apiExportSources reads every source of the schedule, page by page, up to apiExportMaxSources.

@@ -27,7 +27,8 @@ import (
 // routes read no evidence content. Nothing here contacts a target, starts a scan or calls a model.
 //
 // The canonical JSON, OpenAPI 3.1 and SVG exports (slice 2) are in asm_api_inventory_export.go. Out of these slices:
-// schema claims (#323) and the UI (#282).
+// schema claims (#323) and the UI (#282). The per-operation schema, claim-change and parameter evidence routes (#486) are
+// in asm_api_read_routes.go.
 
 const (
 	// apiGraphMaxOperations and apiGraphMaxParameters bound one graph export (the hard ceilings of #314: 2,000 operations
@@ -54,6 +55,11 @@ func (s *Server) registerASMAPIInventoryRoutes(rt *router) {
 	rt.Route(base+"/sources/{source}/revisions", routeAdmin, s.asmRoute(s.apiInvListRevisions))
 	rt.Route(base+"/sources/{source}/revisions/{revision}/changes", routeAdmin, s.asmRoute(s.apiInvListChanges))
 	rt.Route(base+"/graph.json", routeAdmin, s.asmRoute(s.apiInvGraph))
+	// The per-operation read routes of #486 (asm_api_read_routes.go): same authorization, schedule binding and paging.
+	rt.Route(base+"/operations/{op}/schema", routeAdmin, s.asmRoute(s.apiInvOperationSchema))
+	rt.Route(base+"/operations/{op}/claim-changes", routeAdmin, s.asmRoute(s.apiInvOperationClaimChanges))
+	rt.Route(base+"/operations/{op}/parameters/{param}/evidence", routeAdmin, s.asmRoute(s.apiInvParameterEvidence))
+	rt.Route(base+"/sources/{source}/revisions/{revision}/claim-changes", routeAdmin, s.asmRoute(s.apiInvRevisionClaimChanges))
 	// The exports of slice 2 (asm_api_inventory_export.go): same authorization, schedule binding and selection.
 	rt.Route(base+"/api_inventory.json", routeAdmin, s.asmRoute(s.apiInvCanonicalExport))
 	rt.Route(base+"/openapi.json", routeAdmin, s.asmRoute(s.apiInvOpenAPIExport))
@@ -75,6 +81,19 @@ type apiInvPage struct {
 	Operation     *db.APIOperationRow      `json:"operation,omitempty"`
 	Revision      *db.APISourceRevisionRow `json:"revision,omitempty"`
 	ChangesStatus string                   `json:"changes_status,omitempty"`
+	// The fields below are set by the read routes of #486 only (asm_api_read_routes.go).
+	// TruncatedBy says which bound ended a truncated page: "limit" (the page size), "max_claims" (the schema claims one
+	// page reads) or "max_bytes" (the encoded items of one page). MaxBytes is that byte bound.
+	TruncatedBy string `json:"truncated_by,omitempty"`
+	MaxBytes    int    `json:"max_bytes,omitempty"`
+	// Schema is the header of the operation schema route; Selection the filter of a claim-change list; Parameter the
+	// parameter of an evidence list.
+	Schema    *apiSchemaHeader    `json:"schema,omitempty"`
+	Selection map[string]string   `json:"selection,omitempty"`
+	Parameter *db.APIParameterRow `json:"parameter,omitempty"`
+	// ClaimChangesStatus is "recorded", or "details_pruned" when a revision of the selection lost its details (and its
+	// claim changes) to retention.
+	ClaimChangesStatus string `json:"claim_changes_status,omitempty"`
 }
 
 func apiInvFailure(w http.ResponseWriter, err error) {
@@ -83,6 +102,8 @@ func apiInvFailure(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusBadRequest, "invalid cursor")
 	case errors.Is(err, db.ErrAPINotFound), errors.Is(err, db.ErrASMNotFound), errors.Is(err, db.ErrAPIScheduleNotFound):
 		writeErr(w, http.StatusNotFound, "not found")
+	case errors.Is(err, errAPIReadTooLarge):
+		writeErr(w, http.StatusRequestEntityTooLarge, "a single record exceeds the bounds of one page of this read")
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		writeErr(w, http.StatusServiceUnavailable, "the API inventory read exceeded its time limit")
 	default:
