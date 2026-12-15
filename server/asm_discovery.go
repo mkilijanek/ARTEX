@@ -442,7 +442,9 @@ func (s *Server) asmSettleWork(ctx context.Context, runID int64, w asm.DurableWo
 		return fmt.Errorf("settle work: %w", err)
 	}
 	if ex.outcome == asm.CoverageNotRun && next.State == asm.WorkPlanned {
-		if _, err := s.m.pg.SkipASMWork(wctx, runID, w.ID, asm.CoverageNotRun, ex.detail); err != nil {
+		// Another executor of the run may claim the item between the settle and the skip (#392: executors run
+		// concurrently in tests and after a restart); its claim then decides the item, and the skip is not needed.
+		if _, err := s.m.pg.SkipASMWork(wctx, runID, w.ID, asm.CoverageNotRun, ex.detail); err != nil && !errors.Is(err, asm.ErrWorkTransition) {
 			return fmt.Errorf("close work: %w", err)
 		}
 	}

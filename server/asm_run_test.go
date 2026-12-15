@@ -1190,6 +1190,7 @@ func TestASMLateCallAfterDropBuf(t *testing.T) {
 	logs := asmCaptureLog(t)
 	f := newRunFixture(t, nil)
 	f.shortWindow(2 * time.Second)
+	f.modelOnly() // the subject is the model's own call at the window's end
 	f.s.asmRT().settleGrace = 200 * time.Millisecond
 	h := newASMHoldDial()
 	var scans sync.WaitGroup
@@ -1235,6 +1236,7 @@ func TestASMSettleAfterModelFinished(t *testing.T) {
 	logs := asmCaptureLog(t)
 	f := newRunFixture(t, nil)
 	f.shortWindow(2 * time.Second)
+	f.modelOnly() // the subject is the model's own call at the window's end
 	f.driveEmit(func(ctx context.Context, c *db.Conversation, emit func(db.Activity)) error {
 		if err := f.callAll(ctx, asmHappy...); err != nil {
 			return err
