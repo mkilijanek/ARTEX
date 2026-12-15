@@ -257,6 +257,8 @@ func TestASMBaselineRecheckExcludedHostNotProbed(t *testing.T) {
 		{Host: "secret.asm-t.example", IPs: []string{"203.0.113.12"}, Ownership: asm.OwnershipOwned, FirstSeen: at, LastSeen: at,
 			Ports: []asm.Port{{Port: 22, Proto: "tcp"}}},
 		{Host: "other.example", IPs: []string{"203.0.113.13"}, Ownership: asm.OwnershipUnverified, FirstSeen: at, LastSeen: at},
+		{Host: "hidden2.asm-t.example", IPs: []string{"203.0.113.99"}, Ownership: asm.OwnershipOwned, FirstSeen: at, LastSeen: at,
+			Ports: []asm.Port{{Port: 22, Proto: "tcp"}}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -266,6 +268,9 @@ func TestASMBaselineRecheckExcludedHostNotProbed(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	f.res.mu.Lock()
+	f.res.names["hidden2.asm-t.example"] = []string{"203.0.113.99"} // under the seed, resolves to an excluded address
+	f.res.mu.Unlock()
 	run := f.mustRun(ASMRunRequest{})
 	if run.Status != db.ASMRunComplete {
 		t.Fatalf("run: %+v", run)
@@ -279,12 +284,55 @@ func TestASMBaselineRecheckExcludedHostNotProbed(t *testing.T) {
 		}
 	}
 	for _, d := range nf.addrs() {
-		if strings.HasPrefix(d, "203.0.113.12:") || strings.HasPrefix(d, "203.0.113.13:") {
+		if strings.HasPrefix(d, "203.0.113.12:") || strings.HasPrefix(d, "203.0.113.13:") || strings.HasPrefix(d, "203.0.113.99:") {
 			t.Fatalf("dialled %s", d)
 		}
 	}
 	ch, _ := f.changesOf(run)
-	if slices.Contains(ch.RemovedAssets, "secret.asm-t.example") || slices.ContainsFunc(ch.PendingRemoval, func(p asm.PendingRemoval) bool { return p.Asset == "secret.asm-t.example" }) {
-		t.Fatalf("the excluded host is being removed: %+v", ch)
+	for _, h := range []string{"secret.asm-t.example", "hidden2.asm-t.example"} {
+		if slices.Contains(ch.RemovedAssets, h) || slices.ContainsFunc(ch.PendingRemoval, func(p asm.PendingRemoval) bool { return p.Asset == h }) {
+			t.Fatalf("the excluded host %s is being removed: %+v", h, ch)
+		}
+	}
+	// The host excluded by address is re-checked by name (its resolution is the guard's), refused before any dial, and
+	// its absence never qualifies.
+	if o := f.covMap(run.ID)[asm.CheckDNS+" hidden2.asm-t.example"]; o != string(asm.CoverageOutOfScope)+"/"+asm.ReasonExcluded {
+		t.Fatalf("hidden2: dns_resolve %q", o)
+	}
+	if got := e2eUnverified(ch, asm.FactAsset, "hidden2.asm-t.example"); !slices.Equal(got, []string{asm.AbsenceReasonOutOfScope}) {
+		t.Fatalf("hidden2: unverified %v", got)
+	}
+}
+
+// The model path shares the mapping (an LLM-enabled run): asm_record_asset of a baseline host that answers NXDOMAIN
+// records nothing, its dns_resolve is empty NXDOMAIN, and the removal goes on as without the model.
+func TestASMBaselineRecheckModelRecordOfAGoneHost(t *testing.T) {
+	f, _, dns := recheckFixture(t)
+	start := f.clock.Now()
+	recheckRun(t, f, 0, start)
+	f.look.mu.Lock()
+	f.look.ct = []string{"www.asm-t.example"}
+	f.look.mu.Unlock()
+	dns.set("gone.asm-t.example", asmNXDOMAIN)
+	var out string
+	var refused bool
+	f.drive(func(ctx context.Context, _ *db.Conversation) error {
+		out, refused = f.tool(ctx, "asm_record_asset", `{"host":"gone.asm-t.example"}`)
+		return f.callAll(ctx, [2]string{"asm_finish_run", `{"summary":"gone"}`})
+	})
+	f.clock.set(start.Add(time.Minute))
+	run := f.mustRun(ASMRunRequest{})
+	if run.Status != db.ASMRunComplete || f.counters(run)[asmCtrLLMStage+asmLLMFinished] != 1 {
+		t.Fatalf("run: %+v counters %s", run, run.Counters)
+	}
+	if refused || !strings.Contains(out, `"recorded":false`) || !strings.Contains(out, `"no_such_name":true`) {
+		t.Fatalf("asm_record_asset of a gone host: refused=%v %s", refused, out)
+	}
+	if o := f.covMap(run.ID)[asm.CheckDNS+" gone.asm-t.example"]; o != string(asm.CoverageEmpty)+"/NXDOMAIN" {
+		t.Fatalf("dns_resolve gone = %q", o)
+	}
+	ch, _ := f.changesOf(run)
+	if n := recheckMissed(t, f, run, "gone.asm-t.example"); n != 1 || !slices.Equal(ch.PendingRemoval, []asm.PendingRemoval{{Asset: "gone.asm-t.example", MissedRuns: 1}}) {
+		t.Fatalf("missed %d pending %+v", n, ch.PendingRemoval)
 	}
 }

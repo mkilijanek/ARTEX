@@ -1040,12 +1040,12 @@ func (s *Server) toolASMDNS() actool.CoreTool {
 				}
 				defer rel()
 				recs, err := s.asmRT().lookups.DNS(ctx, h, qt)
-				empty := errors.Is(err, errASMNoData)
 				// One mapping with the guard's resolution (asmDNSOutcome, #480). dns_resolve (A, AAAA) is empty only for a
 				// name that does not exist (NXDOMAIN): a name that answers without records of this type still exists, and
 				// this query did not ask for the other family (#378).
 				o, det := asmDNSOutcome(err, len(recs), !ses.cov.is(asm.CheckDNS), asmReasonProvider)
 				ses.cov.set(o, det)
+				empty := err != nil && o == asm.CoverageEmpty // the answer that the name does not exist: not a failure
 				if err != nil && !empty {
 					return nil, "name=" + h, nil, asmProviderErr(err)
 				}
@@ -1268,7 +1268,7 @@ func (s *Server) asmFreezePrefixes(ctx context.Context, ses *asmSession, asn uin
 
 func (s *Server) toolASMRecordAsset() actool.CoreTool {
 	return asmTool("asm_record_asset",
-		"Record one discovered asset by host name or IP address. You cannot state ownership: the server resolves the name itself and classifies it against the scope. A name that is provably inside the owned networks is recorded as owned; anything else (cloud, CDN, SaaS, a name that does not resolve, a name outside the seed domains) is recorded as an unverified candidate. An excluded host is refused and not recorded. Calling it again for the same host updates the entry.",
+		"Record one discovered asset by host name or IP address. You cannot state ownership: the server resolves the name itself and classifies it against the scope. A name that is provably inside the owned networks is recorded as owned; anything else (cloud, CDN, SaaS, a name whose lookup failed, a name outside the seed domains) is recorded as an unverified candidate. A name that does not exist (NXDOMAIN, or no address of either family) is not recorded. An excluded host is refused and not recorded. Calling it again for the same host updates the entry.",
 		objSchema(map[string]any{
 			"host":   strParam("a host name or an IP address you found"),
 			"source": strParam("where you found it (for the log only), such as ct_lookup or dns"),
