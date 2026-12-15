@@ -6,7 +6,7 @@ import { openAs, WCAG_TAGS } from "./support";
 
 // ASM sections (#514) over the mock build (lib/mock/asm.ts, schedule 9001: run 13 partial, run 12 complete, run 11
 // failed): the section links of a schedule, their keyboard use, the old URLs, both coverage links, and the stale label
-// of the (disabled) demo schedule.
+// of an observation older than the schedule's cadence (cron "0 2 * * *" in UTC, so one day).
 
 const S = MOCK_ASM_SCHEDULE_ID;
 
@@ -88,12 +88,9 @@ test("the sections of a schedule are reached by keyboard and mark the current on
   await expect(page).toHaveURL(/\/system\/asm\/?$/);
 });
 
-test("the demo schedule is disabled, so no observation is labelled stale: staleness is unknown, never removed", async ({
-  page,
-}) => {
-  // The demo schedule (lib/mock/asm.ts) is disabled: the scheduler never fires it (server/scheduler_asm.go), so it has
-  // no cadence and even an observation from a week ago is "unknown", not "stale since". The stale-since label itself is
-  // checked against the server's slots in src/lib/asm-cadence.test.mjs (asm/testdata/cron_slots_golden.json).
+test("an observation older than the schedule's cadence is labelled stale since, never removed", async ({ page }) => {
+  // Fixed clock: GET /v1/items was last observed 2026-12-08 02:10 (fresh), GET /status 2026-12-01 02:12 (stale since
+  // one day later).
   await page.clock.setFixedTime(new Date("2026-12-08T12:00:00Z"));
   await openAs(page, `/system/asm/apis/?schedule=${S}`);
   const tree = page.getByRole("tree", { name: "API services, origins and operations" });
@@ -107,18 +104,15 @@ test("the demo schedule is disabled, so no observation is labelled stale: stalen
   await tree.getByRole("treeitem", { name: /^GET\s*\/v1\/items/ }).click();
   await expect(detail).toBeVisible();
   await expect(detail).toContainText("observed:");
-  await expect(detail.getByText("staleness unknown: schedule disabled: no cadence").first()).toBeVisible();
   await expect(detail.getByText(/^stale since/)).toHaveCount(0);
 
-  // GET /status was last observed 2026-12-01 02:12, a week before the fixed clock: still unknown, not stale.
   await tree.getByRole("treeitem", { name: /^service demo-legacy/ }).click();
   await tree
     .getByRole("treeitem", { name: /^origin http:\/\// })
     .first()
     .click();
   await tree.getByRole("treeitem", { name: /^GET\s*\/status/ }).click();
-  await expect(detail.getByText("staleness unknown: schedule disabled: no cadence").first()).toBeVisible();
-  await expect(detail.getByText(/^stale since/)).toHaveCount(0);
+  await expect(detail.getByText("stale since 2026-12-02 02:12:00 (UTC)", { exact: true }).first()).toBeVisible();
   await expect(detail).not.toContainText(/\bremoved\b/);
   await page.mouse.move(0, 0);
   const r = await new AxeBuilder({ page }).withTags(WCAG_TAGS).include('[aria-label="Operation detail"]').analyze();

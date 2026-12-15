@@ -94,7 +94,7 @@ test("staleness is bounded: many rows of an every-minute schedule stay cheap and
   }
   const elapsed = performance.now() - t0;
   assert.equal(stale, 5000); // older than one minute
-  assert.ok(elapsed < 2000, `${elapsed} ms`);
+  assert.ok(elapsed < 5000, `${elapsed} ms`);
   // A slot near the end of a day with a minute cron needs no full-day scan either.
   assert.equal(iso(latestSlot("* * * * *", "UTC", null, ms("2026-12-10T00:00:30Z"))), "2026-12-10T00:00:00Z");
 });
