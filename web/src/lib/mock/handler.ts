@@ -2,6 +2,7 @@
 // Unmatched routes always return safe defaults ([] / {} / {ok:true}) so no page ever crashes.
 // Only entered via the http() short-circuit in api.ts when NEXT_PUBLIC_MOCK=1.
 
+import { mockASM } from "./asm";
 import {
   classifyCompanyScopeLine,
   companyScopeRuleError,
@@ -2748,6 +2749,10 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     if (m === "GET") return { items: [], current: null, next_cursor: 0, snapshot: null };
     if (m === "POST") throw new Error("demo mode does not support side questions");
   }
+
+  // ── ASM: the synthetic schedule only (lib/mock/asm.ts) ──
+  const asm = mockASM(m, seg);
+  if (asm !== undefined) return asm;
 
   // ── Write fallback: succeed without persisting ──
   if (["POST", "PUT", "PATCH", "DELETE"].includes(m)) return { ok: true };
