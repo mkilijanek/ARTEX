@@ -50,6 +50,9 @@ func withChatBridges(exempt map[string]string) map[string]string {
 	for _, tbl := range discoveryWorkTables {
 		exempt[tbl] = noDiscoveryWork // migration 5017
 	}
+	for _, tbl := range operationClaimsTables {
+		exempt[tbl] = noOperationClaims // migration 5019
+	}
 	for _, tbl := range legacyImportTables {
 		exempt[tbl] = noLegacyImport // migration 5020
 	}

@@ -442,7 +442,9 @@ func (s *Server) asmSettleWork(ctx context.Context, runID int64, w asm.DurableWo
 		return fmt.Errorf("settle work: %w", err)
 	}
 	if ex.outcome == asm.CoverageNotRun && next.State == asm.WorkPlanned {
-		if _, err := s.m.pg.SkipASMWork(wctx, runID, w.ID, asm.CoverageNotRun, ex.detail); err != nil {
+		// Another executor of the run may claim the item between the settle and the skip (#392: executors run
+		// concurrently in tests and after a restart); its claim then decides the item, and the skip is not needed.
+		if _, err := s.m.pg.SkipASMWork(wctx, runID, w.ID, asm.CoverageNotRun, ex.detail); err != nil && !errors.Is(err, asm.ErrWorkTransition) {
 			return fmt.Errorf("close work: %w", err)
 		}
 	}
@@ -464,12 +466,22 @@ func (s *Server) asmCloseWork(ctx context.Context, ses *asmSession, rev asm.Work
 		if w.State != asm.WorkPlanned || w.Attempts > 0 || w.Revision != rev {
 			continue
 		}
-		if _, err := s.m.pg.SkipASMWork(wctx, ses.run.ID, w.ID, asm.CoverageNotRun, reason); err != nil {
-			return fmt.Errorf("close work: %w", err)
+		var err error
+		if !s.asmUnlessSettled(ses.run.ID, func() {
+			// One step under the ledger's lock (asm_pipeline.go): the item and its not_run attempts, or nothing once
+			// the run is being finalized.
+			if _, err = s.m.pg.SkipASMWork(wctx, ses.run.ID, w.ID, asm.CoverageNotRun, reason); err != nil {
+				return
+			}
+			for _, ct := range s.asmWorkTargets(ses, w) {
+				failed = asmAddDelta(failed, s.asmRecordCoverage(wctx, ses.run.ID, asmWorkTool,
+					asm.CoverageEntry{Check: ct[0], Target: ct[1], Outcome: asm.CoverageNotRun, Detail: reason}))
+			}
+		}) {
+			return nil
 		}
-		for _, ct := range s.asmWorkTargets(ses, w) {
-			failed = asmAddDelta(failed, s.asmRecordCoverage(wctx, ses.run.ID, asmWorkTool,
-				asm.CoverageEntry{Check: ct[0], Target: ct[1], Outcome: asm.CoverageNotRun, Detail: reason}))
+		if err != nil {
+			return fmt.Errorf("close work: %w", err)
 		}
 	}
 	if len(failed) == 0 {

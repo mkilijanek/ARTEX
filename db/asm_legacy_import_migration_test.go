@@ -13,8 +13,8 @@ import (
 
 // Migration 5020 (the provenance and the once-per-schedule marker of the legacy ASM history import, issue #386) and its
 // guarded drop recipe testdata/upgrade/rollback-drop-5020.sql. A database this release started has 5020 as its newest
-// fork migration, so the recipes of every earlier migration refuse it until 5020 is dropped. 5020 is provisional (ADR
-// 0022 C10): the number is assigned at merge.
+// fork migration, so the recipes of every earlier migration (5019 first) refuse it until 5020 is dropped. 5020 is the
+// next number after 5019 (ADR 0022 C10).
 
 const (
 	legacyImportMigration        = "5020_asm_legacy_import.sql"
@@ -103,6 +103,7 @@ FROM asm_observations WHERE schedule_id = $1`, h.sid).Scan(&s); err != nil {
 		t.Fatal(err)
 	}
 
+	requireGuardRefusal(t, "the 5019 recipe before 5020", rollbackRunScript(t, d.DB, rollbackDropOperationClaimsFile), "5019 is not the newest fork migration")
 	requireGuardRefusal(t, "the 5018 recipe before 5020", rollbackRunScript(t, d.DB, rollbackDropPruneIndexFile), "5018 is not the newest fork migration")
 	requireGuardRefusal(t, "the 5017 recipe before 5020", rollbackRunScript(t, d.DB, rollbackDropDiscoveryWorkFile), "5017 is not the newest fork migration")
 	requireGuardRefusal(t, "the 5016 recipe before 5020", rollbackRunScript(t, d.DB, rollbackDropRunCoverageFile), "5016 is not the newest fork migration")

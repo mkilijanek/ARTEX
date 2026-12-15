@@ -107,7 +107,7 @@ func TestASMRunNotifiesOnceWithTheSummary(t *testing.T) {
 	e := evs[0]
 	sum := e.ASMRun
 	if sum == nil || sum.Status != "complete" || sum.ScheduleName != n.sched.Name || sum.Language != "en" ||
-		sum.NewAssets != 2 || sum.NewFindings != 1 || sum.ResolvedFindings != 0 || sum.NewBySeverity["critical"] != 1 ||
+		sum.NewAssets != 3 || sum.NewFindings != 1 || sum.ResolvedFindings != 0 || sum.NewBySeverity["critical"] != 1 ||
 		e.Severity != "critical" || e.TaskID != *run.TaskID {
 		t.Fatalf("summary: %+v event: %+v", sum, e)
 	}
@@ -137,7 +137,7 @@ func TestASMRunNotifiesOnceWithTheSummary(t *testing.T) {
 		t.Fatalf("messages: opted in %d (want 1), not opted in %d (want 0)", n.in.count(), n.out.count())
 	}
 	text := markdownText(t, n.in.last(t))
-	for _, want := range []string{n.sched.Name, "complete", "2 new, 0 changed, 0 resolved", "1 new, 0 resolved", "1 critical",
+	for _, want := range []string{n.sched.Name, "complete", "3 new, 0 changed, 0 resolved", "1 new, 0 resolved", "1 critical",
 		"https://artex.example/system/asm/run?id="} {
 		if !strings.Contains(text, want) {
 			t.Errorf("message lacks %q:\n%s", want, text)
@@ -151,10 +151,22 @@ func TestASMRunNotifiesPartialAndFailed(t *testing.T) {
 	r1 := n.mustRun(ASMRunRequest{}) // the baseline: a new critical finding, passes the threshold
 	n.drive(n.finishing())
 	r2 := n.mustRun(ASMRunRequest{}) // nothing new: complete, not announced (ADR 8)
+	// Partial: the window closes during discovery (the model's own end no longer decides the run: ADR 0022 C8).
+	// Delivered whatever the threshold.
 	n.drive(func(ctx context.Context, _ *db.Conversation) error { return n.callAll(ctx, asmHappy...) })
-	r3 := n.mustRun(ASMRunRequest{}) // partial: delivered whatever the threshold
+	restore := n.windowClosesInDiscovery()
+	r3 := n.mustRun(ASMRunRequest{})
+	restore()
+	// Failed: the baseline (run 2) cannot be read. Likewise delivered; the baseline is readable again afterwards.
+	good := n.artifact(r2, "findings.json")
+	if _, err := n.s.m.pg.PutASMRunArtifact(context.Background(), r2.ID, "findings.json", []byte("{not json")); err != nil {
+		t.Fatal(err)
+	}
 	n.drive(func(ctx context.Context, _ *db.Conversation) error { return errors.New("provider exploded") })
-	r4 := n.mustRun(ASMRunRequest{}) // failed: likewise
+	r4 := n.mustRun(ASMRunRequest{})
+	if _, err := n.s.m.pg.PutASMRunArtifact(context.Background(), r2.ID, "findings.json", []byte(good)); err != nil {
+		t.Fatal(err)
+	}
 	if r2.Status != db.ASMRunComplete || r3.Status != db.ASMRunPartial || r4.Status != db.ASMRunFailed {
 		t.Fatalf("statuses: %s %s %s", r2.Status, r3.Status, r4.Status)
 	}
@@ -168,10 +180,10 @@ func TestASMRunNotifiesPartialAndFailed(t *testing.T) {
 			t.Fatalf("run %d (%s): events %+v", r.ID, want[r.ID], evs)
 		}
 	}
-	if s := n.events(r3)[0].ASMRun; s.Stop != "no_finish" {
+	if s := n.events(r3)[0].ASMRun; s.Stop != "window_closed" {
 		t.Errorf("partial summary: %+v", s)
 	}
-	if s := n.events(r4)[0].ASMRun; s.Stop != "agent_error" || s.NewFindings != 0 {
+	if s := n.events(r4)[0].ASMRun; s.Stop != "baseline_unreadable" || s.NewFindings != 0 {
 		t.Errorf("failed summary: %+v", s)
 	}
 	n.deliver()
@@ -183,7 +195,7 @@ func TestASMRunNotifiesPartialAndFailed(t *testing.T) {
 	for i := 0; i < n.in.count(); i++ {
 		all += markdownText(t, n.in.body(t, i)) + "\n"
 	}
-	for _, want := range []string{`partial: no\_finish\)`, `failed: agent\_error\)`} {
+	for _, want := range []string{`partial: window\_closed\)`, `failed: baseline\_unreadable\)`} {
 		if !strings.Contains(all, want) {
 			t.Errorf("messages lack %q:\n%s", want, all)
 		}
