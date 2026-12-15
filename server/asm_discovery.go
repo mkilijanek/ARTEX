@@ -58,6 +58,10 @@ import (
 //   - End. At the window's end the items never attempted are closed as skipped not_run WINDOW_CLOSED (each with a
 //     not_run coverage attempt for its target), and an item cut by the window keeps its interrupted outcome. The run's
 //     tool budget ends it the same way with TOOL_BUDGET. A stop or a shutdown leaves the planned items resumable.
+//   - Declared metadata (#463). When no item is left to claim, asmRunAPIDocs (asm_api_doc.go) fetches the scope's
+//     approved declared-metadata paths from the HTTP(S) origins the run observed, each through the same gate, and
+//     ingests a valid document atomically as a documented-discovered revision. It is not a work item kind: the kind
+//     column of asm_discovery_work is closed by a CHECK (migration 5017), and this slice adds no migration.
 //   - Order. Items run one at a time in the claim order (depth, kind, target, endpoint fields, ID): the discovery tools
 //     are sequential tools, so the recorded results are deterministic. Two executors of one run never get the same item
 //     (the claim of db.ClaimASMWork is exclusive) and a settle names its claim's attempt (the fence).
@@ -300,6 +304,11 @@ func (s *Server) asmRunDiscovery(ctx context.Context, ses *asmSession) error {
 			return fmt.Errorf("claim work: %w", err)
 		}
 		if len(claimed) == 0 {
+			// The work items are done: declared-metadata discovery (#463, asm_api_doc.go) fetches the approved paths
+			// from the HTTP(S) origins the run observed, through the same gate.
+			if _, err := s.asmRunAPIDocs(ctx, ses); err != nil {
+				return fmt.Errorf("declared-metadata discovery: %w", err)
+			}
 			return nil
 		}
 		w := claimed[0]

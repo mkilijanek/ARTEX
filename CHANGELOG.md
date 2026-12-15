@@ -4,6 +4,26 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: guarded retrieval of declared API metadata from in-scope targets (#463, A22 slice 2 of #322)
+
+- After its work items, the deterministic discovery executor (`asmRunDiscovery`, #389) fetches the approved
+  `api_doc_paths` (#462) from every HTTP(S) origin the run observed (its durable `http` observations). No LLM decision is
+  involved. Each (origin, path) is one gated call (`asm_api_doc_fetch`, not a model tool): the run's tool budget and
+  window, the Guard, the recorded asset, the breaker, the limiter and the pinned dial of the existing guarded GET
+  (`asmFetch`, factored out of `asmGet`). Every redirect hop is authorized before it is dialled: out of scope is refused
+  and recorded `out_of_scope`; another origin or an unapproved path is not followed. The #462 budget counts every hop.
+- The body is read through a cap+1 reader at the import's 2 MiB cap. An oversized, encoded, unreadable or YAML body is
+  never parsed. A valid OpenAPI 3 JSON document goes through the offline import's normalizer and its atomic ingestion
+  (factored as `asmIngestSpec`; the import's revision ids are unchanged). The normalizer never resolves an external
+  `$ref`, and no declared operation or server is ever requested.
+- Provenance: `source_kind` stays `specification`. The documented-discovered source is `disc-<origin id>-<path digest>`
+  with policy `asm-api-doc-discovery-v1` and `dsc-` revision ids, and it carries the run, the observation time and a
+  content-derived evidence reference. Refetching the same document is a replay and changes nothing.
+- Coverage: one attempt per pair, check `api_doc.<index>` on the observed endpoint key, with the detail `INGESTED`,
+  `REPLAY`, `NOT_FOUND`, `ACCESS_DENIED`, `INVALID_DOCUMENT`, `TOO_LARGE`, `UNSUPPORTED_FORMAT`, `API_DOC_BUDGET`,
+  `REDIRECT_*`, and so on. The check is not in the capability table, so a missing or rejected document is never absence
+  evidence: a rejected document writes nothing, and nothing is ever removed. No migration.
+
 ### Added: approved declared-metadata path profile and budget (#462, A22 slice 1 of #322)
 
 - Scope key `api_doc_paths`: the ordered list of absolute paths from which an authorized run may fetch an API
