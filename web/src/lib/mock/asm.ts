@@ -693,12 +693,141 @@ function mockASMHostile(m: string, seg: string[], q?: URLSearchParams): unknown 
   return undefined;
 }
 
+// ---- coverage.json of the demo runs (asm.MarshalCoverageArtifact, schema asm-coverage/1), synthetic ----
+
+type MockCoverageEntry = {
+  check: string;
+  target: string;
+  outcome: string;
+  detail?: string;
+  evidence?: string;
+  observed: boolean;
+  attempts?: { seq: number; outcome: string; detail?: string; evidence?: string }[];
+  attempts_truncated: number;
+};
+
+const EP_HTTPS = "1a".repeat(32); // endpoint keys (64 hex) of api.demo.example.test:443 and :8443
+const EP_ALT = "2b".repeat(32);
+
+// Run 13 (partial): mixed outcomes. A retried port scan keeps both attempts and stays failed; a filtered host and an
+// interrupted TLS check never qualify an absence.
+const coverage13: MockCoverageEntry[] = [
+  { check: "asm_dns_query", target: "api.demo.example.test", outcome: "ok", observed: true, attempts_truncated: 0 },
+  { check: "asm_dns_query", target: "old.demo.example.test", outcome: "empty", observed: false, attempts_truncated: 0 },
+  {
+    check: "asm_http",
+    target: EP_HTTPS,
+    outcome: "ok",
+    evidence: "run-13-asm_http_fingerprint-000000000001",
+    observed: true,
+    attempts_truncated: 0,
+  },
+  {
+    check: "asm_http",
+    target: EP_ALT,
+    outcome: "not_run",
+    detail: "WINDOW_CLOSED",
+    observed: false,
+    attempts_truncated: 0,
+  },
+  {
+    check: "asm_port_scan",
+    target: "192.0.2.10",
+    outcome: "failed",
+    detail: "CONNECT",
+    observed: true,
+    attempts: [
+      { seq: 1, outcome: "failed", detail: "CONNECT" },
+      { seq: 2, outcome: "ok", evidence: "run-13-asm_port_scan-000000000002" },
+    ],
+    attempts_truncated: 0,
+  },
+  {
+    check: "asm_port_scan",
+    target: "192.0.2.11",
+    outcome: "partial",
+    detail: "FILTERED",
+    observed: false,
+    attempts_truncated: 0,
+  },
+  { check: "asm_port_scan", target: "192.0.2.12", outcome: "empty", observed: false, attempts_truncated: 0 },
+  {
+    check: "asm_port_scan",
+    target: "198.51.100.7",
+    outcome: "out_of_scope",
+    detail: "excluded",
+    observed: false,
+    attempts_truncated: 0,
+  },
+  { check: "asm_tls", target: EP_HTTPS, outcome: "interrupted", observed: false, attempts_truncated: 0 },
+  { check: "asm_tls", target: EP_ALT, outcome: "timeout", detail: "deadline", observed: false, attempts_truncated: 2 },
+];
+
+// Run 12 (complete): its file was cut at the size cap; three entries are omitted and the counts stay exact.
+const coverage12: MockCoverageEntry[] = [
+  { check: "asm_dns_query", target: "api.demo.example.test", outcome: "ok", observed: true, attempts_truncated: 0 },
+  { check: "asm_http", target: EP_HTTPS, outcome: "ok", observed: true, attempts_truncated: 0 },
+];
+
+function mockCoverageDoc(runId: number, entries: MockCoverageEntry[], omitted: MockCoverageEntry[] = []) {
+  const all = [...entries, ...omitted];
+  const totals: Record<string, number> = {};
+  const per = new Map<string, Record<string, number>>();
+  for (const e of all) {
+    totals[e.outcome] = (totals[e.outcome] ?? 0) + 1;
+    const t = per.get(e.check) ?? {};
+    t[e.outcome] = (t[e.outcome] ?? 0) + 1;
+    per.set(e.check, t);
+  }
+  return JSON.stringify({
+    schema: "asm-coverage/1",
+    run_id: runId,
+    coverage_version: 1,
+    available: true,
+    coverage_error: "",
+    entries_total: all.length,
+    attempts_retained: all.reduce((n, e) => n + (e.attempts?.length ?? 0), 0),
+    attempts_truncated: all.reduce((n, e) => n + e.attempts_truncated, 0),
+    totals,
+    checks: [...per.keys()].sort().map((check) => ({ check, totals: per.get(check) })),
+    truncated: omitted.length > 0,
+    entries_omitted: omitted.length,
+    entries,
+  });
+}
+
+const mockArtifacts: Record<number, Record<string, string>> = {
+  13: { "coverage.json": mockCoverageDoc(13, coverage13) },
+  12: {
+    "coverage.json": mockCoverageDoc(12, coverage12, [
+      { check: "asm_port_scan", target: "192.0.2.10", outcome: "ok", observed: true, attempts_truncated: 0 },
+      { check: "asm_port_scan", target: "192.0.2.12", outcome: "empty", observed: false, attempts_truncated: 0 },
+      { check: "asm_tls", target: EP_HTTPS, outcome: "ok", observed: true, attempts_truncated: 0 },
+    ]),
+  },
+};
+
+// mockASMArtifact is the stored text of one demo run file, or undefined when the demo run has none.
+export function mockASMArtifact(runId: number, name: string): string | undefined {
+  return mockArtifacts[runId]?.[name];
+}
+
+function mockArtifactRows(runId: number) {
+  return Object.entries(mockArtifacts[runId] ?? {}).map(([name, text]) => ({
+    name,
+    sha256: "0".repeat(64),
+    size: text.length,
+    truncated: false,
+    created_at: "2026-12-08T03:40:00Z",
+  }));
+}
+
 // mockASM answers the routes of the synthetic schedule, or undefined for any other path (the caller's fallback runs).
 export function mockASM(m: string, seg: string[], q?: URLSearchParams): unknown {
   if (seg[0] !== "asm") return undefined;
   if (seg[1] === "runs" && seg.length === 3 && m === "GET") {
     const run = [...mockASMRuns, ...mockASMHostileRuns].find((r) => String(r.id) === seg[2]);
-    return run ? { run, artifacts: [] } : undefined;
+    return run ? { run, artifacts: mockASMRuns.includes(run) ? mockArtifactRows(run.id) : [] } : undefined;
   }
   if (seg[1] !== "schedules") return undefined;
   if (seg.length === 2 && m === "GET") return [mockASMSchedule, mockASMGapSchedule, mockASMHostileSchedule];
