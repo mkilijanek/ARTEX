@@ -28,9 +28,9 @@ const asmSchedulerAvailable = true
 // HTTP API of the ASM schedules and runs (ADR 0018 phases 2 and 5, issue #220). Management, and one manual start (run
 // now, POST .../runs, asm_run.go): no route here schedules a run, calls a tool or edits a running run.
 //
-// Permissions (ADR 0018 question 11, assumed and confirmed: admin-only): ARTEX has one operator account today, so
-// "admin" is the logged-in operator, the same rule as the chat bridge and Signal routes (docs/design-analyst-accounts.md
-// classifies routes later). The token is read from the Authorization header only, and every request with a body or a
+// Permissions (ADR 0018 question 11, assumed and confirmed: admin-only): every ASM route is routeAdmin, so only the
+// administrator account reaches it and an analyst account is refused (403), the same rule as the chat bridge and Signal
+// routes (docs/design-analyst-accounts.md). The token is read from the Authorization header only, and every request with a body or a
 // non-GET method must be JSON, so a cross-site form cannot reach them.
 func (s *Server) asmRoute(h http.HandlerFunc) http.HandlerFunc {
 	return s.requireBearerHeader(func(w http.ResponseWriter, r *http.Request) {

@@ -57,9 +57,17 @@ type DiffOptions struct {
 	// outcome says nothing about one of its endpoints (ADR 0022 C3).
 	EndpointTargets map[PortRef]string
 	// FindingCoverage links a baseline finding (by ID) to the check and
-	// target that would re-observe it. Finding carries neither its class nor
-	// its endpoint, so a finding with no entry is never resolved.
+	// target that would re-observe it. An entry here takes precedence over
+	// the reference the finding carries itself (Finding.Coverage, #468); a
+	// finding with neither is never resolved (no_target).
 	FindingCoverage map[string]FindingCoverageRef
+	// ModelAttempt reports whether a coverage attempt was made by a
+	// model-driven tool call, as opposed to a deterministic executor item.
+	// A finding whose producer is the model (FindingProducerModel) counts a
+	// miss only when its (check, target) has an ok or empty attempt for which
+	// ModelAttempt is true: the model looked again and did not report it. nil
+	// treats no attempt as the model's, so no model finding counts a miss.
+	ModelAttempt func(CoverageAttempt) bool
 }
 
 // FindingCoverageRef names the check that re-tests a finding and the exact
@@ -69,6 +77,9 @@ type FindingCoverageRef struct {
 	Class  FindingClass
 	Check  string
 	Target string
+	// Producer is FindingProducerModel (also when empty or unknown) or
+	// FindingProducerCheck; see FindingCheck.
+	Producer string
 }
 
 // PortRef names a port on an asset.
@@ -108,6 +119,14 @@ type OwnershipChange struct {
 
 // PendingRemoval is an asset missed by a complete run but not yet removed.
 type PendingRemoval struct {
+	Asset      string `json:"asset"`
+	MissedRuns int    `json:"missed_runs"`
+}
+
+// PendingResolution is a finding with qualifying misses (ADR 0022 C2) that
+// has not yet reached the threshold: it stays existing.
+type PendingResolution struct {
+	ID         string `json:"id"`
 	Asset      string `json:"asset"`
 	MissedRuns int    `json:"missed_runs"`
 }
@@ -165,6 +184,11 @@ type Changes struct {
 	CoverageVersion int                 `json:"coverage_version,omitempty"`
 	CoverageError   string              `json:"coverage_error,omitempty"`
 	Unverified      []UnverifiedAbsence `json:"unverified,omitempty"`
+	// PendingResolution lists, for a run with a coverage version, the
+	// baseline findings this run missed with qualifying negative evidence
+	// that have not yet reached RemovalAfterRuns misses (C2); they stay in
+	// ExistingFindings. Sorted by ID, omitted when empty.
+	PendingResolution []PendingResolution `json:"pending_resolution,omitempty"`
 }
 
 func (c Changes) normalised() Changes {
@@ -265,7 +289,8 @@ type Result struct {
 //     of that fact, see CoverageCapable, is ok or empty for the exact target,
 //     with its required coverage achieved) in a complete run: the legacy
 //     effect (MissedRuns+1 and removal at the threshold, port closed, service
-//     cleared, finding resolved);
+//     cleared) and, for a finding, Finding.MissedRuns+1 and resolution at the
+//     same threshold;
 //   - anything else (no entry, an unrelated check, partial, failed, timeout,
 //     interrupted, budget_exhausted, not_run, out_of_scope, a partial run):
 //     the fact is carried over unchanged, MissedRuns neither incremented nor
@@ -276,10 +301,13 @@ type Result struct {
 // entry without a stop detail (a FILTERED or otherwise stopped scan did not
 // cover its port set); a service (an open port whose service or version
 // went from a value to empty, with no other value observed) by service on
-// EndpointTargets; a finding by
-// the check and target of FindingCoverage. A finding still needs no
-// MissedRuns threshold: as in the legacy rule one complete run resolves it,
-// now only with qualifying evidence.
+// EndpointTargets; a finding by the check and target of FindingCoverage, else
+// of the finding's own Coverage reference (#468). Unlike the legacy rule (one
+// complete run resolves a finding), a finding is resolved only once its
+// MissedRuns reaches RemovalAfterRuns (ADR 0022 C2); before that it stays
+// existing and is listed in Changes.PendingResolution. A finding the current
+// run reports again is a positive observation: it is stored as reported, with
+// MissedRuns 0.
 func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 	n := opts.RemovalAfterRuns
 	if n < 1 {
@@ -363,6 +391,9 @@ func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 	}
 	for _, id := range sortedKeys(curF) {
 		f := curF[id]
+		if cov != nil {
+			f.MissedRuns = 0 // positive observation (C2)
+		}
 		if _, ok := baseF[id]; ok {
 			f.Status = StatusExisting
 			ch.ExistingFindings = append(ch.ExistingFindings, ref(f))
@@ -379,7 +410,14 @@ func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 		f := baseF[id]
 		resolve := opts.Complete
 		if cov != nil {
-			resolve = cov.findingAbsent(f) // also requires a complete run
+			resolve = false
+			if cov.findingAbsent(f) { // also requires a complete run
+				f.MissedRuns++
+				resolve = f.MissedRuns >= n
+				if !resolve {
+					ch.PendingResolution = append(ch.PendingResolution, PendingResolution{ID: f.ID, Asset: f.Asset, MissedRuns: f.MissedRuns})
+				}
+			}
 		}
 		if resolve {
 			f.Status = StatusResolved

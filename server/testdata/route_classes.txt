@@ -35,12 +35,16 @@ admin GET /api/asm/schedules/{id}/api-inventory/graph.svg
 admin GET /api/asm/schedules/{id}/api-inventory/openapi.json
 admin GET /api/asm/schedules/{id}/api-inventory/operations
 admin GET /api/asm/schedules/{id}/api-inventory/operations/{op}
+admin GET /api/asm/schedules/{id}/api-inventory/operations/{op}/claim-changes
 admin GET /api/asm/schedules/{id}/api-inventory/operations/{op}/parameters
+admin GET /api/asm/schedules/{id}/api-inventory/operations/{op}/parameters/{param}/evidence
+admin GET /api/asm/schedules/{id}/api-inventory/operations/{op}/schema
 admin GET /api/asm/schedules/{id}/api-inventory/origins
 admin GET /api/asm/schedules/{id}/api-inventory/services
 admin GET /api/asm/schedules/{id}/api-inventory/sources
 admin GET /api/asm/schedules/{id}/api-inventory/sources/{source}/revisions
 admin GET /api/asm/schedules/{id}/api-inventory/sources/{source}/revisions/{revision}/changes
+admin GET /api/asm/schedules/{id}/api-inventory/sources/{source}/revisions/{revision}/claim-changes
 admin GET /api/asm/schedules/{id}/runs
 admin GET /api/asset-intercept/rules
 admin GET /api/chat-bridges

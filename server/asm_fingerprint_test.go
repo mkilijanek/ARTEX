@@ -142,9 +142,11 @@ func TestASMFingerprintRunsThePlanWithoutTheLLM(t *testing.T) {
 			if !slices.Equal(got, want) {
 				t.Fatalf("items %v, want %v", got, want)
 			}
-			// 1 scan + 3 service + tls/http/path on 443 + http/path on 80.
-			if n := a.counters()["tool_calls"] - before; n != 9 {
-				t.Fatalf("tool calls %d, want 9: %v", n, a.counters())
+			// 1 scan + 3 service + tls/http/path on 443 + http/path on 80, then the declared-metadata fetches (#463) of
+			// the approved paths from the two HTTP(S) origins the plan observed.
+			docs := a.counters()["api_doc_fetches"]
+			if n := a.counters()["tool_calls"] - before; n != 9+docs || docs != 8 {
+				t.Fatalf("tool calls %d, want 9 plan calls + 8 document fetches: %v", n, a.counters())
 			}
 			if e := fpCovEntry(t, a, asm.CheckPortScan, "www.asm-t.example"); e.Outcome != asm.CoverageOK {
 				t.Fatalf("port scan %+v", e)

@@ -267,7 +267,7 @@ func TestASMAPIInventoryCanonicalExport(t *testing.T) {
 	if err := json.Unmarshal(w1.Body.Bytes(), &c); err != nil {
 		t.Fatal(err)
 	}
-	if c.Schema != apiCanonicalSchema || c.SchemaVersion != 3 || c.ScheduleID != f.a || len(c.Selection) != 0 || !c.Partial || len(c.Limitations) == 0 {
+	if c.Schema != apiCanonicalSchema || c.SchemaVersion != 4 || c.ScheduleID != f.a || len(c.Selection) != 0 || !c.Partial || len(c.Limitations) == 0 {
 		t.Fatalf("envelope = %+v", c)
 	}
 	// Lossless: every stored record, the operation without an origin included (unknown, not guessed).
@@ -336,13 +336,20 @@ func TestASMAPIInventoryCanonicalExport(t *testing.T) {
 }
 
 // apiOpenAPIWalk fails on any member that would carry an example or default value or a reference out of the document.
+// Since #442 an operation may carry security and the components securitySchemes, but only under the synthetic artex_
+// scheme names (apiOpenAPISecurityOK); a document scheme name never reaches the export.
 func apiOpenAPIWalk(t *testing.T, v any, path string) {
 	t.Helper()
 	switch n := v.(type) {
 	case map[string]any:
 		for k, child := range n {
 			switch k {
-			case "example", "examples", "$ref", "externalDocs", "externalValue", "callbacks", "links", "webhooks", "enum", "const", "security", "securitySchemes":
+			case "security", "securitySchemes":
+				if !apiOpenAPISecurityOK(child) {
+					t.Fatalf("%s holds %q with a name that is not synthetic: %v", path, k, child)
+				}
+				continue
+			case "example", "examples", "$ref", "externalDocs", "externalValue", "callbacks", "links", "webhooks", "enum", "const":
 				t.Fatalf("%s holds %q", path, k)
 			case "default":
 				if !strings.HasSuffix(path, ".responses") {
@@ -356,6 +363,31 @@ func apiOpenAPIWalk(t *testing.T, v any, path string) {
 			apiOpenAPIWalk(t, child, path+"[]")
 		}
 	}
+}
+
+// apiOpenAPISecurityOK reports whether a security list or securitySchemes map names only synthetic artex_ schemes.
+func apiOpenAPISecurityOK(v any) bool {
+	names := func(m map[string]any) bool {
+		for name := range m {
+			if !strings.HasPrefix(name, "artex_") {
+				return false
+			}
+		}
+		return true
+	}
+	switch n := v.(type) {
+	case map[string]any:
+		return names(n)
+	case []any:
+		for _, r := range n {
+			m, ok := r.(map[string]any)
+			if !ok || !names(m) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func TestASMAPIInventoryOpenAPIExport(t *testing.T) {
@@ -568,7 +600,7 @@ func TestAPIInventoryCanonicalClaims(t *testing.T) {
 	none := `{"status":"not_exported","conflict":false,"claims":[]}`
 	// The format, the presence flags and the integer bounds (schema version 3): every bound name has a slot, by name.
 	flag := func(v string) string {
-		return `{"status":"claimed","conflict":false,"claims":[{"value":"` + v + `","provenance":"documented","confidence":"high","source_id":"import-x","revision_id":"d2"}]}`
+		return `{"status":"claimed","conflict":false,"claims":[{"value":"` + v + `","provenance":"documented","confidence":"high","source_id":"import-x","provenance_kind":"documented-imported","revision_id":"d2"}]}`
 	}
 	noFlags := `,"deprecated":` + none + `,"read_only":` + none + `,"write_only":` + none + `,"unique_items":` + none + `,"has_pattern":` + none +
 		`,"has_enum":` + none + `,"has_default":` + none
@@ -587,20 +619,20 @@ func TestAPIInventoryCanonicalClaims(t *testing.T) {
 	}
 	want := map[string]string{
 		p: `{"requiredness":"required",` +
-			`"type":{"status":"claimed","conflict":false,"claims":[{"value":"integer","provenance":"documented","confidence":"high","source_id":"import-x","revision_id":"d2"},` +
-			`{"value":"number","provenance":"observed","confidence":"high","source_id":"scan-a"},{"value":"number","provenance":"observed","confidence":"medium","source_id":"scan-b"}]},` +
-			`"requiredness_claims":{"status":"claimed","conflict":false,"claims":[{"value":"required","provenance":"documented","confidence":"high","source_id":"import-x","revision_id":"d2"}]},` +
-			`"media_type":{"status":"claimed","conflict":false,"claims":[{"value":"application/json","provenance":"documented","confidence":"high","source_id":"import-x","revision_id":"d2"},` +
-			`{"value":"application/json","provenance":"observed","confidence":"high","source_id":"scan-a"}]},` +
-			`"nullable":{"status":"claimed","conflict":false,"claims":[{"value":"nullable","provenance":"documented","confidence":"high","source_id":"import-x","revision_id":"d2"}]},` +
+			`"type":{"status":"claimed","conflict":false,"claims":[{"value":"integer","provenance":"documented","confidence":"high","source_id":"import-x","provenance_kind":"documented-imported","revision_id":"d2"},` +
+			`{"value":"number","provenance":"observed","confidence":"high","source_id":"scan-a","provenance_kind":"observed"},{"value":"number","provenance":"observed","confidence":"medium","source_id":"scan-b","provenance_kind":"observed"}]},` +
+			`"requiredness_claims":{"status":"claimed","conflict":false,"claims":[{"value":"required","provenance":"documented","confidence":"high","source_id":"import-x","provenance_kind":"documented-imported","revision_id":"d2"}]},` +
+			`"media_type":{"status":"claimed","conflict":false,"claims":[{"value":"application/json","provenance":"documented","confidence":"high","source_id":"import-x","provenance_kind":"documented-imported","revision_id":"d2"},` +
+			`{"value":"application/json","provenance":"observed","confidence":"high","source_id":"scan-a","provenance_kind":"observed"}]},` +
+			`"nullable":{"status":"claimed","conflict":false,"claims":[{"value":"nullable","provenance":"documented","confidence":"high","source_id":"import-x","provenance_kind":"documented-imported","revision_id":"d2"}]},` +
 			`"format":` + flag("int64") + `,"deprecated":` + none + `,"read_only":` + flag("read_only") + `,"write_only":` + none +
 			`,"unique_items":` + none + `,"has_pattern":` + flag("has_pattern") + `,"has_enum":` + none + `,"has_default":` + none +
 			bounds(map[string]string{"min_length": "min_length=3"}) + `}`,
 		q: `{"requiredness":"unknown",` +
-			`"type":{"status":"claimed","conflict":true,"claims":[{"value":"string","provenance":"documented","confidence":"high","source_id":"spec-a","revision_id":"a1"},` +
-			`{"value":"integer","provenance":"documented","confidence":"high","source_id":"spec-b","revision_id":"b1"}]},` +
-			`"requiredness_claims":{"status":"claimed","conflict":true,"claims":[{"value":"required","provenance":"documented","confidence":"high","source_id":"spec-a","revision_id":"a1"},` +
-			`{"value":"optional","provenance":"documented","confidence":"high","source_id":"spec-b","revision_id":"b1"}]},` +
+			`"type":{"status":"claimed","conflict":true,"claims":[{"value":"string","provenance":"documented","confidence":"high","source_id":"spec-a","provenance_kind":"unknown","revision_id":"a1"},` +
+			`{"value":"integer","provenance":"documented","confidence":"high","source_id":"spec-b","provenance_kind":"unknown","revision_id":"b1"}]},` +
+			`"requiredness_claims":{"status":"claimed","conflict":true,"claims":[{"value":"required","provenance":"documented","confidence":"high","source_id":"spec-a","provenance_kind":"unknown","revision_id":"a1"},` +
+			`{"value":"optional","provenance":"documented","confidence":"high","source_id":"spec-b","provenance_kind":"unknown","revision_id":"b1"}]},` +
 			`"media_type":` + none + `,"nullable":` + none + `,"format":` + none + noFlags + bounds(nil) + `}`,
 		r: `{"requiredness":"not_exported","type":` + none + `,"requiredness_claims":` + none + `,"media_type":` + none + `,"nullable":` + none +
 			`,"format":` + none + noFlags + bounds(nil) + `}`,

@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { PencilIcon, PlayIcon, PlusIcon, RadarIcon, Trash2Icon } from "lucide-react";
+import { PencilIcon, PlayIcon, PlusIcon, RadarIcon, Trash2Icon, TriangleAlertIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -16,7 +16,6 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
@@ -32,7 +31,7 @@ import {
   runStatus,
 } from "@/lib/asm";
 
-import { errMsg, RunStatusBadge, when } from "./_components/asm-bits";
+import { errMsg, RunStatusBadge, ToneBadge, when } from "./_components/asm-bits";
 import { ScheduleDetail } from "./_components/schedule-detail";
 import { ScheduleFormDialog } from "./_components/schedule-form-dialog";
 
@@ -188,7 +187,22 @@ export default function ASMSchedulesPage() {
                       className="cursor-pointer"
                       onClick={() => setSelected(s.id)}
                     >
-                      <TableCell className="font-medium">{s.name}</TableCell>
+                      <TableCell className="font-medium">
+                        {/* The row stays clickable; this native button makes the choice keyboard operable (Enter or
+                            Space) and announces the selected schedule with aria-current. */}
+                        <button
+                          type="button"
+                          aria-current={selected === s.id ? "true" : undefined}
+                          className="rounded-sm text-left underline-offset-4 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background aria-[current=true]:underline"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelected(s.id);
+                          }}
+                        >
+                          <span className="sr-only">Show runs of </span>
+                          {s.name}
+                        </button>
+                      </TableCell>
                       <TableCell className="text-xs">
                         <span className="font-mono">{s.cron}</span> {s.timezone}
                         <br />
@@ -200,9 +214,12 @@ export default function ASMSchedulesPage() {
                             {s.roe_id} until {dateInput(s.roe_valid_until)} UTC
                           </span>
                         ) : (
-                          <Badge variant="destructive" title="A run does not start without the full record">
-                            {gaps.join(", ")}
-                          </Badge>
+                          // The "bad" run tone (red text on a light red tint, >= 4.5:1 in both themes), an icon and the
+                          // words "run blocked": colour is never the only cue.
+                          <ToneBadge tone="bad" title="A run does not start without the full record">
+                            <TriangleAlertIcon aria-hidden className="size-3" />
+                            Run blocked: {gaps.join(", ")}
+                          </ToneBadge>
                         )}
                       </TableCell>
                       <TableCell className="text-xs">
