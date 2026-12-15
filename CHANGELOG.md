@@ -21,6 +21,13 @@ All notable changes to this project are documented in this file. The format is b
 - Provenance: `source_kind` stays `specification`. The documented-discovered source is `disc-<origin id>-<path digest>`
   with policy `asm-api-doc-discovery-v1` and `dsc-` revision ids, and it carries the run, the observation time and a
   content-derived evidence reference. Refetching the same document is a replay and changes nothing.
+- Readers see four provenance kinds: documented-discovered, documented-imported, observed and inferred. The kind is
+  derived from the server-built source id by `asm.APISourceProvenance` and is never stored; there is no migration. It
+  appears as `provenance_kind` in the read API (sources, revisions, observations), the canonical JSON (sources, latest
+  evidence, claims) and the CSV exports (`latest_provenance_kind`, the token only, never the source id). The OpenAPI
+  export carries it as `x-artex-source-kind` and the graph export as the node's `SourceKind`. The web inventory view
+  labels sources and observations with it. No source produces inferred facts yet, and an unrecognized source id is
+  `unknown`, never a documented kind.
 - Coverage: one attempt per pair, check `api_doc.<path digest>` on the observed endpoint key, with the detail `INGESTED`,
   `REPLAY`, `NOT_FOUND`, `ACCESS_DENIED`, `INVALID_DOCUMENT`, `TOO_LARGE`, `UNSUPPORTED_FORMAT`, `API_DOC_BUDGET`,
   `REDIRECT_*`, `ENDPOINT_CHANGED`, and so on. A window or tool budget that ends the executor records the pairs not yet

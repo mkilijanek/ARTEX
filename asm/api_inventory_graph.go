@@ -27,6 +27,8 @@ type APIProjectionOperation struct {
 	OriginID   string `json:",omitempty"`
 	SourceID   string
 	EvidenceID string
+	// SourceKind is the provenance kind of SourceID (APISourceProvenance), set by BuildAPIInventoryGraph; never input.
+	SourceKind string `json:",omitempty"`
 }
 
 // originOf is the origin node an operation hangs off: OriginID when it is set, otherwise the service ID.
@@ -41,6 +43,8 @@ type APIProjectionParameter struct {
 	Identity   APIParameterIdentity
 	SourceID   string
 	EvidenceID string
+	// SourceKind is the provenance kind of SourceID (APISourceProvenance), set by BuildAPIInventoryGraph; never input.
+	SourceKind string `json:",omitempty"`
 }
 
 type APIGraphNode struct {
@@ -113,6 +117,7 @@ func BuildAPIInventoryGraph(in APIProjectionInput, selectedOperation string) (AP
 		if _, exists := ops[id]; exists {
 			return APIInventoryGraph{}, apiProjectionError()
 		}
+		o.SourceKind = APISourceProvenance(o.SourceID)
 		ops[id] = o
 	}
 	for _, p := range in.Parameters {
@@ -129,6 +134,7 @@ func BuildAPIInventoryGraph(in APIProjectionInput, selectedOperation string) (AP
 		}
 		// Copy typed path, so callers cannot mutate the returned graph by modifying input.
 		p.Identity.BodyPath = append([]APIPathSegment{}, p.Identity.BodyPath...)
+		p.SourceKind = APISourceProvenance(p.SourceID)
 		params[id] = p
 	}
 	originFilter := ""

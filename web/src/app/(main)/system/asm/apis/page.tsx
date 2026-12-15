@@ -62,6 +62,7 @@ import {
   parseService,
   parseSource,
   provenance,
+  sourceKindLabel,
   revisionCoverage,
   scheduleIdParam,
   UNAVAILABLE_PAGE,
@@ -410,6 +411,7 @@ function OperationDetail({ scheduleId, opId, tz }: { scheduleId: number; opId: s
                   <TableHead>Source</TableHead>
                   <TableHead>Revision</TableHead>
                   <TableHead>Fact</TableHead>
+                  <TableHead>Source kind</TableHead>
                   <TableHead>Evidence</TableHead>
                   <TableHead>Observed</TableHead>
                 </TableRow>
@@ -420,6 +422,7 @@ function OperationDetail({ scheduleId, opId, tz }: { scheduleId: number; opId: s
                     <TableCell className="break-all font-mono text-xs">{o.source_id}</TableCell>
                     <TableCell className="break-all font-mono text-xs">{o.revision_id}</TableCell>
                     <TableCell className="text-xs">{o.fact_kind || <Unavailable what="fact" />}</TableCell>
+                    <TableCell className="text-xs">{sourceKindLabel(o.provenance_kind)}</TableCell>
                     <TableCell className="break-all font-mono text-xs">
                       {o.evidence_ref ?? <Unavailable what="reference" />}
                     </TableCell>
@@ -914,7 +917,12 @@ function ApisInner() {
                     >
                       {open ? <ChevronDownIcon className="size-4" /> : <ChevronRightIcon className="size-4" />}
                       <span className="break-all font-mono">{src.id}</span>
-                      <span className="text-muted-foreground text-xs">{src.kind || "kind unknown"}</span>
+                      <span
+                        className="text-muted-foreground text-xs"
+                        title={src.kind ? `stored as ${src.kind}` : undefined}
+                      >
+                        {sourceKindLabel(src.provenance_kind)}
+                      </span>
                       <span className="text-xs">{src.revisions} revisions</span>
                       <ToneBadge tone={cov2.tone} title="Coverage of the latest revision">
                         latest: {cov2.label}

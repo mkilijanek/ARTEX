@@ -956,11 +956,14 @@ type APIParameterRow struct {
 
 // APISourceRevisionRow is one entry of the revision ledger.
 type APISourceRevisionRow struct {
-	SourceID       string `json:"source_id"`
-	RevisionID     string `json:"revision_id"`
-	Seq            int64  `json:"seq"`
-	SourceKind     string `json:"source_kind"`
-	FactKind       string `json:"fact_kind"`
+	SourceID   string `json:"source_id"`
+	RevisionID string `json:"revision_id"`
+	Seq        int64  `json:"seq"`
+	SourceKind string `json:"source_kind"`
+	FactKind   string `json:"fact_kind"`
+	// ProvenanceKind is derived from SourceID (asm.APISourceProvenance), never stored: documented-discovered,
+	// documented-imported, observed or unknown.
+	ProvenanceKind string `json:"provenance_kind"`
 	ScopeRevision  string `json:"scope_revision"`
 	ParserRevision string `json:"parser_revision"`
 	PolicyRevision string `json:"policy_revision"`
@@ -1122,6 +1125,7 @@ FROM asm_api_source_revisions r `+apiBaselineJoin+` WHERE r.schedule_id = $1 AND
 			&v.BaselineCoverage, &v.BaselineDetailsPruned); err != nil {
 			return nil, 0, err
 		}
+		v.ProvenanceKind = asm.APISourceProvenance(v.SourceID)
 		rows = append(rows, v)
 	}
 	if err = r.Err(); err != nil {
@@ -1252,6 +1256,7 @@ GROUP BY service_id ORDER BY service_id LIMIT $3`, scheduleID, after, n+1)
 type APISourceRow struct {
 	ID               string `json:"id"`
 	Kind             string `json:"kind"`
+	ProvenanceKind   string `json:"provenance_kind"` // derived from ID (asm.APISourceProvenance), never stored
 	Revisions        int64  `json:"revisions"`
 	LatestRevisionID string `json:"latest_revision_id,omitempty"`
 	LatestCoverage   string `json:"latest_coverage,omitempty"`
@@ -1275,6 +1280,7 @@ WHERE s.schedule_id = $1 AND s.source_id > $2 ORDER BY s.source_id LIMIT $3`, sc
 		if err = r.Scan(&v.ID, &v.Kind, &v.Revisions, &v.LatestRevisionID, &v.LatestCoverage); err != nil {
 			return nil, "", err
 		}
+		v.ProvenanceKind = asm.APISourceProvenance(v.ID)
 		rows = append(rows, v)
 	}
 	if err = r.Err(); err != nil {
@@ -1373,6 +1379,7 @@ FROM asm_api_source_revisions r `+apiBaselineJoin+` WHERE r.schedule_id = $1 AND
 	if err != nil {
 		return nil, err
 	}
+	v.ProvenanceKind = asm.APISourceProvenance(v.SourceID)
 	return &v, nil
 }
 
@@ -1389,11 +1396,12 @@ func (d *DB) APISourceExists(ctx context.Context, scheduleID int64, sourceID str
 // APIObservationRow is one retained observation of an operation: which source revision listed it and the opaque reference
 // of the restricted evidence (never evidence content). Observations of revisions whose details were pruned are gone.
 type APIObservationRow struct {
-	SourceID    string    `json:"source_id"`
-	RevisionID  string    `json:"revision_id"`
-	FactKind    string    `json:"fact_kind"`
-	EvidenceRef string    `json:"evidence_ref,omitempty"`
-	ObservedAt  time.Time `json:"observed_at"`
+	SourceID       string    `json:"source_id"`
+	RevisionID     string    `json:"revision_id"`
+	FactKind       string    `json:"fact_kind"`
+	ProvenanceKind string    `json:"provenance_kind"` // derived from SourceID (asm.APISourceProvenance), never stored
+	EvidenceRef    string    `json:"evidence_ref,omitempty"`
+	ObservedAt     time.Time `json:"observed_at"`
 }
 
 // APIObservationCursor is the position after the last observation of a page.
@@ -1420,6 +1428,7 @@ WHERE schedule_id = $1 AND operation_id = $2 AND (source_id, revision_id) > ($3,
 		if err = r.Scan(&v.SourceID, &v.RevisionID, &v.FactKind, &v.EvidenceRef, &v.ObservedAt); err != nil {
 			return nil, nil, err
 		}
+		v.ProvenanceKind = asm.APISourceProvenance(v.SourceID)
 		rows = append(rows, v)
 	}
 	if err = r.Err(); err != nil {

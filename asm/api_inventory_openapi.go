@@ -201,7 +201,8 @@ func BuildAPIOpenAPI31WithClaims(in APIProjectionInput, originID string, fields 
 			continue
 		}
 		operation := map[string]any{"operationId": "artex_" + id, "x-artex-id": id,
-			"x-artex-source": c.node.Operation.SourceID, "x-artex-evidence": c.node.Operation.EvidenceID,
+			"x-artex-source": c.node.Operation.SourceID, "x-artex-source-kind": APISourceProvenance(c.node.Operation.SourceID),
+			"x-artex-evidence":       c.node.Operation.EvidenceID,
 			"x-artex-identity-kind":  c.node.Operation.Identity.Kind,
 			"x-artex-authentication": "unknown"}
 		parameters := []any{}
@@ -210,7 +211,8 @@ func BuildAPIOpenAPI31WithClaims(in APIProjectionInput, originID string, fields 
 		responses := map[string]any{}
 		for _, n := range params[id] {
 			p := n.Parameter.Identity
-			provenance := map[string]any{"x-artex-id": n.ID, "x-artex-source": n.Parameter.SourceID, "x-artex-evidence": n.Parameter.EvidenceID}
+			provenance := map[string]any{"x-artex-id": n.ID, "x-artex-source": n.Parameter.SourceID,
+				"x-artex-source-kind": APISourceProvenance(n.Parameter.SourceID), "x-artex-evidence": n.Parameter.EvidenceID}
 			if p.Direction == "request" && p.Location != "body" {
 				if p.Location == "header" {
 					switch strings.ToLower(p.Name) {
