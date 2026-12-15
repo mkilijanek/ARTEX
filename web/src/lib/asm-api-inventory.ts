@@ -66,6 +66,7 @@ export interface APIParameterRow {
 export interface APISourceRow {
   id: string;
   kind: string;
+  provenance_kind?: string; // derived from the source id: documented-discovered, documented-imported, observed, unknown
   revisions: number;
   latest_revision_id?: string;
   latest_coverage?: string;
@@ -78,6 +79,7 @@ export interface APISourceRevisionRow {
   seq: number;
   source_kind: string;
   fact_kind: string;
+  provenance_kind?: string;
   scope_revision: string;
   parser_revision: string;
   policy_revision: string;
@@ -96,6 +98,7 @@ export interface APIObservationRow {
   source_id: string;
   revision_id: string;
   fact_kind: string;
+  provenance_kind?: string;
   evidence_ref?: string;
   observed_at: string;
 }
@@ -434,6 +437,7 @@ export function parseSource(v: Record<string, unknown>): APISourceRow | null {
   return {
     id: v.id,
     kind: str(v.kind),
+    provenance_kind: optStr(v.provenance_kind),
     revisions: num(v.revisions),
     latest_revision_id: optStr(v.latest_revision_id),
     latest_coverage: optStr(v.latest_coverage),
@@ -448,6 +452,7 @@ export function parseRevision(v: Record<string, unknown>): APISourceRevisionRow 
     seq: num(v.seq),
     source_kind: str(v.source_kind),
     fact_kind: str(v.fact_kind),
+    provenance_kind: optStr(v.provenance_kind),
     scope_revision: str(v.scope_revision),
     parser_revision: str(v.parser_revision),
     policy_revision: str(v.policy_revision),
@@ -468,6 +473,7 @@ export function parseObservation(v: Record<string, unknown>): APIObservationRow 
     source_id: v.source_id,
     revision_id: v.revision_id,
     fact_kind: str(v.fact_kind),
+    provenance_kind: optStr(v.provenance_kind),
     evidence_ref: optStr(v.evidence_ref),
     observed_at: str(v.observed_at),
   };
@@ -578,6 +584,19 @@ export function provenance(row: {
   if (d) return "declared";
   if (o) return "observed";
   return "unknown";
+}
+
+// Source kinds (#463, owner decision on #322): the server derives them from the source id. A discovered document is
+// "documented (discovered)", never shown as an imported one; anything the server does not name is "kind unknown".
+export const SOURCE_KIND_LABEL: Record<string, string> = {
+  "documented-discovered": "documented (discovered)",
+  "documented-imported": "documented (imported)",
+  observed: "observed",
+  inferred: "inferred",
+};
+
+export function sourceKindLabel(kind: string | undefined): string {
+  return kind && Object.hasOwn(SOURCE_KIND_LABEL, kind) ? SOURCE_KIND_LABEL[kind] : "kind unknown";
 }
 
 export const PROVENANCE_LABEL: Record<Provenance, string> = {

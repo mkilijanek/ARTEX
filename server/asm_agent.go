@@ -179,8 +179,9 @@ type asmRuntime struct {
 	bannerTimeout  time.Duration                                                     // 0: asmBannerTimeout
 	settleGrace    time.Duration                                                     // 0: asmSettleGrace
 	breakers       map[int64]*asm.Breaker
-	recordObs      asmObsWriter // nil: db.RecordASMObservation (asm_observe.go)
-	recordCov      asmCovWriter // nil: db.RecordASMCoverage (asm_coverage.go)
+	recordObs      asmObsWriter      // nil: db.RecordASMObservation (asm_observe.go)
+	recordCov      asmCovWriter      // nil: db.RecordASMCoverage (asm_coverage.go)
+	apiDoc         *asm.APIDocBudget // nil: asm.DefaultAPIDocBudget (declared-metadata discovery, asm_api_doc.go)
 
 	mu        sync.Mutex
 	limiters  map[int64]*asm.Limiter

@@ -34,6 +34,8 @@ import {
   provenance,
   revisionCoverage,
   scheduleIdParam,
+  parseSource,
+  sourceKindLabel,
   serviceKey,
   treeFocusKey,
   treeKeyAction,
@@ -497,14 +499,10 @@ test("export paths: every format for the schedule, a service and an operation, i
       filename: `${name}_origin_${ORIGIN.slice(0, 16)}_openapi.json`,
     });
   }
-  assert.deepEqual([...API_INV_EXPORT_FORMATS], [
-    "api_inventory.json",
-    "openapi.json",
-    "graph.json",
-    "graph.svg",
-    "api_operations.csv",
-    "api_parameters.csv",
-  ]);
+  assert.deepEqual(
+    [...API_INV_EXPORT_FORMATS],
+    ["api_inventory.json", "openapi.json", "graph.json", "graph.svg", "api_operations.csv", "api_parameters.csv"],
+  );
   assert.equal(apiInvExportTarget(7, "graph.csv", { kind: "schedule" }), null);
   assert.equal(apiInvExportTarget(7, "api_operations.CSV", { kind: "schedule" }), null);
   assert.equal(apiInvExportTarget(7, "graph.html", { kind: "schedule" }), null);
@@ -601,6 +599,37 @@ test("the page saves exports as files: no inline SVG, no frame or image of an ex
   assert.doesNotMatch(page, /dangerouslySetInnerHTML|innerHTML|outerHTML|insertAdjacentHTML|createContextualFragment/);
   assert.doesNotMatch(page, /\bfetch\(/);
   assert.match(page, /save\(downloadBlob\(blob\), filename\)/);
+});
+
+test("source kinds: a discovered document is documented (discovered), never imported", () => {
+  const src = parseSource({
+    id: "disc-o-p",
+    kind: "specification",
+    provenance_kind: "documented-discovered",
+    revisions: 1,
+  });
+  assert.equal(src.provenance_kind, "documented-discovered");
+  assert.equal(sourceKindLabel(src.provenance_kind), "documented (discovered)");
+  assert.equal(
+    sourceKindLabel(
+      parseSource({ id: "import-o", kind: "specification", provenance_kind: "documented-imported" }).provenance_kind,
+    ),
+    "documented (imported)",
+  );
+  const obs = parseObservation({
+    source_id: "scan-o",
+    revision_id: "r",
+    fact_kind: "observed",
+    provenance_kind: "observed",
+    observed_at: "2026-12-01T10:00:00Z",
+  });
+  assert.equal(sourceKindLabel(obs.provenance_kind), "observed");
+  const rev = parseRevision({ source_id: "disc-o-p", revision_id: "r", provenance_kind: "documented-discovered" });
+  assert.equal(rev.provenance_kind, "documented-discovered");
+  // A missing or unrecognised kind is unknown: never documented and never imported by default.
+  assert.equal(sourceKindLabel(parseSource({ id: "spec-1", kind: "specification" }).provenance_kind), "kind unknown");
+  assert.equal(sourceKindLabel("documented"), "kind unknown");
+  assert.equal(sourceKindLabel("toString"), "kind unknown");
 });
 
 // The keyboard tree (#282: a keyboard-accessible alternative to the graph): the WAI-ARIA tree view pattern over the

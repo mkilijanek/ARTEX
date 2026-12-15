@@ -263,9 +263,10 @@ func TestASMAPIInventoryCorrelationAmbiguous(t *testing.T) {
 		om[0].(map[string]any)["id"] != scan || om[0].(map[string]any)["reason"] != asm.APICorrelationAmbiguousTemplate {
 		t.Fatalf("ambiguous graph edges %v omissions %v", edges, om)
 	}
-	_, rows := apiCSVParse(t, f.get(t, base+"/api_operations.csv").Body.String(), apiCSVOperationColumns)
+	h, rows := apiCSVParse(t, f.get(t, base+"/api_operations.csv").Body.String(), apiCSVOperationColumns)
+	col := apiCSVIndex(h)["correlated_operation_ids"]
 	for _, r := range rows {
-		if r[len(r)-1] != "" {
+		if r[col] != "" {
 			t.Errorf("ambiguous csv row %v", r)
 		}
 	}

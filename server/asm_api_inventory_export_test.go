@@ -600,7 +600,7 @@ func TestAPIInventoryCanonicalClaims(t *testing.T) {
 	none := `{"status":"not_exported","conflict":false,"claims":[]}`
 	// The format, the presence flags and the integer bounds (schema version 3): every bound name has a slot, by name.
 	flag := func(v string) string {
-		return `{"status":"claimed","conflict":false,"claims":[{"value":"` + v + `","provenance":"documented","confidence":"high","source_id":"import-x","revision_id":"d2"}]}`
+		return `{"status":"claimed","conflict":false,"claims":[{"value":"` + v + `","provenance":"documented","confidence":"high","source_id":"import-x","provenance_kind":"documented-imported","revision_id":"d2"}]}`
 	}
 	noFlags := `,"deprecated":` + none + `,"read_only":` + none + `,"write_only":` + none + `,"unique_items":` + none + `,"has_pattern":` + none +
 		`,"has_enum":` + none + `,"has_default":` + none
@@ -619,20 +619,20 @@ func TestAPIInventoryCanonicalClaims(t *testing.T) {
 	}
 	want := map[string]string{
 		p: `{"requiredness":"required",` +
-			`"type":{"status":"claimed","conflict":false,"claims":[{"value":"integer","provenance":"documented","confidence":"high","source_id":"import-x","revision_id":"d2"},` +
-			`{"value":"number","provenance":"observed","confidence":"high","source_id":"scan-a"},{"value":"number","provenance":"observed","confidence":"medium","source_id":"scan-b"}]},` +
-			`"requiredness_claims":{"status":"claimed","conflict":false,"claims":[{"value":"required","provenance":"documented","confidence":"high","source_id":"import-x","revision_id":"d2"}]},` +
-			`"media_type":{"status":"claimed","conflict":false,"claims":[{"value":"application/json","provenance":"documented","confidence":"high","source_id":"import-x","revision_id":"d2"},` +
-			`{"value":"application/json","provenance":"observed","confidence":"high","source_id":"scan-a"}]},` +
-			`"nullable":{"status":"claimed","conflict":false,"claims":[{"value":"nullable","provenance":"documented","confidence":"high","source_id":"import-x","revision_id":"d2"}]},` +
+			`"type":{"status":"claimed","conflict":false,"claims":[{"value":"integer","provenance":"documented","confidence":"high","source_id":"import-x","provenance_kind":"documented-imported","revision_id":"d2"},` +
+			`{"value":"number","provenance":"observed","confidence":"high","source_id":"scan-a","provenance_kind":"observed"},{"value":"number","provenance":"observed","confidence":"medium","source_id":"scan-b","provenance_kind":"observed"}]},` +
+			`"requiredness_claims":{"status":"claimed","conflict":false,"claims":[{"value":"required","provenance":"documented","confidence":"high","source_id":"import-x","provenance_kind":"documented-imported","revision_id":"d2"}]},` +
+			`"media_type":{"status":"claimed","conflict":false,"claims":[{"value":"application/json","provenance":"documented","confidence":"high","source_id":"import-x","provenance_kind":"documented-imported","revision_id":"d2"},` +
+			`{"value":"application/json","provenance":"observed","confidence":"high","source_id":"scan-a","provenance_kind":"observed"}]},` +
+			`"nullable":{"status":"claimed","conflict":false,"claims":[{"value":"nullable","provenance":"documented","confidence":"high","source_id":"import-x","provenance_kind":"documented-imported","revision_id":"d2"}]},` +
 			`"format":` + flag("int64") + `,"deprecated":` + none + `,"read_only":` + flag("read_only") + `,"write_only":` + none +
 			`,"unique_items":` + none + `,"has_pattern":` + flag("has_pattern") + `,"has_enum":` + none + `,"has_default":` + none +
 			bounds(map[string]string{"min_length": "min_length=3"}) + `}`,
 		q: `{"requiredness":"unknown",` +
-			`"type":{"status":"claimed","conflict":true,"claims":[{"value":"string","provenance":"documented","confidence":"high","source_id":"spec-a","revision_id":"a1"},` +
-			`{"value":"integer","provenance":"documented","confidence":"high","source_id":"spec-b","revision_id":"b1"}]},` +
-			`"requiredness_claims":{"status":"claimed","conflict":true,"claims":[{"value":"required","provenance":"documented","confidence":"high","source_id":"spec-a","revision_id":"a1"},` +
-			`{"value":"optional","provenance":"documented","confidence":"high","source_id":"spec-b","revision_id":"b1"}]},` +
+			`"type":{"status":"claimed","conflict":true,"claims":[{"value":"string","provenance":"documented","confidence":"high","source_id":"spec-a","provenance_kind":"unknown","revision_id":"a1"},` +
+			`{"value":"integer","provenance":"documented","confidence":"high","source_id":"spec-b","provenance_kind":"unknown","revision_id":"b1"}]},` +
+			`"requiredness_claims":{"status":"claimed","conflict":true,"claims":[{"value":"required","provenance":"documented","confidence":"high","source_id":"spec-a","provenance_kind":"unknown","revision_id":"a1"},` +
+			`{"value":"optional","provenance":"documented","confidence":"high","source_id":"spec-b","provenance_kind":"unknown","revision_id":"b1"}]},` +
 			`"media_type":` + none + `,"nullable":` + none + `,"format":` + none + noFlags + bounds(nil) + `}`,
 		r: `{"requiredness":"not_exported","type":` + none + `,"requiredness_claims":` + none + `,"media_type":` + none + `,"nullable":` + none +
 			`,"format":` + none + noFlags + bounds(nil) + `}`,
