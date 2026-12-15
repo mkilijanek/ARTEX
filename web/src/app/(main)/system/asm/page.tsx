@@ -2,6 +2,8 @@
 
 import * as React from "react";
 
+import { useSearchParams } from "next/navigation";
+
 import { PencilIcon, PlayIcon, PlusIcon, RadarIcon, Trash2Icon, TriangleAlertIcon } from "lucide-react";
 import { toast } from "sonner";
 
@@ -30,12 +32,13 @@ import {
   enableFailure,
   runStatus,
 } from "@/lib/asm";
+import { scheduleIdParam } from "@/lib/asm-api-inventory";
 
 import { errMsg, RunStatusBadge, ToneBadge, when } from "./_components/asm-bits";
 import { ScheduleDetail } from "./_components/schedule-detail";
 import { ScheduleFormDialog } from "./_components/schedule-form-dialog";
 
-export default function ASMSchedulesPage() {
+function SchedulesInner() {
   const [schedules, setSchedules] = React.useState<ASMSchedule[] | null>(null);
   const [lastRuns, setLastRuns] = React.useState<Record<number, ASMRun | null>>({});
   const [error, setError] = React.useState("");
@@ -112,6 +115,16 @@ export default function ASMSchedulesPage() {
       toast.error(`Delete failed: ${errMsg(e)}`);
     }
   };
+
+  // ?schedule=<id> (the Runs section link, #514) selects that schedule once the list holds it; /system/asm alone is
+  // unchanged.
+  const wanted = scheduleIdParam(useSearchParams().get("schedule"));
+  const picked = React.useRef(0);
+  React.useEffect(() => {
+    if (!wanted || picked.current === wanted || !schedules?.some((s) => s.id === wanted)) return;
+    picked.current = wanted;
+    setSelected(wanted);
+  }, [wanted, schedules]);
 
   const current = schedules?.find((s) => s.id === selected) ?? null;
 
@@ -342,5 +355,14 @@ export default function ASMSchedulesPage() {
         </AlertDialogContent>
       </AlertDialog>
     </div>
+  );
+}
+
+// useSearchParams must sit under a Suspense boundary for static export.
+export default function ASMSchedulesPage() {
+  return (
+    <React.Suspense fallback={null}>
+      <SchedulesInner />
+    </React.Suspense>
   );
 }

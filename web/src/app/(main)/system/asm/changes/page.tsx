@@ -38,6 +38,7 @@ import {
 import { scheduleIdParam } from "@/lib/asm-api-inventory";
 
 import { errMsg, RunStatusBadge, when } from "../_components/asm-bits";
+import { ASMSections } from "../_components/asm-sections";
 
 // Links in table cells are at least 24 px high (WCAG 2.2 target size).
 const LINK = "inline-flex min-h-6 items-center text-primary underline-offset-4 hover:underline";
@@ -182,6 +183,8 @@ function ChangesInner() {
           </p>
         </div>
       </div>
+
+      <ASMSections scheduleId={scheduleId} current="changes" runs={runs} />
 
       {error ? (
         <Alert variant="destructive">

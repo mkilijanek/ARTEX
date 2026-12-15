@@ -105,8 +105,10 @@ import {
   UNAVAILABLE_PAGE,
   visibleTreeRows,
 } from "@/lib/asm-api-inventory";
+import type { staleness } from "@/lib/asm-cadence";
 
 import { ToneBadge, when } from "../_components/asm-bits";
+import { ASMSections } from "../_components/asm-sections";
 
 // ---- one paginated list (cursor kept per list and parent; "Load more" is explicit, never a loop) ----
 
@@ -222,6 +224,35 @@ function Seen({ first, last, tz }: { first?: string; last?: string; tz: string }
   );
 }
 
+// The schedule whose cadence decides staleness (#514); null until it is loaded, so nothing is labelled stale before.
+// The cron evaluator is loaded on demand (code splitting): the page's first load does not carry it.
+const CadenceContext = React.createContext<{
+  schedule: Pick<ASMSchedule, "cron" | "timezone">;
+  staleness: typeof staleness;
+} | null>(null);
+
+// StaleNote labels an observation older than the schedule's cadence "stale since <date>"; a fresh one gets no label and
+// one that cannot be judged says so. It never says removed: only a run's diff records a removal.
+function StaleNote({ last, tz }: { last?: string; tz: string }) {
+  const ctx = React.useContext(CadenceContext);
+  if (!ctx) return null;
+  const cadence = ctx.schedule;
+  const s = ctx.staleness(last, cadence, Date.now());
+  if (s.state === "fresh") return null;
+  if (s.state === "unknown") return <div className="text-muted-foreground">staleness unknown: {s.reason}</div>;
+  const hours = Math.round(s.periodMs / 3_600_000);
+  return (
+    <div>
+      <ToneBadge
+        tone="warn"
+        title={`Last observed more than one schedule cadence (${hours} h, from cron ${cadence.cron}) ago`}
+      >
+        stale since {when(s.since, tz)}
+      </ToneBadge>
+    </div>
+  );
+}
+
 function ProvenanceCell({ row, tz }: { row: APIOperationRow | APIParameterRow; tz: string }) {
   const p = provenance(row);
   return (
@@ -235,6 +266,7 @@ function ProvenanceCell({ row, tz }: { row: APIOperationRow | APIParameterRow; t
       {row.observed_first_at || row.observed_last_at ? (
         <div>
           observed: <Seen first={row.observed_first_at} last={row.observed_last_at} tz={tz} />
+          <StaleNote last={row.observed_last_at} tz={tz} />
         </div>
       ) : null}
     </div>
@@ -1455,6 +1487,20 @@ function ApisInner() {
   const sources = useInvList<APISourceRow>(fSources, parseSource);
 
   const tz = schedule?.timezone ?? "";
+  const [staleFn, setStaleFn] = React.useState<typeof staleness | null>(null);
+  React.useEffect(() => {
+    let live = true;
+    void import("@/lib/asm-cadence").then((m) => {
+      if (live) setStaleFn(() => m.staleness);
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
+  const cadence = React.useMemo(
+    () => (schedule && staleFn ? { schedule, staleness: staleFn } : null),
+    [schedule, staleFn],
+  );
   const tree = React.useMemo(
     () => buildServiceTree(services.list?.items ?? [], ops.list?.items ?? [], origins.list?.items ?? []),
     [services.list, ops.list, origins.list],
@@ -1490,215 +1536,221 @@ function ApisInner() {
   if (!scheduleId) return <p className="text-sm">No schedule selected.</p>;
 
   return (
-    <div className="space-y-4">
-      <div className="flex items-center gap-3">
-        <Button asChild variant="ghost" size="icon" aria-label="Back to schedules">
-          <Link href="/system/asm">
-            <ArrowLeftIcon className="size-4" />
-            <span className="sr-only">Back to schedules</span>
-          </Link>
-        </Button>
-        <div>
-          <h1 className="font-semibold text-xl tracking-tight">
-            API inventory{schedule ? ` of ${schedule.name}` : ` of schedule #${scheduleId}`}
-          </h1>
-          <p className="text-muted-foreground text-sm">
-            Read-only view of the stored API inventory of this schedule: services, origins, operations and parameters
-            with their provenance and coverage. No request is sent to any target from this page.
-          </p>
+    <CadenceContext.Provider value={cadence}>
+      <div className="space-y-4">
+        <div className="flex items-center gap-3">
+          <Button asChild variant="ghost" size="icon" aria-label="Back to schedules">
+            <Link href="/system/asm">
+              <ArrowLeftIcon className="size-4" />
+              <span className="sr-only">Back to schedules</span>
+            </Link>
+          </Button>
+          <div>
+            <h1 className="font-semibold text-xl tracking-tight">
+              API inventory{schedule ? ` of ${schedule.name}` : ` of schedule #${scheduleId}`}
+            </h1>
+            <p className="text-muted-foreground text-sm">
+              Read-only view of the stored API inventory of this schedule: services, origins, operations and parameters
+              with their provenance and coverage. No request is sent to any target from this page.
+            </p>
+          </div>
         </div>
-      </div>
 
-      {scheduleError ? <ErrorBox error={scheduleError} /> : null}
+        <ASMSections scheduleId={scheduleId} current="inventory" />
 
-      {ok ? (
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              Coverage {cov ? <ToneBadge tone={cov.tone}>{cov.label}</ToneBadge> : null}
-            </CardTitle>
-            <CardDescription>{cov ? cov.detail : "Loading..."}</CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-3 text-sm">
-            {envelope ? (
-              <p>
-                Stored: {envelope.coverage.operations} operations, {envelope.coverage.parameters} parameters (server
-                counts).
-              </p>
-            ) : null}
-            <section aria-label="Exports of the whole schedule" className="space-y-1">
-              <h2 className="font-medium">Export the whole schedule</h2>
-              <p className="text-muted-foreground text-xs">
-                Canonical JSON, OpenAPI 3.1 and the SVG drawing are whole or refused (too large: select a service or an
-                operation). The graph JSON may be cut at its bounds and says so. Files are saved, not shown.
-              </p>
-              <ExportActions
-                scheduleId={scheduleId}
-                sel={{ kind: "schedule" }}
-                what="the whole schedule"
-                openapi={{ origin: null, reason: OPENAPI_PICK_ORIGIN }}
-              />
-            </section>
-          </CardContent>
-        </Card>
-      ) : null}
+        {scheduleError ? <ErrorBox error={scheduleError} /> : null}
 
-      {ok ? (
-        <div className="grid gap-4 lg:grid-cols-2">
+        {ok ? (
           <Card>
             <CardHeader>
-              <CardTitle className="text-base">Services and operations</CardTitle>
+              <CardTitle className="flex items-center gap-2 text-base">
+                Coverage {cov ? <ToneBadge tone={cov.tone}>{cov.label}</ToneBadge> : null}
+              </CardTitle>
+              <CardDescription>{cov ? cov.detail : "Loading..."}</CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3 text-sm">
+              {envelope ? (
+                <p>
+                  Stored: {envelope.coverage.operations} operations, {envelope.coverage.parameters} parameters (server
+                  counts).
+                </p>
+              ) : null}
+              <section aria-label="Exports of the whole schedule" className="space-y-1">
+                <h2 className="font-medium">Export the whole schedule</h2>
+                <p className="text-muted-foreground text-xs">
+                  Canonical JSON, OpenAPI 3.1 and the SVG drawing are whole or refused (too large: select a service or
+                  an operation). The graph JSON may be cut at its bounds and says so. Files are saved, not shown.
+                </p>
+                <ExportActions
+                  scheduleId={scheduleId}
+                  sel={{ kind: "schedule" }}
+                  what="the whole schedule"
+                  openapi={{ origin: null, reason: OPENAPI_PICK_ORIGIN }}
+                />
+              </section>
+            </CardContent>
+          </Card>
+        ) : null}
+
+        {ok ? (
+          <div className="grid gap-4 lg:grid-cols-2">
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-base">Services and operations</CardTitle>
+                <CardDescription>
+                  Service, then origin, then method and URI template. Operations:{" "}
+                  {ops.list
+                    ? loadedOf(ops.list.items.length, envelope?.coverage.operations ?? null, opsMore)
+                    : "loading"}
+                  .
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="text-sm">
+                {services.error ? <ErrorBox error={services.error} onRetry={services.reload} /> : null}
+                {ops.error && !services.error ? <ErrorBox error={ops.error} onRetry={ops.reload} /> : null}
+                {services.list && ops.list && tree.length === 0 ? (
+                  <p className="text-muted-foreground">
+                    No API operation stored for this schedule. Coverage is {cov?.label.toLowerCase() ?? "unknown"}, so
+                    this does not mean the targets expose no API.
+                  </p>
+                ) : null}
+                <ServiceTree
+                  scheduleId={scheduleId}
+                  tree={tree}
+                  opsMore={opsMore}
+                  expanded={expanded}
+                  setExpanded={setExpanded}
+                  selectedOp={selectedOp}
+                  onSelect={select}
+                  reveal={reveal}
+                />
+                <ListFooter s={services} noun="services" />
+                <ListFooter s={ops} noun="operations" />
+              </CardContent>
+            </Card>
+
+            {selectedOp ? (
+              <OperationDetail
+                key={selectedOp}
+                scheduleId={scheduleId}
+                opId={selectedOp}
+                tz={tz}
+                opNames={opNames}
+                onFollow={follow}
+                focusOnMount={focusDetail}
+              />
+            ) : (
+              <Card>
+                <CardHeader>
+                  <CardTitle className="text-base">Operation</CardTitle>
+                  <CardDescription>Select an operation in the tree for its parameters and evidence.</CardDescription>
+                </CardHeader>
+              </Card>
+            )}
+          </div>
+        ) : null}
+
+        {ok ? (
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-base">Origins</CardTitle>
+              <CardDescription>Application origins as stored. They are text here, not links.</CardDescription>
+            </CardHeader>
+            <CardContent>
+              {origins.list && origins.list.items.length === 0 ? (
+                <p className="text-muted-foreground text-sm">No origin stored.</p>
+              ) : null}
+              {origins.list && origins.list.items.length > 0 ? (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Origin</TableHead>
+                      <TableHead>Virtual host</TableHead>
+                      <TableHead>First / last seen</TableHead>
+                      <TableHead>Export (whole schedule)</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {origins.list.items.map((o) => (
+                      <TableRow key={o.id}>
+                        <TableCell className="break-all font-mono text-xs">{originLabel(o)}</TableCell>
+                        <TableCell className="break-all font-mono text-xs">{o.vhost ?? "-"}</TableCell>
+                        <TableCell className="text-xs">
+                          <Seen first={o.first_seen_at} last={o.last_seen_at} tz={tz} />
+                        </TableCell>
+                        <TableCell>
+                          {isDigestId(o.id) ? (
+                            <OpenAPIOriginExport
+                              scheduleId={scheduleId}
+                              sel={{ kind: "schedule" }}
+                              originId={o.id}
+                              what={`origin ${originLabel(o)}`}
+                            />
+                          ) : (
+                            <Unavailable what="Export (invalid origin id)" />
+                          )}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              ) : null}
+              <ListFooter s={origins} noun="origins" />
+            </CardContent>
+          </Card>
+        ) : null}
+
+        {ok ? (
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-base">Sources and revision changes</CardTitle>
               <CardDescription>
-                Service, then origin, then method and URI template. Operations:{" "}
-                {ops.list ? loadedOf(ops.list.items.length, envelope?.coverage.operations ?? null, opsMore) : "loading"}
-                .
+                Each source (a specification or an observation) with its revisions, the coverage each revision reported
+                and the changes recorded against the previous one.
               </CardDescription>
             </CardHeader>
             <CardContent className="text-sm">
-              {services.error ? <ErrorBox error={services.error} onRetry={services.reload} /> : null}
-              {ops.error && !services.error ? <ErrorBox error={ops.error} onRetry={ops.reload} /> : null}
-              {services.list && ops.list && tree.length === 0 ? (
-                <p className="text-muted-foreground">
-                  No API operation stored for this schedule. Coverage is {cov?.label.toLowerCase() ?? "unknown"}, so
-                  this does not mean the targets expose no API.
-                </p>
+              {sources.list && sources.list.items.length === 0 ? (
+                <p className="text-muted-foreground">No source recorded.</p>
               ) : null}
-              <ServiceTree
-                scheduleId={scheduleId}
-                tree={tree}
-                opsMore={opsMore}
-                expanded={expanded}
-                setExpanded={setExpanded}
-                selectedOp={selectedOp}
-                onSelect={select}
-                reveal={reveal}
-              />
-              <ListFooter s={services} noun="services" />
-              <ListFooter s={ops} noun="operations" />
+              <ul aria-label="API sources" className="space-y-1">
+                {(sources.list?.items ?? []).map((src) => {
+                  const cov2 = revisionCoverage(src.latest_coverage);
+                  const open = openSource === src.id;
+                  return (
+                    <li key={src.id}>
+                      <button
+                        type="button"
+                        aria-expanded={open}
+                        className="flex flex-wrap items-center gap-2 text-left"
+                        onClick={() => setOpenSource(open ? null : src.id)}
+                      >
+                        {open ? <ChevronDownIcon className="size-4" /> : <ChevronRightIcon className="size-4" />}
+                        <span className="break-all font-mono">{src.id}</span>
+                        <span
+                          className="text-muted-foreground text-xs"
+                          title={src.kind ? `stored as ${src.kind}` : undefined}
+                        >
+                          {sourceKindLabel(src.provenance_kind)}
+                        </span>
+                        <span className="text-xs">{src.revisions} revisions</span>
+                        <ToneBadge tone={cov2.tone} title="Coverage of the latest revision">
+                          latest: {cov2.label}
+                        </ToneBadge>
+                      </button>
+                      {open ? (
+                        <SourceRevisions scheduleId={scheduleId} source={src.id} tz={tz} opNames={opNames} />
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ul>
+              <ListFooter s={sources} noun="sources" />
             </CardContent>
           </Card>
-
-          {selectedOp ? (
-            <OperationDetail
-              key={selectedOp}
-              scheduleId={scheduleId}
-              opId={selectedOp}
-              tz={tz}
-              opNames={opNames}
-              onFollow={follow}
-              focusOnMount={focusDetail}
-            />
-          ) : (
-            <Card>
-              <CardHeader>
-                <CardTitle className="text-base">Operation</CardTitle>
-                <CardDescription>Select an operation in the tree for its parameters and evidence.</CardDescription>
-              </CardHeader>
-            </Card>
-          )}
-        </div>
-      ) : null}
-
-      {ok ? (
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Origins</CardTitle>
-            <CardDescription>Application origins as stored. They are text here, not links.</CardDescription>
-          </CardHeader>
-          <CardContent>
-            {origins.list && origins.list.items.length === 0 ? (
-              <p className="text-muted-foreground text-sm">No origin stored.</p>
-            ) : null}
-            {origins.list && origins.list.items.length > 0 ? (
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Origin</TableHead>
-                    <TableHead>Virtual host</TableHead>
-                    <TableHead>First / last seen</TableHead>
-                    <TableHead>Export (whole schedule)</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {origins.list.items.map((o) => (
-                    <TableRow key={o.id}>
-                      <TableCell className="break-all font-mono text-xs">{originLabel(o)}</TableCell>
-                      <TableCell className="break-all font-mono text-xs">{o.vhost ?? "-"}</TableCell>
-                      <TableCell className="text-xs">
-                        <Seen first={o.first_seen_at} last={o.last_seen_at} tz={tz} />
-                      </TableCell>
-                      <TableCell>
-                        {isDigestId(o.id) ? (
-                          <OpenAPIOriginExport
-                            scheduleId={scheduleId}
-                            sel={{ kind: "schedule" }}
-                            originId={o.id}
-                            what={`origin ${originLabel(o)}`}
-                          />
-                        ) : (
-                          <Unavailable what="Export (invalid origin id)" />
-                        )}
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            ) : null}
-            <ListFooter s={origins} noun="origins" />
-          </CardContent>
-        </Card>
-      ) : null}
-
-      {ok ? (
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Sources and revision changes</CardTitle>
-            <CardDescription>
-              Each source (a specification or an observation) with its revisions, the coverage each revision reported
-              and the changes recorded against the previous one.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="text-sm">
-            {sources.list && sources.list.items.length === 0 ? (
-              <p className="text-muted-foreground">No source recorded.</p>
-            ) : null}
-            <ul aria-label="API sources" className="space-y-1">
-              {(sources.list?.items ?? []).map((src) => {
-                const cov2 = revisionCoverage(src.latest_coverage);
-                const open = openSource === src.id;
-                return (
-                  <li key={src.id}>
-                    <button
-                      type="button"
-                      aria-expanded={open}
-                      className="flex flex-wrap items-center gap-2 text-left"
-                      onClick={() => setOpenSource(open ? null : src.id)}
-                    >
-                      {open ? <ChevronDownIcon className="size-4" /> : <ChevronRightIcon className="size-4" />}
-                      <span className="break-all font-mono">{src.id}</span>
-                      <span
-                        className="text-muted-foreground text-xs"
-                        title={src.kind ? `stored as ${src.kind}` : undefined}
-                      >
-                        {sourceKindLabel(src.provenance_kind)}
-                      </span>
-                      <span className="text-xs">{src.revisions} revisions</span>
-                      <ToneBadge tone={cov2.tone} title="Coverage of the latest revision">
-                        latest: {cov2.label}
-                      </ToneBadge>
-                    </button>
-                    {open ? (
-                      <SourceRevisions scheduleId={scheduleId} source={src.id} tz={tz} opNames={opNames} />
-                    ) : null}
-                  </li>
-                );
-              })}
-            </ul>
-            <ListFooter s={sources} noun="sources" />
-          </CardContent>
-        </Card>
-      ) : null}
-    </div>
+        ) : null}
+      </div>
+    </CadenceContext.Provider>
   );
 }
 
