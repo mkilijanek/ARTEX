@@ -73,6 +73,7 @@ type apiInvPage struct {
 	Partial       bool                     `json:"partial"`
 	Coverage      db.APIInventoryCoverage  `json:"coverage"`
 	Operation     *db.APIOperationRow      `json:"operation,omitempty"`
+	Correlation   *apiOpCorrelation        `json:"correlation,omitempty"`
 	Revision      *db.APISourceRevisionRow `json:"revision,omitempty"`
 	ChangesStatus string                   `json:"changes_status,omitempty"`
 }
@@ -261,7 +262,12 @@ func (s *Server) apiInvGetOperation(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.apiInvListIn(w, r, pg, id, "observations", op.ID, &apiInvPage{Operation: op}, func(pg *db.DB, id int64, after string, limit int) (any, string, error) {
+	corr, err := apiLoadCorrelations(r.Context(), pg, id, db.APIProjectionSnapshot{}, false)
+	if err != nil {
+		apiInvFailure(w, err)
+		return
+	}
+	s.apiInvListIn(w, r, pg, id, "observations", op.ID, &apiInvPage{Operation: op, Correlation: corr.of(op.ID)}, func(pg *db.DB, id int64, after string, limit int) (any, string, error) {
 		var cur db.APIObservationCursor
 		if after != "" {
 			src, rev, found := strings.Cut(after, apiCursorSep2)
@@ -379,6 +385,11 @@ type apiGraphExport struct {
 	Coverage   db.APIInventoryCoverage `json:"coverage"`
 	Omitted    []apiOmission           `json:"omitted"`
 	Graph      asm.APIInventoryGraph   `json:"graph"`
+	// CorrelationOmissions are the operations of the selection that matched several declared operations, so carry no
+	// observed_as edge (#431); CorrelationUnavailable says why the schedule was not correlated at all. Both are absent
+	// when there is nothing to say, so a schedule without base-path origins exports the same bytes as before.
+	CorrelationOmissions   []asm.APICorrelationOmission `json:"correlation_omissions,omitempty"`
+	CorrelationUnavailable string                       `json:"correlation_unavailable,omitempty"`
 }
 
 type apiGraphBounds struct {
@@ -406,7 +417,7 @@ func (s *Server) apiInvGraph(w http.ResponseWriter, r *http.Request) {
 		Truncated: snap.OperationsTruncated || snap.ParametersTruncated,
 		Bounds: apiGraphBounds{MaxOperations: apiGraphMaxOperations, MaxParameters: apiGraphMaxParameters,
 			OperationsTruncated: snap.OperationsTruncated, ParametersTruncated: snap.ParametersTruncated},
-		Coverage: cov, Omitted: omitted, Graph: g}
+		Coverage: cov, Omitted: omitted, Graph: g, CorrelationOmissions: x.corr.omissionsIn(x.snap), CorrelationUnavailable: x.corr.unavailable}
 	h := w.Header()
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
@@ -423,6 +434,7 @@ type apiInvSelected struct {
 	coverage  db.APIInventoryCoverage
 	input     asm.APIProjectionInput
 	omitted   []apiOmission
+	corr      apiCorrelations
 }
 
 // apiInvLoadSelection resolves the schedule of the path and the selection of the query (?operation=<id>, ?service=<id> or
@@ -473,7 +485,13 @@ func (s *Server) apiInvLoadSelection(w http.ResponseWriter, r *http.Request, max
 		return apiInvSelected{}, false
 	}
 	in, omitted := apiProjectionInput(id, snap)
-	return apiInvSelected{pg: pg, schedule: id, selection: selection, snap: snap, coverage: cov, input: in, omitted: omitted}, true
+	corr, err := apiLoadCorrelations(r.Context(), pg, id, snap, len(selection) == 0)
+	if err != nil {
+		apiInvFailure(w, err)
+		return apiInvSelected{}, false
+	}
+	in.Correlations = corr.links
+	return apiInvSelected{pg: pg, schedule: id, selection: selection, snap: snap, coverage: cov, input: in, omitted: omitted, corr: corr}, true
 }
 
 // apiProjectionInput turns the stored snapshot into the projection input. Every key is recomputed from the stored
