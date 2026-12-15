@@ -48,7 +48,7 @@ func signalUpgraded(t *testing.T, label string) (*DB, *dbtest.Temp, *dbtest.Serv
 	t.Helper()
 	srv := dbtest.RequireServer(t)
 	tmp := dbtest.TempDatabase(t, srv, label)
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{sidecarMigration: nil, chatBridgeMigration: nil, interceptActorMigration: nil, asmMigration: nil, usersMigration: nil, chatBridgeApprovalsMigration: nil, assigneeMigration: nil, benchmarkMigration: nil, apiInventoryMigration: nil, schemaClaimsMigration: nil, partialReasonMigration: nil, assetInventoryMigration: nil, runCoverageMigration: nil, discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{sidecarMigration: nil, chatBridgeMigration: nil, interceptActorMigration: nil, asmMigration: nil, usersMigration: nil, chatBridgeApprovalsMigration: nil, assigneeMigration: nil, benchmarkMigration: nil, apiInventoryMigration: nil, schemaClaimsMigration: nil, partialReasonMigration: nil, assetInventoryMigration: nil, runCoverageMigration: nil, discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil}))
 	return startup(t, tmp.DSN), tmp, srv
 }
 

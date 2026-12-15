@@ -124,8 +124,18 @@ func (s *Server) apiInvOperationSchema(w http.ResponseWriter, r *http.Request) {
 		apiInvFailure(w, err)
 		return
 	}
+	// The correlation of the operation, read exactly as the canonical export of the same selection reads it (#431): the
+	// authority groups of the snapshot's origins, whole and bounded per group; none for a group without a base-path
+	// origin, so the header equals the export's entry.
+	corr, err := apiLoadCorrelations(ctx, pg, id, apiAuthorities(snap.Origins))
+	if err != nil {
+		apiInvFailure(w, err)
+		return
+	}
+	canonOp := apiCanonOperationOf(id, snap.Operations[0], origins, claims)
+	canonOp.Correlation = corr.of(canonOp.ID, canonOp.OriginID)
 	page := &apiInvPage{MaxBytes: apiReadMaxBytes, Schema: &apiSchemaHeader{Schema: apiOperationSchemaName, CanonicalSchemaVersion: apiCanonicalSchemaVersion,
-		Operation: apiCanonOperationOf(id, snap.Operations[0], origins, claims), Groups: nonNil(groups), GroupsTruncated: groupsTruncated,
+		Operation: canonOp, Groups: nonNil(groups), GroupsTruncated: groupsTruncated,
 		MaxGroups: apiSchemaMaxGroups, MaxClaims: apiReadMaxClaims, Limitations: apiCanonicalLimitations}}
 	s.apiInvListIn(w, r, pg, id, "schema", op.ID, page, func(pg *db.DB, id int64, after string, limit int) (any, string, error) {
 		rows, next, err := pg.ListAPIOperationSchemaParameters(ctx, id, op.ID, after, limit)
