@@ -12,7 +12,7 @@ const EXPLORER = `/system/asm/changes/?schedule=${MOCK_ASM_SCHEDULE_ID}`;
 
 // The explorer's cards only: the app shell's own known findings are owned by the a11y-axe baseline.
 async function axe(page: Page, selector: string) {
-  await page.mouse.move(0, 0); // no row hover tint under the scan
+  await page.mouse.move(0, 0); // a fixed pointer, so each scan sees the same hover state
   const r = await new AxeBuilder({ page }).withTags(WCAG_TAGS).include(selector).analyze();
   expect(
     r.violations.map(
@@ -101,6 +101,28 @@ test("the change explorer lists every run's recorded changes and is driven by ke
   await expect(page).toHaveURL(/\/system\/asm\/run\/?\?id=12#coverage$/);
   await expect(page.getByRole("heading", { name: "Entries (check, target)" })).toBeVisible();
   expect(outside).toEqual([]);
+});
+
+// Status badges keep AA contrast on a hovered row (the row tint darkens their background), in both themes.
+test("run status badges keep 4.5:1 contrast on a hovered row", async ({ page }) => {
+  for (const theme of ["light", "dark"] as const) {
+    await openAs(page, EXPLORER, { theme });
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    const runsCard = page.locator('[data-slot="card"]', { has: page.getByText("Runs read", { exact: true }) });
+    const rows = runsCard.getByRole("row");
+    await expect(rows).toHaveCount(4); // header, runs 13, 12, 11
+    for (const n of [1, 2, 3]) {
+      await rows.nth(n).hover();
+      const r = await new AxeBuilder({ page })
+        .withTags(WCAG_TAGS)
+        .withRules(["color-contrast"])
+        .include('[data-slot="card"]')
+        .analyze();
+      expect(
+        r.violations.map((v) => `${theme} row ${n}: ${v.nodes.map((x) => x.failureSummary ?? "").join(" | ")}`),
+      ).toEqual([]);
+    }
+  }
 });
 
 test("hostile asset names in the change explorer render as inert text", async ({ page }) => {
