@@ -541,7 +541,7 @@ func (s *Server) asmDeferWork(ctx context.Context, ses *asmSession, items []asm.
 	delta := asmCounters{}
 	if !s.asmUnlessSettled(ses.run.ID, func() {
 		for _, it := range items {
-			targets := s.asmWorkTargets(ses, asm.DurableWorkItem{Item: it})
+			targets := asmDeferTargets(s, ses, it)
 			if len(targets) > 0 && done[targets[0][0]+" "+targets[0][1]] {
 				continue // already deferred by an earlier pass of this run (before a restart): recorded once (#484)
 			}
@@ -555,6 +555,53 @@ func (s *Server) asmDeferWork(ctx context.Context, ses *asmSession, items []asm.
 		return nil
 	}
 	return s.asmAddCounters(wctx, ses.run.ID, delta)
+}
+
+// asmDeferTargets is every (check, target) a deferred item would have recorded coverage under: asmWorkTargets, except
+// that a schemed endpoint item names every step of its full plan (none of them ran, so none was cut by the tool budget
+// on its own), so its deferral is never empty and is recorded once (#503).
+func asmDeferTargets(s *Server, ses *asmSession, it asm.WorkItem) [][2]string {
+	if it.Kind != asm.WorkEndpointProbe || it.Endpoint.Scheme == "" {
+		return s.asmWorkTargets(ses, asm.DurableWorkItem{Item: it})
+	}
+	steps, cut := asmEndpointPlan(ses, it.Endpoint)
+	var out [][2]string
+	for _, st := range append(steps, cut...) {
+		out = append(out, [2]string{st.check, st.target})
+	}
+	return out
+}
+
+// asmDeferCut records the items the run's durable item cap refused (EnqueueASMWorkCut, #503) as asmDeferWork does: an
+// item without a coverage target (seed_domain, rdap_asn) has nothing to record and, its deferral not being visible in
+// coverage, could not be counted once, so it is left to the work totals (truncated, truncated_unrecorded).
+func (s *Server) asmDeferCut(ctx context.Context, ses *asmSession, cut []asm.WorkItem) error {
+	var items []asm.WorkItem
+	for _, it := range cut {
+		if len(asmDeferTargets(s, ses, it)) > 0 {
+			items = append(items, it)
+		}
+	}
+	return s.asmDeferWork(ctx, ses, items)
+}
+
+// asmDeferTruncated records the run's items stored truncated by the cap (skipped, TRUNCATED) whose deferral is not in
+// coverage yet: a process that stopped between the enqueue and asmDeferCut left them without one (#503). Run once per
+// executor (asmWorkBegin); asmDeferWork skips the ones already recorded.
+func (s *Server) asmDeferTruncated(ctx context.Context, ses *asmSession) error {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
+	items, _, err := s.m.pg.ASMRunWork(wctx, ses.run.ID)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("read work: %w", err)
+	}
+	var cut []asm.WorkItem
+	for _, w := range items {
+		if w.State == asm.WorkSkipped && w.Detail == asm.WorkDetailTruncated {
+			cut = append(cut, w.Item)
+		}
+	}
+	return s.asmDeferCut(ctx, ses, cut)
 }
 
 // asmCtrPlanDeferred counts the items the plan had no room for (asmDeferWork).
@@ -606,6 +653,10 @@ func (s *Server) asmWorkBegin(ctx context.Context, ses *asmSession) (context.Con
 	if _, err := s.m.pg.RecoverASMWork(wctx, ses.run.ID); err != nil {
 		stop()
 		return nil, nil, rev, fmt.Errorf("recover work: %w", err)
+	}
+	if err := s.asmDeferTruncated(ctx, ses); err != nil {
+		stop()
+		return nil, nil, rev, err
 	}
 	return ctx, stop, rev, nil
 }
@@ -717,10 +768,13 @@ func (s *Server) asmPlanWork(ctx context.Context, ses *asmSession, rev asm.WorkR
 	}
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
 	defer cancel()
-	if _, err := s.m.pg.EnqueueASMWork(wctx, ses.run.ID, rev, ses.limits.RunMaxToolCalls, asm.DefaultWorkAttempts, accepted); err != nil {
+	_, cut, err := s.m.pg.EnqueueASMWorkCut(wctx, ses.run.ID, rev, ses.limits.RunMaxToolCalls, asm.DefaultWorkAttempts, accepted)
+	if err != nil {
 		return fmt.Errorf("plan work: %w", err)
 	}
-	return nil
+	// The run's durable cap counts every stage's items, the queue only this stage's: what the cap refused is recorded
+	// budget_exhausted PLAN_BUDGET like the queue's cut, never left without coverage (#503).
+	return s.asmDeferCut(ctx, ses, cut)
 }
 
 // asmSettleWork ends the claim of w with the outcome of its call. A call whose precondition was missing (not_run, for

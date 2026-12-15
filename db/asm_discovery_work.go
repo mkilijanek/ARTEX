@@ -170,24 +170,33 @@ func updateASMWork(ctx context.Context, tx *sql.Tx, from, to asm.DurableWorkItem
 // it is not running; an invalid item (or an endpoint of another schedule, asm.ErrWorkCrossSchedule) is an error and
 // nothing is written.
 func (d *DB) EnqueueASMWork(ctx context.Context, runID int64, rev asm.WorkRevision, capItems, maxAttempts int, items []asm.WorkItem) (ASMWorkEnqueue, error) {
+	out, _, err := d.EnqueueASMWorkCut(ctx, runID, rev, capItems, maxAttempts, items)
+	return out, err
+}
+
+// EnqueueASMWorkCut is EnqueueASMWork that also returns the items of the call the cap refused (out.Truncated of them,
+// the recorded and the only counted ones), in asm.SortWork order, so the caller can record their coverage (#503). A
+// replay of a recorded one is a duplicate and is not returned again.
+func (d *DB) EnqueueASMWorkCut(ctx context.Context, runID int64, rev asm.WorkRevision, capItems, maxAttempts int, items []asm.WorkItem) (ASMWorkEnqueue, []asm.WorkItem, error) {
 	var out ASMWorkEnqueue
+	var cut []asm.WorkItem
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
-		return out, err
+		return out, nil, err
 	}
 	defer tx.Rollback() //nolint:errcheck
 	sid, status, err := lockASMWorkRun(ctx, tx, runID)
 	if err != nil {
-		return out, err
+		return out, nil, err
 	}
 	if status != ASMRunRunning {
-		return out, ErrASMRunNotRunning
+		return out, nil, ErrASMRunNotRunning
 	}
 	ws := make([]asm.DurableWorkItem, 0, len(items))
 	for _, it := range items {
 		w, err := asm.NewDurableWork(sid, runID, rev, it, maxAttempts)
 		if err != nil {
-			return ASMWorkEnqueue{}, err
+			return ASMWorkEnqueue{}, nil, err
 		}
 		ws = append(ws, w)
 	}
@@ -196,14 +205,14 @@ func (d *DB) EnqueueASMWork(ctx context.Context, runID int64, rev asm.WorkRevisi
 	err = tx.QueryRowContext(ctx, `SELECT items, truncated, truncated_unrecorded FROM asm_discovery_work_totals WHERE run_id=$1`, runID).
 		Scan(&t.Items, &t.Truncated, &t.TruncatedUnrecorded)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return ASMWorkEnqueue{}, err
+		return ASMWorkEnqueue{}, nil, err
 	}
 	before := t
 	capItems = asmWorkCap(capItems)
 	for _, w := range ws {
 		var exists bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM asm_discovery_work WHERE run_id=$1 AND item_id=$2)`, runID, w.ID).Scan(&exists); err != nil {
-			return ASMWorkEnqueue{}, err
+			return ASMWorkEnqueue{}, nil, err
 		}
 		switch {
 		case exists:
@@ -214,29 +223,34 @@ func (d *DB) EnqueueASMWork(ctx context.Context, runID int64, rev asm.WorkRevisi
 			out.Inserted++
 		case t.Truncated < capItems:
 			if w, err = w.Truncate(); err != nil {
-				return ASMWorkEnqueue{}, err
+				return ASMWorkEnqueue{}, nil, err
 			}
 			t.Truncated++
 			out.Truncated++
+			cut = append(cut, w.Item)
 		default:
 			t.TruncatedUnrecorded++
 			out.Truncated++
+			cut = append(cut, w.Item)
 			continue
 		}
 		if ok, err := insertASMWork(ctx, tx, w); err != nil {
-			return ASMWorkEnqueue{}, err
+			return ASMWorkEnqueue{}, nil, err
 		} else if !ok {
-			return ASMWorkEnqueue{}, fmt.Errorf("asm: work item %s appeared under the lock", w.ID)
+			return ASMWorkEnqueue{}, nil, fmt.Errorf("asm: work item %s appeared under the lock", w.ID)
 		}
 	}
 	if t != before {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO asm_discovery_work_totals (run_id, items, truncated, truncated_unrecorded)
 VALUES ($1, $2, $3, $4) ON CONFLICT (run_id) DO UPDATE SET items = EXCLUDED.items, truncated = EXCLUDED.truncated,
   truncated_unrecorded = EXCLUDED.truncated_unrecorded`, runID, t.Items, t.Truncated, t.TruncatedUnrecorded); err != nil {
-			return ASMWorkEnqueue{}, err
+			return ASMWorkEnqueue{}, nil, err
 		}
 	}
-	return out, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return ASMWorkEnqueue{}, nil, err
+	}
+	return out, cut, nil
 }
 
 // ClaimASMWork claims up to n (at least 1) resumable items of a running run under rev, in the claim order (depth, kind,
