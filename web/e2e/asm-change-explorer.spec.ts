@@ -170,3 +170,61 @@ test("hostile asset names in the change explorer render as inert text", async ({
   await axe(page, '[data-slot="card"]');
   expect(events).toEqual([]);
 });
+
+// Follow-up of the owner's review of #516: explicit boundaries, coverage links of the right run, positive changes of a
+// partial run, and a schedule switch that keeps nothing of the earlier schedule.
+test("the explorer shows its boundaries, links each record to its own run and isolates schedules", async ({ page }) => {
+  await openAs(page, EXPLORER);
+  const runsCard = page.locator('[data-slot="card"]', { has: page.getByText("Runs read", { exact: true }) });
+  await expect(page.getByTestId("asm-changes-history-boundary")).toHaveText(
+    /at most the 50 newest runs of the schedule are listed here; 3 listed, 3 read\. Every listed run is read\./,
+  );
+  // The failed run is unknown, not zero; the read runs say what their diff recorded.
+  await expect(runsCard.getByRole("row", { name: /run #11/ })).toContainText("changes.json not available");
+  const records = page.locator('[data-slot="card"]', { has: page.getByText("Change records", { exact: true }) });
+  const table = records.getByRole("table");
+  await expect(page.getByTestId("asm-changes-row-boundary")).toHaveText(
+    /rows are drawn 200 at a time; (\d+) of \1 matching records are shown, none is left out\./,
+  );
+
+  // Every row's run and coverage links name the run of that row.
+  const rows = table.getByRole("row");
+  const n = await rows.count();
+  expect(n).toBeGreaterThan(2);
+  for (let i = 1; i < n; i++) {
+    const row = rows.nth(i);
+    const id = /run #(\d+)/.exec(await row.innerText())?.[1];
+    expect(id, `row ${i} names its run`).toBeTruthy();
+    await expect(row.getByRole("link", { name: `run #${id}`, exact: true })).toHaveAttribute(
+      "href",
+      new RegExp(`^/system/asm/run/?\\?id=${id}$`),
+    );
+    await expect(row.getByRole("link", { name: `coverage of run #${id}` })).toHaveAttribute(
+      "href",
+      new RegExp(`^/system/asm/run/?\\?id=${id}#coverage$`),
+    );
+  }
+
+  // A partial run's positive changes are listed as added, marked as not a baseline; it resolves nothing.
+  await page.getByLabel("Change kind").selectOption("added");
+  const partial = table.getByRole("row", { name: /run #13/ });
+  await expect(partial.first()).toContainText("added");
+  await expect(partial.first()).toContainText("not a baseline");
+  await page.getByLabel("Change kind").selectOption("removed");
+  await expect(table.getByRole("row", { name: /run #13/ })).toHaveCount(0);
+
+  // Switch the schedule in place (no reload): the filters start over and no run of schedule 9001 remains.
+  await page.getByLabel("From run").selectOption("12");
+  await page.evaluate(
+    (id) => window.history.pushState(null, "", `/system/asm/changes/?schedule=${id}`),
+    MOCK_ASM_HOSTILE_SCHEDULE_ID,
+  );
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("Hostile");
+  await expect(page.getByLabel("Change kind")).toHaveValue("");
+  await expect(page.getByLabel("From run")).toHaveValue("");
+  await expect(table).toBeVisible();
+  for (const href of await page
+    .getByRole("link", { name: /^(run|coverage of run) #/ })
+    .evaluateAll((els) => els.map((e) => e.getAttribute("href"))))
+    expect(href).toMatch(/^\/system\/asm\/run\/?\?id=2[01](#coverage)?$/);
+});

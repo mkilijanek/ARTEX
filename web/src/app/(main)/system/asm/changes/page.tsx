@@ -15,27 +15,28 @@ import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
+import { ASM_RUNS_LIST_LIMIT, type ASMRun, type ASMSchedule, idHref } from "@/lib/asm";
+import { scheduleIdParam } from "@/lib/asm-api-inventory";
 import {
   ASM_CHANGE_KIND_LABELS,
   ASM_CHANGE_KINDS,
   ASM_CHANGES_ROWS_PAGE,
   ASM_CHANGES_RUNS_PAGE,
-  ASM_RUNS_LIST_LIMIT,
   type ASMChangeKind,
   type ASMChangeRecord,
-  type ASMRun,
   type ASMRunChanges,
-  type ASMSchedule,
   aggregateChanges,
   changeStatusLabel,
+  changesEmptyText,
   changesRunsNotice,
+  changesSummary,
+  explorerRuns,
   filterChanges,
-  idHref,
+  mergeRunChanges,
   runChanges,
   runChangesUnavailable,
   runHasNoDiff,
-} from "@/lib/asm";
-import { scheduleIdParam } from "@/lib/asm-api-inventory";
+} from "@/lib/asm-changes";
 
 import { errMsg, RunStatusBadge, when } from "../_components/asm-bits";
 import { ASMSections } from "../_components/asm-sections";
@@ -77,6 +78,7 @@ function RunStateCell({ r }: { r: ASMRunChanges }) {
       </span>
     );
   const notes: string[] = [];
+  if (r.records.length === 0) notes.push("the diff recorded no change");
   if (r.initial) notes.push("first run: everything is new");
   if (!r.complete) notes.push("diff not complete: removals and resolutions not concluded");
   if (r.coverageError) notes.push(`coverage error ${r.coverageError}: nothing removed, closed or resolved`);
@@ -100,12 +102,18 @@ function ChangesInner() {
   const [fromRun, setFromRun] = React.useState("");
   const [toRun, setToRun] = React.useState("");
   const [limit, setLimit] = React.useState(ASM_CHANGES_ROWS_PAGE);
-  // gen drops the answers of an earlier schedule, so two schedules never mix.
+  const [foreign, setForeign] = React.useState(0);
+  // gen drops the answers of an earlier schedule, so two schedules never mix; busy refuses a second "load more" while
+  // one is in flight, and done holds the run ids already read, so a run is never fetched or listed twice.
   const gen = React.useRef(0);
+  const busy = React.useRef(false);
+  const done = React.useRef(new Set<number>());
 
-  const loadPage = React.useCallback(async (list: ASMRun[], start: number, g: number) => {
+  const loadPage = React.useCallback(async (list: ASMRun[], sid: number, g: number) => {
+    if (busy.current) return;
+    busy.current = true;
     setLoading(true);
-    const page = list.slice(start, start + ASM_CHANGES_RUNS_PAGE);
+    const page = list.filter((r) => !done.current.has(r.id)).slice(0, ASM_CHANGES_RUNS_PAGE);
     const out = await Promise.all(
       page.map(async (run): Promise<ASMRunChanges> => {
         if (runHasNoDiff(run.status)) return runChangesUnavailable(run, "");
@@ -118,7 +126,9 @@ function ChangesInner() {
       }),
     );
     if (g !== gen.current) return;
-    setLoaded((prev) => [...prev, ...out]);
+    for (const r of out) done.current.add(r.run.id);
+    setLoaded((prev) => mergeRunChanges(prev, out, sid));
+    busy.current = false;
     setLoading(false);
   }, []);
 
@@ -129,6 +139,15 @@ function ChangesInner() {
     setLoaded([]);
     setError("");
     setLoading(false);
+    setForeign(0);
+    // The filters name runs and records of the schedule shown: they start over with another schedule.
+    setKind("");
+    setAsset("");
+    setFromRun("");
+    setToRun("");
+    setLimit(ASM_CHANGES_ROWS_PAGE);
+    busy.current = false;
+    done.current = new Set();
     if (!scheduleId) return;
     api
       .asmSchedule(scheduleId)
@@ -142,9 +161,10 @@ function ChangesInner() {
       .asmRuns(scheduleId, ASM_RUNS_LIST_LIMIT)
       .then((list) => {
         if (g !== gen.current) return;
-        const sorted = [...list].sort((a, b) => b.id - a.id);
-        setRuns(sorted);
-        void loadPage(sorted, 0, g);
+        const own = explorerRuns(list, scheduleId, ASM_RUNS_LIST_LIMIT);
+        setRuns(own.runs);
+        setForeign(own.foreign);
+        void loadPage(own.runs, scheduleId, g);
       })
       .catch((e) => {
         if (g === gen.current) setError(errMsg(e));
@@ -159,6 +179,9 @@ function ChangesInner() {
   const shown = matching.slice(0, limit);
   const runById = React.useMemo(() => new Map(loaded.map((r) => [r.run.id, r])), [loaded]);
   const tz = schedule?.timezone ?? "";
+  const summary = React.useMemo(() => changesSummary(loaded), [loaded]);
+  let emptyText = changesEmptyText(all.length, summary);
+  if (loaded.length === 0) emptyText = loading ? "Loading the changes..." : "No run read yet.";
 
   if (!scheduleId) return <p className="text-sm">No schedule selected.</p>;
   const notice = runs ? changesRunsNotice(runs.length, ASM_RUNS_LIST_LIMIT, loaded.length) : null;
@@ -201,10 +224,17 @@ function ChangesInner() {
             <CardTitle className="text-base">Runs read</CardTitle>
             <CardDescription>
               What was read of each run. A run that is not complete is not a baseline: its absences are not concluded.
-              {notice ? ` ${notice}` : ""}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
+            <p className="text-xs" data-testid="asm-changes-history-boundary">
+              History boundary: at most the {ASM_RUNS_LIST_LIMIT} newest runs of the schedule are listed here;{" "}
+              {runs.length} listed, {loaded.length} read.
+              {notice ? ` ${notice}` : " Every listed run is read."}
+              {foreign
+                ? ` ${foreign} run${foreign === 1 ? "" : "s"} of another schedule in the answer were dropped.`
+                : ""}
+            </p>
             <Table>
               <TableHeader>
                 <TableRow>
@@ -237,7 +267,7 @@ function ChangesInner() {
                 size="sm"
                 variant="outline"
                 disabled={loading}
-                onClick={() => void loadPage(runs, loaded.length, gen.current)}
+                onClick={() => void loadPage(runs, scheduleId, gen.current)}
               >
                 {loading
                   ? "Loading..."
@@ -253,7 +283,8 @@ function ChangesInner() {
           <CardHeader>
             <CardTitle className="text-base">Change records</CardTitle>
             <CardDescription>
-              {matching.length} of {all.length} records of the {loaded.length} runs read match the filters.
+              {matching.length} of {all.length} records of the {loaded.length} runs read match the filters. Findings
+              that are still open (existing findings) are not changes and are not listed.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
@@ -338,10 +369,7 @@ function ChangesInner() {
               </div>
             </div>
             {matching.length === 0 ? (
-              <p className="text-muted-foreground text-sm">
-                No change record matches. Runs whose changes.json could not be read are listed above; their changes are
-                unknown.
-              </p>
+              <p className="text-muted-foreground text-sm">{emptyText}</p>
             ) : (
               <Table>
                 <TableHeader>
@@ -353,25 +381,24 @@ function ChangesInner() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {shown.map((rec, i) => (
-                    <ChangeRow
-                      // biome-ignore lint/suspicious/noArrayIndexKey: records have no id; the list is rebuilt whole.
-                      key={i}
-                      rec={rec}
-                      run={runById.get(rec.runId)?.run}
-                    />
+                  {shown.map((rec) => (
+                    <ChangeRow key={rec.key} rec={rec} run={runById.get(rec.runId)?.run} />
                   ))}
                 </TableBody>
               </Table>
             )}
-            {shown.length < matching.length ? (
+            {matching.length > 0 ? (
               <div className="flex flex-wrap items-center gap-3 text-xs">
-                <span className="text-muted-foreground">
-                  {shown.length} of {matching.length} matching records are shown.
+                <span data-testid="asm-changes-row-boundary">
+                  Display boundary: rows are drawn {ASM_CHANGES_ROWS_PAGE} at a time; {shown.length} of{" "}
+                  {matching.length} matching records are shown
+                  {shown.length < matching.length ? "." : ", none is left out."}
                 </span>
-                <Button size="sm" variant="outline" onClick={() => setLimit((n) => n + ASM_CHANGES_ROWS_PAGE)}>
-                  Show {Math.min(ASM_CHANGES_ROWS_PAGE, matching.length - shown.length)} more
-                </Button>
+                {shown.length < matching.length ? (
+                  <Button size="sm" variant="outline" onClick={() => setLimit((n) => n + ASM_CHANGES_ROWS_PAGE)}>
+                    Show {Math.min(ASM_CHANGES_ROWS_PAGE, matching.length - shown.length)} more
+                  </Button>
+                ) : null}
               </div>
             ) : null}
           </CardContent>
