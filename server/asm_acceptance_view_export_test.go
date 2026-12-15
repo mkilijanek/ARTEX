@@ -103,7 +103,7 @@ func TestASMAcceptanceExportsAndReadsSendNoTargetRequest(t *testing.T) {
 		}
 	}
 
-	// Every export: the whole schedule, each service and each operation; OpenAPI per origin of the schedule.
+	// Every export: the whole schedule, each service and each operation.
 	exports := []string{"/api_inventory.json", "/graph.json", "/graph.svg", "/api_operations.csv", "/api_parameters.csv"}
 	for _, e := range exports {
 		get(base + e)
@@ -114,8 +114,16 @@ func TestASMAcceptanceExportsAndReadsSendNoTargetRequest(t *testing.T) {
 			get(base + e + "?operation=" + o.ID)
 		}
 	}
+	// OpenAPI: one document per origin of the schedule, and of each service and each operation (the scenario's
+	// operations all have the api origin, so a selection has exactly one).
 	for _, o := range orgs {
 		get(base + "/openapi.json?origin=" + o.ID)
+	}
+	for _, s := range svcs {
+		get(base + "/openapi.json?service=" + url.QueryEscape(s.ID))
+	}
+	for _, o := range ops {
+		get(base + "/openapi.json?operation=" + o.ID)
 	}
 
 	// The run views: list, detail, artifacts, each artifact, the ZIP and the baseline view.
