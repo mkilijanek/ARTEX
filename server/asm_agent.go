@@ -185,12 +185,12 @@ type asmRuntime struct {
 
 	mu        sync.Mutex
 	limiters  map[int64]*asm.Limiter
-	scanSlots map[int64]chan struct{}   // the scan slot of each run (asm_active.go, #337)
-	bufs      map[int64]*asmRunBuf      // the run state kept in memory until the run ends (asm_buf.go)
-	active    map[int64]bool            // runs this process is driving (asm_run.go)
-	ledgers   map[int64]*asmLedger      // the call ledgers of the runs this process drives (asm_run.go)
-	covLost   map[int64]bool            // runs with a coverage attempt that could not be stored (asm_coverage.go)
-	scans     map[int64]map[string]bool // the hosts an executor of each run took for its one port scan (asm_fingerprint.go)
+	scanSlots map[int64]chan struct{} // the scan slot of each run (asm_active.go, #337)
+	bufs      map[int64]*asmRunBuf    // the run state kept in memory until the run ends (asm_buf.go)
+	active    map[int64]bool          // runs this process is driving (asm_run.go)
+	ledgers   map[int64]*asmLedger    // the call ledgers of the runs this process drives (asm_run.go)
+	covLost   map[int64]bool          // runs with a coverage attempt that could not be stored (asm_coverage.go)
+	executors map[int64]int           // the work executors of each run active in this process (asmWorkBegin)
 }
 
 func (rt *asmRuntime) limiter(ses *asmSession) *asm.Limiter {

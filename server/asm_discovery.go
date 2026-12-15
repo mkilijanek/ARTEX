@@ -162,6 +162,8 @@ func asmWorkCoverage(w asm.DurableWorkItem) (check, target string) {
 		return asmCheckRDAPASN, ""
 	case asm.WorkEndpointProbe:
 		return asm.CheckService, asmItemServiceTarget(w.Item.Endpoint)
+	case asm.WorkHostScan:
+		return asm.CheckPortScan, w.Item.Target
 	}
 	return "", ""
 }
@@ -253,6 +255,8 @@ func (s *Server) asmExecWork(ctx context.Context, w asm.DurableWorkItem) asmWork
 		return asmWorkExec{outcome: asm.CoverageOK, detail: asmWorkDetailSeed}
 	case asm.WorkEndpointProbe:
 		return s.asmExecEndpoint(ctx, w)
+	case asm.WorkHostScan:
+		return s.asmExecHostScan(ctx, w)
 	}
 	check, target := asmWorkCoverage(w)
 	var tool string
@@ -587,7 +591,8 @@ func (s *Server) asmBaselineWork(ctx context.Context, ses *asmSession) []asm.Wor
 
 // asmWorkBegin prepares an executor of the run of ses: its context (asmDiscoveryContext, with the run's conversation),
 // the run's current revision, the items of other revisions closed STALE_REVISION and the running items a previous
-// process left interrupted. stop releases the context.
+// process left interrupted (by the first executor of the run in this process only). stop releases the context and the
+// executor's count.
 func (s *Server) asmWorkBegin(ctx context.Context, ses *asmSession) (context.Context, func(), asm.WorkRevision, error) {
 	if ses == nil || ses.run == nil || ses.run.ConversationID == nil {
 		return nil, nil, asm.WorkRevision{}, errors.New("asm: the work executor needs a run with a conversation")
@@ -603,11 +608,37 @@ func (s *Server) asmWorkBegin(ctx context.Context, ses *asmSession) (context.Con
 		stop()
 		return nil, nil, rev, fmt.Errorf("retire stale work: %w", err)
 	}
-	if _, err := s.m.pg.RecoverASMWork(wctx, ses.run.ID); err != nil {
-		stop()
-		return nil, nil, rev, fmt.Errorf("recover work: %w", err)
+	// Only the first executor of the run in this process interrupts its running items (those of a process that is
+	// gone): a running item of another live executor of the run here is its claim, which it settles itself.
+	rt := s.asmRT()
+	if first := rt.enterExecutor(ses.run.ID); first {
+		if _, err := s.m.pg.RecoverASMWork(wctx, ses.run.ID); err != nil {
+			rt.leaveExecutor(ses.run.ID)
+			stop()
+			return nil, nil, rev, fmt.Errorf("recover work: %w", err)
+		}
 	}
-	return ctx, stop, rev, nil
+	return ctx, func() { rt.leaveExecutor(ses.run.ID); stop() }, rev, nil
+}
+
+// enterExecutor counts one more work executor of run runID in this process; first reports that no other was active.
+func (rt *asmRuntime) enterExecutor(runID int64) (first bool) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.executors == nil {
+		rt.executors = map[int64]int{}
+	}
+	rt.executors[runID]++
+	return rt.executors[runID] == 1
+}
+
+// leaveExecutor counts one work executor of run runID less.
+func (rt *asmRuntime) leaveExecutor(runID int64) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.executors[runID]--; rt.executors[runID] <= 0 {
+		delete(rt.executors, runID)
+	}
 }
 
 // asmWorkLoop claims the run's planned items of rev one at a time in the claim order and executes them, planning the

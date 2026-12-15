@@ -90,12 +90,12 @@ GROUP BY c.oid`).Scan(&cols); err != nil {
 func TestMigrationAPIPruneIndexOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "pruneidxolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil})
+	older := migrationSet(t, fstest.MapFS{pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5018", pruneIndexMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5020")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5021")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	requirePruneIndex(t, "after the older binary start", conn, true)
@@ -199,7 +199,7 @@ func TestMigrationAPIPruneIndexDropRecipeIsGuardedAndReversible(t *testing.T) {
 // afterwards removes exactly the details of the revisions past the retention, and a second start changes nothing.
 func TestMigrationAPIPruneIndexUpgradeKeepsRowsAndPrunes(t *testing.T) {
 	tmp := migrationTemp(t, "pruneidxupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil}))
 	conn := tmp.Conn(t)
 	requirePruneIndex(t, "before the upgrade", conn, false)
 	d := openWithoutMigrating(t, tmp)
