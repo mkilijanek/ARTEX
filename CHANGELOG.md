@@ -4,6 +4,22 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: approved declared-metadata path profile and budget (#462, A22 slice 1 of #322)
+
+- Scope key `api_doc_paths`: the ordered list of absolute paths from which an authorized run may fetch an API
+  description document. It holds at most 8 entries, each 1 to 128 bytes, starting with `/`. Rejected at scope
+  validation, never trimmed: a scheme or a host (`//`), a query or a fragment, `.` or `..` segments, an encoded `/`, `\`
+  or `.`, an invalid `%` escape, whitespace, control or non-ASCII bytes, and duplicates. Without the key, the default
+  `/openapi.json`, `/swagger.json`, `/v3/api-docs`, `/openapi.yaml` applies. An explicit `[]` disables discovery. The
+  stored scope keeps the key only when it was declared.
+- The effective list takes part in the scope revision only when it differs from the default, so existing schedules
+  keep their revision (and their work items, #388) after the upgrade, while any other list, including `[]` or a
+  reordered default, makes earlier work stale.
+- Per-run budget `asm.DefaultAPIDocBudget`: at most 8 fetches per origin and 64 in total
+  (`APIDocFetchesPerOrigin`, `APIDocFetchesPerRun`). The document limits are `DefaultOfflineOpenAPILimits`, including
+  its 2 MiB size cap. `asm.APIDocFetchBudget` counts the fetches. There is no network code: fetching and ingestion are
+  #463.
+
 ### Changed: fast pruning of API inventory revision details (#425, Refs #328)
 
 - Migration `5018_asm_api_parameter_observation_fk_index.sql` (downgrade-safe: yes; the next number after `5017`, ADR 0022
