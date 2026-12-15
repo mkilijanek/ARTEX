@@ -24,11 +24,14 @@ const (
 	WorkDNSResolve    WorkKind = "dns_resolve"    // DNS resolution of a name; target: the domain
 	WorkRDAPASN       WorkKind = "rdap_asn"       // RDAP lookup of an autonomous system; target: "AS<number>"
 	WorkEndpointProbe WorkKind = "endpoint_probe" // probe of one endpoint; target: "ip:port" (net.JoinHostPort) of its Endpoint
+	// WorkHostScan is the one port scan of an owned asset of the run (#474); target: the asset's host (a name, or an
+	// address for an asset recorded by its address). Stored since migration 5021.
+	WorkHostScan WorkKind = "host_scan"
 )
 
 func (k WorkKind) valid() bool {
 	switch k {
-	case WorkSeedDomain, WorkCTNames, WorkDNSResolve, WorkRDAPASN, WorkEndpointProbe:
+	case WorkSeedDomain, WorkCTNames, WorkDNSResolve, WorkRDAPASN, WorkEndpointProbe, WorkHostScan:
 		return true
 	}
 	return false
@@ -48,7 +51,7 @@ const (
 	PushDepthLimit  = "DEPTH_LIMIT"  // the depth is negative or above the queue's limit
 	PushCTNotSeed   = "CT_NOT_SEED"  // a ct_names item for a target that is not a seed domain (as asm_ct_lookup)
 	PushTruncated   = "TRUNCATED"    // the queue had accepted its cap of items: counted in Truncated
-	PushUnknownKind = "UNKNOWN_KIND" // not one of the five WorkKind values
+	PushUnknownKind = "UNKNOWN_KIND" // not one of the six WorkKind values
 	// PushCrossSchedule: an endpoint_probe item whose endpoint identity belongs to another schedule than the queue's.
 	PushCrossSchedule = "CROSS_SCHEDULE"
 )
@@ -100,6 +103,15 @@ func normalizeWorkTarget(k WorkKind, t string) (string, bool) {
 		}
 		h, ip, ok := NormalizeHost(t)
 		if !ok || ip.IsValid() {
+			return "", false
+		}
+		return h, true
+	case WorkHostScan:
+		if strings.Contains(t, "%") {
+			return "", false
+		}
+		h, _, ok := NormalizeHost(t)
+		if !ok {
 			return "", false
 		}
 		return h, true
