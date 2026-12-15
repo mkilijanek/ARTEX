@@ -27,10 +27,13 @@ import (
 //     never closes a port and never counts a miss for one.
 //   - Mappings. EndpointTargets names, for each (asset, port) whose service the fingerprint executor probed
 //     (asm_fingerprint.go, #391), the coverage target of that probe, so the absence of that service is qualified by
-//     the probe's outcome. A service no executor item probed (for example one only the model probed) and every
-//     finding (FindingCoverage: a finding records neither its check nor its endpoint) have no mapping: such an
-//     absence is carried over and listed as unverified with reason no_target, in changes.json and summary.md: a
-//     missing mapping is visible, never silent.
+//     the probe's outcome. A finding carries its own mapping (asm.Finding.Coverage in findings.json, set when it was
+//     recorded, asm_finding_check.go, #468): it is resolved only after RemovalAfterRuns qualifying misses of that
+//     check on that target, and a finding with qualifying misses below the threshold is listed as pending resolution.
+//     A service no executor item probed (for example one only the model probed) and a finding with no mapping (one no
+//     deterministic check could be tied to, or one recorded before #468) have no mapping: such an absence is carried
+//     over and listed as unverified with reason no_target, in changes.json and summary.md: a missing mapping is
+//     visible, never silent.
 
 // asmCoverageVersion is the coverage version of run (ADR 0022 C4): db.ASMRunCoverageVersion, 1 for a run started with
 // its coverage marker (db.StartASMRun), 0 for a historical run without one (the legacy rule). A lookup that fails
@@ -114,6 +117,9 @@ func asmSummaryCoverage(b *strings.Builder, r asm.Result) {
 	b.WriteString("\n")
 	if n := byReason[asm.AbsenceReasonNoTarget]; n > 0 {
 		fmt.Fprintf(b, "- Missing check mapping (no_target): %d facts have no check target to qualify their absence\n", n)
+	}
+	if n := len(r.Changes.PendingResolution); n > 0 {
+		fmt.Fprintf(b, "- Findings pending resolution (qualifying misses below the threshold of %d runs): %d\n", r.Changes.RemovalAfterRuns, n)
 	}
 }
 

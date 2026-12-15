@@ -43,7 +43,7 @@ type UnverifiedAbsence struct {
 	Outcome    CoverageOutcome `json:"outcome,omitempty"`
 	Status     string          `json:"status"`
 	Reason     string          `json:"reason"`
-	MissedRuns int             `json:"missed_runs,omitempty"` // an asset's unchanged counter
+	MissedRuns int             `json:"missed_runs,omitempty"` // an asset's or a finding's unchanged counter
 }
 
 // coverageDiff is the coverage state of one Diff call with a coverage
@@ -243,12 +243,27 @@ func (c *coverageDiff) serviceAbsent(key string, old Port) bool {
 	return true
 }
 
-// findingAbsent reports whether the baseline finding f, not seen by the
-// current run, may be resolved.
+// findingRef is the check reference of the baseline finding f: the caller's
+// DiffOptions.FindingCoverage entry, else the reference the finding carries
+// (Finding.Coverage) if this package understands its version. A finding with
+// neither has none (no_target): nothing is inferred for it.
+func (c *coverageDiff) findingRef(f Finding) FindingCoverageRef {
+	if r, ok := c.findings[f.ID]; ok {
+		return r
+	}
+	if r := f.Coverage; r != nil && r.Version == FindingCheckVersion {
+		return FindingCoverageRef{Class: r.Class, Check: r.Check, Target: r.Target}
+	}
+	return FindingCoverageRef{}
+}
+
+// findingAbsent reports whether the absence of the baseline finding f, not
+// seen by the current run, is qualifying negative evidence: one miss (C2).
 func (c *coverageDiff) findingAbsent(f Finding) bool {
-	r := c.findings[f.ID]
+	r := c.findingRef(f)
 	u := UnverifiedAbsence{Kind: FactFinding, Asset: assetKeyOf(f.Asset), FindingID: f.ID, Check: r.Check, Target: r.Target}
 	if reason := c.qualify(&u, r.Class, nil); reason != "" {
+		u.MissedRuns = f.MissedRuns
 		c.report(u, reason)
 		return false
 	}

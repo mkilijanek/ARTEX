@@ -4,6 +4,26 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed: coverage-qualified finding resolution (#468, Refs #381, Refs #246, Refs #362)
+
+- `findings.json` entries get two optional fields. `coverage` is `{"v": 1, "class", "check", "target"}`: the finding's
+  class, the check (`service`, `tls`, `http` or `path`) and the exact coverage target (endpoint key) that observed it.
+  `missed_runs` counts its consecutive qualifying misses (ADR 0022 C2). Both are attributes, not identity: finding ids
+  are unchanged. Both are omitted when absent, so a `findings.json` written before this change still parses, and an
+  unmapped finding is written byte for byte as before. An older binary refuses a `findings.json` that has them, as it
+  refused `third_party` before.
+- `asm_record_finding` stores `coverage` only when the server can tie the finding to one check target: the finding names
+  a TCP port, a check is capable of its class, and that check observed (an `ok` attempt) the asset's endpoint on that
+  port in this run. If several targets of the same check observed it, the finding is ambiguous and stays unmapped. Any
+  other finding, including one the model reports with nothing a check observed, and every finding recorded before this
+  change, has no mapping. Such a finding stays `no_target` and is never resolved by a run with a coverage version.
+- Behaviour change for runs with a coverage version: a finding is now resolved only when its own check ran `ok` or
+  `empty` on its own target in `RemovalAfterRuns` consecutive complete runs (default 2), like an asset is removed. Before
+  that it stays existing, and `changes.json` lists it in `pending_resolution` (omitted when empty). `summary.md` shows the
+  count, and the run view lists them. A failed, timed-out, partial, interrupted, out-of-scope or missing check leaves the counter
+  unchanged, and a report of the finding resets it. Historical runs (coverage version 0) keep the legacy rule: one
+  complete run resolves.
+
 ### Changed: ASM run execution and accounting (#330, #331; slices of #333, PRs #374, #400, #415, #397, #419, #403)
 
 - Interrupted calls are counted. A call cut off by the window end, a stop or the token budget is logged as

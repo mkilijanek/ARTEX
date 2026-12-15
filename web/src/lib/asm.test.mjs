@@ -250,6 +250,22 @@ test("parseChanges shows coverage_missing and the unverified absences (#381)", (
   ]);
 });
 
+test("parseChanges shows the findings pending resolution (#468)", () => {
+  const v = parseChanges(
+    JSON.stringify({
+      initial: false,
+      complete: true,
+      coverage_version: 1,
+      pending_resolution: [{ id: "0123456789abcdef", asset: "www.example.test", missed_runs: 1 }],
+      pending_removal: [{ asset: "old.example.test", missed_runs: 1 }],
+    }),
+  );
+  assert.deepEqual(v.rows.find((r) => r.key === "pending_resolution").items, [
+    "www.example.test finding 0123456789ab (missed 1 runs)",
+  ]);
+  assert.deepEqual(v.rows.find((r) => r.key === "pending_removal").items, ["old.example.test (missed 1 runs)"]);
+});
+
 test("previewText and inventoryProblem", () => {
   assert.deepEqual(previewText("abcdef", 3), { text: "abc", truncated: true });
   assert.equal(previewText("ab", 3).truncated, false);

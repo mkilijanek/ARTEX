@@ -115,6 +115,35 @@ type Finding struct {
 	Status         FindingStatus `json:"status"`
 	Recommendation string        `json:"recommendation"`
 	TicketSummary  string        `json:"ticket_summary"`
+
+	// Coverage names the deterministic check and target that produced the
+	// finding (#468, ADR 0022 C1): an attribute, not part of the identity.
+	// nil (omitted) for a finding no capable check could be tied to, such as
+	// one the model reported from nothing a check observed, and for every
+	// finding written before this field existed: such a finding is never
+	// resolved by a run with a coverage version (no_target).
+	Coverage *FindingCheck `json:"coverage,omitempty"`
+	// MissedRuns counts the consecutive qualifying misses of the finding in
+	// runs with a coverage version (ADR 0022 C2), like Asset.MissedRuns. It is
+	// omitted while zero and never set by the legacy rule.
+	MissedRuns int `json:"missed_runs,omitempty"`
+}
+
+// FindingCheckVersion is the version of FindingCheck this package writes and
+// understands. A finding whose Coverage has another version is parsed but
+// treated as unmapped (no_target) by Diff.
+const FindingCheckVersion = 1
+
+// FindingCheck is the coverage reference of a finding in findings.json: the
+// finding's class, the check type that observed it and the exact coverage
+// target that check addressed (an endpoint key, or the host for a host-level
+// check). Version is FindingCheckVersion. A findings.json without it (every
+// file before #468) still parses: the field is optional.
+type FindingCheck struct {
+	Version int          `json:"v"`
+	Class   FindingClass `json:"class"`
+	Check   string       `json:"check"`
+	Target  string       `json:"target"`
 }
 
 // Fingerprint is the ADR 4.4 finding identity: sha256(asset_key | class |
