@@ -191,6 +191,23 @@ type asmRuntime struct {
 	ledgers   map[int64]*asmLedger      // the call ledgers of the runs this process drives (asm_run.go)
 	covLost   map[int64]bool            // runs with a coverage attempt that could not be stored (asm_coverage.go)
 	scans     map[int64]map[string]bool // the hosts an executor of each run took for its one port scan (asm_fingerprint.go)
+	// work is the work lock of each run (asm_discovery.go, #507): shared from a claim to its settle, exclusive while an
+	// executor recovers the claims a previous process left. Never dropped: an executor may still hold it when the run
+	// ends, and a new lock would not exclude it.
+	work map[int64]*sync.RWMutex
+}
+
+// workLock returns the work lock of run runID.
+func (rt *asmRuntime) workLock(runID int64) *sync.RWMutex {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.work == nil {
+		rt.work = map[int64]*sync.RWMutex{}
+	}
+	if rt.work[runID] == nil {
+		rt.work[runID] = &sync.RWMutex{}
+	}
+	return rt.work[runID]
 }
 
 func (rt *asmRuntime) limiter(ses *asmSession) *asm.Limiter {

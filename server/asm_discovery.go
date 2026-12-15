@@ -603,7 +603,14 @@ func (s *Server) asmWorkBegin(ctx context.Context, ses *asmSession) (context.Con
 		stop()
 		return nil, nil, rev, fmt.Errorf("retire stale work: %w", err)
 	}
-	if _, err := s.m.pg.RecoverASMWork(wctx, ses.run.ID); err != nil {
+	// Recover only the claims no executor of this process holds (#507): another executor of the run may hold one now,
+	// between its claim and its settle. The exclusive work lock waits for those settles and keeps new claims out until
+	// the recovery is written.
+	lk := s.asmRT().workLock(ses.run.ID)
+	lk.Lock()
+	_, err = s.m.pg.RecoverASMWork(wctx, ses.run.ID)
+	lk.Unlock()
+	if err != nil {
 		stop()
 		return nil, nil, rev, fmt.Errorf("recover work: %w", err)
 	}
@@ -613,7 +620,7 @@ func (s *Server) asmWorkBegin(ctx context.Context, ses *asmSession) (context.Con
 // asmWorkLoop claims the run's planned items of rev one at a time in the claim order and executes them, planning the
 // items they produce through q, until nothing is left, the window closes, the tool budget is spent or the run ends.
 func (s *Server) asmWorkLoop(ctx context.Context, ses *asmSession, rev asm.WorkRevision, q *asm.DiscoveryQueue) error {
-	pg, rt, runID := s.m.pg, s.asmRT(), ses.run.ID
+	rt, runID := s.asmRT(), ses.run.ID
 	for {
 		if ses.windowClosed(rt.clock.Now()) {
 			return s.asmCloseAll(ctx, ses, rev, asm.ReasonWindowClosed)
@@ -630,7 +637,7 @@ func (s *Server) asmWorkLoop(ctx context.Context, ses *asmSession, rev asm.WorkR
 		if err := s.asmDiscoveryCurrent(ctx, runID, rev); err != nil {
 			return err
 		}
-		claimed, err := pg.ClaimASMWork(ctx, runID, rev, 1)
+		claimed, ex, err, settleErr := s.asmWorkStep(ctx, ses, rev, q)
 		if errors.Is(err, db.ErrASMRunNotRunning) {
 			return nil // the run ended: nothing more is claimed
 		}
@@ -640,7 +647,7 @@ func (s *Server) asmWorkLoop(ctx context.Context, ses *asmSession, rev asm.WorkR
 			}
 			return fmt.Errorf("claim work: %w", err)
 		}
-		if len(claimed) == 0 {
+		if !claimed {
 			// The work items are done: declared-metadata discovery (#463, asm_api_doc.go) fetches the approved paths
 			// from the HTTP(S) origins the run observed, through the same gate.
 			if _, err := s.asmRunAPIDocs(ctx, ses, ""); err != nil {
@@ -648,15 +655,8 @@ func (s *Server) asmWorkLoop(ctx context.Context, ses *asmSession, rev asm.WorkR
 			}
 			return nil
 		}
-		w := claimed[0]
-		ex := s.asmExecWork(ctx, w)
-		if len(ex.children) > 0 {
-			if err := s.asmPlanWork(ctx, ses, rev, q, ex.children); err != nil {
-				log.Printf("[asm] run=%d discovery: plan the items found by %s: %v", runID, w.Item.Kind, err)
-			}
-		}
-		if err := s.asmSettleWork(ctx, runID, w, ex); err != nil {
-			return err
+		if settleErr != nil {
+			return settleErr
 		}
 		switch {
 		case ex.err != nil:
@@ -667,6 +667,29 @@ func (s *Server) asmWorkLoop(ctx context.Context, ses *asmSession, rev asm.WorkR
 			return s.asmCloseAll(ctx, ses, rev, asmReasonBudget)
 		}
 	}
+}
+
+// asmWorkStep claims one item of the run, executes it, plans the items it found and settles its claim, holding the
+// run's work lock shared from the claim to the settle, so that asmWorkBegin of another executor of the run never
+// interrupts the claim while it is held (#507). claimed is false when nothing was claimable (err is the claim's error);
+// settleErr is the settle's error.
+func (s *Server) asmWorkStep(ctx context.Context, ses *asmSession, rev asm.WorkRevision, q *asm.DiscoveryQueue) (claimed bool, ex asmWorkExec, err, settleErr error) {
+	runID := ses.run.ID
+	lk := s.asmRT().workLock(runID)
+	lk.RLock()
+	defer lk.RUnlock()
+	items, err := s.m.pg.ClaimASMWork(ctx, runID, rev, 1)
+	if err != nil || len(items) == 0 {
+		return false, ex, err, nil
+	}
+	w := items[0]
+	ex = s.asmExecWork(ctx, w)
+	if len(ex.children) > 0 {
+		if err := s.asmPlanWork(ctx, ses, rev, q, ex.children); err != nil {
+			log.Printf("[asm] run=%d discovery: plan the items found by %s: %v", runID, w.Item.Kind, err)
+		}
+	}
+	return true, ex, nil, s.asmSettleWork(ctx, runID, w, ex)
 }
 
 // errASMDiscoveryRevision ends the executor when the schedule's scope or policy changed during the run.
