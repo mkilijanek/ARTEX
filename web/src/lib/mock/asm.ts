@@ -903,9 +903,103 @@ function mockCoverageDoc(runId: number, entries: MockCoverageEntry[], omitted: M
   });
 }
 
+// changes.json of the demo runs (asm.Changes), for the change explorer (#513). Run 12 (complete) recorded removals; run
+// 13 (partial) records none, carries absences it could not prove as unverified and a finding pending resolution. Run 11
+// (failed) has no changes.json: the explorer says so and never reads it as "no changes".
+const changes12 = JSON.stringify({
+  initial: false,
+  complete: true,
+  removal_after_runs: 2,
+  new_assets: ["api.demo.example.test"],
+  removed_assets: ["gone.demo.example.test"],
+  pending_removal: [{ asset: "old.demo.example.test", missed_runs: 1 }],
+  ownership_changes: [],
+  opened_ports: [{ asset: "api.demo.example.test", port: 443, proto: "tcp" }],
+  closed_ports: [{ asset: "192.0.2.10", port: 8080, proto: "tcp" }],
+  version_changes: [
+    {
+      asset: "api.demo.example.test",
+      port: 443,
+      proto: "tcp",
+      from_service: "https",
+      to_service: "https",
+      from_version: "nginx 1.24",
+      to_version: "nginx 1.26",
+    },
+  ],
+  certificate_changes: [],
+  new_findings: [],
+  existing_findings: [],
+  resolved_findings: [{ id: "f".repeat(64), asset: "192.0.2.10", severity: "medium", title: "Directory listing" }],
+  shadow_it_candidates: [],
+  possibly_decommissioned: [],
+  coverage_version: 1,
+});
+
+const changes13 = JSON.stringify({
+  initial: false,
+  complete: false,
+  removal_after_runs: 2,
+  new_assets: ["new.demo.example.test"],
+  removed_assets: [],
+  pending_removal: [],
+  ownership_changes: [{ asset: "api.demo.example.test", from: "owned", to: "third_party" }],
+  opened_ports: [],
+  closed_ports: [],
+  version_changes: [],
+  certificate_changes: [],
+  new_findings: [
+    { id: "e".repeat(64), asset: "new.demo.example.test", severity: "high", title: "Exposed admin panel" },
+  ],
+  existing_findings: [],
+  resolved_findings: [],
+  shadow_it_candidates: [],
+  possibly_decommissioned: [],
+  coverage_version: 1,
+  unverified: [
+    {
+      kind: "port",
+      asset: "192.0.2.11",
+      port: 22,
+      proto: "tcp",
+      check: "asm_port_scan",
+      target: "192.0.2.11",
+      outcome: "partial",
+      status: "unverified",
+      reason: "filtered_host",
+    },
+    {
+      kind: "finding",
+      asset: "api.demo.example.test",
+      finding_id: "d".repeat(64),
+      status: "unverified",
+      reason: "interrupted",
+    },
+  ],
+  pending_resolution: [{ id: "c".repeat(64), asset: "api.demo.example.test", missed_runs: 1 }],
+});
+
+// The hostile schedule's runs name hostile assets in changes.json; the explorer must show them as text.
+const hostileChanges = (complete: boolean) =>
+  JSON.stringify({
+    initial: false,
+    complete,
+    new_assets: [`${H.img}.hostile.example.test`, H.rtl, H.long],
+    removed_assets: complete ? [H.jsURL] : [],
+    opened_ports: [{ asset: H.svg, port: 443, proto: "tcp" }],
+    new_findings: [{ id: "a".repeat(64), asset: H.template, severity: "high", title: `${H.script} ${H.formula}` }],
+    resolved_findings: [],
+    unverified: complete
+      ? []
+      : [{ kind: "asset", asset: H.templateLiteral, status: "unverified", reason: H.script, missed_runs: 1 }],
+  });
+
 const mockArtifacts: Record<number, Record<string, string>> = {
-  13: { "coverage.json": mockCoverageDoc(13, coverage13) },
+  13: { "coverage.json": mockCoverageDoc(13, coverage13), "changes.json": changes13 },
+  20: { "changes.json": hostileChanges(true) },
+  21: { "changes.json": hostileChanges(false) },
   12: {
+    "changes.json": changes12,
     "coverage.json": mockCoverageDoc(12, coverage12, [
       { check: "asm_port_scan", target: "192.0.2.10", outcome: "ok", observed: true, attempts_truncated: 0 },
       { check: "asm_port_scan", target: "192.0.2.12", outcome: "empty", observed: false, attempts_truncated: 0 },

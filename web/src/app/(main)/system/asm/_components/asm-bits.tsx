@@ -8,7 +8,8 @@ import { cn } from "@/lib/utils";
 
 const TONE: Record<RunTone, string> = {
   ok: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-  warn: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  // amber-800: amber-700 falls to 4.46:1 on a hovered table row (bg-muted/50 over the tint).
+  warn: "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300",
   bad: "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300",
   info: "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300",
   muted: "text-muted-foreground",

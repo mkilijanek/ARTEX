@@ -94,6 +94,10 @@
       "aria-allowed-attr": 1,
       "button-name": 1
     },
+    "admin|dark|/system/asm/changes/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
     "admin|dark|/system/asm/run/": {
       "aria-allowed-attr": 1,
       "button-name": 1
@@ -244,6 +248,10 @@
       "button-name": 1
     },
     "admin|light|/system/asm/apis/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1
+    },
+    "admin|light|/system/asm/changes/": {
       "aria-allowed-attr": 1,
       "button-name": 1
     },
@@ -409,6 +417,11 @@
       "color-contrast": 1
     },
     "analyst|light|/system/asm/apis/": {
+      "aria-allowed-attr": 1,
+      "button-name": 1,
+      "color-contrast": 1
+    },
+    "analyst|light|/system/asm/changes/": {
       "aria-allowed-attr": 1,
       "button-name": 1,
       "color-contrast": 1

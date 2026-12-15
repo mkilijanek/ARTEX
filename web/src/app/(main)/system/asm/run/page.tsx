@@ -319,6 +319,16 @@ function RunInner() {
     }
   };
 
+  // #coverage (the change explorer's coverage link, #513) opens the run's coverage.json once it is listed as stored.
+  const coverageStored = artifacts.some((a) => a.name === "coverage.json");
+  const openedCoverage = React.useRef(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: show is recreated each render; the ref runs it once.
+  React.useEffect(() => {
+    if (openedCoverage.current || !coverageStored || window.location.hash !== "#coverage") return;
+    openedCoverage.current = true;
+    void show("coverage.json");
+  }, [coverageStored]);
+
   if (!id) return <p className="text-sm">No run selected.</p>;
   const stored = new Map(artifacts.map((a) => [a.name, a]));
   const counters = runCounters(run?.counters);
