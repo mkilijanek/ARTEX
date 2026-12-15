@@ -84,6 +84,78 @@ func TestASMAPIDocRunCapIsCumulativeAcrossPasses(t *testing.T) {
 	}
 }
 
+// Two passes of one run started together (two executors of the run) never overlap: the second waits for the first's
+// pass lock, then finds the origin spent, so the origin's cap holds and no approved path is requested twice. The first
+// pass is held inside its first request until the second is seen waiting (or, without the lock, inside a request too).
+func TestASMAPIDocConcurrentPassesKeepTheOriginCap(t *testing.T) {
+	x := newASMDocFix(t)
+	entered, waiting, release := make(chan struct{}, 8), make(chan struct{}, 1), make(chan struct{})
+	x.doc.set("/openapi.json", func(rw http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		<-release
+		http.NotFound(rw, r)
+	})
+	x.s.asmRT().apiDocWaiting = func() { waiting <- struct{}{} }
+	x.observe(x.ctx)
+	errs := make(chan error, 2)
+	pass := func() {
+		_, err := x.s.asmRunAPIDocDiscovery(context.Background(), x.session(x.run))
+		errs <- err
+	}
+	go pass()
+	<-entered // the first pass is inside its first request
+	go pass()
+	select {
+	case <-waiting: // the second pass waits for the first's lock
+	case <-entered: // the second pass is fetching too (no lock): the assertions below then fail
+	}
+	close(release)
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	reqs := x.doc.requests()
+	per := map[string]int{}
+	for _, r := range reqs {
+		per[strings.TrimPrefix(r, "GET ")]++
+	}
+	for _, p := range asm.DefaultAPIDocPaths() {
+		if per[p] != 1 {
+			t.Fatalf("%s requested %d times: %v", p, per[p], reqs)
+		}
+	}
+	if got := x.docRequests(); got > asm.DefaultAPIDocBudget().FetchesPerOrigin {
+		t.Fatalf("%d requests over the origin cap: %v", got, reqs)
+	}
+	if c := x.counters(); c["api_doc_fetches"] != 4 || c["api_doc_fetches_recorded"] != 4 {
+		t.Fatalf("counters %v", c)
+	}
+}
+
+// A request charged whose pair was never stored (the process died between the request and its coverage write) leaves
+// its origin unknown: the next pass takes every origin as spent and makes no request.
+func TestASMAPIDocUnrecordedChargeSpendsEveryOrigin(t *testing.T) {
+	x := newASMDocFix(t)
+	x.observe(x.ctx)
+	if err := x.s.asmChargeAPIDocFetch(context.Background(), x.run, asm.DefaultAPIDocBudget().FetchesPerRun); err != nil {
+		t.Fatal(err)
+	}
+	sum := x.discover(x.run)
+	if got := x.docRequests(); got != 0 || sum.Attempted != 0 {
+		t.Fatalf("requests after an unrecorded charge: %v (%+v)", x.doc.requests(), sum)
+	}
+	cov := x.docCov(x.run)
+	if len(cov) != len(asm.DefaultAPIDocPaths()) {
+		t.Fatalf("coverage %v", cov)
+	}
+	for _, c := range cov {
+		if !strings.HasSuffix(c, "budget_exhausted/"+asmDocBudget) {
+			t.Fatalf("coverage %v", cov)
+		}
+	}
+}
+
 // The origin cap: a pass stopped inside an origin after a redirect chain (its other pairs not recorded, resumable) is
 // resumed by a second pass, which makes no further request to that origin: the requests of the stopped pass are not
 // known from its coverage, so the origin is taken as spent (fail closed) and its pairs are recorded budget_exhausted.

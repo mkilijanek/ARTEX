@@ -190,14 +190,26 @@ func (s *Server) asmRunAPIDocs(ctx context.Context, ses *asmSession, stop string
 	if err != nil {
 		return sum, err
 	}
-	// The caps are the run's, not the pass's (Q04 of #464): this runs at the end of every work loop of the run and again
-	// in a resumed run, and a pair's coverage attempt is not its request count (a redirect hop is a request, so is an
-	// attempt that ended refused or stopped). The run cap is kept durably: every request is charged to the run's
-	// api_doc_fetches before it is made (asmChargeAPIDocFetch). The origin cap fails closed: an origin with a pair an
-	// earlier pass recorded is taken as spent, so its other pairs are budget_exhausted without a request. It depends on
-	// that coverage: two passes of one run at the same moment may both fetch from an origin neither had touched, and a
-	// request charged whose attempt was never stored (the process died, the write failed) does not mark its origin;
-	// the run cap still holds in both cases. A pair this run already recorded is not fetched again.
+	// The caps are the run's, not the pass's (Q04 of #464): this runs at the end of every work loop of the run, again in
+	// a resumed run, and possibly in two executors of one run at once; and a pair's coverage attempt is not its request
+	// count (a redirect hop is a request, so is an attempt that ended refused or stopped).
+	//
+	//   - The passes of one run never overlap: each holds the run's pass lock (db.LockASMAPIDocPass, a database lock, so
+	//     also across processes) from before it reads the run's state until its last write.
+	//   - The run cap is durable: every request is charged to the run's api_doc_fetches before it is made
+	//     (asmChargeAPIDocFetch), and each pass reads it before calling for a pair.
+	//   - The origin cap fails closed: an origin with a pair an earlier pass recorded is taken as spent, so its other
+	//     pairs are budget_exhausted without a request. An origin no pair recorded has had no request: after each call
+	//     whose pair is stored, api_doc_fetches_recorded is raised to api_doc_fetches (asmAPIDocRecorded); a pass that
+	//     finds a charged request not followed by its stored pair (the process died, the coverage write failed) cannot
+	//     tell its origin, and takes every origin as spent.
+	//
+	// A pair this run already recorded is not fetched again.
+	release, err := s.m.pg.LockASMAPIDocPass(context.WithoutCancel(ctx), ses.run.ID, rt.apiDocWaiting)
+	if err != nil {
+		return sum, fmt.Errorf("lock the pass: %w", err)
+	}
+	defer release()
 	man, err := s.m.pg.ASMRunCoverage(ctx, ses.run.ID)
 	if err != nil {
 		return sum, fmt.Errorf("read coverage: %w", err)
@@ -210,6 +222,11 @@ func (s *Server) asmRunAPIDocs(ctx context.Context, ses *asmSession, stop string
 			spent[e.Target] = true
 		}
 	}
+	charged, recorded, err := s.asmAPIDocFetched(ctx, ses.run.ID)
+	if err != nil {
+		return sum, fmt.Errorf("read counters: %w", err)
+	}
+	unaccounted := charged > recorded // a request whose origin is unknown: every origin is spent
 	record := func(check, target string, o asm.CoverageOutcome, detail string) {
 		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
 		defer cancel()
@@ -250,15 +267,16 @@ func (s *Server) asmRunAPIDocs(ctx context.Context, ses *asmSession, stop string
 				record(check, o.endpointKey, asm.CoverageNotRun, stopReason)
 				continue
 			}
-			fetched, err := s.asmAPIDocFetched(ctx, ses.run.ID)
+			fetched, _, err := s.asmAPIDocFetched(ctx, ses.run.ID)
 			if err != nil {
 				return sum, fmt.Errorf("read counters: %w", err)
 			}
-			if spent[o.endpointKey] || fetched >= int64(lim.FetchesPerRun) {
+			if unaccounted || spent[o.endpointKey] || fetched >= int64(lim.FetchesPerRun) {
 				record(check, o.endpointKey, asm.CoverageBudgetExhausted, asmDocBudget)
 				continue
 			}
 			cov, detail, ended, err := s.asmAPIDocCall(ctx, o, p, budget)
+			s.asmAPIDocRecorded(ctx, ses.run.ID, check, o.endpointKey)
 			sum.Attempted++
 			switch {
 			case err != nil:
@@ -305,15 +323,46 @@ func (s *Server) asmAPIDocCall(ctx context.Context, o asmAPIDocOrigin, path stri
 // asmCtrAPIDocFetches counts the declared-metadata requests of a run, every redirect hop and failed attempt included.
 const asmCtrAPIDocFetches = "api_doc_fetches"
 
-// asmAPIDocFetched is the number of declared-metadata requests every pass of the run has made so far.
-func (s *Server) asmAPIDocFetched(ctx context.Context, runID int64) (int64, error) {
+// asmCtrAPIDocRecorded is the value of asmCtrAPIDocFetches when the last call's pair was found stored (asmAPIDocRecorded).
+const asmCtrAPIDocRecorded = "api_doc_fetches_recorded"
+
+// asmAPIDocFetched is the number of declared-metadata requests every pass of the run has made so far (charged), and
+// how many of them are known to belong to a stored pair (recorded).
+func (s *Server) asmAPIDocFetched(ctx context.Context, runID int64) (charged, recorded int64, err error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWriteTimeout) // a window closing now is not a read error
 	defer cancel()
 	run, err := s.m.pg.GetASMRun(ctx, runID)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return parseASMCounters(run.Counters)[asmCtrAPIDocFetches], nil
+	c := parseASMCounters(run.Counters)
+	return c[asmCtrAPIDocFetches], c[asmCtrAPIDocRecorded], nil
+}
+
+// asmAPIDocRecorded raises the run's recorded requests to its charged ones once the pair (check, target) of the call
+// that made them is stored, under the pass lock (no other request of the run is charged meanwhile). When the pair is
+// not stored, or this fails, the gap stays and the next pass takes every origin as spent.
+func (s *Server) asmAPIDocRecorded(ctx context.Context, runID int64, check, target string) {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWriteTimeout)
+	defer cancel()
+	man, err := s.m.pg.ASMRunCoverage(wctx, runID)
+	if err != nil {
+		return
+	}
+	if !slices.ContainsFunc(man.Entries, func(e asm.CoverageEntry) bool { return e.Check == check && e.Target == target }) {
+		return
+	}
+	_ = s.m.pg.WithASMRun(wctx, runID, func(t *db.ASMRunTx) error {
+		if t.Run.Status != db.ASMRunRunning {
+			return nil
+		}
+		c := parseASMCounters(t.Run.Counters)
+		if c[asmCtrAPIDocRecorded] == c[asmCtrAPIDocFetches] {
+			return nil
+		}
+		c[asmCtrAPIDocRecorded] = c[asmCtrAPIDocFetches]
+		return t.SetCounters(c.marshal())
+	})
 }
 
 // asmChargeAPIDocFetch charges one declared-metadata request to the run before it is made, under the run's lock, so the

@@ -182,6 +182,7 @@ type asmRuntime struct {
 	recordObs      asmObsWriter      // nil: db.RecordASMObservation (asm_observe.go)
 	recordCov      asmCovWriter      // nil: db.RecordASMCoverage (asm_coverage.go)
 	apiDoc         *asm.APIDocBudget // nil: asm.DefaultAPIDocBudget (declared-metadata discovery, asm_api_doc.go)
+	apiDocWaiting  func()            // nil in production; tests learn that a pass waits for another's lock
 
 	mu        sync.Mutex
 	limiters  map[int64]*asm.Limiter
