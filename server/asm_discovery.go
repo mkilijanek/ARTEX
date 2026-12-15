@@ -61,7 +61,8 @@ import (
 //   - Declared metadata (#463). When no item is left to claim, asmRunAPIDocs (asm_api_doc.go) fetches the scope's
 //     approved declared-metadata paths from the HTTP(S) origins the run observed, each through the same gate, and
 //     ingests a valid document atomically as a documented-discovered revision. It is not a work item kind: the kind
-//     column of asm_discovery_work is closed by a CHECK (migration 5017), and this slice adds no migration.
+//     column of asm_discovery_work is closed by a CHECK (migration 5017), and this slice adds no migration. Only the
+//     discovery executor runs it; the fingerprint executor (asm_fingerprint.go) shares the loop but not this phase.
 //   - Order. Items run one at a time in the claim order (depth, kind, target, endpoint fields, ID): the discovery tools
 //     are sequential tools, so the recorded results are deterministic. Two executors of one run never get the same item
 //     (the claim of db.ClaimASMWork is exclusive) and a settle names its claim's attempt (the fence).
@@ -299,7 +300,7 @@ func (s *Server) asmRunDiscovery(ctx context.Context, ses *asmSession) error {
 	if err := s.asmPlanWork(ctx, ses, rev, q, asm.SeedDiscovery(ses.base)); err != nil {
 		return err
 	}
-	return s.asmWorkLoop(ctx, ses, rev, q)
+	return s.asmWorkLoop(ctx, ses, rev, q, true)
 }
 
 // asmWorkBegin prepares an executor of the run of ses: its context (asmDiscoveryContext, with the run's conversation),
@@ -329,15 +330,16 @@ func (s *Server) asmWorkBegin(ctx context.Context, ses *asmSession) (context.Con
 
 // asmWorkLoop claims the run's planned items of rev one at a time in the claim order and executes them, planning the
 // items they produce through q, until nothing is left, the window closes, the tool budget is spent or the run ends.
-func (s *Server) asmWorkLoop(ctx context.Context, ses *asmSession, rev asm.WorkRevision, q *asm.DiscoveryQueue) error {
+// docs runs the declared-metadata phase (#463) at the end: the discovery executor's, not the fingerprint executor's.
+func (s *Server) asmWorkLoop(ctx context.Context, ses *asmSession, rev asm.WorkRevision, q *asm.DiscoveryQueue, docs bool) error {
 	pg, rt, runID := s.m.pg, s.asmRT(), ses.run.ID
 	for {
 		if ses.windowClosed(rt.clock.Now()) {
-			return s.asmCloseAll(ctx, ses, rev, asm.ReasonWindowClosed)
+			return s.asmCloseAll(ctx, ses, rev, asm.ReasonWindowClosed, docs)
 		}
 		if err := ctx.Err(); err != nil {
 			if errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
-				return s.asmCloseAll(ctx, ses, rev, asm.ReasonWindowClosed)
+				return s.asmCloseAll(ctx, ses, rev, asm.ReasonWindowClosed, docs)
 			}
 			return err
 		}
@@ -360,6 +362,9 @@ func (s *Server) asmWorkLoop(ctx context.Context, ses *asmSession, rev asm.WorkR
 		if len(claimed) == 0 {
 			// The work items are done: declared-metadata discovery (#463, asm_api_doc.go) fetches the approved paths
 			// from the HTTP(S) origins the run observed, through the same gate.
+			if !docs {
+				return nil
+			}
 			if _, err := s.asmRunAPIDocs(ctx, ses, ""); err != nil {
 				return fmt.Errorf("declared-metadata discovery: %w", err)
 			}
@@ -381,7 +386,7 @@ func (s *Server) asmWorkLoop(ctx context.Context, ses *asmSession, rev asm.WorkR
 		case ex.ended:
 			return nil
 		case ex.detail == asmReasonBudget: // the run's tool budget is spent: nothing more can run
-			return s.asmCloseAll(ctx, ses, rev, asmReasonBudget)
+			return s.asmCloseAll(ctx, ses, rev, asmReasonBudget, docs)
 		}
 	}
 }
@@ -459,9 +464,9 @@ func (s *Server) asmSettleWork(ctx context.Context, runID int64, w asm.DurableWo
 }
 
 // asmCloseAll ends the executor with reason: asmCloseWork, then every declared-metadata pair of the run's observed
-// origins not yet recorded is recorded not_run with the same reason (#463), with no fetch.
-func (s *Server) asmCloseAll(ctx context.Context, ses *asmSession, rev asm.WorkRevision, reason string) error {
-	if err := s.asmCloseWork(ctx, ses, rev, reason); err != nil {
+// origins not yet recorded is recorded not_run with the same reason (#463), with no fetch (only when docs).
+func (s *Server) asmCloseAll(ctx context.Context, ses *asmSession, rev asm.WorkRevision, reason string, docs bool) error {
+	if err := s.asmCloseWork(ctx, ses, rev, reason); err != nil || !docs {
 		return err
 	}
 	if _, err := s.asmRunAPIDocs(context.WithoutCancel(ctx), ses, reason); err != nil {

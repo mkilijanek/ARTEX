@@ -272,7 +272,7 @@ func (s *Server) asmRunAPIDocs(ctx context.Context, ses *asmSession, stop string
 // asmAPIDocCall makes the one gated call of (origin, path) and returns the outcome its coverage attempt records. ended
 // is true when the run is not running any more; err when the gate could not decide the call.
 func (s *Server) asmAPIDocCall(ctx context.Context, o asmAPIDocOrigin, path string, budget *asm.APIDocFetchBudget) (asm.CoverageOutcome, string, bool, error) {
-	cov := &asmCallCov{check: asmAPIDocCheckName(path), target: o.endpointKey, pinned: true}
+	cov := &asmCallCov{check: asmAPIDocCheckName(path), target: o.endpointKey}
 	// The evidence reference of the attempt: the pair, so a replay of the same pair in this run is the same attempt.
 	ev := sha256.Sum256([]byte(o.endpointKey + "\x00" + path))
 	cctx := context.WithValue(context.WithValue(ctx, asmCovKey{}, cov), asmToolUseKey{}, "apidoc-"+hex.EncodeToString(ev[:12]))
@@ -346,6 +346,8 @@ func (s *Server) asmAPIDocFetch(ctx context.Context, ses *asmSession, o asmAPIDo
 		ses.cov.set(asm.CoverageNotRun, asmDocEndpointChanged)
 		return nil, detail + " " + asmDocEndpointChanged, nil, nil
 	}
+	// Coverage is keyed by the endpoint the fetch dials (#467): the checked address, which is the observed one.
+	ses.cov.endpoint(ses.run.ScheduleID, tg.host, tg.d.Checked, o.port, o.scheme)
 	base, err := asmHTTPTarget(tg.host, o.scheme, o.port)
 	if err != nil {
 		return nil, detail, nil, err

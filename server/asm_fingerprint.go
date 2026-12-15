@@ -85,7 +85,7 @@ func (s *Server) asmRunFingerprint(ctx context.Context, ses *asmSession) error {
 	if err := s.asmPlanWork(ctx, ses, rev, q, items); err != nil {
 		return err
 	}
-	return s.asmWorkLoop(ctx, ses, rev, q)
+	return s.asmWorkLoop(ctx, ses, rev, q, false)
 }
 
 // asmOwnedAssets returns the run's owned assets, sorted by host, each with its first owned, non-excluded address.
