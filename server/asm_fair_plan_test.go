@@ -306,14 +306,16 @@ func fairFirstUnchecked(dns map[string]string, n, cur int) int64 {
 
 // fairCycle runs f until every one of n baseline hosts was re-checked (at most maxRuns runs), checking that each run
 // starts at the first host the previous one did not reach and that no host is checked twice before the cycle wraps.
-// before runs ahead of each run (after the clock is set). It returns the number of runs.
-func fairCycle(t *testing.T, f *asmFixture, n, maxRuns int, before func()) int {
+// before runs ahead of each run (after the clock is set). It returns the number of runs and how many hosts each run
+// re-checked for the first time in the cycle.
+func fairCycle(t *testing.T, f *asmFixture, n, maxRuns int, before func()) (int, []int) {
 	t.Helper()
 	start := f.clock.Now()
 	seen := map[string]int{}
 	var first map[string]bool
 	want := int64(0)
 	runs := 0
+	var fresh []int
 	for runs < maxRuns && len(seen) < n {
 		f.clock.set(start.Add(time.Duration(runs) * time.Minute))
 		if before != nil {
@@ -340,20 +342,32 @@ func fairCycle(t *testing.T, f *asmFixture, n, maxRuns int, before func()) int {
 		if len(seen) == before {
 			t.Fatalf("run %d checked no new baseline host: %s", runs, st)
 		}
+		fresh = append(fresh, len(seen)-before)
 	}
 	if len(seen) != n {
 		t.Fatalf("%d of %d baseline hosts re-checked in %d runs", len(seen), n, runs)
 	}
-	return runs
+	return runs, fresh
 }
 
-// A baseline of 4x the cap is re-checked in full by consecutive runs (4 to 5 of them): each run starts where the
-// previous stopped, no host is skipped, and none is checked twice before the cycle wraps.
+// A baseline of 4x the cap is re-checked in full by consecutive runs: each run starts where the previous stopped, no
+// host is skipped, and none is checked twice before the cycle wraps. The cycle's length follows from the plan, not a
+// constant: every run but the last re-checks at least the share of new hosts (the rest of the baseline only gets the tool
+// budget the other stages, such as fingerprinting and API document retrieval, left), so the cycle takes at most
+// ceil(n / share) runs and at least ceil(n / (cap - seeds)); and as equal runs re-check equally many, exactly
+// ceil(n / c) runs, c being what one run re-checks.
 func TestASMFairPlanRotationCoversBaseline(t *testing.T) {
 	const n = 4 * fairCap
+	const most, least = (n + fairShare - 1) / fairShare, (n + fairCap - fairSeeds - 1) / (fairCap - fairSeeds)
 	f := fairFixture(t, fairCap, n, fairNew, 0)
-	if runs := fairCycle(t, f, n, 6, nil); runs < 4 || runs > 5 {
-		t.Fatalf("cycle of %d runs, want 4 to 5", runs)
+	runs, fresh := fairCycle(t, f, n, most, nil)
+	for i, c := range fresh[:len(fresh)-1] {
+		if c < fairShare || c != fresh[0] {
+			t.Fatalf("run %d re-checked %d new hosts, want the share %d at least and as many as run 1 (%v)", i+1, c, fairShare, fresh)
+		}
+	}
+	if want := (n + fresh[0] - 1) / fresh[0]; runs != want || runs < least || runs > most {
+		t.Fatalf("cycle of %d runs (%v), want ceil(%d / %d) = %d, within [%d, %d]", runs, fresh, n, fresh[0], want, least, most)
 	}
 }
 
@@ -384,7 +398,7 @@ func TestASMFairPlanRotationAdvancesUnderWindowCuts(t *testing.T) {
 	f := fairFixture(t, fairCap, n, fairNew, 0)
 	wr.asmFakeResolver, wr.f = f.res, f
 	f.s.asmRT().resolver = wr
-	runs := fairCycle(t, f, n, (n+k-1)/k+2, func() { wr.n.Store(0) })
+	runs, _ := fairCycle(t, f, n, (n+k-1)/k+2, func() { wr.n.Store(0) })
 	if runs > (n+k-1)/k+1 {
 		t.Fatalf("cycle of %d runs, want at most %d", runs, (n+k-1)/k+1)
 	}
