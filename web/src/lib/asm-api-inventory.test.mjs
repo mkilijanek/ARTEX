@@ -23,6 +23,7 @@ import {
   groupParameters,
   inventoryError,
   isAbortError,
+  latestRead,
   loadedOf,
   OMISSION_UNREADABLE,
   OPENAPI_OMISSIONS_SHOWN,
@@ -1192,4 +1193,72 @@ test("openAPIOmissionScopeLabel names a scope by its validated parts only", () =
     openAPIOmissionScopeLabel(openAPIOmissionScope(7, { kind: "operation", id: OP1 }, ORIGIN)),
     `schedule 7, operation ${OP1}, origin ${ORIGIN.slice(0, 16)}`,
   );
+});
+
+test("readOpenAPIOmissions checks the scope before the lists", () => {
+  const s = openAPIOmissionScope(7, { kind: "service", id: "svc-1" }, ORIGIN);
+  // Another scope without lists: a scope mismatch, never "missing" under the requested scope.
+  const other = scopedDoc(openAPIOmissionScope(8, { kind: "service", id: "svc-1" }, ORIGIN), {
+    omissions: undefined,
+    export_omissions: undefined,
+  });
+  assert.deepEqual(readOpenAPIOmissions(other, s), { kind: "scope_mismatch", scope: s });
+  assert.deepEqual(readOpenAPIOmissions({ "x-artex-inventory": [] }, s), { kind: "missing", scope: s });
+});
+
+// #512 review: stale answers and cancellation of the manifest read (the view's guard).
+test("latestRead drops an answer superseded by a later read, a change of scope or a cancel", () => {
+  const reads = latestRead();
+  // A later read supersedes an earlier one: the earlier is aborted and never applied.
+  const a = reads.begin();
+  const b = reads.begin();
+  assert.equal(a.signal.aborted, true);
+  assert.equal(a.current(), false);
+  assert.equal(b.current(), true);
+  b.done();
+  assert.equal(b.current(), true); // done only releases the controller; the answer still applies
+  // A change of scope (the view's effect cleanup) or the Cancel button: the read in flight is aborted and stale.
+  const c = reads.begin();
+  reads.cancel();
+  assert.equal(c.signal.aborted, true);
+  assert.equal(c.current(), false);
+  assert.equal(b.current(), false);
+  // A read begun after the cancel is current again; a late done of an earlier read does not release it.
+  const d = reads.begin();
+  c.done();
+  assert.equal(d.current(), true);
+  assert.equal(d.signal.aborted, false);
+  reads.cancel();
+  assert.equal(d.signal.aborted, true);
+  // An answer whose signal was aborted is never applied, even if nothing else began.
+  const e = reads.begin();
+  reads.cancel();
+  e.done();
+  assert.equal(e.current(), false);
+});
+
+test("a late answer of a superseded manifest read is dropped even when the reader ignores the abort", async () => {
+  const reads = latestRead();
+  const s1 = openAPIOmissionScope(7, { kind: "service", id: "svc-1" }, ORIGIN);
+  const s2 = openAPIOmissionScope(7, { kind: "service", id: "svc-2" }, ORIGIN);
+  const applied = [];
+  let release;
+  const slow = new Promise((r) => {
+    release = r;
+  });
+  const run = async (scope, get) => {
+    const read = reads.begin();
+    const r = await fetchOpenAPIOmissions(get, scope);
+    read.done();
+    if (read.current()) applied.push(r.scope.key);
+  };
+  const first = run(s1, async () => {
+    await slow; // ignores the abort signal, as the mock reader does
+    return scopedDoc(s1);
+  });
+  reads.cancel(); // the scope changes
+  await run(s2, async () => scopedDoc(s2));
+  release();
+  await first;
+  assert.deepEqual(applied, [s2.key]);
 });

@@ -233,6 +233,32 @@ func TestASMAPIInventoryExportInvalidClaimNeighbours(t *testing.T) {
 	if err := json.Unmarshal([]byte(after["openapi"]), &da); err != nil {
 		t.Fatal(err)
 	}
+	// The document echoes the exact scope it answers (the view shows a manifest only under that scope).
+	for _, d := range []oaDoc{db0, da} {
+		if string(d.Inventory["schedule_id"]) != fmt.Sprint(sid) || string(d.Inventory["selection"]) != "{}" ||
+			string(d.Inventory["origin_id"]) != `"`+org.ID+`"` {
+			t.Errorf("OpenAPI scope echo %s %s %s", d.Inventory["schedule_id"], d.Inventory["selection"], d.Inventory["origin_id"])
+		}
+	}
+	for _, sel := range []struct{ query, want string }{
+		{"service=" + in.Operations[0].Identity.ServiceID, `{"service":"` + in.Operations[0].Identity.ServiceID + `"}`},
+		{"operation=" + opThings, `{"operation":"` + opThings + `"}`},
+	} {
+		w := f.get(t, b+"/openapi.json?"+sel.query+"&origin="+org.ID)
+		var d oaDoc
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &d) != nil {
+			t.Fatalf("GET openapi.json?%s = %d %s", sel.query, w.Code, w.Body)
+		}
+		if string(d.Inventory["selection"]) != sel.want || string(d.Inventory["origin_id"]) != `"`+org.ID+`"` ||
+			string(d.Inventory["schedule_id"]) != fmt.Sprint(sid) || strings.Contains(w.Body.String(), apiInvalidValue) {
+			t.Errorf("OpenAPI ?%s scope echo %s %s %s", sel.query, d.Inventory["schedule_id"], d.Inventory["selection"], d.Inventory["origin_id"])
+		}
+		var exp []apiOmission
+		_ = json.Unmarshal(d.Inventory["export_omissions"], &exp)
+		if !apiOmissionListed(exp, want) {
+			t.Errorf("OpenAPI ?%s export_omissions %+v", sel.query, exp)
+		}
+	}
 	for _, k := range []string{"coverage", "partial", "omissions", "schedule_id", "selection", "origin_id"} {
 		if !apiReadSameJSON(t, db0.Inventory[k], da.Inventory[k]) {
 			t.Errorf("OpenAPI x-artex-inventory.%s changed: %s -> %s", k, db0.Inventory[k], da.Inventory[k])

@@ -59,6 +59,7 @@ import {
   isDigestId,
   isServiceId,
   type LoadedList,
+  latestRead,
   loadedOf,
   mergeRelationships,
   nestFields,
@@ -441,41 +442,27 @@ function OpenAPIOmissions({
     key,
     view: { kind: "idle" },
   });
-  const inflight = React.useRef<AbortController | null>(null);
-  const generation = React.useRef(0);
+  const [reads] = React.useState(latestRead);
   // A new scope, or leaving the page, cancels the read in flight: its answer is never shown.
   // biome-ignore lint/correctness/useExhaustiveDependencies: key is the scope; its change must run the cleanup.
-  React.useEffect(
-    () => () => {
-      generation.current++;
-      inflight.current?.abort();
-      inflight.current = null;
-    },
-    [key],
-  );
+  React.useEffect(() => () => reads.cancel(), [key, reads]);
   const view: OmissionView = state.key === key ? state.view : { kind: "idle" };
   const cancel = () => {
-    generation.current++;
-    inflight.current?.abort();
-    inflight.current = null;
+    reads.cancel();
     setState({ key, view: { kind: "cancelled" } });
   };
   const load = async () => {
-    inflight.current?.abort();
-    const ctl = new AbortController();
-    inflight.current = ctl;
-    const mine = ++generation.current;
+    const read = reads.begin();
     setState({ key, view: { kind: "busy" } });
     let next: OmissionView;
     try {
-      next = await fetchOpenAPIOmissions((p) => http<unknown>(p, { signal: ctl.signal }), scope);
+      next = await fetchOpenAPIOmissions((p) => http<unknown>(p, { signal: read.signal }), scope);
     } catch (e) {
       next = isAbortError(e) ? { kind: "cancelled" } : { kind: "error", error: exportError(e) };
     }
-    if (inflight.current === ctl) inflight.current = null;
+    read.done();
     // An answer for an earlier request or another scope, or one cancelled meanwhile, is dropped.
-    if (mine !== generation.current || ctl.signal.aborted) return;
-    setState({ key, view: next });
+    if (read.current()) setState({ key, view: next });
   };
   return (
     <div className="space-y-1" data-testid="openapi-omissions">

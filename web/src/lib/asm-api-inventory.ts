@@ -580,13 +580,47 @@ export type OpenAPIOmissionResult =
   | { kind: "scope_mismatch"; scope: OpenAPIOmissionScope }
   | { kind: "invalid_selection" };
 
-// readOpenAPIOmissions reads the manifest of a document fetched for scope: the scope is checked first, so a document of
-// another selection is never shown, even one that carries a manifest.
+// readOpenAPIOmissions reads the manifest of a document fetched for scope. A document without its x-artex-inventory
+// extension is "missing"; otherwise the scope is checked before the lists, so a document of another selection is never
+// shown (nor labelled with the requested scope), whether it carries a manifest or not.
 export function readOpenAPIOmissions(v: unknown, scope: OpenAPIOmissionScope): OpenAPIOmissionResult {
-  const manifest = parseOpenAPIOmissions(v);
-  if (manifest === null) return { kind: "missing", scope };
+  if (!isObj(v) || !isObj(v["x-artex-inventory"])) return { kind: "missing", scope };
   if (!openAPIDocumentScope(v, scope)) return { kind: "scope_mismatch", scope };
-  return { kind: "manifest", scope, manifest };
+  const manifest = parseOpenAPIOmissions(v);
+  return manifest === null ? { kind: "missing", scope } : { kind: "manifest", scope, manifest };
+}
+
+// LatestRead keeps one read in flight at a time and says whether its answer may still be applied: a later begin or a
+// cancel (the view calls it on a change of scope, on unmount and on the Cancel button) aborts the earlier read and makes
+// its answer stale, so an answer that arrives late is dropped even when the reader ignores the abort signal.
+export interface LatestRead {
+  begin(): { signal: AbortSignal; current: () => boolean; done: () => void };
+  cancel(): void;
+}
+
+export function latestRead(): LatestRead {
+  let generation = 0;
+  let inflight: AbortController | null = null;
+  return {
+    begin() {
+      inflight?.abort();
+      const ctl = new AbortController();
+      inflight = ctl;
+      const mine = ++generation;
+      return {
+        signal: ctl.signal,
+        current: () => mine === generation && !ctl.signal.aborted,
+        done: () => {
+          if (inflight === ctl) inflight = null;
+        },
+      };
+    },
+    cancel() {
+      generation++;
+      inflight?.abort();
+      inflight = null;
+    },
+  };
 }
 
 // fetchOpenAPIOmissions reads the OpenAPI document of one scope (the path apiInvExportTarget builds) and its manifest. A
