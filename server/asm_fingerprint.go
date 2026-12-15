@@ -21,8 +21,14 @@ import (
 //     budget and the #337 scan slot). The scans are started together and the scan slot alone bounds how many run at
 //     once (the only parallelism, ADR 0022 2.6). A host whose port_scan coverage entry in this run is already ok, empty
 //     or partial attempt is not scanned again (a restart, or a scan the model made). The scans cut by the tool budget
-//     are each recorded budget_exhausted PLAN_BUDGET. Scans are not durable items: two executors of one run started
-//     together could both scan a host (the executor is meant to run once per run, #392).
+//     are each recorded budget_exhausted PLAN_BUDGET. One scan per host per run (#392): before a scan is started its
+//     host is taken in the run's scan claims (claimHostScan). A claim is held while the scan runs and kept when it
+//     finished, so another executor of the run in this process skips the host without a call and without a coverage
+//     attempt; a scan that did not finish (cut by a stop) gives its claim back, so the next executor may scan it again,
+//     and an executor of a restarted process skips a host whose scan an earlier attempt finished (the coverage check
+//     above). Scans are guarded, not durable items: a durable item needs a new work kind, which the kind CHECK of
+//     migration 5017 refuses, and #392 adds no migration. When the window has closed before the scans, each owned
+//     asset not yet scanned gets a not_run WINDOW_CLOSED port_scan attempt (no call).
 //   - Endpoint items. Each open TCP port of an owned asset becomes one durable endpoint_probe item: the asset's host as
 //     the virtual host (the tools address a recorded asset by its name), the asset's first owned address, no scheme. Its
 //     execution is the service step of asm.PlanProbes (asm_service_probe, its coverage keyed by the tool: the endpoint
@@ -67,7 +73,11 @@ func (s *Server) asmRunFingerprint(ctx context.Context, ses *asmSession) error {
 		return err
 	}
 	defer stop()
-	if !ses.windowClosed(s.asmRT().clock.Now()) && ctx.Err() == nil {
+	if ses.windowClosed(s.asmRT().clock.Now()) {
+		if err := s.asmScansNotRun(ctx, ses); err != nil {
+			return err
+		}
+	} else if ctx.Err() == nil {
 		ended, err := s.asmHostScans(ctx, ses)
 		if err != nil || ended {
 			return err
@@ -154,9 +164,13 @@ func (s *Server) asmHostScans(ctx context.Context, ses *asmSession) (ended bool,
 		wg      sync.WaitGroup
 		mu      sync.Mutex
 		results []asmWorkExec
+		rt      = s.asmRT()
 	)
 	for _, st := range steps {
 		host := st.Args["host"]
+		if !rt.claimHostScan(ses.run.ID, host) {
+			continue // another executor of this run scans the host, or scanned it
+		}
 		e, _ := asmCovLookup(man, asm.CheckPortScan, host)
 		if slices.ContainsFunc(e.Attempts, func(a asm.CoverageAttempt) bool { return asmStepFinished(a.Outcome) }) {
 			continue // an attempt finished it (the entry's own outcome keeps a worse attempt by precedence, #376)
@@ -169,6 +183,9 @@ func (s *Server) asmHostScans(ctx context.Context, ses *asmSession) (ended bool,
 				func(c context.Context) func(*asmSession) (map[string]any, string, asmCounters, error) {
 					return s.asmPortScanCall(c, host)
 				})
+			if !asmStepFinished(ex.outcome) {
+				rt.releaseHostScan(ses.run.ID, host) // not finished: a later executor may scan it again
+			}
 			mu.Lock()
 			results = append(results, ex)
 			mu.Unlock()
@@ -182,6 +199,53 @@ func (s *Server) asmHostScans(ctx context.Context, ses *asmSession) (ended bool,
 		ended = ended || ex.ended
 	}
 	return ended, nil
+}
+
+// claimHostScan takes host for the one port scan of run runID in this process; false while another executor holds it
+// (its scan runs, or finished).
+func (rt *asmRuntime) claimHostScan(runID int64, host string) bool {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.scans == nil {
+		rt.scans = map[int64]map[string]bool{}
+	}
+	if rt.scans[runID] == nil {
+		rt.scans[runID] = map[string]bool{}
+	}
+	if rt.scans[runID][host] {
+		return false
+	}
+	rt.scans[runID][host] = true
+	return true
+}
+
+// releaseHostScan gives back the claim of a scan that did not finish.
+func (rt *asmRuntime) releaseHostScan(runID int64, host string) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	delete(rt.scans[runID], host)
+}
+
+// asmScansNotRun records a not_run WINDOW_CLOSED port_scan attempt for each owned asset of the run whose scan no attempt
+// finished, when the window closed before the host scans (no call is made).
+func (s *Server) asmScansNotRun(ctx context.Context, ses *asmSession) error {
+	assets, _, err := s.asmOwnedAssets(ctx, ses)
+	if err != nil {
+		return err
+	}
+	man, err := s.m.pg.ASMRunCoverage(ctx, ses.run.ID)
+	if err != nil {
+		return fmt.Errorf("read coverage: %w", err)
+	}
+	var pairs [][2]string
+	for _, a := range assets {
+		e, _ := asmCovLookup(man, asm.CheckPortScan, a.Key())
+		if !slices.ContainsFunc(e.Attempts, func(at asm.CoverageAttempt) bool { return asmStepFinished(at.Outcome) }) {
+			pairs = append(pairs, [2]string{asm.CheckPortScan, a.Key()})
+		}
+	}
+	s.asmRecordSteps(ctx, ses, pairs, asm.CoverageNotRun, asm.ReasonWindowClosed)
+	return nil
 }
 
 // asmScanPlan is the host scan plan of eps (asm.PlanHostScans) without its budget marker, and the scans the run's tool
@@ -459,7 +523,11 @@ func (s *Server) asmRecordSteps(ctx context.Context, ses *asmSession, pairs [][2
 		if p[0] == "" || p[1] == "" {
 			continue
 		}
-		failed = asmAddDelta(failed, s.asmRecordCoverage(wctx, ses.run.ID, asmWorkTool, asm.CoverageEntry{Check: p[0], Target: p[1], Outcome: outcome, Detail: detail}))
+		if !s.asmUnlessSettled(ses.run.ID, func() {
+			failed = asmAddDelta(failed, s.asmRecordCoverage(wctx, ses.run.ID, asmWorkTool, asm.CoverageEntry{Check: p[0], Target: p[1], Outcome: outcome, Detail: detail}))
+		}) {
+			break // late: the run is being finalized
+		}
 	}
 	if len(failed) > 0 {
 		_ = s.asmAddCounters(wctx, ses.run.ID, failed) // the lost attempt is logged and marked by asmRecordCoverage

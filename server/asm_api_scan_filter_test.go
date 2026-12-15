@@ -68,6 +68,7 @@ func TestASMAPIE2ECatchAllNotFoundYieldsNoOperations(t *testing.T) {
 		in.Scope = json.RawMessage(`{"seed_domains":["asm-t.example"],"owned_cidrs":["203.0.113.0/24"],"sensitive_paths":["/.env","/boom","/boom2"]}`)
 		in.Limits = json.RawMessage(`{"user_agent":"` + asmActiveUA + `","top_ports":5}`)
 	})
+	f.modelOnly() // the subject is what the model's scripted probes add per run (see newASMFXFixture)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/boom2" {

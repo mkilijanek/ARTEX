@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http/httptest"
 	"net/netip"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -122,6 +124,7 @@ type asmFixture struct {
 	clock  *asmFakeClock
 	sched  *db.ASMSchedule
 	window time.Time
+	dials  *asmDialLog // the default dialer's record (no fixture dials out)
 	// request calls the HTTP API with the operator's bearer token.
 	request func(method, path, body string) *httptest.ResponseRecorder
 }
@@ -162,10 +165,32 @@ func newASMFixtureWith(t *testing.T, limits string, mod func(*db.ASMScheduleInpu
 		"asm-t-brand.example":  {"198.51.100.50"},
 		"hidden.example":       {"203.0.113.99"},
 	}}
+	f.dials = &asmDialLog{}
 	s.asmMu.Lock()
-	s.asmRuntime = &asmRuntime{lookups: f.look, resolver: f.res, clock: f.clock}
+	// No test dials out: the run's deterministic stages scan the owned assets, so every fixture has a dialer that
+	// refuses each connection and records it. The active fixtures replace it with their listeners.
+	s.asmRuntime = &asmRuntime{lookups: f.look, resolver: f.res, clock: f.clock, dial: f.dials.refuse}
 	s.asmMu.Unlock()
 	return f
+}
+
+// asmDialLog records the addresses a fixture was asked to dial and refuses every connection.
+type asmDialLog struct {
+	mu    sync.Mutex
+	addrs []string
+}
+
+func (d *asmDialLog) refuse(_ context.Context, _, addr string) (net.Conn, error) {
+	d.mu.Lock()
+	d.addrs = append(d.addrs, addr)
+	d.mu.Unlock()
+	return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+}
+
+func (d *asmDialLog) list() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.addrs...)
 }
 
 // run creates a running run of the fixture's schedule with its own conversation and returns the tool context.

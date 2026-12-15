@@ -261,6 +261,11 @@ func newASMFXFixture(t *testing.T) *asmFXFixture {
 		in.Scope = json.RawMessage(scopeDoc)
 		in.Limits = json.RawMessage(`{"user_agent":"` + asmActiveUA + `","top_ports":5}`)
 	})
+	// The acceptance rows of #314 evidenced here are about the model's own scripted calls: their exact requests,
+	// operations and revisions per run. The run's deterministic stages (#392) would add their own probes of the same
+	// tools first, so these runs leave them out; the stages are covered by asm_pipeline_test.go, asm_discovery_det_test.go
+	// and asm_fingerprint_test.go.
+	f.modelOnly()
 	pg := f.s.m.pg
 	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM assets WHERE domain LIKE $1`, "%"+asmFXDomain) })
 	var sc struct {

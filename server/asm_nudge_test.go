@@ -64,6 +64,8 @@ func TestASMFinishNudgeThenFinish(t *testing.T) {
 	}
 }
 
+// A model that ignores the reminders ends its stage without asm_finish_run: that is the LLM stage's status (no_finish),
+// and the run is decided by its deterministic stages (ADR 0022 C8), so it completes.
 func TestASMFinishNudgeIgnoredIsNoFinish(t *testing.T) {
 	f := newRunFixture(t, nil)
 	msgs := f.nudgeDriver(func(ctx context.Context, n int) error {
@@ -73,8 +75,8 @@ func TestASMFinishNudgeIgnoredIsNoFinish(t *testing.T) {
 		return nil // the model answers every reminder with text
 	})
 	r := f.mustRun(ASMRunRequest{})
-	if r.Status != db.ASMRunPartial || r.Complete || r.StopReason != "no_finish" {
-		t.Fatalf("run: %+v", r)
+	if r.Status != db.ASMRunComplete || !r.Complete || r.StopReason != "" || parseASMCounters(r.Counters)[asmCtrLLMStage+asmLLMNoFinish] != 1 {
+		t.Fatalf("run: %+v counters %s", r, r.Counters)
 	}
 	if n := len(msgs()); n != 1+asmMaxFinishNudges {
 		t.Fatalf("the agent was driven %d times, want the brief and %d reminders", n, asmMaxFinishNudges)
