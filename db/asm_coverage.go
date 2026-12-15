@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,6 +36,42 @@ import (
 
 // asmCoverageLockClass is the first key of the advisory lock that serializes the coverage writes of one run ("ACOV").
 const asmCoverageLockClass = 0x41434f56
+
+// asmAPIDocPassLockClass is the first key of the session advisory lock that serializes the declared-metadata passes of
+// one run ("AAPD").
+const asmAPIDocPassLockClass = 0x41415044
+
+// LockASMAPIDocPass takes the run's declared-metadata pass lock, a session advisory lock held on its own connection, so
+// that two passes of one run never overlap, in this process or another. waiting, when not nil, is called once before
+// it blocks because another holder has the lock. The returned release unlocks and returns the connection; a
+// connection whose unlock failed is discarded, which ends its session and the lock with it.
+func (d *DB) LockASMAPIDocPass(ctx context.Context, runID int64, waiting func()) (release func(), err error) {
+	conn, err := d.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var got bool
+	if err := conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1, $2)`, int32(asmAPIDocPassLockClass), int32(runID)).Scan(&got); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if !got {
+		if waiting != nil {
+			waiting()
+		}
+		if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1, $2)`, int32(asmAPIDocPassLockClass), int32(runID)); err != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn }) // the wait may have been cut mid-call
+			_ = conn.Close()
+			return nil, err
+		}
+	}
+	return func() {
+		if _, err := conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1, $2)`, int32(asmAPIDocPassLockClass), int32(runID)); err != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+		_ = conn.Close()
+	}, nil
+}
 
 // ErrASMCoverageFull is returned when a new (check, target) pair would exceed asm.MaxCoverageEntries retained attempts
 // for the run. It wraps asm.ErrCoverageFull as well.
