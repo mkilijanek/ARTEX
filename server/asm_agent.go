@@ -1043,9 +1043,16 @@ func (s *Server) toolASMDNS() actool.CoreTool {
 				// One mapping with the guard's resolution (asmDNSOutcome, #480). dns_resolve (A, AAAA) is empty only for a
 				// name that does not exist (NXDOMAIN): a name that answers without records of this type still exists, and
 				// this query did not ask for the other family (#378).
-				o, det := asmDNSOutcome(err, len(recs), !ses.cov.is(asm.CheckDNS), asmReasonProvider)
+				var o asm.CoverageOutcome
+				var det, cname string
+				if ses.cov.is(asm.CheckDNS) {
+					o, det, cname = s.asmResolveOutcome(ctx, h, err, len(recs), false, asmReasonProvider)
+				} else {
+					o, det = asmDNSOutcome(err, len(recs), true, asmReasonProvider)
+				}
 				ses.cov.set(o, det)
-				empty := err != nil && o == asm.CoverageEmpty // the answer that the name does not exist: not a failure
+				// The answer that the name does not exist, or that its CNAME dangles, is an answer, not a failure.
+				empty := err != nil && (o == asm.CoverageEmpty || cname != "")
 				if err != nil && !empty {
 					return nil, "name=" + h, nil, asmProviderErr(err)
 				}
@@ -1055,7 +1062,7 @@ func (s *Server) toolASMDNS() actool.CoreTool {
 				f := agent.NewDataFrame("asm")
 				return map[string]any{
 					"data_envelope": strings.TrimSpace(f.Intro()), "name": h, "type": qt, "records": frameJSON(f, "dns.records", recs),
-					"count": len(recs), "no_such_name": empty,
+					"count": len(recs), "no_such_name": empty && cname == "", "dangling_cname": cname,
 				}, fmt.Sprintf("name=%s type=%s records=%d", h, qt, len(recs)), asmCounters{"discovery_ok": 1}, nil
 			})
 		})
@@ -1310,11 +1317,11 @@ func (s *Server) asmRecordAssetCall(ctx context.Context, host, source string, re
 		// #480): a name that does not exist (NXDOMAIN, or no address of either family) is empty, a failed lookup is
 		// failed or timeout. A name outside the seed domains, or one that resolves into the control plane, is out of
 		// scope for it.
-		resolveOutcome := asm.CoverageOK
+		resolveOutcome, dangling := asm.CoverageOK, ""
 		switch {
 		case d.Reason == asm.ReasonResolveFailed:
-			o, det := asmDNSOutcome(d.ResolveErr, 0, true, asm.ReasonResolveFailed)
-			resolveOutcome = o
+			o, det, cname := s.asmResolveOutcome(ctx, d.Host, d.ResolveErr, 0, true, asm.ReasonResolveFailed)
+			resolveOutcome, dangling = o, cname
 			ses.cov.set(o, det)
 		case d.Reason == asm.ReasonControlPlane:
 			ses.cov.set(asm.CoverageOutOfScope, asm.ReasonControlPlane)
@@ -1331,6 +1338,10 @@ func (s *Server) asmRecordAssetCall(ctx context.Context, host, source string, re
 		}
 		now := rt.clock.Now().UTC()
 		res := map[string]any{"host": d.Host, "ownership": d.Class.Ownership(), "ips": ips, "resolved": d.Reason != asm.ReasonResolveFailed}
+		if dangling != "" {
+			res["dangling_cname"] = dangling // the target's name: the name exists and is kept
+			detail += " dangling_cname=" + asmStr(dangling, 120)
+		}
 		// A name that does not exist is not an asset of this run (#480): recording it would make a baseline host look
 		// present and never let its qualifying absence count. A baseline host whose re-check failed is not recorded
 		// either: the diff carries it over unchanged, its miss counter neither counted nor reset (ADR 0022 C2).

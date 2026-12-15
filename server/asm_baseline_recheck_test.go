@@ -22,8 +22,36 @@ import (
 // instead of the fake resolver's addresses. Every call is still recorded by the fake resolver.
 type asmDNSAnswers struct {
 	*asmFakeResolver
-	mu   sync.Mutex
-	errs map[string]error
+	mu        sync.Mutex
+	errs      map[string]error
+	cnameErrs map[string]error
+}
+
+// setCNAME scripts the name's own CNAME check: a target (a dangling CNAME), or an error.
+func (r *asmDNSAnswers) setCNAME(name, target string, err error) {
+	r.asmFakeResolver.mu.Lock()
+	if r.asmFakeResolver.cnames == nil {
+		r.asmFakeResolver.cnames = map[string]string{}
+	}
+	r.asmFakeResolver.cnames[name] = target
+	r.asmFakeResolver.mu.Unlock()
+	r.mu.Lock()
+	if err == nil {
+		delete(r.cnameErrs, name)
+	} else {
+		r.cnameErrs[name] = err
+	}
+	r.mu.Unlock()
+}
+
+func (r *asmDNSAnswers) LookupCNAME(ctx context.Context, name string) (string, error) {
+	r.mu.Lock()
+	err, ok := r.cnameErrs[name]
+	r.mu.Unlock()
+	if ok {
+		return "", err
+	}
+	return r.asmFakeResolver.LookupCNAME(ctx, name)
 }
 
 func (r *asmDNSAnswers) set(name string, err error) {
@@ -50,7 +78,7 @@ func (r *asmDNSAnswers) Resolve(ctx context.Context, name string) (asm.Resolutio
 }
 
 func asmInstallDNSAnswers(f *asmFixture) *asmDNSAnswers {
-	r := &asmDNSAnswers{asmFakeResolver: f.res, errs: map[string]error{}}
+	r := &asmDNSAnswers{asmFakeResolver: f.res, errs: map[string]error{}, cnameErrs: map[string]error{}}
 	f.s.asmRT().resolver = r
 	return r
 }
@@ -334,5 +362,98 @@ func TestASMBaselineRecheckModelRecordOfAGoneHost(t *testing.T) {
 	ch, _ := f.changesOf(run)
 	if n := recheckMissed(t, f, run, "gone.asm-t.example"); n != 1 || !slices.Equal(ch.PendingRemoval, []asm.PendingRemoval{{Asset: "gone.asm-t.example", MissedRuns: 1}}) {
 		t.Fatalf("missed %d pending %+v", n, ch.PendingRemoval)
+	}
+}
+
+// A dangling CNAME (the name's own CNAME points to a target that does not exist) is a name that still exists, the
+// subdomain-takeover precondition: its re-check is partial DANGLING_CNAME and it is never removed, whatever the number
+// of runs; its miss counter is not counted. A failed CNAME check is failed and never removed or reset either; once the
+// name itself is NXDOMAIN without a CNAME, two qualifying misses remove it as before.
+func TestASMBaselineRecheckDanglingCNAMENeverRemoved(t *testing.T) {
+	f, nf, dns := recheckFixture(t)
+	start := f.clock.Now()
+	recheckRun(t, f, 0, start)
+	f.look.mu.Lock()
+	f.look.ct = []string{"www.asm-t.example"}
+	f.look.mu.Unlock()
+	dns.set("gone.asm-t.example", asmNXDOMAIN)
+	dns.setCNAME("gone.asm-t.example", "gone-app.cloud-host.example", nil)
+	dials := nf.count()
+	for i := 1; i <= 4; i++ {
+		run, ch := recheckRun(t, f, i, start)
+		if o := f.covMap(run.ID)[asm.CheckDNS+" gone.asm-t.example"]; o != string(asm.CoveragePartial)+"/"+asmDetailDangling {
+			t.Fatalf("run %d: dns_resolve gone = %q", i, o)
+		}
+		if n := recheckMissed(t, f, run, "gone.asm-t.example"); n != 0 || len(ch.RemovedAssets) != 0 || len(ch.PendingRemoval) != 0 {
+			t.Fatalf("run %d: a dangling CNAME is being removed: missed %d removed %v pending %+v", i, n, ch.RemovedAssets, ch.PendingRemoval)
+		}
+		if got := e2eUnverified(ch, asm.FactAsset, "gone.asm-t.example"); !slices.Equal(got, []string{asm.AbsenceReasonIncomplete}) {
+			t.Fatalf("run %d: unverified %v", i, got)
+		}
+		if !strings.Contains(f.artifact(run, "actions.log"), "dangling_cname=gone-app.cloud-host.example") {
+			t.Fatalf("run %d: actions.log does not name the dangling target", i)
+		}
+	}
+	for _, d := range nf.addrs()[dials:] {
+		if strings.HasPrefix(d, "203.0.113.22:") {
+			t.Fatalf("a dangling name was dialled: %s", d)
+		}
+	}
+
+	// One qualifying miss, then a failed CNAME check: kept, counter unchanged; then the second miss removes it.
+	dns.setCNAME("gone.asm-t.example", "", nil)
+	run, _ := recheckRun(t, f, 5, start)
+	if recheckMissed(t, f, run, "gone.asm-t.example") != 1 {
+		t.Fatalf("NXDOMAIN without a CNAME did not count: %s", f.covMap(run.ID)[asm.CheckDNS+" gone.asm-t.example"])
+	}
+	dns.setCNAME("gone.asm-t.example", "", asmSERVFAIL)
+	run, ch := recheckRun(t, f, 6, start)
+	if o := f.covMap(run.ID)[asm.CheckDNS+" gone.asm-t.example"]; o != string(asm.CoverageFailed)+"/"+asmDetailCNAMELookup {
+		t.Fatalf("failed CNAME check: dns_resolve gone = %q", o)
+	}
+	if n := recheckMissed(t, f, run, "gone.asm-t.example"); n != 1 || len(ch.RemovedAssets) != 0 {
+		t.Fatalf("failed CNAME check: missed %d removed %v", n, ch.RemovedAssets)
+	}
+	dns.setCNAME("gone.asm-t.example", "", nil)
+	_, ch = recheckRun(t, f, 7, start)
+	if !slices.Equal(ch.RemovedAssets, []string{"gone.asm-t.example"}) {
+		t.Fatalf("the second qualifying miss did not remove gone: %+v", ch)
+	}
+}
+
+// The model's tools share the mapping: asm_dns_query and asm_record_asset of a name that does not resolve give the
+// same outcome as the pipeline: empty NXDOMAIN without a CNAME, partial DANGLING_CNAME with one, failed when the CNAME
+// check fails.
+func TestASMBaselineRecheckModelPathSameOutcomes(t *testing.T) {
+	for _, c := range []struct {
+		name, target string
+		cnameErr     error
+		want         string
+	}{
+		{"nxdomain", "", nil, string(asm.CoverageEmpty) + "/NXDOMAIN"},
+		{"dangling", "gone-app.cloud-host.example", nil, string(asm.CoveragePartial) + "/" + asmDetailDangling},
+		{"cname failed", "", asmSERVFAIL, string(asm.CoverageFailed) + "/" + asmDetailCNAMELookup},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newASMFixture(t, "")
+			dns := asmInstallDNSAnswers(f)
+			dns.set("gone.asm-t.example", asmNXDOMAIN)
+			dns.setCNAME("gone.asm-t.example", c.target, c.cnameErr)
+			for _, tool := range []string{"asm_dns_query", "asm_record_asset"} {
+				ctx, run := f.run()
+				arg := `{"name":"gone.asm-t.example"}`
+				if tool == "asm_record_asset" {
+					arg = `{"host":"gone.asm-t.example"}`
+				}
+				text, _ := f.tool(ctx, tool, arg)
+				e := f.covEntry(run.ID, asm.CheckDNS, "gone.asm-t.example")
+				if got := string(e.Outcome) + "/" + e.Detail; got != c.want {
+					t.Fatalf("%s: dns_resolve %q, want %q (%s)", tool, got, c.want, text)
+				}
+				if c.target != "" && !strings.Contains(text, c.target) {
+					t.Fatalf("%s does not name the dangling target: %s", tool, text)
+				}
+			}
+		})
 	}
 }

@@ -227,6 +227,42 @@ func asmDNSOutcome(err error, records int, nodataQualifies bool, failDetail stri
 	return asm.CoverageFailed, failDetail
 }
 
+// asmDetailDangling is the detail of a dns_resolve that found no address because the name's own CNAME points to a
+// target that does not exist: the name exists (a subdomain-takeover precondition), so the outcome is partial and never
+// qualifies the asset's absence (ADR 0022 C1). asmDetailCNAMELookup is the detail of a failed CNAME check.
+const (
+	asmDetailDangling    = "DANGLING_CNAME"
+	asmDetailCNAMELookup = "CNAME_LOOKUP_FAILED"
+)
+
+// asmResolveOutcome is the one dns_resolve mapping of the model's asm_dns_query and the guard's resolution (#480):
+// asmDNSOutcome, and when that is empty, the name's own CNAME read through the run's resolver (a DNS query for the same
+// in-scope name, inside the same gated call). A name with a CNAME is partial DANGLING_CNAME (cname is the target's
+// name); a name without one stays empty; a CNAME check that fails is failed or timeout, never empty. A resolver that
+// cannot read a CNAME cannot establish the absence either: failed.
+func (s *Server) asmResolveOutcome(ctx context.Context, name string, err error, records int, nodataQualifies bool, failDetail string) (o asm.CoverageOutcome, detail, cname string) {
+	o, detail = asmDNSOutcome(err, records, nodataQualifies, failDetail)
+	if o != asm.CoverageEmpty {
+		return o, detail, ""
+	}
+	cr, ok := s.asmRT().resolver.(asm.CNAMEResolver)
+	if !ok {
+		return asm.CoverageFailed, asmDetailCNAMELookup, ""
+	}
+	target, cerr := cr.LookupCNAME(ctx, name)
+	switch {
+	case cerr != nil && asmIsNXDOMAIN(cerr):
+		return o, detail, "" // the name itself does not exist
+	case cerr != nil && asmIsTimeout(cerr):
+		return asm.CoverageTimeout, asmDetailCNAMELookup, ""
+	case cerr != nil:
+		return asm.CoverageFailed, asmDetailCNAMELookup, ""
+	case target != "":
+		return asm.CoveragePartial, asmDetailDangling, target
+	}
+	return o, detail, ""
+}
+
 // asmIsNXDOMAIN reports whether err is an answer that the name does not exist: the provider's errASMNoData, or a
 // resolver's not-found error that is neither a timeout nor temporary (a SERVFAIL is temporary).
 func asmIsNXDOMAIN(err error) bool {

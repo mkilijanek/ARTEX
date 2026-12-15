@@ -85,6 +85,32 @@ func (n NetResolver) Resolve(ctx context.Context, name string) (Resolution, erro
 	return res, nil
 }
 
+// CNAMEResolver is implemented by a Resolver that can read the CNAME record of a name itself (#480): a name whose own
+// CNAME points to a target that does not exist still exists in DNS (a dangling CNAME), so its not-found answer is not
+// the absence of the name.
+type CNAMEResolver interface {
+	// LookupCNAME returns the target of name's own CNAME record, "" when the name has none. A name that does not
+	// exist is a not-found error.
+	LookupCNAME(ctx context.Context, name string) (string, error)
+}
+
+// LookupCNAME implements CNAMEResolver.
+func (n NetResolver) LookupCNAME(ctx context.Context, name string) (string, error) {
+	r := n.R
+	if r == nil {
+		r = net.DefaultResolver
+	}
+	cn, err := r.LookupCNAME(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	cn = strings.ToLower(strings.TrimSuffix(cn, "."))
+	if cn == strings.ToLower(strings.TrimSuffix(name, ".")) {
+		return "", nil // net.Resolver answers the name itself when it has no CNAME
+	}
+	return cn, nil
+}
+
 // Decision is the outcome of Guard.Check. If Allowed is false, Reason is one
 // of the Reason* constants and no socket may be opened.
 type Decision struct {
