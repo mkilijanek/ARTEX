@@ -162,7 +162,7 @@ The load average was 6.34 at the start and 6.97 at the end.
 | default retention (control) | 5,284 | 4,961 / 5,488 / 5,488 | 0 |
 | Retain=1 (one max-size revision pruned per ingest) | 4,821 | **14,648 / 16,585 / 16,585** | 10 |
 
-Raw results: `docs/perf/api-inventory-capacity-prune.json`. Peak RSS: 129.7 MiB.
+Raw results: `docs/perf/api-inventory-capacity-prune.json`. Peak RSS (`VmHWM`): 129.9 MiB.
 
 ### Sizes at the end of each level (MiB total including indexes, index part in parentheses)
 
@@ -176,6 +176,9 @@ Raw results: `docs/perf/api-inventory-capacity-prune.json`. Peak RSS: 129.7 MiB.
 | asm_api_sources / origins | 2 / 1 | <0.1 | 3 / 1 | <0.1 | 3 / 1 | <0.1 | 3 / 1 | <0.1 |
 | revision_changes, schema_claims, claim_changes | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | **all 10 tables** | | **20.6** | | **325.4** | | **805.1** | | **1,367.0** |
+
+Update (2026-12): migration 5019 (#442) later added two operation-claim tables (`asm_api_operation_claims`,
+`asm_api_operation_claim_changes`); they are not part of this measurement.
 
 About 1.0 KiB per stored parameter, including indexes (494.9 MiB / 500,000). About 460 B per parameter observation (781.1 MiB / 1.78 M).
 The observation tables depend on retention. No source exceeded the retention of 100 revisions (the largest, `probe-small`, held 80), so all details were still kept.
@@ -244,7 +247,8 @@ Peak RSS is reached with the first 2000x10 revisions and does not grow with occu
 ## Demonstrated bottleneck?
 
 The targets in #314 are the per-import ceilings (2,000 operations / 20,000 parameter entries), list pages of 100/200 rows,
-and a proposed **10 s import deadline**. Against those targets:
+and the **10 s import deadline** (proposed when this was measured; now `asmImportTimeout` of the offline import,
+`server/asm_api_import.go`). Against those targets:
 
 1. **Yes, in the tail: a max-size revision against the 10 s import deadline.**
    - Storing one revision at the per-import ceiling (2,000 x 10) takes p50 4.8 / 6.5 / 8.3 s at 10 / 50 / 100 % occupancy.
@@ -258,6 +262,10 @@ and a proposed **10 s import deadline**. Against those targets:
    - That is the per-ingest work of a source of max-size revisions once it holds more than the default retention of 100 revisions.
    - The extra 9-10 s matches the rolled-back prune of about 10 s per max-size revision. That cost was flat across 10/50/100 % occupancy, which is why 10 % stands in for the other levels.
    - The cost is in the per-row `ON DELETE CASCADE` lookup shown above.
+   - **Update (2026-12): fixed by migration 5018** (`asm_api_parameter_observations_opobs_idx`, #425, PR #443). Re-measured
+     with this benchmark at about 310,000 parameter observations: the prune DELETE of one 2000x10 revision fell from about
+     10.4 s to about 0.85 s, and an ingest that prunes one revision from p50 18.27 s to 8.57 s (control 7.8 s). The index
+     takes 7.96 MB, about 25.7 B per parameter observation. The plan and the timings above are those before 5018.
 
 Not demonstrated as a bottleneck:
 - The schedule-wide `count(*)` limit check: 57-66 ms at 50-100 %. It is about 23 % of a small (100x10) ingest's statement time, and 11-13 % of its wall time, but that ingest stays under 0.8 s at p95.

@@ -22,6 +22,9 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	sandbox.SkillSnapshotRoot = snap
+	// The tests share one database: an import pass started by one test's server would import the legacy-looking runs
+	// of another test's schedule. The import tests call it for their own schedules (asm_legacy_import_test.go).
+	asmLegacyImportAtStart.Store(false)
 	// Backlog B-1: with ARTEX_PG_DSN unset, db.DSN() would fall back to the config
 	// file, which names the operator's own database. Tests must never use it.
 	dbtest.MustIsolateFromConfigFile()
