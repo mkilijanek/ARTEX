@@ -700,6 +700,9 @@ func e2eAPIOnlyInScope(t *testing.T, x *asmFXFixture) {
 		t.Errorf("the denied listener received %d requests: %+v", len(r), r)
 	}
 	allowed := append(slices.Clone(asmFXFixedPaths), x.scope...)
+	// The fixture's scope sets no api_doc_paths, so the approved declared-metadata paths are the defaults (#462/#463):
+	// GET-only fetches of those paths are approved operations; any other path still fails.
+	allowed = append(allowed, asm.DefaultAPIDocPaths()...)
 	for _, r := range x.app.requests() {
 		serviceProbe := r.Method == http.MethodHead && r.Path == "/"
 		if !serviceProbe && (r.Method != http.MethodGet || !slices.Contains(allowed, r.Path)) {
@@ -769,9 +772,10 @@ func TestASME2ELLMEnabledSameCorePlusModelFindings(t *testing.T) {
 				reasons = append(reasons, u.Reason)
 			}
 		}
-		// No check of the executors is mapped to a model finding (C1): it is carried over, visibly unverified.
-		if !slices.Equal(reasons, []string{asm.AbsenceReasonNoTarget}) {
-			t.Fatalf("executor-only run %d: the model's finding is unverified %v, want [no_target] (%+v)", k, reasons, ch.Unverified)
+		// The executors' own check ran clean on the finding's target, but its producer, the model,
+		// did not look again (#468/#470, C1): it is carried over, visibly unverified, never resolved.
+		if !slices.Equal(reasons, []string{asm.AbsenceReasonProducerNotRun}) {
+			t.Fatalf("executor-only run %d: the model's finding is unverified %v, want [producer_not_run] (%+v)", k, reasons, ch.Unverified)
 		}
 	}
 }

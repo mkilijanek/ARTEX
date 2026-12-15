@@ -397,7 +397,10 @@ export function deleteWarning(lastRunStatus: string | null | undefined): { block
     "Deleting removes the schedule, its inventory, all its runs and their stored files (assets, findings, changes, " +
     "summary, actions log), including the baseline the next run would compare with. This cannot be undone.";
   if (lastRunStatus && runIsActive(lastRunStatus)) {
-    return { blocked: true, text: "The schedule has an active run, so it cannot be deleted until that run ends. " + text };
+    return {
+      blocked: true,
+      text: "The schedule has an active run, so it cannot be deleted until that run ends. " + text,
+    };
   }
   return { blocked: false, text };
 }
@@ -505,6 +508,71 @@ export function runDuration(run: Pick<ASMRun, "started_at" | "finished_at">): st
   return `${s}s`;
 }
 
+// ---- Run overview of a schedule: the last complete baseline and the latest run, kept apart (#282) ----
+
+// ASM_RUNS_LIST_LIMIT is how many runs the schedule view loads (api.asmRuns, newest first by id).
+export const ASM_RUNS_LIST_LIMIT = 50;
+
+export interface RunOverview {
+  latest: ASMRun | null; // the newest run, whatever its status
+  lastComplete: ASMRun | null; // the newest run that is a complete baseline (ASMRun.complete, not the status)
+  latestIsBaseline: boolean; // latest and lastComplete are the same run
+  loaded: number; // how many runs the overview looked at
+  // noBaseline says why there is no lastComplete, bounded by what was loaded: never "no complete run" when older runs
+  // may exist beyond the list.
+  noBaseline: string;
+}
+
+// idHref is a link to pathname with ?param=id, built only from a positive safe integer id (a run, a task), as a URL
+// object, so no text of a response can reach the href as markup or as another URL part. null: render the id as text.
+export function idHref(
+  pathname: string,
+  param: string,
+  id: unknown,
+): { pathname: string; query: Record<string, string> } | null {
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) return null;
+  return { pathname, query: { [param]: String(id) } };
+}
+
+// runOverview reads the loaded runs (newest first; sorted again by id here). A partial, failed or skipped run is never
+// a baseline, and a run that is not complete concludes no absence and resolves nothing.
+export function runOverview(runs: readonly ASMRun[], limit: number = ASM_RUNS_LIST_LIMIT): RunOverview {
+  const sorted = [...runs].sort((a, b) => b.id - a.id);
+  const latest = sorted[0] ?? null;
+  const lastComplete = sorted.find((r) => r.complete === true) ?? null;
+  let noBaseline = "";
+  if (!lastComplete) {
+    if (sorted.length === 0) noBaseline = "No run yet.";
+    else if (sorted.length >= limit)
+      noBaseline = `None in the last ${sorted.length} runs; older runs are not loaded here.`;
+    else noBaseline = `None of the ${sorted.length} run${sorted.length === 1 ? "" : "s"} of this schedule.`;
+  }
+  return {
+    latest,
+    lastComplete,
+    latestIsBaseline: latest !== null && lastComplete !== null && latest.id === lastComplete.id,
+    loaded: sorted.length,
+    noBaseline,
+  };
+}
+
+// ageText says how long ago an instant was, against now: "3 days ago", "5 hours ago", "12 minutes ago", "just now". An
+// unreadable or missing instant is "time unknown"; an instant after now (clock skew) is "in the future", never negative.
+export function ageText(iso: string | null | undefined, now: number): string {
+  if (!iso) return "time unknown";
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return "time unknown";
+  const ms = now - t;
+  if (ms < 0) return "in the future (clock skew)";
+  const min = Math.floor(ms / 60_000);
+  if (min < 1) return "just now";
+  const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"} ago`;
+  if (min < 60) return plural(min, "minute");
+  const h = Math.floor(min / 60);
+  if (h < 48) return plural(h, "hour");
+  return plural(Math.floor(h / 24), "day");
+}
+
 export function formatBytes(n: number): string {
   if (!Number.isFinite(n) || n < 0) return "";
   if (n < 1024) return `${n} B`;
@@ -539,6 +607,7 @@ const CHANGE_SECTIONS: [string, string][] = [
   ["new_findings", "New findings"],
   ["existing_findings", "Existing findings"],
   ["resolved_findings", "Resolved findings"],
+  ["pending_resolution", "Pending resolution"],
   ["shadow_it_candidates", "Shadow IT candidates"],
   ["possibly_decommissioned", "Possibly decommissioned"],
   ["unverified", "Unverified absences (carried over, not changes)"],
@@ -556,6 +625,10 @@ function describeItem(v: unknown): string {
     const port = typeof o.port === "number" ? ` ${o.port}/${String(o.proto ?? "")}` : "";
     const finding = typeof o.finding_id === "string" ? ` finding ${o.finding_id.slice(0, 12)}` : "";
     return `${o.kind} ${String(o.asset)}${port}${finding}: ${String(o.status ?? "")} ${o.reason}`;
+  }
+  if (typeof o.missed_runs === "number" && typeof o.id === "string") {
+    // A finding pending resolution (#468): qualifying misses below the threshold.
+    return `${String(o.asset)} finding ${o.id.slice(0, 12)} (missed ${o.missed_runs} runs)`;
   }
   if (typeof o.missed_runs === "number") return `${String(o.asset)} (missed ${o.missed_runs} runs)`;
   if ("from" in o && "to" in o) {

@@ -27,7 +27,8 @@ import (
 // routes read no evidence content. Nothing here contacts a target, starts a scan or calls a model.
 //
 // The canonical JSON, OpenAPI 3.1 and SVG exports (slice 2) are in asm_api_inventory_export.go. Out of these slices:
-// schema claims (#323) and the UI (#282).
+// schema claims (#323) and the UI (#282). The per-operation schema, claim-change and parameter evidence routes (#486) are
+// in asm_api_read_routes.go.
 
 const (
 	// apiGraphMaxOperations and apiGraphMaxParameters bound one graph export (the hard ceilings of #314: 2,000 operations
@@ -54,6 +55,11 @@ func (s *Server) registerASMAPIInventoryRoutes(rt *router) {
 	rt.Route(base+"/sources/{source}/revisions", routeAdmin, s.asmRoute(s.apiInvListRevisions))
 	rt.Route(base+"/sources/{source}/revisions/{revision}/changes", routeAdmin, s.asmRoute(s.apiInvListChanges))
 	rt.Route(base+"/graph.json", routeAdmin, s.asmRoute(s.apiInvGraph))
+	// The per-operation read routes of #486 (asm_api_read_routes.go): same authorization, schedule binding and paging.
+	rt.Route(base+"/operations/{op}/schema", routeAdmin, s.asmRoute(s.apiInvOperationSchema))
+	rt.Route(base+"/operations/{op}/claim-changes", routeAdmin, s.asmRoute(s.apiInvOperationClaimChanges))
+	rt.Route(base+"/operations/{op}/parameters/{param}/evidence", routeAdmin, s.asmRoute(s.apiInvParameterEvidence))
+	rt.Route(base+"/sources/{source}/revisions/{revision}/claim-changes", routeAdmin, s.asmRoute(s.apiInvRevisionClaimChanges))
 	// The exports of slice 2 (asm_api_inventory_export.go): same authorization, schedule binding and selection.
 	rt.Route(base+"/api_inventory.json", routeAdmin, s.asmRoute(s.apiInvCanonicalExport))
 	rt.Route(base+"/openapi.json", routeAdmin, s.asmRoute(s.apiInvOpenAPIExport))
@@ -73,8 +79,24 @@ type apiInvPage struct {
 	Partial       bool                     `json:"partial"`
 	Coverage      db.APIInventoryCoverage  `json:"coverage"`
 	Operation     *db.APIOperationRow      `json:"operation,omitempty"`
+	Correlation   *apiOpCorrelation        `json:"correlation,omitempty"`
 	Revision      *db.APISourceRevisionRow `json:"revision,omitempty"`
 	ChangesStatus string                   `json:"changes_status,omitempty"`
+	// The fields below are set by the read routes of #486 only (asm_api_read_routes.go).
+	// TruncatedBy says which bound ended a truncated page: "limit" (the page size), "max_claims" (the schema claims one
+	// page reads) or "max_bytes" (the encoded items of one page). MaxBytes is that byte bound.
+	TruncatedBy string `json:"truncated_by,omitempty"`
+	MaxBytes    int    `json:"max_bytes,omitempty"`
+	// Schema is the header of the operation schema route; Selection the filter of a claim-change list; Parameter the
+	// parameter of an evidence list.
+	Schema    *apiSchemaHeader    `json:"schema,omitempty"`
+	Selection map[string]string   `json:"selection,omitempty"`
+	Parameter *db.APIParameterRow `json:"parameter,omitempty"`
+	// ClaimChangesStatus is "recorded", or "details_pruned" when a revision of the selection lost its details (and its
+	// claim changes) to retention.
+	ClaimChangesStatus string `json:"claim_changes_status,omitempty"`
+	// Relationships are the contains edges of the nested body fields of a schema page (nil, so absent, elsewhere).
+	Relationships []asm.APIGraphEdge `json:"relationships,omitempty"`
 }
 
 func apiInvFailure(w http.ResponseWriter, err error) {
@@ -83,6 +105,8 @@ func apiInvFailure(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusBadRequest, "invalid cursor")
 	case errors.Is(err, db.ErrAPINotFound), errors.Is(err, db.ErrASMNotFound), errors.Is(err, db.ErrAPIScheduleNotFound):
 		writeErr(w, http.StatusNotFound, "not found")
+	case errors.Is(err, errAPIReadTooLarge):
+		writeErr(w, http.StatusRequestEntityTooLarge, "a single record exceeds the bounds of one page of this read")
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		writeErr(w, http.StatusServiceUnavailable, "the API inventory read exceeded its time limit")
 	default:
@@ -261,7 +285,21 @@ func (s *Server) apiInvGetOperation(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.apiInvListIn(w, r, pg, id, "observations", op.ID, &apiInvPage{Operation: op}, func(pg *db.DB, id int64, after string, limit int) (any, string, error) {
+	// Only the operation's own authority group is read (db.LoadAPICorrelationGroups), and only when that authority has a
+	// base-path origin.
+	var corr apiCorrelations
+	if op.OriginID != "" {
+		origin, err := pg.GetAPIOrigin(r.Context(), id, op.OriginID)
+		if err != nil {
+			apiInvFailure(w, err)
+			return
+		}
+		if corr, err = apiLoadCorrelations(r.Context(), pg, id, apiAuthorities([]db.APIOriginRow{*origin})); err != nil {
+			apiInvFailure(w, err)
+			return
+		}
+	}
+	s.apiInvListIn(w, r, pg, id, "observations", op.ID, &apiInvPage{Operation: op, Correlation: corr.of(op.ID, op.OriginID)}, func(pg *db.DB, id int64, after string, limit int) (any, string, error) {
 		var cur db.APIObservationCursor
 		if after != "" {
 			src, rev, found := strings.Cut(after, apiCursorSep2)
@@ -379,6 +417,10 @@ type apiGraphExport struct {
 	Coverage   db.APIInventoryCoverage `json:"coverage"`
 	Omitted    []apiOmission           `json:"omitted"`
 	Graph      asm.APIInventoryGraph   `json:"graph"`
+	// CorrelationOmissions are the operations of the selection that carry no observed_as edge because they matched
+	// several declared operations or because their authority group is over the correlation bound (#431). It is absent
+	// when there is none, so a schedule without base-path origins exports the same bytes as before.
+	CorrelationOmissions []asm.APICorrelationOmission `json:"correlation_omissions,omitempty"`
 }
 
 type apiGraphBounds struct {
@@ -406,7 +448,7 @@ func (s *Server) apiInvGraph(w http.ResponseWriter, r *http.Request) {
 		Truncated: snap.OperationsTruncated || snap.ParametersTruncated,
 		Bounds: apiGraphBounds{MaxOperations: apiGraphMaxOperations, MaxParameters: apiGraphMaxParameters,
 			OperationsTruncated: snap.OperationsTruncated, ParametersTruncated: snap.ParametersTruncated},
-		Coverage: cov, Omitted: omitted, Graph: g}
+		Coverage: cov, Omitted: omitted, Graph: g, CorrelationOmissions: x.corr.omissionsIn(x.snap)}
 	h := w.Header()
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
@@ -423,6 +465,7 @@ type apiInvSelected struct {
 	coverage  db.APIInventoryCoverage
 	input     asm.APIProjectionInput
 	omitted   []apiOmission
+	corr      apiCorrelations
 }
 
 // apiInvLoadSelection resolves the schedule of the path and the selection of the query (?operation=<id>, ?service=<id> or
@@ -473,7 +516,13 @@ func (s *Server) apiInvLoadSelection(w http.ResponseWriter, r *http.Request, max
 		return apiInvSelected{}, false
 	}
 	in, omitted := apiProjectionInput(id, snap)
-	return apiInvSelected{pg: pg, schedule: id, selection: selection, snap: snap, coverage: cov, input: in, omitted: omitted}, true
+	corr, err := apiLoadCorrelations(r.Context(), pg, id, apiAuthorities(snap.Origins))
+	if err != nil {
+		apiInvFailure(w, err)
+		return apiInvSelected{}, false
+	}
+	in.Correlations = corr.links
+	return apiInvSelected{pg: pg, schedule: id, selection: selection, snap: snap, coverage: cov, input: in, omitted: omitted, corr: corr}, true
 }
 
 // apiProjectionInput turns the stored snapshot into the projection input. Every key is recomputed from the stored

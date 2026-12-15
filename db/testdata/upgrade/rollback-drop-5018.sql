@@ -5,7 +5,8 @@
 -- It acts only when 5018 is the newest fork migration in the ledger and its row has the name of the shipped file, and
 -- raises, changing nothing, otherwise: restore the pre-upgrade dump then. Nothing is lost but the index: no table, row or
 -- constraint changes, and pruning API revision details is slower again without it.
--- Order of the recipes on a database this release started: this file first, then rollback-drop-5017.sql, then rollback-drop-5016.sql, then
+-- Order of the recipes on a database this release started: rollback-drop-5020.sql first, then rollback-drop-5019.sql (this file refuses while
+-- either is recorded), then this file, then rollback-drop-5017.sql, then rollback-drop-5016.sql, then
 -- rollback-drop-5015.sql, then rollback-drop-5014.sql, then rollback-drop-5013.sql, then rollback-drop-5012.sql, then
 -- rollback-drop-5011.sql, then rollback-drop-5010.sql, then rollback-drop-5009.sql, then rollback-drop-5008.sql, then
 -- rollback-drop-5007.sql, then rollback-drop-5006.sql, then rollback-drop-5005.sql, then rollback-drop-5004.sql, then

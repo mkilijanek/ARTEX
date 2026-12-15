@@ -22,6 +22,7 @@ import {
   type ASMRun,
   formatBytes,
   formatOutcomeCounts,
+  idHref,
   outOfWindowLabel,
   parseChanges,
   parseCoverage,
@@ -32,7 +33,7 @@ import {
   runIsActive,
 } from "@/lib/asm";
 
-import { errMsg, RunStatusBadge, when } from "../_components/asm-bits";
+import { errMsg, RunStatusBadge, ToneBadge, when } from "../_components/asm-bits";
 
 interface Preview {
   name: string;
@@ -216,7 +217,7 @@ function RunInner() {
               ) : (
                 <Badge variant="outline">not a baseline</Badge>
               )}
-              {oow ? <Badge variant="destructive">out of window</Badge> : null}
+              {oow ? <ToneBadge tone="bad">out of window</ToneBadge> : null}
             </CardTitle>
             <CardDescription>
               {run.complete
@@ -245,16 +246,7 @@ function RunInner() {
               <div>
                 <dt className="text-muted-foreground text-xs">Task</dt>
                 <dd>
-                  {run.task_id ? (
-                    <Link
-                      className="text-primary underline-offset-4 hover:underline"
-                      href={`/function/tasks/detail?id=${run.task_id}`}
-                    >
-                      #{run.task_id}
-                    </Link>
-                  ) : (
-                    "-"
-                  )}
+                  <TaskLink id={run.task_id} />
                 </dd>
               </div>
             </dl>
@@ -438,6 +430,18 @@ function RunInner() {
 }
 
 // useSearchParams must sit under a Suspense boundary for static export.
+// TaskLink links the run's task only by a validated id (idHref); any other id is shown as text.
+function TaskLink({ id }: { id: number | null }) {
+  if (!id) return <>-</>;
+  const href = idHref("/function/tasks/detail", "id", id);
+  if (!href) return <>#{id}</>;
+  return (
+    <Link className="text-primary underline-offset-4 hover:underline" href={href}>
+      #{id}
+    </Link>
+  );
+}
+
 export default function ASMRunPage() {
   return (
     <React.Suspense fallback={null}>

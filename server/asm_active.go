@@ -1007,13 +1007,15 @@ func (s *Server) asmTLSInspectCall(ctx context.Context, host string, port int) f
 		if err != nil {
 			return nil, detail, nil, err
 		}
-		// Durable observation (#384): the digest, expiry, accepted protocols and SAN count; no certificate text. A sweep
-		// cut before every version was tried (window, rate wait, cancellation) did not observe the accepted set, so the
-		// protocols are left out; the certificate fields come from a completed handshake and stay.
+		// Durable observation (#384): the digest, expiry, accepted protocols with the suite each negotiated (#386, a fixed
+		// vocabulary) and SAN count; no certificate text. A sweep cut before every version was tried (window, rate wait,
+		// cancellation) did not observe the accepted set, so the protocols and suites are left out; the certificate fields
+		// come from a completed handshake and stay.
 		tlsFields := map[string]any{"fingerprint": info.Fingerprint, "not_after": info.NotAfter.Format(time.RFC3339),
 			"san_count": min(len(leaf.DNSNames)+len(leaf.IPAddresses), 10000)}
 		if stop == "" && ctx.Err() == nil {
 			tlsFields["protocols"] = slices.Clone(protocols)
+			tlsFields["ciphers"] = slices.Clone(ciphers)
 		}
 		obsDelta := s.asmRecordObservations(ctx, ses, "asm_tls_inspect", seen, []db.ASMObservationInput{{
 			Asset: asmObsAsset(rec), Endpoint: asmObsEndpoint(tg.d.Checked, port), Kind: "tls", Fields: tlsFields,
@@ -1079,6 +1081,24 @@ var asmKeepHeaders = []string{"Server", "X-Powered-By", "Content-Type", "Strict-
 // the title. net/http never follows a redirect here and never sends anything beyond the user agent: no cookies, no
 // credentials, no proxy, no compression. One slot of the limiter is held for the request and the breaker sees it.
 func (s *Server) asmGet(ctx context.Context, ses *asmSession, d asm.Decision, u *url.URL, wantTitle bool) (*asmHTTPResp, string, error) {
+	var read func(*http.Response, *asmHTTPResp)
+	if wantTitle {
+		read = func(resp *http.Response, out *asmHTTPResp) {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, asmBodyForTitle))
+			out.Body, out.BodyCapped = body, len(body) >= asmBodyForTitle
+			if m := asmTitleRE.FindSubmatch(body); m != nil {
+				out.Title = asmStr(html.UnescapeString(string(m[1])), asmTitleMaxRunes)
+			}
+		}
+	}
+	return s.asmFetch(ctx, ses, d, u, "*/*", read)
+}
+
+// asmFetch is the one guarded GET of the active tools (asmGet) and of declared-metadata discovery (asm_api_doc.go): the
+// breaker, the window, one limiter slot, the dial pinned to the checked address of d, no redirect, no cookies, no
+// credentials, no proxy and no compression. read, when not nil, reads what it needs of the body while the request holds
+// its slot; it must bound its own read. accept is the Accept header.
+func (s *Server) asmFetch(ctx context.Context, ses *asmSession, d asm.Decision, u *url.URL, accept string, read func(*http.Response, *asmHTTPResp)) (*asmHTTPResp, string, error) {
 	rt := s.asmRT()
 	key := d.Checked.String()
 	if ok, info := rt.breaker(ses).Allowed(key); !ok {
@@ -1122,7 +1142,7 @@ func (s *Server) asmGet(ctx context.Context, ses *asmSession, d asm.Decision, u 
 		return nil, "", refuse(asmReasonBadInput, "the URL is not valid")
 	}
 	req.Header.Set("User-Agent", ses.limits.UserAgent)
-	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept", accept)
 	start := rt.clock.Now()
 	resp, err := cl.Do(req)
 	if err != nil {
@@ -1132,12 +1152,8 @@ func (s *Server) asmGet(ctx context.Context, ses *asmSession, d asm.Decision, u 
 	}
 	defer resp.Body.Close()
 	out := &asmHTTPResp{Status: resp.StatusCode, Header: resp.Header}
-	if wantTitle {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, asmBodyForTitle))
-		out.Body, out.BodyCapped = body, len(body) >= asmBodyForTitle
-		if m := asmTitleRE.FindSubmatch(body); m != nil {
-			out.Title = asmStr(html.UnescapeString(string(m[1])), asmTitleMaxRunes)
-		}
+	if read != nil {
+		read(resp, out)
 	}
 	out.Latency = rt.clock.Now().Sub(start)
 	note, _ := s.asmObserve(ses, key, asm.Observation{Status: resp.StatusCode, Latency: out.Latency})

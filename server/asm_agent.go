@@ -179,8 +179,9 @@ type asmRuntime struct {
 	bannerTimeout  time.Duration                                                     // 0: asmBannerTimeout
 	settleGrace    time.Duration                                                     // 0: asmSettleGrace
 	breakers       map[int64]*asm.Breaker
-	recordObs      asmObsWriter // nil: db.RecordASMObservation (asm_observe.go)
-	recordCov      asmCovWriter // nil: db.RecordASMCoverage (asm_coverage.go)
+	recordObs      asmObsWriter      // nil: db.RecordASMObservation (asm_observe.go)
+	recordCov      asmCovWriter      // nil: db.RecordASMCoverage (asm_coverage.go)
+	apiDoc         *asm.APIDocBudget // nil: asm.DefaultAPIDocBudget (declared-metadata discovery, asm_api_doc.go)
 
 	mu        sync.Mutex
 	limiters  map[int64]*asm.Limiter
@@ -1467,8 +1468,10 @@ func (s *Server) toolASMRecordFinding() actool.CoreTool {
 				// The server knows where the asset resolved; the model's class for a seed subdomain hosted by a third party
 				// is rated as that, not as a brand name outside the seed domains.
 				in := asm.FindingInput{Class: class, CVEs: a.CVE, ProposedSeverity: asm.Severity(strings.ToLower(strings.TrimSpace(a.ProposedSeverity)))}
+				var recorded asm.Asset
 				if i := slices.IndexFunc(buf.snapshot().Assets, func(x asm.Asset) bool { return x.Key() == host }); i >= 0 {
-					in.SeedSubdomainThirdParty = asm.SeedSubdomainThirdParty(ses.scope, buf.snapshot().Assets[i])
+					recorded = buf.snapshot().Assets[i]
+					in.SeedSubdomainThirdParty = asm.SeedSubdomainThirdParty(ses.scope, recorded)
 				}
 				asmt, err := asm.Assess(in, s.asmRT().kev)
 				if err != nil {
@@ -1493,6 +1496,9 @@ func (s *Server) toolASMRecordFinding() actool.CoreTool {
 				f := asm.Finding{
 					ID: id, Asset: host, Severity: asmt.Severity, Title: title, Evidence: evidence, CVE: asmt.CVEs, KEV: asmt.KEV,
 					Recommendation: asmCutRunes(asmClean(a.Recommendation, 4*asmRecoMaxRunes), asmRecoMaxRunes), TicketSummary: ticket,
+				}
+				if recorded.Host != "" {
+					f.Coverage = s.asmFindingCheckOf(ctx, ses, recorded, class, a.Port, a.Protocol) // #468; nil: no_target
 				}
 				f.Status = asm.StatusNew
 				if slices.ContainsFunc(base.Findings, func(b asm.Finding) bool { return b.ID == id && b.Status != asm.StatusResolved }) {
@@ -1544,7 +1550,7 @@ func (s *Server) toolASMRecordFinding() actool.CoreTool {
 
 func (s *Server) toolASMFinish() actool.CoreTool {
 	return asmTool("asm_finish_run",
-		"End the run. summary is your short Markdown narrative (at most 16 KiB): what you looked at, what you could not check and why. The server composes the rest of summary.md, assets.json, findings.json and changes.json from what you recorded and the baseline. The run is complete only if this is reached inside the run window and the discovery ran; otherwise it is stored as partial and does not become the next baseline. Call it once.",
+		"End the run. summary is your short Markdown narrative (at most 16 KiB): what you looked at, what you could not check and why. The server composes the rest of summary.md, assets.json, findings.json and changes.json from what you recorded and the baseline. This ends the model stage only: the server decides whether the run is complete from its deterministic coverage, not from this call. Call it once.",
 		objSchema(map[string]any{"summary": strParam("short Markdown narrative")}, "summary"),
 		false, // sequential
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {

@@ -102,3 +102,22 @@ func CoverageCapable(check string, kind FactKind, class FindingClass) bool {
 	}
 	return false
 }
+
+// findingCheckOrder is the order in which FindingChecks lists the checks: the
+// most specific step first (a path check addresses one resource, the TLS
+// inspection one handshake, the HTTP fingerprint one response, the service
+// probe the whole endpoint).
+var findingCheckOrder = []string{CheckPath, CheckTLS, CheckHTTP, CheckService}
+
+// FindingChecks returns the checks capable of establishing the absence of a
+// finding of class (CoverageCapable), in a fixed order, most specific first.
+// It is empty for a class no check re-tests.
+func FindingChecks(class FindingClass) []string {
+	var out []string
+	for _, c := range findingCheckOrder {
+		if CoverageCapable(c, FactFinding, class) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
