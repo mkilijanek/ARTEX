@@ -31,7 +31,7 @@ function page(items: unknown[], extra: Record<string, unknown> = {}) {
 export const mockASMSchedule = {
   id: MOCK_ASM_SCHEDULE_ID,
   name: "Synthetic demo schedule",
-  enabled: false,
+  enabled: true,
   company_id: null,
   cron: "0 2 * * *",
   timezone: "UTC",

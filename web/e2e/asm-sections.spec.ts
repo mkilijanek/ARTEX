@@ -5,8 +5,8 @@ import { MOCK_ASM_SCHEDULE_ID } from "../src/lib/mock/asm";
 import { openAs, WCAG_TAGS } from "./support";
 
 // ASM sections (#514) over the mock build (lib/mock/asm.ts, schedule 9001: run 13 partial, run 12 complete, run 11
-// failed): the section links of a schedule, their keyboard use, the old URLs, and the stale label of an observation
-// older than the schedule's cadence (cron "0 2 * * *" in UTC, so one day).
+// failed): the section links of a schedule, their keyboard use, the old URLs, both coverage links, and the stale label
+// of an observation older than the schedule's cadence (cron "0 2 * * *" in UTC, so one day).
 
 const S = MOCK_ASM_SCHEDULE_ID;
 
@@ -42,9 +42,12 @@ test("the sections of a schedule are reached by keyboard and mark the current on
     "href",
     new RegExp(`^/system/asm/?\\?schedule=${S}$`),
   );
-  // Coverage is the last complete baseline's (run 12), never the latest partial run's (13).
-  const coverage = nav.getByRole("link", { name: "Coverage (run #12)" });
+  // Coverage says it is the last complete baseline's (run 12); the latest partial run's (13) stays reachable and says
+  // it is not a baseline.
+  const coverage = nav.getByRole("link", { name: "Coverage: last complete baseline (run #12)", exact: true });
   await expect(coverage).toHaveAttribute("href", /^\/system\/asm\/run\/?\?id=12#coverage$/);
+  const latest = nav.getByRole("link", { name: "Coverage of the latest run #13 (partial, not a baseline)" });
+  await expect(latest).toHaveAttribute("href", /^\/system\/asm\/run\/?\?id=13#coverage$/);
   await axeNav(page);
 
   // Tab reaches Inventory; Enter follows it.
@@ -68,10 +71,18 @@ test("the sections of a schedule are reached by keyboard and mark the current on
   const nav3 = page.getByRole("navigation", { name: "ASM sections" });
   await expect(nav3.getByRole("link", { name: "Changes" })).toHaveAttribute("aria-current", "page");
 
-  await nav3.getByRole("link", { name: "Coverage (run #12)" }).focus();
+  await nav3.getByRole("link", { name: "Coverage: last complete baseline (run #12)", exact: true }).focus();
   await page.keyboard.press("Enter");
   await expect(page).toHaveURL(/\/system\/asm\/run\/?\?id=12#coverage$/);
   await expect(page.getByRole("heading", { name: "Entries (check, target)" })).toBeVisible();
+  // From the run page, the latest partial run's coverage is one Enter away.
+  await page
+    .getByRole("navigation", { name: "ASM sections" })
+    .getByRole("link", { name: /^Coverage of the latest run #13/ })
+    .focus();
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(/\/system\/asm\/run\/?\?id=13#coverage$/);
+  await expect(page.getByRole("heading", { name: "ASM run #13" })).toBeVisible();
   await page.getByRole("navigation", { name: "ASM sections" }).getByRole("link", { name: "Schedules" }).focus();
   await page.keyboard.press("Enter");
   await expect(page).toHaveURL(/\/system\/asm\/?$/);
