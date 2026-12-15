@@ -292,11 +292,118 @@ func (s *Server) asmRunDiscovery(ctx context.Context, ses *asmSession) error {
 	if err != nil {
 		return err
 	}
-	if err := s.asmPlanWork(ctx, ses, rev, q, append(asm.SeedDiscovery(ses.base), s.asmBaselineWork(ctx, ses)...)); err != nil {
+	// Fair planning (#484): the baseline re-check gets at most asmBaselineShare of the queue's cap here, before new
+	// discovery is planned, so a large baseline cannot use up the cap (and with it the tool budget) before the names CT
+	// finds. The rest of the baseline waits for asmRunBaselineRest, after the fingerprint stage.
+	seeds, base := asm.SeedDiscovery(ses.base), s.asmBaselineWork(ctx, ses)
+	share := min(len(base), asmBaselineShare(q.Cap(), len(seeds)))
+	if err := s.asmPlanWork(ctx, ses, rev, q, append(seeds, base[:share]...)); err != nil {
 		return err
 	}
 	return s.asmWorkLoop(ctx, ses, rev, q)
 }
+
+// asmRunBaselineRest is the last deterministic stage (#484): the baseline hosts asmRunDiscovery left for later, after
+// new discovery and its fingerprinting had their turn. As many as the run's item cap and tool budget still allow are
+// re-checked, and the fingerprint stage runs again for the ones that resolved; the others are recorded
+// budget_exhausted PLAN_BUDGET (asmDeferWork). A host new discovery already planned (CT named it too) is not planned
+// again.
+func (s *Server) asmRunBaselineRest(ctx context.Context, ses *asmSession) error {
+	ctx, stop, rev, err := s.asmWorkBegin(ctx, ses)
+	if err != nil {
+		return err
+	}
+	defer stop()
+	q, err := asm.NewDiscoveryQueue(asm.DiscoveryOptions{Limits: ses.limits, SeedDomains: ses.base.SeedDomains,
+		InScope: asmDiscoveryInScope(ses.base), ScheduleID: ses.run.ScheduleID})
+	if err != nil {
+		return err
+	}
+	base := s.asmBaselineWork(ctx, ses)
+	share := min(len(base), asmBaselineShare(q.Cap(), len(asm.SeedDiscovery(ses.base))))
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
+	items, totals, err := s.m.pg.ASMRunWork(wctx, ses.run.ID)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("read work: %w", err)
+	}
+	planned := map[string]bool{}
+	for _, w := range items {
+		planned[w.Item.Key()] = true
+	}
+	var rest []asm.WorkItem
+	for _, it := range base[share:] {
+		if !planned[it.Key()] {
+			rest = append(rest, it)
+		}
+	}
+	if len(rest) == 0 {
+		return nil
+	}
+	room := 0
+	if calls, ok := s.asmToolRoom(ctx, ses); ok {
+		room = min(len(rest), q.Cap()-totals.Items, calls)
+	}
+	if room > 0 {
+		if err := s.asmPlanWork(ctx, ses, rev, q, rest[:room]); err != nil {
+			return err
+		}
+		if err := s.asmWorkLoop(ctx, ses, rev, q); err != nil {
+			return err
+		}
+		if err := s.asmRunFingerprint(ctx, ses); err != nil {
+			return err
+		}
+	}
+	return s.asmDeferWork(ctx, ses, rest[max(room, 0):])
+}
+
+// asmBaselineShare is how many baseline re-check items asmRunDiscovery plans before new discovery (#484): half of the
+// item cap left after the seed items (the seed domains' CT and DNS items, the owned ASNs). New discovery (one
+// dns_resolve per name CT finds and what those lead to) gets the other half first; a baseline of up to the share is
+// re-checked in full before anything else, and the rest of the baseline gets whatever new discovery and its
+// fingerprinting left (asmRunBaselineRest). The measurements are in the PR of #484.
+func asmBaselineShare(capItems, seeds int) int { return max(capItems-seeds, 0) / 2 }
+
+// asmToolRoom is how many tool calls the run may still make: its window is open and its budget not spent (false
+// otherwise).
+func (s *Server) asmToolRoom(ctx context.Context, ses *asmSession) (int, bool) {
+	if ses.windowClosed(s.asmRT().clock.Now()) || ctx.Err() != nil {
+		return 0, false
+	}
+	run, err := s.m.pg.GetASMRun(ctx, ses.run.ID)
+	if err != nil || run.Status != db.ASMRunRunning {
+		return 0, false
+	}
+	left := int64(ses.limits.RunMaxToolCalls) - parseASMCounters(run.Counters)["tool_calls"]
+	return int(max(left, 0)), left > 0
+}
+
+// asmDeferWork records items the plan had no room for (#484): no work item (the cap is spent), but a coverage attempt
+// budget_exhausted PLAN_BUDGET for each target the item would have covered, so the leftover is explicit in coverage.json
+// and, like any budget_exhausted attempt, never qualifies an absence (C1); a counter plan_budget_deferred counts them.
+func (s *Server) asmDeferWork(ctx context.Context, ses *asmSession, items []asm.WorkItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
+	defer cancel()
+	delta := asmCounters{asmCtrPlanDeferred: int64(len(items))}
+	if !s.asmUnlessSettled(ses.run.ID, func() {
+		for _, it := range items {
+			for _, ct := range s.asmWorkTargets(ses, asm.DurableWorkItem{Item: it}) {
+				delta = asmAddDelta(delta, s.asmRecordCoverage(wctx, ses.run.ID, asmWorkTool,
+					asm.CoverageEntry{Check: ct[0], Target: ct[1], Outcome: asm.CoverageBudgetExhausted, Detail: asmFPDetailPlanBudget}))
+			}
+		}
+	}) {
+		return nil
+	}
+	return s.asmAddCounters(wctx, ses.run.ID, delta)
+}
+
+// asmCtrPlanDeferred counts the items the plan had no room for (asmDeferWork).
+const asmCtrPlanDeferred = "plan_budget_deferred"
 
 // asmBaselineOrigin is the origin of the dns_resolve items that re-check the hosts of the run's baseline (#480).
 const asmBaselineOrigin = "baseline"
@@ -426,11 +533,17 @@ func (s *Server) asmDiscoveryCurrent(ctx context.Context, runID int64, rev asm.W
 // asmPlanWork offers items to the run's queue and records the accepted ones as durable planned items (a replay of an
 // item the run already has changes nothing; the run's cap records the rest as truncated).
 func (s *Server) asmPlanWork(ctx context.Context, ses *asmSession, rev asm.WorkRevision, q *asm.DiscoveryQueue, items []asm.WorkItem) error {
-	var accepted []asm.WorkItem
+	var accepted, cut []asm.WorkItem
 	for _, it := range items {
+		_, before := q.Truncated()
 		if ok, _ := q.Push(it); ok {
 			accepted = append(accepted, it)
+		} else if _, after := q.Truncated(); after > before {
+			cut = append(cut, it) // over the cap, the first time it is offered: recorded, never dropped silently (#484)
 		}
+	}
+	if err := s.asmDeferWork(ctx, ses, cut); err != nil {
+		return err
 	}
 	for {
 		if _, ok := q.Next(); !ok {
@@ -476,7 +589,9 @@ func (s *Server) asmSettleWork(ctx context.Context, runID int64, w asm.DurableWo
 
 // asmCloseWork closes the run's planned items that were never attempted as skipped not_run with reason (the window
 // closed, the tool budget is spent), each with a not_run coverage attempt for its target, so that every item ends with
-// an explicit outcome. An item already attempted keeps its last outcome (for example interrupted by the window).
+// an explicit outcome. An item already attempted keeps its last outcome (for example interrupted by the window), except
+// the item whose attempt the tool budget refused (budget_exhausted): with reason asmReasonBudget it is skipped too, so
+// that no item is left planned (#484); its coverage already holds that budget_exhausted attempt.
 func (s *Server) asmCloseWork(ctx context.Context, ses *asmSession, rev asm.WorkRevision, reason string) error {
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
 	defer cancel()
@@ -486,7 +601,8 @@ func (s *Server) asmCloseWork(ctx context.Context, ses *asmSession, rev asm.Work
 	}
 	var failed asmCounters
 	for _, w := range items {
-		if w.State != asm.WorkPlanned || w.Attempts > 0 || w.Revision != rev {
+		refused := w.Attempts > 0 && reason == asmReasonBudget && w.Outcome == asm.CoverageBudgetExhausted
+		if w.State != asm.WorkPlanned || w.Attempts > 0 && !refused || w.Revision != rev {
 			continue
 		}
 		var err error
@@ -497,6 +613,9 @@ func (s *Server) asmCloseWork(ctx context.Context, ses *asmSession, rev asm.Work
 				return
 			}
 			for _, ct := range s.asmWorkTargets(ses, w) {
+				if refused {
+					break // its coverage already holds the budget_exhausted attempt
+				}
 				failed = asmAddDelta(failed, s.asmRecordCoverage(wctx, ses.run.ID, asmWorkTool,
 					asm.CoverageEntry{Check: ct[0], Target: ct[1], Outcome: asm.CoverageNotRun, Detail: reason}))
 			}
