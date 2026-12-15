@@ -361,19 +361,35 @@ func (c *asmCallCov) settle(ctx context.Context, outcome string) {
 }
 
 func (s *Server) asmCovWrite(ctx context.Context, runID int64, e asm.CoverageEntry) error {
+	_, err := s.asmCovWriteNew(ctx, runID, e)
+	return err
+}
+
+// asmCovWriteNew is asmCovWrite that also reports whether the attempt was new (false for a replay). A test writer
+// (recordCov) cannot tell, so its successful writes are new.
+func (s *Server) asmCovWriteNew(ctx context.Context, runID int64, e asm.CoverageEntry) (bool, error) {
 	if w := s.asmRT().recordCov; w != nil {
-		return w(ctx, runID, e)
+		err := w(ctx, runID, e)
+		return err == nil, err
 	}
-	return s.m.pg.RecordASMCoverage(ctx, runID, e)
+	return s.m.pg.RecordASMCoverageNew(ctx, runID, e)
 }
 
 // asmRecordCoverage writes the attempts of a run with the detached write context wctx and returns the counters of the
 // failures (nil when every write succeeded). A failure is logged and marks the run (asmCoverageLost).
 func (s *Server) asmRecordCoverage(wctx context.Context, runID int64, tool string, entries ...asm.CoverageEntry) asmCounters {
+	_, delta := s.asmRecordCoverageNew(wctx, runID, tool, entries...)
+	return delta
+}
+
+// asmRecordCoverageNew is asmRecordCoverage that also reports whether any of the attempts was new (not a replay).
+func (s *Server) asmRecordCoverageNew(wctx context.Context, runID int64, tool string, entries ...asm.CoverageEntry) (bool, asmCounters) {
 	var delta asmCounters
+	anyNew := false
 	for _, e := range entries {
-		err := s.asmCovWrite(wctx, runID, e)
+		isNew, err := s.asmCovWriteNew(wctx, runID, e)
 		if err == nil {
+			anyNew = anyNew || isNew
 			continue
 		}
 		if delta == nil {
@@ -387,7 +403,7 @@ func (s *Server) asmRecordCoverage(wctx context.Context, runID int64, tool strin
 		log.Printf("[asm] run=%d coverage %s %s/%s=%s not stored: %v; the run cannot end complete (%s)",
 			runID, tool, e.Check, e.Target, e.Outcome, err, asm.CoverageMissing)
 	}
-	return delta
+	return anyNew, delta
 }
 
 // markCoverageLost notes that a coverage attempt of the run could not be stored. The counter says the same durably; the

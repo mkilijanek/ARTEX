@@ -243,14 +243,19 @@ func (s *Server) asmScansTruncated(ctx context.Context, ses *asmSession, rev asm
 			planned[w.Item.Target] = true
 		}
 	}
-	var cut [][2]string
-	for _, it := range items {
-		if !planned[it.Target] {
-			cut = append(cut, [2]string{asm.CheckPortScan, it.Target})
+	// Each cut scan is one deferred item: counted in plan_budget_deferred only when its attempt is new, so a scan that
+	// asmPlanWork's deferral already recorded is not counted again (#503).
+	delta := asmCounters{}
+	if !s.asmUnlessSettled(ses.run.ID, func() {
+		for _, it := range items {
+			if !planned[it.Target] && s.asmRecordDeferral(wctx, ses.run.ID, [][2]string{{asm.CheckPortScan, it.Target}}, delta) {
+				delta[asmCtrPlanDeferred]++
+			}
 		}
+	}) {
+		return nil
 	}
-	s.asmRecordSteps(ctx, ses, cut, asm.CoverageBudgetExhausted, asmFPDetailPlanBudget)
-	return nil
+	return s.asmAddCounters(wctx, ses.run.ID, delta)
 }
 
 // asmScanFinished reports whether an attempt of the run finished the port scan of host (the entry's own outcome keeps a
