@@ -10,6 +10,14 @@
 - **Sequencing:** implementation follows #333 S1–S6 and the agreed operational validation on QUA (S1–S5 for three
   nights). Design and test preparation may start earlier.
 
+- **Implementation status (update 2026-12, `main` at `f98992d8`):** not implemented. There is no `baseline_mode` column,
+  no per-run mode, no cycle and no schedule audit log; every run follows the complete-only rule (mode A) with the
+  coverage-qualified removal and resolution of ADR 0022 C1, C2 and C4, and notification is one summary per run. The
+  prerequisites #376/#377, #380/#381, #388 and #391 are merged; the modes still wait for #333 and the QUA validation.
+  Rule 5 below (coverage status on every observation): an observation row (`asm_observations`, migration 5015) carries
+  source, time, run and evidence reference; the coverage status is in the run's coverage manifest (5016), keyed by run,
+  check and target.
+
 ## 1. Context
 
 A run that does not reach `asm_finish_run` inside its window is partial (`window_closed`). ADR 0018 section 5 lets only

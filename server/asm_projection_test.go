@@ -122,6 +122,13 @@ func asmObservationsOf(a asm.Asset, at time.Time) []db.ASMRunObservation {
 			}
 			f["protocols"] = ps
 		}
+		if len(a.TLS.Ciphers) > 0 {
+			var cs []any
+			for _, c := range a.TLS.Ciphers {
+				cs = append(cs, c)
+			}
+			f["ciphers"] = cs
+		}
 		out = append(out, ep(a.Ports[0].Port, "tls", f))
 	}
 	if a.HTTP != nil && len(a.Ports) > 0 {
@@ -156,10 +163,10 @@ func TestASMProjectionLegacyFixturesRoundTrip(t *testing.T) {
 					continue
 				}
 				a.Ports = slices.DeleteFunc(slices.Clone(a.Ports), func(p asm.Port) bool { return p.Proto == "udp" })
-				obs = append(obs, asmObservationsOf(a, at)...)
 				if _, lit, _ := asm.NormalizeHost(a.Host); lit.IsValid() {
-					a.IPs = nil // a listed gap: an IP literal is not resolved, so no dns row holds its ips
+					a.IPs = []string{lit.String()} // what asm_record_asset stores for a literal (the golden cases hand-write them)
 				}
+				obs = append(obs, asmObservationsOf(a, at)...)
 				want = append(want, a)
 			}
 			got := asmProject(obs)
@@ -273,7 +280,8 @@ func TestASMProjectionEqualsBufferArtifact(t *testing.T) {
 	if !slices.ContainsFunc(ba.Ports, func(x asm.Port) bool { return x.Version != "" }) || slices.ContainsFunc(pa.Ports, func(x asm.Port) bool { return x.Version != "" }) {
 		t.Fatalf("version: buffer %+v projection %+v", ba.Ports, pa.Ports)
 	}
-	if ba.TLS == nil || ba.TLS.Issuer == "" || pa.TLS.Issuer != "" || pa.TLS.Subject != "" || pa.TLS.SANs != nil || pa.TLS.Ciphers != nil {
+	if ba.TLS == nil || ba.TLS.Issuer == "" || pa.TLS.Issuer != "" || pa.TLS.Subject != "" || pa.TLS.SANs != nil ||
+		len(pa.TLS.Ciphers) == 0 || !slices.Equal(pa.TLS.Ciphers, ba.TLS.Ciphers) { // ciphers: stored since #386, equal to the buffer
 		t.Fatalf("tls: buffer %+v projection %+v", ba.TLS, pa.TLS)
 	}
 	if ba.HTTP == nil || pa.HTTP.Title != "" || pa.HTTP.Server != "" || pa.HTTP.Headers != nil || pa.HTTP.Redirects != nil {

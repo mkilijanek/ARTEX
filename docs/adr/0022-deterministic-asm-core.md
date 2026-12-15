@@ -12,6 +12,35 @@
 - **Method:** statements about ARTEX cite files read on `main` at `33ef5d03` (context) and `55cc7dff` (clarifications).
   Where a slice is already merged this is said; everything else is not implemented yet.
 
+- **Implementation status (update 2026-12, `main` at `f98992d8`):** every slice #376-#392 is merged except #386 (the
+  projection `server/asm_projection.go` exists, but `assets.json` is still written from `asm.Diff` over the run buffer;
+  there is no legacy import); the acceptance #393 is open. Section 1 describes `main` at `33ef5d03`. Where `main`
+  differs from the text below:
+  - **C1/C2.** `changes.json` lists every carried-over absence in `unverified` with a reason (`no_target`,
+    `not_capable`, `no_entry`, `incomplete`, `failed`, `out_of_scope`, `coverage_not_achieved`, `run_incomplete`,
+    `producer_not_run`, `coverage_missing`; `asm/diff_coverage.go`), and findings with qualifying misses below the
+    threshold in `pending_resolution`. An IP-literal asset is never removed by coverage. A model-produced finding (every
+    finding today) counts a qualifying miss only when the check's ok/empty attempt came from a model-driven tool call in
+    that run (#468); otherwise the reason is `producer_not_run`.
+  - **C3.** At most `MaxCoverageAttempts` (16) attempts are kept per (check, target); later ones are counted
+    (`attempts_truncated`) and merged into the outcome, not kept. A manifest holds at most `MaxCoverageEntries`
+    (200,000) entries; a write the bound refuses fails the run closed (`coverage_missing`).
+  - **C5.** Host port scans (`asm.PlanHostScans`) are claim-guarded calls with coverage attempts, not durable work items
+    (the work-kind CHECK of 5017 has no scan kind); endpoint probes are durable `endpoint_probe` items. Discovery also
+    plans a `dns_resolve` re-check of every baseline host (#480); the queue takes at most the run's tool-call budget of
+    items, depth 3 by default (ceiling 8). Pending #492: a bounded baseline share before new discovery, the rest after
+    fingerprinting, from a rotating per-schedule cursor.
+  - **C7.** The coverage status is not on the observation row; it is in the coverage manifest (5016). Observations are
+    keyed by (schedule, run, subject, kind) without the source, so within one run a second, differing observation of
+    the same subject and kind is refused (`ErrASMObservationConflict`); side by side holds across runs.
+  - **C8.** Findings come only from the model (`asm_record_finding`), so a run without the LLM produces no new findings
+    and resolves none: baseline findings carry over with reason `producer_not_run`.
+  - **C10.** Final allocation: 5013 #323 S3 (PR #406), 5014 #323 S4 (PR #409), 5015 #383, 5016 #377, 5017 #388,
+    5018 #425 (PR #443), 5019 #442.
+  - **Pending #472:** after the work items, a run fetches the scope's approved declared-metadata paths (`api_doc_paths`,
+    at most 8, one fetch per path and origin) from the HTTP(S) origins it observed, through the same gate; a phase, not a
+    work-item kind.
+
 ## 1. Context: what ADR 0018 delivered and where it stops
 
 - **Discovery and fingerprinting are chosen by the model.** The `asm` agent decides which of the restricted tools to
