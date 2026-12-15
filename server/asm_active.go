@@ -724,94 +724,99 @@ func (s *Server) toolASMServiceProbe() actool.CoreTool {
 			if !asmPortOK(a.Port) {
 				return toolErr(refuse(asmReasonBadInput, "port must be 1 to 65535"))
 			}
-			return s.asmCall(ctx, "asm_service_probe", true, func(ses *asmSession) (map[string]any, string, asmCounters, error) {
-				tg, detail, err := s.asmActiveTarget(ctx, ses, host)
-				if err != nil {
-					return nil, detail, nil, err
-				}
-				detail += " port=" + strconv.Itoa(a.Port)
-				ses.cov.endpoint(ses.run.ScheduleID, tg.host, tg.d.Checked, a.Port, "")
-				if !slices.ContainsFunc(tg.asset.Ports, func(p asm.Port) bool { return p.Port == a.Port }) {
-					return nil, detail, nil, refuse(asmReasonPortNotOpen, "the port was not found open by asm_port_scan in this run")
-				}
-				rt := s.asmRT()
-				rel, err := s.asmSlot(ctx, ses, tg.key)
-				if err != nil {
-					return nil, detail, nil, err
-				}
-				defer rel()
-				addr := tg.d.DialAddr(strconv.Itoa(a.Port))
-				conn, err := rt.dialTCP(ctx, addr, asmConnectTimeout)
-				if err != nil {
-					ses.cov.fail(err, asmReasonConnect)
-					return nil, detail, nil, refuse(asmReasonConnect, "the port did not accept a connection")
-				}
-				defer conn.Close()
-				var banner string
-				var hsErr error
-				mode := "banner"
-				switch {
-				case asmTLSPorts[a.Port]:
-					mode = "tls_handshake"
-					tc := tls.Client(conn, asmTLSConfig(tg.host, 0))
-					_ = tc.SetDeadline(time.Now().Add(asmTLSTimeout))
-					if hsErr = tc.HandshakeContext(ctx); hsErr == nil {
-						banner = "TLS " + asmTLSVersionName(tc.ConnectionState().Version)
-					}
-				default:
-					bt := rt.bannerTimeout
-					if bt <= 0 {
-						bt = asmBannerTimeout
-					}
-					_ = conn.SetReadDeadline(time.Now().Add(bt))
-					banner = asmReadBanner(conn)
-					if banner == "" && asmHTTPPlain[a.Port] {
-						mode = "http_head"
-						_ = conn.SetDeadline(time.Now().Add(bt))
-						_, _ = fmt.Fprintf(conn, "HEAD / HTTP/1.0\r\nHost: %s\r\nUser-Agent: %s\r\nConnection: close\r\n\r\n", tg.host, ses.limits.UserAgent)
-						banner = asmReadBanner(conn)
-					}
-				}
-				banner = asmClean(banner, asmBannerMax)
-				service, version := asmGuessService(a.Port, banner)
-				service, version = asmStr(service, 40), asmStr(version, asmDetailMaxRunes)
-				now := rt.clock.Now().UTC()
-				var rec asm.Asset
-				err = s.asmUpdateAsset(ctx, ses, tg.host, func(as *asm.Asset) {
-					for i := range as.Ports {
-						if as.Ports[i].Port == a.Port {
-							as.Ports[i].Service, as.Ports[i].Version = service, version
-						}
-					}
-					as.LastSeen = now
-					rec = *as
-				})
-				var r *asmRefusal
-				if err != nil && !errors.As(err, &r) {
-					return nil, detail, nil, errors.New("the service cannot be stored")
-				}
-				if err != nil {
-					return nil, detail, nil, err
-				}
-				obsDelta := s.asmRecordObservations(ctx, ses, "asm_service_probe", now, asmServiceObservation(asmObsAsset(rec), tg.d.Checked, a.Port, banner, service))
-				// Coverage (#378): a banner (or a completed handshake) is ok. A connection that sent nothing proves nothing absent
-				// (RDP, databases and others wait for the client to speak first): partial. A failed handshake on a TLS port
-				// observed nothing about the service: failed.
-				switch {
-				case hsErr != nil:
-					ses.cov.fail(hsErr, "TLS_HANDSHAKE")
-				case banner != "":
-					ses.cov.set(asm.CoverageOK, "")
-				default:
-					ses.cov.set(asm.CoveragePartial, "NO_BANNER")
-				}
-				f := agent.NewDataFrame("asm")
-				return map[string]any{
-					"data_envelope": strings.TrimSpace(f.Intro()), "host": tg.host, "port": a.Port, "mode": mode,
-					"observed": frameJSON(f, "service.observed", map[string]string{"banner": banner, "service": service, "version": version}),
-				}, fmt.Sprintf("%s mode=%s service=%s", detail, mode, service), asmAddDelta(asmCounters{"active_probes": 1}, obsDelta), nil
-			})
+			return s.asmCall(ctx, "asm_service_probe", true, s.asmServiceProbeCall(ctx, host, a.Port))
 		})
+}
+
+// asmServiceProbeCall is the gated body of asm_service_probe for one host and port (run by asmCall).
+func (s *Server) asmServiceProbeCall(ctx context.Context, host string, port int) func(ses *asmSession) (map[string]any, string, asmCounters, error) {
+	return func(ses *asmSession) (map[string]any, string, asmCounters, error) {
+		tg, detail, err := s.asmActiveTarget(ctx, ses, host)
+		if err != nil {
+			return nil, detail, nil, err
+		}
+		detail += " port=" + strconv.Itoa(port)
+		ses.cov.endpoint(ses.run.ScheduleID, tg.host, tg.d.Checked, port, "")
+		if !slices.ContainsFunc(tg.asset.Ports, func(p asm.Port) bool { return p.Port == port }) {
+			return nil, detail, nil, refuse(asmReasonPortNotOpen, "the port was not found open by asm_port_scan in this run")
+		}
+		rt := s.asmRT()
+		rel, err := s.asmSlot(ctx, ses, tg.key)
+		if err != nil {
+			return nil, detail, nil, err
+		}
+		defer rel()
+		addr := tg.d.DialAddr(strconv.Itoa(port))
+		conn, err := rt.dialTCP(ctx, addr, asmConnectTimeout)
+		if err != nil {
+			ses.cov.fail(err, asmReasonConnect)
+			return nil, detail, nil, refuse(asmReasonConnect, "the port did not accept a connection")
+		}
+		defer conn.Close()
+		var banner string
+		var hsErr error
+		mode := "banner"
+		switch {
+		case asmTLSPorts[port]:
+			mode = "tls_handshake"
+			tc := tls.Client(conn, asmTLSConfig(tg.host, 0))
+			_ = tc.SetDeadline(time.Now().Add(asmTLSTimeout))
+			if hsErr = tc.HandshakeContext(ctx); hsErr == nil {
+				banner = "TLS " + asmTLSVersionName(tc.ConnectionState().Version)
+			}
+		default:
+			bt := rt.bannerTimeout
+			if bt <= 0 {
+				bt = asmBannerTimeout
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(bt))
+			banner = asmReadBanner(conn)
+			if banner == "" && asmHTTPPlain[port] {
+				mode = "http_head"
+				_ = conn.SetDeadline(time.Now().Add(bt))
+				_, _ = fmt.Fprintf(conn, "HEAD / HTTP/1.0\r\nHost: %s\r\nUser-Agent: %s\r\nConnection: close\r\n\r\n", tg.host, ses.limits.UserAgent)
+				banner = asmReadBanner(conn)
+			}
+		}
+		banner = asmClean(banner, asmBannerMax)
+		service, version := asmGuessService(port, banner)
+		service, version = asmStr(service, 40), asmStr(version, asmDetailMaxRunes)
+		now := rt.clock.Now().UTC()
+		var rec asm.Asset
+		err = s.asmUpdateAsset(ctx, ses, tg.host, func(as *asm.Asset) {
+			for i := range as.Ports {
+				if as.Ports[i].Port == port {
+					as.Ports[i].Service, as.Ports[i].Version = service, version
+				}
+			}
+			as.LastSeen = now
+			rec = *as
+		})
+		var r *asmRefusal
+		if err != nil && !errors.As(err, &r) {
+			return nil, detail, nil, errors.New("the service cannot be stored")
+		}
+		if err != nil {
+			return nil, detail, nil, err
+		}
+		obsDelta := s.asmRecordObservations(ctx, ses, "asm_service_probe", now, asmServiceObservation(asmObsAsset(rec), tg.d.Checked, port, banner, service))
+		// Coverage (#378): a banner (or a completed handshake) is ok. A connection that sent nothing proves nothing absent
+		// (RDP, databases and others wait for the client to speak first): partial. A failed handshake on a TLS port
+		// observed nothing about the service: failed.
+		switch {
+		case hsErr != nil:
+			ses.cov.fail(hsErr, "TLS_HANDSHAKE")
+		case banner != "":
+			ses.cov.set(asm.CoverageOK, "")
+		default:
+			ses.cov.set(asm.CoveragePartial, "NO_BANNER")
+		}
+		f := agent.NewDataFrame("asm")
+		return map[string]any{
+			"data_envelope": strings.TrimSpace(f.Intro()), "host": tg.host, "port": port, "mode": mode,
+			"observed": frameJSON(f, "service.observed", map[string]string{"banner": banner, "service": service, "version": version}),
+		}, fmt.Sprintf("%s mode=%s service=%s", detail, mode, service), asmAddDelta(asmCounters{"active_probes": 1}, obsDelta), nil
+	}
 }
 
 const asmReasonPortNotOpen = "PORT_NOT_OPEN"

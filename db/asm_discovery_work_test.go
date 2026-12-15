@@ -493,3 +493,40 @@ func TestASMWorkCapTruncatesExplicitly(t *testing.T) {
 		t.Errorf("totals after the replay %+v, want %+v", totals2, totals)
 	}
 }
+
+// SkipASMWork closes a planned item, attempted or not, without a further attempt (out_of_scope, or not_run with a fixed
+// detail); a running or terminal item, an invalid outcome or detail and an unknown item are refused and change nothing.
+func TestASMWorkSkipClosesOnlyPlannedItems(t *testing.T) {
+	d, _ := workTestDB(t, "workskip")
+	ctx := context.Background()
+	sid := apiTestSchedule(t, d, "skip")
+	run := workTestRun(t, d, sid)
+	mustEnqueue(t, d, run, workTestRev, 0, 0, workTestDNS(4))
+	claimed := mustClaim(t, d, run, workTestRev, 2)
+	retried := mustSettle(t, d, run, claimed[1], asm.CoverageInterrupted) // planned again, attempted once
+	if retried.State != asm.WorkPlanned || retried.Attempts != 1 {
+		t.Fatalf("retried %+v", retried)
+	}
+	if _, err := d.SkipASMWork(ctx, run, claimed[0].ID, asm.CoverageNotRun, asm.ReasonWindowClosed); !errors.Is(err, asm.ErrWorkTransition) {
+		t.Fatalf("skip of a running item: %v", err)
+	}
+	if _, err := d.SkipASMWork(ctx, run, retried.ID, asm.CoverageOK, ""); !errors.Is(err, asm.ErrWorkInvalid) {
+		t.Fatalf("skip with outcome ok: %v", err)
+	}
+	if _, err := d.SkipASMWork(ctx, run, "nope", asm.CoverageNotRun, asm.ReasonWindowClosed); !errors.Is(err, ErrASMNotFound) {
+		t.Fatalf("skip of an unknown item: %v", err)
+	}
+	got, err := d.SkipASMWork(ctx, run, retried.ID, asm.CoverageNotRun, asm.ReasonWindowClosed)
+	if err != nil || got.State != asm.WorkSkipped || got.Outcome != asm.CoverageNotRun || got.Detail != asm.ReasonWindowClosed || got.Attempts != 1 {
+		t.Fatalf("skip %+v %v", got, err)
+	}
+	if stored := workByID(t, d, run)[retried.ID]; stored != got {
+		t.Fatalf("stored %+v, returned %+v", stored, got)
+	}
+	if _, err := d.SkipASMWork(ctx, run, retried.ID, asm.CoverageOutOfScope, asm.ReasonOutOfScope); !errors.Is(err, asm.ErrWorkTransition) {
+		t.Fatalf("skip of a skipped item: %v", err)
+	}
+	if w := workByID(t, d, run)[claimed[0].ID]; w.State != asm.WorkRunning {
+		t.Fatalf("the running item changed: %+v", w)
+	}
+}
