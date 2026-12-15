@@ -1082,6 +1082,13 @@ export const api = {
     get<unknown>(apiInvPaths.revisions(scheduleId, source, cursor)),
   asmApiInvChanges: (scheduleId: number, source: string, revision: string, cursor?: string) =>
     get<unknown>(apiInvPaths.changes(scheduleId, source, revision, cursor)),
+  // #486: the schema of one operation, its claim changes and the evidence of one of its parameters (admin only, GET only).
+  asmApiInvSchema: (scheduleId: number, op: string, cursor?: string) =>
+    get<unknown>(apiInvPaths.schema(scheduleId, op, cursor)),
+  asmApiInvOperationClaimChanges: (scheduleId: number, op: string, cursor?: string) =>
+    get<unknown>(apiInvPaths.operationClaimChanges(scheduleId, op, undefined, cursor)),
+  asmApiInvParameterEvidence: (scheduleId: number, op: string, param: string, cursor?: string) =>
+    get<unknown>(apiInvPaths.parameterEvidence(scheduleId, op, param, cursor)),
   // asmApiInvExportBlob downloads one export of the stored API inventory (api_inventory.json, openapi.json, graph.json,
   // graph.svg, api_operations.csv or api_parameters.csv) of the whole schedule, a service or an operation. The server contacts no target. Every id is validated by
   // apiInvExportTarget before it is put in the URL; the body is saved, never rendered.
