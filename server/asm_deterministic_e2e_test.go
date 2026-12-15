@@ -681,9 +681,34 @@ func TestASME2EAPIInventoryWithThePipeline(t *testing.T) {
 	e2eAPIOnlyInScope(t, x)
 
 	t.Run("DocRetrieval", func(t *testing.T) {
-		// Declared API metadata retrieval in the run (asmRunAPIDocs) is #472 (#463, A22 slice 2, over #464/#466); it is
-		// not in this base, so this sub-case is not run.
-		t.Skip("NOT_RUN: declared API doc retrieval (#472/#464) is not merged in this base")
+		// Declared API metadata retrieval in the run (asmRunAPIDocs, #472/#463, A22 slice 2): with the fixture's declared
+		// documents on, the same pipeline run stores a documented-discovered source on the api origin, stays complete,
+		// and sends nothing outside the approved operations (the default doc paths included).
+		x.app.docs.Store(1)
+		t.Cleanup(func() { x.app.docs.Store(0) })
+		x.advance(5 * time.Minute)
+		run3 := x.mustRun(ASMRunRequest{})
+		if run3.Status != db.ASMRunComplete || !run3.Complete {
+			t.Fatalf("run with declared documents: %+v counters %s", run3, run3.Counters)
+		}
+		org := asmLCAPIOrigin(t, x.sched.ID)
+		srcs, _, err := x.s.m.pg.ListAPISources(context.Background(), x.sched.ID, "", db.APIListMax)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var disc []string
+		for _, s := range srcs {
+			if strings.HasPrefix(s.ID, "disc-"+org.ID+"-") {
+				disc = append(disc, s.ID)
+				if asm.APISourceProvenance(s.ID) != asm.APIProvenanceDocumentedDiscovered || s.Kind != "specification" {
+					t.Errorf("discovered source %s: provenance %s kind %s", s.ID, asm.APISourceProvenance(s.ID), s.Kind)
+				}
+			}
+		}
+		if len(disc) == 0 {
+			t.Fatalf("no documented-discovered source on the api origin %s; sources %+v", org.ID, srcs)
+		}
+		e2eAPIOnlyInScope(t, x)
 	})
 }
 

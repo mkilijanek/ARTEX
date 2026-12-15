@@ -1,0 +1,820 @@
+{
+  "finished_at": "2026-12-15T06:21:00Z",
+  "load_end": "7.18 8.21 8.36 4/3624 1843522",
+  "load_start": "4.67 5.13 7.21 6/3602 1682759",
+  "samples": {
+    "first_insert": 10,
+    "reobservation": 20,
+    "replay": 20
+  },
+  "specification_import": [
+    {
+      "fill_full_size_revisions": {
+        "max_ms": 49378.244,
+        "mean_ms": 31064.423636363634,
+        "n": 11,
+        "p50_ms": 28539.304,
+        "p95_ms": 49378.244,
+        "total_ms": 341708.66
+      },
+      "fill_full_size_revisions_2": {
+        "max_ms": 50468.768,
+        "mean_ms": 50468.768,
+        "n": 1,
+        "p50_ms": 50468.768,
+        "p95_ms": 50468.768,
+        "total_ms": 50468.768
+      },
+      "first_insert": {
+        "checkpoints_after": {
+          "buffers_checkpoint": 81627,
+          "checkpoints_req": 38,
+          "checkpoints_timed": 4
+        },
+        "checkpoints_before": {
+          "buffers_checkpoint": 76264,
+          "checkpoints_req": 34,
+          "checkpoints_timed": 4
+        },
+        "phases": {
+          "before_commit_to_end": {
+            "max_ms": 10295.573,
+            "mean_ms": 5609.9504,
+            "n": 10,
+            "p50_ms": 4881.431,
+            "p95_ms": 10295.573,
+            "total_ms": 56099.504
+          },
+          "begin_to_after_inventory": {
+            "max_ms": 30968.795,
+            "mean_ms": 11358.9238,
+            "n": 10,
+            "p50_ms": 7503.334,
+            "p95_ms": 30968.795,
+            "total_ms": 113589.238
+          },
+          "claims_to_after_op_claims": {
+            "max_ms": 0.002,
+            "mean_ms": 0.002,
+            "n": 10,
+            "p50_ms": 0.002,
+            "p95_ms": 0.002,
+            "total_ms": 0.02
+          },
+          "deadline_compared_against_ms": 10000,
+          "inventory_to_after_claims": {
+            "max_ms": 24420.688,
+            "mean_ms": 17570.6335,
+            "n": 10,
+            "p50_ms": 14931.164,
+            "p95_ms": 24420.688,
+            "total_ms": 175706.335
+          },
+          "op_claims_to_before_commit": {
+            "max_ms": 0,
+            "mean_ms": 0.0004,
+            "n": 10,
+            "p50_ms": 0,
+            "p95_ms": 0,
+            "total_ms": 0.004
+          },
+          "over_10s_deadline": 10,
+          "over_10s_deadline_rate": 1,
+          "phase_note": "begin_to_after_inventory = locks, digest, ledger lookup, baseline load and diff, origin/operation/parameter upserts and the limit count; inventory_to_after_claims = ledger row, operation and parameter observations, changes, schema claim diff and claims; before_commit_to_end = retention (no-op here) and COMMIT, which runs the deferred foreign key checks",
+          "prepare_go": {
+            "max_ms": 814.894,
+            "mean_ms": 350.1149,
+            "n": 10,
+            "p50_ms": 299.601,
+            "p95_ms": 814.894,
+            "total_ms": 3501.149
+          },
+          "prepare_go_is_inside_total": true,
+          "total": {
+            "max_ms": 60273.065,
+            "mean_ms": 34539.5104,
+            "n": 10,
+            "p50_ms": 31459.785,
+            "p95_ms": 60273.065,
+            "total_ms": 345395.104
+          },
+          "wal_bytes_mean": 173180004,
+          "wal_from_pg_current_wal_lsn": true
+        },
+        "statements": [
+          {
+            "blk_read_ms": 2971.1124600000003,
+            "blk_write_ms": 4251.39314,
+            "blks_dirtied": 143656,
+            "blks_hit": 7975649,
+            "blks_read": 213924,
+            "blks_written": 165202,
+            "calls": 10,
+            "query": "INSERT INTO asm_api_schema_claims(schedule_id, source_id, revision_id, parameter_id, fact_kind, claim_kind, claim_value, confidence, observe",
+            "total_ms": 114228.804617,
+            "wal_bytes": 551968138,
+            "wal_fpi": 47122,
+            "wal_records": 1423630
+          },
+          {
+            "blk_read_ms": 3679.448347,
+            "blk_write_ms": 3592.167027,
+            "blks_dirtied": 228043,
+            "blks_hit": 4247094,
+            "blks_read": 227916,
+            "blks_written": 162889,
+            "calls": 10,
+            "query": "INSERT INTO asm_api_parameters(schedule_id, parameter_id, operation_id, direction, response_selector, location, name, media_type, body_path,",
+            "total_ms": 96013.402154,
+            "wal_bytes": 692768268,
+            "wal_fpi": 86135,
+            "wal_records": 1012777
+          },
+          {
+            "blk_read_ms": 1178.2981799999998,
+            "blk_write_ms": 1408.26098,
+            "blks_dirtied": 87275,
+            "blks_hit": 4352329,
+            "blks_read": 87383,
+            "blks_written": 61461,
+            "calls": 10,
+            "query": "INSERT INTO asm_api_parameter_observations(schedule_id, source_id, revision_id, parameter_id, operation_id, fact_kind, evidence_ref, observe",
+            "total_ms": 54701.09527600001,
+            "wal_bytes": 312238132,
+            "wal_fpi": 24404,
+            "wal_records": 848109
+          },
+          {
+            "blk_read_ms": 3504.3913289999573,
+            "blk_write_ms": 1585.510457000006,
+            "blks_dirtied": 0,
+            "blks_hit": 3167116,
+            "blks_read": 232884,
+            "blks_written": 70443,
+            "calls": 600000,
+            "query": "SELECT 1 FROM ONLY \"public\".\"asm_api_parameters\" x WHERE \"schedule_id\" OPERATOR(pg_catalog.=) $1 AND \"parameter_id\" OPERATOR(pg_catalog.=) $",
+            "total_ms": 20104.79733600055,
+            "wal_bytes": 0,
+            "wal_fpi": 0,
+            "wal_records": 0
+          },
+          {
+            "blk_read_ms": 906.6102150000003,
+            "blk_write_ms": 491.68495199999927,
+            "blks_dirtied": 5417,
+            "blks_hit": 2160946,
+            "blks_read": 39054,
+            "blks_written": 22252,
+            "calls": 400000,
+            "query": "SELECT 1 FROM ONLY \"public\".\"asm_api_parameters\" x WHERE \"schedule_id\" OPERATOR(pg_catalog.=) $1 AND \"parameter_id\" OPERATOR(pg_catalog.=) $",
+            "total_ms": 17072.899756000068,
+            "wal_bytes": 28466886,
+            "wal_fpi": 2166,
+            "wal_records": 200000
+          },
+          {
+            "blk_read_ms": 888.0653040000037,
+            "blk_write_ms": 1218.1242299999906,
+            "blks_dirtied": 1967,
+            "blks_hit": 2436805,
+            "blks_read": 78401,
+            "blks_written": 47340,
+            "calls": 400000,
+            "query": "SELECT 1 FROM ONLY \"public\".\"asm_api_parameter_observations\" x WHERE \"schedule_id\" OPERATOR(pg_catalog.=) $1 AND \"source_id\" OPERATOR(pg_cat",
+            "total_ms": 13354.351344000142,
+            "wal_bytes": 10800555,
+            "wal_fpi": 0,
+            "wal_records": 200007
+          },
+          {
+            "blk_read_ms": 0,
+            "blk_write_ms": 0,
+            "blks_dirtied": 0,
+            "blks_hit": 1860000,
+            "blks_read": 0,
+            "blks_written": 0,
+            "calls": 620000,
+            "query": "SELECT 1 FROM ONLY \"public\".\"asm_api_source_revisions\" x WHERE \"schedule_id\" OPERATOR(pg_catalog.=) $1 AND \"source_id\" OPERATOR(pg_catalog.=",
+            "total_ms": 13324.530940000079,
+            "wal_bytes": 1053,
+            "wal_fpi": 0,
+            "wal_records": 19
+          },
+          {
+            "blk_read_ms": 2015.6360389999907,
+            "blk_write_ms": 1065.1779829999848,
+            "blks_dirtied": 137574,
+            "blks_hit": 1066508,
+            "blks_read": 140287,
+            "blks_written": 46207,
+            "calls": 200000,
+            "query": "SELECT $3 FROM ONLY \"public\".\"asm_api_schema_claims\" x WHERE $1 OPERATOR(pg_catalog.=) \"schedule_id\" AND $2 OPERATOR(pg_catalog.=) \"paramete",
+            "total_ms": 10580.084790000168,
+            "wal_bytes": 1257344,
+            "wal_fpi": 0,
+            "wal_records": 8328
+          },
+          {
+            "blk_read_ms": 29.743541999999998,
+            "blk_write_ms": 17.965722,
+            "blks_dirtied": 9049,
+            "blks_hit": 280968,
+            "blks_read": 1301,
+            "blks_written": 673,
+            "calls": 10,
+            "query": "INSERT INTO asm_api_operations(schedule_id, operation_id, service_id, origin_id, method, kind, safe_path, documented_first_at, documented_la",
+            "total_ms": 9547.795000999999,
+            "wal_bytes": 29018080,
+            "wal_fpi": 2740,
+            "wal_records": 81458
+          },
+          {
+            "blk_read_ms": 1555.1987019999895,
+            "blk_write_ms": 704.6454920000066,
+            "blks_dirtied": 94747,
+            "blks_hit": 1104295,
+            "blks_read": 95705,
+            "blks_written": 30465,
+            "calls": 200000,
+            "query": "SELECT $4 FROM ONLY \"public\".\"asm_api_parameter_observations\" x WHERE $1 OPERATOR(pg_catalog.=) \"schedule_id\" AND $2 OPERATOR(pg_catalog.=) ",
+            "total_ms": 8758.299573000144,
+            "wal_bytes": 688934,
+            "wal_fpi": 0,
+            "wal_records": 5260
+          },
+          {
+            "blk_read_ms": 174.91520099999903,
+            "blk_write_ms": 194.41375400000024,
+            "blks_dirtied": 752,
+            "blks_hit": 1327775,
+            "blks_read": 12225,
+            "blks_written": 8513,
+            "calls": 280000,
+            "query": "SELECT 1 FROM ONLY \"public\".\"asm_api_operations\" x WHERE \"schedule_id\" OPERATOR(pg_catalog.=) $1 AND \"operation_id\" OPERATOR(pg_catalog.=) $",
+            "total_ms": 7059.299350000079,
+            "wal_bytes": 2837720,
+            "wal_fpi": 224,
+            "wal_records": 20000
+          },
+          {
+            "blk_read_ms": 29.06503000000001,
+            "blk_write_ms": 19.533037000000004,
+            "blks_dirtied": 0,
+            "blks_hit": 998033,
+            "blks_read": 1967,
+            "blks_written": 573,
+            "calls": 200000,
+            "query": "SELECT 1 FROM ONLY \"public\".\"asm_api_operation_observations\" x WHERE \"schedule_id\" OPERATOR(pg_catalog.=) $1 AND \"source_id\" OPERATOR(pg_cat",
+            "total_ms": 5181.23994599995,
+            "wal_bytes": 1385594,
+            "wal_fpi": 38,
+            "wal_records": 20008
+          }
+        ]
+      },
+      "first_insert_occupancy_operations": 48000,
+      "level_pct": 100,
+      "load_after": "7.18 8.21 8.36 5/3624 1843521",
+      "load_before": "3.61 4.90 6.17 4/3558 1725701",
+      "memory": {
+        "VmHWM_kib": "206336",
+        "VmRSS_kib": "123536",
+        "heap_alloc_mib": 60,
+        "heap_sys_mib": 195,
+        "sys_mib": 203,
+        "total_alloc_mib": 32119
+      },
+      "operations": 50000,
+      "parameters": 500000,
+      "pg": {
+        "effective_cache_size": "4GB",
+        "fsync": "on",
+        "max_wal_size": "1GB",
+        "server_version": "16.13",
+        "shared_buffers": "128MB",
+        "synchronous_commit": "on",
+        "work_mem": "4MB"
+      },
+      "reobservation": {
+        "checkpoints_after": {
+          "buffers_checkpoint": 91989,
+          "checkpoints_req": 44,
+          "checkpoints_timed": 4
+        },
+        "checkpoints_before": {
+          "buffers_checkpoint": 82405,
+          "checkpoints_req": 38,
+          "checkpoints_timed": 4
+        },
+        "phases": {
+          "before_commit_to_end": {
+            "max_ms": 5517.833,
+            "mean_ms": 4032.14095,
+            "n": 20,
+            "p50_ms": 3876.134,
+            "p95_ms": 4432.117,
+            "total_ms": 80642.819
+          },
+          "begin_to_after_inventory": {
+            "max_ms": 19841.458,
+            "mean_ms": 7420.31235,
+            "n": 20,
+            "p50_ms": 5793.066,
+            "p95_ms": 14346.195,
+            "total_ms": 148406.247
+          },
+          "claims_to_after_op_claims": {
+            "max_ms": 664.134,
+            "mean_ms": 231.84445,
+            "n": 20,
+            "p50_ms": 174.584,
+            "p95_ms": 427.996,
+            "total_ms": 4636.889
+          },
+          "deadline_compared_against_ms": 10000,
+          "inventory_to_after_claims": {
+            "max_ms": 23742.684,
+            "mean_ms": 16195.6503,
+            "n": 20,
+            "p50_ms": 15687.072,
+            "p95_ms": 23323.236,
+            "total_ms": 323913.006
+          },
+          "op_claims_to_before_commit": {
+            "max_ms": 0.002,
+            "mean_ms": 0.0018,
+            "n": 20,
+            "p50_ms": 0.001,
+            "p95_ms": 0.002,
+            "total_ms": 0.036
+          },
+          "over_10s_deadline": 20,
+          "over_10s_deadline_rate": 1,
+          "phase_note": "begin_to_after_inventory = locks, digest, ledger lookup, baseline load and diff, origin/operation/parameter upserts and the limit count; inventory_to_after_claims = ledger row, operation and parameter observations, changes, schema claim diff and claims; before_commit_to_end = retention (no-op here) and COMMIT, which runs the deferred foreign key checks",
+          "prepare_go": {
+            "max_ms": 367.746,
+            "mean_ms": 287.83565,
+            "n": 20,
+            "p50_ms": 283.399,
+            "p95_ms": 327.224,
+            "total_ms": 5756.713
+          },
+          "prepare_go_is_inside_total": true,
+          "total": {
+            "max_ms": 41970.844,
+            "mean_ms": 27879.9499,
+            "n": 20,
+            "p50_ms": 25343.201,
+            "p95_ms": 41760.852,
+            "total_ms": 557598.998
+          },
+          "wal_bytes_mean": 150951870,
+          "wal_from_pg_current_wal_lsn": true
+        },
+        "statements": [
+          {
+            "blk_read_ms": 5169.124732000001,
+            "blk_write_ms": 5513.941696,
+            "blks_dirtied": 270945,
+            "blks_hit": 15468020,
+            "blks_read": 334879,
+            "blks_written": 238534,
+            "calls": 19,
+            "query": "INSERT INTO asm_api_schema_claims(schedule_id, source_id, revision_id, parameter_id, fact_kind, claim_kind, claim_value, confidence, observe",
+            "total_ms": 194462.36482599995,
+            "wal_bytes": 975722995,
+            "wal_fpi": 74372,
+            "wal_records": 2736177
+          },
+          {
+            "blk_read_ms": 6703.2897060000005,
+            "blk_write_ms": 3574.9290840000003,
+            "blks_dirtied": 373887,
+            "blks_hit": 7307993,
+            "blks_read": 422406,
+            "blks_written": 170815,
+            "calls": 15,
+            "query": "INSERT INTO asm_api_parameters(schedule_id, parameter_id, operation_id, direction, response_selector, location, name, media_type, body_path,",
+            "total_ms": 85338.329297,
+            "wal_bytes": 874864322,
+            "wal_fpi": 98251,
+            "wal_records": 1853315
+          },
+          {
+            "blk_read_ms": 2146.3494280000004,
+            "blk_write_ms": 1564.2474059999997,
+            "blks_dirtied": 141015,
+            "blks_hit": 7081000,
+            "blks_read": 135885,
+            "blks_written": 70481,
+            "calls": 16,
+            "query": "INSERT INTO asm_api_parameter_observations(schedule_id, source_id, revision_id, parameter_id, operation_id, fact_kind, evidence_ref, observe",
+            "total_ms": 78765.736167,
+            "wal_bytes": 451252065,
+            "wal_fpi": 31346,
+            "wal_records": 1368216
+          },
+          {
+            "blk_read_ms": 2276.522237,
+            "blk_write_ms": 1326.0836669999999,
+            "blks_dirtied": 125473,
+            "blks_hit": 2468151,
+            "blks_read": 156303,
+            "blks_written": 64437,
+            "calls": 5,
+            "query": "INSERT INTO asm_api_parameters(schedule_id, parameter_id, operation_id, direction, response_selector, location, name, media_type, body_path,",
+            "total_ms": 30786.019803,
+            "wal_bytes": 239286239,
+            "wal_fpi": 23543,
+            "wal_records": 617762
+          },
+          {
+            "blk_read_ms": 957.7268569999932,
+            "blk_write_ms": 1247.443321999983,
+            "blks_dirtied": 2661,
+            "blks_hit": 6407188,
+            "blks_read": 74967,
+            "blks_written": 48998,
+            "calls": 800000,
+            "query": "SELECT $5 FROM ONLY \"public\".\"asm_api_parameter_observations\" x WHERE \"schedule_id\" OPERATOR(pg_catalog.=) $1 AND \"source_id\" OPERATOR(pg_ca",
+            "total_ms": 26028.657064998875,
+            "wal_bytes": 34689741,
+            "wal_fpi": 1609,
+            "wal_records": 400000
+          },
+          {
+            "blk_read_ms": 3658.5193259999064,
+            "blk_write_ms": 1709.9170930000098,
+            "blks_dirtied": 0,
+            "blks_hit": 5269738,
+            "blks_read": 244096,
+            "blks_written": 78856,
+            "calls": 800000,
+            "query": "SELECT 1 FROM ONLY \"public\".\"asm_api_parameters\" x WHERE \"schedule_id\" OPERATOR(pg_catalog.=) $1 AND \"parameter_id\" OPERATOR(pg_catalog.=) $",
+            "total_ms": 25490.149210999396,
+            "wal_bytes": 0,
+            "wal_fpi": 0,
+            "wal_records": 0
+          },
+          {
+            "blk_read_ms": 0.016778,
+            "blk_write_ms": 0,
+            "blks_dirtied": 0,
+            "blks_hit": 3947999,
+            "blks_read": 1,
+            "blks_written": 0,
+            "calls": 1316000,
+            "query": "SELECT 1 FROM ONLY \"public\".\"asm_api_source_revisions\" x WHERE \"schedule_id\" OPERATOR(pg_catalog.=) $1 AND \"source_id\" OPERATOR(pg_catalog.=",
+            "total_ms": 20870.705889999677,
+            "wal_bytes": 1080,
+            "wal_fpi": 0,
+            "wal_records": 20
+          },
+          {
+            "blk_read_ms": 474.30217799999997,
+            "blk_write_ms": 377.54870999999997,
+            "blks_dirtied": 36027,
+            "blks_hit": 1745923,
+            "blks_read": 33854,
+            "blks_written": 17715,
+            "calls": 4,
+            "query": "INSERT INTO asm_api_parameter_observations(schedule_id, source_id, revision_id, parameter_id, operation_id, fact_kind, evidence_ref, observe",
+            "total_ms": 17572.285718,
+            "wal_bytes": 121318045,
+            "wal_fpi": 7875,
+            "wal_records": 345481
+          },
+          {
+            "blk_read_ms": 2038.8976680000028,
+            "blk_write_ms": 2090.6035489999954,
+            "blks_dirtied": 0,
+            "blks_hit": 3637732,
+            "blks_read": 138724,
+            "blks_written": 103847,
+            "calls": 400000,
+            "query": "SELECT 1 FROM ONLY \"public\".\"asm_api_parameters\" x WHERE \"schedule_id\" OPERATOR(pg_catalog.=) $1 AND \"parameter_id\" OPERATOR(pg_catalog.=) $",
+            "total_ms": 16923.60571100039,
+            "wal_bytes": 0,
+            "wal_fpi": 0,
+            "wal_records": 0
+          },
+          {
+            "blk_read_ms": 26.183964000000028,
+            "blk_write_ms": 24.926618999999995,
+            "blks_dirtied": 0,
+            "blks_hit": 2697540,
+            "blks_read": 2020,
+            "blks_written": 1141,
+            "calls": 400000,
+            "query": "SELECT 1 FROM ONLY \"public\".\"asm_api_operation_observations\" x WHERE \"schedule_id\" OPERATOR(pg_catalog.=) $1 AND \"source_id\" OPERATOR(pg_cat",
+            "total_ms": 11837.795825000094,
+            "wal_bytes": 2233521,
+            "wal_fpi": 9,
+            "wal_records": 40000
+          },
+          {
+            "blk_read_ms": 262.815441,
+            "blk_write_ms": 7.495900000000001,
+            "blks_dirtied": 18190,
+            "blks_hit": 485691,
+            "blks_read": 18218,
+            "blks_written": 306,
+            "calls": 17,
+            "query": "INSERT INTO asm_api_operations(schedule_id, operation_id, service_id, origin_id, method, kind, safe_path, documented_first_at, documented_la",
+            "total_ms": 9160.231543,
+            "wal_bytes": 47040544,
+            "wal_fpi": 4203,
+            "wal_records": 170192
+          },
+          {
+            "blk_read_ms": 3858.650536,
+            "blk_write_ms": 545.79441,
+            "blks_dirtied": 671,
+            "blks_hit": 56161,
+            "blks_read": 416213,
+            "blks_written": 40759,
+            "calls": 20,
+            "query": "SELECT (SELECT count(*) FROM asm_api_operations WHERE schedule_id = $1), (SELECT count(*) FROM asm_api_parameters WHERE schedule_id = $1)",
+            "total_ms": 9053.927799000001,
+            "wal_bytes": 50217,
+            "wal_fpi": 10,
+            "wal_records": 63
+          }
+        ]
+      },
+      "replay": {
+        "phases": {
+          "before_commit_to_end": {
+            "max_ms": 0,
+            "mean_ms": 0,
+            "n": 0,
+            "p50_ms": 0,
+            "p95_ms": 0,
+            "total_ms": 0
+          },
+          "begin_to_after_inventory": {
+            "max_ms": 0,
+            "mean_ms": 0,
+            "n": 0,
+            "p50_ms": 0,
+            "p95_ms": 0,
+            "total_ms": 0
+          },
+          "claims_to_after_op_claims": {
+            "max_ms": 0,
+            "mean_ms": 0,
+            "n": 0,
+            "p50_ms": 0,
+            "p95_ms": 0,
+            "total_ms": 0
+          },
+          "deadline_compared_against_ms": 10000,
+          "inventory_to_after_claims": {
+            "max_ms": 0,
+            "mean_ms": 0,
+            "n": 0,
+            "p50_ms": 0,
+            "p95_ms": 0,
+            "total_ms": 0
+          },
+          "op_claims_to_before_commit": {
+            "max_ms": 0,
+            "mean_ms": 0,
+            "n": 0,
+            "p50_ms": 0,
+            "p95_ms": 0,
+            "total_ms": 0
+          },
+          "over_10s_deadline": 0,
+          "over_10s_deadline_rate": 0,
+          "phase_note": "begin_to_after_inventory = locks, digest, ledger lookup, baseline load and diff, origin/operation/parameter upserts and the limit count; inventory_to_after_claims = ledger row, operation and parameter observations, changes, schema claim diff and claims; before_commit_to_end = retention (no-op here) and COMMIT, which runs the deferred foreign key checks",
+          "prepare_go": {
+            "max_ms": 400.5,
+            "mean_ms": 296.31595000000004,
+            "n": 20,
+            "p50_ms": 281.67,
+            "p95_ms": 373.976,
+            "total_ms": 5926.319
+          },
+          "prepare_go_is_inside_total": true,
+          "total": {
+            "max_ms": 750.273,
+            "mean_ms": 440.3296,
+            "n": 20,
+            "p50_ms": 410.383,
+            "p95_ms": 521.852,
+            "total_ms": 8806.592
+          },
+          "wal_bytes_mean": 1295790,
+          "wal_from_pg_current_wal_lsn": true
+        },
+        "statements": [
+          {
+            "blk_read_ms": 0,
+            "blk_write_ms": 0,
+            "blks_dirtied": 0,
+            "blks_hit": 0,
+            "blks_read": 0,
+            "blks_written": 0,
+            "calls": 20,
+            "query": "SELECT encode(sha256($1::bytea), 'hex')",
+            "total_ms": 555.536825,
+            "wal_bytes": 0,
+            "wal_fpi": 0,
+            "wal_records": 0
+          },
+          {
+            "blk_read_ms": 0.049414,
+            "blk_write_ms": 0,
+            "blks_dirtied": 1,
+            "blks_hit": 38,
+            "blks_read": 2,
+            "blks_written": 0,
+            "calls": 20,
+            "query": "INSERT INTO asm_api_sources(schedule_id, source_id, source_kind) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            "total_ms": 3.33444,
+            "wal_bytes": 0,
+            "wal_fpi": 0,
+            "wal_records": 0
+          },
+          {
+            "blk_read_ms": 0.035223,
+            "blk_write_ms": 0,
+            "blks_dirtied": 1,
+            "blks_hit": 38,
+            "blks_read": 2,
+            "blks_written": 0,
+            "calls": 20,
+            "query": "SELECT digest, coverage, partial_reason, seq, details_pruned_at FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND ",
+            "total_ms": 0.630537,
+            "wal_bytes": 0,
+            "wal_fpi": 0,
+            "wal_records": 0
+          },
+          {
+            "blk_read_ms": 0,
+            "blk_write_ms": 0,
+            "blks_dirtied": 0,
+            "blks_hit": 40,
+            "blks_read": 0,
+            "blks_written": 0,
+            "calls": 20,
+            "query": "SELECT source_kind, last_seq FROM asm_api_sources WHERE schedule_id = $1 AND source_id = $2 FOR UPDATE",
+            "total_ms": 0.42583000000000004,
+            "wal_bytes": 2613,
+            "wal_fpi": 1,
+            "wal_records": 20
+          },
+          {
+            "blk_read_ms": 0,
+            "blk_write_ms": 0,
+            "blks_dirtied": 0,
+            "blks_hit": 0,
+            "blks_read": 0,
+            "blks_written": 0,
+            "calls": 40,
+            "query": "SELECT pg_current_wal_lsn()::text",
+            "total_ms": 0.2603010000000001,
+            "wal_bytes": 0,
+            "wal_fpi": 0,
+            "wal_records": 0
+          },
+          {
+            "blk_read_ms": 0,
+            "blk_write_ms": 0,
+            "blks_dirtied": 0,
+            "blks_hit": 0,
+            "blks_read": 0,
+            "blks_written": 0,
+            "calls": 40,
+            "query": "SELECT checkpoints_timed, checkpoints_req, buffers_checkpoint FROM pg_stat_bgwriter",
+            "total_ms": 0.15996199999999994,
+            "wal_bytes": 0,
+            "wal_fpi": 0,
+            "wal_records": 0
+          },
+          {
+            "blk_read_ms": 0,
+            "blk_write_ms": 0,
+            "blks_dirtied": 0,
+            "blks_hit": 0,
+            "blks_read": 0,
+            "blks_written": 0,
+            "calls": 20,
+            "query": "SELECT pg_advisory_xact_lock($1, $2)",
+            "total_ms": 0.14788300000000001,
+            "wal_bytes": 0,
+            "wal_fpi": 0,
+            "wal_records": 0
+          },
+          {
+            "blk_read_ms": 0,
+            "blk_write_ms": 0,
+            "blks_dirtied": 0,
+            "blks_hit": 0,
+            "blks_read": 0,
+            "blks_written": 0,
+            "calls": 20,
+            "query": "SELECT pg_wal_lsn_diff($1::pg_lsn, $2::pg_lsn)::bigint",
+            "total_ms": 0.142778,
+            "wal_bytes": 0,
+            "wal_fpi": 0,
+            "wal_records": 0
+          },
+          {
+            "blk_read_ms": 0,
+            "blk_write_ms": 0,
+            "blks_dirtied": 0,
+            "blks_hit": 0,
+            "blks_read": 0,
+            "blks_written": 0,
+            "calls": 20,
+            "query": "begin",
+            "total_ms": 0.021799000000000002,
+            "wal_bytes": 0,
+            "wal_fpi": 0,
+            "wal_records": 0
+          },
+          {
+            "blk_read_ms": 0,
+            "blk_write_ms": 0,
+            "blks_dirtied": 0,
+            "blks_hit": 0,
+            "blks_read": 0,
+            "blks_written": 0,
+            "calls": 20,
+            "query": "commit",
+            "total_ms": 0.018661999999999998,
+            "wal_bytes": 0,
+            "wal_fpi": 0,
+            "wal_records": 0
+          }
+        ]
+      },
+      "sizes": {
+        "all_tables_total_bytes": 2417016832,
+        "asm_api_claim_changes": {
+          "heap_bytes": 191086592,
+          "index_bytes": 242704384,
+          "rows": 1036000,
+          "total_bytes": 433872896
+        },
+        "asm_api_operation_observations": {
+          "heap_bytes": 13492224,
+          "index_bytes": 23781376,
+          "rows": 92000,
+          "total_bytes": 37314560
+        },
+        "asm_api_operations": {
+          "heap_bytes": 20553728,
+          "index_bytes": 9109504,
+          "rows": 50000,
+          "total_bytes": 29704192
+        },
+        "asm_api_origins": {
+          "heap_bytes": 8192,
+          "index_bytes": 32768,
+          "rows": 1,
+          "total_bytes": 49152
+        },
+        "asm_api_parameter_observations": {
+          "heap_bytes": 197345280,
+          "index_bytes": 260923392,
+          "rows": 920000,
+          "total_bytes": 458350592
+        },
+        "asm_api_parameters": {
+          "heap_bytes": 194609152,
+          "index_bytes": 374669312,
+          "rows": 500000,
+          "total_bytes": 569360384
+        },
+        "asm_api_revision_changes": {
+          "heap_bytes": 0,
+          "index_bytes": 8192,
+          "rows": 0,
+          "total_bytes": 16384
+        },
+        "asm_api_schema_claims": {
+          "heap_bytes": 303857664,
+          "index_bytes": 584187904,
+          "rows": 1840000,
+          "total_bytes": 888160256
+        },
+        "asm_api_source_revisions": {
+          "heap_bytes": 16384,
+          "index_bytes": 57344,
+          "rows": 47,
+          "total_bytes": 106496
+        },
+        "asm_api_sources": {
+          "heap_bytes": 8192,
+          "index_bytes": 32768,
+          "rows": 2,
+          "total_bytes": 81920
+        }
+      }
+    }
+  ],
+  "started_at": "2026-12-15T05:46:22Z"
+}

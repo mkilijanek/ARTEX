@@ -43,7 +43,7 @@ import {
   runIsActive,
 } from "@/lib/asm";
 
-import { errMsg, RunStatusBadge, when } from "../_components/asm-bits";
+import { errMsg, RunStatusBadge, ToneBadge, when } from "../_components/asm-bits";
 
 interface Preview {
   name: string;
@@ -355,7 +355,7 @@ function RunInner() {
               ) : (
                 <Badge variant="outline">not a baseline</Badge>
               )}
-              {oow ? <Badge variant="destructive">out of window</Badge> : null}
+              {oow ? <ToneBadge tone="bad">out of window</ToneBadge> : null}
             </CardTitle>
             <CardDescription>
               {run.complete

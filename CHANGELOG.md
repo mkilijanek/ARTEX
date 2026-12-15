@@ -4,6 +4,30 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: per-operation read routes for API schemas, claim changes and parameter evidence (#486, #324, #282)
+
+- `GET /api/asm/schedules/{id}/api-inventory/operations/{op}/schema` returns the operation's request and response
+  parameters in schema order (direction, status, media type, location, id). Each item is the same entry
+  `api_inventory.json?operation=<op>` carries for that parameter: its documented and observed claims, each with its
+  provenance, any conflicts, and `not_exported` for unknown kinds. The header holds the operation's canonical entry,
+  with its documented authentication, and a bounded list of parameter groups. `relationships` gives the nesting of
+  body fields. It holds the `contains` edges the export draws, from the enclosing field (which may be on another
+  page) to each nested field of the page.
+- `GET .../operations/{op}/claim-changes` (with optional `?source=&revision=[&from=]`) and
+  `GET .../sources/{source}/revisions/{revision}/claim-changes` (with optional `?from=`) list the recorded schema claim
+  changes (#423) and documented auth claim changes (#442). The scope is one operation, one revision, or the revision
+  pair: every revision after `from`, up to and including `revision`. Each entry is relative to the anchor its own
+  revision was compared with, which can precede `from`; it is not relative to `from`. Nothing is diffed on the fly. When retention
+  pruned the details of a revision in the selection, `claim_changes_status` is `details_pruned`.
+- `GET .../operations/{op}/parameters/{param}/evidence` lists the retained observations of one parameter. Each one
+  has its source, provenance kind, source kind, revision, run, observation time, first and last seen per source, and
+  opaque evidence reference.
+- These routes follow the same rules as the other inventory reads. They are admin-only, and SQL binds every path id
+  to the schedule, so an id from another schedule gets a bare 404. They use keyset cursors bound to the route and
+  its parent. Page sizes are bounded in rows, in bytes (4 MiB) and, for the schema route, in claims. A page cut by a
+  bound names it in `truncated_by`. A single record over a bound is answered 413. The typed client is in
+  `web/src/lib/asm-api-inventory.ts`; there is no UI yet. No migration.
+
 ### Added: guarded retrieval of declared API metadata from in-scope targets (#463, A22 slice 2 of #322)
 
 - Declared-metadata retrieval runs at the end of the deterministic executors' work items (discovery, #389, and
@@ -57,6 +81,7 @@ All notable changes to this project are documented in this file. The format is b
   `summary.md` shows the number of pending findings, and the run view lists them. A failed, timed-out, partial, interrupted, out-of-scope or missing check
   leaves the counter unchanged, and a report of the finding resets it. Historical runs (coverage version 0) keep the
   legacy rule: one complete run resolves.
+
 ### Added: documented operation-level auth claims in the API inventory (#442, Refs #323, Refs #314, Refs #324)
 
 - The offline OpenAPI normalizer classifies the documented `security` of every operation (the operation's own list

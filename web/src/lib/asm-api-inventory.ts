@@ -122,6 +122,137 @@ export interface APIInvPage<T> {
   operation?: APIOperationRow;
   revision?: APISourceRevisionRow;
   changes_status?: string;
+  // Set by the per-operation read routes of #486 only (server/asm_api_read_routes.go). truncated_by: "limit",
+  // "max_claims" or "max_bytes" (which bound ended a truncated page); max_bytes is that byte bound.
+  truncated_by?: string;
+  max_bytes?: number;
+  schema?: APISchemaHeader;
+  selection?: Record<string, string>;
+  parameter?: APIParameterRow;
+  claim_changes_status?: string; // "recorded", or "details_pruned": the selection lost changes to retention
+  // The contains edges of the nested body fields of a schema page: from the enclosing field (possibly on another page)
+  // to a field of this page. Absent means none.
+  relationships?: APIRelationship[];
+}
+
+// asm.APIGraphEdge (a relationship of api_inventory.json).
+export interface APIRelationship {
+  from: string;
+  to: string;
+  kind: string;
+}
+
+// ---- Per-operation reads (#486): the entries of api_inventory.json, a claim-change list, parameter evidence ----
+
+// server apiCanonClaim: a closed token with its provenance (documented or observed) and source.
+export interface APICanonClaim {
+  value: string;
+  provenance: string;
+  confidence: string;
+  source_id: string;
+  provenance_kind?: string;
+  revision_id?: string;
+}
+
+// server apiCanonClaimSet: status "claimed" or "not_exported" (no source states the kind: unknown, never guessed).
+export interface APICanonClaimSet {
+  status: string;
+  conflict: boolean;
+  claims: APICanonClaim[];
+}
+
+// server apiCanonSchema (api_inventory.json schema version 4).
+export interface APICanonSchema {
+  requiredness: string;
+  type: APICanonClaimSet;
+  requiredness_claims: APICanonClaimSet;
+  media_type: APICanonClaimSet;
+  nullable: APICanonClaimSet;
+  format: APICanonClaimSet;
+  deprecated: APICanonClaimSet;
+  read_only: APICanonClaimSet;
+  write_only: APICanonClaimSet;
+  unique_items: APICanonClaimSet;
+  has_pattern: APICanonClaimSet;
+  has_enum: APICanonClaimSet;
+  has_default: APICanonClaimSet;
+  bounds: Record<string, APICanonClaimSet>;
+}
+
+// server apiCanonEvidence: the latest retained evidence reference (opaque, never content).
+export interface APICanonEvidence {
+  source_id: string;
+  provenance_kind?: string;
+  evidence_ref: string;
+}
+
+// server apiCanonParameter: the items of GET operations/{op}/schema, equal to the parameters of api_inventory.json.
+export interface APISchemaParameter extends APIParameterRow {
+  identity: string;
+  schema: APICanonSchema;
+  latest_evidence: APICanonEvidence | null;
+}
+
+// server apiCanonOperation: the operation of the schema header, equal to the operation of api_inventory.json.
+export interface APISchemaOperation extends APIOperationRow {
+  origin_status: string;
+  identity: string;
+  authentication: string; // documented, conflict or unknown
+  authentication_claims: APICanonClaimSet;
+  latest_evidence: APICanonEvidence | null;
+}
+
+// db.APISchemaGroupRow
+export interface APISchemaGroup {
+  direction: string;
+  status?: string;
+  media_type?: string;
+  location: string;
+  parameters: number;
+}
+
+// server apiSchemaHeader
+export interface APISchemaHeader {
+  schema: string;
+  canonical_schema_version: number;
+  operation: APISchemaOperation;
+  groups: APISchemaGroup[];
+  groups_truncated: boolean;
+  max_groups: number;
+  max_claims: number;
+  limitations: string[];
+}
+
+// db.APIClaimChangeEntry: entity "parameter" (schema claim change) or "operation" (documented auth claim change).
+export interface APIClaimChangeEntry {
+  source_id: string;
+  provenance_kind?: string;
+  revision_id: string;
+  revision_seq: number;
+  fact_kind: string;
+  entity: string;
+  operation_id?: string;
+  parameter_id?: string;
+  claim_kind: string;
+  slot?: string;
+  kind: string;
+  added: string[];
+  removed: string[];
+}
+
+// db.APIParameterEvidenceRow
+export interface APIParameterEvidence {
+  source_id: string;
+  provenance_kind?: string;
+  source_kind: string;
+  revision_id: string;
+  revision_seq: number;
+  run_id?: number;
+  fact_kind: string;
+  evidence_ref?: string;
+  observed_at: string;
+  source_first_seen_at: string;
+  source_last_seen_at: string;
 }
 
 export type APIInvList = "origins" | "services" | "operations" | "sources";
@@ -138,6 +269,16 @@ function query(cursor?: string, extra?: Record<string, string>): string {
   return s ? `?${s}` : "";
 }
 
+function claimRange(range?: { source: string; revision: string; from?: string }): Record<string, string> | undefined {
+  if (!range) return undefined;
+  const out: Record<string, string> = {
+    source: range.source,
+    revision: range.revision,
+  };
+  if (range.from) out.from = range.from;
+  return out;
+}
+
 export const apiInvPaths = {
   list: (schedule: number, list: APIInvList, cursor?: string) => `${BASE(schedule)}/${list}${query(cursor)}`,
   operation: (schedule: number, op: string, cursor?: string) =>
@@ -148,6 +289,20 @@ export const apiInvPaths = {
     `${BASE(schedule)}/sources/${encodeURIComponent(source)}/revisions${query(cursor)}`,
   changes: (schedule: number, source: string, revision: string, cursor?: string) =>
     `${BASE(schedule)}/sources/${encodeURIComponent(source)}/revisions/${encodeURIComponent(revision)}/changes${query(cursor)}`,
+  // #486: the operation schema, the claim changes of an operation (optionally of a revision range of one source), the
+  // claim changes of a revision (optionally from an earlier one), and the evidence of one parameter.
+  schema: (schedule: number, op: string, cursor?: string) =>
+    `${BASE(schedule)}/operations/${encodeURIComponent(op)}/schema${query(cursor)}`,
+  operationClaimChanges: (
+    schedule: number,
+    op: string,
+    range?: { source: string; revision: string; from?: string },
+    cursor?: string,
+  ) => `${BASE(schedule)}/operations/${encodeURIComponent(op)}/claim-changes${query(cursor, claimRange(range))}`,
+  revisionClaimChanges: (schedule: number, source: string, revision: string, from?: string, cursor?: string) =>
+    `${BASE(schedule)}/sources/${encodeURIComponent(source)}/revisions/${encodeURIComponent(revision)}/claim-changes${query(cursor, from ? { from } : undefined)}`,
+  parameterEvidence: (schedule: number, op: string, param: string, cursor?: string) =>
+    `${BASE(schedule)}/operations/${encodeURIComponent(op)}/parameters/${encodeURIComponent(param)}/evidence${query(cursor)}`,
   // graph is the graph.json export path (see apiInvExportTarget, which validates every id); it throws on an invalid one.
   graph: (schedule: number, sel: { operation?: string; service?: string }) => {
     let s: APIInvExportSelection = { kind: "schedule" };
@@ -376,6 +531,22 @@ export function parsePage<T>(raw: unknown, item: (v: Record<string, unknown>) =>
   if (isObj(raw.operation)) page.operation = parseOperation(raw.operation) ?? undefined;
   if (isObj(raw.revision)) page.revision = parseRevision(raw.revision) ?? undefined;
   if (typeof raw.changes_status === "string") page.changes_status = raw.changes_status;
+  if (typeof raw.truncated_by === "string") page.truncated_by = raw.truncated_by;
+  if (typeof raw.max_bytes === "number") page.max_bytes = raw.max_bytes;
+  if (isObj(raw.schema)) page.schema = parseSchemaHeader(raw.schema) ?? undefined;
+  if (isObj(raw.selection)) {
+    const sel: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw.selection)) if (typeof v === "string") sel[k] = v;
+    page.selection = sel;
+  }
+  if (isObj(raw.parameter)) page.parameter = parseParameter(raw.parameter) ?? undefined;
+  if (typeof raw.claim_changes_status === "string") page.claim_changes_status = raw.claim_changes_status;
+  if (Array.isArray(raw.relationships)) {
+    page.relationships = raw.relationships
+      .filter(isObj)
+      .filter((e) => typeof e.from === "string" && typeof e.to === "string" && typeof e.kind === "string")
+      .map((e) => ({ from: e.from as string, to: e.to as string, kind: e.kind as string }));
+  }
   return page;
 }
 
@@ -482,6 +653,211 @@ export function parseObservation(v: Record<string, unknown>): APIObservationRow 
 export function parseChange(v: Record<string, unknown>): APIRevisionChange | null {
   if (typeof v.id !== "string") return null;
   return { kind: str(v.kind), entity: str(v.entity), id: v.id, parent_id: optStr(v.parent_id) };
+}
+
+const strList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+
+export function parseClaimSet(v: unknown): APICanonClaimSet {
+  if (!isObj(v)) return { status: "not_exported", conflict: false, claims: [] };
+  const claims: APICanonClaim[] = [];
+  if (Array.isArray(v.claims)) {
+    for (const c of v.claims) {
+      if (!isObj(c) || typeof c.value !== "string") continue;
+      claims.push({
+        value: c.value,
+        provenance: str(c.provenance),
+        confidence: str(c.confidence),
+        source_id: str(c.source_id),
+        provenance_kind: optStr(c.provenance_kind),
+        revision_id: optStr(c.revision_id),
+      });
+    }
+  }
+  // A set the server did not mark claimed is unknown, whatever it holds.
+  return {
+    status: v.status === "claimed" ? "claimed" : "not_exported",
+    conflict: v.conflict === true,
+    claims,
+  };
+}
+
+const CANON_SCHEMA_SETS = [
+  "type",
+  "requiredness_claims",
+  "media_type",
+  "nullable",
+  "format",
+  "deprecated",
+  "read_only",
+  "write_only",
+  "unique_items",
+  "has_pattern",
+  "has_enum",
+  "has_default",
+] as const;
+
+export function parseCanonSchema(v: unknown): APICanonSchema {
+  const o = isObj(v) ? v : {};
+  const bounds: Record<string, APICanonClaimSet> = {};
+  if (isObj(o.bounds)) for (const [k, b] of Object.entries(o.bounds)) bounds[k] = parseClaimSet(b);
+  const sets = Object.fromEntries(CANON_SCHEMA_SETS.map((k) => [k, parseClaimSet(o[k])])) as Record<
+    (typeof CANON_SCHEMA_SETS)[number],
+    APICanonClaimSet
+  >;
+  return {
+    requiredness: typeof o.requiredness === "string" ? o.requiredness : "not_exported",
+    ...sets,
+    bounds,
+  };
+}
+
+function parseCanonEvidence(v: unknown): APICanonEvidence | null {
+  if (!isObj(v) || typeof v.source_id !== "string" || typeof v.evidence_ref !== "string") return null;
+  return {
+    source_id: v.source_id,
+    provenance_kind: optStr(v.provenance_kind),
+    evidence_ref: v.evidence_ref,
+  };
+}
+
+export function parseSchemaParameter(v: Record<string, unknown>): APISchemaParameter | null {
+  const p = parseParameter(v);
+  if (!p) return null;
+  return {
+    ...p,
+    identity: str(v.identity),
+    schema: parseCanonSchema(v.schema),
+    latest_evidence: parseCanonEvidence(v.latest_evidence),
+  };
+}
+
+export function parseSchemaHeader(v: Record<string, unknown>): APISchemaHeader | null {
+  const op = isObj(v.operation) ? parseOperation(v.operation) : null;
+  if (!op || typeof v.schema !== "string" || !isObj(v.operation)) return null;
+  const o = v.operation;
+  const groups: APISchemaGroup[] = [];
+  if (Array.isArray(v.groups)) {
+    for (const g of v.groups) {
+      if (!isObj(g) || typeof g.direction !== "string") continue;
+      groups.push({
+        direction: g.direction,
+        status: optStr(g.status),
+        media_type: optStr(g.media_type),
+        location: str(g.location),
+        parameters: num(g.parameters),
+      });
+    }
+  }
+  return {
+    schema: v.schema,
+    canonical_schema_version: num(v.canonical_schema_version),
+    operation: {
+      ...op,
+      origin_status: str(o.origin_status),
+      identity: str(o.identity),
+      authentication: typeof o.authentication === "string" ? o.authentication : "unknown",
+      authentication_claims: parseClaimSet(o.authentication_claims),
+      latest_evidence: parseCanonEvidence(o.latest_evidence),
+    },
+    groups,
+    groups_truncated: v.groups_truncated === true,
+    max_groups: num(v.max_groups),
+    max_claims: num(v.max_claims),
+    limitations: strList(v.limitations),
+  };
+}
+
+export function parseClaimChange(v: Record<string, unknown>): APIClaimChangeEntry | null {
+  if (
+    typeof v.source_id !== "string" ||
+    typeof v.revision_id !== "string" ||
+    (v.entity !== "operation" && v.entity !== "parameter")
+  )
+    return null;
+  return {
+    source_id: v.source_id,
+    provenance_kind: optStr(v.provenance_kind),
+    revision_id: v.revision_id,
+    revision_seq: num(v.revision_seq),
+    fact_kind: str(v.fact_kind),
+    entity: v.entity,
+    operation_id: optStr(v.operation_id),
+    parameter_id: optStr(v.parameter_id),
+    claim_kind: str(v.claim_kind),
+    slot: optStr(v.slot),
+    kind: str(v.kind),
+    added: strList(v.added),
+    removed: strList(v.removed),
+  };
+}
+
+export function parseParameterEvidence(v: Record<string, unknown>): APIParameterEvidence | null {
+  if (typeof v.source_id !== "string" || typeof v.revision_id !== "string") return null;
+  return {
+    source_id: v.source_id,
+    provenance_kind: optStr(v.provenance_kind),
+    source_kind: str(v.source_kind),
+    revision_id: v.revision_id,
+    revision_seq: num(v.revision_seq),
+    run_id: typeof v.run_id === "number" ? v.run_id : undefined,
+    fact_kind: str(v.fact_kind),
+    evidence_ref: optStr(v.evidence_ref),
+    observed_at: str(v.observed_at),
+    source_first_seen_at: str(v.source_first_seen_at),
+    source_last_seen_at: str(v.source_last_seen_at),
+  };
+}
+
+// APIInvGet is the GET of the caller's API client (the authenticated fetch of the page): it answers the decoded JSON
+// body or throws. The functions below take it as an argument so this module stays free of the app's client.
+export type APIInvGet = (path: string) => Promise<unknown>;
+
+// fetchOperationSchema reads one page of the schema of an operation; null when the body is not such a page.
+export async function fetchOperationSchema(
+  get: APIInvGet,
+  schedule: number,
+  op: string,
+  cursor?: string,
+): Promise<APIInvPage<APISchemaParameter> | null> {
+  const page = parsePage(await get(apiInvPaths.schema(schedule, op, cursor)), parseSchemaParameter);
+  return page?.schema ? page : null;
+}
+
+// fetchOperationClaimChanges reads one page of the claim changes of an operation, optionally of a revision range.
+export async function fetchOperationClaimChanges(
+  get: APIInvGet,
+  schedule: number,
+  op: string,
+  range?: { source: string; revision: string; from?: string },
+  cursor?: string,
+): Promise<APIInvPage<APIClaimChangeEntry> | null> {
+  return parsePage(await get(apiInvPaths.operationClaimChanges(schedule, op, range, cursor)), parseClaimChange);
+}
+
+// fetchRevisionClaimChanges reads one page of the claim changes of a revision, or of every revision after from up to it.
+export async function fetchRevisionClaimChanges(
+  get: APIInvGet,
+  schedule: number,
+  source: string,
+  revision: string,
+  from?: string,
+  cursor?: string,
+): Promise<APIInvPage<APIClaimChangeEntry> | null> {
+  return parsePage(
+    await get(apiInvPaths.revisionClaimChanges(schedule, source, revision, from, cursor)),
+    parseClaimChange,
+  );
+}
+
+// fetchParameterEvidence reads one page of the retained evidence of one parameter with its provenance.
+export async function fetchParameterEvidence(
+  get: APIInvGet,
+  schedule: number,
+  op: string,
+  param: string,
+  cursor?: string,
+): Promise<APIInvPage<APIParameterEvidence> | null> {
+  return parsePage(await get(apiInvPaths.parameterEvidence(schedule, op, param, cursor)), parseParameterEvidence);
 }
 
 // ---- Bounded pagination ----
@@ -750,6 +1126,239 @@ export function groupParameters(params: readonly APIParameterRow[]): ParameterGr
     g.params.sort((a, b) => parameterLabel(a).localeCompare(parameterLabel(b)) || a.id.localeCompare(b.id));
   return out;
 }
+
+// ---- Operation detail (#282 on the #486 read routes): nesting, claims, bounds, claim changes ----
+
+// mergeRelationships accumulates the contains edges of successive schema pages (each page carries only the edges to its
+// own items, from an enclosing field that may be on an earlier page), without duplicates and in arrival order.
+export function mergeRelationships(
+  acc: readonly APIRelationship[],
+  page: readonly APIRelationship[] | undefined,
+): APIRelationship[] {
+  const key = (e: APIRelationship) => `${e.from}\u001e${e.to}\u001e${e.kind}`;
+  const seen = new Set(acc.map(key));
+  const out = acc.slice();
+  for (const e of page ?? []) {
+    if (e.kind !== "contains" || seen.has(key(e))) continue;
+    seen.add(key(e));
+    out.push(e);
+  }
+  return out;
+}
+
+// SCHEMA_NEST_MAX_DEPTH and SCHEMA_NEST_MAX_CHILDREN bound the nested expansion of one schema: deeper levels and further
+// children are counted and said to be hidden, never drawn without bound.
+export const SCHEMA_NEST_MAX_DEPTH = 8;
+export const SCHEMA_NEST_MAX_CHILDREN = 100;
+
+export interface SchemaNest {
+  roots: string[];
+  children: Map<string, string[]>;
+  // A loaded field whose enclosing field is not loaded (on a page not read yet, or outside the view), or a field cut out
+  // of a cycle: shown at the top and marked, never dropped.
+  orphans: Set<string>;
+}
+
+// nestFields nests the loaded fields (ids in display order) by the contains edges: a field whose enclosing field is
+// loaded is its child, any other field is a root. A field takes its first edge's parent only; a cycle cannot hide a
+// field, as every field no root reaches is made a root.
+export function nestFields(ids: readonly string[], edges: readonly APIRelationship[]): SchemaNest {
+  const loaded = new Set(ids);
+  const parent = new Map<string, string>();
+  for (const e of edges) {
+    if (e.kind !== "contains" || !loaded.has(e.to) || e.from === e.to || parent.has(e.to)) continue;
+    parent.set(e.to, e.from);
+  }
+  const children = new Map<string, string[]>();
+  const roots: string[] = [];
+  const orphans = new Set<string>();
+  for (const id of ids) {
+    const p = parent.get(id);
+    if (p !== undefined && loaded.has(p)) {
+      const c = children.get(p);
+      if (c) c.push(id);
+      else children.set(p, [id]);
+    } else {
+      roots.push(id);
+      if (p !== undefined) orphans.add(id);
+    }
+  }
+  const reached = new Set<string>();
+  const walk = (id: string) => {
+    if (reached.has(id)) return;
+    reached.add(id);
+    for (const c of children.get(id) ?? []) walk(c);
+  };
+  for (const r of roots) walk(r);
+  for (const id of ids) {
+    if (reached.has(id)) continue;
+    // A cycle: cut it at this field.
+    const p = parent.get(id);
+    const cs = p === undefined ? undefined : children.get(p);
+    if (p !== undefined && cs) {
+      cs.splice(cs.indexOf(id), 1);
+      if (cs.length === 0) children.delete(p);
+    }
+    roots.push(id);
+    orphans.add(id);
+    walk(id);
+  }
+  return { roots, children, orphans };
+}
+
+export interface SchemaRow {
+  id: string;
+  level: number; // 1 for a root
+  childCount: number;
+  expanded: boolean;
+  depthCapped: boolean; // has children, but the depth bound stops the expansion here
+  hiddenChildren: number; // children past the children bound, when expanded
+  orphan: boolean;
+}
+
+// schemaRows lists the visible fields of a nest: the roots, and the children of every expanded field, depth first,
+// within the depth and children bounds.
+export function schemaRows(
+  nest: SchemaNest,
+  expanded: ReadonlySet<string>,
+  maxDepth = SCHEMA_NEST_MAX_DEPTH,
+  maxChildren = SCHEMA_NEST_MAX_CHILDREN,
+): SchemaRow[] {
+  const out: SchemaRow[] = [];
+  const seen = new Set<string>();
+  const visit = (id: string, level: number) => {
+    if (seen.has(id)) return;
+    seen.add(id);
+    const kids = nest.children.get(id) ?? [];
+    const depthCapped = kids.length > 0 && level >= maxDepth;
+    const open = kids.length > 0 && !depthCapped && expanded.has(id);
+    out.push({
+      id,
+      level,
+      childCount: kids.length,
+      expanded: open,
+      depthCapped,
+      hiddenChildren: open ? Math.max(0, kids.length - maxChildren) : 0,
+      orphan: nest.orphans.has(id),
+    });
+    if (open) for (const c of kids.slice(0, maxChildren)) visit(c, level + 1);
+  };
+  for (const r of nest.roots) visit(r, 1);
+  return out;
+}
+
+export interface ClaimSetView {
+  known: boolean; // false: no source states this kind ("not_exported"), shown as unknown
+  conflict: boolean;
+  declared: string[];
+  observed: string[];
+  text: string;
+}
+
+// claimSetView: what one canonical claim set says, documented and observed apart. not_exported is "unknown", never "none".
+export function claimSetView(set: APICanonClaimSet): ClaimSetView {
+  const uniq = (xs: string[]) => [...new Set(xs)];
+  const declared = uniq(set.claims.filter((c) => c.provenance === "documented").map((c) => c.value));
+  const observed = uniq(set.claims.filter((c) => c.provenance === "observed").map((c) => c.value));
+  const other = uniq(
+    set.claims.filter((c) => c.provenance !== "documented" && c.provenance !== "observed").map((c) => c.value),
+  );
+  if (set.status !== "claimed" || set.claims.length === 0)
+    return { known: false, conflict: set.conflict, declared, observed, text: "unknown" };
+  const parts: string[] = [];
+  if (declared.length) parts.push(`declared ${declared.join(" | ")}`);
+  if (observed.length) parts.push(`observed ${observed.join(" | ")}`);
+  if (other.length) parts.push(`provenance unknown ${other.join(" | ")}`);
+  return { known: true, conflict: set.conflict, declared, observed, text: parts.join("; ") };
+}
+
+// requirednessLabel: the summary requiredness of apiCanonSchema (documented only; an observation never proves it).
+export function requirednessLabel(r: string): string {
+  if (r === "required" || r === "optional") return r;
+  if (r === "unknown") return "unknown (documenting sources disagree)";
+  return "unknown";
+}
+
+// authenticationLabel: the documented authentication of an operation. Unknown stays unknown, never assumed.
+export function authenticationLabel(auth: string, set: APICanonClaimSet): string {
+  const v = claimSetView(set);
+  if (auth === "documented" && v.known) return `documented: ${v.declared.join(", ") || v.text}`;
+  if (auth === "conflict")
+    return `conflict between documenting sources: ${v.known ? v.declared.join(", ") || v.text : "unknown"}`;
+  return "unknown (no source documents it)";
+}
+
+// truncationNotice names the bound that ended a page of the #486 routes (truncated_by), or null when none did.
+export function truncationNotice(
+  by: string | undefined,
+  bounds: { maxBytes?: number; maxClaims?: number } = {},
+): string | null {
+  if (!by) return null;
+  if (by === "limit") return "truncated_by limit: this page stopped at the row limit. Load more for the rest.";
+  if (by === "max_bytes")
+    return `truncated_by max_bytes: this page stopped at the byte bound${bounds.maxBytes ? ` (${bounds.maxBytes} bytes)` : ""}. Load more for the rest.`;
+  if (by === "max_claims")
+    return `truncated_by max_claims: this page stopped at the claim bound${bounds.maxClaims ? ` (${bounds.maxClaims} claims)` : ""}. Load more for the rest.`;
+  return `truncated_by ${by}: this page stopped at a bound. Load more for the rest.`;
+}
+
+// claimChangesView: the claim_changes_status of a claim-change list, always shown. details_pruned means retention removed
+// changes of the selection, so the list (even an empty one) is not the whole history.
+export function claimChangesView(status: string | undefined, count: number, more: boolean): ChangesView {
+  if (status === "details_pruned")
+    return {
+      label:
+        "claim_changes_status details_pruned: retention removed some changes, so this list is incomplete and an empty list does not mean no change",
+      tone: "warn",
+      known: false,
+    };
+  if (status !== "recorded")
+    return {
+      label: `claim_changes_status ${status ? status : "unavailable"}: changes unknown`,
+      tone: "muted",
+      known: false,
+    };
+  if (count === 0 && !more)
+    return { label: "claim_changes_status recorded: no claim change recorded", tone: "info", known: true };
+  return {
+    label: `claim_changes_status recorded: ${count}${more ? "+" : ""} claim change${count === 1 && !more ? "" : "s"} loaded`,
+    tone: "info",
+    known: true,
+  };
+}
+
+// claimChangeKey is the identity of a claim-change entry (the fields of the server's keyset position).
+export function claimChangeKey(c: APIClaimChangeEntry): string {
+  return [
+    c.source_id,
+    String(c.revision_seq),
+    c.revision_id,
+    c.entity,
+    c.parameter_id ?? c.operation_id ?? "",
+    c.claim_kind,
+    c.slot ?? "",
+    c.kind,
+  ].join("\u001e");
+}
+
+export function claimChangeKindLabel(kind: string): string {
+  switch (kind) {
+    case "type_added":
+      return "type added";
+    case "type_union_changed":
+      return "observed types changed";
+    case "documented_changed":
+      return "documented claim changed";
+    case "conflict_opened":
+      return "conflict opened";
+    case "conflict_resolved":
+      return "conflict resolved";
+    default:
+      return kind || "unknown";
+  }
+}
+
+export const evidenceKey = (e: APIParameterEvidence): string => `${e.source_id}\u001e${e.revision_id}`;
 
 // ---- Service -> origin -> operation tree ----
 

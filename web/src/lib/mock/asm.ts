@@ -1,7 +1,8 @@
 // Mock ASM data for the demo build (NEXT_PUBLIC_MOCK=1) and its browser tests: one synthetic schedule with a small API
 // inventory, shaped like the JSON of server/asm_api_inventory.go (apiInvPage) and db/asm_api_inventory.go. Every name is
 // clearly fake: hosts under example.test (RFC 2606), addresses in 192.0.2.0/24 (RFC 5737). The schedule list holds it,
-// with three runs (the newest partial, then a complete baseline, then a failed one) for the run overview (#282).
+// with three runs (the newest partial, then a complete baseline, then a failed one) for the run overview (#282). A second
+// schedule (MOCK_ASM_GAP_SCHEDULE_ID) has an authorisation gap (no approver), so the list draws its warning; it has no run.
 
 export const MOCK_ASM_SCHEDULE_ID = 9001;
 
@@ -12,7 +13,7 @@ const OP_ORDER = "b".repeat(64);
 const OP_STATUS = "c".repeat(64);
 const OP_UNKNOWN = "f".repeat(64);
 
-const coverage = { status: "partial", sources_by_latest_coverage: { partial: 2 }, operations: 4, parameters: 3 };
+const coverage = { status: "partial", sources_by_latest_coverage: { partial: 2 }, operations: 4, parameters: 6 };
 
 function page(items: unknown[], extra: Record<string, unknown> = {}) {
   return { items, limit: 200, truncated: false, partial: true, coverage, ...extra };
@@ -42,6 +43,17 @@ export const mockASMSchedule = {
   last_slot: null,
   created_at: "2026-12-01T00:00:00Z",
   updated_at: "2026-12-01T00:00:00Z",
+};
+
+export const MOCK_ASM_GAP_SCHEDULE_ID = 9002;
+
+export const mockASMGapSchedule = {
+  ...mockASMSchedule,
+  id: MOCK_ASM_GAP_SCHEDULE_ID,
+  name: "Synthetic schedule without approver",
+  roe_id: "ROE-DEMO-2",
+  roe_approver: "",
+  scope: { seed_domains: ["other.example.test"], owned_cidrs: ["198.51.100.0/25"] },
 };
 
 const origins = [
@@ -99,23 +111,56 @@ const operations = [
   { id: OP_UNKNOWN, service_id: "demo-legacy", method: "GET", kind: "observed_safe_path", safe_path: "/health" },
 ];
 
-const parameters: Record<string, unknown[]> = {
+const P_ITEMS = "1".repeat(64);
+const P_ORDER_ID = "2".repeat(64);
+const P_ITEM = "3".repeat(64);
+const P_ITEM_ID = "4".repeat(64);
+const P_ITEM_NAME = "5".repeat(64);
+const P_LIMIT = "6".repeat(64);
+
+const itemsBody = (id: string, path: unknown[]) => ({
+  id,
+  operation_id: OP_ITEMS,
+  direction: "response",
+  response_selector: "200",
+  location: "body",
+  media_type: "application/json",
+  body_path: path,
+  observed_first_at: "2026-12-01T02:10:00Z",
+  observed_last_at: "2026-12-08T02:10:00Z",
+});
+
+const parameters: Record<string, Record<string, unknown>[]> = {
   [OP_ITEMS]: [
     {
-      id: "1".repeat(64),
+      id: P_LIMIT,
       operation_id: OP_ITEMS,
-      direction: "response",
-      response_selector: "200",
-      location: "body",
-      media_type: "application/json",
-      body_path: [{ Kind: "property", Name: "items" }],
-      observed_first_at: "2026-12-01T02:10:00Z",
+      direction: "request",
+      location: "query",
+      name: "limit",
+      body_path: [],
+      observed_first_at: "2026-12-08T02:10:00Z",
       observed_last_at: "2026-12-08T02:10:00Z",
     },
+    itemsBody(P_ITEMS, [{ Kind: "property", Name: "items" }]),
+    itemsBody(P_ITEM, [
+      { Kind: "property", Name: "items" },
+      { Kind: "array_item", Name: "" },
+    ]),
+    itemsBody(P_ITEM_ID, [
+      { Kind: "property", Name: "items" },
+      { Kind: "array_item", Name: "" },
+      { Kind: "property", Name: "id" },
+    ]),
+    itemsBody(P_ITEM_NAME, [
+      { Kind: "property", Name: "items" },
+      { Kind: "array_item", Name: "" },
+      { Kind: "property", Name: "name" },
+    ]),
   ],
   [OP_ORDER]: [
     {
-      id: "2".repeat(64),
+      id: P_ORDER_ID,
       operation_id: OP_ORDER,
       direction: "request",
       location: "path",
@@ -131,6 +176,247 @@ const sources = [
   { id: `scan-${ORIGIN_HTTPS}`, kind: "observation", revisions: 2, latest_coverage: "partial" },
   { id: `import-${ORIGIN_HTTPS}`, kind: "specification", revisions: 1, latest_coverage: "partial" },
 ];
+
+// ---- #486 per-operation reads (server/asm_api_read_routes.go), synthetic ----
+
+const SCAN = `scan-${ORIGIN_HTTPS}`;
+const IMPORT = `import-${ORIGIN_HTTPS}`;
+const unknownSet = { status: "not_exported", conflict: false, claims: [] };
+const observedSet = (value: string) => ({
+  status: "claimed",
+  conflict: false,
+  claims: [{ value, provenance: "observed", confidence: "medium", source_id: SCAN, provenance_kind: "observed" }],
+});
+const documentedSet = (value: string) => ({
+  status: "claimed",
+  conflict: false,
+  claims: [
+    {
+      value,
+      provenance: "documented",
+      confidence: "high",
+      source_id: IMPORT,
+      provenance_kind: "documented-imported",
+      revision_id: "demo-import-revision-1",
+    },
+  ],
+});
+
+// The canonical schema of a parameter: only the kinds below are claimed; every other kind is not_exported (unknown).
+function canonSchema(
+  type: Record<string, unknown>,
+  requiredness = "not_exported",
+  req: Record<string, unknown> = unknownSet,
+) {
+  return {
+    requiredness,
+    type,
+    requiredness_claims: req,
+    media_type: unknownSet,
+    nullable: unknownSet,
+    format: unknownSet,
+    deprecated: unknownSet,
+    read_only: unknownSet,
+    write_only: unknownSet,
+    unique_items: unknownSet,
+    has_pattern: unknownSet,
+    has_enum: unknownSet,
+    has_default: unknownSet,
+    bounds: {},
+  };
+}
+
+const schemaOf: Record<string, Record<string, unknown>> = {
+  [P_LIMIT]: canonSchema(unknownSet),
+  [P_ITEMS]: canonSchema(observedSet("array")),
+  [P_ITEM]: canonSchema(observedSet("object")),
+  [P_ITEM_ID]: canonSchema({
+    status: "claimed",
+    conflict: false,
+    claims: [
+      { value: "integer", provenance: "observed", confidence: "medium", source_id: SCAN, provenance_kind: "observed" },
+      { value: "string", provenance: "observed", confidence: "low", source_id: SCAN, provenance_kind: "observed" },
+    ],
+  }),
+  [P_ITEM_NAME]: canonSchema(observedSet("string")),
+  [P_ORDER_ID]: canonSchema(documentedSet("string"), "required", documentedSet("required")),
+};
+
+function schemaParam(p: Record<string, unknown>) {
+  const observed = Boolean(p.observed_first_at);
+  return {
+    ...p,
+    identity: "verified",
+    schema: schemaOf[p.id as string] ?? canonSchema(unknownSet),
+    latest_evidence: observed
+      ? { source_id: SCAN, provenance_kind: "observed", evidence_ref: "run-13-asm_http_fingerprint-000000000000" }
+      : null,
+  };
+}
+
+// The groups of an operation as the server counts them (direction, status, media type, location).
+function schemaGroups(params: Record<string, unknown>[]) {
+  const out: Record<string, unknown>[] = [];
+  for (const p of params) {
+    const g = {
+      direction: p.direction,
+      ...(p.response_selector ? { status: p.response_selector } : {}),
+      ...(p.media_type ? { media_type: p.media_type } : {}),
+      location: p.location,
+    };
+    const hit = out.find((o) => JSON.stringify({ ...o, parameters: 0 }) === JSON.stringify({ ...g, parameters: 0 }));
+    if (hit) hit.parameters = (hit.parameters as number) + 1;
+    else out.push({ ...g, parameters: 1 });
+  }
+  return out;
+}
+
+function schemaHeader(op: (typeof operations)[number]) {
+  const documented = op.id === OP_ORDER;
+  return {
+    schema: "artex-api-operation-schema/1",
+    canonical_schema_version: 4,
+    operation: {
+      ...op,
+      origin_status: op.origin_id ? "known" : "unknown",
+      identity: "verified",
+      authentication: documented ? "documented" : "unknown",
+      authentication_claims: documented ? documentedSet("http-bearer") : unknownSet,
+      latest_evidence: null,
+    },
+    groups: schemaGroups(parameters[op.id] ?? []),
+    groups_truncated: false,
+    max_groups: 200,
+    max_claims: 20000,
+    limitations: ["(demo) Synthetic answer of the mock build: no stored inventory, no target was contacted."],
+  };
+}
+
+// The schema of GET /v1/items comes in two pages: the first ends at the claim bound, so the nested fields of items[] are
+// on the second page, with the contains edges from items[] (on the first page) to them.
+function schemaPage(op: (typeof operations)[number], cursor: string | null) {
+  const header = { schema: schemaHeader(op), max_bytes: 4 << 20 };
+  const all = (parameters[op.id] ?? []).map(schemaParam);
+  if (op.id !== OP_ITEMS) return page(all, { ...header, operation: op, relationships: [] });
+  if (cursor === "demo-schema-2")
+    return page(all.slice(3), {
+      ...header,
+      operation: op,
+      relationships: [
+        { from: P_ITEM, to: P_ITEM_ID, kind: "contains" },
+        { from: P_ITEM, to: P_ITEM_NAME, kind: "contains" },
+      ],
+    });
+  if (cursor) throw Object.assign(new Error("invalid cursor"), { status: 400 });
+  return page(all.slice(0, 3), {
+    ...header,
+    operation: op,
+    truncated: true,
+    next_cursor: "demo-schema-2",
+    truncated_by: "max_claims",
+    relationships: [{ from: P_ITEMS, to: P_ITEM, kind: "contains" }],
+  });
+}
+
+const claimChange = (seq: number, entity: string, id: string, claim: string, kind: string, added: string[]) => ({
+  source_id: IMPORT,
+  provenance_kind: "documented-imported",
+  revision_id: `demo-import-revision-${seq}`,
+  revision_seq: seq,
+  fact_kind: "documented",
+  entity,
+  operation_id: OP_ORDER,
+  ...(entity === "parameter" ? { parameter_id: id } : {}),
+  claim_kind: claim,
+  kind,
+  added,
+  removed: [],
+});
+
+// The claim changes of POST /v1/orders/{orderId}: three entries, two per page (truncated_by limit). GET /v1/items lost
+// the details of a revision to retention, so its single entry is not the whole history.
+const claimChanges: Record<string, { status: string; items: unknown[] }> = {
+  [OP_ORDER]: {
+    status: "recorded",
+    items: [
+      claimChange(1, "operation", OP_ORDER, "auth", "documented_changed", ["http-bearer"]),
+      claimChange(1, "parameter", P_ORDER_ID, "type", "documented_changed", ["string"]),
+      claimChange(1, "parameter", P_ORDER_ID, "requiredness", "documented_changed", ["required"]),
+    ],
+  },
+  [OP_ITEMS]: {
+    status: "details_pruned",
+    items: [
+      {
+        source_id: SCAN,
+        provenance_kind: "observed",
+        revision_id: "demo-revision-2",
+        revision_seq: 2,
+        fact_kind: "observed",
+        entity: "parameter",
+        operation_id: OP_ITEMS,
+        parameter_id: P_ITEM_ID,
+        claim_kind: "type",
+        kind: "type_union_changed",
+        added: ["string"],
+        removed: [],
+      },
+    ],
+  },
+};
+
+function claimChangesPage(op: (typeof operations)[number], cursor: string | null) {
+  const cc = claimChanges[op.id] ?? { status: "recorded", items: [] };
+  const extra = { operation: op, selection: { operation: op.id }, claim_changes_status: cc.status, max_bytes: 4 << 20 };
+  const per = 2;
+  const start = cursor ? Number(/^demo-cc-(\d+)$/.exec(cursor)?.[1] ?? Number.NaN) : 0;
+  if (!Number.isInteger(start) || start < 0) throw Object.assign(new Error("invalid cursor"), { status: 400 });
+  const items = cc.items.slice(start, start + per);
+  const more = start + per < cc.items.length;
+  return page(items, {
+    ...extra,
+    limit: per,
+    ...(more ? { truncated: true, next_cursor: `demo-cc-${start + per}`, truncated_by: "limit" } : {}),
+  });
+}
+
+const evidenceRow = (seq: number, run: number, at: string) => ({
+  source_id: SCAN,
+  provenance_kind: "observed",
+  source_kind: "observation",
+  revision_id: `demo-revision-${seq}`,
+  revision_seq: seq,
+  run_id: run,
+  fact_kind: "observed",
+  evidence_ref: `run-${run}-asm_http_fingerprint-00000000000${seq}`,
+  observed_at: at,
+  source_first_seen_at: "2026-12-01T02:10:00Z",
+  source_last_seen_at: "2026-12-08T02:10:00Z",
+});
+
+function evidencePage(op: (typeof operations)[number], p: Record<string, unknown>) {
+  const items = p.observed_first_at
+    ? [evidenceRow(1, 12, "2026-12-07T02:10:00Z"), evidenceRow(2, 13, "2026-12-08T02:10:00Z")]
+    : [
+        {
+          source_id: IMPORT,
+          provenance_kind: "documented-imported",
+          source_kind: "specification",
+          revision_id: "demo-import-revision-1",
+          revision_seq: 1,
+          fact_kind: "documented",
+          observed_at: "2026-12-02T09:00:00Z",
+          source_first_seen_at: "2026-12-02T09:00:00Z",
+          source_last_seen_at: "2026-12-02T09:00:00Z",
+        },
+      ];
+  const { id, operation_id, direction, response_selector, location, name, media_type, body_path } = p;
+  return page(items, {
+    operation: op,
+    parameter: { id, operation_id, direction, response_selector, location, name, media_type, body_path },
+    max_bytes: 4 << 20,
+  });
+}
 
 function mockRun(id: number, status: string, complete: boolean, finished: string, stop: string) {
   return {
@@ -288,14 +574,20 @@ function mockArtifactRows(runId: number) {
 }
 
 // mockASM answers the routes of the synthetic schedule, or undefined for any other path (the caller's fallback runs).
-export function mockASM(m: string, seg: string[]): unknown {
+export function mockASM(m: string, seg: string[], q?: URLSearchParams): unknown {
   if (seg[0] !== "asm") return undefined;
   if (seg[1] === "runs" && seg.length === 3 && m === "GET") {
     const run = mockASMRuns.find((r) => String(r.id) === seg[2]);
     return run ? { run, artifacts: mockArtifactRows(run.id) } : undefined;
   }
   if (seg[1] !== "schedules") return undefined;
-  if (seg.length === 2 && m === "GET") return [mockASMSchedule];
+  if (seg.length === 2 && m === "GET") return [mockASMSchedule, mockASMGapSchedule];
+  if (seg[2] === String(MOCK_ASM_GAP_SCHEDULE_ID)) {
+    if (m !== "GET") throw new Error("ASM changes are not available in the demo");
+    if (seg.length === 3) return mockASMGapSchedule;
+    if (seg.length === 4 && seg[3] === "runs") return [];
+    return undefined;
+  }
   if (seg[2] !== String(MOCK_ASM_SCHEDULE_ID)) return undefined;
   if (m !== "GET") throw new Error("ASM changes are not available in the demo");
   if (seg.length === 3) return mockASMSchedule;
@@ -331,6 +623,14 @@ export function mockASM(m: string, seg: string[]): unknown {
         { operation: op },
       );
     if (rest.length === 3 && rest[2] === "parameters") return page(parameters[op.id] ?? []);
+    const cursor = q?.get("cursor") ?? null;
+    if (rest.length === 3 && rest[2] === "schema") return schemaPage(op, cursor);
+    if (rest.length === 3 && rest[2] === "claim-changes") return claimChangesPage(op, cursor);
+    if (rest.length === 5 && rest[2] === "parameters" && rest[4] === "evidence") {
+      const p = (parameters[op.id] ?? []).find((x) => x.id === rest[3]);
+      if (!p) throw Object.assign(new Error("not found"), { status: 404 });
+      return evidencePage(op, p);
+    }
   }
   if (rest[0] === "sources" && rest[2] === "revisions" && rest.length === 3) return page([]);
   return undefined;
