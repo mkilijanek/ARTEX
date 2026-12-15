@@ -259,7 +259,7 @@ func (s *Server) asmExecWork(ctx context.Context, w asm.DurableWorkItem) asmWork
 		}
 	case asm.WorkDNSResolve:
 		tool, mk = "asm_record_asset", func(c context.Context) func(*asmSession) (map[string]any, string, asmCounters, error) {
-			return s.asmRecordAssetCall(c, w.Item.Target, asmWorkSource)
+			return s.asmRecordAssetCall(c, w.Item.Target, asmWorkSource, w.Item.Origin == asmBaselineOrigin)
 		}
 	case asm.WorkRDAPASN:
 		tool, mk = "asm_whois_asn", func(c context.Context) func(*asmSession) (map[string]any, string, asmCounters, error) {
@@ -292,10 +292,33 @@ func (s *Server) asmRunDiscovery(ctx context.Context, ses *asmSession) error {
 	if err != nil {
 		return err
 	}
-	if err := s.asmPlanWork(ctx, ses, rev, q, asm.SeedDiscovery(ses.base)); err != nil {
+	if err := s.asmPlanWork(ctx, ses, rev, q, append(asm.SeedDiscovery(ses.base), s.asmBaselineWork(ctx, ses)...)); err != nil {
 		return err
 	}
 	return s.asmWorkLoop(ctx, ses, rev, q)
+}
+
+// asmBaselineOrigin is the origin of the dns_resolve items that re-check the hosts of the run's baseline (#480).
+const asmBaselineOrigin = "baseline"
+
+// asmBaselineWork is a dns_resolve item for every host name of the run's baseline (#480), so that a host current
+// discovery does not produce again (it dropped out of CT, for example) still gets a dns_resolve entry and can qualify
+// its absence (ADR 0022 C1, C2), and one that still resolves is recorded and fingerprinted again. The discovery queue
+// refuses the names that are not in scope (excluded, not under a seed domain): they are neither resolved nor probed. An
+// IP literal has no dns_resolve check and is left out. Without a readable baseline there is nothing to re-check (an
+// unreadable one fails the run at its end).
+func (s *Server) asmBaselineWork(ctx context.Context, ses *asmSession) []asm.WorkItem {
+	base, _, err := s.asmBaseline(ctx, ses)
+	if err != nil {
+		return nil
+	}
+	var out []asm.WorkItem
+	for _, a := range base.Assets {
+		if h, ip, ok := asm.NormalizeHost(a.Host); ok && !ip.IsValid() {
+			out = append(out, asm.WorkItem{Kind: asm.WorkDNSResolve, Target: h, Origin: asmBaselineOrigin, Depth: 1})
+		}
+	}
+	return out
 }
 
 // asmWorkBegin prepares an executor of the run of ses: its context (asmDiscoveryContext, with the run's conversation),
