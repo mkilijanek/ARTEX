@@ -1549,7 +1549,7 @@ func (s *Server) toolASMRecordFinding() actool.CoreTool {
 
 func (s *Server) toolASMFinish() actool.CoreTool {
 	return asmTool("asm_finish_run",
-		"End the run. summary is your short Markdown narrative (at most 16 KiB): what you looked at, what you could not check and why. The server composes the rest of summary.md, assets.json, findings.json and changes.json from what you recorded and the baseline. The run is complete only if this is reached inside the run window and the discovery ran; otherwise it is stored as partial and does not become the next baseline. Call it once.",
+		"End the run. summary is your short Markdown narrative (at most 16 KiB): what you looked at, what you could not check and why. The server composes the rest of summary.md, assets.json, findings.json and changes.json from what you recorded and the baseline. This ends the model stage only: the server decides whether the run is complete from its deterministic coverage, not from this call. Call it once.",
 		objSchema(map[string]any{"summary": strParam("short Markdown narrative")}, "summary"),
 		false, // sequential
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
