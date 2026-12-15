@@ -146,7 +146,13 @@ func newASMFixture(t *testing.T, limits string) *asmFixture {
 // newASMFixtureWith builds the fixture with a change to the schedule's input (the runner tests need an authorisation).
 func newASMFixtureWith(t *testing.T, limits string, mod func(*db.ASMScheduleInput)) *asmFixture {
 	t.Helper()
-	s, _, request := trafficEvidenceServer(t)
+	return buildASMFixture(t, limits, false, mod)
+}
+
+// buildASMFixture builds the fixture; live gives the server a live service context from New on (the runner needs one).
+func buildASMFixture(t *testing.T, limits string, live bool, mod func(*db.ASMScheduleInput)) *asmFixture {
+	t.Helper()
+	s, _, request := newTrafficEvidenceServer(t, live)
 	pg := s.m.pg
 	if limits == "" {
 		limits = `{"user_agent":"ASM-agent/1.0 (+mailto:soc@asm-t.example)"}`
