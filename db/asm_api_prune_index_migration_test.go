@@ -175,14 +175,24 @@ func TestMigrationAPIPruneIndexDropRecipeIsGuardedAndReversible(t *testing.T) {
 	if err := rollbackRunScript(t, d.DB, rollbackDropPruneIndexFile); err == nil {
 		t.Error("a second run of the recipe succeeded on a ledger without 5018")
 	}
-	// Without the index the prune still works (it is only slower): the data path does not depend on it.
-	if _, err := d.PruneAPISourceRevisions(ctx, sid, "src", 1); err != nil {
-		t.Errorf("prune without the index: %v", err)
-	}
-
 	d2 := startup(t, tmp.DSN)
 	requireEmbeddedLedger(t, readLedger(t, d2.DB))
 	requirePruneIndex(t, "after the start that follows the recipe", d2.DB, true)
+
+	// Without the index the prune still works (it is only slower): the data path does not depend on it. The check runs
+	// on the full schema with only the index dropped, because the prune of this binary also uses the tables of 5019,
+	// which the recipe of 5018 needs dropped first. The index is rebuilt afterwards.
+	if _, err := d2.ExecContext(ctx, `DROP INDEX `+pruneIndexName); err != nil {
+		t.Fatal(err)
+	}
+	requirePruneIndex(t, "after dropping the index alone", d2.DB, false)
+	if _, err := d2.PruneAPISourceRevisions(ctx, sid, "src", 1); err != nil {
+		t.Errorf("prune without the index: %v", err)
+	}
+	if _, err := d2.ExecContext(ctx, `CREATE INDEX `+pruneIndexName+` ON asm_api_parameter_observations (`+strings.Join(pruneIndexColumns, ", ")+`)`); err != nil {
+		t.Fatal(err)
+	}
+	requirePruneIndex(t, "after the rebuild", d2.DB, true)
 }
 
 // Upgrade from the release before 5018: the stored API inventory stays row for row, the index is built over it, a prune
