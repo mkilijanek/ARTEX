@@ -8,7 +8,6 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/netip"
 	"strings"
@@ -55,10 +54,6 @@ func asmLateSnapshot(t *testing.T, x *asmDocFix, runID int64) string {
 	for _, n := range db.ASMArtifactNames {
 		// Read directly: asmFlush would rebuild the run's dropped buffer itself.
 		a, err := pg.GetASMRunArtifact(ctx, runID, n)
-		if errors.Is(err, db.ErrASMNotFound) {
-			fmt.Fprintf(&b, "artifact %s absent\n", n)
-			continue
-		}
 		if err != nil {
 			t.Fatalf("artifact %s: %v", n, err)
 		}
@@ -78,7 +73,12 @@ func TestASMLateExecutorWritesAfterFinalize(t *testing.T) {
 			x.doc.set("/openapi.json", asmDocJSON(asmDocSpec))
 			rt := x.s.asmRT()
 			ctx := x.ctx
-			led := rt.openLedger(x.run) // the run is driven by this process, as StartASMRun's runner opens it
+			// The run is driven by this process and has its coverage marker, as StartASMRun makes them, so its
+			// finalize writes every artifact (coverage.json included).
+			if _, err := x.s.m.pg.Exec(`INSERT INTO asm_run_coverage_totals (run_id, attempts) VALUES ($1, 0)`, x.run); err != nil {
+				t.Fatal(err)
+			}
+			led := rt.openLedger(x.run)
 			x.record("www.asm-t.example")
 			x.observe(ctx) // an observed HTTP origin: declared-metadata pairs the late close would record not_run
 
