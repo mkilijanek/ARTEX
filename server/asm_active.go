@@ -1007,13 +1007,15 @@ func (s *Server) asmTLSInspectCall(ctx context.Context, host string, port int) f
 		if err != nil {
 			return nil, detail, nil, err
 		}
-		// Durable observation (#384): the digest, expiry, accepted protocols and SAN count; no certificate text. A sweep
-		// cut before every version was tried (window, rate wait, cancellation) did not observe the accepted set, so the
-		// protocols are left out; the certificate fields come from a completed handshake and stay.
+		// Durable observation (#384): the digest, expiry, accepted protocols with the suite each negotiated (#386, a fixed
+		// vocabulary) and SAN count; no certificate text. A sweep cut before every version was tried (window, rate wait,
+		// cancellation) did not observe the accepted set, so the protocols and suites are left out; the certificate fields
+		// come from a completed handshake and stay.
 		tlsFields := map[string]any{"fingerprint": info.Fingerprint, "not_after": info.NotAfter.Format(time.RFC3339),
 			"san_count": min(len(leaf.DNSNames)+len(leaf.IPAddresses), 10000)}
 		if stop == "" && ctx.Err() == nil {
 			tlsFields["protocols"] = slices.Clone(protocols)
+			tlsFields["ciphers"] = slices.Clone(ciphers)
 		}
 		obsDelta := s.asmRecordObservations(ctx, ses, "asm_tls_inspect", seen, []db.ASMObservationInput{{
 			Asset: asmObsAsset(rec), Endpoint: asmObsEndpoint(tg.d.Checked, port), Kind: "tls", Fields: tlsFields,

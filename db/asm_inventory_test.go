@@ -83,7 +83,8 @@ func TestASMInventoryRecordsAssetEndpointAndObservation(t *testing.T) {
 	d, sid, run := asmInvTestDB(t, "asminvrec")
 	ctx := context.Background()
 	res, err := d.RecordASMObservation(ctx, asmTestEndpointObservation(sid, run, "WWW.Example.TEST.", "::ffff:192.0.2.10", "tls",
-		map[string]any{"fingerprint": fmt.Sprintf("%064x", 7), "protocols": []any{"TLS1.2", "TLS1.3"}, "san_count": float64(2), "not_after": "2027-01-01T00:00:00+02:00"}, asmT0))
+		map[string]any{"fingerprint": fmt.Sprintf("%064x", 7), "protocols": []any{"TLS1.2", "TLS1.3"}, "san_count": float64(2), "not_after": "2027-01-01T00:00:00+02:00",
+			"ciphers": []any{"TLS1.2 TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "TLS1.3 TLS_AES_128_GCM_SHA256"}}, asmT0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +105,7 @@ func TestASMInventoryRecordsAssetEndpointAndObservation(t *testing.T) {
 	if err := d.QueryRow(`SELECT fields::text, basis, subject_key FROM asm_observations WHERE schedule_id = $1 AND kind = 'tls'`, sid).Scan(&fields, &basis, &subject); err != nil {
 		t.Fatal(err)
 	}
-	if want := `{"not_after": "2026-12-31T22:00:00Z", "protocols": ["TLS1.2", "TLS1.3"], "san_count": 2, "fingerprint": "` + fmt.Sprintf("%064x", 7) + `"}`; fields != want || basis != "observed" || subject != wantEndpoint {
+	if want := `{"ciphers": ["TLS1.2 TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "TLS1.3 TLS_AES_128_GCM_SHA256"], "not_after": "2026-12-31T22:00:00Z", "protocols": ["TLS1.2", "TLS1.3"], "san_count": 2, "fingerprint": "` + fmt.Sprintf("%064x", 7) + `"}`; fields != want || basis != "observed" || subject != wantEndpoint {
 		t.Errorf("observation fields %s basis %s subject %s, want %s observed %s", fields, basis, subject, want, wantEndpoint)
 	}
 
@@ -326,6 +327,20 @@ func TestASMInventoryInvalidObservationsRejected(t *testing.T) {
 		mod(&in)
 		if _, err := d.RecordASMObservation(ctx, in); !errors.Is(err, ErrASMObservationInvalid) {
 			t.Errorf("%s: %v, want ErrASMObservationInvalid", name, err)
+		}
+	}
+	// The negotiated suites (#386): one per accepted version, a standard suite name or its 0xXXXX form, nothing else.
+	for name, ciphers := range map[string]any{
+		"a suite without its version": []any{"TLS_AES_128_GCM_SHA256"},
+		"an unknown version":          []any{"SSL3.0 TLS_RSA_WITH_RC4_128_SHA"},
+		"two suites of one version":   []any{"TLS1.3 TLS_AES_128_GCM_SHA256", "TLS1.3 TLS_AES_256_GCM_SHA384"},
+		"server text":                 []any{"TLS1.3 nginx/1.25"},
+		"more suites than versions":   []any{"TLS1.0 0x0005", "TLS1.1 0x0005", "TLS1.2 0x0005", "TLS1.3 0x1301", "TLS1.3 0x1302"},
+		"not a list":                  "TLS1.3 TLS_AES_128_GCM_SHA256",
+	} {
+		in := asmTestEndpointObservation(sid, run, "www.example.test", "192.0.2.10", "tls", map[string]any{"fingerprint": fmt.Sprintf("%064x", 8), "ciphers": ciphers}, asmT0)
+		if _, err := d.RecordASMObservation(ctx, in); !errors.Is(err, ErrASMObservationInvalid) {
+			t.Errorf("tls ciphers, %s: %v, want ErrASMObservationInvalid", name, err)
 		}
 	}
 	if c := asmTestCounts(t, d); c != [3]int{} {

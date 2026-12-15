@@ -12,8 +12,8 @@ import (
 )
 
 // Migration 5018 (the index of the operation-observation foreign key of asm_api_parameter_observations, issue #425) and
-// its guarded drop recipe testdata/upgrade/rollback-drop-5018.sql. Its recipe runs right after that of 5019, and the
-// recipes of every earlier migration refuse until 5018 is dropped.
+// its guarded drop recipe testdata/upgrade/rollback-drop-5018.sql. 5019 (the operation claims) and 5020 (the legacy import) are newer and their recipes run
+// first; the recipes of every earlier migration refuse until 5018 is dropped.
 
 const (
 	pruneIndexMigration        = "5018_asm_api_parameter_observation_fk_index.sql"
@@ -25,11 +25,11 @@ const (
 // asm_api_operation_observations, in its order.
 var pruneIndexColumns = []string{"schedule_id", "source_id", "revision_id", "operation_id"}
 
-// dropPruneIndexMigrationIfRecorded runs the recipe of 5018 when the ledger has it, after the recipe of 5019 (which is
-// newer).
+// dropPruneIndexMigrationIfRecorded runs the recipe of 5018 when the ledger has it, after the recipes of 5020 and 5019 (which are
+// newer and run first).
 func dropPruneIndexMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
-	dropOperationClaimsMigrationIfRecorded(t, d)
+	dropOperationClaimsMigrationIfRecorded(t, d) // runs the 5020 recipe first
 	var n int
 	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5018`).Scan(&n); err != nil {
 		t.Fatal(err)
@@ -90,12 +90,12 @@ GROUP BY c.oid`).Scan(&cols); err != nil {
 func TestMigrationAPIPruneIndexOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "pruneidxolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{pruneIndexMigration: nil, operationClaimsMigration: nil})
+	older := migrationSet(t, fstest.MapFS{pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5018", pruneIndexMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5019")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5020")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	requirePruneIndex(t, "after the older binary start", conn, true)
@@ -128,8 +128,8 @@ func TestMigrationAPIPruneIndexDropRecipeIsGuardedAndReversible(t *testing.T) {
 		t.Fatal("the fixture stored no parameter observation")
 	}
 
-	// 5019 is newer than 5018: its recipe runs first and the 5018 recipe refuses while 5019 is on record.
-	requireGuardRefusal(t, "5018 with 5019 on record", rollbackRunScript(t, d.DB, rollbackDropPruneIndexFile), "5018 is not the newest fork migration")
+	// 5019 and 5020 are newer than 5018: their recipes run first and the 5018 recipe refuses while either is on record.
+	requireGuardRefusal(t, "5018 with 5019 and 5020 on record", rollbackRunScript(t, d.DB, rollbackDropPruneIndexFile), "5018 is not the newest fork migration")
 	dropOperationClaimsMigrationIfRecorded(t, d)
 
 	if _, err := d.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (5999, '5999_future.sql', 'synthetic', $1)`, embedded[0].appliedAt); err != nil {
@@ -199,7 +199,7 @@ func TestMigrationAPIPruneIndexDropRecipeIsGuardedAndReversible(t *testing.T) {
 // afterwards removes exactly the details of the revisions past the retention, and a second start changes nothing.
 func TestMigrationAPIPruneIndexUpgradeKeepsRowsAndPrunes(t *testing.T) {
 	tmp := migrationTemp(t, "pruneidxupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{pruneIndexMigration: nil, operationClaimsMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil}))
 	conn := tmp.Conn(t)
 	requirePruneIndex(t, "before the upgrade", conn, false)
 	d := openWithoutMigrating(t, tmp)
