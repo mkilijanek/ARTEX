@@ -12,8 +12,17 @@ const OP_ITEMS = "a".repeat(64);
 const OP_ORDER = "b".repeat(64);
 const OP_STATUS = "c".repeat(64);
 const OP_UNKNOWN = "f".repeat(64);
+// Observed/declared correlation (#431 requirement 2; the detail of #282). Base-path origins of imported documents: one
+// declared operation of /v1 is the one GET /v1/items was observed as (a literal link); two declared templates of /api
+// both match the observed GET /api/orders/42, so that one is not linked (ambiguous_template).
+const ORIGIN_V1 = "da".repeat(32);
+const ORIGIN_LEGACY_API = "ea".repeat(32);
+const OP_V1_ITEMS = "ad".repeat(32);
+const OP_LEGACY_ORDER = "ce".repeat(32);
+const OP_API_ORDER_A = "be".repeat(32);
+const OP_API_ORDER_B = "bf".repeat(32);
 
-const coverage = { status: "partial", sources_by_latest_coverage: { partial: 2 }, operations: 4, parameters: 6 };
+const coverage = { status: "partial", sources_by_latest_coverage: { partial: 2 }, operations: 8, parameters: 6 };
 
 function page(items: unknown[], extra: Record<string, unknown> = {}) {
   return { items, limit: 200, truncated: false, partial: true, coverage, ...extra };
@@ -75,6 +84,24 @@ const origins = [
     first_seen_at: "2026-12-01T02:12:00Z",
     last_seen_at: "2026-12-01T02:12:00Z",
   },
+  {
+    id: ORIGIN_V1,
+    scheme: "https",
+    host: "api.demo.example.test",
+    port: 443,
+    base_path: "/v1",
+    first_seen_at: "2026-12-02T09:00:00Z",
+    last_seen_at: "2026-12-02T09:00:00Z",
+  },
+  {
+    id: ORIGIN_LEGACY_API,
+    scheme: "http",
+    host: "legacy.demo.example.test",
+    port: 80,
+    base_path: "/api",
+    first_seen_at: "2026-12-02T09:05:00Z",
+    last_seen_at: "2026-12-02T09:05:00Z",
+  },
 ];
 
 const operations = [
@@ -109,7 +136,55 @@ const operations = [
     observed_last_at: "2026-12-01T02:12:00Z",
   },
   { id: OP_UNKNOWN, service_id: "demo-legacy", method: "GET", kind: "observed_safe_path", safe_path: "/health" },
+  {
+    id: OP_V1_ITEMS,
+    service_id: "demo-shop",
+    origin_id: ORIGIN_V1,
+    method: "GET",
+    kind: "declared_template",
+    safe_path: "/items",
+    documented_first_at: "2026-12-02T09:00:00Z",
+    documented_last_at: "2026-12-02T09:00:00Z",
+  },
+  {
+    id: OP_LEGACY_ORDER,
+    service_id: "demo-legacy",
+    origin_id: ORIGIN_HTTP,
+    method: "GET",
+    kind: "observed_safe_path",
+    safe_path: "/api/orders/42",
+    observed_first_at: "2026-12-01T02:12:00Z",
+    observed_last_at: "2026-12-01T02:12:00Z",
+  },
+  {
+    id: OP_API_ORDER_A,
+    service_id: "demo-legacy",
+    origin_id: ORIGIN_LEGACY_API,
+    method: "GET",
+    kind: "declared_template",
+    safe_path: "/orders/{orderId}",
+    documented_first_at: "2026-12-02T09:05:00Z",
+    documented_last_at: "2026-12-02T09:05:00Z",
+  },
+  {
+    id: OP_API_ORDER_B,
+    service_id: "demo-legacy",
+    origin_id: ORIGIN_LEGACY_API,
+    method: "GET",
+    kind: "declared_template",
+    safe_path: "/orders/{id}",
+    documented_first_at: "2026-12-02T09:05:00Z",
+    documented_last_at: "2026-12-02T09:05:00Z",
+  },
 ];
+
+// The correlation field of the operation detail (server apiOpCorrelation), by operation; an operation without one gets
+// no field, as the server answers.
+const correlations: Record<string, Record<string, unknown>> = {
+  [OP_ITEMS]: { declared_by: OP_V1_ITEMS, basis: "base_path_literal" },
+  [OP_V1_ITEMS]: { observed_as: [OP_ITEMS] },
+  [OP_LEGACY_ORDER]: { reason: "ambiguous_template", candidates: [OP_API_ORDER_A, OP_API_ORDER_B] },
+};
 
 const P_ITEMS = "1".repeat(64);
 const P_ORDER_ID = "2".repeat(64);
@@ -848,8 +923,8 @@ export function mockASM(m: string, seg: string[], q?: URLSearchParams): unknown 
     if (rest[0] === "origins") return page(origins);
     if (rest[0] === "services")
       return page([
-        { id: "demo-legacy", operations: 2 },
-        { id: "demo-shop", operations: 2 },
+        { id: "demo-legacy", operations: 5 },
+        { id: "demo-shop", operations: 3 },
       ]);
     if (rest[0] === "operations") return page(operations);
     if (rest[0] === "sources") return page(sources);
@@ -870,7 +945,7 @@ export function mockASM(m: string, seg: string[], q?: URLSearchParams): unknown 
               },
             ]
           : [],
-        { operation: op },
+        { operation: op, ...(correlations[op.id] ? { correlation: correlations[op.id] } : {}) },
       );
     if (rest.length === 3 && rest[2] === "parameters") return page(parameters[op.id] ?? []);
     const cursor = q?.get("cursor") ?? null;

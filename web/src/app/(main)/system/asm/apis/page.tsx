@@ -21,6 +21,7 @@ import {
   type APIInvExportSelection,
   type APIInvPage,
   type APIObservationRow,
+  type APIOperationCorrelation,
   type APIOperationRow,
   type APIOriginRow,
   type APIParameterRow,
@@ -34,12 +35,15 @@ import {
   authenticationLabel,
   branchOpenAPIOrigin,
   buildServiceTree,
+  type CorrelationRef,
   changeKindLabel,
   changesView,
   claimChangeKey,
   claimChangeKindLabel,
   claimChangesView,
   claimSetView,
+  correlationBasisLabel,
+  correlationReasonLabel,
   coverageView,
   downloadBlob,
   type ExportError,
@@ -59,8 +63,11 @@ import {
   OPENAPI_PICK_ORIGIN,
   type OriginBranch,
   type OriginChoice,
+  operationHref,
+  operationKey,
   operationKindLabel,
   operationOpenAPIOrigin,
+  originKey,
   originLabel,
   PROVENANCE_LABEL,
   parameterLabel,
@@ -83,6 +90,7 @@ import {
   type ServiceBranch,
   scheduleIdParam,
   schemaRows,
+  serviceKey,
   sourceKindLabel,
   type TreeAction,
   type TreeRow,
@@ -673,7 +681,121 @@ function OperationClaimChanges({
   );
 }
 
-function OperationDetail({ scheduleId, opId, tz }: { scheduleId: number; opId: string; tz: string }) {
+// CorrelationLink names a counterpart operation. Only a 64 hex id gets a link (operationHref), and following it selects
+// the counterpart in the tree in place; any other id is shown as text. The id itself is always text.
+function CorrelationLink({
+  scheduleId,
+  r,
+  opNames,
+  onFollow,
+}: {
+  scheduleId: number;
+  r: CorrelationRef;
+  opNames: Map<string, string>;
+  onFollow: (op: string) => void;
+}) {
+  const href = r.linkable ? operationHref(scheduleId, r.text) : null;
+  if (!href)
+    return (
+      <span>
+        <span className="break-all font-mono">{r.text}</span>{" "}
+        <span className="text-muted-foreground">(not a valid operation id, not linked)</span>
+      </span>
+    );
+  const name = opNames.get(r.text);
+  return (
+    <span>
+      <Link
+        href={href}
+        prefetch={false}
+        scroll={false}
+        className="break-all font-mono text-primary underline underline-offset-4"
+        onClick={(e) => {
+          // A plain click or Enter selects in place; a modified click (new tab or window) follows the href.
+          if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+          e.preventDefault();
+          onFollow(r.text);
+        }}
+      >
+        {name ?? `operation ${r.text.slice(0, 12)}`}
+      </Link>{" "}
+      <span className="break-all font-mono text-muted-foreground">{r.text}</span>
+      {name ? null : <span className="text-muted-foreground"> (not loaded in the tree)</span>}
+    </span>
+  );
+}
+
+// OperationCorrelation shows the derived observed/declared correlation of the operation (#431): the declared operation
+// an observed one is an instance of, the observed operations of a declared one, or why an observed one is not linked.
+function OperationCorrelation({
+  scheduleId,
+  c,
+  opNames,
+  onFollow,
+}: {
+  scheduleId: number;
+  c: APIOperationCorrelation;
+  opNames: Map<string, string>;
+  onFollow: (op: string) => void;
+}) {
+  const link = (r: CorrelationRef, i: number) => (
+    <li key={`${i}:${r.text}`}>
+      <CorrelationLink scheduleId={scheduleId} r={r} opNames={opNames} onFollow={onFollow} />
+    </li>
+  );
+  return (
+    <section aria-label="Observed and declared correlation" className="space-y-1">
+      <h3 className="font-medium">Correlation</h3>
+      <p className="text-muted-foreground text-xs">
+        Derived when read: a scanned operation and the imported operation it is an instance of keep their own records. A
+        link selects the other operation here; nothing is sent to the target.
+      </p>
+      <div className="space-y-1 text-xs">
+        {c.declaredBy ? (
+          <p>
+            Instance of declared{" "}
+            <CorrelationLink scheduleId={scheduleId} r={c.declaredBy} opNames={opNames} onFollow={onFollow} /> (
+            {correlationBasisLabel(c.basis)})
+          </p>
+        ) : null}
+        {c.observedAs.length > 0 ? (
+          <div>
+            <p>Observed as:</p>
+            <ul className="list-disc pl-5">{c.observedAs.map(link)}</ul>
+          </div>
+        ) : null}
+        {c.reason ? (
+          <div>
+            <p>
+              Not linked: {correlationReasonLabel(c.reason)}
+              {c.candidates.length > 0
+                ? `, ${c.candidates.length} candidate${c.candidates.length === 1 ? "" : "s"}:`
+                : null}
+            </p>
+            {c.candidates.length > 0 ? <ul className="list-disc pl-5">{c.candidates.map(link)}</ul> : null}
+          </div>
+        ) : null}
+        {c.unreadable ? <p>Correlation unknown: the answer carries a correlation this view cannot read.</p> : null}
+      </div>
+    </section>
+  );
+}
+
+function OperationDetail({
+  scheduleId,
+  opId,
+  tz,
+  opNames,
+  onFollow,
+  focusOnMount,
+}: {
+  scheduleId: number;
+  opId: string;
+  tz: string;
+  opNames: Map<string, string>;
+  onFollow: (op: string) => void;
+  focusOnMount: boolean;
+}) {
   const fetchOp = React.useCallback((c?: string) => api.asmApiInvOperation(scheduleId, opId, c), [scheduleId, opId]);
   const fetchSchema = React.useCallback((c?: string) => api.asmApiInvSchema(scheduleId, opId, c), [scheduleId, opId]);
   const obs = useInvList(fetchOp, parseObservation, opKey);
@@ -686,9 +808,21 @@ function OperationDetail({ scheduleId, opId, tz }: { scheduleId: number; opId: s
     () => new Map((schema.list?.items ?? []).map((p) => [p.id, parameterLabel(p)])),
     [schema.list],
   );
+  const correlation = obs.page?.correlation;
+  // Followed from a correlation link to an operation the tree has not loaded: focus moves here, not to <body>.
+  const card = React.useRef<HTMLDivElement>(null);
+  React.useEffect(() => {
+    if (focusOnMount) card.current?.focus();
+  }, [focusOnMount]);
 
   return (
-    <Card role="region" aria-label="Operation detail">
+    <Card
+      ref={card}
+      tabIndex={-1}
+      role="region"
+      aria-label="Operation detail"
+      className="outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
       <CardHeader>
         <CardTitle className="text-base">Operation</CardTitle>
         <CardDescription>
@@ -724,6 +858,9 @@ function OperationDetail({ scheduleId, opId, tz }: { scheduleId: number; opId: s
                 )}
               </dd>
             </dl>
+            {correlation ? (
+              <OperationCorrelation scheduleId={scheduleId} c={correlation} opNames={opNames} onFollow={onFollow} />
+            ) : null}
             <section aria-label="Exports of this operation" className="space-y-1">
               <h3 className="font-medium">Export</h3>
               <p className="text-muted-foreground text-xs">
@@ -947,6 +1084,7 @@ function ServiceTree({
   setExpanded,
   selectedOp,
   onSelect,
+  reveal,
 }: {
   scheduleId: number;
   tree: ServiceBranch[];
@@ -955,6 +1093,8 @@ function ServiceTree({
   setExpanded: React.Dispatch<React.SetStateAction<Set<string>>>;
   selectedOp: string | null;
   onSelect: (op: string) => void;
+  // An operation to move the tab stop and focus to (a followed correlation link; n makes each request new).
+  reveal: { opId: string; n: number } | null;
 }) {
   const rows = React.useMemo(() => visibleTreeRows(tree, expanded), [tree, expanded]);
   const rowByKey = React.useMemo(() => new Map(rows.map((r) => [r.key, r])), [rows]);
@@ -971,6 +1111,21 @@ function ServiceTree({
     moveFocus.current = false;
     items.current.get(focusKey)?.focus();
   }, [focusKey]);
+
+  // A followed correlation link: the parent has expanded the branch; focus the operation once its row is drawn.
+  const pendingReveal = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    if (!reveal) return;
+    pendingReveal.current = operationKey(reveal.opId);
+    setWant(pendingReveal.current);
+  }, [reveal]);
+  React.useEffect(() => {
+    const k = pendingReveal.current;
+    const el = k ? items.current.get(k) : undefined;
+    if (!el) return;
+    pendingReveal.current = null;
+    el.focus();
+  });
 
   const setOpen = (key: string, open: boolean) =>
     setExpanded((s) => {
@@ -1149,6 +1304,10 @@ function ApisInner() {
   const [expanded, setExpanded] = React.useState<Set<string>>(new Set());
   const [selectedOp, setSelectedOp] = React.useState<string | null>(null);
   const [openSource, setOpenSource] = React.useState<string | null>(null);
+  const [reveal, setReveal] = React.useState<{ opId: string; n: number } | null>(null);
+  const [focusDetail, setFocusDetail] = React.useState(false);
+  // ?operation= (a correlation link opened in a new tab): selected when it is a 64 hex id, ignored otherwise.
+  const opParam = params.get("operation");
 
   React.useEffect(() => {
     setSchedule(null);
@@ -1162,6 +1321,11 @@ function ApisInner() {
       .then(setSchedule)
       .catch((e) => setScheduleError(inventoryError(e)));
   }, [scheduleId]);
+
+  // After the reset above (same commit, later effect): select the operation of the URL, if valid.
+  React.useEffect(() => {
+    if (scheduleId > 0 && isDigestId(opParam)) setSelectedOp(opParam);
+  }, [scheduleId, opParam]);
 
   const ok = scheduleId > 0 && scheduleError === null;
   const fOrigins = React.useMemo(
@@ -1197,6 +1361,26 @@ function ApisInner() {
   const envelope = ops.page ?? services.page ?? origins.page ?? sources.page;
   const cov = envelope ? coverageView(envelope.coverage, envelope.partial) : null;
   const opsMore = Boolean(ops.list?.cursor || ops.list?.capped);
+
+  // follow selects a correlated operation in place: its branch is expanded and the tree focuses it; one the tree has
+  // not loaded is still selected (the detail reads it by id) and the detail takes the focus.
+  const opsItems = ops.list?.items;
+  const follow = React.useCallback(
+    (id: string) => {
+      const op = opsItems?.find((o) => o.id === id);
+      if (op) {
+        setExpanded((s) => new Set([...s, serviceKey(op.service_id), originKey(op.service_id, op.origin_id ?? null)]));
+        setReveal((r) => ({ opId: id, n: (r?.n ?? 0) + 1 }));
+      }
+      setFocusDetail(!op);
+      setSelectedOp(id);
+    },
+    [opsItems],
+  );
+  const select = React.useCallback((id: string) => {
+    setFocusDetail(false);
+    setSelectedOp(id);
+  }, []);
 
   if (!scheduleId) return <p className="text-sm">No schedule selected.</p>;
 
@@ -1281,7 +1465,8 @@ function ApisInner() {
                 expanded={expanded}
                 setExpanded={setExpanded}
                 selectedOp={selectedOp}
-                onSelect={setSelectedOp}
+                onSelect={select}
+                reveal={reveal}
               />
               <ListFooter s={services} noun="services" />
               <ListFooter s={ops} noun="operations" />
@@ -1289,7 +1474,15 @@ function ApisInner() {
           </Card>
 
           {selectedOp ? (
-            <OperationDetail key={selectedOp} scheduleId={scheduleId} opId={selectedOp} tz={tz} />
+            <OperationDetail
+              key={selectedOp}
+              scheduleId={scheduleId}
+              opId={selectedOp}
+              tz={tz}
+              opNames={opNames}
+              onFollow={follow}
+              focusOnMount={focusDetail}
+            />
           ) : (
             <Card>
               <CardHeader>

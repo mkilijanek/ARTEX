@@ -466,7 +466,10 @@ test("hostile strings in paths and names stay plain text", () => {
   const page = readFileSync(join(here, "..", "app", "(main)", "system", "asm", "apis", "page.tsx"), "utf8");
   assert.doesNotMatch(page, /dangerouslySetInnerHTML|innerHTML|outerHTML|insertAdjacentHTML/);
   const hrefs = [...page.matchAll(/href=\{?([^\s>]+)/g)].map((m) => m[1]);
-  assert.deepEqual(hrefs, ['"/system/asm"']);
+  // The one link from a stored value is a correlated operation's (#431), built only by the operationHref guard (a URL
+  // object from a valid schedule and a 64 hex id); any other id is text.
+  assert.deepEqual(hrefs, ["href}", '"/system/asm"']);
+  assert.match(page, /const href = r\.linkable \? operationHref\(scheduleId, r\.text\) : null;/);
   // Read-only: the page calls no target and offers no request builder.
   assert.doesNotMatch(page, /\bfetch\(|XMLHttpRequest|WebSocket|EventSource/);
 });
