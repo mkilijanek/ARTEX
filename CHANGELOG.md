@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed: durable per-host port-scan claim (#474, Refs #392)
+
+- Migration `5021_asm_discovery_work_host_scan.sql` (downgrade-safe: yes; number provisional, ADR 0022 C10): the kind
+  CHECK of `asm_discovery_work` also accepts `host_scan`. An older binary started with `ARTEX_SCHEMA_ALLOW_NEWER=5021`
+  never writes the kind; it reads work items only of a running run, so only a run still running across the rollback
+  meets a `host_scan` item it refuses. Drop recipe
+  `rollback-drop-5021.sql` (deletes the `host_scan` items, restores the 5017 CHECK) runs first of all recipes; see
+  `docs/schema-upgrade.md`.
+- The fingerprint executor's host scans are durable work items instead of an in-process claim: one `host_scan` item per
+  owned host, claimed together in the database (`db.ClaimASMWorkKind`), fenced by the claim's attempt and settled with
+  the scan's coverage outcome. A host is scanned once per run across executors and restarts; a scan cut by a stop or a
+  restart is resumed within the item's retry bound, and a finished one is never repeated.
+
 ### Added: approved declared-metadata path profile and budget (#462, A22 slice 1 of #322)
 
 - Scope key `api_doc_paths`: the ordered list of absolute paths from which an authorized run may fetch an API

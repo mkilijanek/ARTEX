@@ -156,6 +156,8 @@ func asmWorkCoverage(w asm.DurableWorkItem) (check, target string) {
 		return asmCheckRDAPASN, ""
 	case asm.WorkEndpointProbe:
 		return asm.CheckService, asmItemServiceTarget(w.Item.Endpoint)
+	case asm.WorkHostScan:
+		return asm.CheckPortScan, w.Item.Target
 	}
 	return "", ""
 }
@@ -247,6 +249,8 @@ func (s *Server) asmExecWork(ctx context.Context, w asm.DurableWorkItem) asmWork
 		return asmWorkExec{outcome: asm.CoverageOK, detail: asmWorkDetailSeed}
 	case asm.WorkEndpointProbe:
 		return s.asmExecEndpoint(ctx, w)
+	case asm.WorkHostScan:
+		return s.asmExecHostScan(ctx, w)
 	}
 	check, target := asmWorkCoverage(w)
 	var tool string

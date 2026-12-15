@@ -244,6 +244,19 @@ VALUES ($1, $2, $3, $4) ON CONFLICT (run_id) DO UPDATE SET items = EXCLUDED.item
 // caller passes to SettleASMWork. Items of another revision are never claimed. Two concurrent claimers of one run get
 // disjoint items. An empty result means nothing is resumable. ErrASMNotFound, ErrASMRunNotRunning as EnqueueASMWork.
 func (d *DB) ClaimASMWork(ctx context.Context, runID int64, rev asm.WorkRevision, n int) ([]asm.DurableWorkItem, error) {
+	return d.claimASMWork(ctx, runID, rev, "", n)
+}
+
+// ClaimASMWorkKind is ClaimASMWork restricted to the items of one kind (the host scans of a run, #474, which its
+// executor starts together); the claim order, the exclusivity and the errors are ClaimASMWork's.
+func (d *DB) ClaimASMWorkKind(ctx context.Context, runID int64, rev asm.WorkRevision, kind asm.WorkKind, n int) ([]asm.DurableWorkItem, error) {
+	if kind == "" {
+		return nil, asm.ErrWorkInvalid
+	}
+	return d.claimASMWork(ctx, runID, rev, kind, n)
+}
+
+func (d *DB) claimASMWork(ctx context.Context, runID int64, rev asm.WorkRevision, kind asm.WorkKind, n int) ([]asm.DurableWorkItem, error) {
 	if n < 1 {
 		n = 1
 	}
@@ -263,8 +276,9 @@ func (d *DB) ClaimASMWork(ctx context.Context, runID int64, rev asm.WorkRevision
 		return nil, ErrASMRunNotRunning
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT `+asmWorkCols+` FROM asm_discovery_work
-WHERE run_id=$1 AND state=$2 AND scope_revision=$3 AND policy_revision=$4 ORDER BY `+asmWorkOrder+` LIMIT $5`,
-		runID, string(asm.WorkPlanned), rev.Scope, rev.Policy, n)
+WHERE run_id=$1 AND state=$2 AND scope_revision=$3 AND policy_revision=$4 AND ($6 = '' OR kind = $6)
+ORDER BY `+asmWorkOrder+` LIMIT $5`,
+		runID, string(asm.WorkPlanned), rev.Scope, rev.Policy, n, string(kind))
 	if err != nil {
 		return nil, err
 	}
