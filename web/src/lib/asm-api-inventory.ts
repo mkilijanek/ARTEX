@@ -1127,6 +1127,239 @@ export function groupParameters(params: readonly APIParameterRow[]): ParameterGr
   return out;
 }
 
+// ---- Operation detail (#282 on the #486 read routes): nesting, claims, bounds, claim changes ----
+
+// mergeRelationships accumulates the contains edges of successive schema pages (each page carries only the edges to its
+// own items, from an enclosing field that may be on an earlier page), without duplicates and in arrival order.
+export function mergeRelationships(
+  acc: readonly APIRelationship[],
+  page: readonly APIRelationship[] | undefined,
+): APIRelationship[] {
+  const key = (e: APIRelationship) => `${e.from}\u001e${e.to}\u001e${e.kind}`;
+  const seen = new Set(acc.map(key));
+  const out = acc.slice();
+  for (const e of page ?? []) {
+    if (e.kind !== "contains" || seen.has(key(e))) continue;
+    seen.add(key(e));
+    out.push(e);
+  }
+  return out;
+}
+
+// SCHEMA_NEST_MAX_DEPTH and SCHEMA_NEST_MAX_CHILDREN bound the nested expansion of one schema: deeper levels and further
+// children are counted and said to be hidden, never drawn without bound.
+export const SCHEMA_NEST_MAX_DEPTH = 8;
+export const SCHEMA_NEST_MAX_CHILDREN = 100;
+
+export interface SchemaNest {
+  roots: string[];
+  children: Map<string, string[]>;
+  // A loaded field whose enclosing field is not loaded (on a page not read yet, or outside the view), or a field cut out
+  // of a cycle: shown at the top and marked, never dropped.
+  orphans: Set<string>;
+}
+
+// nestFields nests the loaded fields (ids in display order) by the contains edges: a field whose enclosing field is
+// loaded is its child, any other field is a root. A field takes its first edge's parent only; a cycle cannot hide a
+// field, as every field no root reaches is made a root.
+export function nestFields(ids: readonly string[], edges: readonly APIRelationship[]): SchemaNest {
+  const loaded = new Set(ids);
+  const parent = new Map<string, string>();
+  for (const e of edges) {
+    if (e.kind !== "contains" || !loaded.has(e.to) || e.from === e.to || parent.has(e.to)) continue;
+    parent.set(e.to, e.from);
+  }
+  const children = new Map<string, string[]>();
+  const roots: string[] = [];
+  const orphans = new Set<string>();
+  for (const id of ids) {
+    const p = parent.get(id);
+    if (p !== undefined && loaded.has(p)) {
+      const c = children.get(p);
+      if (c) c.push(id);
+      else children.set(p, [id]);
+    } else {
+      roots.push(id);
+      if (p !== undefined) orphans.add(id);
+    }
+  }
+  const reached = new Set<string>();
+  const walk = (id: string) => {
+    if (reached.has(id)) return;
+    reached.add(id);
+    for (const c of children.get(id) ?? []) walk(c);
+  };
+  for (const r of roots) walk(r);
+  for (const id of ids) {
+    if (reached.has(id)) continue;
+    // A cycle: cut it at this field.
+    const p = parent.get(id);
+    const cs = p === undefined ? undefined : children.get(p);
+    if (p !== undefined && cs) {
+      cs.splice(cs.indexOf(id), 1);
+      if (cs.length === 0) children.delete(p);
+    }
+    roots.push(id);
+    orphans.add(id);
+    walk(id);
+  }
+  return { roots, children, orphans };
+}
+
+export interface SchemaRow {
+  id: string;
+  level: number; // 1 for a root
+  childCount: number;
+  expanded: boolean;
+  depthCapped: boolean; // has children, but the depth bound stops the expansion here
+  hiddenChildren: number; // children past the children bound, when expanded
+  orphan: boolean;
+}
+
+// schemaRows lists the visible fields of a nest: the roots, and the children of every expanded field, depth first,
+// within the depth and children bounds.
+export function schemaRows(
+  nest: SchemaNest,
+  expanded: ReadonlySet<string>,
+  maxDepth = SCHEMA_NEST_MAX_DEPTH,
+  maxChildren = SCHEMA_NEST_MAX_CHILDREN,
+): SchemaRow[] {
+  const out: SchemaRow[] = [];
+  const seen = new Set<string>();
+  const visit = (id: string, level: number) => {
+    if (seen.has(id)) return;
+    seen.add(id);
+    const kids = nest.children.get(id) ?? [];
+    const depthCapped = kids.length > 0 && level >= maxDepth;
+    const open = kids.length > 0 && !depthCapped && expanded.has(id);
+    out.push({
+      id,
+      level,
+      childCount: kids.length,
+      expanded: open,
+      depthCapped,
+      hiddenChildren: open ? Math.max(0, kids.length - maxChildren) : 0,
+      orphan: nest.orphans.has(id),
+    });
+    if (open) for (const c of kids.slice(0, maxChildren)) visit(c, level + 1);
+  };
+  for (const r of nest.roots) visit(r, 1);
+  return out;
+}
+
+export interface ClaimSetView {
+  known: boolean; // false: no source states this kind ("not_exported"), shown as unknown
+  conflict: boolean;
+  declared: string[];
+  observed: string[];
+  text: string;
+}
+
+// claimSetView: what one canonical claim set says, documented and observed apart. not_exported is "unknown", never "none".
+export function claimSetView(set: APICanonClaimSet): ClaimSetView {
+  const uniq = (xs: string[]) => [...new Set(xs)];
+  const declared = uniq(set.claims.filter((c) => c.provenance === "documented").map((c) => c.value));
+  const observed = uniq(set.claims.filter((c) => c.provenance === "observed").map((c) => c.value));
+  const other = uniq(
+    set.claims.filter((c) => c.provenance !== "documented" && c.provenance !== "observed").map((c) => c.value),
+  );
+  if (set.status !== "claimed" || set.claims.length === 0)
+    return { known: false, conflict: set.conflict, declared, observed, text: "unknown" };
+  const parts: string[] = [];
+  if (declared.length) parts.push(`declared ${declared.join(" | ")}`);
+  if (observed.length) parts.push(`observed ${observed.join(" | ")}`);
+  if (other.length) parts.push(`provenance unknown ${other.join(" | ")}`);
+  return { known: true, conflict: set.conflict, declared, observed, text: parts.join("; ") };
+}
+
+// requirednessLabel: the summary requiredness of apiCanonSchema (documented only; an observation never proves it).
+export function requirednessLabel(r: string): string {
+  if (r === "required" || r === "optional") return r;
+  if (r === "unknown") return "unknown (documenting sources disagree)";
+  return "unknown";
+}
+
+// authenticationLabel: the documented authentication of an operation. Unknown stays unknown, never assumed.
+export function authenticationLabel(auth: string, set: APICanonClaimSet): string {
+  const v = claimSetView(set);
+  if (auth === "documented" && v.known) return `documented: ${v.declared.join(", ") || v.text}`;
+  if (auth === "conflict")
+    return `conflict between documenting sources: ${v.known ? v.declared.join(", ") || v.text : "unknown"}`;
+  return "unknown (no source documents it)";
+}
+
+// truncationNotice names the bound that ended a page of the #486 routes (truncated_by), or null when none did.
+export function truncationNotice(
+  by: string | undefined,
+  bounds: { maxBytes?: number; maxClaims?: number } = {},
+): string | null {
+  if (!by) return null;
+  if (by === "limit") return "truncated_by limit: this page stopped at the row limit. Load more for the rest.";
+  if (by === "max_bytes")
+    return `truncated_by max_bytes: this page stopped at the byte bound${bounds.maxBytes ? ` (${bounds.maxBytes} bytes)` : ""}. Load more for the rest.`;
+  if (by === "max_claims")
+    return `truncated_by max_claims: this page stopped at the claim bound${bounds.maxClaims ? ` (${bounds.maxClaims} claims)` : ""}. Load more for the rest.`;
+  return `truncated_by ${by}: this page stopped at a bound. Load more for the rest.`;
+}
+
+// claimChangesView: the claim_changes_status of a claim-change list, always shown. details_pruned means retention removed
+// changes of the selection, so the list (even an empty one) is not the whole history.
+export function claimChangesView(status: string | undefined, count: number, more: boolean): ChangesView {
+  if (status === "details_pruned")
+    return {
+      label:
+        "claim_changes_status details_pruned: retention removed some changes, so this list is incomplete and an empty list does not mean no change",
+      tone: "warn",
+      known: false,
+    };
+  if (status !== "recorded")
+    return {
+      label: `claim_changes_status ${status ? status : "unavailable"}: changes unknown`,
+      tone: "muted",
+      known: false,
+    };
+  if (count === 0 && !more)
+    return { label: "claim_changes_status recorded: no claim change recorded", tone: "info", known: true };
+  return {
+    label: `claim_changes_status recorded: ${count}${more ? "+" : ""} claim change${count === 1 && !more ? "" : "s"} loaded`,
+    tone: "info",
+    known: true,
+  };
+}
+
+// claimChangeKey is the identity of a claim-change entry (the fields of the server's keyset position).
+export function claimChangeKey(c: APIClaimChangeEntry): string {
+  return [
+    c.source_id,
+    String(c.revision_seq),
+    c.revision_id,
+    c.entity,
+    c.parameter_id ?? c.operation_id ?? "",
+    c.claim_kind,
+    c.slot ?? "",
+    c.kind,
+  ].join("\u001e");
+}
+
+export function claimChangeKindLabel(kind: string): string {
+  switch (kind) {
+    case "type_added":
+      return "type added";
+    case "type_union_changed":
+      return "observed types changed";
+    case "documented_changed":
+      return "documented claim changed";
+    case "conflict_opened":
+      return "conflict opened";
+    case "conflict_resolved":
+      return "conflict resolved";
+    default:
+      return kind || "unknown";
+  }
+}
+
+export const evidenceKey = (e: APIParameterEvidence): string => `${e.source_id}\u001e${e.revision_id}`;
+
 // ---- Service -> origin -> operation tree ----
 
 export interface OriginBranch {

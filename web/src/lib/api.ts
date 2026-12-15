@@ -15,6 +15,7 @@ import {
 } from "@/lib/asm-api-inventory";
 import type { Me } from "@/lib/auth";
 import type { ChatMention } from "@/lib/chat-mentions";
+import { mockASMArtifact } from "@/lib/mock/asm";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
 import { reportExportFilename, reportExportUrl } from "@/lib/report-export.mjs";
@@ -1025,7 +1026,12 @@ export const api = {
   // asmArtifactBlob fetches one stored file (or the baseline.json view) with the Bearer header; the server never
   // serves it as HTML. truncated is the server's flag that the stored file was cut at its size cap.
   asmArtifactBlob: async (runId: number, name: string) => {
-    if (MOCK) throw new Error("ASM files are not available in the demo");
+    if (MOCK) {
+      // The demo runs' synthetic files (lib/mock/asm.ts); anything else is not in the demo.
+      const text = mockASMArtifact(runId, name);
+      if (text === undefined) throw new Error("ASM files are not available in the demo");
+      return { blob: new Blob([text], { type: "application/octet-stream" }), truncated: false };
+    }
     const token = getToken();
     const r = await fetch(`/api/asm/runs/${runId}/artifacts/${encodeURIComponent(name)}`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
@@ -1082,6 +1088,13 @@ export const api = {
     get<unknown>(apiInvPaths.revisions(scheduleId, source, cursor)),
   asmApiInvChanges: (scheduleId: number, source: string, revision: string, cursor?: string) =>
     get<unknown>(apiInvPaths.changes(scheduleId, source, revision, cursor)),
+  // #486: the schema of one operation, its claim changes and the evidence of one of its parameters (admin only, GET only).
+  asmApiInvSchema: (scheduleId: number, op: string, cursor?: string) =>
+    get<unknown>(apiInvPaths.schema(scheduleId, op, cursor)),
+  asmApiInvOperationClaimChanges: (scheduleId: number, op: string, cursor?: string) =>
+    get<unknown>(apiInvPaths.operationClaimChanges(scheduleId, op, undefined, cursor)),
+  asmApiInvParameterEvidence: (scheduleId: number, op: string, param: string, cursor?: string) =>
+    get<unknown>(apiInvPaths.parameterEvidence(scheduleId, op, param, cursor)),
   // asmApiInvExportBlob downloads one export of the stored API inventory (api_inventory.json, openapi.json, graph.json,
   // graph.svg, api_operations.csv or api_parameters.csv) of the whole schedule, a service or an operation. The server contacts no target. Every id is validated by
   // apiInvExportTarget before it is put in the URL; the body is saved, never rendered.

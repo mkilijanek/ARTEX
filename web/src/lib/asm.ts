@@ -692,6 +692,30 @@ export interface ASMCoverageView {
   entriesOmitted: number;
   totals: ASMOutcomeCount[];
   checks: { check: string; counts: ASMOutcomeCount[] }[];
+  // The (check, target) entries the file lists (all of them unless truncated), in the file's order (check, then target).
+  entries: ASMCoverageEntry[];
+  // Entries of the list that are not an entry object with a string check and target: counted, never guessed.
+  entriesUnreadable: number;
+}
+
+// One attempt of an entry (asm.CoverageAttempt).
+export interface ASMCoverageAttempt {
+  seq: number | null;
+  outcome: string;
+  detail: string;
+}
+
+// One (check, target) entry of coverage.json (asm.CoverageEntry): its effective outcome, detail token, opaque evidence
+// reference, whether any attempt observed something, and the retained attempts (attemptsTruncated more were not kept).
+export interface ASMCoverageEntry {
+  check: string;
+  target: string;
+  outcome: string;
+  detail: string;
+  evidence: string;
+  observed: boolean;
+  attempts: ASMCoverageAttempt[];
+  attemptsTruncated: number;
 }
 
 function outcomeCounts(v: unknown): ASMOutcomeCount[] | null {
@@ -749,6 +773,8 @@ export function parseCoverage(text: string): ASMCoverageView | null {
     entriesOmitted,
     totals: [],
     checks: [],
+    entries: [],
+    entriesUnreadable: 0,
   };
   if (!view.available) return view;
   const totals = outcomeCounts(o.totals);
@@ -761,7 +787,135 @@ export function parseCoverage(text: string): ASMCoverageView | null {
     if (typeof r.check !== "string" || !counts) return null;
     view.checks.push({ check: r.check, counts });
   }
+  if (o.entries !== undefined && !Array.isArray(o.entries)) return null;
+  for (const e of (o.entries as unknown[] | undefined) ?? []) {
+    const entry = parseCoverageEntry(e);
+    if (entry) view.entries.push(entry);
+    else view.entriesUnreadable++;
+  }
   return view;
+}
+
+const str = (v: unknown): string => (typeof v === "string" ? v : "");
+
+function parseCoverageEntry(v: unknown): ASMCoverageEntry | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const e = v as Record<string, unknown>;
+  if (typeof e.check !== "string" || typeof e.target !== "string") return null;
+  const attempts: ASMCoverageAttempt[] = [];
+  if (Array.isArray(e.attempts)) {
+    for (const a of e.attempts) {
+      if (!a || typeof a !== "object" || Array.isArray(a)) continue;
+      const r = a as Record<string, unknown>;
+      attempts.push({ seq: count(r.seq), outcome: str(r.outcome), detail: str(r.detail) });
+    }
+  }
+  return {
+    check: e.check,
+    target: e.target,
+    outcome: str(e.outcome),
+    detail: str(e.detail),
+    evidence: str(e.evidence),
+    observed: e.observed === true,
+    attempts,
+    attemptsTruncated: count(e.attempts_truncated) ?? 0,
+  };
+}
+
+// ---- Coverage entries for analysts (#282 on coverage.json of #379/#444) ----
+
+// isCoverageOutcome: one of the nine outcomes of asm.CoverageOutcomes. Any other value is never mapped to one of them.
+export const isCoverageOutcome = (v: string): boolean => (ASM_COVERAGE_OUTCOMES as readonly string[]).includes(v);
+
+// coverageOutcomeLabel: a known outcome as is, anything else "unknown <token>".
+export function coverageOutcomeLabel(outcome: string): string {
+  return isCoverageOutcome(outcome) ? outcome : `unknown ${outcome || "(none)"}`;
+}
+
+// The grammar of a coverage detail token (asm validCoverageDetail): A-Z, a-z, 0-9, '_', '.', ':', '-', at most 64 bytes.
+// Details are fixed tokens of the checks (no closed list); a value outside the grammar is shown as unknown.
+const COVERAGE_DETAIL_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+
+// coverageDetailLabel: "-" for no detail, a token as is, anything else "unknown <text>".
+export function coverageDetailLabel(detail: string): string {
+  if (detail === "") return "-";
+  return COVERAGE_DETAIL_RE.test(detail) ? detail : `unknown ${detail}`;
+}
+
+// The outcome filter value of the unknown group (not a server token: it has a space).
+export const COVERAGE_UNKNOWN_OUTCOME = "unknown outcome";
+
+export interface CoverageEntryFilter {
+  check: string; // "" for every check
+  outcome: string; // "" for every outcome; COVERAGE_UNKNOWN_OUTCOME for the outcomes outside the nine
+}
+
+export function filterCoverageEntries(
+  entries: readonly ASMCoverageEntry[],
+  f: CoverageEntryFilter,
+): ASMCoverageEntry[] {
+  return entries.filter(
+    (e) =>
+      (f.check === "" || e.check === f.check) &&
+      (f.outcome === "" ||
+        (f.outcome === COVERAGE_UNKNOWN_OUTCOME ? !isCoverageOutcome(e.outcome) : e.outcome === f.outcome)),
+  );
+}
+
+export interface CoverageEntryGroup {
+  outcome: string; // a known outcome, or COVERAGE_UNKNOWN_OUTCOME
+  label: string;
+  entries: ASMCoverageEntry[];
+  total: number; // entries of the group before the display bound
+}
+
+// groupCoverageEntries groups entries by effective outcome in the server's precedence order, then one group of every
+// unknown outcome; within a group the file's order is kept. limit bounds the entries drawn over all groups (in group
+// order); total keeps each group's full count, so the view can say how many are not drawn.
+export function groupCoverageEntries(entries: readonly ASMCoverageEntry[], limit = Infinity): CoverageEntryGroup[] {
+  const by = new Map<string, ASMCoverageEntry[]>();
+  for (const e of entries) {
+    const k = isCoverageOutcome(e.outcome) ? e.outcome : COVERAGE_UNKNOWN_OUTCOME;
+    const list = by.get(k);
+    if (list) list.push(e);
+    else by.set(k, [e]);
+  }
+  let left = Math.max(0, limit);
+  const out: CoverageEntryGroup[] = [];
+  for (const k of [...ASM_COVERAGE_OUTCOMES, COVERAGE_UNKNOWN_OUTCOME]) {
+    const list = by.get(k);
+    if (!list) continue;
+    const shown = list.slice(0, left);
+    left -= shown.length;
+    out.push({
+      outcome: k,
+      label: k === COVERAGE_UNKNOWN_OUTCOME ? "unknown outcomes" : k,
+      entries: shown,
+      total: list.length,
+    });
+  }
+  return out;
+}
+
+// coverageChecks lists the checks of the entries, sorted, once each (the check filter's options).
+export function coverageChecks(entries: readonly ASMCoverageEntry[]): string[] {
+  return [...new Set(entries.map((e) => e.check))].sort();
+}
+
+// The entries drawn at first, and added by each "show more".
+export const ASM_COVERAGE_ENTRIES_PAGE = 200;
+
+// coverageEntriesNotice says what the list does not show: entries the file left out at its size cap (entries_omitted,
+// the totals stay exact), entries that could not be read, and entries past the display bound. null: nothing missing.
+export function coverageEntriesNotice(view: ASMCoverageView, shown: number, matching: number): string | null {
+  const parts: string[] = [];
+  if (view.truncated)
+    parts.push(
+      `the file lists ${view.entries.length + view.entriesUnreadable} of ${view.entriesTotal} entries: ${view.entriesOmitted} were left out at its size cap (the counts above are exact; download the file for what it holds)`,
+    );
+  if (view.entriesUnreadable > 0) parts.push(`${view.entriesUnreadable} entries could not be read and are not listed`);
+  if (shown < matching) parts.push(`${shown} of ${matching} matching entries are shown`);
+  return parts.length ? `Not every entry is listed: ${parts.join("; ")}.` : null;
 }
 
 // formatOutcomeCounts lists counts as "failed 1, ok 3"; "none" for an empty list.
