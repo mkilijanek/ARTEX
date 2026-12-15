@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/notify"
@@ -152,15 +151,12 @@ func TestASMRunNotifiesPartialAndFailed(t *testing.T) {
 	r1 := n.mustRun(ASMRunRequest{}) // the baseline: a new critical finding, passes the threshold
 	n.drive(n.finishing())
 	r2 := n.mustRun(ASMRunRequest{}) // nothing new: complete, not announced (ADR 8)
-	// Partial: the window closes while the model works (a model that only ends without asm_finish_run, or fails, no
-	// longer decides the run: ADR 0022 C8). Delivered whatever the threshold.
-	n.drive(func(ctx context.Context, _ *db.Conversation) error {
-		err := n.callAll(ctx, asmHappy...)
-		n.clock.set(n.window.Add(time.Minute))
-		return err
-	})
+	// Partial: the window closes during discovery (the model's own end no longer decides the run: ADR 0022 C8).
+	// Delivered whatever the threshold.
+	n.drive(func(ctx context.Context, _ *db.Conversation) error { return n.callAll(ctx, asmHappy...) })
+	restore := n.windowClosesInDiscovery()
 	r3 := n.mustRun(ASMRunRequest{})
-	n.clock.set(time.Date(2026, 12, 8, 2, 0, 0, 0, time.UTC))
+	restore()
 	// Failed: the baseline (run 2) cannot be read. Likewise delivered; the baseline is readable again afterwards.
 	good := n.artifact(r2, "findings.json")
 	if _, err := n.s.m.pg.PutASMRunArtifact(context.Background(), r2.ID, "findings.json", []byte("{not json")); err != nil {

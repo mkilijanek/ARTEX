@@ -477,7 +477,7 @@ func (s *Server) driveASMRun(run *db.ASMRun, sched *db.ASMSchedule, conv *db.Con
 		if chatErr != nil && runCtx.Err() == nil {
 			_, _ = pg.AppendConvActivity(conv.ID, db.Activity{Worker: db.ASMAgentKey, Kind: "text", IsError: true, Summary: "(error: " + chatErr.Error() + ")", Detail: chatErr.Error()})
 		}
-		llmStatus = s.asmLLMStatus(context.WithoutCancel(ctx), run.ID, runCtx, acct, chatErr)
+		llmStatus = s.asmLLMStatus(context.WithoutCancel(ctx), run.ID, runCtx, windowEnd, acct, chatErr)
 	}
 	_ = pg.TouchConversation(conv.ID)
 
@@ -639,7 +639,8 @@ func (s *Server) asmSettleCalls(ctx context.Context, run *db.ASMRun, runCtx cont
 //     stage was cut, asmFinalize), and stays;
 //   - the operator stopped the run or the server is shutting down: partial (stopped);
 //   - a deterministic stage did not reach its end: partial with its reason (window_closed, tool_budget, ...);
-//   - the run window ended: partial (window_closed);
+//   - the run window ended before the deterministic stages reached their end: partial (window_closed); a window that
+//     only cut the LLM stage is the LLM stage's status (window_closed) and leaves the run to its coverage;
 //   - otherwise the run is finalized on its deterministic coverage: complete when the discovery ran, its gates pass and
 //     the coverage manifest is whole (asmFinalize), partial otherwise. The LLM being unavailable, failing, using its
 //     token budget or ending without asm_finish_run is the LLM stage's status (llmStatus), not the run's.
@@ -657,8 +658,11 @@ func (s *Server) finishASMRun(ctx context.Context, run *db.ASMRun, taskID string
 		s.asmRecordLLMStage(ctx, run.ID, llmStatus)
 		ses, serr := s.asmSessionForRun(ctx, cur)
 		end := asmEnd{runner: true}
-		windowDone := errors.Is(context.Cause(runCtx), context.DeadlineExceeded) ||
-			(cur.WindowEnd != nil && !s.asmRT().clock.Now().Before(*cur.WindowEnd))
+		// A window that closed after the deterministic stages reached their end only cut the optional LLM stage
+		// (llm_stage:window_closed): the run is decided by its deterministic coverage (ADR 0022 C8).
+		detDone := parseASMCounters(cur.Counters)[asmCtrDetDone] > 0
+		windowDone := !detDone && (errors.Is(context.Cause(runCtx), context.DeadlineExceeded) ||
+			(cur.WindowEnd != nil && !s.asmRT().clock.Now().Before(*cur.WindowEnd)))
 		switch {
 		case parent.Err() != nil && !errors.Is(context.Cause(parent), agent.AbortChatTurnFinished) && !errors.Is(runCtx.Err(), context.DeadlineExceeded):
 			end.partial = "stopped" // the operator stopped the conversation, or the server is shutting down
@@ -888,8 +892,8 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 			stop = end.failed
 		case end.partial != "":
 			stop = end.partial
-		case ses.windowClosed(now):
-			stop = "window_closed"
+		case ses.windowClosed(now) && c[asmCtrDetDone] == 0:
+			stop = "window_closed" // after deterministic_done the window only cut the optional LLM stage (C8)
 		case c[asmCtrDetIncomplete] > 0:
 			stop = asmDetStopOf(c) // a deterministic stage was cut: the model's finish cannot make the run complete
 		case c["discovery_ok"] == 0:

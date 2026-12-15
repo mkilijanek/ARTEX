@@ -97,8 +97,9 @@ func TestASMFinishNoNudgeAfterWindowClosed(t *testing.T) {
 	})
 	r := f.mustRun(ASMRunRequest{})
 	f.clock.set(time.Date(2026, 12, 8, 2, 0, 0, 0, time.UTC))
-	if r.Status != db.ASMRunPartial || r.StopReason != "window_closed" {
-		t.Fatalf("run: %+v", r)
+	// The window only cut the optional LLM stage: the run is decided by its deterministic stages (ADR 0022 C8).
+	if r.Status != db.ASMRunComplete || r.StopReason != "" || parseASMCounters(r.Counters)[asmCtrLLMStage+asmLLMWindow] != 1 {
+		t.Fatalf("run: %+v counters %s", r, r.Counters)
 	}
 	if n := len(msgs()); n != 1 {
 		t.Fatalf("the agent was reminded after the window closed: %d calls", n)

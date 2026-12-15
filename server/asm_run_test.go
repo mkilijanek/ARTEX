@@ -282,16 +282,13 @@ func TestASMRunPartialFailedAndBaseline(t *testing.T) {
 		t.Fatalf("run 1: %+v", r1)
 	}
 
-	// Run 2: the window closes while the model works and it never calls asm_finish_run: partial, stop window_closed,
-	// inventory kept. (A model that just ends without asm_finish_run no longer makes a run partial: the run is decided
-	// by its deterministic stages, ADR 0022 C8, TestASMFinishNudgeIgnoredIsNoFinish.)
-	f.drive(func(ctx context.Context, _ *db.Conversation) error {
-		err := f.callAll(ctx, asmHappy...)
-		f.clock.set(f.window.Add(time.Minute))
-		return err
-	})
+	// Run 2: the window closes during discovery (a deterministic stage is cut): partial, stop window_closed, inventory
+	// kept. (The model ending without asm_finish_run, failing, or being cut by the window no longer makes a run
+	// partial: the run is decided by its deterministic stages, ADR 0022 C8, asm_pipeline_test.go.)
+	f.drive(func(ctx context.Context, _ *db.Conversation) error { return f.callAll(ctx, asmHappy...) })
+	restore := f.windowClosesInDiscovery()
 	r2 := f.mustRun(ASMRunRequest{})
-	f.clock.set(time.Date(2026, 12, 8, 2, 0, 0, 0, time.UTC))
+	restore()
 	if r2.Status != db.ASMRunPartial || r2.Complete || r2.StopReason != "window_closed" {
 		t.Fatalf("run 2: %+v", r2)
 	}
@@ -331,8 +328,10 @@ func TestASMRunPartialFailedAndBaseline(t *testing.T) {
 		t.Errorf("a failed run wrote %d finding rows", len(fs))
 	}
 
-	// Run 4: the window closes before asm_finish_run: partial window_closed, and the baseline is still run 1, so
-	// the diff of run 4 is against run 1 and the finding is not resolved by a partial run (the agent records nothing).
+	// Run 4: a run without deterministic stages (the legacy model-only path) whose window closes before
+	// asm_finish_run: partial window_closed, and the baseline is still run 1, so the diff of run 4 is against run 1
+	// and the finding is not resolved by a partial run (the agent records nothing).
+	f.modelOnly()
 	f.drive(func(ctx context.Context, _ *db.Conversation) error {
 		if err := f.callAll(ctx, asmHappy[:2]...); err != nil {
 			return err
@@ -346,6 +345,7 @@ func TestASMRunPartialFailedAndBaseline(t *testing.T) {
 	})
 	r4 := f.mustRun(ASMRunRequest{})
 	f.clock.set(time.Date(2026, 12, 8, 2, 0, 0, 0, time.UTC))
+	f.s.asmRT().pipeline = nil // the deterministic stages again from run 5
 	if r4.Status != db.ASMRunPartial || r4.StopReason != "window_closed" {
 		t.Fatalf("run 4: %+v", r4)
 	}

@@ -66,6 +66,14 @@ func (f *asmFixture) modelOnly() {
 	f.s.asmRT().pipeline = func(context.Context, *asmSession) string { return "" }
 }
 
+// windowClosesInDiscovery makes the next run's window close at its first CT lookup (a deterministic stage is cut, so
+// the run ends partial window_closed); restore puts the lookups and the clock back.
+func (f *asmFixture) windowClosesInDiscovery() (restore func()) {
+	rt, start := f.s.asmRT(), f.clock.Now()
+	rt.lookups = &asmHookLookups{asmFakeLookups: f.look, onCT: func() { f.clock.set(f.window.Add(time.Second)) }}
+	return func() { rt.lookups = f.look; f.clock.set(start) }
+}
+
 // noLLM states "no LLM" on the real driver: no chat agent and no scripted driver.
 func (f *asmFixture) noLLM() {
 	f.s.cfgMu.Lock()
@@ -281,7 +289,8 @@ func TestASMPipelineLLMBudgetAndErrorDoNotDecideTheRun(t *testing.T) {
 }
 
 // One window for every stage: the model's time is what the deterministic stages left (nothing reserved for it), and a
-// window that closes during the LLM stage still gets a full finalize after it.
+// window that closes during the LLM stage still gets a full finalize after it; it cuts only the LLM stage, so the run
+// is complete on its deterministic coverage.
 func TestASMPipelineSharesTheWindowAndFinalizeIsNotStarved(t *testing.T) {
 	f, _ := newPipelineFixture(t, "")
 	f.s.asmRT().lookups = &asmHookLookups{asmFakeLookups: f.look, onCT: func() { f.clock.set(f.clock.Now().Add(time.Hour)) }}
@@ -295,7 +304,8 @@ func TestASMPipelineSharesTheWindowAndFinalizeIsNotStarved(t *testing.T) {
 	if got != want || got > 2*time.Hour || got <= 0 {
 		t.Fatalf("the LLM stage got %v, the window had %v left after the deterministic stages (1h of 3h used)", got, want)
 	}
-	if run.Status != db.ASMRunPartial || run.StopReason != "window_closed" || run.FinishedAt == nil {
+	// The window only cut the optional LLM stage: the run is decided by its deterministic coverage (C8).
+	if run.Status != db.ASMRunComplete || !run.Complete || run.StopReason != "" || run.FinishedAt == nil {
 		t.Fatalf("run: %+v", run)
 	}
 	for _, n := range db.ASMArtifactNames {
@@ -303,7 +313,7 @@ func TestASMPipelineSharesTheWindowAndFinalizeIsNotStarved(t *testing.T) {
 			t.Errorf("artifact %s is empty: finalize was starved", n)
 		}
 	}
-	if c := f.counters(run); c[asmCtrDetIncomplete] != 0 || c[asmCtrLLMStage+asmLLMNoFinish] != 1 {
+	if c := f.counters(run); c[asmCtrDetIncomplete] != 0 || c[asmCtrDetDone] != 1 || c[asmCtrLLMStage+asmLLMWindow] != 1 {
 		t.Fatalf("counters: %v", c)
 	}
 }
@@ -530,6 +540,39 @@ func TestASMPipelineFinalizeBoundsAHeldScan(t *testing.T) {
 	for _, n := range db.ASMArtifactNames {
 		if f.artifact(run, n) == "" {
 			t.Errorf("artifact %s is empty", n)
+		}
+	}
+}
+
+// A window that closes while the model works does not make the run partial when the deterministic stages reached their
+// end (ADR 0022 C8): the LLM stage is window_closed, the model's finding is kept, and a late asm_finish_run of the model
+// also leaves the run to its deterministic coverage.
+func TestASMPipelineWindowCutLLMStageKeepsTheRunComplete(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		f, _ := newPipelineFixture(t, "")
+		f.drive(func(ctx context.Context, _ *db.Conversation) error {
+			err := f.callAll(ctx, [2]string{"asm_record_finding", `{"asset":"www.asm-t.example","class":"exposed_admin_console","port":443,"detail":"admin","title":"Admin console","evidence":"/admin 200"}`})
+			f.clock.set(f.window.Add(time.Minute))
+			if late {
+				err = errors.Join(err, f.callAll(ctx, [2]string{"asm_finish_run", `{"summary":"late"}`}))
+			}
+			return err
+		})
+		run := f.mustRun(ASMRunRequest{})
+		if run.Status != db.ASMRunComplete || !run.Complete || run.StopReason != "" {
+			t.Fatalf("late finish %v: run %+v", late, run)
+		}
+		want := asmLLMWindow
+		if late {
+			want = asmLLMFinished
+		}
+		if c := f.counters(run); c[asmCtrLLMStage+want] != 1 || c[asmCtrDetDone] != 1 {
+			t.Fatalf("late finish %v: counters %v", late, c)
+		}
+		var fs []asm.Finding
+		_ = json.Unmarshal([]byte(f.artifact(run, "findings.json")), &fs)
+		if !slices.ContainsFunc(fs, func(x asm.Finding) bool { return x.Title == "Admin console" }) {
+			t.Fatalf("late finish %v: the model's finding is lost: %+v", late, fs)
 		}
 	}
 }

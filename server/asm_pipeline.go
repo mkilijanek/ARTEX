@@ -30,6 +30,9 @@ import (
 //     stage's own end is recorded as one counter llm_stage:<status> and in summary.md, and never decides the run's
 //     status: with the LLM disabled, unavailable, out of tokens or failing, the run finalizes on its deterministic
 //     coverage (complete when it qualifies, partial otherwise).
+//   - The window closing in the LLM stage is the LLM stage's status (window_closed), not the run's: once every
+//     deterministic stage reached its end (deterministic_done), the run is complete or partial on its deterministic
+//     coverage alone, also when the model calls asm_finish_run after the window. The model's findings are kept.
 //   - Window close during a stage. The executors close their never-attempted items as not_run WINDOW_CLOSED with a
 //     not_run coverage attempt, and the fingerprint executor records a not_run WINDOW_CLOSED port_scan attempt for each
 //     owned asset not scanned yet; the run ends partial window_closed.
@@ -40,6 +43,7 @@ import (
 const (
 	asmCtrDetIncomplete = "deterministic_incomplete" // 1 when a deterministic stage did not reach its end
 	asmCtrDetStop       = "deterministic_stop:"      // + the reason, 1
+	asmCtrDetDone       = "deterministic_done"       // 1 when every deterministic stage reached its end
 	asmCtrLLMStage      = "llm_stage:"               // + the LLM stage's status, 1
 
 	asmStopDetIncomplete = "deterministic_incomplete" // the model finished a run whose deterministic stages were cut
@@ -54,7 +58,8 @@ const (
 	asmLLMError       = "error"           // the model failed with an error that is not a stop
 	asmLLMUnavailable = "unavailable"     // no LLM is configured or ready
 	asmLLMTokens      = "token_budget"    // the model used the run's token budget
-	asmLLMCut         = "cut"             // the window closed or the run was stopped while the model worked
+	asmLLMWindow      = "window_closed"   // the window closed while the model worked
+	asmLLMCut         = "cut"             // the run was stopped while the model worked
 	asmLLMNoWindow    = "skipped_window"  // not started: the window closed or too little of it was left
 	asmLLMStopped     = "skipped_stopped" // not started: the run was stopped
 )
@@ -108,12 +113,14 @@ func (s *Server) asmRunPipeline(ctx context.Context, ses *asmSession) string {
 	if stop == "" {
 		stop = s.asmWorkCut(ctx, ses)
 	}
+	delta := asmCounters{asmCtrDetDone: 1}
 	if stop != "" {
-		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
-		defer cancel()
-		if err := s.asmAddCounters(wctx, ses.run.ID, asmCounters{asmCtrDetIncomplete: 1, asmCtrDetStop + stop: 1}); err != nil {
-			log.Printf("[asm] run=%d pipeline counters: %v", ses.run.ID, err)
-		}
+		delta = asmCounters{asmCtrDetIncomplete: 1, asmCtrDetStop + stop: 1}
+	}
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
+	defer cancel()
+	if err := s.asmAddCounters(wctx, ses.run.ID, delta); err != nil {
+		log.Printf("[asm] run=%d pipeline counters: %v", ses.run.ID, err)
 	}
 	return stop
 }
@@ -171,7 +178,7 @@ func (s *Server) asmWorkCut(ctx context.Context, ses *asmSession) string {
 }
 
 // asmLLMStatus is the status of an LLM stage that ran: how the model's turns ended.
-func (s *Server) asmLLMStatus(ctx context.Context, runID int64, runCtx context.Context, acct *asmTokens, chatErr error) string {
+func (s *Server) asmLLMStatus(ctx context.Context, runID int64, runCtx context.Context, windowEnd time.Time, acct *asmTokens, chatErr error) string {
 	var noLLM errASMNoLLM
 	if cur, err := s.m.pg.GetASMRun(ctx, runID); err == nil && cur.Status != db.ASMRunRunning {
 		return asmLLMFinished
@@ -181,6 +188,8 @@ func (s *Server) asmLLMStatus(ctx context.Context, runID int64, runCtx context.C
 		return asmLLMUnavailable
 	case acct != nil && acct.exceeded():
 		return asmLLMTokens
+	case errors.Is(context.Cause(runCtx), context.DeadlineExceeded) || !s.asmRT().clock.Now().Before(windowEnd):
+		return asmLLMWindow
 	case runCtx.Err() != nil:
 		return asmLLMCut
 	case chatErr != nil:
@@ -209,7 +218,7 @@ func (s *Server) asmRecordLLMStage(ctx context.Context, runID int64, status stri
 
 // asmLLMStageOf is the LLM stage status recorded in counters c, "" when none is.
 func asmLLMStageOf(c asmCounters) string {
-	for _, st := range []string{asmLLMFinished, asmLLMNoFinish, asmLLMError, asmLLMUnavailable, asmLLMTokens, asmLLMCut, asmLLMNoWindow, asmLLMStopped} {
+	for _, st := range []string{asmLLMFinished, asmLLMNoFinish, asmLLMError, asmLLMUnavailable, asmLLMTokens, asmLLMWindow, asmLLMCut, asmLLMNoWindow, asmLLMStopped} {
 		if c[asmCtrLLMStage+st] > 0 {
 			return st
 		}
