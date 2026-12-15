@@ -416,6 +416,20 @@ The "Comments" panel in the vulnerability details lets analysts add plain-text, 
 
 In this version, history is viewed via vulnerability details and sessions; it is not yet included in vulnerability report exports or task archive packages, and is not automatically linked to traffic captures. Demo mode only generates clearly labeled simulated records and never requests real targets.
 
+### Attack surface monitoring (ASM)
+
+Under System, ASM (`/system/asm`) the admin defines schedules: scope (seed domains, owned ranges and ASNs, exclusions),
+limits, a nightly run window and a rules-of-engagement record. A run first executes deterministic discovery and
+fingerprinting through one guarded gate, then an optional restricted LLM stage with thirteen code-owned tools; it stores
+the run artifacts (`assets.json`, `findings.json`, `changes.json`, `summary.md`, `actions.log`, `coverage.json`), a
+coverage manifest, the schedule's asset and endpoint inventory, and an API inventory with read routes and exports
+(JSON, OpenAPI 3.1, graph JSON/SVG, CSV), viewed at `/system/asm/apis`. A partial run never becomes the baseline. Without an LLM a
+run still produces inventory, coverage and the diff, but no new findings. Design and status:
+[docs/adr/0018-asm-working-mode.md](docs/adr/0018-asm-working-mode.md),
+[docs/adr/0022-deterministic-asm-core.md](docs/adr/0022-deterministic-asm-core.md),
+[docs/adr/0021-asm-partial-run-baseline.md](docs/adr/0021-asm-partial-run-baseline.md); schema (migrations 5007 and
+5012-5019), rollback and drop recipes: [docs/schema-upgrade.md](docs/schema-upgrade.md).
+
 ### Task report export (CSV)
 
 On the task details page, the "Report" tab has an "Export CSV" menu: "Linked steps" (the activity of the intents behind the findings) or "Full activity". After a confirmation that the file contains confidential client data, including raw evidence, ARTEX downloads a ZIP with one CSV file per relation: the task, the findings with their latest retest status and dates, all retests, each finding's dependencies in the exploration graph, the tool calls (commands) behind each finding, the activity, the graph, and the task's test accounts without passwords. Known secrets are scrubbed and spreadsheet formulas are defused. API: `GET /api/tasks/{id}/report/export?activity=linked|full|none`, token in the `Authorization` header only. Files, columns, limits, the secret scrub and its limits, and the log lines: [docs/report-export.md](docs/report-export.md).
