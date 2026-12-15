@@ -437,6 +437,11 @@ type apiGraphBounds struct {
 
 // apiInvGraph exports the graph JSON of one operation (?operation=<id>), one service (?service=<id>) or the whole schedule
 // (no selection). A selected operation brings its origin and all its stored parameters, not only what a view shows.
+//
+// Projection limit (#512): the graph carries identities and edges, no schema or auth claim, and it reads none; omitted
+// lists what the graph projection leaves out, never a withheld schema ("parameter_schema") or operation auth
+// ("operation_auth"), which only api_inventory.json and openapi.json list. A stored claim the exports withhold never
+// changes this export.
 func (s *Server) apiInvGraph(w http.ResponseWriter, r *http.Request) {
 	x, ok := s.apiInvLoadSelection(w, r, apiGraphMaxOperations, apiGraphMaxParameters)
 	if !ok {

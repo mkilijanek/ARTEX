@@ -671,13 +671,56 @@ function hostileSchemaParam(p: Record<string, unknown>) {
 
 // ---- openapi.json (#512): the mock answers only the omission manifest the page reads; downloads stay unavailable ----
 
-function mockOpenAPIDocument(omissions: unknown[], exportOmissions: unknown[]) {
+// The document echoes the scope it answers, as the server does (schedule_id, selection, origin_id of x-artex-inventory).
+function mockOpenAPIDocument(
+  schedule: number,
+  q: URLSearchParams | undefined,
+  omissions: unknown[],
+  exportOmissions: unknown[],
+) {
+  const selection: Record<string, string> = {};
+  for (const k of ["operation", "service"]) {
+    const v = q?.get(k);
+    if (v) selection[k] = v;
+  }
   return {
     openapi: "3.1.0",
     info: { title: "ARTEX reconstructed API inventory", version: "inventory-1" },
     paths: {},
-    "x-artex-inventory": { reconstructed: true, partial: true, omissions, export_omissions: exportOmissions },
+    "x-artex-inventory": {
+      reconstructed: true,
+      partial: true,
+      schedule_id: schedule,
+      selection,
+      origin_id: q?.get("origin") ?? "",
+      omissions,
+      export_omissions: exportOmissions,
+    },
   };
+}
+
+// The demo schedule's OpenAPI reads, by scope (#512 review). The whole-schedule documents (Origins table) answer at once.
+// In the service tree: demo-shop at the root https origin answers late (a stale answer when the focus moves on, or one
+// to cancel), demo-legacy at its /api origin fails with 503, demo-legacy at its http origin carries no export_omissions
+// (manifest unavailable). The operation GET /items answers with another origin's document (scope mismatch).
+export const MOCK_OPENAPI_SLOW_MS = 2500;
+
+function mockDemoOpenAPI(q: URLSearchParams | undefined): unknown {
+  const service = q?.get("service");
+  const origin = q?.get("origin");
+  const doc = mockOpenAPIDocument(MOCK_ASM_SCHEDULE_ID, q, mockOpenAPIOmissions, mockOpenAPIExportOmissions);
+  if (service === "demo-shop" && origin === ORIGIN_HTTPS)
+    return new Promise((resolve) => setTimeout(() => resolve(doc), MOCK_OPENAPI_SLOW_MS));
+  if (service === "demo-legacy" && origin === ORIGIN_LEGACY_API)
+    throw Object.assign(new Error("the API inventory export exceeded its time limit"), { status: 503 });
+  if (service === "demo-legacy" && origin === ORIGIN_HTTP) {
+    const inv = doc["x-artex-inventory"] as Record<string, unknown>;
+    delete inv.export_omissions;
+    return doc;
+  }
+  if (q?.get("operation") === OP_V1_ITEMS)
+    return { ...doc, "x-artex-inventory": { ...doc["x-artex-inventory"], origin_id: ORIGIN_HTTPS } };
+  return doc;
 }
 
 const mockOpenAPIOmissions = [{ id: OP_UNKNOWN, reason: "unsupported_or_unknown_method" }];
@@ -717,7 +760,13 @@ function mockASMHostile(m: string, seg: string[], q?: URLSearchParams): unknown 
     if (rest[0] === "operations") return page(hostileOps);
     if (rest[0] === "sources")
       return page([{ id: H_SOURCE, kind: "specification", revisions: 1, latest_coverage: "partial" }]);
-    if (rest[0] === "openapi.json") return mockOpenAPIDocument(hostileOpenAPIOmissions, hostileOpenAPIExportOmissions);
+    if (rest[0] === "openapi.json")
+      return mockOpenAPIDocument(
+        MOCK_ASM_HOSTILE_SCHEDULE_ID,
+        q,
+        hostileOpenAPIOmissions,
+        hostileOpenAPIExportOmissions,
+      );
   }
   if (rest[0] === "operations" && rest.length >= 2) {
     const op = hostileOps.find((o) => o.id === rest[1]);
@@ -1054,7 +1103,7 @@ export function mockASM(m: string, seg: string[], q?: URLSearchParams): unknown 
       ]);
     if (rest[0] === "operations") return page(operations);
     if (rest[0] === "sources") return page(sources);
-    if (rest[0] === "openapi.json") return mockOpenAPIDocument(mockOpenAPIOmissions, mockOpenAPIExportOmissions);
+    if (rest[0] === "openapi.json") return mockDemoOpenAPI(q);
   }
   if (rest[0] === "operations" && rest.length >= 2) {
     const op = operations.find((o) => o.id === rest[1]);

@@ -4,6 +4,31 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: per-format omission semantics of the API inventory exports (#512 review, Refs #324)
+
+- A stored schema claim the export cannot interpret is reported only where a format has an omission manifest:
+  `api_inventory.json` (`projection_omissions`) and `openapi.json` (`x-artex-inventory.export_omissions`) list it as
+  `parameter_schema` / `schema_claim_invalid`, with the parameter's schema unknown. The earlier note that every export
+  lists it overstated this.
+- The other formats have no schema and no omission manifest, and never state the withheld claim:
+  - `graph.json` and `graph.svg` carry no claim, so a withheld claim never changes their bytes. Their `omitted` list
+    and "records omitted" count cover the graph projection only.
+  - `api_operations.csv` carries no claim.
+  - In `api_parameters.csv`, a parameter whose claims were withheld has the same row as a parameter without claims
+    (`not_exported`, no type). `api_inventory.json` tells the two apart.
+
+  No format contract changed.
+- A withheld claim leaves every neighbouring record as it was: the valid sibling parameters, the operation and its
+  documented authentication, the other operations, `coverage` and `partial`. An export omission is not a scan
+  coverage gap.
+- ASM Inventory -> APIs: the OpenAPI omission manifest is shown only for the exact scope it was read for (schedule,
+  selection and origin, as the document echoes them).
+  - Moving the tree focus cancels a read in flight and drops its late answer, and a read can also be cancelled by hand.
+  - A failed read shows a typed error.
+  - A missing manifest says so, never "none".
+  - A document that states another scope is not shown.
+  - The export takes no revision. The manifest is the latest stored revision of each source at the time it is read.
+
 ### Changed: durable per-host port-scan claim (#474, Refs #392)
 
 - Migration `5021_asm_discovery_work_host_scan.sql` (downgrade-safe: yes; the next number after `5020`, ADR 0022 C10):

@@ -15,9 +15,7 @@ import {
 } from "@/lib/asm-api-inventory";
 import type { Me } from "@/lib/auth";
 import type { ChatMention } from "@/lib/chat-mentions";
-import { mockASMArtifact } from "@/lib/mock/asm";
 import { MOCK } from "@/lib/mock/enabled";
-import { mockHandle } from "@/lib/mock/handler";
 import { reportExportFilename, reportExportUrl } from "@/lib/report-export.mjs";
 import { signalRequest } from "@/lib/signal-account";
 import type {
@@ -161,7 +159,11 @@ function announceAccessFailure(kind: "forbidden_role" | "password_change_require
 }
 
 export async function http<T>(path: string, init?: RequestInit): Promise<T> {
-  if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
+  // The demo dataset (lib/mock) is loaded on demand: a static import would ship it on every route of the real build.
+  if (MOCK) {
+    const { mockHandle } = await import("@/lib/mock/handler");
+    return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
+  }
   const token = getToken();
   const r = await fetch(`/api${path}`, {
     ...init,
@@ -1028,6 +1030,7 @@ export const api = {
   asmArtifactBlob: async (runId: number, name: string) => {
     if (MOCK) {
       // The demo runs' synthetic files (lib/mock/asm.ts); anything else is not in the demo.
+      const { mockASMArtifact } = await import("@/lib/mock/asm");
       const text = mockASMArtifact(runId, name);
       if (text === undefined) throw new Error("ASM files are not available in the demo");
       return { blob: new Blob([text], { type: "application/octet-stream" }), truncated: false };
