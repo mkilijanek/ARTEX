@@ -3,12 +3,14 @@ import {
   emptyForm,
   deleteWarning,
   enableFailure,
+  formatOutcomeCounts,
   formatWhen,
   formFromSchedule,
   formToPayload,
   inventoryProblem,
   outOfWindowLabel,
   parseChanges,
+  parseCoverage,
   parseStartRun,
   parseStatuses,
   previewText,
@@ -285,4 +287,71 @@ test("formatWhen shows the schedule's zone, or UTC named, never the browser's", 
   }
   assert.equal(formatWhen(null, "UTC"), "-");
   assert.equal(formatWhen("not a date", "UTC"), "not a date");
+});
+
+// coverage.json (#379): the counts per outcome, overall and per check, in the fixed outcome order.
+const coverageDoc = {
+  schema: "asm-coverage/1",
+  run_id: 7,
+  coverage_version: 1,
+  available: true,
+  coverage_error: "",
+  entries_total: 3,
+  attempts_retained: 4,
+  attempts_truncated: 0,
+  totals: { ok: 1, failed: 1, empty: 1 },
+  checks: [
+    { check: "dns_resolve", totals: { ok: 1, failed: 1 } },
+    { check: "port_scan", totals: { empty: 1 } },
+  ],
+  truncated: false,
+  entries_omitted: 0,
+  entries: [],
+};
+
+test("parseCoverage reads the counts in the fixed outcome order", () => {
+  const v = parseCoverage(JSON.stringify(coverageDoc));
+  assert.ok(v);
+  assert.equal(v.available, true);
+  assert.equal(v.entriesTotal, 3);
+  assert.equal(formatOutcomeCounts(v.totals), "failed 1, ok 1, empty 1");
+  assert.deepEqual(
+    v.checks.map((c) => `${c.check}: ${formatOutcomeCounts(c.counts)}`),
+    ["dns_resolve: failed 1, ok 1", "port_scan: empty 1"],
+  );
+  assert.equal(formatOutcomeCounts([]), "none");
+});
+
+test("parseCoverage keeps a truncated document's exact counts and its omitted count", () => {
+  const v = parseCoverage(JSON.stringify({ ...coverageDoc, truncated: true, entries_omitted: 2 }));
+  assert.ok(v);
+  assert.equal(v.truncated, true);
+  assert.equal(v.entriesOmitted, 2);
+  assert.equal(formatOutcomeCounts(v.totals), "failed 1, ok 1, empty 1");
+});
+
+test("parseCoverage reports an unavailable manifest without counts", () => {
+  const v = parseCoverage(
+    JSON.stringify({
+      ...coverageDoc,
+      available: false,
+      coverage_error: "coverage_missing",
+      totals: null,
+      checks: null,
+    }),
+  );
+  assert.ok(v);
+  assert.equal(v.available, false);
+  assert.equal(v.coverageError, "coverage_missing");
+  assert.deepEqual(v.totals, []);
+  assert.deepEqual(v.checks, []);
+});
+
+test("parseCoverage refuses other documents", () => {
+  assert.equal(parseCoverage("{"), null); // a cut file
+  assert.equal(parseCoverage("[]"), null);
+  assert.equal(parseCoverage(JSON.stringify({ ...coverageDoc, schema: "asm-coverage/2" })), null);
+  assert.equal(parseCoverage(JSON.stringify({ ...coverageDoc, totals: { ok: -1 } })), null);
+  assert.equal(parseCoverage(JSON.stringify({ ...coverageDoc, checks: "x" })), null);
+  assert.equal(parseCoverage(JSON.stringify({ ...coverageDoc, entries_total: "3" })), null);
 });

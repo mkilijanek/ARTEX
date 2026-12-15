@@ -55,12 +55,14 @@ export interface ASMArtifact {
 }
 
 // The stored files of a run (db.ASMArtifactNames), in the order the ADR lists them. baseline.json is a download-only view.
+// coverage.json (#379) is the run's coverage manifest; a run created before coverage support has none.
 export const ASM_ARTIFACT_NAMES = [
   "actions.log",
   "assets.json",
   "findings.json",
   "changes.json",
   "summary.md",
+  "coverage.json",
 ] as const;
 export type ASMArtifactName = (typeof ASM_ARTIFACT_NAMES)[number];
 
@@ -589,6 +591,114 @@ export function parseChanges(text: string): ASMChangesView | null {
   if (rows.length === 0) return null;
   const coverageError = typeof o.coverage_error === "string" ? o.coverage_error : "";
   return { initial: o.initial === true, complete: o.complete === true, coverageError, rows };
+}
+
+// The coverage outcomes in the server's precedence order (asm.CoverageOutcomes), the fixed order of every count list.
+export const ASM_COVERAGE_OUTCOMES = [
+  "failed",
+  "timeout",
+  "interrupted",
+  "budget_exhausted",
+  "out_of_scope",
+  "partial",
+  "ok",
+  "empty",
+  "not_run",
+] as const;
+
+export interface ASMOutcomeCount {
+  outcome: string;
+  count: number;
+}
+
+export interface ASMCoverageView {
+  version: number;
+  // available is false when the run's coverage manifest could not be read: there are no counts then, never zeros.
+  available: boolean;
+  coverageError: string;
+  entriesTotal: number;
+  attemptsRetained: number;
+  attemptsTruncated: number;
+  // truncated: the entries list was cut at the file's cap; the counts below are still exact.
+  truncated: boolean;
+  entriesOmitted: number;
+  totals: ASMOutcomeCount[];
+  checks: { check: string; counts: ASMOutcomeCount[] }[];
+}
+
+function outcomeCounts(v: unknown): ASMOutcomeCount[] | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const o = v as Record<string, unknown>;
+  const out: ASMOutcomeCount[] = [];
+  for (const outcome of ASM_COVERAGE_OUTCOMES) {
+    const n = o[outcome];
+    if (n === undefined) continue;
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 0) return null;
+    if (n > 0) out.push({ outcome, count: n });
+  }
+  return out;
+}
+
+function count(v: unknown): number | null {
+  return typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null;
+}
+
+// parseCoverage reads the text of coverage.json (schema asm-coverage/1) for the rendered coverage summary: the counts
+// per effective outcome, overall and per check. It returns null when the text is not that document; the caller then
+// shows the raw text.
+export function parseCoverage(text: string): ASMCoverageView | null {
+  let doc: unknown;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return null;
+  const o = doc as Record<string, unknown>;
+  if (o.schema !== "asm-coverage/1" || typeof o.available !== "boolean") return null;
+  const version = count(o.coverage_version);
+  const entriesTotal = count(o.entries_total);
+  const attemptsRetained = count(o.attempts_retained);
+  const attemptsTruncated = count(o.attempts_truncated);
+  const entriesOmitted = count(o.entries_omitted);
+  if (
+    version === null ||
+    entriesTotal === null ||
+    attemptsRetained === null ||
+    attemptsTruncated === null ||
+    entriesOmitted === null
+  ) {
+    return null;
+  }
+  const view: ASMCoverageView = {
+    version,
+    available: o.available,
+    coverageError: typeof o.coverage_error === "string" ? o.coverage_error : "",
+    entriesTotal,
+    attemptsRetained,
+    attemptsTruncated,
+    truncated: o.truncated === true,
+    entriesOmitted,
+    totals: [],
+    checks: [],
+  };
+  if (!view.available) return view;
+  const totals = outcomeCounts(o.totals);
+  if (!totals || !Array.isArray(o.checks)) return null;
+  view.totals = totals;
+  for (const c of o.checks) {
+    if (!c || typeof c !== "object") return null;
+    const r = c as Record<string, unknown>;
+    const counts = outcomeCounts(r.totals);
+    if (typeof r.check !== "string" || !counts) return null;
+    view.checks.push({ check: r.check, counts });
+  }
+  return view;
+}
+
+// formatOutcomeCounts lists counts as "failed 1, ok 3"; "none" for an empty list.
+export function formatOutcomeCounts(counts: ASMOutcomeCount[]): string {
+  return counts.length === 0 ? "none" : counts.map((c) => `${c.outcome} ${c.count}`).join(", ");
 }
 
 // previewText cuts a long artifact for display; truncated says the view is not the whole file.

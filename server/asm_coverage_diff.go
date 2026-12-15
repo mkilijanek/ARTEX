@@ -62,11 +62,13 @@ func (s *Server) asmNotePortScan(ctx context.Context, ses *asmSession, host stri
 	buf.notePortScan(host, ports, stopped)
 }
 
-// asmCoverageOptions sets the coverage fields of opts for run. buf is the run's buffer, locked by the caller.
-func (s *Server) asmCoverageOptions(ctx context.Context, run *db.ASMRun, buf *asmRunBuf, opts *asm.DiffOptions) {
+// asmCoverageOptions sets the coverage fields of opts for run. buf is the run's buffer, locked by the caller. It returns
+// the run's coverage version and the manifest it read (nil for a historical run or when the manifest cannot be read),
+// so coverage.json and summary.md describe the very manifest the diff used.
+func (s *Server) asmCoverageOptions(ctx context.Context, run *db.ASMRun, buf *asmRunBuf, opts *asm.DiffOptions) (int, *asm.CoverageManifest) {
 	v := s.asmCoverageVersion(ctx, run)
 	if v == 0 {
-		return
+		return 0, nil
 	}
 	opts.CoverageVersion = v
 	opts.ScannedPorts = buf.scannedPortsLocked()
@@ -74,6 +76,7 @@ func (s *Server) asmCoverageOptions(ctx context.Context, run *db.ASMRun, buf *as
 	switch {
 	case err != nil:
 		log.Printf("[asm] run=%d coverage manifest: %v; the diff fails closed (%s)", run.ID, err, asm.CoverageMissing)
+		return v, nil
 	case len(m.Entries) == 0:
 		log.Printf("[asm] run=%d coverage manifest has no entry; the diff fails closed (%s)", run.ID, asm.CoverageMissing)
 	default:
@@ -86,6 +89,83 @@ func (s *Server) asmCoverageOptions(ctx context.Context, run *db.ASMRun, buf *as
 	} else if len(t) > 0 {
 		opts.EndpointTargets = t
 	}
+	return v, &m
+}
+
+// asmCoverageReport is the published coverage of a run (#379): coverage.json and the counts of summary.md's coverage
+// section. Version 0 is a historical run: no file, and the summary says coverage was not recorded.
+type asmCoverageReport struct {
+	Version int
+	Summary asm.CoverageSummary
+	File    []byte // coverage.json; nil for version 0
+}
+
+// asmCoverageReportOf builds the coverage report of run runID with coverage version v from the manifest m (nil when it
+// could not be read). coverageErr is the run's coverage error ("" or asm.CoverageMissing); an unreadable or empty
+// manifest is coverage_missing whatever the caller says. The file is bounded by the cap of coverage.json.
+func asmCoverageReportOf(runID int64, v int, m *asm.CoverageManifest, coverageErr string) (*asmCoverageReport, error) {
+	if v == 0 {
+		return &asmCoverageReport{}, nil
+	}
+	if m == nil || len(m.Entries) == 0 {
+		coverageErr = asm.CoverageMissing
+	}
+	sum, err := asm.SummarizeCoverage(m, coverageErr)
+	if err != nil {
+		return nil, err
+	}
+	file, err := asm.MarshalCoverageArtifact(runID, v, m, coverageErr, db.ASMJSONArtifactMaxBytes)
+	if err != nil {
+		return nil, err
+	}
+	return &asmCoverageReport{Version: v, Summary: sum, File: file}, nil
+}
+
+// asmSummaryCoverageCounts writes summary.md's coverage section: the entries per effective outcome, overall and per
+// check (at most 50 checks), from the same counts as coverage.json. A historical run says coverage was not recorded;
+// an unreadable manifest is reported unavailable, never as zero counts. Nothing for a nil report.
+func asmSummaryCoverageCounts(b *strings.Builder, rep *asmCoverageReport) {
+	if rep == nil {
+		return
+	}
+	b.WriteString("## Coverage\n\n")
+	if rep.Version == 0 {
+		b.WriteString("- Coverage not recorded (legacy run): the run was created before coverage support and has no coverage.json\n\n")
+		return
+	}
+	sum := rep.Summary
+	if sum.CoverageError != "" {
+		fmt.Fprintf(b, "- Coverage error: %s\n", sum.CoverageError)
+	}
+	if !sum.Available {
+		b.WriteString("- Coverage manifest unavailable: it could not be read, so no counts are reported\n\n")
+		return
+	}
+	fmt.Fprintf(b, "- Checked pairs (check, target): %d; attempts retained %d, beyond the cap %d (coverage.json lists them)\n",
+		sum.EntriesTotal, sum.AttemptsRetained, sum.AttemptsTruncated)
+	fmt.Fprintf(b, "- All checks: %s\n", asmOutcomeCounts(sum.Totals))
+	for i, c := range sum.Checks {
+		if i == 50 {
+			fmt.Fprintf(b, "- ... %d more checks (coverage.json lists them all)\n", len(sum.Checks)-50)
+			break
+		}
+		fmt.Fprintf(b, "- %s: %s\n", c.Check, asmOutcomeCounts(c.Totals))
+	}
+	b.WriteString("\n")
+}
+
+// asmOutcomeCounts lists the non-zero counts in the fixed outcome order (asm.CoverageOutcomes), "none" when all are 0.
+func asmOutcomeCounts(t map[asm.CoverageOutcome]int) string {
+	var parts []string
+	for _, o := range asm.CoverageOutcomes {
+		if n := t[o]; n > 0 {
+			parts = append(parts, fmt.Sprintf("%s %d", o, n))
+		}
+	}
+	if len(parts) == 0 {
+		return "none"
+	}
+	return strings.Join(parts, ", ")
 }
 
 // asmSummaryCoverage writes the coverage lines of summary.md's header: nothing for a legacy run.
