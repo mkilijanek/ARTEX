@@ -48,8 +48,9 @@ func TestAPIOpenAPI31Projection(t *testing.T) {
 	if _, ok := responses["200"]; !ok {
 		t.Fatal("known response missing")
 	}
-	if len(got.Omissions) != 1 || got.Omissions[0].Reason != "nested_schema_projection_pending" {
-		t.Fatal("missing explicit schema omission")
+	// The nested body record without claims is an unknown placeholder with its omission (#511).
+	if len(got.Omissions) != 1 || got.Omissions[0].Reason != "nested_schema_type_unknown" {
+		t.Fatalf("missing explicit schema omission: %+v", got.Omissions)
 	}
 	if strings.Contains(string(got.Document), "\"type\":\"string\"") {
 		t.Fatal("invented schema type")
