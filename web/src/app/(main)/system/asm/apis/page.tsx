@@ -55,18 +55,22 @@ import {
   groupParameters,
   type InventoryError,
   inventoryError,
+  isAbortError,
   isDigestId,
   isServiceId,
   type LoadedList,
+  latestRead,
   loadedOf,
   mergeRelationships,
   nestFields,
   OPENAPI_OMISSIONS_SHOWN,
   OPENAPI_PICK_ORIGIN,
   type OpenAPIOmissionList,
-  type OpenAPIOmissionManifest,
+  type OpenAPIOmissionResult,
   type OriginBranch,
   type OriginChoice,
+  openAPIOmissionScope,
+  openAPIOmissionScopeLabel,
   operationHref,
   operationKey,
   operationKindLabel,
@@ -408,10 +412,19 @@ function OpenAPIOriginExport({
   );
 }
 
+type OmissionView =
+  | { kind: "idle" | "busy" | "cancelled" }
+  | OpenAPIOmissionResult
+  | { kind: "error"; error: ExportError };
+
 // OpenAPIOmissions shows, on request, the omission manifest of the OpenAPI 3.1 document of one origin of a selection: the
 // projection's own omissions and the records left out before it (export_omissions), at most OPENAPI_OMISSIONS_SHOWN of
-// each, as text. It reads the document again (the download is saved as opaque bytes and never parsed for display); a
-// document without a readable manifest says so, never "no omissions".
+// each, as text. It reads the document again (the download is saved as opaque bytes and never parsed for display).
+//
+// What it shows belongs to one exact scope (openAPIOmissionScope: schedule, selection, origin): the same component stays
+// mounted while the tree focus moves, so a change of scope cancels the read in flight and drops what was shown, and a
+// response that arrives for an earlier scope or an earlier request is ignored. A document that states another scope is not
+// shown; one without a readable manifest says so, never "no omissions"; a cancelled read is no failure.
 function OpenAPIOmissions({
   scheduleId,
   sel,
@@ -423,54 +436,99 @@ function OpenAPIOmissions({
   originId: string;
   what: string;
 }) {
-  const [state, setState] = React.useState<
-    | { kind: "idle" | "busy" }
-    | { kind: "ready"; manifest: OpenAPIOmissionManifest | null }
-    | { kind: "error"; error: ExportError }
-  >({ kind: "idle" });
+  const scope = openAPIOmissionScope(scheduleId, sel, originId);
+  const key = scope ? scope.key : null;
+  const [state, setState] = React.useState<{ key: string | null; view: OmissionView }>({
+    key,
+    view: { kind: "idle" },
+  });
+  const [reads] = React.useState(latestRead);
+  // A new scope, or leaving the page, cancels the read in flight: its answer is never shown.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: key is the scope; its change must run the cleanup.
+  React.useEffect(() => () => reads.cancel(), [key, reads]);
+  const view: OmissionView = state.key === key ? state.view : { kind: "idle" };
+  const cancel = () => {
+    reads.cancel();
+    setState({ key, view: { kind: "cancelled" } });
+  };
   const load = async () => {
-    setState({ kind: "busy" });
+    const read = reads.begin();
+    setState({ key, view: { kind: "busy" } });
+    let next: OmissionView;
     try {
-      const manifest = await fetchOpenAPIOmissions((p) => http<unknown>(p), scheduleId, sel, originId);
-      setState({ kind: "ready", manifest });
+      next = await fetchOpenAPIOmissions((p) => http<unknown>(p, { signal: read.signal }), scope);
     } catch (e) {
-      setState({ kind: "error", error: exportError(e) });
+      next = isAbortError(e) ? { kind: "cancelled" } : { kind: "error", error: exportError(e) };
     }
+    read.done();
+    // An answer for an earlier request or another scope, or one cancelled meanwhile, is dropped.
+    if (read.current()) setState({ key, view: next });
   };
   return (
     <div className="space-y-1" data-testid="openapi-omissions">
-      <Button
-        size="sm"
-        variant="ghost"
-        disabled={state.kind === "busy"}
-        aria-label={`Omission manifest of the OpenAPI 3.1 of ${what}`}
-        onClick={() => void load()}
-      >
-        Omission manifest
-      </Button>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={view.kind === "busy"}
+          aria-label={`Omission manifest of the OpenAPI 3.1 of ${what}`}
+          onClick={() => void load()}
+        >
+          Omission manifest
+        </Button>
+        {view.kind === "busy" ? (
+          <Button size="sm" variant="ghost" onClick={cancel}>
+            Cancel
+          </Button>
+        ) : null}
+      </div>
       <div aria-live="polite" className="space-y-1 text-xs">
-        {state.kind === "error" ? (
-          <Alert variant="destructive">
-            <AlertTitle>{state.error.title}</AlertTitle>
-            <AlertDescription>{state.error.message}</AlertDescription>
+        {view.kind === "busy" ? <p className="text-muted-foreground">Reading the omission manifest…</p> : null}
+        {view.kind === "cancelled" ? (
+          <p className="text-muted-foreground">Omission manifest not read: the request was cancelled.</p>
+        ) : null}
+        {view.kind === "error" ? (
+          // The default variant: the destructive one's description is 4.49:1 on a card, under WCAG AA.
+          <Alert>
+            <AlertTitle>{view.error.title}</AlertTitle>
+            <AlertDescription>{view.error.message}</AlertDescription>
           </Alert>
         ) : null}
-        {state.kind === "ready" && state.manifest === null ? (
+        {view.kind === "invalid_selection" ? (
           <p className="text-amber-700 dark:text-amber-300">
-            Omission manifest unavailable: the document carries no readable x-artex-inventory omission lists.
+            Omission manifest unavailable: the selection or the origin is not a valid export scope, so nothing was read.
           </p>
         ) : null}
-        {state.kind === "ready" && state.manifest !== null ? (
+        {view.kind === "missing" ? (
+          <p className="text-amber-700 dark:text-amber-300">
+            Omission manifest unavailable: the document of {openAPIOmissionScopeLabel(view.scope)} carries no readable
+            x-artex-inventory omission lists. That is not &quot;no omissions&quot;.
+          </p>
+        ) : null}
+        {view.kind === "scope_mismatch" ? (
+          <p className="text-amber-700 dark:text-amber-300">
+            Omission manifest not shown: the document does not state the scope it was requested for (
+            {openAPIOmissionScopeLabel(view.scope)}).
+          </p>
+        ) : null}
+        {view.kind === "manifest" ? (
           <>
+            <p className="text-muted-foreground">
+              Read for {openAPIOmissionScopeLabel(view.scope)}: the latest stored revision of each source when it was
+              read.
+            </p>
             <OmissionList
               title="Not representable in OpenAPI (x-artex-inventory.omissions)"
-              list={state.manifest.projection}
+              list={view.manifest.projection}
             />
             <OmissionList
               title="Left out before the projection (x-artex-inventory.export_omissions)"
-              list={state.manifest.exported}
+              list={view.manifest.exported}
             />
-            <p className="text-muted-foreground">Every record stays in the canonical JSON export.</p>
+            <p className="text-muted-foreground">
+              Every record stays in the canonical JSON export. These are records this export left out or whose stored
+              claims it withheld, not gaps in scan coverage (coverage is reported on its own).
+            </p>
           </>
         ) : null}
       </div>

@@ -22,9 +22,13 @@ import {
   graphJSONTruncated,
   groupParameters,
   inventoryError,
+  isAbortError,
+  latestRead,
   loadedOf,
   OMISSION_UNREADABLE,
   OPENAPI_OMISSIONS_SHOWN,
+  openAPIOmissionScope,
+  openAPIOmissionScopeLabel,
   operationKey,
   operationOpenAPIOrigin,
   originKey,
@@ -44,6 +48,7 @@ import {
   parseService,
   parseSource,
   provenance,
+  readOpenAPIOmissions,
   revisionCoverage,
   scheduleIdParam,
   serviceKey,
@@ -1069,15 +1074,191 @@ test("parseOpenAPIOmissions reads both lists, bounded, and never echoes a value 
     assert.equal(parseOpenAPIOmissions(bad), null);
 });
 
-test("fetchOpenAPIOmissions reads the document of the selection's origin and refuses an invalid selection", async () => {
+// The x-artex-inventory of a document of scope s (the server echoes schedule_id, selection and origin_id).
+const scopedDoc = (s, extra = {}) => ({
+  "x-artex-inventory": {
+    schedule_id: s.schedule,
+    selection: s.sel.kind === "schedule" ? {} : { [s.sel.kind]: s.sel.id },
+    origin_id: s.origin,
+    omissions: [],
+    export_omissions: [],
+    ...extra,
+  },
+});
+const EMPTY_MANIFEST = { projection: { entries: [], total: 0 }, exported: { entries: [], total: 0 } };
+
+test("fetchOpenAPIOmissions reads the document of the exact scope and refuses an invalid selection", async () => {
   const paths = [];
+  const scope = openAPIOmissionScope(7, { kind: "service", id: "svc-1" }, ORIGIN);
   const get = async (p) => {
     paths.push(p);
-    return { "x-artex-inventory": { omissions: [], export_omissions: [] } };
+    return scopedDoc(scope);
   };
-  const m = await fetchOpenAPIOmissions(get, 7, { kind: "service", id: "svc-1" }, ORIGIN);
-  assert.deepEqual(m, { projection: { entries: [], total: 0 }, exported: { entries: [], total: 0 } });
-  assert.deepEqual(paths, [`/asm/schedules/7/api-inventory/openapi.json?service=svc-1&origin=${ORIGIN}`]);
-  assert.equal(await fetchOpenAPIOmissions(get, 7, { kind: "schedule" }, "not-a-digest"), null);
+  assert.equal(scope.key, `/asm/schedules/7/api-inventory/openapi.json?service=svc-1&origin=${ORIGIN}`);
+  assert.deepEqual(await fetchOpenAPIOmissions(get, scope), { kind: "manifest", scope, manifest: EMPTY_MANIFEST });
+  assert.deepEqual(paths, [scope.key]);
+  // No valid scope: nothing is read, and it is its own outcome (not "manifest missing").
+  for (const [sched, sel, origin] of [
+    [7, { kind: "schedule" }, "not-a-digest"],
+    [0, { kind: "schedule" }, ORIGIN],
+    [7, { kind: "service", id: "<img src=x>" }, ORIGIN],
+    [7, { kind: "operation", id: "../x" }, ORIGIN],
+    [7, null, ORIGIN],
+    [7, { kind: "schedule" }, null],
+  ]) {
+    const s = openAPIOmissionScope(sched, sel, origin);
+    assert.equal(s, null);
+    assert.deepEqual(await fetchOpenAPIOmissions(get, s), { kind: "invalid_selection" });
+  }
   assert.equal(paths.length, 1);
+  // A failed read rejects as the reader does (the view maps it to a typed error); a cancelled one is an AbortError.
+  const boom = Object.assign(new Error("x"), { status: 503 });
+  await assert.rejects(
+    fetchOpenAPIOmissions(async () => {
+      throw boom;
+    }, scope),
+    (e) => e === boom && exportError(e).title === "Export timed out" && !isAbortError(e),
+  );
+  const ctl = new AbortController();
+  ctl.abort();
+  await assert.rejects(
+    fetchOpenAPIOmissions(async () => {
+      ctl.signal.throwIfAborted();
+    }, scope),
+    (e) => isAbortError(e),
+  );
+  assert.equal(isAbortError(Object.assign(new Error("x"), { name: "AbortError" })), true);
+  assert.equal(isAbortError({ name: "AbortError" }), true);
+  for (const e of [new Error("AbortError"), null, "AbortError", { name: "TypeError" }])
+    assert.equal(isAbortError(e), false);
+});
+
+// #512 review: a manifest is shown only for the exact scope it was requested for (schedule, selection, origin).
+test("readOpenAPIOmissions shows a manifest only under the scope it was requested for", () => {
+  const scopes = [
+    openAPIOmissionScope(7, { kind: "schedule" }, ORIGIN),
+    openAPIOmissionScope(7, { kind: "service", id: "svc-1" }, ORIGIN),
+    openAPIOmissionScope(7, { kind: "operation", id: OP1 }, ORIGIN),
+  ];
+  for (const s of scopes) {
+    assert.deepEqual(readOpenAPIOmissions(scopedDoc(s), s), { kind: "manifest", scope: s, manifest: EMPTY_MANIFEST });
+    // Another schedule, origin or selection, or none stated: never shown, whatever manifest the document carries.
+    for (const wrong of [
+      { schedule_id: 8 },
+      { schedule_id: "7" },
+      { origin_id: OP2 },
+      { origin_id: undefined },
+      { selection: { service: "svc-2" } },
+      { selection: { operation: OP2 } },
+      { selection: { service: "svc-1", operation: OP1 } },
+      { selection: [] },
+      { selection: undefined },
+      ...(s.sel.kind === "schedule" ? [{ selection: { service: "svc-1" } }] : [{ selection: {} }]),
+    ]) {
+      const doc = scopedDoc(s, wrong);
+      assert.deepEqual(readOpenAPIOmissions(doc, s), { kind: "scope_mismatch", scope: s }, JSON.stringify(wrong));
+    }
+    // A scope that matches but no readable lists: missing, never an empty manifest.
+    assert.deepEqual(readOpenAPIOmissions(scopedDoc(s, { export_omissions: undefined }), s), {
+      kind: "missing",
+      scope: s,
+    });
+    assert.deepEqual(readOpenAPIOmissions(scopedDoc(s, { omissions: "x" }), s), { kind: "missing", scope: s });
+    assert.deepEqual(readOpenAPIOmissions({ openapi: "3.1.0" }, s), { kind: "missing", scope: s });
+    assert.deepEqual(readOpenAPIOmissions(null, s), { kind: "missing", scope: s });
+  }
+  // A cut manifest keeps its whole count; the rest is said, not dropped.
+  const s = scopes[0];
+  const many = Array.from({ length: OPENAPI_OMISSIONS_SHOWN + 3 }, () => ({
+    entity: "parameter_schema",
+    id: OP3,
+    reason: "schema_claim_invalid",
+  }));
+  const r = readOpenAPIOmissions(scopedDoc(s, { export_omissions: many }), s);
+  assert.equal(r.kind, "manifest");
+  assert.equal(r.manifest.exported.entries.length, OPENAPI_OMISSIONS_SHOWN);
+  assert.equal(r.manifest.exported.total, OPENAPI_OMISSIONS_SHOWN + 3);
+});
+
+test("openAPIOmissionScopeLabel names a scope by its validated parts only", () => {
+  assert.equal(
+    openAPIOmissionScopeLabel(openAPIOmissionScope(7, { kind: "schedule" }, ORIGIN)),
+    `schedule 7, whole schedule, origin ${ORIGIN.slice(0, 16)}`,
+  );
+  assert.equal(
+    openAPIOmissionScopeLabel(openAPIOmissionScope(7, { kind: "service", id: "svc-1" }, ORIGIN)),
+    `schedule 7, service svc-1, origin ${ORIGIN.slice(0, 16)}`,
+  );
+  assert.equal(
+    openAPIOmissionScopeLabel(openAPIOmissionScope(7, { kind: "operation", id: OP1 }, ORIGIN)),
+    `schedule 7, operation ${OP1}, origin ${ORIGIN.slice(0, 16)}`,
+  );
+});
+
+test("readOpenAPIOmissions checks the scope before the lists", () => {
+  const s = openAPIOmissionScope(7, { kind: "service", id: "svc-1" }, ORIGIN);
+  // Another scope without lists: a scope mismatch, never "missing" under the requested scope.
+  const other = scopedDoc(openAPIOmissionScope(8, { kind: "service", id: "svc-1" }, ORIGIN), {
+    omissions: undefined,
+    export_omissions: undefined,
+  });
+  assert.deepEqual(readOpenAPIOmissions(other, s), { kind: "scope_mismatch", scope: s });
+  assert.deepEqual(readOpenAPIOmissions({ "x-artex-inventory": [] }, s), { kind: "missing", scope: s });
+});
+
+// #512 review: stale answers and cancellation of the manifest read (the view's guard).
+test("latestRead drops an answer superseded by a later read, a change of scope or a cancel", () => {
+  const reads = latestRead();
+  // A later read supersedes an earlier one: the earlier is aborted and never applied.
+  const a = reads.begin();
+  const b = reads.begin();
+  assert.equal(a.signal.aborted, true);
+  assert.equal(a.current(), false);
+  assert.equal(b.current(), true);
+  b.done();
+  assert.equal(b.current(), true); // done only releases the controller; the answer still applies
+  // A change of scope (the view's effect cleanup) or the Cancel button: the read in flight is aborted and stale.
+  const c = reads.begin();
+  reads.cancel();
+  assert.equal(c.signal.aborted, true);
+  assert.equal(c.current(), false);
+  assert.equal(b.current(), false);
+  // A read begun after the cancel is current again; a late done of an earlier read does not release it.
+  const d = reads.begin();
+  c.done();
+  assert.equal(d.current(), true);
+  assert.equal(d.signal.aborted, false);
+  reads.cancel();
+  assert.equal(d.signal.aborted, true);
+  // An answer whose signal was aborted is never applied, even if nothing else began.
+  const e = reads.begin();
+  reads.cancel();
+  e.done();
+  assert.equal(e.current(), false);
+});
+
+test("a late answer of a superseded manifest read is dropped even when the reader ignores the abort", async () => {
+  const reads = latestRead();
+  const s1 = openAPIOmissionScope(7, { kind: "service", id: "svc-1" }, ORIGIN);
+  const s2 = openAPIOmissionScope(7, { kind: "service", id: "svc-2" }, ORIGIN);
+  const applied = [];
+  let release;
+  const slow = new Promise((r) => {
+    release = r;
+  });
+  const run = async (scope, get) => {
+    const read = reads.begin();
+    const r = await fetchOpenAPIOmissions(get, scope);
+    read.done();
+    if (read.current()) applied.push(r.scope.key);
+  };
+  const first = run(s1, async () => {
+    await slow; // ignores the abort signal, as the mock reader does
+    return scopedDoc(s1);
+  });
+  reads.cancel(); // the scope changes
+  await run(s2, async () => scopedDoc(s2));
+  release();
+  await first;
+  assert.deepEqual(applied, [s2.key]);
 });
