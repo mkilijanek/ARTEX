@@ -70,7 +70,7 @@ func TestMigrationASMInventoryCatalogLinesAreOwned(t *testing.T) {
 func TestMigrationASMInventoryOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "asminvolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{assetInventoryMigration: nil, runCoverageMigration: nil, discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, indexOrderMigration: nil})
+	older := migrationSet(t, fstest.MapFS{assetInventoryMigration: nil, runCoverageMigration: nil, discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil, indexOrderMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5015", assetInventoryMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
@@ -179,7 +179,7 @@ func TestMigrationASMInventoryDropRecipeIsGuardedAndReversible(t *testing.T) {
 // empty, the old data is untouched and usable (a new observation can name the old run), and a second start changes nothing.
 func TestMigrationASMInventoryUpgradeKeepsPriorSnapshotUsable(t *testing.T) {
 	tmp := migrationTemp(t, "asminvupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{assetInventoryMigration: nil, runCoverageMigration: nil, discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, indexOrderMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{assetInventoryMigration: nil, runCoverageMigration: nil, discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil, indexOrderMigration: nil}))
 	conn := tmp.Conn(t)
 	var sid, runID int64
 	if err := conn.QueryRow(`INSERT INTO asm_schedules(name, cron, window_start, window_end, scope, limits) VALUES ('prior', '0 3 * * *', '01:00', '05:00', '{}', '{}') RETURNING id`).Scan(&sid); err != nil {

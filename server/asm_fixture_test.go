@@ -104,6 +104,7 @@ type asmFXApp struct {
 	label   string
 	bodies  map[string][]byte
 	v2      atomic.Bool
+	docs    atomic.Int32 // declared API documents served (#464): 0 none (404, as before), 1 or 2 the document version
 	mu      sync.Mutex
 	reqs    []asmFXRequest
 	bigBody []byte
@@ -174,6 +175,9 @@ func (a *asmFXApp) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	h.Set("Set-Cookie", "sid="+asmFXCookie+"; HttpOnly")
 	const js = "application/json; charset=utf-8"
 	path := r.URL.EscapedPath()
+	if a.serveDoc(rw, host, path) {
+		return
+	}
 	switch host {
 	case asmFXHost("api"):
 		switch path {
@@ -237,6 +241,59 @@ func (a *asmFXApp) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	default:
 		a.write(rw, 404, "text/plain", []byte("unknown host"))
 	}
+}
+
+// asmFXDocSentinel marks every inert value of the declared document the fixture serves (#464); it carries the fixture
+// prefix, so asmFXSweep covers it.
+const asmFXDocSentinel = "FXSENT-DOC-3c90d2"
+
+// asmFXDeclaredDoc is the declared API document api.* serves at /openapi.json (#464). Its routes are never served and
+// must never be requested: GET /v1/declared/{itemId} and POST /v1/declared-admin. Version 2 retypes the response field
+// code (integer to string). The sentinel sits only in inert places (description, servers, example, default).
+func asmFXDeclaredDoc(version int32) []byte {
+	code := "integer"
+	if version == 2 {
+		code = "string"
+	}
+	return []byte(`{"openapi":"3.1.0",
+ "info":{"title":"fx-declared","version":"` + strconv.Itoa(int(version)) + `","description":"` + asmFXDocSentinel + `"},
+ "servers":[{"url":"http://` + asmFXHost("api") + `/?k=` + asmFXDocSentinel + `"}],
+ "paths":{
+  "/v1/declared/{itemId}":{"get":{"description":"` + asmFXDocSentinel + `",
+   "parameters":[{"name":"itemId","in":"path","required":true,"schema":{"type":"integer","example":"` + asmFXDocSentinel + `"}}],
+   "responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object","properties":{
+    "code":{"type":"` + code + `","default":"` + asmFXDocSentinel + `"}}}}}}}}},
+  "/v1/declared-admin":{"post":{"responses":{"204":{"description":"done"}}}}}}`)
+}
+
+// serveDoc answers the approved declared-metadata paths (#462) while docs is on: on api.*, /openapi.json is the
+// declared document, /swagger.json redirects out of scope and /v3/api-docs is malformed; on big.*, /openapi.json is
+// larger than the import's 2 MiB cap. Everything else is left to ServeHTTP (false).
+func (a *asmFXApp) serveDoc(rw http.ResponseWriter, host, path string) bool {
+	v := a.docs.Load()
+	if v == 0 {
+		return false
+	}
+	const js = "application/json"
+	switch {
+	case host == asmFXHost("api") && path == "/openapi.json":
+		a.write(rw, 200, js, asmFXDeclaredDoc(v))
+	case host == asmFXHost("api") && path == "/swagger.json":
+		rw.Header().Set("Location", "http://"+asmFXHost("out")+"/swagger.json")
+		a.write(rw, http.StatusFound, "text/html; charset=utf-8", []byte("moved"))
+	case host == asmFXHost("api") && path == "/v3/api-docs":
+		a.write(rw, 200, js, []byte(`{"openapi":"3.1.0","paths":{"/v1/broken":`))
+	case host == asmFXHost("big") && path == "/openapi.json":
+		body := make([]byte, 0, 2<<20+64)
+		body = append(body, `{"openapi":"3.1.0","info":{"title":"big","version":"1","description":"`...)
+		for len(body) < 2<<20+16 {
+			body = append(body, 'x')
+		}
+		a.write(rw, 200, js, append(body, `"},"paths":{}}`...))
+	default:
+		return false
+	}
+	return true
 }
 
 // asmFXResult is one tool call of a scripted run.

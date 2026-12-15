@@ -7,7 +7,7 @@
 -- raises, changing nothing, otherwise: restore the pre-upgrade dump then. Loss is limited to the recorded partial reasons
 -- (fixed tokens). The revision ledger keeps every row and digest (the reason is not in the digest), so a replay of a
 -- revision is still a no-op.
--- Order of the recipes on a database this release started: rollback-drop-5022.sql first, then rollback-drop-5020.sql, then rollback-drop-5019.sql, then rollback-drop-5018.sql, then rollback-drop-5017.sql, then rollback-drop-5016.sql,
+-- Order of the recipes on a database this release started: rollback-drop-5022.sql first, then rollback-drop-5021.sql, then rollback-drop-5020.sql, then rollback-drop-5019.sql, then rollback-drop-5018.sql, then rollback-drop-5017.sql, then rollback-drop-5016.sql,
 -- then rollback-drop-5015.sql (this file refuses while any of them is recorded), then this file, then rollback-drop-5013.sql, then
 -- rollback-drop-5012.sql, then rollback-drop-5011.sql, then rollback-drop-5010.sql, then rollback-drop-5009.sql, then
 -- rollback-drop-5008.sql, then rollback-drop-5007.sql, then rollback-drop-5006.sql, then rollback-drop-5005.sql, then

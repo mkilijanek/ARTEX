@@ -45,7 +45,7 @@ func dropDiscoveryWorkMigrationIfRecorded(t *testing.T, d *DB) {
 func TestMigrationASMDiscoveryWorkOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "discworkolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, indexOrderMigration: nil})
+	older := migrationSet(t, fstest.MapFS{discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil, indexOrderMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5017", discoveryWorkMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
@@ -158,7 +158,7 @@ func TestMigrationASMDiscoveryWorkDropRecipeIsGuardedAndReversible(t *testing.T)
 // enqueued for their runs, and a second start changes nothing.
 func TestMigrationASMDiscoveryWorkUpgradeKeepsRuns(t *testing.T) {
 	tmp := migrationTemp(t, "discworkupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, indexOrderMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil, indexOrderMigration: nil}))
 	conn := tmp.Conn(t)
 	for _, tbl := range discoveryWorkTables {
 		if migrationTableExists(t, conn, tbl) {

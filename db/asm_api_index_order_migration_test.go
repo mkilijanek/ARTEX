@@ -13,8 +13,8 @@ import (
 
 // Migration 5022 (the index of asm_api_parameter_observations reordered so that the claims foreign key check cannot pick
 // it, issue #501) and its guarded drop recipe testdata/upgrade/rollback-drop-5022.sql. A database this release started
-// has 5022 as its newest fork migration, so the recipes of every earlier migration (5020 first) refuse it until 5022 is
-// dropped. 5021 is taken by #481 (ADR 0022 C10); on this base the ledger goes from 5020 to 5022.
+// has 5022 as its newest fork migration, so the recipes of every earlier migration (5021 first) refuse it until 5022 is
+// dropped. 5022 is the next number after 5021 (ADR 0022 C10).
 
 const (
 	indexOrderMigration        = "5022_asm_api_parameter_observation_index_order.sql"
@@ -118,7 +118,7 @@ func TestMigrationAPIIndexOrderOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	requireEmbeddedLedger(t, readLedger(t, conn))
 }
 
-// The guarded drop restores the schema of 5020 (the 5018 index back, the 5022 index gone) and removes the ledger row,
+// The guarded drop restores the schema of 5021 (the 5018 index back, the 5022 index gone) and removes the ledger row,
 // only when 5022 is the newest fork migration under its shipped name; every row of the API inventory stays; every
 // earlier recipe refuses until it ran; the next start applies it again.
 func TestMigrationAPIIndexOrderDropRecipeIsGuardedAndReversible(t *testing.T) {
@@ -165,6 +165,7 @@ func TestMigrationAPIIndexOrderDropRecipeIsGuardedAndReversible(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	requireGuardRefusal(t, "the 5021 recipe before 5022", rollbackRunScript(t, d.DB, rollbackDropHostScanFile), "5021 is not the newest fork migration")
 	requireGuardRefusal(t, "the 5020 recipe before 5022", rollbackRunScript(t, d.DB, rollbackDropLegacyImportFile), "5020 is not the newest fork migration")
 	requireGuardRefusal(t, "the 5019 recipe before 5022", rollbackRunScript(t, d.DB, rollbackDropOperationClaimsFile), "5019 is not the newest fork migration")
 	requireGuardRefusal(t, "the 5018 recipe before 5022", rollbackRunScript(t, d.DB, rollbackDropPruneIndexFile), "5018 is not the newest fork migration")
@@ -182,8 +183,8 @@ func TestMigrationAPIIndexOrderDropRecipeIsGuardedAndReversible(t *testing.T) {
 	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5022`).Scan(&n); err != nil || n != 0 {
 		t.Errorf("the ledger row of 5022 is still there (%d, %v)", n, err)
 	}
-	if got := ledgerVersions(readLedger(t, d.DB)); got[len(got)-1] != 5020 {
-		t.Errorf("the ledger after the recipe ends with %d, want 5020", got[len(got)-1])
+	if got := ledgerVersions(readLedger(t, d.DB)); got[len(got)-1] != 5021 {
+		t.Errorf("the ledger after the recipe ends with %d, want 5021", got[len(got)-1])
 	}
 	if granted, waiting, err := dbtest.AtomicAdvisoryLocks(ctx, d.DB, schemaMigrationLockKey); err != nil || granted != 0 || waiting != 0 {
 		t.Errorf("after the recipe: %d granted and %d waiting locks (err %v), want 0 and 0", granted, waiting, err)
@@ -191,9 +192,9 @@ func TestMigrationAPIIndexOrderDropRecipeIsGuardedAndReversible(t *testing.T) {
 	if err := rollbackRunScript(t, d.DB, rollbackDropIndexOrderFile); err == nil {
 		t.Error("a second run of the recipe succeeded on a ledger without 5022")
 	}
-	// With 5022 dropped the recipe of 5020 is the next one and runs.
-	if err := rollbackRunScript(t, d.DB, rollbackDropLegacyImportFile); err != nil {
-		t.Fatalf("the 5020 drop after the 5022 drop failed (%s)", dbtest.AtomicErrorSummary(err))
+	// With 5022 dropped the recipe of 5021 is the next one and runs.
+	if err := rollbackRunScript(t, d.DB, rollbackDropHostScanFile); err != nil {
+		t.Fatalf("the 5021 drop after the 5022 drop failed (%s)", dbtest.AtomicErrorSummary(err))
 	}
 
 	d2 := startup(t, tmp.DSN)

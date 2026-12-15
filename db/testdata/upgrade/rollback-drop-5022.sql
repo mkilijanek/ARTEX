@@ -4,10 +4,11 @@
 -- back:
 --   psql -v ON_ERROR_STOP=1 -f rollback-drop-5022.sql
 -- It acts only when 5022 is the newest fork migration in the ledger and its row has the name of the shipped file, and
--- raises, changing nothing, otherwise: restore the pre-upgrade dump then. It restores the schema of 5020: the 5018 index
+-- raises, changing nothing, otherwise: restore the pre-upgrade dump then. It restores the schema of 5021: the 5018 index
 -- is built again and the 5022 index dropped. No table, row or constraint changes; the first imports of a schedule whose
 -- table has no statistics are slow again (#501).
--- Order of the recipes on a database this release started: this file first, then rollback-drop-5020.sql, then
+-- Order of the recipes on a database this release started: this file first, then rollback-drop-5021.sql, then
+-- rollback-drop-5020.sql, then
 -- rollback-drop-5019.sql, then rollback-drop-5018.sql, then rollback-drop-5017.sql, then rollback-drop-5016.sql, then
 -- rollback-drop-5015.sql, then rollback-drop-5014.sql, then rollback-drop-5013.sql, then rollback-drop-5012.sql, then
 -- rollback-drop-5011.sql, then rollback-drop-5010.sql, then rollback-drop-5009.sql, then rollback-drop-5008.sql, then

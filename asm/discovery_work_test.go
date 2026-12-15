@@ -341,3 +341,50 @@ func TestDurableWorkValidateRefusesInconsistent(t *testing.T) {
 		}
 	}
 }
+
+// A host_scan item (#474) names the one port scan of an owned asset by its host, a name or an address, in canonical
+// form: two spellings are one item (a replay), the scan of another host or a DNS item of the same name is another, and
+// it carries no endpoint identity.
+func TestDurableWorkHostScan(t *testing.T) {
+	a := mustDurable(t, WorkItem{Kind: WorkHostScan, Target: "www.example.test", Depth: 2}, 0)
+	b := mustDurable(t, WorkItem{Kind: WorkHostScan, Target: "WWW.Example.Test.", Depth: 2}, 0)
+	if a.ID != b.ID || a.Item != b.Item || a.Item.Key() != "host_scan:www.example.test" {
+		t.Errorf("two spellings of one scan: %+v / %+v", a.Item, b.Item)
+	}
+	if d := mustDurable(t, WorkItem{Kind: WorkDNSResolve, Target: "www.example.test", Depth: 2}, 0); d.ID == a.ID {
+		t.Error("the scan and the DNS item of one name have the same ID")
+	}
+	if o := mustDurable(t, WorkItem{Kind: WorkHostScan, Target: "other.example.test", Depth: 2}, 0); o.ID == a.ID {
+		t.Error("the scans of two hosts have the same ID")
+	}
+	ip := mustDurable(t, WorkItem{Kind: WorkHostScan, Target: "::ffff:192.0.2.10", Depth: 2}, 0)
+	if ip.Item.Target != "192.0.2.10" {
+		t.Errorf("an address target is stored as %q, want 192.0.2.10", ip.Item.Target)
+	}
+	for _, it := range []WorkItem{
+		{Kind: WorkHostScan, Target: ""},
+		{Kind: WorkHostScan, Target: "bad host"},
+		{Kind: WorkHostScan, Target: "fe80::1%eth0"},
+		{Kind: WorkHostScan, Target: "192.0.2.10:443"},
+		{Kind: WorkHostScan, Target: "192.0.2.10", Endpoint: testEndpoint(t, "192.0.2.10", 443, "")},
+	} {
+		if _, err := NewDurableWork(testScheduleID, testRunID, testRev, it, 0); err == nil {
+			t.Errorf("%+v accepted", it)
+		}
+	}
+	// Claimed once, fenced, retried under the bound.
+	c, err := a.Claim(testScheduleID, testRunID, testRev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Claim(testScheduleID, testRunID, testRev); err == nil {
+		t.Error("a running scan was claimed again")
+	}
+	if _, err := c.Settle(c.Attempts+1, CoverageOK, "", ""); !errors.Is(err, ErrWorkFenced) {
+		t.Errorf("a settle of another claim: %v, want ErrWorkFenced", err)
+	}
+	next, err := c.Settle(c.Attempts, CoverageInterrupted, "", "")
+	if err != nil || next.State != WorkPlanned {
+		t.Fatalf("an interrupted scan: %+v %v, want planned again", next, err)
+	}
+}
