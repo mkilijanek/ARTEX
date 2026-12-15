@@ -849,7 +849,7 @@ type asmEnded struct {
 	ResolvedFindings int
 }
 
-// asmFinalize ends a run: it computes the status, the diff against the baseline and the five artifacts from the run's
+// asmFinalize ends a run: it computes the status, the diff against the baseline and the artifacts from the run's
 // buffer, stores them and marks the run in one transaction. It is the only place a run leaves "running".
 //
 // With a baseline that exists but cannot be read, the model's finish is refused (it cannot know what is new) and the
@@ -912,13 +912,23 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 		// inventory CSV reconciliation (ADR 5) is not part of this phase. A run with a coverage version is diffed with
 		// its coverage manifest (asm_coverage_diff.go); without a usable one it fails closed and is not complete.
 		opts := asm.DiffOptions{Complete: complete, Now: now}
-		s.asmCoverageOptions(ctx, t.Run, buf, &opts)
+		covVersion, manifest := s.asmCoverageOptions(ctx, t.Run, buf, &opts)
 		r := asm.Diff(base, cur, opts)
 		if r.CoverageError != "" && status != db.ASMRunFailed {
 			if complete {
 				stop = r.CoverageError
 			}
 			complete, status = false, db.ASMRunPartial
+		}
+		// coverage.json and the summary's coverage section (#379) describe the manifest the diff used. A manifest
+		// missing an attempt that was not stored is published as it is, with its coverage error.
+		covErr := r.CoverageError
+		if covErr == "" && (covLost || c[asmCoverageWriteFailures] > 0) {
+			covErr = asm.CoverageMissing
+		}
+		cov, err := asmCoverageReportOf(ses.run.ID, covVersion, manifest, covErr)
+		if err != nil {
+			return err
 		}
 		files := map[string][]byte{"actions.log": bytes.Clone(buf.log)}
 		if files["assets.json"], err = asm.MarshalAssets(r.Assets); err != nil {
@@ -934,8 +944,11 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 		}
 		c["assets"], c["findings"] = int64(len(cur.Assets)), int64(len(cur.Findings))
 		asmApplyTokens(ses.run.ID, c)
-		files["summary.md"] = []byte(asmSummary(ses, status, stop, now, hasBase, r, c, asmClean(end.narrative, asmNarrativeMaxBytes)))
-		for _, name := range []string{"assets.json", "findings.json", "changes.json", "summary.md", "actions.log"} {
+		if cov.File != nil {
+			files["coverage.json"] = cov.File
+		}
+		files["summary.md"] = []byte(asmSummary(ses, status, stop, now, hasBase, r, c, asmClean(end.narrative, asmNarrativeMaxBytes), cov))
+		for _, name := range []string{"assets.json", "findings.json", "changes.json", "coverage.json", "summary.md", "actions.log"} {
 			content, ok := files[name]
 			if !ok {
 				continue
@@ -944,7 +957,7 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 			if err != nil {
 				return err
 			}
-			if art.Truncated && (name == "assets.json" || name == "findings.json" || name == "changes.json") {
+			if art.Truncated && (name == "assets.json" || name == "findings.json" || name == "changes.json" || name == "coverage.json") {
 				return refuse(asmReasonCap, name+" is larger than its cap; the run cannot be finished as stored")
 			}
 		}
