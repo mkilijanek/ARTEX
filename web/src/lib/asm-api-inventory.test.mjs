@@ -18,7 +18,9 @@ import {
   groupParameters,
   inventoryError,
   loadedOf,
+  operationKey,
   operationOpenAPIOrigin,
+  originKey,
   originLabel,
   parameterLabel,
   parseChange,
@@ -32,6 +34,13 @@ import {
   provenance,
   revisionCoverage,
   scheduleIdParam,
+  parseSource,
+  sourceKindLabel,
+  serviceKey,
+  treeFocusKey,
+  treeKeyAction,
+  treeParents,
+  visibleTreeRows,
 } from "./asm-api-inventory.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -490,14 +499,10 @@ test("export paths: every format for the schedule, a service and an operation, i
       filename: `${name}_origin_${ORIGIN.slice(0, 16)}_openapi.json`,
     });
   }
-  assert.deepEqual([...API_INV_EXPORT_FORMATS], [
-    "api_inventory.json",
-    "openapi.json",
-    "graph.json",
-    "graph.svg",
-    "api_operations.csv",
-    "api_parameters.csv",
-  ]);
+  assert.deepEqual(
+    [...API_INV_EXPORT_FORMATS],
+    ["api_inventory.json", "openapi.json", "graph.json", "graph.svg", "api_operations.csv", "api_parameters.csv"],
+  );
   assert.equal(apiInvExportTarget(7, "graph.csv", { kind: "schedule" }), null);
   assert.equal(apiInvExportTarget(7, "api_operations.CSV", { kind: "schedule" }), null);
   assert.equal(apiInvExportTarget(7, "graph.html", { kind: "schedule" }), null);
@@ -594,4 +599,138 @@ test("the page saves exports as files: no inline SVG, no frame or image of an ex
   assert.doesNotMatch(page, /dangerouslySetInnerHTML|innerHTML|outerHTML|insertAdjacentHTML|createContextualFragment/);
   assert.doesNotMatch(page, /\bfetch\(/);
   assert.match(page, /save\(downloadBlob\(blob\), filename\)/);
+});
+
+test("source kinds: a discovered document is documented (discovered), never imported", () => {
+  const src = parseSource({
+    id: "disc-o-p",
+    kind: "specification",
+    provenance_kind: "documented-discovered",
+    revisions: 1,
+  });
+  assert.equal(src.provenance_kind, "documented-discovered");
+  assert.equal(sourceKindLabel(src.provenance_kind), "documented (discovered)");
+  assert.equal(
+    sourceKindLabel(
+      parseSource({ id: "import-o", kind: "specification", provenance_kind: "documented-imported" }).provenance_kind,
+    ),
+    "documented (imported)",
+  );
+  const obs = parseObservation({
+    source_id: "scan-o",
+    revision_id: "r",
+    fact_kind: "observed",
+    provenance_kind: "observed",
+    observed_at: "2026-12-01T10:00:00Z",
+  });
+  assert.equal(sourceKindLabel(obs.provenance_kind), "observed");
+  const rev = parseRevision({ source_id: "disc-o-p", revision_id: "r", provenance_kind: "documented-discovered" });
+  assert.equal(rev.provenance_kind, "documented-discovered");
+  // A missing or unrecognised kind is unknown: never documented and never imported by default.
+  assert.equal(sourceKindLabel(parseSource({ id: "spec-1", kind: "specification" }).provenance_kind), "kind unknown");
+  assert.equal(sourceKindLabel("documented"), "kind unknown");
+  assert.equal(sourceKindLabel("toString"), "kind unknown");
+});
+
+// The keyboard tree (#282: a keyboard-accessible alternative to the graph): the WAI-ARIA tree view pattern over the
+// service -> origin -> operation tree, with one tab stop and the arrow keys.
+function keyboardTree() {
+  const origins = parsePage(originsPage, parseOrigin).items;
+  const services = parsePage(servicesPage, parseService).items;
+  const ops = parsePage(operationsPage, parseOperation).items;
+  ops.push(
+    parseOperation({ id: OP3, service_id: "svc-c", method: "GET", kind: "observed_safe_path", safe_path: "/x" }),
+  );
+  return buildServiceTree(services, ops, origins);
+}
+
+test("visibleTreeRows lists only the reachable nodes, with level, set size and position", () => {
+  const tree = keyboardTree();
+  const closed = visibleTreeRows(tree, new Set());
+  assert.deepEqual(
+    closed.map((r) => [r.key, r.level, r.posinset, r.setsize, r.expanded]),
+    [
+      ["s:svc-a", 1, 1, 3, false],
+      ["s:svc-b", 1, 2, 3, false],
+      ["s:svc-c", 1, 3, 3, false],
+    ],
+  );
+  const sa = serviceKey("svc-a");
+  const oa = originKey("svc-a", ORIGIN);
+  const open = visibleTreeRows(tree, new Set([sa, oa]));
+  assert.deepEqual(
+    open.map((r) => [r.key, r.level, r.parent, r.posinset, r.setsize, r.expandable]),
+    [
+      [sa, 1, null, 1, 3, true],
+      [oa, 2, sa, 1, 1, true],
+      [operationKey(OP2), 3, oa, 1, 2, false],
+      [operationKey(OP1), 3, oa, 2, 2, false],
+      ["s:svc-b", 1, null, 2, 3, true],
+      ["s:svc-c", 1, null, 3, 3, true],
+    ],
+  );
+  // An origin's operations are hidden while the origin is closed, even when the service is open.
+  assert.equal(visibleTreeRows(tree, new Set([sa])).length, 4);
+  // An operation without a stored origin sits under the "origin unknown" branch, keyed with an empty origin.
+  const sc = visibleTreeRows(tree, new Set(["s:svc-c", originKey("svc-c", null)]));
+  assert.deepEqual(
+    sc.slice(-2).map((r) => [r.key, r.originId]),
+    [
+      ["o:svc-c:", null],
+      [operationKey(OP3), null],
+    ],
+  );
+  assert.deepEqual(visibleTreeRows([], new Set()), []);
+});
+
+test("treeKeyAction follows the tree view pattern", () => {
+  const tree = keyboardTree();
+  const sa = serviceKey("svc-a");
+  const oa = originKey("svc-a", ORIGIN);
+  const rows = visibleTreeRows(tree, new Set([sa, oa]));
+  const act = (focus, key) => treeKeyAction(rows, focus, key);
+  assert.deepEqual(act(sa, "ArrowDown"), { kind: "focus", key: oa });
+  assert.deepEqual(act(oa, "ArrowUp"), { kind: "focus", key: sa });
+  assert.equal(act(sa, "ArrowUp"), null); // no wrap
+  assert.equal(act("s:svc-c", "ArrowDown"), null);
+  assert.deepEqual(act(operationKey(OP1), "Home"), { kind: "focus", key: sa });
+  assert.deepEqual(act(sa, "End"), { kind: "focus", key: "s:svc-c" });
+  // Right: open branch -> its first child; closed branch -> expand; leaf -> nothing.
+  assert.deepEqual(act(sa, "ArrowRight"), { kind: "focus", key: oa });
+  assert.deepEqual(act("s:svc-b", "ArrowRight"), { kind: "expand", key: "s:svc-b" });
+  assert.equal(act(operationKey(OP1), "ArrowRight"), null);
+  // A branch that is open but has no loaded child does not move.
+  const emptyOpen = visibleTreeRows(tree, new Set(["s:svc-b"]));
+  assert.equal(treeKeyAction(emptyOpen, "s:svc-b", "ArrowRight"), null);
+  // Left: open branch -> collapse; child -> its parent; root closed -> nothing.
+  assert.deepEqual(act(oa, "ArrowLeft"), { kind: "collapse", key: oa });
+  assert.deepEqual(act(operationKey(OP2), "ArrowLeft"), { kind: "focus", key: oa });
+  assert.equal(act("s:svc-b", "ArrowLeft"), null);
+  // Enter and Space toggle a branch and select an operation.
+  for (const k of ["Enter", " "]) {
+    assert.deepEqual(act(sa, k), { kind: "collapse", key: sa });
+    assert.deepEqual(act("s:svc-b", k), { kind: "expand", key: "s:svc-b" });
+    assert.deepEqual(act(operationKey(OP1), k), { kind: "select", key: operationKey(OP1), opId: OP1 });
+  }
+  // Other keys (Tab leaves the tree) and an unknown focus are left to the browser.
+  assert.equal(act(sa, "Tab"), null);
+  assert.equal(act(sa, "a"), null);
+  assert.equal(treeKeyAction(rows, "s:nope", "ArrowDown"), null);
+});
+
+test("treeFocusKey keeps one tab stop on a visible node", () => {
+  const tree = keyboardTree();
+  const parents = treeParents(tree);
+  const sa = serviceKey("svc-a");
+  const oa = originKey("svc-a", ORIGIN);
+  const open = visibleTreeRows(tree, new Set([sa, oa]));
+  assert.equal(treeFocusKey(open, parents, operationKey(OP1)), operationKey(OP1));
+  // The origin was collapsed by the mouse: the focus goes to it, not to the top.
+  assert.equal(treeFocusKey(visibleTreeRows(tree, new Set([sa])), parents, operationKey(OP1)), oa);
+  // The service too: to the service.
+  assert.equal(treeFocusKey(visibleTreeRows(tree, new Set()), parents, operationKey(OP1)), sa);
+  // Nothing requested, or a node no longer loaded: the first node.
+  assert.equal(treeFocusKey(open, parents, null), sa);
+  assert.equal(treeFocusKey(open, parents, operationKey("f".repeat(64))), sa);
+  assert.equal(treeFocusKey([], parents, sa), null);
 });

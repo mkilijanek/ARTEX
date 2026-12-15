@@ -22,23 +22,29 @@ import (
 // What the durable model reproduces, and so what the projection fills:
 //
 //	host, ownership, third_party, external_hosting  the asset row (its newest classification, #383)
-//	ips                                             dns_a and dns_aaaa of the run (an IP literal: none, as in #384)
+//	ips                                             dns_a and dns_aaaa of the run; for an IP literal the literal itself
+//	                                                (the guard does not resolve a literal; its key, not a stored value)
 //	ports[].port, ports[].proto                     port_open of the run, one entry per (port, transport) over all addresses
 //	ports[].service                                 service (observed) of the endpoint, else service_hint (inferred)
-//	tls.fingerprint, tls.not_after, tls.protocols   tls of the run
+//	tls.fingerprint, tls.not_after, tls.protocols,  tls of the run (ciphers: the suite each accepted version
+//	tls.ciphers                                     negotiated, a fixed vocabulary, #386)
 //	http.status                                     http of the run
 //	first_seen                                      the asset row's first_seen (schedule-wide)
 //	last_seen                                       the newest observed_at of the run for the asset
 //
-// What it cannot reproduce, because the durable model does not store it (no raw observed values, ADR 0022 C7), and so
-// what the producer keeps taking from the run's buffer: ports[].version (banner text); udp ports; tls.issuer,
-// tls.subject, tls.sans (only a count is stored), tls.ciphers; http.title, http.server, http.headers, http.redirects
-// (only a count is stored); the ips of an IP-literal asset (no dns row is written for it); unverified candidates (#384
-// writes no row for them); missed_runs, the carry-over of baseline assets and the Diff stamping of first_seen and
-// last_seen (asm.Diff logic, not observations). Every entry of assets.json carries at least one of those (its Diff
-// times), so asmFinalize keeps writing assets.json from asm.Diff over the buffer, unchanged. The projection is the
-// durable view of the same run, equal to the buffer on the fields above (tested). Switching the diff to the durable
-// model is a separate decision (#386 non-goal).
+// assets.json is asm.Diff(baseline, current).Assets; the projection is the durable counterpart of current only, so
+// first_seen, last_seen, missed_runs and the carry-over of baseline entries are stamped by Diff whichever input it gets.
+// What a switched producer would still lack (asmProjectionBlockers and asmProjectionAccepted in
+// asm_legacy_import_test.go, with the classification of each, #386). Blockers: unverified candidates and an owned IP
+// literal (#384 writes no row for a candidate, and no observation records an IP literal before its first open port);
+// ports[].version and tls.issuer (values the model must never hold, but Diff reads an omitted one as a change against a
+// baseline that has it); the first_seen of an asset that returns to the baseline after its removal (the durable first
+// sighting, where the buffer restarts it). Accepted (c) omissions, which no consumer decides anything from:
+// tls.subject, tls.sans, http.title, http.server, http.headers, http.redirects, and the protocols and suites of a cut
+// TLS sweep. So asmFinalize keeps writing assets.json from asm.Diff over the buffer, unchanged. The parity test (Diff
+// over the buffer against Diff over the projection, assets and changes) fails when a difference appears that is in
+// neither list or a listed one disappears, so the lists stay the exact condition of a switch.
+// asmRecoverInterrupted (asm_salvage.go) already writes a recovered run's assets.json as Diff over this projection.
 //
 // Observed and inferred stay apart: assets.json has one service field, so the projection reports in Inferred every
 // value it filled from an inferred observation (service_hint), and never lets an inferred value replace an observed one.
@@ -138,7 +144,7 @@ func asmProject(obs []db.ASMRunObservation) asmProjection {
 			if !newer(o.ObservedAt, o.EndpointKey, acc.tlsAt, acc.tlsKey) {
 				continue
 			}
-			t := &asm.TLSInfo{Protocols: asmFieldStrings(o.Fields["protocols"])}
+			t := &asm.TLSInfo{Protocols: asmFieldStrings(o.Fields["protocols"]), Ciphers: asmFieldStrings(o.Fields["ciphers"])}
 			t.Fingerprint, _ = o.Fields["fingerprint"].(string)
 			if s, ok := o.Fields["not_after"].(string); ok {
 				if na, err := time.Parse(time.RFC3339, s); err == nil {
@@ -158,6 +164,11 @@ func asmProject(obs []db.ASMRunObservation) asmProjection {
 	for _, h := range order {
 		acc := byHost[h]
 		acc.a.IPs = append(append([]string{}, acc.v4...), acc.v6...)
+		if _, lit, ok := asm.NormalizeHost(acc.a.Host); ok && lit.IsValid() && len(acc.a.IPs) == 0 {
+			// An IP literal is not resolved: the guard's one address of it is the literal itself (asm.Guard.Check), and
+			// that is what the buffer records as its ips. It is the asset's key, not an observed value.
+			acc.a.IPs = []string{lit.String()}
+		}
 		acc.a.Ports = []asm.Port{}
 		keys := make([]string, 0, len(acc.ports))
 		for k, p := range acc.ports {

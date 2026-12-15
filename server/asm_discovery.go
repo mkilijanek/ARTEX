@@ -58,6 +58,12 @@ import (
 //   - End. At the window's end the items never attempted are closed as skipped not_run WINDOW_CLOSED (each with a
 //     not_run coverage attempt for its target), and an item cut by the window keeps its interrupted outcome. The run's
 //     tool budget ends it the same way with TOOL_BUDGET. A stop or a shutdown leaves the planned items resumable.
+//   - Declared metadata (#463). When no item is left to claim, asmRunAPIDocs (asm_api_doc.go) fetches the scope's
+//     approved declared-metadata paths from the HTTP(S) origins the run observed, each through the same gate, and
+//     ingests a valid document atomically as a documented-discovered revision. It is not a work item kind: the kind
+//     column of asm_discovery_work is closed by a CHECK (migration 5017), and this slice adds no migration. The
+//     fingerprint executor (asm_fingerprint.go) shares this loop, so the phase also runs at its end, after the HTTP(S)
+//     origins it fingerprinted are observed; a pair already fetched in the run is not fetched again.
 //   - Order. Items run one at a time in the claim order (depth, kind, target, endpoint fields, ID): the discovery tools
 //     are sequential tools, so the recorded results are deterministic. Two executors of one run never get the same item
 //     (the claim of db.ClaimASMWork is exclusive) and a settle names its claim's attempt (the fence).
@@ -259,7 +265,7 @@ func (s *Server) asmExecWork(ctx context.Context, w asm.DurableWorkItem) asmWork
 		}
 	case asm.WorkDNSResolve:
 		tool, mk = "asm_record_asset", func(c context.Context) func(*asmSession) (map[string]any, string, asmCounters, error) {
-			return s.asmRecordAssetCall(c, w.Item.Target, asmWorkSource)
+			return s.asmRecordAssetCall(c, w.Item.Target, asmWorkSource, w.Item.Origin == asmBaselineOrigin)
 		}
 	case asm.WorkRDAPASN:
 		tool, mk = "asm_whois_asn", func(c context.Context) func(*asmSession) (map[string]any, string, asmCounters, error) {
@@ -292,10 +298,33 @@ func (s *Server) asmRunDiscovery(ctx context.Context, ses *asmSession) error {
 	if err != nil {
 		return err
 	}
-	if err := s.asmPlanWork(ctx, ses, rev, q, asm.SeedDiscovery(ses.base)); err != nil {
+	if err := s.asmPlanWork(ctx, ses, rev, q, append(asm.SeedDiscovery(ses.base), s.asmBaselineWork(ctx, ses)...)); err != nil {
 		return err
 	}
 	return s.asmWorkLoop(ctx, ses, rev, q)
+}
+
+// asmBaselineOrigin is the origin of the dns_resolve items that re-check the hosts of the run's baseline (#480).
+const asmBaselineOrigin = "baseline"
+
+// asmBaselineWork is a dns_resolve item for every host name of the run's baseline (#480), so that a host current
+// discovery does not produce again (it dropped out of CT, for example) still gets a dns_resolve entry and can qualify
+// its absence (ADR 0022 C1, C2), and one that still resolves is recorded and fingerprinted again. The discovery queue
+// refuses the names that are not in scope (excluded, not under a seed domain): they are neither resolved nor probed. An
+// IP literal has no dns_resolve check and is left out. Without a readable baseline there is nothing to re-check (an
+// unreadable one fails the run at its end).
+func (s *Server) asmBaselineWork(ctx context.Context, ses *asmSession) []asm.WorkItem {
+	base, _, err := s.asmBaseline(ctx, ses)
+	if err != nil {
+		return nil
+	}
+	var out []asm.WorkItem
+	for _, a := range base.Assets {
+		if h, ip, ok := asm.NormalizeHost(a.Host); ok && !ip.IsValid() {
+			out = append(out, asm.WorkItem{Kind: asm.WorkDNSResolve, Target: h, Origin: asmBaselineOrigin, Depth: 1})
+		}
+	}
+	return out
 }
 
 // asmWorkBegin prepares an executor of the run of ses: its context (asmDiscoveryContext, with the run's conversation),
@@ -329,11 +358,11 @@ func (s *Server) asmWorkLoop(ctx context.Context, ses *asmSession, rev asm.WorkR
 	pg, rt, runID := s.m.pg, s.asmRT(), ses.run.ID
 	for {
 		if ses.windowClosed(rt.clock.Now()) {
-			return s.asmCloseWork(ctx, ses, rev, asm.ReasonWindowClosed)
+			return s.asmCloseAll(ctx, ses, rev, asm.ReasonWindowClosed)
 		}
 		if err := ctx.Err(); err != nil {
 			if errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
-				return s.asmCloseWork(ctx, ses, rev, asm.ReasonWindowClosed)
+				return s.asmCloseAll(ctx, ses, rev, asm.ReasonWindowClosed)
 			}
 			return err
 		}
@@ -354,6 +383,11 @@ func (s *Server) asmWorkLoop(ctx context.Context, ses *asmSession, rev asm.WorkR
 			return fmt.Errorf("claim work: %w", err)
 		}
 		if len(claimed) == 0 {
+			// The work items are done: declared-metadata discovery (#463, asm_api_doc.go) fetches the approved paths
+			// from the HTTP(S) origins the run observed, through the same gate.
+			if _, err := s.asmRunAPIDocs(ctx, ses, ""); err != nil {
+				return fmt.Errorf("declared-metadata discovery: %w", err)
+			}
 			return nil
 		}
 		w := claimed[0]
@@ -372,7 +406,7 @@ func (s *Server) asmWorkLoop(ctx context.Context, ses *asmSession, rev asm.WorkR
 		case ex.ended:
 			return nil
 		case ex.detail == asmReasonBudget: // the run's tool budget is spent: nothing more can run
-			return s.asmCloseWork(ctx, ses, rev, asmReasonBudget)
+			return s.asmCloseAll(ctx, ses, rev, asmReasonBudget)
 		}
 	}
 }
@@ -447,6 +481,18 @@ func (s *Server) asmSettleWork(ctx context.Context, runID int64, w asm.DurableWo
 		if _, err := s.m.pg.SkipASMWork(wctx, runID, w.ID, asm.CoverageNotRun, ex.detail); err != nil && !errors.Is(err, asm.ErrWorkTransition) {
 			return fmt.Errorf("close work: %w", err)
 		}
+	}
+	return nil
+}
+
+// asmCloseAll ends the executor with reason: asmCloseWork, then every declared-metadata pair of the run's observed
+// origins not yet recorded is recorded not_run with the same reason (#463), with no fetch.
+func (s *Server) asmCloseAll(ctx context.Context, ses *asmSession, rev asm.WorkRevision, reason string) error {
+	if err := s.asmCloseWork(ctx, ses, rev, reason); err != nil {
+		return err
+	}
+	if _, err := s.asmRunAPIDocs(context.WithoutCancel(ctx), ses, reason); err != nil {
+		return fmt.Errorf("declared-metadata discovery: %w", err)
 	}
 	return nil
 }

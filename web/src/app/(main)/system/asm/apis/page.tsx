@@ -46,6 +46,7 @@ import {
   type LoadedList,
   loadedOf,
   OPENAPI_PICK_ORIGIN,
+  type OriginBranch,
   type OriginChoice,
   operationKindLabel,
   operationOpenAPIOrigin,
@@ -62,9 +63,17 @@ import {
   parseService,
   parseSource,
   provenance,
+  sourceKindLabel,
   revisionCoverage,
+  type ServiceBranch,
   scheduleIdParam,
+  type TreeAction,
+  type TreeRow,
+  treeFocusKey,
+  treeKeyAction,
+  treeParents,
   UNAVAILABLE_PAGE,
+  visibleTreeRows,
 } from "@/lib/asm-api-inventory";
 
 import { ToneBadge, when } from "../_components/asm-bits";
@@ -410,6 +419,7 @@ function OperationDetail({ scheduleId, opId, tz }: { scheduleId: number; opId: s
                   <TableHead>Source</TableHead>
                   <TableHead>Revision</TableHead>
                   <TableHead>Fact</TableHead>
+                  <TableHead>Source kind</TableHead>
                   <TableHead>Evidence</TableHead>
                   <TableHead>Observed</TableHead>
                 </TableRow>
@@ -420,6 +430,7 @@ function OperationDetail({ scheduleId, opId, tz }: { scheduleId: number; opId: s
                     <TableCell className="break-all font-mono text-xs">{o.source_id}</TableCell>
                     <TableCell className="break-all font-mono text-xs">{o.revision_id}</TableCell>
                     <TableCell className="text-xs">{o.fact_kind || <Unavailable what="fact" />}</TableCell>
+                    <TableCell className="text-xs">{sourceKindLabel(o.provenance_kind)}</TableCell>
                     <TableCell className="break-all font-mono text-xs">
                       {o.evidence_ref ?? <Unavailable what="reference" />}
                     </TableCell>
@@ -572,6 +583,211 @@ function SourceRevisions({
   );
 }
 
+// ---- service -> origin -> operation tree (WAI-ARIA tree view: one tab stop, arrow keys; lib/asm-api-inventory.ts) ----
+
+const treeItemClass =
+  "rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background";
+
+function ServiceTree({
+  scheduleId,
+  tree,
+  opsMore,
+  expanded,
+  setExpanded,
+  selectedOp,
+  onSelect,
+}: {
+  scheduleId: number;
+  tree: ServiceBranch[];
+  opsMore: boolean;
+  expanded: Set<string>;
+  setExpanded: React.Dispatch<React.SetStateAction<Set<string>>>;
+  selectedOp: string | null;
+  onSelect: (op: string) => void;
+}) {
+  const rows = React.useMemo(() => visibleTreeRows(tree, expanded), [tree, expanded]);
+  const rowByKey = React.useMemo(() => new Map(rows.map((r) => [r.key, r])), [rows]);
+  const svcById = React.useMemo(() => new Map(tree.map((s) => [s.id, s])), [tree]);
+  const parents = React.useMemo(() => treeParents(tree), [tree]);
+  const [want, setWant] = React.useState<string | null>(null);
+  const focusKey = treeFocusKey(rows, parents, want);
+  const items = React.useRef(new Map<string, HTMLDivElement>());
+  const moveFocus = React.useRef(false);
+
+  // Focus follows the keyboard or a click only, never a load: the page does not steal focus.
+  React.useEffect(() => {
+    if (!moveFocus.current || !focusKey) return;
+    moveFocus.current = false;
+    items.current.get(focusKey)?.focus();
+  }, [focusKey]);
+
+  const setOpen = (key: string, open: boolean) =>
+    setExpanded((s) => {
+      const n = new Set(s);
+      if (open) n.add(key);
+      else n.delete(key);
+      return n;
+    });
+
+  const apply = (a: TreeAction) => {
+    moveFocus.current = true;
+    setWant(a.key);
+    if (a.kind === "expand") setOpen(a.key, true);
+    else if (a.kind === "collapse") setOpen(a.key, false);
+    else if (a.kind === "select") onSelect(a.opId);
+  };
+
+  // A flat tree (WAI-ARIA APG): every node is a sibling in the DOM, and its place in the hierarchy is given by aria-level,
+  // aria-setsize and aria-posinset. So each node's name is its own row text, never that of its children.
+  const itemProps = (r: TreeRow) => ({
+    role: "treeitem" as const,
+    "aria-level": r.level,
+    "aria-setsize": r.setsize,
+    "aria-posinset": r.posinset,
+    "aria-expanded": r.expandable ? r.expanded : undefined,
+    "aria-selected": r.kind === "operation" ? selectedOp === r.opId : undefined,
+    tabIndex: focusKey === r.key ? 0 : -1,
+    ref: (el: HTMLDivElement | null) => {
+      if (el) items.current.set(r.key, el);
+      else items.current.delete(r.key);
+    },
+    onFocus: (e: React.FocusEvent) => {
+      if (e.target === e.currentTarget) setWant(r.key);
+    },
+    onKeyDown: (e: React.KeyboardEvent) => {
+      if (e.target !== e.currentTarget) return;
+      const a = treeKeyAction(rows, r.key, e.key);
+      if (!a) return;
+      e.preventDefault();
+      e.stopPropagation();
+      apply(a);
+    },
+    onClick: (e: React.MouseEvent) => {
+      e.stopPropagation();
+      if (r.kind === "operation" && r.opId) apply({ kind: "select", key: r.key, opId: r.opId });
+      else apply({ kind: r.expanded ? "collapse" : "expand", key: r.key });
+    },
+  });
+
+  const focused = focusKey ? rowByKey.get(focusKey) : undefined;
+  const focusedOrigin =
+    focused && focused.kind !== "service"
+      ? svcById.get(focused.serviceId)?.origins.find((o) => o.originId === focused.originId)
+      : undefined;
+
+  return (
+    <div className="space-y-3">
+      {tree.length > 0 ? (
+        <p className="text-muted-foreground text-xs">
+          Keyboard: Tab enters the tree; Up and Down move, Right opens or enters, Left closes or goes up, Home and End
+          jump, Enter or Space opens a branch or selects an operation.
+        </p>
+      ) : null}
+      <div role="tree" aria-label="API services, origins and operations" className="space-y-0.5">
+        {rows.map((r) => {
+          const svc = svcById.get(r.serviceId);
+          if (!svc) return null;
+          const chevron = r.expanded ? (
+            <ChevronDownIcon aria-hidden className="size-3.5 shrink-0" />
+          ) : (
+            <ChevronRightIcon aria-hidden className="size-3.5 shrink-0" />
+          );
+          if (r.kind === "service")
+            return (
+              <div
+                key={r.key}
+                {...itemProps(r)}
+                className={`${treeItemClass} flex cursor-pointer items-center gap-2 font-medium`}
+              >
+                {chevron}
+                <span className="sr-only">service </span>
+                <span className="break-all font-mono">{svc.id || "(service unknown)"}</span>
+                <span className="font-normal text-muted-foreground text-xs">
+                  {loadedOf(svc.loaded, svc.total, opsMore)}
+                </span>
+              </div>
+            );
+          const o = svc.origins.find((x) => x.originId === r.originId);
+          if (!o) return null;
+          if (r.kind === "origin")
+            return (
+              <div
+                key={r.key}
+                {...itemProps(r)}
+                className={`${treeItemClass} ml-5 flex cursor-pointer items-center gap-1 text-xs`}
+              >
+                {chevron}
+                <span className="sr-only">origin </span>
+                <span className="break-all font-mono">{o.label}</span>
+                <span className="text-muted-foreground">({o.operations.length} loaded)</span>
+              </div>
+            );
+          const op = o.operations.find((x) => x.id === r.opId);
+          if (!op) return null;
+          const p = provenance(op);
+          return (
+            <div
+              key={r.key}
+              {...itemProps(r)}
+              className={`${treeItemClass} ml-10 flex cursor-pointer items-center gap-2 px-1 text-xs hover:bg-muted aria-selected:bg-muted`}
+            >
+              <span className="w-14 shrink-0 font-mono font-semibold">{op.method || "?"}</span>
+              <span className="min-w-0 break-all font-mono">{op.safe_path}</span>
+              <ToneBadge tone={p === "unknown" ? "muted" : "info"}>{PROVENANCE_LABEL[p]}</ToneBadge>
+            </div>
+          );
+        })}
+      </div>
+      {focused && isServiceId(focused.serviceId) ? (
+        <section aria-label="Exports of the focused tree node" className="space-y-2 border-t pt-2">
+          <h3 className="font-medium text-xs">
+            Exports of service <span className="break-all font-mono">{focused.serviceId}</span>
+          </h3>
+          <ExportActions
+            scheduleId={scheduleId}
+            sel={{ kind: "service", id: focused.serviceId }}
+            what={`service ${focused.serviceId}`}
+            openapi={{ origin: null, reason: OPENAPI_PICK_ORIGIN }}
+          />
+          <OriginExport scheduleId={scheduleId} serviceId={focused.serviceId} origin={focusedOrigin} />
+        </section>
+      ) : null}
+    </div>
+  );
+}
+
+// OriginExport is the OpenAPI 3.1 export of the focused origin branch, or why there is none.
+function OriginExport({
+  scheduleId,
+  serviceId,
+  origin,
+}: {
+  scheduleId: number;
+  serviceId: string;
+  origin: OriginBranch | undefined;
+}) {
+  if (!origin)
+    return (
+      <p className="text-muted-foreground text-xs">
+        Move to an origin of this service in the tree for its OpenAPI 3.1 document.
+      </p>
+    );
+  if (!isDigestId(origin.originId))
+    return (
+      <p className="text-muted-foreground text-xs">
+        OpenAPI 3.1 unavailable here: {branchOpenAPIOrigin(origin.originId).reason}
+      </p>
+    );
+  return (
+    <OpenAPIOriginExport
+      scheduleId={scheduleId}
+      sel={{ kind: "service", id: serviceId }}
+      originId={origin.originId}
+      what={`service ${serviceId} at origin ${origin.label}`}
+    />
+  );
+}
+
 // ---- page ----
 
 function ApisInner() {
@@ -630,14 +846,6 @@ function ApisInner() {
   const envelope = ops.page ?? services.page ?? origins.page ?? sources.page;
   const cov = envelope ? coverageView(envelope.coverage, envelope.partial) : null;
   const opsMore = Boolean(ops.list?.cursor || ops.list?.capped);
-
-  const toggle = (k: string) =>
-    setExpanded((s) => {
-      const n = new Set(s);
-      if (n.has(k)) n.delete(k);
-      else n.add(k);
-      return n;
-    });
 
   if (!scheduleId) return <p className="text-sm">No schedule selected.</p>;
 
@@ -715,110 +923,15 @@ function ApisInner() {
                   this does not mean the targets expose no API.
                 </p>
               ) : null}
-              <ul aria-label="API services" className="space-y-1">
-                {tree.map((svc) => {
-                  const sk = `s:${svc.id}`;
-                  const open = expanded.has(sk);
-                  return (
-                    <li key={svc.id}>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          aria-expanded={open}
-                          className="flex min-w-0 items-center gap-1 text-left font-medium"
-                          onClick={() => toggle(sk)}
-                        >
-                          {open ? <ChevronDownIcon className="size-4" /> : <ChevronRightIcon className="size-4" />}
-                          <span className="break-all font-mono">{svc.id || "(service unknown)"}</span>
-                        </button>
-                        <span className="text-muted-foreground text-xs">
-                          {loadedOf(svc.loaded, svc.total, opsMore)}
-                        </span>
-                      </div>
-                      {open && isServiceId(svc.id) ? (
-                        <div className="py-1 pl-5">
-                          <ExportActions
-                            scheduleId={scheduleId}
-                            sel={{ kind: "service", id: svc.id }}
-                            what={`service ${svc.id}`}
-                            openapi={{ origin: null, reason: OPENAPI_PICK_ORIGIN }}
-                          />
-                        </div>
-                      ) : null}
-                      {open ? (
-                        <ul className="space-y-1 pl-5">
-                          {svc.origins.length === 0 ? (
-                            <li className="text-muted-foreground text-xs">No operation of this service loaded yet.</li>
-                          ) : null}
-                          {svc.origins.map((o) => {
-                            const ok2 = `o:${svc.id}:${o.originId ?? ""}`;
-                            const oOpen = expanded.has(ok2);
-                            return (
-                              <li key={ok2}>
-                                <button
-                                  type="button"
-                                  aria-expanded={oOpen}
-                                  className="flex items-center gap-1 text-left text-xs"
-                                  onClick={() => toggle(ok2)}
-                                >
-                                  {oOpen ? (
-                                    <ChevronDownIcon className="size-3" />
-                                  ) : (
-                                    <ChevronRightIcon className="size-3" />
-                                  )}
-                                  <span className="break-all font-mono">{o.label}</span>
-                                  <span className="text-muted-foreground">({o.operations.length})</span>
-                                </button>
-                                {oOpen && isServiceId(svc.id) ? (
-                                  <div className="py-1 pl-5">
-                                    {isDigestId(o.originId) ? (
-                                      <OpenAPIOriginExport
-                                        scheduleId={scheduleId}
-                                        sel={{ kind: "service", id: svc.id }}
-                                        originId={o.originId}
-                                        what={`service ${svc.id} at origin ${o.label}`}
-                                      />
-                                    ) : (
-                                      <p className="text-muted-foreground text-xs">
-                                        OpenAPI 3.1 unavailable here: {branchOpenAPIOrigin(o.originId).reason}
-                                      </p>
-                                    )}
-                                  </div>
-                                ) : null}
-                                {oOpen ? (
-                                  <ul className="space-y-0.5 pl-5">
-                                    {o.operations.map((op) => {
-                                      const p = provenance(op);
-                                      return (
-                                        <li key={op.id}>
-                                          <button
-                                            type="button"
-                                            aria-pressed={selectedOp === op.id}
-                                            className="flex w-full items-center gap-2 rounded px-1 text-left text-xs hover:bg-muted aria-pressed:bg-muted"
-                                            onClick={() => setSelectedOp(op.id)}
-                                          >
-                                            <span className="w-14 shrink-0 font-mono font-semibold">
-                                              {op.method || "?"}
-                                            </span>
-                                            <span className="min-w-0 break-all font-mono">{op.safe_path}</span>
-                                            <ToneBadge tone={p === "unknown" ? "muted" : "info"}>
-                                              {PROVENANCE_LABEL[p]}
-                                            </ToneBadge>
-                                          </button>
-                                        </li>
-                                      );
-                                    })}
-                                  </ul>
-                                ) : null}
-                              </li>
-                            );
-                          })}
-                        </ul>
-                      ) : null}
-                    </li>
-                  );
-                })}
-              </ul>
+              <ServiceTree
+                scheduleId={scheduleId}
+                tree={tree}
+                opsMore={opsMore}
+                expanded={expanded}
+                setExpanded={setExpanded}
+                selectedOp={selectedOp}
+                onSelect={setSelectedOp}
+              />
               <ListFooter s={services} noun="services" />
               <ListFooter s={ops} noun="operations" />
             </CardContent>
@@ -914,7 +1027,12 @@ function ApisInner() {
                     >
                       {open ? <ChevronDownIcon className="size-4" /> : <ChevronRightIcon className="size-4" />}
                       <span className="break-all font-mono">{src.id}</span>
-                      <span className="text-muted-foreground text-xs">{src.kind || "kind unknown"}</span>
+                      <span
+                        className="text-muted-foreground text-xs"
+                        title={src.kind ? `stored as ${src.kind}` : undefined}
+                      >
+                        {sourceKindLabel(src.provenance_kind)}
+                      </span>
                       <span className="text-xs">{src.revisions} revisions</span>
                       <ToneBadge tone={cov2.tone} title="Coverage of the latest revision">
                         latest: {cov2.label}

@@ -154,8 +154,16 @@ func (s *Server) apiExportLoad(w http.ResponseWriter, r *http.Request) (*http.Re
 //     has_pattern, has_enum, has_default; never a pattern, an enum member or a default) and the integer bounds (bounds,
 //     by bound name, each value "name=N"), each claim with its provenance (documented or observed), confidence and source
 //     (LoadAPIExportClaims says which claims); a kind with no claim is "not_exported", never guessed;
-//   - relationships: typed edges exposes (origin to operation), has_parameter (operation to parameter) and contains
-//     (body field to nested field), ordered by from, to, kind; no edge names a record outside the export;
+//   - relationships: typed edges exposes (origin to operation), has_parameter (operation to parameter), contains
+//     (body field to nested field) and observed_as (declared to observed operation, #431), ordered by from, to, kind; no
+//     edge names a record outside the export;
+//   - operation correlation (optional, absent when the operation has none; #431): declared_by and basis on an observed
+//     operation correlated with a declared base-path operation, observed_as on the declared one, reason and candidates
+//     when the match is ambiguous, reason candidates_truncated when the operation's authority group is over the
+//     correlation bound (apiOpCorrelation). It is derived over the whole authority group at export time, so the
+//     counterpart it names may be outside the selection; the identities and ids stay those of the stored records.
+//     An operation of an authority without a base-path origin never has it;
+//     The field is optional, so the schema version is unchanged and an export without correlations has the same bytes;
 //   - limitations: what this version does not carry.
 //
 // It holds no export time: the same stored state gives the same bytes. A change of shape is a new schema version.
@@ -189,8 +197,11 @@ type apiCanonService struct {
 }
 
 type apiCanonEvidence struct {
-	SourceID    string `json:"source_id"`
-	EvidenceRef string `json:"evidence_ref"`
+	SourceID string `json:"source_id"`
+	// ProvenanceKind is derived from SourceID (asm.APISourceProvenance): documented-discovered, documented-imported,
+	// observed or unknown.
+	ProvenanceKind string `json:"provenance_kind"`
+	EvidenceRef    string `json:"evidence_ref"`
 }
 
 type apiCanonOperation struct {
@@ -200,6 +211,7 @@ type apiCanonOperation struct {
 	Authentication       string            `json:"authentication"`
 	AuthenticationClaims apiCanonClaimSet  `json:"authentication_claims"`
 	Evidence             *apiCanonEvidence `json:"latest_evidence"`
+	Correlation          *apiOpCorrelation `json:"correlation,omitempty"`
 }
 
 type apiCanonParameter struct {
@@ -249,7 +261,10 @@ type apiCanonClaim struct {
 	Provenance string `json:"provenance"`
 	Confidence string `json:"confidence"`
 	SourceID   string `json:"source_id"`
-	RevisionID string `json:"revision_id,omitempty"`
+	// ProvenanceKind is the kind of SourceID (asm.APISourceProvenance): a documented claim of a discovered document is
+	// documented-discovered, never documented-imported.
+	ProvenanceKind string `json:"provenance_kind"`
+	RevisionID     string `json:"revision_id,omitempty"`
 }
 
 var apiCanonicalLimitations = []string{
@@ -268,7 +283,7 @@ func apiCanonEvidenceOf(source, ref string) *apiCanonEvidence {
 	if source == "" || ref == "" {
 		return nil
 	}
-	return &apiCanonEvidence{SourceID: source, EvidenceRef: ref}
+	return &apiCanonEvidence{SourceID: source, ProvenanceKind: asm.APISourceProvenance(source), EvidenceRef: ref}
 }
 
 func apiIdentityStatus(ok bool) string {
@@ -308,7 +323,8 @@ func apiCanonicalDocument(x apiInvSelected, sources []db.APISourceRow, claims ap
 		key, err := asm.APIOperationKey(asm.APIOperationIdentity{ScheduleID: id, ServiceID: o.ServiceID, Method: o.Method, Kind: o.Kind, SafePath: o.SafePath})
 		auth, authClaims := claims.authentication(o.ID)
 		c := apiCanonOperation{APIOperationRow: o.APIOperationRow, OriginStatus: "known", Identity: apiIdentityStatus(err == nil && key == o.ID),
-			Authentication: auth, AuthenticationClaims: authClaims, Evidence: apiCanonEvidenceOf(o.SourceID, o.EvidenceRef)}
+			Authentication: auth, AuthenticationClaims: authClaims, Evidence: apiCanonEvidenceOf(o.SourceID, o.EvidenceRef),
+			Correlation: x.corr.of(o.ID, o.OriginID)}
 		if o.OriginID == "" || !origins[o.OriginID] {
 			c.OriginStatus = "unknown"
 			out.Partial = true
@@ -353,6 +369,7 @@ func apiCanonicalDocument(x apiInvSelected, sources []db.APISourceRow, claims ap
 			}
 		}
 	}
+	out.Relationships = append(out.Relationships, x.corr.edgesIn(snap)...)
 	sort.Slice(out.Relationships, func(i, j int) bool {
 		a, b := out.Relationships[i], out.Relationships[j]
 		if a.From != b.From {
@@ -583,7 +600,7 @@ func (c apiExportClaims) canonical(param string) apiCanonSchema {
 				for _, src := range slot.Sources {
 					for _, v := range src.Values {
 						s.Claims = append(s.Claims, apiCanonClaim{Value: v.Value, Provenance: asm.APISchemaFactDocumented, Confidence: v.Confidence,
-							SourceID: src.SourceID, RevisionID: src.RevisionID})
+							SourceID: src.SourceID, ProvenanceKind: asm.APISourceProvenance(src.SourceID), RevisionID: src.RevisionID})
 					}
 				}
 			}
@@ -592,7 +609,8 @@ func (c apiExportClaims) canonical(param string) apiCanonSchema {
 			var obs []apiCanonClaim
 			for _, o := range c.observed[param] {
 				if o.Kind == kind {
-					obs = append(obs, apiCanonClaim{Value: o.Value, Provenance: asm.APISchemaFactObserved, Confidence: o.Confidence, SourceID: o.SourceID})
+					obs = append(obs, apiCanonClaim{Value: o.Value, Provenance: asm.APISchemaFactObserved, Confidence: o.Confidence, SourceID: o.SourceID,
+						ProvenanceKind: asm.APISourceProvenance(o.SourceID)})
 				}
 			}
 			sort.Slice(obs, func(i, j int) bool {
@@ -898,6 +916,9 @@ func (s *Server) apiInvSVGExport(w http.ResponseWriter, r *http.Request) {
 //	identity          verified when the id equals the key recomputed from the stored identity, otherwise mismatch
 //	parameter_count   number of exported parameters of the operation
 //	documented_first_at, documented_last_at, observed_first_at, observed_last_at
+//	correlated_operation_ids  the derived counterpart (#431): on an observed operation the declared base-path operation it
+//	                  is correlated with, on a declared one the correlated observed operations sorted and joined with "|";
+//	                  empty when there is none (ambiguity and the reason are in api_inventory.json)
 //
 // api_parameters.csv, one row per parameter of the selection:
 //
@@ -917,11 +938,12 @@ func (s *Server) apiInvSVGExport(w http.ResponseWriter, r *http.Request) {
 //	documented_first_at, documented_last_at, observed_first_at, observed_last_at
 
 var apiCSVOperationColumns = []string{"operation_id", "service_id", "origin_id", "origin_status", "method", "kind", "safe_path", "identity",
-	"parameter_count", "documented_first_at", "documented_last_at", "observed_first_at", "observed_last_at"}
+	"parameter_count", "documented_first_at", "documented_last_at", "observed_first_at", "observed_last_at", "correlated_operation_ids",
+	"latest_provenance_kind"}
 
 var apiCSVParameterColumns = []string{"parameter_id", "operation_id", "direction", "response_selector", "location", "name", "media_type",
 	"body_path", "identity", "requiredness", "type_documented", "type_observed", "type_conflict",
-	"documented_first_at", "documented_last_at", "observed_first_at", "observed_last_at"}
+	"documented_first_at", "documented_last_at", "observed_first_at", "observed_last_at", "latest_provenance_kind"}
 
 // apiCSVCell makes one cell inert in a spreadsheet: a leading "=", "+", "-", "@", tab or carriage return gets a "'".
 func apiCSVCell(s string) string {
@@ -997,9 +1019,19 @@ func apiOperationsCSV(x apiInvSelected) ([]byte, error) {
 			status = "unknown"
 		}
 		rows = append(rows, []string{o.ID, o.ServiceID, o.OriginID, status, o.Method, o.Kind, o.SafePath, apiIdentityStatus(err == nil && key == o.ID),
-			strconv.Itoa(counts[o.ID]), apiCSVTime(o.DocumentedFirstAt), apiCSVTime(o.DocumentedLastAt), apiCSVTime(o.ObservedFirstAt), apiCSVTime(o.ObservedLastAt)})
+			strconv.Itoa(counts[o.ID]), apiCSVTime(o.DocumentedFirstAt), apiCSVTime(o.DocumentedLastAt), apiCSVTime(o.ObservedFirstAt), apiCSVTime(o.ObservedLastAt),
+			x.corr.counterparts(o.ID), apiCSVProvenance(o.SourceID)})
 	}
 	return apiCSVEncode(apiCSVOperationColumns, rows)
+}
+
+// apiCSVProvenance is the provenance kind of the latest evidence source of a record ("" when it has none). The CSV
+// carries the closed kind token only, never the source id.
+func apiCSVProvenance(source string) string {
+	if source == "" {
+		return ""
+	}
+	return asm.APISourceProvenance(source)
 }
 
 // apiCSVTypes splits the type claims of a parameter into its documented and observed tokens, each sorted and distinct.
@@ -1046,7 +1078,8 @@ func apiParametersCSV(x apiInvSelected, claims apiExportClaims) ([]byte, error) 
 		documented, observed := apiCSVTypes(schema.Type)
 		rows = append(rows, []string{p.ID, p.OperationID, p.Direction, p.ResponseSelector, p.Location, p.Name, p.MediaType, bodyPath,
 			apiIdentityStatus(verified), schema.Requiredness, documented, observed, strconv.FormatBool(schema.Type.Conflict),
-			apiCSVTime(p.DocumentedFirstAt), apiCSVTime(p.DocumentedLastAt), apiCSVTime(p.ObservedFirstAt), apiCSVTime(p.ObservedLastAt)})
+			apiCSVTime(p.DocumentedFirstAt), apiCSVTime(p.DocumentedLastAt), apiCSVTime(p.ObservedFirstAt), apiCSVTime(p.ObservedLastAt),
+			apiCSVProvenance(p.SourceID)})
 	}
 	return apiCSVEncode(apiCSVParameterColumns, rows)
 }
