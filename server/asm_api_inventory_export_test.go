@@ -126,7 +126,7 @@ func TestAPIInventoryExportsRefuseACutSnapshot(t *testing.T) {
 		if _, err := apiOpenAPIDocument(x, strings.Repeat("a", 64), apiExportClaims{}); !errors.Is(err, errAPIExportTooLarge) {
 			t.Errorf("%s: openapi = %v", name, err)
 		}
-		if _, err := apiExportLoadClaims(context.Background(), x); !errors.Is(err, errAPIExportTooLarge) {
+		if _, err := apiExportLoadClaims(context.Background(), &x); !errors.Is(err, errAPIExportTooLarge) {
 			t.Errorf("%s: claims = %v", name, err)
 		}
 		if _, err := apiOperationsCSV(x); !errors.Is(err, errAPIExportTooLarge) {

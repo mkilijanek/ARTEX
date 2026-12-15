@@ -11,7 +11,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { api } from "@/lib/api";
+import { api, http } from "@/lib/api";
 import type { ASMSchedule } from "@/lib/asm";
 import {
   API_INV_EXPORT_FORMATS,
@@ -49,6 +49,7 @@ import {
   type ExportError,
   evidenceKey,
   exportError,
+  fetchOpenAPIOmissions,
   firstList,
   graphJSONTruncated,
   groupParameters,
@@ -60,7 +61,10 @@ import {
   loadedOf,
   mergeRelationships,
   nestFields,
+  OPENAPI_OMISSIONS_SHOWN,
   OPENAPI_PICK_ORIGIN,
+  type OpenAPIOmissionList,
+  type OpenAPIOmissionManifest,
   type OriginBranch,
   type OriginChoice,
   operationHref,
@@ -333,7 +337,9 @@ function ExportActions({
         <p id={reasonId} className="text-muted-foreground text-xs">
           OpenAPI 3.1 unavailable here: {openapi.reason}
         </p>
-      ) : null}
+      ) : (
+        <OpenAPIOmissions scheduleId={scheduleId} sel={sel} originId={openapi.origin} what={what} />
+      )}
       <ExportStatus x={x} />
     </div>
   );
@@ -364,8 +370,107 @@ function OpenAPIOriginExport({
         <DownloadIcon className="size-3.5" />
         OpenAPI 3.1
       </Button>
+      <OpenAPIOmissions scheduleId={scheduleId} sel={sel} originId={originId} what={what} />
       <ExportStatus x={x} />
     </div>
+  );
+}
+
+// OpenAPIOmissions shows, on request, the omission manifest of the OpenAPI 3.1 document of one origin of a selection: the
+// projection's own omissions and the records left out before it (export_omissions), at most OPENAPI_OMISSIONS_SHOWN of
+// each, as text. It reads the document again (the download is saved as opaque bytes and never parsed for display); a
+// document without a readable manifest says so, never "no omissions".
+function OpenAPIOmissions({
+  scheduleId,
+  sel,
+  originId,
+  what,
+}: {
+  scheduleId: number;
+  sel: APIInvExportSelection;
+  originId: string;
+  what: string;
+}) {
+  const [state, setState] = React.useState<
+    | { kind: "idle" | "busy" }
+    | { kind: "ready"; manifest: OpenAPIOmissionManifest | null }
+    | { kind: "error"; error: ExportError }
+  >({ kind: "idle" });
+  const load = async () => {
+    setState({ kind: "busy" });
+    try {
+      const manifest = await fetchOpenAPIOmissions((p) => http<unknown>(p), scheduleId, sel, originId);
+      setState({ kind: "ready", manifest });
+    } catch (e) {
+      setState({ kind: "error", error: exportError(e) });
+    }
+  };
+  return (
+    <div className="space-y-1" data-testid="openapi-omissions">
+      <Button
+        size="sm"
+        variant="ghost"
+        disabled={state.kind === "busy"}
+        aria-label={`Omission manifest of the OpenAPI 3.1 of ${what}`}
+        onClick={() => void load()}
+      >
+        Omission manifest
+      </Button>
+      <div aria-live="polite" className="space-y-1 text-xs">
+        {state.kind === "error" ? (
+          <Alert variant="destructive">
+            <AlertTitle>{state.error.title}</AlertTitle>
+            <AlertDescription>{state.error.message}</AlertDescription>
+          </Alert>
+        ) : null}
+        {state.kind === "ready" && state.manifest === null ? (
+          <p className="text-amber-700 dark:text-amber-300">
+            Omission manifest unavailable: the document carries no readable x-artex-inventory omission lists.
+          </p>
+        ) : null}
+        {state.kind === "ready" && state.manifest !== null ? (
+          <>
+            <OmissionList
+              title="Not representable in OpenAPI (x-artex-inventory.omissions)"
+              list={state.manifest.projection}
+            />
+            <OmissionList
+              title="Left out before the projection (x-artex-inventory.export_omissions)"
+              list={state.manifest.exported}
+            />
+            <p className="text-muted-foreground">Every record stays in the canonical JSON export.</p>
+          </>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function OmissionList({ title, list }: { title: string; list: OpenAPIOmissionList }) {
+  return (
+    <section aria-label={title} className="space-y-0.5">
+      <p className="font-medium">
+        {title}: {list.total}
+      </p>
+      {list.total === 0 ? <p className="text-muted-foreground">None listed.</p> : null}
+      {list.entries.length > 0 ? (
+        <ul className="space-y-0.5">
+          {list.entries.map((e, i) => (
+            // The list has no key of its own: an id may repeat with another reason, and unreadable values are alike.
+            // biome-ignore lint/suspicious/noArrayIndexKey: the entries are a fixed, ordered read of one document.
+            <li key={i} className="break-all font-mono">
+              {e.reason}
+              {e.entity !== null ? ` (${e.entity})` : ""} {e.id}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {list.total > list.entries.length ? (
+        <p className="text-muted-foreground">
+          {list.total - list.entries.length} more in the file (the first {OPENAPI_OMISSIONS_SHOWN} are shown).
+        </p>
+      ) : null}
+    </section>
   );
 }
 

@@ -153,7 +153,9 @@ func (s *Server) apiExportLoad(w http.ResponseWriter, r *http.Request) (*http.Re
 //     type, format and the presence-flag constraints (nullable, deprecated, read_only, write_only, unique_items,
 //     has_pattern, has_enum, has_default; never a pattern, an enum member or a default) and the integer bounds (bounds,
 //     by bound name, each value "name=N"), each claim with its provenance (documented or observed), confidence and source
-//     (LoadAPIExportClaims says which claims); a kind with no claim is "not_exported", never guessed;
+//     (LoadAPIExportClaims says which claims); a kind with no claim is "not_exported", never guessed. A parameter with a
+//     stored claim the export cannot interpret has every claim withheld and is listed in projection_omissions (entity
+//     "parameter_schema", reason "schema_claim_invalid", #512);
 //   - relationships: typed edges exposes (origin to operation), has_parameter (operation to parameter), contains
 //     (body field to nested field) and observed_as (declared to observed operation, #431), ordered by from, to, kind; no
 //     edge names a record outside the export;
@@ -438,7 +440,7 @@ func (s *Server) apiInvCanonicalExport(w http.ResponseWriter, r *http.Request) {
 		apiExportFailure(w, err)
 		return
 	}
-	claims, err := apiExportLoadClaims(r.Context(), x)
+	claims, err := apiExportLoadClaims(r.Context(), &x)
 	if err != nil {
 		apiExportFailure(w, err)
 		return
@@ -463,8 +465,11 @@ type apiExportClaims struct {
 
 // apiExportLoadClaims reads and aggregates the claims of the selection's parameters. A selection with more claims than
 // an export carries, or whose aggregate had to drop any, is refused (errAPIExportTooLarge), never exported in part.
-func apiExportLoadClaims(ctx context.Context, x apiInvSelected) (apiExportClaims, error) {
-	if err := apiExportComplete(x); err != nil {
+// A stored claim the export cannot interpret (asm.ValidAPISchemaClaim, #512) withholds every claim of its parameter, so
+// that parameter's schema is unknown, never half-stated; the parameter is added to x.omitted as entity
+// "parameter_schema", reason "schema_claim_invalid".
+func apiExportLoadClaims(ctx context.Context, x *apiInvSelected) (apiExportClaims, error) {
+	if err := apiExportComplete(*x); err != nil {
 		return apiExportClaims{}, err
 	}
 	ids := make([]string, 0, len(x.snap.Parameters))
@@ -478,6 +483,7 @@ func apiExportLoadClaims(ctx context.Context, x apiInvSelected) (apiExportClaims
 	if truncated {
 		return apiExportClaims{}, errAPIExportTooLarge
 	}
+	rows = apiExportWithholdInvalid(x, rows)
 	out, err := apiExportClaimsOf(rows)
 	if err != nil {
 		return apiExportClaims{}, err
@@ -494,6 +500,36 @@ func apiExportLoadClaims(ctx context.Context, x apiInvSelected) (apiExportClaims
 		return apiExportClaims{}, errAPIExportTooLarge
 	}
 	return out, out.addOperationClaims(opRows)
+}
+
+// apiExportWithholdInvalid drops every claim of a parameter that has a claim asm.ValidAPISchemaClaim refuses and lists
+// that parameter in x.omitted, in the order of apiProjectionInput.
+func apiExportWithholdInvalid(x *apiInvSelected, rows []asm.APISchemaClaim) []asm.APISchemaClaim {
+	invalid := map[string]bool{}
+	for _, c := range rows {
+		if !asm.ValidAPISchemaClaim(c) {
+			invalid[c.ParameterID] = true
+		}
+	}
+	if len(invalid) == 0 {
+		return rows
+	}
+	kept := make([]asm.APISchemaClaim, 0, len(rows))
+	for _, c := range rows {
+		if !invalid[c.ParameterID] {
+			kept = append(kept, c)
+		}
+	}
+	for id := range invalid {
+		x.omitted = append(x.omitted, apiOmission{Entity: "parameter_schema", ID: id, Reason: "schema_claim_invalid"})
+	}
+	sort.Slice(x.omitted, func(i, j int) bool {
+		if x.omitted[i].Entity != x.omitted[j].Entity {
+			return x.omitted[i].Entity < x.omitted[j].Entity
+		}
+		return x.omitted[i].ID < x.omitted[j].ID
+	})
+	return kept
 }
 
 // addOperationClaims adds the documented operation claims, each validated by the operation claim model.
@@ -666,8 +702,9 @@ func (c apiExportClaims) canonical(param string) apiCanonSchema {
 
 // apiOpenAPIDocument is the OpenAPI 3.1 projection (asm.BuildAPIOpenAPI31) of the selection for one origin, with the
 // export context added to its x-artex-inventory extension: the schedule, the selection, the coverage and the records left
-// out before the projection (export_omissions; the projection's own losses stay in omissions). The caller checked the
-// origin is one of the selection.
+// out before the projection, with the parameters whose stored schema was withheld (export_omissions, entity
+// "parameter_schema": the parameter is in the document with an unknown schema; the projection's own losses stay in
+// omissions). The caller checked the origin is one of the selection.
 func apiOpenAPIDocument(x apiInvSelected, originID string, claims apiExportClaims) ([]byte, error) {
 	if err := apiExportComplete(x); err != nil {
 		return nil, err
@@ -733,7 +770,7 @@ func (s *Server) apiInvOpenAPIExport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "the selection spans several origins: select one with ?origin=<id>")
 		return
 	}
-	claims, err := apiExportLoadClaims(r.Context(), x)
+	claims, err := apiExportLoadClaims(r.Context(), &x)
 	if err != nil {
 		apiExportFailure(w, err)
 		return
@@ -1119,7 +1156,7 @@ func (s *Server) apiInvParametersCSVExport(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	claims, err := apiExportLoadClaims(r.Context(), x)
+	claims, err := apiExportLoadClaims(r.Context(), &x)
 	if err != nil {
 		apiExportFailure(w, err)
 		return

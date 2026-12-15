@@ -480,6 +480,72 @@ export function graphJSONTruncated(text: string): boolean | null {
   return null;
 }
 
+// ---- The omission manifest of an OpenAPI export (#512) ----
+
+// One entry of an OpenAPI omission list. entity is null in the projection's own list (asm.APIProjectionOmission has none).
+// A value outside its grammar (a 64 hex digest for the id, a lower-case token for entity and reason) is replaced by
+// OMISSION_UNREADABLE: the view never echoes it.
+export interface OpenAPIOmissionEntry {
+  entity: string | null;
+  id: string;
+  reason: string;
+}
+
+// entries are the first OPENAPI_OMISSIONS_SHOWN of the list; total is the length of the whole list in the document.
+export interface OpenAPIOmissionList {
+  entries: OpenAPIOmissionEntry[];
+  total: number;
+}
+
+// projection is x-artex-inventory.omissions (what the OpenAPI projection could not represent); exported is
+// x-artex-inventory.export_omissions (records left out before the projection, and parameters whose stored schema was
+// withheld). The canonical api_inventory.json keeps every record either way.
+export interface OpenAPIOmissionManifest {
+  projection: OpenAPIOmissionList;
+  exported: OpenAPIOmissionList;
+}
+
+export const OPENAPI_OMISSIONS_SHOWN = 50;
+export const OMISSION_UNREADABLE = "(unreadable value)";
+const OMISSION_TOKEN_RE = /^[a-z0-9_]{1,64}$/;
+
+const omissionToken = (v: unknown): string =>
+  typeof v === "string" && OMISSION_TOKEN_RE.test(v) ? v : OMISSION_UNREADABLE;
+
+function omissionList(all: unknown[], withEntity: boolean): OpenAPIOmissionList {
+  const entries = all.slice(0, OPENAPI_OMISSIONS_SHOWN).map((e): OpenAPIOmissionEntry => {
+    const o: Record<string, unknown> = isObj(e) ? e : {};
+    return {
+      entity: withEntity ? omissionToken(o.entity) : null,
+      id: isDigestId(o.id) ? o.id : OMISSION_UNREADABLE,
+      reason: omissionToken(o.reason),
+    };
+  });
+  return { entries, total: all.length };
+}
+
+// parseOpenAPIOmissions reads both omission lists of an openapi.json document, bounded. A document without its
+// x-artex-inventory extension or either list is null ("manifest unavailable"), never "no omissions".
+export function parseOpenAPIOmissions(v: unknown): OpenAPIOmissionManifest | null {
+  if (!isObj(v)) return null;
+  const inv = v["x-artex-inventory"];
+  if (!isObj(inv) || !Array.isArray(inv.omissions) || !Array.isArray(inv.export_omissions)) return null;
+  return { projection: omissionList(inv.omissions, false), exported: omissionList(inv.export_omissions, true) };
+}
+
+// fetchOpenAPIOmissions reads the OpenAPI document of one origin of a selection (the path apiInvExportTarget builds) and
+// returns its omission manifest; null when the selection is not valid or the document carries no readable manifest.
+export async function fetchOpenAPIOmissions(
+  get: APIInvGet,
+  schedule: number,
+  sel: APIInvExportSelection,
+  origin: string,
+): Promise<OpenAPIOmissionManifest | null> {
+  const target = apiInvExportTarget(schedule, "openapi.json", sel, origin);
+  if (!target) return null;
+  return parseOpenAPIOmissions(await get(target.path));
+}
+
 // downloadBlob re-types an export as an opaque byte stream before it is saved, so a browser never renders it (the SVG in
 // particular is a file to save, not an image of this page).
 export function downloadBlob(body: Blob): Blob {
