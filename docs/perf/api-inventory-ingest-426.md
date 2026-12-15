@@ -13,7 +13,8 @@ Every number is **MEASURED** unless it is marked *estimate* or *inference*.
    - The real import shape costs about twice as much: documented, partial, 40,000 schema claims. Its re-observation p50 / p95 is **22.6 / 36.5 s** at 50 % and **25.3 / 41.8 s** at 100 %, measured on the database layer without a deadline.
    - End to end through `asmImportOfflineOpenAPI` at 50 %, **30 of 30 maximum-size imports timed out** at 10 s: 10 first inserts and 20 re-observations.
 2. **Batched writes do not apply. The ingest is already batched.** Every table is written by one set-based `INSERT ... SELECT FROM jsonb_to_recordset($n::jsonb)` per ingest, not row by row. On a 20,000-row payload, decoding takes 59–61 ms. That decode is the only work a multi-row VALUES or COPY path would replace (see Evidence). The rest of the cost is per-row write work that any batching keeps: a new tuple version, index entries, WAL with full-page images, and foreign key triggers.
-3. **No fix is included. A decision is needed** between the measured alternatives at the end: a deadline policy, migration candidates, or deployment configuration.
+3. **Worst case found: the first maximum-size imports into a fresh schedule take 149–193 s.** It was reproduced 3 times: the import-shape fill of run 1, the end-to-end fill of run 3, and a dedicated run with `auto_explain`. The cause is a plan choice, not write volume; see "First imports into an empty schedule".
+4. **No fix is included. A decision is needed** between the measured alternatives at the end: a deadline policy, migration candidates, or deployment configuration.
 
 ## Environment
 
@@ -81,7 +82,7 @@ Phases:
 - `before_commit_to_end` covers the retention, which is a no-op here, and COMMIT. COMMIT runs the deferred foreign key checks.
 - `prepare_go` is `prepareAPIRevision` timed on its own. It is also inside the total.
 
-Other recorded data: WAL bytes per sample (`pg_current_wal_lsn` delta), `pg_stat_bgwriter` checkpoints before and after each batch, and `pg_stat_statements` with I/O and WAL columns. The benchmark's own cleanup `DELETE`s are excluded from the statement tables.
+Other recorded data: WAL bytes per sample (`pg_current_wal_lsn` delta), `pg_stat_bgwriter` checkpoints before and after each batch, and `pg_stat_statements` with I/O and WAL columns. The benchmark's own cleanup `DELETE`s are excluded from the statement tables only from run 2 on. Run 1's first-insert tables still contain them, for example `DELETE FROM asm_api_sources` at 10.6 s.
 
 **End to end:** `TestOfflineImportCapacityMaxSize` in `server/asm_api_import_capacity_test.go`, same gate.
 
@@ -134,9 +135,39 @@ Checkpoints:
 
 - Without a database, normalization takes p50 212 / p95 238 ms and mapping p50 416 / p95 485 ms (n=20).
 - Normalization plus mapping therefore take about 0.65 s of the 10 s. The ingest gets about 9.35 s, and at 50 % it needs 22.6 s at p50 (table above).
-- Every failed import failed atomically, with `DeadlineExceeded` as the cause, and no other error occurred.
-- *Not covered:* whether a timed-out import left rows is asserted by the existing tests (#407: `TestOfflineImportFaultMidIngestRollsBack`, `TestAPIInventoryOfflineImportFaultLeavesNothing`), not by this benchmark.
-- The fill imports, untimed setup, took 19.9–44.0 s each, except the first two (180 and 187 s, on an empty schedule; not investigated).
+- Every failed import returned `DeadlineExceeded` as its cause, and no other error occurred. This benchmark does **not** check that a timed-out import left no rows. That is covered by the existing #394/#407 tests (`TestOfflineImportFaultMidIngestRollsBack`, `TestAPIInventoryOfflineImportFaultLeavesNothing`).
+- The fill imports, untimed setup without a deadline, took 19.9–44.0 s each, except the first two: **180 s and 187 s**, into the empty schedule. See the next section.
+
+## First imports into an empty schedule (149–193 s)
+
+The first two maximum-size revisions of the import shape into a new database took:
+- run 1, DB layer: fill maximum **192.7 s** (`fill_full_size_revisions`, specification shape at 50 %);
+- run 3, end to end: **180 s and 187 s**;
+- a dedicated reproduction on a fresh container with `auto_explain` (`log_min_duration` 3 s, `log_analyze`, `log_triggers`, `log_nested_statements`): **149 s and 165 s**.
+
+The #424 shape, which has no claims, shows no such spike (fill maximum 17.8 s).
+
+In the reproduction, nearly all of that time is one foreign key trigger of the claims insert:
+
+```
+INSERT INTO asm_api_schema_claims ... (40,000 rows)                     duration: 149,215 ms   (2nd revision: 165,397 ms)
+  Insert on asm_api_schema_claims (actual time=2535 ms)
+  Trigger for constraint asm_api_schema_claims_..._fa_fkey: time=2095 ms calls=40000
+  Trigger for constraint asm_api_schema_claims_..._pa_fkey: time=144569 ms calls=40000   (2nd: 160030 ms)
+```
+
+The `pa` foreign key references `asm_api_parameter_observations (schedule_id, source_id, revision_id, parameter_id)`. Its check is a cached generic plan.
+
+On a table that was never analyzed, the planner chooses the 5018 index `asm_api_parameter_observations_opobs_idx (schedule_id, source_id, revision_id, operation_id)` for that check and filters on `parameter_id`. Every call then reads the whole revision. Measured on a copy of the table (`LIKE ... INCLUDING ALL`, 40,000 rows, not analyzed): one check took 16.7 ms with `Rows Removed by Filter: 20000`. After `ANALYZE`, the same generic plan uses `(schedule_id, parameter_id)` instead.
+
+The spike ends once autoanalyze has run, which replans the check. Later revisions took 20–50 s, as above.
+
+*Inference:* 5018 (#425) introduced this, because before it no index had the `(schedule_id, source_id, revision_id)` prefix without `parameter_id`. It hits the first maximum-size imports of every new deployment, and of any schedule whose tables were not yet analyzed. Candidates, none implemented:
+- `ANALYZE` of the observation table in the ingest path;
+- a migration that serves the cascade lookup without becoming the preferred plan for the parameter check;
+- an `asm_api_schema_claims` foreign key that matches an index exactly.
+
+Each needs its own measured PR.
 
 ## Evidence that batching would not help
 
@@ -149,7 +180,7 @@ On the import-shape database at 96 % (480,000 parameters, 1.8 M schema claims), 
 | same, key order | 4,918 ms |
 | same rows, `ON CONFLICT DO NOTHING` (key probes, no tuple written) | 1,355 ms |
 | plain `UPDATE ... FROM` of the same 20,000 rows (no upsert) | 4,815 ms |
-| `EXPLAIN (ANALYZE, BUFFERS, WAL)` of the production upsert | 22,391 ms, I/O read 1.0 s + write 0.9 s, WAL 265 MB with 40,144 FPI |
+| `EXPLAIN (ANALYZE, BUFFERS, WAL)` of the production upsert, the **first, cold run** of the session | 22,391 ms, I/O read 1.0 s + write 0.9 s, WAL 265 MB with 40,144 FPI. Its I/O lines explain only about 2 s; the 40k FPI are consistent with a run right after a checkpoint. The cause of the rest is not established, and the warm runs above are the comparable figures. |
 | `EXPLAIN (ANALYZE, BUFFERS, WAL)` of a 40,000-row `asm_api_schema_claims` insert | 10,617 ms; the immediate FK to `asm_api_source_revisions` takes 994 ms over 40,000 calls and the FK to `asm_api_parameter_observations` 1,976 ms over 40,000 calls; WAL 132 MB |
 
 Conclusions:
@@ -161,7 +192,10 @@ Conclusions:
 ## Alternatives that need a decision (none implemented)
 
 1. **Deadline policy for maximum-size imports.**
-   - The measured database-layer p50 of a maximum import is 22.6 s at 50 % and 25.3 s at 100 % (p95 36.5 / 41.8 s). On this host, no deadline under about 45 s passes p95.
+   - The measured database-layer p50 of a maximum import is 22.6 s at 50 % and 25.3 s at 100 % (p95 36.5 / 41.8 s).
+   - A first insert at 96 % reached 60.3 s (p95 = max, n=10).
+   - The first imports into an empty schedule took 149–193 s (n=6), and that cause is separate (see above).
+   - So on this host no plain deadline covers the worst case, and the plan regression should be fixed before a policy is chosen.
    - Alternatively, a size-dependent deadline or an import that runs as a job instead of within the request. Either one needs an explicit owner decision under #314. **The deadline was not raised.**
 2. **Migration candidates. They need a migration, so they were not implemented. Each needs its own measured PR.**
    - `fillfactor` below 100 on `asm_api_parameters` and `asm_api_operations`, to allow HOT updates of the first/last timestamps, which are not indexed. *Estimate:* it removes most of the three index inserts per re-observed parameter, at the cost of a larger heap.
@@ -175,3 +209,4 @@ Conclusions:
 - No measurement on a quiet or CPU-isolated host. None was available.
 - No pruning variant. #425 / 5018 measured it, and the prune overhead after 5018 is about 0.75 s.
 - End to end at 100 %: **NOT_RUN** (time budget). At 50 % every sample already timed out.
+- The focused db and server test suites ran on the tree before the last edits to the two gated benchmark files. Those edits only change which level is filled when a level is selected. Re-run on the final tree: see the PR.

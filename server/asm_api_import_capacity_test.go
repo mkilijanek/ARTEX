@@ -300,6 +300,9 @@ func TestOfflineImportCapacityMaxSize(t *testing.T) {
 		if pct == 100 {
 			firstAt = target - ops
 		}
+		if onlyLevel == "50" && pct == 100 {
+			break // nothing left to measure: do not fill a level that is not measured
+		}
 		if pct == 50 {
 			// The probe origin's first document counts towards the occupancy.
 			fillTo(firstAt - ops)
@@ -307,9 +310,6 @@ func TestOfflineImportCapacityMaxSize(t *testing.T) {
 			filled += ops
 		} else {
 			fillTo(firstAt)
-		}
-		if onlyLevel == "50" && pct == 100 {
-			break // nothing left to measure: do not fill a level that is not measured
 		}
 		if onlyLevel != "" && onlyLevel != fmt.Sprint(pct) {
 			fillTo(target)
