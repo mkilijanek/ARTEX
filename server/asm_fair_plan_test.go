@@ -6,6 +6,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"reflect"
@@ -236,20 +237,31 @@ func TestASMFairPlanLeftoverExplicit(t *testing.T) {
 	}
 }
 
-// Equal inputs, equal plan: two schedules with the same baseline and CT names check and defer the same hosts.
+// Equal inputs, equal plan: two schedules with the same baseline and CT names check and defer the same hosts, in
+// their first run (cursor 0) and in their second (the same cursor, carried from the first).
 func TestASMFairPlanDeterministic(t *testing.T) {
-	var prev map[string]string
+	var prev [2]map[string]string
+	var prevCur [2]int64
 	for i := 0; i < 2; i++ {
-		_, st, dns := fairRun(t, fairFixture(t, fairCap, fairLarger, fairNew, 4))
-		if prev != nil && !reflect.DeepEqual(prev, dns) {
-			for k, v := range dns {
-				if prev[k] != v {
-					t.Errorf("%s: %q then %q", k, prev[k], v)
+		f := fairFixture(t, fairCap, fairLarger, fairNew, 4)
+		start := f.clock.Now()
+		for j := 0; j < 2; j++ {
+			f.clock.set(start.Add(time.Duration(j) * time.Minute))
+			run, st, dns := fairRun(t, f)
+			cur := parseASMCounters(f.reload(run).Counters)[asmCtrBaseCursor]
+			if i == 1 && (!reflect.DeepEqual(prev[j], dns) || prevCur[j] != cur) {
+				for k, v := range dns {
+					if prev[j][k] != v {
+						t.Errorf("%s: %q then %q", k, prev[j][k], v)
+					}
 				}
+				t.Fatalf("run %d of schedule 2 planned differently (cursor %d, %d): %s", j, prevCur[j], cur, st)
 			}
-			t.Fatalf("run %d planned differently: %s", i, st)
+			prev[j], prevCur[j] = dns, cur
 		}
-		prev = dns
+	}
+	if prevCur[1] == 0 {
+		t.Fatal("the second run did not rotate")
 	}
 }
 
@@ -266,5 +278,174 @@ func TestASMFairPlanSmallBaselineInFull(t *testing.T) {
 	}
 	if c := parseASMCounters(f.reload(run).Counters); c[asmCtrPlanDeferred] != 0 {
 		t.Fatalf("plan_budget_deferred %d", c[asmCtrPlanDeferred])
+	}
+}
+
+// fairChecked is the baseline hosts with an attempted dns_resolve (ok) in run.
+func fairChecked(dns map[string]string) map[string]bool {
+	out := map[string]bool{}
+	for k, v := range dns {
+		if strings.HasPrefix(k, "b0") && v == string(asm.CoverageOK)+"/" {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+// A baseline of 4x the cap is re-checked in full by consecutive runs: each run starts where the previous stopped
+// (baseline_cursor = the previous baseline_next), no host is skipped, and none is checked twice before the cycle
+// wraps (only the last run of the cycle may reach hosts of the first again).
+func TestASMFairPlanRotationCoversBaseline(t *testing.T) {
+	const n = 4 * fairCap
+	f := fairFixture(t, fairCap, n, fairNew, 0)
+	start := f.clock.Now()
+	seen := map[string]int{}
+	var first map[string]bool
+	var prevNext int64 = -1
+	runs := 0
+	for runs < 6 && len(seen) < n {
+		f.clock.set(start.Add(time.Duration(runs) * time.Minute))
+		run, st, dns := fairRun(t, f)
+		runs++
+		c := parseASMCounters(f.reload(run).Counters)
+		cur, ok := c[asmCtrBaseCursor]
+		if !ok {
+			t.Fatalf("run %d without %s: %v", runs, asmCtrBaseCursor, c)
+		}
+		if prevNext >= 0 && cur != prevNext {
+			t.Fatalf("run %d starts at %d, the previous run stopped at %d", runs, cur, prevNext)
+		}
+		if prevNext, ok = c[asmCtrBaseNext]; !ok {
+			t.Fatalf("run %d without %s: %v", runs, asmCtrBaseNext, c)
+		}
+		checked := fairChecked(dns)
+		if runs == 1 {
+			first = checked
+		}
+		before := len(seen)
+		for h := range checked {
+			if seen[h] > 0 && !(len(seen)+len(checked) > n && first[h]) {
+				t.Fatalf("run %d checked %s again within the cycle (%s)", runs, h, st)
+			}
+			seen[h]++
+		}
+		if len(seen) == before {
+			t.Fatalf("run %d checked no new baseline host: %s", runs, st)
+		}
+	}
+	if len(seen) != n || runs < 4 || runs > 5 {
+		t.Fatalf("%d of %d baseline hosts re-checked in %d runs, want all in 4 to 5", len(seen), n, runs)
+	}
+}
+
+// fairCutResolver ends the pipeline's context while it resolves name, as a process that dies there.
+type fairCutResolver struct {
+	*asmFakeResolver
+	name string
+	cut  func()
+}
+
+func (r *fairCutResolver) Resolve(ctx context.Context, name string) (asm.Resolution, error) {
+	if name == r.name && r.cut != nil {
+		r.cut()
+		<-ctx.Done()
+		return asm.Resolution{}, ctx.Err()
+	}
+	return r.asmFakeResolver.Resolve(ctx, name)
+}
+
+// fairRawRun is a running run of f (not driven), with its session.
+func fairRawRun(t *testing.T, f *asmFixture) (*db.ASMRun, *asmSession) {
+	t.Helper()
+	var cov asmCovRuns
+	cov.install(f)
+	_, run := f.run()
+	cov.mark(run)
+	ses, err := f.s.asmSessionForRun(context.Background(), run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return run, ses
+}
+
+// The cursor is durable: a run cut by a process death inside the baseline's rest stage keeps its baseline_cursor (a
+// pass of the same run after a restart takes it again), and a run after it that was ended interrupted, without a
+// baseline_next, re-checks the same part of the baseline instead of skipping it.
+func TestASMFairPlanCursorSurvivesRestart(t *testing.T) {
+	const n = 4 * fairCap
+	f := fairFixture(t, fairCap, n, fairNew, 0)
+	start := f.clock.Now()
+	run1, _, _ := fairRun(t, f)
+	next := parseASMCounters(f.reload(run1).Counters)[asmCtrBaseNext]
+	if next == 0 {
+		t.Fatalf("run 1 did not advance the cursor: %s", f.reload(run1).Counters)
+	}
+	f.clock.set(start.Add(time.Minute))
+	run2, ses := fairRawRun(t, f)
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	victim := fairName("b", (int(next)+fairShare+3)%n) // in the rest stage: after the share of run 2's rotation
+	rt := f.s.asmRT()
+	rt.resolver = &fairCutResolver{asmFakeResolver: f.res, name: victim, cut: func() { cancel(errors.New("process killed")) }}
+	if stop := f.s.asmRunPipeline(ctx, ses); stop != "stopped" {
+		t.Fatalf("cut pipeline: %q", stop)
+	}
+	c := parseASMCounters(f.reload(run2).Counters)
+	if c[asmCtrBaseCursor] != next {
+		t.Fatalf("run 2 cursor %d, want %d", c[asmCtrBaseCursor], next)
+	}
+	if _, ok := c[asmCtrBaseNext]; ok {
+		t.Fatalf("a cut run recorded %s: %v", asmCtrBaseNext, c)
+	}
+	if _, rot, err := f.s.asmBaselineRotation(context.Background(), ses); err != nil || int64(rot) != next {
+		t.Fatalf("a pass after the restart rotates from %d (%v), want %d", rot, err, next)
+	}
+	rt.resolver = f.res
+	f.s.asmDropBuf(run2.ID)
+	if ended, err := f.s.asmEndStaleRun(context.Background(), f.reload(run2)); err != nil || !ended {
+		t.Fatalf("recovery: ended=%v err=%v", ended, err)
+	}
+	f.clock.set(start.Add(2 * time.Minute))
+	run3, _, _ := fairRun(t, f)
+	if got := parseASMCounters(f.reload(run3).Counters)[asmCtrBaseCursor]; got != next {
+		t.Fatalf("run 3 after the interrupted run starts at %d, want %d (the part run 2 did not finish)", got, next)
+	}
+}
+
+// A pass of the pipeline after a restart that follows the deferral records no second PLAN_BUDGET attempt and does not
+// count the deferred hosts again.
+func TestASMFairPlanDeferredOnceAcrossRestart(t *testing.T) {
+	f := fairFixture(t, fairCap, fairLarger, fairNew, 0)
+	run, ses := fairRawRun(t, f)
+	if stop := f.s.asmRunPipeline(context.Background(), ses); stop != asmStopToolBudget {
+		t.Fatalf("first pass: %q", stop)
+	}
+	deferred := parseASMCounters(f.reload(run).Counters)[asmCtrPlanDeferred]
+	if deferred == 0 {
+		t.Fatal("nothing deferred")
+	}
+	if stop := f.s.asmRunPipeline(context.Background(), ses); stop != asmStopToolBudget {
+		t.Fatalf("pass after the restart: %q", stop)
+	}
+	if got := parseASMCounters(f.reload(run).Counters)[asmCtrPlanDeferred]; got != deferred {
+		t.Fatalf("plan_budget_deferred %d after the restart, was %d", got, deferred)
+	}
+	var hosts int64
+	for _, e := range f.coverage(run.ID).Entries {
+		k := 0
+		for _, a := range e.Attempts {
+			if a.Outcome == asm.CoverageBudgetExhausted && a.Detail == asmFPDetailPlanBudget {
+				k++
+			}
+		}
+		if k > 1 {
+			t.Fatalf("%s %s: %d PLAN_BUDGET attempts", e.Check, e.Target, k)
+		}
+		if k == 1 && strings.HasPrefix(e.Target, "b0") {
+			hosts++
+		}
+	}
+	if hosts == 0 || hosts > deferred {
+		t.Fatalf("%d deferred baseline hosts, counter %d", hosts, deferred)
 	}
 }

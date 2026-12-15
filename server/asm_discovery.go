@@ -295,7 +295,11 @@ func (s *Server) asmRunDiscovery(ctx context.Context, ses *asmSession) error {
 	// Fair planning (#484): the baseline re-check gets at most asmBaselineShare of the queue's cap here, before new
 	// discovery is planned, so a large baseline cannot use up the cap (and with it the tool budget) before the names CT
 	// finds. The rest of the baseline waits for asmRunBaselineRest, after the fingerprint stage.
-	seeds, base := asm.SeedDiscovery(ses.base), s.asmBaselineWork(ctx, ses)
+	seeds := asm.SeedDiscovery(ses.base)
+	base, _, err := s.asmBaselineRotation(ctx, ses)
+	if err != nil {
+		return err
+	}
 	share := min(len(base), asmBaselineShare(q.Cap(), len(seeds)))
 	if err := s.asmPlanWork(ctx, ses, rev, q, append(seeds, base[:share]...)); err != nil {
 		return err
@@ -306,8 +310,9 @@ func (s *Server) asmRunDiscovery(ctx context.Context, ses *asmSession) error {
 // asmRunBaselineRest is the last deterministic stage (#484): the baseline hosts asmRunDiscovery left for later, after
 // new discovery and its fingerprinting had their turn. As many as the run's item cap and tool budget still allow are
 // re-checked, and the fingerprint stage runs again for the ones that resolved; the others are recorded
-// budget_exhausted PLAN_BUDGET (asmDeferWork). A host new discovery already planned (CT named it too) is not planned
-// again.
+// budget_exhausted PLAN_BUDGET (asmDeferWork). A host new discovery already planned (CT named it too), or one this run
+// already deferred (a pass before a restart), is not planned again. At its end the stage records where the next run's
+// rotation starts (asmBaselineNext).
 func (s *Server) asmRunBaselineRest(ctx context.Context, ses *asmSession) error {
 	ctx, stop, rev, err := s.asmWorkBegin(ctx, ses)
 	if err != nil {
@@ -319,10 +324,17 @@ func (s *Server) asmRunBaselineRest(ctx context.Context, ses *asmSession) error 
 	if err != nil {
 		return err
 	}
-	base := s.asmBaselineWork(ctx, ses)
+	base, cur, err := s.asmBaselineRotation(ctx, ses)
+	if err != nil || len(base) == 0 {
+		return err
+	}
 	share := min(len(base), asmBaselineShare(q.Cap(), len(asm.SeedDiscovery(ses.base))))
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
 	items, totals, err := s.m.pg.ASMRunWork(wctx, ses.run.ID)
+	var man asm.CoverageManifest
+	if err == nil {
+		man, err = s.m.pg.ASMRunCoverage(wctx, ses.run.ID)
+	}
 	cancel()
 	if err != nil {
 		return fmt.Errorf("read work: %w", err)
@@ -331,14 +343,12 @@ func (s *Server) asmRunBaselineRest(ctx context.Context, ses *asmSession) error 
 	for _, w := range items {
 		planned[w.Item.Key()] = true
 	}
+	deferred := asmPlanDeferred(man)
 	var rest []asm.WorkItem
 	for _, it := range base[share:] {
-		if !planned[it.Key()] {
+		if !planned[it.Key()] && !deferred[asm.CheckDNS+" "+it.Target] {
 			rest = append(rest, it)
 		}
-	}
-	if len(rest) == 0 {
-		return nil
 	}
 	room := 0
 	if calls, ok := s.asmToolRoom(ctx, ses); ok {
@@ -355,7 +365,124 @@ func (s *Server) asmRunBaselineRest(ctx context.Context, ses *asmSession) error 
 			return err
 		}
 	}
-	return s.asmDeferWork(ctx, ses, rest[max(room, 0):])
+	if err := s.asmDeferWork(ctx, ses, rest[max(room, 0):]); err != nil {
+		return err
+	}
+	return s.asmBaselineNext(ctx, ses, base, cur)
+}
+
+// Counters of the baseline rotation (#484), each written once per run (asmSetCountersOnce): baseline_cursor is the
+// position in the sorted in-scope baseline where the run's re-check starts, baseline_next where the next run's starts.
+const (
+	asmCtrBaseCursor = "baseline_cursor"
+	asmCtrBaseNext   = "baseline_next"
+)
+
+// asmBaselineRotation is the run's baseline re-check items in the order they are planned (#484): the sorted in-scope
+// baseline rotated to start at the run's cursor, so that consecutive runs re-check consecutive parts of a baseline too
+// large for one run and every host is re-checked within ceil(baseline / share) healthy runs. The cursor comes from
+// durable state only: the run's own baseline_cursor (a pass after a restart), else the previous run's baseline_next
+// (where it stopped), else the previous run's baseline_cursor (it was cut before its end: its part again), else 0;
+// taken modulo the baseline's size and recorded as the run's baseline_cursor. Equal baseline and cursor, equal order.
+func (s *Server) asmBaselineRotation(ctx context.Context, ses *asmSession) ([]asm.WorkItem, int, error) {
+	base := s.asmBaselineWork(ctx, ses)
+	if len(base) == 0 {
+		return nil, 0, nil
+	}
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
+	defer cancel()
+	run, err := s.m.pg.GetASMRun(wctx, ses.run.ID)
+	if err != nil {
+		return nil, 0, fmt.Errorf("read run: %w", err)
+	}
+	v, ok := parseASMCounters(run.Counters)[asmCtrBaseCursor]
+	if !ok {
+		runs, err := s.m.pg.ListASMRuns(wctx, ses.run.ScheduleID, 50)
+		if err != nil {
+			return nil, 0, fmt.Errorf("read runs: %w", err)
+		}
+		for _, r := range runs {
+			if r.ID >= ses.run.ID {
+				continue
+			}
+			c := parseASMCounters(r.Counters)
+			if v, ok = c[asmCtrBaseNext]; !ok {
+				v = c[asmCtrBaseCursor]
+			}
+			break
+		}
+	}
+	cur := int(((v % int64(len(base))) + int64(len(base))) % int64(len(base)))
+	if err := s.asmSetCountersOnce(wctx, ses.run.ID, asmCounters{asmCtrBaseCursor: int64(cur)}); err != nil {
+		return nil, 0, fmt.Errorf("record the baseline cursor: %w", err)
+	}
+	return append(slices.Clone(base[cur:]), base[:cur]...), cur, nil
+}
+
+// asmBaselineNext records where the next run's rotation starts: at the first host of base (the run's rotation from cur)
+// without an attempted dns_resolve in this run (ok, empty, partial, failed or timeout; never one only not_run,
+// budget_exhausted or interrupted), so that no host is skipped; cur again when every host was attempted.
+func (s *Server) asmBaselineNext(ctx context.Context, ses *asmSession, base []asm.WorkItem, cur int) error {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
+	defer cancel()
+	man, err := s.m.pg.ASMRunCoverage(wctx, ses.run.ID)
+	if err != nil {
+		return fmt.Errorf("read coverage: %w", err)
+	}
+	attempted := map[string]bool{}
+	for _, e := range man.Entries {
+		if e.Check != asm.CheckDNS {
+			continue
+		}
+		for _, a := range e.Attempts {
+			switch a.Outcome {
+			case asm.CoverageOK, asm.CoverageEmpty, asm.CoveragePartial, asm.CoverageFailed, asm.CoverageTimeout:
+				attempted[e.Target] = true
+			}
+		}
+	}
+	next := cur
+	for i, it := range base {
+		if !attempted[it.Target] {
+			next = (cur + i) % len(base)
+			break
+		}
+	}
+	return s.asmSetCountersOnce(wctx, ses.run.ID, asmCounters{asmCtrBaseNext: int64(next)})
+}
+
+// asmSetCountersOnce sets the counters of kv that the running run does not have yet (a later pass of the same run, after
+// a restart, keeps the first value).
+func (s *Server) asmSetCountersOnce(wctx context.Context, runID int64, kv asmCounters) error {
+	return s.m.pg.WithASMRun(wctx, runID, func(t *db.ASMRunTx) error {
+		if t.Run.Status != db.ASMRunRunning {
+			return nil
+		}
+		c := parseASMCounters(t.Run.Counters)
+		changed := false
+		for k, v := range kv {
+			if _, ok := c[k]; !ok {
+				c[k], changed = v, true
+			}
+		}
+		if !changed {
+			return nil
+		}
+		return t.SetCounters(c.marshal())
+	})
+}
+
+// asmPlanDeferred is the set of "check target" of man with a budget_exhausted PLAN_BUDGET attempt.
+func asmPlanDeferred(man asm.CoverageManifest) map[string]bool {
+	out := map[string]bool{}
+	for _, e := range man.Entries {
+		for _, a := range e.Attempts {
+			if a.Outcome == asm.CoverageBudgetExhausted && a.Detail == asmFPDetailPlanBudget {
+				out[e.Check+" "+e.Target] = true
+			}
+		}
+	}
+	return out
 }
 
 // asmBaselineShare is how many baseline re-check items asmRunDiscovery plans before new discovery (#484): half of the
@@ -388,10 +515,20 @@ func (s *Server) asmDeferWork(ctx context.Context, ses *asmSession, items []asm.
 	}
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
 	defer cancel()
-	delta := asmCounters{asmCtrPlanDeferred: int64(len(items))}
+	man, err := s.m.pg.ASMRunCoverage(wctx, ses.run.ID)
+	if err != nil {
+		return fmt.Errorf("read coverage: %w", err)
+	}
+	done := asmPlanDeferred(man)
+	delta := asmCounters{}
 	if !s.asmUnlessSettled(ses.run.ID, func() {
 		for _, it := range items {
-			for _, ct := range s.asmWorkTargets(ses, asm.DurableWorkItem{Item: it}) {
+			targets := s.asmWorkTargets(ses, asm.DurableWorkItem{Item: it})
+			if len(targets) > 0 && done[targets[0][0]+" "+targets[0][1]] {
+				continue // already deferred by an earlier pass of this run (before a restart): recorded once (#484)
+			}
+			delta[asmCtrPlanDeferred]++
+			for _, ct := range targets {
 				delta = asmAddDelta(delta, s.asmRecordCoverage(wctx, ses.run.ID, asmWorkTool,
 					asm.CoverageEntry{Check: ct[0], Target: ct[1], Outcome: asm.CoverageBudgetExhausted, Detail: asmFPDetailPlanBudget}))
 			}
@@ -410,22 +547,24 @@ const asmBaselineOrigin = "baseline"
 
 // asmBaselineWork is a dns_resolve item for every host name of the run's baseline (#480), so that a host current
 // discovery does not produce again (it dropped out of CT, for example) still gets a dns_resolve entry and can qualify
-// its absence (ADR 0022 C1, C2), and one that still resolves is recorded and fingerprinted again. The discovery queue
-// refuses the names that are not in scope (excluded, not under a seed domain): they are neither resolved nor probed. An
-// IP literal has no dns_resolve check and is left out. Without a readable baseline there is nothing to re-check (an
+// its absence (ADR 0022 C1, C2), and one that still resolves is recorded and fingerprinted again. The names that are
+// not in scope (excluded, not under a seed domain) are left out, so they are never planned, resolved or probed and take
+// no part of the rotation (#484); so is an IP literal, which has no dns_resolve check. The items are sorted by host. Without a readable baseline there is nothing to re-check (an
 // unreadable one fails the run at its end).
 func (s *Server) asmBaselineWork(ctx context.Context, ses *asmSession) []asm.WorkItem {
 	base, _, err := s.asmBaseline(ctx, ses)
 	if err != nil {
 		return nil
 	}
+	inScope := asmDiscoveryInScope(ses.base)
 	var out []asm.WorkItem
 	for _, a := range base.Assets {
-		if h, ip, ok := asm.NormalizeHost(a.Host); ok && !ip.IsValid() {
+		if h, ip, ok := asm.NormalizeHost(a.Host); ok && !ip.IsValid() && inScope(h) {
 			out = append(out, asm.WorkItem{Kind: asm.WorkDNSResolve, Target: h, Origin: asmBaselineOrigin, Depth: 1})
 		}
 	}
-	return out
+	slices.SortFunc(out, func(a, b asm.WorkItem) int { return strings.Compare(a.Target, b.Target) })
+	return slices.CompactFunc(out, func(a, b asm.WorkItem) bool { return a.Target == b.Target })
 }
 
 // asmWorkBegin prepares an executor of the run of ses: its context (asmDiscoveryContext, with the run's conversation),
