@@ -44,6 +44,7 @@ import {
 } from "@/lib/asm";
 
 import { errMsg, RunStatusBadge, ToneBadge, when } from "../_components/asm-bits";
+import { ASMSections } from "../_components/asm-sections";
 
 interface Preview {
   name: string;
@@ -347,6 +348,8 @@ function RunInner() {
           {run ? <p className="text-muted-foreground text-xs">Schedule #{run.schedule_id}</p> : null}
         </div>
       </div>
+
+      {run ? <ASMSections scheduleId={run.schedule_id} current="runs" /> : null}
 
       {error ? (
         <Alert variant="destructive">

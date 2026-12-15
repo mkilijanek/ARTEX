@@ -26,6 +26,7 @@ import {
 } from "@/lib/asm";
 
 import { errMsg, RunStatusBadge, when } from "./asm-bits";
+import { ASMSections } from "./asm-sections";
 
 // Runs of one schedule and its inventory file. Active runs refresh every 5 s.
 export function ScheduleDetail({
@@ -109,6 +110,9 @@ export function ScheduleDetail({
 
   return (
     <div className="grid gap-4 lg:grid-cols-3">
+      <div className="lg:col-span-3">
+        <ASMSections scheduleId={id} current="runs" runs={runs} />
+      </div>
       {runs ? <RunOverviewCard schedule={schedule} runs={runs} now={loadedAt} /> : null}
       <Card className="lg:col-span-2">
         <CardHeader>

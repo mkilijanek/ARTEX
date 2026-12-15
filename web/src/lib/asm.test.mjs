@@ -28,6 +28,7 @@ import {
   runStatus,
   validateForm,
 } from "./asm.ts";
+import { parseCron, staleness } from "./asm-cadence.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -617,4 +618,76 @@ test("changesRunsNotice says which runs are not read", () => {
   assert.equal(changesRunsNotice(3, 50, 3), null);
   assert.match(changesRunsNotice(30, 50, 10), /10 of the 30 newest runs/);
   assert.match(changesRunsNotice(50, 50, 50), /older than the 50 newest/);
+});
+
+// ---- Stale labelling from the schedule's cadence (#514) ----
+
+const DAY = 86_400_000;
+const daily = { cron: "0 2 * * *", timezone: "UTC" };
+
+test("staleness: exactly one cadence period old is not stale, one minute more is stale since lastSeen + period", () => {
+  const seen = "2026-12-07T02:10:00Z";
+  const t = Date.parse(seen);
+  assert.deepEqual(staleness(seen, daily, t), { state: "fresh", periodMs: DAY });
+  assert.deepEqual(staleness(seen, daily, t + DAY), { state: "fresh", periodMs: DAY });
+  assert.deepEqual(staleness(seen, daily, t + DAY + 60_000), {
+    state: "stale",
+    since: "2026-12-08T02:10:00.000Z",
+    periodMs: DAY,
+  });
+});
+
+test("staleness: the period is the gap between the slots around the observation (weekday cron, DST gap, zone)", () => {
+  // Friday 02:30, weekdays at 02:00: the next slot is Monday, so the period is 3 days.
+  const fri = staleness(
+    "2026-12-04T02:30:00Z",
+    { cron: "0 2 * * 1-5", timezone: "UTC" },
+    Date.parse("2026-12-06T12:00:00Z"),
+  );
+  assert.deepEqual(fri, { state: "fresh", periodMs: 3 * DAY });
+  const mon = staleness(
+    "2026-12-04T02:30:00Z",
+    { cron: "0 2 * * 1-5", timezone: "UTC" },
+    Date.parse("2026-12-07T03:00:00Z"),
+  );
+  assert.equal(mon.state, "stale");
+  assert.equal(mon.since, "2026-12-07T02:30:00.000Z");
+  // Europe/Warsaw, 02:30 daily: 2026-03-29 02:30 does not exist (spring gap), so the slot after 01:30 local that day is
+  // 03-30 02:30 CEST; the period from 03-28 02:30 CET is 47 hours.
+  const dst = staleness(
+    "2026-03-29T00:30:00Z",
+    { cron: "30 2 * * *", timezone: "Europe/Warsaw" },
+    Date.parse("2026-03-29T01:00:00Z"),
+  );
+  assert.deepEqual(dst, { state: "fresh", periodMs: 47 * 3_600_000 });
+  // Day-of-week 7 is Sunday; when both day fields are restricted a day matches if either does.
+  assert.ok(parseCron("0 2 * * 7").dow.has(0));
+  const either = staleness(
+    "2026-12-01T03:00:00Z",
+    { cron: "0 2 15 * 1", timezone: "UTC" },
+    Date.parse("2026-12-01T04:00:00Z"),
+  );
+  assert.deepEqual(either, { state: "fresh", periodMs: 7 * DAY }); // Mon 11-30 to Mon 12-07
+});
+
+test("staleness: anything unreadable stays unknown, never fresh or stale", () => {
+  const now = Date.parse("2026-12-10T00:00:00Z");
+  const seen = "2026-12-07T02:10:00Z";
+  for (const [last, sched, why] of [
+    [null, daily, /no observation time/],
+    ["", daily, /no observation time/],
+    ["yesterday", daily, /unreadable/],
+    ["2026-12-11T00:00:00Z", daily, /future/],
+    [seen, { cron: "0 2 * *", timezone: "UTC" }, /cron/],
+    [seen, { cron: "61 2 * * *", timezone: "UTC" }, /cron/],
+    [seen, { cron: "5/10 * * * *", timezone: "UTC" }, /cron/],
+    [seen, { cron: "0 2 * * *", timezone: "Mars/Olympus" }, /timezone/],
+    [seen, { cron: "0 2 * * *", timezone: "" }, /timezone/],
+    [seen, { cron: "0 2 * * *", timezone: "Local" }, /timezone/],
+    [seen, { cron: "0 2 30 2 *", timezone: "UTC" }, /no schedule slot/],
+  ]) {
+    const r = staleness(last, sched, now);
+    assert.equal(r.state, "unknown", String(last));
+    assert.match(r.reason, why);
+  }
 });
