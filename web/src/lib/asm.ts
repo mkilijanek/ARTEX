@@ -397,7 +397,10 @@ export function deleteWarning(lastRunStatus: string | null | undefined): { block
     "Deleting removes the schedule, its inventory, all its runs and their stored files (assets, findings, changes, " +
     "summary, actions log), including the baseline the next run would compare with. This cannot be undone.";
   if (lastRunStatus && runIsActive(lastRunStatus)) {
-    return { blocked: true, text: "The schedule has an active run, so it cannot be deleted until that run ends. " + text };
+    return {
+      blocked: true,
+      text: "The schedule has an active run, so it cannot be deleted until that run ends. " + text,
+    };
   }
   return { blocked: false, text };
 }
@@ -520,6 +523,17 @@ export interface RunOverview {
   noBaseline: string;
 }
 
+// idHref is a link to pathname with ?param=id, built only from a positive safe integer id (a run, a task), as a URL
+// object, so no text of a response can reach the href as markup or as another URL part. null: render the id as text.
+export function idHref(
+  pathname: string,
+  param: string,
+  id: unknown,
+): { pathname: string; query: Record<string, string> } | null {
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) return null;
+  return { pathname, query: { [param]: String(id) } };
+}
+
 // runOverview reads the loaded runs (newest first; sorted again by id here). A partial, failed or skipped run is never
 // a baseline, and a run that is not complete concludes no absence and resolves nothing.
 export function runOverview(runs: readonly ASMRun[], limit: number = ASM_RUNS_LIST_LIMIT): RunOverview {
@@ -593,6 +607,7 @@ const CHANGE_SECTIONS: [string, string][] = [
   ["new_findings", "New findings"],
   ["existing_findings", "Existing findings"],
   ["resolved_findings", "Resolved findings"],
+  ["pending_resolution", "Pending resolution"],
   ["shadow_it_candidates", "Shadow IT candidates"],
   ["possibly_decommissioned", "Possibly decommissioned"],
   ["unverified", "Unverified absences (carried over, not changes)"],
@@ -610,6 +625,10 @@ function describeItem(v: unknown): string {
     const port = typeof o.port === "number" ? ` ${o.port}/${String(o.proto ?? "")}` : "";
     const finding = typeof o.finding_id === "string" ? ` finding ${o.finding_id.slice(0, 12)}` : "";
     return `${o.kind} ${String(o.asset)}${port}${finding}: ${String(o.status ?? "")} ${o.reason}`;
+  }
+  if (typeof o.missed_runs === "number" && typeof o.id === "string") {
+    // A finding pending resolution (#468): qualifying misses below the threshold.
+    return `${String(o.asset)} finding ${o.id.slice(0, 12)} (missed ${o.missed_runs} runs)`;
   }
   if (typeof o.missed_runs === "number") return `${String(o.asset)} (missed ${o.missed_runs} runs)`;
   if ("from" in o && "to" in o) {
