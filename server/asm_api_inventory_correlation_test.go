@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -204,7 +205,7 @@ func TestASMAPIInventoryCorrelation(t *testing.T) {
 		}
 	}
 
-	// A schedule over the correlation bound is not correlated in part: every operation says why, no edge.
+	// A group over the correlation bound is not correlated in part: its operations say why, no edge.
 	old := apiCorrelationMaxOperations
 	apiCorrelationMaxOperations = 2
 	t.Cleanup(func() { apiCorrelationMaxOperations = old })
@@ -212,8 +213,9 @@ func TestASMAPIInventoryCorrelation(t *testing.T) {
 		t.Errorf("truncated correlation %v", c)
 	}
 	g = apiCorrJSON(t, f, base+"/graph.json")
-	if edges := apiCorrEdges(g["graph"].(map[string]any)["edges"].([]any)); len(edges) != 0 || g["correlation_unavailable"] != apiCorrelationTruncated {
-		t.Errorf("truncated graph edges %v, unavailable %v", edges, g["correlation_unavailable"])
+	om, _ := g["correlation_omissions"].([]any)
+	if edges := apiCorrEdges(g["graph"].(map[string]any)["edges"].([]any)); len(edges) != 0 || len(om) != 5 {
+		t.Errorf("truncated graph edges %v, omissions %v", edges, om)
 	}
 }
 
@@ -268,3 +270,113 @@ func TestASMAPIInventoryCorrelationAmbiguous(t *testing.T) {
 		}
 	}
 }
+
+// apiCorrImport imports the claims document under the /api/v2 base path of host, then scans GET /api/v2/items/<n> on
+// the root origin of host. It returns the declared GET and the scanned operation.
+func apiCorrImport(t *testing.T, pg *db.DB, sid int64, host, revision, scanRevision string, n int) (string, string) {
+	t.Helper()
+	ctx := context.Background()
+	mapping := asm.APIOriginIdentity{ScheduleID: sid, Scheme: "https", Host: host, BasePath: "/api/v2"}
+	policy := asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy}
+	res, err := asm.NormalizeOfflineOpenAPI(ctx, []byte(asmClaimsDoc), asm.DefaultOfflineOpenAPILimits(), mapping, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imp, err := asmImportRevision(res, mapping, revision, time.Unix(1700000000, 0).UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.IngestAPIRevision(ctx, imp); err != nil {
+		t.Fatal(err)
+	}
+	scan := apiCorrScan(t, pg, sid, host, scanRevision, [2]string{"GET", "/api/v2/items/" + strconv.Itoa(n)})[0]
+	return res.Operations[0].ID, scan
+}
+
+// An authority group over the bound truncates only its own operations; another host's group still links.
+func TestASMAPIInventoryCorrelationGroupBound(t *testing.T) {
+	f := newAPIInvFixture(t)
+	pg, sid := f.s.m.pg, f.e
+	bigDecl, bigScan := apiCorrImport(t, pg, sid, "big.asm-t.example", strings.Repeat("1", 64), strings.Repeat("2", 64), 1)
+	extra := apiCorrScan(t, pg, sid, "big.asm-t.example", strings.Repeat("3", 64), [2]string{"GET", "/x1"}, [2]string{"GET", "/x2"})
+	smallDecl, smallScan := apiCorrImport(t, pg, sid, "small.asm-t.example", strings.Repeat("4", 64), strings.Repeat("5", 64), 2)
+	// big: 2 declared + 3 observed = 5 > 3; small: 2 declared + 1 observed = 3.
+	old := apiCorrelationMaxOperations
+	apiCorrelationMaxOperations = 3
+	t.Cleanup(func() { apiCorrelationMaxOperations = old })
+	base := f.base(sid)
+	for _, op := range append([]string{bigDecl, bigScan}, extra...) {
+		v := apiCorrJSON(t, f, base+"/operations/"+op)
+		if c, _ := v["correlation"].(map[string]any); c["reason"] != apiCorrelationTruncated || c["declared_by"] != nil || c["observed_as"] != nil {
+			t.Errorf("big group operation %s correlation %v", op[:8], c)
+		}
+	}
+	if c, _ := apiCorrJSON(t, f, base+"/operations/"+smallScan)["correlation"].(map[string]any); c["declared_by"] != smallDecl || c["reason"] != nil {
+		t.Errorf("small scan correlation %v", c)
+	}
+	canon := apiCorrJSON(t, f, base+"/api_inventory.json")
+	if edges := apiCorrEdges(canon["relationships"].([]any)); !reflect.DeepEqual(edges, [][3]string{{smallDecl, smallScan, "observed_as"}}) {
+		t.Errorf("canonical edges %v", edges)
+	}
+	truncated := 0
+	for _, o := range canon["operations"].([]any) {
+		m := o.(map[string]any)
+		if c, ok := m["correlation"].(map[string]any); ok && c["reason"] == apiCorrelationTruncated {
+			truncated++
+		}
+	}
+	if truncated != 5 {
+		t.Errorf("%d truncated operations, want the 5 of the big group", truncated)
+	}
+}
+
+// A large root-only schedule (over every bound) carries no correlation field and no truncation reason anywhere.
+func TestASMAPIInventoryCorrelationLargeRootOnly(t *testing.T) {
+	f := newAPIInvFixture(t)
+	pg, sid := f.s.m.pg, f.e
+	n := apiCorrelationMaxOperations + 100
+	first := apiCorrBulkRoot(t, pg, sid, "root.asm-t.example", n)
+	base := f.base(sid)
+	for _, p := range []string{"/graph.json", "/operations/" + first, "/api_inventory.json?operation=" + first, "/api_operations.csv?operation=" + first} {
+		w := f.get(t, base+p)
+		if w.Code != 200 {
+			t.Fatalf("GET %s = %d %s", p, w.Code, w.Body)
+		}
+		if body := w.Body.String(); strings.Contains(body, `"correlation`) || strings.Contains(body, "observed_as") || strings.Contains(body, apiCorrelationTruncated) {
+			t.Errorf("%s of a root-only schedule mentions a correlation", p)
+		}
+	}
+}
+
+// apiCorrBulkRoot stores n observed GET operations on the root origin of host straight in the tables (the projection
+// verifies keys, so they are real keys) and returns the first operation id.
+func apiCorrBulkRoot(t *testing.T, pg *db.DB, sid int64, host string, n int) string {
+	t.Helper()
+	root, err := asm.NewAPIOrigin(asm.APIOriginIdentity{ScheduleID: sid, Scheme: "https", Host: host, BasePath: "/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.Exec(`INSERT INTO asm_api_origins (schedule_id, origin_id, scheme, host, port, base_path, vhost, first_seen_at, last_seen_at)
+VALUES ($1, $2, 'https', $3, 443, '/', '', now(), now())`, sid, root.ID, root.Host); err != nil {
+		t.Fatal(err)
+	}
+	ids := make([]string, 0, n)
+	paths := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		ident := asm.APIOperationIdentity{ScheduleID: sid, ServiceID: root.ID, Method: "GET", Kind: asm.APIObservedSafePath, SafePath: "/api/v2/items/" + strconv.Itoa(i)}
+		id, err := asm.APIOperationKey(ident)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids, paths = append(ids, id), append(paths, ident.SafePath)
+	}
+	if _, err := pg.Exec(`INSERT INTO asm_api_operations (schedule_id, operation_id, service_id, origin_id, method, kind, safe_path, observed_first_at, observed_last_at)
+SELECT $1, i.id, $2, $2, 'GET', 'observed_safe_path', i.path, now(), now() FROM unnest($3::text[], $4::text[]) AS i(id, path)`,
+		sid, root.ID, apiCorrTextArray(ids), apiCorrTextArray(paths)); err != nil {
+		t.Fatal(err)
+	}
+	return ids[0]
+}
+
+// apiCorrTextArray is a text[] literal of values without quotes, commas or braces.
+func apiCorrTextArray(v []string) string { return "{" + strings.Join(v, ",") + "}" }

@@ -145,8 +145,9 @@ func CorrelateAPIOperation(observedOrigin APIOrigin, obs APIOperationIdentity, d
 }
 
 // CorrelateAPIOperations correlates every observed operation of one schedule's snapshot with the declared operations of
-// the same snapshot. The snapshot must be the whole schedule: a correlation computed over a part could miss a competing
-// template and link where the schedule is ambiguous. It refuses an origin or an operation of another schedule, a
+// the same snapshot. The snapshot must hold every origin and operation of the schedule's authorities it covers (a whole
+// authority group, or the whole schedule): a correlation computed over part of a group could miss a competing template
+// and link where the group is ambiguous. It refuses an origin or an operation of another schedule, a
 // non-canonical origin, an operation whose key does not verify and an operation whose origin is not supplied.
 func CorrelateAPIOperations(scheduleID int64, origins []APIOrigin, ops []APIProjectionOperation) (APICorrelationSet, error) {
 	set := APICorrelationSet{Links: []APIOperationCorrelation{}, Omissions: []APICorrelationOmission{}}

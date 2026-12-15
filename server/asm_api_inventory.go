@@ -262,12 +262,21 @@ func (s *Server) apiInvGetOperation(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	corr, err := apiLoadCorrelations(r.Context(), pg, id, db.APIProjectionSnapshot{}, false)
-	if err != nil {
-		apiInvFailure(w, err)
-		return
+	// Only the operation's own authority group is read (db.LoadAPICorrelationGroups), and only when that authority has a
+	// base-path origin.
+	var corr apiCorrelations
+	if op.OriginID != "" {
+		origin, err := pg.GetAPIOrigin(r.Context(), id, op.OriginID)
+		if err != nil {
+			apiInvFailure(w, err)
+			return
+		}
+		if corr, err = apiLoadCorrelations(r.Context(), pg, id, apiAuthorities([]db.APIOriginRow{*origin})); err != nil {
+			apiInvFailure(w, err)
+			return
+		}
 	}
-	s.apiInvListIn(w, r, pg, id, "observations", op.ID, &apiInvPage{Operation: op, Correlation: corr.of(op.ID)}, func(pg *db.DB, id int64, after string, limit int) (any, string, error) {
+	s.apiInvListIn(w, r, pg, id, "observations", op.ID, &apiInvPage{Operation: op, Correlation: corr.of(op.ID, op.OriginID)}, func(pg *db.DB, id int64, after string, limit int) (any, string, error) {
 		var cur db.APIObservationCursor
 		if after != "" {
 			src, rev, found := strings.Cut(after, apiCursorSep2)
@@ -385,11 +394,10 @@ type apiGraphExport struct {
 	Coverage   db.APIInventoryCoverage `json:"coverage"`
 	Omitted    []apiOmission           `json:"omitted"`
 	Graph      asm.APIInventoryGraph   `json:"graph"`
-	// CorrelationOmissions are the operations of the selection that matched several declared operations, so carry no
-	// observed_as edge (#431); CorrelationUnavailable says why the schedule was not correlated at all. Both are absent
-	// when there is nothing to say, so a schedule without base-path origins exports the same bytes as before.
-	CorrelationOmissions   []asm.APICorrelationOmission `json:"correlation_omissions,omitempty"`
-	CorrelationUnavailable string                       `json:"correlation_unavailable,omitempty"`
+	// CorrelationOmissions are the operations of the selection that carry no observed_as edge because they matched
+	// several declared operations or because their authority group is over the correlation bound (#431). It is absent
+	// when there is none, so a schedule without base-path origins exports the same bytes as before.
+	CorrelationOmissions []asm.APICorrelationOmission `json:"correlation_omissions,omitempty"`
 }
 
 type apiGraphBounds struct {
@@ -417,7 +425,7 @@ func (s *Server) apiInvGraph(w http.ResponseWriter, r *http.Request) {
 		Truncated: snap.OperationsTruncated || snap.ParametersTruncated,
 		Bounds: apiGraphBounds{MaxOperations: apiGraphMaxOperations, MaxParameters: apiGraphMaxParameters,
 			OperationsTruncated: snap.OperationsTruncated, ParametersTruncated: snap.ParametersTruncated},
-		Coverage: cov, Omitted: omitted, Graph: g, CorrelationOmissions: x.corr.omissionsIn(x.snap), CorrelationUnavailable: x.corr.unavailable}
+		Coverage: cov, Omitted: omitted, Graph: g, CorrelationOmissions: x.corr.omissionsIn(x.snap)}
 	h := w.Header()
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
@@ -485,7 +493,7 @@ func (s *Server) apiInvLoadSelection(w http.ResponseWriter, r *http.Request, max
 		return apiInvSelected{}, false
 	}
 	in, omitted := apiProjectionInput(id, snap)
-	corr, err := apiLoadCorrelations(r.Context(), pg, id, snap, len(selection) == 0)
+	corr, err := apiLoadCorrelations(r.Context(), pg, id, apiAuthorities(snap.Origins))
 	if err != nil {
 		apiInvFailure(w, err)
 		return apiInvSelected{}, false

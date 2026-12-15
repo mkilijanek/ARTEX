@@ -18,8 +18,8 @@ type APIProjectionInput struct {
 	Origins    []APIOrigin
 	Operations []APIProjectionOperation
 	Parameters []APIProjectionParameter
-	// Correlations are the derived observed/declared links of the schedule (CorrelateAPIOperations over the whole
-	// schedule, not over this selection). A link becomes an observed_as edge only when both operations are in the input
+	// Correlations are the derived observed/declared links of the schedule (CorrelateAPIOperations over whole
+	// authority groups, not over this selection). A link becomes an observed_as edge only when both operations are in the input
 	// and the projection is not of one selected operation; a link naming an operation outside the input is skipped.
 	Correlations []APIOperationCorrelation
 }

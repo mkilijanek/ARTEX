@@ -148,8 +148,10 @@ func (s *Server) apiExportLoad(w http.ResponseWriter, r *http.Request) (*http.Re
 //     edge names a record outside the export;
 //   - operation correlation (optional, absent when the operation has none; #431): declared_by and basis on an observed
 //     operation correlated with a declared base-path operation, observed_as on the declared one, reason and candidates
-//     when the match is ambiguous (apiOpCorrelation). It is derived over the whole schedule at export time, so the
+//     when the match is ambiguous, reason candidates_truncated when the operation's authority group is over the
+//     correlation bound (apiOpCorrelation). It is derived over the whole authority group at export time, so the
 //     counterpart it names may be outside the selection; the identities and ids stay those of the stored records.
+//     An operation of an authority without a base-path origin never has it;
 //     The field is optional, so the schema version is unchanged and an export without correlations has the same bytes;
 //   - limitations: what this version does not carry.
 //
@@ -302,7 +304,7 @@ func apiCanonicalDocument(x apiInvSelected, sources []db.APISourceRow, claims ap
 	for _, o := range snap.Operations {
 		key, err := asm.APIOperationKey(asm.APIOperationIdentity{ScheduleID: id, ServiceID: o.ServiceID, Method: o.Method, Kind: o.Kind, SafePath: o.SafePath})
 		c := apiCanonOperation{APIOperationRow: o.APIOperationRow, OriginStatus: "known", Identity: apiIdentityStatus(err == nil && key == o.ID),
-			Authentication: "unknown", Evidence: apiCanonEvidenceOf(o.SourceID, o.EvidenceRef), Correlation: x.corr.of(o.ID)}
+			Authentication: "unknown", Evidence: apiCanonEvidenceOf(o.SourceID, o.EvidenceRef), Correlation: x.corr.of(o.ID, o.OriginID)}
 		if o.OriginID == "" || !origins[o.OriginID] {
 			c.OriginStatus = "unknown"
 			out.Partial = true
