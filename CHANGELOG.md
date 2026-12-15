@@ -27,6 +27,26 @@ All notable changes to this project are documented in this file. The format is b
   `summary.md` shows the number of pending findings, and the run view lists them. A failed, timed-out, partial, interrupted, out-of-scope or missing check
   leaves the counter unchanged, and a report of the finding resets it. Historical runs (coverage version 0) keep the
   legacy rule: one complete run resolves.
+### Added: documented operation-level auth claims in the API inventory (#442, Refs #323, Refs #314, Refs #324)
+
+- The offline OpenAPI normalizer classifies the documented `security` of every operation (the operation's own list
+  overrides the document root; `[]` and `{}` are `none`) into a closed token set: `apiKey-header`, `apiKey-query`,
+  `apiKey-cookie`, `http-basic`, `http-bearer`, `http-other`, `oauth2`, `openIdConnect`, `mutualTLS`, `none`. Each token
+  is one alternative. An unknown, undefined, malformed or `$ref` scheme, a requirement combining several schemes (AND),
+  more than 16 alternatives or `mutualTLS` in a 3.0 document leave the operation partial with no auth claim. Scheme
+  names, descriptions, header/query/cookie names, URLs, scopes and bearer formats are never kept. No parser bump beyond
+  `offline-openapi/2` (#441, which merges first).
+- Migration `5019_asm_api_operation_claims.sql` (downgrade-safe: yes; the next number after `5018`,
+  ADR 0022 C10): `asm_api_operation_claims` (documented, one row per operation and token, CHECK on the closed set, scoped like
+  `5013` with composite foreign keys to the revision and its operation observation) and
+  `asm_api_operation_claim_changes` (additions only, #314 A11). Operation claims enter the revision digest
+  (`api-revision/v4`) only when present, so stored v2/v3 revisions replay as no-ops; the import revision id gains an
+  auth section only when an operation has a claim. Drop recipe `rollback-drop-5019.sql` runs first of all recipes; see
+  `docs/schema-upgrade.md`.
+- Exports: `api_inventory.json` is schema 4; `authentication` is `documented` (or `conflict` when the latest revisions of
+  two sources disagree) with `authentication_claims`, and stays `unknown` without a claim. The OpenAPI projection emits
+  per-operation `security` and `components.securitySchemes` under synthetic `artex_*` names with placeholder fields
+  (`x-artex-synthetic`), never a root `security`. CSV and the graph carry no auth field and are unchanged.
 ### Added: approved declared-metadata path profile and budget (#462, A22 slice 1 of #322)
 
 - Scope key `api_doc_paths`: the ordered list of absolute paths from which an authorized run may fetch an API
@@ -49,7 +69,7 @@ All notable changes to this project are documented in this file. The format is b
   C10): index `asm_api_parameter_observations_opobs_idx` on `(schedule_id, source_id, revision_id, operation_id)`, the
   columns of the cascading foreign key to `asm_api_operation_observations`. Pruning a revision no longer scans its whole
   parameter-observation range once per operation. The prune code is unchanged. Drop recipe `rollback-drop-5018.sql` runs
-  first of all recipes; see `docs/schema-upgrade.md`.
+  right after `rollback-drop-5019.sql`; see `docs/schema-upgrade.md`.
 
 ### Changed: ASM run execution and accounting (#330, #331; slices of #333, PRs #374, #400, #415, #397, #419, #403)
 

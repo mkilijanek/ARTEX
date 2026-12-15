@@ -102,16 +102,26 @@ func TestOfflineOpenAPIFormatAndFlags(t *testing.T) {
 			t.Errorf("%s: %s, want %s", path, got, want)
 		}
 	}
-	// Security requirements are not extracted (the claim model has no operation-level claim): every operation that
-	// states one, the root requirement and the scheme components are named as omissions, and nothing of them is carried.
-	if oaOmitted(r, "security_not_extracted") != 4 || get.Status != OfflineOpenAPIPartial {
-		t.Errorf("security omissions %d, GET status %s", oaOmitted(r, "security_not_extracted"), get.Status)
+	// #442 changed this expectation: security requirements were not extracted while the claim model had no
+	// operation-level claim (every one was a security_not_extracted omission). They are now classified per operation:
+	// GET's own `security: []` overrides the root requirement and is "none"; POST names a scheme of an unknown type, so
+	// its security is partial with no token. Nothing of the schemes themselves (names, URLs, scopes) is carried.
+	if a := get.Auth; a == nil || a.Status != OfflineOpenAPIComplete || fmt.Sprint(a.Tokens) != "[none]" {
+		t.Errorf("GET auth %+v, want complete [none]", a)
+	}
+	if a := oaOp(t, r, "POST", "/things").Auth; a == nil || a.Status != OfflineOpenAPIPartial || len(a.Tokens) != 0 ||
+		!oaContains(a.Reasons, "security_scheme_unsupported") {
+		t.Errorf("POST auth %+v, want partial (security_scheme_unsupported) without tokens", a)
+	}
+	if oaOmitted(r, "security_not_extracted") != 0 || get.Status != OfflineOpenAPIPartial {
+		t.Errorf("security_not_extracted %d, GET status %s (partial by its parameters)", oaOmitted(r, "security_not_extracted"), get.Status)
 	}
 	raw, err := r.CanonicalJSON()
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, bad := range []string{oaSentinel, "=5517", ":5517", "UUID", "mutualTLS", "apiKey", "bearer", "oauth", "auth"} {
+	// "auth" is now a field of the result (#442); the scheme kinds the document names but no operation resolves to stay out.
+	for _, bad := range []string{oaSentinel, "=5517", ":5517", "UUID", "mutualTLS", "apiKey", "bearer", "oauth"} {
 		if strings.Contains(string(raw), bad) {
 			t.Errorf("normalized result holds %q", bad)
 		}

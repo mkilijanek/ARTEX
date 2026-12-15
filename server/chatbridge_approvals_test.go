@@ -486,8 +486,17 @@ func TestTelegramStyleButtonsCarryTheCodeAndDecideOnce(t *testing.T) {
 	if rep := press(allowData, "200", "200"); !strings.Contains(rep.Toast, "no open approval") || r.status(t, id) != "pending" {
 		t.Fatalf("press from another chat: %+v", rep)
 	}
-	// A tampered button is a wrong code, not a decision.
-	if rep := press(allowData[:len(allowData)-1]+"2", "100", "100"); rep.Edit != "" || r.status(t, id) != "pending" {
+	// A tampered button is a wrong code, not a decision. The tamper replaces the last character of the code with the next
+	// one of the code alphabet, so it is still a well-formed code but always a different one (#473).
+	last := strings.IndexByte(approvalCodeAlphabet, allowData[len(allowData)-1])
+	if last < 0 {
+		t.Fatalf("the code of %q is not of the code alphabet", allowData)
+	}
+	tampered := allowData[:len(allowData)-1] + string(approvalCodeAlphabet[(last+1)%len(approvalCodeAlphabet)])
+	if tampered == allowData {
+		t.Fatal("the tamper did not change the code")
+	}
+	if rep := press(tampered, "100", "100"); rep.Edit != "" || r.status(t, id) != "pending" {
 		t.Fatalf("tampered button: %+v", rep)
 	}
 	if rep := press("ap:x:1", "100", "100"); !strings.Contains(rep.Toast, "no longer works") {
