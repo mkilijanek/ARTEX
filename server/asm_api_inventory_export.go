@@ -813,6 +813,10 @@ func (s *Server) apiInvOpenAPIExport(w http.ResponseWriter, r *http.Request) {
 // rect, line, text) with fixed numeric or literal attributes; it has no script, no event attribute, no foreignObject, no
 // link, no href, no id and no style element. Stored text (origins, paths, names, media types) appears only as element text,
 // XML-escaped. It is served as an attachment with a CSP that forbids every fetch and script.
+//
+// Projection limit (#512): the drawing holds no schema or auth claim and reads none, so a stored claim the exports withhold
+// never changes it; its "records omitted from the graph" count is that of the graph projection (graph.json omitted) and
+// excludes withheld schemas and auth, which only api_inventory.json and openapi.json list.
 const (
 	apiSVGWidth   = 1300
 	apiSVGColumn  = 420
@@ -981,6 +985,12 @@ func (s *Server) apiInvSVGExport(w http.ResponseWriter, r *http.Request) {
 // default or observed value. They carry no envelope either: coverage, the partial flag, sources, relationships and the
 // projection omissions are in api_inventory.json, the complete record; a CSV is a view of it, never a completeness claim.
 //
+// Projection limit (#512): neither table carries an omission manifest. A parameter whose stored schema was withheld as
+// uninterpretable (api_inventory.json and openapi.json list it as "parameter_schema", "schema_claim_invalid") has the
+// row a parameter without claims has: requiredness not_exported, no type, type_conflict false. The CSV cannot tell the two
+// apart and never states the withheld claim; api_inventory.json says which it is. api_operations.csv carries no claim, so
+// a withheld schema or operation auth claim never changes it.
+//
 // Encoding: RFC 4180 (encoding/csv, CRLF line ends, quoting where needed), UTF-8 without a byte order mark, one header
 // row. Every cell that starts with "=", "+", "-", "@", a tab or a carriage return is prefixed with "'" so a spreadsheet
 // reads it as text, never as a formula (apiCSVCell). Rows are ordered by their stable id, times are RFC 3339 UTC and empty
@@ -1013,7 +1023,8 @@ func (s *Server) apiInvSVGExport(w http.ResponseWriter, r *http.Request) {
 //	media_type        media type (body only)
 //	body_path         the stored typed body path as JSON (body only; "[]" for the body root)
 //	identity          verified or mismatch, as for operations
-//	requiredness      required, optional, unknown (documenting sources disagree) or not_exported (none documents it)
+//	requiredness      required, optional, unknown (documenting sources disagree) or not_exported (none documents it, or
+//	                  the parameter's stored claims were withheld as uninterpretable: see the projection limit above)
 //	type_documented   documented type tokens, sorted and joined with "|"
 //	type_observed     observed type tokens, sorted and joined with "|"
 //	type_conflict     true when documenting sources state different types

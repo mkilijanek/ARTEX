@@ -533,17 +533,75 @@ export function parseOpenAPIOmissions(v: unknown): OpenAPIOmissionManifest | nul
   return { projection: omissionList(inv.omissions, false), exported: omissionList(inv.export_omissions, true) };
 }
 
-// fetchOpenAPIOmissions reads the OpenAPI document of one origin of a selection (the path apiInvExportTarget builds) and
-// returns its omission manifest; null when the selection is not valid or the document carries no readable manifest.
+// The exact export one omission manifest is read for: the schedule, the selection and the origin of one openapi.json
+// request, every part valid (apiInvExportTarget). key is the request path: a manifest is shown only under the scope it was
+// read for. The export takes no revision: it is the latest stored revision of each source at the time of the read.
+export interface OpenAPIOmissionScope {
+  schedule: number;
+  sel: APIInvExportSelection;
+  origin: string;
+  key: string;
+}
+
+export function openAPIOmissionScope(
+  schedule: number,
+  sel: APIInvExportSelection | null | undefined,
+  origin: string | null | undefined,
+): OpenAPIOmissionScope | null {
+  if (!sel || typeof origin !== "string") return null;
+  const target = apiInvExportTarget(schedule, "openapi.json", sel, origin);
+  return target ? { schedule, sel, origin, key: target.path } : null;
+}
+
+// openAPIOmissionScopeLabel names a scope from its validated parts only (never a label a record carries).
+export function openAPIOmissionScopeLabel(s: OpenAPIOmissionScope): string {
+  const sel = s.sel.kind === "schedule" ? "whole schedule" : `${s.sel.kind} ${s.sel.id}`;
+  return `schedule ${s.schedule}, ${sel}, origin ${s.origin.slice(0, 16)}`;
+}
+
+// openAPIDocumentScope reports whether a document states exactly the scope it was requested for, as the server echoes it in
+// x-artex-inventory: schedule_id, selection ({} for the whole schedule, else the one key of the selection) and origin_id.
+export function openAPIDocumentScope(v: unknown, s: OpenAPIOmissionScope): boolean {
+  if (!isObj(v)) return false;
+  const inv = v["x-artex-inventory"];
+  if (!isObj(inv) || inv.schedule_id !== s.schedule || inv.origin_id !== s.origin || !isObj(inv.selection))
+    return false;
+  const keys = Object.keys(inv.selection);
+  if (s.sel.kind === "schedule") return keys.length === 0;
+  return keys.length === 1 && keys[0] === s.sel.kind && inv.selection[s.sel.kind] === s.sel.id;
+}
+
+// The outcome of reading one omission manifest. "missing": the document carries no readable omission lists (never "no
+// omissions"); "scope_mismatch": the document states another schedule, selection or origin than requested, so nothing of it
+// is shown; "invalid_selection": no request was made, the selection or origin is not valid.
+export type OpenAPIOmissionResult =
+  | { kind: "manifest"; scope: OpenAPIOmissionScope; manifest: OpenAPIOmissionManifest }
+  | { kind: "missing"; scope: OpenAPIOmissionScope }
+  | { kind: "scope_mismatch"; scope: OpenAPIOmissionScope }
+  | { kind: "invalid_selection" };
+
+// readOpenAPIOmissions reads the manifest of a document fetched for scope: the scope is checked first, so a document of
+// another selection is never shown, even one that carries a manifest.
+export function readOpenAPIOmissions(v: unknown, scope: OpenAPIOmissionScope): OpenAPIOmissionResult {
+  const manifest = parseOpenAPIOmissions(v);
+  if (manifest === null) return { kind: "missing", scope };
+  if (!openAPIDocumentScope(v, scope)) return { kind: "scope_mismatch", scope };
+  return { kind: "manifest", scope, manifest };
+}
+
+// fetchOpenAPIOmissions reads the OpenAPI document of one scope (the path apiInvExportTarget builds) and its manifest. A
+// failed read rejects as get does (an AbortError when the caller cancelled it).
 export async function fetchOpenAPIOmissions(
   get: APIInvGet,
-  schedule: number,
-  sel: APIInvExportSelection,
-  origin: string,
-): Promise<OpenAPIOmissionManifest | null> {
-  const target = apiInvExportTarget(schedule, "openapi.json", sel, origin);
-  if (!target) return null;
-  return parseOpenAPIOmissions(await get(target.path));
+  scope: OpenAPIOmissionScope | null,
+): Promise<OpenAPIOmissionResult> {
+  if (!scope) return { kind: "invalid_selection" };
+  return readOpenAPIOmissions(await get(scope.key), scope);
+}
+
+// isAbortError: a read the caller cancelled (AbortController), which is no failure to report.
+export function isAbortError(e: unknown): boolean {
+  return (e instanceof Error || isObj(e)) && (e as { name?: unknown }).name === "AbortError";
 }
 
 // downloadBlob re-types an export as an opaque byte stream before it is saved, so a browser never renders it (the SVG in
