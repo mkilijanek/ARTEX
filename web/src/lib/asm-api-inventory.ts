@@ -819,6 +819,155 @@ export function buildServiceTree(
   });
 }
 
+// ---- Keyboard tree (WAI-ARIA tree view pattern) over buildServiceTree ----
+
+export type TreeNodeKind = "service" | "origin" | "operation";
+
+// TreeRow is one visible node of the tree, in display order. Keys: s:<service>, o:<service>:<origin or "">, p:<op id>.
+export interface TreeRow {
+  key: string;
+  kind: TreeNodeKind;
+  level: 1 | 2 | 3; // aria-level
+  parent: string | null;
+  posinset: number; // aria-posinset among its siblings (1-based)
+  setsize: number; // aria-setsize: the loaded siblings
+  expandable: boolean;
+  expanded: boolean;
+  serviceId: string;
+  originId: string | null;
+  opId: string | null;
+}
+
+export const serviceKey = (svc: string) => `s:${svc}`;
+export const originKey = (svc: string, origin: string | null) => `o:${svc}:${origin ?? ""}`;
+export const operationKey = (op: string) => `p:${op}`;
+
+// visibleTreeRows flattens the tree to the nodes a reader can reach: a node's children only while it is expanded.
+export function visibleTreeRows(tree: readonly ServiceBranch[], expanded: ReadonlySet<string>): TreeRow[] {
+  const rows: TreeRow[] = [];
+  tree.forEach((svc, i) => {
+    const sk = serviceKey(svc.id);
+    const sOpen = expanded.has(sk);
+    rows.push({
+      key: sk,
+      kind: "service",
+      level: 1,
+      parent: null,
+      posinset: i + 1,
+      setsize: tree.length,
+      expandable: true,
+      expanded: sOpen,
+      serviceId: svc.id,
+      originId: null,
+      opId: null,
+    });
+    if (!sOpen) return;
+    svc.origins.forEach((o, j) => {
+      const ok = originKey(svc.id, o.originId);
+      const oOpen = expanded.has(ok);
+      rows.push({
+        key: ok,
+        kind: "origin",
+        level: 2,
+        parent: sk,
+        posinset: j + 1,
+        setsize: svc.origins.length,
+        expandable: true,
+        expanded: oOpen,
+        serviceId: svc.id,
+        originId: o.originId,
+        opId: null,
+      });
+      if (!oOpen) return;
+      o.operations.forEach((op, k) => {
+        rows.push({
+          key: operationKey(op.id),
+          kind: "operation",
+          level: 3,
+          parent: ok,
+          posinset: k + 1,
+          setsize: o.operations.length,
+          expandable: false,
+          expanded: false,
+          serviceId: svc.id,
+          originId: o.originId,
+          opId: op.id,
+        });
+      });
+    });
+  });
+  return rows;
+}
+
+// treeParents maps every node of the tree (expanded or not) to its parent, so a hidden node can be traced to the
+// nearest visible ancestor.
+export function treeParents(tree: readonly ServiceBranch[]): Map<string, string | null> {
+  const m = new Map<string, string | null>();
+  for (const svc of tree) {
+    const sk = serviceKey(svc.id);
+    m.set(sk, null);
+    for (const o of svc.origins) {
+      const ok = originKey(svc.id, o.originId);
+      m.set(ok, sk);
+      for (const op of o.operations) m.set(operationKey(op.id), ok);
+    }
+  }
+  return m;
+}
+
+// treeFocusKey is the node that holds the tree's single tab stop: the requested one while it is visible, else its
+// nearest visible ancestor (a collapsed parent hides it), else the first node; null for an empty tree.
+export function treeFocusKey(
+  rows: readonly TreeRow[],
+  parents: ReadonlyMap<string, string | null>,
+  want: string | null,
+): string | null {
+  if (rows.length === 0) return null;
+  const visible = new Set(rows.map((r) => r.key));
+  for (let k: string | null | undefined = want; k; k = parents.get(k)) {
+    if (visible.has(k)) return k;
+  }
+  return rows[0].key;
+}
+
+export type TreeAction =
+  | { kind: "focus"; key: string }
+  | { kind: "expand"; key: string }
+  | { kind: "collapse"; key: string }
+  | { kind: "select"; key: string; opId: string };
+
+// treeKeyAction maps a key press on the focused node to one action (WAI-ARIA APG tree view): Down/Up move, Right expands
+// a closed branch or enters an open one, Left collapses an open branch or goes to the parent, Home/End go to the ends,
+// Enter/Space toggle a branch or select an operation. Anything else is null, so the browser keeps the key (Tab leaves).
+export function treeKeyAction(rows: readonly TreeRow[], focus: string, key: string): TreeAction | null {
+  const i = rows.findIndex((r) => r.key === focus);
+  if (i < 0) return null;
+  const r = rows[i];
+  switch (key) {
+    case "ArrowDown":
+      return i + 1 < rows.length ? { kind: "focus", key: rows[i + 1].key } : null;
+    case "ArrowUp":
+      return i > 0 ? { kind: "focus", key: rows[i - 1].key } : null;
+    case "Home":
+      return { kind: "focus", key: rows[0].key };
+    case "End":
+      return { kind: "focus", key: rows[rows.length - 1].key };
+    case "ArrowRight":
+      if (!r.expandable) return null;
+      if (!r.expanded) return { kind: "expand", key: r.key };
+      return rows[i + 1]?.parent === r.key ? { kind: "focus", key: rows[i + 1].key } : null;
+    case "ArrowLeft":
+      if (r.expandable && r.expanded) return { kind: "collapse", key: r.key };
+      return r.parent ? { kind: "focus", key: r.parent } : null;
+    case "Enter":
+    case " ":
+      if (r.kind === "operation" && r.opId) return { kind: "select", key: r.key, opId: r.opId };
+      return r.expanded ? { kind: "collapse", key: r.key } : { kind: "expand", key: r.key };
+    default:
+      return null;
+  }
+}
+
 // loadedOf says how much of a server count the view holds: "3 of 10 loaded" or "all 3 loaded". A count the server did not
 // give is named unknown.
 export function loadedOf(loaded: number, total: number | null, more: boolean): string {
