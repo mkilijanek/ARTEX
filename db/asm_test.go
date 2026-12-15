@@ -304,3 +304,56 @@ func TestASMRunsAndArtifacts(t *testing.T) {
 		t.Errorf("rows left after the schedule delete: %d, %v", n, err)
 	}
 }
+
+// #462: api_doc_paths is validated when a schedule is saved (an invalid value is a validation problem, never trimmed),
+// and the stored canonical scope keeps an absent key, an explicit empty list (disabled) and a custom order apart.
+func TestASMScheduleValidateAPIDocPaths(t *testing.T) {
+	for name, scope := range map[string]string{
+		"nine entries":  `{"seed_domains":["a.example"],"api_doc_paths":["/1","/2","/3","/4","/5","/6","/7","/8","/9"]}`,
+		"host":          `{"seed_domains":["a.example"],"api_doc_paths":["//evil.example/openapi.json"]}`,
+		"scheme":        `{"seed_domains":["a.example"],"api_doc_paths":["https://a.example/openapi.json"]}`,
+		"query":         `{"seed_domains":["a.example"],"api_doc_paths":["/openapi.json?x=1"]}`,
+		"dot-dot":       `{"seed_domains":["a.example"],"api_doc_paths":["/a/../openapi.json"]}`,
+		"encoded slash": `{"seed_domains":["a.example"],"api_doc_paths":["/a%2Fb"]}`,
+		"duplicate":     `{"seed_domains":["a.example"],"api_doc_paths":["/a.json","/a.json"]}`,
+	} {
+		in := asmTestInput("asm-doc-paths")
+		in.Scope = json.RawMessage(scope)
+		_, err := in.Validate()
+		var verr *ASMValidationError
+		if !errors.As(err, &verr) || !strings.Contains(err.Error(), "api_doc_paths") {
+			t.Errorf("%s: err = %v, want an *ASMValidationError naming api_doc_paths", name, err)
+		}
+	}
+	// A value of the wrong type is refused by the strict decoder (its error names the type, not the key).
+	in := asmTestInput("asm-doc-paths")
+	in.Scope = json.RawMessage(`{"seed_domains":["a.example"],"api_doc_paths":"/openapi.json"}`)
+	if _, err := in.Validate(); !errors.As(err, new(*ASMValidationError)) {
+		t.Errorf("not a list: err = %v, want an *ASMValidationError", err)
+	}
+	for _, tc := range []struct {
+		scope, stored string // stored: the api_doc_paths member of the stored scope, or "" when absent
+		effective     []string
+	}{
+		{`{"seed_domains":["a.example"]}`, "", []string{"/openapi.json", "/swagger.json", "/v3/api-docs", "/openapi.yaml"}},
+		{`{"seed_domains":["a.example"],"api_doc_paths":[]}`, `"api_doc_paths":[]`, []string{}},
+		{`{"seed_domains":["a.example"],"api_doc_paths":["/b.json","/a.json"]}`, `"api_doc_paths":["/b.json","/a.json"]`, []string{"/b.json", "/a.json"}},
+	} {
+		in := asmTestInput("asm-doc-paths")
+		in.Scope = json.RawMessage(tc.scope)
+		s, err := in.Validate()
+		if err != nil {
+			t.Fatalf("%s: %v", tc.scope, err)
+		}
+		if tc.stored == "" && bytes.Contains(s.Scope, []byte("api_doc_paths")) || tc.stored != "" && !bytes.Contains(s.Scope, []byte(tc.stored)) {
+			t.Errorf("%s: stored scope %s, want api_doc_paths %q", tc.scope, s.Scope, tc.stored)
+		}
+		sc, _, err := s.Parse()
+		if err != nil {
+			t.Fatalf("%s: the stored scope does not parse back: %v", tc.scope, err)
+		}
+		if got := sc.EffectiveAPIDocPaths(); strings.Join(got, ",") != strings.Join(tc.effective, ",") {
+			t.Errorf("%s: effective %v, want %v", tc.scope, got, tc.effective)
+		}
+	}
+}
