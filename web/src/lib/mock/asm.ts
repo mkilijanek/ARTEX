@@ -1,7 +1,8 @@
 // Mock ASM data for the demo build (NEXT_PUBLIC_MOCK=1) and its browser tests: one synthetic schedule with a small API
 // inventory, shaped like the JSON of server/asm_api_inventory.go (apiInvPage) and db/asm_api_inventory.go. Every name is
 // clearly fake: hosts under example.test (RFC 2606), addresses in 192.0.2.0/24 (RFC 5737). The schedule list holds it,
-// with three runs (the newest partial, then a complete baseline, then a failed one) for the run overview (#282).
+// with three runs (the newest partial, then a complete baseline, then a failed one) for the run overview (#282). A second
+// schedule (MOCK_ASM_GAP_SCHEDULE_ID) has an authorisation gap (no approver), so the list draws its warning; it has no run.
 
 export const MOCK_ASM_SCHEDULE_ID = 9001;
 
@@ -42,6 +43,17 @@ export const mockASMSchedule = {
   last_slot: null,
   created_at: "2026-12-01T00:00:00Z",
   updated_at: "2026-12-01T00:00:00Z",
+};
+
+export const MOCK_ASM_GAP_SCHEDULE_ID = 9002;
+
+export const mockASMGapSchedule = {
+  ...mockASMSchedule,
+  id: MOCK_ASM_GAP_SCHEDULE_ID,
+  name: "Synthetic schedule without approver",
+  roe_id: "ROE-DEMO-2",
+  roe_approver: "",
+  scope: { seed_domains: ["other.example.test"], owned_cidrs: ["198.51.100.0/25"] },
 };
 
 const origins = [
@@ -166,7 +178,13 @@ export function mockASM(m: string, seg: string[]): unknown {
     return run ? { run, artifacts: [] } : undefined;
   }
   if (seg[1] !== "schedules") return undefined;
-  if (seg.length === 2 && m === "GET") return [mockASMSchedule];
+  if (seg.length === 2 && m === "GET") return [mockASMSchedule, mockASMGapSchedule];
+  if (seg[2] === String(MOCK_ASM_GAP_SCHEDULE_ID)) {
+    if (m !== "GET") throw new Error("ASM changes are not available in the demo");
+    if (seg.length === 3) return mockASMGapSchedule;
+    if (seg.length === 4 && seg[3] === "runs") return [];
+    return undefined;
+  }
   if (seg[2] !== String(MOCK_ASM_SCHEDULE_ID)) return undefined;
   if (m !== "GET") throw new Error("ASM changes are not available in the demo");
   if (seg.length === 3) return mockASMSchedule;
