@@ -822,8 +822,8 @@ documented operation-level auth claims of the API inventory (issue #442, Refs #3
 - **Retention.** Pruning a revision's details deletes its operation claims and changes; the ledger row stays and replays.
 - **Drop recipe (destructive for the operation auth claims only).** `db/testdata/upgrade/rollback-drop-5019.sql` acts only
   when `5019` is the newest fork migration under its shipped name and drops the two tables and the ledger row in one
-  transaction. Run it **first** of all the recipes (before `rollback-drop-5018.sql`); the others refuse while `5019` is
-  recorded. The API inventory, its schema claims and the revision ledger stay. Tested by
+  transaction. Run it right after `rollback-drop-5020.sql` (it refuses while `5020` is recorded) and before
+  `rollback-drop-5018.sql`; the older recipes refuse while `5019` is recorded. The API inventory, its schema claims and the revision ledger stay. Tested by
   `TestMigrationAPIOperationClaimsDropRecipeIsGuardedAndReversible`.
 - **Number.** `5019` is the next free number after `5018` (ADR 0022 C10).
 
@@ -896,6 +896,54 @@ scan of a few pages. The prune code is unchanged.
   `rollback-drop-5019.sql` (before `rollback-drop-5017.sql`); the others refuse while `5018` is recorded. Tested by
   `TestMigrationAPIPruneIndexDropRecipeIsGuardedAndReversible`.
 - **Number.** `5018` is the next free number after `5017` (ADR 0022 C10); it was `5017` until its final sync.
+
+### Migration 5020 (ASM legacy history import: provenance and marker)
+
+`db/migrations/5020_asm_legacy_import.sql` (first line `-- downgrade-safe: yes: two new tables, ...`) adds the provenance
+of the one-time import of the legacy ASM history (issue #386, parent #246 step 4, ADR 0022 C7): `asm_legacy_imports`, one
+row per imported schedule (the marker: `source` = `legacy_import` and `coverage` = `unverified` by CHECK, `counts` the
+JSON report of the import, `over_cap`, `completed_at`), and `asm_legacy_import_runs`, one row per imported run (the
+source run of its imported observations, the sha256 of the `assets.json` that was read, the number of observations).
+
+- **Downgrade-safe: yes.** A binary that does not ship `5020` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5020`; it ignores the tables. No existing table, column or constraint changes (`asm_schedules`
+  and `asm_runs` are only referenced, the latter through the unique index `asm_api_runs_scope_uq` of `5012`).
+- **Ledger.** Twenty-four rows after a start, ending with `5020`. The reference catalog has the two tables with their
+  constraints and indexes (98 tables, with the two of `5019`).
+- **The import (`db.ImportASMLegacyHistory`, started by the server at every start for the schedules without a marker).**
+  - *Once per schedule.* One transaction per schedule, under the schedule's inventory lock: the marker is re-read under the
+    lock and written with the imported rows, so concurrent starts import a schedule once and a schedule with a marker is a
+    no-op. A failure (a database error, an `assets.json` that does not parse) rolls the schedule back, leaves no marker and
+    no imported row, is logged, and is retried at the next start; the other schedules go on.
+  - *Legacy runs only.* Runs with a coverage marker or with an observation of another source (the durable path), runs
+    that have not ended, runs without an `assets.json` and truncated artifacts are skipped and counted.
+  - *Nothing manufactured.* An entry is an observation of its run only when the run's diff stamped it (`missed_runs` 0
+    and `last_seen` not before the run's start); `observed_at` is that `last_seen`; the asset's `first_seen` is lowered to
+    the artifact's `first_seen`. Every imported observation has source `legacy_import` and an empty evidence reference.
+    No coverage row and no coverage marker is written: an imported run keeps coverage version 0 and an imported fact never
+    qualifies an absence in the coverage diff.
+  - *What the artifact pins down.* Owned assets only. A host name's `ips` become `dns_a`/`dns_aaaa`; only an IP
+    literal's ports become `port_open` rows (the artifact names no address for the ports of a host name); service names
+    become `service_hint` (inferred, the artifact does not record whether a banner named the service). The ports of host
+    names and every `tls` and `http` block (no port, no scheme) are counted as unattributed.
+  - *Bounded.* At most 500 runs (the newest), 5000 assets per run and 20000 observations per schedule
+    (`db.DefaultASMLegacyImportLimits`), and at most 10 minutes per start. A bound that bites is counted and sets
+    `over_cap`; a run is never imported in part. A run that is still queued or running when its schedule is imported is
+    counted in `runs_unfinished` and is not imported later.
+  - *Lock.* The import of a schedule holds its inventory lock for the whole transaction (measured: about 30 s per 10000
+    observations on a loaded local PostgreSQL 16, so up to about a minute at the bound). A live observation write of the
+    same schedule waits; one that waits longer than 5 s (`asmWriteTimeout`) is counted in the run's
+    `observation_write_failures`. This happens at most once per schedule, at the first start after the upgrade.
+- **Cascade.** Deleting a run deletes its provenance row (and, through `5015`, its observations); deleting a schedule
+  deletes its marker and provenance.
+- **Drop recipe (destructive for the markers and provenance only).** `db/testdata/upgrade/rollback-drop-5020.sql` acts
+  only when `5020` is the newest fork migration under its shipped name and drops the two tables and the ledger row in one
+  transaction. Run it **first** of all the recipes (before `rollback-drop-5019.sql`); the others refuse while `5020` is
+  recorded. The imported observations stay in the tables of `5015`; after a re-upgrade the import runs again and every
+  identical observation is a replay that writes nothing. Tested by
+  `TestMigrationASMLegacyImportDropRecipeIsGuardedAndReversible`.
+- **Number.** `5020` is the next free number after `5019` (ADR 0022 C10); it was provisional until its final sync with
+  `5019` (#461) on main.
 
 ### Migration 5004 (Signal sidecar)
 
