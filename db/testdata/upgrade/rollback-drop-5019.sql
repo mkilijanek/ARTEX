@@ -6,7 +6,7 @@
 -- raises, changing nothing, otherwise: restore the pre-upgrade dump then. Loss is limited to the documented operation
 -- claims and their changes. The API inventory of 5012 and the schema claims of 5013 stay; a revision whose operation
 -- claims are dropped keeps its ledger row and its digest, so a replay of it with the same claims is still a no-op.
--- Order of the recipes on a database this release started: rollback-drop-5020.sql first (this file refuses while 5020 is
+-- Order of the recipes on a database this release started: rollback-drop-5022.sql first, then rollback-drop-5020.sql (this file refuses while either is
 -- recorded), then this file, then rollback-drop-5018.sql, then rollback-drop-5017.sql, then rollback-drop-5016.sql, then
 -- rollback-drop-5015.sql, then rollback-drop-5014.sql, then rollback-drop-5013.sql, then rollback-drop-5012.sql, then
 -- rollback-drop-5011.sql, then rollback-drop-5010.sql, then rollback-drop-5009.sql, then rollback-drop-5008.sql, then

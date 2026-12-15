@@ -26,8 +26,8 @@ var operationClaimsTables = []string{"asm_api_operation_claims", "asm_api_operat
 // constraint and index of it carries the name of its table.
 func isOperationClaimsLine(l string) bool { return strings.Contains(l, "asm_api_operation_claim") }
 
-// dropOperationClaimsMigrationIfRecorded runs the recipe of 5019 when the ledger has it, after the recipe of 5020 (which
-// is newer and runs first).
+// dropOperationClaimsMigrationIfRecorded runs the recipe of 5019 when the ledger has it, after the recipes of 5022 and 5020 (which
+// are newer and run first).
 func dropOperationClaimsMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
 	dropLegacyImportMigrationIfRecorded(t, d)
@@ -65,12 +65,12 @@ func TestMigrationAPIOperationClaimsCatalogLinesAreOwned(t *testing.T) {
 func TestMigrationAPIOperationClaimsOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "apiopclaimolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{operationClaimsMigration: nil, legacyImportMigration: nil})
+	older := migrationSet(t, fstest.MapFS{operationClaimsMigration: nil, legacyImportMigration: nil, indexOrderMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5019", operationClaimsMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5020") // 5020 is on record too
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5022") // 5020 and 5022 are on record too
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	for _, tbl := range append(append(append([]string{}, operationClaimsTables...), schemaClaimsTables...), apiInventoryTables...) {
@@ -107,8 +107,8 @@ func TestMigrationAPIOperationClaimsDropRecipeIsGuardedAndReversible(t *testing.
 		t.Fatal(err)
 	}
 
-	// 5020 is newer than 5019: the 5019 recipe refuses while it is on record, and runs after the 5020 recipe.
-	requireGuardRefusal(t, "5019 with 5020 on record", rollbackRunScript(t, d.DB, rollbackDropOperationClaimsFile), "5019 is not the newest fork migration")
+	// 5020 and 5022 are newer than 5019: the 5019 recipe refuses while either is on record, and runs after their recipes.
+	requireGuardRefusal(t, "5019 with 5020 and 5022 on record", rollbackRunScript(t, d.DB, rollbackDropOperationClaimsFile), "5019 is not the newest fork migration")
 	dropLegacyImportMigrationIfRecorded(t, d)
 
 	if _, err := d.Exec(`UPDATE schema_migrations SET name = '5019_renamed.sql' WHERE version = 5019`); err != nil {
@@ -171,7 +171,7 @@ func TestMigrationAPIOperationClaimsDropRecipeIsGuardedAndReversible(t *testing.
 // carry operation claims, and a second start changes nothing.
 func TestMigrationAPIOperationClaimsUpgradeKeepsStoredRevisionsReplayable(t *testing.T) {
 	tmp := migrationTemp(t, "apiopclaimupg")
-	prior := migrationSet(t, fstest.MapFS{operationClaimsMigration: nil, legacyImportMigration: nil})
+	prior := migrationSet(t, fstest.MapFS{operationClaimsMigration: nil, legacyImportMigration: nil, indexOrderMigration: nil})
 	startMigrated(t, tmp, prior)
 	conn := tmp.Conn(t)
 	for _, tbl := range operationClaimsTables {
