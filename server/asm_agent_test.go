@@ -92,9 +92,19 @@ func (f *asmFakeLookups) Origin(_ context.Context, ip netip.Addr) (*asmOriginInf
 }
 
 type asmFakeResolver struct {
-	mu    sync.Mutex
-	names map[string][]string
-	calls []string
+	mu         sync.Mutex
+	names      map[string][]string
+	calls      []string
+	cnames     map[string]string // a name's own CNAME target (#480); none by default
+	cnameCalls []string
+}
+
+// LookupCNAME implements asm.CNAMEResolver: the scripted CNAME of name, "" when it has none.
+func (r *asmFakeResolver) LookupCNAME(_ context.Context, name string) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cnameCalls = append(r.cnameCalls, name)
+	return r.cnames[name], nil
 }
 
 func (r *asmFakeResolver) Resolve(_ context.Context, name string) (asm.Resolution, error) {
