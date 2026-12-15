@@ -288,6 +288,7 @@ func TestAPIInventoryCapacityIngestPhases(t *testing.T) {
 			continue
 		}
 		d := apiTestDB(t, "apicapph")
+		results["variant"] = apiCapVariant(t, d)
 		ctx := context.Background()
 		if _, err := d.Exec(`CREATE EXTENSION IF NOT EXISTS pg_stat_statements`); err != nil {
 			t.Fatal(err)
