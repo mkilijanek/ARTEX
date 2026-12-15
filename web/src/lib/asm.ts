@@ -539,6 +539,7 @@ const CHANGE_SECTIONS: [string, string][] = [
   ["new_findings", "New findings"],
   ["existing_findings", "Existing findings"],
   ["resolved_findings", "Resolved findings"],
+  ["pending_resolution", "Pending resolution"],
   ["shadow_it_candidates", "Shadow IT candidates"],
   ["possibly_decommissioned", "Possibly decommissioned"],
   ["unverified", "Unverified absences (carried over, not changes)"],
@@ -556,6 +557,10 @@ function describeItem(v: unknown): string {
     const port = typeof o.port === "number" ? ` ${o.port}/${String(o.proto ?? "")}` : "";
     const finding = typeof o.finding_id === "string" ? ` finding ${o.finding_id.slice(0, 12)}` : "";
     return `${o.kind} ${String(o.asset)}${port}${finding}: ${String(o.status ?? "")} ${o.reason}`;
+  }
+  if (typeof o.missed_runs === "number" && typeof o.id === "string") {
+    // A finding pending resolution (#468): qualifying misses below the threshold.
+    return `${String(o.asset)} finding ${o.id.slice(0, 12)} (missed ${o.missed_runs} runs)`;
   }
   if (typeof o.missed_runs === "number") return `${String(o.asset)} (missed ${o.missed_runs} runs)`;
   if ("from" in o && "to" in o) {
