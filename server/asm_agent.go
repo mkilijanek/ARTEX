@@ -430,6 +430,9 @@ func (s *Server) asmLog(ctx context.Context, ses *asmSession, tool, outcome stri
 			log.Printf("[asm] run=%d late tool result after finalize: tool=%s %s", ses.run.ID, tool, asmOneLine(outcome, asmLogLineMax))
 			return
 		}
+	} else if s.asmEndedWithoutLedger(ses.run.ID) { // a swept ledger (asmUnlessSettled): late, never a rebuilt buffer
+		log.Printf("[asm] run=%d late tool result after the run ended: tool=%s %s", ses.run.ID, tool, asmOneLine(outcome, asmLogLineMax))
+		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWriteTimeout)
 	defer cancel()

@@ -735,18 +735,22 @@ func (s *Server) asmSettleWork(ctx context.Context, runID int64, w asm.DurableWo
 	if outcome == asm.CoverageNotRun {
 		outcome = asm.CoverageFailed
 	}
-	next, err := s.m.pg.SettleASMWork(wctx, runID, w.ID, w.Attempts, outcome, ex.detail, ex.evidence)
-	if err != nil {
-		return fmt.Errorf("settle work: %w", err)
-	}
-	if ex.outcome == asm.CoverageNotRun && next.State == asm.WorkPlanned {
-		// Another executor of the run may claim the item between the settle and the skip (#392: executors run
-		// concurrently in tests and after a restart); its claim then decides the item, and the skip is not needed.
-		if _, err := s.m.pg.SkipASMWork(wctx, runID, w.ID, asm.CoverageNotRun, ex.detail); err != nil && !errors.Is(err, asm.ErrWorkTransition) {
-			return fmt.Errorf("close work: %w", err)
+	var err error
+	s.asmUnlessSettled(runID, func() { // a claim settled after the run's end is late (asm_pipeline.go): the item stays
+		var next asm.DurableWorkItem
+		if next, err = s.m.pg.SettleASMWork(wctx, runID, w.ID, w.Attempts, outcome, ex.detail, ex.evidence); err != nil {
+			err = fmt.Errorf("settle work: %w", err)
+			return
 		}
-	}
-	return nil
+		if ex.outcome == asm.CoverageNotRun && next.State == asm.WorkPlanned {
+			// Another executor of the run may claim the item between the settle and the skip (#392: executors run
+			// concurrently in tests and after a restart); its claim then decides the item, and the skip is not needed.
+			if _, serr := s.m.pg.SkipASMWork(wctx, runID, w.ID, asm.CoverageNotRun, ex.detail); serr != nil && !errors.Is(serr, asm.ErrWorkTransition) {
+				err = fmt.Errorf("close work: %w", serr)
+			}
+		}
+	})
+	return err
 }
 
 // asmCloseAll ends the executor with reason: asmCloseWork, then every declared-metadata pair of the run's observed
