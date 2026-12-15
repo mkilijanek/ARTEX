@@ -59,7 +59,7 @@ test("the change explorer lists every run's recorded changes and is driven by ke
   await expect(table.getByText("unverified (absence not proven, not resolved)").first()).toBeVisible();
   await expect(table.getByText("pending resolution (still open, not resolved)")).toBeVisible();
 
-  // Keyboard: Tab reaches the kind filter, the arrow keys pick a kind.
+  // Keyboard: Tab reaches the kind filter (with a visible focus ring); the filters then narrow the records.
   const kind = page.getByLabel("Change kind");
   let reached = false;
   for (let i = 0; i < 80 && !reached; i++) {
