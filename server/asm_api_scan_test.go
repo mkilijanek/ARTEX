@@ -155,6 +155,7 @@ func TestASMAPIScanLifecycleE2E(t *testing.T) {
 		in.Scope = json.RawMessage(scope)
 		in.Limits = json.RawMessage(`{"user_agent":"` + asmActiveUA + `","top_ports":5}`)
 	})
+	f.modelOnly() // the subject is what the model's scripted probes add per run (see newASMFXFixture)
 	web := &asmWeb{clock: f.clock, mode: "api"}
 	cdn := &asmWeb{clock: f.clock}
 	plain, cdnSrv := httptest.NewServer(web), httptest.NewServer(cdn)
