@@ -20,6 +20,14 @@ All notable changes to this project are documented in this file. The format is b
   its 2 MiB size cap. `asm.APIDocFetchBudget` counts the fetches. There is no network code: fetching and ingestion are
   #463.
 
+### Changed: fast pruning of API inventory revision details (#425, Refs #328)
+
+- Migration `5018_asm_api_parameter_observation_fk_index.sql` (downgrade-safe: yes; the next number after `5017`, ADR 0022
+  C10): index `asm_api_parameter_observations_opobs_idx` on `(schedule_id, source_id, revision_id, operation_id)`, the
+  columns of the cascading foreign key to `asm_api_operation_observations`. Pruning a revision no longer scans its whole
+  parameter-observation range once per operation. The prune code is unchanged. Drop recipe `rollback-drop-5018.sql` runs
+  first of all recipes; see `docs/schema-upgrade.md`.
+
 ### Changed: ASM run execution and accounting (#330, #331; slices of #333, PRs #374, #400, #415, #397, #419, #403)
 
 - Interrupted calls are counted. A call cut off by the window end, a stop or the token budget is logged as
@@ -65,7 +73,7 @@ All notable changes to this project are documented in this file. The format is b
   the check type, the effective scope and policy revision, the lifecycle state (`planned`, `running`, `done`, `failed`,
   `skipped`), a bounded retry policy (attempts and cap), the coverage outcome and an evidence reference (ADR 0022 C5);
   table `asm_discovery_work_totals` keeps the run's accepted and truncated counts. Deleting a run cascades. Drop recipe
-  `rollback-drop-5017.sql` runs first of all recipes; see `docs/schema-upgrade.md`.
+  `rollback-drop-5017.sql` runs right after `rollback-drop-5018.sql`; see `docs/schema-upgrade.md`.
 - `asm.DurableWorkItem` and its transitions (`Claim`, `Settle`, `Interrupt`, `Skip`, `Truncate`); `db.EnqueueASMWork`,
   `ClaimASMWork`, `SettleASMWork`, `RecoverASMWork`, `RetireStaleASMWork` and `ASMRunWork`. Enqueue is idempotent, a
   restart resumes the pending items without repeating done ones, a settle of an older claim is fenced, items of another
@@ -94,8 +102,8 @@ All notable changes to this project are documented in this file. The format is b
   `asm_run_coverage`, one row per (run, check, target). It holds the effective outcome (closed set by CHECK), an optional
   fixed detail token and an evidence reference, `observed`, every attempt in recording order (`attempts`, 1 to 16 by
   CHECK) and `attempts_truncated`; table `asm_run_coverage_totals` keeps the run's retained-attempt total so the bound is
-  checked without scanning the run. Deleting a run cascades. Drop recipe `rollback-drop-5016.sql` runs first of all
-  recipes; see `docs/schema-upgrade.md`.
+  checked without scanning the run. Deleting a run cascades. Drop recipe `rollback-drop-5016.sql` runs right after
+  `rollback-drop-5017.sql`; see `docs/schema-upgrade.md`.
 - `db.RecordASMCoverage`, `ASMRunTx.RecordCoverage` and `db.ASMRunCoverage`: each write applies
   `asm.MergeCoverageAttempt` (ADR 0022 clarification 3).
   - Attempts are retained and auditable.

@@ -23,10 +23,11 @@ const (
 
 var discoveryWorkTables = []string{"asm_discovery_work", "asm_discovery_work_totals"}
 
-// dropDiscoveryWorkMigrationIfRecorded runs the recipe of 5017 when the ledger has it (it is the newest, so it runs
-// first).
+// dropDiscoveryWorkMigrationIfRecorded runs the recipe of 5017 when the ledger has it, after the recipe of 5018 (which
+// is newer).
 func dropDiscoveryWorkMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
+	dropPruneIndexMigrationIfRecorded(t, d)
 	var n int
 	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5017`).Scan(&n); err != nil {
 		t.Fatal(err)
@@ -44,12 +45,12 @@ func dropDiscoveryWorkMigrationIfRecorded(t *testing.T, d *DB) {
 func TestMigrationASMDiscoveryWorkOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "discworkolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{discoveryWorkMigration: nil})
+	older := migrationSet(t, fstest.MapFS{discoveryWorkMigration: nil, pruneIndexMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5017", discoveryWorkMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5017")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5018")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	for _, tbl := range append(append([]string{runCoverageTable}, discoveryWorkTables...), apiInventoryTables...) {
@@ -82,6 +83,10 @@ func TestMigrationASMDiscoveryWorkDropRecipeIsGuardedAndReversible(t *testing.T)
 	if _, err := d.IngestAPIRevision(ctx, apiTestRevision(sid, "src", "r1", "complete", "specification", 1)); err != nil {
 		t.Fatal(err)
 	}
+
+	// 5018 is newer than 5017: its recipe runs first and the 5017 recipe refuses while 5018 is on record.
+	requireGuardRefusal(t, "5017 with 5018 on record", rollbackRunScript(t, d.DB, rollbackDropDiscoveryWorkFile), "5017 is not the newest fork migration")
+	dropPruneIndexMigrationIfRecorded(t, d)
 
 	if _, err := d.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (5999, '5999_future.sql', 'synthetic', $1)`, embedded[0].appliedAt); err != nil {
 		t.Fatal(err)
@@ -153,7 +158,7 @@ func TestMigrationASMDiscoveryWorkDropRecipeIsGuardedAndReversible(t *testing.T)
 // enqueued for their runs, and a second start changes nothing.
 func TestMigrationASMDiscoveryWorkUpgradeKeepsRuns(t *testing.T) {
 	tmp := migrationTemp(t, "discworkupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{discoveryWorkMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{discoveryWorkMigration: nil, pruneIndexMigration: nil}))
 	conn := tmp.Conn(t)
 	for _, tbl := range discoveryWorkTables {
 		if migrationTableExists(t, conn, tbl) {
