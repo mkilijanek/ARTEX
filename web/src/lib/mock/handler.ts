@@ -2751,7 +2751,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
 
   // ── ASM: the synthetic schedule only (lib/mock/asm.ts) ──
-  const asm = mockASM(m, seg);
+  const asm = mockASM(m, seg, q);
   if (asm !== undefined) return asm;
 
   // ── Write fallback: succeed without persisting ──
