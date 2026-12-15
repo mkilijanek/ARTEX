@@ -96,7 +96,7 @@ All notable changes to this project are documented in this file. The format is b
   `5013` with composite foreign keys to the revision and its operation observation) and
   `asm_api_operation_claim_changes` (additions only, #314 A11). Operation claims enter the revision digest
   (`api-revision/v4`) only when present, so stored v2/v3 revisions replay as no-ops; the import revision id gains an
-  auth section only when an operation has a claim. Drop recipe `rollback-drop-5019.sql` runs first of all recipes; see
+  auth section only when an operation has a claim. Drop recipe `rollback-drop-5019.sql` runs right after `rollback-drop-5020.sql`; see
   `docs/schema-upgrade.md`.
 - Exports: `api_inventory.json` is schema 4; `authentication` is `documented` (or `conflict` when the latest revisions of
   two sources disagree) with `authentication_claims`, and stays `unknown` without a claim. The OpenAPI projection emits
@@ -214,6 +214,26 @@ All notable changes to this project are documented in this file. The format is b
   - The read-back reproduces the manifest exactly.
 
   Storage only: no tool call writes coverage yet.
+
+### Added: one-time import of the legacy ASM history into the durable model (#386, Refs #246, Refs #362)
+
+- Migration `5020_asm_legacy_import.sql` (downgrade-safe: yes; the next number after `5019`, ADR 0022 C10):
+  `asm_legacy_imports` (one marker per imported schedule, with the import's counts and `over_cap`) and
+  `asm_legacy_import_runs` (the source run of the imported observations and the sha256 of the `assets.json` read).
+  `source` = `legacy_import` and `coverage` = `unverified` are fixed by CHECK. Drop recipe `rollback-drop-5020.sql` runs
+  first of all the recipes; it keeps the imported observations, and a re-import after a re-upgrade is a replay.
+- At every start the server imports, once per schedule, the `assets.json` history of the runs written before the durable
+  model (`db.ImportASMLegacyHistory`): one transaction per schedule, so a failure leaves no partial state and is retried
+  at the next start; bounded (500 runs, 5000 assets per run, 20000 observations per schedule, 10 minutes per start), a
+  bound that bites is counted, never silent. While a schedule is imported its inventory lock is held (up to about a
+  minute at the bound); a live observation write of that schedule that waits longer than 5 s is counted in
+  `observation_write_failures`, once per schedule, at the first start after the upgrade. Imported observations keep the run's own `last_seen` as `observed_at`, the
+  asset keeps the artifact's `first_seen`, and nothing is manufactured: carried-over entries, candidates and runs of the
+  durable path are skipped, only an IP literal's ports get an endpoint, service names are `service_hint` (inferred), and
+  no coverage row or marker is written, so an imported fact never qualifies an absence in the coverage diff.
+- The `assets.json` producer is not switched: the durable model still lacks fields of the consumer contract. A parity
+  test (`TestASMProjectionParityWithLegacyProducer`) lists every remaining difference between the projection and the
+  legacy producer and fails when one appears or disappears.
 
 ### Added: scanner-side partial API inventory from the authorized ASM scan lifecycle (#322, Refs #314, Refs #328)
 

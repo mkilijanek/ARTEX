@@ -145,7 +145,8 @@ func TestASMObservationsAreDurablePerUnit(t *testing.T) {
 	}
 	tl := byKind["tls"]
 	if len(tl) != 1 || tl[0].Port != 443 || len(fmt.Sprint(tl[0].Fields["fingerprint"])) != 64 || tl[0].Fields["not_after"] == nil ||
-		!strings.Contains(fmt.Sprint(tl[0].Fields["protocols"]), "TLS1.3") || tl[0].Fields["san_count"] == nil || len(tl[0].Fields) != 4 {
+		!strings.Contains(fmt.Sprint(tl[0].Fields["protocols"]), "TLS1.3") || tl[0].Fields["san_count"] == nil || len(tl[0].Fields) != 5 ||
+		!strings.HasPrefix(fmt.Sprint(tl[0].Fields["ciphers"]), "[TLS1.") {
 		t.Fatalf("tls rows %+v", tl)
 	}
 	ht := byKind["http"]
