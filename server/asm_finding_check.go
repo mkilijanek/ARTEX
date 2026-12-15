@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"net/netip"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -78,13 +79,19 @@ func asmFindingCheck(scheduleID int64, a asm.Asset, class asm.FindingClass, port
 	return nil
 }
 
-// asmModelAttempt is asm.DiffOptions.ModelAttempt: whether a coverage attempt was made by a model-driven tool call. Its
-// evidence reference is then the call's tool use id (asmTool, asmCallCov.settle). The deterministic executors give their
-// own references to asmGatedCall: "work-<item>-<attempt>[-s<step>]" (asmWorkEvidence, asmStepEvidence) and
-// "scan-<endpoint>-<n>" (asmHostScans); their not_run and budget records carry none. An attempt without a reference is
-// not attributed to the model either: it never counts a miss of a model finding.
+// asmModelToolUseRE is the form of the tool use id of a model's tool call, as the LLM provider issues it and the Norma
+// SDK passes it through unchanged to actool.ToolContext.ToolUseID (asmTool): "toolu_..." (Anthropic) or "call_..."
+// (OpenAI chat completions and responses), within asmEvidenceRefRE's characters and length.
+var asmModelToolUseRE = regexp.MustCompile(`^(toolu|call)_[A-Za-z0-9_-]{1,120}$`)
+
+// asmModelAttempt is asm.DiffOptions.ModelAttempt: whether a coverage attempt was made by a model-driven tool call. It is
+// an allow-list: the attempt's evidence reference must be a model tool use id (asmModelToolUseRE), which the coverage of
+// a model call carries (asmTool, asmCallCov.settle). Anything else is not the model's: the deterministic executors'
+// references ("work-...", "scan-..." through asmGatedCall), an attempt without a reference, any other or future form
+// (a deterministic caller with its own prefix), and the ids of a provider of another form, whose model findings then
+// stay unresolved rather than risk a false resolution.
 func asmModelAttempt(a asm.CoverageAttempt) bool {
-	return a.Evidence != "" && !strings.HasPrefix(a.Evidence, "work-") && !strings.HasPrefix(a.Evidence, "scan-")
+	return asmModelToolUseRE.MatchString(a.Evidence)
 }
 
 // asmFindingCheckOf reads the run's coverage manifest and returns asmFindingCheck for the finding. A manifest that

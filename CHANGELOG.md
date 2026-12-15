@@ -22,9 +22,9 @@ All notable changes to this project are documented in this file. The format is b
   `empty` on its own target in `RemovalAfterRuns` consecutive complete runs (default 2), like an asset is removed. Before
   that it stays existing, and `changes.json` lists it in `pending_resolution` (omitted when empty). A miss of a model
   finding counts only if the model itself re-ran that check on that target in the run (an `ok` or `empty` attempt
-  whose evidence reference is a tool use id, not a `work-`/`scan-` executor item; ADR 0022 C1): an executor-only or
-  LLM-off run carries it over unchanged as unverified `producer_not_run`. `summary.md` shows the number of pending
-  findings, and the run view lists them. A failed, timed-out, partial, interrupted, out-of-scope or missing check
+  whose evidence reference is a model tool use id, `toolu_…` or `call_…`; executor items and any other form never
+  count; ADR 0022 C1): an executor-only or LLM-off run carries it over unchanged as unverified `producer_not_run`.
+  `summary.md` shows the number of pending findings, and the run view lists them. A failed, timed-out, partial, interrupted, out-of-scope or missing check
   leaves the counter unchanged, and a report of the finding resets it. Historical runs (coverage version 0) keep the
   legacy rule: one complete run resolves.
 

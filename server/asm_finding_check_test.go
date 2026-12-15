@@ -249,8 +249,12 @@ func TestASMFindingCheckResolution(t *testing.T) {
 // asmModelAttempt tells a model tool call's attempt from the deterministic executors' (#468).
 func TestASMModelAttempt(t *testing.T) {
 	for ref, want := range map[string]bool{
-		asmTestModelRef: true, "call_abc123": true,
+		// Real tool use ids of the providers.
+		asmTestModelRef: true, "toolu_01A09q90qw90lq917835lq9": true, "call_abc123": true, "call_DgKs9Ac3_zr-1": true,
+		// The executors, no reference, and unknown or future forms: never the model's.
 		asmTestExecRef: false, "work-0123456789abcdef0123456789abcdef-2": false, "scan-0123456789abcdef0123456789abcdef-1": false, "": false,
+		"doc-0123456789abcdef": false, "foo": false, "toolu_": false, "xtoolu_01abc": false, "fc_0123abc": false, "srvtoolu_01abc": false,
+		"toolu_01abc!": false, "toolu_" + strings.Repeat("a", 121): false,
 	} {
 		if got := asmModelAttempt(asm.CoverageAttempt{Outcome: asm.CoverageOK, Evidence: ref}); got != want {
 			t.Errorf("asmModelAttempt(%q) = %v, want %v", ref, got, want)
