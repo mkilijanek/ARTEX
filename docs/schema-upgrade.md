@@ -1004,7 +1004,14 @@ replaced by another on the same table, ...`) builds `asm_api_parameter_observati
   uses it, but the claims check can bind only `schedule_id` as its leading column, so it is never rated as a one-row path
   for that check.
 - **Measured (PostgreSQL 16, fresh database, maximum import-shape revision of 2,000 operations, 20,000 parameters and
-  40,000 claims, `TestAPIInventoryFirstImportFKPlan`).** @@MEASURED@@
+  40,000 claims, `TestAPIInventoryFirstImportFKPlan`).** Three revisions into an empty schedule, on a shared host
+  (load average 4–13), n=1 each:
+  - before (main `8333bbd7`): 196.1 s, 175.1 s, 23.1 s. After the first ingest the check used the `5018` index with
+    `Rows Removed by Filter: 19999`, 19,889 buffers and 8.4 ms per call. The second ingest was still slow because its
+    plan was built before autoanalyze ran.
+  - after (this migration): 17.2 s, 21.7 s, 22.2 s. The check used `asm_api_parameter_observations_param_idx` (index
+    condition on `parameter_id`, 5 buffers, 0.06 ms) with no statistics at all. The prune cascade used the new index
+    (0.08–0.09 ms). One `ANALYZE` of the table took 247–277 ms; nothing runs it.
 - **Downgrade-safe: yes.** A binary that does not ship `5022` refuses the database unless it is started with
   `ARTEX_SCHEMA_ALLOW_NEWER=5022`; nothing it does depends on either index (its drift report lists the new index as
   `extra` and the `5018` index as `missing`). No table, column, constraint or row changes.

@@ -137,8 +137,10 @@ All notable changes to this project are documented in this file. The format is b
   0022 C10): index `asm_api_parameter_observations_op_rev_idx` on `(schedule_id, operation_id, source_id, revision_id)`
   replaces the `5018` index `asm_api_parameter_observations_opobs_idx` (same columns, other order). While the table had
   no statistics, the foreign key check of the schema claims used the `5018` index and filtered `parameter_id` over the
-  whole revision. @@CHANGELOG@@ The prune cascade uses the new index. Drop recipe `rollback-drop-5022.sql` runs first of
-  all the recipes and builds the `5018` index again; see `docs/schema-upgrade.md`.
+  whole revision. Measured on a fresh database (n=1, shared host): the first maximum-size import (2,000 operations,
+  40,000 claims) took 196.1 s before and 17.2 s after; with no statistics the check now uses an index condition on
+  `parameter_id`. The prune cascade uses the new index. Drop recipe `rollback-drop-5022.sql` runs first of all the
+  recipes and builds the `5018` index again; see `docs/schema-upgrade.md`.
 
 ### Changed: fast pruning of API inventory revision details (#425, Refs #328)
 
