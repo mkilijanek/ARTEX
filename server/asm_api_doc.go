@@ -194,9 +194,10 @@ func (s *Server) asmRunAPIDocs(ctx context.Context, ses *asmSession, stop string
 	// in a resumed run, and a pair's coverage attempt is not its request count (a redirect hop is a request, so is an
 	// attempt that ended refused or stopped). The run cap is kept durably: every request is charged to the run's
 	// api_doc_fetches before it is made (asmChargeAPIDocFetch). The origin cap fails closed: an origin with a pair an
-	// earlier pass recorded is taken as spent, so its other pairs are budget_exhausted without a request (two passes
-	// of one run at the same moment may both fetch from an origin neither had touched; the run cap still holds). A pair
-	// this run already recorded is not fetched again.
+	// earlier pass recorded is taken as spent, so its other pairs are budget_exhausted without a request. It depends on
+	// that coverage: two passes of one run at the same moment may both fetch from an origin neither had touched, and a
+	// request charged whose attempt was never stored (the process died, the write failed) does not mark its origin;
+	// the run cap still holds in both cases. A pair this run already recorded is not fetched again.
 	man, err := s.m.pg.ASMRunCoverage(ctx, ses.run.ID)
 	if err != nil {
 		return sum, fmt.Errorf("read coverage: %w", err)
@@ -306,6 +307,8 @@ const asmCtrAPIDocFetches = "api_doc_fetches"
 
 // asmAPIDocFetched is the number of declared-metadata requests every pass of the run has made so far.
 func (s *Server) asmAPIDocFetched(ctx context.Context, runID int64) (int64, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWriteTimeout) // a window closing now is not a read error
+	defer cancel()
 	run, err := s.m.pg.GetASMRun(ctx, runID)
 	if err != nil {
 		return 0, err
