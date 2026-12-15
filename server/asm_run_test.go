@@ -1204,10 +1204,16 @@ func TestASMLateCallAfterDropBuf(t *testing.T) {
 }
 
 // AC10b: when asm_finish_run already ended the run, settling writes no line and no counter, only server log lines.
+//
+// The window is generous (asmSettleTestWindow of real time), so the calls before asm_finish_run never race it under load
+// (#445). Once the run is finished, the driver ends the window itself instead of waiting for it: the run's clock is moved
+// to the window's end and the run's context is cancelled with the cause the deadline would give (DeadlineExceeded), so
+// the settle sees exactly the window end. The test still waits for the settle (the run's goroutine) and fails if it does
+// not happen, or happens with another reason or twice.
 func TestASMSettleAfterModelFinished(t *testing.T) {
 	logs := asmCaptureLog(t)
 	f := newRunFixture(t, nil)
-	f.shortWindow(2 * time.Second)
+	f.shortWindow(asmSettleTestWindow)
 	f.driveEmit(func(ctx context.Context, c *db.Conversation, emit func(db.Activity)) error {
 		if err := f.callAll(ctx, asmHappy...); err != nil {
 			return err
@@ -1216,6 +1222,13 @@ func TestASMSettleAfterModelFinished(t *testing.T) {
 		if text, isErr := f.toolID(ctx, "toolu_fin", "asm_finish_run", `{"summary":"done"}`); isErr {
 			return errors.New(text)
 		}
+		// The window ends now: on the run's clock, and as the deadline of the run's context.
+		f.clock.set(time.Date(2026, 12, 8, 5, 0, 0, 0, time.UTC))
+		acct := asmTokensFrom(ctx)
+		if acct == nil || acct.cancel == nil {
+			return errors.New("the run's context has no cancel")
+		}
+		acct.cancel(context.DeadlineExceeded)
 		<-ctx.Done()
 		emit(asmToolResult("toolu_q", "asm_port_scan", true, "tool execution interrupted"))
 		return ctx.Err()
@@ -1239,6 +1252,10 @@ func TestASMSettleAfterModelFinished(t *testing.T) {
 		t.Fatalf("server log:\n%s", logs.String())
 	}
 }
+
+// asmSettleTestWindow is the real time a settle test's run has before its window ends: generous, so that the calls
+// made before the test ends the window itself never race it on a loaded host.
+const asmSettleTestWindow = 2 * time.Minute
 
 // Settling runs once: a second call (a retry of the run's end) adds no line and no counter.
 func TestASMSettleIsIdempotent(t *testing.T) {
