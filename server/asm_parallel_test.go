@@ -353,6 +353,7 @@ func TestASMPortScanParallelWindowCloseCountsEveryCallOnce(t *testing.T) {
 		in.Scope = []byte(asmParScope)
 		in.Limits = []byte(`{"user_agent":"` + asmActiveUA + `","top_ports":8,"max_conns_per_host":2,"rps_per_host":2,"rps_global":4}`) // cap 2
 	})
+	f.modelOnly() // the subject is the model's own calls at the window's end
 	t.Cleanup(func() { _, _ = f.s.m.pg.Exec(`DELETE FROM assets WHERE domain LIKE $1`, "%"+asmParDomain) })
 	f.shortWindow(3 * time.Second)
 	const scans = 5

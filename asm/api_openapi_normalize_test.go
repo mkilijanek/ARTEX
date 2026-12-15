@@ -615,13 +615,18 @@ func TestOpenAPIA13NoSentinelLeak(t *testing.T) {
 	if len(r.Operations) != 1 || !r.Coverage.Partial || !r.Coverage.Redacted {
 		t.Fatalf("unexpected coverage: %+v", r.Coverage)
 	}
-	for _, code := range []string{"servers_ignored", "webhooks_ignored", "callbacks_ignored", "security_not_extracted", "path_unapproved", "name_unapproved", "parameter_ignored"} {
+	for _, code := range []string{"servers_ignored", "webhooks_ignored", "callbacks_ignored", "path_unapproved", "name_unapproved", "parameter_ignored"} {
 		if oaOmitted(r, code) == 0 {
 			t.Fatalf("missing explicit omission %s: %+v", code, r.Coverage.Omissions)
 		}
 	}
-	// Declared header params: Authorization and Set-Cookie must not be recorded.
+	// #442: security is no longer an omission (security_not_extracted); the operation's requirement is reduced to the
+	// kind of its scheme, and the scheme's name (the sentinel) and the root requirement's scope (the sentinel) are not.
 	op := oaOp(t, r, "GET", "/ok")
+	if op.Auth == nil || op.Auth.Status != OfflineOpenAPIComplete || fmt.Sprint(op.Auth.Tokens) != "[apiKey-header]" {
+		t.Fatalf("auth %+v, want complete [apiKey-header]", op.Auth)
+	}
+	// Declared header params: Authorization and Set-Cookie must not be recorded.
 	for _, p := range op.Parameters {
 		if strings.EqualFold(p.Name, "authorization") {
 			t.Fatal("Authorization parameter recorded")
@@ -830,6 +835,7 @@ func FuzzNormalizeOfflineOpenAPI(f *testing.F) {
 	f.Add(`{"openapi":"3.1.0","paths":{"/a":{"get":{"responses":{"200":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/A"}}}}}}}},"components":{"schemas":{"A":{"$ref":"#/components/schemas/A"}}}}`)
 	f.Add(`{"openapi":"3.0.0","paths":{"/a":{"post":{"requestBody":{"content":{"a/b":{"schema":{"allOf":[{}]}}}}}}}}`)
 	f.Add(`{"openapi":"3.1.0","paths":{"/a":{"parameters":[{"name":"x","in":"query"}],"get":{"parameters":[{"$ref":"#/components/parameters/p"}]}}}}`)
+	f.Add(`{"openapi":"3.0.3","security":[{"k":[]},{}],"components":{"securitySchemes":{"k":{"type":"http","scheme":"basic"},"m":{"type":"mutualTLS"}}},"paths":{"/a":{"get":{"security":[{"m":[]}]},"put":{}}}}`)
 	lim := DefaultOfflineOpenAPILimits()
 	lim.JSON.MaxBytes = 1 << 16
 	f.Fuzz(func(t *testing.T, data string) {
@@ -843,6 +849,14 @@ func FuzzNormalizeOfflineOpenAPI(f *testing.F) {
 		for _, op := range r.Operations {
 			if len(op.ID) != 64 {
 				t.Fatal("bad operation id")
+			}
+			// #442: a documented auth token is always one of the closed set.
+			if op.Auth != nil {
+				for _, tok := range op.Auth.Tokens {
+					if !ValidAPIAuthToken(tok) {
+						t.Fatalf("auth token outside the closed set: %q", tok)
+					}
+				}
 			}
 		}
 	})

@@ -160,6 +160,10 @@ type asmRuntime struct {
 
 	// drive runs the agent of one run (asm_run.go); nil means the real chat agent. Tests inject a scripted one.
 	drive asmDriver
+	// pipeline runs the deterministic stages of a run (asm_pipeline.go); nil means asmRunPipeline. Production never
+	// sets it (it is not a switch back to an LLM-only run): tests of the model's own calls at the window's end replace
+	// it, so that the window is theirs.
+	pipeline func(ctx context.Context, ses *asmSession) string
 
 	wg sync.WaitGroup // the goroutines of the runs this process drives (tests wait on it)
 
@@ -180,11 +184,12 @@ type asmRuntime struct {
 
 	mu        sync.Mutex
 	limiters  map[int64]*asm.Limiter
-	scanSlots map[int64]chan struct{} // the scan slot of each run (asm_active.go, #337)
-	bufs      map[int64]*asmRunBuf    // the run state kept in memory until the run ends (asm_buf.go)
-	active    map[int64]bool          // runs this process is driving (asm_run.go)
-	ledgers   map[int64]*asmLedger    // the call ledgers of the runs this process drives (asm_run.go)
-	covLost   map[int64]bool          // runs with a coverage attempt that could not be stored (asm_coverage.go)
+	scanSlots map[int64]chan struct{}   // the scan slot of each run (asm_active.go, #337)
+	bufs      map[int64]*asmRunBuf      // the run state kept in memory until the run ends (asm_buf.go)
+	active    map[int64]bool            // runs this process is driving (asm_run.go)
+	ledgers   map[int64]*asmLedger      // the call ledgers of the runs this process drives (asm_run.go)
+	covLost   map[int64]bool            // runs with a coverage attempt that could not be stored (asm_coverage.go)
+	scans     map[int64]map[string]bool // the hosts an executor of each run took for its one port scan (asm_fingerprint.go)
 }
 
 func (rt *asmRuntime) limiter(ses *asmSession) *asm.Limiter {
@@ -1557,6 +1562,9 @@ func asmSummary(ses *asmSession, status, stop string, now time.Time, hasBase boo
 	fmt.Fprintf(&b, "\n- Finished: %s\n- First run: %v\n- Narrative language: %s\n- Tool calls: %d, refusals: %d\n", now.Format(time.RFC3339), !hasBase, ses.sched.SummaryLanguage, c["tool_calls"], c["refusals"])
 	if c["interrupted"] > 0 {
 		fmt.Fprintf(&b, "- Interrupted at window close: %d tool calls (%d never started)\n", c["interrupted"], c["interrupted_not_started"])
+	}
+	if st := asmLLMStageOf(c); st != "" {
+		fmt.Fprintf(&b, "- LLM analysis (optional): %s\n", st)
 	}
 	if c[asmCtrLLMCalls] > 0 {
 		fmt.Fprintf(&b, "- LLM calls: %d, tokens: %d in (%d cached), %d out\n", c[asmCtrLLMCalls], c[asmCtrInput], c[asmCtrCacheRead], c[asmCtrOutput])
