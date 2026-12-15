@@ -13,6 +13,10 @@ import {
   coverageView,
   downloadBlob,
   exportError,
+  fetchOperationClaimChanges,
+  fetchOperationSchema,
+  fetchParameterEvidence,
+  fetchRevisionClaimChanges,
   firstList,
   graphJSONTruncated,
   groupParameters,
@@ -24,16 +28,21 @@ import {
   originLabel,
   parameterLabel,
   parseChange,
+  parseClaimChange,
   parseObservation,
   parseOperation,
   parseOrigin,
   parsePage,
   parseParameter,
+  parseParameterEvidence,
   parseRevision,
+  parseSchemaParameter,
   parseService,
   provenance,
   revisionCoverage,
   scheduleIdParam,
+  parseSource,
+  sourceKindLabel,
   serviceKey,
   treeFocusKey,
   treeKeyAction,
@@ -497,14 +506,10 @@ test("export paths: every format for the schedule, a service and an operation, i
       filename: `${name}_origin_${ORIGIN.slice(0, 16)}_openapi.json`,
     });
   }
-  assert.deepEqual([...API_INV_EXPORT_FORMATS], [
-    "api_inventory.json",
-    "openapi.json",
-    "graph.json",
-    "graph.svg",
-    "api_operations.csv",
-    "api_parameters.csv",
-  ]);
+  assert.deepEqual(
+    [...API_INV_EXPORT_FORMATS],
+    ["api_inventory.json", "openapi.json", "graph.json", "graph.svg", "api_operations.csv", "api_parameters.csv"],
+  );
   assert.equal(apiInvExportTarget(7, "graph.csv", { kind: "schedule" }), null);
   assert.equal(apiInvExportTarget(7, "api_operations.CSV", { kind: "schedule" }), null);
   assert.equal(apiInvExportTarget(7, "graph.html", { kind: "schedule" }), null);
@@ -601,6 +606,307 @@ test("the page saves exports as files: no inline SVG, no frame or image of an ex
   assert.doesNotMatch(page, /dangerouslySetInnerHTML|innerHTML|outerHTML|insertAdjacentHTML|createContextualFragment/);
   assert.doesNotMatch(page, /\bfetch\(/);
   assert.match(page, /save\(downloadBlob\(blob\), filename\)/);
+});
+
+test("source kinds: a discovered document is documented (discovered), never imported", () => {
+  const src = parseSource({
+    id: "disc-o-p",
+    kind: "specification",
+    provenance_kind: "documented-discovered",
+    revisions: 1,
+  });
+  assert.equal(src.provenance_kind, "documented-discovered");
+  assert.equal(sourceKindLabel(src.provenance_kind), "documented (discovered)");
+  assert.equal(
+    sourceKindLabel(
+      parseSource({ id: "import-o", kind: "specification", provenance_kind: "documented-imported" }).provenance_kind,
+    ),
+    "documented (imported)",
+  );
+  const obs = parseObservation({
+    source_id: "scan-o",
+    revision_id: "r",
+    fact_kind: "observed",
+    provenance_kind: "observed",
+    observed_at: "2026-12-01T10:00:00Z",
+  });
+  assert.equal(sourceKindLabel(obs.provenance_kind), "observed");
+  const rev = parseRevision({ source_id: "disc-o-p", revision_id: "r", provenance_kind: "documented-discovered" });
+  assert.equal(rev.provenance_kind, "documented-discovered");
+  // A missing or unrecognised kind is unknown: never documented and never imported by default.
+  assert.equal(sourceKindLabel(parseSource({ id: "spec-1", kind: "specification" }).provenance_kind), "kind unknown");
+  assert.equal(sourceKindLabel("documented"), "kind unknown");
+  assert.equal(sourceKindLabel("toString"), "kind unknown");
+});
+
+// ---- #486: per-operation reads (server/asm_api_read_routes.go) ----
+
+const claimSet = (claims, extra = {}) => ({
+  status: claims.length ? "claimed" : "not_exported",
+  conflict: false,
+  claims,
+  ...extra,
+});
+const emptySet = claimSet([]);
+
+const schemaPage = envelope(
+  [
+    {
+      id: OP2,
+      operation_id: OP1,
+      direction: "request",
+      location: "query",
+      name: "q",
+      body_path: null,
+      identity: "verified",
+      schema: {
+        requiredness: "not_exported",
+        type: claimSet(
+          [
+            {
+              value: "integer",
+              provenance: "documented",
+              confidence: "medium",
+              source_id: "import-o1",
+              provenance_kind: "documented-imported",
+              revision_id: "r2",
+            },
+            {
+              value: "boolean",
+              provenance: "observed",
+              confidence: "low",
+              source_id: "scan-o1",
+              provenance_kind: "observed",
+            },
+          ],
+          { conflict: true },
+        ),
+        requiredness_claims: emptySet,
+        media_type: emptySet,
+        nullable: emptySet,
+        format: { status: "bogus", conflict: false, claims: [] },
+        deprecated: emptySet,
+        read_only: emptySet,
+        write_only: emptySet,
+        unique_items: emptySet,
+        has_pattern: emptySet,
+        has_enum: emptySet,
+        has_default: emptySet,
+        bounds: {
+          max_length: claimSet([
+            {
+              value: "max_length=77",
+              provenance: "documented",
+              confidence: "medium",
+              source_id: "import-o1",
+            },
+          ]),
+        },
+      },
+      latest_evidence: {
+        source_id: "scan-o1",
+        provenance_kind: "observed",
+        evidence_ref: "ev-q",
+      },
+    },
+  ],
+  {
+    truncated: true,
+    next_cursor: "c1",
+    truncated_by: "max_bytes",
+    max_bytes: 4194304,
+    relationships: [{ from: OP3, to: OP2, kind: "contains" }, { from: 1, to: OP2, kind: "contains" }],
+    schema: {
+      schema: "artex-api-operation-schema/1",
+      canonical_schema_version: 4,
+      operation: {
+        id: OP1,
+        service_id: "svc",
+        method: "GET",
+        kind: "declared_template",
+        safe_path: "/v1/items",
+        origin_status: "known",
+        identity: "verified",
+        authentication: "documented",
+        authentication_claims: claimSet([
+          {
+            value: "http-bearer",
+            provenance: "documented",
+            confidence: "high",
+            source_id: "import-o1",
+          },
+        ]),
+        latest_evidence: null,
+      },
+      groups: [
+        { direction: "request", location: "query", parameters: 1 },
+        {
+          direction: "response",
+          status: "200",
+          media_type: "application/json",
+          location: "body",
+          parameters: 2,
+        },
+      ],
+      groups_truncated: false,
+      max_groups: 200,
+      max_claims: 20000,
+      limitations: ["Coverage is what the sources reported."],
+    },
+  },
+);
+
+test("#486 paths: schema, claim changes of an operation or a revision range, parameter evidence; ids are encoded", () => {
+  assert.equal(apiInvPaths.schema(7, OP1), `/asm/schedules/7/api-inventory/operations/${OP1}/schema`);
+  assert.equal(apiInvPaths.schema(7, OP1, "c1"), `/asm/schedules/7/api-inventory/operations/${OP1}/schema?cursor=c1`);
+  assert.equal(
+    apiInvPaths.operationClaimChanges(7, OP1),
+    `/asm/schedules/7/api-inventory/operations/${OP1}/claim-changes`,
+  );
+  assert.equal(
+    apiInvPaths.operationClaimChanges(7, OP1, { source: "import-o1", revision: "r2", from: "r1" }, "c"),
+    `/asm/schedules/7/api-inventory/operations/${OP1}/claim-changes?cursor=c&source=import-o1&revision=r2&from=r1`,
+  );
+  assert.equal(
+    apiInvPaths.revisionClaimChanges(7, "import-o1", "r2"),
+    "/asm/schedules/7/api-inventory/sources/import-o1/revisions/r2/claim-changes",
+  );
+  assert.equal(
+    apiInvPaths.revisionClaimChanges(7, "a/b", "r2", "r1"),
+    "/asm/schedules/7/api-inventory/sources/a%2Fb/revisions/r2/claim-changes?from=r1",
+  );
+  assert.equal(
+    apiInvPaths.parameterEvidence(7, OP1, "../x"),
+    `/asm/schedules/7/api-inventory/operations/${OP1}/parameters/..%2Fx/evidence`,
+  );
+});
+
+test("#486 schema page: canonical parameters, the operation header, groups and an explicit truncation", async () => {
+  const seen = [];
+  const get = async (path) => {
+    seen.push(path);
+    return schemaPage;
+  };
+  const page = await fetchOperationSchema(get, 7, OP1);
+  assert.deepEqual(seen, [`/asm/schedules/7/api-inventory/operations/${OP1}/schema`]);
+  assert.ok(page);
+  assert.equal(page.truncated_by, "max_bytes");
+  assert.equal(page.max_bytes, 4194304);
+  assert.equal(page.schema.operation.authentication, "documented");
+  assert.equal(page.schema.groups[1].status, "200");
+  assert.deepEqual(page.relationships, [{ from: OP3, to: OP2, kind: "contains" }]); // a malformed edge is dropped
+  const q = page.items[0];
+  assert.equal(q.schema.type.conflict, true);
+  assert.deepEqual(
+    q.schema.type.claims.map((c) => `${c.provenance}:${c.provenance_kind}`),
+    ["documented:documented-imported", "observed:observed"],
+  );
+  assert.equal(q.schema.format.status, "not_exported"); // a status the server did not send as claimed stays unknown
+  assert.equal(q.schema.bounds.max_length.claims[0].value, "max_length=77");
+  assert.equal(q.latest_evidence.evidence_ref, "ev-q");
+  // A body without the schema header is not a schema page.
+  assert.equal(await fetchOperationSchema(async () => envelope([]), 7, OP1), null);
+  assert.equal(await fetchOperationSchema(async () => ({}), 7, OP1), null);
+  assert.equal(parseSchemaParameter({}), null);
+});
+
+test("#486 claim changes and parameter evidence keep the stored tokens and the provenance, nothing else", async () => {
+  const changes = await fetchRevisionClaimChanges(
+    async () =>
+      envelope(
+        [
+          {
+            source_id: "import-o1",
+            provenance_kind: "documented-imported",
+            revision_id: "r2",
+            revision_seq: 2,
+            fact_kind: "documented",
+            entity: "operation",
+            operation_id: OP1,
+            claim_kind: "auth",
+            kind: "documented_changed",
+            added: ["apiKey-header"],
+            removed: [],
+          },
+          {
+            source_id: "import-o1",
+            revision_id: "r2",
+            revision_seq: 2,
+            fact_kind: "documented",
+            entity: "parameter",
+            operation_id: OP1,
+            parameter_id: OP2,
+            claim_kind: "type",
+            kind: "documented_changed",
+            added: ["integer", 5],
+            removed: ["string"],
+          },
+          { source_id: "x", revision_id: "y", entity: "other" },
+        ],
+        {
+          selection: {
+            source: "import-o1",
+            revision: "r2",
+            from: "r1",
+            bad: 3,
+          },
+          claim_changes_status: "details_pruned",
+        },
+      ),
+    7,
+    "import-o1",
+    "r2",
+    "r1",
+  );
+  assert.ok(changes);
+  assert.equal(changes.items.length, 2); // an unknown entity is dropped, not guessed
+  assert.deepEqual(changes.items[1].added, ["integer"]);
+  assert.deepEqual(changes.selection, {
+    source: "import-o1",
+    revision: "r2",
+    from: "r1",
+  });
+  assert.equal(changes.claim_changes_status, "details_pruned");
+  assert.equal(parseClaimChange({ source_id: "s", revision_id: "r", entity: "parameter" }).added.length, 0);
+  const byOp = await fetchOperationClaimChanges(async () => envelope([]), 7, OP1);
+  assert.equal(byOp.items.length, 0);
+
+  const ev = await fetchParameterEvidence(
+    async () =>
+      envelope(
+        [
+          {
+            source_id: "scan-o1",
+            provenance_kind: "observed",
+            source_kind: "observation",
+            revision_id: "s1",
+            revision_seq: 1,
+            run_id: 12,
+            fact_kind: "observed",
+            evidence_ref: "ev-q",
+            observed_at: "2026-12-01T13:00:00Z",
+            source_first_seen_at: "2026-12-01T13:00:00Z",
+            source_last_seen_at: "2026-12-01T13:00:00Z",
+          },
+        ],
+        {
+          parameter: {
+            id: OP2,
+            operation_id: OP1,
+            direction: "request",
+            location: "query",
+            body_path: null,
+          },
+        },
+      ),
+    7,
+    OP1,
+    OP2,
+  );
+  assert.equal(ev.items[0].run_id, 12);
+  assert.equal(ev.items[0].provenance_kind, "observed");
+  assert.equal(ev.parameter.id, OP2);
+  assert.equal(parseParameterEvidence({ source_id: "s" }), null);
 });
 
 // The keyboard tree (#282: a keyboard-accessible alternative to the graph): the WAI-ARIA tree view pattern over the

@@ -700,6 +700,9 @@ func e2eAPIOnlyInScope(t *testing.T, x *asmFXFixture) {
 		t.Errorf("the denied listener received %d requests: %+v", len(r), r)
 	}
 	allowed := append(slices.Clone(asmFXFixedPaths), x.scope...)
+	// The fixture's scope sets no api_doc_paths, so the approved declared-metadata paths are the defaults (#462/#463):
+	// GET-only fetches of those paths are approved operations; any other path still fails.
+	allowed = append(allowed, asm.DefaultAPIDocPaths()...)
 	for _, r := range x.app.requests() {
 		serviceProbe := r.Method == http.MethodHead && r.Path == "/"
 		if !serviceProbe && (r.Method != http.MethodGet || !slices.Contains(allowed, r.Path)) {

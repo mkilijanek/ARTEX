@@ -16,6 +16,60 @@ All notable changes to this project are documented in this file. The format is b
   the scan's coverage outcome. A host is scanned once per run across executors and restarts; a scan cut by a stop or a
   restart is resumed within the item's retry bound, and a finished one is never repeated.
 
+### Added: per-operation read routes for API schemas, claim changes and parameter evidence (#486, #324, #282)
+
+- `GET /api/asm/schedules/{id}/api-inventory/operations/{op}/schema` returns the operation's request and response
+  parameters in schema order (direction, status, media type, location, id). Each item is the same entry
+  `api_inventory.json?operation=<op>` carries for that parameter: its documented and observed claims, each with its
+  provenance, any conflicts, and `not_exported` for unknown kinds. The header holds the operation's canonical entry,
+  with its documented authentication, and a bounded list of parameter groups. `relationships` gives the nesting of
+  body fields. It holds the `contains` edges the export draws, from the enclosing field (which may be on another
+  page) to each nested field of the page.
+- `GET .../operations/{op}/claim-changes` (with optional `?source=&revision=[&from=]`) and
+  `GET .../sources/{source}/revisions/{revision}/claim-changes` (with optional `?from=`) list the recorded schema claim
+  changes (#423) and documented auth claim changes (#442). The scope is one operation, one revision, or the revision
+  pair: every revision after `from`, up to and including `revision`. Each entry is relative to the anchor its own
+  revision was compared with, which can precede `from`; it is not relative to `from`. Nothing is diffed on the fly. When retention
+  pruned the details of a revision in the selection, `claim_changes_status` is `details_pruned`.
+- `GET .../operations/{op}/parameters/{param}/evidence` lists the retained observations of one parameter. Each one
+  has its source, provenance kind, source kind, revision, run, observation time, first and last seen per source, and
+  opaque evidence reference.
+- These routes follow the same rules as the other inventory reads. They are admin-only, and SQL binds every path id
+  to the schedule, so an id from another schedule gets a bare 404. They use keyset cursors bound to the route and
+  its parent. Page sizes are bounded in rows, in bytes (4 MiB) and, for the schema route, in claims. A page cut by a
+  bound names it in `truncated_by`. A single record over a bound is answered 413. The typed client is in
+  `web/src/lib/asm-api-inventory.ts`; there is no UI yet. No migration.
+
+### Added: guarded retrieval of declared API metadata from in-scope targets (#463, A22 slice 2 of #322)
+
+- Declared-metadata retrieval runs at the end of the deterministic executors' work items (discovery, #389, and
+  fingerprint, #391, which share the claim loop), so the run pipeline (#392) reaches it after the HTTP(S) origins are
+  fingerprinted; a pair already fetched in the run is not fetched again. It fetches the approved `api_doc_paths` (#462) from every HTTP(S) origin the run observed (its durable `http`
+  observations), bound to the observed address (a name that now resolves elsewhere is `not_run ENDPOINT_CHANGED`). No
+  LLM decision is involved. Each (origin, path) is one gated call (`asm_api_doc_fetch`, not a model tool): the run's tool budget and
+  window, the Guard, the recorded asset, the breaker, the limiter and the pinned dial of the existing guarded GET
+  (`asmFetch`, factored out of `asmGet`). Every redirect hop is authorized before it is dialled: out of scope is refused
+  and recorded `out_of_scope`; another origin or an unapproved path is not followed. The #462 budget counts every hop.
+- The body is read through a cap+1 reader at the import's 2 MiB cap. An oversized, encoded, unreadable or YAML body is
+  never parsed. A valid OpenAPI 3 JSON document goes through the offline import's normalizer and its atomic ingestion
+  (factored as `asmIngestSpec`; the import's revision ids are unchanged). The normalizer never resolves an external
+  `$ref`, and no declared operation or server is ever requested.
+- Provenance: `source_kind` stays `specification`. The documented-discovered source is `disc-<origin id>-<path digest>`
+  with policy `asm-api-doc-discovery-v1` and `dsc-` revision ids, and it carries the run, the observation time and a
+  content-derived evidence reference. Refetching the same document is a replay and changes nothing.
+- Readers see four provenance kinds: documented-discovered, documented-imported, observed and inferred. The kind is
+  derived from the server-built source id by `asm.APISourceProvenance` and is never stored; there is no migration. It
+  appears as `provenance_kind` in the read API (sources, revisions, observations), the canonical JSON (sources, latest
+  evidence, claims) and the CSV exports (`latest_provenance_kind`, the token only, never the source id). The OpenAPI
+  export carries it as `x-artex-source-kind` and the graph export as the node's `SourceKind`. The web inventory view
+  labels sources and observations with it. No source produces inferred facts yet, and an unrecognized source id is
+  `unknown`, never a documented kind.
+- Coverage: one attempt per pair, check `api_doc.<path digest>` on the observed endpoint key, with the detail `INGESTED`,
+  `REPLAY`, `NOT_FOUND`, `ACCESS_DENIED`, `INVALID_DOCUMENT`, `TOO_LARGE`, `UNSUPPORTED_FORMAT`, `API_DOC_BUDGET`,
+  `REDIRECT_*`, `ENDPOINT_CHANGED`, and so on. A window or tool budget that ends the executor records the pairs not yet
+  tried `not_run`. The check is not in the capability table, so a missing or rejected document is never absence
+  evidence: a rejected document writes nothing, and nothing is ever removed. No migration.
+
 ### Changed: coverage-qualified finding resolution (#468, Refs #381, Refs #246, Refs #362)
 
 - `findings.json` entries get two optional fields. `coverage` is `{"v": 1, "class", "check", "target", "producer"}`: the
@@ -39,6 +93,7 @@ All notable changes to this project are documented in this file. The format is b
   `summary.md` shows the number of pending findings, and the run view lists them. A failed, timed-out, partial, interrupted, out-of-scope or missing check
   leaves the counter unchanged, and a report of the finding resets it. Historical runs (coverage version 0) keep the
   legacy rule: one complete run resolves.
+
 ### Added: documented operation-level auth claims in the API inventory (#442, Refs #323, Refs #314, Refs #324)
 
 - The offline OpenAPI normalizer classifies the documented `security` of every operation (the operation's own list
@@ -59,6 +114,7 @@ All notable changes to this project are documented in this file. The format is b
   two sources disagree) with `authentication_claims`, and stays `unknown` without a claim. The OpenAPI projection emits
   per-operation `security` and `components.securitySchemes` under synthetic `artex_*` names with placeholder fields
   (`x-artex-synthetic`), never a root `security`. CSV and the graph carry no auth field and are unchanged.
+
 ### Added: approved declared-metadata path profile and budget (#462, A22 slice 1 of #322)
 
 - Scope key `api_doc_paths`: the ordered list of absolute paths from which an authorized run may fetch an API
