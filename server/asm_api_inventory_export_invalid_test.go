@@ -3,10 +3,15 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"reflect"
+	"sort"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/mkilijanek/artex/asm"
 )
@@ -216,19 +221,62 @@ func TestASMAPIInventoryExportsInvalidStoredSchema(t *testing.T) {
 	}
 
 	// A corrupt operation auth claim cannot be stored: the CHECK of asm_api_operation_claims is the closed token set
-	// (TestAPIExportCorruptOperationAuth covers the read side should one ever be read).
-	if _, err := pg.ExecContext(ctx, `INSERT INTO asm_api_operation_claims (schedule_id, source_id, revision_id, operation_id, fact_kind,
+	// (TestAPIInventoryCorruptOperationAuth covers the read side should one ever be read).
+	_, err = pg.ExecContext(ctx, `INSERT INTO asm_api_operation_claims (schedule_id, source_id, revision_id, operation_id, fact_kind,
   claim_kind, claim_value, confidence, observed_at) VALUES ($1, $2, $3, $4, 'documented', 'auth', $5, 'medium', $6)`,
-		sid, in.SourceID, in.RevisionID, op, apiInvalidValue, in.ObservedAt); err == nil {
-		t.Fatal("the store accepted an auth claim outside the closed token set")
+		sid, in.SourceID, in.RevisionID, op, apiInvalidValue, in.ObservedAt)
+	var pe *pgconn.PgError
+	if !errors.As(err, &pe) || pe.Code != "23514" {
+		t.Fatalf("an auth claim outside the closed token set: %v, want a CHECK violation (23514)", err)
+	}
+
+	// The claim change tables keep their values as JSON arrays the store does not check: a change with a corrupt value,
+	// of an operation's auth or of a parameter's schema, is withheld from the claim-change read route and listed; a valid
+	// change of the same page stays.
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{`INSERT INTO asm_api_operation_claim_changes (schedule_id, source_id, revision_id, fact_kind, operation_id, claim_kind, kind, added)
+  VALUES ($1, $2, $3, 'documented', $4, 'auth', 'documented_changed', $5::jsonb)`, []any{sid, in.SourceID, in.RevisionID, op, `["` + apiInvalidValue + `"]`}},
+		{`INSERT INTO asm_api_claim_changes (schedule_id, source_id, revision_id, fact_kind, parameter_id, claim_kind, slot, kind, added, removed)
+  VALUES ($1, $2, $3, 'documented', $4, 'type', '', 'documented_changed', $5::jsonb, '[]'::jsonb)`, []any{sid, in.SourceID, in.RevisionID, bad, `["` + apiInvalidValue + `"]`}},
+		{`INSERT INTO asm_api_claim_changes (schedule_id, source_id, revision_id, fact_kind, parameter_id, claim_kind, slot, kind, added, removed)
+  VALUES ($1, $2, $3, 'documented', $4, 'type', '', 'documented_changed', '["integer"]'::jsonb, '[]'::jsonb)`, []any{sid, in.SourceID, in.RevisionID, good}},
+	} {
+		if _, err := pg.ExecContext(ctx, q.sql, q.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w = f.get(t, b+"/operations/"+op+"/claim-changes")
+	var changes struct {
+		Items []struct {
+			ParameterID string   `json:"parameter_id"`
+			Added       []string `json:"added"`
+		} `json:"items"`
+		Omissions []apiOmission `json:"omissions"`
+	}
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &changes) != nil {
+		t.Fatalf("claim-change read route = %d %s", w.Code, w.Body)
+	}
+	if strings.Contains(w.Body.String(), apiInvalidValue) {
+		t.Errorf("the claim-change read route holds the corrupt value")
+	}
+	if len(changes.Items) != 1 || changes.Items[0].ParameterID != good {
+		t.Errorf("claim changes %+v", changes.Items)
+	}
+	wantChanges := []apiOmission{{Entity: "claim_change", ID: bad, Reason: "claim_value_invalid"}, {Entity: "claim_change", ID: op, Reason: "claim_value_invalid"}}
+	sort.Slice(wantChanges, func(i, j int) bool { return wantChanges[i].ID < wantChanges[j].ID })
+	if !reflect.DeepEqual(changes.Omissions, wantChanges) {
+		t.Errorf("claim-change omissions %+v, want %+v", changes.Omissions, wantChanges)
 	}
 }
 
-// TestAPIExportCorruptOperationAuth: an operation claim the model refuses withholds every claim of its operation, in the
+// TestAPIInventoryCorruptOperationAuth: an operation claim the model refuses withholds every claim of its operation, in the
 // exports and the operation schema read route alike (they share addOperationClaims). Its authentication stays "unknown",
 // never "none" or "documented", it gets no OpenAPI security, and it is returned for the omissions; another operation keeps
 // its claims.
-func TestAPIExportCorruptOperationAuth(t *testing.T) {
+func TestAPIInventoryCorruptOperationAuth(t *testing.T) {
 	opBad, opGood := strings.Repeat("a", 64), strings.Repeat("b", 64)
 	at := time.Unix(1700000000, 0).UTC()
 	claim := func(op, v, src string) asm.APIOperationClaim {

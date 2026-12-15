@@ -328,8 +328,46 @@ func (s *Server) apiInvClaimChanges(w http.ResponseWriter, r *http.Request, pg *
 		if next != nil {
 			pos, page.TruncatedBy = apiClaimChangePos(*next), by
 		}
-		return nonNil(rows), pos, nil
+		// A stored change with a value the claim model refuses is withheld and listed, never echoed (#512): the change
+		// tables keep their values as JSON arrays, which the store does not check against the closed sets.
+		kept := make([]db.APIClaimChangeEntry, 0, len(rows))
+		var withheld []string
+		for _, e := range rows {
+			if apiClaimChangeValid(e) {
+				kept = append(kept, e)
+				continue
+			}
+			id := e.ParameterID
+			if e.Entity == "operation" {
+				id = e.OperationID
+			}
+			withheld = append(withheld, id)
+		}
+		page.Omissions = apiAddOmissions(nil, "claim_change", "claim_value_invalid", withheld)
+		return kept, pos, nil
 	})
+}
+
+// apiClaimChangeValid reports whether every value of a claim change is one the claim model accepts: an auth token of the
+// closed set for an operation, a value of the claim kind for a parameter.
+func apiClaimChangeValid(e db.APIClaimChangeEntry) bool {
+	for _, vs := range [][]string{e.Added, e.Removed} {
+		for _, v := range vs {
+			switch e.Entity {
+			case "operation":
+				if e.ClaimKind != asm.APIOperationClaimKindAuth || !asm.ValidAPIAuthToken(v) {
+					return false
+				}
+			case "parameter":
+				if !asm.ValidAPISchemaClaimValue(e.FactKind, e.ClaimKind, v) {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // apiInvOperationClaimChanges answers the claim changes of one operation: its parameters' schema claim changes and its

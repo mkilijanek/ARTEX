@@ -147,8 +147,9 @@ func (s *Server) apiExportLoad(w http.ResponseWriter, r *http.Request) (*http.Re
 //     the closed set asm.APIAuthTokens, one per alternative of its requirement list, "none" for the anonymous one) of the
 //     latest revision of each specification source (db.LoadAPIExportOperationClaims), each with its source, revision and
 //     confidence, status "claimed" or "not_exported"; authentication is "documented" when the documenting sources agree,
-//     "conflict" when they state different sets, and "unknown" when no source states one. Scheme names, parameter names,
-//     URLs and scopes are never stored, so never exported;
+//     "conflict" when they state different sets, and "unknown" when no source states one or when a stored claim of the
+//     operation could not be interpreted (its claims are then withheld and listed as "operation_auth", #512). Scheme
+//     names, parameter names, URLs and scopes are never stored, so never exported;
 //   - parameter schema (apiCanonSchema): per parameter, the stored schema claims of #323 for type, requiredness, media
 //     type, format and the presence-flag constraints (nullable, deprecated, read_only, write_only, unique_items,
 //     has_pattern, has_enum, has_default; never a pattern, an enum member or a default) and the integer bounds (bounds,
