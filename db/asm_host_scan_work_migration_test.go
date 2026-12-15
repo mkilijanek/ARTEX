@@ -12,9 +12,9 @@ import (
 )
 
 // Migration 5021 (the host_scan kind of the durable work items, issue #474) and its guarded drop recipe
-// testdata/upgrade/rollback-drop-5021.sql. 5021 is provisional (ADR 0022 C10: 5019 and 5020 are taken by open pull
-// requests; the number is assigned at merge). A database this release started has 5021 as its newest fork migration, so
-// the recipes of every earlier migration refuse it until 5021 is dropped.
+// testdata/upgrade/rollback-drop-5021.sql. 5021 is the next number after 5020 (ADR 0022 C10). A database this release
+// started has 5021 as its newest fork migration, so the recipes of every earlier migration (5020 first) refuse it until
+// 5021 is dropped.
 
 const (
 	hostScanMigration        = "5021_asm_discovery_work_host_scan.sql"
@@ -119,6 +119,8 @@ func TestMigrationASMHostScanWorkDropRecipeIsGuardedAndReversible(t *testing.T) 
 		t.Fatal(err)
 	}
 
+	requireGuardRefusal(t, "the 5020 recipe before 5021", rollbackRunScript(t, d.DB, rollbackDropLegacyImportFile), "5020 is not the newest fork migration")
+	requireGuardRefusal(t, "the 5019 recipe before 5021", rollbackRunScript(t, d.DB, rollbackDropOperationClaimsFile), "5019 is not the newest fork migration")
 	requireGuardRefusal(t, "the 5018 recipe before 5021", rollbackRunScript(t, d.DB, rollbackDropPruneIndexFile), "5018 is not the newest fork migration")
 	requireGuardRefusal(t, "the 5017 recipe before 5021", rollbackRunScript(t, d.DB, rollbackDropDiscoveryWorkFile), "5017 is not the newest fork migration")
 	requireGuardRefusal(t, "the 5016 recipe before 5021", rollbackRunScript(t, d.DB, rollbackDropRunCoverageFile), "5016 is not the newest fork migration")

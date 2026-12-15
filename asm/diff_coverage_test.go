@@ -93,6 +93,8 @@ func TestDiffCoverageMixedRun(t *testing.T) {
 		"f-tls-failed":  {Class: ClassCertInvalid, Check: CheckTLS, Target: epKey("7")},
 		"f-tls-timeout": {Class: ClassLegacyTLSOnly, Check: CheckTLS, Target: epKey("8")},
 	}
+	// Every attempt counts as the model's here; the producer gate (#468) is tested in diff_finding_check_test.go.
+	opts.ModelAttempt = func(CoverageAttempt) bool { return true }
 	res := Diff(base, cur, opts)
 	ch := res.Changes
 
@@ -108,10 +110,14 @@ func TestDiffCoverageMixedRun(t *testing.T) {
 	if len(ch.VersionChanges) != 0 {
 		t.Errorf("version changes %+v, want none (service probe interrupted)", ch.VersionChanges)
 	}
-	if got := refIDs(ch.ResolvedFindings); !reflect.DeepEqual(got, []string{"f-path"}) {
-		t.Errorf("resolved %v, want [f-path]", got)
+	// One qualifying miss of f-path; the default threshold (2) is not reached (ADR 0022 C2, #468).
+	if len(ch.ResolvedFindings) != 0 {
+		t.Errorf("resolved %v, want none before the threshold", refIDs(ch.ResolvedFindings))
 	}
-	for _, id := range []string{"f-other-ep", "f-connect", "f-unlinked", "f-tls-failed", "f-tls-timeout"} {
+	if want := []PendingResolution{{ID: "f-path", Asset: "e.example.test", MissedRuns: 1}}; !reflect.DeepEqual(ch.PendingResolution, want) {
+		t.Errorf("pending resolution %+v, want %+v", ch.PendingResolution, want)
+	}
+	for _, id := range []string{"f-path", "f-other-ep", "f-connect", "f-unlinked", "f-tls-failed", "f-tls-timeout"} {
 		if s := findingStatus(res.Findings, id); s != StatusExisting {
 			t.Errorf("finding %s status %q, want existing", id, s)
 		}
@@ -430,6 +436,8 @@ func fullCoverage(t *testing.T) DiffOptions {
 		"f-gone": {Class: ClassExposedSensitive, Check: CheckPath, Target: epKey("6")},
 		"f-ip":   {Class: ClassExposedRDP, Check: CheckService, Target: epKey("5")},
 	}
+	// Every attempt counts as the model's here; the producer gate (#468) is tested in diff_finding_check_test.go.
+	opts.ModelAttempt = func(CoverageAttempt) bool { return true }
 	return opts
 }
 
@@ -470,8 +478,18 @@ func TestDiffCoverageNeverAddsAChange(t *testing.T) {
 	if !reflect.DeepEqual(ch.RemovedAssets, []string{"twice.example.test"}) {
 		t.Errorf("removed %v", ch.RemovedAssets)
 	}
-	if got := refIDs(ch.ResolvedFindings); !reflect.DeepEqual(got, []string{"f-gone", "f-ip"}) {
-		t.Errorf("resolved %v", got)
+	// One qualifying miss each: below the default threshold (2) the findings are pending (C2, #468) ...
+	if len(ch.ResolvedFindings) != 0 {
+		t.Errorf("resolved %v, want none before the threshold", refIDs(ch.ResolvedFindings))
+	}
+	if want := []PendingResolution{{ID: "f-gone", Asset: "www.example.test", MissedRuns: 1}, {ID: "f-ip", Asset: "2001:db8::10", MissedRuns: 1}}; !reflect.DeepEqual(ch.PendingResolution, want) {
+		t.Errorf("pending resolution %+v, want %+v", ch.PendingResolution, want)
+	}
+	// ... and with a threshold of one they are resolved exactly as by the legacy rule.
+	one := full
+	one.RemovalAfterRuns = 1
+	if got := refIDs(Diff(base, cur, one).Changes.ResolvedFindings); !reflect.DeepEqual(got, []string{"f-gone", "f-ip"}) {
+		t.Errorf("resolved with n=1 %v", got)
 	}
 	// UDP 53 is not a TCP connect fact: only TCP 80 closes; the IP asset stays unverified.
 	if want := []PortRef{{Asset: "www.example.test", Port: 80, Proto: "tcp"}}; !reflect.DeepEqual(ch.ClosedPorts, want) {

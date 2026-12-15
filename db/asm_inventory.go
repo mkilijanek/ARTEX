@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/netip"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -97,7 +98,7 @@ var asmObservationKinds = map[string]asmKindSpec{
 	"port_open":    {subject: "endpoint", basis: "observed", fields: map[string]asmFieldRule{}},
 	"service":      {subject: "endpoint", basis: "observed", fields: map[string]asmFieldRule{"name": asmMatch(asmServiceRE), "product": asmMatch(asmProductRE), "version": asmMatch(asmVersionRE)}, required: []string{"name"}},
 	"service_hint": {subject: "endpoint", basis: "inferred", fields: map[string]asmFieldRule{"name": asmMatch(asmServiceRE)}, required: []string{"name"}},
-	"tls":          {subject: "endpoint", basis: "observed", fields: map[string]asmFieldRule{"fingerprint": asmMatch(apiDigestRE), "not_after": asmTimeRule, "protocols": asmTLSProtocols, "san_count": asmIntRule(0, 10000)}},
+	"tls":          {subject: "endpoint", basis: "observed", fields: map[string]asmFieldRule{"fingerprint": asmMatch(apiDigestRE), "not_after": asmTimeRule, "protocols": asmTLSProtocols, "ciphers": asmTLSCiphers, "san_count": asmIntRule(0, 10000)}},
 	"http":         {subject: "endpoint", basis: "observed", fields: map[string]asmFieldRule{"status": asmIntRule(100, 599), "redirect_count": asmIntRule(0, 20)}, required: []string{"status"}},
 }
 
@@ -205,6 +206,31 @@ func asmTLSProtocols(v any) (any, bool) {
 		if !asmTLSVersion[s] {
 			return nil, false
 		}
+	}
+	return in, true
+}
+
+// asmTLSCipherRE is one negotiated suite of a protocol version: the version and the suite's standard name
+// (crypto/tls.CipherSuiteName, or its 0xXXXX form for a suite Go does not name). A fixed vocabulary, no certificate or
+// server text.
+var asmTLSCipherRE = regexp.MustCompile(`^TLS1\.[0-3] (TLS_[A-Z0-9_]{1,64}|0x[0-9A-F]{4})$`)
+
+// asmTLSCiphers is the suite each accepted protocol version negotiated, at most one per version.
+func asmTLSCiphers(v any) (any, bool) {
+	in, ok := asmStrings(v)
+	if !ok || len(in) > len(asmTLSVersion) {
+		return nil, false
+	}
+	seen := map[string]bool{}
+	for _, s := range in {
+		if !asmTLSCipherRE.MatchString(s) {
+			return nil, false
+		}
+		ver, _, _ := strings.Cut(s, " ")
+		if !asmTLSVersion[ver] || seen[ver] {
+			return nil, false
+		}
+		seen[ver] = true
 	}
 	return in, true
 }
@@ -367,17 +393,9 @@ func (d *DB) RecordASMObservation(ctx context.Context, in ASMObservationInput) (
 }
 
 func (d *DB) recordASMObservationOnce(ctx context.Context, p *asmPrepared) (res ASMObservationResult, err error) {
-	in := p.in
-	res = ASMObservationResult{AssetKey: p.assetKey, EndpointKey: p.endpointKey}
-	subjectKey := p.assetKey
-	var endpointKey *string
-	if p.endpointKey != "" {
-		subjectKey = p.endpointKey
-		endpointKey = &p.endpointKey
-	}
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
-		return res, err
+		return ASMObservationResult{}, err
 	}
 	defer func() {
 		if err != nil {
@@ -385,8 +403,35 @@ func (d *DB) recordASMObservationOnce(ctx context.Context, p *asmPrepared) (res 
 		}
 	}()
 	// Lock order: the schedule advisory lock, then the asset, the endpoint and the observation rows.
-	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(asmInventoryLockClass), int32(in.ScheduleID)); err != nil {
+	if err = lockASMInventory(ctx, tx, p.in.ScheduleID); err != nil {
+		return ASMObservationResult{}, err
+	}
+	if res, err = recordASMObservationTx(ctx, tx, p); err != nil {
 		return res, err
+	}
+	err = tx.Commit()
+	if err != nil {
+		err = mapASMInventoryError(err)
+	}
+	return res, err
+}
+
+// lockASMInventory takes the transaction-scoped advisory lock that serializes the inventory writes of one schedule.
+func lockASMInventory(ctx context.Context, tx *sql.Tx, scheduleID int64) error {
+	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(asmInventoryLockClass), int32(scheduleID))
+	return err
+}
+
+// recordASMObservationTx writes one prepared observation in tx, which holds the schedule's inventory lock. It neither
+// commits nor rolls back: on an error the caller must roll back.
+func recordASMObservationTx(ctx context.Context, tx *sql.Tx, p *asmPrepared) (res ASMObservationResult, err error) {
+	in := p.in
+	res = ASMObservationResult{AssetKey: p.assetKey, EndpointKey: p.endpointKey}
+	subjectKey := p.assetKey
+	var endpointKey *string
+	if p.endpointKey != "" {
+		subjectKey = p.endpointKey
+		endpointKey = &p.endpointKey
 	}
 	var runOK bool
 	if err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM asm_runs WHERE id = $1 AND schedule_id = $2)`, in.RunID, in.ScheduleID).Scan(&runOK); err != nil {
@@ -405,9 +450,8 @@ FROM asm_observations WHERE schedule_id = $1 AND run_id = $2 AND subject_kind = 
 			err = ErrASMObservationConflict
 			return res, err
 		}
-		res.Replay = true
-		err = tx.Commit() // nothing was written
-		return res, err
+		res.Replay = true // nothing was written
+		return res, nil
 	case !errors.Is(qerr, sql.ErrNoRows):
 		err = qerr
 		return res, err
@@ -439,11 +483,7 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12)`,
 		in.ScheduleID, in.RunID, p.spec.subject, subjectKey, in.Kind, p.assetKey, endpointKey, p.spec.basis, in.Source, string(p.fields), in.EvidenceRef, p.observedAt); err != nil {
 		return res, mapASMInventoryError(err)
 	}
-	err = tx.Commit()
-	if err != nil {
-		err = mapASMInventoryError(err)
-	}
-	return res, err
+	return res, nil
 }
 
 // mapASMInventoryError turns a foreign key violation (a schedule or run that does not exist or belongs elsewhere) into

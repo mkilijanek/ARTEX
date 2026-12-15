@@ -45,7 +45,7 @@ func dropDiscoveryWorkMigrationIfRecorded(t *testing.T, d *DB) {
 func TestMigrationASMDiscoveryWorkOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "discworkolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{discoveryWorkMigration: nil, pruneIndexMigration: nil, hostScanMigration: nil})
+	older := migrationSet(t, fstest.MapFS{discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5017", discoveryWorkMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
@@ -84,7 +84,7 @@ func TestMigrationASMDiscoveryWorkDropRecipeIsGuardedAndReversible(t *testing.T)
 		t.Fatal(err)
 	}
 
-	// 5018 (and 5021) are newer than 5017: their recipes run first and the 5017 recipe refuses while 5018 is on record.
+	// 5018 is newer than 5017: its recipe runs first and the 5017 recipe refuses while 5018 is on record.
 	requireGuardRefusal(t, "5017 with 5018 on record", rollbackRunScript(t, d.DB, rollbackDropDiscoveryWorkFile), "5017 is not the newest fork migration")
 	dropPruneIndexMigrationIfRecorded(t, d)
 
@@ -158,7 +158,7 @@ func TestMigrationASMDiscoveryWorkDropRecipeIsGuardedAndReversible(t *testing.T)
 // enqueued for their runs, and a second start changes nothing.
 func TestMigrationASMDiscoveryWorkUpgradeKeepsRuns(t *testing.T) {
 	tmp := migrationTemp(t, "discworkupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{discoveryWorkMigration: nil, pruneIndexMigration: nil, hostScanMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil}))
 	conn := tmp.Conn(t)
 	for _, tbl := range discoveryWorkTables {
 		if migrationTableExists(t, conn, tbl) {

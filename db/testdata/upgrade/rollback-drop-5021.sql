@@ -8,7 +8,8 @@
 -- (their port_scan coverage attempts, the scanned ports and the actions.log lines stay); the per-run totals keep
 -- counting them, so a run's cap stays conservative. The kind CHECK of asm_discovery_work is restored to its 5017
 -- definition. No schedule, run, artifact, other work item, coverage manifest, inventory row, task or finding changes.
--- Order of the recipes on a database this release started: this file first, then rollback-drop-5018.sql, then
+-- Order of the recipes on a database this release started: this file first, then rollback-drop-5020.sql, then
+-- rollback-drop-5019.sql, then rollback-drop-5018.sql, then
 -- rollback-drop-5017.sql, then rollback-drop-5016.sql, then
 -- rollback-drop-5015.sql, then rollback-drop-5014.sql, then rollback-drop-5013.sql, then rollback-drop-5012.sql, then
 -- rollback-drop-5011.sql, then rollback-drop-5010.sql, then rollback-drop-5009.sql, then rollback-drop-5008.sql, then

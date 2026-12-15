@@ -12,8 +12,8 @@ import (
 	"github.com/mkilijanek/artex/db"
 )
 
-// #323 (offline-openapi/2): documented format and presence-flag claims from an offline import; security requirements stay
-// unextracted. The sentinel stands in every value place: a non-allowlisted format, a pattern, enum members, a default, an
+// #323 (offline-openapi/2): documented format and presence-flag claims from an offline import. Security requirements are
+// operation-level auth claims (#442), never parameter claims. The sentinel stands in every value place: a non-allowlisted format, a pattern, enum members, a default, an
 // example, descriptions, security scheme names, URLs and scopes. Synthetic data only. The DB tests need ARTEX_PG_DSN.
 const asmFmtDoc = `{"openapi":"3.1.0","info":{"title":"t","version":"1","description":"` + asmImportSentinel + `"},
  "security":[{"k` + asmImportSentinel + `":[]}],
@@ -39,8 +39,8 @@ const asmFmtDoc = `{"openapi":"3.1.0","info":{"title":"t","version":"1","descrip
     "tags":{"type":"array","uniqueItems":true,"items":{"type":"string","format":"uuid"}}}}}}}}},
   "post":{"security":[{"b":[]},{"u":[]}],"requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"string","format":"binary"}}}}}}}}`
 
-// asmFmtWant are the claims of asmFmtDoc by parameter: allowlisted formats and presence flags, never a value, a bound or an
-// auth claim; a malformed keyword leaves its node without claims.
+// asmFmtWant are the claims of asmFmtDoc by parameter: allowlisted formats and presence flags, never a value or an auth
+// claim (auth is an operation-level claim since #442, see asmFmtOpAuth); a malformed keyword leaves its node without claims.
 var asmFmtWant = map[string]string{
 	"request||query|when||":                            "format=date-time,type=string",
 	"request||query|odd||":                             "type=string",
@@ -54,6 +54,9 @@ var asmFmtWant = map[string]string{
 	"request||body||" + asmClaimsJSON + "|":            "format=binary,media_type=application/json,requiredness=required,type=string",
 }
 
+// asmFmtOpAuth are the operation claims of asmFmtDoc by method.
+var asmFmtOpAuth = map[string]string{"GET": "auth=none", "POST": ""}
+
 // asmFmtBad are strings no claim, row or export may hold: the sentinel and the numeric example 5517 (a declared bound is
 // claimed; an example never is).
 var asmFmtBad = []string{strings.ToLower(asmImportSentinel), "=5517", ":5517"}
@@ -65,7 +68,7 @@ func TestOfflineImportFormatAndFlagClaims(t *testing.T) {
 		k := asmClaimsParamKey(p.Identity)
 		for _, c := range p.Claims {
 			if c.Kind == asm.APISchemaKindAuth {
-				t.Errorf("%s: auth claim %q (the claim model has no operation-level claim)", k, c.Value)
+				t.Errorf("%s: auth claim %q on a parameter (auth is an operation-level claim)", k, c.Value)
 			}
 			for _, bad := range asmFmtBad {
 				if strings.Contains(strings.ToLower(c.Value), bad) {
@@ -85,6 +88,17 @@ func TestOfflineImportFormatAndFlagClaims(t *testing.T) {
 	for k, v := range got {
 		if _, ok := asmFmtWant[k]; !ok {
 			t.Errorf("%s: unexpected claims %q", k, v)
+		}
+	}
+	// #442: the operation-level auth claims. GET has security: [] (none); POST names http basic or a scheme of an unknown
+	// type, so it is partial and carries no claim. Before #442 neither had one; the positive GET claim is the new behaviour.
+	for _, o := range in.Operations {
+		var toks []string
+		for _, c := range o.Claims {
+			toks = append(toks, c.Kind+"="+c.Value)
+		}
+		if got, want := strings.Join(toks, ","), asmFmtOpAuth[o.Identity.Method]; got != want {
+			t.Errorf("%s: operation claims %q, want %q", o.Identity.Method, got, want)
 		}
 	}
 	// The same document keys the same revision; another format is another revision.
@@ -141,7 +155,7 @@ func TestOfflineImportClaimTokens(t *testing.T) {
 	}
 }
 
-// The new claims are stored in the import transaction and exported (api_inventory.json schema 3, OpenAPI keywords); no
+// The new claims are stored in the import transaction and exported (api_inventory.json schema 4, OpenAPI keywords); no
 // value of the document reaches a row or an export.
 func TestOfflineImportFormatClaimsStoredAndExported(t *testing.T) {
 	f := newAPIInvFixture(t)
@@ -169,10 +183,19 @@ func TestOfflineImportFormatClaimsStoredAndExported(t *testing.T) {
 	if !strings.Contains(dump, `"claim_value":"max_length=4473"`) || !strings.Contains(dump, `"claim_value":"minimum=-5"`) {
 		t.Error("the declared bounds were not stored")
 	}
-	for _, bad := range append([]string{`"claim_kind":"auth"`, "1234567890"}, asmFmtBad...) {
+	for _, bad := range append([]string{"1234567890"}, asmFmtBad...) {
 		if strings.Contains(dump, bad) {
 			t.Errorf("the inventory holds %q", bad)
 		}
+	}
+	// Auth is never a parameter claim; the one operation claim (GET security: []) is stored as such (#442).
+	for _, r := range asmClaimsRows(t, pg, sid, in.RevisionID) {
+		if r.kind == asm.APISchemaKindAuth {
+			t.Errorf("a parameter auth claim was stored: %+v", r)
+		}
+	}
+	if !strings.Contains(dump, `"claim_kind":"auth","claim_value":"none"`) {
+		t.Error("the documented security: [] of GET was not stored as an operation claim")
 	}
 
 	base := f.base(sid)
@@ -190,7 +213,7 @@ func TestOfflineImportFormatClaimsStoredAndExported(t *testing.T) {
 		t.Fatalf("exports %d %d", canon.Code, openapi.Code)
 	}
 	var c apiCanonTest
-	if err := json.Unmarshal(canon.Body.Bytes(), &c); err != nil || c.SchemaVersion != 3 {
+	if err := json.Unmarshal(canon.Body.Bytes(), &c); err != nil || c.SchemaVersion != 4 {
 		t.Fatalf("canonical: %v version %d", err, c.SchemaVersion)
 	}
 	names := map[string]string{}

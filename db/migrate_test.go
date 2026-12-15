@@ -764,8 +764,8 @@ func TestMigrationFailureAfterAdoption(t *testing.T) {
 			t.Errorf("attempt 2: error %q differs from the first %q", err, first)
 		}
 		conn := tmp.Conn(t)
-		if got := ledgerVersions(readLedger(t, conn)); !sameInts(got, []int{1, 2, 3, 4, 5001, 5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010, 5011, 5012, 5013, 5014, 5015, 5016, 5017, 5018, 5021, 5902}) {
-			t.Fatalf("attempt %d: ledger versions = %v, want 1 2 3 4 5001 5002 5003 5004 5005 5006 5007 5008 5009 5010 5011 5012 5013 5014 5015 5016 5017 5018 5021 5902", attempt, got)
+		if got := ledgerVersions(readLedger(t, conn)); !sameInts(got, []int{1, 2, 3, 4, 5001, 5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010, 5011, 5012, 5013, 5014, 5015, 5016, 5017, 5018, 5019, 5020, 5021, 5902}) {
+			t.Fatalf("attempt %d: ledger versions = %v, want 1 2 3 4 5001 5002 5003 5004 5005 5006 5007 5008 5009 5010 5011 5012 5013 5014 5015 5016 5017 5018 5019 5020 5021 5902", attempt, got)
 		}
 		if !migrationTableExists(t, conn, "migration_ok") || migrationTableExists(t, conn, "migration_bad") {
 			t.Fatalf("attempt %d: want migration_ok present and migration_bad absent", attempt)
@@ -775,7 +775,7 @@ func TestMigrationFailureAfterAdoption(t *testing.T) {
 	corrected := migrationSet(t, fstest.MapFS{"5902_ok.sql": ok, "5903_bad.sql": migrationFile("CREATE TABLE migration_bad (x integer);\n")})
 	startMigrated(t, tmp, corrected)
 	conn := tmp.Conn(t)
-	if got := ledgerVersions(readLedger(t, conn)); !sameInts(got, []int{1, 2, 3, 4, 5001, 5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010, 5011, 5012, 5013, 5014, 5015, 5016, 5017, 5018, 5021, 5902, 5903}) {
+	if got := ledgerVersions(readLedger(t, conn)); !sameInts(got, []int{1, 2, 3, 4, 5001, 5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010, 5011, 5012, 5013, 5014, 5015, 5016, 5017, 5018, 5019, 5020, 5021, 5902, 5903}) {
 		t.Errorf("after the correction: ledger versions = %v", got)
 	}
 	if !migrationTableExists(t, conn, "migration_bad") {
@@ -869,7 +869,7 @@ func TestMigrationOrderPerRange(t *testing.T) {
 		requireBaselineLedger(t, readLedger(t, tmp.Conn(t)))
 		startMigrated(t, tmp, embeddedMigrations())
 		rows := readLedger(t, tmp.Conn(t))
-		if !sameInts(ledgerVersions(rows), []int{1, 2, 3, 4, 5001, 5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010, 5011, 5012, 5013, 5014, 5015, 5016, 5017, 5018, 5021}) {
+		if !sameInts(ledgerVersions(rows), []int{1, 2, 3, 4, 5001, 5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010, 5011, 5012, 5013, 5014, 5015, 5016, 5017, 5018, 5019, 5020, 5021}) {
 			t.Fatalf("ledger versions = %v", ledgerVersions(rows))
 		}
 		if !rows[3].appliedAt.After(rows[4].appliedAt) {

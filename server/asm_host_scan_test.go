@@ -165,4 +165,11 @@ ON CONFLICT (run_id) DO UPDATE SET items = EXCLUDED.items`, a.run, ses.limits.Ru
 	if got := a.s.asmWorkCut(context.Background(), fpSession(t, a)); got != asmStopToolBudget {
 		t.Fatalf("the pipeline's cut %q, want %q", got, asmStopToolBudget)
 	}
+	// A second pass of the stage in the same run (a restart, or the baseline re-check's pass) records the cut once.
+	if err := a.s.asmRunFingerprint(context.Background(), fpSession(t, a)); err != nil {
+		t.Fatal(err)
+	}
+	if e := fpCovEntry(t, a, asm.CheckPortScan, "www.asm-t.example"); len(e.Attempts) != 1 {
+		t.Fatalf("port_scan attempts after a second pass: %+v, want the one PLAN_BUDGET attempt", e.Attempts)
+	}
 }
