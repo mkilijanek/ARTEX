@@ -18,6 +18,10 @@ type APIProjectionInput struct {
 	Origins    []APIOrigin
 	Operations []APIProjectionOperation
 	Parameters []APIProjectionParameter
+	// Correlations are the derived observed/declared links of the schedule (CorrelateAPIOperations over whole
+	// authority groups, not over this selection). A link becomes an observed_as edge only when both operations are in the input
+	// and the projection is not of one selected operation; a link naming an operation outside the input is skipped.
+	Correlations []APIOperationCorrelation
 }
 
 type APIProjectionOperation struct {
@@ -177,6 +181,31 @@ func BuildAPIInventoryGraph(in APIProjectionInput, selectedOperation string) (AP
 			if _, exists := params[parentID]; exists {
 				g.Edges = append(g.Edges, APIGraphEdge{From: parentID, To: id, Kind: "contains"})
 			}
+		}
+	}
+	if len(in.Correlations) > apiProjectionMaxOperations {
+		return APIInventoryGraph{}, apiProjectionError()
+	}
+	linked := map[string]bool{}
+	for _, c := range in.Correlations {
+		// An observed operation has at most one declared counterpart.
+		if linked[c.Observed] {
+			return APIInventoryGraph{}, apiProjectionError()
+		}
+		linked[c.Observed] = true
+	}
+	if selectedOperation == "" {
+		for _, c := range in.Correlations {
+			obs, okO := ops[c.Observed]
+			decl, okD := ops[c.Declared]
+			if !okO || !okD {
+				continue
+			}
+			// The edge is derived from the identities in the input, never trusted from the caller.
+			if basis, ok := CorrelateAPIOperation(origins[obs.originOf()], obs.Identity, origins[decl.originOf()], decl.Identity); !ok || basis != c.Basis {
+				return APIInventoryGraph{}, apiProjectionError()
+			}
+			g.Edges = append(g.Edges, APIGraphEdge{From: c.Declared, To: c.Observed, Kind: "observed_as"})
 		}
 	}
 	sort.Slice(g.Nodes, func(i, j int) bool { return g.Nodes[i].ID < g.Nodes[j].ID })

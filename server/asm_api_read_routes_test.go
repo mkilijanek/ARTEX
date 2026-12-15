@@ -538,3 +538,77 @@ func TestASMAPIReadPaginationAndTruncation(t *testing.T) {
 		t.Fatalf("r2 after pruning r1: %+v", p)
 	}
 }
+
+// apiReadSchemaCorrelation reads the canonical operation of the schema route header of op and checks it equals the
+// canonical export's entry of the same operation; it returns the header's correlation (nil when absent).
+func apiReadSchemaCorrelation(t *testing.T, f *apiInvFixture, sid int64, op string) map[string]any {
+	t.Helper()
+	canonOp, _, _ := apiReadCanon(t, f, sid, op)
+	p := apiReadDecode(t, "schema", f.get(t, f.base(sid)+"/operations/"+op+"/schema"))
+	if p.Schema == nil || !apiReadSameJSON(t, p.Schema.Operation, canonOp) {
+		t.Fatalf("schema header of %s differs from the export:\n%s\n%s", op[:8], p.Schema.Operation, canonOp)
+	}
+	var v map[string]any
+	if err := json.Unmarshal(p.Schema.Operation, &v); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := v["correlation"].(map[string]any)
+	if _, has := v["correlation"]; has && c == nil {
+		t.Fatalf("schema header of %s: correlation %v", op[:8], v["correlation"])
+	}
+	return c
+}
+
+// The schema route's canonical operation carries the correlation of #431 exactly as the export does: a linked pair.
+func TestASMAPIReadSchemaCorrelationLinked(t *testing.T) {
+	f := newAPIInvFixture(t)
+	decl, scan := apiCorrImport(t, f.s.m.pg, f.e, "read.asm-t.example", strings.Repeat("d", 64), strings.Repeat("e", 64), 42)
+	if c := apiReadSchemaCorrelation(t, f, f.e, scan); c["declared_by"] != decl || c["basis"] != asm.APICorrelationTemplate {
+		t.Fatalf("scan correlation %v", c)
+	}
+	if c := apiReadSchemaCorrelation(t, f, f.e, decl); !reflect.DeepEqual(c["observed_as"], []any{scan}) {
+		t.Fatalf("declared correlation %v", c)
+	}
+	// A root-only schedule: no field, as in the export.
+	if c := apiReadSchemaCorrelation(t, f, f.a, f.aOps[0]); c != nil {
+		t.Fatalf("root-only correlation %v", c)
+	}
+}
+
+// An ambiguous scan: reason and candidates, the same in the schema header and the export; the candidates carry none.
+func TestASMAPIReadSchemaCorrelationAmbiguous(t *testing.T) {
+	f := newAPIInvFixture(t)
+	pg, ctx, sid := f.s.m.pg, context.Background(), f.e
+	const host = "read-amb.asm-t.example"
+	origin := asm.APIOriginIdentity{ScheduleID: sid, Scheme: "https", Host: host, BasePath: "/api/v2"}
+	org, err := asm.NewAPIOrigin(origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := db.APIRevisionInput{ScheduleID: sid, SourceID: "spec-read-amb", SourceKind: "specification", RevisionID: strings.Repeat("a", 64),
+		ScopeRevision: "scope1", ParserRevision: "parser1", PolicyRevision: "policy1", Coverage: "complete", ObservedAt: time.Unix(1700000000, 0).UTC()}
+	var decl []string
+	for _, p := range []string{"/orders/{id}", "/orders/latest"} {
+		ident := asm.APIOperationIdentity{ScheduleID: sid, ServiceID: org.ID, Method: http.MethodGet, Kind: asm.APIDeclaredTemplate, SafePath: p}
+		id, err := asm.APIOperationKey(ident)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decl = append(decl, id)
+		in.Operations = append(in.Operations, db.APIIngestOperation{Identity: ident, Origin: &origin, EvidenceRef: "ev-spec"})
+	}
+	if _, err := pg.IngestAPIRevision(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(decl)
+	scan := apiCorrScan(t, pg, sid, host, strings.Repeat("b", 64), [2]string{"GET", "/api/v2/orders/latest"})[0]
+	c := apiReadSchemaCorrelation(t, f, sid, scan)
+	if c["reason"] != asm.APICorrelationAmbiguousTemplate || c["declared_by"] != nil || !reflect.DeepEqual(c["candidates"], []any{decl[0], decl[1]}) {
+		t.Fatalf("ambiguous correlation %v", c)
+	}
+	for _, d := range decl {
+		if c := apiReadSchemaCorrelation(t, f, sid, d); c != nil {
+			t.Errorf("declared %s has correlation %v", d[:8], c)
+		}
+	}
+}
