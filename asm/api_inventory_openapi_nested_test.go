@@ -157,7 +157,13 @@ func TestAPIOpenAPI31NestedDeterministic(t *testing.T) {
 		k = f.body(get, "response", "default", p...)
 		f.doc(k, APISchemaKindType, "string", APISchemaKindRequiredness, APISchemaRequired)
 	}
-	first, _ := f.project(apiOpenAPIDefaultNestedBounds())
+	// The node bound is shared by the operations of the document: a cut half-way must not depend on the input order either.
+	cutBounds := apiOpenAPINestedBounds{depth: 64, nodes: 7}
+	first, doc := f.project(apiOpenAPIDefaultNestedBounds())
+	firstCut, _ := f.project(cutBounds)
+	if len(firstCut.Omissions) != 3 {
+		t.Fatalf("cut omissions %+v", firstCut.Omissions)
+	}
 	for i := 0; i < len(f.in.Parameters); i++ {
 		f.in.Parameters = append(f.in.Parameters[1:], f.in.Parameters[0])
 		apiSchemaPermute(f.claims, i)
@@ -165,19 +171,14 @@ func TestAPIOpenAPI31NestedDeterministic(t *testing.T) {
 		if string(again.Document) != string(first.Document) {
 			t.Fatalf("nondeterministic document at rotation %d", i)
 		}
+		cut, _ := f.project(cutBounds)
+		if string(cut.Document) != string(firstCut.Document) || fmt.Sprint(cut.Omissions) != fmt.Sprint(firstCut.Omissions) {
+			t.Fatalf("nondeterministic cut at rotation %d", i)
+		}
 	}
-	if s := apiNestedSchemaOf(t, map[string]any{"paths": map[string]any{"/": map[string]any{"get": mustDoc(t, first.Document)["paths"].(map[string]any)["/items"].(map[string]any)["post"]}}}, "/", "get", "requestBody", "content", "application/json", "schema"); s != `{"properties":{"a":{"items":{"properties":{"y":{"type":"object","x-artex-requiredness":"unknown"},"z":{"type":"object","x-artex-requiredness":"unknown"}},"type":"object","x-artex-requiredness":"unknown"},"type":"object","x-artex-requiredness":"unknown"},"b":{"type":"object","x-artex-requiredness":"unknown"}},"type":"object"}` {
+	if s := apiNestedSchemaOf(t, doc, "/items", "post", "requestBody", "content", "application/json", "schema"); s != `{"properties":{"a":{"items":{"properties":{"y":{"type":"object","x-artex-requiredness":"unknown"},"z":{"type":"object","x-artex-requiredness":"unknown"}},"type":"object","x-artex-requiredness":"unknown"},"type":"object","x-artex-requiredness":"unknown"},"b":{"type":"object","x-artex-requiredness":"unknown"}},"type":"object"}` {
 		t.Errorf("golden %s", s)
 	}
-}
-
-func mustDoc(t *testing.T, b []byte) map[string]any {
-	t.Helper()
-	var doc map[string]any
-	if err := json.Unmarshal(b, &doc); err != nil {
-		t.Fatal(err)
-	}
-	return doc
 }
 
 // An unknown nested leaf is a placeholder schema with an omission, never a guessed type; a record whose parent is not

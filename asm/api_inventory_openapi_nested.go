@@ -20,10 +20,11 @@ type apiOpenAPINestedBounds struct {
 	depth, nodes int
 }
 
-// apiOpenAPIDefaultNestedBounds keeps the document within the offline importer's default limits, so that it can be
-// normalized again: a body path segment adds at most two JSON levels (properties, then the member schema) and a schema's
-// own arrays (type, required, x-artex-*) two more, under the JSON depth bound; the nested schemas stay within its schema
-// node bound.
+// apiOpenAPIDefaultNestedBounds takes the offline importer's default limits. The depth bound keeps every rendered body
+// schema within the importer's JSON depth limit: a body path segment adds at most two JSON levels (properties, then the
+// member schema) and a schema's own arrays (type, required, x-artex-*) two more. The node bound is the importer's schema
+// node ceiling. The importer's byte and JSON node limits are not bounds of the projection: a large document may still
+// exceed them.
 func apiOpenAPIDefaultNestedBounds() apiOpenAPINestedBounds {
 	lim := DefaultOfflineOpenAPILimits()
 	return apiOpenAPINestedBounds{depth: (lim.JSON.MaxDepth - apiOpenAPIBodySchemaDepth - 2) / 2, nodes: lim.MaxSchemaNodes}
