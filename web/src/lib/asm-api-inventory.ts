@@ -133,6 +133,10 @@ export interface APIInvPage<T> {
   // The contains edges of the nested body fields of a schema page: from the enclosing field (possibly on another page)
   // to a field of this page. Absent means none.
   relationships?: APIRelationship[];
+  // Set by the operation detail route only (server apiOpCorrelation, #431 requirement 2): the observed/declared
+  // correlation of the operation. undefined: the answer has no correlation field (no base-path origin in its authority
+  // group, or a root-only schedule), so nothing is shown.
+  correlation?: APIOperationCorrelation;
 }
 
 // asm.APIGraphEdge (a relationship of api_inventory.json).
@@ -541,6 +545,7 @@ export function parsePage<T>(raw: unknown, item: (v: Record<string, unknown>) =>
   }
   if (isObj(raw.parameter)) page.parameter = parseParameter(raw.parameter) ?? undefined;
   if (typeof raw.claim_changes_status === "string") page.claim_changes_status = raw.claim_changes_status;
+  if (raw.correlation !== undefined && raw.correlation !== null) page.correlation = parseCorrelation(raw.correlation);
   if (Array.isArray(raw.relationships)) {
     page.relationships = raw.relationships
       .filter(isObj)
@@ -1359,6 +1364,99 @@ export function claimChangeKindLabel(kind: string): string {
 }
 
 export const evidenceKey = (e: APIParameterEvidence): string => `${e.source_id}\u001e${e.revision_id}`;
+
+// ---- Observed/declared correlation of an operation (#431 requirement 2, server/asm_api_inventory_correlation.go) ----
+
+// The tokens the server sends (asm.APICorrelation*). Any other value is kept as raw text and shown as unknown.
+export const CORRELATION_BASES = ["base_path_literal", "base_path_template"] as const;
+export const CORRELATION_REASONS = ["conflicting_base_path", "ambiguous_template", "candidates_truncated"] as const;
+export type APICorrelationBasis = (typeof CORRELATION_BASES)[number];
+export type APICorrelationReason = (typeof CORRELATION_REASONS)[number];
+
+// A token of the answer: known (one of the server's tokens) or unknown with the raw text it carried ("" when absent or
+// not a string). An unknown token is never mapped to a known one.
+export type CorrelationToken<T extends string> = { known: true; value: T } | { known: false; raw: string };
+
+// An operation id named by the correlation. text is the id as sent (rendered as text only); linkable is true only for a
+// 64 hex digest, the one form a link to the operation is built from. A malformed id is kept and shown, never dropped.
+export interface CorrelationRef {
+  text: string;
+  linkable: boolean;
+}
+
+// APIOperationCorrelation is the parsed server apiOpCorrelation. Each part is read on its own; the server's shapes
+// (declared_by + basis on an observed operation, observed_as on a declared one, reason + candidates on an unlinked one)
+// are not assumed to be exclusive. unreadable: the field was present but carried no part this view can read.
+export interface APIOperationCorrelation {
+  declaredBy?: CorrelationRef;
+  basis?: CorrelationToken<APICorrelationBasis>;
+  observedAs: CorrelationRef[];
+  reason?: CorrelationToken<APICorrelationReason>;
+  candidates: CorrelationRef[];
+  unreadable: boolean;
+}
+
+function correlationToken<T extends string>(v: unknown, known: readonly T[]): CorrelationToken<T> {
+  if (typeof v === "string" && (known as readonly string[]).includes(v)) return { known: true, value: v as T };
+  return { known: false, raw: typeof v === "string" ? v : "" };
+}
+
+function correlationRef(v: unknown): CorrelationRef | null {
+  if (typeof v !== "string" || v === "") return null;
+  return { text: v, linkable: isDigestId(v) };
+}
+
+// correlationRefs reads a list of ids; an entry that is not a non-empty string is counted as an unreadable id, never
+// silently dropped. A value that is not an array is one unreadable entry.
+function correlationRefs(v: unknown): CorrelationRef[] {
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v)) return [{ text: "(unreadable id list)", linkable: false }];
+  return v.map((x) => correlationRef(x) ?? { text: "(unreadable id)", linkable: false });
+}
+
+// parseCorrelation reads the correlation field of an operation detail answer (call it only when the field is present).
+export function parseCorrelation(v: unknown): APIOperationCorrelation {
+  const out: APIOperationCorrelation = { observedAs: [], candidates: [], unreadable: false };
+  if (!isObj(v)) return { ...out, unreadable: true };
+  if (v.declared_by !== undefined && v.declared_by !== null) {
+    out.declaredBy = correlationRef(v.declared_by) ?? { text: "(unreadable id)", linkable: false };
+    out.basis = correlationToken(v.basis, CORRELATION_BASES);
+  }
+  out.observedAs = correlationRefs(v.observed_as);
+  if (v.reason !== undefined && v.reason !== null) {
+    out.reason = correlationToken(v.reason, CORRELATION_REASONS);
+    out.candidates = correlationRefs(v.candidates);
+  }
+  out.unreadable = !out.declaredBy && out.observedAs.length === 0 && !out.reason;
+  return out;
+}
+
+export function correlationBasisLabel(t: CorrelationToken<APICorrelationBasis> | undefined): string {
+  if (!t?.known) return t?.raw ? `basis unknown (sent as "${t.raw}")` : "basis unknown";
+  return t.value === "base_path_literal" ? "base path, literal path" : "base path, path template";
+}
+
+const CORRELATION_REASON_LABEL: Record<APICorrelationReason, string> = {
+  ambiguous_template: "ambiguous template (several declared templates of one base path match)",
+  conflicting_base_path: "conflicting base paths (declared operations of several base paths match)",
+  candidates_truncated: "candidates truncated (its authority group is over the correlation bound; no link is made)",
+};
+
+export function correlationReasonLabel(t: CorrelationToken<APICorrelationReason>): string {
+  if (!t.known) return t.raw ? `reason unknown (sent as "${t.raw}")` : "reason unknown";
+  return CORRELATION_REASON_LABEL[t.value];
+}
+
+// operationHref links an operation of the API inventory page (?schedule=&operation=), built only from a positive safe
+// integer schedule and a 64 hex operation digest, as a URL object (the idHref pattern of lib/asm.ts): no text of a
+// response reaches the href. null: render the id as text.
+export function operationHref(
+  schedule: unknown,
+  op: unknown,
+): { pathname: string; query: { schedule: string; operation: string } } | null {
+  if (!isScheduleId(schedule) || !isDigestId(op)) return null;
+  return { pathname: "/system/asm/apis", query: { schedule: String(schedule), operation: op } };
+}
 
 // ---- Service -> origin -> operation tree ----
 

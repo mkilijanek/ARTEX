@@ -74,7 +74,8 @@ test("a click selects an operation and collapsing its branch keeps the tab stop 
   await openAs(page, ROUTE);
   const tree = page.getByRole("tree", { name: "API services, origins and operations" });
   await tree.getByRole("treeitem", { name: /^service demo-shop/ }).click();
-  await tree.getByRole("treeitem", { name: /^origin https:\/\/api\.demo/ }).click();
+  // The root origin (demo-shop also has the /v1 base-path origin of its imported document).
+  await tree.getByRole("treeitem", { name: /^origin https:\/\/api\.demo\.example\.test:443\/ / }).click();
   const op = tree.getByRole("treeitem", { name: /GET\s*\/v1\/items/ });
   await op.click();
   await expect(op).toHaveAttribute("aria-selected", "true");
