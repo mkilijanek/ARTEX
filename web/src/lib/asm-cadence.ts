@@ -123,11 +123,52 @@ function localInstant(fmt: Intl.DateTimeFormat, y: number, m: number, d: number,
   return z.y === y && z.m === m && z.d === d && z.h === h && z.mi === mi ? t : null;
 }
 
+// cronLookbackDays of asm/cron.go: a slot further than this from the instant searched from is not looked for.
 const CRON_BOUND_DAYS = 400;
 
-// cronSlot finds the latest slot at or before t (dir -1) or the earliest slot after t (dir +1), within the bound.
+// The caches below hold pure results only (a parsed expression, a zone's formatter, the slots around an instant), so a
+// table that labels many rows evaluates the cron once per distinct observation, not once per row and render. Each is
+// bounded: when full it is cleared, never grown.
+const CACHE_MAX = 512;
+const cronCache = new Map<string, CronSpec | null>();
+const zoneCache = new Map<string, Intl.DateTimeFormat | null>();
+const bracketCache = new Map<string, { prev: number | null; next: number | null }>();
+
+function cached<V>(m: Map<string, V>, key: string, make: () => V): V {
+  if (m.has(key)) return m.get(key) as V;
+  if (m.size >= CACHE_MAX) m.clear();
+  const v = make();
+  m.set(key, v);
+  return v;
+}
+
+function cronFor(expr: string): CronSpec | null {
+  return cached(cronCache, expr, () => parseCron(expr));
+}
+
+// zoneFor is the formatter of an IANA zone, or null for a zone the server would refuse: an empty name and "Local" (the
+// server's own zone is not a property of the schedule, asm.ValidateTimezone) or one the runtime does not know.
+function zoneFor(zone: string): Intl.DateTimeFormat | null {
+  return cached(zoneCache, zone, () => {
+    if (zone.trim() === "" || zone.trim().toLowerCase() === "local") return null;
+    try {
+      return zoneFormatter(zone.trim());
+    } catch {
+      return null;
+    }
+  });
+}
+
+// The minutes of the starting day whose wall time is more than this away from the start are skipped before any zone
+// arithmetic: a zone offset changes by at most a few hours, so they cannot be the slot looked for.
+const SAME_DAY_MARGIN_MIN = 180;
+
+// cronSlot finds the latest slot at or before t (dir -1) or the earliest slot after t (dir +1), within the bound. A
+// local time in the spring gap is no slot; one in the autumn overlap is the single instant Go's time.Date gives it
+// (localInstant), so it is the same slot the scheduler uses.
 function cronSlot(c: CronSpec, fmt: Intl.DateTimeFormat, t: number, dir: -1 | 1): number | null {
   const start = zoneParts(fmt, t);
+  const startWall = start.h * 60 + start.mi;
   const hours = [...c.hour].sort((a, b) => a - b);
   const mins = [...c.min].sort((a, b) => a - b);
   if (dir < 0) {
@@ -142,6 +183,7 @@ function cronSlot(c: CronSpec, fmt: Intl.DateTimeFormat, t: number, dir: -1 | 1)
     if (!cronDayMatches(c, y, m, d)) continue;
     for (const h of hours)
       for (const mi of mins) {
+        if (off === 0 && dir * (h * 60 + mi - startWall) < -SAME_DAY_MARGIN_MIN) continue;
         const s = localInstant(fmt, y, m, d, h, mi);
         if (s === null) continue;
         if (dir < 0 ? s <= t : s > t) return s;
@@ -150,38 +192,72 @@ function cronSlot(c: CronSpec, fmt: Intl.DateTimeFormat, t: number, dir: -1 | 1)
   return null;
 }
 
+export type SlotResult = { error: string } | { slot: number | null };
+
+// latestSlot is asm.LatestSlot of the server (asm/cron.go): the most recent slot of the cron in the zone that is after
+// `after` (null: the zero time) and not after now, or null when there is none; an error when the cron or the zone is
+// refused. The shared golden cases (asm/testdata/cron_slots_golden.json) hold both sides to the same answers.
+export function latestSlot(expr: string, tz: string, after: number | null, now: number): SlotResult {
+  const fmt = zoneFor(tz);
+  if (!fmt) return { error: "schedule timezone not readable" };
+  const c = cronFor(expr);
+  if (!c) return { error: "schedule cadence (cron) not readable" };
+  const s = cronSlot(c, fmt, now, -1);
+  return { slot: s === null || (after !== null && s <= after) ? null : s };
+}
+
+// nextSlot is the earliest slot strictly after t (the slot at which LatestSlot(after = t) first answers), or null.
+export function nextSlot(expr: string, tz: string, t: number): SlotResult {
+  const fmt = zoneFor(tz);
+  if (!fmt) return { error: "schedule timezone not readable" };
+  const c = cronFor(expr);
+  if (!c) return { error: "schedule cadence (cron) not readable" };
+  return { slot: cronSlot(c, fmt, t, 1) };
+}
+
 export type StaleState =
   | { state: "unknown"; reason: string }
   | { state: "fresh"; periodMs: number }
   | { state: "stale"; since: string; periodMs: number };
 
-// staleness says whether the last qualifying observation of an item is older than the schedule's cadence. The period
-// is the gap between the cron slots that bracket the observation (so a weekday-only schedule gets the gap that applied
+// staleness says whether the last qualifying observation of an item is older than the schedule's cadence. lastSeen
+// must be the time of an observation that saw the item (the inventory's observed_last_at, written only by a scan that
+// observed it), never a revision's creation or import time, a failed attempt or the latest run's time. The period is
+// the gap between the cron slots that bracket the observation (so a weekday-only schedule gets the gap that applied
 // then); the item is stale when its age is strictly greater, and stale since lastSeen + period. Anything that cannot
-// be read stays unknown: it is never fresh, stale or removed.
+// be read stays unknown: it is never fresh, stale or removed. A disabled schedule has no cadence (the scheduler never
+// fires it), so its items' staleness is unknown too.
 export function staleness(
   lastSeen: string | null | undefined,
-  schedule: Pick<ASMSchedule, "cron" | "timezone">,
+  schedule: Pick<ASMSchedule, "cron" | "timezone"> & { enabled?: boolean },
   now: number,
 ): StaleState {
   if (!lastSeen) return { state: "unknown", reason: "no observation time" };
   const seen = Date.parse(lastSeen);
   if (!Number.isFinite(seen)) return { state: "unknown", reason: "unreadable observation time" };
   if (seen > now) return { state: "unknown", reason: "observation time in the future" };
-  const c = parseCron(schedule.cron ?? "");
-  if (!c) return { state: "unknown", reason: "schedule cadence (cron) not readable" };
-  const zone = (schedule.timezone ?? "").trim();
-  let fmt: Intl.DateTimeFormat;
-  try {
-    if (zone === "" || zone.toLowerCase() === "local") throw new RangeError("no zone");
-    fmt = zoneFormatter(zone);
-  } catch {
-    return { state: "unknown", reason: "schedule timezone not readable" };
+  if (schedule.enabled === false) return { state: "unknown", reason: "schedule disabled: no cadence" };
+  const cron = schedule.cron ?? "";
+  const zone = schedule.timezone ?? "";
+  // The slots around an observation depend on the minute only (slots are whole minutes), so the cache key does too.
+  const minute = Math.floor(seen / 60_000);
+  const key = `${cron}\u0000${zone}\u0000${minute}`;
+  let failure = "";
+  const b = cached(bracketCache, key, () => {
+    const p = latestSlot(cron, zone, null, seen);
+    const n = nextSlot(cron, zone, seen);
+    if ("error" in p) failure = p.error;
+    else if ("error" in n) failure = n.error;
+    return { prev: "slot" in p ? p.slot : null, next: "slot" in n ? n.slot : null };
+  });
+  if (failure === "" && (b.prev === null || b.next === null)) {
+    // A refused cron or zone is cached as no slots: say which it is again without searching.
+    if (!zoneFor(zone)) failure = "schedule timezone not readable";
+    else if (!cronFor(cron)) failure = "schedule cadence (cron) not readable";
   }
-  const prev = cronSlot(c, fmt, seen, -1);
-  const next = cronSlot(c, fmt, seen, 1);
-  if (prev === null || next === null) return { state: "unknown", reason: "no schedule slot near the observation" };
-  const periodMs = next - prev;
+  if (failure) return { state: "unknown", reason: failure };
+  if (b.prev === null || b.next === null) return { state: "unknown", reason: "no schedule slot near the observation" };
+  const periodMs = b.next - b.prev;
   if (now - seen > periodMs) return { state: "stale", since: new Date(seen + periodMs).toISOString(), periodMs };
   return { state: "fresh", periodMs };
 }
