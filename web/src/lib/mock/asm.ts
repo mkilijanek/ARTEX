@@ -444,6 +444,255 @@ export const mockASMRuns = [
   mockRun(11, "failed", false, "2026-12-06T03:05:00Z", "The demo target did not answer (synthetic failure)."),
 ];
 
+// ---- A18 (#314, gap M5 of #325): a schedule whose stored names are hostile ----
+// Everything a target or an imported document can name is text to the UI: markup, script URLs, a right-to-left override,
+// template syntax, spreadsheet formulas and very long names. Schedule MOCK_ASM_HOSTILE_SCHEDULE_ID carries them in its
+// name, a service, an origin, operation paths, parameters, a source, evidence and a run's stop reason; the browser test
+// (e2e/asm-hostile-names.spec.ts) checks they render as inert text. Nothing here is a real payload: each would only set
+// window.__artexXSS or open an alert, which the test watches for.
+
+export const MOCK_ASM_HOSTILE_SCHEDULE_ID = 9003;
+
+export const MOCK_ASM_HOSTILE = {
+  img: '<img src=x onerror="window.__artexXSS=1;alert(1)">',
+  script: "<script>window.__artexXSS=2;alert(2)</script>",
+  svg: '<svg onload="window.__artexXSS=3;alert(3)">',
+  jsURL: "javascript:window.__artexXSS=4;alert(4)",
+  rtl: "invoice‮txt.exe",
+  template: "{{constructor.constructor('window.__artexXSS=5')()}}",
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: the literal text "${...}" is the hostile value.
+  templateLiteral: "${window.__artexXSS=6}",
+  formula: '=HYPERLINK("javascript:alert(7)","x")',
+  long: `long-${"x".repeat(600)}-end`,
+};
+
+const H = MOCK_ASM_HOSTILE;
+const H_ORIGIN = "7".repeat(64);
+const H_OP_A = "8".repeat(64);
+const H_OP_B = "9".repeat(64);
+const H_P_A = `${"0".repeat(63)}a`;
+const H_P_B = `${"0".repeat(63)}b`;
+const H_P_C = `${"0".repeat(63)}c`;
+const H_SOURCE = `import-${H.img}`;
+
+export const mockASMHostileSchedule = {
+  ...mockASMSchedule,
+  id: MOCK_ASM_HOSTILE_SCHEDULE_ID,
+  name: `Hostile ${H.img} ${H.rtl}`,
+  roe_id: "ROE-DEMO-3",
+  inventory_name: `${H.formula}.csv`,
+  inventory_size: 42,
+  scope: { seed_domains: ["hostile.example.test"], owned_cidrs: ["192.0.2.128/25"] },
+};
+
+export const mockASMHostileRuns = [
+  {
+    ...mockRun(21, "partial", false, "2026-12-08T03:40:00Z", `${H.script} ${H.jsURL} ${H.rtl} ${H.long}`),
+    schedule_id: MOCK_ASM_HOSTILE_SCHEDULE_ID,
+  },
+  { ...mockRun(20, "complete", true, "2026-12-07T03:20:00Z", ""), schedule_id: MOCK_ASM_HOSTILE_SCHEDULE_ID },
+];
+
+const hostileOrigin = {
+  id: H_ORIGIN,
+  scheme: "https",
+  host: `${H.img}.hostile.example.test`,
+  port: 443,
+  base_path: `/${H.jsURL}/${H.rtl}/`,
+  first_seen_at: "2026-12-07T02:10:00Z",
+  last_seen_at: "2026-12-08T02:10:00Z",
+};
+
+const hostileServiceA = `${H.script}${H.template}`;
+const hostileServiceB = H.long;
+
+const hostileOps = [
+  {
+    id: H_OP_A,
+    service_id: hostileServiceA,
+    origin_id: H_ORIGIN,
+    method: "GET",
+    kind: "observed_safe_path",
+    safe_path: `/v1/${H.svg}/${H.templateLiteral}`,
+    observed_first_at: "2026-12-07T02:10:00Z",
+    observed_last_at: "2026-12-08T02:10:00Z",
+  },
+  {
+    id: H_OP_B,
+    service_id: hostileServiceB,
+    origin_id: H_ORIGIN,
+    method: "POST",
+    kind: "declared_template",
+    safe_path: `/${H.jsURL}/{${H.rtl}}`,
+    documented_first_at: "2026-12-07T09:00:00Z",
+    documented_last_at: "2026-12-07T09:00:00Z",
+  },
+];
+
+const hostileParams: Record<string, Record<string, unknown>[]> = {
+  [H_OP_A]: [
+    {
+      id: H_P_A,
+      operation_id: H_OP_A,
+      direction: "request",
+      location: "query",
+      name: H.img,
+      body_path: [],
+      observed_first_at: "2026-12-07T02:10:00Z",
+      observed_last_at: "2026-12-08T02:10:00Z",
+    },
+    {
+      id: H_P_B,
+      operation_id: H_OP_A,
+      direction: "response",
+      response_selector: "200",
+      location: "body",
+      media_type: "application/json",
+      body_path: [{ Kind: "property", Name: `${H.formula}${H.rtl}` }],
+      observed_first_at: "2026-12-07T02:10:00Z",
+      observed_last_at: "2026-12-08T02:10:00Z",
+    },
+  ],
+  [H_OP_B]: [
+    {
+      id: H_P_C,
+      operation_id: H_OP_B,
+      direction: "request",
+      location: "header",
+      name: H.template,
+      body_path: [],
+      documented_first_at: "2026-12-07T09:00:00Z",
+      documented_last_at: "2026-12-07T09:00:00Z",
+    },
+  ],
+};
+
+const hostileEvidence = (p: Record<string, unknown>) => ({
+  source_id: H_SOURCE,
+  provenance_kind: "documented-imported",
+  source_kind: "specification",
+  revision_id: `rev-${H.svg}`,
+  revision_seq: 1,
+  run_id: 21,
+  fact_kind: p.observed_first_at ? "observed" : "documented",
+  evidence_ref: H.jsURL,
+  observed_at: "2026-12-08T02:10:00Z",
+  source_first_seen_at: "2026-12-07T02:10:00Z",
+  source_last_seen_at: "2026-12-08T02:10:00Z",
+});
+
+function hostileSchemaParam(p: Record<string, unknown>) {
+  return {
+    ...p,
+    identity: "verified",
+    schema: canonSchema({
+      status: "claimed",
+      conflict: false,
+      claims: [{ value: H.script, provenance: "documented", confidence: "high", source_id: H_SOURCE }],
+    }),
+    latest_evidence: { source_id: H_SOURCE, provenance_kind: "documented-imported", evidence_ref: H.jsURL },
+  };
+}
+
+// mockASMHostile answers the routes of the hostile schedule (read only, like the demo schedule).
+function mockASMHostile(m: string, seg: string[], q?: URLSearchParams): unknown {
+  if (m !== "GET") throw new Error("ASM changes are not available in the demo");
+  if (seg.length === 3) return mockASMHostileSchedule;
+  if (seg.length === 4 && seg[3] === "runs") return mockASMHostileRuns;
+  if (seg[3] !== "api-inventory") return undefined;
+  const rest = seg.slice(4).map((x) => decodeURIComponent(x));
+  if (rest.length === 1) {
+    if (rest[0] === "origins") return page([hostileOrigin]);
+    if (rest[0] === "services")
+      return page([
+        { id: hostileServiceA, operations: 1 },
+        { id: hostileServiceB, operations: 1 },
+      ]);
+    if (rest[0] === "operations") return page(hostileOps);
+    if (rest[0] === "sources")
+      return page([{ id: H_SOURCE, kind: "specification", revisions: 1, latest_coverage: "partial" }]);
+  }
+  if (rest[0] === "operations" && rest.length >= 2) {
+    const op = hostileOps.find((o) => o.id === rest[1]);
+    if (!op) throw Object.assign(new Error("not found"), { status: 404 });
+    const params = hostileParams[op.id] ?? [];
+    if (rest.length === 2)
+      return page(
+        [
+          {
+            source_id: H_SOURCE,
+            revision_id: `rev-${H.svg}`,
+            fact_kind: "observed",
+            evidence_ref: H.jsURL,
+            observed_at: "2026-12-08T02:10:00Z",
+          },
+        ],
+        { operation: op },
+      );
+    if (rest.length === 3 && rest[2] === "parameters") return page(params);
+    if (rest.length === 3 && rest[2] === "schema") {
+      if (q?.get("cursor")) throw Object.assign(new Error("invalid cursor"), { status: 400 });
+      return page(params.map(hostileSchemaParam), {
+        schema: {
+          schema: "artex-api-operation-schema/1",
+          canonical_schema_version: 4,
+          operation: {
+            ...op,
+            origin_status: "known",
+            identity: "verified",
+            authentication: "documented",
+            authentication_claims: {
+              status: "claimed",
+              conflict: false,
+              claims: [{ value: H.img, provenance: "documented", confidence: "high", source_id: H_SOURCE }],
+            },
+            latest_evidence: null,
+          },
+          groups: schemaGroups(params),
+          groups_truncated: false,
+          max_groups: 200,
+          max_claims: 20000,
+          limitations: [`${H.svg} (demo) hostile limitation text`],
+        },
+        max_bytes: 4 << 20,
+        operation: op,
+        relationships: [],
+      });
+    }
+    if (rest.length === 3 && rest[2] === "claim-changes")
+      return page(
+        [
+          {
+            source_id: H_SOURCE,
+            provenance_kind: "documented-imported",
+            revision_id: `rev-${H.svg}`,
+            revision_seq: 1,
+            fact_kind: "documented",
+            entity: "operation",
+            operation_id: op.id,
+            claim_kind: "auth",
+            kind: "documented_changed",
+            added: [H.img, H.jsURL],
+            removed: [H.template],
+          },
+        ],
+        { operation: op, selection: { operation: op.id }, claim_changes_status: "recorded", max_bytes: 4 << 20 },
+      );
+    if (rest.length === 5 && rest[2] === "parameters" && rest[4] === "evidence") {
+      const p = params.find((x) => x.id === rest[3]);
+      if (!p) throw Object.assign(new Error("not found"), { status: 404 });
+      const { id, operation_id, direction, response_selector, location, name, media_type, body_path } = p;
+      return page([hostileEvidence(p)], {
+        operation: op,
+        parameter: { id, operation_id, direction, response_selector, location, name, media_type, body_path },
+        max_bytes: 4 << 20,
+      });
+    }
+  }
+  if (rest[0] === "sources" && rest[2] === "revisions" && rest.length === 3) return page([]);
+  return undefined;
+}
+
 // ---- coverage.json of the demo runs (asm.MarshalCoverageArtifact, schema asm-coverage/1), synthetic ----
 
 type MockCoverageEntry = {
@@ -577,11 +826,12 @@ function mockArtifactRows(runId: number) {
 export function mockASM(m: string, seg: string[], q?: URLSearchParams): unknown {
   if (seg[0] !== "asm") return undefined;
   if (seg[1] === "runs" && seg.length === 3 && m === "GET") {
-    const run = mockASMRuns.find((r) => String(r.id) === seg[2]);
-    return run ? { run, artifacts: mockArtifactRows(run.id) } : undefined;
+    const run = [...mockASMRuns, ...mockASMHostileRuns].find((r) => String(r.id) === seg[2]);
+    return run ? { run, artifacts: mockASMRuns.includes(run) ? mockArtifactRows(run.id) : [] } : undefined;
   }
   if (seg[1] !== "schedules") return undefined;
-  if (seg.length === 2 && m === "GET") return [mockASMSchedule, mockASMGapSchedule];
+  if (seg.length === 2 && m === "GET") return [mockASMSchedule, mockASMGapSchedule, mockASMHostileSchedule];
+  if (seg[2] === String(MOCK_ASM_HOSTILE_SCHEDULE_ID)) return mockASMHostile(m, seg, q);
   if (seg[2] === String(MOCK_ASM_GAP_SCHEDULE_ID)) {
     if (m !== "GET") throw new Error("ASM changes are not available in the demo");
     if (seg.length === 3) return mockASMGapSchedule;
