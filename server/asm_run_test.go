@@ -200,8 +200,13 @@ func TestASMRunComplete(t *testing.T) {
 	}
 	var counters map[string]int64
 	_ = json.Unmarshal(run.Counters, &counters)
-	if counters["tool_calls"] != int64(len(asmHappy)+1) || counters["assets"] != 2 || counters["findings"] != 1 || counters["asn_frozen_64500"] != 1 {
-		t.Errorf("counters: %s", run.Counters)
+	// The deterministic stages (ADR 0022 C8) make their calls before the model's, through the same asmCall: every call
+	// is counted once and has its actions.log line, the model's calls among them. Their number depends on the discovery
+	// executor's retry policy (#389), so it is not pinned here. The assets are www (owned), cdn (candidate) and the
+	// seed domain, which discovery resolves and records as an unverified candidate.
+	if lines := int64(strings.Count(f.artifact(run, "actions.log"), " tool=")); counters["tool_calls"] != lines || lines < int64(len(asmHappy)+1) ||
+		counters["assets"] != 3 || counters["findings"] != 1 || counters["asn_frozen_64500"] != 1 || counters[asmCtrLLMStage+asmLLMFinished] != 1 {
+		t.Errorf("counters: %s (actions.log lines %d)", run.Counters, lines)
 	}
 
 	// The task: one per run, named, coverage off, a record (done), and the engine refuses it.
@@ -277,10 +282,14 @@ func TestASMRunPartialFailedAndBaseline(t *testing.T) {
 		t.Fatalf("run 1: %+v", r1)
 	}
 
-	// Run 2: the agent ends without asm_finish_run (out of turns or time): partial, stop no_finish, inventory kept.
+	// Run 2: the window closes during discovery (a deterministic stage is cut): partial, stop window_closed, inventory
+	// kept. (The model ending without asm_finish_run, failing, or being cut by the window no longer makes a run
+	// partial: the run is decided by its deterministic stages, ADR 0022 C8, asm_pipeline_test.go.)
 	f.drive(func(ctx context.Context, _ *db.Conversation) error { return f.callAll(ctx, asmHappy...) })
+	restore := f.windowClosesInDiscovery()
 	r2 := f.mustRun(ASMRunRequest{})
-	if r2.Status != db.ASMRunPartial || r2.Complete || r2.StopReason != "no_finish" {
+	restore()
+	if r2.Status != db.ASMRunPartial || r2.Complete || r2.StopReason != "window_closed" {
 		t.Fatalf("run 2: %+v", r2)
 	}
 	for _, n := range []string{"assets.json", "findings.json", "changes.json", "summary.md", "actions.log"} {
@@ -295,13 +304,21 @@ func TestASMRunPartialFailedAndBaseline(t *testing.T) {
 		t.Errorf("partial run task status %s", task.Status)
 	}
 
-	// Run 3: an error that is not a stop: failed, never a baseline, no finding rows, task failed.
+	// Run 3: failed (the baseline cannot be read; a model error no longer fails a run, ADR 0022 C8): never a baseline,
+	// no finding rows, task failed. The baseline is readable again afterwards.
+	good := f.artifact(r1, "findings.json")
+	if _, err := pg.PutASMRunArtifact(context.Background(), r1.ID, "findings.json", []byte("{not json")); err != nil {
+		t.Fatal(err)
+	}
 	f.drive(func(ctx context.Context, _ *db.Conversation) error {
 		_ = f.callAll(ctx, asmHappy...)
 		return errors.New("provider exploded")
 	})
 	r3 := f.mustRun(ASMRunRequest{})
-	if r3.Status != db.ASMRunFailed || r3.Complete || r3.StopReason != "agent_error" {
+	if _, err := pg.PutASMRunArtifact(context.Background(), r1.ID, "findings.json", []byte(good)); err != nil {
+		t.Fatal(err)
+	}
+	if r3.Status != db.ASMRunFailed || r3.Complete || r3.StopReason != "baseline_unreadable" {
 		t.Fatalf("run 3: %+v", r3)
 	}
 	if task, _ := pg.GetTask(*r3.TaskID); task.Status != "failed" {
@@ -311,8 +328,10 @@ func TestASMRunPartialFailedAndBaseline(t *testing.T) {
 		t.Errorf("a failed run wrote %d finding rows", len(fs))
 	}
 
-	// Run 4: the window closes before asm_finish_run: partial window_closed, and the baseline is still run 1, so
-	// the diff of run 4 is against run 1 and the finding is not resolved by a partial run (the agent records nothing).
+	// Run 4: a run without deterministic stages (the legacy model-only path) whose window closes before
+	// asm_finish_run: partial window_closed, and the baseline is still run 1, so the diff of run 4 is against run 1
+	// and the finding is not resolved by a partial run (the agent records nothing).
+	f.modelOnly()
 	f.drive(func(ctx context.Context, _ *db.Conversation) error {
 		if err := f.callAll(ctx, asmHappy[:2]...); err != nil {
 			return err
@@ -326,6 +345,7 @@ func TestASMRunPartialFailedAndBaseline(t *testing.T) {
 	})
 	r4 := f.mustRun(ASMRunRequest{})
 	f.clock.set(time.Date(2026, 12, 8, 2, 0, 0, 0, time.UTC))
+	f.s.asmRT().pipeline = nil // the deterministic stages again from run 5
 	if r4.Status != db.ASMRunPartial || r4.StopReason != "window_closed" {
 		t.Fatalf("run 4: %+v", r4)
 	}
@@ -391,8 +411,9 @@ func TestASMRunPartialFailedAndBaseline(t *testing.T) {
 	same("run 4 findings", v4.Findings, f.artifact(r1, "findings.json"))
 }
 
-// With no LLM configured the run fails with llm_unavailable and the status is recorded, on the real driver.
-func TestASMRunWithoutLLMFails(t *testing.T) {
+// With no LLM configured the run still runs its deterministic stages and completes on them (ADR 0022 C8): the LLM
+// stage's status is recorded as unavailable, and the run is not active afterwards. On the real driver.
+func TestASMRunWithoutLLMCompletes(t *testing.T) {
 	f := newRunFixture(t, nil)
 	// The server resolves its chat agent from the default LLM profile of the shared database at birth; a profile another
 	// test left there must not leak in, so this test states "no LLM" itself.
@@ -400,14 +421,17 @@ func TestASMRunWithoutLLMFails(t *testing.T) {
 	f.s.chatAgent = nil
 	f.s.cfgMu.Unlock()
 	run := f.mustRun(ASMRunRequest{})
-	if run.Status != db.ASMRunFailed || run.StopReason != "llm_unavailable" || run.Complete {
+	if run.Status != db.ASMRunComplete || run.StopReason != "" || !run.Complete {
 		t.Fatalf("run: %+v", run)
 	}
-	if f.artifact(run, "summary.md") == "" {
-		t.Error("a failed run has no summary.md")
+	if c := parseASMCounters(run.Counters); c[asmCtrLLMStage+asmLLMUnavailable] != 1 || c["discovery_ok"] == 0 {
+		t.Fatalf("counters: %s", run.Counters)
+	}
+	if sum := f.artifact(run, "summary.md"); !strings.Contains(sum, "LLM analysis (optional): unavailable") {
+		t.Errorf("summary.md: %s", sum)
 	}
 	if f.s.asmRT().isActive(run.ID) {
-		t.Error("a failed run is still active in the process")
+		t.Error("a finished run is still active in the process")
 	}
 }
 
@@ -846,6 +870,7 @@ func TestASMInterruptedQueuedCallsAreLogged(t *testing.T) {
 	logs := asmCaptureLog(t)
 	f := newRunFixture(t, nil)
 	f.shortWindow(2 * time.Second)
+	f.modelOnly() // the subject is the model's own calls at the window's end
 	var convID int64
 	f.driveEmit(func(ctx context.Context, c *db.Conversation, emit func(db.Activity)) error {
 		convID = c.ID
@@ -918,6 +943,7 @@ func TestASMInterruptedParallelScansCountedOnce(t *testing.T) {
 	logs := asmCaptureLog(t)
 	f := newRunFixture(t, nil)
 	f.shortWindow(3 * time.Second)
+	f.modelOnly() // the subject is the model's own calls at the window's end
 	const scans = 12
 	var dials atomic.Int32
 	f.s.asmRT().dial = func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -1059,6 +1085,7 @@ func TestASMFinalizeWaitsForInflightCalls(t *testing.T) {
 	t.Run("waits for the call", func(t *testing.T) {
 		f := newRunFixture(t, nil)
 		f.shortWindow(2 * time.Second)
+		f.modelOnly() // the subject is the model's call in flight (the pipeline's: TestASMPipelineFinalizeBoundsAHeldScan)
 		f.s.asmRT().settleGrace = 20 * time.Second
 		h := newASMHoldDial()
 		var scans sync.WaitGroup
@@ -1163,6 +1190,7 @@ func TestASMLateCallAfterDropBuf(t *testing.T) {
 	logs := asmCaptureLog(t)
 	f := newRunFixture(t, nil)
 	f.shortWindow(2 * time.Second)
+	f.modelOnly() // the subject is the model's own call at the window's end
 	f.s.asmRT().settleGrace = 200 * time.Millisecond
 	h := newASMHoldDial()
 	var scans sync.WaitGroup
@@ -1208,6 +1236,7 @@ func TestASMSettleAfterModelFinished(t *testing.T) {
 	logs := asmCaptureLog(t)
 	f := newRunFixture(t, nil)
 	f.shortWindow(2 * time.Second)
+	f.modelOnly() // the subject is the model's own call at the window's end
 	f.driveEmit(func(ctx context.Context, c *db.Conversation, emit func(db.Activity)) error {
 		if err := f.callAll(ctx, asmHappy...); err != nil {
 			return err
