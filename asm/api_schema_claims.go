@@ -233,6 +233,16 @@ func validAPISchemaValue(fact, kind, v string) bool {
 	return false
 }
 
+// ValidAPISchemaClaim reports whether a claim is one AggregateAPISchemaClaims accepts: a reader of stored claims uses it
+// to set aside a row it cannot interpret instead of failing the whole read.
+func ValidAPISchemaClaim(c APISchemaClaim) bool { return validateAPISchemaClaim(c) == nil }
+
+// ValidAPISchemaClaimValue reports whether value is a value of the claim kind for the fact (documented or observed), as
+// ValidAPISchemaClaim checks it: a reader of stored claim changes uses it the same way.
+func ValidAPISchemaClaimValue(fact, kind, value string) bool {
+	return (fact == APISchemaFactObserved || fact == APISchemaFactDocumented) && validAPISchemaValue(fact, kind, value)
+}
+
 func validateAPISchemaClaim(c APISchemaClaim) error {
 	if !apiRevisionDigest(c.ParameterID) || !apiOpaqueID(c.SourceID) || !apiOpaqueID(c.RevisionID) ||
 		c.ObservedAt.IsZero() {

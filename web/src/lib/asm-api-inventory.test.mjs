@@ -13,6 +13,7 @@ import {
   coverageView,
   downloadBlob,
   exportError,
+  fetchOpenAPIOmissions,
   fetchOperationClaimChanges,
   fetchOperationSchema,
   fetchParameterEvidence,
@@ -22,6 +23,8 @@ import {
   groupParameters,
   inventoryError,
   loadedOf,
+  OMISSION_UNREADABLE,
+  OPENAPI_OMISSIONS_SHOWN,
   operationKey,
   operationOpenAPIOrigin,
   originKey,
@@ -30,6 +33,7 @@ import {
   parseChange,
   parseClaimChange,
   parseObservation,
+  parseOpenAPIOmissions,
   parseOperation,
   parseOrigin,
   parsePage,
@@ -38,12 +42,12 @@ import {
   parseRevision,
   parseSchemaParameter,
   parseService,
+  parseSource,
   provenance,
   revisionCoverage,
   scheduleIdParam,
-  parseSource,
-  sourceKindLabel,
   serviceKey,
+  sourceKindLabel,
   treeFocusKey,
   treeKeyAction,
   treeParents,
@@ -718,7 +722,10 @@ const schemaPage = envelope(
     next_cursor: "c1",
     truncated_by: "max_bytes",
     max_bytes: 4194304,
-    relationships: [{ from: OP3, to: OP2, kind: "contains" }, { from: 1, to: OP2, kind: "contains" }],
+    relationships: [
+      { from: OP3, to: OP2, kind: "contains" },
+      { from: 1, to: OP2, kind: "contains" },
+    ],
     schema: {
       schema: "artex-api-operation-schema/1",
       canonical_schema_version: 4,
@@ -1013,4 +1020,64 @@ test("treeFocusKey keeps one tab stop on a visible node", () => {
   assert.equal(treeFocusKey(open, parents, null), sa);
   assert.equal(treeFocusKey(open, parents, operationKey("f".repeat(64))), sa);
   assert.equal(treeFocusKey([], parents, sa), null);
+});
+
+// #512: the omission manifest of an OpenAPI export, both lists, bounded, every value checked against its grammar.
+test("parseOpenAPIOmissions reads both lists, bounded, and never echoes a value outside its grammar", () => {
+  const doc = (omissions, exportOmissions) => ({
+    openapi: "3.1.0",
+    "x-artex-inventory": { omissions, export_omissions: exportOmissions },
+  });
+  const m = parseOpenAPIOmissions(
+    doc(
+      [{ id: OP1, reason: "nested_schema_depth_bound" }],
+      [
+        { entity: "parameter_schema", id: OP2, reason: "schema_claim_invalid" },
+        { entity: "<img src=x onerror=alert(1)>", id: "../x", reason: "Origin Unknown" },
+        "not an object",
+      ],
+    ),
+  );
+  assert.deepEqual(m, {
+    projection: { entries: [{ entity: null, id: OP1, reason: "nested_schema_depth_bound" }], total: 1 },
+    exported: {
+      entries: [
+        { entity: "parameter_schema", id: OP2, reason: "schema_claim_invalid" },
+        { entity: OMISSION_UNREADABLE, id: OMISSION_UNREADABLE, reason: OMISSION_UNREADABLE },
+        { entity: OMISSION_UNREADABLE, id: OMISSION_UNREADABLE, reason: OMISSION_UNREADABLE },
+      ],
+      total: 3,
+    },
+  });
+  // The bound: the first OPENAPI_OMISSIONS_SHOWN are kept, the total stays the document's.
+  const many = Array.from({ length: OPENAPI_OMISSIONS_SHOWN + 7 }, () => ({ id: OP3, reason: "x" }));
+  const cut = parseOpenAPIOmissions(doc(many, []));
+  assert.equal(cut.projection.entries.length, OPENAPI_OMISSIONS_SHOWN);
+  assert.equal(cut.projection.total, OPENAPI_OMISSIONS_SHOWN + 7);
+  assert.deepEqual(cut.exported, { entries: [], total: 0 });
+  // No manifest is "unavailable", never "no omissions".
+  for (const bad of [
+    null,
+    [],
+    "x",
+    {},
+    { "x-artex-inventory": {} },
+    doc([], undefined),
+    doc({}, []),
+    { "x-artex-inventory": [] },
+  ])
+    assert.equal(parseOpenAPIOmissions(bad), null);
+});
+
+test("fetchOpenAPIOmissions reads the document of the selection's origin and refuses an invalid selection", async () => {
+  const paths = [];
+  const get = async (p) => {
+    paths.push(p);
+    return { "x-artex-inventory": { omissions: [], export_omissions: [] } };
+  };
+  const m = await fetchOpenAPIOmissions(get, 7, { kind: "service", id: "svc-1" }, ORIGIN);
+  assert.deepEqual(m, { projection: { entries: [], total: 0 }, exported: { entries: [], total: 0 } });
+  assert.deepEqual(paths, [`/asm/schedules/7/api-inventory/openapi.json?service=svc-1&origin=${ORIGIN}`]);
+  assert.equal(await fetchOpenAPIOmissions(get, 7, { kind: "schedule" }, "not-a-digest"), null);
+  assert.equal(paths.length, 1);
 });

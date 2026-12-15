@@ -108,8 +108,9 @@ func (s *Server) apiInvOperationSchema(w http.ResponseWriter, r *http.Request) {
 		err = errAPIReadTooLarge
 	}
 	var claims apiExportClaims
+	var omitted []apiOmission
 	if err == nil {
-		err = claims.addOperationClaims(opClaims)
+		omitted = apiAddOmissions(nil, "operation_auth", "auth_claim_invalid", claims.addOperationClaims(opClaims))
 	}
 	if err != nil {
 		apiInvFailure(w, err)
@@ -150,6 +151,7 @@ func (s *Server) apiInvOperationSchema(w http.ResponseWriter, r *http.Request) {
 		// parameter over the bound cannot be answered in part and is refused.
 		n := len(rows)
 		var pc apiExportClaims
+		var invalid map[string]bool
 		for n > 0 {
 			ids := make([]string, 0, n)
 			for _, p := range rows[:n] {
@@ -160,7 +162,10 @@ func (s *Server) apiInvOperationSchema(w http.ResponseWriter, r *http.Request) {
 				return nil, "", err
 			}
 			if !cut {
-				if pc, err = apiExportClaimsOf(cr); err == nil {
+				// A claim the export cannot interpret withholds its parameter's claims, as in api_inventory.json (#512).
+				kept, bad := apiWithholdInvalidClaims(cr)
+				if pc, err = apiExportClaimsOf(kept); err == nil {
+					invalid = apiStringSetOf(bad)
 					break
 				} else if !errors.Is(err, errAPIExportTooLarge) {
 					return nil, "", err
@@ -205,6 +210,14 @@ func (s *Server) apiInvOperationSchema(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return nil, "", err
 		}
+		// The omissions of the page: the operation's withheld authentication and the withheld schemas of its items.
+		var withheld []string
+		for _, it := range items {
+			if invalid[it.ID] {
+				withheld = append(withheld, it.ID)
+			}
+		}
+		page.Omissions = apiAddOmissions(append([]apiOmission(nil), omitted...), "parameter_schema", "schema_claim_invalid", withheld)
 		page.Relationships = []asm.APIGraphEdge{}
 		for i, it := range items {
 			if pk := parents[i]; pk != "" && stored[pk] {
@@ -315,8 +328,46 @@ func (s *Server) apiInvClaimChanges(w http.ResponseWriter, r *http.Request, pg *
 		if next != nil {
 			pos, page.TruncatedBy = apiClaimChangePos(*next), by
 		}
-		return nonNil(rows), pos, nil
+		// A stored change with a value the claim model refuses is withheld and listed, never echoed (#512): the change
+		// tables keep their values as JSON arrays, which the store does not check against the closed sets.
+		kept := make([]db.APIClaimChangeEntry, 0, len(rows))
+		var withheld []string
+		for _, e := range rows {
+			if apiClaimChangeValid(e) {
+				kept = append(kept, e)
+				continue
+			}
+			id := e.ParameterID
+			if e.Entity == "operation" {
+				id = e.OperationID
+			}
+			withheld = append(withheld, id)
+		}
+		page.Omissions = apiAddOmissions(nil, "claim_change", "claim_value_invalid", withheld)
+		return kept, pos, nil
 	})
+}
+
+// apiClaimChangeValid reports whether every value of a claim change is one the claim model accepts: an auth token of the
+// closed set for an operation, a value of the claim kind for a parameter.
+func apiClaimChangeValid(e db.APIClaimChangeEntry) bool {
+	for _, vs := range [][]string{e.Added, e.Removed} {
+		for _, v := range vs {
+			switch e.Entity {
+			case "operation":
+				if e.ClaimKind != asm.APIOperationClaimKindAuth || !asm.ValidAPIAuthToken(v) {
+					return false
+				}
+			case "parameter":
+				if !asm.ValidAPISchemaClaimValue(e.FactKind, e.ClaimKind, v) {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // apiInvOperationClaimChanges answers the claim changes of one operation: its parameters' schema claim changes and its
@@ -399,4 +450,12 @@ func (s *Server) apiInvParameterEvidence(w http.ResponseWriter, r *http.Request)
 		}
 		return nonNil(rows), pos, nil
 	})
+}
+
+func apiStringSetOf(in []string) map[string]bool {
+	out := make(map[string]bool, len(in))
+	for _, v := range in {
+		out[v] = true
+	}
+	return out
 }

@@ -147,13 +147,16 @@ func (s *Server) apiExportLoad(w http.ResponseWriter, r *http.Request) (*http.Re
 //     the closed set asm.APIAuthTokens, one per alternative of its requirement list, "none" for the anonymous one) of the
 //     latest revision of each specification source (db.LoadAPIExportOperationClaims), each with its source, revision and
 //     confidence, status "claimed" or "not_exported"; authentication is "documented" when the documenting sources agree,
-//     "conflict" when they state different sets, and "unknown" when no source states one. Scheme names, parameter names,
-//     URLs and scopes are never stored, so never exported;
+//     "conflict" when they state different sets, and "unknown" when no source states one or when a stored claim of the
+//     operation could not be interpreted (its claims are then withheld and listed as "operation_auth", #512). Scheme
+//     names, parameter names, URLs and scopes are never stored, so never exported;
 //   - parameter schema (apiCanonSchema): per parameter, the stored schema claims of #323 for type, requiredness, media
 //     type, format and the presence-flag constraints (nullable, deprecated, read_only, write_only, unique_items,
 //     has_pattern, has_enum, has_default; never a pattern, an enum member or a default) and the integer bounds (bounds,
 //     by bound name, each value "name=N"), each claim with its provenance (documented or observed), confidence and source
-//     (LoadAPIExportClaims says which claims); a kind with no claim is "not_exported", never guessed;
+//     (LoadAPIExportClaims says which claims); a kind with no claim is "not_exported", never guessed. A parameter with a
+//     stored claim the export cannot interpret has every claim withheld and is listed in projection_omissions (entity
+//     "parameter_schema", reason "schema_claim_invalid", #512);
 //   - relationships: typed edges exposes (origin to operation), has_parameter (operation to parameter), contains
 //     (body field to nested field) and observed_as (declared to observed operation, #431), ordered by from, to, kind; no
 //     edge names a record outside the export;
@@ -438,7 +441,7 @@ func (s *Server) apiInvCanonicalExport(w http.ResponseWriter, r *http.Request) {
 		apiExportFailure(w, err)
 		return
 	}
-	claims, err := apiExportLoadClaims(r.Context(), x)
+	claims, err := apiExportLoadClaims(r.Context(), &x)
 	if err != nil {
 		apiExportFailure(w, err)
 		return
@@ -463,8 +466,12 @@ type apiExportClaims struct {
 
 // apiExportLoadClaims reads and aggregates the claims of the selection's parameters. A selection with more claims than
 // an export carries, or whose aggregate had to drop any, is refused (errAPIExportTooLarge), never exported in part.
-func apiExportLoadClaims(ctx context.Context, x apiInvSelected) (apiExportClaims, error) {
-	if err := apiExportComplete(x); err != nil {
+// A stored claim the export cannot interpret (#512) withholds every claim of its parameter or operation, so that schema
+// or authentication is unknown, never half-stated (an operation's auth is never read as "none"): the record is added to
+// x.omitted as entity "parameter_schema", reason "schema_claim_invalid" (asm.ValidAPISchemaClaim), or entity
+// "operation_auth", reason "auth_claim_invalid" (asm.ValidateAPIOperationClaim).
+func apiExportLoadClaims(ctx context.Context, x *apiInvSelected) (apiExportClaims, error) {
+	if err := apiExportComplete(*x); err != nil {
 		return apiExportClaims{}, err
 	}
 	ids := make([]string, 0, len(x.snap.Parameters))
@@ -478,6 +485,8 @@ func apiExportLoadClaims(ctx context.Context, x apiInvSelected) (apiExportClaims
 	if truncated {
 		return apiExportClaims{}, errAPIExportTooLarge
 	}
+	rows, invalid := apiWithholdInvalidClaims(rows)
+	x.omitted = apiAddOmissions(x.omitted, "parameter_schema", "schema_claim_invalid", invalid)
 	out, err := apiExportClaimsOf(rows)
 	if err != nil {
 		return apiExportClaims{}, err
@@ -493,19 +502,74 @@ func apiExportLoadClaims(ctx context.Context, x apiInvSelected) (apiExportClaims
 	if truncated {
 		return apiExportClaims{}, errAPIExportTooLarge
 	}
-	return out, out.addOperationClaims(opRows)
+	x.omitted = apiAddOmissions(x.omitted, "operation_auth", "auth_claim_invalid", out.addOperationClaims(opRows))
+	return out, nil
 }
 
-// addOperationClaims adds the documented operation claims, each validated by the operation claim model.
-func (c *apiExportClaims) addOperationClaims(rows []asm.APIOperationClaim) error {
+// apiWithholdInvalidClaims drops every claim of a parameter that has a claim asm.ValidAPISchemaClaim refuses; invalid are
+// those parameters, sorted.
+func apiWithholdInvalidClaims(rows []asm.APISchemaClaim) (kept []asm.APISchemaClaim, invalid []string) {
+	bad := map[string]bool{}
+	for _, c := range rows {
+		if !asm.ValidAPISchemaClaim(c) {
+			bad[c.ParameterID] = true
+		}
+	}
+	if len(bad) == 0 {
+		return rows, nil
+	}
+	kept = make([]asm.APISchemaClaim, 0, len(rows))
+	for _, c := range rows {
+		if !bad[c.ParameterID] {
+			kept = append(kept, c)
+		}
+	}
+	return kept, apiSortedKeys(bad)
+}
+
+func apiSortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// apiAddOmissions adds one omission per id to list, in the order of apiProjectionInput (entity, then id).
+func apiAddOmissions(list []apiOmission, entity, reason string, ids []string) []apiOmission {
+	if len(ids) == 0 {
+		return list
+	}
+	for _, id := range ids {
+		list = append(list, apiOmission{Entity: entity, ID: id, Reason: reason})
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].Entity != list[j].Entity {
+			return list[i].Entity < list[j].Entity
+		}
+		return list[i].ID < list[j].ID
+	})
+	return list
+}
+
+// addOperationClaims adds the documented operation claims, each validated by the operation claim model. An operation with
+// a claim the model refuses keeps none of its claims, so its authentication stays "unknown" (never "none"); those
+// operations are returned, sorted, for the caller's omissions (#512).
+func (c *apiExportClaims) addOperationClaims(rows []asm.APIOperationClaim) (invalid []string) {
+	bad := map[string]bool{}
+	for _, r := range rows {
+		if asm.ValidateAPIOperationClaim(r) != nil {
+			bad[r.OperationID] = true
+		}
+	}
 	c.ops = map[string][]asm.APIOperationClaim{}
 	for _, r := range rows {
-		if err := asm.ValidateAPIOperationClaim(r); err != nil {
-			return err
+		if !bad[r.OperationID] {
+			c.ops[r.OperationID] = append(c.ops[r.OperationID], r)
 		}
-		c.ops[r.OperationID] = append(c.ops[r.OperationID], r)
 	}
-	return nil
+	return apiSortedKeys(bad)
 }
 
 // apiExportAuthSets groups the documented auth values of one operation by source and reports whether the sources state
@@ -666,8 +730,9 @@ func (c apiExportClaims) canonical(param string) apiCanonSchema {
 
 // apiOpenAPIDocument is the OpenAPI 3.1 projection (asm.BuildAPIOpenAPI31) of the selection for one origin, with the
 // export context added to its x-artex-inventory extension: the schedule, the selection, the coverage and the records left
-// out before the projection (export_omissions; the projection's own losses stay in omissions). The caller checked the
-// origin is one of the selection.
+// out before the projection, with the parameters whose stored schema was withheld (export_omissions, entity
+// "parameter_schema": the parameter is in the document with an unknown schema; the projection's own losses stay in
+// omissions). The caller checked the origin is one of the selection.
 func apiOpenAPIDocument(x apiInvSelected, originID string, claims apiExportClaims) ([]byte, error) {
 	if err := apiExportComplete(x); err != nil {
 		return nil, err
@@ -733,7 +798,7 @@ func (s *Server) apiInvOpenAPIExport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "the selection spans several origins: select one with ?origin=<id>")
 		return
 	}
-	claims, err := apiExportLoadClaims(r.Context(), x)
+	claims, err := apiExportLoadClaims(r.Context(), &x)
 	if err != nil {
 		apiExportFailure(w, err)
 		return
@@ -1119,7 +1184,7 @@ func (s *Server) apiInvParametersCSVExport(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	claims, err := apiExportLoadClaims(r.Context(), x)
+	claims, err := apiExportLoadClaims(r.Context(), &x)
 	if err != nil {
 		apiExportFailure(w, err)
 		return

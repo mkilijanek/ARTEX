@@ -669,6 +669,37 @@ function hostileSchemaParam(p: Record<string, unknown>) {
   };
 }
 
+// ---- openapi.json (#512): the mock answers only the omission manifest the page reads; downloads stay unavailable ----
+
+function mockOpenAPIDocument(omissions: unknown[], exportOmissions: unknown[]) {
+  return {
+    openapi: "3.1.0",
+    info: { title: "ARTEX reconstructed API inventory", version: "inventory-1" },
+    paths: {},
+    "x-artex-inventory": { reconstructed: true, partial: true, omissions, export_omissions: exportOmissions },
+  };
+}
+
+const mockOpenAPIOmissions = [{ id: OP_UNKNOWN, reason: "unsupported_or_unknown_method" }];
+const mockOpenAPIExportOmissions = [
+  { entity: "operation", id: OP_STATUS, reason: "origin_unknown" },
+  { entity: "parameter_schema", id: P_ITEM_ID, reason: "schema_claim_invalid" },
+];
+
+// The hostile manifest: markup, a right-to-left override and an overlong value in every field, and more entries than
+// the page shows (OPENAPI_OMISSIONS_SHOWN is 50).
+const hostileOpenAPIOmissions: unknown[] = [
+  { id: H.script, reason: H.img },
+  { id: H_OP_A, reason: H.rtl },
+  { id: H.long, reason: H.svg },
+  "not an object",
+  ...Array.from({ length: 56 }, () => ({ id: H_OP_B, reason: "nested_schema_type_unknown" })),
+];
+const hostileOpenAPIExportOmissions: unknown[] = [
+  { entity: H.template, id: H_P_A, reason: H.jsURL },
+  { entity: "parameter_schema", id: H_P_B, reason: "schema_claim_invalid" },
+];
+
 // mockASMHostile answers the routes of the hostile schedule (read only, like the demo schedule).
 function mockASMHostile(m: string, seg: string[], q?: URLSearchParams): unknown {
   if (m !== "GET") throw new Error("ASM changes are not available in the demo");
@@ -686,6 +717,7 @@ function mockASMHostile(m: string, seg: string[], q?: URLSearchParams): unknown 
     if (rest[0] === "operations") return page(hostileOps);
     if (rest[0] === "sources")
       return page([{ id: H_SOURCE, kind: "specification", revisions: 1, latest_coverage: "partial" }]);
+    if (rest[0] === "openapi.json") return mockOpenAPIDocument(hostileOpenAPIOmissions, hostileOpenAPIExportOmissions);
   }
   if (rest[0] === "operations" && rest.length >= 2) {
     const op = hostileOps.find((o) => o.id === rest[1]);
@@ -928,6 +960,7 @@ export function mockASM(m: string, seg: string[], q?: URLSearchParams): unknown 
       ]);
     if (rest[0] === "operations") return page(operations);
     if (rest[0] === "sources") return page(sources);
+    if (rest[0] === "openapi.json") return mockOpenAPIDocument(mockOpenAPIOmissions, mockOpenAPIExportOmissions);
   }
   if (rest[0] === "operations" && rest.length >= 2) {
     const op = operations.find((o) => o.id === rest[1]);
