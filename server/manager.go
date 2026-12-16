@@ -1959,28 +1959,31 @@ func (t *Task) NotifyHintFrom(origin string, texts []string) {
 
 // NotifyGoalDeleted records that the human deleted a goal (via overview goal management), then
 // wakes the planner so the next round spells out which goal was removed. The event
-// survives an early-returning terminal round (drain happens after the gate).
+// survives an early-returning terminal round (drain happens after the gate). The only
+// callers are the operator HTTP handlers, so the event is stamped as an operator action
+// (#248); the deleted text itself is framed as data regardless.
 func (t *Task) NotifyGoalDeleted(text string) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return
 	}
 	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "goal_deleted", Detail: text})
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "goal_deleted", Detail: text, Origin: pgdb.OriginOperator})
 	t.trigMu.Unlock()
 	t.Notify()
 }
 
 // NotifyGoalEdited records that the human edited a goal (via overview goal management), then wakes
 // the planner so the next round spells out the old→new change. The event survives an
-// early-returning terminal round (drain happens after the gate).
+// early-returning terminal round (drain happens after the gate). Operator HTTP handler
+// only, stamped as an operator action (#248); the old text is framed as data.
 func (t *Task) NotifyGoalEdited(oldText, newText string) {
 	oldText, newText = strings.TrimSpace(oldText), strings.TrimSpace(newText)
 	if newText == "" {
 		return
 	}
 	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "goal_edited", OldGoal: oldText, NewGoal: newText})
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "goal_edited", OldGoal: oldText, NewGoal: newText, Origin: pgdb.OriginOperator})
 	t.trigMu.Unlock()
 	t.Notify()
 }
@@ -1989,11 +1992,13 @@ func (t *Task) NotifyGoalEdited(oldText, newText string) {
 // wakes the planner so the next round spells out which intent was removed and why.
 // summary is the intent's text captured before deletion — needed for hard delete,
 // where the node is gone by the time the planner reads the trigger. Applies to both
-// soft (state='deleted') and hard (physical cascade) delete.
+// soft (state='deleted') and hard (physical cascade) delete. Its only caller is the
+// operator's intent "cancel" control, so the event is stamped as an operator action
+// (#248); the intent summary is framed as data.
 func (t *Task) NotifyCancelled(intentID int64, summary, reason string) {
 	if intentID > 0 {
 		t.trigMu.Lock()
-		t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "cancelled", IntentID: intentID, Summary: summary, Detail: reason})
+		t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "cancelled", IntentID: intentID, Summary: summary, Detail: reason, Origin: pgdb.OriginOperator})
 		t.trigMu.Unlock()
 	}
 	t.Notify()

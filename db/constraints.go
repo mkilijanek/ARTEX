@@ -39,12 +39,13 @@ ORDER BY (kind='deny'), id`, s.expID)
 }
 
 // AddConstraint inserts one constraint (kind must be allow|deny) and returns its id.
+// origin is stored as given. An empty origin stays empty, which OriginClass reads as
+// model-written: a caller that names no writer fails closed as non-authoritative
+// instead of being promoted to the code-owned "system" (#248). Rows already stored as
+// "system" are not relabelled.
 func (s *ExplorationStore) AddConstraint(kind, text, origin string) (int64, error) {
 	if kind != "allow" && kind != "deny" {
 		return 0, fmt.Errorf("kind must be allow or deny")
-	}
-	if origin == "" {
-		origin = "system"
 	}
 	var id int64
 	err := s.db.QueryRow(`

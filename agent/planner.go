@@ -192,9 +192,10 @@ type TriggerEvent struct {
 	OldGoal  string   // Kind=="goal_edited" only: the goal text before the edit
 	NewGoal  string   // Kind=="goal_edited" only: the goal text after the edit
 	Hints    []string // Kind=="hint" only: the hint texts added by this add_hint call (one or more)
-	// Origin is who wrote the goal/hint texts, stamped by the server (db.Origin*), never
-	// by a tool argument. Only db.OriginOperator text stays outside the data frame; an
-	// empty or any other origin (main agent, orchestrator, legacy) is framed (#248).
+	// Origin is who wrote the goal/hint texts, or for goal_deleted, goal_edited and
+	// cancelled who performed the action, stamped by the server (db.Origin*), never by a
+	// tool argument. Only db.OriginOperator text stays outside the data frame; an empty
+	// or any other origin (main agent, orchestrator, legacy) is framed (#248).
 	Origin string
 }
 
@@ -227,11 +228,42 @@ func triggerTexts(texts []string, origin, field string, env *dataEnvelope) strin
 	return env.wrap(field, joined)
 }
 
+// triggerActor names who deleted or edited a goal or deleted an intent. With the
+// envelope off the pre-change wording is kept (the opt-out is byte-identical); with it
+// on, only a server-stamped operator action is attributed to the human (#248).
+func triggerActor(origin string, env *dataEnvelope) string {
+	if env == nil || origin == db.OriginOperator {
+		return "The human"
+	}
+	return triggerWho(origin, env)
+}
+
+// triggerGoalText frames a deleted or pre-edit goal text. The goal may have been written
+// by any origin (main agent, orchestrator, legacy) and the event does not carry it, so
+// with the envelope on the text is always data (#248).
+func triggerGoalText(text string, env *dataEnvelope) string {
+	if env == nil {
+		return text
+	}
+	return env.wrap("agent_goal", text)
+}
+
+// triggerIntentSummary frames an intent summary (planner-written text) as the overview
+// frames it (intentSummariesField, C15); nil env keeps the literal summary.
+func triggerIntentSummary(summary string, env *dataEnvelope) string {
+	if env == nil {
+		return summary
+	}
+	return env.wrap(intentSummariesField, summary)
+}
+
 // renderTriggers spells out the change(s) that fired this round: for a finished
 // worker — which intent + its output conclusion; for a finding — which intent +
 // what was found. Empty for time/heartbeat wakes. Reads the store (best-effort;
 // a blank field never blocks the round). With a non-nil env, worker output and
-// finding details go inside env's frame (D3); nil env is the pre-envelope text.
+// finding details go inside env's frame (D3), and so do intent summaries and deleted
+// or pre-edit goal texts; the actor's own words stay plain only for an operator-stamped
+// event (#248). nil env is the pre-envelope text.
 func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent, env *dataEnvelope) string {
 	if len(evs) == 0 || ts == nil {
 		return ""
@@ -255,12 +287,20 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent, env *dataEnvelo
 				b.WriteString(fmt.Sprintf("\n- %s added %d strategic hints: %s — all are attached to the exploration graph; please adjust/add exploration directions accordingly, one by one.", who, len(ev.Hints), texts))
 			}
 		case "goal_deleted":
-			b.WriteString(fmt.Sprintf("\n- The human deleted this goal: %s — the goal has been removed; re-judge the remaining goals/directions accordingly (no need to dispatch intents for it anymore).", ev.Detail))
+			if env == nil {
+				b.WriteString(fmt.Sprintf("\n- The human deleted this goal: %s — the goal has been removed; re-judge the remaining goals/directions accordingly (no need to dispatch intents for it anymore).", ev.Detail))
+			} else {
+				b.WriteString(fmt.Sprintf("\n- %s deleted this goal:\n%s\n— the goal has been removed; re-judge the remaining goals/directions accordingly (no need to dispatch intents for it anymore).", triggerActor(ev.Origin, env), triggerGoalText(ev.Detail, env)))
+			}
 		case "goal_edited":
-			b.WriteString(fmt.Sprintf("\n- The human edited a goal, from \"%s\" to \"%s\" — please adjust exploration directions to the new goal (stop dispatching the old directions if they no longer apply).", ev.OldGoal, ev.NewGoal))
+			if env == nil {
+				b.WriteString(fmt.Sprintf("\n- The human edited a goal, from \"%s\" to \"%s\" — please adjust exploration directions to the new goal (stop dispatching the old directions if they no longer apply).", ev.OldGoal, ev.NewGoal))
+			} else {
+				b.WriteString(fmt.Sprintf("\n- %s edited a goal, from:\n%s\nto: %s — please adjust exploration directions to the new goal (stop dispatching the old directions if they no longer apply).", triggerActor(ev.Origin, env), triggerGoalText(ev.OldGoal, env), triggerTexts([]string{ev.NewGoal}, ev.Origin, "agent_goal", env)))
+			}
 		case "finding":
 			if env != nil {
-				b.WriteString(fmt.Sprintf("\n- The worker of intent #%d (%s) reported a finding:\n%s", ev.IntentID, intentSummary(ts, ev.IntentID), env.wrap("finding", truncFinding(ev.Detail, findingTriggerRunes))))
+				b.WriteString(fmt.Sprintf("\n- The worker of intent #%d reported a finding; the intent was:\n%s\nthe finding:\n%s", ev.IntentID, triggerIntentSummary(intentSummary(ts, ev.IntentID), env), env.wrap("finding", truncFinding(ev.Detail, findingTriggerRunes))))
 			} else {
 				b.WriteString(fmt.Sprintf("\n- The worker of intent #%d (%s) reported a finding: %s", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 			}
@@ -270,10 +310,14 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent, env *dataEnvelo
 			if sm == "" {
 				sm = intentSummary(ts, ev.IntentID)
 			}
-			b.WriteString(fmt.Sprintf("\n- Intent #%d was deleted by the user; the intent was: %s; the deletion reason: %s. The intent has been deleted (no longer executed); please re-plan accordingly.", ev.IntentID, sm, ev.Detail))
+			if env == nil {
+				b.WriteString(fmt.Sprintf("\n- Intent #%d was deleted by the user; the intent was: %s; the deletion reason: %s. The intent has been deleted (no longer executed); please re-plan accordingly.", ev.IntentID, sm, ev.Detail))
+			} else {
+				b.WriteString(fmt.Sprintf("\n- %s deleted intent #%d; the intent was:\n%s\nthe deletion reason: %s. The intent has been deleted (no longer executed); please re-plan accordingly.", triggerActor(ev.Origin, env), ev.IntentID, triggerIntentSummary(sm, env), triggerTexts([]string{ev.Detail}, ev.Origin, "deletion_reason", env)))
+			}
 		default: // "done"
 			if env != nil {
-				b.WriteString(fmt.Sprintf("\n- The worker of intent #%d (%s) finished; output conclusion:\n%s", ev.IntentID, intentSummary(ts, ev.IntentID), env.wrap("worker_output", workerOutput(ts, ev.IntentID))))
+				b.WriteString(fmt.Sprintf("\n- The worker of intent #%d finished; the intent was:\n%s\noutput conclusion:\n%s", ev.IntentID, triggerIntentSummary(intentSummary(ts, ev.IntentID), env), env.wrap("worker_output", workerOutput(ts, ev.IntentID))))
 			} else {
 				b.WriteString(fmt.Sprintf("\n- The worker of intent #%d (%s) finished; output conclusion: %s", ev.IntentID, intentSummary(ts, ev.IntentID), workerOutput(ts, ev.IntentID)))
 			}
