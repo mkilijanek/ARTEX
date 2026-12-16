@@ -32,8 +32,9 @@ import (
 //     header, title or body; the observed time is the runtime clock at the unit's completion, the same instant the
 //     buffer stores as last_seen; the source is the tool name; the evidence reference is the tool use id of the call;
 //   - a write failure is logged and counted in observation_write_failures; it never fails the tool call and never drops
-//     the in-memory copy. A conflict (the same subject and kind already observed in this run, with other content) is not
-//     a failure: the run's first observation is durable, and it is logged only.
+//     the in-memory copy. A conflict (the same subject and kind already observed in this run by the same source, with
+//     other content) is not a failure: the run's first observation is durable, and it is logged only. Another source's
+//     observation of the same subject and kind is stored beside it (#542, ADR 0022 C7).
 
 // asmObservationWriteFailures is the run counter of observations that could not be stored.
 const asmObservationWriteFailures = "observation_write_failures"

@@ -12,8 +12,8 @@ import (
 )
 
 // Migration 5022 (the index of asm_api_parameter_observations reordered so that the claims foreign key check cannot pick
-// it, issue #501) and its guarded drop recipe testdata/upgrade/rollback-drop-5022.sql. A database this release started
-// has 5022 as its newest fork migration, so the recipes of every earlier migration (5021 first) refuse it until 5022 is
+// it, issue #501) and its guarded drop recipe testdata/upgrade/rollback-drop-5022.sql. 5023 (the observation source
+// key) is newer and its recipe runs first; the recipes of every earlier migration (5021 first) refuse until 5022 is
 // dropped. 5022 is the next number after 5021 (ADR 0022 C10).
 
 const (
@@ -27,9 +27,11 @@ const (
 // key lookup of the claims foreign key check.
 var indexOrderColumns = []string{"schedule_id", "operation_id", "source_id", "revision_id"}
 
-// dropIndexOrderMigrationIfRecorded runs the recipe of 5022 when the ledger has it (it is the newest, so it runs first).
+// dropIndexOrderMigrationIfRecorded runs the recipe of 5022 when the ledger has it, after the recipe of 5023 (which is
+// newer and runs first).
 func dropIndexOrderMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
+	dropSourceKeyMigrationIfRecorded(t, d)
 	var n int
 	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5022`).Scan(&n); err != nil {
 		t.Fatal(err)
@@ -100,17 +102,17 @@ WHERE i.indrelid = 'asm_api_parameter_observations'::regclass AND i.indisprimary
 	}
 }
 
-// A binary that does not ship 5022 refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5022,
+// A binary that does not ship 5022 (nor 5023) refuses a database that applied it, and starts with ARTEX_SCHEMA_ALLOW_NEWER=5023,
 // leaving the index and the ledger as they are.
 func TestMigrationAPIIndexOrderOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "idxorderolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{indexOrderMigration: nil})
+	older := migrationSet(t, fstest.MapFS{indexOrderMigration: nil, sourceKeyMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5022", indexOrderMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5022")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5023")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	requireIndexOrderIndex(t, "after the older binary start", conn, true)
@@ -144,6 +146,10 @@ func TestMigrationAPIIndexOrderDropRecipeIsGuardedAndReversible(t *testing.T) {
 	if rows[slices.Index(apiInventoryTables, "asm_api_parameter_observations")] == 0 {
 		t.Fatal("the fixture stored no parameter observation")
 	}
+
+	// 5023 is newer than 5022: its recipe runs first and the 5022 recipe refuses while 5023 is on record.
+	requireGuardRefusal(t, "5022 with 5023 on record", rollbackRunScript(t, d.DB, rollbackDropIndexOrderFile), "5022 is not the newest fork migration")
+	dropSourceKeyMigrationIfRecorded(t, d)
 
 	if _, err := d.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (5999, '5999_future.sql', 'synthetic', $1)`, embedded[0].appliedAt); err != nil {
 		t.Fatal(err)
@@ -211,7 +217,7 @@ func TestMigrationAPIIndexOrderDropRecipeIsGuardedAndReversible(t *testing.T) {
 // changes nothing.
 func TestMigrationAPIIndexOrderUpgradeKeepsRowsAndPrunes(t *testing.T) {
 	tmp := migrationTemp(t, "idxorderupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{indexOrderMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{indexOrderMigration: nil, sourceKeyMigration: nil}))
 	conn := tmp.Conn(t)
 	requirePruneIndex(t, "before the upgrade", conn, true)
 	requireIndexOrderIndex(t, "before the upgrade", conn, false)

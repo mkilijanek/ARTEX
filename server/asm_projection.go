@@ -48,6 +48,13 @@ import (
 //
 // Observed and inferred stay apart: assets.json has one service field, so the projection reports in Inferred every
 // value it filled from an inferred observation (service_hint), and never lets an inferred value replace an observed one.
+//
+// Several sources (#542, ADR 0022 C7): the model keeps every source's observation of a subject and kind side by side, and
+// the projection reads them all. A set value (ips, ports) is the union over the sources, in the order of
+// db.ListASMRunObservations (which ends with the source, so the order is fixed). A single value (ports[].service, tls,
+// http) follows the rule below, which never names a source: the source in byte order only breaks an exact tie of
+// observed_at on the same endpoint, so that the result is deterministic. It is no preference among sources; none is
+// defined yet.
 
 // asmProjection is the projection of one run.
 type asmProjection struct {
@@ -74,14 +81,16 @@ func (s *Server) asmProjectRun(ctx context.Context, scheduleID, runID int64) (as
 }
 
 // asmProject is the pure projection of a run's observations (in the order db.ListASMRunObservations returns them).
-// Where several observations of the run fill one value (a port probed on two addresses), the observed one wins over
-// the inferred one, then the newest, then the smallest endpoint key, so the result does not depend on row order.
+// Where several observations of the run fill one value (a port probed on two addresses, or two sources of one fact), the
+// observed one wins over the inferred one, then the newest, then the smallest endpoint key, then the smallest source in
+// byte order, so the single values do not depend on row order.
 func asmProject(obs []db.ASMRunObservation) asmProjection {
 	type portAcc struct {
 		port      asm.Port
 		svcBasis  string
 		svcAt     time.Time
 		svcKey    string
+		svcSrc    string
 		inferred  bool
 		hasPortOp bool
 	}
@@ -91,11 +100,13 @@ func asmProject(obs []db.ASMRunObservation) asmProjection {
 		ports  map[string]*portAcc
 		tlsAt  time.Time
 		tlsKey string
+		tlsSrc string
 		httpAt time.Time
 		httpK  string
+		httpS  string
 	}
-	newer := func(at time.Time, key string, curAt time.Time, curKey string) bool {
-		return at.After(curAt) || (at.Equal(curAt) && (curKey == "" || key < curKey))
+	newer := func(at time.Time, key, src string, curAt time.Time, curKey, curSrc string) bool {
+		return at.After(curAt) || (at.Equal(curAt) && (curKey == "" || key < curKey || (key == curKey && src < curSrc)))
 	}
 	byHost := map[string]*assetAcc{}
 	var order []string
@@ -136,12 +147,12 @@ func asmProject(obs []db.ASMRunObservation) asmProjection {
 			switch {
 			case p.svcBasis == "observed" && !observed:
 				continue // an inferred name never replaces an observed one
-			case p.svcBasis == o.Basis && !newer(o.ObservedAt, o.EndpointKey, p.svcAt, p.svcKey):
+			case p.svcBasis == o.Basis && !newer(o.ObservedAt, o.EndpointKey, o.Source, p.svcAt, p.svcKey, p.svcSrc):
 				continue
 			}
-			p.port.Service, p.svcBasis, p.svcAt, p.svcKey, p.inferred = name, o.Basis, o.ObservedAt, o.EndpointKey, !observed
+			p.port.Service, p.svcBasis, p.svcAt, p.svcKey, p.svcSrc, p.inferred = name, o.Basis, o.ObservedAt, o.EndpointKey, o.Source, !observed
 		case "tls":
-			if !newer(o.ObservedAt, o.EndpointKey, acc.tlsAt, acc.tlsKey) {
+			if !newer(o.ObservedAt, o.EndpointKey, o.Source, acc.tlsAt, acc.tlsKey, acc.tlsSrc) {
 				continue
 			}
 			t := &asm.TLSInfo{Protocols: asmFieldStrings(o.Fields["protocols"]), Ciphers: asmFieldStrings(o.Fields["ciphers"])}
@@ -151,13 +162,13 @@ func asmProject(obs []db.ASMRunObservation) asmProjection {
 					t.NotAfter = na.UTC()
 				}
 			}
-			acc.a.TLS, acc.tlsAt, acc.tlsKey = t, o.ObservedAt, o.EndpointKey
+			acc.a.TLS, acc.tlsAt, acc.tlsKey, acc.tlsSrc = t, o.ObservedAt, o.EndpointKey, o.Source
 		case "http":
-			if !newer(o.ObservedAt, o.EndpointKey, acc.httpAt, acc.httpK) {
+			if !newer(o.ObservedAt, o.EndpointKey, o.Source, acc.httpAt, acc.httpK, acc.httpS) {
 				continue
 			}
 			st, _ := o.Fields["status"].(float64)
-			acc.a.HTTP, acc.httpAt, acc.httpK = &asm.HTTPInfo{Status: int(st)}, o.ObservedAt, o.EndpointKey
+			acc.a.HTTP, acc.httpAt, acc.httpK, acc.httpS = &asm.HTTPInfo{Status: int(st)}, o.ObservedAt, o.EndpointKey, o.Source
 		}
 	}
 	var out asmProjection

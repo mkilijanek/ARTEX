@@ -29,9 +29,12 @@ import (
 // Contract of RecordASMObservation:
 //   - One transaction: the asset upsert, the endpoint upsert (for an endpoint observation) and the observation insert
 //     commit together or not at all.
-//   - Idempotent on replay: the observation key is (schedule, run, subject kind, subject key, kind). A delivery whose key
-//     exists with the same basis, source, fields, evidence reference and observed_at is a no-op that writes nothing
-//     (Replay is true); the same key with other content is ErrASMObservationConflict and writes nothing.
+//   - Idempotent on replay: the observation key is (schedule, run, subject kind, subject key, kind, source) (migration
+//     5023, issue #542). A delivery whose key exists with the same basis, fields, evidence reference and observed_at is a
+//     no-op that writes nothing (Replay is true); the same key with other content is ErrASMObservationConflict and writes
+//     nothing.
+//   - Source-specific observations are kept side by side (ADR 0022 C7): another source's observation of the same subject
+//     and kind in the same run is its own row, whether or not its content agrees, and neither row replaces the other.
 //   - first_seen and last_seen of the asset and the endpoint only move outwards (LEAST/GREATEST), whatever the arrival
 //     order. The classification of the asset (ownership, third_party, external_hosting) is an assumption of the server,
 //     not an observation: it is taken from a delivery whose observed_at is at or after the stored last_seen, so an older,
@@ -49,7 +52,8 @@ var (
 	// ErrASMObservationInvalid: the input is not a valid, sanitized observation (unknown kind, a field that is not
 	// allow-listed for the kind, a value out of bounds, fields over the byte cap, a bad identity or evidence reference).
 	ErrASMObservationInvalid = errors.New("asm inventory: invalid observation")
-	// ErrASMObservationConflict: the observation key exists with other content.
+	// ErrASMObservationConflict: the observation key (the same source's observation of the subject and kind in the run)
+	// exists with other content.
 	ErrASMObservationConflict = errors.New("asm inventory: conflicting observation")
 	// ErrASMInventoryNotFound: the schedule does not exist, or the run does not belong to the schedule.
 	ErrASMInventoryNotFound = errors.New("asm inventory: schedule or run not found")
@@ -442,8 +446,8 @@ func recordASMObservationTx(ctx context.Context, tx *sql.Tx, p *asmPrepared) (re
 		return res, err
 	}
 	var same bool
-	switch qerr := tx.QueryRowContext(ctx, `SELECT basis = $6 AND source = $7 AND fields = $8::jsonb AND evidence_ref = $9 AND observed_at = $10
-FROM asm_observations WHERE schedule_id = $1 AND run_id = $2 AND subject_kind = $3 AND subject_key = $4 AND kind = $5`,
+	switch qerr := tx.QueryRowContext(ctx, `SELECT basis = $6 AND fields = $8::jsonb AND evidence_ref = $9 AND observed_at = $10
+FROM asm_observations WHERE schedule_id = $1 AND run_id = $2 AND subject_kind = $3 AND subject_key = $4 AND kind = $5 AND source = $7`,
 		in.ScheduleID, in.RunID, p.spec.subject, subjectKey, in.Kind, p.spec.basis, in.Source, string(p.fields), in.EvidenceRef, p.observedAt).Scan(&same); {
 	case qerr == nil:
 		if !same {
@@ -524,8 +528,9 @@ type ASMRunObservation struct {
 	ObservedAt  time.Time
 }
 
-// ListASMRunObservations returns the observations of one run of a schedule in a fixed order (host, kind, endpoint key).
-// A run of another schedule has none.
+// ListASMRunObservations returns the observations of one run of a schedule in a fixed order (host, kind, endpoint key,
+// then source in byte order, so that the rows of several sources for one subject and kind come in the same order on
+// every read, #542). Every source's row is returned. A run of another schedule has none.
 func (d *DB) ListASMRunObservations(ctx context.Context, scheduleID, runID int64) ([]ASMRunObservation, error) {
 	rows, err := d.QueryContext(ctx, `SELECT a.host, a.ownership, a.third_party, a.external_hosting, a.first_seen, a.last_seen,
   COALESCE(o.endpoint_key, ''), COALESCE(host(e.ip), ''), COALESCE(e.port, 0), COALESCE(e.transport, ''), COALESCE(e.scheme, ''),
@@ -534,7 +539,7 @@ FROM asm_observations o
 JOIN asm_assets a ON a.schedule_id = o.schedule_id AND a.asset_key = o.asset_key
 LEFT JOIN asm_endpoints e ON e.schedule_id = o.schedule_id AND e.endpoint_key = o.endpoint_key
 WHERE o.schedule_id = $1 AND o.run_id = $2
-ORDER BY a.host, o.kind, COALESCE(o.endpoint_key, '')`, scheduleID, runID)
+ORDER BY a.host, o.kind, COALESCE(o.endpoint_key, ''), o.source COLLATE "C"`, scheduleID, runID)
 	if err != nil {
 		return nil, err
 	}

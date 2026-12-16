@@ -137,7 +137,8 @@ func TestASMInventoryRecordsAssetEndpointAndObservation(t *testing.T) {
 	}
 }
 
-// A replay is a no-op: nothing changes, not even recorded_at; other content under the same key is a conflict.
+// A replay is a no-op: nothing changes, not even recorded_at; other content under the same key (the same source) is a
+// conflict. Another source is another key (TestASMInventoryTwoSourcesSideBySide).
 func TestASMInventoryReplayIsNoOp(t *testing.T) {
 	d, sid, run := asmInvTestDB(t, "asminvreplay")
 	ctx := context.Background()
@@ -167,7 +168,6 @@ func TestASMInventoryReplayIsNoOp(t *testing.T) {
 	for name, mod := range map[string]func(*ASMObservationInput){
 		"other fields":      func(o *ASMObservationInput) { o.Fields = map[string]any{"status": 404} },
 		"other evidence":    func(o *ASMObservationInput) { o.EvidenceRef = "ev-2" },
-		"other source":      func(o *ASMObservationInput) { o.Source = "other" },
 		"other observed_at": func(o *ASMObservationInput) { o.ObservedAt = asmT0.Add(time.Hour) },
 	} {
 		c := in
@@ -178,6 +178,70 @@ func TestASMInventoryReplayIsNoOp(t *testing.T) {
 	}
 	if after := snapshot(); after != before {
 		t.Errorf("a refused conflict changed the tables:\n%s\n%s", before, after)
+	}
+}
+
+// Two sources observe the same fact in one run (#542, ADR 0022 C7): each is its own row, whether their content agrees
+// or not, neither replaces the other, and the read returns both in a fixed order (source in byte order, whatever the
+// order of arrival). An identical re-delivery of either source is still a replay that writes nothing; the same source
+// with other content is still a conflict.
+func TestASMInventoryTwoSourcesSideBySide(t *testing.T) {
+	d, sid, run := asmInvTestDB(t, "asminvsources")
+	ctx := context.Background()
+	dnsA := asmTestObservation(sid, run, "www.example.test", asmT0) // source "dns"
+	ctAgrees := dnsA
+	ctAgrees.Source = "ct_passive" // sorts before "dns", recorded after it
+	tlsFirst := asmTestEndpointObservation(sid, run, "www.example.test", "192.0.2.10", "tls", map[string]any{"fingerprint": fmt.Sprintf("%064x", 1)}, asmT0)
+	tlsOther := tlsFirst // source "active_scan"
+	tlsOther.Source, tlsOther.Fields = "a_second_checker", map[string]any{"fingerprint": fmt.Sprintf("%064x", 2)}
+	for _, in := range []ASMObservationInput{dnsA, ctAgrees, tlsFirst, tlsOther} {
+		if res, err := d.RecordASMObservation(ctx, in); err != nil || res.Replay {
+			t.Fatalf("%s/%s: %+v %v, want a new row", in.Source, in.Kind, res, err)
+		}
+	}
+	if c := asmTestCounts(t, d); c != [3]int{1, 1, 4} {
+		t.Fatalf("row counts %v, want 1 asset, 1 endpoint, 4 observations (two per fact)", c)
+	}
+	snapshot := func() string {
+		var s string
+		if err := d.QueryRow(`SELECT string_agg(row(o.*)::text, '|' ORDER BY o.kind, o.source COLLATE "C") FROM asm_observations o`).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	before := snapshot()
+	for _, in := range []ASMObservationInput{dnsA, ctAgrees, tlsFirst, tlsOther} {
+		if res, err := d.RecordASMObservation(ctx, in); err != nil || !res.Replay {
+			t.Errorf("identical re-delivery of %s/%s: %+v %v, want a no-op replay", in.Source, in.Kind, res, err)
+		}
+	}
+	other := tlsOther
+	other.Fields = map[string]any{"fingerprint": fmt.Sprintf("%064x", 3)}
+	if _, err := d.RecordASMObservation(ctx, other); !errors.Is(err, ErrASMObservationConflict) {
+		t.Errorf("the same source with other content: %v, want ErrASMObservationConflict", err)
+	}
+	if after := snapshot(); after != before {
+		t.Errorf("a replay or a refused conflict changed the observations:\n%s\n%s", before, after)
+	}
+	var want []string
+	for i := 0; i < 5; i++ {
+		obs, err := d.ListASMRunObservations(ctx, sid, run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, o := range obs {
+			got = append(got, o.Kind+"/"+o.Source+"/"+fmt.Sprint(o.Fields))
+		}
+		if i == 0 {
+			want = []string{
+				"dns_a/ct_passive/map[addrs:[192.0.2.10]]", "dns_a/dns/map[addrs:[192.0.2.10]]",
+				"tls/a_second_checker/map[fingerprint:" + fmt.Sprintf("%064x", 2) + "]", "tls/active_scan/map[fingerprint:" + fmt.Sprintf("%064x", 1) + "]",
+			}
+		}
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("read %d: %v, want %v", i, got, want)
+		}
 	}
 }
 
