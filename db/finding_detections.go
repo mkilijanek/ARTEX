@@ -920,7 +920,8 @@ func (d *DB) ClaimFindingDetectionCapped(ctx context.Context, autoCap int) (*Cla
 // autoAllowed false (both automatic settings are off) the waiting automatic runs are stopped instead of started:
 // switching the trigger off means no more automatic model sessions, and a run left pending would also hold the
 // finding's single active slot for ever. They end as an operator stop (end_code 'operator_stop'), which the retry
-// mode never repeats; manual runs are untouched.
+// mode never repeats; manual runs are untouched. The claim itself also refuses automatic runs while autoAllowed is
+// false, so one enqueued between the stop and the pick is not started either (the next claim stops it).
 func (d *DB) ClaimFindingDetectionAuto(ctx context.Context, autoCap int, autoAllowed bool) (*ClaimedDetection, error) {
 	if !autoAllowed {
 		if _, err := d.ExecContext(ctx, `UPDATE finding_detections SET status='stopped', end_code='operator_stop',
@@ -933,6 +934,7 @@ func (d *DB) ClaimFindingDetectionAuto(ctx context.Context, autoCap int, autoAll
 		SET status='running', started_at=COALESCE(started_at, now()), claimed_at=now(), attempts=attempts+1
 		WHERE id = (SELECT id FROM finding_detections
 		             WHERE path='engine' AND status='pending' AND (not_before IS NULL OR not_before <= now())
+		               AND ($2::bool OR trigger_kind <> 'auto')
 		               AND ($1::int <= 0 OR trigger_kind <> 'auto' OR
 		                    (SELECT count(*) FROM finding_detections r WHERE r.path='engine' AND r.trigger_kind='auto' AND r.status='running') < $1::int)
 		             ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
@@ -947,7 +949,7 @@ func (d *DB) ClaimFindingDetectionAuto(ctx context.Context, autoCap int, autoAll
 	c := &ClaimedDetection{}
 	var err error
 	if autoCap <= 0 {
-		err = d.QueryRowContext(ctx, claim, autoCap).Scan(&c.ID, &c.FindingID, &c.Phase, &c.Snapshot, &c.Notes)
+		err = d.QueryRowContext(ctx, claim, autoCap, autoAllowed).Scan(&c.ID, &c.FindingID, &c.Phase, &c.Snapshot, &c.Notes)
 	} else {
 		var tx *sql.Tx
 		tx, err = d.BeginTx(ctx, nil)
@@ -958,7 +960,7 @@ func (d *DB) ClaimFindingDetectionAuto(ctx context.Context, autoCap int, autoAll
 		if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, detectionAutoClaimLock); err != nil {
 			return nil, err
 		}
-		if err = tx.QueryRowContext(ctx, claim, autoCap).Scan(&c.ID, &c.FindingID, &c.Phase, &c.Snapshot, &c.Notes); err == nil {
+		if err = tx.QueryRowContext(ctx, claim, autoCap, autoAllowed).Scan(&c.ID, &c.FindingID, &c.Phase, &c.Snapshot, &c.Notes); err == nil {
 			err = tx.Commit()
 		}
 	}
