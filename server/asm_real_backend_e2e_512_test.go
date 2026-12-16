@@ -254,5 +254,18 @@ func rbeSeedOmissions(t *testing.T, ctx context.Context, pg *db.DB, sid int64,
 		len(doc.Inv.Exported) != 1 {
 		t.Fatalf("o1 export omissions %+v", doc.Inv.Exported)
 	}
+	// o2's document lists no omission at all: q is o1's (#536).
+	var o2 struct {
+		Inv struct {
+			Omissions []apiOmission `json:"omissions"`
+			Exported  []apiOmission `json:"export_omissions"`
+		} `json:"x-artex-inventory"`
+	}
+	if err := json.Unmarshal(get(base+"/openapi.json?origin="+fx.Origins["o2"].ID), &o2); err != nil {
+		t.Fatal(err)
+	}
+	if o2.Inv.Omissions == nil || o2.Inv.Exported == nil || len(o2.Inv.Omissions) != 0 || len(o2.Inv.Exported) != 0 {
+		t.Fatalf("o2 omissions %+v, export omissions %+v", o2.Inv.Omissions, o2.Inv.Exported)
+	}
 	return fx
 }
