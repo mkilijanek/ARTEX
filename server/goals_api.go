@@ -69,7 +69,10 @@ func (s *Server) addGoal(w http.ResponseWriter, r *http.Request) {
 		_ = t.Store.Link(of, db.RelSpawns, id) // goal descends from the task root (origin fact)
 	}
 	t.NotifyGoal([]string{text}) // record a "human added a goal: …" trigger and wake the planner
-	s.reviveTask(t)              // pull a completed/paused task back to running
+	// The goal write is fenced on the task row (#249): if a completion committed "done"
+	// first, wait until it is also on the in-memory handle so the revival sees it.
+	s.m.awaitTaskStateWriters()
+	s.reviveTask(t) // pull a completed/paused task back to running
 	node, _ := t.Store.GetNode(id)
 	if node == nil {
 		writeErr(w, 500, "failed to read the goal back after writing")
@@ -125,6 +128,7 @@ func (s *Server) editGoal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	t.NotifyGoalEdited(oldText, text) // record a "human changed the goal from old to new" trigger and wake the planner
+	s.m.awaitTaskStateWriters()       // see addGoal (#249 fence)
 	s.reviveTask(t)                   // same as add: revive the task to re-judge the new goal
 	updated, _ := t.Store.GetNode(gid)
 	if updated == nil {

@@ -1531,6 +1531,47 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 	return true, nil
 }
 
+// CompleteTaskIfGoalsMet is the fenced terminal "done" transition (#249): one
+// transaction locks the task row, re-reads the goal predicate and writes "done" only
+// if the task is not paused, deleted or terminal and its goals are complete (see
+// db/task_completion.go). The in-memory handle and lessons follow only a committed
+// win. taskStateMu is held from the transaction through the in-memory update, so a
+// goal writer that observed the committed "done" can wait for it with
+// awaitTaskStateWriters before reviving the task.
+func (m *Manager) CompleteTaskIfGoalsMet(ctx context.Context, id string, allowNoGoals bool) (pgdb.TaskCompletion, error) {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return pgdb.TaskCompletion{}, err
+	}
+	res, err := m.pg.CompleteTaskIfGoalsMet(ctx, n, allowNoGoals)
+	if err != nil || !res.Won {
+		return res, err
+	}
+	m.mu.Lock()
+	if t := m.tasks[id]; t != nil {
+		t.updateLifecycle(func(state *taskLifecycleState) {
+			state.Status = "done"
+			if state.CompletedAt == 0 {
+				state.CompletedAt = time.Now().Unix()
+			}
+		})
+	}
+	m.mu.Unlock()
+	m.extractLessons(n)
+	return res, nil
+}
+
+// awaitTaskStateWriters returns once no task-state write (in particular a fenced
+// completion) is between its database commit and its in-memory update. The empty
+// critical section is the barrier.
+func (m *Manager) awaitTaskStateWriters() {
+	m.taskStateMu.Lock()
+	//nolint:staticcheck // SA2001: intentionally empty critical section (barrier)
+	m.taskStateMu.Unlock()
+}
+
 // SetTaskStatus persists a task's lifecycle status (e.g. "done") and reflects it
 // on the in-memory handle so the derived DTO status shows it without a reload.
 func (m *Manager) SetTaskStatus(id, status string) error {
