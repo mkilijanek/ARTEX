@@ -45,7 +45,9 @@ jobs:
         # A renamed or removed target must fail here, not fuzz nothing for 60 s.
         run: |
           set -euo pipefail
-          go test -list '^${{ matrix.target.name }}$' ${{ matrix.target.pkg }} | grep -qx '${{ matrix.target.name }}'
+          # Captured first: `go test -list | grep -q` dies of SIGPIPE (exit 141) under pipefail.
+          listed=$(go test -list '^${{ matrix.target.name }}$' ${{ matrix.target.pkg }})
+          grep -qx '${{ matrix.target.name }}' <<< "$listed" || { echo "::error::fuzz target ${{ matrix.target.name }} not found in ${{ matrix.target.pkg }}"; exit 1; }
       - name: Fuzz ${{ matrix.target.name }} (60 s)
         run: go test -run '^$' -fuzz '^${{ matrix.target.name }}$' -fuzztime 60s ${{ matrix.target.pkg }}
       - name: Keep the failing input
