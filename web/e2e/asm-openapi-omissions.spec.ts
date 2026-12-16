@@ -40,7 +40,7 @@ test("the OpenAPI omission manifest lists both omission lists next to the downlo
   const exported = box.getByRole("region", { name: EXPORTED });
   await expect(exported).toContainText(`${EXPORTED}: 2`);
   await expect(exported.getByRole("listitem")).toHaveText([
-    `origin_unknown (operation) ${"c".repeat(64)}`,
+    `origin_unknown (operation) ${"c".repeat(64)} applies to the whole selection, not only this origin`,
     `schema_claim_invalid (parameter_schema) ${"4".repeat(64)}`,
   ]);
   await expect(box).toContainText("Every record stays in the canonical JSON export.");
