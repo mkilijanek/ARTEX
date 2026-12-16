@@ -222,9 +222,10 @@ Provisional table at acceptance: 5013 #406 (#323 S3), 5014 #377, 5015 #383, 5016
 
 Pure slices first: coverage model #376 (merged), endpoint keys #382 (merged), discovery model #387 (merged), probe plan
 #390 (merged, PR #408, merge `ba27f158`). Then persistence: #377, #383 and #388. The server slices that edit
-`server/asm_agent.go` and `server/asm_active.go` (#378, #384, #389, #391) follow the #333 slices #334–#337, which change the same files. #380 and
-#381 (coverage-qualified diff) implement C1, C2 and C4. Acceptance is #393 (LLM disabled, replay determinism, crash
-and restart, zero out-of-scope dials, upgrade with preserved history, and the capacity evidence of C9).
+`server/asm_agent.go` and `server/asm_active.go` (#378, #384, #389, #391) follow the #333 slices #334–#337, which
+change the same files. #380 and #381 (coverage-qualified diff) implement C1, C2 and C4. Acceptance is #393 (LLM
+disabled, replay determinism, crash and restart, zero out-of-scope dials, upgrade with preserved history, and the
+capacity evidence of C9).
 
 ## 6. Consequences
 
