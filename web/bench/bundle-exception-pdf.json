@@ -1,0 +1,11 @@
+{
+  "schema": "ux-pdf-exception/1",
+  "version": 1,
+  "module": "web/src/lib/finding-report-pdf.worker.ts",
+  "entryMarker": "artex-pdf-export-entry/v1",
+  "limits": {
+    "exclusiveJsGzip": 768000,
+    "fontsDiskBytes": 524288
+  },
+  "approval": "Owner decision, issue #288 / PR #312 comment 'scoped exception to UX-025 / #288 approved'; refs #311"
+}
