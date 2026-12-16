@@ -732,7 +732,8 @@ func (c apiExportClaims) canonical(param string) apiCanonSchema {
 // export context added to its x-artex-inventory extension: the schedule, the selection, the coverage and the records left
 // out before the projection, with the parameters whose stored schema was withheld (export_omissions, entity
 // "parameter_schema": the parameter is in the document with an unknown schema; the projection's own losses stay in
-// omissions). The caller checked the origin is one of the selection.
+// omissions). export_omissions are those of this origin only (apiOriginOmissions, #536); the canonical
+// api_inventory.json keeps the selection's whole list. The caller checked the origin is one of the selection.
 func apiOpenAPIDocument(x apiInvSelected, originID string, claims apiExportClaims) ([]byte, error) {
 	if err := apiExportComplete(x); err != nil {
 		return nil, err
@@ -757,7 +758,7 @@ func apiOpenAPIDocument(x apiInvSelected, originID string, claims apiExportClaim
 	inv["schedule_id"] = x.schedule
 	inv["selection"] = selection
 	inv["coverage"] = x.coverage
-	inv["export_omissions"] = nonNil(x.omitted)
+	inv["export_omissions"] = apiOriginOmissions(x, originID)
 	inv["canonical_export"] = "api_inventory.json"
 	data, err := json.Marshal(doc)
 	if err != nil {
@@ -767,6 +768,60 @@ func apiOpenAPIDocument(x apiInvSelected, originID string, claims apiExportClaim
 		return nil, errAPIExportTooLarge
 	}
 	return data, nil
+}
+
+// apiOpenAPIOmission is an export omission of one origin's OpenAPI document. Scope is "selection" on an entry that cannot
+// be attributed to one origin that has a document (apiOriginOmissions), and absent otherwise.
+type apiOpenAPIOmission struct {
+	Entity string `json:"entity"`
+	ID     string `json:"id"`
+	Reason string `json:"reason"`
+	Scope  string `json:"scope,omitempty"`
+}
+
+// apiOriginOmissions are the omissions of the selection (x.omitted, in its order) that belong to originID, by the stored
+// links of the records they name: an "origin" entry is that origin; an "operation" or "operation_auth" entry is the
+// stored origin of the operation; a "parameter" or "parameter_schema" entry is the stored origin of the parameter's
+// operation. An entry whose origin is unknown (an operation stored without an origin, a parameter of such an operation or
+// of an operation that is not in the selection) or names an origin without a document (an origin left out of the
+// projection, so of no document) cannot be attributed to a document: it is in every origin's document, scope
+// "selection", never dropped. An entry of another documented origin is left out. A new list: x.omitted is unchanged.
+func apiOriginOmissions(x apiInvSelected, originID string) []apiOpenAPIOmission {
+	documented := map[string]bool{}
+	for _, o := range x.input.Origins {
+		documented[o.ID] = true
+	}
+	opOrigin := make(map[string]string, len(x.snap.Operations))
+	for _, o := range x.snap.Operations {
+		opOrigin[o.ID] = o.OriginID
+	}
+	paramOp := make(map[string]string, len(x.snap.Parameters))
+	for _, p := range x.snap.Parameters {
+		paramOp[p.ID] = p.OperationID
+	}
+	out := []apiOpenAPIOmission{}
+	for _, o := range x.omitted {
+		origin := ""
+		switch o.Entity {
+		case "origin":
+			origin = o.ID
+		case "operation", "operation_auth":
+			origin = opOrigin[o.ID]
+		case "parameter", "parameter_schema":
+			if op, ok := paramOp[o.ID]; ok {
+				origin = opOrigin[op]
+			}
+		}
+		e := apiOpenAPIOmission{Entity: o.Entity, ID: o.ID, Reason: o.Reason}
+		switch {
+		case origin == "" || !documented[origin]:
+			e.Scope = "selection"
+		case origin != originID:
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
 }
 
 // apiInvOpenAPIExport answers the OpenAPI 3.1 document of one origin of the selection: ?origin=<id>, which may be left out

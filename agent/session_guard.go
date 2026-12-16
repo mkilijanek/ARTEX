@@ -72,12 +72,21 @@ func newSession(ctx context.Context, opts agentcore.Options, info SessionInfo) (
 	// here, and the per-call check in guardHooks refuses it again by name.
 	info.Role = resolveRole(info)
 	{
-		kept, keptDeferred, dropped := applyCapabilityProfile(profileForRole(info.Role), opts.Tools, opts.DeferredTools)
+		profile := profileForRole(info.Role)
+		kept, keptDeferred, dropped := applyCapabilityProfile(profile, opts.Tools, opts.DeferredTools)
 		opts.Tools = kept
 		if opts.DeferredTools != nil {
 			opts.DeferredTools = keptDeferred
 		}
 		reportDroppedTools(info, info.Role, dropped)
+		// The SDK adds its background tools and web_search after this point, so the list filter never sees them; a
+		// role whose profile does not permit those classes must not be offered them either.
+		if !profile.permits(ClassBackground) {
+			opts.DisableBackgroundTasks = true
+		}
+		if !profile.permits(ClassWeb) {
+			opts.EnableWebSearch = false
+		}
 	}
 	if SandboxRequired() {
 		// The SDK's Monitor and TaskOutput/TaskStop/TaskList run bash -c on the Core host and

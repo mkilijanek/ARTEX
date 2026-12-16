@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -18,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/mkilijanek/Norma/agentcore"
@@ -81,6 +83,40 @@ func newLabTarget(t *testing.T, addr string, useTLS bool) *labTarget {
 	if err != nil {
 		t.Fatalf("lab listen %s: %v", addr, err)
 	}
+	return newLabTargetOn(t, ln, useTLS)
+}
+
+// newLabPair starts two plain labs on the same port, one on each address. The OS picks
+// the port on first and the listener is kept while second is bound. The two addresses
+// cannot be assigned one port atomically, so another listener may already hold it on
+// second: only that EADDRINUSE is retried, bounded at 20 tries. Any other error fails.
+func newLabPair(t *testing.T, first, second string) (*labTarget, *labTarget) {
+	t.Helper()
+	var lastErr error
+	for range 20 {
+		ln1, err := net.Listen("tcp", net.JoinHostPort(first, "0"))
+		if err != nil {
+			t.Fatalf("lab listen %s: %v", first, err)
+		}
+		_, port, _ := net.SplitHostPort(ln1.Addr().String())
+		ln2, err := net.Listen("tcp", net.JoinHostPort(second, port))
+		if err != nil {
+			ln1.Close()
+			if !errors.Is(err, syscall.EADDRINUSE) {
+				t.Fatalf("lab listen %s:%s: %v", second, port, err)
+			}
+			lastErr = err
+			continue
+		}
+		return newLabTargetOn(t, ln1, false), newLabTargetOn(t, ln2, false)
+	}
+	t.Fatalf("no common free port on %s and %s after 20 tries: %v", first, second, lastErr)
+	return nil, nil
+}
+
+// newLabTargetOn starts a lab on an already bound listener.
+func newLabTargetOn(t *testing.T, ln net.Listener, useTLS bool) *labTarget {
+	t.Helper()
 	lab := &labTarget{}
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(lab.serve))
 	srv.Listener = countingListener{ln, &lab.conns}

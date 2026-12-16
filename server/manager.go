@@ -1531,6 +1531,47 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 	return true, nil
 }
 
+// CompleteTaskIfGoalsMet is the fenced terminal "done" transition (#249): one
+// transaction locks the task row, re-reads the goal predicate and writes "done" only
+// if the task is not paused, deleted or terminal and its goals are complete (see
+// db/task_completion.go). The in-memory handle and lessons follow only a committed
+// win. taskStateMu is held from the transaction through the in-memory update, so a
+// goal writer that observed the committed "done" can wait for it with
+// awaitTaskStateWriters before reviving the task.
+func (m *Manager) CompleteTaskIfGoalsMet(ctx context.Context, id string, allowNoGoals bool) (pgdb.TaskCompletion, error) {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return pgdb.TaskCompletion{}, err
+	}
+	res, err := m.pg.CompleteTaskIfGoalsMet(ctx, n, allowNoGoals)
+	if err != nil || !res.Won {
+		return res, err
+	}
+	m.mu.Lock()
+	if t := m.tasks[id]; t != nil {
+		t.updateLifecycle(func(state *taskLifecycleState) {
+			state.Status = "done"
+			if state.CompletedAt == 0 {
+				state.CompletedAt = time.Now().Unix()
+			}
+		})
+	}
+	m.mu.Unlock()
+	m.extractLessons(n)
+	return res, nil
+}
+
+// awaitTaskStateWriters returns once no task-state write (in particular a fenced
+// completion) is between its database commit and its in-memory update. The empty
+// critical section is the barrier.
+func (m *Manager) awaitTaskStateWriters() {
+	m.taskStateMu.Lock()
+	//nolint:staticcheck // SA2001: intentionally empty critical section (barrier)
+	m.taskStateMu.Unlock()
+}
+
 // SetTaskStatus persists a task's lifecycle status (e.g. "done") and reflects it
 // on the in-memory handle so the derived DTO status shows it without a reload.
 func (m *Manager) SetTaskStatus(id, status string) error {
@@ -1959,28 +2000,31 @@ func (t *Task) NotifyHintFrom(origin string, texts []string) {
 
 // NotifyGoalDeleted records that the human deleted a goal (via overview goal management), then
 // wakes the planner so the next round spells out which goal was removed. The event
-// survives an early-returning terminal round (drain happens after the gate).
+// survives an early-returning terminal round (drain happens after the gate). The only
+// callers are the operator HTTP handlers, so the event is stamped as an operator action
+// (#248); the deleted text itself is framed as data regardless.
 func (t *Task) NotifyGoalDeleted(text string) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return
 	}
 	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "goal_deleted", Detail: text})
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "goal_deleted", Detail: text, Origin: pgdb.OriginOperator})
 	t.trigMu.Unlock()
 	t.Notify()
 }
 
 // NotifyGoalEdited records that the human edited a goal (via overview goal management), then wakes
 // the planner so the next round spells out the old→new change. The event survives an
-// early-returning terminal round (drain happens after the gate).
+// early-returning terminal round (drain happens after the gate). Operator HTTP handler
+// only, stamped as an operator action (#248); the old text is framed as data.
 func (t *Task) NotifyGoalEdited(oldText, newText string) {
 	oldText, newText = strings.TrimSpace(oldText), strings.TrimSpace(newText)
 	if newText == "" {
 		return
 	}
 	t.trigMu.Lock()
-	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "goal_edited", OldGoal: oldText, NewGoal: newText})
+	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "goal_edited", OldGoal: oldText, NewGoal: newText, Origin: pgdb.OriginOperator})
 	t.trigMu.Unlock()
 	t.Notify()
 }
@@ -1989,11 +2033,13 @@ func (t *Task) NotifyGoalEdited(oldText, newText string) {
 // wakes the planner so the next round spells out which intent was removed and why.
 // summary is the intent's text captured before deletion — needed for hard delete,
 // where the node is gone by the time the planner reads the trigger. Applies to both
-// soft (state='deleted') and hard (physical cascade) delete.
+// soft (state='deleted') and hard (physical cascade) delete. Its only caller is the
+// operator's intent "cancel" control, so the event is stamped as an operator action
+// (#248); the intent summary is framed as data.
 func (t *Task) NotifyCancelled(intentID int64, summary, reason string) {
 	if intentID > 0 {
 		t.trigMu.Lock()
-		t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "cancelled", IntentID: intentID, Summary: summary, Detail: reason})
+		t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "cancelled", IntentID: intentID, Summary: summary, Detail: reason, Origin: pgdb.OriginOperator})
 		t.trigMu.Unlock()
 	}
 	t.Notify()

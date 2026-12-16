@@ -1070,26 +1070,25 @@ var oaFlagKeywords = []struct {
 }
 
 // oaBoundKeywords maps a numeric schema keyword to the claim model's bound
-// constraint name; nonNeg bounds must be >= 0, positive ones > 0 (JSON Schema).
-var oaBoundKeywords = []struct {
-	key, name        string
-	nonNeg, positive bool
-}{
-	{"maxItems", "max_items", true, false}, {"maxLength", "max_length", true, false}, {"maxProperties", "max_properties", true, false},
-	{"maximum", "maximum", false, false}, {"minItems", "min_items", true, false}, {"minLength", "min_length", true, false},
-	{"minProperties", "min_properties", true, false}, {"minimum", "minimum", false, false}, {"multipleOf", "multiple_of", false, true},
+// constraint name; the JSON Schema range of each (apiSchemaBoundFloor) is the
+// claim model's.
+var oaBoundKeywords = []struct{ key, name string }{
+	{"maxItems", "max_items"}, {"maxLength", "max_length"}, {"maxProperties", "max_properties"},
+	{"maximum", "maximum"}, {"minItems", "min_items"}, {"minLength", "min_length"},
+	{"minProperties", "min_properties"}, {"minimum", "minimum"}, {"multipleOf", "multiple_of"},
 }
 
 // oaBound returns the claim spelling "name=N" of a declared bound, or false
 // when the value is not an integer literal the claim model accepts (a
-// fraction, an exponent, more than 9 digits, a negative length).
-func oaBound(name string, raw any, nonNeg, positive bool) (string, bool) {
+// fraction, an exponent, more than 9 digits, a value outside the keyword's
+// range such as a negative length or a multipleOf of 0).
+func oaBound(name string, raw any) (string, bool) {
 	num, ok := raw.(json.Number)
 	if !ok {
 		return "", false
 	}
 	v, err := strconv.ParseInt(num.String(), 10, 64)
-	if err != nil || (nonNeg && v < 0) || (positive && v <= 0) {
+	if err != nil {
 		return "", false
 	}
 	c := name + "=" + strconv.FormatInt(v, 10)
@@ -1146,7 +1145,7 @@ func oaSchemaAnnotations(m map[string]any, reasons map[string]bool, v31 bool) (s
 		if !has {
 			continue
 		}
-		c, ok := oaBound(k.name, raw, k.nonNeg, k.positive)
+		c, ok := oaBound(k.name, raw)
 		if !ok {
 			reasons["constraint_invalid"] = true
 			continue
@@ -1159,7 +1158,7 @@ func oaSchemaAnnotations(m map[string]any, reasons map[string]bool, v31 bool) (s
 			continue
 		}
 		if v31 {
-			c, ok := oaBound(ex.name, raw, false, false)
+			c, ok := oaBound(ex.name, raw)
 			if !ok {
 				reasons["constraint_invalid"] = true
 				continue

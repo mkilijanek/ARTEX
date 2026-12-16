@@ -170,7 +170,9 @@ func (e *detectionEngine) sweeper(ctx context.Context) {
 
 // runOne claims and executes one run. It reports whether it claimed one.
 func (e *detectionEngine) runOne(ctx context.Context) bool {
-	c, err := e.pg.ClaimFindingDetectionAuto(ctx, detectionAutoMax(e.pg), detectionAutoEnabled(e.pg))
+	// The claim reads the automatic settings itself, in the statement that picks the run: a switch-off just before
+	// the pick never starts an automatic run (issue 92).
+	c, err := e.pg.ClaimFindingDetectionBySettings(ctx, detectionAutoMax(e.pg), settingDetectionAuto, settingDetectionAutoAfterRetest)
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Printf("[detect] claim failed")

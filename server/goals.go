@@ -362,6 +362,10 @@ func (s *Server) reviveTask(t *Task) {
 	if t == nil {
 		return
 	}
+	// Goal writes are fenced on the task row (#249, db/task_completion.go): a goal that
+	// landed after a fenced "done" commit must see that "done" on the in-memory handle,
+	// or the admission's compare-and-commit on the stale status would refuse the revival.
+	s.m.awaitTaskStateWriters()
 	if _, err := s.admitTask(t, "resume"); err != nil {
 		log.Printf("[revive] task %s failed to revive: %v", t.ID, err)
 	}

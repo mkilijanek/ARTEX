@@ -387,3 +387,57 @@ func TestAPISchemaRefsSharedCyclicBounded(t *testing.T) {
 		t.Fatal("invalid start accepted")
 	}
 }
+
+// #530: a bound claim outside its JSON Schema range (a negative length, item or property count, a multipleOf not above
+// 0) is not a valid claim, so a reader of stored claims withholds it; the signed bounds take any integer.
+func TestAPISchemaBoundRanges(t *testing.T) {
+	cases := map[string]struct{ refused, accepted []string }{}
+	for _, name := range []string{"min_length", "max_length", "min_items", "max_items", "min_properties", "max_properties"} {
+		cases[name] = struct{ refused, accepted []string }{[]string{"-1", "-999999999"}, []string{"0", "1", "999999999"}}
+	}
+	cases["multiple_of"] = struct{ refused, accepted []string }{[]string{"0", "-1"}, []string{"1", "999999999"}}
+	for _, name := range []string{"minimum", "maximum", "exclusive_minimum", "exclusive_maximum"} {
+		cases[name] = struct{ refused, accepted []string }{nil, []string{"-999999999", "-1", "0", "1"}}
+	}
+	if len(cases) != len(apiSchemaBoundConstraints) {
+		t.Fatalf("%d bound names tested, the claim model has %d", len(cases), len(apiSchemaBoundConstraints))
+	}
+	id := apiSchemaID('a')
+	for name, c := range cases {
+		for _, bounds := range []struct {
+			list []string
+			want bool
+		}{{c.refused, false}, {c.accepted, true}} {
+			for _, b := range bounds.list {
+				v := name + "=" + b
+				if got := ValidAPISchemaClaim(docClaim(id, APISchemaKindConstraint, v, "spec-a", "a1", 0)); got != bounds.want {
+					t.Errorf("ValidAPISchemaClaim(%s) = %v", v, got)
+				}
+				if got := ValidAPISchemaClaimValue(APISchemaFactDocumented, APISchemaKindConstraint, v); got != bounds.want {
+					t.Errorf("ValidAPISchemaClaimValue(%s) = %v", v, got)
+				}
+			}
+		}
+	}
+}
+
+// #530: the importer and the claim model share one range rule. For every bound keyword the importer reads, a value it
+// accepts is a valid stored claim and a value it refuses is not, at and around each range edge.
+func TestAPISchemaBoundRangeMatchesImporter(t *testing.T) {
+	names := map[string]bool{"exclusive_minimum": true, "exclusive_maximum": true}
+	for _, k := range oaBoundKeywords {
+		names[k.name] = true
+	}
+	if len(names) != len(apiSchemaBoundConstraints) {
+		t.Fatalf("the importer reads %d bound names, the claim model has %d", len(names), len(apiSchemaBoundConstraints))
+	}
+	for name := range names {
+		for _, n := range []string{"-2", "-1", "0", "1", "2"} {
+			c, imported := oaBound(name, json.Number(n))
+			stored := ValidAPISchemaClaimValue(APISchemaFactDocumented, APISchemaKindConstraint, name+"="+n)
+			if c != name+"="+n || imported != stored {
+				t.Errorf("%s=%s: importer %q %v, stored claim %v", name, n, c, imported, stored)
+			}
+		}
+	}
+}

@@ -52,7 +52,7 @@ var taskBoundSessions = []SessionInfo{
 	{Kind: "planner"},
 	{Kind: "main", Role: RoleMain},
 	{Kind: "chat", Role: RoleRetest},
-	{Kind: "test-unclassified"}, // an unknown kind gets the restrictive default, never a wider one
+	// An unknown kind is not here: it holds no tool at all (capability_unclassified_test.go).
 }
 
 func TestCapabilityProfileDropsOrchestrationAndPlatformToolsFromTaskBoundRoles(t *testing.T) {
@@ -262,7 +262,6 @@ func TestCapabilityProfileTable(t *testing.T) {
 		{RoleMain, false, false, true, true, true, true, true, true},
 		{RoleRetest, false, false, true, true, true, true, true, true},
 		{RoleChat, true, true, true, true, true, true, true, true},
-		{RoleUnclassified, false, false, true, true, true, true, true, true},
 	}
 	sort.Slice(want, func(i, j int) bool { return want[i].role < want[j].role })
 	for _, w := range want {
@@ -275,6 +274,10 @@ func TestCapabilityProfileTable(t *testing.T) {
 		if got != w {
 			t.Errorf("role %s: got %+v, want %+v", w.role, got, w)
 		}
+	}
+	// a role the code does not define permits nothing (TestKnownRoleProfilesAreUnchanged checks every class)
+	if p := profileForRole(RoleUnclassified); len(p.permitted) != 0 {
+		t.Errorf("role %s permits %v, want nothing", RoleUnclassified, p.permitted)
 	}
 }
 

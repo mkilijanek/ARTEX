@@ -1074,6 +1074,42 @@ test("parseOpenAPIOmissions reads both lists, bounded, and never echoes a value 
     assert.equal(parseOpenAPIOmissions(bad), null);
 });
 
+// #536: an export omission not attributable to the document's origin carries scope "selection"; only that exact value
+// marks it, anything else is absent, and the projection's own list has no scope.
+test('parseOpenAPIOmissions marks only an export omission of scope exactly "selection"', () => {
+  const e = (scope) => ({
+    entity: "operation",
+    id: OP2,
+    reason: "origin_unknown",
+    ...(scope === undefined ? {} : { scope }),
+  });
+  const m = parseOpenAPIOmissions({
+    "x-artex-inventory": {
+      omissions: [{ id: OP1, reason: "x", scope: "selection" }],
+      export_omissions: [
+        e("selection"),
+        e(undefined),
+        e("origin"),
+        e("Selection"),
+        e(1),
+        e(true),
+        e(null),
+        e(["selection"]),
+      ],
+    },
+  });
+  const plain = { entity: "operation", id: OP2, reason: "origin_unknown" };
+  assert.deepEqual(m.exported.entries, [{ ...plain, selection: true }, ...Array(7).fill(plain)]);
+  assert.deepEqual(m.projection.entries, [{ entity: null, id: OP1, reason: "x" }]);
+  // A malformed entry stays unreadable; its scope does not make it readable.
+  assert.deepEqual(
+    parseOpenAPIOmissions({
+      "x-artex-inventory": { omissions: [], export_omissions: [{ id: "../x", scope: "selection" }] },
+    }).exported.entries,
+    [{ entity: OMISSION_UNREADABLE, id: OMISSION_UNREADABLE, reason: OMISSION_UNREADABLE, selection: true }],
+  );
+});
+
 // The x-artex-inventory of a document of scope s (the server echoes schedule_id, selection and origin_id).
 const scopedDoc = (s, extra = {}) => ({
   "x-artex-inventory": {

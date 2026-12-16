@@ -19,7 +19,8 @@
     "build:mock": "NEXT_PUBLIC_MOCK=1 NEXT_EXPORT=1 next build",
     "bench:ux": "node e2e/perf/run.mjs",
     "e2e:install": "playwright install chromium firefox",
-    "e2e:a11y": "playwright test"
+    "e2e:a11y": "playwright test",
+    "e2e:real-backend": "ARTEX_E2E_REAL_BACKEND=1 playwright test -c playwright.real-backend.config.ts"
   },
   "lint-staged": {
     "*.{js,ts,jsx,tsx}": [

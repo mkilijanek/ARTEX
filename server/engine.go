@@ -405,34 +405,67 @@ func (e *Engine) completionHolds(ctx context.Context, t *Task) bool {
 	return true
 }
 
-// persistDone writes the terminal "done" status and then re-reads the goal predicate.
-// completionHolds ran before the write; a goal added in between would otherwise leave a
-// finished task with an open goal (the add handler only revives a task that is already
-// terminal when it looks). If the goal set changed, the previous status is restored and
-// the planner is woken, so the new goal is judged. Reports whether the task is done.
+// errCompletionRefused is returned by the fenced completion writer when the
+// transaction committed nothing because the task or its goal set no longer allows
+// "done" (goal added or reopened, task paused, deleted or already terminal).
+var errCompletionRefused = errors.New("completion refused")
+
+// fencedDone returns the production writer for persistDone: the single-transaction,
+// task-row-fenced "done" transition (Manager.CompleteTaskIfGoalsMet). ctx is the
+// planner's execution context, so a pause that cancels it also aborts an uncommitted
+// completion.
+func (e *Engine) fencedDone(ctx context.Context) func(id, status string) error {
+	return func(id, status string) error {
+		if status != "done" {
+			return fmt.Errorf("fenced completion writes only \"done\", got %q", status)
+		}
+		res, err := e.m.CompleteTaskIfGoalsMet(ctx, id, false)
+		if err != nil {
+			return err
+		}
+		if !res.Won {
+			return fmt.Errorf("%w: code=%s open=%d total=%d", errCompletionRefused, res.Reason, res.Verdict.Open, res.Verdict.Total)
+		}
+		return nil
+	}
+}
+
+// persistDone writes the terminal "done" status through setStatus, which in
+// production is fencedDone: the goal predicate is re-read and "done" written in one
+// transaction holding the task row, which every goal write and pause/delete also
+// lock (db/task_completion.go). A goal added after completionHolds therefore either
+// makes the write refuse, or lands after "done" committed and revives the task
+// through the add/edit handler. Reports whether the task is done.
+//
+// Any failure or refusal is not completion (#249): no worker is cancelled, nothing
+// is restored (no compensating write can overwrite an operator pause/delete or a
+// concurrent revival) and the planner is not woken, so a retry happens on the next
+// regular planner round instead of in a tight loop. A goal writer wakes the planner
+// itself.
 func (e *Engine) persistDone(ctx context.Context, t *Task, setStatus func(id, status string) error) bool {
-	prev := t.lifecycleSnapshot().Status
 	if err := setStatus(t.ID, "done"); err != nil {
-		log.Printf("[planner] task %s failed to persist completion: %v", t.ID, err)
-		return true // unchanged behaviour: the round still judged the task complete
+		if errors.Is(err, errCompletionRefused) {
+			log.Printf("[planner] task %s completion refused at commit, not done: %v", t.ID, err)
+		} else {
+			log.Printf("[planner] task %s failed to persist completion, not done: %v", t.ID, err)
+		}
+		return false
 	}
-	v, err := t.Store.GoalCompletion(context.WithoutCancel(ctx))
-	if err == nil && v.Complete {
-		return true
+	return true
+}
+
+// finishGoalMet persists "done" and, only if persistDone reports the task done, cancels
+// the task's running workers. Reports whether the task is done.
+func (e *Engine) finishGoalMet(ctx context.Context, t *Task, setStatus func(id, status string) error) bool {
+	if !e.persistDone(ctx, t, setStatus) {
+		return false // not durably complete: no cancel
 	}
-	if err != nil {
-		log.Printf("[planner] task %s completion re-check failed: code=store_error", t.ID)
-	} else {
-		log.Printf("[planner] task %s completion withdrawn: code=%s open=%d total=%d", t.ID, v.Reason, v.Open, v.Total)
-	}
-	if prev == "" || prev == "done" {
-		prev = "running"
-	}
-	if err := setStatus(t.ID, prev); err != nil {
-		log.Printf("[planner] task %s failed to restore status %q: %v", t.ID, prev, err)
-	}
-	t.Notify()
-	return false
+	// Task judged complete → cancel the running workers at once: whatever their
+	// in-flight intents produce no longer matters. The next worker-loop pass claims
+	// nothing new at the terminal gate; the cancelled ones take the "task completed"
+	// branch in workerLoop and end up stopped (not blocked).
+	e.cancelExec(t.ID, agent.AbortGoalMet)
+	return true
 }
 
 // IsPaused reports whether a task is user-paused.
@@ -985,11 +1018,12 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		if open, err := t.Store.HasOpenGoal(); err == nil && !open {
 			t.drainTriggers() // discard accumulated done/finding triggers to avoid unbounded growth in long goalless sessions
 			if active, err := t.Store.HasActiveIntent(); err == nil && !active {
-				// Frontier drained and no running intents → settle. Use the Guarded variant for
-				// the CAS, to avoid stepping on concurrent pause/delete/timeout-settlement state transitions.
-				if won, err := e.m.SetTaskStatusGuarded(t.ID, "done"); err != nil {
+				// Frontier drained and no running intents → settle through the same task-row
+				// fence as goal completion (#249): it refuses a paused, deleted or terminal task
+				// and a goal added since HasOpenGoal, so no state transition is stepped on.
+				if res, err := e.m.CompleteTaskIfGoalsMet(ctx, t.ID, true); err != nil {
 					log.Printf("[goalless] task %s failed to settle into done: %v", t.ID, err)
-				} else if won {
+				} else if res.Won {
 					e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
 						Summary: "All goals have been met, the direct-injected intents have finished executing, and the task is over"})
 				}
@@ -1040,13 +1074,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		case met:
 			log.Printf("[planner] task %s judged all goals met: %s", t.ID, reason)
 			// All goals met → persist the task state as done (the frontend DTO shows this terminal state first).
-			if !e.persistDone(ectx, t, e.m.SetTaskStatus) {
-				break // a goal appeared while "done" was being written: not complete, no cancel
-			}
-			// Task judged complete → cancel the running workers at once: whatever their
-			// in-flight intents produce no longer matters. The next worker-loop pass claims
-			// nothing new at the terminal gate; the cancelled ones take the "task completed" branch below and end up stopped (not blocked).
-			e.cancelExec(t.ID, agent.AbortGoalMet)
+			e.finishGoalMet(ectx, t, e.fencedDone(ectx))
 		default:
 			log.Printf("[planner] task %s planning finished", t.ID)
 		}
