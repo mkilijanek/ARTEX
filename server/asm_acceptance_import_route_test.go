@@ -687,12 +687,17 @@ func TestASMAcceptanceImportRouteCriteria(t *testing.T) {
 			!slices.Contains(rels, asm.APIGraphEdge{From: item.ID, To: meta.ID, Kind: "contains"}) {
 			t.Errorf("schema route: %d items, %d relationships", len(items), len(rels))
 		}
-		// graph.json of the operation is bounded and answered.
-		var g struct {
-			Truncated bool `json:"truncated"`
-		}
+		// graph.json of the operation: not truncated, one node per record, and the cycle is a finite contains edge.
+		var g apiGraphExport
 		if err := json.Unmarshal(f.get(t, "/graph.json?operation="+tg.ID), &g); err != nil || g.Truncated {
-			t.Errorf("graph.json: %v truncated %v", err, g.Truncated)
+			t.Fatalf("graph.json: %v truncated %v", err, g.Truncated)
+		}
+		nodes := map[string]bool{}
+		for _, n := range g.Graph.Nodes {
+			nodes[n.ID] = true
+		}
+		if !nodes[left.ID] || !nodes[deep.ID] || !slices.Contains(g.Graph.Edges, asm.APIGraphEdge{From: tree.ID, To: left.ID, Kind: "contains"}) {
+			t.Errorf("graph.json: %d nodes, %d edges, left %v", len(g.Graph.Nodes), len(g.Graph.Edges), nodes[left.ID])
 		}
 		// OpenAPI: the nested tree is inlined without $ref; the cyclic record is a placeholder named in the omissions.
 		resp := asmADAt(t, paths, "/t", "get", "responses")
@@ -957,7 +962,8 @@ func TestASMAcceptanceImportRouteA10UnchangedSpec(t *testing.T) {
 	for _, c := range cc {
 		k, _ := c["kind"].(string)
 		kinds[k] = true
-		if c["parameter_id"] != addedID || k != "documented_changed" || len(c["removed"].([]any)) != 0 {
+		if c["parameter_id"] != addedID || k != "documented_changed" || len(c["removed"].([]any)) != 0 ||
+			c["revision_id"] != rid2 || c["source_id"] != srcs[0].ID || c["provenance_kind"] != "documented-imported" || c["fact_kind"] != "documented" {
 			t.Errorf("claim change %v", c)
 		}
 	}
