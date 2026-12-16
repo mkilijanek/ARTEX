@@ -238,14 +238,24 @@ type GoalCompletionVerdict struct {
 // statement (one snapshot, no page limit). A task with no goals is never complete:
 // absence of goals is not success, so it needs an operator decision.
 func (s *ExplorationStore) GoalCompletion(ctx context.Context) (GoalCompletionVerdict, error) {
+	return goalCompletion(ctx, s.db, s.expID)
+}
+
+// goalCompletionQuerier is satisfied by *DB and *sql.Tx, so the terminal transition
+// (CompleteTaskIfGoalsMet) evaluates the same predicate inside its own transaction.
+type goalCompletionQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func goalCompletion(ctx context.Context, q goalCompletionQuerier, expID int64) (GoalCompletionVerdict, error) {
 	var v GoalCompletionVerdict
-	err := s.db.QueryRowContext(ctx, `
+	err := q.QueryRowContext(ctx, `
 SELECT count(*),
        count(*) FILTER (WHERE g.state <> 'met'),
        count(*) FILTER (WHERE g.state = 'met' AND NOT EXISTS (
            SELECT 1 FROM exploration_edges e
            WHERE e.exploration_id=g.exploration_id AND e.dst_id=g.id AND e.rel=$2))
-FROM exploration_nodes g WHERE g.exploration_id=$1 AND g.kind=$3`, s.expID, RelProves, KindGoal).Scan(&v.Total, &v.Open, &v.MetWithoutProof)
+FROM exploration_nodes g WHERE g.exploration_id=$1 AND g.kind=$3`, expID, RelProves, KindGoal).Scan(&v.Total, &v.Open, &v.MetWithoutProof)
 	if err != nil {
 		return v, err
 	}
