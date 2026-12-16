@@ -922,19 +922,45 @@ func (d *DB) ClaimFindingDetectionCapped(ctx context.Context, autoCap int) (*Cla
 // finding's single active slot for ever. They end as an operator stop (end_code 'operator_stop'), which the retry
 // mode never repeats; manual runs are untouched. The claim itself also refuses automatic runs while autoAllowed is
 // false, so one enqueued between the stop and the pick is not started either (the next claim stops it).
+//
+// Here autoAllowed is the caller's own decision. The worker uses ClaimFindingDetectionBySettings, which reads the
+// settings inside the claim.
 func (d *DB) ClaimFindingDetectionAuto(ctx context.Context, autoCap int, autoAllowed bool) (*ClaimedDetection, error) {
-	if !autoAllowed {
+	return d.claimFindingDetection(ctx, autoCap, sql.NullBool{Bool: autoAllowed, Valid: true}, nil)
+}
+
+// ClaimFindingDetectionBySettings is ClaimFindingDetectionAuto with autoAllowed read from the settings table by the
+// claim's own statements: the automatic trigger is on when any of autoKeys is "true" or "1" (as GetBool reads it;
+// unset is off, and no key means off). The pick reads it in the statement that takes the run, after the claim lock
+// when autoCap > 0, so a switch-off after a caller's earlier read of the setting cannot start an automatic run
+// (issue 92).
+func (d *DB) ClaimFindingDetectionBySettings(ctx context.Context, autoCap int, autoKeys ...string) (*ClaimedDetection, error) {
+	if autoKeys == nil {
+		autoKeys = []string{}
+	}
+	return d.claimFindingDetection(ctx, autoCap, sql.NullBool{}, autoKeys)
+}
+
+// detectionAutoAllowedSQL is the switch of the automatic trigger inside a claim statement: the caller's value
+// (parameter b) when it gives one, otherwise whether any setting key of the text array parameter k is on.
+func detectionAutoAllowedSQL(b, k int) string {
+	return fmt.Sprintf(`COALESCE($%d::bool, EXISTS (SELECT 1 FROM settings WHERE key = ANY($%d::text[]) AND value IN ('true','1')))`, b, k)
+}
+
+func (d *DB) claimFindingDetection(ctx context.Context, autoCap int, autoAllowed sql.NullBool, autoKeys []string) (*ClaimedDetection, error) {
+	if !autoAllowed.Valid || !autoAllowed.Bool {
 		if _, err := d.ExecContext(ctx, `UPDATE finding_detections SET status='stopped', end_code='operator_stop',
 			error='Automatic detection was switched off.', finished_at=now()
-			WHERE status='pending' AND trigger_kind='auto' AND deleted_at IS NULL`); err != nil {
+			WHERE status='pending' AND trigger_kind='auto' AND deleted_at IS NULL
+			  AND NOT `+detectionAutoAllowedSQL(1, 2), autoAllowed, autoKeys); err != nil {
 			return nil, err
 		}
 	}
-	const claim = `UPDATE finding_detections
+	claim := `UPDATE finding_detections
 		SET status='running', started_at=COALESCE(started_at, now()), claimed_at=now(), attempts=attempts+1
 		WHERE id = (SELECT id FROM finding_detections
 		             WHERE path='engine' AND status='pending' AND (not_before IS NULL OR not_before <= now())
-		               AND ($2::bool OR trigger_kind <> 'auto')
+		               AND (` + detectionAutoAllowedSQL(2, 3) + ` OR trigger_kind <> 'auto')
 		               AND ($1::int <= 0 OR trigger_kind <> 'auto' OR
 		                    (SELECT count(*) FROM finding_detections r WHERE r.path='engine' AND r.trigger_kind='auto' AND r.status='running') < $1::int)
 		             ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
@@ -949,7 +975,7 @@ func (d *DB) ClaimFindingDetectionAuto(ctx context.Context, autoCap int, autoAll
 	c := &ClaimedDetection{}
 	var err error
 	if autoCap <= 0 {
-		err = d.QueryRowContext(ctx, claim, autoCap, autoAllowed).Scan(&c.ID, &c.FindingID, &c.Phase, &c.Snapshot, &c.Notes)
+		err = d.QueryRowContext(ctx, claim, autoCap, autoAllowed, autoKeys).Scan(&c.ID, &c.FindingID, &c.Phase, &c.Snapshot, &c.Notes)
 	} else {
 		var tx *sql.Tx
 		tx, err = d.BeginTx(ctx, nil)
@@ -960,7 +986,7 @@ func (d *DB) ClaimFindingDetectionAuto(ctx context.Context, autoCap int, autoAll
 		if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, detectionAutoClaimLock); err != nil {
 			return nil, err
 		}
-		if err = tx.QueryRowContext(ctx, claim, autoCap, autoAllowed).Scan(&c.ID, &c.FindingID, &c.Phase, &c.Snapshot, &c.Notes); err == nil {
+		if err = tx.QueryRowContext(ctx, claim, autoCap, autoAllowed, autoKeys).Scan(&c.ID, &c.FindingID, &c.Phase, &c.Snapshot, &c.Notes); err == nil {
 			err = tx.Commit()
 		}
 	}

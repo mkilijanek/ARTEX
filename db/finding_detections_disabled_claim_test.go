@@ -19,6 +19,14 @@ func (x *detLayer) claimAcross(autoCap int, autoAllowed bool, between func()) *C
 	if autoCap <= 0 {
 		x.t.Fatal("claimAcross needs a cap: only the capped claim takes the lock")
 	}
+	return x.claimAcrossBy(func(ctx context.Context) (*ClaimedDetection, error) {
+		return x.d.ClaimFindingDetectionAuto(ctx, autoCap, autoAllowed)
+	}, between)
+}
+
+// claimAcrossBy is claimAcross for any claim that takes the claim lock.
+func (x *detLayer) claimAcrossBy(claim func(context.Context) (*ClaimedDetection, error), between func()) *ClaimedDetection {
+	x.t.Helper()
 	ctx, cancel := context.WithTimeout(x.ctx, 30*time.Second)
 	defer cancel()
 	tx, err := x.d.BeginTx(ctx, nil)
@@ -35,7 +43,7 @@ func (x *detLayer) claimAcross(autoCap int, autoAllowed bool, between func()) *C
 	}
 	done := make(chan result, 1)
 	go func() {
-		c, err := x.d.ClaimFindingDetectionAuto(ctx, autoCap, autoAllowed)
+		c, err := claim(ctx)
 		done <- result{c, err}
 	}()
 	waitForAdvisoryWaiter(x.t, ctx, x.d, done)
