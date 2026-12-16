@@ -1,0 +1,113 @@
+name: asm-nightly
+
+# Nightly ASM checks that are not part of the per-PR ci workflow (#325 M6):
+#   1. fuzz: every existing Go fuzz target, bounded to 60 s each. A failing input is kept as a
+#      short-lived artifact so it can be reproduced with `go test -run <Fuzz>/<id>`.
+#   2. asm-race: the race detector on ./asm and the ASM/API-inventory selection of ./server,
+#      which the broad race step in ci.yml leaves out. It runs against its own postgres service
+#      and fails when the selection runs no tests (a mistyped pattern must not read as a pass).
+# Both start nightly only. Wall time and reliability are measured here before anything moves to
+# every PR. The existing ci.yml race step is unchanged.
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+  # Run on a PR only when this file changes, so a change to the workflow is exercised before merge.
+  pull_request:
+    paths:
+      - .github/workflows/asm-nightly.yml
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { pkg: ./asm, name: FuzzOfflineOpenAPIInvariants }
+          - { pkg: ./asm, name: FuzzNormalizeOfflineOpenAPI }
+          - { pkg: ./asm, name: FuzzParseScope }
+          - { pkg: ./report, name: FuzzCSV2_NoUnguardedFormulaStart }
+          - { pkg: ./signalsidecar, name: FuzzParseReceive }
+    env:
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Fuzz target exists
+        # A renamed or removed target must fail here, not fuzz nothing for 60 s.
+        run: |
+          set -euo pipefail
+          go test -list '^${{ matrix.target.name }}$' ${{ matrix.target.pkg }} | grep -qx '${{ matrix.target.name }}'
+      - name: Fuzz ${{ matrix.target.name }} (60 s)
+        run: go test -run '^$' -fuzz '^${{ matrix.target.name }}$' -fuzztime 60s ${{ matrix.target.pkg }}
+      - name: Keep the failing input
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-failure-${{ matrix.target.name }}
+          path: ${{ matrix.target.pkg }}/testdata/fuzz/${{ matrix.target.name }}/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  asm-race:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: artex
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: artextest_asmrace
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U artex"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ARTEX_PG_DSN: postgres://artex:testpass@localhost:5432/artextest_asmrace?sslmode=disable
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: go test -race ./asm/...
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -v ./asm/... 2>&1 | tee asm-race.log
+      - name: go test -race ./server (ASM and API inventory selection)
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -p 1 -timeout 60m -v ./server \
+            -run 'ASM|Asm|APIInventory|OpenAPI|Acceptance' 2>&1 | tee server-race.log
+      - name: The selection ran tests
+        # Fail when a pattern stops matching: "no tests to run" or too few top-level passes.
+        run: |
+          set -euo pipefail
+          for f in asm-race.log server-race.log; do
+            if grep -q 'no tests to run' "$f"; then echo "::error::$f: no tests to run"; exit 1; fi
+          done
+          n=$(grep -c '^--- PASS' server-race.log || true)
+          echo "server top-level tests passed: $n"
+          if [ "$n" -lt 250 ]; then echo "::error::only $n top-level ./server tests passed (expected at least 250 of the 310 selected)"; exit 1; fi
+          if grep -q '^--- FAIL\|WARNING: DATA RACE' asm-race.log server-race.log; then exit 1; fi
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asm-race-logs
+          path: |
+            asm-race.log
+            server-race.log
+          retention-days: 7
