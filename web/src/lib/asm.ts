@@ -164,8 +164,10 @@ export function scopeText(scope: unknown): string {
 }
 
 // formatWhen shows an instant of the API (RFC 3339) in the schedule's own IANA timezone, the one its cron and run window
-// use, and names the zone: "2026-12-09 13:00:00 (Europe/Warsaw)". Without a usable zone it shows UTC and says so, never the
-// browser's local time, so a run's times and the schedule's window read in one zone. The stored instant is not changed.
+// use, with the zone's UTC offset at that instant and the zone's name: "2026-12-09 13:00:00 +01:00 (Europe/Warsaw)". The
+// offset tells apart the two instants that share a wall-clock time on a DST fall-back day (#239 D14). Without a usable
+// zone it shows UTC and says so, never the browser's local time, so a run's times and the schedule's window read in one
+// zone. The stored instant is not changed.
 export function formatWhen(iso: string | null | undefined, timezone?: string | null): string {
   if (!iso) return "-";
   const d = new Date(iso);
@@ -182,7 +184,12 @@ export function formatWhen(iso: string | null | undefined, timezone?: string | n
       hourCycle: "h23",
     }).formatToParts(d);
     const p = (t: string) => parts.find((x) => x.type === t)?.value ?? "";
-    return `${p("year")}-${p("month")}-${p("day")} ${p("hour")}:${p("minute")}:${p("second")} (${zone})`;
+    // The zone's UTC offset at this instant: the wall clock read as if it were UTC, minus the instant (whole seconds).
+    const wall = Date.UTC(+p("year"), +p("month") - 1, +p("day"), +p("hour"), +p("minute"), +p("second"));
+    const minutes = Math.round((wall - Math.floor(d.getTime() / 1000) * 1000) / 60000);
+    const abs = Math.abs(minutes);
+    const offset = `${minutes < 0 ? "-" : "+"}${String(Math.floor(abs / 60)).padStart(2, "0")}:${String(abs % 60).padStart(2, "0")}`;
+    return `${p("year")}-${p("month")}-${p("day")} ${p("hour")}:${p("minute")}:${p("second")} ${offset} (${zone})`;
   };
   const zone = (timezone ?? "").trim();
   if (zone !== "" && zone.toLowerCase() !== "local") {

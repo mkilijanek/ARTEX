@@ -312,14 +312,46 @@ test("previewText and inventoryProblem", () => {
 
 test("formatWhen shows the schedule's zone, or UTC named, never the browser's", () => {
   const iso = "2026-12-09T12:00:00Z";
-  assert.equal(formatWhen(iso, "Europe/Warsaw"), "2026-12-09 13:00:00 (Europe/Warsaw)");
-  assert.equal(formatWhen("2026-07-09T12:00:00Z", "Europe/Warsaw"), "2026-07-09 14:00:00 (Europe/Warsaw)");
-  assert.equal(formatWhen(iso, "UTC"), "2026-12-09 12:00:00 (UTC)");
+  assert.equal(formatWhen(iso, "Europe/Warsaw"), "2026-12-09 13:00:00 +01:00 (Europe/Warsaw)");
+  assert.equal(formatWhen("2026-07-09T12:00:00Z", "Europe/Warsaw"), "2026-07-09 14:00:00 +02:00 (Europe/Warsaw)");
+  assert.equal(formatWhen(iso, "UTC"), "2026-12-09 12:00:00 +00:00 (UTC)");
   for (const tz of ["", "local", "Not/AZone", null, undefined]) {
-    assert.equal(formatWhen(iso, tz), "2026-12-09 12:00:00 (UTC)", String(tz));
+    assert.equal(formatWhen(iso, tz), "2026-12-09 12:00:00 +00:00 (UTC)", String(tz));
   }
   assert.equal(formatWhen(null, "UTC"), "-");
+  assert.equal(formatWhen(undefined, "Europe/Warsaw"), "-");
+  assert.equal(formatWhen("", "Europe/Warsaw"), "-");
   assert.equal(formatWhen("not a date", "UTC"), "not a date");
+  assert.equal(formatWhen("not a date", "Europe/Warsaw"), "not a date");
+});
+
+// #239 D14: on the autumn fall-back day 02:00-03:00 happens twice in Europe/Warsaw; the offset tells the two apart.
+test("formatWhen tells apart the repeated hour of a DST fall-back day by its offset", () => {
+  const first = formatWhen("2026-10-25T00:30:00Z", "Europe/Warsaw");
+  const second = formatWhen("2026-10-25T01:30:00Z", "Europe/Warsaw");
+  assert.equal(first, "2026-10-25 02:30:00 +02:00 (Europe/Warsaw)");
+  assert.equal(second, "2026-10-25 02:30:00 +01:00 (Europe/Warsaw)");
+  assert.notEqual(first, second);
+  assert.equal(formatWhen("2026-10-25T00:59:59Z", "Europe/Warsaw"), "2026-10-25 02:59:59 +02:00 (Europe/Warsaw)");
+  assert.equal(formatWhen("2026-10-25T01:00:00Z", "Europe/Warsaw"), "2026-10-25 02:00:00 +01:00 (Europe/Warsaw)");
+});
+
+// On the spring-forward day 02:00-03:00 does not exist in Europe/Warsaw: 01:59:59 +01:00 is followed by 03:00:00 +02:00.
+test("formatWhen follows the spring-forward gap with the new offset", () => {
+  assert.equal(formatWhen("2026-03-29T00:59:59Z", "Europe/Warsaw"), "2026-03-29 01:59:59 +01:00 (Europe/Warsaw)");
+  assert.equal(formatWhen("2026-03-29T01:00:00Z", "Europe/Warsaw"), "2026-03-29 03:00:00 +02:00 (Europe/Warsaw)");
+  assert.equal(formatWhen("2026-03-29T01:30:00Z", "Europe/Warsaw"), "2026-03-29 03:30:00 +02:00 (Europe/Warsaw)");
+});
+
+test("formatWhen shows UTC and zones without DST with their fixed offset", () => {
+  for (const iso of ["2026-03-29T01:30:00Z", "2026-10-25T00:30:00Z", "2026-10-25T01:30:00Z"]) {
+    assert.equal(formatWhen(iso, "UTC"), `${iso.slice(0, 10)} ${iso.slice(11, 19)} +00:00 (UTC)`);
+  }
+  assert.equal(formatWhen("2026-10-25T00:30:00Z", "Asia/Kolkata"), "2026-10-25 06:00:00 +05:30 (Asia/Kolkata)");
+  assert.equal(formatWhen("2026-07-09T12:00:00Z", "America/Phoenix"), "2026-07-09 05:00:00 -07:00 (America/Phoenix)");
+  assert.equal(formatWhen("2026-12-09T12:00:00Z", "America/Phoenix"), "2026-12-09 05:00:00 -07:00 (America/Phoenix)");
+  // Sub-second instants keep the whole-minute offset.
+  assert.equal(formatWhen("2026-12-09T12:00:00.999Z", "Asia/Kolkata"), "2026-12-09 17:30:00 +05:30 (Asia/Kolkata)");
 });
 
 // coverage.json (#379): the counts per outcome, overall and per check, in the fixed outcome order.

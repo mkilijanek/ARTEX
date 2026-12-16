@@ -112,7 +112,7 @@ test("an observation older than the schedule's cadence is labelled stale since, 
     .first()
     .click();
   await tree.getByRole("treeitem", { name: /^GET\s*\/status/ }).click();
-  await expect(detail.getByText("stale since 2026-12-02 02:12:00 (UTC)", { exact: true }).first()).toBeVisible();
+  await expect(detail.getByText("stale since 2026-12-02 02:12:00 +00:00 (UTC)", { exact: true }).first()).toBeVisible();
   await expect(detail).not.toContainText(/\bremoved\b/);
   await page.mouse.move(0, 0);
   const r = await new AxeBuilder({ page }).withTags(WCAG_TAGS).include('[aria-label="Operation detail"]').analyze();
