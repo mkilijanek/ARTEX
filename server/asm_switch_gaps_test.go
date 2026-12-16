@@ -265,7 +265,8 @@ func TestASMSwitchGapsCurrentMismatch(t *testing.T) {
 	}
 
 	t.Run("returning asset first_seen", func(t *testing.T) {
-		// Run 2, a week later: www comes back to a baseline it is not in (removed after its missed runs). Legacy stamps
+		// Run 2, a week later: www comes back to a baseline it is not in (the state after its removal; the removal path
+		// itself is not driven here, the baseline is given empty). Legacy stamps
 		// first_seen at the run's record time (the presence epoch); the projection keeps the schedule's first sighting.
 		a.clock.set(t1.Add(7 * 24 * time.Hour))
 		a.window = a.clock.Now().Add(3 * time.Hour)
