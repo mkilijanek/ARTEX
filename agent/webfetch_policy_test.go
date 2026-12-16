@@ -403,8 +403,7 @@ func TestWebFetchDialPinnedAgainstRebinding(t *testing.T) {
 		// The database host is resolved through the same injected resolver. Pin the DSN to an
 		// address literal so an ambient DSN on "localhost" (hosted CI) cannot use up an answer.
 		t.Setenv("ARTEX_PG_DSN", "postgres://artex:pw@10.77.0.9:5432/artex?sslmode=disable")
-		pinned := newLabTarget(t, "127.0.0.2:0", false)
-		trap := newLabTarget(t, "127.0.0.1:"+pinned.port, false)
+		pinned, trap := newLabPair(t, "127.0.0.2", "127.0.0.1")
 		res := newFakeResolver(map[string][]string{})
 		res.seq["localhost"] = [][]string{{"127.0.0.2"}, {"127.0.0.1"}}
 		setTestTargetPolicy(t, staticRules(nil, nil), testControlPlane("1", res), false)
