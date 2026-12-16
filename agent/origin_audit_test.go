@@ -524,6 +524,21 @@ func TestOriginAuditTriggerFraming(t *testing.T) {
 		}
 	}
 
+	// A burst about one intent frames its summary once, in one shared frame, not once per
+	// line (TestScnPlannerWakeStorm bounds the request size).
+	var burst []TriggerEvent
+	for range 20 {
+		burst = append(burst, TriggerEvent{Kind: "done", IntentID: intent}, TriggerEvent{Kind: "finding", IntentID: intent, Detail: markFind})
+	}
+	out := renderTriggers(ts, burst, newDataEnvelope("test"))
+	inside, outside := splitFrames(t, out, envNonce)
+	if n := strings.Count(inside, markSum); n != 1 || strings.Contains(outside, markSum) {
+		t.Errorf("burst: intent summary framed %d times (want 1) or outside a frame: %q", n, truncateForLog(out))
+	}
+	if n := strings.Count(out, dataOpenPrefix+envNonce+" field="+intentSummariesField+"]]"); n != 1 {
+		t.Errorf("burst: %d intent_summaries frames, want 1", n)
+	}
+
 	// Opt-out: byte-identical pre-envelope lines for every kind and origin.
 	plain, err := ts.AddIntent(map[string]any{"summary": "plain summary"}, 5, nil, "planner")
 	if err != nil {

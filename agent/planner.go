@@ -248,13 +248,43 @@ func triggerGoalText(text string, env *dataEnvelope) string {
 	return env.wrap("agent_goal", text)
 }
 
-// triggerIntentSummary frames an intent summary (planner-written text) as the overview
-// frames it (intentSummariesField, C15); nil env keeps the literal summary.
-func triggerIntentSummary(summary string, env *dataEnvelope) string {
-	if env == nil {
-		return summary
+// triggerIntentSummaries frames, once per round, the summaries (planner-written text)
+// of the intents the cancelled/done/finding lines name, as the overview frames them
+// (intentSummariesField, C15). One shared frame keyed by intent id keeps a burst of
+// lines about the same intent from repeating the summary and the frame markers per
+// line. A cancelled event's summary captured at deletion wins over the store lookup
+// (after a hard delete the node is gone). Empty when no line names an intent.
+func triggerIntentSummaries(ts *db.ExplorationStore, evs []TriggerEvent, env *dataEnvelope) string {
+	var ids []int64
+	sums := map[int64]string{}
+	for _, ev := range evs {
+		switch ev.Kind {
+		case "goal", "hint", "goal_deleted", "goal_edited":
+			continue
+		}
+		if _, seen := sums[ev.IntentID]; !seen {
+			ids = append(ids, ev.IntentID)
+			sums[ev.IntentID] = ""
+		}
+		if ev.Kind == "cancelled" && ev.Summary != "" {
+			sums[ev.IntentID] = ev.Summary
+		}
 	}
-	return env.wrap(intentSummariesField, summary)
+	if len(ids) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, id := range ids {
+		sm := sums[id]
+		if sm == "" {
+			sm = intentSummary(ts, id)
+		}
+		if i > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString(fmt.Sprintf("#%d: %s", id, sm))
+	}
+	return "\n- The intents named below were (summaries, by intent id):\n" + env.wrap(intentSummariesField, b.String())
 }
 
 // renderTriggers spells out the change(s) that fired this round: for a finished
@@ -270,6 +300,9 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent, env *dataEnvelo
 	}
 	var b strings.Builder
 	b.WriteString("\n\n[The actual changes that triggered this round (read here first, then decide whether to add directions)]:")
+	if env != nil {
+		b.WriteString(triggerIntentSummaries(ts, evs, env))
+	}
 	for _, ev := range evs {
 		switch ev.Kind {
 		case "goal":
@@ -300,24 +333,24 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent, env *dataEnvelo
 			}
 		case "finding":
 			if env != nil {
-				b.WriteString(fmt.Sprintf("\n- The worker of intent #%d reported a finding; the intent was:\n%s\nthe finding:\n%s", ev.IntentID, triggerIntentSummary(intentSummary(ts, ev.IntentID), env), env.wrap("finding", truncFinding(ev.Detail, findingTriggerRunes))))
+				b.WriteString(fmt.Sprintf("\n- The worker of intent #%d reported a finding:\n%s", ev.IntentID, env.wrap("finding", truncFinding(ev.Detail, findingTriggerRunes))))
 			} else {
 				b.WriteString(fmt.Sprintf("\n- The worker of intent #%d (%s) reported a finding: %s", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 			}
 		case "cancelled":
-			// For the intent content prefer the Summary captured at deletion time (after a real delete the node no longer exists, so intentSummary can't find it).
-			sm := ev.Summary
-			if sm == "" {
-				sm = intentSummary(ts, ev.IntentID)
-			}
 			if env == nil {
+				// For the intent content prefer the Summary captured at deletion time (after a real delete the node no longer exists, so intentSummary can't find it).
+				sm := ev.Summary
+				if sm == "" {
+					sm = intentSummary(ts, ev.IntentID)
+				}
 				b.WriteString(fmt.Sprintf("\n- Intent #%d was deleted by the user; the intent was: %s; the deletion reason: %s. The intent has been deleted (no longer executed); please re-plan accordingly.", ev.IntentID, sm, ev.Detail))
 			} else {
-				b.WriteString(fmt.Sprintf("\n- %s deleted intent #%d; the intent was:\n%s\nthe deletion reason: %s. The intent has been deleted (no longer executed); please re-plan accordingly.", triggerActor(ev.Origin, env), ev.IntentID, triggerIntentSummary(sm, env), triggerTexts([]string{ev.Detail}, ev.Origin, "deletion_reason", env)))
+				b.WriteString(fmt.Sprintf("\n- %s deleted intent #%d; the deletion reason: %s. The intent has been deleted (no longer executed); please re-plan accordingly.", triggerActor(ev.Origin, env), ev.IntentID, triggerTexts([]string{ev.Detail}, ev.Origin, "deletion_reason", env)))
 			}
 		default: // "done"
 			if env != nil {
-				b.WriteString(fmt.Sprintf("\n- The worker of intent #%d finished; the intent was:\n%s\noutput conclusion:\n%s", ev.IntentID, triggerIntentSummary(intentSummary(ts, ev.IntentID), env), env.wrap("worker_output", workerOutput(ts, ev.IntentID))))
+				b.WriteString(fmt.Sprintf("\n- The worker of intent #%d finished; output conclusion:\n%s", ev.IntentID, env.wrap("worker_output", workerOutput(ts, ev.IntentID))))
 			} else {
 				b.WriteString(fmt.Sprintf("\n- The worker of intent #%d (%s) finished; output conclusion: %s", ev.IntentID, intentSummary(ts, ev.IntentID), workerOutput(ts, ev.IntentID)))
 			}
