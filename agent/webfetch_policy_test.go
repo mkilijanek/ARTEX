@@ -653,8 +653,7 @@ func TestWebFetchResolvesNormalisedNameOnEveryPath(t *testing.T) {
 // Finding 3: an allow decision made by an IP/CIDR rule pins only the addresses that match
 // it. localhost resolves to a trap first and the allowed address second.
 func TestWebFetchIPAllowRuleDialsOnlyMatchingAddress(t *testing.T) {
-	allowed := newLabTarget(t, "127.0.0.2:0", false)
-	trap := newLabTarget(t, "127.0.0.1:"+allowed.port, false)
+	allowed, trap := newLabPair(t, "127.0.0.2", "127.0.0.1")
 	res := newFakeResolver(map[string][]string{"localhost": {"127.0.0.1", "127.0.0.2"}})
 	setTestTargetPolicy(t, staticRules(nil, []db.AssetInterceptRule{rule("cidr", "127.0.0.2/32")}), testControlPlane("1", res), false)
 	requireFetched(t, fetchURLs(t, policyRI, "", "http://localhost:"+allowed.port+"/ok")[0], "lab-ok")
