@@ -42,10 +42,13 @@ type rbeSchedule struct {
 	Timezone string
 	Seed     string
 	Enable   bool
+	// Retention is the schedule's stored retention_runs (0: the server's default). The prune below uses the stored
+	// value, as the runner does at a run's end (asm_run.go).
+	Retention int
 }
 
 var rbeSchedules = map[string]rbeSchedule{
-	"a": {Name: "rbe-a Warsaw daily", Cron: "15 3 * * *", Timezone: "Europe/Warsaw", Seed: "rbe-a.example", Enable: true},
+	"a": {Name: "rbe-a Warsaw daily", Cron: "15 3 * * *", Timezone: "Europe/Warsaw", Seed: "rbe-a.example", Enable: true, Retention: 6},
 	"b": {Name: "rbe-b New York weekdays", Cron: "30 22 * * 1-5", Timezone: "America/New_York", Seed: "rbe-b.example", Enable: true},
 	"c": {Name: "rbe-c Tokyo disabled", Cron: "0 6 * * 0", Timezone: "Asia/Tokyo", Seed: "rbe-c.example", Enable: false},
 }
@@ -104,8 +107,8 @@ func TestASMRealBackendBrowserFixture(t *testing.T) {
 	for _, key := range []string{"a", "b", "c"} {
 		sc := rbeSchedules[key]
 		body := fmt.Sprintf(`{"name":%q,"cron":%q,"timezone":%q,"window_start":"01:00","window_end":"05:00",`+
-			`"scope":{"seed_domains":[%q]},"limits":{"user_agent":"ASM-agent/1.0 (+mailto:soc@%s)"},"retention_runs":100}`,
-			sc.Name, sc.Cron, sc.Timezone, sc.Seed, sc.Seed)
+			`"scope":{"seed_domains":[%q]},"limits":{"user_agent":"ASM-agent/1.0 (+mailto:soc@%s)"},"retention_runs":%d}`,
+			sc.Name, sc.Cron, sc.Timezone, sc.Seed, sc.Seed, sc.Retention)
 		w := request(http.MethodPost, "/api/asm/schedules", body)
 		if w.Code != 201 {
 			t.Fatalf("create %s = %d %s", key, w.Code, w.Body)
@@ -341,8 +344,16 @@ func rbeSeedScheduleA(t *testing.T, ctx context.Context, pg *db.DB, sid int64, m
 	}
 	man.Runs["a_latest_partial"] = rbeStore(t, ctx, pg, sid, rbeRun{status: db.ASMRunPartial, stop: asm.CoverageMissing, started: at, result: &pr})
 
-	// Retention: keep the artifacts of the 6 newest runs (and the baseline's), as the scheduler's prune does.
-	if n, err := pg.PruneASMArtifacts(ctx, sid, 6, 3); err != nil || n == 0 {
+	// Retention: the prune the runner makes at a run's end, with the schedule's stored retention (6 runs, and the
+	// baseline's files).
+	sc, err := pg.GetASMSchedule(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sc.RetentionRuns != 6 {
+		t.Fatalf("schedule a stores retention_runs %d, want 6", sc.RetentionRuns)
+	}
+	if n, err := pg.PruneASMArtifacts(ctx, sid, sc.RetentionRuns, sc.ActionsLogRuns); err != nil || n == 0 {
 		t.Fatalf("prune = %d, %v", n, err)
 	}
 	for _, k := range []string{"a_filler_47", "a_filler_44"} {

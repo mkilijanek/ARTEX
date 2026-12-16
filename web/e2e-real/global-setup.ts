@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 
 // Global setup of the real-backend ASM scenario (playwright.real-backend.config.ts). Opt-in: it refuses to run unless
 // ARTEX_E2E_REAL_BACKEND=1. It
-//   1. starts postgres:16-alpine (the CI image) on an OS-assigned loopback port, unless ARTEX_E2E_PG_DSN names one;
+//   1. starts a fresh postgres:16-alpine container (the CI image) on an OS-assigned loopback port;
 //   2. builds the server package's test binary and runs only TestASMRealBackendBrowserFixture, which seeds the
 //      fixtures through the real persistence and serves the real handler plus the static export (out-fixture);
 //   3. hands the manifest path to the spec (ARTEX_E2E_REAL_MANIFEST) and returns the teardown that closes the
@@ -59,37 +59,35 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
   };
 
   try {
-    let dsn = process.env.ARTEX_E2E_PG_DSN ?? "";
-    if (!dsn) {
-      const pw = randomBytes(12).toString("hex");
-      container = `artex-rbe-${process.pid}-${randomBytes(3).toString("hex")}`;
-      sh("docker", [
-        "run",
-        "-d",
-        "--name",
-        container,
-        "-e",
-        "POSTGRES_USER=artex",
-        "-e",
-        `POSTGRES_PASSWORD=${pw}`,
-        "-e",
-        "POSTGRES_DB=artextest",
-        "-p",
-        "127.0.0.1::5432",
-        "postgres:16-alpine",
-      ]);
-      const port = sh("docker", ["port", container, "5432/tcp"]).split("\n")[0].split(":").pop();
-      // -h 127.0.0.1: the image's init server listens on the socket only, so this waits for the real one.
-      await waitFor("postgres", 90_000, () => {
-        try {
-          sh("docker", ["exec", container, "pg_isready", "-h", "127.0.0.1", "-U", "artex", "-d", "artextest"]);
-          return true;
-        } catch {
-          return false;
-        }
-      });
-      dsn = `postgres://artex:${pw}@127.0.0.1:${port}/artextest?sslmode=disable`;
-    }
+    // Always a fresh container: the fixture assumes an empty database (it never shares one with anything else).
+    const pw = randomBytes(12).toString("hex");
+    container = `artex-rbe-${process.pid}-${randomBytes(3).toString("hex")}`;
+    sh("docker", [
+      "run",
+      "-d",
+      "--name",
+      container,
+      "-e",
+      "POSTGRES_USER=artex",
+      "-e",
+      `POSTGRES_PASSWORD=${pw}`,
+      "-e",
+      "POSTGRES_DB=artextest",
+      "-p",
+      "127.0.0.1::5432",
+      "postgres:16-alpine",
+    ]);
+    const port = sh("docker", ["port", container, "5432/tcp"]).split("\n")[0].split(":").pop();
+    // -h 127.0.0.1: the image's init server listens on the socket only, so this waits for the real one.
+    await waitFor("postgres", 90_000, () => {
+      try {
+        sh("docker", ["exec", container, "pg_isready", "-h", "127.0.0.1", "-U", "artex", "-d", "artextest"]);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    const dsn = `postgres://artex:${pw}@127.0.0.1:${port}/artextest?sslmode=disable`;
 
     const bin = join(work, "rbe.test");
     sh("go", ["test", "-c", "-o", bin, "./server"], { cwd: repoDir, timeout: 900_000 });
