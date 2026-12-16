@@ -4,6 +4,38 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: export a finding's Detailed report as PDF or Markdown (#311, Refs #286)
+
+- Findings > finding > Overview > Detailed report has an **Export** menu next to Copy with **PDF (.pdf)** and **Markdown
+  (.md)**. Both files are named `[SEVERITY] finding-<id> - <title>.<ext>` (uppercase severity in literal brackets, stable id,
+  title = name, else vulnerability class, else "Uncategorized"; path separators, Windows reserved characters, controls,
+  bidi/zero-width characters and trailing dots/spaces are replaced or removed, the name is bounded to 200 UTF-8 bytes
+  without splitting a character, Unicode such as Polish letters is kept). An unknown severity or format is an explicit
+  error, never LOW. The name is only the `download` attribute of an anchor, never a path.
+- Markdown is the stored report byte for byte as UTF-8 (`text/markdown;charset=utf-8`, no BOM, no added header) and never
+  loads any PDF code. The PDF is generated in the browser, in a dedicated lazy Web Worker that starts only when PDF is
+  chosen, with the maintained library pdfmake 0.3.16 (MIT; pdfkit/fontkit inside) at an exact pinned version. The report
+  is mapped from the Markdown AST into a narrow data-only model (headings, paragraphs, lists, quotes, tables, literal code,
+  plain text) and only then into a whitelisted pdfmake definition: no report-supplied definition, HTML/CSS, URL, image,
+  SVG, remote font, link, action, attachment or script ever reaches the renderer; URL access and local file access are
+  denied and the http(s) protocol handlers are removed. Fonts are three fixed same-origin Geist files (SIL OFL 1.1,
+  403,388 bytes, recorded with source package, version, integrity and SHA-256 in `web/public/fonts/pdf/FONTS.json`,
+  reproducible with `node scripts/sync-pdf-fonts.mjs --check`), read with a streamed, capped, abortable fetch
+  (`redirect: "error"`, size and SHA-256 verified; PDF export requires HTTPS or localhost with Web Crypto, otherwise fails explicitly).
+- One 30 s deadline counts from the click and covers worker start, font download, parse, layout and serialisation; the
+  worker is terminated on timeout, cancel, unmount, another finding or account change, late or foreign replies are ignored
+  and nothing is downloaded for a stale context. Limits: 1 MiB UTF-8 input, 300 pages, Markdown node, table-cell and
+  layout-line caps, output size cap; every limit is an explicit error, nothing is clipped.
+- Fidelity: Markdown stays authoritative. Nothing is normalised or collapsed in code; tabs, repeated and leading spaces are
+  kept. Invisible, control, bidirectional, combining and unsupported characters (Arabic, Hebrew, CJK, ...) are written as a
+  highlighted `[U+XXXX]` once per occurrence and counted in a notice, so NFC and NFD stay distinguishable and no glyph
+  collapses in the text layer; full Unicode is NOT supported. Tables use a fixed-width grid only when every token fits,
+  otherwise a vertical "Column: value" layout (also for tall headers/rows); long tokens wrap, none is clipped.
+- The previous in-repo PDF engine is removed. PDF assets (worker, renderer, fonts) are requested only after choosing PDF;
+  the Playwright suite proves this in Chromium and Firefox with a server-side request log. Poppler and qpdf now validate
+  every PDF in CI (required, not optional). The size-budget exception for the lazy PDF payload is the owner decision
+  recorded in #288; the baseline was not changed.
+
 ### Added: bundle gate, scoped PDF export exception (Refs #288, Refs #311)
 
 - `web/scripts/bundle-size.mjs` gains an owner-approved, narrowly scoped exception for the PDF export module, configured in

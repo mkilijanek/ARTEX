@@ -147,6 +147,9 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - run: npm ci
       - run: npx tsc --noEmit
+      # Independent PDF validators are REQUIRED by `npm test` (issue #311): a missing tool fails the tests, nothing is skipped.
+      - name: Install the PDF validators (Poppler, qpdf)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils qpdf
       - run: npm test
       - run: npm run build:static
       # Bundle budget (issue #288): needs web/out, so it must run after build:static and cannot live in npm test.

@@ -49,6 +49,9 @@ jobs:
           key: playwright-${{ runner.os }}-${{ matrix.browser }}-${{ hashFiles('web/package-lock.json') }}
       - name: Install browser
         run: npx playwright install --with-deps ${{ matrix.browser }}
+      # REQUIRED by the finding report export spec (issue #311): Poppler and qpdf validate every downloaded PDF.
+      - name: Install the PDF validators (Poppler, qpdf)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils qpdf
       - name: Build the synthetic mock-mode export
         run: npm run build:static
       - name: Run the accessibility suite

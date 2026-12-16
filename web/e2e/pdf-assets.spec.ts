@@ -1,5 +1,7 @@
-import { expect, test, type BrowserContext, type Page } from "@playwright/test";
+import { type BrowserContext, expect, type Page, test } from "@playwright/test";
 
+import { createStaticServer } from "./static-server-lib.mjs";
+import type { AddressInfo } from "node:net";
 import { openAs } from "./support";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -12,12 +14,16 @@ import { pathToFileURL } from "node:url";
 
 // The Playwright runner loads specs as CommonJS and the gate is an ES module that uses import.meta, so it is imported
 // through a native dynamic import (the Function wrapper keeps the transpiler from rewriting it into require).
-type Classification = { active: boolean; notes: string[]; pdfJs: string[]; pdfFonts: string[] };
+type Classification = { active: boolean; notes: string[]; pdfJs: string[]; pdfFonts: string[]; reservedFonts: string[]; ordinaryWorkerJs: string[] };
 type Gate = {
   classify: (model: unknown, cfg: unknown) => Classification;
   collectBuild: (out?: string, next?: string, marker?: string | null) => unknown;
   loadException: () => { entryMarker: string } | null;
-  validateRequests: (cls: { pdfJs: string[]; pdfFonts: string[] }, requested: string[], opts?: { allowPdf?: boolean }) => string[];
+  validateRequests: (
+    cls: { pdfJs: string[]; pdfFonts: string[] },
+    requested: string[],
+    opts?: { allowPdf?: boolean },
+  ) => string[];
 };
 const nativeImport = new Function("u", "return import(u)") as (u: string) => Promise<Gate>;
 let gate: Gate;
@@ -44,9 +50,14 @@ async function idle(page: Page) {
   await page.waitForTimeout(1500); // idle/prefetch window: lazy assets must not be fetched speculatively either
 }
 
-test("positive control: the detector catches a synthetic PDF asset requested by the page", async ({ page, context }) => {
+test("positive control: the detector catches a synthetic PDF asset requested by the page", async ({
+  page,
+  context,
+}) => {
   const seen = record(context);
-  await context.route(`**/${SYNTHETIC}`, (route) => route.fulfill({ contentType: "text/javascript", body: "/* synthetic */" }));
+  await context.route(`**/${SYNTHETIC}`, (route) =>
+    route.fulfill({ contentType: "text/javascript", body: "/* synthetic */" }),
+  );
   await openAs(page, "/function/assets/");
   await page.evaluate((u) => fetch(u).then((r) => r.text()), `/${SYNTHETIC}`);
   const synthetic = { pdfJs: [SYNTHETIC], pdfFonts: [] as string[] };
@@ -54,7 +65,13 @@ test("positive control: the detector catches a synthetic PDF asset requested by 
   expect(validateRequests(synthetic, seen, { allowPdf: true })).toEqual([]);
 });
 
-const routes = ["/dashboard/", "/function/findings/", "/function/findings/detail/", "/function/assets/", "/system/settings/"];
+const routes = [
+  "/dashboard/",
+  "/function/findings/",
+  "/function/findings/detail/",
+  "/function/assets/",
+  "/system/settings/",
+];
 for (const route of routes) {
   test(`navigation and idle do not fetch PDF assets: ${route}`, async ({ page, context }) => {
     const seen = record(context);
@@ -78,11 +95,44 @@ test("opening the Export menu does not fetch PDF assets", async ({ page, context
   expect(validateRequests(real, seen)).toEqual([]);
 });
 
-// Wired up after #312 merges (not guessed here): the finding report Export menu from #311 gets two checks, with the
-// selectors and file names of that PR. (1) choosing Markdown downloads the .md file and `validateRequests(real, seen)`
-// stays empty; (2) choosing PDF is the only step that may request assets, so `validateRequests(real, seen, { allowPdf:
-// true })` is empty and every PDF request is a member of `real.pdfJs` / `real.pdfFonts` (no other same-origin asset).
-test("PDF choice loads only attributed PDF assets (needs #311 export on main)", async () => {
-  test.skip(real.pdfJs.length === 0, `no PDF module in this build (${real.notes.join("; ")}): wired up after #312 merges`);
-  test.fixme(true, "finding report export UI of #311 is not on main yet");
+// The finding report Export menu of #311: choosing Markdown (and opening the menu, and idling) requests no attributed PDF
+// asset; choosing PDF is the only step that does, and every attributed font and worker chunk is then really requested.
+test("PDF choice loads only attributed PDF assets", async ({ page }) => {
+  expect(real.active, real.notes.join("; ")).toBe(true);
+  expect(real.pdfJs.length).toBeGreaterThan(0);
+  expect(real.reservedFonts.length).toBe(3);
+  const served: string[] = [];
+  const server = createStaticServer(join(__dirname, "..", "out"), (p: string) => served.push(p));
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    await openAs(page, origin + "/function/findings/detail/?id=f-4");
+    await page.getByRole("button", { name: "Export", exact: true }).click();
+    await expect(page.getByRole("menuitem", { name: "PDF (.pdf)" })).toBeVisible();
+    await idle(page);
+    expect(validateRequests(real, served)).toEqual([]);
+    const md = page.waitForEvent("download");
+    await page.getByRole("menuitem", { name: "Markdown (.md)" }).click();
+    await md;
+    await idle(page);
+    expect(validateRequests(real, served)).toEqual([]);
+
+    await page.getByRole("button", { name: "Export", exact: true }).click();
+    const before = new Set(served);
+    const pdf = page.waitForEvent("download");
+    const workers: string[] = [];
+    page.on("worker", (w) => workers.push(new URL(w.url()).pathname.replace(/^\//, "")));
+    await page.getByRole("menuitem", { name: "PDF (.pdf)" }).click();
+    await pdf;
+    const delta = new Set(served.filter((p) => !before.has(p)).map((p) => p.replace(/^\//, "")));
+    const allowed = new Set([...real.pdfJs, ...real.pdfFonts, ...real.reservedFonts, ...real.ordinaryWorkerJs]);
+    const assets = [...delta].filter((p) => /\.(?:js|mjs|cjs|ttf|otf|woff2?)$/.test(p));
+    expect(assets.filter((p) => !allowed.has(p)), "unclassified PDF-choice assets").toEqual([]);
+    for (const f of real.reservedFonts) expect(delta.has(f), `font ${f} requested`).toBe(true);
+    expect(workers.length).toBe(1);
+    expect(allowed.has(workers[0]), "worker bootstrap accounted for").toBe(true);
+    expect(real.pdfJs.some((f) => delta.has(f)), "attributed PDF JS actually requested").toBe(true);
+  } finally {
+    await new Promise<void>((ok) => server.close(() => ok()));
+  }
 });

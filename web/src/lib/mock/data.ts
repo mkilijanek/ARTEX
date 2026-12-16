@@ -596,6 +596,42 @@ function assetRef(id: number): FindingAsset {
   };
 }
 
+// Synthetic report for the single finding export fixtures f-4 and f-7 (issue #311): Polish text, a table, code, a long URL and
+// enough sections to span several PDF pages. No real data.
+const exportFixtureReport = [
+  "## Podsumowanie",
+  "",
+  "Zażółć gęślą jaźń. ZAŻÓŁĆ GĘŚLĄ JAŹŃ. Pchnąć w tę łódź jeża lub ośm skrzyń fig. Raport **syntetyczny** z `kodem` w linii.",
+  "",
+  "| Parametr | Wartość | Uwagi |",
+  "|---|:-:|--:|",
+  "| `q` | zażółć | wstrzyknięcie w parametrze wyszukiwania |",
+  "| `X-Forwarded-For` | 127.0.0.1 | nagłówek zaufany bez weryfikacji |",
+  "",
+  "Pełny adres: https://www.acme.example/szukaj?q=" + "zażółć-gęślą-jaźń-".repeat(14) + "&strona=1",
+  "",
+  "```http",
+  "GET /szukaj?q=zażółć%27%20OR%201=1-- HTTP/1.1",
+  "Host: www.acme.example",
+  "X-Long-Header: " + "ąęśćżźńół".repeat(24),
+  "```",
+  "",
+  "<script>alert('not executed')</script>",
+  "",
+  ...Array.from({ length: 28 }, (_, i) =>
+    [
+      `## Krok ${i + 1}`,
+      "",
+      `Opis kroku ${i + 1}: zażółć gęślą jaźń, analityk potwierdza wpływ na poufność i integralność danych. ` +
+        "Zalecenie: parametryzowane zapytania, ograniczenie uprawnień konta bazy oraz monitorowanie błędów.",
+      "",
+      "- sprawdzenie odpowiedzi serwera",
+      "- porównanie z żądaniem bazowym",
+      "",
+    ].join("\n"),
+  ),
+].join("\n");
+
 // ── Findings ─────────────────────────────────────────────────────────────────
 export const findings: Finding[] = [
   {
@@ -648,6 +684,8 @@ export const findings: Finding[] = [
     assets: [assetRef(18)],
     vulnclass: "Reflected XSS",
     severity: "medium",
+    name: "Wstrzyknięcie SQL w wyszukiwarce – zażółć gęślą jaźń",
+    report: exportFixtureReport,
     status: "pending",
     ticket_id: "",
     summary: "Search page does not escape the q parameter; reflected XSS",
@@ -688,6 +726,9 @@ export const findings: Finding[] = [
     assets: [assetRef(17)],
     vulnclass: "Open Redirect",
     severity: "low",
+    name: '../..\\Windows/<script>:"x"|?*\u0001 hostile title.  ',
+    report: "## Krótki raport\n\nZażółć gęślą jaźń. Stale fixture.\n",
+    report_stale: true,
     status: "pending",
     ticket_id: "",
     summary: "The next parameter after login allows arbitrary redirects",
