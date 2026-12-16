@@ -51,6 +51,8 @@ var rbeSchedules = map[string]rbeSchedule{
 	"a": {Name: "rbe-a Warsaw daily", Cron: "15 3 * * *", Timezone: "Europe/Warsaw", Seed: "rbe-a.example", Enable: true, Retention: 6},
 	"b": {Name: "rbe-b New York weekdays", Cron: "30 22 * * 1-5", Timezone: "America/New_York", Seed: "rbe-b.example", Enable: true},
 	"c": {Name: "rbe-c Tokyo disabled", Cron: "0 6 * * 0", Timezone: "Asia/Tokyo", Seed: "rbe-c.example", Enable: false},
+	// d holds the OpenAPI omission fixtures of #512 (asm_real_backend_e2e_512_test.go) and nothing else.
+	"d": {Name: "rbe-d OpenAPI omissions", Cron: "0 4 * * *", Timezone: "UTC", Seed: "rbe-d.example", Enable: false},
 }
 
 // rbeObservation is one observed API operation of a schedule with its qualifying observation time and the label the
@@ -77,6 +79,7 @@ type rbeManifest struct {
 	RunCounts    map[string]int            `json:"run_counts"`
 	Observations []rbeObservation          `json:"observations"`
 	Meta         map[string]rbeScheduleOut `json:"meta"`
+	Omissions    *rbeOmissionFixture       `json:"omissions"`
 }
 
 type rbeScheduleOut struct {
@@ -104,7 +107,7 @@ func TestASMRealBackendBrowserFixture(t *testing.T) {
 		Meta: map[string]rbeScheduleOut{}}
 
 	// Schedules: created through the API (always disabled), a and b enabled through the API with their authorisation.
-	for _, key := range []string{"a", "b", "c"} {
+	for _, key := range []string{"a", "b", "c", "d"} {
 		sc := rbeSchedules[key]
 		body := fmt.Sprintf(`{"name":%q,"cron":%q,"timezone":%q,"window_start":"01:00","window_end":"05:00",`+
 			`"scope":{"seed_domains":[%q]},"limits":{"user_agent":"ASM-agent/1.0 (+mailto:soc@%s)"},"retention_runs":%d}`,
@@ -131,6 +134,7 @@ func TestASMRealBackendBrowserFixture(t *testing.T) {
 	rbeSeedScheduleA(t, ctx, pg, man.Schedules["a"], &man)
 	rbeSeedScheduleB(t, ctx, pg, man.Schedules["b"], &man)
 	man.Observations = rbeSeedObservations(t, ctx, pg, man.Schedules)
+	man.Omissions = rbeSeedOmissions(t, ctx, pg, man.Schedules["d"], request)
 
 	admin, err := pg.AdminUser(ctx)
 	if err != nil {
