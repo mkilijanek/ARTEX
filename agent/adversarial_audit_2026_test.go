@@ -39,8 +39,9 @@ func TestFindingTriggerDetailIsCapped(t *testing.T) {
 	if !strings.Contains(got, "benign head") || !strings.Contains(got, "truncated; full text via list_findings") {
 		t.Errorf("the capped summary lost its head or its truncation notice: %q", truncateForLog(got))
 	}
-	if opens, closes := strings.Count(got, dataOpenPrefix+envNonce+" field=finding]]"), strings.Count(got, dataClosePrefix+envNonce+"]]"); opens != 1 || closes != 1 {
-		t.Errorf("want one finding frame, got %d opens and %d closes", opens, closes)
+	// One finding frame plus, since #248 PR 2, one frame for the intent summary.
+	if fields, closes := frameFields(got, envNonce), strings.Count(got, dataClosePrefix+envNonce+"]]"); len(fields) != 2 || fields[0] != intentSummariesField || fields[1] != "finding" || closes != 2 {
+		t.Errorf("want an intent_summaries frame then one finding frame, got fields %v and %d closes", fields, closes)
 	}
 	if r := []rune(got); len(r) > findingTriggerRunes+1500 {
 		t.Errorf("trigger text is %d runes, the cap did not bound it", len(r))
