@@ -183,14 +183,15 @@ test("#512 the omission list shown is the server's x-artex-inventory for the sam
     { entity: "parameter_schema", id: F.params.q, reason: "schema_claim_invalid" },
   ]);
 
-  // Whole schedule at o2: the projection lists nothing, and only then does the view say "None listed." (Its
-  // export_omissions are the selection's, see the expected failure below.)
+  // Whole schedule at o2: neither list names anything, and only then does the view say "None listed." (The withheld
+  // schema is o1's, so it is not in o2's export_omissions, #536.)
   const o2 = await loadAndCompare(page, request, originRow("o2"), {
     sel: {},
     origin: "o2",
     label: scopeLabel("whole schedule", "o2"),
   });
   expect(o2.doc["x-artex-inventory"].omissions).toEqual([]);
+  expect(o2.doc["x-artex-inventory"].export_omissions).toEqual([]);
 
   // One operation: GET /deep has the cut records and not the withheld schema; GET /things the reverse.
   await selectOperation(page, "o1", "/deep");
@@ -219,12 +220,6 @@ test("#512 the omission list shown is the server's x-artex-inventory for the sam
 });
 
 test("#512 an origin's OpenAPI document lists only the export omissions of that origin", async ({ page, request }) => {
-  test.fail(
-    true,
-    "#512: x-artex-inventory.export_omissions of openapi.json is the whole selection's list (x.omitted), not the " +
-      "origin's: the o2 document, and so its omission panel, names the withheld schema of a parameter that exists only " +
-      "on o1. Server-side scoping defect or contract question; reported, not fixed in this test-only change.",
-  );
   const o2 = JSON.parse(await apiGet(request, `${BASE}/openapi.json?origin=${F.origins.o2.id}`)) as OpenAPIDoc;
   // The o2 document holds no operation of o1, so nothing of o1 can have been withheld from it.
   expect(JSON.stringify(o2.paths ?? {})).not.toContain(F.ops.things);
