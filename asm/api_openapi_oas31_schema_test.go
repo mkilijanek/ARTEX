@@ -436,29 +436,52 @@ func oas31Cases() []oas31Case {
 			}
 		},
 	}, {
-		// Export defect found by this validation, not fixed here: a bound the claim model admits (apiSchemaBound takes any
-		// integer of up to 9 digits, a negative one included, for every bound name) but JSON Schema forbids for its
-		// keyword: a negative minLength/maxLength/minItems/maxItems/minProperties/maxProperties, or a multipleOf that is
-		// not above 0. The importer never produces one (oaBound), but ValidAPISchemaClaim, the aggregation and so the
-		// export's withholding of invalid claims accept it, and apiOpenAPISchema emits it as the keyword.
-		name: "a model-valid bound outside its JSON Schema range",
+		// #530 (found by this validation, #325 M1): a bound outside its JSON Schema range (a negative length or count, a
+		// multipleOf not above 0) is not a valid claim. The aggregation refuses it, and a reader of stored claims withholds
+		// every claim of its parameter (server apiWithholdInvalidClaims, mirrored here), so the export never emits it; a
+		// sibling with in-range edges (0 for a length, 1 for multipleOf) keeps its keywords.
+		name: "a bound outside its JSON Schema range is withheld, its valid sibling exported",
 		build: func(t *testing.T) (APIOpenAPIProjection, map[string]any) {
 			f, get, _ := newAPINestedFixture(t)
 			root := f.body(get, "response", "200")
-			f.doc(root, APISchemaKindType, "string", APISchemaKindConstraint, "min_length=-1", APISchemaKindConstraint, "multiple_of=0")
+			bad, good := f.body(get, "response", "200", prop("bad")), f.body(get, "response", "200", prop("good"))
+			f.doc(root, APISchemaKindType, "object")
+			f.doc(bad, APISchemaKindType, "string", APISchemaKindConstraint, "min_length=-1", APISchemaKindConstraint, "multiple_of=0")
+			f.doc(good, APISchemaKindType, "string", APISchemaKindConstraint, "min_length=0", APISchemaKindConstraint, "max_length=0",
+				APISchemaKindConstraint, "multiple_of=1", APISchemaKindConstraint, "min_items=0")
+			if _, err := AggregateAPISchemaClaims(f.claims); err == nil {
+				t.Fatal("the aggregation accepted out-of-range bounds")
+			}
+			withheld := map[string]bool{}
+			for _, c := range f.claims {
+				if !ValidAPISchemaClaim(c) {
+					withheld[c.ParameterID] = true
+				}
+			}
+			if len(withheld) != 1 || !withheld[bad] {
+				t.Fatalf("withheld parameters %v, want only %s", withheld, bad)
+			}
+			kept := f.claims[:0]
+			for _, c := range f.claims {
+				if !withheld[c.ParameterID] {
+					kept = append(kept, c)
+				}
+			}
+			f.claims = kept
 			return f.project(apiOpenAPIDefaultNestedBounds())
 		},
 		check: func(t *testing.T, _ APIOpenAPIProjection, doc map[string]any) {
-			s := oas31At(t, doc, respSchema...).(map[string]any)
-			if fmt.Sprint(s["minLength"], s["multipleOf"]) != "-1 0" {
-				t.Errorf("schema %v", s)
+			props := oas31At(t, doc, append(respSchema, "properties")...).(map[string]any)
+			bad, good := props["bad"].(map[string]any), props["good"].(map[string]any)
+			for _, k := range []string{"type", "minLength", "multipleOf"} {
+				if _, has := bad[k]; has {
+					t.Errorf("the withheld field kept %s: %v", k, bad)
+				}
+			}
+			if fmt.Sprint(good["minLength"], good["maxLength"], good["multipleOf"], good["minItems"]) != "0 0 1 0" {
+				t.Errorf("the valid sibling %v", good)
 			}
 		},
-		expectFail: &oas31ExpectedFailure{issue: "#325 M1 finding, #512 class: claim-model bounds outside the JSON Schema keyword range",
-			locations: []string{
-				"/paths/~1items/get/responses/200/content/application~1json/schema/minLength",
-				"/paths/~1items/get/responses/200/content/application~1json/schema/multipleOf",
-			}},
 	}}
 }
 

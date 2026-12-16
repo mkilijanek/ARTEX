@@ -4,6 +4,7 @@ import (
 	"errors"
 	"mime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -77,6 +78,14 @@ var (
 		"min_length": true, "max_length": true, "min_items": true, "max_items": true,
 		"min_properties": true, "max_properties": true, "minimum": true, "maximum": true,
 		"exclusive_minimum": true, "exclusive_maximum": true, "multiple_of": true,
+	}
+	// The least value JSON Schema allows for a bound constraint: a length, item
+	// or property count is >= 0, multipleOf is > 0. A bound not listed takes any
+	// integer. The importer (oaBound) and the reader of stored claims
+	// (ValidAPISchemaClaim) both apply it through validAPISchemaConstraint (#530).
+	apiSchemaBoundFloor = map[string]int{
+		"min_length": 0, "max_length": 0, "min_items": 0, "max_items": 0,
+		"min_properties": 0, "max_properties": 0, "multiple_of": 1,
 	}
 	// Presence-only constraint flags. Pattern, enum and default contents are
 	// never stored: only the fact that the specification declares one.
@@ -174,7 +183,15 @@ func validAPISchemaConstraint(v string) bool {
 	if apiSchemaFlagConstraints[name] {
 		return !hasBound
 	}
-	return apiSchemaBoundConstraints[name] && hasBound && apiSchemaBound(bound)
+	if !apiSchemaBoundConstraints[name] || !hasBound || !apiSchemaBound(bound) {
+		return false
+	}
+	floor, ranged := apiSchemaBoundFloor[name]
+	if !ranged {
+		return true
+	}
+	n, err := strconv.Atoi(bound) // apiSchemaBound: at most 9 digits
+	return err == nil && n >= floor
 }
 
 func validAPISchemaMediaPart(s string) bool {
