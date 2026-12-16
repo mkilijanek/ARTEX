@@ -39,7 +39,7 @@ const (
 	RoleMain         Role = "main"         // the per-task main agent
 	RoleChat         Role = "chat"         // an operator conversation with an ordinary agent (auto, pentest, custom agents)
 	RoleRetest       Role = "retest"       // the finding retest conversation
-	RoleUnclassified Role = "unclassified" // a session kind the guard does not know: the restrictive default
+	RoleUnclassified Role = "unclassified" // a session kind the guard does not know: no tools at all
 )
 
 // ToolClass groups tools by what they can reach.
@@ -68,7 +68,7 @@ var toolClassByName = map[string]ToolClass{
 
 	"Read": ClassFile, "Write": ClassFile, "Edit": ClassFile, "MultiEdit": ClassFile, "LS": ClassFile, "Glob": ClassFile, "Grep": ClassFile,
 
-	"WebFetch": ClassWeb, "WebSearch": ClassWeb,
+	"WebFetch": ClassWeb, "WebSearch": ClassWeb, "web_search": ClassWeb, // web_search is the SDK's tool name (EnableWebSearch)
 
 	// server/orchestration.go: orchestrationTools
 	"list_tasks": ClassOrchestration, "list_llm_profiles": ClassOrchestration, "spawn_task": ClassOrchestration,
@@ -128,7 +128,15 @@ func (p capabilityProfile) permitsName(name string) bool { return p.permits(Tool
 // and is a decision for the owner (ADR 0016 Q7, Q8); in `required` mode the shell already runs in the task's guest and
 // the background tools are dropped by the guard. What a profile does close is the part no role needs by configuration:
 // cross-task and platform-changing tools are an operator-conversation capability only.
+//
+// A role the code does not define (RoleUnclassified, or any other explicit Role value) fails closed: it permits no
+// class, so such a session holds no tool and every call is refused.
 func profileForRole(r Role) capabilityProfile {
+	switch r {
+	case RoleWorker, RolePlanner, RoleMain, RoleRetest, RoleChat:
+	default:
+		return capabilityProfile{role: r, permitted: map[ToolClass]bool{}}
+	}
 	permitted := map[ToolClass]bool{
 		ClassShell: true, ClassBackground: true, ClassFile: true, ClassInteractive: true, ClassWeb: true,
 		ClassOperatorIO: true, ClassFindingRead: true, ClassOther: true,
@@ -141,7 +149,7 @@ func profileForRole(r Role) capabilityProfile {
 }
 
 // resolveRole returns the role of a session. An explicit Role set by the code that builds the session wins; otherwise
-// the role follows the kind. An unknown kind is RoleUnclassified, which gets the restrictive profile.
+// the role follows the kind. An unknown kind is RoleUnclassified, which, like an unknown explicit Role, holds no tool.
 func resolveRole(info SessionInfo) Role {
 	if info.Role != "" {
 		return info.Role
