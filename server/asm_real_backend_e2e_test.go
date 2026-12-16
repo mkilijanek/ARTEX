@@ -455,5 +455,6 @@ func rbeStaleness(t *testing.T, sc rbeSchedule, seen time.Time) (string, string)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return "stale", "stale since " + seen.Add(period).In(loc).Format("2006-01-02 15:04:05") + " (" + sc.Timezone + ")"
+	// formatWhen (#531) writes the zone's UTC offset at that instant ("+01:00", "+00:00"), never "Z".
+	return "stale", "stale since " + seen.Add(period).In(loc).Format("2006-01-02 15:04:05 -07:00") + " (" + sc.Timezone + ")"
 }

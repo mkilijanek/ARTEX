@@ -551,6 +551,12 @@ function OmissionList({ title, list }: { title: string; list: OpenAPIOmissionLis
             <li key={i} className="break-all font-mono">
               {e.reason}
               {e.entity !== null ? ` (${e.entity})` : ""} {e.id}
+              {e.selection ? (
+                <span className="font-sans text-muted-foreground">
+                  {" "}
+                  applies to the whole selection, not only this origin
+                </span>
+              ) : null}
             </li>
           ))}
         </ul>
