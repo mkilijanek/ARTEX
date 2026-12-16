@@ -212,6 +212,40 @@ func TestTerminalFenceGoalAddBehindCommittedDoneRevivesTask(t *testing.T) {
 	}
 }
 
+// The main agent's set_goals path: AddNode(KindGoal) blocks behind the completion,
+// commits after "done", and the wired revive callback (server.go: resume :=
+// s.reviveTask) brings the task back. The task never ends done with an open goal.
+func TestTerminalFenceAgentGoalBehindCommittedDoneRevivesTask(t *testing.T) {
+	f := newFenceFixture(t)
+	addErr := make(chan error, 1)
+	hooks := db.TaskCompletionHooks{AfterLock: func() error {
+		go func() {
+			// agent/tools.go addOneGoal, then setGoals' resumeTask callback.
+			_, err := f.task.Store.AddNode(db.KindGoal, map[string]any{"text": "agent late"}, 0, "open", db.OriginMainAgent, nil)
+			if err == nil {
+				f.s.reviveTask(f.task)
+			}
+			addErr <- err
+		}()
+		waitForLockWait(t, f.m.pg, goalFenceMarker)
+		return nil
+	}}
+	done, cancelled := f.complete(db.WithTaskCompletionHooks(context.Background(), hooks))
+	if !done || !cancelled {
+		t.Fatalf("completion holding the fence first: done=%v cancelled=%v", done, cancelled)
+	}
+	if err := <-addErr; err != nil {
+		t.Fatal(err)
+	}
+	st, completed, _, _ := f.stored(t)
+	if st == "done" || completed {
+		t.Fatalf("task left done with an open agent goal: status=%q completed=%v", st, completed)
+	}
+	if mem := f.task.lifecycleSnapshot(); mem.Status == "done" || mem.CompletedAt != 0 {
+		t.Fatalf("in-memory task left done: %+v", mem)
+	}
+}
+
 // An operator pause, delete or a timeout settlement that lands after the judgement
 // wins: the completion refuses, writes nothing and cancels nothing.
 func TestTerminalFenceOperatorStateWins(t *testing.T) {
