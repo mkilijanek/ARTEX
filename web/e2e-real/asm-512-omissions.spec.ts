@@ -36,6 +36,7 @@ interface Omission {
   entity?: string;
   id: string;
   reason: string;
+  scope?: string;
 }
 interface OpenAPIDoc {
   paths?: Record<string, unknown>;
@@ -62,6 +63,7 @@ test.use({ baseURL: M.base_url });
 const SHOWN = 50; // OPENAPI_OMISSIONS_SHOWN of the view
 const PROJ = "Not representable in OpenAPI (x-artex-inventory.omissions)";
 const EXP = "Left out before the projection (x-artex-inventory.export_omissions)";
+const SELECTION = "applies to the whole selection, not only this origin";
 const LATEST = "the latest stored revision of each source when it was read.";
 const isOpenAPI = (u: URL) => u.pathname === `${BASE}/openapi.json`;
 
@@ -114,7 +116,15 @@ async function shown(box: Locator, title: string) {
 function expected(list: Omission[], withEntity: boolean) {
   return {
     head: `${withEntity ? EXP : PROJ}: ${list.length}`,
-    items: list.slice(0, SHOWN).map((o) => (withEntity ? `${o.reason} (${o.entity}) ${o.id}` : `${o.reason} ${o.id}`)),
+    // #536: an export omission of scope "selection" carries the view's label. The schedule d fixture has none (every
+    // omission there is attributable to its origin), so this mirrors the server's list rather than asserting one.
+    items: list
+      .slice(0, SHOWN)
+      .map(
+        (o) =>
+          (withEntity ? `${o.reason} (${o.entity}) ${o.id}` : `${o.reason} ${o.id}`) +
+          (withEntity && o.scope === "selection" ? ` ${SELECTION}` : ""),
+      ),
   };
 }
 async function expectLists(box: Locator, doc: OpenAPIDoc) {

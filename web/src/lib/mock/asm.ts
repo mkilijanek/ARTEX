@@ -725,7 +725,7 @@ function mockDemoOpenAPI(q: URLSearchParams | undefined): unknown {
 
 const mockOpenAPIOmissions = [{ id: OP_UNKNOWN, reason: "unsupported_or_unknown_method" }];
 const mockOpenAPIExportOmissions = [
-  { entity: "operation", id: OP_STATUS, reason: "origin_unknown" },
+  { entity: "operation", id: OP_STATUS, reason: "origin_unknown", scope: "selection" },
   { entity: "parameter_schema", id: P_ITEM_ID, reason: "schema_claim_invalid" },
 ];
 
@@ -740,7 +740,7 @@ const hostileOpenAPIOmissions: unknown[] = [
 ];
 const hostileOpenAPIExportOmissions: unknown[] = [
   { entity: H.template, id: H_P_A, reason: H.jsURL },
-  { entity: "parameter_schema", id: H_P_B, reason: "schema_claim_invalid" },
+  { entity: "parameter_schema", id: H_P_B, reason: "schema_claim_invalid", scope: H.script },
 ];
 
 // mockASMHostile answers the routes of the hostile schedule (read only, like the demo schedule).

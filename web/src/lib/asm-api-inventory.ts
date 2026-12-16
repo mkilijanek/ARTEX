@@ -484,11 +484,13 @@ export function graphJSONTruncated(text: string): boolean | null {
 
 // One entry of an OpenAPI omission list. entity is null in the projection's own list (asm.APIProjectionOmission has none).
 // A value outside its grammar (a 64 hex digest for the id, a lower-case token for entity and reason) is replaced by
-// OMISSION_UNREADABLE: the view never echoes it.
+// OMISSION_UNREADABLE: the view never echoes it. selection is set on an export omission whose scope is exactly
+// "selection" (#536: not attributable to the document's origin); any other scope value is treated as absent.
 export interface OpenAPIOmissionEntry {
   entity: string | null;
   id: string;
   reason: string;
+  selection?: true;
 }
 
 // entries are the first OPENAPI_OMISSIONS_SHOWN of the list; total is the length of the whole list in the document.
@@ -515,11 +517,13 @@ const omissionToken = (v: unknown): string =>
 function omissionList(all: unknown[], withEntity: boolean): OpenAPIOmissionList {
   const entries = all.slice(0, OPENAPI_OMISSIONS_SHOWN).map((e): OpenAPIOmissionEntry => {
     const o: Record<string, unknown> = isObj(e) ? e : {};
-    return {
+    const r: OpenAPIOmissionEntry = {
       entity: withEntity ? omissionToken(o.entity) : null,
       id: isDigestId(o.id) ? o.id : OMISSION_UNREADABLE,
       reason: omissionToken(o.reason),
     };
+    if (withEntity && o.scope === "selection") r.selection = true;
+    return r;
   });
   return { entries, total: all.length };
 }
