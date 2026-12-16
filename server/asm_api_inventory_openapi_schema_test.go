@@ -268,25 +268,49 @@ func TestASMAPIInventoryOpenAPIExportValidatesAgainstOAS31Schema(t *testing.T) {
 		valid(t, body)
 	})
 
-	// Export defect found by this validation, not fixed here (#325 M1 finding, #512 class): a stored bound the claim model admits
-	// (asm.ValidAPISchemaClaim takes any integer of up to 9 digits for every bound name, and the CHECK of
-	// asm_api_schema_claims admits the spelling) is not withheld, and the export emits it as a keyword JSON Schema forbids
-	// (a negative minLength, a multipleOf of 0). The importer never stores one (asm oaBound). Expected failure at exactly
-	// those locations; the row fails once the export withholds or drops such a bound.
-	t.Run("expected failure: a stored bound outside its JSON Schema range", func(t *testing.T) {
+	// #530 (found by this validation, #325 M1 finding, #512 class): a stored bound outside its JSON Schema range (a
+	// negative minLength, a multipleOf of 0) is not a valid claim (asm.ValidAPISchemaClaim, the importer's own rule), so
+	// the export withholds its parameter and lists it, as for any corrupt claim (#517/#520); the siblings keep their
+	// schemas and the document is valid OpenAPI 3.1.
+	t.Run("a stored bound outside its JSON Schema range is withheld", func(t *testing.T) {
 		if okIndex == "" {
 			t.Fatal("the previous step did not find parameter ok")
 		}
 		insertClaim(t, good, "constraint", "min_length=-1")
 		insertClaim(t, good, "constraint", "multiple_of=0")
-		_, body := export(t, path)
-		locs, err := apiOAS31Check(t, sch, body)
-		if err == nil {
-			t.Fatal("expected failure (#325 M1 finding, #512 class) now validates: the defect is gone, make this a passing row")
+		doc, body := export(t, path)
+		withheld := map[string]bool{}
+		for _, o := range doc["x-artex-inventory"].(map[string]any)["export_omissions"].([]any) {
+			m := o.(map[string]any)
+			if m["entity"] == "parameter_schema" && m["reason"] == "schema_claim_invalid" {
+				withheld[m["id"].(string)] = true
+			}
 		}
-		prefix := "/paths/~1things~1{thingId}/get/parameters/" + okIndex + "/schema/"
-		if want := []string{prefix + "minLength", prefix + "multipleOf"}; !reflect.DeepEqual(locs, want) {
-			t.Fatalf("expected failure at %v, rejected at %v: %v", want, locs, err)
+		if !withheld[good] || !withheld[bad] || len(withheld) != 2 {
+			t.Errorf("withheld parameters %v, want %s and %s", withheld, bad, good)
 		}
+		ops := doc["paths"].(map[string]any)[item].(map[string]any)
+		get, put := ops["get"].(map[string]any), ops["put"].(map[string]any)
+		i, _ := strconv.Atoi(okIndex)
+		if s, _ := json.Marshal(get["parameters"].([]any)[i].(map[string]any)["schema"]); string(s) != "{}" {
+			t.Errorf("the withheld parameter ok has schema %s", s)
+		}
+		sibling := false
+		for _, p := range get["parameters"].([]any) {
+			if m := p.(map[string]any); m["name"] == "thingId" {
+				sibling = true
+				if m["schema"].(map[string]any)["type"] != "string" {
+					t.Errorf("the sibling path parameter %v", m)
+				}
+			}
+		}
+		if !sibling {
+			t.Errorf("the sibling path parameter thingId is missing: %v", get["parameters"])
+		}
+		name := put["requestBody"].(map[string]any)["content"].(map[string]any)["application/json"].(map[string]any)["schema"].(map[string]any)["properties"].(map[string]any)["name"].(map[string]any)
+		if name["maxLength"] != float64(10) {
+			t.Errorf("the sibling body field %v", name)
+		}
+		valid(t, body)
 	})
 }
