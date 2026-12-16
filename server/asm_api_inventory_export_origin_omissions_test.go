@@ -154,7 +154,7 @@ func TestASMAPIInventoryOpenAPIOriginOmissions(t *testing.T) {
 // apiOriginOmissions attributes by stored links only: an omitted origin and an operation of an origin left out of the
 // projection have no document, so they are selection-wide; another documented origin's entries are left out; x.omitted is
 // not changed.
-func TestAPIOriginOmissionsAttribution(t *testing.T) {
+func TestASMAPIInventoryOriginOmissionsAttribution(t *testing.T) {
 	x := apiInvSelected{}
 	x.input.Origins = []asm.APIOrigin{{ID: "o1"}, {ID: "o2"}}
 	x.snap.Operations = append(x.snap.Operations,
