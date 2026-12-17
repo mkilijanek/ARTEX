@@ -15,7 +15,7 @@
 #   docker build -f docker/signal/Dockerfile --target smoke -t artex-signal-smoke .
 
 # ----------------------------------------------------------------- build ---
-FROM golang:1.26-bookworm@sha256:4ebd099cae89439fff17af404a9c724079d439b4d92178819318735312ee9eb3 AS build
+FROM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS build
 ARG ARTEX_VERSION=dev
 WORKDIR /src
 ENV CGO_ENABLED=0 \

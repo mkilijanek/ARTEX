@@ -1,6 +1,6 @@
 module github.com/mkilijanek/artex
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/golang-jwt/jwt/v5 v5.3.1
@@ -12,8 +12,8 @@ require (
 	github.com/mkilijanek/Norma v0.23.0
 	github.com/projectdiscovery/dnsx v1.2.3
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
-	golang.org/x/crypto v0.59.0
-	golang.org/x/net v0.63.0
+	golang.org/x/crypto v0.60.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/text v0.44.0
 	gopkg.in/yaml.v3 v3.0.1
@@ -21,7 +21,7 @@ require (
 )
 
 require (
-	github.com/andybalholm/brotli v1.2.1 // indirect
+	github.com/andybalholm/brotli v1.2.7 // indirect
 	github.com/asaskevich/govalidator v0.0.0-20230301143203-a9d515a09cc2 // indirect
 	github.com/aymerick/douceur v0.2.0 // indirect
 	github.com/creack/pty v1.1.24 // indirect
