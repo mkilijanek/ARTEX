@@ -34,8 +34,10 @@
     default (ceiling 8). The baseline re-check gets a bounded share of the queue before new discovery, the rest after
     fingerprinting, from a rotating per-schedule cursor (`server/asm_discovery.go`; PR #492, merge `39be7384`, #484).
   - **C7.** The coverage status is not on the observation row; it is in the coverage manifest (5016). Observations are
-    keyed by (schedule, run, subject, kind) without the source, so within one run a second, differing observation of
-    the same subject and kind is refused (`ErrASMObservationConflict`); side by side holds across runs.
+    keyed by (schedule, run, subject, kind, source) since 5023 (#542): another source's observation of the same subject
+    and kind in one run is its own row; the same source with other content is refused (`ErrASMObservationConflict`).
+    The projection takes the union of the sources for set values. For single values it uses newest-wins with a
+    source tie-break that only makes the result deterministic; no source preference is defined.
   - **C8.** Findings come only from the model (`asm_record_finding`), so a run without the LLM produces no new findings
     and resolves none: baseline findings carry over with reason `producer_not_run`.
   - **C10.** Final allocation: 5013 #323 S3 (PR #406), 5014 #323 S4 (PR #409), 5015 #383, 5016 #377, 5017 #388,

@@ -307,12 +307,12 @@ was edited; then the right way back is the pre-upgrade dump. The next start of t
 again.
 
 **Order of the recipes.** On a database that this release started (ledger `0001 0002 0003 0004 5001` and `5002` through
-`5022`, 26 rows) run them in this order, each only after the one before it succeeded, and stop at the first one that
-raises. The headers of `rollback-drop-5022.sql` and `rollback-drop-5012.sql` give the same order:
+`5023`, 27 rows) run them in this order, each only after the one before it succeeded, and stop at the first one that
+raises. The headers of `rollback-drop-5023.sql` and `rollback-drop-5012.sql` give the same order:
 
 | Step | Recipe | Ledger it accepts | What it refuses |
 |---|---|---|---|
-| 0d | drop `5022`, then `5021`, `5020`, `5019`, `5018`, `5017`, `5016`, `5015`, `5014`, `5013`, `5012` and `5011` (`rollback-drop-5022.sql` down to `rollback-drop-5011.sql`, see each "Migration" section), newest first | each accepts any ledger whose newest fork version (5000 and above) is its own and whose row has the shipped name; afterwards the ledger ends with `5010` | a ledger without its version, with a fork version above it, or with its version recorded under another name |
+| 0d | drop `5023`, then `5022`, `5021`, `5020`, `5019`, `5018`, `5017`, `5016`, `5015`, `5014`, `5013`, `5012` and `5011` (`rollback-drop-5023.sql` down to `rollback-drop-5011.sql`, see each "Migration" section), newest first | each accepts any ledger whose newest fork version (5000 and above) is its own and whose row has the shipped name; afterwards the ledger ends with `5010` | a ledger without its version, with a fork version above it, or with its version recorded under another name |
 | 0c | drop `5010` (`rollback-drop-5010.sql`, see "Migration 5010") | any ledger whose newest fork version (5000 and above) is `5010` and whose `5010` row has the shipped name; afterwards the ledger ends with `5009` | a ledger without `5010`, with a fork version above it, or with `5010` recorded under another name |
 | 0b | drop `5009` (`rollback-drop-5009.sql`, see "Migration 5009"), then the recipe of `5008` | any ledger whose newest fork version (5000 and above) is `5009` and whose `5009` row has the shipped name; afterwards the ledger ends with `5008` | a ledger without `5009`, with a fork version above it, or with `5009` recorded under another name |
 | 0a | drop `5007` (`rollback-drop-5007.sql`, see "Migration 5007") | any ledger whose newest fork version (5000 and above) is `5007` and whose `5007` row has the shipped name; afterwards `1 2 3 4 5001 5002 5003 5004 5005 5006` | a ledger without `5007`, with a fork version above it, or with `5007` recorded under another name |
@@ -466,7 +466,7 @@ and a config version) and `chat_bridge_chats` (the task a chat selected, a forei
 Issue #9, `docs/chat-bridge.md`. No row is inserted: a new install has no bridge, and a bridge is off until an
 administrator enables it.
 
-- **Ledger.** On the release that added it, a start left nine rows ending with `5005`; the ledger now has 26 rows ending with `5022` (see "Order of the recipes"). The reference catalog has two more tables
+- **Ledger.** On the release that added it, a start left nine rows ending with `5005`; the ledger now has 27 rows ending with `5023` (see "Order of the recipes"). The reference catalog has two more tables
   (67 tables, 28 more lines).
 - **Archive.** Archiving a task keeps its `tasks` row, so the foreign key does not cascade; the archive path deletes
   the task's `chat_bridge_chats` rows itself (`db/task_archives_restore.go`, tested in `TestTaskArchiveDatabaseRoundTrip`).
@@ -1022,10 +1022,48 @@ replaced by another on the same table, ...`) builds `asm_api_parameter_observati
   index has the same columns and about the size of the `5018` index.
 - **Drop recipe (no data loss).** `db/testdata/upgrade/rollback-drop-5022.sql` acts only when `5022` is the newest fork
   migration under its shipped name; in one transaction it deletes the ledger row, builds the `5018` index again and drops
-  the `5022` index, which is the schema of `5021`. Run it **first** of all the recipes (before `rollback-drop-5021.sql`);
-  the others refuse while `5022` is recorded. Tested by `TestMigrationAPIIndexOrderDropRecipeIsGuardedAndReversible`.
+  the `5022` index, which is the schema of `5021`. Run it right after `rollback-drop-5023.sql` (it refuses while `5023`
+  is recorded) and before `rollback-drop-5021.sql`; the others refuse while `5022` is recorded. Tested by `TestMigrationAPIIndexOrderDropRecipeIsGuardedAndReversible`.
 - **Number.** `5022` is the next free number after `5021` (ADR 0022 C10); it was provisional until its final sync with
   `5021` (#481) on main.
+
+### Migration 5023 (source in the observation key)
+
+`db/migrations/5023_asm_observation_source_key.sql` (first line `-- downgrade-safe: yes: replaces the primary key of
+asm_observations by the same columns plus source; ...`) replaces the primary key `asm_observations_pkey` of `5015`,
+`(schedule_id, run_id, subject_kind, subject_key, kind)`, by `(schedule_id, run_id, subject_kind, subject_key, kind,
+source)` (issue #542, ADR 0022 C7). The file of `5015` is unchanged.
+
+- **Why.** ADR 0022 C7 keeps source-specific observations side by side. Without the source in the key, a second source's
+  observation of the same subject and kind in one run was refused (`ErrASMObservationConflict`) and the run's first
+  observation won silently, even when both agreed. Now each source has its own row. The same source's identical
+  re-delivery is still a replay that writes nothing, and the same source with other content is still a conflict.
+- **Rows.** Every stored row keeps its key: the old key was unique, so the new one is too. No row, column or other
+  constraint changes; `TestMigrationASMObservationSourceKeyUpgradeKeepsRows` compares every row before and after.
+- **Reads.** `ListASMRunObservations` returns every source's row and orders them by host, kind, endpoint key, then the
+  source in byte order. For a single source this is the order it had. The `assets.json` projection takes the union of the
+  sources for addresses and ports. For a single value (service, TLS, HTTP), the newest observation wins, then the
+  smallest endpoint key, then the smallest source in byte order. That last step is a determinism-only tie-break, not a
+  preference among sources.
+- **Downgrade-safe: yes.** A binary that does not ship `5023` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5023`. Its queries do not depend on the key, and its drift report lists the changed key.
+  No producer of this or an earlier release writes two sources for one subject and kind, so an older binary reads
+  the same rows it wrote.
+- **Ledger.** Twenty-seven rows after a start, ending with `5023`. The reference catalog has the new key (the constraint
+  and its index line; 98 tables, unchanged).
+- **Build.** One `ALTER TABLE` inside the migration transaction drops and rebuilds the unique index. Writes to
+  `asm_observations` are blocked while it runs, for a time bounded by the table size at the upgrade.
+- **Drop recipe (destructive only for a second source).** `db/testdata/upgrade/rollback-drop-5023.sql` acts only when
+  `5023` is the newest fork migration under its shipped name. In one transaction it deletes the ledger row and restores
+  the key of `5015`. The old key holds one row per subject and kind of a run, so where a run holds more than one source
+  for a subject and kind, the recipe first keeps one row and deletes the others. It keeps the newest `observed_at`, then
+  the smallest source in byte order (`COLLATE "C"`), which is the rule the projection uses for a single value. The loss
+  is limited to the other sources' rows: their fields (for `dns_a` and `dns_aaaa`, the addresses that only they
+  reported) and their evidence references. Where no run has two sources for one subject and kind, nothing is deleted.
+  Run it **first** of all the recipes (before `rollback-drop-5022.sql`); the others refuse while `5023` is recorded.
+  Tested by `TestMigrationASMObservationSourceKeyDropRecipeIsGuardedAndReversible`, which runs up, down and up again
+  on a populated table.
+- **Number.** `5023` is the next free number after `5022` (ADR 0022 C10). It is provisional until merge.
 
 ### Migration 5004 (Signal sidecar)
 

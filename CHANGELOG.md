@@ -4,6 +4,18 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed: source-specific ASM observations are kept side by side (#542, Refs #246)
+
+- Migration `5023_asm_observation_source_key.sql` (downgrade-safe: yes; the next number after `5022`, provisional until
+  merge, ADR 0022 C10): the primary key of `asm_observations` gains `source`. Another source's observation of the same
+  subject and kind in one run is stored as its own row instead of being refused (ADR 0022 C7). An identical re-delivery
+  from the same source is still a no-op replay, and other content from the same source is still a conflict. Existing
+  rows, their read order and the `assets.json` of a single-source run are unchanged. With two sources, the projection
+  takes the union of addresses and ports. For a single value it keeps the existing rule (the newest, then the smallest
+  endpoint key), and the source in byte order only breaks an exact tie; no source is preferred. Drop recipe
+  `rollback-drop-5023.sql` runs first of all the recipes. Where a run holds two sources for one fact, it keeps one row
+  by the same rule and deletes the others; see `docs/schema-upgrade.md`.
+
 ### Added: export a finding's Detailed report as PDF or Markdown (#311, Refs #286)
 
 - Findings > finding > Overview > Detailed report has an **Export** menu next to Copy with **PDF (.pdf)** and **Markdown
