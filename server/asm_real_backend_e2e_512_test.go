@@ -250,11 +250,14 @@ func rbeSeedOmissions(t *testing.T, ctx context.Context, pg *db.DB, sid int64,
 	if cut != rbeDeepCut || len(doc.Inv.Omissions) != rbeDeepCut {
 		t.Fatalf("o1 omissions: %d cut of %d, want %d", cut, len(doc.Inv.Omissions), rbeDeepCut)
 	}
+	// Each documented origin also lists its no-content response notice (#324).
 	if !apiOmissionListed(doc.Inv.Exported, apiOmission{Entity: "parameter_schema", ID: fx.Params["q"], Reason: "schema_claim_invalid"}) ||
-		len(doc.Inv.Exported) != 1 {
+		!apiOmissionListed(doc.Inv.Exported, apiOmission{Entity: "responses", ID: fx.Origins["o1"].ID, Reason: apiNoContentResponseReason}) ||
+		len(doc.Inv.Exported) != 2 {
 		t.Fatalf("o1 export omissions %+v", doc.Inv.Exported)
 	}
-	// o2's document lists no omission at all: q is o1's (#536).
+	// o2's document lists no projection omission, and of the export omissions only its own no-content response notice
+	// (#324): q is o1's (#536).
 	var o2 struct {
 		Inv struct {
 			Omissions []apiOmission `json:"omissions"`
@@ -264,7 +267,8 @@ func rbeSeedOmissions(t *testing.T, ctx context.Context, pg *db.DB, sid int64,
 	if err := json.Unmarshal(get(base+"/openapi.json?origin="+fx.Origins["o2"].ID), &o2); err != nil {
 		t.Fatal(err)
 	}
-	if o2.Inv.Omissions == nil || o2.Inv.Exported == nil || len(o2.Inv.Omissions) != 0 || len(o2.Inv.Exported) != 0 {
+	if o2.Inv.Omissions == nil || len(o2.Inv.Omissions) != 0 || len(o2.Inv.Exported) != 1 ||
+		o2.Inv.Exported[0] != (apiOmission{Entity: "responses", ID: fx.Origins["o2"].ID, Reason: apiNoContentResponseReason}) {
 		t.Fatalf("o2 omissions %+v, export omissions %+v", o2.Inv.Omissions, o2.Inv.Exported)
 	}
 	return fx

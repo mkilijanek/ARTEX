@@ -108,6 +108,11 @@ async function selectOperation(page: Page, origin: "o1" | "o2", path: string) {
   return detail;
 }
 
+// #324: every documented origin's OpenAPI document lists that responses declared without content are not retained.
+function noContentNotice(origin: "o1" | "o2"): Omission {
+  return { entity: "responses", id: F.origins[origin].id, reason: "response/no_content_not_retained" };
+}
+
 // What the view shows of one list, and what it must show for the server's list.
 async function shown(box: Locator, title: string) {
   const sec = box.locator(`section[aria-label="${title}"]`);
@@ -191,17 +196,18 @@ test("#512 the omission list shown is the server's x-artex-inventory for the sam
   expect(inv.omissions.length).toBeGreaterThan(SHOWN); // the bounded view says how many more are in the file
   expect(inv.export_omissions).toEqual([
     { entity: "parameter_schema", id: F.params.q, reason: "schema_claim_invalid" },
+    noContentNotice("o1"),
   ]);
 
-  // Whole schedule at o2: neither list names anything, and only then does the view say "None listed." (The withheld
-  // schema is o1's, so it is not in o2's export_omissions, #536.)
+  // Whole schedule at o2: no projection omission, and of the export omissions only o2's own no-content response notice
+  // (#324). (The withheld schema is o1's, so it is not in o2's export_omissions, #536.)
   const o2 = await loadAndCompare(page, request, originRow("o2"), {
     sel: {},
     origin: "o2",
     label: scopeLabel("whole schedule", "o2"),
   });
   expect(o2.doc["x-artex-inventory"].omissions).toEqual([]);
-  expect(o2.doc["x-artex-inventory"].export_omissions).toEqual([]);
+  expect(o2.doc["x-artex-inventory"].export_omissions).toEqual([noContentNotice("o2")]);
 
   // One operation: GET /deep has the cut records and not the withheld schema; GET /things the reverse.
   await selectOperation(page, "o1", "/deep");
@@ -211,7 +217,7 @@ test("#512 the omission list shown is the server's x-artex-inventory for the sam
     label: scopeLabel(`operation ${F.ops.deep}`, "o1"),
   });
   expect(deep.doc["x-artex-inventory"].omissions).toHaveLength(F.deep_cut);
-  expect(deep.doc["x-artex-inventory"].export_omissions).toEqual([]);
+  expect(deep.doc["x-artex-inventory"].export_omissions).toEqual([noContentNotice("o1")]);
   await selectOperation(page, "o1", "/things");
   const things = await loadAndCompare(page, request, "this operation", {
     sel: { operation: F.ops.things },

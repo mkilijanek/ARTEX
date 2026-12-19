@@ -98,9 +98,9 @@ func TestASMAPIInventoryOpenAPINoContentResponses(t *testing.T) {
 		return out
 	}
 
-	o1, rid1 := importDoc(t, apiNoContentDoc, "one.asm-api.example")
+	// The unrelated origins first: o2 (imported, content responses only) and o3 (observed operations only, so no
+	// documented response could have been dropped). Their documents are read before and after o1's first import.
 	o2, _ := importDoc(t, apiNoContentOtherDoc, "two.asm-api.example")
-	// An origin with observed operations only: no documented response could have been dropped.
 	obs, _ := apiInvRevision(t, sid, "obs324", "observation", "or324", "partial", "svc324", "q", []int{1}, true)
 	if _, err := f.s.m.pg.IngestAPIRevision(ctx, obs); err != nil {
 		t.Fatal(err)
@@ -109,6 +109,8 @@ func TestASMAPIInventoryOpenAPINoContentResponses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	before2, before3 := export(t, "origin="+o2.ID), export(t, "origin="+o3.ID)
+	o1, rid1 := importDoc(t, apiNoContentDoc, "one.asm-api.example")
 	want := []apiOpenAPIOmission{{Entity: "responses", ID: o1.ID, Reason: apiNoContentResponseReason}}
 
 	body1 := export(t, "origin="+o1.ID)
@@ -169,6 +171,21 @@ func TestASMAPIInventoryOpenAPINoContentResponses(t *testing.T) {
 		}
 		if bytes.Contains(body2, []byte(o1.ID)) || bytes.Contains(body3, []byte(o1.ID)) {
 			t.Error("another origin's document names o1")
+		}
+		// Importing o1 changed nothing of the other origins' documents but the selection-wide coverage counts (the
+		// schedule's, by design, not the origin's).
+		sansCoverage := func(t *testing.T, body []byte) map[string]any {
+			t.Helper()
+			var m map[string]any
+			if err := json.Unmarshal(body, &m); err != nil {
+				t.Fatal(err)
+			}
+			delete(m["x-artex-inventory"].(map[string]any), "coverage")
+			return m
+		}
+		if !reflect.DeepEqual(sansCoverage(t, body2), sansCoverage(t, before2)) || !reflect.DeepEqual(sansCoverage(t, body3), sansCoverage(t, before3)) {
+			t.Errorf("o1's import changed another origin's document\no2 before %s\no2 after  %s\no3 before %s\no3 after  %s",
+				before2, body2, before3, body3)
 		}
 	})
 
