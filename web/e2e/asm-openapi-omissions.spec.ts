@@ -35,8 +35,13 @@ async function axe(page: Page) {
 test("the OpenAPI omission manifest lists both omission lists next to the download", async ({ page }) => {
   const { box, network } = await openManifest(page, "/system/asm/apis/?schedule=9001");
   const projection = box.getByRole("region", { name: PROJECTION });
-  await expect(projection).toContainText(`${PROJECTION}: 1`);
-  await expect(projection.getByRole("listitem")).toHaveText([`unsupported_or_unknown_method ${"f".repeat(64)}`]);
+  await expect(projection).toContainText(`${PROJECTION}: 3`);
+  // #324: a withheld declared response is named by its operation and its status selector.
+  await expect(projection.getByRole("listitem")).toHaveText([
+    `unsupported_or_unknown_method ${"f".repeat(64)}`,
+    `response_description_markup ${"a".repeat(64)} response 404`,
+    `response_description_redacted ${"a".repeat(64)} response 5XX`,
+  ]);
   const exported = box.getByRole("region", { name: EXPORTED });
   await expect(exported).toContainText(`${EXPORTED}: 2`);
   await expect(exported.getByRole("listitem")).toHaveText([
@@ -55,7 +60,10 @@ test("a hostile OpenAPI omission manifest is bounded and inert", async ({ page }
   await expect(projection.getByRole("listitem")).toHaveCount(50);
   await expect(projection).toContainText("10 more in the file (the first 50 are shown).");
   await expect(projection.getByRole("listitem").first()).toHaveText("(unreadable value) (unreadable value)");
-  await expect(projection.getByRole("listitem").nth(1)).toHaveText(`(unreadable value) ${"8".repeat(64)}`);
+  // A status outside the selector grammar (#324) reads unreadable as well.
+  await expect(projection.getByRole("listitem").nth(1)).toHaveText(
+    `(unreadable value) ${"8".repeat(64)} response (unreadable value)`,
+  );
   const exported = box.getByRole("region", { name: EXPORTED });
   await expect(exported.getByRole("listitem")).toHaveText([
     `(unreadable value) ((unreadable value)) ${"0".repeat(63)}a`,

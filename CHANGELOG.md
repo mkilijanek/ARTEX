@@ -17,6 +17,9 @@ All notable changes to this project are documented in this file. The format is b
   revisions stored before 5024 show `x-artex-declared-responses: unknown`. The offline parser is `offline-openapi/3`, so
   every document gets one new revision on its next import. Drop recipe `rollback-drop-5024.sql` runs first of all the
   recipes and loses only the stored declarations; see `docs/schema-upgrade.md`.
+- ASM Inventory > APIs > Omission manifest shows the status selector of a withheld declared response next to its
+  operation and reason (for example `response_description_markup <operation> response 418`), as text; a value outside the
+  selector grammar reads `(unreadable value)`.
 
 ### Changed: conflict-aware multi-source ASM projection (#561, Refs #542 #548 #559)
 

@@ -485,11 +485,15 @@ export function graphJSONTruncated(text: string): boolean | null {
 // One entry of an OpenAPI omission list. entity is null in the projection's own list (asm.APIProjectionOmission has none).
 // A value outside its grammar (a 64 hex digest for the id, a lower-case token for entity and reason) is replaced by
 // OMISSION_UNREADABLE: the view never echoes it. selection is set on an export omission whose scope is exactly
-// "selection" (#536: not attributable to the document's origin); any other scope value is treated as absent.
+// "selection" (#536: not attributable to the document's origin); any other scope value is treated as absent. status is
+// the declared response status selector of a projection omission of one declared response (#324,
+// asm.APIProjectionOmission.Status: 100-599, 1XX-5XX or default); a value outside that grammar reads OMISSION_UNREADABLE,
+// and an entry without one has no status key.
 export interface OpenAPIOmissionEntry {
   entity: string | null;
   id: string;
   reason: string;
+  status?: string;
   selection?: true;
 }
 
@@ -511,6 +515,9 @@ export const OPENAPI_OMISSIONS_SHOWN = 50;
 export const OMISSION_UNREADABLE = "(unreadable value)";
 const OMISSION_TOKEN_RE = /^[a-z0-9_]{1,64}$/;
 
+// The response status selectors the normalizer keeps (asm oaSelector): 100-599, 1XX-5XX, default.
+const RESPONSE_SELECTOR_RE = /^(?:default|[1-5](?:XX|[0-9]{2}))$/;
+
 const omissionToken = (v: unknown): string =>
   typeof v === "string" && OMISSION_TOKEN_RE.test(v) ? v : OMISSION_UNREADABLE;
 
@@ -522,6 +529,9 @@ function omissionList(all: unknown[], withEntity: boolean): OpenAPIOmissionList 
       id: isDigestId(o.id) ? o.id : OMISSION_UNREADABLE,
       reason: omissionToken(o.reason),
     };
+    // Only the projection's own list carries a response status (export_omissions has none).
+    if (!withEntity && o.status !== undefined)
+      r.status = typeof o.status === "string" && RESPONSE_SELECTOR_RE.test(o.status) ? o.status : OMISSION_UNREADABLE;
     if (withEntity && o.scope === "selection") r.selection = true;
     return r;
   });
