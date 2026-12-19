@@ -393,7 +393,7 @@ func oas31Cases() []oas31Case {
 			return f.project(apiOpenAPIDefaultNestedBounds())
 		},
 		check: func(t *testing.T, p APIOpenAPIProjection, _ map[string]any) {
-			if fmt.Sprint(p.Omissions) != fmt.Sprint([]APIProjectionOmission{{nestedIDs["last"], "nested_schema_depth_bound"}}) {
+			if fmt.Sprint(p.Omissions) != fmt.Sprint([]APIProjectionOmission{{ID: nestedIDs["last"], Reason: "nested_schema_depth_bound"}}) {
 				t.Errorf("omissions %v", p.Omissions)
 			}
 		},

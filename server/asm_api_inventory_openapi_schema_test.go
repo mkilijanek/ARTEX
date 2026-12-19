@@ -183,7 +183,7 @@ func TestASMAPIInventoryOpenAPIExportValidatesAgainstOAS31Schema(t *testing.T) {
 	// and a parameter with corrupt stored claims, withheld and listed (#512).
 	mapping := asm.APIOriginIdentity{ScheduleID: sid, Scheme: "https", Host: "www.asm-t.example", BasePath: "/"}
 	res, err := asm.NormalizeOfflineOpenAPI(ctx, []byte(apiOAS31Doc), asm.DefaultOfflineOpenAPILimits(), mapping,
-		asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy})
+		asmImportPolicy())
 	if err != nil {
 		t.Fatal(err)
 	}

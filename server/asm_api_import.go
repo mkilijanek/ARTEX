@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"regexp"
@@ -24,10 +26,14 @@ import (
 // Rules:
 //   - no network: the document's servers, externalDocs, examples, defaults, enums, descriptions, links, callbacks,
 //     webhooks, security scheme names, URLs and scopes, and vendor extensions are inert (the normalizer never copies them),
-//     and the origin mapping is checked against the schedule's scope offline (no DNS);
+//     and the origin mapping is checked against the schedule's scope offline (no DNS). The one exception (#324, owner
+//     decision of 2026-12-19, narrowing this rule): a declared response's description, bounded and sanitized by the
+//     normalizer and approved by asmAPIDescriptionPolicy, is stored as inert, untrusted text (migration 5024); one
+//     that fails is withheld whole with its reason;
 //   - the raw document is never stored, logged or hashed: the revision id keys only the opaque identity keys of the
 //     normalized result, fixed tokens and closed claim tokens (types, requiredness, flags, formats, integer bounds, auth
-//     tokens), so a low-entropy secret in the document cannot be confirmed from it;
+//     tokens, response set and declaration tokens) and the SHA-256 of a retained (stored) response description, so a
+//     low-entropy secret in the document cannot be confirmed from it: a withheld description is never keyed;
 //   - documented facts only: SourceKind "specification" writes the documented_* columns and fact_kind "documented"; the
 //     observed side is never touched;
 //   - coverage is always "partial": a declared document never proves the live API complete, so an import never produces a
@@ -70,6 +76,12 @@ import (
 // a partial source never states a removal (#314 A11): a replaced value, a slot or a parameter no longer
 // stated are not recorded as removed; the exports show the latest document's claims instead. The first import of a source
 // and an import after a revision without claims record none (db.IngestAPIRevision).
+//
+// Response declarations (issue #324, migration 5024): every operation stores what it declares about its responses
+// (asmImportResponseSets): "declared" with each response of a valid selector (100..599, 1XX..5XX, default), whether it
+// declares content and its description or the reason it was withheld; "none" when it declares no responses object;
+// "invalid" when that object is not an object. A response declared without content (a 204, a description-only 404) is
+// thus kept, which a header or body parameter could not carry.
 //
 // What the repository cannot carry yet: the complete/partial/unknown status of a parameter or schema node and the omission
 // manifest of the import.
@@ -157,6 +169,10 @@ type asmSpecSource struct {
 	// Evidence returns the evidence reference of the operations and parameters from the revision id. It is part of the
 	// content digest, so it must be derived from the content (the revision id), never from the run.
 	Evidence func(revisionID string) string
+	// Descriptions retains the response descriptions the policy approves (#324). Only the administrator-approved offline
+	// import does; a source without it keeps every response's status and content flag and withholds each description as
+	// asm.OfflineOpenAPIDescriptionSourcePolicy.
+	Descriptions bool
 }
 
 // asmImportSource is the source of the supplemental offline import: "import-<origin id>", the import policy and
@@ -164,8 +180,22 @@ type asmSpecSource struct {
 var asmImportSource = asmSpecSource{
 	SourceID: func(originID string) string { return "import-" + originID },
 	Policy:   asmImportPolicyRevision, Domain: "offline_import", Prefix: "imp-",
-	Evidence: func(rid string) string { return rid },
+	Evidence:     func(rid string) string { return rid },
+	Descriptions: true,
 }
+
+// asmSpecPolicy is the normalizer policy of the source src: the import's path and field-name policies and, when the
+// source retains descriptions (#324), the description policy.
+func asmSpecPolicy(src asmSpecSource) asm.OfflineOpenAPIPolicy {
+	pol := asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy}
+	if src.Descriptions {
+		pol.ApproveDescription = asmAPIDescriptionPolicy
+	}
+	return pol
+}
+
+// asmImportPolicy is the normalizer policy of the offline import.
+func asmImportPolicy() asm.OfflineOpenAPIPolicy { return asmSpecPolicy(asmImportSource) }
 
 // asmIngestSpec normalizes doc under the default limits, checks the mapped origin against scope offline (the scope the
 // caller authorized the origin under: the schedule's for the import, the run's for discovery), keys the revision by the
@@ -183,8 +213,7 @@ func (s *Server) asmIngestSpec(ctx context.Context, scope, base *asm.Scope, doc 
 	}
 	ctx, cancel := context.WithTimeout(ctx, asmImportTimeout)
 	defer cancel()
-	res, err := asm.NormalizeOfflineOpenAPI(ctx, doc, asm.DefaultOfflineOpenAPILimits(), mapping,
-		asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy})
+	res, err := asm.NormalizeOfflineOpenAPI(ctx, doc, asm.DefaultOfflineOpenAPILimits(), mapping, asmSpecPolicy(src))
 	if err != nil {
 		return "", false, errASMImportRejected
 	}
@@ -283,6 +312,7 @@ func asmSpecRevision(res asm.OfflineOpenAPIResult, mapping asm.APIOriginIdentity
 	}
 	origin := mapping
 	opClaims := map[string][]db.APIIngestClaim{}
+	responses := asmImportResponseSets(res.Operations)
 	for _, op := range res.Operations {
 		ident := asm.APIOperationIdentity{ScheduleID: sid, ServiceID: org.ID, Method: op.Method, Kind: asm.APIDeclaredTemplate, SafePath: op.Path}
 		key, err := asm.APIOperationKey(ident)
@@ -291,7 +321,8 @@ func asmSpecRevision(res asm.OfflineOpenAPIResult, mapping asm.APIOriginIdentity
 		}
 		seen[key] = true
 		opIDs = append(opIDs, key)
-		in.Operations = append(in.Operations, db.APIIngestOperation{Identity: ident, Origin: &origin, Claims: asmImportAuthClaims(op.Auth)})
+		in.Operations = append(in.Operations, db.APIIngestOperation{Identity: ident, Origin: &origin, Claims: asmImportAuthClaims(op.Auth),
+			Responses: responses[key]})
 		if len(in.Operations[len(in.Operations)-1].Claims) > 0 {
 			opClaims[key] = in.Operations[len(in.Operations)-1].Claims
 		}
@@ -332,7 +363,7 @@ func asmSpecRevision(res asm.OfflineOpenAPIResult, mapping asm.APIOriginIdentity
 			claims[paramIDs[i]] = in.Parameters[i].Claims
 		}
 	}
-	rid, err := asmSpecRevisionID(src, org.ID, scopeRev, in.ParserRevision, opIDs, paramIDs, claims, opClaims)
+	rid, err := asmSpecRevisionIDWithResponses(src, org.ID, scopeRev, in.ParserRevision, opIDs, paramIDs, claims, opClaims, responses)
 	if err != nil {
 		return db.APIRevisionInput{}, err
 	}
@@ -379,6 +410,33 @@ func asmImportClaims(n asm.OfflineOpenAPISchemaNode, requiredness, media string)
 		if asmImportClaimOK(c) {
 			out = append(out, c)
 		}
+	}
+	return out
+}
+
+// asmImportResponseSets are the response sets (#324) of the normalized operations, by operation id: each operation's
+// responses status and, for a declared one, every response with a valid selector, its content flag and its description
+// or the reason it was withheld. Over db.APIMaxResponseDeclarationsPerRevision declarations in all, every operation's set
+// is "capped" with no declaration (all or nothing, never a truncated list).
+func asmImportResponseSets(ops []asm.OfflineOpenAPIOperation) map[string]*db.APIIngestResponseSet {
+	out := make(map[string]*db.APIIngestResponseSet, len(ops))
+	total := 0
+	for _, op := range ops {
+		total += len(op.Responses)
+	}
+	for _, op := range ops {
+		if total > db.APIMaxResponseDeclarationsPerRevision {
+			out[op.ID] = &db.APIIngestResponseSet{Status: db.APIResponsesCapped}
+			continue
+		}
+		set := &db.APIIngestResponseSet{Status: op.ResponsesStatus}
+		if op.ResponsesStatus == asm.OfflineOpenAPIResponsesDeclared {
+			for _, r := range op.Responses {
+				set.Declarations = append(set.Declarations, db.APIIngestResponseDeclaration{Selector: r.Selector, DeclaresContent: r.DeclaresContent,
+					DescriptionStatus: r.DescriptionStatus, Description: r.Description})
+			}
+		}
+		out[op.ID] = set
 	}
 	return out
 }
@@ -508,6 +566,18 @@ func asmImportRevisionIDWithAuth(originID, scopeRev, parser string, opIDs, param
 // asmSpecRevisionID is asmImportRevisionIDWithAuth for the source src: its policy is keyed, its domain and prefix name
 // the id. For asmImportSource it is exactly the import's revision id.
 func asmSpecRevisionID(src asmSpecSource, originID, scopeRev, parser string, opIDs, paramIDs []string, claims, opClaims map[string][]db.APIIngestClaim) (string, error) {
+	return asmSpecRevisionIDWithResponses(src, originID, scopeRev, parser, opIDs, paramIDs, claims, opClaims, nil)
+}
+
+// asmSpecRevisionIDWithResponses is asmSpecRevisionID with the response sets (#324, by operation id) keyed too, after
+// the operation claims, because they are part of the repository's content digest ("api-revision/v5"): two documents
+// that differ only in a response, its content flag or its description are two revisions, never a conflict. A set keys
+// its status token and, per declaration, the selector, the content flag and the description status as tokens; a
+// retained description is keyed by the SHA-256 of the stored text, never the text, and a withheld one is not keyed
+// at all (it was never read into the result). The stored text is readable by the same readers as the revision id, so
+// its digest confirms nothing that the export does not show. Without sets it keys exactly as asmSpecRevisionID did.
+func asmSpecRevisionIDWithResponses(src asmSpecSource, originID, scopeRev, parser string, opIDs, paramIDs []string, claims, opClaims map[string][]db.APIIngestClaim,
+	responses map[string]*db.APIIngestResponseSet) (string, error) {
 	ops := append([]string(nil), opIDs...)
 	params := append([]string(nil), paramIDs...)
 	sort.Strings(ops)
@@ -550,6 +620,29 @@ func asmSpecRevisionID(src asmSpecSource, originID, scopeRev, parser string, opI
 			}
 			sort.Strings(toks)
 			members = append(append(members, id), toks...)
+		}
+	}
+	if len(responses) > 0 {
+		members = append(members, "responses")
+		for _, id := range ops {
+			set := responses[id]
+			if set == nil {
+				continue
+			}
+			members = append(members, id, "rs_"+set.Status)
+			decls := append([]db.APIIngestResponseDeclaration(nil), set.Declarations...)
+			sort.Slice(decls, func(i, j int) bool { return decls[i].Selector < decls[j].Selector })
+			for _, d := range decls {
+				content := "c0"
+				if d.DeclaresContent {
+					content = "c1"
+				}
+				members = append(members, "s_"+strings.ToLower(d.Selector), content, "d_"+d.DescriptionStatus)
+				if d.DescriptionStatus == asm.OfflineOpenAPIDescriptionRetained {
+					sum := sha256.Sum256([]byte(d.Description))
+					members = append(members, hex.EncodeToString(sum[:]))
+				}
+			}
 		}
 	}
 	k, err := asm.APIRevisionContentKey(src.Domain, members...)

@@ -121,7 +121,7 @@ func asmImportCapPhaseRun(t *testing.T, f *asmFixture, doc []byte, mapping asm.A
 	ctx, cancel := context.WithTimeout(context.Background(), asmImportTimeout)
 	defer cancel()
 	res, err := asm.NormalizeOfflineOpenAPI(ctx, doc, asm.DefaultOfflineOpenAPILimits(), mapping,
-		asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy})
+		asmImportPolicy())
 	t1 := time.Now()
 	if err != nil {
 		t.Fatalf("normalize: %v", err)
@@ -214,7 +214,7 @@ func TestOfflineImportCapacityMaxSize(t *testing.T) {
 	// Admissibility of the maximum document, and normalization plus mapping alone (no database).
 	doc := asmImportCapDoc(ops, params, 0, 0)
 	res, err := asm.NormalizeOfflineOpenAPI(context.Background(), doc, asm.DefaultOfflineOpenAPILimits(), mapping("probe"),
-		asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy})
+		asmImportPolicy())
 	if err != nil {
 		t.Fatalf("the maximum document is not admissible: %v", err)
 	}
@@ -234,7 +234,7 @@ func TestOfflineImportCapacityMaxSize(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		s := time.Now()
 		r, err := asm.NormalizeOfflineOpenAPI(context.Background(), doc, asm.DefaultOfflineOpenAPILimits(), mapping("probe"),
-			asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy})
+			asmImportPolicy())
 		norm = append(norm, time.Since(s))
 		if err != nil {
 			t.Fatal(err)
@@ -267,7 +267,7 @@ func TestOfflineImportCapacityMaxSize(t *testing.T) {
 	// the revision the entry point would store.
 	store := func(doc []byte, m asm.APIOriginIdentity) {
 		r, err := asm.NormalizeOfflineOpenAPI(context.Background(), doc, asm.DefaultOfflineOpenAPILimits(), m,
-			asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy})
+			asmImportPolicy())
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -47,12 +47,12 @@ func dropLegacyImportMigrationIfRecorded(t *testing.T, d *DB) {
 func TestMigrationASMLegacyImportOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "legacyolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{legacyImportMigration: nil, hostScanMigration: nil, indexOrderMigration: nil, sourceKeyMigration: nil})
+	older := migrationSet(t, fstest.MapFS{legacyImportMigration: nil, hostScanMigration: nil, indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5020", legacyImportMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5023")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5024")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	for _, tbl := range append(append([]string{}, legacyImportTables...), assetInventoryTables...) {
@@ -171,7 +171,7 @@ FROM asm_observations WHERE schedule_id = $1`, h.sid).Scan(&s); err != nil {
 // tables are created empty, the history is untouched, the import of it then works, and a second start changes nothing.
 func TestMigrationASMLegacyImportUpgradeImportsPriorHistory(t *testing.T) {
 	tmp := migrationTemp(t, "legacyupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{legacyImportMigration: nil, hostScanMigration: nil, indexOrderMigration: nil, sourceKeyMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{legacyImportMigration: nil, hostScanMigration: nil, indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil}))
 	conn := tmp.Conn(t)
 	for _, tbl := range legacyImportTables {
 		if migrationTableExists(t, conn, tbl) {

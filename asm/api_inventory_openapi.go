@@ -13,6 +13,8 @@ import (
 type APIProjectionOmission struct {
 	ID     string `json:"id"`
 	Reason string `json:"reason"`
+	// Status is the response status selector of an omission of one declared response (#324), absent otherwise.
+	Status string `json:"status,omitempty"`
 }
 
 type APIOpenAPIProjection struct {
@@ -170,7 +172,24 @@ func BuildAPIOpenAPI31WithAuth(in APIProjectionInput, originID string, fields []
 	return buildAPIOpenAPI31(in, originID, fields, auth, apiOpenAPIDefaultNestedBounds())
 }
 
+// BuildAPIOpenAPI31WithResponses is BuildAPIOpenAPI31WithAuth with the declared responses of the documented operations
+// (#324, by operation id; see apiOpenAPIApplyDeclared). An operation without an entry gets no declared response.
+func BuildAPIOpenAPI31WithResponses(in APIProjectionInput, originID string, fields []APISchemaField, auth map[string]APIOperationAuth,
+	declared map[string]APIDeclaredResponses) (APIOpenAPIProjection, error) {
+	return buildAPIOpenAPI31Declared(in, originID, fields, auth, declared, apiOpenAPIDefaultNestedBounds())
+}
+
 func buildAPIOpenAPI31(in APIProjectionInput, originID string, fields []APISchemaField, auth map[string]APIOperationAuth, bounds apiOpenAPINestedBounds) (APIOpenAPIProjection, error) {
+	return buildAPIOpenAPI31Declared(in, originID, fields, auth, nil, bounds)
+}
+
+func buildAPIOpenAPI31Declared(in APIProjectionInput, originID string, fields []APISchemaField, auth map[string]APIOperationAuth,
+	declared map[string]APIDeclaredResponses, bounds apiOpenAPINestedBounds) (APIOpenAPIProjection, error) {
+	for _, d := range declared {
+		if !apiValidDeclaredResponses(d) {
+			return APIOpenAPIProjection{}, apiProjectionError()
+		}
+	}
 	for _, a := range auth {
 		if !a.Conflict && len(a.Tokens) == 0 {
 			return APIOpenAPIProjection{}, apiProjectionError()
@@ -391,6 +410,17 @@ func buildAPIOpenAPI31(in APIProjectionInput, originID string, fields []APISchem
 			}
 			operation["requestBody"] = body
 		}
+		if d, ok := declared[id]; ok {
+			bodySelectors := map[string]bool{}
+			for k := range bodies {
+				if k.direction == "response" {
+					bodySelectors[k.selector] = true
+				}
+			}
+			apiOpenAPIApplyDeclared(operation, responses, d, bodySelectors, func(status, reason string) {
+				omissions = append(omissions, APIProjectionOmission{ID: id, Reason: reason, Status: status})
+			})
+		}
 		if len(responses) == 0 {
 			responses["default"] = map[string]any{"description": "Response metadata not known", "x-artex-placeholder": true}
 		}
@@ -406,7 +436,10 @@ func buildAPIOpenAPI31(in APIProjectionInput, originID string, fields []APISchem
 		if omissions[i].ID != omissions[j].ID {
 			return omissions[i].ID < omissions[j].ID
 		}
-		return omissions[i].Reason < omissions[j].Reason
+		if omissions[i].Reason != omissions[j].Reason {
+			return omissions[i].Reason < omissions[j].Reason
+		}
+		return omissions[i].Status < omissions[j].Status
 	})
 	// Server URL has exactly one application base. Remove only the root slash
 	// to avoid a doubled slash when paths are appended.
@@ -421,7 +454,7 @@ func buildAPIOpenAPI31(in APIProjectionInput, originID string, fields []APISchem
 		"paths":   paths,
 		"x-artex-inventory": map[string]any{"reconstructed": true, "partial": true,
 			"origin_id": origin.ID, "omissions": omissions, "schema_projection": "identity_and_documented_claims",
-			"limitation": "Known identities; type, format, required, the integer bounds and the boolean keywords deprecated, readOnly, writeOnly and uniqueItems come only from documented schema claims (the latest revision of each specification source); a declared pattern, enum or default is named in x-artex-documented-constraints without its value; observed types only from x-artex-observed-types, never as type; operation security comes only from documented auth claims, under synthetic scheme names with no scopes, parameter names or URLs (x-artex-authentication is unknown without a claim); nested body schemas are inlined from the stored body paths as properties and items (no $ref), with no type, format or requiredness beyond the documented claims of each nested record; a nested property is in its parent's required list only when documented as required; a nested schema without a documented type, or standing for a record that is not stored, is an x-artex-placeholder; a nested record without a documented type, under a record that is not stored, or cut by the depth or node bound, is listed in omissions."},
+			"limitation": "Known identities; type, format, required, the integer bounds and the boolean keywords deprecated, readOnly, writeOnly and uniqueItems come only from documented schema claims (the latest revision of each specification source); a declared pattern, enum or default is named in x-artex-documented-constraints without its value; observed types only from x-artex-observed-types, never as type; operation security comes only from documented auth claims, under synthetic scheme names with no scopes, parameter names or URLs (x-artex-authentication is unknown without a claim); nested body schemas are inlined from the stored body paths as properties and items (no $ref), with no type, format or requiredness beyond the documented claims of each nested record; a nested property is in its parent's required list only when documented as required; a nested schema without a documented type, or standing for a record that is not stored, is an x-artex-placeholder; a nested record without a documented type, under a record that is not stored, or cut by the depth or node bound, is listed in omissions; declared responses (status, whether content is declared, description) come only from the latest revision of each specification source: a retained description is the source's own text, inert and untrusted (x-artex-description documented), a withheld or conflicting one is never invented and its response is listed in omissions with its status, and x-artex-declared-responses is unknown for a documented operation whose revision predates stored declarations."},
 	}
 	if len(schemes) > 0 {
 		doc["components"] = map[string]any{"securitySchemes": schemes}

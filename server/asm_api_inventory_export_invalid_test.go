@@ -32,7 +32,7 @@ func TestASMAPIInventoryExportsInvalidStoredSchema(t *testing.T) {
 	pg, ctx, sid := f.s.m.pg, context.Background(), f.e
 	mapping := asm.APIOriginIdentity{ScheduleID: sid, Scheme: "https", Host: "www.asm-t.example", BasePath: "/"}
 	res, err := asm.NormalizeOfflineOpenAPI(ctx, []byte(apiInvalidDoc), asm.DefaultOfflineOpenAPILimits(), mapping,
-		asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy})
+		asmImportPolicy())
 	if err != nil {
 		t.Fatal(err)
 	}
