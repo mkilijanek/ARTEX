@@ -215,6 +215,9 @@ type apiCanonOperation struct {
 	AuthenticationClaims apiCanonClaimSet  `json:"authentication_claims"`
 	Evidence             *apiCanonEvidence `json:"latest_evidence"`
 	Correlation          *apiOpCorrelation `json:"correlation,omitempty"`
+	// DeclaredResponses (#324) is what the documenting sources declare about the operation's responses; absent for an
+	// operation that is not documented.
+	DeclaredResponses *apiCanonDeclaredResponses `json:"declared_responses,omitempty"`
 }
 
 type apiCanonParameter struct {
@@ -387,7 +390,8 @@ func apiCanonOperationOf(schedule int64, o db.APIProjectionOperationRow, origins
 	key, err := asm.APIOperationKey(asm.APIOperationIdentity{ScheduleID: schedule, ServiceID: o.ServiceID, Method: o.Method, Kind: o.Kind, SafePath: o.SafePath})
 	auth, authClaims := claims.authentication(o.ID)
 	c := apiCanonOperation{APIOperationRow: o.APIOperationRow, OriginStatus: "known", Identity: apiIdentityStatus(err == nil && key == o.ID),
-		Authentication: auth, AuthenticationClaims: authClaims, Evidence: apiCanonEvidenceOf(o.SourceID, o.EvidenceRef)}
+		Authentication: auth, AuthenticationClaims: authClaims, Evidence: apiCanonEvidenceOf(o.SourceID, o.EvidenceRef),
+		DeclaredResponses: claims.canonicalResponses(o.ID)}
 	if o.OriginID == "" || !origins[o.OriginID] {
 		c.OriginStatus = "unknown"
 	}
@@ -462,6 +466,11 @@ type apiExportClaims struct {
 	// ops are the documented operation claims (#442) of the selection's operations, by operation, in the order of
 	// db.LoadAPIExportOperationClaims (source, kind, value).
 	ops map[string][]asm.APIOperationClaim
+	// declared are the merged declared responses (#324) of the selection's operations: an entry for every documented
+	// operation ("unknown" without a stored set), none for another (apiExportLoadResponses). responseSources are the
+	// sets each source stated, for api_inventory.json.
+	declared        map[string]asm.APIDeclaredResponses
+	responseSources map[string][]apiCanonResponseSource
 }
 
 // apiExportLoadClaims reads and aggregates the claims of the selection's parameters. A selection with more claims than
@@ -503,6 +512,9 @@ func apiExportLoadClaims(ctx context.Context, x *apiInvSelected) (apiExportClaim
 		return apiExportClaims{}, errAPIExportTooLarge
 	}
 	x.omitted = apiAddOmissions(x.omitted, "operation_auth", "auth_claim_invalid", out.addOperationClaims(opRows))
+	if err := apiExportLoadResponses(ctx, x, &out); err != nil {
+		return apiExportClaims{}, err
+	}
 	return out, nil
 }
 
@@ -738,7 +750,7 @@ func apiOpenAPIDocument(x apiInvSelected, originID string, claims apiExportClaim
 	if err := apiExportComplete(x); err != nil {
 		return nil, err
 	}
-	proj, err := asm.BuildAPIOpenAPI31WithAuth(x.input, originID, claims.agg.Fields, claims.projectionAuth())
+	proj, err := asm.BuildAPIOpenAPI31WithResponses(x.input, originID, claims.agg.Fields, claims.projectionAuth(), claims.declared)
 	if err != nil {
 		// The records were validated one by one (apiProjectionInput) and the origin is known: what is left is a bound.
 		return nil, errAPIExportTooLarge

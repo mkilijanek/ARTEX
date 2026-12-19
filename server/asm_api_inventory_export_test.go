@@ -677,7 +677,7 @@ func TestASMAPIInventoryExportsCarryClaims(t *testing.T) {
 	importInput := func(doc string) db.APIRevisionInput {
 		t.Helper()
 		res, err := asm.NormalizeOfflineOpenAPI(ctx, []byte(doc), asm.DefaultOfflineOpenAPILimits(), mapping,
-			asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy})
+			asmImportPolicy())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -832,7 +832,7 @@ func TestASMAPIInventoryExportsCarryClaims(t *testing.T) {
 		t.Errorf("the documented presence flag of the limit parameter is not in the OpenAPI document: %s", bodies[paths[1]])
 	}
 	rt, err := asm.NormalizeOfflineOpenAPI(ctx, []byte(bodies[paths[1]]), asm.DefaultOfflineOpenAPILimits(), mapping,
-		asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy})
+		asmImportPolicy())
 	if err != nil {
 		t.Fatalf("round trip: %v", err)
 	}
@@ -1194,7 +1194,7 @@ func TestASMAPIInventoryOpenAPIBasePath(t *testing.T) {
 	f := newAPIInvFixture(t)
 	pg, ctx, sid := f.s.m.pg, context.Background(), f.e
 	mapping := asm.APIOriginIdentity{ScheduleID: sid, Scheme: "https", Host: "www.asm-t.example", BasePath: "/api/v2"}
-	policy := asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy}
+	policy := asmImportPolicy()
 	res, err := asm.NormalizeOfflineOpenAPI(ctx, []byte(asmClaimsDoc), asm.DefaultOfflineOpenAPILimits(), mapping, policy)
 	if err != nil {
 		t.Fatal(err)

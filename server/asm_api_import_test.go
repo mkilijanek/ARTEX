@@ -177,7 +177,7 @@ func TestOfflineImportStoresDocumentedRevisionAndReplays(t *testing.T) {
 	}
 	r := revs[0]
 	if r.RevisionID != rid || r.SourceKind != "specification" || r.FactKind != "documented" || r.Coverage != "partial" ||
-		r.ParserRevision != "offline-openapi-2" || r.PolicyRevision != asmImportPolicyRevision || r.RunID != nil ||
+		r.ParserRevision != "offline-openapi-3" || r.PolicyRevision != asmImportPolicyRevision || r.RunID != nil ||
 		r.Operations != 2 || r.Parameters != 10 || r.ScopeRevision == "" {
 		t.Fatalf("revision %+v (id %s)", r, rid)
 	}

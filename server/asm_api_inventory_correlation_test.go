@@ -73,7 +73,7 @@ func TestASMAPIInventoryCorrelation(t *testing.T) {
 	pg, ctx, sid := f.s.m.pg, context.Background(), f.e
 	const host = "www.asm-t.example"
 	mapping := asm.APIOriginIdentity{ScheduleID: sid, Scheme: "https", Host: host, BasePath: "/api/v2"}
-	policy := asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy}
+	policy := asmImportPolicy()
 	res, err := asm.NormalizeOfflineOpenAPI(ctx, []byte(asmClaimsDoc), asm.DefaultOfflineOpenAPILimits(), mapping, policy)
 	if err != nil {
 		t.Fatal(err)
@@ -278,7 +278,7 @@ func apiCorrImport(t *testing.T, pg *db.DB, sid int64, host, revision, scanRevis
 	t.Helper()
 	ctx := context.Background()
 	mapping := asm.APIOriginIdentity{ScheduleID: sid, Scheme: "https", Host: host, BasePath: "/api/v2"}
-	policy := asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy}
+	policy := asmImportPolicy()
 	res, err := asm.NormalizeOfflineOpenAPI(ctx, []byte(asmClaimsDoc), asm.DefaultOfflineOpenAPILimits(), mapping, policy)
 	if err != nil {
 		t.Fatal(err)

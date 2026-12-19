@@ -69,7 +69,7 @@ var asmAuthBad = []string{strings.ToLower(asmAuthS), "well-known", "x-sentinel",
 func asmAuthImport(t *testing.T, doc string, sid int64, mapping asm.APIOriginIdentity) (db.APIRevisionInput, asm.OfflineOpenAPIResult) {
 	t.Helper()
 	res, err := asm.NormalizeOfflineOpenAPI(context.Background(), []byte(doc), asm.DefaultOfflineOpenAPILimits(), mapping,
-		asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy})
+		asmImportPolicy())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +175,8 @@ func TestOfflineImportAuthClaimsNormalized(t *testing.T) {
 			claims[id] = x.Claims
 		}
 	}
-	if rid, err := asmImportRevisionID(strings.TrimPrefix(p.SourceID, "import-"), p.ScopeRevision, p.ParserRevision, opIDs, paramIDs, claims); err != nil || rid != p.RevisionID {
+	if rid, err := asmSpecRevisionIDWithResponses(asmImportSource, strings.TrimPrefix(p.SourceID, "import-"), p.ScopeRevision, p.ParserRevision, opIDs, paramIDs, claims, nil,
+		asmTestResponses(p.Operations)); err != nil || rid != p.RevisionID {
 		t.Errorf("a document without security: revision id %q (%v), want the id without an auth section %q", p.RevisionID, err, rid)
 	}
 }
@@ -303,7 +304,7 @@ func TestOfflineImportAuthClaimsStoredAndExported(t *testing.T) {
 	}
 	apiOpenAPIWalk(t, m, "$")
 	back, err := asm.NormalizeOfflineOpenAPI(ctx, []byte(doc), asm.DefaultOfflineOpenAPILimits(), mapping,
-		asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy})
+		asmImportPolicy())
 	if err != nil {
 		t.Fatalf("the exported document does not normalize: %v", err)
 	}
@@ -407,4 +408,17 @@ func TestOfflineImportAuthClaimsConflictAcrossSources(t *testing.T) {
 	if strings.Contains(w.Body.String(), "http_bearer") {
 		t.Error("the OpenAPI export states the conflicting bearer claim")
 	}
+}
+
+// asmTestResponses are the response sets (#324) of an import input, by operation id, as asmSpecRevision keys them.
+func asmTestResponses(ops []db.APIIngestOperation) map[string]*db.APIIngestResponseSet {
+	out := map[string]*db.APIIngestResponseSet{}
+	for _, o := range ops {
+		if o.Responses == nil {
+			continue
+		}
+		id, _ := asm.APIOperationKey(o.Identity)
+		out[id] = o.Responses
+	}
+	return out
 }
