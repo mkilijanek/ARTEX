@@ -32,7 +32,14 @@ let running = false;
 let counter = 0;
 export const isPdfExportRunning = () => running;
 
-const newRequestId = () => `pdf-${Date.now().toString(36)}-${++counter}-${Math.random().toString(36).slice(2, 10)}`;
+// The id only correlates replies of this page's own worker; it is not a secret. It still comes from the platform
+// CSPRNG so that no Math.random value is used for an identifier (code scanning js/insecure-randomness).
+const randomTag = () => {
+  const b = new Uint32Array(2);
+  globalThis.crypto.getRandomValues(b);
+  return b[0].toString(36) + b[1].toString(36);
+};
+const newRequestId = () => `pdf-${Date.now().toString(36)}-${++counter}-${randomTag()}`;
 
 /**
  * @param {object} o
