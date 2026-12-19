@@ -308,6 +308,17 @@ type Result struct {
 // existing and is listed in Changes.PendingResolution. A finding the current
 // run reports again is a positive observation: it is stored as reported, with
 // MissedRuns 0.
+//
+// Conflicting sources (#561, ADR 0022 C1/C2/C7): a current asset with
+// Conflicts (its sources disagree on a lifecycle-relevant field, such as its
+// addresses) gives no qualifying evidence for any of its facts, under the
+// legacy rule and with coverage alike. Its baseline ports and services are
+// carried (never closed or cleared), its baseline findings stay existing
+// (never resolved, Finding.MissedRuns unchanged), and its own MissedRuns is
+// carried from the baseline (neither reset nor incremented). With a coverage
+// version each withheld fact is listed in Unverified with reason
+// conflicting. Positive changes (a new port, a new service value) are still
+// reported. Without Conflicts nothing changes.
 func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 	n := opts.RemovalAfterRuns
 	if n < 1 {
@@ -326,10 +337,15 @@ func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 
 	base := indexAssets(baseline.Assets)
 	cur := indexAssets(current.Assets)
+	conflicted := map[string]bool{} // current assets with a conflicting lifecycle field (#561)
 
 	for _, key := range sortedKeys(cur) {
 		a := cur[key]
 		b, existed := base[key]
+		conflict := len(a.Conflicts) > 0
+		if conflict {
+			conflicted[key] = true
+		}
 		if !existed {
 			if !a.ThirdParty {
 				ch.NewAssets = append(ch.NewAssets, key)
@@ -342,12 +358,15 @@ func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 			if a.FirstSeen.IsZero() {
 				a.FirstSeen = opts.Now
 			}
-			a = diffAsset(&ch, key, b, a, opts.Complete, cov)
+			a = diffAsset(&ch, key, b, a, opts.Complete, cov, conflict)
 		}
 		if a.LastSeen.IsZero() || !opts.Now.IsZero() {
 			a.LastSeen = opts.Now
 		}
 		a.MissedRuns = 0
+		if conflict && existed {
+			a.MissedRuns = b.MissedRuns // conflict is not qualifying evidence: neither reset nor incremented (#561)
+		}
 		res.Assets = append(res.Assets, a)
 	}
 
@@ -409,7 +428,10 @@ func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 		}
 		f := baseF[id]
 		resolve := opts.Complete
-		if cov != nil {
+		if conflicted[assetKeyOf(f.Asset)] {
+			resolve = false // the asset's sources disagree: no qualifying evidence for its findings (#561)
+			cov.conflict(UnverifiedAbsence{Kind: FactFinding, Asset: assetKeyOf(f.Asset), FindingID: f.ID, MissedRuns: f.MissedRuns})
+		} else if cov != nil {
 			resolve = false
 			if cov.findingAbsent(f) { // also requires a complete run
 				f.MissedRuns++
@@ -522,8 +544,10 @@ func sortedKeys[V any](m map[string]V) []string {
 // the asset key and returns a as it is stored. Without coverage (cov nil) a
 // is returned unchanged; with coverage, baseline ports and services whose
 // absence is unverified are carried into the returned copy (a.Ports of the
-// input is never modified).
-func diffAsset(ch *Changes, key string, b, a Asset, complete bool, cov *coverageDiff) Asset {
+// input is never modified). With conflict (the asset's sources disagree on a
+// lifecycle-relevant field, #561) every baseline port and service the current
+// run lacks is carried the same way, whatever the run and its coverage.
+func diffAsset(ch *Changes, key string, b, a Asset, complete bool, cov *coverageDiff, conflict bool) Asset {
 	if b.Ownership != a.Ownership && b.Ownership != "" && a.Ownership != "" {
 		ch.OwnershipChanges = append(ch.OwnershipChanges, OwnershipChange{Asset: key, From: b.Ownership, To: a.Ownership})
 	}
@@ -545,6 +569,11 @@ func diffAsset(ch *Changes, key string, b, a Asset, complete bool, cov *coverage
 			continue
 		}
 		if old.Service != p.Service || old.Version != p.Version {
+			if conflict && serviceCleared(old, p) {
+				cov.conflict(UnverifiedAbsence{Kind: FactService, Asset: key, Port: old.Port, Proto: old.proto()})
+				restored[k] = old
+				continue
+			}
 			if cov != nil && serviceCleared(old, p) && !cov.serviceAbsent(key, old) {
 				restored[k] = old
 				continue
@@ -556,10 +585,15 @@ func diffAsset(ch *Changes, key string, b, a Asset, complete bool, cov *coverage
 			})
 		}
 	}
-	if complete || cov != nil {
+	if complete || cov != nil || conflict {
 		for _, k := range sortedKeys(bp) {
 			if _, still := ap[k]; !still {
 				p := bp[k]
+				if conflict {
+					cov.conflict(UnverifiedAbsence{Kind: FactPort, Asset: key, Port: p.Port, Proto: p.proto()})
+					carried = append(carried, p)
+					continue
+				}
 				if cov != nil && !cov.portAbsent(key, p) {
 					carried = append(carried, p)
 					continue

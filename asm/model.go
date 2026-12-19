@@ -90,6 +90,44 @@ type Asset struct {
 	// server and is information only. Unlike ThirdParty it does not change the diff: a new or removed name under a
 	// seed domain is the organisation's own change (a takeover candidate included), so it is still reported.
 	ExternalHosting bool `json:"external_hosting,omitempty"`
+	// Conflicts marks the lifecycle-relevant fields on which the sources of
+	// one run disagree (#561, ADR 0022 C7): no winner was picked for them.
+	// Diff treats every fact of such an asset as not qualifying evidence
+	// (see Diff). Omitted while empty, so the output of a single source is
+	// unchanged; a consumer that ignores it keeps working.
+	Conflicts []FieldConflict `json:"conflicts,omitempty"`
+}
+
+// MaxConflictSources bounds FieldConflict.Sources.
+const MaxConflictSources = 8
+
+// FieldConflict is one lifecycle-relevant field of an asset (by its
+// assets.json path, such as "ips") on which sources disagree after
+// normalization, with the disagreeing sources: sorted in byte order, at most
+// MaxConflictSources, the number left out in SourcesOmitted. It names
+// sources, never values, and ranks none of them.
+type FieldConflict struct {
+	Field          string   `json:"field"`
+	Sources        []string `json:"sources"`
+	SourcesOmitted int      `json:"sources_omitted,omitempty"`
+}
+
+// NewFieldConflict returns the conflict of field among sources, sorted,
+// de-duplicated and bounded by MaxConflictSources.
+func NewFieldConflict(field string, sources []string) FieldConflict {
+	s := append([]string{}, sources...)
+	sort.Strings(s)
+	out := s[:0]
+	for i, v := range s {
+		if i == 0 || v != s[i-1] {
+			out = append(out, v)
+		}
+	}
+	c := FieldConflict{Field: field, Sources: out}
+	if len(out) > MaxConflictSources {
+		c.Sources, c.SourcesOmitted = out[:MaxConflictSources:MaxConflictSources], len(out)-MaxConflictSources
+	}
+	return c
 }
 
 // Key is the identity of an asset across runs.

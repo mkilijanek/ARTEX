@@ -31,6 +31,7 @@ import (
 //	http.status                                     http of the run
 //	first_seen                                      the asset row's first_seen (schedule-wide)
 //	last_seen                                       the newest observed_at of the run for the asset
+//	conflicts                                       the lifecycle-relevant fields its sources disagree on (#561)
 //
 // assets.json is asm.Diff(baseline, current).Assets; the projection is the durable counterpart of current only, so
 // first_seen, last_seen, missed_runs and the carry-over of baseline entries are stamped by Diff whichever input it gets.
@@ -49,12 +50,99 @@ import (
 // Observed and inferred stay apart: assets.json has one service field, so the projection reports in Inferred every
 // value it filled from an inferred observation (service_hint), and never lets an inferred value replace an observed one.
 //
-// Several sources (#542, ADR 0022 C7): the model keeps every source's observation of a subject and kind side by side, and
-// the projection reads them all. A set value (ips, ports) is the union over the sources, in the order of
-// db.ListASMRunObservations (which ends with the source, so the order is fixed). A single value (ports[].service, tls,
-// http) follows the rule below, which never names a source: the source in byte order only breaks an exact tie of
-// observed_at on the same endpoint, so that the result is deterministic. It is no preference among sources; none is
-// defined yet.
+// Several sources (#542, #561, ADR 0022 C7): the model keeps every source's observation of a subject and kind side by
+// side, and the projection reads them all. How each field combines them is fixed by its class in asmProjectionFields;
+// nothing ever names a source or ranks one above another.
+//   - A descriptive field (a single value) follows the newest-wins rule below. The source in byte order only breaks an
+//     exact tie of observed_at on the same endpoint, so that the result is deterministic; it is no preference.
+//   - A lifecycle-relevant field is one Diff or the run's scope uses to decide existence, coverage, finding identity,
+//     absence or remediation, or authorization. No winner is picked for it. Either its sources cannot disagree (one
+//     schedule-wide asset row; a presence with no value), or, where they can (ips), a disagreement after normalization
+//     is recorded as an asm.FieldConflict on the asset (asset.conflicts: the field and the sorted, bounded list of the
+//     disagreeing sources). The value stays the union of what the sources observed, so nothing is dropped, and
+//     asm.Diff treats every fact of a conflicting asset as not qualifying evidence: no removal, port close, service
+//     clear or finding resolution, and no MissedRuns increment or reset.
+//
+// A run with one source never has a conflict, so its assets.json is byte-identical to the output before #561
+// (conflicts is omitted while empty). The marker is additive (ADR 0022 C7): a consumer that ignores it keeps working,
+// and the marker itself is the evidence of the disagreement. asm.ParseSnapshot knows the field; a binary from before
+// #561 would refuse a file that carries it, but only a recovered run (partial, never a baseline) writes assets.json
+// from this projection.
+
+// asmFieldClass is the class of a field the projection fills (#561).
+type asmFieldClass string
+
+const (
+	// asmFieldDescriptive: shown to the operator, compared at most into a change report (version_changes,
+	// certificate_changes); never decides existence, coverage, finding identity, absence, remediation or scope.
+	asmFieldDescriptive asmFieldClass = "descriptive"
+	// asmFieldLifecycle: used for existence, coverage, finding identity, absence or remediation, or authorization and
+	// scope. Never newest-wins.
+	asmFieldLifecycle asmFieldClass = "lifecycle"
+)
+
+// asmFieldMerge is how the projection combines the observations of several sources for one field.
+type asmFieldMerge string
+
+const (
+	asmMergeAssetRow asmFieldMerge = "asset_row" // one schedule-wide asset row joined onto every observation: one value
+	asmMergeLatest   asmFieldMerge = "latest"    // the newest observed_at of the run (an aggregate, no source picked)
+	asmMergePresence asmFieldMerge = "presence"  // present when any source observed it; the kind carries no value
+	asmMergeConflict asmFieldMerge = "conflict"  // the union of the values; a disagreement is marked, no winner
+	asmMergeNewest   asmFieldMerge = "newest"    // observed over inferred, newest, smallest endpoint key, then source
+)
+
+// asmProjectedField is the class of one projected field and how its sources combine.
+type asmProjectedField struct {
+	class asmFieldClass
+	merge asmFieldMerge
+}
+
+// asmProjectionFields is the reviewed table of every assets.json field the projection fills, by JSON path (#561).
+// There is no default class: TestASMProjectionFieldTable fails when the projection fills a field missing here.
+// A lifecycle field is never asmMergeNewest.
+var asmProjectionFields = map[string]asmProjectedField{
+	// host is Asset.Key: the identity Diff matches assets, findings (Finding.Asset) and inventory entries by. It comes
+	// from the asset row, so sources cannot disagree on it.
+	"host": {asmFieldLifecycle, asmMergeAssetRow},
+	// ownership decides scope (an unverified asset is not the organisation's) and feeds ownership_changes. Asset row.
+	"ownership": {asmFieldLifecycle, asmMergeAssetRow},
+	// third_party gates removal: Diff never reports a third-party asset new, removed or pending. Asset row.
+	"third_party": {asmFieldLifecycle, asmMergeAssetRow},
+	// external_hosting is "information only" in Diff today, but it is the output of the scope classification (an owned
+	// name on addresses outside the owned networks), so it is classified lifecycle as the conservative choice. Asset
+	// row: sources cannot disagree on it.
+	"external_hosting": {asmFieldLifecycle, asmMergeAssetRow},
+	// first_seen is display bookkeeping: Diff replaces it with the baseline's value for a known asset. Asset row.
+	"first_seen": {asmFieldDescriptive, asmMergeAssetRow},
+	// last_seen is display bookkeeping (Diff stamps it from its clock when it has one); the newest observed_at of the
+	// run over every source, an aggregate rather than a pick.
+	"last_seen": {asmFieldDescriptive, asmMergeLatest},
+	// ips are the asset's resolved addresses: the run's scope is decided on them (asmObservationsInScope) and Diff
+	// matches inventory entries by them (shadow_it_candidates, possibly_decommissioned). Two sources can report
+	// different address sets for one name, so a disagreement is a conflict.
+	"ips": {asmFieldLifecycle, asmMergeConflict},
+	// ports[].port and ports[].proto: an open port exists when a completed dial recorded port_open. Diff closes a port
+	// on its absence. port_open has no value fields, so sources cannot disagree on a port; a source without a row is no
+	// observation, not a disagreeing one, and the presence is the union.
+	"ports[].port":  {asmFieldLifecycle, asmMergePresence},
+	"ports[].proto": {asmFieldLifecycle, asmMergePresence},
+	// ports[].service: the name reaches Diff only through version_changes, a change report. Its absence (an empty
+	// value) is what the service-absence rule (ADR 0022 C3) qualifies, but two sources that name different services
+	// both observed a service, so that presence never conflicts. Finding identity takes the component from the
+	// finding, not from this field. The observed-over-inferred rule is the basis of an observation, not a source rank.
+	"ports[].service": {asmFieldDescriptive, asmMergeNewest},
+	// tls.*: certificate and protocol display metadata. Diff compares fingerprint and not_after only into
+	// certificate_changes; TLS findings come from the inspection's own output, not from this projection.
+	"tls.fingerprint": {asmFieldDescriptive, asmMergeNewest},
+	"tls.not_after":   {asmFieldDescriptive, asmMergeNewest},
+	"tls.protocols":   {asmFieldDescriptive, asmMergeNewest},
+	"tls.ciphers":     {asmFieldDescriptive, asmMergeNewest},
+	// http.status: display metadata; no Diff rule reads it.
+	"http.status": {asmFieldDescriptive, asmMergeNewest},
+	// conflicts is the marker of this table's asmMergeConflict fields. Diff withholds every absence of a marked asset.
+	"conflicts": {asmFieldLifecycle, asmMergeAssetRow},
+}
 
 // asmProjection is the projection of one run.
 type asmProjection struct {
@@ -81,9 +169,10 @@ func (s *Server) asmProjectRun(ctx context.Context, scheduleID, runID int64) (as
 }
 
 // asmProject is the pure projection of a run's observations (in the order db.ListASMRunObservations returns them).
-// Where several observations of the run fill one value (a port probed on two addresses, or two sources of one fact), the
-// observed one wins over the inferred one, then the newest, then the smallest endpoint key, then the smallest source in
-// byte order, so the single values do not depend on row order.
+// Where several observations of the run fill one descriptive value (a port probed on two addresses, or two sources of
+// one fact), the observed one wins over the inferred one, then the newest, then the smallest endpoint key, then the
+// smallest source in byte order, so the single values do not depend on row order. A lifecycle value is never picked:
+// see asmProjectionFields.
 func asmProject(obs []db.ASMRunObservation) asmProjection {
 	type portAcc struct {
 		port      asm.Port
@@ -97,13 +186,15 @@ func asmProject(obs []db.ASMRunObservation) asmProjection {
 	type assetAcc struct {
 		a      asm.Asset
 		v4, v6 []string
-		ports  map[string]*portAcc
-		tlsAt  time.Time
-		tlsKey string
-		tlsSrc string
-		httpAt time.Time
-		httpK  string
-		httpS  string
+		// addrsBySrc is, per address kind (dns_a, dns_aaaa), the normalized address set each source reported (#561).
+		addrsBySrc map[string]map[string][]string
+		ports      map[string]*portAcc
+		tlsAt      time.Time
+		tlsKey     string
+		tlsSrc     string
+		httpAt     time.Time
+		httpK      string
+		httpS      string
 	}
 	newer := func(at time.Time, key, src string, curAt time.Time, curKey, curSrc string) bool {
 		return at.After(curAt) || (at.Equal(curAt) && (curKey == "" || key < curKey || (key == curKey && src < curSrc)))
@@ -131,10 +222,20 @@ func asmProject(obs []db.ASMRunObservation) asmProjection {
 			return p
 		}
 		switch o.Kind {
-		case "dns_a":
-			acc.v4 = asmAppendUnique(acc.v4, asmFieldStrings(o.Fields["addrs"])...)
-		case "dns_aaaa":
-			acc.v6 = asmAppendUnique(acc.v6, asmFieldStrings(o.Fields["addrs"])...)
+		case "dns_a", "dns_aaaa":
+			vals := asmFieldStrings(o.Fields["addrs"])
+			if o.Kind == "dns_a" {
+				acc.v4 = asmAppendUnique(acc.v4, vals...)
+			} else {
+				acc.v6 = asmAppendUnique(acc.v6, vals...)
+			}
+			if acc.addrsBySrc == nil {
+				acc.addrsBySrc = map[string]map[string][]string{}
+			}
+			if acc.addrsBySrc[o.Kind] == nil {
+				acc.addrsBySrc[o.Kind] = map[string][]string{}
+			}
+			acc.addrsBySrc[o.Kind][o.Source] = asmAppendUnique(acc.addrsBySrc[o.Kind][o.Source], vals...)
 		case "port_open":
 			pk().hasPortOp = true
 		case "service", "service_hint":
@@ -180,6 +281,9 @@ func asmProject(obs []db.ASMRunObservation) asmProjection {
 			// that is what the buffer records as its ips. It is the asset's key, not an observed value.
 			acc.a.IPs = []string{lit.String()}
 		}
+		if c, ok := asmAddrConflict(acc.addrsBySrc); ok {
+			acc.a.Conflicts = []asm.FieldConflict{c}
+		}
 		acc.a.Ports = []asm.Port{}
 		keys := make([]string, 0, len(acc.ports))
 		for k, p := range acc.ports {
@@ -205,6 +309,36 @@ func asmProject(obs []db.ASMRunObservation) asmProjection {
 	}
 	slices.SortStableFunc(out.Assets, func(a, b asm.Asset) int { return strings.Compare(a.Key(), b.Key()) })
 	return out
+}
+
+// asmAddrConflict reports the ips conflict of one asset (#561): for each address kind (dns_a, dns_aaaa), the sources
+// that reported it disagree when their normalized address sets (netip form, order and duplicates ignored) differ. A
+// source with no row of a kind reported nothing and does not disagree. The sources of every disagreeing kind are
+// listed, sorted in byte order and bounded by asm.MaxConflictSources.
+func asmAddrConflict(bySrc map[string]map[string][]string) (asm.FieldConflict, bool) {
+	var srcs []string
+	for _, kind := range []string{"dns_a", "dns_aaaa"} {
+		m := bySrc[kind]
+		if len(m) < 2 {
+			continue
+		}
+		sets := map[string]bool{}
+		for _, v := range m {
+			s := slices.Clone(v)
+			slices.Sort(s)
+			sets[strings.Join(slices.Compact(s), ",")] = true
+		}
+		if len(sets) < 2 {
+			continue
+		}
+		for src := range m {
+			srcs = asmAppendUnique(srcs, src)
+		}
+	}
+	if len(srcs) == 0 {
+		return asm.FieldConflict{}, false
+	}
+	return asm.NewFieldConflict("ips", srcs), true
 }
 
 func asmFieldStrings(v any) []string {

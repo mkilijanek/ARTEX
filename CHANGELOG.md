@@ -4,6 +4,20 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed: conflict-aware multi-source ASM projection (#561, Refs #542 #548 #559)
+
+- Every field the `assets.json` projection fills is classified in one reviewed table (`asmProjectionFields` in
+  `server/asm_projection.go`) as descriptive or lifecycle-relevant; a test fails for a filled field missing from it.
+  Descriptive fields (`ports[].service`, `tls.*`, `http.status`, `first_seen`, `last_seen`) keep newest-wins with the
+  deterministic tie-break. Lifecycle-relevant fields are never newest-wins: where two sources of one run report
+  different address sets for a name, the asset gets the additive marker `conflicts` (`[{"field":"ips","sources":[...]}]`,
+  sorted, at most 8 sources, `sources_omitted` beyond that); the addresses stay the union. `asm.Diff` treats every fact
+  of a marked asset as not qualifying evidence: no port close, service clear or finding resolution, `missed_runs` of
+  the asset and its findings neither reset nor incremented, each withheld fact listed in `unverified` with reason
+  `conflicting` (coverage runs). Single-source output is byte-identical (`conflicts` is omitted while empty). Only a
+  recovered run (partial, never a baseline) writes `assets.json` from the projection; a binary from before this change
+  refuses to parse a file that carries the marker.
+
 ### Changed: source-specific ASM observations are kept side by side (#542, Refs #246)
 
 - Migration `5023_asm_observation_source_key.sql` (downgrade-safe: yes; the next number after `5022`, provisional until

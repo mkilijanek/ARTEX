@@ -1042,9 +1042,10 @@ source)` (issue #542, ADR 0022 C7). The file of `5015` is unchanged.
   constraint changes; `TestMigrationASMObservationSourceKeyUpgradeKeepsRows` compares every row before and after.
 - **Reads.** `ListASMRunObservations` returns every source's row and orders them by host, kind, endpoint key, then the
   source in byte order. For a single source this is the order it had. The `assets.json` projection takes the union of the
-  sources for addresses and ports. For a single value (service, TLS, HTTP), the newest observation wins, then the
-  smallest endpoint key, then the smallest source in byte order. That last step is a determinism-only tie-break, not a
-  preference among sources.
+  sources for addresses and ports. For a descriptive single value (service, TLS, HTTP), the newest observation wins,
+  then the smallest endpoint key, then the smallest source in byte order. That last step is a determinism-only
+  tie-break, not a preference among sources. Where sources disagree on a lifecycle-relevant field (the address set of a
+  name), the asset carries the additive `conflicts` marker and `asm.Diff` takes none of its absences as evidence (#561).
 - **Downgrade-safe: yes.** A binary that does not ship `5023` refuses the database unless it is started with
   `ARTEX_SCHEMA_ALLOW_NEWER=5023`. Its queries do not depend on the key, and its drift report lists the changed key.
   No producer of this or an earlier release writes two sources for one subject and kind, so an older binary reads
