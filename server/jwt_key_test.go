@@ -82,10 +82,20 @@ func TestLegacyKeyFileIsSetAsideWhenTheKeyExists(t *testing.T) {
 func TestLegacyKeyLinkIsNeverFollowed(t *testing.T) {
 	keyDir, dataDir, other := t.TempDir(), t.TempDir(), t.TempDir()
 	target := filepath.Join(other, "secret")
-	if err := os.WriteFile(target, []byte("TARGET-0123456789-0123456789-0123456789"), 0o644); err != nil {
+	const content = "TARGET-0123456789-0123456789-0123456789"
+	if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(target, filepath.Join(dataDir, jwtKeyFilename)); err != nil {
+	// Chmod sets the mode exactly: the WriteFile mode is masked by the process umask (0640 under umask 0027).
+	if err := os.Chmod(target, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dataDir, jwtKeyFilename)
+	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
 	captureServerLog(t)
@@ -93,8 +103,24 @@ func TestLegacyKeyLinkIsNeverFollowed(t *testing.T) {
 	if err != nil || strings.HasPrefix(string(key), "TARGET") {
 		t.Fatalf("key %q err %v", key, err)
 	}
-	if fi, err := os.Stat(target); err != nil || fi.Mode().Perm() != 0o644 {
-		t.Fatalf("the link target changed: %v %v", fi, err)
+	// The target is untouched: same mode, same content, same modification time.
+	after, err := os.Stat(target)
+	if err != nil || after.Mode() != before.Mode() || after.Mode().Perm() != 0o644 || !after.ModTime().Equal(before.ModTime()) {
+		t.Fatalf("the link target changed: before %v after %v err %v", before, after, err)
+	}
+	if b, err := os.ReadFile(target); err != nil || string(b) != content {
+		t.Fatalf("the link target content changed: %q %v", b, err)
+	}
+	// The link itself was set aside as a link (renamed, not followed or copied), and nothing remains at its name.
+	if _, err := os.Lstat(link); !os.IsNotExist(err) {
+		t.Fatalf("the link is still at its name: %v", err)
+	}
+	ents, _ := filepath.Glob(filepath.Join(dataDir, jwtKeyFilename+".ignored-*"))
+	if len(ents) != 1 {
+		t.Fatalf("set-aside entries: %v", ents)
+	}
+	if fi, err := os.Lstat(ents[0]); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("the set-aside entry is not the link: %v %v", fi, err)
 	}
 }
 
