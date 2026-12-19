@@ -90,6 +90,79 @@ type Asset struct {
 	// server and is information only. Unlike ThirdParty it does not change the diff: a new or removed name under a
 	// seed domain is the organisation's own change (a takeover candidate included), so it is still reported.
 	ExternalHosting bool `json:"external_hosting,omitempty"`
+	// Conflicts marks the conflict-sensitive fields on which the sources of
+	// one run disagree (#561, ADR 0022 C7), with every competing value and
+	// its provenance: no winner was picked. Diff keeps the last verified
+	// baseline value of a conflicting field and takes none of its related
+	// facts as qualifying evidence (see Diff). Omitted while empty, so the
+	// output of a single source is unchanged; a consumer that ignores it
+	// keeps working.
+	Conflicts []FieldConflict `json:"conflicts,omitempty"`
+}
+
+// MaxConflictCandidates bounds FieldConflict.Candidates.
+const MaxConflictCandidates = 8
+
+// FieldConflict.Projected: what the asset's own field holds while it is in
+// conflict.
+const (
+	// ConflictWithheld: no value was picked. In the projection the field is
+	// empty; in a Diff result it is the last verified baseline value (or
+	// empty for a fact with no baseline).
+	ConflictWithheld = "withheld"
+	// ConflictObservedCandidates: the field (ips) is the union of the
+	// candidates the sources observed, not an authoritative resolved set.
+	// In a Diff result of an asset with a baseline it is the last verified
+	// baseline value (ConflictLastVerified).
+	ConflictObservedCandidates = "observed_candidates"
+	// ConflictLastVerified: Diff replaced the field with the last verified
+	// baseline value.
+	ConflictLastVerified = "last_verified"
+)
+
+// FieldConflict is one conflict-sensitive field of an asset (by its
+// assets.json path, such as "ips" or "ports[].service", with the port and
+// transport for a ports[] field) on which sources disagree after
+// canonicalization. Candidates are every competing value with its source and
+// observation time, sorted by source, then time, then value, at most
+// MaxConflictCandidates (the number left out in CandidatesOmitted). Their
+// order is deterministic and is no evidence of truth.
+type FieldConflict struct {
+	Field             string              `json:"field"`
+	Port              int                 `json:"port,omitempty"`
+	Proto             string              `json:"proto,omitempty"`
+	Projected         string              `json:"projected"`
+	Candidates        []ConflictCandidate `json:"candidates"`
+	CandidatesOmitted int                 `json:"candidates_omitted,omitempty"`
+}
+
+// ConflictCandidate is one source's canonical value of a conflicting field
+// (a set for ips, one element for a scalar) and when it was observed.
+type ConflictCandidate struct {
+	Source     string    `json:"source"`
+	ObservedAt time.Time `json:"observed_at"`
+	Values     []string  `json:"values"`
+}
+
+// NewFieldConflict returns the conflict of field (port, proto for a ports[]
+// field) with its candidates sorted and bounded by MaxConflictCandidates.
+func NewFieldConflict(field string, port int, proto, projected string, cands []ConflictCandidate) FieldConflict {
+	cs := append([]ConflictCandidate{}, cands...)
+	sort.Slice(cs, func(i, j int) bool {
+		a, b := cs[i], cs[j]
+		if a.Source != b.Source {
+			return a.Source < b.Source
+		}
+		if !a.ObservedAt.Equal(b.ObservedAt) {
+			return a.ObservedAt.Before(b.ObservedAt)
+		}
+		return strings.Join(a.Values, "\x00") < strings.Join(b.Values, "\x00")
+	})
+	c := FieldConflict{Field: field, Port: port, Proto: proto, Projected: projected, Candidates: cs}
+	if len(cs) > MaxConflictCandidates {
+		c.Candidates, c.CandidatesOmitted = cs[:MaxConflictCandidates:MaxConflictCandidates], len(cs)-MaxConflictCandidates
+	}
+	return c
 }
 
 // Key is the identity of an asset across runs.

@@ -4,6 +4,27 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed: conflict-aware multi-source ASM projection (#561, Refs #542 #548 #559)
+
+- Every field the `assets.json` projection fills is classified in one reviewed table (`asmProjectionFields` in
+  `server/asm_projection.go`); a test fails for a filled field missing from it. Conflict-sensitive fields are `ips`,
+  `ports[].service`, `ports[].version`, `tls.fingerprint` and `tls.not_after`. Their observations of one subject (the
+  asset for `ips`, the endpoint for the others) by several sources are compared after canonicalization; a missing row
+  or field is unknown, not disagreement. Where they differ, no winner is picked: the asset gets the additive marker
+  `conflicts` (`field`, `port`/`proto`, `projected`, and every candidate with its `source`, `observed_at` and
+  `values`; at most 8, `candidates_omitted` beyond), a conflicting scalar is withheld, and `ips` is the union labelled
+  `observed_candidates` (never used to widen scope). Display-only fields (`tls.protocols`, `tls.ciphers`,
+  `http.status`, `first_seen`, `last_seen`) keep newest-wins with the deterministic tie-break.
+- `asm.Diff` keeps the last verified baseline value of a conflicting field (`projected: last_verified`), so a conflict,
+  or a winner flipping between nights, makes no version or certificate change, and a later consensus is compared with
+  the last verified value. Related facts are not qualifying evidence: an `ips` conflict withholds every absence of the
+  host (no port close, service clear or finding resolution; `missed_runs` carried); a service, version or certificate
+  conflict withholds the resolution of the asset's findings checked by the service probe or the TLS inspection.
+  Unrelated facts are decided on their own evidence. Withheld absences are listed in `unverified` with reason
+  `conflicting` (coverage runs). Single-source output is byte-identical. The #548 multi-source test expectations are
+  updated to this contract. Only a recovered run (partial, never a baseline) writes `assets.json` from the projection;
+  a binary from before this change refuses to parse a file that carries the marker.
+
 ### Changed: source-specific ASM observations are kept side by side (#542, Refs #246)
 
 - Migration `5023_asm_observation_source_key.sql` (downgrade-safe: yes; the next number after `5022`, provisional until
@@ -13,8 +34,9 @@ All notable changes to this project are documented in this file. The format is b
   rows, their read order and the `assets.json` of a single-source run are unchanged. With two sources, the projection
   takes the union of addresses and ports. For a single value it keeps the existing rule (the newest, then the smallest
   endpoint key), and the source in byte order only breaks an exact tie; no source is preferred. Drop recipe
-  `rollback-drop-5023.sql` runs first of all the recipes. Where a run holds two sources for one fact, it keeps one row
-  by the same rule and deletes the others; see `docs/schema-upgrade.md`.
+  `rollback-drop-5023.sql` runs first of all the recipes. Where a run holds two sources for one fact, it refuses and
+  changes nothing (no ledger, key or row change; it never deletes a source's observation, #561): restore the
+  pre-upgrade dump instead; see `docs/schema-upgrade.md`.
 
 ### Added: export a finding's Detailed report as PDF or Markdown (#311, Refs #286)
 

@@ -27,7 +27,17 @@ const (
 	AbsenceReasonCoverageNotAchieved = "coverage_not_achieved" // ok/empty, but the required coverage was not achieved
 	AbsenceReasonRunIncomplete       = "run_incomplete"        // qualifying evidence, but the run is not complete
 	AbsenceReasonProducerNotRun      = "producer_not_run"      // the check ran clean, but the finding's producer (the model) did not look again
+	AbsenceReasonConflicting         = "conflicting"           // the asset's sources disagree on a lifecycle-relevant field (#561)
 )
+
+// conflict records, for a run with a coverage version, a fact of an asset
+// with a conflicting lifecycle-relevant field (Asset.Conflicts, #561) whose
+// absence was withheld. Without a coverage version it does nothing.
+func (c *coverageDiff) conflict(u UnverifiedAbsence) {
+	if c != nil {
+		c.report(u, AbsenceReasonConflicting)
+	}
+}
 
 // UnverifiedAbsence is a fact the run did not observe and could not prove
 // absent: it is carried over unchanged. Check and Target are the check and
