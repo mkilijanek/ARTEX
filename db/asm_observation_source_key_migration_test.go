@@ -145,10 +145,11 @@ func TestMigrationASMObservationSourceKeyOlderBinaryRefusesUnlessAllowed(t *test
 }
 
 // Up, down and up again on a populated table. The guarded drop restores the key of 5015 and removes the ledger row, only
-// when 5023 is the newest fork migration under its shipped name; where a run holds two sources for one subject and kind
-// it keeps the newest row, then the smallest source in byte order, and deletes the other; every single-source row stays
-// as it was; every earlier recipe refuses until it ran; the next start applies it again, keeping every row, and a
-// second source is stored beside the first again.
+// when 5023 is the newest fork migration under its shipped name. Where a run holds two sources for one subject and kind
+// it refuses and changes nothing, not the ledger, the key or a row: it never deletes a source's observation (#561), and
+// the operator restores the pre-upgrade dump. Once no run holds two sources, it runs and every row stays as it was;
+// every earlier recipe refuses until it ran; the next start applies it again, keeping every row, and a second source is
+// stored beside the first again.
 func TestMigrationASMObservationSourceKeyDropRecipeIsGuardedAndReversible(t *testing.T) {
 	tmp := dbtest.TempDatabase(t, dbtest.RequireServer(t), "obssrcdrop")
 	d := startup(t, tmp.DSN)
@@ -188,35 +189,35 @@ func TestMigrationASMObservationSourceKeyDropRecipeIsGuardedAndReversible(t *tes
 	requireGuardRefusal(t, "the 5020 recipe before 5023", rollbackRunScript(t, d.DB, rollbackDropLegacyImportFile), "5020 is not the newest fork migration")
 	requireGuardRefusal(t, "the 5015 recipe before 5023", rollbackRunScript(t, d.DB, rollbackDropAssetInventoryFile), "5015 is not the newest fork migration")
 
+	// Two sources for one subject and kind: refused, nothing changes (the ledger, the key, every row and sequence).
+	before = captureMigrationState(t, tmp)
+	requireGuardRefusal(t, "a run with two sources for one fact", rollbackRunScript(t, d.DB, rollbackDropSourceKeyFile),
+		"more than one source for one subject and kind")
+	requireMigrationStateUnchanged(t, "after the refused two-source drop", before, captureMigrationState(t, tmp))
+	requireObservationKey(t, "after the two-source refusal", d.DB, sourceKeyColumns)
+	if got := sourceKeyRows(t, d.DB); strings.Join(got, "\n") != strings.Join(all, "\n") {
+		t.Fatalf("the refused recipe changed the observations:\n%s\n%s", strings.Join(all, "\n"), strings.Join(got, "\n"))
+	}
+	if got := ledgerVersions(readLedger(t, d.DB)); got[len(got)-1] != 5023 {
+		t.Fatalf("the ledger after the refusal ends with %d, want 5023", got[len(got)-1])
+	}
+
+	// The operator's database without a second source (here: the two-source schedule gone, a single-source one stored).
+	if _, err := d.ExecContext(ctx, `DELETE FROM asm_schedules WHERE id = $1`, sid); err != nil {
+		t.Fatal(err)
+	}
+	sid = sourceKeyFixture(t, d, "drop-single", true)
+	single := sourceKeyRows(t, d.DB)
+	if len(single) != 3 {
+		t.Fatalf("the single-source fixture stored %d observations, want 3", len(single))
+	}
 	if err := rollbackRunScript(t, d.DB, rollbackDropSourceKeyFile); err != nil {
 		t.Fatalf("the 5023 drop failed (%s)", dbtest.AtomicErrorSummary(err))
 	}
 	requireObservationKey(t, "after the recipe", d.DB, sourceKeyColumns5015)
-	type kept struct{ host, kind, source string }
-	var got []kept
-	rows, err := d.Query(`SELECT a.host, o.kind, o.source FROM asm_observations o JOIN asm_assets a USING (schedule_id, asset_key)
-WHERE o.schedule_id = $1 ORDER BY a.host, o.kind`, sid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for rows.Next() {
-		var k kept
-		if err := rows.Scan(&k.host, &k.kind, &k.source); err != nil {
-			t.Fatal(err)
-		}
-		got = append(got, k)
-	}
-	rows.Close()
-	// dns_a: the same instant, so the smallest source (ct_passive < dns); tls: the newer one (zz_rescan, an hour later).
-	want := []kept{{"a.example.test", "dns_a", "ct_passive"}, {"b.example.test", "http", "active_scan"}, {"b.example.test", "tls", "zz_rescan"}}
-	if fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Errorf("the rows after the recipe: %v, want %v", got, want)
-	}
 	afterDown := sourceKeyRows(t, d.DB)
-	for _, r := range afterDown {
-		if !strings.Contains(strings.Join(all, "\n"), r) {
-			t.Errorf("the recipe changed a kept row: %s", r)
-		}
+	if strings.Join(afterDown, "\n") != strings.Join(single, "\n") {
+		t.Errorf("the recipe changed a single-source row:\n%s\n%s", strings.Join(single, "\n"), strings.Join(afterDown, "\n"))
 	}
 	var n int
 	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5023`).Scan(&n); err != nil || n != 0 {
@@ -242,8 +243,9 @@ WHERE o.schedule_id = $1 ORDER BY a.host, o.kind`, sid)
 	if got := sourceKeyRows(t, d2.DB); strings.Join(got, "\n") != strings.Join(afterDown, "\n") {
 		t.Errorf("the re-upgrade changed the observations:\n%s\n%s", strings.Join(afterDown, "\n"), strings.Join(got, "\n"))
 	}
-	// Up again: the second source of the dns_a fact is stored beside the kept one again.
+	// Up again: a second source of the dns_a fact is stored beside the first one again.
 	again := asmTestObservation(sid, 0, "a.example.test", asmT0)
+	again.Source, again.Fields = "ct_passive", map[string]any{"addrs": []string{"192.0.2.11"}}
 	if err := d2.QueryRow(`SELECT run_id FROM asm_observations WHERE schedule_id = $1 LIMIT 1`, sid).Scan(&again.RunID); err != nil {
 		t.Fatal(err)
 	}

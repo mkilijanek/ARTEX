@@ -27,8 +27,9 @@ All notable changes to this project are documented in this file. The format is b
   rows, their read order and the `assets.json` of a single-source run are unchanged. With two sources, the projection
   takes the union of addresses and ports. For a single value it keeps the existing rule (the newest, then the smallest
   endpoint key), and the source in byte order only breaks an exact tie; no source is preferred. Drop recipe
-  `rollback-drop-5023.sql` runs first of all the recipes. Where a run holds two sources for one fact, it keeps one row
-  by the same rule and deletes the others; see `docs/schema-upgrade.md`.
+  `rollback-drop-5023.sql` runs first of all the recipes. Where a run holds two sources for one fact, it refuses and
+  changes nothing (no ledger, key or row change; it never deletes a source's observation, #561): restore the
+  pre-upgrade dump instead; see `docs/schema-upgrade.md`.
 
 ### Added: export a finding's Detailed report as PDF or Markdown (#311, Refs #286)
 

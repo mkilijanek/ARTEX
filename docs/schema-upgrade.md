@@ -1054,13 +1054,13 @@ source)` (issue #542, ADR 0022 C7). The file of `5015` is unchanged.
   and its index line; 98 tables, unchanged).
 - **Build.** One `ALTER TABLE` inside the migration transaction drops and rebuilds the unique index. Writes to
   `asm_observations` are blocked while it runs, for a time bounded by the table size at the upgrade.
-- **Drop recipe (destructive only for a second source).** `db/testdata/upgrade/rollback-drop-5023.sql` acts only when
-  `5023` is the newest fork migration under its shipped name. In one transaction it deletes the ledger row and restores
-  the key of `5015`. The old key holds one row per subject and kind of a run, so where a run holds more than one source
-  for a subject and kind, the recipe first keeps one row and deletes the others. It keeps the newest `observed_at`, then
-  the smallest source in byte order (`COLLATE "C"`), which is the rule the projection uses for a single value. The loss
-  is limited to the other sources' rows: their fields (for `dns_a` and `dns_aaaa`, the addresses that only they
-  reported) and their evidence references. Where no run has two sources for one subject and kind, nothing is deleted.
+- **Drop recipe (refuses a second source).** `db/testdata/upgrade/rollback-drop-5023.sql` acts only when `5023` is
+  the newest fork migration under its shipped name. In one transaction it deletes the ledger row and restores the key
+  of `5015`. The old key holds one row per subject and kind of a run, so it cannot keep the rows of a run where more
+  than one source observed one subject and kind. The recipe never deletes such evidence (#561): if any `(schedule_id,
+  run_id, subject_kind, subject_key, kind)` has more than one source, it raises and changes nothing (not the ledger,
+  not the key, not a row). Restore the pre-upgrade dump instead. Where no run has two sources for one subject and kind,
+  it deletes no row.
   Run it **first** of all the recipes (before `rollback-drop-5022.sql`); the others refuse while `5023` is recorded.
   Tested by `TestMigrationASMObservationSourceKeyDropRecipeIsGuardedAndReversible`, which runs up, down and up again
   on a populated table.
