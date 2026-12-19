@@ -320,3 +320,41 @@ func TestAPIOpenAPI31DeclaredResponsesRefuseInvalidInput(t *testing.T) {
 		}
 	}
 }
+
+// Documenting sources that retain different texts for one response: the projection shows neither, names the response
+// with reason response_description_conflict, and the document stays valid.
+func TestAPIOpenAPI31DeclaredResponseConflictIsOmitted(t *testing.T) {
+	in, _ := apiGraphFixture(t)
+	id, err := APIOperationKey(in.Operations[0].Identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := BuildAPIOpenAPI31WithResponses(in, in.Origins[0].ID, nil, nil, map[string]APIDeclaredResponses{id: {Status: "declared",
+		Responses: []APIDeclaredResponse{{Selector: "409", DescriptionStatus: APIDeclaredDescriptionConflict}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, o := range p.Omissions {
+		found = found || (o.ID == id && o.Status == "409" && o.Reason == "response_description_conflict")
+	}
+	if !found {
+		t.Errorf("omissions %+v", p.Omissions)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(p.Document, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range doc["paths"].(map[string]any) {
+		for _, op := range item.(map[string]any) {
+			if m, ok := op.(map[string]any); ok && m["x-artex-declared-responses"] == "declared" {
+				if r, has := m["responses"].(map[string]any)["409"]; has {
+					t.Errorf("the conflicting response is emitted: %v", r)
+				}
+			}
+		}
+	}
+	if err := oas31Validate(t, oas31Schema(t), p.Document); err != nil {
+		t.Errorf("not valid: %v", err)
+	}
+}
