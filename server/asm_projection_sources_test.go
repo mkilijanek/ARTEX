@@ -14,9 +14,11 @@ import (
 )
 
 // Two sources of one fact in one run (#542, ADR 0022 C7). The model keeps both rows; the projection reads both and is
-// deterministic: a set value is the union in the read order (which ends with the source), and a single value follows
-// the existing rule (observed over inferred, the newest, the smallest endpoint key), with the source in byte order only
-// as the last tie-break. No source is preferred over another.
+// deterministic. Updated for #561 (owner contract on #561, 2026-12-19): a conflict-sensitive field (service, version,
+// tls.fingerprint, tls.not_after, ips) on which the sources of one subject disagree is no longer newest-wins: it is
+// withheld (ips: the union of observed candidates) and marked with every candidate. A descriptive field (http.status)
+// keeps the rule observed over inferred, the newest, the smallest endpoint key, with the source in byte order only as
+// the last tie-break. No source is preferred over another.
 
 var asmSrcT0 = time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
 
@@ -44,8 +46,10 @@ func asmTwoSourceRows() []db.ASMRunObservation {
 	}
 }
 
-// The single values do not depend on the row order: every permutation tried gives the same assets.json bytes, the
-// exact tie goes to the smallest source in byte order and an older observation never wins, whatever its source.
+// The output does not depend on the row order: every permutation tried gives the same assets.json bytes. #561: the
+// disagreeing tls and service of the endpoint are withheld and marked (with source aaa's older fingerprint as a third
+// candidate: it is a competing observation, not a winner); http.status, descriptive, goes to the exact tie's smallest
+// source.
 func TestASMProjectionTwoSourcesIsOrderIndependent(t *testing.T) {
 	rows := asmTwoSourceRows()
 	var want []byte
@@ -62,9 +66,13 @@ func TestASMProjectionTwoSourcesIsOrderIndependent(t *testing.T) {
 			if want == nil {
 				want = got
 				a := p.Assets[0]
-				if a.TLS == nil || a.TLS.Fingerprint != fmt.Sprintf("%064x", 1) || a.HTTP == nil || a.HTTP.Status != 200 ||
-					len(a.Ports) != 1 || a.Ports[0].Service != "http" || len(p.Inferred) != 0 {
-					t.Fatalf("projection %s, want the values of source alpha (the exact tie's smallest source)", got)
+				if a.TLS == nil || a.TLS.Fingerprint != "" || a.HTTP == nil || a.HTTP.Status != 200 ||
+					len(a.Ports) != 1 || a.Ports[0].Service != "" || len(p.Inferred) != 0 {
+					t.Fatalf("projection %s, want tls and service withheld and the http status of source alpha", got)
+				}
+				if len(a.Conflicts) != 2 || a.Conflicts[0].Field != "ports[].service" || len(a.Conflicts[0].Candidates) != 2 ||
+					a.Conflicts[1].Field != "tls.fingerprint" || len(a.Conflicts[1].Candidates) != 3 {
+					t.Fatalf("conflicts %+v, want service (2 candidates) and tls.fingerprint (3 candidates)", a.Conflicts)
 				}
 			}
 			if string(got) != string(want) {
@@ -76,7 +84,8 @@ func TestASMProjectionTwoSourcesIsOrderIndependent(t *testing.T) {
 
 // End to end on the database: two sources record one fact each in one run (dns_a with other addresses, tls with another
 // fingerprint at the same instant), both rows are kept, the projection is the same bytes on every read, it holds both
-// sources' addresses, and the recovery of the run writes that assets.json.
+// sources' addresses as observed candidates, and the recovery of the run writes that assets.json. #561: the
+// fingerprints disagree, so tls.fingerprint is withheld and both fingerprints are candidates of its marker.
 func TestASMProjectionTwoSourcesFromTheDatabase(t *testing.T) {
 	f := newRunFixture(t, nil)
 	pg := f.s.m.pg
@@ -115,8 +124,12 @@ func TestASMProjectionTwoSourcesFromTheDatabase(t *testing.T) {
 		if i == 0 {
 			want = string(b)
 			a := p.Assets[0]
-			if !slices.Equal(a.IPs, []string{"203.0.113.10", "203.0.113.11"}) || a.TLS == nil || a.TLS.Fingerprint != fmt.Sprintf("%064x", 1) {
-				t.Fatalf("projection %s, want both sources' addresses and the tie's smallest source's fingerprint", b)
+			if !slices.Equal(a.IPs, []string{"203.0.113.10", "203.0.113.11"}) || a.TLS == nil || a.TLS.Fingerprint != "" {
+				t.Fatalf("projection %s, want both sources' addresses and the fingerprint withheld", b)
+			}
+			if len(a.Conflicts) != 2 || a.Conflicts[0].Field != "ips" || a.Conflicts[0].Projected != asm.ConflictObservedCandidates ||
+				a.Conflicts[1].Field != "tls.fingerprint" || len(a.Conflicts[1].Candidates) != 2 {
+				t.Fatalf("conflicts %+v, want ips (observed candidates) and tls.fingerprint", a.Conflicts)
 			}
 		}
 		if string(b) != want {
@@ -130,12 +143,12 @@ func TestASMProjectionTwoSourcesFromTheDatabase(t *testing.T) {
 		t.Fatalf("recovery: ended=%v err=%v", ended, err)
 	}
 	assets := asmStoredArtifacts(t, f.s, run.ID)["assets.json"]
-	for _, s := range []string{"203.0.113.10", "203.0.113.11", fmt.Sprintf("%064x", 1)} {
+	for _, s := range []string{"203.0.113.10", "203.0.113.11", fmt.Sprintf("%064x", 1), fmt.Sprintf("%064x", 2), `"projected": "withheld"`} {
 		if !strings.Contains(assets, s) {
 			t.Errorf("the recovered assets.json lacks %s:\n%s", s, assets)
 		}
 	}
-	if strings.Contains(assets, fmt.Sprintf("%064x", 2)) {
-		t.Errorf("the recovered assets.json holds the other source's fingerprint:\n%s", assets)
+	if strings.Contains(assets, `"fingerprint"`) {
+		t.Errorf("the recovered assets.json picked a fingerprint:\n%s", assets)
 	}
 }

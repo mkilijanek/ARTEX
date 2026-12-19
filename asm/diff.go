@@ -309,16 +309,28 @@ type Result struct {
 // run reports again is a positive observation: it is stored as reported, with
 // MissedRuns 0.
 //
-// Conflicting sources (#561, ADR 0022 C1/C2/C7): a current asset with
-// Conflicts (its sources disagree on a lifecycle-relevant field, such as its
-// addresses) gives no qualifying evidence for any of its facts, under the
-// legacy rule and with coverage alike. Its baseline ports and services are
-// carried (never closed or cleared), its baseline findings stay existing
-// (never resolved, Finding.MissedRuns unchanged), and its own MissedRuns is
-// carried from the baseline (neither reset nor incremented). With a coverage
-// version each withheld fact is listed in Unverified with reason
-// conflicting. Positive changes (a new port, a new service value) are still
-// reported. Without Conflicts nothing changes.
+// Conflicting sources (#561, ADR 0022 C1/C2/C7), under the legacy rule and
+// with coverage alike. A field of a current asset listed in Conflicts has no
+// verified value in this run: Diff stores the last verified baseline value of
+// it (FieldConflict.Projected becomes ConflictLastVerified) and compares
+// against that, so a conflict, or a winner that flips between runs, makes no
+// version or certificate change; once the sources agree again, the change is
+// measured against the last verified value, not a previous pick. The facts a
+// conflicting field relates to are not qualifying evidence either:
+//
+//   - ips (every endpoint fact of the host is located by its addresses):
+//     baseline ports and services the run lacks are carried, never closed or
+//     cleared; the asset's MissedRuns is carried (neither reset nor
+//     incremented); no finding of the asset is resolved;
+//   - ports[].service or ports[].version: no finding of the asset whose check
+//     is the service probe (or unknown) is resolved;
+//   - tls.fingerprint or tls.not_after: no finding of the asset whose check is
+//     the TLS inspection (or unknown) is resolved.
+//
+// A withheld finding keeps its MissedRuns. With a coverage version each
+// withheld absence is listed in Unverified with reason conflicting. Unrelated
+// facts of the asset (another port's closing, a new port) are still decided
+// on their own evidence. Without Conflicts nothing changes.
 func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 	n := opts.RemovalAfterRuns
 	if n < 1 {
@@ -337,14 +349,14 @@ func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 
 	base := indexAssets(baseline.Assets)
 	cur := indexAssets(current.Assets)
-	conflicted := map[string]bool{} // current assets with a conflicting lifecycle field (#561)
+	conflicted := map[string]conflictSet{} // current assets with a conflicting field (#561)
 
 	for _, key := range sortedKeys(cur) {
 		a := cur[key]
 		b, existed := base[key]
-		conflict := len(a.Conflicts) > 0
-		if conflict {
-			conflicted[key] = true
+		cs := conflictsOf(a)
+		if cs.any {
+			conflicted[key] = cs
 		}
 		if !existed {
 			if !a.ThirdParty {
@@ -358,14 +370,14 @@ func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 			if a.FirstSeen.IsZero() {
 				a.FirstSeen = opts.Now
 			}
-			a = diffAsset(&ch, key, b, a, opts.Complete, cov, conflict)
+			a = diffAsset(&ch, key, b, keepVerified(a, b), opts.Complete, cov, cs.ips)
 		}
 		if a.LastSeen.IsZero() || !opts.Now.IsZero() {
 			a.LastSeen = opts.Now
 		}
 		a.MissedRuns = 0
-		if conflict && existed {
-			a.MissedRuns = b.MissedRuns // conflict is not qualifying evidence: neither reset nor incremented (#561)
+		if cs.ips && existed {
+			a.MissedRuns = b.MissedRuns // conflicting addresses are not qualifying evidence: neither reset nor incremented (#561)
 		}
 		res.Assets = append(res.Assets, a)
 	}
@@ -428,8 +440,8 @@ func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 		}
 		f := baseF[id]
 		resolve := opts.Complete
-		if conflicted[assetKeyOf(f.Asset)] {
-			resolve = false // the asset's sources disagree: no qualifying evidence for its findings (#561)
+		if conflicted[assetKeyOf(f.Asset)].related(findingCheck(opts, f)) {
+			resolve = false // a field the finding's check relates to is in conflict: no qualifying evidence (#561)
 			cov.conflict(UnverifiedAbsence{Kind: FactFinding, Asset: assetKeyOf(f.Asset), FindingID: f.ID, MissedRuns: f.MissedRuns})
 		} else if cov != nil {
 			resolve = false
@@ -544,9 +556,9 @@ func sortedKeys[V any](m map[string]V) []string {
 // the asset key and returns a as it is stored. Without coverage (cov nil) a
 // is returned unchanged; with coverage, baseline ports and services whose
 // absence is unverified are carried into the returned copy (a.Ports of the
-// input is never modified). With conflict (the asset's sources disagree on a
-// lifecycle-relevant field, #561) every baseline port and service the current
-// run lacks is carried the same way, whatever the run and its coverage.
+// input is never modified). With conflict (the asset's sources disagree on its
+// addresses, #561) every baseline port and service the current run lacks is
+// carried the same way, whatever the run and its coverage.
 func diffAsset(ch *Changes, key string, b, a Asset, complete bool, cov *coverageDiff, conflict bool) Asset {
 	if b.Ownership != a.Ownership && b.Ownership != "" && a.Ownership != "" {
 		ch.OwnershipChanges = append(ch.OwnershipChanges, OwnershipChange{Asset: key, From: b.Ownership, To: a.Ownership})
@@ -645,4 +657,117 @@ func fmtTime(t time.Time) string {
 		return ""
 	}
 	return t.UTC().Format(time.RFC3339)
+}
+
+// conflictSet is what the Conflicts of a current asset withhold (#561).
+type conflictSet struct {
+	any, ips, service, tls bool
+}
+
+func conflictsOf(a Asset) conflictSet {
+	var c conflictSet
+	for _, f := range a.Conflicts {
+		c.any = true
+		switch f.Field {
+		case "ips":
+			c.ips = true
+		case "ports[].service", "ports[].version":
+			c.service = true
+		case "tls.fingerprint", "tls.not_after":
+			c.tls = true
+		default:
+			c.ips = true // a field this package does not know: withhold everything (fail closed)
+		}
+	}
+	return c
+}
+
+// related reports whether a baseline finding whose check is check (empty
+// when unknown) must not be resolved while the asset has these conflicts.
+func (c conflictSet) related(check string) bool {
+	switch {
+	case !c.any:
+		return false
+	case c.ips || check == "":
+		return true
+	case check == CheckService:
+		return c.service
+	case check == CheckTLS:
+		return c.tls
+	}
+	return false
+}
+
+// findingCheck is the check that re-tests the baseline finding f: the
+// caller's FindingCoverage entry, else the finding's own reference; empty
+// when neither names one.
+func findingCheck(opts DiffOptions, f Finding) string {
+	if r, ok := opts.FindingCoverage[f.ID]; ok {
+		return r.Check
+	}
+	if f.Coverage != nil {
+		return f.Coverage.Check
+	}
+	return ""
+}
+
+// keepVerified returns a copy of the current asset a in which every
+// conflicting field that the baseline b holds is replaced by b's value, the
+// last verified one (#561), so that Diff compares and stores no unverified
+// value. A field with no baseline value stays as projected (withheld, or the
+// observed candidates of ips). a is not modified.
+func keepVerified(a, b Asset) Asset {
+	if len(a.Conflicts) == 0 {
+		return a
+	}
+	cs := append([]FieldConflict{}, a.Conflicts...)
+	ports := append([]Port{}, a.Ports...)
+	var tls *TLSInfo
+	if a.TLS != nil {
+		t := *a.TLS
+		tls = &t
+	}
+	bp := map[string]Port{}
+	for _, p := range b.Ports {
+		bp[p.key()] = p
+	}
+	for i, c := range cs {
+		switch c.Field {
+		case "ips":
+			a.IPs = append([]string{}, b.IPs...)
+		case "ports[].service", "ports[].version":
+			k := Port{Port: c.Port, Proto: c.Proto}.key()
+			old, ok := bp[k]
+			if !ok {
+				continue
+			}
+			for j := range ports {
+				if ports[j].key() != k {
+					continue
+				}
+				if c.Field == "ports[].service" {
+					ports[j].Service = old.Service
+				} else {
+					ports[j].Version = old.Version
+				}
+			}
+		case "tls.fingerprint", "tls.not_after":
+			if b.TLS == nil {
+				continue
+			}
+			if tls == nil {
+				tls = &TLSInfo{}
+			}
+			if c.Field == "tls.fingerprint" {
+				tls.Fingerprint = b.TLS.Fingerprint
+			} else {
+				tls.NotAfter = b.TLS.NotAfter
+			}
+		default:
+			continue
+		}
+		cs[i].Projected = ConflictLastVerified
+	}
+	a.Ports, a.TLS, a.Conflicts = ports, tls, cs
+	return a
 }

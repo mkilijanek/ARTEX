@@ -80,7 +80,8 @@ func asmFilledPaths(t *testing.T, assets []asm.Asset) map[string]bool {
 	return out
 }
 
-// asmFullRows is one run of two sources that fills every field the projection can fill, with a conflict on ips.
+// asmFullRows is one run that fills every field the projection can fill: one source for every value, a second source
+// agreeing on all of them.
 func asmFullRows() []db.ASMRunObservation {
 	t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 	base := db.ASMRunObservation{Host: "www.example.test", Ownership: asm.OwnershipOwned, ThirdParty: true, ExternalHosting: true,
@@ -91,27 +92,56 @@ func asmFullRows() []db.ASMRunObservation {
 		r.Kind, r.Source, r.Fields = kind, src, f
 		return r
 	}
-	return []db.ASMRunObservation{
-		row(base, "dns_a", "src_a", map[string]any{"addrs": []any{"192.0.2.10"}}),
-		row(base, "dns_a", "src_b", map[string]any{"addrs": []any{"192.0.2.11"}}),
-		row(ep, "port_open", "src_a", map[string]any{}),
-		row(ep, "service", "src_a", map[string]any{"name": "https"}),
-		row(ep, "tls", "src_a", map[string]any{"fingerprint": fmt.Sprintf("%064x", 1), "not_after": "2027-01-01T00:00:00Z",
-			"protocols": []any{"TLS1.3"}, "ciphers": []any{"TLS_AES_128_GCM_SHA256"}}),
-		row(ep, "http", "src_a", map[string]any{"status": float64(200)}),
+	tls := map[string]any{"fingerprint": fmt.Sprintf("%064x", 1), "not_after": "2027-01-01T00:00:00Z",
+		"protocols": []any{"TLS1.3"}, "ciphers": []any{"TLS_AES_128_GCM_SHA256"}}
+	var out []db.ASMRunObservation
+	for _, src := range []string{"src_a", "src_b"} {
+		out = append(out,
+			row(base, "dns_a", src, map[string]any{"addrs": []any{"192.0.2.10"}}),
+			row(ep, "port_open", src, map[string]any{}),
+			row(ep, "service", src, map[string]any{"name": "https", "version": "1.0"}),
+			row(ep, "tls", src, tls),
+			row(ep, "http", src, map[string]any{"status": float64(200)}))
 	}
+	return out
 }
 
-// The table is complete: every field of asm.Asset is classified or explicitly never filled, every field a full
-// projection fills is classified (there is no default class), and no lifecycle field is newest-wins.
+// asmConflictingRows is a run of two sources that disagree on every conflict-sensitive field of www.example.test.
+func asmConflictingRows() []db.ASMRunObservation {
+	at := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	var out []db.ASMRunObservation
+	for i, src := range []string{"src_a", "src_b"} {
+		out = append(out,
+			asmSourceRow("dns_a", src, map[string]any{"addrs": []any{fmt.Sprintf("192.0.2.%d", 10+i)}}, at),
+			asmSourceRow("port_open", src, map[string]any{}, at),
+			asmSourceRow("service", src, map[string]any{"name": []string{"https", "http"}[i], "version": fmt.Sprintf("%d.0", i+1)}, at),
+			asmSourceRow("tls", src, map[string]any{"fingerprint": fmt.Sprintf("%064x", i+1),
+				"not_after": fmt.Sprintf("202%d-01-01T00:00:00Z", 7+i), "protocols": []any{"TLS1.3"}}, at),
+			asmSourceRow("http", src, map[string]any{"status": float64(200 + i)}, at))
+	}
+	return out
+}
+
+// The table is complete: every field of asm.Asset is classified or explicitly never filled; every field a full
+// projection fills is classified (there is no default class); every conflict-sensitive field is marked when its
+// sources disagree; no lifecycle field is newest-wins and no descriptive field conflict-marked.
 func TestASMProjectionFieldTable(t *testing.T) {
 	for _, p := range asmJSONPaths(reflect.TypeOf(asm.Asset{}), "") {
 		_, classified := asmProjectionFields[p]
+		f := asmProjectionFields[p]
+		if classified && f.valueless {
+			classified = false // marked, never filled: it is also in the never-filled list
+			if !slices.Contains(asmProjectionNotFilled, p) {
+				t.Errorf("assets.json field %q is valueless but not listed as never filled", p)
+			}
+			continue
+		}
 		if classified == slices.Contains(asmProjectionNotFilled, p) {
 			t.Errorf("assets.json field %q: classified=%v, never-filled=%v; it must be exactly one of them", p, classified, !classified)
 		}
 	}
-	filled := asmFilledPaths(t, asmProject(asmFullRows()).Assets)
+	full := asmProject(asmFullRows()).Assets
+	filled := asmFilledPaths(t, full)
 	var missing []string
 	for p := range filled {
 		if _, ok := asmProjectionFields[p]; !ok {
@@ -122,12 +152,25 @@ func TestASMProjectionFieldTable(t *testing.T) {
 	if len(missing) > 0 {
 		t.Errorf("the projection fills %v, which asmProjectionFields does not classify", missing)
 	}
-	for p := range asmProjectionFields {
-		if !filled[p] {
-			t.Errorf("asmProjectionFields classifies %q, which the full fixture does not fill: extend the fixture", p)
+	conflicting := asmProject(asmConflictingRows()).Assets[0]
+	marked := map[string]bool{}
+	for _, c := range conflicting.Conflicts {
+		marked[c.Field] = true
+		if f, ok := asmProjectionFields[c.Field]; !ok || f.merge != asmMergeConflict {
+			t.Errorf("the projection marks %q, which asmProjectionFields does not list as conflict-sensitive", c.Field)
 		}
 	}
 	for p, f := range asmProjectionFields {
+		switch {
+		case f.merge == asmMergeConflict && !marked[p]:
+			t.Errorf("%q is conflict-sensitive, but disagreeing sources are not marked", p)
+		case p == "conflicts":
+			if !filled[p] && len(conflicting.Conflicts) == 0 {
+				t.Errorf("conflicts is never filled")
+			}
+		case !f.valueless && !filled[p]:
+			t.Errorf("asmProjectionFields classifies %q, which the full fixture does not fill: extend the fixture", p)
+		}
 		switch {
 		case f.class != asmFieldDescriptive && f.class != asmFieldLifecycle:
 			t.Errorf("%s: class %q", p, f.class)
@@ -136,6 +179,9 @@ func TestASMProjectionFieldTable(t *testing.T) {
 		case f.class == asmFieldDescriptive && f.merge == asmMergeConflict:
 			t.Errorf("%s: a descriptive field is newest-wins, not conflict-marked", p)
 		}
+	}
+	if full[0].Conflicts != nil {
+		t.Errorf("agreeing sources marked %+v", full[0].Conflicts)
 	}
 }
 
@@ -148,36 +194,39 @@ func asmMarshal(t *testing.T, a []asm.Asset) string {
 	return string(b)
 }
 
-// asmSourceRow is one observation of www.example.test by source src.
+// asmSourceRow is one observation of www.example.test by source src (endpoint 192.0.2.10:443 for an endpoint kind).
 func asmSourceRow(kind, src string, fields map[string]any, at time.Time) db.ASMRunObservation {
 	// The asset row is one per schedule: its first and last seen are the same on every row.
 	first := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
 	r := db.ASMRunObservation{Host: "www.example.test", Ownership: asm.OwnershipOwned, AssetFirstSeen: first, AssetLastSeen: first,
 		Kind: kind, Basis: "observed", Source: src, Fields: fields, ObservedAt: at}
+	if kind == "service_hint" {
+		r.Basis = "inferred"
+	}
 	if kind != "dns_a" && kind != "dns_aaaa" {
 		r.EndpointKey, r.IP, r.Port, r.Transport = strings.Repeat("b", 64), netip.MustParseAddr("192.0.2.10"), 443, "tcp"
 	}
 	return r
 }
 
-// Identical values from two sources agree: the output is byte-identical to that of one source, with no marker. The
-// address order is normalized away (the database already stores every address in netip form, unmapped).
+// Identical values from two sources agree after canonicalization (address order, case of a name or fingerprint): the
+// output is byte-identical to that of one source, with no marker.
 func TestASMProjectionAgreeingSourcesEqualSingleSource(t *testing.T) {
 	at := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
-	fp := fmt.Sprintf("%064x", 7)
+	fp := fmt.Sprintf("%064x", 0xab)
 	one := []db.ASMRunObservation{
 		asmSourceRow("dns_a", "src_a", map[string]any{"addrs": []any{"192.0.2.10", "192.0.2.11"}}, at),
 		asmSourceRow("port_open", "src_a", map[string]any{}, at),
-		asmSourceRow("tls", "src_a", map[string]any{"fingerprint": fp}, at),
+		asmSourceRow("tls", "src_a", map[string]any{"fingerprint": fp, "not_after": "2027-01-01T00:00:00Z"}, at),
 		asmSourceRow("http", "src_a", map[string]any{"status": float64(200)}, at),
-		asmSourceRow("service", "src_a", map[string]any{"name": "https"}, at),
+		asmSourceRow("service", "src_a", map[string]any{"name": "https", "version": "1.0"}, at),
 	}
 	two := append(slices.Clone(one),
 		asmSourceRow("dns_a", "src_b", map[string]any{"addrs": []any{"192.0.2.11", "192.0.2.10"}}, at),
 		asmSourceRow("port_open", "src_b", map[string]any{}, at),
-		asmSourceRow("tls", "src_b", map[string]any{"fingerprint": fp}, at),
+		asmSourceRow("tls", "src_b", map[string]any{"fingerprint": strings.ToUpper(fp), "not_after": "2027-01-01T01:00:00+01:00"}, at),
 		asmSourceRow("http", "src_b", map[string]any{"status": float64(200)}, at),
-		asmSourceRow("service", "src_b", map[string]any{"name": "https"}, at),
+		asmSourceRow("service", "src_b", map[string]any{"name": "HTTPS", "version": "1.0"}, at),
 	)
 	want := asmMarshal(t, asmProject(one).Assets)
 	if got := asmMarshal(t, asmProject(two).Assets); got != want {
@@ -188,75 +237,98 @@ func TestASMProjectionAgreeingSourcesEqualSingleSource(t *testing.T) {
 	}
 }
 
-// A conflicting descriptive field (http.status, tls.fingerprint, ports[].service) is newest-wins, never marked; an
-// exact tie of observed_at goes to the smallest source in byte order whatever the row order.
-func TestASMProjectionDescriptiveConflictNewestWins(t *testing.T) {
+// Missing or uncovered is unknown, not disagreement: a source without a row, or a row without the field (no version,
+// no not_after), and observations of different endpoints of one port (complementary) are not a conflict; an inferred
+// hint never competes with an observed name.
+func TestASMProjectionMissingIsNoConflict(t *testing.T) {
+	at := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	other := asmSourceRow("service", "src_b", map[string]any{"name": "http"}, at)
+	other.EndpointKey, other.IP = strings.Repeat("c", 64), netip.MustParseAddr("192.0.2.11") // another address of 443
+	rows := []db.ASMRunObservation{
+		asmSourceRow("port_open", "src_a", map[string]any{}, at),
+		asmSourceRow("service", "src_a", map[string]any{"name": "https", "version": "1.0"}, at),
+		asmSourceRow("service", "src_c", map[string]any{"name": "https"}, at),    // no version: unknown
+		asmSourceRow("service_hint", "src_d", map[string]any{"name": "ftp"}, at), // inferred vs observed
+		asmSourceRow("tls", "src_a", map[string]any{"fingerprint": fmt.Sprintf("%064x", 1), "not_after": "2027-01-01T00:00:00Z"}, at),
+		asmSourceRow("tls", "src_c", map[string]any{"fingerprint": fmt.Sprintf("%064x", 1)}, at), // no not_after: unknown
+		other,
+		asmSourceRow("dns_a", "src_a", map[string]any{"addrs": []any{"192.0.2.10"}}, at),
+		asmSourceRow("dns_aaaa", "src_b", map[string]any{"addrs": []any{"2001:db8::1"}}, at), // another kind: complementary
+	}
+	if c := asmProject(rows).Assets[0].Conflicts; c != nil {
+		t.Fatalf("conflicts %+v, want none: nothing here is a disagreement", c)
+	}
+}
+
+// Disagreement in each conflict-sensitive field is marked with every candidate and its provenance, the scalars are
+// withheld (no winner, no inferred report), the ips are the union labelled observed candidates; descriptive fields
+// stay newest-wins with the deterministic tie-break; any row order at equal timestamps gives the same bytes.
+func TestASMProjectionDisagreementInEachField(t *testing.T) {
+	rows := asmConflictingRows()
+	at := rows[0].ObservedAt
+	var want string
+	for i := range rows {
+		perm := append(slices.Clone(rows[i:]), rows[:i]...)
+		rev := slices.Clone(perm)
+		slices.Reverse(rev)
+		for _, order := range [][]db.ASMRunObservation{perm, rev} {
+			p := asmProject(order)
+			got := asmMarshal(t, p.Assets)
+			if want == "" {
+				want = got
+			}
+			if got != want {
+				t.Fatalf("rotation %d differs:\n%s\n%s", i, want, got)
+			}
+		}
+	}
+	p := asmProject(rows)
+	a := p.Assets[0]
+	c := func(src string, v ...string) asm.ConflictCandidate {
+		return asm.ConflictCandidate{Source: src, ObservedAt: at, Values: v}
+	}
+	wantC := []asm.FieldConflict{
+		{Field: "ips", Projected: asm.ConflictObservedCandidates, Candidates: []asm.ConflictCandidate{c("src_a", "192.0.2.10"), c("src_b", "192.0.2.11")}},
+		{Field: "ports[].service", Port: 443, Proto: "tcp", Projected: asm.ConflictWithheld, Candidates: []asm.ConflictCandidate{c("src_a", "https"), c("src_b", "http")}},
+		{Field: "ports[].version", Port: 443, Proto: "tcp", Projected: asm.ConflictWithheld, Candidates: []asm.ConflictCandidate{c("src_a", "1.0"), c("src_b", "2.0")}},
+		{Field: "tls.fingerprint", Port: 443, Proto: "tcp", Projected: asm.ConflictWithheld, Candidates: []asm.ConflictCandidate{c("src_a", fmt.Sprintf("%064x", 1)), c("src_b", fmt.Sprintf("%064x", 2))}},
+		{Field: "tls.not_after", Port: 443, Proto: "tcp", Projected: asm.ConflictWithheld, Candidates: []asm.ConflictCandidate{c("src_a", "2027-01-01T00:00:00Z"), c("src_b", "2028-01-01T00:00:00Z")}},
+	}
+	if !reflect.DeepEqual(a.Conflicts, wantC) {
+		t.Fatalf("conflicts\n got %+v\nwant %+v", a.Conflicts, wantC)
+	}
+	if !slices.Equal(a.IPs, []string{"192.0.2.10", "192.0.2.11"}) || a.Ports[0].Service != "" || a.TLS.Fingerprint != "" || !a.TLS.NotAfter.IsZero() {
+		t.Fatalf("asset %s: want the ips union and every conflicting scalar withheld", want)
+	}
+	if a.HTTP == nil || a.HTTP.Status != 200 || !slices.Equal(a.TLS.Protocols, []string{"TLS1.3"}) || len(p.Inferred) != 0 {
+		t.Fatalf("asset %s: descriptive http.status and tls.protocols stay newest-wins (tie: src_a)", want)
+	}
+}
+
+// A descriptive field (http.status) is newest-wins and never marked; a newer observation wins whatever its source.
+func TestASMProjectionDescriptiveNewestWins(t *testing.T) {
 	at := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 	rows := []db.ASMRunObservation{
 		asmSourceRow("port_open", "src_a", map[string]any{}, at),
 		asmSourceRow("http", "src_a", map[string]any{"status": float64(200)}, at),
-		asmSourceRow("http", "src_b", map[string]any{"status": float64(503)}, at.Add(time.Minute)), // newest
-		asmSourceRow("tls", "src_z", map[string]any{"fingerprint": fmt.Sprintf("%064x", 2)}, at),
-		asmSourceRow("tls", "src_m", map[string]any{"fingerprint": fmt.Sprintf("%064x", 1)}, at), // exact tie: src_m < src_z
-		asmSourceRow("service", "src_z", map[string]any{"name": "http"}, at),
-		asmSourceRow("service", "src_m", map[string]any{"name": "https"}, at),
+		asmSourceRow("http", "src_b", map[string]any{"status": float64(503)}, at.Add(time.Minute)),
 	}
-	var want string
-	for i := range rows {
-		perm := append(slices.Clone(rows[i:]), rows[:i]...)
-		p := asmProject(perm)
-		got := asmMarshal(t, p.Assets)
-		if i == 0 {
-			want = got
-			a := p.Assets[0]
-			if a.HTTP == nil || a.HTTP.Status != 503 || a.TLS == nil || a.TLS.Fingerprint != fmt.Sprintf("%064x", 1) ||
-				len(a.Ports) != 1 || a.Ports[0].Service != "https" || a.Conflicts != nil {
-				t.Fatalf("projection %s: want the newest http, the tie's smallest source for tls and service, no marker", got)
-			}
-		}
-		if got != want {
-			t.Fatalf("rotation %d differs:\n%s\n%s", i, want, got)
-		}
+	a := asmProject(rows).Assets[0]
+	if a.HTTP == nil || a.HTTP.Status != 503 || a.Conflicts != nil {
+		t.Fatalf("asset %+v, want the newest http status and no marker", a)
 	}
 }
 
-// A conflicting lifecycle field (ips: two sources resolve the name to different addresses) is marked with the sorted
-// sources and keeps both sources' addresses; equal timestamps and any row order give the same bytes; the source list
-// is bounded.
-func TestASMProjectionLifecycleConflictMarked(t *testing.T) {
+// The candidate list is bounded.
+func TestASMProjectionConflictIsBounded(t *testing.T) {
 	at := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
-	rows := []db.ASMRunObservation{
-		asmSourceRow("dns_a", "zz_passive", map[string]any{"addrs": []any{"192.0.2.10", "192.0.2.12"}}, at),
-		asmSourceRow("dns_a", "asm_record_asset", map[string]any{"addrs": []any{"192.0.2.10"}}, at),
-		asmSourceRow("dns_aaaa", "zz_passive", map[string]any{"addrs": []any{"2001:db8::1"}}, at), // one source: no disagreement
-	}
-	var want string
-	for i := range rows {
-		perm := append(slices.Clone(rows[i:]), rows[:i]...)
-		a := asmProject(perm).Assets[0]
-		got := asmMarshal(t, []asm.Asset{a})
-		if i == 0 {
-			want = got
-			wantC := []asm.FieldConflict{{Field: "ips", Sources: []string{"asm_record_asset", "zz_passive"}}}
-			if !reflect.DeepEqual(a.Conflicts, wantC) {
-				t.Fatalf("conflicts %+v, want %+v", a.Conflicts, wantC)
-			}
-			if !slices.Contains(a.IPs, "192.0.2.12") || !slices.Contains(a.IPs, "192.0.2.10") {
-				t.Fatalf("ips %v: no source's address may be dropped", a.IPs)
-			}
-		}
-		if got != want {
-			t.Fatalf("rotation %d differs:\n%s\n%s", i, want, got)
-		}
-	}
-
 	var many []db.ASMRunObservation
-	for i := 0; i < asm.MaxConflictSources+3; i++ {
+	for i := 0; i < asm.MaxConflictCandidates+3; i++ {
 		many = append(many, asmSourceRow("dns_a", fmt.Sprintf("src_%02d", i), map[string]any{"addrs": []any{fmt.Sprintf("192.0.2.%d", 20+i)}}, at))
 	}
 	c := asmProject(many).Assets[0].Conflicts
-	if len(c) != 1 || len(c[0].Sources) != asm.MaxConflictSources || c[0].SourcesOmitted != 3 || c[0].Sources[0] != "src_00" {
-		t.Fatalf("conflicts %+v, want %d sources in byte order and 3 omitted", c, asm.MaxConflictSources)
+	if len(c) != 1 || len(c[0].Candidates) != asm.MaxConflictCandidates || c[0].CandidatesOmitted != 3 || c[0].Candidates[0].Source != "src_00" {
+		t.Fatalf("conflicts %+v, want %d candidates in source order and 3 omitted", c, asm.MaxConflictCandidates)
 	}
 }
 
@@ -356,8 +428,10 @@ func TestASMConflictWithholdsLifecycleTransitions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(pa.Assets) != 1 || !reflect.DeepEqual(pa.Assets[0].Conflicts, []asm.FieldConflict{{Field: "ips", Sources: []string{"asm_record_asset", "zz_passive_dns"}}}) {
-		t.Fatalf("schedule A projection %+v, want the ips conflict of both sources", pa.Assets)
+	if len(pa.Assets) != 1 || len(pa.Assets[0].Conflicts) != 1 || pa.Assets[0].Conflicts[0].Field != "ips" ||
+		pa.Assets[0].Conflicts[0].Projected != asm.ConflictObservedCandidates ||
+		fmt.Sprint(asmCandidateValues(pa.Assets[0].Conflicts[0])) != "[asm_record_asset=192.0.2.10 zz_passive_dns=192.0.2.10,192.0.2.11]" {
+		t.Fatalf("schedule A projection %+v, want the ips conflict with both sources' candidates", pa.Assets)
 	}
 	if len(pb.Assets) != 1 || pb.Assets[0].Conflicts != nil || !slices.Equal(pb.Assets[0].IPs, []string{"192.0.2.10"}) {
 		t.Fatalf("schedule B projection %+v, want its own agreeing rows only (no conflict, no address of schedule A)", pb.Assets)
@@ -396,8 +470,10 @@ func TestASMConflictWithholdsLifecycleTransitions(t *testing.T) {
 				t.Errorf("unverified %+v, want port 22, service 443 and f-ssh withheld as conflicting", r.Unverified)
 			}
 		}
-		if !slices.Contains(r.Assets[0].IPs, "192.0.2.11") {
-			t.Errorf("%s: ips %v, want every source's address kept", name, r.Assets[0].IPs)
+		// The stored addresses are the last verified ones; every source's candidate stays in the marker.
+		if c := r.Assets[0].Conflicts; !slices.Equal(r.Assets[0].IPs, []string{"192.0.2.10"}) || len(c) != 1 ||
+			c[0].Projected != asm.ConflictLastVerified || len(c[0].Candidates) != 2 {
+			t.Errorf("%s: ips %v conflicts %+v, want the last verified addresses and both candidates", name, r.Assets[0].IPs, c)
 		}
 	}
 }
@@ -536,5 +612,88 @@ func TestASMConflictHasNoScopeEffect(t *testing.T) {
 				t.Fatalf("the second recovery changed assets.json:\n%s\n%s", assets, again)
 			}
 		})
+	}
+}
+
+// asmCandidateValues renders the candidates of a conflict as "source=v1,v2".
+func asmCandidateValues(c asm.FieldConflict) []string {
+	var out []string
+	for _, k := range c.Candidates {
+		out = append(out, k.Source+"="+strings.Join(k.Values, ","))
+	}
+	return out
+}
+
+// asmNightRecord writes, in a new run of f, port 443 open on 192.0.2.10 and one service and one tls observation of it
+// per source (name and fingerprint number given), and returns the projection of the run.
+func asmNightRecord(t *testing.T, f *asmFixture, night int, bySrc map[string][2]any) asmProjection {
+	t.Helper()
+	pg := f.s.m.pg
+	_, run := f.run()
+	at := f.clock.Now().UTC().Truncate(time.Microsecond).Add(time.Duration(night) * 24 * time.Hour)
+	host := db.ASMAssetInput{Host: "www.example.test", Ownership: asm.OwnershipOwned}
+	ep := asmObsEndpoint(netip.MustParseAddr("192.0.2.10"), 443)
+	ins := []db.ASMObservationInput{
+		{Asset: host, Kind: "dns_a", Source: "asm_record_asset", Fields: map[string]any{"addrs": []string{"192.0.2.10"}}},
+		{Asset: host, Endpoint: ep, Kind: "port_open", Source: "asm_port_scan", Fields: map[string]any{}},
+	}
+	for src, v := range bySrc {
+		ins = append(ins,
+			db.ASMObservationInput{Asset: host, Endpoint: ep, Kind: "service", Source: src, Fields: map[string]any{"name": v[0]}},
+			db.ASMObservationInput{Asset: host, Endpoint: ep, Kind: "tls", Source: src, Fields: map[string]any{"fingerprint": fmt.Sprintf("%064x", v[1])}})
+	}
+	for _, in := range ins {
+		in.ScheduleID, in.RunID, in.ObservedAt = f.sched.ID, run.ID, at
+		if _, err := pg.RecordASMObservation(context.Background(), in); err != nil {
+			t.Fatalf("%s/%s: %v", in.Source, in.Kind, err)
+		}
+	}
+	if _, err := pg.FailASMRun(context.Background(), run.ID, "test night done"); err != nil {
+		t.Fatal(err)
+	}
+	p, err := f.s.asmProjectRun(context.Background(), f.sched.ID, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// Nights from real multi-source rows in PostgreSQL: the last verified state is https with certificate 1. Two sources
+// then disagree for two nights with the winner flipping (newest-wins would report a version and a certificate change
+// each night); Diff reports none and keeps the verified values. A night of consensus on the same values reports
+// nothing, and a later consensus on new values reports the genuine change from the last verified values.
+func TestASMConflictNightsFlipThenConsensus(t *testing.T) {
+	f := newConflictFixture(t)
+	fp := func(n int) string { return fmt.Sprintf("%064x", n) }
+	base := asm.Snapshot{Assets: []asm.Asset{{Host: "www.example.test", IPs: []string{"192.0.2.10"}, Ownership: asm.OwnershipOwned,
+		Ports: []asm.Port{{Port: 443, Proto: "tcp", Service: "https"}}, TLS: &asm.TLSInfo{Fingerprint: fp(1)},
+		FirstSeen: time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC), LastSeen: time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)}}}
+	opts := asm.DiffOptions{Complete: true, Now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)}
+	nights := []struct {
+		srcs    map[string][2]any
+		changes int
+	}{
+		{map[string][2]any{"src_a": {"https", 1}, "src_b": {"http", 2}}, 0},  // conflict
+		{map[string][2]any{"src_a": {"http", 2}, "src_b": {"https", 1}}, 0},  // conflict, the winner flipped
+		{map[string][2]any{"src_a": {"https", 1}, "src_b": {"https", 1}}, 0}, // consensus on the verified values
+		{map[string][2]any{"src_a": {"http", 2}, "src_b": {"http", 2}}, 2},   // consensus on new values: genuine
+	}
+	for i, n := range nights {
+		p := asmNightRecord(t, f, i, n.srcs)
+		if (i < 2) != (len(p.Assets[0].Conflicts) == 2) {
+			t.Fatalf("night %d: conflicts %+v", i, p.Assets[0].Conflicts)
+		}
+		r := asm.Diff(base, asm.Snapshot{Assets: p.Assets}, opts)
+		got := len(r.Changes.VersionChanges) + len(r.Changes.CertificateChanges)
+		if got != n.changes {
+			t.Fatalf("night %d: versions %+v certs %+v, want %d change events", i, r.Changes.VersionChanges, r.Changes.CertificateChanges, n.changes)
+		}
+		if i < 2 && (r.Assets[0].Ports[0].Service != "https" || r.Assets[0].TLS.Fingerprint != fp(1)) {
+			t.Fatalf("night %d: stored %+v, want the last verified service and certificate", i, r.Assets[0])
+		}
+		if i == 3 && (r.Changes.VersionChanges[0].FromService != "https" || r.Changes.CertificateChanges[0].From != fp(1)) {
+			t.Fatalf("night %d: %+v, want the change measured from the last verified values", i, r.Changes)
+		}
+		base = asm.Snapshot{Assets: r.Assets}
 	}
 }
