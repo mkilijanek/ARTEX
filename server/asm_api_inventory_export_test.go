@@ -414,7 +414,8 @@ func TestASMAPIInventoryOpenAPIExport(t *testing.T) {
 		inv["partial"] != true || inv["schedule_id"] != float64(f.a) || inv["canonical_export"] != "api_inventory.json" {
 		t.Fatalf("document = %s", w1.Body)
 	}
-	if exp, _ := inv["export_omissions"].([]any); len(exp) != 4 {
+	// Four records left out, then the documented origin's no-content response notice (#324).
+	if exp, _ := inv["export_omissions"].([]any); len(exp) != 5 || exp[4].(map[string]any)["reason"] != apiNoContentResponseReason {
 		t.Fatalf("export omissions = %v", inv["export_omissions"])
 	}
 	if srv, _ := servers[0].(map[string]any); srv["url"] != "https://api.asm-api.example:8443/v1" {

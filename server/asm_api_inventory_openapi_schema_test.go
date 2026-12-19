@@ -170,7 +170,7 @@ func TestASMAPIInventoryOpenAPIExportValidatesAgainstOAS31Schema(t *testing.T) {
 	t.Run("basic inventory", func(t *testing.T) {
 		doc, body := export(t, f.base(f.a)+"/openapi.json")
 		inv := doc["x-artex-inventory"].(map[string]any)
-		if len(doc["paths"].(map[string]any)) != 7 || len(inv["export_omissions"].([]any)) != 4 {
+		if len(doc["paths"].(map[string]any)) != 7 || len(inv["export_omissions"].([]any)) != 5 { // four records left out and the #324 notice
 			t.Fatalf("document %s", body)
 		}
 		valid(t, body)

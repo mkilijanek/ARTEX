@@ -117,11 +117,15 @@ func TestASMAPIInventoryOpenAPIOriginOmissions(t *testing.T) {
 		}
 		return m
 	}
-	if got := exported(o1.ID); !reflect.DeepEqual(got, want(withheld)) {
-		t.Errorf("o1 export omissions %v, want %v", got, want(withheld))
+	// Each documented origin carries its own no-content response notice (#324), never the other's.
+	notice := func(origin string) apiOpenAPIOmission {
+		return apiOpenAPIOmission{Entity: "responses", ID: origin, Reason: apiNoContentResponseReason}
 	}
-	if got := exported(o2.ID); !reflect.DeepEqual(got, want()) {
-		t.Errorf("o2 export omissions %v, want %v (no entry of o1)", got, want())
+	if got := exported(o1.ID); !reflect.DeepEqual(got, want(withheld, notice(o1.ID))) {
+		t.Errorf("o1 export omissions %v, want %v", got, want(withheld, notice(o1.ID)))
+	}
+	if got := exported(o2.ID); !reflect.DeepEqual(got, want(notice(o2.ID))) {
+		t.Errorf("o2 export omissions %v, want %v (no entry of o1)", got, want(notice(o2.ID)))
 	}
 
 	// The canonical export keeps the selection's whole list, unmarked.

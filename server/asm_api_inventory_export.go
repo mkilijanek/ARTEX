@@ -733,7 +733,8 @@ func (c apiExportClaims) canonical(param string) apiCanonSchema {
 // out before the projection, with the parameters whose stored schema was withheld (export_omissions, entity
 // "parameter_schema": the parameter is in the document with an unknown schema; the projection's own losses stay in
 // omissions). export_omissions are those of this origin only (apiOriginOmissions, #536); the canonical
-// api_inventory.json keeps the selection's whole list. The caller checked the origin is one of the selection.
+// api_inventory.json keeps the selection's whole list. An origin with a documented operation also lists the no-content
+// response notice (apiNoContentResponseOmission, #324). The caller checked the origin is one of the selection.
 func apiOpenAPIDocument(x apiInvSelected, originID string, claims apiExportClaims) ([]byte, error) {
 	if err := apiExportComplete(x); err != nil {
 		return nil, err
@@ -758,7 +759,7 @@ func apiOpenAPIDocument(x apiInvSelected, originID string, claims apiExportClaim
 	inv["schedule_id"] = x.schedule
 	inv["selection"] = selection
 	inv["coverage"] = x.coverage
-	inv["export_omissions"] = apiOriginOmissions(x, originID)
+	inv["export_omissions"] = apiNoContentResponseOmission(x, originID, apiOriginOmissions(x, originID))
 	inv["canonical_export"] = "api_inventory.json"
 	data, err := json.Marshal(doc)
 	if err != nil {
@@ -768,6 +769,27 @@ func apiOpenAPIDocument(x apiInvSelected, originID string, claims apiExportClaim
 		return nil, errAPIExportTooLarge
 	}
 	return data, nil
+}
+
+// apiNoContentResponseReason names a store limitation (#324): a documented response declared without content (a 204, or
+// a description-only 404) leaves no stored record, because the import stores a response only through its header and body
+// parameters (asmSpecRevision) and never reads a description (asm.NormalizeOfflineOpenAPI). The projection cannot emit
+// such a response, and inventing its description is refused (A26).
+const apiNoContentResponseReason = "response/no_content_not_retained"
+
+// apiNoContentResponseOmission appends to list one entry, entity "responses" and the id of originID, when the selection
+// holds a documented operation of that origin: any response such an operation declared without content may be absent
+// from the document. It names neither a status nor an operation, because none is stored. An origin with only observed
+// operations gets none. A new list: list is unchanged.
+func apiNoContentResponseOmission(x apiInvSelected, originID string, list []apiOpenAPIOmission) []apiOpenAPIOmission {
+	for _, o := range x.snap.Operations {
+		if o.OriginID == originID && o.DocumentedFirstAt != nil {
+			out := make([]apiOpenAPIOmission, 0, len(list)+1)
+			out = append(out, list...)
+			return append(out, apiOpenAPIOmission{Entity: "responses", ID: originID, Reason: apiNoContentResponseReason})
+		}
+	}
+	return list
 }
 
 // apiOpenAPIOmission is an export omission of one origin's OpenAPI document. Scope is "selection" on an entry that cannot
