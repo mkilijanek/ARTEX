@@ -528,6 +528,13 @@ func TestASMConflictHasNoScopeEffect(t *testing.T) {
 			if tc.kept && !strings.Contains(assets, `"conflicts"`) {
 				t.Fatalf("recovered assets.json lacks the conflict marker:\n%s", assets)
 			}
+			// A restart that finds the run again: the recovery is idempotent and the artifact keeps its bytes.
+			if ended, err := f.s.asmRecoverInterrupted(bg, run.ID); err != nil || ended {
+				t.Fatalf("second recovery: ended=%v err=%v, want a no-op", ended, err)
+			}
+			if again := asmStoredArtifacts(t, f.s, run.ID)["assets.json"]; again != assets {
+				t.Fatalf("the second recovery changed assets.json:\n%s\n%s", assets, again)
+			}
 		})
 	}
 }

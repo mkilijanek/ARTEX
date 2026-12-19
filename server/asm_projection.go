@@ -90,6 +90,7 @@ const (
 	asmMergePresence asmFieldMerge = "presence"  // present when any source observed it; the kind carries no value
 	asmMergeConflict asmFieldMerge = "conflict"  // the union of the values; a disagreement is marked, no winner
 	asmMergeNewest   asmFieldMerge = "newest"    // observed over inferred, newest, smallest endpoint key, then source
+	asmMergeMarker   asmFieldMerge = "marker"    // derived from the asmMergeConflict fields, not from one observation
 )
 
 // asmProjectedField is the class of one projected field and how its sources combine.
@@ -141,7 +142,7 @@ var asmProjectionFields = map[string]asmProjectedField{
 	// http.status: display metadata; no Diff rule reads it.
 	"http.status": {asmFieldDescriptive, asmMergeNewest},
 	// conflicts is the marker of this table's asmMergeConflict fields. Diff withholds every absence of a marked asset.
-	"conflicts": {asmFieldLifecycle, asmMergeAssetRow},
+	"conflicts": {asmFieldLifecycle, asmMergeMarker},
 }
 
 // asmProjection is the projection of one run.
