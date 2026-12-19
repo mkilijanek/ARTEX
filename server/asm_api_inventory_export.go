@@ -775,7 +775,7 @@ func apiOpenAPIDocument(x apiInvSelected, originID string, claims apiExportClaim
 // a description-only 404) leaves no stored record, because the import stores a response only through its header and body
 // parameters (asmSpecRevision) and never reads a description (asm.NormalizeOfflineOpenAPI). The projection cannot emit
 // such a response, and inventing its description is refused (A26).
-const apiNoContentResponseReason = "response/no_content_not_retained"
+const apiNoContentResponseReason = "response_no_content_not_retained"
 
 // apiNoContentResponseOmission appends to list one entry, entity "responses" and the id of originID, when the selection
 // holds a documented operation of that origin: any response such an operation declared without content may be absent

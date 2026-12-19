@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"testing"
 	"time"
@@ -26,7 +27,12 @@ import (
 //	               after the "before" snapshot, so it is withheld as parameter_schema / schema_claim_invalid
 //	source s2 (one revision):
 //	  GET /second  on o1, a query parameter with a documented type
-//	  GET /plain   on o2: its OpenAPI document lists no omission at all
+//	  GET /plain   on o2: its OpenAPI document lists no projection omission, and of the export omissions only o2's
+//	               no-content response notice (#324)
+//	  GET /unplaced  with no origin (stored without one, a benign synthetic record): the projection leaves it out as
+//	               operation / origin_unknown, and every origin's OpenAPI document of a selection that holds it lists that
+//	               export omission with scope "selection" (apiOriginOmissions, #536); an operation selection that does
+//	               not hold it lists none
 //
 // The spec (web/e2e-real/asm-512-omissions.spec.ts) compares the page with the server's own export responses only.
 
@@ -153,12 +159,15 @@ func rbeSeedOmissions(t *testing.T, ctx context.Context, pg *db.DB, sid int64,
 	fx.Params["q"] = paramKey(r2.Parameters[len(r2.Parameters)-2].Identity)
 	fx.Params["ok"] = paramKey(r2.Parameters[len(r2.Parameters)-1].Identity)
 
-	// Source s2: GET /second on o1 and GET /plain on o2.
-	secondID, plainID := opIdent("/second"), opIdent("/plain")
+	// Source s2: GET /second on o1, GET /plain on o2 and GET /unplaced with no origin (it is in this revision, not a
+	// third source, so the schedule keeps exactly two sources).
+	secondID, plainID, unplacedID := opIdent("/second"), opIdent("/plain"), opIdent("/unplaced")
 	second, plain := opKey("second", secondID), opKey("plain", plainID)
+	opKey("unplaced", unplacedID)
 	in := revision("spec-rbe-d-2", "rbe-d-s2-r1", t0.Add(36*time.Hour))
 	in.Operations = []db.APIIngestOperation{{Identity: secondID, Origin: idents["o1"], EvidenceRef: "ev-rbe-d"},
-		{Identity: plainID, Origin: idents["o2"], EvidenceRef: "ev-rbe-d"}}
+		{Identity: plainID, Origin: idents["o2"], EvidenceRef: "ev-rbe-d"},
+		{Identity: unplacedID, EvidenceRef: "ev-rbe-d"}}
 	in.Parameters = []db.APIIngestParameter{query(second, "page", typed("integer")...), query(plain, "flag", typed("boolean")...)}
 	ingest(in)
 
@@ -232,12 +241,13 @@ func rbeSeedOmissions(t *testing.T, ctx context.Context, pg *db.DB, sid int64,
 		t.Fatal(err)
 	}
 	// The fixture holds what the spec relies on, as the server answers it.
-	var doc struct {
+	type perOrigin struct {
 		Inv struct {
-			Omissions []apiOmission `json:"omissions"`
-			Exported  []apiOmission `json:"export_omissions"`
+			Omissions []apiOmission        `json:"omissions"`
+			Exported  []apiOpenAPIOmission `json:"export_omissions"`
 		} `json:"x-artex-inventory"`
 	}
+	var doc perOrigin
 	if err := json.Unmarshal(get(base+"/openapi.json?origin="+fx.Origins["o1"].ID), &doc); err != nil {
 		t.Fatal(err)
 	}
@@ -250,25 +260,22 @@ func rbeSeedOmissions(t *testing.T, ctx context.Context, pg *db.DB, sid int64,
 	if cut != rbeDeepCut || len(doc.Inv.Omissions) != rbeDeepCut {
 		t.Fatalf("o1 omissions: %d cut of %d, want %d", cut, len(doc.Inv.Omissions), rbeDeepCut)
 	}
-	// Each documented origin also lists its no-content response notice (#324).
-	if !apiOmissionListed(doc.Inv.Exported, apiOmission{Entity: "parameter_schema", ID: fx.Params["q"], Reason: "schema_claim_invalid"}) ||
-		!apiOmissionListed(doc.Inv.Exported, apiOmission{Entity: "responses", ID: fx.Origins["o1"].ID, Reason: apiNoContentResponseReason}) ||
-		len(doc.Inv.Exported) != 2 {
-		t.Fatalf("o1 export omissions %+v", doc.Inv.Exported)
+	unplaced := apiOpenAPIOmission{Entity: "operation", ID: fx.Ops["unplaced"], Reason: "origin_unknown", Scope: "selection"}
+	q := apiOpenAPIOmission{Entity: "parameter_schema", ID: fx.Params["q"], Reason: "schema_claim_invalid"}
+	// Each documented origin also lists its own no-content response notice, last (#324).
+	notice := func(o string) apiOpenAPIOmission {
+		return apiOpenAPIOmission{Entity: "responses", ID: fx.Origins[o].ID, Reason: apiNoContentResponseReason}
 	}
-	// o2's document lists no projection omission, and of the export omissions only its own no-content response notice
-	// (#324): q is o1's (#536).
-	var o2 struct {
-		Inv struct {
-			Omissions []apiOmission `json:"omissions"`
-			Exported  []apiOmission `json:"export_omissions"`
-		} `json:"x-artex-inventory"`
+	if want := []apiOpenAPIOmission{unplaced, q, notice("o1")}; !reflect.DeepEqual(doc.Inv.Exported, want) {
+		t.Fatalf("o1 export omissions %+v, want %+v", doc.Inv.Exported, want)
 	}
+	// o2's document lists no projection omission, and of the export omissions only the selection-wide one and its own
+	// no-content response notice (#324): q is o1's (#536).
+	var o2 perOrigin
 	if err := json.Unmarshal(get(base+"/openapi.json?origin="+fx.Origins["o2"].ID), &o2); err != nil {
 		t.Fatal(err)
 	}
-	if o2.Inv.Omissions == nil || len(o2.Inv.Omissions) != 0 || len(o2.Inv.Exported) != 1 ||
-		o2.Inv.Exported[0] != (apiOmission{Entity: "responses", ID: fx.Origins["o2"].ID, Reason: apiNoContentResponseReason}) {
+	if o2.Inv.Omissions == nil || len(o2.Inv.Omissions) != 0 || !reflect.DeepEqual(o2.Inv.Exported, []apiOpenAPIOmission{unplaced, notice("o2")}) {
 		t.Fatalf("o2 omissions %+v, export omissions %+v", o2.Inv.Omissions, o2.Inv.Exported)
 	}
 	return fx

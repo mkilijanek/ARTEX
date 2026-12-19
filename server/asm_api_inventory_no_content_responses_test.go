@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"reflect"
+	"regexp"
 	"sort"
 	"testing"
 
@@ -16,7 +17,7 @@ import (
 // response only through its header and body parameters and never reads a description. The per-origin OpenAPI document
 // therefore cannot carry it and must not invent it (no status, description, media type or schema is synthesized); it
 // lists one explicit export omission instead, entity "responses", the origin's id and reason
-// "response/no_content_not_retained", in the document of each origin with a documented operation only. Repeat imports
+// "response_no_content_not_retained", in the document of each origin with a documented operation only. Repeat imports
 // are replays and change no byte. Synthetic data only; the DB test needs ARTEX_PG_DSN.
 
 // apiNoContentDoc declares, on one origin: GET with a 200 body, a 204 and a description-only 404 (mixed); DELETE with a
@@ -112,6 +113,12 @@ func TestASMAPIInventoryOpenAPINoContentResponses(t *testing.T) {
 	before2, before3 := export(t, "origin="+o2.ID), export(t, "origin="+o3.ID)
 	o1, rid1 := importDoc(t, apiNoContentDoc, "one.asm-api.example")
 	want := []apiOpenAPIOmission{{Entity: "responses", ID: o1.ID, Reason: apiNoContentResponseReason}}
+	// The view shows an entity or reason only when it is a token of web/src/lib/asm-api-inventory.ts OMISSION_TOKEN_RE.
+	for _, tok := range []string{want[0].Entity, want[0].Reason} {
+		if !regexp.MustCompile(`^[a-z0-9_]{1,64}$`).MatchString(tok) {
+			t.Errorf("%q is not an omission token the view can show", tok)
+		}
+	}
 
 	body1 := export(t, "origin="+o1.ID)
 	d1 := parse(t, body1)

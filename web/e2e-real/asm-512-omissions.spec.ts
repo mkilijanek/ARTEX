@@ -13,7 +13,7 @@ interface Fixture {
   schedule: number;
   service: string;
   origins: Record<"o1" | "o2", { id: string; url: string }>;
-  ops: Record<"deep" | "things" | "second" | "plain", string>;
+  ops: Record<"deep" | "things" | "second" | "plain" | "unplaced", string>;
   params: Record<"q" | "ok", string>;
   revisions: Record<string, string[]>;
   deep_cut: number;
@@ -110,7 +110,7 @@ async function selectOperation(page: Page, origin: "o1" | "o2", path: string) {
 
 // #324: every documented origin's OpenAPI document lists that responses declared without content are not retained.
 function noContentNotice(origin: "o1" | "o2"): Omission {
-  return { entity: "responses", id: F.origins[origin].id, reason: "response/no_content_not_retained" };
+  return { entity: "responses", id: F.origins[origin].id, reason: "response_no_content_not_retained" };
 }
 
 // What the view shows of one list, and what it must show for the server's list.
@@ -121,8 +121,8 @@ async function shown(box: Locator, title: string) {
 function expected(list: Omission[], withEntity: boolean) {
   return {
     head: `${withEntity ? EXP : PROJ}: ${list.length}`,
-    // #536: an export omission of scope "selection" carries the view's label. The schedule d fixture has none (every
-    // omission there is attributable to its origin), so this mirrors the server's list rather than asserting one.
+    // #536: an export omission of scope "selection" carries the view's label. The schedule d fixture always has one
+    // (GET /unplaced, stored without an origin); the tests below assert it and its label explicitly as well.
     items: list
       .slice(0, SHOWN)
       .map(
@@ -148,6 +148,14 @@ async function expectLists(box: Locator, doc: OpenAPIDoc) {
     else await expect(sec).toContainText("None listed.");
   }
 }
+
+// The selection-wide export omission of schedule d (#536): GET /unplaced has no origin, so it is in every origin's
+// document of a selection that holds it, with scope "selection", and in none of a selection that does not.
+const UNPLACED: Omission = { entity: "operation", id: F.ops.unplaced, reason: "origin_unknown", scope: "selection" };
+const Q: Omission = { entity: "parameter_schema", id: F.params.q, reason: "schema_claim_invalid" };
+const unplacedItem = `origin_unknown (operation) ${F.ops.unplaced} ${SELECTION}`;
+const qItem = `schema_claim_invalid (parameter_schema) ${F.params.q}`;
+const noContentItem = (o: "o1" | "o2") => `response_no_content_not_retained (responses) ${F.origins[o].id}`;
 
 const scopeLabel = (sel: string, origin: "o1" | "o2") =>
   `schedule ${D}, ${sel}, origin ${F.origins[origin].id.slice(0, 16)}`;
@@ -194,22 +202,25 @@ test("#512 the omission list shown is the server's x-artex-inventory for the sam
   const inv = whole.doc["x-artex-inventory"];
   expect(inv.omissions.filter((o) => o.reason === "nested_schema_depth_bound")).toHaveLength(F.deep_cut);
   expect(inv.omissions.length).toBeGreaterThan(SHOWN); // the bounded view says how many more are in the file
-  expect(inv.export_omissions).toEqual([
-    { entity: "parameter_schema", id: F.params.q, reason: "schema_claim_invalid" },
-    noContentNotice("o1"),
-  ]);
+  expect(inv.export_omissions).toEqual([UNPLACED, Q, noContentNotice("o1")]);
+  // The label is next to the selection-wide entry only.
+  expect((await shown(whole.box, EXP)).items).toEqual([unplacedItem, qItem, noContentItem("o1")]);
 
-  // Whole schedule at o2: no projection omission, and of the export omissions only o2's own no-content response notice
-  // (#324). (The withheld schema is o1's, so it is not in o2's export_omissions, #536.)
+  // Whole schedule at o2: no projection omission (the view says "None listed." there), and of the export omissions only
+  // the selection-wide one, with its label, and o2's own no-content response notice (#324). (The withheld schema is o1's,
+  // so it is not in o2's export_omissions, #536.)
   const o2 = await loadAndCompare(page, request, originRow("o2"), {
     sel: {},
     origin: "o2",
     label: scopeLabel("whole schedule", "o2"),
   });
   expect(o2.doc["x-artex-inventory"].omissions).toEqual([]);
-  expect(o2.doc["x-artex-inventory"].export_omissions).toEqual([noContentNotice("o2")]);
+  expect(o2.doc["x-artex-inventory"].export_omissions).toEqual([UNPLACED, noContentNotice("o2")]);
+  expect(await shown(o2.box, EXP)).toEqual({ head: `${EXP}: 2`, items: [unplacedItem, noContentItem("o2")] });
+  await expect(o2.box.locator(`section[aria-label="${PROJ}"]`)).toContainText("None listed.");
 
-  // One operation: GET /deep has the cut records and not the withheld schema; GET /things the reverse.
+  // One operation: GET /deep has the cut records and not the withheld schema; GET /things the reverse. Neither selection
+  // holds GET /unplaced, so neither lists the selection-wide entry.
   await selectOperation(page, "o1", "/deep");
   const deep = await loadAndCompare(page, request, "this operation", {
     sel: { operation: F.ops.deep },
@@ -225,14 +236,17 @@ test("#512 the omission list shown is the server's x-artex-inventory for the sam
     label: scopeLabel(`operation ${F.ops.things}`, "o1"),
   });
   expect(things.doc["x-artex-inventory"].omissions).toEqual([]);
-  expect(things.doc["x-artex-inventory"].export_omissions).toEqual(inv.export_omissions);
+  expect(things.doc["x-artex-inventory"].export_omissions).toEqual([Q, noContentNotice("o1")]);
+  await expect(things.box).not.toContainText(SELECTION);
 
-  // The service branch at o1 in the tree.
-  await loadAndCompare(page, request, serviceAt("o1"), {
+  // The service branch at o1 in the tree: the service holds GET /unplaced, so the selection-wide entry is listed.
+  const svc = await loadAndCompare(page, request, serviceAt("o1"), {
     sel: { service: F.service },
     origin: "o1",
     label: scopeLabel(`service ${F.service}`, "o1"),
   });
+  expect(svc.doc["x-artex-inventory"].export_omissions).toEqual([UNPLACED, Q, noContentNotice("o1")]);
+  expect((await shown(svc.box, EXP)).items).toEqual([unplacedItem, qItem, noContentItem("o1")]);
 });
 
 test("#512 an origin's OpenAPI document lists only the export omissions of that origin", async ({ page, request }) => {
@@ -240,11 +254,47 @@ test("#512 an origin's OpenAPI document lists only the export omissions of that 
   // The o2 document holds no operation of o1, so nothing of o1 can have been withheld from it.
   expect(JSON.stringify(o2.paths ?? {})).not.toContain(F.ops.things);
   expect(o2["x-artex-inventory"].export_omissions.map((o) => o.id)).not.toContain(F.params.q);
+  // Only the selection-wide entry, which is in o1's document as well (#536), and o2's own no-content notice (#324).
+  expect(o2["x-artex-inventory"].export_omissions).toEqual([UNPLACED, noContentNotice("o2")]);
+  const o1 = JSON.parse(await apiGet(request, `${BASE}/openapi.json?origin=${F.origins.o1.id}`)) as OpenAPIDoc;
+  expect(o1["x-artex-inventory"].export_omissions).toEqual([UNPLACED, Q, noContentNotice("o1")]);
   await openApis(page);
   const { btn, box } = panel(page, originRow("o2"));
   await btn.click();
   await expect(box).toContainText("Read for");
   await expect(box).not.toContainText(F.params.q);
+  await expect(box.locator(`section[aria-label="${EXP}"] li`)).toHaveText([unplacedItem, noContentItem("o2")]);
+});
+
+test("#536 a selection-wide export omission is in the real server's per-origin openapi.json with scope selection, and labelled", async ({
+  page,
+  request,
+}) => {
+  // The raw bytes of each origin's document carry the entry with "scope":"selection"; nothing else there has a scope.
+  for (const o of ["o1", "o2"] as const) {
+    const raw = await apiGet(request, `${BASE}/openapi.json?origin=${F.origins[o].id}`);
+    expect(raw, o).toContain(
+      `{"entity":"operation","id":"${F.ops.unplaced}","reason":"origin_unknown","scope":"selection"}`,
+    );
+    expect(raw.match(/"scope":/g), o).toHaveLength(1);
+  }
+  // An operation selection that does not hold GET /unplaced lists it in no origin's document (only the origin's own
+  // no-content response notice, #324: GET /plain is documented).
+  const plain = JSON.parse(
+    await apiGet(request, `${BASE}/openapi.json?operation=${F.ops.plain}&origin=${F.origins.o2.id}`),
+  ) as OpenAPIDoc;
+  expect(plain["x-artex-inventory"].export_omissions).toEqual([noContentNotice("o2")]);
+
+  // The page shows the label next to that entry, in both origins' panels, and next to nothing else.
+  await openApis(page);
+  for (const o of ["o1", "o2"] as const) {
+    const { btn, box } = panel(page, originRow(o));
+    await btn.click();
+    await expect(box).toContainText(`Read for ${scopeLabel("whole schedule", o)}: ${LATEST}`);
+    const items = box.locator(`section[aria-label="${EXP}"] li`);
+    await expect(items.filter({ hasText: F.ops.unplaced })).toHaveText([unplacedItem]);
+    await expect(items.filter({ hasText: SELECTION })).toHaveCount(1);
+  }
 });
 
 test("#512 the wording is the latest stored revision of each source, never a selected historical revision", async ({
