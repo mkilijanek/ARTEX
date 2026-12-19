@@ -315,12 +315,13 @@ type Result struct {
 // it (FieldConflict.Projected becomes ConflictLastVerified) and compares
 // against that, so a conflict, or a winner that flips between runs, makes no
 // version or certificate change; once the sources agree again, the change is
-// measured against the last verified value, not a previous pick. A field
-// that was withheld with no verified value at all (FieldConflict.Projected
-// still ConflictWithheld in the baseline, a new port or certificate seen in
-// conflict) and is agreed now is its first verified value: it is stored
-// without a change event, since without the conflict there would have been
-// none. The facts a
+// measured against the last verified value, not a previous pick: a
+// consensus that differs from it is one genuine change, on the consensus
+// run; a consensus equal to it is none. A field that had no verified value
+// before the conflict (FieldConflict.Projected stays ConflictWithheld over
+// every conflicting run: a new port or certificate seen in conflict) is
+// established by the first consensus without a change event, as a first
+// observation is. The facts a
 // conflicting field relates to are not qualifying evidence either:
 //
 //   - ips (every endpoint fact of the host is located by its addresses):
@@ -736,7 +737,18 @@ func keepVerified(a, b Asset) Asset {
 	for _, p := range b.Ports {
 		bp[p.key()] = p
 	}
+	// A field the baseline itself holds withheld was never verified: there is no value to keep, and it stays
+	// withheld until a consensus establishes it (firstVerified).
+	unverified := map[string]bool{}
+	for _, c := range b.Conflicts {
+		if c.Projected == ConflictWithheld {
+			unverified[c.Field+"|"+Port{Port: c.Port, Proto: c.Proto}.key()] = true
+		}
+	}
 	for i, c := range cs {
+		if unverified[c.Field+"|"+Port{Port: c.Port, Proto: c.Proto}.key()] {
+			continue
+		}
 		switch c.Field {
 		case "ips":
 			a.IPs = append([]string{}, b.IPs...)

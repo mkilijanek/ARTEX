@@ -282,3 +282,76 @@ func TestFieldConflictRoundTripAndBounds(t *testing.T) {
 		t.Fatalf("%+v", c)
 	}
 }
+
+// The consensus rule (#561, owner contract): after a conflict, a consensus is compared with the last verified
+// baseline. (a) A consensus that differs from it is one genuine change, on the consensus night; (b) a consensus equal
+// to it is no change; (c) with no verified value before the conflict, the first consensus establishes it without a
+// change event. For service/version and for the TLS fields alike.
+func TestDiffConflictConsensusRule(t *testing.T) {
+	na1, na2 := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2028, 1, 1, 0, 0, 0, 0, time.UTC)
+	opts := DiffOptions{Complete: true, Now: t1}
+	verified := func(ver, fp string, na time.Time) Asset {
+		a := asset("v.example.test", port(443, "nginx", ver))
+		if fp != "" || !na.IsZero() {
+			a.TLS = &TLSInfo{Fingerprint: fp, NotAfter: na}
+		}
+		return a
+	}
+	conflictNight := func() Asset {
+		a := asset("v.example.test", port(443, "nginx", ""))
+		a.TLS = &TLSInfo{}
+		a.Conflicts = []FieldConflict{
+			NewFieldConflict("ports[].version", 443, "tcp", ConflictWithheld, []ConflictCandidate{cand("a", "1.24"), cand("b", "1.26")}),
+			NewFieldConflict("tls.fingerprint", 443, "tcp", ConflictWithheld, []ConflictCandidate{cand("a", "aa"), cand("b", "bb")}),
+			NewFieldConflict("tls.not_after", 443, "tcp", ConflictWithheld, []ConflictCandidate{cand("a", "2027-01-01T00:00:00Z"), cand("b", "2028-01-01T00:00:00Z")}),
+		}
+		return a
+	}
+	type events struct {
+		versions []VersionChange
+		certs    []CertChange
+	}
+	run := func(base *Snapshot, cur Asset) events {
+		r := Diff(*base, Snapshot{Assets: []Asset{cur}}, opts)
+		*base = Snapshot{Assets: r.Assets}
+		return events{r.Changes.VersionChanges, r.Changes.CertificateChanges}
+	}
+	for _, tc := range []struct {
+		name      string
+		base      []Asset
+		consensus Asset
+		want      events
+	}{
+		{"(a) consensus differs from the last verified", []Asset{verified("1.24", "aa", na1)}, verified("1.26", "bb", na2), events{
+			[]VersionChange{{Asset: "v.example.test", Port: 443, Proto: "tcp", FromService: "nginx", ToService: "nginx", FromVersion: "1.24", ToVersion: "1.26"}},
+			[]CertChange{{Asset: "v.example.test", Field: "fingerprint", From: "aa", To: "bb"}, {Asset: "v.example.test", Field: "not_after", From: "2027-01-01T00:00:00Z", To: "2028-01-01T00:00:00Z"}},
+		}},
+		{"(b) consensus equals the last verified", []Asset{verified("1.24", "aa", na1)}, verified("1.24", "aa", na1), events{}},
+		{"(c) no verified value before the conflict", nil, verified("1.26", "bb", na2), events{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := Snapshot{Assets: tc.base}
+			if tc.base == nil { // first observation in conflict: a new asset, no event but the new asset
+				run(&base, conflictNight())
+			} else if e := run(&base, conflictNight()); len(e.versions)+len(e.certs) != 0 {
+				t.Fatalf("conflict night: %+v, want no change event", e)
+			}
+			if e := run(&base, conflictNight()); len(e.versions)+len(e.certs) != 0 {
+				t.Fatalf("second conflict night: %+v, want no change event", e)
+			}
+			got := run(&base, tc.consensus)
+			if len(got.versions) != len(tc.want.versions) || len(got.certs) != len(tc.want.certs) ||
+				(len(tc.want.versions) > 0 && !reflect.DeepEqual(got.versions, tc.want.versions)) ||
+				(len(tc.want.certs) > 0 && !reflect.DeepEqual(got.certs, tc.want.certs)) {
+				t.Fatalf("consensus night: %+v, want %+v", got, tc.want)
+			}
+			a := base.Assets[0]
+			if a.Ports[0].Version != tc.consensus.Ports[0].Version || a.TLS.Fingerprint != tc.consensus.TLS.Fingerprint || !a.TLS.NotAfter.Equal(tc.consensus.TLS.NotAfter) {
+				t.Fatalf("stored %+v %+v, want the consensus as the new verified baseline", a.Ports, a.TLS)
+			}
+			if e := run(&base, tc.consensus); len(e.versions)+len(e.certs) != 0 {
+				t.Fatalf("next night, same consensus: %+v, want no change event", e)
+			}
+		})
+	}
+}
