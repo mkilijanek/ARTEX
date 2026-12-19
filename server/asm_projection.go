@@ -450,7 +450,9 @@ func asmConflicts(cands map[asmConflictSubject]map[string]asmCanonical) []asm.Fi
 	return out
 }
 
-// asmCanonicalScalar is the canonical form of one scalar value (trimmed; empty is no value).
+// asmCanonicalScalar is the canonical form of one scalar value (trimmed; empty is no value). Service names and
+// fingerprints are lower-cased by the caller; the database admits only lower-case ones (asmServiceRE, apiDigestRE),
+// so an agreed value is projected in one spelling and cannot flip between nights. A version is compared as stored.
 func asmCanonicalScalar(v string) []string {
 	if v = strings.TrimSpace(v); v == "" {
 		return nil

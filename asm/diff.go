@@ -315,7 +315,12 @@ type Result struct {
 // it (FieldConflict.Projected becomes ConflictLastVerified) and compares
 // against that, so a conflict, or a winner that flips between runs, makes no
 // version or certificate change; once the sources agree again, the change is
-// measured against the last verified value, not a previous pick. The facts a
+// measured against the last verified value, not a previous pick. A field
+// that was withheld with no verified value at all (FieldConflict.Projected
+// still ConflictWithheld in the baseline, a new port or certificate seen in
+// conflict) and is agreed now is its first verified value: it is stored
+// without a change event, since without the conflict there would have been
+// none. The facts a
 // conflicting field relates to are not qualifying evidence either:
 //
 //   - ips (every endpoint fact of the host is located by its addresses):
@@ -370,7 +375,7 @@ func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 			if a.FirstSeen.IsZero() {
 				a.FirstSeen = opts.Now
 			}
-			a = diffAsset(&ch, key, b, keepVerified(a, b), opts.Complete, cov, cs.ips)
+			a = diffAsset(&ch, key, firstVerified(b, a), keepVerified(a, b), opts.Complete, cov, cs.ips)
 		}
 		if a.LastSeen.IsZero() || !opts.Now.IsZero() {
 			a.LastSeen = opts.Now
@@ -770,4 +775,66 @@ func keepVerified(a, b Asset) Asset {
 	}
 	a.Ports, a.TLS, a.Conflicts = ports, tls, cs
 	return a
+}
+
+// firstVerified returns a copy of the baseline b in which every field b
+// marks ConflictWithheld (in conflict, never verified) and the current a no
+// longer marks takes a's value, so that its first verified value makes no
+// change event (#561). b is not modified.
+func firstVerified(b, a Asset) Asset {
+	cur := map[string]bool{}
+	for _, c := range a.Conflicts {
+		cur[c.Field+"|"+Port{Port: c.Port, Proto: c.Proto}.key()] = true
+	}
+	var ports []Port
+	var tls *TLSInfo
+	for _, c := range b.Conflicts {
+		k := Port{Port: c.Port, Proto: c.Proto}.key()
+		if c.Projected != ConflictWithheld || cur[c.Field+"|"+k] {
+			continue
+		}
+		switch c.Field {
+		case "ports[].service", "ports[].version":
+			if ports == nil {
+				ports = append([]Port{}, b.Ports...)
+			}
+			for _, ap := range a.Ports {
+				if ap.key() != k {
+					continue
+				}
+				for i := range ports {
+					if ports[i].key() != k {
+						continue
+					}
+					if c.Field == "ports[].service" {
+						ports[i].Service = ap.Service
+					} else {
+						ports[i].Version = ap.Version
+					}
+				}
+			}
+		case "tls.fingerprint", "tls.not_after":
+			if a.TLS == nil {
+				continue
+			}
+			if tls == nil {
+				tls = &TLSInfo{}
+				if b.TLS != nil {
+					*tls = *b.TLS
+				}
+			}
+			if c.Field == "tls.fingerprint" {
+				tls.Fingerprint = a.TLS.Fingerprint
+			} else {
+				tls.NotAfter = a.TLS.NotAfter
+			}
+		}
+	}
+	if ports != nil {
+		b.Ports = ports
+	}
+	if tls != nil {
+		b.TLS = tls
+	}
+	return b
 }

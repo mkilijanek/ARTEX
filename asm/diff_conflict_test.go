@@ -105,6 +105,33 @@ func TestDiffConflictWithoutBaselineStaysWithheld(t *testing.T) {
 	if r.Assets[0].Ports[1].Service != "" || r.Assets[0].Conflicts[0].Projected != ConflictWithheld {
 		t.Fatalf("asset %+v, want the service withheld", r.Assets[0])
 	}
+	// Next night the sources agree: the first verified value is stored with no change event (without the conflict
+	// there would have been none); a night after that, a genuine change is reported against it.
+	agreed := asset("c.example.test", port(22, "ssh", "8.0"), port(8443, "https", ""))
+	r2 := Diff(Snapshot{Assets: r.Assets}, Snapshot{Assets: []Asset{agreed}}, DiffOptions{Complete: true, Now: t1})
+	if len(r2.Changes.VersionChanges) != 0 || r2.Assets[0].Ports[1].Service != "https" {
+		t.Fatalf("first verified value: %+v %+v, want it stored without a change", r2.Changes.VersionChanges, r2.Assets[0].Ports)
+	}
+	changed := asset("c.example.test", port(22, "ssh", "8.0"), port(8443, "http", ""))
+	r3 := Diff(Snapshot{Assets: r2.Assets}, Snapshot{Assets: []Asset{changed}}, DiffOptions{Complete: true, Now: t1})
+	if len(r3.Changes.VersionChanges) != 1 || r3.Changes.VersionChanges[0].FromService != "https" {
+		t.Fatalf("genuine change: %+v", r3.Changes.VersionChanges)
+	}
+}
+
+// A new asset seen with conflicting certificates: the night the sources agree, the first verified certificate is
+// stored without a certificate change.
+func TestDiffConflictFirstVerifiedCertificate(t *testing.T) {
+	cur := asset("n.example.test", port(443, "https", ""))
+	cur.TLS = &TLSInfo{}
+	cur.Conflicts = []FieldConflict{NewFieldConflict("tls.fingerprint", 443, "tcp", ConflictWithheld, []ConflictCandidate{cand("a", "aa"), cand("b", "bb")})}
+	r := Diff(Snapshot{}, Snapshot{Assets: []Asset{cur}}, DiffOptions{Complete: true, Now: t1})
+	agreed := asset("n.example.test", port(443, "https", ""))
+	agreed.TLS = &TLSInfo{Fingerprint: "bb"}
+	r2 := Diff(Snapshot{Assets: r.Assets}, Snapshot{Assets: []Asset{agreed}}, DiffOptions{Complete: true, Now: t1})
+	if len(r2.Changes.CertificateChanges) != 0 || r2.Assets[0].TLS.Fingerprint != "bb" {
+		t.Fatalf("first verified certificate: %+v %+v", r2.Changes.CertificateChanges, r2.Assets[0].TLS)
+	}
 }
 
 // conflictCoverage is a complete coverage run that qualifies every absence of c.example.test.
