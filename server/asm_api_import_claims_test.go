@@ -64,7 +64,7 @@ func asmClaimsImportInput(t *testing.T, doc string, sid int64) db.APIRevisionInp
 	t.Helper()
 	mapping := asmImportMapping(sid)
 	res, err := asm.NormalizeOfflineOpenAPI(context.Background(), []byte(doc), asm.DefaultOfflineOpenAPILimits(), mapping,
-		asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy})
+		asmImportPolicy())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +241,7 @@ func TestOfflineImportClaimsCap(t *testing.T) {
 		id, _ := asm.APIParameterKey(p.Identity)
 		paramIDs = append(paramIDs, id)
 	}
-	if want, _ := asmImportRevisionID(org.ID, scope, over.ParserRevision, opIDs, paramIDs, nil); over.RevisionID != want {
+	if want, _ := asmSpecRevisionIDWithResponses(asmImportSource, org.ID, scope, over.ParserRevision, opIDs, paramIDs, nil, nil, asmTestResponses(over.Operations)); over.RevisionID != want {
 		t.Errorf("over the limit: id %s, want the claim-less id %s", over.RevisionID, want)
 	}
 }
@@ -405,7 +405,9 @@ func TestOfflineImportPreClaimsRevisionReplays(t *testing.T) {
 			paramIDs = append(paramIDs, id)
 			in.Parameters[i].Claims = nil
 		}
-		if in.RevisionID, err = asmImportRevisionID(strings.TrimPrefix(in.SourceID, "import-"), in.ScopeRevision, in.ParserRevision, opIDs, paramIDs, nil); err != nil {
+		// The response sets (#324) are kept: only the claims are what the older binary did not store.
+		if in.RevisionID, err = asmSpecRevisionIDWithResponses(asmImportSource, strings.TrimPrefix(in.SourceID, "import-"), in.ScopeRevision, in.ParserRevision,
+			opIDs, paramIDs, nil, nil, asmTestResponses(in.Operations)); err != nil {
 			t.Fatal(err)
 		}
 		for i := range in.Operations {

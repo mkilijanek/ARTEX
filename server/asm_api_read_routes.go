@@ -111,6 +111,11 @@ func (s *Server) apiInvOperationSchema(w http.ResponseWriter, r *http.Request) {
 	var omitted []apiOmission
 	if err == nil {
 		omitted = apiAddOmissions(nil, "operation_auth", "auth_claim_invalid", claims.addOperationClaims(opClaims))
+		// The declared responses (#324), read exactly as the canonical export reads them, so the header equals its entry.
+		err = apiExportLoadResponses(ctx, &apiInvSelected{pg: pg, schedule: id, snap: snap}, &claims)
+		if errors.Is(err, errAPIExportTooLarge) {
+			err = errAPIReadTooLarge
+		}
 	}
 	if err != nil {
 		apiInvFailure(w, err)

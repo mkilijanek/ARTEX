@@ -307,12 +307,12 @@ was edited; then the right way back is the pre-upgrade dump. The next start of t
 again.
 
 **Order of the recipes.** On a database that this release started (ledger `0001 0002 0003 0004 5001` and `5002` through
-`5023`, 27 rows) run them in this order, each only after the one before it succeeded, and stop at the first one that
-raises. The headers of `rollback-drop-5023.sql` and `rollback-drop-5012.sql` give the same order:
+`5024`, 28 rows) run them in this order, each only after the one before it succeeded, and stop at the first one that
+raises. The headers of `rollback-drop-5024.sql` and `rollback-drop-5012.sql` give the same order:
 
 | Step | Recipe | Ledger it accepts | What it refuses |
 |---|---|---|---|
-| 0d | drop `5023`, then `5022`, `5021`, `5020`, `5019`, `5018`, `5017`, `5016`, `5015`, `5014`, `5013`, `5012` and `5011` (`rollback-drop-5023.sql` down to `rollback-drop-5011.sql`, see each "Migration" section), newest first | each accepts any ledger whose newest fork version (5000 and above) is its own and whose row has the shipped name; afterwards the ledger ends with `5010` | a ledger without its version, with a fork version above it, or with its version recorded under another name |
+| 0d | drop `5024`, then `5023`, `5022`, `5021`, `5020`, `5019`, `5018`, `5017`, `5016`, `5015`, `5014`, `5013`, `5012` and `5011` (`rollback-drop-5024.sql` down to `rollback-drop-5011.sql`, see each "Migration" section), newest first | each accepts any ledger whose newest fork version (5000 and above) is its own and whose row has the shipped name; afterwards the ledger ends with `5010` | a ledger without its version, with a fork version above it, or with its version recorded under another name |
 | 0c | drop `5010` (`rollback-drop-5010.sql`, see "Migration 5010") | any ledger whose newest fork version (5000 and above) is `5010` and whose `5010` row has the shipped name; afterwards the ledger ends with `5009` | a ledger without `5010`, with a fork version above it, or with `5010` recorded under another name |
 | 0b | drop `5009` (`rollback-drop-5009.sql`, see "Migration 5009"), then the recipe of `5008` | any ledger whose newest fork version (5000 and above) is `5009` and whose `5009` row has the shipped name; afterwards the ledger ends with `5008` | a ledger without `5009`, with a fork version above it, or with `5009` recorded under another name |
 | 0a | drop `5007` (`rollback-drop-5007.sql`, see "Migration 5007") | any ledger whose newest fork version (5000 and above) is `5007` and whose `5007` row has the shipped name; afterwards `1 2 3 4 5001 5002 5003 5004 5005 5006` | a ledger without `5007`, with a fork version above it, or with `5007` recorded under another name |
@@ -1066,6 +1066,34 @@ source)` (issue #542, ADR 0022 C7). The file of `5015` is unchanged.
   Tested by `TestMigrationASMObservationSourceKeyDropRecipeIsGuardedAndReversible`, which runs up, down and up again
   on a populated table.
 - **Number.** `5023` is the next free number after `5022` (ADR 0022 C10). It is provisional until merge.
+
+### Migration 5024 (API response declarations)
+
+`db/migrations/5024_asm_api_response_declarations.sql` (first line `-- downgrade-safe: yes: two new tables, ...`) adds
+`asm_api_response_sets` and `asm_api_response_declarations` (issue #324, owner decision of 2026-12-19, option 3).
+
+- **Why.** A response was stored only through its header and body parameters, so a response declared without content
+  (a `204`, a description-only `404`) left no row, and no description was ever kept: the per-origin `openapi.json`
+  silently lost it. A specification revision now stores, per operation, whether it declares responses (`declared`,
+  `none`, `invalid`, or `capped` over 20000 declarations per revision) and, per declared response, its status selector,
+  whether it declares content, and its description or the reason it was withheld.
+- **Descriptions.** Inert, untrusted text: 1 to 1024 bytes after whitespace collapsing, no control, format or markup
+  character (CHECK `description !~ '[[:cntrl:]<>]'`), approved by `asmAPIDescriptionPolicy` (no URL, e-mail address,
+  long hex, digit or token run, UUID, JWT or credential assignment). One that fails is withheld whole, never truncated
+  or edited. Only the offline import retains them; declared-metadata discovery stores `source_policy`.
+- **Rows.** No existing row changes. A revision stored before `5024` has no set: its operations read as unknown
+  responses and nothing is reconstructed. Its digest keeps its version, so it still replays
+  (`TestMigrationAPIResponseDeclarationsUpgradeKeepsRevisions`). A revision with sets is hashed as `api-revision/v5`.
+- **Downgrade-safe: yes.** A binary that does not ship `5024` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5024`; it neither reads nor writes the two tables.
+- **Ledger.** Twenty-eight rows after a start, ending with `5024`. The reference catalog has two more tables (100).
+- **Drop recipe.** `db/testdata/upgrade/rollback-drop-5024.sql` acts only when `5024` is the newest fork migration under
+  its shipped name, and drops both tables and the ledger row in one transaction. The loss is limited to the stored
+  declarations. The revisions keep their ledger rows and digests, so re-importing the same document is a replay that
+  restores nothing; their operations read as unknown until a new revision of the source is stored. Run it **first** of
+  all the recipes (before `rollback-drop-5023.sql`); the others refuse while `5024` is recorded. Tested by
+  `TestMigrationAPIResponseDeclarationsDropRecipeIsGuardedAndReversible` (up, down and up again).
+- **Number.** `5024` is the next free number after `5023` (ADR 0022 C10). It is provisional until merge.
 
 ### Migration 5004 (Signal sidecar)
 
