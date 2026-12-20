@@ -149,6 +149,16 @@ becomes IPv4, zones are rejected), the port, the transport and an optional schem
   existing field names, types and meaning for every consumer, and it is byte-stable for the same model state (sorted,
   deterministic). It may differ in byte layout from an artifact written by the legacy code. #386 tests this against
   legacy fixtures: same fields and types, same assets and values.
+- **Several sources of one fact** (#542, #561). Every projected field is classified in one table in code
+  (`asmProjectionFields`). Conflict-sensitive fields (`ips`, `ports[].service`, `ports[].version`, `tls.fingerprint`,
+  `tls.not_after`) are compared per subject after canonicalization; missing is unknown, not disagreement. Where sources
+  disagree no winner is picked: the asset carries the additive marker `conflicts` with every competing value and its
+  provenance (source, observation time), a conflicting scalar is withheld, and `ips` is the union labelled as observed
+  candidates, never an authoritative set and never a reason to widen scope. `asm.Diff` keeps the last verified baseline
+  value of a conflicting field and treats the related facts as not qualifying evidence under C1/C2 (no removal, close,
+  clear, resolution or change event; miss counters neither incremented nor reset); later consensus is compared with the
+  last verified value. Display-only fields keep newest-wins, where the source in byte order only breaks an exact tie.
+  The marker is omitted for a single source, so that output is unchanged; a consumer that ignores it keeps working.
 - **Legacy import** (#386) runs once on upgrade. It imports history with its original timestamps and run ids, marks
   every imported row with source `legacy_import` and coverage `unverified`, and manufactures no observation, timestamp,
   coverage outcome or evidence reference that the legacy artifact does not contain.

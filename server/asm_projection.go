@@ -31,6 +31,8 @@ import (
 //	http.status                                     http of the run
 //	first_seen                                      the asset row's first_seen (schedule-wide)
 //	last_seen                                       the newest observed_at of the run for the asset
+//	conflicts                                       the conflict-sensitive fields its sources disagree on, with every
+//	                                                competing value and its provenance (#561)
 //
 // assets.json is asm.Diff(baseline, current).Assets; the projection is the durable counterpart of current only, so
 // first_seen, last_seen, missed_runs and the carry-over of baseline entries are stamped by Diff whichever input it gets.
@@ -49,12 +51,111 @@ import (
 // Observed and inferred stay apart: assets.json has one service field, so the projection reports in Inferred every
 // value it filled from an inferred observation (service_hint), and never lets an inferred value replace an observed one.
 //
-// Several sources (#542, ADR 0022 C7): the model keeps every source's observation of a subject and kind side by side, and
-// the projection reads them all. A set value (ips, ports) is the union over the sources, in the order of
-// db.ListASMRunObservations (which ends with the source, so the order is fixed). A single value (ports[].service, tls,
-// http) follows the rule below, which never names a source: the source in byte order only breaks an exact tie of
-// observed_at on the same endpoint, so that the result is deterministic. It is no preference among sources; none is
-// defined yet.
+
+// Several sources (#542, #561, ADR 0022 C7): the model keeps every source's observation of a subject and kind side by
+// side, and the projection reads them all. How each field combines them is fixed in asmProjectionFields; nothing ever
+// names a source or ranks one above another, and neither a newer observed_at nor a smaller source name is evidence
+// of truth.
+//   - A descriptive field is display-only (no code decides anything from it, audited for #561). It follows the
+//     newest-wins rule below, where the source in byte order only breaks an exact tie of observed_at on the same
+//     endpoint, so that the result is deterministic.
+//   - A lifecycle field decides existence, coverage, finding identity, absence or remediation, scope, or a change
+//     event (version_changes, certificate_changes). It is never newest-wins. Either its sources cannot disagree (the
+//     one schedule-wide asset row; a presence with no value), or it is conflict-sensitive: the observations of one
+//     subject (the asset for ips, the endpoint for the others) and kind by several sources are compared after
+//     canonicalization (asmCanonical), and where they differ the asset gets an asm.FieldConflict with every competing
+//     value, its source and its observed_at (bounded, sorted). A source that has no row, or a row without the field,
+//     reported nothing: unknown is no disagreement, and observations of different subjects (two addresses of one port)
+//     are complementary, not competing. No winner is picked: a conflicting scalar is withheld (empty) and asm.Diff
+//     keeps the last verified baseline value; conflicting ips stay the union, labelled as observed candidates
+//     (asm.ConflictObservedCandidates), never an authoritative resolved set and never a reason to widen scope
+//     (asmObservationsInScope leaves an asset out when any source reported an address outside it).
+//
+// A run with one source never has a conflict, so its assets.json is byte-identical to the output before #561
+// (conflicts is omitted while empty). The marker is additive (ADR 0022 C7): a consumer that ignores it keeps working,
+// and the marker itself is the evidence of the disagreement. asm.ParseSnapshot knows the field; a binary from before
+// #561 would refuse a file that carries it, but only a recovered run (partial, never a baseline) writes assets.json
+// from this projection.
+
+// asmFieldClass is the class of a field the projection fills (#561).
+type asmFieldClass string
+
+const (
+	// asmFieldDescriptive: display-only; nothing decides anything from it.
+	asmFieldDescriptive asmFieldClass = "descriptive"
+	// asmFieldLifecycle: used for existence, coverage, finding identity, absence or remediation, authorization and
+	// scope, or a change event. Never newest-wins.
+	asmFieldLifecycle asmFieldClass = "lifecycle"
+)
+
+// asmFieldMerge is how the projection combines the observations of several sources for one field.
+type asmFieldMerge string
+
+const (
+	asmMergeAssetRow asmFieldMerge = "asset_row" // one schedule-wide asset row joined onto every observation: one value
+	asmMergeLatest   asmFieldMerge = "latest"    // the newest observed_at of the run (an aggregate, no source picked)
+	asmMergePresence asmFieldMerge = "presence"  // present when any source observed it; the kind carries no value
+	asmMergeConflict asmFieldMerge = "conflict"  // compared per subject; a disagreement is marked with its candidates
+	asmMergeNewest   asmFieldMerge = "newest"    // observed over inferred, newest, smallest endpoint key, then source
+	asmMergeMarker   asmFieldMerge = "marker"    // derived from the asmMergeConflict fields, not from one observation
+)
+
+// asmProjectedField is the class of one projected field and how its sources combine. valueless marks a
+// conflict-sensitive field whose value the projection does not fill (only its conflict marker).
+type asmProjectedField struct {
+	class     asmFieldClass
+	merge     asmFieldMerge
+	valueless bool
+}
+
+// asmProjectionFields is the reviewed table of every assets.json field the projection fills or marks, by JSON path
+// (#561). There is no default class: TestASMProjectionFieldTable fails when the projection fills a field missing here.
+// A lifecycle field is never asmMergeNewest, a descriptive one never asmMergeConflict.
+var asmProjectionFields = map[string]asmProjectedField{
+	// host is Asset.Key: the identity Diff matches assets, findings (Finding.Asset) and inventory entries by. It comes
+	// from the asset row, so sources cannot disagree on it.
+	"host": {class: asmFieldLifecycle, merge: asmMergeAssetRow},
+	// ownership decides scope (an unverified asset is not the organisation's) and feeds ownership_changes. Asset row.
+	"ownership": {class: asmFieldLifecycle, merge: asmMergeAssetRow},
+	// third_party gates removal: Diff never reports a third-party asset new, removed or pending. Asset row.
+	"third_party": {class: asmFieldLifecycle, merge: asmMergeAssetRow},
+	// external_hosting is "information only" in Diff today, but it is the output of the scope classification (an owned
+	// name on addresses outside the owned networks), so it is classified lifecycle as the conservative choice. Asset
+	// row: sources cannot disagree on it.
+	"external_hosting": {class: asmFieldLifecycle, merge: asmMergeAssetRow},
+	// first_seen is display bookkeeping: Diff replaces it with the baseline's value for a known asset. Asset row.
+	"first_seen": {class: asmFieldDescriptive, merge: asmMergeAssetRow},
+	// last_seen is display bookkeeping (Diff stamps it from its clock when it has one); the newest observed_at of the
+	// run over every source, an aggregate rather than a pick.
+	"last_seen": {class: asmFieldDescriptive, merge: asmMergeLatest},
+	// ips: the run's scope is decided on the addresses (asmObservationsInScope) and Diff matches inventory entries by
+	// them (shadow_it_candidates, possibly_decommissioned); every endpoint fact of the host is located by them.
+	// Conflict-sensitive per address kind (dns_a, dns_aaaa); the value is the union, labelled observed candidates.
+	"ips": {class: asmFieldLifecycle, merge: asmMergeConflict},
+	// ports[].port and ports[].proto: an open port exists when a completed dial recorded port_open. Diff closes a port
+	// on its absence. port_open has no value fields, so sources cannot disagree on a port; a source without a row is no
+	// observation, not a disagreeing one, and the presence is the union.
+	"ports[].port":  {class: asmFieldLifecycle, merge: asmMergePresence},
+	"ports[].proto": {class: asmFieldLifecycle, merge: asmMergePresence},
+	// ports[].service drives version_changes and the service-absence rule (ADR 0022 C3). Conflict-sensitive per
+	// endpoint, among the observations of the strongest basis there (an inferred hint never competes with an observed
+	// name: that is the basis of an observation, not a source rank).
+	"ports[].service": {class: asmFieldLifecycle, merge: asmMergeConflict},
+	// ports[].version drives version_changes. The projection fills no version (#386 blocker), but two sources' service
+	// observations with different versions of one endpoint are still a conflict, so the marker carries them.
+	"ports[].version": {class: asmFieldLifecycle, merge: asmMergeConflict, valueless: true},
+	// tls.fingerprint and tls.not_after drive certificate_changes. Conflict-sensitive per endpoint.
+	"tls.fingerprint": {class: asmFieldLifecycle, merge: asmMergeConflict},
+	"tls.not_after":   {class: asmFieldLifecycle, merge: asmMergeConflict},
+	// tls.protocols and tls.ciphers: display-only. No Go code and no web view reads them from assets.json (audited for
+	// #561: Diff compares fingerprint, issuer and not_after only; TLS findings come from the inspection's own output).
+	"tls.protocols": {class: asmFieldDescriptive, merge: asmMergeNewest},
+	"tls.ciphers":   {class: asmFieldDescriptive, merge: asmMergeNewest},
+	// http.status: display-only; no Diff rule, finding or view decides anything from it.
+	"http.status": {class: asmFieldDescriptive, merge: asmMergeNewest},
+	// conflicts is the marker of this table's asmMergeConflict fields.
+	"conflicts": {class: asmFieldLifecycle, merge: asmMergeMarker},
+}
 
 // asmProjection is the projection of one run.
 type asmProjection struct {
@@ -80,10 +181,26 @@ func (s *Server) asmProjectRun(ctx context.Context, scheduleID, runID int64) (as
 	return asmProject(obs), nil
 }
 
+// asmConflictSubject is one subject and conflict-sensitive field of an asset whose sources are compared.
+type asmConflictSubject struct {
+	field   string // assets.json path, as asmProjectionFields
+	port    int    // for a ports[] field: the port and transport (key of the asset's port)
+	proto   string
+	subject string // the asset kind for ips (dns_a, dns_aaaa), else the endpoint key
+	basis   string // service: the basis tier compared (observed, inferred)
+}
+
+// asmCanonical is one source's canonical value of a conflict-sensitive field of a subject.
+type asmCanonical struct {
+	vals []string
+	at   time.Time
+}
+
 // asmProject is the pure projection of a run's observations (in the order db.ListASMRunObservations returns them).
-// Where several observations of the run fill one value (a port probed on two addresses, or two sources of one fact), the
-// observed one wins over the inferred one, then the newest, then the smallest endpoint key, then the smallest source in
-// byte order, so the single values do not depend on row order.
+// Where several observations of the run fill one descriptive value (a port probed on two addresses, or two sources of
+// one fact), the observed one wins over the inferred one, then the newest, then the smallest endpoint key, then the
+// smallest source in byte order, so the single values do not depend on row order. A conflict-sensitive value whose
+// sources disagree on one subject is withheld and marked instead (see asmProjectionFields).
 func asmProject(obs []db.ASMRunObservation) asmProjection {
 	type portAcc struct {
 		port      asm.Port
@@ -104,6 +221,8 @@ func asmProject(obs []db.ASMRunObservation) asmProjection {
 		httpAt time.Time
 		httpK  string
 		httpS  string
+		// cands is, per subject of a conflict-sensitive field, each source's canonical value (#561).
+		cands map[asmConflictSubject]map[string]asmCanonical
 	}
 	newer := func(at time.Time, key, src string, curAt time.Time, curKey, curSrc string) bool {
 		return at.After(curAt) || (at.Equal(curAt) && (curKey == "" || key < curKey || (key == curKey && src < curSrc)))
@@ -114,12 +233,32 @@ func asmProject(obs []db.ASMRunObservation) asmProjection {
 		acc := byHost[o.Host]
 		if acc == nil {
 			acc = &assetAcc{a: asm.Asset{Host: o.Host, Ownership: o.Ownership, ThirdParty: o.ThirdParty,
-				ExternalHosting: o.ExternalHosting, FirstSeen: o.AssetFirstSeen}, ports: map[string]*portAcc{}}
+				ExternalHosting: o.ExternalHosting, FirstSeen: o.AssetFirstSeen}, ports: map[string]*portAcc{},
+				cands: map[asmConflictSubject]map[string]asmCanonical{}}
 			byHost[o.Host] = acc
 			order = append(order, o.Host)
 		}
 		if o.ObservedAt.After(acc.a.LastSeen) {
 			acc.a.LastSeen = o.ObservedAt
+		}
+		// candidate records source o.Source's canonical value of a field of a subject; a source with no value for the
+		// field (vals empty) reported nothing and records nothing.
+		candidate := func(subj asmConflictSubject, vals []string) {
+			if len(vals) == 0 {
+				return
+			}
+			m := acc.cands[subj]
+			if m == nil {
+				m = map[string]asmCanonical{}
+				acc.cands[subj] = m
+			}
+			if cur, ok := m[o.Source]; ok {
+				vals = asmCanonicalSet(append(slices.Clone(cur.vals), vals...))
+			}
+			m[o.Source] = asmCanonical{vals: vals, at: o.ObservedAt}
+		}
+		endpoint := func(field string) asmConflictSubject {
+			return asmConflictSubject{field: field, port: o.Port, proto: strings.ToLower(o.Transport), subject: o.EndpointKey}
 		}
 		pk := func() *portAcc {
 			k := strings.ToLower(o.Transport) + "/" + strconv.Itoa(o.Port)
@@ -131,10 +270,14 @@ func asmProject(obs []db.ASMRunObservation) asmProjection {
 			return p
 		}
 		switch o.Kind {
-		case "dns_a":
-			acc.v4 = asmAppendUnique(acc.v4, asmFieldStrings(o.Fields["addrs"])...)
-		case "dns_aaaa":
-			acc.v6 = asmAppendUnique(acc.v6, asmFieldStrings(o.Fields["addrs"])...)
+		case "dns_a", "dns_aaaa":
+			vals := asmFieldStrings(o.Fields["addrs"])
+			if o.Kind == "dns_a" {
+				acc.v4 = asmAppendUnique(acc.v4, vals...)
+			} else {
+				acc.v6 = asmAppendUnique(acc.v6, vals...)
+			}
+			candidate(asmConflictSubject{field: "ips", subject: o.Kind}, asmCanonicalSet(vals))
 		case "port_open":
 			pk().hasPortOp = true
 		case "service", "service_hint":
@@ -142,6 +285,14 @@ func asmProject(obs []db.ASMRunObservation) asmProjection {
 			name, _ := o.Fields["name"].(string)
 			if name == "" {
 				continue
+			}
+			svc := endpoint("ports[].service")
+			svc.basis = o.Basis
+			candidate(svc, asmCanonicalScalar(strings.ToLower(name)))
+			if v, _ := o.Fields["version"].(string); v != "" {
+				ver := endpoint("ports[].version")
+				ver.basis = o.Basis
+				candidate(ver, asmCanonicalScalar(v))
 			}
 			observed := o.Basis == "observed"
 			switch {
@@ -152,16 +303,20 @@ func asmProject(obs []db.ASMRunObservation) asmProjection {
 			}
 			p.port.Service, p.svcBasis, p.svcAt, p.svcKey, p.svcSrc, p.inferred = name, o.Basis, o.ObservedAt, o.EndpointKey, o.Source, !observed
 		case "tls":
+			fp, _ := o.Fields["fingerprint"].(string)
+			candidate(endpoint("tls.fingerprint"), asmCanonicalScalar(strings.ToLower(fp)))
+			var na time.Time
+			if s, ok := o.Fields["not_after"].(string); ok {
+				if t, err := time.Parse(time.RFC3339, s); err == nil {
+					na = t.UTC()
+					candidate(endpoint("tls.not_after"), []string{na.Format(time.RFC3339)})
+				}
+			}
 			if !newer(o.ObservedAt, o.EndpointKey, o.Source, acc.tlsAt, acc.tlsKey, acc.tlsSrc) {
 				continue
 			}
-			t := &asm.TLSInfo{Protocols: asmFieldStrings(o.Fields["protocols"]), Ciphers: asmFieldStrings(o.Fields["ciphers"])}
-			t.Fingerprint, _ = o.Fields["fingerprint"].(string)
-			if s, ok := o.Fields["not_after"].(string); ok {
-				if na, err := time.Parse(time.RFC3339, s); err == nil {
-					t.NotAfter = na.UTC()
-				}
-			}
+			t := &asm.TLSInfo{Protocols: asmFieldStrings(o.Fields["protocols"]), Ciphers: asmFieldStrings(o.Fields["ciphers"]),
+				Fingerprint: fp, NotAfter: na}
 			acc.a.TLS, acc.tlsAt, acc.tlsKey, acc.tlsSrc = t, o.ObservedAt, o.EndpointKey, o.Source
 		case "http":
 			if !newer(o.ObservedAt, o.EndpointKey, o.Source, acc.httpAt, acc.httpK, acc.httpS) {
@@ -179,6 +334,29 @@ func asmProject(obs []db.ASMRunObservation) asmProjection {
 			// An IP literal is not resolved: the guard's one address of it is the literal itself (asm.Guard.Check), and
 			// that is what the buffer records as its ips. It is the asset's key, not an observed value.
 			acc.a.IPs = []string{lit.String()}
+		}
+		acc.a.Conflicts = asmConflicts(acc.cands)
+		for _, c := range acc.a.Conflicts {
+			// No winner: a conflicting scalar is withheld (asm.Diff keeps the last verified baseline value); ips stay
+			// the union of the observed candidates.
+			switch c.Field {
+			case "ips":
+				// The observed candidates in canonical order (IPv4, then IPv6, each sorted), not in the order the
+				// sources happened to be read: no candidate comes first because of its source.
+				acc.a.IPs = append(asmCanonicalSet(acc.v4), asmCanonicalSet(acc.v6)...)
+			case "ports[].service":
+				if p := acc.ports[c.Proto+"/"+strconv.Itoa(c.Port)]; p != nil {
+					p.port.Service, p.inferred = "", false
+				}
+			case "tls.fingerprint":
+				if acc.a.TLS != nil {
+					acc.a.TLS.Fingerprint = ""
+				}
+			case "tls.not_after":
+				if acc.a.TLS != nil {
+					acc.a.TLS.NotAfter = time.Time{}
+				}
+			}
 		}
 		acc.a.Ports = []asm.Port{}
 		keys := make([]string, 0, len(acc.ports))
@@ -204,6 +382,99 @@ func asmProject(obs []db.ASMRunObservation) asmProjection {
 		out.Assets = append(out.Assets, acc.a)
 	}
 	slices.SortStableFunc(out.Assets, func(a, b asm.Asset) int { return strings.Compare(a.Key(), b.Key()) })
+	return out
+}
+
+// asmConflicts turns the per-subject candidates of one asset into its conflict markers (#561): a subject whose
+// sources' canonical values differ is a conflict of its field. For ports[].service and ports[].version only the
+// strongest basis present on the endpoint competes. The conflicts of one field (and port) over several subjects are
+// one marker with every competing candidate. Deterministic: sorted by field, port, transport; candidates by asm.
+func asmConflicts(cands map[asmConflictSubject]map[string]asmCanonical) []asm.FieldConflict {
+	type fkey struct {
+		field string
+		port  int
+		proto string
+	}
+	observedAt := map[asmConflictSubject]bool{}
+	for s := range cands {
+		if s.basis == "observed" {
+			k := s
+			k.basis = ""
+			observedAt[k] = true
+		}
+	}
+	merged := map[fkey][]asm.ConflictCandidate{}
+	for s, bySrc := range cands {
+		if s.basis == "inferred" {
+			k := s
+			k.basis = ""
+			if observedAt[k] {
+				continue // an inferred hint never competes with an observed value of the endpoint
+			}
+		}
+		if len(bySrc) < 2 {
+			continue
+		}
+		distinct := map[string]bool{}
+		for _, c := range bySrc {
+			distinct[strings.Join(c.vals, "\x00")] = true
+		}
+		if len(distinct) < 2 {
+			continue // agreement after canonicalization
+		}
+		k := fkey{s.field, s.port, s.proto}
+		for src, c := range bySrc {
+			merged[k] = append(merged[k], asm.ConflictCandidate{Source: src, ObservedAt: c.at, Values: c.vals})
+		}
+	}
+	if len(merged) == 0 {
+		return nil
+	}
+	out := make([]asm.FieldConflict, 0, len(merged))
+	for k, cs := range merged {
+		projected := asm.ConflictWithheld
+		if k.field == "ips" {
+			projected = asm.ConflictObservedCandidates
+		}
+		out = append(out, asm.NewFieldConflict(k.field, k.port, k.proto, projected, cs))
+	}
+	slices.SortFunc(out, func(a, b asm.FieldConflict) int {
+		if c := strings.Compare(a.Field, b.Field); c != 0 {
+			return c
+		}
+		if a.Port != b.Port {
+			return a.Port - b.Port
+		}
+		return strings.Compare(a.Proto, b.Proto)
+	})
+	return out
+}
+
+// asmCanonicalScalar is the canonical form of one scalar value (trimmed; empty is no value). Service names and
+// fingerprints are lower-cased by the caller; the database admits only lower-case ones (asmServiceRE, apiDigestRE),
+// so an agreed value is projected in one spelling and cannot flip between nights. A version is compared as stored.
+func asmCanonicalScalar(v string) []string {
+	if v = strings.TrimSpace(v); v == "" {
+		return nil
+	}
+	return []string{v}
+}
+
+// asmCanonicalSet is the canonical form of an address set: netip form, sorted, without duplicates; order is never a
+// disagreement.
+func asmCanonicalSet(vals []string) []string {
+	out := make([]string, 0, len(vals))
+	for _, v := range vals {
+		if a, err := netip.ParseAddr(strings.TrimSpace(v)); err == nil {
+			v = a.Unmap().String()
+		}
+		out = append(out, v)
+	}
+	slices.Sort(out)
+	out = slices.Compact(out)
+	if len(out) == 0 {
+		return nil
+	}
 	return out
 }
 
