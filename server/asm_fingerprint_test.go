@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mkilijanek/artex/asm"
 	"github.com/mkilijanek/artex/db"
@@ -447,6 +448,15 @@ func TestASMFingerprintConcurrentExecutorsClaimEachItemOnce(t *testing.T) {
 	a, ses := fpFixture(t, fpOnePathScope)
 	a.mustOK(a.ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`)
 	ses2 := fpSession(t, a)
+	// The breaker measures latency on the fixture's shared fake clock, which the other executor's rate waits advance
+	// while a request is in flight; that can read as a latency stop (HOST_STOPPED) that has nothing to do with claiming.
+	// A one-hour baseline median for the target keeps the latency rule out of this claim-once test (#558).
+	b := a.s.asmRT().breaker(ses)
+	for range 3 {
+		if info := b.Record("203.0.113.10", asm.Observation{Status: 200, Latency: time.Hour}); info != nil {
+			t.Fatalf("seeding the breaker baseline stopped the host: %+v", info)
+		}
+	}
 	var wg sync.WaitGroup
 	errs := make([]error, 2)
 	for i, s := range []*asmSession{ses, ses2} {
