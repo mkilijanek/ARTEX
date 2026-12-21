@@ -345,7 +345,7 @@ gateway address (for example `host.docker.internal`), which needs no opt-in. Not
 | 7 | Notification | `asm_run_completed` event, suppression option, tests. | "summary notification when there are new high/critical findings". | opt-in per channel |
 | 8 | UI | Mode selector, schedule editor, run history, artifact downloads, default prompt with reset. | "New task mode 'ASM' selectable ... template is the default system prompt (editable)". | UI only |
 | 9 | (optional) egress hardening | Route active tools through the per-task SOCKS5 proxy (open question 6). | Out-of-range dial fails at the proxy even with the guard disabled in a test. | none |
-| 10 | (proposed) operator egress proxy | ASM traffic through a proxy the operator defines, independent of the workers and of every other ARTEX proxy (section 14.7). | The tests listed in section 14.7. | only for a deployment or schedule that sets a proxy |
+| 10 | (proposed) operator egress proxy | ASM traffic through a proxy or an SSH tunnel the operator defines, independent of the workers and of every other ARTEX proxy (section 14.7). | The tests listed in section 14.7. | only for a deployment or schedule that sets a proxy |
 
 PRs 1 to 5 can land with no scheduled run anywhere. Order 8 can move up after 2 if the owner wants the form early; it
 must not enable a schedule before 3 to 6 are in.
@@ -525,7 +525,7 @@ back to the code's default: the computed slot size (`asmParseParallelScans`) and
 The run view labels the counters `interrupted`, `interrupted_not_started` and `filtered_hosts`
 (`web/src/lib/asm.ts`, `runCounters`). Unknown counter keys are still shown.
 
-### 14.7 Operator-defined egress proxy (proposed, not built)
+### 14.7 Operator-defined egress proxy and SSH tunnel (proposed, not built)
 
 This subsection is a feature proposal. Nothing in it is implemented, and the decisions of section 13 do not change.
 
@@ -591,6 +591,57 @@ The reverse also holds: setting any of these never routes ASM traffic.
    This setting is a routing choice of the operator. If both exist, the phase 9 proxy comes first, with the operator
    proxy as its upstream. How the two are chained is decided with phase 9.
 
+**SSH tunnel for all ASM traffic (proposed requirement).** The operator can send all traffic of an ASM run through an
+SSH connection to a host they control. Targets and providers then see that host's address, not the panel's.
+
+- Setting:
+  - deployment default `ARTEX_ASM_SSH_TUNNEL`, or per schedule `egress.ssh_tunnel`;
+  - value: `ssh://user@host:port`, a private key (stored as a secret), the pinned host key fingerprint (`SHA256:...`)
+    and a DNS resolver address `IP:port`.
+  - When the tunnel is set, it is the route for everything:
+    - probes;
+    - provider queries;
+    - API document fetches;
+    - name resolution.
+  - `probe_proxy` and `provider_proxy` must then be unset. Setting both is a validation error, not a precedence rule.
+- Mechanism:
+  - One SSH connection per run, made in the panel process with `golang.org/x/crypto/ssh`. The module is already a
+    dependency; the `ssh` package is not used yet.
+  - Every dial opens a `direct-tcpip` channel to the guard's pinned IP and port.
+  - There is no local listening port (unlike `ssh -D`), no remote forward, no shell, no exec and no agent forwarding.
+- Authentication and identity:
+  - Key only. Password and keyboard-interactive methods are refused when the setting is saved.
+  - The host key must match the pinned fingerprint. If it is unknown or has changed, the run does not start (reason
+    `TUNNEL_HOSTKEY_MISMATCH`).
+  - The private key never appears in logs, artifacts, events, the API or the panel.
+- Name resolution:
+  - SSH carries no UDP. Names are therefore resolved with DNS over TCP to the configured resolver, through the tunnel.
+  - A tunnel without a resolver is refused when the setting is saved, so that no DNS query leaves from the panel's
+    address.
+- Port scan results:
+  - A channel that opens means the port is open.
+  - A refusal whose reason says the connection was refused means closed.
+  - Any other refusal, and a timeout, means filtered.
+  - The exit host decides these answers, so the closed/filtered split is weaker than a direct connect scan. The result
+    records `via=ssh`.
+  - The filtered-host stop (section 14.2) uses the timeouts measured in the panel.
+- Load: one run keeps at most a fixed number of open channels (proposed 64). The scan slot, the rate limits and the
+  breaker still apply before a channel is opened.
+- Connection loss:
+  - keepalive every 15 s (proposed);
+  - one reconnect, with the same host key check;
+  - after that, rules 2 and 3 above apply (`PROXY_UNAVAILABLE`, never direct, the run ends partial).
+- Record: the run and `actions.log` record the route `ssh://host:port` and the host key fingerprint, never the key.
+- Exit host: needs `AllowTcpForwarding` and should use a dedicated account restricted to port forwarding
+  (`restrict,port-forwarding` in `authorized_keys`, no TTY, no command). Preparing it is the operator's job; a runbook
+  section describes it.
+- Without the built-in tunnel: an operator can already run `ssh -D` outside ARTEX and point `probe_proxy` at it as
+  `socks5://`. The built-in tunnel adds what that cannot give:
+  - host key pinning in ARTEX;
+  - DNS through the same route;
+  - one route for every class of traffic;
+  - no extra process to supervise.
+
 **Tests (proposed).**
 
 - With a local SOCKS5 fixture as `probe_proxy`:
@@ -606,6 +657,17 @@ The reverse also holds: setting any of these never routes ASM traffic.
   `ARTEX_ASM_PROXY` does not change the routes of the LLM, web search or workers.
 - An out-of-scope target is refused by the guard before any dial to the proxy.
 - The proxy password does not appear in `actions.log`, the artifacts, the run API or the server log.
+- SSH tunnel, against an in-process SSH fixture server whose target fixtures refuse direct dials:
+  - port, service, TLS and HTTP probes, provider queries and API document fetches arrive as `direct-tcpip` channels to
+    the pinned IP;
+  - DNS queries arrive as TCP to the configured resolver through the tunnel, and the panel's own resolver is not
+    called;
+  - a wrong host key stops the run before any channel (`TUNNEL_HOSTKEY_MISMATCH`);
+  - a password-only setting, or a tunnel without a resolver, is refused when saved;
+  - setting both the tunnel and `probe_proxy` is refused when saved;
+  - after the connection is dropped, there is one reconnect, then `PROXY_UNAVAILABLE` with no direct dial;
+  - the private key does not appear in `actions.log`, the artifacts, the run API or the server log;
+  - no more than the channel cap is open at once.
 
 **Open points for the owner.**
 
@@ -613,3 +675,6 @@ The reverse also holds: setting any of these never routes ASM traffic.
 2. Per-schedule fields, or the deployment default only?
 3. Support for HTTP CONNECT proxies (probes limited to HTTP(S)), or SOCKS5 only?
 4. Whether DNS over the proxy (DNS over TCP via SOCKS5, or DoH) is needed later.
+5. The built-in SSH tunnel (proposed), or only the documented `ssh -D` plus `socks5://` route?
+6. Should the schedule's authorisation record name the egress address (the exit host), since targets see that address
+   and not the panel's?
