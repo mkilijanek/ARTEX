@@ -681,6 +681,42 @@ That gives non-HTTP probes a route, but it lacks:
 - the per-class routing above;
 - supervision of the extra process.
 
+**No tunnel and no proxy: direct traffic (the default).**
+
+When neither `ssh_tunnel` nor any proxy is set, for the deployment or for the schedule, ASM works as it does today.
+
+- Every class of traffic leaves directly from the panel process, through the host's own network and routing:
+  - TCP scans, banners and TLS;
+  - HTTP(S) probes and API document fetches;
+  - provider queries;
+  - DNS.
+- DNS uses the panel's resolver (`asm.NetResolver`, `asmNet.DNS`).
+- The guard, the limits, the breaker, the scan slot and the run window apply unchanged (rule 1).
+- The vantage point is the panel host's outbound address. On a host inside an internal network, the results are that
+  network's view: what is reachable from inside, and DNS answers that may be internal (split-horizon). That is not
+  the external attack surface.
+- Each class of traffic is recorded as `direct` in the run and in `actions.log` (rule 5). A change between `direct`
+  and a tunnel or proxy route is marked in `changes.json`.
+- Not setting a route is a valid configuration, not an error. It needs no new field, and an existing schedule keeps
+  its behaviour after an upgrade.
+- Optional guard against an unintended direct run: `ARTEX_ASM_REQUIRE_ROUTE=1` for the deployment, or
+  `egress.require_route: true` on a schedule.
+  - A run with no tunnel and no proxy then does not start (reason `EGRESS_ROUTE_MISSING`, the run is recorded as not
+    started).
+  - Without it, `direct` is allowed.
+  - A schedule's explicit `direct` value counts as no route. With `require_route` on, such a schedule is refused when
+    it is saved.
+  - Use it on a panel inside an internal network, where a direct run would scan the internal view under an external
+    schedule.
+
+The three configurations side by side:
+
+| Configuration | Non-HTTP (TCP, TLS) | DNS | HTTP(S) to targets | Providers | Vantage point |
+|---|---|---|---|---|---|
+| Nothing set (direct) | direct | panel resolver | direct | direct | panel host |
+| HTTP proxy only | refused (`PROXY_UNSUPPORTED`); with `socks5://` through the proxy | panel resolver | `probe_proxy` | `provider_proxy` or direct | proxy egress |
+| SSH tunnel (with or without HTTP proxy) | tunnel | tunnel, DNS over TCP | tunnel, or `probe_proxy` with `http_route=proxy` | `provider_proxy` or tunnel | exit host (and proxy egress) |
+
 **Tests (proposed).**
 
 - With a local SOCKS5 fixture as `probe_proxy`:
@@ -696,6 +732,13 @@ That gives non-HTTP probes a route, but it lacks:
   `ARTEX_ASM_PROXY` does not change the routes of the LLM, web search or workers.
 - An out-of-scope target is refused by the guard before any dial to the proxy.
 - The proxy password does not appear in `actions.log`, the artifacts, the run API or the server log.
+- Direct traffic, with no tunnel and no proxy set:
+  - probes, provider queries and DNS reach the fixtures directly, and no proxy or SSH fixture is contacted;
+  - the run and `actions.log` record `direct` for every class;
+  - an existing schedule without `egress` fields runs as before the change (regression of today's behaviour);
+  - with `ARTEX_ASM_REQUIRE_ROUTE=1` or `egress.require_route: true`, the run does not start
+    (`EGRESS_ROUTE_MISSING`) and nothing is dialled;
+  - a route change between a direct baseline run and a tunnelled run is marked in `changes.json`.
 - SSH tunnel, against an in-process SSH fixture server whose target fixtures refuse direct dials:
   - port, service and TLS probes arrive as `direct-tcpip` channels to the pinned IP, with and without a `probe_proxy`;
   - with `http_route=ssh`, HTTP(S) probes and API document fetches arrive through the tunnel; with `http_route=proxy`,
@@ -720,5 +763,7 @@ That gives non-HTTP probes a route, but it lacks:
 4. Whether DNS over the proxy (DNS over TCP via SOCKS5, or DoH) is needed later.
 5. The built-in SSH tunnel (proposed), or only the documented `ssh -D` plus `socks5://` route?
    Should `http_route` default to `ssh` (one vantage point, proposed) or to `proxy`?
+7. Direct traffic stays the default when nothing is set (proposed, today's behaviour). Should `require_route` be
+   available per deployment, per schedule or both, and should a new deployment enable it by default?
 6. Should the schedule's authorisation record name the egress address (the exit host), since targets see that address
    and not the panel's?
