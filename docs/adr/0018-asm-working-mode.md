@@ -345,6 +345,7 @@ gateway address (for example `host.docker.internal`), which needs no opt-in. Not
 | 7 | Notification | `asm_run_completed` event, suppression option, tests. | "summary notification when there are new high/critical findings". | opt-in per channel |
 | 8 | UI | Mode selector, schedule editor, run history, artifact downloads, default prompt with reset. | "New task mode 'ASM' selectable ... template is the default system prompt (editable)". | UI only |
 | 9 | (optional) egress hardening | Route active tools through the per-task SOCKS5 proxy (open question 6). | Out-of-range dial fails at the proxy even with the guard disabled in a test. | none |
+| 10 | (proposed) operator egress proxy | ASM traffic through a proxy the operator defines, independent of the workers and of every other ARTEX proxy (section 14.7). | The tests listed in section 14.7. | only for a deployment or schedule that sets a proxy |
 
 PRs 1 to 5 can land with no scheduled run anywhere. Order 8 can move up after 2 if the owner wants the form early; it
 must not enable a schedule before 3 to 6 are in.
@@ -523,3 +524,92 @@ back to the code's default: the computed slot size (`asmParseParallelScans`) and
 
 The run view labels the counters `interrupted`, `interrupted_not_started` and `filtered_hosts`
 (`web/src/lib/asm.ts`, `runCounters`). Unknown counter keys are still shown.
+
+### 14.7 Operator-defined egress proxy (proposed, not built)
+
+This subsection is a feature proposal. Nothing in it is implemented, and the decisions of section 13 do not change.
+
+**Goal.** The operator can define a proxy that carries the traffic of ASM runs, set apart from everything else in
+ARTEX. The ASM proxy setting does not read and does not change:
+
+- the per-task worker egress proxy of `ARTEX_SANDBOX` ([../SANDBOX.md](../SANDBOX.md)), which ASM does not use (section
+  4.3, open question 6);
+- the LLM proxy (`ARTEX_LLM_PROXY`, `agent/provider.go`) and the proxy of a model profile;
+- the web search proxy (`WebSearchProxy`, `agent/chat.go`);
+- the traffic-recording proxy;
+- the process environment (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`).
+
+The reverse also holds: setting any of these never routes ASM traffic.
+
+**Current state** (`main` at `5271f371`). Every ASM client dials directly from the panel process:
+
+- active probes: `server/asm_active.go`, a plain `net.Dialer` for TCP and an HTTP transport with `Proxy: nil`;
+- API document fetches: `server/asm_api_doc.go` ("no proxy");
+- provider queries (certificate transparency, passive DNS, WHOIS/ASN): `server/asm_providers.go`, `asmNet.httpClient`,
+  `Proxy: nil`;
+- name resolution: the system resolver of the panel (`asm.NetResolver`, `asm/guard.go`).
+
+**Settings.**
+
+- Deployment default: `ARTEX_ASM_PROXY` (probes) and `ARTEX_ASM_PROVIDER_PROXY` (provider queries). Unset or empty means
+  direct, as today.
+- Per schedule: optional fields `egress.probe_proxy` and `egress.provider_proxy`. They are validated with the other
+  schedule fields, and an admin sets them like the schedule's limits.
+- Precedence: schedule field, then the deployment default, then direct. The value `direct` on a schedule overrides a
+  deployment default.
+- Schemes:
+  - `socks5://` sends the guard's pinned IP address, not the name, so the proxy cannot resolve the name again;
+  - `socks5h://` is refused, because the resolution would leave the guard's control;
+  - `http://` and `https://` (CONNECT) carry only HTTP(S) probes and provider queries.
+  - With an HTTP proxy, `asm_port_scan` and `asm_service_probe` are refused with the reason `PROXY_UNSUPPORTED`. They
+    are never sent direct.
+- Credentials in the proxy URL are stored as a secret. They are never written to `actions.log`, artifacts, events, the
+  API or the panel. These show the scheme, host and port only.
+
+**Rules.**
+
+1. **The guard is unchanged and runs first.** Scope check, exclusion, single resolve and pinning, redirect re-check,
+   rate limits, the breaker, the scan slot and the run window all apply before the dial to the proxy. A proxy never
+   widens the scope.
+2. **No silent fallback.** When a proxy is configured and cannot be reached, or refuses the connection, the probe fails
+   with the reason `PROXY_UNAVAILABLE`. It is never retried direct.
+3. **Proxy failures are not target results.**
+   - A proxy error does not mark the host filtered, closed or down.
+   - It does not count toward the host's breaker or the filtered-host stop (section 14.2).
+   - Coverage records the item as failed with the proxy reason, not as checked.
+   - After N consecutive proxy errors in one run (proposed N = 5), the run stops as partial with
+     `stop_reason=proxy_unavailable`.
+4. **Name resolution.** DNS stays on the resolver the panel is configured with, because SOCKS5 UDP is not assumed. An
+   operator who also needs DNS off the panel's network sets the panel's resolver. The run records which resolver was
+   used.
+5. **Record of the route.** Each run records the probe route and the provider route (`direct`, or the scheme, host and
+   port) in the run and in `actions.log`. A result seen from another egress address is not compared blindly with the
+   baseline. `changes.json` marks a run whose route differs from the baseline run's route.
+6. **Timeouts.** The existing per-probe timeouts include the time through the proxy. The time hints of section 14.4 say
+   when a proxy is in use, and the estimates are not adjusted.
+7. **Relation to phase 9.** Phase 9 is a security layer: a per-run SOCKS5 proxy whose allow list is the owned CIDRs.
+   This setting is a routing choice of the operator. If both exist, the phase 9 proxy comes first, with the operator
+   proxy as its upstream. How the two are chained is decided with phase 9.
+
+**Tests (proposed).**
+
+- With a local SOCKS5 fixture as `probe_proxy`:
+  - port, service, TLS and HTTP probes of an in-scope fixture arrive at the proxy with the pinned IP;
+  - no connection reaches the target directly (the fixture refuses direct dials).
+- With an HTTP proxy, `asm_port_scan` and `asm_service_probe` are refused with `PROXY_UNSUPPORTED` and nothing is
+  dialled.
+- An unreachable proxy:
+  - gives `PROXY_UNAVAILABLE`;
+  - leaves the host's state and breaker unchanged;
+  - after N errors, ends the run partial with `stop_reason=proxy_unavailable`.
+- Setting `ARTEX_LLM_PROXY`, `HTTP(S)_PROXY` or a model profile's proxy does not change the ASM route, and setting
+  `ARTEX_ASM_PROXY` does not change the routes of the LLM, web search or workers.
+- An out-of-scope target is refused by the guard before any dial to the proxy.
+- The proxy password does not appear in `actions.log`, the artifacts, the run API or the server log.
+
+**Open points for the owner.**
+
+1. Probe and provider proxies as two settings (proposed), or one for both?
+2. Per-schedule fields, or the deployment default only?
+3. Support for HTTP CONNECT proxies (probes limited to HTTP(S)), or SOCKS5 only?
+4. Whether DNS over the proxy (DNS over TCP via SOCKS5, or DoH) is needed later.
