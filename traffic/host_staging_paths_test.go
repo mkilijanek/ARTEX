@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"fmt"
 	"encoding/json"
 	"io/fs"
 	"os"
@@ -624,5 +625,211 @@ func TestRecoverHostDeleteStagesRefusesStoreDirectories(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// v089mJournal is the journal exactly as release v0.8.9m wrote it: the same
+// field names, and the paths it built from the data directory as it was handed
+// to Open (not made absolute, only cleaned by filepath.Join).
+type v089mJournal struct {
+	Version   int         `json:"version"`
+	ArchiveID int64       `json:"archive_id,omitempty"`
+	TaskID    int64       `json:"task_id,omitempty"`
+	Hosts     []string    `json:"hosts,omitempty"`
+	Moves     []v089mMove `json:"moves"`
+}
+
+type v089mMove struct {
+	Source string `json:"source"`
+	Staged string `json:"staged"`
+}
+
+// stageLikeV089m reproduces stageTreesForArchive of v0.8.9m for one host: the
+// staging directory comes from os.MkdirTemp under <dir>/_delete_staging, the
+// source is <clean dir>/<sanitized host>, the staged name is "<i>-<base>", and
+// the journal is written before the tree is renamed into the stage.
+func stageLikeV089m(t *testing.T, dir, host string, archiveID, taskID int64) (source, stageDir string) {
+	t.Helper()
+	source = filepath.Join(filepath.Clean(dir), sanitize(host))
+	parent := filepath.Join(dir, "_delete_staging")
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stageDir, err := os.MkdirTemp(parent, "hosts-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(stageDir, fmt.Sprintf("%d-%s", 0, filepath.Base(source)))
+	raw, err := json.Marshal(v089mJournal{Version: 1, ArchiveID: archiveID, TaskID: taskID, Hosts: []string{host},
+		Moves: []v089mMove{{Source: source, Staged: staged}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stageDir, hostDeleteStageJournalName), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(source, staged); err != nil {
+		t.Fatal(err)
+	}
+	return source, stageDir
+}
+
+// A journal written by v0.8.9m must still replay under the stricter path checks,
+// whatever form the data directory was given in: absolute, relative, unclean, or
+// itself a symlink. Rolled back, the tree returns; committed, the stage is gone.
+func TestRecoverHostDeleteStagesReplaysV089mJournals(t *testing.T) {
+	type form struct {
+		name string
+		// arrange returns the data directory as it is passed to Open, after
+		// creating it and moving into the right working directory.
+		arrange func(t *testing.T, base string) string
+	}
+	forms := []form{
+		{"absolute", func(t *testing.T, base string) string { return filepath.Join(base, "traffic") }},
+		{"absolute unclean", func(t *testing.T, base string) string { return base + "//sub/../traffic/" }},
+		{"relative", func(t *testing.T, base string) string { t.Chdir(base); return "traffic" }},
+		{"relative dot prefix", func(t *testing.T, base string) string { t.Chdir(base); return "./traffic/" }},
+		{"relative unclean", func(t *testing.T, base string) string {
+			t.Chdir(base)
+			if err := os.MkdirAll(filepath.Join(base, "sub"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			return "sub/../traffic"
+		}},
+		{"relative below the working directory", func(t *testing.T, base string) string {
+			if err := os.MkdirAll(filepath.Join(base, "work"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Chdir(filepath.Join(base, "work"))
+			return "../traffic"
+		}},
+		{"absolute symlinked data dir", func(t *testing.T, base string) string {
+			if err := os.Symlink(filepath.Join(base, "traffic"), filepath.Join(base, "link")); err != nil {
+				t.Fatal(err)
+			}
+			return filepath.Join(base, "link")
+		}},
+		{"relative symlinked data dir", func(t *testing.T, base string) string {
+			if err := os.Symlink("traffic", filepath.Join(base, "link")); err != nil {
+				t.Fatal(err)
+			}
+			t.Chdir(base)
+			return "link"
+		}},
+	}
+	for _, fm := range forms {
+		for _, finish := range []string{"rolled back", "committed"} {
+			t.Run(fm.name+"/"+finish, func(t *testing.T) {
+				base := t.TempDir()
+				if resolved, err := filepath.EvalSymlinks(base); err == nil {
+					base = resolved
+				}
+				if err := os.MkdirAll(filepath.Join(base, "traffic"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				dir := fm.arrange(t, base)
+				tr, err := Open(dir, "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tr.Close()
+				const host = "old-journal.example"
+				hostDir := filepath.Join(dir, sanitize(host))
+				if err := os.MkdirAll(filepath.Join(hostDir, "GET"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(hostDir, "GET", "request.http"), []byte("original"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				source, stageDir := stageLikeV089m(t, dir, host, 7, 9)
+				committed := finish == "committed"
+				if err := tr.RecoverHostDeleteStages(func(a, tk int64) (bool, error) { return committed && a == 7 && tk == 9, nil }); err != nil {
+					t.Fatalf("a journal written by v0.8.9m was refused: %v", err)
+				}
+				if _, err := os.Lstat(stageDir); !os.IsNotExist(err) {
+					t.Fatalf("stage directory remains: %v", err)
+				}
+				got, err := os.ReadFile(filepath.Join(source, "GET", "request.http"))
+				if committed {
+					if !os.IsNotExist(err) {
+						t.Fatalf("committed tree was restored: content=%q err=%v", got, err)
+					}
+					if _, err := os.Lstat(source); !os.IsNotExist(err) {
+						t.Fatalf("committed tree remains: %v", err)
+					}
+				} else if err != nil || string(got) != "original" {
+					t.Fatalf("rolled back tree content=%q err=%v", got, err)
+				}
+			})
+		}
+	}
+}
+
+// The same journal read back by a process that was started with the data
+// directory in another spelling (a relative path, later an absolute one) is
+// still the same directory and must still be replayed.
+func TestRecoverHostDeleteStagesReplaysV089mJournalAfterDataDirRespelled(t *testing.T) {
+	base := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(base); err == nil {
+		base = resolved
+	}
+	abs := filepath.Join(base, "traffic")
+	if err := os.MkdirAll(abs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(base)
+	const host = "respelled.example"
+	if err := os.MkdirAll(filepath.Join("traffic", sanitize(host)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join("traffic", sanitize(host), "request.http"), []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, stageDir := stageLikeV089m(t, "traffic", host, 7, 9)
+	tr, err := Open(abs, "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	if err := tr.RecoverHostDeleteStages(func(int64, int64) (bool, error) { return false, nil }); err != nil {
+		t.Fatalf("a journal written by v0.8.9m was refused: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(abs, sanitize(host), "request.http")); err != nil || string(got) != "original" {
+		t.Fatalf("rolled back tree content=%q err=%v", got, err)
+	}
+	if _, err := os.Lstat(stageDir); !os.IsNotExist(err) {
+		t.Fatalf("stage directory remains: %v", err)
+	}
+}
+
+// A journal path spelled relative to a working directory that happens to be the
+// store root is accepted only as a direct child: the root itself, its parent and
+// anything above it stay refused.
+func TestRecoverHostDeleteStagesRefusesRelativeEscapesFromTheRoot(t *testing.T) {
+	for name, source := range map[string]string{
+		"dot":           ".",
+		"dotdot":        "..",
+		"parent child":  "../outside",
+		"parent victim": "../outside/victimdir",
+		"empty":         "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newPathFixture(t)
+			t.Chdir(f.root)
+			stageDir := f.newStageDir(t, "hosts-relative")
+			if err := os.WriteFile(filepath.Join(stageDir, "0-payload"), []byte("payload"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			writeTestJournal(t, stageDir, hostDeleteStageMove{Source: source, Staged: filepath.Join(stageDir, "0-payload")})
+			before := f.snapshotOutsideRoot(t)
+			entriesBefore := rootEntries(t, f.root)
+			if err := f.tr.RecoverHostDeleteStages(nil); err == nil {
+				t.Fatal("recovery accepted a relative path that is not a child of the root")
+			}
+			f.assertUntouched(t, before)
+			if after := rootEntries(t, f.root); !reflect.DeepEqual(entriesBefore, after) {
+				t.Fatalf("store layout changed by a rejected journal\nbefore: %v\nafter:  %v", entriesBefore, after)
+			}
+		})
 	}
 }
