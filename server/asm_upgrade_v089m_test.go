@@ -144,6 +144,19 @@ func upgFindingStatus(f *asmFixture, run *db.ASMRun, id string) (asm.FindingStat
 	return "", false
 }
 
+// upgPin runs check as a named subtest that pins what the code does today for a decision that is not taken (the same
+// convention as asmSwitchGaps in asm_switch_gaps_test.go). tag names the decision, for example PINS-OPEN-386(4); check
+// returns "" while the current behaviour holds and the difference otherwise. A failure here is not a regression to fix
+// by itself: it says the decision was taken or the behaviour changed, and the pin and its decision are updated together.
+func upgPin(t *testing.T, tag, name string, check func() string) {
+	t.Helper()
+	t.Run(tag+" "+name, func(t *testing.T) {
+		if msg := check(); msg != "" {
+			t.Errorf("%s: this pins the current behaviour pending the decision it names; update it with the decision: %s", tag, msg)
+		}
+	})
+}
+
 // The first run of this binary on a v0.8.9m database, with the model off and a failed re-check of a baseline host: it
 // diffs against the newest complete legacy run, keeps every legacy fact and its first_seen, removes and resolves nothing
 // on evidence it does not have, counts nothing as seen that the legacy import wrote, and dials only what the scope
@@ -198,19 +211,23 @@ func TestUpgradeV089mFirstRunAfterUpgradeKeepsLegacyFactsAndReplays(t *testing.T
 		t.Errorf("an unchanged host reported changes: %+v", ch1)
 	}
 
-	// A host a legacy run removed and that now returns is new to the baseline: assets.json restarts its first_seen at the
-	// run's record time, while the durable row keeps the first sighting of the import. This is the open #386 decision on
-	// the meaning of first_seen (asm_switch_gaps_test.go: "first_seen of a returning asset"); the producer is the buffer.
-	if !slices.Equal(ch1.NewAssets, []string{upgRetired}) {
-		t.Errorf("new assets %v, want only the returning %s", ch1.NewAssets, upgRetired)
-	}
-	back, ok := f.assetOf(run1, upgRetired)
-	if !ok || back.FirstSeen.Before(start) {
-		t.Errorf("returning asset in assets.json: %+v (found %v), want a first_seen at this run's record time (not before %v)", back, ok, start)
-	}
-	if first, _ := b.assetRow(upgRetired); !first.Equal(upgRetiredFirst) {
-		t.Errorf("the durable first_seen of the returning asset is %v, want the imported %v", first, upgRetiredFirst)
-	}
+	// A host a legacy run removed and that now returns is new to the baseline.
+	back, backFound := f.assetOf(run1, upgRetired)
+	// PINS-OPEN-386(4): update when decided. assets.json restarts the first_seen of the returning asset at the run's record
+	// time, while the durable row keeps the first sighting of the import. The open decision is the meaning of first_seen
+	// (asm_switch_gaps_test.go: "first_seen of a returning asset"); the producer is the buffer.
+	upgPin(t, "PINS-OPEN-386(4)", "returning asset first_seen restarts in assets.json", func() string {
+		switch {
+		case !slices.Equal(ch1.NewAssets, []string{upgRetired}):
+			return fmt.Sprintf("new assets %v, want only the returning %s", ch1.NewAssets, upgRetired)
+		case !backFound || back.FirstSeen.Before(start):
+			return fmt.Sprintf("returning asset in assets.json: %+v (found %v), want a first_seen at this run's record time (not before %v)", back, backFound, start)
+		}
+		if first, _ := b.assetRow(upgRetired); !first.Equal(upgRetiredFirst) {
+			return fmt.Sprintf("the durable first_seen of the returning asset is %v, want the imported %v", first, upgRetiredFirst)
+		}
+		return ""
+	})
 
 	// The finding no check can be tied to is never resolved by a run with a coverage version: it stays existing and the
 	// absence is unverified, not resolved.
@@ -260,6 +277,16 @@ func TestUpgradeV089mFirstRunAfterUpgradeKeepsLegacyFactsAndReplays(t *testing.T
 			t.Errorf("canonical %s differs between the replays:\n%s\n---\n%s", n, a, c)
 		}
 	}
+	// The canonical form drops every time, so the epoch is asserted directly on the second run's assets.json: the legacy
+	// first_seen of the baseline hosts and the first run's record time of the returning one are carried unchanged.
+	for _, w := range []struct {
+		host string
+		want time.Time
+	}{{upgWWW, upgEpoch}, {upgGone, upgEpoch}, {upgRetired, back.FirstSeen}} {
+		if a, ok := f.assetOf(run2, w.host); !ok || !a.FirstSeen.Equal(w.want) {
+			t.Errorf("%s in the second run: first_seen %v (found %v), want %v", w.host, a.FirstSeen, ok, w.want)
+		}
+	}
 	if len(ch2.NewAssets) != 0 || len(ch2.RemovedAssets) != 0 || len(ch2.PendingRemoval) != 0 || len(ch2.ResolvedFindings) != 0 ||
 		len(ch2.OpenedPorts) != 0 || len(ch2.ClosedPorts) != 0 || !slices.Equal(e2eUnverified(ch2, asm.FactAsset, upgGone), []string{asm.AbsenceReasonFailed}) {
 		t.Errorf("the replay changed the inventory: %+v", ch2)
@@ -298,9 +325,15 @@ func TestUpgradeV089mQualifyingAbsenceCountsTheLegacyMiss(t *testing.T) {
 	if o := f.covMap(run.ID)[asm.CheckDNS+" "+upgGone]; o != string(asm.CoverageEmpty)+"/NXDOMAIN" {
 		t.Fatalf("dns_resolve of gone: %q", o)
 	}
-	if !slices.Equal(ch.RemovedAssets, []string{upgGone}) || len(ch.PendingRemoval) != 0 {
-		t.Errorf("removed %v pending %+v, want gone removed (one legacy miss and one qualifying miss, threshold %d)", ch.RemovedAssets, ch.PendingRemoval, ch.RemovalAfterRuns)
-	}
+	// PINS-ADR0022-C4: update when decided. A miss counted by a legacy run (no coverage version) counts toward the
+	// threshold of a run with a coverage version: ADR 0022 C4 reads a legacy run under the legacy rule and C2 carries the
+	// accumulated count over. This is the current behaviour, not a decision recorded for the upgrade.
+	upgPin(t, "PINS-ADR0022-C4", "legacy miss counts toward a qualifying removal", func() string {
+		if !slices.Equal(ch.RemovedAssets, []string{upgGone}) || len(ch.PendingRemoval) != 0 {
+			return fmt.Sprintf("removed %v pending %+v, want gone removed (one legacy miss and one qualifying miss, threshold %d)", ch.RemovedAssets, ch.PendingRemoval, ch.RemovalAfterRuns)
+		}
+		return ""
+	})
 	if _, ok := f.assetOf(run, upgGone); ok {
 		t.Error("gone is still in assets.json")
 	}
@@ -316,18 +349,42 @@ func TestUpgradeV089mQualifyingAbsenceCountsTheLegacyMiss(t *testing.T) {
 	}
 }
 
-// A run of this binary that is cut by the window is partial: it removes and resolves nothing, carries every legacy asset
-// with its miss count, never becomes the baseline, and leaves the legacy baseline the reference of the next run.
+// upgWindowResolver answers like the scripted resolver and closes the run's window right after it answered for name: the
+// evidence of that name is recorded, everything after it is cut.
+type upgWindowResolver struct {
+	*asmDNSAnswers
+	name     string
+	onAnswer func()
+}
+
+func (r *upgWindowResolver) Resolve(ctx context.Context, name string) (asm.Resolution, error) {
+	res, err := r.asmDNSAnswers.Resolve(ctx, name)
+	if name == r.name {
+		r.onAnswer()
+	}
+	return res, err
+}
+
+// A run of this binary that is cut by the window is partial even when it holds qualifying evidence: the authoritative
+// NXDOMAIN of gone is recorded before the window closes, and it is the completeness of the run that keeps gone (at one
+// missed run of the legacy baseline, one qualifying miss from removal) in the inventory. The run removes and resolves
+// nothing, carries every legacy asset with its miss count, never becomes the baseline, and leaves the legacy baseline the
+// reference of the next run. The control is the complete run of TestUpgradeV089mQualifyingAbsenceCountsTheLegacyMiss,
+// which has the same evidence and removes gone.
 func TestUpgradeV089mPartialRunAfterUpgradeRemovesAndResolvesNothing(t *testing.T) {
 	b := newUpgBaseline(t)
 	f, ctx, pg := b.f, context.Background(), b.f.s.m.pg
-	b.dns.set(upgGone, asmNXDOMAIN) // the answer that removes it in a run that gets to ask: this run is cut before it asks
-	dials := b.nf.count()
-	restore := f.windowClosesInDiscovery()
+	b.dns.set(upgGone, asmNXDOMAIN)
+	start, rt := f.clock.Now(), f.s.asmRT()
+	rt.resolver = &upgWindowResolver{asmDNSAnswers: b.dns, name: upgGone, onAnswer: func() { f.clock.set(f.window.Add(time.Second)) }}
 	run := f.mustRun(ASMRunRequest{})
-	restore()
+	rt.resolver = b.dns
+	f.clock.set(start)
 	if run.Status != db.ASMRunPartial || run.Complete || run.StopReason != "window_closed" {
 		t.Fatalf("run: %+v counters %s", run, run.Counters)
+	}
+	if o := f.covMap(run.ID)[asm.CheckDNS+" "+upgGone]; o != string(asm.CoverageEmpty)+"/NXDOMAIN" {
+		t.Fatalf("dns_resolve of gone: %q, want the qualifying empty/NXDOMAIN recorded before the window closed", o)
 	}
 	ch, _ := f.changesOf(run)
 	if ch.Complete || len(ch.RemovedAssets) != 0 || len(ch.PendingRemoval) != 0 || len(ch.ResolvedFindings) != 0 || len(ch.ClosedPorts) != 0 {
@@ -338,8 +395,11 @@ func TestUpgradeV089mPartialRunAfterUpgradeRemovesAndResolvesNothing(t *testing.
 			t.Errorf("baseline asset %s is missing from the partial run", h)
 		}
 	}
-	if gone, _ := f.assetOf(run, upgGone); gone.MissedRuns != 1 {
-		t.Errorf("gone has %d missed runs after a partial run, want the 1 of the legacy run", gone.MissedRuns)
+	if gone, _ := f.assetOf(run, upgGone); gone.MissedRuns != 1 || !gone.FirstSeen.Equal(upgEpoch) {
+		t.Errorf("gone after a partial run: %d missed runs, first_seen %v, want the 1 of the legacy run and %v", gone.MissedRuns, gone.FirstSeen, upgEpoch)
+	}
+	if got := e2eUnverified(ch, asm.FactAsset, upgGone); !slices.Equal(got, []string{asm.AbsenceReasonRunIncomplete}) {
+		t.Errorf("unverified absences of gone: %v, want [%s]: qualifying evidence in a run that is not complete", got, asm.AbsenceReasonRunIncomplete)
 	}
 	if www, _ := f.assetOf(run, upgWWW); !www.FirstSeen.Equal(upgEpoch) {
 		t.Errorf("www first_seen %v after a partial run, want %v", www.FirstSeen, upgEpoch)
@@ -347,17 +407,10 @@ func TestUpgradeV089mPartialRunAfterUpgradeRemovesAndResolvesNothing(t *testing.
 	if st, found := upgFindingStatus(f, run, b.finding.ID); !found || st != asm.StatusExisting {
 		t.Errorf("the legacy finding after a partial run: %q (found %v)", st, found)
 	}
-	if b.nf.count() != dials {
-		t.Errorf("dialled after the window: %v", b.nf.addrs()[dials:])
-	}
-	if slices.Contains(f.resolverCalls(), upgGone) {
-		t.Errorf("gone was re-checked in a run that the window had closed: %v", f.resolverCalls())
-	}
-	if o := f.covMap(run.ID)[asm.CheckDNS+" "+upgGone]; o != string(asm.CoverageNotRun)+"/"+asm.ReasonWindowClosed {
-		t.Errorf("dns_resolve of gone: %q, want not_run/%s", o, asm.ReasonWindowClosed)
-	}
-	if got := e2eUnverified(ch, asm.FactAsset, upgGone); !slices.Equal(got, []string{asm.AbsenceReasonIncomplete}) {
-		t.Errorf("unverified absences of gone: %v, want [%s]: the check was not run", got, asm.AbsenceReasonIncomplete)
+	for _, a := range b.nf.addrs() {
+		if strings.HasPrefix(a, "203.0.113.22:") {
+			t.Errorf("gone was dialled although it did not resolve: %s", a)
+		}
 	}
 	if base, err := pg.LatestCompleteASMRun(ctx, f.sched.ID, 0); err != nil || base == nil || base.ID != b.base.ID {
 		t.Errorf("the baseline after a partial run: %+v (%v), want the legacy run %d", base, err, b.base.ID)
@@ -459,9 +512,12 @@ func TestUpgradeV089mConflictingSourcesKeepTheLastVerifiedBaseline(t *testing.T)
 	pg, ctx := f.s.m.pg, context.Background()
 	seen := upgBaseStart.Add(40 * time.Minute)
 	fp := strings.Repeat("ab", 32)
+	// No tls.issuer, no not_after and no port banner version: the projection never holds them (the #386 blockers "tls.issuer"
+	// and "ports[].version: banner text", decision #386(3)) and Diff reads their absence as a change. This fixture avoids
+	// them on purpose, so the conflict handling is tested alone; it says nothing about those two gaps.
 	www := asm.Asset{Host: upgWWW, IPs: []string{"203.0.113.10"}, Ownership: asm.OwnershipOwned,
-		Ports:     []asm.Port{{Port: 22, Proto: "tcp", Service: "ssh", Version: "OpenSSH_9.6"}, {Port: 443, Proto: "tcp", Service: "https"}},
-		TLS:       &asm.TLSInfo{Fingerprint: fp}, // no issuer and no not_after: the projection leaves them out (the #386 blocker "tls.issuer"), and Diff reads that as a change
+		Ports:     []asm.Port{{Port: 22, Proto: "tcp", Service: "ssh"}, {Port: 443, Proto: "tcp", Service: "https"}},
+		TLS:       &asm.TLSInfo{Fingerprint: fp},
 		FirstSeen: upgEpoch, LastSeen: seen}
 	baseRun := legacyServerRun(t, f.s, f.sched.ID, upgBaseStart, []asm.Asset{www}, nil)
 	finding := asm.Finding{ID: asm.Fingerprint(upgWWW, "exposed_admin_console", asm.StableDetail(443, "tcp", "/admin", "admin")), Asset: upgWWW,
@@ -522,7 +578,7 @@ func TestUpgradeV089mConflictingSourcesKeepTheLastVerifiedBaseline(t *testing.T)
 		t.Errorf("the candidates of the fingerprint come from %v, want both sources", sources)
 	}
 
-	// The baseline is what v0.8.9m wrote: read as the run's baseline by the code that reads it.
+	// The baseline is a v0.8.9m-shaped file (made with the current MarshalAssets, whose single-source output equals the tag's, see the replay test): read as the run's baseline by the code that reads it.
 	base, hasBase, err := f.s.asmBaseline(ctx, &asmSession{run: run})
 	if err != nil || !hasBase || len(base.Assets) != 1 || len(base.Findings) != 1 {
 		t.Fatalf("baseline %+v %v (%v)", base, hasBase, err)
@@ -588,11 +644,13 @@ func mustListObs(t *testing.T, f *asmFixture, runID int64) []db.ASMRunObservatio
 	return obs
 }
 
-// ---- the artifacts v0.8.9m wrote, replayed -------------------------------------------------------------------------
+// ---- the output of the v0.8.9m tag, replayed -------------------------------------------------------------------------
 
-// upgReplayDir holds the inputs of four consecutive runs and the assets.json, findings.json and changes.json that
-// release v0.8.9m (tag commit 5f515ca4) wrote for them; its README names how they were made. They are synthetic
-// (example.com, example.net, 192.0.2.0/24, 198.51.100.0/24, 2001:db8::/32).
+// upgReplayDir holds the inputs of four consecutive runs and the assets.json, findings.json and changes.json that the
+// functions asm.Diff, asm.MarshalAssets, asm.MarshalFindings and asm.MarshalChanges of the v0.8.9m tag (commit 5f515ca4)
+// produce for those hand-made inputs; its README names how they were made. This is the tag's diff and encoder, not its
+// projection or asmFinalize path, and the inputs are not a recording of a run. They are synthetic (example.com, example.net,
+// 192.0.2.0/24, 198.51.100.0/24, 2001:db8::/32).
 const upgReplayDir = "../asm/testdata/upgrade_v089m/"
 
 type upgReplayStep struct {
@@ -635,11 +693,11 @@ func upgGolden(t *testing.T, n int, step upgReplayStep, kind string) []byte {
 }
 
 // The current Diff, given the inputs of four runs that v0.8.9m diffed (the legacy rule and the coverage-qualified rule,
-// complete and partial, with an inventory), writes the very bytes v0.8.9m wrote, run after run, each against the
-// artifacts of the run before it as the released release stored them. No source disagrees in these runs, so the
+// complete and partial, with an inventory), writes the very bytes the v0.8.9m tag's functions write, run after run, each against the
+// artifacts of the run before it as that output stores them. No source disagrees in these runs, so the
 // conflict marker (#561) must not appear: single-source output is unchanged. Restarting the replay from any stored step
 // gives the same result.
-func TestUpgradeV089mReplayOfReleasedArtifactsIsByteIdentical(t *testing.T) {
+func TestUpgradeV089mReplayOfTagOutputIsByteIdentical(t *testing.T) {
 	steps := upgReplaySteps(t)
 	replay := func(from int) {
 		t.Helper()
@@ -672,7 +730,7 @@ func TestUpgradeV089mReplayOfReleasedArtifactsIsByteIdentical(t *testing.T) {
 			}
 			for kind, got := range map[string][]byte{"assets": assets, "findings": findings, "changes": changes} {
 				if want := upgGolden(t, i+1, s, kind); !bytes.Equal(got, want) {
-					t.Errorf("replay from step %d, step %d (%s) %s.json differs from what v0.8.9m wrote:\n%s\n---\n%s", from+1, i+1, s.Name, kind, want, got)
+					t.Errorf("replay from step %d, step %d (%s) %s.json differs from the output of the v0.8.9m tag:\n%s\n---\n%s", from+1, i+1, s.Name, kind, want, got)
 				}
 			}
 			if bytes.Contains(assets, []byte(`"conflicts"`)) {
@@ -680,7 +738,7 @@ func TestUpgradeV089mReplayOfReleasedArtifactsIsByteIdentical(t *testing.T) {
 			}
 			var err error
 			if base, err = asm.ParseSnapshot(upgGolden(t, i+1, s, "assets"), upgGolden(t, i+1, s, "findings")); err != nil {
-				t.Fatalf("step %d: what v0.8.9m wrote is not readable as a baseline: %v", i+1, err)
+				t.Fatalf("step %d: the output of the v0.8.9m tag is not readable as a baseline: %v", i+1, err)
 			}
 		}
 	}
@@ -688,7 +746,7 @@ func TestUpgradeV089mReplayOfReleasedArtifactsIsByteIdentical(t *testing.T) {
 		replay(from)
 	}
 
-	// What the released artifacts say, so that the byte comparison above is not of four empty files: the facts of the
+	// What the tag's artifacts say, so that the byte comparison above is not of four empty files: the facts of the
 	// coverage-qualified runs, as v0.8.9m decided them.
 	changes := func(n int) asm.Changes {
 		t.Helper()

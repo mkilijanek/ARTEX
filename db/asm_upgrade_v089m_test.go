@@ -34,6 +34,13 @@ import (
 // from a real database. The legacy import and the observation writers are the code of this tree: db/asm_legacy_import.go
 // and db/asm_inventory.go are unchanged since the v0.8.9m tag.
 //
+// At this SHA no migration above 5023 exists. The start of this binary on a v0.8.9m database therefore applies nothing, and
+// the comparison of the ASM tables before and after it (requireV089mUnchanged, the ledger rows) is a guard for the
+// migrations that follow, not a verification of an upgrade that changes the schema: it starts to mean that when one is added.
+//
+// Tests that carry a "PINS-OPEN-386(n)" tag pin what the code does today for a decision #386 has not taken (candidates,
+// what the import stores and omits); they are updated together with that decision, like asmSwitchGaps in the server tests.
+//
 // The "v0.8.9m start" is the embedded set filtered to 5023, so these tests keep their meaning when a newer migration is
 // added: the upgrade then is the start that applies it, and the invariants below are what it must preserve.
 
@@ -305,19 +312,27 @@ func TestUpgradeV089mHistorySurvivesStartup(t *testing.T) {
 		hosts = append(hosts, strings.Fields(line)[1])
 	}
 	slices.Sort(hosts)
-	if !slices.Equal(hosts, wantHosts) {
-		t.Errorf("assets %v, want %v (no candidate, no carried-over entry)", hosts, wantHosts)
-	}
+	// PINS-OPEN-386(1): update when decided. The unverified candidate (cdn.example.net) and the carried-over asset
+	// (old.example.com) of the legacy artifacts have no durable row: the representation of candidates is the open decision.
+	v089mPin(t, "PINS-OPEN-386(1)", "no durable row for a candidate or a carried-over entry", func() string {
+		if !slices.Equal(hosts, wantHosts) {
+			return fmt.Sprintf("assets %v, want %v", hosts, wantHosts)
+		}
+		return ""
+	})
 
 	// Provenance: every imported row names its source run and artifact, and the artifact is the one that was read.
 	prov, err := d.ASMLegacyImportRuns(context.Background(), h.sid)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []ASMLegacyImportRun{{h.legacy1, ASMLegacyImportSource, "unverified", h.sum1, 4}, {h.legacy2, ASMLegacyImportSource, "unverified", h.sum2, 1}}
-	if !slices.Equal(prov, want) {
-		t.Errorf("provenance %+v, want %+v", prov, want)
-	}
+	want := []ASMLegacyImportRun{{h.legacy1, ASMLegacyImportSource, "unverified", h.sum1, v089mImportedRun1}, {h.legacy2, ASMLegacyImportSource, "unverified", h.sum2, v089mImportedRun2}}
+	v089mPin(t, "PINS-OPEN-386(2)", "observations imported per run", func() string {
+		if !slices.Equal(prov, want) {
+			return fmt.Sprintf("provenance %+v, want %+v", prov, want)
+		}
+		return ""
+	})
 	for _, p := range prov {
 		sum := sha256.Sum256(readV089mArtifact(t, d, p.RunID, "assets.json"))
 		if got := hex.EncodeToString(sum[:]); got != p.ArtifactSHA256 {
@@ -326,9 +341,15 @@ func TestUpgradeV089mHistorySurvivesStartup(t *testing.T) {
 	}
 	var legacyRows int
 	if err := d.QueryRow(`SELECT count(*) FROM asm_observations WHERE schedule_id = $1 AND source = $2 AND run_id IN ($3, $4) AND evidence_ref = ''`,
-		h.sid, ASMLegacyImportSource, h.legacy1, h.legacy2).Scan(&legacyRows); err != nil || legacyRows != 5 {
-		t.Errorf("%d legacy_import observations of the legacy runs without an evidence reference (%v), want 5", legacyRows, err)
+		h.sid, ASMLegacyImportSource, h.legacy1, h.legacy2).Scan(&legacyRows); err != nil {
+		t.Fatal(err)
 	}
+	v089mPin(t, "PINS-OPEN-386(2)", "legacy_import observations without an evidence reference", func() string {
+		if legacyRows != v089mImported {
+			return fmt.Sprintf("%d legacy_import observations of the legacy runs without an evidence reference, want %d", legacyRows, v089mImported)
+		}
+		return ""
+	})
 	if n := legacyCount(t, d, `SELECT count(*) FROM asm_run_coverage c JOIN asm_runs r ON r.id = c.run_id WHERE r.schedule_id = $1 AND r.id IN ($2, $3)`, h.sid, h.legacy1, h.legacy2); n != 0 {
 		t.Errorf("%d coverage rows for the imported runs: an imported fact must never qualify an absence", n)
 	}
@@ -390,9 +411,15 @@ func TestUpgradeV089mHistorySurvivesStartup(t *testing.T) {
 
 	// The import is done: the marker holds, nothing is pending, a second call writes nothing.
 	rep, err := d.ImportASMLegacyHistory(context.Background(), h.sid, DefaultASMLegacyImportLimits)
-	if err != nil || !rep.AlreadyImported || rep.Counts.RunsImported != 2 || rep.Counts.Observations != 5 {
+	if err != nil || !rep.AlreadyImported || rep.Counts.RunsImported != 2 {
 		t.Errorf("the import after the upgrade: %+v (%v), want AlreadyImported with the counts of the first import", rep, err)
 	}
+	v089mPin(t, "PINS-OPEN-386(2)", "observations of the first import", func() string {
+		if rep.Counts.Observations != v089mImported {
+			return fmt.Sprintf("%d observations in the marker, want %d", rep.Counts.Observations, v089mImported)
+		}
+		return ""
+	})
 	if pending, err := d.ASMLegacyImportPending(context.Background()); err != nil || len(pending) != 0 {
 		t.Errorf("pending after the upgrade %v (%v)", pending, err)
 	}
@@ -402,6 +429,27 @@ func TestUpgradeV089mHistorySurvivesStartup(t *testing.T) {
 	requireV089mUnchanged(t, "the second start", before, v089mDigests(t, d2.DB))
 	requireEmbeddedLedger(t, readLedger(t, d2.DB))
 }
+
+// v089mPin runs check as a named subtest that pins current behaviour for a decision that is not taken (tag, for example
+// PINS-OPEN-386(1)). check returns "" while it holds; a failure says the decision was taken or the behaviour changed.
+func v089mPin(t *testing.T, tag, name string, check func() string) {
+	t.Helper()
+	t.Run(tag+" "+name, func(t *testing.T) {
+		if msg := check(); msg != "" {
+			t.Errorf("%s: this pins the current behaviour pending the decision it names; update it with the decision: %s", tag, msg)
+		}
+	})
+}
+
+// What the import of the seeded legacy history stores: run 1 gives www dns_a and dns_aaaa and the literal's port_open and
+// service_hint (4), run 2 gives api dns_a (1). The ports, TLS and HTTP of www (a host name), the candidate, the carried-over
+// asset and the carried-over copy of www are not imported (db/asm_legacy_import.go: AssetsNotOwned, AssetsCarriedOver,
+// FactsUnattributed). These numbers are the current import contract, pinned by v089mPin where they are asserted.
+const (
+	v089mImportedRun1 = 4
+	v089mImportedRun2 = 1
+	v089mImported     = v089mImportedRun1 + v089mImportedRun2
+)
 
 // v089mIdentities lists the schedule's durable identities as "asset_key host" and "endpoint_key ip:port/transport asset_key"
 // and checks each endpoint key against asm.EndpointKey over the identity the row stores.
@@ -587,9 +635,15 @@ END $f$`
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.AlreadyImported || got.Counts != want.Counts || got.Counts.RunsImported != 2 || got.Counts.Observations != 5 {
-		t.Errorf("the retried import %+v, the control %+v, want equal counts of 2 runs and 5 observations", got, want)
+	if got.AlreadyImported || got.Counts != want.Counts || got.Counts.RunsImported != 2 {
+		t.Errorf("the retried import %+v, the control %+v, want equal counts of 2 runs", got, want)
 	}
+	v089mPin(t, "PINS-OPEN-386(2)", "observations of the retried import", func() string {
+		if got.Counts.Observations != v089mImported {
+			return fmt.Sprintf("%d observations, want %d", got.Counts.Observations, v089mImported)
+		}
+		return ""
+	})
 	shape := func(s int64) string {
 		var out string
 		if err := d.QueryRow(`SELECT string_agg(concat_ws(',', a.host, o.kind, o.source, o.fields::text, o.observed_at), ';' ORDER BY a.host, o.kind, o.observed_at, o.fields::text)
