@@ -53,6 +53,7 @@ import { useSideQuestions } from "@/hooks/use-side-questions";
 import { api, sseUrl } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { MOCK } from "@/lib/mock/enabled";
+import { newRequestId } from "@/lib/request-id.mjs";
 import { isBtwCommand } from "@/lib/side-questions";
 import { taskAssetSourceLabel, taskAssetTypeLabel } from "@/lib/task-assets";
 import type {
@@ -103,10 +104,7 @@ const STREAM_WINDOW_MS = 5000; // "live" = activity seen within this window
 const MAX_WORKER_MESSAGE_CHARS = 4000;
 
 function newWorkerMessageRequestID(): string {
-  return (
-    globalThis.crypto?.randomUUID?.() ??
-    `worker-message-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
-  );
+  return newRequestId("worker-message");
 }
 
 function workerMessageCharCount(value: string): number {
