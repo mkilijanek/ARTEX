@@ -1672,10 +1672,35 @@ func (t *Traffic) deleteArchivedHosts(hosts []string) error {
 // journal on disk is input, and anything looser (a ".." that follows a symlink is
 // resolved by the kernel against the link's target, not lexically; a nested or
 // unclean path) is refused instead of being interpreted. The candidate itself may
-// be a symlink: it is renamed as a link, never followed.
+// be a symlink: it is renamed as a link, never followed. A journal written under
+// one spelling of the data directory (relative) and read under another
+// (absolute) is the same directory, so dir may also be matched by its absolute
+// form, but only when neither spelling contains "..".
 func isDirectChild(dir, candidate string) bool {
-	return !strings.ContainsRune(candidate, 0) && filepath.Clean(candidate) == candidate &&
-		filepath.Dir(candidate) == dir && candidate != dir
+	if strings.ContainsRune(candidate, 0) || filepath.Clean(candidate) != candidate || candidate == dir {
+		return false
+	}
+	if base := filepath.Base(candidate); base == "." || base == ".." {
+		return false
+	}
+	parent := filepath.Dir(candidate)
+	return parent == dir || sameDirSpelling(parent, dir)
+}
+
+// sameDirSpelling compares two lexically clean paths by their absolute form. It
+// resolves no symlinks and gives up on any path with a ".." element, whose
+// meaning depends on the filesystem rather than on the text.
+func sameDirSpelling(a, b string) bool {
+	for _, p := range []string{a, b} {
+		for _, elem := range strings.Split(p, string(filepath.Separator)) {
+			if elem == ".." {
+				return false
+			}
+		}
+	}
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	return errA == nil && errB == nil && absA == absB
 }
 
 // requireRealDir fails unless path is itself a directory and not a symlink to
