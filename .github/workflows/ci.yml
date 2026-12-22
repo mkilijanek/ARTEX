@@ -124,6 +124,24 @@ jobs:
       - name: Norma server adapter races
         run: go test -race ./server -run 'TestNormaRetry|TestNormaOpaque|TestFixedEndpointConnection' -timeout=180s
 
+  # The real Sigma compiler regression tests (detectvalidate TestSigmaScript*) need the pinned pySigma. This job
+  # installs scripts/detect/requirements.txt with hash checking into a fresh venv and fails when any of the tests
+  # is skipped or does not run. Only the install uses the network; the tests run offline.
+  sigma-compiler:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Sigma compiler regression tests (pinned, hash-verified, no skips)
+        run: scripts/sigma-compiler-gate.sh
+        env:
+          GOFLAGS: -mod=readonly
+
   shell:
     runs-on: ubuntu-latest
     steps:
@@ -131,7 +149,7 @@ jobs:
       # shellcheck is preinstalled on the ubuntu runners. -S warning: the scripts
       # currently have only info-level notes (intentional A && B || C chains in
       # update.sh, an unquoted glob in backup.sh's prune), so fail on warnings.
-      - run: shellcheck -S warning install.sh update.sh start.sh scripts/backup.sh scripts/upgrade-gate.sh
+      - run: shellcheck -S warning install.sh update.sh start.sh scripts/backup.sh scripts/upgrade-gate.sh scripts/sigma-compiler-gate.sh
 
   web:
     runs-on: ubuntu-latest
