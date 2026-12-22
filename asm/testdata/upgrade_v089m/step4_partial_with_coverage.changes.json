@@ -1,0 +1,79 @@
+{
+  "initial": false,
+  "complete": false,
+  "removal_after_runs": 2,
+  "new_assets": [],
+  "removed_assets": [],
+  "pending_removal": [],
+  "ownership_changes": [],
+  "opened_ports": [],
+  "closed_ports": [],
+  "version_changes": [],
+  "certificate_changes": [],
+  "new_findings": [],
+  "existing_findings": [
+    {
+      "id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "asset": "www.example.com",
+      "severity": "high",
+      "title": "Admin console exposed"
+    },
+    {
+      "id": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+      "asset": "mail.example.com",
+      "severity": "low",
+      "title": "Open relay check"
+    },
+    {
+      "id": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+      "asset": "new.example.com",
+      "severity": "critical",
+      "title": "Default credentials"
+    }
+  ],
+  "resolved_findings": [],
+  "shadow_it_candidates": [],
+  "possibly_decommissioned": [],
+  "coverage_version": 1,
+  "unverified": [
+    {
+      "kind": "asset",
+      "asset": "api.example.com",
+      "check": "dns_resolve",
+      "target": "api.example.com",
+      "outcome": "empty",
+      "status": "unverified",
+      "reason": "run_incomplete"
+    },
+    {
+      "kind": "asset",
+      "asset": "cdn.example.net",
+      "check": "dns_resolve",
+      "target": "cdn.example.net",
+      "status": "unverified",
+      "reason": "no_entry"
+    },
+    {
+      "kind": "asset",
+      "asset": "mail.example.com",
+      "check": "dns_resolve",
+      "target": "mail.example.com",
+      "status": "unverified",
+      "reason": "no_entry"
+    },
+    {
+      "kind": "finding",
+      "asset": "mail.example.com",
+      "finding_id": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+      "status": "unverified",
+      "reason": "no_target"
+    },
+    {
+      "kind": "finding",
+      "asset": "www.example.com",
+      "finding_id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "status": "unverified",
+      "reason": "no_target"
+    }
+  ]
+}
