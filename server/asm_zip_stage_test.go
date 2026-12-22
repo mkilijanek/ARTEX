@@ -342,3 +342,44 @@ func (d *discardResponse) Write(p []byte) (int, error) {
 	d.n += int64(len(p))
 	return len(p), nil
 }
+
+// A file deleted between the list and the read gives the 404 of a missing file, not a 500, and leaves nothing behind.
+func TestASMZipFileDeletedDuringBuild(t *testing.T) {
+	e := newASMZipEnv(t, "gone", asmZipSampleFiles)
+	var once sync.Once
+	asmZipHook = func(point string) error {
+		var err error
+		if point == "read" {
+			once.Do(func() {
+				_, err = e.s.m.pg.Exec(`DELETE FROM asm_run_artifacts WHERE run_id=$1 AND name='summary.md'`, e.run.ID)
+			})
+		}
+		return err
+	}
+	t.Cleanup(func() { asmZipHook = nil })
+	w := e.get(context.Background(), e.rbase+"/artifacts.zip", e.token)
+	if w.Code != 404 || w.Header().Get("Content-Type") == "application/zip" {
+		t.Fatalf("answer = %d %v %q", w.Code, w.Header(), w.Body)
+	}
+	e.assertNoStaging()
+}
+
+// A build that overruns its deadline while the client is still connected is a 503 with nothing left on disk.
+func TestASMZipDeadlineExceeded(t *testing.T) {
+	e := newASMZipEnv(t, "deadline", asmZipSampleFiles)
+	old := asmZipDeadline
+	asmZipDeadline = time.Millisecond
+	t.Cleanup(func() { asmZipDeadline = old })
+	asmZipHook = func(point string) error {
+		if point == "read" {
+			time.Sleep(20 * time.Millisecond) // longer than the deadline, so the next read sees it
+		}
+		return nil
+	}
+	t.Cleanup(func() { asmZipHook = nil })
+	w := e.get(context.Background(), e.rbase+"/artifacts.zip", e.token)
+	if w.Code != 503 || w.Header().Get("Content-Type") == "application/zip" {
+		t.Fatalf("answer = %d %v %q", w.Code, w.Header(), w.Body)
+	}
+	e.assertNoStaging()
+}

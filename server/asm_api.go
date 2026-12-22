@@ -541,6 +541,10 @@ func (s *Server) asmDownloadArtifactsZip(w http.ResponseWriter, r *http.Request)
 	defer cancel()
 	st, err := s.stageASMZip(ctx, pg, id, names, run.StartedAt)
 	if err != nil {
+		if errors.Is(err, db.ErrASMNotFound) {
+			asmWriteFailure(w, err)
+			return
+		}
 		log.Printf("[asm] run=%d zip: %v", id, err)
 		if errors.Is(err, context.DeadlineExceeded) && r.Context().Err() == nil {
 			writeErr(w, http.StatusServiceUnavailable, "the files could not be packed in time")
