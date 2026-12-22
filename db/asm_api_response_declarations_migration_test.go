@@ -24,10 +24,11 @@ const (
 // responseDeclarationsTables are the two tables of migration 5024.
 var responseDeclarationsTables = []string{"asm_api_response_sets", "asm_api_response_declarations"}
 
-// dropResponseDeclarationsMigrationIfRecorded runs the recipe of 5024 when the ledger has it (it is the newest, so it
-// runs first).
+// dropResponseDeclarationsMigrationIfRecorded runs the recipe of 5024 when the ledger has it, after the recipe of 5025
+// (which is newer, so it runs first).
 func dropResponseDeclarationsMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
+	dropCandidatesMigrationIfRecorded(t, d) // 5025 is newer: its recipe runs first
 	var n int
 	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5024`).Scan(&n); err != nil {
 		t.Fatal(err)
@@ -136,12 +137,12 @@ func TestMigrationAPIResponseDeclarationsOlderBinaryRefusesUnlessAllowed(t *test
 		t.Fatal(err)
 	}
 	rows := responseRows(t, d)
-	older := migrationSet(t, fstest.MapFS{responseDeclarationsMigration: nil})
+	older := migrationSet(t, fstest.MapFS{responseDeclarationsMigration: nil, candidatesMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5024", responseDeclarationsMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5024")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5025")
 	startMigrated(t, tmp, older)
 	requireEmbeddedLedger(t, readLedger(t, tmp.Conn(t)))
 	if got := responseRows(t, d); strings.Join(got, "\n") != strings.Join(rows, "\n") {
@@ -167,6 +168,8 @@ func TestMigrationAPIResponseDeclarationsDropRecipeIsGuardedAndReversible(t *tes
 	if n := len(responseRows(t, d)); n != 5 {
 		t.Fatalf("the fixture stored %d set and declaration rows, want 5 (2 sets, 3 declarations)", n)
 	}
+	dropCandidatesMigrationIfRecorded(t, d) // 5025 is newer: its recipe runs first
+	embedded = readLedger(t, d.DB)
 	inventory := func() string {
 		var s string
 		if err := d.QueryRow(`SELECT concat_ws('|', (SELECT count(*) FROM asm_api_operations WHERE schedule_id = $1),
@@ -254,7 +257,7 @@ func TestMigrationAPIResponseDeclarationsDropRecipeIsGuardedAndReversible(t *tes
 // version), and none of its operations gets a set: their responses are unknown, never reconstructed.
 func TestMigrationAPIResponseDeclarationsUpgradeKeepsRevisions(t *testing.T) {
 	tmp := migrationTemp(t, "respdeclupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{responseDeclarationsMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{responseDeclarationsMigration: nil, candidatesMigration: nil}))
 	d := openWithoutMigrating(t, tmp)
 	ctx := context.Background()
 	sid := apiTestSchedule(t, d, "upg")

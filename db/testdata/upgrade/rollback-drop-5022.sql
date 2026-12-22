@@ -7,7 +7,7 @@
 -- raises, changing nothing, otherwise: restore the pre-upgrade dump then. It restores the schema of 5021: the 5018 index
 -- is built again and the 5022 index dropped. No table, row or constraint changes; the first imports of a schedule whose
 -- table has no statistics are slow again (#501).
--- Order of the recipes on a database this release started: rollback-drop-5024.sql first, then rollback-drop-5023.sql (this file
+-- Order of the recipes on a database this release started: rollback-drop-5025.sql first, then rollback-drop-5024.sql, then rollback-drop-5023.sql (this file
 -- refuses while either is recorded), then this file, then rollback-drop-5021.sql, then
 -- rollback-drop-5020.sql, then
 -- rollback-drop-5019.sql, then rollback-drop-5018.sql, then rollback-drop-5017.sql, then rollback-drop-5016.sql, then

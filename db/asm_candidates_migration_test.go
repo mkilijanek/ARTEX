@@ -23,6 +23,21 @@ const (
 // candidatesTables are the three tables of migration 5025.
 var candidatesTables = []string{"asm_candidate_assets", "asm_candidate_observations", "asm_candidate_runs"}
 
+// dropCandidatesMigrationIfRecorded runs the recipe of 5025 when the ledger has it (it is the newest, so it runs first).
+func dropCandidatesMigrationIfRecorded(t *testing.T, d *DB) {
+	t.Helper()
+	var n int
+	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5025`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n == 0 {
+		return
+	}
+	if err := rollbackRunScript(t, d.DB, rollbackDropCandidatesFile); err != nil {
+		t.Fatalf("the 5025 drop failed (%s)", dbtest.AtomicErrorSummary(err))
+	}
+}
+
 func candidatesTableCount(t *testing.T, d *DB) int {
 	t.Helper()
 	return asmCandCount(t, d, `SELECT count(*) FROM pg_tables WHERE tablename IN ('asm_candidate_assets', 'asm_candidate_observations', 'asm_candidate_runs')`)
