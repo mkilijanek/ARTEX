@@ -47,10 +47,10 @@ func TestWriteASMZipSkipsForeignNames(t *testing.T) {
 		"dir/summary.md":     {Name: "dir/summary.md", Content: []byte("pwn")},
 		"summary.md":         {Name: "summary.md", Content: []byte("# s\n")},
 	}
-	names := []string{"../../etc/cron.d/x", "actions.log", "/abs.json", "dir/summary.md", "summary.md"}
+	order := []string{"../../etc/cron.d/x", "actions.log", "/abs.json", "dir/summary.md", "summary.md"}
 	load := func(n string) (*db.ASMArtifact, error) { return arts[n], nil }
 	var buf bytes.Buffer
-	if err := writeASMZip(&buf, names, load, time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)); err != nil {
+	if err := writeASMZip(&buf, order, load, time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)); err != nil {
 		t.Fatal(err)
 	}
 	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))

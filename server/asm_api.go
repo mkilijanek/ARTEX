@@ -1,9 +1,8 @@
 package server
 
 import (
-	"context"
-	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
