@@ -132,6 +132,15 @@ func (s *Server) apiInvOperationSchema(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, errAPIExportTooLarge) {
 			err = errAPIReadTooLarge
 		}
+		// The header is not a page of items, so no item bound covers it: the declared responses of the operation (a set per
+		// documenting source, each with up to one description per status) must fit one page's bytes, or the read is refused
+		// (413), never cut.
+		if err == nil {
+			var enc []byte
+			if enc, err = json.Marshal(claims.canonicalResponses(op.ID)); err == nil && len(enc) > apiReadMaxBytes {
+				err = errAPIReadTooLarge
+			}
+		}
 	}
 	if err != nil {
 		apiInvFailure(w, err)
