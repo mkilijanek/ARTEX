@@ -691,6 +691,17 @@ func sanitize(s string) string {
 // They are never host trees, whatever a host happens to be called.
 var storeDirs = []string{"_index", "_blobs", "_ca", "_delete_staging"}
 
+// isStoreDirName reports whether name is one of the store's own directories,
+// ignoring case because the filesystem may.
+func isStoreDirName(name string) bool {
+	for _, reserved := range storeDirs {
+		if strings.EqualFold(name, reserved) {
+			return true
+		}
+	}
+	return false
+}
+
 // legacyHostDir maps a host to the directory the pre-SQLite layout used for it.
 // A host is request-controlled (API input or a recorded Host value), and the
 // directory it names is later renamed away and removed, so the result must be a
@@ -705,10 +716,8 @@ func (t *Traffic) legacyHostDir(host string) (dir string, ok bool) {
 	if name == "." || name == ".." {
 		return "", false
 	}
-	for _, reserved := range storeDirs {
-		if strings.EqualFold(name, reserved) {
-			return "", false
-		}
+	if isStoreDirName(name) {
+		return "", false
 	}
 	root := filepath.Clean(t.dir)
 	dir = filepath.Join(root, name)
@@ -1571,7 +1580,8 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 		}
 		moves := make([]stagedTrafficPath, 0, len(journal.Moves))
 		for _, move := range journal.Moves {
-			if !isDirectChild(root, move.Source) || !isDirectChild(stageDir, move.Staged) {
+			if !isDirectChild(root, move.Source) || !isDirectChild(stageDir, move.Staged) ||
+				isStoreDirName(filepath.Base(move.Source)) || isStoreDirName(filepath.Base(move.Staged)) {
 				errs = append(errs, fmt.Errorf("traffic staging journal contains an out-of-bounds path: %s", stageDir))
 				moves = nil
 				break
