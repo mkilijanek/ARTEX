@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -25,7 +26,18 @@ func codeLines(t *testing.T, path string) []string {
 
 // subfinder has no fixed release: no image installs it, and the tool matrix checks that it is absent.
 func TestNoImageInstallsSubfinder(t *testing.T) {
-	for _, path := range []string{"../../Dockerfile", "../../Dockerfile.worker", "../../docker/base/Dockerfile"} {
+	var paths []string
+	for _, pattern := range []string{"../../Dockerfile*", "../../docker/*/Dockerfile*"} {
+		m, err := filepath.Glob(pattern)
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, m...)
+	}
+	if len(paths) < 4 {
+		t.Fatalf("found only %v: the image definitions moved", paths)
+	}
+	for _, path := range paths {
 		for _, line := range codeLines(t, path) {
 			if strings.Contains(strings.ToLower(line), "subfinder") {
 				t.Errorf("%s still names subfinder: %s", path, line)
