@@ -26,7 +26,9 @@
 # UPGRADE_GATE_REQUIRE_GIT=1 turns a missing git history into a failure (hosted CI
 # sets it, with a full-depth checkout); without it the comparisons are reported as
 # NOT RUN where there is no .git. UPGRADE_GATE_UPSTREAM_COMMIT replaces the pinned upstream commit (the
-# self-test of the tag check uses it; nothing else should).
+# self-test of the tag check uses it; nothing else should). UPGRADE_GATE_TIMEOUT is the
+# go test -timeout of the gate run, per package (default 25m; the ./db part alone takes
+# several minutes and Go's own default is 10m).
 #
 # The summary prints counts and test names only, no row content, no DSN. The output of a
 # failed run is echoed only when it holds no canary marker (see echo_failing_output).
@@ -162,7 +164,7 @@ echo_failing_output() {
 }
 
 status=0
-go test -json -count=1 -p 1 -run "$PATTERN" "${PACKAGES[@]}" >"$out" || status=$?
+go test -json -count=1 -p 1 -timeout "${UPGRADE_GATE_TIMEOUT:-25m}" -run "$PATTERN" "${PACKAGES[@]}" >"$out" || status=$?
 
 passed=$(count '"Action":"pass","Package":"[^"]*","Test":"[^"/]*"')
 failed=$(count '"Action":"fail","Package":"[^"]*","Test":"')
