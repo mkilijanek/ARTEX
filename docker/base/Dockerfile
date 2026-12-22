@@ -26,6 +26,9 @@ ARG TARGETARCH
 # bookworm's apt nodejs is 18, Playwright requires >=20, and 20 is end-of-life. 22 matches the CI and release
 # workflows. The sha256 values are those of node-<version>-linux-{x64,arm64}.tar.gz in the SHASUMS256.txt of the
 # release, whose signature was checked against the Node.js release keys. A version bump must replace both hashes.
+# The NodeSource package used to pull in Debian python3 and ca-certificates; they are marked manual here so
+# that the purge of python3-apt in the slim stage does not remove them now that it is gone. Not verified by a
+# full base build.
 # The headers (/usr/include/node, 59 MB) are not needed: nothing here builds a native addon.
 ARG NODE_VERSION=v22.24.0
 ARG NODE_SHA256_AMD64=041b90ba23e6cdf953295aa9eb437e4eba1e161eb492d52b63c1860ae428a463
@@ -35,6 +38,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
       ca-certificates ripgrep curl wget vim git jq unzip \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap procps psmisc \
+    && for p in python3 ca-certificates; do if dpkg -s "$p" >/dev/null 2>&1; then apt-mark manual "$p"; fi; done \
     && rm -rf /var/lib/apt/lists/*
 RUN set -eux; \
     case "$TARGETARCH" in amd64) node_arch=x64; node_sha="$NODE_SHA256_AMD64";; arm64) node_arch=arm64; node_sha="$NODE_SHA256_ARM64";; *) echo "unsupported TARGETARCH $TARGETARCH" >&2; exit 1;; esac; \

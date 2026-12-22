@@ -35,12 +35,20 @@ for df in "${files[@]}"; do
   n=$((n + 1))
   echo "=== $df"
 
-  # 1. static: a pipe into a shell, also with sudo or an absolute path
-  if grep -nE '\|[[:space:]]*(sudo[[:space:]]+)?(/[a-z/]*/)?(ba|da|z)?sh([[:space:]]|$|;|&)' "$df" | grep -v '^[0-9]*:[[:space:]]*#' | grep -E 'curl|wget'; then
-    echo "FAIL $df pipes a download into a shell"
+  # 1. static: a download piped into a shell (also with sudo or a path), or run as bash -c "$(curl ...)",
+  # bash <(curl ...) or eval "$(curl ...)". Continuation lines are joined first; comment lines are dropped.
+  joined=$(sed -e ':a' -e '/\\$/{N;s/\\\n/ /;ba}' "$df" | grep -v '^[[:space:]]*#')
+  sh_bin='(sudo[[:space:]]+(-[^[:space:]]+[[:space:]]+)*)?(/[A-Za-z/]*/)?(ba|da|z|k|a)?sh'
+  sh_re="${sh_bin}([[:space:]]|\$|;|&)"
+  fetch='(curl|wget)'
+  subst='["'"'"']?(\$\(|<\()[[:space:]]*'
+  if printf '%s\n' "$joined" | grep -E -e "${fetch}[^|]*\|[[:space:]]*${sh_re}" \
+      -e "${sh_bin}[[:space:]]+(-[^[:space:]]+[[:space:]]+)*${subst}${fetch}" \
+      -e "eval[[:space:]]+${subst}${fetch}"; then
+    echo "FAIL $df runs a downloaded script"
     fails=$((fails + 1))
   else
-    echo "PASS no download is piped into a shell"
+    echo "PASS no downloaded script is run"
   fi
 
   # the ARG lines from NODE_VERSION on, and the RUN instruction that downloads from nodejs.org
