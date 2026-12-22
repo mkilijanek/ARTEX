@@ -37,30 +37,30 @@ import (
 //     asm.ParseSnapshot accepts their absence (they are omitempty), and the other readers of assets.json, the
 //     agent's asm_get_baseline page and the baseline download, pass them on as data only: they would show them absent.
 //     tls.protocols and tls.ciphers of a cut sweep are left out on purpose (a partial set is not stated as the whole).
-//   - blockers (asmProjectionBlockers), each of which keeps the producer on the buffer:
-//     candidates (#384 writes no row for an asset the guard did not prove owned, by rule) and an owned IP literal
-//     (record_asset writes no observation for it: without an open port it has no row, and its durable first sighting
-//     is its first port, not its recording; a new observation kind needs a migration);
-//     ports[].version and tls.issuer (values the model must never hold, but Diff reads them: an omitted version or
-//     issuer is reported as a change against a baseline that has it);
-//     the first_seen of an asset new to the baseline that the durable model saw before (removed after its missed runs,
-//     then back): the projection keeps the schedule's first sighting, the buffer restarts it at the run's record time.
-//     A meaning to decide.
+//   - (d) decided (ADR 0022 section 2.4, "C7 bounds and non-retained values", owner decision of 2026-12-22): candidates
+//     are unverified metadata that finalize stores in their own tables, so the projection has them as the buffer does;
+//     ports[].version and tls.issuer are not retained and the projection marks them (not_retained), which Diff reads as
+//     unknown: the assets differ (asmProjectionAccepted), the changes do not, and an unmarked omission is still an
+//     UNEXPECTED change; first_seen is the start of the current presence epoch on both paths (the projection gives an
+//     asset its first observation of the run, Diff keeps the baseline's), the durable rows keep the first sighting.
+//   - blockers (asmProjectionBlockers), each of which keeps the producer on the buffer: an owned IP literal (record_asset
+//     writes no observation for it: without an open port it has no row, and its first observation is its first port,
+//     not its recording). Membership of the owned space alone is not evidence; how assets.json represents such a literal
+//     after a switch is not decided.
 //
 // While asmProjectionBlockers is not empty the producer stays the buffer (asmFinalize). The test fails on a difference
 // that is in neither list and on a listed one that no longer appears, so the lists stay the exact condition of the
 // switch.
 var asmProjectionBlockers = []string{
-	asmGapCandidates,
-	"first_seen of a returning asset: the durable first sighting, not the run's record time",
 	asmGapIPLiteral,
-	"ports[].version: banner text",
-	"tls.issuer",
 }
 
-// asmProjectionAccepted are the (c) omissions the assets.json contract accepts (see above).
+// asmProjectionAccepted are the (c) omissions and the (d) not-retained values the assets.json contract accepts (see
+// above).
 var asmProjectionAccepted = []string{
 	"http.headers", "http.redirects", "http.server", "http.title",
+	asmGapIssuerNotRetained,
+	asmGapVersionNotRetained,
 	"tls.protocols and tls.ciphers of a cut sweep: a partial set is not stored",
 	"tls.sans", "tls.subject",
 }
@@ -79,8 +79,10 @@ var asmLegacyImportGaps = []string{
 }
 
 const (
-	asmGapCandidates = "candidates: an unverified asset has no row (#384 writes none)"
-	asmGapIPLiteral  = "ip literal: record_asset writes no observation for it (no row without an open port, first_seen is its first port's)"
+	asmGapCandidates         = "candidates: an unverified asset has no row (#384 writes none)"
+	asmGapIPLiteral          = "ip literal: record_asset writes no observation for it (no row without an open port, first_seen is its first port's)"
+	asmGapVersionNotRetained = "ports[].version: not retained (marked not_retained)"
+	asmGapIssuerNotRetained  = "tls.issuer: not retained (marked not_retained)"
 )
 
 // asmParityAssetGap is the gap that explains any difference on the whole entry of legacy asset l, or "" when its
@@ -166,6 +168,8 @@ func asmParityGaps(legacy, projected []asm.Asset) []string {
 				}
 				switch {
 				case x.Version == y.Version:
+				case y.Version == "" && slices.Contains(p.NotRetained, asm.NotRetainedVersion):
+					add(asmGapVersionNotRetained)
 				case y.Version == "":
 					add("ports[].version: banner text")
 				default:
@@ -192,7 +196,14 @@ func asmParityGaps(legacy, projected []asm.Asset) []string {
 			default:
 				add("UNEXPECTED tls protocols or ciphers of " + l.Host)
 			}
-			for name, gap := range map[string]bool{"tls.issuer": l.TLS.Issuer != p.TLS.Issuer, "tls.subject": l.TLS.Subject != p.TLS.Subject,
+			switch {
+			case l.TLS.Issuer == p.TLS.Issuer:
+			case p.TLS.Issuer == "" && slices.Contains(p.NotRetained, asm.NotRetainedIssuer):
+				add(asmGapIssuerNotRetained)
+			default:
+				add("tls.issuer")
+			}
+			for name, gap := range map[string]bool{"tls.subject": l.TLS.Subject != p.TLS.Subject,
 				"tls.sans": !slices.Equal(l.TLS.SANs, p.TLS.SANs)} {
 				if gap {
 					add(name)
@@ -336,12 +347,13 @@ func asmLegacyFixtures(t *testing.T) map[string][]asm.Asset {
 }
 
 // asmParityRun is one run of a parity case: the buffer as the live tools fill it, and the projection of what #384
-// writes for it.
+// writes for it and of the candidates finalize stores (asmWriteCandidates).
 // The asset is recorded at at (its dns observation has the same instant); the tools complete later, at probed. The
 // durable first sighting of an asset is durableFirst when the model saw it in an earlier run, else its first
 // observation of this run. cutTLS is a TLS sweep cut before every version was tried.
 func asmParityRun(legacy []asm.Asset, at, probed, durableFirst time.Time, cutTLS bool) (buffer, projected []asm.Asset) {
 	var obs []db.ASMRunObservation
+	var cands []db.ASMRunCandidate
 	for _, a := range legacy {
 		if a.MissedRuns > 0 {
 			continue // carried over from the baseline: not in the run's buffer, not an observation of the run
@@ -358,7 +370,10 @@ func asmParityRun(legacy []asm.Asset, at, probed, durableFirst time.Time, cutTLS
 		b.Ports = slices.DeleteFunc(slices.Clone(a.Ports), func(p asm.Port) bool { return p.Proto != "" && p.Proto != "tcp" })
 		buffer = append(buffer, b)
 		if a.Ownership != asm.OwnershipOwned {
-			continue // #384 writes nothing for a candidate
+			// A candidate is stored at finalize as unverified metadata, from the buffer: its addresses and classification.
+			cands = append(cands, db.ASMRunCandidate{Host: b.Host, IPs: slices.Clone(b.IPs), ThirdParty: b.ThirdParty,
+				ExternalHosting: b.ExternalHosting, Source: "asm_record_asset", ObservedAt: at, AssetFirstSeen: durableFirst, AssetLastSeen: at})
+			continue
 		}
 		first := durableFirst
 		if _, lit, _ := asm.NormalizeHost(a.Host); lit.IsValid() && durableFirst.Equal(at) {
@@ -376,7 +391,7 @@ func asmParityRun(legacy []asm.Asset, at, probed, durableFirst time.Time, cutTLS
 			obs = append(obs, o)
 		}
 	}
-	return buffer, asmProject(obs).Assets
+	return buffer, asmProject(obs, cands...).Assets
 }
 
 // Parity of the producer switch with the legacy producer (ADR 0022 C7): for every legacy fixture, with an empty
@@ -506,11 +521,30 @@ func TestASMAcceptedOmissionsDoNotChangeDiff(t *testing.T) {
 			}
 		}
 	}
-	// The counter-example: the blockers' omission is a change.
+	// The counter-example: an unmarked omission of version and issuer is a change.
 	legacy := asmLegacyFixtures(t)["synthetic_every_field"]
 	r := asm.Diff(asm.Snapshot{Assets: legacy}, asm.Snapshot{Assets: strip(legacy, true)}, asm.DiffOptions{Complete: true, Now: now})
 	if len(r.Changes.VersionChanges) == 0 || !slices.ContainsFunc(r.Changes.CertificateChanges, func(c asm.CertChange) bool { return c.Field == "issuer" }) {
 		t.Errorf("omitting version and issuer: version changes %v, certificate changes %v, want both reported", r.Changes.VersionChanges, r.Changes.CertificateChanges)
+	}
+	// The same omission marked not_retained (what the projection writes) is unknown: no change, and the strict reader
+	// accepts the marker.
+	marked := strip(legacy, true)
+	for i := range marked {
+		marked[i].NotRetained = []string{asm.NotRetainedVersion, asm.NotRetainedIssuer}
+	}
+	for _, complete := range []bool{true, false} {
+		r = asm.Diff(asm.Snapshot{Assets: legacy}, asm.Snapshot{Assets: marked}, asm.DiffOptions{Complete: complete, Now: now})
+		if g := asmParityChangeGaps(asm.Diff(asm.Snapshot{Assets: legacy}, asm.Snapshot{Assets: legacy}, asm.DiffOptions{Complete: complete, Now: now}).Changes, r.Changes, legacy); len(g) != 0 {
+			t.Errorf("marked not_retained, complete=%v: the changes differ: %v", complete, g)
+		}
+		doc, err := asm.MarshalAssets(r.Assets)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := asm.ParseSnapshot(doc, nil); err != nil {
+			t.Errorf("the strict reader refuses the marker: %v", err)
+		}
 	}
 }
 

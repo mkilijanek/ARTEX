@@ -163,6 +163,40 @@ becomes IPv4, zones are rejected), the port, the transport and an optional schem
   every imported row with source `legacy_import` and coverage `unverified`, and manufactures no observation, timestamp,
   coverage outcome or evidence reference that the legacy artifact does not contain.
 
+**C7 bounds and non-retained values (#386, owner decision of 2026-12-22).** These rules hold before and after a switch
+of the `assets.json` producer; this section does not switch it.
+
+- **Candidates are unverified metadata only.** A host the guard classifies as a candidate (`ownership: "unverified"`)
+  is stored in its own tables (`asm_candidate_assets`, `asm_candidate_observations`; migration 5025), never in
+  `asm_assets` or `asm_observations`. A row holds the host, its resolved addresses, the third-party and
+  external-hosting classification, the source, the run and the time, with basis `inferred` and ownership `unverified`
+  fixed by CHECK. It holds no banner, issuer, certificate text, secret or digest of one. It is not qualifying evidence:
+  no presence, removal, resolution, coverage entry or scope expansion follows from it, and it never plans a probe.
+  Membership of an owned IP range alone is not evidence either.
+- **Bounds.** At most 2,000 candidate records per run (`asm.MaxCandidatesPerRun`). Per schedule, at most 20,000
+  candidate observations and 20,000 candidate assets: fixed counts that `retention_runs` does not change.
+- **Selection.** Candidates are written once, at finalize, from the run's buffer, in the run's finalize transaction:
+  all or nothing, and a cancellation rolls them back with the run. Selection is deterministic and never depends on
+  arrival order: candidates the baseline references first, then the others by asset key. When the baseline's
+  references alone exceed the cap, nothing is written and the record is refused, so no baseline reference is dropped.
+- **Explicit notice.** Every finalized run has a record in `asm_candidate_runs` (offered, recorded, truncated,
+  unstorable, refused). A truncated, unstorable or refused record is also in the run's counters and its summary. A run
+  without a complete record (truncated, unstorable, refused, or no record at all, such as a recovered run) has unknown
+  candidates: with `asm.DiffOptions.CandidatesUnknown`, Diff carries every baseline candidate it lacks unchanged, never
+  as a miss.
+- **Pruning.** In the same transaction, once a bound is exceeded: the oldest candidate observations first (by
+  observation time, then run, then key), never those of the run being written or of the schedule's newest complete
+  run; then the candidate assets no observation links any more, least recently seen first. Verified rows
+  (`asm_assets`, `asm_endpoints`, `asm_observations`) are never touched.
+- **Values that are not stored.** The projection marks `ports[].version` and `tls.issuer` in the additive asset field
+  `not_retained`. `asm.Diff` treats a marked field as unknown: no `version_changes` entry for the version, no issuer
+  `certificate_changes` entry, and no removal or close follows from it. An unmarked omission is still a change.
+- **`first_seen`.** `assets.json` keeps the legacy meaning, the start of the current presence epoch: the projection
+  gives an asset the time of its first observation in the run, and `asm.Diff` keeps the baseline's value for an asset
+  that stayed present, so a returning asset starts a new epoch. The durable rows keep the historical first sighting
+  (`asm_assets.first_seen`, `db.ASMRunObservation.AssetFirstSeen`). An imported legacy run keeps the `first_seen` of
+  its artifact.
+
 ### 2.5 Deterministic discovery engine (step 5)
 
 Discovery is a durable, deduplicated, bounded queue of typed work items seeded from the scope (seed domains, CT names
