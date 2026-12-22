@@ -34,6 +34,10 @@ BROWSERS=${PLAYWRIGHT_BROWSERS_PATH:-/opt/ms-playwright}
 # depends on the network and the GitHub API rate limit, not on the image. The nuclei binary, its
 # version and the link bbot uses are checked in rows of their own.
 DRY_MODULES=wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,legba,medusa
+# The gowitness release the image must carry (GOWITNESS_VERSION in the Dockerfile). bbot installs its
+# own default under --install-all-deps and ignores the version pin there, so the version is checked on
+# the binary: a bbot bump that changes the installed binary fails the build here.
+GOWITNESS_VERSION=3.2.2
 
 # ---------------------------------------------------------------- library scan ---
 
@@ -376,6 +380,9 @@ main_checks() {
   done
   row root "libpcap.so.0.8 resolvable (masscan opens it at scan time)" f_dlopen_pcap
   row tool "gowitness screenshot (bbot's gowitness, chromium via chrome-linux)" f_gowitness
+  for who in root tool; do
+    row "$who" "gowitness version is $GOWITNESS_VERSION" f_tool_usage "^gowitness: ${GOWITNESS_VERSION//./\\.}\$" gowitness version
+  done
   row tool "gowitness binary and chromium both run" f_chrome_version
 
   echo "== browser"
