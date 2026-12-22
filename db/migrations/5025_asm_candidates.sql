@@ -12,7 +12,9 @@
 --
 -- asm_candidate_assets: one row per candidate host of a schedule (the asm.AssetKey digest over the schedule id).
 -- first_seen and last_seen only move outwards. asm_candidate_observations: what one run stored about one candidate, at
--- most one row per (run, asset). addrs is a JSON array of at most 64 addresses. asm_candidate_runs: the notice of each
+-- most one row per (run, asset). addrs is a JSON array of at most 64 addresses, each a string of 2 to 45 lower-case hex
+-- digits, colons and dots (the canonical text form of an IPv4 or IPv6 address), by CHECK, so it can hold no banner,
+-- issuer or other text. asm_candidate_runs: the notice of each
 -- run that stored its candidates: how many it offered, recorded, left out by the per-run cap (truncated) or could not
 -- store (unstorable), and whether the record was refused (the candidates its baseline references did not fit under the
 -- cap); recorded is at most 2000, the per-run cap. A run without a notice has unknown candidates.
@@ -43,7 +45,8 @@ CREATE TABLE IF NOT EXISTS asm_candidate_observations (
     ownership        TEXT        NOT NULL DEFAULT 'unverified' CHECK (ownership = 'unverified'),
     basis            TEXT        NOT NULL DEFAULT 'inferred' CHECK (basis = 'inferred'),
     source           TEXT        NOT NULL CHECK (source ~ '^[a-z0-9_]{1,64}$'),
-    addrs            JSONB       NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(addrs) = 'array' AND jsonb_array_length(addrs) <= 64),
+    addrs            JSONB       NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(addrs) = 'array' AND jsonb_array_length(addrs) <= 64
+                                     AND NOT jsonb_path_exists(addrs, '$[*] ? (@.type() != "string" || !(@ like_regex "^[0-9a-f:.]{2,45}$"))')),
     third_party      BOOLEAN     NOT NULL DEFAULT false,
     external_hosting BOOLEAN     NOT NULL DEFAULT false,
     observed_at      TIMESTAMPTZ NOT NULL,
@@ -67,5 +70,4 @@ CREATE TABLE IF NOT EXISTS asm_candidate_runs (
     CONSTRAINT asm_candidate_runs_counts_check CHECK (recorded + truncated + unstorable = offered AND (NOT refused OR recorded = 0)),
     CONSTRAINT asm_candidate_runs_run_fk FOREIGN KEY (run_id, schedule_id) REFERENCES asm_runs(id, schedule_id) ON DELETE CASCADE
 );
-CREATE INDEX IF NOT EXISTS asm_candidate_runs_run_idx ON asm_candidate_runs (run_id, schedule_id);
 CREATE INDEX IF NOT EXISTS asm_candidate_runs_schedule_idx ON asm_candidate_runs (schedule_id);

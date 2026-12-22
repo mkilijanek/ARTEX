@@ -170,7 +170,7 @@ of the `assets.json` producer; this section does not switch it.
   is stored in its own tables (`asm_candidate_assets`, `asm_candidate_observations`; migration 5025), never in
   `asm_assets` or `asm_observations`. A row holds the host, its resolved addresses, the third-party and
   external-hosting classification, the source, the run and the time, with basis `inferred` and ownership `unverified`
-  fixed by CHECK. It holds no banner, issuer, certificate text, secret or digest of one. It is not qualifying evidence:
+  fixed by CHECK; an address is a bounded string of hex digits, `:` and `.`, by CHECK. It holds no banner, issuer, certificate text, secret or digest of one. It is not qualifying evidence:
   no presence, removal, resolution, coverage entry or scope expansion follows from it, and it never plans a probe.
   Membership of an owned IP range alone is not evidence either.
 - **Bounds.** At most 2,000 candidate records per run (`asm.MaxCandidatesPerRun`). Per schedule, at most 20,000
@@ -179,11 +179,13 @@ of the `assets.json` producer; this section does not switch it.
   all or nothing, and a cancellation rolls them back with the run. Selection is deterministic and never depends on
   arrival order: candidates the baseline references first, then the others by asset key. When the baseline's
   references alone exceed the cap, nothing is written and the record is refused, so no baseline reference is dropped.
-- **Explicit notice.** Every finalized run has a record in `asm_candidate_runs` (offered, recorded, truncated,
-  unstorable, refused). A truncated, unstorable or refused record is also in the run's counters and its summary. A run
-  without a complete record (truncated, unstorable, refused, or no record at all, such as a recovered run) has unknown
-  candidates: with `asm.DiffOptions.CandidatesUnknown`, Diff carries every baseline candidate it lacks unchanged, never
-  as a miss.
+- **Explicit notice.** Every run finalized against a readable baseline has a record in `asm_candidate_runs` (offered,
+  recorded, truncated, unstorable, refused). A truncated, unstorable or refused record is also in the run's counters
+  and its summary. An error of the write (`db.ASMRunTx.RecordCandidates`) fails the finalize: candidates, notice,
+  artifacts and run status are one atomic persistence phase. A truncated record kept every baseline reference, so a
+  baseline candidate it lacks is a known absence. A run with a refused record, with unstorable candidates, or with no
+  record at all (an unreadable baseline, a recovered run) has unknown candidates: with
+  `asm.DiffOptions.CandidatesUnknown`, Diff carries every baseline candidate it lacks unchanged, never as a miss.
 - **Pruning.** In the same transaction, once a bound is exceeded: the oldest candidate observations first (by
   observation time, then run, then key), never those of the run being written or of the schedule's newest complete
   run; then the candidate assets no observation links any more, least recently seen first. Verified rows

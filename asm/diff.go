@@ -69,11 +69,13 @@ type DiffOptions struct {
 	// ModelAttempt is true: the model looked again and did not report it. nil
 	// treats no attempt as the model's, so no model finding counts a miss.
 	ModelAttempt func(CoverageAttempt) bool
-	// CandidatesUnknown says the current run's unverified candidates are not
-	// known completely (their record was truncated, refused or not written,
-	// ADR 0022 C7): a baseline asset that is not owned and absent from the
-	// current run is carried unchanged, never counted as a miss, under the
-	// legacy rule and with coverage (reason incomplete).
+	// CandidatesUnknown says a baseline candidate may be missing from the
+	// current run without being absent (its candidate record was refused,
+	// had unstorable entries, or was not written; a record that is only
+	// truncated kept every baseline reference, ADR 0022 C7): a baseline asset
+	// that is not owned and absent from the current run is carried unchanged,
+	// never counted as a miss, under the legacy rule and with coverage
+	// (reason incomplete).
 	CandidatesUnknown bool
 }
 

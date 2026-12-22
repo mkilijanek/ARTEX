@@ -174,9 +174,9 @@ type asmProjection struct {
 	Assets []asm.Asset
 	// Inferred lists the values taken from an inferred observation, as "host port/transport service=name".
 	Inferred []string
-	// CandidatesComplete: the run stored every candidate it offered (its notice is complete). Otherwise its candidates
-	// are unknown, and a diff over this projection passes asm.DiffOptions.CandidatesUnknown.
-	CandidatesComplete bool
+	// CandidatesUnknown: a baseline candidate may be missing from the run's stored candidates without being absent
+	// (asmCandidatesUnknown); a diff over this projection passes it as asm.DiffOptions.CandidatesUnknown.
+	CandidatesUnknown bool
 }
 
 // asmProjectAssets is the assets.json view of what run runID of schedule scheduleID observed, from the durable model.
@@ -198,8 +198,17 @@ func (s *Server) asmProjectRun(ctx context.Context, scheduleID, runID int64) (as
 		return asmProjection{}, err
 	}
 	p := asmProject(obs, cands...)
-	p.CandidatesComplete = notice != nil && notice.Complete()
+	p.CandidatesUnknown = asmCandidatesUnknown(notice)
 	return p, nil
+}
+
+// asmCandidatesUnknown reports whether a run's stored candidates may lack a baseline candidate the run did record: when
+// it stored no record (a recovered run, a run before the candidate tables, an unreadable baseline), when the record was
+// refused, or when some candidates were unstorable (one of them can be a baseline reference). A record that is only
+// truncated kept every baseline reference (asm.SelectCandidates selects them first or refuses), so a baseline candidate
+// it lacks is a known absence, as on the buffer path.
+func asmCandidatesUnknown(n *db.ASMCandidateNotice) bool {
+	return n == nil || n.Refused || n.Unstorable > 0
 }
 
 // asmConflictSubject is one subject and conflict-sensitive field of an asset whose sources are compared.

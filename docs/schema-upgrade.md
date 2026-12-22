@@ -1117,7 +1117,8 @@ bounds and non-retained values", owner decision of 2026-12-22).
 - **Why.** A host the guard did not prove owned (a candidate, `ownership: "unverified"` in `assets.json`) had no
   durable row. It is now stored at finalize as unverified metadata only, apart from the verified inventory of `5015`:
   host, resolved addresses (at most 64), third-party and external-hosting classification, source, run and time.
-  `ownership` `unverified` and `basis` `inferred` are fixed by CHECK; no column holds a banner, an issuer, certificate
+  `ownership` `unverified` and `basis` `inferred` are fixed by CHECK, and every address is a string of 2 to 45
+  lower-case hex digits, colons and dots, by CHECK; no column holds a banner, an issuer, certificate
   text, a secret or a digest of one. A candidate row is never presence, coverage or evidence for a removal, a
   resolution or the scope, and never plans a probe.
 - **Bounds.** At most 2,000 candidates per run, and 20,000 candidate observations and 20,000 candidate assets per
@@ -1127,7 +1128,10 @@ bounds and non-retained values", owner decision of 2026-12-22).
 - **Notice.** `asm_candidate_runs` holds, per finalized run, how many candidates were offered, recorded, truncated by
   the cap, unstorable, and whether the record was refused. A truncated, unstorable or refused record also sets the run
   counters `candidates_truncated`, `candidates_unstorable` or `candidates_refused` (with `candidates_recorded`) and a
-  line in `summary.md`. A run without a notice (a run before `5025`, a recovered run) has unknown candidates.
+  line in `summary.md`. A run finalized against an unreadable baseline stores no notice. A truncated record keeps every
+  baseline reference; a run without a notice (a run before `5025`, a recovered run), with a refused record or with
+  unstorable candidates has unknown candidates. An error of the write fails the finalize: nothing of the run is
+  stored.
 - **Pruning.** In the finalize transaction: the oldest candidate observations first, never those of the run being
   written or of the newest complete run, then the candidate assets no observation links. No verified row is touched.
 - **Rows.** No existing row changes. Runs before `5025` get no candidate row and no notice; nothing is reconstructed
