@@ -40,15 +40,17 @@ func TestASMZipEntryName(t *testing.T) {
 
 // A name that is not one of the run's files never becomes an entry, whatever the row says.
 func TestWriteASMZipSkipsForeignNames(t *testing.T) {
-	arts := []*db.ASMArtifact{
-		{Name: "../../etc/cron.d/x", Content: []byte("pwn")},
-		{Name: "actions.log", Content: []byte("log line\n")},
-		{Name: "/abs.json", Content: []byte("pwn")},
-		{Name: "dir/summary.md", Content: []byte("pwn")},
-		{Name: "summary.md", Content: []byte("# s\n")},
+	arts := map[string]*db.ASMArtifact{
+		"../../etc/cron.d/x": {Name: "../../etc/cron.d/x", Content: []byte("pwn")},
+		"actions.log":        {Name: "actions.log", Content: []byte("log line\n")},
+		"/abs.json":          {Name: "/abs.json", Content: []byte("pwn")},
+		"dir/summary.md":     {Name: "dir/summary.md", Content: []byte("pwn")},
+		"summary.md":         {Name: "summary.md", Content: []byte("# s\n")},
 	}
+	names := []string{"../../etc/cron.d/x", "actions.log", "/abs.json", "dir/summary.md", "summary.md"}
+	load := func(n string) (*db.ASMArtifact, error) { return arts[n], nil }
 	var buf bytes.Buffer
-	if err := writeASMZip(&buf, arts, time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)); err != nil {
+	if err := writeASMZip(&buf, names, load, time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)); err != nil {
 		t.Fatal(err)
 	}
 	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
