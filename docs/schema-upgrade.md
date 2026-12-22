@@ -1117,9 +1117,11 @@ bounds and non-retained values", owner decision of 2026-12-22).
 - **Why.** A host the guard did not prove owned (a candidate, `ownership: "unverified"` in `assets.json`) had no
   durable row. It is now stored at finalize as unverified metadata only, apart from the verified inventory of `5015`:
   host, resolved addresses (at most 64), third-party and external-hosting classification, source, run and time.
-  `ownership` `unverified` and `basis` `inferred` are fixed by CHECK, and every address is a string of 2 to 45
-  lower-case hex digits, colons and dots, by CHECK; no column holds a banner, an issuer, certificate
-  text, a secret or a digest of one. A candidate row is never presence, coverage or evidence for a removal, a
+  `ownership` `unverified` and `basis` `inferred` are fixed by CHECK, and a CHECK limits every address to a short
+  string (2 to 45 characters) of lower-case hex digits, colons and dots. That CHECK does not prove an address
+  (hex-only text passes it); address validity, and with it the exclusion of banners and digests, is enforced by the `netip`
+  validation in `db.prepareASMCandidates`. No column is meant for a banner, an issuer, certificate text, a secret or a
+  digest of one. A candidate row is never presence, coverage or evidence for a removal, a
   resolution or the scope, and never plans a probe.
 - **Bounds.** At most 2,000 candidates per run, and 20,000 candidate observations and 20,000 candidate assets per
   schedule: fixed counts, independent of `retention_runs`. Selection is deterministic: the candidates the baseline

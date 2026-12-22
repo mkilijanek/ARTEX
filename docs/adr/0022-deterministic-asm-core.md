@@ -170,7 +170,9 @@ of the `assets.json` producer; this section does not switch it.
   is stored in its own tables (`asm_candidate_assets`, `asm_candidate_observations`; migration 5025), never in
   `asm_assets` or `asm_observations`. A row holds the host, its resolved addresses, the third-party and
   external-hosting classification, the source, the run and the time, with basis `inferred` and ownership `unverified`
-  fixed by CHECK; an address is a bounded string of hex digits, `:` and `.`, by CHECK. It holds no banner, issuer, certificate text, secret or digest of one. It is not qualifying evidence:
+  fixed by CHECK. A CHECK limits each address to a short string of hex digits, `:` and `.`; address validity, and with
+  it the exclusion of banners and digests, is enforced by the `netip` validation in `db.prepareASMCandidates`. No
+  column is meant for a banner, issuer, certificate text, secret or digest of one. It is not qualifying evidence:
   no presence, removal, resolution, coverage entry or scope expansion follows from it, and it never plans a probe.
   Membership of an owned IP range alone is not evidence either.
 - **Bounds.** At most 2,000 candidate records per run (`asm.MaxCandidatesPerRun`). Per schedule, at most 20,000

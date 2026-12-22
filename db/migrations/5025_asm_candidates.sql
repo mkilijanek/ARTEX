@@ -12,9 +12,10 @@
 --
 -- asm_candidate_assets: one row per candidate host of a schedule (the asm.AssetKey digest over the schedule id).
 -- first_seen and last_seen only move outwards. asm_candidate_observations: what one run stored about one candidate, at
--- most one row per (run, asset). addrs is a JSON array of at most 64 addresses, each a string of 2 to 45 lower-case hex
--- digits, colons and dots (the canonical text form of an IPv4 or IPv6 address), by CHECK, so it can hold no banner,
--- issuer or other text. asm_candidate_runs: the notice of each
+-- most one row per (run, asset). addrs is a JSON array of at most 64 addresses. The CHECK limits each element to a short
+-- string (2 to 45 characters) of lower-case hex digits, colons and dots; it does not prove the element is an address
+-- (hex-only text passes it). Address validity, and with it the exclusion of banners and digests, is enforced by the
+-- netip validation of the write path (db.prepareASMCandidates). asm_candidate_runs: the notice of each
 -- run that stored its candidates: how many it offered, recorded, left out by the per-run cap (truncated) or could not
 -- store (unstorable), and whether the record was refused (the candidates its baseline references did not fit under the
 -- cap); recorded is at most 2000, the per-run cap. A run without a notice has unknown candidates.

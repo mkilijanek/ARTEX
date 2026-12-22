@@ -68,7 +68,7 @@ var migrationPins = []migrationPin{
 	{"5022_asm_api_parameter_observation_index_order.sql", "ff86a32a59d303bc52239dd08e46db7355dc8db95a0736dbd9aea954ef004f65", "yes", ""},
 	{"5023_asm_observation_source_key.sql", "dc81453140f94f8edff51900398cce3b45476ab5d5ea03ad96b4da018922d503", "yes", ""},
 	{"5024_asm_api_response_declarations.sql", "e6bc5d3da91aa681519d564af51dfa28b99d454cc7429b70f921ad9ad972295e", "yes", ""},
-	{"5025_asm_candidates.sql", "fdb68c9a464320e2359117278d0af2010591d18cf055ac90e78bd88509fd0d90", "yes", ""},
+	{"5025_asm_candidates.sql", "71efca121bfdcf2f1b13d014b5e2875cbc93d661160e278abe3981b3c1065e99", "yes", ""},
 }
 
 var migrationDowngradeRE = regexp.MustCompile(`^-- downgrade-safe: (yes|no): \S.*$`)
