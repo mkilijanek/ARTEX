@@ -27,7 +27,7 @@ out=$(mktemp)
 trap 'rm -f "$out"; if [ -n "$tmp_venv" ]; then rm -rf "$tmp_venv"; fi' EXIT
 
 python3 -m venv "$venv"
-"$venv/bin/python" -m pip install --require-hashes --no-input -r scripts/detect/requirements.txt
+"$venv/bin/python" -m pip install --require-hashes --only-binary :all: --no-input -r scripts/detect/requirements.txt
 "$venv/bin/python" -m pip check
 "$venv/bin/python" --version
 
