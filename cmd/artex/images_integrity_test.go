@@ -94,11 +94,11 @@ func TestRootDockerfileVerifiesArchivesBeforeUnpacking(t *testing.T) {
 
 	argRef := `"\$([A-Z0-9_]+_SHA256_(?:AMD64|ARM64))"`
 	calls := map[string]*regexp.Regexp{
-		"tar_fetch": regexp.MustCompile(`(?:^|;\s+)tar_fetch "[^"]*(?:"[^"]*")*[^;]*? ([a-z]+) ` + argRef + ` ` + argRef + `;`),
-		"pd_fetch":  regexp.MustCompile(`(?:^|;\s+)pd_fetch [a-z/]+ "\$[A-Z_]+" ([a-z]+) ` + argRef + ` ` + argRef + `;`),
+		"tar_fetch": regexp.MustCompile(`(?:^|\s)tar_fetch "[^"]*(?:"[^"]*")*[^;]*? ([a-z]+) ` + argRef + ` ` + argRef + `;`),
+		"pd_fetch":  regexp.MustCompile(`(?:^|\s)pd_fetch [a-z/]+ "\$[A-Z_]+" ([a-z]+) ` + argRef + ` ` + argRef + `;`),
 	}
 	for name, re := range calls {
-		all := regexp.MustCompile(`(?:^|;\s+)` + name + ` [^;]*;`).FindAllString(run, -1)
+		all := regexp.MustCompile(`(?:^|\s)` + name + ` [^;]*;`).FindAllString(run, -1)
 		n := 0
 		for _, c := range all {
 			if strings.Contains(c, "()") {
