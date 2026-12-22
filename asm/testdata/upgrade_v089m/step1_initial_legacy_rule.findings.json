@@ -1,0 +1,38 @@
+[
+  {
+    "id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "asset": "www.example.com",
+    "severity": "high",
+    "title": "Admin console exposed",
+    "evidence": "synthetic evidence",
+    "cve": [],
+    "kev": false,
+    "status": "new",
+    "recommendation": "synthetic recommendation",
+    "ticket_summary": "Admin console exposed"
+  },
+  {
+    "id": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "asset": "www.example.com",
+    "severity": "medium",
+    "title": "Weak TLS configuration",
+    "evidence": "synthetic evidence",
+    "cve": [],
+    "kev": false,
+    "status": "new",
+    "recommendation": "synthetic recommendation",
+    "ticket_summary": "Weak TLS configuration"
+  },
+  {
+    "id": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+    "asset": "mail.example.com",
+    "severity": "low",
+    "title": "Open relay check",
+    "evidence": "synthetic evidence",
+    "cve": [],
+    "kev": false,
+    "status": "new",
+    "recommendation": "synthetic recommendation",
+    "ticket_summary": "Open relay check"
+  }
+]

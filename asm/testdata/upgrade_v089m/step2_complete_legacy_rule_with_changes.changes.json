@@ -1,0 +1,87 @@
+{
+  "initial": false,
+  "complete": true,
+  "removal_after_runs": 2,
+  "new_assets": [
+    "new.example.com"
+  ],
+  "removed_assets": [],
+  "pending_removal": [
+    {
+      "asset": "old.example.com",
+      "missed_runs": 1
+    }
+  ],
+  "ownership_changes": [],
+  "opened_ports": [
+    {
+      "asset": "www.example.com",
+      "port": 80,
+      "proto": "tcp"
+    }
+  ],
+  "closed_ports": [
+    {
+      "asset": "www.example.com",
+      "port": 443,
+      "proto": "tcp"
+    }
+  ],
+  "version_changes": [
+    {
+      "asset": "www.example.com",
+      "port": 22,
+      "proto": "tcp",
+      "from_service": "ssh",
+      "to_service": "ssh",
+      "from_version": "OpenSSH_9.6",
+      "to_version": "OpenSSH_9.7"
+    }
+  ],
+  "certificate_changes": [
+    {
+      "asset": "www.example.com",
+      "field": "fingerprint",
+      "from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "to": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ],
+  "new_findings": [
+    {
+      "id": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+      "asset": "new.example.com",
+      "severity": "critical",
+      "title": "Default credentials"
+    }
+  ],
+  "existing_findings": [
+    {
+      "id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "asset": "www.example.com",
+      "severity": "high",
+      "title": "Admin console exposed"
+    },
+    {
+      "id": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+      "asset": "mail.example.com",
+      "severity": "low",
+      "title": "Open relay check"
+    }
+  ],
+  "resolved_findings": [
+    {
+      "id": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "asset": "www.example.com",
+      "severity": "medium",
+      "title": "Weak TLS configuration"
+    }
+  ],
+  "shadow_it_candidates": [
+    "api.example.com",
+    "mail.example.com",
+    "new.example.com"
+  ],
+  "possibly_decommissioned": [
+    "decom.example.com"
+  ]
+}

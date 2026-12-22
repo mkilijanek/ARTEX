@@ -1,0 +1,503 @@
+{
+ "steps": [
+  {
+   "name": "initial_legacy_rule",
+   "now": "2026-02-02T03:00:00Z",
+   "complete": true,
+   "coverage_version": 0,
+   "assets": [
+    {
+     "host": "www.example.com",
+     "ips": [
+      "192.0.2.10",
+      "2001:db8::10"
+     ],
+     "ownership": "owned",
+     "ports": [
+      {
+       "port": 22,
+       "proto": "tcp",
+       "service": "ssh",
+       "version": "OpenSSH_9.6"
+      },
+      {
+       "port": 443,
+       "proto": "tcp",
+       "service": "https"
+      }
+     ],
+     "first_seen": "2026-02-02T02:50:00Z",
+     "last_seen": "2026-02-02T02:50:00Z",
+     "tls": {
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "issuer": "CN=Example CA",
+      "subject": "CN=www.example.com",
+      "sans": [
+       "www.example.com"
+      ],
+      "not_after": "2027-01-01T00:00:00Z",
+      "protocols": [
+       "TLS1.2",
+       "TLS1.3"
+      ],
+      "ciphers": [
+       "TLS1.2 TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+       "TLS1.3 TLS_AES_128_GCM_SHA256"
+      ]
+     },
+     "http": {
+      "status": 200,
+      "title": "Home",
+      "server": "nginx",
+      "headers": {
+       "x-frame-options": "DENY"
+      },
+      "redirects": [
+       "https://www.example.com/"
+      ]
+     }
+    },
+    {
+     "host": "api.example.com",
+     "ips": [
+      "192.0.2.20"
+     ],
+     "ownership": "owned",
+     "ports": [],
+     "first_seen": "2026-02-02T02:50:00Z",
+     "last_seen": "2026-02-02T02:50:00Z"
+    },
+    {
+     "host": "cdn.example.net",
+     "ips": [
+      "198.51.100.7"
+     ],
+     "ownership": "unverified",
+     "ports": [],
+     "first_seen": "2026-02-02T02:50:00Z",
+     "last_seen": "2026-02-02T02:50:00Z",
+     "third_party": true
+    },
+    {
+     "host": "old.example.com",
+     "ips": [
+      "192.0.2.90"
+     ],
+     "ownership": "owned",
+     "ports": [],
+     "first_seen": "2026-02-02T02:50:00Z",
+     "last_seen": "2026-02-02T02:50:00Z"
+    },
+    {
+     "host": "mail.example.com",
+     "ips": [
+      "192.0.2.25",
+      "2001:db8::25"
+     ],
+     "ownership": "owned",
+     "ports": [
+      {
+       "port": 25,
+       "proto": "tcp",
+       "service": "smtp",
+       "version": "Postfix"
+      }
+     ],
+     "first_seen": "2026-02-02T02:50:00Z",
+     "last_seen": "2026-02-02T02:50:00Z"
+    }
+   ],
+   "findings": [
+    {
+     "id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+     "asset": "www.example.com",
+     "severity": "high",
+     "title": "Admin console exposed",
+     "evidence": "synthetic evidence",
+     "cve": [],
+     "kev": false,
+     "status": "new",
+     "recommendation": "synthetic recommendation",
+     "ticket_summary": "Admin console exposed"
+    },
+    {
+     "id": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+     "asset": "www.example.com",
+     "severity": "medium",
+     "title": "Weak TLS configuration",
+     "evidence": "synthetic evidence",
+     "cve": [],
+     "kev": false,
+     "status": "new",
+     "recommendation": "synthetic recommendation",
+     "ticket_summary": "Weak TLS configuration"
+    },
+    {
+     "id": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+     "asset": "mail.example.com",
+     "severity": "low",
+     "title": "Open relay check",
+     "evidence": "synthetic evidence",
+     "cve": [],
+     "kev": false,
+     "status": "new",
+     "recommendation": "synthetic recommendation",
+     "ticket_summary": "Open relay check"
+    }
+   ]
+  },
+  {
+   "name": "complete_legacy_rule_with_changes",
+   "now": "2026-02-09T03:00:00Z",
+   "complete": true,
+   "coverage_version": 0,
+   "inventory": [
+    "www.example.com",
+    "decom.example.com",
+    "198.51.100.7"
+   ],
+   "assets": [
+    {
+     "host": "www.example.com",
+     "ips": [
+      "192.0.2.10",
+      "2001:db8::10"
+     ],
+     "ownership": "owned",
+     "ports": [
+      {
+       "port": 22,
+       "proto": "tcp",
+       "service": "ssh",
+       "version": "OpenSSH_9.7"
+      },
+      {
+       "port": 80,
+       "proto": "tcp",
+       "service": "http",
+       "version": "nginx"
+      }
+     ],
+     "first_seen": "2026-02-09T02:50:00Z",
+     "last_seen": "2026-02-09T02:50:00Z",
+     "tls": {
+      "fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "issuer": "CN=Example CA",
+      "subject": "CN=www.example.com",
+      "sans": [
+       "www.example.com"
+      ],
+      "not_after": "2027-01-01T00:00:00Z",
+      "protocols": [
+       "TLS1.2",
+       "TLS1.3"
+      ],
+      "ciphers": [
+       "TLS1.2 TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+       "TLS1.3 TLS_AES_128_GCM_SHA256"
+      ]
+     },
+     "http": {
+      "status": 200,
+      "title": "Home",
+      "server": "nginx",
+      "headers": {
+       "x-frame-options": "DENY"
+      },
+      "redirects": [
+       "https://www.example.com/"
+      ]
+     }
+    },
+    {
+     "host": "api.example.com",
+     "ips": [
+      "192.0.2.20"
+     ],
+     "ownership": "owned",
+     "ports": [],
+     "first_seen": "2026-02-09T02:50:00Z",
+     "last_seen": "2026-02-09T02:50:00Z"
+    },
+    {
+     "host": "cdn.example.net",
+     "ips": [
+      "198.51.100.7"
+     ],
+     "ownership": "unverified",
+     "ports": [],
+     "first_seen": "2026-02-09T02:50:00Z",
+     "last_seen": "2026-02-09T02:50:00Z",
+     "third_party": true
+    },
+    {
+     "host": "mail.example.com",
+     "ips": [
+      "192.0.2.25",
+      "2001:db8::25"
+     ],
+     "ownership": "owned",
+     "ports": [
+      {
+       "port": 25,
+       "proto": "tcp",
+       "service": "smtp",
+       "version": "Postfix"
+      }
+     ],
+     "first_seen": "2026-02-09T02:50:00Z",
+     "last_seen": "2026-02-09T02:50:00Z"
+    },
+    {
+     "host": "new.example.com",
+     "ips": [
+      "192.0.2.30"
+     ],
+     "ownership": "owned",
+     "ports": [],
+     "first_seen": "2026-02-09T02:50:00Z",
+     "last_seen": "2026-02-09T02:50:00Z"
+    }
+   ],
+   "findings": [
+    {
+     "id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+     "asset": "www.example.com",
+     "severity": "high",
+     "title": "Admin console exposed",
+     "evidence": "synthetic evidence",
+     "cve": [],
+     "kev": false,
+     "status": "new",
+     "recommendation": "synthetic recommendation",
+     "ticket_summary": "Admin console exposed"
+    },
+    {
+     "id": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+     "asset": "mail.example.com",
+     "severity": "low",
+     "title": "Open relay check",
+     "evidence": "synthetic evidence",
+     "cve": [],
+     "kev": false,
+     "status": "new",
+     "recommendation": "synthetic recommendation",
+     "ticket_summary": "Open relay check"
+    },
+    {
+     "id": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+     "asset": "new.example.com",
+     "severity": "critical",
+     "title": "Default credentials",
+     "evidence": "synthetic evidence",
+     "cve": [],
+     "kev": false,
+     "status": "new",
+     "recommendation": "synthetic recommendation",
+     "ticket_summary": "Default credentials"
+    }
+   ]
+  },
+  {
+   "name": "complete_with_coverage",
+   "now": "2026-02-16T03:00:00Z",
+   "complete": true,
+   "coverage_version": 1,
+   "coverage": [
+    {
+     "check": "dns_resolve",
+     "target": "old.example.com",
+     "outcome": "empty",
+     "detail": "NXDOMAIN"
+    },
+    {
+     "check": "dns_resolve",
+     "target": "mail.example.com",
+     "outcome": "failed",
+     "detail": "F"
+    },
+    {
+     "check": "port_scan",
+     "target": "www.example.com",
+     "outcome": "ok"
+    }
+   ],
+   "scanned_ports": {
+    "www.example.com": [
+     22,
+     80,
+     443
+    ]
+   },
+   "assets": [
+    {
+     "host": "www.example.com",
+     "ips": [
+      "192.0.2.10",
+      "2001:db8::10"
+     ],
+     "ownership": "owned",
+     "ports": [
+      {
+       "port": 22,
+       "proto": "tcp",
+       "service": "ssh",
+       "version": "OpenSSH_9.7"
+      }
+     ],
+     "first_seen": "2026-02-16T02:50:00Z",
+     "last_seen": "2026-02-16T02:50:00Z",
+     "tls": {
+      "fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "issuer": "CN=Example CA",
+      "subject": "CN=www.example.com",
+      "sans": [
+       "www.example.com"
+      ],
+      "not_after": "2027-01-01T00:00:00Z",
+      "protocols": [
+       "TLS1.2",
+       "TLS1.3"
+      ],
+      "ciphers": [
+       "TLS1.2 TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+       "TLS1.3 TLS_AES_128_GCM_SHA256"
+      ]
+     },
+     "http": {
+      "status": 200,
+      "title": "Home",
+      "server": "nginx",
+      "headers": {
+       "x-frame-options": "DENY"
+      },
+      "redirects": [
+       "https://www.example.com/"
+      ]
+     }
+    },
+    {
+     "host": "cdn.example.net",
+     "ips": [
+      "198.51.100.7"
+     ],
+     "ownership": "unverified",
+     "ports": [],
+     "first_seen": "2026-02-16T02:50:00Z",
+     "last_seen": "2026-02-16T02:50:00Z",
+     "third_party": true
+    },
+    {
+     "host": "new.example.com",
+     "ips": [
+      "192.0.2.30"
+     ],
+     "ownership": "owned",
+     "ports": [],
+     "first_seen": "2026-02-16T02:50:00Z",
+     "last_seen": "2026-02-16T02:50:00Z"
+    }
+   ],
+   "findings": [
+    {
+     "id": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+     "asset": "new.example.com",
+     "severity": "critical",
+     "title": "Default credentials",
+     "evidence": "synthetic evidence",
+     "cve": [],
+     "kev": false,
+     "status": "new",
+     "recommendation": "synthetic recommendation",
+     "ticket_summary": "Default credentials"
+    }
+   ]
+  },
+  {
+   "name": "partial_with_coverage",
+   "now": "2026-02-23T03:00:00Z",
+   "complete": false,
+   "coverage_version": 1,
+   "coverage": [
+    {
+     "check": "dns_resolve",
+     "target": "api.example.com",
+     "outcome": "empty",
+     "detail": "NXDOMAIN"
+    }
+   ],
+   "assets": [
+    {
+     "host": "www.example.com",
+     "ips": [
+      "192.0.2.10",
+      "2001:db8::10"
+     ],
+     "ownership": "owned",
+     "ports": [
+      {
+       "port": 22,
+       "proto": "tcp",
+       "service": "ssh",
+       "version": "OpenSSH_9.7"
+      }
+     ],
+     "first_seen": "2026-02-23T02:50:00Z",
+     "last_seen": "2026-02-23T02:50:00Z",
+     "tls": {
+      "fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "issuer": "CN=Example CA",
+      "subject": "CN=www.example.com",
+      "sans": [
+       "www.example.com"
+      ],
+      "not_after": "2027-01-01T00:00:00Z",
+      "protocols": [
+       "TLS1.2",
+       "TLS1.3"
+      ],
+      "ciphers": [
+       "TLS1.2 TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+       "TLS1.3 TLS_AES_128_GCM_SHA256"
+      ]
+     },
+     "http": {
+      "status": 200,
+      "title": "Home",
+      "server": "nginx",
+      "headers": {
+       "x-frame-options": "DENY"
+      },
+      "redirects": [
+       "https://www.example.com/"
+      ]
+     }
+    },
+    {
+     "host": "new.example.com",
+     "ips": [
+      "192.0.2.30"
+     ],
+     "ownership": "owned",
+     "ports": [],
+     "first_seen": "2026-02-23T02:50:00Z",
+     "last_seen": "2026-02-23T02:50:00Z"
+    }
+   ],
+   "findings": [
+    {
+     "id": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+     "asset": "new.example.com",
+     "severity": "critical",
+     "title": "Default credentials",
+     "evidence": "synthetic evidence",
+     "cve": [],
+     "kev": false,
+     "status": "new",
+     "recommendation": "synthetic recommendation",
+     "ticket_summary": "Default credentials"
+    }
+   ]
+  }
+ ]
+}

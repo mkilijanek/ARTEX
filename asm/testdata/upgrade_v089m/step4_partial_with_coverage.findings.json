@@ -1,0 +1,38 @@
+[
+  {
+    "id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "asset": "www.example.com",
+    "severity": "high",
+    "title": "Admin console exposed",
+    "evidence": "synthetic evidence",
+    "cve": [],
+    "kev": false,
+    "status": "existing",
+    "recommendation": "synthetic recommendation",
+    "ticket_summary": "Admin console exposed"
+  },
+  {
+    "id": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+    "asset": "mail.example.com",
+    "severity": "low",
+    "title": "Open relay check",
+    "evidence": "synthetic evidence",
+    "cve": [],
+    "kev": false,
+    "status": "existing",
+    "recommendation": "synthetic recommendation",
+    "ticket_summary": "Open relay check"
+  },
+  {
+    "id": "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+    "asset": "new.example.com",
+    "severity": "critical",
+    "title": "Default credentials",
+    "evidence": "synthetic evidence",
+    "cve": [],
+    "kev": false,
+    "status": "existing",
+    "recommendation": "synthetic recommendation",
+    "ticket_summary": "Default credentials"
+  }
+]
