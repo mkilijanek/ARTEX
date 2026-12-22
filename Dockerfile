@@ -83,7 +83,7 @@ ARG FFUF_VERSION=v2.3.0
 ARG DALFOX_VERSION=v3.2.4
 # vulnx is ProjectDiscovery's vulnerability-intelligence CLI, the successor of cvemap
 # (the cvemap repository was renamed; the binary is `vulnx`).
-ARG VULNX_VERSION=v2.1.0
+ARG VULNX_VERSION=v2.1.2
 ARG SQLMAP_VERSION=1.10.11
 RUN set -eux; \
     base="https://github.com"; \
