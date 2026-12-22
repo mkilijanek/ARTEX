@@ -98,6 +98,11 @@ type Asset struct {
 	// output of a single source is unchanged; a consumer that ignores it
 	// keeps working.
 	Conflicts []FieldConflict `json:"conflicts,omitempty"`
+	// NotRetained names the fields of the asset the durable model does not
+	// store (NotRetainedVersion, NotRetainedIssuer; ADR 0022 C7): their value
+	// is unknown, not absent. Diff reports no change of a marked field.
+	// Omitted while empty, so the output of the run's buffer is unchanged.
+	NotRetained []string `json:"not_retained,omitempty"`
 }
 
 // MaxConflictCandidates bounds FieldConflict.Candidates.
