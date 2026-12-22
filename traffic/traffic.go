@@ -691,6 +691,17 @@ func sanitize(s string) string {
 // They are never host trees, whatever a host happens to be called.
 var storeDirs = []string{"_index", "_blobs", "_ca", "_delete_staging"}
 
+// isStoreDirName reports whether name is one of the store's own directories,
+// ignoring case because the filesystem may.
+func isStoreDirName(name string) bool {
+	for _, reserved := range storeDirs {
+		if strings.EqualFold(name, reserved) {
+			return true
+		}
+	}
+	return false
+}
+
 // legacyHostDir maps a host to the directory the pre-SQLite layout used for it.
 // A host is request-controlled (API input or a recorded Host value), and the
 // directory it names is later renamed away and removed, so the result must be a
@@ -705,10 +716,8 @@ func (t *Traffic) legacyHostDir(host string) (dir string, ok bool) {
 	if name == "." || name == ".." {
 		return "", false
 	}
-	for _, reserved := range storeDirs {
-		if strings.EqualFold(name, reserved) {
-			return "", false
-		}
+	if isStoreDirName(name) {
+		return "", false
 	}
 	root := filepath.Clean(t.dir)
 	dir = filepath.Join(root, name)
@@ -1322,6 +1331,9 @@ func (t *Traffic) stageTreesForArchive(dirs, hosts []string, archiveID, taskID i
 	if err := os.MkdirAll(parent, 0o700); err != nil {
 		return "", nil, fmt.Errorf("create traffic staging directory: %w", err)
 	}
+	if err := requireRealDir(parent); err != nil {
+		return "", nil, err
+	}
 	if stageDir, err = os.MkdirTemp(parent, "hosts-"); err != nil {
 		return "", nil, fmt.Errorf("create traffic staging directory: %w", err)
 	}
@@ -1527,6 +1539,11 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 	parent := filepath.Join(t.dir, "_delete_staging")
+	if err := requireRealDir(parent); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
 	entries, err := os.ReadDir(parent)
 	if os.IsNotExist(err) {
 		return nil
@@ -1534,6 +1551,7 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 	if err != nil {
 		return err
 	}
+	root := filepath.Clean(t.dir)
 	var errs []error
 	needsGC := false
 	for _, entry := range entries {
@@ -1562,7 +1580,8 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 		}
 		moves := make([]stagedTrafficPath, 0, len(journal.Moves))
 		for _, move := range journal.Moves {
-			if !pathWithin(t.dir, move.Source) || !pathWithin(stageDir, move.Staged) {
+			if !isDirectChild(root, move.Source) || !isDirectChild(stageDir, move.Staged) ||
+				isStoreDirName(filepath.Base(move.Source)) || isStoreDirName(filepath.Base(move.Staged)) {
 				errs = append(errs, fmt.Errorf("traffic staging journal contains an out-of-bounds path: %s", stageDir))
 				moves = nil
 				break
@@ -1648,17 +1667,53 @@ func (t *Traffic) deleteArchivedHosts(hosts []string) error {
 	return tx.Commit()
 }
 
-func pathWithin(root, candidate string) bool {
-	rootAbs, err := filepath.Abs(root)
-	if err != nil {
+// isDirectChild reports whether candidate is exactly dir/<name>: already clean
+// and one component below dir, the only shape stageTreesForArchive writes. A
+// journal on disk is input, and anything looser (a ".." that follows a symlink is
+// resolved by the kernel against the link's target, not lexically; a nested or
+// unclean path) is refused instead of being interpreted. The candidate itself may
+// be a symlink: it is renamed as a link, never followed. A journal written under
+// one spelling of the data directory (relative) and read under another
+// (absolute) is the same directory, so dir may also be matched by its absolute
+// form, but only when neither spelling contains "..".
+func isDirectChild(dir, candidate string) bool {
+	if strings.ContainsRune(candidate, 0) || filepath.Clean(candidate) != candidate || candidate == dir {
 		return false
 	}
-	candidateAbs, err := filepath.Abs(candidate)
-	if err != nil {
+	if base := filepath.Base(candidate); base == "." || base == ".." {
 		return false
 	}
-	relative, err := filepath.Rel(rootAbs, candidateAbs)
-	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
+	parent := filepath.Dir(candidate)
+	return parent == dir || sameDirSpelling(parent, dir)
+}
+
+// sameDirSpelling compares two lexically clean paths by their absolute form. It
+// resolves no symlinks and gives up on any path with a ".." element, whose
+// meaning depends on the filesystem rather than on the text.
+func sameDirSpelling(a, b string) bool {
+	for _, p := range []string{a, b} {
+		for _, elem := range strings.Split(p, string(filepath.Separator)) {
+			if elem == ".." {
+				return false
+			}
+		}
+	}
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	return errA == nil && errB == nil && absA == absB
+}
+
+// requireRealDir fails unless path is itself a directory and not a symlink to
+// one, so the store never reads from, deletes in or stages into another tree.
+func requireRealDir(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("inspect traffic staging directory: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("traffic staging directory %s is not a directory", path)
+	}
+	return nil
 }
 
 // Rollback discards the staged deletion, leaving the traffic store untouched.
