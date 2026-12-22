@@ -92,13 +92,30 @@ func TestMigrationASMCandidatesTablesAndChecks(t *testing.T) {
 	for name, q := range map[string]string{
 		"an observation in another schedule's run": `INSERT INTO asm_candidate_observations(schedule_id, run_id, asset_key, source, addrs, observed_at)
 SELECT $2, run_id, asset_key, source, addrs, observed_at FROM asm_candidate_observations WHERE schedule_id = $1`,
-		"an unlinked key": `UPDATE asm_candidate_observations SET asset_key = repeat('f', 64) WHERE schedule_id = $1`,
-		"a bad key":       `UPDATE asm_candidate_assets SET asset_key = 'x' WHERE schedule_id = $1`,
-		"seen inverted":   `UPDATE asm_candidate_assets SET first_seen = last_seen + interval '1 hour' WHERE schedule_id = $1`,
+		"an unlinked key":         `UPDATE asm_candidate_observations SET asset_key = repeat('f', 64) WHERE schedule_id = $1`,
+		"a bad key":               `UPDATE asm_candidate_assets SET asset_key = 'x' WHERE schedule_id = $1`,
+		"a banner as an address":  `UPDATE asm_candidate_observations SET addrs = '["SSH-2.0-OpenSSH_9.6"]'::jsonb WHERE schedule_id = $1`,
+		"an issuer as an address": `UPDATE asm_candidate_observations SET addrs = '["CN=Synthetic CA"]'::jsonb WHERE schedule_id = $1`,
+		"a number as an address":  `UPDATE asm_candidate_observations SET addrs = '[1]'::jsonb WHERE schedule_id = $1`,
+		"an object as an address": `UPDATE asm_candidate_observations SET addrs = '[{"a":"192.0.2.1"}]'::jsonb WHERE schedule_id = $1`,
+		"an over-long address":    `UPDATE asm_candidate_observations SET addrs = jsonb_build_array(repeat('a', 46)) WHERE schedule_id = $1`,
+		"seen inverted":           `UPDATE asm_candidate_assets SET first_seen = last_seen + interval '1 hour' WHERE schedule_id = $1`,
 	} {
-		if _, err := d.Exec(q, sid, other); err == nil {
-			t.Errorf("%s was accepted", name)
+		args := []any{sid}
+		if strings.Contains(q, "$2") {
+			args = append(args, other)
 		}
+		if _, err := d.Exec(q, args...); err == nil {
+			t.Errorf("%s was accepted", name)
+		} else if strings.Contains(err.Error(), "argument") {
+			t.Errorf("%s: the statement itself is wrong: %v", name, err)
+		}
+	}
+	if _, err := d.Exec(`UPDATE asm_candidate_observations SET addrs = '["192.0.2.1", "2001:db8::1", "::ffff:c000:201"]'::jsonb WHERE schedule_id = $1`, sid); err != nil {
+		t.Errorf("addresses were refused: %v", err)
+	}
+	if n := asmCandCount(t, d, `SELECT count(*) FROM pg_indexes WHERE indexname = 'asm_candidate_runs_run_idx'`); n != 0 {
+		t.Error("the redundant index asm_candidate_runs_run_idx exists: the primary key on run_id covers it")
 	}
 	if _, err := d.Exec(`INSERT INTO asm_candidate_runs(run_id, schedule_id, offered, recorded) VALUES ($1, $2, 0, 0)`, asmCandTestRun(t, d, sid, ASMRunRunning), other); err == nil {
 		t.Error("a notice for a run of another schedule was accepted")

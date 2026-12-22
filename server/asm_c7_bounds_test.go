@@ -97,8 +97,8 @@ func TestASMFinalizeStoresCandidatesAsUnverifiedMetadata(t *testing.T) {
 	if !ok || pc.Ownership != asm.OwnershipUnverified || len(pc.Ports) != 0 || pc.TLS != nil || pc.HTTP != nil || !slices.Equal(pc.IPs, cands[0].IPs) {
 		t.Errorf("projected candidate %+v (found %v)", pc, ok)
 	}
-	if _, ok := asmSwitchFind(p.Assets, "192.0.2.21"); ok || !p.CandidatesComplete {
-		t.Errorf("projection: literal present %v, candidates complete %v", ok, p.CandidatesComplete)
+	if _, ok := asmSwitchFind(p.Assets, "192.0.2.21"); ok || p.CandidatesUnknown {
+		t.Errorf("projection: literal present %v, candidates unknown %v", ok, p.CandidatesUnknown)
 	}
 	// assets.json is still the buffer's: the candidate and the literal are there as before.
 	doc := a.artifact(&db.ASMRun{ID: a.run}, "assets.json")
@@ -133,7 +133,11 @@ func TestASMFinalizeCandidateCapIsExplicit(t *testing.T) {
 		byKey := slices.Clone(hosts)
 		slices.SortFunc(byKey, func(x, y string) int { return strings.Compare(key(a, x), key(a, y)) })
 		ref := byKey[2] // the largest key: key order alone would drop it
-		asmBaselineRun(t, a, []asm.Asset{{Host: ref, IPs: []string{"192.0.2.250"}, Ownership: asm.OwnershipUnverified, FirstSeen: a.clock.Now(), LastSeen: a.clock.Now()}})
+		// stale is a baseline candidate the run does not record: a truncated record keeps every baseline reference, so
+		// its absence is known and counts as a miss, as on the buffer path.
+		base := []asm.Asset{{Host: ref, IPs: []string{"192.0.2.250"}, Ownership: asm.OwnershipUnverified, FirstSeen: a.clock.Now(), LastSeen: a.clock.Now()},
+			{Host: "stale.example.test", IPs: []string{"192.0.2.251"}, Ownership: asm.OwnershipUnverified, FirstSeen: a.clock.Now(), LastSeen: a.clock.Now()}}
+		asmBaselineRun(t, a, base)
 		for _, h := range hosts {
 			a.record(h)
 		}
@@ -163,8 +167,12 @@ func TestASMFinalizeCandidateCapIsExplicit(t *testing.T) {
 			}
 		}
 		p, err := a.s.asmProjectRun(context.Background(), a.sched.ID, a.run)
-		if err != nil || p.CandidatesComplete {
-			t.Errorf("the projection of a truncated run says its candidates are complete (%v)", err)
+		if err != nil || p.CandidatesUnknown {
+			t.Fatalf("the projection of a truncated run says its candidates are unknown (%v): it kept every baseline reference", err)
+		}
+		r := asm.Diff(asm.Snapshot{Assets: base}, asm.Snapshot{Assets: p.Assets}, asm.DiffOptions{Complete: true, Now: a.clock.Now(), CandidatesUnknown: p.CandidatesUnknown})
+		if !slices.Contains(r.Changes.PendingRemoval, asm.PendingRemoval{Asset: "stale.example.test", MissedRuns: 1}) {
+			t.Errorf("the stale baseline candidate of a truncated run is not a miss: pending %v", r.Changes.PendingRemoval)
 		}
 	})
 
@@ -185,6 +193,9 @@ func TestASMFinalizeCandidateCapIsExplicit(t *testing.T) {
 		}
 		if c := a.asmFixture.counters(&db.ASMRun{ID: a.run}); c[asmCtrCandidatesRefused] != 1 {
 			t.Errorf("counters %v", c)
+		}
+		if p, err := a.s.asmProjectRun(context.Background(), a.sched.ID, a.run); err != nil || !p.CandidatesUnknown {
+			t.Errorf("the projection of a refused record does not say its candidates are unknown (%v)", err)
 		}
 		if s := a.artifact(&db.ASMRun{ID: a.run}, "summary.md"); !strings.Contains(s, "refused") {
 			t.Errorf("the summary does not state the refusal:\n%s", s)
@@ -303,12 +314,33 @@ func TestASMProjectionUnknownCandidatesAreNoMiss(t *testing.T) {
 	ctx := context.Background()
 	a.record("www.example.test")
 	p, err := a.s.asmProjectRun(ctx, a.sched.ID, a.run) // not finalized: no candidate record yet
-	if err != nil || p.CandidatesComplete {
-		t.Fatalf("a run without a candidate record: complete %v (%v)", p.CandidatesComplete, err)
+	if err != nil || !p.CandidatesUnknown {
+		t.Fatalf("a run without a candidate record: unknown %v (%v)", p.CandidatesUnknown, err)
 	}
 	base := []asm.Asset{{Host: "cand.example.test", IPs: []string{"192.0.2.200"}, Ownership: asm.OwnershipUnverified, FirstSeen: a.clock.Now(), LastSeen: a.clock.Now()}}
-	r := asm.Diff(asm.Snapshot{Assets: base}, asm.Snapshot{Assets: p.Assets}, asm.DiffOptions{Complete: true, Now: a.clock.Now(), CandidatesUnknown: !p.CandidatesComplete})
+	r := asm.Diff(asm.Snapshot{Assets: base}, asm.Snapshot{Assets: p.Assets}, asm.DiffOptions{Complete: true, Now: a.clock.Now(), CandidatesUnknown: p.CandidatesUnknown})
 	if c, ok := asmSwitchFind(r.Assets, "cand.example.test"); !ok || c.MissedRuns != 0 || len(r.Changes.PendingRemoval) != 0 {
 		t.Errorf("the baseline candidate: %+v (kept %v), pending %v", c, ok, r.Changes.PendingRemoval)
+	}
+}
+
+// Which notices leave the run's baseline candidates unknown: no record, a refused record, or unstorable entries (which
+// can be baseline references). A record that is only truncated kept every baseline reference (asm.SelectCandidates), so
+// a baseline candidate it lacks is a known absence.
+func TestASMCandidatesUnknownRule(t *testing.T) {
+	for name, c := range map[string]struct {
+		n    *db.ASMCandidateNotice
+		want bool
+	}{
+		"no record":       {nil, true},
+		"refused":         {&db.ASMCandidateNotice{Offered: 3, Truncated: 3, Refused: true}, true},
+		"unstorable":      {&db.ASMCandidateNotice{Offered: 3, Recorded: 2, Unstorable: 1}, true},
+		"truncated only":  {&db.ASMCandidateNotice{Offered: 3, Recorded: 2, Truncated: 1}, false},
+		"complete":        {&db.ASMCandidateNotice{Offered: 2, Recorded: 2}, false},
+		"nothing offered": {&db.ASMCandidateNotice{}, false},
+	} {
+		if got := asmCandidatesUnknown(c.n); got != c.want {
+			t.Errorf("%s: unknown %v, want %v", name, got, c.want)
+		}
 	}
 }

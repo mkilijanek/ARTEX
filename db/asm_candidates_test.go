@@ -370,6 +370,60 @@ func TestASMCandidatesPruneOldestUnlinkedHistoryNeverVerified(t *testing.T) {
 	}
 }
 
+// Pruning order and protection: with two unprotected runs of different ages, the older one's observations go first;
+// and the observations of the run being written are kept even when they are older than an unprotected run's.
+func TestASMCandidatesPruneOrderAndCurrentRunProtection(t *testing.T) {
+	d, sid := asmCandTestDB(t, "candprune2")
+	lim := ASMCandidateLimits{PerRun: 3, Observations: 6, Assets: 12}
+	write := func(sid, run int64, prefix string, at time.Time) {
+		t.Helper()
+		if _, err := asmCandRecord(t, d, run, ASMCandidateRecord{Source: "asm_record_asset", Candidates: asmCandTestInputs(prefix, 3, at), Offered: 3}, lim); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runsOf := func(sid int64) []int64 {
+		t.Helper()
+		rows, err := d.Query(`SELECT DISTINCT run_id FROM asm_candidate_observations WHERE schedule_id = $1 ORDER BY run_id`, sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, id)
+		}
+		return out
+	}
+
+	// No complete run: only the run being written is protected. r1 (older) and r2 (newer) are unprotected; writing r3
+	// prunes r1's observations, not r2's.
+	r1 := asmCandTestRun(t, d, sid, ASMRunPartial)
+	write(sid, r1, "a", asmT0)
+	r2 := asmCandTestRun(t, d, sid, ASMRunPartial)
+	write(sid, r2, "b", asmT0.Add(time.Hour))
+	r3 := asmCandTestRun(t, d, sid, ASMRunRunning)
+	write(sid, r3, "c", asmT0.Add(2*time.Hour))
+	if got := runsOf(sid); !slices.Equal(got, []int64{r2, r3}) {
+		t.Errorf("runs with observations %v, want %v: the oldest unprotected run goes first", got, []int64{r2, r3})
+	}
+
+	// The run being written holds the oldest observations: they stay, the unprotected newer ones go.
+	other := apiTestSchedule(t, d, "candprune2-other")
+	o1 := asmCandTestRun(t, d, other, ASMRunPartial)
+	write(other, o1, "d", asmT0.Add(5*time.Hour))
+	o2 := asmCandTestRun(t, d, other, ASMRunPartial)
+	write(other, o2, "e", asmT0.Add(6*time.Hour))
+	cur := asmCandTestRun(t, d, other, ASMRunRunning)
+	write(other, cur, "f", asmT0)
+	if got := runsOf(other); !slices.Equal(got, []int64{o2, cur}) {
+		t.Errorf("runs with observations %v, want %v: the run being written is never pruned", got, []int64{o2, cur})
+	}
+}
+
 // Deleting a run removes its candidate observations and notice; the candidate assets (history) stay until pruned.
 func TestASMCandidatesRunDeleteCascades(t *testing.T) {
 	d, sid := asmCandTestDB(t, "candcascade")

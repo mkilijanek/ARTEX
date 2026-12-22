@@ -97,6 +97,26 @@ func TestSelectCandidatesRefusesWhenBaselineReferencesExceedTheCap(t *testing.T)
 	}
 }
 
+// The boundary: exactly max baseline references and one more candidate fit; the extra one is truncated, every
+// reference is selected, and nothing is refused.
+func TestSelectCandidatesBaselineReferencesAtTheCap(t *testing.T) {
+	var cur, base []Asset
+	for i := range 4 {
+		c := candidate(fmt.Sprintf("b%d.example.test", i))
+		cur, base = append(cur, c), append(base, c)
+	}
+	cur = append(cur, candidate("new.example.test"))
+	got := SelectCandidates(7, cur, base, 4)
+	if got.Refused || got.Truncated != 1 || got.Offered != 5 || len(got.Selected) != 4 {
+		t.Fatalf("selection %+v, want 4 selected, 1 truncated, not refused", got)
+	}
+	for _, a := range got.Selected {
+		if !strings.HasPrefix(a.Host, "b") {
+			t.Errorf("selected %s instead of a baseline reference", a.Host)
+		}
+	}
+}
+
 // Edge cases: no input, duplicate hosts (one record per asset key), a host that has no asset key.
 func TestSelectCandidatesEdgeCases(t *testing.T) {
 	if got := SelectCandidates(7, nil, nil, MaxCandidatesPerRun); got.Offered != 0 || len(got.Selected) != 0 || got.Refused {

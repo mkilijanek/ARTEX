@@ -51,6 +51,7 @@ const (
 var asmSwitchGaps = []asmSwitchGap{
 	{asmGapCandidates, asmSwitchClosed, "C7 decision #386 (1): candidates are unverified metadata in their own tables, stored at finalize"},
 	{asmGapIPLiteral, asmSwitchMismatch, "pending C7 decision #386 (2): owned-IP membership alone is not evidence; its assets.json representation is open"},
+	{asmGapCandidateCoverageCredit, asmSwitchMismatch, "pending C7 decision #386: an ok dns_resolve still resets a baseline candidate's missed_runs (a rule gap of Diff on both paths, asmRuleGaps)"},
 	{"ports[].version: banner text", asmSwitchClosed, "C7 decision #386 (3): not retained, marked, read as unknown"},
 	{"tls.issuer", asmSwitchClosed, "C7 decision #386 (3): not retained, marked, read as unknown"},
 	{"first_seen of a returning asset: the durable first sighting, not the run's record time", asmSwitchClosed,
@@ -325,6 +326,11 @@ func TestASMSwitchGapsCurrentMismatch(t *testing.T) {
 			}
 		}
 	})
+
+	// A rule gap is the same on both paths: asmRuleGaps decides whether it still shows.
+	for _, g := range asmRuleGaps() {
+		seen[g] = true
+	}
 
 	// Every open row is confirmed as a current mismatch and every closed one shows none; the open rows are exactly
 	// asmProjectionBlockers.
