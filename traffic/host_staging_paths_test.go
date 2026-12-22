@@ -1,8 +1,8 @@
 package traffic
 
 import (
-	"fmt"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
