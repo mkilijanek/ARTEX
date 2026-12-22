@@ -426,3 +426,159 @@ func TestRecoverHostDeleteStagesCommittedRemovalDoesNotFollowSymlinks(t *testing
 	}
 	f.assertUntouched(t, before)
 }
+
+// ".." after a symlink is resolved by the kernel against the link's target, not
+// lexically, so a journal path that contains one must be refused outright.
+func TestRecoverHostDeleteStagesRefusesDotDotAfterSymlink(t *testing.T) {
+	t.Run("source", func(t *testing.T) {
+		f := newPathFixture(t)
+		stageDir := f.newStageDir(t, "hosts-dotdot")
+		if err := os.Symlink(filepath.Join(f.outside, "victimdir"), filepath.Join(f.root, "escape")); err != nil {
+			t.Fatal(err)
+		}
+		staged := filepath.Join(stageDir, "0-payload")
+		if err := os.WriteFile(staged, []byte("payload"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeTestJournal(t, stageDir, hostDeleteStageMove{Source: f.root + "/escape/../planted", Staged: staged})
+		before := f.snapshotOutsideRoot(t)
+		if err := f.tr.RecoverHostDeleteStages(nil); err == nil {
+			t.Fatal("recovery accepted a source path with .. after a symlink")
+		}
+		f.assertUntouched(t, before)
+	})
+	t.Run("staged", func(t *testing.T) {
+		f := newPathFixture(t)
+		stageDir := f.newStageDir(t, "hosts-dotdot")
+		if err := os.Symlink(f.outside, filepath.Join(stageDir, "link")); err != nil {
+			t.Fatal(err)
+		}
+		writeTestJournal(t, stageDir, hostDeleteStageMove{Source: filepath.Join(f.root, "stolen"), Staged: stageDir + "/link/../sentinel.txt"})
+		before := f.snapshotOutsideRoot(t)
+		if err := f.tr.RecoverHostDeleteStages(nil); err == nil {
+			t.Fatal("recovery accepted a staged path with .. after a symlink")
+		}
+		f.assertUntouched(t, before)
+		if _, err := os.Lstat(filepath.Join(f.root, "stolen")); !os.IsNotExist(err) {
+			t.Fatalf("a file outside the store was moved into it: %v", err)
+		}
+	})
+}
+
+// Recovery only accepts the shape stageTreesForArchive writes: a direct child of
+// the root and a direct child of the stage directory, both already clean.
+func TestRecoverHostDeleteStagesRefusesPathsThatAreNotDirectChildren(t *testing.T) {
+	cases := map[string]func(f *pathFixture, s string) hostDeleteStageMove{
+		"source nested": func(f *pathFixture, s string) hostDeleteStageMove {
+			return hostDeleteStageMove{Source: filepath.Join(f.root, "a", "b"), Staged: filepath.Join(s, "0-payload")}
+		},
+		"source with dot segment": func(f *pathFixture, s string) hostDeleteStageMove {
+			return hostDeleteStageMove{Source: f.root + "/./planted", Staged: filepath.Join(s, "0-payload")}
+		},
+		"source with trailing slash": func(f *pathFixture, s string) hostDeleteStageMove {
+			return hostDeleteStageMove{Source: f.root + "/planted/", Staged: filepath.Join(s, "0-payload")}
+		},
+		"source is the root": func(f *pathFixture, s string) hostDeleteStageMove {
+			return hostDeleteStageMove{Source: f.root, Staged: filepath.Join(s, "0-payload")}
+		},
+		"staged nested": func(f *pathFixture, s string) hostDeleteStageMove {
+			return hostDeleteStageMove{Source: filepath.Join(f.root, "planted"), Staged: filepath.Join(s, "sub", "0-payload")}
+		},
+		"staged with dot segment": func(f *pathFixture, s string) hostDeleteStageMove {
+			return hostDeleteStageMove{Source: filepath.Join(f.root, "planted"), Staged: s + "/./0-payload"}
+		},
+		"staged is the stage": func(f *pathFixture, s string) hostDeleteStageMove {
+			return hostDeleteStageMove{Source: filepath.Join(f.root, "planted"), Staged: s}
+		},
+	}
+	for name, mk := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newPathFixture(t)
+			stageDir := f.newStageDir(t, "hosts-shape")
+			if err := os.MkdirAll(filepath.Join(stageDir, "sub"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(stageDir, "0-payload"), []byte("payload"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(stageDir, "sub", "0-payload"), []byte("payload"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			writeTestJournal(t, stageDir, mk(f, stageDir))
+			entriesBefore := rootEntries(t, f.root)
+			if err := f.tr.RecoverHostDeleteStages(nil); err == nil {
+				t.Fatal("recovery accepted a path that is not a direct child")
+			}
+			if after := rootEntries(t, f.root); !reflect.DeepEqual(entriesBefore, after) {
+				t.Fatalf("store layout changed by a rejected journal\nbefore: %v\nafter:  %v", entriesBefore, after)
+			}
+		})
+	}
+}
+
+// _delete_staging is a real directory or nothing: when it is a symlink it is not
+// listed, replayed from, deleted through or written into, by recovery or by a
+// normal host delete.
+func TestStagingParentSymlinkIsNeverFollowed(t *testing.T) {
+	linkStaging := func(t *testing.T, f *pathFixture) string {
+		ext := filepath.Join(f.base, "decoy-dir")
+		if err := os.MkdirAll(filepath.Join(ext, "hosts-x"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ext, "hosts-x", "data"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(filepath.Join(f.root, "_delete_staging")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(ext, filepath.Join(f.root, "_delete_staging")); err != nil {
+			t.Fatal(err)
+		}
+		return ext
+	}
+	t.Run("recovery", func(t *testing.T) {
+		f := newPathFixture(t)
+		linkStaging(t, f)
+		s := filepath.Join(f.root, "_delete_staging", "hosts-x")
+		writeTestJournal(t, s, hostDeleteStageMove{Source: filepath.Join(f.root, "stolen"), Staged: filepath.Join(s, "data")})
+		before := f.snapshotOutsideRoot(t)
+		if err := f.tr.RecoverHostDeleteStages(nil); err == nil {
+			t.Fatal("recovery accepted a symlinked staging directory")
+		}
+		f.assertUntouched(t, before)
+		if _, err := os.Lstat(filepath.Join(f.root, "stolen")); !os.IsNotExist(err) {
+			t.Fatalf("a file outside the store was moved into it: %v", err)
+		}
+	})
+	t.Run("recovery of a committed stage", func(t *testing.T) {
+		f := newPathFixture(t)
+		linkStaging(t, f)
+		s := filepath.Join(f.root, "_delete_staging", "hosts-x")
+		raw, err := json.Marshal(hostDeleteStageJournal{Version: 1, ArchiveID: 5, TaskID: 6})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(s, hostDeleteStageJournalName), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		before := f.snapshotOutsideRoot(t)
+		_ = f.tr.RecoverHostDeleteStages(func(int64, int64) (bool, error) { return true, nil })
+		f.assertUntouched(t, before)
+	})
+	t.Run("host delete", func(t *testing.T) {
+		f := newPathFixture(t)
+		linkStaging(t, f)
+		dir := f.mkHostTree(t, "victim.example")
+		before := f.snapshotOutsideRoot(t)
+		stage, err := f.tr.StageDeleteHostsExact([]string{"victim.example"})
+		if err == nil {
+			_ = stage.Rollback()
+			t.Fatal("a host delete staged into a symlinked staging directory")
+		}
+		f.tr.reaping.Wait()
+		f.assertUntouched(t, before)
+		if _, err := os.Lstat(filepath.Join(dir, "GET", "1-0001", "request.http")); err != nil {
+			t.Fatalf("the host tree left the store: %v", err)
+		}
+	})
+}
