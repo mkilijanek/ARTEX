@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mkilijanek/artex/db"
 )
@@ -300,7 +301,7 @@ func TestASMZipMaximumFixtureMeasured(t *testing.T) {
 			select {
 			case <-stop:
 				return
-			default:
+			case <-time.After(20 * time.Millisecond):
 			}
 			runtime.ReadMemStats(&m)
 			if m.HeapAlloc > peak.Load() {
