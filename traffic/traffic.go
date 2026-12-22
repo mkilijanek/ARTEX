@@ -1562,7 +1562,7 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 		}
 		moves := make([]stagedTrafficPath, 0, len(journal.Moves))
 		for _, move := range journal.Moves {
-			if !pathWithin(t.dir, move.Source) || !pathWithin(stageDir, move.Staged) {
+			if !pathWithinResolved(t.dir, move.Source) || !pathWithinResolved(stageDir, move.Staged) {
 				errs = append(errs, fmt.Errorf("traffic staging journal contains an out-of-bounds path: %s", stageDir))
 				moves = nil
 				break
@@ -1659,6 +1659,30 @@ func pathWithin(root, candidate string) bool {
 	}
 	relative, err := filepath.Rel(rootAbs, candidateAbs)
 	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
+}
+
+// pathWithinResolved is pathWithin plus symlink resolution: a journal on disk is
+// input, and a path that is lexically inside root can still leave it through a
+// symlinked directory component. The candidate's parent is resolved, not the
+// candidate itself, because the candidate is renamed as a link and may not exist
+// yet. A parent that does not exist cannot be traversed, so the lexical result
+// stands for it.
+func pathWithinResolved(root, candidate string) bool {
+	if !pathWithin(root, candidate) {
+		return false
+	}
+	rootReal, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return false
+	}
+	parentReal, err := filepath.EvalSymlinks(filepath.Dir(candidate))
+	if os.IsNotExist(err) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	return pathWithin(rootReal, parentReal)
 }
 
 // Rollback discards the staged deletion, leaving the traffic store untouched.
