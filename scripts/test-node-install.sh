@@ -43,11 +43,11 @@ for df in "${files[@]}"; do
     echo "PASS no download is piped into a shell"
   fi
 
+  # the ARG lines from NODE_VERSION on, and the RUN instruction that downloads from nodejs.org
   awk '
-    !started && /^ARG NODE_VERSION=/ { started = 1 }
-    started && !inrun && /^RUN / { inrun = 1 }
-    started { print }
-    inrun && !/\\$/ { exit }
+    /^ARG NODE_/ { print; next }
+    /^RUN / { inrun = 1; buf = "" }
+    inrun { buf = buf $0 "\n"; if ($0 !~ /\\$/) { inrun = 0; if (buf ~ /nodejs\.org/) { printf "%s", buf; exit } } }
   ' "$df" >"$work/block"
   if ! grep -q '^RUN ' "$work/block" || ! grep -q 'sha256sum -c' "$work/block"; then
     echo "FAIL could not cut a checked Node install step out of $df"
