@@ -44,7 +44,7 @@ cd "$(dirname "$0")/.."
 # and the 13 database tests of the tool RAG table and its report (TestToolRag*: 5 of the table, 8 of
 # scripts/toolrag/report.sql), so that none of those can skip unseen. Raise the count with the tests, never lower it
 # to make the gate pass.
-MIN_UPGRADE_TESTS=242
+MIN_UPGRADE_TESTS=253
 PATTERN='^(TestUpgrade|TestConfigFileDSNIsNotUsed|TestMigration|TestLedger|TestLoadMigrations|TestToolRag)'
 PACKAGES=(./db ./db/dbtest ./agent ./server)
 
