@@ -71,3 +71,44 @@ func TestASMImportResponseSetsAreCappedWhole(t *testing.T) {
 		t.Error("under the bound the set is not kept whole")
 	}
 }
+
+// A declared set merged with a co-source whose set is capped or invalid hides what that source declared: the merged
+// entry names the hidden sets so the export lists them. Without a declared set nothing is hidden.
+func TestAPIMergeResponseSetsNamesHiddenSets(t *testing.T) {
+	decl := db.APIResponseSetRow{SourceID: "a", Status: db.APIResponsesDeclared, Declarations: []db.APIResponseDeclarationRow{
+		{Selector: "200", DescriptionStatus: asm.OfflineOpenAPIDescriptionAbsent}}}
+	for _, c := range []struct {
+		name string
+		rows []db.APIResponseSetRow
+		want []string
+	}{
+		{"capped", []db.APIResponseSetRow{decl, {SourceID: "b", Status: db.APIResponsesCapped}}, []string{"response_set_capped"}},
+		{"invalid", []db.APIResponseSetRow{decl, {SourceID: "b", Status: db.APIResponsesInvalid}}, []string{"response_set_invalid"}},
+		{"both", []db.APIResponseSetRow{decl, {SourceID: "b", Status: db.APIResponsesInvalid}, {SourceID: "c", Status: db.APIResponsesCapped}},
+			[]string{"response_set_capped", "response_set_invalid"}},
+		{"none beside declared", []db.APIResponseSetRow{decl, {SourceID: "b", Status: db.APIResponsesNone}}, nil},
+		{"no declared set", []db.APIResponseSetRow{{SourceID: "a", Status: db.APIResponsesCapped}, {SourceID: "b", Status: db.APIResponsesInvalid}}, nil},
+	} {
+		if got := apiMergeResponseSets(c.rows).Hidden; !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: hidden %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// A stored retained text that fails the export check (written outside the import, or stored under an older rule) is
+// merged as a withheld description with status unsafe, so api_inventory.json and openapi.json agree.
+func TestAPIMergeResponseSetsWithholdsUnsafeStoredText(t *testing.T) {
+	row := func(text string) db.APIResponseSetRow {
+		return db.APIResponseSetRow{SourceID: "a", Status: db.APIResponsesDeclared, Declarations: []db.APIResponseDeclarationRow{
+			{Selector: "200", DescriptionStatus: asm.OfflineOpenAPIDescriptionRetained, Description: text}}}
+	}
+	for _, text := range []string{"[x](javascript&colon;alert(1))", "![t](//evil.example/p.png)", "See www.evil.example/login"} {
+		got := apiMergeResponseSets([]db.APIResponseSetRow{row(text)}).Responses[0]
+		if got.DescriptionStatus != "unsafe" || got.Description != "" {
+			t.Errorf("%q merged as %+v", text, got)
+		}
+	}
+	if got := apiMergeResponseSets([]db.APIResponseSetRow{row("Not found")}).Responses[0]; got.Description != "Not found" {
+		t.Errorf("a safe text is not kept: %+v", got)
+	}
+}

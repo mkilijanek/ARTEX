@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -610,5 +611,46 @@ func TestASMAPIReadSchemaCorrelationAmbiguous(t *testing.T) {
 		if c := apiReadSchemaCorrelation(t, f, sid, d); c != nil {
 			t.Errorf("declared %s has correlation %v", d[:8], c)
 		}
+	}
+}
+
+// The declared_responses entry of the schema header counts against the byte bound of the page: items are fitted into
+// what the header leaves. At the largest entry the answer can hold (every selector with a 1024-byte description) the
+// header alone stays under the production bound, so it never makes a page unanswerable by itself.
+func TestAPIReadFitCountsTheHeader(t *testing.T) {
+	items := []string{strings.Repeat("a", 98), strings.Repeat("b", 98), strings.Repeat("c", 98)} // 100 bytes each, 101 with the separator
+	saved := apiReadMaxBytes
+	t.Cleanup(func() { apiReadMaxBytes = saved })
+	apiReadMaxBytes = 350
+	if n, err := apiReadFitAfter(0, items); err != nil || n != 3 {
+		t.Fatalf("no header: %d %v", n, err)
+	}
+	if n, err := apiReadFitAfter(100, items); err != nil || n != 2 {
+		t.Fatalf("a 100-byte header: %d %v", n, err)
+	}
+	if _, err := apiReadFitAfter(300, items); !errors.Is(err, errAPIReadTooLarge) {
+		t.Fatalf("a header that leaves no room for one item: %v", err)
+	}
+	apiReadMaxBytes = saved
+
+	d := apiCanonDeclaredResponses{Status: "declared", Responses: []apiCanonDeclaredResponse{}, Sources: []apiCanonResponseSource{}}
+	add := func(sel string) {
+		d.Responses = append(d.Responses, apiCanonDeclaredResponse{Status: sel, DeclaresContent: true, DescriptionStatus: "retained", Description: strings.Repeat("é", 512)})
+	}
+	for c := 100; c <= 599; c++ {
+		add(strconv.Itoa(c))
+	}
+	for _, s := range []string{"1XX", "2XX", "3XX", "4XX", "5XX", "default"} {
+		add(s)
+	}
+	b, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) >= apiReadMaxBytes {
+		t.Errorf("the largest declared_responses entry is %d bytes, not under the %d-byte page bound", len(b), apiReadMaxBytes)
+	}
+	if got := apiReadHeaderBytes(&d); got != len(b)+1 {
+		t.Errorf("apiReadHeaderBytes = %d, want %d", got, len(b)+1)
 	}
 }

@@ -34,6 +34,7 @@ type APIDeclaredResponse struct {
 type APIDeclaredResponses struct {
 	Status    string // declared, none, invalid, capped or unknown
 	Responses []APIDeclaredResponse
+	Hidden    []string
 }
 
 // APIDeclaredDescriptionConflict marks a response whose documenting sources retain different descriptions.

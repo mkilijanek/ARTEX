@@ -67,6 +67,10 @@ type apiSchemaHeader struct {
 	Limitations            []string               `json:"limitations"`
 }
 
+func apiReadFitAfter[T any](reserved int, items []T) (int, error) { return apiReadFit(items) }
+
+func apiReadHeaderBytes(d *apiCanonDeclaredResponses) int { return 0 }
+
 // apiReadFit is the number of items whose encoding fits in apiReadMaxBytes; errAPIReadTooLarge when not even the first does.
 func apiReadFit[T any](items []T) (int, error) {
 	total := 0

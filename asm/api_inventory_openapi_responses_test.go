@@ -145,6 +145,16 @@ func TestOfflineOpenAPIResponseDescriptionLimits(t *testing.T) {
 		{"a script scheme", spec("see JavaScript:alert(1)"), OfflineOpenAPIDescriptionMarkup, ""},
 		{"an angle bracket", spec("a > b"), OfflineOpenAPIDescriptionMarkup, ""},
 		{"redacted by the policy", spec("the secret"), OfflineOpenAPIDescriptionRedacted, ""},
+		// What a CommonMark or HTML viewer would turn into a link, an image or an entity: withheld whole.
+		{"an entity in a link destination", spec("[x](javascript&colon;alert(1))"), OfflineOpenAPIDescriptionMarkup, ""},
+		{"a protocol-relative image", spec("![t](//evil.example/p.png)"), OfflineOpenAPIDescriptionMarkup, ""},
+		{"a protocol-relative link", spec("[docs](//evil.example/x)"), OfflineOpenAPIDescriptionMarkup, ""},
+		{"a bare www autolink", spec("See www.evil.example/login"), OfflineOpenAPIDescriptionMarkup, ""},
+		{"a code span", spec("use `rm` here"), OfflineOpenAPIDescriptionMarkup, ""},
+		{"a numeric character reference", spec("a &#106;avascript b"), OfflineOpenAPIDescriptionMarkup, ""},
+		{"plain prose", spec("Not found"), OfflineOpenAPIDescriptionRetained, "Not found"},
+		{"prose with a semicolon", spec("Rate limit exceeded; retry later"), OfflineOpenAPIDescriptionRetained, "Rate limit exceeded; retry later"},
+		{"a single slash", spec("Returns the order and/or its lines (see 2XX)"), OfflineOpenAPIDescriptionRetained, "Returns the order and/or its lines (see 2XX)"},
 		{"not a string", `{"openapi":"3.1.0","info":{"title":"t","version":"1"},"paths":{"/a":{"get":{"responses":{"204":{"description":7}}}}}}`, OfflineOpenAPIDescriptionUnsafe, ""},
 		{"absent", `{"openapi":"3.1.0","info":{"title":"t","version":"1"},"paths":{"/a":{"get":{"responses":{"204":{}}}}}}`, OfflineOpenAPIDescriptionAbsent, ""},
 	} {
@@ -296,8 +306,9 @@ func TestAPIOpenAPI31DeclaredResponses(t *testing.T) {
 	}
 }
 
-// Invalid declarations are refused rather than rendered: unsafe retained text, a duplicate selector, a status that is
-// not in the closed set, responses on a set that is not declared.
+// Invalid declarations are refused rather than rendered: an empty retained text, text on a withheld status, a duplicate
+// selector, a status that is not in the closed set, responses on a set that is not declared, a hidden-set reason that is
+// not in the closed set. (A retained text that fails the export-time check is not refused: see the test below.)
 func TestAPIOpenAPI31DeclaredResponsesRefuseInvalidInput(t *testing.T) {
 	in, _ := apiGraphFixture(t)
 	op := in.Operations[0].Identity
@@ -306,14 +317,14 @@ func TestAPIOpenAPI31DeclaredResponsesRefuseInvalidInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, d := range map[string]APIDeclaredResponses{
-		"markup":            {Status: "declared", Responses: []APIDeclaredResponse{{Selector: "200", DescriptionStatus: OfflineOpenAPIDescriptionRetained, Description: "<i>x</i>"}}},
 		"empty retained":    {Status: "declared", Responses: []APIDeclaredResponse{{Selector: "200", DescriptionStatus: OfflineOpenAPIDescriptionRetained}}},
 		"text on withheld":  {Status: "declared", Responses: []APIDeclaredResponse{{Selector: "200", DescriptionStatus: OfflineOpenAPIDescriptionRedacted, Description: "x"}}},
 		"duplicate":         {Status: "declared", Responses: []APIDeclaredResponse{{Selector: "200", DescriptionStatus: "absent"}, {Selector: "200", DescriptionStatus: "absent"}}},
 		"lower-case range":  {Status: "declared", Responses: []APIDeclaredResponse{{Selector: "2xx", DescriptionStatus: "absent"}}},
 		"unknown status":    {Status: "maybe"},
 		"responses on none": {Status: "none", Responses: []APIDeclaredResponse{{Selector: "200", DescriptionStatus: "absent"}}},
-		"too long":          {Status: "declared", Responses: []APIDeclaredResponse{{Selector: "200", DescriptionStatus: OfflineOpenAPIDescriptionRetained, Description: strings.Repeat("a", 1025)}}},
+		"unknown hidden":    {Status: "declared", Hidden: []string{"response_set_other"}},
+		"hidden on none":    {Status: "none", Hidden: []string{"response_set_capped"}},
 	} {
 		if _, err := BuildAPIOpenAPI31WithResponses(in, in.Origins[0].ID, nil, nil, map[string]APIDeclaredResponses{id: d}); err == nil {
 			t.Errorf("%s was accepted", name)
@@ -356,5 +367,77 @@ func TestAPIOpenAPI31DeclaredResponseConflictIsOmitted(t *testing.T) {
 	}
 	if err := oas31Validate(t, oas31Schema(t), p.Document); err != nil {
 		t.Errorf("not valid: %v", err)
+	}
+}
+
+// A stored description that fails the export-time check (the rule changed since it was stored, or the row was written
+// outside the import) never fails the document: its response is left out and listed with reason
+// response_description_unsafe, and the text appears nowhere.
+func TestAPIOpenAPI31DeclaredResponseUnsafeStoredTextIsOmitted(t *testing.T) {
+	in, _ := apiGraphFixture(t)
+	id, err := APIOperationKey(in.Operations[0].Identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	texts := map[string]string{
+		"200": "<i>x</i>",
+		"201": "[x](javascript&colon;alert(1))",
+		"202": "![t](//evil.example/p.png)",
+		"203": strings.Repeat("a", 1025),
+		"204": "See www.evil.example/login",
+		"404": "Not found",
+	}
+	d := APIDeclaredResponses{Status: "declared"}
+	for sel, text := range texts {
+		d.Responses = append(d.Responses, APIDeclaredResponse{Selector: sel, DescriptionStatus: OfflineOpenAPIDescriptionRetained, Description: text})
+	}
+	p, err := BuildAPIOpenAPI31WithResponses(in, in.Origins[0].ID, nil, nil, map[string]APIDeclaredResponses{id: d})
+	if err != nil {
+		t.Fatalf("a stored text that fails the export check failed the whole projection: %v", err)
+	}
+	got := map[string]string{}
+	for _, o := range p.Omissions {
+		if o.Status != "" {
+			got[o.Status] = o.Reason
+		}
+	}
+	for sel, text := range texts {
+		want := "response_description_unsafe"
+		if sel == "404" {
+			want = ""
+		}
+		if got[sel] != want {
+			t.Errorf("%s: omission %q, want %q", sel, got[sel], want)
+		}
+		if want != "" && bytes.Contains(p.Document, []byte(text[:min(len(text), 20)])) {
+			t.Errorf("%s: the document carries the withheld text", sel)
+		}
+	}
+	if !bytes.Contains(p.Document, []byte(`"Not found"`)) {
+		t.Errorf("the safe description is gone: %s", p.Document)
+	}
+}
+
+// Responses a co-source's capped or invalid set hides are listed as operation-level omissions (no status).
+func TestAPIOpenAPI31DeclaredResponseHiddenSetsAreOmitted(t *testing.T) {
+	in, _ := apiGraphFixture(t)
+	id, err := APIOperationKey(in.Operations[0].Identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := APIDeclaredResponses{Status: "declared", Hidden: []string{"response_set_capped", "response_set_invalid"},
+		Responses: []APIDeclaredResponse{{Selector: "404", DescriptionStatus: OfflineOpenAPIDescriptionRetained, Description: "Not found"}}}
+	p, err := BuildAPIOpenAPI31WithResponses(in, in.Origins[0].ID, nil, nil, map[string]APIDeclaredResponses{id: d})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, o := range p.Omissions {
+		if o.ID == id && o.Status == "" && strings.HasPrefix(o.Reason, "response_set_") {
+			got[o.Reason] = true
+		}
+	}
+	if len(got) != 2 || !got["response_set_capped"] || !got["response_set_invalid"] {
+		t.Errorf("operation-level omissions %v in %+v", got, p.Omissions)
 	}
 }

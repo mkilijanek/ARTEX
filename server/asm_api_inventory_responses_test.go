@@ -259,3 +259,62 @@ func TestASMAPIInventoryDeclaredResponsesDiscoveryAndLegacy(t *testing.T) {
 		t.Errorf("legacy document %s", body)
 	}
 }
+
+// A stored description the export check rejects (a row written outside the import, as the database checks do not know
+// the export rule) never fails the export or reports it too large: the response is left out and named with reason
+// response_description_unsafe, and the text appears in no export.
+func TestASMAPIInventoryDeclaredResponsesUnsafeStoredText(t *testing.T) {
+	sch := apiOAS31Schema(t)
+	f := newAPIInvFixture(t)
+	pg, ctx := f.s.m.pg, context.Background()
+	sid := apiInvCreateSchedule(t, f, "asm-apiinv-resp-unsafe")
+	host := "u.resp.example"
+	if _, err := pg.IngestAPIRevision(ctx, respImport(t, pg, sid, host, respSpecA, asmImportSource)); err != nil {
+		t.Fatal(err)
+	}
+	for sel, text := range map[string]string{"404": "[x](javascript&colon;alert(1))", "2XX": "![t](//evil.example/p.png)", "default": "See www.evil.example/login"} {
+		res, err := pg.ExecContext(ctx, `UPDATE asm_api_response_declarations SET description = $1 WHERE schedule_id = $2 AND selector = $3 AND description_status = 'retained'`, text, sid, sel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			t.Fatalf("%s: updated %d rows", sel, n)
+		}
+	}
+	base := f.base(sid)
+	w := f.get(t, base+"/openapi.json?origin="+respOrigin(t, sid, host))
+	if w.Code != http.StatusOK {
+		t.Fatalf("openapi.json = %d %s", w.Code, w.Body)
+	}
+	doc := w.Body.Bytes()
+	if locs, err := apiOAS31Check(t, sch, doc); err != nil {
+		t.Fatalf("not valid OpenAPI 3.1 (locations %v): %v", locs, err)
+	}
+	var a map[string]any
+	if err := json.Unmarshal(doc, &a); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, o := range a["x-artex-inventory"].(map[string]any)["omissions"].([]any) {
+		m := o.(map[string]any)
+		if st, _ := m["status"].(string); st != "" {
+			got[st], _ = m["reason"].(string)
+		}
+	}
+	for _, sel := range []string{"404", "2XX", "default"} {
+		if got[sel] != "response_description_unsafe" {
+			t.Errorf("%s: omission %q", sel, got[sel])
+		}
+	}
+	canon := f.get(t, base+"/api_inventory.json")
+	if canon.Code != http.StatusOK {
+		t.Fatalf("api_inventory.json = %d %s", canon.Code, canon.Body)
+	}
+	for name, body := range map[string][]byte{"openapi.json": doc, "api_inventory.json": canon.Body.Bytes()} {
+		for _, s := range []string{"javascript", "evil.example"} {
+			if bytes.Contains(body, []byte(s)) {
+				t.Errorf("%s carries %q", name, s)
+			}
+		}
+	}
+}
