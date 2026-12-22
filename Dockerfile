@@ -135,6 +135,12 @@ RUN set -eux; \
 # preinstalled (--install-all-deps) so scans never need pip at runtime, which
 # would fail under a program's egress allowlist.
 ARG BBOT_VERSION=3.0.2
+# gowitness: bbot's module installs its own default version (3.1.1) under --install-all-deps and
+# ignores `-c modules.gowitness.version` there, so the pinned release is put in place afterwards,
+# checked against its sha256 (the release asset is the bare binary).
+ARG GOWITNESS_VERSION=3.2.2
+ARG GOWITNESS_SHA256_AMD64=063ac21063ec96992a9bd7216bf05b3e96afa01a05e1a908490a2b42f573a12a
+ARG GOWITNESS_SHA256_ARM64=207f4abd2e6129f601346e44a3768e0549dd39a4498ee8602b1774b1a100c477
 # bbot keeps its dependencies under $HOME/.bbot, so the install runs with HOME=/opt/bbot-home:
 # a shared, root-owned tree that the tool user can read (chmod in the same RUN, so no layer
 # copies the files again). The tool home gets a link per tool (bbot needs the directories
@@ -147,14 +153,25 @@ RUN set -eux; \
     python -m venv /opt/bbot; \
     /opt/bbot/bin/pip install --no-cache-dir "bbot==${BBOT_VERSION}"; \
     ln -s /opt/bbot/bin/bbot /usr/local/bin/bbot; \
-    bbot -y --install-all-deps -c modules.gowitness.version=3.2.2 -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0; \
+    # Under --install-all-deps the module defaults apply: the gowitness pin below does not change what is
+    # installed (the replacement after this step does); the pin only keeps the later dry runs consistent.
+    bbot -y --install-all-deps -c modules.gowitness.version=${GOWITNESS_VERSION} -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0; \
     bbot --version >/dev/null; \
+    # Replace the gowitness binary bbot installed (same path, mode and owner: get_url wrote it 0755 root).
+    case "$TARGETARCH" in amd64) gw_sha="$GOWITNESS_SHA256_AMD64";; arm64) gw_sha="$GOWITNESS_SHA256_ARM64";; *) echo "unsupported TARGETARCH $TARGETARCH" >&2; exit 1;; esac; \
+    gw=/opt/bbot-home/.bbot/tools/gowitness; \
+    [ -f "$gw" ]; \
+    curl -fsSL "https://github.com/sensepost/gowitness/releases/download/${GOWITNESS_VERSION}/gowitness-${GOWITNESS_VERSION}-linux-${TARGETARCH}" -o /tmp/gowitness; \
+    echo "$gw_sha  /tmp/gowitness" | sha256sum -c -; \
+    install -m 0755 -o root -g root /tmp/gowitness "$gw"; \
+    rm -f /tmp/gowitness; \
+    "$gw" version 2>&1 | grep -qF "${GOWITNESS_VERSION}" || { echo "gowitness is not ${GOWITNESS_VERSION}" >&2; "$gw" version >&2 || true; exit 1; }; \
     # trajan (CI/CD misconfiguration scanner) is installed by --install-all-deps for every bbot module, but no
     # preset or skill enables it, and its binary carries Critical/High findings from an old Go toolchain (#212).
     # Remove the binary: a scan that enables the module fails loudly instead of running a vulnerable tool.
     rm -rf /opt/bbot-home/.bbot/tools/trajan; [ ! -e /opt/bbot-home/.bbot/tools/trajan ]; \
-    bbot -c modules.gowitness.version=3.2.2 -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0 --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness >/dev/null 2>&1 || true; \
-    bbot -c modules.gowitness.version=3.2.2 -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0 --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness --no-color >/tmp/bbot-dry.log 2>&1 || true; \
+    bbot -c modules.gowitness.version=${GOWITNESS_VERSION} -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0 --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness >/dev/null 2>&1 || true; \
+    bbot -c modules.gowitness.version=${GOWITNESS_VERSION} -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0 --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness --no-color >/tmp/bbot-dry.log 2>&1 || true; \
     ! grep -qE "Installing|ERRR|CRITICAL" /tmp/bbot-dry.log || { cat /tmp/bbot-dry.log; exit 1; }; \
     chmod -R a+rX /opt/bbot-home; \
     th=/home/artex-tool; bh=/opt/bbot-home/.bbot; \
@@ -164,7 +181,7 @@ RUN set -eux; \
     chown -R -h 30002:30002 "$th"; \
     ( cd /; setpriv --reuid=30002 --regid=30002 --clear-groups --inh-caps=-all --ambient-caps=-all \
         --bounding-set=-all --no-new-privs env -i HOME="$th" PATH="$PATH" \
-        bbot -c modules.gowitness.version=3.2.2 -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0 --dry-run --no-deps -y -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness --no-color \
+        bbot -c modules.gowitness.version=${GOWITNESS_VERSION} -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0 --dry-run --no-deps -y -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness --no-color \
         >/tmp/bbot-tool-dry.log 2>&1 ) || { cat /tmp/bbot-tool-dry.log; exit 1; }; \
     ! grep -qE "Installing|ERRR|CRIT" /tmp/bbot-tool-dry.log || { cat /tmp/bbot-tool-dry.log; exit 1; }; \
     rm -rf "$th/.bbot/scans" "$th/.bbot/logs" "$th/.bbot/temp" "$th/.config" /tmp/bbot-tool-dry.log
