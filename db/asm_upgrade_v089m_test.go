@@ -34,9 +34,11 @@ import (
 // from a real database. The legacy import and the observation writers are the code of this tree: db/asm_legacy_import.go
 // and db/asm_inventory.go are unchanged since the v0.8.9m tag.
 //
-// At this SHA no migration above 5023 exists. The start of this binary on a v0.8.9m database therefore applies nothing, and
-// the comparison of the ASM tables before and after it (requireV089mUnchanged, the ledger rows) is a guard for the
-// migrations that follow, not a verification of an upgrade that changes the schema: it starts to mean that when one is added.
+// One migration above 5023 exists at this commit: 5024 (response declarations, #569), which adds two tables and changes no
+// existing table, column or constraint. The start of this binary on a v0.8.9m database therefore applies exactly that one:
+// the ledger gains its row, the two new tables are empty, and every ASM row and sequence that v0.8.9m wrote is unchanged
+// (requireV089mUnchanged tolerates an added empty table or column, never a changed value or a gained or lost row). That is
+// a real, if small, check of an upgrade today, and it is the guard for the migrations that follow.
 //
 // Tests that carry a "PINS-OPEN-386(n)" tag pin what the code does today for a decision #386 has not taken (candidates,
 // what the import stores and omits); they are updated together with that decision, like asmSwitchGaps in the server tests.
