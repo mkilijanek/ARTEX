@@ -314,11 +314,41 @@ func TestUpgradeV089mHistorySurvivesStartup(t *testing.T) {
 		hosts = append(hosts, strings.Fields(line)[1])
 	}
 	slices.Sort(hosts)
+	// A regression, not a decision: every owned host the legacy artifacts pin down is still a durable asset, and the facts
+	// imported for www, api and the literal are still there. Losing one is never "updated".
+	for _, w := range wantHosts {
+		if !slices.Contains(hosts, w) {
+			t.Errorf("the durable asset %s is gone: assets %v", w, hosts)
+		}
+	}
+	var imported []string
+	rows, err := d.Query(`SELECT DISTINCT a.host || ' ' || o.kind FROM asm_observations o JOIN asm_assets a ON a.schedule_id = o.schedule_id AND a.asset_key = o.asset_key
+WHERE o.schedule_id = $1 AND o.source = $2`, h.sid, ASMLegacyImportSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var l string
+		if err := rows.Scan(&l); err != nil {
+			t.Fatal(err)
+		}
+		imported = append(imported, l)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	rows.Close()
+	for _, w := range []string{"www.example.com dns_a", "www.example.com dns_aaaa", "api.example.com dns_a", "192.0.2.5 port_open", "192.0.2.5 service_hint"} {
+		if !slices.Contains(imported, w) {
+			t.Errorf("the imported fact %q is gone: %v", w, imported)
+		}
+	}
 	// PINS-OPEN-386(1): update when decided. The unverified candidate (cdn.example.net) and the carried-over asset
 	// (old.example.com) of the legacy artifacts have no durable row: the representation of candidates is the open decision.
+	// Only the absence of those two is pinned.
 	v089mPin(t, "PINS-OPEN-386(1)", "no durable row for a candidate or a carried-over entry", func() string {
 		if !slices.Equal(hosts, wantHosts) {
-			return fmt.Sprintf("assets %v, want %v", hosts, wantHosts)
+			return fmt.Sprintf("assets %v, want exactly %v", hosts, wantHosts)
 		}
 		return ""
 	})
@@ -329,9 +359,20 @@ func TestUpgradeV089mHistorySurvivesStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []ASMLegacyImportRun{{h.legacy1, ASMLegacyImportSource, "unverified", h.sum1, v089mImportedRun1}, {h.legacy2, ASMLegacyImportSource, "unverified", h.sum2, v089mImportedRun2}}
+	// Unpinned: one provenance row per legacy run with its source run, source, coverage and artifact digest, and at least the
+	// observations of the facts above. Pinned: the exact numbers.
+	if len(prov) != len(want) {
+		t.Fatalf("provenance %+v, want a row for each of %+v", prov, want)
+	}
+	for i := range want {
+		g, w := prov[i], want[i]
+		if g.RunID != w.RunID || g.Source != w.Source || g.Coverage != w.Coverage || g.ArtifactSHA256 != w.ArtifactSHA256 || g.Observations < w.Observations {
+			t.Errorf("provenance row %d is %+v, want %+v or more observations", i, g, w)
+		}
+	}
 	v089mPin(t, "PINS-OPEN-386(2)", "observations imported per run", func() string {
 		if !slices.Equal(prov, want) {
-			return fmt.Sprintf("provenance %+v, want %+v", prov, want)
+			return fmt.Sprintf("provenance %+v, want exactly %+v", prov, want)
 		}
 		return ""
 	})
@@ -346,9 +387,12 @@ func TestUpgradeV089mHistorySurvivesStartup(t *testing.T) {
 		h.sid, ASMLegacyImportSource, h.legacy1, h.legacy2).Scan(&legacyRows); err != nil {
 		t.Fatal(err)
 	}
+	if legacyRows < v089mImported {
+		t.Errorf("%d legacy_import observations of the legacy runs without an evidence reference, want at least %d", legacyRows, v089mImported)
+	}
 	v089mPin(t, "PINS-OPEN-386(2)", "legacy_import observations without an evidence reference", func() string {
 		if legacyRows != v089mImported {
-			return fmt.Sprintf("%d legacy_import observations of the legacy runs without an evidence reference, want %d", legacyRows, v089mImported)
+			return fmt.Sprintf("%d legacy_import observations of the legacy runs without an evidence reference, want exactly %d", legacyRows, v089mImported)
 		}
 		return ""
 	})
@@ -416,9 +460,12 @@ func TestUpgradeV089mHistorySurvivesStartup(t *testing.T) {
 	if err != nil || !rep.AlreadyImported || rep.Counts.RunsImported != 2 {
 		t.Errorf("the import after the upgrade: %+v (%v), want AlreadyImported with the counts of the first import", rep, err)
 	}
+	if rep.Counts.Observations < v089mImported {
+		t.Errorf("%d observations in the marker, want at least %d", rep.Counts.Observations, v089mImported)
+	}
 	v089mPin(t, "PINS-OPEN-386(2)", "observations of the first import", func() string {
 		if rep.Counts.Observations != v089mImported {
-			return fmt.Sprintf("%d observations in the marker, want %d", rep.Counts.Observations, v089mImported)
+			return fmt.Sprintf("%d observations in the marker, want exactly %d", rep.Counts.Observations, v089mImported)
 		}
 		return ""
 	})
@@ -640,9 +687,12 @@ END $f$`
 	if got.AlreadyImported || got.Counts != want.Counts || got.Counts.RunsImported != 2 {
 		t.Errorf("the retried import %+v, the control %+v, want equal counts of 2 runs", got, want)
 	}
+	if got.Counts.Observations < v089mImported {
+		t.Errorf("%d observations, want at least %d", got.Counts.Observations, v089mImported)
+	}
 	v089mPin(t, "PINS-OPEN-386(2)", "observations of the retried import", func() string {
 		if got.Counts.Observations != v089mImported {
-			return fmt.Sprintf("%d observations, want %d", got.Counts.Observations, v089mImported)
+			return fmt.Sprintf("%d observations, want exactly %d", got.Counts.Observations, v089mImported)
 		}
 		return ""
 	})

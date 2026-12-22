@@ -213,18 +213,20 @@ func TestUpgradeV089mFirstRunAfterUpgradeKeepsLegacyFactsAndReplays(t *testing.T
 
 	// A host a legacy run removed and that now returns is new to the baseline.
 	back, backFound := f.assetOf(run1, upgRetired)
-	// PINS-OPEN-386(4): update when decided. assets.json restarts the first_seen of the returning asset at the run's record
-	// time, while the durable row keeps the first sighting of the import. The open decision is the meaning of first_seen
-	// (asm_switch_gaps_test.go: "first_seen of a returning asset"); the producer is the buffer.
+	// Accepted behaviour, asserted as a regression guard and not pinned: the host is new to the baseline (the legacy
+	// baseline no longer has it), and the durable row keeps the first sighting of the import (first_seen only moves outwards).
+	if !slices.Equal(ch1.NewAssets, []string{upgRetired}) {
+		t.Errorf("new assets %v, want only the returning %s", ch1.NewAssets, upgRetired)
+	}
+	if first, _ := b.assetRow(upgRetired); !first.Equal(upgRetiredFirst) {
+		t.Errorf("the durable first_seen of the returning asset is %v, want the imported %v", first, upgRetiredFirst)
+	}
+	// PINS-OPEN-386(4): update when decided. Only this is pinned: assets.json restarts the first_seen of the returning asset
+	// at the run's record time, while the durable row keeps the first sighting. The open decision is the meaning of
+	// first_seen (asm_switch_gaps_test.go: "first_seen of a returning asset"); the producer is the buffer.
 	upgPin(t, "PINS-OPEN-386(4)", "returning asset first_seen restarts in assets.json", func() string {
-		switch {
-		case !slices.Equal(ch1.NewAssets, []string{upgRetired}):
-			return fmt.Sprintf("new assets %v, want only the returning %s", ch1.NewAssets, upgRetired)
-		case !backFound || back.FirstSeen.Before(start):
+		if !backFound || back.FirstSeen.Before(start) {
 			return fmt.Sprintf("returning asset in assets.json: %+v (found %v), want a first_seen at this run's record time (not before %v)", back, backFound, start)
-		}
-		if first, _ := b.assetRow(upgRetired); !first.Equal(upgRetiredFirst) {
-			return fmt.Sprintf("the durable first_seen of the returning asset is %v, want the imported %v", first, upgRetiredFirst)
 		}
 		return ""
 	})
