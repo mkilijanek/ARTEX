@@ -13,19 +13,49 @@ import (
 
 // The shipped compiler script (scripts/detect/sigma_to_kql.py) is tested through ExecCompiler, the way the server
 // runs it. It needs Python with the pinned pySigma and the Kusto backend (scripts/detect/requirements.txt), so the
-// test runs only when ARTEX_TEST_SIGMA_PYTHON names such an interpreter (for example a virtualenv's python) and is
-// skipped otherwise: CI has no pySigma. Nothing here touches the network or a workspace.
+// test runs when ARTEX_TEST_SIGMA_PYTHON names such an interpreter (for example a virtualenv's python) and is
+// skipped otherwise, so that a plain local `go test` needs no Python. CI sets ARTEX_REQUIRE_SIGMA_COMPILER=1
+// (scripts/sigma-compiler-gate.sh): with it a missing interpreter fails the test instead of skipping it. Nothing
+// here touches the network or a workspace.
 func sigmaScriptCompiler(t *testing.T) ExecCompiler {
 	t.Helper()
 	py := os.Getenv("ARTEX_TEST_SIGMA_PYTHON")
-	if py == "" {
-		t.Skip("ARTEX_TEST_SIGMA_PYTHON is not set (a Python with the pinned pySigma and Kusto backend)")
+	if msg, fatal := sigmaCompilerUnavailable(py, os.Getenv("ARTEX_REQUIRE_SIGMA_COMPILER")); msg != "" {
+		if fatal {
+			t.Fatal(msg)
+		}
+		t.Skip(msg)
 	}
 	root, err := filepath.Abs(filepath.Join("..", "scripts", "detect"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return ExecCompiler{Path: py, Args: []string{filepath.Join(root, "sigma_to_kql.py"), "--mapping", filepath.Join(root, "mapping.default.json")}}
+}
+
+// sigmaCompilerUnavailable reports why the real compiler tests cannot run ("" when they can) and whether that is a
+// failure: it is when the require flag is "1".
+func sigmaCompilerUnavailable(py, require string) (msg string, fatal bool) {
+	if py != "" {
+		return "", false
+	}
+	msg = "ARTEX_TEST_SIGMA_PYTHON is not set (a Python with the pinned pySigma and Kusto backend)"
+	if require == "1" {
+		return msg + ", and ARTEX_REQUIRE_SIGMA_COMPILER=1 forbids skipping these tests", true
+	}
+	return msg, false
+}
+
+func TestSigmaCompilerUnavailableFailsOnlyWhenRequired(t *testing.T) {
+	if msg, fatal := sigmaCompilerUnavailable("/venv/bin/python", "1"); msg != "" || fatal {
+		t.Fatalf("an interpreter is set: got %q, %v", msg, fatal)
+	}
+	if msg, fatal := sigmaCompilerUnavailable("", ""); msg == "" || fatal {
+		t.Fatalf("unset and not required must skip: got %q, %v", msg, fatal)
+	}
+	if msg, fatal := sigmaCompilerUnavailable("", "1"); msg == "" || !fatal {
+		t.Fatalf("unset and required must fail: got %q, %v", msg, fatal)
+	}
 }
 
 func webRule(det string) string {
