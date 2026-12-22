@@ -541,6 +541,24 @@ ARTEX. The ASM proxy setting does not read and does not change:
 
 The reverse also holds: setting any of these never routes ASM traffic.
 
+**Independence from the workers.** ASM routing is separate from the normal work of ARTEX, in configuration and in
+state:
+- ASM never uses a route, proxy, tunnel or key that is defined for the workers or their egress proxy.
+- The workers never use the ASM proxy, the ASM tunnel or the ASM SSH key.
+- The ASM settings live with the ASM settings (environment `ARTEX_ASM_*` and the schedule's `egress` fields). No
+  setting is shared between the two.
+- If both use the same exit host, the operator sets it up twice, with separate accounts and keys there. Each side
+  then has its own permissions and logs, and the ASM key never reaches a worker or egress container.
+- Code may be shared, configuration may not. The dialer (SSH, optionally through a proxy, a pinned host key, no
+  fallback) can live in one package with no global state. Each caller passes its own settings, and a later worker
+  feature may reuse the package with its own configuration.
+- How a tunnel for the workers could work is outside this ADR.
+
+**LLM traffic is not ASM traffic.** The ASM agent talks to its model through the normal LLM settings
+(`ARTEX_LLM_PROXY`, the model profile). The ASM proxy and tunnel do not carry that traffic, and the LLM settings do not
+carry target traffic. "All ASM traffic" in this section means traffic to targets, to providers and to DNS. It does not
+cover the model.
+
 **Current state** (`main` at `5271f371`). Every ASM client dials directly from the panel process:
 
 - active probes: `server/asm_active.go`, a plain `net.Dialer` for TCP and an HTTP transport with `Proxy: nil`;
@@ -590,6 +608,13 @@ The reverse also holds: setting any of these never routes ASM traffic.
 7. **Relation to phase 9.** Phase 9 is a security layer: a per-run SOCKS5 proxy whose allow list is the owned CIDRs.
    This setting is a routing choice of the operator. If both exist, the phase 9 proxy comes first, with the operator
    proxy as its upstream. How the two are chained is decided with phase 9.
+8. **Enforcement today, and an optional next step.** ASM runs in the panel process, next to the rest of ARTEX, so "never
+   direct" is enforced by code.
+   - The next step is a separate ASM process or container whose only network path is the configured route: the SSH
+     exit host, the `via` proxy or the HTTP proxy, and nothing else.
+   - In that container a direct dial would fail at the network even with a bug in the code, and an ASM fault could not
+     affect the panel.
+   - Like phase 9, this is optional and does not block the settings above. It is decided together with phase 9.
 
 **SSH tunnel for non-HTTP traffic from an internal network (proposed requirement).**
 
@@ -625,7 +650,19 @@ Setting:
 - deployment default `ARTEX_ASM_SSH_TUNNEL`, or per schedule `egress.ssh_tunnel`;
 - value: `ssh://user@host:port`, a private key (stored as a secret), the pinned host key fingerprint (`SHA256:...`)
   and a DNS resolver address `IP:port` reachable from the exit host;
-- `egress.http_route` (`ssh` or `proxy`); `proxy` without a `probe_proxy` is refused when the setting is saved.
+- `egress.http_route` (`ssh` or `proxy`); `proxy` without a `probe_proxy` is refused when the setting is saved;
+- `via` (optional): a proxy that carries the SSH connection itself, for an internal network where even SSH leaves only
+  through the organisation's proxy.
+  - Schemes: `http://` or `https://` (CONNECT to the exit host's SSH port), or `socks5://` (the exit host as an IP
+    address, or a name resolved by the panel).
+  - It belongs to the ASM tunnel only. It is unrelated to `probe_proxy` and `provider_proxy`, and the value may be the
+    same or different.
+  - The SSH session runs end to end over the proxy connection, so the host key check is unchanged. The proxy sees only
+    an encrypted SSH stream to the exit host.
+  - Its credentials are stored as a secret.
+  - The run records the tunnel route as `ssh://host:port via scheme://proxyhost:port`.
+  - Proxies that allow CONNECT only to port 443 need `sshd` on the exit host to listen on 443. A proxy that intercepts
+    TLS breaks the tunnel; this is reported as `PROXY_UNAVAILABLE`, never answered with a direct dial.
 
 Mechanism:
 - One SSH connection per run, made in the panel process with `golang.org/x/crypto/ssh`. The module is already a
@@ -732,6 +769,16 @@ The three configurations side by side:
   `ARTEX_ASM_PROXY` does not change the routes of the LLM, web search or workers.
 - An out-of-scope target is refused by the guard before any dial to the proxy.
 - The proxy password does not appear in `actions.log`, the artifacts, the run API or the server log.
+- Independence:
+  - with worker egress settings changed, ASM routes are the same;
+  - with ASM settings changed, worker egress and LLM routes are the same;
+  - an ASM run's model calls follow the LLM settings, not the tunnel;
+  - the ASM SSH key is not readable from a worker or egress container.
+- Tunnel through `via`:
+  - against an HTTP CONNECT fixture and a SOCKS5 fixture, the SSH connection arrives through the proxy and the host key
+    check still applies;
+  - an unreachable `via` gives `PROXY_UNAVAILABLE` with no direct SSH dial;
+  - the `via` password does not appear in any log or artifact.
 - Direct traffic, with no tunnel and no proxy set:
   - probes, provider queries and DNS reach the fixtures directly, and no proxy or SSH fixture is contacted;
   - the run and `actions.log` record `direct` for every class;
@@ -765,5 +812,6 @@ The three configurations side by side:
    Should `http_route` default to `ssh` (one vantage point, proposed) or to `proxy`?
 7. Direct traffic stays the default when nothing is set (proposed, today's behaviour). Should `require_route` be
    available per deployment, per schedule or both, and should a new deployment enable it by default?
+8. Is the separate ASM container (rule 8) wanted, and before or after phase 9?
 6. Should the schedule's authorisation record name the egress address (the exit host), since targets see that address
    and not the panel's?
