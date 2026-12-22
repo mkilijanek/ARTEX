@@ -214,6 +214,7 @@ var reviewedFS = map[string]string{
 	"traffic/traffic.go:Traffic.stageTreesForArchive:os.MkdirTemp":    "host archive staging inside the store; host directory names validated (legacyHostDir), journal created with O_EXCL",
 	"traffic/traffic.go:Traffic.stageTreesForArchive:os.RemoveAll":    "host archive staging inside the store; host directory names validated (legacyHostDir), journal created with O_EXCL",
 	"traffic/traffic.go:Traffic.stageTreesForArchive:os.Rename":       "host archive staging inside the store; host directory names validated (legacyHostDir), journal created with O_EXCL",
+	"traffic/traffic.go:requireRealDir:os.Lstat":                      "refuses a staging directory that is a symlink; the path is the store's own _delete_staging, no model input",
 	"traffic/traffic.go:restoreTrees:os.Lstat":                        "puts staged host trees back inside the store after a failed delete; names from the journal the store wrote",
 	"traffic/traffic.go:restoreTrees:os.RemoveAll":                    "puts staged host trees back inside the store after a failed delete; names from the journal the store wrote",
 	"traffic/traffic.go:restoreTrees:os.Rename":                       "puts staged host trees back inside the store after a failed delete; names from the journal the store wrote",
