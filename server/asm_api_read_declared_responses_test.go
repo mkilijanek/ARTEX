@@ -223,12 +223,12 @@ func TestASMAPIReadSchemaHeaderDeclaredResponsesAuthorizationAndBound(t *testing
 	}
 	saved := apiReadMaxBytes
 	t.Cleanup(func() { apiReadMaxBytes = saved })
-	apiReadMaxBytes = enc.Len() - 1
+	apiReadMaxBytes = enc.Len() // the header counts its encoding and a separator: one byte too few
 	w := f.get(t, delPath)
 	if w.Code != http.StatusRequestEntityTooLarge || strings.Contains(w.Body.String(), "Deleted.") {
 		t.Errorf("GET past the bound = %d %s, want 413 with no text", w.Code, w.Body)
 	}
-	apiReadMaxBytes = enc.Len()
+	apiReadMaxBytes = enc.Len() + 1
 	if w := f.get(t, delPath); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Deleted.") {
 		t.Errorf("GET at the bound = %d %s", w.Code, w.Body)
 	}
