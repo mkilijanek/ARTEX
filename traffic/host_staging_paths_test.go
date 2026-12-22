@@ -582,3 +582,47 @@ func TestStagingParentSymlinkIsNeverFollowed(t *testing.T) {
 		}
 	})
 }
+
+// The store's own directories are never host trees, so a journal entry that
+// names one as its source (or as a staged item) is refused whether or not the
+// directory exists at the time: restoring into a missing one would plant the
+// staged item inside the store's own layout.
+func TestRecoverHostDeleteStagesRefusesStoreDirectories(t *testing.T) {
+	for _, name := range []string{"_index", "_blobs", "_ca", "_delete_staging", "_INDEX", "_Blobs", "_cA", "_Delete_Staging"} {
+		for _, field := range []string{"source", "staged"} {
+			t.Run(name+"/"+field, func(t *testing.T) {
+				f := newPathFixture(t)
+				// _ca and _blobs hold nothing here; removing them makes the
+				// "missing store directory" case real for the exact spellings.
+				for _, gone := range []string{"_ca", "_blobs"} {
+					if err := os.RemoveAll(filepath.Join(f.root, gone)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				stageDir := f.newStageDir(t, "hosts-reserved")
+				payload := filepath.Join(stageDir, "0-payload")
+				if err := os.WriteFile(payload, []byte("payload"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				move := hostDeleteStageMove{Source: filepath.Join(f.root, name), Staged: payload}
+				if field == "staged" {
+					move = hostDeleteStageMove{Source: filepath.Join(f.root, "planted"), Staged: filepath.Join(stageDir, name)}
+					if err := os.WriteFile(move.Staged, []byte("payload"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				writeTestJournal(t, stageDir, move)
+				before := f.snapshotOutsideRoot(t)
+				entriesBefore := rootEntries(t, f.root)
+				err := f.tr.RecoverHostDeleteStages(nil)
+				if err == nil || !strings.Contains(err.Error(), "out-of-bounds") {
+					t.Fatalf("recovery did not refuse a store directory name: %v", err)
+				}
+				f.assertUntouched(t, before)
+				if after := rootEntries(t, f.root); !reflect.DeepEqual(entriesBefore, after) {
+					t.Fatalf("store layout changed by a rejected journal\nbefore: %v\nafter:  %v", entriesBefore, after)
+				}
+			})
+		}
+	}
+}
