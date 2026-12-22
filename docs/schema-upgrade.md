@@ -1077,10 +1077,22 @@ source)` (issue #542, ADR 0022 C7). The file of `5015` is unchanged.
   silently lost it. A specification revision now stores, per operation, whether it declares responses (`declared`,
   `none`, `invalid`, or `capped` over 20000 declarations per revision) and, per declared response, its status selector,
   whether it declares content, and its description or the reason it was withheld.
-- **Descriptions.** Inert, untrusted text: 1 to 1024 bytes after whitespace collapsing, no control, format or markup
-  character (CHECK `description !~ '[[:cntrl:]<>]'`), approved by `asmAPIDescriptionPolicy` (no URL, e-mail address,
-  long hex, digit or token run, UUID, JWT or credential assignment). One that fails is withheld whole, never truncated
-  or edited. Only the offline import retains them; declared-metadata discovery stores `source_policy`.
+- **Descriptions.** Inert, untrusted text: 1 to 1024 bytes after whitespace collapsing, no control or format
+  character, and none of the forms a CommonMark, GFM or HTML viewer could turn into markup, a link or an image: `<`, `>`,
+  `&` (entity references), a backtick, `](`, `//`, `www.`, and the `javascript:`, `vbscript:` and `data:` schemes
+  (reason `markup`). The CHECK `description !~ '[[:cntrl:]<>]'` is only the floor of the database; the import applies the
+  full rule (`asm.APIDescriptionVerdict`) with `asmAPIDescriptionPolicy`, a best-effort value filter (URL, e-mail
+  address, long hex, digit or token run, UUID, JWT, credential assignment) whose known limits include a value stated in
+  prose, which it does not recognise and retains; a URL is reported as `redacted`. One that fails is withheld whole,
+  never truncated or edited. The same function is applied again when the description is exported, to records stored
+  earlier too: a stored text that fails it is exported as withheld with the reason it fails with
+  (`response_description_markup`, `_redacted`, `_too_long`, `_unsafe`), in `openapi.json` and `api_inventory.json` alike,
+  and never fails the export. Only the offline import retains descriptions; declared-metadata discovery stores
+  `source_policy`.
+- **Operation-level omissions.** `openapi.json` lists `response_set_capped` or `response_set_invalid` (no status) for an
+  operation whose merged declared set sits beside a capped or invalid set of another documenting source, whose
+  responses are not in the document. A source that holds no set (a revision stored before `5024`) beside a declared one
+  is not listed.
 - **Rows.** No existing row changes. A revision stored before `5024` has no set: its operations read as unknown
   responses and nothing is reconstructed. Its digest keeps its version, so it still replays
   (`TestMigrationAPIResponseDeclarationsUpgradeKeepsRevisions`). A revision with sets is hashed as `api-revision/v5`.

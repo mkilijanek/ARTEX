@@ -35,6 +35,7 @@ import (
 // Same rules as the slice 1 routes: admin-only, the schedule and every id of the path bound to it in SQL (another
 // schedule's id is a bare 404), keyset pages of at most db.APIListMax rows with a cursor bound to the schedule, the route
 // and its parent. Every page is also bounded in bytes (apiReadMaxBytes) and the schema page in claims (apiReadMaxClaims);
+// the declared_responses entry of the schema header counts against the byte bound;
 // a page a bound ended says so in truncated_by. Read-only: nothing here contacts a target, reads evidence content or calls
 // a model, and only stored sanitized tokens and opaque references are answered.
 
@@ -67,13 +68,12 @@ type apiSchemaHeader struct {
 	Limitations            []string               `json:"limitations"`
 }
 
-func apiReadFitAfter[T any](reserved int, items []T) (int, error) { return apiReadFit(items) }
-
-func apiReadHeaderBytes(d *apiCanonDeclaredResponses) int { return 0 }
-
 // apiReadFit is the number of items whose encoding fits in apiReadMaxBytes; errAPIReadTooLarge when not even the first does.
-func apiReadFit[T any](items []T) (int, error) {
-	total := 0
+func apiReadFit[T any](items []T) (int, error) { return apiReadFitAfter(0, items) }
+
+// apiReadFitAfter is apiReadFit with reserved bytes of the page already taken by its header.
+func apiReadFitAfter[T any](reserved int, items []T) (int, error) {
+	total := reserved
 	for i, it := range items {
 		b, err := json.Marshal(it)
 		if err != nil {
@@ -88,6 +88,18 @@ func apiReadFit[T any](items []T) (int, error) {
 		}
 	}
 	return len(items), nil
+}
+
+// apiReadHeaderBytes is the encoded size of the declared_responses entry of a page header, counted against the page.
+func apiReadHeaderBytes(d *apiCanonDeclaredResponses) int {
+	if d == nil {
+		return 0
+	}
+	b, err := json.Marshal(d)
+	if err != nil {
+		return 0
+	}
+	return len(b) + 1
 }
 
 // apiInvOperationSchema answers the parameters of one operation with their schema claims (see the file comment).
@@ -200,7 +212,7 @@ func (s *Server) apiInvOperationSchema(w http.ResponseWriter, r *http.Request) {
 			}
 			parents = append(parents, parent)
 		}
-		fit, err := apiReadFit(items)
+		fit, err := apiReadFitAfter(apiReadHeaderBytes(canonOp.DeclaredResponses), items)
 		if err != nil {
 			return nil, "", err
 		}

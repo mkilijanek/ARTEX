@@ -95,17 +95,22 @@ func TestAPIMergeResponseSetsNamesHiddenSets(t *testing.T) {
 	}
 }
 
-// A stored retained text that fails the export check (written outside the import, or stored under an older rule) is
-// merged as a withheld description with status unsafe, so api_inventory.json and openapi.json agree.
+// A stored retained text that fails the check of the import (written outside the import, or stored under an older
+// rule or filter) is merged as a withheld description with the status the check gives, so api_inventory.json and
+// openapi.json agree.
 func TestAPIMergeResponseSetsWithholdsUnsafeStoredText(t *testing.T) {
 	row := func(text string) db.APIResponseSetRow {
 		return db.APIResponseSetRow{SourceID: "a", Status: db.APIResponsesDeclared, Declarations: []db.APIResponseDeclarationRow{
 			{Selector: "200", DescriptionStatus: asm.OfflineOpenAPIDescriptionRetained, Description: text}}}
 	}
-	for _, text := range []string{"[x](javascript&colon;alert(1))", "![t](//evil.example/p.png)", "See www.evil.example/login"} {
+	for text, want := range map[string]string{
+		"[x](javascript&colon;alert(1))": asm.OfflineOpenAPIDescriptionMarkup, "![t](//evil.example/p.png)": asm.OfflineOpenAPIDescriptionMarkup,
+		"See www.evil.example/login": asm.OfflineOpenAPIDescriptionMarkup, "Use key sk_live_4f9a8b7c6d5e4f3a2b1c": asm.OfflineOpenAPIDescriptionRedacted,
+		"See https://internal.example/x": asm.OfflineOpenAPIDescriptionRedacted, "a\x07b": asm.OfflineOpenAPIDescriptionUnsafe,
+	} {
 		got := apiMergeResponseSets([]db.APIResponseSetRow{row(text)}).Responses[0]
-		if got.DescriptionStatus != "unsafe" || got.Description != "" {
-			t.Errorf("%q merged as %+v", text, got)
+		if got.DescriptionStatus != want || got.Description != "" {
+			t.Errorf("%q merged as %+v, want %s", text, got, want)
 		}
 	}
 	if got := apiMergeResponseSets([]db.APIResponseSetRow{row("Not found")}).Responses[0]; got.Description != "Not found" {

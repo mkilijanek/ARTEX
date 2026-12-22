@@ -17,7 +17,11 @@ import (
 //     stored declarations): nothing is reconstructed for it. An operation that is not documented has no entry;
 //   - responses: the union of the declared selectors; a selector declares content when any source says so; its
 //     description is the retained text when every source that retains one retains the same text, "conflict" when they
-//     differ, and otherwise the withholding status of the first source in source order.
+//     differ, and otherwise the withholding status of the first source in source order. A retained text that fails the
+//     check of the import again (asm.APIDescriptionVerdict with asmAPIDescriptionPolicy, also for a record stored
+//     earlier) counts as withheld with the status it fails with, never as text;
+//   - hidden: a declared merge beside a capped or invalid set of another source lists "response_set_capped" and
+//     "response_set_invalid" (operation-level omissions of openapi.json). A source without a stored set is not listed.
 //
 // Only api_inventory.json (declared_responses of an operation, with each source's set) and openapi.json
 // (asm.BuildAPIOpenAPI31WithResponses) carry them; the graph, SVG and CSV exports never carry a description.
@@ -103,16 +107,30 @@ func apiMergeResponseSets(rows []db.APIResponseSetRow) asm.APIDeclaredResponses 
 				bySel[d.Selector] = a
 			}
 			a.content = a.content || d.DeclaresContent
-			if d.DescriptionStatus == asm.OfflineOpenAPIDescriptionRetained {
+			// The check of the import, again (also for a record stored earlier): a stored text it rejects is withheld.
+			st := d.DescriptionStatus
+			if st == asm.OfflineOpenAPIDescriptionRetained {
+				st = asm.APIDescriptionVerdict(d.Description, asmAPIDescriptionPolicy)
+			}
+			if st == asm.OfflineOpenAPIDescriptionRetained {
 				a.texts[d.Description] = true
 			} else if a.withheld == "" {
-				a.withheld = d.DescriptionStatus
+				a.withheld = st
 			}
 		}
 	}
 	out := asm.APIDeclaredResponses{Status: status}
 	if status != db.APIResponsesDeclared {
 		return out
+	}
+	// A declared set beside a capped or invalid one: what that source declares is not in the merge, so it is listed.
+	for _, st := range []string{db.APIResponsesCapped, db.APIResponsesInvalid} {
+		for _, r := range rows {
+			if r.Status == st {
+				out.Hidden = append(out.Hidden, "response_set_"+st)
+				break
+			}
+		}
 	}
 	sels := make([]string, 0, len(bySel))
 	for s := range bySel {

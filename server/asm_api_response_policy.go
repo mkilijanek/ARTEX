@@ -7,13 +7,15 @@ import (
 	"github.com/mkilijanek/artex/asm"
 )
 
-// asmAPIDescriptionPolicy is the ingestion policy of a declared response description (#324, owner decision of
-// 2026-12-19): the normalizer has already bounded it (asm.OfflineOpenAPIMaxDescriptionBytes), checked it is valid UTF-8
-// without control, format or markup characters and collapsed its whitespace. A description that looks like it carries a
-// value (a URL, an e-mail address, a long hex, digit or token run, a UUID, a JWT, a credential assignment or a bearer
-// credential) is withheld whole as asm.OfflineOpenAPIDescriptionRedacted, like a value-like name (asmAPIFieldPolicy):
-// it is never partly edited, so a retained description is exactly the source text. Ordinary prose about credentials
-// ("Invalid API key", "Token expired", "Unauthorized") is retained: only the value-carrying forms are refused.
+// asmAPIDescriptionPolicy is the value filter of a declared response description (#324, owner decision of 2026-12-19). It
+// is the ApproveDescription of the import and, through asm.APIDescriptionVerdict, is applied again when the description
+// is exported, to records stored earlier too. It is a best-effort filter with known limits, not a guarantee that no
+// secret is retained: a description that looks like it carries a value (a URL, an e-mail address, a long hex, digit or
+// token run, a UUID, a JWT, a credential assignment or a bearer credential) is withheld whole as
+// asm.OfflineOpenAPIDescriptionRedacted, like a value-like name (asmAPIFieldPolicy), and is never partly edited, so a
+// retained description is exactly the source text. A value stated in plain prose ("Default password is hunter2") matches
+// none of these forms and is retained; ordinary prose about credentials ("Invalid API key", "Token expired",
+// "Unauthorized") is retained too.
 func asmAPIDescriptionPolicy(s string) string {
 	if strings.Contains(s, "://") {
 		return asm.OfflineOpenAPIDescriptionRedacted

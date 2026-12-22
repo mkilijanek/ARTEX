@@ -372,7 +372,7 @@ func TestAPIOpenAPI31DeclaredResponseConflictIsOmitted(t *testing.T) {
 
 // A stored description that fails the export-time check (the rule changed since it was stored, or the row was written
 // outside the import) never fails the document: its response is left out and listed with reason
-// response_description_unsafe, and the text appears nowhere.
+// the reason the shared check (APIDescriptionVerdict) gives at import, and the text appears nowhere.
 func TestAPIOpenAPI31DeclaredResponseUnsafeStoredTextIsOmitted(t *testing.T) {
 	in, _ := apiGraphFixture(t)
 	id, err := APIOperationKey(in.Operations[0].Identity)
@@ -385,8 +385,10 @@ func TestAPIOpenAPI31DeclaredResponseUnsafeStoredTextIsOmitted(t *testing.T) {
 		"202": "![t](//evil.example/p.png)",
 		"203": strings.Repeat("a", 1025),
 		"204": "See www.evil.example/login",
+		"205": "a\x07b",
 		"404": "Not found",
 	}
+	wantReason := map[string]string{"200": "markup", "201": "markup", "202": "markup", "203": "too_long", "204": "markup", "205": "unsafe", "404": ""}
 	d := APIDeclaredResponses{Status: "declared"}
 	for sel, text := range texts {
 		d.Responses = append(d.Responses, APIDeclaredResponse{Selector: sel, DescriptionStatus: OfflineOpenAPIDescriptionRetained, Description: text})
@@ -402,9 +404,9 @@ func TestAPIOpenAPI31DeclaredResponseUnsafeStoredTextIsOmitted(t *testing.T) {
 		}
 	}
 	for sel, text := range texts {
-		want := "response_description_unsafe"
-		if sel == "404" {
-			want = ""
+		want := ""
+		if wantReason[sel] != "" {
+			want = "response_description_" + wantReason[sel]
 		}
 		if got[sel] != want {
 			t.Errorf("%s: omission %q, want %q", sel, got[sel], want)
@@ -439,5 +441,29 @@ func TestAPIOpenAPI31DeclaredResponseHiddenSetsAreOmitted(t *testing.T) {
 	}
 	if len(got) != 2 || !got["response_set_capped"] || !got["response_set_invalid"] {
 		t.Errorf("operation-level omissions %v in %+v", got, p.Omissions)
+	}
+}
+
+// The check applied when a description is imported and again when one is exported is one function: for every text its
+// verdict is the status the normalizer stores, with or without the value filter.
+func TestAPIDescriptionVerdictIsTheImportCheck(t *testing.T) {
+	approve := oaRespPolicy().ApproveDescription
+	for text, want := range map[string]string{
+		"Not found": OfflineOpenAPIDescriptionRetained, "": OfflineOpenAPIDescriptionAbsent,
+		"<b>x</b>": OfflineOpenAPIDescriptionMarkup, "a\x07b": OfflineOpenAPIDescriptionUnsafe,
+		strings.Repeat("a", 1025): OfflineOpenAPIDescriptionTooLong, "the secret": OfflineOpenAPIDescriptionRedacted,
+	} {
+		if got := APIDescriptionVerdict(text, approve); got != want {
+			t.Errorf("%q: %q, want %q", text, got, want)
+		}
+		b, _ := json.Marshal(text)
+		spec := `{"openapi":"3.1.0","info":{"title":"t","version":"1"},"paths":{"/a":{"get":{"responses":{"204":{"description":` + string(b) + `}}}}}}`
+		res, err := NormalizeOfflineOpenAPI(context.Background(), []byte(spec), DefaultOfflineOpenAPILimits(), oaOrigin, oaRespPolicy())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st := res.Operations[0].Responses[0].DescriptionStatus; st != want {
+			t.Errorf("%q: the import stores %q, the check says %q", text, st, want)
+		}
 	}
 }

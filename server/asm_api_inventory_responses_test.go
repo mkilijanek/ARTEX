@@ -261,8 +261,8 @@ func TestASMAPIInventoryDeclaredResponsesDiscoveryAndLegacy(t *testing.T) {
 }
 
 // A stored description the export check rejects (a row written outside the import, as the database checks do not know
-// the export rule) never fails the export or reports it too large: the response is left out and named with reason
-// response_description_unsafe, and the text appears in no export.
+// the import check) never fails the export or reports it too large: the response is left out and named with the reason
+// the shared check gives (markup, redacted, ...), and the text appears in no export.
 func TestASMAPIInventoryDeclaredResponsesUnsafeStoredText(t *testing.T) {
 	sch := apiOAS31Schema(t)
 	f := newAPIInvFixture(t)
@@ -272,7 +272,7 @@ func TestASMAPIInventoryDeclaredResponsesUnsafeStoredText(t *testing.T) {
 	if _, err := pg.IngestAPIRevision(ctx, respImport(t, pg, sid, host, respSpecA, asmImportSource)); err != nil {
 		t.Fatal(err)
 	}
-	for sel, text := range map[string]string{"404": "[x](javascript&colon;alert(1))", "2XX": "![t](//evil.example/p.png)", "default": "See www.evil.example/login"} {
+	for sel, text := range map[string]string{"404": "[x](javascript&colon;alert(1))", "2XX": "![t](//evil.example/p.png)", "default": "See www.evil.example/login", "401": "Use key sk_live_4f9a8b7c6d5e4f3a2b1c"} {
 		res, err := pg.ExecContext(ctx, `UPDATE asm_api_response_declarations SET description = $1 WHERE schedule_id = $2 AND selector = $3 AND description_status = 'retained'`, text, sid, sel)
 		if err != nil {
 			t.Fatal(err)
@@ -301,9 +301,9 @@ func TestASMAPIInventoryDeclaredResponsesUnsafeStoredText(t *testing.T) {
 			got[st], _ = m["reason"].(string)
 		}
 	}
-	for _, sel := range []string{"404", "2XX", "default"} {
-		if got[sel] != "response_description_unsafe" {
-			t.Errorf("%s: omission %q", sel, got[sel])
+	for sel, want := range map[string]string{"404": "markup", "2XX": "markup", "default": "markup", "401": "redacted"} {
+		if got[sel] != "response_description_"+want {
+			t.Errorf("%s: omission %q, want %s", sel, got[sel], want)
 		}
 	}
 	canon := f.get(t, base+"/api_inventory.json")
@@ -311,7 +311,7 @@ func TestASMAPIInventoryDeclaredResponsesUnsafeStoredText(t *testing.T) {
 		t.Fatalf("api_inventory.json = %d %s", canon.Code, canon.Body)
 	}
 	for name, body := range map[string][]byte{"openapi.json": doc, "api_inventory.json": canon.Body.Bytes()} {
-		for _, s := range []string{"javascript", "evil.example"} {
+		for _, s := range []string{"javascript", "evil.example", "sk_live"} {
 			if bytes.Contains(body, []byte(s)) {
 				t.Errorf("%s carries %q", name, s)
 			}

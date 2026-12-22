@@ -21,8 +21,9 @@ import (
 // defaults, enums, descriptions, links, callbacks, webhooks and vendor
 // extensions are inert and never copied to the result, with one exception
 // (#324, owner decision of 2026-12-19): the description of a declared response
-// is retained as inert, untrusted text when it is bounded, valid, free of
-// control, format and markup characters and approved by the policy, and is
+// is retained as inert, untrusted text when it passes APIDescriptionVerdict
+// (bounded, valid, free of control, format and markup characters and approved
+// by the policy, a best-effort value filter with known limits), and is
 // otherwise withheld whole with its reason (OfflineOpenAPIResponse). Of a schema, only the
 // allowlisted format, the integer bounds the claim model accepts and the
 // presence of a pattern, enum or default (never its content) are carried.
@@ -115,8 +116,10 @@ type OfflineOpenAPIPolicy struct {
 	ApprovePath func(path string) bool
 	ApproveName func(parent []APIPathSegment, name string) bool
 	// ApproveDescription (#324) receives a response description that is
-	// already bounded, valid, free of control and format characters and of
-	// markup, with its whitespace collapsed. It returns "" to retain it, or the
+	// already bounded, valid and free of control and format characters, with
+	// its whitespace collapsed (APIDescriptionVerdict, the one check, which
+	// also runs it again at export time). It is a best-effort filter for
+	// values, not a guarantee that none is retained. It returns "" to retain it, or the
 	// withholding status (OfflineOpenAPIDescriptionRedacted or
 	// OfflineOpenAPIDescriptionSourcePolicy) to withhold it whole. Nil withholds
 	// every description as OfflineOpenAPIDescriptionSourcePolicy.
@@ -799,38 +802,62 @@ func (n *oaNormalizer) description(raw any, has bool) (string, string) {
 		return "", OfflineOpenAPIDescriptionUnsafe
 	}
 	s = strings.Join(strings.Fields(s), " ")
-	switch {
-	case s == "":
-		return "", OfflineOpenAPIDescriptionAbsent
-	case len(s) > OfflineOpenAPIMaxDescriptionBytes:
-		n.omit("response_description_too_long")
-		return "", OfflineOpenAPIDescriptionTooLong
-	case !apiSafeText(s, OfflineOpenAPIMaxDescriptionBytes):
-		n.omit("response_description_unsafe")
-		return "", OfflineOpenAPIDescriptionUnsafe
-	case oaDescriptionMarkupRE.MatchString(s):
-		n.omit("response_description_markup")
-		return "", OfflineOpenAPIDescriptionMarkup
-	}
-	switch n.pol.ApproveDescription(s) {
-	case "":
-		return s, OfflineOpenAPIDescriptionRetained
+	status := APIDescriptionVerdict(s, n.pol.ApproveDescription)
+	switch status {
+	case OfflineOpenAPIDescriptionRetained:
+		return s, status
+	case OfflineOpenAPIDescriptionTooLong, OfflineOpenAPIDescriptionUnsafe, OfflineOpenAPIDescriptionMarkup:
+		n.omit("response_description_" + status)
 	case OfflineOpenAPIDescriptionRedacted:
 		n.redacted = true
 		n.omit("response_description_redacted")
-		return "", OfflineOpenAPIDescriptionRedacted
-	default:
-		// The source does not retain descriptions (or the policy answered something else): withheld, not counted as
-		// a loss of the document.
-		return "", OfflineOpenAPIDescriptionSourcePolicy
 	}
+	// Absent (an empty text) and source_policy are not counted as a loss of the document.
+	return "", status
 }
 
-// oaDescriptionMarkupRE finds what a CommonMark or HTML viewer of the export
-// could render as markup or follow as a script-capable link: angle brackets,
-// and javascript:, vbscript: and data: schemes. Such a description is withheld,
-// never escaped (escaping would rewrite the source text).
-var oaDescriptionMarkupRE = regexp.MustCompile(`(?i)[<>]|\b(?:javascript|vbscript|data)\s*:`)
+// APIDescriptionVerdict is the one check of a declared response description, applied when it is imported and again
+// when it is exported (also to a record stored earlier, by an older rule or outside the import). s has its whitespace
+// collapsed. It returns OfflineOpenAPIDescriptionRetained when the text may be kept, else the status it is withheld
+// with: absent (empty), too_long, unsafe (control or format characters), redacted or source_policy (the answer of
+// approve, a best-effort value filter that can miss a value and can refuse harmless text; nil approves everything) or
+// markup (oaDescriptionMarkupRE). The value filter decides before the markup rule, so a URL reads as redacted.
+func APIDescriptionVerdict(s string, approve func(string) string) string {
+	switch {
+	case s == "":
+		return OfflineOpenAPIDescriptionAbsent
+	case len(s) > OfflineOpenAPIMaxDescriptionBytes:
+		return OfflineOpenAPIDescriptionTooLong
+	case !apiSafeText(s, OfflineOpenAPIMaxDescriptionBytes):
+		return OfflineOpenAPIDescriptionUnsafe
+	}
+	if approve != nil {
+		switch st := approve(s); st {
+		case "":
+		case OfflineOpenAPIDescriptionRedacted:
+			return st
+		default:
+			// The source does not retain descriptions (or the filter answered something else).
+			return OfflineOpenAPIDescriptionSourcePolicy
+		}
+	}
+	if oaDescriptionMarkupRE.MatchString(s) {
+		return OfflineOpenAPIDescriptionMarkup
+	}
+	return OfflineOpenAPIDescriptionRetained
+}
+
+// oaDescriptionMarkupRE finds what a CommonMark, GFM or HTML viewer of the export could render as markup, a link or an
+// image, or follow as a script-capable link. The export keeps a description as inert text, so a text with any of these
+// is withheld whole, never escaped (escaping would rewrite the source text):
+//   - "<" and ">": raw HTML, autolinks;
+//   - "&": entity and character references, which CommonMark decodes in link destinations ("javascript&colon;");
+//   - a backtick: code spans and fences;
+//   - "](": a link or image destination (also "] (" after whitespace);
+//   - "//": a protocol-relative or absolute URL ("//host/x", "https://host/x");
+//   - "www.": a GFM extended autolink;
+//   - javascript:, vbscript: and data: schemes, with optional whitespace before the colon.
+var oaDescriptionMarkupRE = regexp.MustCompile(`(?i)[<>&\x60]|\]\s*\(|//|\bwww\.|\b(?:javascript|vbscript|data)\s*:`)
 
 func oaSelector(s string) bool {
 	if s == "default" {

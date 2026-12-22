@@ -469,10 +469,18 @@ func TestASMAPIReadPaginationAndTruncation(t *testing.T) {
 	}
 
 	// The byte bound: a page holds what fits and says so; walking still returns everything; a record over it is 413.
-	full, _ := f.walk(t, schema)
+	full, fullPages := f.walk(t, schema)
+	// The declared_responses entry of the schema header counts against the bound of every page.
+	var head struct {
+		Declared *apiCanonDeclaredResponses `json:"declared_responses"`
+	}
+	if err := json.Unmarshal(fullPages[0].Schema.Operation, &head); err != nil || head.Declared == nil {
+		t.Fatalf("the schema header has no declared_responses (%v): %s", err, fullPages[0].Schema.Operation)
+	}
+	reserved := apiReadHeaderBytes(head.Declared)
 	biggest := 0
 	for _, it := range full {
-		biggest = max(biggest, len(it)+1)
+		biggest = max(biggest, reserved+len(it)+1)
 	}
 	saved := apiReadMaxBytes
 	t.Cleanup(func() { apiReadMaxBytes = saved })
