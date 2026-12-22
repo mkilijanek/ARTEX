@@ -946,6 +946,15 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 				return err
 			}
 		}
+		// The run's unverified candidates, stored in this transaction (ADR 0022 C7). Against an unreadable baseline the
+		// references are unknown, so nothing is stored and the run's candidates stay unknown (no notice).
+		if !unreadable {
+			sel, err := s.asmWriteCandidates(t, cur.Assets, base.Assets)
+			if err != nil {
+				return err
+			}
+			asmCandidateCounters(c, sel)
+		}
 		c["assets"], c["findings"] = int64(len(cur.Assets)), int64(len(cur.Findings))
 		asmApplyTokens(ses.run.ID, c)
 		if cov.File != nil {

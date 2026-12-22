@@ -149,7 +149,7 @@ func TestASMFinalizeCandidateCapIsExplicit(t *testing.T) {
 		if !slices.Contains(got, ref) || !slices.Contains(got, byKey[0]) || slices.Contains(got, byKey[1]) {
 			t.Errorf("recorded %v, want the baseline reference %s and the smallest key %s", got, ref, byKey[0])
 		}
-		c := a.counters(&db.ASMRun{ID: a.run})
+		c := a.asmFixture.counters(&db.ASMRun{ID: a.run})
 		if c[asmCtrCandidatesTruncated] != 1 || c[asmCtrCandidatesRecorded] != 2 {
 			t.Errorf("counters %v", c)
 		}
@@ -183,7 +183,7 @@ func TestASMFinalizeCandidateCapIsExplicit(t *testing.T) {
 		if err != nil || n == nil || !n.Refused || n.Recorded != 0 || len(cands) != 0 || n.Offered != 3 {
 			t.Fatalf("notice %+v candidates %v (%v), want refused with nothing written", n, cands, err)
 		}
-		if c := a.counters(&db.ASMRun{ID: a.run}); c[asmCtrCandidatesRefused] != 1 {
+		if c := a.asmFixture.counters(&db.ASMRun{ID: a.run}); c[asmCtrCandidatesRefused] != 1 {
 			t.Errorf("counters %v", c)
 		}
 		if s := a.artifact(&db.ASMRun{ID: a.run}, "summary.md"); !strings.Contains(s, "refused") {

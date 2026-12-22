@@ -179,10 +179,11 @@ type asmRuntime struct {
 	bannerTimeout  time.Duration                                                     // 0: asmBannerTimeout
 	settleGrace    time.Duration                                                     // 0: asmSettleGrace
 	breakers       map[int64]*asm.Breaker
-	recordObs      asmObsWriter      // nil: db.RecordASMObservation (asm_observe.go)
-	recordCov      asmCovWriter      // nil: db.RecordASMCoverage (asm_coverage.go)
-	apiDoc         *asm.APIDocBudget // nil: asm.DefaultAPIDocBudget (declared-metadata discovery, asm_api_doc.go)
-	apiDocWaiting  func()            // nil in production; tests learn that a pass waits for another's lock
+	recordObs      asmObsWriter           // nil: db.RecordASMObservation (asm_observe.go)
+	recordCov      asmCovWriter           // nil: db.RecordASMCoverage (asm_coverage.go)
+	apiDoc         *asm.APIDocBudget      // nil: asm.DefaultAPIDocBudget (declared-metadata discovery, asm_api_doc.go)
+	apiDocWaiting  func()                 // nil in production; tests learn that a pass waits for another's lock
+	candidates     *db.ASMCandidateLimits // nil: db.DefaultASMCandidateLimits (asm_candidates.go); tests lower the bounds
 
 	mu        sync.Mutex
 	limiters  map[int64]*asm.Limiter
@@ -1601,7 +1602,8 @@ func asmSummary(ses *asmSession, status, stop string, now time.Time, hasBase boo
 	if c["filtered_hosts"] > 0 { // a complete run can become the baseline while these hosts were only partly scanned
 		fmt.Fprintf(&b, "- Filtered hosts (partial port scan): %d\n", c["filtered_hosts"])
 	}
-	asmSummaryCoverage(&b, r) // coverage version, coverage_missing and the unverified counts (#381)
+	asmSummaryCandidates(&b, c) // a truncated, unstorable or refused candidate record (ADR 0022 C7)
+	asmSummaryCoverage(&b, r)   // coverage version, coverage_missing and the unverified counts (#381)
 	b.WriteString("\n")
 	asmSummaryCoverageCounts(&b, cov) // entries per outcome, overall and per check (#379)
 	owned := 0

@@ -282,6 +282,13 @@ func TestASMSwitchGapsCurrentMismatch(t *testing.T) {
 		asmSwitchCheckRow(t, "run 1, empty baseline, complete="+map[bool]string{true: "true", false: "false"}[complete], r.gaps(),
 			[]string{asmGapIPLiteral}, seen)
 	}
+	// asmFinalize stores the run's candidates itself, once: the record written above for the comparison goes first.
+	if _, err := pg.Exec(`DELETE FROM asm_candidate_runs WHERE run_id = $1`, a.run); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.Exec(`DELETE FROM asm_candidate_observations WHERE run_id = $1`, a.run); err != nil {
+		t.Fatal(err)
+	}
 	if fin := a.mustOK(a.ctx, "asm_finish_run", `{"summary":"run 1"}`); fin["status"] == "" {
 		t.Fatalf("finish run 1: %v", fin)
 	}
