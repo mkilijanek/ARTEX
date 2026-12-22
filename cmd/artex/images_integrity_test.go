@@ -98,7 +98,7 @@ func TestRootDockerfileVerifiesArchivesBeforeUnpacking(t *testing.T) {
 		"pd_fetch":  regexp.MustCompile(`(?:^|\s)pd_fetch [a-z/]+ "\$[A-Z_]+" ([a-z]+) ` + argRef + ` ` + argRef + `;`),
 	}
 	for name, re := range calls {
-		all := regexp.MustCompile(`(?:^|\s)` + name + ` [^;]*;`).FindAllString(run, -1)
+		all := regexp.MustCompile(`(?:^|\s)`+name+` [^;]*;`).FindAllString(run, -1)
 		n := 0
 		for _, c := range all {
 			if strings.Contains(c, "()") {
