@@ -28,9 +28,11 @@ var (
 	sourceKeyColumns     = append(append([]string{}, sourceKeyColumns5015...), "source")
 )
 
-// dropSourceKeyMigrationIfRecorded runs the recipe of 5023 when the ledger has it (it is the newest, so it runs first).
+// dropSourceKeyMigrationIfRecorded runs the recipe of 5023 when the ledger has it, after the recipe of 5024 (which is
+// newer, so it runs first).
 func dropSourceKeyMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
+	dropResponseDeclarationsMigrationIfRecorded(t, d) // 5024 is newer: its recipe runs first
 	var n int
 	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5023`).Scan(&n); err != nil {
 		t.Fatal(err)
@@ -130,12 +132,12 @@ func TestMigrationASMObservationSourceKeyOlderBinaryRefusesUnlessAllowed(t *test
 	sourceKeyFixture(t, d, "older", false)
 	conn := tmp.Conn(t)
 	rows := sourceKeyRows(t, conn)
-	older := migrationSet(t, fstest.MapFS{sourceKeyMigration: nil})
+	older := migrationSet(t, fstest.MapFS{sourceKeyMigration: nil, responseDeclarationsMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5023", sourceKeyMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5023")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5024")
 	startMigrated(t, tmp, older)
 	requireObservationKey(t, "after the older binary start", conn, sourceKeyColumns)
 	requireEmbeddedLedger(t, readLedger(t, conn))
@@ -157,6 +159,8 @@ func TestMigrationASMObservationSourceKeyDropRecipeIsGuardedAndReversible(t *tes
 	ctx := context.Background()
 	embedded := readLedger(t, d.DB)
 	sid := sourceKeyFixture(t, d, "drop", false)
+	dropResponseDeclarationsMigrationIfRecorded(t, d) // 5024 is newer: its recipe runs first
+	embedded = readLedger(t, d.DB)
 	all := sourceKeyRows(t, d.DB)
 	if len(all) != 5 {
 		t.Fatalf("the fixture stored %d observations, want 5 (3 single-source, 2 facts of two sources)", len(all))
@@ -261,7 +265,7 @@ func TestMigrationASMObservationSourceKeyDropRecipeIsGuardedAndReversible(t *tes
 // and a second start changes nothing.
 func TestMigrationASMObservationSourceKeyUpgradeKeepsRows(t *testing.T) {
 	tmp := migrationTemp(t, "obssrcupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{sourceKeyMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{sourceKeyMigration: nil, responseDeclarationsMigration: nil}))
 	conn := tmp.Conn(t)
 	requireObservationKey(t, "before the upgrade", conn, sourceKeyColumns5015)
 	d := openWithoutMigrating(t, tmp)

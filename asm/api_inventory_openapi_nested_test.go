@@ -194,7 +194,7 @@ func TestAPIOpenAPI31NestedUnknown(t *testing.T) {
 	f.claims = append(f.claims, obsClaim(leaf, APISchemaKindType, "string", "o1", 0),
 		docClaim(clash, APISchemaKindType, "string", "spec-a", "a1", 0), docClaim(clash, APISchemaKindType, "integer", "spec-b", "b1", 0))
 	got, doc := f.project(apiOpenAPIDefaultNestedBounds())
-	want := []APIProjectionOmission{{clash, "nested_schema_type_unknown"}, {leaf, "nested_schema_type_unknown"}, {orphan, "nested_schema_parent_not_stored"}}
+	want := []APIProjectionOmission{{ID: clash, Reason: "nested_schema_type_unknown"}, {ID: leaf, Reason: "nested_schema_type_unknown"}, {ID: orphan, Reason: "nested_schema_parent_not_stored"}}
 	sort.Slice(want, func(i, j int) bool { return want[i].ID < want[j].ID })
 	if fmt.Sprint(got.Omissions) != fmt.Sprint(want) {
 		t.Fatalf("omissions %+v, want %+v", got.Omissions, want)
@@ -207,7 +207,7 @@ func TestAPIOpenAPI31NestedUnknown(t *testing.T) {
 	child := f.body(post, "request", "", prop("x"))
 	f.doc(child, APISchemaKindType, "string", APISchemaKindRequiredness, APISchemaRequired)
 	got, doc = f.project(apiOpenAPIDefaultNestedBounds())
-	if fmt.Sprint(got.Omissions) != fmt.Sprint([]APIProjectionOmission{{child, "nested_schema_parent_not_stored"}}) {
+	if fmt.Sprint(got.Omissions) != fmt.Sprint([]APIProjectionOmission{{ID: child, Reason: "nested_schema_parent_not_stored"}}) {
 		t.Fatalf("omissions %+v", got.Omissions)
 	}
 	if s := apiNestedSchemaOf(t, doc, "/items", "post", "requestBody"); s != `{"content":{"application/json":{"schema":{"properties":{"x":{"type":"string","x-artex-requiredness":"required"}},"required":["x"],"x-artex-placeholder":true,"x-artex-record":"not_stored"},"x-artex-placeholder":true}},"x-artex-requiredness":"unknown"}` {
@@ -228,7 +228,7 @@ func TestAPIOpenAPI31NestedBounds(t *testing.T) {
 		f.doc(k, APISchemaKindType, "object")
 	}
 	got, doc := f.project(apiOpenAPINestedBounds{depth: 1, nodes: 100})
-	want := []APIProjectionOmission{{ab, "nested_schema_depth_bound"}, {abc, "nested_schema_depth_bound"}}
+	want := []APIProjectionOmission{{ID: ab, Reason: "nested_schema_depth_bound"}, {ID: abc, Reason: "nested_schema_depth_bound"}}
 	sort.Slice(want, func(i, j int) bool { return want[i].ID < want[j].ID })
 	if fmt.Sprint(got.Omissions) != fmt.Sprint(want) {
 		t.Fatalf("depth omissions %+v, want %+v", got.Omissions, want)
@@ -237,7 +237,7 @@ func TestAPIOpenAPI31NestedBounds(t *testing.T) {
 		t.Errorf("depth cut %s", s)
 	}
 	got, doc = f.project(apiOpenAPINestedBounds{depth: 64, nodes: 2})
-	want = []APIProjectionOmission{{abc, "nested_schema_node_bound"}, {z, "nested_schema_node_bound"}}
+	want = []APIProjectionOmission{{ID: abc, Reason: "nested_schema_node_bound"}, {ID: z, Reason: "nested_schema_node_bound"}}
 	sort.Slice(want, func(i, j int) bool { return want[i].ID < want[j].ID })
 	if fmt.Sprint(got.Omissions) != fmt.Sprint(want) {
 		t.Fatalf("node omissions %+v, want %+v", got.Omissions, want)
@@ -267,7 +267,7 @@ func TestAPIOpenAPI31NestedDefaultDepth(t *testing.T) {
 		if extra == 0 && len(got.Omissions) != 0 {
 			t.Fatalf("omissions at the bound %+v", got.Omissions)
 		}
-		if extra == 1 && fmt.Sprint(got.Omissions) != fmt.Sprint([]APIProjectionOmission{{last, "nested_schema_depth_bound"}}) {
+		if extra == 1 && fmt.Sprint(got.Omissions) != fmt.Sprint([]APIProjectionOmission{{ID: last, Reason: "nested_schema_depth_bound"}}) {
 			t.Fatalf("omissions past the bound %+v", got.Omissions)
 		}
 		mapping := APIOriginIdentity{ScheduleID: 1, Scheme: "https", Host: "api.example.test", Port: 8443, BasePath: "/api"}

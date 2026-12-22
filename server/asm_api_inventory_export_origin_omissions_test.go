@@ -26,7 +26,7 @@ func TestASMAPIInventoryOpenAPIOriginOmissions(t *testing.T) {
 		doc := strings.ReplaceAll(apiInvalidDoc, "/things", path)
 		mapping := asm.APIOriginIdentity{ScheduleID: sid, Scheme: "https", Host: host, BasePath: "/"}
 		res, err := asm.NormalizeOfflineOpenAPI(ctx, []byte(doc), asm.DefaultOfflineOpenAPILimits(), mapping,
-			asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy})
+			asmImportPolicy())
 		if err != nil {
 			t.Fatal(err)
 		}

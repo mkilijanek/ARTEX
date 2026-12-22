@@ -152,6 +152,9 @@ type APIIngestOperation struct {
 	// asm.APIOperationClaimKindAuth with a token of the closed set asm.APIAuthTokens. Only a specification revision may
 	// carry them.
 	Claims []APIIngestClaim
+	// Responses is what the operation declares about its responses in this revision (migration 5024, issue #324); nil
+	// stores no set, so the operation's responses stay unknown. Only a specification revision may carry it.
+	Responses *APIIngestResponseSet
 }
 
 // APIIngestParameter is one parameter of a revision; its identity names the operation, which must be in the revision.
@@ -260,6 +263,10 @@ type apiPrepared struct {
 	claims []asm.APISchemaClaim
 	// opClaims are the deduplicated documented operation claims of the revision, sorted by operation, kind and value.
 	opClaims []asm.APIOperationClaim
+	// respSets and respDecls are the response sets and declarations of the revision (migration 5024), sorted by
+	// operation (and selector).
+	respSets  []apiRespSetRec
+	respDecls []apiRespDeclRec
 }
 
 func factKind(sourceKind string) string {
@@ -312,6 +319,9 @@ func prepareAPIRevision(in APIRevisionInput) (*apiPrepared, error) {
 		if err := p.addOperationClaims(id, o.Claims); err != nil {
 			return bad()
 		}
+		if err := p.addResponses(id, o.Responses); err != nil {
+			return bad()
+		}
 	}
 	for _, q := range in.Parameters {
 		if q.Identity.ScheduleID != in.ScheduleID || !apiEvidence.MatchString(q.EvidenceRef) {
@@ -361,6 +371,9 @@ func prepareAPIRevision(in APIRevisionInput) (*apiPrepared, error) {
 	if err := p.validateOperationClaims(); err != nil {
 		return bad()
 	}
+	if err := p.validateResponses(); err != nil {
+		return bad()
+	}
 	for _, o := range origins {
 		p.origins = append(p.origins, o)
 	}
@@ -380,7 +393,10 @@ func prepareAPIRevision(in APIRevisionInput) (*apiPrepared, error) {
 // the sorted claims (parameter, kind, value, confidence) appended; the same revision id with other claims is a conflict.
 // A revision with documented operation claims (migration 5019, #442) is hashed as "api-revision/v4" with the parameter
 // claims (possibly none) and the sorted operation claims (operation, kind, value, confidence) appended; one without any
-// keeps its v2 or v3 hash, byte for byte, so the revisions stored before 5019 still replay as no-ops.
+// keeps its v2 or v3 hash, byte for byte, so the revisions stored before 5019 still replay as no-ops. A revision with
+// response sets (migration 5024, #324) is hashed as "api-revision/v5" with the claims and operation claims (possibly
+// none), the sorted sets (operation, status) and the sorted declarations (operation, selector, content flag, description
+// status, retained description) appended; one without any keeps its v2, v3 or v4 hash, byte for byte.
 func apiRevisionDigestInput(p *apiPrepared) []byte {
 	ops := make([][2]string, len(p.ops))
 	for i, o := range p.ops {
@@ -397,7 +413,7 @@ func apiRevisionDigestInput(p *apiPrepared) []byte {
 		params[i] = [2]string{q.ID, q.OperationID}
 	}
 	sort.Slice(params, func(i, j int) bool { return params[i][0] < params[j][0] })
-	if len(p.claims) == 0 && len(p.opClaims) == 0 {
+	if len(p.claims) == 0 && len(p.opClaims) == 0 && len(p.respSets) == 0 {
 		b, _ := json.Marshal([]any{"api-revision/v2", p.in.SourceKind, p.in.ScopeRevision, p.in.ParserRevision, p.in.PolicyRevision, p.in.Coverage, ops, params})
 		return b
 	}
@@ -405,13 +421,18 @@ func apiRevisionDigestInput(p *apiPrepared) []byte {
 	for i, c := range p.claims {
 		claims[i] = [4]string{c.ParameterID, c.Kind, c.Value, c.Confidence}
 	}
-	if len(p.opClaims) == 0 {
+	if len(p.opClaims) == 0 && len(p.respSets) == 0 {
 		b, _ := json.Marshal([]any{"api-revision/v3", p.in.SourceKind, p.in.ScopeRevision, p.in.ParserRevision, p.in.PolicyRevision, p.in.Coverage, ops, params, claims})
 		return b
 	}
 	opClaims := make([][4]string, len(p.opClaims))
 	for i, c := range p.opClaims {
 		opClaims[i] = [4]string{c.OperationID, c.Kind, c.Value, c.Confidence}
+	}
+	if len(p.respSets) > 0 {
+		sets, decls := p.apiResponseDigest()
+		b, _ := json.Marshal([]any{"api-revision/v5", p.in.SourceKind, p.in.ScopeRevision, p.in.ParserRevision, p.in.PolicyRevision, p.in.Coverage, ops, params, claims, opClaims, sets, decls})
+		return b
 	}
 	b, _ := json.Marshal([]any{"api-revision/v4", p.in.SourceKind, p.in.ScopeRevision, p.in.ParserRevision, p.in.PolicyRevision, p.in.Coverage, ops, params, claims, opClaims})
 	return b
@@ -628,6 +649,10 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $
 		return res, err
 	}
 	if err = p.writeOperationClaimChanges(ctx, tx, opChanges); err != nil {
+		return res, err
+	}
+	// The response declarations (#324) follow the operation observations their sets' foreign key names.
+	if err = p.writeResponses(ctx, tx); err != nil {
 		return res, err
 	}
 	if err = opt.stage("before_commit"); err != nil {

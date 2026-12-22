@@ -38,3 +38,4 @@
 /db/testdata/upgrade/rollback-drop-5021.sql      @mkilijanek
 /db/testdata/upgrade/rollback-drop-5022.sql      @mkilijanek
 /db/testdata/upgrade/rollback-drop-5023.sql      @mkilijanek
+/db/testdata/upgrade/rollback-drop-5024.sql      @mkilijanek

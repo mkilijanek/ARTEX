@@ -4,6 +4,27 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: declared API responses are kept, bodyless ones included (#324, Refs #328)
+
+- Migration `5024_asm_api_response_declarations.sql` (downgrade-safe: yes; the next number after `5023`, provisional until
+  merge, ADR 0022 C10): two new tables, `asm_api_response_sets` and `asm_api_response_declarations`. An offline OpenAPI
+  import now stores, per operation, whether it declares responses and, per declared response, its status selector
+  (`100`-`599`, `1XX`-`5XX`, `default`), whether it declares content and its description: bounded to 1024 bytes,
+  whitespace collapsed, no control or format character, none of ``< > & ` ]( // www.`` or a `javascript:`, `vbscript:`
+  or `data:` scheme, and approved by a best-effort value filter (it can miss a value, for example one stated in prose), else withheld whole
+  with its reason. The same check runs again at export time, also on records stored earlier: a stored text that fails it
+  is withheld with its reason (`response_description_markup`, `_redacted`, ...) and never fails the export. A declared set merged
+  beside a capped or invalid set of another source is listed with `response_set_capped` or `response_set_invalid`.
+  Declared-metadata discovery keeps statuses but no descriptions. A `204` or a description-only
+  `404` now appears in the per-origin `openapi.json` with its declared description and no `content`; a withheld
+  description is listed in the projection omissions with the operation, status and reason, never invented. Operations of
+  revisions stored before 5024 show `x-artex-declared-responses: unknown`. The offline parser is `offline-openapi/3`, so
+  every document gets one new revision on its next import. Drop recipe `rollback-drop-5024.sql` runs first of all the
+  recipes and loses only the stored declarations; see `docs/schema-upgrade.md`.
+- ASM Inventory > APIs > Omission manifest shows the status selector of a withheld declared response next to its
+  operation and reason (for example `response_description_markup <operation> response 418`), as text; a value outside the
+  selector grammar reads `(unreadable value)`.
+
 ### Changed: conflict-aware multi-source ASM projection (#561, Refs #542 #548 #559)
 
 - Every field the `assets.json` projection fills is classified in one reviewed table (`asmProjectionFields` in

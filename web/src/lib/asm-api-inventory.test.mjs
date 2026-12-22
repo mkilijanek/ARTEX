@@ -1110,6 +1110,49 @@ test('parseOpenAPIOmissions marks only an export omission of scope exactly "sele
   );
 });
 
+// #324: a projection omission of one declared response carries its status selector (asm.APIProjectionOmission.Status):
+// 100-599, 1XX-5XX or default, kept as text; any other value reads unreadable; an entry without one has no status key;
+// export_omissions carry no status, so one there is ignored.
+test("parseOpenAPIOmissions keeps a declared response's status selector, checked against its grammar", () => {
+  const p = (status) => ({
+    id: OP1,
+    reason: "response_description_markup",
+    ...(status === undefined ? {} : { status }),
+  });
+  const m = parseOpenAPIOmissions({
+    "x-artex-inventory": {
+      omissions: [
+        p("404"),
+        p("5XX"),
+        p("default"),
+        p("100"),
+        p("599"),
+        p(undefined),
+        p("5xx"),
+        p("600"),
+        p("099"),
+        p("6XX"),
+        p("Default"),
+        p("<b>404</b>"),
+        p(" 404"),
+        p("4044"),
+        p(404),
+        p(null),
+        p(["404"]),
+      ],
+      export_omissions: [{ entity: "operation", id: OP2, reason: "origin_unknown", status: "404" }],
+    },
+  });
+  const plain = { entity: null, id: OP1, reason: "response_description_markup" };
+  assert.deepEqual(m.projection.entries, [
+    ...["404", "5XX", "default", "100", "599"].map((status) => ({ ...plain, status })),
+    plain,
+    ...Array(11).fill({ ...plain, status: OMISSION_UNREADABLE }),
+  ]);
+  assert.equal("status" in m.projection.entries[5], false);
+  assert.deepEqual(m.exported.entries, [{ entity: "operation", id: OP2, reason: "origin_unknown" }]);
+});
+
 // The x-artex-inventory of a document of scope s (the server echoes schedule_id, selection and origin_id).
 const scopedDoc = (s, extra = {}) => ({
   "x-artex-inventory": {

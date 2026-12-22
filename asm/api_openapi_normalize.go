@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"mime"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Offline OpenAPI 3.0/3.1 structural normalization.
@@ -17,7 +19,12 @@ import (
 // supplied document (#/components/{schemas,parameters,requestBodies,responses,
 // headers}/Name), and the document's own servers, externalDocs, examples,
 // defaults, enums, descriptions, links, callbacks, webhooks and vendor
-// extensions are inert and never copied to the result. Of a schema, only the
+// extensions are inert and never copied to the result, with one exception
+// (#324, owner decision of 2026-12-19): the description of a declared response
+// is retained as inert, untrusted text when it passes APIDescriptionVerdict
+// (bounded, valid, free of control, format and markup characters and approved
+// by the policy, a best-effort value filter with known limits), and is
+// otherwise withheld whole with its reason (OfflineOpenAPIResponse). Of a schema, only the
 // allowlisted format, the integer bounds the claim model accepts and the
 // presence of a pattern, enum or default (never its content) are carried.
 //
@@ -49,8 +56,16 @@ const (
 	OfflineOpenAPISource = "offline_openapi"
 	// offline-openapi/2 (#323) adds the declared format (closed allowlist), the
 	// integer bounds and the presence flags of a schema node; every import keys
-	// a new revision once.
-	OfflineOpenAPIParserVersion = "offline-openapi/2"
+	// a new revision once. offline-openapi/3 (#324) adds the response
+	// declarations: each operation's response status (ResponsesStatus) and, per
+	// declared response, whether it declares content and its bounded, sanitized
+	// description or the reason it was withheld; every import keys a new
+	// revision once more.
+	OfflineOpenAPIParserVersion = "offline-openapi/3"
+
+	// OfflineOpenAPIMaxDescriptionBytes bounds a retained response description
+	// after whitespace normalization. A longer one is withheld, never truncated.
+	OfflineOpenAPIMaxDescriptionBytes = 1024
 
 	oaMaxPathSegments = 64 // APIParameterKey body path ceiling
 	// oaMaxSecurityAlternatives bounds the alternatives of one security
@@ -100,6 +115,47 @@ func (l OfflineOpenAPILimits) valid() bool {
 type OfflineOpenAPIPolicy struct {
 	ApprovePath func(path string) bool
 	ApproveName func(parent []APIPathSegment, name string) bool
+	// ApproveDescription (#324) receives a response description that is
+	// already bounded, valid and free of control and format characters, with
+	// its whitespace collapsed (APIDescriptionVerdict, the one check, which
+	// also runs it again at export time). It is a best-effort filter for
+	// values, not a guarantee that none is retained. It returns "" to retain it, or the
+	// withholding status (OfflineOpenAPIDescriptionRedacted or
+	// OfflineOpenAPIDescriptionSourcePolicy) to withhold it whole. Nil withholds
+	// every description as OfflineOpenAPIDescriptionSourcePolicy.
+	ApproveDescription func(description string) string
+}
+
+// Response declarations (#324). ResponsesStatus says what an operation
+// declares about its responses; a response's DescriptionStatus says whether
+// its description was retained or why it was withheld. The value is inert,
+// untrusted text: it is never interpreted, rendered or followed, and it is
+// withheld whole, never edited, when it fails the checks.
+const (
+	OfflineOpenAPIResponsesDeclared = "declared" // a responses object was read
+	OfflineOpenAPIResponsesNone     = "none"     // the operation declares no responses object
+	OfflineOpenAPIResponsesInvalid  = "invalid"  // the responses object is not an object
+
+	OfflineOpenAPIDescriptionRetained     = "retained"
+	OfflineOpenAPIDescriptionAbsent       = "absent"        // the response declares none (or an empty one)
+	OfflineOpenAPIDescriptionTooLong      = "too_long"      // over OfflineOpenAPIMaxDescriptionBytes
+	OfflineOpenAPIDescriptionUnsafe       = "unsafe"        // not a string, invalid UTF-8, control or format characters
+	OfflineOpenAPIDescriptionMarkup       = "markup"        // markup or a script-capable URL scheme
+	OfflineOpenAPIDescriptionRedacted     = "redacted"      // looks like it carries a value (policy)
+	OfflineOpenAPIDescriptionSourcePolicy = "source_policy" // the source does not retain descriptions
+	OfflineOpenAPIDescriptionUnresolved   = "unresolved"    // the response object could not be read
+)
+
+// ValidOfflineOpenAPIDescriptionStatus reports a member of the closed set of
+// description statuses.
+func ValidOfflineOpenAPIDescriptionStatus(s string) bool {
+	switch s {
+	case OfflineOpenAPIDescriptionRetained, OfflineOpenAPIDescriptionAbsent, OfflineOpenAPIDescriptionTooLong,
+		OfflineOpenAPIDescriptionUnsafe, OfflineOpenAPIDescriptionMarkup, OfflineOpenAPIDescriptionRedacted,
+		OfflineOpenAPIDescriptionSourcePolicy, OfflineOpenAPIDescriptionUnresolved:
+		return true
+	}
+	return false
 }
 
 type OfflineOpenAPISchemaNode struct {
@@ -150,6 +206,14 @@ type OfflineOpenAPIResponse struct {
 	Reasons  []string                  `json:"reasons"`
 	Headers  []OfflineOpenAPIParameter `json:"headers"`
 	Bodies   []OfflineOpenAPIBody      `json:"bodies"`
+	// DeclaresContent is set when the response declares at least one media
+	// type ("content" a non-empty object), whether or not any body was kept:
+	// "content": {} or no content is a bodyless response (#324).
+	DeclaresContent bool `json:"declares_content"`
+	// DescriptionStatus is OfflineOpenAPIDescriptionRetained with Description,
+	// or the reason it was withheld (Description empty).
+	DescriptionStatus string `json:"description_status"`
+	Description       string `json:"description,omitempty"`
 }
 
 type OfflineOpenAPIOperation struct {
@@ -160,6 +224,10 @@ type OfflineOpenAPIOperation struct {
 	Parameters  []OfflineOpenAPIParameter  `json:"parameters"`
 	RequestBody *OfflineOpenAPIRequestBody `json:"request_body,omitempty"`
 	Responses   []OfflineOpenAPIResponse   `json:"responses"`
+	// ResponsesStatus (#324) is OfflineOpenAPIResponsesDeclared (Responses holds
+	// every declared response with a valid selector), OfflineOpenAPIResponsesNone
+	// or OfflineOpenAPIResponsesInvalid.
+	ResponsesStatus string `json:"responses_status"`
 	// Auth is the documented security of the operation (#442); nil when
 	// neither the operation nor the document root declares "security".
 	Auth *OfflineOpenAPIAuth `json:"auth,omitempty"`
@@ -434,7 +502,7 @@ func (n *oaNormalizer) operation(method, path string, opm map[string]any, pathPa
 	}
 	before := n.omitTotal
 	op := OfflineOpenAPIOperation{ID: id, Method: method, Path: path, Status: OfflineOpenAPIComplete,
-		Parameters: []OfflineOpenAPIParameter{}, Responses: []OfflineOpenAPIResponse{}}
+		Parameters: []OfflineOpenAPIParameter{}, Responses: []OfflineOpenAPIResponse{}, ResponsesStatus: OfflineOpenAPIResponsesNone}
 	if _, ok := opm["callbacks"]; ok {
 		n.omit("callbacks_ignored")
 	}
@@ -473,8 +541,10 @@ func (n *oaNormalizer) operation(method, path string, opm map[string]any, pathPa
 		rs, ok := raw.(map[string]any)
 		if !ok {
 			n.omit("responses_invalid")
+			op.ResponsesStatus = OfflineOpenAPIResponsesInvalid
 		} else {
 			op.Responses = n.responses(rs, id)
+			op.ResponsesStatus = OfflineOpenAPIResponsesDeclared
 		}
 	}
 	if n.omitTotal != before {
@@ -643,7 +713,7 @@ func (n *oaNormalizer) responses(rs map[string]any, opID string) []OfflineOpenAP
 			continue
 		}
 		r := OfflineOpenAPIResponse{Selector: sel, Status: OfflineOpenAPIComplete, Reasons: []string{},
-			Headers: []OfflineOpenAPIParameter{}, Bodies: []OfflineOpenAPIBody{}}
+			Headers: []OfflineOpenAPIParameter{}, Bodies: []OfflineOpenAPIBody{}, DescriptionStatus: OfflineOpenAPIDescriptionUnresolved}
 		m, ok := rs[sel].(map[string]any)
 		if !ok {
 			n.omit("response_invalid")
@@ -651,11 +721,22 @@ func (n *oaNormalizer) responses(rs map[string]any, opID string) []OfflineOpenAP
 			out = append(out, r)
 			continue
 		}
+		// A 3.1 Reference Object may carry its own description, which overrides the referenced one; 3.0 ignores it.
+		refDesc, hasRefDesc := m["description"]
+		_, isRef := m["$ref"]
 		m, _, fail := n.deref(m, "responses", nil)
 		if fail != "" {
 			r.Status, r.Reasons = OfflineOpenAPIUnknown, []string{fail}
 			out = append(out, r)
 			continue
+		}
+		desc, hasDesc := m["description"]
+		if isRef && n.v31 && hasRefDesc {
+			desc, hasDesc = refDesc, true
+		}
+		r.Description, r.DescriptionStatus = n.description(desc, hasDesc)
+		if cm, ok := m["content"].(map[string]any); ok && len(cm) > 0 {
+			r.DeclaresContent = true
 		}
 		if hs, ok := m["headers"].(map[string]any); ok {
 			names := make([]string, 0, len(hs))
@@ -702,6 +783,81 @@ func (n *oaNormalizer) responseHeader(opID, sel, name string, raw any) (OfflineO
 	_, content := m["content"]
 	return n.parameter(opID, "response", sel, &oaParam{loc: "header", name: name, required: req, schema: sch, hasSchema: has, content: content})
 }
+
+// description bounds, checks and normalizes one declared response description
+// (#324). Runs of whitespace become one space and the ends are trimmed; nothing
+// else is changed. A description that fails a check is withheld whole, with
+// the reason, never truncated or rewritten.
+func (n *oaNormalizer) description(raw any, has bool) (string, string) {
+	if !has {
+		return "", OfflineOpenAPIDescriptionAbsent
+	}
+	if n.pol.ApproveDescription == nil {
+		// The source does not retain descriptions: whatever the text, it is never read.
+		return "", OfflineOpenAPIDescriptionSourcePolicy
+	}
+	s, ok := raw.(string)
+	if !ok || !utf8.ValidString(s) {
+		n.omit("response_description_unsafe")
+		return "", OfflineOpenAPIDescriptionUnsafe
+	}
+	s = strings.Join(strings.Fields(s), " ")
+	status := APIDescriptionVerdict(s, n.pol.ApproveDescription)
+	switch status {
+	case OfflineOpenAPIDescriptionRetained:
+		return s, status
+	case OfflineOpenAPIDescriptionTooLong, OfflineOpenAPIDescriptionUnsafe, OfflineOpenAPIDescriptionMarkup:
+		n.omit("response_description_" + status)
+	case OfflineOpenAPIDescriptionRedacted:
+		n.redacted = true
+		n.omit("response_description_redacted")
+	}
+	// Absent (an empty text) and source_policy are not counted as a loss of the document.
+	return "", status
+}
+
+// APIDescriptionVerdict is the one check of a declared response description, applied when it is imported and again
+// when it is exported (also to a record stored earlier, by an older rule or outside the import). s has its whitespace
+// collapsed. It returns OfflineOpenAPIDescriptionRetained when the text may be kept, else the status it is withheld
+// with: absent (empty), too_long, unsafe (control or format characters), redacted or source_policy (the answer of
+// approve, a best-effort value filter that can miss a value and can refuse harmless text; nil approves everything) or
+// markup (oaDescriptionMarkupRE). The value filter decides before the markup rule, so a URL reads as redacted.
+func APIDescriptionVerdict(s string, approve func(string) string) string {
+	switch {
+	case s == "":
+		return OfflineOpenAPIDescriptionAbsent
+	case len(s) > OfflineOpenAPIMaxDescriptionBytes:
+		return OfflineOpenAPIDescriptionTooLong
+	case !apiSafeText(s, OfflineOpenAPIMaxDescriptionBytes):
+		return OfflineOpenAPIDescriptionUnsafe
+	}
+	if approve != nil {
+		switch st := approve(s); st {
+		case "":
+		case OfflineOpenAPIDescriptionRedacted:
+			return st
+		default:
+			// The source does not retain descriptions (or the filter answered something else).
+			return OfflineOpenAPIDescriptionSourcePolicy
+		}
+	}
+	if oaDescriptionMarkupRE.MatchString(s) {
+		return OfflineOpenAPIDescriptionMarkup
+	}
+	return OfflineOpenAPIDescriptionRetained
+}
+
+// oaDescriptionMarkupRE finds what a CommonMark, GFM or HTML viewer of the export could render as markup, a link or an
+// image, or follow as a script-capable link. The export keeps a description as inert text, so a text with any of these
+// is withheld whole, never escaped (escaping would rewrite the source text):
+//   - "<" and ">": raw HTML, autolinks;
+//   - "&": entity and character references, which CommonMark decodes in link destinations ("javascript&colon;");
+//   - a backtick: code spans and fences;
+//   - "](": a link or image destination (also "] (" after whitespace);
+//   - "//": a protocol-relative or absolute URL ("//host/x", "https://host/x");
+//   - "www.": a GFM extended autolink;
+//   - javascript:, vbscript: and data: schemes, with optional whitespace before the colon.
+var oaDescriptionMarkupRE = regexp.MustCompile(`(?i)[<>&\x60]|\]\s*\(|//|\bwww\.|\b(?:javascript|vbscript|data)\s*:`)
 
 func oaSelector(s string) bool {
 	if s == "default" {

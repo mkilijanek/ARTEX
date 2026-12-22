@@ -723,7 +723,12 @@ function mockDemoOpenAPI(q: URLSearchParams | undefined): unknown {
   return doc;
 }
 
-const mockOpenAPIOmissions = [{ id: OP_UNKNOWN, reason: "unsupported_or_unknown_method" }];
+// The two #324 entries are declared responses of GET /items whose description was withheld, named by status selector.
+const mockOpenAPIOmissions = [
+  { id: OP_UNKNOWN, reason: "unsupported_or_unknown_method" },
+  { id: OP_ITEMS, reason: "response_description_markup", status: "404" },
+  { id: OP_ITEMS, reason: "response_description_redacted", status: "5XX" },
+];
 const mockOpenAPIExportOmissions = [
   { entity: "operation", id: OP_STATUS, reason: "origin_unknown", scope: "selection" },
   { entity: "parameter_schema", id: P_ITEM_ID, reason: "schema_claim_invalid" },
@@ -733,7 +738,7 @@ const mockOpenAPIExportOmissions = [
 // the page shows (OPENAPI_OMISSIONS_SHOWN is 50).
 const hostileOpenAPIOmissions: unknown[] = [
   { id: H.script, reason: H.img },
-  { id: H_OP_A, reason: H.rtl },
+  { id: H_OP_A, reason: H.rtl, status: H.script },
   { id: H.long, reason: H.svg },
   "not an object",
   ...Array.from({ length: 56 }, () => ({ id: H_OP_B, reason: "nested_schema_type_unknown" })),

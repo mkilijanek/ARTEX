@@ -162,7 +162,7 @@ func TestOfflineImportFormatClaimsStoredAndExported(t *testing.T) {
 	pg, ctx, sid := f.s.m.pg, context.Background(), f.e
 	mapping := asm.APIOriginIdentity{ScheduleID: sid, Scheme: "https", Host: "www.asm-t.example", BasePath: "/"}
 	res, err := asm.NormalizeOfflineOpenAPI(ctx, []byte(asmFmtDoc), asm.DefaultOfflineOpenAPILimits(), mapping,
-		asm.OfflineOpenAPIPolicy{ApprovePath: asmImportPathPolicy, ApproveName: asmAPIFieldPolicy})
+		asmImportPolicy())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,6 +334,9 @@ func TestOfflineImportParserBumpReplaysOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	in.ParserRevision = asmImportParserRevision("offline-openapi/1")
+	for i := range in.Operations {
+		in.Operations[i].Responses = nil // offline-openapi/1 stored no response sets (#324)
+	}
 	var opIDs, paramIDs []string
 	claims := map[string][]db.APIIngestClaim{}
 	for _, o := range in.Operations {
@@ -373,7 +376,7 @@ func TestOfflineImportParserBumpReplaysOnce(t *testing.T) {
 		t.Fatalf("import after the parser bump: %q %v (old %q)", rid, err, old)
 	}
 	revs, _, err := pg.ListAPISourceRevisions(ctx, sid, in.SourceID, 0, 10)
-	if err != nil || len(revs) != 2 || revs[0].RevisionID != rid || revs[0].ParserRevision != "offline-openapi-2" ||
+	if err != nil || len(revs) != 2 || revs[0].RevisionID != rid || revs[0].ParserRevision != "offline-openapi-3" ||
 		revs[1].RevisionID != old || revs[1].ParserRevision != "offline-openapi-1" {
 		t.Fatalf("ledger: %v %+v", err, revs)
 	}

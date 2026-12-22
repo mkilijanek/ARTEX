@@ -36,6 +36,7 @@ interface Omission {
   entity?: string;
   id: string;
   reason: string;
+  status?: string;
   scope?: string;
 }
 interface OpenAPIDoc {
@@ -123,6 +124,7 @@ function expected(list: Omission[], withEntity: boolean) {
       .map(
         (o) =>
           (withEntity ? `${o.reason} (${o.entity}) ${o.id}` : `${o.reason} ${o.id}`) +
+          (!withEntity && o.status !== undefined ? ` response ${o.status}` : "") +
           (withEntity && o.scope === "selection" ? ` ${SELECTION}` : ""),
       ),
   };
