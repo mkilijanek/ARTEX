@@ -15,15 +15,17 @@ import (
 	"github.com/mkilijanek/artex/db"
 )
 
-// The four producer-switch blockers of #386, end to end (Refs #386, #393).
+// The four producer-switch blockers of #386, end to end (Refs #386, #393). All are closed and the producer is switched:
+// asmFinalize writes assets.json and changes.json from the durable side below. The rows stay as the regression of the
+// switch.
 //
-// TestASMProjectionParityWithLegacyProducer (asm_legacy_import_test.go) proves the blocker list over hand-built
+// TestASMProjectionParityWithLegacyProducer (asm_legacy_import_test.go) proves the gap lists over hand-built
 // observations (asmObservationsOf). The cases here drive the real tools of one schedule instead, so neither side is
 // written by the test:
-//   - legacy: the run's buffer as the live tools filled it, through asm.Diff, which is what asmFinalize writes as
-//     assets.json and changes.json (asm_run.go, Diff(base, buf.snapshotLocked(), opts));
+//   - legacy: the run's buffer as the live tools filled it, through asm.Diff, which is what asmFinalize wrote as
+//     assets.json and changes.json before the switch (Diff over the buffer's present assets);
 //   - durable: the rows #384 committed for the same calls and the candidates finalize stores (asmWriteCandidates), read
-//     back by asmProjectRun, through the same asm.Diff with the same baseline and options.
+//     back by asmProjectRun, through the same asm.Diff with the same baseline and options: what asmFinalize writes now.
 //
 // The mode is the legacy rule (DiffOptions.CoverageVersion 0), as in the parity test. Every gap is decided and its row
 // is closed: the case shows the mismatch is gone. Three by ADR 0022 section 2.4, "C7 bounds and non-retained values"

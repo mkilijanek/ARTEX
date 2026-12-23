@@ -71,14 +71,6 @@ func asmSelectCandidates(scheduleID int64, cur, base []asm.Asset, perRun int) as
 	return sel
 }
 
-// asmCandidatesTruncated reports whether the run's candidate set (the buffer cur against the baseline base) is
-// truncated by the per-run cap, a refused record included. A baseline candidate's absence from such a run must not, on
-// its own, count a miss (owner decision Q-A on #386 of 2026-12-23): asmFinalize diffs it with
-// asm.DiffOptions.CandidatesUnknown, as a diff over the run's projection does (asmCandidatesUnknown).
-func (s *Server) asmCandidatesTruncated(scheduleID int64, cur, base []asm.Asset) bool {
-	return asmSelectCandidates(scheduleID, cur, base, s.asmCandidateLimits().PerRun).Truncated > 0
-}
-
 // asmWriteCandidates selects the candidates of the run's buffer cur against the baseline base and stores them with the
 // run's notice in the finalize transaction t. An error leaves the transaction to roll back.
 func (s *Server) asmWriteCandidates(t *db.ASMRunTx, cur, base []asm.Asset) (asm.CandidateSelection, error) {

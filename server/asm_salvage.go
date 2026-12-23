@@ -50,6 +50,9 @@ func (s *Server) asmSalvageArtifacts(ctx context.Context, runID int64) error {
 		name = sc.Name
 	}
 	files := map[string][]byte{"actions.log": logb}
+	// A run failed because the projection of its durable rows could not be built gets no assets.json: the projection is
+	// the producer of assets.json (#386), and the buffer's copy is not stated in its place.
+	noAssets := run.StopReason == asmStopProjectionUnavailable
 	if files["assets.json"], err = asm.MarshalAssets(snap.Assets); err != nil {
 		return err
 	}
@@ -62,11 +65,19 @@ func (s *Server) asmSalvageArtifacts(ctx context.Context, runID int64) error {
 		return err
 	}
 	names := []string{"actions.log", "assets.json", "findings.json", "summary.md"}
+	if noAssets {
+		delete(files, "assets.json")
+		names = []string{"actions.log", "findings.json", "summary.md"}
+	}
 	if cov.File != nil {
 		files["coverage.json"] = cov.File
 		names = append(names, "coverage.json")
 	}
 	files["summary.md"] = []byte(asmFailedSummary(run, name, snap, c, lost, cov))
+	if noAssets {
+		files["summary.md"] = append(files["summary.md"], "\nThere is no assets.json: it is written from the run's stored observations, and those could not be\n"+
+			"read when the run ended. The asset count above is what the server held in memory.\n"...)
+	}
 	return pg.WithASMRun(ctx, runID, func(t *db.ASMRunTx) error {
 		for _, n := range names {
 			if _, _, found, err := t.Artifact(n); err != nil {

@@ -1137,8 +1137,8 @@ bounds and non-retained values", owner decision of 2026-12-22).
 - **Pruning.** In the finalize transaction: the oldest candidate observations first, never those of the run being
   written or of the newest complete run, then the candidate assets no observation links. No verified row is touched.
 - **Rows.** No existing row changes. Runs before `5025` get no candidate row and no notice; nothing is reconstructed
-  (`TestMigrationASMCandidatesUpgradeKeepsInventory`). `assets.json` is still written from the run's buffer and lists
-  the candidates as before.
+  (`TestMigrationASMCandidatesUpgradeKeepsInventory`). `assets.json` lists the candidates as before; since the producer
+  switch (#386, see "Migration 5026") it lists the run's stored selection.
 - **Downgrade-safe: yes.** A binary that does not ship `5025` refuses the database unless it is started with
   `ARTEX_SCHEMA_ALLOW_NEWER=5025`; it neither reads nor writes the three tables.
 - **Ledger.** Twenty-nine rows after a start, ending with `5025`. The reference catalog has three more tables (103).
@@ -1174,6 +1174,14 @@ bounds and non-retained values", owner decision of 2026-12-22).
   (`TestMigrationASMListedUpgradeKeepsInventory`, `TestUpgradeV089mListedLiteralKeepsHistory`).
 - **Downgrade-safe: yes.** A binary that does not ship `5026` refuses the database unless it is started with
   `ARTEX_SCHEMA_ALLOW_NEWER=5026`; it neither reads nor writes the table.
+- **Producer switch (#386, no migration of its own).** In the same release, `assets.json` and `changes.json` of a
+  finalized run are written from the projection of the run's durable rows (ADR 0022 section 2.4, "C7 producer
+  switch"). Every complete run's `assets.json` then carries the asset field `not_retained` (an asset with a port or
+  TLS) and, when sources disagree, `conflicts`. A binary that does not know these fields (v0.8.9m and every release
+  before it; its reader refuses unknown fields) reads such a file as an unreadable baseline: started with
+  `ARTEX_SCHEMA_ALLOW_NEWER` or after the drop recipes, each of its runs ends failed `baseline_unreadable` for as long
+  as the newest complete run is one written after the switch. Nothing is removed or resolved, but the schedule makes no
+  progress on that binary. The drop recipes do not touch run artifacts.
 - **Ledger.** Thirty rows after a start, ending with `5026`. The reference catalog has one more table (104).
 - **Drop recipe.** `db/testdata/upgrade/rollback-drop-5026.sql` acts only when `5026` is the newest fork migration under
   its shipped name, and drops the table and the ledger row in one transaction. The loss is limited to the stored

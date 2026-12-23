@@ -42,19 +42,20 @@ import (
 //
 // assets.json is asm.Diff(baseline, current).Assets; the projection is the durable counterpart of current only, so
 // first_seen, last_seen, missed_runs and the carry-over of baseline entries are stamped by Diff whichever input it gets.
-// What a switched producer would still lack (asmProjectionBlockers and asmProjectionAccepted in
-// asm_legacy_import_test.go, with the classification of each, #386). No blocker is left. Decided (ADR 0022 section
-// 2.4, "C7 bounds and non-retained values"): candidates (stored at finalize as unverified metadata), ports[].version
-// and tls.issuer (not retained, marked not_retained, which Diff reads as unknown), and first_seen (the presence epoch,
-// as the buffer has it). Decided by the owner on #386 of 2026-12-23 ("C7 listed record for an owned IP literal"): an
-// owned IP literal has no row before its first stored observation and is no asset of the projection until then; the
-// run's listing of it is read back from asm_listed_addresses into asmProjection.Listed, and the buffer path applies the
-// same rule (asm.SplitListed, asm_listed.go). Accepted (c) omissions, which no consumer decides anything from:
-// tls.subject, tls.sans, http.title, http.server, http.headers, http.redirects, and the protocols and suites of a cut
-// TLS sweep. asmFinalize still writes assets.json from asm.Diff over the buffer; the switch is a separate change. The parity test (Diff
-// over the buffer against Diff over the projection, assets and changes) fails when a difference appears that is in
-// neither list or a listed one disappears, so the lists stay the exact condition of a switch.
-// asmRecoverInterrupted (asm_salvage.go) already writes a recovered run's assets.json as Diff over this projection.
+// The producer (#386): asmFinalize writes assets.json and changes.json as Diff over this projection, read in the
+// finalize transaction (asmProjectRunTx); asmRecoverInterrupted (asm_salvage.go) writes a recovered run's the same way
+// from the pool. What the projection gives up against the former buffer producer (asmProjectionAccepted in
+// asm_legacy_import_test.go, with the classification of each; asmProjectionBlockers stays empty). Decided (ADR 0022
+// section 2.4, "C7 bounds and non-retained values"): candidates (stored at finalize as unverified metadata),
+// ports[].version and tls.issuer (not retained, marked not_retained, which Diff reads as unknown), and first_seen (the
+// presence epoch, as the buffer has it). Decided by the owner on #386 of 2026-12-23 ("C7 listed record for an owned IP
+// literal"): an owned IP literal has no row before its first stored observation and is no asset of the projection until
+// then; the run's listing of it is read back from asm_listed_addresses into asmProjection.Listed, and the buffer applies
+// the same rule (asm.SplitListed, asm_listed.go: the live view and a failed run's salvage). Accepted (c) omissions,
+// which no consumer decides anything from: tls.subject, tls.sans, http.title, http.server, http.headers,
+// http.redirects, and the protocols and suites of a cut TLS sweep. The parity test (Diff over the buffer against Diff
+// over the projection, assets and changes) stays as the regression of the switch: it fails when a difference appears
+// that is not accepted, or an accepted one disappears.
 //
 // Observed and inferred stay apart: assets.json has one service field, so the projection reports in Inferred every
 // value it filled from an inferred observation (service_hint), and never lets an inferred value replace an observed one.
@@ -82,8 +83,8 @@ import (
 // A run with one source never has a conflict, so its assets.json is byte-identical to the output before #561
 // (conflicts is omitted while empty). The marker is additive (ADR 0022 C7): a consumer that ignores it keeps working,
 // and the marker itself is the evidence of the disagreement. asm.ParseSnapshot knows the field; a binary from before
-// #561 would refuse a file that carries it, but only a recovered run (partial, never a baseline) writes assets.json
-// from this projection.
+// #561 would refuse a file that carries it. Since the producer switch (#386) a complete run, a baseline, can carry it
+// (and not_retained): a downgrade past the switch reads such a baseline as unreadable (docs/schema-upgrade.md).
 
 // asmFieldClass is the class of a field the projection fills (#561).
 type asmFieldClass string
@@ -195,15 +196,48 @@ func (s *Server) asmProjectAssets(ctx context.Context, scheduleID, runID int64) 
 }
 
 func (s *Server) asmProjectRun(ctx context.Context, scheduleID, runID int64) (asmProjection, error) {
-	obs, err := s.m.pg.ListASMRunObservations(ctx, scheduleID, runID)
+	pg := s.m.pg
+	return asmProjectFrom(asmProjectionReader{
+		observations: func() ([]db.ASMRunObservation, error) { return pg.ListASMRunObservations(ctx, scheduleID, runID) },
+		candidates: func() ([]db.ASMRunCandidate, *db.ASMCandidateNotice, error) {
+			return pg.ListASMRunCandidates(ctx, scheduleID, runID)
+		},
+		listed: func() ([]db.ASMRunListed, error) { return pg.ListASMRunListed(ctx, scheduleID, runID) },
+	})
+}
+
+// asmProjectRunTx is the projection of the run locked by t, read in t: the producer of assets.json at finalize
+// (asmFinalize). It reads the candidates and the listing t stored before it commits, and the observations as one
+// consistent cut (db.ASMRunTx.RunObservations). rt.projectTx replaces it in tests.
+func (s *Server) asmProjectRunTx(t *db.ASMRunTx) (asmProjection, error) {
+	if f := s.asmRT().projectTx; f != nil {
+		return f(t)
+	}
+	return asmProjectFrom(asmProjectionReader{observations: t.RunObservations, candidates: t.RunCandidates, listed: t.RunListed})
+}
+
+// asmProjectTxReader builds the projection of the run a finalize transaction holds; nil in the runtime means
+// asmProjectRunTx's own read.
+type asmProjectTxReader func(*db.ASMRunTx) (asmProjection, error)
+
+// asmProjectionReader reads the durable rows of one run: on the pool (asmProjectRun) or in the run's transaction
+// (asmProjectRunTx).
+type asmProjectionReader struct {
+	observations func() ([]db.ASMRunObservation, error)
+	candidates   func() ([]db.ASMRunCandidate, *db.ASMCandidateNotice, error)
+	listed       func() ([]db.ASMRunListed, error)
+}
+
+func asmProjectFrom(r asmProjectionReader) (asmProjection, error) {
+	obs, err := r.observations()
 	if err != nil {
 		return asmProjection{}, err
 	}
-	cands, notice, err := s.m.pg.ListASMRunCandidates(ctx, scheduleID, runID)
+	cands, notice, err := r.candidates()
 	if err != nil {
 		return asmProjection{}, err
 	}
-	listed, err := s.m.pg.ListASMRunListed(ctx, scheduleID, runID)
+	listed, err := r.listed()
 	if err != nil {
 		return asmProjection{}, err
 	}
@@ -218,8 +252,8 @@ func (s *Server) asmProjectRun(ctx context.Context, scheduleID, runID int64) (as
 // unreadable baseline), when the record was refused, when some candidates were unstorable (one of them can be a
 // baseline reference), or when the record was truncated by the per-run cap. A truncated record kept every baseline
 // reference (asm.SelectCandidates selects them first or refuses), but the owner decided (Q-A on #386, 2026-12-23) that
-// a candidate's absence from a truncated set must not, on its own, count a miss; asmFinalize applies the same rule to
-// the buffer (asmCandidatesTruncated).
+// a candidate's absence from a truncated set must not, on its own, count a miss. asmFinalize diffs its projection with
+// this value, read from the notice it has just stored.
 func asmCandidatesUnknown(n *db.ASMCandidateNotice) bool {
 	return n == nil || n.Refused || n.Unstorable > 0 || n.Truncated > 0
 }

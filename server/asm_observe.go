@@ -19,7 +19,8 @@ import (
 // Each completed unit of an ASM tool (an open port of a scan, a service probe, a TLS inspection, an HTTP fingerprint,
 // the resolution of a recorded asset) writes its observation to the schedule's inventory tables (db.RecordASMObservation,
 // #383) at once, in addition to the run's in-memory buffer (asm_buf.go). A server that dies mid-run so keeps every
-// observation committed before it died; the buffer and the JSON artifacts written at the run's end are unchanged.
+// observation committed before it died. These rows are what assets.json and changes.json are written from at the run's
+// end (asmFinalize over the projection, #386); the buffer keeps the findings and the log.
 //
 // Rules:
 //   - an observation is written only after the buffer mutation of the unit succeeded, so a refused, failed or late call
@@ -36,8 +37,13 @@ import (
 //     other content) is not a failure: the run's first observation is durable, and it is logged only. Another source's
 //     observation of the same subject and kind is stored beside it (#542, ADR 0022 C7).
 
-// asmObservationWriteFailures is the run counter of observations that could not be stored.
+// asmObservationWriteFailures is the run counter of observations that could not be stored. Since the projection of the
+// durable rows is the producer of assets.json (#386), a run with one is not complete (asmObservationMissing).
 const asmObservationWriteFailures = "observation_write_failures"
+
+// asmObservationMissing is the stop reason of a run whose durable rows lack an observation the run made (a write that
+// failed or was cut, or a fact of the buffer the projection does not have, asmProjectionMissing): the run is partial.
+const asmObservationMissing = "observation_missing"
 
 // asmEvidenceRefRE is the form of an evidence reference the inventory accepts (db: [A-Za-z0-9_-]{1,128} or empty).
 var asmEvidenceRefRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)

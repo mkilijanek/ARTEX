@@ -246,6 +246,12 @@ func (s *Server) asmDropBuf(runID int64) {
 // findings.json too. A finalised run's assets.json and findings.json were written by asmFinalize and must not be
 // overwritten by a later buffer. It is the end of the runner's work for actions.log, and a read barrier for a test.
 func (s *Server) asmFlush(ctx context.Context, runID int64) error {
+	return s.asmFlushFiles(ctx, runID, true)
+}
+
+// asmFlushFiles is asmFlush; withAssets false leaves assets.json out (a run failed because its projection, the producer
+// of assets.json, could not be built: the buffer's copy is not stored in its place, #386).
+func (s *Server) asmFlushFiles(ctx context.Context, runID int64, withAssets bool) error {
 	b, err := s.asmBuf(ctx, runID)
 	if err != nil {
 		return err
@@ -262,6 +268,9 @@ func (s *Server) asmFlush(ctx context.Context, runID int64) error {
 		}
 		if files["findings.json"], err = asm.MarshalFindings(snap.Findings); err != nil {
 			return err
+		}
+		if !withAssets {
+			delete(files, "assets.json")
 		}
 	}
 	return s.m.pg.WithASMRun(ctx, runID, func(t *db.ASMRunTx) error {

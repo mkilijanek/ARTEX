@@ -20,12 +20,16 @@ import (
 // The one-time legacy history import seen from the server (#386 [ASM-CORE-M3], ADR 0022 C7), and the parity of the
 // assets.json projection with the legacy producer.
 
-// The assets.json contract of a producer switch (ADR 0022 C7): assets.json is asm.Diff(baseline, current).Assets, and
-// a switch replaces only the current input, the run's buffer, with the projection of the run's durable observations.
-// The parity test therefore compares Diff over the buffer with Diff over the projection, for the same baseline and the
-// same options, on the assets and on the changes Diff reports from them (the consumers of assets.json are the next
-// run's Diff, through the baseline, and the readers of the artifact). first_seen, last_seen, missed_runs and the
-// carry-over of baseline entries are stamped by Diff in both paths and are not gaps.
+// The assets.json contract of the producer switch (ADR 0022 C7): assets.json is asm.Diff(baseline, current).Assets, and
+// the switch (#386) replaced only the current input, the run's buffer, with the projection of the run's durable rows
+// (asmFinalize, asmProjectRunTx). The parity test compares Diff over the buffer with Diff over the projection, for the
+// same baseline and the same options, on the assets and on the changes Diff reports from them (the consumers of
+// assets.json are the next run's Diff, through the baseline, and the readers of the artifact). first_seen, last_seen,
+// missed_runs and the carry-over of baseline entries are stamped by Diff in both paths and are not gaps. Since the
+// switch it is the regression of the producer: the buffer is still filled by the same tools (the live view, the
+// findings, the scanned port sets and a failed run's salvage read it), so a difference between the two that is not
+// accepted is a change of assets.json that nobody decided. TestASMFinalizeWritesTheProjection pins that the stored
+// artifact is the projection side.
 //
 // Each gap is classified (#386):
 //   - (a) closed in the projection from data the model holds: the ips of an IP literal (the literal itself, as the
@@ -50,17 +54,16 @@ import (
 //     membership, never a present asset, on both paths (asm.SplitListed on the buffer, no row in the projection; the
 //     listing is stored in asm_listed_addresses and a baseline entry of it is carried unchanged, DiffOptions.Listed),
 //     and a literal is present from its first stored observation, which starts its presence epoch on both paths. The
-//     buffer path was corrected to this rule (Q4), so the gap no longer appears and its entry is removed (Q5). The
-//     guard at the end of TestASMProjectionParityWithLegacyProducer now demands the producer switch, a separate change
-//     (#386 delivery plan).
+//     buffer path was corrected to this rule (Q4), so the gap no longer appears and its entry is removed (Q5). With no
+//     blocker left the producer was switched (#386 delivery plan); the list must stay empty.
 //   - decided rule gap (owner decision on #386 of 2026-12-23): with a coverage version, an ok dns_resolve entry for a
 //     baseline candidate the run lacks reset its missed_runs, coverage credit for a candidate (ADR 0022 C7: a candidate
 //     earns none). asm.Diff now carries such a candidate unchanged (unverified, candidate_no_credit); asmRuleGaps keeps
 //     the scenario: the gap is no longer a blocker, and its closed row in asmSwitchGaps fails if it reappears.
 //
-// While asmProjectionBlockers is not empty the producer stays the buffer (asmFinalize). The test fails on a difference
-// that is in neither list and on a listed one that no longer appears, so the lists stay the exact condition of the
-// switch.
+// The producer is the projection (asmFinalize). The test fails on a difference that is in neither list, on a listed one
+// that no longer appears, and on any blocker, so the accepted list stays the exact difference of assets.json from the
+// former buffer producer.
 var asmProjectionBlockers = []string{}
 
 // asmProjectionAccepted are the (c) omissions and the (d) not-retained values the assets.json contract accepts (see
@@ -447,10 +450,10 @@ func asmParityRun(legacy []asm.Asset, at, probed, durableFirst time.Time, cutTLS
 	return present, asm.ListedKeys(listed), projected, asmProjectedListed(rows, projected)
 }
 
-// Parity of the producer switch with the legacy producer (ADR 0022 C7): for every legacy fixture, with an empty
+// Parity of the switched producer with the legacy producer (ADR 0022 C7): for every legacy fixture, with an empty
 // baseline, with the fixture as the baseline and with an asset the durable model saw before, complete and partial,
-// Diff over the projection differs from Diff over the buffer exactly by the listed gaps, in the assets and in the
-// changes. The producer is not switched while a gap is listed (#386).
+// Diff over the projection differs from Diff over the buffer exactly by the accepted gaps, in the assets and in the
+// changes (#386).
 func TestASMProjectionParityWithLegacyProducer(t *testing.T) {
 	at := time.Date(2026, 12, 8, 2, 30, 0, 0, time.UTC) // a tool's completion time, the buffer's record time
 	end := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC) // the run's end, Diff's Now
@@ -508,11 +511,14 @@ func TestASMProjectionParityWithLegacyProducer(t *testing.T) {
 	}
 	for _, g := range append(slices.Clone(asmProjectionBlockers), asmProjectionAccepted...) {
 		if !union[g] {
-			t.Errorf("the listed gap %q no longer appears: remove it from its list (no blocker left allows the producer switch)", g)
+			t.Errorf("the listed gap %q no longer appears: remove it from its list", g)
 		}
 	}
-	if len(asmProjectionBlockers) == 0 {
-		t.Error("no blocker is left: switch the assets.json producer to the projection (#386) and remove this guard")
+	// The producer is switched (#386): asmFinalize writes Diff over the projection. A blocker is a difference the
+	// projection may not have against the buffer; with the projection the producer, a new one is a regression of
+	// assets.json, never a reason to go back to the buffer.
+	if len(asmProjectionBlockers) != 0 {
+		t.Errorf("blockers %q: the projection is the assets.json producer (#386), so a difference that is not accepted is a regression to fix, not a blocker", asmProjectionBlockers)
 	}
 }
 

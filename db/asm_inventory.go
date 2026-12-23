@@ -532,7 +532,26 @@ type ASMRunObservation struct {
 // then source in byte order, so that the rows of several sources for one subject and kind come in the same order on
 // every read, #542). Every source's row is returned. A run of another schedule has none.
 func (d *DB) ListASMRunObservations(ctx context.Context, scheduleID, runID int64) ([]ASMRunObservation, error) {
-	rows, err := d.QueryContext(ctx, `SELECT a.host, a.ownership, a.third_party, a.external_hosting, a.first_seen, a.last_seen,
+	return listASMRunObservations(ctx, d, scheduleID, runID)
+}
+
+// RunObservations is ListASMRunObservations of the locked run, read in its transaction (the producer of assets.json,
+// server asmFinalize, #386). An observation row references the run row (asm_observations_run_fk), so its insert takes a
+// key-share lock on the row this transaction holds FOR UPDATE: a write of this run either committed before the lock was
+// granted (and is read here) or waits for this transaction to end (and is not). The read is one consistent cut of the
+// run's observations. The schedule's inventory lock is deliberately not taken here: a waiting writer holds it.
+func (t *ASMRunTx) RunObservations() ([]ASMRunObservation, error) {
+	return listASMRunObservations(t.ctx, t.tx, t.Run.ScheduleID, t.Run.ID)
+}
+
+// asmQuerier is what *DB and *sql.Tx share for a read of several rows, so a read is one statement in both.
+type asmQuerier interface {
+	asmRowQuerier
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func listASMRunObservations(ctx context.Context, q asmQuerier, scheduleID, runID int64) ([]ASMRunObservation, error) {
+	rows, err := q.QueryContext(ctx, `SELECT a.host, a.ownership, a.third_party, a.external_hosting, a.first_seen, a.last_seen,
   COALESCE(o.endpoint_key, ''), COALESCE(host(e.ip), ''), COALESCE(e.port, 0), COALESCE(e.transport, ''), COALESCE(e.scheme, ''),
   COALESCE(e.vhost, ''), o.kind, o.basis, o.source, o.fields::text, o.evidence_ref, o.observed_at
 FROM asm_observations o

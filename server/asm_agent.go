@@ -184,6 +184,7 @@ type asmRuntime struct {
 	apiDoc         *asm.APIDocBudget      // nil: asm.DefaultAPIDocBudget (declared-metadata discovery, asm_api_doc.go)
 	apiDocWaiting  func()                 // nil in production; tests learn that a pass waits for another's lock
 	candidates     *db.ASMCandidateLimits // nil: db.DefaultASMCandidateLimits (asm_candidates.go); tests lower the bounds
+	projectTx      asmProjectTxReader     // nil: asmProjectRunTx reads the finalize transaction (asm_projection.go)
 
 	mu        sync.Mutex
 	limiters  map[int64]*asm.Limiter

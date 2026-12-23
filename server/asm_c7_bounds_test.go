@@ -164,10 +164,13 @@ func TestASMFinalizeCandidateCapIsExplicit(t *testing.T) {
 		if s := a.artifact(&db.ASMRun{ID: a.run}, "summary.md"); !strings.Contains(s, "truncated 1") {
 			t.Errorf("the summary does not state the truncation:\n%s", s)
 		}
+		// Since the producer switch (#386) assets.json is Diff over the projection, which has the stored selection only:
+		// the candidate the per-run cap cut is not in it (the notice, the counters and the summary state the cut). Before
+		// the switch the buffer listed all three.
 		doc := a.artifact(&db.ASMRun{ID: a.run}, "assets.json")
 		for _, h := range hosts {
-			if !strings.Contains(doc, `"`+h+`"`) {
-				t.Errorf("assets.json lost %s", h)
+			if want := h != byKey[1]; strings.Contains(doc, `"`+h+`"`) != want {
+				t.Errorf("assets.json has %s: %v, want %v (the stored selection)", h, !want, want)
 			}
 		}
 		p, err := a.s.asmProjectRun(context.Background(), a.sched.ID, a.run)

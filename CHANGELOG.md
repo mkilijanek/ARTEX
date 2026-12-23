@@ -4,6 +4,29 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed: ASM `assets.json` and `changes.json` are written from the durable model (#386, Refs #393)
+
+- The producer switch of ADR 0022 C7. A finalized run's `assets.json` and `changes.json` are `asm.Diff` over the
+  projection of the run's stored observations, candidates and listing, read in the finalize transaction, no longer over
+  the in-memory run buffer. `findings.json`, `actions.log`, the live view of a running run and a failed run's salvage
+  are unchanged.
+- What a normal run's `assets.json` no longer carries: `ports[].version` and `tls.issuer` (the asset is marked
+  `not_retained` instead, which `asm.Diff` reads as unknown), `tls.subject`, `tls.sans`, `http.title`, `http.server`,
+  `http.headers`, `http.redirects`, and the protocols and suites of a cut TLS sweep. None of them is a change against
+  a baseline written before the switch: no version, certificate, port or asset change follows from their absence.
+- The run's candidates in `assets.json` are the stored selection (at most 2,000 per run). A refused candidate record
+  or one with unstorable candidates now makes the run's candidates unknown, as a truncated one did: a baseline
+  candidate the run lacks is carried, never counted as a miss.
+- The run counter `assets` counts the projected assets.
+- Fail closed. A run whose observation could not be stored (`observation_write_failures` > 0, including a resolution
+  with more than 32 addresses of one family), or whose stored rows lack an owned asset or open port the run observed,
+  is not complete: stop reason `observation_missing`, nothing removed, closed or resolved, never a baseline. When the
+  stored rows cannot be read at all, the finalize stores nothing; the model's `asm_finish_run` is refused, and the
+  runner fails the run with stop reason `projection_unavailable`, without `assets.json` or `changes.json`.
+- Downgrade: a complete run's `assets.json` now carries `not_retained` (and `conflicts` when sources disagree). v0.8.9m
+  and earlier refuse such a file as a baseline, so each of their runs ends failed `baseline_unreadable` while the newest
+  complete run is one written by this release. See `docs/schema-upgrade.md`, "Migration 5026".
+
 ### Changed: an owned IP literal is listed, not present, until a probe observes it (#386, Refs #393)
 
 - Behaviour change of normal runs (owner decisions on #386 of 2026-12-23, Q1 to Q5, accepted as a deliberate semantic
@@ -20,7 +43,7 @@ All notable changes to this project are documented in this file. The format is b
   5,000 per run). The projection of the durable model reads it back. Drop recipe `rollback-drop-5026.sql` runs first of
   all the recipes; see `docs/schema-upgrade.md`.
 - The owned IP literal is no longer a blocker of the `assets.json` producer switch: no blocker is left. The producer
-  itself is not switched by this change.
+  is switched by its own entry above.
 
 ### Fixed: truncation and NXDOMAIN earn an ASM candidate no miss (Refs #386)
 
@@ -56,10 +79,10 @@ All notable changes to this project are documented in this file. The format is b
   (set only when non-zero), and a `summary.md` line when a run's candidate record is truncated, unstorable or refused.
 - `assets.json` may carry the optional asset field `not_retained` (`ports[].version`, `tls.issuer`): values the durable
   model does not store, which `asm.Diff` reads as unknown and never reports as a version or certificate change. It is
-  omitted while empty, so the output of a normal run (written from the run's buffer) is unchanged; today it appears
-  only in the `assets.json` of a recovered run, which is also given the presence-epoch `first_seen` (the run's first
-  observation of the asset; the durable rows keep the first sighting). A binary from before this change refuses such a
-  file as a baseline, and a recovered run is never one.
+  omitted while empty. With the producer switch (entry above) it appears in the `assets.json` of every run with a port
+  or TLS, and a recovered run's file is also given the presence-epoch `first_seen` (the run's first observation of the
+  asset; the durable rows keep the first sighting). A binary from before this change refuses such a file as a
+  baseline (see the downgrade note of the producer switch).
 
 ### Changed: the ASM run-files ZIP is staged on disk (Refs #239, D8)
 
