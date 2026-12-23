@@ -20,7 +20,7 @@
   differs from the text below:
   - **C1/C2.** `changes.json` lists every carried-over absence in `unverified` with a reason (`no_target`,
     `not_capable`, `no_entry`, `incomplete`, `failed`, `out_of_scope`, `coverage_not_achieved`, `run_incomplete`,
-    `producer_not_run`, `candidate_no_credit`, `coverage_missing`; `asm/diff_coverage.go`), and findings with qualifying misses below the
+    `producer_not_run`, `candidate_no_credit`, `candidate_dns_empty`, `coverage_missing`; `asm/diff_coverage.go`), and findings with qualifying misses below the
     threshold in `pending_resolution`. An IP-literal asset is never removed by coverage. A model-produced finding (every
     finding today) counts a qualifying miss only when the check's ok/empty attempt came from a model-driven tool call in
     that run (#468); otherwise the reason is `producer_not_run`.
@@ -93,7 +93,7 @@ code next to the check (#380). For one fact (an asset, an endpoint, a service, a
 | Effective outcome of the capable check for that target | Positive observation of the fact | Classification | Effect on the fact |
 | --- | --- | --- | --- |
 | any | yes (some attempt observed it) | **positive observation** | observed; resets `MissedRuns` (C2); not for a candidate (C7 bounds, below) |
-| `ok` or `empty`, check **capable** of establishing this absence, required coverage achieved | no | **qualifying negative evidence** | may count one miss (C2), subject to the baseline policy (ADR 0021) |
+| `ok` or `empty`, check **capable** of establishing this absence, required coverage achieved | no | **qualifying negative evidence** | may count one miss (C2), subject to the baseline policy (ADR 0021); not for a candidate (C7 bounds, below) |
 | `ok` or `empty`, check **not capable** of this absence (for example a DNS lookup for a port, a TCP connect for HTTP or a vulnerability) | no | **successful execution, not evidence** | unchanged; reported `unverified` |
 | `partial`, `interrupted`, `budget_exhausted`, `not_run` | no | **incomplete execution** | unchanged; reported `unverified` |
 | `failed`, `timeout` | no | **failed execution** | unchanged; reported `unverified` |
@@ -179,8 +179,15 @@ of the `assets.json` producer; this section does not switch it.
   verified assets only. A baseline candidate the run did not record whose `dns_resolve` entry is ok or observed is
   carried unchanged: its `MissedRuns` is neither reset (the name resolving does not prove it present) nor incremented
   (it does not prove it absent either), and `changes.json` lists it in `unverified` with reason `candidate_no_credit`.
-  Its other outcomes follow C1 as for any asset (no entry or a failed lookup: carried; `empty` in a complete run:
-  one qualifying miss).
+  No entry or a failed lookup carries it, as C1 does for any asset.
+- **NXDOMAIN is no evidence of a candidate's removal (owner decision Q-B on #386 of 2026-12-23).** An `empty`
+  `dns_resolve` entry (NXDOMAIN) for a baseline candidate the run did not record is a negative DNS result, not
+  qualifying evidence: in a complete run its `MissedRuns` is neither reset nor incremented, the candidate is carried
+  (a third-party one is not dropped either), and `changes.json` lists it in `unverified` with reason
+  `candidate_dns_empty`. A verified asset with the same entry still counts one qualifying miss. With a coverage version
+  a candidate therefore never counts a miss; the bounded candidate retention below (caps and pruning of the candidate
+  tables) is the independent mechanism that removes candidate records, and it is unchanged. Under the legacy rule
+  (no coverage version) there is no `dns_resolve` outcome to read, so Q-B does not apply there.
 - **Bounds.** At most 2,000 candidate records per run (`asm.MaxCandidatesPerRun`). Per schedule, at most 20,000
   candidate observations and 20,000 candidate assets: fixed counts that `retention_runs` does not change.
 - **Selection.** Candidates are written once, at finalize, from the run's buffer, in the run's finalize transaction:
@@ -190,10 +197,13 @@ of the `assets.json` producer; this section does not switch it.
 - **Explicit notice.** Every run finalized against a readable baseline has a record in `asm_candidate_runs` (offered,
   recorded, truncated, unstorable, refused). A truncated, unstorable or refused record is also in the run's counters
   and its summary. An error of the write (`db.ASMRunTx.RecordCandidates`) fails the finalize: candidates, notice,
-  artifacts and run status are one atomic persistence phase. A truncated record kept every baseline reference, so a
-  baseline candidate it lacks is a known absence. A run with a refused record, with unstorable candidates, or with no
-  record at all (an unreadable baseline, a recovered run) has unknown candidates: with
-  `asm.DiffOptions.CandidatesUnknown`, Diff carries every baseline candidate it lacks unchanged, never as a miss.
+  artifacts and run status are one atomic persistence phase. A truncated record kept every baseline reference, but a
+  candidate's absence from a truncated set must not, on its own, count a miss (owner decision Q-A on #386 of
+  2026-12-23). A run with a truncated or refused record, with unstorable candidates, or with no record at all (an
+  unreadable baseline, a recovered run) has unknown candidates: with `asm.DiffOptions.CandidatesUnknown`, Diff carries
+  every baseline candidate it lacks unchanged, never as a miss, under the legacy rule and with coverage (reason
+  `incomplete`). The projection sets it from the run's notice (`asmCandidatesUnknown`); `asmFinalize` sets it for the
+  buffer when the run's selection is truncated (`asmCandidatesTruncated`), so both paths apply the same rule.
 - **Pruning.** In the same transaction, once a bound is exceeded: the oldest candidate observations first (by
   observation time, then run, then key), never those of the run being written or of the schedule's newest complete
   run; then the candidate assets no observation links any more, least recently seen first. Verified rows

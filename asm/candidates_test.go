@@ -272,14 +272,18 @@ func TestDiffCandidatesUnknownNeverCountsAMiss(t *testing.T) {
 // A baseline candidate the run did not record earns no coverage credit from its dns_resolve entry (ADR 0022 C7, owner
 // decision on #386 of 2026-12-23): an ok or observed entry neither resets its MissedRuns (it does not prove the
 // candidate present) nor counts a miss (a resolving name is not evidence of absence); it is carried unchanged and
-// listed as unverified. A verified asset with the same entry is a positive observation, as before. The other outcomes
-// keep the rules every fact has: no entry or a failed lookup carries it unchanged, an empty lookup in a complete run is
-// qualifying negative evidence.
+// listed as unverified. A verified asset with the same entry is a positive observation, as before. No entry or a
+// failed lookup carries it unchanged, as for any fact. An empty lookup (NXDOMAIN) in a complete run is a negative DNS
+// result, not qualifying evidence of a candidate's removal (owner decision Q-B on #386 of 2026-12-23; this case counted
+// a miss before): carried unchanged, a third-party candidate included, with reason candidate_dns_empty. For a verified
+// asset it is still qualifying negative evidence: one miss.
 func TestDiffCandidateDNSResolveEarnsNoCoverageCredit(t *testing.T) {
 	const host = "cand.example.test"
 	cases := []struct {
 		name     string
 		owned    bool
+		third    bool              // ThirdParty
+		partial  bool              // the run is not complete
 		attempts []CoverageOutcome // dns_resolve attempts on host, in order; none: no entry
 		missed   int               // MissedRuns of the returned asset
 		pending  bool              // listed in PendingRemoval
@@ -289,9 +293,12 @@ func TestDiffCandidateDNSResolveEarnsNoCoverageCredit(t *testing.T) {
 		{name: "candidate, dns observed then failed", attempts: []CoverageOutcome{CoverageOK, CoverageFailed}, missed: 2, reason: AbsenceReasonCandidateNoCredit},
 		{name: "candidate, no dns entry", missed: 2, reason: AbsenceReasonNoEntry},
 		{name: "candidate, dns failed", attempts: []CoverageOutcome{CoverageFailed}, missed: 2, reason: AbsenceReasonFailed},
-		{name: "candidate, dns empty (qualifying miss, unchanged)", attempts: []CoverageOutcome{CoverageEmpty}, missed: 3, pending: true},
+		{name: "candidate, dns empty (Q-B: no miss)", attempts: []CoverageOutcome{CoverageEmpty}, missed: 2, reason: AbsenceReasonCandidateDNSEmpty},
+		{name: "third-party candidate, dns empty (Q-B: not dropped)", third: true, attempts: []CoverageOutcome{CoverageEmpty}, missed: 2, reason: AbsenceReasonCandidateDNSEmpty},
+		{name: "candidate, dns empty, partial run", partial: true, attempts: []CoverageOutcome{CoverageEmpty}, missed: 2, reason: AbsenceReasonRunIncomplete},
 		{name: "owned, dns ok (positive observation, unchanged)", owned: true, attempts: []CoverageOutcome{CoverageOK}, missed: 0},
 		{name: "owned, dns observed then failed (unchanged)", owned: true, attempts: []CoverageOutcome{CoverageOK, CoverageFailed}, missed: 0},
+		{name: "owned, dns empty (qualifying miss, unchanged)", owned: true, attempts: []CoverageOutcome{CoverageEmpty}, missed: 3, pending: true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -300,11 +307,13 @@ func TestDiffCandidateDNSResolveEarnsNoCoverageCredit(t *testing.T) {
 				b = asset(host)
 			}
 			b.MissedRuns = 2 // non-zero, so a reset is visible
+			b.ThirdParty = c.third
 			var m CoverageManifest
 			for _, o := range c.attempts {
 				mustAdd(t, &m, CoverageEntry{Check: CheckDNS, Target: host, Outcome: o})
 			}
 			opts := covOpts(&m)
+			opts.Complete = !c.partial
 			opts.RemovalAfterRuns = 5 // above every count here: a miss is pending, never a removal
 			r := Diff(Snapshot{Assets: []Asset{b}}, Snapshot{}, opts)
 			got, ok := findAsset(t, r.Assets, host)
@@ -333,11 +342,12 @@ func TestDiffCandidateDNSResolveEarnsNoCoverageCredit(t *testing.T) {
 	}
 }
 
-// A candidate missing from a run's candidate set because the record was not complete (refused, unstorable entries or no
-// record: DiffOptions.CandidatesUnknown) is unknown, not absent, also when its dns_resolve entry is ok: no miss, no
-// removal, no reset. A truncated record is not such a set: selection keeps every baseline reference before the cap
-// applies (TestSelectCandidatesIsDeterministicAndKeepsBaselineReferences), so truncation alone never drops a baseline
-// candidate, and the baseline candidate it recorded is present in the run and not a miss.
+// A candidate missing from a run's candidate set because the set was truncated or the record was not complete
+// (truncated, refused, unstorable entries or no record: DiffOptions.CandidatesUnknown, which the server sets for each,
+// truncation by owner decision Q-A on #386 of 2026-12-23) is unknown, not absent, also when its dns_resolve entry is ok:
+// no miss, no removal, no reset. Selection keeps every baseline reference before the cap applies
+// (TestSelectCandidatesIsDeterministicAndKeepsBaselineReferences), so the baseline candidate a truncated run recorded is
+// present in the run and not a miss either.
 func TestDiffTruncatedOrUnknownCandidatesAreNeverAFalseMiss(t *testing.T) {
 	ref, other := "ref.example.test", "zz-other.example.test"
 	refBase := candidate(ref)
@@ -372,5 +382,25 @@ func TestDiffTruncatedOrUnknownCandidatesAreNeverAFalseMiss(t *testing.T) {
 			slices.Contains(r.Changes.RemovedAssets, ref) || slices.ContainsFunc(r.Changes.PendingRemoval, func(p PendingRemoval) bool { return p.Asset == ref }) {
 			t.Errorf("%s: the unknown baseline candidate %+v (kept %v), removed %v, pending %v", name, got, ok, r.Changes.RemovedAssets, r.Changes.PendingRemoval)
 		}
+	}
+}
+
+// A candidate never reaches removal on DNS alone (owner decision Q-B on #386 of 2026-12-23): one run short of the
+// threshold, an empty dns_resolve in a complete run leaves it with its counter, while a verified asset with the same
+// entry and counter is removed.
+func TestDiffCandidateNXDOMAINNeverRemoves(t *testing.T) {
+	c, owned := candidate("cand.example.test"), asset("gone.example.test")
+	c.MissedRuns, owned.MissedRuns = 1, 1
+	var m CoverageManifest
+	mustAdd(t, &m, CoverageEntry{Check: CheckDNS, Target: "cand.example.test", Outcome: CoverageEmpty})
+	mustAdd(t, &m, CoverageEntry{Check: CheckDNS, Target: "gone.example.test", Outcome: CoverageEmpty})
+	opts := covOpts(&m)
+	opts.RemovalAfterRuns = 2
+	r := Diff(Snapshot{Assets: []Asset{c, owned}}, Snapshot{}, opts)
+	if got, ok := findAsset(t, r.Assets, "cand.example.test"); !ok || got.MissedRuns != 1 || slices.Contains(r.Changes.RemovedAssets, "cand.example.test") {
+		t.Errorf("candidate %+v (kept %v), removed %v: want kept with missed_runs 1", got, ok, r.Changes.RemovedAssets)
+	}
+	if !slices.Equal(r.Changes.RemovedAssets, []string{"gone.example.test"}) {
+		t.Errorf("removed %v, want the verified asset only", r.Changes.RemovedAssets)
 	}
 }

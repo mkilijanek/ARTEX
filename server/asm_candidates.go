@@ -53,10 +53,9 @@ func asmCandidateStorable(a asm.Asset) bool {
 	return true
 }
 
-// asmWriteCandidates selects the candidates of the run's buffer cur against the baseline base and stores them with the
-// run's notice in the finalize transaction t. An error leaves the transaction to roll back.
-func (s *Server) asmWriteCandidates(t *db.ASMRunTx, cur, base []asm.Asset) (asm.CandidateSelection, error) {
-	lim := s.asmCandidateLimits()
+// asmSelectCandidates is the selection of the candidates of the run's buffer cur against the baseline base under the
+// per-run cap perRun: asm.SelectCandidates over the storable ones, with the unstorable ones counted. Pure.
+func asmSelectCandidates(scheduleID int64, cur, base []asm.Asset, perRun int) asm.CandidateSelection {
 	storable := make([]asm.Asset, 0, len(cur))
 	unstorable := 0
 	for _, a := range cur {
@@ -66,9 +65,25 @@ func (s *Server) asmWriteCandidates(t *db.ASMRunTx, cur, base []asm.Asset) (asm.
 		}
 		storable = append(storable, a)
 	}
-	sel := asm.SelectCandidates(t.Run.ScheduleID, storable, base, lim.PerRun)
+	sel := asm.SelectCandidates(scheduleID, storable, base, perRun)
 	sel.Offered += unstorable
 	sel.Unstorable += unstorable
+	return sel
+}
+
+// asmCandidatesTruncated reports whether the run's candidate set (the buffer cur against the baseline base) is
+// truncated by the per-run cap, a refused record included. A baseline candidate's absence from such a run must not, on
+// its own, count a miss (owner decision Q-A on #386 of 2026-12-23): asmFinalize diffs it with
+// asm.DiffOptions.CandidatesUnknown, as a diff over the run's projection does (asmCandidatesUnknown).
+func (s *Server) asmCandidatesTruncated(scheduleID int64, cur, base []asm.Asset) bool {
+	return asmSelectCandidates(scheduleID, cur, base, s.asmCandidateLimits().PerRun).Truncated > 0
+}
+
+// asmWriteCandidates selects the candidates of the run's buffer cur against the baseline base and stores them with the
+// run's notice in the finalize transaction t. An error leaves the transaction to roll back.
+func (s *Server) asmWriteCandidates(t *db.ASMRunTx, cur, base []asm.Asset) (asm.CandidateSelection, error) {
+	lim := s.asmCandidateLimits()
+	sel := asmSelectCandidates(t.Run.ScheduleID, cur, base, lim.PerRun)
 	rec := db.ASMCandidateRecord{Source: asmCandidateSource, Offered: sel.Offered, Truncated: sel.Truncated, Unstorable: sel.Unstorable, Refused: sel.Refused}
 	for _, a := range sel.Selected {
 		rec.Candidates = append(rec.Candidates, db.ASMCandidateInput{Host: a.Host, IPs: a.IPs, ThirdParty: a.ThirdParty,
