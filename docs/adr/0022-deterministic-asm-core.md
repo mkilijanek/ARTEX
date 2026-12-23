@@ -188,8 +188,25 @@ of the `assets.json` producer; this section does not switch it.
   a candidate therefore never counts a miss; the bounded candidate retention below (caps and pruning of the candidate
   tables) is the independent mechanism that removes candidate records, and it is unchanged. Under the legacy rule
   (no coverage version) there is no `dns_resolve` outcome to read, so Q-B does not apply there.
+- **Never a new asset (owner decision Q-C, variant B, on #386 of 2026-12-24).** `asm.Diff` stores a candidate in
+  `assets.json` but never lists it in `new_assets`, under the legacy rule and with coverage, whether it is seen for the
+  first time or again after the cap below dropped it. Only the first observation of a key as a verified asset is a new
+  asset. A baseline candidate the run observes as owned is an `ownership_changes` entry (`unverified` to `owned`), not
+  a new asset, and keeps its `first_seen` (current behaviour; whether it should also be a new asset is an open owner
+  question on #386). Under the legacy rule a complete run still counts a miss for a baseline candidate it lacks
+  (`pending_removal`, `removed_assets`), as before; with a coverage version a candidate never counts a miss (above).
 - **Bounds.** At most 2,000 candidate records per run (`asm.MaxCandidatesPerRun`). Per schedule, at most 20,000
   candidate observations and 20,000 candidate assets: fixed counts that `retention_runs` does not change.
+- **Candidates in `assets.json` (owner decision Q-C on #386).** At the end of `asm.Diff`, so on every path that diffs
+  against a baseline (finalize, recovery, a diff over the projection), a run's `assets.json` keeps at most 20,000
+  candidates (`asm.MaxCandidatesInAssetsArtifact`, the artifact's bound, unlike `MaxCandidateAssetsPerSchedule`, the
+  tables'). The least recently seen (`last_seen`; a zero value is the oldest) are dropped first, ties by asset key
+  ascending. Dropping is retention: `changes.json`, `findings.json` and `unverified` are exactly those without the cap
+  (a fact listed in `unverified` stays listed), and a dropped candidate is no removal, pending removal, resolution,
+  coverage or scope change. Owned assets are never dropped or counted. The run counter `candidates_dropped` and a
+  `summary.md` line report a drop. No field is added to `assets.json` or `changes.json` (baselines are parsed with
+  unknown fields refused) and no tombstone is kept: a dropped candidate seen again is a first-seen candidate, which
+  produces no change.
 - **Selection.** Candidates are written once, at finalize, from the run's buffer, in the run's finalize transaction:
   all or nothing, and a cancellation rolls them back with the run. Selection is deterministic and never depends on
   arrival order: candidates the baseline references first, then the others by asset key. When the baseline's
