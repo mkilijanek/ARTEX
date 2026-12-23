@@ -45,6 +45,8 @@ import {
   correlationBasisLabel,
   correlationReasonLabel,
   coverageView,
+  type DeclaredResponsesView,
+  declaredContentLabel,
   downloadBlob,
   type ExportError,
   evidenceKey,
@@ -984,6 +986,57 @@ function OperationCorrelation({
   );
 }
 
+// DeclaredResponses lists what the documenting sources declare about the responses of the operation (#324, #282): the
+// status selector and the description the importer retained, or why it was withheld, as plain text. Nothing here sends a
+// request, and nothing is made up: whether a response declares content is all that is said of its body (media types and
+// schemas are the stored parameters below), and a withheld, unknown or unreadable value is named, never left out.
+function DeclaredResponses({ view }: { view: DeclaredResponsesView | null }) {
+  return (
+    <section aria-label="Declared responses" className="space-y-1">
+      <h3 className="font-medium">Declared responses</h3>
+      <p className="text-muted-foreground text-xs">
+        Declared by the documentation, as plain text. Not observed; no body.
+      </p>
+      {view === null ? (
+        <Unavailable what="Declared responses" />
+      ) : (
+        <>
+          <p className="flex flex-wrap items-center gap-2 text-xs">
+            <ToneBadge tone={view.tone}>{view.label}</ToneBadge>
+            {view.detail}
+          </p>
+          {view.rows.length > 0 ? (
+            <ul aria-label="Declared responses by status" className="space-y-1.5 text-xs">
+              {view.rows.map((r, i) => (
+                // Selectors are unique per answer; the position keeps an unreadable one from colliding.
+                // biome-ignore lint/suspicious/noArrayIndexKey: the list is fixed for one answer and never reordered.
+                <li key={`${r.selector}-${i}`} className="break-words border-l-2 pl-2">
+                  <p>
+                    <span className="font-mono font-semibold">Status {r.selector}</span>{" "}
+                    <span className="text-muted-foreground">{declaredContentLabel(r.content)}</span>
+                  </p>
+                  {r.description.kind === "text" ? (
+                    <p>
+                      Description: <bdi>{r.description.text}</bdi>
+                    </p>
+                  ) : (
+                    <p className="text-muted-foreground">{r.description.label}</p>
+                  )}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {view.total > view.rows.length ? (
+            <p className="text-amber-700 text-xs dark:text-amber-300">
+              {view.rows.length} of {view.total} shown.
+            </p>
+          ) : null}
+        </>
+      )}
+    </section>
+  );
+}
+
 function OperationDetail({
   scheduleId,
   opId,
@@ -1079,6 +1132,8 @@ function OperationDetail({
             </section>
           </div>
         ) : null}
+
+        <DeclaredResponses view={header ? header.operation.declared_responses : null} />
 
         <section aria-label="Request and response schema" className="space-y-2">
           <h3 className="font-medium">Request and response schema</h3>
