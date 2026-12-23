@@ -268,3 +268,109 @@ func TestDiffCandidatesUnknownNeverCountsAMiss(t *testing.T) {
 		t.Errorf("without CandidatesUnknown: removed %v, want the candidate", r.Changes.RemovedAssets)
 	}
 }
+
+// A baseline candidate the run did not record earns no coverage credit from its dns_resolve entry (ADR 0022 C7, owner
+// decision on #386 of 2026-12-23): an ok or observed entry neither resets its MissedRuns (it does not prove the
+// candidate present) nor counts a miss (a resolving name is not evidence of absence); it is carried unchanged and
+// listed as unverified. A verified asset with the same entry is a positive observation, as before. The other outcomes
+// keep the rules every fact has: no entry or a failed lookup carries it unchanged, an empty lookup in a complete run is
+// qualifying negative evidence.
+func TestDiffCandidateDNSResolveEarnsNoCoverageCredit(t *testing.T) {
+	const host = "cand.example.test"
+	cases := []struct {
+		name     string
+		owned    bool
+		attempts []CoverageOutcome // dns_resolve attempts on host, in order; none: no entry
+		missed   int               // MissedRuns of the returned asset
+		pending  bool              // listed in PendingRemoval
+		reason   string            // its Unverified reason, "" when not listed
+	}{
+		{name: "candidate, dns ok", attempts: []CoverageOutcome{CoverageOK}, missed: 2, reason: AbsenceReasonCandidateNoCredit},
+		{name: "candidate, dns observed then failed", attempts: []CoverageOutcome{CoverageOK, CoverageFailed}, missed: 2, reason: AbsenceReasonCandidateNoCredit},
+		{name: "candidate, no dns entry", missed: 2, reason: AbsenceReasonNoEntry},
+		{name: "candidate, dns failed", attempts: []CoverageOutcome{CoverageFailed}, missed: 2, reason: AbsenceReasonFailed},
+		{name: "candidate, dns empty (qualifying miss, unchanged)", attempts: []CoverageOutcome{CoverageEmpty}, missed: 3, pending: true},
+		{name: "owned, dns ok (positive observation, unchanged)", owned: true, attempts: []CoverageOutcome{CoverageOK}, missed: 0},
+		{name: "owned, dns observed then failed (unchanged)", owned: true, attempts: []CoverageOutcome{CoverageOK, CoverageFailed}, missed: 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			b := candidate(host)
+			if c.owned {
+				b = asset(host)
+			}
+			b.MissedRuns = 2 // non-zero, so a reset is visible
+			var m CoverageManifest
+			for _, o := range c.attempts {
+				mustAdd(t, &m, CoverageEntry{Check: CheckDNS, Target: host, Outcome: o})
+			}
+			opts := covOpts(&m)
+			opts.RemovalAfterRuns = 5 // above every count here: a miss is pending, never a removal
+			r := Diff(Snapshot{Assets: []Asset{b}}, Snapshot{}, opts)
+			got, ok := findAsset(t, r.Assets, host)
+			if !ok || got.MissedRuns != c.missed {
+				t.Errorf("asset %+v (kept %v), want kept with missed_runs %d", got, ok, c.missed)
+			}
+			if slices.Contains(r.Changes.RemovedAssets, host) {
+				t.Errorf("removed %v", r.Changes.RemovedAssets)
+			}
+			if pending := slices.ContainsFunc(r.Changes.PendingRemoval, func(p PendingRemoval) bool { return p.Asset == host }); pending != c.pending {
+				t.Errorf("pending removal %v, want listed %v", r.Changes.PendingRemoval, c.pending)
+			}
+			var reasons []string
+			for _, u := range r.Unverified {
+				if u.Kind == FactAsset && u.Asset == host {
+					reasons = append(reasons, u.Reason)
+					if u.MissedRuns != 2 {
+						t.Errorf("unverified %+v: missed_runs %d, want the unchanged 2", u, u.MissedRuns)
+					}
+				}
+			}
+			if want := []string{c.reason}; c.reason == "" && len(reasons) != 0 || c.reason != "" && !slices.Equal(reasons, want) {
+				t.Errorf("unverified reasons %v, want %q", reasons, c.reason)
+			}
+		})
+	}
+}
+
+// A candidate missing from a run's candidate set because the record was not complete (refused, unstorable entries or no
+// record: DiffOptions.CandidatesUnknown) is unknown, not absent, also when its dns_resolve entry is ok: no miss, no
+// removal, no reset. A truncated record is not such a set: selection keeps every baseline reference before the cap
+// applies (TestSelectCandidatesIsDeterministicAndKeepsBaselineReferences), so truncation alone never drops a baseline
+// candidate, and the baseline candidate it recorded is present in the run and not a miss.
+func TestDiffTruncatedOrUnknownCandidatesAreNeverAFalseMiss(t *testing.T) {
+	ref, other := "ref.example.test", "zz-other.example.test"
+	refBase := candidate(ref)
+	refBase.MissedRuns = 2
+	cur := []Asset{candidate("aa-new.example.test"), candidate(ref), candidate(other)}
+	sel := SelectCandidates(1, cur, []Asset{refBase}, 2)
+	if sel.Refused || sel.Truncated != 1 || !slices.Contains(selectedHosts(sel), ref) {
+		t.Fatalf("selection %+v: want the baseline reference kept and one candidate truncated", sel)
+	}
+
+	var m CoverageManifest
+	mustAdd(t, &m, CoverageEntry{Check: CheckDNS, Target: ref, Outcome: CoverageOK})
+	for name, opts := range map[string]DiffOptions{
+		"legacy, truncated":   {Complete: true, Now: t1},
+		"coverage, truncated": covOpts(&m),
+	} {
+		r := Diff(Snapshot{Assets: []Asset{refBase}}, Snapshot{Assets: sel.Selected}, opts)
+		if got, ok := findAsset(t, r.Assets, ref); !ok || got.MissedRuns != 0 ||
+			slices.Contains(r.Changes.RemovedAssets, ref) || slices.ContainsFunc(r.Changes.PendingRemoval, func(p PendingRemoval) bool { return p.Asset == ref }) {
+			t.Errorf("%s: the recorded baseline candidate %+v (kept %v), removed %v, pending %v", name, got, ok, r.Changes.RemovedAssets, r.Changes.PendingRemoval)
+		}
+	}
+
+	unknown := covOpts(&m)
+	unknown.CandidatesUnknown = true
+	for name, opts := range map[string]DiffOptions{
+		"legacy, unknown":   {Complete: true, Now: t1, CandidatesUnknown: true},
+		"coverage, unknown": unknown,
+	} {
+		r := Diff(Snapshot{Assets: []Asset{refBase}}, Snapshot{}, opts)
+		if got, ok := findAsset(t, r.Assets, ref); !ok || got.MissedRuns != 2 ||
+			slices.Contains(r.Changes.RemovedAssets, ref) || slices.ContainsFunc(r.Changes.PendingRemoval, func(p PendingRemoval) bool { return p.Asset == ref }) {
+			t.Errorf("%s: the unknown baseline candidate %+v (kept %v), removed %v, pending %v", name, got, ok, r.Changes.RemovedAssets, r.Changes.PendingRemoval)
+		}
+	}
+}
