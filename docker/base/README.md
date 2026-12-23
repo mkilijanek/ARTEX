@@ -147,7 +147,7 @@ so the marker name, or the way it is checked. After changing `BBOT_VERSION`, re-
 ## Inputs that are not pinned
 
 Even with unchanged `docker/base/**` a rebuild can differ: `bbot --install-all-deps` (its own downloads
-and apt choices), the NodeSource setup script and the Node 22.x minor, Debian packages (updated on purpose
-by `apt-get upgrade`), and Playwright's `--with-deps` packages. The recon binaries and jadx are pinned by
-version and sha256; bbot, Playwright and sqlmap are version-pinned only. The inventory diff is where to review
+and apt choices), Debian packages (updated on purpose by `apt-get upgrade`), and Playwright's `--with-deps`
+packages. Node.js, the recon binaries and jadx are pinned by version and sha256 (`scripts/test-node-install.sh`
+checks that a wrong Node hash stops the build); bbot, Playwright and sqlmap are version-pinned only. The inventory diff is where to review
 them.

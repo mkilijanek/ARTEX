@@ -23,6 +23,46 @@ All notable changes to this project are documented in this file. The format is b
   observation of the asset; the durable rows keep the first sighting). A binary from before this change refuses such a
   file as a baseline, and a recovered run is never one.
 
+### Changed: the ASM run-files ZIP is staged on disk (Refs #239, D8)
+
+- `GET /api/asm/runs/{id}/artifacts.zip` no longer builds the archive in memory. It checks the run, the file names and the
+  stored sizes first, then writes the archive into a private file under `<data dir>/export-staging` (mode 0600, the
+  directory 0700, the same one the task report export uses), reading one stored file at a time through a 64 KiB write
+  buffer. Only when the archive is complete and closed does it send `200` with `Content-Length`; any earlier failure is an
+  ordinary error answer (`500`, or `503` when the 2 minute build limit is hit), never a partial download. The staging file
+  is removed after the response, on error and when the client goes away. Entries, their order and time, the
+  `X-Artifact-SHA256-<name>` and `X-Artifact-Truncated` headers, `404` for a run without files, `401` without a token and
+  `Cache-Control: no-store` are unchanged.
+- At most 2 archives are built at once; another request is answered `503` with `Retry-After: 5`.
+- Limits: one stored file (at most 32 MiB) is in memory at a time, so the memory of a request is bounded by that file and
+  the database driver's read of it, not by the 176 MiB the six files can add up to. The staged archive is at most about
+  176 MiB (uncompressible content). No stored cap changed.
+
+### Security: Node.js in the images comes from a sha256-pinned tarball, not the NodeSource script
+
+- `Dockerfile` and `docker/base/Dockerfile` no longer pipe `https://deb.nodesource.com/setup_22.x` into bash. Node.js v22.24.0 is
+  downloaded from nodejs.org, checked against a per-architecture sha256 (from the signed `SHASUMS256.txt` of the release) and unpacked
+  into `/usr`. `scripts/test-node-install.sh` builds the step with a wrong hash and expects the failure;
+  `TestNodeInstallIsVerifiedBeforeUnpacking` and `TestNoImageRunsADownloadedScript` are the static checks that run with `go test`.
+  The base image marks `python3` and `ca-certificates` as manually installed, as the NodeSource package used to keep them; this was
+  not verified by a full base image build.
+
+### Security: ffuf and dalfox archives are checked against pinned sha256 in the root Dockerfile
+
+- The root `Dockerfile` verifies the ffuf and dalfox release archives against per-architecture sha256 pins (the same values as
+  `docker/base/Dockerfile`) before unpacking them, and the step fails on a mismatch. `scripts/test-image-checksums.sh` builds
+  the step with a wrong hash and expects the failure; `TestRootDockerfileVerifiesArchivesBeforeUnpacking` is the static check
+  that runs with `go test`. No tool version changes.
+
+### Removed: subfinder from the images
+
+- subfinder v2.17.0 is no longer installed in the root `Dockerfile` or in `docker/base/Dockerfile`; its `ARG` pins, download
+  step and version check are gone, and `docker/base/check-tools.sh` now has a row that fails if a `subfinder` binary is on
+  `PATH` or anywhere under `/usr`, `/opt`, `/home` or `/root`. No other tool installs it (bbot 3.0.2 has no module that runs it). It returns only
+  with a fixed release whose checksums are pinned. The bbot-recon skill no longer names it.
+- `docs/SANDBOX.md` gains a "Tool profiles" table: the panel and worker images are separate profiles, the worker has none of
+  the recon tools or bbot, and the bbot scratch paragraph no longer implies bbot in `required` mode. Refs #575, Refs #591.
+
 ### Added: declared API responses are kept, bodyless ones included (#324, Refs #328)
 
 - Migration `5024_asm_api_response_declarations.sql` (downgrade-safe: yes; the next number after `5023`, provisional until
