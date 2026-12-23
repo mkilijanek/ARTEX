@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Security: ffuf and dalfox archives are checked against pinned sha256 in the root Dockerfile
+
+- The root `Dockerfile` verifies the ffuf and dalfox release archives against per-architecture sha256 pins (the same values as
+  `docker/base/Dockerfile`) before unpacking them, and the step fails on a mismatch. `scripts/test-image-checksums.sh` builds
+  the step with a wrong hash and expects the failure; `TestRootDockerfileVerifiesArchivesBeforeUnpacking` is the static check
+  that runs with `go test`. No tool version changes.
+
 ### Removed: subfinder from the images
 
 - subfinder v2.17.0 is no longer installed in the root `Dockerfile` or in `docker/base/Dockerfile`; its `ARG` pins, download
