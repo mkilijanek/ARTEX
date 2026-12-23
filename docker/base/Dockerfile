@@ -22,17 +22,33 @@
 FROM python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df AS core
 ARG TARGETARCH
 # Common tools: ripgrep / curl / vim, plus a set of recon staples (add/remove as needed).
-# Node 22.x comes from NodeSource: bookworm's apt nodejs is 18, Playwright requires >=20,
-# and 20 is end-of-life. 22 matches the CI and release workflows.
-# NodeSource's headers (/usr/include/node, 59 MB) are not needed: nothing here builds a native addon.
+# Node 22.x is the official nodejs.org tarball, unpacked into /usr (the layout the NodeSource package had):
+# bookworm's apt nodejs is 18, Playwright requires >=20, and 20 is end-of-life. 22 matches the CI and release
+# workflows. The sha256 values are those of node-<version>-linux-{x64,arm64}.tar.gz in the SHASUMS256.txt of the
+# release, whose signature was checked against the Node.js release keys. A version bump must replace both hashes.
+# The NodeSource package used to pull in Debian python3 and ca-certificates; they are marked manual here so
+# that the purge of python3-apt in the slim stage does not remove them now that it is gone. Not verified by a
+# full base build.
+# The headers (/usr/include/node, 59 MB) are not needed: nothing here builds a native addon.
+ARG NODE_VERSION=v22.24.0
+ARG NODE_SHA256_AMD64=041b90ba23e6cdf953295aa9eb437e4eba1e161eb492d52b63c1860ae428a463
+ARG NODE_SHA256_ARM64=c43161714546e5d65752727747aa2cec49248b03429bc26d406a8c1b097cee85
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
       ca-certificates ripgrep curl wget vim git jq unzip \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap procps psmisc \
-    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
-    && rm -rf /usr/include/node /var/lib/apt/lists/*
+    && for p in python3 ca-certificates; do if dpkg -s "$p" >/dev/null 2>&1; then apt-mark manual "$p"; fi; done \
+    && rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    case "$TARGETARCH" in amd64) node_arch=x64; node_sha="$NODE_SHA256_AMD64";; arm64) node_arch=arm64; node_sha="$NODE_SHA256_ARM64";; *) echo "unsupported TARGETARCH $TARGETARCH" >&2; exit 1;; esac; \
+    curl -fsSL "https://nodejs.org/dist/${NODE_VERSION}/node-${NODE_VERSION}-linux-${node_arch}.tar.gz" -o /tmp/node.tgz; \
+    echo "$node_sha  /tmp/node.tgz" | sha256sum -c -; \
+    tar -xzf /tmp/node.tgz -C /usr --strip-components=1 --no-same-owner --no-wildcards-match-slash \
+      --exclude='node-v*/CHANGELOG.md' --exclude='node-v*/LICENSE' --exclude='node-v*/README.md'; \
+    rm -f /tmp/node.tgz; \
+    [ "$(node --version)" = "$NODE_VERSION" ]; npm --version; \
+    rm -rf /usr/include/node
 # Web-recon toolbox (drost-community take 1, #100): pinned release binaries installed
 # into /usr/local/bin so hunt workers can run them directly through their Bash tool.
 # Versions pinned per tool; upgrade deliberately. sqlmap is a python checkout of a

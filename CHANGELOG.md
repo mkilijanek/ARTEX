@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Security: Node.js in the images comes from a sha256-pinned tarball, not the NodeSource script
+
+- `Dockerfile` and `docker/base/Dockerfile` no longer pipe `https://deb.nodesource.com/setup_22.x` into bash. Node.js v22.24.0 is
+  downloaded from nodejs.org, checked against a per-architecture sha256 (from the signed `SHASUMS256.txt` of the release) and unpacked
+  into `/usr`. `scripts/test-node-install.sh` builds the step with a wrong hash and expects the failure;
+  `TestNodeInstallIsVerifiedBeforeUnpacking` and `TestNoImageRunsADownloadedScript` are the static checks that run with `go test`.
+  The base image marks `python3` and `ca-certificates` as manually installed, as the NodeSource package used to keep them; this was
+  not verified by a full base image build.
+
 ### Security: ffuf and dalfox archives are checked against pinned sha256 in the root Dockerfile
 
 - The root `Dockerfile` verifies the ffuf and dalfox release archives against per-architecture sha256 pins (the same values as
