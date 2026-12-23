@@ -40,11 +40,28 @@ storage shared by all containers on the host (issue 175).
 | `off` | task workspace `/app/data/tasks/<id>` | the data volume |
 | `off` | tool home `/home/artex-tool` (HOME, pip/npm caches, bbot config) | container overlay, not bounded |
 
-Large scratch output (bbot scans, downloads) goes to the task workspace on the data volume: the
-bbot-recon skill runs with `TMPDIR` and `-o` under `/app/data/tasks/<id>`. A bbot scan in `required` mode needs
-the same, because the worker's `/home/exec` (128m) is too small for it. The tool home in `off`
-mode is still in the overlay layer (it holds the preinstalled bbot tools), so keep Docker's storage on
+Large scratch output (downloads, and bbot scans in `off` mode) goes to the task workspace on the data
+volume: the bbot-recon skill runs with `TMPDIR` and `-o` under `/app/data/tasks/<id>`. The worker image has no
+bbot (see "Tool profiles"), so a bbot scan runs only in `off` mode. The tool home in `off`
+mode is in the overlay layer (it holds the preinstalled bbot tools), so keep Docker's storage on
 its own filesystem, separate from the database volume.
+
+### Tool profiles: panel image and worker image
+
+The two images are separate profiles and are not meant to match. Where a command runs decides which tools it finds:
+in `required` mode (the default) agent commands run in the worker, in `off` mode on the panel.
+
+| Tool | Panel image (`Dockerfile`) | Worker image (`Dockerfile.worker`) |
+|---|---|---|
+| bash, ca-certificates, curl, dig/nslookup (`dnsutils`), git, ping, jq, netcat, nmap, python3, perl, ssh client, ps | yes | yes |
+| ripgrep, wget, vim, unzip, whois, telnet, Node.js and npm | yes | no |
+| nuclei, httpx, katana, vulnx, ffuf, dalfox (pinned release binaries), sqlmap | yes | no |
+| bbot (venv `/opt/bbot`) with its preinstalled module tools, Playwright and Chromium | yes | no |
+| subfinder | no | no |
+
+The worker stays minimal on purpose. A skill or prompt that names a tool from the panel column cannot run it in
+a `required`-mode task. subfinder is shipped in neither image: the only release (v2.17.0) carries known advisories
+and no fixed release exists, so it is back only after a fixed, verified version is pinned.
 
 ### Disk-pressure guard
 

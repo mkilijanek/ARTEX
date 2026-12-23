@@ -62,52 +62,84 @@ RUN set -eu; \
 FROM python:3.12-slim-bookworm
 ARG TARGETARCH
 # Common tools: ripgrep / curl / vim, plus a set of recon staples (add/remove as needed).
-# Node 22.x comes from NodeSource: bookworm's apt nodejs is 18, Playwright requires >=20,
-# and 20 is end-of-life. 22 matches the CI and release workflows.
+# Node 22.x is the official nodejs.org tarball, unpacked into /usr (the layout the NodeSource package had):
+# bookworm's apt nodejs is 18, Playwright requires >=20, and 20 is end-of-life. 22 matches the CI and release
+# workflows. The sha256 values are those of node-<version>-linux-{x64,arm64}.tar.gz in the SHASUMS256.txt of the
+# release, whose signature was checked against the Node.js release keys. A version bump must replace both hashes.
+ARG NODE_VERSION=v22.24.0
+ARG NODE_SHA256_AMD64=041b90ba23e6cdf953295aa9eb437e4eba1e161eb492d52b63c1860ae428a463
+ARG NODE_SHA256_ARM64=c43161714546e5d65752727747aa2cec49248b03429bc26d406a8c1b097cee85
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends upgrade \
     && apt-get install -y --no-install-recommends \
       ca-certificates ripgrep curl wget vim git jq unzip \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
-    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    case "$TARGETARCH" in amd64) node_arch=x64; node_sha="$NODE_SHA256_AMD64";; arm64) node_arch=arm64; node_sha="$NODE_SHA256_ARM64";; *) echo "unsupported TARGETARCH $TARGETARCH" >&2; exit 1;; esac; \
+    curl -fsSL "https://nodejs.org/dist/${NODE_VERSION}/node-${NODE_VERSION}-linux-${node_arch}.tar.gz" -o /tmp/node.tgz; \
+    echo "$node_sha  /tmp/node.tgz" | sha256sum -c -; \
+    tar -xzf /tmp/node.tgz -C /usr --strip-components=1 --no-same-owner --no-wildcards-match-slash \
+      --exclude='node-v*/CHANGELOG.md' --exclude='node-v*/LICENSE' --exclude='node-v*/README.md'; \
+    rm -f /tmp/node.tgz; \
+    [ "$(node --version)" = "$NODE_VERSION" ]; npm --version
 # Web-recon toolbox (drost-community take 1, #100): pinned release binaries installed
 # into /usr/local/bin so hunt workers can run them directly through their Bash tool.
 # Versions pinned per tool; upgrade deliberately. sqlmap is a python checkout of a
 # pinned release tag (no release binaries) symlinked into PATH.
+# Every ProjectDiscovery archive (nuclei, httpx, katana, vulnx) is verified against a pinned
+# sha256 before it is unpacked; the values are the same as in docker/base/Dockerfile, taken from the
+# <tool>_<version>_checksums.txt of each GitHub release (katana-<version>-checksums.txt for katana) and
+# equal to the digest GitHub reports for the asset. A version bump must replace both hashes of the tool.
+# ffuf and dalfox are checked the same way: ffuf against ffuf_<version>_checksums.txt of its release, dalfox against
+# the <asset>.sha256 file of its release (its checksum.txt covers only the source archives).
 ARG NUCLEI_VERSION=v3.11.1
+ARG NUCLEI_SHA256_AMD64=ea63d4ae232808cd7c6bc00d0142428e231fab59dae01042246097d195835ab6
+ARG NUCLEI_SHA256_ARM64=8044e3d9768ba0a744b2872c1a87e813006f013da97ca9f50f7661a4203bec07
 ARG HTTPX_VERSION=v1.13.0
-ARG SUBFINDER_VERSION=v2.17.0
+ARG HTTPX_SHA256_AMD64=8abb0789135f08b6f22033a3dd0506e5ac921634c938cc6f1f72416ebe76e4ec
+ARG HTTPX_SHA256_ARM64=57884c6a5d04d82eff35ee31a14996536f79ce9b7acccaa39a3d110ce8ab8b7d
+# subfinder is deliberately not installed: its latest release (v2.17.0) is built with a toolchain and
+# modules that carry known advisories and no fixed release exists. Add it back only after a verified one.
 ARG KATANA_VERSION=v1.9.0
+ARG KATANA_SHA256_AMD64=143281b738bfc745469447930529c085ac84122cf5c94ed25ed54542f1a8f59f
+ARG KATANA_SHA256_ARM64=363fcda8823f246bab8a3ede695dd4432c22dfd2a5a958ce653e28e32e2e13db
 ARG FFUF_VERSION=v2.3.0
+ARG FFUF_SHA256_AMD64=b2a3c725fcb9da175159682f54d6e9149f2905b00d84d155e7efc5d599975ceb
+ARG FFUF_SHA256_ARM64=e2d712615d53da797ee929006e41f2df5a7960a5353133db9c150ddaa22ae4e8
 ARG DALFOX_VERSION=v3.2.4
+ARG DALFOX_SHA256_AMD64=c11cfd2f8261973f0a2a2a1eba5a147ce77712a29acfa6343f9847fb8bb7eca2
+ARG DALFOX_SHA256_ARM64=fd56b0b7da2d06868cd73b504f41d21314629feffcd5bdc97718db1c9dd2fa70
 # vulnx is ProjectDiscovery's vulnerability-intelligence CLI, the successor of cvemap
 # (the cvemap repository was renamed; the binary is `vulnx`).
-ARG VULNX_VERSION=v2.1.0
+ARG VULNX_VERSION=v2.1.2
+ARG VULNX_SHA256_AMD64=e6df0374cb54370328660c808706b84b7bdfbf25ac52547558dc6b8d3c80ae90
+ARG VULNX_SHA256_ARM64=38fd61f6a1fdba322372be22fb1e5291f5f088df1859ea96847683f28a5188e6
 ARG SQLMAP_VERSION=1.10.11
 RUN set -eux; \
     base="https://github.com"; \
-    pd_fetch() { repo="$1"; ver="$2"; name="$3"; nov="${ver#v}"; \
+    pick() { if [ "$TARGETARCH" = amd64 ]; then echo "$1"; else echo "$2"; fi; }; \
+    pd_fetch() { repo="$1"; ver="$2"; name="$3"; sha="$(pick "$4" "$5")"; nov="${ver#v}"; \
       curl -fsSL "$base/$repo/releases/download/$ver/${name}_${nov}_linux_${TARGETARCH}.zip" -o /tmp/t.zip \
+      && echo "$sha  /tmp/t.zip" | sha256sum -c - \
       && unzip -o -q /tmp/t.zip -d /tmp/td \
       && find /tmp/td -type f -name "$name" -exec install -m 0755 {} /usr/local/bin/ \; \
       && rm -rf /tmp/t.zip /tmp/td; }; \
-    case "$TARGETARCH" in amd64) FFUF_ARCH=amd64; DALFOX_ARCH=x86_64;; arm64) FFUF_ARCH=arm64; DALFOX_ARCH=aarch64;; esac; \
-    pd_fetch projectdiscovery/nuclei "$NUCLEI_VERSION" nuclei; \
-    pd_fetch projectdiscovery/httpx "$HTTPX_VERSION" httpx; \
-    pd_fetch projectdiscovery/subfinder "$SUBFINDER_VERSION" subfinder; \
-    pd_fetch projectdiscovery/katana "$KATANA_VERSION" katana; \
-    pd_fetch projectdiscovery/vulnx "$VULNX_VERSION" vulnx; \
-    tar_fetch() { url="$1"; name="$2"; \
+    case "$TARGETARCH" in amd64) FFUF_ARCH=amd64; DALFOX_ARCH=x86_64;; arm64) FFUF_ARCH=arm64; DALFOX_ARCH=aarch64;; *) echo "unsupported TARGETARCH $TARGETARCH" >&2; exit 1;; esac; \
+    pd_fetch projectdiscovery/nuclei "$NUCLEI_VERSION" nuclei "$NUCLEI_SHA256_AMD64" "$NUCLEI_SHA256_ARM64"; \
+    pd_fetch projectdiscovery/httpx "$HTTPX_VERSION" httpx "$HTTPX_SHA256_AMD64" "$HTTPX_SHA256_ARM64"; \
+    pd_fetch projectdiscovery/katana "$KATANA_VERSION" katana "$KATANA_SHA256_AMD64" "$KATANA_SHA256_ARM64"; \
+    pd_fetch projectdiscovery/vulnx "$VULNX_VERSION" vulnx "$VULNX_SHA256_AMD64" "$VULNX_SHA256_ARM64"; \
+    tar_fetch() { url="$1"; name="$2"; sha="$(pick "$3" "$4")"; \
       curl -fsSL "$url" -o /tmp/t.tgz \
+      && echo "$sha  /tmp/t.tgz" | sha256sum -c - \
       && mkdir -p /tmp/td && tar -xzf /tmp/t.tgz -C /tmp/td \
       && find /tmp/td -type f -name "$name" -exec install -m 0755 {} /usr/local/bin/ \; \
       && rm -rf /tmp/t.tgz /tmp/td; }; \
-    tar_fetch "$base/ffuf/ffuf/releases/download/$FFUF_VERSION/ffuf_${FFUF_VERSION#v}_linux_${FFUF_ARCH}.tar.gz" ffuf; \
-    tar_fetch "$base/hahwul/dalfox/releases/download/$DALFOX_VERSION/dalfox-${DALFOX_VERSION}-linux-${DALFOX_ARCH}-musl.tar.gz" dalfox; \
+    tar_fetch "$base/ffuf/ffuf/releases/download/$FFUF_VERSION/ffuf_${FFUF_VERSION#v}_linux_${FFUF_ARCH}.tar.gz" ffuf "$FFUF_SHA256_AMD64" "$FFUF_SHA256_ARM64"; \
+    tar_fetch "$base/hahwul/dalfox/releases/download/$DALFOX_VERSION/dalfox-${DALFOX_VERSION}-linux-${DALFOX_ARCH}-musl.tar.gz" dalfox "$DALFOX_SHA256_AMD64" "$DALFOX_SHA256_ARM64"; \
     git clone --depth 1 --branch "$SQLMAP_VERSION" https://github.com/sqlmapproject/sqlmap /opt/sqlmap; \
     ln -s /opt/sqlmap/sqlmap.py /usr/local/bin/sqlmap; \
-    nuclei -version >/dev/null; httpx -version; subfinder -version; katana -version; \
+    nuclei -version >/dev/null; httpx -version; katana -version; \
     vulnx --help >/dev/null; \
     ffuf -V >/dev/null; dalfox --version >/dev/null 2>&1 || true; sqlmap --version >/dev/null
 

@@ -1,0 +1,42 @@
+{
+  "initial": true,
+  "complete": true,
+  "removal_after_runs": 2,
+  "new_assets": [
+    "api.example.com",
+    "mail.example.com",
+    "old.example.com",
+    "www.example.com"
+  ],
+  "removed_assets": [],
+  "pending_removal": [],
+  "ownership_changes": [],
+  "opened_ports": [],
+  "closed_ports": [],
+  "version_changes": [],
+  "certificate_changes": [],
+  "new_findings": [
+    {
+      "id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "asset": "www.example.com",
+      "severity": "high",
+      "title": "Admin console exposed"
+    },
+    {
+      "id": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "asset": "www.example.com",
+      "severity": "medium",
+      "title": "Weak TLS configuration"
+    },
+    {
+      "id": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+      "asset": "mail.example.com",
+      "severity": "low",
+      "title": "Open relay check"
+    }
+  ],
+  "existing_findings": [],
+  "resolved_findings": [],
+  "shadow_it_candidates": [],
+  "possibly_decommissioned": []
+}
