@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -287,4 +288,198 @@ FROM asm_observations WHERE schedule_id = $1 AND source = $2`, a.sched.ID, db.AS
 	if got := asmListedRows(t, pg, a.sched.ID, a.run); !slices.Equal(got, []string{"192.0.2.30@" + ts, "192.0.2.31@" + ts}) {
 		t.Errorf("the run's listing: %v", got)
 	}
+}
+
+// asmListedRunsKept are the runs of the schedule that keep listed rows.
+func asmListedRunsKept(t *testing.T, pg *db.DB, sid int64) []int64 {
+	t.Helper()
+	rows, err := pg.Query(`SELECT DISTINCT run_id FROM asm_listed_addresses WHERE schedule_id = $1 ORDER BY run_id`, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, id)
+	}
+	return out
+}
+
+// asmListedHistory gives the fixture's schedule retention_runs 1 and two earlier complete runs with a listing each: an
+// older one, outside the window, and the baseline (the newest complete run). It returns both.
+func asmListedHistory(t *testing.T, a *asmActive) (older, base *db.ASMRun) {
+	t.Helper()
+	ctx, pg := context.Background(), a.s.m.pg
+	older = asmBaselineRun(t, a, nil)
+	base = asmBaselineRun(t, a, nil)
+	for _, r := range []*db.ASMRun{older, base} {
+		if err := pg.WithASMRun(ctx, r.ID, func(tx *db.ASMRunTx) error {
+			_, err := tx.RecordListed(asmListedSource, []db.ASMListedInput{{Address: "192.0.2.21", ListedAt: r.StartedAt}})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := pg.Exec(`UPDATE asm_schedules SET retention_runs = 1, actions_log_runs = 0 WHERE id = $1`, a.sched.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := asmListedRunsKept(t, pg, a.sched.ID); !slices.Equal(got, []int64{older.ID, base.ID}) {
+		t.Fatalf("the history: %v", got)
+	}
+	return older, base
+}
+
+// R1 (owner decision on #386, 2026-12-23) through asm_finish_run: the finalize transaction prunes the listing to the
+// retained runs (retention_runs 1: the run itself) and the baseline, which is never pruned.
+func TestASMListedPruneAtFinalize(t *testing.T) {
+	a := newASMSwitchFixture(t)
+	pg := a.s.m.pg
+	_, base := asmListedHistory(t, a)
+	a.record("192.0.2.21")
+	if fin := a.mustOK(a.ctx, "asm_finish_run", `{"summary":"prune"}`); fin["status"] == "" {
+		t.Fatalf("finish: %v", fin)
+	}
+	if got, want := asmListedRunsKept(t, pg, a.sched.ID), asmSortedIDs(base.ID, a.run); !slices.Equal(got, want) {
+		t.Errorf("kept the listing of runs %v, want the baseline and the finalized run %v", got, want)
+	}
+}
+
+// A finalize that fails after the listing was written (here the run's end itself is refused by the database) prunes
+// nothing: the whole transaction rolls back, the run stays running, and a later finalize prunes as usual.
+func TestASMListedPruneRollsBackWithAFailedFinalize(t *testing.T) {
+	a := newASMSwitchFixture(t)
+	pg := a.s.m.pg
+	older, base := asmListedHistory(t, a)
+	a.record("192.0.2.21")
+	fn := fmt.Sprintf("artex_test_refuse_end_%d", a.run)
+	if _, err := pg.Exec(fmt.Sprintf(`CREATE FUNCTION %[1]s() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RAISE EXCEPTION 'test: the end of run %[2]d is refused'; END $f$;
+CREATE TRIGGER %[1]s BEFORE UPDATE ON asm_runs FOR EACH ROW WHEN (OLD.id = %[2]d AND NEW.status IS DISTINCT FROM OLD.status) EXECUTE FUNCTION %[1]s()`, fn, a.run)); err != nil {
+		t.Fatal(err)
+	}
+	dropped := false
+	drop := func() {
+		if !dropped {
+			dropped = true
+			if _, err := pg.Exec(fmt.Sprintf(`DROP TRIGGER IF EXISTS %[1]s ON asm_runs; DROP FUNCTION IF EXISTS %[1]s()`, fn)); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	t.Cleanup(drop)
+	if _, ref := a.call(a.ctx, "asm_finish_run", `{"summary":"refused"}`); ref == "" {
+		t.Fatal("the finish was not refused")
+	}
+	if got := asmListedRunsKept(t, pg, a.sched.ID); !slices.Equal(got, []int64{older.ID, base.ID}) {
+		t.Errorf("a failed finalize changed the listing: runs %v, want %v", got, []int64{older.ID, base.ID})
+	}
+	if r, err := pg.GetASMRun(context.Background(), a.run); err != nil || r.Status != db.ASMRunRunning {
+		t.Fatalf("the run after the failed finalize: %+v %v", r, err)
+	}
+	drop()
+	if fin := a.mustOK(a.ctx, "asm_finish_run", `{"summary":"again"}`); fin["status"] == "" {
+		t.Fatalf("finish: %v", fin)
+	}
+	if got, want := asmListedRunsKept(t, pg, a.sched.ID), asmSortedIDs(base.ID, a.run); !slices.Equal(got, want) {
+		t.Errorf("kept the listing of runs %v, want %v", got, want)
+	}
+}
+
+// R3 (owner decision on #386, 2026-12-23): the global assets table (the IP inventory of the Assets page) gets a row for
+// an owned IP literal only when the run observed it. A literal the run only listed creates no row; an existing row of
+// such a literal (an earlier observation) is neither updated (task_ids, last_seen) nor deleted. An observed literal gets
+// its row as before. The same holds with the buffer rebuilt for the ended run, whose assets.json carries a baseline
+// literal the run only listed. Addresses 192.0.2.86 to .88 are used by no other test of the package.
+func TestASMListedLiteralStaysOutOfTheGlobalInventory(t *testing.T) {
+	for _, rebuilt := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rebuilt=%v", rebuilt), func(t *testing.T) {
+			const observed, listedOnly, historical = "192.0.2.86", "192.0.2.87", "192.0.2.88"
+			a := newASMSwitchFixture(t)
+			ctx, pg := context.Background(), a.s.m.pg
+			a.nf.route(observed+":22", asmBannerServer(t, "SSH-2.0-OpenSSH_9.6p1\r\n"))
+			ips := []string{observed, listedOnly, historical}
+			clean := func() {
+				if _, err := pg.Exec(`DELETE FROM assets WHERE type = 'ip' AND ip = ANY($1::text[])`, "{"+strings.Join(ips, ",")+"}"); err != nil {
+					t.Error(err)
+				}
+			}
+			clean()
+			t.Cleanup(clean)
+			// The historical literal: in the baseline with a port, and in the global inventory from an earlier task.
+			at := a.clock.Now().Add(-24 * time.Hour).UTC()
+			asmBaselineRun(t, a, []asm.Asset{{Host: historical, IPs: []string{historical}, Ownership: asm.OwnershipOwned,
+				Ports: []asm.Port{{Port: 443, Proto: "tcp", Service: "https"}}, FirstSeen: at.Add(-30 * 24 * time.Hour), LastSeen: at}})
+			if _, err := pg.Exec(`INSERT INTO assets (type, ip, company_source, task_ids, created_at, last_seen, updated_at)
+VALUES ('ip', $1, 'scope', '{4242}', '2026-01-02T03:04:05Z', '2026-02-03T04:05:06Z', '2026-02-03T04:05:06Z')`, historical); err != nil {
+				t.Fatal(err)
+			}
+			row := func(ip string) string {
+				var s string
+				if err := pg.QueryRow(`SELECT COALESCE((SELECT row(a.*)::text FROM assets a WHERE type = 'ip' AND ip = $1), '')`, ip).Scan(&s); err != nil {
+					t.Fatal(err)
+				}
+				return s
+			}
+			histRow := row(historical)
+			if histRow == "" {
+				t.Fatal("the historical row was not seeded")
+			}
+
+			for _, h := range ips {
+				a.record(h)
+			}
+			a.mustOK(a.ctx, "asm_port_scan", fmt.Sprintf(`{"host":%q}`, observed))
+			if fin := a.mustOK(a.ctx, "asm_finish_run", `{"summary":"inventory"}`); fin["status"] == "" {
+				t.Fatalf("finish: %v", fin)
+			}
+			run, err := pg.GetASMRun(ctx, a.run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			task, err := a.s.asmCreateTask(a.sched, run, a.clock.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pg.Exec(`UPDATE asm_runs SET task_id = $2 WHERE id = $1`, run.ID, task.ID); err != nil {
+				t.Fatal(err)
+			}
+			if run, err = pg.GetASMRun(ctx, a.run); err != nil {
+				t.Fatal(err)
+			}
+			if rebuilt {
+				rt := a.s.asmRT()
+				rt.mu.Lock()
+				delete(rt.bufs, a.run)
+				rt.mu.Unlock()
+			}
+			buf, err := a.s.asmBuf(ctx, a.run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := a.s.asmWriteRows(ctx, run, buf); err != nil {
+				t.Fatal(err)
+			}
+			if got := row(listedOnly); got != "" {
+				t.Errorf("the listed-only literal got a global asset row: %s", got)
+			}
+			if got := row(historical); got != histRow {
+				t.Errorf("the historical row of a literal the run only listed changed:\n  %s\n  %s", histRow, got)
+			}
+			var n int
+			if err := pg.QueryRow(`SELECT count(*) FROM assets WHERE type = 'ip' AND ip = $1 AND $2::bigint = ANY(task_ids)`, observed, task.ID).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			if n != 1 {
+				t.Errorf("the observed literal has %d global asset rows of the run's task, want 1", n)
+			}
+		})
+	}
+}
+
+func asmSortedIDs(ids ...int64) []int64 {
+	slices.Sort(ids)
+	return ids
 }

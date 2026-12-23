@@ -15,8 +15,10 @@
 -- validation of the write path (db.prepareASMListed).
 --
 -- The run writes its rows once, in its finalize transaction (db.ASMRunTx.RecordListed), so they commit with the run or
--- not at all; at most 5000 per run (the per-run asset cap). Deleting a run deletes its rows; deleting the schedule
--- deletes everything. The composite foreign key (run_id, schedule_id) uses the unique index asm_api_runs_scope_uq of
+-- not at all; at most 5000 per run (the per-run asset cap). The same transaction prunes the schedule's rows to the
+-- retained runs and the baseline (owner decision R1 on #386: at most (retention_runs + 1) x 5000 rows per schedule).
+-- Deleting a run deletes its rows; deleting the schedule deletes everything. The migration changes no existing table
+-- and deletes no row (R3: historical rows of the global assets table stay). The composite foreign key (run_id, schedule_id) uses the unique index asm_api_runs_scope_uq of
 -- migration 5012.
 CREATE TABLE IF NOT EXISTS asm_listed_addresses (
     schedule_id BIGINT      NOT NULL REFERENCES asm_schedules(id) ON DELETE CASCADE,

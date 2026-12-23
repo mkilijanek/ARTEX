@@ -208,19 +208,8 @@ func (s *Server) asmBuf(ctx context.Context, runID int64) (*asmRunBuf, error) {
 	if !b.closed {
 		// The presence epochs of the owned IP literals are the run's stored observations of them: the same rule as a
 		// live buffer (asmNoteObserved), so a rebuilt buffer lists exactly what the durable model does.
-		obs, err := s.m.pg.ListASMRunObservations(ctx, run.ScheduleID, runID)
-		if err != nil {
+		if b.observed, err = s.asmObservedLiterals(ctx, run.ScheduleID, runID); err != nil {
 			return nil, err
-		}
-		for _, o := range obs {
-			if k, ok := asmObservedLiteral(o.Host, o.Ownership); ok {
-				if cur, seen := b.observed[k]; !seen || o.ObservedAt.Before(cur) {
-					if b.observed == nil {
-						b.observed = map[string]time.Time{}
-					}
-					b.observed[k] = o.ObservedAt.UTC()
-				}
-			}
 		}
 	}
 	b.log = read("actions.log")
