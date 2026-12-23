@@ -194,6 +194,16 @@ f_node_playwright() { NODE_PATH=$(npm root -g) node -e "require('playwright'); c
 
 f_nmap() { nmap -sT -p 80 127.0.0.1; }
 
+# subfinder is not shipped: no release newer than v2.17.0 exists, and that one carries advisories.
+# Fails when the binary is on PATH or any file of that name is under the tool and bbot trees.
+f_no_subfinder() {
+  local found
+  if command -v subfinder; then echo "subfinder is on PATH"; return 1; fi
+  found=$(find /usr /opt /home /root -name 'subfinder*' 2>/dev/null)
+  if [ -n "$found" ]; then printf '%s\n' "$found"; return 1; fi
+  echo "subfinder is not installed"
+}
+
 f_setuid() {
   local expected got
   expected=$(sort "$CT_WORK/setuid-expected.txt") || return 1
@@ -359,7 +369,7 @@ main_checks() {
   echo "== recon binaries"
   both "nuclei -version" nuclei -version
   both "httpx -version" httpx -version
-  both "subfinder -version" subfinder -version
+  both "subfinder is not installed" f_no_subfinder
   both "katana -version" katana -version
   both "vulnx --help" vulnx --help
   both "ffuf -V" ffuf -V

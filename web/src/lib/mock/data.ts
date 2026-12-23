@@ -1722,7 +1722,7 @@ export const activity: Activity[] = [
     kind: "tool_use",
     tool: "bash",
     tool_use_id: "t11",
-    summary: "subfinder -d acme.com -silent | httpx -silent -sc -title",
+    summary: "bbot -t acme.com -f subdomain-enum -rf passive --no-deps -y | httpx -silent -sc -title",
   },
   {
     seq: 12,

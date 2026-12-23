@@ -204,6 +204,8 @@ export interface APISchemaOperation extends APIOperationRow {
   authentication: string; // documented, conflict or unknown
   authentication_claims: APICanonClaimSet;
   latest_evidence: APICanonEvidence | null;
+  // The declared responses of the operation (#324), read from declared_responses of the canonical entry.
+  declared_responses: DeclaredResponsesView;
 }
 
 // db.APISchemaGroupRow
@@ -908,6 +910,164 @@ export function parseSchemaParameter(v: Record<string, unknown>): APISchemaParam
   };
 }
 
+// ---- Declared responses of an operation (#324 option 3, #282) ----
+//
+// The schema header of an operation carries the operation's canonical entry, and with it declared_responses (server
+// apiCanonDeclaredResponses): the status of the documenting sources' declarations, each declared status selector with its
+// description status and, only when it was retained, the validated text, and the source revisions the sets came from. This
+// view shows exactly that and nothing else: no content, media type, schema or example is made up for a response, and a
+// withheld, unknown or unreadable value is named as such, never shown as absent. A description is untrusted text: it is
+// shown only when its status is "retained", must be a non-empty string of at most 1024 bytes, and is shown as plain
+// text with every control, format or bidirectional character spelled out: never interpreted (no HTML, no Markdown, no
+// link or image, no entity decoding).
+
+// The closed sets of the server: apiOpenAPIDeclaredStatuses and the description statuses of asm/api_openapi_normalize.go
+// plus "conflict" (documenting sources that retain different texts).
+const DECLARED_SET_LABEL: Record<string, { label: string; tone: Tone; detail: string }> = {
+  declared: { label: "Responses declared", tone: "info", detail: "" },
+  none: { label: "No responses declared", tone: "muted", detail: "" },
+  invalid: { label: "Declared responses unreadable, none kept", tone: "warn", detail: "" },
+  capped: { label: "Declared responses over the limit, none kept", tone: "warn", detail: "" },
+  unknown: {
+    label: "Declared responses unknown",
+    tone: "warn",
+    detail: "Stored before they were kept. Nothing is reconstructed: this is unknown, not that none are declared.",
+  },
+};
+
+const DECLARED_DESCRIPTION_LABEL: Record<string, string> = {
+  absent: "No description declared",
+  too_long: "Withheld: longer than 1024 bytes",
+  unsafe: "Withheld: not plain text (control or format characters)",
+  markup: "Withheld: the description contains markup",
+  redacted: "Withheld: the description looks like it carries a value",
+  source_policy: "Not kept: the source retains no descriptions",
+  unresolved: "Unknown: the response could not be read",
+  conflict: "Not shown: sources retain different descriptions",
+};
+
+export const DECLARED_DESCRIPTION_MAX_BYTES = 1024; // asm.OfflineOpenAPIMaxDescriptionBytes
+export const DECLARED_RESPONSES_SHOWN = 100; // rows of one operation the view lists (a selector is one of 506 at most)
+
+export type DeclaredDescription =
+  | { kind: "text"; text: string } // retained; its special characters are spelled out
+  | { kind: "withheld"; token: string; label: string }; // withheld, refused by this view or unreadable (token "")
+
+export interface DeclaredResponseRow {
+  selector: string; // 100-599, 1XX-5XX, default; OMISSION_UNREADABLE otherwise
+  content: "declared" | "none" | "unreadable"; // whether the document declares content; never its media type or schema
+  description: DeclaredDescription;
+}
+
+export interface DeclaredResponsesView {
+  // absent: the answer has no declared_responses (an operation no specification documents, or a server without them);
+  // unreadable: it has one this view cannot read; known: status is one of the five statuses of the server.
+  state: "absent" | "unreadable" | "known";
+  status: string;
+  label: string;
+  tone: Tone;
+  detail: string;
+  rows: DeclaredResponseRow[]; // at most DECLARED_RESPONSES_SHOWN
+  total: number; // the responses the server listed
+}
+
+// inertText spells out every character that could change how the text is laid out or read: controls (a newline too), the
+// format characters (the bidirectional overrides and isolates among them), line and paragraph separators and lone
+// surrogates become "[U+XXXX]". Everything else, markup characters included, stays as it is: it is only ever shown as text.
+export function inertText(s: string): string {
+  let out = "";
+  for (const ch of s) {
+    const cp = ch.codePointAt(0) ?? 0;
+    out += /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(ch) ? `[U+${cp.toString(16).toUpperCase().padStart(4, "0")}]` : ch;
+  }
+  return out;
+}
+
+const UNREADABLE_DECLARED: Omit<DeclaredResponsesView, "state"> = {
+  status: OMISSION_UNREADABLE,
+  label: "Declared responses unreadable",
+  tone: "warn",
+  detail: "",
+  rows: [],
+  total: 0,
+};
+const UNREADABLE_DESCRIPTION: DeclaredDescription = { kind: "withheld", token: "", label: "Description unreadable" };
+
+function declaredDescription(status: unknown, text: unknown): DeclaredDescription {
+  if (typeof status !== "string") return UNREADABLE_DESCRIPTION;
+  if (status === "retained") {
+    if (
+      typeof text !== "string" ||
+      text === "" ||
+      new TextEncoder().encode(text).length > DECLARED_DESCRIPTION_MAX_BYTES
+    )
+      return {
+        kind: "withheld",
+        token: "invalid",
+        label: "Not shown: the description is empty, too long or not text",
+      };
+    return { kind: "text", text: inertText(text) };
+  }
+  const label = Object.hasOwn(DECLARED_DESCRIPTION_LABEL, status) ? DECLARED_DESCRIPTION_LABEL[status] : undefined;
+  // A text next to a withheld status is never shown. A status this view does not know (a newer server) is shown as its code
+  // when it has the shape of one, so it is never mistaken for a missing description.
+  if (label) return { kind: "withheld", token: status, label };
+  return OMISSION_TOKEN_RE.test(status)
+    ? { kind: "withheld", token: status, label: `Withheld: description status ${status}` }
+    : UNREADABLE_DESCRIPTION;
+}
+
+function declaredContent(v: unknown): DeclaredResponseRow["content"] {
+  if (typeof v !== "boolean") return "unreadable";
+  return v ? "declared" : "none";
+}
+
+// declaredContentLabel says only whether the document declares content for the response: never its media type or schema.
+export function declaredContentLabel(c: DeclaredResponseRow["content"]): string {
+  if (c === "unreadable") return "content unreadable";
+  return c === "declared" ? "declares content" : "declares no content";
+}
+
+function declaredResponseRow(v: unknown): DeclaredResponseRow {
+  const o: Record<string, unknown> = isObj(v) ? v : {};
+  return {
+    selector: typeof o.status === "string" && RESPONSE_SELECTOR_RE.test(o.status) ? o.status : OMISSION_UNREADABLE,
+    content: declaredContent(o.declares_content),
+    description: declaredDescription(o.description_status, o.description),
+  };
+}
+
+// declaredResponsesView reads declared_responses of an operation's canonical entry; absent (undefined or null) is its own
+// state, never "none declared".
+export function declaredResponsesView(raw: unknown): DeclaredResponsesView {
+  if (raw === undefined || raw === null)
+    return {
+      state: "absent",
+      status: "",
+      label: "No declared-response record",
+      tone: "muted",
+      detail: "No specification documents this operation (it was only observed), or the server sent none.",
+      rows: [],
+      total: 0,
+    };
+  if (!isObj(raw) || typeof raw.status !== "string" || !Array.isArray(raw.responses))
+    return { state: "unreadable", ...UNREADABLE_DECLARED };
+  const set = Object.hasOwn(DECLARED_SET_LABEL, raw.status) ? DECLARED_SET_LABEL[raw.status] : undefined;
+  // Only the "declared" status lists responses; a list next to another status, or none next to "declared", is not the
+  // server's answer.
+  if (!set || (raw.status === "declared") !== raw.responses.length > 0)
+    return { state: "unreadable", ...UNREADABLE_DECLARED };
+  return {
+    state: "known",
+    status: raw.status,
+    label: set.label,
+    tone: set.tone,
+    detail: set.detail,
+    rows: raw.responses.slice(0, DECLARED_RESPONSES_SHOWN).map(declaredResponseRow),
+    total: raw.responses.length,
+  };
+}
+
 export function parseSchemaHeader(v: Record<string, unknown>): APISchemaHeader | null {
   const op = isObj(v.operation) ? parseOperation(v.operation) : null;
   if (!op || typeof v.schema !== "string" || !isObj(v.operation)) return null;
@@ -935,6 +1095,7 @@ export function parseSchemaHeader(v: Record<string, unknown>): APISchemaHeader |
       authentication: typeof o.authentication === "string" ? o.authentication : "unknown",
       authentication_claims: parseClaimSet(o.authentication_claims),
       latest_evidence: parseCanonEvidence(o.latest_evidence),
+      declared_responses: declaredResponsesView(o.declared_responses),
     },
     groups,
     groups_truncated: v.groups_truncated === true,
