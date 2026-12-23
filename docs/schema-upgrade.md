@@ -307,12 +307,12 @@ was edited; then the right way back is the pre-upgrade dump. The next start of t
 again.
 
 **Order of the recipes.** On a database that this release started (ledger `0001 0002 0003 0004 5001` and `5002` through
-`5024`, 28 rows) run them in this order, each only after the one before it succeeded, and stop at the first one that
-raises. The headers of `rollback-drop-5024.sql` and `rollback-drop-5012.sql` give the same order:
+`5025`, 29 rows) run them in this order, each only after the one before it succeeded, and stop at the first one that
+raises. The headers of `rollback-drop-5025.sql` and `rollback-drop-5012.sql` give the same order:
 
 | Step | Recipe | Ledger it accepts | What it refuses |
 |---|---|---|---|
-| 0d | drop `5024`, then `5023`, `5022`, `5021`, `5020`, `5019`, `5018`, `5017`, `5016`, `5015`, `5014`, `5013`, `5012` and `5011` (`rollback-drop-5024.sql` down to `rollback-drop-5011.sql`, see each "Migration" section), newest first | each accepts any ledger whose newest fork version (5000 and above) is its own and whose row has the shipped name; afterwards the ledger ends with `5010` | a ledger without its version, with a fork version above it, or with its version recorded under another name |
+| 0d | drop `5025`, then `5024`, `5023`, `5022`, `5021`, `5020`, `5019`, `5018`, `5017`, `5016`, `5015`, `5014`, `5013`, `5012` and `5011` (`rollback-drop-5025.sql` down to `rollback-drop-5011.sql`, see each "Migration" section), newest first | each accepts any ledger whose newest fork version (5000 and above) is its own and whose row has the shipped name; afterwards the ledger ends with `5010` | a ledger without its version, with a fork version above it, or with its version recorded under another name |
 | 0c | drop `5010` (`rollback-drop-5010.sql`, see "Migration 5010") | any ledger whose newest fork version (5000 and above) is `5010` and whose `5010` row has the shipped name; afterwards the ledger ends with `5009` | a ledger without `5010`, with a fork version above it, or with `5010` recorded under another name |
 | 0b | drop `5009` (`rollback-drop-5009.sql`, see "Migration 5009"), then the recipe of `5008` | any ledger whose newest fork version (5000 and above) is `5009` and whose `5009` row has the shipped name; afterwards the ledger ends with `5008` | a ledger without `5009`, with a fork version above it, or with `5009` recorded under another name |
 | 0a | drop `5007` (`rollback-drop-5007.sql`, see "Migration 5007") | any ledger whose newest fork version (5000 and above) is `5007` and whose `5007` row has the shipped name; afterwards `1 2 3 4 5001 5002 5003 5004 5005 5006` | a ledger without `5007`, with a fork version above it, or with `5007` recorded under another name |
@@ -1102,10 +1102,52 @@ source)` (issue #542, ADR 0022 C7). The file of `5015` is unchanged.
 - **Drop recipe.** `db/testdata/upgrade/rollback-drop-5024.sql` acts only when `5024` is the newest fork migration under
   its shipped name, and drops both tables and the ledger row in one transaction. The loss is limited to the stored
   declarations. The revisions keep their ledger rows and digests, so re-importing the same document is a replay that
-  restores nothing; their operations read as unknown until a new revision of the source is stored. Run it **first** of
-  all the recipes (before `rollback-drop-5023.sql`); the others refuse while `5024` is recorded. Tested by
-  `TestMigrationAPIResponseDeclarationsDropRecipeIsGuardedAndReversible` (up, down and up again).
+  restores nothing; their operations read as unknown until a new revision of the source is stored. Run it right after
+  `rollback-drop-5025.sql` (it refuses while `5025` is recorded) and before `rollback-drop-5023.sql`; the others refuse
+  while `5024` is recorded. Tested by `TestMigrationAPIResponseDeclarationsDropRecipeIsGuardedAndReversible` (up, down
+  and up again).
 - **Number.** `5024` is the next free number after `5023` (ADR 0022 C10). It is provisional until merge.
+
+### Migration 5025 (unverified ASM candidates)
+
+`db/migrations/5025_asm_candidates.sql` (first line `-- downgrade-safe: yes: three new tables, ...`) adds
+`asm_candidate_assets`, `asm_candidate_observations` and `asm_candidate_runs` (issue #386, ADR 0022 section 2.4 "C7
+bounds and non-retained values", owner decision of 2026-12-22).
+
+- **Why.** A host the guard did not prove owned (a candidate, `ownership: "unverified"` in `assets.json`) had no
+  durable row. It is now stored at finalize as unverified metadata only, apart from the verified inventory of `5015`:
+  host, resolved addresses (at most 64), third-party and external-hosting classification, source, run and time.
+  `ownership` `unverified` and `basis` `inferred` are fixed by CHECK, and a CHECK limits every address to a short
+  string (2 to 45 characters) of lower-case hex digits, colons and dots. That CHECK does not prove an address
+  (hex-only text passes it); address validity, and with it the exclusion of banners and digests, is enforced by the `netip`
+  validation in `db.prepareASMCandidates`. No column is meant for a banner, an issuer, certificate text, a secret or a
+  digest of one. A candidate row is never presence, coverage or evidence for a removal, a
+  resolution or the scope, and never plans a probe.
+- **Bounds.** At most 2,000 candidates per run, and 20,000 candidate observations and 20,000 candidate assets per
+  schedule: fixed counts, independent of `retention_runs`. Selection is deterministic: the candidates the baseline
+  references first, then the others by asset key. When the baseline's references alone exceed the per-run cap, nothing
+  is stored and the record is refused.
+- **Notice.** `asm_candidate_runs` holds, per finalized run, how many candidates were offered, recorded, truncated by
+  the cap, unstorable, and whether the record was refused. A truncated, unstorable or refused record also sets the run
+  counters `candidates_truncated`, `candidates_unstorable` or `candidates_refused` (with `candidates_recorded`) and a
+  line in `summary.md`. A run finalized against an unreadable baseline stores no notice. A truncated record keeps every
+  baseline reference; a run without a notice (a run before `5025`, a recovered run), with a refused record or with
+  unstorable candidates has unknown candidates. An error of the write fails the finalize: nothing of the run is
+  stored.
+- **Pruning.** In the finalize transaction: the oldest candidate observations first, never those of the run being
+  written or of the newest complete run, then the candidate assets no observation links. No verified row is touched.
+- **Rows.** No existing row changes. Runs before `5025` get no candidate row and no notice; nothing is reconstructed
+  (`TestMigrationASMCandidatesUpgradeKeepsInventory`). `assets.json` is still written from the run's buffer and lists
+  the candidates as before.
+- **Downgrade-safe: yes.** A binary that does not ship `5025` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5025`; it neither reads nor writes the three tables.
+- **Ledger.** Twenty-nine rows after a start, ending with `5025`. The reference catalog has three more tables (103).
+- **Drop recipe.** `db/testdata/upgrade/rollback-drop-5025.sql` acts only when `5025` is the newest fork migration under
+  its shipped name, and drops the three tables and the ledger row in one transaction. The loss is limited to the stored
+  candidates and the per-run notices: after the next start of a release that ships `5025`, the runs before it have
+  unknown candidates. Run it **first** of all the recipes (before `rollback-drop-5024.sql`); the others refuse while
+  `5025` is recorded. Tested by `TestMigrationASMCandidatesDropRecipeIsGuardedAndReversible` (up, down and up again).
+- **Number.** `5025` is the next free number after `5024` (ADR 0022 C10). It is provisional until merge.
 
 ### Migration 5004 (Signal sidecar)
 

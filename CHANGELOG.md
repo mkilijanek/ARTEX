@@ -4,6 +4,25 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: bounded unverified ASM candidates and non-retained values (#386, Refs #246 #362)
+
+- Migration `5025_asm_candidates.sql` (downgrade-safe: yes; the next number after `5024`, provisional until merge, ADR
+  0022 C10): three new tables, `asm_candidate_assets`, `asm_candidate_observations` and `asm_candidate_runs`. A run's
+  unverified candidates are stored at finalize, in its transaction, as unverified metadata only (host, addresses,
+  classification, source, run, time; no banner, issuer, secret or digest), at most 2,000 per run and 20,000
+  observations and 20,000 assets per schedule. The baseline's candidates are selected first, then the others by asset
+  key; pruning removes the oldest unlinked candidate history and never a verified row. A candidate is never presence,
+  coverage or a reason to probe. Drop recipe `rollback-drop-5025.sql` runs first of all the recipes; see
+  `docs/schema-upgrade.md`.
+- New run counters `candidates_recorded`, `candidates_truncated`, `candidates_unstorable` and `candidates_refused`
+  (set only when non-zero), and a `summary.md` line when a run's candidate record is truncated, unstorable or refused.
+- `assets.json` may carry the optional asset field `not_retained` (`ports[].version`, `tls.issuer`): values the durable
+  model does not store, which `asm.Diff` reads as unknown and never reports as a version or certificate change. It is
+  omitted while empty, so the output of a normal run (written from the run's buffer) is unchanged; today it appears
+  only in the `assets.json` of a recovered run, which is also given the presence-epoch `first_seen` (the run's first
+  observation of the asset; the durable rows keep the first sighting). A binary from before this change refuses such a
+  file as a baseline, and a recovered run is never one.
+
 ### Changed: the ASM run-files ZIP is staged on disk (Refs #239, D8)
 
 - `GET /api/asm/runs/{id}/artifacts.zip` no longer builds the archive in memory. It checks the run, the file names and the

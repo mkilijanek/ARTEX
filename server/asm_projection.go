@@ -29,19 +29,25 @@ import (
 //	tls.fingerprint, tls.not_after, tls.protocols,  tls of the run (ciphers: the suite each accepted version
 //	tls.ciphers                                     negotiated, a fixed vocabulary, #386)
 //	http.status                                     http of the run
-//	first_seen                                      the asset row's first_seen (schedule-wide)
+//	first_seen                                      the earliest observed_at of the run for the asset: the start of the
+//	                                                presence epoch when it is new to the baseline (Diff keeps the
+//	                                                baseline's otherwise); for an imported legacy run the asset row's
 //	last_seen                                       the newest observed_at of the run for the asset
 //	conflicts                                       the conflict-sensitive fields its sources disagree on, with every
 //	                                                competing value and its provenance (#561)
+//	not_retained                                    ports[].version for an asset with ports, tls.issuer for one with TLS:
+//	                                                values the model never holds, which Diff reads as unknown (#386)
+//	(candidates)                                    host, ips, ownership unverified, third_party, external_hosting and
+//	                                                first/last seen of the run's stored candidates (asm_candidates.go)
 //
 // assets.json is asm.Diff(baseline, current).Assets; the projection is the durable counterpart of current only, so
 // first_seen, last_seen, missed_runs and the carry-over of baseline entries are stamped by Diff whichever input it gets.
 // What a switched producer would still lack (asmProjectionBlockers and asmProjectionAccepted in
-// asm_legacy_import_test.go, with the classification of each, #386). Blockers: unverified candidates and an owned IP
-// literal (#384 writes no row for a candidate, and no observation records an IP literal before its first open port);
-// ports[].version and tls.issuer (values the model must never hold, but Diff reads an omitted one as a change against a
-// baseline that has it); the first_seen of an asset that returns to the baseline after its removal (the durable first
-// sighting, where the buffer restarts it). Accepted (c) omissions, which no consumer decides anything from:
+// asm_legacy_import_test.go, with the classification of each, #386). The blocker: an owned IP literal (no observation
+// records an IP literal before its first open port, and membership of the owned space alone is not evidence). Decided
+// (ADR 0022 section 2.4, "C7 bounds and non-retained values"): candidates (stored at finalize as unverified metadata),
+// ports[].version and tls.issuer (not retained, marked not_retained, which Diff reads as unknown), and first_seen (the
+// presence epoch, as the buffer has it). Accepted (c) omissions, which no consumer decides anything from:
 // tls.subject, tls.sans, http.title, http.server, http.headers, http.redirects, and the protocols and suites of a cut
 // TLS sweep. So asmFinalize keeps writing assets.json from asm.Diff over the buffer, unchanged. The parity test (Diff
 // over the buffer against Diff over the projection, assets and changes) fails when a difference appears that is in
@@ -98,6 +104,7 @@ const (
 	asmMergeConflict asmFieldMerge = "conflict"  // compared per subject; a disagreement is marked with its candidates
 	asmMergeNewest   asmFieldMerge = "newest"    // observed over inferred, newest, smallest endpoint key, then source
 	asmMergeMarker   asmFieldMerge = "marker"    // derived from the asmMergeConflict fields, not from one observation
+	asmMergeEarliest asmFieldMerge = "earliest"  // the earliest observed_at of the run (an aggregate, no source picked)
 )
 
 // asmProjectedField is the class of one projected field and how its sources combine. valueless marks a
@@ -123,8 +130,10 @@ var asmProjectionFields = map[string]asmProjectedField{
 	// name on addresses outside the owned networks), so it is classified lifecycle as the conservative choice. Asset
 	// row: sources cannot disagree on it.
 	"external_hosting": {class: asmFieldLifecycle, merge: asmMergeAssetRow},
-	// first_seen is display bookkeeping: Diff replaces it with the baseline's value for a known asset. Asset row.
-	"first_seen": {class: asmFieldDescriptive, merge: asmMergeAssetRow},
+	// first_seen is display bookkeeping: Diff replaces it with the baseline's value for a known asset. For a new one it
+	// is the start of the presence epoch (ADR 0022 C7): the earliest observed_at of the run over every source, an
+	// aggregate rather than a pick; an imported legacy run keeps the asset row's (the artifact's) value.
+	"first_seen": {class: asmFieldDescriptive, merge: asmMergeEarliest},
 	// last_seen is display bookkeeping (Diff stamps it from its clock when it has one); the newest observed_at of the
 	// run over every source, an aggregate rather than a pick.
 	"last_seen": {class: asmFieldDescriptive, merge: asmMergeLatest},
@@ -155,6 +164,9 @@ var asmProjectionFields = map[string]asmProjectedField{
 	"http.status": {class: asmFieldDescriptive, merge: asmMergeNewest},
 	// conflicts is the marker of this table's asmMergeConflict fields.
 	"conflicts": {class: asmFieldLifecycle, merge: asmMergeMarker},
+	// not_retained marks the fields the model never holds (ports[].version, tls.issuer): Diff reports no change of a
+	// marked field (ADR 0022 C7). Derived from the presence of ports and TLS, not from one observation.
+	"not_retained": {class: asmFieldLifecycle, merge: asmMergeMarker},
 }
 
 // asmProjection is the projection of one run.
@@ -162,6 +174,9 @@ type asmProjection struct {
 	Assets []asm.Asset
 	// Inferred lists the values taken from an inferred observation, as "host port/transport service=name".
 	Inferred []string
+	// CandidatesUnknown: a baseline candidate may be missing from the run's stored candidates without being absent
+	// (asmCandidatesUnknown); a diff over this projection passes it as asm.DiffOptions.CandidatesUnknown.
+	CandidatesUnknown bool
 }
 
 // asmProjectAssets is the assets.json view of what run runID of schedule scheduleID observed, from the durable model.
@@ -178,7 +193,22 @@ func (s *Server) asmProjectRun(ctx context.Context, scheduleID, runID int64) (as
 	if err != nil {
 		return asmProjection{}, err
 	}
-	return asmProject(obs), nil
+	cands, notice, err := s.m.pg.ListASMRunCandidates(ctx, scheduleID, runID)
+	if err != nil {
+		return asmProjection{}, err
+	}
+	p := asmProject(obs, cands...)
+	p.CandidatesUnknown = asmCandidatesUnknown(notice)
+	return p, nil
+}
+
+// asmCandidatesUnknown reports whether a run's stored candidates may lack a baseline candidate the run did record: when
+// it stored no record (a recovered run, a run before the candidate tables, an unreadable baseline), when the record was
+// refused, or when some candidates were unstorable (one of them can be a baseline reference). A record that is only
+// truncated kept every baseline reference (asm.SelectCandidates selects them first or refuses), so a baseline candidate
+// it lacks is a known absence, as on the buffer path.
+func asmCandidatesUnknown(n *db.ASMCandidateNotice) bool {
+	return n == nil || n.Refused || n.Unstorable > 0
 }
 
 // asmConflictSubject is one subject and conflict-sensitive field of an asset whose sources are compared.
@@ -196,12 +226,14 @@ type asmCanonical struct {
 	at   time.Time
 }
 
-// asmProject is the pure projection of a run's observations (in the order db.ListASMRunObservations returns them).
+// asmProject is the pure projection of a run's observations (in the order db.ListASMRunObservations returns them) and
+// of its stored candidates (unverified metadata: host, addresses and classification, no port, TLS or HTTP; a host the
+// observations have is not a candidate).
 // Where several observations of the run fill one descriptive value (a port probed on two addresses, or two sources of
 // one fact), the observed one wins over the inferred one, then the newest, then the smallest endpoint key, then the
 // smallest source in byte order, so the single values do not depend on row order. A conflict-sensitive value whose
 // sources disagree on one subject is withheld and marked instead (see asmProjectionFields).
-func asmProject(obs []db.ASMRunObservation) asmProjection {
+func asmProject(obs []db.ASMRunObservation, cands ...db.ASMRunCandidate) asmProjection {
 	type portAcc struct {
 		port      asm.Port
 		svcBasis  string
@@ -223,6 +255,9 @@ func asmProject(obs []db.ASMRunObservation) asmProjection {
 		httpS  string
 		// cands is, per subject of a conflict-sensitive field, each source's canonical value (#561).
 		cands map[asmConflictSubject]map[string]asmCanonical
+		// runFirst is the earliest observed_at of the run; imported is true while every observation is a legacy import.
+		runFirst time.Time
+		imported bool
 	}
 	newer := func(at time.Time, key, src string, curAt time.Time, curKey, curSrc string) bool {
 		return at.After(curAt) || (at.Equal(curAt) && (curKey == "" || key < curKey || (key == curKey && src < curSrc)))
@@ -234,10 +269,14 @@ func asmProject(obs []db.ASMRunObservation) asmProjection {
 		if acc == nil {
 			acc = &assetAcc{a: asm.Asset{Host: o.Host, Ownership: o.Ownership, ThirdParty: o.ThirdParty,
 				ExternalHosting: o.ExternalHosting, FirstSeen: o.AssetFirstSeen}, ports: map[string]*portAcc{},
-				cands: map[asmConflictSubject]map[string]asmCanonical{}}
+				cands: map[asmConflictSubject]map[string]asmCanonical{}, runFirst: o.ObservedAt, imported: true}
 			byHost[o.Host] = acc
 			order = append(order, o.Host)
 		}
+		if o.ObservedAt.Before(acc.runFirst) {
+			acc.runFirst = o.ObservedAt
+		}
+		acc.imported = acc.imported && o.Source == db.ASMLegacyImportSource
 		if o.ObservedAt.After(acc.a.LastSeen) {
 			acc.a.LastSeen = o.ObservedAt
 		}
@@ -330,6 +369,11 @@ func asmProject(obs []db.ASMRunObservation) asmProjection {
 	for _, h := range order {
 		acc := byHost[h]
 		acc.a.IPs = append(append([]string{}, acc.v4...), acc.v6...)
+		if !acc.imported {
+			// The start of the presence epoch (ADR 0022 C7): Diff keeps the baseline's first_seen for an asset that stayed
+			// present. The durable first sighting stays on the asset row. An imported run keeps its artifact's value.
+			acc.a.FirstSeen = acc.runFirst
+		}
 		if _, lit, ok := asm.NormalizeHost(acc.a.Host); ok && lit.IsValid() && len(acc.a.IPs) == 0 {
 			// An IP literal is not resolved: the guard's one address of it is the literal itself (asm.Guard.Check), and
 			// that is what the buffer records as its ips. It is the asset's key, not an observed value.
@@ -379,7 +423,24 @@ func asmProject(obs []db.ASMRunObservation) asmProjection {
 				out.Inferred = append(out.Inferred, acc.a.Host+" "+strconv.Itoa(p.port.Port)+"/"+p.port.Proto+" service="+p.port.Service)
 			}
 		}
+		if len(acc.a.Ports) > 0 {
+			acc.a.NotRetained = append(acc.a.NotRetained, asm.NotRetainedVersion)
+		}
+		if acc.a.TLS != nil {
+			acc.a.NotRetained = append(acc.a.NotRetained, asm.NotRetainedIssuer)
+		}
 		out.Assets = append(out.Assets, acc.a)
+	}
+	for _, c := range cands {
+		if _, ok := byHost[c.Host]; ok {
+			continue // observed as owned in this run: not a candidate
+		}
+		var ips []string
+		if len(c.IPs) > 0 {
+			ips = slices.Clone(c.IPs)
+		}
+		out.Assets = append(out.Assets, asm.Asset{Host: c.Host, IPs: ips, Ownership: asm.OwnershipUnverified, ThirdParty: c.ThirdParty,
+			ExternalHosting: c.ExternalHosting, FirstSeen: c.ObservedAt, LastSeen: c.ObservedAt})
 	}
 	slices.SortStableFunc(out.Assets, func(a, b asm.Asset) int { return strings.Compare(a.Key(), b.Key()) })
 	return out

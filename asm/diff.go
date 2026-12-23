@@ -1,6 +1,7 @@
 package asm
 
 import (
+	"slices"
 	"sort"
 	"time"
 )
@@ -68,6 +69,14 @@ type DiffOptions struct {
 	// ModelAttempt is true: the model looked again and did not report it. nil
 	// treats no attempt as the model's, so no model finding counts a miss.
 	ModelAttempt func(CoverageAttempt) bool
+	// CandidatesUnknown says a baseline candidate may be missing from the
+	// current run without being absent (its candidate record was refused,
+	// had unstorable entries, or was not written; a record that is only
+	// truncated kept every baseline reference, ADR 0022 C7): a baseline asset
+	// that is not owned and absent from the current run is carried unchanged,
+	// never counted as a miss, under the legacy rule and with coverage
+	// (reason incomplete).
+	CandidatesUnknown bool
 }
 
 // FindingCoverageRef names the check that re-tests a finding and the exact
@@ -393,6 +402,14 @@ func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 			continue
 		}
 		b := base[key]
+		if opts.CandidatesUnknown && b.Ownership != OwnershipOwned {
+			// The run's candidates are not known completely: a candidate it lacks is unknown, not absent (ADR 0022 C7).
+			if cov != nil {
+				cov.report(UnverifiedAbsence{Kind: FactAsset, Asset: key, MissedRuns: b.MissedRuns}, AbsenceReasonIncomplete)
+			}
+			res.Assets = append(res.Assets, b)
+			continue
+		}
 		if cov != nil {
 			if kept, keep := cov.missedAsset(&ch, key, b, n); keep {
 				res.Assets = append(res.Assets, kept)
@@ -579,12 +596,16 @@ func diffAsset(ch *Changes, key string, b, a Asset, complete bool, cov *coverage
 	}
 	restored := map[string]Port{} // coverage: ports whose unverified service is kept from the baseline
 	var carried []Port            // coverage: baseline ports whose absence is unverified
+	versionUnknown := notRetained(a, b, NotRetainedVersion)
 	for _, k := range sortedKeys(ap) {
 		p := ap[k]
 		old, had := bp[k]
 		if !had {
 			ch.OpenedPorts = append(ch.OpenedPorts, PortRef{Asset: key, Port: p.Port, Proto: p.proto()})
 			continue
+		}
+		if versionUnknown {
+			old.Version = p.Version // not retained on one side: unknown, never a change (ADR 0022 C7)
 		}
 		if old.Service != p.Service || old.Version != p.Version {
 			if conflict && serviceCleared(old, p) {
@@ -645,10 +666,17 @@ func diffAsset(ch *Changes, key string, b, a Asset, complete bool, cov *coverage
 			}
 		}
 		add("fingerprint", bt.Fingerprint, at.Fingerprint)
-		add("issuer", bt.Issuer, at.Issuer)
+		if !notRetained(a, b, NotRetainedIssuer) { // not retained on one side: unknown, never a change (ADR 0022 C7)
+			add("issuer", bt.Issuer, at.Issuer)
+		}
 		add("not_after", fmtTime(bt.NotAfter), fmtTime(at.NotAfter))
 	}
 	return a
+}
+
+// notRetained reports whether a or b marks field as not retained (Asset.NotRetained).
+func notRetained(a, b Asset, field string) bool {
+	return slices.Contains(a.NotRetained, field) || slices.Contains(b.NotRetained, field)
 }
 
 // serviceCleared reports whether the change from old to p only clears
