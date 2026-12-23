@@ -1179,14 +1179,21 @@ bounds and non-retained values", owner decision of 2026-12-22).
   55,000 at the default of 10. A failed or refused finalize prunes nothing (rollback). Tested by
   `TestASMListedPruneKeepsRetainedRunsAndBaseline`, `…RespectsThePerScheduleBound`, `…CountsTheCurrentRunInTheWindow`,
   `…RollsBackWithAFailedFinalize` (db and server) and `TestASMListedPruneAtFinalize`.
-- **Storage per schedule.** Measured on `postgres:16-alpine` (table and its three indexes as in 5026, foreign keys left
-  out as they store nothing; rows bulk-inserted, then `VACUUM ANALYZE`; `pg_total_relation_size`): 5,000 IPv4 rows
-  1.16 MiB, 5,000 long-form IPv6 rows 1.82 MiB; 55,000 rows (the default bound) 8.95 MiB IPv4, 14.26 MiB IPv6, about
-  171 and 272 bytes a row with indexes. Estimate, extrapolated linearly from those per-row figures, for the largest
-  bound of 5,005,000 rows: about 0.85 GB (IPv4) to 1.36 GB (IPv6) per schedule, more with index bloat from pruning.
+- **Storage per schedule.** Measured on `postgres:16-alpine` (table and its two indexes as in 5026, the primary key and
+  `(schedule_id, address)`; foreign keys left out as they store nothing; rows bulk-inserted, then `VACUUM ANALYZE`;
+  `pg_total_relation_size`): 5,000 IPv4 rows 1.11 MiB, 5,000 long-form IPv6 rows 1.77 MiB; 55,000 rows (the default
+  bound) 8.59 MiB IPv4, 13.90 MiB IPv6, about 164 and 265 bytes a row with indexes. Estimate, extrapolated linearly
+  from those per-row figures, for the largest bound of 5,005,000 rows: about 0.82 GB (IPv4) to 1.33 GB (IPv6) per
+  schedule, more with index bloat from pruning.
+- **Indexes (owner decision 6 on #386, 2026-12-24).** The primary key `(schedule_id, run_id, address)` and
+  `asm_listed_addresses_address_idx (schedule_id, address)`. There is no separate `(run_id, schedule_id)` index: with
+  EXPLAIN on PostgreSQL 16 over 1,200,000 rows (20 schedules, 12 listed runs of 5,000 each), the read by run
+  (`ListASMRunListed`, `RunListed`) and the foreign-key cascade of a run delete use the primary key's leading columns
+  with the same time as the dropped index (about 4 ms each for 5,000 rows), and the count, the prune and the cascade
+  of a schedule delete use `(schedule_id, address)` either way.
 - **Global inventory (owner decision R3).** An owned IP literal a run only listed creates no row in the global `assets`
   table and changes no existing row; a literal with a stored observation gets its row as before; `asmWriteRows` deletes
-  no row (`TestASMListedLiteralStaysOutOfTheGlobalInventory`). The migration is DDL only (one table, two indexes, no
+  no row (`TestASMListedLiteralStaysOutOfTheGlobalInventory`). The migration is DDL only (one table, one secondary index, no
   data statement), so it deletes no row of `assets` either.
 - **Rows.** No existing row changes. Runs before `5026` get no listed row; nothing is reconstructed
   (`TestMigrationASMListedUpgradeKeepsInventory`, `TestUpgradeV089mListedLiteralKeepsHistory`).
