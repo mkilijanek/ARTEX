@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Removed: subfinder from the images
+
+- subfinder v2.17.0 is no longer installed in the root `Dockerfile` or in `docker/base/Dockerfile`; its `ARG` pins, download
+  step and version check are gone, and `docker/base/check-tools.sh` now has a row that fails if a `subfinder` binary is on
+  `PATH` or anywhere under `/usr`, `/opt`, `/home` or `/root`. No other tool installs it (bbot 3.0.2 has no module that runs it). It returns only
+  with a fixed release whose checksums are pinned. The bbot-recon skill no longer names it.
+- `docs/SANDBOX.md` gains a "Tool profiles" table: the panel and worker images are separate profiles, the worker has none of
+  the recon tools or bbot, and the bbot scratch paragraph no longer implies bbot in `required` mode. Refs #575, Refs #591.
+
 ### Added: declared API responses are kept, bodyless ones included (#324, Refs #328)
 
 - Migration `5024_asm_api_response_declarations.sql` (downgrade-safe: yes; the next number after `5023`, provisional until

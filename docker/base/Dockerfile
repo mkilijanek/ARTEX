@@ -38,7 +38,7 @@ RUN apt-get update \
 # Versions pinned per tool; upgrade deliberately. sqlmap is a python checkout of a
 # pinned release tag (no release binaries) symlinked into PATH; its .git is dropped.
 # Every release asset is verified against a pinned sha256 before it is unpacked. Sources:
-# nuclei, httpx, subfinder, katana, vulnx: the <tool>_<version>_checksums.txt of the GitHub release
+# nuclei, httpx, katana, vulnx: the <tool>_<version>_checksums.txt of the GitHub release
 # (the file for katana is katana-<version>-checksums.txt); ffuf: ffuf_<version>_checksums.txt of the
 # release; dalfox: the <asset>.sha256 file of the release (its checksum.txt covers only the source
 # archives). Each value equals the sha256 digest GitHub reports for the asset. A version bump
@@ -49,9 +49,8 @@ ARG NUCLEI_SHA256_ARM64=8044e3d9768ba0a744b2872c1a87e813006f013da97ca9f50f7661a4
 ARG HTTPX_VERSION=v1.13.0
 ARG HTTPX_SHA256_AMD64=8abb0789135f08b6f22033a3dd0506e5ac921634c938cc6f1f72416ebe76e4ec
 ARG HTTPX_SHA256_ARM64=57884c6a5d04d82eff35ee31a14996536f79ce9b7acccaa39a3d110ce8ab8b7d
-ARG SUBFINDER_VERSION=v2.17.0
-ARG SUBFINDER_SHA256_AMD64=a39c3e5c7a26ef3c430915c4d6cbf7716a00f26769a75e9405aba796142eba37
-ARG SUBFINDER_SHA256_ARM64=24913d49dddc1d3a5e99a4a7580da5be980959b9415b96f52c4f7f4124392190
+# subfinder is deliberately not installed: its latest release (v2.17.0) is built with a toolchain and
+# modules that carry known advisories and no fixed release exists. Add it back only after a verified one.
 ARG KATANA_VERSION=v1.9.0
 ARG KATANA_SHA256_AMD64=143281b738bfc745469447930529c085ac84122cf5c94ed25ed54542f1a8f59f
 ARG KATANA_SHA256_ARM64=363fcda8823f246bab8a3ede695dd4432c22dfd2a5a958ce653e28e32e2e13db
@@ -79,7 +78,6 @@ RUN set -eux; \
       && rm -rf /tmp/t.zip /tmp/td; }; \
     pd_fetch projectdiscovery/nuclei "$NUCLEI_VERSION" nuclei "$NUCLEI_SHA256_AMD64" "$NUCLEI_SHA256_ARM64"; \
     pd_fetch projectdiscovery/httpx "$HTTPX_VERSION" httpx "$HTTPX_SHA256_AMD64" "$HTTPX_SHA256_ARM64"; \
-    pd_fetch projectdiscovery/subfinder "$SUBFINDER_VERSION" subfinder "$SUBFINDER_SHA256_AMD64" "$SUBFINDER_SHA256_ARM64"; \
     pd_fetch projectdiscovery/katana "$KATANA_VERSION" katana "$KATANA_SHA256_AMD64" "$KATANA_SHA256_ARM64"; \
     pd_fetch projectdiscovery/vulnx "$VULNX_VERSION" vulnx "$VULNX_SHA256_AMD64" "$VULNX_SHA256_ARM64"; \
     tar_fetch() { url="$1"; name="$2"; sha="$(pick "$3" "$4")"; \
@@ -93,7 +91,7 @@ RUN set -eux; \
     git clone --depth 1 --branch "$SQLMAP_VERSION" https://github.com/sqlmapproject/sqlmap /opt/sqlmap; \
     rm -rf /opt/sqlmap/.git; \
     ln -s /opt/sqlmap/sqlmap.py /usr/local/bin/sqlmap; \
-    nuclei -version >/dev/null; httpx -version; subfinder -version; katana -version; \
+    nuclei -version >/dev/null; httpx -version; katana -version; \
     vulnx --help >/dev/null; \
     ffuf -V >/dev/null; dalfox --version >/dev/null 2>&1 || true; sqlmap --version >/dev/null
 
