@@ -48,7 +48,8 @@ func (a *asmActive) bufferOf(runID int64) []asm.Asset {
 
 // A candidate is stored at finalize as unverified metadata only: in the candidate tables with its addresses, never in
 // the verified inventory, with no coverage entry, no probe and no scope effect; an owned IP literal recorded without a
-// port is not evidence either (no row of any kind). The projection shows the candidate as assets.json does.
+// port is not evidence either (no verified or candidate row, only its listing, asm_listed.go). The projection shows the
+// candidate as assets.json does.
 func TestASMFinalizeStoresCandidatesAsUnverifiedMetadata(t *testing.T) {
 	a := newASMSwitchFixture(t)
 	ctx, pg := context.Background(), a.s.m.pg
@@ -88,7 +89,7 @@ func TestASMFinalizeStoresCandidatesAsUnverifiedMetadata(t *testing.T) {
 		t.Errorf("stored candidate %+v", c)
 	}
 	// The projection (still not the producer) has the candidate as the buffer had it: unverified, no ports, no TLS or
-	// HTTP; the owned literal without a port is absent (gap 2 stays a blocker).
+	// HTTP; the owned literal without a port is absent and only listed (owner decisions on #386 of 2026-12-23).
 	p, err := a.s.asmProjectRun(ctx, a.sched.ID, a.run)
 	if err != nil {
 		t.Fatal(err)
@@ -97,13 +98,14 @@ func TestASMFinalizeStoresCandidatesAsUnverifiedMetadata(t *testing.T) {
 	if !ok || pc.Ownership != asm.OwnershipUnverified || len(pc.Ports) != 0 || pc.TLS != nil || pc.HTTP != nil || !slices.Equal(pc.IPs, cands[0].IPs) {
 		t.Errorf("projected candidate %+v (found %v)", pc, ok)
 	}
-	if _, ok := asmSwitchFind(p.Assets, "192.0.2.21"); ok || p.CandidatesUnknown {
-		t.Errorf("projection: literal present %v, candidates unknown %v", ok, p.CandidatesUnknown)
+	if _, ok := asmSwitchFind(p.Assets, "192.0.2.21"); ok || p.CandidatesUnknown || !slices.Equal(p.Listed, []string{"192.0.2.21"}) {
+		t.Errorf("projection: literal present %v, candidates unknown %v, listed %v", ok, p.CandidatesUnknown, p.Listed)
 	}
-	// assets.json is still the buffer's: the candidate and the literal are there as before.
+	// assets.json is still the buffer's: the candidate is there as before; the listed-only literal is not a present
+	// asset on the buffer path either (Q1, Q4).
 	doc := a.artifact(&db.ASMRun{ID: a.run}, "assets.json")
-	if !strings.Contains(doc, `"cand.example.test"`) || !strings.Contains(doc, `"192.0.2.21"`) {
-		t.Errorf("assets.json lost a legacy entry:\n%s", doc)
+	if !strings.Contains(doc, `"cand.example.test"`) || strings.Contains(doc, `"192.0.2.21"`) {
+		t.Errorf("assets.json: want the candidate and not the listed-only literal:\n%s", doc)
 	}
 }
 

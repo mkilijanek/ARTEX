@@ -5,6 +5,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/mkilijanek/artex/asm"
 	"github.com/mkilijanek/artex/db"
@@ -26,6 +27,42 @@ type asmRunBuf struct {
 	logCut   bool
 	closed   bool                    // the run has been finalised: nothing more is recorded
 	scans    map[string]*asmPortScan // host key -> what its port scans covered (#381); in memory only
+	// observed maps the key of an owned IP literal to the time of the run's first stored observation of it (asmNoteObserved):
+	// the start of its presence epoch. An owned literal without an entry is listed only (asm.SplitListed, ADR 0022 C7,
+	// #386). A buffer rebuilt from the database reads it back from the run's stored observations.
+	observed map[string]time.Time
+}
+
+// noteObserved records that the run stored an observation of the owned IP literal key at at, keeping the earliest.
+// Nothing is recorded once the run is finalised.
+func (b *asmRunBuf) noteObserved(key string, at time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || at.IsZero() {
+		return
+	}
+	if b.observed == nil {
+		b.observed = map[string]time.Time{}
+	}
+	if cur, ok := b.observed[key]; !ok || at.Before(cur) {
+		b.observed[key] = at.UTC()
+	}
+}
+
+// presentLocked applies the listed rule (asm.SplitListed) to what was recorded: the assets that are present (an owned IP
+// literal only once the run observed it, with its first_seen at that observation) and the owned IP literals the run
+// listed without observing them. Every artifact and diff input takes the present assets; the listed ones never appear
+// in assets.json (owner decision on #386 of 2026-12-23, Q1).
+func (b *asmRunBuf) presentLocked() (present, listed []asm.Asset) {
+	return asm.SplitListed(b.assets, b.observed)
+}
+
+// presentSnapshot is snapshot with only the present assets (presentLocked): what assets.json shows of a running run.
+func (b *asmRunBuf) presentSnapshot() asm.Snapshot {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	present, _ := b.presentLocked()
+	return asm.Snapshot{Assets: present, Findings: slices.Clone(b.findings)}
 }
 
 // asmPortScan is what the port scans of one host in a run covered: the ports whose dial completed, and whether any
@@ -168,6 +205,24 @@ func (s *Server) asmBuf(ctx context.Context, runID int64) (*asmRunBuf, error) {
 	if snap, err := asm.ParseSnapshot(read("assets.json"), read("findings.json")); err == nil {
 		b.assets, b.findings = snap.Assets, snap.Findings
 	}
+	if !b.closed {
+		// The presence epochs of the owned IP literals are the run's stored observations of them: the same rule as a
+		// live buffer (asmNoteObserved), so a rebuilt buffer lists exactly what the durable model does.
+		obs, err := s.m.pg.ListASMRunObservations(ctx, run.ScheduleID, runID)
+		if err != nil {
+			return nil, err
+		}
+		for _, o := range obs {
+			if k, ok := asmObservedLiteral(o.Host, o.Ownership); ok {
+				if cur, seen := b.observed[k]; !seen || o.ObservedAt.Before(cur) {
+					if b.observed == nil {
+						b.observed = map[string]time.Time{}
+					}
+					b.observed[k] = o.ObservedAt.UTC()
+				}
+			}
+		}
+	}
 	b.log = read("actions.log")
 	if len(b.log) > asmLogCap {
 		b.log, b.logCut = b.log[:asmLogCap], true
@@ -196,7 +251,8 @@ func (s *Server) asmFlush(ctx context.Context, runID int64) error {
 		return err
 	}
 	b.mu.Lock()
-	snap, closed := b.snapshotLocked(), b.closed
+	present, _ := b.presentLocked()
+	snap, closed := asm.Snapshot{Assets: present, Findings: slices.Clone(b.findings)}, b.closed
 	logb := bytes.Clone(b.log)
 	b.mu.Unlock()
 	files := map[string][]byte{"actions.log": logb}

@@ -44,7 +44,7 @@
   "current": {
     "schema_sql_sha256": "951f3d0c88597f494b5fc1a87ca6694daa9d35e490d3f131d4fb36a2f49f963a",
     "reference": "reference-catalog-pg16.txt",
-    "reference_sha256": "00cfde430513f92d251aa3432963cc0f8e9bce7c6647e49ba2ac338bd2ee302e",
+    "reference_sha256": "941c90546588cc90b2cb87d1f328a10448534cf794a10806d2e769f7f80130a7",
     "migrations": [
       {"version": 1, "name": "0001_llm_records.sql", "sha256": "202d1b5f84f8091f5e676526b15fb66c888f39f73ddab60f46c251f19e19aa1e"},
       {"version": 2, "name": "0002_llm_usage.sql", "sha256": "3b3aece1c4c80bceef74d15652e1c97c972275d7c738a41938945f00588c8d39"},
@@ -74,7 +74,8 @@
       {"version": 5022, "name": "5022_asm_api_parameter_observation_index_order.sql", "sha256": "ff86a32a59d303bc52239dd08e46db7355dc8db95a0736dbd9aea954ef004f65"},
       {"version": 5023, "name": "5023_asm_observation_source_key.sql", "sha256": "dc81453140f94f8edff51900398cce3b45476ab5d5ea03ad96b4da018922d503"},
       {"version": 5024, "name": "5024_asm_api_response_declarations.sql", "sha256": "e6bc5d3da91aa681519d564af51dfa28b99d454cc7429b70f921ad9ad972295e"},
-      {"version": 5025, "name": "5025_asm_candidates.sql", "sha256": "71efca121bfdcf2f1b13d014b5e2875cbc93d661160e278abe3981b3c1065e99"}
+      {"version": 5025, "name": "5025_asm_candidates.sql", "sha256": "71efca121bfdcf2f1b13d014b5e2875cbc93d661160e278abe3981b3c1065e99"},
+      {"version": 5026, "name": "5026_asm_listed.sql", "sha256": "2072282780141b8659e6b5d223274f4006dec1d7badb8bdbb7c2051cee7ea396"}
     ]
   }
 }

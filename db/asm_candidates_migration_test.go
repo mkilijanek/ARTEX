@@ -23,9 +23,11 @@ const (
 // candidatesTables are the three tables of migration 5025.
 var candidatesTables = []string{"asm_candidate_assets", "asm_candidate_observations", "asm_candidate_runs"}
 
-// dropCandidatesMigrationIfRecorded runs the recipe of 5025 when the ledger has it (it is the newest, so it runs first).
+// dropCandidatesMigrationIfRecorded runs the recipe of 5025 when the ledger has it, after the recipe of 5026 (which is
+// newer, so it runs first).
 func dropCandidatesMigrationIfRecorded(t *testing.T, d *DB) {
 	t.Helper()
+	dropListedMigrationIfRecorded(t, d) // 5026 is newer: its recipe runs first
 	var n int
 	if err := d.QueryRow(`SELECT count(*) FROM schema_migrations WHERE version = 5025`).Scan(&n); err != nil {
 		t.Fatal(err)
@@ -130,12 +132,12 @@ func TestMigrationASMCandidatesOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	d := openWithoutMigrating(t, tmp)
 	candidatesSeed(t, d, "older")
 	rows := candidatesRows(t, d)
-	older := migrationSet(t, fstest.MapFS{candidatesMigration: nil})
+	older := migrationSet(t, fstest.MapFS{candidatesMigration: nil, listedMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5025", candidatesMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5025")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5026")
 	startMigrated(t, tmp, older)
 	requireEmbeddedLedger(t, readLedger(t, tmp.Conn(t)))
 	if got := candidatesRows(t, d); strings.Join(got, "\n") != strings.Join(rows, "\n") {
@@ -151,6 +153,7 @@ func TestMigrationASMCandidatesDropRecipeIsGuardedAndReversible(t *testing.T) {
 	d := startup(t, tmp.DSN)
 	requireEmbeddedLedger(t, readLedger(t, d.DB))
 	ctx := context.Background()
+	dropListedMigrationIfRecorded(t, d) // 5026 is newer: its recipe runs first
 	embedded := readLedger(t, d.DB)
 	sid := candidatesSeed(t, d, "drop")
 	if _, err := d.RecordASMObservation(ctx, asmTestObservation(sid, asmCandTestRun(t, d, sid, ASMRunRunning), "www.example.test", asmT0)); err != nil {
@@ -226,7 +229,7 @@ func TestMigrationASMCandidatesDropRecipeIsGuardedAndReversible(t *testing.T) {
 // runs before the upgrade (their candidates are unknown: no notice).
 func TestMigrationASMCandidatesUpgradeKeepsInventory(t *testing.T) {
 	tmp := migrationTemp(t, "candupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{candidatesMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{candidatesMigration: nil, listedMigration: nil}))
 	d := openWithoutMigrating(t, tmp)
 	ctx := context.Background()
 	sid := apiTestSchedule(t, d, "upg")

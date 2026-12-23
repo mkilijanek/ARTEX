@@ -917,7 +917,11 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 		// its coverage manifest (asm_coverage_diff.go); without a usable one it fails closed and is not complete.
 		opts := asm.DiffOptions{Complete: complete, Now: now}
 		covVersion, manifest := s.asmCoverageOptions(ctx, t.Run, buf, &opts)
-		r := asm.Diff(base, cur, opts)
+		// An owned IP literal the run listed without observing it is scope membership only: not in the diff's current
+		// input, so never a present asset, a new one or a miss (asmListed, owner decision on #386 of 2026-12-23).
+		present, listed := buf.presentLocked()
+		opts.Listed = asm.ListedKeys(listed)
+		r := asm.Diff(base, asm.Snapshot{Assets: present, Findings: cur.Findings}, opts)
 		if r.CoverageError != "" && status != db.ASMRunFailed {
 			if complete {
 				stop = r.CoverageError
@@ -955,7 +959,10 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 			}
 			asmCandidateCounters(c, sel)
 		}
-		c["assets"], c["findings"] = int64(len(cur.Assets)), int64(len(cur.Findings))
+		if err := s.asmWriteListed(t, cur.Assets); err != nil {
+			return err
+		}
+		c["assets"], c["findings"] = int64(len(present)), int64(len(cur.Findings))
 		asmApplyTokens(ses.run.ID, c)
 		if cov.File != nil {
 			files["coverage.json"] = cov.File

@@ -654,7 +654,7 @@ func (s *Server) asmServeLive(w http.ResponseWriter, r *http.Request, id int64, 
 	var body []byte
 	switch name {
 	case "assets.json":
-		body, err = asm.MarshalAssets(b.snapshot().Assets)
+		body, err = asm.MarshalAssets(b.presentSnapshot().Assets) // a listed-only literal is no asset (asm_listed.go)
 	case "findings.json":
 		body, err = asm.MarshalFindings(b.snapshot().Findings)
 	default:

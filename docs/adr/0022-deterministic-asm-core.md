@@ -207,27 +207,35 @@ of the `assets.json` producer; this section does not switch it.
   (`asm_assets.first_seen`, `db.ASMRunObservation.AssetFirstSeen`). An imported legacy run keeps the `first_seen` of
   its artifact.
 
-**C7 `listed` record for an owned IP literal (#386, owner decision of 2026-12-23). PROPOSED: the `assets.json`
-representation is pending owner answers; nothing below is implemented.**
+**C7 `listed` record for an owned IP literal (#386, owner decisions of 2026-12-23, Q1 to Q5).** These rules hold on
+the buffer path now and on the projection path; the `assets.json` producer is switched separately.
 
-- **Decided.** A `listed` record states only that an address belongs to the defined (owned) scope. It is not evidence
-  of presence, not coverage, not a presence and not a miss (no effect on `missed_runs`), and it has no effect on asset
-  removal or on resolving findings. It gets its own migration.
-- **Today.** `asm_record_asset` (`server/asm_agent.go`) puts an owned IP literal in the run buffer with `first_seen` and
-  `last_seen` at the record time. `asmResolutionObservations` (`server/asm_observe.go`) returns no observation for a
-  literal, so no durable row exists until the port scan records its first open port. `asm.Diff` treats every asset in
-  the current snapshot as present: a port-less literal in the buffer gets `missed_runs` 0 and `last_seen` = the run's
-  end, and on an empty baseline it is a `new_assets` entry. Without the entry, a complete run counts a miss and, at
-  the threshold, removes the literal.
-- **Proposed record.** One schedule-scoped, run-attributed row per listed literal and run: schedule, run, the
-  normalized address (the 5025 address CHECK plus `netip` validation in `db`), source and time. No host name other than
-  the literal, no banner, no text column, no digest. Written once at finalize from the buffer, in the finalize
-  transaction, bounded like the candidates.
-- **Why parity cannot close by itself.** Each projection of a listed-only literal breaks either parity with the buffer
-  or the decision: emitted as a present asset, Diff resets `missed_runs` and stamps `last_seen` (presence); omitted,
-  a complete run counts a miss and later removes it (a miss, a removal); carried over unchanged (like
-  `CandidatesUnknown`), it satisfies the decision but differs from the buffer, which resets `missed_runs` and stamps
-  `last_seen`, and a literal listed for the first time has no defined entry. The open questions are on #386.
+- **What a listing is.** `asm_record_asset` of an IP address the guard classifies as owned lists it: the address
+  belongs to the defined scope. That is all. A listing is not evidence of presence, not coverage (it writes no coverage
+  entry), not a presence and not a miss, and it has no effect on `first_seen`, `last_seen`, `missed_runs`,
+  `new_assets`, asset removal or the resolution of a finding. A non-owned IP literal is a candidate, never listed.
+- **Storage (Q1, Q2).** Migration 5026 (provisional number) adds `asm_listed_addresses`: one row per owned literal a
+  run recorded, schedule-scoped and run-attributed, with the normalized address, the source and the listing time. The
+  listing time is stored there, apart from every observation time; no host name, banner, text or digest column (an
+  address CHECK plus `netip` validation in `db.prepareASMListed`). It is written once, at finalize, from the buffer,
+  in the run's finalize transaction (`db.ASMRunTx.RecordListed`), at most 5,000 rows per run (the per-run asset cap).
+  Deleting a run or a schedule deletes its rows. A retention bound per schedule is not decided yet (open on #386).
+- **Never a present asset (Q1).** An owned literal the run listed without a qualifying observation is in no
+  `assets.json` of the run (the final one, the live view, a failed run's salvage) and in no `changes.json` entry.
+  `asm.Diff` gets it as `DiffOptions.Listed`: a baseline entry of it is carried unchanged, `missed_runs` neither reset
+  nor incremented, never pending or removed. With a coverage version this is what C1 already gives an IP literal's
+  absence (nothing resolves it, so it is unverified); the field changes the legacy rule only.
+- **Presence epoch (Q3).** A literal is present from the run's first stored observation of it (an open port, a service,
+  a TLS handshake, an HTTP answer). Its `first_seen` in `assets.json`, when it is new to the baseline, is that
+  observation's time, never its listing time; against a baseline it keeps the baseline's `first_seen` as any asset.
+  Existing historical observations, the imported legacy history included, are kept as they are; no listing is made
+  up for a run before the upgrade.
+- **One rule on both paths (Q4).** The buffer path applies it through `asm.SplitListed` over the run's stored
+  observations of owned literals (noted as they are stored; a buffer rebuilt from the database reads them back); the
+  projection has no row for a literal before its first observation and reads the listing back from
+  `asm_listed_addresses`. This changes the `assets.json` and `changes.json` of normal runs: a port-less owned literal
+  is no longer a present or new asset there. The owner accepted this as a deliberate semantic correction (Q5), and
+  `asmGapIPLiteral` left the producer-switch blockers once the parity and switch tests confirmed the contract.
 
 ### 2.5 Deterministic discovery engine (step 5)
 

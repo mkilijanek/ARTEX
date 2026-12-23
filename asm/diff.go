@@ -77,6 +77,15 @@ type DiffOptions struct {
 	// never counted as a miss, under the legacy rule and with coverage
 	// (reason incomplete).
 	CandidatesUnknown bool
+	// Listed are the keys of the owned IP literals the run listed without
+	// observing them (SplitListed, ADR 0022 C7, owner decision on #386 of
+	// 2026-12-23). A listing is scope membership only: such a literal is not in
+	// the current snapshot, and a baseline entry of it is carried unchanged,
+	// missed_runs neither reset nor incremented, never pending or removed.
+	// With a coverage version an IP literal's absence never qualifies anyway
+	// (nothing resolves it), so the entry is carried and listed as unverified
+	// as before; this field changes only the legacy rule.
+	Listed []string
 }
 
 // FindingCoverageRef names the check that re-tests a finding and the exact
@@ -283,7 +292,8 @@ type Result struct {
 // run -> missed_runs+1; once it reaches RemovalAfterRuns the asset is reported
 // removed and dropped from the inventory, before that it is reported as
 // pending. Absent from a partial run -> kept unchanged. The current slice is
-// not modified.
+// not modified. An owned IP literal the run only listed (DiffOptions.Listed)
+// is not in current and is no miss: a baseline entry of it is kept unchanged.
 //
 // The rules above are the legacy rule, applied exactly when
 // opts.CoverageVersion is 0. With a coverage version (ADR 0022 C1, C2, C4)
@@ -368,6 +378,10 @@ func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 	base := indexAssets(baseline.Assets)
 	cur := indexAssets(current.Assets)
 	conflicted := map[string]conflictSet{} // current assets with a conflicting field (#561)
+	listed := map[string]bool{}
+	for _, k := range opts.Listed {
+		listed[k] = true
+	}
 
 	for _, key := range sortedKeys(cur) {
 		a := cur[key]
@@ -417,6 +431,11 @@ func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 			if kept, keep := cov.missedAsset(&ch, key, b, n); keep {
 				res.Assets = append(res.Assets, kept)
 			}
+			continue
+		}
+		if listed[key] && IsOwnedIPLiteral(b) {
+			// Listed by this run, not observed: no presence and no miss (ADR 0022 C7, #386 Q2).
+			res.Assets = append(res.Assets, b)
 			continue
 		}
 		if !opts.Complete {

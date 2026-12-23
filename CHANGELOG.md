@@ -4,6 +4,24 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed: an owned IP literal is listed, not present, until a probe observes it (#386, Refs #393)
+
+- Behaviour change of normal runs (owner decisions on #386 of 2026-12-23, Q1 to Q5, accepted as a deliberate semantic
+  correction). Recording an owned IP address with `asm_record_asset` lists it: scope membership only. A literal the run
+  listed without a qualifying observation (an open port, a service, a TLS handshake, an HTTP answer) is no longer in
+  `assets.json` (also not in the live view of a running run or a failed run's salvage), is not a `new_assets` entry and
+  is no miss: a baseline entry of it is carried unchanged, `missed_runs` neither reset nor incremented, never pending
+  or removed, and no finding is resolved by it. A literal a probe observed is present with `first_seen` at its first
+  stored observation, not at its listing. The run counter `assets` counts the present assets only. Existing historical
+  observations, the imported legacy history included, are unchanged.
+- Migration `5026_asm_listed.sql` (downgrade-safe: yes; the next number after `5025`, provisional until merge, ADR 0022
+  C10): the table `asm_listed_addresses` stores, once per run at finalize and in its transaction, every owned literal
+  the run listed with its listing time (address, source, run, time; no host name, banner, secret or digest; at most
+  5,000 per run). The projection of the durable model reads it back. Drop recipe `rollback-drop-5026.sql` runs first of
+  all the recipes; see `docs/schema-upgrade.md`.
+- The owned IP literal is no longer a blocker of the `assets.json` producer switch: no blocker is left. The producer
+  itself is not switched by this change.
+
 ### Fixed: an ok `dns_resolve` earns an ASM candidate no coverage credit (Refs #386)
 
 - With a coverage version, `asm.Diff` no longer resets `missed_runs` of a baseline candidate (`ownership:

@@ -307,12 +307,12 @@ was edited; then the right way back is the pre-upgrade dump. The next start of t
 again.
 
 **Order of the recipes.** On a database that this release started (ledger `0001 0002 0003 0004 5001` and `5002` through
-`5025`, 29 rows) run them in this order, each only after the one before it succeeded, and stop at the first one that
-raises. The headers of `rollback-drop-5025.sql` and `rollback-drop-5012.sql` give the same order:
+`5026`, 30 rows) run them in this order, each only after the one before it succeeded, and stop at the first one that
+raises. The headers of `rollback-drop-5026.sql` and `rollback-drop-5012.sql` give the same order:
 
 | Step | Recipe | Ledger it accepts | What it refuses |
 |---|---|---|---|
-| 0d | drop `5025`, then `5024`, `5023`, `5022`, `5021`, `5020`, `5019`, `5018`, `5017`, `5016`, `5015`, `5014`, `5013`, `5012` and `5011` (`rollback-drop-5025.sql` down to `rollback-drop-5011.sql`, see each "Migration" section), newest first | each accepts any ledger whose newest fork version (5000 and above) is its own and whose row has the shipped name; afterwards the ledger ends with `5010` | a ledger without its version, with a fork version above it, or with its version recorded under another name |
+| 0d | drop `5026`, then `5025`, `5024`, `5023`, `5022`, `5021`, `5020`, `5019`, `5018`, `5017`, `5016`, `5015`, `5014`, `5013`, `5012` and `5011` (`rollback-drop-5026.sql` down to `rollback-drop-5011.sql`, see each "Migration" section), newest first | each accepts any ledger whose newest fork version (5000 and above) is its own and whose row has the shipped name; afterwards the ledger ends with `5010` | a ledger without its version, with a fork version above it, or with its version recorded under another name |
 | 0c | drop `5010` (`rollback-drop-5010.sql`, see "Migration 5010") | any ledger whose newest fork version (5000 and above) is `5010` and whose `5010` row has the shipped name; afterwards the ledger ends with `5009` | a ledger without `5010`, with a fork version above it, or with `5010` recorded under another name |
 | 0b | drop `5009` (`rollback-drop-5009.sql`, see "Migration 5009"), then the recipe of `5008` | any ledger whose newest fork version (5000 and above) is `5009` and whose `5009` row has the shipped name; afterwards the ledger ends with `5008` | a ledger without `5009`, with a fork version above it, or with `5009` recorded under another name |
 | 0a | drop `5007` (`rollback-drop-5007.sql`, see "Migration 5007") | any ledger whose newest fork version (5000 and above) is `5007` and whose `5007` row has the shipped name; afterwards `1 2 3 4 5001 5002 5003 5004 5005 5006` | a ledger without `5007`, with a fork version above it, or with `5007` recorded under another name |
@@ -1145,9 +1145,42 @@ bounds and non-retained values", owner decision of 2026-12-22).
 - **Drop recipe.** `db/testdata/upgrade/rollback-drop-5025.sql` acts only when `5025` is the newest fork migration under
   its shipped name, and drops the three tables and the ledger row in one transaction. The loss is limited to the stored
   candidates and the per-run notices: after the next start of a release that ships `5025`, the runs before it have
-  unknown candidates. Run it **first** of all the recipes (before `rollback-drop-5024.sql`); the others refuse while
-  `5025` is recorded. Tested by `TestMigrationASMCandidatesDropRecipeIsGuardedAndReversible` (up, down and up again).
+  unknown candidates. Run it right after `rollback-drop-5026.sql` (it refuses while `5026` is recorded) and before
+  `rollback-drop-5024.sql`; the others refuse while `5025` is recorded. Tested by
+  `TestMigrationASMCandidatesDropRecipeIsGuardedAndReversible` (up, down and up again).
 - **Number.** `5025` is the next free number after `5024` (ADR 0022 C10). It is provisional until merge.
+
+### Migration 5026 (listed owned IP literals)
+
+`db/migrations/5026_asm_listed.sql` (first line `-- downgrade-safe: yes: one new table, ...`) adds
+`asm_listed_addresses` (issue #386, ADR 0022 section 2.4 "C7 listed record for an owned IP literal", owner decisions of
+2026-12-23, Q1 to Q5).
+
+- **Why.** An owned IP address recorded with `asm_record_asset` is listed: it belongs to the defined scope, nothing
+  more. The listing, with its time, is stored apart from every observation: schedule, run, the normalized address, the
+  source and the listing time. A CHECK limits the address to a short string (2 to 45 characters) of lower-case hex
+  digits, colons and dots and the source to a short identifier; address validity, and with it the exclusion of host
+  names, banners and digests, is enforced by the `netip` validation in `db.prepareASMListed`. There is no column for a
+  host name, a banner, certificate text, a secret or a digest. A listed row is never presence, coverage, a miss or
+  evidence for a removal or a resolution, and no code plans a probe or decides scope from it.
+- **Behaviour change.** With this release a port-less owned IP literal that no probe observed is no longer a present or
+  new asset in `assets.json` and `changes.json`, and a baseline entry of it is carried unchanged; a literal that a probe
+  observed has `first_seen` at its first stored observation, not at its listing (owner decision on #386, accepted as a
+  deliberate semantic correction).
+- **Bounds.** Written once per run, at finalize, in the run's finalize transaction (`db.ASMRunTx.RecordListed`), at most
+  5,000 rows per run (the per-run asset cap). An error of the write fails the finalize: nothing of the run is stored.
+  Deleting a run or a schedule deletes its rows. A per-schedule retention bound is not decided yet.
+- **Rows.** No existing row changes. Runs before `5026` get no listed row; nothing is reconstructed
+  (`TestMigrationASMListedUpgradeKeepsInventory`, `TestUpgradeV089mListedLiteralKeepsHistory`).
+- **Downgrade-safe: yes.** A binary that does not ship `5026` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5026`; it neither reads nor writes the table.
+- **Ledger.** Thirty rows after a start, ending with `5026`. The reference catalog has one more table (104).
+- **Drop recipe.** `db/testdata/upgrade/rollback-drop-5026.sql` acts only when `5026` is the newest fork migration under
+  its shipped name, and drops the table and the ledger row in one transaction. The loss is limited to the stored
+  listings; `assets.json` never carried them. Run it **first** of all the recipes (before `rollback-drop-5025.sql`);
+  the others refuse while `5026` is recorded. Tested by `TestMigrationASMListedDropRecipeIsGuardedAndReversible` (up,
+  down and up again).
+- **Number.** `5026` is the next free number after `5025` (ADR 0022 C10). It is provisional until merge.
 
 ### Migration 5004 (Signal sidecar)
 

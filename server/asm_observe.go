@@ -88,8 +88,10 @@ func (s *Server) asmRecordObservations(ctx context.Context, ses *asmSession, sou
 			_, err := s.asmObsWrite(wctx, in)
 			switch {
 			case err == nil:
+				s.asmNoteObserved(ctx, ses, in)
 			case errors.Is(err, db.ErrASMObservationConflict):
 				log.Printf("[asm] run=%d observation %s/%s already stored in this run with other content; the first is kept", ses.run.ID, source, in.Kind)
+				s.asmNoteObserved(ctx, ses, in)
 			default:
 				failed++
 				log.Printf("[asm] run=%d observation %s/%s not stored: %v", ses.run.ID, source, in.Kind, err)
@@ -100,6 +102,29 @@ func (s *Server) asmRecordObservations(ctx context.Context, ses *asmSession, sou
 		return nil
 	}
 	return asmCounters{asmObservationWriteFailures: failed}
+}
+
+// asmNoteObserved tells the run's buffer that an observation of an owned IP literal is stored: the literal is present
+// from its first stored observation on, and only then (asm.SplitListed, owner decision on #386 of 2026-12-23, Q3 and
+// Q4). The buffer path and the projection of the durable model so apply one rule: an owned literal without a stored
+// observation of the run is listed only. Any other asset is not noted.
+func (s *Server) asmNoteObserved(ctx context.Context, ses *asmSession, in db.ASMObservationInput) {
+	k, ok := asmObservedLiteral(in.Asset.Host, in.Asset.Ownership)
+	if !ok {
+		return
+	}
+	if buf, err := s.asmBuf(ctx, ses.run.ID); err == nil {
+		buf.noteObserved(k, in.ObservedAt)
+	}
+}
+
+// asmObservedLiteral is the asset key of host when it is an owned IP literal.
+func asmObservedLiteral(host, ownership string) (string, bool) {
+	a := asm.Asset{Host: host, Ownership: ownership}
+	if !asm.IsOwnedIPLiteral(a) {
+		return "", false
+	}
+	return a.Key(), true
 }
 
 // asmAddDelta adds extra to delta (which may be nil) and returns it.

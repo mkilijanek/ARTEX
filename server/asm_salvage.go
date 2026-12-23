@@ -40,7 +40,7 @@ func (s *Server) asmSalvageArtifacts(ctx context.Context, runID int64) error {
 	if err != nil {
 		return err
 	}
-	snap, logb := buf.snapshot(), buf.logBytes()
+	snap, logb := buf.presentSnapshot(), buf.logBytes() // a listed-only literal is no asset (asm_listed.go)
 	c := parseASMCounters(run.Counters)
 	if len(snap.Assets) == 0 && len(snap.Findings) == 0 && len(logb) == 0 && c["tool_calls"] == 0 {
 		return nil

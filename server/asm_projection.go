@@ -43,13 +43,15 @@ import (
 // assets.json is asm.Diff(baseline, current).Assets; the projection is the durable counterpart of current only, so
 // first_seen, last_seen, missed_runs and the carry-over of baseline entries are stamped by Diff whichever input it gets.
 // What a switched producer would still lack (asmProjectionBlockers and asmProjectionAccepted in
-// asm_legacy_import_test.go, with the classification of each, #386). The blocker: an owned IP literal (no observation
-// records an IP literal before its first open port, and membership of the owned space alone is not evidence). Decided
-// (ADR 0022 section 2.4, "C7 bounds and non-retained values"): candidates (stored at finalize as unverified metadata),
-// ports[].version and tls.issuer (not retained, marked not_retained, which Diff reads as unknown), and first_seen (the
-// presence epoch, as the buffer has it). Accepted (c) omissions, which no consumer decides anything from:
+// asm_legacy_import_test.go, with the classification of each, #386). No blocker is left. Decided (ADR 0022 section
+// 2.4, "C7 bounds and non-retained values"): candidates (stored at finalize as unverified metadata), ports[].version
+// and tls.issuer (not retained, marked not_retained, which Diff reads as unknown), and first_seen (the presence epoch,
+// as the buffer has it). Decided by the owner on #386 of 2026-12-23 ("C7 listed record for an owned IP literal"): an
+// owned IP literal has no row before its first stored observation and is no asset of the projection until then; the
+// run's listing of it is read back from asm_listed_addresses into asmProjection.Listed, and the buffer path applies the
+// same rule (asm.SplitListed, asm_listed.go). Accepted (c) omissions, which no consumer decides anything from:
 // tls.subject, tls.sans, http.title, http.server, http.headers, http.redirects, and the protocols and suites of a cut
-// TLS sweep. So asmFinalize keeps writing assets.json from asm.Diff over the buffer, unchanged. The parity test (Diff
+// TLS sweep. asmFinalize still writes assets.json from asm.Diff over the buffer; the switch is a separate change. The parity test (Diff
 // over the buffer against Diff over the projection, assets and changes) fails when a difference appears that is in
 // neither list or a listed one disappears, so the lists stay the exact condition of a switch.
 // asmRecoverInterrupted (asm_salvage.go) already writes a recovered run's assets.json as Diff over this projection.
@@ -177,6 +179,10 @@ type asmProjection struct {
 	// CandidatesUnknown: a baseline candidate may be missing from the run's stored candidates without being absent
 	// (asmCandidatesUnknown); a diff over this projection passes it as asm.DiffOptions.CandidatesUnknown.
 	CandidatesUnknown bool
+	// Listed are the keys of the owned IP literals the run listed (asm_listed_addresses) that the projection has no asset
+	// for: listed without a qualifying observation. A diff over this projection passes them as asm.DiffOptions.Listed,
+	// as asmFinalize does for the buffer (asm_listed.go). They are never an asset of the projection.
+	Listed []string
 }
 
 // asmProjectAssets is the assets.json view of what run runID of schedule scheduleID observed, from the durable model.
@@ -197,8 +203,13 @@ func (s *Server) asmProjectRun(ctx context.Context, scheduleID, runID int64) (as
 	if err != nil {
 		return asmProjection{}, err
 	}
+	listed, err := s.m.pg.ListASMRunListed(ctx, scheduleID, runID)
+	if err != nil {
+		return asmProjection{}, err
+	}
 	p := asmProject(obs, cands...)
 	p.CandidatesUnknown = asmCandidatesUnknown(notice)
+	p.Listed = asmProjectedListed(listed, p.Assets)
 	return p, nil
 }
 
