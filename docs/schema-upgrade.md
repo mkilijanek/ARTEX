@@ -1169,7 +1169,24 @@ bounds and non-retained values", owner decision of 2026-12-22).
   deliberate semantic correction).
 - **Bounds.** Written once per run, at finalize, in the run's finalize transaction (`db.ASMRunTx.RecordListed`), at most
   5,000 rows per run (the per-run asset cap). An error of the write fails the finalize: nothing of the run is stored.
-  Deleting a run or a schedule deletes its rows. A per-schedule retention bound is not decided yet.
+  Deleting a run or a schedule deletes its rows.
+- **Retention (owner decision R1 on #386, 2026-12-23).** The same finalize transaction prunes the schedule's listing to
+  the retained runs: the run itself, the newest other runs that are not skipped, queued or running up to
+  `retention_runs` runs in all, and the baseline (the newest complete run other than the current one), which with the
+  current run is never pruned. At most (`retention_runs` + 1) × 5,000 rows per schedule, checked after the delete (the
+  finalize fails over it). `retention_runs` is validated to [1, 1000] in `ASMScheduleInput.Validate` (the column's
+  CHECK from 5007 is only `>= 1`; the prune clamps to the same range), so the largest bound is 5,005,000 rows, and
+  55,000 at the default of 10. A failed or refused finalize prunes nothing (rollback). Tested by
+  `TestASMListedPruneKeepsRetainedRunsAndBaseline`, `…RespectsThePerScheduleBound`, `…CountsTheCurrentRunInTheWindow`,
+  `…RollsBackWithAFailedFinalize` (db and server) and `TestASMListedPruneAtFinalize`.
+- **Storage per schedule.** Measured on `postgres:16-alpine` (table and its three indexes as in 5026, foreign keys left
+  out as they store nothing; rows bulk-inserted, then `VACUUM ANALYZE`; `pg_total_relation_size`): 5,000 IPv4 rows
+  1.16 MiB, 5,000 long-form IPv6 rows 1.82 MiB; 55,000 rows (the default bound) 8.95 MiB IPv4, 14.26 MiB IPv6, about
+  171 and 272 bytes a row with indexes. Estimate, extrapolated linearly from those per-row figures, for the largest
+  bound of 5,005,000 rows: about 0.85 GB (IPv4) to 1.36 GB (IPv6) per schedule, more with index bloat from pruning.
+- **Global inventory (owner decision R3).** An owned IP literal a run only listed creates no row in the global `assets`
+  table and changes no existing row; a literal with a stored observation gets its row as before. The migration deletes
+  no row of `assets` (`TestASMListedLiteralStaysOutOfTheGlobalInventory`).
 - **Rows.** No existing row changes. Runs before `5026` get no listed row; nothing is reconstructed
   (`TestMigrationASMListedUpgradeKeepsInventory`, `TestUpgradeV089mListedLiteralKeepsHistory`).
 - **Downgrade-safe: yes.** A binary that does not ship `5026` refuses the database unless it is started with

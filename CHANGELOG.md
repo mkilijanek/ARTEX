@@ -19,6 +19,13 @@ All notable changes to this project are documented in this file. The format is b
   the run listed with its listing time (address, source, run, time; no host name, banner, secret or digest; at most
   5,000 per run). The projection of the durable model reads it back. Drop recipe `rollback-drop-5026.sql` runs first of
   all the recipes; see `docs/schema-upgrade.md`.
+- Retention of the listing (owner decision R1 of 2026-12-23): the finalize transaction prunes a schedule's
+  `asm_listed_addresses` to the retained runs (the run, the newest runs up to `retention_runs`, and the baseline, which
+  is never pruned), at most (`retention_runs` + 1) × 5,000 rows per schedule: 55,000 at the default of 10, 5,005,000 at
+  the largest allowed `retention_runs` (1000). A failed finalize prunes nothing.
+- Global inventory (owner decision R3 of 2026-12-23): an owned IP literal a run only listed no longer creates or
+  updates a row in the global `assets` table (the Assets page); a literal a probe observed gets its row as before.
+  Existing rows are not deleted.
 - The owned IP literal is no longer a blocker of the `assets.json` producer switch: no blocker is left. The producer
   itself is not switched by this change.
 

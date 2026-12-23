@@ -118,6 +118,30 @@ func (s *Server) asmNoteObserved(ctx context.Context, ses *asmSession, in db.ASM
 	}
 }
 
+// asmObservedLiterals maps the key of every owned IP literal that run runID of schedule scheduleID has a stored
+// observation of to the time of its first one: the presence epochs of the durable model (asm.SplitListed). An owned
+// literal without an entry was listed only. nil when there is none.
+func (s *Server) asmObservedLiterals(ctx context.Context, scheduleID, runID int64) (map[string]time.Time, error) {
+	obs, err := s.m.pg.ListASMRunObservations(ctx, scheduleID, runID)
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]time.Time
+	for _, o := range obs {
+		k, ok := asmObservedLiteral(o.Host, o.Ownership)
+		if !ok {
+			continue
+		}
+		if cur, seen := out[k]; !seen || o.ObservedAt.Before(cur) {
+			if out == nil {
+				out = map[string]time.Time{}
+			}
+			out[k] = o.ObservedAt.UTC()
+		}
+	}
+	return out, nil
+}
+
 // asmObservedLiteral is the asset key of host when it is an owned IP literal.
 func asmObservedLiteral(host, ownership string) (string, bool) {
 	a := asm.Asset{Host: host, Ownership: ownership}

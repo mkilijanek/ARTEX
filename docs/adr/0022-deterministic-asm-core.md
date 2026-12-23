@@ -229,7 +229,7 @@ the buffer path now and on the projection path; the `assets.json` producer is sw
   listing time is stored there, apart from every observation time; no host name, banner, text or digest column (an
   address CHECK plus `netip` validation in `db.prepareASMListed`). It is written once, at finalize, from the buffer,
   in the run's finalize transaction (`db.ASMRunTx.RecordListed`), at most 5,000 rows per run (the per-run asset cap).
-  Deleting a run or a schedule deletes its rows. A retention bound per schedule is not decided yet (open on #386).
+  Deleting a run or a schedule deletes its rows. The per-schedule bound is R1 below.
 - **Never a present asset (Q1).** An owned literal the run listed without a qualifying observation is in no
   `assets.json` of the run (the final one, the live view, a failed run's salvage) and in no `changes.json` entry.
   `asm.Diff` gets it as `DiffOptions.Listed`: a baseline entry of it is carried unchanged, `missed_runs` neither reset
@@ -246,6 +246,31 @@ the buffer path now and on the projection path; the `assets.json` producer is sw
   `asm_listed_addresses`. This changes the `assets.json` and `changes.json` of normal runs: a port-less owned literal
   is no longer a present or new asset there. The owner accepted this as a deliberate semantic correction (Q5), and
   `asmGapIPLiteral` left the producer-switch blockers once the parity and switch tests confirmed the contract.
+
+**C7 `listed` record: retention, scope and the global inventory (#386, owner decisions R1, R2 and R3, accepted
+2026-12-23).**
+
+- **R1, per-schedule bound (accepted).** The finalize transaction that writes a run's listing also prunes the
+  schedule's listing (`db.ASMRunTx.RecordListed` → `pruneASMListed`), atomically: a finalize that fails or is refused
+  after it rolls the prune back with everything else. Kept are the rows of the run being finalized, always ranked first;
+  of the newest other runs that are not skipped, queued or running, up to `retention_runs` runs in all (the window
+  `PruneASMArtifacts` keeps artifacts for); and of the baseline (the schedule's newest complete run other than the
+  current one) even outside that window. The current run and the baseline are never pruned. Every other row is
+  deleted. So at most `retention_runs` + 1 runs keep rows, at most (`retention_runs` + 1) × 5,000 rows per schedule
+  (`db.ASMListedMaxPerSchedule`); the count is checked after the delete and the finalize fails when it is over. The
+  prune is idempotent and touches no other schedule. `retention_runs` is validated to [1, 1000]
+  (`db.asmMaxRetentionRuns`, `ASMScheduleInput.Validate`; the column's CHECK of migration 5007 is only `>= 1`, so the
+  prune clamps to the same range): the largest bound is 1,001 × 5,000 = 5,005,000 rows, the default (10) 55,000. A
+  listing outside the window is gone, so a projection of an older run that is neither retained nor the baseline has no
+  listed keys; a diff projects only the current run against its baseline, and both are kept.
+- **R2, unverified literals (accepted as built).** `listed` applies only to an owned address, in the defined scope. A
+  literal the guard does not prove owned stays on the C7 candidate path and never becomes a confirmed asset.
+- **R3, global inventory (accepted).** `asmWriteRows` writes an owned IP literal into the global `assets` table only
+  when the run has a stored observation of it (`asmObservedLiterals`, the same rule as `asm.SplitListed`). A literal
+  the run only listed creates no row, updates no `last_seen` or `task_ids` of an existing row and affects no lifecycle.
+  The stored observations decide, not the buffer: a buffer rebuilt for an ended run has no observation marks, and its
+  `assets.json` carries baseline literals the run did not observe. Existing historical rows are kept: neither migration
+  5026 nor this code deletes one. A literal with a qualifying observation keeps its row as before.
 
 ### 2.5 Deterministic discovery engine (step 5)
 

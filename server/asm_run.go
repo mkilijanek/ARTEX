@@ -735,6 +735,11 @@ func (s *Server) asmAfterRun(ctx context.Context, run *db.ASMRun, taskID string)
 //     changes.json, and a finding carried over from the baseline by a partial run is not an observation of this run;
 //   - only OWNED assets get a row. An unverified candidate (a CDN or SaaS address, a name outside the owned ranges) stays
 //     in assets.json: the assets table is global and company attribution would call it the organisation's own;
+//   - an owned IP literal gets a row only when the run has a stored observation of it (asmObservedLiterals). A literal the
+//     run only listed is scope membership, not presence (owner decision R3 on #386, 2026-12-23): it creates no row, and
+//     an existing row of it (an earlier observation, another task) is left as it is, with its last_seen; nothing here
+//     deletes a row. The stored observations decide, not the buffer: a buffer rebuilt for an ended run has no
+//     observation marks, and assets.json carries baseline literals this run did not observe;
 //   - the findings table has no "info" severity, so an info finding is stored as low;
 //   - findings are written with AddFinding and no exploration node, so autoDetect and the task triggers, which read
 //     nodes, never see them, and no per-finding notification event is written (the run's one summary is asmNotifyRun).
@@ -761,6 +766,10 @@ func (s *Server) asmWriteRows(ctx context.Context, run *db.ASMRun, buf *asmRunBu
 	if err != nil {
 		return err
 	}
+	observedLits, err := s.asmObservedLiterals(ctx, run.ScheduleID, run.ID)
+	if err != nil {
+		return err
+	}
 	taskID := *run.TaskID
 	assetIDs := map[string]int64{}
 	store := pg.Assets()
@@ -773,6 +782,9 @@ func (s *Server) asmWriteRows(ctx context.Context, run *db.ASMRun, buf *asmRunBu
 	for _, a := range observed.Assets {
 		if a.Ownership != asm.OwnershipOwned {
 			continue
+		}
+		if _, seen := observedLits[a.Key()]; asm.IsOwnedIPLiteral(a) && !seen {
+			continue // listed only (R3)
 		}
 		h, ip, ok := asm.NormalizeHost(a.Host)
 		if !ok {
