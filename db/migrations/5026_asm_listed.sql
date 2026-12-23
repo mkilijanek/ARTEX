@@ -19,7 +19,9 @@
 -- retained runs and the baseline (owner decision R1 on #386: at most (retention_runs + 1) x 5000 rows per schedule).
 -- Deleting a run deletes its rows; deleting the schedule deletes everything. The migration changes no existing table
 -- and deletes no row (R3: historical rows of the global assets table stay). The composite foreign key (run_id, schedule_id) uses the unique index asm_api_runs_scope_uq of
--- migration 5012.
+-- migration 5012. There is no separate (run_id, schedule_id) index: the primary key's leading columns (schedule_id,
+-- run_id) serve the read by run, the prune and the cascade of a run or schedule delete (owner decision 6 on #386,
+-- 2026-12-24, after EXPLAIN on PostgreSQL 16); (schedule_id, address) serves the per-schedule scans.
 CREATE TABLE IF NOT EXISTS asm_listed_addresses (
     schedule_id BIGINT      NOT NULL REFERENCES asm_schedules(id) ON DELETE CASCADE,
     run_id      BIGINT      NOT NULL,
@@ -29,5 +31,4 @@ CREATE TABLE IF NOT EXISTS asm_listed_addresses (
     PRIMARY KEY (schedule_id, run_id, address),
     CONSTRAINT asm_listed_addresses_run_fk FOREIGN KEY (run_id, schedule_id) REFERENCES asm_runs(id, schedule_id) ON DELETE CASCADE
 );
-CREATE INDEX IF NOT EXISTS asm_listed_addresses_run_idx ON asm_listed_addresses (run_id, schedule_id);
 CREATE INDEX IF NOT EXISTS asm_listed_addresses_address_idx ON asm_listed_addresses (schedule_id, address);
