@@ -346,8 +346,27 @@ function schemaGroups(params: Record<string, unknown>[]) {
   return out;
 }
 
+// The declared responses of the documented operations (canonical declared_responses, #324): POST /v1/orders/{orderId}
+// declares 204, 404 and 5XX with their text and withholds 418 (markup); GET /items of /v1 was stored before declared
+// responses were kept (unknown). An operation only observed has no declared_responses member.
+function declaredResponsesOf(op: (typeof operations)[number]): Record<string, unknown> | undefined {
+  if (op.id === OP_ORDER)
+    return {
+      status: "declared",
+      responses: [
+        { status: "204", declares_content: false, description_status: "retained", description: "Deleted." },
+        { status: "404", declares_content: false, description_status: "retained", description: "No such order." },
+        { status: "418", declares_content: false, description_status: "markup" },
+        { status: "5XX", declares_content: true, description_status: "retained", description: "Server error." },
+      ],
+    };
+  if (op.id === OP_V1_ITEMS) return { status: "unknown", responses: [] };
+  return undefined;
+}
+
 function schemaHeader(op: (typeof operations)[number]) {
   const documented = op.id === OP_ORDER;
+  const declared = declaredResponsesOf(op);
   return {
     schema: "artex-api-operation-schema/1",
     canonical_schema_version: 4,
@@ -358,6 +377,7 @@ function schemaHeader(op: (typeof operations)[number]) {
       authentication: documented ? "documented" : "unknown",
       authentication_claims: documented ? documentedSet("http-bearer") : unknownSet,
       latest_evidence: null,
+      ...(declared ? { declared_responses: declared } : {}),
     },
     groups: schemaGroups(parameters[op.id] ?? []),
     groups_truncated: false,
@@ -604,6 +624,30 @@ const hostileOps = [
   },
 ];
 
+// Declared responses of the documented hostile operation as a hostile or faulty server could send them: retained texts
+// with a right-to-left override, a newline, a zero-width space, Markdown, HTML and entities (all shown as plain text), a
+// text next to a withheld status (never shown), and a selector, content flag and status outside their grammars.
+export const MOCK_ASM_HOSTILE_DESCRIPTIONS = [
+  "[x](javascript&colon;alert(1))",
+  "![t](//evil.example/p.png)",
+  "<b>x</b>",
+  "www.evil.example",
+];
+const hostileDeclared = {
+  status: "declared",
+  responses: [
+    { status: "200", declares_content: false, description_status: "retained", description: `${H.rtl}\n\u200Bend` },
+    ...MOCK_ASM_HOSTILE_DESCRIPTIONS.map((description, i) => ({
+      status: String(300 + i),
+      declares_content: false,
+      description_status: "retained",
+      description,
+    })),
+    { status: "418", declares_content: false, description_status: "markup", description: H.script },
+    { status: H.img, declares_content: "yes", description_status: H.svg },
+  ],
+};
+
 const hostileParams: Record<string, Record<string, unknown>[]> = {
   [H_OP_A]: [
     {
@@ -808,6 +852,7 @@ function mockASMHostile(m: string, seg: string[], q?: URLSearchParams): unknown 
               claims: [{ value: H.img, provenance: "documented", confidence: "high", source_id: H_SOURCE }],
             },
             latest_evidence: null,
+            ...(op.id === H_OP_B ? { declared_responses: hostileDeclared } : {}),
           },
           groups: schemaGroups(params),
           groups_truncated: false,

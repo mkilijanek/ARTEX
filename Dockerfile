@@ -86,24 +86,29 @@ RUN set -eux; \
 # into /usr/local/bin so hunt workers can run them directly through their Bash tool.
 # Versions pinned per tool; upgrade deliberately. sqlmap is a python checkout of a
 # pinned release tag (no release binaries) symlinked into PATH.
-# Every ProjectDiscovery archive (nuclei, httpx, subfinder, katana, vulnx) is verified against a pinned
+# Every ProjectDiscovery archive (nuclei, httpx, katana, vulnx) is verified against a pinned
 # sha256 before it is unpacked; the values are the same as in docker/base/Dockerfile, taken from the
 # <tool>_<version>_checksums.txt of each GitHub release (katana-<version>-checksums.txt for katana) and
 # equal to the digest GitHub reports for the asset. A version bump must replace both hashes of the tool.
+# ffuf and dalfox are checked the same way: ffuf against ffuf_<version>_checksums.txt of its release, dalfox against
+# the <asset>.sha256 file of its release (its checksum.txt covers only the source archives).
 ARG NUCLEI_VERSION=v3.11.1
 ARG NUCLEI_SHA256_AMD64=ea63d4ae232808cd7c6bc00d0142428e231fab59dae01042246097d195835ab6
 ARG NUCLEI_SHA256_ARM64=8044e3d9768ba0a744b2872c1a87e813006f013da97ca9f50f7661a4203bec07
 ARG HTTPX_VERSION=v1.13.0
 ARG HTTPX_SHA256_AMD64=8abb0789135f08b6f22033a3dd0506e5ac921634c938cc6f1f72416ebe76e4ec
 ARG HTTPX_SHA256_ARM64=57884c6a5d04d82eff35ee31a14996536f79ce9b7acccaa39a3d110ce8ab8b7d
-ARG SUBFINDER_VERSION=v2.17.0
-ARG SUBFINDER_SHA256_AMD64=a39c3e5c7a26ef3c430915c4d6cbf7716a00f26769a75e9405aba796142eba37
-ARG SUBFINDER_SHA256_ARM64=24913d49dddc1d3a5e99a4a7580da5be980959b9415b96f52c4f7f4124392190
+# subfinder is deliberately not installed: its latest release (v2.17.0) is built with a toolchain and
+# modules that carry known advisories and no fixed release exists. Add it back only after a verified one.
 ARG KATANA_VERSION=v1.9.0
 ARG KATANA_SHA256_AMD64=143281b738bfc745469447930529c085ac84122cf5c94ed25ed54542f1a8f59f
 ARG KATANA_SHA256_ARM64=363fcda8823f246bab8a3ede695dd4432c22dfd2a5a958ce653e28e32e2e13db
 ARG FFUF_VERSION=v2.3.0
+ARG FFUF_SHA256_AMD64=b2a3c725fcb9da175159682f54d6e9149f2905b00d84d155e7efc5d599975ceb
+ARG FFUF_SHA256_ARM64=e2d712615d53da797ee929006e41f2df5a7960a5353133db9c150ddaa22ae4e8
 ARG DALFOX_VERSION=v3.2.4
+ARG DALFOX_SHA256_AMD64=c11cfd2f8261973f0a2a2a1eba5a147ce77712a29acfa6343f9847fb8bb7eca2
+ARG DALFOX_SHA256_ARM64=fd56b0b7da2d06868cd73b504f41d21314629feffcd5bdc97718db1c9dd2fa70
 # vulnx is ProjectDiscovery's vulnerability-intelligence CLI, the successor of cvemap
 # (the cvemap repository was renamed; the binary is `vulnx`).
 ARG VULNX_VERSION=v2.1.2
@@ -122,19 +127,19 @@ RUN set -eux; \
     case "$TARGETARCH" in amd64) FFUF_ARCH=amd64; DALFOX_ARCH=x86_64;; arm64) FFUF_ARCH=arm64; DALFOX_ARCH=aarch64;; *) echo "unsupported TARGETARCH $TARGETARCH" >&2; exit 1;; esac; \
     pd_fetch projectdiscovery/nuclei "$NUCLEI_VERSION" nuclei "$NUCLEI_SHA256_AMD64" "$NUCLEI_SHA256_ARM64"; \
     pd_fetch projectdiscovery/httpx "$HTTPX_VERSION" httpx "$HTTPX_SHA256_AMD64" "$HTTPX_SHA256_ARM64"; \
-    pd_fetch projectdiscovery/subfinder "$SUBFINDER_VERSION" subfinder "$SUBFINDER_SHA256_AMD64" "$SUBFINDER_SHA256_ARM64"; \
     pd_fetch projectdiscovery/katana "$KATANA_VERSION" katana "$KATANA_SHA256_AMD64" "$KATANA_SHA256_ARM64"; \
     pd_fetch projectdiscovery/vulnx "$VULNX_VERSION" vulnx "$VULNX_SHA256_AMD64" "$VULNX_SHA256_ARM64"; \
-    tar_fetch() { url="$1"; name="$2"; \
+    tar_fetch() { url="$1"; name="$2"; sha="$(pick "$3" "$4")"; \
       curl -fsSL "$url" -o /tmp/t.tgz \
+      && echo "$sha  /tmp/t.tgz" | sha256sum -c - \
       && mkdir -p /tmp/td && tar -xzf /tmp/t.tgz -C /tmp/td \
       && find /tmp/td -type f -name "$name" -exec install -m 0755 {} /usr/local/bin/ \; \
       && rm -rf /tmp/t.tgz /tmp/td; }; \
-    tar_fetch "$base/ffuf/ffuf/releases/download/$FFUF_VERSION/ffuf_${FFUF_VERSION#v}_linux_${FFUF_ARCH}.tar.gz" ffuf; \
-    tar_fetch "$base/hahwul/dalfox/releases/download/$DALFOX_VERSION/dalfox-${DALFOX_VERSION}-linux-${DALFOX_ARCH}-musl.tar.gz" dalfox; \
+    tar_fetch "$base/ffuf/ffuf/releases/download/$FFUF_VERSION/ffuf_${FFUF_VERSION#v}_linux_${FFUF_ARCH}.tar.gz" ffuf "$FFUF_SHA256_AMD64" "$FFUF_SHA256_ARM64"; \
+    tar_fetch "$base/hahwul/dalfox/releases/download/$DALFOX_VERSION/dalfox-${DALFOX_VERSION}-linux-${DALFOX_ARCH}-musl.tar.gz" dalfox "$DALFOX_SHA256_AMD64" "$DALFOX_SHA256_ARM64"; \
     git clone --depth 1 --branch "$SQLMAP_VERSION" https://github.com/sqlmapproject/sqlmap /opt/sqlmap; \
     ln -s /opt/sqlmap/sqlmap.py /usr/local/bin/sqlmap; \
-    nuclei -version >/dev/null; httpx -version; subfinder -version; katana -version; \
+    nuclei -version >/dev/null; httpx -version; katana -version; \
     vulnx --help >/dev/null; \
     ffuf -V >/dev/null; dalfox --version >/dev/null 2>&1 || true; sqlmap --version >/dev/null
 
