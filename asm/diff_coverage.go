@@ -28,6 +28,7 @@ const (
 	AbsenceReasonRunIncomplete       = "run_incomplete"        // qualifying evidence, but the run is not complete
 	AbsenceReasonProducerNotRun      = "producer_not_run"      // the check ran clean, but the finding's producer (the model) did not look again
 	AbsenceReasonConflicting         = "conflicting"           // the asset's sources disagree on a lifecycle-relevant field (#561)
+	AbsenceReasonCandidateNoCredit   = "candidate_no_credit"   // a candidate's name resolved: no coverage credit, not a miss either (C7, #386)
 )
 
 // conflict records, for a run with a coverage version, a fact of an asset
@@ -173,6 +174,14 @@ func (c *coverageDiff) report(u UnverifiedAbsence, reason string) {
 func (c *coverageDiff) missedAsset(ch *Changes, key string, b Asset, n int) (Asset, bool) {
 	if !c.missing {
 		if e, ok := c.entry(CheckDNS, key); ok && (e.Observed || e.Outcome == CoverageOK) {
+			if b.Ownership == OwnershipUnverified {
+				// A candidate earns no coverage credit (ADR 0022 C7, owner decision on #386 of 2026-12-23): its name
+				// resolving does not prove it present, so MissedRuns is not reset; nor does it prove it absent, so no
+				// miss is counted either. It is carried unchanged and listed as unverified.
+				c.report(UnverifiedAbsence{Kind: FactAsset, Asset: key, Check: CheckDNS, Target: key, Outcome: e.Outcome,
+					MissedRuns: b.MissedRuns}, AbsenceReasonCandidateNoCredit)
+				return b, true
+			}
 			b.MissedRuns = 0 // positive observation (C2), also when a later attempt failed (C3)
 			return b, true
 		}

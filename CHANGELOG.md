@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: an ok `dns_resolve` earns an ASM candidate no coverage credit (Refs #386)
+
+- With a coverage version, `asm.Diff` no longer resets `missed_runs` of a baseline candidate (`ownership:
+  "unverified"`) the run did not record when its `dns_resolve` entry is ok or observed (ADR 0022 C7, owner decision of
+  2026-12-23). A resolving name proves neither presence nor absence: the candidate is carried unchanged, never counted
+  as a miss, and listed in `changes.json` `unverified` with the new reason `candidate_no_credit`. Owned assets keep
+  the positive-observation reset. The rule gap is no longer a blocker of the `assets.json` producer switch; the owned
+  IP literal still is.
+
 ### Added: bounded unverified ASM candidates and non-retained values (#386, Refs #246 #362)
 
 - Migration `5025_asm_candidates.sql` (downgrade-safe: yes; the next number after `5024`, provisional until merge, ADR
