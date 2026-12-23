@@ -69,13 +69,14 @@ type DiffOptions struct {
 	// ModelAttempt is true: the model looked again and did not report it. nil
 	// treats no attempt as the model's, so no model finding counts a miss.
 	ModelAttempt func(CoverageAttempt) bool
-	// CandidatesUnknown says a baseline candidate may be missing from the
-	// current run without being absent (its candidate record was refused,
-	// had unstorable entries, or was not written; a record that is only
-	// truncated kept every baseline reference, ADR 0022 C7): a baseline asset
-	// that is not owned and absent from the current run is carried unchanged,
-	// never counted as a miss, under the legacy rule and with coverage
-	// (reason incomplete).
+	// CandidatesUnknown says a baseline candidate's absence from the current
+	// run is not, on its own, evidence of anything: the run's candidate set
+	// was truncated by the per-run cap (owner decision Q-A on #386 of
+	// 2026-12-23), or its candidate record was refused, had unstorable
+	// entries, or was not written (ADR 0022 C7). A baseline asset that is not
+	// owned and absent from the current run is carried unchanged, never
+	// counted as a miss, under the legacy rule and with coverage (reason
+	// incomplete).
 	CandidatesUnknown bool
 }
 
@@ -282,8 +283,12 @@ type Result struct {
 // (missed_runs reset to 0, first_seen carried over). Absent from a complete
 // run -> missed_runs+1; once it reaches RemovalAfterRuns the asset is reported
 // removed and dropped from the inventory, before that it is reported as
-// pending. Absent from a partial run -> kept unchanged. The current slice is
-// not modified.
+// pending. Absent from a partial run -> kept unchanged. A baseline asset that
+// is not owned and absent while opts.CandidatesUnknown is set (the run's
+// candidate set was truncated, or its record refused, unstorable or missing;
+// ADR 0022 C7, owner decision Q-A on #386) is kept unchanged, never a miss,
+// under the legacy rule and with coverage. The current slice is not
+// modified.
 //
 // The rules above are the legacy rule, applied exactly when
 // opts.CoverageVersion is 0. With a coverage version (ADR 0022 C1, C2, C4)
@@ -302,7 +307,12 @@ type Result struct {
 //     with its required coverage achieved) in a complete run: the legacy
 //     effect (MissedRuns+1 and removal at the threshold, port closed, service
 //     cleared) and, for a finding, Finding.MissedRuns+1 and resolution at the
-//     same threshold;
+//     same threshold. Not for a candidate: an empty dns_resolve (NXDOMAIN) is
+//     a negative DNS result, not evidence of its removal (ADR 0022 C7, owner
+//     decision Q-B on #386), so it is carried unchanged, MissedRuns neither
+//     reset nor incremented, a third-party one included, and listed in
+//     Result.Unverified with reason candidate_dns_empty. With coverage a
+//     candidate therefore never counts a miss;
 //   - anything else (no entry, an unrelated check, partial, failed, timeout,
 //     interrupted, budget_exhausted, not_run, out_of_scope, a partial run):
 //     the fact is carried over unchanged, MissedRuns neither incremented nor

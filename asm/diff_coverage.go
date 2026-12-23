@@ -29,6 +29,7 @@ const (
 	AbsenceReasonProducerNotRun      = "producer_not_run"      // the check ran clean, but the finding's producer (the model) did not look again
 	AbsenceReasonConflicting         = "conflicting"           // the asset's sources disagree on a lifecycle-relevant field (#561)
 	AbsenceReasonCandidateNoCredit   = "candidate_no_credit"   // a candidate's name resolved: no coverage credit, not a miss either (C7, #386)
+	AbsenceReasonCandidateDNSEmpty   = "candidate_dns_empty"   // a candidate's name did not resolve (empty, NXDOMAIN) in a complete run: not a miss (C7, #386 Q-B)
 )
 
 // conflict records, for a run with a coverage version, a fact of an asset
@@ -193,6 +194,14 @@ func (c *coverageDiff) missedAsset(ch *Changes, key string, b Asset, n int) (Ass
 	if reason := c.qualify(&u, "", nil); reason != "" {
 		u.MissedRuns = b.MissedRuns
 		c.report(u, reason)
+		return b, true
+	}
+	if b.Ownership == OwnershipUnverified {
+		// An empty dns_resolve (NXDOMAIN) of a candidate is a negative DNS result, not qualifying evidence of its
+		// removal (ADR 0022 C7, owner decision Q-B on #386 of 2026-12-23): MissedRuns is neither reset nor incremented,
+		// and the candidate is carried, a third-party one included. The bounded candidate retention is separate.
+		u.MissedRuns = b.MissedRuns
+		c.report(u, AbsenceReasonCandidateDNSEmpty)
 		return b, true
 	}
 	if b.ThirdParty {
