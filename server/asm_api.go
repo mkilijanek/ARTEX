@@ -1,8 +1,8 @@
 package server
 
 import (
-	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
@@ -494,6 +494,9 @@ func (s *Server) asmDownloadArtifact(w http.ResponseWriter, r *http.Request) {
 // asmDownloadArtifactsZip serves the stored files of a run as one ZIP: only the names of db.ASMArtifactNames, each
 // entry exactly the stored bytes (so its SHA-256 is the one in the artifact list and in X-Artifact-SHA256-<name>), no
 // directories and no other file. baseline.json is a view of another run and is not in it.
+//
+// The archive is built whole in a private staging file (asm_zip_stage.go) before the first response byte, so a failure
+// is an ordinary error answer and never a 200 with an incomplete download. At most one artifact is in memory at a time.
 func (s *Server) asmDownloadArtifactsZip(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	id, ok := asmID(w, r)
@@ -510,34 +513,54 @@ func (s *Server) asmDownloadArtifactsZip(w http.ResponseWriter, r *http.Request)
 		asmWriteFailure(w, err)
 		return
 	}
-	var arts []*db.ASMArtifact
+	var names []string
 	for _, l := range list {
 		if _, ok := asmZipEntryName(l.Name); !ok {
 			continue
 		}
-		a, err := pg.GetASMRunArtifact(r.Context(), id, l.Name)
-		if err != nil {
-			asmWriteFailure(w, err)
+		if err := asmZipCheckListed(l); err != nil {
+			log.Printf("[asm] run=%d zip: %v", id, err)
+			writeErr(w, 500, "the files cannot be packed")
 			return
 		}
-		arts = append(arts, a)
+		names = append(names, l.Name)
 	}
-	if len(arts) == 0 {
+	if len(names) == 0 {
 		writeErr(w, 404, "the run has no files")
 		return
 	}
-	var buf bytes.Buffer
-	if err := writeASMZip(&buf, arts, run.StartedAt); err != nil {
+	select {
+	case asmZipSlots <- struct{}{}:
+		defer func() { <-asmZipSlots }()
+	default:
+		w.Header().Set("Retry-After", "5")
+		writeErr(w, http.StatusServiceUnavailable, "too many downloads are being prepared, retry later")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), asmZipDeadline)
+	defer cancel()
+	st, err := s.stageASMZip(ctx, pg, id, names, run.StartedAt)
+	if err != nil {
+		if errors.Is(err, db.ErrASMNotFound) {
+			asmWriteFailure(w, err)
+			return
+		}
 		log.Printf("[asm] run=%d zip: %v", id, err)
+		if errors.Is(err, context.DeadlineExceeded) && r.Context().Err() == nil {
+			writeErr(w, http.StatusServiceUnavailable, "the files could not be packed in time")
+			return
+		}
 		writeErr(w, 500, "the files cannot be packed")
 		return
 	}
+	defer st.close()
 	h := w.Header()
 	h.Set("Content-Type", "application/zip")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Content-Disposition", `attachment; filename="asm-run-`+strconv.FormatInt(id, 10)+`.zip"`)
+	h.Set("Content-Length", strconv.FormatInt(st.size, 10))
 	var cut []string
-	for _, a := range arts {
+	for _, a := range st.entries {
 		h.Set("X-Artifact-SHA256-"+a.Name, a.SHA256)
 		if a.Truncated {
 			cut = append(cut, a.Name)
@@ -547,7 +570,9 @@ func (s *Server) asmDownloadArtifactsZip(w http.ResponseWriter, r *http.Request)
 		h.Set("X-Artifact-Truncated", strings.Join(cut, ","))
 	}
 	w.WriteHeader(200)
-	_, _ = w.Write(buf.Bytes())
+	if _, err := io.Copy(w, st.file); err != nil {
+		log.Printf("[asm] run=%d zip: the client stopped reading: %v", id, err)
+	}
 }
 
 // asmZipEntryName is the name an artifact has in the ZIP: the artifact name itself when it is one of the run files,
@@ -557,27 +582,6 @@ func asmZipEntryName(name string) (string, bool) {
 		return "", false
 	}
 	return name, true
-}
-
-// writeASMZip writes the artifacts as a ZIP, skipping any whose name is not one of the run files. The entries get one
-// fixed time (the run's start) so the archive of an unchanged run is the same bytes.
-func writeASMZip(w io.Writer, arts []*db.ASMArtifact, modified time.Time) error {
-	zw := zip.NewWriter(w)
-	for _, a := range arts {
-		name, ok := asmZipEntryName(a.Name)
-		if !ok {
-			continue
-		}
-		hdr := &zip.FileHeader{Name: name, Method: zip.Deflate, Modified: modified}
-		f, err := zw.CreateHeader(hdr)
-		if err != nil {
-			return err
-		}
-		if _, err := f.Write(a.Content); err != nil {
-			return err
-		}
-	}
-	return zw.Close()
 }
 
 // asmDownloadBaseline serves baseline.json, a view and never a stored file (ADR 5): the assets.json and findings.json of

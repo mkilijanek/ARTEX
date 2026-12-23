@@ -4,6 +4,21 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed: the ASM run-files ZIP is staged on disk (Refs #239, D8)
+
+- `GET /api/asm/runs/{id}/artifacts.zip` no longer builds the archive in memory. It checks the run, the file names and the
+  stored sizes first, then writes the archive into a private file under `<data dir>/export-staging` (mode 0600, the
+  directory 0700, the same one the task report export uses), reading one stored file at a time through a 64 KiB write
+  buffer. Only when the archive is complete and closed does it send `200` with `Content-Length`; any earlier failure is an
+  ordinary error answer (`500`, or `503` when the 2 minute build limit is hit), never a partial download. The staging file
+  is removed after the response, on error and when the client goes away. Entries, their order and time, the
+  `X-Artifact-SHA256-<name>` and `X-Artifact-Truncated` headers, `404` for a run without files, `401` without a token and
+  `Cache-Control: no-store` are unchanged.
+- At most 2 archives are built at once; another request is answered `503` with `Retry-After: 5`.
+- Limits: one stored file (at most 32 MiB) is in memory at a time, so the memory of a request is bounded by that file and
+  the database driver's read of it, not by the 176 MiB the six files can add up to. The staged archive is at most about
+  176 MiB (uncompressible content). No stored cap changed.
+
 ### Security: Node.js in the images comes from a sha256-pinned tarball, not the NodeSource script
 
 - `Dockerfile` and `docker/base/Dockerfile` no longer pipe `https://deb.nodesource.com/setup_22.x` into bash. Node.js v22.24.0 is
