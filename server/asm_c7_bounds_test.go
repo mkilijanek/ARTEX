@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -135,8 +136,9 @@ func TestASMFinalizeCandidateCapIsExplicit(t *testing.T) {
 		byKey := slices.Clone(hosts)
 		slices.SortFunc(byKey, func(x, y string) int { return strings.Compare(key(a, x), key(a, y)) })
 		ref := byKey[2] // the largest key: key order alone would drop it
-		// stale is a baseline candidate the run does not record: a truncated record keeps every baseline reference, so
-		// its absence is known and counts as a miss, as on the buffer path.
+		// stale is a baseline candidate the run does not record. A truncated record keeps every baseline reference, but
+		// a candidate's absence from a truncated set must not, on its own, count a miss (owner decision Q-A on #386 of
+		// 2026-12-23; this test asserted one miss before): it is carried unchanged on both paths.
 		base := []asm.Asset{{Host: ref, IPs: []string{"192.0.2.250"}, Ownership: asm.OwnershipUnverified, FirstSeen: a.clock.Now(), LastSeen: a.clock.Now()},
 			{Host: "stale.example.test", IPs: []string{"192.0.2.251"}, Ownership: asm.OwnershipUnverified, FirstSeen: a.clock.Now(), LastSeen: a.clock.Now()}}
 		asmBaselineRun(t, a, base)
@@ -169,12 +171,54 @@ func TestASMFinalizeCandidateCapIsExplicit(t *testing.T) {
 			}
 		}
 		p, err := a.s.asmProjectRun(context.Background(), a.sched.ID, a.run)
-		if err != nil || p.CandidatesUnknown {
-			t.Fatalf("the projection of a truncated run says its candidates are unknown (%v): it kept every baseline reference", err)
+		if err != nil || !p.CandidatesUnknown {
+			t.Fatalf("the projection of a truncated run does not say its candidates are unknown (%v)", err)
 		}
 		r := asm.Diff(asm.Snapshot{Assets: base}, asm.Snapshot{Assets: p.Assets}, asm.DiffOptions{Complete: true, Now: a.clock.Now(), CandidatesUnknown: p.CandidatesUnknown})
-		if !slices.Contains(r.Changes.PendingRemoval, asm.PendingRemoval{Asset: "stale.example.test", MissedRuns: 1}) {
-			t.Errorf("the stale baseline candidate of a truncated run is not a miss: pending %v", r.Changes.PendingRemoval)
+		if st, ok := asmSwitchFind(r.Assets, "stale.example.test"); !ok || st.MissedRuns != 0 || len(r.Changes.PendingRemoval) != 0 || len(r.Changes.RemovedAssets) != 0 {
+			t.Errorf("projection: the stale baseline candidate of a truncated run %+v (kept %v), pending %v, removed %v: want carried, no miss",
+				st, ok, r.Changes.PendingRemoval, r.Changes.RemovedAssets)
+		}
+		if doc := a.artifact(&db.ASMRun{ID: a.run}, "assets.json"); !strings.Contains(doc, `"stale.example.test"`) {
+			t.Errorf("assets.json lost the stale candidate:\n%s", doc)
+		}
+	})
+
+	// The producer (asmFinalize's Diff over the run's buffer) of a complete truncated run: a baseline candidate the run
+	// does not record is carried unchanged, no miss (Q-A on #386). The fixture's run has no coverage version, so the
+	// legacy rule applies: without asmFinalize's DiffOptions.CandidatesUnknown it would count its second miss and be
+	// removed (N=2).
+	t.Run("truncated, complete run", func(t *testing.T) {
+		a := setup(t)
+		base := []asm.Asset{{Host: "stale.example.test", IPs: []string{"192.0.2.251"}, Ownership: asm.OwnershipUnverified, FirstSeen: a.clock.Now(), LastSeen: a.clock.Now(), MissedRuns: 1}}
+		asmBaselineRun(t, a, base)
+		a.look.dns["www.example.test/A"] = []string{"192.0.2.10"}
+		a.mustOK(a.ctx, "asm_ct_lookup", `{"domain":"example.test"}`)
+		a.mustOK(a.ctx, "asm_dns_query", `{"name":"www.example.test"}`)
+		a.record("www.example.test")
+		for _, h := range hosts {
+			a.record(h)
+		}
+		if fin := a.mustOK(a.ctx, "asm_finish_run", `{"summary":"cap"}`); fin["status"] != "complete" {
+			t.Fatalf("finish: %v, want a complete run", fin)
+		}
+		if _, n, err := a.s.m.pg.ListASMRunCandidates(context.Background(), a.sched.ID, a.run); err != nil || n == nil || n.Truncated != 1 {
+			t.Fatalf("notice %+v (%v), want one truncated", n, err)
+		}
+		ch := a.artifact(&db.ASMRun{ID: a.run}, "changes.json")
+		var cj asm.Changes
+		if err := json.Unmarshal([]byte(ch), &cj); err != nil {
+			t.Fatal(err)
+		}
+		if !cj.Complete || len(cj.PendingRemoval) != 0 || len(cj.RemovedAssets) != 0 {
+			t.Errorf("changes.json: the stale candidate of a truncated complete run counted a miss:\n%s", ch)
+		}
+		var assets []asm.Asset
+		if err := json.Unmarshal([]byte(a.artifact(&db.ASMRun{ID: a.run}, "assets.json")), &assets); err != nil {
+			t.Fatal(err)
+		}
+		if st, ok := asmSwitchFind(assets, "stale.example.test"); !ok || st.MissedRuns != 1 {
+			t.Errorf("assets.json: the stale candidate %+v (kept %v), want carried with missed_runs 1", st, ok)
 		}
 	})
 
@@ -326,9 +370,10 @@ func TestASMProjectionUnknownCandidatesAreNoMiss(t *testing.T) {
 	}
 }
 
-// Which notices leave the run's baseline candidates unknown: no record, a refused record, or unstorable entries (which
-// can be baseline references). A record that is only truncated kept every baseline reference (asm.SelectCandidates), so
-// a baseline candidate it lacks is a known absence.
+// Which notices leave the run's baseline candidates unknown: no record, a refused record, unstorable entries (which can
+// be baseline references), or a truncated record: it kept every baseline reference (asm.SelectCandidates), but a
+// candidate's absence from a truncated set must not, on its own, count a miss (owner decision Q-A on #386 of
+// 2026-12-23).
 func TestASMCandidatesUnknownRule(t *testing.T) {
 	for name, c := range map[string]struct {
 		n    *db.ASMCandidateNotice
@@ -337,7 +382,7 @@ func TestASMCandidatesUnknownRule(t *testing.T) {
 		"no record":       {nil, true},
 		"refused":         {&db.ASMCandidateNotice{Offered: 3, Truncated: 3, Refused: true}, true},
 		"unstorable":      {&db.ASMCandidateNotice{Offered: 3, Recorded: 2, Unstorable: 1}, true},
-		"truncated only":  {&db.ASMCandidateNotice{Offered: 3, Recorded: 2, Truncated: 1}, false},
+		"truncated only":  {&db.ASMCandidateNotice{Offered: 3, Recorded: 2, Truncated: 1}, true}, // Q-A (#386, 2026-12-23); false before
 		"complete":        {&db.ASMCandidateNotice{Offered: 2, Recorded: 2}, false},
 		"nothing offered": {&db.ASMCandidateNotice{}, false},
 	} {

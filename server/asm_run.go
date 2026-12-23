@@ -916,6 +916,9 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 		// inventory CSV reconciliation (ADR 5) is not part of this phase. A run with a coverage version is diffed with
 		// its coverage manifest (asm_coverage_diff.go); without a usable one it fails closed and is not complete.
 		opts := asm.DiffOptions{Complete: complete, Now: now}
+		// A run whose candidate set the per-run cap truncates (the selection asmWriteCandidates stores below) counts no
+		// miss for a baseline candidate it lacks (owner decision Q-A on #386), as a diff over its projection does.
+		opts.CandidatesUnknown = !unreadable && s.asmCandidatesTruncated(t.Run.ScheduleID, cur.Assets, base.Assets)
 		covVersion, manifest := s.asmCoverageOptions(ctx, t.Run, buf, &opts)
 		// An owned IP literal the run listed without observing it is scope membership only: not in the diff's current
 		// input, so never a present asset, a new one or a miss (asmListed, owner decision on #386 of 2026-12-23).

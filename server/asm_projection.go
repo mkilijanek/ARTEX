@@ -213,13 +213,15 @@ func (s *Server) asmProjectRun(ctx context.Context, scheduleID, runID int64) (as
 	return p, nil
 }
 
-// asmCandidatesUnknown reports whether a run's stored candidates may lack a baseline candidate the run did record: when
-// it stored no record (a recovered run, a run before the candidate tables, an unreadable baseline), when the record was
-// refused, or when some candidates were unstorable (one of them can be a baseline reference). A record that is only
-// truncated kept every baseline reference (asm.SelectCandidates selects them first or refuses), so a baseline candidate
-// it lacks is a known absence, as on the buffer path.
+// asmCandidatesUnknown reports whether a baseline candidate's absence from a run's stored candidates is, on its own,
+// no evidence of anything: when the run stored no record (a recovered run, a run before the candidate tables, an
+// unreadable baseline), when the record was refused, when some candidates were unstorable (one of them can be a
+// baseline reference), or when the record was truncated by the per-run cap. A truncated record kept every baseline
+// reference (asm.SelectCandidates selects them first or refuses), but the owner decided (Q-A on #386, 2026-12-23) that
+// a candidate's absence from a truncated set must not, on its own, count a miss; asmFinalize applies the same rule to
+// the buffer (asmCandidatesTruncated).
 func asmCandidatesUnknown(n *db.ASMCandidateNotice) bool {
-	return n == nil || n.Refused || n.Unstorable > 0
+	return n == nil || n.Refused || n.Unstorable > 0 || n.Truncated > 0
 }
 
 // asmConflictSubject is one subject and conflict-sensitive field of an asset whose sources are compared.

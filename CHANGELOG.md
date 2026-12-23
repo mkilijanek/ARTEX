@@ -22,6 +22,17 @@ All notable changes to this project are documented in this file. The format is b
 - The owned IP literal is no longer a blocker of the `assets.json` producer switch: no blocker is left. The producer
   itself is not switched by this change.
 
+### Fixed: truncation and NXDOMAIN earn an ASM candidate no miss (Refs #386)
+
+- Owner decisions Q-A and Q-B of 2026-12-23 (ADR 0022 C7). A baseline candidate (`ownership: "unverified"`) absent
+  from a run whose candidate set the per-run cap truncated is carried unchanged and never counted as a miss: the
+  projection treats a truncated record as unknown candidates, and the run's own diff (the `assets.json` producer) does
+  the same when its selection is truncated (`asm.DiffOptions.CandidatesUnknown`, reason `incomplete`).
+- With a coverage version, an empty `dns_resolve` (NXDOMAIN) for such a candidate in a complete run no longer counts a
+  miss or removes it (a third-party candidate is no longer dropped): `missed_runs` is neither reset nor incremented,
+  and `changes.json` lists it in `unverified` with the new reason `candidate_dns_empty`. Owned assets keep the
+  qualifying miss. The bounded candidate retention (caps and pruning of the candidate tables) is unchanged.
+
 ### Fixed: an ok `dns_resolve` earns an ASM candidate no coverage credit (Refs #386)
 
 - With a coverage version, `asm.Diff` no longer resets `missed_runs` of a baseline candidate (`ownership:
