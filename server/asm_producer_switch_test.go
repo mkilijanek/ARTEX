@@ -33,6 +33,7 @@ func (a *asmActive) asmSwitchScan(ctx context.Context) {
 	a.mustOK(ctx, "asm_service_probe", `{"host":"www.example.test","port":22}`)
 	a.mustOK(ctx, "asm_service_probe", `{"host":"www.example.test","port":443}`)
 	a.mustOK(ctx, "asm_tls_inspect", `{"host":"www.example.test"}`)
+	a.mustOK(ctx, "asm_http_fingerprint", `{"host":"www.example.test","scheme":"https"}`)
 }
 
 // asmBufferEraDiff is what asmFinalize wrote before the switch for the run's buffer against base: Diff over the
@@ -137,8 +138,9 @@ func TestASMProducerSwitchAfterABufferEraBaseline(t *testing.T) {
 		t.Fatal(err)
 	}
 	lw, _ := asmSwitchFind(legacy.Assets, "www.example.test")
-	if lw.TLS == nil || lw.TLS.Issuer == "" || len(lw.TLS.SANs) == 0 || !slices.ContainsFunc(lw.Ports, func(p asm.Port) bool { return p.Port == 22 && p.Version != "" }) {
-		t.Fatalf("precondition: the buffer-era baseline www %+v lacks a version, issuer or SANs", lw)
+	if lw.TLS == nil || lw.TLS.Issuer == "" || len(lw.TLS.SANs) == 0 || !slices.ContainsFunc(lw.Ports, func(p asm.Port) bool { return p.Port == 22 && p.Version != "" }) ||
+		lw.HTTP == nil || len(lw.HTTP.Headers) == 0 || lw.HTTP.Server == "" {
+		t.Fatalf("precondition: the buffer-era baseline www %+v lacks a version, issuer, SANs, HTTP headers or server", lw)
 	}
 
 	// Run N+1, a week later, through the same tools and network.
@@ -161,6 +163,9 @@ func TestASMProducerSwitchAfterABufferEraBaseline(t *testing.T) {
 	www, ok := asmSwitchFind(assets, "www.example.test")
 	if !ok || !www.FirstSeen.Equal(lw.FirstSeen) || www.MissedRuns != 0 || !slices.Equal(www.NotRetained, []string{asm.NotRetainedVersion, asm.NotRetainedIssuer}) {
 		t.Errorf("run N+1 www %+v (found %v), want the baseline's first_seen %v, no miss, marked not_retained", www, ok, lw.FirstSeen)
+	}
+	if www.TLS == nil || len(www.TLS.SANs) != 0 || www.HTTP == nil || www.HTTP.Status != lw.HTTP.Status || len(www.HTTP.Headers) != 0 || www.HTTP.Server != "" {
+		t.Errorf("run N+1 www TLS %+v HTTP %+v: want the projection (no SANs, the status without headers or server)", www.TLS, www.HTTP)
 	}
 	for _, h := range []string{"cand.example.test"} {
 		if c, ok := asmSwitchFind(assets, h); !ok || c.MissedRuns != 0 {
