@@ -20,7 +20,7 @@
   differs from the text below:
   - **C1/C2.** `changes.json` lists every carried-over absence in `unverified` with a reason (`no_target`,
     `not_capable`, `no_entry`, `incomplete`, `failed`, `out_of_scope`, `coverage_not_achieved`, `run_incomplete`,
-    `producer_not_run`, `coverage_missing`; `asm/diff_coverage.go`), and findings with qualifying misses below the
+    `producer_not_run`, `candidate_no_credit`, `coverage_missing`; `asm/diff_coverage.go`), and findings with qualifying misses below the
     threshold in `pending_resolution`. An IP-literal asset is never removed by coverage. A model-produced finding (every
     finding today) counts a qualifying miss only when the check's ok/empty attempt came from a model-driven tool call in
     that run (#468); otherwise the reason is `producer_not_run`.
@@ -92,7 +92,7 @@ code next to the check (#380). For one fact (an asset, an endpoint, a service, a
 
 | Effective outcome of the capable check for that target | Positive observation of the fact | Classification | Effect on the fact |
 | --- | --- | --- | --- |
-| any | yes (some attempt observed it) | **positive observation** | observed; resets `MissedRuns` (C2) |
+| any | yes (some attempt observed it) | **positive observation** | observed; resets `MissedRuns` (C2); not for a candidate (C7 bounds, below) |
 | `ok` or `empty`, check **capable** of establishing this absence, required coverage achieved | no | **qualifying negative evidence** | may count one miss (C2), subject to the baseline policy (ADR 0021) |
 | `ok` or `empty`, check **not capable** of this absence (for example a DNS lookup for a port, a TCP connect for HTTP or a vulnerability) | no | **successful execution, not evidence** | unchanged; reported `unverified` |
 | `partial`, `interrupted`, `budget_exhausted`, `not_run` | no | **incomplete execution** | unchanged; reported `unverified` |
@@ -175,6 +175,12 @@ of the `assets.json` producer; this section does not switch it.
   column is meant for a banner, issuer, certificate text, secret or digest of one. It is not qualifying evidence:
   no presence, removal, resolution, coverage entry or scope expansion follows from it, and it never plans a probe.
   Membership of an owned IP range alone is not evidence either.
+- **No coverage credit (owner decision on #386 of 2026-12-23).** The positive-observation reset of C1/C2 applies to
+  verified assets only. A baseline candidate the run did not record whose `dns_resolve` entry is ok or observed is
+  carried unchanged: its `MissedRuns` is neither reset (the name resolving does not prove it present) nor incremented
+  (it does not prove it absent either), and `changes.json` lists it in `unverified` with reason `candidate_no_credit`.
+  Its other outcomes follow C1 as for any asset (no entry or a failed lookup: carried; `empty` in a complete run:
+  one qualifying miss).
 - **Bounds.** At most 2,000 candidate records per run (`asm.MaxCandidatesPerRun`). Per schedule, at most 20,000
   candidate observations and 20,000 candidate assets: fixed counts that `retention_runs` does not change.
 - **Selection.** Candidates are written once, at finalize, from the run's buffer, in the run's finalize transaction:

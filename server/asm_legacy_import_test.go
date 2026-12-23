@@ -46,15 +46,16 @@ import (
 //   - blockers (asmProjectionBlockers), each of which keeps the producer on the buffer: an owned IP literal (record_asset
 //     writes no observation for it: without an open port it has no row, and its first observation is its first port,
 //     not its recording). Membership of the owned space alone is not evidence; how assets.json represents such a literal
-//     after a switch is not decided. And a rule gap that is the same on both paths, so no parity comparison shows it
-//     (asmRuleGaps pins it instead): with a coverage version, an ok dns_resolve entry for a baseline candidate the run
-//     lacks resets its missed_runs, which is coverage credit for a candidate (ADR 0022 C7: a candidate earns none).
+//     after a switch is not decided.
+//   - decided rule gap (owner decision on #386 of 2026-12-23): with a coverage version, an ok dns_resolve entry for a
+//     baseline candidate the run lacks reset its missed_runs, coverage credit for a candidate (ADR 0022 C7: a candidate
+//     earns none). asm.Diff now carries such a candidate unchanged (unverified, candidate_no_credit); asmRuleGaps keeps
+//     the scenario: the gap is no longer a blocker, and its closed row in asmSwitchGaps fails if it reappears.
 //
 // While asmProjectionBlockers is not empty the producer stays the buffer (asmFinalize). The test fails on a difference
 // that is in neither list and on a listed one that no longer appears, so the lists stay the exact condition of the
 // switch.
 var asmProjectionBlockers = []string{
-	asmGapCandidateCoverageCredit,
 	asmGapIPLiteral,
 }
 
@@ -86,7 +87,8 @@ const (
 	asmGapIPLiteral          = "ip literal: record_asset writes no observation for it (no row without an open port, first_seen is its first port's)"
 	asmGapVersionNotRetained = "ports[].version: not retained (marked not_retained)"
 	asmGapIssuerNotRetained  = "tls.issuer: not retained (marked not_retained)"
-	// asmGapCandidateCoverageCredit is a rule gap of asm.Diff on both paths, not a parity difference (asmRuleGaps).
+	// asmGapCandidateCoverageCredit was a rule gap of asm.Diff on both paths, not a parity difference (asmRuleGaps);
+	// closed by the owner decision on #386 of 2026-12-23.
 	asmGapCandidateCoverageCredit = "candidate coverage credit: an ok dns_resolve resets a baseline candidate's missed_runs"
 )
 
@@ -95,8 +97,9 @@ const (
 // returned, and the parity and switch tests then fail until its blocker entry goes too.
 func asmRuleGaps() []string {
 	var out []string
-	// A baseline candidate absent from a complete run with a coverage version, whose dns_resolve entry is ok: the miss
-	// counter is reset (missedAsset's positive-observation rule), so the candidate earns coverage credit.
+	// A baseline candidate absent from a complete run with a coverage version, whose dns_resolve entry is ok: if the
+	// miss counter were reset (the positive-observation rule of an owned asset), the candidate would earn coverage
+	// credit. Since #386 (2026-12-23) it is carried unchanged, so this returns nothing.
 	at := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
 	cand := asm.Asset{Host: "cand.example.test", IPs: []string{"192.0.2.200"}, Ownership: asm.OwnershipUnverified, FirstSeen: at, LastSeen: at, MissedRuns: 1}
 	var m asm.CoverageManifest

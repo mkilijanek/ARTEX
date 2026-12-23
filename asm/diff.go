@@ -293,7 +293,10 @@ type Result struct {
 //
 //   - positive observation (an asset whose dns_resolve entry has an ok
 //     attempt, Observed, even if another attempt failed): MissedRuns reset to
-//     0, the asset kept;
+//     0, the asset kept. Not for a candidate (Ownership unverified, ADR 0022
+//     C7): such an entry earns it no coverage credit, so it is carried
+//     unchanged, MissedRuns neither reset nor incremented, and listed in
+//     Result.Unverified with reason candidate_no_credit;
 //   - qualifying negative evidence (the effective outcome of a check capable
 //     of that fact, see CoverageCapable, is ok or empty for the exact target,
 //     with its required coverage achieved) in a complete run: the legacy
