@@ -483,3 +483,133 @@ func asmSortedIDs(ids ...int64) []int64 {
 	slices.Sort(ids)
 	return ids
 }
+
+// A finding on a listed-only owned literal (owner decision 7 on #386, 2026-12-24): it has no link to a global asset,
+// because the literal has none (R3), but it keeps its target identity (the literal's key, and an id from the key, the
+// class and the structured detail that a later run reproduces), its scope (the run of the schedule, the run's task),
+// its provenance (worker asm, the run's task) and its evidence. No observation is created to give it an asset: the
+// schedule has no verified, candidate or observation row of the literal, and the global inventory no row. Address
+// 192.0.2.89 is used by no other test of the package.
+func TestASMFindingOnAListedOnlyLiteralKeepsItsIdentity(t *testing.T) {
+	const lit = "192.0.2.89"
+	a := newASMSwitchFixture(t)
+	pg := a.s.m.pg
+	clean := func() {
+		if _, err := pg.Exec(`DELETE FROM assets WHERE type = 'ip' AND ip = $1`, lit); err != nil {
+			t.Error(err)
+		}
+	}
+	clean()
+	t.Cleanup(clean)
+	wantID := asm.Fingerprint(lit, "exposed_rdp", asm.StableDetail(3389, "tcp", "", ""))
+	const evidence = "3389/tcp answered an RDP negotiation"
+	finding := fmt.Sprintf(`{"asset":%q,"class":"exposed_rdp","port":3389,"protocol":"tcp","title":"RDP exposed","evidence":%q}`, lit, evidence)
+
+	// runFinding records the literal (a listing only) and the finding in the run of ctx, finishes it, writes the global
+	// rows with the run's task and returns the run, its task and its findings.json.
+	runFinding := func(ctx context.Context, runID int64) (*db.ASMRun, string, []asm.Finding) {
+		t.Helper()
+		// A complete run (discovery ran), so that run 1 is the baseline of run 2.
+		a.look.dns["www.example.test/A"] = []string{"192.0.2.10"}
+		a.mustOK(ctx, "asm_ct_lookup", `{"domain":"example.test"}`)
+		a.mustOK(ctx, "asm_dns_query", `{"name":"www.example.test"}`)
+		a.mustOK(ctx, "asm_record_asset", `{"host":"www.example.test"}`)
+		a.mustOK(ctx, "asm_record_asset", fmt.Sprintf(`{"host":%q}`, lit))
+		res := a.mustOK(ctx, "asm_record_finding", finding)
+		if res["id"] != wantID {
+			t.Fatalf("finding id %v, want %s (the literal's key, the class and the structured detail)", res["id"], wantID)
+		}
+		if fin := a.mustOK(ctx, "asm_finish_run", `{"summary":"listed finding"}`); fin["status"] != "complete" {
+			t.Fatalf("finish: %v, want a complete run", fin)
+		}
+		run, err := pg.GetASMRun(ctx, runID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		task, err := a.s.asmCreateTask(a.sched, run, a.clock.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pg.Exec(`UPDATE asm_runs SET task_id = $2 WHERE id = $1`, run.ID, task.ID); err != nil {
+			t.Fatal(err)
+		}
+		if run, err = pg.GetASMRun(ctx, runID); err != nil {
+			t.Fatal(err)
+		}
+		buf, err := a.s.asmBuf(ctx, runID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.s.asmWriteRows(ctx, run, buf); err != nil {
+			t.Fatal(err)
+		}
+		snap, err := asm.ParseSnapshot(nil, []byte(a.artifact(run, "findings.json")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return run, task.ID, snap.Findings
+	}
+	// noModelRows: the literal has no row of the durable model but its listing, and no global asset row.
+	noModelRows := func(runID int64) {
+		t.Helper()
+		key, err := asm.AssetKey(a.sched.ID, lit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := asmCandCount(t, pg, `SELECT (SELECT count(*) FROM asm_assets WHERE schedule_id=$1 AND host=$2)
+ + (SELECT count(*) FROM asm_candidate_assets WHERE schedule_id=$1 AND host=$2)
+ + (SELECT count(*) FROM asm_observations WHERE schedule_id=$1 AND (asset_key=$3 OR position($2 in COALESCE(endpoint_key, '')) > 0))`,
+			a.sched.ID, lit, key); n != 0 {
+			t.Errorf("the listed-only literal has %d verified, candidate or observation rows: a finding creates no observation", n)
+		}
+		var n int
+		if err := pg.QueryRow(`SELECT count(*) FROM assets WHERE type = 'ip' AND ip = $1`, lit).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			t.Errorf("the listed-only literal has %d global asset rows", n)
+		}
+		if got := asmListedRows(t, pg, a.sched.ID, runID); len(got) != 1 || !strings.HasPrefix(got[0], lit+"@") {
+			t.Errorf("stored listing %v, want the literal", got)
+		}
+	}
+	// globalRow checks the run's findings row: its task, worker and evidence, and no asset link.
+	globalRow := func(taskID string) {
+		t.Helper()
+		var worker, ev, ids, vc string
+		if err := pg.QueryRow(`SELECT worker, evidence, asset_ids::text, vulnclass FROM findings WHERE task_id = $1::bigint`, taskID).Scan(&worker, &ev, &ids, &vc); err != nil {
+			t.Fatalf("the finding of the run's task %s: %v", taskID, err)
+		}
+		if worker != "asm" || ev != evidence || ids != "[]" || vc != "asm_exposed_rdp" {
+			t.Errorf("findings row: worker %q evidence %q asset_ids %s vulnclass %q, want asm, the evidence, [] and asm_exposed_rdp", worker, ev, ids, vc)
+		}
+	}
+
+	run1, task1, f1 := runFinding(a.ctx, a.run)
+	if _, ok := asmSwitchFind(asmAssetsOf(t, a, run1.ID), lit); ok {
+		t.Errorf("assets.json of run 1 has the listed-only literal")
+	}
+	if len(f1) != 1 || f1[0].ID != wantID || f1[0].Asset != lit || f1[0].Evidence != evidence || f1[0].Status != asm.StatusNew {
+		t.Fatalf("findings.json of run 1: %+v, want the finding on %s with its id, evidence and status new", f1, lit)
+	}
+	if c := asmChangesOf(t, a, run1.ID); len(c.NewFindings) != 1 || c.NewFindings[0].ID != wantID || c.NewFindings[0].Asset != lit {
+		t.Errorf("changes.json of run 1: new findings %+v", c.NewFindings)
+	}
+	noModelRows(run1.ID)
+	globalRow(task1)
+
+	// A later run of the same schedule that lists the literal and finds the same thing again: the same id, status
+	// existing, nothing resolved, still no asset and no observation.
+	a.clock.set(a.clock.Now().Add(7 * 24 * time.Hour))
+	a.window = a.clock.Now().Add(3 * time.Hour)
+	ctx2, r2 := a.asmFixture.run()
+	run2, task2, f2 := runFinding(ctx2, r2.ID)
+	if len(f2) != 1 || f2[0].ID != wantID || f2[0].Asset != lit || f2[0].Status != asm.StatusExisting {
+		t.Fatalf("findings.json of run 2: %+v, want the same finding, existing", f2)
+	}
+	if c := asmChangesOf(t, a, run2.ID); len(c.NewFindings) != 0 || len(c.ResolvedFindings) != 0 {
+		t.Errorf("changes.json of run 2: new %+v resolved %+v, want neither", c.NewFindings, c.ResolvedFindings)
+	}
+	noModelRows(run2.ID)
+	globalRow(task2)
+}

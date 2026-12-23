@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -248,6 +249,58 @@ func TestASMFinalizeCandidateCapIsExplicit(t *testing.T) {
 		}
 		if s := a.artifact(&db.ASMRun{ID: a.run}, "summary.md"); !strings.Contains(s, "refused") {
 			t.Errorf("the summary does not state the refusal:\n%s", s)
+		}
+	})
+
+	// A refused record in a complete run (owner decision 4 on #386 of 2026-12-24): the reason is in the counters and the
+	// summary, and nothing of the incomplete candidate set changes coverage or lifecycle. Every baseline candidate the
+	// run recorded, which the refusal left unstored, is carried byte for byte: missed_runs neither reset (no presence or
+	// coverage credit, though the run recorded and resolved it; the manifest's dns_resolve entry of a candidate earns it
+	// none, #607) nor incremented, last_seen not stamped, and no new, pending or removed entry.
+	t.Run("refused, complete run", func(t *testing.T) {
+		a := setup(t)
+		at := a.clock.Now().Add(-24 * time.Hour).UTC()
+		var base []asm.Asset
+		for _, h := range hosts {
+			base = append(base, asm.Asset{Host: h, IPs: []string{"192.0.2.250"}, Ownership: asm.OwnershipUnverified,
+				FirstSeen: at.Add(-7 * 24 * time.Hour), LastSeen: at, MissedRuns: 1})
+		}
+		baseRun := asmBaselineRun(t, a, base)
+		baseAssets := asmAssetsOf(t, a, baseRun.ID)
+		a.look.dns["www.example.test/A"] = []string{"192.0.2.10"}
+		a.mustOK(a.ctx, "asm_ct_lookup", `{"domain":"example.test"}`)
+		a.mustOK(a.ctx, "asm_dns_query", `{"name":"www.example.test"}`)
+		a.record("www.example.test")
+		for _, h := range hosts {
+			a.record(h)
+		}
+		if fin := a.mustOK(a.ctx, "asm_finish_run", `{"summary":"refused"}`); fin["status"] != "complete" {
+			t.Fatalf("finish: %v, want a complete run", fin)
+		}
+		if _, n, err := a.s.m.pg.ListASMRunCandidates(context.Background(), a.sched.ID, a.run); err != nil || n == nil || !n.Refused || n.Recorded != 0 {
+			t.Fatalf("notice %+v (%v), want refused with nothing written", n, err)
+		}
+		if c := a.asmFixture.counters(&db.ASMRun{ID: a.run}); c[asmCtrCandidatesRefused] != 1 || c[asmCtrCandidatesRecorded] != 0 {
+			t.Errorf("counters %v, want candidates_refused 1 and nothing recorded", c)
+		}
+		if s := a.artifact(&db.ASMRun{ID: a.run}, "summary.md"); !strings.Contains(s, "refused (the baseline references more candidates than the per-run cap)") {
+			t.Errorf("the summary does not state the reason of the refusal:\n%s", s)
+		}
+		cj := asmChangesOf(t, a, a.run)
+		if !cj.Complete || len(cj.PendingRemoval) != 0 || len(cj.RemovedAssets) != 0 || len(cj.OwnershipChanges) != 0 {
+			t.Errorf("changes.json of a refused record made a lifecycle change: %+v", cj)
+		}
+		for _, h := range hosts {
+			if slices.Contains(cj.NewAssets, h) {
+				t.Errorf("changes.json: the unstored candidate %s is new", h)
+			}
+		}
+		got := asmAssetsOf(t, a, a.run)
+		for _, b := range baseAssets {
+			g, ok := asmSwitchFind(got, b.Host)
+			if !ok || !reflect.DeepEqual(g, b) {
+				t.Errorf("assets.json: the baseline candidate %s is %+v (kept %v), want it carried unchanged %+v", b.Host, g, ok, b)
+			}
 		}
 	})
 }

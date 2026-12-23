@@ -25,7 +25,11 @@ All notable changes to this project are documented in this file. The format is b
   runner fails the run with stop reason `projection_unavailable`, without `assets.json` or `changes.json`.
 - Downgrade: a complete run's `assets.json` now carries `not_retained` (and `conflicts` when sources disagree). v0.8.9m
   and earlier refuse such a file as a baseline, so each of their runs ends failed `baseline_unreadable` while the newest
-  complete run is one written by this release. See `docs/schema-upgrade.md`, "Migration 5026".
+  complete run is one written by this release. Nothing resets a baseline automatically. The way back is the
+  pre-upgrade backup (database and `data/`), verified after the restore; a baseline rebuild without a backup is an
+  explicit operator decision, and no step deletes an observation or a finding. A downgrade below this release is not
+  claimed as supported: the procedure is documented but not tested. See `docs/schema-upgrade.md`, "Going back below
+  the producer switch".
 
 ### Changed: an owned IP literal is listed, not present, until a probe observes it (#386, Refs #393)
 

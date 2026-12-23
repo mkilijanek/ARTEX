@@ -84,7 +84,8 @@ import (
 // (conflicts is omitted while empty). The marker is additive (ADR 0022 C7): a consumer that ignores it keeps working,
 // and the marker itself is the evidence of the disagreement. asm.ParseSnapshot knows the field; a binary from before
 // #561 would refuse a file that carries it. Since the producer switch (#386) a complete run, a baseline, can carry it
-// (and not_retained): a downgrade past the switch reads such a baseline as unreadable (docs/schema-upgrade.md).
+// (and not_retained): a downgrade past the switch reads such a baseline as unreadable, and nothing resets it; the way
+// back is the pre-upgrade backup (docs/schema-upgrade.md, "Going back below the producer switch").
 
 // asmFieldClass is the class of a field the projection fills (#561).
 type asmFieldClass string

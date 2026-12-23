@@ -308,6 +308,11 @@ buffer. `assets.json` is still `asm.Diff(baseline, current).Assets`; only the cu
   before #599: its strict reader disallows unknown fields) refuses such a file as a baseline: each of its runs ends
   failed `baseline_unreadable`, so none becomes complete, for as long as the newest complete run is one written after
   this change. It fails closed (nothing is removed or resolved), but a schedule makes no progress on that binary.
+  Owner decision 2 on #386 (2026-12-24): no baseline is reset automatically; the way back is the pre-upgrade backup
+  (database and `data/`), verified after the restore (database, migration ledger, artifacts); a baseline rebuild
+  without a backup is an explicit operator decision; observations and findings are never deleted; and a downgrade is
+  not claimed as supported while no test runs the procedure (`docs/schema-upgrade.md`, "Going back below the producer
+  switch").
 
 ### 2.5 Deterministic discovery engine (step 5)
 
