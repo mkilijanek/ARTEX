@@ -201,6 +201,28 @@ of the `assets.json` producer; this section does not switch it.
   (`asm_assets.first_seen`, `db.ASMRunObservation.AssetFirstSeen`). An imported legacy run keeps the `first_seen` of
   its artifact.
 
+**C7 `listed` record for an owned IP literal (#386, owner decision of 2026-12-23). PROPOSED: the `assets.json`
+representation is pending owner answers; nothing below is implemented.**
+
+- **Decided.** A `listed` record states only that an address belongs to the defined (owned) scope. It is not evidence
+  of presence, not coverage, not a presence and not a miss (no effect on `missed_runs`), and it has no effect on asset
+  removal or on resolving findings. It gets its own migration.
+- **Today.** `asm_record_asset` (`server/asm_agent.go`) puts an owned IP literal in the run buffer with `first_seen` and
+  `last_seen` at the record time. `asmResolutionObservations` (`server/asm_observe.go`) returns no observation for a
+  literal, so no durable row exists until the port scan records its first open port. `asm.Diff` treats every asset in
+  the current snapshot as present: a port-less literal in the buffer gets `missed_runs` 0 and `last_seen` = the run's
+  end, and on an empty baseline it is a `new_assets` entry. Without the entry, a complete run counts a miss and, at
+  the threshold, removes the literal.
+- **Proposed record.** One schedule-scoped, run-attributed row per listed literal and run: schedule, run, the
+  normalized address (the 5025 address CHECK plus `netip` validation in `db`), source and time. No host name other than
+  the literal, no banner, no text column, no digest. Written once at finalize from the buffer, in the finalize
+  transaction, bounded like the candidates.
+- **Why parity cannot close by itself.** Each projection of a listed-only literal breaks either parity with the buffer
+  or the decision: emitted as a present asset, Diff resets `missed_runs` and stamps `last_seen` (presence); omitted,
+  a complete run counts a miss and later removes it (a miss, a removal); carried over unchanged (like
+  `CandidatesUnknown`), it satisfies the decision but differs from the buffer, which resets `missed_runs` and stamps
+  `last_seen`, and a literal listed for the first time has no defined entry. The open questions are on #386.
+
 ### 2.5 Deterministic discovery engine (step 5)
 
 Discovery is a durable, deduplicated, bounded queue of typed work items seeded from the scope (seed domains, CT names
