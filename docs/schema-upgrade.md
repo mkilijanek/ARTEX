@@ -1185,8 +1185,9 @@ bounds and non-retained values", owner decision of 2026-12-22).
   171 and 272 bytes a row with indexes. Estimate, extrapolated linearly from those per-row figures, for the largest
   bound of 5,005,000 rows: about 0.85 GB (IPv4) to 1.36 GB (IPv6) per schedule, more with index bloat from pruning.
 - **Global inventory (owner decision R3).** An owned IP literal a run only listed creates no row in the global `assets`
-  table and changes no existing row; a literal with a stored observation gets its row as before. The migration deletes
-  no row of `assets` (`TestASMListedLiteralStaysOutOfTheGlobalInventory`).
+  table and changes no existing row; a literal with a stored observation gets its row as before; `asmWriteRows` deletes
+  no row (`TestASMListedLiteralStaysOutOfTheGlobalInventory`). The migration is DDL only (one table, two indexes, no
+  data statement), so it deletes no row of `assets` either.
 - **Rows.** No existing row changes. Runs before `5026` get no listed row; nothing is reconstructed
   (`TestMigrationASMListedUpgradeKeepsInventory`, `TestUpgradeV089mListedLiteralKeepsHistory`).
 - **Downgrade-safe: yes.** A binary that does not ship `5026` refuses the database unless it is started with
