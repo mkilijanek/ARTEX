@@ -1,0 +1,84 @@
+name: security-audit
+
+# Weekly advisory lookup for the Go build list, module graph and standard library, the npm lockfiles and the Sigma
+# compiler's Python requirements (issue 555), plus on changes to those manifests. It only reads: nothing is installed from the
+# manifests, upgraded or dismissed, and no secret is used. Each ecosystem is its own job, so one failing scanner
+# cannot hide another; a job fails on findings (exit 1) and, separately reported, on a scanner error (exit 2).
+# Logic and exit codes: scripts/security-audit.sh. CodeQL (default setup) and Dependabot alerts are not repeated here;
+# image scanning stays with release.yml / issue 458.
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - go.mod
+      - go.sum
+      - web/package-lock.json
+      - skills/api-recon/scripts/package-lock.json
+      - scripts/detect/requirements.txt
+      - scripts/detect/osv-scanner.toml
+      - scripts/security-audit.sh
+      - .github/workflows/security-audit.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOVULNCHECK_VERSION: v1.11.0
+  OSV_SCANNER_VERSION: v2.8.1
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      # Both fetched through the Go module proxy and verified against the checksum database. osv-scanner lists
+      # advisories of modules that are only in the module graph (a warning, issue 553).
+      - run: |
+          go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          go install "github.com/google/osv-scanner/v2/cmd/osv-scanner@${OSV_SCANNER_VERSION}"
+      - run: scripts/security-audit.sh go
+        env:
+          GOFLAGS: -mod=readonly
+
+  npm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      # --package-lock-only: the lockfiles are audited without installing anything.
+      - run: scripts/security-audit.sh npm
+
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      # osv-scanner reads the hash-pinned requirements without installing them. Built from the module proxy and
+      # verified against the checksum database.
+      - run: go install "github.com/google/osv-scanner/v2/cmd/osv-scanner@${OSV_SCANNER_VERSION}"
+      - run: scripts/security-audit.sh python

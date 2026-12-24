@@ -4,6 +4,26 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: weekly Go, npm and Python security audit workflow (Refs #555, #528)
+
+- `.github/workflows/security-audit.yml` runs weekly (Monday 04:23 UTC), on demand, and on pull requests that change
+  `go.mod`/`go.sum`, either npm lockfile, `scripts/detect/requirements.txt` or the audit files themselves. Permissions
+  are `contents: read` only, actions are pinned by SHA, scanners are pinned by version (govulncheck v1.11.0,
+  osv-scanner v2.8.1, both installed with `go install`, so the Go checksum database verifies them), and no secret is used.
+  There is one job per ecosystem. Nothing from the manifests is installed, upgraded or dismissed.
+- `scripts/security-audit.sh go|npm|python` holds the logic, so a local run does exactly what CI does. Exit 0 means no
+  findings, 1 means findings, 2 means a scanner error. A failed or silent scanner is never reported as clean.
+  - **Go:** govulncheck on `./...`, with each finding shown as called, imported or required. osv-scanner then checks
+    `go list -m all` for modules that are only in the module graph. Those findings are a warning, not a failure (see
+    #553).
+  - **npm:** `npm audit --package-lock-only` for `web/` and `skills/api-recon/scripts/`, run both with and without
+    `--omit=dev`, so findings are split into runtime and dev/build.
+  - **Python:** osv-scanner on the hash-pinned Sigma compiler requirements.
+- `scripts/detect/osv-scanner.toml` holds only exceptions the owner has already accepted, each with an expiry date.
+  The single entry is diskcache GHSA-w8v5-vhqr-4h9v (Dependabot alert 137, dismissed as `not_used`), effective until
+  2027-03-31. The summary lists it, and it fails again once the date passes.
+- `scripts/security-audit.sh` was added to the shellcheck step of `ci.yml`.
+
 ### Changed: ASM candidates never produce `new_assets`; `assets.json` carries at most 20,000 candidates (Refs #386)
 
 - Owner decision Q-C, variant B, of 2026-12-24 (ADR 0022 C7). An unverified candidate (`ownership: "unverified"`) seen
