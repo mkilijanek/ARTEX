@@ -566,10 +566,12 @@ func (d *DB) ListASMRunObservations(ctx context.Context, scheduleID, runID int64
 }
 
 // RunObservations is ListASMRunObservations of the locked run, read in its transaction (the producer of assets.json,
-// server asmFinalize, #386). An observation row references the run row (asm_observations_run_fk), so its insert takes a
-// key-share lock on the row this transaction holds FOR UPDATE: a write of this run either committed before the lock was
-// granted (and is read here) or waits for this transaction to end (and is not). The read is one consistent cut of the
-// run's observations. The schedule's inventory lock is deliberately not taken here: a waiting writer holds it.
+// server asmFinalize, #386). RecordASMObservation locks the run row FOR SHARE and checks its status
+// (lockASMRunRunning), which conflicts with the FOR UPDATE this transaction holds: a write of this run either committed
+// before the lock was granted (and is read here) or waits for this transaction to end and is then refused with
+// ErrASMRunNotRunning, because the run has ended (#612, owner decision 5): it is never stored for the ended run, not
+// merely left out of this read. The read is one consistent cut of the run's observations. The schedule's inventory
+// lock is deliberately not taken here: a waiting writer holds it.
 func (t *ASMRunTx) RunObservations() ([]ASMRunObservation, error) {
 	return listASMRunObservations(t.ctx, t.tx, t.Run.ScheduleID, t.Run.ID)
 }

@@ -290,9 +290,10 @@ buffer. `assets.json` is still `asm.Diff(baseline, current).Assets`; only the cu
 - **One transaction.** `asmFinalize` locks the run row, stores the run's candidates (`RecordCandidates`) and listing
   (`RecordListed`) from the buffer, then reads the projection in the same transaction (`db.ASMRunTx.RunObservations`,
   `RunCandidates`, `RunListed`): it sees what this finalize just wrote, and nothing uncommitted of another
-  transaction. An observation row references the run row (`asm_observations_run_fk`), so an observation write of the
-  run either committed before the finalize's row lock was granted (and is read) or waits until the finalize ends (and
-  is not): the read is one consistent cut. The schedule's inventory advisory lock is not taken (a waiting writer holds
+  transaction. An observation write locks the run row `FOR SHARE` and checks its status (#612), so an observation
+  write of the run either committed before the finalize's row lock was granted (and is read) or waits until the
+  finalize ends and is then refused with `db.ErrASMRunNotRunning` (it is never stored for the ended run): the read is
+  one consistent cut. The schedule's inventory advisory lock is not taken (a waiting writer holds
   it). The artifacts, the counters and the run status are stored in the same transaction.
 - **What still comes from the buffer.** The findings (never durable, C8), `actions.log`, the scanned port sets
   (`DiffOptions.ScannedPorts`), and the input of the candidate and listing records. The coverage manifest and the
