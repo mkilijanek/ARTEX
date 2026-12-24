@@ -293,6 +293,9 @@ func (s *Server) asmExecWork(ctx context.Context, w asm.DurableWorkItem) asmWork
 // gated calls resolve the run from it, as the tools do.
 func (s *Server) asmRunDiscovery(ctx context.Context, ses *asmSession) error {
 	ctx, stop, rev, err := s.asmWorkBegin(ctx, ses)
+	if errors.Is(err, db.ErrASMRunNotRunning) {
+		return nil // the run ended before the executor began: nothing more is done
+	}
 	if err != nil {
 		return err
 	}
@@ -326,6 +329,9 @@ func (s *Server) asmRunDiscovery(ctx context.Context, ses *asmSession) error {
 // before and after the rotation wraps past the end of the sorted baseline, so they are claimed in rotation order.
 func (s *Server) asmRunBaselineRest(ctx context.Context, ses *asmSession) error {
 	ctx, stop, rev, err := s.asmWorkBegin(ctx, ses)
+	if errors.Is(err, db.ErrASMRunNotRunning) {
+		return nil // the run ended before the executor began: nothing more is done
+	}
 	if err != nil {
 		return err
 	}
@@ -658,7 +664,8 @@ func (s *Server) asmBaselineWork(ctx context.Context, ses *asmSession) []asm.Wor
 // asmWorkBegin prepares an executor of the run of ses: its context (asmDiscoveryContext, with the run's conversation),
 // the run's current revision, the items of other revisions closed STALE_REVISION and the running items a previous
 // process left interrupted (by the first executor of the run in this process only). stop releases the context and the
-// executor's count.
+// executor's count. A run that is no longer running is refused with db.ErrASMRunNotRunning (wrapped): the executors
+// stop quietly on it, as they do when the claim refuses the run.
 func (s *Server) asmWorkBegin(ctx context.Context, ses *asmSession) (context.Context, func(), asm.WorkRevision, error) {
 	if ses == nil || ses.run == nil || ses.run.ConversationID == nil {
 		return nil, nil, asm.WorkRevision{}, errors.New("asm: the work executor needs a run with a conversation")
@@ -788,7 +795,9 @@ func (s *Server) asmDiscoveryCurrent(ctx context.Context, runID int64, rev asm.W
 	}
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
 	defer cancel()
-	if _, err := s.m.pg.RetireStaleASMWork(wctx, runID, now); err != nil {
+	if _, err := s.m.pg.RetireStaleASMWork(wctx, runID, now); errors.Is(err, db.ErrASMRunNotRunning) {
+		return nil // the run ended: the claim refuses it
+	} else if err != nil {
 		return fmt.Errorf("retire stale work: %w", err)
 	}
 	return errASMDiscoveryRevision
