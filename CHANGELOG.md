@@ -14,8 +14,7 @@ All notable changes to this project are documented in this file. The format is b
   or removed, and no finding is resolved by it. A literal a probe observed is present with `first_seen` at its first
   stored observation, not at its listing. The run counter `assets` counts the present assets only. Existing historical
   observations, the imported legacy history included, are unchanged.
-- Migration `5026_asm_listed.sql` (downgrade-safe: yes; the next number after `5025`, provisional until merge, ADR 0022
-  C10): the table `asm_listed_addresses` stores, once per run at finalize and in its transaction, every owned literal
+- Migration `5026_asm_listed.sql` (downgrade-safe: yes; the next number after `5025`, ADR 0022 C10): the table `asm_listed_addresses` stores, once per run at finalize and in its transaction, every owned literal
   the run listed with its listing time (address, source, run, time; no host name, banner, secret or digest; at most
   5,000 per run). The projection of the durable model reads it back. Like the candidate record (#612), the listing of
   a run that is not running is refused with `db.ErrASMRunNotRunning`: nothing is listed or pruned for an ended run.
@@ -29,6 +28,30 @@ All notable changes to this project are documented in this file. The format is b
   Existing rows are not deleted.
 - The owned IP literal is no longer a blocker of the `assets.json` producer switch: no blocker is left. The producer
   itself is not switched by this change.
+
+### Changed: ASM candidates never produce `new_assets`; `assets.json` carries at most 20,000 candidates (Refs #386)
+
+- Owner decision Q-C, variant B, of 2026-12-24 (ADR 0022 C7). An unverified candidate (`ownership: "unverified"`) seen
+  for the first time is still stored in `assets.json` as metadata, but `changes.json` no longer lists it in
+  `new_assets`. Only the first observation of an asset as owned is a new asset. This changes the run output for every
+  candidate, also under the legacy rule: the `new_assets` count of the run notification and the "New assets" section
+  of `summary.md` and of the run explorer no longer include candidates. An externally hosted name under a seed domain
+  (`external_hosting`) is a candidate and is no longer announced as new either. A baseline candidate observed as owned
+  is reported as before, as an ownership change (`unverified` to `owned`), not as a new asset.
+- `asm.Diff` keeps at most 20,000 candidates (`asm.MaxCandidatesInAssetsArtifact`) in a run's `assets.json`, dropping
+  the least recently seen first (ties by asset key). Dropping is retention only: no `removed_assets`, no
+  `pending_removal`, no finding resolution, no coverage and no scope change, and owned assets are never dropped. A
+  dropped candidate seen again later is a first-seen candidate: no change. A run that dropped any sets the new run
+  counter `candidates_dropped` and a `summary.md` line (a recovered run included). No field of `assets.json` or
+  `changes.json` changes.
+
+### Fixed: an ASM run that ends before discovery work begins stops quietly (Refs #386, #612)
+
+- Since #612, `RetireStaleASMWork` and `RecoverASMWork` refuse a run that is not running. A run that ended just before
+  an executor began (`asmWorkBegin`) or before the claim loop revalidated its revision (`asmDiscoveryCurrent`) was then
+  reported as `<stage>_error` and logged as `retire stale work: ...` / `recover work: ...`. The discovery, fingerprint
+  and baseline executors now stop quietly on `db.ErrASMRunNotRunning` from `asmWorkBegin`, and `asmDiscoveryCurrent`
+  leaves the ended run to the claim, which refuses it quietly, as before #612. Any other error is still reported.
 
 ### Fixed: durable writes to an ended ASM run are refused (Refs #386)
 

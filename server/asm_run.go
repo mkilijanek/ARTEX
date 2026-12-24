@@ -977,6 +977,7 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 		if err := s.asmWriteListed(t, cur.Assets); err != nil {
 			return err
 		}
+		asmCandidatesDroppedCounter(c, r) // candidates past the assets.json cap (owner decision Q-C on #386)
 		c["assets"], c["findings"] = int64(len(present)), int64(len(cur.Findings))
 		asmApplyTokens(ses.run.ID, c)
 		if cov.File != nil {

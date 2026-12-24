@@ -106,8 +106,10 @@ func TestASMRunNotifiesOnceWithTheSummary(t *testing.T) {
 	}
 	e := evs[0]
 	sum := e.ASMRun
+	// NewAssets: only the owned www; the run's unverified candidates are no longer new assets (owner decision Q-C,
+	// variant B, on #386 of 2026-12-24; this was 3 before).
 	if sum == nil || sum.Status != "complete" || sum.ScheduleName != n.sched.Name || sum.Language != "en" ||
-		sum.NewAssets != 3 || sum.NewFindings != 1 || sum.ResolvedFindings != 0 || sum.NewBySeverity["critical"] != 1 ||
+		sum.NewAssets != 1 || sum.NewFindings != 1 || sum.ResolvedFindings != 0 || sum.NewBySeverity["critical"] != 1 ||
 		e.Severity != "critical" || e.TaskID != *run.TaskID {
 		t.Fatalf("summary: %+v event: %+v", sum, e)
 	}
@@ -137,7 +139,7 @@ func TestASMRunNotifiesOnceWithTheSummary(t *testing.T) {
 		t.Fatalf("messages: opted in %d (want 1), not opted in %d (want 0)", n.in.count(), n.out.count())
 	}
 	text := markdownText(t, n.in.last(t))
-	for _, want := range []string{n.sched.Name, "complete", "3 new, 0 changed, 0 resolved", "1 new, 0 resolved", "1 critical",
+	for _, want := range []string{n.sched.Name, "complete", "assets: 1 new, 0 changed, 0 resolved", "1 new, 0 resolved", "1 critical",
 		"https://artex.example/system/asm/run?id="} {
 		if !strings.Contains(text, want) {
 			t.Errorf("message lacks %q:\n%s", want, text)

@@ -87,8 +87,9 @@ type Asset struct {
 	ThirdParty bool `json:"third_party,omitempty"`
 	// ExternalHosting marks an unverified name under a seed domain that resolved to addresses outside the owned
 	// networks: the operator's own name on someone else's hosting (a CDN, a DNS proxy, a SaaS). It is set by the
-	// server and is information only. Unlike ThirdParty it does not change the diff: a new or removed name under a
-	// seed domain is the organisation's own change (a takeover candidate included), so it is still reported.
+	// server and is information only. Unlike ThirdParty it does not change the removal rule: a name under a seed domain
+	// that vanishes is the organisation's own change, so it still goes through it. Being unverified it is never a new
+	// asset (owner decision Q-C, variant B, on #386 of 2026-12-24): its first sighting is in assets.json only.
 	ExternalHosting bool `json:"external_hosting,omitempty"`
 	// Conflicts marks the conflict-sensitive fields on which the sources of
 	// one run disagree (#561, ADR 0022 C7), with every competing value and
