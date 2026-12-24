@@ -48,7 +48,7 @@ func TestASMFinishRunRefusesRacingDurableWrites(t *testing.T) {
 			defer wg.Done()
 			<-start
 			for i := 0; ; i++ {
-				host := fmt.Sprintf("w%d-%d.asm-t.example", w, i)
+				host := fmt.Sprintf("race%d-%d.asm-t.example", w, i)
 				var err error
 				if i%2 == 0 {
 					obs, _ := asmResolutionObservations(db.ASMAssetInput{Host: host, Ownership: asm.OwnershipOwned},
@@ -88,8 +88,8 @@ func TestASMFinishRunRefusesRacingDurableWrites(t *testing.T) {
 		t.Fatalf("the run was not finalized: %+v", r)
 	}
 	// Every racing row that is stored was a successful write, i.e. made while the run was running.
-	n := x.count(`SELECT count(*) FROM asm_observations o JOIN asm_assets a USING (schedule_id, asset_key) WHERE o.schedule_id = $1 AND a.host LIKE 'w%'`)
-	m := x.count(`SELECT count(*) FROM asm_run_coverage c JOIN asm_runs r ON r.id = c.run_id WHERE r.schedule_id = $1 AND c.target LIKE 'w%'`)
+	n := x.count(`SELECT count(*) FROM asm_observations o JOIN asm_assets a USING (schedule_id, asset_key) WHERE o.schedule_id = $1 AND a.host LIKE 'race%'`)
+	m := x.count(`SELECT count(*) FROM asm_run_coverage c JOIN asm_runs r ON r.id = c.run_id WHERE r.schedule_id = $1 AND c.target LIKE 'race%'`)
 	if n+m != len(stored) {
 		t.Errorf("%d racing rows stored, %d writes succeeded", n+m, len(stored))
 	}
