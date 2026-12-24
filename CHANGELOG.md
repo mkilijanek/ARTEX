@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed: the Sigma compiler's diskcache guard hooks imports and covers every mapped log source (Refs #551, #528)
+
+- `TestSigmaScriptNeverLoadsDiskcache` now compiles one benign rule with valid MITRE ATT&CK tags for each of the five
+  log sources of `scripts/detect/mapping.default.json`. A `sys.meta_path` hook refuses and records any attempt to
+  import `diskcache` or `sigma.data.mitre*`, and the modules loaded at exit are still checked. The new
+  `TestSigmaScriptImportGuardCatchesAForbiddenImport` is the positive control: a script that attempts both imports
+  must be caught, and neither module may end up loaded. Both run in the required `sigma-compiler` CI job, which now
+  expects 7 passing tests. No compiler, mapping or dependency change.
+- `docs/detection-validation.md` no longer says CI skips the real compiler tests, and gives the local reproduction
+  command (`scripts/sigma-compiler-gate.sh [VENV_DIR]`).
+
 ### Changed: ASM candidates never produce `new_assets`; `assets.json` carries at most 20,000 candidates (Refs #386)
 
 - Owner decision Q-C, variant B, of 2026-12-24 (ADR 0022 C7). An unverified candidate (`ownership: "unverified"`) seen
