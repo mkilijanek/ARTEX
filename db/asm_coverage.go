@@ -109,24 +109,31 @@ func (d *DB) RecordASMCoverageNew(ctx context.Context, runID int64, e asm.Covera
 		return false, err
 	}
 	defer tx.Rollback() //nolint:errcheck
-	// The run row is locked FOR SHARE and must be running, in the transaction of the write (#386, owner decision 5): see
-	// lockASMRunRunning. An ended run's manifest never changes.
-	var status string
-	err = tx.QueryRowContext(ctx, `SELECT status FROM asm_runs WHERE id=$1 FOR SHARE`, runID).Scan(&status)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, ErrASMNotFound
-	}
-	if err != nil {
+	if err := lockASMCoverageRun(ctx, tx, runID); err != nil {
 		return false, err
-	}
-	if status != ASMRunRunning {
-		return false, fmt.Errorf("%w (run %d is %s)", ErrASMRunNotRunning, runID, status)
 	}
 	changed, err := recordASMCoverage(ctx, tx, runID, e)
 	if err != nil {
 		return false, err
 	}
 	return changed, tx.Commit()
+}
+
+// lockASMCoverageRun locks the run row FOR SHARE in tx and refuses a run that is not running (#386, owner decision 5;
+// see lockASMRunRunning): ErrASMNotFound when the run does not exist, ErrASMRunNotRunning when it is not running. The
+// lock is held until tx ends, so an ended run's manifest never changes.
+func lockASMCoverageRun(ctx context.Context, tx *sql.Tx, runID int64) error {
+	var status string
+	err := tx.QueryRowContext(ctx, `SELECT status FROM asm_runs WHERE id=$1 FOR SHARE`, runID).Scan(&status)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return ErrASMNotFound
+	case err != nil:
+		return err
+	case status != ASMRunRunning:
+		return fmt.Errorf("%w (run %d is %s)", ErrASMRunNotRunning, runID, status)
+	}
+	return nil
 }
 
 // RecordCoverage records one coverage attempt of the locked run, like RecordASMCoverage, in the transaction of

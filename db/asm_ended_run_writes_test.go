@@ -30,6 +30,7 @@ var asmEndedTables = []struct{ name, query string }{
 	{"asm_candidate_assets", `SELECT asset_key, host, first_seen, last_seen FROM asm_candidate_assets WHERE schedule_id = $1 ORDER BY 1`},
 	{"asm_candidate_observations", `SELECT run_id, asset_key, source, addrs::text, observed_at FROM asm_candidate_observations WHERE schedule_id = $1 ORDER BY 1, 2`},
 	{"asm_candidate_runs", `SELECT run_id, offered, recorded, truncated, unstorable, refused FROM asm_candidate_runs WHERE schedule_id = $1 ORDER BY 1`},
+	{"asm_discovery_work", `SELECT run_id, item_id, state, attempts, outcome, detail, evidence, updated_at FROM asm_discovery_work WHERE schedule_id = $1 ORDER BY 1, 2`},
 	{"asm_discovery_work_totals", `SELECT t.run_id, t.items, t.truncated, t.truncated_unrecorded FROM asm_discovery_work_totals t JOIN asm_runs r ON r.id = t.run_id WHERE r.schedule_id = $1 ORDER BY 1`},
 }
 
@@ -131,7 +132,8 @@ func asmEndedCandidates(n int) ASMCandidateRecord {
 
 // Every write path of a run refuses a run that is not running, with ErrASMRunNotRunning, and stores nothing: not the
 // observation, not the asset or endpoint upsert (last_seen does not move), not the coverage attempt and not the
-// candidate record. A run that ended after it wrote keeps its rows byte for byte.
+// candidate record, not a work item planned, claimed, recovered or retired. A run that ended after it wrote keeps its
+// rows byte for byte.
 func TestASMEndedRunRefusesDurableWrites(t *testing.T) {
 	d, sid, _ := asmInvTestDB(t, "asmendedw")
 	ctx := context.Background()
@@ -149,6 +151,10 @@ func TestASMEndedRunRefusesDurableWrites(t *testing.T) {
 			if err := d.RecordASMCoverage(ctx, run, asmEndedCoverage(status+".example.test")); err != nil {
 				t.Fatalf("running run, coverage: %v", err)
 			}
+			// Planned items of two revisions and one claimed (running) item, so every work write below would change a row.
+			mustEnqueue(t, d, run, workTestRev, 0, 0, workTestDNS(3))
+			mustEnqueue(t, d, run, workTestRev2, 0, 0, []asm.WorkItem{{Kind: asm.WorkDNSResolve, Target: "r2.example.test", Depth: 1, Origin: "ct_names:example.test"}})
+			mustClaim(t, d, run, workTestRev, 1)
 			asmEndRun(t, d, run, status)
 			before := asmEndedDigest(t, d, sid)
 
@@ -181,6 +187,22 @@ func TestASMEndedRunRefusesDurableWrites(t *testing.T) {
 				},
 				"coverage in the run's transaction": func() error {
 					return d.WithASMRun(ctx, run, func(tx *ASMRunTx) error { return tx.RecordCoverage(asmEndedCoverage("tx-" + status + ".example.test")) })
+				},
+				"work enqueue": func() error {
+					_, err := d.EnqueueASMWork(ctx, run, workTestRev, 0, 0, []asm.WorkItem{{Kind: asm.WorkDNSResolve, Target: "late.example.test", Depth: 1, Origin: "ct_names:example.test"}})
+					return err
+				},
+				"work claim": func() error {
+					_, err := d.ClaimASMWork(ctx, run, workTestRev, 1)
+					return err
+				},
+				"work recover": func() error {
+					_, err := d.RecoverASMWork(ctx, run)
+					return err
+				},
+				"work retire": func() error {
+					_, err := d.RetireStaleASMWork(ctx, run, workTestRev)
+					return err
 				},
 				"candidate record": func() error {
 					return d.WithASMRun(ctx, run, func(tx *ASMRunTx) error {
@@ -350,6 +372,84 @@ func TestASMObservationHoldsTheRunAgainstFailASMRun(t *testing.T) {
 	}
 }
 
+// The coverage twin of TestASMObservationHoldsTheRunAgainstFailASMRun: a coverage write's run lock (FOR SHARE) holds
+// FailASMRun off between its status check and its commit. A key-share lock would let the run fail under the write.
+func TestASMCoverageHoldsTheRunAgainstFailASMRun(t *testing.T) {
+	d, run := coverageTestRun(t, "asmcovfail")
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if err := lockASMCoverageRun(ctx, tx, run); err != nil {
+		t.Fatal(err)
+	}
+	failed := make(chan error, 1)
+	go func() {
+		_, err := d.FailASMRun(ctx, run, "agent_error")
+		failed <- err
+	}()
+	if !asmBlocked(failed, 300*time.Millisecond) {
+		t.Fatal("FailASMRun ended the run while a coverage write held it after its status check")
+	}
+	if _, err := recordASMCoverage(ctx, tx, run, asmEndedCoverage("held.example.test")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-failed; err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RecordASMCoverage(ctx, run, asmEndedCoverage("after.example.test")); !errors.Is(err, ErrASMRunNotRunning) {
+		t.Errorf("after the run failed: %v, want ErrASMRunNotRunning", err)
+	}
+	if n := coverageRows(t, d, run); n != 1 {
+		t.Errorf("%d coverage rows, want the one write that held the run", n)
+	}
+}
+
+// The work item twin: a plan or claim holds the run (lockASMWorkRun, FOR SHARE) against FailASMRun, so a late discovery
+// executor never plans or claims into a run that failed under it, and a write after the end is refused.
+func TestASMWorkHoldsTheRunAgainstFailASMRun(t *testing.T) {
+	d, sid, run := asmInvTestDB(t, "asmworkfail")
+	ctx := context.Background()
+	mustEnqueue(t, d, run, workTestRev, 0, 0, workTestDNS(2))
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if _, status, err := lockASMWorkRun(ctx, tx, run); err != nil || status != ASMRunRunning {
+		t.Fatalf("lock: %s %v", status, err)
+	}
+	failed := make(chan error, 1)
+	go func() {
+		_, err := d.FailASMRun(ctx, run, "finalize_failed")
+		failed <- err
+	}()
+	if !asmBlocked(failed, 300*time.Millisecond) {
+		t.Fatal("FailASMRun ended the run while a work write held it after its status check")
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-failed; err != nil {
+		t.Fatal(err)
+	}
+	before := asmEndedDigest(t, d, sid)
+	if _, err := d.EnqueueASMWork(ctx, run, workTestRev, 0, 0, workTestDNS(4)); !errors.Is(err, ErrASMRunNotRunning) {
+		t.Errorf("enqueue after the run failed: %v, want ErrASMRunNotRunning", err)
+	}
+	if _, err := d.ClaimASMWork(ctx, run, workTestRev, 1); !errors.Is(err, ErrASMRunNotRunning) {
+		t.Errorf("claim after the run failed: %v, want ErrASMRunNotRunning", err)
+	}
+	if after := asmEndedDigest(t, d, sid); fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Errorf("work rows changed after the run failed: %v -> %v", before, after)
+	}
+}
+
 // The race with finalize, the other side: a write that holds the run row first commits before finalize can lock it, and
 // finalize (which reads the run's rows in its transaction, as the projection of #609 does) sees it.
 func TestASMObservationBeforeFinalizeIsIncluded(t *testing.T) {
@@ -400,6 +500,9 @@ func TestASMObservationBeforeFinalizeIsIncluded(t *testing.T) {
 // Many writers race finalize. Finalize reads the run's rows in its transaction and records them in its artifact
 // (summary.md) and counters. Every write either succeeded and is in what finalize read, or was refused with
 // ErrASMRunNotRunning; the stored rows are exactly finalize's, before and after.
+// asmRaceMaxWrites bounds each racing writer, so a write that is never refused fails the test instead of hanging it.
+const asmRaceMaxWrites = 2000
+
 func TestASMDurableWritesRacingFinalize(t *testing.T) {
 	d, sid, run := asmInvTestDB(t, "asmrace")
 	ctx := context.Background()
@@ -419,6 +522,12 @@ func TestASMDurableWritesRacingFinalize(t *testing.T) {
 			defer wg.Done()
 			<-start
 			for i := 0; ; i++ {
+				if i == asmRaceMaxWrites {
+					mu.Lock()
+					badErrs = append(badErrs, fmt.Errorf("writer %d was never refused in %d writes", w, i))
+					mu.Unlock()
+					return
+				}
 				host := fmt.Sprintf("w%d-%d.example.test", w, i)
 				var err error
 				cov := i%2 == 1

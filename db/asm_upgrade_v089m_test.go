@@ -572,6 +572,21 @@ func TestUpgradeV089mLiveWritesAfterUpgradeKeepTheEpochAndReplay(t *testing.T) {
 	}
 	requireV089mUnchanged(t, "the refused writes to the complete run", before, v089mDigests(t, d.DB))
 
+	// The replay contract over the full recorded set (both sources, asset- and endpoint-keyed kinds), as a redelivery
+	// while the run was still running: each is a replay that writes nothing, and a different value from the same source
+	// for the same fact is refused rather than written over.
+	asmWhileRunning(t, d, h.durable, func() {
+		for _, o := range h.durableObs {
+			if res, err := d.RecordASMObservation(ctx, o); err != nil || !res.Replay {
+				t.Errorf("redelivery of %s/%s: %+v %v, want a replay", o.Source, o.Kind, res, err)
+			}
+		}
+		if _, err := d.RecordASMObservation(ctx, changed); !errors.Is(err, ErrASMObservationConflict) {
+			t.Errorf("a different value of the same source and fact: %v, want ErrASMObservationConflict", err)
+		}
+	})
+	requireV089mUnchanged(t, "the redelivery of the recorded observations", before, v089mDigests(t, d.DB))
+
 	// The run v0.8.9m left running (crashed) is still running: a redelivery of what it recorded is a replay that writes
 	// nothing, and a different value from the same source for the same fact is refused rather than written over.
 	cut := asmTestObservation(h.sid, h.crashed, "api.example.com", v089mCrashed.Add(time.Minute))

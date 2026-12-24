@@ -19,7 +19,12 @@ import (
 //   - Transitions. Every change is an asm transition (Claim, Settle, Interrupt, Skip, Truncate) applied to the stored
 //     item, and the UPDATE repeats the state and attempt it read in its WHERE clause, so the database and the asm model
 //     cannot disagree and a lost race changes nothing.
-//   - Concurrency. Lock order: the run row (FOR KEY SHARE), then the per-run advisory lock (asmWorkLockClass, run id),
+//   - Only a running run is planned, claimed, recovered or retired (#386, owner decision 5 of 2026-12-24): the status
+//     is read under the run row lock of the write's transaction (FOR SHARE, which conflicts with finalize's FOR UPDATE
+//     and with the UPDATE of FailASMRun), so such a write racing the run's end is either part of the run or refused
+//     with ErrASMRunNotRunning. SettleASMWork and SkipASMWork are the exception: a worker may close its own claim after
+//     the run stopped, the fence decides.
+//   - Concurrency. Lock order: the run row (FOR SHARE), then the per-run advisory lock (asmWorkLockClass, run id),
 //     then the item rows. The advisory lock serializes the writers of one run: two claimers get disjoint items in the
 //     deterministic claim order, and the cap is exact.
 //   - Claim fence. A claim returns the item with its attempt number (its generation); SettleASMWork must name it. After
@@ -60,12 +65,12 @@ func asmWorkCap(c int) int {
 	return c
 }
 
-// lockASMWorkRun locks the run row FOR KEY SHARE and then the per-run advisory lock, and returns the run's schedule and
+// lockASMWorkRun locks the run row FOR SHARE and then the per-run advisory lock, and returns the run's schedule and
 // status. ErrASMNotFound when the run does not exist.
 func lockASMWorkRun(ctx context.Context, tx *sql.Tx, runID int64) (int64, string, error) {
 	var sid int64
 	var status string
-	err := tx.QueryRowContext(ctx, `SELECT schedule_id, status FROM asm_runs WHERE id=$1 FOR KEY SHARE`, runID).Scan(&sid, &status)
+	err := tx.QueryRowContext(ctx, `SELECT schedule_id, status FROM asm_runs WHERE id=$1 FOR SHARE`, runID).Scan(&sid, &status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, "", ErrASMNotFound
 	}
@@ -374,6 +379,7 @@ func (d *DB) changeASMWork(ctx context.Context, runID int64, itemID string, f fu
 // RecoverASMWork interrupts every running item of the run (asm.DurableWorkItem.Interrupt: planned again while attempts
 // remain, failed otherwise) and returns how many it changed. Call it when the run is resumed after a restart, before
 // claiming: no worker of the old process holds a claim any more, and one that still tries to settle is fenced.
+// ErrASMRunNotRunning when the run is not running.
 func (d *DB) RecoverASMWork(ctx context.Context, runID int64) (int, error) {
 	return d.closeASMWork(ctx, runID, string(asm.WorkRunning), nil, func(w asm.DurableWorkItem) (asm.DurableWorkItem, error) {
 		return w.Interrupt()
@@ -383,6 +389,7 @@ func (d *DB) RecoverASMWork(ctx context.Context, runID int64) (int, error) {
 // RetireStaleASMWork closes the planned items of the run that were planned under another revision than rev as
 // skipped, not_run, STALE_REVISION (they were never claimable under rev) and returns how many it changed. Items of rev
 // and items in any other state are not touched; done items of the old revision stay as history.
+// ErrASMRunNotRunning when the run is not running.
 func (d *DB) RetireStaleASMWork(ctx context.Context, runID int64, rev asm.WorkRevision) (int, error) {
 	if !rev.Valid() {
 		return 0, asm.ErrWorkInvalid
@@ -399,8 +406,12 @@ func (d *DB) closeASMWork(ctx context.Context, runID int64, state string, notRev
 		return 0, err
 	}
 	defer tx.Rollback() //nolint:errcheck
-	if _, _, err := lockASMWorkRun(ctx, tx, runID); err != nil {
+	_, status, err := lockASMWorkRun(ctx, tx, runID)
+	if err != nil {
 		return 0, err
+	}
+	if status != ASMRunRunning {
+		return 0, fmt.Errorf("%w (run %d is %s)", ErrASMRunNotRunning, runID, status)
 	}
 	q := `SELECT ` + asmWorkCols + ` FROM asm_discovery_work WHERE run_id=$1 AND state=$2`
 	args := []any{runID, state}

@@ -48,6 +48,12 @@ func TestASMFinishRunRefusesRacingDurableWrites(t *testing.T) {
 			defer wg.Done()
 			<-start
 			for i := 0; ; i++ {
+				if i == 2000 { // bounded: a write that is never refused fails the test instead of hanging it
+					mu.Lock()
+					otherErr = append(otherErr, fmt.Errorf("writer %d was never refused in %d writes", w, i))
+					mu.Unlock()
+					return
+				}
 				host := fmt.Sprintf("race%d-%d.asm-t.example", w, i)
 				var err error
 				if i%2 == 0 {
