@@ -178,10 +178,11 @@ func TestASMSwitchGapsCurrentMismatch(t *testing.T) {
 
 	t.Run("candidates", func(t *testing.T) {
 		// Both paths: the guard classifies the host as a candidate, ownership unverified, not third-party (it is under the
-		// seed domain), so assets.json carries it and changes.json lists it as new.
+		// seed domain), so assets.json carries it; changes.json does not list it as new (owner decision Q-C, variant B, on
+		// #386 of 2026-12-24: a candidate never produces new_assets; before it, it did).
 		for name, r := range map[string]asm.Result{"legacy": first.legacy, "durable": first.durable} {
 			c, ok := asmSwitchFind(r.Assets, "cand.example.test")
-			if !ok || c.Ownership != asm.OwnershipUnverified || c.ThirdParty || !slices.Contains(r.Changes.NewAssets, "cand.example.test") {
+			if !ok || c.Ownership != asm.OwnershipUnverified || c.ThirdParty || slices.Contains(r.Changes.NewAssets, "cand.example.test") {
 				t.Errorf("%s: candidate %+v (found %v), new_assets %v", name, c, ok, r.Changes.NewAssets)
 			}
 		}
