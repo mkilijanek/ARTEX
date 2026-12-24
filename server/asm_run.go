@@ -677,7 +677,7 @@ func (s *Server) finishASMRun(ctx context.Context, run *db.ASMRun, taskID string
 			_, _ = pg.FailASMRun(ctx, run.ID, "agent_error")
 		} else if _, ferr := s.asmFinalize(ctx, ses, end); ferr != nil {
 			log.Printf("[asm] run=%d finalize: %v", run.ID, ferr)
-			reason := "finalize_failed"
+			reason := asmStopFinalizeFailed
 			if errors.Is(ferr, errASMProjectionUnavailable) {
 				reason = asmStopProjectionUnavailable
 			}
@@ -707,8 +707,7 @@ func (s *Server) asmAfterRun(ctx context.Context, run *db.ASMRun, taskID string)
 			}
 		}
 	}
-	noProjection := run.Status == db.ASMRunFailed && run.StopReason == asmStopProjectionUnavailable
-	if err := s.asmFlushFiles(ctx, run.ID, !noProjection); err != nil {
+	if err := s.asmFlushFiles(ctx, run.ID, !asmNoBufferAssets(run)); err != nil {
 		log.Printf("[asm] run=%d actions.log: %v", run.ID, err)
 	}
 	if run.Status == db.ASMRunFailed {
@@ -1064,6 +1063,18 @@ var errASMProjectionUnavailable = errors.New("the run's durable inventory cannot
 
 // asmStopProjectionUnavailable is the stop reason of a run failed because its projection could not be built.
 const asmStopProjectionUnavailable = "projection_unavailable"
+
+// asmStopFinalizeFailed is the stop reason of a run whose finalize failed for another reason (a listing or candidate
+// write, an artifact over its cap, the commit): its transaction was rolled back, so the run has no projected assets.json.
+const asmStopFinalizeFailed = "finalize_failed"
+
+// asmNoBufferAssets reports whether run must get no assets.json from its buffer: a run failed by its finalize, after the
+// producer switch (#386). The projection is the producer of assets.json; the finalize that would have written it did not
+// commit, and the buffer's copy is not stated in its place. Every other failed run (interrupted, agent error, a model or
+// window failure before the finalize) keeps the buffer's assets.json as before.
+func asmNoBufferAssets(run *db.ASMRun) bool {
+	return run.Status == db.ASMRunFailed && (run.StopReason == asmStopProjectionUnavailable || run.StopReason == asmStopFinalizeFailed)
+}
 
 // asmProjectionMissing lists what the buffer observed of an owned asset that the projection lacks: the asset itself, or
 // one of its open ports. The durable rows are written in the same unit as the buffer (asm_observe.go), so a gap means

@@ -22,7 +22,8 @@ All notable changes to this project are documented in this file. The format is b
   lack an owned asset or open port the run observed,
   is not complete: stop reason `observation_missing`, nothing removed, closed or resolved, never a baseline. When the
   stored rows cannot be read at all, the finalize stores nothing; the model's `asm_finish_run` is refused, and the
-  runner fails the run with stop reason `projection_unavailable`, without `assets.json` or `changes.json`.
+  runner fails the run with stop reason `projection_unavailable`, without `assets.json` or `changes.json`. A finalize
+  that fails for another reason ends the run `finalize_failed`, also without an `assets.json` from the buffer.
 - A resolution with more addresses of one family than an observation holds (32, or the 1,024-byte cap of the fields)
   is stored truncated, with a validated `omitted` count, instead of failing the write (owner decision D3-a on #386).
   Deduplicated first; the baseline's addresses that are still in the answer are kept first, then address order; the

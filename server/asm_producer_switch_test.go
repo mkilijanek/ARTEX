@@ -322,3 +322,55 @@ func TestASMFinalizeFailsClosedWithoutAProjection(t *testing.T) {
 		t.Errorf("findings.json of the failed run: %v", err)
 	}
 }
+
+// A finalize that fails for a reason other than the projection (here its transaction is aborted after the projection
+// was read, as a failed write or commit leaves it) rolls back; the runner fails the run finalize_failed, and neither the
+// runner's flush nor the salvage writes the buffer's assets.json in place of the projection that was never committed
+// (#386, review S1). Another failed run (agent_error, before any finalize) keeps the buffer's copy, as before.
+func TestASMFinalizeFailedRunHasNoBufferAssets(t *testing.T) {
+	a := newASMSwitchFixture(t)
+	ctx, pg := context.Background(), a.s.m.pg
+	a.asmSwitchScan(a.ctx)
+	a.s.asmRT().projectTx = func(t *db.ASMRunTx) (asmProjection, error) {
+		p, err := asmProjectFrom(asmProjectionReader{observations: t.RunObservations, candidates: t.RunCandidates, listed: t.RunListed})
+		if err != nil {
+			return p, err
+		}
+		_ = t.SetCounters([]byte("{")) // invalid jsonb: the transaction is aborted, every later write fails
+		return p, nil
+	}
+	run := a.reload(&db.ASMRun{ID: a.run})
+	a.s.finishASMRun(ctx, run, "", ctx, ctx, "", "")
+	run = a.reload(run)
+	if run.Status != db.ASMRunFailed || run.StopReason != asmStopFinalizeFailed {
+		t.Fatalf("run %s stop %q, want failed %s", run.Status, run.StopReason, asmStopFinalizeFailed)
+	}
+	if _, err := pg.GetASMRunArtifact(ctx, run.ID, "assets.json"); !errors.Is(err, db.ErrASMNotFound) {
+		t.Errorf("a run whose finalize failed has an assets.json (%v)", err)
+	}
+	if _, err := pg.GetASMRunArtifact(ctx, run.ID, "changes.json"); !errors.Is(err, db.ErrASMNotFound) {
+		t.Errorf("a failed run has a changes.json (%v)", err)
+	}
+	sum, err := pg.GetASMRunArtifact(ctx, run.ID, "summary.md")
+	if err != nil || !strings.Contains(string(sum.Content), "There is no assets.json") || !strings.Contains(string(sum.Content), "finishing the run failed") {
+		t.Errorf("summary.md (%v):\n%s", err, sum.Content)
+	}
+	if _, err := pg.GetASMRunArtifact(ctx, run.ID, "findings.json"); err != nil {
+		t.Errorf("findings.json of the failed run: %v", err)
+	}
+	// The salvage again (a restart) still writes none.
+	if err := a.s.asmSalvageArtifacts(ctx, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.GetASMRunArtifact(ctx, run.ID, "assets.json"); !errors.Is(err, db.ErrASMNotFound) {
+		t.Errorf("the salvage wrote an assets.json for a finalize_failed run (%v)", err)
+	}
+	for stop, want := range map[string]bool{asmStopProjectionUnavailable: true, asmStopFinalizeFailed: true, "agent_error": false, "interrupted": false} {
+		if got := asmNoBufferAssets(&db.ASMRun{Status: db.ASMRunFailed, StopReason: stop}); got != want {
+			t.Errorf("asmNoBufferAssets(failed %s) = %v, want %v", stop, got, want)
+		}
+	}
+	if asmNoBufferAssets(&db.ASMRun{Status: db.ASMRunPartial, StopReason: asmStopFinalizeFailed}) {
+		t.Error("a run that is not failed is refused its assets.json")
+	}
+}

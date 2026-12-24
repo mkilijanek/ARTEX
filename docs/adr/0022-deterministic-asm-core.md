@@ -310,7 +310,9 @@ buffer. `assets.json` is still `asm.Diff(baseline, current).Assets`; only the cu
   counterpart in the projection (`asmProjectionMissing`: a write cut by the run's end). Such a run removes, closes and
   resolves nothing and is never a baseline. A projection that cannot be read rolls the finalize back: the model's
   `asm_finish_run` is refused, and the runner fails the run with stop reason `projection_unavailable`; that run gets no
-  `assets.json` (neither the buffer's copy nor a partial one) and no `changes.json`.
+  `assets.json` (neither the buffer's copy nor a partial one) and no `changes.json`. The same holds for a finalize that
+  fails for another reason (a listing or candidate write, an artifact over its cap, the commit): the run is failed
+  `finalize_failed`, and neither the runner's flush nor the salvage writes the buffer's `assets.json` in its place.
 - **More addresses than an observation holds (owner decision D3-a on #386, 2026-12-24).** The limit stays at 32
   addresses of one family per `dns_a`/`dns_aaaa` observation, and the fields' 1,024-byte cap (fewer long IPv6
   addresses). A family that does not fit is stored truncated, with a validated `omitted` count (1..4,096; absent, as on
