@@ -30,8 +30,19 @@ All notable changes to this project are documented in this file. The format is b
   guard's cut to the first 64 entries is counted too. The run stays complete; the counter `addresses_truncated` and a
   `summary.md` line report the addresses left out. The host is passed to `asm.Diff` as `DiffOptions.TruncatedIPs` at
   finalize and at recovery: inventory reconciliation reads no omitted address as absent (no shadow IT, no possibly
-  decommissioned from it). A write that fails is still `observation_missing`. Observations without `omitted` (every
-  earlier one) are complete sets.
+  decommissioned from it; while any set is truncated no inventory address is possibly decommissioned, a conservative
+  rule until per-address accounting exists). A write that fails is still `observation_missing`. Observations without
+  `omitted` (every earlier one) are complete sets. The guard's 64-entry cut is kept: the selection is fully
+  deterministic only within it, and omitted addresses grant nothing (no classification, authorization or scope
+  change). A family the guard cut entirely is stored as an empty `addrs` with `omitted` ≥ 1 (an empty `addrs` is
+  refused otherwise): incompleteness only, never presence, absence, coverage or NXDOMAIN.
+- Projection divergence (known limitation, review B1, option B). The stored observations keep one value per tool,
+  endpoint and kind in a run, so a port that closed between two scans of a host in one run, or a service, TLS or HTTP
+  value that changed between two probes, keeps its first value in `assets.json`. Such a run is now partial with stop
+  reason `projection_divergence` (counter `projection_divergences`, the keys listed in `summary.md`): it removes,
+  closes and resolves nothing and is never a baseline. Values not retained, a cut TLS sweep, conflicting sources,
+  address sets, candidates and listed IP literals raise no divergence. A recovered run cannot be checked (no buffer)
+  and is partial anyway. Exact parity (durable ordered observations) is #614.
 - Downgrade: a complete run's `assets.json` now carries `not_retained` (and `conflicts` when sources disagree). v0.8.9m
   and earlier refuse such a file as a baseline, so each of their runs ends failed `baseline_unreadable` while the newest
   complete run is one written by this release. Nothing resets a baseline automatically. The way back is the

@@ -393,3 +393,88 @@ func TestASMTruncatedResolutionPastTheGuardCut(t *testing.T) {
 		t.Errorf("finalize's diff got TruncatedIPs %v, want [[big.example.test]]", got)
 	}
 }
+
+// D3-a.2 (owner decision of 2026-12-24): a family the guard cut entirely is stored as an empty addrs with its count, so
+// the host is named truncated. That observation states incompleteness only: it makes nothing present, and it is no
+// absence, no coverage and no NXDOMAIN.
+func TestASMCutFamilyIsIncompletenessOnly(t *testing.T) {
+	asset := db.ASMAssetInput{Host: "big.example.test", Ownership: asm.OwnershipOwned}
+	obs, omitted := asmResolutionObservations(asset, asmTruncAddrs(t, asmTruncV4(1, 3)), [2]int{0, 4}, nil)
+	if len(obs) != 2 || omitted != 4 || obs[1].Kind != "dns_aaaa" || len(obs[1].Fields["addrs"].([]string)) != 0 || obs[1].Fields["omitted"] != 4 {
+		t.Fatalf("observations %v (omitted %d): want the IPv4 set and an empty dns_aaaa with omitted 4", obs, omitted)
+	}
+	if _, ok := obs[0].Fields["omitted"]; ok {
+		t.Errorf("the IPv4 set is complete: %v", obs[0].Fields)
+	}
+
+	// The projection: an empty set alone makes no asset; next to another observation it only names the asset truncated.
+	at := time.Date(2026, 12, 24, 3, 0, 0, 0, time.UTC)
+	row := func(host, kind string, fields map[string]any) db.ASMRunObservation {
+		return db.ASMRunObservation{Host: host, Ownership: asm.OwnershipOwned, Kind: kind, Basis: "observed", Source: "asm_record_asset", Fields: fields, ObservedAt: at}
+	}
+	p := asmProject([]db.ASMRunObservation{
+		row("only.example.test", "dns_aaaa", map[string]any{"addrs": []any{}, "omitted": float64(3)}),
+		row("big.example.test", "dns_a", map[string]any{"addrs": []any{"192.0.2.1"}}),
+		row("big.example.test", "dns_aaaa", map[string]any{"addrs": []any{}, "omitted": float64(3)}),
+	})
+	if len(p.Assets) != 1 || p.Assets[0].Host != "big.example.test" || !slices.Equal(p.Assets[0].IPs, []string{"192.0.2.1"}) {
+		t.Errorf("projected assets %+v: want big only, with its IPv4 address (an empty set is no presence)", p.Assets)
+	}
+	if !slices.Equal(p.TruncatedIPs, []string{"big.example.test"}) {
+		t.Errorf("TruncatedIPs %v, want [big.example.test]", p.TruncatedIPs)
+	}
+}
+
+// End to end: 30 IPv4 addresses repeated past the guard's 64-entry cut, then 3 IPv6 ones the guard cuts entirely. The run
+// stores the complete IPv4 set and an empty IPv6 set with omitted 3, is complete, and names big truncated. The resolution's
+// coverage is the guard's (dns_resolve ok, never empty: no NXDOMAIN), the empty set adds no entry, and a second identical
+// run neither misses nor removes nor announces big.
+func TestASMCutFamilyEndToEnd(t *testing.T) {
+	x := newASMTruncFixture(t)
+	v4 := asmTruncV4(81, 110)
+	answer := slices.Concat(v4, v4, v4[:4], []string{"2001:db8:1::1", "2001:db8:1::2", "2001:db8:1::3"}) // 64 IPv4 entries, then IPv6
+	x.answer(answer)
+	x.scan(x.ctx)
+	if fin := x.mustOK(x.ctx, "asm_finish_run", `{"summary":"cut family"}`); fin["status"] != "complete" {
+		t.Fatalf("finish: %v, want complete", fin)
+	}
+	run1 := x.reload(&db.ASMRun{ID: x.run})
+	st := x.stored(run1.ID)
+	a6, _ := st["dns_aaaa"]["addrs"].([]any)
+	if _, om4 := st["dns_a"]["omitted"]; om4 || len(a6) != 0 || st["dns_aaaa"]["omitted"] != float64(3) {
+		t.Fatalf("stored %v: want the complete IPv4 set and an empty IPv6 set with omitted 3", st)
+	}
+	if got := x.truncatedSeen(run1.ID); !reflect.DeepEqual(got, [][]string{{"big.example.test"}}) {
+		t.Errorf("finalize's diff got TruncatedIPs %v", got)
+	}
+	if ips := asmTruncIPs(t, x.asmActive, run1.ID); !slices.Equal(ips, v4) {
+		t.Errorf("ips %v, want the IPv4 set only", ips)
+	}
+	m, err := x.s.m.pg.ASMRunCoverage(context.Background(), run1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cov []string
+	for _, e := range m.Entries {
+		if e.Target == "big.example.test" {
+			cov = append(cov, e.Check+"="+string(e.Outcome))
+		}
+	}
+	if !slices.Equal(cov, []string{asm.CheckDNS + "=" + string(asm.CoverageOK)}) {
+		t.Errorf("coverage of big %v: want the guard's dns_resolve ok only", cov)
+	}
+
+	x.clock.set(x.clock.Now().Add(7 * 24 * time.Hour))
+	x.window = x.clock.Now().Add(3 * time.Hour)
+	ctx2, run2 := x.asmFixture.run()
+	x.scan(ctx2)
+	if fin := x.mustOK(ctx2, "asm_finish_run", `{"summary":"again"}`); fin["status"] != "complete" {
+		t.Fatalf("finish run 2: %v", fin)
+	}
+	big, _ := asmSwitchFind(asmAssetsOf(t, x.asmActive, run2.ID), "big.example.test")
+	ch := asmChangesOf(t, x.asmActive, run2.ID)
+	if big.MissedRuns != 0 || slices.Contains(ch.NewAssets, "big.example.test") || slices.Contains(ch.RemovedAssets, "big.example.test") ||
+		slices.ContainsFunc(ch.PendingRemoval, func(p asm.PendingRemoval) bool { return p.Asset == "big.example.test" }) {
+		t.Errorf("run 2 big %+v, changes %+v: want present, no miss, not new, not removed or pending", big, ch)
+	}
+}

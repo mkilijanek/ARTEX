@@ -932,6 +932,14 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 			log.Printf("[asm] run=%d the durable model lacks %d observed facts of the buffer (first: %s); the run is not complete (%s)",
 				ses.run.ID, len(missing), missing[0], asmObservationMissing)
 		}
+		// What the run last observed that the projection states otherwise (asm_divergence.go, review B1): detection only,
+		// assets.json stays the projection's.
+		diverged := asmProjectionDivergence(present, proj.Assets)
+		if len(diverged) > 0 {
+			log.Printf("[asm] run=%d the projection diverges from the run's last observations in %d values (first: %s); the run is not complete (%s)",
+				ses.run.ID, len(diverged), diverged[0], asmProjectionDivergenceStop)
+			c[asmCtrProjectionDivergences] = int64(len(diverged))
+		}
 		complete, stop := false, ""
 		gate := s.asmDiscoveryGate(ctx, ses, c)
 		switch {
@@ -951,6 +959,8 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 			stop = asm.CoverageMissing // a coverage attempt was not stored (#378): the manifest is incomplete
 		case c[asmObservationWriteFailures] > 0 || len(missing) > 0:
 			stop = asmObservationMissing // an observation was not stored (#386): the projection is incomplete
+		case len(diverged) > 0:
+			stop = asmProjectionDivergenceStop // the projection keeps a value the run later observed otherwise (B1)
 		default:
 			complete = true
 		}
@@ -1013,7 +1023,8 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 		if cov.File != nil {
 			files["coverage.json"] = cov.File
 		}
-		files["summary.md"] = []byte(asmSummary(ses, status, stop, now, hasBase, r, c, asmClean(end.narrative, asmNarrativeMaxBytes), cov))
+		files["summary.md"] = []byte(asmSummary(ses, status, stop, now, hasBase, r, c, asmClean(end.narrative, asmNarrativeMaxBytes), cov) +
+			asmSummaryDivergence(diverged))
 		for _, name := range []string{"assets.json", "findings.json", "changes.json", "coverage.json", "summary.md", "actions.log"} {
 			content, ok := files[name]
 			if !ok {

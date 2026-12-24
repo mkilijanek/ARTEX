@@ -347,13 +347,37 @@ buffer. `assets.json` is still `asm.Diff(baseline, current).Assets`; only the cu
   `observation_missing`. An omitted address is not absent: the projection names the host in
   `asm.DiffOptions.TruncatedIPs`, at finalize and at recovery, and the inventory reconciliation then does not call the
   host shadow IT when no stored address matches, nor any inventory IP address possibly decommissioned while a set is
-  truncated (any family, so a true decommissioning of an address is not reported in such a run); a match through a
-  stored address is kept. Scope classification and authorization are unchanged. Nothing else in Diff reads IP sets, and
-  the server passes no inventory to Diff yet, so today the visible effect is the counter, the summary line and the run
-  staying complete. Limits: the baseline preference and the order independence hold within the guard's first 64
-  entries, which follow the resolver's order (open question on #386); a family the guard cut entirely has no
-  observation to carry the count. A v0.8.9m `assets.json` with more than 32 addresses of a family is still a usable
-  baseline; the legacy import rejects that one fact.
+  truncated (any family, so a true decommissioning of an address is not reported in such a run: deliberately
+  conservative until per-address incompleteness accounting exists, owner decision D3-a.3); a match through a stored
+  address is kept. Nothing else in Diff reads IP sets, and the server passes no inventory to Diff yet, so today the
+  visible effect is the counter, the summary line and the run staying complete. A v0.8.9m `assets.json` with more than
+  32 addresses of a family is still a usable baseline; the legacy import rejects that one fact.
+  - *The guard's cut (D3-a.1).* The guard keeps its cut of a resolution to the first 64 entries, in the resolver's
+    order, and classifies only those. The address selection above is fully deterministic only within that limit: for a
+    longer answer the resolver's order decides which addresses reach it. Omitted addresses grant nothing: scope
+    classification, authorization and the scope are unchanged. Any reordering of deduplication, sorting and
+    classification needs its own security review after the release.
+  - *A family cut entirely (D3-a.2).* When the guard's cut leaves no address of a family, the observation of that family
+    has an empty `addrs` with `omitted` (at least 1; an empty `addrs` without it, or with 0, is refused). It states that
+    the family is incomplete, nothing else: it makes no asset present (the projection skips it except to name the host
+    in `TruncatedIPs`), it is no absence (no miss, no removal), no coverage entry or credit (the resolution's
+    `dns_resolve` stays the guard's) and no NXDOMAIN.
+- **Projection divergence (review B1, owner decision of 2026-12-24: option B for v0.9.0m).** The durable model keeps
+  one observation per run, source, subject and kind: a later probe of the same endpoint by the same tool in one run is
+  a conflict and is not stored, and a port a later scan found closed leaves no row. The projection so keeps the run's
+  first value where the buffer keeps its last: a port that closed between two scans of a host stays open in
+  `assets.json`, and a service, TLS or HTTP value that changed between two probes keeps its first value. A finalize
+  detects it (`asmProjectionDivergence`): for the owned assets in both, a port open in the projection that the buffer no
+  longer has, a different service name, TLS fingerprint, `not_after` or protocol sweep, or HTTP status, makes the run
+  partial with stop reason `projection_divergence`; the counter `projection_divergences` counts the keys and
+  `summary.md` lists them. Like `observation_missing`, such a run removes, closes and resolves nothing and is never a
+  baseline. The buffer only detects: `assets.json` and `changes.json` stay Diff over the projection, evidence and
+  provenance are untouched. Not compared, explicitly: the values not retained (`asmProjectionAccepted`), the
+  protocols and ciphers of a cut sweep, a field withheld by a conflict marker, `ips` (truncation, conflicts),
+  candidates, owned IP literals only listed, and what the projection lacks (that is `observation_missing`). A recovered
+  run has no buffer, so nothing is compared there; it is partial (interrupted) anyway. Limitation: the projected
+  `assets.json` of such a run still lists the first value; exact parity needs durable ordered observations (option A),
+  tracked as P1 in #614 with a schema design review before implementation.
 - **Parity stays a regression.** `TestASMProjectionParityWithLegacyProducer` and `TestASMSwitchGapsCurrentMismatch`
   keep comparing Diff over the buffer with Diff over the projection: the buffer is still filled by the same tools,
   and any difference outside `asmProjectionAccepted` is an undecided change of `assets.json`.

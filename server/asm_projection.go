@@ -318,7 +318,17 @@ func asmProject(obs []db.ASMRunObservation, cands ...db.ASMRunCandidate) asmProj
 	}
 	byHost := map[string]*assetAcc{}
 	var order []string
+	// cutOnly: hosts with a dns_a or dns_aaaa observation whose every address was left out (an empty addrs with omitted,
+	// owner decision D3-a.2). Such an observation makes nothing present: it only names an asset that other observations
+	// make present as truncated.
+	cutOnly := map[string]bool{}
 	for _, o := range obs {
+		if (o.Kind == "dns_a" || o.Kind == "dns_aaaa") && len(asmFieldStrings(o.Fields["addrs"])) == 0 {
+			if asmFieldPositive(o.Fields["omitted"]) {
+				cutOnly[o.Host] = true
+			}
+			continue
+		}
 		acc := byHost[o.Host]
 		if acc == nil {
 			acc = &assetAcc{a: asm.Asset{Host: o.Host, Ownership: o.Ownership, ThirdParty: o.ThirdParty,
@@ -485,7 +495,7 @@ func asmProject(obs []db.ASMRunObservation, cands ...db.ASMRunCandidate) asmProj
 			acc.a.NotRetained = append(acc.a.NotRetained, asm.NotRetainedIssuer)
 		}
 		out.Assets = append(out.Assets, acc.a)
-		if acc.truncated {
+		if acc.truncated || cutOnly[h] {
 			out.TruncatedIPs = append(out.TruncatedIPs, acc.a.Key())
 		}
 	}

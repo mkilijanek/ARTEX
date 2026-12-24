@@ -187,9 +187,11 @@ func asmAddDelta(delta, extra asmCounters) asmCounters {
 // omitted is the number of addresses left out over both families, for the run's addresses_truncated counter; a
 // truncation is not a write failure.
 //
-// Limit: the guard keeps the first 64 addresses in the resolver's order, before this selection. For an answer longer
-// than that, which addresses arrive here, and so the baseline preference and the order independence, hold only within
-// what the guard kept (the open question on #386; changing the cut would change what the guard classifies).
+// Limit (owner decision D3-a.1 on #386): the guard keeps the first 64 entries in the resolver's order, before this
+// selection, and classifies only those. The selection is fully deterministic only within that limit: for a longer answer
+// the resolver's order decides which addresses arrive here. Omitted addresses grant nothing (no classification,
+// authorization or scope). A family the guard cut entirely is an observation with an empty addrs and its count
+// (D3-a.2).
 func asmResolutionObservations(asset db.ASMAssetInput, addrs []netip.Addr, cut [2]int, preferred func() map[netip.Addr]bool) (obs []db.ASMObservationInput, omitted int64) {
 	if _, ip, ok := asm.NormalizeHost(asset.Host); !ok || ip.IsValid() {
 		return nil, 0
@@ -216,7 +218,14 @@ func asmResolutionObservations(asset db.ASMAssetInput, addrs []netip.Addr, cut [
 		cut   int
 	}{{"dns_a", v4, cut[0]}, {"dns_aaaa", v6, cut[1]}} {
 		if len(f.addrs) == 0 {
-			continue // nothing to store: a family the guard cut entirely has no observation to carry the count
+			if f.cut > 0 {
+				// A family the guard cut entirely (owner decision D3-a.2): an empty addrs with the count, so the host is
+				// still named truncated. It states incompleteness only: never presence, absence, coverage or NXDOMAIN.
+				left := min(f.cut, db.ASMObservationMaxOmittedAddrs)
+				obs = append(obs, db.ASMObservationInput{Asset: asset, Kind: f.kind, Fields: map[string]any{"addrs": []string{}, "omitted": left}})
+				omitted += int64(f.cut)
+			}
+			continue
 		}
 		slices.SortFunc(f.addrs, netip.Addr.Compare)
 		kept := f.addrs
