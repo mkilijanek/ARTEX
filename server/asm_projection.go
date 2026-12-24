@@ -28,7 +28,9 @@ import (
 //	ports[].service                                 service (observed) of the endpoint, else service_hint (inferred)
 //	tls.fingerprint, tls.not_after, tls.protocols,  tls of the run (ciphers: the suite each accepted version
 //	tls.ciphers                                     negotiated, a fixed vocabulary, #386)
-//	http.status                                     http of the run
+//	http.status                                     final_status of the run's http (the final same-host hop); without it,
+//	                                                status when redirect_count is 0, else not retained (D1, #386)
+//	http.requested_status                           status of the run's http (the response to the requested URL)
 //	first_seen                                      the earliest observed_at of the run for the asset: the start of the
 //	                                                presence epoch when it is new to the baseline (Diff keeps the
 //	                                                baseline's otherwise); for an imported legacy run the asset row's
@@ -164,8 +166,10 @@ var asmProjectionFields = map[string]asmProjectedField{
 	// #561: Diff compares fingerprint, issuer and not_after only; TLS findings come from the inspection's own output).
 	"tls.protocols": {class: asmFieldDescriptive, merge: asmMergeNewest},
 	"tls.ciphers":   {class: asmFieldDescriptive, merge: asmMergeNewest},
-	// http.status: display-only; no Diff rule, finding or view decides anything from it.
-	"http.status": {class: asmFieldDescriptive, merge: asmMergeNewest},
+	// http.status (the final same-host hop) and http.requested_status (the requested URL's response): display-only; no
+	// Diff rule, finding or view decides anything from them (owner decision D1 on #386, asmProjectHTTP).
+	"http.status":           {class: asmFieldDescriptive, merge: asmMergeNewest},
+	"http.requested_status": {class: asmFieldDescriptive, merge: asmMergeNewest},
 	// conflicts is the marker of this table's asmMergeConflict fields.
 	"conflicts": {class: asmFieldLifecycle, merge: asmMergeMarker},
 	// not_retained marks the fields the model never holds (ports[].version, tls.issuer): Diff reports no change of a
@@ -315,6 +319,9 @@ func asmProject(obs []db.ASMRunObservation, cands ...db.ASMRunCandidate) asmProj
 		imported bool
 		// truncated: a dns_a or dns_aaaa observation left addresses out (its omitted field, owner decision D3-a on #386).
 		truncated bool
+		// httpFinalUnknown: the projected http observation followed a redirect and holds no final_status (an observation
+		// written before owner decision D1 on #386): its http.status is not retained, never the root's.
+		httpFinalUnknown bool
 	}
 	newer := func(at time.Time, key, src string, curAt time.Time, curKey, curSrc string) bool {
 		return at.After(curAt) || (at.Equal(curAt) && (curKey == "" || key < curKey || (key == curKey && src < curSrc)))
@@ -433,8 +440,9 @@ func asmProject(obs []db.ASMRunObservation, cands ...db.ASMRunCandidate) asmProj
 			if !newer(o.ObservedAt, o.EndpointKey, o.Source, acc.httpAt, acc.httpK, acc.httpS) {
 				continue
 			}
-			st, _ := o.Fields["status"].(float64)
-			acc.a.HTTP, acc.httpAt, acc.httpK, acc.httpS = &asm.HTTPInfo{Status: int(st)}, o.ObservedAt, o.EndpointKey, o.Source
+			h, finalKnown := asmProjectHTTP(o.Fields)
+			acc.a.HTTP, acc.httpAt, acc.httpK, acc.httpS = h, o.ObservedAt, o.EndpointKey, o.Source
+			acc.httpFinalUnknown = !finalKnown
 		}
 	}
 	out := asmProjection{open: open}
@@ -497,6 +505,9 @@ func asmProject(obs []db.ASMRunObservation, cands ...db.ASMRunCandidate) asmProj
 		}
 		if len(acc.a.Ports) > 0 {
 			acc.a.NotRetained = append(acc.a.NotRetained, asm.NotRetainedVersion)
+		}
+		if acc.a.HTTP != nil && acc.httpFinalUnknown {
+			acc.a.NotRetained = append(acc.a.NotRetained, asm.NotRetainedHTTPStatus)
 		}
 		if acc.a.TLS != nil {
 			acc.a.NotRetained = append(acc.a.NotRetained, asm.NotRetainedIssuer)
@@ -653,4 +664,23 @@ func asmFieldPositive(v any) bool {
 		return x > 0
 	}
 	return false
+}
+
+// asmProjectHTTP is the http of an http observation's fields (owner decision D1 on #386, 2026-12-25): status is the
+// final same-host hop (final_status; the meaning of the released assets.json), requested_status the response to the
+// requested URL (status). An observation without final_status (every one written before D1) holds the final status only
+// when it followed no redirect (redirect_count 0: the root is the final hop); otherwise the final status is unknown
+// (finalKnown false: the caller marks http.status not retained) and is never taken from the root.
+func asmProjectHTTP(f map[string]any) (h *asm.HTTPInfo, finalKnown bool) {
+	root, _ := f["status"].(float64)
+	h = &asm.HTTPInfo{RequestedStatus: int(root)}
+	switch final, ok := f["final_status"].(float64); {
+	case ok:
+		h.Status = int(final)
+	case !asmFieldPositive(f["redirect_count"]):
+		h.Status = int(root)
+	default:
+		return h, false
+	}
+	return h, true
 }

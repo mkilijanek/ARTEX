@@ -31,10 +31,11 @@ import (
 // What is detected, for owned assets:
 //   - a value change (asmNoteConflict): a write refused as a conflict is compared with the observation stored under the
 //     same key (the same endpoint, kind and tool), on the material fields only (asmMaterialChange): the service name;
-//     the TLS fingerprint and not_after, and protocols and ciphers when both hold a complete sweep; the HTTP root
-//     status. Both sides are observations of one endpoint, so like is compared with like: the root response on both
-//     sides (not the buffer's final same-host hop), and no value of another endpoint, address or scheme. A repeat that
-//     differs only in its time or evidence reference is no divergence;
+//     the TLS fingerprint and not_after, and protocols and ciphers when both hold a complete sweep; the HTTP requested
+//     status (root with root) and final same-host status (final with final, when both rows hold one: a historical row
+//     without final_status never diverges). Both sides are observations of one endpoint, so like is compared with
+//     like, and no value of another endpoint, address or scheme. A repeat that differs only in its time or evidence
+//     reference is no divergence;
 //   - a port closure (asmRunBuf.divergedLocked): a port_open the run stored for an address whose last completed scan
 //     in the run found the port closed. Per address and port: a refused dial on one address of a round-robin host says
 //     nothing about another address.
@@ -121,7 +122,15 @@ func asmMaterialChange(kind string, stored, now map[string]any) []string {
 			out = append(out, "tls.protocols")
 		}
 	case "http":
+		// Like with like (owner decision D1 on #386): the requested URL's response with the requested URL's, the final
+		// same-host hop with the final hop. A final status the stored row does not hold (written before D1) is unknown,
+		// never a divergence.
 		if stored["status"] != cur["status"] {
+			out = append(out, "http.requested_status")
+		}
+		sf, sok := stored["final_status"]
+		cf, cok := cur["final_status"]
+		if sok && cok && sf != cf {
 			out = append(out, "http.status")
 		}
 	}

@@ -48,9 +48,13 @@ All notable changes to this project are documented in this file. The format is b
   divergence. A value that changes and changes back (X, Y, X) still counts (conservative), and a divergence that
   cannot be recorded counts as an observation write failure (`observation_missing`). A recovered run cannot be checked (no buffer) and is partial anyway. Exact parity (durable ordered
   observations) is #614.
-- Known difference, owner question on #386: a projected `assets.json` states as `http.status` the root response of the
-  URL the tool chose (a same-host redirect gives 301/302), where the buffer-era file stated the final same-host hop.
-- Downgrade: a complete run's `assets.json` now carries `not_retained` (and `conflicts` when sources disagree). v0.8.9m
+- `http.status` keeps its released meaning, the final same-host hop after redirects (owner decision D1 on #386). The
+  durable `http` observation gains an optional `final_status` (no migration; no redirect URL is stored), and
+  `assets.json` gains `http.requested_status`, the status of the requested URL itself. An observation written before
+  this release that followed a redirect has no final status: `http.status` is then omitted and marked `not_retained`,
+  never taken from the root. Divergence detection compares requested with requested and final with final.
+- Downgrade: a complete run's `assets.json` now carries `not_retained` (and `conflicts` when sources disagree, and
+  `http.requested_status`). v0.8.9m
   and earlier refuse such a file as a baseline, so each of their runs ends failed `baseline_unreadable` while the newest
   complete run is one written by this release. Nothing resets a baseline automatically. The way back is the
   pre-upgrade backup (database and `data/`), verified after the restore; a baseline rebuild without a backup is an

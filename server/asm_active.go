@@ -1324,7 +1324,7 @@ func (s *Server) asmHTTPFingerprintCall(ctx context.Context, host string, a asmH
 				headers[k] = asmStr(v, asmHeaderValueMax)
 			}
 		}
-		info := &asm.HTTPInfo{Status: own.Status, Title: own.Title, Server: headers["Server"], Headers: headers, Redirects: chain}
+		info := &asm.HTTPInfo{Status: own.Status, RequestedStatus: rootResp.Status, Title: own.Title, Server: headers["Server"], Headers: headers, Redirects: chain}
 		seen := s.asmRT().clock.Now().UTC()
 		var rec asm.Asset
 		err = s.asmUpdateAsset(ctx, ses, tg.host, func(as *asm.Asset) { as.HTTP = info; as.LastSeen = seen; rec = *as })
@@ -1335,7 +1335,7 @@ func (s *Server) asmHTTPFingerprintCall(ctx context.Context, host string, a asmH
 		if err != nil {
 			return nil, detail, nil, err
 		}
-		obsDelta := s.asmRecordObservations(ctx, ses, "asm_http_fingerprint", seen, asmHTTPObservation(asmObsAsset(rec), tg.d.Checked, base, rootResp, len(chain)))
+		obsDelta := s.asmRecordObservations(ctx, ses, "asm_http_fingerprint", seen, asmHTTPObservation(asmObsAsset(rec), tg.d.Checked, base, rootResp, own, len(chain)))
 		f := agent.NewDataFrame("asm")
 		res := map[string]any{
 			"data_envelope": strings.TrimSpace(f.Intro()), "host": tg.host,

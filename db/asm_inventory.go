@@ -131,7 +131,11 @@ var asmObservationKinds = map[string]asmKindSpec{
 	"service":      {subject: "endpoint", basis: "observed", fields: map[string]asmFieldRule{"name": asmMatch(asmServiceRE), "product": asmMatch(asmProductRE), "version": asmMatch(asmVersionRE)}, required: []string{"name"}},
 	"service_hint": {subject: "endpoint", basis: "inferred", fields: map[string]asmFieldRule{"name": asmMatch(asmServiceRE)}, required: []string{"name"}},
 	"tls":          {subject: "endpoint", basis: "observed", fields: map[string]asmFieldRule{"fingerprint": asmMatch(apiDigestRE), "not_after": asmTimeRule, "protocols": asmTLSProtocols, "ciphers": asmTLSCiphers, "san_count": asmIntRule(0, 10000)}},
-	"http":         {subject: "endpoint", basis: "observed", fields: map[string]asmFieldRule{"status": asmIntRule(100, 599), "redirect_count": asmIntRule(0, 20)}, required: []string{"status"}},
+	// http: status is the response to the requested URL (the root); final_status, optional (#386 owner decision D1 of
+	// 2026-12-25), the status of the final same-host hop after redirects. An observation without final_status (every
+	// earlier one) holds the final status only when redirect_count is 0. No redirect URL is stored (ADR 0022 C7).
+	"http": {subject: "endpoint", basis: "observed", fields: map[string]asmFieldRule{"status": asmIntRule(100, 599), "redirect_count": asmIntRule(0, 20),
+		"final_status": asmIntRule(100, 599)}, required: []string{"status"}},
 }
 
 func asmMatch(re *regexp.Regexp) asmFieldRule {

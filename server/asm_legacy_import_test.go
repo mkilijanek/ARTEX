@@ -70,7 +70,6 @@ var asmProjectionBlockers = []string{}
 // above).
 var asmProjectionAccepted = []string{
 	"http.headers", "http.redirects", "http.server", "http.title",
-	asmGapHTTPRootStatus,
 	asmGapIssuerNotRetained,
 	asmGapVersionNotRetained,
 	"tls.protocols and tls.ciphers of a cut sweep: a partial set is not stored",
@@ -95,10 +94,6 @@ const (
 	asmGapIPLiteral          = "ip literal: record_asset writes no observation for it (no row without an open port, first_seen is its first port's)"
 	asmGapVersionNotRetained = "ports[].version: not retained (marked not_retained)"
 	asmGapIssuerNotRetained  = "tls.issuer: not retained (marked not_retained)"
-	// asmGapHTTPRootStatus: the buffer's http.status is the final same-host hop of the redirect chain, the projection's
-	// the root response the http observation stores (asmHTTPObservation). Which one assets.json states is an open owner
-	// question on #386 (review B-1); until it is decided the projection's root status is listed here, not hidden.
-	asmGapHTTPRootStatus = "http.status of a same-host redirect: the root response, not the final same-host hop (owner question on #386)"
 	// asmGapCandidateCoverageCredit was a rule gap of asm.Diff on both paths, not a parity difference (asmRuleGaps);
 	// closed by the owner decision on #386 of 2026-12-23.
 	asmGapCandidateCoverageCredit = "candidate coverage credit: an ok dns_resolve resets a baseline candidate's missed_runs"
@@ -257,12 +252,11 @@ func asmParityGaps(legacy, projected []asm.Asset) []string {
 		case l.HTTP != nil && p.HTTP == nil:
 			add("http: no endpoint in the artifact")
 		case l.HTTP != nil:
-			switch {
-			case l.HTTP.Status == p.HTTP.Status:
-			case len(l.HTTP.Redirects) > 1 && asmRootStatus(*l.HTTP) == p.HTTP.Status:
-				add(asmGapHTTPRootStatus)
-			default:
+			if l.HTTP.Status != p.HTTP.Status {
 				add("UNEXPECTED http status of " + l.Host)
+			}
+			if l.HTTP.RequestedStatus != p.HTTP.RequestedStatus {
+				add("UNEXPECTED http requested_status of " + l.Host)
 			}
 			for name, gap := range map[string]bool{"http.title": l.HTTP.Title != p.HTTP.Title, "http.server": l.HTTP.Server != p.HTTP.Server,
 				"http.headers": !reflect.DeepEqual(l.HTTP.Headers, p.HTTP.Headers), "http.redirects": !slices.Equal(l.HTTP.Redirects, p.HTTP.Redirects)} {
@@ -388,8 +382,8 @@ func asmLegacyFixtures(t *testing.T) map[string][]asm.Asset {
 		{Host: "cdn.example.net", IPs: []string{"198.51.100.7"}, Ownership: asm.OwnershipUnverified, ThirdParty: true, FirstSeen: seen, LastSeen: seen},
 		{Host: "old.example.test", IPs: []string{"203.0.113.30"}, Ownership: asm.OwnershipOwned, FirstSeen: first, LastSeen: first, MissedRuns: 1},
 	}
-	// Same-host redirects as asm_http_fingerprint records them (review B-1): the chain is "status url" per hop, the
-	// buffer's status is the final same-host hop's, the stored observation the root's.
+	// Same-host redirects as asm_http_fingerprint records them (review B-1, owner decision D1): the chain is
+	// "status url" per hop; status is the final same-host hop's, requested_status the root's, on both paths.
 	out["synthetic_same_host_redirect"] = []asm.Asset{
 		{Host: "app.example.test", IPs: []string{"203.0.113.40"}, Ownership: asm.OwnershipOwned, Ports: []asm.Port{{Port: 443, Proto: "tcp", Service: "https"}},
 			HTTP:      &asm.HTTPInfo{Status: 200, Redirects: []string{"302 https://app.example.test/", "200 https://app.example.test/login"}},
@@ -423,6 +417,11 @@ func asmParityRun(legacy []asm.Asset, at, probed, durableFirst time.Time, cutTLS
 		// (asm_active.go, the port scan).
 		b := a
 		b.FirstSeen, b.LastSeen, b.MissedRuns = at, at, 0
+		if a.HTTP != nil { // the buffer records the requested URL's status beside the final hop's (owner decision D1)
+			h := *a.HTTP
+			h.RequestedStatus = asmRootStatus(h)
+			b.HTTP = &h
+		}
 		if _, lit, _ := asm.NormalizeHost(a.Host); lit.IsValid() {
 			b.IPs = []string{lit.String()}
 		}

@@ -371,9 +371,9 @@ buffer. `assets.json` is still `asm.Diff(baseline, current).Assets`; only the cu
   - *a value change*: a write refused as a conflict (`db.ASMObservationConflictError`, which carries the stored row's
     fields) is compared with the stored observation of the same endpoint, kind and tool, on the material fields only:
     the service name, the TLS fingerprint and `not_after` (and protocols and ciphers when both hold a complete sweep),
-    the HTTP root status. Like is compared with like: the root response on both sides, never the buffer's final
-    same-host hop, and never another endpoint's, address's or scheme's value. A repeat that differs only in its time or
-    evidence reference is no divergence;
+    the HTTP requested status (root with root) and final status (final with final, when both rows hold one). Like is
+    compared with like, never another endpoint's, address's or scheme's value, and a final status a historical row
+    lacks never diverges. A repeat that differs only in its time or evidence reference is no divergence;
   - *a port closure*: a `port_open` the run stored for an address whose last completed scan in the run found the port
     closed (by the buffer's own rule: any non-open result of a full scan, a refused dial of a filtered one). Per address
     and port: a refused dial on one address of a round-robin host says nothing about another address.
@@ -391,14 +391,22 @@ buffer. `assets.json` is still `asm.Diff(baseline, current).Assets`; only the cu
   `observation_missing`). A recovered run has no buffer, so the run's detection state is gone; it is partial
   (interrupted) anyway. Limitation: the projected `assets.json` of such a run still lists the first value; exact parity
   needs durable ordered observations (option A), tracked as P1 in #614 with a schema design review before
-  implementation. Open (owner question on #386): `http.status` in a projected `assets.json` is the root response (the
-  URL the tool chose), where the buffer-era file had the final same-host hop; the parity test lists it
-  (`asmGapHTTPRootStatus`).
+  implementation.
+- **`http.status` (owner decision D1 on #386, 2026-12-25: option A).** The released meaning is kept: `http.status` is
+  the status of the final same-host hop after redirects (v0.8.9m `asm_active.go`, `own.Status`). The `http`
+  observation gains an optional `final_status` (100..599, validated at the kind's allowlist in Go; the jsonb column is
+  unchanged, no migration) beside `status` (the response to the requested URL) and `redirect_count`; no redirect URL
+  and no structured hop is stored (C7). `assets.json` gains `http.requested_status`, the requested URL's status, on the
+  projection and the buffer alike. An observation written before D1 has no `final_status`: with `redirect_count` 0 its
+  `status` is the final hop; with a redirect its final status is unknown, so the projection omits `http.status` and
+  marks it `not_retained` (`asm.NotRetainedHTTPStatus`), never taking the root's. Which endpoint's `http` an asset
+  states is unchanged (the newest stored observation). `TestASMProjectionParityWithLegacyProducer` covers a same-host
+  redirect with no accepted gap.
 - **Parity stays a regression.** `TestASMProjectionParityWithLegacyProducer` and `TestASMSwitchGapsCurrentMismatch`
   keep comparing Diff over the buffer with Diff over the projection: the buffer is still filled by the same tools,
   and any difference outside `asmProjectionAccepted` is an undecided change of `assets.json`.
 - **Downgrade.** A complete run's `assets.json` now carries `not_retained` whenever an asset has a port or TLS (and
-  `conflicts` when sources disagree, #561). A binary that does not know these fields (v0.8.9m and every release
+  `conflicts` when sources disagree, #561, and `http.requested_status` when an asset has HTTP, D1). A binary that does not know these fields (v0.8.9m and every release
   before #599: its strict reader disallows unknown fields) refuses such a file as a baseline: each of its runs ends
   failed `baseline_unreadable`, so none becomes complete, for as long as the newest complete run is one written after
   this change. It fails closed (nothing is removed or resolved), but a schedule makes no progress on that binary.

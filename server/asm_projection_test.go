@@ -132,7 +132,12 @@ func asmObservationsOf(a asm.Asset, at time.Time) []db.ASMRunObservation {
 		out = append(out, ep(a.Ports[0].Port, "tls", f))
 	}
 	if a.HTTP != nil && len(a.Ports) > 0 {
-		out = append(out, ep(a.Ports[0].Port, "http", map[string]any{"status": float64(asmRootStatus(*a.HTTP))}))
+		// What asmHTTPObservation writes: the root status, the final same-host hop's and the redirects followed.
+		f := map[string]any{"status": float64(asmRootStatus(*a.HTTP)), "final_status": float64(a.HTTP.Status), "redirect_count": float64(0)}
+		if n := len(a.HTTP.Redirects); n > 1 {
+			f["redirect_count"] = float64(n - 1)
+		}
+		out = append(out, ep(a.Ports[0].Port, "http", f))
 	}
 	return out
 }

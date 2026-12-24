@@ -1204,7 +1204,9 @@ bounds and non-retained values", owner decision of 2026-12-22).
 - **Producer switch (#386, no migration of its own).** In the same release, `assets.json` and `changes.json` of a
   finalized run are written from the projection of the run's durable rows (ADR 0022 section 2.4, "C7 producer
   switch"). Every complete run's `assets.json` then carries the asset field `not_retained` (an asset with a port or
-  TLS) and, when sources disagree, `conflicts`. A binary that does not know these fields (v0.8.9m and every release
+  TLS), `http.requested_status` (an asset with HTTP, owner decision D1) and, when sources disagree, `conflicts`. The
+  `http` observation's optional `final_status` is a validated jsonb field, no migration. A binary that does not know
+  these fields (v0.8.9m and every release
   before it; its reader refuses unknown fields) reads such a file as an unreadable baseline: started with
   `ARTEX_SCHEMA_ALLOW_NEWER` or after the drop recipes, each of its runs ends failed `baseline_unreadable` for as long
   as the newest complete run is one written after the switch. Nothing is removed or resolved, but the schedule makes no
@@ -1252,7 +1254,8 @@ file"):
   ```sql
   SELECT count(*) FROM asm_run_artifacts
    WHERE name = 'assets.json' AND (position('"not_retained"' in convert_from(content, 'UTF8')) > 0
-                                   OR position('"conflicts"' in convert_from(content, 'UTF8')) > 0);
+                                   OR position('"conflicts"' in convert_from(content, 'UTF8')) > 0
+                                   OR position('"requested_status"' in convert_from(content, 'UTF8')) > 0);
   ```
   returns `0`; the newest complete run of each schedule has an `assets.json` and a `findings.json` that are not
   truncated (`SELECT r.schedule_id, r.id, a.name, a.truncated FROM asm_runs r JOIN asm_run_artifacts a ON a.run_id =

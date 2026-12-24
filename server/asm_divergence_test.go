@@ -63,8 +63,18 @@ func TestASMMaterialChange(t *testing.T) {
 		{"tls: the stored sweep was cut", "tls", tlsStored(func(m map[string]any) { delete(m, "protocols"); delete(m, "ciphers") }),
 			tlsNow(func(m map[string]any) { m["protocols"] = []string{"TLS1.2"} }), nil},
 		{"tls: another SAN count (not compared)", "tls", tlsStored(nil), tlsNow(func(m map[string]any) { m["san_count"] = 2 }), nil},
-		{"http: a repeat", "http", map[string]any{"status": float64(302), "redirect_count": float64(1)}, map[string]any{"status": 302, "redirect_count": 1}, nil},
-		{"http: another root status", "http", map[string]any{"status": float64(302), "redirect_count": float64(1)}, map[string]any{"status": 200, "redirect_count": 0}, []string{"http.status"}},
+		{"http: a repeat", "http", map[string]any{"status": float64(302), "redirect_count": float64(1), "final_status": float64(200)},
+			map[string]any{"status": 302, "redirect_count": 1, "final_status": 200}, nil},
+		{"http: another requested status, the same final", "http", map[string]any{"status": float64(302), "redirect_count": float64(1), "final_status": float64(200)},
+			map[string]any{"status": 200, "redirect_count": 0, "final_status": 200}, []string{"http.requested_status"}},
+		{"http: another final status, the same requested", "http", map[string]any{"status": float64(302), "redirect_count": float64(1), "final_status": float64(200)},
+			map[string]any{"status": 302, "redirect_count": 1, "final_status": 503}, []string{"http.status"}},
+		{"http: both changed", "http", map[string]any{"status": float64(200), "redirect_count": float64(0), "final_status": float64(200)},
+			map[string]any{"status": 503, "redirect_count": 0, "final_status": 503}, []string{"http.requested_status", "http.status"}},
+		{"http: a historical row without final_status never diverges on it", "http", map[string]any{"status": float64(302), "redirect_count": float64(1)},
+			map[string]any{"status": 302, "redirect_count": 1, "final_status": 503}, nil},
+		{"http: final compared with final, never with the root", "http", map[string]any{"status": float64(302), "redirect_count": float64(1), "final_status": float64(302)},
+			map[string]any{"status": 302, "redirect_count": 1, "final_status": 302}, nil},
 		{"http: another redirect count (not compared)", "http", map[string]any{"status": float64(302), "redirect_count": float64(1)}, map[string]any{"status": 302, "redirect_count": 2}, nil},
 		{"service: another name", "service", map[string]any{"name": "ssh"}, map[string]any{"name": "smtp"}, []string{"service"}},
 		{"service: the name in other case", "service", map[string]any{"name": "SSH"}, map[string]any{"name": "ssh"}, nil},
@@ -278,7 +288,8 @@ func TestASMDivergenceValueChangedBetweenProbes(t *testing.T) {
 		"http": {change: func(t *testing.T, a *asmActive) {
 			a.nf.route("192.0.2.10:443", httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) })))
 		}, probe: "asm_http_fingerprint", args: `{"host":"www.example.test","scheme":"https"}`,
-			keys: []string{"www.example.test https 192.0.2.10:443/tcp http.status: changed between two probes of asm_http_fingerprint"}},
+			keys: []string{"www.example.test https 192.0.2.10:443/tcp http.requested_status: changed between two probes of asm_http_fingerprint",
+				"www.example.test https 192.0.2.10:443/tcp http.status: changed between two probes of asm_http_fingerprint"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := newASMSwitchFixture(t)
@@ -406,6 +417,7 @@ func TestASMDivergenceMaskedChangeIsDetected(t *testing.T) {
 		a.nf.route("192.0.2.10:443", httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(404) })))
 		a.mustOK(ctx, "asm_http_fingerprint", `{"host":"www.example.test","scheme":"https"}`) // https now 404: refused, changed
 		asmDivAssertSafe(t, a, base, run.ID, asmDivFinish(t, a, ctx, run.ID),
+			"www.example.test https 192.0.2.10:443/tcp http.requested_status: changed between two probes of asm_http_fingerprint",
 			"www.example.test https 192.0.2.10:443/tcp http.status: changed between two probes of asm_http_fingerprint")
 	})
 	t.Run("tls", func(t *testing.T) {
@@ -486,10 +498,9 @@ func TestASMDivergenceRoundRobin(t *testing.T) {
 	})
 }
 
-// Same-host redirects (review B-1): the stored http observation is the root response (the URL the tool chose); the
-// buffer's HTTPInfo.Status is the final same-host hop. Detection compares stored root with observed root only, so an
-// ordinary redirect probed twice is no divergence. assets.json states the root status: the projection's meaning of
-// http.status (a question to the owner on #386; the parity test lists the gap).
+// Same-host redirects (review B-1, owner decision D1 on #386): the stored http observation holds the requested URL's
+// status and the final same-host hop's (final_status); assets.json states the final hop as http.status (the released
+// meaning) and the root as http.requested_status. An ordinary redirect probed twice is no divergence.
 func TestASMDivergenceSameHostRedirectIsNone(t *testing.T) {
 	for name, c := range map[string]struct {
 		route  func(t *testing.T, a *asmActive)
@@ -525,15 +536,20 @@ func TestASMDivergenceSameHostRedirectIsNone(t *testing.T) {
 			if o := asmDivFinish(t, a, a.ctx, a.run); o.Status != db.ASMRunComplete || o.Diverged != 0 || o.Section != "" {
 				t.Errorf("run %+v: want complete without divergence", o)
 			}
-			var roots []int
+			var stored [][2]int
 			for _, o := range a.observations() {
 				if o.Kind == "http" && o.Scheme == c.scheme {
 					st, _ := o.Fields["status"].(float64)
-					roots = append(roots, int(st))
+					fin, _ := o.Fields["final_status"].(float64)
+					stored = append(stored, [2]int{int(st), int(fin)})
 				}
 			}
-			if !slices.Equal(roots, []int{c.root}) {
-				t.Errorf("stored http observations of %s: %v, want the root status %d once", c.scheme, roots, c.root)
+			if !slices.Equal(stored, [][2]int{{c.root, 200}}) {
+				t.Errorf("stored http observations of %s: %v, want root %d and final 200 once", c.scheme, stored, c.root)
+			}
+			www, _ := asmSwitchFind(asmAssetsOf(t, a, a.run), "www.example.test")
+			if www.HTTP == nil || www.HTTP.Status != 200 || www.HTTP.RequestedStatus != c.root || slices.Contains(www.NotRetained, asm.NotRetainedHTTPStatus) {
+				t.Errorf("assets.json http %+v not_retained %v: want status 200 (final same-host hop), requested_status %d", www.HTTP, www.NotRetained, c.root)
 			}
 		})
 	}
@@ -580,7 +596,7 @@ func TestASMConflictDivergencesOwnership(t *testing.T) {
 		t.Errorf("a candidate's changed status: %q, want nothing recorded", got)
 	}
 	in.Asset = db.ASMAssetInput{Host: "www.example.test", Ownership: asm.OwnershipOwned}
-	want := []string{"www.example.test https 192.0.2.200:443/tcp http.status: changed between two probes of asm_http_fingerprint"}
+	want := []string{"www.example.test https 192.0.2.200:443/tcp http.requested_status: changed between two probes of asm_http_fingerprint"}
 	if got := asmConflictDivergences(in, conflict); !slices.Equal(got, want) {
 		t.Errorf("an owned asset's changed status: %q, want %q", got, want)
 	}
@@ -674,4 +690,115 @@ func TestASMDivergenceChangeAndBackStillCounts(t *testing.T) {
 	a.mustOK(ctx, "asm_service_probe", `{"host":"www.example.test","port":22}`) // ssh again: the stored value
 	asmDivAssertSafe(t, a, base, run.ID, asmDivFinish(t, a, ctx, run.ID),
 		"www.example.test 192.0.2.10:22/tcp service: changed between two probes of asm_service_probe")
+}
+
+// The http of assets.json from stored observations (owner decision D1 on #386): status is the final same-host hop,
+// requested_status the requested URL's response. A historical row (no final_status) without a redirect holds the final
+// status in its root; one that followed a redirect has an unknown final status, marked not retained, never the root.
+// Deterministic: any row order projects the same bytes.
+func TestASMProjectHTTP(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 3, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name        string
+		fields      map[string]any
+		status, req int
+		notRetained bool
+	}{
+		{"a same-host redirect", map[string]any{"status": float64(302), "redirect_count": float64(1), "final_status": float64(200)}, 200, 302, false},
+		{"no redirect", map[string]any{"status": float64(404), "redirect_count": float64(0), "final_status": float64(404)}, 404, 404, false},
+		{"a refused cross-host redirect (the final same-host hop is the root)", map[string]any{"status": float64(302), "redirect_count": float64(0), "final_status": float64(302)}, 302, 302, false},
+		{"historical, no redirect", map[string]any{"status": float64(200), "redirect_count": float64(0)}, 200, 200, false},
+		{"historical, no redirect count", map[string]any{"status": float64(200)}, 200, 200, false},
+		{"historical, a redirect", map[string]any{"status": float64(301), "redirect_count": float64(1)}, 0, 301, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			o := asmDivRow("www.example.test", asm.OwnershipOwned, "http", "192.0.2.10", 443, t0)
+			o.Fields = c.fields
+			p := asmProject([]db.ASMRunObservation{asmDivRow("www.example.test", asm.OwnershipOwned, "port_open", "192.0.2.10", 443, t0), o})
+			if len(p.Assets) != 1 || p.Assets[0].HTTP == nil {
+				t.Fatalf("projection %+v", p.Assets)
+			}
+			a := p.Assets[0]
+			if a.HTTP.Status != c.status || a.HTTP.RequestedStatus != c.req || slices.Contains(a.NotRetained, asm.NotRetainedHTTPStatus) != c.notRetained {
+				t.Errorf("http %+v not_retained %v, want status %d requested %d not retained %v", a.HTTP, a.NotRetained, c.status, c.req, c.notRetained)
+			}
+			doc, err := asm.MarshalAssets(p.Assets)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := asm.ParseSnapshot(doc, nil); err != nil {
+				t.Errorf("the strict reader refuses the projected document: %v", err)
+			}
+		})
+	}
+	// Distinct http and https endpoints, both stored: the newest is the asset's http, the same whatever the row order.
+	rows := []db.ASMRunObservation{asmDivRow("www.example.test", asm.OwnershipOwned, "port_open", "192.0.2.10", 443, t0)}
+	for i, f := range []map[string]any{
+		{"status": float64(301), "redirect_count": float64(1), "final_status": float64(200)},
+		{"status": float64(200), "redirect_count": float64(0), "final_status": float64(200)},
+	} {
+		o := asmDivRow("www.example.test", asm.OwnershipOwned, "http", "192.0.2.10", 80+i*363, t0.Add(time.Duration(i)*time.Minute))
+		o.Fields = f
+		rows = append(rows, o)
+	}
+	first, err := asm.MarshalAssets(asmProject(rows).Assets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Reverse(rows)
+	again, _ := asm.MarshalAssets(asmProject(rows).Assets)
+	if string(first) != string(again) || !strings.Contains(string(first), `"requested_status": 200`) {
+		t.Errorf("the projection is not deterministic or not the newest endpoint's:\n%s\n%s", first, again)
+	}
+}
+
+// Real changes between two probes of one endpoint (owner decision D1): the final same-host hop changes while the root
+// stays a redirect, or the root stops redirecting while the final hop stays; each is its own divergence key.
+// A cross-host redirect the guard refuses stores the root as the final same-host hop, and repeats raise nothing.
+func TestASMDivergenceHTTPFinalAndRequested(t *testing.T) {
+	redirecting := func(final int) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/" {
+				http.Redirect(w, r, "/login", http.StatusFound)
+				return
+			}
+			w.WriteHeader(final)
+		})
+	}
+	for name, c := range map[string]struct {
+		before, after http.Handler
+		key           string
+	}{
+		"the final hop changed":     {before: redirecting(200), after: redirecting(503), key: "http.status"},
+		"the requested URL changed": {before: redirecting(200), after: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) }), key: "http.requested_status"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := newASMSwitchFixture(t)
+			base := asmDivBaseline(t, a)
+			ctx, run := a.asmFixture.run()
+			a.nf.route("192.0.2.10:443", httptest.NewTLSServer(c.before))
+			a.asmSwitchScan(ctx)
+			a.clock.set(a.clock.Now().Add(time.Minute))
+			a.nf.route("192.0.2.10:443", httptest.NewTLSServer(c.after))
+			a.mustOK(ctx, "asm_http_fingerprint", `{"host":"www.example.test","scheme":"https"}`)
+			asmDivAssertSafe(t, a, base, run.ID, asmDivFinish(t, a, ctx, run.ID),
+				"www.example.test https 192.0.2.10:443/tcp "+c.key+": changed between two probes of asm_http_fingerprint")
+		})
+	}
+	t.Run("a refused cross-host redirect", func(t *testing.T) {
+		a := newASMSwitchFixture(t)
+		a.nf.route("192.0.2.10:443", httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "https://elsewhere.example.net/", http.StatusFound) // out of scope: the guard refuses it
+		})))
+		a.asmSwitchScan(a.ctx)
+		a.clock.set(a.clock.Now().Add(time.Minute))
+		a.mustOK(a.ctx, "asm_http_fingerprint", `{"host":"www.example.test","scheme":"https"}`)
+		if o := asmDivFinish(t, a, a.ctx, a.run); o.Status != db.ASMRunComplete || o.Diverged != 0 {
+			t.Errorf("run %+v: want complete without divergence", o)
+		}
+		www, _ := asmSwitchFind(asmAssetsOf(t, a, a.run), "www.example.test")
+		if www.HTTP == nil || www.HTTP.Status != 302 || www.HTTP.RequestedStatus != 302 {
+			t.Errorf("assets.json http %+v: want status 302 and requested_status 302 (the final same-host hop is the root)", www.HTTP)
+		}
+	})
 }

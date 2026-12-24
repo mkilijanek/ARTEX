@@ -307,9 +307,10 @@ func asmServiceObservation(asset db.ASMAssetInput, ip netip.Addr, port int, bann
 }
 
 // asmHTTPObservation is the http observation of a fingerprint: the status of the answer to base (the URL the tool
-// chose, dialled to ip) and how many redirects were followed from it. Title, headers and body are not stored. The
-// endpoint carries the scheme and, for a host name, the virtual host the request was sent to.
-func asmHTTPObservation(asset db.ASMAssetInput, ip netip.Addr, base *url.URL, root *asmHTTPResp, hops int) []db.ASMObservationInput {
+// chose, dialled to ip), the status of the final same-host hop (own: what assets.json states as http.status, owner
+// decision D1 on #386) and how many redirects were followed from base. Title, headers, body and redirect URLs are not
+// stored. The endpoint carries the scheme and, for a host name, the virtual host the request was sent to.
+func asmHTTPObservation(asset db.ASMAssetInput, ip netip.Addr, base *url.URL, root, own *asmHTTPResp, hops int) []db.ASMObservationInput {
 	if root == nil || base == nil || root.Status < 100 || root.Status > 599 {
 		return nil
 	}
@@ -329,8 +330,11 @@ func asmHTTPObservation(asset db.ASMAssetInput, ip netip.Addr, base *url.URL, ro
 	if _, lit, ok := asm.NormalizeHost(asset.Host); ok && !lit.IsValid() {
 		ep.VHost = asset.Host
 	}
-	return []db.ASMObservationInput{{Asset: asset, Endpoint: ep, Kind: "http",
-		Fields: map[string]any{"status": root.Status, "redirect_count": min(max(hops-1, 0), 20)}}}
+	fields := map[string]any{"status": root.Status, "redirect_count": min(max(hops-1, 0), 20)}
+	if own != nil && own.Status >= 100 && own.Status <= 599 {
+		fields["final_status"] = own.Status
+	}
+	return []db.ASMObservationInput{{Asset: asset, Endpoint: ep, Kind: "http", Fields: fields}}
 }
 
 // asmBaselineAddrs are the addresses the baseline's asset key holds (nil when it has none): the stored set of the last
