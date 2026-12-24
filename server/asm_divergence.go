@@ -1,167 +1,159 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"slices"
-	"strconv"
+	"net/netip"
+	"reflect"
 	"strings"
-	"time"
 
 	"github.com/mkilijanek/artex/asm"
+	"github.com/mkilijanek/artex/db"
 )
 
 // Projection divergence (#386, review B1, owner decision of 2026-12-24: option B for v0.9.0m).
 //
 // The durable model keeps one observation per run, source, subject and kind (db.RecordASMObservation): a later probe of
 // the same endpoint by the same tool in the same run is a conflict and is not stored, and a port a later scan found
-// closed leaves no row at all. The projection then holds the run's first value while the run's buffer holds its last: a
-// port that closed between two scans of a host stays open in the projection, and a service, TLS or HTTP value that
-// changed between two probes keeps its first value. Exact parity needs durable ordered observations (option A, #614,
-// with a schema review).
+// closed leaves no row at all. The projection then holds the run's first value where the run last observed another:
+// a port that closed between two scans of an address stays open in the projection, and a service, TLS or HTTP value
+// that changed between two probes of an endpoint keeps its first value. Exact parity needs durable ordered observations
+// (option A, #614, with a schema review).
 //
-// Until then a finalize detects it: the buffer is compared with the projection for the owned assets present in both,
-// only to detect, never to produce (assets.json and changes.json stay Diff over the projection; evidence and provenance
-// are untouched). A material divergence makes the run partial with stop reason projection_divergence, counts the
-// diverging keys in projection_divergences and lists them in summary.md. Like observation_missing, such a run is not
-// complete: it removes, closes and resolves nothing and is never a baseline.
+// Until then the run detects it, per endpoint, only to detect, never to produce (assets.json and changes.json stay Diff
+// over the projection; evidence and provenance are untouched). A material divergence makes the run partial with stop
+// reason projection_divergence, counts the diverging keys in projection_divergences and lists them in summary.md. Like
+// observation_missing, such a run is not complete: it removes, closes and resolves nothing and is never a baseline.
 //
-// What is compared, per owned asset present in both (asmProjectionDivergence):
-//   - a port open in the projection that the buffer no longer has (a later scan found it closed);
-//   - per port present in both: the service name;
-//   - TLS, when both have it: the fingerprint and not_after, and protocols and ciphers when both hold a sweep;
-//   - HTTP, when both have it: the status.
+// What is detected, for owned assets:
+//   - a value change (asmNoteConflict): a write refused as a conflict is compared with the observation stored under the
+//     same key (the same endpoint, kind and tool), on the material fields only (asmMaterialChange): the service name;
+//     the TLS fingerprint and not_after, and protocols and ciphers when both hold a complete sweep; the HTTP root
+//     status. Both sides are observations of one endpoint, so like is compared with like: the root response on both
+//     sides (not the buffer's final same-host hop), and no value of another endpoint, address or scheme. A repeat that
+//     differs only in its time or evidence reference is no divergence;
+//   - a port closure (asmRunBuf.divergedLocked): a port_open the run stored for an address whose last completed scan
+//     in the run found the port closed. Per address and port: a refused dial on one address of a round-robin host says
+//     nothing about another address.
 //
-// What is not compared, explicitly (the accepted differences; a test per class in asm_divergence_test.go):
-//   - the values the durable model does not retain (asmProjectionAccepted): ports[].version, tls.issuer, tls.subject,
-//     tls.sans, http.title, http.server, http.headers, http.redirects, and the protocols and ciphers of a cut sweep (the
-//     projection stores none);
-//   - a field withheld because sources disagree (its conflicts marker, #561): the projection states no winner;
-//   - ips: a set stored truncated (D3-a) or a conflict differs from the buffer by design;
-//   - candidates (C7) and other assets that are not owned, and owned IP literals the run only listed (not present);
-//   - what the projection lacks (an asset, a port, a TLS or HTTP value the buffer has): a missing observation, which
-//     asmProjectionMissing and observation_write_failures report as observation_missing.
+// Not detected, explicitly (each is accepted by design):
+//   - the values the durable model does not retain (asmProjectionAccepted) and a cut TLS sweep (no protocols stored);
+//   - ips (truncation, D3-a), candidates (C7, not owned), owned IP literals the run only listed (no observation);
+//   - what the projection lacks: a missing observation, which asmProjectionMissing and observation_write_failures report
+//     as observation_missing.
 //
-// A recovered run (asmRecoverInterrupted) has no buffer: the process that held it died. Nothing can be compared there;
-// a recovered run is partial (interrupted) and never a baseline anyway.
+// A recovered run (asmRecoverInterrupted) has no buffer: the process that held it died, and with it the run's
+// detection state. Nothing can be detected there; a recovered run is partial (interrupted) and never a baseline anyway.
 
 // asmProjectionDivergenceStop is the stop reason of a run whose projection diverges from what the run last observed.
 const asmProjectionDivergenceStop = "projection_divergence"
 
-// asmCtrProjectionDivergences counts the diverging keys of a run (asmProjectionDivergence).
+// asmCtrProjectionDivergences counts the diverging keys of a run.
 const asmCtrProjectionDivergences = "projection_divergences"
 
 // asmDivergenceSummaryMax bounds the keys summary.md lists.
 const asmDivergenceSummaryMax = 50
 
-// asmStoredValues are the service, TLS and HTTP values a run stored for one asset, over all its endpoints and sources.
-// The projection states one of them (the newest, or none when sources conflict); the buffer holds the last one the run
-// observed, which may be another endpoint's (a second TLS port, http next to https, a second address). A buffer value
-// among them is no divergence: only a value the run observed and could not store (a later probe of one endpoint by the
-// same tool, refused as a conflict) is.
-type asmStoredValues struct {
-	services map[string][]string // "port/proto" -> names
-	tls      []asm.TLSInfo
-	http     []int
+// asmOpenEndpoint is an endpoint of an owned asset the run stored a port_open for (asmProjection.open).
+type asmOpenEndpoint struct {
+	asset string
+	ip    netip.Addr
+	port  int
+	proto string
 }
 
-func (v *asmStoredValues) addService(port int, proto, name string) {
-	if v.services == nil {
-		v.services = map[string][]string{}
-	}
-	k := strconv.Itoa(port) + "/" + asmPortProto(asm.Port{Proto: proto})
-	v.services[k] = append(v.services[k], name)
+// asmScanKey is the key of an address and port in the run's last-scan record (asmRunBuf.noteEndpointScan).
+func asmScanKey(ip netip.Addr, port int, proto string) string {
+	return netip.AddrPortFrom(ip.Unmap(), uint16(port)).String() + "/" + proto
 }
 
-// asmStoredOf is the stored values of p: those the projection read, or, without them (a projection built elsewhere), the
-// one value p states.
-func asmStoredOf(p asm.Asset, stored map[string]asmStoredValues) asmStoredValues {
-	if v, ok := stored[p.Key()]; ok {
-		return v
+// asmDivEndpoint names an observation's endpoint in a divergence key: the scheme when the endpoint has one, the
+// address, port and transport.
+func asmDivEndpoint(e *db.ASMEndpointInput) string {
+	if e == nil {
+		return ""
 	}
-	var v asmStoredValues
-	for _, x := range p.Ports {
-		if x.Service != "" {
-			v.addService(x.Port, x.Proto, x.Service)
-		}
+	k := asmScanKey(e.IP, e.Port, asmPortProto(asm.Port{Proto: e.Transport}))
+	if e.Scheme != "" {
+		k = e.Scheme + " " + k
 	}
-	if p.TLS != nil {
-		v.tls = []asm.TLSInfo{*p.TLS}
-	}
-	if p.HTTP != nil {
-		v.http = []int{p.HTTP.Status}
-	}
-	return v
+	return " " + k
 }
 
-// asmProjectionDivergence lists, sorted, what the run last observed that it did not store, for the owned assets present
-// in the buffer and the projection (see above). buffer is the run's present assets (asmRunBuf.presentLocked); stored is
-// asmProjection.stored (nil: the values projected states).
-func asmProjectionDivergence(buffer, projected []asm.Asset, stored map[string]asmStoredValues) []string {
-	byKey := make(map[string]asm.Asset, len(projected))
-	for _, p := range projected {
-		byKey[p.Key()] = p
+// asmMaterialChange lists the material fields in which an observation of kind refused as a conflict (now, as the tool
+// would have written it) differs from the one stored under its key (stored, as the database reads it back). The
+// fields the durable model compares for divergence only; anything else (redirect_count, san_count, the time and the
+// evidence reference) is no divergence. stored nil (unreadable) is reported, so an unknown value fails closed.
+func asmMaterialChange(kind string, stored, now map[string]any) []string {
+	switch kind {
+	case "service", "service_hint", "tls", "http":
+	default:
+		return nil
 	}
+	if stored == nil {
+		return []string{kind + ": the stored value cannot be read"}
+	}
+	var cur map[string]any // the same decoding as the stored side: numbers are float64, lists []any
+	if b, err := json.Marshal(now); err != nil || json.Unmarshal(b, &cur) != nil {
+		return []string{kind + ": the observed value cannot be read"}
+	}
+	str := func(m map[string]any, k string) string { v, _ := m[k].(string); return v }
 	var out []string
-	for _, b := range buffer {
-		if b.Ownership != asm.OwnershipOwned {
-			continue // a candidate (C7) or another asset the durable model does not observe as owned
+	switch kind {
+	case "service", "service_hint":
+		if !strings.EqualFold(str(stored, "name"), str(cur, "name")) {
+			out = append(out, "service")
 		}
-		p, ok := byKey[b.Key()]
-		if !ok {
-			continue // missing from the projection: observation_missing (asmProjectionMissing)
+	case "tls":
+		if !strings.EqualFold(str(stored, "fingerprint"), str(cur, "fingerprint")) {
+			out = append(out, "tls.fingerprint")
 		}
-		key := b.Key()
-		sv := asmStoredOf(p, stored)
-		withheld := func(field string, port int, proto string) bool {
-			return slices.ContainsFunc(p.Conflicts, func(c asm.FieldConflict) bool {
-				return c.Field == field && (port == 0 || (c.Port == port && strings.EqualFold(c.Proto, proto)))
-			})
+		if str(stored, "not_after") != str(cur, "not_after") {
+			out = append(out, "tls.not_after")
 		}
-		bports := map[string]asm.Port{}
-		for _, x := range b.Ports {
-			bports[strconv.Itoa(x.Port)+"/"+asmPortProto(x)] = x
+		// A sweep cut before every version was tried stores no protocols: only two complete sweeps are compared.
+		_, sp := stored["protocols"]
+		_, cp := cur["protocols"]
+		if sp && cp && (!reflect.DeepEqual(stored["protocols"], cur["protocols"]) || !reflect.DeepEqual(stored["ciphers"], cur["ciphers"])) {
+			out = append(out, "tls.protocols")
 		}
-		for _, x := range p.Ports {
-			k := strconv.Itoa(x.Port) + "/" + asmPortProto(x)
-			y, ok := bports[k]
-			switch {
-			case !ok:
-				out = append(out, key+" "+k+": open in the projection, not in the run's last scan")
-			case y.Service != "" && x.Service != y.Service && !withheld("ports[].service", x.Port, asmPortProto(x)) &&
-				!slices.Contains(sv.services[k], y.Service):
-				out = append(out, key+" "+k+": service")
-			}
-		}
-		if b.TLS != nil && p.TLS != nil {
-			stored := func(match func(asm.TLSInfo) bool) bool { return slices.ContainsFunc(sv.tls, match) }
-			if !withheld("tls.fingerprint", 0, "") && !strings.EqualFold(b.TLS.Fingerprint, p.TLS.Fingerprint) &&
-				!stored(func(t asm.TLSInfo) bool { return strings.EqualFold(t.Fingerprint, b.TLS.Fingerprint) }) {
-				out = append(out, key+" tls.fingerprint")
-			}
-			na := b.TLS.NotAfter.Truncate(time.Second)
-			if !withheld("tls.not_after", 0, "") && !na.Equal(p.TLS.NotAfter.Truncate(time.Second)) &&
-				!stored(func(t asm.TLSInfo) bool { return t.NotAfter.Truncate(time.Second).Equal(na) }) {
-				out = append(out, key+" tls.not_after")
-			}
-			if (len(p.TLS.Protocols) > 0 || len(p.TLS.Ciphers) > 0) && (len(b.TLS.Protocols) > 0 || len(b.TLS.Ciphers) > 0) &&
-				(!slices.Equal(b.TLS.Protocols, p.TLS.Protocols) || !slices.Equal(b.TLS.Ciphers, p.TLS.Ciphers)) &&
-				!stored(func(t asm.TLSInfo) bool {
-					return slices.Equal(t.Protocols, b.TLS.Protocols) && slices.Equal(t.Ciphers, b.TLS.Ciphers)
-				}) {
-				out = append(out, key+" tls.protocols")
-			}
-		}
-		if b.HTTP != nil && p.HTTP != nil && b.HTTP.Status != p.HTTP.Status && !slices.Contains(sv.http, b.HTTP.Status) {
-			out = append(out, key+" http.status")
+	case "http":
+		if stored["status"] != cur["status"] {
+			out = append(out, "http.status")
 		}
 	}
-	slices.Sort(out)
 	return out
 }
 
+// asmNoteConflict records, for an owned asset, the material fields in which in (refused as a conflict) differs from
+// the observation the run stored under its key (asmMaterialChange): detection state of the run's buffer only.
+func (s *Server) asmNoteConflict(ctx context.Context, ses *asmSession, in db.ASMObservationInput, err error) {
+	if in.Asset.Ownership != asm.OwnershipOwned {
+		return
+	}
+	var stored map[string]any
+	var ce *db.ASMObservationConflictError
+	if errors.As(err, &ce) {
+		stored = ce.Stored
+	}
+	changed := asmMaterialChange(in.Kind, stored, in.Fields)
+	if len(changed) == 0 {
+		return
+	}
+	buf, berr := s.asmBuf(ctx, ses.run.ID)
+	if berr != nil {
+		return
+	}
+	for _, f := range changed {
+		buf.noteDiverged(in.Asset.Host + asmDivEndpoint(in.Endpoint) + " " + f + ": changed between two probes of " + in.Source)
+	}
+}
+
 // asmSummaryDivergence is the summary.md section of a run whose projection diverged: the keys, at most
-// asmDivergenceSummaryMax of them.
-func asmSummaryDivergence(keys []string) string {
+// asmDivergenceSummaryMax of them. stop is the run's stop reason: when another one won, the section says so.
+func asmSummaryDivergence(keys []string, stop string) string {
 	if len(keys) == 0 {
 		return ""
 	}
@@ -170,6 +162,9 @@ func asmSummaryDivergence(keys []string) string {
 		"assets.json is written from (a port that closed, or a service, TLS or HTTP value that changed, between two probes of "+
 		"one tool in this run; assets.json keeps the first). The run is not complete: nothing is removed, closed or resolved, "+
 		"and it is not a baseline.\n\n", len(keys))
+	if stop != asmProjectionDivergenceStop {
+		fmt.Fprintf(&b, "The run's stop reason is %s, which takes precedence; the divergence is listed for information.\n\n", stop)
+	}
 	for i, k := range keys {
 		if i == asmDivergenceSummaryMax {
 			fmt.Fprintf(&b, "- ... %d more\n", len(keys)-i)

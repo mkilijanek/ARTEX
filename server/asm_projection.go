@@ -189,9 +189,9 @@ type asmProjection struct {
 	// omitted field, owner decision D3-a on #386), sorted. A diff over this projection passes them as
 	// asm.DiffOptions.TruncatedIPs, at finalize and at recovery: an omitted address is not absent.
 	TruncatedIPs []string
-	// stored is, per asset key, every service, TLS and HTTP value the run stored (asmStoredValues): what a finalize checks
-	// the buffer's last values against (asmProjectionDivergence).
-	stored map[string]asmStoredValues
+	// open are the endpoints of owned assets the run stored a port_open for: what a finalize checks against the run's
+	// last scan of each address (asmRunBuf.divergedLocked, review B1).
+	open []asmOpenEndpoint
 }
 
 // asmProjectAssets is the assets.json view of what run runID of schedule scheduleID observed, from the durable model.
@@ -315,9 +315,6 @@ func asmProject(obs []db.ASMRunObservation, cands ...db.ASMRunCandidate) asmProj
 		imported bool
 		// truncated: a dns_a or dns_aaaa observation left addresses out (its omitted field, owner decision D3-a on #386).
 		truncated bool
-		// stored: every service, TLS and HTTP value the run stored for the asset, over its endpoints and sources
-		// (asmProjectionDivergence: the buffer's last value must be one of them).
-		stored asmStoredValues
 	}
 	newer := func(at time.Time, key, src string, curAt time.Time, curKey, curSrc string) bool {
 		return at.After(curAt) || (at.Equal(curAt) && (curKey == "" || key < curKey || (key == curKey && src < curSrc)))
@@ -328,6 +325,7 @@ func asmProject(obs []db.ASMRunObservation, cands ...db.ASMRunCandidate) asmProj
 	// owner decision D3-a.2). Such an observation makes nothing present: it only names an asset that other observations
 	// make present as truncated.
 	cutOnly := map[string]bool{}
+	var open []asmOpenEndpoint
 	for _, o := range obs {
 		if (o.Kind == "dns_a" || o.Kind == "dns_aaaa") && len(asmFieldStrings(o.Fields["addrs"])) == 0 {
 			if asmFieldPositive(o.Fields["omitted"]) {
@@ -390,6 +388,9 @@ func asmProject(obs []db.ASMRunObservation, cands ...db.ASMRunCandidate) asmProj
 			acc.truncated = acc.truncated || asmFieldPositive(o.Fields["omitted"])
 		case "port_open":
 			pk().hasPortOp = true
+			if o.Ownership == asm.OwnershipOwned && o.IP.IsValid() {
+				open = append(open, asmOpenEndpoint{asset: o.Host, ip: o.IP, port: o.Port, proto: asmPortProto(asm.Port{Proto: o.Transport})})
+			}
 		case "service", "service_hint":
 			p := pk()
 			name, _ := o.Fields["name"].(string)
@@ -399,7 +400,6 @@ func asmProject(obs []db.ASMRunObservation, cands ...db.ASMRunCandidate) asmProj
 			svc := endpoint("ports[].service")
 			svc.basis = o.Basis
 			candidate(svc, asmCanonicalScalar(strings.ToLower(name)))
-			acc.stored.addService(o.Port, o.Transport, name)
 			if v, _ := o.Fields["version"].(string); v != "" {
 				ver := endpoint("ports[].version")
 				ver.basis = o.Basis
@@ -423,23 +423,21 @@ func asmProject(obs []db.ASMRunObservation, cands ...db.ASMRunCandidate) asmProj
 					candidate(endpoint("tls.not_after"), []string{na.Format(time.RFC3339)})
 				}
 			}
-			t := &asm.TLSInfo{Protocols: asmFieldStrings(o.Fields["protocols"]), Ciphers: asmFieldStrings(o.Fields["ciphers"]),
-				Fingerprint: fp, NotAfter: na}
-			acc.stored.tls = append(acc.stored.tls, *t)
 			if !newer(o.ObservedAt, o.EndpointKey, o.Source, acc.tlsAt, acc.tlsKey, acc.tlsSrc) {
 				continue
 			}
+			t := &asm.TLSInfo{Protocols: asmFieldStrings(o.Fields["protocols"]), Ciphers: asmFieldStrings(o.Fields["ciphers"]),
+				Fingerprint: fp, NotAfter: na}
 			acc.a.TLS, acc.tlsAt, acc.tlsKey, acc.tlsSrc = t, o.ObservedAt, o.EndpointKey, o.Source
 		case "http":
-			st, _ := o.Fields["status"].(float64)
-			acc.stored.http = append(acc.stored.http, int(st))
 			if !newer(o.ObservedAt, o.EndpointKey, o.Source, acc.httpAt, acc.httpK, acc.httpS) {
 				continue
 			}
+			st, _ := o.Fields["status"].(float64)
 			acc.a.HTTP, acc.httpAt, acc.httpK, acc.httpS = &asm.HTTPInfo{Status: int(st)}, o.ObservedAt, o.EndpointKey, o.Source
 		}
 	}
-	var out asmProjection
+	out := asmProjection{open: open}
 	for _, h := range order {
 		acc := byHost[h]
 		acc.a.IPs = append(append([]string{}, acc.v4...), acc.v6...)
@@ -507,10 +505,6 @@ func asmProject(obs []db.ASMRunObservation, cands ...db.ASMRunCandidate) asmProj
 		if acc.truncated || cutOnly[h] {
 			out.TruncatedIPs = append(out.TruncatedIPs, acc.a.Key())
 		}
-		if out.stored == nil {
-			out.stored = map[string]asmStoredValues{}
-		}
-		out.stored[acc.a.Key()] = acc.stored
 	}
 	for _, c := range cands {
 		if _, ok := byHost[c.Host]; ok {

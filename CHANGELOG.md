@@ -40,10 +40,15 @@ All notable changes to this project are documented in this file. The format is b
   endpoint and kind in a run, so a port that closed between two scans of a host in one run, or a service, TLS or HTTP
   value that changed between two probes, keeps its first value in `assets.json`. Such a run is now partial with stop
   reason `projection_divergence` (counter `projection_divergences`, the keys listed in `summary.md`): it removes,
-  closes and resolves nothing and is never a baseline. A value stored on another endpoint of the host (a second TLS
-  port, http next to https) is no divergence. Values not retained, a cut TLS sweep, conflicting sources,
-  address sets, candidates and listed IP literals raise no divergence. A recovered run cannot be checked (no buffer)
-  and is partial anyway. Exact parity (durable ordered observations) is #614.
+  closes and resolves nothing and is never a baseline. Detection is per endpoint: a later probe refused as a conflict
+  is compared with the stored observation of the same endpoint, kind and tool (service name; TLS fingerprint,
+  `not_after`, protocols and ciphers of two complete sweeps; HTTP root status), and a stored open port with the last
+  scan of the same address. A repeat that differs only in time or evidence reference, a scan of another address of a
+  round-robin host, values not retained, a cut TLS sweep, address sets, candidates and listed IP literals raise no
+  divergence. A recovered run cannot be checked (no buffer) and is partial anyway. Exact parity (durable ordered
+  observations) is #614.
+- Known difference, owner question on #386: a projected `assets.json` states as `http.status` the root response of the
+  URL the tool chose (a same-host redirect gives 301/302), where the buffer-era file stated the final same-host hop.
 - Downgrade: a complete run's `assets.json` now carries `not_retained` (and `conflicts` when sources disagree). v0.8.9m
   and earlier refuse such a file as a baseline, so each of their runs ends failed `baseline_unreadable` while the newest
   complete run is one written by this release. Nothing resets a baseline automatically. The way back is the

@@ -100,6 +100,7 @@ func (s *Server) asmRecordObservations(ctx context.Context, ses *asmSession, sou
 			case errors.Is(err, db.ErrASMObservationConflict):
 				log.Printf("[asm] run=%d observation %s/%s already stored in this run with other content; the first is kept", ses.run.ID, source, in.Kind)
 				s.asmNoteObserved(ctx, ses, in)
+				s.asmNoteConflict(ctx, ses, in, err) // a changed value is a projection divergence (asm_divergence.go)
 			default:
 				failed++
 				log.Printf("[asm] run=%d observation %s/%s not stored: %v", ses.run.ID, source, in.Kind, err)

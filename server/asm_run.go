@@ -934,7 +934,7 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 		}
 		// What the run last observed that the projection states otherwise (asm_divergence.go, review B1): detection only,
 		// assets.json stays the projection's.
-		diverged := asmProjectionDivergence(present, proj.Assets, proj.stored)
+		diverged := buf.divergedLocked(proj.open)
 		if len(diverged) > 0 {
 			log.Printf("[asm] run=%d the projection diverges from the run's last observations in %d values (first: %s); the run is not complete (%s)",
 				ses.run.ID, len(diverged), diverged[0], asmProjectionDivergenceStop)
@@ -1024,7 +1024,7 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 			files["coverage.json"] = cov.File
 		}
 		files["summary.md"] = []byte(asmSummary(ses, status, stop, now, hasBase, r, c, asmClean(end.narrative, asmNarrativeMaxBytes), cov) +
-			asmSummaryDivergence(diverged))
+			asmSummaryDivergence(diverged, stop))
 		for _, name := range []string{"assets.json", "findings.json", "changes.json", "coverage.json", "summary.md", "actions.log"} {
 			content, ok := files[name]
 			if !ok {

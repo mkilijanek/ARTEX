@@ -11,8 +11,10 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -24,120 +26,123 @@ import (
 // Projection divergence (asm_divergence.go; review B1, owner decision of 2026-12-24, option B). Synthetic data only:
 // example.test, 192.0.2.0/25 (the scope of newASMSwitchFixture).
 
-// asmDivBase is an owned asset as both paths hold it after one probe of each kind.
-func asmDivBase() asm.Asset {
-	at := time.Date(2026, 12, 24, 3, 0, 0, 0, time.UTC)
-	return asm.Asset{Host: "www.example.test", IPs: []string{"192.0.2.10"}, Ownership: asm.OwnershipOwned,
-		Ports: []asm.Port{{Port: 22, Proto: "tcp", Service: "ssh"}, {Port: 443, Proto: "tcp", Service: "https"}},
-		TLS:   &asm.TLSInfo{Fingerprint: strings.Repeat("ab", 32), NotAfter: at.Add(90 * 24 * time.Hour), Protocols: []string{"TLS1.3"}, Ciphers: []string{"TLS1.3 TLS_AES_128_GCM_SHA256"}},
-		HTTP:  &asm.HTTPInfo{Status: 200}, FirstSeen: at, LastSeen: at}
-}
-
-func asmDivClone(a asm.Asset) asm.Asset {
-	a.IPs, a.Ports = slices.Clone(a.IPs), slices.Clone(a.Ports)
-	if a.TLS != nil {
-		t := *a.TLS
-		a.TLS = &t
+// The material comparison of a write refused as a conflict with the observation stored under its key: each material
+// field is named; a repeat that differs only in its time or evidence reference, a field not compared, a cut sweep on
+// either side and a kind not compared are no divergence. now is as a tool builds it (int, []string), stored as the
+// database reads it back (float64, []any).
+func TestASMMaterialChange(t *testing.T) {
+	fp := strings.Repeat("ab", 32)
+	tlsStored := func(edit func(m map[string]any)) map[string]any {
+		m := map[string]any{"fingerprint": fp, "not_after": "2027-03-24T03:00:00Z", "san_count": float64(1),
+			"protocols": []any{"TLS1.3"}, "ciphers": []any{"TLS1.3 TLS_AES_128_GCM_SHA256"}}
+		if edit != nil {
+			edit(m)
+		}
+		return m
 	}
-	if a.HTTP != nil {
-		h := *a.HTTP
-		a.HTTP = &h
+	tlsNow := func(edit func(m map[string]any)) map[string]any {
+		m := map[string]any{"fingerprint": fp, "not_after": "2027-03-24T03:00:00Z", "san_count": 1,
+			"protocols": []string{"TLS1.3"}, "ciphers": []string{"TLS1.3 TLS_AES_128_GCM_SHA256"}}
+		if edit != nil {
+			edit(m)
+		}
+		return m
 	}
-	return a
-}
-
-// The comparison: each material difference is named; each accepted class (values not retained, a cut sweep, a withheld
-// conflict, ips, candidates, what the projection lacks) is not, so it raises no false alarm.
-func TestASMProjectionDivergenceClasses(t *testing.T) {
-	for name, c := range map[string]struct {
-		buffer, projected func(*asm.Asset)
-		want              []string
+	for _, c := range []struct {
+		name, kind  string
+		stored, now map[string]any
+		want        []string
 	}{
-		"identical": {},
-		// Material divergences.
-		"a port the last scan found closed": {buffer: func(a *asm.Asset) { a.Ports = a.Ports[1:] },
-			want: []string{"www.example.test 22/tcp: open in the projection, not in the run's last scan"}},
-		"a service that changed":      {buffer: func(a *asm.Asset) { a.Ports[0].Service = "smtp" }, want: []string{"www.example.test 22/tcp: service"}},
-		"a certificate that changed":  {buffer: func(a *asm.Asset) { a.TLS.Fingerprint = strings.Repeat("cd", 32) }, want: []string{"www.example.test tls.fingerprint"}},
-		"an expiry that changed":      {buffer: func(a *asm.Asset) { a.TLS.NotAfter = a.TLS.NotAfter.Add(time.Hour) }, want: []string{"www.example.test tls.not_after"}},
-		"a sweep that changed":        {buffer: func(a *asm.Asset) { a.TLS.Protocols = []string{"TLS1.2", "TLS1.3"} }, want: []string{"www.example.test tls.protocols"}},
-		"an HTTP status that changed": {buffer: func(a *asm.Asset) { a.HTTP.Status = 503 }, want: []string{"www.example.test http.status"}},
-		"a fingerprint in other case": {buffer: func(a *asm.Asset) { a.TLS.Fingerprint = strings.ToUpper(a.TLS.Fingerprint) }},
-		"an expiry below the second":  {buffer: func(a *asm.Asset) { a.TLS.NotAfter = a.TLS.NotAfter.Add(300 * time.Millisecond) }},
-		// Accepted: values the durable model does not retain (asmProjectionAccepted).
-		"accepted: ports[].version": {buffer: func(a *asm.Asset) { a.Ports[0].Version = "OpenSSH_9.6p1" }},
-		"accepted: tls.issuer, tls.subject, tls.sans": {buffer: func(a *asm.Asset) {
-			a.TLS.Issuer, a.TLS.Subject, a.TLS.SANs = "O=Acme", "CN=www", []string{"www.example.test"}
-		}},
-		"accepted: http.title, server, headers, redirects": {buffer: func(a *asm.Asset) {
-			a.HTTP.Title, a.HTTP.Server, a.HTTP.Headers, a.HTTP.Redirects = "Home", "nginx", map[string]string{"x": "y"}, []string{"https://www.example.test/"}
-		}},
-		"accepted: a cut sweep (no protocols stored)": {projected: func(a *asm.Asset) { a.TLS.Protocols, a.TLS.Ciphers = nil, nil }},
-		// Accepted: a field withheld because sources disagree (#561).
-		"accepted: a withheld service": {buffer: func(a *asm.Asset) { a.Ports[0].Service = "smtp" },
-			projected: func(a *asm.Asset) {
-				a.Ports[0].Service = ""
-				a.Conflicts = []asm.FieldConflict{{Field: "ports[].service", Port: 22, Proto: "tcp", Projected: asm.ConflictWithheld}}
-			}},
-		"accepted: a withheld fingerprint": {buffer: func(a *asm.Asset) { a.TLS.Fingerprint = strings.Repeat("cd", 32) },
-			projected: func(a *asm.Asset) {
-				a.TLS.Fingerprint = ""
-				a.Conflicts = []asm.FieldConflict{{Field: "tls.fingerprint", Projected: asm.ConflictWithheld}}
-			}},
-		// Accepted: ips (a truncated set, D3-a, or a conflict) differ by design.
-		"accepted: ips": {buffer: func(a *asm.Asset) { a.IPs = append(a.IPs, "192.0.2.11", "192.0.2.12") }},
-		// Accepted: a candidate (C7) is not compared.
-		"accepted: a candidate": {buffer: func(a *asm.Asset) { a.Ownership, a.Ports = asm.OwnershipUnverified, nil },
-			projected: func(a *asm.Asset) { a.Ownership = asm.OwnershipUnverified }},
-		// Not a divergence: what the projection lacks is observation_missing (asmProjectionMissing).
-		"missing: a port":    {projected: func(a *asm.Asset) { a.Ports = a.Ports[1:] }},
-		"missing: TLS":       {projected: func(a *asm.Asset) { a.TLS = nil }},
-		"missing: HTTP":      {projected: func(a *asm.Asset) { a.HTTP = nil }},
-		"missing: the asset": {projected: func(a *asm.Asset) { a.Host = "other.example.test" }},
-		// Not a divergence: a later probe that named no service is no evidence of a change (it stores nothing).
-		"a later probe without a service name": {buffer: func(a *asm.Asset) { a.Ports[0].Service = "" }},
+		{"tls: a repeat", "tls", tlsStored(nil), tlsNow(nil), nil},
+		{"tls: another certificate", "tls", tlsStored(nil), tlsNow(func(m map[string]any) { m["fingerprint"] = strings.Repeat("cd", 32) }), []string{"tls.fingerprint"}},
+		{"tls: the fingerprint in other case", "tls", tlsStored(nil), tlsNow(func(m map[string]any) { m["fingerprint"] = strings.ToUpper(fp) }), nil},
+		{"tls: another expiry", "tls", tlsStored(nil), tlsNow(func(m map[string]any) { m["not_after"] = "2027-03-24T04:00:00Z" }), []string{"tls.not_after"}},
+		{"tls: another protocol set", "tls", tlsStored(nil), tlsNow(func(m map[string]any) { m["protocols"] = []string{"TLS1.2", "TLS1.3"} }), []string{"tls.protocols"}},
+		{"tls: another suite", "tls", tlsStored(nil), tlsNow(func(m map[string]any) { m["ciphers"] = []string{"TLS1.3 TLS_AES_256_GCM_SHA384"} }), []string{"tls.protocols"}},
+		{"tls: the new sweep was cut", "tls", tlsStored(nil), tlsNow(func(m map[string]any) { delete(m, "protocols"); delete(m, "ciphers") }), nil},
+		{"tls: the stored sweep was cut", "tls", tlsStored(func(m map[string]any) { delete(m, "protocols"); delete(m, "ciphers") }),
+			tlsNow(func(m map[string]any) { m["protocols"] = []string{"TLS1.2"} }), nil},
+		{"tls: another SAN count (not compared)", "tls", tlsStored(nil), tlsNow(func(m map[string]any) { m["san_count"] = 2 }), nil},
+		{"http: a repeat", "http", map[string]any{"status": float64(302), "redirect_count": float64(1)}, map[string]any{"status": 302, "redirect_count": 1}, nil},
+		{"http: another root status", "http", map[string]any{"status": float64(302), "redirect_count": float64(1)}, map[string]any{"status": 200, "redirect_count": 0}, []string{"http.status"}},
+		{"http: another redirect count (not compared)", "http", map[string]any{"status": float64(302), "redirect_count": float64(1)}, map[string]any{"status": 302, "redirect_count": 2}, nil},
+		{"service: another name", "service", map[string]any{"name": "ssh"}, map[string]any{"name": "smtp"}, []string{"service"}},
+		{"service: the name in other case", "service", map[string]any{"name": "SSH"}, map[string]any{"name": "ssh"}, nil},
+		{"service_hint: another name", "service_hint", map[string]any{"name": "http"}, map[string]any{"name": "https"}, []string{"service"}},
+		{"port_open (not compared)", "port_open", map[string]any{}, map[string]any{}, nil},
+		{"dns_a (not compared: ips)", "dns_a", map[string]any{"addrs": []any{"192.0.2.10"}}, map[string]any{"addrs": []string{"192.0.2.11"}}, nil},
+		{"http: the stored value cannot be read", "http", nil, map[string]any{"status": 200}, []string{"http: the stored value cannot be read"}},
+		{"port_open: the stored value cannot be read (not compared)", "port_open", nil, map[string]any{}, nil},
 	} {
-		t.Run(name, func(t *testing.T) {
-			b, p := asmDivClone(asmDivBase()), asmDivClone(asmDivBase())
-			if c.buffer != nil {
-				c.buffer(&b)
-			}
-			if c.projected != nil {
-				c.projected(&p)
-			}
-			if got := asmProjectionDivergence([]asm.Asset{b}, []asm.Asset{p}, nil); !slices.Equal(got, c.want) {
-				t.Errorf("divergence %q, want %q", got, c.want)
-			}
-		})
+		if got := asmMaterialChange(c.kind, c.stored, c.now); !slices.Equal(got, c.want) {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
 	}
-	// Several endpoints of one asset: the buffer holds the last probed one, the projection the newest stored one. A buffer
-	// value the run stored (another endpoint's) is no divergence; one it did not store is.
-	b, p := asmDivClone(asmDivBase()), asmDivClone(asmDivBase())
-	b.TLS.Fingerprint, b.TLS.NotAfter, b.HTTP.Status = strings.Repeat("cd", 32), b.TLS.NotAfter.Add(time.Hour), 404
-	b.Ports[0].Service = "smtp"
-	stored := map[string]asmStoredValues{}
-	sv := asmStoredOf(p, nil)
-	sv.tls = append(sv.tls, *b.TLS)
-	sv.http = append(sv.http, 404)
-	sv.addService(22, "tcp", "smtp")
-	stored[p.Key()] = sv
-	if got := asmProjectionDivergence([]asm.Asset{b}, []asm.Asset{p}, stored); len(got) != 0 {
-		t.Errorf("values of other endpoints the run stored: divergence %q, want none", got)
+}
+
+// asmDivRow is a stored observation of the run, for the projection's open endpoints.
+func asmDivRow(host, ownership, kind, ip string, port int, at time.Time) db.ASMRunObservation {
+	a := netip.MustParseAddr(ip)
+	return db.ASMRunObservation{Host: host, Ownership: ownership, AssetFirstSeen: at, AssetLastSeen: at, ObservedAt: at, Basis: "observed",
+		Source: "asm_port_scan", Kind: kind, EndpointKey: ip + "|" + strconv.Itoa(port), IP: a, Port: port, Transport: "tcp", Fields: map[string]any{}}
+}
+
+// Port closure is detected per address and port, from rows through asmProject (distinct endpoints and times): a scan
+// of another address of a round-robin host says nothing about the stored port; only the last scan of the stored
+// address counts; a candidate is not compared; value changes are listed with the closures, sorted.
+func TestASMDivergenceClosurePerAddress(t *testing.T) {
+	t0 := time.Date(2026, 12, 24, 3, 0, 0, 0, time.UTC)
+	proj := asmProject([]db.ASMRunObservation{
+		asmDivRow("www.example.test", asm.OwnershipOwned, "port_open", "192.0.2.10", 22, t0),
+		asmDivRow("www.example.test", asm.OwnershipOwned, "port_open", "192.0.2.10", 443, t0.Add(time.Minute)),
+		asmDivRow("www.example.test", asm.OwnershipOwned, "port_open", "192.0.2.11", 443, t0.Add(2*time.Minute)),
+		asmDivRow("cand.example.test", asm.OwnershipUnverified, "port_open", "192.0.2.200", 22, t0),
+	})
+	a10, a11 := netip.MustParseAddr("192.0.2.10"), netip.MustParseAddr("192.0.2.11")
+	closed22 := "www.example.test 192.0.2.10:22/tcp: open in the projection, closed in the run's last scan of the address"
+	closed443 := "www.example.test 192.0.2.11:443/tcp: open in the projection, closed in the run's last scan of the address"
+	b := &asmRunBuf{}
+	check := func(step string, want ...string) {
+		t.Helper()
+		b.mu.Lock()
+		got := b.divergedLocked(proj.open)
+		b.mu.Unlock()
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: %q, want %q", step, got, want)
+		}
 	}
-	if got := asmProjectionDivergence([]asm.Asset{b}, []asm.Asset{p}, nil); len(got) != 4 {
-		t.Errorf("the same values not stored: divergence %q, want 4", got)
+	check("nothing scanned again")
+	b.noteEndpointScan(a11, map[int]bool{22: false})
+	check("the other address refused 22 (round-robin)")
+	b.noteEndpointScan(netip.MustParseAddr("192.0.2.200"), map[int]bool{22: false})
+	check("a candidate's port closed (not compared)")
+	b.noteEndpointScan(netip.MustParseAddr("::ffff:192.0.2.10"), map[int]bool{22: false, 443: true})
+	check("the stored address closed 22 (IPv4-mapped)", closed22)
+	b.noteEndpointScan(a10, map[int]bool{22: true})
+	check("the stored address reopened 22")
+	b.noteEndpointScan(a11, map[int]bool{443: false})
+	b.noteDiverged("www.example.test 192.0.2.10:22/tcp service: changed between two probes of asm_service_probe")
+	check("a closure and a value change", "www.example.test 192.0.2.10:22/tcp service: changed between two probes of asm_service_probe", closed443)
+	b.closed = true
+	b.noteEndpointScan(a10, map[int]bool{22: false})
+	b.noteDiverged("late")
+	check("nothing is recorded once the run is finalised", "www.example.test 192.0.2.10:22/tcp service: changed between two probes of asm_service_probe", closed443)
+	if s := asmSummaryDivergence([]string{"k"}, "window_closed"); !strings.Contains(s, "stop reason is window_closed, which takes precedence") {
+		t.Errorf("summary section when another stop reason wins:\n%s", s)
+	}
+	if s := asmSummaryDivergence([]string{"k"}, asmProjectionDivergenceStop); strings.Contains(s, "takes precedence") {
+		t.Errorf("summary section of a divergent run:\n%s", s)
 	}
 
-	// An owned IP literal the run only listed is not in the buffer's present assets (asm.SplitListed), so it is never
-	// compared; the summary lists at most asmDivergenceSummaryMax keys.
+	// The summary lists at most asmDivergenceSummaryMax keys.
 	keys := make([]string, asmDivergenceSummaryMax+3)
 	for i := range keys {
 		keys[i] = "k"
 	}
-	if s := asmSummaryDivergence(keys); !strings.Contains(s, "- ... 3 more") || strings.Count(s, "\n- k") != asmDivergenceSummaryMax {
+	if s := asmSummaryDivergence(keys, asmProjectionDivergenceStop); !strings.Contains(s, "- ... 3 more") || strings.Count(s, "\n- k") != asmDivergenceSummaryMax {
 		t.Errorf("summary section:\n%s", s)
 	}
-	if asmSummaryDivergence(nil) != "" {
+	if asmSummaryDivergence(nil, asmProjectionDivergenceStop) != "" {
 		t.Error("a summary section without a divergence")
 	}
 }
@@ -245,7 +250,7 @@ func TestASMDivergencePortClosedBetweenScans(t *testing.T) {
 		t.Fatalf("precondition: the buffer still has 22 after the rescan: %v", www.Ports)
 	}
 	o := asmDivFinish(t, a, ctx, run.ID)
-	asmDivAssertSafe(t, a, base, run.ID, o, "www.example.test 22/tcp: open in the projection, not in the run's last scan")
+	asmDivAssertSafe(t, a, base, run.ID, o, "www.example.test 192.0.2.10:22/tcp: open in the projection, closed in the run's last scan of the address")
 	if !slices.Contains(o.Ports, 22) {
 		t.Errorf("assets.json ports %v: the projection is the producer, the buffer only detects", o.Ports)
 	}
@@ -262,20 +267,25 @@ func TestASMDivergenceValueChangedBetweenProbes(t *testing.T) {
 		"service": {change: func(t *testing.T, a *asmActive) {
 			a.nf.route("192.0.2.10:22", asmBannerServer(t, "220 mail.example.test ESMTP\r\n"))
 		},
-			probe: "asm_service_probe", args: `{"host":"www.example.test","port":22}`, keys: []string{"www.example.test 22/tcp: service"}},
+			probe: "asm_service_probe", args: `{"host":"www.example.test","port":22}`,
+			keys: []string{"www.example.test 192.0.2.10:22/tcp service: changed between two probes of asm_service_probe"}},
 		"tls": {change: func(t *testing.T, a *asmActive) { a.nf.route("192.0.2.10:443", asmDivCertServer(t, a.web)) },
 			probe: "asm_tls_inspect", args: `{"host":"www.example.test"}`,
 			// The new listener differs in its certificate (fingerprint and expiry) and in the suites it negotiates.
-			keys: []string{"www.example.test tls.fingerprint", "www.example.test tls.not_after", "www.example.test tls.protocols"}},
+			keys: []string{"www.example.test 192.0.2.10:443/tcp tls.fingerprint: changed between two probes of asm_tls_inspect",
+				"www.example.test 192.0.2.10:443/tcp tls.not_after: changed between two probes of asm_tls_inspect",
+				"www.example.test 192.0.2.10:443/tcp tls.protocols: changed between two probes of asm_tls_inspect"}},
 		"http": {change: func(t *testing.T, a *asmActive) {
 			a.nf.route("192.0.2.10:443", httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) })))
-		}, probe: "asm_http_fingerprint", args: `{"host":"www.example.test","scheme":"https"}`, keys: []string{"www.example.test http.status"}},
+		}, probe: "asm_http_fingerprint", args: `{"host":"www.example.test","scheme":"https"}`,
+			keys: []string{"www.example.test https 192.0.2.10:443/tcp http.status: changed between two probes of asm_http_fingerprint"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := newASMSwitchFixture(t)
 			base := asmDivBaseline(t, a)
 			ctx, run := a.asmFixture.run()
 			a.asmSwitchScan(ctx)
+			a.clock.set(a.clock.Now().Add(time.Minute)) // a later probe: another time, so a conflict, not a replay
 			c.change(t, a)
 			a.mustOK(ctx, c.probe, c.args)
 			asmDivAssertSafe(t, a, base, run.ID, asmDivFinish(t, a, ctx, run.ID), c.keys...)
@@ -283,14 +293,21 @@ func TestASMDivergenceValueChangedBetweenProbes(t *testing.T) {
 	}
 }
 
-// The same probes repeated with the same answers: replays of identical values are no divergence, and the run is
-// complete.
+// The same probes repeated with the same answers, at the same time (a replay) and later (a conflict that differs only
+// in its time and evidence reference): no divergence, and the run is complete.
 func TestASMDivergenceIdenticalRepeatsAreNone(t *testing.T) {
-	a := newASMSwitchFixture(t)
-	a.asmSwitchScan(a.ctx)
-	a.asmSwitchScan(a.ctx)
-	if o := asmDivFinish(t, a, a.ctx, a.run); o.Status != db.ASMRunComplete || o.Diverged != 0 || o.Section != "" || o.Stop != "" {
-		t.Errorf("run %+v: want complete without divergence", o)
+	for _, later := range []bool{false, true} {
+		t.Run(map[bool]string{false: "same time", true: "later"}[later], func(t *testing.T) {
+			a := newASMSwitchFixture(t)
+			a.asmSwitchScan(a.ctx)
+			if later {
+				a.clock.set(a.clock.Now().Add(time.Minute))
+			}
+			a.asmSwitchScan(a.ctx)
+			if o := asmDivFinish(t, a, a.ctx, a.run); o.Status != db.ASMRunComplete || o.Diverged != 0 || o.Section != "" || o.Stop != "" {
+				t.Errorf("run %+v: want complete without divergence", o)
+			}
+		})
 	}
 }
 
@@ -349,9 +366,8 @@ func TestASMDivergenceRecoveryIsPartialAndNotABaseline(t *testing.T) {
 	}
 }
 
-// Several TLS endpoints and both HTTP schemes of one host, each probed once, nothing changed, in either order under the
-// fixture's fixed clock: the buffer's last value is another endpoint's than the projection's newest, and both are
-// stored, so the run is complete without a divergence (no false alarm).
+// Several TLS endpoints and both HTTP schemes of one host, each probed once, nothing changed, in either order: each
+// endpoint holds its own value, so the run is complete without a divergence (no false alarm).
 func TestASMDivergenceSeveralEndpointsAreNone(t *testing.T) {
 	for _, order := range [][]string{{"443", "8443", "https", "http"}, {"8443", "443", "http", "https"}} {
 		t.Run(strings.Join(order, ","), func(t *testing.T) {
@@ -360,6 +376,7 @@ func TestASMDivergenceSeveralEndpointsAreNone(t *testing.T) {
 			a.nf.route("192.0.2.10:80", httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(404) })))
 			a.asmSwitchScan(a.ctx)
 			for _, step := range order {
+				a.clock.set(a.clock.Now().Add(time.Minute)) // distinct times: the newest stored value is not a tie
 				switch step {
 				case "443", "8443":
 					a.mustOK(a.ctx, "asm_tls_inspect", `{"host":"www.example.test","port":`+step+`}`)
@@ -371,5 +388,182 @@ func TestASMDivergenceSeveralEndpointsAreNone(t *testing.T) {
 				t.Errorf("run %+v: want complete without divergence", o)
 			}
 		})
+	}
+}
+
+// A real change masked by another endpoint's value (review B-2): the changed endpoint's new value equals the value the
+// run stored for another endpoint of the host. It is detected per endpoint, and the run is partial, never a baseline.
+func TestASMDivergenceMaskedChangeIsDetected(t *testing.T) {
+	t.Run("http", func(t *testing.T) {
+		a := newASMSwitchFixture(t)
+		base := asmDivBaseline(t, a)
+		ctx, run := a.asmFixture.run()
+		a.nf.route("192.0.2.10:80", httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(404) })))
+		a.asmSwitchScan(ctx) // https 443: 200 stored
+		a.clock.set(a.clock.Now().Add(time.Minute))
+		a.mustOK(ctx, "asm_http_fingerprint", `{"host":"www.example.test","scheme":"http"}`) // http 80: 404 stored
+		a.clock.set(a.clock.Now().Add(time.Minute))
+		a.nf.route("192.0.2.10:443", httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(404) })))
+		a.mustOK(ctx, "asm_http_fingerprint", `{"host":"www.example.test","scheme":"https"}`) // https now 404: refused, changed
+		asmDivAssertSafe(t, a, base, run.ID, asmDivFinish(t, a, ctx, run.ID),
+			"www.example.test https 192.0.2.10:443/tcp http.status: changed between two probes of asm_http_fingerprint")
+	})
+	t.Run("tls", func(t *testing.T) {
+		a := newASMSwitchFixture(t)
+		base := asmDivBaseline(t, a)
+		ctx, run := a.asmFixture.run()
+		other := asmDivCertServer(t, a.web)
+		a.nf.route("192.0.2.10:8443", other)
+		a.asmSwitchScan(ctx) // 443: the standard test certificate stored
+		a.clock.set(a.clock.Now().Add(time.Minute))
+		a.mustOK(ctx, "asm_tls_inspect", `{"host":"www.example.test","port":8443}`) // 8443: the other certificate stored
+		a.clock.set(a.clock.Now().Add(time.Minute))
+		a.nf.route("192.0.2.10:443", other) // 443 rotates to 8443's certificate
+		a.mustOK(ctx, "asm_tls_inspect", `{"host":"www.example.test"}`)
+		asmDivAssertSafe(t, a, base, run.ID, asmDivFinish(t, a, ctx, run.ID),
+			"www.example.test 192.0.2.10:443/tcp tls.fingerprint: changed between two probes of asm_tls_inspect",
+			"www.example.test 192.0.2.10:443/tcp tls.not_after: changed between two probes of asm_tls_inspect",
+			"www.example.test 192.0.2.10:443/tcp tls.protocols: changed between two probes of asm_tls_inspect")
+	})
+}
+
+// A round-robin host (two addresses; the guard checks the first in resolver order, asm/guard.go): a refused dial on one
+// address does not erase the port the run stored open on the other (review S-a), and a service that changed on one
+// address is detected even when the new name is the other address's (masked across addresses, review B-2).
+func TestASMDivergenceRoundRobin(t *testing.T) {
+	first := func(a *asmActive, ip string) {
+		other := map[string]string{"192.0.2.10": "192.0.2.11", "192.0.2.11": "192.0.2.10"}[ip]
+		a.res.mu.Lock()
+		a.res.names["www.example.test"] = []string{ip, other}
+		a.res.mu.Unlock()
+	}
+	t.Run("a refused dial on the other address", func(t *testing.T) {
+		a := newASMSwitchFixture(t)
+		first(a, "192.0.2.10")
+		a.asmSwitchScan(a.ctx) // 22 and 443 open on .10
+		a.clock.set(a.clock.Now().Add(time.Minute))
+		first(a, "192.0.2.11") // .11 has no listener: every port is refused there
+		a.mustOK(a.ctx, "asm_port_scan", `{"host":"www.example.test"}`)
+		o := asmDivFinish(t, a, a.ctx, a.run)
+		if o.Diverged != 0 || o.Section != "" || o.Stop == asmProjectionDivergenceStop {
+			t.Errorf("run %+v: a scan of another address is no closure", o)
+		}
+		if !slices.Contains(o.Ports, 22) || !slices.Contains(o.Ports, 443) {
+			t.Errorf("assets.json ports %v, want 22 and 443 (stored open on .10)", o.Ports)
+		}
+	})
+	t.Run("the stored address closed", func(t *testing.T) {
+		a := newASMSwitchFixture(t)
+		base := asmDivBaseline(t, a)
+		ctx, run := a.asmFixture.run()
+		first(a, "192.0.2.10")
+		a.asmSwitchScan(ctx)
+		a.clock.set(a.clock.Now().Add(time.Minute))
+		a.nf.mu.Lock()
+		delete(a.nf.routes, "192.0.2.10:22")
+		a.nf.mu.Unlock()
+		a.mustOK(ctx, "asm_port_scan", `{"host":"www.example.test"}`)
+		asmDivAssertSafe(t, a, base, run.ID, asmDivFinish(t, a, ctx, run.ID),
+			"www.example.test 192.0.2.10:22/tcp: open in the projection, closed in the run's last scan of the address")
+	})
+	t.Run("a service masked across addresses", func(t *testing.T) {
+		a := newASMSwitchFixture(t)
+		base := asmDivBaseline(t, a)
+		ctx, run := a.asmFixture.run()
+		a.nf.route("192.0.2.11:22", asmBannerServer(t, "220 mail.example.test ESMTP\r\n"))
+		first(a, "192.0.2.10")
+		a.asmSwitchScan(ctx) // .10:22 ssh stored
+		a.clock.set(a.clock.Now().Add(time.Minute))
+		first(a, "192.0.2.11")
+		a.mustOK(ctx, "asm_port_scan", `{"host":"www.example.test"}`)
+		a.mustOK(ctx, "asm_service_probe", `{"host":"www.example.test","port":22}`) // .11:22 smtp stored
+		a.clock.set(a.clock.Now().Add(time.Minute))
+		first(a, "192.0.2.10")
+		a.nf.route("192.0.2.10:22", asmBannerServer(t, "220 mail.example.test ESMTP\r\n")) // .10:22 becomes smtp
+		a.mustOK(ctx, "asm_service_probe", `{"host":"www.example.test","port":22}`)
+		asmDivAssertSafe(t, a, base, run.ID, asmDivFinish(t, a, ctx, run.ID),
+			"www.example.test 192.0.2.10:22/tcp service: changed between two probes of asm_service_probe")
+	})
+}
+
+// Same-host redirects (review B-1): the stored http observation is the root response (the URL the tool chose); the
+// buffer's HTTPInfo.Status is the final same-host hop. Detection compares stored root with observed root only, so an
+// ordinary redirect probed twice is no divergence. assets.json states the root status: the projection's meaning of
+// http.status (a question to the owner on #386; the parity test lists the gap).
+func TestASMDivergenceSameHostRedirectIsNone(t *testing.T) {
+	for name, c := range map[string]struct {
+		route  func(t *testing.T, a *asmActive)
+		scheme string
+		root   int
+	}{
+		"/ to /login": {route: func(t *testing.T, a *asmActive) {
+			a.nf.route("192.0.2.10:443", httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/" {
+					http.Redirect(w, r, "/login", http.StatusFound)
+					return
+				}
+				w.WriteHeader(200)
+			})))
+		}, scheme: "https", root: 302},
+		"http to https": {route: func(t *testing.T, a *asmActive) {
+			a.nf.route("192.0.2.10:80", httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, "https://www.example.test/", http.StatusMovedPermanently)
+			})))
+		}, scheme: "http", root: 301},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := newASMSwitchFixture(t)
+			c.route(t, a)
+			a.asmSwitchScan(a.ctx)
+			for i := 0; i < 2; i++ {
+				a.clock.set(a.clock.Now().Add(time.Minute))
+				a.mustOK(a.ctx, "asm_http_fingerprint", `{"host":"www.example.test","scheme":"`+c.scheme+`"}`)
+			}
+			if www, _ := asmSwitchFind(a.bufferOf(a.run), "www.example.test"); www.HTTP == nil || www.HTTP.Status != 200 {
+				t.Fatalf("precondition: the buffer's status is the final same-host hop, 200: %+v", www.HTTP)
+			}
+			if o := asmDivFinish(t, a, a.ctx, a.run); o.Status != db.ASMRunComplete || o.Diverged != 0 || o.Section != "" {
+				t.Errorf("run %+v: want complete without divergence", o)
+			}
+			var roots []int
+			for _, o := range a.observations() {
+				if o.Kind == "http" && o.Scheme == c.scheme {
+					st, _ := o.Fields["status"].(float64)
+					roots = append(roots, int(st))
+				}
+			}
+			if !slices.Equal(roots, []int{c.root}) {
+				t.Errorf("stored http observations of %s: %v, want the root status %d once", c.scheme, roots, c.root)
+			}
+		})
+	}
+}
+
+// The same inputs played twice (two fresh fixtures: a scan by several tools and sources, a same-host redirect on
+// http next to https, then the whole scan repeated later in the run) end identically: the same status and stop reason,
+// the same divergence keys (none), and byte-identical assets.json and changes.json. Detection and the projection are
+// deterministic across repeated runs.
+func TestASMDivergenceRepeatedInputsAreDeterministic(t *testing.T) {
+	play := func() (asmDivOutcome, string, string) {
+		a := newASMSwitchFixture(t)
+		a.nf.route("192.0.2.10:80", httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "https://www.example.test/", http.StatusMovedPermanently)
+		})))
+		a.asmSwitchScan(a.ctx)
+		a.clock.set(a.clock.Now().Add(time.Minute))
+		a.mustOK(a.ctx, "asm_http_fingerprint", `{"host":"www.example.test","scheme":"http"}`)
+		a.clock.set(a.clock.Now().Add(time.Minute))
+		a.asmSwitchScan(a.ctx)
+		o := asmDivFinish(t, a, a.ctx, a.run)
+		run := a.reload(&db.ASMRun{ID: a.run})
+		return o, a.artifact(run, "assets.json"), a.artifact(run, "changes.json")
+	}
+	o1, as1, ch1 := play()
+	o2, as2, ch2 := play()
+	if !reflect.DeepEqual(o1, o2) || as1 != as2 || ch1 != ch2 {
+		t.Errorf("two plays of the same inputs differ:\n%+v\n%+v\nassets equal %v, changes equal %v", o1, o2, as1 == as2, ch1 == ch2)
+	}
+	if o1.Status != db.ASMRunComplete || o1.Diverged != 0 {
+		t.Errorf("run %+v: want complete without divergence", o1)
 	}
 }

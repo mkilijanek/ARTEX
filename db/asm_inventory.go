@@ -53,6 +53,17 @@ import (
 //   - Trust: like the API inventory, the repository is not an authority for authorization or coverage. The caller (the
 //     gated ASM path, #384) must have authorized the target before it records what it saw.
 
+// ASMObservationConflictError is ErrASMObservationConflict (errors.Is) with the fields of the observation stored under
+// the key (as the database reads them back: numbers are float64; nil when they cannot be decoded). A caller compares the
+// two to tell a repeat that differs only in time or evidence reference from a changed value (review B1 on #386).
+type ASMObservationConflictError struct {
+	Stored map[string]any
+}
+
+func (e *ASMObservationConflictError) Error() string { return ErrASMObservationConflict.Error() }
+
+func (e *ASMObservationConflictError) Unwrap() error { return ErrASMObservationConflict }
+
 var (
 	// ErrASMObservationInvalid: the input is not a valid, sanitized observation (unknown kind, a field that is not
 	// allow-listed for the kind, a value out of bounds, fields over the byte cap, a bad identity or evidence reference).
@@ -60,6 +71,8 @@ var (
 	// ErrASMObservationConflict: the observation key (the same source's observation of the subject and kind in the run)
 	// exists with other content.
 	ErrASMObservationConflict = errors.New("asm inventory: conflicting observation")
+	// An ErrASMObservationConflict from RecordASMObservation is an *ASMObservationConflictError, which carries the fields
+	// of the observation the run already stored under the key.
 	// ErrASMInventoryNotFound: the schedule does not exist, or the run does not belong to the schedule.
 	ErrASMInventoryNotFound = errors.New("asm inventory: schedule or run not found")
 	// ErrASMInventoryAborted: the database aborted the transaction on every attempt. Nothing was written.
@@ -490,12 +503,17 @@ func recordASMObservationTx(ctx context.Context, tx *sql.Tx, p *asmPrepared) (re
 		return res, err
 	}
 	var same bool
-	switch qerr := tx.QueryRowContext(ctx, `SELECT basis = $6 AND fields = $8::jsonb AND evidence_ref = $9 AND observed_at = $10
+	var storedFields []byte
+	switch qerr := tx.QueryRowContext(ctx, `SELECT basis = $6 AND fields = $8::jsonb AND evidence_ref = $9 AND observed_at = $10, fields
 FROM asm_observations WHERE schedule_id = $1 AND run_id = $2 AND subject_kind = $3 AND subject_key = $4 AND kind = $5 AND source = $7`,
-		in.ScheduleID, in.RunID, p.spec.subject, subjectKey, in.Kind, p.spec.basis, in.Source, string(p.fields), in.EvidenceRef, p.observedAt).Scan(&same); {
+		in.ScheduleID, in.RunID, p.spec.subject, subjectKey, in.Kind, p.spec.basis, in.Source, string(p.fields), in.EvidenceRef, p.observedAt).Scan(&same, &storedFields); {
 	case qerr == nil:
 		if !same {
-			err = ErrASMObservationConflict
+			ce := &ASMObservationConflictError{}
+			if json.Unmarshal(storedFields, &ce.Stored) != nil {
+				ce.Stored = nil
+			}
+			err = ce
 			return res, err
 		}
 		res.Replay = true // nothing was written

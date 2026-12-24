@@ -218,8 +218,14 @@ func TestASMInventoryTwoSourcesSideBySide(t *testing.T) {
 	}
 	other := tlsOther
 	other.Fields = map[string]any{"fingerprint": fmt.Sprintf("%064x", 3)}
-	if _, err := d.RecordASMObservation(ctx, other); !errors.Is(err, ErrASMObservationConflict) {
+	_, err := d.RecordASMObservation(ctx, other)
+	if !errors.Is(err, ErrASMObservationConflict) {
 		t.Errorf("the same source with other content: %v, want ErrASMObservationConflict", err)
+	}
+	// The conflict carries the stored observation's fields, so a caller can tell a changed value from a repeat.
+	var ce *ASMObservationConflictError
+	if !errors.As(err, &ce) || ce.Stored["fingerprint"] != tlsOther.Fields["fingerprint"] {
+		t.Errorf("the conflict %#v does not carry the stored fields %v", err, tlsOther.Fields)
 	}
 	if after := snapshot(); after != before {
 		t.Errorf("a replay or a refused conflict changed the observations:\n%s\n%s", before, after)

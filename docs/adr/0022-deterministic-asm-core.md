@@ -365,21 +365,31 @@ buffer. `assets.json` is still `asm.Diff(baseline, current).Assets`; only the cu
 - **Projection divergence (review B1, owner decision of 2026-12-24: option B for v0.9.0m).** The durable model keeps
   one observation per run, source, subject and kind: a later probe of the same endpoint by the same tool in one run is
   a conflict and is not stored, and a port a later scan found closed leaves no row. The projection so keeps the run's
-  first value where the buffer keeps its last: a port that closed between two scans of a host stays open in
-  `assets.json`, and a service, TLS or HTTP value that changed between two probes keeps its first value. A finalize
-  detects it (`asmProjectionDivergence`): for the owned assets in both, a port open in the projection that the buffer no
-  longer has, a different service name, TLS fingerprint, `not_after` or protocol sweep, or HTTP status, makes the run
-  partial with stop reason `projection_divergence`; the counter `projection_divergences` counts the keys and
-  `summary.md` lists them. A buffer value the run stored for the asset (on another endpoint, source or address: an
-  asset holds one TLS and one HTTP value, the buffer the last probed endpoint's, the projection the newest stored one)
-  is no divergence; only a value the run observed and could not store is. Like `observation_missing`, such a run removes, closes and resolves nothing and is never a
-  baseline. The buffer only detects: `assets.json` and `changes.json` stay Diff over the projection, evidence and
-  provenance are untouched. Not compared, explicitly: the values not retained (`asmProjectionAccepted`), the
-  protocols and ciphers of a cut sweep, a field withheld by a conflict marker, `ips` (truncation, conflicts),
-  candidates, owned IP literals only listed, and what the projection lacks (that is `observation_missing`). A recovered
-  run has no buffer, so nothing is compared there; it is partial (interrupted) anyway. Limitation: the projected
-  `assets.json` of such a run still lists the first value; exact parity needs durable ordered observations (option A),
-  tracked as P1 in #614 with a schema design review before implementation.
+  first value: a port that closed between two scans of an address stays open in `assets.json`, and a service, TLS or
+  HTTP value that changed between two probes of an endpoint keeps its first value. The run detects it **per endpoint**
+  (`server/asm_divergence.go`), for owned assets:
+  - *a value change*: a write refused as a conflict (`db.ASMObservationConflictError`, which carries the stored row's
+    fields) is compared with the stored observation of the same endpoint, kind and tool, on the material fields only:
+    the service name, the TLS fingerprint and `not_after` (and protocols and ciphers when both hold a complete sweep),
+    the HTTP root status. Like is compared with like: the root response on both sides, never the buffer's final
+    same-host hop, and never another endpoint's, address's or scheme's value. A repeat that differs only in its time or
+    evidence reference is no divergence;
+  - *a port closure*: a `port_open` the run stored for an address whose last completed scan in the run found the port
+    closed (by the buffer's own rule: any non-open result of a full scan, a refused dial of a filtered one). Per address
+    and port: a refused dial on one address of a round-robin host says nothing about another address.
+
+  A divergence makes the run partial with stop reason `projection_divergence`; the counter `projection_divergences`
+  counts the keys and `summary.md` lists them (with a note when another stop reason took precedence). Like
+  `observation_missing`, such a run removes, closes and resolves nothing and is never a baseline. Detection only:
+  `assets.json` and `changes.json` stay Diff over the projection, evidence and provenance are untouched. Not detected,
+  explicitly: the values not retained (`asmProjectionAccepted`), the protocols and ciphers of a cut sweep, `ips`
+  (truncation, conflicts), candidates, owned IP literals only listed, and what the projection lacks (that is
+  `observation_missing`). A recovered run has no buffer, so the run's detection state is gone; it is partial
+  (interrupted) anyway. Limitation: the projected `assets.json` of such a run still lists the first value; exact parity
+  needs durable ordered observations (option A), tracked as P1 in #614 with a schema design review before
+  implementation. Open (owner question on #386): `http.status` in a projected `assets.json` is the root response (the
+  URL the tool chose), where the buffer-era file had the final same-host hop; the parity test lists it
+  (`asmGapHTTPRootStatus`).
 - **Parity stays a regression.** `TestASMProjectionParityWithLegacyProducer` and `TestASMSwitchGapsCurrentMismatch`
   keep comparing Diff over the buffer with Diff over the projection: the buffer is still filled by the same tools,
   and any difference outside `asmProjectionAccepted` is an undecided change of `assets.json`.

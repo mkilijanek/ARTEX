@@ -633,6 +633,20 @@ func (s *Server) asmPortScanCall(ctx context.Context, host string) func(ses *asm
 		}
 		obsDelta := s.asmRecordObservations(ctx, ses, "asm_port_scan", now, obs)
 		s.asmNotePortScan(wctx, ses, tg.host, scanned, filtered || stopWhy != "") // the port set the diff may qualify (#381)
+		// What this scan found per port of the checked address, by the rule the buffer applies above (gone): what the
+		// projection's stored port_open of the address is checked against at finalize (projection divergence, B1).
+		lastScan := make(map[int]bool, len(scanned))
+		for p, c := range scanned {
+			switch {
+			case slices.Contains(open, p):
+				lastScan[p] = true
+			case !filtered || c == asmDialRefused:
+				lastScan[p] = false
+			}
+		}
+		if buf, berr := s.asmBuf(wctx, ses.run.ID); berr == nil {
+			buf.noteEndpointScan(tg.d.Checked, lastScan)
+		}
 		if open == nil {
 			open = []int{}
 		}
