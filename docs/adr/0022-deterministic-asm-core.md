@@ -14,10 +14,10 @@
 
 - **Implementation status (update 2026-12-16, `main` at `432dd9b9`):** every slice #376-#392 is merged except #386
   (open). Its PR #477 (merge `0cb21678`) added the one-time legacy import (migration 5020, `db/asm_legacy_import.go`,
-  run at start by `server/asm_legacy_import.go`), but `assets.json` is still written from `asm.Diff` over the run
-  buffer (`server/asm_run.go`); the projection `server/asm_projection.go` is not the producer yet, blocked by the gaps
-  in `asmProjectionBlockers`. The acceptance #393 is open. Section 1 describes `main` at `33ef5d03`. Where `main`
-  differs from the text below:
+  run at start by `server/asm_legacy_import.go`). The `assets.json` producer was switched later (#386, update
+  2026-12-23, see "C7 producer switch" in section 2.4): `asmFinalize` (`server/asm_run.go`) writes `assets.json` and
+  `changes.json` as `asm.Diff` over the projection `server/asm_projection.go`, no longer over the run buffer. The
+  acceptance #393 is open. Section 1 describes `main` at `33ef5d03`. Where `main` differs from the text below:
   - **C1/C2.** `changes.json` lists every carried-over absence in `unverified` with a reason (`no_target`,
     `not_capable`, `no_entry`, `incomplete`, `failed`, `out_of_scope`, `coverage_not_achieved`, `run_incomplete`,
     `producer_not_run`, `candidate_no_credit`, `candidate_dns_empty`, `coverage_missing`; `asm/diff_coverage.go`), and findings with qualifying misses below the
@@ -174,8 +174,8 @@ becomes IPv4, zones are rejected), the port, the transport and an optional schem
   every imported row with source `legacy_import` and coverage `unverified`, and manufactures no observation, timestamp,
   coverage outcome or evidence reference that the legacy artifact does not contain.
 
-**C7 bounds and non-retained values (#386, owner decision of 2026-12-22).** These rules hold before and after a switch
-of the `assets.json` producer; this section does not switch it.
+**C7 bounds and non-retained values (#386, owner decision of 2026-12-22).** These rules hold before and after the
+switch of the `assets.json` producer ("C7 producer switch" below).
 
 - **Candidates are unverified metadata only.** A host the guard classifies as a candidate (`ownership: "unverified"`)
   is stored in its own tables (`asm_candidate_assets`, `asm_candidate_observations`; migration 5025), never in
@@ -235,8 +235,8 @@ of the `assets.json` producer; this section does not switch it.
   2026-12-23). A run with a truncated or refused record, with unstorable candidates, or with no record at all (an
   unreadable baseline, a recovered run) has unknown candidates: with `asm.DiffOptions.CandidatesUnknown`, Diff carries
   every baseline candidate it lacks unchanged, never as a miss, under the legacy rule and with coverage (reason
-  `incomplete`). The projection sets it from the run's notice (`asmCandidatesUnknown`); `asmFinalize` sets it for the
-  buffer when the run's selection is truncated (`asmCandidatesTruncated`), so both paths apply the same rule.
+  `incomplete`). The projection sets it from the run's notice (`asmCandidatesUnknown`), and since the producer switch
+  `asmFinalize` diffs with that value, read back from the notice it has just stored.
 - **Pruning.** In the same transaction, once a bound is exceeded: the oldest candidate observations first (by
   observation time, then run, then key), never those of the run being written or of the schedule's newest complete
   run; then the candidate assets no observation links any more, least recently seen first. Verified rows
@@ -251,7 +251,7 @@ of the `assets.json` producer; this section does not switch it.
   its artifact.
 
 **C7 `listed` record for an owned IP literal (#386, owner decisions of 2026-12-23, Q1 to Q5).** These rules hold on
-the buffer path now and on the projection path; the `assets.json` producer is switched separately.
+the buffer path (the live view and a failed run's salvage) and on the projection path, the `assets.json` producer.
 
 - **What a listing is.** `asm_record_asset` of an IP address the guard classifies as owned lists it: the address
   belongs to the defined scope. That is all. A listing is not evidence of presence, not coverage (it writes no coverage
@@ -304,6 +304,117 @@ the buffer path now and on the projection path; the `assets.json` producer is sw
   The stored observations decide, not the buffer: a buffer rebuilt for an ended run has no observation marks, and its
   `assets.json` carries baseline literals the run did not observe. Existing historical rows are kept: neither migration
   5026 nor this code deletes one. A literal with a qualifying observation keeps its row as before.
+
+**C7 producer switch (#386, update 2026-12-23).** With no blocker left (`asmProjectionBlockers` empty), the producer of
+`assets.json` and `changes.json` of a finalized run is the projection of the run's durable rows, no longer the run
+buffer. `assets.json` is still `asm.Diff(baseline, current).Assets`; only the current input changed.
+
+- **One transaction.** `asmFinalize` locks the run row, stores the run's candidates (`RecordCandidates`) and listing
+  (`RecordListed`) from the buffer, then reads the projection in the same transaction (`db.ASMRunTx.RunObservations`,
+  `RunCandidates`, `RunListed`): it sees what this finalize just wrote, and nothing uncommitted of another
+  transaction. An observation write locks the run row `FOR SHARE` and checks its status (#612), so an observation
+  write of the run either committed before the finalize's row lock was granted (and is read) or waits until the
+  finalize ends and is then refused with `db.ErrASMRunNotRunning` (it is never stored for the ended run): the read is
+  one consistent cut. The schedule's inventory advisory lock is not taken (a waiting writer holds
+  it). The artifacts, the counters and the run status are stored in the same transaction.
+- **What still comes from the buffer.** The findings (never durable, C8), `actions.log`, the scanned port sets
+  (`DiffOptions.ScannedPorts`), and the input of the candidate and listing records. The coverage manifest and the
+  endpoint mapping are read as before. The live view of a running run and a failed run's salvage still show the
+  buffer (with the listed rule).
+- **Accepted differences are real output differences now.** `assets.json` of a normal run no longer carries
+  `ports[].version`, `tls.issuer` (both marked `not_retained`), `tls.subject`, `tls.sans`, `http.title`,
+  `http.server`, `http.headers`, `http.redirects`, or the protocols and suites of a cut TLS sweep. Diff reads none of
+  them as a change (`TestASMAcceptedOmissionsDoNotChangeDiff`), against a buffer-era baseline that has them as well
+  (`TestASMProducerSwitchAfterABufferEraBaseline`). A run's candidates are the stored selection (at most 2,000), and a
+  refused or unstorable candidate record, like a truncated one, makes the run's candidates unknown.
+- **Fail closed.** A run whose durable rows lack what it observed is not complete, with stop reason
+  `observation_missing`: an observation write failed (`observation_write_failures` > 0), or an owned asset or open port of the buffer has no
+  counterpart in the projection (`asmProjectionMissing`: a write cut by the run's end). Such a run removes, closes and
+  resolves nothing and is never a baseline. A projection that cannot be read rolls the finalize back: the model's
+  `asm_finish_run` is refused, and the runner fails the run with stop reason `projection_unavailable`; that run gets no
+  `assets.json` (neither the buffer's copy nor a partial one) and no `changes.json`. The same holds for a finalize that
+  fails for another reason (a listing or candidate write, an artifact over its cap, the commit): the run is failed
+  `finalize_failed`, and neither the runner's flush nor the salvage writes the buffer's `assets.json` in its place.
+- **More addresses than an observation holds (owner decision D3-a on #386, 2026-12-24).** The limit stays at 32
+  addresses of one family per `dns_a`/`dns_aaaa` observation, and the fields' 1,024-byte cap (fewer long IPv6
+  addresses). A family that does not fit is stored truncated, with a validated `omitted` count (1..4,096; absent, as on
+  every earlier observation, means complete). Addresses are deduplicated first (an IPv4-mapped IPv6 address is its IPv4
+  address); the baseline's addresses of the host that are in the answer are kept first, then address order, so the
+  stored set is the same for any order of the same answer and does not churn while the answer does not change. The
+  guard's own cut of a resolution to its first 64 entries is counted in `omitted` as well (`asm.Decision.CutV4/CutV6`,
+  never classified, dialled or stored). The truncation is not a write failure: the run stays complete, the counter
+  `addresses_truncated` counts the addresses left out and `summary.md` names it; a write that fails is still
+  `observation_missing`. An omitted address is not absent: the projection names the host in
+  `asm.DiffOptions.TruncatedIPs`, at finalize and at recovery, and the inventory reconciliation then does not call the
+  host shadow IT when no stored address matches, nor any inventory IP address possibly decommissioned while a set is
+  truncated (any family, so a true decommissioning of an address is not reported in such a run: deliberately
+  conservative until per-address incompleteness accounting exists, owner decision D3-a.3); a match through a stored
+  address is kept. Nothing else in Diff reads IP sets, and the server passes no inventory to Diff yet, so today the
+  visible effect is the counter, the summary line and the run staying complete. A v0.8.9m `assets.json` with more than
+  32 addresses of a family is still a usable baseline; the legacy import rejects that one fact.
+  - *The guard's cut (D3-a.1).* The guard keeps its cut of a resolution to the first 64 entries, in the resolver's
+    order, and classifies only those. The address selection above is fully deterministic only within that limit: for a
+    longer answer the resolver's order decides which addresses reach it. Omitted addresses grant nothing: scope
+    classification, authorization and the scope are unchanged. Any reordering of deduplication, sorting and
+    classification needs its own security review after the release.
+  - *A family cut entirely (D3-a.2).* When the guard's cut leaves no address of a family, the observation of that family
+    has an empty `addrs` with `omitted` (at least 1; an empty `addrs` without it, or with 0, is refused). It states that
+    the family is incomplete, nothing else: it makes no asset present (the projection skips it except to name the host
+    in `TruncatedIPs`), it is no absence (no miss, no removal), no coverage entry or credit (the resolution's
+    `dns_resolve` stays the guard's) and no NXDOMAIN.
+- **Projection divergence (review B1, owner decision of 2026-12-24: option B for v0.9.0m).** The durable model keeps
+  one observation per run, source, subject and kind: a later probe of the same endpoint by the same tool in one run is
+  a conflict and is not stored, and a port a later scan found closed leaves no row. The projection so keeps the run's
+  first value: a port that closed between two scans of an address stays open in `assets.json`, and a service, TLS or
+  HTTP value that changed between two probes of an endpoint keeps its first value. The run detects it **per endpoint**
+  (`server/asm_divergence.go`), for owned assets:
+  - *a value change*: a write refused as a conflict (`db.ASMObservationConflictError`, which carries the stored row's
+    fields) is compared with the stored observation of the same endpoint, kind and tool, on the material fields only:
+    the service name, the TLS fingerprint and `not_after` (and protocols and ciphers when both hold a complete sweep),
+    the HTTP requested status (root with root) and final status (final with final, when both rows hold one). Like is
+    compared with like, never another endpoint's, address's or scheme's value, and a final status a historical row
+    lacks never diverges. A repeat that differs only in its time or evidence reference is no divergence;
+  - *a port closure*: a `port_open` the run stored for an address whose last completed scan in the run found the port
+    closed (by the buffer's own rule: any non-open result of a full scan, a refused dial of a filtered one). Per address
+    and port: a refused dial on one address of a round-robin host says nothing about another address.
+  - *conservative edges*: a value that changes and changes back within the run (X, Y, X) still counts, because the run
+    observed Y and could not store it (option B cannot tell a flap from a change; #614 can). A divergence the run
+    cannot record (its buffer cannot be read) counts as an observation write failure, so the run ends
+    `observation_missing` instead of complete.
+
+  A divergence makes the run partial with stop reason `projection_divergence`; the counter `projection_divergences`
+  counts the keys and `summary.md` lists them (with a note when another stop reason took precedence). Like
+  `observation_missing`, such a run removes, closes and resolves nothing and is never a baseline. Detection only:
+  `assets.json` and `changes.json` stay Diff over the projection, evidence and provenance are untouched. Not detected,
+  explicitly: the values not retained (`asmProjectionAccepted`), the protocols and ciphers of a cut sweep, `ips`
+  (truncation, conflicts), candidates, owned IP literals only listed, and what the projection lacks (that is
+  `observation_missing`). A recovered run has no buffer, so the run's detection state is gone; it is partial
+  (interrupted) anyway. Limitation: the projected `assets.json` of such a run still lists the first value; exact parity
+  needs durable ordered observations (option A), tracked as P1 in #614 with a schema design review before
+  implementation.
+- **`http.status` (owner decision D1 on #386, 2026-12-25: option A).** The released meaning is kept: `http.status` is
+  the status of the final same-host hop after redirects (v0.8.9m `asm_active.go`, `own.Status`). The `http`
+  observation gains an optional `final_status` (100..599, validated at the kind's allowlist in Go; the jsonb column is
+  unchanged, no migration) beside `status` (the response to the requested URL) and `redirect_count`; no redirect URL
+  and no structured hop is stored (C7). `assets.json` gains `http.requested_status`, the requested URL's status, on the
+  projection and the buffer alike. An observation written before D1 has no `final_status`: with `redirect_count` 0 its
+  `status` is the final hop; with a redirect its final status is unknown, so the projection omits `http.status` and
+  marks it `not_retained` (`asm.NotRetainedHTTPStatus`), never taking the root's. Which endpoint's `http` an asset
+  states is unchanged (the newest stored observation). `TestASMProjectionParityWithLegacyProducer` covers a same-host
+  redirect with no accepted gap.
+- **Parity stays a regression.** `TestASMProjectionParityWithLegacyProducer` and `TestASMSwitchGapsCurrentMismatch`
+  keep comparing Diff over the buffer with Diff over the projection: the buffer is still filled by the same tools,
+  and any difference outside `asmProjectionAccepted` is an undecided change of `assets.json`.
+- **Downgrade.** A complete run's `assets.json` now carries `not_retained` whenever an asset has a port or TLS (and
+  `conflicts` when sources disagree, #561, and `http.requested_status` when an asset has HTTP, D1). A binary that does not know these fields (v0.8.9m and every release
+  before #599: its strict reader disallows unknown fields) refuses such a file as a baseline: each of its runs ends
+  failed `baseline_unreadable`, so none becomes complete, for as long as the newest complete run is one written after
+  this change. It fails closed (nothing is removed or resolved), but a schedule makes no progress on that binary.
+  Owner decision 2 on #386 (2026-12-24): no baseline is reset automatically; the way back is the pre-upgrade backup
+  (database and `data/`), verified after the restore (database, migration ledger, artifacts); a baseline rebuild
+  without a backup is an explicit operator decision; observations and findings are never deleted; and a downgrade is
+  not claimed as supported while no test runs the procedure (`docs/schema-upgrade.md`, "Going back below the producer
+  switch").
 
 ### 2.5 Deterministic discovery engine (step 5)
 

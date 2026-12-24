@@ -163,7 +163,17 @@ DELETE FROM asm_listed_addresses WHERE schedule_id = $1 AND run_id NOT IN (SELEC
 // ListASMRunListed returns the addresses run runID of schedule scheduleID listed, by address. A run of another schedule
 // has none.
 func (d *DB) ListASMRunListed(ctx context.Context, scheduleID, runID int64) ([]ASMRunListed, error) {
-	rows, err := d.QueryContext(ctx, `SELECT address, source, listed_at FROM asm_listed_addresses
+	return listASMRunListed(ctx, d, scheduleID, runID)
+}
+
+// RunListed is ListASMRunListed of the locked run, read in its transaction, so it includes the listing this transaction
+// stored (RecordListed) before it commits (server asmFinalize, #386).
+func (t *ASMRunTx) RunListed() ([]ASMRunListed, error) {
+	return listASMRunListed(t.ctx, t.tx, t.Run.ScheduleID, t.Run.ID)
+}
+
+func listASMRunListed(ctx context.Context, q asmQuerier, scheduleID, runID int64) ([]ASMRunListed, error) {
+	rows, err := q.QueryContext(ctx, `SELECT address, source, listed_at FROM asm_listed_addresses
 WHERE schedule_id = $1 AND run_id = $2 ORDER BY address COLLATE "C"`, scheduleID, runID)
 	if err != nil {
 		return nil, err

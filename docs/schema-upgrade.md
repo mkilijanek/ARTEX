@@ -1139,8 +1139,8 @@ bounds and non-retained values", owner decision of 2026-12-22).
 - **Pruning.** In the finalize transaction: the oldest candidate observations first, never those of the run being
   written or of the newest complete run, then the candidate assets no observation links. No verified row is touched.
 - **Rows.** No existing row changes. Runs before `5025` get no candidate row and no notice; nothing is reconstructed
-  (`TestMigrationASMCandidatesUpgradeKeepsInventory`). `assets.json` is still written from the run's buffer and lists
-  the candidates as before.
+  (`TestMigrationASMCandidatesUpgradeKeepsInventory`). `assets.json` lists the candidates as before; since the producer
+  switch (#386, see "Migration 5026") it lists the run's stored selection.
 - **Downgrade-safe: yes.** A binary that does not ship `5025` refuses the database unless it is started with
   `ARTEX_SCHEMA_ALLOW_NEWER=5025`; it neither reads nor writes the three tables.
 - **Ledger.** Twenty-nine rows after a start, ending with `5025`. The reference catalog has three more tables (103).
@@ -1201,6 +1201,17 @@ bounds and non-retained values", owner decision of 2026-12-22).
   (`TestMigrationASMListedUpgradeKeepsInventory`, `TestUpgradeV089mListedLiteralKeepsHistory`).
 - **Downgrade-safe: yes.** A binary that does not ship `5026` refuses the database unless it is started with
   `ARTEX_SCHEMA_ALLOW_NEWER=5026`; it neither reads nor writes the table.
+- **Producer switch (#386, no migration of its own).** In the same release, `assets.json` and `changes.json` of a
+  finalized run are written from the projection of the run's durable rows (ADR 0022 section 2.4, "C7 producer
+  switch"). Every complete run's `assets.json` then carries the asset field `not_retained` (an asset with a port or
+  TLS), `http.requested_status` (an asset with HTTP, owner decision D1) and, when sources disagree, `conflicts`. The
+  `http` observation's optional `final_status` is a validated jsonb field, no migration. A binary that does not know
+  these fields (v0.8.9m and every release
+  before it; its reader refuses unknown fields) reads such a file as an unreadable baseline: started with
+  `ARTEX_SCHEMA_ALLOW_NEWER` or after the drop recipes, each of its runs ends failed `baseline_unreadable` for as long
+  as the newest complete run is one written after the switch. Nothing is removed or resolved, but the schedule makes no
+  progress on that binary. The drop recipes do not touch run artifacts, and nothing resets a baseline automatically.
+  The way back is the pre-upgrade backup: see "Going back below the producer switch" below.
 - **Ledger.** Thirty rows after a start, ending with `5026`. The reference catalog has one more table (104).
 - **Drop recipe.** `db/testdata/upgrade/rollback-drop-5026.sql` acts only when `5026` is the newest fork migration under
   its shipped name, and drops the table and the ledger row in one transaction. The loss is limited to the stored
@@ -1208,6 +1219,61 @@ bounds and non-retained values", owner decision of 2026-12-22).
   the others refuse while `5026` is recorded. Tested by `TestMigrationASMListedDropRecipeIsGuardedAndReversible` (up,
   down and up again).
 - **Number.** `5026` is the next free number after `5025` (ADR 0022 C10), the last migration on main; it is final.
+
+#### Going back below the producer switch
+
+Owner decision 2 on #386 (2026-12-24). **A downgrade below this release is not claimed as supported.** The procedure
+below is documented, but no automated test runs it (the release's rollback check of it is NOT_RUN); rehearse it on a
+copy first (the setup of "Dry run on a restored copy of a real database"). Nothing in ARTEX resets a baseline
+automatically, and no step below deletes an observation or a finding of the database you leave.
+
+**The safe way back: the pre-upgrade backup.** Step 1 of "Before you start" took it with `scripts/backup.sh`. Use one
+taken with `--with-data` if the instance keeps worker artifacts and evidence in `data/`; the ASM run artifacts
+(`assets.json`, `changes.json`, `findings.json`, `summary.md`, `actions.log`) are rows of `asm_run_artifacts` and come
+back with the database dump.
+
+1. **Keep what the newer release recorded.** Stop every ARTEX instance, then take a full dump of the upgraded
+   database, and of `data/`, with `scripts/backup.sh --with-data --output-dir <another directory>`, and keep both.
+   The restore replaces the database: observations, findings, runs and artifacts recorded after the upgrade exist
+   afterwards only in this dump. Do not delete it.
+2. **Restore** the pre-upgrade dump into a **freshly created database** ("Restores" above: only a full dump, never a
+   partial or data-only restore, never an edited ledger), and the matching `data/` archive into an empty `data/`
+   directory. Both must come from the same `scripts/backup.sh` run.
+3. **Start the older release** you upgraded from, without `ARTEX_SCHEMA_ALLOW_NEWER`. Its start must not refuse the
+   ledger; if it does, the database is not the pre-upgrade one: stop and restore again.
+
+**Verify after the restore**, before any schedule runs (prefix each `psql` as in "`psql` with the shipped Compose
+file"):
+
+- **Database.** `ARTEX_PG_DSN` (or `POSTGRES_DB`) names the database you restored into ("Check the database name
+  after a restore"), and the console does not ask for first-run setup.
+- **Migration ledger.** `SELECT version, name FROM schema_migrations ORDER BY version` lists exactly the ledger of the
+  release you went back to; for v0.8.9m it ends with `5023` and has none of `5024`, `5025`, `5026`.
+  `SELECT to_regclass('asm_listed_addresses'), to_regclass('asm_candidate_assets')` returns two NULLs.
+- **Artifacts.** No `assets.json` of the restored database carries the newer fields:
+  ```sql
+  SELECT count(*) FROM asm_run_artifacts
+   WHERE name = 'assets.json' AND (position('"not_retained"' in convert_from(content, 'UTF8')) > 0
+                                   OR position('"conflicts"' in convert_from(content, 'UTF8')) > 0
+                                   OR position('"requested_status"' in convert_from(content, 'UTF8')) > 0);
+  ```
+  returns `0`; the newest complete run of each schedule has an `assets.json` and a `findings.json` that are not
+  truncated (`SELECT r.schedule_id, r.id, a.name, a.truncated FROM asm_runs r JOIN asm_run_artifacts a ON a.run_id =
+  r.id WHERE r.status = 'complete' AND r.complete AND a.name IN ('assets.json', 'findings.json') AND r.id = (SELECT
+  max(id) FROM asm_runs WHERE schedule_id = r.schedule_id AND status = 'complete' AND complete)`), and the `data/`
+  tree matches the archive (`tar -tzf` against `find data -type f`).
+- **Counts.** The row counts of `asm_runs`, `asm_run_artifacts`, `asm_observations` and `findings` equal the ones the
+  dump holds (count them in the setup of "Dry run on a restored copy of a real database" before you switch).
+- **First run.** The first run of each schedule on the older release ends without `baseline_unreadable`.
+
+**Without a pre-upgrade backup** there is no supported way back. The older release on the upgraded database (with
+`ARTEX_SCHEMA_ALLOW_NEWER`, or after the drop recipes) fails closed: each run ends failed `baseline_unreadable` and
+removes, resolves and publishes nothing. The recommended course is to keep or return to the newer release. Getting a
+schedule to progress on the older release needs a new baseline, and that is an **explicit operator decision**: no
+binary, recipe or script of this release makes it, and it must not be made by deleting runs, artifacts, observations
+or findings. No step of this procedure deletes an observation (`asm_observations`) or a finding. The drop recipes are
+not part of it: those of `5025` and `5026` drop the stored candidates and listings (their sections state the loss), so
+take the dump of step 1 before running any of them.
 
 ### Migration 5004 (Signal sidecar)
 

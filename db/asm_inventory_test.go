@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -218,8 +219,14 @@ func TestASMInventoryTwoSourcesSideBySide(t *testing.T) {
 	}
 	other := tlsOther
 	other.Fields = map[string]any{"fingerprint": fmt.Sprintf("%064x", 3)}
-	if _, err := d.RecordASMObservation(ctx, other); !errors.Is(err, ErrASMObservationConflict) {
+	_, err := d.RecordASMObservation(ctx, other)
+	if !errors.Is(err, ErrASMObservationConflict) {
 		t.Errorf("the same source with other content: %v, want ErrASMObservationConflict", err)
+	}
+	// The conflict carries the stored observation's fields, so a caller can tell a changed value from a repeat.
+	var ce *ASMObservationConflictError
+	if !errors.As(err, &ce) || ce.Stored["fingerprint"] != tlsOther.Fields["fingerprint"] {
+		t.Errorf("the conflict %#v does not carry the stored fields %v", err, tlsOther.Fields)
 	}
 	if after := snapshot(); after != before {
 		t.Errorf("a replay or a refused conflict changed the observations:\n%s\n%s", before, after)
@@ -530,4 +537,40 @@ func TestASMInventoryRunDeleteKeepsAssetsAndEndpoints(t *testing.T) {
 func asmTestAddrs(v any) []any {
 	a, _ := v.([]any)
 	return a
+}
+
+// The optional final_status of an http observation (owner decision D1 on #386): a status 100..599 is stored and read
+// back beside the requested URL's status; anything else is refused, and an observation without it stays valid.
+func TestASMInventoryHTTPFinalStatus(t *testing.T) {
+	d, sid, run := asmInvTestDB(t, "asminvfinal")
+	ctx := context.Background()
+	ok := asmTestEndpointObservation(sid, run, "www.example.test", "192.0.2.10", "http",
+		map[string]any{"status": 302, "redirect_count": 1, "final_status": 200}, asmT0)
+	if _, err := d.RecordASMObservation(ctx, ok); err != nil {
+		t.Fatalf("a valid final_status: %v", err)
+	}
+	old := asmTestEndpointObservation(sid, run, "old.example.test", "192.0.2.11", "http", map[string]any{"status": 301, "redirect_count": 1}, asmT0)
+	if _, err := d.RecordASMObservation(ctx, old); err != nil {
+		t.Fatalf("an observation without final_status: %v", err)
+	}
+	for name, v := range map[string]any{"below 100": 99, "above 599": 600, "text": "200", "fractional": 200.5} {
+		bad := asmTestEndpointObservation(sid, run, "bad.example.test", "192.0.2.12", "http", map[string]any{"status": 200, "final_status": v}, asmT0)
+		if _, err := d.RecordASMObservation(ctx, bad); !errors.Is(err, ErrASMObservationInvalid) {
+			t.Errorf("final_status %s: %v, want ErrASMObservationInvalid", name, err)
+		}
+	}
+	obs, err := d.ListASMRunObservations(ctx, sid, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, o := range obs {
+		if o.Kind == "http" {
+			got = append(got, fmt.Sprintf("%s %v %v", o.Host, o.Fields["status"], o.Fields["final_status"]))
+		}
+	}
+	slices.Sort(got)
+	if want := []string{"old.example.test 301 <nil>", "www.example.test 302 200"}; !slices.Equal(got, want) {
+		t.Errorf("read back %q, want %q", got, want)
+	}
 }

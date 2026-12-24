@@ -53,6 +53,17 @@ import (
 //   - Trust: like the API inventory, the repository is not an authority for authorization or coverage. The caller (the
 //     gated ASM path, #384) must have authorized the target before it records what it saw.
 
+// ASMObservationConflictError is ErrASMObservationConflict (errors.Is) with the fields of the observation stored under
+// the key (as the database reads them back: numbers are float64; nil when they cannot be decoded). A caller compares the
+// two to tell a repeat that differs only in time or evidence reference from a changed value (review B1 on #386).
+type ASMObservationConflictError struct {
+	Stored map[string]any
+}
+
+func (e *ASMObservationConflictError) Error() string { return ErrASMObservationConflict.Error() }
+
+func (e *ASMObservationConflictError) Unwrap() error { return ErrASMObservationConflict }
+
 var (
 	// ErrASMObservationInvalid: the input is not a valid, sanitized observation (unknown kind, a field that is not
 	// allow-listed for the kind, a value out of bounds, fields over the byte cap, a bad identity or evidence reference).
@@ -60,6 +71,8 @@ var (
 	// ErrASMObservationConflict: the observation key (the same source's observation of the subject and kind in the run)
 	// exists with other content.
 	ErrASMObservationConflict = errors.New("asm inventory: conflicting observation")
+	// An ErrASMObservationConflict from RecordASMObservation is an *ASMObservationConflictError, which carries the fields
+	// of the observation the run already stored under the key.
 	// ErrASMInventoryNotFound: the schedule does not exist, or the run does not belong to the schedule.
 	ErrASMInventoryNotFound = errors.New("asm inventory: schedule or run not found")
 	// ErrASMInventoryAborted: the database aborted the transaction on every attempt. Nothing was written.
@@ -118,7 +131,11 @@ var asmObservationKinds = map[string]asmKindSpec{
 	"service":      {subject: "endpoint", basis: "observed", fields: map[string]asmFieldRule{"name": asmMatch(asmServiceRE), "product": asmMatch(asmProductRE), "version": asmMatch(asmVersionRE)}, required: []string{"name"}},
 	"service_hint": {subject: "endpoint", basis: "inferred", fields: map[string]asmFieldRule{"name": asmMatch(asmServiceRE)}, required: []string{"name"}},
 	"tls":          {subject: "endpoint", basis: "observed", fields: map[string]asmFieldRule{"fingerprint": asmMatch(apiDigestRE), "not_after": asmTimeRule, "protocols": asmTLSProtocols, "ciphers": asmTLSCiphers, "san_count": asmIntRule(0, 10000)}},
-	"http":         {subject: "endpoint", basis: "observed", fields: map[string]asmFieldRule{"status": asmIntRule(100, 599), "redirect_count": asmIntRule(0, 20)}, required: []string{"status"}},
+	// http: status is the response to the requested URL (the root); final_status, optional (#386 owner decision D1 of
+	// 2026-12-25), the status of the final same-host hop after redirects. An observation without final_status (every
+	// earlier one) holds the final status only when redirect_count is 0. No redirect URL is stored (ADR 0022 C7).
+	"http": {subject: "endpoint", basis: "observed", fields: map[string]asmFieldRule{"status": asmIntRule(100, 599), "redirect_count": asmIntRule(0, 20),
+		"final_status": asmIntRule(100, 599)}, required: []string{"status"}},
 }
 
 func asmMatch(re *regexp.Regexp) asmFieldRule {
@@ -490,12 +507,17 @@ func recordASMObservationTx(ctx context.Context, tx *sql.Tx, p *asmPrepared) (re
 		return res, err
 	}
 	var same bool
-	switch qerr := tx.QueryRowContext(ctx, `SELECT basis = $6 AND fields = $8::jsonb AND evidence_ref = $9 AND observed_at = $10
+	var storedFields []byte
+	switch qerr := tx.QueryRowContext(ctx, `SELECT basis = $6 AND fields = $8::jsonb AND evidence_ref = $9 AND observed_at = $10, fields
 FROM asm_observations WHERE schedule_id = $1 AND run_id = $2 AND subject_kind = $3 AND subject_key = $4 AND kind = $5 AND source = $7`,
-		in.ScheduleID, in.RunID, p.spec.subject, subjectKey, in.Kind, p.spec.basis, in.Source, string(p.fields), in.EvidenceRef, p.observedAt).Scan(&same); {
+		in.ScheduleID, in.RunID, p.spec.subject, subjectKey, in.Kind, p.spec.basis, in.Source, string(p.fields), in.EvidenceRef, p.observedAt).Scan(&same, &storedFields); {
 	case qerr == nil:
 		if !same {
-			err = ErrASMObservationConflict
+			ce := &ASMObservationConflictError{}
+			if json.Unmarshal(storedFields, &ce.Stored) != nil {
+				ce.Stored = nil
+			}
+			err = ce
 			return res, err
 		}
 		res.Replay = true // nothing was written
@@ -576,7 +598,28 @@ type ASMRunObservation struct {
 // then source in byte order, so that the rows of several sources for one subject and kind come in the same order on
 // every read, #542). Every source's row is returned. A run of another schedule has none.
 func (d *DB) ListASMRunObservations(ctx context.Context, scheduleID, runID int64) ([]ASMRunObservation, error) {
-	rows, err := d.QueryContext(ctx, `SELECT a.host, a.ownership, a.third_party, a.external_hosting, a.first_seen, a.last_seen,
+	return listASMRunObservations(ctx, d, scheduleID, runID)
+}
+
+// RunObservations is ListASMRunObservations of the locked run, read in its transaction (the producer of assets.json,
+// server asmFinalize, #386). RecordASMObservation locks the run row FOR SHARE and checks its status
+// (lockASMRunRunning), which conflicts with the FOR UPDATE this transaction holds: a write of this run either committed
+// before the lock was granted (and is read here) or waits for this transaction to end and is then refused with
+// ErrASMRunNotRunning, because the run has ended (#612, owner decision 5): it is never stored for the ended run, not
+// merely left out of this read. The read is one consistent cut of the run's observations. The schedule's inventory
+// lock is deliberately not taken here: a waiting writer holds it.
+func (t *ASMRunTx) RunObservations() ([]ASMRunObservation, error) {
+	return listASMRunObservations(t.ctx, t.tx, t.Run.ScheduleID, t.Run.ID)
+}
+
+// asmQuerier is what *DB and *sql.Tx share for a read of several rows, so a read is one statement in both.
+type asmQuerier interface {
+	asmRowQuerier
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func listASMRunObservations(ctx context.Context, q asmQuerier, scheduleID, runID int64) ([]ASMRunObservation, error) {
+	rows, err := q.QueryContext(ctx, `SELECT a.host, a.ownership, a.third_party, a.external_hosting, a.first_seen, a.last_seen,
   COALESCE(o.endpoint_key, ''), COALESCE(host(e.ip), ''), COALESCE(e.port, 0), COALESCE(e.transport, ''), COALESCE(e.scheme, ''),
   COALESCE(e.vhost, ''), o.kind, o.basis, o.source, o.fields::text, o.evidence_ref, o.observed_at
 FROM asm_observations o

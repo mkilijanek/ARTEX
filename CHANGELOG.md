@@ -4,6 +4,64 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed: ASM `assets.json` and `changes.json` are written from the durable model (#386, Refs #393)
+
+- The producer switch of ADR 0022 C7. A finalized run's `assets.json` and `changes.json` are `asm.Diff` over the
+  projection of the run's stored observations, candidates and listing, read in the finalize transaction, no longer over
+  the in-memory run buffer. `findings.json`, `actions.log`, the live view of a running run and a failed run's salvage
+  are unchanged.
+- What a normal run's `assets.json` no longer carries: `ports[].version` and `tls.issuer` (the asset is marked
+  `not_retained` instead, which `asm.Diff` reads as unknown), `tls.subject`, `tls.sans`, `http.title`, `http.server`,
+  `http.headers`, `http.redirects`, and the protocols and suites of a cut TLS sweep. None of them is a change against
+  a baseline written before the switch: no version, certificate, port or asset change follows from their absence.
+- The run's candidates in `assets.json` are the stored selection (at most 2,000 per run). A refused candidate record
+  or one with unstorable candidates now makes the run's candidates unknown, as a truncated one did: a baseline
+  candidate the run lacks is carried, never counted as a miss.
+- The run counter `assets` counts the projected assets.
+- Fail closed. A run whose observation could not be stored (`observation_write_failures` > 0), or whose stored rows
+  lack an owned asset or open port the run observed,
+  is not complete: stop reason `observation_missing`, nothing removed, closed or resolved, never a baseline. When the
+  stored rows cannot be read at all, the finalize stores nothing; the model's `asm_finish_run` is refused, and the
+  runner fails the run with stop reason `projection_unavailable`, without `assets.json` or `changes.json`. A finalize
+  that fails for another reason ends the run `finalize_failed`, also without an `assets.json` from the buffer.
+- A resolution with more addresses of one family than an observation holds (32, or the 1,024-byte cap of the fields)
+  is stored truncated, with a validated `omitted` count, instead of failing the write (owner decision D3-a on #386).
+  Deduplicated first; the baseline's addresses that are still in the answer are kept first, then address order; the
+  guard's cut to the first 64 entries is counted too. The run stays complete; the counter `addresses_truncated` and a
+  `summary.md` line report the addresses left out. The host is passed to `asm.Diff` as `DiffOptions.TruncatedIPs` at
+  finalize and at recovery: inventory reconciliation reads no omitted address as absent (no shadow IT, no possibly
+  decommissioned from it; while any set is truncated no inventory address is possibly decommissioned, a conservative
+  rule until per-address accounting exists). A write that fails is still `observation_missing`. Observations without
+  `omitted` (every earlier one) are complete sets. The guard's 64-entry cut is kept: the selection is fully
+  deterministic only within it, and omitted addresses grant nothing (no classification, authorization or scope
+  change). A family the guard cut entirely is stored as an empty `addrs` with `omitted` ≥ 1 (an empty `addrs` is
+  refused otherwise): incompleteness only, never presence, absence, coverage or NXDOMAIN.
+- Projection divergence (known limitation, review B1, option B). The stored observations keep one value per tool,
+  endpoint and kind in a run, so a port that closed between two scans of a host in one run, or a service, TLS or HTTP
+  value that changed between two probes, keeps its first value in `assets.json`. Such a run is now partial with stop
+  reason `projection_divergence` (counter `projection_divergences`, the keys listed in `summary.md`): it removes,
+  closes and resolves nothing and is never a baseline. Detection is per endpoint: a later probe refused as a conflict
+  is compared with the stored observation of the same endpoint, kind and tool (service name; TLS fingerprint,
+  `not_after`, protocols and ciphers of two complete sweeps; HTTP root status), and a stored open port with the last
+  scan of the same address. A repeat that differs only in time or evidence reference, a scan of another address of a
+  round-robin host, values not retained, a cut TLS sweep, address sets, candidates and listed IP literals raise no
+  divergence. A value that changes and changes back (X, Y, X) still counts (conservative), and a divergence that
+  cannot be recorded counts as an observation write failure (`observation_missing`). A recovered run cannot be checked (no buffer) and is partial anyway. Exact parity (durable ordered
+  observations) is #614.
+- `http.status` keeps its released meaning, the final same-host hop after redirects (owner decision D1 on #386). The
+  durable `http` observation gains an optional `final_status` (no migration; no redirect URL is stored), and
+  `assets.json` gains `http.requested_status`, the status of the requested URL itself. An observation written before
+  this release that followed a redirect has no final status: `http.status` is then omitted and marked `not_retained`,
+  never taken from the root. Divergence detection compares requested with requested and final with final.
+- Downgrade: a complete run's `assets.json` now carries `not_retained` (and `conflicts` when sources disagree, and
+  `http.requested_status`). v0.8.9m
+  and earlier refuse such a file as a baseline, so each of their runs ends failed `baseline_unreadable` while the newest
+  complete run is one written by this release. Nothing resets a baseline automatically. The way back is the
+  pre-upgrade backup (database and `data/`), verified after the restore; a baseline rebuild without a backup is an
+  explicit operator decision, and no step deletes an observation or a finding. A downgrade below this release is not
+  claimed as supported: the procedure is documented but not tested. See `docs/schema-upgrade.md`, "Going back below
+  the producer switch".
+
 ### Changed: an owned IP literal is listed, not present, until a probe observes it (#386, Refs #393)
 
 - Behaviour change of normal runs (owner decisions on #386 of 2026-12-23, Q1 to Q5, accepted as a deliberate semantic
@@ -27,7 +85,7 @@ All notable changes to this project are documented in this file. The format is b
   updates a row in the global `assets` table (the Assets page); a literal a probe observed gets its row as before.
   Existing rows are not deleted.
 - The owned IP literal is no longer a blocker of the `assets.json` producer switch: no blocker is left. The producer
-  itself is not switched by this change.
+  is switched by its own entry above.
 
 ### Changed: ASM candidates never produce `new_assets`; `assets.json` carries at most 20,000 candidates (Refs #386)
 
@@ -98,10 +156,10 @@ All notable changes to this project are documented in this file. The format is b
   (set only when non-zero), and a `summary.md` line when a run's candidate record is truncated, unstorable or refused.
 - `assets.json` may carry the optional asset field `not_retained` (`ports[].version`, `tls.issuer`): values the durable
   model does not store, which `asm.Diff` reads as unknown and never reports as a version or certificate change. It is
-  omitted while empty, so the output of a normal run (written from the run's buffer) is unchanged; today it appears
-  only in the `assets.json` of a recovered run, which is also given the presence-epoch `first_seen` (the run's first
-  observation of the asset; the durable rows keep the first sighting). A binary from before this change refuses such a
-  file as a baseline, and a recovered run is never one.
+  omitted while empty. With the producer switch (entry above) it appears in the `assets.json` of every run with a port
+  or TLS, and a recovered run's file is also given the presence-epoch `first_seen` (the run's first observation of the
+  asset; the durable rows keep the first sighting). A binary from before this change refuses such a file as a
+  baseline (see the downgrade note of the producer switch).
 
 ### Changed: the ASM run-files ZIP is staged on disk (Refs #239, D8)
 

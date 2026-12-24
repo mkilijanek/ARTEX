@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"net/netip"
 	"slices"
 	"sync"
 	"time"
@@ -31,6 +32,63 @@ type asmRunBuf struct {
 	// the start of its presence epoch. An owned literal without an entry is listed only (asm.SplitListed, ADR 0022 C7,
 	// #386). A buffer rebuilt from the database reads it back from the run's stored observations.
 	observed map[string]time.Time
+	// Projection divergence detection (asm_divergence.go, review B1); in memory only, never an artifact input.
+	// lastScan maps an address and port (asmScanKey) to what the run's last completed scan of that address found: true
+	// open, false closed. diverged holds the keys of the values the run observed changed under one observation key.
+	lastScan map[string]bool
+	diverged map[string]bool
+}
+
+// noteEndpointScan records what a completed port scan of address ip found: ports maps a port to open (true) or closed
+// (false); a port whose result says nothing (a cut dial, a timeout of a filtered host) is not in it. Nothing is recorded
+// once the run is finalised.
+func (b *asmRunBuf) noteEndpointScan(ip netip.Addr, ports map[int]bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || !ip.IsValid() {
+		return
+	}
+	if b.lastScan == nil {
+		b.lastScan = map[string]bool{}
+	}
+	for p, open := range ports {
+		b.lastScan[asmScanKey(ip, p, "tcp")] = open
+	}
+}
+
+// noteDiverged records a value the run observed changed (asmNoteConflict). Nothing is recorded once the run is
+// finalised.
+func (b *asmRunBuf) noteDiverged(key string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	if b.diverged == nil {
+		b.diverged = map[string]bool{}
+	}
+	b.diverged[key] = true
+}
+
+// divergedLocked lists, sorted, the run's projection divergences (asm_divergence.go): the values it observed changed,
+// and each stored port_open (open, asmProjection.open) whose address's last completed scan in the run found the port
+// closed. The caller holds b.mu.
+func (b *asmRunBuf) divergedLocked(open []asmOpenEndpoint) []string {
+	var out []string
+	for k := range b.diverged {
+		out = append(out, k)
+	}
+	seen := map[string]bool{}
+	for _, e := range open {
+		k := asmScanKey(e.ip, e.port, e.proto)
+		if isOpen, scanned := b.lastScan[k]; !scanned || isOpen || seen[e.asset+" "+k] {
+			continue
+		}
+		seen[e.asset+" "+k] = true
+		out = append(out, e.asset+" "+k+": open in the projection, closed in the run's last scan of the address")
+	}
+	slices.Sort(out)
+	return out
 }
 
 // noteObserved records that the run stored an observation of the owned IP literal key at at, keeping the earliest.
@@ -235,6 +293,12 @@ func (s *Server) asmDropBuf(runID int64) {
 // findings.json too. A finalised run's assets.json and findings.json were written by asmFinalize and must not be
 // overwritten by a later buffer. It is the end of the runner's work for actions.log, and a read barrier for a test.
 func (s *Server) asmFlush(ctx context.Context, runID int64) error {
+	return s.asmFlushFiles(ctx, runID, true)
+}
+
+// asmFlushFiles is asmFlush; withAssets false leaves assets.json out (a run failed because its projection, the producer
+// of assets.json, could not be built: the buffer's copy is not stored in its place, #386).
+func (s *Server) asmFlushFiles(ctx context.Context, runID int64, withAssets bool) error {
 	b, err := s.asmBuf(ctx, runID)
 	if err != nil {
 		return err
@@ -251,6 +315,9 @@ func (s *Server) asmFlush(ctx context.Context, runID int64) error {
 		}
 		if files["findings.json"], err = asm.MarshalFindings(snap.Findings); err != nil {
 			return err
+		}
+		if !withAssets {
+			delete(files, "assets.json")
 		}
 	}
 	return s.m.pg.WithASMRun(ctx, runID, func(t *db.ASMRunTx) error {

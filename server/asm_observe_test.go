@@ -151,7 +151,7 @@ func TestASMObservationsAreDurablePerUnit(t *testing.T) {
 	}
 	ht := byKind["http"]
 	if len(ht) != 1 || ht[0].Port != 80 || ht[0].Scheme != "http" || ht[0].VHost != "www.asm-t.example" || ht[0].Fields["status"] != float64(200) ||
-		ht[0].Fields["redirect_count"] != float64(0) || len(ht[0].Fields) != 2 {
+		ht[0].Fields["redirect_count"] != float64(0) || ht[0].Fields["final_status"] != float64(200) || len(ht[0].Fields) != 3 {
 		t.Fatalf("http rows %+v", ht)
 	}
 	if len(a.observations()) != 1+3+1+1+1+1 {
