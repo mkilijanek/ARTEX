@@ -76,6 +76,11 @@ const (
 	asmInventoryLockClass = 0x41534d49
 
 	asmMaxAddrs = 32
+
+	// ASMObservationMaxOmittedAddrs bounds the omitted field of a dns_a or dns_aaaa observation: the addresses of one
+	// family the resolution returned beyond the stored set (at most 32, and within ASMObservationFieldsMaxBytes). A DNS
+	// message is at most 65,535 bytes and an A record takes at least 16 of them, so a larger count is implausible.
+	ASMObservationMaxOmittedAddrs = 4096
 )
 
 var (
@@ -100,8 +105,11 @@ type asmKindSpec struct {
 
 // asmObservationKinds is the closed set of observation kinds; the migration's CHECK has the same list.
 var asmObservationKinds = map[string]asmKindSpec{
-	"dns_a":        {subject: "asset", basis: "observed", fields: map[string]asmFieldRule{"addrs": asmAddrList(true)}, required: []string{"addrs"}},
-	"dns_aaaa":     {subject: "asset", basis: "observed", fields: map[string]asmFieldRule{"addrs": asmAddrList(false)}, required: []string{"addrs"}},
+	// omitted (#386, owner decision D3-a of 2026-12-24): how many distinct addresses of the family the resolution returned
+	// beyond the stored addrs, which the writer truncated to the limit; absent (every observation before it) means the
+	// set is complete. Never 0: a complete set carries no field.
+	"dns_a":        {subject: "asset", basis: "observed", fields: map[string]asmFieldRule{"addrs": asmAddrList(true), "omitted": asmIntRule(1, ASMObservationMaxOmittedAddrs)}, required: []string{"addrs"}},
+	"dns_aaaa":     {subject: "asset", basis: "observed", fields: map[string]asmFieldRule{"addrs": asmAddrList(false), "omitted": asmIntRule(1, ASMObservationMaxOmittedAddrs)}, required: []string{"addrs"}},
 	"dns_cname":    {subject: "asset", basis: "observed", fields: map[string]asmFieldRule{"target": asmHostRule}, required: []string{"target"}},
 	"ct_name":      {subject: "asset", basis: "observed", fields: map[string]asmFieldRule{}},
 	"port_open":    {subject: "endpoint", basis: "observed", fields: map[string]asmFieldRule{}},
