@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: durable writes to an ended ASM run are refused (Refs #386)
+
+- Owner decision 5 of 2026-12-24. `db.RecordASMObservation`, `db.RecordASMCoverage` (and `ASMRunTx.RecordCoverage`)
+  `ASMRunTx.RecordCandidates`, and the work item plan, claim, recover and retire (`EnqueueASMWork*`, `ClaimASMWork*`,
+  `RecoverASMWork`, `RetireStaleASMWork`) now refuse a run that is not `running` (queued, complete, partial, failed or
+  skipped) with `db.ErrASMRunNotRunning` and store nothing: no observation, no asset or endpoint `last_seen` update,
+  no coverage attempt, no candidate record, no work item change. The check runs under a `FOR SHARE` lock on the run row in the write's own
+  transaction, so an observation racing the model's `asm_finish_run` is either committed before finalize locks the run
+  (and is part of it) or waits and is refused; it is never stored for an ended run. A refused write is logged as not
+  stored and never counted as coverage. The legacy history import is unchanged (ADR 0022 section 2.3).
+
 ### Fixed: truncation and NXDOMAIN earn an ASM candidate no miss (Refs #386)
 
 - Owner decisions Q-A and Q-B of 2026-12-23 (ADR 0022 C7). A baseline candidate (`ownership: "unverified"`) absent

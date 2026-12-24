@@ -42,14 +42,18 @@ func asmCandTestInputs(prefix string, n int, at time.Time) []ASMCandidateInput {
 	return out
 }
 
-// asmCandRecord writes rec for runID with the limits, in the run's transaction, as asmFinalize does.
+// asmCandRecord writes rec for runID with the limits, in the run's transaction, as asmFinalize does. A run created
+// ended stands for one whose finalize recorded the candidates before it ended it (asmWhileRunning, #386).
 func asmCandRecord(t *testing.T, d *DB, runID int64, rec ASMCandidateRecord, lim ASMCandidateLimits) (ASMCandidateReport, error) {
 	t.Helper()
 	var rep ASMCandidateReport
-	err := d.WithASMRun(context.Background(), runID, func(tx *ASMRunTx) error {
-		var err error
-		rep, err = tx.RecordCandidates(rec, lim)
-		return err
+	var err error
+	asmWhileRunning(t, d, runID, func() {
+		err = d.WithASMRun(context.Background(), runID, func(tx *ASMRunTx) error {
+			var err error
+			rep, err = tx.RecordCandidates(rec, lim)
+			return err
+		})
 	})
 	return rep, err
 }
@@ -311,9 +315,11 @@ func TestASMCandidatesPruneOldestUnlinkedHistoryNeverVerified(t *testing.T) {
 
 	r1 := asmCandTestRun(t, d, sid, ASMRunComplete)
 	// A verified observation of the oldest run: pruning its candidates must leave it.
-	if _, err := d.RecordASMObservation(ctx, asmTestObservation(sid, r1, "www.example.test", asmT0)); err != nil {
-		t.Fatal(err)
-	}
+	asmWhileRunning(t, d, r1, func() {
+		if _, err := d.RecordASMObservation(ctx, asmTestObservation(sid, r1, "www.example.test", asmT0)); err != nil {
+			t.Fatal(err)
+		}
+	})
 	verified := asmCandVerified(t, d)
 	write(r1, "a", asmT0)
 	r2 := asmCandTestRun(t, d, sid, ASMRunComplete)

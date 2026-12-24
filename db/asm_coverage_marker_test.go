@@ -35,7 +35,11 @@ func TestStartASMRunWritesCoverageMarker(t *testing.T) {
 		t.Fatalf("missing run: %v, want ErrASMNotFound", err)
 	}
 
-	// The marker does not get in the way of recording: the coverage written for the run is its manifest.
+	// The marker does not get in the way of recording: the coverage written for the run is its manifest. The started run
+	// is queued until it is linked (LinkASMRun), and only a running run is written (#386).
+	if _, err := d.Exec(`UPDATE asm_runs SET status = $2 WHERE id = $1`, run.ID, ASMRunRunning); err != nil {
+		t.Fatal(err)
+	}
 	if err := d.RecordASMCoverage(ctx, run.ID, asm.CoverageEntry{Check: asm.CheckDNS, Target: "www.example.test", Outcome: asm.CoverageOK}); err != nil {
 		t.Fatal(err)
 	}

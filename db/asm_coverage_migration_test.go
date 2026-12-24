@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"testing/fstest"
 
@@ -176,8 +177,16 @@ func TestMigrationASMRunCoverageUpgradeKeepsRuns(t *testing.T) {
 	if m, err := d.ASMRunCoverage(ctx, runID); err != nil || len(m.Entries) != 0 {
 		t.Errorf("the coverage of a run of the release before 5016: %+v, %v; want an empty manifest", m.Entries, err)
 	}
-	if err := d.RecordASMCoverage(ctx, runID, asm.CoverageEntry{Check: "asm_dns", Target: "a.example.test", Outcome: asm.CoverageEmpty}); err != nil {
-		t.Errorf("recording on a run of the release before 5016: %v", err)
+	// The prior run is complete: it is not written (#386). A prior run still in flight across the upgrade is.
+	e := asm.CoverageEntry{Check: "asm_dns", Target: "a.example.test", Outcome: asm.CoverageEmpty}
+	if err := d.RecordASMCoverage(ctx, runID, e); !errors.Is(err, ErrASMRunNotRunning) {
+		t.Errorf("recording on a complete run of the release before 5016: %v, want ErrASMRunNotRunning", err)
+	}
+	if _, err := d.Exec(`UPDATE asm_runs SET status = 'running' WHERE id = $1`, runID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RecordASMCoverage(ctx, runID, e); err != nil {
+		t.Errorf("recording on a running run of the release before 5016: %v", err)
 	}
 	startMigrated(t, tmp, embeddedMigrations())
 	requireEmbeddedLedger(t, readLedger(t, conn))
