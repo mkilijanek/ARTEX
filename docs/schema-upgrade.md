@@ -1214,7 +1214,7 @@ bounds and non-retained values", owner decision of 2026-12-22).
   listings; `assets.json` never carried them. Run it **first** of all the recipes (before `rollback-drop-5025.sql`);
   the others refuse while `5026` is recorded. Tested by `TestMigrationASMListedDropRecipeIsGuardedAndReversible` (up,
   down and up again).
-- **Number.** `5026` is the next free number after `5025` (ADR 0022 C10). It is provisional until merge.
+- **Number.** `5026` is the next free number after `5025` (ADR 0022 C10), the last migration on main; it is final.
 
 #### Going back below the producer switch
 

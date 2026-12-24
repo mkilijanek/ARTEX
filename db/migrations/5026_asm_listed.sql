@@ -1,7 +1,6 @@
 -- downgrade-safe: yes: one new table, no change to an existing table, column or constraint; earlier releases neither read nor write it
 -- Listed owned IP literals (issue #386, ADR 0022 section 2.4 "C7 listed record for an owned IP literal", owner decisions
--- of 2026-12-23, Q1 to Q5). Provisional number: the next free one after 5025 when this was written; renumber before
--- merge if another migration lands first.
+-- of 2026-12-23, Q1 to Q5). Number 5026: the next free one after 5025, the last migration on main.
 --
 -- A listed row states only that an owned IP address belongs to the defined scope of a schedule and that a run listed
 -- it (asm_record_asset), with the time of the listing. It is not an observation of presence, not coverage, not a miss,
