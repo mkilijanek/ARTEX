@@ -26,7 +26,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: security-audit-${{ github.ref }}
+  group: security-audit-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -34,7 +34,7 @@ env:
   OSV_SCANNER_VERSION: v2.8.1
 
 jobs:
-  go:
+  audit-go:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -54,7 +54,7 @@ jobs:
         env:
           GOFLAGS: -mod=readonly
 
-  npm:
+  audit-npm:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -67,7 +67,7 @@ jobs:
       # --package-lock-only: the lockfiles are audited without installing anything.
       - run: scripts/security-audit.sh npm
 
-  python:
+  audit-python:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

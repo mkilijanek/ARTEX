@@ -10,7 +10,8 @@ All notable changes to this project are documented in this file. The format is b
   `go.mod`/`go.sum`, either npm lockfile, `scripts/detect/requirements.txt` or the audit files themselves. Permissions
   are `contents: read` only, actions are pinned by SHA, scanners are pinned by version (govulncheck v1.11.0,
   osv-scanner v2.8.1, both installed with `go install`, so the Go checksum database verifies them), and no secret is used.
-  There is one job per ecosystem. Nothing from the manifests is installed, upgraded or dismissed.
+  There is one job per ecosystem (`audit-go`, `audit-npm`, `audit-python`). Nothing from the manifests is installed,
+  upgraded or dismissed.
 - `scripts/security-audit.sh go|npm|python` holds the logic, so a local run does exactly what CI does. Exit 0 means no
   findings, 1 means findings, 2 means a scanner error. A failed or silent scanner is never reported as clean.
   - **Go:** govulncheck on `./...`, with each finding shown as called, imported or required. osv-scanner then checks
