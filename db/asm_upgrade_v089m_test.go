@@ -149,25 +149,27 @@ func seedV089mHistory(t *testing.T, d *DB, label string, twoSources bool) v089mH
 	if _, err := d.Exec(`INSERT INTO asm_run_coverage_totals(run_id) VALUES ($1)`, h.durable); err != nil {
 		t.Fatal(err)
 	}
-	for _, e := range []asm.CoverageEntry{
-		{Check: asm.CheckDNS, Target: "www.example.com", Outcome: asm.CoverageOK},
-		{Check: asm.CheckPortScan, Target: "www.example.com", Outcome: asm.CoverageOK},
-		{Check: asm.CheckDNS, Target: "api.example.com", Outcome: asm.CoverageFailed, Detail: "F"},
-		{Check: asm.CheckDNS, Target: "old.example.com", Outcome: asm.CoverageTimeout, Detail: "F"},
-	} {
-		if err := d.RecordASMCoverage(ctx, h.durable, e); err != nil {
-			t.Fatal(err)
-		}
-	}
 	h.durableObs = v089mObservations(h.sid, h.durable)
 	if !twoSources {
 		h.durableObs = slices.DeleteFunc(h.durableObs, func(o ASMObservationInput) bool { return o.Source == "ct_passive" || o.Source == "zz_rescan" })
 	}
-	for _, o := range h.durableObs {
-		if res, err := d.RecordASMObservation(ctx, o); err != nil || res.Replay {
-			t.Fatalf("record %s/%s: %+v %v", o.Source, o.Kind, res, err)
+	asmWhileRunning(t, d, h.durable, func() { // what the run recorded while it was running (#386)
+		for _, e := range []asm.CoverageEntry{
+			{Check: asm.CheckDNS, Target: "www.example.com", Outcome: asm.CoverageOK},
+			{Check: asm.CheckPortScan, Target: "www.example.com", Outcome: asm.CoverageOK},
+			{Check: asm.CheckDNS, Target: "api.example.com", Outcome: asm.CoverageFailed, Detail: "F"},
+			{Check: asm.CheckDNS, Target: "old.example.com", Outcome: asm.CoverageTimeout, Detail: "F"},
+		} {
+			if err := d.RecordASMCoverage(ctx, h.durable, e); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
+		for _, o := range h.durableObs {
+			if res, err := d.RecordASMObservation(ctx, o); err != nil || res.Replay {
+				t.Fatalf("record %s/%s: %+v %v", o.Source, o.Kind, res, err)
+			}
+		}
+	})
 	// The artifacts of the run are what its diff against the previous complete run wrote.
 	prev, err := asm.ParseSnapshot(readV089mArtifact(t, d, h.legacy1, "assets.json"), nil)
 	if err != nil {
@@ -557,17 +559,44 @@ func TestUpgradeV089mLiveWritesAfterUpgradeKeepTheEpochAndReplay(t *testing.T) {
 	ctx := context.Background()
 	before := v089mDigests(t, d.DB)
 
+	// The durable run ended (complete): a redelivery to it, the same or a different value, is refused (#386).
 	for _, o := range h.durableObs {
-		res, err := d.RecordASMObservation(ctx, o)
-		if err != nil || !res.Replay {
-			t.Errorf("redelivery of %s/%s: %+v %v, want a replay", o.Source, o.Kind, res, err)
+		if _, err := d.RecordASMObservation(ctx, o); !errors.Is(err, ErrASMRunNotRunning) {
+			t.Errorf("redelivery of %s/%s to the complete run: %v, want ErrASMRunNotRunning", o.Source, o.Kind, err)
 		}
 	}
-	requireV089mUnchanged(t, "the redelivery of the recorded observations", before, v089mDigests(t, d.DB))
-
 	changed := h.durableObs[0] // the dns_a of www by dns: the same key, another address
 	changed.Fields = map[string]any{"addrs": []string{"192.0.2.99"}}
-	if _, err := d.RecordASMObservation(ctx, changed); !errors.Is(err, ErrASMObservationConflict) {
+	if _, err := d.RecordASMObservation(ctx, changed); !errors.Is(err, ErrASMRunNotRunning) {
+		t.Errorf("a different value to the complete run: %v, want ErrASMRunNotRunning", err)
+	}
+	requireV089mUnchanged(t, "the refused writes to the complete run", before, v089mDigests(t, d.DB))
+
+	// The replay contract over the full recorded set (both sources, asset- and endpoint-keyed kinds), as a redelivery
+	// while the run was still running: each is a replay that writes nothing, and a different value from the same source
+	// for the same fact is refused rather than written over.
+	asmWhileRunning(t, d, h.durable, func() {
+		for _, o := range h.durableObs {
+			if res, err := d.RecordASMObservation(ctx, o); err != nil || !res.Replay {
+				t.Errorf("redelivery of %s/%s: %+v %v, want a replay", o.Source, o.Kind, res, err)
+			}
+		}
+		if _, err := d.RecordASMObservation(ctx, changed); !errors.Is(err, ErrASMObservationConflict) {
+			t.Errorf("a different value of the same source and fact: %v, want ErrASMObservationConflict", err)
+		}
+	})
+	requireV089mUnchanged(t, "the redelivery of the recorded observations", before, v089mDigests(t, d.DB))
+
+	// The run v0.8.9m left running (crashed) is still running: a redelivery of what it recorded is a replay that writes
+	// nothing, and a different value from the same source for the same fact is refused rather than written over.
+	cut := asmTestObservation(h.sid, h.crashed, "api.example.com", v089mCrashed.Add(time.Minute))
+	cut.Fields = map[string]any{"addrs": []string{"192.0.2.20"}}
+	if res, err := d.RecordASMObservation(ctx, cut); err != nil || !res.Replay {
+		t.Errorf("redelivery to the crashed run: %+v %v, want a replay", res, err)
+	}
+	requireV089mUnchanged(t, "the redelivery of the recorded observation", before, v089mDigests(t, d.DB))
+	cut.Fields = map[string]any{"addrs": []string{"192.0.2.99"}}
+	if _, err := d.RecordASMObservation(ctx, cut); !errors.Is(err, ErrASMObservationConflict) {
 		t.Errorf("a different value of the same source and fact: %v, want ErrASMObservationConflict", err)
 	}
 	requireV089mUnchanged(t, "the refused write", before, v089mDigests(t, d.DB))
