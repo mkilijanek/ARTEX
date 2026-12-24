@@ -26,7 +26,10 @@ import (
 //     in attempts_truncated (as asm.CoverageManifest.Add does). The run's retained total is one row of
 //     asm_run_coverage_totals, read and advanced in the same transaction under the per-run lock, so a write costs O(1)
 //     and never scans the coverage rows of the run.
-//   - Concurrency. Lock order: the run row (FOR KEY SHARE here, FOR UPDATE inside WithASMRun), then the per-run advisory
+//   - Only a running run is written (#386, owner decision 5 of 2026-12-24): the status is checked under the run row lock
+//     of the write's transaction, so an attempt racing finalize is either part of the run or refused with
+//     ErrASMRunNotRunning, never stored after the run ended.
+//   - Concurrency. Lock order: the run row (FOR SHARE here, FOR UPDATE inside WithASMRun), then the per-run advisory
 //     lock (asmCoverageLockClass, run id), then the coverage rows. The advisory lock serializes the read-merge-write of
 //     one run, so concurrent writers of one pair end as some sequential order and the bound is exact. Inside WithASMRun
 //     use ASMRunTx.RecordCoverage: RecordASMCoverage on another connection would wait for the run row that the
@@ -87,8 +90,8 @@ func asmCoverageKey(e asm.CoverageEntry) (string, string, error) {
 }
 
 // RecordASMCoverage records one coverage attempt of the run in its own transaction (see the merge rule above).
-// ErrASMNotFound when the run does not exist, ErrASMCoverageFull when the attempt is a new pair and the run is full; an
-// invalid attempt is an error. Nothing is written on an error.
+// ErrASMNotFound when the run does not exist, ErrASMRunNotRunning when it is not running, ErrASMCoverageFull when the
+// attempt is a new pair and the run is full; an invalid attempt is an error. Nothing is written on an error.
 func (d *DB) RecordASMCoverage(ctx context.Context, runID int64, e asm.CoverageEntry) error {
 	_, err := d.RecordASMCoverageNew(ctx, runID, e)
 	return err
@@ -106,13 +109,18 @@ func (d *DB) RecordASMCoverageNew(ctx context.Context, runID int64, e asm.Covera
 		return false, err
 	}
 	defer tx.Rollback() //nolint:errcheck
-	var one int
-	err = tx.QueryRowContext(ctx, `SELECT 1 FROM asm_runs WHERE id=$1 FOR KEY SHARE`, runID).Scan(&one)
+	// The run row is locked FOR SHARE and must be running, in the transaction of the write (#386, owner decision 5): see
+	// lockASMRunRunning. An ended run's manifest never changes.
+	var status string
+	err = tx.QueryRowContext(ctx, `SELECT status FROM asm_runs WHERE id=$1 FOR SHARE`, runID).Scan(&status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, ErrASMNotFound
 	}
 	if err != nil {
 		return false, err
+	}
+	if status != ASMRunRunning {
+		return false, fmt.Errorf("%w (run %d is %s)", ErrASMRunNotRunning, runID, status)
 	}
 	changed, err := recordASMCoverage(ctx, tx, runID, e)
 	if err != nil {
@@ -122,8 +130,11 @@ func (d *DB) RecordASMCoverageNew(ctx context.Context, runID int64, e asm.Covera
 }
 
 // RecordCoverage records one coverage attempt of the locked run, like RecordASMCoverage, in the transaction of
-// WithASMRun.
+// WithASMRun. ErrASMRunNotRunning when the locked run is not running.
 func (t *ASMRunTx) RecordCoverage(e asm.CoverageEntry) error {
+	if t.Run.Status != ASMRunRunning {
+		return fmt.Errorf("%w (run %d is %s)", ErrASMRunNotRunning, t.Run.ID, t.Run.Status)
+	}
 	_, err := recordASMCoverage(t.ctx, t.tx, t.Run.ID, e)
 	return err
 }

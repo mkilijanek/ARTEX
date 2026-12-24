@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -102,9 +103,11 @@ func TestMigrationASMInventoryDropRecipeIsGuardedAndReversible(t *testing.T) {
 	if _, err := d.IngestAPIRevision(ctx, apiTestRevision(sid, "src", "r1", "complete", "specification", 1)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.RecordASMObservation(ctx, asmTestObservation(sid, run.ID, "www.example.test", asmT0)); err != nil {
-		t.Fatal(err)
-	}
+	asmWhileRunning(t, d, run.ID, func() {
+		if _, err := d.RecordASMObservation(ctx, asmTestObservation(sid, run.ID, "www.example.test", asmT0)); err != nil {
+			t.Fatal(err)
+		}
+	})
 
 	// 5016, 5017 and 5019 are newer than 5015: their recipes run first and the 5015 recipe refuses while any is on record.
 	requireGuardRefusal(t, "5015 with 5016, 5017 and 5019 on record", rollbackRunScript(t, d.DB, rollbackDropAssetInventoryFile), "5015 is not the newest fork migration")
@@ -209,6 +212,13 @@ func TestMigrationASMInventoryUpgradeKeepsPriorSnapshotUsable(t *testing.T) {
 		t.Errorf("prior run/artifact after the upgrade: %d, %d (%v), want 1 and 1", runs, arts, err)
 	}
 	d := startup(t, tmp.DSN)
+	// The prior run is complete: it is not written (#386). A prior run still in flight across the upgrade is.
+	if _, err := d.RecordASMObservation(context.Background(), asmTestObservation(sid, runID, "www.example.test", asmT0)); !errors.Is(err, ErrASMRunNotRunning) {
+		t.Errorf("an observation on a complete prior run: %v, want ErrASMRunNotRunning", err)
+	}
+	if _, err := d.Exec(`UPDATE asm_runs SET status = 'running' WHERE id = $1`, runID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := d.RecordASMObservation(context.Background(), asmTestObservation(sid, runID, "www.example.test", asmT0)); err != nil {
 		t.Fatalf("an observation on a prior snapshot: %v", err)
 	}
