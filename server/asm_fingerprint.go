@@ -76,6 +76,9 @@ const (
 // planned item of the run) through the claim loop. Same returns as asmRunDiscovery.
 func (s *Server) asmRunFingerprint(ctx context.Context, ses *asmSession) error {
 	ctx, stop, rev, err := s.asmWorkBegin(ctx, ses)
+	if errors.Is(err, db.ErrASMRunNotRunning) {
+		return nil // the run ended before the executor began: nothing more is done
+	}
 	if err != nil {
 		return err
 	}

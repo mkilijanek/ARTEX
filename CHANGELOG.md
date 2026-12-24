@@ -20,6 +20,14 @@ All notable changes to this project are documented in this file. The format is b
   counter `candidates_dropped` and a `summary.md` line (a recovered run included). No field of `assets.json` or
   `changes.json` changes.
 
+### Fixed: an ASM run that ends before discovery work begins stops quietly (Refs #386, #612)
+
+- Since #612, `RetireStaleASMWork` and `RecoverASMWork` refuse a run that is not running. A run that ended just before
+  an executor began (`asmWorkBegin`) or before the claim loop revalidated its revision (`asmDiscoveryCurrent`) was then
+  reported as `<stage>_error` and logged as `retire stale work: ...` / `recover work: ...`. The discovery, fingerprint
+  and baseline executors now stop quietly on `db.ErrASMRunNotRunning` from `asmWorkBegin`, and `asmDiscoveryCurrent`
+  leaves the ended run to the claim, which refuses it quietly, as before #612. Any other error is still reported.
+
 ### Fixed: durable writes to an ended ASM run are refused (Refs #386)
 
 - Owner decision 5 of 2026-12-24. `db.RecordASMObservation`, `db.RecordASMCoverage` (and `ASMRunTx.RecordCoverage`)
