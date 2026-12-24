@@ -107,7 +107,9 @@ type asmKindSpec struct {
 var asmObservationKinds = map[string]asmKindSpec{
 	// omitted (#386, owner decision D3-a of 2026-12-24): how many distinct addresses of the family the resolution returned
 	// beyond the stored addrs, which the writer truncated to the limit; absent (every observation before it) means the
-	// set is complete. Never 0: a complete set carries no field.
+	// set is complete. Never 0: a complete set carries no field. addrs may be empty only with omitted (D3-a.2): every
+	// address of the family was left out, which states that the family is incomplete, never presence, absence, coverage
+	// or a name that does not exist (asmCheckAddrs).
 	"dns_a":        {subject: "asset", basis: "observed", fields: map[string]asmFieldRule{"addrs": asmAddrList(true), "omitted": asmIntRule(1, ASMObservationMaxOmittedAddrs)}, required: []string{"addrs"}},
 	"dns_aaaa":     {subject: "asset", basis: "observed", fields: map[string]asmFieldRule{"addrs": asmAddrList(false), "omitted": asmIntRule(1, ASMObservationMaxOmittedAddrs)}, required: []string{"addrs"}},
 	"dns_cname":    {subject: "asset", basis: "observed", fields: map[string]asmFieldRule{"target": asmHostRule}, required: []string{"target"}},
@@ -191,11 +193,12 @@ func asmStrings(v any) ([]string, bool) {
 	return nil, false
 }
 
-// asmAddrList accepts 1..asmMaxAddrs IP addresses of one family, without a zone, and returns them in canonical form.
+// asmAddrList accepts 0..asmMaxAddrs IP addresses of one family, without a zone, and returns them in canonical form. An
+// empty list is valid only with an omitted count (asmCheckAddrs).
 func asmAddrList(v4 bool) asmFieldRule {
 	return func(v any) (any, bool) {
 		in, ok := asmStrings(v)
-		if !ok || len(in) == 0 || len(in) > asmMaxAddrs {
+		if !ok || len(in) > asmMaxAddrs {
 			return nil, false
 		}
 		out := make([]string, 0, len(in))
@@ -374,6 +377,9 @@ func prepareASMObservation(in ASMObservationInput) (*asmPrepared, error) {
 		if _, ok := canon[name]; !ok {
 			return nil, bad("missing field " + name)
 		}
+	}
+	if !asmCheckAddrs(in.Kind, canon) {
+		return nil, bad("field addrs: empty without an omitted count")
 	}
 	b, err := json.Marshal(canon)
 	if err != nil {
@@ -603,4 +609,19 @@ ORDER BY a.host, o.kind, COALESCE(o.endpoint_key, ''), o.source COLLATE "C"`, sc
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// asmCheckAddrs is the rule across the fields of a dns_a or dns_aaaa observation (owner decision D3-a.2 on #386, 2026-12-24):
+// an empty addrs is valid only with omitted (at least 1, asmIntRule). Such an observation says only that every address
+// of the family the resolution returned was left out; it is never presence, absence, coverage or NXDOMAIN.
+func asmCheckAddrs(kind string, canon map[string]any) bool {
+	if kind != "dns_a" && kind != "dns_aaaa" {
+		return true
+	}
+	addrs, _ := canon["addrs"].([]string)
+	if len(addrs) > 0 {
+		return true
+	}
+	_, ok := canon["omitted"]
+	return ok
 }
