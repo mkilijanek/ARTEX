@@ -4,6 +4,18 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: the worker's tool profile is declared, checked in the image, and told to the model (Refs #575)
+
+- `docker/profiles/` declares the panel and worker tool profiles (`supported`, `present`, `excluded`, `unavailable`,
+  `prohibited`) and checks them in the built image as uid 30002 with the runner's confinement and no network. CI
+  builds and checks the worker image on every pull request (`worker-profile`).
+- ping in the worker image could not run: its file capability `cap_net_raw+ep` makes `execve` fail with EPERM under
+  `--cap-drop ALL`. The capability is removed (as in the panel image); the build fails if any file capability is left.
+- With `ARTEX_SANDBOX=required` the Bash tool's prompt names the worker's tools, its egress limits and what it lacks
+  (Node, pip, third-party Python libraries, a browser, the panel's recon tools). The bbot-recon, playwright-cli and
+  api-recon skills say they need the panel profile. `docs/SANDBOX.md` corrects the tool table (the panel has no ssh
+  client; the worker's ping did not run).
+
 ### Changed: ASM candidates never produce `new_assets`; `assets.json` carries at most 20,000 candidates (Refs #386)
 
 - Owner decision Q-C, variant B, of 2026-12-24 (ADR 0022 C7). An unverified candidate (`ownership: "unverified"`) seen
