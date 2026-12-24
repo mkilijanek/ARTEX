@@ -40,7 +40,8 @@ All notable changes to this project are documented in this file. The format is b
   endpoint and kind in a run, so a port that closed between two scans of a host in one run, or a service, TLS or HTTP
   value that changed between two probes, keeps its first value in `assets.json`. Such a run is now partial with stop
   reason `projection_divergence` (counter `projection_divergences`, the keys listed in `summary.md`): it removes,
-  closes and resolves nothing and is never a baseline. Values not retained, a cut TLS sweep, conflicting sources,
+  closes and resolves nothing and is never a baseline. A value stored on another endpoint of the host (a second TLS
+  port, http next to https) is no divergence. Values not retained, a cut TLS sweep, conflicting sources,
   address sets, candidates and listed IP literals raise no divergence. A recovered run cannot be checked (no buffer)
   and is partial anyway. Exact parity (durable ordered observations) is #614.
 - Downgrade: a complete run's `assets.json` now carries `not_retained` (and `conflicts` when sources disagree). v0.8.9m

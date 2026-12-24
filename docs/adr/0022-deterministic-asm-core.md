@@ -370,7 +370,9 @@ buffer. `assets.json` is still `asm.Diff(baseline, current).Assets`; only the cu
   detects it (`asmProjectionDivergence`): for the owned assets in both, a port open in the projection that the buffer no
   longer has, a different service name, TLS fingerprint, `not_after` or protocol sweep, or HTTP status, makes the run
   partial with stop reason `projection_divergence`; the counter `projection_divergences` counts the keys and
-  `summary.md` lists them. Like `observation_missing`, such a run removes, closes and resolves nothing and is never a
+  `summary.md` lists them. A buffer value the run stored for the asset (on another endpoint, source or address: an
+  asset holds one TLS and one HTTP value, the buffer the last probed endpoint's, the projection the newest stored one)
+  is no divergence; only a value the run observed and could not store is. Like `observation_missing`, such a run removes, closes and resolves nothing and is never a
   baseline. The buffer only detects: `assets.json` and `changes.json` stay Diff over the projection, evidence and
   provenance are untouched. Not compared, explicitly: the values not retained (`asmProjectionAccepted`), the
   protocols and ciphers of a cut sweep, a field withheld by a conflict marker, `ips` (truncation, conflicts),
