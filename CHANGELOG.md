@@ -4,6 +4,22 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed: ASM candidates never produce `new_assets`; `assets.json` carries at most 20,000 candidates (Refs #386)
+
+- Owner decision Q-C, variant B, of 2026-12-24 (ADR 0022 C7). An unverified candidate (`ownership: "unverified"`) seen
+  for the first time is still stored in `assets.json` as metadata, but `changes.json` no longer lists it in
+  `new_assets`. Only the first observation of an asset as owned is a new asset. This changes the run output for every
+  candidate, also under the legacy rule: the `new_assets` count of the run notification and the "New assets" section
+  of `summary.md` and of the run explorer no longer include candidates. An externally hosted name under a seed domain
+  (`external_hosting`) is a candidate and is no longer announced as new either. A baseline candidate observed as owned
+  is reported as before, as an ownership change (`unverified` to `owned`), not as a new asset.
+- `asm.Diff` keeps at most 20,000 candidates (`asm.MaxCandidatesInAssetsArtifact`) in a run's `assets.json`, dropping
+  the least recently seen first (ties by asset key). Dropping is retention only: no `removed_assets`, no
+  `pending_removal`, no finding resolution, no coverage and no scope change, and owned assets are never dropped. A
+  dropped candidate seen again later is a first-seen candidate: no change. A run that dropped any sets the new run
+  counter `candidates_dropped` and a `summary.md` line (a recovered run included). No field of `assets.json` or
+  `changes.json` changes.
+
 ### Fixed: an ASM run that ends before discovery work begins stops quietly (Refs #386, #612)
 
 - Since #612, `RetireStaleASMWork` and `RecoverASMWork` refuse a run that is not running. A run that ended just before
