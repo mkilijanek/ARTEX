@@ -1130,7 +1130,9 @@ bounds and non-retained values", owner decision of 2026-12-22).
 - **Notice.** `asm_candidate_runs` holds, per finalized run, how many candidates were offered, recorded, truncated by
   the cap, unstorable, and whether the record was refused. A truncated, unstorable or refused record also sets the run
   counters `candidates_truncated`, `candidates_unstorable` or `candidates_refused` (with `candidates_recorded`) and a
-  line in `summary.md`. A run finalized against an unreadable baseline stores no notice. A truncated record keeps every
+  line in `summary.md`. A run whose `assets.json` exceeded 20,000 candidates (owner decision Q-C) sets the counter
+  `candidates_dropped` and a `summary.md` line; the least recently seen candidates are left out of the artifact (not
+  out of these tables). A run finalized against an unreadable baseline stores no notice. A truncated record keeps every
   baseline reference; a run without a notice (a run before `5025`, a recovered run), with a refused record or with
   unstorable candidates has unknown candidates. An error of the write fails the finalize: nothing of the run is
   stored.

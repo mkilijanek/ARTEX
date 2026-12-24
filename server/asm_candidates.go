@@ -24,6 +24,9 @@ const (
 	asmCtrCandidatesTruncated  = "candidates_truncated"
 	asmCtrCandidatesUnstorable = "candidates_unstorable"
 	asmCtrCandidatesRefused    = "candidates_refused"
+	// asmCtrCandidatesDropped counts the unverified candidates asm.Diff left out of assets.json under
+	// asm.MaxCandidatesInAssetsArtifact (owner decision Q-C on #386): retention, not a removal.
+	asmCtrCandidatesDropped = "candidates_dropped"
 )
 
 // asmCandidateSource is the source of a stored candidate: the tool that recorded it.
@@ -100,7 +103,15 @@ func asmCandidateCounters(c asmCounters, sel asm.CandidateSelection) {
 	}
 }
 
-// asmSummaryCandidates writes the summary line of an incomplete candidate record; a complete one writes nothing.
+// asmCandidatesDroppedCounter sets the run's candidates_dropped counter from its diff result, only when non-zero.
+func asmCandidatesDroppedCounter(c asmCounters, r asm.Result) {
+	if r.CandidatesDropped > 0 {
+		c[asmCtrCandidatesDropped] = int64(r.CandidatesDropped)
+	}
+}
+
+// asmSummaryCandidates writes the summary line of an incomplete candidate record and the line of the candidates the
+// assets.json cap dropped; a complete record without a drop writes nothing.
 func asmSummaryCandidates(b *strings.Builder, c asmCounters) {
 	switch {
 	case c[asmCtrCandidatesRefused] > 0:
@@ -109,5 +120,14 @@ func asmSummaryCandidates(b *strings.Builder, c asmCounters) {
 	case c[asmCtrCandidatesTruncated] > 0 || c[asmCtrCandidatesUnstorable] > 0:
 		fmt.Fprintf(b, "- Unverified candidates stored: %d (truncated %d by the per-run cap, unstorable %d)\n",
 			c[asmCtrCandidatesRecorded], c[asmCtrCandidatesTruncated], c[asmCtrCandidatesUnstorable])
+	}
+	asmSummaryCandidatesDropped(b, c)
+}
+
+// asmSummaryCandidatesDropped writes the summary line of the candidates the assets.json cap dropped, if any.
+func asmSummaryCandidatesDropped(b *strings.Builder, c asmCounters) {
+	if c[asmCtrCandidatesDropped] > 0 {
+		fmt.Fprintf(b, "- Unverified candidates dropped from assets.json: %d (the least recently seen beyond the cap of %d; retention, not a removal)\n",
+			c[asmCtrCandidatesDropped], asm.MaxCandidatesInAssetsArtifact)
 	}
 }

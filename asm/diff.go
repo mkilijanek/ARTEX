@@ -204,7 +204,8 @@ type Changes struct {
 
 	// Coverage qualification (ADR 0022 C1, C4). All three are omitted for a
 	// legacy run (DiffOptions.CoverageVersion 0), so its changes.json is
-	// byte-identical to the legacy output. CoverageVersion is the version the
+	// byte-identical to the legacy output (except that, since owner decision
+	// Q-C on #386, an unverified candidate is no longer in NewAssets). CoverageVersion is the version the
 	// run was diffed with; CoverageError is Result.CoverageError (the run
 	// failed closed); Unverified is Result.Unverified: every fact carried over
 	// because its absence was not proven, with the reason (no_target is a
@@ -285,6 +286,11 @@ type Result struct {
 	// CoverageError is CoverageMissing when the run has a coverage version
 	// but no usable manifest (fail closed, ADR 0022 C4); empty otherwise.
 	CoverageError string
+	// CandidatesDropped is the number of unverified candidates
+	// (Ownership unverified) left out of Assets by the
+	// MaxCandidatesInAssetsArtifact cap (see capCandidates). Retention
+	// only: a dropped candidate is in no list of Changes.
+	CandidatesDropped int
 }
 
 // Diff compares the baseline (the previous complete run) with the current
@@ -299,7 +305,17 @@ type Result struct {
 // already "resolved" are history and are not carried or re-reported.
 //
 // Assets: matched by Asset.Key. Present in the current run -> observed
-// (missed_runs reset to 0, first_seen carried over). Absent from a complete
+// (missed_runs reset to 0, first_seen carried over); present only in the
+// current run -> new_assets, except a third-party asset and an unverified
+// candidate (Ownership OwnershipUnverified): owner decision Q-C, variant B,
+// on #386 of 2026-12-24 (ADR 0022 C7). A candidate is stored in the inventory
+// as metadata but never produces a new_assets event, whether it is seen for
+// the first time or again after the cap below dropped it; only an
+// observation of a key as a verified asset with no baseline entry does. A
+// baseline candidate the current run observes as owned is an ownership change
+// (unverified to owned) only, not a new asset, and keeps its first_seen
+// (owner decision on #386 of 2026-12-24, option 1 of the PR #611 question),
+// as is every later flip while the key stays in the baseline. Absent from a complete
 // run -> missed_runs+1; once it reaches RemovalAfterRuns the asset is reported
 // removed and dropped from the inventory, before that it is reported as
 // pending. Absent from a partial run -> kept unchanged. A baseline asset that
@@ -309,6 +325,15 @@ type Result struct {
 // under the legacy rule and with coverage. An owned IP literal the run only
 // listed (DiffOptions.Listed) is not in current and is no miss: a baseline
 // entry of it is kept unchanged. The current slice is not modified.
+//
+// Candidate cap (owner decision Q-C on #386): once every asset is decided,
+// the inventory keeps at most MaxCandidatesInAssetsArtifact unverified
+// candidates; the least recently seen beyond it are left out (ties by
+// Asset.Key ascending, a zero LastSeen the oldest) and counted in
+// Result.CandidatesDropped. This is retention only: Changes, Findings and
+// Unverified are exactly those without the cap, so a dropped candidate is
+// never a removal, a pending removal, a resolution, coverage or a scope
+// change. Owned assets are never dropped or counted.
 //
 // The rules above are the legacy rule, applied exactly when
 // opts.CoverageVersion is 0. With a coverage version (ADR 0022 C1, C2, C4)
@@ -380,6 +405,12 @@ type Result struct {
 // facts of the asset (another port's closing, a new port) are still decided
 // on their own evidence. Without Conflicts nothing changes.
 func Diff(baseline, current Snapshot, opts DiffOptions) Result {
+	return diff(baseline, current, opts, MaxCandidatesInAssetsArtifact)
+}
+
+// diff is Diff with the candidate cap as a parameter (below 0: no cap), so a
+// test can compare a capped result with an uncapped one.
+func diff(baseline, current Snapshot, opts DiffOptions, maxCandidates int) Result {
 	n := opts.RemovalAfterRuns
 	if n < 1 {
 		n = DefaultRemovalRuns
@@ -411,7 +442,7 @@ func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 			conflicted[key] = cs
 		}
 		if !existed {
-			if !a.ThirdParty {
+			if !a.ThirdParty && a.Ownership != OwnershipUnverified { // a candidate is never a new asset (Q-C variant B, #386)
 				ch.NewAssets = append(ch.NewAssets, key)
 			}
 			if a.FirstSeen.IsZero() {
@@ -472,6 +503,9 @@ func Diff(baseline, current Snapshot, opts DiffOptions) Result {
 		}
 		ch.PendingRemoval = append(ch.PendingRemoval, PendingRemoval{Asset: key, MissedRuns: b.MissedRuns})
 		res.Assets = append(res.Assets, b)
+	}
+	if maxCandidates >= 0 {
+		res.Assets, res.CandidatesDropped = capCandidates(res.Assets, maxCandidates)
 	}
 
 	baseF := map[string]Finding{}

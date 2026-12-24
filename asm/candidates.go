@@ -19,6 +19,10 @@ const (
 	MaxCandidateObservationsPerSchedule = 20000
 	// MaxCandidateAssetsPerSchedule is the most candidate assets a schedule retains.
 	MaxCandidateAssetsPerSchedule = 20000
+	// MaxCandidatesInAssetsArtifact is the most unverified candidates one assets.json carries (owner decision Q-C,
+	// variant B, on #386 of 2026-12-24). Diff drops the oldest beyond it (capCandidates). Unlike
+	// MaxCandidateAssetsPerSchedule, which bounds the durable candidate tables, it bounds the artifact.
+	MaxCandidatesInAssetsArtifact = 20000
 )
 
 // Asset.NotRetained values: the assets.json fields the durable model never stores. Diff treats a marked field as
@@ -103,4 +107,46 @@ func SelectCandidates(scheduleID int64, current, baseline []Asset, max int) Cand
 		out.Selected = append(out.Selected, c.a)
 	}
 	return out
+}
+
+// capCandidates keeps at most max unverified candidates (Ownership exactly OwnershipUnverified) in assets, dropping
+// the oldest first: by LastSeen ascending (a zero LastSeen is the oldest), ties by Asset.Key ascending, so the result
+// never depends on the input order. Every other asset (owned, or with any other Ownership) is kept and never counted.
+// The kept assets stay in their input order. It returns the kept assets and the number dropped.
+//
+// Dropping is retention, not an observation (owner decision Q-C on #386): the caller reports no removal, no pending
+// removal, no finding resolution, no coverage and no scope change for a dropped candidate. A dropped candidate seen
+// again later is a candidate seen for the first time, which produces no change either (Diff never reports an
+// unverified candidate in new_assets).
+func capCandidates(assets []Asset, max int) ([]Asset, int) {
+	if max < 0 {
+		max = 0
+	}
+	var cands []int
+	for i, a := range assets {
+		if a.Ownership == OwnershipUnverified {
+			cands = append(cands, i)
+		}
+	}
+	if len(cands) <= max {
+		return assets, 0
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		a, b := assets[cands[i]], assets[cands[j]]
+		if !a.LastSeen.Equal(b.LastSeen) {
+			return a.LastSeen.Before(b.LastSeen)
+		}
+		return a.Key() < b.Key()
+	})
+	drop := make(map[int]bool, len(cands)-max)
+	for _, i := range cands[:len(cands)-max] {
+		drop[i] = true
+	}
+	kept := make([]Asset, 0, len(assets)-len(drop))
+	for i, a := range assets {
+		if !drop[i] {
+			kept = append(kept, a)
+		}
+	}
+	return kept, len(drop)
 }

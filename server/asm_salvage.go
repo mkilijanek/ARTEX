@@ -283,7 +283,14 @@ func (s *Server) asmRecoverInterrupted(ctx context.Context, runID int64) (bool, 
 			}
 		}
 		name := sched.Name
-		files["summary.md"] = []byte(asmRecoveredSummary(t.Run, name, rec, r, parseASMCounters(t.Run.Counters), hasBase, unreadable))
+		c := parseASMCounters(t.Run.Counters)
+		if r.CandidatesDropped > 0 { // candidates past the assets.json cap (owner decision Q-C on #386)
+			asmCandidatesDroppedCounter(c, r)
+			if err := t.SetCounters(c.marshal()); err != nil {
+				return err
+			}
+		}
+		files["summary.md"] = []byte(asmRecoveredSummary(t.Run, name, rec, r, c, hasBase, unreadable))
 		if _, _, found, err := t.Artifact("actions.log"); err != nil {
 			return err
 		} else if !found {
@@ -382,6 +389,7 @@ func asmRecoveredSummary(run *db.ASMRun, schedule string, rec asmRecovery, r asm
 	fmt.Fprintf(&b, "\n- Assets in assets.json: %d (the others carried over from the baseline)\n", len(r.Assets))
 	fmt.Fprintf(&b, "- Findings in findings.json: %d, carried over from the baseline; the %d findings this run counted were held in memory and lost\n",
 		len(r.Findings), c["findings"])
+	asmSummaryCandidatesDropped(&b, c)
 	b.WriteString("\n## Coverage\n\n")
 	counts := map[asm.CoverageOutcome]int{}
 	for _, e := range rec.coverage.Entries {
