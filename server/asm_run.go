@@ -934,7 +934,7 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 		}
 		// What the run last observed that the projection states otherwise (asm_divergence.go, review B1): detection only,
 		// assets.json stays the projection's.
-		diverged := asmProjectionDivergence(present, proj.Assets)
+		diverged := asmProjectionDivergence(present, proj.Assets, proj.stored)
 		if len(diverged) > 0 {
 			log.Printf("[asm] run=%d the projection diverges from the run's last observations in %d values (first: %s); the run is not complete (%s)",
 				ses.run.ID, len(diverged), diverged[0], asmProjectionDivergenceStop)

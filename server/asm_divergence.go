@@ -53,9 +53,50 @@ const asmCtrProjectionDivergences = "projection_divergences"
 // asmDivergenceSummaryMax bounds the keys summary.md lists.
 const asmDivergenceSummaryMax = 50
 
-// asmProjectionDivergence lists, sorted, what the projection states differently from the buffer for the owned assets
-// present in both (see above). buffer is the run's present assets (asmRunBuf.presentLocked).
-func asmProjectionDivergence(buffer, projected []asm.Asset) []string {
+// asmStoredValues are the service, TLS and HTTP values a run stored for one asset, over all its endpoints and sources.
+// The projection states one of them (the newest, or none when sources conflict); the buffer holds the last one the run
+// observed, which may be another endpoint's (a second TLS port, http next to https, a second address). A buffer value
+// among them is no divergence: only a value the run observed and could not store (a later probe of one endpoint by the
+// same tool, refused as a conflict) is.
+type asmStoredValues struct {
+	services map[string][]string // "port/proto" -> names
+	tls      []asm.TLSInfo
+	http     []int
+}
+
+func (v *asmStoredValues) addService(port int, proto, name string) {
+	if v.services == nil {
+		v.services = map[string][]string{}
+	}
+	k := strconv.Itoa(port) + "/" + asmPortProto(asm.Port{Proto: proto})
+	v.services[k] = append(v.services[k], name)
+}
+
+// asmStoredOf is the stored values of p: those the projection read, or, without them (a projection built elsewhere), the
+// one value p states.
+func asmStoredOf(p asm.Asset, stored map[string]asmStoredValues) asmStoredValues {
+	if v, ok := stored[p.Key()]; ok {
+		return v
+	}
+	var v asmStoredValues
+	for _, x := range p.Ports {
+		if x.Service != "" {
+			v.addService(x.Port, x.Proto, x.Service)
+		}
+	}
+	if p.TLS != nil {
+		v.tls = []asm.TLSInfo{*p.TLS}
+	}
+	if p.HTTP != nil {
+		v.http = []int{p.HTTP.Status}
+	}
+	return v
+}
+
+// asmProjectionDivergence lists, sorted, what the run last observed that it did not store, for the owned assets present
+// in the buffer and the projection (see above). buffer is the run's present assets (asmRunBuf.presentLocked); stored is
+// asmProjection.stored (nil: the values projected states).
+func asmProjectionDivergence(buffer, projected []asm.Asset, stored map[string]asmStoredValues) []string {
 	byKey := make(map[string]asm.Asset, len(projected))
 	for _, p := range projected {
 		byKey[p.Key()] = p
@@ -70,6 +111,7 @@ func asmProjectionDivergence(buffer, projected []asm.Asset) []string {
 			continue // missing from the projection: observation_missing (asmProjectionMissing)
 		}
 		key := b.Key()
+		sv := asmStoredOf(p, stored)
 		withheld := func(field string, port int, proto string) bool {
 			return slices.ContainsFunc(p.Conflicts, func(c asm.FieldConflict) bool {
 				return c.Field == field && (port == 0 || (c.Port == port && strings.EqualFold(c.Proto, proto)))
@@ -85,23 +127,31 @@ func asmProjectionDivergence(buffer, projected []asm.Asset) []string {
 			switch {
 			case !ok:
 				out = append(out, key+" "+k+": open in the projection, not in the run's last scan")
-			case x.Service != y.Service && !withheld("ports[].service", x.Port, asmPortProto(x)):
+			case y.Service != "" && x.Service != y.Service && !withheld("ports[].service", x.Port, asmPortProto(x)) &&
+				!slices.Contains(sv.services[k], y.Service):
 				out = append(out, key+" "+k+": service")
 			}
 		}
 		if b.TLS != nil && p.TLS != nil {
-			if !withheld("tls.fingerprint", 0, "") && !strings.EqualFold(b.TLS.Fingerprint, p.TLS.Fingerprint) {
+			stored := func(match func(asm.TLSInfo) bool) bool { return slices.ContainsFunc(sv.tls, match) }
+			if !withheld("tls.fingerprint", 0, "") && !strings.EqualFold(b.TLS.Fingerprint, p.TLS.Fingerprint) &&
+				!stored(func(t asm.TLSInfo) bool { return strings.EqualFold(t.Fingerprint, b.TLS.Fingerprint) }) {
 				out = append(out, key+" tls.fingerprint")
 			}
-			if !withheld("tls.not_after", 0, "") && !b.TLS.NotAfter.Truncate(time.Second).Equal(p.TLS.NotAfter.Truncate(time.Second)) {
+			na := b.TLS.NotAfter.Truncate(time.Second)
+			if !withheld("tls.not_after", 0, "") && !na.Equal(p.TLS.NotAfter.Truncate(time.Second)) &&
+				!stored(func(t asm.TLSInfo) bool { return t.NotAfter.Truncate(time.Second).Equal(na) }) {
 				out = append(out, key+" tls.not_after")
 			}
 			if (len(p.TLS.Protocols) > 0 || len(p.TLS.Ciphers) > 0) && (len(b.TLS.Protocols) > 0 || len(b.TLS.Ciphers) > 0) &&
-				(!slices.Equal(b.TLS.Protocols, p.TLS.Protocols) || !slices.Equal(b.TLS.Ciphers, p.TLS.Ciphers)) {
+				(!slices.Equal(b.TLS.Protocols, p.TLS.Protocols) || !slices.Equal(b.TLS.Ciphers, p.TLS.Ciphers)) &&
+				!stored(func(t asm.TLSInfo) bool {
+					return slices.Equal(t.Protocols, b.TLS.Protocols) && slices.Equal(t.Ciphers, b.TLS.Ciphers)
+				}) {
 				out = append(out, key+" tls.protocols")
 			}
 		}
-		if b.HTTP != nil && p.HTTP != nil && b.HTTP.Status != p.HTTP.Status {
+		if b.HTTP != nil && p.HTTP != nil && b.HTTP.Status != p.HTTP.Status && !slices.Contains(sv.http, b.HTTP.Status) {
 			out = append(out, key+" http.status")
 		}
 	}

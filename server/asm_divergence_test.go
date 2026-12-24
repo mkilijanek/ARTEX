@@ -94,6 +94,8 @@ func TestASMProjectionDivergenceClasses(t *testing.T) {
 		"missing: TLS":       {projected: func(a *asm.Asset) { a.TLS = nil }},
 		"missing: HTTP":      {projected: func(a *asm.Asset) { a.HTTP = nil }},
 		"missing: the asset": {projected: func(a *asm.Asset) { a.Host = "other.example.test" }},
+		// Not a divergence: a later probe that named no service is no evidence of a change (it stores nothing).
+		"a later probe without a service name": {buffer: func(a *asm.Asset) { a.Ports[0].Service = "" }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			b, p := asmDivClone(asmDivBase()), asmDivClone(asmDivBase())
@@ -103,11 +105,29 @@ func TestASMProjectionDivergenceClasses(t *testing.T) {
 			if c.projected != nil {
 				c.projected(&p)
 			}
-			if got := asmProjectionDivergence([]asm.Asset{b}, []asm.Asset{p}); !slices.Equal(got, c.want) {
+			if got := asmProjectionDivergence([]asm.Asset{b}, []asm.Asset{p}, nil); !slices.Equal(got, c.want) {
 				t.Errorf("divergence %q, want %q", got, c.want)
 			}
 		})
 	}
+	// Several endpoints of one asset: the buffer holds the last probed one, the projection the newest stored one. A buffer
+	// value the run stored (another endpoint's) is no divergence; one it did not store is.
+	b, p := asmDivClone(asmDivBase()), asmDivClone(asmDivBase())
+	b.TLS.Fingerprint, b.TLS.NotAfter, b.HTTP.Status = strings.Repeat("cd", 32), b.TLS.NotAfter.Add(time.Hour), 404
+	b.Ports[0].Service = "smtp"
+	stored := map[string]asmStoredValues{}
+	sv := asmStoredOf(p, nil)
+	sv.tls = append(sv.tls, *b.TLS)
+	sv.http = append(sv.http, 404)
+	sv.addService(22, "tcp", "smtp")
+	stored[p.Key()] = sv
+	if got := asmProjectionDivergence([]asm.Asset{b}, []asm.Asset{p}, stored); len(got) != 0 {
+		t.Errorf("values of other endpoints the run stored: divergence %q, want none", got)
+	}
+	if got := asmProjectionDivergence([]asm.Asset{b}, []asm.Asset{p}, nil); len(got) != 4 {
+		t.Errorf("the same values not stored: divergence %q, want 4", got)
+	}
+
 	// An owned IP literal the run only listed is not in the buffer's present assets (asm.SplitListed), so it is never
 	// compared; the summary lists at most asmDivergenceSummaryMax keys.
 	keys := make([]string, asmDivergenceSummaryMax+3)
@@ -188,12 +208,18 @@ func asmDivBaseline(t *testing.T, a *asmActive) *db.ASMRun {
 	return base
 }
 
-// asmDivAssertSafe: a divergent run is partial with stop reason projection_divergence, names key in summary.md,
-// removes, closes and resolves nothing, and the baseline of a later run is still base.
-func asmDivAssertSafe(t *testing.T, a *asmActive, base *db.ASMRun, runID int64, o asmDivOutcome, key string) {
+// asmDivAssertSafe: a divergent run is partial with stop reason projection_divergence, names exactly keys in
+// summary.md, removes, closes and resolves nothing, and the baseline of a later run is still base.
+func asmDivAssertSafe(t *testing.T, a *asmActive, base *db.ASMRun, runID int64, o asmDivOutcome, keys ...string) {
 	t.Helper()
-	if o.Status != db.ASMRunPartial || o.Complete || o.Stop != asmProjectionDivergenceStop || o.Diverged < 1 || !strings.Contains(o.Section, "- "+key+"\n") {
-		t.Errorf("run %+v: want partial, %s, a divergence naming %q", o, asmProjectionDivergenceStop, key)
+	var listed []string
+	for _, l := range strings.Split(o.Section, "\n") {
+		if k, ok := strings.CutPrefix(l, "- "); ok {
+			listed = append(listed, k)
+		}
+	}
+	if o.Status != db.ASMRunPartial || o.Complete || o.Stop != asmProjectionDivergenceStop || o.Diverged != int64(len(keys)) || !slices.Equal(listed, keys) {
+		t.Errorf("run %+v (listed %q): want partial, %s, exactly %q", o, listed, asmProjectionDivergenceStop, keys)
 	}
 	if len(o.Closed)+len(o.Removed)+len(o.Resolved) != 0 {
 		t.Errorf("a divergent run closed %v, removed %v, resolved %v", o.Closed, o.Removed, o.Resolved)
@@ -231,17 +257,19 @@ func TestASMDivergenceValueChangedBetweenProbes(t *testing.T) {
 		change func(t *testing.T, a *asmActive)
 		probe  string
 		args   string
-		key    string
+		keys   []string
 	}{
 		"service": {change: func(t *testing.T, a *asmActive) {
 			a.nf.route("192.0.2.10:22", asmBannerServer(t, "220 mail.example.test ESMTP\r\n"))
 		},
-			probe: "asm_service_probe", args: `{"host":"www.example.test","port":22}`, key: "www.example.test 22/tcp: service"},
+			probe: "asm_service_probe", args: `{"host":"www.example.test","port":22}`, keys: []string{"www.example.test 22/tcp: service"}},
 		"tls": {change: func(t *testing.T, a *asmActive) { a.nf.route("192.0.2.10:443", asmDivCertServer(t, a.web)) },
-			probe: "asm_tls_inspect", args: `{"host":"www.example.test"}`, key: "www.example.test tls.fingerprint"},
+			probe: "asm_tls_inspect", args: `{"host":"www.example.test"}`,
+			// The new listener differs in its certificate (fingerprint and expiry) and in the suites it negotiates.
+			keys: []string{"www.example.test tls.fingerprint", "www.example.test tls.not_after", "www.example.test tls.protocols"}},
 		"http": {change: func(t *testing.T, a *asmActive) {
 			a.nf.route("192.0.2.10:443", httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) })))
-		}, probe: "asm_http_fingerprint", args: `{"host":"www.example.test","scheme":"https"}`, key: "www.example.test http.status"},
+		}, probe: "asm_http_fingerprint", args: `{"host":"www.example.test","scheme":"https"}`, keys: []string{"www.example.test http.status"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := newASMSwitchFixture(t)
@@ -250,7 +278,7 @@ func TestASMDivergenceValueChangedBetweenProbes(t *testing.T) {
 			a.asmSwitchScan(ctx)
 			c.change(t, a)
 			a.mustOK(ctx, c.probe, c.args)
-			asmDivAssertSafe(t, a, base, run.ID, asmDivFinish(t, a, ctx, run.ID), c.key)
+			asmDivAssertSafe(t, a, base, run.ID, asmDivFinish(t, a, ctx, run.ID), c.keys...)
 		})
 	}
 }
@@ -318,5 +346,30 @@ func TestASMDivergenceRecoveryIsPartialAndNotABaseline(t *testing.T) {
 	}
 	if latest, err := a.s.m.pg.LatestCompleteASMRun(context.Background(), a.sched.ID, 0); err != nil || latest == nil || latest.ID != base.ID {
 		t.Errorf("baseline after recovery %+v (%v), want %d", latest, err, base.ID)
+	}
+}
+
+// Several TLS endpoints and both HTTP schemes of one host, each probed once, nothing changed, in either order under the
+// fixture's fixed clock: the buffer's last value is another endpoint's than the projection's newest, and both are
+// stored, so the run is complete without a divergence (no false alarm).
+func TestASMDivergenceSeveralEndpointsAreNone(t *testing.T) {
+	for _, order := range [][]string{{"443", "8443", "https", "http"}, {"8443", "443", "http", "https"}} {
+		t.Run(strings.Join(order, ","), func(t *testing.T) {
+			a := newASMSwitchFixture(t)
+			a.nf.route("192.0.2.10:8443", asmDivCertServer(t, a.web))
+			a.nf.route("192.0.2.10:80", httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(404) })))
+			a.asmSwitchScan(a.ctx)
+			for _, step := range order {
+				switch step {
+				case "443", "8443":
+					a.mustOK(a.ctx, "asm_tls_inspect", `{"host":"www.example.test","port":`+step+`}`)
+				default:
+					a.mustOK(a.ctx, "asm_http_fingerprint", `{"host":"www.example.test","scheme":"`+step+`"}`)
+				}
+			}
+			if o := asmDivFinish(t, a, a.ctx, a.run); o.Status != db.ASMRunComplete || o.Diverged != 0 || o.Section != "" {
+				t.Errorf("run %+v: want complete without divergence", o)
+			}
+		})
 	}
 }
