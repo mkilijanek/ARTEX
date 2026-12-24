@@ -68,8 +68,8 @@ func TestDiffCandidateIsNeverANewAsset(t *testing.T) {
 	}
 }
 
-// Current behaviour, kept until the owner decides otherwise: a baseline candidate that the run observes as owned is
-// an ownership change (unverified to owned), not a new asset, and keeps its first_seen.
+// Owner decision on #386 of 2026-12-24 (option 1 of the PR #611 question): a baseline candidate that the run observes
+// as owned is an ownership change (unverified to owned) only, not a new asset, and keeps its first_seen.
 func TestDiffCandidateBecomingOwnedIsAnOwnershipChange(t *testing.T) {
 	base := Snapshot{Assets: []Asset{candidate("x.example.test")}}
 	owned := asset("x.example.test")
@@ -86,6 +86,35 @@ func TestDiffCandidateBecomingOwnedIsAnOwnershipChange(t *testing.T) {
 			}
 			if a, _ := findAsset(t, r.Assets, "x.example.test"); !a.FirstSeen.Equal(t0) {
 				t.Errorf("first_seen %v, want the candidate's %v", a.FirstSeen, t0)
+			}
+		})
+	}
+}
+
+// A key that flips unverified -> owned -> unverified -> owned over consecutive runs, staying in the baseline, is exactly
+// one ownership change per flip, never a new asset, and keeps the first_seen of its first discovery as a candidate.
+func TestDiffOwnershipFlapIsOnlyOwnershipChanges(t *testing.T) {
+	const host = "flap.example.test"
+	steps := []string{OwnershipOwned, OwnershipUnverified, OwnershipOwned}
+	for _, m := range diffModes() {
+		t.Run(m.name, func(t *testing.T) {
+			base := Snapshot{Assets: []Asset{candidate(host)}} // first discovered as a candidate at t0
+			from := OwnershipUnverified
+			for i, own := range steps {
+				opts := m.opts()
+				opts.Now = t1.Add(time.Duration(i) * 24 * time.Hour)
+				cur := Asset{Host: host, IPs: []string{"192.0.2.200"}, Ownership: own}
+				r := Diff(base, Snapshot{Assets: []Asset{cur}}, opts)
+				want := []OwnershipChange{{Asset: host, From: from, To: own}}
+				if !reflect.DeepEqual(r.Changes.OwnershipChanges, want) || len(r.Changes.NewAssets) != 0 || changeCount(r.Changes) != 1 {
+					t.Fatalf("run %d (%s -> %s): ownership changes %+v, new assets %v, %d changes; want exactly %+v",
+						i+1, from, own, r.Changes.OwnershipChanges, r.Changes.NewAssets, changeCount(r.Changes), want)
+				}
+				a, ok := findAsset(t, r.Assets, host)
+				if !ok || !a.FirstSeen.Equal(t0) || a.Ownership != own {
+					t.Fatalf("run %d: asset %+v (kept %v), want ownership %s and first_seen %v", i+1, a, ok, own, t0)
+				}
+				base, from = Snapshot{Assets: r.Assets}, own
 			}
 		})
 	}

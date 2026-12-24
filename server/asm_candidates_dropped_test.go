@@ -3,6 +3,7 @@ package server
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mkilijanek/artex/asm"
 	"github.com/mkilijanek/artex/db"
@@ -42,5 +43,25 @@ func TestASMCandidatesDroppedCounterAndSummary(t *testing.T) {
 	// The recovered run's summary carries the line too.
 	if s := asmRecoveredSummary(&db.ASMRun{ID: 1}, "s", asmRecovery{}, asm.Result{CandidatesDropped: 7}, c, true, false); !strings.Contains(s, want) {
 		t.Fatalf("recovered summary %q lacks %q", s, want)
+	}
+}
+
+// A baseline candidate observed as owned (owner decision on #386 of 2026-12-24, option 1 of the PR #611 question) is
+// counted by the run notification as a changed asset, never as a new one; a first-seen candidate is neither.
+func TestASMNotificationCountsAPromotedCandidateAsChanged(t *testing.T) {
+	at := time.Date(2026, 12, 1, 22, 0, 0, 0, time.UTC)
+	cand := func(h string) asm.Asset {
+		return asm.Asset{Host: h, IPs: []string{"192.0.2.200"}, Ownership: asm.OwnershipUnverified, FirstSeen: at, LastSeen: at}
+	}
+	owned := func(h string) asm.Asset {
+		return asm.Asset{Host: h, IPs: []string{"192.0.2.10"}, Ownership: asm.OwnershipOwned, FirstSeen: at, LastSeen: at}
+	}
+	base := asm.Snapshot{Assets: []asm.Asset{cand("promoted.example.test")}}
+	cur := asm.Snapshot{Assets: []asm.Asset{owned("promoted.example.test"), cand("fresh-cand.example.test"), owned("fresh.example.test")}}
+	r := asm.Diff(base, cur, asm.DiffOptions{Complete: true, Now: at.Add(time.Hour)})
+	snap := asmRunSnapshot(&db.ASMRun{ID: 1, Status: db.ASMRunComplete}, &db.ASMSchedule{ID: 1, Name: "s"}, r.Changes)
+	sum := snap.ASMRun
+	if sum == nil || sum.NewAssets != 1 || sum.ChangedAssets != 1 || sum.ResolvedAssets != 0 {
+		t.Fatalf("summary %+v (changes %+v), want 1 new (fresh), 1 changed (promoted), 0 resolved", sum, r.Changes)
 	}
 }

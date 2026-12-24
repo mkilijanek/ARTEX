@@ -291,10 +291,12 @@ type Result struct {
 // candidate (Ownership OwnershipUnverified): owner decision Q-C, variant B,
 // on #386 of 2026-12-24 (ADR 0022 C7). A candidate is stored in the inventory
 // as metadata but never produces a new_assets event, whether it is seen for
-// the first time or again after the cap below dropped it; only the first
-// observation of a key as a verified asset does. A baseline candidate the
-// current run observes as owned is an ownership change (unverified to owned),
-// not a new asset, and keeps its first_seen. Absent from a complete
+// the first time or again after the cap below dropped it; only an
+// observation of a key as a verified asset with no baseline entry does. A
+// baseline candidate the current run observes as owned is an ownership change
+// (unverified to owned) only, not a new asset, and keeps its first_seen
+// (owner decision on #386 of 2026-12-24, option 1 of the PR #611 question),
+// as is every later flip while the key stays in the baseline. Absent from a complete
 // run -> missed_runs+1; once it reaches RemovalAfterRuns the asset is reported
 // removed and dropped from the inventory, before that it is reported as
 // pending. Absent from a partial run -> kept unchanged. A baseline asset that

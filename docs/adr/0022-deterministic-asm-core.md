@@ -200,10 +200,14 @@ of the `assets.json` producer; this section does not switch it.
   (no coverage version) there is no `dns_resolve` outcome to read, so Q-B does not apply there.
 - **Never a new asset (owner decision Q-C, variant B, on #386 of 2026-12-24).** `asm.Diff` stores a candidate in
   `assets.json` but never lists it in `new_assets`, under the legacy rule and with coverage, whether it is seen for the
-  first time or again after the cap below dropped it. Only the first observation of a key as a verified asset is a new
-  asset. A baseline candidate the run observes as owned is an `ownership_changes` entry (`unverified` to `owned`), not
-  a new asset, and keeps its `first_seen` (current behaviour; whether it should also be a new asset is an open owner
-  question on #386). Under the legacy rule a complete run still counts a miss for a baseline candidate it lacks
+  first time or again after the cap below dropped it. Only an observation of a key as a verified asset with no
+  baseline entry is a new asset. A baseline candidate the run observes as owned is an `ownership_changes` entry
+  (`unverified` to `owned`) only, not a new asset, and keeps its `first_seen` (owner decision on #386 of 2026-12-24,
+  option 1 of the PR #611 question); so is every later flip between `owned` and `unverified` while the key stays in
+  the baseline. Two moments are therefore distinct: the first discovery of a key, as a candidate or as owned, is its
+  `first_seen` (the start of its presence epoch, carried while it stays in the baseline); the first qualifying owned
+  observation of a key first discovered as a candidate is reported only by `ownership_changes`, never by
+  `new_assets`. Under the legacy rule a complete run still counts a miss for a baseline candidate it lacks
   (`pending_removal`, `removed_assets`), as before; with a coverage version a candidate never counts a miss (above).
 - **Bounds.** At most 2,000 candidate records per run (`asm.MaxCandidatesPerRun`). Per schedule, at most 20,000
   candidate observations and 20,000 candidate assets: fixed counts that `retention_runs` does not change.
@@ -216,7 +220,8 @@ of the `assets.json` producer; this section does not switch it.
   coverage or scope change. Owned assets are never dropped or counted. The run counter `candidates_dropped` and a
   `summary.md` line report a drop. No field is added to `assets.json` or `changes.json` (baselines are parsed with
   unknown fields refused) and no tombstone is kept: a dropped candidate seen again is a first-seen candidate, which
-  produces no change.
+  produces no change. Without a tombstone a key that went owned, then unverified, then was dropped by the cap, and is
+  later observed as owned has no baseline entry and is in `new_assets` again; the no-tombstone decision accepts this.
 - **Selection.** Candidates are written once, at finalize, from the run's buffer, in the run's finalize transaction:
   all or nothing, and a cancellation rolls them back with the run. Selection is deterministic and never depends on
   arrival order: candidates the baseline references first, then the others by asset key. When the baseline's
