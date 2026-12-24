@@ -172,6 +172,10 @@ func prepareASMCandidates(scheduleID int64, rec ASMCandidateRecord, lim ASMCandi
 // record is written once; on any error nothing of it is written (the caller rolls the transaction back).
 func (t *ASMRunTx) RecordCandidates(rec ASMCandidateRecord, lim ASMCandidateLimits) (ASMCandidateReport, error) {
 	sid, ctx, tx := t.Run.ScheduleID, t.ctx, t.tx
+	// Only the run's finalize writes its record, before it ends the run in the same transaction (#386, owner decision 5).
+	if t.Run.Status != ASMRunRunning {
+		return ASMCandidateReport{}, fmt.Errorf("%w (run %d is %s)", ErrASMRunNotRunning, t.Run.ID, t.Run.Status)
+	}
 	rows, err := prepareASMCandidates(sid, rec, lim)
 	if err != nil {
 		return ASMCandidateReport{}, err

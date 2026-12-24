@@ -90,8 +90,9 @@ func asmAwait(pipe <-chan string, d time.Duration) bool {
 // lock. It reports whether write ran.
 //
 // Invariant (Q05 of #393): an executor of this process may outlive its run's end (the runner's wait for it is
-// bounded) and the run's closed ledger (openLedger's sweep forgets it), and the database takes a coverage attempt, a
-// work item change or an observation of a run that is no longer running. So a run without a ledger here is written
+// bounded) and the run's closed ledger (openLedger's sweep forgets it), and the database takes a work item change of a
+// run that is no longer running (a coverage attempt or an observation it refuses, db.ErrASMRunNotRunning, #386, in the
+// write's own transaction; this check before the write is not atomic with it). So a run without a ledger here is written
 // only while its stored status is running (asmEndedWithoutLedger): that is a run this process does not drive (one of a
 // process that died, being recovered; one built by a test), and a run's end is final, so the check holds for the write.
 func (s *Server) asmUnlessSettled(runID int64, write func()) bool {

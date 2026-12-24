@@ -448,9 +448,11 @@ func TestASMLegacyImportCoexistsWithDurableObservations(t *testing.T) {
 		Ownership: asm.OwnershipOwned, FirstSeen: legacyFirst, LastSeen: legacyT2.Add(30 * time.Minute)}})
 	live := asmTestObservation(sid, durableID, "www.example.test", liveAt)
 	live.Asset.Ownership = asm.OwnershipUnverified
-	if _, err := d.RecordASMObservation(ctx, live); err != nil {
-		t.Fatal(err)
-	}
+	asmWhileRunning(t, d, durableID, func() { // written while the run was running (#386)
+		if _, err := d.RecordASMObservation(ctx, live); err != nil {
+			t.Fatal(err)
+		}
+	})
 	durableRows := func() string {
 		t.Helper()
 		var s string
