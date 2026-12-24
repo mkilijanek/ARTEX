@@ -317,10 +317,18 @@ func asmListedHistory(t *testing.T, a *asmActive) (older, base *db.ASMRun) {
 	older = asmBaselineRun(t, a, nil)
 	base = asmBaselineRun(t, a, nil)
 	for _, r := range []*db.ASMRun{older, base} {
+		// The listing of an earlier run was written by its finalize while it was running (an ended run refuses it, #612):
+		// set the run running for the write and restore its status.
+		if _, err := pg.Exec(`UPDATE asm_runs SET status = $2 WHERE id = $1`, r.ID, db.ASMRunRunning); err != nil {
+			t.Fatal(err)
+		}
 		if err := pg.WithASMRun(ctx, r.ID, func(tx *db.ASMRunTx) error {
 			_, err := tx.RecordListed(asmListedSource, []db.ASMListedInput{{Address: "192.0.2.21", ListedAt: r.StartedAt}})
 			return err
 		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pg.Exec(`UPDATE asm_runs SET status = $2 WHERE id = $1`, r.ID, r.Status); err != nil {
 			t.Fatal(err)
 		}
 	}
