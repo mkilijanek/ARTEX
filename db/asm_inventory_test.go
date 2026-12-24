@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -354,6 +355,20 @@ func TestASMInventoryInvalidObservationsRejected(t *testing.T) {
 		"an unknown kind":          func(o *ASMObservationInput) { o.Kind = "whois" },
 		"an empty kind":            func(o *ASMObservationInput) { o.Kind = "" },
 		"a field not allow-listed": func(o *ASMObservationInput) { o.Fields = map[string]any{"addrs": []string{"192.0.2.1"}, "banner": "x"} },
+		"a negative omitted count": func(o *ASMObservationInput) { o.Fields = map[string]any{"addrs": []string{"192.0.2.1"}, "omitted": -1} },
+		"a zero omitted count":     func(o *ASMObservationInput) { o.Fields = map[string]any{"addrs": []string{"192.0.2.1"}, "omitted": 0} },
+		"an implausible omitted count": func(o *ASMObservationInput) {
+			o.Fields = map[string]any{"addrs": []string{"192.0.2.1"}, "omitted": ASMObservationMaxOmittedAddrs + 1}
+		},
+		"a fractional omitted count": func(o *ASMObservationInput) {
+			o.Fields = map[string]any{"addrs": []string{"192.0.2.1"}, "omitted": 1.5}
+		},
+		"an omitted count as text": func(o *ASMObservationInput) {
+			o.Fields = map[string]any{"addrs": []string{"192.0.2.1"}, "omitted": "3"}
+		},
+		"an omitted count without addresses": func(o *ASMObservationInput) {
+			o.Fields = map[string]any{"omitted": 3}
+		},
 		"a missing required field": func(o *ASMObservationInput) { o.Fields = nil },
 		"an endpoint kind on an asset": func(o *ASMObservationInput) {
 			o.Kind = "port_open"
@@ -415,6 +430,32 @@ func TestASMInventoryInvalidObservationsRejected(t *testing.T) {
 	in.Fields = map[string]any{"addrs": tooMany[:asmMaxAddrs]}
 	if _, err := d.RecordASMObservation(ctx, in); err != nil {
 		t.Errorf("%d IPv4 addresses: %v", asmMaxAddrs, err)
+	}
+	// A truncated set (owner decision D3-a on #386): the stored addresses with the count the writer left out, in both
+	// families, up to the bound; it reads back as stored.
+	for _, c := range []struct {
+		kind    string
+		addrs   []string
+		omitted int
+	}{{"dns_a", tooMany[:asmMaxAddrs], 7}, {"dns_aaaa", []string{"2001:db8::1", "2001:db8::2"}, ASMObservationMaxOmittedAddrs}} {
+		in := asmTestObservation(sid, run, "trunc-"+strings.TrimPrefix(c.kind, "dns_")+".example.test", asmT0)
+		in.Kind, in.Fields = c.kind, map[string]any{"addrs": c.addrs, "omitted": c.omitted}
+		if _, err := d.RecordASMObservation(ctx, in); err != nil {
+			t.Errorf("%s with omitted %d: %v", c.kind, c.omitted, err)
+		}
+	}
+	obs, err := d.ListASMRunObservations(ctx, sid, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]any{}
+	for _, o := range obs {
+		if strings.HasPrefix(o.Host, "trunc-") || o.Host == "www.example.test" {
+			got[o.Host] = o.Fields["omitted"]
+		}
+	}
+	if want := map[string]any{"trunc-a.example.test": float64(7), "trunc-aaaa.example.test": float64(ASMObservationMaxOmittedAddrs), "www.example.test": nil}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("omitted as read back: %v, want %v (absent on a complete set)", got, want)
 	}
 }
 
