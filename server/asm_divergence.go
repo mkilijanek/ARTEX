@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/netip"
 	"reflect"
 	"strings"
@@ -127,28 +128,43 @@ func asmMaterialChange(kind string, stored, now map[string]any) []string {
 	return out
 }
 
-// asmNoteConflict records, for an owned asset, the material fields in which in (refused as a conflict) differs from
-// the observation the run stored under its key (asmMaterialChange): detection state of the run's buffer only.
-func (s *Server) asmNoteConflict(ctx context.Context, ses *asmSession, in db.ASMObservationInput, err error) {
+// asmConflictDivergences are the divergence keys of in, a write refused as a conflict (err): for an owned asset, one
+// per material field in which in differs from the observation the run stored under its key (asmMaterialChange). A
+// candidate or any other asset that is not owned yields none (the durable model does not observe it as owned).
+func asmConflictDivergences(in db.ASMObservationInput, err error) []string {
 	if in.Asset.Ownership != asm.OwnershipOwned {
-		return
+		return nil
 	}
 	var stored map[string]any
 	var ce *db.ASMObservationConflictError
 	if errors.As(err, &ce) {
 		stored = ce.Stored
 	}
-	changed := asmMaterialChange(in.Kind, stored, in.Fields)
-	if len(changed) == 0 {
-		return
+	var out []string
+	for _, f := range asmMaterialChange(in.Kind, stored, in.Fields) {
+		out = append(out, in.Asset.Host+asmDivEndpoint(in.Endpoint)+" "+f+": changed between two probes of "+in.Source)
+	}
+	return out
+}
+
+// asmNoteConflict records the divergences of in, a write refused as a conflict (asmConflictDivergences), in the run's
+// buffer: detection state only. It reports false when a divergence could not be recorded (the buffer cannot be read):
+// the caller then counts an observation write failure, so the run fails closed (observation_missing) instead of
+// dropping the divergence and ending complete.
+func (s *Server) asmNoteConflict(ctx context.Context, ses *asmSession, in db.ASMObservationInput, err error) bool {
+	keys := asmConflictDivergences(in, err)
+	if len(keys) == 0 {
+		return true
 	}
 	buf, berr := s.asmBuf(ctx, ses.run.ID)
 	if berr != nil {
-		return
+		log.Printf("[asm] run=%d divergence of %s/%s not recorded: %v; counted as an observation write failure", ses.run.ID, in.Source, in.Kind, berr)
+		return false
 	}
-	for _, f := range changed {
-		buf.noteDiverged(in.Asset.Host + asmDivEndpoint(in.Endpoint) + " " + f + ": changed between two probes of " + in.Source)
+	for _, k := range keys {
+		buf.noteDiverged(k)
 	}
+	return true
 }
 
 // asmSummaryDivergence is the summary.md section of a run whose projection diverged: the keys, at most

@@ -45,7 +45,8 @@ All notable changes to this project are documented in this file. The format is b
   `not_after`, protocols and ciphers of two complete sweeps; HTTP root status), and a stored open port with the last
   scan of the same address. A repeat that differs only in time or evidence reference, a scan of another address of a
   round-robin host, values not retained, a cut TLS sweep, address sets, candidates and listed IP literals raise no
-  divergence. A recovered run cannot be checked (no buffer) and is partial anyway. Exact parity (durable ordered
+  divergence. A value that changes and changes back (X, Y, X) still counts (conservative), and a divergence that
+  cannot be recorded counts as an observation write failure (`observation_missing`). A recovered run cannot be checked (no buffer) and is partial anyway. Exact parity (durable ordered
   observations) is #614.
 - Known difference, owner question on #386: a projected `assets.json` states as `http.status` the root response of the
   URL the tool chose (a same-host redirect gives 301/302), where the buffer-era file stated the final same-host hop.

@@ -377,6 +377,10 @@ buffer. `assets.json` is still `asm.Diff(baseline, current).Assets`; only the cu
   - *a port closure*: a `port_open` the run stored for an address whose last completed scan in the run found the port
     closed (by the buffer's own rule: any non-open result of a full scan, a refused dial of a filtered one). Per address
     and port: a refused dial on one address of a round-robin host says nothing about another address.
+  - *conservative edges*: a value that changes and changes back within the run (X, Y, X) still counts, because the run
+    observed Y and could not store it (option B cannot tell a flap from a change; #614 can). A divergence the run
+    cannot record (its buffer cannot be read) counts as an observation write failure, so the run ends
+    `observation_missing` instead of complete.
 
   A divergence makes the run partial with stop reason `projection_divergence`; the counter `projection_divergences`
   counts the keys and `summary.md` lists them (with a note when another stop reason took precedence). Like

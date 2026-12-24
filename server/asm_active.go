@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log"
 	"math"
 	"net"
 	"net/http"
@@ -646,6 +647,11 @@ func (s *Server) asmPortScanCall(ctx context.Context, host string) func(ses *asm
 		}
 		if buf, berr := s.asmBuf(wctx, ses.run.ID); berr == nil {
 			buf.noteEndpointScan(tg.d.Checked, lastScan)
+		} else {
+			// The closures of this scan cannot be checked at finalize: fail closed (observation_missing), as for an
+			// observation that could not be stored.
+			log.Printf("[asm] run=%d last-scan record of %s not stored: %v; counted as an observation write failure", ses.run.ID, tg.key, berr)
+			obsDelta = asmAddDelta(obsDelta, asmCounters{asmObservationWriteFailures: 1})
 		}
 		if open == nil {
 			open = []int{}

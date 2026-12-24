@@ -567,3 +567,111 @@ func TestASMDivergenceRepeatedInputsAreDeterministic(t *testing.T) {
 		t.Errorf("run %+v: want complete without divergence", o1)
 	}
 }
+
+// The ownership gate (review S2): a conflict of a candidate or any other asset that is not owned records nothing, even
+// with a changed value; the same conflict of an owned asset is a divergence; a conflict without the stored fields fails
+// closed.
+func TestASMConflictDivergencesOwnership(t *testing.T) {
+	ep := &db.ASMEndpointInput{IP: netip.MustParseAddr("192.0.2.200"), Port: 443, Transport: "tcp", Scheme: "https"}
+	in := db.ASMObservationInput{Asset: db.ASMAssetInput{Host: "cand.example.test", Ownership: asm.OwnershipUnverified},
+		Endpoint: ep, Kind: "http", Source: "asm_http_fingerprint", Fields: map[string]any{"status": 404}}
+	conflict := &db.ASMObservationConflictError{Stored: map[string]any{"status": float64(200)}}
+	if got := asmConflictDivergences(in, conflict); got != nil {
+		t.Errorf("a candidate's changed status: %q, want nothing recorded", got)
+	}
+	in.Asset = db.ASMAssetInput{Host: "www.example.test", Ownership: asm.OwnershipOwned}
+	want := []string{"www.example.test https 192.0.2.200:443/tcp http.status: changed between two probes of asm_http_fingerprint"}
+	if got := asmConflictDivergences(in, conflict); !slices.Equal(got, want) {
+		t.Errorf("an owned asset's changed status: %q, want %q", got, want)
+	}
+	if got := asmConflictDivergences(in, db.ErrASMObservationConflict); len(got) != 1 || !strings.Contains(got[0], "the stored value cannot be read") {
+		t.Errorf("a conflict without the stored fields: %q, want a divergence (fail closed)", got)
+	}
+	in.Fields = map[string]any{"status": 200}
+	if got := asmConflictDivergences(in, conflict); got != nil {
+		t.Errorf("an owned asset's repeat: %q, want none", got)
+	}
+}
+
+// A divergence that cannot be recorded (the run's buffer cannot be read, review N2) is reported to the caller, which
+// counts an observation write failure (observation_missing): it is never dropped silently. Nothing to record is no
+// failure.
+func TestASMNoteConflictFailsClosed(t *testing.T) {
+	a := newASMActive(t, "")
+	ses := &asmSession{run: &db.ASMRun{ID: 1 << 40}} // no such run: the buffer cannot be built
+	in := db.ASMObservationInput{Asset: db.ASMAssetInput{Host: "www.asm-t.example", Ownership: asm.OwnershipOwned},
+		Endpoint: &db.ASMEndpointInput{IP: netip.MustParseAddr("203.0.113.10"), Port: 443, Transport: "tcp", Scheme: "https"},
+		Kind:     "http", Source: "asm_http_fingerprint", Fields: map[string]any{"status": 404}}
+	conflict := &db.ASMObservationConflictError{Stored: map[string]any{"status": float64(200)}}
+	if a.s.asmNoteConflict(context.Background(), ses, in, conflict) {
+		t.Error("a divergence that could not be recorded was reported as recorded")
+	}
+	in.Fields = map[string]any{"status": 200}
+	if !a.s.asmNoteConflict(context.Background(), ses, in, conflict) {
+		t.Error("a repeat (nothing to record) was reported as a failure")
+	}
+}
+
+// A rescan of a FILTERED host (review S1, asm_active.go: only a refused dial says a port is closed there): timeouts
+// on the stored open ports are no closure, and the run is complete without a divergence; a refused dial on a stored
+// open port of the same filtered scan is one.
+func TestASMDivergenceFilteredRescan(t *testing.T) {
+	for name, c := range map[string]struct {
+		refused []string
+		keys    []string
+	}{
+		"timeouts only": {},
+		"a refused dial": {refused: []string{"203.0.113.10:2222"},
+			keys: []string{"www.asm-t.example 203.0.113.10:2222/tcp: open in the projection, closed in the run's last scan of the address"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := newASMActive(t, asmFilterLimits)
+			a.look.dns["www.asm-t.example/A"] = []string{"203.0.113.10"}
+			a.mustOK(a.ctx, "asm_ct_lookup", `{"domain":"asm-t.example"}`) // discovery, so the run can be complete
+			a.mustOK(a.ctx, "asm_dns_query", `{"name":"www.asm-t.example"}`)
+			a.record("www.asm-t.example")
+			a.nf.route("203.0.113.10:2222", asmBannerServer(t, "SSH-2.0-OpenSSH_9.6p1\r\n"))
+			if out := a.mustOK(a.ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`); out["complete"] != true {
+				t.Fatalf("full scan: %v", out)
+			}
+			a.clock.set(a.clock.Now().Add(time.Minute))
+			a.s.asmRT().dial = (&asmFilterDial{nf: a.nf, refused: asmSet(c.refused...)}).dial
+			if out := a.mustOK(a.ctx, "asm_port_scan", `{"host":"www.asm-t.example"}`); out["filtered"] != true {
+				t.Fatalf("precondition: the rescan is FILTERED: %v", out)
+			}
+			o := asmDivFinish(t, a, a.ctx, a.run)
+			var listed []string
+			for _, l := range strings.Split(o.Section, "\n") {
+				if k, ok := strings.CutPrefix(l, "- "); ok {
+					listed = append(listed, k)
+				}
+			}
+			if !slices.Equal(listed, c.keys) || o.Diverged != int64(len(c.keys)) {
+				t.Errorf("run %+v: divergence %q, want %q", o, listed, c.keys)
+			}
+			if c.keys == nil && (o.Status != db.ASMRunComplete || o.Stop == asmProjectionDivergenceStop) {
+				t.Errorf("run %+v: want complete", o)
+			}
+			if c.keys != nil && (o.Status != db.ASMRunPartial || o.Stop != asmProjectionDivergenceStop) {
+				t.Errorf("run %+v: want partial %s", o, asmProjectionDivergenceStop)
+			}
+		})
+	}
+}
+
+// A value that changes and changes back within one run (X, Y, X; review N1) still counts as a divergence: the run
+// observed Y and could not store it, so under option B it is not complete (conservative; ADR 0022 §2.4).
+func TestASMDivergenceChangeAndBackStillCounts(t *testing.T) {
+	a := newASMSwitchFixture(t)
+	base := asmDivBaseline(t, a)
+	ctx, run := a.asmFixture.run()
+	a.asmSwitchScan(ctx) // 22: ssh stored
+	a.clock.set(a.clock.Now().Add(time.Minute))
+	a.nf.route("192.0.2.10:22", asmBannerServer(t, "220 mail.example.test ESMTP\r\n"))
+	a.mustOK(ctx, "asm_service_probe", `{"host":"www.example.test","port":22}`) // smtp: refused, changed
+	a.clock.set(a.clock.Now().Add(time.Minute))
+	a.nf.route("192.0.2.10:22", asmBannerServer(t, "SSH-2.0-OpenSSH_9.6p1\r\n"))
+	a.mustOK(ctx, "asm_service_probe", `{"host":"www.example.test","port":22}`) // ssh again: the stored value
+	asmDivAssertSafe(t, a, base, run.ID, asmDivFinish(t, a, ctx, run.ID),
+		"www.example.test 192.0.2.10:22/tcp service: changed between two probes of asm_service_probe")
+}
