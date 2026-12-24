@@ -55,14 +55,16 @@ in `required` mode (the default) agent commands run in the worker, in `off` mode
 |---|---|---|
 | bash, ca-certificates, curl, dig/nslookup (`dnsutils`), git, ping, jq, netcat, nmap, python3, perl, openssl, ps | yes | yes |
 | ssh client | no | yes |
-| ripgrep, wget, vim, unzip, file, whois, telnet, Node.js and npm | yes | no |
+| ripgrep, wget, vim, whois, telnet, Node.js and npm | yes | no |
 | nuclei, httpx, katana, vulnx, ffuf, dalfox (pinned release binaries), sqlmap | yes | no |
 | bbot (venv `/opt/bbot`) with its preinstalled module tools, Playwright CLI and MCP, Chromium | yes | no |
 | `require('playwright')` from a Node script (`NODE_PATH=/usr/lib/node_modules`; not `playwright-core`) | yes | no |
 | Playwright Python binding | no | no |
 | python3 | 3.12, standard library only | 3.11 (Debian), standard library only |
 | pip | installed, not for agents | no |
-| xxd, bc, column, ss, ip, getfacl, zip, tesseract, javac/javap (#573) | no | no |
+| xxd, bc, column (`bsdextrautils`), zip, ip and ss (`iproute2`) (#573) | yes | yes |
+| file, unzip | yes | yes |
+| getfacl, tesseract, javac/javap (#573: not added, see the issue) | no | no |
 | third-party Python libraries: requests, httpx, aiohttp, websockets, PySocks, bs4, lxml, dnspython, PyJWT, pycryptodome, cryptography, Pillow, PyYAML, brotli, paramiko (#574) | no | no |
 | sudo | no | no |
 | subfinder | no | no |
