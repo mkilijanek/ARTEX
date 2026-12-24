@@ -45,6 +45,11 @@ import (
 //   - Concurrency: the deliveries of one schedule are serialized by a transaction-scoped advisory lock taken first; the
 //     inventory rows follow. A transaction the database aborts as a deadlock or serialization failure is retried as a
 //     whole, at most asmInventoryAttempts times, then fails with ErrASMInventoryAborted.
+//   - Only a running run is written (#386, owner decision 5 of 2026-12-24). Under the schedule lock the run row is locked
+//     FOR SHARE and its status checked in the same transaction (lockASMRunRunning). A queued, ended (complete, partial,
+//     failed) or skipped run is ErrASMRunNotRunning and nothing is written: no observation, and no asset or endpoint
+//     upsert. A write racing finalize either commits before finalize locks the run (and is part of the run) or waits for
+//     finalize to commit and is then refused. A refused write is an error, never a replay and never coverage.
 //   - Trust: like the API inventory, the repository is not an authority for authorization or coverage. The caller (the
 //     gated ASM path, #384) must have authorized the target before it records what it saw.
 
@@ -406,8 +411,12 @@ func (d *DB) recordASMObservationOnce(ctx context.Context, p *asmPrepared) (res 
 			_ = tx.Rollback()
 		}
 	}()
-	// Lock order: the schedule advisory lock, then the asset, the endpoint and the observation rows.
+	// Lock order: the schedule advisory lock, then the run row (FOR SHARE), then the asset, the endpoint and the
+	// observation rows.
 	if err = lockASMInventory(ctx, tx, p.in.ScheduleID); err != nil {
+		return ASMObservationResult{}, err
+	}
+	if err = lockASMRunRunning(ctx, tx, p.in.ScheduleID, p.in.RunID); err != nil {
 		return ASMObservationResult{}, err
 	}
 	if res, err = recordASMObservationTx(ctx, tx, p); err != nil {
@@ -426,8 +435,29 @@ func lockASMInventory(ctx context.Context, tx *sql.Tx, scheduleID int64) error {
 	return err
 }
 
+// lockASMRunRunning locks the run row of the schedule FOR SHARE and refuses a run that is not running (#386, owner
+// decision 5 of 2026-12-24): ErrASMInventoryNotFound when the run does not exist or belongs to another schedule,
+// ErrASMRunNotRunning when it is queued, ended or skipped. The lock is held until tx ends, so the check and the write are
+// atomic: FOR SHARE conflicts with finalize's FOR UPDATE (db.WithASMRun) and with the plain UPDATE of FailASMRun. A
+// write that holds the lock first commits before the run can end, and is part of the run; a write that waits re-reads
+// the ended row after the end committed (READ COMMITTED) and is refused. No row is stored for a run that has ended.
+func lockASMRunRunning(ctx context.Context, tx *sql.Tx, scheduleID, runID int64) error {
+	var status string
+	err := tx.QueryRowContext(ctx, `SELECT status FROM asm_runs WHERE id = $1 AND schedule_id = $2 FOR SHARE`, runID, scheduleID).Scan(&status)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return ErrASMInventoryNotFound
+	case err != nil:
+		return err
+	case status != ASMRunRunning:
+		return fmt.Errorf("%w (run %d is %s)", ErrASMRunNotRunning, runID, status)
+	}
+	return nil
+}
+
 // recordASMObservationTx writes one prepared observation in tx, which holds the schedule's inventory lock. It neither
-// commits nor rolls back: on an error the caller must roll back.
+// commits nor rolls back: on an error the caller must roll back. It does not check the run's status: RecordASMObservation
+// does (lockASMRunRunning), and the legacy import writes the history of ended runs on purpose.
 func recordASMObservationTx(ctx context.Context, tx *sql.Tx, p *asmPrepared) (res ASMObservationResult, err error) {
 	in := p.in
 	res = ASMObservationResult{AssetKey: p.assetKey, EndpointKey: p.endpointKey}

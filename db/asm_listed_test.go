@@ -20,13 +20,18 @@ func asmListedTestInputs(n int) []ASMListedInput {
 	return out
 }
 
+// asmListedRecord writes the listing of runID in the run's transaction, as asmFinalize does. A run created ended stands
+// for one whose finalize listed the addresses before it ended it (asmWhileRunning; an ended run refuses the write, #386).
 func asmListedRecord(t *testing.T, d *DB, runID int64, in []ASMListedInput) (int, error) {
 	t.Helper()
 	var n int
-	err := d.WithASMRun(context.Background(), runID, func(tx *ASMRunTx) error {
-		var err error
-		n, err = tx.RecordListed("asm_record_asset", in)
-		return err
+	var err error
+	asmWhileRunning(t, d, runID, func() {
+		err = d.WithASMRun(context.Background(), runID, func(tx *ASMRunTx) error {
+			var err error
+			n, err = tx.RecordListed("asm_record_asset", in)
+			return err
+		})
 	})
 	return n, err
 }

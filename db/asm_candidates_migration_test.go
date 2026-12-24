@@ -234,9 +234,11 @@ func TestMigrationASMCandidatesUpgradeKeepsInventory(t *testing.T) {
 	ctx := context.Background()
 	sid := apiTestSchedule(t, d, "upg")
 	run := asmCandTestRun(t, d, sid, ASMRunComplete)
-	if _, err := d.RecordASMObservation(ctx, asmTestObservation(sid, run, "www.example.test", asmT0)); err != nil {
-		t.Fatal(err)
-	}
+	asmWhileRunning(t, d, run, func() {
+		if _, err := d.RecordASMObservation(ctx, asmTestObservation(sid, run, "www.example.test", asmT0)); err != nil {
+			t.Fatal(err)
+		}
+	})
 	verified := asmCandVerified(t, d)
 
 	startMigrated(t, tmp, embeddedMigrations())

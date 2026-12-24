@@ -84,7 +84,12 @@ func ASMListedMaxPerSchedule(retentionRuns int) int {
 // RecordListed stores the addresses the run listed, in the run's transaction, then prunes the schedule's listing to the
 // retained runs (pruneASMListed). It touches no verified row, no coverage row and no candidate row. A run's listing is
 // written once; on any error nothing of it is written and nothing is pruned (the caller rolls the transaction back).
+// ErrASMRunNotRunning when the locked run is not running: only the run's finalize writes its listing, before it ends
+// the run in the same transaction (#386, owner decision 5), so nothing is listed or pruned for an ended run.
 func (t *ASMRunTx) RecordListed(source string, in []ASMListedInput) (int, error) {
+	if t.Run.Status != ASMRunRunning {
+		return 0, fmt.Errorf("%w (run %d is %s)", ErrASMRunNotRunning, t.Run.ID, t.Run.Status)
+	}
 	rows, err := prepareASMListed(source, in)
 	if err != nil {
 		return 0, err
