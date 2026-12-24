@@ -11,6 +11,9 @@ sandbox on (`ARTEX_SANDBOX=required`, the default) commands run in the worker im
 and no Node: this skill cannot run there. Record browser automation as unavailable for the task, use curl
 for plain HTTP, and do not try to install anything (`npx` and `npm install` cannot fetch packages).
 
+In the panel a Node script can use the library directly: `require('playwright')` resolves through `NODE_PATH`
+(use `playwright`, not `playwright-core`). There is no Python binding: `import playwright` fails in every profile.
+
 ## Quick start
 
 ```bash

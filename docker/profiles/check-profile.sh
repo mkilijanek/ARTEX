@@ -35,7 +35,7 @@ TOOL_UID=30002
 TOOL_GID=30002
 TOOL_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # The names sandbox/env.go passEnv lets through from the server to a tool process (panel profile).
-PANEL_PASS_ENV="HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy NO_PROXY no_proxy NODE_USE_ENV_PROXY SSL_CERT_FILE CURL_CA_BUNDLE REQUESTS_CA_BUNDLE GIT_SSL_CAINFO NODE_EXTRA_CA_CERTS PAGER GIT_PAGER SYSTEMD_PAGER DEBIAN_FRONTEND TERM LANG LC_ALL TZ COLUMNS LINES PLAYWRIGHT_BROWSERS_PATH ARTEX_USER_AGENT"
+PANEL_PASS_ENV="HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy NO_PROXY no_proxy NODE_USE_ENV_PROXY SSL_CERT_FILE CURL_CA_BUNDLE REQUESTS_CA_BUNDLE GIT_SSL_CAINFO NODE_EXTRA_CA_CERTS PAGER GIT_PAGER SYSTEMD_PAGER DEBIAN_FRONTEND TERM LANG LC_ALL TZ COLUMNS LINES PLAYWRIGHT_BROWSERS_PATH NODE_PATH ARTEX_USER_AGENT"
 # Variables whose value the record shows: paths and locale only, never a proxy or a credential.
 SHOWN_ENV="HOME PATH TMPDIR LANG NODE_PATH PLAYWRIGHT_BROWSERS_PATH"
 
@@ -219,6 +219,35 @@ print("no file under /usr or /opt carries a file capability")
 PY
 }
 
+# Panel, issue 572: a Node script launches Playwright's Chromium with the default options (Playwright's own
+# sandbox defaults are kept; nothing is relaxed here) and loads a page served inside the container on
+# 127.0.0.1. No traffic leaves the container (the check runs with --network none).
+f_browser_launch() {
+  local d port pid rc=0 marker=artex-profile-marker-7c1e
+  d=$(mktemp -d -p /tmp check-browser.XXXXXX) || return 1
+  printf '<!doctype html><title>%s</title><p>%s</p>\n' "$marker" "$marker" >"$d/index.html"
+  port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+  python3 -m http.server "$port" --bind 127.0.0.1 --directory "$d" >/dev/null 2>&1 &
+  pid=$!
+  timeout -k 5 120 node -e '
+const { chromium } = require("playwright");
+(async () => {
+  const browser = await chromium.launch();
+  const page = await browser.newPage();
+  for (let i = 0; i < 50; i++) {
+    try { await page.goto(process.argv[1], { timeout: 5000 }); break; }
+    catch (e) { if (i === 49) throw e; await new Promise(r => setTimeout(r, 100)); }
+  }
+  const title = await page.title();
+  console.log("chromium " + browser.version() + " loaded the local page, title " + title);
+  await browser.close();
+  if (title !== process.argv[2]) process.exit(1);
+})().catch(e => { console.error(String(e)); process.exit(1); });' "http://127.0.0.1:$port/" "$marker" 2>&1 || rc=$?
+  kill "$pid" 2>/dev/null
+  rm -rf "$d"
+  return "$rc"
+}
+
 row() { # row <name> <function...>
   local name=$1 out
   shift
@@ -238,7 +267,8 @@ case $PROFILE in
     row "no file capability in the image" f_no_file_caps ;;
   panel)
     row "/tmp is writable" f_writable /tmp
-    row "no file capability in the image" f_no_file_caps ;;
+    row "no file capability in the image" f_no_file_caps
+    row "a Node script launches Chromium with require('playwright') and loads a local page" f_browser_launch ;;
 esac
 
 # ---------------------------------------------------------------- manifest ---

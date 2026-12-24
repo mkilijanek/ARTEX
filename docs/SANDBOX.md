@@ -58,7 +58,8 @@ in `required` mode (the default) agent commands run in the worker, in `off` mode
 | ripgrep, wget, vim, unzip, file, whois, telnet, Node.js and npm | yes | no |
 | nuclei, httpx, katana, vulnx, ffuf, dalfox (pinned release binaries), sqlmap | yes | no |
 | bbot (venv `/opt/bbot`) with its preinstalled module tools, Playwright CLI and MCP, Chromium | yes | no |
-| `require('playwright')` from a Node script | no (#572) | no |
+| `require('playwright')` from a Node script (`NODE_PATH=/usr/lib/node_modules`; not `playwright-core`) | yes | no |
+| Playwright Python binding | no | no |
 | python3 | 3.12, standard library only | 3.11 (Debian), standard library only |
 | pip | installed, not for agents | no |
 | xxd, bc, column, ss, ip, getfacl, zip, tesseract, javac/javap (#573) | no | no |

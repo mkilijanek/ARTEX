@@ -27,6 +27,8 @@ var passEnv = []string{
 	// terminal and locale
 	"TERM", "LANG", "LC_ALL", "TZ", "COLUMNS", "LINES",
 	"PLAYWRIGHT_BROWSERS_PATH",
+	// where Node finds the image's global modules (playwright); a fixed path from the image
+	"NODE_PATH",
 	// the User-Agent for API Recon scripts; non-secret, set by the server only while shown
 	"ARTEX_USER_AGENT",
 }

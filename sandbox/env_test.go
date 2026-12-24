@@ -26,6 +26,7 @@ func TestToolEnvKeepsOnlyAllowListAndFixedValues(t *testing.T) {
 		"HTTP_PROXY=http://127.0.0.1:8788", "https_proxy=http://127.0.0.1:8788", "NO_PROXY=localhost",
 		"SSL_CERT_FILE=/ca.pem", "NODE_EXTRA_CA_CERTS=/ca.pem", "PAGER=cat", "DEBIAN_FRONTEND=noninteractive",
 		"TERM=xterm", "LANG=C.UTF-8", "TZ=UTC", "PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright",
+		"NODE_PATH=/usr/lib/node_modules",
 		// never passed
 		"ARTEX_PG_DSN=postgres://u:pw@h/db", "ANTHROPIC_API_KEY=k", "ARTEX_LLM_PROXY=http://u:p@x",
 		"LD_PRELOAD=/tmp/x.so", "LD_LIBRARY_PATH=/tmp", "NODE_OPTIONS=--require /x", "BASH_ENV=/x", "PYTHONPATH=/x",
@@ -33,7 +34,7 @@ func TestToolEnvKeepsOnlyAllowListAndFixedValues(t *testing.T) {
 		"MALFORMED",
 	}
 	got := envMap(ToolEnv(in))
-	for _, k := range []string{"HTTP_PROXY", "https_proxy", "NO_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "PAGER", "DEBIAN_FRONTEND", "TERM", "LANG", "TZ", "PLAYWRIGHT_BROWSERS_PATH"} {
+	for _, k := range []string{"HTTP_PROXY", "https_proxy", "NO_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "PAGER", "DEBIAN_FRONTEND", "TERM", "LANG", "TZ", "PLAYWRIGHT_BROWSERS_PATH", "NODE_PATH"} {
 		if _, ok := got[k]; !ok {
 			t.Errorf("allow-listed %s was dropped", k)
 		}
