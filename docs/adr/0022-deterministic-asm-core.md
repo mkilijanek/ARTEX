@@ -136,11 +136,12 @@ interrupted by a restart is finalized from durable observations as `partial` / `
 never removes or resolves anything.
 
 **Writes after a run ended (#386, owner decision 5 of 2026-12-24).** A run's durable observations, coverage attempts,
-candidate record and work items (planned, claimed, recovered or retired) are written only while the run is `running`. The status check and the write are one transaction:
+candidate record, listing (`db.ASMRunTx.RecordListed`, with its prune) and work items (planned, claimed, recovered or
+retired) are written only while the run is `running`. The status check and the write are one transaction:
 the write locks the run row `FOR SHARE`, which conflicts with finalize's `FOR UPDATE` and with the plain update that
 fails a run. A write racing finalize therefore either commits before finalize locks the run, and is part of the run, or
 waits for finalize and is then refused with `db.ErrASMRunNotRunning`. A refused write stores nothing, counts no
-coverage and is reported as an error; an ended run's observations, coverage and candidates never change afterwards.
+coverage and is reported as an error; an ended run's observations, coverage, candidates and listing never change afterwards.
 Deliberate exceptions: the legacy import (#477) writes the history of ended runs, the end of a run still writes its
 `actions.log`, token and LLM stage counters and salvage artifacts, a worker may still settle or skip its own claimed
 work item under its fence, and an API inventory revision may name an ended run as provenance.

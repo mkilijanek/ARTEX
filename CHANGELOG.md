@@ -17,8 +17,9 @@ All notable changes to this project are documented in this file. The format is b
 - Migration `5026_asm_listed.sql` (downgrade-safe: yes; the next number after `5025`, provisional until merge, ADR 0022
   C10): the table `asm_listed_addresses` stores, once per run at finalize and in its transaction, every owned literal
   the run listed with its listing time (address, source, run, time; no host name, banner, secret or digest; at most
-  5,000 per run). The projection of the durable model reads it back. Drop recipe `rollback-drop-5026.sql` runs first of
-  all the recipes; see `docs/schema-upgrade.md`.
+  5,000 per run). The projection of the durable model reads it back. Like the candidate record (#612), the listing of
+  a run that is not running is refused with `db.ErrASMRunNotRunning`: nothing is listed or pruned for an ended run.
+  Drop recipe `rollback-drop-5026.sql` runs first of all the recipes; see `docs/schema-upgrade.md`.
 - Retention of the listing (owner decision R1 of 2026-12-23): the finalize transaction prunes a schedule's
   `asm_listed_addresses` to the retained runs (the run, the newest runs up to `retention_runs`, and the baseline, which
   is never pruned), at most (`retention_runs` + 1) × 5,000 rows per schedule: 55,000 at the default of 10, 5,005,000 at
