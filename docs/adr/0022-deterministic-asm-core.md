@@ -235,7 +235,7 @@ the buffer path now and on the projection path; the `assets.json` producer is sw
   belongs to the defined scope. That is all. A listing is not evidence of presence, not coverage (it writes no coverage
   entry), not a presence and not a miss, and it has no effect on `first_seen`, `last_seen`, `missed_runs`,
   `new_assets`, asset removal or the resolution of a finding. A non-owned IP literal is a candidate, never listed.
-- **Storage (Q1, Q2).** Migration 5026 (provisional number) adds `asm_listed_addresses`: one row per owned literal a
+- **Storage (Q1, Q2).** Migration 5026 adds `asm_listed_addresses`: one row per owned literal a
   run recorded, schedule-scoped and run-attributed, with the normalized address, the source and the listing time. The
   listing time is stored there, apart from every observation time; no host name, banner, text or digest column (an
   address CHECK plus `netip` validation in `db.prepareASMListed`). It is written once, at finalize, from the buffer,
