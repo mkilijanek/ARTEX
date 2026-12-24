@@ -1,0 +1,111 @@
+# Tool profile of the worker image (Dockerfile.worker): what agent commands find in ARTEX_SANDBOX=required
+# mode, as uid 30002 in a read-only, capability-free container. Checked by check-profile.sh in the built
+# image (see docs/SANDBOX.md, "Tool profiles"). One entry per line: <class> <kind> <name> [probe args].
+# Classes and kinds are described in check-profile.sh. A change here is a profile decision (issue 575):
+# the worker stays minimal on purpose, and excluded is the honest answer for a tool it does not ship.
+
+# ---- supported programs (Dockerfile.worker apt list, plus the Debian base utilities agents use)
+supported cmd bash --version
+supported cmd curl --version
+supported cmd dig -v
+supported cmd nslookup -version
+supported cmd git --version
+supported cmd ping -c1 -W5 127.0.0.1
+supported cmd jq --version
+supported cmd nc -h
+supported cmd nmap --version
+supported cmd perl -v
+supported cmd python3 -V
+supported cmd ssh -V
+supported cmd ps --version
+supported cmd pgrep --version
+supported cmd openssl version
+supported cmd base64 --version
+supported cmd sha256sum --version
+supported cmd od --version
+supported cmd timeout --version
+supported cmd tar --version
+supported cmd gzip --version
+supported cmd awk -W version
+supported cmd sed --version
+supported cmd grep --version
+
+# ---- installed for the runtime, not a tool for agents
+present cmd artex-exec-wrap
+
+# ---- python3 (Debian 3.11): the standard library only
+supported py json
+supported py ssl
+supported py hashlib
+supported py sqlite3
+supported py urllib.request
+supported py http.client
+supported py asyncio
+supported py socket
+supported py zlib
+supported py base64
+
+# ---- excluded: the panel's toolbox, browser automation and package managers (issues 572, 575)
+excluded cmd node
+excluded cmd npm
+excluded cmd npx
+excluded cmd playwright
+excluded cmd playwright-cli
+excluded cmd bbot
+excluded cmd nuclei
+excluded cmd httpx
+excluded cmd katana
+excluded cmd vulnx
+excluded cmd ffuf
+excluded cmd dalfox
+excluded cmd sqlmap
+excluded cmd subfinder
+excluded cmd pip
+excluded cmd pip3
+excluded py pip
+excluded py playwright
+
+# ---- unavailable: utilities reported missing in issue 573 (no profile decision yet)
+unavailable cmd wget
+unavailable cmd file
+unavailable cmd unzip
+unavailable cmd zip
+unavailable cmd xxd
+unavailable cmd bc
+unavailable cmd column
+unavailable cmd ss
+unavailable cmd ip
+unavailable cmd getfacl
+unavailable cmd tesseract
+unavailable cmd java
+unavailable cmd javac
+unavailable cmd javap
+unavailable cmd rg
+unavailable cmd vim
+unavailable cmd whois
+
+# ---- unavailable: third-party Python libraries reported missing in issue 574 (no profile decision yet)
+unavailable py requests
+unavailable py httpx
+unavailable py aiohttp
+unavailable py websockets
+unavailable py websocket
+unavailable py socks
+unavailable py bs4
+unavailable py lxml
+unavailable py dns
+unavailable py jwt
+unavailable py Crypto
+unavailable py cryptography
+unavailable py PIL
+unavailable py yaml
+unavailable py brotli
+unavailable py paramiko
+unavailable py six
+unavailable py gmpy2
+unavailable py pyzbar
+
+# ---- prohibited: no privilege elevation in any profile
+prohibited cmd sudo
+prohibited cmd doas
+prohibited cmd pkexec

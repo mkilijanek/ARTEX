@@ -137,6 +137,21 @@ type sandboxBashTool struct {
 	actool.CoreTool
 }
 
+// workerProfileNote is added to the Bash prompt in required mode (issue 575). The SDK prompt suggests
+// Node scripts and package managers, which the worker image does not have. The tools it names match
+// docker/profiles/worker.manifest (a test keeps them in step). The note describes the default image
+// and grants nothing; an operator image may differ, so it tells the model to check, not assume.
+const workerProfileNote = `Runtime profile (sandbox worker): commands run in the task's worker container as an unprivileged user without sudo; the root filesystem is read-only, /workspace and HOME are writable, /tmp is writable but noexec. Outbound traffic leaves only through the task's egress proxy (HTTP_PROXY, HTTPS_PROXY, ALL_PROXY are set; scope-limited): direct connections, ICMP and DNS queries to outside resolvers do not leave the task network, so use curl or proxy-aware scripts for targets. The default worker image has bash, the Debian base utilities, curl, dig, nslookup, git, ping, jq, nc, nmap, openssl, perl, ssh, ps and python3 with the standard library only. It has no node, npm, npx, pip or third-party Python packages, no playwright or browser, and none of the panel recon tools (bbot, nuclei, httpx CLI, katana, ffuf, dalfox, sqlmap). Packages cannot be installed at run time: write helpers with the standard library, and check a tool with command -v before relying on it.`
+
+// Prompt is the SDK Bash prompt, plus the worker's runtime profile when commands run in the worker.
+func (t *sandboxBashTool) Prompt() string {
+	p := t.CoreTool.Prompt()
+	if SandboxRequired() {
+		return p + "\n\n" + workerProfileNote
+	}
+	return p
+}
+
 func (t *sandboxBashTool) Call(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 	if !SandboxRequired() {
 		if msg := heavyToolRefusal(input); msg != "" {

@@ -21,7 +21,12 @@ RUN set -eux; \
     useradd -u 30002 -g 30002 -d /home/exec -m -s /bin/bash exec; \
     mkdir -p /workspace /home/exec; \
     chown -R 30002:30002 /workspace /home/exec; \
-    find / -xdev -perm /6000 -type f -exec chmod a-s {} +
+    find / -xdev -perm /6000 -type f -exec chmod a-s {} +; \
+    # No file capabilities either (issue 575). ping ships with cap_net_raw+ep; under cap-drop ALL the
+    # bounding set is empty, so execve of such a file fails with EPERM and ping was unusable. Without
+    # the capability ping uses ICMP datagram sockets, as it does in the panel image.
+    python3 -c 'import os; [os.removexattr(p, "security.capability") for p in ("/usr/bin/ping",) if "security.capability" in os.listxattr(p)]'; \
+    python3 -c 'import os, sys; bad = [os.path.join(d, f) for t in ("/usr", "/opt") for d, _, fs in os.walk(t) for f in fs if not os.path.islink(os.path.join(d, f)) and "security.capability" in os.listxattr(os.path.join(d, f))]; sys.exit("file capabilities left: %s" % bad if bad else 0)'
 
 COPY --from=wrap-build /out/artex-exec-wrap /usr/local/bin/artex-exec-wrap
 RUN chmod 0755 /usr/local/bin/artex-exec-wrap
