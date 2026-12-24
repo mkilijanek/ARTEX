@@ -2,11 +2,13 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"time"
 
@@ -172,39 +174,111 @@ func asmAddDelta(delta, extra asmCounters) asmCounters {
 }
 
 // asmResolutionObservations are the dns_a and dns_aaaa observations of the resolution the guard made for an owned host
-// name. An IP literal was not resolved and yields none; so does a family without addresses. A family with more
-// addresses than the inventory accepts is not cut (that would state a partial answer as the whole): it is returned as
-// an overflow count, which the caller counts as a write failure.
-func asmResolutionObservations(asset db.ASMAssetInput, addrs []netip.Addr) (obs []db.ASMObservationInput, overflow int64) {
+// name. An IP literal was not resolved and yields none; so does a family without addresses.
+//
+// A family whose distinct addresses do not fit one observation (more than asmObsMaxAddrs, or more than the inventory's
+// byte cap of the fields) is stored truncated, with the count of the addresses left out in its omitted field (owner
+// decision D3-a on #386, 2026-12-24). The addresses are deduplicated first (an IPv4-mapped IPv6 address is its IPv4
+// address); the ones kept are those of preferred (the baseline's addresses of the host, asked only when a family does not
+// fit), then the rest, each group in address order, and the stored list is in address order. The same answer and baseline
+// so store the same observation whatever order the resolver returned. cut is what the guard's own cut of the resolution
+// left out before this (asm.Decision.CutV4, CutV6): it is counted as omitted too, so a family the guard cut is never
+// stored as complete. An omitted address is not absent: the projection names the host in asm.DiffOptions.TruncatedIPs.
+// omitted is the number of addresses left out over both families, for the run's addresses_truncated counter; a
+// truncation is not a write failure.
+//
+// Limit: the guard keeps the first 64 addresses in the resolver's order, before this selection. For an answer longer
+// than that, which addresses arrive here, and so the baseline preference and the order independence, hold only within
+// what the guard kept (the open question on #386; changing the cut would change what the guard classifies).
+func asmResolutionObservations(asset db.ASMAssetInput, addrs []netip.Addr, cut [2]int, preferred func() map[netip.Addr]bool) (obs []db.ASMObservationInput, omitted int64) {
 	if _, ip, ok := asm.NormalizeHost(asset.Host); !ok || ip.IsValid() {
 		return nil, 0
 	}
-	var v4, v6 []string
+	var v4, v6 []netip.Addr
+	seen := map[netip.Addr]bool{}
 	for _, a := range addrs {
 		a = a.Unmap()
+		if !a.IsValid() || a.Zone() != "" || seen[a] {
+			continue
+		}
+		seen[a] = true
 		if a.Is4() {
-			v4 = append(v4, a.String())
-		} else if a.IsValid() && a.Zone() == "" {
-			v6 = append(v6, a.String())
+			v4 = append(v4, a)
+		} else {
+			v6 = append(v6, a)
 		}
 	}
+	var pref map[netip.Addr]bool
+	prefRead := false
 	for _, f := range []struct {
 		kind  string
-		addrs []string
-	}{{"dns_a", v4}, {"dns_aaaa", v6}} {
-		switch {
-		case len(f.addrs) == 0:
-		case len(f.addrs) > asmObsMaxAddrs:
-			overflow++
-		default:
-			obs = append(obs, db.ASMObservationInput{Asset: asset, Kind: f.kind, Fields: map[string]any{"addrs": f.addrs}})
+		addrs []netip.Addr
+		cut   int
+	}{{"dns_a", v4, cut[0]}, {"dns_aaaa", v6, cut[1]}} {
+		if len(f.addrs) == 0 {
+			continue // nothing to store: a family the guard cut entirely has no observation to carry the count
 		}
+		slices.SortFunc(f.addrs, netip.Addr.Compare)
+		kept := f.addrs
+		if !asmAddrsFit(kept, f.cut) {
+			if !prefRead && preferred != nil {
+				pref, prefRead = preferred(), true
+			}
+			// The baseline's addresses first, then the rest; each group stays in address order (a stable sort).
+			slices.SortStableFunc(f.addrs, func(a, b netip.Addr) int {
+				switch {
+				case pref[a] == pref[b]:
+					return 0
+				case pref[a]:
+					return -1
+				}
+				return 1
+			})
+			n := 0
+			for n < len(f.addrs) && asmAddrsFit(f.addrs[:n+1], len(f.addrs)-n-1+f.cut) {
+				n++
+			}
+			kept = slices.Clone(f.addrs[:n])
+			slices.SortFunc(kept, netip.Addr.Compare)
+		}
+		fields := map[string]any{"addrs": asmAddrStrings(kept)}
+		if left := len(f.addrs) - len(kept) + f.cut; left > 0 {
+			fields["omitted"] = min(left, db.ASMObservationMaxOmittedAddrs)
+			omitted += int64(left)
+		}
+		obs = append(obs, db.ASMObservationInput{Asset: asset, Kind: f.kind, Fields: fields})
 	}
-	return obs, overflow
+	return obs, omitted
+}
+
+// asmAddrsFit reports whether the addresses fit one dns_a or dns_aaaa observation that leaves omitted addresses out: at
+// most asmObsMaxAddrs, and fields within the inventory's byte cap (db.ASMObservationFieldsMaxBytes, the canonical JSON).
+func asmAddrsFit(addrs []netip.Addr, omitted int) bool {
+	if len(addrs) > asmObsMaxAddrs {
+		return false
+	}
+	fields := map[string]any{"addrs": asmAddrStrings(addrs)}
+	if omitted > 0 {
+		fields["omitted"] = min(omitted, db.ASMObservationMaxOmittedAddrs)
+	}
+	b, err := json.Marshal(fields)
+	return err == nil && len(b) <= db.ASMObservationFieldsMaxBytes
+}
+
+func asmAddrStrings(addrs []netip.Addr) []string {
+	out := make([]string, len(addrs))
+	for i, a := range addrs {
+		out[i] = a.String()
+	}
+	return out
 }
 
 // asmObsMaxAddrs is the most addresses of one family a dns_a or dns_aaaa observation holds (db asmMaxAddrs).
 const asmObsMaxAddrs = 32
+
+// asmAddressesTruncated is the run counter of the resolved addresses a dns_a or dns_aaaa observation left out
+// (asmResolutionObservations, owner decision D3-a on #386). The run stays complete; summary.md names the count.
+const asmAddressesTruncated = "addresses_truncated"
 
 // asmServiceObservation is the observation of a service probe: service when a banner named the service (observed),
 // service_hint when only the well-known port did (inferred, not proof), none when neither did. The version is not
@@ -245,4 +319,34 @@ func asmHTTPObservation(asset db.ASMAssetInput, ip netip.Addr, base *url.URL, ro
 	}
 	return []db.ASMObservationInput{{Asset: asset, Endpoint: ep, Kind: "http",
 		Fields: map[string]any{"status": root.Status, "redirect_count": min(max(hops-1, 0), 20)}}}
+}
+
+// asmBaselineAddrs are the addresses the baseline's asset key holds (nil when it has none): the stored set of the last
+// complete run, which asmResolutionObservations keeps first.
+func asmBaselineAddrs(base asm.Snapshot, key string) map[netip.Addr]bool {
+	var out map[netip.Addr]bool
+	for _, a := range base.Assets {
+		if a.Key() != key {
+			continue
+		}
+		for _, s := range a.IPs {
+			ip, err := netip.ParseAddr(s)
+			if err != nil {
+				continue
+			}
+			if out == nil {
+				out = map[netip.Addr]bool{}
+			}
+			out[ip.Unmap()] = true
+		}
+	}
+	return out
+}
+
+// asmDiffed hands the options of a finalize's or a recovery's diff to the test hook (asmRuntime.diffed); nothing in
+// production.
+func (s *Server) asmDiffed(runID int64, opts asm.DiffOptions) {
+	if f := s.asmRT().diffed; f != nil {
+		f(runID, opts)
+	}
 }

@@ -202,6 +202,7 @@ type asmRecovery struct {
 	inferred     int // values of assets.json taken from an inferred observation
 	lastObserved time.Time
 	coverage     asm.CoverageManifest
+	truncatedIPs []string // the assets whose stored ips left addresses out (asmProjection.TruncatedIPs)
 }
 
 // asmRecoverInterrupted finalizes a running run, whose process died, as partial with stop reason interrupted from what
@@ -234,7 +235,8 @@ func (s *Server) asmRecoverInterrupted(ctx context.Context, runID int64) (bool, 
 	}
 	kept := asmObservationsInScope(scope, obs)
 	proj := asmProject(kept)
-	rec := asmRecovery{assets: proj.Assets, observations: len(obs), outOfScope: len(obs) - len(kept), inferred: len(proj.Inferred)}
+	rec := asmRecovery{assets: proj.Assets, observations: len(obs), outOfScope: len(obs) - len(kept), inferred: len(proj.Inferred),
+		truncatedIPs: proj.TruncatedIPs}
 	for _, o := range kept {
 		if o.ObservedAt.After(rec.lastObserved) {
 			rec.lastObserved = o.ObservedAt
@@ -259,7 +261,10 @@ func (s *Server) asmRecoverInterrupted(ctx context.Context, runID int64) (bool, 
 		if t.Run.Status != db.ASMRunRunning {
 			return nil // ended meanwhile (a recovery before this one): nothing to do
 		}
-		r := asm.Diff(baseline, asm.Snapshot{Assets: rec.assets}, asm.DiffOptions{Complete: false})
+		// The stored resolutions that left addresses out (owner decision D3-a on #386) reach the diff as at finalize.
+		opts := asm.DiffOptions{Complete: false, TruncatedIPs: rec.truncatedIPs}
+		s.asmDiffed(run.ID, opts)
+		r := asm.Diff(baseline, asm.Snapshot{Assets: rec.assets}, opts)
 		files := map[string][]byte{}
 		var err error
 		if files["assets.json"], err = asm.MarshalAssets(r.Assets); err != nil {

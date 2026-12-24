@@ -18,11 +18,19 @@ All notable changes to this project are documented in this file. The format is b
   or one with unstorable candidates now makes the run's candidates unknown, as a truncated one did: a baseline
   candidate the run lacks is carried, never counted as a miss.
 - The run counter `assets` counts the projected assets.
-- Fail closed. A run whose observation could not be stored (`observation_write_failures` > 0, including a resolution
-  with more than 32 addresses of one family), or whose stored rows lack an owned asset or open port the run observed,
+- Fail closed. A run whose observation could not be stored (`observation_write_failures` > 0), or whose stored rows
+  lack an owned asset or open port the run observed,
   is not complete: stop reason `observation_missing`, nothing removed, closed or resolved, never a baseline. When the
   stored rows cannot be read at all, the finalize stores nothing; the model's `asm_finish_run` is refused, and the
   runner fails the run with stop reason `projection_unavailable`, without `assets.json` or `changes.json`.
+- A resolution with more addresses of one family than an observation holds (32, or the 1,024-byte cap of the fields)
+  is stored truncated, with a validated `omitted` count, instead of failing the write (owner decision D3-a on #386).
+  Deduplicated first; the baseline's addresses that are still in the answer are kept first, then address order; the
+  guard's cut to the first 64 entries is counted too. The run stays complete; the counter `addresses_truncated` and a
+  `summary.md` line report the addresses left out. The host is passed to `asm.Diff` as `DiffOptions.TruncatedIPs` at
+  finalize and at recovery: inventory reconciliation reads no omitted address as absent (no shadow IT, no possibly
+  decommissioned from it). A write that fails is still `observation_missing`. Observations without `omitted` (every
+  earlier one) are complete sets.
 - Downgrade: a complete run's `assets.json` now carries `not_retained` (and `conflicts` when sources disagree). v0.8.9m
   and earlier refuse such a file as a baseline, so each of their runs ends failed `baseline_unreadable` while the newest
   complete run is one written by this release. Nothing resets a baseline automatically. The way back is the

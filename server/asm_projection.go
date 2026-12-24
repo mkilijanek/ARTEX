@@ -185,6 +185,10 @@ type asmProjection struct {
 	// for: listed without a qualifying observation. A diff over this projection passes them as asm.DiffOptions.Listed,
 	// as asmFinalize does for the buffer (asm_listed.go). They are never an asset of the projection.
 	Listed []string
+	// TruncatedIPs are the keys of the assets whose ips a stored dns_a or dns_aaaa observation holds truncated (its
+	// omitted field, owner decision D3-a on #386), sorted. A diff over this projection passes them as
+	// asm.DiffOptions.TruncatedIPs, at finalize and at recovery: an omitted address is not absent.
+	TruncatedIPs []string
 }
 
 // asmProjectAssets is the assets.json view of what run runID of schedule scheduleID observed, from the durable model.
@@ -306,6 +310,8 @@ func asmProject(obs []db.ASMRunObservation, cands ...db.ASMRunCandidate) asmProj
 		// runFirst is the earliest observed_at of the run; imported is true while every observation is a legacy import.
 		runFirst time.Time
 		imported bool
+		// truncated: a dns_a or dns_aaaa observation left addresses out (its omitted field, owner decision D3-a on #386).
+		truncated bool
 	}
 	newer := func(at time.Time, key, src string, curAt time.Time, curKey, curSrc string) bool {
 		return at.After(curAt) || (at.Equal(curAt) && (curKey == "" || key < curKey || (key == curKey && src < curSrc)))
@@ -365,6 +371,7 @@ func asmProject(obs []db.ASMRunObservation, cands ...db.ASMRunCandidate) asmProj
 				acc.v6 = asmAppendUnique(acc.v6, vals...)
 			}
 			candidate(asmConflictSubject{field: "ips", subject: o.Kind}, asmCanonicalSet(vals))
+			acc.truncated = acc.truncated || asmFieldPositive(o.Fields["omitted"])
 		case "port_open":
 			pk().hasPortOp = true
 		case "service", "service_hint":
@@ -478,6 +485,9 @@ func asmProject(obs []db.ASMRunObservation, cands ...db.ASMRunCandidate) asmProj
 			acc.a.NotRetained = append(acc.a.NotRetained, asm.NotRetainedIssuer)
 		}
 		out.Assets = append(out.Assets, acc.a)
+		if acc.truncated {
+			out.TruncatedIPs = append(out.TruncatedIPs, acc.a.Key())
+		}
 	}
 	for _, c := range cands {
 		if _, ok := byHost[c.Host]; ok {
@@ -491,6 +501,7 @@ func asmProject(obs []db.ASMRunObservation, cands ...db.ASMRunCandidate) asmProj
 			ExternalHosting: c.ExternalHosting, FirstSeen: c.ObservedAt, LastSeen: c.ObservedAt})
 	}
 	slices.SortStableFunc(out.Assets, func(a, b asm.Asset) int { return strings.Compare(a.Key(), b.Key()) })
+	slices.Sort(out.TruncatedIPs)
 	return out
 }
 
@@ -611,4 +622,18 @@ func asmAppendUnique(dst []string, vals ...string) []string {
 		}
 	}
 	return dst
+}
+
+// asmFieldPositive reports whether a stored integer field is above zero: a number as the database reads it back (float64)
+// or as a writer set it (int, int64).
+func asmFieldPositive(v any) bool {
+	switch x := v.(type) {
+	case float64:
+		return x > 0
+	case int:
+		return x > 0
+	case int64:
+		return x > 0
+	}
+	return false
 }

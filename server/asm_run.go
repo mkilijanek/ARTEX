@@ -974,6 +974,10 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 		// current input, so never a present asset, a new one or a miss (asm_listed.go, owner decision on #386 of
 		// 2026-12-23). The projection has no asset for it and reads the listing back.
 		opts.Listed = proj.Listed
+		// A host whose stored resolution left addresses out (owner decision D3-a on #386): an omitted address is not
+		// absent, so no inventory reconciliation reads it as gone or as unmatched.
+		opts.TruncatedIPs = proj.TruncatedIPs
+		s.asmDiffed(t.Run.ID, opts)
 		// The findings are not durable (ADR 0022 C8): they stay the buffer's, as findings.json always was.
 		r := asm.Diff(base, asm.Snapshot{Assets: proj.Assets, Findings: cur.Findings}, opts)
 		if r.CoverageError != "" && status != db.ASMRunFailed {

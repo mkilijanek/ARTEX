@@ -306,12 +306,30 @@ buffer. `assets.json` is still `asm.Diff(baseline, current).Assets`; only the cu
   (`TestASMProducerSwitchAfterABufferEraBaseline`). A run's candidates are the stored selection (at most 2,000), and a
   refused or unstorable candidate record, like a truncated one, makes the run's candidates unknown.
 - **Fail closed.** A run whose durable rows lack what it observed is not complete, with stop reason
-  `observation_missing`: an observation write failed (`observation_write_failures` > 0, including a resolution with
-  more addresses of one family than an observation holds), or an owned asset or open port of the buffer has no
+  `observation_missing`: an observation write failed (`observation_write_failures` > 0), or an owned asset or open port of the buffer has no
   counterpart in the projection (`asmProjectionMissing`: a write cut by the run's end). Such a run removes, closes and
   resolves nothing and is never a baseline. A projection that cannot be read rolls the finalize back: the model's
   `asm_finish_run` is refused, and the runner fails the run with stop reason `projection_unavailable`; that run gets no
   `assets.json` (neither the buffer's copy nor a partial one) and no `changes.json`.
+- **More addresses than an observation holds (owner decision D3-a on #386, 2026-12-24).** The limit stays at 32
+  addresses of one family per `dns_a`/`dns_aaaa` observation, and the fields' 1,024-byte cap (fewer long IPv6
+  addresses). A family that does not fit is stored truncated, with a validated `omitted` count (1..4,096; absent, as on
+  every earlier observation, means complete). Addresses are deduplicated first (an IPv4-mapped IPv6 address is its IPv4
+  address); the baseline's addresses of the host that are in the answer are kept first, then address order, so the
+  stored set is the same for any order of the same answer and does not churn while the answer does not change. The
+  guard's own cut of a resolution to its first 64 entries is counted in `omitted` as well (`asm.Decision.CutV4/CutV6`,
+  never classified, dialled or stored). The truncation is not a write failure: the run stays complete, the counter
+  `addresses_truncated` counts the addresses left out and `summary.md` names it; a write that fails is still
+  `observation_missing`. An omitted address is not absent: the projection names the host in
+  `asm.DiffOptions.TruncatedIPs`, at finalize and at recovery, and the inventory reconciliation then does not call the
+  host shadow IT when no stored address matches, nor any inventory IP address possibly decommissioned while a set is
+  truncated (any family, so a true decommissioning of an address is not reported in such a run); a match through a
+  stored address is kept. Scope classification and authorization are unchanged. Nothing else in Diff reads IP sets, and
+  the server passes no inventory to Diff yet, so today the visible effect is the counter, the summary line and the run
+  staying complete. Limits: the baseline preference and the order independence hold within the guard's first 64
+  entries, which follow the resolver's order (open question on #386); a family the guard cut entirely has no
+  observation to carry the count. A v0.8.9m `assets.json` with more than 32 addresses of a family is still a usable
+  baseline; the legacy import rejects that one fact.
 - **Parity stays a regression.** `TestASMProjectionParityWithLegacyProducer` and `TestASMSwitchGapsCurrentMismatch`
   keep comparing Diff over the buffer with Diff over the projection: the buffer is still filled by the same tools,
   and any difference outside `asmProjectionAccepted` is an undecided change of `assets.json`.
