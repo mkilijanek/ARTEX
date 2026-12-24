@@ -50,6 +50,10 @@ jobs:
       - run: |
           go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
           go install "github.com/google/osv-scanner/v2/cmd/osv-scanner@${OSV_SCANNER_VERSION}"
+        env:
+          # osv-scanner v2.8.1 needs a newer Go than go.mod; auto fetches the toolchain it names (checksum-verified)
+          # for this install only. The audit itself runs with the go.mod toolchain.
+          GOTOOLCHAIN: auto
       - run: scripts/security-audit.sh go
         env:
           GOFLAGS: -mod=readonly
@@ -81,4 +85,6 @@ jobs:
       # osv-scanner reads the hash-pinned requirements without installing them. Built from the module proxy and
       # verified against the checksum database.
       - run: go install "github.com/google/osv-scanner/v2/cmd/osv-scanner@${OSV_SCANNER_VERSION}"
+        env:
+          GOTOOLCHAIN: auto # osv-scanner v2.8.1 needs a newer Go than go.mod (see audit-go)
       - run: scripts/security-audit.sh python
