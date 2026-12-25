@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -29,6 +31,31 @@ func noaWarn(session string) func(string) {
 // makes it and noa writes its archives.
 func noaSessionDir(dataDir, session string) string {
 	return filepath.Join(dataDir, "noa", session)
+}
+
+// noaDirMode is the mode of the noa directories enableNoa creates: tools read the archive the SDK points the model
+// at; the directories are root's, so a tool cannot plant or replace anything in them.
+const noaDirMode = 0o755
+
+// makeNoaSessionDir creates <archiveRoot>/noa/<session>. A directory it creates (noa, the session's) gets noaDirMode
+// whatever the process umask is (issue 629); one that already exists keeps the mode it has.
+func makeNoaSessionDir(archiveRoot, sessionID string) error {
+	dirs := []string{filepath.Join(archiveRoot, "noa"), noaSessionDir(archiveRoot, sessionID)}
+	var created []string
+	for _, d := range dirs {
+		if _, err := os.Lstat(d); errors.Is(err, fs.ErrNotExist) {
+			created = append(created, d)
+		}
+	}
+	if err := os.MkdirAll(dirs[1], noaDirMode); err != nil {
+		return err
+	}
+	for _, d := range created {
+		if err := os.Chmod(d, noaDirMode); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type noaDirKey struct{}
@@ -62,9 +89,7 @@ func enableNoa(opts *agentcore.Options, enabled func() bool, archiveRoot, sessio
 	}
 	// Norma creates its archive lazily; reject an unusable location before it
 	// replaces the built-in compactor and starts issuing compression calls.
-	// 0755: tools read the archive the SDK points the model at; the directory is root's, so a tool
-	// cannot plant or replace anything in it.
-	if err := os.MkdirAll(noaSessionDir(archiveRoot, sessionID), 0o755); err != nil {
+	if err := makeNoaSessionDir(archiveRoot, sessionID); err != nil {
 		if onWarn != nil {
 			onWarn("failed to prepare noa archive, falling back to built-in compaction: " + err.Error())
 		}
