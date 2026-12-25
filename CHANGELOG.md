@@ -9,11 +9,17 @@ All notable changes to this project are documented in this file. The format is b
 - Owner decision on #663: the workflow-level token is `contents: read`. Only the publishing jobs widen it: `release`
   `contents: write`; `ghcr` and `sandbox-images` `packages: write`; `ghcr-signal` `packages`, `id-token` and
   `attestations: write` (build provenance), the only job with OIDC. `docker` pushes with Docker Hub secrets and keeps
-  `contents: read`. Build-only jobs (`frontend`, `binaries`, `signal-test`, the audit) keep read.
+  `contents: read`. Build-only jobs (`frontend`, `binaries`, `source-sbom`, `signal-test`, the audit) keep read;
+  `resolve-tag` has no token (`permissions: {}`).
 - Every `actions/checkout` in the workflow uses `persist-credentials: false`, so no token sits in `.git/config` while
-  dependencies build or a checkout is the image build context. In `release`, `anchore/sbom-action` and
-  `softprops/action-gh-release` still receive the `contents: write` token through their `github-token`/`token` input
-  defaults; moving the source SBOM to a read-only job and pinning both by SHA is a follow-up.
+  dependencies build or a checkout is the image build context. Actions also receive the job token through input
+  defaults, so the source SBOM (`anchore/sbom-action`) moved out of `release` into a new `source-sbom` job with
+  `contents: read`, and `release` downloads it as a workflow artifact. The only third-party action left holding the
+  `contents: write` token is `softprops/action-gh-release`, which needs it.
+- Every action in `release.yml` outside this repository, `actions/*` included, is pinned to the full commit SHA of
+  the version tag it used before (no upgrades; the version is in the trailing comment), so a moved tag cannot change
+  what runs with `contents: write` or `packages: write` (`docker/login-action` writes the token to
+  `~/.docker/config.json`). `security-audit.yml` was already fully pinned.
 - New `resolve-tag` job, needed by every publishing job next to `security-audit`: a tag push must be a
   `vMAJOR.MINOR.PATCHm` tag, and a `workflow_dispatch` must name such a tag that already exists on the remote; either
   way the tag (annotated tags peeled) must point to `github.sha`. A dispatch from any other commit or branch now
