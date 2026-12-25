@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -702,6 +703,17 @@ func isStoreDirName(name string) bool {
 	return false
 }
 
+// windowsPathAliases enables isWindowsPathAlias. It is a variable so that tests
+// can check the Windows rules on any OS.
+var windowsPathAliases = runtime.GOOS == "windows"
+
+// isWindowsPathAlias reports whether Windows may resolve the path element name
+// to a different directory: a trailing dot or space is dropped, and a "~" may
+// form an 8.3 short name. Device names are refused by filepath.IsLocal.
+func isWindowsPathAlias(name string) bool {
+	return strings.TrimRight(name, ". ") != name || strings.ContainsRune(name, '~')
+}
+
 // legacyHostDir maps a host to the directory the pre-SQLite layout used for it.
 // A host is request-controlled (API input or a recorded Host value), and the
 // directory it names is later renamed away and removed, so the result must be a
@@ -711,12 +723,20 @@ func isStoreDirName(name string) bool {
 // for deletion. The comparison ignores case because the filesystem may. Any
 // other name, including an underscore-prefixed host, keeps its tree so that an
 // exact delete still removes it. ok=false means "no legacy directory".
+//
+// On Windows a name can also stand for another directory: Win32 drops trailing
+// dots and spaces from a path element ("_ca." is "_ca", "..." is the traffic
+// root itself), resolves an 8.3 short name ("_DELET~1") to its long name, and
+// maps device names. Such a name gets no legacy directory there; Windows never
+// created a directory under it, since the same rules apply when writing.
 func (t *Traffic) legacyHostDir(host string) (dir string, ok bool) {
 	name := sanitize(host)
-	if name == "." || name == ".." {
+	// IsLocal refuses "", ".." and, on Windows, device names; "." is local but
+	// names the root itself.
+	if name == "." || !filepath.IsLocal(name) {
 		return "", false
 	}
-	if isStoreDirName(name) {
+	if isStoreDirName(name) || (windowsPathAliases && isWindowsPathAlias(name)) {
 		return "", false
 	}
 	root := filepath.Clean(t.dir)
