@@ -12,10 +12,12 @@ import (
 // recoverDocker models a host after a reboot: the runner's worker and proxy containers exist
 // but are stopped, and Docker refuses an exec in a stopped container (409), as the real engine does.
 type recoverDocker struct {
-	mu        sync.Mutex
-	running   map[string]bool
-	startFail map[string]bool // container ids whose start fails
-	calls     []string
+	mu         sync.Mutex
+	running    map[string]bool
+	startFail  map[string]bool // container ids whose start fails
+	deleteFail map[string]bool // container ids whose removal fails
+	created    []string        // names of the containers created
+	calls      []string
 }
 
 func (d *recoverDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -34,6 +36,7 @@ func (d *recoverDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && strings.HasPrefix(p, "/networks/"):
 		w.WriteHeader(http.StatusOK)
 	case r.Method == http.MethodPost && p == "/containers/create":
+		d.created = append(d.created, r.URL.Query().Get("name"))
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]string{"Id": r.URL.Query().Get("name") + "-new"})
 	case r.Method == http.MethodPost && strings.HasSuffix(p, "/start") && strings.HasPrefix(p, "/containers/"):
@@ -45,6 +48,10 @@ func (d *recoverDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		d.running[id] = true
 		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodDelete && strings.HasPrefix(p, "/containers/"):
+		if d.deleteFail[strings.TrimPrefix(p, "/containers/")] {
+			http.Error(w, `{"message":"cannot remove"}`, http.StatusInternalServerError)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodPost && strings.HasSuffix(p, "/exec"):
 		id := strings.TrimSuffix(strings.TrimPrefix(p, "/containers/"), "/exec")
@@ -106,5 +113,26 @@ func TestExecAfterRecoverRecreatesAWorkerThatCannotStart(t *testing.T) {
 	}
 	if !removed {
 		t.Fatal("the worker that could not start was not removed")
+	}
+}
+
+// Fail closed: a recovered worker that can neither be started nor removed keeps its ID (so a
+// retry can still find it), the exec fails, and no second worker is created beside it.
+func TestExecAfterRecoverFailsClosedWhenTheWorkerCanNeitherStartNorBeRemoved(t *testing.T) {
+	d := &recoverDocker{running: map[string]bool{}, startFail: map[string]bool{"worker-old": true},
+		deleteFail: map[string]bool{"worker-old": true}}
+	b := recoveredBackend(t, d)
+	if _, err := b.Exec(context.Background(), "task-1", recoverExecReq); err == nil {
+		t.Fatal("exec succeeded although the worker could neither be started nor removed")
+	}
+	if tc := b.tasks["task-1"]; tc == nil || tc.workerID != "worker-old" {
+		t.Fatalf("the worker ID was not kept: %+v", tc)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, name := range d.created {
+		if strings.HasPrefix(name, "artex-worker-") {
+			t.Fatalf("a second worker was created: %v", d.created)
+		}
 	}
 }
