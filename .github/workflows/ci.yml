@@ -138,7 +138,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Sigma compiler regression tests (pinned, hash-verified, no skips)
-        run: scripts/sigma-compiler-gate.sh docker/profiles/check-profile.sh docker/profiles/run-check.sh
+        run: scripts/sigma-compiler-gate.sh
         env:
           GOFLAGS: -mod=readonly
 
