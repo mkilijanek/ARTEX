@@ -26,7 +26,6 @@ import (
 	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/detectvalidate"
-	"github.com/mkilijanek/artex/evidenceid"
 	"github.com/mkilijanek/artex/intercept"
 	"github.com/mkilijanek/artex/llmpool"
 	"github.com/mkilijanek/artex/llmrec"
@@ -43,6 +42,7 @@ var BuildVersion = "dev"
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
 type Server struct {
+	evKeys *evidenceKeyring // evidence public-ID key (keyring.go)
 	m      *Manager
 	engine *Engine
 	ctx    context.Context
@@ -191,14 +191,6 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
-	// The secret of the public evidence snapshot IDs (B2, #656) lives beside
-	// jwt.key, outside the data directory agent tools can read. Without it no
-	// snapshot ID is served at all.
-	if evKey, err := evidenceid.LoadOrCreateKey(keyDir); err != nil {
-		log.Printf("[evidence] public snapshot IDs are disabled: %v", err)
-	} else {
-		evidenceid.SetKey(evKey)
-	}
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, jwtKey: key, chatBusy: map[string]bool{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
@@ -208,6 +200,15 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	for _, o := range opts {
 		o(s)
 	}
+	// The secret of the public evidence snapshot IDs (B2, #656): persistent,
+	// in <data>/secrets, never created silently over existing evidence
+	// (keyring.go).
+	var hasEvidence func() bool
+	if m.pg != nil {
+		hasEvidence = m.pg.HasEvidenceSnapshots
+	}
+	s.evKeys = newEvidenceKeyring(dataDir, keyDir, hasEvidence)
+	s.evKeys.init()
 	s.engine.SetSandbox(s.sandboxClient, s.sandboxMode, dataDir)
 	if s.sandboxMode != "" {
 		agent.SetSandboxExecutor(&agent.SandboxExecutor{
@@ -871,6 +872,7 @@ func (s *Server) Handler() http.Handler {
 	rt.Route("GET /api/exploration/findings/stats", routeAny, s.findingStats)
 	rt.Route("GET /api/exploration/findings/export", routeAny, s.findingsExport)
 	s.registerFindingTraffic(rt)
+	s.registerEvidenceKeyRoutes(rt)
 	s.registerFindingDetections(rt)
 	s.registerFindingComments(rt)
 	rt.Route("GET /api/exploration/findings/{id}", routeAny, s.getFinding)
@@ -1096,6 +1098,10 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	out["tool_isolation"] = sandbox.Current().View()
 	if d := diskHealth(); d != nil {
 		out["disk"] = d // same numbers as /api/health, for the authenticated UI
+	}
+	if s.evKeys != nil {
+		st := s.evKeys.Status()
+		out["evidence_id_key"] = map[string]any{"state": st["state"], "ids_served": st["ids_served"]}
 	}
 	if tr := s.m.Traffic(); tr != nil {
 		c, _ := tr.Count()

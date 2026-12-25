@@ -49,6 +49,7 @@ admin GET /api/asm/schedules/{id}/runs
 admin GET /api/asset-intercept/rules
 admin GET /api/chat-bridges
 admin GET /api/commands
+admin GET /api/evidence/id-key
 admin GET /api/intercept/history
 admin GET /api/intercept/judge
 admin GET /api/intercept/judge/usage
@@ -98,6 +99,8 @@ admin POST /api/asm/schedules/{id}/runs
 admin POST /api/asset-intercept/rules
 admin POST /api/asset-intercept/rules/{id}/toggle
 admin POST /api/chat-bridges/{kind}/test
+admin POST /api/evidence/id-key/reload
+admin POST /api/evidence/id-key/rotate
 admin POST /api/gc
 admin POST /api/intercept/rules
 admin POST /api/intercept/rules/{id}/toggle

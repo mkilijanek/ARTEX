@@ -15,13 +15,15 @@
 // on those, so authorization never depends on the secrecy of an identifier and
 // no lookup can answer "exists" for a guessed ID.
 //
-// The secret is a file of 32 random bytes (hex) beside the JWT signing key, in
-// the server's key directory and never in the data directory, which agent tools
-// can read. It is created on first start with mode 0600. Back it up with
-// jwt.key. Losing or rotating it (delete it, restart) changes every public ID
-// shown from then on; it changes no stored data, no internal ID and no
-// integrity check, and public IDs already copied elsewhere simply stop matching.
-// A new scheme or derivation gets a new Prefix and Domain.
+// The secret is a file of 32 random bytes (hex), <data>/secrets/evidence-id.key:
+// on the persistent data volume, in a root-only 0700 directory that the file
+// manager, task archives, worker mounts and agent tools never reach (see the
+// server's keyring.go). It is created automatically only for a store that holds
+// no evidence yet; with evidence present a missing or unusable key is reported
+// and no IDs are served until an administrator restores it or rotates
+// explicitly. Rotation changes every public ID shown from then on; it changes no
+// stored data, no internal ID and no integrity check. A new scheme or
+// derivation gets a new Prefix and Domain.
 package evidenceid
 
 import (
@@ -46,16 +48,23 @@ const (
 	Prefix = "ev1_"
 	// Scheme names the derivation, served beside the IDs.
 	Scheme = "hmac-sha256/v1"
-	// KeyFilename is the secret's file name in the key directory.
+	// KeyFilename is the secret's file name.
 	KeyFilename = "evidence-id.key"
-	keyBytes    = 32
+	// SecretsDir is the root-only directory under the data directory that
+	// holds it.
+	SecretsDir = "secrets"
+	keyBytes   = 32
 )
 
 var key atomic.Pointer[[]byte]
 
-// SetKey installs the secret. Until it is set Public returns "": no ID is shown
-// rather than a raw one.
+// SetKey installs the secret; nil uninstalls it. Until one is set Public
+// returns "": no ID is shown rather than a raw one.
 func SetKey(k []byte) {
+	if k == nil {
+		key.Store(nil)
+		return
+	}
 	c := append([]byte(nil), k...)
 	key.Store(&c)
 }
@@ -74,38 +83,25 @@ func Public(raw string) string {
 	return Prefix + hex.EncodeToString(m.Sum(nil)[:16])
 }
 
-// LoadOrCreateKey reads the secret from dir/KeyFilename, creating it (0600,
-// exclusive create, so two starting processes agree on one secret) when it does
-// not exist. A file that exists but is not a regular file or holds too short a
-// key is an error, never silently replaced.
-func LoadOrCreateKey(dir string) ([]byte, error) {
-	path := filepath.Join(dir, KeyFilename)
-	if k, err := readKey(path); err == nil || !errors.Is(err, fs.ErrNotExist) {
-		return k, err
-	}
-	buf := make([]byte, keyBytes)
-	if _, err := rand.Read(buf); err != nil {
-		return nil, fmt.Errorf("generate evidence id key: %w", err)
-	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if errors.Is(err, fs.ErrExist) {
-		return readKey(path)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("write evidence id key: %w", err)
-	}
-	_, werr := f.WriteString(hex.EncodeToString(buf))
-	serr := f.Sync()
-	cerr := f.Close()
-	if err := errors.Join(werr, serr, cerr); err != nil {
-		os.Remove(path)
-		return nil, fmt.Errorf("write evidence id key: %w", err)
-	}
-	return buf, nil
-}
+// Key states reported by Manager.Status.
+const (
+	StateOK      = "ok"      // a valid key is installed and IDs are served
+	StateMissing = "missing" // no key file while evidence exists: no IDs served
+	StateInvalid = "invalid" // the key file is empty, short or malformed: no IDs served
+)
 
-func readKey(path string) ([]byte, error) {
+// ErrKeyMissing is returned by ReadKey when there is no usable key file.
+var ErrKeyMissing = errors.New("evidence id key is missing")
+
+// ReadKey reads the key at path. A missing file is ErrKeyMissing; a file that
+// is empty, short or malformed (a crash or a concurrent writer under an older
+// build) is an error wrapping ErrKeyMissing too, so it is never taken as valid.
+// A file that is not a regular file is refused.
+func ReadKey(path string) ([]byte, error) {
 	fi, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, ErrKeyMissing
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +114,75 @@ func readKey(path string) ([]byte, error) {
 	}
 	k, err := hex.DecodeString(strings.TrimSpace(string(data)))
 	if err != nil || len(k) < keyBytes {
-		return nil, fmt.Errorf("evidence id key %s is malformed", path)
+		return nil, fmt.Errorf("evidence id key %s is empty or malformed: %w", path, ErrKeyMissing)
 	}
 	return k, nil
+}
+
+// NewKey returns a fresh random key.
+func NewKey() ([]byte, error) {
+	buf := make([]byte, keyBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return nil, fmt.Errorf("generate evidence id key: %w", err)
+	}
+	return buf, nil
+}
+
+// writeTemp writes k (hex) to a new 0600 temporary file in dir and syncs it.
+func writeTemp(dir string, k []byte) (string, error) {
+	f, err := os.CreateTemp(dir, "."+KeyFilename+".tmp-*")
+	if err != nil {
+		return "", err
+	}
+	_, werr := f.WriteString(hex.EncodeToString(k))
+	cerr := f.Chmod(0o600)
+	serr := f.Sync()
+	clerr := f.Close()
+	if err := errors.Join(werr, cerr, serr, clerr); err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
+}
+
+// CreateKey writes k to path only if path does not exist: a synced temporary
+// file is hard-linked to the final name, which is atomic and fails if the name
+// exists, so a crash or a concurrent start never leaves an empty or partial
+// key. It returns fs.ErrExist when another writer got there first.
+func CreateKey(path string, k []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := writeTemp(dir, k)
+	if err != nil {
+		return fmt.Errorf("write evidence id key: %w", err)
+	}
+	defer os.Remove(tmp)
+	if err := os.Link(tmp, path); err != nil {
+		return err
+	}
+	syncDir(dir)
+	return nil
+}
+
+// ReplaceKey writes k over path atomically (synced temporary file, rename).
+// It is used only by an explicit rotation or by replacing an unusable key on a
+// store without evidence.
+func ReplaceKey(path string, k []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := writeTemp(dir, k)
+	if err != nil {
+		return fmt.Errorf("write evidence id key: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	syncDir(dir)
+	return nil
+}
+
+func syncDir(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		d.Close()
+	}
 }

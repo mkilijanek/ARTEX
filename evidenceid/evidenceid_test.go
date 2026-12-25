@@ -1,6 +1,8 @@
 package evidenceid
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,26 +33,52 @@ func TestPublicIDs(t *testing.T) {
 	if Public(raw) == a {
 		t.Fatal("rotating the key must change the public ID")
 	}
+	SetKey(nil)
+	if Public(raw) != "" {
+		t.Fatal("an uninstalled key must serve no ID")
+	}
 }
 
-func TestLoadOrCreateKey(t *testing.T) {
+// TestKeyFiles: creation is atomic and exclusive, the file is 0600, an empty or
+// short file reads as missing (never valid), and a replace is atomic.
+func TestKeyFiles(t *testing.T) {
 	dir := t.TempDir()
-	k1, err := LoadOrCreateKey(dir)
-	if err != nil || len(k1) != keyBytes {
-		t.Fatalf("create: %v (%d bytes)", err, len(k1))
+	path := filepath.Join(dir, KeyFilename)
+	if _, err := ReadKey(path); !errors.Is(err, ErrKeyMissing) {
+		t.Fatalf("absent key: %v", err)
 	}
-	fi, err := os.Stat(filepath.Join(dir, KeyFilename))
-	if err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("key file mode: %v %v", fi.Mode(), err)
-	}
-	k2, err := LoadOrCreateKey(dir)
-	if err != nil || string(k1) != string(k2) {
-		t.Fatal("the key is not persisted")
-	}
-	if err := os.WriteFile(filepath.Join(dir, KeyFilename), []byte("short"), 0o600); err != nil {
+	k1, _ := NewKey()
+	if err := CreateKey(path, k1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadOrCreateKey(dir); err == nil {
-		t.Fatal("a malformed key must be an error, not replaced")
+	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("key file mode: %v %v", fi.Mode(), err)
+	}
+	if got, err := ReadKey(path); err != nil || string(got) != string(k1) {
+		t.Fatal("the key does not read back")
+	}
+	k2, _ := NewKey()
+	if err := CreateKey(path, k2); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("a second create must not replace the key: %v", err)
+	}
+	if got, _ := ReadKey(path); string(got) != string(k1) {
+		t.Fatal("the key changed under a second create")
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "."+KeyFilename+".tmp-*")); len(left) != 0 {
+		t.Fatalf("temporary files left: %v", left)
+	}
+	if err := ReplaceKey(path, k2); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := ReadKey(path); string(got) != string(k2) {
+		t.Fatal("replace did not take")
+	}
+	for name, body := range map[string]string{"empty": "", "short": "abcd", "garbage": "zz"} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadKey(path); !errors.Is(err, ErrKeyMissing) {
+			t.Errorf("%s key file must read as missing, got %v", name, err)
+		}
 	}
 }

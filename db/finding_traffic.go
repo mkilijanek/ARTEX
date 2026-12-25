@@ -553,3 +553,19 @@ func (d *DB) GetTrafficEvidenceSnapshotView(ctx context.Context, id string) (*Tr
 	out = out.Served()
 	return &out, httphead.NewEvidenceView(stored, out.ReqHead), nil
 }
+
+// HasEvidenceSnapshots reports whether any finding evidence snapshot exists, live
+// or inside a task archive (a restore brings its snapshots back). The evidence
+// public-ID key is created automatically only while this is false (#656); an
+// error counts as true, so a failed check never creates a key.
+func (d *DB) HasEvidenceSnapshots() bool {
+	has, err := d.EvidenceSnapshotsExist()
+	return has || err != nil
+}
+
+// EvidenceSnapshotsExist is HasEvidenceSnapshots with the error.
+func (d *DB) EvidenceSnapshotsExist() (bool, error) {
+	var has bool
+	err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM traffic_evidence_snapshots) OR EXISTS(SELECT 1 FROM task_archives)`).Scan(&has)
+	return has, err
+}

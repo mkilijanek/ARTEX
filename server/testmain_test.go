@@ -25,6 +25,9 @@ func TestMain(m *testing.M) {
 	// The tests share one database: an import pass started by one test's server would import the legacy-looking runs
 	// of another test's schedule. The import tests call it for their own schedules (asm_legacy_import_test.go).
 	asmLegacyImportAtStart.Store(false)
+	// The shared database holds evidence from other tests; give every test data directory the same key so public IDs
+	// stay served (the missing-key path has its own tests in keyring_test.go).
+	evidenceKeyTestSeed = []byte("artex-test-evidence-id-key-32byt")
 	// Backlog B-1: with ARTEX_PG_DSN unset, db.DSN() would fall back to the config
 	// file, which names the operator's own database. Tests must never use it.
 	dbtest.MustIsolateFromConfigFile()
