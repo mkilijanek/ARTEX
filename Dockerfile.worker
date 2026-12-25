@@ -2,6 +2,9 @@
 # Runs as uid/gid 30002, read-only rootfs, cap_drop ALL, no-new-privileges,
 # mounted ONLY with /app/data/tasks/<id>:/workspace:rw and connected ONLY to
 # the per-task internal network artex-task-<id>.
+# The Python library stage and the runtime stage start from the same base digest, so the libraries are built for
+# the interpreter that runs them (issue 574). Digest of the debian:bookworm-slim index on Docker Hub, 2026-12-25.
+ARG DEBIAN_BASE=debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 FROM --platform=$BUILDPLATFORM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS wrap-build
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -13,7 +16,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldfl
 # Python libraries for agent scripts (issue 574), built in a stage of their own so that pip never reaches the
 # worker image. Same base and Python (Debian 3.11) as the worker. The lock pins every file by hash; --no-deps
 # with --require-hashes installs exactly the lock, and --only-binary refuses any source build.
-FROM debian:bookworm-slim AS pylibs
+FROM ${DEBIAN_BASE} AS pylibs
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends python3 python3-pip; \
@@ -26,7 +29,7 @@ RUN set -eux; \
     rm -rf /opt/artex-pylibs/bin; \
     chmod -R a+rX,go-w /opt/artex-pylibs
 
-FROM debian:bookworm-slim
+FROM ${DEBIAN_BASE}
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
