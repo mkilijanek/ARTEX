@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 )
 
 // Regression tests for the #670 independent review (R1, R3, R4, R8). Synthetic
@@ -110,6 +112,28 @@ func TestPolicyChangeRescansRemediatedStore(t *testing.T) {
 	if st := tr.Maintenance(); st.LogicalSanitization != StatePending || st.LogicalPendingReason != ReasonPolicyChanged {
 		t.Fatalf("an outdated policy must not read as done: %+v", st)
 	}
+	// Before the rescan, readers already serve both heads filtered.
+	if req, resp, err := tr.Get("r8-r"); err != nil || strings.Contains(req+resp, reviewSentinel) || !strings.Contains(resp, "Content-Type: text/plain") {
+		t.Fatalf("served heads before the rescan: %v", err)
+	}
+	if req, _, err := tr.Get("r3-d"); err != nil || strings.Contains(req, reviewSentinel) {
+		t.Fatalf("served request head before the rescan: %v", err)
+	}
+	// A legacy exchange whose response.http holds Proxy-Authentication-Info and
+	// whose index entry was built from it.
+	lrel, lrow := seedLegacy(t, tr, dir, "9-r8", "GET /l HTTP/1.1\r\nHost: legacy.example.com\r\n", 0o644)
+	legacyResp := "HTTP 200\nProxy-Authentication-Info: rspauth=\"" + reviewSentinel + "D\"\n\nok"
+	if err := os.WriteFile(filepath.Join(dir, lrel, "response.http"), []byte(legacyResp), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if tr.fts {
+		if _, err := tr.DB().Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, lrow, "http://legacy.example.com/l\nGET /l HTTP/1.1\n"+legacyResp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, resp, err := tr.Get("9-r8"); err != nil || strings.Contains(resp, reviewSentinel) || !strings.Contains(resp, "ok") {
+		t.Fatalf("served legacy response: %v %q", err, resp)
+	}
 	tr = reopen(t, tr, dir)
 	var heads, resps string
 	rows, err := tr.DB().Query(`SELECT req_head, resp_head FROM exchange_bodies WHERE id IN ('r3-d','r3-i','r8-r')`)
@@ -130,7 +154,7 @@ func TestPolicyChangeRescansRemediatedStore(t *testing.T) {
 		t.Fatal("the response head lost an ordinary header")
 	}
 	if tr.fts {
-		for _, term := range []string{reviewSentinel + "A", reviewSentinel + "B", reviewSentinel + "C", "nextnonce", "Proxy-Authentication-Info"} {
+		for _, term := range []string{reviewSentinel + "A", reviewSentinel + "B", reviewSentinel + "C", reviewSentinel + "D", "nextnonce", "rspauth", "Proxy-Authentication-Info"} {
 			if n := bodySearch(t, tr, term); n != 0 {
 				t.Errorf("index still finds %q after the rescan (%d)", term, n)
 			}
@@ -193,5 +217,65 @@ func TestLegacyPathThroughDirectoryLinkRefused(t *testing.T) {
 	}
 	if ents, _ := os.ReadDir(outside); len(ents) != 1 {
 		t.Fatalf("files were created next to the link target: %v", ents)
+	}
+}
+
+// TestRecordedResponseHeadFiltered (R8): a response that carries an upstream
+// proxy's Proxy-Authentication-Info is stored and indexed without it.
+func TestRecordedResponseHeadFiltered(t *testing.T) {
+	tr, _ := openTraffic(t)
+	<-tr.remediated
+	tr.record(newFlow("rsp.example.com", "GET", "/r", nil, []byte("ok"), func(f *mproxy.Flow) {
+		f.Response.Header.Set("Proxy-Authentication-Info", "nextnonce=\""+reviewSentinel+"E\"")
+		f.Response.Header.Set("Proxy-Authenticate", "Basic realm=kept")
+	}))
+	var resp string
+	if err := tr.DB().QueryRow(`SELECT resp_head FROM exchange_bodies`).Scan(&resp); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(resp, reviewSentinel) || !strings.Contains(resp, "Proxy-Authenticate: Basic realm=kept") {
+		t.Fatalf("stored response head: %q", resp)
+	}
+	if tr.fts && bodySearch(t, tr, reviewSentinel+"E") != 0 {
+		t.Fatal("the index holds Proxy-Authentication-Info")
+	}
+}
+
+// TestLegacyPathThroughLinkInsideTreeRefused (R4): a directory link that stays
+// inside the traffic tree is refused too; the file it leads to is not touched.
+func TestLegacyPathThroughLinkInsideTreeRefused(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks")
+	}
+	dir := t.TempDir()
+	tr, err := Open(dir, "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	<-tr.remediated
+	real := filepath.Join(dir, "real.example.com", "y")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := legacyHead("/inside") + "\r\nbody"
+	if err := os.WriteFile(filepath.Join(real, "request.http"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "alias.example.com"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, filepath.Join(dir, "alias.example.com", "x")); err != nil {
+		t.Fatal(err)
+	}
+	rel := filepath.Join("alias.example.com", "x")
+	if _, err := tr.rewriteLegacyRequest(rel); err == nil {
+		t.Fatal("a path through a link inside the tree must be refused")
+	}
+	if tr.readLegacyFile(rel, "request.http") != "" {
+		t.Fatal("a path through a link inside the tree was read")
+	}
+	if raw, _ := os.ReadFile(filepath.Join(real, "request.http")); string(raw) != content {
+		t.Fatal("the file behind the link was changed")
 	}
 }

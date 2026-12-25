@@ -42,7 +42,7 @@ func assertSnapshotHeadClean(t *testing.T, where, text string) {
 	t.Helper()
 	low := strings.ToLower(text)
 	// Labels, not values, so a failure never prints the credential sentinel.
-	for label, bad := range map[string]string{"the proxy credential": strings.ToLower(snapProxyCred), "a Proxy-Authorization header": "proxy-authorization"} {
+	for label, bad := range map[string]string{"the proxy credential": strings.ToLower(snapProxyCred), "a Proxy-Authorization header": "proxy-authorization", "a Proxy-Authentication-Info header": "proxy-authentication-info"} {
 		if strings.Contains(low, bad) {
 			t.Errorf("%s discloses %s", where, label)
 		}
@@ -95,6 +95,8 @@ func seedPreFixSnapshot(t *testing.T, s *Server, findingID int64) (db.TrafficEvi
 	snap.ID, snap.CreatedAt = "", time.Time{}
 	snap.SourceTrafficID = "prefix-656-old"
 	snap.ReqHead = preFixSnapshotHead()
+	// An upstream proxy's Proxy-Authentication-Info in the response head (review R8).
+	snap.RespHead = "HTTP 200\nProxy-Authentication-Info: nextnonce=\"" + snapProxyCred + "\"\nContent-Type: text/plain\n"
 	snap = snap.Normalize()
 	snap.ID = db.TrafficSnapshotID(snap)
 	err = s.m.pg.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
