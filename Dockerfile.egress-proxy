@@ -9,7 +9,8 @@ ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" \
     -o /out/artex-egress-proxy ./cmd/artex-egress-proxy
 
-FROM debian:bookworm-slim
+# Digest of the debian:bookworm-slim index on Docker Hub, 2026-12-25 (issue 591), as in Dockerfile.worker.
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 10001 exec && useradd -u 10001 -g 10001 -d /nonexistent -s /usr/sbin/nologin exec
 COPY --from=build /out/artex-egress-proxy /usr/local/bin/artex-egress-proxy

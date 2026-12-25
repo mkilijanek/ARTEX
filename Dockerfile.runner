@@ -12,7 +12,8 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
     -ldflags="-s -w -X main.version=${ARTEX_VERSION}" \
     -o /out/artex-runner ./cmd/artex-runner
 
-FROM debian:bookworm-slim
+# Digest of the debian:bookworm-slim index on Docker Hub, 2026-12-25 (issue 591), as in Dockerfile.worker.
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/artex-runner /usr/local/bin/artex-runner
 EXPOSE 8789
