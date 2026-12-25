@@ -335,6 +335,14 @@ type Result struct {
 // never a removal, a pending removal, a resolution, coverage or a scope
 // change. Owned assets are never dropped or counted.
 //
+// TLS (#654): in a partial run (legacy rule included, so also a salvaged run)
+// and in any run with a coverage version, a baseline TLS value the current
+// asset lacks is carried, never a certificate change (see carryTLS). Only a
+// legacy complete run compares a missing TLS as "". With a coverage version
+// the carry ends, again without a certificate change, once every baseline
+// port of the asset closed on qualifying evidence (tlsEndpointsClosed) or the
+// asset is removed.
+//
 // The rules above are the legacy rule, applied exactly when
 // opts.CoverageVersion is 0. With a coverage version (ADR 0022 C1, C2, C4)
 // every removal and resolution also needs qualifying negative evidence for
@@ -682,6 +690,7 @@ func diffAsset(ch *Changes, key string, b, a Asset, complete bool, cov *coverage
 	for _, p := range a.Ports {
 		ap[p.key()] = p
 	}
+	closed := 0                   // baseline ports reported closed by this run
 	restored := map[string]Port{} // coverage: ports whose unverified service is kept from the baseline
 	var carried []Port            // coverage: baseline ports whose absence is unverified
 	versionUnknown := notRetained(a, b, NotRetainedVersion)
@@ -726,6 +735,7 @@ func diffAsset(ch *Changes, key string, b, a Asset, complete bool, cov *coverage
 					continue
 				}
 				ch.ClosedPorts = append(ch.ClosedPorts, PortRef{Asset: key, Port: p.Port, Proto: p.proto()})
+				closed++
 			}
 		}
 	}
@@ -740,6 +750,14 @@ func diffAsset(ch *Changes, key string, b, a Asset, complete bool, cov *coverage
 		a.Ports = append(ports, carried...)
 	}
 
+	if b.TLS != nil && (cov != nil || !complete) {
+		if a.TLS == nil && cov != nil && tlsEndpointsClosed(b, a, closed) {
+			// Every endpoint the baseline TLS can belong to closed on qualifying evidence (owner decision Q2 on #654):
+			// the value is no longer carried. The closure is in closed_ports; no certificate change to an empty value.
+			return a
+		}
+		a = carryTLS(key, b, a, cov)
+	}
 	if b.TLS != nil || a.TLS != nil {
 		bt, at := b.TLS, a.TLS
 		if bt == nil {
@@ -759,6 +777,58 @@ func diffAsset(ch *Changes, key string, b, a Asset, complete bool, cov *coverage
 		}
 		add("not_after", fmtTime(bt.NotAfter), fmtTime(at.NotAfter))
 	}
+	return a
+}
+
+// tlsEndpointsClosed reports whether every endpoint the baseline TLS of b
+// can belong to was closed by this run on qualifying evidence (owner decision
+// Q2 on #654). assets.json does not tie the TLS value to a port, so every
+// baseline port is a relevant endpoint: the value stops being carried only
+// when the baseline had at least one port, closed counts every one of them as
+// reported closed (closed_ports, which with a coverage version needs a
+// qualifying port_scan), and the current asset holds no port at all (none
+// observed, none carried as unverified). A baseline without ports has no
+// endpoint to tie the TLS to: no disappearance is inferred.
+func tlsEndpointsClosed(b, a Asset, closed int) bool {
+	return len(b.Ports) > 0 && closed == len(b.Ports) && len(a.Ports) == 0
+}
+
+// carryTLS returns the TLS of the current asset a to store and compare, for a
+// partial run or a run with a coverage version (#654). The TLS inspection is
+// capable of no fact but findings (CoverageCapable): no outcome of it, and no
+// run that did not execute it, establishes a certificate value absent (ADR
+// 0022 C1). A value the baseline b holds and the current run lacks (the whole
+// tls, or an empty fingerprint, issuer or not_after) is missing, not changed:
+// the baseline value is kept, so no certificate_changes entry follows, and
+// with a coverage version it is listed in Unverified (kind tls, reason
+// not_capable). An observed value that differs is still a change. a.TLS is
+// never modified; a legacy complete run keeps the legacy rule.
+func carryTLS(key string, b, a Asset, cov *coverageDiff) Asset {
+	bt := b.TLS
+	if a.TLS == nil {
+		t := *bt
+		cov.tlsMissing(key)
+		a.TLS = &t
+		if slices.Contains(b.NotRetained, NotRetainedIssuer) && !slices.Contains(a.NotRetained, NotRetainedIssuer) {
+			a.NotRetained = append(slices.Clone(a.NotRetained), NotRetainedIssuer) // the carried tls keeps its mark
+		}
+		return a
+	}
+	t := *a.TLS
+	missing := false
+	if t.Fingerprint == "" && bt.Fingerprint != "" {
+		t.Fingerprint, missing = bt.Fingerprint, true
+	}
+	if t.Issuer == "" && bt.Issuer != "" && !notRetained(a, b, NotRetainedIssuer) {
+		t.Issuer, missing = bt.Issuer, true
+	}
+	if t.NotAfter.IsZero() && !bt.NotAfter.IsZero() {
+		t.NotAfter, missing = bt.NotAfter, true
+	}
+	if missing {
+		cov.tlsMissing(key)
+	}
+	a.TLS = &t
 	return a
 }
 
