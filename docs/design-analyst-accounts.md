@@ -92,7 +92,7 @@ Account routes (new):
 
 ### 1.4 Judgement calls, grouped
 
-The 81 routes marked (J) fall into these groups. Each says what was decided and what would flip it.
+The 77 routes marked (J) fall into these groups. Each says what was decided and what would flip it.
 
 | Group | Routes | Decision and reason |
 |---|---|---|

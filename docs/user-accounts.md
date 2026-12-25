@@ -57,7 +57,8 @@ before the upgrade keep their stored author.
   there is no per-user archive scope to grant instead. Every refused call is logged as
   `[authz] denied route=... user=... role=analyst`. Every restore and delete is logged as
   `[task-archive] action=... archive=... task=... operator=... result=...`. No route streams an archive package, and no
-  agent tool reads archives. The Archived tab of the Tasks page is shown to the admin only.
+  agent tool calls the archive store; when tool isolation is not `active`, agent tools can still reach the package
+  files directly (see `tool-isolation.md`). The Archived tab of the Tasks page is shown to the admin only.
 
 ## Limits of the separation
 
