@@ -13,16 +13,63 @@ concurrency:
   group: fork-release
   cancel-in-progress: false
 
+# Read-only by default (issue 663). A job-level block replaces this one, it does not add to it: only the publishing
+# jobs widen it, each to what its own steps use. Build-only jobs (frontend, binaries, signal-test, the audit) keep
+# read and check out without a persisted token, so a build-time dependency cannot publish or edit a release.
 permissions:
-  contents: write # required to create the Release
-  packages: write # publish fork release images to GHCR
+  contents: read
 
 jobs:
+  # The tag this run publishes (issue 663). A tag push must be a vMAJOR.MINOR.PATCHm tag; a workflow_dispatch must
+  # name such a tag that ALREADY exists on the remote. Either way the tag must resolve (annotated tags peeled) to the
+  # commit this run builds, github.sha. Every publishing job needs this job, so a dispatch from an arbitrary branch
+  # or commit publishes no image and creates no release or tag. Creating, moving or deleting v*m tags is reserved to
+  # the admin role by the tag ruleset; this workflow never creates one.
+  resolve-tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Require an existing release tag on the built commit
+        id: resolve
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REPO: ${{ github.repository }}
+          SERVER: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          case "$EVENT" in
+            push)
+              [ "$REF_TYPE" = tag ] || { echo "::error::a push release must be a tag push (ref type '$REF_TYPE')"; exit 1; }
+              tag="$REF_NAME" ;;
+            workflow_dispatch)
+              tag="$INPUT_VERSION" ;;
+            *)
+              echo "::error::unexpected event '$EVENT'"; exit 1 ;;
+          esac
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+m$ ]] || { echo "::error::'$tag' is not a vMAJOR.MINOR.PATCHm release tag"; exit 1; }
+          # The public remote, read anonymously: no token is involved. "^{}" is the commit an annotated tag points to;
+          # a lightweight tag has only the plain line. ls-remote patterns match the tail of a ref, so match exactly.
+          refs="$(git ls-remote "$SERVER/$REPO.git" "refs/tags/$tag" "refs/tags/$tag^{}")" \
+            || { echo "::error::cannot list the tags of $REPO"; exit 1; }
+          sha="$(awk -v r="refs/tags/$tag^{}" '$2 == r { print $1 }' <<< "$refs")"
+          [ -n "$sha" ] || sha="$(awk -v r="refs/tags/$tag" '$2 == r { print $1 }' <<< "$refs")"
+          [ -n "$sha" ] || { echo "::error::tag $tag does not exist on the remote; create it on the release commit first (docs/RELEASE-SIGNING.md)"; exit 1; }
+          [ "$sha" = "$GITHUB_SHA" ] || { echo "::error::tag $tag points to $sha, not to the commit this run builds ($GITHUB_SHA)"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Publishing $tag from $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
+
   # ① Frontend static export (once), reused by the cross-compiled platform builds
   frontend:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -51,6 +98,8 @@ jobs:
           - { goos: windows, goarch: amd64 }
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -101,13 +150,18 @@ jobs:
 
   # ③ Collect all zips → create the GitHub Release
   release:
-    needs: [binaries, ghcr, ghcr-signal, sandbox-images, security-audit]
+    needs: [resolve-tag, binaries, ghcr, ghcr-signal, sandbox-images, security-audit]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the Release and upload its assets; nothing else
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # the description lists the merges since the previous release tag
           path: src
+          # The write token stays out of .git/config while the third-party SBOM action runs. The tag fetch below
+          # reads the public remote anonymously.
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           pattern: pkg-*
@@ -121,7 +175,7 @@ jobs:
         with:
           path: src
           format: spdx-json
-          output-file: dist/artex-${{ inputs.version || github.ref_name }}-source.spdx.json
+          output-file: dist/artex-${{ needs.resolve-tag.outputs.tag }}-source.spdx.json
           upload-artifact: false
           upload-release-assets: false
       - name: Generate checksums
@@ -131,7 +185,7 @@ jobs:
       # author names, e-mail addresses and host names are deliberately left out.
       - name: Write release description
         env:
-          RELEASE_TAG: ${{ inputs.version || github.ref_name }}
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
           IMAGE: ghcr.io/${{ github.repository }}
         run: |
           cd src
@@ -167,10 +221,15 @@ jobs:
             echo "Details: \`CHANGELOG.md\`."
           } > ../release-notes.md
           cat ../release-notes.md
+      # The tag already exists on github.sha (resolve-tag), so the action finds it and creates no tag. The action
+      # has no input that forbids creating a missing one: resolve-tag and the v*m tag ruleset (creation and deletion
+      # restricted to admins, so the tag cannot vanish between the two) are what guarantee it. target_commitish only
+      # applies to a tag the API would create, and is kept pointing at the built commit.
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.version || github.ref_name }}
+          tag_name: ${{ needs.resolve-tag.outputs.tag }}
           target_commitish: ${{ github.sha }}
+          fail_on_unmatched_files: true
           files: |
             dist/*.zip
             dist/*.spdx.json
@@ -185,11 +244,16 @@ jobs:
   # job stays skipped unless the repository defines DOCKERHUB_ENABLED (set it to true
   # and provide DOCKERHUB_USERNAME / DOCKERHUB_TOKEN secrets plus DOCKERHUB_IMAGE).
   docker:
-    needs: [binaries, security-audit]
+    needs: [resolve-tag, binaries, security-audit]
     if: ${{ github.event_name == 'push' && vars.DOCKERHUB_ENABLED == 'true' }}
     runs-on: ubuntu-latest
+    # Docker Hub is reached with its own secrets, not GITHUB_TOKEN; the gha cache uses the runtime token.
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4 # fetch the Dockerfile and skills/
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: bin-linux-amd64
@@ -224,17 +288,24 @@ jobs:
   # Fork releases are identifiable by the trailing m. Publish the exact tagged
   # source, including its versioned binary, before creating the GitHub Release.
   ghcr:
-    needs: [binaries, security-audit]
+    needs: [resolve-tag, binaries, security-audit]
     runs-on: ubuntu-latest
+    # Push to GHCR. The SBOM is a BuildKit registry attestation and needs no OIDC token.
+    permissions:
+      contents: read
+      packages: write
     env:
       # No personal data in labels or annotations: no author, vendor or maintainer fields.
       IMAGE_DESCRIPTION: "ARTEX fork: AI autonomous penetration testing system (Go backend with embedded Next.js frontend). Fork releases carry the trailing m."
     steps:
+      # Not persisted: the build context is the checkout, so a persisted token would sit in .git/config inside it.
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Validate fork version and image name
         id: version
         env:
-          RELEASE_TAG: ${{ inputs.version || github.ref_name }}
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
           IMAGE_REPOSITORY: ${{ github.repository }}
         run: |
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+m$ ]] || { echo "Expected vMAJOR.MINOR.PATCHm"; exit 1; }
@@ -258,9 +329,9 @@ jobs:
           context: .
           platforms: linux/amd64
           push: true
-          build-args: ARTEX_VERSION=${{ inputs.version || github.ref_name }}
+          build-args: ARTEX_VERSION=${{ needs.resolve-tag.outputs.tag }}
           tags: |
-            ${{ steps.version.outputs.image }}:${{ inputs.version || github.ref_name }}
+            ${{ steps.version.outputs.image }}:${{ needs.resolve-tag.outputs.tag }}
             ${{ steps.version.outputs.image }}:${{ steps.version.outputs.version }}
             ${{ steps.version.outputs.image }}:latest-m
           # SBOM attestation stored next to the image; it makes the pushed reference an
@@ -274,7 +345,7 @@ jobs:
             org.opencontainers.image.documentation=https://github.com/${{ github.repository }}#readme
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ inputs.version || github.ref_name }}
+            org.opencontainers.image.version=${{ needs.resolve-tag.outputs.tag }}
             org.opencontainers.image.created=${{ steps.version.outputs.created }}
           annotations: |
             index,manifest:org.opencontainers.image.title=ARTEX
@@ -284,14 +355,14 @@ jobs:
             index,manifest:org.opencontainers.image.documentation=https://github.com/${{ github.repository }}#readme
             index,manifest:org.opencontainers.image.source=https://github.com/${{ github.repository }}
             index,manifest:org.opencontainers.image.revision=${{ github.sha }}
-            index,manifest:org.opencontainers.image.version=${{ inputs.version || github.ref_name }}
+            index,manifest:org.opencontainers.image.version=${{ needs.resolve-tag.outputs.tag }}
             index,manifest:org.opencontainers.image.created=${{ steps.version.outputs.created }}
           cache-from: type=gha,scope=fork-release-amd64
           cache-to: type=gha,scope=fork-release-amd64,mode=max
       - name: Verify published manifest
         env:
           IMAGE: ${{ steps.version.outputs.image }}
-          VERSION: ${{ inputs.version || github.ref_name }}
+          VERSION: ${{ needs.resolve-tag.outputs.tag }}
           DIGEST: ${{ steps.image.outputs.digest }}
         run: |
           docker buildx imagetools inspect "$IMAGE@$DIGEST"
@@ -307,8 +378,11 @@ jobs:
   # ARTEX_SANDBOX=required the panel image cannot run agent commands without them, so they are
   # published from the same tag, under the same owner and with the same SBOM attestation.
   sandbox-images:
-    needs: [binaries, security-audit]
+    needs: [resolve-tag, binaries, security-audit]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push to GHCR; the SBOM attestation needs no OIDC token
     strategy:
       matrix:
         include:
@@ -317,10 +391,12 @@ jobs:
           - { name: egress-proxy, dockerfile: Dockerfile.egress-proxy }
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false # the checkout is the build context
       - name: Validate fork version and image name
         id: version
         env:
-          RELEASE_TAG: ${{ inputs.version || github.ref_name }}
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
           IMAGE_OWNER: ${{ github.repository_owner }}
           IMAGE_NAME: ${{ matrix.name }}
         run: |
@@ -342,9 +418,9 @@ jobs:
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64
           push: true
-          build-args: ARTEX_VERSION=${{ inputs.version || github.ref_name }}
+          build-args: ARTEX_VERSION=${{ needs.resolve-tag.outputs.tag }}
           tags: |
-            ${{ steps.version.outputs.image }}:${{ inputs.version || github.ref_name }}
+            ${{ steps.version.outputs.image }}:${{ needs.resolve-tag.outputs.tag }}
             ${{ steps.version.outputs.image }}:${{ steps.version.outputs.version }}
             ${{ steps.version.outputs.image }}:latest-m
           sbom: true
@@ -386,9 +462,11 @@ jobs:
   # The Signal sidecar image: same trigger, same version tag and same checks as the ARTEX
   # image above. Pushed by digest first and tagged only after the attestations are verified.
   ghcr-signal:
-    needs: [binaries, signal-test, security-audit]
+    needs: [resolve-tag, binaries, signal-test, security-audit]
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # packages: push the image and the provenance bundle (push-to-registry); id-token and attestations: only
+    # actions/attest-build-provenance (Sigstore signing and the GitHub attestation API). The only job with them.
     permissions:
       contents: read
       packages: write
@@ -403,7 +481,7 @@ jobs:
       - name: Validate fork version and image name
         id: version
         env:
-          RELEASE_TAG: ${{ inputs.version || github.ref_name }}
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
           IMAGE_OWNER: ${{ github.repository_owner }}
         run: |
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+m$ ]] || { echo "Expected vMAJOR.MINOR.PATCHm"; exit 1; }
@@ -426,18 +504,18 @@ jobs:
           file: docker/signal/Dockerfile
           platforms: linux/amd64
           outputs: type=image,name=${{ steps.version.outputs.image }},push-by-digest=true,name-canonical=true,push=true
-          build-args: ARTEX_VERSION=${{ inputs.version || github.ref_name }}
+          build-args: ARTEX_VERSION=${{ needs.resolve-tag.outputs.tag }}
           sbom: true
           provenance: mode=max
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ inputs.version || github.ref_name }}
+            org.opencontainers.image.version=${{ needs.resolve-tag.outputs.tag }}
             org.opencontainers.image.created=${{ steps.version.outputs.created }}
           annotations: |
             index,manifest:org.opencontainers.image.source=https://github.com/${{ github.repository }}
             index,manifest:org.opencontainers.image.revision=${{ github.sha }}
-            index,manifest:org.opencontainers.image.version=${{ inputs.version || github.ref_name }}
+            index,manifest:org.opencontainers.image.version=${{ needs.resolve-tag.outputs.tag }}
             index,manifest:org.opencontainers.image.created=${{ steps.version.outputs.created }}
           cache-from: type=gha,scope=fork-release-signal-amd64
           cache-to: type=gha,scope=fork-release-signal-amd64,mode=max
@@ -464,7 +542,7 @@ jobs:
         env:
           IMAGE: ${{ steps.version.outputs.image }}
           DIGEST: ${{ steps.image.outputs.digest }}
-          RELEASE_TAG: ${{ inputs.version || github.ref_name }}
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
@@ -482,7 +560,7 @@ jobs:
         env:
           IMAGE: ${{ steps.version.outputs.image }}
           DIGEST: ${{ steps.image.outputs.digest }}
-          VERSION: ${{ inputs.version || github.ref_name }}
+          VERSION: ${{ needs.resolve-tag.outputs.tag }}
         run: |
           {
             echo "### $VERSION (sidecar)"
