@@ -617,9 +617,16 @@ func TestASMRecordAssetOwnershipIsComputed(t *testing.T) {
 	if out["new_in_run"] != false {
 		t.Errorf("second record: %v", out)
 	}
+	// The owned literal 203.0.113.50 is recorded (ownership "owned" above) but no probe observed it: it is listed, not
+	// present (#386 Q1, Q4), so assets.json holds the other seven records.
 	snap, err := asm.ParseSnapshot([]byte(f.artifact(run, "assets.json")), nil)
-	if err != nil || len(snap.Assets) != 8 {
+	if err != nil || len(snap.Assets) != 7 {
 		t.Fatalf("assets.json: %d %v", len(snap.Assets), err)
+	}
+	for _, a := range snap.Assets {
+		if a.Host == "203.0.113.50" {
+			t.Errorf("assets.json holds the unobserved owned literal as present: %+v", a)
+		}
 	}
 }
 

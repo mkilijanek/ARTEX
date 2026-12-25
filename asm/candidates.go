@@ -30,6 +30,9 @@ const (
 const (
 	NotRetainedVersion = "ports[].version"
 	NotRetainedIssuer  = "tls.issuer"
+	// NotRetainedHTTPStatus marks an http.status the durable model does not hold: a historical http observation that
+	// followed a redirect and has no final_status (owner decision D1 on #386). Never fabricated from the root status.
+	NotRetainedHTTPStatus = "http.status"
 )
 
 // CandidateSelection is the deterministic choice of the candidates one run stores.

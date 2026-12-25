@@ -44,12 +44,12 @@ func dropRunCoverageMigrationIfRecorded(t *testing.T, d *DB) {
 func TestMigrationASMRunCoverageOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "runcovolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{runCoverageMigration: nil, discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil, indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil})
+	older := migrationSet(t, fstest.MapFS{runCoverageMigration: nil, discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil, indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil, listedMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5016", runCoverageMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5025")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5026")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	for _, tbl := range append([]string{runCoverageTable}, apiInventoryTables...) {
@@ -154,7 +154,7 @@ func TestMigrationASMRunCoverageDropRecipeIsGuardedAndReversible(t *testing.T) {
 // recorded, and a second start changes nothing.
 func TestMigrationASMRunCoverageUpgradeKeepsRuns(t *testing.T) {
 	tmp := migrationTemp(t, "runcovupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{runCoverageMigration: nil, discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil, indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{runCoverageMigration: nil, discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil, indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil, listedMigration: nil}))
 	conn := tmp.Conn(t)
 	if migrationTableExists(t, conn, runCoverageTable) {
 		t.Fatalf("%s exists before the upgrade", runCoverageTable)

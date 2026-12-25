@@ -12,7 +12,7 @@
 -- not a row), and the operator restores the pre-upgrade dump instead. On a database where no run has two sources for
 -- one subject and kind (every database of this release's producers) it deletes no row. No schedule, run, asset,
 -- endpoint, observation, coverage manifest, work item, task or finding changes.
--- Order of the recipes on a database this release started: rollback-drop-5025.sql first, then rollback-drop-5024.sql (this file refuses while 5024
+-- Order of the recipes on a database this release started: rollback-drop-5026.sql first, then rollback-drop-5025.sql, then rollback-drop-5024.sql (this file refuses while 5024
 -- is recorded), then this file, then rollback-drop-5022.sql, then
 -- rollback-drop-5021.sql, then rollback-drop-5020.sql, then
 -- rollback-drop-5019.sql, then rollback-drop-5018.sql, then rollback-drop-5017.sql, then rollback-drop-5016.sql, then
