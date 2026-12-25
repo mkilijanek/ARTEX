@@ -314,8 +314,9 @@ Two further cases are outside rules 1 and 2. The owner approved both as they are
   retained sighting (`LEAST`, `db/asm_candidates.go`). Pinned by `TestDiffResightedDroppedCandidateIsNoChange` and
   `TestDiffPresenceEpochApprovedEdgeCases` (asm).
 - **Third-party asset.** A third-party asset disappears quietly after a qualifying miss in a complete run and is
-  never listed in `removed_assets`. Its return starts a new projected epoch and is no owned-asset event. Pinned by
-  `TestDiffThirdPartyAssetsAreQuiet` and `TestDiffPresenceEpochApprovedEdgeCases` (asm).
+  never listed in `removed_assets`. Its return starts a new projected epoch and is no owned-asset event. Under a
+  coverage version a failed or timed-out `dns_resolve` is no qualifying miss: the asset is carried with its epoch.
+  Pinned by `TestDiffThirdPartyAssetsAreQuiet` and `TestDiffPresenceEpochApprovedEdgeCases` (asm).
 
 **C7 `listed` record for an owned IP literal (#386, owner decisions of 2026-12-23, Q1 to Q5).** These rules hold on
 the buffer path (the live view and a failed run's salvage) and on the projection path, the `assets.json` producer.

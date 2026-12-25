@@ -233,4 +233,22 @@ func TestDiffPresenceEpochApprovedEdgeCases(t *testing.T) {
 			t.Errorf("returned third-party %+v (kept %v), want a new epoch at %v", back, ok, epochT3)
 		}
 	})
+	// The quiet drop needs a qualifying miss: under coverage, a third-party asset whose dns_resolve failed or timed out
+	// is carried with its epoch, which its next observation keeps.
+	for _, o := range []CoverageOutcome{CoverageFailed, CoverageTimeout} {
+		t.Run("third-party asset, coverage, dns_resolve "+string(o), func(t *testing.T) {
+			own := asset("www.example.test")
+			own.FirstSeen = epochStart
+			ns := Asset{Host: "ns1.dns-provider.example", Ownership: OwnershipUnverified, ThirdParty: true, FirstSeen: epochStart, LastSeen: epochStart}
+			opts := covOpts(epochManifest(t, ns.Key(), o))
+			r1 := Diff(Snapshot{Assets: []Asset{own, ns}}, Snapshot{Assets: []Asset{epochSeen(own, epochT2)}}, opts)
+			if k, ok := findAsset(t, r1.Assets, ns.Key()); !ok || !k.FirstSeen.Equal(epochStart) || changeCount(r1.Changes) != 0 {
+				t.Fatalf("third-party with a %s dns_resolve: %+v (kept %v) changes %+v, want carried with its epoch", o, k, ok, r1.Changes)
+			}
+			r2 := Diff(Snapshot{Assets: r1.Assets}, Snapshot{Assets: []Asset{epochSeen(own, epochT3), epochSeen(ns, epochT3)}}, DiffOptions{Complete: true, Now: epochT3})
+			if back, _ := findAsset(t, r2.Assets, ns.Key()); !back.FirstSeen.Equal(epochStart) || changeCount(r2.Changes) != 0 {
+				t.Errorf("third-party observed again: first_seen %v changes %+v, want %v and none", back.FirstSeen, r2.Changes, epochStart)
+			}
+		})
+	}
 }

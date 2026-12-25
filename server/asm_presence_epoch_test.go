@@ -108,6 +108,9 @@ func TestASMFirstSeenSurvivesAnObservationMissingRun(t *testing.T) {
 	if ch := asmChangesOf(t, a, run2.ID); len(ch.RemovedAssets)+len(ch.PendingRemoval)+len(ch.ClosedPorts) != 0 {
 		t.Errorf("run 2 changes %+v, want a partial run that removes and closes nothing", ch)
 	}
+	if base, err := a.s.m.pg.LatestCompleteASMRun(context.Background(), a.sched.ID, 0); err != nil || base == nil || base.ID != run1.ID {
+		t.Fatalf("the baseline after run 2 is %+v (%v), want run 1 (%d): an observation_missing run is never a baseline", base, err, run1.ID)
+	}
 
 	// Run 3: www observed again.
 	ctx3, run3 := asmEpochNextRun(a.asmFixture, t1.Add(14*24*time.Hour))
