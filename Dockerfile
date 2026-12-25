@@ -237,7 +237,8 @@ RUN npm install -g "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" "@playwright/cli@
     && chmod -R a+rX /opt/ms-playwright \
     && rm -rf /var/lib/apt/lists/*
 # Node resolves the global modules (playwright) from a script anywhere: require() does not look in the global
-# prefix by itself (issue 572). The server passes NODE_PATH on to tool processes (sandbox/env.go passEnv).
+# prefix by itself (issue 572). The server passes NODE_PATH on to tool processes only with exactly this value
+# (sandbox/env.go ToolNodePath).
 # Only top-level global packages resolve; playwright-core is a dependency of playwright, use require('playwright').
 ENV NODE_PATH=/usr/lib/node_modules
 WORKDIR /app
