@@ -199,6 +199,7 @@ ARG GOWITNESS_SHA256_ARM64=207f4abd2e6129f601346e44a3768e0549dd39a4498ee8602b177
 #  - caches, bbot's download and build leftovers, node's headers and npm, the tests of the bbot
 #    venv, its pip, and the apt lists are removed.
 RUN --mount=type=bind,source=check-tools.sh,target=/mnt/check-tools.sh \
+    --mount=type=bind,source=retirejs,target=/mnt/retirejs \
     set -eux; \
     export HOME=/opt/bbot-home; \
     bh=/opt/bbot-home/.bbot; th=/home/artex-tool; \
@@ -227,6 +228,17 @@ RUN --mount=type=bind,source=check-tools.sh,target=/mnt/check-tools.sh \
     # preset or skill enables it, and its binary carries Critical/High findings from an old Go toolchain (#212).
     # Remove the binary: a scan that enables the module fails loudly instead of running a vulnerable tool.
     rm -rf /opt/bbot-home/.bbot/tools/trajan; [ ! -e /opt/bbot-home/.bbot/tools/trajan ]; \
+    # retire.js: bbot's module installs its default (5.3.0) under --install-all-deps and ignores
+    # -c modules.retirejs.version (issue 590). Replace it with 6.1.2 from a committed lock
+    # (docker/base/retirejs: every package with its sha512 integrity) through bbot's own Node, and check it.
+    rj=/opt/bbot-home/.bbot/tools/retirejs; \
+    rm -rf "$rj"; mkdir -p "$rj"; \
+    install -m 0644 /mnt/retirejs/package.json /mnt/retirejs/package-lock.json "$rj/"; \
+    ( cd "$rj" && HOME=/tmp/retirejs-home /opt/bbot-home/.bbot/tools/node/bin/node \
+        /opt/bbot-home/.bbot/tools/node/lib/node_modules/npm/bin/npm-cli.js ci --ignore-scripts --no-fund --no-audit --omit=optional ); \
+    rm -rf /tmp/retirejs-home; \
+    [ "$(/opt/bbot-home/.bbot/tools/node/bin/node "$rj/node_modules/.bin/retire" --version)" = "6.1.2" ] \
+      || { echo "retire.js is not 6.1.2" >&2; exit 1; }; \
     [ -L "$bh/tools/chrome-linux" ]; \
     find /opt/ms-playwright -type f -perm /6000 -exec chmod ug-s {} +; \
     mv "$bh"/temp/legba-*/legba "$bh/tools/legba"; \

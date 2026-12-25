@@ -1,0 +1,7 @@
+{
+  "name": "artex-bbot-retirejs",
+  "private": true,
+  "dependencies": {
+    "retire": "6.1.2"
+  }
+}

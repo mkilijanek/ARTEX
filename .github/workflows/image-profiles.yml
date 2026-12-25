@@ -22,6 +22,7 @@ on:
       - "Dockerfile.worker"
       - "docker/profiles/**"
       - "docker/python-libs/**"
+      - "docker/base/retirejs/**"
       - ".github/workflows/image-profiles.yml"
 
 permissions:
