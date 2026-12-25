@@ -265,7 +265,7 @@ func TestLegacyPathThroughLinkInsideTreeRefused(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, "alias.example.com"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(real, filepath.Join(dir, "alias.example.com", "x")); err != nil {
+	if err := os.Symlink(filepath.Join("..", "real.example.com", "y"), filepath.Join(dir, "alias.example.com", "x")); err != nil {
 		t.Fatal(err)
 	}
 	rel := filepath.Join("alias.example.com", "x")
@@ -281,8 +281,8 @@ func TestLegacyPathThroughLinkInsideTreeRefused(t *testing.T) {
 }
 
 // TestLegacyRequestFileLinkInsideTreeRefused (B3, R4): a request.http that is a
-// link to another file of the traffic tree is refused; neither the link nor
-// its target changes.
+// link is refused, also one to a file in its own directory (which the os.Root
+// of that directory would follow); neither the link nor its target changes.
 func TestLegacyRequestFileLinkInsideTreeRefused(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlinks")
@@ -294,21 +294,17 @@ func TestLegacyRequestFileLinkInsideTreeRefused(t *testing.T) {
 	}
 	defer tr.Close()
 	<-tr.remediated
-	other := filepath.Join(dir, "other.example.com", "z")
-	if err := os.MkdirAll(other, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	content := legacyHead("/target") + "\r\nbody"
-	target := filepath.Join(other, "request.http")
-	if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	rel := filepath.Join("link.example.com", "x")
 	if err := os.MkdirAll(filepath.Join(dir, rel), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	content := legacyHead("/target") + "\r\nbody"
+	target := filepath.Join(dir, rel, "other.http")
+	if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	link := filepath.Join(dir, rel, "request.http")
-	if err := os.Symlink(target, link); err != nil {
+	if err := os.Symlink("other.http", link); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tr.rewriteLegacyRequest(rel); err == nil {
