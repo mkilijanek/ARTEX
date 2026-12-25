@@ -4,6 +4,23 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Security: proxy credentials recorded before #656 are removed from the traffic store and the search index, and filtered from finding evidence (Refs #656)
+
+- Before #656 the recording proxy stored `Proxy-Authorization` and the other hop-by-hop headers in request heads. Old
+  full-text index entries let a substring search (traffic UI search, `traffic_search body_contains`) recover such a
+  credential one character at a time. Finding evidence snapshots frozen before the fix served it through the evidence
+  API and tool, the `md-zip` export, and the detection agent's input. No in-tree client sends a proxy credential.
+- The first start of this build rewrites every affected `req_head` in the traffic store and rebuilds its index entry
+  in the same transaction, 256 rows per batch, before the proxy starts. It then merges the index with
+  `secure_delete` on. The pass is idempotent, and an interrupted pass resumes at the next start. Until it finishes,
+  body search reports itself unavailable. `PRAGMA user_version` of `index.sqlite` records progress.
+- Finding evidence snapshots are not rewritten: their ID is the hash of their content, and restore re-checks it. Every
+  reader filters the request head instead, through the same function the traffic store uses (`httphead`).
+  Legacy `request.http` files are left on disk; every read path already filters them.
+- **Operator note:** backups of `data/traffic`, PostgreSQL dumps, task archive packages, and `md-zip` exports made
+  earlier can still hold such a header. Snapshot rows and task archives keep it by design, for hash verification.
+  See "Proxy Credentials in Data Recorded Before #656" in `docs/vulnerability-traffic-evidence.md`.
+
 ### Security: the recording proxy no longer forwards or stores proxy credentials and hop-by-hop headers (Refs #656)
 
 - On plain HTTP (and inside intercepted HTTPS), the recording proxy forwarded the client's `Proxy-Authorization`,
@@ -14,8 +31,8 @@ All notable changes to this project are documented in this file. The format is b
 - These headers are now removed before forwarding, and a stored request head shows what the target received. A
   WebSocket handshake keeps `Connection` and `Upgrade`. Browser-extension ingest and archive import are filtered too.
   Heads stored before this change are filtered when the traffic UI, a new finding evidence snapshot or an archive
-  export reads them. Finding evidence snapshots and full-text index entries that already exist are not rewritten. End-to-end headers such as `Authorization` and `Cookie` are still
-  forwarded and recorded unchanged. Response heads are unchanged.
+  export reads them. Data stored earlier is handled by the remediation entry above. End-to-end headers such as
+  `Authorization` and `Cookie` are still forwarded and recorded unchanged. Response heads are unchanged.
 
 ### Security: a host delete on Windows no longer selects a store directory through a path alias (Refs #558)
 

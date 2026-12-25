@@ -1,0 +1,67 @@
+// Package httphead holds the stored-request-head filter shared by the traffic
+// store and the finding evidence read path (#656). It is a leaf package with
+// no artex imports, so db, evidence, traffic and server can all call the same
+// function and cannot drift apart.
+package httphead
+
+import "strings"
+
+// HopHeaders are the hop-by-hop headers of RFC 9110 §7.6.1 (the same list
+// net/http/httputil.ReverseProxy drops). They describe one connection, not the
+// exchange, so a proxy never passes them on. Proxy-Authorization in particular
+// carries the credential a client presented to a proxy: it is for the proxy
+// alone and must never reach the target, a stored record, the full-text index
+// or an evidence export (#656).
+var HopHeaders = []string{
+	"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization",
+	"Te", "Trailer", "Transfer-Encoding", "Upgrade",
+}
+
+// SanitizeRequestHead filters a stored request head, the text form written to
+// req_head ("METHOD URI PROTO" followed by "Name: value" lines). It drops the
+// hop-by-hop headers and every header named in Connection, matching names
+// case-insensitively, because heads also arrive from outside the proxy
+// (browser-extension ingest keeps the extension's lowercase names, archives and
+// legacy request.http files are stored verbatim). Lines after the first blank
+// line (a legacy body) are kept unchanged, as are the line endings of the lines
+// that stay. End-to-end headers such as Authorization and Cookie are kept.
+//
+// The function is idempotent: SanitizeRequestHead(SanitizeRequestHead(h)) ==
+// SanitizeRequestHead(h). The historical-data remediation relies on that to be
+// a no-op when it runs again.
+func SanitizeRequestHead(head string) string {
+	lines := strings.SplitAfter(head, "\n")
+	end := len(lines)
+	for i := 1; i < len(lines); i++ {
+		if strings.TrimRight(lines[i], "\r\n") == "" {
+			end = i
+			break
+		}
+	}
+	drop := map[string]bool{}
+	for _, k := range HopHeaders {
+		drop[strings.ToLower(k)] = true
+	}
+	for _, line := range lines[1:end] {
+		name, value, ok := strings.Cut(line, ":")
+		if !ok || !strings.EqualFold(strings.TrimSpace(name), "Connection") {
+			continue
+		}
+		for _, token := range strings.Split(value, ",") {
+			if token = strings.ToLower(strings.TrimSpace(token)); token != "" {
+				drop[token] = true
+			}
+		}
+	}
+	var b strings.Builder
+	b.Grow(len(head))
+	for i, line := range lines {
+		if i > 0 && i < end {
+			if name, _, ok := strings.Cut(line, ":"); ok && drop[strings.ToLower(strings.TrimSpace(name))] {
+				continue
+			}
+		}
+		b.WriteString(line)
+	}
+	return b.String()
+}

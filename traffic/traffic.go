@@ -151,6 +151,12 @@ type Traffic struct {
 	// build without FTS5: recording and metadata search still work, body search
 	// degrades to unsupported rather than erroring.
 	fts bool
+	// ftsReady reports whether the full-text index may be searched. It is set
+	// once the #656 remediation has rewritten every index entry that held a
+	// proxy credential (remediate.go); until then a substring MATCH would be an
+	// oracle on the old text, so body search stays unavailable. Writes to the
+	// index depend on fts alone.
+	ftsReady atomic.Bool
 	// reaping tracks background reclamation of legacy trees and index space, so
 	// shutdown and tests can wait for it instead of racing it.
 	reaping sync.WaitGroup
@@ -205,6 +211,15 @@ func Open(dir, addr string) (*Traffic, error) {
 	if err := t.initIndex(); err != nil {
 		db.Close()
 		return nil, err
+	}
+	// Runs before the proxy exists and before anything is served (#656). Every
+	// read path already filters stored heads, so the one thing a failure must
+	// hold back is full-text search: ftsReady stays false, body search reports
+	// itself unavailable, and the next start resumes the pass.
+	if stats, err := t.remediateStoredHeads(context.Background()); err != nil {
+		log.Printf("[traffic] removing hop-by-hop headers from stored request heads failed; full-text search stays disabled until it completes on a later start: %v", err)
+	} else if stats.Rewritten > 0 || stats.Reindexed > 0 {
+		log.Printf("[traffic] removed hop-by-hop headers from %d stored request heads and rebuilt %d full-text entries (#656)", stats.Rewritten, stats.Reindexed)
 	}
 
 	p, err := mproxy.NewProxy(&mproxy.Options{
@@ -524,7 +539,7 @@ VALUES(?,?,?,?,?,?,?)`,
 	if t.fts {
 		// The index is fed from memory, so a body that spilled to _blobs is still
 		// fully searchable even though only its preview is stored inline.
-		idx := strings.Join([]string{url, reqHead, reqB.index, respHead, respB.index}, "\n")
+		idx := indexContent(url, reqHead, reqB.index, respHead, respB.index)
 		if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
 			log.Printf("[traffic] failed to record %s (writing full-text index): %v", url, err)
 			return
@@ -534,6 +549,12 @@ VALUES(?,?,?,?,?,?,?)`,
 	if err := tx.Commit(); err != nil {
 		log.Printf("[traffic] failed to record %s (committing): %v", url, err)
 	}
+}
+
+// indexContent is the text one exchange contributes to the full-text index.
+// record, insertExchange and the #656 remediation all build it here.
+func indexContent(url, reqHead, reqIndex, respHead, respIndex string) string {
+	return strings.Join([]string{url, reqHead, reqIndex, respHead, respIndex}, "\n")
 }
 
 // storedBody is one body after the inline/spill decision: inline is what goes in
@@ -920,7 +941,7 @@ func (t *Traffic) Search(host string, page, size int) ([]ExchangeMeta, error) {
 // tokenizer cannot match — leaving callers to fall back to metadata matching.
 func (t *Traffic) ftsFilter(term string) (cond string, arg any, ok bool) {
 	term = strings.TrimSpace(term)
-	if !t.fts || utf8.RuneCountInString(term) < minTrigram {
+	if !t.fts || !t.ftsReady.Load() || utf8.RuneCountInString(term) < minTrigram {
 		return "", nil, false
 	}
 	return `rowid IN (SELECT rowid FROM ex_fts WHERE ex_fts MATCH ?)`, ftsQuote(term), true
@@ -2108,6 +2129,9 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 		if !ok {
 			if !t.fts {
 				return nil, fmt.Errorf("the current instance has no full-text index; body search is unavailable")
+			}
+			if !t.ftsReady.Load() {
+				return nil, fmt.Errorf("the full-text index is not available until its historical-data cleanup completes; body search is unavailable")
 			}
 			return nil, fmt.Errorf("body search keyword needs at least %d characters (currently %d)", minTrigram, utf8.RuneCountInString(b))
 		}

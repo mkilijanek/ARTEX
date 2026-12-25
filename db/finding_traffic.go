@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mkilijanek/artex/httphead"
 	"github.com/mkilijanek/artex/notify"
 )
 
@@ -124,6 +125,21 @@ func (s TrafficEvidenceSnapshot) Normalize() TrafficEvidenceSnapshot {
 	s.ContentType = utf8Clean(s.ContentType)
 	s.ReqHead = utf8Clean(s.ReqHead)
 	s.RespHead = utf8Clean(s.RespHead)
+	return s
+}
+
+// Served is the read-time view of a stored snapshot: its request head without
+// hop-by-hop headers, Proxy-Authorization above all (#656). Snapshots frozen
+// before #656 may hold such a header, and their ID is the hash of exactly those
+// bytes, re-checked on insert and on task archive restore, so the stored row is
+// never rewritten. Instead both readers that hand snapshots to the rest of the
+// server (FindingTrafficTx and GetTrafficEvidenceSnapshot) return this view, and
+// every sink (evidence API and tool, finding zip export, detection input and
+// tool) sees only filtered heads. Its ID still names the stored original: never
+// pass a served snapshot to TrafficSnapshotID or InsertEvidenceSnapshotTx. Task
+// archives read the table directly and keep the original bytes.
+func (s TrafficEvidenceSnapshot) Served() TrafficEvidenceSnapshot {
+	s.ReqHead = httphead.SanitizeRequestHead(s.ReqHead)
 	return s
 }
 
@@ -263,6 +279,7 @@ FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snap
 		if err := json.Unmarshal(raw, &b.Snapshot); err != nil {
 			return nil, err
 		}
+		b.Snapshot = b.Snapshot.Served()
 		out.Bindings = append(out.Bindings, b)
 	}
 	return out, rows.Err()
@@ -495,5 +512,6 @@ func (d *DB) GetTrafficEvidenceSnapshot(ctx context.Context, id string) (*Traffi
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, err
 	}
+	out = out.Served()
 	return &out, nil
 }

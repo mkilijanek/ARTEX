@@ -103,7 +103,7 @@ VALUES(?,?,?,?,?,?,?)`,
 	}
 
 	if t.fts {
-		idx := strings.Join([]string{rawURL, reqHead, reqB.index, respHead, respB.index}, "\n")
+		idx := indexContent(rawURL, reqHead, reqB.index, respHead, respB.index)
 		if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
 			return fmt.Errorf("writing full-text index: %w", err)
 		}
