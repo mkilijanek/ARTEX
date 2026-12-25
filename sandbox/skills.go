@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -61,8 +62,16 @@ func ConfigureSkillSnapshot(dataDir string) error {
 	if skillsEuid() == 0 {
 		mode = 0o755
 	}
+	_, statErr := os.Lstat(root)
 	if err := os.MkdirAll(root, mode); err != nil {
 		return fmt.Errorf("skill snapshot directory %s cannot be created: %w", root, err)
+	}
+	// MkdirAll applies the umask; a root created here gets the documented mode regardless of
+	// it (issue 625). An existing directory keeps the mode the operator gave it.
+	if errors.Is(statErr, fs.ErrNotExist) {
+		if err := os.Chmod(root, mode); err != nil {
+			return fmt.Errorf("skill snapshot directory %s: set mode %o: %w", root, mode, err)
+		}
 	}
 	probe, err := os.MkdirTemp(root, skillStagePrefix)
 	if err != nil {

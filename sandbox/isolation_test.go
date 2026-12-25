@@ -627,6 +627,9 @@ func TestReapplyPermissionsClosesWhatAppearedLater(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(late, "sub"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Chmod(late, 0o755); err != nil { // independent of the umask (issue 625)
+		t.Fatal(err)
+	}
 	if got := mode(t, late); got != 0o755 {
 		t.Fatalf("fixture mode %o", got)
 	}
