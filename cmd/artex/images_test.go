@@ -83,3 +83,44 @@ func TestSandboxDocDescribesToolProfiles(t *testing.T) {
 		}
 	}
 }
+
+// Every base image is pinned by digest (issue 591): a FROM names a digest, an earlier stage, or an ARG whose
+// default names a digest.
+func TestEveryBaseImageIsDigestPinned(t *testing.T) {
+	var paths []string
+	for _, pattern := range []string{"../../Dockerfile*", "../../docker/*/Dockerfile*"} {
+		m, err := filepath.Glob(pattern)
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, m...)
+	}
+	for _, path := range paths {
+		stages := map[string]bool{}
+		args := map[string]string{}
+		for _, line := range codeLines(t, path) {
+			f := strings.Fields(line)
+			if len(f) >= 2 && f[0] == "ARG" {
+				if k, v, ok := strings.Cut(f[1], "="); ok {
+					args[k] = v
+				}
+			}
+			if len(f) < 2 || f[0] != "FROM" {
+				continue
+			}
+			ref := f[1]
+			if strings.HasPrefix(ref, "--platform=") && len(f) >= 3 {
+				ref = f[2]
+			}
+			if strings.HasPrefix(ref, "${") && strings.HasSuffix(ref, "}") {
+				ref = args[ref[2:len(ref)-1]]
+			}
+			if !strings.Contains(ref, "@sha256:") && !stages[ref] {
+				t.Errorf("%s: base image is not pinned by digest: %s", path, line)
+			}
+			if i := len(f) - 2; i >= 1 && strings.EqualFold(f[i], "AS") {
+				stages[f[i+1]] = true
+			}
+		}
+	}
+}

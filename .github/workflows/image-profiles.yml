@@ -1,0 +1,86 @@
+name: image-profiles
+
+# The final stage of the panel image (root Dockerfile) and the worker image, built from this commit and checked
+# against their declared tool profiles (docker/profiles, issues 575 and 591). The build runs every step of the
+# final stage, including the checksum-verified tool installs and their exact version assertions.
+#
+#   schedule, dispatch, push to main   both images
+#   workflow_call (release.yml)        both images, before anything is published
+#
+# Not on every pull request: the panel build takes tens of minutes and the image is about 4.6 GB. The worker
+# profile is also checked on every pull request (ci.yml, worker-profile).
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  workflow_call:
+  push:
+    branches: [main]
+    paths:
+      - "Dockerfile"
+      - "Dockerfile.worker"
+      - "docker/profiles/**"
+      - "docker/python-libs/**"
+      - ".github/workflows/image-profiles.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-profiles-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  profiles:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free space on the disposable build runner
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Build the panel image (final stage, amd64)
+        run: docker build --build-arg TARGETOS=linux --build-arg TARGETARCH=amd64 -t artex:profile .
+
+      - name: Build the worker image
+        run: docker build -f Dockerfile.worker -t artex-worker:profile .
+
+      - name: Check both profiles
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          {
+            echo "## Image profiles"
+            echo
+            echo "| profile | result | image | bytes |"
+            echo "|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          failed=0
+          for p in panel worker; do
+            case $p in panel) img=artex:profile ;; worker) img=artex-worker:profile ;; esac
+            rc=0
+            docker/profiles/run-check.sh "$p" "$img" > "evidence/profile-$p.txt" 2>&1 || rc=$?
+            cat "evidence/profile-$p.txt"
+            line=$(tail -n1 "evidence/profile-$p.txt")
+            echo "| $p | $line | $(docker image inspect -f '{{.Id}}' "$img") | $(docker image inspect -f '{{.Size}}' "$img") |" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$rc" -ne 0 ] || ! grep -qE "^check-profile: [0-9]+ passed, 0 failed, 0 skipped \(profile $p\)$" "evidence/profile-$p.txt"; then
+              echo "::error::the $p image does not match docker/profiles/$p.manifest (exit $rc)"
+              failed=1
+            fi
+          done
+          [ "$failed" -eq 0 ]
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: image-profiles
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: warn

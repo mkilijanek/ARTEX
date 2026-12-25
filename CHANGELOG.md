@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed: every image base pinned by digest; exact tool version checks; image profiles checked nightly and before a release (Refs #591)
+
+- The final stage of the panel image (`python:3.12-slim-bookworm`), its frontend stage (`node:22-bookworm-slim`) and
+  the runner and egress-proxy images (`debian:bookworm-slim`) are pinned by digest; a test fails on an unpinned base.
+- The panel image and the tools base check that nuclei, httpx, katana, vulnx, ffuf, dalfox, sqlmap, bbot, gowitness,
+  Playwright and playwright-cli report exactly their pinned versions (a whole output line, not a substring).
+- `.github/workflows/image-profiles.yml` builds the final panel stage and the worker and runs both profile checks
+  nightly, on dispatch, on a push to main that changes an image, and in `release.yml` before the panel, runner, worker
+  and egress-proxy images are published.
+
 ### Added: a hash-locked set of Python libraries for agent scripts in the panel and worker images (Refs #574)
 
 - `docker/python-libs/requirements.txt` pins requests, httpx, aiohttp, websockets, websocket-client, PySocks, lxml,

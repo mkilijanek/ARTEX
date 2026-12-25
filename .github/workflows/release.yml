@@ -212,8 +212,15 @@ jobs:
 
   # Fork releases are identifiable by the trailing m. Publish the exact tagged
   # source, including its versioned binary, before creating the GitHub Release.
+  # The panel and worker images of the tag against their declared tool profiles (issue 591). Neither image is
+  # published unless this passes.
+  image-profiles:
+    uses: ./.github/workflows/image-profiles.yml
+    permissions:
+      contents: read
+
   ghcr:
-    needs: binaries
+    needs: [binaries, image-profiles]
     runs-on: ubuntu-latest
     env:
       # No personal data in labels or annotations: no author, vendor or maintainer fields.
@@ -296,7 +303,7 @@ jobs:
   # ARTEX_SANDBOX=required the panel image cannot run agent commands without them, so they are
   # published from the same tag, under the same owner and with the same SBOM attestation.
   sandbox-images:
-    needs: binaries
+    needs: [binaries, image-profiles]
     runs-on: ubuntu-latest
     strategy:
       matrix:

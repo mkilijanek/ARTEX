@@ -107,9 +107,16 @@ RUN set -eux; \
     git clone --depth 1 --branch "$SQLMAP_VERSION" https://github.com/sqlmapproject/sqlmap /opt/sqlmap; \
     rm -rf /opt/sqlmap/.git; \
     ln -s /opt/sqlmap/sqlmap.py /usr/local/bin/sqlmap; \
-    nuclei -version >/dev/null; httpx -version; katana -version; \
-    vulnx --help >/dev/null; \
-    ffuf -V >/dev/null; dalfox --version >/dev/null 2>&1 || true; sqlmap --version >/dev/null
+    # Each binary reports exactly the pinned version (issue 591): a whole line of its output, colours removed.
+    want() { exp=$1; shift; out=$("$@" 2>&1 | sed -r 's/\x1b\[[0-9;]*m//g'); \
+      printf '%s\n' "$out" | grep -qxF "$exp" || { echo "$* does not report '$exp':" >&2; printf '%s\n' "$out" >&2; exit 1; }; }; \
+    want "[INF] Nuclei Engine Version: ${NUCLEI_VERSION}" nuclei -version; \
+    want "[INF] Current Version: ${HTTPX_VERSION}" httpx -version; \
+    want "[INF] Current version: ${KATANA_VERSION}" katana -version; \
+    want "[INF] Current vulnx version ${VULNX_VERSION#v}" vulnx version --disable-update-check; \
+    want "ffuf version: ${FFUF_VERSION#v}" ffuf -V; \
+    want "dalfox ${DALFOX_VERSION#v}" dalfox --version; \
+    want "${SQLMAP_VERSION}#stable" sqlmap --version
 
 # Tool user and reserved ids, run-time directories and the ping capability.
 # 30002 is the account model-driven processes run as (home /home/artex-tool, no login
@@ -144,7 +151,9 @@ ARG PLAYWRIGHT_VERSION=1.65.1
 # Browsers go to a shared, root-owned path that the tool user can read (not under /root).
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 RUN npm install -g "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}" "playwright@${PLAYWRIGHT_VERSION}" \
-    && playwright-cli --help \
+    && playwright-cli --help >/dev/null \
+    && [ "$(playwright --version)" = "Version ${PLAYWRIGHT_VERSION}" ] \
+    && [ "$(playwright-cli --version)" = "${PLAYWRIGHT_CLI_VERSION}" ] \
     && playwright install --with-deps chromium \
     && chmod -R a+rX /opt/ms-playwright \
     && npm cache clean --force \
@@ -204,7 +213,7 @@ RUN --mount=type=bind,source=check-tools.sh,target=/mnt/check-tools.sh \
     # Under --install-all-deps the module defaults apply: the gowitness pin below does not change what is
     # installed (the replacement after this step does); the pin only keeps the later dry runs consistent.
     bbot -y --install-all-deps -c modules.gowitness.version=${GOWITNESS_VERSION} -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0; \
-    bbot --version >/dev/null; \
+    [ "$(bbot --version 2>/dev/null | tail -n1)" = "${BBOT_VERSION}" ] || { echo "bbot is not ${BBOT_VERSION}" >&2; bbot --version >&2; exit 1; }; \
     # Replace the gowitness binary bbot installed (same path, mode and owner: get_url wrote it 0755 root).
     case "$TARGETARCH" in amd64) gw_sha="$GOWITNESS_SHA256_AMD64";; arm64) gw_sha="$GOWITNESS_SHA256_ARM64";; *) echo "unsupported TARGETARCH $TARGETARCH" >&2; exit 1;; esac; \
     [ -f "$bh/tools/gowitness" ]; \
@@ -212,6 +221,8 @@ RUN --mount=type=bind,source=check-tools.sh,target=/mnt/check-tools.sh \
     echo "$gw_sha  /tmp/gowitness" | sha256sum -c -; \
     install -m 0755 -o root -g root /tmp/gowitness "$bh/tools/gowitness"; \
     rm -f /tmp/gowitness; \
+    "$bh/tools/gowitness" version 2>&1 | grep -qxF "gowitness: ${GOWITNESS_VERSION}" \
+      || { echo "gowitness is not ${GOWITNESS_VERSION}" >&2; "$bh/tools/gowitness" version >&2 || true; exit 1; }; \
     # trajan (CI/CD misconfiguration scanner) is installed by --install-all-deps for every bbot module, but no
     # preset or skill enables it, and its binary carries Critical/High findings from an old Go toolchain (#212).
     # Remove the binary: a scan that enables the module fails loudly instead of running a vulnerable tool.
