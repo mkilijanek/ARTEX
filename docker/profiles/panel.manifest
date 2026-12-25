@@ -91,13 +91,16 @@ supported node playwright
 unavailable node playwright-core
 unavailable py playwright
 
-# ---- unavailable: utilities reported missing in issue 573 and not added: getfacl (one report), tesseract and
-# the JDK (javac, javap) are heavy and need a profile decision of their own; ssh in the panel was not requested
+# ---- excluded by the owner decision on issue 573 (2026-12-25): the JDK (javac, javap) and tesseract are not part of
+# the base profiles; a dedicated profile for them is tracked under issue 127
+excluded cmd tesseract
+excluded cmd javac
+excluded cmd javap
+
+# ---- unavailable: utilities reported missing in issue 573 with no decision to add them: getfacl (one report);
+# ssh in the panel was not requested
 unavailable cmd ssh
 unavailable cmd getfacl
-unavailable cmd tesseract
-unavailable cmd javac
-unavailable cmd javap
 
 # ---- supported: third-party Python libraries for agent scripts (issue 574; docker/python-libs/requirements.txt)
 supported py requests

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -676,7 +677,11 @@ func (s *Server) finishASMRun(ctx context.Context, run *db.ASMRun, taskID string
 			_, _ = pg.FailASMRun(ctx, run.ID, "agent_error")
 		} else if _, ferr := s.asmFinalize(ctx, ses, end); ferr != nil {
 			log.Printf("[asm] run=%d finalize: %v", run.ID, ferr)
-			_, _ = pg.FailASMRun(ctx, run.ID, "finalize_failed")
+			reason := asmStopFinalizeFailed
+			if errors.Is(ferr, errASMProjectionUnavailable) {
+				reason = asmStopProjectionUnavailable
+			}
+			_, _ = pg.FailASMRun(ctx, run.ID, reason)
 		}
 		cur, err = pg.GetASMRun(ctx, run.ID)
 		if err != nil {
@@ -702,7 +707,7 @@ func (s *Server) asmAfterRun(ctx context.Context, run *db.ASMRun, taskID string)
 			}
 		}
 	}
-	if err := s.asmFlush(ctx, run.ID); err != nil {
+	if err := s.asmFlushFiles(ctx, run.ID, !asmNoBufferAssets(run)); err != nil {
 		log.Printf("[asm] run=%d actions.log: %v", run.ID, err)
 	}
 	if run.Status == db.ASMRunFailed {
@@ -735,6 +740,11 @@ func (s *Server) asmAfterRun(ctx context.Context, run *db.ASMRun, taskID string)
 //     changes.json, and a finding carried over from the baseline by a partial run is not an observation of this run;
 //   - only OWNED assets get a row. An unverified candidate (a CDN or SaaS address, a name outside the owned ranges) stays
 //     in assets.json: the assets table is global and company attribution would call it the organisation's own;
+//   - an owned IP literal gets a row only when the run has a stored observation of it (asmObservedLiterals). A literal the
+//     run only listed is scope membership, not presence (owner decision R3 on #386, 2026-12-23): it creates no row, and
+//     an existing row of it (an earlier observation, another task) is left as it is, with its last_seen; nothing here
+//     deletes a row. The stored observations decide, not the buffer: a buffer rebuilt for an ended run has no
+//     observation marks, and assets.json carries baseline literals this run did not observe;
 //   - the findings table has no "info" severity, so an info finding is stored as low;
 //   - findings are written with AddFinding and no exploration node, so autoDetect and the task triggers, which read
 //     nodes, never see them, and no per-finding notification event is written (the run's one summary is asmNotifyRun).
@@ -761,6 +771,10 @@ func (s *Server) asmWriteRows(ctx context.Context, run *db.ASMRun, buf *asmRunBu
 	if err != nil {
 		return err
 	}
+	observedLits, err := s.asmObservedLiterals(ctx, run.ScheduleID, run.ID)
+	if err != nil {
+		return err
+	}
 	taskID := *run.TaskID
 	assetIDs := map[string]int64{}
 	store := pg.Assets()
@@ -773,6 +787,9 @@ func (s *Server) asmWriteRows(ctx context.Context, run *db.ASMRun, buf *asmRunBu
 	for _, a := range observed.Assets {
 		if a.Ownership != asm.OwnershipOwned {
 			continue
+		}
+		if _, seen := observedLits[a.Key()]; asm.IsOwnedIPLiteral(a) && !seen {
+			continue // listed only (R3)
 		}
 		h, ip, ok := asm.NormalizeHost(a.Host)
 		if !ok {
@@ -853,8 +870,10 @@ type asmEnded struct {
 	ResolvedFindings int
 }
 
-// asmFinalize ends a run: it computes the status, the diff against the baseline and the artifacts from the run's
-// buffer, stores them and marks the run in one transaction. It is the only place a run leaves "running".
+// asmFinalize ends a run: it computes the status, the diff against the baseline and the artifacts, stores them and marks
+// the run in one transaction. It is the only place a run leaves "running". The current input of the diff, and so
+// assets.json and changes.json, is the projection of the run's durable rows read in that transaction (#386, ADR 0022
+// C7); the buffer supplies the findings, the log, the scanned port sets and the candidates and listing stored first.
 //
 // With a baseline that exists but cannot be read, the model's finish is refused (it cannot know what is new) and the
 // runner's end becomes failed baseline_unreadable, with the inventory stored and no changes.json: a diff against an
@@ -885,6 +904,42 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 		defer buf.mu.Unlock()
 		cur := buf.snapshotLocked()
 		c := parseASMCounters(t.Run.Counters)
+		// The run's unverified candidates (ADR 0022 C7) and its listing of owned IP literals, stored in this transaction
+		// from the buffer, before the projection reads them back. Against an unreadable baseline the references are
+		// unknown, so no candidate is stored and the run's candidates stay unknown (no notice).
+		if !unreadable {
+			sel, err := s.asmWriteCandidates(t, cur.Assets, base.Assets)
+			if err != nil {
+				return err
+			}
+			asmCandidateCounters(c, sel)
+		}
+		if err := s.asmWriteListed(t, cur.Assets); err != nil {
+			return err
+		}
+		// The producer of assets.json and changes.json (#386, ADR 0022 C7): the projection of the run's durable rows, read
+		// in this transaction, so it sees the candidates and the listing just stored and one consistent cut of the
+		// observations. A projection that cannot be built fails the finalize: nothing of it is stored.
+		proj, err := s.asmProjectRunTx(t)
+		if err != nil {
+			return fmt.Errorf("%w: %v", errASMProjectionUnavailable, err)
+		}
+		// What the run observed and the durable model lacks (a write that failed or was cut): the projection is not the
+		// whole run, so the run is not complete and nothing is removed, closed or resolved on it.
+		present, _ := buf.presentLocked()
+		missing := asmProjectionMissing(present, proj.Assets)
+		if len(missing) > 0 {
+			log.Printf("[asm] run=%d the durable model lacks %d observed facts of the buffer (first: %s); the run is not complete (%s)",
+				ses.run.ID, len(missing), missing[0], asmObservationMissing)
+		}
+		// What the run last observed that the projection states otherwise (asm_divergence.go, review B1): detection only,
+		// assets.json stays the projection's.
+		diverged := buf.divergedLocked(proj.open)
+		if len(diverged) > 0 {
+			log.Printf("[asm] run=%d the projection diverges from the run's last observations in %d values (first: %s); the run is not complete (%s)",
+				ses.run.ID, len(diverged), diverged[0], asmProjectionDivergenceStop)
+			c[asmCtrProjectionDivergences] = int64(len(diverged))
+		}
 		complete, stop := false, ""
 		gate := s.asmDiscoveryGate(ctx, ses, c)
 		switch {
@@ -902,6 +957,10 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 			stop = gate // a CT lookup failed or came back empty after names: the run is not a baseline
 		case covLost || c[asmCoverageWriteFailures] > 0:
 			stop = asm.CoverageMissing // a coverage attempt was not stored (#378): the manifest is incomplete
+		case c[asmObservationWriteFailures] > 0 || len(missing) > 0:
+			stop = asmObservationMissing // an observation was not stored (#386): the projection is incomplete
+		case len(diverged) > 0:
+			stop = asmProjectionDivergenceStop // the projection keeps a value the run later observed otherwise (B1)
 		default:
 			complete = true
 		}
@@ -916,11 +975,20 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 		// inventory CSV reconciliation (ADR 5) is not part of this phase. A run with a coverage version is diffed with
 		// its coverage manifest (asm_coverage_diff.go); without a usable one it fails closed and is not complete.
 		opts := asm.DiffOptions{Complete: complete, Now: now}
-		// A run whose candidate set the per-run cap truncates (the selection asmWriteCandidates stores below) counts no
-		// miss for a baseline candidate it lacks (owner decision Q-A on #386), as a diff over its projection does.
-		opts.CandidatesUnknown = !unreadable && s.asmCandidatesTruncated(t.Run.ScheduleID, cur.Assets, base.Assets)
+		// A run whose stored candidate record is truncated, refused or has unstorable candidates (or that has none) counts
+		// no miss for a baseline candidate it lacks (owner decision Q-A on #386, asmCandidatesUnknown).
+		opts.CandidatesUnknown = proj.CandidatesUnknown
 		covVersion, manifest := s.asmCoverageOptions(ctx, t.Run, buf, &opts)
-		r := asm.Diff(base, cur, opts)
+		// An owned IP literal the run listed without a stored observation is scope membership only: not in the diff's
+		// current input, so never a present asset, a new one or a miss (asm_listed.go, owner decision on #386 of
+		// 2026-12-23). The projection has no asset for it and reads the listing back.
+		opts.Listed = proj.Listed
+		// A host whose stored resolution left addresses out (owner decision D3-a on #386): an omitted address is not
+		// absent, so no inventory reconciliation reads it as gone or as unmatched.
+		opts.TruncatedIPs = proj.TruncatedIPs
+		s.asmDiffed(t.Run.ID, opts)
+		// The findings are not durable (ADR 0022 C8): they stay the buffer's, as findings.json always was.
+		r := asm.Diff(base, asm.Snapshot{Assets: proj.Assets, Findings: cur.Findings}, opts)
 		if r.CoverageError != "" && status != db.ASMRunFailed {
 			if complete {
 				stop = r.CoverageError
@@ -949,22 +1017,14 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 				return err
 			}
 		}
-		// The run's unverified candidates, stored in this transaction (ADR 0022 C7). Against an unreadable baseline the
-		// references are unknown, so nothing is stored and the run's candidates stay unknown (no notice).
-		if !unreadable {
-			sel, err := s.asmWriteCandidates(t, cur.Assets, base.Assets)
-			if err != nil {
-				return err
-			}
-			asmCandidateCounters(c, sel)
-		}
 		asmCandidatesDroppedCounter(c, r) // candidates past the assets.json cap (owner decision Q-C on #386)
-		c["assets"], c["findings"] = int64(len(cur.Assets)), int64(len(cur.Findings))
+		c["assets"], c["findings"] = int64(len(proj.Assets)), int64(len(cur.Findings))
 		asmApplyTokens(ses.run.ID, c)
 		if cov.File != nil {
 			files["coverage.json"] = cov.File
 		}
-		files["summary.md"] = []byte(asmSummary(ses, status, stop, now, hasBase, r, c, asmClean(end.narrative, asmNarrativeMaxBytes), cov))
+		files["summary.md"] = []byte(asmSummary(ses, status, stop, now, hasBase, r, c, asmClean(end.narrative, asmNarrativeMaxBytes), cov) +
+			asmSummaryDivergence(diverged, stop))
 		for _, name := range []string{"assets.json", "findings.json", "changes.json", "coverage.json", "summary.md", "actions.log"} {
 			content, ok := files[name]
 			if !ok {
@@ -995,6 +1055,10 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 		return nil
 	})
 	var rf *asmRefusal
+	if errors.Is(err, errASMProjectionUnavailable) {
+		log.Printf("[asm] run=%d finalize: %v", ses.run.ID, err)
+		return nil, errASMProjectionUnavailable
+	}
 	if err != nil && !errors.As(err, &rf) {
 		return nil, errors.New("the run cannot be finished")
 	}
@@ -1002,6 +1066,66 @@ func (s *Server) asmFinalize(ctx context.Context, ses *asmSession, end asmEnd) (
 		return nil, err
 	}
 	return &out, nil
+}
+
+// errASMProjectionUnavailable is asmFinalize's error when the projection of the run's durable rows cannot be built: the
+// transaction is rolled back (no artifact, candidate, listing, counter or status of the run is stored). The runner then
+// fails the run with asmStopProjectionUnavailable, and its salvage writes no assets.json (asm_salvage.go).
+var errASMProjectionUnavailable = errors.New("the run's durable inventory cannot be read; the run cannot be finished")
+
+// asmStopProjectionUnavailable is the stop reason of a run failed because its projection could not be built.
+const asmStopProjectionUnavailable = "projection_unavailable"
+
+// asmStopFinalizeFailed is the stop reason of a run whose finalize failed for another reason (a listing or candidate
+// write, an artifact over its cap, the commit): its transaction was rolled back, so the run has no projected assets.json.
+const asmStopFinalizeFailed = "finalize_failed"
+
+// asmNoBufferAssets reports whether run must get no assets.json from its buffer: a run failed by its finalize, after the
+// producer switch (#386). The projection is the producer of assets.json; the finalize that would have written it did not
+// commit, and the buffer's copy is not stated in its place. Every other failed run (interrupted, agent error, a model or
+// window failure before the finalize) keeps the buffer's assets.json as before.
+func asmNoBufferAssets(run *db.ASMRun) bool {
+	return run.Status == db.ASMRunFailed && (run.StopReason == asmStopProjectionUnavailable || run.StopReason == asmStopFinalizeFailed)
+}
+
+// asmProjectionMissing lists what the buffer observed of an owned asset that the projection lacks: the asset itself, or
+// one of its open ports. The durable rows are written in the same unit as the buffer (asm_observe.go), so a gap means
+// a write that failed, timed out or came too late for the cut; it is never filled from the buffer (the projection
+// stays the producer), and the run is not complete. Candidates (stored at finalize) and listed literals (no asset on
+// either side) are not compared; neither are values (the projection's own rules, asmProjectionFields).
+func asmProjectionMissing(buffer, projected []asm.Asset) []string {
+	byKey := make(map[string]asm.Asset, len(projected))
+	for _, p := range projected {
+		byKey[p.Key()] = p
+	}
+	var out []string
+	for _, b := range buffer {
+		if b.Ownership != asm.OwnershipOwned {
+			continue
+		}
+		p, ok := byKey[b.Key()]
+		if !ok {
+			out = append(out, b.Key())
+			continue
+		}
+		for _, bp := range b.Ports {
+			if !slices.ContainsFunc(p.Ports, func(pp asm.Port) bool {
+				return pp.Port == bp.Port && strings.EqualFold(asmPortProto(pp), asmPortProto(bp))
+			}) {
+				out = append(out, b.Key()+" "+strconv.Itoa(bp.Port)+"/"+asmPortProto(bp))
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// asmPortProto is a port's transport, tcp when it is not set (a legacy entry).
+func asmPortProto(p asm.Port) string {
+	if p.Proto == "" {
+		return "tcp"
+	}
+	return strings.ToLower(p.Proto)
 }
 
 // asmSessionForRun builds the session of a run outside a tool call (the runner has no conversation context).
