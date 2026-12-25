@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: sandbox-required WebFetch and http tool reach in-scope domain targets again (Refs #658)
+
+- With `ARTEX_SANDBOX=required` (the default), the sandbox scope dialer passed the address it pinned to `TargetGuard`, which keyed its checked set by host name. Every directly dialled in-scope **domain** was therefore refused with `TARGET_POLICY_UNAVAILABLE` (the http tool showed `request failed: other`). Only IP literals worked. The guard now looks up the name the sandbox dialer pinned, and dials the sandbox's address only if it also checked that address for the same name and port. Both checks still apply, and a disagreement between them is refused. A proxy configured by name now matches as well. Unchanged: with capture on, required mode refuses the loopback recording proxy (#647).
+
 ### Changed: ASM `assets.json` and `changes.json` are written from the durable model (#386, Refs #393)
 
 - The producer switch of ADR 0022 C7. A finalized run's `assets.json` and `changes.json` are `asm.Diff` over the

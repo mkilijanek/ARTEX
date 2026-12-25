@@ -232,7 +232,7 @@ func SandboxScopeDialContext(label string, policy *sandbox.EgressPolicy, baseDia
 		}
 		pinned := net.JoinHostPort(ip.String(), strconv.Itoa(port))
 		if baseDial != nil {
-			return baseDial(ctx, network, pinned)
+			return baseDial(withSandboxDialName(ctx, host), network, pinned)
 		}
 		var d net.Dialer
 		return d.DialContext(ctx, network, pinned)
@@ -268,7 +268,7 @@ func sandboxScopeDialContext(baseDial func(ctx context.Context, network, addr st
 		}
 		pinnedAddr := net.JoinHostPort(pinnedIP.String(), strconv.Itoa(port))
 		if baseDial != nil {
-			return baseDial(ctx, network, pinnedAddr)
+			return baseDial(withSandboxDialName(ctx, host), network, pinnedAddr)
 		}
 		var d net.Dialer
 		return d.DialContext(ctx, network, pinnedAddr)

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -657,6 +658,19 @@ func (g *TargetGuard) DialContext(ctx context.Context, network, addr string) (co
 		return nil, fmt.Errorf("%s: cannot parse dial port: %w", TargetUnavailable, err)
 	}
 	key := db.NormalizeEgressHost(host) + ":" + strconv.FormatUint(port, 10)
+	// Behind a sandbox scope dialer addr is the address the sandbox egress policy pinned for
+	// a name. Look the NAME up (never the address) and dial that address only if this policy
+	// checked it for the same name: both layers must have approved it.
+	var sandboxIP netip.Addr
+	name, viaSandbox := ctx.Value(sandboxDialNameKey{}).(string)
+	if viaSandbox {
+		ip, perr := netip.ParseAddr(host)
+		if perr != nil {
+			return nil, fmt.Errorf("%s: the sandbox dialer passed a name, not its pinned address", TargetUnavailable)
+		}
+		sandboxIP = ip.WithZone("").Unmap()
+		key = db.NormalizeEgressHost(name) + ":" + strconv.FormatUint(port, 10)
+	}
 
 	st.mu.Lock()
 	ips, pinned := st.checked[key]
@@ -665,6 +679,12 @@ func (g *TargetGuard) DialContext(ctx context.Context, network, addr string) (co
 
 	switch {
 	case pinned:
+		if viaSandbox {
+			if !slices.Contains(ips, sandboxIP) {
+				return nil, fmt.Errorf("%s: the sandbox resolved the destination to an address the egress policy did not check", TargetUnavailable)
+			}
+			ips = []netip.Addr{sandboxIP}
+		}
 		if g.hasProxy && key != g.proxyKey {
 			st.logDirectRetry()
 		}
@@ -678,6 +698,17 @@ func (g *TargetGuard) DialContext(ctx context.Context, network, addr string) (co
 		return g.dialer.DialContext(ctx, network, addr)
 	}
 	return nil, fmt.Errorf("%s: refusing to dial an address the egress policy did not check", TargetUnavailable)
+}
+
+// sandboxDialNameKey carries, on the context of one dial, the name a sandbox scope dialer
+// resolved before it passed the pinned address on (see withSandboxDialName).
+type sandboxDialNameKey struct{}
+
+// withSandboxDialName records the name a sandbox scope dialer pinned, so that
+// TargetGuard.DialContext can match the pinned address against what it checked for that
+// name. The next dialer still receives the address, never the name.
+func withSandboxDialName(ctx context.Context, name string) context.Context {
+	return context.WithValue(ctx, sandboxDialNameKey{}, name)
 }
 
 func (st *fetchState) logDirectRetry() {
