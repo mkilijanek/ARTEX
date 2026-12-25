@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: pure ASM baseline-mode type and mode C cycle model (internal, not wired; Refs #340)
+
+- `asm/baseline_mode.go` (`BaselineMode` A/B/C, strict parse and JSON, availability gate with a typed conflict for
+  B and C) and `asm/cycle.go` (cycle states, cycle revision with canonical owned prefixes, bounds, item completion,
+  per-fact verdict with dedupe by evidence identity). No production code references them; no behaviour changes.
+
 ### Security: a host delete on Windows no longer selects a store directory through a path alias (Refs #558)
 
 - Host deletes map each host to a legacy directory under `<data>/traffic` and move it away:
