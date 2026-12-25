@@ -335,6 +335,11 @@ type Result struct {
 // never a removal, a pending removal, a resolution, coverage or a scope
 // change. Owned assets are never dropped or counted.
 //
+// TLS (#654): in a partial run (legacy rule included, so also a salvaged run)
+// and in any run with a coverage version, a baseline TLS value the current
+// asset lacks is carried, never a certificate change (see carryTLS). Only a
+// legacy complete run compares a missing TLS as "".
+//
 // The rules above are the legacy rule, applied exactly when
 // opts.CoverageVersion is 0. With a coverage version (ADR 0022 C1, C2, C4)
 // every removal and resolution also needs qualifying negative evidence for
