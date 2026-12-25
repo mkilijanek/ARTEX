@@ -924,26 +924,88 @@ source run of its imported observations, the sha256 of the `assets.json` that wa
 - **The import (`db.ImportASMLegacyHistory`, started by the server at every start for the schedules without a marker).**
   - *Once per schedule.* One transaction per schedule, under the schedule's inventory lock: the marker is re-read under the
     lock and written with the imported rows, so concurrent starts import a schedule once and a schedule with a marker is a
-    no-op. A failure (a database error, a refused artifact) rolls the schedule back, leaves no marker and no imported
-    row, is logged, and is retried at the next start; the other schedules go on.
-  - *Refused artifacts (owner decision of 2026-12-25 on #386, option B).* A legacy run the import reads whose
-    `assets.json` was cut at its cap (`asm_run_artifacts.truncated`) refuses the import of its schedule with
-    `db.ErrASMLegacyArtifactTruncated` (`reason=artifact_truncated`), and one that is not a valid `assets.json` with
-    `db.ErrASMLegacyArtifactInvalid` (`reason=artifact_invalid`). The log line names the schedule, the run and the
-    reason: `[asm] legacy import: schedule=<id> refused, ... run <run id>: asm legacy import refused: reason=...`.
-    Nothing of the schedule is imported, no marker is written, the runs, their artifacts and the baseline are not
-    touched, and every start refuses it again until the artifact is replaced or no longer stored; the next start then
-    imports it once. The stored artifact is the cut copy (the cut happens when it is stored), so a database backup
-    holds the same bytes and restoring one does not lift the refusal. The artifact retention of the schedule keeps
-    running while it is refused: once newer runs push the cut artifact (and the older legacy artifacts) out of
-    `retention_runs`, the run counts in `runs_without_artifact` and the import goes ahead without the pruned runs. A
-    schedule stays pending while it is refused (`SELECT s.id FROM asm_schedules s WHERE NOT EXISTS (SELECT 1 FROM
-    asm_legacy_imports i WHERE i.schedule_id = s.id)`). A refusal is not one of the documented bounds below: those,
-    candidates and single facts the inventory does not accept are counted, and the schedule is imported. A truncated
-    artifact of a run the import does not read (a durable or unfinished run, a run past the run bound or the
-    observation stop) does not refuse it. v0.8.9m skipped a truncated artifact and counted it in `runs_truncated`; a
-    schedule it already imported keeps its marker and is not imported again, and this release never counts a truncated
-    run.
+    no-op (its counts are reported, nothing is read or checked). A failure (a database error, a refused artifact) rolls
+    the schedule back, leaves no marker and no imported row, is logged, and is retried at the next start; the other
+    schedules go on.
+  - *Refused artifacts (owner decisions of 2026-12-25 on #386: option B, then A, B, C, Q1–Q4 of the #675 round).* A
+    legacy run the import reads refuses the import of its whole schedule when its `assets.json`
+    - was cut at its cap (`asm_run_artifacts.truncated`): `db.ErrASMLegacyArtifactTruncated`, `reason=artifact_truncated`.
+      The flag decides, even when the cut leaves valid JSON;
+    - is well-formed JSON that decodes as a list of assets but has a field this release does not know:
+      `db.ErrASMLegacyArtifactSchemaIncompatible`, `reason=artifact_schema_incompatible`. No field of `assets.json` was
+      removed or renamed up to v0.8.9m (the json tags of `asm/model.go` at every v0.8.xm tag are a subset of this
+      release's), so such a file comes from a build with another format, not from corruption;
+    - is empty or whitespace only, or anything else that is not a valid `assets.json` (a syntax error, a cut the store
+      did not flag, a value of the wrong type, trailing data): `db.ErrASMLegacyArtifactInvalid`,
+      `reason=artifact_invalid`. An explicit `[]` is a valid, empty artifact. The empty check is the importer's only:
+      `asm.ParseSnapshot` still reads empty input as an empty list.
+
+    The log line names the schedule, the run, the reason and what the retention keeps for the schedule, and never quotes
+    the artifact (no key, value or character; at most an offset and a field name of this release's model):
+    `[asm] legacy import: schedule=<id> refused, nothing imported, still pending (not imported), refused again at every
+    start; retention keeps the legacy artifacts it reads (<n> assets.json, <bytes> bytes); ...: asm legacy import:
+    schedule <id> run <run id>: asm legacy import refused: reason=...`. Nothing of the schedule is imported, no marker is
+    written, the runs, their artifacts and the baseline are not touched, and the schedule stays pending; it is never
+    reported or marked as imported. Every start refuses it again, with the same reason.
+  - *Preflight.* Before it takes the schedule's inventory lock or writes anything, the import walks its selection
+    without a transaction: for each run, newest first, the truncated flag, then the content, until the observation stop.
+    A refusal is found there, so a refused schedule costs reads only: it holds no lock, does not delay the live writes of
+    its schedule and does not starve the schedules after it in the 10-minute budget of a start. The transaction then
+    takes the lock, lists the runs again and repeats every check while it imports, so a change between the preflight and
+    the lock (an artifact cut or replaced, a run deleted) is refused or imported consistently.
+  - *Selection (only it is validated).* The runs the import reads: the legacy runs (below) up to the run bound, newest
+    first, until the observation stop. A truncated or invalid artifact of any other run (a durable or unfinished run, a
+    run past the run bound or the observation stop) does not refuse the import, and the documented bounds, candidates
+    and single facts the inventory does not accept are counted, not refused: an intentional limit is not corruption.
+  - *Retention while the import is pending.* `db.PruneASMArtifacts` (after every run) does not delete the `assets.json`
+    of the newest 500 legacy runs (`db.DefaultASMLegacyImportLimits.MaxRuns`, the run bound of the import) of a schedule
+    without a marker, the baseline's are kept as before, and every other artifact (`findings.json`, `actions.log`, ...
+    of those runs, every artifact of the durable runs and of the other schedules) follows `retention_runs`. Every run
+    this release starts has a coverage marker and is never legacy, so the kept set does not grow with new runs; it is
+    released (pruned at the next run) once the schedule has its marker. The marker is read in the statement that
+    deletes, and the import writes it in its own transaction, so no interleaving deletes an artifact the import still
+    reads; automatic pruning therefore never turns a refused import into an import that succeeds without the pruned
+    history. After a prune that kept artifacts past `retention_runs` the server logs `[asm] retention: schedule=<id> keeps
+    <n> legacy assets.json (<bytes> bytes) past retention_runs=<n>: its legacy import is pending ...`. The storage held
+    per pending schedule:
+
+    ```sql
+    SELECT count(*), COALESCE(sum(a.size), 0) FROM asm_run_artifacts a JOIN asm_runs r ON r.id = a.run_id
+    WHERE r.schedule_id = <id> AND a.name = 'assets.json'
+      AND NOT EXISTS (SELECT 1 FROM asm_legacy_imports i WHERE i.schedule_id = r.schedule_id)
+      AND NOT EXISTS (SELECT 1 FROM asm_run_coverage_totals t WHERE t.run_id = r.id);
+    ```
+
+    (an upper bound of the kept set; the exact set is `db.ASMLegacyImportProtection`, also excluding runs with a
+    durable observation and capped at 500 runs). There is no API, metric or schema field for it in v0.9.0m (feature
+    freeze): the log lines and these queries are the operator's view.
+  - *Operator recovery procedure for a refused schedule.*
+    1. Find it: the `refused` log line of each start (schedule, run, reason), and the pending schedules:
+       `SELECT s.id, s.name FROM asm_schedules s WHERE NOT EXISTS (SELECT 1 FROM asm_legacy_imports i WHERE i.schedule_id
+       = s.id)`. A schedule in this list has not been imported, whatever else it shows.
+    2. Leave it pending. The schedule keeps running normally; its new runs are durable and unaffected; only its legacy
+       history is missing from the durable model until it is imported. The retention keeps what the import reads
+       (above), so waiting loses nothing; check the storage it holds with the query above.
+    3. Do **not** restore a database backup to lift it: the artifact is cut (or malformed) as it was stored, so every
+       backup holds the same bytes (compare `asm_run_artifacts.sha256`). Do **not** delete the run or its
+       `assets.json`, or the schedule: deleting the run deletes its history (and its observations through `5015`), and
+       removing the artifact makes the next start import the schedule without that run, which is exactly the silent
+       loss the refusal prevents. There is no API that replaces the artifact of a finished run.
+    4. Report it on #386 with the schedule id, the run id and the reason. For `artifact_schema_incompatible`, also the
+       version that wrote the run (the file has a field this release does not know).
+    5. Once a replacement artifact is stored for the run (no such path ships in v0.9.0m), the next start imports the
+       schedule exactly once.
+  - *Open: permanently truncated originals.* A cut `assets.json` cannot be recovered from the database or its backups.
+    What happens to such a schedule (for example an explicit, audited operator action that imports it without the cut
+    run, or one that records a disposition) is an open owner decision on #386; v0.9.0m keeps it pending and its legacy
+    artifacts kept, and deletes no history.
+  - *Schedules v0.8.9m already imported (decision Q1).* v0.8.9m skipped a truncated artifact, counted it in
+    `runs_truncated` and imported the rest of the schedule. Those markers and imported rows are kept as they are: the
+    schedule is not imported again, nothing is deleted, and its legacy artifacts follow the normal retention (it has a
+    marker). The skipped runs' history is not in the durable model. Find them with
+    `SELECT schedule_id, (counts->>'runs_truncated')::int AS runs_truncated, completed_at FROM asm_legacy_imports WHERE
+    (counts->>'runs_truncated')::int > 0`. This release never counts a truncated run (it refuses instead), so a
+    non-zero value always comes from v0.8.9m.
   - *Legacy runs only.* Runs with a coverage marker or with an observation of another source (the durable path), runs
     that have not ended and runs without an `assets.json` are skipped and counted.
   - *Nothing manufactured.* An entry is an observation of its run only when the run's diff stamped it (`missed_runs` 0
@@ -962,8 +1024,9 @@ source run of its imported observations, the sha256 of the `assets.json` that wa
   - *Lock.* The import of a schedule holds its inventory lock for the whole transaction (measured: about 30 s per 10000
     observations on a loaded local PostgreSQL 16, so up to about a minute at the bound). A live observation write of the
     same schedule waits; one that waits longer than 5 s (`asmWriteTimeout`) is counted in the run's
-    `observation_write_failures`. This happens once per schedule, at the first start after the upgrade, unless its import
-    fails or is refused: a schedule left pending repeats the import, and the hold of the lock, at every start.
+    `observation_write_failures`. This happens once per schedule, at the first start after the upgrade, or again at a
+    later start when that import failed for another reason (a database error, an interrupted start). A refused schedule
+    never takes the lock: its preflight refuses it first.
 - **Cascade.** Deleting a run deletes its provenance row (and, through `5015`, its observations); deleting a schedule
   deletes its marker and provenance.
 - **Drop recipe (destructive for the markers and provenance only).** `db/testdata/upgrade/rollback-drop-5020.sql` acts
