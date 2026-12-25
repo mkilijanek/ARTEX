@@ -44,7 +44,7 @@ func (t *Traffic) RecordExternal(e ExternalExchange) error {
 	}
 
 	host := u.Hostname()
-	reqHead := sanitizeRequestHead(fmt.Sprintf("%s %s %s\n%s", method, u.RequestURI(), "HTTP/1.1", headerLines(toHeaderMap(e.RequestHeaders))))
+	reqHead := sanitizeRequestHead(fmt.Sprintf("%s %s %s\n%s", method, u.RequestURI(), "HTTP/1.1", headerLines(toHeaderMap(singleLineHeaders(e.RequestHeaders)))))
 	respHead := fmt.Sprintf("HTTP %d\n%s", status, headerLines(toHeaderMap(e.ResponseHeaders)))
 	respCT := e.ResponseHeaders["content-type"]
 
@@ -113,6 +113,22 @@ VALUES(?,?,?,?,?,?,?)`,
 		return fmt.Errorf("committing: %w", err)
 	}
 	return nil
+}
+
+// singleLineHeaders drops ingested request headers whose name or value holds a
+// CR or LF. Browsers never send one, and a line break would let a value end the
+// stored head early: sanitizeRequestHead keeps whatever follows the first blank
+// line as a legacy body, so a proxy credential behind it would be stored and
+// indexed (#656).
+func singleLineHeaders(flat map[string]string) map[string]string {
+	out := make(map[string]string, len(flat))
+	for k, v := range flat {
+		if strings.ContainsAny(k, "\r\n") || strings.ContainsAny(v, "\r\n") {
+			continue
+		}
+		out[k] = v
+	}
+	return out
 }
 
 func toHeaderMap(flat map[string]string) map[string][]string {

@@ -191,3 +191,166 @@ func TestRecordingProxyRawHeaderVariants(t *testing.T) {
 	}
 	assertExportsClean(t, tr, "127.0.0.1", ids)
 }
+
+// upstreamProxyLog is a synthetic upstream HTTP proxy: it records the headers of
+// every CONNECT and absolute-form request it gets, then tunnels or forwards.
+type upstreamProxyLog struct {
+	mu   sync.Mutex
+	seen []string
+}
+
+func (u *upstreamProxyLog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s\n", r.Method, r.RequestURI)
+	for k, vs := range r.Header {
+		for _, v := range vs {
+			fmt.Fprintf(&b, "%s: %s\n", k, v)
+		}
+	}
+	u.mu.Lock()
+	u.seen = append(u.seen, b.String())
+	u.mu.Unlock()
+	if r.Method == http.MethodConnect {
+		dst, err := net.DialTimeout("tcp", r.Host, 5*time.Second)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		src, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			dst.Close()
+			return
+		}
+		_, _ = io.WriteString(src, "HTTP/1.1 200 Connection established\r\n\r\n")
+		go func() { _, _ = io.Copy(dst, rw); dst.Close() }()
+		_, _ = io.Copy(src, dst)
+		src.Close()
+		return
+	}
+	out, err := http.NewRequest(r.Method, r.URL.String(), r.Body)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	out.Header = r.Header.Clone()
+	out.Header.Del("Proxy-Authorization")
+	resp, err := http.DefaultTransport.RoundTrip(out)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
+}
+
+// TestRecordingProxyUpstreamProxyGetsOnlyOperatorCredential covers the
+// go-mitmproxy upstream-proxy feature (SetUpstreamProxy): the upstream proxy
+// must see the operator's credential from the configured URL and never the
+// client's, the target must see neither, and the store must hold neither.
+func TestRecordingProxyUpstreamProxyGetsOnlyOperatorCredential(t *testing.T) {
+	const opCred = "b3A6b3BzZWNyZXQ=" // base64("op:opsecret"), synthetic
+	var log wireLog
+	plain := httptest.NewServer(http.HandlerFunc(log.handler))
+	defer plain.Close()
+	secure := httptest.NewTLSServer(http.HandlerFunc(log.handler))
+	defer secure.Close()
+	up := &upstreamProxyLog{}
+	upSrv := httptest.NewServer(up)
+	defer upSrv.Close()
+
+	tr, addr := startRecordingProxy(t)
+	if err := tr.SetUpstreamProxy("http://op:opsecret@" + strings.TrimPrefix(upSrv.URL, "http://")); err != nil {
+		t.Fatal(err)
+	}
+	pu, err := url.Parse("http://" + synthProxyUser + ":" + synthProxyPass + "@" + addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: &http.Transport{
+		Proxy:             http.ProxyURL(pu),
+		TLSClientConfig:   &tls.Config{RootCAs: proxyCAPool(t, tr), MinVersion: tls.VersionTLS12},
+		DisableKeepAlives: true,
+	}, Timeout: 10 * time.Second}
+	for _, u := range []string{
+		plain.URL + "/up-plain",
+		strings.Replace(secure.URL, "127.0.0.1", "localhost", 1) + "/up-tls",
+	} {
+		req, err := http.NewRequest(http.MethodGet, u, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Proxy-Authorization", synthProxyAuth)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", u, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status %d", u, resp.StatusCode)
+		}
+	}
+	up.mu.Lock()
+	seenUp := strings.Join(up.seen, "\n")
+	up.mu.Unlock()
+	if strings.Contains(seenUp, synthProxyCred) {
+		t.Errorf("upstream proxy saw the client's proxy credential:\n%s", seenUp)
+	}
+	if !strings.Contains(seenUp, opCred) {
+		t.Errorf("upstream proxy never saw the operator credential (was it used?):\n%s", seenUp)
+	}
+	for _, p := range []string{"/up-plain", "/up-tls"} {
+		seen, _, ok := log.get(p)
+		if !ok {
+			t.Fatalf("target never received %s", p)
+		}
+		if strings.Contains(seen, synthProxyCred) || strings.Contains(seen, opCred) || strings.Contains(strings.ToLower(seen), "proxy-authorization") {
+			t.Errorf("%s: target saw a proxy credential:\n%s", p, seen)
+		}
+	}
+	heads := storedReqHeads(t, tr)
+	if len(heads) != 2 {
+		t.Fatalf("recorded %d exchanges, want 2", len(heads))
+	}
+	var ids []string
+	for id, head := range heads {
+		ids = append(ids, id)
+		assertHeadClean(t, "req_head "+id, head)
+		if strings.Contains(head, opCred) {
+			t.Errorf("req_head %s holds the operator credential:\n%s", id, head)
+		}
+	}
+	assertExportsClean(t, tr, "127.0.0.1", ids)
+}
+
+// TestRecordExternalRejectsHeaderLineInjection covers an extension header
+// value carrying a line break: "\n\n" would end the stored head early, and
+// sanitizeRequestHead keeps everything after the first blank line as a legacy
+// body, so a proxy credential smuggled behind it would be stored and indexed.
+// Browsers never send CR or LF in a header, so such a header is dropped.
+func TestRecordExternalRejectsHeaderLineInjection(t *testing.T) {
+	tr, _ := openTraffic(t)
+	err := tr.RecordExternal(ExternalExchange{
+		Method: "GET",
+		URL:    "https://ext.example.com/inject",
+		Status: 200,
+		RequestHeaders: map[string]string{
+			"x-a":                            "v\n\nproxy-authorization: " + synthProxyAuth,
+			"x-b\r\n\r\nproxy-authorization": synthProxyAuth,
+			"authorization":                  "Bearer synthetic-end-to-end-token",
+		},
+		ResponseHeaders: map[string]string{"content-type": "text/plain"},
+		ResponseBody:    "ok",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := onlyExchangeID(t, tr)
+	head := storedReqHeads(t, tr)[id]
+	assertHeadClean(t, "external req_head", head)
+	if !strings.Contains(head, "authorization: Bearer synthetic-end-to-end-token\n") {
+		t.Errorf("external req_head lost the end-to-end Authorization:\n%s", head)
+	}
+	assertExportsClean(t, tr, "ext.example.com", []string{id})
+}
