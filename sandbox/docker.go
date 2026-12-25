@@ -832,9 +832,10 @@ func (b *DockerBackend) killWorkerByProcScan(ctx context.Context, workerID strin
 	}
 	_, copyErr := io.Copy(io.Discard, sresp.Body)
 	sresp.Body.Close()
-	if err := errors.Join(copyErr, kctx.Err()); err != nil {
-		// The stream was cut (usually by the deadline): the scan may still be running.
-		return fmt.Errorf("kill-uid stream: %w", err)
+	if copyErr != nil {
+		// The stream was cut (usually by the deadline): the scan may still be running. A
+		// stream that ended cleanly is judged by the inspect below, even if ctx ends later.
+		return fmt.Errorf("kill-uid stream: %w", copyErr)
 	}
 
 	// Success needs proof that the scan finished with exit 0. A running exec reports
