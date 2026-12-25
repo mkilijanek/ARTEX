@@ -9,10 +9,14 @@
 #      /t/bin/pip-compile --generate-hashes --strip-extras --allow-unsafe \
 #      --no-header -o requirements.txt requirements.in && /t/bin/pip-audit -r requirements.txt --require-hashes --disable-pip'
 #
-# Not listed: Pillow (open advisory without a fixed release at the time of review), beautifulsoup4 (its
-# dependency soupsieve has advisories fixed only in releases that need Python >= 3.11.5; the worker has 3.11.2;
-# lxml.html parses HTML), paramiko (LGPL-2.1, pulls
-# bcrypt and PyNaCl), gmpy2 (LGPL-3.0), pyzbar (needs the zbar C library), six (no request beyond one report).
+# The set (31 packages with socksio and the dependencies) was approved for the panel and the worker by the owner on
+# issue 574 (2026-12-25). Versions, licenses, profiles and measured sizes: docs/SANDBOX.md.
+#
+# Not listed: beautifulsoup4 is deferred until a supported worker Python/base upgrade (its dependency soupsieve has
+# advisories fixed only in releases that need Python >= 3.11.5; the worker has 3.11.2; lxml.html parses HTML).
+# Excluded until their concerns are resolved: Pillow (open advisory without a fixed release at the time of review),
+# paramiko (LGPL-2.1, pulls bcrypt and PyNaCl), gmpy2 (LGPL-3.0), pyzbar (needs the zbar C library), six (no request
+# beyond one report).
 requests
 httpx
 # httpx needs socksio to build a client when ALL_PROXY is socks5h, as it is in every worker container

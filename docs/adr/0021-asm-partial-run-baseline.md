@@ -87,6 +87,14 @@ Mode B accumulates reliable knowledge across nights. It does not manufacture com
 - **Destructive changes.** As in mode A, only a complete run may remove an asset or resolve a finding, and only once the
   threshold is reached by qualifying misses. Qualifying misses recorded by partial runs count towards that threshold;
   a partial run itself never performs the removal or resolution.
+- **Runs that never feed the rolling baseline (constraint carried from ADR 0022, review B1; no new decision).** A
+  run that ends `observation_missing` (its durable rows lack an observation it made) or `projection_divergence` (its
+  projection keeps a value the run later observed otherwise) contributes nothing to the rolling baseline: no fact,
+  no positive observation, no miss. ADR 0022 section 2.4 states that such a run is never a baseline; mode B must not
+  merge its projection either. The same holds for any other outcome that the ADR 0022 truth table (C1) and its
+  section 2.4 treat as having no usable durable record (a failed run, `projection_unavailable`, `finalize_failed`):
+  mode B merges only what a run's coverage qualifies, never the facts of a run whose durable record is known to be
+  incomplete or divergent.
 
 ### 2.4 Mode C: resume across nights
 

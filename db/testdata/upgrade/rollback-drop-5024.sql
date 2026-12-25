@@ -9,8 +9,8 @@
 -- revisions that carried declarations keep their ledger rows and digests, so importing the same document again is a
 -- replay that restores nothing; after the next start their operations read as unknown responses, never reconstructed,
 -- until a new revision of the source is stored. No schedule, run, asset, endpoint, task or finding changes.
--- Order of the recipes on a database this release started: rollback-drop-5025.sql first (this file refuses while 5025 is
--- recorded), then this file, then rollback-drop-5023.sql, then
+-- Order of the recipes on a database this release started: rollback-drop-5026.sql first, then rollback-drop-5025.sql (this file
+-- refuses while 5026 or 5025 is recorded), then this file, then rollback-drop-5023.sql, then
 -- rollback-drop-5022.sql, then rollback-drop-5021.sql, then rollback-drop-5020.sql, then
 -- rollback-drop-5019.sql, then rollback-drop-5018.sql, then rollback-drop-5017.sql, then rollback-drop-5016.sql, then
 -- rollback-drop-5015.sql, then rollback-drop-5014.sql, then rollback-drop-5013.sql, then rollback-drop-5012.sql, then

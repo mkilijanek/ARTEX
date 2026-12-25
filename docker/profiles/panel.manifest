@@ -70,7 +70,7 @@ present cmd java
 # bbot's own packages live in its venv only; the image python3 must not import them (wrong-venv check)
 excluded py bbot
 
-# ---- python3 (3.12, the image Python): the standard library only
+# ---- python3 (3.12, the image Python): the standard library; the third-party libraries of issue 574 are listed further down
 supported py json
 supported py ssl
 supported py hashlib
@@ -91,13 +91,16 @@ supported node playwright
 unavailable node playwright-core
 unavailable py playwright
 
-# ---- unavailable: utilities reported missing in issue 573 and not added: getfacl (one report), tesseract and
-# the JDK (javac, javap) are heavy and need a profile decision of their own; ssh in the panel was not requested
+# ---- excluded by the owner decision on issue 573 (2026-12-25): the JDK (javac, javap) and tesseract are not part of
+# the base profiles; a dedicated profile for them is tracked under issue 127
+excluded cmd tesseract
+excluded cmd javac
+excluded cmd javap
+
+# ---- unavailable: utilities reported missing in issue 573 with no decision to add them: getfacl (one report);
+# ssh in the panel was not requested
 unavailable cmd ssh
 unavailable cmd getfacl
-unavailable cmd tesseract
-unavailable cmd javac
-unavailable cmd javap
 
 # ---- supported: third-party Python libraries for agent scripts (issue 574; docker/python-libs/requirements.txt)
 supported py requests
@@ -114,15 +117,20 @@ supported py cryptography
 supported py yaml
 supported py brotli
 
-# ---- unavailable: third-party Python libraries from issue 574 not shipped: PIL (open advisory, no fixed release), bs4
-# (soupsieve advisories fixed only for Python >= 3.11.5),
-# paramiko and gmpy2 (LGPL), pyzbar (needs the zbar C library), six (one report)
-unavailable py PIL
-unavailable py bs4
-unavailable py paramiko
-unavailable py six
-unavailable py gmpy2
-unavailable py pyzbar
+# socksio is in the lock for httpx (a client under the socks5h ALL_PROXY of the worker), not a library of its own
+present py socksio
+
+# ---- excluded by the owner decision on issue 574 (2026-12-25):
+# bs4 is deferred until a supported worker Python/base upgrade (its dependency soupsieve has advisories fixed only for
+# Python >= 3.11.5; the worker has 3.11.2). PIL (open advisory, no fixed release), paramiko and gmpy2 (LGPL), pyzbar
+# (needs the zbar C library) and six (one report) stay out until those concerns are resolved.
+excluded py bs4
+excluded py soupsieve
+excluded py PIL
+excluded py paramiko
+excluded py six
+excluded py gmpy2
+excluded py pyzbar
 
 # ---- prohibited: no privilege elevation in any profile
 prohibited cmd sudo
