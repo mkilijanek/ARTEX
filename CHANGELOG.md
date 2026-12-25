@@ -10,6 +10,20 @@ All notable changes to this project are documented in this file. The format is b
 - Refusals at connection time and on redirect hops are now typed (`*agent.TargetError`, `errors.Is(err, agent.ErrPolicyRefused)`) and reach WebFetch and the http tool as their code instead of `request failed: other`: `TARGET_SANDBOX_MISMATCH` when the sandbox pinned a name to an address the target policy did not check for that name, `SANDBOX_EGRESS_DENIED` when the task's sandbox scope refuses a connection or redirect hop (fixed reason, no host or address), and the existing `TARGET_*` codes for the target policy and the control-plane denylist. Each redirect hop is decided by both layers for its own name; an approval for one name never authorises another.
 - WebFetch now runs the sandbox scope check on every redirect hop's URL as the http tool does. Through a WebFetch or environment proxy the sandbox dialer only sees the proxy, so a redirect hop outside the task scope used to be fetched through the proxy with the target policy's approval alone. The initial-URL sandbox refusal of both tools is now `SANDBOX_EGRESS_DENIED` with a fixed reason too (it used to forward the sandbox's text, which can name resolved addresses).
 
+### Fixed: ASM no longer reports a TLS value the run did not observe as a certificate change (Refs #654)
+
+- In a partial run or a run with a coverage version, a baseline TLS value that the current run lacks is now carried into
+  `assets.json` and produces no `certificate_changes` entry. This covers the whole `tls` (TLS probe not run, failed,
+  timed out, interrupted) or a single empty `fingerprint`, `issuer` or `not_after`. It used to produce false `X -> ""`
+  entries, then `"" -> X` entries on the next run that observed the same certificate. With a coverage version the
+  carried value is listed in `changes.json` `unverified` with the new kind `tls`, reason `not_capable` (ADR 0022 C1: no
+  check can establish a TLS value absent). A different certificate that the run observed is still a change. A legacy
+  complete run keeps the legacy rule. A legacy partial run, such as a salvaged interrupted run, now carries the value too.
+- The carry ends only when the asset is removed, or when, in a run with a coverage version, a qualifying `port_scan`
+  closed every port of the asset and the run observed no other port (owner decision Q2 on #654). The closure is listed
+  in `closed_ports`, with no certificate change to an empty value. ADR 0022 section 2.4 records this narrow TLS-only
+  exception.
+
 ### Security: a host delete on Windows no longer selects a store directory through a path alias (Refs #558)
 
 - Host deletes map each host to a legacy directory under `<data>/traffic` and move it away:
