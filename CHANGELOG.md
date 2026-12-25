@@ -7,7 +7,7 @@ All notable changes to this project are documented in this file. The format is b
 ### Added: a hash-locked set of Python libraries for agent scripts in the panel and worker images (Refs #574)
 
 - `docker/python-libs/requirements.txt` pins requests, httpx, aiohttp, websockets, websocket-client, PySocks, lxml,
-  dnspython, PyJWT, pycryptodome, cryptography, PyYAML and brotli with their 17 dependencies (30 packages, every file
+  dnspython, PyJWT, pycryptodome, cryptography, PyYAML and brotli with socksio (httpx under a SOCKS proxy) and 17 dependencies (31 packages, every file
   by sha256; pip-audit clean at lock time). Both images install it at build time with `pip --require-hashes
   --only-binary=:all: --no-deps` into `/opt/artex-pylibs`, which the image python3 finds through a `.pth` file; the
   worker builds it in a separate stage, so it still has no pip. bbot's venv is not affected. Nothing is installed at
