@@ -60,7 +60,13 @@ if [ "${CP_CLEAN:-}" != 1 ]; then
       exec env -i "${envs[@]}" HOME=/home/artex-tool USER=artex-tool LOGNAME=artex-tool PATH="$TOOL_PATH" \
         TMPDIR=/tmp CP_CLEAN=1 ARTEX_PROFILE_IMAGE="${ARTEX_PROFILE_IMAGE:-unknown}" bash "$0" "$PROFILE" ;;
     worker)
+      # The proxy variables have the schemes and ports of sandbox/docker.go; the host does not exist (the check
+      # runs without a network), which is enough for tools that read them at start-up.
       exec env -i PATH="$TOOL_PATH" HOME=/home/exec LANG=C.UTF-8 TERM=xterm \
+        HTTP_PROXY=http://artex-egress-check:3128 HTTPS_PROXY=http://artex-egress-check:3128 \
+        ALL_PROXY=socks5h://artex-egress-check:1080 NO_PROXY=localhost,127.0.0.1 \
+        http_proxy=http://artex-egress-check:3128 https_proxy=http://artex-egress-check:3128 \
+        all_proxy=socks5h://artex-egress-check:1080 no_proxy=localhost,127.0.0.1 \
         CP_CLEAN=1 ARTEX_PROFILE_IMAGE="${ARTEX_PROFILE_IMAGE:-unknown}" bash "$0" "$PROFILE" ;;
   esac
 fi
