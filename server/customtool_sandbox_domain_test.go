@@ -97,8 +97,8 @@ func TestSandboxHTTPToolDomainSandboxAnswerNotCheckedIsRefused(t *testing.T) {
 		map[string][]string{domainTarget: {"127.0.0.1"}},
 		map[string][]string{domainTarget: {"127.0.0.2"}},
 		map[string]any{"method": "GET", "url": "http://" + domainTarget + ":" + port + "/ok"})
-	if !isErr {
-		t.Fatalf("a dial to an address the target policy did not check succeeded: %q", text)
+	if !isErr || !strings.HasPrefix(text, agent.TargetSandboxMismatch+": ") {
+		t.Fatalf("a dial to an address the target policy did not check was not refused with %s: %q", agent.TargetSandboxMismatch, text)
 	}
 	if checkedHits.Load() != 0 || otherHits.Load() != 0 {
 		t.Fatalf("hits checked=%d unchecked=%d, want 0/0", checkedHits.Load(), otherHits.Load())

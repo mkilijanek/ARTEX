@@ -112,8 +112,8 @@ func TestSandboxHTTPToolRefusesRedirectOutOfScope(t *testing.T) {
 	ctx := sandboxCtx(nil, []string{"127.0.0.1/32"})
 
 	res := runHTTPSpec(t, ctx, map[string]any{"method": "GET", "url": inScope.URL + "/start"})
-	// the http tool reports a generic failure; the hit counters below prove no request left
-	if !res.IsError {
+	// a typed refusal of the sandbox layer (#658), not a generic transport failure
+	if !res.IsError || !strings.HasPrefix(res.Flatten(), agent.SandboxEgressDenied+": ") {
 		t.Fatalf("out-of-scope redirect not refused: isError=%v text=%q", res.IsError, res.Flatten())
 	}
 	if n := inHits.Load(); n != 1 {
@@ -133,8 +133,8 @@ func TestSandboxHTTPToolRefusesOutOfScopeProxy(t *testing.T) {
 	ctx := sandboxCtx(nil, []string{"127.0.0.1/32"})
 
 	res := runHTTPSpec(t, ctx, map[string]any{"method": "GET", "url": target.URL + "/", "proxy": proxy.URL})
-	// the http tool reports a generic failure; the hit counters below prove no request left
-	if !res.IsError {
+	// a typed refusal of the sandbox layer at dial time (#658), not a generic transport failure
+	if !res.IsError || !strings.HasPrefix(res.Flatten(), agent.SandboxEgressDenied+": ") {
 		t.Fatalf("out-of-scope proxy not refused: isError=%v text=%q", res.IsError, res.Flatten())
 	}
 	if n := proxyHits.Load(); n != 0 {

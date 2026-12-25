@@ -228,7 +228,7 @@ func SandboxScopeDialContext(label string, policy *sandbox.EgressPolicy, baseDia
 		}
 		ip, err := policy.ResolveAndCheck(ctx, host)
 		if err != nil {
-			return nil, fmt.Errorf("sandbox %s blocked: %w", label, err)
+			return nil, SandboxRefusal(0) // typed; the sandbox's text names hosts and addresses
 		}
 		pinned := net.JoinHostPort(ip.String(), strconv.Itoa(port))
 		if baseDial != nil {
@@ -264,7 +264,7 @@ func sandboxScopeDialContext(baseDial func(ctx context.Context, network, addr st
 		}
 		pinnedIP, err := SandboxEgressPolicy(ctx).ResolveAndCheck(ctx, host)
 		if err != nil {
-			return nil, fmt.Errorf("sandbox WebFetch blocked: %w", err)
+			return nil, SandboxRefusal(0) // typed; the sandbox's text names hosts and addresses
 		}
 		pinnedAddr := net.JoinHostPort(pinnedIP.String(), strconv.Itoa(port))
 		if baseDial != nil {

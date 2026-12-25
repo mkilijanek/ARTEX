@@ -39,6 +39,24 @@ const (
 	TargetUnavailable  = "TARGET_POLICY_UNAVAILABLE"
 	TargetUnresolved   = "TARGET_UNRESOLVED" // the name does not resolve locally and no remote-resolving proxy is configured
 	TargetInvalid      = "TARGET_INVALID"    // the host, port or scheme cannot be read: refused, never guessed
+	// TargetSandboxMismatch: in ARTEX_SANDBOX=required mode the sandbox egress policy pinned
+	// the destination name to an address this policy did not check for that same name and
+	// port. Neither layer's approval is reused for the other's answer: the dial is refused.
+	TargetSandboxMismatch = "TARGET_SANDBOX_MISMATCH"
+	// SandboxEgressDenied: the task's sandbox egress scope refused a connection or a redirect
+	// hop (ARTEX_SANDBOX=required). The reason is fixed; the sandbox's own text names hosts
+	// and resolved addresses and stays out of the tool result.
+	SandboxEgressDenied = "SANDBOX_EGRESS_DENIED"
+)
+
+// ErrPolicyRefused matches every *TargetError with errors.Is: a refusal by the egress target
+// policy or the sandbox egress scope, as opposed to a transport failure.
+var ErrPolicyRefused = errors.New("egress policy refusal")
+
+// Fixed reasons of the dial-time refusals.
+const (
+	reasonSandboxScope    = "the task's sandbox egress scope does not allow this destination"
+	reasonSandboxMismatch = "the sandbox resolved the destination to an address the egress policy did not check for that name"
 )
 
 const maxRedirectHops = 10 // net/http's default cap, re-implemented in CheckRedirect
@@ -94,8 +112,10 @@ func currentTargetPolicy() targetPolicy {
 }
 
 // TargetError is a policy refusal. Code is one of db.EgressBlocked, db.EgressNotAllowed,
-// TargetControlPlane, TargetUnavailable, TargetUnresolved or TargetInvalid. Its text carries the code and a reason, never
-// the operator's rule list.
+// TargetControlPlane, TargetUnavailable, TargetUnresolved, TargetInvalid, TargetSandboxMismatch
+// or SandboxEgressDenied. Its text carries the code and a reason, never the operator's rule
+// list. Check, CheckRedirect and DialContext return it, so it survives net/http's
+// *url.Error and *net.OpError wrapping: use errors.As, or errors.Is with ErrPolicyRefused.
 type TargetError struct {
 	Code   string
 	Reason string
@@ -107,6 +127,22 @@ func (e *TargetError) Error() string {
 		return fmt.Sprintf("%s: %s (redirect hop %d)", e.Code, e.Reason, e.Hop)
 	}
 	return e.Code + ": " + e.Reason
+}
+
+// Is reports ErrPolicyRefused: every TargetError is a policy refusal.
+func (e *TargetError) Is(target error) bool { return target == ErrPolicyRefused }
+
+// SandboxRefusal is the typed refusal of the sandbox egress scope (SandboxEgressDenied) for
+// one hop. The sandbox's detail is not carried: it names hosts and resolved addresses.
+func SandboxRefusal(hop int) *TargetError {
+	log.Printf("[webfetch-policy] decision=%s hop=%d", SandboxEgressDenied, hop)
+	return &TargetError{Code: SandboxEgressDenied, Reason: reasonSandboxScope, Hop: hop}
+}
+
+// dialRefusal is a refusal at dial time; the dial does not know its redirect hop.
+func dialRefusal(code, reason string) error {
+	log.Printf("[webfetch-policy] decision=%s stage=dial", code)
+	return &TargetError{Code: code, Reason: reason}
 }
 
 // ---------- control-plane denylist ----------
@@ -642,20 +678,20 @@ func (g *TargetGuard) DialContext(ctx context.Context, network, addr string) (co
 	// The transport dials on its own goroutine, where a panic would end the process.
 	defer func() {
 		if r := recover(); r != nil {
-			conn, err = nil, fmt.Errorf("%s: dial hook failed: %v", TargetUnavailable, r)
+			conn, err = nil, dialRefusal(TargetUnavailable, "dial hook failed")
 		}
 	}()
 	st := stateFrom(ctx)
 	if st == nil {
-		return nil, fmt.Errorf("%s: dial without policy state", TargetUnavailable)
+		return nil, dialRefusal(TargetUnavailable, "dial without policy state")
 	}
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
-		return nil, fmt.Errorf("%s: cannot parse dial address: %w", TargetUnavailable, err)
+		return nil, dialRefusal(TargetUnavailable, "cannot parse dial address")
 	}
 	port, err := strconv.ParseUint(portStr, 10, 16)
 	if err != nil {
-		return nil, fmt.Errorf("%s: cannot parse dial port: %w", TargetUnavailable, err)
+		return nil, dialRefusal(TargetUnavailable, "cannot parse dial port")
 	}
 	key := db.NormalizeEgressHost(host) + ":" + strconv.FormatUint(port, 10)
 	// Behind a sandbox scope dialer addr is the address the sandbox egress policy pinned for
@@ -666,7 +702,7 @@ func (g *TargetGuard) DialContext(ctx context.Context, network, addr string) (co
 	if viaSandbox {
 		ip, perr := netip.ParseAddr(host)
 		if perr != nil {
-			return nil, fmt.Errorf("%s: the sandbox dialer passed a name, not its pinned address", TargetUnavailable)
+			return nil, dialRefusal(TargetUnavailable, "the sandbox dialer passed a name, not its pinned address")
 		}
 		sandboxIP = ip.WithZone("").Unmap()
 		key = db.NormalizeEgressHost(name) + ":" + strconv.FormatUint(port, 10)
@@ -681,7 +717,7 @@ func (g *TargetGuard) DialContext(ctx context.Context, network, addr string) (co
 	case pinned:
 		if viaSandbox {
 			if !slices.Contains(ips, sandboxIP) {
-				return nil, fmt.Errorf("%s: the sandbox resolved the destination to an address the egress policy did not check", TargetUnavailable)
+				return nil, dialRefusal(TargetSandboxMismatch, reasonSandboxMismatch)
 			}
 			ips = []netip.Addr{sandboxIP}
 		}
@@ -697,7 +733,7 @@ func (g *TargetGuard) DialContext(ctx context.Context, network, addr string) (co
 		}
 		return g.dialer.DialContext(ctx, network, addr)
 	}
-	return nil, fmt.Errorf("%s: refusing to dial an address the egress policy did not check", TargetUnavailable)
+	return nil, dialRefusal(TargetUnavailable, "refusing to dial an address the egress policy did not check")
 }
 
 // sandboxDialNameKey carries, on the context of one dial, the name a sandbox scope dialer
@@ -728,7 +764,7 @@ func (g *TargetGuard) dialPinned(ctx context.Context, network string, st *fetchS
 			return nil, err
 		}
 		if st.deny.check(ip, port) { // defence in depth: the list the check used
-			last = fmt.Errorf("%s: %s", TargetControlPlane, denyReason)
+			last = dialRefusal(TargetControlPlane, denyReason)
 			continue
 		}
 		c, err := g.dialer.DialContext(ctx, network, netip.AddrPortFrom(ip, port).String())
@@ -738,7 +774,7 @@ func (g *TargetGuard) dialPinned(ctx context.Context, network string, st *fetchS
 		last = err
 	}
 	if last == nil {
-		last = fmt.Errorf("%s: no checked address to dial", TargetUnavailable)
+		last = dialRefusal(TargetUnavailable, "no checked address to dial")
 	}
 	return nil, last
 }
