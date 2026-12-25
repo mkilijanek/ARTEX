@@ -17,7 +17,13 @@ func TestPoolProfilesOrder(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	// Closed by t.Cleanup, not defer: it is registered before the cleanups below that use d,
+	// so it runs after them (a deferred Close ran first and made them fail on a closed pool).
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("cleanup: close: %v", err)
+		}
+	})
 
 	mk := func(name string, priority int, exclude bool, key string) int64 {
 		id, err := d.SaveProfile(&LLMProfile{
@@ -27,7 +33,11 @@ func TestPoolProfilesOrder(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { d.Exec(`DELETE FROM llm_profiles WHERE id=$1`, id) })
+		t.Cleanup(func() {
+			if _, err := d.Exec(`DELETE FROM llm_profiles WHERE id=$1`, id); err != nil {
+				t.Errorf("cleanup: Exec: %v", err)
+			}
+		})
 		return id
 	}
 	lo := mk("t-pool-lo", 1, false, "k1")

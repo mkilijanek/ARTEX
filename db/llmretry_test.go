@@ -14,7 +14,13 @@ func TestProfileRetryRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	// Closed by t.Cleanup, not defer: it is registered before the cleanups below that use d,
+	// so it runs after them (a deferred Close ran first and made them fail on a closed pool).
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("cleanup: close: %v", err)
+		}
+	})
 
 	want := RetryOverride{
 		Connect: RetryRule{Attempts: 5, IntervalMS: 2000},
@@ -27,7 +33,11 @@ func TestProfileRetryRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { d.Exec(`DELETE FROM llm_profiles WHERE id=$1`, id) })
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM llm_profiles WHERE id=$1`, id); err != nil {
+			t.Errorf("cleanup: Exec: %v", err)
+		}
+	})
 
 	got, err := d.ProfileByID(id)
 	if err != nil || got == nil {
@@ -71,7 +81,13 @@ func TestProfileRetryClampedOnSave(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	// Closed by t.Cleanup, not defer: it is registered before the cleanups below that use d,
+	// so it runs after them (a deferred Close ran first and made them fail on a closed pool).
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("cleanup: close: %v", err)
+		}
+	})
 
 	id, err := d.SaveProfile(&LLMProfile{
 		Name: "t-retry-clamp", Format: "openai", Model: "m", APIKey: "k",
@@ -80,7 +96,11 @@ func TestProfileRetryClampedOnSave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { d.Exec(`DELETE FROM llm_profiles WHERE id=$1`, id) })
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM llm_profiles WHERE id=$1`, id); err != nil {
+			t.Errorf("cleanup: Exec: %v", err)
+		}
+	})
 	got, err := d.ProfileByID(id)
 	if err != nil || got == nil {
 		t.Fatalf("ProfileByID: %v", err)
@@ -97,7 +117,13 @@ func TestLLMRetryPolicyRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	// Closed by t.Cleanup, not defer: it is registered before the cleanups below that use d,
+	// so it runs after them (a deferred Close ran first and made them fail on a closed pool).
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("cleanup: close: %v", err)
+		}
+	})
 
 	before, hadBefore, err := d.GetSetting(settingLLMRetryPolicy)
 	if err != nil {
