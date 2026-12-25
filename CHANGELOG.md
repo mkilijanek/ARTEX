@@ -4,18 +4,21 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
-### Security: task archive list, read, restore and delete are administrator-only (Closes #673)
+### Security: task archives are administrator-only and audited; no agent tools without verified isolation (Closes #673)
 
-- **Before this fix:** `GET /api/task-archives[/{id}]`, `POST /api/task-archives/{id}/restore`, `DELETE /api/task-archives/{id}` and their batch routes were `any`-class. Any signed-in analyst could list every account's archives, read their metadata, and queue a restore or delete of an archive another account created. This was verified with synthetic fixtures.
-- **Now:** the six routes are `admin`-class (`server/testdata/route_classes.txt`), and an analyst gets `403 forbidden_role`. Tasks have no owner, so there is no per-user archive scope to grant instead (`docs/user-accounts.md`).
-- **Audit:**
-  - A refused call is logged as `[authz] denied route=... path=... user=... uid=... role=... remote=...`.
-  - Every restore and delete request, single or batch, is logged as `[task-archive] action=... archive=... task=... operator=... remote=... result=...`.
-- **Unchanged:**
-  - Analysts can still archive a task.
-  - No route streams an archive package. A source test pins that only the archive routes and worker call the archive store, so no agent tool reaches archives.
-- **Web:** the Tasks page shows the Archived tab to the administrator only. The mock mirrors the admin class.
-- **Limit:** with tool isolation not `active` (non-root, `cap_drop: ALL`, binary installs), agent tools run as the server user and can read `data/archives` directly. This is documented in `docs/tool-isolation.md` and cannot be fixed without a change of architecture.
+- **Before this fix:** `GET /api/task-archives[/{id}]`, `POST /api/task-archives/{id}/restore`, `DELETE /api/task-archives/{id}` and their batch routes were `any`-class. Any signed-in analyst could list every account's archives, read their metadata, and queue a restore or delete of an archive another account created. With tool isolation not active, an analyst could also drive an agent's `Bash` to read, change or delete every archive package. This was verified with synthetic fixtures.
+- **Archive routes (owner decisions Q1, Q2):** the six routes above and archive creation, `POST /api/tasks/{id}/archive` and `POST /api/tasks/archive/batch`, are `admin`-class (`server/testdata/route_classes.txt`); an analyst gets `403 forbidden_role`. Tasks are shared, so archiving one removes it from every account's live list: a privileged state transition. This supersedes #77 AC10 ("archive and restore for both roles"). Tasks have no owner, so there is no per-user archive scope to grant instead.
+- **Audit (Q4):**
+  - A refused call is logged as `[authz] denied route=... path=... user=... uid=... role=... remote=...` (a refused batch is one line).
+  - Every creation, list, read, restore and delete by the administrator is logged as `[task-archive] action=create|list|get|restore|delete archive=... task=... operator=... uid=... remote=... result=...`, one line per batch item. A list names the archive and task ids it returned. No line carries archive contents, package paths, search strings or credentials; user-controlled fields cannot forge another field (Unicode spaces and format characters are neutralised).
+- **Fail-closed without verified isolation (Q5).** The server derives a deployment mode from the isolation status (`docs/tool-isolation.md`, "Deployment modes"):
+  - While the status is not `enforced`, analysts are **read-only**: every `any`-class write answers `403 isolation_not_enforced` and is audited (only the password change is exempt). `ARTEX_ALLOW_ANALYSTS_WITHOUT_ISOLATION=1` still only allows creating analysts.
+  - With isolation `unavailable` or `disabled` (binary installs, non-root or `cap_drop: ALL` containers, `ARTEX_TOOL_ISOLATION=off`), every agent session that holds a tool is **refused for every account** (`execution_not_isolated`, in the log and the session's trace) unless the operator sets **`ARTEX_INSECURE_ADMIN_LAB=1`**: a trusted single-administrator lab, which runs agents with the server user's access and is reported everywhere as **not a secure multi-user deployment**.
+  - The mode is logged at start (`[isolation] deployment=... multi_user_supported=... lab=...`), returned under `/api/stats` `tool_isolation` (`deployment`, `multi_user_supported`, `lab_mode`) and shown in the web banner. `/api/health` stays silent about isolation, as before.
+  - A rootless isolation fix needs a change of architecture and is deferred.
+- **Upgrade note:** binary and non-root installs that ran agents with a warning now refuse agent sessions with tools. Run the official image with its default settings, or, for a trusted single-administrator lab only, set `ARTEX_INSECURE_ADMIN_LAB=1`.
+- **Unchanged:** no route streams an archive package. A source test pins that only the archive routes and worker call the archive store, so no agent tool reaches archives through the API.
+- **Web:** the Tasks page shows the Archived tab, the row Archive action and the batch Archive button to the administrator only. The mock mirrors the admin class and the new modes (`?isolation=lab`).
 
 ### Fixed: sandbox-required WebFetch and http tool reach in-scope domain targets again (Refs #658)
 
