@@ -25,7 +25,8 @@ import (
 // (wsServerSecretDirs), not part of a task archive (archives copy database rows
 // and data/tasks/<id>), not mounted into workers (they get data/tasks/<id>
 // only) and read by no agent tool. Without root the tool user shares the
-// server's uid and the directory mode alone separates them; see the docs.
+// server's uid, so no file mode separates them and tools can read the key;
+// see the docs and #673.
 //
 // Missing key:
 //   - a store with no evidence snapshot: a key is created (atomically,
