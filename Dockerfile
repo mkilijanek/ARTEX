@@ -188,7 +188,8 @@ ARG GOWITNESS_SHA256_ARM64=207f4abd2e6129f601346e44a3768e0549dd39a4498ee8602b177
 # themselves to be writable, so they are real directories) and a copy of bbot's setup state;
 # scans, cache and config stay in the tool home. Scans run with --no-deps (the bbot-recon
 # skill does too): the dependency state is keyed by host name and cannot match at run time.
-RUN set -eux; \
+RUN --mount=type=bind,source=docker/base/retirejs,target=/mnt/retirejs \
+    set -eux; \
     export HOME=/opt/bbot-home; \
     mkdir -p /opt/bbot-home; \
     python -m venv /opt/bbot; \
@@ -211,6 +212,17 @@ RUN set -eux; \
     # preset or skill enables it, and its binary carries Critical/High findings from an old Go toolchain (#212).
     # Remove the binary: a scan that enables the module fails loudly instead of running a vulnerable tool.
     rm -rf /opt/bbot-home/.bbot/tools/trajan; [ ! -e /opt/bbot-home/.bbot/tools/trajan ]; \
+    # retire.js: bbot's module installs its default (5.3.0) under --install-all-deps and ignores
+    # -c modules.retirejs.version (issue 590). Replace it with 6.1.2 from a committed lock
+    # (docker/base/retirejs: every package with its sha512 integrity) through bbot's own Node, and check it.
+    rj=/opt/bbot-home/.bbot/tools/retirejs; \
+    rm -rf "$rj"; mkdir -p "$rj"; \
+    install -m 0644 /mnt/retirejs/package.json /mnt/retirejs/package-lock.json "$rj/"; \
+    ( cd "$rj" && HOME=/tmp/retirejs-home /opt/bbot-home/.bbot/tools/node/bin/node \
+        /opt/bbot-home/.bbot/tools/node/lib/node_modules/npm/bin/npm-cli.js ci --ignore-scripts --no-fund --no-audit --omit=optional ); \
+    rm -rf /tmp/retirejs-home; \
+    [ "$(/opt/bbot-home/.bbot/tools/node/bin/node "$rj/node_modules/.bin/retire" --version)" = "6.1.2" ] \
+      || { echo "retire.js is not 6.1.2" >&2; exit 1; }; \
     bbot -c modules.gowitness.version=${GOWITNESS_VERSION} -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0 --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness >/dev/null 2>&1 || true; \
     bbot -c modules.gowitness.version=${GOWITNESS_VERSION} -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0 --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness --no-color >/tmp/bbot-dry.log 2>&1 || true; \
     ! grep -qE "Installing|ERRR|CRITICAL" /tmp/bbot-dry.log || { cat /tmp/bbot-dry.log; exit 1; }; \

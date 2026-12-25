@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: bbot's retire.js is the pinned 6.1.2, not bbot's default 5.3.0 (Refs #590)
+
+- `bbot --install-all-deps` ignores `-c modules.retirejs.version`; the panel image and the tools base shipped retire.js
+  5.3.0. Both now replace it after bbot's step with 6.1.2 from a committed lock (`docker/base/retirejs`, every package
+  with its sha512 integrity, `npm ci --ignore-scripts` through bbot's own Node) and fail the build on another
+  version. `check-tools.sh` and the panel profile check verify retire.js and gowitness in the built image as the tool
+  user. trajan stays removed (#212); gowitness is replaced as before (#589).
+
 ### Changed: every image base pinned by digest; exact tool version checks; image profiles checked nightly and before a release (Refs #591)
 
 - The final stage of the panel image (`python:3.12-slim-bookworm`), its frontend stage (`node:22-bookworm-slim`) and

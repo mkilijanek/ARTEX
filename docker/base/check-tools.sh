@@ -38,6 +38,8 @@ DRY_MODULES=wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,legba,medus
 # own default under --install-all-deps and ignores the version pin there, so the version is checked on
 # the binary: a bbot bump that changes the installed binary fails the build here.
 GOWITNESS_VERSION=3.2.2
+# The retire.js release the image must carry (docker/base/retirejs/package-lock.json, issue 590).
+RETIRE_VERSION=6.1.2
 
 # ---------------------------------------------------------------- library scan ---
 
@@ -236,6 +238,14 @@ f_tool_usage() {
   printf '%s\n' "$out" | grep -m1 -E "$re"
 }
 
+f_retire_version() { # bbot installs its default retire.js and ignores the pin (issue 590); the image replaces it
+  local d got
+  d=$(tools_dir)
+  got=$("$d/node/bin/node" "$d/retirejs/node_modules/.bin/retire" --version 2>&1) || { echo "$got"; return 1; }
+  [ "$got" = "$RETIRE_VERSION" ] || { echo "retire.js is '$got', want $RETIRE_VERSION"; return 1; }
+  echo "retire.js $got"
+}
+
 f_chrome_version() { "$(tools_dir)/chrome-linux/chrome" --version; }
 
 f_nuclei_link() {
@@ -394,6 +404,7 @@ main_checks() {
     row "$who" "gowitness version is $GOWITNESS_VERSION" f_tool_usage "^gowitness: ${GOWITNESS_VERSION//./\\.}\$" gowitness version
   done
   row tool "gowitness binary and chromium both run" f_chrome_version
+  for who in root tool; do row "$who" "retire.js version is $RETIRE_VERSION" f_retire_version; done
 
   echo "== browser"
   both "playwright-cli --help" playwright-cli --help

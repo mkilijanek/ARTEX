@@ -309,6 +309,16 @@ PY
   return "$rc"
 }
 
+# Panel, issue 590: the tools bbot installed carry their pinned versions, read from the tool home's links
+# (the paths bbot uses at scan time). bbot ignores its version pins, so the image replaces these two.
+f_bbot_tool_versions() {
+  local t=$HOME/.bbot/tools g r
+  g=$("$t/gowitness" version 2>&1 | grep -x 'gowitness: .*')
+  r=$("$t/node/bin/node" "$t/retirejs/node_modules/.bin/retire" --version 2>&1)
+  echo "$g, retire.js $r"
+  [ "$g" = "gowitness: 3.2.2" ] && [ "$r" = "6.1.2" ]
+}
+
 row() { # row <name> <function...>
   local name=$1 out
   shift
@@ -330,6 +340,7 @@ case $PROFILE in
     row "/tmp is writable" f_writable /tmp
     row "setuid/setgid files equal panel-setuid-expected.txt" f_setuid_expected
     row "no file capability in the image" f_no_file_caps
+    row "bbot's gowitness is 3.2.2 and its retire.js is 6.1.2" f_bbot_tool_versions
     row "a Node script launches Chromium with require('playwright') and loads a local page" f_browser_launch ;;
 esac
 
