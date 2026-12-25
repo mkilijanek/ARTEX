@@ -932,14 +932,18 @@ source run of its imported observations, the sha256 of the `assets.json` that wa
     `db.ErrASMLegacyArtifactInvalid` (`reason=artifact_invalid`). The log line names the schedule, the run and the
     reason: `[asm] legacy import: schedule=<id> refused, ... run <run id>: asm legacy import refused: reason=...`.
     Nothing of the schedule is imported, no marker is written, the runs, their artifacts and the baseline are not
-    touched, and every start refuses it again until the artifact is replaced (for example from the pre-upgrade backup);
-    the next start then imports it once. A schedule stays pending while it is refused (`SELECT s.id FROM asm_schedules s
-    WHERE NOT EXISTS (SELECT 1 FROM asm_legacy_imports i WHERE i.schedule_id = s.id)`). A refusal is not one of the
-    documented bounds below: those, candidates and single facts the inventory does not accept are counted, and the
-    schedule is imported. A truncated artifact of a run the import does not read (a durable or unfinished run, a run past
-    the run bound or the observation stop) does not refuse it. v0.8.9m skipped a truncated artifact and counted it in
-    `runs_truncated`; a schedule it already imported keeps its marker and is not imported again, and this release never
-    counts a truncated run.
+    touched, and every start refuses it again until the artifact is replaced or no longer stored; the next start then
+    imports it once. The stored artifact is the cut copy (the cut happens when it is stored), so a database backup
+    holds the same bytes and restoring one does not lift the refusal. The artifact retention of the schedule keeps
+    running while it is refused: once newer runs push the cut artifact (and the older legacy artifacts) out of
+    `retention_runs`, the run counts in `runs_without_artifact` and the import goes ahead without the pruned runs. A
+    schedule stays pending while it is refused (`SELECT s.id FROM asm_schedules s WHERE NOT EXISTS (SELECT 1 FROM
+    asm_legacy_imports i WHERE i.schedule_id = s.id)`). A refusal is not one of the documented bounds below: those,
+    candidates and single facts the inventory does not accept are counted, and the schedule is imported. A truncated
+    artifact of a run the import does not read (a durable or unfinished run, a run past the run bound or the
+    observation stop) does not refuse it. v0.8.9m skipped a truncated artifact and counted it in `runs_truncated`; a
+    schedule it already imported keeps its marker and is not imported again, and this release never counts a truncated
+    run.
   - *Legacy runs only.* Runs with a coverage marker or with an observation of another source (the durable path), runs
     that have not ended and runs without an `assets.json` are skipped and counted.
   - *Nothing manufactured.* An entry is an observation of its run only when the run's diff stamped it (`missed_runs` 0
@@ -958,7 +962,8 @@ source run of its imported observations, the sha256 of the `assets.json` that wa
   - *Lock.* The import of a schedule holds its inventory lock for the whole transaction (measured: about 30 s per 10000
     observations on a loaded local PostgreSQL 16, so up to about a minute at the bound). A live observation write of the
     same schedule waits; one that waits longer than 5 s (`asmWriteTimeout`) is counted in the run's
-    `observation_write_failures`. This happens at most once per schedule, at the first start after the upgrade.
+    `observation_write_failures`. This happens once per schedule, at the first start after the upgrade, unless its import
+    fails or is refused: a schedule left pending repeats the import, and the hold of the lock, at every start.
 - **Cascade.** Deleting a run deletes its provenance row (and, through `5015`, its observations); deleting a schedule
   deletes its marker and provenance.
 - **Drop recipe (destructive for the markers and provenance only).** `db/testdata/upgrade/rollback-drop-5020.sql` acts

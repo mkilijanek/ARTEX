@@ -12,7 +12,8 @@ All notable changes to this project are documented in this file. The format is b
   (`db.ErrASMLegacyArtifactTruncated`, `reason=artifact_truncated`), like an artifact that is not valid `assets.json`
   (`db.ErrASMLegacyArtifactInvalid`, `reason=artifact_invalid`). The schedule is rolled back as a whole: no imported
   row, no marker, the runs, artifacts and baseline are untouched, and the log line names the schedule, the run and the
-  reason. Every start refuses it again until the artifact is replaced; the other schedules are imported as before.
+  reason. Every start refuses it again until the artifact is replaced or pruned by the artifact retention (a backup
+  holds the same cut copy, so restoring one does not lift the refusal); the other schedules are imported as before.
 - Documented bounds are not refusals: runs, assets and observations over the import bounds, candidates and single
   facts the inventory does not accept (for example a family of more than 32 addresses) are still counted and imported,
   and a truncated artifact of a run the import does not read (durable, unfinished, past a bound) does not refuse it.

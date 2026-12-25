@@ -184,13 +184,14 @@ func (d *DB) ImportASMLegacyHistory(ctx context.Context, scheduleID int64, lim A
 	}
 	for i := range runs {
 		r := &runs[i]
-		var content []byte
-		if err = tx.QueryRowContext(ctx, `SELECT content FROM asm_run_artifacts WHERE run_id = $1 AND name = 'assets.json'`, r.id).Scan(&content); err != nil {
-			return rep, err
-		}
-		// A cut artifact is refused even when the cut happens to leave valid JSON: it is not the whole run.
+		// A cut artifact is refused even when the cut happens to leave valid JSON: it is not the whole run. The flag is
+		// checked before the content is read, so a refusal does not load up to the cap of a cut artifact.
 		if r.truncated {
 			err = fmt.Errorf("asm legacy import: schedule %d run %d: %w", scheduleID, r.id, ErrASMLegacyArtifactTruncated)
+			return rep, err
+		}
+		var content []byte
+		if err = tx.QueryRowContext(ctx, `SELECT content FROM asm_run_artifacts WHERE run_id = $1 AND name = 'assets.json'`, r.id).Scan(&content); err != nil {
 			return rep, err
 		}
 		snap, perr := asm.ParseSnapshot(content, nil)

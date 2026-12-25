@@ -21,8 +21,9 @@ import (
 // start too. The import skips every run the durable path wrote, so it may run while the scheduler starts runs, but it
 // holds the schedule's inventory lock for its whole transaction (up to about a minute at the default bound of 20000
 // observations): a live observation write of the same schedule waits for it, and one that waits longer than
-// asmWriteTimeout is counted in observation_write_failures of its run. That happens at most once per schedule, at the
-// first start after the upgrade.
+// asmWriteTimeout is counted in observation_write_failures of its run. That happens once per schedule, at the first
+// start after the upgrade, unless the import of the schedule fails or is refused: a pending schedule repeats it, and
+// holds the lock again, at every start.
 
 // asmLegacyImportBudget bounds the time the import takes at one start.
 const asmLegacyImportBudget = 10 * time.Minute
