@@ -12,7 +12,7 @@ All notable changes to this project are documented in this file. The format is b
   entries, then `"" -> X` entries on the next run that observed the same certificate. With a coverage version the
   carried value is listed in `changes.json` `unverified` with the new kind `tls`, reason `not_capable` (ADR 0022 C1: no
   check can establish a TLS value absent). A different certificate that the run observed is still a change. A legacy
-  complete run keeps the legacy rule.
+  complete run keeps the legacy rule. A legacy partial run, such as a salvaged interrupted run, now carries the value too.
 
 ### Changed: ASM `assets.json` and `changes.json` are written from the durable model (#386, Refs #393)
 
