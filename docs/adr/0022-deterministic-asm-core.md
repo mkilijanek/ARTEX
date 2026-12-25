@@ -281,8 +281,11 @@ The rules, each pinned by tests:
    baseline: `db.LatestCompleteASMRun` selects only `status = complete AND complete`, so the next run diffs against the
    last complete one, which still holds the epoch. Pinned by `TestDiffPresenceEpochIsNotResetWithoutAGenuineRemoval`,
    `TestDiffAssetReappearsResetsCounter` and `TestListedLiteralIsNeitherPresenceNorMiss` (asm), and by
-   `TestUpgradeV089mPartialRunAfterUpgradeRemovesAndResolvesNothing`, `TestASMListedLiteralKeepsTheBaselineUnchanged`
-   and `TestASMDivergenceRecoveryIsPartialAndNotABaseline` (server).
+   `TestUpgradeV089mPartialRunAfterUpgradeRemovesAndResolvesNothing` and `TestASMListedLiteralKeepsTheBaselineUnchanged`
+   (server). For the stops: `TestASMDivergencePortClosedBetweenScans` (`projection_divergence`) and
+   `TestASMDivergenceRecoveryIsPartialAndNotABaseline` (`interrupted`) assert that the run is partial and that the
+   baseline stays the previous complete run. `TestASMFinalizeFailsClosedOnAMissingObservation` (`observation_missing`)
+   asserts that the run is partial and not complete, which `db.LatestCompleteASMRun` excludes.
 3. **Durable rows keep the original timestamps.** Pinned by `TestASMProjectionFirstSeenRemoveAndReappear` (server: the
    durable `AssetFirstSeen` of the returning asset stays the first sighting) and by
    `TestUpgradeV089mHistorySurvivesStartup` and `TestUpgradeV089mLiveWritesAfterUpgradeKeepTheEpochAndReplay` (db).
