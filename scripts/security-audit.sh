@@ -220,10 +220,23 @@ audit_python() {
 # A shallow clone, a clone without v*m tags or a recorded release tag that is not in the clone is a scanner error.
 # ARTEX_AUDIT_TODAY (YYYY-MM-DD) and ARTEX_AUDIT_RELEASE replace today's date and the release tags (one tag, the
 # current release), for self-tests only; the summary says so.
+# ARTEX_AUDIT_CANDIDATE (vMAJOR.MINOR.PATCHm, allowed in CI; release.yml passes the tag it publishes) names the
+# release being cut from the audited commit, whose tag may not exist yet. It can only lapse an exception: one recorded
+# for another release lapses. An exception recorded for the candidate itself, before its tag exists, is checked as if
+# the tag were on HEAD (every other v*m tag must be an ancestor of HEAD). An existing candidate tag must point to HEAD.
 check_exceptions() {
-  local cfg=$1 today tags
+  local cfg=$1 today tags cand=${ARTEX_AUDIT_CANDIDATE:-}
   need python3 python
   today=${ARTEX_AUDIT_TODAY:-$(date -u +%F)}
+  if [ -n "$cand" ]; then
+    [[ "$cand" =~ ^v[0-9]+\.[0-9]+\.[0-9]+m$ ]] ||
+      scanner_error python "release candidate '$cand' is not vMAJOR.MINOR.PATCHm"
+    if git rev-parse -q --verify "refs/tags/$cand" >/dev/null; then
+      [ "$(git rev-parse "refs/tags/$cand^{commit}")" = "$(git rev-parse HEAD)" ] ||
+        scanner_error python "release candidate tag $cand exists and does not point to the audited commit"
+    fi
+    say "Release candidate: $cand on $(git rev-parse --short HEAD) (an exception recorded for another release lapses)."
+  fi
   if [ -n "${ARTEX_AUDIT_TODAY:-}${ARTEX_AUDIT_RELEASE:-}" ]; then
     # Self-tests only: in GitHub Actions an override would keep an exception alive, so it is refused there.
     [ "${GITHUB_ACTIONS:-}" != true ] ||
@@ -237,9 +250,9 @@ check_exceptions() {
     [ -n "$tags" ] || scanner_error python "no v*m release tag in this clone: fetch the tags"
     say "Release tags checked: $(wc -l <<<"$tags") v*m tags (all tags in the clone, not only those reachable from HEAD)."
   fi
-  python3 -I - "$cfg" "$today" "${ARTEX_AUDIT_RELEASE:-}" "${tags:-}" >"$work/exc" 2>"$work/exc.err" <<'PY' ||
+  python3 -I - "$cfg" "$today" "${ARTEX_AUDIT_RELEASE:-}" "${tags:-}" "$cand" >"$work/exc" 2>"$work/exc.err" <<'PY' ||
 import datetime as dt, re, subprocess, sys, tomllib
-cfg, today, override, tags = sys.argv[1], dt.date.fromisoformat(sys.argv[2]), sys.argv[3], sys.argv[4].split()
+cfg, today, override, tags, cand = sys.argv[1], dt.date.fromisoformat(sys.argv[2]), sys.argv[3], sys.argv[4].split(), sys.argv[5]
 
 def git_ok(*args):
     r = subprocess.run(["git", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -248,12 +261,17 @@ def git_ok(*args):
     return r.returncode == 0
 
 def later_releases(vid, rel):
-    # The release tags that are neither the recorded release nor one of its ancestors.
+    # The release tags that are neither the recorded release nor one of its ancestors, plus a release candidate
+    # other than the recorded release.
+    later = [cand] if cand and cand != rel else []
     if override:
-        return [] if override == rel else [override]
-    if not git_ok("rev-parse", "-q", "--verify", f"refs/tags/{rel}^{{commit}}"):
-        sys.exit(f"{vid}: the recorded release tag {rel} is not in this clone")
-    return [t for t in tags if t != rel and not git_ok("merge-base", "--is-ancestor", f"{t}^{{commit}}", f"{rel}^{{commit}}")]
+        return later + ([] if override == rel else [override])
+    rel_ref = f"{rel}^{{commit}}"
+    if not git_ok("rev-parse", "-q", "--verify", f"refs/tags/{rel_ref}"):
+        if rel != cand:
+            sys.exit(f"{vid}: the recorded release tag {rel} is not in this clone")
+        rel_ref = "HEAD"  # recorded for the release being cut, whose tag does not exist yet
+    return later + [t for t in tags if t not in (rel, cand) and not git_ok("merge-base", "--is-ancestor", f"{t}^{{commit}}", rel_ref)]
 raw = open(cfg, encoding="utf-8").read()
 data = tomllib.loads(raw)
 extra = sorted(set(data) - {"IgnoredVulns"})
