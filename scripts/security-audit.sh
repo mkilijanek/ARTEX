@@ -16,6 +16,11 @@
 # when a manifest has exceptions.
 # Exit status: 0 no findings, 1 findings, 2 scanner error. A scanner error is never reported as "no findings".
 # A Markdown summary goes to stdout and, in GitHub Actions, to $GITHUB_STEP_SUMMARY.
+#
+# Pre-tag candidate validation (owner decision on #556, 2026-12-25): ARTEX_AUDIT_CANDIDATE names the release about to
+# be tagged and ARTEX_AUDIT_CANDIDATE_SHA the full commit SHA it will be tagged on. Every mode first checks that the
+# audited checkout is exactly that commit (check_candidate_commit); ARTEX_AUDIT_REQUIRE_CANDIDATE_SHA=1 (set by
+# security-audit.yml for a hand-dispatched candidate run) makes the SHA mandatory. See docs/RELEASE-SIGNING.md.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -30,6 +35,26 @@ scanner_error() {
   exit 2
 }
 need() { command -v "$1" >/dev/null 2>&1 || scanner_error "$2" "$1 not found"; }
+
+# The pre-tag check audits one exact commit: the candidate SHA must be a full commit id and be the checked-out HEAD
+# (the workflow is dispatched on a ref at that commit; it never checks out another commit, which would run an older
+# copy of this script). A candidate release without the SHA is refused when the caller requires it.
+check_candidate_commit() {
+  local mode=$1 sha=${ARTEX_AUDIT_CANDIDATE_SHA:-} cand=${ARTEX_AUDIT_CANDIDATE:-} head
+  [ -z "$cand" ] || [[ "$cand" =~ ^v[0-9]+\.[0-9]+\.[0-9]+m$ ]] ||
+    scanner_error "$mode" "release candidate '$cand' is not vMAJOR.MINOR.PATCHm"
+  if [ -z "$sha" ]; then
+    [ -z "$cand" ] || [ "${ARTEX_AUDIT_REQUIRE_CANDIDATE_SHA:-}" != 1 ] ||
+      scanner_error "$mode" "release candidate $cand needs the exact candidate commit (candidate_sha, 40 hex digits)"
+    return 0
+  fi
+  [ -n "$cand" ] || scanner_error "$mode" "candidate_sha is set without release_candidate"
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || scanner_error "$mode" "candidate_sha '$sha' is not a full 40-digit commit SHA"
+  head=$(git rev-parse HEAD 2>/dev/null) || scanner_error "$mode" "not a git checkout: the candidate commit cannot be checked"
+  [ "$head" = "$sha" ] ||
+    scanner_error "$mode" "the audited commit is $head, not the candidate $sha: dispatch on a ref that points at the candidate"
+  say "Candidate commit: $sha (release candidate $cand), checked out exactly."
+}
 
 audit_go() {
   local bin=${GOVULNCHECK:-govulncheck}
@@ -191,6 +216,13 @@ python_manifests=(
   "docker/python-libs/requirements.txt|optional|the Python libraries of the panel and worker images (issue 574)"
 )
 
+# Releases that no advisory database lists as vulnerable but that are not a fix: package|version|why. A pin of one is
+# a finding. diskcache 5.6.4 is 5.6.3 with a new version number (the advisory range ends at last_affected 5.6.3), so a
+# bump to it would turn the audit green with the same vulnerable code (owner decision on #556, 2026-12-25).
+not_a_fix=(
+  "diskcache|5.6.4|GHSA-w8v5-vhqr-4h9v not fixed: 5.6.4 is byte-identical to 5.6.3 apart from the version (#556)"
+)
+
 audit_python() {
   local bin=${OSV_SCANNER:-osv-scanner} status=0 entry req need_it what rc
   need jq python
@@ -211,21 +243,28 @@ audit_python() {
 }
 
 # Checks the owner-approved exceptions of an osv-scanner.toml (format: scripts/detect/osv-scanner.toml) and writes
-# one line per entry to $work/exc: "live|<id>|<effectiveUntil>|<release>" or "lapsed|<id>|<why>". An entry without
-# an approval line, reason or UTC effectiveUntil, one that expires more than 30 days after its approval, or any other
-# kind of ignore rule is a policy error (exit 2), never a clean result.
+# one line per entry to $work/exc: "live|<id>|<effectiveUntil>|<release>|<state>" or "lapsed|<id>|<why>". An entry
+# without an approval line, reason or UTC effectiveUntil, one that expires more than 30 days after its approval, or
+# any other kind of ignore rule is a policy error (exit 2), never a clean result.
 # Release lapse: every v*m tag in the clone counts, not only the tags reachable from HEAD (a release tagged on a commit
 # outside main would otherwise never lapse the exception in the weekly run). The exception is live only while every
 # v*m tag is the recorded release or one of its ancestors; any other tag is a later or parallel release and lapses it.
-# A shallow clone, a clone without v*m tags or a recorded release tag that is not in the clone is a scanner error.
+# A shallow clone, a clone without v*m tags or a v*m tag that is not vMAJOR.MINOR.PATCHm is a scanner error.
+# The recorded release is the release the owner approved the exception for. Its tag may not exist yet (the tag is cut
+# only after the pre-tag candidate check, docs/RELEASE-SIGNING.md). Then the entry is checked as if that tag were on
+# HEAD, and it is live only while the recorded release is strictly newer (by version) than every existing v*m tag
+# and every existing v*m tag is an ancestor of HEAD:
+#   - without a candidate (pull request, weekly and tag-less runs) the state is "pending": the summary says that the
+#     release still needs its own candidate run on the exact commit;
+#   - with ARTEX_AUDIT_CANDIDATE equal to the recorded release the state is "candidate";
+#   - with any other candidate the exception lapses (it belongs to another release).
+# Once the recorded tag exists the state is "released": live until the expiry or the next v*m tag, whichever is first.
 # ARTEX_AUDIT_TODAY (YYYY-MM-DD) and ARTEX_AUDIT_RELEASE replace today's date and the release tags (one tag, the
 # current release), for self-tests only; the summary says so.
 # ARTEX_AUDIT_CANDIDATE (vMAJOR.MINOR.PATCHm, allowed in CI; release.yml passes the tag it publishes) names the
 # release being cut from the audited commit, whose tag may not exist yet. An exception recorded for another release
-# lapses. An exception recorded for the candidate itself, before its tag exists, is checked as if the tag were on HEAD
-# (every other v*m tag must be an ancestor of HEAD): without the candidate that same entry is a scanner error (recorded
-# tag missing), so the candidate is the one input that makes it live, and only for that release's own commit.
-# An existing candidate tag must point to HEAD.
+# lapses, and so does one whose release is older than an existing v*m tag. An existing candidate tag must point to
+# HEAD.
 check_exceptions() {
   local cfg=$1 today tags cand=${ARTEX_AUDIT_CANDIDATE:-}
   need python3 python
@@ -262,18 +301,31 @@ def git_ok(*args):
         sys.exit(f"git {' '.join(args)} exited {r.returncode}")
     return r.returncode == 0
 
+def version(tag, what):
+    m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)m", tag)
+    if not m:
+        sys.exit(f"{what} {tag!r} is not vMAJOR.MINOR.PATCHm")
+    return tuple(int(g) for g in m.groups())
+
+for t in tags:
+    version(t, "release tag")
+
 def later_releases(vid, rel):
-    # The release tags that are neither the recorded release nor one of its ancestors, plus a release candidate
-    # other than the recorded release.
+    # Returns (later, state): the release tags that are neither the recorded release nor one of its ancestors, plus
+    # a release candidate other than the recorded release; and the state of a live entry.
     later = [cand] if cand and cand != rel else []
     if override:
-        return later + ([] if override == rel else [override])
+        return later + ([] if override == rel else [override]), "self-test"
     rel_ref = f"{rel}^{{commit}}"
+    state = "released"
     if not git_ok("rev-parse", "-q", "--verify", f"refs/tags/{rel_ref}"):
-        if rel != cand:
-            sys.exit(f"{vid}: the recorded release tag {rel} is not in this clone")
-        rel_ref = "HEAD"  # recorded for the release being cut, whose tag does not exist yet
-    return later + [t for t in tags if t not in (rel, cand) and not git_ok("merge-base", "--is-ancestor", f"{t}^{{commit}}", rel_ref)]
+        # Recorded for a release whose tag does not exist yet: checked as if it were on HEAD. It must be newer than
+        # every existing release, or an older, never-tagged release name would keep the entry alive.
+        rel_v = version(rel, f"{vid}: recorded release")
+        later += [t for t in tags if t != cand and version(t, "release tag") > rel_v]
+        rel_ref = "HEAD"
+        state = "candidate" if cand == rel else "pending"
+    return later + [t for t in tags if t not in (rel, cand) and not git_ok("merge-base", "--is-ancestor", f"{t}^{{commit}}", rel_ref)], state
 raw = open(cfg, encoding="utf-8").read()
 data = tomllib.loads(raw)
 extra = sorted(set(data) - {"IgnoredVulns"})
@@ -302,11 +354,11 @@ for e in data.get("IgnoredVulns", []):
     why = []
     if now >= until:
         why.append(f"expired {until.date()}")
-    later = later_releases(vid, rel)
+    later, state = later_releases(vid, rel)
     if later:
         shown = ", ".join(sorted(later)[:5]) + (f" and {len(later) - 5} more" if len(later) > 5 else "")
         why.append(f"approved for release {rel}, later or parallel release tag(s): {shown}")
-    print(f"lapsed|{vid}|{'; '.join(why)}" if why else f"live|{vid}|{until.date()}|{rel}")
+    print(f"lapsed|{vid}|{'; '.join(why)}" if why else f"live|{vid}|{until.date()}|{rel}|{state}")
 PY
     {
       cat "$work/exc.err" >&2
@@ -349,7 +401,10 @@ python_manifest() {
   say "$scanned pinned packages scanned (runtime: $what)."
   if [ -f "$cfg" ] && [ -s "$work/exc" ]; then
     say "Owner-approved exceptions in $cfg (listed, not hidden):"
-    awk -F'|' '$1 == "live" { printf "- %s: applied, until %s or the first release after %s\n", $2, $3, $4 }
+    awk -F'|' '$1 == "live" && $5 == "pending" {
+        printf "- %s: applied as **PENDING** for release %s (its tag does not exist yet), until %s. Before %s is tagged it must pass a candidate run on the exact commit (release_candidate=%s, candidate_sha); release.yml checks it again.\n", $2, $4, $3, $4, $4 }
+      $1 == "live" && $5 == "candidate" { printf "- %s: applied for release candidate %s on this exact commit, until %s\n", $2, $4, $3 }
+      $1 == "live" && $5 != "pending" && $5 != "candidate" { printf "- %s: applied, until %s or the first release after %s\n", $2, $3, $4 }
       $1 == "lapsed" { printf "- **EXCEPTION LAPSED** %s: %s. Not applied; it needs a new owner decision.\n", $2, $3 }' \
       "$work/exc" | tee -a "$summary"
   else
@@ -363,6 +418,15 @@ python_manifest() {
                  | if length == 0 then "none" else join(", ") end)}]
     | .[] | "| \(.pkg) | \(.ids) | \(.sev) | \(.fixed) |"' "$work/py.json" >"$work/py.rows" ||
     scanner_error python "osv-scanner output for $req could not be read"
+  [ -s "$work/py.rows" ] || [ "$rc" -eq 0 ] || scanner_error python "osv-scanner exited 1 on $req but listed no vulnerability"
+  # Versions the advisory databases report clean although they are not a fix count as findings (not_a_fix).
+  local pkg ver note
+  for entry in "${not_a_fix[@]}"; do
+    IFS='|' read -r pkg ver note <<<"$entry"
+    if grep -q -i -E "^${pkg}==${ver//./\\.}([^0-9.]|$)" "$req"; then
+      printf '| %s %s | %s | ? | none |\n' "$pkg" "$ver" "$note" >>"$work/py.rows"
+    fi
+  done
   local n
   n=$(wc -l <"$work/py.rows")
   if [ "$n" -eq 0 ]; then
@@ -380,9 +444,9 @@ python_manifest() {
 }
 
 case ${1:-} in
-go) audit_go ;;
-npm) audit_npm ;;
-python) audit_python ;;
+go) check_candidate_commit go && audit_go ;;
+npm) check_candidate_commit npm && audit_npm ;;
+python) check_candidate_commit python && audit_python ;;
 *)
   echo "usage: $0 go|npm|python" >&2
   exit 2

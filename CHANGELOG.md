@@ -4,6 +4,27 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed: diskcache exception re-decided for v0.9.0m only; pre-tag candidate validation on the exact SHA (Refs #556, #555, #663)
+
+- Owner decision on #556 (2026-12-25): `scripts/detect/osv-scanner.toml` replaces the v0.8.9m diskcache entry
+  (GHSA-w8v5-vhqr-4h9v / CVE-2025-69872, diskcache 5.6.3) with a release-specific one: `release=v0.9.0m`, approved
+  2026-12-25, `effectiveUntil` 2027-01-24, never renewed automatically. Conditions, affected artifact (the optional
+  operator-built Sigma compiler venv) and re-evaluation triggers are recorded beside the entry.
+- Pre-tag candidate validation: `security-audit.yml` `workflow_dispatch` takes `candidate_sha` next to
+  `release_candidate`. Every audit job checks that it audits exactly that commit and fails closed otherwise; a
+  hand-dispatched candidate without the SHA is refused. `docs/RELEASE-SIGNING.md` describes the run.
+- `scripts/security-audit.sh`: an exception recorded for a release whose tag does not exist yet is live only while
+  that release is newer than every `v*m` tag and every `v*m` tag is an ancestor of HEAD. Without a candidate it is
+  shown as **PENDING** (pull request and weekly runs); with the matching candidate it is validated for that commit;
+  any other candidate, a newer or parallel tag, or the expiry lapses it. A candidate is also lapsed by an existing
+  newer tag. Expiry checks, scanner-execution checks and fail-closed behaviour are unchanged; no override is allowed
+  in CI.
+- A pin of diskcache 5.6.4 is reported as a finding: it is 5.6.3 with a new version number, outside the advisory's
+  range only, and not remediation (owner decision).
+- `docs/detection-validation.md`: the compiler's pySigma cache directory is the server uid's home (`/root` in the
+  image, not writable by the tool user); with tool isolation `unavailable` or `disabled` tools share that uid, so the
+  Sigma compiler must then stay unconfigured.
+
 ### Changed: a release publishes nothing unless the security audit of its commit passes (Refs #555)
 
 - Owner decision on #555 (option B): `release.yml` calls `security-audit.yml` (now also `workflow_call`) for the

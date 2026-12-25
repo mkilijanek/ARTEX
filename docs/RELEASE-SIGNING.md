@@ -43,13 +43,29 @@ from `main`. A key change would show up as a change of this file, which has a co
 
 ## Before tagging a release (maintainer)
 
-- [ ] **Security audit green on the exact release candidate** (owner decision on #555, option A). Run the
-  `security-audit` workflow by hand on the commit you are about to tag, with `release_candidate` set to that tag
-  (`gh workflow run security-audit.yml -R mkilijanek/ARTEX --ref <branch at that commit> -f release_candidate=vX.Y.Zm`).
-  All three jobs (`audit-go`, `audit-npm`, `audit-python`) must succeed on that SHA. A failure, a scanner error or a
-  missing run means no tag. An exception in an `osv-scanner.toml` that names an earlier release lapses in this run,
-  so it needs a new owner decision first. `release.yml` repeats the same audit for the tagged commit, and nothing
-  is published unless it passes (option B).
+- [ ] **Security audit green on the exact release candidate** (owner decisions on #555, option A, and #556 of
+  2026-12-25: pre-tag candidate validation). Run the `security-audit` workflow by hand on the commit you are about to
+  tag, naming both the tag and that commit:
+
+  ```
+  SHA=<full 40-digit SHA of the candidate commit>
+  git push origin "$SHA:refs/heads/release-candidate/vX.Y.Zm"   # or any branch whose head is exactly $SHA
+  gh workflow run security-audit.yml -R mkilijanek/ARTEX --ref release-candidate/vX.Y.Zm \
+    -f release_candidate=vX.Y.Zm -f candidate_sha="$SHA"
+  ```
+
+  - Every job (`audit-go`, `audit-npm`, `audit-python`) first checks that it audits exactly `candidate_sha` and fails
+    closed otherwise (the ref moved, a short or missing SHA, a SHA without a candidate). A hand-dispatched
+    `release_candidate` without `candidate_sha` is refused.
+  - All three jobs must succeed on that SHA. A failure, a scanner error, a cancelled or missing run means no tag.
+  - Exceptions in an `osv-scanner.toml` are validated for this candidate: an entry recorded for another release, an
+    expired entry, or an entry whose release is older than an existing `v*m` tag lapses and fails the run. An entry
+    recorded for the candidate itself (`release=vX.Y.Zm`, before the tag exists) is applied only for this run's
+    commit, and only while every existing `v*m` tag is an ancestor of it and older than the candidate.
+  - Pull request and weekly runs show such an entry as **PENDING**: it keeps those runs meaningful before the tag
+    exists, but it is not the release check. Only the candidate run above validates it for the release.
+  - Delete the helper branch after tagging. `release.yml` repeats the audit for the tagged commit, and nothing is
+    published unless it passes (option B).
 
 ## Signing a release (maintainer)
 
