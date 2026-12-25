@@ -26,7 +26,7 @@ func TestToolEnvKeepsOnlyAllowListAndFixedValues(t *testing.T) {
 		"HTTP_PROXY=http://127.0.0.1:8788", "https_proxy=http://127.0.0.1:8788", "NO_PROXY=localhost",
 		"SSL_CERT_FILE=/ca.pem", "NODE_EXTRA_CA_CERTS=/ca.pem", "PAGER=cat", "DEBIAN_FRONTEND=noninteractive",
 		"TERM=xterm", "LANG=C.UTF-8", "TZ=UTC", "PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright",
-		"NODE_PATH=/usr/lib/node_modules",
+		"NODE_PATH=/tmp/x",
 		// never passed
 		"ARTEX_PG_DSN=postgres://u:pw@h/db", "ANTHROPIC_API_KEY=k", "ARTEX_LLM_PROXY=http://u:p@x",
 		"LD_PRELOAD=/tmp/x.so", "LD_LIBRARY_PATH=/tmp", "NODE_OPTIONS=--require /x", "BASH_ENV=/x", "PYTHONPATH=/x",
@@ -34,7 +34,7 @@ func TestToolEnvKeepsOnlyAllowListAndFixedValues(t *testing.T) {
 		"MALFORMED",
 	}
 	got := envMap(ToolEnv(in))
-	for _, k := range []string{"HTTP_PROXY", "https_proxy", "NO_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "PAGER", "DEBIAN_FRONTEND", "TERM", "LANG", "TZ", "PLAYWRIGHT_BROWSERS_PATH", "NODE_PATH"} {
+	for _, k := range []string{"HTTP_PROXY", "https_proxy", "NO_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "PAGER", "DEBIAN_FRONTEND", "TERM", "LANG", "TZ", "PLAYWRIGHT_BROWSERS_PATH"} {
 		if _, ok := got[k]; !ok {
 			t.Errorf("allow-listed %s was dropped", k)
 		}
@@ -57,7 +57,7 @@ func TestToolEnvKeepsOnlyAllowListAndFixedValues(t *testing.T) {
 			t.Errorf("name %s is outside the allow-list and the fixed set", k)
 		}
 	}
-	for _, k := range []string{"ARTEX_PG_DSN", "ANTHROPIC_API_KEY", "ARTEX_LLM_PROXY", "LD_PRELOAD", "LD_LIBRARY_PATH", "NODE_OPTIONS", "BASH_ENV", "PYTHONPATH", "PGPASSWORD", "SHELL", "MALFORMED"} {
+	for _, k := range []string{"ARTEX_PG_DSN", "ANTHROPIC_API_KEY", "ARTEX_LLM_PROXY", "LD_PRELOAD", "LD_LIBRARY_PATH", "NODE_OPTIONS", "NODE_PATH", "BASH_ENV", "PYTHONPATH", "PGPASSWORD", "SHELL", "MALFORMED"} {
 		if _, ok := got[k]; ok {
 			t.Errorf("%s reached the tool environment", k)
 		}
@@ -249,6 +249,29 @@ func TestToolEnvDropsProxyValuesWithCredentials(t *testing.T) {
 	for _, kv := range ToolEnv(in) {
 		if strings.Contains(kv, "canary") {
 			t.Errorf("credential in %q", kv)
+		}
+	}
+}
+
+// NODE_PATH reaches a tool process only as the image's fixed global module directory (issue 572):
+// any other value from the server's environment is dropped, like NODE_OPTIONS and PYTHONPATH.
+func TestToolEnvNodePathOnlyTheFixedValue(t *testing.T) {
+	if got := envMap(ToolEnv([]string{"NODE_PATH=" + ToolNodePath})); got["NODE_PATH"] != ToolNodePath {
+		t.Errorf("NODE_PATH=%s was not passed: %q", ToolNodePath, got["NODE_PATH"])
+	}
+	for _, in := range [][]string{
+		{"NODE_PATH=/tmp/x"},
+		{"NODE_PATH=/usr/lib/node_modules:/tmp/x"},
+		{"NODE_PATH=" + ToolNodePath, "NODE_PATH=/tmp/x"}, // the last value counts, as for the child
+		{},
+	} {
+		if v, ok := envMap(ToolEnv(in))["NODE_PATH"]; ok {
+			t.Errorf("ToolEnv(%q) passed NODE_PATH=%q", in, v)
+		}
+	}
+	for _, k := range passEnv {
+		if k == "NODE_PATH" {
+			t.Error("NODE_PATH must not be in passEnv")
 		}
 	}
 }
