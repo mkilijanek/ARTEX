@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -228,11 +229,11 @@ func SandboxScopeDialContext(label string, policy *sandbox.EgressPolicy, baseDia
 		}
 		ip, err := policy.ResolveAndCheck(ctx, host)
 		if err != nil {
-			return nil, fmt.Errorf("sandbox %s blocked: %w", label, err)
+			return nil, SandboxRefusal(0) // typed; the sandbox's text names hosts and addresses
 		}
 		pinned := net.JoinHostPort(ip.String(), strconv.Itoa(port))
 		if baseDial != nil {
-			return baseDial(ctx, network, pinned)
+			return baseDial(withSandboxDialName(ctx, host), network, pinned)
 		}
 		var d net.Dialer
 		return d.DialContext(ctx, network, pinned)
@@ -264,14 +265,34 @@ func sandboxScopeDialContext(baseDial func(ctx context.Context, network, addr st
 		}
 		pinnedIP, err := SandboxEgressPolicy(ctx).ResolveAndCheck(ctx, host)
 		if err != nil {
-			return nil, fmt.Errorf("sandbox WebFetch blocked: %w", err)
+			return nil, SandboxRefusal(0) // typed; the sandbox's text names hosts and addresses
 		}
 		pinnedAddr := net.JoinHostPort(pinnedIP.String(), strconv.Itoa(port))
 		if baseDial != nil {
-			return baseDial(ctx, network, pinnedAddr)
+			return baseDial(withSandboxDialName(ctx, host), network, pinnedAddr)
 		}
 		var d net.Dialer
 		return d.DialContext(ctx, network, pinnedAddr)
+	}
+}
+
+// sandboxScopeCheckRedirect runs the target policy's redirect check (which rewrites the hop's
+// URL to its canonical authority), then, in ARTEX_SANDBOX=required mode, the task's sandbox
+// scope on that same URL. Through a proxy the sandbox dialer sees only the proxy, so without
+// this a redirect hop's own destination would get one layer's decision. A refusal is a typed
+// SandboxEgressDenied for the hop; a context without task sandbox info allows no host.
+func sandboxScopeCheckRedirect(next func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if err := next(req, via); err != nil {
+			return err
+		}
+		if !SandboxRequired() {
+			return nil
+		}
+		if err := SandboxEgressPolicy(req.Context()).CheckURL(req.Context(), req.URL.String()); err != nil {
+			return SandboxRefusal(len(via))
+		}
+		return nil
 	}
 }
 
@@ -293,7 +314,8 @@ func (t *sandboxScopeWebFetchTool) Call(ctx context.Context, input json.RawMessa
 			return actool.Errorf("Error: sandbox WebFetch blocked: missing task sandbox context (no local fallback)"), nil
 		}
 		if err := SandboxEgressPolicy(ctx).CheckURL(ctx, in.URL); err != nil {
-			return actool.Errorf(fmt.Sprintf("Error: sandbox WebFetch blocked: %v", err)), nil
+			// Typed, fixed reason: the sandbox's text names hosts and resolved addresses.
+			return actool.Errorf(SandboxRefusal(0).Error()), nil
 		}
 	}
 	return t.CoreTool.Call(ctx, input, tc)

@@ -62,7 +62,7 @@ func TestSandboxWebFetchBlocksNonScopeIP(t *testing.T) {
 		if callErr != nil {
 			t.Fatalf("WebFetch(%s) unexpected error: %v", target, callErr)
 		}
-		if !res.IsError || !strings.Contains(res.Flatten(), "sandbox WebFetch blocked") {
+		if !res.IsError || !strings.Contains(res.Flatten(), SandboxEgressDenied+": ") {
 			t.Fatalf("WebFetch(%s) should have been blocked, got isError=%v text=%q", target, res.IsError, res.Flatten())
 		}
 	}
