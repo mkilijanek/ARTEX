@@ -1362,8 +1362,15 @@ func (t *Traffic) compactIndex() error {
 	// A legacy database has just been converted, so later deletions can reclaim
 	// space on their own instead of waiting for another purge.
 	t.incrementalVacuum = mode == autoVacuumIncremental
-	if _, err := conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+	// A checkpoint a reader blocks past busy_timeout is not an error: it comes
+	// back as busy=1 with the WAL left as it was, old frames included. The
+	// physical cleanup must not count that as done.
+	var busy, logFrames, done int
+	if err := conn.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &done); err != nil {
 		return fmt.Errorf("truncate WAL: %w", err)
+	}
+	if busy != 0 {
+		return errors.New("truncate WAL: a reader kept the checkpoint from completing")
 	}
 	return nil
 }

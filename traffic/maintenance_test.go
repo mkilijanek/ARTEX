@@ -2,6 +2,7 @@ package traffic
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -136,5 +137,34 @@ func TestPhysicalCleanupNotNeededForCleanStore(t *testing.T) {
 	st := tr.Maintenance()
 	if st.LogicalSanitization != StateDone || st.IndexSanitization != StateDone || st.PhysicalCleanup != StateNotNeeded {
 		t.Fatalf("clean store: %+v", st)
+	}
+}
+
+// TestCompactIndexFailsWhenWALNotTruncated: a reader that outlasts busy_timeout
+// keeps the TRUNCATE checkpoint from completing, which SQLite reports as a busy
+// row rather than an error. The old WAL frames are then still on disk, so the
+// physical cleanup must fail (and stay pending) instead of being reported done.
+func TestCompactIndexFailsWhenWALNotTruncated(t *testing.T) {
+	tr, err := Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	<-tr.remediated
+	if _, err := tr.db.Exec(`INSERT INTO maintenance_state(key,value) VALUES('review-probe','x')`); err != nil {
+		t.Fatal(err)
+	}
+	rtx, err := tr.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtx.Rollback() //nolint:errcheck // read-only
+	var n int
+	if err := rtx.QueryRow(`SELECT count(*) FROM maintenance_state`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	err = tr.compactIndex()
+	if err == nil || !strings.Contains(err.Error(), "truncate WAL") {
+		t.Fatalf("compactIndex with a reader holding the WAL: %v", err)
 	}
 }

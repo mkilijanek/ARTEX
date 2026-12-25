@@ -79,6 +79,14 @@ func (t *Traffic) rewriteLegacyRequest(rel string) (bool, error) {
 		return false, err
 	}
 	defer f.Close()
+	// os.Open follows a link: a link swapped in after the Lstat above would be
+	// read, and its target's content written here. The open file must be the
+	// regular file that was checked.
+	if ofi, err := f.Stat(); err != nil {
+		return false, err
+	} else if !os.SameFile(fi, ofi) {
+		return false, errors.New("legacy request.http changed while it was opened")
+	}
 	br := bufio.NewReader(f)
 	head, blank, err := readLegacyHead(br)
 	if err != nil {
