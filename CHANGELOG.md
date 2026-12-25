@@ -4,6 +4,28 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Security: the recording proxy listens on the container's loopback and is no longer published (Refs #657)
+
+- The traffic recording proxy has no authentication. The image started it with `-proxy :8788`, so it listened on
+  every interface of the `artex` container, and the Compose files published it on the host's `127.0.0.1:8788`. Local
+  users of the Docker host and containers on the Compose `default` and `runner-net` networks could use it as an open
+  forward proxy and MITM: egress from the ARTEX process (including the credential-free egress forwarder, and the
+  global egress proxy as its upstream with capture on), without target policy, writing unattributed exchanges into the
+  traffic store. Workers were not affected, and nothing was published on external host interfaces.
+- The image now starts it with `-proxy 127.0.0.1:8788` (the binary's default) and no longer `EXPOSE`s 8788.
+  `docker-compose.yml`, `example-deployment/docker-compose.yml` and `example-deployment/docker-compose.lan.yml` no
+  longer publish 8788. `docker-compose.bench.yml` (host networking, not buildable as shipped) documents that the proxy
+  must stay on loopback there.
+- Unchanged: the panel's own users of the proxy (WebFetch, the http tool, tool processes, the browser MCP server,
+  asset enrichment) run in the same container; the address they get is `http://127.0.0.1:8788` as before.
+- There is no supported non-loopback setting until proxy authentication exists (#656). New tests in `cmd/artex` pin
+  the loopback default, the image's `-proxy` and the absence of an 8788 publish in the shipped Compose files.
+- **Operator migration:** setting `HTTP_PROXY=http://127.0.0.1:8788` on the Docker host no longer works. Use the
+  traffic capture browser extension (authenticated `POST /api/traffic/ingest`) for manual capture, or run a one-off
+  request inside the container (`docker compose exec artex curl -x http://127.0.0.1:8788 ...`); see README.md,
+  "Traffic recording proxy". A local override that still publishes `127.0.0.1:8788:8788` starts but leads nowhere;
+  remove it. A custom `command:` with `-proxy :8788` restores the old exposure; change it to `-proxy 127.0.0.1:8788`.
+
 ### Security: a host delete on Windows no longer selects a store directory through a path alias (Refs #558)
 
 - Host deletes map each host to a legacy directory under `<data>/traffic` and move it away:

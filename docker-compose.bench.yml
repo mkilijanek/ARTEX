@@ -20,6 +20,10 @@ services:
     # Shares the network with the physical machine: the container uses the host network stack directly and can reach the target machine network on the host/VPN.
     # In host mode no ports mapping is needed; the container binds host ports directly: 8787 (UI/API), 8788 (proxy),
     # and the internal PostgreSQL 5432 — make sure these three host ports are free (stop any local services occupying them before testing).
+    # The recording proxy has no authentication. With host networking its address is a host address, so the image
+    # must start it with `-proxy 127.0.0.1:8788` (the binary's default); even then every local user of the host can
+    # use it, so run the benchmark only on a single-user machine. `-proxy :8788` would expose it on every host
+    # interface and is not supported (issue 657). Dockerfile.bench is not in the tree; this file is kept for reference.
     network_mode: host
     restart: "no"
 

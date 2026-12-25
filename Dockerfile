@@ -255,6 +255,8 @@ COPY --chown=0:0 skills/ /app/skills.dist/
 COPY --chown=0:0 skills/ /app/skills/
 # persistence point for data/ (SQLite + jwt.key)
 VOLUME ["/app/data"]
-EXPOSE 8787 8788
+# The recording proxy has no authentication, so it listens on the container's own loopback only:
+# the panel's clients reach it there, and nothing outside the container can (issue 657).
+EXPOSE 8787
 ENTRYPOINT ["/app/start.sh"]
-CMD ["-addr", ":8787", "-proxy", ":8788"]
+CMD ["-addr", ":8787", "-proxy", "127.0.0.1:8788"]
