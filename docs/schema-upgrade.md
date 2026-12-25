@@ -1062,7 +1062,8 @@ source)` (issue #542, ADR 0022 C7). The file of `5015` is unchanged.
   run_id, subject_kind, subject_key, kind)` has more than one source, it raises and changes nothing (not the ledger,
   not the key, not a row). Restore the pre-upgrade dump instead. Where no run has two sources for one subject and kind,
   it deletes no row.
-  Run it **first** of all the recipes (before `rollback-drop-5022.sql`); the others refuse while `5023` is recorded.
+  Run it right after `rollback-drop-5024.sql` (it refuses while `5024` is recorded) and before
+  `rollback-drop-5022.sql` (see "Order of the recipes"); the others refuse while `5023` is recorded.
   Tested by `TestMigrationASMObservationSourceKeyDropRecipeIsGuardedAndReversible`, which runs up, down and up again
   on a populated table.
 - **Number.** `5023` is the next free number after `5022` (ADR 0022 C10); it was provisional until it merged on main
