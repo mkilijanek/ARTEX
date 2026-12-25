@@ -55,8 +55,10 @@ func TestEvidencePolicyRemovesHistoricalCredentialVariants(t *testing.T) {
 		{"folded header shape", "GET / HTTP/1.1\nX-Foo: a\n\tProxy-Authorization: Basic " + secret + "\nX-K: kept\n", "GET / HTTP/1.1\nX-Foo: a\nX-K: kept\n", false},
 		{"lone CR", "GET / HTTP/1.1\r\nX-Foo: a\rProxy-Authorization: Basic " + secret + "\r\nX-K: kept\r\n", "GET / HTTP/1.1\r\nX-Foo: a\r\nX-K: kept\r\n", false},
 		{"lone CR split tail", "GET / HTTP/1.1\nX-Foo: a\rproxy-authorization: Basic SYNTH-PROXY\r-SECRET\nX-K: kept\n", "GET / HTTP/1.1\nX-Foo: a\nX-K: kept\n", false},
-		{"blank line injected", "GET / HTTP/1.1\nx-a: v\n\n proxy-authorization: Basic " + secret + "\nbody-line\n", "GET / HTTP/1.1\nx-a: v\n\nbody-line\n", true},
-		{"blank line injected, folded", "GET / HTTP/1.1\nx-a: v\n\nProxy-Authorization: Basic\n\t" + secret + "\nbody-line\n", "GET / HTTP/1.1\nx-a: v\n\nbody-line\n", true},
+		{"blank line injected", "GET / HTTP/1.1\nx-a: v\n\n proxy-authorization: Basic " + secret + "\nX-After: kept\n", "GET / HTTP/1.1\nx-a: v\n\nX-After: kept\n", true},
+		{"blank line injected, folded", "GET / HTTP/1.1\nx-a: v\n\nProxy-Authorization: Basic\n\t" + secret + "\nX-After: kept\n", "GET / HTTP/1.1\nx-a: v\n\nX-After: kept\n", true},
+		{"blank line injected, bare LF split", "GET / HTTP/1.1\nx-a: v\n\nProxy-Authorization: Basic SYNTH-PROXY\n-SECRET\nX-After: kept\n", "GET / HTTP/1.1\nx-a: v\n\nX-After: kept\n", true},
+		{"digest uri with colon", "GET / HTTP/1.1\nProxy-Authorization: Digest username=\"u\"\nuri=\"http://h/a:b\", response=\"" + secret + "\"\nX-K: kept\n", "GET / HTTP/1.1\nX-K: kept\n", false},
 		{"blank line injected, lone CR", "GET / HTTP/1.1\nx-a: v\n\nbody\rProxy-Authorization: " + secret + "\n", "GET / HTTP/1.1\nx-a: v\n\nbody\n", true},
 	}
 	for _, c := range cases {
@@ -112,11 +114,70 @@ func TestEvidencePolicyKeepsProtocolEvidence(t *testing.T) {
 }
 
 func TestEvidenceView(t *testing.T) {
-	v := NewEvidenceView("a", "a")
+	v := NewEvidenceView(false, ReqHeadObserved)
 	if !v.Sanitized || v.WireExact || v.HeadModified || v.RedactionPolicy != EvidencePolicyVersion || v.ReqHeadSource != ReqHeadObserved {
 		t.Errorf("unexpected view %+v", v)
 	}
-	if !NewEvidenceView("a", "b").HeadModified {
+	if !NewEvidenceView(true, ReqHeadUnknown).HeadModified {
 		t.Error("a changed head must be marked modified")
+	}
+}
+
+// TestReviewR3Vectors pins the two gaps of the #670 review (R3) with the
+// reviewer's own synthetic vectors (S = sentinel).
+func TestReviewR3Vectors(t *testing.T) {
+	const s = "SENTINELR3"
+	// 1. A bare-LF continuation that contains a colon (a Digest uri) is part of the dropped header.
+	digest := "GET / HTTP/1.1\nProxy-Authorization: Digest username=\"u\"\nuri=\"/a:b\", response=\"" + s + "\"\nHost: a\n"
+	for name, f := range map[string]func(string) string{"request": SanitizeRequestHead, "stored": SanitizeStoredHead} {
+		got := f(digest)
+		if strings.Contains(got, s) || strings.Contains(got, "uri=") {
+			t.Errorf("%s: bare-LF continuation with a colon kept: %q", name, got)
+		}
+		if !strings.Contains(got, "Host: a\n") {
+			t.Errorf("%s: the next header was dropped: %q", name, got)
+		}
+		if f(got) != got {
+			t.Errorf("%s: not idempotent", name)
+		}
+	}
+	// 2. Stored head: injected blank line, then a header split by a bare LF.
+	stored := "GET / HTTP/1.1\nHost: a\n\nProxy-Authorization: Basic A\n" + s + "\n"
+	if got := SanitizeStoredHead(stored); strings.Contains(got, s) {
+		t.Errorf("stored: colon-less continuation after an injected blank line kept: %q", got)
+	}
+	// A legacy request.http body after the blank line is still untouched by SanitizeRequestHead.
+	legacy := "POST / HTTP/1.1\nHost: a\n\nbody-line\nuri=\"/a:b\"\n"
+	if got := SanitizeRequestHead(legacy); got != legacy {
+		t.Errorf("legacy body changed: %q", got)
+	}
+	// Ordinary headers after a dropped one survive in both modes, including after an injected blank line.
+	ok := "GET / HTTP/1.1\nProxy-Authorization: Basic A\nX-Token: t\n\nProxy-Authorization: Basic B\nCookie: c=1\n"
+	if got := SanitizeStoredHead(ok); got != "GET / HTTP/1.1\nX-Token: t\n\nCookie: c=1\n" {
+		t.Errorf("stored: legitimate headers not kept: %q", got)
+	}
+}
+
+// TestReqHeadSourceOf (#670 review R8): only exchanges recorded from the
+// cutover on are labelled observed; older ones, imports with old IDs and IDs
+// that cannot be read are forwarded_or_unknown.
+func TestReqHeadSourceOf(t *testing.T) {
+	const since = 1_800_000_000
+	for id, want := range map[string]string{
+		"1800000000-0001":           ReqHeadObserved,
+		"1900000000-0042":           ReqHeadObserved,
+		"1799999999-9999":           ReqHeadUnknown,
+		"9-0000":                    ReqHeadUnknown,
+		"":                          ReqHeadUnknown,
+		"abc-1":                     ReqHeadUnknown,
+		"-1":                        ReqHeadUnknown,
+		"18000000000000000000000-1": ReqHeadUnknown,
+	} {
+		if got := ReqHeadSourceOf(id, since); got != want {
+			t.Errorf("%q: got %s, want %s", id, got, want)
+		}
+	}
+	if ReqHeadSourceOf("1900000000-0001", 0) != ReqHeadUnknown {
+		t.Error("an unknown cutover must label every exchange unknown")
 	}
 }

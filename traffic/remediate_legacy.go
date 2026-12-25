@@ -3,7 +3,9 @@ package traffic
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +14,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/mkilijanek/artex/httphead"
 )
 
 // Legacy request.http files (B3, #656).
@@ -50,21 +54,97 @@ const (
 	// stateLegacyCursor is the maintenance_state key holding the rowid of the
 	// last legacy row a pass has finished; it is removed when the pass ends.
 	stateLegacyCursor = "legacy_files_cursor"
+	// stateLegacyFailed holds how many legacy files the last complete pass
+	// could not rewrite; absent when none. While it is set, logical
+	// sanitization is reported pending and the files are retried at each start.
+	stateLegacyFailed = "legacy_files_failed"
+	// stateLegacyFailedRun counts the failures of the pass in progress.
+	stateLegacyFailedRun = "legacy_files_failed_run"
+	// statePolicy holds the evidence policy version the last complete logical
+	// pass applied; a store whose value differs is scanned again.
+	statePolicy = "evidence_policy"
 )
+
+// EvidencePolicyVersion is httphead.EvidencePolicyVersion, the policy the
+// remediation applies.
+const EvidencePolicyVersion = httphead.EvidencePolicyVersion
+
+func stateInt(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, key string) (int64, error) {
+	v, ok, err := getState(ctx, q, key)
+	if err != nil || !ok {
+		return 0, err
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("maintenance_state %s: %w", key, err)
+	}
+	return n, nil
+}
+
+// legacyFailedCount is the persisted failure count of the last complete pass.
+func legacyFailedCount(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (int64, error) {
+	return stateInt(ctx, q, stateLegacyFailed)
+}
+
+func legacyFailedRun(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (int64, error) {
+	return stateInt(ctx, q, stateLegacyFailedRun)
+}
 
 var errLegacyHeadTooLarge = errors.New("legacy request head too large")
 
+var errLegacyLink = errors.New("legacy traffic path has a link or non-directory component")
+
+// openLegacyDir opens the directory rel of the traffic tree for a legacy file
+// operation (#670 review R4). Every component of rel is looked at without
+// following links, and anything but a real directory is refused; the result
+// is an os.Root, so the files are then opened, created and renamed relative to
+// it, and a component swapped for a link after the check still cannot lead out
+// of the traffic tree. The caller closes it.
+func (t *Traffic) openLegacyDir(rel string) (*os.Root, error) {
+	if !filepath.IsLocal(rel) {
+		return nil, errors.New("invalid legacy traffic path")
+	}
+	root, err := os.OpenRoot(t.dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	prefix := ""
+	for _, c := range strings.Split(filepath.Clean(rel), string(filepath.Separator)) {
+		prefix = filepath.Join(prefix, c)
+		fi, err := root.Lstat(prefix)
+		if err != nil {
+			return nil, err
+		}
+		if !fi.IsDir() {
+			return nil, errLegacyLink
+		}
+	}
+	return root.OpenRoot(rel)
+}
+
 // rewriteLegacyRequest applies the evidence policy to the head of the legacy
 // request.http under rel. It reports whether the file was rewritten. A missing
-// file is not an error; anything other than a regular file is refused.
+// file is not an error; anything other than a regular file, and a path through
+// a link, is refused.
 func (t *Traffic) rewriteLegacyRequest(rel string) (bool, error) {
-	if !filepath.IsLocal(rel) {
-		return false, errors.New("invalid legacy traffic path")
+	dir, err := t.openLegacyDir(rel)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
 	}
-	dir := filepath.Join(t.dir, rel)
+	if err != nil {
+		return false, err
+	}
+	defer dir.Close()
 	removeStaleLegacyTemps(dir)
-	path := filepath.Join(dir, "request.http")
-	fi, err := os.Lstat(path)
+	const name = "request.http"
+	fi, err := dir.Lstat(name)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
@@ -74,14 +154,14 @@ func (t *Traffic) rewriteLegacyRequest(rel string) (bool, error) {
 	if !fi.Mode().IsRegular() {
 		return false, errors.New("legacy request.http is not a regular file")
 	}
-	f, err := os.Open(path)
+	f, err := dir.Open(name)
 	if err != nil {
 		return false, err
 	}
 	defer f.Close()
-	// os.Open follows a link: a link swapped in after the Lstat above would be
-	// read, and its target's content written here. The open file must be the
-	// regular file that was checked.
+	// Open follows a link inside the root: a link swapped in after the Lstat
+	// above would be read. The open file must be the regular file that was
+	// checked.
 	if ofi, err := f.Stat(); err != nil {
 		return false, err
 	} else if !os.SameFile(fi, ofi) {
@@ -96,7 +176,7 @@ func (t *Traffic) rewriteLegacyRequest(rel string) (bool, error) {
 	if clean == head {
 		return false, nil
 	}
-	tmp, err := os.CreateTemp(dir, legacyTempPrefix+"*")
+	tmpName, tmp, err := createLegacyTemp(dir, fi.Mode().Perm())
 	if err != nil {
 		return false, err
 	}
@@ -104,7 +184,7 @@ func (t *Traffic) rewriteLegacyRequest(rel string) (bool, error) {
 	defer func() {
 		if !done {
 			tmp.Close()
-			os.Remove(tmp.Name())
+			dir.Remove(tmpName)
 		}
 	}()
 	if err := tmp.Chmod(fi.Mode().Perm()); err != nil {
@@ -122,12 +202,29 @@ func (t *Traffic) rewriteLegacyRequest(rel string) (bool, error) {
 	if err := tmp.Close(); err != nil {
 		return false, err
 	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
+	if err := dir.Rename(tmpName, name); err != nil {
 		return false, err
 	}
 	done = true
-	syncDir(dir)
+	syncRootDir(dir)
 	return true, nil
+}
+
+// createLegacyTemp creates a new temporary file in dir, exclusively.
+func createLegacyTemp(dir *os.Root, perm fs.FileMode) (string, *os.File, error) {
+	for range 100 {
+		var rnd [8]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return "", nil, err
+		}
+		name := legacyTempPrefix + hex.EncodeToString(rnd[:])
+		f, err := dir.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm&0o600|0o600)
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		return name, f, err
+	}
+	return "", nil, errors.New("cannot create a temporary legacy file")
 }
 
 // readLegacyHead reads the request line and header lines of a legacy file, up
@@ -155,19 +252,24 @@ func readLegacyHead(br *bufio.Reader) (head, blank string, err error) {
 }
 
 // removeStaleLegacyTemps removes temporary files a crashed rewrite left in dir.
-func removeStaleLegacyTemps(dir string) {
-	matches, _ := filepath.Glob(filepath.Join(dir, legacyTempPrefix+"*"))
-	for _, m := range matches {
-		if fi, err := os.Lstat(m); err == nil && fi.Mode().IsRegular() {
-			os.Remove(m)
+func removeStaleLegacyTemps(dir *os.Root) {
+	d, err := dir.Open(".")
+	if err != nil {
+		return
+	}
+	ents, _ := d.ReadDir(-1)
+	d.Close()
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), legacyTempPrefix) && e.Type().IsRegular() {
+			dir.Remove(e.Name())
 		}
 	}
 }
 
-// syncDir makes a rename in dir durable. Best effort: not every platform can
-// fsync a directory.
-func syncDir(dir string) {
-	if d, err := os.Open(dir); err == nil {
+// syncRootDir makes a rename in dir durable. Best effort: not every platform
+// can fsync a directory.
+func syncRootDir(dir *os.Root) {
+	if d, err := dir.Open("."); err == nil {
 		_ = d.Sync()
 		d.Close()
 	}

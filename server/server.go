@@ -209,6 +209,13 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	}
 	s.evKeys = newEvidenceKeyring(dataDir, keyDir, hasEvidence)
 	s.evKeys.init()
+	if m.pg != nil {
+		// From now on recorded request heads are the observed request (#670
+		// review R8); exchanges recorded earlier are labelled forwarded_or_unknown.
+		if _, err := m.pg.MarkEvidenceObservedSince(time.Now()); err != nil {
+			log.Printf("[evidence] cannot record the observed-head cutover; heads are labelled forwarded_or_unknown: %v", err)
+		}
+	}
 	s.engine.SetSandbox(s.sandboxClient, s.sandboxMode, dataDir)
 	if s.sandboxMode != "" {
 		agent.SetSandboxExecutor(&agent.SandboxExecutor{

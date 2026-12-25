@@ -65,7 +65,7 @@ func TestPhysicalCleanupWaitsForMaintenanceWindow(t *testing.T) {
 	defer func() { freeBytes = defaultFreeBytes }()
 
 	// While the cleanup holds the store, observations are dropped and counted.
-	tr.maint.Store(true)
+	tr.maint.Add(1)
 	if st := tr.Maintenance(); st.Recording != RecordingPaused {
 		t.Errorf("recording status during maintenance: %q", st.Recording)
 	}
@@ -74,7 +74,7 @@ func TestPhysicalCleanupWaitsForMaintenanceWindow(t *testing.T) {
 	if err := tr.RecordExternal(ExternalExchange{Method: "GET", URL: "https://window.example.com/ext", Status: 200}); err == nil {
 		t.Error("extension ingest during maintenance must report the exchange as not recorded")
 	}
-	tr.maint.Store(false)
+	tr.maint.Add(-1)
 	if after, _ := tr.Count(); after != before {
 		t.Errorf("an exchange was recorded during maintenance (%d -> %d)", before, after)
 	}
@@ -89,6 +89,14 @@ func TestPhysicalCleanupWaitsForMaintenanceWindow(t *testing.T) {
 	defer func() { compactHook = nil }()
 	if err := tr.StartPhysicalCleanup(); err != nil {
 		t.Fatal(err)
+	}
+	// R6: the run is reserved before the 202: a status read at once shows it
+	// running, and a concurrent request is refused.
+	if st := tr.Maintenance(); st.PhysicalCleanup != StateRunning {
+		t.Errorf("status right after the start: %+v", st)
+	}
+	if !errors.Is(tr.StartPhysicalCleanup(), ErrCleanupBusy) {
+		t.Error("a concurrent start must be refused once one is reserved")
 	}
 	<-held
 	got := make(chan MaintenanceStatus, 1)
@@ -166,5 +174,42 @@ func TestCompactIndexFailsWhenWALNotTruncated(t *testing.T) {
 	err = tr.compactIndex()
 	if err == nil || !strings.Contains(err.Error(), "truncate WAL") {
 		t.Fatalf("compactIndex with a reader holding the WAL: %v", err)
+	}
+}
+
+// TestDeleteAllCompactionPausesRecordingObservably (#670 review R7): the VACUUM
+// of DeleteAll pauses recording like the physical cleanup: exchanges are
+// dropped and counted, the status says what holds the store, and the pause is
+// reported afterwards.
+func TestDeleteAllCompactionPausesRecordingObservably(t *testing.T) {
+	tr, _ := openTraffic(t)
+	<-tr.remediated
+	tr.record(newFlow("all.example.com", "GET", "/before", nil, []byte("ok")))
+	var during MaintenanceStatus
+	compactHook = func() {
+		during = tr.Maintenance()
+		tr.record(newFlow("all.example.com", "GET", "/during", nil, []byte("ok")))
+	}
+	defer func() { compactHook = nil }()
+	before := tr.Maintenance().DroppedObservations
+	if _, _, err := tr.DeleteAll(); err != nil {
+		t.Fatal(err)
+	}
+	if during.Recording != RecordingPaused || during.MaintenanceActivity != "delete_all_compaction" {
+		t.Errorf("status during the DeleteAll VACUUM: %+v", during)
+	}
+	st := tr.Maintenance()
+	if st.Recording != RecordingActive || st.DroppedObservations != before+1 {
+		t.Errorf("after DeleteAll: %+v", st)
+	}
+	if p := st.LastRecordingPause; p == nil || p.Activity != "delete_all_compaction" || p.DroppedObservations != 1 || p.Error != "" {
+		t.Errorf("pause not reported: %+v", p)
+	}
+	if n, _ := tr.Count(); n != 0 {
+		t.Errorf("an exchange was recorded during the VACUUM: %d", n)
+	}
+	tr.record(newFlow("all.example.com", "GET", "/after", nil, []byte("ok")))
+	if n, _ := tr.Count(); n != 1 {
+		t.Error("recording did not resume after DeleteAll")
 	}
 }

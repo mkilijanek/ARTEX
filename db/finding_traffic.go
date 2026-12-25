@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/mkilijanek/artex/evidenceid"
@@ -165,6 +167,7 @@ func (s TrafficEvidenceSnapshot) Normalize() TrafficEvidenceSnapshot {
 // archives read the table directly and keep the original bytes.
 func (s TrafficEvidenceSnapshot) Served() TrafficEvidenceSnapshot {
 	s.ReqHead = httphead.SanitizeStoredHead(s.ReqHead)
+	s.RespHead = httphead.SanitizeResponseHead(s.RespHead)
 	return s
 }
 
@@ -289,6 +292,7 @@ func FindingTrafficTx(tx *sql.Tx, findingID int64) (*FindingTraffic, error) {
 		}
 		return nil, err
 	}
+	since, _ := evidenceObservedSince(tx) // read before the rows: one statement at a time on a transaction
 	rows, err := tx.Query(`SELECT b.id,b.finding_id,b.snapshot_id,b.role,b.note,b.position,b.created_at,to_jsonb(s)
 FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id WHERE b.finding_id=$1 ORDER BY b.position,b.id`, findingID)
 	if err != nil {
@@ -304,9 +308,7 @@ FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snap
 		if err := json.Unmarshal(raw, &b.Snapshot); err != nil {
 			return nil, err
 		}
-		stored := b.Snapshot.ReqHead
-		b.Snapshot = b.Snapshot.Served()
-		b.EvidenceView = httphead.NewEvidenceView(stored, b.Snapshot.ReqHead)
+		b.EvidenceView = servedView(&b.Snapshot, since)
 		out.Bindings = append(out.Bindings, b)
 	}
 	return out, rows.Err()
@@ -549,9 +551,59 @@ func (d *DB) GetTrafficEvidenceSnapshotView(ctx context.Context, id string) (*Tr
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, view, err
 	}
-	stored := out.ReqHead
-	out = out.Served()
-	return &out, httphead.NewEvidenceView(stored, out.ReqHead), nil
+	since, _ := evidenceObservedSince(d)
+	view = servedView(&out, since)
+	return &out, view, nil
+}
+
+// EvidenceObservedSinceSetting holds the unix time from which this deployment
+// records observed request heads under the evidence policy (#670 review R8).
+// It is written once, at the first start of a build with the policy, and never
+// changed.
+const EvidenceObservedSinceSetting = "evidence_observed_since"
+
+var observedSince atomic.Int64
+
+// MarkEvidenceObservedSince records now as the cutover if none is recorded yet
+// and returns the recorded value. The server calls it at start.
+func (d *DB) MarkEvidenceObservedSince(now time.Time) (int64, error) {
+	if _, err := d.InsertSettingIfAbsent(EvidenceObservedSinceSetting, strconv.FormatInt(now.Unix(), 10)); err != nil {
+		return 0, err
+	}
+	return evidenceObservedSince(d)
+}
+
+// evidenceObservedSince reads the cutover (0 when none is recorded). It is
+// cached once read: the value never changes.
+func evidenceObservedSince(q interface {
+	QueryRow(string, ...any) *sql.Row
+}) (int64, error) {
+	if v := observedSince.Load(); v > 0 {
+		return v, nil
+	}
+	var v string
+	err := q.QueryRow(`SELECT value FROM settings WHERE key=$1`, EvidenceObservedSinceSetting).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	observedSince.Store(n)
+	return n, nil
+}
+
+// servedView replaces s with its served view and returns the evidence view:
+// whether the policy changed either head, and the provenance of the request
+// head (observed only for exchanges recorded since the cutover).
+func servedView(s *TrafficEvidenceSnapshot, since int64) httphead.EvidenceView {
+	reqBefore, respBefore := s.ReqHead, s.RespHead
+	*s = s.Served()
+	return httphead.NewEvidenceView(reqBefore != s.ReqHead || respBefore != s.RespHead, httphead.ReqHeadSourceOf(s.SourceTrafficID, since))
 }
 
 // HasEvidenceSnapshots reports whether any finding evidence snapshot exists, live

@@ -42,16 +42,22 @@ import (
 // SQLite and stays pending; low disk space keeps it pending with reason
 // insufficient_disk.
 const (
-	StatePending    = "pending"
-	StateRunning    = "running"
-	StateDone       = "done"
-	StateNotNeeded  = "not_needed"
-	ReasonRunning   = "remediation_in_progress"
-	ReasonWindow    = "maintenance_window_required"
-	ReasonDisk      = "insufficient_disk"
-	ReasonFailed    = "failed"
-	RecordingActive = "active"
-	RecordingPaused = "paused_for_maintenance"
+	StatePending   = "pending"
+	StateRunning   = "running"
+	StateDone      = "done"
+	StateNotNeeded = "not_needed"
+	ReasonRunning  = "remediation_in_progress"
+	ReasonWindow   = "maintenance_window_required"
+	ReasonDisk     = "insufficient_disk"
+	ReasonFailed   = "failed"
+	// ReasonLegacyFailed: logical sanitization is pending because legacy
+	// request.http files could not be rewritten; they are retried at each start.
+	ReasonLegacyFailed = "legacy_files_failed"
+	// ReasonPolicyChanged: the store was sanitized under an older evidence
+	// policy and is being scanned again under the current one.
+	ReasonPolicyChanged = "evidence_policy_changed"
+	RecordingActive     = "active"
+	RecordingPaused     = "paused_for_maintenance"
 
 	statePhysical    = "physical_cleanup"
 	stateLastCleanup = "last_physical_cleanup"
@@ -86,22 +92,41 @@ type CleanupRun struct {
 	Error               string    `json:"error,omitempty"`
 }
 
+// RecordingPause reports one interval in which a VACUUM held the store and
+// recording was paused.
+type RecordingPause struct {
+	Activity            string    `json:"activity"`
+	StartedAt           time.Time `json:"started_at"`
+	PausedMS            int64     `json:"paused_ms"`
+	DroppedObservations int64     `json:"dropped_observations"`
+	Error               string    `json:"error,omitempty"`
+}
+
 // MaintenanceStatus is the observable state of the store's #656 cleanup and of
 // recording.
 type MaintenanceStatus struct {
-	LogicalSanitization   string      `json:"logical_sanitization"`
-	IndexSanitization     string      `json:"index_sanitization"`
-	PhysicalCleanup       string      `json:"physical_cleanup"`
-	PhysicalPendingReason string      `json:"physical_pending_reason,omitempty"`
-	IndexBytes            int64       `json:"index_bytes"`
-	CompactNeedBytes      uint64      `json:"compact_need_bytes,omitempty"`
-	FreeBytes             uint64      `json:"free_bytes,omitempty"`
-	AutoCompactMaxBytes   int64       `json:"auto_compact_max_bytes"`
-	Recording             string      `json:"recording"`
-	DroppedObservations   int64       `json:"dropped_observations"`
-	LegacyFilesRewritten  int64       `json:"legacy_files_rewritten"`
-	LegacyFilesFailed     int64       `json:"legacy_files_failed"`
-	LastPhysicalCleanup   *CleanupRun `json:"last_physical_cleanup,omitempty"`
+	LogicalSanitization  string `json:"logical_sanitization"`
+	LogicalPendingReason string `json:"logical_pending_reason,omitempty"`
+	// EvidencePolicy is the evidence policy the store was last sanitized
+	// under ("" before the first complete pass).
+	EvidencePolicy        string `json:"evidence_policy"`
+	IndexSanitization     string `json:"index_sanitization"`
+	PhysicalCleanup       string `json:"physical_cleanup"`
+	PhysicalPendingReason string `json:"physical_pending_reason,omitempty"`
+	IndexBytes            int64  `json:"index_bytes"`
+	CompactNeedBytes      uint64 `json:"compact_need_bytes,omitempty"`
+	FreeBytes             uint64 `json:"free_bytes,omitempty"`
+	AutoCompactMaxBytes   int64  `json:"auto_compact_max_bytes"`
+	Recording             string `json:"recording"`
+	// MaintenanceActivity names what pauses recording while Recording is
+	// paused: physical_cleanup or delete_all_compaction.
+	MaintenanceActivity string `json:"maintenance_activity,omitempty"`
+	// LastRecordingPause reports the last pause of recording by any VACUUM.
+	LastRecordingPause   *RecordingPause `json:"last_recording_pause,omitempty"`
+	DroppedObservations  int64           `json:"dropped_observations"`
+	LegacyFilesRewritten int64           `json:"legacy_files_rewritten"`
+	LegacyFilesFailed    int64           `json:"legacy_files_failed"`
+	LastPhysicalCleanup  *CleanupRun     `json:"last_physical_cleanup,omitempty"`
 }
 
 // maintState is the in-memory part of MaintenanceStatus.
@@ -111,7 +136,39 @@ type maintState struct {
 	need, free    uint64
 	last          *CleanupRun
 	legacyDone    int64
-	legacyFailed  int64
+	// policy and legacyFailed mirror maintenance_state for the status built
+	// from memory while the VACUUM holds the database.
+	policy       string
+	legacyFailed int64
+	activity     string
+	lastPause    *RecordingPause
+}
+
+// pauseRecording marks the store as held by a VACUUM: from now until the
+// returned function runs, record() and RecordExternal drop and count each
+// observation. The caller holds wmu around the VACUUM. The returned function
+// ends the pause, logs and records how long it lasted and how many
+// observations were not recorded.
+func (t *Traffic) pauseRecording(activity string) func(error) {
+	dropped := t.dropped.Load()
+	start := time.Now()
+	t.maintMu.Lock()
+	t.maintState.activity = activity
+	t.maintMu.Unlock()
+	t.maint.Add(1)
+	log.Printf("[traffic] %s: recording is paused until it ends", activity)
+	return func(err error) {
+		p := RecordingPause{Activity: activity, StartedAt: start.UTC(), PausedMS: time.Since(start).Milliseconds()}
+		t.maint.Add(-1)
+		p.DroppedObservations = t.dropped.Load() - dropped
+		if err != nil {
+			p.Error = err.Error()
+		}
+		t.maintMu.Lock()
+		t.maintState.lastPause = &p
+		t.maintMu.Unlock()
+		log.Printf("[traffic] %s ended: recording was paused %d ms and %d observations were not recorded", activity, p.PausedMS, p.DroppedObservations)
+	}
 }
 
 func (t *Traffic) indexPath() string { return filepath.Join(t.dir, "_index", "index.sqlite") }
@@ -122,22 +179,31 @@ func (t *Traffic) Maintenance() MaintenanceStatus {
 	if fi, err := os.Stat(t.indexPath()); err == nil {
 		st.IndexBytes = fi.Size()
 	}
-	if t.maint.Load() {
-		st.Recording = RecordingPaused
-	}
 	t.maintMu.Lock()
 	ms := t.maintState
 	t.maintMu.Unlock()
-	st.LegacyFilesRewritten, st.LegacyFilesFailed = ms.legacyDone, ms.legacyFailed
+	if t.maint.Load() > 0 {
+		st.Recording = RecordingPaused
+		st.MaintenanceActivity = ms.activity
+	}
+	st.LastRecordingPause = ms.lastPause
+	st.LegacyFilesRewritten = ms.legacyDone
 	if t.compacting.Load() {
 		// The VACUUM may hold the database for minutes; the status is built
 		// from memory so it stays observable meanwhile. A cleanup only starts
 		// once logical and index sanitization are done.
 		st.LogicalSanitization, st.IndexSanitization, st.PhysicalCleanup = StateDone, StateDone, StateRunning
 		st.LastPhysicalCleanup = ms.last
+		st.EvidencePolicy, st.LegacyFilesFailed = ms.policy, ms.legacyFailed
+		t.logicalPending(&st, ms)
 		return st
 	}
 	ctx := context.Background()
+	st.EvidencePolicy, _, _ = getState(ctx, t.db, statePolicy)
+	st.LegacyFilesFailed, _ = legacyFailedCount(ctx, t.db)
+	t.maintMu.Lock()
+	t.maintState.policy, t.maintState.legacyFailed = st.EvidencePolicy, st.LegacyFilesFailed
+	t.maintMu.Unlock()
 	var version int
 	_ = t.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version)
 	switch version {
@@ -166,6 +232,9 @@ func (t *Traffic) Maintenance() MaintenanceStatus {
 			st.LogicalSanitization = StateRunning
 		}
 	}
+	if version == indexPurged || version == mergePending {
+		t.logicalPending(&st, ms)
+	}
 	st.LastPhysicalCleanup = ms.last
 	if st.LastPhysicalCleanup == nil {
 		if v, ok, _ := getState(ctx, t.db, stateLastCleanup); ok {
@@ -176,6 +245,24 @@ func (t *Traffic) Maintenance() MaintenanceStatus {
 		}
 	}
 	return st
+}
+
+// logicalPending lowers a completed logical state when it is not complete
+// under the current policy: never "done" while a legacy file still holds the
+// credential or while a rescan under a newer policy is outstanding.
+func (t *Traffic) logicalPending(st *MaintenanceStatus, ms maintState) {
+	switch {
+	case st.EvidencePolicy != EvidencePolicyVersion:
+		st.LogicalSanitization, st.IndexSanitization, st.LogicalPendingReason = StatePending, StatePending, ReasonPolicyChanged
+		if ms.remediating {
+			st.LogicalSanitization = StateRunning
+		}
+	case st.LegacyFilesFailed > 0:
+		st.LogicalSanitization, st.LogicalPendingReason = StatePending, ReasonLegacyFailed
+		if ms.remediating {
+			st.LogicalSanitization = StateRunning
+		}
+	}
 }
 
 func (t *Traffic) setPending(reason string, need, free uint64) {
@@ -224,14 +311,17 @@ func (t *Traffic) StartPhysicalCleanup() error {
 	if version != mergePending {
 		return ErrCleanupNotPending
 	}
-	if t.compacting.Load() {
+	// The run is reserved here, before the caller answers 202: a concurrent
+	// request gets ErrCleanupBusy, and a status read right after shows running.
+	if !t.compacting.CompareAndSwap(false, true) {
 		return ErrCleanupBusy
 	}
 	if need, free, fits := t.compactionFits(); !fits {
+		t.compacting.Store(false)
 		t.setPending(ReasonDisk, need, free)
 		return fmt.Errorf("%w: %d MB needed, %d MB free", ErrCleanupNoSpace, need>>20, free>>20)
 	}
-	t.reaping.Go(func() { _ = t.physicalCleanup("admin") })
+	t.reaping.Go(func() { _ = t.reservedCleanup("admin") })
 	return nil
 }
 
@@ -242,6 +332,12 @@ func (t *Traffic) physicalCleanup(trigger string) error {
 	if !t.compacting.CompareAndSwap(false, true) {
 		return ErrCleanupBusy
 	}
+	return t.reservedCleanup(trigger)
+}
+
+// reservedCleanup is physicalCleanup once compacting is reserved; it releases
+// the reservation.
+func (t *Traffic) reservedCleanup(trigger string) error {
 	defer t.compacting.Store(false)
 	if t.stopping() {
 		return context.Canceled
@@ -254,8 +350,8 @@ func (t *Traffic) physicalCleanup(trigger string) error {
 	}
 	run := CleanupRun{Trigger: trigger, StartedAt: time.Now().UTC()}
 	dropped := t.dropped.Load()
-	log.Printf("[traffic] head remediation: physical cleanup started (%s); recording is paused until it ends", trigger)
-	t.maint.Store(true)
+	log.Printf("[traffic] head remediation: physical cleanup started (%s)", trigger)
+	resume := t.pauseRecording("physical_cleanup")
 	t.wmu.Lock()
 	paused := time.Now()
 	if compactHook != nil {
@@ -270,7 +366,7 @@ func (t *Traffic) physicalCleanup(trigger string) error {
 	}
 	run.RecordingPausedMS = time.Since(paused).Milliseconds()
 	t.wmu.Unlock()
-	t.maint.Store(false)
+	resume(err)
 	run.DurationMS = time.Since(run.StartedAt).Milliseconds()
 	run.DroppedObservations = t.dropped.Load() - dropped
 	if err != nil {
@@ -296,11 +392,9 @@ func (t *Traffic) physicalCleanup(trigger string) error {
 // dropForMaintenance reports whether an observation must be dropped because
 // the physical cleanup holds the store, and counts it.
 func (t *Traffic) dropForMaintenance() bool {
-	if !t.maint.Load() {
+	if t.maint.Load() == 0 {
 		return false
 	}
-	if t.dropped.Add(1) == 1 {
-		log.Printf("[traffic] physical cleanup in progress: exchanges are forwarded but not recorded; the count is reported when it ends")
-	}
+	t.dropped.Add(1)
 	return true
 }

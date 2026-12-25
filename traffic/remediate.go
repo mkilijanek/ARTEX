@@ -117,7 +117,6 @@ func (t *Traffic) startRemediation() {
 		t.maintMu.Lock()
 		t.maintState.remediating = false
 		t.maintState.legacyDone += stats.LegacyRewritten
-		t.maintState.legacyFailed += stats.LegacyFailed
 		t.maintMu.Unlock()
 		switch {
 		case err != nil && ctx.Err() != nil:
@@ -132,7 +131,15 @@ func (t *Traffic) startRemediation() {
 	if st, err := os.Stat(filepath.Join(t.dir, "_index", "index.sqlite")); err == nil {
 		size = st.Size()
 	}
-	if version == indexPurged || (rows <= remediateSyncRows && size <= remediateSyncBytes) {
+	// A completed store runs inline only when nothing is to be redone: a policy
+	// rescan or a legacy retry of a large store goes to the background too.
+	upToDate := false
+	if version == indexPurged {
+		applied, _, _ := getState(context.Background(), t.db, statePolicy)
+		failed, _ := legacyFailedCount(context.Background(), t.db)
+		upToDate = applied == EvidencePolicyVersion && failed == 0
+	}
+	if upToDate || (rows <= remediateSyncRows && size <= remediateSyncBytes) {
 		run(context.Background())
 		return
 	}
@@ -170,12 +177,30 @@ func (t *Traffic) remediateStoredHeads(ctx context.Context) (RemediationStats, e
 	if err := conn.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
 		return stats, err
 	}
-	if version == indexPurged {
+	if version != remediationNone && version != mergePending && version != rewriting && version != indexPurged {
+		return stats, fmt.Errorf("unknown traffic index user_version %d", version)
+	}
+	// A pass that completed under an older evidence policy (or under none
+	// recorded) is run again, so a tightened policy reaches rows and index
+	// entries already remediated; legacy files that failed to be rewritten
+	// are retried on every start until none is left (#670 review R1, R3).
+	applied, _, err := getState(ctx, conn, statePolicy)
+	if err != nil {
+		return stats, err
+	}
+	failedBefore, err := legacyFailedCount(ctx, conn)
+	if err != nil {
+		return stats, err
+	}
+	policyRescan := applied != EvidencePolicyVersion && (version == indexPurged || version == mergePending)
+	if version == indexPurged && !policyRescan && failedBefore == 0 {
 		t.ftsReady.Store(t.fts)
 		return stats, nil
 	}
-	if version != remediationNone && version != mergePending && version != rewriting {
-		return stats, fmt.Errorf("unknown traffic index user_version %d", version)
+	if (version == indexPurged || version == mergePending) && !policyRescan {
+		// Only a legacy-file retry: the index entries of those rows were fixed
+		// before the files, so search stays served.
+		t.ftsReady.Store(t.fts)
 	}
 	// secure_delete overwrites the freed bytes of the old heads and of the index
 	// segments the merge discards, instead of leaving them in free pages. It is a
@@ -185,11 +210,38 @@ func (t *Traffic) remediateStoredHeads(ctx context.Context) (RemediationStats, e
 	}
 	defer conn.ExecContext(context.Background(), `PRAGMA secure_delete=OFF`) //nolint:errcheck // best effort on a pooled connection
 
-	if version != mergePending {
+	if version == indexPurged || version == mergePending {
+		if policyRescan || failedBefore > 0 {
+			if policyRescan {
+				if err := t.remediateBodies(ctx, conn, &stats); err != nil {
+					return stats, err
+				}
+			}
+			if err := t.remediateLegacy(ctx, conn, &stats); err != nil {
+				return stats, err
+			}
+			if err := setState(ctx, conn, statePolicy, EvidencePolicyVersion); err != nil {
+				return stats, err
+			}
+		}
+		if version == indexPurged && stats.Rewritten == 0 && stats.Reindexed == 0 {
+			// Nothing changed in the store: the physical state stays as it was.
+			t.ftsReady.Store(t.fts)
+			return stats, nil
+		}
+		// Rows changed (markRewriting moved user_version to rewriting): the old
+		// text has to be merged and compacted away again.
+		if err := setUserVersion(ctx, conn, mergePending); err != nil {
+			return stats, err
+		}
+	} else {
 		if err := t.remediateBodies(ctx, conn, &stats); err != nil {
 			return stats, err
 		}
 		if err := t.remediateLegacy(ctx, conn, &stats); err != nil {
+			return stats, err
+		}
+		if err := setState(ctx, conn, statePolicy, EvidencePolicyVersion); err != nil {
 			return stats, err
 		}
 		if version == remediationNone && stats.Rewritten == 0 && stats.Reindexed == 0 && !t.fileHoldsProxyCredential() {
@@ -248,20 +300,21 @@ func (t *Traffic) physicalDone() bool {
 // open after the upgrade. A read error counts as found: compacting a clean
 // store costs time, skipping a dirty one leaves the credential on disk.
 func (t *Traffic) fileHoldsProxyCredential() bool {
-	pattern := []byte("proxy-authorization")
 	base := filepath.Join(t.dir, "_index", "index.sqlite")
-	for _, name := range []string{base, base + "-wal"} {
-		f, err := os.Open(name)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return true
-		}
-		found, err := readerHoldsFold(f, pattern)
-		f.Close()
-		if err != nil || found {
-			return true
+	for _, pattern := range [][]byte{[]byte("proxy-authorization"), []byte("proxy-authentication-info")} {
+		for _, name := range []string{base, base + "-wal"} {
+			f, err := os.Open(name)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return true
+			}
+			found, err := readerHoldsFold(f, pattern)
+			f.Close()
+			if err != nil || found {
+				return true
+			}
 		}
 	}
 	return false
@@ -311,6 +364,7 @@ func setUserVersion(ctx context.Context, conn *sql.Conn, v int) error {
 type headRow struct {
 	bodyRowID int64
 	head      string
+	respHead  string
 	exRowID   sql.NullInt64
 }
 
@@ -343,7 +397,7 @@ func (t *Traffic) remediateBodyBatch(ctx context.Context, conn *sql.Conn, after 
 		return 0, 0, err
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
-	rows, err := tx.QueryContext(ctx, `SELECT b.rowid, b.req_head, e.rowid FROM exchange_bodies b
+	rows, err := tx.QueryContext(ctx, `SELECT b.rowid, b.req_head, b.resp_head, e.rowid FROM exchange_bodies b
 LEFT JOIN exchanges e ON e.id=b.id WHERE b.rowid > ? ORDER BY b.rowid LIMIT ?`, after, t.remediateRows())
 	if err != nil {
 		return 0, 0, err
@@ -351,7 +405,7 @@ LEFT JOIN exchanges e ON e.id=b.id WHERE b.rowid > ? ORDER BY b.rowid LIMIT ?`, 
 	var batch []headRow
 	for rows.Next() {
 		var r headRow
-		if err := rows.Scan(&r.bodyRowID, &r.head, &r.exRowID); err != nil {
+		if err := rows.Scan(&r.bodyRowID, &r.head, &r.respHead, &r.exRowID); err != nil {
 			rows.Close()
 			return 0, 0, err
 		}
@@ -367,7 +421,8 @@ LEFT JOIN exchanges e ON e.id=b.id WHERE b.rowid > ? ORDER BY b.rowid LIMIT ?`, 
 	for _, r := range batch {
 		stats.Scanned++
 		clean := sanitizeStoredHead(r.head)
-		if clean == r.head {
+		cleanResp := sanitizeResponseHead(r.respHead)
+		if clean == r.head && cleanResp == r.respHead {
 			continue
 		}
 		if !changed {
@@ -376,7 +431,7 @@ LEFT JOIN exchanges e ON e.id=b.id WHERE b.rowid > ? ORDER BY b.rowid LIMIT ?`, 
 			}
 			changed = true
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE exchange_bodies SET req_head=? WHERE rowid=?`, clean, r.bodyRowID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE exchange_bodies SET req_head=?, resp_head=? WHERE rowid=?`, clean, cleanResp, r.bodyRowID); err != nil {
 			return 0, 0, fmt.Errorf("rewrite request head: %w", err)
 		}
 		stats.Rewritten++
@@ -493,6 +548,23 @@ func (t *Traffic) remediateLegacy(ctx context.Context, conn *sql.Conn, stats *Re
 			return err
 		}
 		if n == 0 {
+			// The pass is complete: its failure count replaces the previous
+			// one (each failed file was retried in this pass).
+			run, err := legacyFailedRun(ctx, conn)
+			if err != nil {
+				return err
+			}
+			if run > 0 {
+				err = setState(ctx, conn, stateLegacyFailed, strconv.FormatInt(run, 10))
+			} else {
+				err = deleteState(ctx, conn, stateLegacyFailed)
+			}
+			if err != nil {
+				return err
+			}
+			if err := deleteState(ctx, conn, stateLegacyFailedRun); err != nil {
+				return err
+			}
 			return deleteState(ctx, conn, stateLegacyCursor)
 		}
 		after = last
@@ -562,9 +634,11 @@ WHERE e.rowid > ? AND e.path != '' ORDER BY e.rowid LIMIT ?`, after, t.remediate
 			continue
 		}
 		clean := sanitizeRequestHead(req)
+		resp := t.readLegacyFile(r.path, "response.http")
+		cleanResp := sanitizeRequestHead(resp) // a legacy response file has a body: keep it
 		// Whether the entry still holds a removed line is asked of the index:
 		// that keeps a re-run a no-op.
-		dirty, err := indexHoldsAny(ctx, tx, r.rowID, removedLines(req, clean))
+		dirty, err := indexHoldsAny(ctx, tx, r.rowID, append(removedLines(req, clean), removedLines(resp, cleanResp)...))
 		if err != nil {
 			return 0, 0, err
 		}
@@ -574,8 +648,7 @@ WHERE e.rowid > ? AND e.path != '' ORDER BY e.rowid LIMIT ?`, after, t.remediate
 		if err := mark(); err != nil {
 			return 0, 0, err
 		}
-		resp := t.readLegacyFile(r.path, "response.http")
-		if err := replaceIndexEntry(ctx, tx, r.rowID, strings.Join([]string{r.url, clean, resp}, "\n")); err != nil {
+		if err := replaceIndexEntry(ctx, tx, r.rowID, strings.Join([]string{r.url, clean, cleanResp}, "\n")); err != nil {
 			return 0, 0, err
 		}
 		stats.Reindexed++
@@ -589,17 +662,32 @@ WHERE e.rowid > ? AND e.path != '' ORDER BY e.rowid LIMIT ?`, after, t.remediate
 	// still dirty, which the next pass rewrites (the cursor is saved last). The
 	// reverse order could leave a clean file whose index entry still holds the
 	// credential, with nothing left in the file to find it by.
+	var batchFailed int64
 	for _, r := range batch {
 		rewritten, err := t.rewriteLegacyRequest(r.path)
 		switch {
 		case err != nil:
 			// The file stays as it is; every read path still filters it. The
-			// failure is counted and reported, and the pass moves on rather than
-			// stalling on one unreadable file.
+			// failure is counted, persisted and reported (logical sanitization
+			// stays pending), the pass moves on rather than stalling on one
+			// unreadable file, and the file is retried at the next start.
 			stats.LegacyFailed++
+			batchFailed++
 			log.Printf("[traffic] head remediation: legacy request file of row %d not rewritten: %v", r.rowID, err)
 		case rewritten:
 			stats.LegacyRewritten++
+		}
+	}
+	// The failures of this batch are added to the running count before the
+	// cursor moves past it: a crash in between redoes the batch and may count
+	// a failure twice, never zero times.
+	if batchFailed > 0 {
+		run, err := legacyFailedRun(ctx, conn)
+		if err != nil {
+			return 0, 0, err
+		}
+		if err := setState(ctx, conn, stateLegacyFailedRun, strconv.FormatInt(run+batchFailed, 10)); err != nil {
+			return 0, 0, err
 		}
 	}
 	last := batch[len(batch)-1].rowID
@@ -646,10 +734,15 @@ func indexHoldsAny(ctx context.Context, tx *sql.Tx, rowID int64, lines []string)
 // readLegacyFile reads at most maxLegacyHead bytes of one legacy file. A
 // missing or unreadable file, or an unusable path, reads as empty.
 func (t *Traffic) readLegacyFile(rel, name string) string {
-	if !filepath.IsLocal(rel) {
+	dir, err := t.openLegacyDir(rel)
+	if err != nil {
 		return ""
 	}
-	f, err := os.Open(filepath.Join(t.dir, rel, name))
+	defer dir.Close()
+	if fi, err := dir.Lstat(name); err != nil || !fi.Mode().IsRegular() {
+		return ""
+	}
+	f, err := dir.Open(name)
 	if err != nil {
 		return ""
 	}

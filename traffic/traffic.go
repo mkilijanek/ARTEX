@@ -167,10 +167,11 @@ type Traffic struct {
 	remediated chan struct{}
 	// remediateBatchRows overrides remediateBatch for a background pass.
 	remediateBatchRows int
-	// maint is set while the physical cleanup (VACUUM) holds the store:
-	// observations are then dropped and counted in dropped instead of waiting
-	// (maintenance.go). compacting guards against a second cleanup.
-	maint      atomic.Bool
+	// maint counts the VACUUMs holding the store (the #656 physical cleanup,
+	// DeleteAll's compaction): while it is non-zero observations are dropped and
+	// counted in dropped instead of waiting (maintenance.go). compacting
+	// reserves the physical cleanup against a second one.
+	maint      atomic.Int32
 	compacting atomic.Bool
 	dropped    atomic.Int64
 	maintMu    sync.Mutex
@@ -542,7 +543,7 @@ func (t *Traffic) recordObserved(f *mproxy.Flow, observed http.Header) {
 		observed = observedHeaders(f.Request)
 	}
 	reqHead := sanitizeRequestHead(fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request, observed)))
-	respHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
+	respHead := sanitizeResponseHead(fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header)))
 	// Bodies are spilled before the transaction opens: blob writes are filesystem
 	// work and must not sit inside the SQLite write lock.
 	reqB := t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"))
@@ -1148,7 +1149,7 @@ func (t *Traffic) Get(id string) (req, resp string, err error) {
 FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
 		Scan(&reqHead, &reqBody, &reqBlob, &respHead, &respBody, &respBlob, &reqLen, &respLen)
 	if err == nil {
-		return assembleRaw(sanitizeStoredHead(reqHead), reqBody, reqBlob, reqLen), assembleRaw(respHead, respBody, respBlob, respLen), nil
+		return assembleRaw(sanitizeStoredHead(reqHead), reqBody, reqBlob, reqLen), assembleRaw(sanitizeResponseHead(respHead), respBody, respBlob, respLen), nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return "", "", err
@@ -1163,7 +1164,7 @@ FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
 	}
 	rb, _ := os.ReadFile(filepath.Join(t.dir, rel, "request.http"))
 	pb, _ := os.ReadFile(filepath.Join(t.dir, rel, "response.http"))
-	return sanitizeRequestHead(string(rb)), string(pb), nil
+	return sanitizeRequestHead(string(rb)), sanitizeRequestHead(string(pb)), nil
 }
 
 // assembleRaw rebuilds one side's raw HTTP text: head, blank line, body. A body
@@ -1301,7 +1302,16 @@ func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
 	if err := t.gcBlobs(); err != nil {
 		return deleted, 0, err
 	}
-	if err := t.compactIndex(); err != nil {
+	// The VACUUM pauses recording like the physical cleanup does: observations
+	// are dropped, counted and reported instead of holding proxied requests
+	// for its whole run (#670 review R7).
+	resume := t.pauseRecording("delete_all_compaction")
+	if compactHook != nil {
+		compactHook()
+	}
+	err = t.compactIndex()
+	resume(err)
+	if err != nil {
 		// The deletion is already durable; compaction is disk space, not
 		// correctness, so it must not turn a completed purge into a failed one.
 		log.Printf("[traffic] failed to compact index: %v", err)

@@ -112,3 +112,8 @@ func sanitizeRequestHead(head string) string { return httphead.SanitizeRequestHe
 // Legacy request.http files, which carry a real body after the blank line, use
 // sanitizeRequestHead.
 func sanitizeStoredHead(head string) string { return httphead.SanitizeStoredHead(head) }
+
+// sanitizeResponseHead applies the evidence policy to a response head; see
+// httphead.SanitizeResponseHead. A legacy response.http file (head and body)
+// goes through sanitizeRequestHead, which keeps the body.
+func sanitizeResponseHead(head string) string { return httphead.SanitizeResponseHead(head) }

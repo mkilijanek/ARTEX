@@ -60,14 +60,16 @@ func assertNoRawSnapshotID(t *testing.T, where, text, rawID string) {
 }
 
 // assertEvidenceMarked checks B1's marker on a JSON document that serves the
-// pre-#656 head, and B2's public ID in place of the internal one.
+// pre-#656 head, and B2's public ID in place of the internal one. The snapshot
+// comes from an exchange recorded before the observed-head cutover, so its
+// provenance is forwarded_or_unknown, never observed_request (review R8).
 func assertEvidenceMarked(t *testing.T, where, text, rawID string, wantPublicID bool) {
 	t.Helper()
 	var compact bytes.Buffer
 	if json.Compact(&compact, []byte(text)) == nil {
 		text = compact.String()
 	}
-	for _, want := range []string{`"evidence_view":{`, `"sanitized":true`, `"redaction_policy":"` + httphead.EvidencePolicyVersion + `"`, `"head_modified":true`, `"wire_exact":false`, `"req_head_source":"observed_request"`} {
+	for _, want := range []string{`"evidence_view":{`, `"sanitized":true`, `"redaction_policy":"` + httphead.EvidencePolicyVersion + `"`, `"head_modified":true`, `"wire_exact":false`, `"req_head_source":"` + httphead.ReqHeadUnknown + `"`} {
 		if !strings.Contains(text, want) {
 			t.Errorf("%s lacks the evidence marker %s", where, want)
 		}

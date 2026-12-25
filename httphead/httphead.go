@@ -43,12 +43,22 @@ var EvidenceRemovedHeaders = []string{"Proxy-Authorization", "Proxy-Authenticati
 // SanitizeRequestHead and SanitizeStoredHead. It is served with every sanitized
 // head so a reader can tell which rules produced it. Change it whenever the
 // rules change.
-const EvidencePolicyVersion = "artex/evidence-redaction/v1"
+//
+// v2 (#670 review R3, R8): a dropped header is also continued by a line whose
+// text before the first colon is not a token, past an injected blank line of a
+// database head too; Proxy-Authentication-Info is removed from response heads.
+const EvidencePolicyVersion = "artex/evidence-redaction/v2"
 
 // ReqHeadObserved is EvidenceView.ReqHeadSource for a head that records the
 // request as the recording proxy (or the browser extension) observed it, before
 // the forwarding policy stripped anything.
 const ReqHeadObserved = "observed_request"
+
+// ReqHeadUnknown is EvidenceView.ReqHeadSource for a head recorded before the
+// build that introduced this policy: it may be the observed request (before
+// #662) or the forwarded one (a build with #662 and without #670), and nothing
+// stored tells which.
+const ReqHeadUnknown = "forwarded_or_unknown"
 
 // EvidenceView describes a served request head. It is carried beside the
 // evidence (on a finding traffic binding, a tool result, an export manifest),
@@ -66,14 +76,43 @@ type EvidenceView struct {
 	// restored from the parsed framing), filtered by the evidence policy; it is
 	// not a byte copy of what was on the wire.
 	WireExact bool `json:"wire_exact"`
-	// ReqHeadSource says which request the head records: ReqHeadObserved.
+	// ReqHeadSource says which request the head records: ReqHeadObserved when
+	// the exchange was recorded by a build with this policy, otherwise
+	// ReqHeadUnknown.
 	ReqHeadSource string `json:"req_head_source"`
 }
 
-// NewEvidenceView returns the view of a head served as clean from the stored
-// original raw.
-func NewEvidenceView(raw, clean string) EvidenceView {
-	return EvidenceView{Sanitized: true, RedactionPolicy: EvidencePolicyVersion, HeadModified: raw != clean, ReqHeadSource: ReqHeadObserved}
+// NewEvidenceView returns the view of served heads; modified reports whether
+// the policy removed something from the stored originals, source is
+// ReqHeadObserved or ReqHeadUnknown.
+func NewEvidenceView(modified bool, source string) EvidenceView {
+	return EvidenceView{Sanitized: true, RedactionPolicy: EvidencePolicyVersion, HeadModified: modified, ReqHeadSource: source}
+}
+
+// ReqHeadSourceOf returns the provenance label of an exchange from its traffic
+// ID ("<unix seconds>-<n>", the time it was recorded) and the time from which
+// this deployment records observed heads (observedSince, unix seconds; 0 when
+// unknown). An exchange recorded before that, or one whose time cannot be
+// read, is ReqHeadUnknown.
+func ReqHeadSourceOf(trafficID string, observedSince int64) string {
+	ts, _, ok := strings.Cut(trafficID, "-")
+	if !ok || observedSince <= 0 {
+		return ReqHeadUnknown
+	}
+	var sec int64
+	for _, c := range ts {
+		if c < '0' || c > '9' {
+			return ReqHeadUnknown
+		}
+		sec = sec*10 + int64(c-'0')
+		if sec > 1<<40 {
+			return ReqHeadUnknown
+		}
+	}
+	if ts == "" || sec < observedSince {
+		return ReqHeadUnknown
+	}
+	return ReqHeadObserved
 }
 
 // IsEvidenceRemoved reports whether name (any case, surrounding whitespace and
@@ -94,8 +133,9 @@ func IsEvidenceRemoved(name string) bool {
 // Inside the head it drops every line that names one of
 // EvidenceRemovedHeaders, matching the name case-insensitively and ignoring
 // whitespace and stray non-token bytes around it, together with the lines that
-// continue it (an obs-fold line, or a colon-less line: before ca787a25 a bare
-// LF in an extension value split a credential over two lines). A folded line
+// continue it (an obs-fold line, or a line not shaped like a header line: one
+// without a colon, or whose text before the first colon is not a token; before
+// ca787a25 a bare LF in an extension value split a credential over two lines). A folded line
 // that is itself shaped like a removed header is dropped too, and so is a
 // segment of a line that a lone CR splits off. Lines after the first blank
 // line (a legacy body) are kept unchanged, as are the line endings of the lines
@@ -115,9 +155,11 @@ func SanitizeRequestHead(head string) string {
 // holding a blank line could end it early, so that a Proxy-Authorization line
 // after the blank line passed SanitizeRequestHead as "legacy body". This
 // variant also drops every line after the first blank line that names one of
-// EvidenceRemovedHeaders, with its obs-fold continuations (a colon-less line
-// there may be a real legacy body line, so only obs-fold lines count). It is
-// idempotent too.
+// EvidenceRemovedHeaders, with its continuations by the same rule as inside the
+// head (obs-fold, or a segment not shaped like a header line): a database head
+// has no body, so whatever follows an injected blank line is header text too.
+// It is idempotent too. It must not be used for a legacy request.http file,
+// whose body follows the blank line; use SanitizeRequestHead there.
 func SanitizeStoredHead(head string) string {
 	head = SanitizeRequestHead(head)
 	lines := strings.SplitAfter(head, "\n")
@@ -125,8 +167,16 @@ func SanitizeStoredHead(head string) string {
 	if end == len(lines) {
 		return head
 	}
-	return filterLines(lines, end+1, len(lines), false)
+	return filterLines(lines, end+1, len(lines), true)
 }
+
+// SanitizeResponseHead applies the evidence policy to a response head read from
+// a database column or built from a recorded response (#670 review R8): an
+// upstream proxy's Proxy-Authentication-Info (and any Proxy-Authorization) is
+// removed, with the same variant handling as SanitizeStoredHead; the status
+// line and every other header stay. A legacy response.http file, which has a
+// body, goes through SanitizeRequestHead instead.
+func SanitizeResponseHead(head string) string { return SanitizeStoredHead(head) }
 
 // headEnd returns the index of the first blank line after the request line, or
 // len(lines).
@@ -141,8 +191,9 @@ func headEnd(lines []string) int {
 
 // filterLines drops removed headers from lines[from:to] and keeps every other
 // line unchanged. The request line (index 0) is never dropped as a whole.
-// noColon selects whether a colon-less line continues a dropped header.
-func filterLines(lines []string, from, to int, noColon bool) string {
+// split selects whether a line not shaped like a header line continues a
+// dropped header (see continuation).
+func filterLines(lines []string, from, to int, split bool) string {
 	var b strings.Builder
 	dropping := false
 	for i, line := range lines {
@@ -160,7 +211,7 @@ func filterLines(lines []string, from, to int, noColon bool) string {
 				kept = append(kept, seg)
 				continue
 			}
-			if dropping && continuation(seg, noColon) {
+			if dropping && continuation(seg, split) {
 				continue
 			}
 			dropping = false
@@ -202,25 +253,49 @@ func removedHeaderLine(seg string) bool {
 
 // continuation reports whether seg continues the header line before it rather
 // than starting a header of its own: an obs-fold line (leading SP or HTAB), or,
-// with noColon, a non-blank segment with no colon.
-func continuation(seg string, noColon bool) bool {
+// with split, a non-blank segment that is not shaped like a header line, that
+// is one without a colon or whose text before the first colon is not an RFC
+// 9110 token (a bare-LF split of a Digest value such as
+// `uri="/a:b", response="..."` has a colon, but `uri="/a` is no header name).
+func continuation(seg string, split bool) bool {
 	if seg == "" {
 		return false
 	}
-	return seg[0] == ' ' || seg[0] == '\t' || (noColon && !strings.Contains(seg, ":"))
+	if seg[0] == ' ' || seg[0] == '\t' {
+		return true
+	}
+	if !split {
+		return false
+	}
+	name, _, ok := strings.Cut(seg, ":")
+	return !ok || !isToken(name)
+}
+
+// isToken reports whether s is a non-empty RFC 9110 token.
+func isToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isTchar(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isTchar(c byte) bool {
+	switch {
+	case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		return true
+	}
+	return strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0
 }
 
 // trimNonToken trims, from both ends of name, every byte that is not an RFC 9110
 // tchar: whitespace, control bytes, quotes and the like that a malformed or
 // injected line may carry around a header name.
 func trimNonToken(name string) string {
-	isTchar := func(c byte) bool {
-		switch {
-		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
-			return true
-		}
-		return strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0
-	}
 	start, end := 0, len(name)
 	for start < end && !isTchar(name[start]) {
 		start++
