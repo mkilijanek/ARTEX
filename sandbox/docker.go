@@ -663,6 +663,9 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 	execCtx, cancel := context.WithTimeout(ctx, time.Duration(req.TimeoutMS)*time.Millisecond+12*time.Second)
 	defer cancel()
 
+	// The wrapper's timer starts after this request reaches it, so a wrapper timeout is never
+	// observed here as less than timeout_ms after this point.
+	execStarted := time.Now()
 	startResp, err := b.dockerDo(execCtx, http.MethodPost, "/exec/"+url.PathEscape(created.ID)+"/start", map[string]any{
 		"Detach": false,
 		"Tty":    false,
@@ -698,7 +701,10 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 	}
 
 	exitCode := *ins.ExitCode
-	timedOut := exitCode == 124
+	// 124 is also what the command itself may return (GNU timeout, or "exit 124"). It is the
+	// wrapper's timeout only once timeout_ms has passed: before that the wrapper had not killed
+	// anything, and the code is the command's own, which must not destroy the task's container.
+	timedOut := exitCode == 124 && time.Since(execStarted) >= time.Duration(req.TimeoutMS)*time.Millisecond
 	if timedOut || ctx.Err() != nil {
 		// Process-group timeout cannot kill setsid/double-fork descendants.
 		// Destroy the captured container, including its PID namespace and cgroup.
