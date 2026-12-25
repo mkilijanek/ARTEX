@@ -75,8 +75,9 @@ supported py base64
 # ---- excluded
 excluded cmd subfinder
 
-# ---- unavailable: Node module resolution of Playwright (issue 572); the CLI and MCP work, require() does not
-unavailable node playwright
+# ---- Node module resolution (issue 572): NODE_PATH names the global prefix, so require('playwright') resolves.
+# playwright-core is a dependency inside playwright, not a global package: scripts use require('playwright').
+supported node playwright
 unavailable node playwright-core
 unavailable py playwright
 

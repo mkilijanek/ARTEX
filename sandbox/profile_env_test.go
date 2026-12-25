@@ -28,6 +28,9 @@ func TestProfileCheckMirrorsPassEnv(t *testing.T) {
 			t.Errorf("check-profile.sh does not set %s for the panel profile", want)
 		}
 	}
+	if !strings.Contains(string(b), "TOOL_NODE_PATH="+ToolNodePath) {
+		t.Errorf("check-profile.sh TOOL_NODE_PATH is not ToolNodePath (%s)", ToolNodePath)
+	}
 	if !strings.Contains(string(b), "TOOL_PATH="+ToolPath) {
 		t.Errorf("check-profile.sh TOOL_PATH is not ToolPath (%s)", ToolPath)
 	}

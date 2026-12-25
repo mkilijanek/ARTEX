@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: `require('playwright')` resolves in the panel's tool processes (Refs #572)
+
+- The panel image sets `NODE_PATH=/usr/lib/node_modules` and the server passes `NODE_PATH` on to tool processes
+  only with exactly that value (`sandbox/env.go` ToolNodePath; any other value from the server's environment is
+  dropped, like `NODE_OPTIONS`), so a Node script run by an agent in `ARTEX_SANDBOX=off` mode finds the globally
+  installed `playwright`. `playwright-core` stays a dependency of `playwright` and does not resolve by itself; there is
+  no Python binding. The panel profile check launches Chromium from such a script against a page served inside the
+  container. The worker image has no Node and no browser, unchanged.
+
 ### Fixed: the worker's tool profile is declared, checked in the image, and told to the model (Refs #575)
 
 - `docker/profiles/` declares the panel and worker tool profiles (`supported`, `present`, `excluded`, `unavailable`,

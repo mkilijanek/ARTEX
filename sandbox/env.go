@@ -45,6 +45,11 @@ var proxyVars = map[string]bool{
 // information, and a proxy address never needs the character otherwise.
 func carriesCredential(v string) bool { return strings.Contains(v, "@") }
 
+// ToolNodePath is the global module directory of the panel image (Dockerfile ENV NODE_PATH, issue 572).
+// NODE_PATH steers where Node loads code from, so it is not in passEnv: ToolEnv sets it only when the
+// server's own value is exactly this path, and drops any other value.
+const ToolNodePath = "/usr/lib/node_modules"
+
 // ToolEnv builds the environment of the next stage from the one the root stage received: the
 // allow-list, then the fixed values. A later duplicate wins, as it would for the child.
 func ToolEnv(environ []string) []string {
@@ -67,6 +72,14 @@ func ToolEnv(environ []string) []string {
 	for _, k := range passEnv { // fixed order, so the result is reproducible
 		if v, ok := last[k]; ok {
 			out = append(out, k+"="+v)
+		}
+	}
+	for i := len(environ) - 1; i >= 0; i-- {
+		if k, v, ok := strings.Cut(environ[i], "="); ok && k == "NODE_PATH" {
+			if v == ToolNodePath {
+				out = append(out, "NODE_PATH="+ToolNodePath)
+			}
+			break
 		}
 	}
 	return append(out,

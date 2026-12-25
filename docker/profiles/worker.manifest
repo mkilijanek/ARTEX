@@ -64,6 +64,7 @@ excluded cmd pip
 excluded cmd pip3
 excluded py pip
 excluded py playwright
+excluded node playwright
 
 # ---- unavailable: utilities reported missing in issue 573 (no profile decision yet)
 unavailable cmd wget
