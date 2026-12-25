@@ -87,17 +87,22 @@ func TestPhysicalCleanupWaitsForMaintenanceWindow(t *testing.T) {
 	hold, held := make(chan struct{}), make(chan struct{})
 	compactHook = func() { close(held); <-hold }
 	defer func() { compactHook = nil }()
+	// R6: the run is reserved before the 202: with the background goroutine
+	// not yet started, a status read shows it running and a concurrent request
+	// is refused.
+	gate := make(chan struct{})
+	cleanupStartHook = func() { <-gate }
+	defer func() { cleanupStartHook = nil }()
 	if err := tr.StartPhysicalCleanup(); err != nil {
 		t.Fatal(err)
 	}
-	// R6: the run is reserved before the 202: a status read at once shows it
-	// running, and a concurrent request is refused.
 	if st := tr.Maintenance(); st.PhysicalCleanup != StateRunning {
 		t.Errorf("status right after the start: %+v", st)
 	}
 	if !errors.Is(tr.StartPhysicalCleanup(), ErrCleanupBusy) {
 		t.Error("a concurrent start must be refused once one is reserved")
 	}
+	close(gate)
 	<-held
 	got := make(chan MaintenanceStatus, 1)
 	go func() { got <- tr.Maintenance() }()

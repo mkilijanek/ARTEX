@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/detect"
 	"github.com/mkilijanek/artex/evidenceid"
@@ -238,6 +239,17 @@ func assertSnapshotSinksFiltered(t *testing.T, s *Server, req func(string, strin
 	keep("GetTrafficEvidenceSnapshot", got.ReqHead)
 	if !view.Sanitized || !view.HeadModified || view.RedactionPolicy != httphead.EvidencePolicyVersion {
 		t.Errorf("detection evidence view: %+v", view)
+	}
+	// The get_detection_traffic answer itself, for both sides.
+	for _, side := range []string{"request", "response"} {
+		out, err := s.detectionTrafficDetail(ctx, agent.NewDataFrame("detector"), bid, snap.ID, side, 0, 8192)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(out)
+		assertSnapshotHeadClean(t, "get_detection_traffic "+side, string(raw))
+		assertNoRawSnapshotID(t, "get_detection_traffic "+side, string(raw), snap.ID)
+		assertEvidenceMarked(t, "get_detection_traffic "+side, string(raw), snap.ID, false)
 	}
 }
 

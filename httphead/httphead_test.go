@@ -58,6 +58,7 @@ func TestEvidencePolicyRemovesHistoricalCredentialVariants(t *testing.T) {
 		{"blank line injected", "GET / HTTP/1.1\nx-a: v\n\n proxy-authorization: Basic " + secret + "\nX-After: kept\n", "GET / HTTP/1.1\nx-a: v\n\nX-After: kept\n", true},
 		{"blank line injected, folded", "GET / HTTP/1.1\nx-a: v\n\nProxy-Authorization: Basic\n\t" + secret + "\nX-After: kept\n", "GET / HTTP/1.1\nx-a: v\n\nX-After: kept\n", true},
 		{"blank line injected, bare LF split", "GET / HTTP/1.1\nx-a: v\n\nProxy-Authorization: Basic SYNTH-PROXY\n-SECRET\nX-After: kept\n", "GET / HTTP/1.1\nx-a: v\n\nX-After: kept\n", true},
+		{"obs-fold with colon", "GET / HTTP/1.1\nProxy-Authorization: Digest username=\"u\",\n uri=\"http://h/a:b\", response=\"" + secret + "\"\nX-K: kept\n", "GET / HTTP/1.1\nX-K: kept\n", false},
 		{"digest uri with colon", "GET / HTTP/1.1\nProxy-Authorization: Digest username=\"u\"\nuri=\"http://h/a:b\", response=\"" + secret + "\"\nX-K: kept\n", "GET / HTTP/1.1\nX-K: kept\n", false},
 		{"blank line injected, lone CR", "GET / HTTP/1.1\nx-a: v\n\nbody\rProxy-Authorization: " + secret + "\n", "GET / HTTP/1.1\nx-a: v\n\nbody\n", true},
 	}

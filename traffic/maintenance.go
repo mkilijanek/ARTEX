@@ -74,6 +74,10 @@ var freeBytes = defaultFreeBytes
 // store, just before the VACUUM.
 var compactHook func()
 
+// cleanupStartHook, when set (tests only), runs at the start of the goroutine
+// StartPhysicalCleanup launches, before it does anything.
+var cleanupStartHook func()
+
 var defaultFreeBytes = diskguard.FreeBytes
 
 var (
@@ -321,7 +325,12 @@ func (t *Traffic) StartPhysicalCleanup() error {
 		t.setPending(ReasonDisk, need, free)
 		return fmt.Errorf("%w: %d MB needed, %d MB free", ErrCleanupNoSpace, need>>20, free>>20)
 	}
-	t.reaping.Go(func() { _ = t.reservedCleanup("admin") })
+	t.reaping.Go(func() {
+		if cleanupStartHook != nil {
+			cleanupStartHook()
+		}
+		_ = t.reservedCleanup("admin")
+	})
 	return nil
 }
 

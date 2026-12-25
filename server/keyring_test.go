@@ -170,6 +170,10 @@ func TestEvidenceKeyRotationIsExplicitAndAudited(t *testing.T) {
 	if _, err := m.pg.EvidenceSnapshotsExist(); err != nil {
 		t.Fatalf("evidence check: %v", err)
 	}
+	// The shared database keeps the audit list of earlier runs: start from an empty one.
+	if err := m.pg.SetSetting(evidenceKeyAuditSetting, "[]"); err != nil {
+		t.Fatal(err)
+	}
 	data := t.TempDir()
 	s := &Server{m: m, evKeys: keyringAt(data, t.TempDir(), false)}
 	before := evidenceid.Public(sampleRawID)
@@ -178,6 +182,9 @@ func TestEvidenceKeyRotationIsExplicitAndAudited(t *testing.T) {
 	s.rotateEvidenceKey(w, adminReq(httptest.NewRequest("POST", "/api/evidence/id-key/rotate", strings.NewReader(`{}`))))
 	if w.Code != http.StatusBadRequest || evidenceid.Public(sampleRawID) != before {
 		t.Fatalf("rotation without confirmation: %d", w.Code)
+	}
+	if v, _, _ := m.pg.GetSetting(evidenceKeyAuditSetting); v != "[]" {
+		t.Fatalf("a refused rotation was audited as one: %q", v)
 	}
 	w = httptest.NewRecorder()
 	s.rotateEvidenceKey(w, adminReq(httptest.NewRequest("POST", "/api/evidence/id-key/rotate", strings.NewReader(`{"confirm":"rotate"}`))))

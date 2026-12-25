@@ -290,23 +290,35 @@ func (s *Server) toolDetectionTraffic() actool.CoreTool {
 			if side != "request" && side != "response" {
 				return toolErr(errors.New("side must be request or response"))
 			}
-			snapshot, view, err := s.m.pg.GetTrafficEvidenceSnapshotView(ctx, ref.SnapshotID)
+			out, err := s.detectionTrafficDetail(ctx, f, ref.BindingID, ref.SnapshotID, side, a.Offset, a.Length)
 			if err != nil {
-				return toolErr(errors.New("the evidence of this binding is no longer available"))
+				return toolErr(err)
 			}
-			head := snapshot.ReqHead
-			if side == "response" {
-				head = snapshot.RespHead
-			}
-			preview, err := readEvidencePreview(s.evidenceStore(), *snapshot, side, a.Offset, min(a.Length, 8192))
-			if err != nil {
-				return toolErr(errors.New("the body cannot be read: " + err.Error()))
-			}
-			content := preview.Content
-			preview.Content = ""
-			return jsonResult(map[string]any{"data_envelope": strings.TrimSpace(f.Intro()), "binding_id": ref.BindingID, "side": side,
-				"head": f.Wrap("traffic.head", head), "body": preview, "content": f.Wrap("traffic.body", content), "evidence_view": view})
+			return jsonResult(out)
 		})
+}
+
+// detectionTrafficDetail is the get_detection_traffic answer for one frozen
+// binding: the served (filtered) head of one side, a body segment, and the
+// evidence view of the head (B1, #656). snapshotID is the internal ID from the
+// run's frozen snapshot, never from the model.
+func (s *Server) detectionTrafficDetail(ctx context.Context, f *agent.DataFrame, bindingID int64, snapshotID, side string, offset, length int64) (map[string]any, error) {
+	snapshot, view, err := s.m.pg.GetTrafficEvidenceSnapshotView(ctx, snapshotID)
+	if err != nil {
+		return nil, errors.New("the evidence of this binding is no longer available")
+	}
+	head := snapshot.ReqHead
+	if side == "response" {
+		head = snapshot.RespHead
+	}
+	preview, err := readEvidencePreview(s.evidenceStore(), *snapshot, side, offset, min(length, 8192))
+	if err != nil {
+		return nil, errors.New("the body cannot be read: " + err.Error())
+	}
+	content := preview.Content
+	preview.Content = ""
+	return map[string]any{"data_envelope": strings.TrimSpace(f.Intro()), "binding_id": bindingID, "side": side,
+		"head": f.Wrap("traffic.head", head), "body": preview, "content": f.Wrap("traffic.body", content), "evidence_view": view}, nil
 }
 
 // ---- get_detection_trace ----------------------------------------------------------------------------------------

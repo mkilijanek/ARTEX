@@ -279,3 +279,45 @@ func TestLegacyPathThroughLinkInsideTreeRefused(t *testing.T) {
 		t.Fatal("the file behind the link was changed")
 	}
 }
+
+// TestLegacyRequestFileLinkInsideTreeRefused (B3, R4): a request.http that is a
+// link to another file of the traffic tree is refused; neither the link nor
+// its target changes.
+func TestLegacyRequestFileLinkInsideTreeRefused(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks")
+	}
+	dir := t.TempDir()
+	tr, err := Open(dir, "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	<-tr.remediated
+	other := filepath.Join(dir, "other.example.com", "z")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := legacyHead("/target") + "\r\nbody"
+	target := filepath.Join(other, "request.http")
+	if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rel := filepath.Join("link.example.com", "x")
+	if err := os.MkdirAll(filepath.Join(dir, rel), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, rel, "request.http")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.rewriteLegacyRequest(rel); err == nil {
+		t.Fatal("a request.http that is a link must be refused")
+	}
+	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("the link was replaced")
+	}
+	if raw, _ := os.ReadFile(target); string(raw) != content {
+		t.Fatal("the link target was changed")
+	}
+}

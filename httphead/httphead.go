@@ -146,7 +146,7 @@ func IsEvidenceRemoved(name string) bool {
 // a no-op when it runs again.
 func SanitizeRequestHead(head string) string {
 	lines := strings.SplitAfter(head, "\n")
-	return filterLines(lines, 0, headEnd(lines), true)
+	return filterLines(lines, 0, headEnd(lines))
 }
 
 // SanitizeStoredHead is SanitizeRequestHead for a head read back from a
@@ -167,7 +167,7 @@ func SanitizeStoredHead(head string) string {
 	if end == len(lines) {
 		return head
 	}
-	return filterLines(lines, end+1, len(lines), true)
+	return filterLines(lines, end+1, len(lines))
 }
 
 // SanitizeResponseHead applies the evidence policy to a response head read from
@@ -191,9 +191,9 @@ func headEnd(lines []string) int {
 
 // filterLines drops removed headers from lines[from:to] and keeps every other
 // line unchanged. The request line (index 0) is never dropped as a whole.
-// split selects whether a line not shaped like a header line continues a
-// dropped header (see continuation).
-func filterLines(lines []string, from, to int, split bool) string {
+// A line not shaped like a header line continues a dropped header (see
+// continuation).
+func filterLines(lines []string, from, to int) string {
 	var b strings.Builder
 	dropping := false
 	for i, line := range lines {
@@ -211,7 +211,7 @@ func filterLines(lines []string, from, to int, split bool) string {
 				kept = append(kept, seg)
 				continue
 			}
-			if dropping && continuation(seg, split) {
+			if dropping && continuation(seg) {
 				continue
 			}
 			dropping = false
@@ -252,19 +252,14 @@ func removedHeaderLine(seg string) bool {
 }
 
 // continuation reports whether seg continues the header line before it rather
-// than starting a header of its own: an obs-fold line (leading SP or HTAB), or,
-// with split, a non-blank segment that is not shaped like a header line, that
-// is one without a colon or whose text before the first colon is not an RFC
-// 9110 token (a bare-LF split of a Digest value such as
-// `uri="/a:b", response="..."` has a colon, but `uri="/a` is no header name).
-func continuation(seg string, split bool) bool {
+// than starting a header of its own: a non-blank segment that is not shaped
+// like a header line, that is one without a colon or whose text before the
+// first colon is not an RFC 9110 token. That covers an obs-fold line (leading
+// SP or HTAB, never part of a token) and a bare-LF split of a value, also one
+// with a colon such as the `uri="/a:b", response="..."` tail of a Digest
+// credential (`uri="/a` is no header name).
+func continuation(seg string) bool {
 	if seg == "" {
-		return false
-	}
-	if seg[0] == ' ' || seg[0] == '\t' {
-		return true
-	}
-	if !split {
 		return false
 	}
 	name, _, ok := strings.Cut(seg, ":")
