@@ -35,7 +35,9 @@ TOOL_UID=30002
 TOOL_GID=30002
 TOOL_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # The names sandbox/env.go passEnv lets through from the server to a tool process (panel profile).
-PANEL_PASS_ENV="HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy NO_PROXY no_proxy NODE_USE_ENV_PROXY SSL_CERT_FILE CURL_CA_BUNDLE REQUESTS_CA_BUNDLE GIT_SSL_CAINFO NODE_EXTRA_CA_CERTS PAGER GIT_PAGER SYSTEMD_PAGER DEBIAN_FRONTEND TERM LANG LC_ALL TZ COLUMNS LINES PLAYWRIGHT_BROWSERS_PATH NODE_PATH ARTEX_USER_AGENT"
+PANEL_PASS_ENV="HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy NO_PROXY no_proxy NODE_USE_ENV_PROXY SSL_CERT_FILE CURL_CA_BUNDLE REQUESTS_CA_BUNDLE GIT_SSL_CAINFO NODE_EXTRA_CA_CERTS PAGER GIT_PAGER SYSTEMD_PAGER DEBIAN_FRONTEND TERM LANG LC_ALL TZ COLUMNS LINES PLAYWRIGHT_BROWSERS_PATH ARTEX_USER_AGENT"
+# NODE_PATH is not passed through: ToolEnv sets it only when the server's value is exactly ToolNodePath.
+TOOL_NODE_PATH=/usr/lib/node_modules
 # Variables whose value the record shows: paths and locale only, never a proxy or a credential.
 SHOWN_ENV="HOME PATH TMPDIR LANG NODE_PATH PLAYWRIGHT_BROWSERS_PATH"
 
@@ -57,6 +59,7 @@ if [ "${CP_CLEAN:-}" != 1 ]; then
       for k in $PANEL_PASS_ENV; do
         [ -n "${!k+x}" ] && envs+=("$k=${!k}")
       done
+      [ "${NODE_PATH-}" = "$TOOL_NODE_PATH" ] && envs+=("NODE_PATH=$TOOL_NODE_PATH")
       exec env -i "${envs[@]}" HOME=/home/artex-tool USER=artex-tool LOGNAME=artex-tool PATH="$TOOL_PATH" \
         TMPDIR=/tmp CP_CLEAN=1 ARTEX_PROFILE_IMAGE="${ARTEX_PROFILE_IMAGE:-unknown}" bash "$0" "$PROFILE" ;;
     worker)
@@ -196,6 +199,19 @@ f_tmp_noexec() { # the worker mounts /tmp noexec; the prompt says so
   echo "/tmp is noexec"
 }
 
+# Panel: the setuid/setgid files are exactly the reviewed list. A tool process runs with no_new_privs (see
+# f_identity), so none of them can raise its privileges; the row catches a new one entering the image.
+f_setuid_expected() {
+  local got
+  got=$(find / -xdev -perm /6000 -type f 2>/dev/null | sort)
+  if [ "$got" != "$(sort "$HERE/panel-setuid-expected.txt")" ]; then
+    echo "setuid/setgid files differ from panel-setuid-expected.txt (< expected, > found):"
+    diff <(sort "$HERE/panel-setuid-expected.txt") <(printf '%s\n' "$got")
+    return 1
+  fi
+  printf '%s\n' "$got" | wc -l | sed 's/$/ setuid\/setgid files, as expected/'
+}
+
 f_no_setuid() {
   local found
   found=$(find / -xdev -perm /6000 -type f 2>/dev/null | head -20)
@@ -312,6 +328,7 @@ case $PROFILE in
     row "no file capability in the image" f_no_file_caps ;;
   panel)
     row "/tmp is writable" f_writable /tmp
+    row "setuid/setgid files equal panel-setuid-expected.txt" f_setuid_expected
     row "no file capability in the image" f_no_file_caps
     row "a Node script launches Chromium with require('playwright') and loads a local page" f_browser_launch ;;
 esac

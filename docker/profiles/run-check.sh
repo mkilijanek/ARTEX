@@ -24,6 +24,7 @@ stage=$(mktemp -d)
 ws=$(mktemp -d)
 trap 'rm -rf "$stage" "$ws"' EXIT
 install -m 0644 "$here/check-profile.sh" "$here/$profile.manifest" "$stage/"
+[ "$profile" != panel ] || install -m 0644 "$here/panel-setuid-expected.txt" "$stage/"
 chmod 0755 "$stage"
 id=$(docker image inspect -f '{{.Id}}' "$image")
 digest=$(docker image inspect -f '{{join .RepoDigests ","}}' "$image")
