@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/csv"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -35,7 +36,17 @@ func asmA24Field(host string) string {
 	return "vhtwo_items"
 }
 
-// asmA24App answers by Host on one listener: the same paths, a different JSON document per name.
+// asmA24RootStatus is the status each virtual host answers / with: different per name, so a layer that gave one name
+// the other's http would show it.
+func asmA24RootStatus(host string) int {
+	if host == asmA24Names[0] {
+		return http.StatusOK
+	}
+	return http.StatusNonAuthoritativeInfo
+}
+
+// asmA24App answers by Host on one listener: the same paths, a different JSON document per name, and a different
+// status for / per name.
 func asmA24App(t *testing.T) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := r.Host
@@ -47,9 +58,12 @@ func asmA24App(t *testing.T) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		switch r.URL.EscapedPath() {
+		switch p := r.URL.EscapedPath(); p {
 		case "/", "/v1/items":
 			w.Header().Set("Content-Type", "application/json")
+			if p == "/" {
+				w.WriteHeader(asmA24RootStatus(host))
+			}
 			_, _ = w.Write([]byte(`{"` + asmA24Field(host) + `":[{"id":1}],"count":1}`))
 		default:
 			http.NotFound(w, r)
@@ -142,8 +156,9 @@ WHERE o.schedule_id = $1 AND o.run_id = $2 AND o.kind = 'http'`, x.sched.ID, run
 		t.Fatal(err)
 	}
 	for _, n := range asmA24Names {
-		if a, ok := asmSwitchFind(snap.Assets, n); !ok || a.HTTP == nil || a.HTTP.Status != 200 {
-			t.Errorf("assets.json entry of %s: %+v (found %v)", n, a.HTTP, ok)
+		want := asmA24RootStatus(n) // no redirect: the requested URL's answer is also the final one
+		if a, ok := asmSwitchFind(snap.Assets, n); !ok || a.HTTP == nil || a.HTTP.Status != want || a.HTTP.RequestedStatus != want {
+			t.Errorf("assets.json http of %s: %+v (found %v), want status and requested_status %d", n, a.HTTP, ok, want)
 		}
 	}
 
@@ -192,28 +207,106 @@ WHERE o.schedule_id = $1 AND o.run_id = $2 AND o.kind = 'http'`, x.sched.ID, run
 			t.Errorf("openapi.json of %s mixes in the other virtual host:\n%s", n, doc)
 		}
 	}
-	ops := get(base + "/api_operations.csv") // one row per operation, keyed by origin_id
 	if byHost[asmA24Names[0]].ID == byHost[asmA24Names[1]].ID {
 		t.Fatalf("the origins route gives both virtual hosts one origin id: %+v", origins.Items)
 	}
-	for _, n := range asmA24Names {
-		rows := 0
-		for _, l := range strings.Split(ops, "\n") {
-			if f := strings.Split(l, ","); len(f) > 2 && f[2] == byHost[n].ID { // origin_id
-				rows++
-			}
-		}
-		if rows != 2 {
-			t.Errorf("api_operations.csv has %d rows of %s, want 2:\n%s", rows, n, ops)
+	// wantOps is each origin's own operation ids, from the stored inventory.
+	wantOps := map[string][]string{}
+	for i, n := range asmA24Names {
+		o := []string{o1, o2}[i]
+		ids := []string{inv[o+" GET /"].ID, inv[o+" GET /v1/items"].ID}
+		slices.Sort(ids)
+		wantOps[byHost[n].ID] = ids
+	}
+
+	// api_operations.csv: one row per operation, its origin read from the origin_id column named in the header.
+	recs, err := csv.NewReader(strings.NewReader(get(base + "/api_operations.csv"))).ReadAll()
+	if err != nil || len(recs) == 0 {
+		t.Fatalf("api_operations.csv: %v", err)
+	}
+	col := map[string]int{}
+	for i, h := range recs[0] {
+		col[h] = i
+	}
+	oc, okc := col["origin_id"]
+	ic, oki := col["operation_id"]
+	if !okc || !oki {
+		t.Fatalf("api_operations.csv header %v lacks origin_id or operation_id", recs[0])
+	}
+	csvOps := map[string][]string{}
+	for _, r := range recs[1:] {
+		csvOps[r[oc]] = append(csvOps[r[oc]], r[ic])
+	}
+	for _, ids := range csvOps {
+		slices.Sort(ids)
+	}
+	if len(csvOps) != 2 || !slices.Equal(csvOps[byHost[asmA24Names[0]].ID], wantOps[byHost[asmA24Names[0]].ID]) ||
+		!slices.Equal(csvOps[byHost[asmA24Names[1]].ID], wantOps[byHost[asmA24Names[1]].ID]) {
+		t.Errorf("api_operations.csv operations by origin %v, want %v", csvOps, wantOps)
+	}
+
+	// api_inventory.json: two origins, one per name, each exposing only its own operations.
+	var canon struct {
+		Origins []struct {
+			ID   string `json:"id"`
+			Host string `json:"host"`
+		} `json:"origins"`
+		Operations []struct {
+			ID       string `json:"id"`
+			OriginID string `json:"origin_id"`
+		} `json:"operations"`
+	}
+	if err := json.Unmarshal([]byte(get(base+"/api_inventory.json")), &canon); err != nil {
+		t.Fatalf("api_inventory.json: %v", err)
+	}
+	canonHosts := map[string]string{}
+	for _, o := range canon.Origins {
+		canonHosts[o.ID] = o.Host
+	}
+	if len(canon.Origins) != 2 || canonHosts[byHost[asmA24Names[0]].ID] != asmA24Names[0] || canonHosts[byHost[asmA24Names[1]].ID] != asmA24Names[1] {
+		t.Errorf("api_inventory.json origins %+v, want one per virtual host", canon.Origins)
+	}
+	canonOps := map[string][]string{}
+	for _, op := range canon.Operations {
+		canonOps[op.OriginID] = append(canonOps[op.OriginID], op.ID)
+	}
+	for _, ids := range canonOps {
+		slices.Sort(ids)
+	}
+	if len(canonOps) != 2 || !slices.Equal(canonOps[byHost[asmA24Names[0]].ID], wantOps[byHost[asmA24Names[0]].ID]) ||
+		!slices.Equal(canonOps[byHost[asmA24Names[1]].ID], wantOps[byHost[asmA24Names[1]].ID]) {
+		t.Errorf("api_inventory.json operations by origin %v, want %v", canonOps, wantOps)
+	}
+
+	// graph.json: two origin nodes, one per name, and each exposes only its own operation nodes.
+	var gx struct {
+		Graph asm.APIInventoryGraph `json:"graph"`
+	}
+	if err := json.Unmarshal([]byte(get(base+"/graph.json")), &gx); err != nil {
+		t.Fatalf("graph.json: %v", err)
+	}
+	g := gx.Graph
+	graphHosts := map[string]string{}
+	for _, nd := range g.Nodes {
+		if nd.Kind == "origin" && nd.Origin != nil {
+			graphHosts[nd.ID] = nd.Origin.Host
 		}
 	}
-	for _, e := range []string{"/api_inventory.json", "/graph.json"} {
-		body := get(base + e)
-		for _, n := range asmA24Names {
-			if !strings.Contains(body, n) {
-				t.Errorf("%s lacks %s", e, n)
-			}
+	if len(graphHosts) != 2 || graphHosts[byHost[asmA24Names[0]].ID] != asmA24Names[0] || graphHosts[byHost[asmA24Names[1]].ID] != asmA24Names[1] {
+		t.Errorf("graph.json origin nodes %v, want one per virtual host", graphHosts)
+	}
+	exposed := map[string][]string{}
+	for _, e := range g.Edges {
+		if e.Kind == "exposes" {
+			exposed[e.From] = append(exposed[e.From], e.To)
 		}
+	}
+	for _, ids := range exposed {
+		slices.Sort(ids)
+	}
+	if len(exposed) != 2 || !slices.Equal(exposed[byHost[asmA24Names[0]].ID], wantOps[byHost[asmA24Names[0]].ID]) ||
+		!slices.Equal(exposed[byHost[asmA24Names[1]].ID], wantOps[byHost[asmA24Names[1]].ID]) {
+		t.Errorf("graph.json exposes edges %v, want %v", exposed, wantOps)
 	}
 	x.assertOnlyInScope(t)
 }
