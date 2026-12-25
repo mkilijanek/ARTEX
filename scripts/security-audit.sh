@@ -419,11 +419,12 @@ python_manifest() {
     | .[] | "| \(.pkg) | \(.ids) | \(.sev) | \(.fixed) |"' "$work/py.json" >"$work/py.rows" ||
     scanner_error python "osv-scanner output for $req could not be read"
   [ -s "$work/py.rows" ] || [ "$rc" -eq 0 ] || scanner_error python "osv-scanner exited 1 on $req but listed no vulnerability"
-  # Versions the advisory databases report clean although they are not a fix count as findings (not_a_fix).
+  # Versions the advisory databases report clean although they are not a fix count as findings (not_a_fix). Any pin
+  # that selects that version counts: == or === and, as in PEP 440, trailing zero components (5.6.4.0 is 5.6.4).
   local pkg ver note
   for entry in "${not_a_fix[@]}"; do
     IFS='|' read -r pkg ver note <<<"$entry"
-    if grep -q -i -E "^${pkg}==${ver//./\\.}([^0-9.]|$)" "$req"; then
+    if grep -q -i -E "^${pkg}[[:space:]]*={2,3}[[:space:]]*${ver//./\\.}(\.0+)*([^0-9.]|$)" "$req"; then
       printf '| %s %s | %s | ? | none |\n' "$pkg" "$ver" "$note" >>"$work/py.rows"
     fi
   done
