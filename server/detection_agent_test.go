@@ -206,6 +206,44 @@ func TestDetectorAgentStartRefusals(t *testing.T) {
 	}
 }
 
+// #668: the agent path reads the proxy from the detector's LLM profile; an IPv4-mapped spelling of the recording
+// proxy's loopback listener is refused like 127.0.0.1, and the same profile is accepted when the recording proxy
+// listens elsewhere.
+func TestDetectorAgentStartRefusesTheMappedRecordingProxy(t *testing.T) {
+	script := &agentScript{steps: func(int) []llm.ContentBlock { return nil }}
+	h := agentHarness(t, script)
+	pg := h.a.s.m.pg
+	h.e.recordingProxy = func() string { return "127.0.0.1:8081" }
+	id, err := pg.SaveProfile(&db.LLMProfile{Name: "det-668", Format: "anthropic", Model: "claude-x", APIKey: "sk-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = pg.SetAgentLLMProfile(db.FindingDetectionAgentKey, nil)
+		_ = pg.DeleteProfile(id)
+	})
+	if err := pg.SetAgentLLMProfile(db.FindingDetectionAgentKey, &id); err != nil {
+		t.Fatal(err)
+	}
+	for _, proxy := range []string{"http://127.0.0.1:8081", "http://[::ffff:127.0.0.1]:8081", "http://[::ffff:7f00:1]:8081", "http://[::ffff:0.0.0.0]:8081"} {
+		p, err := pg.ProfileByID(id)
+		if err != nil || p == nil {
+			t.Fatalf("profile: %v", err)
+		}
+		p.Proxy = proxy
+		if _, err := pg.SaveProfile(p); err != nil {
+			t.Fatal(err)
+		}
+		w := h.a.post(fmt.Sprintf("/api/exploration/findings/%d/detections", h.a.finding), `{"path":"agent"}`)
+		if w.Code != 409 || !strings.Contains(w.Body.String(), "traffic recording proxy") {
+			t.Fatalf("agent start with %s: %d %s", proxy, w.Code, w.Body)
+		}
+	}
+	h.e.recordingProxy = func() string { return "127.0.0.1:8788" }
+	runID, _ := startAgentRun(t, h, `{"path":"agent"}`)
+	waitStatus(t, h, runID, "completed", "failed", "stopped")
+}
+
 func TestDetectorAgentRegisteredWithoutTheSwitch(t *testing.T) {
 	h := newDetHarness(t, nil)
 	h.a.s.det.enabled = false

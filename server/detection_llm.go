@@ -5,12 +5,14 @@ import (
 	"errors"
 	"log"
 	"net"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/mkilijanek/Norma/llm"
 	"github.com/mkilijanek/artex/llmmeta"
 	"github.com/mkilijanek/artex/llmrec"
+	"github.com/mkilijanek/artex/localaddr"
 )
 
 // The model call of the detection engine (issue #94, one prompt, one answer). It gives the model no tools: the
@@ -133,17 +135,34 @@ func collectStream(ctx context.Context, prov llm.Provider, req llm.CompletionReq
 
 // proxyIsRecording reports whether a profile's outbound proxy is the traffic recording proxy. Such a profile is
 // refused: the engine's prompts and rules would otherwise be stored in the traffic store that workers read
-// (rule 5). Loopback names and the unspecified address are treated as one host.
+// (rule 5). Every local host (IPv4, IPv6 and IPv4-mapped loopback, the unspecified addresses, localhost; see
+// localaddr) is treated as one host, and a port is compared as the number a dial uses. The profile proxy is read
+// both as net/url reads it (what the LLM client dials) and by the lenient split below; either match refuses.
 func proxyIsRecording(profileProxy, recording string) bool {
 	profileProxy, recording = strings.TrimSpace(profileProxy), strings.TrimSpace(recording)
 	if profileProxy == "" || recording == "" {
 		return false
 	}
-	ph, pp := splitProxy(profileProxy)
 	rh, rp := splitProxy(recording)
-	return ph != "" && pp == rp && ph == rh
+	ph, pp := splitProxy(profileProxy)
+	if pp == rp && localaddr.SameHost(ph, rh) {
+		return true
+	}
+	if !strings.Contains(profileProxy, "://") {
+		profileProxy = "http://" + profileProxy
+	}
+	if u, err := url.Parse(profileProxy); err == nil {
+		up := u.Port()
+		if up == "" {
+			up = proxyDefaultPort(strings.ToLower(u.Scheme))
+		}
+		return localaddr.NormalizePort(up) == rp && localaddr.SameHost(u.Hostname(), rh)
+	}
+	return false
 }
 
+// splitProxy returns the host and port of a proxy URL or listen address without net/url: an unparsable value
+// still yields a host to compare. The port is the scheme's default when absent.
 func splitProxy(v string) (host, port string) {
 	scheme := ""
 	if i := strings.Index(v, "://"); i >= 0 {
@@ -157,22 +176,20 @@ func splitProxy(v string) (host, port string) {
 	}
 	h, p, err := net.SplitHostPort(v)
 	if err != nil {
-		h, p = strings.Trim(v, "[]"), ""
+		h, p = v, ""
 	}
 	if p == "" {
-		switch scheme {
-		case "https":
-			p = "443"
-		case "socks5", "socks5h":
-			p = "1080"
-		default:
-			p = "80"
-		}
+		p = proxyDefaultPort(scheme)
 	}
-	h = strings.ToLower(strings.Trim(h, "[]"))
-	switch h {
-	case "", "localhost", "127.0.0.1", "::1", "0.0.0.0", "::":
-		h = "loopback"
+	return h, localaddr.NormalizePort(p)
+}
+
+func proxyDefaultPort(scheme string) string {
+	switch scheme {
+	case "https":
+		return "443"
+	case "socks5", "socks5h":
+		return "1080"
 	}
-	return h, p
+	return "80"
 }
