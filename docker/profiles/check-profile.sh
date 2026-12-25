@@ -270,6 +270,45 @@ const { chromium } = require("playwright");
   return "$rc"
 }
 
+# Issue 574: the HTTP client libraries build their clients in the profile's environment (in the worker that
+# includes the socks5h ALL_PROXY, which httpx refuses without socksio) and fetch a page served on 127.0.0.1,
+# which NO_PROXY keeps direct. No traffic leaves the container.
+f_py_http_clients() {
+  local d port pid rc=0
+  d=$(mktemp -d -p /tmp check-http.XXXXXX) || return 1
+  echo artex-profile-http-ok >"$d/index.html"
+  port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+  python3 -m http.server "$port" --bind 127.0.0.1 --directory "$d" >/dev/null 2>&1 &
+  pid=$!
+  timeout -k 5 60 python3 - "http://127.0.0.1:$port/" <<'PY' 2>&1 || rc=$?
+import asyncio, sys, time
+import aiohttp, httpx, requests
+url = sys.argv[1]
+for _ in range(50):
+    try:
+        requests.get(url, timeout=2)
+        break
+    except requests.ConnectionError:
+        time.sleep(0.1)
+async def via_aiohttp():
+    async with aiohttp.ClientSession(trust_env=True) as s:
+        async with s.get(url) as r:
+            return await r.text()
+got = {
+    "requests": requests.get(url, timeout=5).text,
+    "httpx": httpx.Client().get(url).text,
+    "aiohttp": asyncio.run(via_aiohttp()),
+}
+bad = [k for k, v in got.items() if "artex-profile-http-ok" not in v]
+if bad:
+    sys.exit("wrong body from " + ", ".join(bad))
+print("requests, httpx and aiohttp fetched the local page")
+PY
+  kill "$pid" 2>/dev/null
+  rm -rf "$d"
+  return "$rc"
+}
+
 row() { # row <name> <function...>
   local name=$1 out
   shift
@@ -295,6 +334,9 @@ case $PROFILE in
 esac
 
 # ---------------------------------------------------------------- manifest ---
+
+echo "== Python HTTP clients"
+row "requests, httpx and aiohttp build clients in this environment and fetch a local page" f_py_http_clients
 
 echo "== manifest ($PROFILE.manifest)"
 n=0

@@ -247,6 +247,17 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends xxd bc bsdextrautils zip iproute2 \
     && rm -rf /var/lib/apt/lists/* \
     && xxd -v && bc --version >/dev/null && column --version && zip -v >/dev/null && ip -V && ss -V
+# Python libraries for agent scripts (issue 574): the same hash-pinned lock as the worker, installed without
+# dependency resolution or source builds into /opt/artex-pylibs, which the image python3 finds through a .pth
+# file. bbot's venv does not see it (a venv ignores the base site-packages), and nothing is installed at run time.
+COPY docker/python-libs/requirements.txt /tmp/python-libs.txt
+RUN set -eux; \
+    python -m pip install --no-cache-dir --require-hashes --only-binary=:all: --no-deps \
+      --target /opt/artex-pylibs -r /tmp/python-libs.txt; \
+    rm -rf /opt/artex-pylibs/bin /tmp/python-libs.txt; \
+    chmod -R a+rX,go-w /opt/artex-pylibs; \
+    echo /opt/artex-pylibs > "$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')/artex-pylibs.pth"; \
+    python -c 'import requests, httpx, aiohttp, websockets, websocket, socks, lxml.etree, dns.resolver, jwt, Crypto.Cipher.AES, cryptography.fernet, yaml, brotli'
 WORKDIR /app
 # Binary compiled from source in the build stage above.
 COPY --from=build /out/artex /app/artex

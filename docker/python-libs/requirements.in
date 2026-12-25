@@ -1,0 +1,34 @@
+# Python libraries for agent-written scripts (issue 574), installed at build time into /opt/artex-pylibs of the
+# panel and worker images. requirements.txt is the lock: every package pinned with the hashes of its files, installed
+# with pip --require-hashes --only-binary=:all: --no-deps, so nothing outside the lock is installed.
+#
+# Regenerate in the worker base (Debian bookworm, Python 3.11.2), so no version needs a newer Python; the lock must
+# also install on the panel's 3.12. Network needed:
+#   docker run --rm -v "$PWD/docker/python-libs:/w" -w /w debian:bookworm-slim sh -c \
+#     'apt-get update && apt-get install -y python3-venv && python3 -m venv /t && /t/bin/pip install pip-tools pip-audit && \
+#      /t/bin/pip-compile --generate-hashes --strip-extras --allow-unsafe \
+#      --no-header -o requirements.txt requirements.in && /t/bin/pip-audit -r requirements.txt --require-hashes --disable-pip'
+#
+# The set (31 packages with socksio and the dependencies) was approved for the panel and the worker by the owner on
+# issue 574 (2026-12-25). Versions, licenses, profiles and measured sizes: docs/SANDBOX.md.
+#
+# Not listed: beautifulsoup4 is deferred until a supported worker Python/base upgrade (its dependency soupsieve has
+# advisories fixed only in releases that need Python >= 3.11.5; the worker has 3.11.2; lxml.html parses HTML).
+# Excluded until their concerns are resolved: Pillow (open advisory without a fixed release at the time of review),
+# paramiko (LGPL-2.1, pulls bcrypt and PyNaCl), gmpy2 (LGPL-3.0), pyzbar (needs the zbar C library), six (no request
+# beyond one report).
+requests
+httpx
+# httpx needs socksio to build a client when ALL_PROXY is socks5h, as it is in every worker container
+socksio
+aiohttp
+websockets
+websocket-client
+PySocks
+lxml
+dnspython
+PyJWT
+pycryptodome
+cryptography
+PyYAML
+Brotli

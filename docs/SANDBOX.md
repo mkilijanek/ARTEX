@@ -60,13 +60,14 @@ in `required` mode (the default) agent commands run in the worker, in `off` mode
 | bbot (venv `/opt/bbot`) with its preinstalled module tools, Playwright CLI and MCP, Chromium | yes | no |
 | `require('playwright')` from a Node script (`NODE_PATH=/usr/lib/node_modules`; not `playwright-core`) | yes | no |
 | Playwright Python binding | no | no |
-| python3 | 3.12, standard library only | 3.11 (Debian), standard library only |
+| python3 | 3.12 | 3.11 (Debian) |
+| Python libraries for agent scripts (`/opt/artex-pylibs`, hash-locked in `docker/python-libs/requirements.txt`, #574): requests, httpx, aiohttp, websockets, websocket-client, PySocks, lxml, dnspython, PyJWT, pycryptodome, cryptography, PyYAML, brotli | yes | yes |
 | pip | installed, not for agents | no |
 | xxd, bc, column (`bsdextrautils`), zip, ip and ss (`iproute2`) (#573) | yes | yes |
 | file, unzip | yes | yes |
 | tesseract, javac/javap (#573: excluded from the base profiles by the owner decision of 2026-12-25; a dedicated profile is tracked under #127) | no | no |
 | getfacl (#573: one report, not added) | no | no |
-| third-party Python libraries: requests, httpx, aiohttp, websockets, PySocks, bs4, lxml, dnspython, PyJWT, pycryptodome, cryptography, Pillow, PyYAML, brotli, paramiko (#574) | no | no |
+| other Python libraries: Pillow, beautifulsoup4, paramiko, gmpy2, pyzbar, six (#574: not shipped, reasons in `requirements.in`) | no | no |
 | sudo | no | no |
 | subfinder | no | no |
 
@@ -78,6 +79,47 @@ In the worker, outbound traffic leaves only through the task's egress proxy (`HT
 `ALL_PROXY`). Tools that connect directly (ping, nmap, nc, dig against an outside resolver) work inside the task
 network only. In `required` mode the Bash tool's prompt states this profile, so the model does not reach for Node,
 pip or the panel's tools there.
+
+#### Python libraries for agent scripts (#574)
+
+The owner approved this set for both profiles on 2026-12-25. Both images install it at build time from
+`docker/python-libs/requirements.txt`, which pins every package and the sha256 of each of its files (the hashes are
+the record; `pip --require-hashes --only-binary=:all: --no-deps` refuses anything else). The worker builds it in a
+separate stage and ships no pip, so nothing can be installed there at run time. The panel's pip belongs to the image
+Python and is not offered to agents. Versions and licenses below are read from the installed distributions in both
+built images (they are identical); every package is available in the panel and the worker.
+
+| Package | Version | License | Package | Version | License |
+|---|---|---|---|---|---|
+| aiohappyeyeballs | 2.7.1 | PSF | idna | 3.22 | BSD-3-Clause |
+| aiohttp | 3.14.5 | Apache-2.0 AND MIT | lxml | 6.2.1 | BSD-3-Clause |
+| aiosignal | 1.4.0 | Apache-2.0 | multidict | 7.3.0 | Apache-2.0 |
+| anyio | 4.16.0 | MIT | propcache | 0.5.4 | Apache-2.0 |
+| attrs | 26.1.0 | MIT | pycparser | 3.12 | BSD-3-Clause |
+| brotli | 1.2.1 | MIT | pycryptodome | 4.8.0 | BSD-2-Clause AND Unlicense AND MIT |
+| certifi | 2026.11.20 | MPL-2.0 | pyjwt | 2.15.1 | MIT |
+| cffi | 2.1.1 | MIT-0 | pysocks | 1.7.1 | BSD |
+| charset-normalizer | 3.5.3 | MIT | pyyaml | 6.0.5 | MIT |
+| cryptography | 51.0.1 | Apache-2.0 OR BSD-3-Clause | requests | 2.34.2 | Apache-2.0 |
+| dnspython | 2.9.2 | ISC | socksio | 1.0.0 | MIT |
+| frozenlist | 1.8.0 | Apache-2.0 | typing-extensions | 4.16.0 | PSF-2.0 |
+| h11 | 0.16.0 | MIT | urllib3 | 2.8.1 | MIT |
+| httpcore | 1.0.9 | BSD-3-Clause | websocket-client | 1.9.2 | Apache-2.0 |
+| httpx | 0.29.0 | BSD-3-Clause | websockets | 17.4 | BSD-3-Clause |
+| | | | yarl | 1.25.1 | Apache-2.0 |
+
+Measured image sizes (`docker image inspect -f '{{.Size}}'`, local amd64 builds of 2026-12-25; "before" is the panel
+of #572 and the worker of main, each increase is against the column to its left):
+
+| Image | Before | With #573 utilities | With #573 and #574 | `/opt/artex-pylibs` on disk |
+|---|---|---|---|---|
+| panel (`Dockerfile`) | 4,639,114,010 B | 4,646,778,658 B (+7.7 MB) | 4,732,253,191 B (+85.5 MB) | 81.4 MB |
+| worker (`Dockerfile.worker`) | 290,095,131 B | 303,745,740 B (+13.7 MB) | 386,129,989 B (+82.4 MB) | 82.4 MB |
+
+Not shipped, `excluded` in both manifests: beautifulsoup4 is deferred until a supported worker Python/base upgrade
+(its dependency soupsieve has advisories fixed only for Python >= 3.11.5; the worker has 3.11.2); Pillow, paramiko,
+gmpy2, pyzbar and six stay out until their security, compatibility or licensing concerns are resolved (reasons in
+`docker/python-libs/requirements.in`).
 
 #### Checking a profile
 
