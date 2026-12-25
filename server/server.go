@@ -26,6 +26,7 @@ import (
 	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/detectvalidate"
+	"github.com/mkilijanek/artex/evidenceid"
 	"github.com/mkilijanek/artex/intercept"
 	"github.com/mkilijanek/artex/llmpool"
 	"github.com/mkilijanek/artex/llmrec"
@@ -189,6 +190,14 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	key, err := loadOrCreateJWTKey(keyDir, dataDir)
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
+	}
+	// The secret of the public evidence snapshot IDs (B2, #656) lives beside
+	// jwt.key, outside the data directory agent tools can read. Without it no
+	// snapshot ID is served at all.
+	if evKey, err := evidenceid.LoadOrCreateKey(keyDir); err != nil {
+		log.Printf("[evidence] public snapshot IDs are disabled: %v", err)
+	} else {
+		evidenceid.SetKey(evKey)
 	}
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, jwtKey: key, chatBusy: map[string]bool{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},

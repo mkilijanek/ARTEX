@@ -16,6 +16,8 @@ import (
 
 	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/detect"
+	"github.com/mkilijanek/artex/evidenceid"
+	"github.com/mkilijanek/artex/httphead"
 )
 
 // Synthetic sentinels only (#656). The proxy credential is the base64 of a
@@ -40,10 +42,38 @@ func assertSnapshotHeadClean(t *testing.T, where, text string) {
 	t.Helper()
 	low := strings.ToLower(text)
 	// Labels, not values, so a failure never prints the credential sentinel.
-	for label, bad := range map[string]string{"the proxy credential": strings.ToLower(snapProxyCred), "a Proxy-Authorization header": "proxy-authorization", "a header named in Connection": "synthetic-hop-0656"} {
+	for label, bad := range map[string]string{"the proxy credential": strings.ToLower(snapProxyCred), "a Proxy-Authorization header": "proxy-authorization"} {
 		if strings.Contains(low, bad) {
 			t.Errorf("%s discloses %s", where, label)
 		}
+	}
+}
+
+// assertNoRawSnapshotID checks B2: an ordinary interface never shows the
+// snapshot's internal content-hash ID, which is an offline oracle on the
+// stored head.
+func assertNoRawSnapshotID(t *testing.T, where, text, rawID string) {
+	t.Helper()
+	if rawID == "" || strings.Contains(text, rawID) {
+		t.Errorf("%s discloses the internal snapshot ID", where)
+	}
+}
+
+// assertEvidenceMarked checks B1's marker on a JSON document that serves the
+// pre-#656 head, and B2's public ID in place of the internal one.
+func assertEvidenceMarked(t *testing.T, where, text, rawID string, wantPublicID bool) {
+	t.Helper()
+	var compact bytes.Buffer
+	if json.Compact(&compact, []byte(text)) == nil {
+		text = compact.String()
+	}
+	for _, want := range []string{`"evidence_view":{`, `"sanitized":true`, `"redaction_policy":"` + httphead.EvidencePolicyVersion + `"`, `"head_modified":true`, `"wire_exact":false`, `"req_head_source":"observed_request"`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("%s lacks the evidence marker %s", where, want)
+		}
+	}
+	if pub := evidenceid.Public(rawID); wantPublicID && (pub == "" || !strings.Contains(text, `"snapshot_id":"`+pub+`"`) || !strings.Contains(text, `"snapshot_id_scheme":"`+evidenceid.Scheme+`"`)) {
+		t.Errorf("%s does not show the public snapshot ID", where)
 	}
 }
 
@@ -108,8 +138,13 @@ func assertSnapshotSinksFiltered(t *testing.T, s *Server, req func(string, strin
 	keep := func(where, text string) {
 		t.Helper()
 		assertSnapshotHeadClean(t, where, text)
+		assertNoRawSnapshotID(t, where, text, snap.ID)
 		if !strings.Contains(text, snapE2EToken) {
 			t.Errorf("%s lost the end-to-end Authorization header", where)
+		}
+		// B1: Connection and the header it names are evidence and stay.
+		if !strings.Contains(text, "synthetic-hop-0656") || !strings.Contains(text, "Connection: X-Hop") {
+			t.Errorf("%s lost the Connection-named end-to-end header", where)
 		}
 	}
 
@@ -118,12 +153,34 @@ func assertSnapshotSinksFiltered(t *testing.T, s *Server, req func(string, strin
 		t.Fatalf("evidence detail: %d %s", w.Code, w.Body)
 	}
 	keep("evidence detail API", w.Body.String())
+	assertEvidenceMarked(t, "evidence detail API", w.Body.String(), snap.ID, true)
+
+	w = req("GET", fmt.Sprintf("/api/exploration/findings/%d/traffic", findingID), "")
+	if w.Code != 200 {
+		t.Fatalf("evidence list: %d %s", w.Code, w.Body)
+	}
+	assertNoRawSnapshotID(t, "evidence list API", w.Body.String(), snap.ID)
+	assertEvidenceMarked(t, "evidence list API", w.Body.String(), snap.ID, true)
+
+	w = req("GET", fmt.Sprintf("/api/exploration/findings/export?format=json&scope=selected&ids=%d", findingID), "")
+	if w.Code != 200 {
+		t.Fatalf("json export: %d %s", w.Code, w.Body)
+	}
+	assertNoRawSnapshotID(t, "json export", w.Body.String(), snap.ID)
+	assertEvidenceMarked(t, "json export", w.Body.String(), snap.ID, true)
+
+	list, err := s.toolGetFindingTraffic().Call(ctx, json.RawMessage(fmt.Sprintf(`{"finding_id":"%d"}`, findingID)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNoRawSnapshotID(t, "get_finding_traffic list", list.Flatten(), snap.ID)
 
 	result, err := s.toolGetFindingTraffic().Call(ctx, json.RawMessage(fmt.Sprintf(`{"finding_id":"%d","binding_id":"%d","side":"request"}`, findingID, bid)), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	keep("get_finding_traffic tool", result.Flatten())
+	assertEvidenceMarked(t, "get_finding_traffic tool", result.Flatten(), snap.ID, false)
 
 	w = req("GET", fmt.Sprintf("/api/exploration/findings/export?format=md-zip&scope=selected&ids=%d", findingID), "")
 	if w.Code != 200 {
@@ -146,9 +203,13 @@ func assertSnapshotSinksFiltered(t *testing.T, s *Server, req func(string, strin
 			t.Fatal(err)
 		}
 		assertSnapshotHeadClean(t, "zip "+entry.Name, string(raw))
+		assertNoRawSnapshotID(t, "zip "+entry.Name, string(raw), snap.ID)
 		if entry.Name == prefix+"request.http" || entry.Name == prefix+"manifest.json" {
 			seen++
 			keep("zip "+entry.Name, string(raw))
+		}
+		if entry.Name == prefix+"manifest.json" {
+			assertEvidenceMarked(t, "zip manifest", string(raw), snap.ID, true)
 		}
 	}
 	if seen != 2 {
@@ -166,11 +227,14 @@ func assertSnapshotSinksFiltered(t *testing.T, s *Server, req func(string, strin
 	keep("detection input", in.Bindings[0].ReqHead)
 
 	// get_detection_traffic reads the snapshot through this call.
-	got, err := s.m.pg.GetTrafficEvidenceSnapshot(ctx, snap.ID)
+	got, view, err := s.m.pg.GetTrafficEvidenceSnapshotView(ctx, snap.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	keep("GetTrafficEvidenceSnapshot", got.ReqHead)
+	if !view.Sanitized || !view.HeadModified || view.RedactionPolicy != httphead.EvidencePolicyVersion {
+		t.Errorf("detection evidence view: %+v", view)
+	}
 }
 
 // TestPreFixSnapshotHeadsServedFiltered covers the historical finding evidence

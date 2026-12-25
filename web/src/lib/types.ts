@@ -1812,15 +1812,26 @@ export interface TrafficEvidenceSnapshot {
   req_len: number;
   resp_len: number;
 }
+/** How a served request head was derived (#656 B1): never a wire-exact copy. */
+export interface EvidenceView {
+  sanitized: boolean;
+  redaction_policy: string;
+  head_modified: boolean;
+  wire_exact: boolean;
+  req_head_source: string;
+}
 export interface FindingTrafficBinding {
   id: string;
   finding_id: string;
+  /** Public HMAC-derived ID (#656 B2), not the internal content hash. */
   snapshot_id: string;
+  snapshot_id_scheme?: string;
   role: TrafficEvidenceRole;
   note: string;
   position: number;
   created_at: string;
   snapshot: TrafficEvidenceSnapshot;
+  evidence_view?: EvidenceView;
 }
 export interface FindingTraffic {
   finding_id: string;

@@ -290,7 +290,7 @@ func (s *Server) toolDetectionTraffic() actool.CoreTool {
 			if side != "request" && side != "response" {
 				return toolErr(errors.New("side must be request or response"))
 			}
-			snapshot, err := s.m.pg.GetTrafficEvidenceSnapshot(ctx, ref.SnapshotID)
+			snapshot, view, err := s.m.pg.GetTrafficEvidenceSnapshotView(ctx, ref.SnapshotID)
 			if err != nil {
 				return toolErr(errors.New("the evidence of this binding is no longer available"))
 			}
@@ -305,7 +305,7 @@ func (s *Server) toolDetectionTraffic() actool.CoreTool {
 			content := preview.Content
 			preview.Content = ""
 			return jsonResult(map[string]any{"data_envelope": strings.TrimSpace(f.Intro()), "binding_id": ref.BindingID, "side": side,
-				"head": f.Wrap("traffic.head", head), "body": preview, "content": f.Wrap("traffic.body", content)})
+				"head": f.Wrap("traffic.head", head), "body": preview, "content": f.Wrap("traffic.body", content), "evidence_view": view})
 		})
 }
 

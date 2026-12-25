@@ -20,7 +20,8 @@ import (
 // Before #656 the recording proxy stored the client's Proxy-Authorization and
 // the other hop-by-hop headers in exchange_bodies.req_head and fed that head to
 // the contentless trigram index ex_fts. Every read path now filters the head
-// (sanitizeRequestHead), but the index itself cannot be filtered at read time:
+// by the evidence policy (sanitizeRequestHead: proxy authentication material
+// only; Connection, Transfer-Encoding and the like are evidence and stay), but the index itself cannot be filtered at read time:
 // MATCH on a substring of the old credential still returns the row, so search
 // is an oracle that recovers the credential one character at a time.
 //
@@ -128,11 +129,11 @@ func (t *Traffic) startRemediation() {
 		stats, err := t.remediateStoredHeads(ctx)
 		switch {
 		case err != nil && ctx.Err() != nil:
-			log.Printf("[traffic] removing hop-by-hop headers from stored request heads stopped at shutdown; it resumes at the next start")
+			log.Printf("[traffic] removing proxy credentials from stored request heads stopped at shutdown; it resumes at the next start")
 		case err != nil:
-			log.Printf("[traffic] removing hop-by-hop headers from stored request heads failed; full-text search stays disabled until it completes on a later start: %v", err)
+			log.Printf("[traffic] removing proxy credentials from stored request heads failed; full-text search stays disabled until it completes on a later start: %v", err)
 		case stats.Rewritten > 0 || stats.Reindexed > 0:
-			log.Printf("[traffic] removed hop-by-hop headers from %d stored request heads and rebuilt %d full-text entries (#656)", stats.Rewritten, stats.Reindexed)
+			log.Printf("[traffic] removed proxy credentials from %d stored request heads and rebuilt %d full-text entries (#656)", stats.Rewritten, stats.Reindexed)
 		}
 	}
 	var size int64
@@ -143,7 +144,7 @@ func (t *Traffic) startRemediation() {
 		run(context.Background())
 		return
 	}
-	log.Printf("[traffic] removing hop-by-hop headers from stored request heads in the background (#656); body search is unavailable until it completes")
+	log.Printf("[traffic] removing proxy credentials from stored request heads in the background (#656); body search is unavailable until it completes")
 	t.remediateBatchRows = remediateBackgroundBatch
 	ctx, cancel := context.WithCancel(context.Background())
 	t.reaping.Go(func() {
@@ -324,8 +325,9 @@ type headRow struct {
 }
 
 // remediateBodies rewrites every exchange_bodies row whose req_head still holds
-// a hop-by-hop header, and rebuilds its index entry. Rows are walked by the
-// body table's rowid; an UPDATE does not change it.
+// proxy authentication material (the evidence policy of httphead; other
+// hop-by-hop headers stay as evidence), and rebuilds its index entry. Rows are
+// walked by the body table's rowid; an UPDATE does not change it.
 func (t *Traffic) remediateBodies(ctx context.Context, conn *sql.Conn, stats *RemediationStats) error {
 	var after int64
 	for {

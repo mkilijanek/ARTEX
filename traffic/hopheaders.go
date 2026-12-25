@@ -2,19 +2,24 @@ package traffic
 
 import (
 	"net/http"
+	"sort"
 	"strings"
+
+	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 
 	"github.com/mkilijanek/artex/httphead"
 )
 
 // hopHeaders are the hop-by-hop headers of RFC 9110 §7.6.1; the list lives
-// in the leaf package httphead so the finding evidence read path filters
-// exactly the same names (#656).
+// in the leaf package httphead next to the evidence policy (#656).
 //
-// The egress forwarder strips them in both directions. The recording proxy
-// strips them from the request before it is forwarded (sink.Requestheaders),
-// and every stored request head is filtered the same way (sanitizeRequestHead),
-// so a recorded req_head shows the headers the target received.
+// Forwarding and evidence are separate policies. The egress forwarder strips
+// hopHeaders in both directions, and the recording proxy strips them from the
+// request before it is forwarded (sink.Requestheaders), so Proxy-Authorization
+// never reaches a target. A stored request head is not the forwarded request:
+// it records the request as observed, filtered by the evidence policy only
+// (observedHeaders, sanitizeRequestHead), so Connection, Transfer-Encoding,
+// TE, Upgrade and the headers named in Connection stay as evidence.
 var hopHeaders = httphead.HopHeaders
 
 // proxyHeaders are the hop-by-hop headers that belong to the client-to-proxy
@@ -61,11 +66,49 @@ func stripForwardHeaders(h http.Header) {
 	}
 }
 
-// sanitizeRequestHead filters a stored request head; see
+// observedHeaders returns the request's headers as the proxy observed them,
+// filtered by the evidence policy: a copy without EvidenceRemovedHeaders
+// (Proxy-Authorization, Proxy-Authentication-Info). Go's HTTP server moves a
+// chunked Transfer-Encoding out of the header map into Request.TransferEncoding
+// (and Trailer into Request.Trailer) before any addon runs; they are put back
+// here, so the stored head shows the framing the client asked for. The result is never a wire-exact copy (names
+// are canonicalised, a duplicate Content-Length is merged by the parser).
+func observedHeaders(req *mproxy.Request) http.Header {
+	h := req.Header.Clone()
+	if h == nil {
+		h = http.Header{}
+	}
+	for k := range h {
+		if httphead.IsEvidenceRemoved(k) {
+			delete(h, k)
+		}
+	}
+	raw := req.Raw()
+	if raw == nil {
+		return h
+	}
+	if len(raw.TransferEncoding) > 0 && len(h.Values("Transfer-Encoding")) == 0 {
+		h["Transfer-Encoding"] = append([]string(nil), raw.TransferEncoding...)
+	}
+	// The parser also moves the Trailer declaration into Request.Trailer. Only
+	// the declared names are restored, never trailer values.
+	if len(raw.Trailer) > 0 && len(h.Values("Trailer")) == 0 {
+		names := make([]string, 0, len(raw.Trailer))
+		for k := range raw.Trailer {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		h["Trailer"] = []string{strings.Join(names, ", ")}
+	}
+	return h
+}
+
+// sanitizeRequestHead applies the evidence policy to a request head; see
 // httphead.SanitizeRequestHead.
 func sanitizeRequestHead(head string) string { return httphead.SanitizeRequestHead(head) }
 
-// sanitizeStoredHead filters a head read from exchange_bodies.req_head or an
-// archive; see httphead.SanitizeStoredHead. Legacy request.http files, which
-// carry a real body after the blank line, use sanitizeRequestHead.
+// sanitizeStoredHead applies the evidence policy to a head read from
+// exchange_bodies.req_head or an archive; see httphead.SanitizeStoredHead.
+// Legacy request.http files, which carry a real body after the blank line, use
+// sanitizeRequestHead.
 func sanitizeStoredHead(head string) string { return httphead.SanitizeStoredHead(head) }

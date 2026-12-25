@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mkilijanek/artex/evidenceid"
 	"github.com/mkilijanek/artex/httphead"
 	"github.com/mkilijanek/artex/notify"
 )
@@ -98,6 +99,29 @@ type FindingTrafficBinding struct {
 	Position   int                     `json:"position"`
 	CreatedAt  time.Time               `json:"created_at"`
 	Snapshot   TrafficEvidenceSnapshot `json:"snapshot"`
+	// EvidenceView marks the served request head as a sanitized derivative of
+	// the stored original and names the redaction policy (B1, #656). It lives on
+	// the binding, never on the snapshot, whose fields are hashed into its ID.
+	EvidenceView httphead.EvidenceView `json:"evidence_view"`
+}
+
+// MarshalJSON is the binding as every ordinary interface shows it (the
+// evidence API, agent tools, finding DTOs and the md-zip manifest): the
+// snapshot's internal content-hash ID is replaced, in snapshot_id and
+// snapshot.id, by its public ID (evidenceid.Public; B2, #656). The internal ID
+// is a hash over the stored request head, which for a pre-#656 snapshot may
+// hold a proxy credential, so serving it would let a reader test guesses
+// offline. Nothing looks evidence up by snapshot ID; privileged task archives
+// read the table directly and keep the internal IDs for integrity checks.
+func (b FindingTrafficBinding) MarshalJSON() ([]byte, error) {
+	type plain FindingTrafficBinding
+	p := plain(b)
+	p.SnapshotID = evidenceid.Public(b.SnapshotID)
+	p.Snapshot.ID = evidenceid.Public(b.Snapshot.ID)
+	return json.Marshal(struct {
+		plain
+		IDScheme string `json:"snapshot_id_scheme"`
+	}{p, evidenceid.Scheme})
 }
 
 type FindingTraffic struct {
@@ -128,8 +152,9 @@ func (s TrafficEvidenceSnapshot) Normalize() TrafficEvidenceSnapshot {
 	return s
 }
 
-// Served is the read-time view of a stored snapshot: its request head without
-// hop-by-hop headers, Proxy-Authorization above all (#656). Snapshots frozen
+// Served is the read-time view of a stored snapshot: its request head filtered
+// by the evidence policy (httphead.SanitizeStoredHead), which removes proxy
+// authentication material and keeps every other header (B1, #656). Snapshots frozen
 // before #656 may hold such a header, and their ID is the hash of exactly those
 // bytes, re-checked on insert and on task archive restore, so the stored row is
 // never rewritten. Instead both readers that hand snapshots to the rest of the
@@ -279,7 +304,9 @@ FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snap
 		if err := json.Unmarshal(raw, &b.Snapshot); err != nil {
 			return nil, err
 		}
+		stored := b.Snapshot.ReqHead
 		b.Snapshot = b.Snapshot.Served()
+		b.EvidenceView = httphead.NewEvidenceView(stored, b.Snapshot.ReqHead)
 		out.Bindings = append(out.Bindings, b)
 	}
 	return out, rows.Err()
@@ -500,18 +527,29 @@ func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, 
 // GetTrafficEvidenceSnapshot reads one evidence snapshot by its id, or ErrEvidenceNotFound. A detection run reads
 // the exchanges it froze at its start through this, not through the live bindings of the finding.
 func (d *DB) GetTrafficEvidenceSnapshot(ctx context.Context, id string) (*TrafficEvidenceSnapshot, error) {
+	out, _, err := d.GetTrafficEvidenceSnapshotView(ctx, id)
+	return out, err
+}
+
+// GetTrafficEvidenceSnapshotView is GetTrafficEvidenceSnapshot with the
+// evidence view of the served request head (B1, #656). id is the internal ID;
+// callers resolve it server-side (a detection run's frozen bindings), never from
+// a client.
+func (d *DB) GetTrafficEvidenceSnapshotView(ctx context.Context, id string) (*TrafficEvidenceSnapshot, httphead.EvidenceView, error) {
+	var view httphead.EvidenceView
 	var raw []byte
 	err := d.QueryRowContext(ctx, `SELECT to_jsonb(s) FROM traffic_evidence_snapshots s WHERE s.id=$1`, id).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrEvidenceNotFound
+		return nil, view, ErrEvidenceNotFound
 	}
 	if err != nil {
-		return nil, err
+		return nil, view, err
 	}
 	var out TrafficEvidenceSnapshot
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, err
+		return nil, view, err
 	}
+	stored := out.ReqHead
 	out = out.Served()
-	return &out, nil
+	return &out, httphead.NewEvidenceView(stored, out.ReqHead), nil
 }

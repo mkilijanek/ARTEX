@@ -74,8 +74,10 @@ func bodySearch(t *testing.T, tr *Traffic, term string) int {
 
 // oracleTerms are what the #662 review used to walk the credential out of the
 // trigram index one character at a time: substrings, a prefix with the scheme,
-// the whole value, and the header name.
-var oracleTerms = []string{synthProxyCred[:10], "Basic c3l", synthProxyCred, synthProxyAuth, "Proxy-Authorization", "synthetic-hop-value"}
+// the whole value, and the header name. The other hop-by-hop headers of
+// preFixHead (Connection, Proxy-Connection, X-Hop) are evidence under the B1
+// policy and must stay searchable (see the positive controls).
+var oracleTerms = []string{synthProxyCred[:10], "Basic c3l", synthProxyCred, synthProxyAuth, "Proxy-Authorization"}
 
 func reopen(t *testing.T, tr *Traffic, dir string) *Traffic {
 	t.Helper()
@@ -198,6 +200,10 @@ VALUES('1-0004',1,?,'POST','/legacy','http://old.example.com/legacy',200,'text/p
 		}
 	}
 	// End-to-end headers and bodies are still indexed, the spilled body in full.
+	// B1: hop-by-hop evidence (and the header Connection names) survives.
+	if n := bodySearch(t, tr, "synthetic-hop-value"); n == 0 {
+		t.Error("remediation removed hop-by-hop evidence from the index")
+	}
 	for term, want := range map[string]int{remE2EToken: 4, remCookie: 3, remReqBody: 1, remBlobMarker: 1, "legacy-response": 1} {
 		if got := bodySearch(t, tr, term); got != want {
 			t.Errorf("body search %q = %d rows, want %d", term, got, want)

@@ -17,7 +17,7 @@ func TestRequestHeaderLinesIncludesHost(t *testing.T) {
 		URL:    &url.URL{Host: "target.example:8443"},
 		Header: http.Header{"Accept": []string{"application/json"}},
 	}
-	got := requestHeaderLines(req)
+	got := requestHeaderLines(req, req.Header)
 	if !strings.Contains(got, "Host: target.example:8443\n") {
 		t.Fatalf("request headers missing Host: %q", got)
 	}

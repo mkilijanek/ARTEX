@@ -2,9 +2,10 @@
 // embedded go-mitmproxy proxy whose addon writes every target HTTP exchange into
 // a human-browsable file tree, with a sidecar SQLite index for paged queries.
 // Full capture, plaintext (no redaction of end-to-end headers such as
-// Authorization or Cookie), target HTTP only. Hop-by-hop headers, the proxy
-// credential Proxy-Authorization among them, are neither forwarded to the
-// target nor stored (see hopheaders.go, #656).
+// Authorization or Cookie), target HTTP only. Hop-by-hop headers are not
+// forwarded to the target; the stored request head is the observed request
+// with only proxy-authentication material (Proxy-Authorization,
+// Proxy-Authentication-Info) removed (see hopheaders.go and httphead, #656).
 package traffic
 
 import (
@@ -417,6 +418,12 @@ func (t *Traffic) DB() *sql.DB { return t.db }
 type sink struct {
 	mproxy.BaseAddon
 	t *Traffic
+	// observed holds, per flow (keyed by Flow.Id), the client's request headers
+	// as they arrived, before Requestheaders applies the forwarding policy to
+	// the shared map. record() stores these, filtered by the evidence policy,
+	// so req_head records the observed request rather than the forwarded one
+	// (B1, #656). An entry is removed by record() or when the flow finishes.
+	observed sync.Map
 }
 
 // Requestheaders runs before go-mitmproxy forwards a request: for plain HTTP,
@@ -428,17 +435,34 @@ type sink struct {
 // runs in go-mitmproxy's entry handler before any addon, so it still sees the
 // credential. On CONNECT the strip changes nothing on the wire: go-mitmproxy
 // builds its own CONNECT to an upstream proxy from the configured proxy URL.
+//
+// Before the strip, the headers as observed are cloned, filtered by the
+// evidence policy at once (so no proxy credential lingers in memory past this
+// call) and kept for record(): forwarding and evidence are separate policies.
 func (s *sink) Requestheaders(f *mproxy.Flow) {
 	if f.Request != nil && f.Request.Header != nil {
+		s.observed.Store(f.Id, observedHeaders(f.Request))
+		go func() {
+			<-f.Done()
+			s.observed.Delete(f.Id)
+		}()
 		stripForwardHeaders(f.Request.Header)
 	}
+}
+
+// takeObserved returns and forgets the observed headers of f, or nil.
+func (s *sink) takeObserved(f *mproxy.Flow) http.Header {
+	if v, ok := s.observed.LoadAndDelete(f.Id); ok {
+		return v.(http.Header)
+	}
+	return nil
 }
 
 func (s *sink) Response(f *mproxy.Flow) {
 	if f.Request == nil || f.Response == nil {
 		return
 	}
-	s.t.record(f)
+	s.t.recordObserved(f, s.takeObserved(f))
 }
 
 // RequestError fires when a request through an established MITM tunnel fails. If
@@ -478,7 +502,13 @@ func proxyCausedErr(err error) bool {
 // record persists one exchange entirely in SQLite: metadata, bodies and the
 // full-text index. Nothing is written to a per-request directory — only bodies
 // above maxInlineBody spill to the content-addressed blob store.
-func (t *Traffic) record(f *mproxy.Flow) {
+func (t *Traffic) record(f *mproxy.Flow) { t.recordObserved(f, nil) }
+
+// recordObserved is record with the client's request header map as it arrived
+// (sink.observed), already filtered by the evidence policy; nil when no
+// Requestheaders hook ran, in which case f.Request.Header is used and filtered
+// the same way.
+func (t *Traffic) recordObserved(f *mproxy.Flow, observed http.Header) {
 	// The write lock covers blob + index writes, so DeleteHost (and its blob GC)
 	// can run under the same lock without racing a concurrent record.
 	t.wmu.Lock()
@@ -492,7 +522,10 @@ func (t *Traffic) record(f *mproxy.Flow) {
 
 	ct := f.Response.Header.Get("Content-Type")
 	url := f.Request.URL.String()
-	reqHead := fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
+	if observed == nil {
+		observed = observedHeaders(f.Request)
+	}
+	reqHead := sanitizeRequestHead(fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request, observed)))
 	respHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
 	// Bodies are spilled before the transaction opens: blob writes are filesystem
 	// work and must not sit inside the SQLite write lock.
@@ -698,19 +731,15 @@ func headerLines(h map[string][]string) string {
 	return b.String()
 }
 
-// requestHeaderLines restores the HTTP Host header, which net/http stores on
-// Request.Host rather than in Header. Keeping it in request.http makes the raw
-// capture complete and directly replayable.
-//
-// Hop-by-hop headers are dropped from the stored copy as well, whether or not
-// Requestheaders already removed them, so a stored head never carries a proxy
-// credential and matches what was forwarded.
-func requestHeaderLines(req *mproxy.Request) string {
-	headers := req.Header.Clone()
+// requestHeaderLines renders the stored header lines of a request from headers
+// (the observed, evidence-filtered map; see observedHeaders) and restores the
+// HTTP Host header, which net/http stores on Request.Host rather than in
+// Header. Keeping it in the stored head makes the capture complete.
+func requestHeaderLines(req *mproxy.Request, headers http.Header) string {
+	headers = headers.Clone()
 	if headers == nil {
 		headers = http.Header{}
 	}
-	stripHop(headers)
 	headers.Del("Host")
 	host := req.URL.Host
 	if raw := req.Raw(); raw != nil && strings.TrimSpace(raw.Host) != "" {

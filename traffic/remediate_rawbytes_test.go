@@ -12,8 +12,9 @@ import (
 
 // rawResidue lists the byte patterns of the synthetic proxy credential that must
 // not survive in the index files once remediation completes. Failures name a
-// pattern by index, never by value.
-var rawResidue = []string{synthProxyCred, "Proxy-Authorization", "synthetic-hop-value"}
+// pattern by index, never by value. Other hop-by-hop headers are evidence under
+// the B1 policy and stay.
+var rawResidue = []string{synthProxyCred, "Proxy-Authorization"}
 
 // indexFiles returns the raw bytes of the SQLite store and its side files.
 func indexFiles(t *testing.T, dir string) map[string][]byte {
