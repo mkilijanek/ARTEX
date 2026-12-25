@@ -15,6 +15,8 @@
 # bcrypt and PyNaCl), gmpy2 (LGPL-3.0), pyzbar (needs the zbar C library), six (no request beyond one report).
 requests
 httpx
+# httpx needs socksio to build a client when ALL_PROXY is socks5h, as it is in every worker container
+socksio
 aiohttp
 websockets
 websocket-client
