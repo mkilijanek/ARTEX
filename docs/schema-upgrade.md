@@ -307,12 +307,12 @@ was edited; then the right way back is the pre-upgrade dump. The next start of t
 again.
 
 **Order of the recipes.** On a database that this release started (ledger `0001 0002 0003 0004 5001` and `5002` through
-`5025`, 29 rows) run them in this order, each only after the one before it succeeded, and stop at the first one that
-raises. The headers of `rollback-drop-5025.sql` and `rollback-drop-5012.sql` give the same order:
+`5026`, 30 rows) run them in this order, each only after the one before it succeeded, and stop at the first one that
+raises. The headers of `rollback-drop-5026.sql` and `rollback-drop-5012.sql` give the same order:
 
 | Step | Recipe | Ledger it accepts | What it refuses |
 |---|---|---|---|
-| 0d | drop `5025`, then `5024`, `5023`, `5022`, `5021`, `5020`, `5019`, `5018`, `5017`, `5016`, `5015`, `5014`, `5013`, `5012` and `5011` (`rollback-drop-5025.sql` down to `rollback-drop-5011.sql`, see each "Migration" section), newest first | each accepts any ledger whose newest fork version (5000 and above) is its own and whose row has the shipped name; afterwards the ledger ends with `5010` | a ledger without its version, with a fork version above it, or with its version recorded under another name |
+| 0d | drop `5026`, then `5025`, `5024`, `5023`, `5022`, `5021`, `5020`, `5019`, `5018`, `5017`, `5016`, `5015`, `5014`, `5013`, `5012` and `5011` (`rollback-drop-5026.sql` down to `rollback-drop-5011.sql`, see each "Migration" section), newest first | each accepts any ledger whose newest fork version (5000 and above) is its own and whose row has the shipped name; afterwards the ledger ends with `5010` | a ledger without its version, with a fork version above it, or with its version recorded under another name |
 | 0c | drop `5010` (`rollback-drop-5010.sql`, see "Migration 5010") | any ledger whose newest fork version (5000 and above) is `5010` and whose `5010` row has the shipped name; afterwards the ledger ends with `5009` | a ledger without `5010`, with a fork version above it, or with `5010` recorded under another name |
 | 0b | drop `5009` (`rollback-drop-5009.sql`, see "Migration 5009"), then the recipe of `5008` | any ledger whose newest fork version (5000 and above) is `5009` and whose `5009` row has the shipped name; afterwards the ledger ends with `5008` | a ledger without `5009`, with a fork version above it, or with `5009` recorded under another name |
 | 0a | drop `5007` (`rollback-drop-5007.sql`, see "Migration 5007") | any ledger whose newest fork version (5000 and above) is `5007` and whose `5007` row has the shipped name; afterwards `1 2 3 4 5001 5002 5003 5004 5005 5006` | a ledger without `5007`, with a fork version above it, or with `5007` recorded under another name |
@@ -1062,10 +1062,12 @@ source)` (issue #542, ADR 0022 C7). The file of `5015` is unchanged.
   run_id, subject_kind, subject_key, kind)` has more than one source, it raises and changes nothing (not the ledger,
   not the key, not a row). Restore the pre-upgrade dump instead. Where no run has two sources for one subject and kind,
   it deletes no row.
-  Run it **first** of all the recipes (before `rollback-drop-5022.sql`); the others refuse while `5023` is recorded.
+  Run it right after `rollback-drop-5024.sql` (it refuses while `5024` is recorded) and before
+  `rollback-drop-5022.sql` (see "Order of the recipes"); the others refuse while `5023` is recorded.
   Tested by `TestMigrationASMObservationSourceKeyDropRecipeIsGuardedAndReversible`, which runs up, down and up again
   on a populated table.
-- **Number.** `5023` is the next free number after `5022` (ADR 0022 C10). It is provisional until merge.
+- **Number.** `5023` is the next free number after `5022` (ADR 0022 C10); it was provisional until it merged on main
+  (#548) and is final.
 
 ### Migration 5024 (API response declarations)
 
@@ -1106,7 +1108,8 @@ source)` (issue #542, ADR 0022 C7). The file of `5015` is unchanged.
   `rollback-drop-5025.sql` (it refuses while `5025` is recorded) and before `rollback-drop-5023.sql`; the others refuse
   while `5024` is recorded. Tested by `TestMigrationAPIResponseDeclarationsDropRecipeIsGuardedAndReversible` (up, down
   and up again).
-- **Number.** `5024` is the next free number after `5023` (ADR 0022 C10). It is provisional until merge.
+- **Number.** `5024` is the next free number after `5023` (ADR 0022 C10); it was provisional until it merged on main
+  (#569) and is final.
 
 ### Migration 5025 (unverified ASM candidates)
 
@@ -1139,17 +1142,142 @@ bounds and non-retained values", owner decision of 2026-12-22).
 - **Pruning.** In the finalize transaction: the oldest candidate observations first, never those of the run being
   written or of the newest complete run, then the candidate assets no observation links. No verified row is touched.
 - **Rows.** No existing row changes. Runs before `5025` get no candidate row and no notice; nothing is reconstructed
-  (`TestMigrationASMCandidatesUpgradeKeepsInventory`). `assets.json` is still written from the run's buffer and lists
-  the candidates as before.
+  (`TestMigrationASMCandidatesUpgradeKeepsInventory`). `assets.json` lists the candidates as before; since the producer
+  switch (#386, see "Migration 5026") it lists the run's stored selection.
 - **Downgrade-safe: yes.** A binary that does not ship `5025` refuses the database unless it is started with
   `ARTEX_SCHEMA_ALLOW_NEWER=5025`; it neither reads nor writes the three tables.
 - **Ledger.** Twenty-nine rows after a start, ending with `5025`. The reference catalog has three more tables (103).
 - **Drop recipe.** `db/testdata/upgrade/rollback-drop-5025.sql` acts only when `5025` is the newest fork migration under
   its shipped name, and drops the three tables and the ledger row in one transaction. The loss is limited to the stored
   candidates and the per-run notices: after the next start of a release that ships `5025`, the runs before it have
-  unknown candidates. Run it **first** of all the recipes (before `rollback-drop-5024.sql`); the others refuse while
-  `5025` is recorded. Tested by `TestMigrationASMCandidatesDropRecipeIsGuardedAndReversible` (up, down and up again).
-- **Number.** `5025` is the next free number after `5024` (ADR 0022 C10). It is provisional until merge.
+  unknown candidates. Run it right after `rollback-drop-5026.sql` (it refuses while `5026` is recorded) and before
+  `rollback-drop-5024.sql`; the others refuse while `5025` is recorded. Tested by
+  `TestMigrationASMCandidatesDropRecipeIsGuardedAndReversible` (up, down and up again).
+- **Number.** `5025` is the next free number after `5024` (ADR 0022 C10); it was provisional until it merged on main
+  (#599) and is final.
+
+### Migration 5026 (listed owned IP literals)
+
+`db/migrations/5026_asm_listed.sql` (first line `-- downgrade-safe: yes: one new table, ...`) adds
+`asm_listed_addresses` (issue #386, ADR 0022 section 2.4 "C7 listed record for an owned IP literal", owner decisions of
+2026-12-23, Q1 to Q5).
+
+- **Why.** An owned IP address recorded with `asm_record_asset` is listed: it belongs to the defined scope, nothing
+  more. The listing, with its time, is stored apart from every observation: schedule, run, the normalized address, the
+  source and the listing time. A CHECK limits the address to a short string (2 to 45 characters) of lower-case hex
+  digits, colons and dots and the source to a short identifier; address validity, and with it the exclusion of host
+  names, banners and digests, is enforced by the `netip` validation in `db.prepareASMListed`. There is no column for a
+  host name, a banner, certificate text, a secret or a digest. A listed row is never presence, coverage, a miss or
+  evidence for a removal or a resolution, and no code plans a probe or decides scope from it.
+- **Behaviour change.** With this release a port-less owned IP literal that no probe observed is no longer a present or
+  new asset in `assets.json` and `changes.json`, and a baseline entry of it is carried unchanged; a literal that a probe
+  observed has `first_seen` at its first stored observation, not at its listing (owner decision on #386, accepted as a
+  deliberate semantic correction).
+- **Bounds.** Written once per run, at finalize, in the run's finalize transaction (`db.ASMRunTx.RecordListed`), at most
+  5,000 rows per run (the per-run asset cap). An error of the write fails the finalize: nothing of the run is stored.
+  Deleting a run or a schedule deletes its rows.
+- **Retention (owner decision R1 on #386, 2026-12-23).** The same finalize transaction prunes the schedule's listing to
+  the retained runs: the run itself, the newest other runs that are not skipped, queued or running up to
+  `retention_runs` runs in all, and the baseline (the newest complete run other than the current one), which with the
+  current run is never pruned. At most (`retention_runs` + 1) × 5,000 rows per schedule, checked after the delete (the
+  finalize fails over it). `retention_runs` is validated to [1, 1000] in `ASMScheduleInput.Validate` (the column's
+  CHECK from 5007 is only `>= 1`; the prune clamps to the same range), so the largest bound is 5,005,000 rows, and
+  55,000 at the default of 10. A failed or refused finalize prunes nothing (rollback). Tested by
+  `TestASMListedPruneKeepsRetainedRunsAndBaseline`, `…RespectsThePerScheduleBound`, `…CountsTheCurrentRunInTheWindow`,
+  `…RollsBackWithAFailedFinalize` (db and server) and `TestASMListedPruneAtFinalize`.
+- **Storage per schedule.** Measured on `postgres:16-alpine` (table and its two indexes as in 5026, the primary key and
+  `(schedule_id, address)`; foreign keys left out as they store nothing; rows bulk-inserted, then `VACUUM ANALYZE`;
+  `pg_total_relation_size`): 5,000 IPv4 rows 1.11 MiB, 5,000 long-form IPv6 rows 1.77 MiB; 55,000 rows (the default
+  bound) 8.59 MiB IPv4, 13.90 MiB IPv6, about 164 and 265 bytes a row with indexes. Estimate, extrapolated linearly
+  from those per-row figures, for the largest bound of 5,005,000 rows: about 0.82 GB (IPv4) to 1.33 GB (IPv6) per
+  schedule, more with index bloat from pruning.
+- **Indexes (owner decision 6 on #386, 2026-12-24).** The primary key `(schedule_id, run_id, address)` and
+  `asm_listed_addresses_address_idx (schedule_id, address)`. There is no separate `(run_id, schedule_id)` index: with
+  EXPLAIN on PostgreSQL 16 over 1,200,000 rows (20 schedules, 12 listed runs of 5,000 each), the read by run
+  (`ListASMRunListed`, `RunListed`) and the foreign-key cascade of a run delete use the primary key's leading columns
+  with the same time as the dropped index (about 4 ms each for 5,000 rows), and the count, the prune and the cascade
+  of a schedule delete use `(schedule_id, address)` either way.
+- **Global inventory (owner decision R3).** An owned IP literal a run only listed creates no row in the global `assets`
+  table and changes no existing row; a literal with a stored observation gets its row as before; `asmWriteRows` deletes
+  no row (`TestASMListedLiteralStaysOutOfTheGlobalInventory`). The migration is DDL only (one table, one secondary index, no
+  data statement), so it deletes no row of `assets` either.
+- **Rows.** No existing row changes. Runs before `5026` get no listed row; nothing is reconstructed
+  (`TestMigrationASMListedUpgradeKeepsInventory`, `TestUpgradeV089mListedLiteralKeepsHistory`).
+- **Downgrade-safe: yes.** A binary that does not ship `5026` refuses the database unless it is started with
+  `ARTEX_SCHEMA_ALLOW_NEWER=5026`; it neither reads nor writes the table.
+- **Producer switch (#386, no migration of its own).** In the same release, `assets.json` and `changes.json` of a
+  finalized run are written from the projection of the run's durable rows (ADR 0022 section 2.4, "C7 producer
+  switch"). Every complete run's `assets.json` then carries the asset field `not_retained` (an asset with a port or
+  TLS), `http.requested_status` (an asset with HTTP, owner decision D1) and, when sources disagree, `conflicts`. The
+  `http` observation's optional `final_status` is a validated jsonb field, no migration. A binary that does not know
+  these fields (v0.8.9m and every release
+  before it; its reader refuses unknown fields) reads such a file as an unreadable baseline: started with
+  `ARTEX_SCHEMA_ALLOW_NEWER` or after the drop recipes, each of its runs ends failed `baseline_unreadable` for as long
+  as the newest complete run is one written after the switch. Nothing is removed or resolved, but the schedule makes no
+  progress on that binary. The drop recipes do not touch run artifacts, and nothing resets a baseline automatically.
+  The way back is the pre-upgrade backup: see "Going back below the producer switch" below.
+- **Ledger.** Thirty rows after a start, ending with `5026`. The reference catalog has one more table (104).
+- **Drop recipe.** `db/testdata/upgrade/rollback-drop-5026.sql` acts only when `5026` is the newest fork migration under
+  its shipped name, and drops the table and the ledger row in one transaction. The loss is limited to the stored
+  listings; `assets.json` never carried them. Run it **first** of all the recipes (before `rollback-drop-5025.sql`);
+  the others refuse while `5026` is recorded. Tested by `TestMigrationASMListedDropRecipeIsGuardedAndReversible` (up,
+  down and up again).
+- **Number.** `5026` is the next free number after `5025` (ADR 0022 C10), the last migration on main; it is final.
+
+#### Going back below the producer switch
+
+Owner decision 2 on #386 (2026-12-24). **A downgrade below this release is not claimed as supported.** The procedure
+below is documented, but no automated test runs it (the release's rollback check of it is NOT_RUN); rehearse it on a
+copy first (the setup of "Dry run on a restored copy of a real database"). Nothing in ARTEX resets a baseline
+automatically, and no step below deletes an observation or a finding of the database you leave.
+
+**The safe way back: the pre-upgrade backup.** Step 1 of "Before you start" took it with `scripts/backup.sh`. Use one
+taken with `--with-data` if the instance keeps worker artifacts and evidence in `data/`; the ASM run artifacts
+(`assets.json`, `changes.json`, `findings.json`, `summary.md`, `actions.log`) are rows of `asm_run_artifacts` and come
+back with the database dump.
+
+1. **Keep what the newer release recorded.** Stop every ARTEX instance, then take a full dump of the upgraded
+   database, and of `data/`, with `scripts/backup.sh --with-data --output-dir <another directory>`, and keep both.
+   The restore replaces the database: observations, findings, runs and artifacts recorded after the upgrade exist
+   afterwards only in this dump. Do not delete it.
+2. **Restore** the pre-upgrade dump into a **freshly created database** ("Restores" above: only a full dump, never a
+   partial or data-only restore, never an edited ledger), and the matching `data/` archive into an empty `data/`
+   directory. Both must come from the same `scripts/backup.sh` run.
+3. **Start the older release** you upgraded from, without `ARTEX_SCHEMA_ALLOW_NEWER`. Its start must not refuse the
+   ledger; if it does, the database is not the pre-upgrade one: stop and restore again.
+
+**Verify after the restore**, before any schedule runs (prefix each `psql` as in "`psql` with the shipped Compose
+file"):
+
+- **Database.** `ARTEX_PG_DSN` (or `POSTGRES_DB`) names the database you restored into ("Check the database name
+  after a restore"), and the console does not ask for first-run setup.
+- **Migration ledger.** `SELECT version, name FROM schema_migrations ORDER BY version` lists exactly the ledger of the
+  release you went back to; for v0.8.9m it ends with `5023` and has none of `5024`, `5025`, `5026`.
+  `SELECT to_regclass('asm_listed_addresses'), to_regclass('asm_candidate_assets')` returns two NULLs.
+- **Artifacts.** No `assets.json` of the restored database carries the newer fields:
+  ```sql
+  SELECT count(*) FROM asm_run_artifacts
+   WHERE name = 'assets.json' AND (position('"not_retained"' in convert_from(content, 'UTF8')) > 0
+                                   OR position('"conflicts"' in convert_from(content, 'UTF8')) > 0
+                                   OR position('"requested_status"' in convert_from(content, 'UTF8')) > 0);
+  ```
+  returns `0`; the newest complete run of each schedule has an `assets.json` and a `findings.json` that are not
+  truncated (`SELECT r.schedule_id, r.id, a.name, a.truncated FROM asm_runs r JOIN asm_run_artifacts a ON a.run_id =
+  r.id WHERE r.status = 'complete' AND r.complete AND a.name IN ('assets.json', 'findings.json') AND r.id = (SELECT
+  max(id) FROM asm_runs WHERE schedule_id = r.schedule_id AND status = 'complete' AND complete)`), and the `data/`
+  tree matches the archive (`tar -tzf` against `find data -type f`).
+- **Counts.** The row counts of `asm_runs`, `asm_run_artifacts`, `asm_observations` and `findings` equal the ones the
+  dump holds (count them in the setup of "Dry run on a restored copy of a real database" before you switch).
+- **First run.** The first run of each schedule on the older release ends without `baseline_unreadable`.
+
+**Without a pre-upgrade backup** there is no supported way back. The older release on the upgraded database (with
+`ARTEX_SCHEMA_ALLOW_NEWER`, or after the drop recipes) fails closed: each run ends failed `baseline_unreadable` and
+removes, resolves and publishes nothing. The recommended course is to keep or return to the newer release. Getting a
+schedule to progress on the older release needs a new baseline, and that is an **explicit operator decision**: no
+binary, recipe or script of this release makes it, and it must not be made by deleting runs, artifacts, observations
+or findings. No step of this procedure deletes an observation (`asm_observations`) or a finding. The drop recipes are
+not part of it: those of `5025` and `5026` drop the stored candidates and listings (their sections state the loss), so
+take the dump of step 1 before running any of them.
 
 ### Migration 5004 (Signal sidecar)
 
