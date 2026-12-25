@@ -198,7 +198,10 @@ and session boundaries, not in the UI:
   is deferred; the supported multi-user deployment is the official image with its default settings (`enforced`).
 - **Upgrade note.** A binary install, a non-root or `cap_drop: ALL` container and `ARTEX_TOOL_ISOLATION=off` used to
   run agents with a warning. They now refuse agent sessions with tools until isolation is active, or until the operator
-  sets `ARTEX_INSECURE_ADMIN_LAB=1` for a trusted single-administrator lab.
+  sets `ARTEX_INSECURE_ADMIN_LAB=1` for a trusted single-administrator lab. A task that runs into the refusal is not damaged and does not
+  retry in a loop: each refused worker intent is marked `blocked` (rerun it with "Rerun blocked" once the server runs
+  in a mode that allows it), and a refused planner round only logs `[planner] task ... planning error` until the next
+  round.
 
 ## Checks and what to do
 
