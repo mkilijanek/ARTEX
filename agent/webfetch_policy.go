@@ -847,7 +847,7 @@ func attachWebFetchPolicy(opts *agentcore.Options) error {
 		Proxy:              opts.WebFetchProxy,
 		CACert:             opts.WebFetchCACert,
 		InsecureTLS:        opts.WebFetchInsecureTLS,
-		CheckRedirect:      guard.CheckRedirect,
+		CheckRedirect:      sandboxScopeCheckRedirect(guard.CheckRedirect),
 		DialContext:        sandboxScopeDialContext(guard.DialContext),
 		DisableDirectRetry: opts.WebFetchDisableDirectRetry || pol.globalProxy || SandboxRequired(),
 	})

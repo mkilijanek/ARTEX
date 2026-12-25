@@ -563,7 +563,8 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	if agent.SandboxRequired() {
 		sbPolicy = agent.SandboxEgressPolicy(ctx)
 		if err := sbPolicy.CheckURL(ctx, rawURL); err != nil {
-			return actool.Errorf("sandbox http tool blocked: " + err.Error()), nil
+			// Typed, fixed reason: the sandbox's text names hosts and resolved addresses.
+			return refusalResult(agent.SandboxRefusal(0), refuse)
 		}
 		if proxyStr == "" {
 			tr.Proxy = nil

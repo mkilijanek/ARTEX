@@ -76,7 +76,7 @@ func TestSandboxHTTPToolRefusesOutOfScopeURL(t *testing.T) {
 	ctx := sandboxCtx([]string{"allowed.example"}, nil)
 
 	res := runHTTPSpec(t, ctx, map[string]any{"method": "GET", "url": srv.URL + "/secret"})
-	if !res.IsError || !strings.Contains(res.Flatten(), "egress denied") {
+	if !res.IsError || !strings.HasPrefix(res.Flatten(), agent.SandboxEgressDenied+": ") {
 		t.Fatalf("out-of-scope URL not refused: isError=%v text=%q", res.IsError, res.Flatten())
 	}
 	if n := hits.Load(); n != 0 {
@@ -93,7 +93,7 @@ func TestSandboxHTTPToolRefusesScopedNameResolvingToLoopback(t *testing.T) {
 	ctx := sandboxCtx([]string{"localhost"}, nil)
 
 	res := runHTTPSpec(t, ctx, map[string]any{"method": "GET", "url": "http://localhost:" + port + "/"})
-	if !res.IsError || !strings.Contains(res.Flatten(), "egress denied") {
+	if !res.IsError || !strings.HasPrefix(res.Flatten(), agent.SandboxEgressDenied+": ") {
 		t.Fatalf("scoped name resolving to loopback not refused: isError=%v text=%q", res.IsError, res.Flatten())
 	}
 	if n := hits.Load(); n != 0 {

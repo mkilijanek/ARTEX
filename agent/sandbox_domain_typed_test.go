@@ -78,6 +78,9 @@ func TestSandboxRequiredWebFetchRedirectOutOfSandboxScopeTyped(t *testing.T) {
 	start := "http://" + domainLabHost + ":" + a.port + "/redir?to=" + url.QueryEscape("http://"+otherLabHost+":"+b.port+"/ok")
 	out := runWebFetchCtx(t, ctx, "", start)
 	requireRefusedWith(t, out, SandboxEgressDenied)
+	if !strings.Contains(out.Text, "redirect hop 1") {
+		t.Fatalf("sandbox redirect refusal lost its hop: %q", truncateForLog(out.Text))
+	}
 	if strings.Contains(out.Text, "127.0.0.2") {
 		t.Fatalf("the sandbox refusal leaked the resolved address: %q", truncateForLog(out.Text))
 	}
@@ -187,4 +190,28 @@ func TestTargetGuardSandboxNameFailsClosed(t *testing.T) {
 		t.Fatalf("both layers agree, dial refused: %v", err)
 	}
 	_ = conn.Close()
+}
+
+// Through a proxy the sandbox dialer only ever sees the proxy, so a redirect hop's own
+// destination must still get the sandbox scope's decision in CheckRedirect: a hop outside
+// the task scope is refused with SANDBOX_EGRESS_DENIED and never reaches the proxy.
+func TestSandboxRequiredWebFetchProxiedRedirectOutOfScopeTyped(t *testing.T) {
+	a := newLabTarget(t, "127.0.0.1:0", false)
+	b := newLabTarget(t, "127.0.0.2:0", false)
+	px := newStandInProxy(t, a, b)
+	_, pxPort, _ := net.SplitHostPort(px.Addr())
+	table := map[string][]string{"proxy.lab.test": {"127.0.0.1"}, "localhost": {"127.0.0.1"}}
+	setTestTargetPolicy(t, staticRules(nil, nil), testControlPlane("1", newFakeResolver(table)), false)
+	ctx := requiredSandboxCtx(t, policyRI, []string{"proxy.lab.test"}, []string{"127.0.0.1/32"}, table)
+
+	out := runWebFetchCtx(t, ctx, "http://proxy.lab.test:"+pxPort, redirectTo(a, b.URL()+"/ok"))
+	requireRefusedWith(t, out, SandboxEgressDenied)
+	if !strings.Contains(out.Text, "redirect hop 1") {
+		t.Fatalf("sandbox redirect refusal lost its hop: %q", truncateForLog(out.Text))
+	}
+	requireHits(t, "first hop lab", a, 1)
+	requireHits(t, "out-of-scope lab behind the proxy", b, 0)
+	if n := len(px.Seen()); n != 1 {
+		t.Fatalf("proxy saw %d requests, want 1 (the first hop only)", n)
+	}
 }

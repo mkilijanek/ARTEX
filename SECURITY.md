@@ -122,7 +122,9 @@ Other refusals:
 
 In `ARTEX_SANDBOX=required` mode both layers decide every hop for its own name: the
 sandbox scope pins an address for the name, and that address is dialled only if this
-policy checked it for the same name and port. These refusals are typed
+policy checked it for the same name and port. Each redirect hop's URL is also checked
+against the sandbox scope, so a hop sent through a proxy (where the sandbox sees only the
+proxy connection) still gets both decisions. These refusals are typed
 (`*agent.TargetError`, `errors.Is(err, agent.ErrPolicyRefused)`), so the http tool and
 WebFetch report the code, not a generic connection error.
 
