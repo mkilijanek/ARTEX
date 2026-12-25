@@ -70,7 +70,7 @@ jobs:
             cat "evidence/profile-$p.txt"
             line=$(tail -n1 "evidence/profile-$p.txt")
             echo "| $p | $line | $(docker image inspect -f '{{.Id}}' "$img") | $(docker image inspect -f '{{.Size}}' "$img") |" >> "$GITHUB_STEP_SUMMARY"
-            if [ "$rc" -ne 0 ] || ! grep -qE "^check-profile: [0-9]+ passed, 0 failed, 0 skipped \(profile $p\)$" "evidence/profile-$p.txt"; then
+            if [ "$rc" -ne 0 ] || ! grep -qE "^check-profile: [1-9][0-9]* passed, 0 failed, 0 skipped \(profile $p\)$" "evidence/profile-$p.txt"; then
               echo "::error::the $p image does not match docker/profiles/$p.manifest (exit $rc)"
               failed=1
             fi

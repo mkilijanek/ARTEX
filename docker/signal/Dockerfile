@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 #
 # artex-signal: the Signal sidecar. A static Go supervisor that starts signal-cli
 # (JVM build) directly, with a fixed command line and no shell.
