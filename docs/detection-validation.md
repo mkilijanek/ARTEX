@@ -120,7 +120,12 @@ not accepted at all (difference 9 below).
   a field or log source without a mapping, bad YAML, too large). So a rule cannot choose a table, a function, a
   workspace or a time range, and the model never writes KQL. The script uses pySigma's safe loader, disables the
   `socket` module as a second line of defence, sets CPU (10 s), memory (1 GiB) and file descriptor limits, and prints
-  no traceback or path.
+  no traceback or path. Before pySigma is imported it installs a runtime import block (a `sys.meta_path` finder) that
+  refuses `diskcache`, `sigma.data.mitre_*` and `sigma.validators` (the only path from pySigma to them). An attempt,
+  even one pySigma catches, or such a module already loaded ends the run with exit 3 and `prohibited import refused:
+  <module>` on stderr, and no query (the server shows "the Sigma compiler failed"). **This is defense in depth, not
+  remediation** of GHSA-w8v5-vhqr-4h9v (#556): diskcache 5.6.3 is still installed in the compiler venv; the block only
+  enforces at run time what the tests below check.
 - `mapping.default.json`: the default mapping for the log sources the routing offers (`webserver` to `W3CIISLog`,
   `waf` to `AzureDiagnostics` with a fixed `Category` predicate, `windows/security` to `SecurityEvent`, `linux/auditd`
   to `Syslog`, `firewall` to `CommonSecurityLog`). `authentication` and `database` have no entry, so rules for them
@@ -235,7 +240,13 @@ injected value. `TestSigmaScriptNeverLoadsDiskcache` compiles one benign rule wi
 source of the default mapping under an import hook, and fails if the script tries to import `diskcache` or pySigma's
 MITRE data modules or has them loaded at exit (the hook refuses the import, so the vulnerable package is never
 loaded). `TestSigmaScriptImportGuardCatchesAForbiddenImport` is its positive control: a script that attempts both
-imports must be caught.
+imports must be caught. The runtime import block has three more: `TestSigmaScriptImportBlockRefusesEveryProhibitedModule`
+(each prohibited module is refused with its name and stays out of `sys.modules`; the modules the compiler needs still
+import), `TestSigmaScriptFailsClosedOnAProhibitedImportDuringCompilation` (a simulated pySigma change that imports the
+validators, MITRE data or diskcache while compiling, with or without catching the `ImportError`, or diskcache already
+loaded: exit 3, no query, a tool failure through `ExecCompiler`), and `TestSigmaScriptKeepsItsIsolationWithTheImportBlock`
+(a MITRE-tagged rule compiles through `ExecCompiler`, and the block, the disabled socket, the resource limits and the
+empty environment are all in place afterwards).
 
 A plain `go test ./...` skips these tests when `ARTEX_TEST_SIGMA_PYTHON` is unset, so it needs no Python. In CI the
 required `sigma-compiler` job runs `scripts/sigma-compiler-gate.sh`: a fresh venv with the runner's Python 3.12,

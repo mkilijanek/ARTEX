@@ -4,6 +4,20 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Security: runtime import block in the Sigma compiler script, defense in depth (Refs #556)
+
+- `scripts/detect/sigma_to_kql.py` installs a `sys.meta_path` import block before it imports pySigma. It refuses
+  `diskcache`, `sigma.data.mitre_*` and `sigma.validators`, the same set the `sigma-compiler` test guard checks plus the
+  validators package that leads to it. An attempt, even one that library code catches, or a prohibited module already
+  loaded ends the run with exit 3, `prohibited import refused: <module>` on stderr and no query. The server reports it
+  as a compiler failure, never as a rule error.
+- **Defense in depth, not remediation** of GHSA-w8v5-vhqr-4h9v / CVE-2025-69872: diskcache 5.6.3 stays installed in the
+  operator's compiler venv under the v0.9.0m-only exception (owner decision of 2026-12-25 on #556). Normal Sigma-to-KQL
+  output, the empty environment, the disabled socket and the resource limits are unchanged.
+- Three new `TestSigmaScript*` tests (explicit refusal of each module, fail-closed during compilation including a
+  swallowed `ImportError`, isolation unchanged on a MITRE-tagged rule). `scripts/sigma-compiler-gate.sh` now expects at
+  least 10.
+
 ### Changed: the Sigma compiler's diskcache guard hooks imports and covers every mapped log source (Refs #551, #528)
 
 - `TestSigmaScriptNeverLoadsDiskcache` now compiles one benign rule with valid MITRE ATT&CK tags for each of the five

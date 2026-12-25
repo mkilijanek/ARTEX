@@ -18,6 +18,13 @@ a time range.
 Safety: yaml.safe_load semantics (pySigma's loader), no shell, no network (the socket module is disabled here as a
 second line of defence; the real boundary is the place this runs, see docs/detection-validation.md), CPU, memory and
 file descriptor limits, and only plain messages on stderr (no paths, no tracebacks).
+
+Prohibited imports (defense in depth, NOT remediation of GHSA-w8v5-vhqr-4h9v, #556): before pySigma is imported, an
+import block refuses diskcache, pySigma's MITRE data modules (sigma.data.mitre_*) and its validators (sigma.validators,
+the only importer of those modules). An attempt, even one that pySigma catches, or a prohibited module already
+loaded makes this script exit 3 with "prohibited import refused: <module>" on stderr and no query on stdout. The
+vulnerable diskcache 5.6.3 is still installed in the compiler venv; this only enforces at run time what the
+sigma-compiler tests check (the script never reaches it).
 """
 import json
 import re
@@ -31,6 +38,52 @@ IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 class Invalid(Exception):
     """The rule (or its mapping) is wrong: exit 2 with a short reason."""
+
+
+# Exit status of a refused prohibited import: a failure of this tool, not of the rule (the server shows "the Sigma
+# compiler failed"), and distinct from exit 1 so that an operator can tell it apart in the logs.
+EXIT_PROHIBITED_IMPORT = 3
+
+
+def _prohibited(name):
+    # The same set as the import guard of the sigma-compiler tests (detectvalidate/sigma_script_test.go), plus the
+    # validators package, the only path from pySigma to sigma.data.mitre_* and therefore to diskcache.
+    return (name == "diskcache" or name.startswith("diskcache.") or name.startswith("sigma.data.mitre")
+            or name == "sigma.validators" or name.startswith("sigma.validators."))
+
+
+class ProhibitedImport(ImportError):
+    """An import the compiler must never make (see the module docstring): exit 3, never a query."""
+
+
+class _ImportBlock:
+    """A sys.meta_path finder that refuses prohibited imports and remembers every attempt, so that an ImportError
+    swallowed by library code still fails the run. Defense in depth for GHSA-w8v5-vhqr-4h9v (#556), not a fix."""
+
+    def __init__(self):
+        self.attempts = []
+
+    def find_spec(self, name, path=None, target=None):
+        if _prohibited(name):
+            self.attempts.append(name)
+            raise ProhibitedImport("prohibited import refused: " + name)
+        return None
+
+    def check(self):
+        """Raises ProhibitedImport if an import was attempted or a prohibited module is loaded by any other means."""
+        names = self.attempts + sorted(m for m in sys.modules if _prohibited(m))
+        if names:
+            raise ProhibitedImport("prohibited import refused: " + ", ".join(dict.fromkeys(names)))
+
+
+_IMPORT_BLOCK = _ImportBlock()
+
+
+def _block_prohibited_imports():
+    """Installs the import block first in sys.meta_path. Refuses to start if a prohibited module is already loaded."""
+    _IMPORT_BLOCK.check()
+    if _IMPORT_BLOCK not in sys.meta_path:
+        sys.meta_path.insert(0, _IMPORT_BLOCK)
 
 
 def _limits():
@@ -82,6 +135,7 @@ def collect_fields(rule):
 
 
 def main():
+    _block_prohibited_imports()
     _limits()
     _no_network()
     if len(sys.argv) != 3 or sys.argv[1] != "--mapping":
@@ -128,6 +182,7 @@ def main():
         raise Invalid("the rule cannot be compiled: " + type(e).__name__)
     if len(queries) != 1 or not isinstance(queries[0], str) or not queries[0].strip():
         raise Invalid("the rule produced no single query")
+    _IMPORT_BLOCK.check()  # an attempt that pySigma caught still fails the run, before any output
     predicate = " ".join(queries[0].split())
     fixed = str(entry.get("where", "")).strip()
     where = "(" + predicate + ")" if not fixed else fixed + " and (" + predicate + ")"
@@ -135,14 +190,30 @@ def main():
     return 0
 
 
-if __name__ == "__main__":
+def _run():
+    """Runs main() and maps the outcome to the exit status of the contract. A prohibited import attempt wins over
+    every other outcome (pySigma may have turned the refusal into a parse error or another exception)."""
     try:
-        sys.exit(main())
-    except Invalid as e:
-        sys.stderr.write(str(e) + "\n")
-        sys.exit(2)
-    except SystemExit:
-        raise
-    except BaseException:  # any other failure: no traceback, no paths
-        sys.stderr.write("internal error\n")
-        sys.exit(1)
+        code = main()
+    except BaseException as e:  # Invalid, SystemExit or any other failure
+        if _IMPORT_BLOCK.attempts:
+            code = None
+        elif isinstance(e, Invalid):
+            sys.stderr.write(str(e) + "\n")
+            return 2
+        elif isinstance(e, ProhibitedImport):
+            sys.stderr.write(str(e) + "\n")
+            return EXIT_PROHIBITED_IMPORT
+        elif isinstance(e, SystemExit):
+            raise
+        else:  # no traceback, no paths
+            sys.stderr.write("internal error\n")
+            return 1
+    if _IMPORT_BLOCK.attempts:
+        sys.stderr.write("prohibited import refused: " + ", ".join(dict.fromkeys(_IMPORT_BLOCK.attempts)) + "\n")
+        return EXIT_PROHIBITED_IMPORT
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(_run())
