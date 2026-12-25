@@ -29,7 +29,9 @@ func TestSeedAssociatesTargetAssetWithTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = m.DeleteTask(task.ID, DeleteTaskOptions{DeleteAssets: true})
+		if _, err := m.DeleteTask(task.ID, DeleteTaskOptions{DeleteAssets: true}); err != nil {
+			t.Errorf("cleanup: DeleteTask: %v", err)
+		}
 	})
 
 	host := fmt.Sprintf("seed-%s.example.test", task.ID)

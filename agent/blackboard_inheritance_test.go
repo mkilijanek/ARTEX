@@ -41,7 +41,11 @@ func TestGraphOverviewExpandsAssociatedCompanyScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = companies.DeleteCompany(companyID) })
+	t.Cleanup(func() {
+		if err := companies.DeleteCompany(companyID); err != nil {
+			t.Errorf("cleanup: DeleteCompany: %v", err)
+		}
+	})
 
 	domain := fmt.Sprintf("overview-scope-%d.invalid", companyID)
 	ip := fmt.Sprintf("2001:db8:%x::42", companyID%0xffff)
@@ -64,7 +68,11 @@ func TestGraphOverviewExpandsAssociatedCompanyScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = assets.DeleteByIDs([]int64{assetID}) })
+	t.Cleanup(func() {
+		if _, err := assets.DeleteByIDs([]int64{assetID}); err != nil {
+			t.Errorf("cleanup: DeleteByIDs: %v", err)
+		}
+	})
 
 	task, err := d.CreateTaskWithOptions("company context", "read configured scope", db.TaskCreateOptions{
 		CompanyIDs: []int64{companyID},
@@ -221,9 +229,11 @@ func TestBlackboardToolsReadDirectSources(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = d.DeleteTask(current.ID)
-		_ = d.DeleteTask(source.ID)
-		_ = d.DeleteTask(grand.ID)
+		for _, id := range []int64{current.ID, source.ID, grand.ID} {
+			if err := d.DeleteTask(id); err != nil {
+				t.Errorf("cleanup: DeleteTask %d: %v", id, err)
+			}
+		}
 	})
 
 	grandStore := d.Exploration(grand.ExplorationID)
@@ -271,7 +281,11 @@ func TestBlackboardToolsReadDirectSources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = assets.DeleteByIDs([]int64{assetID}) })
+	t.Cleanup(func() {
+		if _, err := assets.DeleteByIDs([]int64{assetID}); err != nil {
+			t.Errorf("cleanup: DeleteByIDs: %v", err)
+		}
+	})
 	if _, err := sourceStore.AddNode(db.KindFact, map[string]any{"summary": "source host anchor"}, 0, "confirmed", "worker", []int64{assetID}); err != nil {
 		t.Fatal(err)
 	}
