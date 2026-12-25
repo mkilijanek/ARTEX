@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: ASM no longer reports a TLS value the run did not observe as a certificate change (Refs #654)
+
+- In a partial run or a run with a coverage version, a baseline TLS value that the current run lacks is now carried into
+  `assets.json` and produces no `certificate_changes` entry. This covers the whole `tls` (TLS probe not run, failed,
+  timed out, interrupted) or a single empty `fingerprint`, `issuer` or `not_after`. It used to produce false `X -> ""`
+  entries, then `"" -> X` entries on the next run that observed the same certificate. With a coverage version the
+  carried value is listed in `changes.json` `unverified` with the new kind `tls`, reason `not_capable` (ADR 0022 C1: no
+  check can establish a TLS value absent). A different certificate that the run observed is still a change. A legacy
+  complete run keeps the legacy rule.
+
 ### Changed: ASM `assets.json` and `changes.json` are written from the durable model (#386, Refs #393)
 
 - The producer switch of ADR 0022 C7. A finalized run's `assets.json` and `changes.json` are `asm.Diff` over the

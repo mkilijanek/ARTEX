@@ -740,6 +740,9 @@ func diffAsset(ch *Changes, key string, b, a Asset, complete bool, cov *coverage
 		a.Ports = append(ports, carried...)
 	}
 
+	if b.TLS != nil && (cov != nil || !complete) {
+		a = carryTLS(key, b, a, cov)
+	}
 	if b.TLS != nil || a.TLS != nil {
 		bt, at := b.TLS, a.TLS
 		if bt == nil {
@@ -759,6 +762,45 @@ func diffAsset(ch *Changes, key string, b, a Asset, complete bool, cov *coverage
 		}
 		add("not_after", fmtTime(bt.NotAfter), fmtTime(at.NotAfter))
 	}
+	return a
+}
+
+// carryTLS returns the TLS of the current asset a to store and compare, for a
+// partial run or a run with a coverage version (#654). The TLS inspection is
+// capable of no fact but findings (CoverageCapable): no outcome of it, and no
+// run that did not execute it, establishes a certificate value absent (ADR
+// 0022 C1). A value the baseline b holds and the current run lacks (the whole
+// tls, or an empty fingerprint, issuer or not_after) is missing, not changed:
+// the baseline value is kept, so no certificate_changes entry follows, and
+// with a coverage version it is listed in Unverified (kind tls, reason
+// not_capable). An observed value that differs is still a change. a.TLS is
+// never modified; a legacy complete run keeps the legacy rule.
+func carryTLS(key string, b, a Asset, cov *coverageDiff) Asset {
+	bt := b.TLS
+	if a.TLS == nil {
+		t := *bt
+		cov.tlsMissing(key)
+		a.TLS = &t
+		if slices.Contains(b.NotRetained, NotRetainedIssuer) && !slices.Contains(a.NotRetained, NotRetainedIssuer) {
+			a.NotRetained = append(slices.Clone(a.NotRetained), NotRetainedIssuer) // the carried tls keeps its mark
+		}
+		return a
+	}
+	t := *a.TLS
+	missing := false
+	if t.Fingerprint == "" && bt.Fingerprint != "" {
+		t.Fingerprint, missing = bt.Fingerprint, true
+	}
+	if t.Issuer == "" && bt.Issuer != "" && !notRetained(a, b, NotRetainedIssuer) {
+		t.Issuer, missing = bt.Issuer, true
+	}
+	if t.NotAfter.IsZero() && !bt.NotAfter.IsZero() {
+		t.NotAfter, missing = bt.NotAfter, true
+	}
+	if missing {
+		cov.tlsMissing(key)
+	}
+	a.TLS = &t
 	return a
 }
 
