@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"log"
 	"net/http"
 	"sort"
 	"strings"
@@ -82,7 +83,7 @@ func (rt *router) Route(pattern string, class routeClass, h http.HandlerFunc) {
 		panic(fmt.Sprintf("route %q: the public class and publicRoutes disagree", pattern))
 	}
 	rt.entries = append(rt.entries, routeEntry{Pattern: pattern, Class: class})
-	rt.mux.HandleFunc(pattern, rt.s.classGate(class, h))
+	rt.mux.HandleFunc(pattern, rt.s.classGate(class, pattern, h))
 }
 
 // table lists the registered routes as "class METHOD path", sorted.
@@ -108,7 +109,7 @@ func (rt *router) mount(web http.Handler) http.Handler {
 // classGate wraps h with the class check. The principal normally comes from requireAuth, which wraps the whole mux;
 // when it is missing (a handler served without it) the gate authenticates the request itself, so a route can never
 // run unauthenticated by accident.
-func (s *Server) classGate(class routeClass, h http.HandlerFunc) http.HandlerFunc {
+func (s *Server) classGate(class routeClass, pattern string, h http.HandlerFunc) http.HandlerFunc {
 	if class == routePublic {
 		return h
 	}
@@ -122,11 +123,26 @@ func (s *Server) classGate(class routeClass, h http.HandlerFunc) http.HandlerFun
 			r = r.WithContext(withPrincipal(r.Context(), p))
 		}
 		if class == routeAdmin && p.Role != db.RoleAdmin {
+			if auditedRefusals[pattern] {
+				log.Printf("[authz] denied route=%s path=%s user=%s uid=%d role=%s remote=%s",
+					auditField(pattern), auditField(r.URL.Path), auditField(p.Username), p.ID, auditField(p.Role), auditField(r.RemoteAddr))
+			}
 			refuseRole(w)
 			return
 		}
 		h(w, r)
 	}
+}
+
+// auditedRefusals are the admin routes whose refusal is written to the server log: the task archive routes (#673),
+// where a refused list, read, restore or delete by an analyst is a security event the owner asked to be audited.
+var auditedRefusals = map[string]bool{
+	"GET /api/task-archives":                true,
+	"GET /api/task-archives/{id}":           true,
+	"POST /api/task-archives/{id}/restore":  true,
+	"POST /api/task-archives/restore/batch": true,
+	"DELETE /api/task-archives/{id}":        true,
+	"POST /api/task-archives/delete/batch":  true,
 }
 
 // refuseRole is the 403 of the registrar. The code lets a client tell it from a 401 (lost session) and from a

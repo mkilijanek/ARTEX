@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Security: task archive list, read, restore and delete are administrator-only (Closes #673)
+
+- **Before this fix:** `GET /api/task-archives[/{id}]`, `POST /api/task-archives/{id}/restore`, `DELETE /api/task-archives/{id}` and their batch routes were `any`-class. Any signed-in analyst could list every account's archives, read their metadata, and queue a restore or delete of an archive another account created. This was verified with synthetic fixtures.
+- **Now:** the six routes are `admin`-class (`server/testdata/route_classes.txt`), and an analyst gets `403 forbidden_role`. Tasks have no owner, so there is no per-user archive scope to grant instead (`docs/user-accounts.md`).
+- **Audit:**
+  - A refused call is logged as `[authz] denied route=... path=... user=... uid=... role=... remote=...`.
+  - Every restore and delete request, single or batch, is logged as `[task-archive] action=... archive=... task=... operator=... remote=... result=...`.
+- **Unchanged:**
+  - Analysts can still archive a task.
+  - No route streams an archive package. A source test pins that only the archive routes and worker call the archive store, so no agent tool reaches archives.
+- **Web:** the Tasks page shows the Archived tab to the administrator only. The mock mirrors the admin class.
+- **Limit:** with tool isolation not `active` (non-root, `cap_drop: ALL`, binary installs), agent tools run as the server user and can read `data/archives` directly. This is documented in `docs/tool-isolation.md` and cannot be fixed without a change of architecture.
+
 ### Fixed: sandbox-required WebFetch and http tool reach in-scope domain targets again (Refs #658)
 
 - With `ARTEX_SANDBOX=required` (the default), the sandbox scope dialer passed the address it pinned to `TargetGuard`, which keyed its checked set by host name. Every directly dialled in-scope **domain** was therefore refused with `TARGET_POLICY_UNAVAILABLE` (the http tool showed `request failed: other`). Only IP literals worked. The guard now looks up the name the sandbox dialer pinned, and dials the sandbox's address only if it also checked that address for the same name and port. Both checks still apply, and a disagreement between them is refused. A proxy configured by name now matches as well. Unchanged: with capture on, required mode refuses the loopback recording proxy (#647).

@@ -52,6 +52,12 @@ before the upgrade keep their stored author.
   `reset-password.sh` updates both places.
 - Chats, tasks and findings are shared: every analyst sees every task, chat and finding. Per-user or per-task
   permissions, teams, custom roles, SSO and an audit log beyond the attribution above are not part of this release.
+- **Task archives are admin-only (#673).** An analyst may archive a task (that exposes nothing), but listing and
+  reading archive metadata, restoring an archive and deleting one are `admin` routes. Because tasks have no owner,
+  there is no per-user archive scope to grant instead. Every refused call is logged as
+  `[authz] denied route=... user=... role=analyst`. Every restore and delete is logged as
+  `[task-archive] action=... archive=... task=... operator=... result=...`. No route streams an archive package, and no
+  agent tool reads archives. The Archived tab of the Tasks page is shown to the admin only.
 
 ## Limits of the separation
 

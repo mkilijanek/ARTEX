@@ -495,6 +495,7 @@ func (s *Server) queueTaskArchiveRestore(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	item, err := s.m.pg.QueueTaskArchiveRestore(id)
+	auditArchiveAction(r, "restore", id, item, err)
 	if err != nil {
 		writeArchiveError(w, err)
 		return
@@ -510,6 +511,7 @@ func (s *Server) queueTaskArchiveDelete(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	item, err := s.m.pg.QueueTaskArchiveDelete(id)
+	auditArchiveAction(r, "delete", id, item, err)
 	if err != nil {
 		writeArchiveError(w, err)
 		return
@@ -578,6 +580,7 @@ func (s *Server) queueTaskArchiveActionBatch(w http.ResponseWriter, r *http.Requ
 		} else {
 			archive, err = s.m.pg.QueueTaskArchiveDelete(id)
 		}
+		auditArchiveAction(r, action, id, archive, err)
 		item := archiveBatchItem{ID: strconv.FormatInt(id, 10), Archive: id, OK: err == nil, Queued: err == nil}
 		if err != nil {
 			item.Error = err.Error()
@@ -719,6 +722,27 @@ func topoTaskIDs(ids []string, sources map[string][]string, restore bool) []stri
 		}
 	}
 	return ordered
+}
+
+// auditArchiveAction writes the audit line of a restore or delete request (#673). These routes are administrator-only;
+// a refused call by another role is logged by the route gate ([authz] denied) and never reaches the handler. The line
+// names the operator, the archive and its task, and whether the job was queued; an error is reduced to its class.
+func auditArchiveAction(r *http.Request, action string, archiveID int64, item *pgdb.TaskArchive, err error) {
+	task, result := "-", "queued"
+	if item != nil {
+		task = strconv.FormatInt(item.TaskID, 10)
+	}
+	switch {
+	case err == nil:
+	case errors.Is(err, pgdb.ErrTaskArchiveNotFound):
+		result = "not_found"
+	case errors.Is(err, pgdb.ErrTaskArchiveState), errors.Is(err, pgdb.ErrTaskArchiveDeleteBlocked):
+		result = "rejected_state"
+	default:
+		result = "error"
+	}
+	log.Printf("[task-archive] action=%s archive=%d task=%s operator=%s remote=%s result=%s",
+		action, archiveID, task, auditField(operatorSubject(r)), auditField(r.RemoteAddr), result)
 }
 
 func writeArchiveError(w http.ResponseWriter, err error) {

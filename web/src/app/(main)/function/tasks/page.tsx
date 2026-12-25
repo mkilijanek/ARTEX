@@ -302,6 +302,8 @@ function compareTasks(left: Task, right: Task, field: TaskSortField, direction: 
 export default function TasksPage() {
   const currentRole = useCurrentUser().role;
   const [activeTab, setActiveTab] = React.useState("current");
+  // Archive metadata, restore and delete are administrator-only (#673); an analyst may still archive a task.
+  const isAdmin = useCurrentUser().role === "admin";
   const [tasks, setTasks] = React.useState<Task[]>([]);
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
   const [categoriesLoaded, setCategoriesLoaded] = React.useState(false);
@@ -598,7 +600,7 @@ export default function TasksPage() {
       try {
         await api.archiveTask(task.id);
         toast.success(`Task #${task.id} queued for archiving`);
-        setActiveTab("archived");
+        if (isAdmin) setActiveTab("archived");
         lastRef.current = "";
         load();
       } catch (error) {
@@ -606,7 +608,7 @@ export default function TasksPage() {
         throw error;
       }
     },
-    [load],
+    [isAdmin, load],
   );
 
   // deleteTasks deletes the selected tasks one by one: the backend has no batch endpoint, and each delete cascades into cleaning assets/traffic/files,
@@ -697,10 +699,10 @@ export default function TasksPage() {
       );
     }
     setSelectedIds(new Set());
-    setActiveTab("archived");
+    if (isAdmin) setActiveTab("archived");
     lastRef.current = "";
     load();
-  }, [archivableTaskIDs, load]);
+  }, [archivableTaskIDs, isAdmin, load]);
 
   const controlSelectedTasks = React.useCallback(
     async (action: "pause" | "resume", ids: string[]) => {
@@ -779,7 +781,7 @@ export default function TasksPage() {
     <Tabs value={activeTab} onValueChange={setActiveTab} className="gap-4">
       <TabsList className="mx-4 lg:mx-6">
         <TabsTrigger value="current">Current tasks</TabsTrigger>
-        <TabsTrigger value="archived">Archived</TabsTrigger>
+        {isAdmin ? <TabsTrigger value="archived">Archived</TabsTrigger> : null}
       </TabsList>
       <TabsContent value="current">
         <Card>
@@ -1008,9 +1010,11 @@ export default function TasksPage() {
           </CardContent>
         </Card>
       </TabsContent>
-      <TabsContent value="archived">
-        <TaskArchivesPanel onChanged={load} />
-      </TabsContent>
+      {isAdmin ? (
+        <TabsContent value="archived">
+          <TaskArchivesPanel onChanged={load} />
+        </TabsContent>
+      ) : null}
     </Tabs>
   );
 }

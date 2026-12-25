@@ -365,6 +365,14 @@ following links:
 `skipped_entries`). If an entry changes while it is packed, the archive job fails with
 `entry changed during packaging`; archive the task again once it is idle.
 
+**Who can read archive packages (#673).** Packages are written 0600 in 0700 directories under `data/archives`. With
+isolation `active`, `archives` is root 0700 and agent tools, which run as the tool user, cannot open it. With
+isolation `unavailable` or `disabled` (non-root containers, `cap_drop: ALL`, binary installs, or
+`ARTEX_TOOL_ISOLATION=off`), agent `Bash` and file tools run as the server's own user and **can read the original
+archive packages**, including any credential-bearing snapshots in them. Fixing this needs a second user, so it cannot
+be done without a change of architecture. Run the official image as root when archives must stay out of agents' reach.
+The archive API is admin-only whatever the isolation status, and no agent tool calls it.
+
 ## Limits
 
 - **One tool user for all tasks.** Tools of different tasks and chats run as the same uid. While one session is
