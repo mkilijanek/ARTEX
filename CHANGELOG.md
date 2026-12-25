@@ -88,6 +88,15 @@ All notable changes to this project are documented in this file. The format is b
 - The owned IP literal is no longer a blocker of the `assets.json` producer switch: no blocker is left. The producer
   is switched by its own entry above.
 
+### Fixed: the Docker runner's Kill needs proof that the in-container kill finished (Refs #620)
+
+- `DockerBackend.Kill` (task Pause/Stop in `artex-runner` mode) used to report success in two cases, keeping the worker:
+  - when the kill-uid exec's stream was cut by its 5 s deadline, because the copy error was discarded;
+  - when Docker reported the exec as still running, because `"ExitCode": null` decoded as 0 and `Running` was ignored.
+- Success now requires a finished exec with exit 0, read with a bounded inspect (the inspect used to run with no
+  timeout while the task's lifecycle lock was held). Every other outcome force-removes the worker container, as the
+  existing fail-closed fallback does. The workspace is kept.
+
 ### Changed: ASM candidates never produce `new_assets`; `assets.json` carries at most 20,000 candidates (Refs #386)
 
 - Owner decision Q-C, variant B, of 2026-12-24 (ADR 0022 C7). An unverified candidate (`ownership: "unverified"`) seen
