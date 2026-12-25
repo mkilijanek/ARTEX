@@ -11,8 +11,11 @@ All notable changes to this project are documented in this file. The format is b
   by sha256; pip-audit clean at lock time). Both images install it at build time with `pip --require-hashes
   --only-binary=:all: --no-deps` into `/opt/artex-pylibs`, which the image python3 finds through a `.pth` file; the
   worker builds it in a separate stage, so it still has no pip. bbot's venv is not affected. Nothing is installed at
-  run time. Pillow (open advisory), beautifulsoup4 (soupsieve advisories fixed only for Python >= 3.11.5), paramiko,
-  gmpy2, pyzbar and six are not shipped. The profile check imports every listed module as uid 30002.
+  run time. The set was approved for both profiles by the owner on #574 (2026-12-25). beautifulsoup4 is deferred
+  until a supported worker Python/base upgrade (soupsieve advisories fixed only for Python >= 3.11.5); Pillow (open
+  advisory), paramiko, gmpy2, pyzbar and six are not shipped; all of them are `excluded` in both manifests.
+  `docs/SANDBOX.md` lists versions, licenses, profiles and the measured image sizes. The profile check imports every
+  listed module as uid 30002.
 
 ### Added: small inspection utilities in the panel and worker images (Refs #573)
 
