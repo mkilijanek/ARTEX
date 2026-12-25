@@ -708,10 +708,31 @@ func isStoreDirName(name string) bool {
 var windowsPathAliases = runtime.GOOS == "windows"
 
 // isWindowsPathAlias reports whether Windows may resolve the path element name
-// to a different directory: a trailing dot or space is dropped, and a "~" may
-// form an 8.3 short name. Device names are refused by filepath.IsLocal.
+// to a different directory: a trailing dot or space is dropped, and a name in
+// the 8.3 short-name shape may be another directory's short name. Device names
+// are refused by filepath.IsLocal.
 func isWindowsPathAlias(name string) bool {
-	return strings.TrimRight(name, ". ") != name || strings.ContainsRune(name, '~')
+	return strings.TrimRight(name, ". ") != name || isWindowsShortName(name)
+}
+
+// isWindowsShortName reports whether name has the shape of a generated 8.3
+// short name: a base of at most 8 bytes ending in "~" and digits, and at most
+// one extension of up to 3 bytes ("_DELET~1", "EXAMPL~1.COM").
+func isWindowsShortName(name string) bool {
+	base, ext, _ := strings.Cut(name, ".")
+	if len(base) > 8 || len(ext) > 3 || strings.Contains(ext, ".") {
+		return false
+	}
+	tilde := strings.LastIndexByte(base, '~')
+	if tilde < 1 || tilde == len(base)-1 {
+		return false
+	}
+	for _, c := range base[tilde+1:] {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // legacyHostDir maps a host to the directory the pre-SQLite layout used for it.
@@ -727,8 +748,10 @@ func isWindowsPathAlias(name string) bool {
 // On Windows a name can also stand for another directory: Win32 drops trailing
 // dots and spaces from a path element ("_ca." is "_ca", "..." is the traffic
 // root itself), resolves an 8.3 short name ("_DELET~1") to its long name, and
-// maps device names. Such a name gets no legacy directory there; Windows never
-// created a directory under it, since the same rules apply when writing.
+// maps device names. Such a name gets no legacy directory there. Windows never
+// created a directory under a trailing dot or space or a device name, since the
+// same rules apply when writing; a host literally in the 8.3 shape keeps its
+// legacy tree on Windows, because the name cannot be told apart from an alias.
 func (t *Traffic) legacyHostDir(host string) (dir string, ok bool) {
 	name := sanitize(host)
 	// IsLocal refuses "", ".." and, on Windows, device names; "." is local but

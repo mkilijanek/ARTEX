@@ -43,6 +43,8 @@ func windowsAliasHosts() map[string]string {
 		"dots and spaces":          ". .",
 		"host trailing dot":        "example.com.",
 		"host short name":          "EXAMPL~1.COM",
+		"short name lower":         "ab~12",
+		"short name short ext":     "AB~1.C",
 	}
 }
 
@@ -57,7 +59,9 @@ func TestLegacyHostDirRefusesWindowsAliasesOnWindows(t *testing.T) {
 		})
 	}
 	// Ordinary hosts keep their trees.
-	for _, host := range []string{"example.com", "api.example.com", "_private-host", "a.b-c_d", "1.2.3.4_8080"} {
+	// "~" outside the 8.3 short-name shape is an ordinary long name.
+	for _, host := range []string{"example.com", "api.example.com", "_private-host", "a.b-c_d", "1.2.3.4_8080",
+		"a~b.example", "api~1.example.com", "longername~1", "ab~1.html5", "~1", "ab~"} {
 		if _, ok := f.tr.legacyHostDir(host); !ok {
 			t.Errorf("legacyHostDir(%q) refused an ordinary host", host)
 		}

@@ -6,13 +6,16 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Security: a host delete on Windows no longer selects a store directory through a path alias (Refs #558)
 
-- `DELETE /api/traffic/hosts` (admin only) and the task delete map each host to a legacy directory under
-  `<data>/traffic` and move it away. On Windows, Win32 drops trailing dots and spaces from a path element and
+- Host deletes map each host to a legacy directory under `<data>/traffic` and move it away:
+  `DELETE /api/traffic/hosts` (admin only), the substring host delete, and a task delete or archive (any account;
+  the hosts come from the task's assets or recorded traffic). On Windows, Win32 drops trailing dots and spaces from a path element and
   resolves 8.3 short names, so a host such as `_ca.`, `_blobs.` or `_DELET~1` named the store's own `_ca`, `_blobs`
   or `_delete_staging` directory, and a committed delete removed it. `...` named the traffic root itself.
-- On Windows, a host whose sanitized name ends in a dot or space, or contains `~`, now has no legacy directory, and
-  neither has a device name (`NUL`, `CON`, `COM1`, ...). Its index rows are still deleted. Windows never created a
-  directory under such a name, because the same rules apply when the directory is written.
+- On Windows, a host whose sanitized name ends in a dot or space, or has the 8.3 short-name shape (`AB~1`,
+  `EXAMPL~1.COM`), now has no legacy directory, and neither has a device name (`NUL`, `CON`, `COM1`, ...). Its index
+  rows are still deleted. Windows never created a directory under a trailing dot or space or a device name; a host
+  literally named in the 8.3 shape keeps its legacy tree on Windows after a delete, since it cannot be told apart from
+  an alias. A `~` anywhere else (`a~b.example`) is unaffected.
 - The name is also checked with `filepath.IsLocal` before it is joined under the store. On Linux and macOS this
   refuses nothing new: `sanitize` already removes separators, and `.`, `..` and the store's own names were already
   refused.
