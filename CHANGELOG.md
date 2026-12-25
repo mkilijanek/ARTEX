@@ -4,6 +4,22 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Security: `release.yml` is read-only by default and publishes only an existing tag on the built commit (Refs #663)
+
+- Owner decision on #663: the workflow-level token is `contents: read`. Only the publishing jobs widen it: `release`
+  `contents: write`; `ghcr` and `sandbox-images` `packages: write`; `ghcr-signal` `packages`, `id-token` and
+  `attestations: write` (build provenance), the only job with OIDC. `docker` pushes with Docker Hub secrets and keeps
+  `contents: read`. Build-only jobs (`frontend`, `binaries`, `signal-test`, the audit) keep read.
+- Every `actions/checkout` in the workflow uses `persist-credentials: false`, so no token sits in `.git/config` while
+  dependencies build, the SBOM action runs or a checkout is the image build context.
+- New `resolve-tag` job, needed by every publishing job next to `security-audit`: a tag push must be a
+  `vMAJOR.MINOR.PATCHm` tag, and a `workflow_dispatch` must name such a tag that already exists on the remote; either
+  way the tag (annotated tags peeled) must point to `github.sha`. A dispatch from any other commit or branch now
+  publishes no image and creates no release or tag; before, `ghcr` pushed images under the dispatched version before
+  the release step. Publishing jobs take the version from this job. `softprops/action-gh-release` has no option that
+  forbids creating a missing tag: `resolve-tag` and the `v*m` tag ruleset guarantee it finds the existing one; it now
+  also fails on an unmatched asset pattern.
+
 ### Changed: a release publishes nothing unless the security audit of its commit passes (Refs #555)
 
 - Owner decision on #555 (option B): `release.yml` calls `security-audit.yml` (now also `workflow_call`) for the
