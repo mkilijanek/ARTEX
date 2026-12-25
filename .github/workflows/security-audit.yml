@@ -18,6 +18,7 @@ on:
       - web/package-lock.json
       - skills/api-recon/scripts/package-lock.json
       - scripts/detect/requirements.txt
+      - docker/python-libs/requirements.txt
       - scripts/detect/osv-scanner.toml
       - scripts/security-audit.sh
       - .github/workflows/security-audit.yml

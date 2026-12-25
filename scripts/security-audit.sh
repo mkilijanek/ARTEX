@@ -7,8 +7,8 @@
 #                                      and osv-scanner on `go list -m all` (graph-only modules: warning only)
 #   scripts/security-audit.sh npm      npm audit --package-lock-only, all and --omit=dev
 #                                      (web/package-lock.json, skills/api-recon/scripts/package-lock.json)
-#   scripts/security-audit.sh python   osv-scanner on scripts/detect/requirements.txt with
-#                                      scripts/detect/osv-scanner.toml (owner-accepted exceptions only)
+#   scripts/security-audit.sh python   osv-scanner on each hash-pinned Python manifest of python_manifests
+#                                      (an osv-scanner.toml beside a manifest: owner-accepted exceptions only)
 #
 # Needs jq, plus govulncheck / npm / osv-scanner on PATH (or GOVULNCHECK / OSV_SCANNER naming the binary).
 # Exit status: 0 no findings, 1 findings, 2 scanner error. A scanner error is never reported as "no findings".
@@ -164,32 +164,58 @@ audit_npm() {
   return "$status"
 }
 
+# Python manifests: path|required or optional|what installs it. Each is hash-pinned (pip --require-hashes format);
+# an osv-scanner.toml next to it holds that manifest's owner-accepted exceptions. A missing required manifest is a
+# scanner error; a missing optional one is reported as NOT SCANNED in the summary, never skipped silently.
+python_manifests=(
+  "scripts/detect/requirements.txt|required|the Sigma compiler the operator installs"
+  "docker/python-libs/requirements.txt|optional|the Python libraries of the panel and worker images (issue 574)"
+)
+
 audit_python() {
-  local bin=${OSV_SCANNER:-osv-scanner} cfg=scripts/detect/osv-scanner.toml req=scripts/detect/requirements.txt
+  local bin=${OSV_SCANNER:-osv-scanner} status=0 entry req need_it what rc
   need jq python
   need "$bin" python
   say "## Python (osv-scanner, OSV database)" "$("$bin" --version 2>&1 | head -1)"
-  local rc=0
-  "$bin" scan source --config "$cfg" --all-packages --format json -L "requirements.txt:$req" \
-    >"$work/py.json" 2>"$work/py.err" || rc=$?
+  for entry in "${python_manifests[@]}"; do
+    IFS='|' read -r req need_it what <<<"$entry"
+    if [ ! -f "$req" ]; then
+      [ "$need_it" = optional ] || scanner_error python "$req not found"
+      say "" "### $req" "**NOT SCANNED**: $req is not in this checkout (optional manifest)."
+      continue
+    fi
+    rc=0
+    python_manifest "$req" "$what" || rc=$?
+    [ "$rc" -eq 0 ] || status=1
+  done
+  return "$status"
+}
+
+python_manifest() {
+  local req=$1 what=$2 bin=${OSV_SCANNER:-osv-scanner} cfg rc=0
+  local args=(scan source --all-packages --format json -L "requirements.txt:$req")
+  cfg=$(dirname "$req")/osv-scanner.toml
+  [ -f "$cfg" ] && args+=(--config "$cfg")
+  say "" "### $req"
+  "$bin" "${args[@]}" >"$work/py.json" 2>"$work/py.err" || rc=$?
   # 0 no findings, 1 findings; anything else (127 general error, 128 no packages found) is a scanner error.
   if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
     cat "$work/py.err" >&2
-    scanner_error python "osv-scanner exited $rc"
+    scanner_error python "osv-scanner exited $rc on $req"
   fi
   local pinned scanned
   pinned=$(grep -c -E '^[A-Za-z0-9_.-]+==' "$req")
   scanned=$(jq '[.results[]?.packages[]?] | length' "$work/py.json") ||
-    scanner_error python "osv-scanner output is not a report"
+    scanner_error python "osv-scanner output for $req is not a report"
   if [ "$scanned" -ne "$pinned" ]; then
     scanner_error python "scanned $scanned packages, $req pins $pinned"
   fi
-  say "$req: $scanned pinned packages scanned (runtime: the Sigma compiler the operator installs)."
-  say "Owner-accepted exceptions in $cfg (listed, not hidden):"
-  if grep -q -E '^id = ' "$cfg"; then
+  say "$scanned pinned packages scanned (runtime: $what)."
+  if [ -f "$cfg" ] && grep -q -E '^id = ' "$cfg"; then
+    say "Owner-accepted exceptions in $cfg (listed, not hidden):"
     grep -E '^(id|effectiveUntil|reason) = ' "$cfg" | sed 's/^/- /' | tee -a "$summary"
   else
-    say "- none"
+    say "Owner-accepted exceptions: none."
   fi
   { grep -h 'filtered out because' "$work/py.err" || true; } | sed 's/^/  - osv-scanner: /' | tee -a "$summary"
   jq -r '
@@ -198,11 +224,11 @@ audit_python() {
          fixed: ([$p.vulnerabilities[] | .affected[]? | .ranges[]? | .events[]? | .fixed // empty] | unique
                  | if length == 0 then "none" else join(", ") end)}]
     | .[] | "| \(.pkg) | \(.ids) | \(.sev) | \(.fixed) |"' "$work/py.json" >"$work/py.rows" ||
-    scanner_error python "osv-scanner output could not be read"
+    scanner_error python "osv-scanner output for $req could not be read"
   local n
   n=$(wc -l <"$work/py.rows")
   if [ "$n" -eq 0 ]; then
-    [ "$rc" -eq 0 ] || scanner_error python "osv-scanner exited 1 but listed no vulnerability"
+    [ "$rc" -eq 0 ] || scanner_error python "osv-scanner exited 1 on $req but listed no vulnerability"
     say "No findings outside the exceptions above."
     return 0
   fi

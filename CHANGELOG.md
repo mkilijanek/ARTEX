@@ -19,7 +19,9 @@ All notable changes to this project are documented in this file. The format is b
     #553).
   - **npm:** `npm audit --package-lock-only` for `web/` and `skills/api-recon/scripts/`, run both with and without
     `--omit=dev`, so findings are split into runtime and dev/build.
-  - **Python:** osv-scanner on the hash-pinned Sigma compiler requirements.
+  - **Python:** osv-scanner on each hash-pinned Python manifest listed in the script: the Sigma compiler
+    requirements (required), and `docker/python-libs/requirements.txt` (optional until it is on main; the summary
+    says NOT SCANNED while it is absent).
 - `scripts/detect/osv-scanner.toml` holds only exceptions the owner has already accepted, each with an expiry date.
   The single entry is diskcache GHSA-w8v5-vhqr-4h9v (Dependabot alert 137, dismissed as `not_used`), effective until
   2027-03-31. The summary lists it, and it fails again once the date passes.
