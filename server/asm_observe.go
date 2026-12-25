@@ -2,12 +2,13 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
 	"net/netip"
 	"net/url"
 	"regexp"
-	"strconv"
+	"slices"
 	"time"
 
 	"github.com/mkilijanek/artex/asm"
@@ -19,7 +20,8 @@ import (
 // Each completed unit of an ASM tool (an open port of a scan, a service probe, a TLS inspection, an HTTP fingerprint,
 // the resolution of a recorded asset) writes its observation to the schedule's inventory tables (db.RecordASMObservation,
 // #383) at once, in addition to the run's in-memory buffer (asm_buf.go). A server that dies mid-run so keeps every
-// observation committed before it died; the buffer and the JSON artifacts written at the run's end are unchanged.
+// observation committed before it died. These rows are what assets.json and changes.json are written from at the run's
+// end (asmFinalize over the projection, #386); the buffer keeps the findings and the log.
 //
 // Rules:
 //   - an observation is written only after the buffer mutation of the unit succeeded, so a refused, failed or late call
@@ -36,8 +38,13 @@ import (
 //     other content) is not a failure: the run's first observation is durable, and it is logged only. Another source's
 //     observation of the same subject and kind is stored beside it (#542, ADR 0022 C7).
 
-// asmObservationWriteFailures is the run counter of observations that could not be stored.
+// asmObservationWriteFailures is the run counter of observations that could not be stored. Since the projection of the
+// durable rows is the producer of assets.json (#386), a run with one is not complete (asmObservationMissing).
 const asmObservationWriteFailures = "observation_write_failures"
+
+// asmObservationMissing is the stop reason of a run whose durable rows lack an observation the run made (a write that
+// failed or was cut, or a fact of the buffer the projection does not have, asmProjectionMissing): the run is partial.
+const asmObservationMissing = "observation_missing"
 
 // asmEvidenceRefRE is the form of an evidence reference the inventory accepts (db: [A-Za-z0-9_-]{1,128} or empty).
 var asmEvidenceRefRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
@@ -88,8 +95,13 @@ func (s *Server) asmRecordObservations(ctx context.Context, ses *asmSession, sou
 			_, err := s.asmObsWrite(wctx, in)
 			switch {
 			case err == nil:
+				s.asmNoteObserved(ctx, ses, in)
 			case errors.Is(err, db.ErrASMObservationConflict):
 				log.Printf("[asm] run=%d observation %s/%s already stored in this run with other content; the first is kept", ses.run.ID, source, in.Kind)
+				s.asmNoteObserved(ctx, ses, in)
+				if !s.asmNoteConflict(ctx, ses, in, err) { // a changed value is a projection divergence (asm_divergence.go)
+					failed++ // not recorded: fail closed (observation_missing), never a silent complete run
+				}
 			default:
 				failed++
 				log.Printf("[asm] run=%d observation %s/%s not stored: %v", ses.run.ID, source, in.Kind, err)
@@ -100,6 +112,53 @@ func (s *Server) asmRecordObservations(ctx context.Context, ses *asmSession, sou
 		return nil
 	}
 	return asmCounters{asmObservationWriteFailures: failed}
+}
+
+// asmNoteObserved tells the run's buffer that an observation of an owned IP literal is stored: the literal is present
+// from its first stored observation on, and only then (asm.SplitListed, owner decision on #386 of 2026-12-23, Q3 and
+// Q4). The buffer path and the projection of the durable model so apply one rule: an owned literal without a stored
+// observation of the run is listed only. Any other asset is not noted.
+func (s *Server) asmNoteObserved(ctx context.Context, ses *asmSession, in db.ASMObservationInput) {
+	k, ok := asmObservedLiteral(in.Asset.Host, in.Asset.Ownership)
+	if !ok {
+		return
+	}
+	if buf, err := s.asmBuf(ctx, ses.run.ID); err == nil {
+		buf.noteObserved(k, in.ObservedAt)
+	}
+}
+
+// asmObservedLiterals maps the key of every owned IP literal that run runID of schedule scheduleID has a stored
+// observation of to the time of its first one: the presence epochs of the durable model (asm.SplitListed). An owned
+// literal without an entry was listed only. nil when there is none.
+func (s *Server) asmObservedLiterals(ctx context.Context, scheduleID, runID int64) (map[string]time.Time, error) {
+	obs, err := s.m.pg.ListASMRunObservations(ctx, scheduleID, runID)
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]time.Time
+	for _, o := range obs {
+		k, ok := asmObservedLiteral(o.Host, o.Ownership)
+		if !ok {
+			continue
+		}
+		if cur, seen := out[k]; !seen || o.ObservedAt.Before(cur) {
+			if out == nil {
+				out = map[string]time.Time{}
+			}
+			out[k] = o.ObservedAt.UTC()
+		}
+	}
+	return out, nil
+}
+
+// asmObservedLiteral is the asset key of host when it is an owned IP literal.
+func asmObservedLiteral(host, ownership string) (string, bool) {
+	a := asm.Asset{Host: host, Ownership: ownership}
+	if !asm.IsOwnedIPLiteral(a) {
+		return "", false
+	}
+	return a.Key(), true
 }
 
 // asmAddDelta adds extra to delta (which may be nil) and returns it.
@@ -117,39 +176,120 @@ func asmAddDelta(delta, extra asmCounters) asmCounters {
 }
 
 // asmResolutionObservations are the dns_a and dns_aaaa observations of the resolution the guard made for an owned host
-// name. An IP literal was not resolved and yields none; so does a family without addresses. A family with more
-// addresses than the inventory accepts is not cut (that would state a partial answer as the whole): it is returned as
-// an overflow count, which the caller counts as a write failure.
-func asmResolutionObservations(asset db.ASMAssetInput, addrs []netip.Addr) (obs []db.ASMObservationInput, overflow int64) {
+// name. An IP literal was not resolved and yields none; so does a family without addresses.
+//
+// A family whose distinct addresses do not fit one observation (more than asmObsMaxAddrs, or more than the inventory's
+// byte cap of the fields) is stored truncated, with the count of the addresses left out in its omitted field (owner
+// decision D3-a on #386, 2026-12-24). The addresses are deduplicated first (an IPv4-mapped IPv6 address is its IPv4
+// address); the ones kept are those of preferred (the baseline's addresses of the host, asked only when a family does not
+// fit), then the rest, each group in address order, and the stored list is in address order. The same answer and baseline
+// so store the same observation whatever order the resolver returned. cut is what the guard's own cut of the resolution
+// left out before this (asm.Decision.CutV4, CutV6): it is counted as omitted too, so a family the guard cut is never
+// stored as complete. An omitted address is not absent: the projection names the host in asm.DiffOptions.TruncatedIPs.
+// omitted is the number of addresses left out over both families, for the run's addresses_truncated counter; a
+// truncation is not a write failure.
+//
+// Limit (owner decision D3-a.1 on #386): the guard keeps the first 64 entries in the resolver's order, before this
+// selection, and classifies only those. The selection is fully deterministic only within that limit: for a longer answer
+// the resolver's order decides which addresses arrive here. Omitted addresses grant nothing (no classification,
+// authorization or scope). A family the guard cut entirely is an observation with an empty addrs and its count
+// (D3-a.2).
+func asmResolutionObservations(asset db.ASMAssetInput, addrs []netip.Addr, cut [2]int, preferred func() map[netip.Addr]bool) (obs []db.ASMObservationInput, omitted int64) {
 	if _, ip, ok := asm.NormalizeHost(asset.Host); !ok || ip.IsValid() {
 		return nil, 0
 	}
-	var v4, v6 []string
+	var v4, v6 []netip.Addr
+	seen := map[netip.Addr]bool{}
 	for _, a := range addrs {
 		a = a.Unmap()
+		if !a.IsValid() || a.Zone() != "" || seen[a] {
+			continue
+		}
+		seen[a] = true
 		if a.Is4() {
-			v4 = append(v4, a.String())
-		} else if a.IsValid() && a.Zone() == "" {
-			v6 = append(v6, a.String())
+			v4 = append(v4, a)
+		} else {
+			v6 = append(v6, a)
 		}
 	}
+	var pref map[netip.Addr]bool
+	prefRead := false
 	for _, f := range []struct {
 		kind  string
-		addrs []string
-	}{{"dns_a", v4}, {"dns_aaaa", v6}} {
-		switch {
-		case len(f.addrs) == 0:
-		case len(f.addrs) > asmObsMaxAddrs:
-			overflow++
-		default:
-			obs = append(obs, db.ASMObservationInput{Asset: asset, Kind: f.kind, Fields: map[string]any{"addrs": f.addrs}})
+		addrs []netip.Addr
+		cut   int
+	}{{"dns_a", v4, cut[0]}, {"dns_aaaa", v6, cut[1]}} {
+		if len(f.addrs) == 0 {
+			if f.cut > 0 {
+				// A family the guard cut entirely (owner decision D3-a.2): an empty addrs with the count, so the host is
+				// still named truncated. It states incompleteness only: never presence, absence, coverage or NXDOMAIN.
+				left := min(f.cut, db.ASMObservationMaxOmittedAddrs)
+				obs = append(obs, db.ASMObservationInput{Asset: asset, Kind: f.kind, Fields: map[string]any{"addrs": []string{}, "omitted": left}})
+				omitted += int64(f.cut)
+			}
+			continue
 		}
+		slices.SortFunc(f.addrs, netip.Addr.Compare)
+		kept := f.addrs
+		if !asmAddrsFit(kept, f.cut) {
+			if !prefRead && preferred != nil {
+				pref, prefRead = preferred(), true
+			}
+			// The baseline's addresses first, then the rest; each group stays in address order (a stable sort).
+			slices.SortStableFunc(f.addrs, func(a, b netip.Addr) int {
+				switch {
+				case pref[a] == pref[b]:
+					return 0
+				case pref[a]:
+					return -1
+				}
+				return 1
+			})
+			n := 0
+			for n < len(f.addrs) && asmAddrsFit(f.addrs[:n+1], len(f.addrs)-n-1+f.cut) {
+				n++
+			}
+			kept = slices.Clone(f.addrs[:n])
+			slices.SortFunc(kept, netip.Addr.Compare)
+		}
+		fields := map[string]any{"addrs": asmAddrStrings(kept)}
+		if left := len(f.addrs) - len(kept) + f.cut; left > 0 {
+			fields["omitted"] = min(left, db.ASMObservationMaxOmittedAddrs)
+			omitted += int64(left)
+		}
+		obs = append(obs, db.ASMObservationInput{Asset: asset, Kind: f.kind, Fields: fields})
 	}
-	return obs, overflow
+	return obs, omitted
+}
+
+// asmAddrsFit reports whether the addresses fit one dns_a or dns_aaaa observation that leaves omitted addresses out: at
+// most asmObsMaxAddrs, and fields within the inventory's byte cap (db.ASMObservationFieldsMaxBytes, the canonical JSON).
+func asmAddrsFit(addrs []netip.Addr, omitted int) bool {
+	if len(addrs) > asmObsMaxAddrs {
+		return false
+	}
+	fields := map[string]any{"addrs": asmAddrStrings(addrs)}
+	if omitted > 0 {
+		fields["omitted"] = min(omitted, db.ASMObservationMaxOmittedAddrs)
+	}
+	b, err := json.Marshal(fields)
+	return err == nil && len(b) <= db.ASMObservationFieldsMaxBytes
+}
+
+func asmAddrStrings(addrs []netip.Addr) []string {
+	out := make([]string, len(addrs))
+	for i, a := range addrs {
+		out[i] = a.String()
+	}
+	return out
 }
 
 // asmObsMaxAddrs is the most addresses of one family a dns_a or dns_aaaa observation holds (db asmMaxAddrs).
 const asmObsMaxAddrs = 32
+
+// asmAddressesTruncated is the run counter of the resolved addresses a dns_a or dns_aaaa observation left out
+// (asmResolutionObservations, owner decision D3-a on #386). The run stays complete; summary.md names the count.
+const asmAddressesTruncated = "addresses_truncated"
 
 // asmServiceObservation is the observation of a service probe: service when a banner named the service (observed),
 // service_hint when only the well-known port did (inferred, not proof), none when neither did. The version is not
@@ -166,9 +306,10 @@ func asmServiceObservation(asset db.ASMAssetInput, ip netip.Addr, port int, bann
 }
 
 // asmHTTPObservation is the http observation of a fingerprint: the status of the answer to base (the URL the tool
-// chose, dialled to ip) and how many redirects were followed from it. Title, headers and body are not stored. The
-// endpoint carries the scheme and, for a host name, the virtual host the request was sent to.
-func asmHTTPObservation(asset db.ASMAssetInput, ip netip.Addr, base *url.URL, root *asmHTTPResp, hops int) []db.ASMObservationInput {
+// chose, dialled to ip), the status of the final same-host hop (own: what assets.json states as http.status, owner
+// decision D1 on #386) and how many redirects were followed from base. Title, headers, body and redirect URLs are not
+// stored. The endpoint carries the scheme and, for a host name, the virtual host the request was sent to.
+func asmHTTPObservation(asset db.ASMAssetInput, ip netip.Addr, base *url.URL, root, own *asmHTTPResp, hops int) []db.ASMObservationInput {
 	if root == nil || base == nil || root.Status < 100 || root.Status > 599 {
 		return nil
 	}
@@ -177,8 +318,8 @@ func asmHTTPObservation(asset db.ASMAssetInput, ip netip.Addr, base *url.URL, ro
 		port = 80
 	}
 	if p := base.Port(); p != "" {
-		n, err := strconv.Atoi(p)
-		if err != nil {
+		n, ok := asmParsePort(p)
+		if !ok {
 			return nil
 		}
 		port = n
@@ -188,6 +329,39 @@ func asmHTTPObservation(asset db.ASMAssetInput, ip netip.Addr, base *url.URL, ro
 	if _, lit, ok := asm.NormalizeHost(asset.Host); ok && !lit.IsValid() {
 		ep.VHost = asset.Host
 	}
-	return []db.ASMObservationInput{{Asset: asset, Endpoint: ep, Kind: "http",
-		Fields: map[string]any{"status": root.Status, "redirect_count": min(max(hops-1, 0), 20)}}}
+	fields := map[string]any{"status": root.Status, "redirect_count": min(max(hops-1, 0), 20)}
+	if own != nil && own.Status >= 100 && own.Status <= 599 {
+		fields["final_status"] = own.Status
+	}
+	return []db.ASMObservationInput{{Asset: asset, Endpoint: ep, Kind: "http", Fields: fields}}
+}
+
+// asmBaselineAddrs are the addresses the baseline's asset key holds (nil when it has none): the stored set of the last
+// complete run, which asmResolutionObservations keeps first.
+func asmBaselineAddrs(base asm.Snapshot, key string) map[netip.Addr]bool {
+	var out map[netip.Addr]bool
+	for _, a := range base.Assets {
+		if a.Key() != key {
+			continue
+		}
+		for _, s := range a.IPs {
+			ip, err := netip.ParseAddr(s)
+			if err != nil {
+				continue
+			}
+			if out == nil {
+				out = map[netip.Addr]bool{}
+			}
+			out[ip.Unmap()] = true
+		}
+	}
+	return out
+}
+
+// asmDiffed hands the options of a finalize's or a recovery's diff to the test hook (asmRuntime.diffed); nothing in
+// production.
+func (s *Server) asmDiffed(runID int64, opts asm.DiffOptions) {
+	if f := s.asmRT().diffed; f != nil {
+		f(runID, opts)
+	}
 }

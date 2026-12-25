@@ -123,6 +123,10 @@ type Decision struct {
 	// ResolveErr is the resolver's error when Reason is ReasonResolveFailed; nil there means the name resolved
 	// without an error to no address (#480: the caller tells a name that does not exist from a failed lookup).
 	ResolveErr error
+	// CutV4 and CutV6 count the distinct addresses of each family the resolution returned past the
+	// maxResolvedAddrsPerHit cut and not among Addrs (owner decision D3-a on #386). They were never classified and are
+	// never dialled or stored; a caller only reports that its set of the family is incomplete. Classify never reads them.
+	CutV4, CutV6 int
 }
 
 // DialAddr returns "ip:port" for the pinned address. The caller must dial
@@ -232,13 +236,15 @@ func (g *Guard) Check(ctx context.Context, host string) Decision {
 			d.Class, d.Reason, d.ResolveErr = ClassCandidate, ReasonResolveFailed, err
 			return d
 		}
+		var cut []netip.Addr
 		if len(res.Addrs) > maxResolvedAddrsPerHit {
-			res.Addrs = res.Addrs[:maxResolvedAddrsPerHit]
+			res.Addrs, cut = res.Addrs[:maxResolvedAddrsPerHit], res.Addrs[maxResolvedAddrsPerHit:]
 		}
 		cnames = res.CNAMEs
 		for _, a := range res.Addrs {
 			d.Addrs = appendUnique(d.Addrs, normAddr(a))
 		}
+		d.CutV4, d.CutV6 = countCut(d.Addrs, cut)
 	}
 	d.Class = g.scope.Classify(h, cnames, d.Addrs)
 	switch {
@@ -316,3 +322,25 @@ func (e *DenyError) Error() string { return e.Reason + ": " + e.Host }
 
 // Is lets errors.Is(err, ErrOutOfScope) match any DenyError.
 func (e *DenyError) Is(target error) bool { return target == ErrOutOfScope }
+
+// countCut counts, per family, the distinct valid addresses of cut that are not in kept: what the resolution returned
+// past the cut that the decision does not hold.
+func countCut(kept, cut []netip.Addr) (v4, v6 int) {
+	seen := map[netip.Addr]bool{}
+	for _, a := range kept {
+		seen[a] = true
+	}
+	for _, a := range cut {
+		a = normAddr(a)
+		if !a.IsValid() || seen[a] {
+			continue
+		}
+		seen[a] = true
+		if a.Is4() {
+			v4++
+		} else {
+			v6++
+		}
+	}
+	return v4, v6
+}
