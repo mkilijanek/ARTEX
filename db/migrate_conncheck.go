@@ -122,14 +122,18 @@ func applyConnCheck(ctx context.Context, conn connCheckQueryer, guc string, want
 	return connCheckResult{Outcome: connCheckApplied, CurrentMs: current}
 }
 
-// withMigrationConnCheck applies the interval on conn and returns what to defer: the reset if it was applied, else
-// nothing. withSchemaMigrationLock calls it before the lock, outside any transaction, so a killed instance's backend
-// also stops waiting for the lock promptly; deferred before the unlock, the reset runs after it and before Close.
+// withMigrationConnCheck applies the interval on conn and returns what withSchemaMigrationLock defers in place of
+// conn.Close: the reset (only if the interval was applied), then Close. It is called before the lock, outside any
+// transaction, so a killed instance's backend also stops waiting for the lock promptly; deferred first, its release
+// runs after the unlock.
 func withMigrationConnCheck(ctx context.Context, conn *sql.Conn) (release func()) {
 	if applyMigrationConnCheck(ctx, conn).Outcome != connCheckApplied {
-		return func() {}
+		return func() { conn.Close() }
 	}
-	return func() { resetMigrationConnCheck(conn) }
+	return func() {
+		resetMigrationConnCheck(conn)
+		conn.Close()
+	}
 }
 
 // resetMigrationConnCheck restores the session default (server, database, role or connection string) before conn goes

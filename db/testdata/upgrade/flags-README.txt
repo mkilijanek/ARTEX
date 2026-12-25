@@ -13,8 +13,8 @@ file:line at this commit; TestUpgradeFixtureSettingsAreTheStartupKeys checks tha
 the key:
 
 finding_workflow_tools_v3_host_search_description server/finding_workflow.go:18
-interactive_shell_default_v1 db/db.go:287
-asset_intercept_default_rules_v1 db/db.go:332
-intercept_default_rules_v1 db/db.go:388
-intercept_default_rules_v2 db/db.go:583
-intercept_default_rules_v3 db/db.go:641
+interactive_shell_default_v1 db/db.go:286
+asset_intercept_default_rules_v1 db/db.go:331
+intercept_default_rules_v1 db/db.go:387
+intercept_default_rules_v2 db/db.go:582
+intercept_default_rules_v3 db/db.go:640
