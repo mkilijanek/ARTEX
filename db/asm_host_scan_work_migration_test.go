@@ -64,14 +64,14 @@ func insertHostScanRow(q *sql.DB, run, sid int64, id, host string) error {
 func TestMigrationASMHostScanWorkOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "hostscanolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{hostScanMigration: nil, indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil})
+	older := migrationSet(t, fstest.MapFS{hostScanMigration: nil, indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil, listedMigration: nil})
 	conn := tmp.Conn(t)
 	want := kindCheckDef(t, conn)
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5021", hostScanMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5025")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5026")
 	startMigrated(t, tmp, older)
 	if got := kindCheckDef(t, conn); got != want {
 		t.Errorf("the older binary start changed the kind CHECK: %s -> %s", want, got)
@@ -162,7 +162,7 @@ func TestMigrationASMHostScanWorkDropRecipeIsGuardedAndReversible(t *testing.T) 
 	}
 	// The recipe leaves the schema of the release before 5021: its catalog is the catalog that release starts with.
 	pre := migrationTemp(t, "hostscandroppre")
-	startMigrated(t, pre, migrationSet(t, fstest.MapFS{hostScanMigration: nil, indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil}))
+	startMigrated(t, pre, migrationSet(t, fstest.MapFS{hostScanMigration: nil, indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil, listedMigration: nil}))
 	if got, want := kindCheckDef(t, d.DB), kindCheckDef(t, pre.Conn(t)); got != want {
 		t.Errorf("the kind CHECK after the recipe is %s, the release before 5021 has %s", got, want)
 	}
@@ -178,7 +178,7 @@ func TestMigrationASMHostScanWorkDropRecipeIsGuardedAndReversible(t *testing.T) 
 // can be enqueued for its running run, and a second start changes nothing.
 func TestMigrationASMHostScanWorkUpgradeKeepsItems(t *testing.T) {
 	tmp := migrationTemp(t, "hostscanupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{hostScanMigration: nil, indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{hostScanMigration: nil, indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil, listedMigration: nil}))
 	conn := tmp.Conn(t)
 	d := openWithoutMigrating(t, tmp)
 	ctx := context.Background()

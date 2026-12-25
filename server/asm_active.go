@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log"
 	"math"
 	"net"
 	"net/http"
@@ -633,6 +634,25 @@ func (s *Server) asmPortScanCall(ctx context.Context, host string) func(ses *asm
 		}
 		obsDelta := s.asmRecordObservations(ctx, ses, "asm_port_scan", now, obs)
 		s.asmNotePortScan(wctx, ses, tg.host, scanned, filtered || stopWhy != "") // the port set the diff may qualify (#381)
+		// What this scan found per port of the checked address, by the rule the buffer applies above (gone): what the
+		// projection's stored port_open of the address is checked against at finalize (projection divergence, B1).
+		lastScan := make(map[int]bool, len(scanned))
+		for p, c := range scanned {
+			switch {
+			case slices.Contains(open, p):
+				lastScan[p] = true
+			case !filtered || c == asmDialRefused:
+				lastScan[p] = false
+			}
+		}
+		if buf, berr := s.asmBuf(wctx, ses.run.ID); berr == nil {
+			buf.noteEndpointScan(tg.d.Checked, lastScan)
+		} else {
+			// The closures of this scan cannot be checked at finalize: fail closed (observation_missing), as for an
+			// observation that could not be stored.
+			log.Printf("[asm] run=%d last-scan record of %s not stored: %v; counted as an observation write failure", ses.run.ID, tg.key, berr)
+			obsDelta = asmAddDelta(obsDelta, asmCounters{asmObservationWriteFailures: 1})
+		}
 		if open == nil {
 			open = []int{}
 		}
@@ -1304,7 +1324,7 @@ func (s *Server) asmHTTPFingerprintCall(ctx context.Context, host string, a asmH
 				headers[k] = asmStr(v, asmHeaderValueMax)
 			}
 		}
-		info := &asm.HTTPInfo{Status: own.Status, Title: own.Title, Server: headers["Server"], Headers: headers, Redirects: chain}
+		info := &asm.HTTPInfo{Status: own.Status, RequestedStatus: rootResp.Status, Title: own.Title, Server: headers["Server"], Headers: headers, Redirects: chain}
 		seen := s.asmRT().clock.Now().UTC()
 		var rec asm.Asset
 		err = s.asmUpdateAsset(ctx, ses, tg.host, func(as *asm.Asset) { as.HTTP = info; as.LastSeen = seen; rec = *as })
@@ -1315,7 +1335,7 @@ func (s *Server) asmHTTPFingerprintCall(ctx context.Context, host string, a asmH
 		if err != nil {
 			return nil, detail, nil, err
 		}
-		obsDelta := s.asmRecordObservations(ctx, ses, "asm_http_fingerprint", seen, asmHTTPObservation(asmObsAsset(rec), tg.d.Checked, base, rootResp, len(chain)))
+		obsDelta := s.asmRecordObservations(ctx, ses, "asm_http_fingerprint", seen, asmHTTPObservation(asmObsAsset(rec), tg.d.Checked, base, rootResp, own, len(chain)))
 		f := agent.NewDataFrame("asm")
 		res := map[string]any{
 			"data_envelope": strings.TrimSpace(f.Intro()), "host": tg.host,
