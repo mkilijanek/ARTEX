@@ -3,6 +3,7 @@ package asm
 import (
 	"errors"
 	"math/rand"
+	"net/netip"
 	"reflect"
 	"testing"
 	"time"
@@ -232,9 +233,15 @@ func TestCycleRevisionMaterialChange(t *testing.T) {
 		{"prefix added", func(in *CycleRevisionInput) { in.OwnedPrefixes = append(in.OwnedPrefixes, "198.51.100.0/24") }, false},
 		{"prefix removed", func(in *CycleRevisionInput) { in.OwnedPrefixes = in.OwnedPrefixes[:1] }, false},
 		{"prefix narrowed", func(in *CycleRevisionInput) { in.OwnedPrefixes = []string{"192.0.2.0/25", "2001:db8::/32"} }, false},
+		// Q4: an equivalent decomposition is the same effective set, so the same revision.
 		{"prefix split, same addresses", func(in *CycleRevisionInput) {
 			in.OwnedPrefixes = []string{"192.0.2.0/25", "192.0.2.128/25", "2001:db8::/32"}
-		}, false},
+		}, true},
+		{"covered prefix added, same addresses", func(in *CycleRevisionInput) {
+			in.OwnedPrefixes = append(in.OwnedPrefixes, "192.0.2.64/26", "2001:db8:1::/48")
+		}, true},
+		{"adjacent prefix added", func(in *CycleRevisionInput) { in.OwnedPrefixes = append(in.OwnedPrefixes, "192.0.3.0/24") }, false},
+		{"prefix widened", func(in *CycleRevisionInput) { in.OwnedPrefixes = []string{"192.0.2.0/23", "2001:db8::/32"} }, false},
 		{"all prefixes gone", func(in *CycleRevisionInput) { in.OwnedPrefixes = nil }, false},
 	} {
 		in := cycleBaseInput()
@@ -464,7 +471,7 @@ func TestCycleEvidenceFromAbsence(t *testing.T) {
 }
 
 // ev is fact evidence of the cycle revision "rev".
-func ev(id string, run, seq int, c CycleEvidenceClass) CycleFactEvidence {
+func ev(id CycleEvidenceID, run, seq int, c CycleEvidenceClass) CycleFactEvidence {
 	return CycleFactEvidence{EvidenceID: id, CycleRevision: "rev", RunSeq: run, Seq: seq, Class: c}
 }
 
@@ -541,6 +548,14 @@ func TestCycleFactVerdict(t *testing.T) {
 			want{missed: 2, counted: 1, latest: CycleEvidenceQualifyingAbsence, pend: true}},
 		{"below threshold in a complete cycle", done, 0, 3, []CycleFactEvidence{ev("e1", 1, 0, CycleEvidenceQualifyingAbsence)},
 			want{missed: 1, counted: 1, latest: CycleEvidenceQualifyingAbsence}},
+		// An evidence ID names one observation, not the reusable work item: two runs of one item carry two IDs and
+		// count two misses, while one ID seen again in a later run is the same observation and counts once.
+		{"one item, two runs, two evidence IDs: two misses", done, 0, 2, []CycleFactEvidence{
+			ev("item1-run1", 1, 0, CycleEvidenceQualifyingAbsence), ev("item1-run2", 2, 0, CycleEvidenceQualifyingAbsence)},
+			want{missed: 2, counted: 2, latest: CycleEvidenceQualifyingAbsence, destroy: true}},
+		{"one evidence ID replayed in a later run: one miss", done, 0, 2, []CycleFactEvidence{
+			ev("item1-run1", 1, 0, CycleEvidenceQualifyingAbsence), ev("item1-run1", 2, 0, CycleEvidenceQualifyingAbsence)},
+			want{missed: 1, counted: 1, latest: CycleEvidenceQualifyingAbsence, pend: false}},
 	} {
 		got, err := CycleFactVerdict(tc.c, tc.base, tc.thr, tc.evidence)
 		w := FactVerdict{MissedRuns: tc.want.missed, Counted: tc.want.counted, Reset: tc.want.reset,
@@ -627,6 +642,162 @@ func TestCycleFactVerdictRefusals(t *testing.T) {
 	for name, tc := range invalid {
 		if _, err := CycleFactVerdict(tc.c, tc.base, tc.thr, tc.e); !errors.Is(err, ErrCycleInvalid) {
 			t.Errorf("%s: %v; want ErrCycleInvalid", name, err)
+		}
+	}
+}
+
+func TestCanonicalOwnedPrefixesEffectiveSet(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   []string
+		want []string
+	}{
+		{"empty", nil, []string{}},
+		{"overlapping: a covered prefix disappears", []string{"10.0.0.0/8", "10.1.0.0/16"}, []string{"10.0.0.0/8"}},
+		{"overlapping, covered first", []string{"10.1.0.0/16", "10.0.0.0/8"}, []string{"10.0.0.0/8"}},
+		{"equivalent decomposition", []string{"10.0.0.0/9", "10.128.0.0/9"}, []string{"10.0.0.0/8"}},
+		{"decomposition into four, shuffled", []string{"10.192.0.0/10", "10.0.0.0/10", "10.128.0.0/10", "10.64.0.0/10"},
+			[]string{"10.0.0.0/8"}},
+		{"three quarters", []string{"10.0.0.0/10", "10.64.0.0/10", "10.128.0.0/10"},
+			[]string{"10.0.0.0/9", "10.128.0.0/10"}},
+		// Adjacent but not one aligned block: merging into 10.0.0.0/15 would broaden it to 10.0.0.0/16.
+		{"unaligned adjacency stays split", []string{"10.1.0.0/16", "10.2.0.0/16"}, []string{"10.1.0.0/16", "10.2.0.0/16"}},
+		{"unaligned adjacency, three", []string{"10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16"},
+			[]string{"10.1.0.0/16", "10.2.0.0/15"}},
+		{"disjoint stay apart", []string{"192.0.2.0/24", "10.0.0.0/8"}, []string{"10.0.0.0/8", "192.0.2.0/24"}},
+		{"host routes merge", []string{"192.0.2.1/32", "192.0.2.0/32"}, []string{"192.0.2.0/31"}},
+		{"whole v4 space from halves", []string{"128.0.0.0/1", "0.0.0.0/1"}, []string{"0.0.0.0/0"}},
+		{"whole v4 space absorbs", []string{"0.0.0.0/0", "10.0.0.0/8", "255.255.255.255/32"}, []string{"0.0.0.0/0"}},
+		{"top of v4 space", []string{"255.255.255.255/32", "255.255.255.254/32"}, []string{"255.255.255.254/31"}},
+		{"top of v4 space with a gap", []string{"255.255.255.255/32", "255.255.255.253/32"},
+			[]string{"255.255.255.253/32", "255.255.255.255/32"}},
+		{"v6 overlapping", []string{"2001:db8::/32", "2001:db8:1::/48"}, []string{"2001:db8::/32"}},
+		{"v6 decomposition", []string{"2001:db8:8000::/33", "2001:db8::/33"}, []string{"2001:db8::/32"}},
+		{"v6 unaligned adjacency stays split", []string{"2001:db8:1::/48", "2001:db8:2::/48"},
+			[]string{"2001:db8:1::/48", "2001:db8:2::/48"}},
+		{"v6 across the 64-bit word", []string{"2001:db8::/65", "2001:db8::8000:0:0:0/65"}, []string{"2001:db8::/64"}},
+		{"v6 carry across the 64-bit word", []string{"2001:db8:0:0:ffff:ffff:ffff:ffff/128", "2001:db8:0:1::/128"},
+			[]string{"2001:db8::ffff:ffff:ffff:ffff/128", "2001:db8:0:1::/128"}},
+		{"whole v6 space from halves", []string{"8000::/1", "::/1"}, []string{"::/0"}},
+		{"top of v6 space", []string{"ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe/128"},
+			[]string{"ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe/127"}},
+		// A range that ends at the top of the space absorbs a later one starting inside it (no wrap-around).
+		{"v6 range ending at the top absorbs a covered one", []string{"::/0", "ffff::/16"}, []string{"::/0"}},
+		{"v6 upper half absorbs a covered one", []string{"ffff::/16", "8000::/1"}, []string{"8000::/1"}},
+		{"v4 upper half absorbs a covered one", []string{"255.0.0.0/8", "128.0.0.0/1"}, []string{"128.0.0.0/1"}},
+		// Families never merge: 0.0.0.0/0 and ::/0 are two sets, and v4 comes first.
+		{"families stay apart", []string{"::/0", "0.0.0.0/0"}, []string{"0.0.0.0/0", "::/0"}},
+		{"v4 and v6 of the same bits stay apart", []string{"::/97", "0.0.0.0/1"}, []string{"0.0.0.0/1", "::/97"}},
+	} {
+		got, err := CanonicalOwnedPrefixes(tc.in)
+		if err != nil || !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: CanonicalOwnedPrefixes(%v) = %v, %v; want %v", tc.name, tc.in, got, err, tc.want)
+		}
+	}
+	// The owner's examples through the revision.
+	for _, pair := range [][2][]string{
+		{{"10.0.0.0/8", "10.1.0.0/16"}, {"10.0.0.0/8"}},
+		{{"10.0.0.0/8"}, {"10.0.0.0/9", "10.128.0.0/9"}},
+	} {
+		a, b := cycleBaseInput(), cycleBaseInput()
+		a.OwnedPrefixes, b.OwnedPrefixes = pair[0], pair[1]
+		if mustCycleRev(t, a) != mustCycleRev(t, b) {
+			t.Errorf("%v and %v: revisions differ", pair[0], pair[1])
+		}
+	}
+}
+
+// randomPrefixes returns n random prefixes inside base, with lengths from base.Bits() to the address length, so that
+// overlaps, adjacency and decompositions are frequent.
+func randomPrefixes(r *rand.Rand, base netip.Prefix, n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		// Randomize the low host bits of base (at most 16 in this test); host bits are kept in the string on
+		// purpose, because masking is part of the contract.
+		b := base.Masked().Addr().AsSlice()
+		host := base.Addr().BitLen() - base.Bits()
+		x := uint16(r.Intn(1 << host))
+		b[len(b)-2] |= byte(x >> 8)
+		b[len(b)-1] |= byte(x)
+		addr, _ := netip.AddrFromSlice(b)
+		out[i] = netip.PrefixFrom(addr, base.Bits()+r.Intn(host+1)).String()
+	}
+	return out
+}
+
+func covered(ps []netip.Prefix, a netip.Addr) bool {
+	for _, p := range ps {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
+func parsePrefixes(t *testing.T, ss []string) []netip.Prefix {
+	t.Helper()
+	out := make([]netip.Prefix, len(ss))
+	for i, s := range ss {
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			t.Fatalf("parse %q: %v", s, err)
+		}
+		out[i] = p
+	}
+	return out
+}
+
+// TestCanonicalOwnedPrefixesProperty checks, over random prefix sets confined to a small space, every address of that
+// space: the canonical set covers exactly the addresses the input covers (it never broadens or narrows the
+// authorization), it is idempotent, order independent, disjoint and minimal (no two prefixes form one aligned block).
+func TestCanonicalOwnedPrefixesProperty(t *testing.T) {
+	r := rand.New(rand.NewSource(340))
+	for _, base := range []netip.Prefix{netip.MustParsePrefix("10.0.0.0/16"), netip.MustParsePrefix("2001:db8::/112")} {
+		for iter := 0; iter < 200; iter++ {
+			in := randomPrefixes(r, base, 1+r.Intn(12))
+			got, err := CanonicalOwnedPrefixes(in)
+			if err != nil {
+				t.Fatalf("%v: %v", in, err)
+			}
+			inP, gotP := parsePrefixes(t, in), parsePrefixes(t, got)
+			for a, i := base.Masked().Addr(), 0; i < 1<<16; a, i = a.Next(), i+1 {
+				if covered(inP, a) != covered(gotP, a) {
+					t.Fatalf("%v -> %v: %s covered %v by the input, %v by the canonical set", in, got, a,
+						covered(inP, a), covered(gotP, a))
+				}
+			}
+			again, err := CanonicalOwnedPrefixes(got)
+			if err != nil || !reflect.DeepEqual(again, got) {
+				t.Fatalf("not idempotent: %v -> %v -> %v, %v", in, got, again, err)
+			}
+			shuffled := append([]string(nil), in...)
+			r.Shuffle(len(shuffled), func(i, j int) { shuffled[i], shuffled[j] = shuffled[j], shuffled[i] })
+			if s, err := CanonicalOwnedPrefixes(shuffled); err != nil || !reflect.DeepEqual(s, got) {
+				t.Fatalf("order dependent: %v -> %v, %v -> %v", in, got, shuffled, s)
+			}
+			for i := range gotP {
+				if gotP[i] != gotP[i].Masked() {
+					t.Fatalf("%v: %s not masked", got, gotP[i])
+				}
+				for j := range gotP {
+					if i == j {
+						continue
+					}
+					if gotP[i].Overlaps(gotP[j]) {
+						t.Fatalf("%v: %s and %s overlap", got, gotP[i], gotP[j])
+					}
+					if i < j && gotP[i].Bits() == gotP[j].Bits() && gotP[i].Bits() > 0 {
+						pi, _ := gotP[i].Addr().Prefix(gotP[i].Bits() - 1)
+						pj, _ := gotP[j].Addr().Prefix(gotP[j].Bits() - 1)
+						if pi == pj {
+							t.Fatalf("%v: %s and %s are mergeable siblings", got, gotP[i], gotP[j])
+						}
+					}
+				}
+				if i > 0 && !gotP[i-1].Addr().Less(gotP[i].Addr()) {
+					t.Fatalf("%v: not in address order", got)
+				}
+			}
 		}
 	}
 }

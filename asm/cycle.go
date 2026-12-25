@@ -1,8 +1,10 @@
 package asm
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/bits"
 	"net/netip"
 	"sort"
 	"strconv"
@@ -20,8 +22,9 @@ import (
 //     are terminal and nothing leaves them.
 //   - Revision. CycleRevisionOf keys the cycle by the scope revision (exclusions included), the policy revision
 //     (limits included), the authorization record (RoE id, approver, valid-until), scope_allow_private and the
-//     canonical set of frozen owned prefixes. Reordering, duplicates and equivalent spellings of a prefix do not
-//     change the key; any material change does, and the cycle ends invalidated.
+//     canonical effective set of frozen owned prefixes (CanonicalOwnedPrefixes). Reordering, duplicates, equivalent
+//     spellings, covered prefixes and equivalent decompositions do not change the key; any material change does, and
+//     the cycle ends invalidated.
 //   - Old coverage never counts. A durable work item's ID does not include the authorization, allow_private or the
 //     owned prefixes, so the same item ID survives such a change. Qualification is therefore bound to the cycle
 //     revision recorded with each attempt and each evidence record, never to the item ID: a record of another
@@ -139,28 +142,154 @@ type CycleRevisionInput struct {
 	OwnedPrefixes []string           // the frozen owned prefixes of the effective scope (RDAP for owned ASNs)
 }
 
-// CanonicalOwnedPrefixes returns the canonical form of a set of prefixes: each prefix masked to its network address
-// and printed by net/netip, the set deduplicated and sorted. So "10.0.0.0/8", "10.0.0.0/08", "10.1.2.3/8" and
-// " 10.0.0.0/8 " are one prefix, and "2001:DB8::/32" is "2001:db8::/32". Nothing is aggregated: 10.0.0.0/8 and the
-// two /9 halves are different sets. Refused (fail closed, no key): a bare address, an octet with a leading zero, an
-// IPv6 zone, an IPv4-mapped IPv6 address, a bit length that is not 1 to 3 decimal digits or exceeds the address. A nil
-// and an empty set are both the empty set.
+// CanonicalOwnedPrefixes returns the canonical form of the effective address set a list of prefixes covers (owner
+// decision Q4 on #340: equivalent representations must not invalidate a cycle, a material change must). The result is
+// the unique minimal list of CIDR prefixes whose union is exactly the union of the input: IPv4 first, then IPv6, each
+// in address order, printed by net/netip. So:
+//
+//   - spelling: "10.0.0.0/8", "10.0.0.0/08", "10.1.2.3/8" and " 10.0.0.0/8 " are one prefix, and "2001:DB8::/32" is
+//     "2001:db8::/32";
+//   - order and duplicates do not matter;
+//   - a covered prefix disappears: {10.0.0.0/8, 10.1.0.0/16} is {10.0.0.0/8};
+//   - an equivalent decomposition aggregates: {10.0.0.0/9, 10.128.0.0/9} is {10.0.0.0/8}.
+//
+// Aggregation never broadens the set: two adjacent ranges that do not form one aligned block stay separate
+// ({10.1.0.0/16, 10.2.0.0/16} stays two prefixes, never 10.0.0.0/15). The families are canonicalized separately and
+// never merge (IPv4-mapped IPv6 is refused below). canonical(canonical(x)) == canonical(x).
+//
+// Refused (fail closed, no key): a bare address, an octet with a leading zero, an IPv6 zone, an IPv4-mapped IPv6
+// address, a bit length that is not 1 to 3 decimal digits or exceeds the address. A nil and an empty set are both the
+// empty set.
 func CanonicalOwnedPrefixes(in []string) ([]string, error) {
-	seen := make(map[string]bool, len(in))
-	out := make([]string, 0, len(in))
+	var v4, v6 []addrRange
 	for _, s := range in {
 		p, err := canonicalPrefix(s)
 		if err != nil {
 			return nil, err
 		}
-		k := p.String()
-		if !seen[k] {
-			seen[k] = true
-			out = append(out, k)
+		if p.Addr().Is4() {
+			v4 = append(v4, prefixRange(p))
+		} else {
+			v6 = append(v6, prefixRange(p))
 		}
 	}
-	sort.Strings(out)
+	out := make([]string, 0, len(in))
+	for _, fam := range []struct {
+		ranges []addrRange
+		bits   int
+	}{{v4, 32}, {v6, 128}} {
+		for _, r := range mergeRanges(fam.ranges, fam.bits) {
+			for _, p := range rangePrefixes(r, fam.bits) {
+				out = append(out, p.String())
+			}
+		}
+	}
 	return out, nil
+}
+
+// u128 is an unsigned 128-bit address value; an IPv4 address uses the low 32 bits of lo.
+type u128 struct{ hi, lo uint64 }
+
+func (a u128) less(b u128) bool { return a.hi < b.hi || a.hi == b.hi && a.lo < b.lo }
+func (a u128) or(b u128) u128   { return u128{a.hi | b.hi, a.lo | b.lo} }
+
+// lowOnes returns a value with its k low bits set (0 <= k <= 128).
+func lowOnes(k int) u128 {
+	switch {
+	case k >= 128:
+		return u128{^uint64(0), ^uint64(0)}
+	case k >= 64:
+		return u128{uint64(1)<<(k-64) - 1, ^uint64(0)}
+	}
+	return u128{0, uint64(1)<<k - 1}
+}
+
+// inc returns a+1 and whether it overflowed the width-bit space.
+func (a u128) inc(width int) (u128, bool) {
+	if a == lowOnes(width) {
+		return u128{}, true
+	}
+	if a.lo == ^uint64(0) {
+		return u128{a.hi + 1, 0}, false
+	}
+	return u128{a.hi, a.lo + 1}, false
+}
+
+// trailingZeros returns the trailing zero bits of a, at most width.
+func (a u128) trailingZeros(width int) int {
+	n := 128
+	switch {
+	case a.lo != 0:
+		n = bits.TrailingZeros64(a.lo)
+	case a.hi != 0:
+		n = 64 + bits.TrailingZeros64(a.hi)
+	}
+	return min(n, width)
+}
+
+func addrValue(a netip.Addr) u128 {
+	if a.Is4() {
+		b := a.As4()
+		return u128{0, uint64(binary.BigEndian.Uint32(b[:]))}
+	}
+	b := a.As16()
+	return u128{binary.BigEndian.Uint64(b[:8]), binary.BigEndian.Uint64(b[8:])}
+}
+
+func valueAddr(v u128, width int) netip.Addr {
+	if width == 32 {
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], uint32(v.lo))
+		return netip.AddrFrom4(b)
+	}
+	var b [16]byte
+	binary.BigEndian.PutUint64(b[:8], v.hi)
+	binary.BigEndian.PutUint64(b[8:], v.lo)
+	return netip.AddrFrom16(b)
+}
+
+// addrRange is an inclusive range of addresses of one family.
+type addrRange struct{ first, last u128 }
+
+func prefixRange(p netip.Prefix) addrRange {
+	first := addrValue(p.Masked().Addr())
+	return addrRange{first, first.or(lowOnes(p.Addr().BitLen() - p.Bits()))}
+}
+
+// mergeRanges sorts the ranges and merges those that overlap or touch into disjoint, non-adjacent ranges.
+func mergeRanges(rs []addrRange, width int) []addrRange {
+	sort.Slice(rs, func(i, j int) bool { return rs[i].first.less(rs[j].first) })
+	var out []addrRange
+	for _, r := range rs {
+		if n := len(out); n > 0 {
+			next, overflow := out[n-1].last.inc(width)
+			if overflow || !next.less(r.first) { // r starts inside or right after the previous range
+				if out[n-1].last.less(r.last) {
+					out[n-1].last = r.last
+				}
+				continue
+			}
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// rangePrefixes decomposes one inclusive range into its unique minimal list of aligned CIDR prefixes, in order.
+func rangePrefixes(r addrRange, width int) []netip.Prefix {
+	var out []netip.Prefix
+	for s := r.first; ; {
+		k := s.trailingZeros(width)
+		for k > 0 && r.last.less(s.or(lowOnes(k))) {
+			k--
+		}
+		out = append(out, netip.PrefixFrom(valueAddr(s, width), width-k))
+		end := s.or(lowOnes(k))
+		if end == r.last {
+			return out
+		}
+		s, _ = end.inc(width) // end < r.last, so no overflow
+	}
 }
 
 func canonicalPrefix(s string) (netip.Prefix, error) {
@@ -437,11 +566,18 @@ func CycleEvidenceFromAbsence(reason string, outcome CoverageOutcome, authorized
 	return CycleEvidenceIncomplete
 }
 
+// CycleEvidenceID names one immutable piece of evidence: one observation or one coverage result, produced once. It is
+// deliberately a distinct type from a work item ID (DurableWorkItem.ID, CycleItemAttempt.ItemID): a work item is
+// reusable and is attempted again in every run, retry and revision, while an evidence ID never names more than one
+// observation. Using a work item ID as an evidence ID would collapse every run's evidence for that item into one and
+// undercount misses; the type makes that an explicit conversion instead of an accident.
+type CycleEvidenceID string
+
 // CycleFactEvidence is one piece of evidence about one fact within a cycle.
 type CycleFactEvidence struct {
 	// EvidenceID is the identity of the evidence (for example the coverage attempt's evidence reference, or the
 	// observation's identity). A write, retry or replay of the same evidence carries the same ID; it is the dedupe key.
-	EvidenceID    string
+	EvidenceID    CycleEvidenceID
 	CycleRevision string             // the cycle revision the evidence was produced under
 	RunSeq        int                // order of the run within the cycle, from 1
 	Seq           int                // order within the run (the run's classification order, C3)
@@ -477,9 +613,9 @@ func CycleFactVerdict(c Cycle, baseMissed, threshold int, evidence []CycleFactEv
 	if baseMissed < 0 || threshold < 1 || !c.State.Valid() {
 		return FactVerdict{}, fmt.Errorf("%w: counter, threshold or state", ErrCycleInvalid)
 	}
-	byID := map[string]CycleFactEvidence{}
+	byID := map[CycleEvidenceID]CycleFactEvidence{}
 	for _, e := range evidence {
-		if e.EvidenceID == "" || !validCoverageEvidence(e.EvidenceID) || e.RunSeq < 1 || e.Seq < 0 || !e.Class.Valid() {
+		if e.EvidenceID == "" || !validCoverageEvidence(string(e.EvidenceID)) || e.RunSeq < 1 || e.Seq < 0 || !e.Class.Valid() {
 			return FactVerdict{}, fmt.Errorf("%w: fact evidence", ErrCycleInvalid)
 		}
 		prev, seen := byID[e.EvidenceID]

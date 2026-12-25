@@ -7,8 +7,11 @@ All notable changes to this project are documented in this file. The format is b
 ### Added: pure ASM baseline-mode type and mode C cycle model (internal, not wired; Refs #340)
 
 - `asm/baseline_mode.go` (`BaselineMode` A/B/C, strict parse and JSON, availability gate with a typed conflict for
-  B and C) and `asm/cycle.go` (cycle states, cycle revision with canonical owned prefixes, bounds, item completion,
-  per-fact verdict with dedupe by evidence identity). No production code references them; no behaviour changes.
+  B and C) and `asm/cycle.go` (cycle states, cycle revision over the canonical effective owned-prefix set, bounds,
+  item completion, per-fact verdict with dedupe by evidence identity). The owned prefixes are canonicalized to the
+  minimal CIDR set of the addresses they cover (IPv4 and IPv6 separately), so reordering, duplicates, covered
+  prefixes and equivalent decompositions keep the cycle revision, and canonicalization never broadens the set.
+  `CycleEvidenceID` is a type distinct from work item IDs. No production code references them; no behaviour changes.
 
 ### Security: a host delete on Windows no longer selects a store directory through a path alias (Refs #558)
 
