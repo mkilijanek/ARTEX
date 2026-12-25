@@ -428,7 +428,7 @@ run still produces inventory, coverage and the diff, but no new findings. Design
 [docs/adr/0018-asm-working-mode.md](docs/adr/0018-asm-working-mode.md),
 [docs/adr/0022-deterministic-asm-core.md](docs/adr/0022-deterministic-asm-core.md),
 [docs/adr/0021-asm-partial-run-baseline.md](docs/adr/0021-asm-partial-run-baseline.md); schema (migrations 5007 and
-5012-5019), rollback and drop recipes: [docs/schema-upgrade.md](docs/schema-upgrade.md).
+5012-5026), rollback and drop recipes: [docs/schema-upgrade.md](docs/schema-upgrade.md).
 
 ### Task report export (CSV)
 
