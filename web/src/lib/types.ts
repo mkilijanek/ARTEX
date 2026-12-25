@@ -1502,10 +1502,17 @@ export interface Stats {
 // GET /api/stats tool_isolation. "inactive" only occurs in server tests; "unknown" is set by the page
 // itself when the status could not be refreshed.
 export type ToolIsolationStatus = "enforced" | "degraded" | "unavailable" | "disabled" | "inactive" | "unknown";
+// The deployment mode (#673): only multi_user is a supported multi-user deployment. admin_lab is the operator's
+// trusted single-administrator LAB (ARTEX_INSECURE_ADMIN_LAB=1); restricted refuses agent sessions with tools.
+export type ToolIsolationDeployment = "multi_user" | "admin_only" | "admin_lab" | "restricted" | "inactive";
 export interface ToolIsolation {
   status: ToolIsolationStatus;
   reason: string;
   warnings: string[];
+  // Absent from a server that predates #673.
+  deployment?: ToolIsolationDeployment;
+  multi_user_supported?: boolean;
+  lab_mode?: boolean;
 }
 
 // ---- Intercept Rules ----

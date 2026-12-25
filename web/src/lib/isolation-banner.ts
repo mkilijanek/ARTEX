@@ -53,6 +53,18 @@ export function displayedIsolation(s: IsolationState): ToolIsolation | null {
 
 export function isolationBannerText(t: ToolIsolation): { title: string; body: string } {
   const kind = isolationBannerKind(t);
+  if (kind === "unavailable" && t.deployment === "admin_lab") {
+    return {
+      title: "Trusted administrator LAB mode: not a secure multi-user deployment",
+      body: "Tool isolation is not active and the operator set ARTEX_INSECURE_ADMIN_LAB=1. Agent tools run with this server's own access, including every account's data and archives. This mode is unsupported for multi-user use: analyst accounts are read-only.",
+    };
+  }
+  if (kind === "unavailable" && t.deployment === "restricted") {
+    return {
+      title: "Tool isolation is not active: agent sessions are refused",
+      body: "Agent tools would run with this server's own access, so agent sessions that use tools are refused for every account and analyst accounts are read-only. Run the official Docker image with its default settings, or follow the tool isolation documentation.",
+    };
+  }
   if (kind === "unavailable") {
     return {
       title: "Tool isolation is not active",
@@ -71,7 +83,7 @@ export function isolationBannerText(t: ToolIsolation): { title: string; body: st
   if (kind === "degraded") {
     return {
       title: "Tool isolation is only partly active",
-      body: "Some protections could not be confirmed. Check the server log and follow the tool isolation documentation.",
+      body: "Some protections could not be confirmed, so analyst accounts are read-only until they are. Check the server log and follow the tool isolation documentation.",
     };
   }
   return {

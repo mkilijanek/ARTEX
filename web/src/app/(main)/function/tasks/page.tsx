@@ -302,7 +302,8 @@ function compareTasks(left: Task, right: Task, field: TaskSortField, direction: 
 export default function TasksPage() {
   const currentRole = useCurrentUser().role;
   const [activeTab, setActiveTab] = React.useState("current");
-  // Archive metadata, restore and delete are administrator-only (#673); an analyst may still archive a task.
+  // Archiving a task, archive metadata, restore and delete are administrator-only (#673): the server refuses them for an
+  // analyst, and the page does not offer them.
   const isAdmin = currentRole === "admin";
   const [tasks, setTasks] = React.useState<Task[]>([]);
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
@@ -600,7 +601,7 @@ export default function TasksPage() {
       try {
         await api.archiveTask(task.id);
         toast.success(`Task #${task.id} queued for archiving`);
-        if (isAdmin) setActiveTab("archived");
+        setActiveTab("archived");
         lastRef.current = "";
         load();
       } catch (error) {
@@ -608,7 +609,7 @@ export default function TasksPage() {
         throw error;
       }
     },
-    [isAdmin, load],
+    [load],
   );
 
   // deleteTasks deletes the selected tasks one by one: the backend has no batch endpoint, and each delete cascades into cleaning assets/traffic/files,
@@ -699,10 +700,10 @@ export default function TasksPage() {
       );
     }
     setSelectedIds(new Set());
-    if (isAdmin) setActiveTab("archived");
+    setActiveTab("archived");
     lastRef.current = "";
     load();
-  }, [archivableTaskIDs, isAdmin, load]);
+  }, [archivableTaskIDs, load]);
 
   const controlSelectedTasks = React.useCallback(
     async (action: "pause" | "resume", ids: string[]) => {
@@ -876,7 +877,7 @@ export default function TasksPage() {
                       Resume {resumableTaskIDs.length}
                     </Button>
                   )}
-                  {archivableTaskIDs.length > 0 && (
+                  {isAdmin && archivableTaskIDs.length > 0 && (
                     <ArchiveConfirmDialog
                       count={archivableTaskIDs.length}
                       onConfirm={archiveSelectedTasks}
@@ -989,7 +990,7 @@ export default function TasksPage() {
                       onControl={controlTask}
                       onRename={renameTask}
                       onTogglePinned={toggleTaskPinned}
-                      onArchive={queueTaskArchive}
+                      onArchive={isAdmin ? queueTaskArchive : undefined}
                       selected={selectedIds.has(task.id)}
                       onSelectedChange={toggleSelected}
                     />
@@ -1176,7 +1177,7 @@ const TaskRow = React.memo(function TaskRow({
   onControl: (id: string, action: "pause" | "resume") => Promise<void>;
   onRename: (task: Task, name: string) => Promise<void>;
   onTogglePinned: (task: Task) => Promise<void>;
-  onArchive: (task: Task) => Promise<void>;
+  onArchive?: (task: Task) => Promise<void>; // absent for an analyst (#673)
   selected: boolean;
   onSelectedChange: (id: string, checked: boolean) => void;
 }) {
@@ -1292,7 +1293,7 @@ const TaskRow = React.memo(function TaskRow({
           </Button>
           <TaskControlButton task={task} onControl={onControl} />
           <TaskPinAction task={task} onTogglePinned={onTogglePinned} />
-          <TaskArchiveAction task={task} onArchive={onArchive} />
+          {onArchive ? <TaskArchiveAction task={task} onArchive={onArchive} /> : null}
           <DeleteTaskDialog task={task} onDelete={onDelete} />
         </div>
       </TableCell>

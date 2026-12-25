@@ -81,3 +81,18 @@ test("two failures before any status was known also show the notice, and a succe
   s = nextIsolationState(s, { ok: true, isolation: undefined });
   assert.equal(isolationBannerKind(displayedIsolation(s)), "none");
 });
+
+test("the LAB mode and the restricted mode say what they are (#673)", () => {
+  const lab = isolationBannerText({
+    ...t("unavailable"),
+    deployment: "admin_lab",
+    lab_mode: true,
+    multi_user_supported: false,
+  });
+  assert.match(lab.title, /not a secure multi-user deployment/);
+  assert.match(lab.body, /unsupported for multi-user/);
+  assert.equal(isolationBannerKind({ ...t("disabled"), deployment: "admin_lab" }), "unavailable");
+  const restricted = isolationBannerText({ ...t("disabled"), deployment: "restricted" });
+  assert.match(restricted.title, /agent sessions are refused/);
+  assert.match(isolationBannerText(t("degraded")).body, /analyst accounts are read-only/);
+});
