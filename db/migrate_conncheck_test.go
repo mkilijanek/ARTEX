@@ -321,3 +321,58 @@ AND database = (SELECT oid FROM pg_database WHERE datname = $2) AND ((classid::b
 		t.Errorf("schema_migrations after the restart = %v, want [1 2 3 5000]", got)
 	}
 }
+
+// A reset that fails discards the connection instead of returning it to the pool: its backend is gone and the next
+// checkout is a new session with the default. A session stuck in an aborted transaction makes the reset fail (25P02).
+func TestMigrationConnCheckFailedResetDiscardsConnection(t *testing.T) {
+	logs := dbtest.CaptureLog(t)
+	tmp := migrationTemp(t, "ccci_reset")
+	pool, err := sql.Open("pgx", tmp.DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	pool.SetMaxOpenConns(1)
+	ctx := context.Background()
+	conn, err := pool.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pid int
+	if err := conn.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	release := withMigrationConnCheck(ctx, conn)
+	for _, q := range []string{`BEGIN`, `SELECT 1/0`} {
+		_, _ = conn.ExecContext(ctx, q)
+	}
+	release()
+	if !strings.Contains(logs(), "reset failed (SQLSTATE 25P02") {
+		t.Errorf("log lacks the failed reset:\n%s", logs())
+	}
+	var nextPid int
+	var v string
+	if err := pool.QueryRowContext(ctx, `SELECT pg_backend_pid(), current_setting('client_connection_check_interval')`).Scan(&nextPid, &v); err != nil {
+		t.Fatal(err)
+	}
+	if nextPid == pid {
+		t.Errorf("the connection whose reset failed went back to the pool (backend %d reused)", pid)
+	}
+	if v != "0" {
+		t.Errorf("next pooled session: client_connection_check_interval = %q, want 0", v)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var n int
+		if err := pool.QueryRowContext(ctx, `SELECT count(*) FROM pg_stat_activity WHERE pid = $1`, pid).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("backend %d of the discarded connection is still alive", pid)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
