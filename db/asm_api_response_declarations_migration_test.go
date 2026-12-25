@@ -137,12 +137,12 @@ func TestMigrationAPIResponseDeclarationsOlderBinaryRefusesUnlessAllowed(t *test
 		t.Fatal(err)
 	}
 	rows := responseRows(t, d)
-	older := migrationSet(t, fstest.MapFS{responseDeclarationsMigration: nil, candidatesMigration: nil})
+	older := migrationSet(t, fstest.MapFS{responseDeclarationsMigration: nil, candidatesMigration: nil, listedMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5024", responseDeclarationsMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5025")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5026")
 	startMigrated(t, tmp, older)
 	requireEmbeddedLedger(t, readLedger(t, tmp.Conn(t)))
 	if got := responseRows(t, d); strings.Join(got, "\n") != strings.Join(rows, "\n") {
@@ -257,7 +257,7 @@ func TestMigrationAPIResponseDeclarationsDropRecipeIsGuardedAndReversible(t *tes
 // version), and none of its operations gets a set: their responses are unknown, never reconstructed.
 func TestMigrationAPIResponseDeclarationsUpgradeKeepsRevisions(t *testing.T) {
 	tmp := migrationTemp(t, "respdeclupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{responseDeclarationsMigration: nil, candidatesMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{responseDeclarationsMigration: nil, candidatesMigration: nil, listedMigration: nil}))
 	d := openWithoutMigrating(t, tmp)
 	ctx := context.Background()
 	sid := apiTestSchedule(t, d, "upg")
