@@ -547,6 +547,21 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 		tc.scopeHash = sh
 	}
 
+	// A worker adopted by Recover may be stopped (runner or host restart): start it, and
+	// recreate it in this call if it cannot be started (issue 621). A running one answers 304.
+	if tc.workerID != "" {
+		if err := b.startContainer(ctx, tc.workerID); err != nil {
+			log.Printf("[runner] start worker %s of task %s: %v; recreating it", tc.workerID, taskID, err)
+			cctx, cancel := cleanupContext(ctx)
+			rerr := b.removeContainer(cctx, tc.workerID)
+			cancel()
+			if rerr != nil {
+				return nil, fmt.Errorf("worker of task %s cannot be started (%v) or removed: %w", taskID, err, rerr)
+			}
+			b.clearWorkerID(tc, tc.workerID)
+		}
+	}
+
 	// Create worker container strictly matching CONTRACT.md §4.
 	if tc.workerID == "" {
 		b.removeContainer(ctx, workerName)
