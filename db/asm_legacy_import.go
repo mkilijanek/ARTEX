@@ -25,10 +25,18 @@ import (
 //     under the schedule's inventory lock, after re-reading it under that lock: concurrent starts serialize, and a
 //     schedule with a marker is a no-op. A failure (a database error, an artifact that is not valid assets.json) rolls
 //     the whole schedule back, leaves no marker and no imported row, and the next start tries again.
+//   - An incomplete or corrupt artifact refuses the import (owner decision of 2026-12-25 on #386, option B). A legacy
+//     run the import reads whose assets.json was cut at its cap (asm_run_artifacts.truncated) fails the schedule with
+//     ErrASMLegacyArtifactTruncated, and one that is not a valid assets.json with ErrASMLegacyArtifactInvalid; both
+//     wrap ErrASMLegacyImportRefused and name the run. Like any failure the refusal rolls the schedule back: no marker,
+//     no imported row, no change to the runs, their artifacts or the baseline, and every start refuses again (with the
+//     same reason) until the artifact is replaced. It is not a documented limit: the bounds below, a candidate or a fact
+//     the inventory does not accept are counted and imported as before.
 //   - Only legacy runs. A run with a coverage marker (asm_run_coverage_totals) or with an observation of any other
 //     source was written by the durable path (#381, #384) and is skipped; so is a run that has not ended (queued,
-//     running: recovery finalizes it first) and a run without an assets.json (a skipped run). A truncated artifact is
-//     not JSON that can be trusted to be whole and is skipped. Every skip is counted in the report, by reason.
+//     running: recovery finalizes it first) and a run without an assets.json (a skipped run). Every skip is counted in
+//     the report, by reason. A truncated artifact of a run skipped for one of these reasons, or of a run past MaxRuns or
+//     the MaxObservations stop (never read), does not refuse the import.
 //   - Nothing manufactured (ADR 0022 C7). An entry of a run's assets.json is an observation of that run only when the
 //     run's diff stamped it: missed_runs 0 and last_seen not before the run's start (a carried-over baseline entry keeps
 //     an older last_seen and is not imported for this run; it is imported from the run that saw it). observed_at is
@@ -50,6 +58,15 @@ import (
 // ASMLegacyImportSource is the source of every imported observation.
 const ASMLegacyImportSource = "legacy_import"
 
+// The refusals of the import of a schedule (#386 option B): the schedule is not imported, gets no marker and is
+// refused again at every start until the artifact is replaced. The error names the schedule, the run and the reason
+// (artifact_truncated, artifact_invalid).
+var (
+	ErrASMLegacyImportRefused     = errors.New("asm legacy import refused")
+	ErrASMLegacyArtifactTruncated = fmt.Errorf("%w: reason=artifact_truncated: the assets.json was cut at its cap and is incomplete", ErrASMLegacyImportRefused)
+	ErrASMLegacyArtifactInvalid   = fmt.Errorf("%w: reason=artifact_invalid: the assets.json is not a valid artifact", ErrASMLegacyImportRefused)
+)
+
 // ASMLegacyImportLimits bounds the import of one schedule.
 type ASMLegacyImportLimits struct {
 	MaxRuns         int
@@ -67,7 +84,7 @@ type ASMLegacyImportCounts struct {
 	RunsDurable         int `json:"runs_durable"`          // written by the durable path: not legacy
 	RunsUnfinished      int `json:"runs_unfinished"`       // queued or running
 	RunsWithoutArtifact int `json:"runs_without_artifact"` // no assets.json (a skipped run)
-	RunsTruncated       int `json:"runs_truncated"`        // assets.json cut at its cap
+	RunsTruncated       int `json:"runs_truncated"`        // markers of v0.8.9m only: a truncated artifact now refuses the import
 	RunsOverCap         int `json:"runs_over_cap"`
 	AssetsImported      int `json:"assets_imported"`
 	AssetsCarriedOver   int `json:"assets_carried_over"` // in the artifact, not observed by that run
@@ -111,6 +128,7 @@ type asmLegacyRun struct {
 	id           int64
 	started      time.Time
 	sha256       string
+	truncated    bool // its assets.json was cut at its cap
 	imported     bool
 	observations int
 }
@@ -170,9 +188,14 @@ func (d *DB) ImportASMLegacyHistory(ctx context.Context, scheduleID int64, lim A
 		if err = tx.QueryRowContext(ctx, `SELECT content FROM asm_run_artifacts WHERE run_id = $1 AND name = 'assets.json'`, r.id).Scan(&content); err != nil {
 			return rep, err
 		}
+		// A cut artifact is refused even when the cut happens to leave valid JSON: it is not the whole run.
+		if r.truncated {
+			err = fmt.Errorf("asm legacy import: schedule %d run %d: %w", scheduleID, r.id, ErrASMLegacyArtifactTruncated)
+			return rep, err
+		}
 		snap, perr := asm.ParseSnapshot(content, nil)
 		if perr != nil {
-			err = fmt.Errorf("asm legacy import: schedule %d run %d: %w", scheduleID, r.id, perr)
+			err = fmt.Errorf("asm legacy import: schedule %d run %d: %w: %w", scheduleID, r.id, ErrASMLegacyArtifactInvalid, perr)
 			return rep, err
 		}
 		// The run's own counters are added only when the run is imported, so a run over the cap is counted once.
@@ -259,10 +282,8 @@ WHERE r.schedule_id = $1 ORDER BY r.id DESC`, scheduleID, ASMLegacyImportSource)
 			c.RunsUnfinished++
 		case !sum.Valid:
 			c.RunsWithoutArtifact++
-		case truncated:
-			c.RunsTruncated++
 		default:
-			r.sha256, r.started = sum.String, r.started.UTC()
+			r.sha256, r.started, r.truncated = sum.String, r.started.UTC(), truncated
 			out = append(out, r)
 		}
 	}

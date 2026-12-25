@@ -4,6 +4,21 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed: a truncated legacy `assets.json` refuses the legacy history import (Refs #386)
+
+- The one-time legacy ASM history import (`db.ImportASMLegacyHistory`, migration 5020) used to skip a legacy run whose
+  `assets.json` was cut at its cap and count it in `runs_truncated`, and import the rest of the schedule. Following the
+  owner decision of 2026-12-25 on #386 (option B), such an artifact now refuses the import of its schedule
+  (`db.ErrASMLegacyArtifactTruncated`, `reason=artifact_truncated`), like an artifact that is not valid `assets.json`
+  (`db.ErrASMLegacyArtifactInvalid`, `reason=artifact_invalid`). The schedule is rolled back as a whole: no imported
+  row, no marker, the runs, artifacts and baseline are untouched, and the log line names the schedule, the run and the
+  reason. Every start refuses it again until the artifact is replaced; the other schedules are imported as before.
+- Documented bounds are not refusals: runs, assets and observations over the import bounds, candidates and single
+  facts the inventory does not accept (for example a family of more than 32 addresses) are still counted and imported,
+  and a truncated artifact of a run the import does not read (durable, unfinished, past a bound) does not refuse it.
+- No migration. Schedules already imported by v0.8.9m keep their markers (their `runs_truncated` may be non-zero) and
+  are not imported again.
+
 ### Fixed: sandbox-required WebFetch and http tool reach in-scope domain targets again (Refs #658)
 
 - With `ARTEX_SANDBOX=required` (the default), the sandbox scope dialer passed the address it pinned to `TargetGuard`, which keyed its checked set by host name. Every directly dialled in-scope **domain** was therefore refused with `TARGET_POLICY_UNAVAILABLE` (the http tool showed `request failed: other`). Only IP literals worked. The guard now looks up the name the sandbox dialer pinned, and dials the sandbox's address only if it also checked that address for the same name and port. Both checks still apply, and a disagreement between them is refused. A proxy configured by name now matches as well. Unchanged: with capture on, required mode refuses the loopback recording proxy (#647).

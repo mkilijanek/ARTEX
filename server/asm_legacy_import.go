@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"log"
 	"sync/atomic"
 	"time"
@@ -15,7 +16,8 @@ import (
 // It runs at every start for the schedules that have no import marker yet: after an upgrade that is every schedule, and
 // later only a schedule created since the previous start (whose runs are all durable, so its import writes its marker
 // and nothing else). Each schedule is one transaction: a schedule that fails is logged, left without a marker and
-// retried at the next start; the others go on. A schedule not reached before asmLegacyImportBudget is left for the next
+// retried at the next start; the others go on. A schedule whose import is refused (a truncated or invalid legacy
+// assets.json, db.ErrASMLegacyImportRefused) is a failure of that kind, logged with the run and the reason. A schedule not reached before asmLegacyImportBudget is left for the next
 // start too. The import skips every run the durable path wrote, so it may run while the scheduler starts runs, but it
 // holds the schedule's inventory lock for its whole transaction (up to about a minute at the default bound of 20000
 // observations): a live observation write of the same schedule waits for it, and one that waits longer than
@@ -67,6 +69,11 @@ func (s *Server) asmImportLegacySchedules(ctx context.Context, lim db.ASMLegacyI
 		}
 		rep, err := s.m.pg.ImportASMLegacyHistory(ctx, id, lim)
 		switch {
+		case errors.Is(err, db.ErrASMLegacyImportRefused):
+			// A truncated or invalid artifact (#386 option B): nothing of the schedule is imported or changed, and the
+			// refusal repeats at every start until the artifact is replaced. The error names the run and the reason.
+			res.Failed[id] = err
+			log.Printf("[asm] legacy import: schedule=%d refused, nothing imported, refused again at the next start until the artifact is replaced: %v", id, err)
 		case err != nil:
 			res.Failed[id] = err
 			log.Printf("[asm] legacy import: schedule=%d not imported, retried at the next start: %v", id, err)

@@ -924,10 +924,24 @@ source run of its imported observations, the sha256 of the `assets.json` that wa
 - **The import (`db.ImportASMLegacyHistory`, started by the server at every start for the schedules without a marker).**
   - *Once per schedule.* One transaction per schedule, under the schedule's inventory lock: the marker is re-read under the
     lock and written with the imported rows, so concurrent starts import a schedule once and a schedule with a marker is a
-    no-op. A failure (a database error, an `assets.json` that does not parse) rolls the schedule back, leaves no marker and
-    no imported row, is logged, and is retried at the next start; the other schedules go on.
+    no-op. A failure (a database error, a refused artifact) rolls the schedule back, leaves no marker and no imported
+    row, is logged, and is retried at the next start; the other schedules go on.
+  - *Refused artifacts (owner decision of 2026-12-25 on #386, option B).* A legacy run the import reads whose
+    `assets.json` was cut at its cap (`asm_run_artifacts.truncated`) refuses the import of its schedule with
+    `db.ErrASMLegacyArtifactTruncated` (`reason=artifact_truncated`), and one that is not a valid `assets.json` with
+    `db.ErrASMLegacyArtifactInvalid` (`reason=artifact_invalid`). The log line names the schedule, the run and the
+    reason: `[asm] legacy import: schedule=<id> refused, ... run <run id>: asm legacy import refused: reason=...`.
+    Nothing of the schedule is imported, no marker is written, the runs, their artifacts and the baseline are not
+    touched, and every start refuses it again until the artifact is replaced (for example from the pre-upgrade backup);
+    the next start then imports it once. A schedule stays pending while it is refused (`SELECT s.id FROM asm_schedules s
+    WHERE NOT EXISTS (SELECT 1 FROM asm_legacy_imports i WHERE i.schedule_id = s.id)`). A refusal is not one of the
+    documented bounds below: those, candidates and single facts the inventory does not accept are counted, and the
+    schedule is imported. A truncated artifact of a run the import does not read (a durable or unfinished run, a run past
+    the run bound or the observation stop) does not refuse it. v0.8.9m skipped a truncated artifact and counted it in
+    `runs_truncated`; a schedule it already imported keeps its marker and is not imported again, and this release never
+    counts a truncated run.
   - *Legacy runs only.* Runs with a coverage marker or with an observation of another source (the durable path), runs
-    that have not ended, runs without an `assets.json` and truncated artifacts are skipped and counted.
+    that have not ended and runs without an `assets.json` are skipped and counted.
   - *Nothing manufactured.* An entry is an observation of its run only when the run's diff stamped it (`missed_runs` 0
     and `last_seen` not before the run's start); `observed_at` is that `last_seen`; the asset's `first_seen` is lowered to
     the artifact's `first_seen`. Every imported observation has source `legacy_import` and an empty evidence reference.
