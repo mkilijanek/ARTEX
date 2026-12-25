@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
-	"strconv"
 	"time"
 
 	"github.com/mkilijanek/artex/asm"
@@ -319,8 +318,8 @@ func asmHTTPObservation(asset db.ASMAssetInput, ip netip.Addr, base *url.URL, ro
 		port = 80
 	}
 	if p := base.Port(); p != "" {
-		n, err := strconv.Atoi(p)
-		if err != nil {
+		n, ok := asmParsePort(p)
+		if !ok {
 			return nil
 		}
 		port = n

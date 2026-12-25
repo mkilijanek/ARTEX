@@ -52,7 +52,9 @@ func (b *asmRunBuf) noteEndpointScan(ip netip.Addr, ports map[int]bool) {
 		b.lastScan = map[string]bool{}
 	}
 	for p, open := range ports {
-		b.lastScan[asmScanKey(ip, p, "tcp")] = open
+		if k, ok := asmScanKey(ip, p, "tcp"); ok {
+			b.lastScan[k] = open
+		}
 	}
 }
 
@@ -80,7 +82,10 @@ func (b *asmRunBuf) divergedLocked(open []asmOpenEndpoint) []string {
 	}
 	seen := map[string]bool{}
 	for _, e := range open {
-		k := asmScanKey(e.ip, e.port, e.proto)
+		k, ok := asmScanKey(e.ip, e.port, e.proto)
+		if !ok {
+			continue
+		}
 		if isOpen, scanned := b.lastScan[k]; !scanned || isOpen || seen[e.asset+" "+k] {
 			continue
 		}

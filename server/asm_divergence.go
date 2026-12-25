@@ -66,9 +66,14 @@ type asmOpenEndpoint struct {
 	proto string
 }
 
-// asmScanKey is the key of an address and port in the run's last-scan record (asmRunBuf.noteEndpointScan).
-func asmScanKey(ip netip.Addr, port int, proto string) string {
-	return netip.AddrPortFrom(ip.Unmap(), uint16(port)).String() + "/" + proto
+// asmScanKey is the key of an address and port in the run's last-scan record (asmRunBuf.noteEndpointScan). A port
+// outside 1..65535 has no key (ok false): it is never recorded as scanned and never compared, so malformed input earns
+// no closure and raises no divergence.
+func asmScanKey(ip netip.Addr, port int, proto string) (string, bool) {
+	if port < 1 || port > 65535 {
+		return "", false
+	}
+	return netip.AddrPortFrom(ip.Unmap(), uint16(port)).String() + "/" + proto, true
 }
 
 // asmDivEndpoint names an observation's endpoint in a divergence key: the scheme when the endpoint has one, the
@@ -77,7 +82,10 @@ func asmDivEndpoint(e *db.ASMEndpointInput) string {
 	if e == nil {
 		return ""
 	}
-	k := asmScanKey(e.IP, e.Port, asmPortProto(asm.Port{Proto: e.Transport}))
+	k, ok := asmScanKey(e.IP, e.Port, asmPortProto(asm.Port{Proto: e.Transport}))
+	if !ok {
+		return ""
+	}
 	if e.Scheme != "" {
 		k = e.Scheme + " " + k
 	}
