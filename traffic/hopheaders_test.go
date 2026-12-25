@@ -6,7 +6,6 @@ import (
 	"crypto/sha1" //nolint:gosec // RFC 6455 Sec-WebSocket-Accept is defined over SHA-1
 	"crypto/tls"
 	"crypto/x509"
-	"database/sql"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -514,12 +513,17 @@ func TestReadPathsSanitizeStoredHeads(t *testing.T) {
 	}
 	assertHeadClean(t, "imported req_head", stored)
 	if fresh.fts {
-		var n int
-		if err := fresh.DB().QueryRow(`SELECT COUNT(*) FROM ex_fts WHERE content LIKE ?`, "%"+synthProxyCred+"%").Scan(&n); err != nil && err != sql.ErrNoRows {
+		// ex_fts is contentless (content=''), so its content column reads back
+		// NULL and a LIKE over it can never match: ask the index itself.
+		hits, err := fresh.query("", "", synthProxyCred, 0, 10)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if n != 0 {
-			t.Fatalf("imported full-text index holds the proxy credential in %d rows", n)
+		if len(hits) != 0 {
+			t.Fatalf("imported full-text index holds the proxy credential in %d rows", len(hits))
+		}
+		if hits, err := fresh.query("", "", "synthetic-end-to-end-token", 0, 10); err != nil || len(hits) != 1 {
+			t.Fatalf("positive control: full-text search for the end-to-end token: rows=%d err=%v, want 1", len(hits), err)
 		}
 	}
 }
