@@ -5,9 +5,15 @@ description: "Invoke this skill when a hunt task needs breadth-first recon on an
 
 # bbot-recon: recursive recon under program-policy gates
 
+**Runtime profile**: bbot is in the panel image only. With the sandbox on
+(`ARTEX_SANDBOX=required`, the default) commands run in the worker image, which
+has no bbot: `command -v bbot` fails there, so record bbot as unavailable for the
+task and use the worker's tools (curl, dig, nmap, python3) instead. Do not try to
+install it. See docs/SANDBOX.md, "Tool profiles".
+
 bbot (blacklanternsecurity/bbot, AGPL-3.0 like ARTEX, pinned v3.0.2 at
 `/usr/local/bin/bbot`, venv `/opt/bbot`, module dependencies preinstalled in
-the image) chains every discovery into an event graph and emits structured
+the panel image) chains every discovery into an event graph and emits structured
 JSON. Use it for breadth. Keep the single-purpose tools (httpx,
 katana, ffuf, nuclei) when you need exact control over individual requests or
 a single host.

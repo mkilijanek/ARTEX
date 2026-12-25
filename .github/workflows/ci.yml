@@ -149,7 +149,7 @@ jobs:
       # shellcheck is preinstalled on the ubuntu runners. -S warning: the scripts
       # currently have only info-level notes (intentional A && B || C chains in
       # update.sh, an unquoted glob in backup.sh's prune), so fail on warnings.
-      - run: shellcheck -S warning install.sh update.sh start.sh scripts/backup.sh scripts/upgrade-gate.sh scripts/sigma-compiler-gate.sh
+      - run: shellcheck -S warning install.sh update.sh start.sh scripts/backup.sh scripts/upgrade-gate.sh scripts/sigma-compiler-gate.sh docker/profiles/check-profile.sh docker/profiles/run-check.sh
 
   web:
     runs-on: ubuntu-latest
@@ -239,3 +239,33 @@ jobs:
           if [ "$size" -gt "$SIZE_BUDGET_BYTES" ]; then
             echo "::warning::artex-signal is $((size / 1048576)) MiB, over the $((SIZE_BUDGET_BYTES / 1048576)) MiB budget"
           fi
+
+  # The worker image against its declared tool profile (issue 575): built from this commit, checked as
+  # uid 30002 with the confinement the runner gives a worker container, no network. Fails on a missing
+  # supported tool, on an excluded tool that is present, and on any skipped row.
+  worker-profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the worker image
+        run: docker build -f Dockerfile.worker -t artex-worker:ci .
+      - name: Check the worker profile
+        run: |
+          set -euo pipefail
+          rc=0
+          docker/profiles/run-check.sh worker artex-worker:ci > worker-profile.txt 2>&1 || rc=$?
+          cat worker-profile.txt
+          [ "$rc" -eq 0 ] || { echo "::error::the worker image does not match docker/profiles/worker.manifest (exit $rc)"; exit 1; }
+          grep -qE '^check-profile: [0-9]+ passed, 0 failed, 0 skipped \(profile worker\)$' worker-profile.txt \
+            || { echo "::error::the worker check reported failed or skipped rows, or no result line"; exit 1; }
+          size=$(docker image inspect -f '{{.Size}}' artex-worker:ci)
+          {
+            echo "## Worker profile"
+            echo
+            echo "$(tail -n1 worker-profile.txt); image $(docker image inspect -f '{{.Id}}' artex-worker:ci), $size bytes ($((size / 1048576)) MiB)"
+          } >> "$GITHUB_STEP_SUMMARY"

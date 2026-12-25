@@ -1,0 +1,120 @@
+# Tool profile of the panel image (Dockerfile): what agent commands find in ARTEX_SANDBOX=off mode, as the tool
+# account artex-tool (uid 30002) after the server drops every capability. Checked by check-profile.sh in the
+# built image (see docs/SANDBOX.md, "Tool profiles"). One entry per line: <class> <kind> <name> [probe args].
+# Classes and kinds are described in check-profile.sh.
+
+# ---- supported programs: base tools
+supported cmd bash --version
+supported cmd curl --version
+supported cmd wget --version
+supported cmd dig -v
+supported cmd nslookup -version
+supported cmd git --version
+supported cmd ping -c1 -W5 127.0.0.1
+supported cmd jq --version
+supported cmd nc -h
+supported cmd nmap --version
+supported cmd whois --version
+supported cmd telnet --version
+supported cmd perl -v
+supported cmd python3 -V
+supported cmd ps --version
+supported cmd pgrep --version
+supported cmd rg --version
+supported cmd vim --version
+supported cmd unzip -v
+supported cmd file --version
+supported cmd openssl version
+supported cmd base64 --version
+supported cmd sha256sum --version
+supported cmd od --version
+supported cmd timeout --version
+supported cmd tar --version
+supported cmd gzip --version
+supported cmd awk -W version
+supported cmd sed --version
+supported cmd grep --version
+
+# ---- supported programs: Node and the browser tools (Playwright MCP is checked by docker/base/check-tools.sh)
+supported cmd node --version
+supported cmd npm --version
+supported cmd npx --version
+supported cmd playwright --version
+supported cmd playwright-cli --help
+
+# ---- supported programs: recon toolbox
+supported cmd bbot --version
+supported cmd nuclei -version
+supported cmd httpx -version
+supported cmd katana -version
+supported cmd vulnx --help
+supported cmd ffuf -V
+supported cmd dalfox --version
+supported cmd sqlmap --version
+
+# ---- installed for another component, not offered to agents
+# pip belongs to the image Python; bbot has its own venv (/opt/bbot) that the image python3 does not see.
+# java is a runtime that bbot's dependency install brings in; there is no JDK (no javac, javap).
+present cmd pip
+present cmd pip3
+present py pip
+present cmd java
+
+# ---- python3 (3.12, the image Python): the standard library only
+supported py json
+supported py ssl
+supported py hashlib
+supported py sqlite3
+supported py urllib.request
+supported py http.client
+supported py asyncio
+supported py socket
+supported py zlib
+supported py base64
+
+# ---- excluded
+excluded cmd subfinder
+
+# ---- unavailable: Node module resolution of Playwright (issue 572); the CLI and MCP work, require() does not
+unavailable node playwright
+unavailable node playwright-core
+unavailable py playwright
+
+# ---- unavailable: utilities reported missing in issue 573 (no profile decision yet)
+unavailable cmd ssh
+unavailable cmd zip
+unavailable cmd xxd
+unavailable cmd bc
+unavailable cmd column
+unavailable cmd ss
+unavailable cmd ip
+unavailable cmd getfacl
+unavailable cmd tesseract
+unavailable cmd javac
+unavailable cmd javap
+
+# ---- unavailable: third-party Python libraries reported missing in issue 574 (no profile decision yet)
+unavailable py requests
+unavailable py httpx
+unavailable py aiohttp
+unavailable py websockets
+unavailable py websocket
+unavailable py socks
+unavailable py bs4
+unavailable py lxml
+unavailable py dns
+unavailable py jwt
+unavailable py Crypto
+unavailable py cryptography
+unavailable py PIL
+unavailable py yaml
+unavailable py brotli
+unavailable py paramiko
+unavailable py six
+unavailable py gmpy2
+unavailable py pyzbar
+
+# ---- prohibited: no privilege elevation in any profile
+prohibited cmd sudo
+prohibited cmd doas
+prohibited cmd pkexec

@@ -53,11 +53,55 @@ in `required` mode (the default) agent commands run in the worker, in `off` mode
 
 | Tool | Panel image (`Dockerfile`) | Worker image (`Dockerfile.worker`) |
 |---|---|---|
-| bash, ca-certificates, curl, dig/nslookup (`dnsutils`), git, ping, jq, netcat, nmap, python3, perl, ssh client, ps | yes | yes |
-| ripgrep, wget, vim, unzip, whois, telnet, Node.js and npm | yes | no |
+| bash, ca-certificates, curl, dig/nslookup (`dnsutils`), git, ping, jq, netcat, nmap, python3, perl, openssl, ps | yes | yes |
+| ssh client | no | yes |
+| ripgrep, wget, vim, unzip, file, whois, telnet, Node.js and npm | yes | no |
 | nuclei, httpx, katana, vulnx, ffuf, dalfox (pinned release binaries), sqlmap | yes | no |
-| bbot (venv `/opt/bbot`) with its preinstalled module tools, Playwright and Chromium | yes | no |
+| bbot (venv `/opt/bbot`) with its preinstalled module tools, Playwright CLI and MCP, Chromium | yes | no |
+| `require('playwright')` from a Node script | no (#572) | no |
+| python3 | 3.12, standard library only | 3.11 (Debian), standard library only |
+| pip | installed, not for agents | no |
+| xxd, bc, column, ss, ip, getfacl, zip, tesseract, javac/javap (#573) | no | no |
+| third-party Python libraries: requests, httpx, aiohttp, websockets, PySocks, bs4, lxml, dnspython, PyJWT, pycryptodome, cryptography, Pillow, PyYAML, brotli, paramiko (#574) | no | no |
+| sudo | no | no |
 | subfinder | no | no |
+
+Before #575 the worker's ping was present but could not run: it carried the file capability `cap_net_raw+ep`, and
+under `--cap-drop ALL` the kernel refuses to execute such a file (EPERM). The worker image now drops the capability,
+as the panel image does, and ping uses ICMP datagram sockets.
+
+In the worker, outbound traffic leaves only through the task's egress proxy (`HTTP_PROXY`, `HTTPS_PROXY`,
+`ALL_PROXY`). Tools that connect directly (ping, nmap, nc, dig against an outside resolver) work inside the task
+network only. In `required` mode the Bash tool's prompt states this profile, so the model does not reach for Node,
+pip or the panel's tools there.
+
+#### Checking a profile
+
+`docker/profiles/<profile>.manifest` declares each profile, one entry per line, in five classes:
+
+| Class | Meaning | Check |
+|---|---|---|
+| `supported` | offered to agents | present, and its probe succeeds |
+| `present` | installed for another component, not offered to agents | present |
+| `excluded` | not in the profile, by decision | absent |
+| `unavailable` | not in the profile, requested in an issue, no decision yet | absent |
+| `prohibited` | never available (privilege elevation) | absent |
+
+`docker/profiles/run-check.sh` runs `check-profile.sh` in a built image as uid 30002, with the environment the server
+builds for an agent command and the confinement of the profile (the worker container's flags, `--network none`).
+It prints a versioned record (`artex-profile-inventory v1`: image id, identity, Python and Node versions, the fixed
+path variables) and one PASS/FAIL row per entry, and fails on any FAIL. The record grants nothing: what an agent may
+call is decided in code (`agent/capability.go`).
+
+```bash
+docker build -f Dockerfile.worker -t artex-worker:check .
+docker/profiles/run-check.sh worker artex-worker:check
+docker build -t artex:check .
+docker/profiles/run-check.sh panel artex:check
+```
+
+CI (`worker-profile` in `.github/workflows/ci.yml`) builds and checks the worker on every pull request. The panel
+image takes tens of minutes to build and is checked by hand.
 
 The worker stays minimal on purpose. A skill or prompt that names a tool from the panel column cannot run it in
 a `required`-mode task. subfinder is shipped in neither image: the only release (v2.17.0) carries known advisories
