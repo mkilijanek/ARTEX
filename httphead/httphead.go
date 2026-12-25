@@ -65,3 +65,42 @@ func SanitizeRequestHead(head string) string {
 	}
 	return b.String()
 }
+
+// SanitizeStoredHead is SanitizeRequestHead for a head read back from a
+// database column (traffic req_head, a finding evidence snapshot). Such a head
+// has no body of its own, yet before #656 a browser-extension header value
+// holding a blank line could end it early, so that a Proxy-Authorization line
+// after the blank line passed SanitizeRequestHead as "legacy body". This
+// variant also drops every line after the first blank line whose name is one
+// of HopHeaders. A head imported from a legacy archive can carry a body there;
+// a body line shaped like a hop-by-hop header is dropped with it, which is the
+// conservative choice. It is idempotent too.
+func SanitizeStoredHead(head string) string {
+	head = SanitizeRequestHead(head)
+	lines := strings.SplitAfter(head, "\n")
+	end := len(lines)
+	for i := 1; i < len(lines); i++ {
+		if strings.TrimRight(lines[i], "\r\n") == "" {
+			end = i
+			break
+		}
+	}
+	if end == len(lines) {
+		return head
+	}
+	drop := map[string]bool{}
+	for _, k := range HopHeaders {
+		drop[strings.ToLower(k)] = true
+	}
+	var b strings.Builder
+	b.Grow(len(head))
+	for i, line := range lines {
+		if i > end {
+			if name, _, ok := strings.Cut(line, ":"); ok && drop[strings.ToLower(strings.TrimSpace(name))] {
+				continue
+			}
+		}
+		b.WriteString(line)
+	}
+	return b.String()
+}

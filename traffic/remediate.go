@@ -39,13 +39,19 @@ import (
 // An index entry for such a row, should one exist, is rebuilt from the
 // filtered file.
 const (
-	// headsRemediated is user_version once every stored head and index entry
-	// has been rewritten. Search is served from then on.
-	headsRemediated = 1
-	// indexPurged is user_version once the index has also been merged, so the
-	// segments that held the old text are gone from the file, not merely
-	// shadowed by delete tombstones.
+	// remediationNone is user_version of a store the pass has not yet run on.
+	remediationNone = 0
+	// mergePending is user_version once every stored head and index entry has
+	// been rewritten but the index still has to be merged, so the segments that
+	// held the old text are dropped from the file rather than merely shadowed
+	// by delete tombstones. Search is served from then on.
+	mergePending = 1
+	// indexPurged is user_version once the pass is complete.
 	indexPurged = 2
+	// rewriting is user_version from the first batch that changes anything
+	// until the pass completes, so a pass that is interrupted and then resumed
+	// with nothing left to rewrite still merges the index.
+	rewriting = 3
 	// remediateBatch bounds one transaction (and so one hold of wmu).
 	remediateBatch = 256
 	// maxLegacyHead bounds how much of a legacy request.http file is read.
@@ -57,6 +63,7 @@ type RemediationStats struct {
 	Scanned   int64 // request heads examined
 	Rewritten int64 // req_head values rewritten
 	Reindexed int64 // full-text index entries rebuilt
+	Merged    bool  // the index was merged to drop the old segments
 }
 
 // remediateStoredHeads runs the #656 historical-data pass to completion. It is
@@ -73,9 +80,12 @@ func (t *Traffic) remediateStoredHeads(ctx context.Context) (RemediationStats, e
 	if err := conn.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
 		return stats, err
 	}
-	if version >= indexPurged {
+	if version == indexPurged {
 		t.ftsReady.Store(t.fts)
 		return stats, nil
+	}
+	if version != remediationNone && version != mergePending && version != rewriting {
+		return stats, fmt.Errorf("unknown traffic index user_version %d", version)
 	}
 	// secure_delete overwrites the freed bytes of the old heads and of the index
 	// segments the merge discards, instead of leaving them in free pages. It is a
@@ -85,14 +95,23 @@ func (t *Traffic) remediateStoredHeads(ctx context.Context) (RemediationStats, e
 	}
 	defer conn.ExecContext(context.Background(), `PRAGMA secure_delete=OFF`) //nolint:errcheck // best effort on a pooled connection
 
-	if version < headsRemediated {
+	if version != mergePending {
 		if err := t.remediateBodies(ctx, conn, &stats); err != nil {
 			return stats, err
 		}
 		if err := t.remediateLegacy(ctx, conn, &stats); err != nil {
 			return stats, err
 		}
-		if err := setUserVersion(ctx, conn, headsRemediated); err != nil {
+		if version == remediationNone && stats.Rewritten == 0 && stats.Reindexed == 0 {
+			// Nothing was ever rewritten, so there is no old text to merge away:
+			// an upgraded store with no affected rows skips the full merge.
+			if err := setUserVersion(ctx, conn, indexPurged); err != nil {
+				return stats, err
+			}
+			t.ftsReady.Store(t.fts)
+			return stats, nil
+		}
+		if err := setUserVersion(ctx, conn, mergePending); err != nil {
 			return stats, err
 		}
 	}
@@ -100,14 +119,16 @@ func (t *Traffic) remediateStoredHeads(ctx context.Context) (RemediationStats, e
 	// safe from here on even if the merge below fails and is retried next open.
 	t.ftsReady.Store(t.fts)
 	if t.fts {
+		// A full merge, once, and only on a store that held affected rows.
 		t.wmu.Lock()
 		_, err := conn.ExecContext(ctx, `INSERT INTO ex_fts(ex_fts) VALUES('optimize')`)
 		t.wmu.Unlock()
 		if err != nil {
-			// Retried on the next start: user_version stays at headsRemediated.
+			// Retried on the next start: user_version stays at mergePending.
 			log.Printf("[traffic] head remediation: merging the full-text index failed: %v", err)
 			return stats, nil
 		}
+		stats.Merged = true
 	}
 	if err := setUserVersion(ctx, conn, indexPurged); err != nil {
 		return stats, err
@@ -117,6 +138,13 @@ func (t *Traffic) remediateStoredHeads(ctx context.Context) (RemediationStats, e
 		log.Printf("[traffic] head remediation: truncating the WAL failed: %v", err)
 	}
 	return stats, nil
+}
+
+// markRewriting records, in the transaction of a batch that changes data, that
+// the index will need a merge once the pass completes.
+func markRewriting(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version=%d`, rewriting))
+	return err
 }
 
 func setUserVersion(ctx context.Context, conn *sql.Conn, v int) error {
@@ -179,11 +207,18 @@ LEFT JOIN exchanges e ON e.id=b.id WHERE b.rowid > ? ORDER BY b.rowid LIMIT ?`, 
 	if len(batch) == 0 {
 		return 0, after, nil
 	}
+	changed := false
 	for _, r := range batch {
 		stats.Scanned++
-		clean := sanitizeRequestHead(r.head)
+		clean := sanitizeStoredHead(r.head)
 		if clean == r.head {
 			continue
+		}
+		if !changed {
+			if err := markRewriting(ctx, tx); err != nil {
+				return 0, 0, err
+			}
+			changed = true
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE exchange_bodies SET req_head=? WHERE rowid=?`, clean, r.bodyRowID); err != nil {
 			return 0, 0, fmt.Errorf("rewrite request head: %w", err)
@@ -334,6 +369,14 @@ ORDER BY e.rowid LIMIT ?`, after, remediateBatch)
 	if len(batch) == 0 {
 		return 0, after, nil
 	}
+	changed := false
+	mark := func() error {
+		if changed {
+			return nil
+		}
+		changed = true
+		return markRewriting(ctx, tx)
+	}
 	for _, r := range batch {
 		stats.Scanned++
 		var indexed int
@@ -347,6 +390,9 @@ ORDER BY e.rowid LIMIT ?`, after, remediateBatch)
 		if req == "" {
 			// An unreadable file cannot show what its index entry holds, so the
 			// entry is dropped; the row stays reachable by metadata search.
+			if err := mark(); err != nil {
+				return 0, 0, err
+			}
 			if _, err := tx.ExecContext(ctx, `DELETE FROM ex_fts WHERE rowid=?`, r.rowID); err != nil {
 				return 0, 0, fmt.Errorf("delete full-text entry: %w", err)
 			}
@@ -365,6 +411,9 @@ ORDER BY e.rowid LIMIT ?`, after, remediateBatch)
 		}
 		if !dirty {
 			continue
+		}
+		if err := mark(); err != nil {
+			return 0, 0, err
 		}
 		resp := t.readLegacyFile(r.path, "response.http")
 		if err := replaceIndexEntry(ctx, tx, r.rowID, strings.Join([]string{r.url, clean, resp}, "\n")); err != nil {

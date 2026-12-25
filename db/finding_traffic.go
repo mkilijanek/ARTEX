@@ -139,7 +139,7 @@ func (s TrafficEvidenceSnapshot) Normalize() TrafficEvidenceSnapshot {
 // pass a served snapshot to TrafficSnapshotID or InsertEvidenceSnapshotTx. Task
 // archives read the table directly and keep the original bytes.
 func (s TrafficEvidenceSnapshot) Served() TrafficEvidenceSnapshot {
-	s.ReqHead = httphead.SanitizeRequestHead(s.ReqHead)
+	s.ReqHead = httphead.SanitizeStoredHead(s.ReqHead)
 	return s
 }
 

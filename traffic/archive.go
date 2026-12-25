@@ -87,12 +87,13 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 			if readErr != nil && !os.IsNotExist(readErr) {
 				return 0, readErr
 			}
-			item.ReqHead, item.RespHead = string(req), string(resp)
+			item.ReqHead, item.RespHead = sanitizeRequestHead(string(req)), string(resp)
 		} else if err != nil {
 			return 0, err
+		} else {
+			// Rows recorded before #656 may still hold a proxy credential.
+			item.ReqHead = sanitizeStoredHead(item.ReqHead)
 		}
-		// Rows recorded before #656 may still hold a proxy credential.
-		item.ReqHead = sanitizeRequestHead(item.ReqHead)
 		item.ReqBlob, item.RespBlob = reqBlob.String, respBlob.String
 		for _, hash := range []string{item.ReqBlob, item.RespBlob} {
 			if hash != "" {
@@ -191,7 +192,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,'')`, item.ID, item.TS, item.Host, item.Method, item.
 			continue
 		}
 		// An archive written before #656 may carry a proxy credential.
-		item.ReqHead = sanitizeRequestHead(item.ReqHead)
+		item.ReqHead = sanitizeStoredHead(item.ReqHead)
 		if _, err := tx.Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
 VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.ReqBlob),
 			item.RespHead, item.RespBody, nullIfEmpty(item.RespBlob)); err != nil {

@@ -31,7 +31,9 @@ func preFixSnapshotHead() string {
 		"Authorization: Bearer " + snapE2EToken + "\n" +
 		"Connection: X-Hop\n" +
 		"Proxy-Authorization: Basic " + snapProxyCred + "\n" +
-		"X-Hop: synthetic-hop-0656\n"
+		"X-Hop: synthetic-hop-0656\n" +
+		// A pre-#656 extension header value with a blank line ended the head early.
+		"\nproxy-authorization: Basic " + snapProxyCred + "\n"
 }
 
 func assertSnapshotHeadClean(t *testing.T, where, text string) {

@@ -17,6 +17,19 @@ func TestSanitizeRequestHeadIsIdempotent(t *testing.T) {
 		if twice := SanitizeRequestHead(once); twice != once {
 			t.Errorf("not idempotent for %q: %q then %q", head, once, twice)
 		}
+		once = SanitizeStoredHead(head)
+		if twice := SanitizeStoredHead(once); twice != once {
+			t.Errorf("stored variant not idempotent for %q: %q then %q", head, once, twice)
+		}
+	}
+	// A pre-#656 extension header value that held a blank line ended the head
+	// early; the stored variant still drops the credential line behind it.
+	injected := "GET / HTTP/1.1\nx-a: v\n\n proxy-authorization: Basic synthetic\nbody-line\n"
+	if got, want := SanitizeStoredHead(injected), "GET / HTTP/1.1\nx-a: v\n\nbody-line\n"; got != want {
+		t.Errorf("stored variant: got %q, want %q", got, want)
+	}
+	if got := SanitizeRequestHead(injected); got != injected {
+		t.Errorf("request-head variant must keep a legacy body unchanged: %q", got)
 	}
 	got := SanitizeRequestHead("GET / HTTP/1.1\nAuthorization: Bearer synthetic-e2e\nCookie: a=b\nProxy-Authorization: Basic synthetic\n")
 	if want := "GET / HTTP/1.1\nAuthorization: Bearer synthetic-e2e\nCookie: a=b\n"; got != want {

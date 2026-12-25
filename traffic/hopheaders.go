@@ -64,3 +64,8 @@ func stripForwardHeaders(h http.Header) {
 // sanitizeRequestHead filters a stored request head; see
 // httphead.SanitizeRequestHead.
 func sanitizeRequestHead(head string) string { return httphead.SanitizeRequestHead(head) }
+
+// sanitizeStoredHead filters a head read from exchange_bodies.req_head or an
+// archive; see httphead.SanitizeStoredHead. Legacy request.http files, which
+// carry a real body after the blank line, use sanitizeRequestHead.
+func sanitizeStoredHead(head string) string { return httphead.SanitizeStoredHead(head) }

@@ -128,6 +128,11 @@ func TestRemediationRemovesHistoricalProxyCredentials(t *testing.T) {
 	}
 	seedPreFix(t, tr, "1-0002", host, preFixHead("/blob"), nil, []byte(big[:blobPreview]), hash, big)
 
+	// A pre-#656 browser-extension head whose header value held a blank line:
+	// the credential line sits after it, where sanitizeRequestHead sees body.
+	injected := "GET /ext HTTP/1.1\nx-note: a\n\nproxy-authorization: " + synthProxyAuth + "\n"
+	seedPreFix(t, tr, "1-0005", host, injected, nil, []byte("ok"), "", "ok")
+
 	// A clean row must be left alone.
 	clean := "GET /clean HTTP/1.1\nAuthorization: Bearer " + remE2EToken + "-clean\n"
 	seedPreFix(t, tr, "1-0003", host, clean, nil, []byte("ok"), "", "ok")
@@ -174,6 +179,8 @@ VALUES('1-0004',1,?,'POST','/legacy','http://old.example.com/legacy',200,'text/p
 	if got := userVersion(t, tr); got != indexPurged {
 		t.Fatalf("user_version = %d after remediation, want %d", got, indexPurged)
 	}
+	// Open discards the stats; the merge is checked through a forced re-run below
+	// and in TestRemediationMergesOnlyAffectedStores.
 	if !tr.ftsReady.Load() {
 		t.Fatal("full-text search not enabled after a completed remediation")
 	}
@@ -209,7 +216,7 @@ VALUES('1-0004',1,?,'POST','/legacy','http://old.example.com/legacy',200,'text/p
 		if id == "1-0003" && head != clean {
 			t.Errorf("clean row rewritten: %q", head)
 		}
-		if id != "1-0003" && (!strings.Contains(head, "Authorization: Bearer "+remE2EToken+"\n") ||
+		if id != "1-0003" && id != "1-0005" && (!strings.Contains(head, "Authorization: Bearer "+remE2EToken+"\n") ||
 			!strings.Contains(head, "Cookie: session="+remCookie+"\n") || !strings.Contains(head, "Content-Type: text/plain\n")) {
 			t.Errorf("remediation lost an end-to-end header of %s:\n%s", id, head)
 		}
@@ -217,7 +224,7 @@ VALUES('1-0004',1,?,'POST','/legacy','http://old.example.com/legacy',200,'text/p
 	if err := rows.Close(); err != nil {
 		t.Fatal(err)
 	}
-	assertExportsClean(t, tr, host, []string{"1-0001", "1-0002", "1-0003", "1-0004"})
+	assertExportsClean(t, tr, host, []string{"1-0001", "1-0002", "1-0003", "1-0004", "1-0005"})
 
 	// The legacy file is left as it was (read paths filter it; see the docs).
 	if raw, _ := os.ReadFile(filepath.Join(dir, legacyRel, "request.http")); string(raw) != legacyReq {
@@ -307,5 +314,51 @@ func TestRemediationIsBoundedAndResumable(t *testing.T) {
 	}
 	if n := bodySearch(t, tr, remE2EToken); n != 10 { // query caps at 10
 		t.Fatalf("end-to-end header search = %d rows, want 10", n)
+	}
+}
+
+// TestRemediationMergesOnlyAffectedStores: a store with no affected rows is
+// marked complete without the full index merge; one with affected rows is
+// merged, also when the pass that rewrote them was interrupted.
+func TestRemediationMergesOnlyAffectedStores(t *testing.T) {
+	tr, _ := openTraffic(t)
+	if !tr.fts {
+		t.Skip("driver build without FTS5")
+	}
+	seedPreFix(t, tr, "3-0001", "clean.example.com", "GET / HTTP/1.1\nAuthorization: Bearer "+remE2EToken+"\n", nil, []byte("ok"), "", "ok")
+	if _, err := tr.DB().Exec(`PRAGMA user_version=0`); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := tr.remediateStoredHeads(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Merged || stats.Rewritten != 0 || userVersion(t, tr) != indexPurged || !tr.ftsReady.Load() {
+		t.Fatalf("clean store: stats=%+v user_version=%d", stats, userVersion(t, tr))
+	}
+
+	seedPreFix(t, tr, "3-0002", "dirty.example.com", preFixHead("/d"), nil, []byte("ok"), "", "ok")
+	if _, err := tr.DB().Exec(`PRAGMA user_version=0`); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := tr.DB().Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var partial RemediationStats
+	if _, _, err := tr.remediateBodyBatch(context.Background(), conn, 0, &partial); err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if partial.Rewritten != 1 || userVersion(t, tr) != rewriting {
+		t.Fatalf("interrupted batch: stats=%+v user_version=%d", partial, userVersion(t, tr))
+	}
+	// The resumed pass finds nothing left to rewrite but must still merge.
+	stats, err = tr.remediateStoredHeads(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stats.Merged || stats.Rewritten != 0 || userVersion(t, tr) != indexPurged {
+		t.Fatalf("resumed pass: stats=%+v user_version=%d", stats, userVersion(t, tr))
 	}
 }

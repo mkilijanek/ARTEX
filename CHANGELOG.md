@@ -11,12 +11,14 @@ All notable changes to this project are documented in this file. The format is b
   credential one character at a time. Finding evidence snapshots frozen before the fix served it through the evidence
   API and tool, the `md-zip` export, and the detection agent's input. No in-tree client sends a proxy credential.
 - The first start of this build rewrites every affected `req_head` in the traffic store and rebuilds its index entry
-  in the same transaction, 256 rows per batch, before the proxy starts. It then merges the index with
-  `secure_delete` on. The pass is idempotent, and an interrupted pass resumes at the next start. Until it finishes,
+  in the same transaction, 256 rows per batch, before the proxy starts. If it rewrote anything, it then merges the
+  index with `secure_delete` on. The pass is idempotent, and an interrupted pass resumes at the next start. Until it finishes,
   body search reports itself unavailable. `PRAGMA user_version` of `index.sqlite` records progress.
 - Finding evidence snapshots are not rewritten: their ID is the hash of their content, and restore re-checks it. Every
   reader filters the request head instead, through the same function the traffic store uses (`httphead`).
-  Legacy `request.http` files are left on disk; every read path already filters them.
+  Heads read from a database column also lose hop-by-hop lines placed after a blank line. A pre-fix browser-extension
+  header value could insert such a line, and the earlier filter treated it as body. Legacy `request.http` files are
+  left on disk; every read path already filters them.
 - **Operator note:** backups of `data/traffic`, PostgreSQL dumps, task archive packages, and `md-zip` exports made
   earlier can still hold such a header. Snapshot rows and task archives keep it by design, for hash verification.
   See "Proxy Credentials in Data Recorded Before #656" in `docs/vulnerability-traffic-evidence.md`.
