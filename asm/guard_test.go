@@ -3,6 +3,7 @@ package asm
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"net/url"
 	"testing"
@@ -295,5 +296,33 @@ func TestRedirectChainLeavingScope(t *testing.T) {
 	}
 	if followed != 1 || cur.Host != "api.example.com" {
 		t.Fatalf("followed %d hops, stopped at %s", followed, cur)
+	}
+}
+
+// The guard keeps the first 64 entries of a resolution and classifies only those; what it cut is counted per family
+// (distinct, normalized, not among the kept addresses) so that a caller can report its set as incomplete (owner decision
+// D3-a on #386). The count does not change the classification.
+func TestGuardCountsTheAddressesItCut(t *testing.T) {
+	var ss []string
+	for i := 1; i <= 60; i++ {
+		ss = append(ss, fmt.Sprintf("203.0.113.%d", i))
+	}
+	ss = append(ss, "2001:db8:1::1", "2001:db8:1::2", "2001:db8:1::3", "2001:db8:1::4") // entries 61..64: kept
+	// Past the cut: a duplicate of a kept address, an IPv4-mapped form of a kept one, two new IPv4 (one twice), three
+	// new IPv6.
+	ss = append(ss, "203.0.113.5", "::ffff:203.0.113.6", "203.0.113.61", "203.0.113.62", "203.0.113.62",
+		"2001:db8:1::5", "2001:db8:1::6", "2001:db8:1::7")
+	g := NewGuard(testScope(t), newFakeResolver(map[string]Resolution{"big.example.com": res(ss...)}))
+	d := g.Check(context.Background(), "big.example.com")
+	if len(d.Addrs) != 64 || d.CutV4 != 2 || d.CutV6 != 3 {
+		t.Errorf("%d addresses, cut %d IPv4 and %d IPv6; want 64, 2 and 3", len(d.Addrs), d.CutV4, d.CutV6)
+	}
+	if d.Class != ClassOwned || !d.Allowed {
+		t.Errorf("class %s allowed %v, want owned and allowed", d.Class, d.Allowed)
+	}
+	small := NewGuard(testScope(t), newFakeResolver(map[string]Resolution{"www.example.com": res("203.0.113.10", "203.0.113.10")})).
+		Check(context.Background(), "www.example.com")
+	if small.CutV4 != 0 || small.CutV6 != 0 {
+		t.Errorf("a short answer counts a cut: %d/%d", small.CutV4, small.CutV6)
 	}
 }

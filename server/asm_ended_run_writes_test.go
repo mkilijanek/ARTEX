@@ -58,7 +58,7 @@ func TestASMFinishRunRefusesRacingDurableWrites(t *testing.T) {
 				var err error
 				if i%2 == 0 {
 					obs, _ := asmResolutionObservations(db.ASMAssetInput{Host: host, Ownership: asm.OwnershipOwned},
-						[]netip.Addr{netip.MustParseAddr("203.0.113.50")})
+						[]netip.Addr{netip.MustParseAddr("203.0.113.50")}, [2]int{}, nil)
 					in := obs[0]
 					in.ScheduleID, in.RunID, in.Source, in.ObservedAt = ses.run.ScheduleID, ses.run.ID, "asm_record_asset", x.clock.Now().UTC()
 					_, err = x.s.asmObsWrite(context.Background(), in)
@@ -103,7 +103,7 @@ func TestASMFinishRunRefusesRacingDurableWrites(t *testing.T) {
 	// After the end: the finalized run is immutable to the same writes.
 	before := asmLateSnapshot(t, x, x.run)
 	obs, _ := asmResolutionObservations(db.ASMAssetInput{Host: "late.asm-t.example", Ownership: asm.OwnershipOwned},
-		[]netip.Addr{netip.MustParseAddr("203.0.113.40")})
+		[]netip.Addr{netip.MustParseAddr("203.0.113.40")}, [2]int{}, nil)
 	in := obs[0]
 	in.ScheduleID, in.RunID, in.Source, in.ObservedAt = ses.run.ScheduleID, ses.run.ID, "asm_record_asset", x.clock.Now().UTC()
 	if _, err := x.s.asmObsWrite(context.Background(), in); !errors.Is(err, db.ErrASMRunNotRunning) {
