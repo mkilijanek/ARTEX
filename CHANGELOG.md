@@ -8,6 +8,25 @@ All notable changes to this project are documented in this file. The format is b
 
 - With `ARTEX_SANDBOX=required` (the default), the sandbox scope dialer passed the address it pinned to `TargetGuard`, which keyed its checked set by host name. Every directly dialled in-scope **domain** was therefore refused with `TARGET_POLICY_UNAVAILABLE` (the http tool showed `request failed: other`). Only IP literals worked. The guard now looks up the name the sandbox dialer pinned, and dials the sandbox's address only if it also checked that address for the same name and port. Both checks still apply, and a disagreement between them is refused. A proxy configured by name now matches as well. Unchanged: with capture on, required mode refuses the loopback recording proxy (#647).
 
+### Security: a host delete on Windows no longer selects a store directory through a path alias (Refs #558)
+
+- Host deletes map each host to a legacy directory under `<data>/traffic` and move it away:
+  `DELETE /api/traffic/hosts` (admin only), the substring host delete, and a task delete or archive (any account;
+  the hosts come from the task's assets or recorded traffic). On Windows, Win32 drops trailing dots and spaces from a path element and
+  resolves 8.3 short names, so a host such as `_ca.`, `_blobs.` or `_DELET~1` named the store's own `_ca`, `_blobs`
+  or `_delete_staging` directory, and a committed delete removed it. `...` named the traffic root itself.
+- On Windows, a host whose sanitized name ends in a dot or space, or has the 8.3 short-name shape (`AB~1`,
+  `EXAMPL~1.COM`), now has no legacy directory, and neither has a device name (`NUL`, `CON`, `COM1`, ...) or a name
+  that uppercases to a store directory (`_ındex` with a dotless i, which NTFS's upcase table may equate). Its index
+  rows are still deleted. Windows never created a directory under a trailing dot or space or a device name; a host
+  literally named in the 8.3 shape keeps its legacy tree on Windows after a delete, since it cannot be told apart from
+  an alias. A `~` anywhere else (`a~b.example`) is unaffected.
+- The name is also checked with `filepath.IsLocal` before it is joined under the store. On Linux and macOS this
+  refuses nothing new: `sanitize` already removes separators, and `.`, `..` and the store's own names were already
+  refused.
+- Code-scanning alerts 29, 30, 31, 33, 34 and 35 (`go/path-injection` in `traffic/traffic.go`) follow this flow.
+  Recovery of an on-disk staging journal is unchanged; its Windows aliases are tracked in #592.
+
 ### Changed: ASM `assets.json` and `changes.json` are written from the durable model (#386, Refs #393)
 
 - The producer switch of ADR 0022 C7. A finalized run's `assets.json` and `changes.json` are `asm.Diff` over the
