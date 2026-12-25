@@ -78,6 +78,25 @@ type DiffOptions struct {
 	// counted as a miss, under the legacy rule and with coverage (reason
 	// incomplete).
 	CandidatesUnknown bool
+	// Listed are the keys of the owned IP literals the run listed without
+	// observing them (SplitListed, ADR 0022 C7, owner decision on #386 of
+	// 2026-12-23). A listing is scope membership only: such a literal is not in
+	// the current snapshot, and a baseline entry of it is carried unchanged,
+	// missed_runs neither reset nor incremented, never pending or removed.
+	// With a coverage version an IP literal's absence never qualifies anyway
+	// (nothing resolves it), so the entry is carried and listed as unverified
+	// as before; this field changes only the legacy rule.
+	Listed []string
+	// TruncatedIPs are the keys of the current assets whose ips the run stored
+	// truncated: the resolution returned more addresses of a family than an
+	// observation holds, and the rest were left out (owner decision D3-a on
+	// #386 of 2026-12-24). An omitted address is not absent. Inventory
+	// reconciliation (Inventory) then does not call such an asset shadow IT
+	// when none of its stored addresses matches (an omitted one may), and,
+	// while any set is truncated, does not call an inventory IP address
+	// possibly decommissioned (it may be one of the omitted). A match through
+	// a stored address is kept. Nothing else in Diff reads it.
+	TruncatedIPs []string
 }
 
 // FindingCoverageRef names the check that re-tests a finding and the exact
@@ -303,8 +322,9 @@ type Result struct {
 // is not owned and absent while opts.CandidatesUnknown is set (the run's
 // candidate set was truncated, or its record refused, unstorable or missing;
 // ADR 0022 C7, owner decision Q-A on #386) is kept unchanged, never a miss,
-// under the legacy rule and with coverage. The current slice is not
-// modified.
+// under the legacy rule and with coverage. An owned IP literal the run only
+// listed (DiffOptions.Listed) is not in current and is no miss: a baseline
+// entry of it is kept unchanged. The current slice is not modified.
 //
 // Candidate cap (owner decision Q-C on #386): once every asset is decided,
 // the inventory keeps at most MaxCandidatesInAssetsArtifact unverified
@@ -409,6 +429,10 @@ func diff(baseline, current Snapshot, opts DiffOptions, maxCandidates int) Resul
 	base := indexAssets(baseline.Assets)
 	cur := indexAssets(current.Assets)
 	conflicted := map[string]conflictSet{} // current assets with a conflicting field (#561)
+	listed := map[string]bool{}
+	for _, k := range opts.Listed {
+		listed[k] = true
+	}
 
 	for _, key := range sortedKeys(cur) {
 		a := cur[key]
@@ -458,6 +482,11 @@ func diff(baseline, current Snapshot, opts DiffOptions, maxCandidates int) Resul
 			if kept, keep := cov.missedAsset(&ch, key, b, n); keep {
 				res.Assets = append(res.Assets, kept)
 			}
+			continue
+		}
+		if listed[key] && IsOwnedIPLiteral(b) {
+			// Listed by this run, not observed: no presence and no miss (ADR 0022 C7, #386 Q2).
+			res.Assets = append(res.Assets, b)
 			continue
 		}
 		if !opts.Complete {
@@ -564,6 +593,10 @@ func reconcile(ch *Changes, cur map[string]Asset, opts DiffOptions, cov *coverag
 			inv[k] = true
 		}
 	}
+	truncated := map[string]bool{}
+	for _, k := range opts.TruncatedIPs {
+		truncated[k] = true
+	}
 	seen := map[string]bool{}
 	for _, key := range sortedKeys(cur) {
 		a := cur[key]
@@ -575,11 +608,19 @@ func reconcile(ch *Changes, cur map[string]Asset, opts DiffOptions, cov *coverag
 				matched = matched || inv[k]
 			}
 		}
-		if !matched {
+		if !matched && !truncated[key] { // an omitted address may match (D3-a): unknown, not shadow IT
 			ch.ShadowITCandidates = append(ch.ShadowITCandidates, key)
 		}
 	}
+	// An inventory address no stored set holds may be one a truncated set omitted (D3-a): its absence is unknown. A
+	// host name entry is matched by key, which truncation never hides.
+	hidden := func(k string) bool {
+		_, ip, _ := NormalizeHost(k)
+		return ip.IsValid() && len(truncated) > 0
+	}
 	if cov != nil {
+		// With coverage an inventory address never qualifies anyway (nothing resolves it): it is reported unverified,
+		// reason no_target, by inventoryAbsent.
 		for _, k := range sortedKeys(inv) {
 			if !seen[k] && cov.inventoryAbsent(k) {
 				ch.PossiblyDecommissioned = append(ch.PossiblyDecommissioned, k)
@@ -591,7 +632,7 @@ func reconcile(ch *Changes, cur map[string]Asset, opts DiffOptions, cov *coverag
 		return
 	}
 	for _, k := range sortedKeys(inv) {
-		if !seen[k] {
+		if !seen[k] && !hidden(k) {
 			ch.PossiblyDecommissioned = append(ch.PossiblyDecommissioned, k)
 		}
 	}
