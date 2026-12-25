@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/mkilijanek/artex/diskguard"
@@ -39,10 +40,9 @@ import (
 //     an interrupted run already fixed is skipped by the next one, and
 //     PRAGMA user_version records completion so later opens do not rescan.
 //
-// Legacy request.http files (exchanges.path != "") are left on disk unchanged:
-// every read path filters them, and the pre-SQLite layout never indexed them.
-// An index entry for such a row, should one exist, is rebuilt from the
-// filtered file.
+// Legacy request.http files (exchanges.path != "") are rewritten in place,
+// atomically, under the evidence policy (remediate_legacy.go, B3); an index
+// entry for such a row, should one exist, is rebuilt from the filtered file.
 const (
 	// remediationNone is user_version of a store the pass has not yet run on.
 	remediationNone = 0
@@ -69,6 +69,10 @@ type RemediationStats struct {
 	Rewritten int64 // req_head values rewritten
 	Reindexed int64 // full-text index entries rebuilt
 	Merged    bool  // the index was merged to drop the old segments
+	// LegacyRewritten and LegacyFailed count legacy request.http files whose
+	// head was rewritten, and those that could not be (left as they were).
+	LegacyRewritten int64
+	LegacyFailed    int64
 }
 
 const (
@@ -478,19 +482,22 @@ func replaceIndexEntry(ctx context.Context, tx *sql.Tx, rowID int64, content str
 }
 
 type legacyRow struct {
-	rowID int64
-	url   string
-	path  string
+	rowID   int64
+	url     string
+	path    string
+	hasBody bool
 }
 
-// remediateLegacy handles exchanges whose bodies still live in the pre-SQLite
-// tree. Their files are not rewritten (read paths filter them), but if one has
-// an index entry it is rebuilt from the filtered file.
+// remediateLegacy handles exchanges whose request still lives in the
+// pre-SQLite tree. Each request.http is rewritten under the evidence policy
+// (rewriteLegacyRequest, B3), and an index entry of such a row, if one exists,
+// is rebuilt from the filtered file. The position is kept in maintenance_state,
+// so an interrupted pass resumes at the next start.
 func (t *Traffic) remediateLegacy(ctx context.Context, conn *sql.Conn, stats *RemediationStats) error {
-	if !t.fts {
-		return nil
+	after, err := legacyCursor(ctx, conn)
+	if err != nil {
+		return err
 	}
-	var after int64
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -500,7 +507,7 @@ func (t *Traffic) remediateLegacy(ctx context.Context, conn *sql.Conn, stats *Re
 			return err
 		}
 		if n == 0 {
-			return nil
+			return deleteState(ctx, conn, stateLegacyCursor)
 		}
 		after = last
 	}
@@ -514,16 +521,15 @@ func (t *Traffic) remediateLegacyBatch(ctx context.Context, conn *sql.Conn, afte
 		return 0, 0, err
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
-	rows, err := tx.QueryContext(ctx, `SELECT e.rowid, e.url, e.path FROM exchanges e
-WHERE e.rowid > ? AND e.path != '' AND NOT EXISTS (SELECT 1 FROM exchange_bodies b WHERE b.id=e.id)
-ORDER BY e.rowid LIMIT ?`, after, t.remediateRows())
+	rows, err := tx.QueryContext(ctx, `SELECT e.rowid, e.url, e.path, EXISTS(SELECT 1 FROM exchange_bodies b WHERE b.id=e.id) FROM exchanges e
+WHERE e.rowid > ? AND e.path != '' ORDER BY e.rowid LIMIT ?`, after, t.remediateRows())
 	if err != nil {
 		return 0, 0, err
 	}
 	var batch []legacyRow
 	for rows.Next() {
 		var r legacyRow
-		if err := rows.Scan(&r.rowID, &r.url, &r.path); err != nil {
+		if err := rows.Scan(&r.rowID, &r.url, &r.path, &r.hasBody); err != nil {
 			rows.Close()
 			return 0, 0, err
 		}
@@ -545,13 +551,17 @@ ORDER BY e.rowid LIMIT ?`, after, t.remediateRows())
 	}
 	for _, r := range batch {
 		stats.Scanned++
-		var indexed int
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM ex_fts WHERE rowid=?`, r.rowID).Scan(&indexed); err != nil {
-			return 0, 0, err
+		indexed := 0
+		if t.fts && !r.hasBody {
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM ex_fts WHERE rowid=?`, r.rowID).Scan(&indexed); err != nil {
+				return 0, 0, err
+			}
 		}
 		if indexed == 0 {
 			continue
 		}
+		// The index is fixed from the file as it still is; the file itself is
+		// rewritten only after this transaction commits (see below).
 		req := t.readLegacyFile(r.path, "request.http")
 		if req == "" {
 			// An unreadable file cannot show what its index entry holds, so the
@@ -566,11 +576,8 @@ ORDER BY e.rowid LIMIT ?`, after, t.remediateRows())
 			continue
 		}
 		clean := sanitizeRequestHead(req)
-		if clean == req {
-			continue
-		}
-		// The file itself is left as it is, so whether the entry still holds a
-		// removed line is asked of the index: that keeps a re-run a no-op.
+		// Whether the entry still holds a removed line is asked of the index:
+		// that keeps a re-run a no-op.
 		dirty, err := indexHoldsAny(ctx, tx, r.rowID, removedLines(req, clean))
 		if err != nil {
 			return 0, 0, err
@@ -590,7 +597,30 @@ ORDER BY e.rowid LIMIT ?`, after, t.remediateRows())
 	if err := tx.Commit(); err != nil {
 		return 0, 0, err
 	}
-	return len(batch), batch[len(batch)-1].rowID, nil
+	// Files are rewritten after the index commit. A crash before the commit
+	// undoes the index changes and leaves the files dirty, so the next pass
+	// redoes both; a crash after it leaves an index already clean and files
+	// still dirty, which the next pass rewrites (the cursor is saved last). The
+	// reverse order could leave a clean file whose index entry still holds the
+	// credential, with nothing left in the file to find it by.
+	for _, r := range batch {
+		rewritten, err := t.rewriteLegacyRequest(r.path)
+		switch {
+		case err != nil:
+			// The file stays as it is; every read path still filters it. The
+			// failure is counted and reported, and the pass moves on rather than
+			// stalling on one unreadable file.
+			stats.LegacyFailed++
+			log.Printf("[traffic] head remediation: legacy request file of row %d not rewritten: %v", r.rowID, err)
+		case rewritten:
+			stats.LegacyRewritten++
+		}
+	}
+	last := batch[len(batch)-1].rowID
+	if err := setState(ctx, conn, stateLegacyCursor, strconv.FormatInt(last, 10)); err != nil {
+		return 0, 0, err
+	}
+	return len(batch), last, nil
 }
 
 // removedLines returns the lines of raw that sanitizeRequestHead dropped.

@@ -233,9 +233,15 @@ VALUES('1-0004',1,?,'POST','/legacy','http://old.example.com/legacy',200,'text/p
 	}
 	assertExportsClean(t, tr, host, []string{"1-0001", "1-0002", "1-0003", "1-0004", "1-0005"})
 
-	// The legacy file is left as it was (read paths filter it; see the docs).
-	if raw, _ := os.ReadFile(filepath.Join(dir, legacyRel, "request.http")); string(raw) != legacyReq {
-		t.Error("legacy request.http was rewritten")
+	// B3: the legacy file is rewritten under the evidence policy; the body and
+	// every other header are kept byte for byte.
+	if raw, _ := os.ReadFile(filepath.Join(dir, legacyRel, "request.http")); string(raw) != sanitizeRequestHead(legacyReq) {
+		t.Error("legacy request.http was not rewritten to its filtered form")
+	} else {
+		assertHeadClean(t, "legacy request.http", string(raw))
+		if !strings.HasSuffix(string(raw), "\nlegacy-body") || !strings.Contains(string(raw), "X-Hop: synthetic-hop-value\n") {
+			t.Error("legacy request.http lost its body or an evidence header")
+		}
 	}
 
 	// Idempotent: a forced re-run finds nothing left to change.
@@ -246,7 +252,7 @@ VALUES('1-0004',1,?,'POST','/legacy','http://old.example.com/legacy',200,'text/p
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stats.Rewritten != 0 || stats.Reindexed != 0 || stats.Scanned == 0 {
+	if stats.Rewritten != 0 || stats.Reindexed != 0 || stats.LegacyRewritten != 0 || stats.LegacyFailed != 0 || stats.Scanned == 0 {
 		t.Errorf("re-run changed data: %+v", stats)
 	}
 	// Once marked complete, the pass does not even scan.
