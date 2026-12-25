@@ -287,6 +287,20 @@ async function svgInert(page: Page, body: string) {
   expect(problems, "the SVG is not inert").toEqual([]);
 }
 
+// Chromium silently drops a download (no event, no error, nothing saved) once a page has started about ten downloads
+// within roughly one second; a user never clicks that fast, a test loop does. Measured with Chromium 160 (Playwright
+// 1.66), headless shell and full build alike: ten a[download] clicks 50-100 ms apart pass and the eleventh is lost, at
+// 117 ms or more apart hundreds pass (Firefox 162 saved 60 of 60 at 66 ms). paceDownload keeps every export click of a page at
+// least DOWNLOAD_GAP after the previous one (at most four per second), so each click is checked for its own download.
+const DOWNLOAD_GAP = 250;
+const lastDownloadClick = new WeakMap<Page, number>();
+async function paceDownload(page: Page) {
+  const last = lastDownloadClick.get(page);
+  const wait = last === undefined ? 0 : last + DOWNLOAD_GAP - Date.now();
+  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+  lastDownloadClick.set(page, Date.now());
+}
+
 // saveExport clicks one export button and returns the bytes the browser saved and the export URL the page requested.
 async function saveExport(page: Page, button: Locator) {
   const resp = page.waitForResponse((r) => {
@@ -297,6 +311,7 @@ async function saveExport(page: Page, button: Locator) {
       !/\/operations|\/services|\/origins|\/sources/.test(u.pathname)
     );
   });
+  await paceDownload(page);
   const dl = page.waitForEvent("download");
   await button.click();
   const r = await resp;
@@ -487,6 +502,10 @@ test("A18 the CSV and SVG downloads served by the real server are inert and are 
 
 const EXPORT = /^(Canonical JSON|OpenAPI 3\.1|Graph JSON|Graph SVG|Operations CSV|Parameters CSV) of /;
 
+// DOWNLOAD_WAIT bounds the wait for the download of one click: a lost download fails here, naming the button, instead of
+// at the end of the test's whole budget.
+const DOWNLOAD_WAIT = 30_000;
+
 // clickExports clicks every enabled export button of the locator and waits for each download; returns how many.
 async function clickExports(page: Page, buttons: Locator): Promise<number> {
   let n = 0;
@@ -494,9 +513,14 @@ async function clickExports(page: Page, buttons: Locator): Promise<number> {
   for (let i = 0; i < count; i++) {
     const b = buttons.nth(i);
     if (!(await b.isEnabled())) continue;
-    const dl = page.waitForEvent("download");
-    await b.click();
-    expect((await dl).suggestedFilename()).not.toBe("");
+    const label = (await b.getAttribute("aria-label")) ?? (await b.textContent()) ?? `#${i}`;
+    await paceDownload(page);
+    const [dl] = await Promise.all([page.waitForEvent("download", { timeout: DOWNLOAD_WAIT }), b.click()]).catch(
+      (e: unknown) => {
+        throw new Error(`no download within ${DOWNLOAD_WAIT} ms of clicking export button "${label}": ${e}`);
+      },
+    );
+    expect(dl.suggestedFilename()).not.toBe("");
     n++;
   }
   return n;
