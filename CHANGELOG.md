@@ -42,7 +42,8 @@ All notable changes to this project are documented in this file. The format is b
   reason `projection_divergence` (counter `projection_divergences`, the keys listed in `summary.md`): it removes,
   closes and resolves nothing and is never a baseline. Detection is per endpoint: a later probe refused as a conflict
   is compared with the stored observation of the same endpoint, kind and tool (service name; TLS fingerprint,
-  `not_after`, protocols and ciphers of two complete sweeps; HTTP root status), and a stored open port with the last
+  `not_after`, protocols and ciphers of two complete sweeps; HTTP requested status with requested status and final
+  same-host status with final status), and a stored open port with the last
   scan of the same address. A repeat that differs only in time or evidence reference, a scan of another address of a
   round-robin host, values not retained, a cut TLS sweep, address sets, candidates and listed IP literals raise no
   divergence. A value that changes and changes back (X, Y, X) still counts (conservative), and a divergence that
@@ -139,12 +140,12 @@ All notable changes to this project are documented in this file. The format is b
   "unverified"`) the run did not record when its `dns_resolve` entry is ok or observed (ADR 0022 C7, owner decision of
   2026-12-23). A resolving name proves neither presence nor absence: the candidate is carried unchanged, never counted
   as a miss, and listed in `changes.json` `unverified` with the new reason `candidate_no_credit`. Owned assets keep
-  the positive-observation reset. The rule gap is no longer a blocker of the `assets.json` producer switch; the owned
-  IP literal still is.
+  the positive-observation reset. The rule gap is no longer a blocker of the `assets.json` producer switch (the owned
+  IP literal, its last blocker, was removed later in this release, see the entries above).
 
 ### Added: bounded unverified ASM candidates and non-retained values (#386, Refs #246 #362)
 
-- Migration `5025_asm_candidates.sql` (downgrade-safe: yes; the next number after `5024`, provisional until merge, ADR
+- Migration `5025_asm_candidates.sql` (downgrade-safe: yes; the next number after `5024`, final (merged in #599), ADR
   0022 C10): three new tables, `asm_candidate_assets`, `asm_candidate_observations` and `asm_candidate_runs`. A run's
   unverified candidates are stored at finalize, in its transaction, as unverified metadata only (host, addresses,
   classification, source, run, time; no banner, issuer, secret or digest), at most 2,000 per run and 20,000
@@ -203,8 +204,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added: declared API responses are kept, bodyless ones included (#324, Refs #328)
 
-- Migration `5024_asm_api_response_declarations.sql` (downgrade-safe: yes; the next number after `5023`, provisional until
-  merge, ADR 0022 C10): two new tables, `asm_api_response_sets` and `asm_api_response_declarations`. An offline OpenAPI
+- Migration `5024_asm_api_response_declarations.sql` (downgrade-safe: yes; the next number after `5023`, final (merged
+  in #569), ADR 0022 C10): two new tables, `asm_api_response_sets` and `asm_api_response_declarations`. An offline OpenAPI
   import now stores, per operation, whether it declares responses and, per declared response, its status selector
   (`100`-`599`, `1XX`-`5XX`, `default`), whether it declares content and its description: bounded to 1024 bytes,
   whitespace collapsed, no control or format character, none of ``< > & ` ]( // www.`` or a `javascript:`, `vbscript:`
@@ -245,8 +246,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed: source-specific ASM observations are kept side by side (#542, Refs #246)
 
-- Migration `5023_asm_observation_source_key.sql` (downgrade-safe: yes; the next number after `5022`, provisional until
-  merge, ADR 0022 C10): the primary key of `asm_observations` gains `source`. Another source's observation of the same
+- Migration `5023_asm_observation_source_key.sql` (downgrade-safe: yes; the next number after `5022`, final (merged
+  in #548), ADR 0022 C10): the primary key of `asm_observations` gains `source`. Another source's observation of the same
   subject and kind in one run is stored as its own row instead of being refused (ADR 0022 C7). An identical re-delivery
   from the same source is still a no-op replay, and other content from the same source is still a conflict. Existing
   rows, their read order and the `assets.json` of a single-source run are unchanged. With two sources, the projection
