@@ -244,3 +244,26 @@ func TestOnlyTheArchiveRoutesReachTheArchiveStore(t *testing.T) {
 		t.Fatalf("only %d source files checked", checked)
 	}
 }
+
+// A refused call's audit line keeps its fields: the request path is the analyst's own input, and a Unicode space or a
+// bidi override in it must not render as a forged "user=" or "role=" field of the line.
+func TestTaskArchiveRefusalAuditCannotBeForged(t *testing.T) {
+	g := &archiveAuthzRig{newAcctRig(t)}
+	_, tok, _ := g.analystSession("arch-mallory")
+	// "1<EM SPACE>user=ARTEX<NBSP>role=admin<LINE SEPARATOR><RLO>x"
+	before := g.logs.String()
+	w := g.call("GET", "/api/task-archives/1%E2%80%83user=ARTEX%C2%A0role=admin%E2%80%A8%E2%80%AEx", tok, nil)
+	if w.Code != 403 {
+		t.Fatalf("refused call: %d %s", w.Code, w.Body.String())
+	}
+	line := strings.TrimPrefix(g.logs.String(), before)
+	if !strings.Contains(line, "[authz] denied") {
+		t.Fatalf("no audit line: %q", line)
+	}
+	if strings.ContainsAny(line, "\u2003\u00a0\u2028\u202e") {
+		t.Errorf("the audit line kept a Unicode space or format character: %q", line)
+	}
+	if !strings.Contains(line, "path=/api/task-archives/1_user=ARTEX_role=admin__x") || !strings.Contains(line, "user=arch-mallory") {
+		t.Errorf("unexpected audit line: %q", line)
+	}
+}

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/mkilijanek/artex/db"
@@ -68,9 +69,16 @@ type reportAudit struct {
 	result       string // ok, denied, limit, busy, error, client_gone
 }
 
-// auditField makes a value safe for one key=value field of the audit line.
+// auditField makes a value safe for one key=value field of the audit line. Every kind of space (U+00A0, U+2003,
+// U+2028, ...) and every invisible format character (bidi overrides) becomes "_", so a user-controlled value such as a
+// request path cannot render as a second key=value field or reorder the line in a viewer.
 func auditField(s string) string {
-	s = strings.ReplaceAll(logSafe(s), " ", "_")
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || !unicode.IsGraphic(r) {
+			return '_'
+		}
+		return r
+	}, logSafe(s))
 	if s == "" {
 		return "-"
 	}

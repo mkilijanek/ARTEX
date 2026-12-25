@@ -303,7 +303,7 @@ export default function TasksPage() {
   const currentRole = useCurrentUser().role;
   const [activeTab, setActiveTab] = React.useState("current");
   // Archive metadata, restore and delete are administrator-only (#673); an analyst may still archive a task.
-  const isAdmin = useCurrentUser().role === "admin";
+  const isAdmin = currentRole === "admin";
   const [tasks, setTasks] = React.useState<Task[]>([]);
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
   const [categoriesLoaded, setCategoriesLoaded] = React.useState(false);
