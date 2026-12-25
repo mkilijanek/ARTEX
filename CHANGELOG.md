@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: CI runs the real-backend ASM browser suite (Refs #325)
+
+- New `ci` job `real-backend-e2e`: builds the non-mock export and the fixture server, then runs `web/e2e-real`
+  (`playwright.real-backend.config.ts`, unchanged) in Chromium and Firefox against a throwaway PostgreSQL container
+  with synthetic fixtures only, on loopback. Before this the suite ran only locally.
+- The job is meant to become a required check: it has no paths filter, keeps `retries: 0`, and a report gate
+  (`web/e2e-real/check-report.mjs`) fails it when a browser ran no tests or fewer than 25, or any test was skipped,
+  flaky or failed. The Playwright report and traces are uploaded on failure.
+
 ### Changed: ASM `assets.json` and `changes.json` are written from the durable model (#386, Refs #393)
 
 - The producer switch of ADR 0022 C7. A finalized run's `assets.json` and `changes.json` are `asm.Diff` over the
