@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: sandbox-required WebFetch and http tool reach in-scope domain targets again (Refs #658)
+
+- With `ARTEX_SANDBOX=required` (the default), the sandbox scope dialer passed the address it pinned to `TargetGuard`, which keyed its checked set by host name. Every directly dialled in-scope **domain** was therefore refused with `TARGET_POLICY_UNAVAILABLE` (the http tool showed `request failed: other`). Only IP literals worked. The guard now looks up the name the sandbox dialer pinned, and dials the sandbox's address only if it also checked that address for the same name and port. Both checks still apply, and a disagreement between them is refused. A proxy configured by name now matches as well. Unchanged: with capture on, required mode refuses the loopback recording proxy (#647).
+- Refusals at connection time and on redirect hops are now typed (`*agent.TargetError`, `errors.Is(err, agent.ErrPolicyRefused)`) and reach WebFetch and the http tool as their code instead of `request failed: other`: `TARGET_SANDBOX_MISMATCH` when the sandbox pinned a name to an address the target policy did not check for that name, `SANDBOX_EGRESS_DENIED` when the task's sandbox scope refuses a connection or redirect hop (fixed reason, no host or address), and the existing `TARGET_*` codes for the target policy and the control-plane denylist. Each redirect hop is decided by both layers for its own name; an approval for one name never authorises another.
+- WebFetch now runs the sandbox scope check on every redirect hop's URL as the http tool does. Through a WebFetch or environment proxy the sandbox dialer only sees the proxy, so a redirect hop outside the task scope used to be fetched through the proxy with the target policy's approval alone. The initial-URL sandbox refusal of both tools is now `SANDBOX_EGRESS_DENIED` with a fixed reason too (it used to forward the sandbox's text, which can name resolved addresses).
+
 ### Fixed: ASM no longer reports a TLS value the run did not observe as a certificate change (Refs #654)
 
 - In a partial run or a run with a coverage version, a baseline TLS value that the current run lacks is now carried into
@@ -36,6 +42,15 @@ All notable changes to this project are documented in this file. The format is b
   refused.
 - Code-scanning alerts 29, 30, 31, 33, 34 and 35 (`go/path-injection` in `traffic/traffic.go`) follow this flow.
   Recovery of an on-disk staging journal is unchanged; its Windows aliases are tracked in #592.
+
+### Added: CI runs the real-backend ASM browser suite (Refs #325)
+
+- New `ci` job `real-backend-e2e`: builds the non-mock export and the fixture server, then runs `web/e2e-real`
+  (`playwright.real-backend.config.ts`, unchanged) in Chromium and Firefox against a throwaway PostgreSQL container
+  with synthetic fixtures only, on loopback. Before this the suite ran only locally.
+- The job is meant to become a required check: it has no paths filter, keeps `retries: 0`, and a report gate
+  (`web/e2e-real/check-report.mjs`) fails it when a browser ran no tests or fewer than 25, or any test was skipped,
+  flaky or failed. The Playwright report and traces are uploaded on failure.
 
 ### Changed: ASM `assets.json` and `changes.json` are written from the durable model (#386, Refs #393)
 
