@@ -93,6 +93,8 @@ func TestSameHost(t *testing.T) {
 		{"localhost", "::1", true},
 		{"::ffff:10.0.0.5", "10.0.0.5", true},
 		{"PROXY.corp.", "proxy.corp", true},
+		{"pro\u017fy.corp", "prosy.corp", true},    // Unicode case folding, as strings.EqualFold before #668
+		{"\u212aproxy.corp.", "kproxy.corp", true}, // Kelvin sign folds to k
 		{"10.0.0.5", "10.0.0.6", false},
 		{"::ffff:8.8.8.8", "127.0.0.1", false},
 		{"proxy.corp", "127.0.0.1", false},

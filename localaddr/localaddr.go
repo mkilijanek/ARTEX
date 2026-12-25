@@ -53,9 +53,11 @@ func NormalizePort(port string) string {
 }
 
 // SameHost reports whether two hosts name the same listener for a refusal: both local, or equal once normalised.
-// A true result only ever refuses more; it never admits anything.
+// A true result only ever refuses more; it never admits anything. Names are compared with Unicode case folding
+// (strings.EqualFold), as the matchers did before, so a spelling such as "ſ" for "s" that the old refusal caught still
+// matches.
 func SameHost(a, b string) bool {
-	return (IsLocalHost(a) && IsLocalHost(b)) || NormalizeHost(a) == NormalizeHost(b)
+	return (IsLocalHost(a) && IsLocalHost(b)) || strings.EqualFold(NormalizeHost(a), NormalizeHost(b))
 }
 
 func trimHost(host string) string {
