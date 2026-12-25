@@ -81,10 +81,29 @@ func TestPhysicalCleanupWaitsForMaintenanceWindow(t *testing.T) {
 		t.Errorf("dropped observations not reported: %+v", st)
 	}
 
-	// The administrator's maintenance window.
+	// The administrator's maintenance window. While it holds the store the
+	// status stays observable and says so.
+	hold, held := make(chan struct{}), make(chan struct{})
+	compactHook = func() { close(held); <-hold }
+	defer func() { compactHook = nil }()
 	if err := tr.StartPhysicalCleanup(); err != nil {
 		t.Fatal(err)
 	}
+	<-held
+	got := make(chan MaintenanceStatus, 1)
+	go func() { got <- tr.Maintenance() }()
+	select {
+	case st := <-got:
+		if st.PhysicalCleanup != StateRunning || st.Recording != RecordingPaused {
+			t.Errorf("status during the cleanup: %+v", st)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("status is not observable while the cleanup holds the store")
+	}
+	if !errors.Is(tr.StartPhysicalCleanup(), ErrCleanupBusy) {
+		t.Error("a second cleanup must be refused while one runs")
+	}
+	close(hold)
 	deadline := time.Now().Add(30 * time.Second)
 	for tr.Maintenance().PhysicalCleanup != StateDone {
 		if time.Now().After(deadline) {

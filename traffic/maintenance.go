@@ -64,6 +64,10 @@ var AutoCompactMaxBytes int64 = 64 << 20
 // freeBytes probes free disk space; a variable so tests can simulate low disk.
 var freeBytes = defaultFreeBytes
 
+// compactHook, when set (tests only), runs while the physical cleanup holds the
+// store, just before the VACUUM.
+var compactHook func()
+
 var defaultFreeBytes = diskguard.FreeBytes
 
 var (
@@ -105,6 +109,7 @@ type maintState struct {
 	remediating   bool
 	pendingReason string
 	need, free    uint64
+	last          *CleanupRun
 	legacyDone    int64
 	legacyFailed  int64
 }
@@ -124,6 +129,14 @@ func (t *Traffic) Maintenance() MaintenanceStatus {
 	ms := t.maintState
 	t.maintMu.Unlock()
 	st.LegacyFilesRewritten, st.LegacyFilesFailed = ms.legacyDone, ms.legacyFailed
+	if t.compacting.Load() {
+		// The VACUUM may hold the database for minutes; the status is built
+		// from memory so it stays observable meanwhile. A cleanup only starts
+		// once logical and index sanitization are done.
+		st.LogicalSanitization, st.IndexSanitization, st.PhysicalCleanup = StateDone, StateDone, StateRunning
+		st.LastPhysicalCleanup = ms.last
+		return st
+	}
 	ctx := context.Background()
 	var version int
 	_ = t.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version)
@@ -153,10 +166,13 @@ func (t *Traffic) Maintenance() MaintenanceStatus {
 			st.LogicalSanitization = StateRunning
 		}
 	}
-	if v, ok, _ := getState(ctx, t.db, stateLastCleanup); ok {
-		var run CleanupRun
-		if json.Unmarshal([]byte(v), &run) == nil {
-			st.LastPhysicalCleanup = &run
+	st.LastPhysicalCleanup = ms.last
+	if st.LastPhysicalCleanup == nil {
+		if v, ok, _ := getState(ctx, t.db, stateLastCleanup); ok {
+			var run CleanupRun
+			if json.Unmarshal([]byte(v), &run) == nil {
+				st.LastPhysicalCleanup = &run
+			}
 		}
 	}
 	return st
@@ -242,6 +258,9 @@ func (t *Traffic) physicalCleanup(trigger string) error {
 	t.maint.Store(true)
 	t.wmu.Lock()
 	paused := time.Now()
+	if compactHook != nil {
+		compactHook()
+	}
 	err := t.compactIndex()
 	if err == nil {
 		_, err = t.db.Exec(fmt.Sprintf(`PRAGMA user_version=%d`, indexPurged))
@@ -260,6 +279,9 @@ func (t *Traffic) physicalCleanup(trigger string) error {
 	} else {
 		t.setPending("", 0, 0)
 	}
+	t.maintMu.Lock()
+	t.maintState.last = &run
+	t.maintMu.Unlock()
 	if raw, mErr := json.Marshal(run); mErr == nil {
 		_ = setState(context.Background(), t.db, stateLastCleanup, string(raw))
 	}

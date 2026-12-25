@@ -66,6 +66,9 @@ func ApplyPermissions(in PermsInput) (PermsReport, error) {
 	setRoot(in.Layout.Artex, 0o755, false)
 	setRoot(filepath.Join(in.AppDir, "start.sh"), 0o755, false)
 	setRoot(filepath.Join(in.KeyDir, "jwt.key"), 0o600, false)
+	// The secret of the public evidence snapshot IDs (evidenceid, #656) sits
+	// beside jwt.key and gets the same treatment.
+	setRoot(filepath.Join(in.KeyDir, "evidence-id.key"), 0o600, false)
 	if in.Drop {
 		setRoot(in.Layout.PrivateDir, 0o700, true)
 		setRoot(in.Layout.VarsDir, 0o700, true)
