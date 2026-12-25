@@ -11,7 +11,9 @@ All notable changes to this project are documented in this file. The format is b
   `attestations: write` (build provenance), the only job with OIDC. `docker` pushes with Docker Hub secrets and keeps
   `contents: read`. Build-only jobs (`frontend`, `binaries`, `signal-test`, the audit) keep read.
 - Every `actions/checkout` in the workflow uses `persist-credentials: false`, so no token sits in `.git/config` while
-  dependencies build, the SBOM action runs or a checkout is the image build context.
+  dependencies build or a checkout is the image build context. In `release`, `anchore/sbom-action` and
+  `softprops/action-gh-release` still receive the `contents: write` token through their `github-token`/`token` input
+  defaults; moving the source SBOM to a read-only job and pinning both by SHA is a follow-up.
 - New `resolve-tag` job, needed by every publishing job next to `security-audit`: a tag push must be a
   `vMAJOR.MINOR.PATCHm` tag, and a `workflow_dispatch` must name such a tag that already exists on the remote; either
   way the tag (annotated tags peeled) must point to `github.sha`. A dispatch from any other commit or branch now

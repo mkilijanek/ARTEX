@@ -161,8 +161,9 @@ jobs:
         with:
           fetch-depth: 0 # the description lists the merges since the previous release tag
           path: src
-          # The write token stays out of .git/config while the third-party SBOM action runs. The tag fetch below
-          # reads the public remote anonymously.
+          # The write token stays out of .git/config, so no build step or tool finds it there. The tag fetch below
+          # reads the public remote anonymously. This does not keep the token from the third-party actions in this
+          # job: anchore/sbom-action and softprops receive github.token through their own input defaults.
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
