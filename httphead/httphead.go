@@ -55,15 +55,35 @@ func SanitizeRequestHead(head string) string {
 	}
 	var b strings.Builder
 	b.Grow(len(head))
+	dropping := false
 	for i, line := range lines {
 		if i > 0 && i < end {
+			if dropping && continuation(line, true) {
+				continue
+			}
+			dropping = false
 			if name, _, ok := strings.Cut(line, ":"); ok && drop[strings.ToLower(strings.TrimSpace(name))] {
+				dropping = true
 				continue
 			}
 		}
 		b.WriteString(line)
 	}
 	return b.String()
+}
+
+// continuation reports whether line continues the header line before it rather
+// than starting a header of its own: an obs-fold line (leading SP or HTAB), or,
+// with noColon, a non-blank line with no colon. Before #656 a header value could
+// hold a bare LF (browser-extension ingest before ca787a25), which split a
+// credential over two lines; the tail of a dropped header must go with it.
+// Past the first blank line a colon-less line may be a real legacy body line,
+// so there only obs-fold lines count.
+func continuation(line string, noColon bool) bool {
+	if strings.TrimRight(line, "\r\n") == "" {
+		return false
+	}
+	return line[0] == ' ' || line[0] == '\t' || (noColon && !strings.Contains(line, ":"))
 }
 
 // SanitizeStoredHead is SanitizeRequestHead for a head read back from a
@@ -94,9 +114,15 @@ func SanitizeStoredHead(head string) string {
 	}
 	var b strings.Builder
 	b.Grow(len(head))
+	dropping := false
 	for i, line := range lines {
 		if i > end {
+			if dropping && continuation(line, false) {
+				continue
+			}
+			dropping = false
 			if name, _, ok := strings.Cut(line, ":"); ok && drop[strings.ToLower(strings.TrimSpace(name))] {
+				dropping = true
 				continue
 			}
 		}
