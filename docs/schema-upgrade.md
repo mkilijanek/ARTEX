@@ -933,8 +933,9 @@ source run of its imported observations, the sha256 of the `assets.json` that wa
       The flag decides, even when the cut leaves valid JSON;
     - is well-formed JSON that decodes as a list of assets but has a field this release does not know:
       `db.ErrASMLegacyArtifactSchemaIncompatible`, `reason=artifact_schema_incompatible`. No field of `assets.json` was
-      removed or renamed up to v0.8.9m (the json tags of `asm/model.go` at every v0.8.xm tag are a subset of this
-      release's), so such a file comes from a build with another format, not from corruption;
+      removed or renamed from v0.8.5m (the first release with ASM) to v0.8.9m (the json tags of `asm/model.go` at
+      each of those tags are a subset of this release's), so such a file comes from a build with another format, not
+      from corruption;
     - is empty or whitespace only, or anything else that is not a valid `assets.json` (a syntax error, a cut the store
       did not flag, a value of the wrong type, trailing data): `db.ErrASMLegacyArtifactInvalid`,
       `reason=artifact_invalid`. An explicit `[]` is a valid, empty artifact. The empty check is the importer's only:
@@ -977,8 +978,10 @@ source run of its imported observations, the sha256 of the `assets.json` that wa
     ```
 
     (an upper bound of the kept set; the exact set is `db.ASMLegacyImportProtection`, also excluding runs with a
-    durable observation and capped at 500 runs). There is no API, metric or schema field for it in v0.9.0m (feature
-    freeze): the log lines and these queries are the operator's view.
+    durable observation and capped at 500 runs). The bound per schedule: at most the 500 newest legacy `assets.json`
+    stored at the upgrade, each at most the artifact cap, and nothing added later. There is no API field, metric or
+    schema column for it in v0.9.0m (feature freeze): the `[asm]` log lines (also in the admin log view, `GET
+    /api/logs` and `/api/logs/history`) and these queries are the operator's view.
   - *Operator recovery procedure for a refused schedule.*
     1. Find it: the `refused` log line of each start (schedule, run, reason), and the pending schedules:
        `SELECT s.id, s.name FROM asm_schedules s WHERE NOT EXISTS (SELECT 1 FROM asm_legacy_imports i WHERE i.schedule_id

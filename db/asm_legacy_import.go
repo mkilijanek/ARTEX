@@ -80,9 +80,9 @@ var (
 	ErrASMLegacyArtifactTruncated = fmt.Errorf("%w: reason=artifact_truncated: the assets.json was cut at its cap and is incomplete", ErrASMLegacyImportRefused)
 	ErrASMLegacyArtifactInvalid   = fmt.Errorf("%w: reason=artifact_invalid: the assets.json is not a valid artifact", ErrASMLegacyImportRefused)
 	// ErrASMLegacyArtifactSchemaIncompatible (owner decision C of 2026-12-25 on #386): the assets.json is well-formed
-	// and decodes as a list of assets, but carries a field this release does not know. No field was ever removed from
-	// or renamed in assets.json up to v0.8.9m, so this is schema drift (a document of another version), not
-	// corruption. Anything else that does not parse stays ErrASMLegacyArtifactInvalid.
+	// and decodes as a list of assets, but carries a field this release does not know. No field of assets.json was
+	// removed or renamed from v0.8.5m (the first release with ASM) to v0.8.9m, so this is schema drift (a document of
+	// another build), not corruption. Anything else that does not parse stays ErrASMLegacyArtifactInvalid.
 	ErrASMLegacyArtifactSchemaIncompatible = fmt.Errorf("%w: reason=artifact_schema_incompatible: the assets.json is well-formed but has a field this release does not know", ErrASMLegacyImportRefused)
 )
 
@@ -260,8 +260,10 @@ func (d *DB) ImportASMLegacyHistory(ctx context.Context, scheduleID int64, lim A
 }
 
 // asmLegacySelectionSQL is the import's selection as SQL, for the retention (decision A): the runs (id, and the size of
-// their assets.json) the import of a schedule without a marker will read, newest first, the newest
-// DefaultASMLegacyImportLimits.MaxRuns legacy runs. Legacy is what asmLegacyRuns keeps: ended (not queued or running),
+// their assets.json) the import of a schedule without a marker may read, newest first: the newest
+// DefaultASMLegacyImportLimits.MaxRuns legacy runs. It is the run bound of the import, so a superset of what the import
+// reads when its observation stop bites (the stop depends on the content; the runs past it are kept too, so the
+// import's over_cap counts stay what they were). Legacy is what asmLegacyRuns keeps: ended (not queued or running),
 // no coverage marker, no observation of another source, an assets.json. It is empty once the schedule has its marker.
 // sched is the placeholder of the schedule id. TestASMLegacyRetentionProtectsExactlyTheSelection pins it to
 // asmLegacyRuns.
@@ -276,9 +278,9 @@ func asmLegacySelectionSQL(sched string) string {
 
 // ASMLegacyImportProtection reports what the retention keeps for the pending legacy import of a schedule (decision A):
 // the number of protected assets.json artifacts and their bytes. 0, 0 once the schedule has its marker.
-func (d *DB) ASMLegacyImportProtection(ctx context.Context, scheduleID int64) (artifacts int, bytes int64, err error) {
-	err = d.QueryRowContext(ctx, `SELECT count(*), COALESCE(sum(size), 0) FROM (`+asmLegacySelectionSQL("$1")+`) p`, scheduleID).Scan(&artifacts, &bytes)
-	return artifacts, bytes, err
+func (d *DB) ASMLegacyImportProtection(ctx context.Context, scheduleID int64) (artifacts int, size int64, err error) {
+	err = d.QueryRowContext(ctx, `SELECT count(*), COALESCE(sum(size), 0) FROM (`+asmLegacySelectionSQL("$1")+`) p`, scheduleID).Scan(&artifacts, &size)
+	return artifacts, size, err
 }
 
 // asmLegacyQuerier is a *sql.Tx (the import) or the pool (the preflight).

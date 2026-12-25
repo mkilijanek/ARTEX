@@ -426,13 +426,14 @@ func TestASMLegacyImportSchemaIncompatibleVersusInvalid(t *testing.T) {
 		{`[{"host":"a.example.test","` + secret + `":1}]`, ErrASMLegacyArtifactSchemaIncompatible},
 		{`[{"host":"a.example.test","ports":[{"port":443,"proto":"tcp","` + secret + `":"x"}]}]`, ErrASMLegacyArtifactSchemaIncompatible},
 		{`[{"host":"a.example.test","http":{"status":200,"` + secret + `":true}}]` + "\n", ErrASMLegacyArtifactSchemaIncompatible},
-		{`[{"host":"` + secret + `","ports":"` + secret + `"}]`, ErrASMLegacyArtifactInvalid},      // a type mismatch is not drift
-		{`[{"host":"a.example.test","` + secret + `":1,"ips":7}]`, ErrASMLegacyArtifactInvalid},    // unknown field and a type mismatch
-		{`{"` + secret + `":"an object"}`, ErrASMLegacyArtifactInvalid},                            // not a list
-		{`[{"host":"a.example.test","` + secret + `":1}] [` + secret, ErrASMLegacyArtifactInvalid}, // trailing data
-		{`[{"host":"a.example.test","` + secret + `":1},`, ErrASMLegacyArtifactInvalid},            // cut
-		{`[{"host":"` + secret + `"x}]`, ErrASMLegacyArtifactInvalid},                              // syntax
-		{`[{"host":7.5e` + "3" + `}]`, ErrASMLegacyArtifactInvalid},                                // number value
+		{`[{"host":"a.example.test","http":{"headers":{"` + secret + `":5}}}]`, ErrASMLegacyArtifactInvalid}, // a map key on the error path
+		{`[{"host":"` + secret + `","ports":"` + secret + `"}]`, ErrASMLegacyArtifactInvalid},                // a type mismatch is not drift
+		{`[{"host":"a.example.test","` + secret + `":1,"ips":7}]`, ErrASMLegacyArtifactInvalid},              // unknown field and a type mismatch
+		{`{"` + secret + `":"an object"}`, ErrASMLegacyArtifactInvalid},                                      // not a list
+		{`[{"host":"a.example.test","` + secret + `":1}] [` + secret, ErrASMLegacyArtifactInvalid},           // trailing data
+		{`[{"host":"a.example.test","` + secret + `":1},`, ErrASMLegacyArtifactInvalid},                      // cut
+		{`[{"host":"` + secret + `"x}]`, ErrASMLegacyArtifactInvalid},                                        // syntax
+		{`[{"host":7.5e` + "3" + `}]`, ErrASMLegacyArtifactInvalid},                                          // number value
 	}
 	for i, c := range cases {
 		sid, bad := legacyRefusalSchedule(t, d, fmt.Sprintf("schema%d", i), []byte(c.doc), false)
