@@ -410,8 +410,8 @@ func TestCycleInvalidationOldItemsNeverCount(t *testing.T) {
 			t.Errorf("%s: old attempts counted in the new cycle: %+v, %v", tc.name, items, err)
 		}
 		fresh := mustOpenCycle(t, newRev, CycleBounds{MaxRuns: 5, MaxAgeDays: 5})
-		v, err := CycleFactVerdict(completedCycle(fresh), 2, 2, []FactEvidence{
-			{EvidenceID: "ev-old", CycleRevision: oldRev, RunSeq: 1, Class: FactQualifyingAbsence}})
+		v, err := CycleFactVerdict(completedCycle(fresh), 2, 2, []CycleFactEvidence{
+			{EvidenceID: "ev-old", CycleRevision: oldRev, RunSeq: 1, Class: CycleEvidenceQualifyingAbsence}})
 		if err != nil || v.Counted != 0 || v.Destroy || v.Latest != "" {
 			t.Errorf("%s: old evidence counted in the new cycle: %+v, %v", tc.name, v, err)
 		}
@@ -421,35 +421,51 @@ func TestCycleInvalidationOldItemsNeverCount(t *testing.T) {
 // completedCycle returns c completed, for tests of the destructive decision.
 func completedCycle(c Cycle) Cycle { c.State = CycleComplete; return c }
 
-func TestCycleClassifyAbsence(t *testing.T) {
+// TestCycleEvidenceFromAbsence: the cycle consumes the C1 verdict and never re-derives it. Only "" and run_incomplete
+// qualify, and only under a current authorization; every other absence reason, known or not, is non-qualifying.
+func TestCycleEvidenceFromAbsence(t *testing.T) {
+	outcomes := []CoverageOutcome{CoverageOK, CoverageEmpty, CoveragePartial, CoverageFailed, CoverageTimeout,
+		CoverageOutOfScope, CoverageBudgetExhausted, CoverageInterrupted, CoverageNotRun, ""}
+	reasons := []string{"", AbsenceReasonCoverageMissing, AbsenceReasonNoTarget, AbsenceReasonNotCapable,
+		AbsenceReasonNoEntry, AbsenceReasonIncomplete, AbsenceReasonFailed, AbsenceReasonOutOfScope,
+		AbsenceReasonCoverageNotAchieved, AbsenceReasonRunIncomplete, AbsenceReasonProducerNotRun,
+		AbsenceReasonConflicting, AbsenceReasonCandidateNoCredit, AbsenceReasonCandidateDNSEmpty, "future_reason"}
+	for _, r := range reasons {
+		for _, o := range outcomes {
+			if got := CycleEvidenceFromAbsence(r, o, false); got != CycleEvidenceUnauthorized {
+				t.Errorf("(%q, %q, unauthorized) = %s", r, o, got)
+			}
+			got := CycleEvidenceFromAbsence(r, o, true)
+			if qualifies := r == "" || r == AbsenceReasonRunIncomplete; (got == CycleEvidenceQualifyingAbsence) != qualifies {
+				t.Errorf("(%q, %q) = %s; qualifying must be %v", r, o, got, qualifies)
+			}
+			if !got.Valid() || got == CycleEvidencePositive {
+				t.Errorf("(%q, %q) = %q", r, o, got)
+			}
+		}
+	}
 	for _, tc := range []struct {
-		o          CoverageOutcome
-		achieved   bool
-		authorized bool
-		want       FactEvidenceClass
+		reason  string
+		outcome CoverageOutcome
+		want    CycleEvidenceClass
 	}{
-		{CoverageOK, true, true, FactQualifyingAbsence},
-		{CoverageEmpty, true, true, FactQualifyingAbsence},
-		{CoverageOK, false, true, FactIncomplete},
-		{CoverageEmpty, true, false, FactUnauthorized},
-		{CoverageOutOfScope, true, true, FactUnauthorized},
-		{CoverageFailed, true, true, FactFailed},
-		{CoverageTimeout, true, true, FactFailed},
-		{CoverageBudgetExhausted, true, true, FactTruncated},
-		{CoverageInterrupted, true, true, FactInterrupted},
-		{CoveragePartial, true, true, FactIncomplete},
-		{CoverageNotRun, true, true, FactIncomplete},
-		{"", true, true, FactIncomplete},
+		{AbsenceReasonFailed, CoverageTimeout, CycleEvidenceFailed},
+		{AbsenceReasonOutOfScope, CoverageOutOfScope, CycleEvidenceUnauthorized},
+		{AbsenceReasonIncomplete, CoverageBudgetExhausted, CycleEvidenceTruncated},
+		{AbsenceReasonIncomplete, CoverageInterrupted, CycleEvidenceInterrupted},
+		{AbsenceReasonIncomplete, CoveragePartial, CycleEvidenceIncomplete},
+		{AbsenceReasonNotCapable, CoverageOK, CycleEvidenceIncomplete},
+		{AbsenceReasonCoverageNotAchieved, CoverageOK, CycleEvidenceIncomplete},
 	} {
-		if got := ClassifyAbsence(tc.o, tc.achieved, tc.authorized); got != tc.want {
-			t.Errorf("ClassifyAbsence(%q, %v, %v) = %s, want %s", tc.o, tc.achieved, tc.authorized, got, tc.want)
+		if got := CycleEvidenceFromAbsence(tc.reason, tc.outcome, true); got != tc.want {
+			t.Errorf("(%q, %q) = %s, want %s", tc.reason, tc.outcome, got, tc.want)
 		}
 	}
 }
 
 // ev is fact evidence of the cycle revision "rev".
-func ev(id string, run, seq int, c FactEvidenceClass) FactEvidence {
-	return FactEvidence{EvidenceID: id, CycleRevision: "rev", RunSeq: run, Seq: seq, Class: c}
+func ev(id string, run, seq int, c CycleEvidenceClass) CycleFactEvidence {
+	return CycleFactEvidence{EvidenceID: id, CycleRevision: "rev", RunSeq: run, Seq: seq, Class: c}
 }
 
 func TestCycleFactVerdict(t *testing.T) {
@@ -461,70 +477,70 @@ func TestCycleFactVerdict(t *testing.T) {
 	type want struct {
 		missed, counted int
 		reset           bool
-		latest          FactEvidenceClass
+		latest          CycleEvidenceClass
 		destroy, pend   bool
 	}
 	for _, tc := range []struct {
 		name      string
 		c         Cycle
 		base, thr int
-		evidence  []FactEvidence
+		evidence  []CycleFactEvidence
 		want      want
 	}{
 		{"no evidence", done, 0, 2, nil, want{}},
 		{"counter already at threshold, no evidence in the cycle (answer 2)", done, 3, 2, nil,
 			want{missed: 3, pend: true}},
 		{"counter at threshold, only failed evidence in the cycle", done, 3, 2,
-			[]FactEvidence{ev("e1", 1, 0, FactFailed)}, want{missed: 3, latest: FactFailed, pend: true}},
+			[]CycleFactEvidence{ev("e1", 1, 0, CycleEvidenceFailed)}, want{missed: 3, latest: CycleEvidenceFailed, pend: true}},
 		{"one miss reaches the threshold in the completing cycle", done, 1, 2,
-			[]FactEvidence{ev("e1", 2, 0, FactQualifyingAbsence)},
-			want{missed: 2, counted: 1, latest: FactQualifyingAbsence, destroy: true}},
-		{"misses in three runs count once each", done, 0, 3, []FactEvidence{
-			ev("e1", 1, 0, FactQualifyingAbsence), ev("e2", 2, 0, FactQualifyingAbsence), ev("e3", 3, 0, FactQualifyingAbsence)},
-			want{missed: 3, counted: 3, latest: FactQualifyingAbsence, destroy: true}},
-		{"two pieces of evidence in one run are one miss", done, 0, 2, []FactEvidence{
-			ev("e1", 1, 0, FactQualifyingAbsence), ev("e2", 1, 1, FactQualifyingAbsence)},
-			want{missed: 1, counted: 1, latest: FactQualifyingAbsence}},
-		{"miss in run 1, no later evidence: +1 once", done, 0, 3, []FactEvidence{ev("e1", 1, 0, FactQualifyingAbsence)},
-			want{missed: 1, counted: 1, latest: FactQualifyingAbsence}},
-		{"miss in run 1, positive in run 3: reset, not removed", done, 1, 2, []FactEvidence{
-			ev("e1", 1, 0, FactQualifyingAbsence), ev("p3", 3, 0, FactPositive)},
-			want{missed: 0, counted: 1, reset: true, latest: FactPositive}},
-		{"positive then misses: counts again from 0", done, 5, 2, []FactEvidence{
-			ev("p1", 1, 0, FactPositive), ev("e2", 2, 0, FactQualifyingAbsence), ev("e3", 3, 0, FactQualifyingAbsence)},
-			want{missed: 2, counted: 2, reset: true, latest: FactQualifyingAbsence, destroy: true}},
-		{"positive and miss in one run: positive wins", done, 1, 2, []FactEvidence{
-			ev("e1", 1, 5, FactQualifyingAbsence), ev("p1", 1, 0, FactPositive)},
-			want{missed: 0, reset: true, latest: FactPositive}},
-		{"failed, truncated, interrupted, unauthorized, incomplete never make an absence", done, 1, 2, []FactEvidence{
-			ev("f", 1, 0, FactFailed), ev("t", 2, 0, FactTruncated), ev("i", 3, 0, FactInterrupted),
-			ev("u", 4, 0, FactUnauthorized), ev("n", 5, 0, FactIncomplete)},
-			want{missed: 1, latest: FactIncomplete}},
-		{"non-qualifying evidence neither increments nor resets", done, 0, 2, []FactEvidence{
-			ev("e1", 1, 0, FactQualifyingAbsence), ev("f2", 2, 0, FactFailed), ev("e3", 3, 0, FactQualifyingAbsence)},
-			want{missed: 2, counted: 2, latest: FactQualifyingAbsence, destroy: true}},
-		{"a later non-qualifying run blocks destruction", done, 0, 2, []FactEvidence{
-			ev("e1", 1, 0, FactQualifyingAbsence), ev("e2", 2, 0, FactQualifyingAbsence), ev("t3", 3, 0, FactTruncated)},
-			want{missed: 2, counted: 2, latest: FactTruncated, pend: true}},
-		{"within a run, the latest evidence decides: failed then qualifying", done, 1, 2, []FactEvidence{
-			ev("f", 1, 0, FactFailed), ev("e", 1, 1, FactQualifyingAbsence)},
-			want{missed: 2, counted: 1, latest: FactQualifyingAbsence, destroy: true}},
-		{"within a run, qualifying then interrupted: no miss", done, 1, 2, []FactEvidence{
-			ev("e", 1, 0, FactQualifyingAbsence), ev("x", 1, 1, FactInterrupted)},
-			want{missed: 1, latest: FactInterrupted}},
-		{"within a run, a tie goes to the non-qualifying evidence", done, 1, 2, []FactEvidence{
-			ev("a", 1, 0, FactQualifyingAbsence), ev("z", 1, 0, FactUnauthorized)},
-			want{missed: 1, latest: FactUnauthorized}},
-		{"open cycle never destroys", open, 1, 2, []FactEvidence{ev("e1", 1, 0, FactQualifyingAbsence)},
-			want{missed: 2, counted: 1, latest: FactQualifyingAbsence, pend: true}},
-		{"expired cycle never destroys", expired, 1, 2, []FactEvidence{ev("e1", 1, 0, FactQualifyingAbsence)},
-			want{missed: 2, counted: 1, latest: FactQualifyingAbsence, pend: true}},
-		{"invalidated cycle never destroys", invalidated, 1, 2, []FactEvidence{ev("e1", 1, 0, FactQualifyingAbsence)},
-			want{missed: 2, counted: 1, latest: FactQualifyingAbsence, pend: true}},
-		{"abandoned cycle never destroys", abandoned, 1, 2, []FactEvidence{ev("e1", 1, 0, FactQualifyingAbsence)},
-			want{missed: 2, counted: 1, latest: FactQualifyingAbsence, pend: true}},
-		{"below threshold in a complete cycle", done, 0, 3, []FactEvidence{ev("e1", 1, 0, FactQualifyingAbsence)},
-			want{missed: 1, counted: 1, latest: FactQualifyingAbsence}},
+			[]CycleFactEvidence{ev("e1", 2, 0, CycleEvidenceQualifyingAbsence)},
+			want{missed: 2, counted: 1, latest: CycleEvidenceQualifyingAbsence, destroy: true}},
+		{"misses in three runs count once each", done, 0, 3, []CycleFactEvidence{
+			ev("e1", 1, 0, CycleEvidenceQualifyingAbsence), ev("e2", 2, 0, CycleEvidenceQualifyingAbsence), ev("e3", 3, 0, CycleEvidenceQualifyingAbsence)},
+			want{missed: 3, counted: 3, latest: CycleEvidenceQualifyingAbsence, destroy: true}},
+		{"two pieces of evidence in one run are one miss", done, 0, 2, []CycleFactEvidence{
+			ev("e1", 1, 0, CycleEvidenceQualifyingAbsence), ev("e2", 1, 1, CycleEvidenceQualifyingAbsence)},
+			want{missed: 1, counted: 1, latest: CycleEvidenceQualifyingAbsence}},
+		{"miss in run 1, no later evidence: +1 once", done, 0, 3, []CycleFactEvidence{ev("e1", 1, 0, CycleEvidenceQualifyingAbsence)},
+			want{missed: 1, counted: 1, latest: CycleEvidenceQualifyingAbsence}},
+		{"miss in run 1, positive in run 3: reset, not removed", done, 1, 2, []CycleFactEvidence{
+			ev("e1", 1, 0, CycleEvidenceQualifyingAbsence), ev("p3", 3, 0, CycleEvidencePositive)},
+			want{missed: 0, counted: 1, reset: true, latest: CycleEvidencePositive}},
+		{"positive then misses: counts again from 0", done, 5, 2, []CycleFactEvidence{
+			ev("p1", 1, 0, CycleEvidencePositive), ev("e2", 2, 0, CycleEvidenceQualifyingAbsence), ev("e3", 3, 0, CycleEvidenceQualifyingAbsence)},
+			want{missed: 2, counted: 2, reset: true, latest: CycleEvidenceQualifyingAbsence, destroy: true}},
+		{"positive and miss in one run: positive wins", done, 1, 2, []CycleFactEvidence{
+			ev("e1", 1, 5, CycleEvidenceQualifyingAbsence), ev("p1", 1, 0, CycleEvidencePositive)},
+			want{missed: 0, reset: true, latest: CycleEvidencePositive}},
+		{"failed, truncated, interrupted, unauthorized, incomplete never make an absence", done, 1, 2, []CycleFactEvidence{
+			ev("f", 1, 0, CycleEvidenceFailed), ev("t", 2, 0, CycleEvidenceTruncated), ev("i", 3, 0, CycleEvidenceInterrupted),
+			ev("u", 4, 0, CycleEvidenceUnauthorized), ev("n", 5, 0, CycleEvidenceIncomplete)},
+			want{missed: 1, latest: CycleEvidenceIncomplete}},
+		{"non-qualifying evidence neither increments nor resets", done, 0, 2, []CycleFactEvidence{
+			ev("e1", 1, 0, CycleEvidenceQualifyingAbsence), ev("f2", 2, 0, CycleEvidenceFailed), ev("e3", 3, 0, CycleEvidenceQualifyingAbsence)},
+			want{missed: 2, counted: 2, latest: CycleEvidenceQualifyingAbsence, destroy: true}},
+		{"a later non-qualifying run blocks destruction", done, 0, 2, []CycleFactEvidence{
+			ev("e1", 1, 0, CycleEvidenceQualifyingAbsence), ev("e2", 2, 0, CycleEvidenceQualifyingAbsence), ev("t3", 3, 0, CycleEvidenceTruncated)},
+			want{missed: 2, counted: 2, latest: CycleEvidenceTruncated, pend: true}},
+		{"within a run, the latest evidence decides: failed then qualifying", done, 1, 2, []CycleFactEvidence{
+			ev("f", 1, 0, CycleEvidenceFailed), ev("e", 1, 1, CycleEvidenceQualifyingAbsence)},
+			want{missed: 2, counted: 1, latest: CycleEvidenceQualifyingAbsence, destroy: true}},
+		{"within a run, qualifying then interrupted: no miss", done, 1, 2, []CycleFactEvidence{
+			ev("e", 1, 0, CycleEvidenceQualifyingAbsence), ev("x", 1, 1, CycleEvidenceInterrupted)},
+			want{missed: 1, latest: CycleEvidenceInterrupted}},
+		{"within a run, a tie goes to the non-qualifying evidence", done, 1, 2, []CycleFactEvidence{
+			ev("a", 1, 0, CycleEvidenceQualifyingAbsence), ev("z", 1, 0, CycleEvidenceUnauthorized)},
+			want{missed: 1, latest: CycleEvidenceUnauthorized}},
+		{"open cycle never destroys", open, 1, 2, []CycleFactEvidence{ev("e1", 1, 0, CycleEvidenceQualifyingAbsence)},
+			want{missed: 2, counted: 1, latest: CycleEvidenceQualifyingAbsence, pend: true}},
+		{"expired cycle never destroys", expired, 1, 2, []CycleFactEvidence{ev("e1", 1, 0, CycleEvidenceQualifyingAbsence)},
+			want{missed: 2, counted: 1, latest: CycleEvidenceQualifyingAbsence, pend: true}},
+		{"invalidated cycle never destroys", invalidated, 1, 2, []CycleFactEvidence{ev("e1", 1, 0, CycleEvidenceQualifyingAbsence)},
+			want{missed: 2, counted: 1, latest: CycleEvidenceQualifyingAbsence, pend: true}},
+		{"abandoned cycle never destroys", abandoned, 1, 2, []CycleFactEvidence{ev("e1", 1, 0, CycleEvidenceQualifyingAbsence)},
+			want{missed: 2, counted: 1, latest: CycleEvidenceQualifyingAbsence, pend: true}},
+		{"below threshold in a complete cycle", done, 0, 3, []CycleFactEvidence{ev("e1", 1, 0, CycleEvidenceQualifyingAbsence)},
+			want{missed: 1, counted: 1, latest: CycleEvidenceQualifyingAbsence}},
 	} {
 		got, err := CycleFactVerdict(tc.c, tc.base, tc.thr, tc.evidence)
 		w := FactVerdict{MissedRuns: tc.want.missed, Counted: tc.want.counted, Reset: tc.want.reset,
@@ -537,22 +553,22 @@ func TestCycleFactVerdict(t *testing.T) {
 
 func TestCycleFactVerdictNoDoubleCount(t *testing.T) {
 	done := completedCycle(mustOpenCycle(t, "rev", CycleBounds{MaxRuns: 5, MaxAgeDays: 5}))
-	evidence := []FactEvidence{ev("e1", 1, 0, FactQualifyingAbsence), ev("f2", 2, 0, FactFailed),
-		ev("e2", 2, 1, FactQualifyingAbsence), ev("e3", 3, 0, FactQualifyingAbsence)}
+	evidence := []CycleFactEvidence{ev("e1", 1, 0, CycleEvidenceQualifyingAbsence), ev("f2", 2, 0, CycleEvidenceFailed),
+		ev("e2", 2, 1, CycleEvidenceQualifyingAbsence), ev("e3", 3, 0, CycleEvidenceQualifyingAbsence)}
 	base, err := CycleFactVerdict(done, 0, 3, evidence)
 	if err != nil || base.MissedRuns != 3 || base.Counted != 3 || !base.Destroy {
 		t.Fatalf("base verdict %+v, %v", base, err)
 	}
 	for _, tc := range []struct {
 		name     string
-		evidence []FactEvidence
+		evidence []CycleFactEvidence
 	}{
-		{"the whole evidence replayed", append(append([]FactEvidence(nil), evidence...), evidence...)},
-		{"a retry writes e1 again", append(append([]FactEvidence(nil), evidence...), ev("e1", 1, 0, FactQualifyingAbsence))},
-		{"the completing run re-records e1 as its own", append(append([]FactEvidence(nil), evidence...),
-			ev("e1", 3, 7, FactQualifyingAbsence))},
-		{"the completing run re-records every earlier piece", append(append([]FactEvidence(nil), evidence...),
-			ev("e1", 3, 1, FactQualifyingAbsence), ev("e2", 3, 2, FactQualifyingAbsence), ev("f2", 3, 3, FactFailed))},
+		{"the whole evidence replayed", append(append([]CycleFactEvidence(nil), evidence...), evidence...)},
+		{"a retry writes e1 again", append(append([]CycleFactEvidence(nil), evidence...), ev("e1", 1, 0, CycleEvidenceQualifyingAbsence))},
+		{"the completing run re-records e1 as its own", append(append([]CycleFactEvidence(nil), evidence...),
+			ev("e1", 3, 7, CycleEvidenceQualifyingAbsence))},
+		{"the completing run re-records every earlier piece", append(append([]CycleFactEvidence(nil), evidence...),
+			ev("e1", 3, 1, CycleEvidenceQualifyingAbsence), ev("e2", 3, 2, CycleEvidenceQualifyingAbsence), ev("f2", 3, 3, CycleEvidenceFailed))},
 	} {
 		got, err := CycleFactVerdict(done, 0, 3, tc.evidence)
 		if err != nil || got != base {
@@ -561,16 +577,16 @@ func TestCycleFactVerdictNoDoubleCount(t *testing.T) {
 	}
 	// A replayed miss from run 1 recorded again in run 4 does not count in run 4, so it cannot outrank a positive in
 	// run 3 and make the latest evidence look like an absence.
-	withPositive := []FactEvidence{ev("e1", 1, 0, FactQualifyingAbsence), ev("p3", 3, 0, FactPositive),
-		ev("e1", 4, 0, FactQualifyingAbsence)}
+	withPositive := []CycleFactEvidence{ev("e1", 1, 0, CycleEvidenceQualifyingAbsence), ev("p3", 3, 0, CycleEvidencePositive),
+		ev("e1", 4, 0, CycleEvidenceQualifyingAbsence)}
 	got, err := CycleFactVerdict(done, 2, 2, withPositive)
-	if err != nil || got.MissedRuns != 0 || got.Latest != FactPositive || got.Destroy {
+	if err != nil || got.MissedRuns != 0 || got.Latest != CycleEvidencePositive || got.Destroy {
 		t.Errorf("replayed miss after a positive: %+v, %v", got, err)
 	}
 	// Order of the input never matters.
 	rng := rand.New(rand.NewSource(340))
 	for i := 0; i < 50; i++ {
-		p := append(append([]FactEvidence(nil), evidence...), evidence[0], evidence[2])
+		p := append(append([]CycleFactEvidence(nil), evidence...), evidence[0], evidence[2])
 		rng.Shuffle(len(p), func(a, b int) { p[a], p[b] = p[b], p[a] })
 		if got, err := CycleFactVerdict(done, 0, 3, p); err != nil || got != base {
 			t.Fatalf("permutation %v: %+v, %v", p, got, err)
@@ -584,10 +600,10 @@ func TestCycleFactVerdictNoDoubleCount(t *testing.T) {
 
 func TestCycleFactVerdictRefusals(t *testing.T) {
 	done := completedCycle(mustOpenCycle(t, "rev", CycleBounds{MaxRuns: 5, MaxAgeDays: 5}))
-	conflicts := map[string][]FactEvidence{
-		"same id, other class": {ev("e1", 1, 0, FactQualifyingAbsence), ev("e1", 1, 0, FactPositive)},
-		"same id, other revision": {ev("e1", 1, 0, FactQualifyingAbsence),
-			{EvidenceID: "e1", CycleRevision: "old", RunSeq: 1, Class: FactQualifyingAbsence}},
+	conflicts := map[string][]CycleFactEvidence{
+		"same id, other class": {ev("e1", 1, 0, CycleEvidenceQualifyingAbsence), ev("e1", 1, 0, CycleEvidencePositive)},
+		"same id, other revision": {ev("e1", 1, 0, CycleEvidenceQualifyingAbsence),
+			{EvidenceID: "e1", CycleRevision: "old", RunSeq: 1, Class: CycleEvidenceQualifyingAbsence}},
 	}
 	for name, e := range conflicts {
 		if _, err := CycleFactVerdict(done, 0, 2, e); !errors.Is(err, ErrCycleEvidenceConflict) {
@@ -597,16 +613,16 @@ func TestCycleFactVerdictRefusals(t *testing.T) {
 	invalid := map[string]struct {
 		c         Cycle
 		base, thr int
-		e         []FactEvidence
+		e         []CycleFactEvidence
 	}{
 		"threshold 0":      {done, 0, 0, nil},
 		"negative counter": {done, -1, 2, nil},
 		"bad state":        {Cycle{Revision: "rev", State: "x"}, 0, 2, nil},
-		"empty id":         {done, 0, 2, []FactEvidence{ev("", 1, 0, FactPositive)}},
-		"unsafe id":        {done, 0, 2, []FactEvidence{ev("a b", 1, 0, FactPositive)}},
-		"run 0":            {done, 0, 2, []FactEvidence{ev("e", 0, 0, FactPositive)}},
-		"negative seq":     {done, 0, 2, []FactEvidence{ev("e", 1, -1, FactPositive)}},
-		"unknown class":    {done, 0, 2, []FactEvidence{ev("e", 1, 0, "absent")}},
+		"empty id":         {done, 0, 2, []CycleFactEvidence{ev("", 1, 0, CycleEvidencePositive)}},
+		"unsafe id":        {done, 0, 2, []CycleFactEvidence{ev("a b", 1, 0, CycleEvidencePositive)}},
+		"run 0":            {done, 0, 2, []CycleFactEvidence{ev("e", 0, 0, CycleEvidencePositive)}},
+		"negative seq":     {done, 0, 2, []CycleFactEvidence{ev("e", 1, -1, CycleEvidencePositive)}},
+		"unknown class":    {done, 0, 2, []CycleFactEvidence{ev("e", 1, 0, "absent")}},
 	}
 	for name, tc := range invalid {
 		if _, err := CycleFactVerdict(tc.c, tc.base, tc.thr, tc.e); !errors.Is(err, ErrCycleInvalid) {

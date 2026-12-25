@@ -380,73 +380,82 @@ func EvaluateCycleItems(cycleRevision string, mandatory []string, attempts []Cyc
 	return out, nil
 }
 
-// FactEvidenceClass classifies one piece of evidence about a fact (an asset, port, service or finding) in a cycle.
-type FactEvidenceClass string
+// CycleEvidenceClass classifies one piece of evidence about a fact (an asset, port, service or finding) in a cycle.
+type CycleEvidenceClass string
 
 const (
-	FactPositive          FactEvidenceClass = "positive"           // the fact was observed: resets the counter
-	FactQualifyingAbsence FactEvidenceClass = "qualifying_absence" // qualifying negative evidence (C1/C2): one miss
+	CycleEvidencePositive          CycleEvidenceClass = "positive"           // the fact was observed: resets the counter
+	CycleEvidenceQualifyingAbsence CycleEvidenceClass = "qualifying_absence" // qualifying negative evidence (C1/C2): one miss
 	// Non-qualifying classes: they neither increment nor reset the counter, and never make an absence.
-	FactFailed       FactEvidenceClass = "failed"       // failed or timeout
-	FactTruncated    FactEvidenceClass = "truncated"    // budget_exhausted: the run's cap or window refused the check
-	FactInterrupted  FactEvidenceClass = "interrupted"  // the run was interrupted before the check finished
-	FactUnauthorized FactEvidenceClass = "unauthorized" // out of scope, revoked or stale authorization
-	FactIncomplete   FactEvidenceClass = "incomplete"   // partial, not_run, or required coverage not achieved
+	CycleEvidenceFailed       CycleEvidenceClass = "failed"       // failed or timeout
+	CycleEvidenceTruncated    CycleEvidenceClass = "truncated"    // budget_exhausted: the run's cap or window refused the check
+	CycleEvidenceInterrupted  CycleEvidenceClass = "interrupted"  // the run was interrupted before the check finished
+	CycleEvidenceUnauthorized CycleEvidenceClass = "unauthorized" // out of scope, revoked or stale authorization
+	CycleEvidenceIncomplete   CycleEvidenceClass = "incomplete"   // partial, not_run, or required coverage not achieved
 )
 
 // Valid reports whether c is one of the classes.
-func (c FactEvidenceClass) Valid() bool {
+func (c CycleEvidenceClass) Valid() bool {
 	switch c {
-	case FactPositive, FactQualifyingAbsence, FactFailed, FactTruncated, FactInterrupted, FactUnauthorized,
-		FactIncomplete:
+	case CycleEvidencePositive, CycleEvidenceQualifyingAbsence, CycleEvidenceFailed, CycleEvidenceTruncated, CycleEvidenceInterrupted, CycleEvidenceUnauthorized,
+		CycleEvidenceIncomplete:
 		return true
 	}
 	return false
 }
 
-// ClassifyAbsence classifies an unobserved fact from the outcome of the capable check on its target: a qualifying
-// absence only for ok or empty with the required coverage achieved, under a current authorization. Everything else
-// is a non-qualifying class.
-func ClassifyAbsence(outcome CoverageOutcome, coverageAchieved, authorized bool) FactEvidenceClass {
+// CycleEvidenceFromAbsence maps the C1 verdict on an unobserved fact in one cycle run to its evidence class. It does
+// not judge coverage itself: reason is the absence reason the Diff coverage classification (diff_coverage.go qualify)
+// gave the fact, "" for qualifying negative evidence in a complete run, and outcome is the outcome of the entry
+// (UnverifiedAbsence.Outcome). authorized is false when the run's authorization was revoked or stale.
+//
+//   - Qualifying absence: "" and AbsenceReasonRunIncomplete (qualifying evidence in a run that is not complete; each
+//     cycle run counts its own qualifying misses as a mode B partial run does, plan section 1.4).
+//   - AbsenceReasonFailed: failed. AbsenceReasonOutOfScope, or !authorized: unauthorized.
+//   - AbsenceReasonIncomplete: truncated for budget_exhausted, interrupted for interrupted, incomplete otherwise.
+//   - Every other reason (coverage_missing, no_target, not_capable, no_entry, coverage_not_achieved,
+//     producer_not_run, conflicting, the candidate reasons) and any unknown reason: incomplete.
+func CycleEvidenceFromAbsence(reason string, outcome CoverageOutcome, authorized bool) CycleEvidenceClass {
 	if !authorized {
-		return FactUnauthorized
+		return CycleEvidenceUnauthorized
 	}
-	switch outcome {
-	case CoverageOK, CoverageEmpty:
-		if coverageAchieved {
-			return FactQualifyingAbsence
+	switch reason {
+	case "", AbsenceReasonRunIncomplete:
+		return CycleEvidenceQualifyingAbsence
+	case AbsenceReasonFailed:
+		return CycleEvidenceFailed
+	case AbsenceReasonOutOfScope:
+		return CycleEvidenceUnauthorized
+	case AbsenceReasonIncomplete:
+		switch outcome {
+		case CoverageBudgetExhausted:
+			return CycleEvidenceTruncated
+		case CoverageInterrupted:
+			return CycleEvidenceInterrupted
 		}
-	case CoverageFailed, CoverageTimeout:
-		return FactFailed
-	case CoverageBudgetExhausted:
-		return FactTruncated
-	case CoverageInterrupted:
-		return FactInterrupted
-	case CoverageOutOfScope:
-		return FactUnauthorized
 	}
-	return FactIncomplete
+	return CycleEvidenceIncomplete
 }
 
-// FactEvidence is one piece of evidence about one fact within a cycle.
-type FactEvidence struct {
+// CycleFactEvidence is one piece of evidence about one fact within a cycle.
+type CycleFactEvidence struct {
 	// EvidenceID is the identity of the evidence (for example the coverage attempt's evidence reference, or the
 	// observation's identity). A write, retry or replay of the same evidence carries the same ID; it is the dedupe key.
 	EvidenceID    string
-	CycleRevision string            // the cycle revision the evidence was produced under
-	RunSeq        int               // order of the run within the cycle, from 1
-	Seq           int               // order within the run (the run's classification order, C3)
-	Class         FactEvidenceClass // its classification
+	CycleRevision string             // the cycle revision the evidence was produced under
+	RunSeq        int                // order of the run within the cycle, from 1
+	Seq           int                // order within the run (the run's classification order, C3)
+	Class         CycleEvidenceClass // its classification
 }
 
 // FactVerdict is the per-cycle verdict for one fact.
 type FactVerdict struct {
-	MissedRuns int               // the counter after the cycle's evidence
-	Counted    int               // misses the cycle added (one per run at most)
-	Reset      bool              // a positive observation in the cycle reset the counter
-	Latest     FactEvidenceClass // the class of the latest run with evidence ("" without evidence)
-	Destroy    bool              // the cycle authorizes the destructive transition (removal or resolution)
-	Pending    bool              // at or above the threshold, but not destroyed
+	MissedRuns int                // the counter after the cycle's evidence
+	Counted    int                // misses the cycle added (one per run at most)
+	Reset      bool               // a positive observation in the cycle reset the counter
+	Latest     CycleEvidenceClass // the class of the latest run with evidence ("" without evidence)
+	Destroy    bool               // the cycle authorizes the destructive transition (removal or resolution)
+	Pending    bool               // at or above the threshold, but not destroyed
 }
 
 // CycleFactVerdict computes the verdict for one fact over the cycle's evidence, starting from the counter baseMissed
@@ -464,11 +473,11 @@ type FactVerdict struct {
 //     never destroys (owner answer 2). Open, expired, invalidated and abandoned cycles never destroy.
 //
 // The result does not depend on the order of evidence.
-func CycleFactVerdict(c Cycle, baseMissed, threshold int, evidence []FactEvidence) (FactVerdict, error) {
+func CycleFactVerdict(c Cycle, baseMissed, threshold int, evidence []CycleFactEvidence) (FactVerdict, error) {
 	if baseMissed < 0 || threshold < 1 || !c.State.Valid() {
 		return FactVerdict{}, fmt.Errorf("%w: counter, threshold or state", ErrCycleInvalid)
 	}
-	byID := map[string]FactEvidence{}
+	byID := map[string]CycleFactEvidence{}
 	for _, e := range evidence {
 		if e.EvidenceID == "" || !validCoverageEvidence(e.EvidenceID) || e.RunSeq < 1 || e.Seq < 0 || !e.Class.Valid() {
 			return FactVerdict{}, fmt.Errorf("%w: fact evidence", ErrCycleInvalid)
@@ -485,14 +494,14 @@ func CycleFactVerdict(c Cycle, baseMissed, threshold int, evidence []FactEvidenc
 			byID[e.EvidenceID] = e
 		}
 	}
-	list := make([]FactEvidence, 0, len(byID))
+	list := make([]CycleFactEvidence, 0, len(byID))
 	for _, e := range byID {
 		if e.CycleRevision == c.Revision {
 			list = append(list, e)
 		}
 	}
-	nonQualifying := func(e FactEvidence) int {
-		if e.Class == FactPositive || e.Class == FactQualifyingAbsence {
+	nonQualifying := func(e CycleFactEvidence) int {
+		if e.Class == CycleEvidencePositive || e.Class == CycleEvidenceQualifyingAbsence {
 			return 0
 		}
 		return 1
@@ -512,23 +521,23 @@ func CycleFactVerdict(c Cycle, baseMissed, threshold int, evidence []FactEvidenc
 	})
 	v := FactVerdict{MissedRuns: baseMissed}
 	for i := 0; i < len(list); {
-		run, class := list[i].RunSeq, FactEvidenceClass("")
+		run, class := list[i].RunSeq, CycleEvidenceClass("")
 		for ; i < len(list) && list[i].RunSeq == run; i++ {
-			if class != FactPositive {
+			if class != CycleEvidencePositive {
 				class = list[i].Class
 			}
 		}
 		switch class {
-		case FactPositive:
+		case CycleEvidencePositive:
 			v.MissedRuns, v.Reset = 0, true
-		case FactQualifyingAbsence:
+		case CycleEvidenceQualifyingAbsence:
 			v.MissedRuns++
 			v.Counted++
 		}
 		v.Latest = class
 	}
 	atThreshold := v.MissedRuns >= threshold
-	v.Destroy = c.State == CycleComplete && atThreshold && v.Latest == FactQualifyingAbsence
+	v.Destroy = c.State == CycleComplete && atThreshold && v.Latest == CycleEvidenceQualifyingAbsence
 	v.Pending = atThreshold && !v.Destroy
 	return v, nil
 }
