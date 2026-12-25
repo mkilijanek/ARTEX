@@ -13,6 +13,10 @@ All notable changes to this project are documented in this file. The format is b
   carried value is listed in `changes.json` `unverified` with the new kind `tls`, reason `not_capable` (ADR 0022 C1: no
   check can establish a TLS value absent). A different certificate that the run observed is still a change. A legacy
   complete run keeps the legacy rule. A legacy partial run, such as a salvaged interrupted run, now carries the value too.
+- The carry ends only when the asset is removed, or when, in a run with a coverage version, a qualifying `port_scan`
+  closed every port of the asset and the run observed no other port (owner decision Q2 on #654). The closure is listed
+  in `closed_ports`, with no certificate change to an empty value. ADR 0022 section 2.4 records this narrow TLS-only
+  exception.
 
 ### Security: a host delete on Windows no longer selects a store directory through a path alias (Refs #558)
 

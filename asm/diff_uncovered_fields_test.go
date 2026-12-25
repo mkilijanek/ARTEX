@@ -194,3 +194,111 @@ func TestDiffObservedTLSChangeIsStillAChange(t *testing.T) {
 		})
 	}
 }
+
+// Owner decision Q2 on #654 (2026-12-25): the baseline TLS stops being carried only when qualifying evidence confirms
+// that every relevant TLS endpoint closed, or the asset is removed. assets.json does not tie the TLS to a port, so every
+// baseline port is relevant. A closure is reported in closed_ports, never as a certificate change to an empty value.
+func TestDiffTLSCarryEndsOnlyWhenEveryEndpointClosed(t *testing.T) {
+	const host = "w.example.test"
+	exp := t0.AddDate(0, 3, 0)
+	base := withTLS(asset(host, port(443, "https", ""), port(8443, "https", "")), "aa11", "R3", exp)
+	scan := func(detail string) *CoverageManifest {
+		var m CoverageManifest
+		mustAdd(t, &m, CoverageEntry{Check: CheckDNS, Target: host, Outcome: CoverageOK})
+		mustAdd(t, &m, CoverageEntry{Check: CheckPortScan, Target: host, Outcome: CoverageOK, Detail: detail})
+		return &m
+	}
+	opts := func(complete bool, m *CoverageManifest, scanned ...int) DiffOptions {
+		o := covOpts(m)
+		o.Complete = complete
+		o.ScannedPorts = map[string][]int{host: scanned}
+		return o
+	}
+	pr := func(n int) PortRef { return PortRef{Asset: host, Port: n, Proto: "tcp"} }
+	tlsU := []UnverifiedAbsence{{Kind: FactTLS, Asset: host, Check: CheckTLS, Status: AbsenceUnverified, Reason: AbsenceReasonNotCapable}}
+
+	cases := []struct {
+		name       string
+		base       Asset
+		cur        Asset
+		opts       DiffOptions
+		wantTLS    bool
+		wantClosed []PortRef
+		wantU      []UnverifiedAbsence // the tls entries of unverified
+	}{
+		{"all TLS ports closed", base, asset(host), opts(true, scan(""), 443, 8443), false, []PortRef{pr(443), pr(8443)}, nil},
+		{"one TLS endpoint closed, one remaining", base, asset(host, port(8443, "https", "")), opts(true, scan(""), 443, 8443), true, []PortRef{pr(443)}, tlsU},
+		{"partial coverage: one port not in the scanned set", base, asset(host), opts(true, scan(""), 443), true, []PortRef{pr(443)}, tlsU},
+		{"filtered scan: no port closure qualifies", base, asset(host), opts(true, scan("FILTERED"), 443, 8443), true, nil, tlsU},
+		{"partial run: no port closure qualifies", base, asset(host), opts(false, scan(""), 443, 8443), true, nil, tlsU},
+		{"a new port opened: it may serve the TLS", base, asset(host, port(9443, "", "")), opts(true, scan(""), 443, 8443, 9443), true, []PortRef{pr(443), pr(8443)}, tlsU},
+		{"missing endpoint provenance: baseline TLS without ports", withTLS(asset(host), "aa11", "R3", exp), asset(host), opts(true, scan("")), true, nil, tlsU},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := Diff(Snapshot{Assets: []Asset{tc.base}}, Snapshot{Assets: []Asset{tc.cur}}, tc.opts)
+			if got := r.Changes.CertificateChanges; len(got) != 0 {
+				t.Errorf("certificate_changes %+v: a closure or a missing value is never a certificate change", got)
+			}
+			if got := r.Changes.ClosedPorts; !reflect.DeepEqual(got, tc.wantClosed) && !(len(got) == 0 && len(tc.wantClosed) == 0) {
+				t.Errorf("closed_ports %+v, want %+v", got, tc.wantClosed)
+			}
+			a, ok := findAsset(t, r.Assets, host)
+			if !ok {
+				t.Fatalf("asset %s not stored", host)
+			}
+			if tc.wantTLS && !reflect.DeepEqual(a.TLS, tc.base.TLS) {
+				t.Errorf("stored tls %+v, want the baseline's carried", a.TLS)
+			}
+			if !tc.wantTLS && a.TLS != nil {
+				t.Errorf("stored tls %+v, want none: every endpoint closed on qualifying evidence", a.TLS)
+			}
+			var u []UnverifiedAbsence
+			for _, x := range r.Changes.Unverified {
+				if x.Kind == FactTLS {
+					u = append(u, x)
+				}
+			}
+			if !reflect.DeepEqual(u, tc.wantU) {
+				t.Errorf("unverified tls %+v, want %+v", u, tc.wantU)
+			}
+		})
+	}
+}
+
+// An asset removed on qualifying evidence leaves the inventory with its TLS: a removal, not a certificate change.
+func TestDiffRemovedAssetTLSIsNoCertificateChange(t *testing.T) {
+	const host = "w.example.test"
+	base := withTLS(asset(host, port(443, "https", "")), "aa11", "R3", t0)
+	var m CoverageManifest
+	mustAdd(t, &m, CoverageEntry{Check: CheckDNS, Target: host, Outcome: CoverageEmpty})
+	o := covOpts(&m)
+	o.RemovalAfterRuns = 1
+	r := Diff(Snapshot{Assets: []Asset{base}}, Snapshot{}, o)
+	if !reflect.DeepEqual(r.Changes.RemovedAssets, []string{host}) || len(r.Changes.CertificateChanges) != 0 {
+		t.Errorf("removed %v, certificate_changes %+v: want the removal only", r.Changes.RemovedAssets, r.Changes.CertificateChanges)
+	}
+}
+
+// A salvaged run (asm_salvage.go: legacy rule, Complete false, TruncatedIPs) carries the TLS like any partial run.
+func TestDiffSalvagedRunCarriesTLS(t *testing.T) {
+	const host = "w.example.test"
+	base := withTLS(asset(host, port(443, "https", "")), "aa11", "R3", t0)
+	r := Diff(Snapshot{Assets: []Asset{base}}, Snapshot{Assets: []Asset{asset(host)}}, DiffOptions{Complete: false, TruncatedIPs: []string{host}})
+	a, _ := findAsset(t, r.Assets, host)
+	if len(r.Changes.CertificateChanges) != 0 || len(r.Changes.ClosedPorts) != 0 || !reflect.DeepEqual(a.TLS, base.TLS) {
+		t.Errorf("certificate_changes %+v, closed %+v, stored tls %+v: want nothing changed and the tls carried",
+			r.Changes.CertificateChanges, r.Changes.ClosedPorts, a.TLS)
+	}
+}
+
+// Legacy compatibility (ADR 0022 C4): a legacy complete run that closes every port keeps the legacy rule, a gone TLS
+// is compared as "".
+func TestDiffLegacyCompleteAllPortsClosedKeepsLegacyRule(t *testing.T) {
+	const host = "w.example.test"
+	base := withTLS(asset(host, port(443, "https", "")), "aa11", "R3", t0)
+	r := Diff(Snapshot{Assets: []Asset{base}}, Snapshot{Assets: []Asset{asset(host)}}, DiffOptions{Complete: true, Now: t1})
+	if len(r.Changes.ClosedPorts) != 1 || len(r.Changes.CertificateChanges) != 3 {
+		t.Errorf("closed %+v, certificate_changes %+v: want the legacy closure and three changes", r.Changes.ClosedPorts, r.Changes.CertificateChanges)
+	}
+}
