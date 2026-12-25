@@ -69,12 +69,7 @@ func withSchemaMigrationLock(ctx context.Context, sqlDB *sql.DB, action func(*sq
 		return err
 	}
 	defer conn.Close()
-	// Before the lock, outside any transaction, so a killed instance's backend also stops waiting promptly. Best
-	// effort: the outcome is logged and never fails the start (migrate_conncheck.go). Defers run in reverse, so the
-	// reset follows the unlock and precedes Close.
-	if applyMigrationConnCheck(ctx, conn).Outcome == connCheckApplied {
-		defer resetMigrationConnCheck(conn)
-	}
+	defer withMigrationConnCheck(ctx, conn)() // best effort, never fails the start; see migrate_conncheck.go
 	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, schemaMigrationLockKey); err != nil {
 		return fmt.Errorf("advisory lock: %w", err)
 	}
