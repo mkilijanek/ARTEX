@@ -711,8 +711,14 @@ var windowsPathAliases = runtime.GOOS == "windows"
 // to a different directory: a trailing dot or space is dropped, and a name in
 // the 8.3 short-name shape may be another directory's short name. Device names
 // are refused by filepath.IsLocal.
+//
+// NTFS compares names through its upcase table rather than by case folding, so
+// "_ındex" (dotless i, which uppercases to "I") may name "_index" although
+// strings.EqualFold keeps the two apart. The uppercased name is therefore also
+// checked against the store's own directories.
 func isWindowsPathAlias(name string) bool {
-	return strings.TrimRight(name, ". ") != name || isWindowsShortName(name)
+	return strings.TrimRight(name, ". ") != name || isWindowsShortName(name) ||
+		isStoreDirName(strings.ToUpper(name))
 }
 
 // isWindowsShortName reports whether name has the shape of a generated 8.3

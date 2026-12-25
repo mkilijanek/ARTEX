@@ -12,7 +12,8 @@ All notable changes to this project are documented in this file. The format is b
   resolves 8.3 short names, so a host such as `_ca.`, `_blobs.` or `_DELET~1` named the store's own `_ca`, `_blobs`
   or `_delete_staging` directory, and a committed delete removed it. `...` named the traffic root itself.
 - On Windows, a host whose sanitized name ends in a dot or space, or has the 8.3 short-name shape (`AB~1`,
-  `EXAMPL~1.COM`), now has no legacy directory, and neither has a device name (`NUL`, `CON`, `COM1`, ...). Its index
+  `EXAMPL~1.COM`), now has no legacy directory, and neither has a device name (`NUL`, `CON`, `COM1`, ...) or a name
+  that uppercases to a store directory (`_ındex` with a dotless i, which NTFS's upcase table may equate). Its index
   rows are still deleted. Windows never created a directory under a trailing dot or space or a device name; a host
   literally named in the 8.3 shape keeps its legacy tree on Windows after a delete, since it cannot be told apart from
   an alias. A `~` anywhere else (`a~b.example`) is unaffected.

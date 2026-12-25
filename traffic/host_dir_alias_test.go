@@ -45,6 +45,9 @@ func windowsAliasHosts() map[string]string {
 		"host short name":          "EXAMPL~1.COM",
 		"short name lower":         "ab~12",
 		"short name short ext":     "AB~1.C",
+		"index dotless i":          "_ındex",
+		"index dotless i upper":    "_ıNDEX",
+		"staging dotless i":        "_delete_stagıng",
 	}
 }
 
@@ -73,7 +76,7 @@ func TestLegacyHostDirRefusesWindowsAliasesOnWindows(t *testing.T) {
 func TestLegacyHostDirKeepsDistinctNamesElsewhere(t *testing.T) {
 	withWindowsPathAliases(t, false)
 	f := newPathFixture(t)
-	for _, host := range []string{"_ca.", "_DELET~1", "example.com.", "EXAMPL~1.COM", "..."} {
+	for _, host := range []string{"_ca.", "_DELET~1", "example.com.", "EXAMPL~1.COM", "...", "_ındex"} {
 		dir, ok := f.tr.legacyHostDir(host)
 		if !ok {
 			t.Errorf("legacyHostDir(%q) refused a name that is distinct on this system", host)
@@ -81,6 +84,26 @@ func TestLegacyHostDirKeepsDistinctNamesElsewhere(t *testing.T) {
 		}
 		if filepath.Dir(dir) != filepath.Clean(f.root) || filepath.Base(dir) != host {
 			t.Errorf("legacyHostDir(%q)=%q is not <root>/%s", host, dir, host)
+		}
+	}
+}
+
+// An NTFS alternate data stream ("name:stream") or a volume/UNC prefix needs a
+// ":" or a separator, which sanitize replaces, so such a host is an ordinary,
+// distinct name and never a store directory or a path outside the root.
+func TestLegacyHostDirStreamAndPrefixNamesAreDistinctOnWindows(t *testing.T) {
+	withWindowsPathAliases(t, true)
+	f := newPathFixture(t)
+	root := filepath.Clean(f.root)
+	for _, host := range []string{"_ca:$DATA", "_ca::$INDEX_ALLOCATION", "_index:x", "_blobs::$DATA",
+		`C:_ca`, `\\?\C:\x`, `\\server\share`, `\??\_ca`} {
+		dir, ok := f.tr.legacyHostDir(host)
+		if !ok {
+			continue
+		}
+		base := filepath.Base(dir)
+		if filepath.Dir(dir) != root || isStoreDirName(base) || strings.ContainsAny(base, `:\/?`) {
+			t.Errorf("legacyHostDir(%q)=%q is not a distinct plain child of the root", host, dir)
 		}
 	}
 }
