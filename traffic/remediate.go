@@ -12,8 +12,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-
-	"github.com/mkilijanek/artex/diskguard"
 )
 
 // Historical-data remediation for #656.
@@ -100,24 +98,6 @@ func (t *Traffic) remediateRows() int {
 	return remediateBatch
 }
 
-// compactionFits reports whether the file system holding the index has room for
-// the VACUUM (twice the index size plus compactHeadroom). Where free space
-// cannot be measured (Windows) it is assumed to fit; the VACUUM then fails
-// cleanly if it does not, and the pass retries at the next start.
-func (t *Traffic) compactionFits() (need, free uint64, fits bool) {
-	index := filepath.Join(t.dir, "_index", "index.sqlite")
-	st, err := os.Stat(index)
-	if err != nil {
-		return 0, 0, true
-	}
-	need = 2*uint64(st.Size()) + compactHeadroom
-	free, err = diskguard.FreeBytes(filepath.Dir(index))
-	if err != nil {
-		return need, 0, true
-	}
-	return need, free, free >= need
-}
-
 // startRemediation runs remediateStoredHeads: inline when the store is complete
 // or small, otherwise in the background, where each batch takes wmu like any
 // other writer so recording goes on between batches. Close cancels it between
@@ -130,7 +110,15 @@ func (t *Traffic) startRemediation() {
 		remediateSyncRows+1, remediateSyncRows+1).Scan(&rows)
 	run := func(ctx context.Context) {
 		defer close(t.remediated)
+		t.maintMu.Lock()
+		t.maintState.remediating = true
+		t.maintMu.Unlock()
 		stats, err := t.remediateStoredHeads(ctx)
+		t.maintMu.Lock()
+		t.maintState.remediating = false
+		t.maintState.legacyDone += stats.LegacyRewritten
+		t.maintState.legacyFailed += stats.LegacyFailed
+		t.maintMu.Unlock()
 		switch {
 		case err != nil && ctx.Err() != nil:
 			log.Printf("[traffic] removing proxy credentials from stored request heads stopped at shutdown; it resumes at the next start")
@@ -208,6 +196,9 @@ func (t *Traffic) remediateStoredHeads(ctx context.Context) (RemediationStats, e
 			// Nothing was rewritten and no deleted pre-#656 head lingers in the
 			// file, so there is no old text to merge away: an upgraded store with
 			// no affected rows skips the full merge and the VACUUM.
+			if err := setState(ctx, conn, statePhysical, StateNotNeeded); err != nil {
+				return stats, err
+			}
 			if err := setUserVersion(ctx, conn, indexPurged); err != nil {
 				return stats, err
 			}
@@ -232,25 +223,20 @@ func (t *Traffic) remediateStoredHeads(ctx context.Context) (RemediationStats, e
 	if err := ctx.Err(); err != nil {
 		return stats, err
 	}
-	if need, free, fits := t.compactionFits(); !fits {
-		// Search is already safe (tombstones); the bytes stay in the file until
-		// a start finds room. user_version stays at mergePending.
-		log.Printf("[traffic] head remediation: compacting the index needs %d MB free, %d MB available; retried at the next start", need>>20, free>>20)
-		return stats, nil
-	}
-	t.wmu.Lock()
-	err = t.compactIndex()
-	t.wmu.Unlock()
-	if err != nil {
-		// Retried on the next start: user_version stays at mergePending.
-		log.Printf("[traffic] head remediation: compacting the index failed: %v", err)
-		return stats, nil
-	}
-	stats.Merged = t.fts
-	if err := setUserVersion(ctx, conn, indexPurged); err != nil {
-		return stats, err
-	}
+	// The VACUUM pauses recording; it runs here only for a small index and
+	// otherwise waits for an administrator (maintenance.go). Either way the
+	// state stays mergePending ("physical cleanup pending") until it succeeds.
+	conn.ExecContext(context.Background(), `PRAGMA secure_delete=OFF`) //nolint:errcheck // best effort, as above
+	conn.Close()
+	t.autoCleanup()
+	stats.Merged = t.fts && t.physicalDone()
 	return stats, nil
+}
+
+// physicalDone reports whether the physical cleanup has completed.
+func (t *Traffic) physicalDone() bool {
+	var v int
+	return t.db.QueryRow(`PRAGMA user_version`).Scan(&v) == nil && v == indexPurged
 }
 
 // fileHoldsProxyCredential reports whether the index file or its WAL holds the

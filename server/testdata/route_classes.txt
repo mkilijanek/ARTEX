@@ -126,6 +126,7 @@ admin POST /api/sync/scopesentry/datasource
 admin POST /api/tools/custom
 admin POST /api/tools/custom/test
 admin POST /api/tools/{key}/reset
+admin POST /api/traffic/maintenance/physical-cleanup
 admin POST /api/users
 admin POST /api/users/{id}/password
 admin POST /api/visibility/skill/toggle
@@ -257,6 +258,7 @@ any GET /api/traffic
 any GET /api/traffic/blob
 any GET /api/traffic/exchange
 any GET /api/traffic/hosts
+any GET /api/traffic/maintenance
 any GET /api/workspace/download
 any GET /api/workspace/list
 any GET /api/workspace/read

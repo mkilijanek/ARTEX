@@ -167,6 +167,14 @@ type Traffic struct {
 	remediated chan struct{}
 	// remediateBatchRows overrides remediateBatch for a background pass.
 	remediateBatchRows int
+	// maint is set while the physical cleanup (VACUUM) holds the store:
+	// observations are then dropped and counted in dropped instead of waiting
+	// (maintenance.go). compacting guards against a second cleanup.
+	maint      atomic.Bool
+	compacting atomic.Bool
+	dropped    atomic.Int64
+	maintMu    sync.Mutex
+	maintState maintState
 	// reaping tracks background reclamation of legacy trees and index space, so
 	// shutdown and tests can wait for it instead of racing it.
 	reaping sync.WaitGroup
@@ -514,6 +522,9 @@ func (t *Traffic) record(f *mproxy.Flow) { t.recordObserved(f, nil) }
 // Requestheaders hook ran, in which case f.Request.Header is used and filtered
 // the same way.
 func (t *Traffic) recordObserved(f *mproxy.Flow, observed http.Header) {
+	if t.dropForMaintenance() {
+		return
+	}
 	// The write lock covers blob + index writes, so DeleteHost (and its blob GC)
 	// can run under the same lock without racing a concurrent record.
 	t.wmu.Lock()

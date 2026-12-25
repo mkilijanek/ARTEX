@@ -1,0 +1,121 @@
+package traffic
+
+import (
+	"errors"
+	"testing"
+	"time"
+)
+
+// Synthetic sentinels only (#656).
+
+// TestPhysicalCleanupWaitsForMaintenanceWindow covers the owner's SQLite
+// requirements: a store above AutoCompactMaxBytes is sanitized logically and in
+// the index at once, but its physical cleanup stays pending (and is reported
+// so) across restarts until an administrator starts it; low disk space keeps it
+// pending; observations arriving while it holds the store are dropped and
+// counted, never silently lost; and it is reported done only once the VACUUM
+// has succeeded and the raw bytes are gone.
+func TestPhysicalCleanupWaitsForMaintenanceWindow(t *testing.T) {
+	dir := t.TempDir()
+	terms := seedRawStore(t, dir, "window.example.com", 40, false)
+	defer func(v int64) { AutoCompactMaxBytes = v }(AutoCompactMaxBytes)
+	AutoCompactMaxBytes = 1 // every store counts as large
+
+	tr, err := Open(dir, "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-tr.remediated
+	st := tr.Maintenance()
+	if st.LogicalSanitization != StateDone || st.IndexSanitization != StateDone || st.PhysicalCleanup != StatePending || st.PhysicalPendingReason != ReasonWindow {
+		t.Fatalf("large store after the pass: %+v", st)
+	}
+	if userVersion(t, tr) != mergePending || !tr.ftsReady.Load() {
+		t.Fatalf("user_version %d, search ready %v", userVersion(t, tr), tr.ftsReady.Load())
+	}
+	if n := bodySearch(t, tr, synthProxyCred); n != 0 {
+		t.Fatalf("credential searchable while physical cleanup is pending (%d rows)", n)
+	}
+
+	// A restart keeps it pending; nothing runs on its own.
+	if err := tr.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tr, err = Open(dir, "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-tr.remediated
+	defer tr.Close()
+	if st := tr.Maintenance(); st.PhysicalCleanup != StatePending || st.PhysicalPendingReason != ReasonWindow {
+		t.Fatalf("after restart: %+v", st)
+	}
+
+	// Low disk: refused, reported, still pending.
+	freeBytes = func(string) (uint64, error) { return 1 << 20, nil }
+	err = tr.StartPhysicalCleanup()
+	if !errors.Is(err, ErrCleanupNoSpace) {
+		t.Fatalf("low disk: %v", err)
+	}
+	if st := tr.Maintenance(); st.PhysicalCleanup != StatePending || st.PhysicalPendingReason != ReasonDisk || st.CompactNeedBytes == 0 || st.FreeBytes != 1<<20 {
+		t.Fatalf("low disk status: %+v", st)
+	}
+	freeBytes = func(string) (uint64, error) { return 1 << 50, nil }
+	defer func() { freeBytes = defaultFreeBytes }()
+
+	// While the cleanup holds the store, observations are dropped and counted.
+	tr.maint.Store(true)
+	if st := tr.Maintenance(); st.Recording != RecordingPaused {
+		t.Errorf("recording status during maintenance: %q", st.Recording)
+	}
+	before, _ := tr.Count()
+	tr.record(newFlow("window.example.com", "GET", "/during", nil, []byte("ok")))
+	if err := tr.RecordExternal(ExternalExchange{Method: "GET", URL: "https://window.example.com/ext", Status: 200}); err == nil {
+		t.Error("extension ingest during maintenance must report the exchange as not recorded")
+	}
+	tr.maint.Store(false)
+	if after, _ := tr.Count(); after != before {
+		t.Errorf("an exchange was recorded during maintenance (%d -> %d)", before, after)
+	}
+	if st := tr.Maintenance(); st.DroppedObservations != 2 || st.Recording != RecordingActive {
+		t.Errorf("dropped observations not reported: %+v", st)
+	}
+
+	// The administrator's maintenance window.
+	if err := tr.StartPhysicalCleanup(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for tr.Maintenance().PhysicalCleanup != StateDone {
+		if time.Now().After(deadline) {
+			t.Fatalf("physical cleanup did not finish: %+v", tr.Maintenance())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	st = tr.Maintenance()
+	if st.LastPhysicalCleanup == nil || st.LastPhysicalCleanup.Trigger != "admin" || st.LastPhysicalCleanup.Error != "" {
+		t.Fatalf("last cleanup not reported: %+v", st.LastPhysicalCleanup)
+	}
+	if !errors.Is(tr.StartPhysicalCleanup(), ErrCleanupNotPending) {
+		t.Error("a completed cleanup must not be started again")
+	}
+	tr.record(newFlow("window.example.com", "GET", "/after", nil, []byte("ok")))
+	if after, _ := tr.Count(); after != before+1 {
+		t.Error("recording did not resume after the cleanup")
+	}
+	if err := tr.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertNoRawResidue(t, dir, terms)
+}
+
+// TestPhysicalCleanupNotNeededForCleanStore: a store that never held an
+// affected row reports "not_needed", not "done".
+func TestPhysicalCleanupNotNeededForCleanStore(t *testing.T) {
+	tr, _ := openTraffic(t)
+	<-tr.remediated
+	st := tr.Maintenance()
+	if st.LogicalSanitization != StateDone || st.IndexSanitization != StateDone || st.PhysicalCleanup != StateNotNeeded {
+		t.Fatalf("clean store: %+v", st)
+	}
+}

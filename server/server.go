@@ -907,6 +907,8 @@ func (s *Server) Handler() http.Handler {
 	rt.Route("GET /api/traffic/exchange", routeAny, s.getTrafficExchange)
 	rt.Route("GET /api/traffic/blob", routeAny, s.getTrafficBlob)
 	rt.Route("POST /api/traffic/ingest", routeAny, s.ingestTraffic)
+	rt.Route("GET /api/traffic/maintenance", routeAny, s.getTrafficMaintenance)
+	rt.Route("POST /api/traffic/maintenance/physical-cleanup", routeAdmin, s.startTrafficPhysicalCleanup)
 	rt.Route("GET /api/commands", routeAdmin, s.pgListCommands)
 	rt.Route("GET /api/commands/stats", routeAny, s.pgToolStats) // aggregate call counts per tool
 	rt.Route("GET /api/llm/records", routeAdmin, s.pgListLLMRecords)
@@ -1099,6 +1101,7 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 		c, _ := tr.Count()
 		out["traffic"] = c
 		out["traffic_enabled"] = true
+		out["traffic_maintenance"] = tr.Maintenance()
 	}
 	if counts, err := s.m.Assets().CountsByType(); err == nil {
 		total := 0
@@ -3483,7 +3486,42 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 		"page":      page,
 		"size":      size,
 		"exchanges": trafficDTOs(ex),
+		// #656 cleanup states and recording status (traffic/maintenance.go).
+		"maintenance": tr.Maintenance(),
 	})
+}
+
+// getTrafficMaintenance reports the #656 cleanup states of the traffic store
+// (logical, index, physical) and whether recording is paused for maintenance.
+func (s *Server) getTrafficMaintenance(w http.ResponseWriter, r *http.Request) {
+	tr := s.m.Traffic()
+	if tr == nil {
+		writeJSON(w, 200, map[string]any{"enabled": false})
+		return
+	}
+	writeJSON(w, 200, tr.Maintenance())
+}
+
+// startTrafficPhysicalCleanup is the administrator's maintenance-window action:
+// it starts the pending physical cleanup (VACUUM) of the traffic store, which
+// pauses recording while it runs. Progress and the count of observations not
+// recorded are reported by GET /api/traffic/maintenance.
+func (s *Server) startTrafficPhysicalCleanup(w http.ResponseWriter, r *http.Request) {
+	tr := s.m.Traffic()
+	if tr == nil {
+		writeErr(w, 409, "traffic recording is not enabled")
+		return
+	}
+	switch err := tr.StartPhysicalCleanup(); {
+	case errors.Is(err, traffic.ErrCleanupNotPending), errors.Is(err, traffic.ErrCleanupBusy):
+		writeErr(w, 409, err.Error())
+	case errors.Is(err, traffic.ErrCleanupNoSpace):
+		writeErr(w, 507, err.Error())
+	case err != nil:
+		writeErr(w, 500, err.Error())
+	default:
+		writeJSON(w, 202, tr.Maintenance())
+	}
 }
 
 // getTrafficHosts returns distinct recorded hosts with counts, for the page's

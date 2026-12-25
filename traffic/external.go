@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -48,6 +49,9 @@ func (t *Traffic) RecordExternal(e ExternalExchange) error {
 	respHead := fmt.Sprintf("HTTP %d\n%s", status, headerLines(toHeaderMap(e.ResponseHeaders)))
 	respCT := e.ResponseHeaders["content-type"]
 
+	if t.dropForMaintenance() {
+		return errors.New("traffic store maintenance in progress: this exchange was not recorded")
+	}
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 
