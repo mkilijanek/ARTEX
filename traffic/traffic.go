@@ -1,7 +1,10 @@
 // Package traffic implements the request-recording subsystem (docs §10): an
 // embedded go-mitmproxy proxy whose addon writes every target HTTP exchange into
 // a human-browsable file tree, with a sidecar SQLite index for paged queries.
-// Full capture, plaintext (no redaction), target HTTP only.
+// Full capture, plaintext (no redaction of end-to-end headers such as
+// Authorization or Cookie), target HTTP only. Hop-by-hop headers, the proxy
+// credential Proxy-Authorization among them, are neither forwarded to the
+// target nor stored (see hopheaders.go, #656).
 package traffic
 
 import (
@@ -398,6 +401,21 @@ type sink struct {
 	t *Traffic
 }
 
+// Requestheaders runs before go-mitmproxy forwards a request: for plain HTTP,
+// for every request inside an intercepted TLS tunnel, and for the CONNECT that
+// opens one. f.Request.Header is the header map of the client's request and is
+// what go-mitmproxy copies onto the upstream request, so stripping it here is
+// what keeps hop-by-hop headers, and the client's Proxy-Authorization above
+// all, away from the target. Proxy authentication (SetAuthProxy, unused today)
+// runs in go-mitmproxy's entry handler before any addon, so it still sees the
+// credential. On CONNECT the strip changes nothing on the wire: go-mitmproxy
+// builds its own CONNECT to an upstream proxy from the configured proxy URL.
+func (s *sink) Requestheaders(f *mproxy.Flow) {
+	if f.Request != nil && f.Request.Header != nil {
+		stripForwardHeaders(f.Request.Header)
+	}
+}
+
 func (s *sink) Response(f *mproxy.Flow) {
 	if f.Request == nil || f.Response == nil {
 		return
@@ -659,8 +677,16 @@ func headerLines(h map[string][]string) string {
 // requestHeaderLines restores the HTTP Host header, which net/http stores on
 // Request.Host rather than in Header. Keeping it in request.http makes the raw
 // capture complete and directly replayable.
+//
+// Hop-by-hop headers are dropped from the stored copy as well, whether or not
+// Requestheaders already removed them, so a stored head never carries a proxy
+// credential and matches what was forwarded.
 func requestHeaderLines(req *mproxy.Request) string {
 	headers := req.Header.Clone()
+	if headers == nil {
+		headers = http.Header{}
+	}
+	stripHop(headers)
 	headers.Del("Host")
 	host := req.URL.Host
 	if raw := req.Raw(); raw != nil && strings.TrimSpace(raw.Host) != "" {
@@ -1053,7 +1079,7 @@ func (t *Traffic) Get(id string) (req, resp string, err error) {
 FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
 		Scan(&reqHead, &reqBody, &reqBlob, &respHead, &respBody, &respBlob, &reqLen, &respLen)
 	if err == nil {
-		return assembleRaw(reqHead, reqBody, reqBlob, reqLen), assembleRaw(respHead, respBody, respBlob, respLen), nil
+		return assembleRaw(sanitizeRequestHead(reqHead), reqBody, reqBlob, reqLen), assembleRaw(respHead, respBody, respBlob, respLen), nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return "", "", err
@@ -1068,7 +1094,7 @@ FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
 	}
 	rb, _ := os.ReadFile(filepath.Join(t.dir, rel, "request.http"))
 	pb, _ := os.ReadFile(filepath.Join(t.dir, rel, "response.http"))
-	return string(rb), string(pb), nil
+	return sanitizeRequestHead(string(rb)), string(pb), nil
 }
 
 // assembleRaw rebuilds one side's raw HTTP text: head, blank line, body. A body

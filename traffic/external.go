@@ -44,7 +44,7 @@ func (t *Traffic) RecordExternal(e ExternalExchange) error {
 	}
 
 	host := u.Hostname()
-	reqHead := fmt.Sprintf("%s %s %s\n%s", method, u.RequestURI(), "HTTP/1.1", headerLines(toHeaderMap(e.RequestHeaders)))
+	reqHead := sanitizeRequestHead(fmt.Sprintf("%s %s %s\n%s", method, u.RequestURI(), "HTTP/1.1", headerLines(toHeaderMap(e.RequestHeaders))))
 	respHead := fmt.Sprintf("HTTP %d\n%s", status, headerLines(toHeaderMap(e.ResponseHeaders)))
 	respCT := e.ResponseHeaders["content-type"]
 
