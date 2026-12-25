@@ -199,6 +199,19 @@ f_tmp_noexec() { # the worker mounts /tmp noexec; the prompt says so
   echo "/tmp is noexec"
 }
 
+# Panel: the setuid/setgid files are exactly the reviewed list. A tool process runs with no_new_privs (see
+# f_identity), so none of them can raise its privileges; the row catches a new one entering the image.
+f_setuid_expected() {
+  local got
+  got=$(find / -xdev -perm /6000 -type f 2>/dev/null | sort)
+  if [ "$got" != "$(sort "$HERE/panel-setuid-expected.txt")" ]; then
+    echo "setuid/setgid files differ from panel-setuid-expected.txt (< expected, > found):"
+    diff <(sort "$HERE/panel-setuid-expected.txt") <(printf '%s\n' "$got")
+    return 1
+  fi
+  printf '%s\n' "$got" | wc -l | sed 's/$/ setuid\/setgid files, as expected/'
+}
+
 f_no_setuid() {
   local found
   found=$(find / -xdev -perm /6000 -type f 2>/dev/null | head -20)
@@ -276,6 +289,7 @@ case $PROFILE in
     row "no file capability in the image" f_no_file_caps ;;
   panel)
     row "/tmp is writable" f_writable /tmp
+    row "setuid/setgid files equal panel-setuid-expected.txt" f_setuid_expected
     row "no file capability in the image" f_no_file_caps
     row "a Node script launches Chromium with require('playwright') and loads a local page" f_browser_launch ;;
 esac

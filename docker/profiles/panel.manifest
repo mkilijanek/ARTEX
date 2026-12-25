@@ -52,6 +52,14 @@ supported cmd ffuf -V
 supported cmd dalfox --version
 supported cmd sqlmap --version
 
+# ---- supported: small inspection utilities (issue 573)
+supported cmd xxd -v
+supported cmd bc --version
+supported cmd column --version
+supported cmd zip -v
+supported cmd ss -V
+supported cmd ip -V
+
 # ---- installed for another component, not offered to agents
 # pip belongs to the image Python; bbot has its own venv (/opt/bbot) that the image python3 does not see.
 # java is a runtime that bbot's dependency install brings in; there is no JDK (no javac, javap).
@@ -81,18 +89,16 @@ supported node playwright
 unavailable node playwright-core
 unavailable py playwright
 
-# ---- unavailable: utilities reported missing in issue 573 (no profile decision yet)
+# ---- excluded by the owner decision on issue 573 (2026-12-25): the JDK (javac, javap) and tesseract are not part of
+# the base profiles; a dedicated profile for them is tracked under issue 127
+excluded cmd tesseract
+excluded cmd javac
+excluded cmd javap
+
+# ---- unavailable: utilities reported missing in issue 573 with no decision to add them: getfacl (one report);
+# ssh in the panel was not requested
 unavailable cmd ssh
-unavailable cmd zip
-unavailable cmd xxd
-unavailable cmd bc
-unavailable cmd column
-unavailable cmd ss
-unavailable cmd ip
 unavailable cmd getfacl
-unavailable cmd tesseract
-unavailable cmd javac
-unavailable cmd javap
 
 # ---- unavailable: third-party Python libraries reported missing in issue 574 (no profile decision yet)
 unavailable py requests

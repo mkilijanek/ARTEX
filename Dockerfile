@@ -241,6 +241,12 @@ RUN npm install -g "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" "@playwright/cli@
 # (sandbox/env.go ToolNodePath).
 # Only top-level global packages resolve; playwright-core is a dependency of playwright, use require('playwright').
 ENV NODE_PATH=/usr/lib/node_modules
+# Small inspection utilities agents call (issue 573): xxd, bc, column (bsdextrautils), zip, ip/ss (iproute2).
+# file and unzip are already installed. A layer of its own after the tool layers, so they keep their cache.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends xxd bc bsdextrautils zip iproute2 \
+    && rm -rf /var/lib/apt/lists/* \
+    && xxd -v && bc --version >/dev/null && column --version && zip -v >/dev/null && ip -V && ss -V
 WORKDIR /app
 # Binary compiled from source in the build stage above.
 COPY --from=build /out/artex /app/artex

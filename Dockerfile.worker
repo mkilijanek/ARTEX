@@ -15,7 +15,10 @@ RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
       bash ca-certificates curl dnsutils git iputils-ping jq netcat-openbsd \
-      nmap openssh-client perl python3 procps; \
+      nmap openssh-client perl python3 procps \
+      # small inspection utilities agents call (issue 573): xxd, bc, column (bsdextrautils), file, zip/unzip,
+      # ip/ss (iproute2). No setuid bit, no file capability: the checks below strip and assert both.
+      xxd bc bsdextrautils file zip unzip iproute2; \
     rm -rf /var/lib/apt/lists/*; \
     groupadd -g 30002 exec; \
     useradd -u 30002 -g 30002 -d /home/exec -m -s /bin/bash exec; \

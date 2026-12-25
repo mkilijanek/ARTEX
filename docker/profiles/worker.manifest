@@ -30,6 +30,16 @@ supported cmd awk -W version
 supported cmd sed --version
 supported cmd grep --version
 
+# ---- supported: small inspection utilities (issue 573)
+supported cmd xxd -v
+supported cmd bc --version
+supported cmd column --version
+supported cmd zip -v
+supported cmd ss -V
+supported cmd ip -V
+supported cmd file --version
+supported cmd unzip -v
+
 # ---- installed for the runtime, not a tool for agents
 present cmd artex-exec-wrap
 
@@ -66,21 +76,17 @@ excluded py pip
 excluded py playwright
 excluded node playwright
 
-# ---- unavailable: utilities reported missing in issue 573 (no profile decision yet)
+# ---- excluded by the owner decision on issue 573 (2026-12-25): the JDK (java, javac, javap) and tesseract are not
+# part of the base profiles; a dedicated profile for them is tracked under issue 127
+excluded cmd tesseract
+excluded cmd java
+excluded cmd javac
+excluded cmd javap
+
+# ---- unavailable: utilities reported missing in issue 573 with no decision to add them: getfacl (one report),
+# wget (curl covers it); rg, vim and whois are panel tools
 unavailable cmd wget
-unavailable cmd file
-unavailable cmd unzip
-unavailable cmd zip
-unavailable cmd xxd
-unavailable cmd bc
-unavailable cmd column
-unavailable cmd ss
-unavailable cmd ip
 unavailable cmd getfacl
-unavailable cmd tesseract
-unavailable cmd java
-unavailable cmd javac
-unavailable cmd javap
 unavailable cmd rg
 unavailable cmd vim
 unavailable cmd whois

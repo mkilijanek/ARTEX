@@ -48,7 +48,7 @@ func TestWorkerProfileNoteMatchesManifest(t *testing.T) {
 			class[f[2]] = f[0]
 		}
 	}
-	for _, tool := range []string{"bash", "curl", "dig", "nslookup", "git", "ping", "jq", "nc", "nmap", "openssl", "perl", "ssh", "ps", "python3"} {
+	for _, tool := range []string{"bash", "curl", "dig", "nslookup", "git", "ping", "jq", "nc", "nmap", "openssl", "perl", "ssh", "ps", "xxd", "bc", "column", "file", "zip", "unzip", "ip", "ss", "python3"} {
 		if !strings.Contains(workerProfileNote, " "+tool) {
 			t.Errorf("the note does not name %s", tool)
 		}
