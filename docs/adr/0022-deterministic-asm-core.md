@@ -286,6 +286,12 @@ The rules, each pinned by tests:
    `TestASMDivergenceRecoveryIsPartialAndNotABaseline` (`interrupted`) assert that the run is partial and that the
    baseline stays the previous complete run. `TestASMFinalizeFailsClosedOnAMissingObservation` (`observation_missing`)
    asserts that the run is partial and not complete, which `db.LatestCompleteASMRun` excludes.
+   End to end through finalize, `TestASMFirstSeenSurvivesAnObservationMissingRun` (server) runs a complete run, then
+   an `observation_missing` run in which every observation of the asset failed to be stored, then a complete run that
+   observes it again: `assets.json` keeps the first run's `first_seen`, the asset is in neither `new_assets` nor
+   `removed_assets`, and the durable first sighting is unchanged. `TestASMFirstSeenSurvivesAFailedObservation`
+   (server) does the same when the middle run is complete but the asset's `dns_resolve` failed or timed out, so that
+   run is the next run's baseline.
 3. **Durable rows keep the original timestamps.** Pinned by `TestASMProjectionFirstSeenRemoveAndReappear` (server: the
    durable `AssetFirstSeen` of the returning asset stays the first sighting) and by
    `TestUpgradeV089mHistorySurvivesStartup` and `TestUpgradeV089mLiveWritesAfterUpgradeKeepTheEpochAndReplay` (db).
@@ -298,14 +304,18 @@ The rules, each pinned by tests:
    `asm.Diff` fills a zero `first_seen` with `DiffOptions.Now` only for an asset observed in the run. No history is
    rewritten to match an epoch.
 
-Two current behaviours are outside rules 1 and 2:
+Two further cases are outside rules 1 and 2. The owner approved both as they are on 2026-12-25 (second round on
+#386), and the no-tombstone rule stands:
 
 - **Candidate dropped by the cap.** A candidate dropped by the `assets.json` cap and seen again has no baseline entry,
-  so its `first_seen` is the returning run's observation. This follows the no-tombstone rule in "Candidates in
-  `assets.json`" above: it is treated as a first-seen candidate. Its durable `asm_candidate_assets.first_seen` keeps
-  the earliest sighting.
-- **Third-party asset.** A third-party asset is dropped quietly after one qualifying miss in a complete run, never
-  listed in `removed_assets`. A return also starts a new epoch.
+  so its projected `first_seen` restarts at the returning run's observation. This follows the no-tombstone rule in
+  "Candidates in `assets.json`" above: it is treated as a first-seen candidate. Neither the drop nor the return is a
+  removal or an owned-asset discovery event. Its durable `asm_candidate_assets.first_seen` keeps the earliest
+  retained sighting (`LEAST`, `db/asm_candidates.go`). Pinned by `TestDiffResightedDroppedCandidateIsNoChange` and
+  `TestDiffPresenceEpochApprovedEdgeCases` (asm).
+- **Third-party asset.** A third-party asset disappears quietly after a qualifying miss in a complete run and is
+  never listed in `removed_assets`. Its return starts a new projected epoch and is no owned-asset event. Pinned by
+  `TestDiffThirdPartyAssetsAreQuiet` and `TestDiffPresenceEpochApprovedEdgeCases` (asm).
 
 **C7 `listed` record for an owned IP literal (#386, owner decisions of 2026-12-23, Q1 to Q5).** These rules hold on
 the buffer path (the live view and a failed run's salvage) and on the projection path, the `assets.json` producer.

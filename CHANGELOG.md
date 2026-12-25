@@ -11,6 +11,10 @@ All notable changes to this project are documented in this file. The format is b
   starts a new epoch. A pending removal, a partial or failed run, a listing, a failed or incomplete observation and an
   unknown candidate set never reset it. Candidate-to-owned promotion keeps `first_seen`. The durable rows keep the
   historical first sighting, and no timestamp is invented. Behaviour is unchanged; new `asm` tests pin each rule.
+- The owner also approved the two adjacent cases (second round, 2026-12-25): a candidate dropped by the 20,000 cap
+  and seen again restarts its projected `first_seen` with no removal or discovery event, and a third-party asset
+  disappears quietly and starts a new epoch on return. New server tests check end to end that an
+  `observation_missing` run or a failed or timed-out check does not reset the epoch.
 
 ### Changed: ASM `assets.json` and `changes.json` are written from the durable model (#386, Refs #393)
 

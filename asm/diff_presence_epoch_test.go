@@ -1,6 +1,7 @@
 package asm
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -179,4 +180,57 @@ func TestDiffPresenceEpochPromotionKeepsFirstSeen(t *testing.T) {
 	if len(r.Changes.NewAssets) != 0 || len(r.Changes.OwnershipChanges) != 1 {
 		t.Errorf("promotion: new %v ownership changes %+v, want none and one", r.Changes.NewAssets, r.Changes.OwnershipChanges)
 	}
+}
+
+// The two cases outside rules 1 and 2, approved by the owner on #386 (2026-12-25, second round). A candidate dropped by
+// the assets.json cap and seen again restarts its projected first_seen, with no removal and no owned-asset discovery
+// event (no tombstones; the durable asm_candidate_assets.first_seen keeps the earliest sighting, LEAST in
+// db/asm_candidates.go). A third-party asset disappears quietly after a qualifying miss in a complete run and its
+// return starts a new epoch, again with no owned-asset removal or discovery event.
+func TestDiffPresenceEpochApprovedEdgeCases(t *testing.T) {
+	t.Run("candidate dropped by the cap", func(t *testing.T) {
+		const max = 3
+		var base Snapshot
+		for i := range 4 {
+			base.Assets = append(base.Assets, candidateSeen(fmt.Sprintf("c%d.example.test", i), epochStart.Add(time.Duration(i)*time.Hour)))
+		}
+		www := asset("www.example.test")
+		www.FirstSeen = epochStart
+		base.Assets = append(base.Assets, www)
+		opts := DiffOptions{Complete: true, Now: epochT2, CandidatesUnknown: true}
+		r1 := diff(base, Snapshot{Assets: []Asset{epochSeen(www, epochT2)}}, opts, max)
+		if _, ok := findAsset(t, r1.Assets, "c0.example.test"); ok || r1.CandidatesDropped != 1 {
+			t.Fatalf("c0 kept %v, dropped %d: want the least recently seen dropped", ok, r1.CandidatesDropped)
+		}
+		if len(r1.Changes.RemovedAssets)+len(r1.Changes.PendingRemoval) != 0 {
+			t.Errorf("the cap drop is a removal: %+v", r1.Changes)
+		}
+		opts.Now = epochT3
+		r2 := diff(Snapshot{Assets: r1.Assets}, Snapshot{Assets: []Asset{epochSeen(www, epochT3), candidateSeen("c0.example.test", epochT3)}}, opts, max)
+		if n := changeCount(r2.Changes); n != 0 {
+			t.Errorf("re-sighted dropped candidate: %d changes %+v, want none (no removal, no discovery)", n, r2.Changes)
+		}
+		if c, ok := findAsset(t, r2.Assets, "c0.example.test"); !ok || !c.FirstSeen.Equal(epochT3) {
+			t.Errorf("re-sighted c0 %+v (kept %v), want its projected first_seen restarted at %v", c, ok, epochT3)
+		}
+		if w, _ := findAsset(t, r2.Assets, "www.example.test"); !w.FirstSeen.Equal(epochStart) {
+			t.Errorf("www first_seen %v, want %v", w.FirstSeen, epochStart)
+		}
+	})
+	t.Run("third-party asset", func(t *testing.T) {
+		own := asset("www.example.test")
+		own.FirstSeen = epochStart
+		ns := Asset{Host: "ns1.dns-provider.example", Ownership: OwnershipUnverified, ThirdParty: true, FirstSeen: epochStart, LastSeen: epochStart}
+		r1 := Diff(Snapshot{Assets: []Asset{own, ns}}, Snapshot{Assets: []Asset{epochSeen(own, epochT2)}}, DiffOptions{Complete: true, Now: epochT2})
+		if _, ok := findAsset(t, r1.Assets, ns.Key()); ok || changeCount(r1.Changes) != 0 {
+			t.Fatalf("third-party miss: kept %v changes %+v, want dropped quietly", ok, r1.Changes)
+		}
+		r2 := Diff(Snapshot{Assets: r1.Assets}, Snapshot{Assets: []Asset{epochSeen(own, epochT3), epochSeen(ns, epochT3)}}, DiffOptions{Complete: true, Now: epochT3})
+		if changeCount(r2.Changes) != 0 {
+			t.Errorf("third-party return: changes %+v, want none (no owned-asset event)", r2.Changes)
+		}
+		if back, ok := findAsset(t, r2.Assets, ns.Key()); !ok || !back.FirstSeen.Equal(epochT3) {
+			t.Errorf("returned third-party %+v (kept %v), want a new epoch at %v", back, ok, epochT3)
+		}
+	})
 }
