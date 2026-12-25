@@ -142,3 +142,10 @@ func Gate(stat StatFunc, paths []string, t Thresholds, what string) string {
 
 // GateDefault is Gate against the real filesystems.
 func GateDefault(what string) string { return Gate(statfs, Paths(), ThresholdsFromEnv(), what) }
+
+// FreeBytes returns the space available to an unprivileged writer on the file
+// system holding path. It fails on platforms without a probe (Windows).
+func FreeBytes(path string) (uint64, error) {
+	_, free, err := statfs(path)
+	return free, err
+}

@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/mkilijanek/artex/diskguard"
 )
 
 // Historical-data remediation for #656.
@@ -68,8 +70,48 @@ type RemediationStats struct {
 	Merged    bool  // the index was merged to drop the old segments
 }
 
-// remediateSyncRows is the largest store whose pass Open runs inline: one batch.
-const remediateSyncRows = remediateBatch
+const (
+	// remediateSyncRows and remediateSyncBytes bound the store whose pass Open
+	// runs inline, before the proxy starts: one batch, and a file small enough
+	// that the scan and the VACUUM take well under a second.
+	remediateSyncRows  = remediateBatch
+	remediateSyncBytes = 64 << 20
+	// remediateBackgroundBatch bounds one transaction of a background pass. Each
+	// row costs about 11 ms (measured: index rebuild of a 4 KB entry), and
+	// record() waits for wmu before the proxy replies, so a background batch
+	// holds recording back for well under a second.
+	remediateBackgroundBatch = 32
+	// compactHeadroom is the free space beyond twice the index size that the
+	// VACUUM must leave: it builds a full copy in a temporary file and writes it
+	// back through the WAL.
+	compactHeadroom = 1 << 30
+)
+
+// remediateRows is the batch size of this pass.
+func (t *Traffic) remediateRows() int {
+	if t.remediateBatchRows > 0 {
+		return t.remediateBatchRows
+	}
+	return remediateBatch
+}
+
+// compactionFits reports whether the file system holding the index has room for
+// the VACUUM (twice the index size plus compactHeadroom). Where free space
+// cannot be measured (Windows) it is assumed to fit; the VACUUM then fails
+// cleanly if it does not, and the pass retries at the next start.
+func (t *Traffic) compactionFits() (need, free uint64, fits bool) {
+	index := filepath.Join(t.dir, "_index", "index.sqlite")
+	st, err := os.Stat(index)
+	if err != nil {
+		return 0, 0, true
+	}
+	need = 2*uint64(st.Size()) + compactHeadroom
+	free, err = diskguard.FreeBytes(filepath.Dir(index))
+	if err != nil {
+		return need, 0, true
+	}
+	return need, free, free >= need
+}
 
 // startRemediation runs remediateStoredHeads: inline when the store is complete
 // or small, otherwise in the background, where each batch takes wmu like any
@@ -93,11 +135,16 @@ func (t *Traffic) startRemediation() {
 			log.Printf("[traffic] removed hop-by-hop headers from %d stored request heads and rebuilt %d full-text entries (#656)", stats.Rewritten, stats.Reindexed)
 		}
 	}
-	if version == indexPurged || rows <= remediateSyncRows {
+	var size int64
+	if st, err := os.Stat(filepath.Join(t.dir, "_index", "index.sqlite")); err == nil {
+		size = st.Size()
+	}
+	if version == indexPurged || (rows <= remediateSyncRows && size <= remediateSyncBytes) {
 		run(context.Background())
 		return
 	}
 	log.Printf("[traffic] removing hop-by-hop headers from stored request heads in the background (#656); body search is unavailable until it completes")
+	t.remediateBatchRows = remediateBackgroundBatch
 	ctx, cancel := context.WithCancel(context.Background())
 	t.reaping.Go(func() {
 		defer cancel()
@@ -179,6 +226,12 @@ func (t *Traffic) remediateStoredHeads(ctx context.Context) (RemediationStats, e
 	// the WAL; user_version is carried over by VACUUM.
 	if err := ctx.Err(); err != nil {
 		return stats, err
+	}
+	if need, free, fits := t.compactionFits(); !fits {
+		// Search is already safe (tombstones); the bytes stay in the file until
+		// a start finds room. user_version stays at mergePending.
+		log.Printf("[traffic] head remediation: compacting the index needs %d MB free, %d MB available; retried at the next start", need>>20, free>>20)
+		return stats, nil
 	}
 	t.wmu.Lock()
 	err = t.compactIndex()
@@ -299,7 +352,7 @@ func (t *Traffic) remediateBodyBatch(ctx context.Context, conn *sql.Conn, after 
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
 	rows, err := tx.QueryContext(ctx, `SELECT b.rowid, b.req_head, e.rowid FROM exchange_bodies b
-LEFT JOIN exchanges e ON e.id=b.id WHERE b.rowid > ? ORDER BY b.rowid LIMIT ?`, after, remediateBatch)
+LEFT JOIN exchanges e ON e.id=b.id WHERE b.rowid > ? ORDER BY b.rowid LIMIT ?`, after, t.remediateRows())
 	if err != nil {
 		return 0, 0, err
 	}
@@ -461,7 +514,7 @@ func (t *Traffic) remediateLegacyBatch(ctx context.Context, conn *sql.Conn, afte
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
 	rows, err := tx.QueryContext(ctx, `SELECT e.rowid, e.url, e.path FROM exchanges e
 WHERE e.rowid > ? AND e.path != '' AND NOT EXISTS (SELECT 1 FROM exchange_bodies b WHERE b.id=e.id)
-ORDER BY e.rowid LIMIT ?`, after, remediateBatch)
+ORDER BY e.rowid LIMIT ?`, after, t.remediateRows())
 	if err != nil {
 		return 0, 0, err
 	}

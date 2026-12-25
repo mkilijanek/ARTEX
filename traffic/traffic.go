@@ -159,6 +159,8 @@ type Traffic struct {
 	ftsReady atomic.Bool
 	// remediated is closed once the #656 pass started by Open has returned.
 	remediated chan struct{}
+	// remediateBatchRows overrides remediateBatch for a background pass.
+	remediateBatchRows int
 	// reaping tracks background reclamation of legacy trees and index space, so
 	// shutdown and tests can wait for it instead of racing it.
 	reaping sync.WaitGroup
