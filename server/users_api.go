@@ -259,7 +259,8 @@ func (s *Server) usersCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if allowed, _, _ := analystCreationState(); !allowed {
 		writeJSON(w, http.StatusForbidden, map[string]any{"code": codeIsolationNotActive,
-			"error": "Analysts cannot be created while tool isolation is not enforced: an analyst's agent shell could read the signing key. Fix the isolation status, or set " + envAllowAnalystsWithoutIsolation + "=1 to override"})
+			"error": "Analysts cannot be created while tool isolation is not enforced: an analyst's agent shell could read the signing key. Fix the isolation status, or set " + envAllowAnalystsWithoutIsolation + "=1 to create the account anyway; " +
+				"it stays read-only until tool isolation is enforced (#673)"})
 		return
 	}
 	pw, generated, ok := chooseTemporaryPassword(w, req.Password)
