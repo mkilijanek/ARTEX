@@ -24,9 +24,14 @@ on:
       - go.sum
       - web/package-lock.json
       - skills/api-recon/scripts/package-lock.json
-      - scripts/detect/requirements.txt
-      - docker/python-libs/requirements.txt
+      # Python manifests and their exception files (osv-scanner.toml beside a manifest), runtime and operator ones.
+      - scripts/detect/requirements*.txt
       - scripts/detect/osv-scanner.toml
+      - docker/python-libs/requirements.txt
+      - docker/python-libs/osv-scanner.toml
+      - docker/**/requirements*.txt
+      - docker/**/*.lock
+      - docker/**/osv-scanner.toml
       - scripts/security-audit.sh
       - .github/workflows/security-audit.yml
 
@@ -86,8 +91,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # The release tags: an exception lapses at the first release after the one it was approved for.
+          # Full history and every tag: an exception lapses at the first release after the one it was approved for,
+          # and every v*m tag counts, not only those reachable from the audited commit.
           fetch-depth: 0
+          fetch-tags: true
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod

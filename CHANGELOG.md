@@ -11,7 +11,9 @@ All notable changes to this project are documented in this file. The format is b
   module graph are a warning with evidence; a scanner that fails to run is never a clean result.
 - `.github/workflows/security-audit.yml` runs weekly (Monday 04:23 UTC), on demand, on `v*m` release tags, and on pull
   requests that change
-  `go.mod`/`go.sum`, either npm lockfile, `scripts/detect/requirements.txt` or the audit files themselves. Permissions
+  `go.mod`/`go.sum`, either npm lockfile, a Python manifest or exception file (`scripts/detect/requirements*.txt`,
+  `scripts/detect/osv-scanner.toml`, and under `docker/` any `requirements*.txt`, `*.lock` or `osv-scanner.toml`,
+  including `docker/python-libs/osv-scanner.toml`) or the audit files themselves. Permissions
   are `contents: read` only, actions are pinned by SHA, scanners are pinned by version (govulncheck v1.11.0,
   osv-scanner v2.8.1, both installed with `go install`, so the Go checksum database verifies them), and no secret is used.
   There is one job per ecosystem (`audit-go`, `audit-npm`, `audit-python`). Nothing from the manifests is installed,
@@ -30,8 +32,11 @@ All notable changes to this project are documented in this file. The format is b
   diskcache GHSA-w8v5-vhqr-4h9v (Dependabot alert 137, #556), a short-lived exception approved on 2026-12-25 that
   expires on 2027-01-24 or at the first release after v0.8.9m, whichever comes first. The script checks every entry:
   an approval line with date and release, a UTC `effectiveUntil` at most 30 days after the approval, no other kind of
-  ignore rule (otherwise exit 2). Once the date passes or a newer `v*m` tag is reachable from HEAD, the exception is
-  not applied and the job fails, so it is never renewed silently. The summary lists it.
+  ignore rule (otherwise exit 2). Once the date passes or any `v*m` tag other than the recorded release or one of its
+  ancestors exists, the exception is not applied and the job fails, so it is never renewed silently. Every tag in the
+  clone counts, not only those reachable from HEAD, so a release tagged outside main also lapses it in the weekly run.
+  A shallow clone, a clone without `v*m` tags or a recorded release tag missing from the clone is a scanner error
+  (exit 2). The summary lists it.
 - `.github/dependabot.yml`: gomod (`/`) and npm (`/web`, `/skills/api-recon/scripts`) weekly with at most 3 open PRs,
   github-actions and docker (`/`, `/docker/base`, `/docker/signal`) monthly with at most 2; minor and patch updates
   grouped per ecosystem, security updates grouped for Go and npm. pip (`/scripts/detect`) gets security updates only

@@ -12,7 +12,8 @@
 #                                      each expiring; see check_exceptions)
 #
 # Needs jq, plus govulncheck / npm / osv-scanner on PATH (or GOVULNCHECK / OSV_SCANNER naming the binary); python
-# needs python3 (3.11+) and the release tags (git describe) when a manifest has exceptions.
+# needs python3 (3.11+) and a full clone with every release tag (all v*m tags, not only those reachable from HEAD)
+# when a manifest has exceptions.
 # Exit status: 0 no findings, 1 findings, 2 scanner error. A scanner error is never reported as "no findings".
 # A Markdown summary goes to stdout and, in GitHub Actions, to $GITHUB_STEP_SUMMARY.
 set -euo pipefail
@@ -212,26 +213,47 @@ audit_python() {
 # Checks the owner-approved exceptions of an osv-scanner.toml (format: scripts/detect/osv-scanner.toml) and writes
 # one line per entry to $work/exc: "live|<id>|<effectiveUntil>|<release>" or "lapsed|<id>|<why>". An entry without
 # an approval line, reason or UTC effectiveUntil, one that expires more than 30 days after its approval, or any other
-# kind of ignore rule is a policy error (exit 2), never a clean result. ARTEX_AUDIT_TODAY (YYYY-MM-DD) and
-# ARTEX_AUDIT_RELEASE replace today's date and the current release tag, for self-tests only; the summary says so.
+# kind of ignore rule is a policy error (exit 2), never a clean result.
+# Release lapse: every v*m tag in the clone counts, not only the tags reachable from HEAD (a release tagged on a commit
+# outside main would otherwise never lapse the exception in the weekly run). The exception is live only while every
+# v*m tag is the recorded release or one of its ancestors; any other tag is a later or parallel release and lapses it.
+# A shallow clone, a clone without v*m tags or a recorded release tag that is not in the clone is a scanner error.
+# ARTEX_AUDIT_TODAY (YYYY-MM-DD) and ARTEX_AUDIT_RELEASE replace today's date and the release tags (one tag, the
+# current release), for self-tests only; the summary says so.
 check_exceptions() {
-  local cfg=$1 today release
+  local cfg=$1 today tags
   need python3 python
   today=${ARTEX_AUDIT_TODAY:-$(date -u +%F)}
-  release=${ARTEX_AUDIT_RELEASE:-}
-  if [ -z "$release" ]; then
-    release=$(git describe --tags --abbrev=0 --match 'v*m' HEAD 2>/dev/null) ||
-      scanner_error python "no release tag reachable from HEAD (git describe --tags --match 'v*m'): fetch the tags"
-  fi
   if [ -n "${ARTEX_AUDIT_TODAY:-}${ARTEX_AUDIT_RELEASE:-}" ]; then
     # Self-tests only: in GitHub Actions an override would keep an exception alive, so it is refused there.
     [ "${GITHUB_ACTIONS:-}" != true ] ||
       scanner_error python "ARTEX_AUDIT_TODAY / ARTEX_AUDIT_RELEASE are for local self-tests and are refused in CI"
-    say "**OVERRIDE** (self-test): today $today, current release $release."
+    say "**OVERRIDE** (self-test): today $today${ARTEX_AUDIT_RELEASE:+, current release $ARTEX_AUDIT_RELEASE}."
   fi
-  python3 -I - "$cfg" "$today" "$release" >"$work/exc" 2>"$work/exc.err" <<'PY' ||
-import datetime as dt, re, sys, tomllib
-cfg, today, release = sys.argv[1], dt.date.fromisoformat(sys.argv[2]), sys.argv[3]
+  if [ -z "${ARTEX_AUDIT_RELEASE:-}" ]; then
+    [ "$(git rev-parse --is-shallow-repository 2>/dev/null)" = false ] ||
+      scanner_error python "not a full git clone: the release tags cannot be checked (checkout with fetch-depth: 0)"
+    tags=$(git tag -l 'v*m') || scanner_error python "git tag -l failed"
+    [ -n "$tags" ] || scanner_error python "no v*m release tag in this clone: fetch the tags"
+    say "Release tags checked: $(wc -l <<<"$tags") v*m tags (all tags in the clone, not only those reachable from HEAD)."
+  fi
+  python3 -I - "$cfg" "$today" "${ARTEX_AUDIT_RELEASE:-}" "${tags:-}" >"$work/exc" 2>"$work/exc.err" <<'PY' ||
+import datetime as dt, re, subprocess, sys, tomllib
+cfg, today, override, tags = sys.argv[1], dt.date.fromisoformat(sys.argv[2]), sys.argv[3], sys.argv[4].split()
+
+def git_ok(*args):
+    r = subprocess.run(["git", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if r.returncode not in (0, 1):
+        sys.exit(f"git {' '.join(args)} exited {r.returncode}")
+    return r.returncode == 0
+
+def later_releases(vid, rel):
+    # The release tags that are neither the recorded release nor one of its ancestors.
+    if override:
+        return [] if override == rel else [override]
+    if not git_ok("rev-parse", "-q", "--verify", f"refs/tags/{rel}^{{commit}}"):
+        sys.exit(f"{vid}: the recorded release tag {rel} is not in this clone")
+    return [t for t in tags if t != rel and not git_ok("merge-base", "--is-ancestor", f"{t}^{{commit}}", f"{rel}^{{commit}}")]
 raw = open(cfg, encoding="utf-8").read()
 data = tomllib.loads(raw)
 extra = sorted(set(data) - {"IgnoredVulns"})
@@ -260,8 +282,10 @@ for e in data.get("IgnoredVulns", []):
     why = []
     if now >= until:
         why.append(f"expired {until.date()}")
-    if release != rel:
-        why.append(f"approved for release {rel}, current release is {release}")
+    later = later_releases(vid, rel)
+    if later:
+        shown = ", ".join(sorted(later)[:5]) + (f" and {len(later) - 5} more" if len(later) > 5 else "")
+        why.append(f"approved for release {rel}, later or parallel release tag(s): {shown}")
     print(f"lapsed|{vid}|{'; '.join(why)}" if why else f"live|{vid}|{until.date()}|{rel}")
 PY
     {

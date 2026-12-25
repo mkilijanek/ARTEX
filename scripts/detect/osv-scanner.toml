@@ -3,8 +3,9 @@
 # approved belong here. scripts/security-audit.sh enforces, for every [[IgnoredVulns]] entry:
 #   - an approval line naming it:  # exception <id>: approved=<YYYY-MM-DD> release=<latest release tag at approval>
 #   - an effectiveUntil at most 30 days after the approval date;
-#   - the exception lapses, and the audit fails, once effectiveUntil passes or a release newer than the recorded one
-#     exists (git describe --tags --match 'v*m'), whichever comes first.
+#   - the exception lapses, and the audit fails, once effectiveUntil passes or a release after the recorded one exists,
+#     whichever comes first. Every v*m tag in the clone counts, not only those reachable from HEAD: any tag that is not
+#     the recorded release or one of its ancestors lapses it. The recorded release tag must exist in the clone.
 # An exception is never renewed or broadened without a new owner decision (and with it a new approval date).
 # osv-scanner rejects unknown keys, so the approval metadata lives in the comment line, not in a field.
 
