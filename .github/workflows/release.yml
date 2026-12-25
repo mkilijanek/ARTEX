@@ -169,6 +169,8 @@ jobs:
         with:
           path: src
           persist-credentials: false
+      - name: Create the output directory
+        run: mkdir -p dist
       - name: Generate source SBOM (SPDX)
         uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
         with:
