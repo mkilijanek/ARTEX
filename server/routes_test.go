@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/mkilijanek/artex/sandbox"
 )
 
 // The route table tests of docs/design-analyst-accounts.md section 6.1: every registered route has a class, nothing
@@ -259,21 +261,47 @@ func TestRouteGateWithStubHandlers(t *testing.T) {
 		rt.Route(method+" "+pat, c, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusTeapot) })
 	}
 	h := s.requireAuth(rt.mux)
-	for _, line := range s.routeTable() {
-		class, method, pat := splitRoute(line)
-		path := concreteRoutePath(pat)
-		for who, tok := range map[string]string{"admin": adminTok, "analyst": analystTok} {
-			r := httptest.NewRequest(method, path, nil)
-			r.Header.Set("Authorization", "Bearer "+tok)
-			w := httptest.NewRecorder()
-			h.ServeHTTP(w, r)
-			want := http.StatusTeapot
-			if class == "admin" && who == "analyst" {
-				want = http.StatusForbidden
+	// The read-only rule of #673 (Q5) is checked over the whole table, so a new route is covered by default: with
+	// isolation enforced the analyst reaches every any-class route; with any other status every any-class write but
+	// the listed exceptions answers 403 isolation_not_enforced, and every read still works. The administrator is not
+	// affected by the rule.
+	for _, st := range []sandbox.Status{sandbox.Enforced, sandbox.Degraded, sandbox.Unavailable, sandbox.Disabled, sandbox.Inactive} {
+		setIsolationStatus(t, st)
+		for _, line := range s.routeTable() {
+			class, method, pat := splitRoute(line)
+			path := concreteRoutePath(pat)
+			for who, tok := range map[string]string{"admin": adminTok, "analyst": analystTok} {
+				r := httptest.NewRequest(method, path, nil)
+				r.Header.Set("Authorization", "Bearer "+tok)
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, r)
+				want, code := http.StatusTeapot, ""
+				switch {
+				case class == "admin" && who == "analyst":
+					want, code = http.StatusForbidden, codeForbiddenRole
+				case class == "any" && who == "analyst" && st != sandbox.Enforced && method != "GET" &&
+					!analystWritesWithoutIsolation[method+" "+pat]:
+					want, code = http.StatusForbidden, codeIsolationNotActive
+				}
+				if w.Code != want {
+					t.Errorf("isolation %s: %s %s (%s route) as %s = %d, want %d", st, method, path, class, who, w.Code, want)
+				} else if code != "" && !strings.Contains(w.Body.String(), `"code":"`+code+`"`) {
+					t.Errorf("isolation %s: %s %s as %s: %s, want code %s", st, method, path, who, w.Body.String(), code)
+				}
 			}
-			if w.Code != want {
-				t.Errorf("%s %s (%s route) as %s = %d, want %d", method, path, class, who, w.Code, want)
-			}
+		}
+	}
+}
+
+// The writes an analyst keeps without enforced isolation reach no agent; the list stays this short (#673).
+func TestAnalystWritesWithoutIsolationAreFew(t *testing.T) {
+	want := map[string]bool{"POST /api/auth/change-password": true}
+	if len(analystWritesWithoutIsolation) != len(want) {
+		t.Fatalf("analystWritesWithoutIsolation = %v, want %v: a new exception needs a review that it reaches no agent", analystWritesWithoutIsolation, want)
+	}
+	for k := range want {
+		if !analystWritesWithoutIsolation[k] {
+			t.Errorf("%s is missing from analystWritesWithoutIsolation", k)
 		}
 	}
 }

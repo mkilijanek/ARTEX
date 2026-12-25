@@ -50,6 +50,7 @@ type Config struct {
 type Isolation struct {
 	layout Layout
 	on     bool
+	lab    bool // EnvAdminLab=1, read once at activation (deployment.go)
 	leases *Leases
 	logf   func(string, ...any)
 
@@ -114,6 +115,8 @@ func (i *Isolation) View() View {
 	defer i.mu.Unlock()
 	v := i.view
 	v.Warnings = append([]string{}, v.Warnings...)
+	d := DeploymentFor(v.Status, i.lab)
+	v.Deployment, v.MultiUserSupported, v.LabMode = d, d == DeploymentMultiUser, i.lab
 	return v
 }
 
@@ -123,7 +126,11 @@ func (i *Isolation) SessionWarning() string {
 	v := i.View()
 	switch v.Status {
 	case Unavailable, Disabled:
-		return "tool isolation " + string(v.Status) + ": tools run as the server user (" + v.Reason + ")"
+		w := "tool isolation " + string(v.Status) + ": tools run as the server user (" + v.Reason + ")"
+		if i.Lab() {
+			w += "; trusted administrator LAB mode (" + EnvAdminLab + "=1), not a secure multi-user deployment"
+		}
+		return w
 	case Degraded:
 		return "tool isolation degraded: " + v.Reason
 	}
@@ -211,7 +218,7 @@ func Activate(ctx context.Context, cfg Config) (*Isolation, error) {
 	if killer == nil {
 		killer = ProcKiller{Layout: l}
 	}
-	iso := &Isolation{layout: l, on: on, logf: cfg.Logf, pre: pre}
+	iso := &Isolation{layout: l, on: on, lab: labFromEnv(probe.Getenv, cfg.Logf), logf: cfg.Logf, pre: pre}
 	iso.status, iso.view = ComputeStatus(pre, nil)
 	userLeft, userClear, userFailure := opt.OnLeftover, opt.OnClear, opt.OnFailure
 	opt.OnLeftover = func(n int) {
@@ -388,6 +395,7 @@ func (i *Isolation) logStatus() {
 		for _, w := range v.Warnings {
 			i.logf("[isolation] warning %s", w)
 		}
+		i.logDeployment()
 		return
 	}
 	i.logWarningBlock()
@@ -409,6 +417,7 @@ func (i *Isolation) logWarningBlock() {
 		i.logf("[isolation] WARNING %s", w)
 	}
 	i.logf("[isolation] WARNING see the \"Tool isolation\" section of the documentation")
+	i.logDeployment()
 }
 
 // ReapplyPermissions runs the permission step again. The server creates top-level entries of the

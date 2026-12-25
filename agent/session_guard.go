@@ -94,6 +94,16 @@ func newSession(ctx context.Context, opts agentcore.Options, info SessionInfo) (
 		opts.DisableBackgroundTasks = true
 	}
 	iso := sandbox.Current()
+	// Fail-closed (#673): with tool isolation off and no trusted administrator LAB declared, a session that could start a
+	// process or touch the filesystem would do so with the server user's access to every account's data and archives.
+	// Such a session is refused here, before any tool exists, whoever asked for it. The checks above have already
+	// narrowed the list, so a session the profile leaves without such tools still runs.
+	if executionCapable(opts, info) {
+		if err := iso.ExecutionRefusal(); err != nil {
+			refuseSession(info, err)
+			return nil, nil, err
+		}
+	}
 	if iso.On() {
 		// The spill directory must be the session's own, made by the server and out of the tool
 		// user's reach; and every file tool must run in the helper.
@@ -118,6 +128,35 @@ func newSession(ctx context.Context, opts agentcore.Options, info SessionInfo) (
 			lease.Release()
 		})
 	}, nil
+}
+
+// executionCapable reports whether a session could start a process or reach the filesystem through a tool: any tool
+// or deferred tool, the SDK's skills, or its background tools (Monitor runs a shell). A restricted profile's session
+// (ToolAllow) holds an exact list of the server's in-process tools, already checked by checkRestrictedOptions; it is
+// execution-capable only if one of those names is of a class that runs a process or opens files.
+func executionCapable(opts agentcore.Options, info SessionInfo) bool {
+	if !opts.DisableBackgroundTasks || len(opts.DeferredTools) > 0 || opts.Skills != nil {
+		return true
+	}
+	if info.ToolAllow == nil {
+		return len(opts.Tools) > 0
+	}
+	for _, t := range opts.Tools {
+		switch ToolClassOf(t.Name()) {
+		case ClassShell, ClassBackground, ClassFile, ClassInteractive:
+			return true
+		}
+	}
+	return false
+}
+
+// refuseSession records a session the isolation gate refused, in the log and in the session's activity trace.
+func refuseSession(info SessionInfo, err error) {
+	log.Printf("[isolation] session %s/%s refused: %v", info.Kind, info.ID, err)
+	if info.Emit != nil {
+		msg := "Agent session refused: " + err.Error()
+		info.Emit(db.Activity{Worker: "system", Kind: "text", IsError: true, Summary: msg, Detail: msg})
+	}
 }
 
 // warnSession stamps a session that does not run fully isolated.

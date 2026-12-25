@@ -129,6 +129,8 @@ admin POST /api/sync/scopesentry/datasource
 admin POST /api/task-archives/delete/batch
 admin POST /api/task-archives/restore/batch
 admin POST /api/task-archives/{id}/restore
+admin POST /api/tasks/archive/batch
+admin POST /api/tasks/{id}/archive
 admin POST /api/tools/custom
 admin POST /api/tools/custom/test
 admin POST /api/tools/{key}/reset
@@ -299,10 +301,8 @@ any POST /api/sync/scopesentry/sync
 any POST /api/task-categories
 any POST /api/task-templates
 any POST /api/tasks
-any POST /api/tasks/archive/batch
 any POST /api/tasks/category/batch
 any POST /api/tasks/control/batch
-any POST /api/tasks/{id}/archive
 any POST /api/tasks/{id}/assets
 any POST /api/tasks/{id}/chat/side-questions
 any POST /api/tasks/{id}/chat/stop

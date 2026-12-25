@@ -330,7 +330,8 @@ func TestPostToolUseHookPanicIsContainedAndRemovable(t *testing.T) {
 // fakePlatform satisfies the preconditions (or not) without a real host.
 type fakePlatform struct {
 	euid int
-	env  string
+	env  string // ARTEX_TOOL_ISOLATION
+	lab  string // ARTEX_INSECURE_ADMIN_LAB
 	l    sandbox.Layout
 }
 
@@ -347,7 +348,12 @@ func (p *fakePlatform) Stat(path string) (fs.FileMode, uint32, error) {
 	return 0o755, 0, nil
 }
 func (p *fakePlatform) IsStatic(string) (bool, error) { return true, nil }
-func (p *fakePlatform) Getenv(string) string          { return p.env }
+func (p *fakePlatform) Getenv(k string) string {
+	if k == sandbox.EnvAdminLab {
+		return p.lab
+	}
+	return p.env
+}
 
 type noKill struct{}
 
@@ -404,13 +410,13 @@ func TestSessionHoldsALeaseUntilClosed(t *testing.T) {
 	}
 }
 
-// AC22(b): when the platform cannot drop, the session starts and says so, in the activity trace
-// and in the log, once.
+// AC22(b): when the platform cannot drop, a session that holds nothing execution-capable starts and says so, in the
+// activity trace and in the log, once. (One that holds a tool is refused: session_isolation_gate_test.go, #673.)
 func TestSessionStampsAnUnavailableIsolation(t *testing.T) {
 	activateForTest(t, &fakePlatform{euid: 1000})
 	logs := captureLog(t)
 	var rec []db.Activity
-	_, closeFn, err := newSession(t.Context(), agentcore.Options{Provider: &scriptedProvider{}, Tools: []tool.CoreTool{}},
+	_, closeFn, err := newSession(t.Context(), agentcore.Options{Provider: &scriptedProvider{}, Tools: []tool.CoreTool{}, DisableBackgroundTasks: true},
 		SessionInfo{Kind: "chat", ID: "conv-9", Emit: func(a db.Activity) { rec = append(rec, a) }})
 	if err != nil {
 		t.Fatal(err)
@@ -428,7 +434,7 @@ func TestSessionStampsDisabledAndStaysQuietWhenEnforced(t *testing.T) {
 	activateForTest(t, &fakePlatform{env: "off"})
 	var rec []db.Activity
 	emit := func(a db.Activity) { rec = append(rec, a) }
-	_, c1, err := newSession(t.Context(), agentcore.Options{Provider: &scriptedProvider{}, Tools: []tool.CoreTool{}}, SessionInfo{Kind: "run", ID: "x", Emit: emit})
+	_, c1, err := newSession(t.Context(), agentcore.Options{Provider: &scriptedProvider{}, Tools: []tool.CoreTool{}, DisableBackgroundTasks: true}, SessionInfo{Kind: "run", ID: "x", Emit: emit})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -441,7 +447,7 @@ func TestSessionStampsDisabledAndStaysQuietWhenEnforced(t *testing.T) {
 	// self-check failed with no shell is degraded, which is stamped too
 	sandbox.Set(nil)
 	rec = nil
-	_, c2, _ := newSession(t.Context(), agentcore.Options{Provider: &scriptedProvider{}, Tools: []tool.CoreTool{}}, SessionInfo{Kind: "run", ID: "x", Emit: emit})
+	_, c2, _ := newSession(t.Context(), agentcore.Options{Provider: &scriptedProvider{}, Tools: []tool.CoreTool{}, DisableBackgroundTasks: true}, SessionInfo{Kind: "run", ID: "x", Emit: emit})
 	c2()
 	if len(rec) != 0 {
 		t.Fatalf("an inactive isolation stamped a session: %+v", rec)
@@ -450,7 +456,7 @@ func TestSessionStampsDisabledAndStaysQuietWhenEnforced(t *testing.T) {
 	if iso.Status() != sandbox.Degraded {
 		t.Fatalf("status %s", iso.Status())
 	}
-	_, c3, _ := newSession(t.Context(), agentcore.Options{Provider: &scriptedProvider{}, Tools: []tool.CoreTool{}}, SessionInfo{Kind: "run", ID: "x", Emit: emit})
+	_, c3, _ := newSession(t.Context(), agentcore.Options{Provider: &scriptedProvider{}, Tools: []tool.CoreTool{}, DisableBackgroundTasks: true}, SessionInfo{Kind: "run", ID: "x", Emit: emit})
 	c3()
 	if len(rec) != 1 || !strings.HasPrefix(rec[0].Summary, "tool isolation degraded: ") {
 		t.Fatalf("records %+v", rec)

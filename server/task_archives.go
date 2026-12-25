@@ -447,6 +447,7 @@ func (s *Server) listTaskArchives(w http.ResponseWriter, r *http.Request) {
 	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 	size, _ := strconv.Atoi(r.URL.Query().Get("size"))
 	result, err := s.m.pg.ListTaskArchives(r.URL.Query().Get("q"), r.URL.Query().Get("state"), page, size)
+	auditArchiveList(r, result, err)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -457,10 +458,19 @@ func (s *Server) listTaskArchives(w http.ResponseWriter, r *http.Request) {
 func (s *Server) getTaskArchive(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathInt(r, "id")
 	if !ok {
+		auditArchive(r, "get", "-", "-", "invalid_id")
 		writeErr(w, 400, "invalid archive id")
 		return
 	}
 	item, err := s.m.pg.GetTaskArchive(id)
+	switch {
+	case err != nil:
+		auditArchive(r, "get", strconv.FormatInt(id, 10), "-", "error")
+	case item == nil:
+		auditArchive(r, "get", strconv.FormatInt(id, 10), "-", "not_found")
+	default:
+		auditArchive(r, "get", strconv.FormatInt(id, 10), strconv.FormatInt(item.TaskID, 10), "ok")
+	}
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -475,11 +485,13 @@ func (s *Server) getTaskArchive(w http.ResponseWriter, r *http.Request) {
 func (s *Server) queueTaskArchive(w http.ResponseWriter, r *http.Request) {
 	id, ok := canonicalTaskID(r.PathValue("id"))
 	if !ok {
+		auditArchive(r, "create", "-", "-", "invalid_id")
 		writeErr(w, 400, "invalid task id")
 		return
 	}
 	numeric, _ := strconv.ParseInt(id, 10, 64)
 	item, err := s.m.pg.QueueTaskArchive(numeric)
+	auditArchiveCreate(r, id, item, err)
 	if err != nil {
 		writeArchiveError(w, err)
 		return
@@ -539,6 +551,7 @@ func (s *Server) queueTaskArchivesBatch(w http.ResponseWriter, r *http.Request) 
 	items := make([]archiveBatchItem, 0, len(parsed))
 	for _, item := range parsed {
 		if !item.valid {
+			auditArchive(r, "create", "-", "-", "invalid_id")
 			items = append(items, archiveBatchItem{ID: item.id, Error: "invalid task id"})
 			continue
 		}
@@ -548,6 +561,7 @@ func (s *Server) queueTaskArchivesBatch(w http.ResponseWriter, r *http.Request) 
 	for _, id := range ids {
 		numeric, _ := strconv.ParseInt(id, 10, 64)
 		archive, err := s.m.pg.QueueTaskArchive(numeric)
+		auditArchiveCreate(r, id, archive, err)
 		item := archiveBatchItem{ID: id, OK: err == nil, Queued: err == nil}
 		if err != nil {
 			item.Error = err.Error()
@@ -724,25 +738,68 @@ func topoTaskIDs(ids []string, sources map[string][]string, restore bool) []stri
 	return ordered
 }
 
-// auditArchiveAction writes the audit line of a restore or delete request (#673). These routes are administrator-only;
-// a refused call by another role is logged by the route gate ([authz] denied) and never reaches the handler. The line
-// names the operator, the archive and its task, and whether the job was queued; an error is reduced to its class.
+// Audit of the task archive routes (#673, owner decision Q4). Every route is administrator-only; a refused call by
+// another role is logged by the route gate ([authz] denied) and never reaches a handler. Each handler writes one
+// [task-archive] line per object it acts on (one per item of a batch): the operation, the archive and its task (the
+// authorized object reference), the actor (operator name and account id) and the outcome. An error is reduced to its
+// class. No line carries the archive's contents, its package path, a search string or a credential.
+func auditArchive(r *http.Request, action, archive, task, result string) {
+	user, uid := "", int64(0)
+	if p := principalOf(r); p != nil {
+		user, uid = p.Username, p.ID
+	}
+	log.Printf("[task-archive] action=%s archive=%s task=%s operator=%s uid=%d remote=%s result=%s",
+		action, archive, task, auditField(user), uid, auditField(r.RemoteAddr), result)
+}
+
+// archiveResult is the outcome class of a queue request.
+func archiveResult(err error) string {
+	switch {
+	case err == nil:
+		return "queued"
+	case errors.Is(err, pgdb.ErrTaskArchiveNotFound):
+		return "not_found"
+	case errors.Is(err, pgdb.ErrTaskArchiveState), errors.Is(err, pgdb.ErrTaskArchiveDeleteBlocked):
+		return "rejected_state"
+	}
+	return "error"
+}
+
+// auditArchiveAction is the line of a restore or delete request.
 func auditArchiveAction(r *http.Request, action string, archiveID int64, item *pgdb.TaskArchive, err error) {
-	task, result := "-", "queued"
+	task := "-"
 	if item != nil {
 		task = strconv.FormatInt(item.TaskID, 10)
 	}
-	switch {
-	case err == nil:
-	case errors.Is(err, pgdb.ErrTaskArchiveNotFound):
-		result = "not_found"
-	case errors.Is(err, pgdb.ErrTaskArchiveState), errors.Is(err, pgdb.ErrTaskArchiveDeleteBlocked):
-		result = "rejected_state"
-	default:
-		result = "error"
+	auditArchive(r, action, strconv.FormatInt(archiveID, 10), task, archiveResult(err))
+}
+
+// auditArchiveCreate is the line of an archive request for a live task.
+func auditArchiveCreate(r *http.Request, taskID string, item *pgdb.TaskArchive, err error) {
+	archive := "-"
+	if item != nil && item.ID != 0 {
+		archive = strconv.FormatInt(item.ID, 10)
 	}
-	log.Printf("[task-archive] action=%s archive=%d task=%s operator=%s remote=%s result=%s",
-		action, archiveID, task, auditField(operatorSubject(r)), auditField(r.RemoteAddr), result)
+	auditArchive(r, "create", archive, taskID, archiveResult(err))
+}
+
+// auditArchiveList is the line of a list or search: the archives it returned and their tasks, by id, in the same
+// order (a page holds at most 100). The search string and the state filter are the operator's input and are not logged.
+func auditArchiveList(r *http.Request, page pgdb.TaskArchivePage, err error) {
+	if err != nil {
+		auditArchive(r, "list", "-", "-", "error")
+		return
+	}
+	archives, tasks := "-", "-"
+	if len(page.Items) > 0 {
+		a, t := make([]string, 0, len(page.Items)), make([]string, 0, len(page.Items))
+		for _, item := range page.Items {
+			a = append(a, strconv.FormatInt(item.ID, 10))
+			t = append(t, strconv.FormatInt(item.TaskID, 10))
+		}
+		archives, tasks = strings.Join(a, ","), strings.Join(t, ",")
+	}
+	auditArchive(r, "list", archives, tasks, "ok")
 }
 
 func writeArchiveError(w http.ResponseWriter, err error) {

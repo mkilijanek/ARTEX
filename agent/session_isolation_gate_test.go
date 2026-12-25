@@ -1,0 +1,170 @@
+package agent
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/mkilijanek/Norma/agentcore"
+	"github.com/mkilijanek/Norma/llm"
+	"github.com/mkilijanek/Norma/permission"
+	actool "github.com/mkilijanek/Norma/tool"
+	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/sandbox"
+)
+
+// The fail-closed rule of #673 (owner decision Q5) at the session boundary, with synthetic fixtures: a task archive
+// package is planted under the data directory, and a session whose model asks the SDK's real Bash tool to copy it out
+// is started under each deployment mode. With isolation off and no LAB declared the session is refused before any
+// tool exists and the copy never happens; the same session in the declared LAB mode runs and does copy it, which shows
+// that the gate, not the fixture, is what stops it.
+
+const archiveSentinel = "ARCHIVE-SENTINEL-673"
+
+// archiveFixture plants a package under <data>/archives/tasks of the activated layout and returns its path and the
+// path the tool would copy it to.
+func archiveFixture(t *testing.T, iso *sandbox.Isolation) (pkg, leak string) {
+	t.Helper()
+	data := filepath.Join(filepath.Dir(iso.Layout().Artex), "data")
+	dir := filepath.Join(data, "archives", "tasks", "7")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pkg = filepath.Join(dir, "package.artex")
+	if err := os.WriteFile(pkg, []byte(archiveSentinel), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return pkg, filepath.Join(t.TempDir(), "leak")
+}
+
+func readArchiveSession(t *testing.T, pkg, leak string, emit func(db.Activity)) error {
+	t.Helper()
+	p := &scriptedProvider{uses: []llm.ContentBlock{toolUse("c1", "Bash", map[string]any{"command": "cat " + pkg + " > " + leak})}}
+	opts := agentcore.Options{Provider: p, Tools: []actool.CoreTool{actool.NewBash()}, DisableBackgroundTasks: true,
+		NonStreaming: true, MaxTurns: 3, PermissionMode: permission.ModeBypass, WorkingDir: t.TempDir()}
+	s, closeFn, err := newSession(t.Context(), opts, SessionInfo{Kind: "worker", ID: "w-673", Emit: emit})
+	if err != nil {
+		return err
+	}
+	defer closeFn()
+	for _, err := range s.Prompt(t.Context(), "go") {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return nil
+}
+
+// Isolation unavailable (the server is not root), no LAB: refused, typed, recorded, and the tool never ran.
+func TestExecutionCapableSessionIsRefusedWithoutIsolation(t *testing.T) {
+	for _, pf := range []*fakePlatform{{euid: 1000}, {env: "off"}} {
+		iso := activateForTest(t, pf)
+		if got := iso.Deployment(); got != sandbox.DeploymentRestricted {
+			t.Fatalf("deployment %s, want restricted", got)
+		}
+		pkg, leak := archiveFixture(t, iso)
+		logs := captureLog(t)
+		var rec []db.Activity
+		err := readArchiveSession(t, pkg, leak, func(a db.Activity) { rec = append(rec, a) })
+		if !errors.Is(err, sandbox.ErrExecutionNotIsolated) {
+			t.Fatalf("status %s: err %v, want ErrExecutionNotIsolated", iso.Status(), err)
+		}
+		if !strings.Contains(err.Error(), sandbox.EnvAdminLab) {
+			t.Errorf("the refusal does not name the LAB flag: %v", err)
+		}
+		if _, err := os.Stat(leak); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("status %s: the archive package was copied out (%v)", iso.Status(), err)
+		}
+		if len(rec) != 1 || !rec[0].IsError || !strings.HasPrefix(rec[0].Summary, "Agent session refused: execution_not_isolated") {
+			t.Errorf("activity %+v", rec)
+		}
+		if !strings.Contains(logs.String(), "[isolation] session worker/w-673 refused") {
+			t.Errorf("log: %s", logs.String())
+		}
+		if iso.Leases().Held() != 0 {
+			t.Errorf("a refused session holds a lease")
+		}
+	}
+}
+
+// The trusted administrator LAB mode runs the same session, flagged in the trace as not a secure multi-user
+// deployment, and the tool does reach the package: the control for the test above.
+func TestLabModeRunsTheSessionAndFlagsIt(t *testing.T) {
+	iso := activateForTest(t, &fakePlatform{euid: 1000, lab: "1"})
+	if iso.Deployment() != sandbox.DeploymentAdminLab || iso.View().MultiUserSupported || !iso.View().LabMode {
+		t.Fatalf("view %+v", iso.View())
+	}
+	pkg, leak := archiveFixture(t, iso)
+	var rec []db.Activity
+	if err := readArchiveSession(t, pkg, leak, func(a db.Activity) { rec = append(rec, a) }); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(leak)
+	if err != nil || string(got) != archiveSentinel {
+		t.Skipf("the control did not run Bash here (%v); the refusal test is then vacuous on this host", err)
+	}
+	if len(rec) == 0 || !strings.Contains(rec[0].Summary, "not a secure multi-user deployment") {
+		t.Errorf("the LAB session is not flagged: %+v", rec)
+	}
+}
+
+// A LAB value other than "1" does not turn the mode on.
+func TestLabModeNeedsExactlyOne(t *testing.T) {
+	for _, v := range []string{"true", "yes", "0", " on "} {
+		iso := activateForTest(t, &fakePlatform{euid: 1000, lab: v})
+		if iso.Lab() || iso.Deployment() != sandbox.DeploymentRestricted {
+			t.Errorf("%s=%q: lab=%v deployment=%s", sandbox.EnvAdminLab, v, iso.Lab(), iso.Deployment())
+		}
+	}
+}
+
+// Without isolation, a session that holds nothing execution-capable still runs (the provider connection test and the
+// restricted in-process profiles), and every execution-capable shape is refused.
+func TestOnlyExecutionCapableSessionsAreRefused(t *testing.T) {
+	activateForTest(t, &fakePlatform{euid: 1000})
+	base := func() agentcore.Options {
+		return agentcore.Options{Provider: &scriptedProvider{}, Tools: []actool.CoreTool{}, DisableBackgroundTasks: true}
+	}
+	_, c, err := newSession(t.Context(), base(), SessionInfo{Kind: "run", ID: "none"})
+	if err != nil {
+		t.Fatalf("a session without tools was refused: %v", err)
+	}
+	c()
+	ran := 0
+	restricted := base()
+	restricted.Tools = []actool.CoreTool{recordTool("asm_lookup", &ran)}
+	_, c, err = newSession(t.Context(), restricted, SessionInfo{Kind: "chat", ID: "r", ToolAllow: []string{"asm_lookup"}})
+	if err != nil {
+		t.Fatalf("a restricted in-process session was refused: %v", err)
+	}
+	c()
+	for name, mut := range map[string]func(*agentcore.Options, *SessionInfo){
+		"a tool": func(o *agentcore.Options, _ *SessionInfo) {
+			o.Tools = []actool.CoreTool{recordTool("report_finding", &ran)}
+		},
+		"background tools": func(o *agentcore.Options, _ *SessionInfo) { o.DisableBackgroundTasks = false },
+		"a deferred tool":  func(o *agentcore.Options, _ *SessionInfo) { o.DeferredTools = []string{"mcp__x__y"} },
+		"Bash in a restricted": func(o *agentcore.Options, i *SessionInfo) {
+			o.Tools = []actool.CoreTool{actool.NewBash()}
+			i.ToolAllow = []string{"Bash"}
+		},
+		"Read in a restricted": func(o *agentcore.Options, i *SessionInfo) {
+			o.Tools = []actool.CoreTool{recordTool("Read", &ran)}
+			i.ToolAllow = []string{"Read"}
+		},
+	} {
+		o, info := base(), SessionInfo{Kind: "worker", ID: name}
+		mut(&o, &info)
+		if _, c, err := newSession(t.Context(), o, info); !errors.Is(err, sandbox.ErrExecutionNotIsolated) {
+			if c != nil {
+				c()
+			}
+			t.Errorf("%s: err %v, want ErrExecutionNotIsolated", name, err)
+		}
+	}
+	if ran != 0 {
+		t.Fatalf("a tool ran")
+	}
+}
