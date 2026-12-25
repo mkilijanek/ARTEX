@@ -1,11 +1,13 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"slices"
 	"strings"
@@ -27,11 +29,23 @@ import (
 //     the whole schedule back, leaves no marker and no imported row, and the next start tries again.
 //   - An incomplete or corrupt artifact refuses the import (owner decision of 2026-12-25 on #386, option B). A legacy
 //     run the import reads whose assets.json was cut at its cap (asm_run_artifacts.truncated) fails the schedule with
-//     ErrASMLegacyArtifactTruncated, and one that is not a valid assets.json with ErrASMLegacyArtifactInvalid; both
-//     wrap ErrASMLegacyImportRefused and name the run. Like any failure the refusal rolls the schedule back: no marker,
-//     no imported row, no change to the runs, their artifacts or the baseline, and every start refuses again (with the
-//     same reason) until the artifact is replaced. It is not a documented limit: the bounds below, a candidate or a fact
-//     the inventory does not accept are counted and imported as before.
+//     ErrASMLegacyArtifactTruncated; an empty or whitespace-only one, or one that is not a valid assets.json, with
+//     ErrASMLegacyArtifactInvalid; a well-formed one with a field this release does not know with
+//     ErrASMLegacyArtifactSchemaIncompatible (decisions Q3 and C of the #675 round). All wrap ErrASMLegacyImportRefused
+//     and name the run, never the artifact's bytes. An explicit [] is a valid, empty artifact. The refusal leaves no
+//     marker, no imported row and no change to the runs, their artifacts or the baseline, and every start refuses
+//     again with the same reason. It is not a documented limit: the bounds below, a candidate or a fact the inventory
+//     does not accept are counted and imported as before.
+//   - Preflight first (decision B). Before it takes the inventory lock or writes anything, the import walks its
+//     selection (the runs it will read, up to the bounds below) without a transaction: the truncated flag of each run
+//     before its content, then the content. A refusal is found there, so a refused schedule costs reads only, holds no
+//     lock and does not delay the live writes of the schedule or the other schedules of the pass. The transaction then
+//     takes the lock, lists the runs again and repeats every check while it imports, so a change between the preflight
+//     and the lock (an artifact replaced, a run deleted) is refused or imported consistently.
+//   - Retention protects the selection while the import is pending (decision A, PruneASMArtifacts): the assets.json of
+//     the newest MaxRuns legacy runs of a schedule without a marker is not pruned. Every run v0.9.0m starts has a
+//     coverage marker and is never legacy, so the protected set does not grow with new runs; it is released when the
+//     marker is written.
 //   - Only legacy runs. A run with a coverage marker (asm_run_coverage_totals) or with an observation of any other
 //     source was written by the durable path (#381, #384) and is skipped; so is a run that has not ended (queued,
 //     running: recovery finalizes it first) and a run without an assets.json (a skipped run). Every skip is counted in
@@ -59,12 +73,17 @@ import (
 const ASMLegacyImportSource = "legacy_import"
 
 // The refusals of the import of a schedule (#386 option B): the schedule is not imported, gets no marker and is
-// refused again at every start until the artifact is replaced. The error names the schedule, the run and the reason
-// (artifact_truncated, artifact_invalid).
+// refused again at every start. The error names the schedule, the run and the reason (artifact_truncated,
+// artifact_schema_incompatible, artifact_invalid) and never quotes the artifact's bytes.
 var (
 	ErrASMLegacyImportRefused     = errors.New("asm legacy import refused")
 	ErrASMLegacyArtifactTruncated = fmt.Errorf("%w: reason=artifact_truncated: the assets.json was cut at its cap and is incomplete", ErrASMLegacyImportRefused)
 	ErrASMLegacyArtifactInvalid   = fmt.Errorf("%w: reason=artifact_invalid: the assets.json is not a valid artifact", ErrASMLegacyImportRefused)
+	// ErrASMLegacyArtifactSchemaIncompatible (owner decision C of 2026-12-25 on #386): the assets.json is well-formed
+	// and decodes as a list of assets, but carries a field this release does not know. No field was ever removed from
+	// or renamed in assets.json up to v0.8.9m, so this is schema drift (a document of another version), not
+	// corruption. Anything else that does not parse stays ErrASMLegacyArtifactInvalid.
+	ErrASMLegacyArtifactSchemaIncompatible = fmt.Errorf("%w: reason=artifact_schema_incompatible: the assets.json is well-formed but has a field this release does not know", ErrASMLegacyImportRefused)
 )
 
 // ASMLegacyImportLimits bounds the import of one schedule.
@@ -140,6 +159,11 @@ func (d *DB) ImportASMLegacyHistory(ctx context.Context, scheduleID int64, lim A
 	if lim.MaxRuns <= 0 || lim.MaxAssetsPerRun <= 0 || lim.MaxObservations <= 0 {
 		return rep, errors.New("asm legacy import: the limits must be positive")
 	}
+	// The preflight (decision B): no transaction, no lock, no write. A schedule that already has its marker skips it
+	// and reports the marker under the lock below (a v0.8.9m marker with runs_truncated > 0 is kept, decision Q1).
+	if err = d.asmLegacyPreflight(ctx, scheduleID, lim); err != nil {
+		return rep, err
+	}
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return rep, err
@@ -182,43 +206,19 @@ func (d *DB) ImportASMLegacyHistory(ctx context.Context, scheduleID int64, lim A
 		rep.Counts.RunsOverCap += len(runs) - lim.MaxRuns
 		runs = runs[:lim.MaxRuns]
 	}
-	for i := range runs {
-		r := &runs[i]
-		// A cut artifact is refused even when the cut happens to leave valid JSON: it is not the whole run. The flag is
-		// checked before the content is read, so a refusal does not load up to the cap of a cut artifact.
-		if r.truncated {
-			err = fmt.Errorf("asm legacy import: schedule %d run %d: %w", scheduleID, r.id, ErrASMLegacyArtifactTruncated)
-			return rep, err
-		}
-		var content []byte
-		if err = tx.QueryRowContext(ctx, `SELECT content FROM asm_run_artifacts WHERE run_id = $1 AND name = 'assets.json'`, r.id).Scan(&content); err != nil {
-			return rep, err
-		}
-		snap, perr := asm.ParseSnapshot(content, nil)
-		if perr != nil {
-			err = fmt.Errorf("asm legacy import: schedule %d run %d: %w: %w", scheduleID, r.id, ErrASMLegacyArtifactInvalid, perr)
-			return rep, err
-		}
-		// The run's own counters are added only when the run is imported, so a run over the cap is counted once.
-		var rc ASMLegacyImportCounts
-		assets, n := asmLegacyObservations(scheduleID, r, snap.Assets, lim.MaxAssetsPerRun, &rc)
-		if rep.Counts.Observations+n > lim.MaxObservations {
-			rep.Counts.RunsOverCap += len(runs) - i
-			break
-		}
+	over, err := asmLegacyWalk(ctx, tx, scheduleID, runs, lim, func(r *asmLegacyRun, assets []asmLegacyAsset, n int, rc *ASMLegacyImportCounts) error {
 		for _, a := range assets {
 			for _, p := range a.obs {
-				if _, err = recordASMObservationTx(ctx, tx, p); err != nil {
-					err = fmt.Errorf("asm legacy import: schedule %d run %d: %w", scheduleID, r.id, err)
-					return rep, err
+				if _, err := recordASMObservationTx(ctx, tx, p); err != nil {
+					return fmt.Errorf("asm legacy import: schedule %d run %d: %w", scheduleID, r.id, err)
 				}
 			}
 			// The artifact's first_seen is the legacy record of when the asset was first seen (runs before it may be
 			// gone): it may lower the row's first_seen, never raise it.
 			if !a.firstSeen.IsZero() {
-				if _, err = tx.ExecContext(ctx, `UPDATE asm_assets SET first_seen = LEAST(first_seen, $3) WHERE schedule_id = $1 AND asset_key = $2`,
+				if _, err := tx.ExecContext(ctx, `UPDATE asm_assets SET first_seen = LEAST(first_seen, $3) WHERE schedule_id = $1 AND asset_key = $2`,
 					scheduleID, a.key, a.firstSeen); err != nil {
-					return rep, err
+					return err
 				}
 			}
 		}
@@ -232,7 +232,12 @@ func (d *DB) ImportASMLegacyHistory(ctx context.Context, scheduleID int64, lim A
 		rep.Counts.Observations += n
 		rep.Counts.RunsImported++
 		r.imported, r.observations = true, n
+		return nil
+	})
+	if err != nil {
+		return rep, err
 	}
+	rep.Counts.RunsOverCap += over
 	rep.OverCap = rep.Counts.RunsOverCap > 0 || rep.Counts.AssetsOverCap > 0
 	if counts, err = json.Marshal(rep.Counts); err != nil {
 		return rep, err
@@ -254,9 +259,140 @@ func (d *DB) ImportASMLegacyHistory(ctx context.Context, scheduleID int64, lim A
 	return rep, err
 }
 
+// asmLegacySelectionSQL is the import's selection as SQL, for the retention (decision A): the runs (id, and the size of
+// their assets.json) the import of a schedule without a marker will read, newest first, the newest
+// DefaultASMLegacyImportLimits.MaxRuns legacy runs. Legacy is what asmLegacyRuns keeps: ended (not queued or running),
+// no coverage marker, no observation of another source, an assets.json. It is empty once the schedule has its marker.
+// sched is the placeholder of the schedule id. TestASMLegacyRetentionProtectsExactlyTheSelection pins it to
+// asmLegacyRuns.
+func asmLegacySelectionSQL(sched string) string {
+	return fmt.Sprintf(`SELECT r.id, la.size FROM asm_runs r JOIN asm_run_artifacts la ON la.run_id = r.id AND la.name = 'assets.json'
+  WHERE r.schedule_id = %[1]s AND r.status NOT IN ('%[2]s', '%[3]s')
+    AND NOT EXISTS (SELECT 1 FROM asm_legacy_imports i WHERE i.schedule_id = %[1]s)
+    AND NOT EXISTS (SELECT 1 FROM asm_run_coverage_totals t WHERE t.run_id = r.id)
+    AND NOT EXISTS (SELECT 1 FROM asm_observations o WHERE o.schedule_id = r.schedule_id AND o.run_id = r.id AND o.source <> '%[4]s')
+  ORDER BY r.id DESC LIMIT %[5]d`, sched, ASMRunQueued, ASMRunRunning, ASMLegacyImportSource, DefaultASMLegacyImportLimits.MaxRuns)
+}
+
+// ASMLegacyImportProtection reports what the retention keeps for the pending legacy import of a schedule (decision A):
+// the number of protected assets.json artifacts and their bytes. 0, 0 once the schedule has its marker.
+func (d *DB) ASMLegacyImportProtection(ctx context.Context, scheduleID int64) (artifacts int, bytes int64, err error) {
+	err = d.QueryRowContext(ctx, `SELECT count(*), COALESCE(sum(size), 0) FROM (`+asmLegacySelectionSQL("$1")+`) p`, scheduleID).Scan(&artifacts, &bytes)
+	return artifacts, bytes, err
+}
+
+// asmLegacyQuerier is a *sql.Tx (the import) or the pool (the preflight).
+type asmLegacyQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// asmLegacyPreflight checks the import's selection of the schedule before any lock or write (decision B): nil when the
+// import may go ahead (or the schedule has its marker, or does not exist: the locked path reports those), the
+// refusal otherwise. It reads the same selection, in the same order and with the same stop, as the import.
+func (d *DB) asmLegacyPreflight(ctx context.Context, scheduleID int64, lim ASMLegacyImportLimits) error {
+	var marked bool
+	if err := d.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM asm_legacy_imports WHERE schedule_id = $1)`, scheduleID).Scan(&marked); err != nil || marked {
+		return err
+	}
+	var scratch ASMLegacyImportCounts
+	runs, err := asmLegacyRuns(ctx, d, scheduleID, &scratch)
+	if err != nil {
+		return err
+	}
+	if len(runs) > lim.MaxRuns {
+		runs = runs[:lim.MaxRuns]
+	}
+	_, err = asmLegacyWalk(ctx, d, scheduleID, runs, lim, nil)
+	return err
+}
+
+// asmLegacyWalk reads the selected runs newest first, refuses a truncated, empty, invalid or schema-incompatible
+// artifact (the flag is checked before the content is read, so a refusal does not load up to the cap of a cut
+// artifact), and hands each run's observations to visit until the next run would pass MaxObservations. It returns the
+// number of runs left over by that stop. visit nil only checks (the preflight).
+func asmLegacyWalk(ctx context.Context, q asmLegacyQuerier, scheduleID int64, runs []asmLegacyRun, lim ASMLegacyImportLimits,
+	visit func(r *asmLegacyRun, assets []asmLegacyAsset, n int, rc *ASMLegacyImportCounts) error) (overCap int, err error) {
+	total := 0
+	for i := range runs {
+		r := &runs[i]
+		// A cut artifact is refused even when the cut happens to leave valid JSON: it is not the whole run.
+		if r.truncated {
+			return 0, fmt.Errorf("asm legacy import: schedule %d run %d: %w", scheduleID, r.id, ErrASMLegacyArtifactTruncated)
+		}
+		var content []byte
+		if err := q.QueryRowContext(ctx, `SELECT content FROM asm_run_artifacts WHERE run_id = $1 AND name = 'assets.json'`, r.id).Scan(&content); err != nil {
+			return 0, fmt.Errorf("asm legacy import: schedule %d run %d: reading assets.json: %w", scheduleID, r.id, err)
+		}
+		snap, err := asmLegacyCheckArtifact(content)
+		if err != nil {
+			return 0, fmt.Errorf("asm legacy import: schedule %d run %d: %w", scheduleID, r.id, err)
+		}
+		// The run's own counters are added only when the run is imported, so a run over the cap is counted once.
+		var rc ASMLegacyImportCounts
+		assets, n := asmLegacyObservations(scheduleID, r, snap.Assets, lim.MaxAssetsPerRun, &rc)
+		if total+n > lim.MaxObservations {
+			return len(runs) - i, nil
+		}
+		if visit != nil {
+			if err := visit(r, assets, n, &rc); err != nil {
+				return 0, err
+			}
+		}
+		total += n
+	}
+	return 0, nil
+}
+
+// asmLegacyCheckArtifact parses a legacy assets.json for the import, stricter than asm.ParseSnapshot, which reads an
+// empty input as an empty list (a first run's baseline): here empty and whitespace-only content is refused as
+// artifact_invalid (decision Q3, scoped to the legacy importer); the legacy writer always wrote at least []. The
+// returned error carries the reason and a description that quotes no byte of the artifact (decision C): no key, no
+// value, no character, at most an offset and the name of a field of this release's model.
+func asmLegacyCheckArtifact(content []byte) (asm.Snapshot, error) {
+	if len(bytes.TrimSpace(content)) == 0 {
+		return asm.Snapshot{}, fmt.Errorf("%w (empty or whitespace only)", ErrASMLegacyArtifactInvalid)
+	}
+	snap, perr := asm.ParseSnapshot(content, nil)
+	if perr == nil {
+		return snap, nil
+	}
+	// Schema drift is identified structurally: the document is well-formed JSON and decodes as a list of assets when
+	// unknown fields are allowed, so the only thing the strict reader refused is a field it does not know.
+	var lenient []asm.Asset
+	if json.Valid(content) && json.Unmarshal(content, &lenient) == nil {
+		return asm.Snapshot{}, ErrASMLegacyArtifactSchemaIncompatible
+	}
+	return asm.Snapshot{}, fmt.Errorf("%w (%s)", ErrASMLegacyArtifactInvalid, asmLegacyParseFault(perr))
+}
+
+// asmLegacyParseFault describes why a legacy assets.json does not parse without quoting it: the json error texts
+// quote the offending character or key, so only their kind, an offset and a field of the model are kept.
+func asmLegacyParseFault(err error) string {
+	var syn *json.SyntaxError
+	var typ *json.UnmarshalTypeError
+	switch {
+	case errors.As(err, &syn):
+		return fmt.Sprintf("syntax error at offset %d", syn.Offset)
+	case errors.As(err, &typ):
+		field := typ.Field
+		if field == "" {
+			field = "the document"
+		}
+		kind, _, _ := strings.Cut(typ.Value, " ") // "number -5": the kind only, not the value
+		return fmt.Sprintf("a %s at offset %d where %s expects %s", kind, typ.Offset, field, typ.Type)
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return "unexpected end of the document"
+	case strings.Contains(err.Error(), "trailing data"):
+		return "trailing data after the document"
+	default:
+		return "not a valid assets.json"
+	}
+}
+
 // asmLegacyRuns lists the runs of the schedule newest first, counts the ones that are not legacy history and returns
 // the others.
-func asmLegacyRuns(ctx context.Context, tx *sql.Tx, scheduleID int64, c *ASMLegacyImportCounts) ([]asmLegacyRun, error) {
+func asmLegacyRuns(ctx context.Context, tx asmLegacyQuerier, scheduleID int64, c *ASMLegacyImportCounts) ([]asmLegacyRun, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT r.id, r.status, r.started_at,
   EXISTS (SELECT 1 FROM asm_run_coverage_totals t WHERE t.run_id = r.id),
   EXISTS (SELECT 1 FROM asm_observations o WHERE o.schedule_id = r.schedule_id AND o.run_id = r.id AND o.source <> $2),

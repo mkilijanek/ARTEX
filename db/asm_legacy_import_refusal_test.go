@@ -49,8 +49,8 @@ func legacyPending(t *testing.T, d *DB, sid int64) bool {
 }
 
 // legacyRefusalSchedule stores a schedule whose newest run is a valid legacy run and whose older run has the given
-// assets.json; flagged marks that artifact as cut at its cap. The import reads the newest run first, so its rows are
-// already written in the transaction when the older artifact refuses it.
+// assets.json; flagged marks that artifact as cut at its cap. The import reads the newest run first: without the
+// preflight its rows would be written before the older artifact refuses it.
 func legacyRefusalSchedule(t *testing.T, d *DB, label string, doc []byte, flagged bool) (sid, bad int64) {
 	t.Helper()
 	sid = apiTestSchedule(t, d, label)
@@ -413,36 +413,5 @@ VALUES ($1, '{"runs_imported":1,"runs_truncated":1,"assets_imported":1,"observat
 	}
 	if got := legacyState(t, d, sid); got != state {
 		t.Errorf("the rows changed:\n%s\n---\n%s", state, got)
-	}
-}
-
-// The retention of the schedule's artifacts keeps running while its import is refused. Once newer runs push the cut
-// artifact out (with the older legacy artifacts), the refusal ends: the next import goes ahead and counts the pruned
-// runs as runs without an artifact, so their history is not imported. docs/schema-upgrade.md states this.
-func TestASMLegacyImportRefusalEndsWhenRetentionPrunesTheArtifact(t *testing.T) {
-	d := startup(t, dbtest.TempDatabase(t, dbtest.RequireServer(t), "legacyprune").DSN)
-	ctx := context.Background()
-	doc := legacyRefusalDoc(t)
-	sid, bad := legacyRefusalSchedule(t, d, "pruned", doc[:len(doc)-3], true)
-	_, err := d.ImportASMLegacyHistory(ctx, sid, DefaultASMLegacyImportLimits)
-	requireRefused(t, err, ErrASMLegacyArtifactTruncated, bad)
-	for i := range 2 {
-		durable, _ := legacyRun(t, d, sid, ASMRunComplete, legacyT3.Add(time.Duration(i)*24*time.Hour), nil)
-		if _, err := d.Exec(`INSERT INTO asm_run_coverage_totals(run_id) VALUES ($1)`, durable); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := d.PruneASMArtifacts(ctx, sid, 2, 0); err != nil {
-		t.Fatal(err)
-	}
-	rep, err := d.ImportASMLegacyHistory(ctx, sid, DefaultASMLegacyImportLimits)
-	if err != nil {
-		t.Fatalf("the import after the cut artifact was pruned: %v", err)
-	}
-	if c := rep.Counts; c.RunsImported != 0 || c.RunsWithoutArtifact != 2 || c.RunsDurable != 2 || c.RunsTruncated != 0 {
-		t.Errorf("the import after the retention: %+v", c)
-	}
-	if legacyPending(t, d, sid) {
-		t.Error("the schedule is still pending")
 	}
 }

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"sync/atomic"
 	"time"
@@ -16,14 +17,23 @@ import (
 // It runs at every start for the schedules that have no import marker yet: after an upgrade that is every schedule, and
 // later only a schedule created since the previous start (whose runs are all durable, so its import writes its marker
 // and nothing else). Each schedule is one transaction: a schedule that fails is logged, left without a marker and
-// retried at the next start; the others go on. A schedule whose import is refused (a truncated or invalid legacy
-// assets.json, db.ErrASMLegacyImportRefused) is a failure of that kind, logged with the run and the reason. A schedule not reached before asmLegacyImportBudget is left for the next
-// start too. The import skips every run the durable path wrote, so it may run while the scheduler starts runs, but it
-// holds the schedule's inventory lock for its whole transaction (up to about a minute at the default bound of 20000
-// observations): a live observation write of the same schedule waits for it, and one that waits longer than
-// asmWriteTimeout is counted in observation_write_failures of its run. That happens once per schedule, at the first
-// start after the upgrade, unless the import of the schedule fails or is refused: a pending schedule repeats it, and
-// holds the lock again, at every start.
+// retried at the next start; the others go on. A schedule not reached before asmLegacyImportBudget is left for the next
+// start too.
+//
+// A schedule whose import is refused (a truncated, empty, invalid or schema-incompatible legacy assets.json,
+// db.ErrASMLegacyImportRefused, owner decisions of 2026-12-25 on #386) is logged with the run, the reason and what the
+// retention keeps for it, and stays pending: it is never reported or marked as imported. The refusal is found by the
+// import's preflight, before it takes the schedule's inventory lock or writes anything, so a refused schedule costs
+// reads only, at every start, and neither blocks the live writes of its schedule nor starves the schedules after it.
+// The retention keeps the assets.json its import reads (db.PruneASMArtifacts) until the operator resolves it
+// (docs/schema-upgrade.md, "Refused artifacts").
+//
+// The import skips every run the durable path wrote, so it may run while the scheduler starts runs, but an import that
+// passed its preflight holds the schedule's inventory lock for its whole transaction (up to about a minute at the
+// default bound of 20000 observations): a live observation write of the same schedule waits for it, and one that waits
+// longer than asmWriteTimeout is counted in observation_write_failures of its run. That happens once per schedule, at
+// the first start after the upgrade, or again at a later start when that import failed for another reason (a database
+// error, an interrupted start).
 
 // asmLegacyImportBudget bounds the time the import takes at one start.
 const asmLegacyImportBudget = 10 * time.Minute
@@ -71,10 +81,14 @@ func (s *Server) asmImportLegacySchedules(ctx context.Context, lim db.ASMLegacyI
 		rep, err := s.m.pg.ImportASMLegacyHistory(ctx, id, lim)
 		switch {
 		case errors.Is(err, db.ErrASMLegacyImportRefused):
-			// A truncated or invalid artifact (#386 option B): nothing of the schedule is imported or changed, and the
-			// refusal repeats at every start until the artifact is replaced. The error names the run and the reason.
+			// A refused artifact (#386 option B): nothing of the schedule is imported or changed, it stays pending and is
+			// refused again at every start. The error names the run and the reason, never the artifact's bytes.
 			res.Failed[id] = err
-			log.Printf("[asm] legacy import: schedule=%d refused, nothing imported, refused again at the next start until the artifact is replaced: %v", id, err)
+			kept := "unknown"
+			if n, b, perr := s.m.pg.ASMLegacyImportProtection(ctx, id); perr == nil {
+				kept = fmt.Sprintf("%d assets.json, %d bytes", n, b)
+			}
+			log.Printf("[asm] legacy import: schedule=%d refused, nothing imported, still pending (not imported), refused again at every start; retention keeps the legacy artifacts it reads (%s); see docs/schema-upgrade.md \"Refused artifacts\": %v", id, kept, err)
 		case err != nil:
 			res.Failed[id] = err
 			log.Printf("[asm] legacy import: schedule=%d not imported, retried at the next start: %v", id, err)
