@@ -234,8 +234,12 @@ func TestFindingRetestSnapshotOmitsTicketID(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		d.Exec(`DELETE FROM finding_retests WHERE id=$1`, r.ID)
-		d.Exec(`DELETE FROM conversations WHERE id=$1`, *r.ConversationID)
+		if _, err := d.Exec(`DELETE FROM finding_retests WHERE id=$1`, r.ID); err != nil {
+			t.Errorf("cleanup: Exec: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM conversations WHERE id=$1`, *r.ConversationID); err != nil {
+			t.Errorf("cleanup: Exec: %v", err)
+		}
 	})
 	var snapshot string
 	if err := d.QueryRow(`SELECT snapshot::text FROM finding_retests WHERE id=$1`, r.ID).Scan(&snapshot); err != nil {

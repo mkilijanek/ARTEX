@@ -27,9 +27,15 @@ func TestDeleteTaskTrafficHostsUseOneLockedTransaction(t *testing.T) {
 		first, second, host, rootAssetID := createTaskDeleteRaceFixture(t, d)
 		serviceURL := "https://" + host + "/concurrent-owner"
 		t.Cleanup(func() {
-			_ = d.DeleteTask(first.ID)
-			_ = d.DeleteTask(second.ID)
-			_, _ = d.Exec(`DELETE FROM assets WHERE id=$1 OR url=$2`, rootAssetID, serviceURL)
+			if err := d.DeleteTask(first.ID); err != nil {
+				t.Errorf("cleanup: DeleteTask: %v", err)
+			}
+			if err := d.DeleteTask(second.ID); err != nil {
+				t.Errorf("cleanup: DeleteTask: %v", err)
+			}
+			if _, err := d.Exec(`DELETE FROM assets WHERE id=$1 OR url=$2`, rootAssetID, serviceURL); err != nil {
+				t.Errorf("cleanup: Exec: %v", err)
+			}
 		})
 
 		writer, _ := openTaskDeleteTestDB(t, dsn)
@@ -80,9 +86,15 @@ VALUES ('service', $1, 'http', $2, ARRAY[$3]::bigint[])`, serviceURL, host, seco
 		first, second, host, rootAssetID := createTaskDeleteRaceFixture(t, d)
 		serviceURL := "https://" + host + "/late-owner"
 		t.Cleanup(func() {
-			_ = d.DeleteTask(first.ID)
-			_ = d.DeleteTask(second.ID)
-			_, _ = d.Exec(`DELETE FROM assets WHERE id=$1 OR url=$2`, rootAssetID, serviceURL)
+			if err := d.DeleteTask(first.ID); err != nil {
+				t.Errorf("cleanup: DeleteTask: %v", err)
+			}
+			if err := d.DeleteTask(second.ID); err != nil {
+				t.Errorf("cleanup: DeleteTask: %v", err)
+			}
+			if _, err := d.Exec(`DELETE FROM assets WHERE id=$1 OR url=$2`, rootAssetID, serviceURL); err != nil {
+				t.Errorf("cleanup: Exec: %v", err)
+			}
 		})
 
 		deleter, _ := openTaskDeleteTestDB(t, dsn)

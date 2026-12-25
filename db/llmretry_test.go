@@ -131,9 +131,13 @@ func TestLLMRetryPolicyRoundTrip(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		if hadBefore {
-			d.SetSetting(settingLLMRetryPolicy, before)
+			if err := d.SetSetting(settingLLMRetryPolicy, before); err != nil {
+				t.Errorf("cleanup: SetSetting: %v", err)
+			}
 		} else {
-			d.Exec(`DELETE FROM settings WHERE key=$1`, settingLLMRetryPolicy)
+			if _, err := d.Exec(`DELETE FROM settings WHERE key=$1`, settingLLMRetryPolicy); err != nil {
+				t.Errorf("cleanup: Exec: %v", err)
+			}
 		}
 	})
 

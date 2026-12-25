@@ -144,9 +144,15 @@ func TestTaskDeleteCascadeAssets(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = d.DeleteTask(first.ID)
-		_ = d.DeleteTask(second.ID)
-		_, _ = assets.DeleteByIDs([]int64{exclusiveID, sharedID, anchorOnlyID, protectedID})
+		if err := d.DeleteTask(first.ID); err != nil {
+			t.Errorf("cleanup: DeleteTask: %v", err)
+		}
+		if err := d.DeleteTask(second.ID); err != nil {
+			t.Errorf("cleanup: DeleteTask: %v", err)
+		}
+		if _, err := assets.DeleteByIDs([]int64{exclusiveID, sharedID, anchorOnlyID, protectedID}); err != nil {
+			t.Errorf("cleanup: DeleteByIDs: %v", err)
+		}
 	})
 
 	hosts, err := assets.HostsByTask(first.ID)
@@ -254,11 +260,20 @@ func TestTaskRelationsAndLLMFailoverChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = d.DeleteTask(child.ID)
-		_ = d.DeleteTask(sourceA.ID)
-		_ = d.DeleteTask(sourceB.ID)
+		if err := d.DeleteTask(child.ID); err != nil {
+			t.Errorf("cleanup: DeleteTask: %v", err)
+		}
+		if err := d.DeleteTask(sourceA.ID); err != nil {
+			t.Errorf("cleanup: DeleteTask: %v", err)
+		}
+		if err := d.DeleteTask(sourceB.ID); err != nil {
+			t.Errorf("cleanup: DeleteTask: %v", err)
+		}
+		// The test body deletes some of these profiles itself; NotFound means it did.
 		for _, id := range profileIDs {
-			_ = d.DeleteProfile(id)
+			if err := d.DeleteProfile(id); err != nil && !errors.Is(err, ErrLLMProfileNotFound) {
+				t.Errorf("cleanup: DeleteProfile: %v", err)
+			}
 		}
 	})
 
@@ -575,7 +590,9 @@ func TestCreateTaskWithCompanyScopes(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = d.Exec(`DELETE FROM companies WHERE id IN ($1,$2,$3)`, companyA, companyB, emptyCompany)
+		if _, err := d.Exec(`DELETE FROM companies WHERE id IN ($1,$2,$3)`, companyA, companyB, emptyCompany); err != nil {
+			t.Errorf("cleanup: Exec: %v", err)
+		}
 	})
 
 	existingTask, err := d.CreateTask("existing company asset owner", "goal", nil, 0, 0)

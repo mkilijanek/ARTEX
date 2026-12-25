@@ -30,8 +30,12 @@ func TestConversationPinOrderingAndPatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = d.DeleteConversation(first.ID)
-		_ = d.DeleteConversation(second.ID)
+		if err := d.DeleteConversation(first.ID); err != nil {
+			t.Errorf("cleanup: DeleteConversation: %v", err)
+		}
+		if err := d.DeleteConversation(second.ID); err != nil {
+			t.Errorf("cleanup: DeleteConversation: %v", err)
+		}
 	})
 
 	pinned := true

@@ -188,7 +188,14 @@ func TestIntentAssetsIncludesDirectSourceProvenance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.DeleteTask(current.ID); _ = d.DeleteTask(source.ID) })
+	t.Cleanup(func() {
+		if err := d.DeleteTask(current.ID); err != nil {
+			t.Errorf("cleanup: DeleteTask: %v", err)
+		}
+		if err := d.DeleteTask(source.ID); err != nil {
+			t.Errorf("cleanup: DeleteTask: %v", err)
+		}
+	})
 
 	assetID, err := d.Assets().UpsertHTTPService(UpsertHTTPServiceReq{
 		URL: fmt.Sprintf("https://intent-%d.example.test", time.Now().UnixNano()), TaskID: source.ID,

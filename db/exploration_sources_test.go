@@ -128,9 +128,15 @@ func TestExplorationDirectSourceReadView(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = d.DeleteTask(current.ID)
-		_ = d.DeleteTask(source.ID)
-		_ = d.DeleteTask(grand.ID)
+		if err := d.DeleteTask(current.ID); err != nil {
+			t.Errorf("cleanup: DeleteTask: %v", err)
+		}
+		if err := d.DeleteTask(source.ID); err != nil {
+			t.Errorf("cleanup: DeleteTask: %v", err)
+		}
+		if err := d.DeleteTask(grand.ID); err != nil {
+			t.Errorf("cleanup: DeleteTask: %v", err)
+		}
 	})
 
 	grandStore := d.Exploration(grand.ExplorationID)
@@ -373,10 +379,18 @@ func TestTaskAssetContextUsesDirectSourceScopeAndAnchors(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = d.DeleteTask(current.ID)
-		_ = d.DeleteTask(source.ID)
-		_ = d.DeleteTask(grand.ID)
-		_, _ = assets.DeleteByIDs([]int64{sourceTestedID, sourceUntestedID, sourceAnchoredOnlyID, grandID})
+		if err := d.DeleteTask(current.ID); err != nil {
+			t.Errorf("cleanup: DeleteTask: %v", err)
+		}
+		if err := d.DeleteTask(source.ID); err != nil {
+			t.Errorf("cleanup: DeleteTask: %v", err)
+		}
+		if err := d.DeleteTask(grand.ID); err != nil {
+			t.Errorf("cleanup: DeleteTask: %v", err)
+		}
+		if _, err := assets.DeleteByIDs([]int64{sourceTestedID, sourceUntestedID, sourceAnchoredOnlyID, grandID}); err != nil {
+			t.Errorf("cleanup: DeleteByIDs: %v", err)
+		}
 	})
 	if _, err := assets.AddAgentScope(source.ID, "root_domain", sourceTestedDomain, "test", "agent"); err != nil {
 		t.Fatal(err)

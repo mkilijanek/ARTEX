@@ -29,8 +29,12 @@ func TestAssetUpsertWaitsForCompanyScopeMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = d.Exec(`DELETE FROM assets WHERE domain = $1`, domain)
-		_, _ = d.Exec(`DELETE FROM companies WHERE id IN ($1,$2)`, oldCompany, newCompany)
+		if _, err := d.Exec(`DELETE FROM assets WHERE domain = $1`, domain); err != nil {
+			t.Errorf("cleanup: Exec: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM companies WHERE id IN ($1,$2)`, oldCompany, newCompany); err != nil {
+			t.Errorf("cleanup: Exec: %v", err)
+		}
 	})
 	if added, _, invalid, validationErrors, err := companies.AddScopeInputsChecked(oldCompany, []ScopeInput{
 		{Kind: "domain", Value: domain},
@@ -121,8 +125,12 @@ func TestResolveAndRecomputeUseStableCompanyIDTieBreak(t *testing.T) {
 	icp := fmt.Sprintf("ICP-TIE-%d", stamp)
 	appName := fmt.Sprintf("Tie Break App %d", stamp)
 	t.Cleanup(func() {
-		_, _ = d.Exec(`DELETE FROM assets WHERE domain=$1 OR ip=$2 OR app_name=$3`, domain, ip, appName)
-		_, _ = d.Exec(`DELETE FROM companies WHERE id IN ($1,$2)`, first, second)
+		if _, err := d.Exec(`DELETE FROM assets WHERE domain=$1 OR ip=$2 OR app_name=$3`, domain, ip, appName); err != nil {
+			t.Errorf("cleanup: Exec: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM companies WHERE id IN ($1,$2)`, first, second); err != nil {
+			t.Errorf("cleanup: Exec: %v", err)
+		}
 	})
 
 	rules := []ScopeInput{
