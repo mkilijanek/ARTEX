@@ -16,7 +16,8 @@ import (
 
 // IsLocalHost reports whether a host names this machine: a loopback address (127.0.0.0/8, ::1, and their
 // IPv4-mapped forms), an unspecified address (0.0.0.0, ::, ::ffff:0.0.0.0) which a dial reaches as the local
-// host, the name localhost in any case with or without one trailing dot, or the empty host (":8788" binds every
+// host, the name localhost (and the legacy name loopback, see below) in any case with or without one trailing dot,
+// or the empty host (":8788" binds every
 // interface; "http://:8788" dials the local host). Brackets and an IPv6 zone are ignored. Any other
 // text, including a malformed address, is a name that is not local.
 func IsLocalHost(host string) bool {
@@ -28,7 +29,15 @@ func IsLocalHost(host string) bool {
 		a = a.WithZone("").Unmap()
 		return a.IsLoopback() || a.IsUnspecified()
 	}
-	return strings.TrimSuffix(strings.ToLower(h), ".") == "localhost"
+	switch strings.TrimSuffix(strings.ToLower(h), ".") {
+	case "localhost":
+		return true
+	case "loopback":
+		// Before #668 the server matcher mapped every local host to the sentinel "loopback", so this literal name
+		// was refused as the recording proxy. It stays local so that the refusals remain a superset of the old ones.
+		return true
+	}
+	return false
 }
 
 // NormalizeHost returns the canonical spelling of a host for an equality test: an address without its zone,

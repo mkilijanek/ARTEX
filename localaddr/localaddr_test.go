@@ -40,6 +40,7 @@ func TestIsLocalHost(t *testing.T) {
 		{"garbage", false, "a name, not local"},
 		{"not a host!", false, "malformed text is a name, not local"},
 		{"localhost..", false, "two trailing dots are not the local name"},
+		{"Loopback.", true, "the pre-#668 server sentinel name"},
 		{"foo.localhost", false, "only localhost itself is recognised"},
 		{"localhost.example", false, "a name under another domain"},
 		{"127.0.0.1.", false, "an address with a dot is a name to netip and to Go's dialer"},
@@ -99,6 +100,8 @@ func TestSameHost(t *testing.T) {
 		{"::ffff:8.8.8.8", "127.0.0.1", false},
 		{"proxy.corp", "127.0.0.1", false},
 		{"127.1", "127.0.0.1", false},
+		{"loopback", "127.0.0.1", true}, // the pre-#668 server sentinel stays a local name
+		{"", "LOOPBACK.", true},
 	} {
 		if got := SameHost(c.a, c.b); got != c.want {
 			t.Errorf("SameHost(%q, %q) = %v, want %v", c.a, c.b, got, c.want)
