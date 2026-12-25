@@ -88,22 +88,26 @@ unavailable cmd rg
 unavailable cmd vim
 unavailable cmd whois
 
-# ---- unavailable: third-party Python libraries reported missing in issue 574 (no profile decision yet)
-unavailable py requests
-unavailable py httpx
-unavailable py aiohttp
-unavailable py websockets
-unavailable py websocket
-unavailable py socks
-unavailable py bs4
-unavailable py lxml
-unavailable py dns
-unavailable py jwt
-unavailable py Crypto
-unavailable py cryptography
+# ---- supported: third-party Python libraries for agent scripts (issue 574; docker/python-libs/requirements.txt)
+supported py requests
+supported py httpx
+supported py aiohttp
+supported py websockets
+supported py websocket
+supported py socks
+supported py lxml
+supported py dns
+supported py jwt
+supported py Crypto
+supported py cryptography
+supported py yaml
+supported py brotli
+
+# ---- unavailable: third-party Python libraries from issue 574 not shipped: PIL (open advisory, no fixed release), bs4
+# (soupsieve advisories fixed only for Python >= 3.11.5),
+# paramiko and gmpy2 (LGPL), pyzbar (needs the zbar C library), six (one report)
 unavailable py PIL
-unavailable py yaml
-unavailable py brotli
+unavailable py bs4
 unavailable py paramiko
 unavailable py six
 unavailable py gmpy2

@@ -60,12 +60,13 @@ in `required` mode (the default) agent commands run in the worker, in `off` mode
 | bbot (venv `/opt/bbot`) with its preinstalled module tools, Playwright CLI and MCP, Chromium | yes | no |
 | `require('playwright')` from a Node script (`NODE_PATH=/usr/lib/node_modules`; not `playwright-core`) | yes | no |
 | Playwright Python binding | no | no |
-| python3 | 3.12, standard library only | 3.11 (Debian), standard library only |
+| python3 | 3.12 | 3.11 (Debian) |
+| Python libraries for agent scripts (`/opt/artex-pylibs`, hash-locked in `docker/python-libs/requirements.txt`, #574): requests, httpx, aiohttp, websockets, websocket-client, PySocks, lxml, dnspython, PyJWT, pycryptodome, cryptography, PyYAML, brotli | yes | yes |
 | pip | installed, not for agents | no |
 | xxd, bc, column (`bsdextrautils`), zip, ip and ss (`iproute2`) (#573) | yes | yes |
 | file, unzip | yes | yes |
 | getfacl, tesseract, javac/javap (#573: not added, see the issue) | no | no |
-| third-party Python libraries: requests, httpx, aiohttp, websockets, PySocks, bs4, lxml, dnspython, PyJWT, pycryptodome, cryptography, Pillow, PyYAML, brotli, paramiko (#574) | no | no |
+| other Python libraries: Pillow, beautifulsoup4, paramiko, gmpy2, pyzbar, six (#574: not shipped, reasons in `requirements.in`) | no | no |
 | sudo | no | no |
 | subfinder | no | no |
 
