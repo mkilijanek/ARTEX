@@ -145,7 +145,7 @@ func upgFindingStatus(f *asmFixture, run *db.ASMRun, id string) (asm.FindingStat
 }
 
 // upgPin runs check as a named subtest that pins what the code does today for a decision that is not taken (the same
-// convention as asmSwitchGaps in asm_switch_gaps_test.go). tag names the decision, for example PINS-OPEN-386(4); check
+// convention as asmSwitchGaps in asm_switch_gaps_test.go). tag names the decision, for example PINS-ADR0022-C4; check
 // returns "" while the current behaviour holds and the difference otherwise. A failure here is not a regression to fix
 // by itself: it says the decision was taken or the behaviour changed, and the pin and its decision are updated together.
 func upgPin(t *testing.T, tag, name string, check func() string) {
@@ -221,15 +221,12 @@ func TestUpgradeV089mFirstRunAfterUpgradeKeepsLegacyFactsAndReplays(t *testing.T
 	if first, _ := b.assetRow(upgRetired); !first.Equal(upgRetiredFirst) {
 		t.Errorf("the durable first_seen of the returning asset is %v, want the imported %v", first, upgRetiredFirst)
 	}
-	// PINS-OPEN-386(4): update when decided. Only this is pinned: assets.json restarts the first_seen of the returning asset
-	// at the run's record time, while the durable row keeps the first sighting. The open decision is the meaning of
-	// first_seen (asm_switch_gaps_test.go: "first_seen of a returning asset"); the producer is the buffer.
-	upgPin(t, "PINS-OPEN-386(4)", "returning asset first_seen restarts in assets.json", func() string {
-		if !backFound || back.FirstSeen.Before(start) {
-			return fmt.Sprintf("returning asset in assets.json: %+v (found %v), want a first_seen at this run's record time (not before %v)", back, backFound, start)
-		}
-		return ""
-	})
+	// Presence epoch (owner decision on #386 of 2026-12-25, ADR 0022 "Presence epoch and first_seen"): a genuinely removed
+	// asset that returns starts a new epoch, so assets.json restarts its first_seen at this run's observation, while the
+	// durable row (above) keeps the first sighting.
+	if !backFound || back.FirstSeen.Before(start) {
+		t.Errorf("returning asset in assets.json: %+v (found %v), want a first_seen at this run's observation (not before %v)", back, backFound, start)
+	}
 
 	// The finding no check can be tied to is never resolved by a run with a coverage version: it stays existing and the
 	// absence is unverified, not resolved.

@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Docs: the ASM presence epoch of `first_seen` is the approved contract (Refs #386)
+
+- ADR 0022 records the owner decision of 2026-12-25. In `assets.json`, `first_seen` is the start of the asset's
+  current presence epoch. Only a genuine removal (in `removed_assets`) ends it, so an asset that returns after one
+  starts a new epoch. A pending removal, a partial or failed run, a listing, a failed or incomplete observation and an
+  unknown candidate set never reset it. Candidate-to-owned promotion keeps `first_seen`. The durable rows keep the
+  historical first sighting, and no timestamp is invented. Behaviour is unchanged; new `asm` tests pin each rule.
+
 ### Changed: ASM `assets.json` and `changes.json` are written from the durable model (#386, Refs #393)
 
 - The producer switch of ADR 0022 C7. A finalized run's `assets.json` and `changes.json` are `asm.Diff` over the
