@@ -90,6 +90,8 @@ go_graph_only() {
     cat "$work/graph.err" >&2
     scanner_error go "osv-scanner exited $rc on the module graph"
   fi
+  jq -e 'type == "object" and (.results | type == "array")' "$work/graph.json" >/dev/null 2>&1 ||
+    scanner_error go "osv-scanner output is not a report"
   local listed scanned
   listed=$(wc -l <"$work/graph/mods")
   scanned=$(jq '[.results[]?.packages[]? | select(.package.name != "stdlib" and .package.name != "toolchain")] | length' \
@@ -222,6 +224,9 @@ check_exceptions() {
       scanner_error python "no release tag reachable from HEAD (git describe --tags --match 'v*m'): fetch the tags"
   fi
   if [ -n "${ARTEX_AUDIT_TODAY:-}${ARTEX_AUDIT_RELEASE:-}" ]; then
+    # Self-tests only: in GitHub Actions an override would keep an exception alive, so it is refused there.
+    [ "${GITHUB_ACTIONS:-}" != true ] ||
+      scanner_error python "ARTEX_AUDIT_TODAY / ARTEX_AUDIT_RELEASE are for local self-tests and are refused in CI"
     say "**OVERRIDE** (self-test): today $today, current release $release."
   fi
   python3 -I - "$cfg" "$today" "$release" >"$work/exc" 2>"$work/exc.err" <<'PY' ||
@@ -288,13 +293,15 @@ python_manifest() {
     cat "$work/py.err" >&2
     scanner_error python "osv-scanner exited $rc on $req"
   fi
+  # python_manifest runs as `python_manifest ... || rc=$?`, so set -e is off here: every check fails closed itself.
+  # An empty or non-report output (jq prints nothing and exits 0 on an empty file) is a scanner error.
+  jq -e 'type == "object" and (.results | type == "array")' "$work/py.json" >/dev/null 2>&1 ||
+    scanner_error python "osv-scanner output for $req is not a report"
   local pinned scanned
-  pinned=$(grep -c -E '^[A-Za-z0-9_.-]+==' "$req")
+  pinned=$(grep -c -E '^[A-Za-z0-9_.-]+==' "$req") || scanner_error python "$req pins no package"
   scanned=$(jq '[.results[]?.packages[]?] | length' "$work/py.json") ||
     scanner_error python "osv-scanner output for $req is not a report"
-  if [ "$scanned" -ne "$pinned" ]; then
-    scanner_error python "scanned $scanned packages, $req pins $pinned"
-  fi
+  [ "$scanned" -eq "$pinned" ] || scanner_error python "scanned $scanned packages, $req pins $pinned"
   say "$scanned pinned packages scanned (runtime: $what)."
   if [ -f "$cfg" ] && [ -s "$work/exc" ]; then
     say "Owner-approved exceptions in $cfg (listed, not hidden):"
