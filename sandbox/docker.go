@@ -821,7 +821,7 @@ func (b *DockerBackend) killWorkerByProcScan(ctx context.Context, workerID strin
 	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
 		return err
 	}
-	kctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	kctx, cancel := context.WithTimeout(ctx, killExecTimeout)
 	defer cancel()
 	sresp, err := b.dockerDo(kctx, http.MethodPost, "/exec/"+url.PathEscape(created.ID)+"/start", map[string]any{
 		"Detach": false,
@@ -830,25 +830,38 @@ func (b *DockerBackend) killWorkerByProcScan(ctx context.Context, workerID strin
 	if err != nil {
 		return err
 	}
-	_, _ = io.Copy(io.Discard, sresp.Body)
+	_, copyErr := io.Copy(io.Discard, sresp.Body)
 	sresp.Body.Close()
+	if err := errors.Join(copyErr, kctx.Err()); err != nil {
+		// The stream was cut (usually by the deadline): the scan may still be running.
+		return fmt.Errorf("kill-uid stream: %w", err)
+	}
 
-	insResp, err := b.dockerDo(context.Background(), http.MethodGet, "/exec/"+url.PathEscape(created.ID)+"/json", nil)
+	// Success needs proof that the scan finished with exit 0. A running exec reports
+	// "Running": true and "ExitCode": null, which must not read as exit 0.
+	ictx, icancel := cleanupContext(ctx)
+	defer icancel()
+	insResp, err := b.dockerDo(ictx, http.MethodGet, "/exec/"+url.PathEscape(created.ID)+"/json", nil)
 	if err != nil {
 		return err
 	}
 	defer insResp.Body.Close()
 	var ins struct {
-		ExitCode int `json:"ExitCode"`
+		ExitCode *int  `json:"ExitCode"`
+		Running  *bool `json:"Running"`
 	}
-	if err := json.NewDecoder(insResp.Body).Decode(&ins); err != nil {
-		return err
+	decodeErr := json.NewDecoder(insResp.Body).Decode(&ins)
+	if decodeErr != nil || insResp.StatusCode != http.StatusOK || ins.Running == nil || *ins.Running || ins.ExitCode == nil {
+		return fmt.Errorf("cannot prove kill-uid completed (HTTP %d): %v", insResp.StatusCode, decodeErr)
 	}
-	if ins.ExitCode != 0 {
-		return fmt.Errorf("kill-uid exited %d", ins.ExitCode)
+	if *ins.ExitCode != 0 {
+		return fmt.Errorf("kill-uid exited %d", *ins.ExitCode)
 	}
 	return nil
 }
+
+// killExecTimeout bounds the in-container kill-uid scan; tests shorten it.
+var killExecTimeout = 5 * time.Second
 
 // Delete kills and removes the task's worker container, egress proxy container, and
 // per-task internal network, while preserving /app/data/tasks/<id> on disk.
