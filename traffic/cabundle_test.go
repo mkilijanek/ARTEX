@@ -129,8 +129,11 @@ func TestPublishCAWritesTheBundle(t *testing.T) {
 		t.Fatalf("bundle: %v %v, want a regular 0644 file", fi, err)
 	}
 	raw, _ := os.ReadFile(bundle)
-	if strings.Contains(string(raw), "PRIVATE KEY") || strings.Contains(string(raw), "CRL") {
-		t.Fatalf("the bundle holds a block that is not a certificate:\n%s", raw)
+	// PEM headers only: base64 bodies can contain any letters ("CRL", "KEY") by chance
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(line, "-----") && line != "-----BEGIN CERTIFICATE-----" && line != "-----END CERTIFICATE-----" {
+			t.Fatalf("the bundle holds a block that is not a certificate: %q", line)
+		}
 	}
 	// every block is a certificate that parses: the stand-in root and the CA, nothing else
 	var n int
@@ -277,5 +280,40 @@ func TestBundleVerifiesInterceptedAndPassthroughHosts(t *testing.T) {
 	}
 	if _, err := get(caOnly); err == nil {
 		t.Fatal("the CA-only file verified a passthrough host: the test does not exercise passthrough")
+	}
+}
+
+// CABundlePath trusts only a regular file: a link or a directory at the bundle's name (planted by
+// whoever can write the folder) is ignored and the tools keep the CA.
+func TestCABundlePathIgnoresALinkOrDirectory(t *testing.T) {
+	dir := t.TempDir()
+	ca := filepath.Join(dir, caPublicName)
+	if err := os.WriteFile(ca, []byte("ca"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(t.TempDir(), "attacker.pem")
+	if err := os.WriteFile(other, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bundle := filepath.Join(dir, caBundleName)
+	if err := os.Symlink(other, bundle); err != nil {
+		t.Fatal(err)
+	}
+	if got := CABundlePath(ca); got != ca {
+		t.Fatalf("CABundlePath with a linked bundle = %q, want the CA %q", got, ca)
+	}
+	if err := os.Remove(bundle); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(bundle, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := CABundlePath(ca); got != ca {
+		t.Fatalf("CABundlePath with a directory at the bundle's name = %q, want the CA %q", got, ca)
+	}
+	// a CA path that is not the published copy (the store's, before PublishCA) never gets a bundle
+	store := filepath.Join(dir, "mitmproxy-ca-cert.pem")
+	if got := CABundlePath(store); got != store {
+		t.Fatalf("CABundlePath(store) = %q", got)
 	}
 }
