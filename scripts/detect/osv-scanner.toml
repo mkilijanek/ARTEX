@@ -1,12 +1,22 @@
 # osv-scanner configuration for the Sigma compiler requirements (scripts/detect/requirements.txt), used by
-# scripts/security-audit.sh python (.github/workflows/security-audit.yml). Only risk the maintainer has already
-# accepted belongs here: every entry names where the owner accepted it and expires, so the audit fails again when it
-# lapses. Do not add entries without the owner's decision.
+# scripts/security-audit.sh python (.github/workflows/security-audit.yml). Only exceptions the owner has explicitly
+# approved belong here. scripts/security-audit.sh enforces, for every [[IgnoredVulns]] entry:
+#   - an approval line naming it:  # exception <id>: approved=<YYYY-MM-DD> release=<latest release tag at approval>
+#   - an effectiveUntil at most 30 days after the approval date;
+#   - the exception lapses, and the audit fails, once effectiveUntil passes or a release newer than the recorded one
+#     exists (git describe --tags --match 'v*m'), whichever comes first.
+# An exception is never renewed or broadened without a new owner decision (and with it a new approval date).
+# osv-scanner rejects unknown keys, so the approval metadata lives in the comment line, not in a field.
 
-# diskcache 5.6.3 (transitive via pySigma): unpickles cache data, no fixed release. Accepted by the owner when
-# Dependabot alert 137 was dismissed as not_used on 2026-12-11: sigma_to_kql.py never imports diskcache or pySigma's
-# MITRE modules, enforced by TestSigmaScriptNeverLoadsDiskcache in the required sigma-compiler CI job.
+# diskcache 5.6.3 (transitive via pySigma): unpickles cache data, no fixed release (GHSA-w8v5-vhqr-4h9v,
+# CVE-2025-69872, Dependabot alert 137). Short-lived exception approved by the owner on 2026-12-25:
+#   https://github.com/mkilijanek/ARTEX/issues/555#issuecomment-8061372190
+#   https://github.com/mkilijanek/ARTEX/issues/556#issuecomment-8061372608
+# Mitigation: sigma_to_kql.py never imports diskcache or pySigma's MITRE modules (TestSigmaScriptNeverLoadsDiskcache,
+# required sigma-compiler CI job). Expires 2027-01-24 or at the first release after v0.8.9m, whichever comes first.
+# The supported upstream fix is tracked in #556.
+# exception GHSA-w8v5-vhqr-4h9v: approved=2026-12-25 release=v0.8.9m
 [[IgnoredVulns]]
 id = "GHSA-w8v5-vhqr-4h9v"
-effectiveUntil = 2027-03-31T00:00:00Z
-reason = "owner-accepted: Dependabot alert 137 dismissed not_used; never loaded, enforced by TestSigmaScriptNeverLoadsDiskcache"
+effectiveUntil = 2027-01-24T00:00:00Z
+reason = "owner-approved 2026-12-25 (#555, #556): never loaded (TestSigmaScriptNeverLoadsDiskcache); expires 2027-01-24 or at the first release after v0.8.9m; fix in #556"

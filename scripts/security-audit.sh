@@ -8,9 +8,11 @@
 #   scripts/security-audit.sh npm      npm audit --package-lock-only, all and --omit=dev
 #                                      (web/package-lock.json, skills/api-recon/scripts/package-lock.json)
 #   scripts/security-audit.sh python   osv-scanner on each hash-pinned Python manifest of python_manifests
-#                                      (an osv-scanner.toml beside a manifest: owner-accepted exceptions only)
+#                                      (an osv-scanner.toml beside a manifest: owner-approved exceptions only,
+#                                      each expiring; see check_exceptions)
 #
-# Needs jq, plus govulncheck / npm / osv-scanner on PATH (or GOVULNCHECK / OSV_SCANNER naming the binary).
+# Needs jq, plus govulncheck / npm / osv-scanner on PATH (or GOVULNCHECK / OSV_SCANNER naming the binary); python
+# needs python3 (3.11+) and the release tags (git describe) when a manifest has exceptions.
 # Exit status: 0 no findings, 1 findings, 2 scanner error. A scanner error is never reported as "no findings".
 # A Markdown summary goes to stdout and, in GitHub Actions, to $GITHUB_STEP_SUMMARY.
 set -euo pipefail
@@ -113,6 +115,20 @@ go_graph_only() {
   say "**WARNING: $n** advisory group(s) in modules that no built package uses (not a failure)" "" \
     "| Advisories | Module | Max CVSS | Fixed in |" "|---|---|---|---|"
   tee -a "$summary" <"$work/graph.rows"
+  # Evidence for "not built": govulncheck above found no package of these modules in the build (not even at the
+  # required level), and `go mod why -m` shows whether any package of the main module's import graph needs them.
+  say "" "Evidence (govulncheck lists none of these modules; \`go mod why -m\`):"
+  local mod why
+  jq -r --rawfile seen "$work/go.modules" '
+    ($seen | split("\n")) as $s
+    | [.results[].packages[] | select((.vulnerabilities // []) | length > 0)
+       | select(.package.name as $n | $s | index($n) | not) | .package.name] | unique[]' "$work/graph.json" \
+    >"$work/graph.why" || scanner_error go "osv-scanner output could not be read"
+  while read -r mod; do
+    why=$(go mod why -m "$mod" 2>"$work/why.err") ||
+      scanner_error go "go mod why -m $mod failed: $(tail -n 1 "$work/why.err")"
+    say "- \`$mod\`: $(printf '%s\n' "$why" | grep -v '^#' | paste -sd '>' - | sed 's/>/ -> /g')"
+  done <"$work/graph.why"
 }
 
 npm_lockfile() {
@@ -191,12 +207,81 @@ audit_python() {
   return "$status"
 }
 
+# Checks the owner-approved exceptions of an osv-scanner.toml (format: scripts/detect/osv-scanner.toml) and writes
+# one line per entry to $work/exc: "live|<id>|<effectiveUntil>|<release>" or "lapsed|<id>|<why>". An entry without
+# an approval line, reason or UTC effectiveUntil, one that expires more than 30 days after its approval, or any other
+# kind of ignore rule is a policy error (exit 2), never a clean result. ARTEX_AUDIT_TODAY (YYYY-MM-DD) and
+# ARTEX_AUDIT_RELEASE replace today's date and the current release tag, for self-tests only; the summary says so.
+check_exceptions() {
+  local cfg=$1 today release
+  need python3 python
+  today=${ARTEX_AUDIT_TODAY:-$(date -u +%F)}
+  release=${ARTEX_AUDIT_RELEASE:-}
+  if [ -z "$release" ]; then
+    release=$(git describe --tags --abbrev=0 --match 'v*m' HEAD 2>/dev/null) ||
+      scanner_error python "no release tag reachable from HEAD (git describe --tags --match 'v*m'): fetch the tags"
+  fi
+  if [ -n "${ARTEX_AUDIT_TODAY:-}${ARTEX_AUDIT_RELEASE:-}" ]; then
+    say "**OVERRIDE** (self-test): today $today, current release $release."
+  fi
+  python3 -I - "$cfg" "$today" "$release" >"$work/exc" 2>"$work/exc.err" <<'PY' ||
+import datetime as dt, re, sys, tomllib
+cfg, today, release = sys.argv[1], dt.date.fromisoformat(sys.argv[2]), sys.argv[3]
+raw = open(cfg, encoding="utf-8").read()
+data = tomllib.loads(raw)
+extra = sorted(set(data) - {"IgnoredVulns"})
+if extra:
+    sys.exit(f"only [[IgnoredVulns]] exceptions are allowed, found {extra}")
+approvals = {}
+for m in re.finditer(r"^# exception (\S+): approved=(\d{4}-\d{2}-\d{2}) release=(\S+)$", raw, re.M):
+    if m.group(1) in approvals:
+        sys.exit(f"{m.group(1)}: more than one approval line")
+    approvals[m.group(1)] = (dt.date.fromisoformat(m.group(2)), m.group(3))
+now = dt.datetime.combine(today, dt.time(), dt.timezone.utc)
+for e in data.get("IgnoredVulns", []):
+    vid, until = e.get("id"), e.get("effectiveUntil")
+    if not vid or not e.get("reason"):
+        sys.exit(f"exception {vid or '?'} has no id or no reason")
+    if vid not in approvals:
+        sys.exit(f"{vid}: no '# exception {vid}: approved=YYYY-MM-DD release=<tag>' line")
+    if not isinstance(until, dt.datetime) or until.utcoffset() is None:
+        sys.exit(f"{vid}: effectiveUntil is missing or not a UTC date-time")
+    approved, rel = approvals[vid]
+    if approved > today:
+        sys.exit(f"{vid}: approval date {approved} is in the future")
+    limit = dt.datetime.combine(approved, dt.time(), dt.timezone.utc) + dt.timedelta(days=30)
+    if until > limit:
+        sys.exit(f"{vid}: effectiveUntil {until.isoformat()} is more than 30 days after the approval on {approved}")
+    why = []
+    if now >= until:
+        why.append(f"expired {until.date()}")
+    if release != rel:
+        why.append(f"approved for release {rel}, current release is {release}")
+    print(f"lapsed|{vid}|{'; '.join(why)}" if why else f"live|{vid}|{until.date()}|{rel}")
+PY
+    {
+      cat "$work/exc.err" >&2
+      scanner_error python "exception policy error in $cfg: $(tail -n 1 "$work/exc.err")"
+    }
+}
+
 python_manifest() {
-  local req=$1 what=$2 bin=${OSV_SCANNER:-osv-scanner} cfg rc=0
+  local req=$1 what=$2 bin=${OSV_SCANNER:-osv-scanner} cfg rc=0 lapsed=0
   local args=(scan source --all-packages --format json -L "requirements.txt:$req")
   cfg=$(dirname "$req")/osv-scanner.toml
-  [ -f "$cfg" ] && args+=(--config "$cfg")
   say "" "### $req"
+  if [ -f "$cfg" ]; then
+    check_exceptions "$cfg"
+    if grep -q '^lapsed|' "$work/exc"; then
+      # A lapsed exception is not applied (no silent renewal): the scan runs with an empty configuration (osv-scanner
+      # would otherwise pick up the osv-scanner.toml beside the manifest by itself) and the job fails.
+      lapsed=1
+      : >"$work/no-exceptions.toml"
+      args+=(--config "$work/no-exceptions.toml")
+    else
+      args+=(--config "$cfg")
+    fi
+  fi
   "$bin" "${args[@]}" >"$work/py.json" 2>"$work/py.err" || rc=$?
   # 0 no findings, 1 findings; anything else (127 general error, 128 no packages found) is a scanner error.
   if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
@@ -211,11 +296,13 @@ python_manifest() {
     scanner_error python "scanned $scanned packages, $req pins $pinned"
   fi
   say "$scanned pinned packages scanned (runtime: $what)."
-  if [ -f "$cfg" ] && grep -q -E '^id = ' "$cfg"; then
-    say "Owner-accepted exceptions in $cfg (listed, not hidden):"
-    grep -E '^(id|effectiveUntil|reason) = ' "$cfg" | sed 's/^/- /' | tee -a "$summary"
+  if [ -f "$cfg" ] && [ -s "$work/exc" ]; then
+    say "Owner-approved exceptions in $cfg (listed, not hidden):"
+    awk -F'|' '$1 == "live" { printf "- %s: applied, until %s or the first release after %s\n", $2, $3, $4 }
+      $1 == "lapsed" { printf "- **EXCEPTION LAPSED** %s: %s. Not applied; it needs a new owner decision.\n", $2, $3 }' \
+      "$work/exc" | tee -a "$summary"
   else
-    say "Owner-accepted exceptions: none."
+    say "Owner-approved exceptions: none."
   fi
   { grep -h 'filtered out because' "$work/py.err" || true; } | sed 's/^/  - osv-scanner: /' | tee -a "$summary"
   jq -r '
@@ -229,6 +316,10 @@ python_manifest() {
   n=$(wc -l <"$work/py.rows")
   if [ "$n" -eq 0 ]; then
     [ "$rc" -eq 0 ] || scanner_error python "osv-scanner exited 1 on $req but listed no vulnerability"
+    if [ "$lapsed" -eq 1 ]; then
+      say "No findings, but a lapsed exception is still in $cfg: remove it or get a new owner decision."
+      return 1
+    fi
     say "No findings outside the exceptions above."
     return 0
   fi

@@ -6,11 +6,18 @@ name: security-audit
 # cannot hide another; a job fails on findings (exit 1) and, separately reported, on a scanner error (exit 2).
 # Logic and exit codes: scripts/security-audit.sh. CodeQL (default setup) and Dependabot alerts are not repeated here;
 # image scanning stays with release.yml / issue 458.
+# Failure policy (owner decision, 2026-12-25, issue 555): any govulncheck finding (called, imported, required) fails;
+# any npm advisory fails; a Python advisory fails unless an owner-approved, unexpired exception covers it; Go modules
+# that are only in the module graph (not built) are a warning with evidence; a scanner that fails is never clean.
 
 on:
   schedule:
     - cron: "23 4 * * 1"
   workflow_dispatch:
+  # A release tag: an owner-approved exception lapses at the first release after the one it was approved for, so the
+  # audit of the release commit itself fails until the exception is re-decided.
+  push:
+    tags: ["v*m"]
   pull_request:
     paths:
       - go.mod
@@ -79,6 +86,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The release tags: an exception lapses at the first release after the one it was approved for.
+          fetch-depth: 0
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
