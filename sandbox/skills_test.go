@@ -498,4 +498,17 @@ func TestConfigureSkillSnapshotModeIgnoresTheUmask(t *testing.T) {
 	if got := mode(t, existing); got != 0o711 {
 		t.Fatalf("an existing root's mode was changed to %o", got)
 	}
+
+	// A root that already exists as a link is not chmodded through the link.
+	link := filepath.Join(t.TempDir(), "linked")
+	if err := os.Symlink(existing, link); err != nil {
+		t.Fatal(err)
+	}
+	skillImageRoot = link
+	if err := ConfigureSkillSnapshot(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if got := mode(t, existing); got != 0o711 {
+		t.Fatalf("the link target's mode was changed to %o", got)
+	}
 }
