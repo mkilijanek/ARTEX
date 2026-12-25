@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -217,8 +219,14 @@ func TestASMInventoryTwoSourcesSideBySide(t *testing.T) {
 	}
 	other := tlsOther
 	other.Fields = map[string]any{"fingerprint": fmt.Sprintf("%064x", 3)}
-	if _, err := d.RecordASMObservation(ctx, other); !errors.Is(err, ErrASMObservationConflict) {
+	_, err := d.RecordASMObservation(ctx, other)
+	if !errors.Is(err, ErrASMObservationConflict) {
 		t.Errorf("the same source with other content: %v, want ErrASMObservationConflict", err)
+	}
+	// The conflict carries the stored observation's fields, so a caller can tell a changed value from a repeat.
+	var ce *ASMObservationConflictError
+	if !errors.As(err, &ce) || ce.Stored["fingerprint"] != tlsOther.Fields["fingerprint"] {
+		t.Errorf("the conflict %#v does not carry the stored fields %v", err, tlsOther.Fields)
 	}
 	if after := snapshot(); after != before {
 		t.Errorf("a replay or a refused conflict changed the observations:\n%s\n%s", before, after)
@@ -354,6 +362,24 @@ func TestASMInventoryInvalidObservationsRejected(t *testing.T) {
 		"an unknown kind":          func(o *ASMObservationInput) { o.Kind = "whois" },
 		"an empty kind":            func(o *ASMObservationInput) { o.Kind = "" },
 		"a field not allow-listed": func(o *ASMObservationInput) { o.Fields = map[string]any{"addrs": []string{"192.0.2.1"}, "banner": "x"} },
+		"a negative omitted count": func(o *ASMObservationInput) { o.Fields = map[string]any{"addrs": []string{"192.0.2.1"}, "omitted": -1} },
+		"a zero omitted count":     func(o *ASMObservationInput) { o.Fields = map[string]any{"addrs": []string{"192.0.2.1"}, "omitted": 0} },
+		"an implausible omitted count": func(o *ASMObservationInput) {
+			o.Fields = map[string]any{"addrs": []string{"192.0.2.1"}, "omitted": ASMObservationMaxOmittedAddrs + 1}
+		},
+		"a fractional omitted count": func(o *ASMObservationInput) {
+			o.Fields = map[string]any{"addrs": []string{"192.0.2.1"}, "omitted": 1.5}
+		},
+		"an omitted count as text": func(o *ASMObservationInput) {
+			o.Fields = map[string]any{"addrs": []string{"192.0.2.1"}, "omitted": "3"}
+		},
+		"an omitted count without addresses": func(o *ASMObservationInput) {
+			o.Fields = map[string]any{"omitted": 3}
+		},
+		"empty addresses without an omitted count": func(o *ASMObservationInput) { o.Fields = map[string]any{"addrs": []string{}} },
+		"empty addresses with omitted 0": func(o *ASMObservationInput) {
+			o.Fields = map[string]any{"addrs": []string{}, "omitted": 0}
+		},
 		"a missing required field": func(o *ASMObservationInput) { o.Fields = nil },
 		"an endpoint kind on an asset": func(o *ASMObservationInput) {
 			o.Kind = "port_open"
@@ -416,6 +442,36 @@ func TestASMInventoryInvalidObservationsRejected(t *testing.T) {
 	if _, err := d.RecordASMObservation(ctx, in); err != nil {
 		t.Errorf("%d IPv4 addresses: %v", asmMaxAddrs, err)
 	}
+	// A truncated set (owner decision D3-a on #386): the stored addresses with the count the writer left out, in both
+	// families, up to the bound; it reads back as stored.
+	for _, c := range []struct {
+		host, kind string
+		addrs      []string
+		omitted    int
+	}{{"trunc-a.example.test", "dns_a", tooMany[:asmMaxAddrs], 7},
+		{"trunc-aaaa.example.test", "dns_aaaa", []string{"2001:db8::1", "2001:db8::2"}, ASMObservationMaxOmittedAddrs},
+		// D3-a.2: a family the guard cut entirely, every address omitted.
+		{"trunc-empty.example.test", "dns_aaaa", []string{}, 5}} {
+		in := asmTestObservation(sid, run, c.host, asmT0)
+		in.Kind, in.Fields = c.kind, map[string]any{"addrs": c.addrs, "omitted": c.omitted}
+		if _, err := d.RecordASMObservation(ctx, in); err != nil {
+			t.Errorf("%s %s with omitted %d: %v", c.host, c.kind, c.omitted, err)
+		}
+	}
+	obs, err := d.ListASMRunObservations(ctx, sid, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]any{}
+	for _, o := range obs {
+		if strings.HasPrefix(o.Host, "trunc-") || o.Host == "www.example.test" {
+			got[o.Host] = fmt.Sprint(o.Fields["omitted"], " ", len(asmTestAddrs(o.Fields["addrs"])))
+		}
+	}
+	if want := map[string]any{"trunc-a.example.test": "7 32", "trunc-aaaa.example.test": fmt.Sprint(ASMObservationMaxOmittedAddrs, " 2"),
+		"trunc-empty.example.test": "5 0", "www.example.test": "<nil> 32"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("omitted as read back: %v, want %v (absent on a complete set)", got, want)
+	}
 }
 
 // Deleting a run removes only that run's observations: assets and endpoints keep their history, the other run's
@@ -475,5 +531,46 @@ func TestASMInventoryRunDeleteKeepsAssetsAndEndpoints(t *testing.T) {
 	}
 	if _, err := d.RecordASMObservation(ctx, asmTestObservation(sid, run3.ID, "www.example.test", asmT0.Add(5*time.Hour))); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func asmTestAddrs(v any) []any {
+	a, _ := v.([]any)
+	return a
+}
+
+// The optional final_status of an http observation (owner decision D1 on #386): a status 100..599 is stored and read
+// back beside the requested URL's status; anything else is refused, and an observation without it stays valid.
+func TestASMInventoryHTTPFinalStatus(t *testing.T) {
+	d, sid, run := asmInvTestDB(t, "asminvfinal")
+	ctx := context.Background()
+	ok := asmTestEndpointObservation(sid, run, "www.example.test", "192.0.2.10", "http",
+		map[string]any{"status": 302, "redirect_count": 1, "final_status": 200}, asmT0)
+	if _, err := d.RecordASMObservation(ctx, ok); err != nil {
+		t.Fatalf("a valid final_status: %v", err)
+	}
+	old := asmTestEndpointObservation(sid, run, "old.example.test", "192.0.2.11", "http", map[string]any{"status": 301, "redirect_count": 1}, asmT0)
+	if _, err := d.RecordASMObservation(ctx, old); err != nil {
+		t.Fatalf("an observation without final_status: %v", err)
+	}
+	for name, v := range map[string]any{"below 100": 99, "above 599": 600, "text": "200", "fractional": 200.5} {
+		bad := asmTestEndpointObservation(sid, run, "bad.example.test", "192.0.2.12", "http", map[string]any{"status": 200, "final_status": v}, asmT0)
+		if _, err := d.RecordASMObservation(ctx, bad); !errors.Is(err, ErrASMObservationInvalid) {
+			t.Errorf("final_status %s: %v, want ErrASMObservationInvalid", name, err)
+		}
+	}
+	obs, err := d.ListASMRunObservations(ctx, sid, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, o := range obs {
+		if o.Kind == "http" {
+			got = append(got, fmt.Sprintf("%s %v %v", o.Host, o.Fields["status"], o.Fields["final_status"]))
+		}
+	}
+	slices.Sort(got)
+	if want := []string{"old.example.test 301 <nil>", "www.example.test 302 200"}; !slices.Equal(got, want) {
+		t.Errorf("read back %q, want %q", got, want)
 	}
 }

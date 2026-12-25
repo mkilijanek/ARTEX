@@ -132,12 +132,12 @@ func TestMigrationASMObservationSourceKeyOlderBinaryRefusesUnlessAllowed(t *test
 	sourceKeyFixture(t, d, "older", false)
 	conn := tmp.Conn(t)
 	rows := sourceKeyRows(t, conn)
-	older := migrationSet(t, fstest.MapFS{sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil})
+	older := migrationSet(t, fstest.MapFS{sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil, listedMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5023", sourceKeyMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5025")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5026")
 	startMigrated(t, tmp, older)
 	requireObservationKey(t, "after the older binary start", conn, sourceKeyColumns)
 	requireEmbeddedLedger(t, readLedger(t, conn))
@@ -265,7 +265,7 @@ func TestMigrationASMObservationSourceKeyDropRecipeIsGuardedAndReversible(t *tes
 // and a second start changes nothing.
 func TestMigrationASMObservationSourceKeyUpgradeKeepsRows(t *testing.T) {
 	tmp := migrationTemp(t, "obssrcupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil, listedMigration: nil}))
 	conn := tmp.Conn(t)
 	requireObservationKey(t, "before the upgrade", conn, sourceKeyColumns5015)
 	d := openWithoutMigrating(t, tmp)

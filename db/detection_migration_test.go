@@ -37,7 +37,7 @@ const (
 // releaseBefore5003Migrations is the migration set of the release 0.5.17m: the embedded set without 5003 to 5023.
 func releaseBefore5003Migrations(t *testing.T) fstest.MapFS {
 	t.Helper()
-	return migrationSet(t, fstest.MapFS{migrationDetections: nil, sidecarMigration: nil, chatBridgeMigration: nil, interceptActorMigration: nil, asmMigration: nil, usersMigration: nil, chatBridgeApprovalsMigration: nil, assigneeMigration: nil, benchmarkMigration: nil, apiInventoryMigration: nil, schemaClaimsMigration: nil, partialReasonMigration: nil, assetInventoryMigration: nil, runCoverageMigration: nil, discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil, indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil})
+	return migrationSet(t, fstest.MapFS{migrationDetections: nil, sidecarMigration: nil, chatBridgeMigration: nil, interceptActorMigration: nil, asmMigration: nil, usersMigration: nil, chatBridgeApprovalsMigration: nil, assigneeMigration: nil, benchmarkMigration: nil, apiInventoryMigration: nil, schemaClaimsMigration: nil, partialReasonMigration: nil, assetInventoryMigration: nil, runCoverageMigration: nil, discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil, indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil, listedMigration: nil})
 }
 
 // requireGuardRefusal checks that err is the exception a rollback recipe raises: P0001 with the message.
@@ -138,8 +138,8 @@ func TestMigrationDetectionReferenceDiffersFromThePreviousOnlyByTheNewObjects(t 
 	if got := hex.EncodeToString(sum[:]); got != detectionPreviousSHA256 {
 		t.Errorf("the reference without the objects of 5003 has sha256 %s, the reference of 0.5.17m had %s: a line that is not of 5003 changed", got, detectionPreviousSHA256)
 	}
-	if n := len(referenceTables(t)); n != expectedTables || expectedTables != 103 {
-		t.Errorf("the reference lists %d tables and expectedTables is %d, want 103", n, expectedTables)
+	if n := len(referenceTables(t)); n != expectedTables || expectedTables != 104 {
+		t.Errorf("the reference lists %d tables and expectedTables is %d, want 104", n, expectedTables)
 	}
 }
 
@@ -160,13 +160,13 @@ func TestMigrationDetectionAppliesOnEveryShapeAndAFreshDatabase(t *testing.T) {
 		for i, want := range []struct {
 			version int
 			name    string
-		}{{5003, migrationDetections}, {5004, sidecarMigration}, {5005, chatBridgeMigration}, {5006, interceptActorMigration}, {5007, asmMigration}, {5008, usersMigration}, {5009, chatBridgeApprovalsMigration}, {5010, assigneeMigration}, {5011, benchmarkMigration}, {5012, apiInventoryMigration}, {5013, schemaClaimsMigration}, {5014, partialReasonMigration}, {5015, assetInventoryMigration}, {5016, runCoverageMigration}, {5017, discoveryWorkMigration}, {5018, pruneIndexMigration}, {5019, operationClaimsMigration}, {5020, legacyImportMigration}, {5021, hostScanMigration}, {5022, indexOrderMigration}, {5023, sourceKeyMigration}, {5024, responseDeclarationsMigration}} {
-			if row := first[len(first)-23+i]; row.version != want.version || row.name != want.name {
-				t.Errorf("the ledger has %d %s %d rows before its end, want %d %s", row.version, row.name, 23-i, want.version, want.name)
+		}{{5003, migrationDetections}, {5004, sidecarMigration}, {5005, chatBridgeMigration}, {5006, interceptActorMigration}, {5007, asmMigration}, {5008, usersMigration}, {5009, chatBridgeApprovalsMigration}, {5010, assigneeMigration}, {5011, benchmarkMigration}, {5012, apiInventoryMigration}, {5013, schemaClaimsMigration}, {5014, partialReasonMigration}, {5015, assetInventoryMigration}, {5016, runCoverageMigration}, {5017, discoveryWorkMigration}, {5018, pruneIndexMigration}, {5019, operationClaimsMigration}, {5020, legacyImportMigration}, {5021, hostScanMigration}, {5022, indexOrderMigration}, {5023, sourceKeyMigration}, {5024, responseDeclarationsMigration}, {5025, candidatesMigration}} {
+			if row := first[len(first)-24+i]; row.version != want.version || row.name != want.name {
+				t.Errorf("the ledger has %d %s %d rows before its end, want %d %s", row.version, row.name, 24-i, want.version, want.name)
 			}
 		}
-		if last := first[len(first)-1]; last.version != 5025 || last.name != candidatesMigration {
-			t.Errorf("the ledger ends with %d %s, want 5025 %s", last.version, last.name, candidatesMigration)
+		if last := first[len(first)-1]; last.version != 5026 || last.name != listedMigration {
+			t.Errorf("the ledger ends with %d %s, want 5026 %s", last.version, last.name, listedMigration)
 		}
 		if !strings.Contains(logs(), "[migrate] applied "+migrationDetections+" in ") {
 			t.Errorf("the first start did not log the application of 5003:\n%s", logs())
@@ -267,8 +267,8 @@ func TestMigrationDetectionShapeS3aIsWhatItClaims(t *testing.T) {
 	d := startup(t, tmp.DSN)
 	after := readLedger(t, d.DB)
 	requireEmbeddedLedger(t, after)
-	if len(after) != len(before)+23 || after[len(after)-23].version != 5003 || after[len(after)-22].version != 5004 || after[len(after)-21].version != 5005 || after[len(after)-20].version != 5006 || after[len(after)-19].version != 5007 || after[len(after)-18].version != 5008 || after[len(after)-17].version != 5009 || after[len(after)-16].version != 5010 || after[len(after)-15].version != 5011 || after[len(after)-14].version != 5012 || after[len(after)-13].version != 5013 || after[len(after)-12].version != 5014 || after[len(after)-11].version != 5015 || after[len(after)-10].version != 5016 || after[len(after)-9].version != 5017 || after[len(after)-8].version != 5018 || after[len(after)-7].version != 5019 || after[len(after)-6].version != 5020 || after[len(after)-5].version != 5021 || after[len(after)-4].version != 5022 || after[len(after)-3].version != 5023 || after[len(after)-2].version != 5024 || !sameLedgerRows(before, after[:len(before)]) || after[len(after)-1].version != 5025 {
-		t.Errorf("the start on s3a: ledger %v -> %v, want exactly twenty-three new rows (5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010, 5011, 5012, 5013, 5014, 5015, 5016, 5017, 5018, 5019, 5020, 5021, 5022, 5023, 5024, 5025) and the old ones as they were", ledgerVersions(before), ledgerVersions(after))
+	if len(after) != len(before)+24 || after[len(after)-24].version != 5003 || after[len(after)-23].version != 5004 || after[len(after)-22].version != 5005 || after[len(after)-21].version != 5006 || after[len(after)-20].version != 5007 || after[len(after)-19].version != 5008 || after[len(after)-18].version != 5009 || after[len(after)-17].version != 5010 || after[len(after)-16].version != 5011 || after[len(after)-15].version != 5012 || after[len(after)-14].version != 5013 || after[len(after)-13].version != 5014 || after[len(after)-12].version != 5015 || after[len(after)-11].version != 5016 || after[len(after)-10].version != 5017 || after[len(after)-9].version != 5018 || after[len(after)-8].version != 5019 || after[len(after)-7].version != 5020 || after[len(after)-6].version != 5021 || after[len(after)-5].version != 5022 || after[len(after)-4].version != 5023 || after[len(after)-3].version != 5024 || after[len(after)-2].version != 5025 || !sameLedgerRows(before, after[:len(before)]) || after[len(after)-1].version != 5026 {
+		t.Errorf("the start on s3a: ledger %v -> %v, want exactly twenty-four new rows (5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010, 5011, 5012, 5013, 5014, 5015, 5016, 5017, 5018, 5019, 5020, 5021, 5022, 5023, 5024, 5025, 5026) and the old ones as they were", ledgerVersions(before), ledgerVersions(after))
 	}
 }
 
@@ -537,6 +537,7 @@ func TestMigrationDetectionRecipesRunInTheDocumentedOrder(t *testing.T) {
 		refuse string // message of the guard while the recipe is not yet its turn
 	}
 	drop5009 := step{"drop 5009", func() error { return rollbackRunScript(t, d.DB, rollbackDropChatBridgeApprovalsFile) }, "5009 is not the newest fork migration"}
+	drop5026 := step{"drop 5026", func() error { return rollbackRunScript(t, d.DB, rollbackDropListedFile) }, "5026 is not the newest fork migration"}
 	drop5025 := step{"drop 5025", func() error { return rollbackRunScript(t, d.DB, rollbackDropCandidatesFile) }, "5025 is not the newest fork migration"}
 	drop5024 := step{"drop 5024", func() error { return rollbackRunScript(t, d.DB, rollbackDropResponseDeclarationsFile) }, "5024 is not the newest fork migration"}
 	drop5023 := step{"drop 5023", func() error { return rollbackRunScript(t, d.DB, rollbackDropSourceKeyFile) }, "5023 is not the newest fork migration"}
@@ -563,7 +564,7 @@ func TestMigrationDetectionRecipesRunInTheDocumentedOrder(t *testing.T) {
 	recipe0004 := step{"the 0004 recipe", func() error { return rollbackRun0004(t, tmp) }, msg0004}
 	cleanup := step{"the ledger cleanup", func() error { return rollbackRunCleanup(t, d.DB) }, msgCleanup}
 
-	order := []step{drop5025, drop5024, drop5023, drop5022, drop5021, drop5020, drop5019, drop5018, drop5017, drop5016, drop5015, drop5014, drop5013, drop5012, drop5011, drop5010, drop5009, drop5008, drop5007, drop5006, drop5005, drop5004, drop5003, drop5002, recipe0004, cleanup}
+	order := []step{drop5026, drop5025, drop5024, drop5023, drop5022, drop5021, drop5020, drop5019, drop5018, drop5017, drop5016, drop5015, drop5014, drop5013, drop5012, drop5011, drop5010, drop5009, drop5008, drop5007, drop5006, drop5005, drop5004, drop5003, drop5002, recipe0004, cleanup}
 	for i, turn := range order {
 		// Every recipe after this one is refused now. Nothing runs between one refusal and the
 		// next, so the state captured after a refusal is the state before the next one: chain the
