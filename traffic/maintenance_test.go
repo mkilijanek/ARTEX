@@ -99,6 +99,10 @@ func TestPhysicalCleanupWaitsForMaintenanceWindow(t *testing.T) {
 	if st := tr.Maintenance(); st.PhysicalCleanup != StateRunning {
 		t.Errorf("status right after the start: %+v", st)
 	}
+	// Built from memory: the logical state must still be the persisted one.
+	tr.maintMu.Lock()
+	tr.maintState.policy, tr.maintState.legacyFailed = "", 7 // stale mirror
+	tr.maintMu.Unlock()
 	if !errors.Is(tr.StartPhysicalCleanup(), ErrCleanupBusy) {
 		t.Error("a concurrent start must be refused once one is reserved")
 	}
@@ -110,6 +114,9 @@ func TestPhysicalCleanupWaitsForMaintenanceWindow(t *testing.T) {
 	case st := <-got:
 		if st.PhysicalCleanup != StateRunning || st.Recording != RecordingPaused {
 			t.Errorf("status during the cleanup: %+v", st)
+		}
+		if st.LogicalSanitization != StateDone || st.EvidencePolicy != EvidencePolicyVersion || st.LegacyFilesFailed != 0 {
+			t.Errorf("logical state built from memory during the cleanup: %+v", st)
 		}
 	case <-time.After(2 * time.Second):
 		t.Error("status is not observable while the cleanup holds the store")

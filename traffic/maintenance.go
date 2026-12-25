@@ -251,6 +251,17 @@ func (t *Traffic) Maintenance() MaintenanceStatus {
 	return st
 }
 
+// refreshMaintMirror copies the persisted evidence policy and legacy failure
+// count into maintState, which Maintenance reads while a VACUUM runs.
+func (t *Traffic) refreshMaintMirror() {
+	ctx := context.Background()
+	policy, _, _ := getState(ctx, t.db, statePolicy)
+	failed, _ := legacyFailedCount(ctx, t.db)
+	t.maintMu.Lock()
+	t.maintState.policy, t.maintState.legacyFailed = policy, failed
+	t.maintMu.Unlock()
+}
+
 // logicalPending lowers a completed logical state when it is not complete
 // under the current policy: never "done" while a legacy file still holds the
 // credential or while a rescan under a newer policy is outstanding.
@@ -357,6 +368,9 @@ func (t *Traffic) reservedCleanup(trigger string) error {
 		log.Printf("[traffic] head remediation: physical cleanup pending: compacting the index needs %d MB free, %d MB available; retried at the next start", need>>20, free>>20)
 		return ErrCleanupNoSpace
 	}
+	// The status is built from memory while the VACUUM holds the database:
+	// take the persisted logical state now, before it does.
+	t.refreshMaintMirror()
 	run := CleanupRun{Trigger: trigger, StartedAt: time.Now().UTC()}
 	dropped := t.dropped.Load()
 	log.Printf("[traffic] head remediation: physical cleanup started (%s)", trigger)

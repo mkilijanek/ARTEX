@@ -235,6 +235,7 @@ func TestEvidenceKeyNotExposed(t *testing.T) {
 		"list secrets": f.get(f.s.wsList, "/api/workspace/list", evidenceid.SecretsDir),
 		"read key":     f.get(f.s.wsRead, "/api/workspace/read", rel),
 		"download key": f.get(f.s.wsDownload, "/api/workspace/download", rel),
+		"read SECRETS": f.get(f.s.wsRead, "/api/workspace/read", strings.ToUpper(evidenceid.SecretsDir)+"/"+evidenceid.KeyFilename),
 	} {
 		if bytes.Contains(w.Body.Bytes(), key) || strings.Contains(w.Body.String(), `"`+evidenceid.SecretsDir+`"`) {
 			t.Errorf("%s exposes the secrets directory: %d %s", name, w.Code, w.Body)

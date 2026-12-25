@@ -292,3 +292,59 @@ func TestPreFixSnapshotHeadsServedFiltered(t *testing.T) {
 	assertStoredSnapshotIntact(t, s, snap.ID)
 	assertSnapshotSinksFiltered(t, s, req, f.FindingID, snap, bid)
 }
+
+// TestEvidenceViewLabelsNewExchangesObserved (review R8): server start records
+// the observed-head cutover, and a binding whose exchange was recorded after it
+// is labelled observed_request, while the pre-#656 one stays
+// forwarded_or_unknown.
+func TestEvidenceViewLabelsNewExchangesObserved(t *testing.T) {
+	// The shared test database may hold the cutover from an earlier run: remove
+	// it, so the check below sees what this server start records. (The value is
+	// write-once in production; nothing else in the tests depends on its age.)
+	if m, err := NewManager(t.TempDir(), "", testDSN()); err == nil {
+		_, _ = m.pg.Exec(`DELETE FROM settings WHERE key=$1`, db.EvidenceObservedSinceSetting)
+		m.Close()
+	}
+	s, f, _ := newTrafficEvidenceServer(t, true)
+	if v, ok, err := s.m.pg.GetSetting(db.EvidenceObservedSinceSetting); err != nil || !ok || v == "" {
+		t.Fatalf("server start did not record the cutover: %q %v %v", v, ok, err)
+	}
+	ctx := context.Background()
+	old, _ := seedPreFixSnapshot(t, s, f.FindingID)
+	seedServerEvidenceFlow(t, s, "fresh-656", []byte("synthetic-response-fresh"))
+	list, err := s.evidenceStore().Bind(ctx, f.FindingID, []db.TrafficRef{{TrafficID: "fresh-656", Role: "baseline"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := list.Bindings[len(list.Bindings)-1].Snapshot
+	snap.ID, snap.CreatedAt = "", time.Time{}
+	snap.SourceTrafficID = fmt.Sprintf("%d-0001", time.Now().Unix()+1)
+	snap = snap.Normalize()
+	snap.ID = db.TrafficSnapshotID(snap)
+	if err := s.m.pg.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		return db.AddFindingTrafficTx(tx, f.FindingID, []db.PreparedTrafficEvidence{{Ref: db.TrafficRef{TrafficID: snap.SourceTrafficID, Role: "proof"}, Snapshot: snap}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var got *db.FindingTraffic
+	if err := s.m.pg.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		got, err = db.FindingTrafficTx(tx, f.FindingID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	labels := map[string]string{}
+	for _, b := range got.Bindings {
+		labels[b.SnapshotID] = b.EvidenceView.ReqHeadSource
+	}
+	if labels[snap.ID] != httphead.ReqHeadObserved {
+		t.Errorf("an exchange recorded after the cutover: %q", labels[snap.ID])
+	}
+	if labels[old.ID] != httphead.ReqHeadUnknown {
+		t.Errorf("the pre-#656 exchange: %q", labels[old.ID])
+	}
+	if _, view, err := s.m.pg.GetTrafficEvidenceSnapshotView(ctx, snap.ID); err != nil || view.ReqHeadSource != httphead.ReqHeadObserved {
+		t.Errorf("snapshot reader label: %+v %v", view, err)
+	}
+}
