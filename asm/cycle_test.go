@@ -801,3 +801,32 @@ func TestCanonicalOwnedPrefixesProperty(t *testing.T) {
 		}
 	}
 }
+
+// TestCanonicalOwnedPrefixesBounded: the decomposition of one range is bounded by construction. The worst range of
+// each family (1 .. 2^width-2) needs exactly maxRangePrefixes(width) prefixes; one fewer allowed fails cleanly with
+// ErrCycleInvalid instead of growing.
+func TestCanonicalOwnedPrefixesBounded(t *testing.T) {
+	for _, width := range []int{32, 128} {
+		max := lowOnes(width)
+		worst := addrRange{first: u128{0, 1}, last: u128{max.hi, max.lo - 1}}
+		ps, err := rangePrefixes(worst, width, maxRangePrefixes(width))
+		if err != nil || len(ps) != maxRangePrefixes(width) {
+			t.Fatalf("width %d: %d prefixes, %v; want %d", width, len(ps), err, maxRangePrefixes(width))
+		}
+		if _, err := rangePrefixes(worst, width, maxRangePrefixes(width)-1); !errors.Is(err, ErrCycleInvalid) {
+			t.Fatalf("width %d: limit not enforced: %v", width, err)
+		}
+	}
+	// The worst range through the public API: every host route of the v4 space but the first and the last, written as
+	// its 62 maximal blocks shuffled, canonicalizes to the same 62 blocks and stays within the bound.
+	ps, _ := rangePrefixes(addrRange{u128{0, 1}, u128{0, 1<<32 - 2}}, 32, maxRangePrefixes(32))
+	in := make([]string, len(ps))
+	for i, p := range ps {
+		in[i] = p.String()
+	}
+	rand.New(rand.NewSource(1)).Shuffle(len(in), func(i, j int) { in[i], in[j] = in[j], in[i] })
+	got, err := CanonicalOwnedPrefixes(in)
+	if err != nil || len(got) != len(ps) || got[0] != "0.0.0.1/32" || got[len(got)-1] != "255.255.255.254/32" {
+		t.Fatalf("worst v4 range: %d prefixes, %v", len(got), err)
+	}
+}

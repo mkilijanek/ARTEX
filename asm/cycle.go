@@ -179,7 +179,11 @@ func CanonicalOwnedPrefixes(in []string) ([]string, error) {
 		bits   int
 	}{{v4, 32}, {v6, 128}} {
 		for _, r := range mergeRanges(fam.ranges, fam.bits) {
-			for _, p := range rangePrefixes(r, fam.bits) {
+			ps, err := rangePrefixes(r, fam.bits, maxRangePrefixes(fam.bits))
+			if err != nil {
+				return nil, err
+			}
+			for _, p := range ps {
 				out = append(out, p.String())
 			}
 		}
@@ -275,10 +279,20 @@ func mergeRanges(rs []addrRange, width int) []addrRange {
 	return out
 }
 
-// rangePrefixes decomposes one inclusive range into its unique minimal list of aligned CIDR prefixes, in order.
-func rangePrefixes(r addrRange, width int) []netip.Prefix {
+// maxRangePrefixes is the most prefixes the minimal decomposition of one range of a width-bit family can have: at
+// most one per bit length on each side of the range's largest block, 2*width-2 (for example 1 .. 2^width-2). The
+// decomposition is bounded by it by construction, so a defect can never make it grow without limit; the output of
+// CanonicalOwnedPrefixes is therefore at most len(input) * maxRangePrefixes(128) prefixes.
+func maxRangePrefixes(width int) int { return 2*width - 2 }
+
+// rangePrefixes decomposes one inclusive range into its unique minimal list of aligned CIDR prefixes, in order. It
+// returns ErrCycleInvalid instead of more than limit prefixes.
+func rangePrefixes(r addrRange, width, limit int) ([]netip.Prefix, error) {
 	var out []netip.Prefix
 	for s := r.first; ; {
+		if len(out) >= limit {
+			return nil, fmt.Errorf("%w: owned prefix decomposition exceeds %d prefixes", ErrCycleInvalid, limit)
+		}
 		k := s.trailingZeros(width)
 		for k > 0 && r.last.less(s.or(lowOnes(k))) {
 			k--
@@ -286,7 +300,7 @@ func rangePrefixes(r addrRange, width int) []netip.Prefix {
 		out = append(out, netip.PrefixFrom(valueAddr(s, width), width-k))
 		end := s.or(lowOnes(k))
 		if end == r.last {
-			return out
+			return out, nil
 		}
 		s, _ = end.inc(width) // end < r.last, so no overflow
 	}
