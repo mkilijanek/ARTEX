@@ -76,14 +76,17 @@ excluded py pip
 excluded py playwright
 excluded node playwright
 
-# ---- unavailable: utilities reported missing in issue 573 and not added: getfacl (one report), tesseract and
-# the JDK (javac, javap) are heavy and need a profile decision of their own; ssh in the panel was not requested
+# ---- excluded by the owner decision on issue 573 (2026-12-25): the JDK (java, javac, javap) and tesseract are not
+# part of the base profiles; a dedicated profile for them is tracked under issue 127
+excluded cmd tesseract
+excluded cmd java
+excluded cmd javac
+excluded cmd javap
+
+# ---- unavailable: utilities reported missing in issue 573 with no decision to add them: getfacl (one report),
+# wget (curl covers it); rg, vim and whois are panel tools
 unavailable cmd wget
 unavailable cmd getfacl
-unavailable cmd tesseract
-unavailable cmd java
-unavailable cmd javac
-unavailable cmd javap
 unavailable cmd rg
 unavailable cmd vim
 unavailable cmd whois

@@ -8,8 +8,9 @@ All notable changes to this project are documented in this file. The format is b
 
 - Both images gain `xxd`, `bc`, `column` (`bsdextrautils`), `zip` and `ip`/`ss` (`iproute2`); the worker also gains
   `file` and `unzip`, which the panel already had. Debian bookworm packages, no setuid bit and no file capability
-  (the worker build strips and asserts both). The JDK (`javac`, `javap`), `tesseract` and `getfacl` are not added and
-  are recorded as unavailable in both profile manifests. The worker's Bash prompt lists the new utilities.
+  (the worker build strips and asserts both). The JDK (`javac`, `javap`) and `tesseract` are not added and are
+  recorded as `excluded` in both profile manifests (owner decision of 2026-12-25 on #573; a dedicated profile is
+  tracked under #127); `getfacl` is not added and stays `unavailable`. The worker's Bash prompt lists the new utilities.
 
 ### Fixed: `require('playwright')` resolves in the panel's tool processes (Refs #572)
 

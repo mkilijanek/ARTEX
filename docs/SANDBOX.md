@@ -64,7 +64,8 @@ in `required` mode (the default) agent commands run in the worker, in `off` mode
 | pip | installed, not for agents | no |
 | xxd, bc, column (`bsdextrautils`), zip, ip and ss (`iproute2`) (#573) | yes | yes |
 | file, unzip | yes | yes |
-| getfacl, tesseract, javac/javap (#573: not added, see the issue) | no | no |
+| tesseract, javac/javap (#573: excluded from the base profiles by the owner decision of 2026-12-25; a dedicated profile is tracked under #127) | no | no |
+| getfacl (#573: one report, not added) | no | no |
 | third-party Python libraries: requests, httpx, aiohttp, websockets, PySocks, bs4, lxml, dnspython, PyJWT, pycryptodome, cryptography, Pillow, PyYAML, brotli, paramiko (#574) | no | no |
 | sudo | no | no |
 | subfinder | no | no |
