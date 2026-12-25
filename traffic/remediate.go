@@ -1,8 +1,10 @@
 package traffic
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -66,9 +68,57 @@ type RemediationStats struct {
 	Merged    bool  // the index was merged to drop the old segments
 }
 
+// remediateSyncRows is the largest store whose pass Open runs inline: one batch.
+const remediateSyncRows = remediateBatch
+
+// startRemediation runs remediateStoredHeads: inline when the store is complete
+// or small, otherwise in the background, where each batch takes wmu like any
+// other writer so recording goes on between batches. Close cancels it between
+// batches and waits for it; the next start resumes it.
+func (t *Traffic) startRemediation() {
+	t.remediated = make(chan struct{})
+	var version, rows int64
+	_ = t.db.QueryRow(`PRAGMA user_version`).Scan(&version)
+	_ = t.db.QueryRow(`SELECT (SELECT count(*) FROM (SELECT 1 FROM exchange_bodies LIMIT ?)) + (SELECT count(*) FROM (SELECT 1 FROM exchanges WHERE path != '' LIMIT ?))`,
+		remediateSyncRows+1, remediateSyncRows+1).Scan(&rows)
+	run := func(ctx context.Context) {
+		defer close(t.remediated)
+		stats, err := t.remediateStoredHeads(ctx)
+		switch {
+		case err != nil && ctx.Err() != nil:
+			log.Printf("[traffic] removing hop-by-hop headers from stored request heads stopped at shutdown; it resumes at the next start")
+		case err != nil:
+			log.Printf("[traffic] removing hop-by-hop headers from stored request heads failed; full-text search stays disabled until it completes on a later start: %v", err)
+		case stats.Rewritten > 0 || stats.Reindexed > 0:
+			log.Printf("[traffic] removed hop-by-hop headers from %d stored request heads and rebuilt %d full-text entries (#656)", stats.Rewritten, stats.Reindexed)
+		}
+	}
+	if version == indexPurged || rows <= remediateSyncRows {
+		run(context.Background())
+		return
+	}
+	log.Printf("[traffic] removing hop-by-hop headers from stored request heads in the background (#656); body search is unavailable until it completes")
+	ctx, cancel := context.WithCancel(context.Background())
+	t.reaping.Go(func() {
+		defer cancel()
+		stop := make(chan struct{})
+		defer close(stop)
+		go func() {
+			select {
+			case <-t.closed:
+				cancel()
+			case <-stop:
+			}
+		}()
+		run(ctx)
+	})
+}
+
 // remediateStoredHeads runs the #656 historical-data pass to completion. It is
-// called by Open before the recorder serves anything; on success it marks the
-// full-text index searchable.
+// started by Open (startRemediation); on success it marks the full-text index
+// searchable. The final compaction (VACUUM) holds wmu for its whole run, about
+// 50 seconds per GB of index measured, and needs free disk space about the
+// size of the index; it runs once, on affected stores only.
 func (t *Traffic) remediateStoredHeads(ctx context.Context) (RemediationStats, error) {
 	var stats RemediationStats
 	conn, err := t.db.Conn(ctx)
@@ -102,9 +152,10 @@ func (t *Traffic) remediateStoredHeads(ctx context.Context) (RemediationStats, e
 		if err := t.remediateLegacy(ctx, conn, &stats); err != nil {
 			return stats, err
 		}
-		if version == remediationNone && stats.Rewritten == 0 && stats.Reindexed == 0 {
-			// Nothing was ever rewritten, so there is no old text to merge away:
-			// an upgraded store with no affected rows skips the full merge.
+		if version == remediationNone && stats.Rewritten == 0 && stats.Reindexed == 0 && !t.fileHoldsProxyCredential() {
+			// Nothing was rewritten and no deleted pre-#656 head lingers in the
+			// file, so there is no old text to merge away: an upgraded store with
+			// no affected rows skips the full merge and the VACUUM.
 			if err := setUserVersion(ctx, conn, indexPurged); err != nil {
 				return stats, err
 			}
@@ -118,26 +169,86 @@ func (t *Traffic) remediateStoredHeads(ctx context.Context) (RemediationStats, e
 	// Tombstones already keep MATCH from returning the old text, so search is
 	// safe from here on even if the merge below fails and is retried next open.
 	t.ftsReady.Store(t.fts)
-	if t.fts {
-		// A full merge, once, and only on a store that held affected rows.
-		t.wmu.Lock()
-		_, err := conn.ExecContext(ctx, `INSERT INTO ex_fts(ex_fts) VALUES('optimize')`)
-		t.wmu.Unlock()
-		if err != nil {
-			// Retried on the next start: user_version stays at mergePending.
-			log.Printf("[traffic] head remediation: merging the full-text index failed: %v", err)
-			return stats, nil
-		}
-		stats.Merged = true
+	// A full merge and a VACUUM, once, and only on a store that held affected
+	// rows. The merge drops the index segments that held the old text. The
+	// VACUUM is what removes the old heads from the file: secure_delete only
+	// clears space freed while it is on, but a pre-#656 head also survives as
+	// stale bytes in the unused part of live pages (left there by earlier b-tree
+	// splits, rebalances and deletions, which ran with secure_delete off) and in
+	// pages freed before this pass. compactIndex rebuilds the file and truncates
+	// the WAL; user_version is carried over by VACUUM.
+	if err := ctx.Err(); err != nil {
+		return stats, err
 	}
+	t.wmu.Lock()
+	err = t.compactIndex()
+	t.wmu.Unlock()
+	if err != nil {
+		// Retried on the next start: user_version stays at mergePending.
+		log.Printf("[traffic] head remediation: compacting the index failed: %v", err)
+		return stats, nil
+	}
+	stats.Merged = t.fts
 	if err := setUserVersion(ctx, conn, indexPurged); err != nil {
 		return stats, err
 	}
-	// Old pages also live in the WAL until a checkpoint copies them back.
-	if _, err := conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-		log.Printf("[traffic] head remediation: truncating the WAL failed: %v", err)
-	}
 	return stats, nil
+}
+
+// fileHoldsProxyCredential reports whether the index file or its WAL holds the
+// bytes of a Proxy-Authorization header name in any case, live or not. Rows
+// deleted before #656 (DeleteHost, task archiving) leave their heads in free
+// pages and in the unused part of live pages, where no query reaches them but
+// the file still holds them, so a store with no live affected row is compacted
+// too when this finds one. It reads the files sequentially once, on the first
+// open after the upgrade. A read error counts as found: compacting a clean
+// store costs time, skipping a dirty one leaves the credential on disk.
+func (t *Traffic) fileHoldsProxyCredential() bool {
+	pattern := []byte("proxy-authorization")
+	base := filepath.Join(t.dir, "_index", "index.sqlite")
+	for _, name := range []string{base, base + "-wal"} {
+		f, err := os.Open(name)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return true
+		}
+		found, err := readerHoldsFold(f, pattern)
+		f.Close()
+		if err != nil || found {
+			return true
+		}
+	}
+	return false
+}
+
+// readerHoldsFold reports whether r contains pattern (lowercase ASCII),
+// matching ASCII letters case-insensitively. It reads in fixed chunks, keeping
+// len(pattern)-1 bytes of overlap so a match across a chunk boundary is found.
+func readerHoldsFold(r io.Reader, pattern []byte) (bool, error) {
+	buf := make([]byte, 1<<20+len(pattern))
+	keep := 0
+	for {
+		n, err := io.ReadFull(r, buf[keep:])
+		window := buf[:keep+n]
+		for i := range window {
+			if c := window[i]; c >= 'A' && c <= 'Z' {
+				window[i] = c + ('a' - 'A')
+			}
+		}
+		if bytes.Contains(window, pattern) {
+			return true, nil
+		}
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		keep = min(len(pattern)-1, len(window))
+		copy(buf, window[len(window)-keep:])
+	}
 }
 
 // markRewriting records, in the transaction of a batch that changes data, that

@@ -11,8 +11,9 @@ All notable changes to this project are documented in this file. The format is b
   credential one character at a time. Finding evidence snapshots frozen before the fix served it through the evidence
   API and tool, the `md-zip` export, and the detection agent's input. No in-tree client sends a proxy credential.
 - The first start of this build rewrites every affected `req_head` in the traffic store and rebuilds its index entry
-  in the same transaction, 256 rows per batch, before the proxy starts. If it rewrote anything, it then merges the
-  index with `secure_delete` on. The pass is idempotent, and an interrupted pass resumes at the next start. Until it finishes,
+  in the same transaction, 256 rows per batch, before the proxy starts. If it rewrote anything, or the index file still
+  holds the bytes of a deleted pre-fix `Proxy-Authorization` header, it then merges the index and compacts the file
+  (`VACUUM`), so the old heads are not left in free pages or unused page space. The pass is idempotent, and an interrupted pass resumes at the next start. Until it finishes,
   body search reports itself unavailable. `PRAGMA user_version` of `index.sqlite` records progress.
 - Finding evidence snapshots are not rewritten: their ID is the hash of their content, and restore re-checks it. Every
   reader filters the request head instead, through the same function the traffic store uses (`httphead`).

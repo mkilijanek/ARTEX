@@ -157,6 +157,8 @@ type Traffic struct {
 	// oracle on the old text, so body search stays unavailable. Writes to the
 	// index depend on fts alone.
 	ftsReady atomic.Bool
+	// remediated is closed once the #656 pass started by Open has returned.
+	remediated chan struct{}
 	// reaping tracks background reclamation of legacy trees and index space, so
 	// shutdown and tests can wait for it instead of racing it.
 	reaping sync.WaitGroup
@@ -212,15 +214,14 @@ func Open(dir, addr string) (*Traffic, error) {
 		db.Close()
 		return nil, err
 	}
-	// Runs before the proxy exists and before anything is served (#656). Every
-	// read path already filters stored heads, so the one thing a failure must
-	// hold back is full-text search: ftsReady stays false, body search reports
-	// itself unavailable, and the next start resumes the pass.
-	if stats, err := t.remediateStoredHeads(context.Background()); err != nil {
-		log.Printf("[traffic] removing hop-by-hop headers from stored request heads failed; full-text search stays disabled until it completes on a later start: %v", err)
-	} else if stats.Rewritten > 0 || stats.Reindexed > 0 {
-		log.Printf("[traffic] removed hop-by-hop headers from %d stored request heads and rebuilt %d full-text entries (#656)", stats.Rewritten, stats.Reindexed)
-	}
+	// The #656 pass. A small store is done here, before anything is served; a
+	// larger one is done in the background, so a large store does not hold
+	// startup and recording back (measured: about 18 minutes for 100k rows).
+	// Every read path already filters stored heads, so the one thing the pass
+	// must hold back is full-text search: ftsReady stays false until the index
+	// is clean, body search reports itself unavailable, and a pass that fails
+	// or is cut short by Close resumes at the next start.
+	t.startRemediation()
 
 	p, err := mproxy.NewProxy(&mproxy.Options{
 		Addr:        addr,

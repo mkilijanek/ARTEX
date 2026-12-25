@@ -86,6 +86,7 @@ func reopen(t *testing.T, tr *Traffic, dir string) *Traffic {
 	if err != nil {
 		t.Fatal(err)
 	}
+	<-fresh.remediated
 	t.Cleanup(func() { fresh.Close() })
 	return fresh
 }
