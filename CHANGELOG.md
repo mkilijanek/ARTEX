@@ -19,6 +19,9 @@ All notable changes to this project are documented in this file. The format is b
   the release step. Publishing jobs take the version from this job. `softprops/action-gh-release` has no option that
   forbids creating a missing tag: `resolve-tag` and the `v*m` tag ruleset guarantee it finds the existing one; it now
   also fails on an unmatched asset pattern.
+- Behaviour change for maintainers: a manual re-run must be dispatched from the tag itself
+  (`gh workflow run release.yml --ref vX.Y.Zm -f version=vX.Y.Zm`); a dispatch from `main` fails once `main` has
+  moved past the tag.
 
 ### Changed: a release publishes nothing unless the security audit of its commit passes (Refs #555)
 

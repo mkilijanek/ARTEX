@@ -3,7 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Fork release tag (vMAJOR.MINOR.PATCHm)
+        # Re-run only: the tag push already runs this workflow. The tag must exist and point to the dispatched commit,
+        # so dispatch from the tag itself: gh workflow run release.yml --ref vX.Y.Zm -f version=vX.Y.Zm
+        description: Existing fork release tag (vMAJOR.MINOR.PATCHm) on the dispatched commit; dispatch with --ref set to that tag
         required: true
         type: string
   push:
@@ -59,7 +61,7 @@ jobs:
           sha="$(awk -v r="refs/tags/$tag^{}" '$2 == r { print $1 }' <<< "$refs")"
           [ -n "$sha" ] || sha="$(awk -v r="refs/tags/$tag" '$2 == r { print $1 }' <<< "$refs")"
           [ -n "$sha" ] || { echo "::error::tag $tag does not exist on the remote; create it on the release commit first (docs/RELEASE-SIGNING.md)"; exit 1; }
-          [ "$sha" = "$GITHUB_SHA" ] || { echo "::error::tag $tag points to $sha, not to the commit this run builds ($GITHUB_SHA)"; exit 1; }
+          [ "$sha" = "$GITHUB_SHA" ] || { echo "::error::tag $tag points to $sha, not to the commit this run builds ($GITHUB_SHA); dispatch with --ref $tag"; exit 1; }
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "Publishing $tag from $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
 
