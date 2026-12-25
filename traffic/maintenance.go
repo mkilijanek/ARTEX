@@ -133,6 +133,10 @@ func (t *Traffic) Maintenance() MaintenanceStatus {
 		if v, ok, _ := getState(ctx, t.db, statePhysical); ok && v == StateNotNeeded {
 			st.PhysicalCleanup = StateNotNeeded
 		}
+		// The run is reported done once it has also recorded its outcome.
+		if t.compacting.Load() {
+			st.PhysicalCleanup = StateRunning
+		}
 	case mergePending:
 		st.LogicalSanitization, st.IndexSanitization, st.PhysicalCleanup = StateDone, StateDone, StatePending
 		st.PhysicalPendingReason = ms.pendingReason
