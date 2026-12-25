@@ -12,8 +12,8 @@ All notable changes to this project are documented in this file. The format is b
   every publication. The build jobs (`frontend`, `binaries`, `signal-test`) still run in parallel with it.
 - `scripts/security-audit.sh python` reads `ARTEX_AUDIT_CANDIDATE` (allowed in CI): an exception recorded for another
   release lapses; one recorded for the candidate before its tag exists is checked as if the tag were on HEAD; an
-  existing candidate tag must point to the audited commit; a malformed candidate is a scanner error. It can only lapse
-  an exception, never revive a lapsed one. `security-audit.yml` takes the same input on `workflow_dispatch`.
+  existing candidate tag must point to the audited commit; a malformed candidate is a scanner error. It never keeps
+  an exception recorded for another release alive. `security-audit.yml` takes the same input on `workflow_dispatch`.
 - Option A: `docs/RELEASE-SIGNING.md` gains a pre-tag checklist item: the audit must be green on the exact release
   candidate before the tag is created.
 

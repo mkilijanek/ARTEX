@@ -221,9 +221,11 @@ audit_python() {
 # ARTEX_AUDIT_TODAY (YYYY-MM-DD) and ARTEX_AUDIT_RELEASE replace today's date and the release tags (one tag, the
 # current release), for self-tests only; the summary says so.
 # ARTEX_AUDIT_CANDIDATE (vMAJOR.MINOR.PATCHm, allowed in CI; release.yml passes the tag it publishes) names the
-# release being cut from the audited commit, whose tag may not exist yet. It can only lapse an exception: one recorded
-# for another release lapses. An exception recorded for the candidate itself, before its tag exists, is checked as if
-# the tag were on HEAD (every other v*m tag must be an ancestor of HEAD). An existing candidate tag must point to HEAD.
+# release being cut from the audited commit, whose tag may not exist yet. An exception recorded for another release
+# lapses. An exception recorded for the candidate itself, before its tag exists, is checked as if the tag were on HEAD
+# (every other v*m tag must be an ancestor of HEAD): without the candidate that same entry is a scanner error (recorded
+# tag missing), so the candidate is the one input that makes it live, and only for that release's own commit.
+# An existing candidate tag must point to HEAD.
 check_exceptions() {
   local cfg=$1 today tags cand=${ARTEX_AUDIT_CANDIDATE:-}
   need python3 python
