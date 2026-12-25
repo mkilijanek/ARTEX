@@ -58,11 +58,15 @@ type TLSInfo struct {
 
 // HTTPInfo is the capped HTTP fingerprint (no bodies are kept).
 type HTTPInfo struct {
-	Status    int               `json:"status,omitempty"`
-	Title     string            `json:"title,omitempty"`
-	Server    string            `json:"server,omitempty"`
-	Headers   map[string]string `json:"headers,omitempty"`
-	Redirects []string          `json:"redirects,omitempty"`
+	// Status is the status of the final same-host hop after redirects (the meaning released with v0.8.9m).
+	Status int `json:"status,omitempty"`
+	// RequestedStatus is the status of the response to the requested URL itself (owner decision D1 on #386, 2026-12-25).
+	// Omitted when unknown; a reader that predates it refuses a document carrying it (strict reader).
+	RequestedStatus int               `json:"requested_status,omitempty"`
+	Title           string            `json:"title,omitempty"`
+	Server          string            `json:"server,omitempty"`
+	Headers         map[string]string `json:"headers,omitempty"`
+	Redirects       []string          `json:"redirects,omitempty"`
 }
 
 // Asset is one entry of assets.json. Host is a lower-case name or an IP

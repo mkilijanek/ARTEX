@@ -184,6 +184,10 @@ type asmRuntime struct {
 	apiDoc         *asm.APIDocBudget      // nil: asm.DefaultAPIDocBudget (declared-metadata discovery, asm_api_doc.go)
 	apiDocWaiting  func()                 // nil in production; tests learn that a pass waits for another's lock
 	candidates     *db.ASMCandidateLimits // nil: db.DefaultASMCandidateLimits (asm_candidates.go); tests lower the bounds
+	projectTx      asmProjectTxReader     // nil: asmProjectRunTx reads the finalize transaction (asm_projection.go)
+	// diffed, nil in production, sees the options of the diff a finalize or a recovery runs (asm_run.go, asm_salvage.go):
+	// tests learn which projection signals reach asm.Diff, whose output does not show every one of them.
+	diffed func(runID int64, opts asm.DiffOptions)
 
 	mu        sync.Mutex
 	limiters  map[int64]*asm.Limiter
@@ -1397,10 +1401,21 @@ func (s *Server) asmRecordAssetCall(ctx context.Context, host, source string, re
 		}
 		// Durable observation (#384): only the resolution of an owned host the guard allowed; a candidate is not stored.
 		if d.Allowed && d.Class == asm.ClassOwned {
-			obs, overflow := asmResolutionObservations(asmObsAsset(rec), d.Addrs)
+			// A family that does not fit one observation is stored truncated (owner decision D3-a on #386): the
+			// baseline's addresses of the host are kept first, so that the stored set does not change from run to run
+			// while the answer does not. The baseline is read only then; without one, address order alone decides.
+			preferred := func() map[netip.Addr]bool {
+				base, _, err := s.asmBaseline(ctx, ses)
+				if err != nil {
+					log.Printf("[asm] run=%d %s: baseline not readable for the address order: %v", ses.run.ID, d.Host, err)
+					return nil
+				}
+				return asmBaselineAddrs(base, rec.Key())
+			}
+			obs, omitted := asmResolutionObservations(asmObsAsset(rec), d.Addrs, [2]int{d.CutV4, d.CutV6}, preferred)
 			delta = asmAddDelta(delta, s.asmRecordObservations(ctx, ses, "asm_record_asset", now, obs))
-			if overflow > 0 {
-				delta = asmAddDelta(delta, asmCounters{asmObservationWriteFailures: overflow})
+			if omitted > 0 {
+				delta = asmAddDelta(delta, asmCounters{asmAddressesTruncated: omitted})
 			}
 		}
 		return res, detail + " ownership=" + d.Class.Ownership(), delta, nil
@@ -1601,6 +1616,10 @@ func asmSummary(ses *asmSession, status, stop string, now time.Time, hasBase boo
 	}
 	if c["filtered_hosts"] > 0 { // a complete run can become the baseline while these hosts were only partly scanned
 		fmt.Fprintf(&b, "- Filtered hosts (partial port scan): %d\n", c["filtered_hosts"])
+	}
+	if c[asmAddressesTruncated] > 0 { // owner decision D3-a on #386: stored truncated, not absent
+		fmt.Fprintf(&b, "- Resolved addresses truncated: %d left out of the stored resolutions (at most %d per address family are kept); not treated as absent\n",
+			c[asmAddressesTruncated], asmObsMaxAddrs)
 	}
 	asmSummaryCandidates(&b, c) // a truncated, unstorable or refused candidate record (ADR 0022 C7)
 	asmSummaryCoverage(&b, r)   // coverage version, coverage_missing and the unverified counts (#381)
