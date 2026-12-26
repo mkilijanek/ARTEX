@@ -76,11 +76,14 @@ func (t *Traffic) readEvidence(id string, consume func(EvidenceExchange) error) 
 		if err != nil {
 			return err
 		}
+		e.ReqHead = sanitizeRequestHead(e.ReqHead)
 		return consume(e)
 	}
 	if err != nil {
 		return err
 	}
+	// Rows recorded before #656 may still hold a proxy credential.
+	e.ReqHead = sanitizeRequestHead(e.ReqHead)
 	e.Request = bytes.NewReader(req)
 	e.Response = bytes.NewReader(resp)
 	if reqBlob.Valid && reqBlob.String != "" {

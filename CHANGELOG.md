@@ -24,6 +24,19 @@ All notable changes to this project are documented in this file. The format is b
   in `closed_ports`, with no certificate change to an empty value. ADR 0022 section 2.4 records this narrow TLS-only
   exception.
 
+### Security: the recording proxy no longer forwards or stores proxy credentials and hop-by-hop headers (Refs #656)
+
+- On plain HTTP (and inside intercepted HTTPS), the recording proxy forwarded the client's `Proxy-Authorization`,
+  `Proxy-Connection` and the other hop-by-hop headers (RFC 9110 §7.6.1, plus any named in `Connection`) to the target
+  and stored them in `req_head`. From there they reached the full-text index, the traffic UI, finding evidence and
+  archive exports. No in-tree client sends a proxy credential, so this was latent. It is fixed ahead of any
+  authenticated proxy design (#647).
+- These headers are now removed before forwarding, and a stored request head shows what the target received. A
+  WebSocket handshake keeps `Connection` and `Upgrade`. Browser-extension ingest and archive import are filtered too.
+  Heads stored before this change are filtered when the traffic UI, a new finding evidence snapshot or an archive
+  export reads them. Finding evidence snapshots and full-text index entries that already exist are not rewritten. End-to-end headers such as `Authorization` and `Cookie` are still
+  forwarded and recorded unchanged. Response heads are unchanged.
+
 ### Security: a host delete on Windows no longer selects a store directory through a path alias (Refs #558)
 
 - Host deletes map each host to a legacy directory under `<data>/traffic` and move it away:
