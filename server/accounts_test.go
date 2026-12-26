@@ -808,9 +808,9 @@ func TestStreamsEndWhenTheSessionsEnd(t *testing.T) {
 		t.Fatal("the stream did not end after endSessions")
 	}
 	// A missed notification is caught by the periodic re-check.
-	old := streamRecheckInterval
-	streamRecheckInterval = 20 * time.Millisecond
-	t.Cleanup(func() { streamRecheckInterval = old })
+	old := streamRecheckInterval.Load()
+	streamRecheckInterval.Store(int64(20 * time.Millisecond))
+	t.Cleanup(func() { streamRecheckInterval.Store(old) })
 	ctx2, stop2 := open()
 	defer stop2()
 	if _, _, err := g.s.m.pg.SetDisabled(context.Background(), 0, id, true); err != nil { // no registry call
@@ -825,7 +825,7 @@ func TestStreamsEndWhenTheSessionsEnd(t *testing.T) {
 	if _, _, err := g.s.m.pg.SetDisabled(context.Background(), 0, id, false); err != nil {
 		t.Fatal(err)
 	}
-	streamRecheckInterval = time.Hour
+	streamRecheckInterval.Store(int64(time.Hour))
 	_, tok2, _ := g.analystSession("quinn2")
 	p2, _ := g.s.authenticate(context.Background(), tok2)
 	r := httptest.NewRequest("GET", "/api/x", nil)
