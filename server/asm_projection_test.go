@@ -132,9 +132,27 @@ func asmObservationsOf(a asm.Asset, at time.Time) []db.ASMRunObservation {
 		out = append(out, ep(a.Ports[0].Port, "tls", f))
 	}
 	if a.HTTP != nil && len(a.Ports) > 0 {
-		out = append(out, ep(a.Ports[0].Port, "http", map[string]any{"status": float64(a.HTTP.Status)}))
+		// What asmHTTPObservation writes: the root status, the final same-host hop's and the redirects followed.
+		f := map[string]any{"status": float64(asmRootStatus(*a.HTTP)), "final_status": float64(a.HTTP.Status), "redirect_count": float64(0)}
+		if n := len(a.HTTP.Redirects); n > 1 {
+			f["redirect_count"] = float64(n - 1)
+		}
+		out = append(out, ep(a.Ports[0].Port, "http", f))
 	}
 	return out
+}
+
+// asmRootStatus is the status the http observation stores for h (asmHTTPObservation: the root response): the first hop
+// of a recorded chain ("status url", as asm_http_fingerprint writes it), else h.Status (a chain without statuses).
+func asmRootStatus(h asm.HTTPInfo) int {
+	if len(h.Redirects) > 0 {
+		if code, _, ok := strings.Cut(h.Redirects[0], " "); ok {
+			if n, err := strconv.Atoi(code); err == nil {
+				return n
+			}
+		}
+	}
+	return h.Status
 }
 
 // Legacy fixtures (every case of the legacy Diff golden file) round-trip semantically: the owned tcp inventory
