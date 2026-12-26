@@ -547,6 +547,16 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 		tc.scopeHash = sh
 	}
 
+	// A worker adopted by Recover after a runner or host restart may be stopped, and a
+	// scope change skips the fast path above. Start it here (a running worker answers
+	// 304); one that cannot be started is removed and recreated below in this call.
+	if tc.workerID != "" {
+		if err := b.startContainer(ctx, tc.workerID); err != nil {
+			b.removeContainer(ctx, tc.workerID)
+			tc.workerID = ""
+		}
+	}
+
 	// Create worker container strictly matching CONTRACT.md §4.
 	if tc.workerID == "" {
 		b.removeContainer(ctx, workerName)
