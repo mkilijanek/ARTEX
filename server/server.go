@@ -320,6 +320,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		m.interceptor.SetOnPending(s.offerApproval)
 		logSink.SetDB(ctx, m.pg) // restore last 100 log rows and enable async persistence
 	}
+	// Stage files of the run-files ZIP that a killed process left behind (#603); before any request is served.
+	s.sweepASMZipStageAtStart()
 	// precedence: persisted DB config > env.
 	if cfg, ok := s.loadLLMConfig(); ok {
 		if err := s.applyLLM(cfg); err != nil {
