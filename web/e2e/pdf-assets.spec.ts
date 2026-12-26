@@ -1,8 +1,8 @@
 import { type BrowserContext, expect, type Page, test } from "@playwright/test";
 
 import { createStaticServer } from "./static-server-lib.mjs";
-import type { AddressInfo } from "node:net";
 import { openAs } from "./support";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -14,7 +14,14 @@ import { pathToFileURL } from "node:url";
 
 // The Playwright runner loads specs as CommonJS and the gate is an ES module that uses import.meta, so it is imported
 // through a native dynamic import (the Function wrapper keeps the transpiler from rewriting it into require).
-type Classification = { active: boolean; notes: string[]; pdfJs: string[]; pdfFonts: string[]; reservedFonts: string[]; ordinaryWorkerJs: string[] };
+type Classification = {
+  active: boolean;
+  notes: string[];
+  pdfJs: string[];
+  pdfFonts: string[];
+  reservedFonts: string[];
+  ordinaryWorkerJs: string[];
+};
 type Gate = {
   classify: (model: unknown, cfg: unknown) => Classification;
   collectBuild: (out?: string, next?: string, marker?: string | null) => unknown;
@@ -127,11 +134,17 @@ test("PDF choice loads only attributed PDF assets", async ({ page }) => {
     const delta = new Set(served.filter((p) => !before.has(p)).map((p) => p.replace(/^\//, "")));
     const allowed = new Set([...real.pdfJs, ...real.pdfFonts, ...real.reservedFonts, ...real.ordinaryWorkerJs]);
     const assets = [...delta].filter((p) => /\.(?:js|mjs|cjs|ttf|otf|woff2?)$/.test(p));
-    expect(assets.filter((p) => !allowed.has(p)), "unclassified PDF-choice assets").toEqual([]);
+    expect(
+      assets.filter((p) => !allowed.has(p)),
+      "unclassified PDF-choice assets",
+    ).toEqual([]);
     for (const f of real.reservedFonts) expect(delta.has(f), `font ${f} requested`).toBe(true);
     expect(workers.length).toBe(1);
     expect(allowed.has(workers[0]), "worker bootstrap accounted for").toBe(true);
-    expect(real.pdfJs.some((f) => delta.has(f)), "attributed PDF JS actually requested").toBe(true);
+    expect(
+      real.pdfJs.some((f) => delta.has(f)),
+      "attributed PDF JS actually requested",
+    ).toBe(true);
   } finally {
     await new Promise<void>((ok) => server.close(() => ok()));
   }

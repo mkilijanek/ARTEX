@@ -18,14 +18,23 @@ export class PdfExportError extends Error {
 }
 
 // Both callers and the worker receiver use the same monotonic clock on the main thread.
-export function assertPdfDownloadCurrent({ startedAt, now = () => performance.now(), timeoutMs = PDF_DEADLINE_MS, signal, isCurrent = () => true }) {
-  if (signal?.aborted || !isCurrent()) throw new PdfExportError("The page changed while the PDF was being generated; nothing was downloaded.", "stale");
+export function assertPdfDownloadCurrent({
+  startedAt,
+  now = () => performance.now(),
+  timeoutMs = PDF_DEADLINE_MS,
+  signal,
+  isCurrent = () => true,
+}) {
+  if (signal?.aborted || !isCurrent())
+    throw new PdfExportError("The page changed while the PDF was being generated; nothing was downloaded.", "stale");
   if (now() - startedAt >= timeoutMs) throw new PdfExportError("The PDF export timed out.", "timeout");
 }
 
 function validPdfEnvelope(bytes) {
-  return String.fromCharCode(...bytes.subarray(0, 5)) === "%PDF-" &&
-    /%%EOF[\r\n\t ]*$/.test(String.fromCharCode(...bytes.subarray(-32)));
+  return (
+    String.fromCharCode(...bytes.subarray(0, 5)) === "%PDF-" &&
+    /%%EOF[\r\n\t ]*$/.test(String.fromCharCode(...bytes.subarray(-32)))
+  );
 }
 
 let running = false;
@@ -108,7 +117,10 @@ export function runPdfExport({
           !(bytes instanceof Uint8Array) ||
           bytes.byteLength === 0 ||
           bytes.byteLength > MAX_RESULT_BYTES ||
-          !Number.isInteger(m.pages) || m.pages < 1 || m.pages > MAX_PDF_PAGES || !validPdfEnvelope(bytes)
+          !Number.isInteger(m.pages) ||
+          m.pages < 1 ||
+          m.pages > MAX_PDF_PAGES ||
+          !validPdfEnvelope(bytes)
         ) {
           fail("The PDF generator returned an invalid result.", "invalid");
         } else {

@@ -61,8 +61,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
-import { useAssetsExport } from "@/lib/use-assets-export";
 import type { Asset, Company, CompanyScopeRule } from "@/lib/types";
+import { useAssetsExport } from "@/lib/use-assets-export";
 import { cn } from "@/lib/utils";
 
 const METHOD_COLOR: Record<string, string> = {
@@ -427,7 +427,8 @@ export default function AssetsPage() {
                   {companies.length === 0 && (
                     <TableRow>
                       <TableCell colSpan={4} className="py-10 text-center text-sm text-muted-foreground">
-                        No companies yet. Click "Add company" in the top-right corner and fill in the asset scope; the system will automatically claim matching assets.
+                        No companies yet. Click "Add company" in the top-right corner and fill in the asset scope; the
+                        system will automatically claim matching assets.
                       </TableCell>
                     </TableRow>
                   )}
@@ -760,8 +761,8 @@ export default function AssetsPage() {
           <AlertDialogHeader>
             <AlertDialogTitle>Confirm delete</AlertDialogTitle>
             <AlertDialogDescription>
-              This will permanently delete <span className="font-semibold tabular-nums">{deleteIds.length}</span>{" "}
-               asset records. This action cannot be undone.
+              This will permanently delete <span className="font-semibold tabular-nums">{deleteIds.length}</span> asset
+              records. This action cannot be undone.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -794,7 +795,10 @@ export default function AssetsPage() {
             <AlertDialogTitle>Delete company · {companyDeleteTarget?.name}</AlertDialogTitle>
             <AlertDialogDescription asChild>
               <div className="space-y-3">
-                <p>This will permanently delete the company and its asset scope configuration. This action cannot be undone.</p>
+                <p>
+                  This will permanently delete the company and its asset scope configuration. This action cannot be
+                  undone.
+                </p>
                 <label
                   htmlFor="delete-assets-opt"
                   className="flex cursor-pointer items-center gap-2.5 rounded-md border p-3 hover:bg-muted/50"
@@ -806,7 +810,9 @@ export default function AssetsPage() {
                   />
                   <span className="text-sm leading-snug">
                     Also delete all assets under this company
-                    <span className="block text-xs text-muted-foreground">Leave unchecked to keep the assets and only remove the ownership</span>
+                    <span className="block text-xs text-muted-foreground">
+                      Leave unchecked to keep the assets and only remove the ownership
+                    </span>
                   </span>
                 </label>
               </div>
@@ -1043,7 +1049,10 @@ function CompanyDialog({ onSaved }: { onSaved: () => void }) {
       <SheetContent className="w-full! max-w-none! gap-0 p-0 sm:w-[520px]! sm:max-w-[520px]!">
         <SheetHeader className="border-b p-6">
           <SheetTitle>Add company</SheetTitle>
-          <SheetDescription>Configure the company and its asset scope. Keywords only serve as agent hints and do not automatically assign assets.</SheetDescription>
+          <SheetDescription>
+            Configure the company and its asset scope. Keywords only serve as agent hints and do not automatically
+            assign assets.
+          </SheetDescription>
         </SheetHeader>
         <div className="flex-1 overflow-y-auto p-6">
           <FieldGroup>
@@ -1204,7 +1213,10 @@ function AppendScopeDialog({ company, onSaved }: { company: Company; onSaved: ()
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Append asset scope · {company.name}</DialogTitle>
-          <DialogDescription>New scopes are appended to the existing ones. ICP matches assets exactly; company keywords only serve as agent hints.</DialogDescription>
+          <DialogDescription>
+            New scopes are appended to the existing ones. ICP matches assets exactly; company keywords only serve as
+            agent hints.
+          </DialogDescription>
         </DialogHeader>
         <FieldGroup className="py-2">
           <ScopeTextEditor

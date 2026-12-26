@@ -84,7 +84,9 @@ export function RetestsTab({ taskId }: { taskId: string }) {
         <Card className="min-w-0">
           <CardHeader>
             <CardTitle>Select a vulnerability{data ? ` · ${data.total}` : ""}</CardTitle>
-            <CardDescription>View retest history for this task's vulnerabilities, or start a new retest.</CardDescription>
+            <CardDescription>
+              View retest history for this task's vulnerabilities, or start a new retest.
+            </CardDescription>
           </CardHeader>
           <CardContent className="flex max-h-[32rem] flex-col overflow-y-auto">
             {!loaded && !error ? <Skeleton className="h-24 w-full" /> : null}
@@ -110,7 +112,9 @@ export function RetestsTab({ taskId }: { taskId: string }) {
               <Empty>
                 <EmptyHeader>
                   <EmptyTitle>No vulnerabilities to retest</EmptyTitle>
-                  <EmptyDescription>Once this task discovers vulnerabilities, you can manually start a retest here.</EmptyDescription>
+                  <EmptyDescription>
+                    Once this task discovers vulnerabilities, you can manually start a retest here.
+                  </EmptyDescription>
                 </EmptyHeader>
               </Empty>
             ) : null}
@@ -147,7 +151,9 @@ export function RetestsTab({ taskId }: { taskId: string }) {
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <h2 className="min-w-0 flex-1 break-words font-medium">{findingLabel(selected)}</h2>
                 <Button asChild variant="ghost" size="sm">
-                  <Link href={`/function/findings/detail?id=${encodeURIComponent(String(selected.finding_id || selected.id))}`}>
+                  <Link
+                    href={`/function/findings/detail?id=${encodeURIComponent(String(selected.finding_id || selected.id))}`}
+                  >
                     Vulnerability details <ArrowUpRightIcon data-icon="inline-end" />
                   </Link>
                 </Button>

@@ -3,8 +3,16 @@
 // (npm run bench:bundle), because it needs web/out; its comparison logic is tested here.
 import { compare } from "../../scripts/bundle-size.mjs";
 import { FIXTURE_VERSION, fingerprint, makeDataset } from "./ux-bench/fixtures.mjs";
-import { expectedExportCsv, judge, JOURNEYS } from "./ux-bench/journeys.mjs";
-import { aggregate, buildReport, incompatibilities, quantile, SCHEMA, validateRaw, verifyReport } from "./ux-bench/metrics.mjs";
+import { expectedExportCsv, JOURNEYS, judge } from "./ux-bench/journeys.mjs";
+import {
+  aggregate,
+  buildReport,
+  incompatibilities,
+  quantile,
+  SCHEMA,
+  validateRaw,
+  verifyReport,
+} from "./ux-bench/metrics.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -37,7 +45,10 @@ const sample = (over = {}) => ({
 });
 
 test("fixtures are deterministic and pinned", () => {
-  assert.equal(fingerprint(makeDataset(42, "small")), "cae4594ceb16a94648fc138ed6555378510c59e92d42d12e71b4cf41fbab29be");
+  assert.equal(
+    fingerprint(makeDataset(42, "small")),
+    "cae4594ceb16a94648fc138ed6555378510c59e92d42d12e71b4cf41fbab29be",
+  );
   assert.equal(fingerprint(makeDataset(42, "small")), fingerprint(makeDataset(42, "small")));
   assert.notEqual(fingerprint(makeDataset(43, "small")), fingerprint(makeDataset(42, "small")));
 });
@@ -115,7 +126,11 @@ test("incompatible environments are detected", () => {
 });
 
 test("report recomputation matches, and a tampered report is rejected", () => {
-  const raw = { schema: SCHEMA, manifest: manifest(), samples: Array.from({ length: 25 }, (_, i) => sample({ run: i, durationMs: i + 1 })) };
+  const raw = {
+    schema: SCHEMA,
+    manifest: manifest(),
+    samples: Array.from({ length: 25 }, (_, i) => sample({ run: i, durationMs: i + 1 })),
+  };
   const report = buildReport(raw);
   assert.equal(report.aggregates["find-known-finding"].metrics.durationMs.p95, 24);
   assert.equal(verifyReport(report, raw), true);

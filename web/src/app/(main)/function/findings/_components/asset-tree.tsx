@@ -308,7 +308,8 @@ export function AssetTree({
       {truncated && (
         <p className="px-1 text-xs text-muted-foreground">
           Too many assets; the {(droppedKinds ?? []).map((k) => KIND_LABEL[k as FindingAssetKind] ?? k).join(" / ")}
-          levels are hidden (their counts still roll up into the parents). Narrow with the filters or the filter box to see the full hierarchy.
+          levels are hidden (their counts still roll up into the parents). Narrow with the filters or the filter box to
+          see the full hierarchy.
         </p>
       )}
     </div>

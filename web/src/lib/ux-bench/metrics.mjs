@@ -2,8 +2,31 @@
 // Unknown measurements are null and are never replaced by zero. Warmup samples are kept but never aggregated.
 export const SCHEMA = "ux-bench-raw/1";
 export const MIN_N_FOR_P95 = 20;
-export const MANIFEST_KEYS = ["sourceSha", "node", "os", "cpu", "ramBytes", "browser", "viewport", "role", "fixtureVersion", "seed", "size"];
-export const COMPARE_KEYS = ["node", "os", "cpu", "ramBytes", "browser", "viewport", "role", "fixtureVersion", "seed", "size"];
+export const MANIFEST_KEYS = [
+  "sourceSha",
+  "node",
+  "os",
+  "cpu",
+  "ramBytes",
+  "browser",
+  "viewport",
+  "role",
+  "fixtureVersion",
+  "seed",
+  "size",
+];
+export const COMPARE_KEYS = [
+  "node",
+  "os",
+  "cpu",
+  "ramBytes",
+  "browser",
+  "viewport",
+  "role",
+  "fixtureVersion",
+  "seed",
+  "size",
+];
 const METRICS = ["durationMs", "interactions", "requests", "payloadBytes", "heapBytes", "longTasks"];
 
 /** Nearest-rank quantile (p in (0,1]) of numbers; null for an empty list. */
@@ -18,13 +41,15 @@ export function quantile(values, p) {
 /** Throws on a malformed raw document; null metrics are allowed, absent keys are not. */
 export function validateRaw(raw) {
   if (!raw || raw.schema !== SCHEMA) throw new Error(`schema must be ${SCHEMA}`);
-  for (const k of MANIFEST_KEYS) if (!(k in (raw.manifest ?? {}))) throw new Error(`manifest.${k} is missing (use null when unknown)`);
+  for (const k of MANIFEST_KEYS)
+    if (!(k in (raw.manifest ?? {}))) throw new Error(`manifest.${k} is missing (use null when unknown)`);
   if (!Array.isArray(raw.samples)) throw new Error("samples must be an array");
   for (const [i, s] of raw.samples.entries()) {
     if (!s.journey) throw new Error(`sample ${i}: journey missing`);
     if (s.phase !== "warmup" && s.phase !== "measure") throw new Error(`sample ${i}: phase must be warmup or measure`);
     if (typeof s.ok !== "boolean") throw new Error(`sample ${i}: ok must be boolean`);
-    for (const m of METRICS) if (!(m in s)) throw new Error(`sample ${i}: metric ${m} is missing (use null when unknown)`);
+    for (const m of METRICS)
+      if (!(m in s)) throw new Error(`sample ${i}: metric ${m} is missing (use null when unknown)`);
   }
   return raw;
 }

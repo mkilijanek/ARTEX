@@ -27,9 +27,9 @@ import type {
   AgentTrigger,
   ArchiveBatchItem,
   Asset,
-  AssigneeOption,
   AssetInterceptRule,
   AssetInterceptRuleInput,
+  AssigneeOption,
   Audit,
   BatchCategoryItem,
   BatchControlItem,
@@ -307,13 +307,17 @@ const signalCall = <T>(method: string, path: string, body?: unknown) =>
 
 export const api = {
   // Backend application version (injected via ldflags at release, default "dev").
-  health: () => get<{
-    ok: boolean;
-    service: string;
-    version: string;
-    status?: "degraded";
-    disk?: { state: "ok" | "warn" | "critical"; paths: { path: string; total_bytes: number; free_bytes: number; free_pct: number; state: string }[] };
-  }>("/health"),
+  health: () =>
+    get<{
+      ok: boolean;
+      service: string;
+      version: string;
+      status?: "degraded";
+      disk?: {
+        state: "ok" | "warn" | "critical";
+        paths: { path: string; total_bytes: number; free_bytes: number; free_pct: number; state: string }[];
+      };
+    }>("/health"),
 
   // ---- auth ----
   authStatus: () => get<{ initialized: boolean }>("/auth/status"),
@@ -323,24 +327,30 @@ export const api = {
   initPassword: (password: string, setupToken: string) =>
     post<{ token: string }>("/auth/init", { password, setup_token: setupToken }),
   changePassword: (oldPassword: string, newPassword: string) =>
-    post<{ ok: boolean; token?: string }>("/auth/change-password", { old_password: oldPassword, new_password: newPassword }),
+    post<{ ok: boolean; token?: string }>("/auth/change-password", {
+      old_password: oldPassword,
+      new_password: newPassword,
+    }),
 
   // ---- accounts (administrator) ----
   users: () => get<UsersResponse>("/users"),
   createUser: (input: { username: string; display_name?: string; password?: string }) =>
     post<{ user: UserAccount; temporary_password?: string }>("/users", input),
   updateUser: (id: string, patchBody: { display_name?: string; disabled?: boolean }) =>
-    patch<{ user: UserAccount; sessions_ended: number; findings_unassigned?: number }>(`/users/${encodeURIComponent(id)}`, patchBody),
+    patch<{ user: UserAccount; sessions_ended: number; findings_unassigned?: number }>(
+      `/users/${encodeURIComponent(id)}`,
+      patchBody,
+    ),
   resetUserPassword: (id: string, password?: string) =>
     post<{ user: UserAccount; sessions_ended: number; temporary_password?: string }>(
       `/users/${encodeURIComponent(id)}/password`,
       password ? { password } : {},
     ),
-  deleteUser: (id: string) => del<{ ok: boolean; sessions_ended: number; findings_unassigned?: number }>(`/users/${encodeURIComponent(id)}`),
+  deleteUser: (id: string) =>
+    del<{ ok: boolean; sessions_ended: number; findings_unassigned?: number }>(`/users/${encodeURIComponent(id)}`),
 
   // ---- secret-free options for the Functions pages (any account) ----
-  optionsLlmProfiles: () =>
-    get<{ profiles: OptionLLMProfile[] }>("/options/llm-profiles").then((r) => arr(r.profiles)),
+  optionsLlmProfiles: () => get<{ profiles: OptionLLMProfile[] }>("/options/llm-profiles").then((r) => arr(r.profiles)),
   optionsAgents: () => get<{ agents: OptionAgent[] }>("/options/agents").then((r) => arr(r.agents)),
   optionsSummary: () => get<OptionsSummary>("/options/summary"),
   // The assignee picker: active accounts only, by display name; no user name or role.
@@ -860,8 +870,7 @@ export const api = {
   // The start answer is the run itself: 202 for a new run, 200 for the run that is already active.
   startFindingDetection: (id: string, notes: string) =>
     post<FindingDetection>(`/exploration/findings/${encodeURIComponent(id)}/detections`, { notes }),
-  stopFindingDetection: (runId: number) =>
-    post<{ stopped: boolean }>(`/exploration/detections/${runId}/stop`, {}),
+  stopFindingDetection: (runId: number) => post<{ stopped: boolean }>(`/exploration/detections/${runId}/stop`, {}),
   deepenFinding: (id: string, description: string) =>
     post<FindingDeepenResponse>(`/exploration/findings/${id}/deepen`, { description }),
   intents: (task?: string) => get<TaskNode[]>(`/exploration/intents${tq(task)}`).then(arr),
@@ -1148,8 +1157,7 @@ export const api = {
   // Channels are multi-instance resources (several bots of the same kind, each with its own
   // filter rules), so they form their own group instead of the flat settings key/value store.
   notifyMeta: () => get<NotificationMeta>(`/notify/meta`),
-  notifyChannels: () =>
-    get<{ channels: NotificationChannel[] }>(`/notify/channels`).then((r) => arr(r.channels)),
+  notifyChannels: () => get<{ channels: NotificationChannel[] }>(`/notify/channels`).then((r) => arr(r.channels)),
   notifyCreateChannel: (payload: {
     name: string;
     kind: string;
@@ -1213,13 +1221,11 @@ export const api = {
   // ---- Signal account (linked device for Signal notifications) ----
   signalAccount: () => signalCall<SignalAccountStatus>("GET", "/notify/signal/account"),
   // Answers 202 with the generation of the new link request.
-  signalStartLink: (payload: SignalLinkRequest) =>
-    signalCall<{ gen: number }>("POST", "/notify/signal/link", payload),
+  signalStartLink: (payload: SignalLinkRequest) => signalCall<{ gen: number }>("POST", "/notify/signal/link", payload),
   // The pending link code; the server answers 404 once it has expired or was cancelled.
   signalLinkURI: () => signalCall<SignalLinkURI>("GET", "/notify/signal/link"),
   signalCancelLink: () => signalCall<void>("DELETE", "/notify/signal/link"),
-  signalConfirm: (payload: SignalConfirmRequest) =>
-    signalCall<void>("POST", "/notify/signal/account/confirm", payload),
+  signalConfirm: (payload: SignalConfirmRequest) => signalCall<void>("POST", "/notify/signal/account/confirm", payload),
   signalUnlink: (payload: { password: string }) => signalCall<void>("POST", "/notify/signal/unlink", payload),
   signalGroups: () => signalCall<SignalGroups>("GET", "/notify/signal/groups"),
   signalRefreshGroups: () => signalCall<void>("POST", "/notify/signal/groups/refresh", {}),

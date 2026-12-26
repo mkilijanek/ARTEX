@@ -34,7 +34,9 @@ export function judge(journey, observed, ds) {
       return observed?.findingId === ds.oracle.knownFindingId ? { ok: true } : { ok: false, reason: "wrong finding" };
     case "triage-20": {
       const d = observed?.decisions ?? {};
-      const wrong = Object.entries(ds.oracle.triage).filter(([id, v]) => d[id] !== v).map(([id]) => id);
+      const wrong = Object.entries(ds.oracle.triage)
+        .filter(([id, v]) => d[id] !== v)
+        .map(([id]) => id);
       return wrong.length === 0 ? { ok: true } : { ok: false, reason: `${wrong.length} wrong or missing decisions` };
     }
     case "export-exact":
@@ -42,7 +44,9 @@ export function judge(journey, observed, ds) {
         ? { ok: true }
         : { ok: false, reason: "export differs from the exact expected content" };
     case "create-task-review-scope-no-start":
-      return observed?.taskState === "pending" ? { ok: true } : { ok: false, reason: "task was started or not created" };
+      return observed?.taskState === "pending"
+        ? { ok: true }
+        : { ok: false, reason: "task was started or not created" };
     default:
       // No data oracle exists yet for the UI-only journeys; they stay failed (never silently passed) until a browser
       // runner supplies a judged observation.

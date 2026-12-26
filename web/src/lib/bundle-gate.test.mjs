@@ -1,13 +1,13 @@
 // Pure tests for the scoped PDF export exception of the bundle budget (issue #288, owner decision on PR #312 for #311).
 // They run against hand-built build models: no browser, no build output needed.
 import {
-  PDF_APPROVED,
   classify,
   compare,
   compareWithException,
   deployableJsGzip,
   loadGroups,
   normalizeAsset,
+  PDF_APPROVED,
   validateException,
   validateRequests,
 } from "../../scripts/bundle-size.mjs";
@@ -15,12 +15,25 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 const BASE = { totalJsGzip: 1_000_000, totalCssGzip: 40_000, routeFirstLoadGzip: { "/a": 500_000, "/b": 600_000 } };
-const CFG = { schema: "ux-pdf-exception/1", version: 1, module: PDF_APPROVED.module, entryMarker: "artex-pdf-export-entry/v1", limits: { exclusiveJsGzip: 768000, fontsDiskBytes: 524288 } };
+const CFG = {
+  schema: "ux-pdf-exception/1",
+  version: 1,
+  module: PDF_APPROVED.module,
+  entryMarker: "artex-pdf-export-entry/v1",
+  limits: { exclusiveJsGzip: 768000, fontsDiskBytes: 524288 },
+};
 const p = (n) => `_next/static/chunks/${n}.js`;
 const font = (n) => `_next/static/media/${n}.ttf`;
 
 /** Ordinary JS fixed at `ordinary` gzip bytes; the PDF anchor + worker bootstrap sum to `pdf` gzip bytes; optional font. */
-function model({ ordinary = 1_000_000, pdf = 768_000, fontBytes = 0, eager = [], extraGroups = [], extraFiles = {} } = {}) {
+function model({
+  ordinary = 1_000_000,
+  pdf = 768_000,
+  fontBytes = 0,
+  eager = [],
+  extraGroups = [],
+  extraFiles = {},
+} = {}) {
   const files = {
     [p("main")]: { gzip: ordinary, raw: ordinary * 3, kind: "js" },
     [p("anchor")]: { gzip: pdf - 1000, raw: pdf * 3, kind: "js" },
@@ -74,7 +87,11 @@ test("an unclassified asset (not in any PDF load group) is ordinary", () => {
 
 test("growth of shared JS is rejected even if it sits in the PDF group", () => {
   // the worker chunk is also loaded by a non-PDF lazy group: shared, so ordinary
-  const m = model({ pdf: 700_000, extraGroups: [{ holder: p("main"), members: [p("worker"), p("other")] }], extraFiles: { [p("other")]: { gzip: 1, raw: 1, kind: "js" } } });
+  const m = model({
+    pdf: 700_000,
+    extraGroups: [{ holder: p("main"), members: [p("worker"), p("other")] }],
+    extraFiles: { [p("other")]: { gzip: 1, raw: 1, kind: "js" } },
+  });
   const c = classify(m, CFG);
   assert.equal(c.pdfJs.includes(p("worker")), false);
   const big = { ...m, files: { ...m.files, [p("worker")]: { gzip: 60_000, raw: 1, kind: "js" } } };
@@ -82,7 +99,13 @@ test("growth of shared JS is rejected even if it sits in the PDF group", () => {
 });
 
 test("a duplicated reference counts the asset once", () => {
-  const dup = model({ pdf: 700_000, extraGroups: [{ holder: p("main"), members: [p("anchor"), p("worker")] }, { holder: p("anchor"), members: [p("worker")] }] });
+  const dup = model({
+    pdf: 700_000,
+    extraGroups: [
+      { holder: p("main"), members: [p("anchor"), p("worker")] },
+      { holder: p("anchor"), members: [p("worker")] },
+    ],
+  });
   const single = model({ pdf: 700_000 });
   assert.equal(classify(dup, CFG).pdfJsGzip, classify(single, CFG).pdfJsGzip);
   assert.equal(deployableJsGzip(dup), deployableJsGzip(single));
@@ -97,16 +120,27 @@ test("a missing or new route fails with the exception active", () => {
   const c = classify(m, CFG);
   assert.equal(c.active, true);
   assert.equal(compareWithException(BASE, { ...cur(m), routeFirstLoadGzip: { "/a": 500_000 } }, c).length, 1);
-  assert.equal(compareWithException(BASE, { ...cur(m), routeFirstLoadGzip: { ...BASE.routeFirstLoadGzip, "/c": 1 } }, c).length, 1);
+  assert.equal(
+    compareWithException(BASE, { ...cur(m), routeFirstLoadGzip: { ...BASE.routeFirstLoadGzip, "/c": 1 } }, c).length,
+    1,
+  );
   assert.equal(compareWithException(BASE, { ...cur(m), totalCssGzip: 42_001 }, c).length, 1);
-  assert.equal(compareWithException(BASE, { ...cur(m), routeFirstLoadGzip: { "/a": 525_001, "/b": 600_000 } }, c).length, 1);
+  assert.equal(
+    compareWithException(BASE, { ...cur(m), routeFirstLoadGzip: { "/a": 525_001, "/b": 600_000 } }, c).length,
+    1,
+  );
 });
 
 test("PDF-only font limit is enforced on disk bytes", () => {
   assert.deepEqual(gate(model({ pdf: 700_000, fontBytes: 524_288 })), []);
   assert.match(gate(model({ pdf: 700_000, fontBytes: 524_289 })).join("\n"), /PDF-only fonts: 524289/);
   // a font also referenced by a stylesheet is not PDF-only and does not count toward the font cap
-  const m = model({ pdf: 700_000, fontBytes: 600_000, extraGroups: [{ holder: "_next/static/chunks/site.css", members: [font("pdf")] }], extraFiles: { "_next/static/chunks/site.css": { gzip: 1, raw: 1, kind: "css" } } });
+  const m = model({
+    pdf: 700_000,
+    fontBytes: 600_000,
+    extraGroups: [{ holder: "_next/static/chunks/site.css", members: [font("pdf")] }],
+    extraFiles: { "_next/static/chunks/site.css": { gzip: 1, raw: 1, kind: "css" } },
+  });
   assert.equal(classify(m, CFG).pdfFonts.length, 0);
 });
 
@@ -124,7 +158,11 @@ test("without an exception config the behaviour is the old one", () => {
 });
 
 test("an anchor chunk loaded by two unrelated holders is shared: nothing is excepted", () => {
-  const m = model({ pdf: 768_000, extraGroups: [{ holder: p("other-lazy"), members: [p("anchor"), p("sibling")] }], extraFiles: { [p("other-lazy")]: { gzip: 1, raw: 1, kind: "js" }, [p("sibling")]: { gzip: 1, raw: 1, kind: "js" } } });
+  const m = model({
+    pdf: 768_000,
+    extraGroups: [{ holder: p("other-lazy"), members: [p("anchor"), p("sibling")] }],
+    extraFiles: { [p("other-lazy")]: { gzip: 1, raw: 1, kind: "js" }, [p("sibling")]: { gzip: 1, raw: 1, kind: "js" } },
+  });
   const c = classify(m, CFG);
   assert.equal(c.active, false);
   assert.match(c.notes.join(), /2 chunks outside the PDF set/);
@@ -132,12 +170,26 @@ test("an anchor chunk loaded by two unrelated holders is shared: nothing is exce
 });
 
 test("a font referenced only by a non-PDF lazy chunk still counts toward the font cap", () => {
-  const m = model({ pdf: 700_000, extraGroups: [{ holder: p("lazy-other"), members: [font("stray")] }], extraFiles: { [p("lazy-other")]: { gzip: 1, raw: 1, kind: "js" }, [font("stray")]: { gzip: 1, raw: 524_289, kind: "font" } } });
+  const m = model({
+    pdf: 700_000,
+    extraGroups: [{ holder: p("lazy-other"), members: [font("stray")] }],
+    extraFiles: {
+      [p("lazy-other")]: { gzip: 1, raw: 1, kind: "js" },
+      [font("stray")]: { gzip: 1, raw: 524_289, kind: "font" },
+    },
+  });
   const c = classify(m, CFG);
   assert.deepEqual(c.unattributedFonts, [font("stray")]);
   assert.match(gate(m).join("\n"), /PDF-only fonts: 524289/);
   // site fonts referenced from a stylesheet or eager do not count
-  const site = model({ pdf: 700_000, extraGroups: [{ holder: "_next/static/chunks/site.css", members: [font("site")] }], extraFiles: { "_next/static/chunks/site.css": { gzip: 1, raw: 1, kind: "css" }, [font("site")]: { gzip: 1, raw: 900_000, kind: "font" } } });
+  const site = model({
+    pdf: 700_000,
+    extraGroups: [{ holder: "_next/static/chunks/site.css", members: [font("site")] }],
+    extraFiles: {
+      "_next/static/chunks/site.css": { gzip: 1, raw: 1, kind: "css" },
+      [font("site")]: { gzip: 1, raw: 900_000, kind: "font" },
+    },
+  });
   assert.deepEqual(gate(site), []);
 });
 
@@ -162,8 +214,10 @@ test("malformed string arrays do not create an attributed load group", () => {
   const malformed = '[""' + ' ""'.repeat(20000) + ' "' + p("anchor") + '"';
   const groups = loadGroups(p("main"), malformed, known);
   assert.deepEqual(groups, [{ holder: p("main"), members: [p("anchor")] }]);
-  assert.deepEqual(loadGroups(p("main"), '["'+p("anchor")+'" "'+p("worker")+'"]', known),
-    [{ holder: p("main"), members: [p("anchor")] }, { holder: p("main"), members: [p("worker")] }]);
+  assert.deepEqual(loadGroups(p("main"), '["' + p("anchor") + '" "' + p("worker") + '"]', known), [
+    { holder: p("main"), members: [p("anchor")] },
+    { holder: p("main"), members: [p("worker")] },
+  ]);
 });
 
 test("reserved local PDF fonts count and cannot be requested during ordinary navigation", () => {
@@ -172,8 +226,10 @@ test("reserved local PDF fonts count and cannot be requested during ordinary nav
   const c = classify(m, CFG);
   assert.deepEqual(c.reservedFonts, [path]);
   assert.match(gate(m).join("\n"), /PDF-only fonts: 524289/);
-  assert.equal(validateRequests(c, ["/"+path]).length, 1);
-  assert.deepEqual(loadGroups(p("anchor"), 'fetch("/'+path+'")', new Set([path])), [{ holder: p("anchor"), members: [path] }]);
+  assert.equal(validateRequests(c, ["/" + path]).length, 1);
+  assert.deepEqual(loadGroups(p("anchor"), 'fetch("/' + path + '")', new Set([path])), [
+    { holder: p("anchor"), members: [path] },
+  ]);
 });
 
 test("shared worker siblings stay ordinary and are reported separately", () => {

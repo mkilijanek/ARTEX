@@ -115,7 +115,8 @@ export function findingReportFilename(finding, format) {
   const prefix = `[${severity.toUpperCase()}] finding-${id} - `;
   const suffix = `.${ext}`;
   // Reserve the longest supported extension for both formats: their base names must agree even at the limit.
-  const budget = MAX_FILENAME_BYTES - utf8Length(prefix) - Math.max(...FINDING_REPORT_FORMATS.map((ext) => utf8Length("." + ext)));
+  const budget =
+    MAX_FILENAME_BYTES - utf8Length(prefix) - Math.max(...FINDING_REPORT_FORMATS.map((ext) => utf8Length("." + ext)));
   let title = truncateToBytes(sanitizeTitle(findingDisplayTitle(finding ?? {})), budget);
   title = trimEnds(title);
   if (title === "") title = FALLBACK_TITLE;

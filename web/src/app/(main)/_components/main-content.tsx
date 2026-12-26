@@ -11,8 +11,8 @@ import { NotAllowed } from "@/components/not-allowed";
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { useCurrentUser } from "@/hooks/use-current-user";
-import { api } from "@/lib/api";
 import { canViewPath } from "@/lib/access";
+import { api } from "@/lib/api";
 import {
   displayedIsolation,
   ISOLATION_POLL_MS,
