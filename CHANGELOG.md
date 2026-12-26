@@ -24,6 +24,21 @@ All notable changes to this project are documented in this file. The format is b
   in `closed_ports`, with no certificate change to an empty value. ADR 0022 section 2.4 records this narrow TLS-only
   exception.
 
+### Security: the recording-proxy checks recognise IPv4-mapped loopback (Closes #668)
+
+- A detection run refuses an LLM profile, and the detection validator refuses an egress proxy, when the proxy is
+  the traffic recording proxy. Both checks compared a fixed list of host spellings (`127.0.0.1`, `localhost`, `::1`,
+  `0.0.0.0`, `::`), so `http://[::ffff:127.0.0.1]:8788`, `[::ffff:7f00:1]`, `[::ffff:0.0.0.0]`, `127.0.0.2` or
+  `0:0:0:0:0:0:0:1` reached the recording proxy's listener and were accepted.
+- Both checks now use one helper (`localaddr`): every loopback address of IPv4, IPv6 and their IPv4-mapped forms,
+  the unspecified addresses, `localhost` in any case with or without a trailing dot, and the empty host are one
+  local host; an IPv6 zone is ignored. Non-local hosts are compared in canonical form (`::ffff:10.0.0.5` is
+  `10.0.0.5`), and a port as the number dialled (`08788` is `8788`). The server check also reads the profile proxy as
+  `net/url` does, as the LLM client does, and refuses when either reading matches.
+- The legacy `inet_aton` spellings (`127.1`, `0x7f000001`, `2130706433`) are host names, not addresses, as they are
+  to Go's dialer (the shipped build is `CGO_ENABLED=0`): they are not treated as loopback. The checks only ever
+  refuse more than before; nothing that was refused is accepted.
+
 ### Security: a host delete on Windows no longer selects a store directory through a path alias (Refs #558)
 
 - Host deletes map each host to a legacy directory under `<data>/traffic` and move it away:

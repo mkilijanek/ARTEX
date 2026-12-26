@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mkilijanek/artex/localaddr"
 )
 
 // Environment variables. All of them are read once at startup (ConfigFromEnv) and removed from the process
@@ -151,7 +153,8 @@ func LoadCredentialsFile(path string) (Credentials, error) {
 }
 
 // isRecordingProxy reports whether the proxy URL points at the recording proxy's listen address. An address that
-// names only a port (":8788") matches that port on any loopback or wildcard host.
+// names only a port (":8788") matches that port on any local host: IPv4, IPv6 and IPv4-mapped loopback, the
+// unspecified addresses and localhost are one host (see localaddr), and a port is compared as a number.
 func isRecordingProxy(proxyURL, recording string) bool {
 	if recording == "" {
 		return false
@@ -165,15 +168,8 @@ func isRecordingProxy(proxyURL, recording string) bool {
 		return false
 	}
 	rh, rp, err := net.SplitHostPort(recording)
-	if err != nil || pp != rp {
+	if err != nil || localaddr.NormalizePort(pp) != localaddr.NormalizePort(rp) {
 		return false
 	}
-	local := func(h string) bool {
-		switch strings.ToLower(h) {
-		case "", "localhost", "127.0.0.1", "::1", "0.0.0.0", "::":
-			return true
-		}
-		return false
-	}
-	return strings.EqualFold(ph, rh) || (local(ph) && local(rh))
+	return localaddr.SameHost(ph, rh)
 }
