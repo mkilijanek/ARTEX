@@ -105,6 +105,7 @@ test("hostile titles cannot add a path, a reserved character or a control charac
       assert.ok(out.endsWith(`.${ext}`), out);
       assert.doesNotMatch(
         out,
+        // biome-ignore lint/suspicious/noControlCharactersInRegex: the test asserts that control characters are absent
         /[/\\<>:"|?*\u0000-\u001f\u007f-\u009f\u{202a}-\u{202e}\u{2028}\u{2029}]/u,
         JSON.stringify(out),
       );

@@ -2,13 +2,7 @@
 
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
-import {
-  type ChatTransportKind,
-  canApproveFrom,
-  parseIDs,
-  shortUUID,
-  toggleApprovalChat,
-} from "@/lib/chat-bridge";
+import { type ChatTransportKind, canApproveFrom, parseIDs, shortUUID, toggleApprovalChat } from "@/lib/chat-bridge";
 import type { ChatBridge } from "@/lib/types";
 
 // Remote approvals (ADR 0017, S6): which allowed direct chats receive a pending approval and may decide it, and whether
@@ -69,12 +63,7 @@ export function ApprovalSettings({
       )}
       <div className="grid gap-2">
         <div className="flex items-center gap-3">
-          <Switch
-            id={`cb-${kind}-excerpt`}
-            checked={excerpt}
-            disabled={disabled}
-            onCheckedChange={onExcerpt}
-          />
+          <Switch id={`cb-${kind}-excerpt`} checked={excerpt} disabled={disabled} onCheckedChange={onExcerpt} />
           <Label htmlFor={`cb-${kind}-excerpt`}>Include an excerpt of the tool input</Label>
         </div>
         <p className="text-muted-foreground text-xs">
@@ -93,9 +82,7 @@ export function ApprovalSettings({
       {notes.length > 0 && (
         <ul className="grid gap-1 text-xs text-amber-600 dark:text-amber-400">
           {notes.map((n) => (
-            <li key={`${n.at}-${n.chat}-${n.reason}`}>
-              {`${new Date(n.at).toLocaleString()} ${n.chat}: ${n.reason}`}
-            </li>
+            <li key={`${n.at}-${n.chat}-${n.reason}`}>{`${new Date(n.at).toLocaleString()} ${n.chat}: ${n.reason}`}</li>
           ))}
         </ul>
       )}

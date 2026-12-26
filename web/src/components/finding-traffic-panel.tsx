@@ -109,7 +109,10 @@ export function FindingTrafficPanel({
               <Badge variant="outline">Inherited evidence · read-only</Badge>
             )}
           </div>
-          <CardDescription>Requests and responses organized in reproduction order. Bound evidence is kept even after raw traffic is purged.</CardDescription>
+          <CardDescription>
+            Requests and responses organized in reproduction order. Bound evidence is kept even after raw traffic is
+            purged.
+          </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
           {error ? (
@@ -128,7 +131,9 @@ export function FindingTrafficPanel({
             <Empty>
               <EmptyHeader>
                 <EmptyTitle>No linked traffic</EmptyTitle>
-                <EmptyDescription>Link baseline, vulnerability proof, and supplementary verification requests.</EmptyDescription>
+                <EmptyDescription>
+                  Link baseline, vulnerability proof, and supplementary verification requests.
+                </EmptyDescription>
               </EmptyHeader>
             </Empty>
           ) : (
@@ -237,7 +242,9 @@ export function FindingTrafficPanel({
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Edit traffic evidence</DialogTitle>
-            <DialogDescription>Explain how this set of requests/responses supports the vulnerability conclusion.</DialogDescription>
+            <DialogDescription>
+              Explain how this set of requests/responses supports the vulnerability conclusion.
+            </DialogDescription>
           </DialogHeader>
           <FieldGroup>
             <Field>

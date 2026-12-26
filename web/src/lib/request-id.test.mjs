@@ -20,7 +20,10 @@ function withEnv({ uuid }, fn) {
 
 test("secure context: uses crypto.randomUUID and never Math.random", () => {
   withEnv({ uuid: true }, () => {
-    assert.match(newRequestId("worker-message"), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.match(
+      newRequestId("worker-message"),
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
   });
 });
 

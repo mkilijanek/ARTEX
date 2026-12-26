@@ -1,6 +1,3 @@
-import assert from "node:assert/strict";
-import test from "node:test";
-
 import { assetExportRecord, assetsCsv, assetsJson } from "./assets-export.ts";
 import { coverageCsv, coverageJson } from "./coverage-export.ts";
 import {
@@ -12,6 +9,8 @@ import {
   exportFileName,
   fetchAllPages,
 } from "./data-export.ts";
+import assert from "node:assert/strict";
+import test from "node:test";
 
 test("csvField quotes commas, quotes and newlines per RFC 4180", () => {
   assert.equal(csvField("plain"), "plain");
@@ -50,7 +49,10 @@ test("exportFileName is date stamped and sanitised", () => {
 });
 
 test("escapeXml escapes markup and drops control characters", () => {
-  assert.equal(escapeXml('<script>alert("x")&\'</script>'), "&lt;script&gt;alert(&quot;x&quot;)&amp;&#39;&lt;/script&gt;");
+  assert.equal(
+    escapeXml('<script>alert("x")&\'</script>'),
+    "&lt;script&gt;alert(&quot;x&quot;)&amp;&#39;&lt;/script&gt;",
+  );
   assert.equal(escapeXml("a\u0000b\u0008c"), "abc");
 });
 
@@ -84,7 +86,15 @@ test("buildGraphSvg handles an empty graph", () => {
 
 const nodes = [
   { key: "c1", kind: "company", label: "=Evil, Inc", tested: false, in_scope: true, company_id: 1 },
-  { key: "d1", kind: "root_domain", label: "example.com", tested: true, in_scope: true, asset_id: 7, domain: "example.com" },
+  {
+    key: "d1",
+    kind: "root_domain",
+    label: "example.com",
+    tested: true,
+    in_scope: true,
+    asset_id: 7,
+    domain: "example.com",
+  },
 ];
 const edges = [{ src: "d1", dst: "c1" }];
 
@@ -150,7 +160,11 @@ test("fetchAllPages walks all pages and reports progress", async () => {
   );
   assert.equal(res.rows.length, 450);
   assert.equal(res.truncated, false);
-  assert.deepEqual(calls, [[200, 0], [200, 200], [200, 400]]);
+  assert.deepEqual(calls, [
+    [200, 0],
+    [200, 200],
+    [200, 400],
+  ]);
   assert.deepEqual(progress.at(-1), [450, 450]);
 });
 

@@ -396,7 +396,9 @@ export default function TrafficPage() {
                         {hostCountSortDirection === "desc" ? <ArrowDownWideNarrowIcon /> : <ArrowUpNarrowWideIcon />}
                       </Button>
                     </TooltipTrigger>
-                    <TooltipContent>By packet count, {hostCountSortDirection === "desc" ? "descending" : "ascending"}</TooltipContent>
+                    <TooltipContent>
+                      By packet count, {hostCountSortDirection === "desc" ? "descending" : "ascending"}
+                    </TooltipContent>
                   </Tooltip>
                 )}
                 {hosts.length > 0 && (
@@ -784,17 +786,21 @@ export default function TrafficPage() {
             <AlertDialogDescription>
               {deleteMode === "all" && (
                 <>
-                  This will permanently delete all <span className="font-semibold tabular-nums">{traffic?.count ?? 0}</span>{" "}
-                  traffic records (including raw requests/responses), ignoring the current filters. This action cannot be undone. Traffic evidence already bound to findings lives in a separate evidence store and is unaffected.
+                  This will permanently delete all{" "}
+                  <span className="font-semibold tabular-nums">{traffic?.count ?? 0}</span> traffic records (including
+                  raw requests/responses), ignoring the current filters. This action cannot be undone. Traffic evidence
+                  already bound to findings lives in a separate evidence store and is unaffected.
                   <br />
                   <span className="text-muted-foreground">
-                    Purging also compacts storage, returning the index's disk space to the system; traffic recording pauses briefly during this time.
+                    Purging also compacts storage, returning the index's disk space to the system; traffic recording
+                    pauses briefly during this time.
                   </span>
                 </>
               )}
               {deleteMode === "selected" && (
                 <>
-                  This will permanently delete all traffic records for <span className="font-semibold tabular-nums">{selectedHosts.length}</span> targets (
+                  This will permanently delete all traffic records for{" "}
+                  <span className="font-semibold tabular-nums">{selectedHosts.length}</span> targets (
                   <span className="font-mono">
                     {selectedHosts.slice(0, 3).join(", ")}
                     {selectedHosts.length > 3 ? "…" : ""}
@@ -804,8 +810,9 @@ export default function TrafficPage() {
               )}
               {deleteMode === "filter" && (
                 <>
-                  This will permanently delete all traffic records for hosts containing <span className="font-mono font-semibold">{hostQ}</span>{" "}
-                  (including raw requests/responses). This action cannot be undone.
+                  This will permanently delete all traffic records for hosts containing{" "}
+                  <span className="font-mono font-semibold">{hostQ}</span> (including raw requests/responses). This
+                  action cannot be undone.
                 </>
               )}
             </AlertDialogDescription>

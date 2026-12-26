@@ -45,7 +45,8 @@ export async function exportFindingReport(
   const fileName: string = findingReportFilename(snapshot, format);
   if (format === "md") {
     // The original Markdown, UTF-8, no re-formatting, no BOM, no added header.
-    if (context.signal?.aborted || context.isCurrent?.() === false) throw new Error("The page changed; nothing was downloaded.");
+    if (context.signal?.aborted || context.isCurrent?.() === false)
+      throw new Error("The page changed; nothing was downloaded.");
     downloadText(snapshot.report, fileName, MIME.md);
     return fileName;
   }

@@ -23,7 +23,9 @@ export function FindingLineageView({ findingId }: { findingId: string }) {
         setNodes(g.nodes ?? []);
         setEdges(g.edges ?? []);
       })
-      .catch(() => {})
+      .catch(() => {
+        /* best effort: keep the current state */
+      })
       .finally(() => {
         if (alive) setLoaded(true);
       });
@@ -41,11 +43,6 @@ export function FindingLineageView({ findingId }: { findingId: string }) {
   }
 
   return (
-    <ExplorationGraph
-      nodes={nodes}
-      edges={edges}
-      className="h-[68vh]"
-      emptyHint={loaded ? "No lineage" : "Loading…"}
-    />
+    <ExplorationGraph nodes={nodes} edges={edges} className="h-[68vh]" emptyHint={loaded ? "No lineage" : "Loading…"} />
   );
 }

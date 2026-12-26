@@ -242,7 +242,9 @@ export default function UsersPage() {
         }
       } else if (pending.kind === "disable") {
         const r = await api.updateUser(pending.user.id, { disabled: true });
-        toast.success(`${pending.user.username} disabled; ${r.sessions_ended} open stream(s) closed${unassignedNote(r.findings_unassigned)}`);
+        toast.success(
+          `${pending.user.username} disabled; ${r.sessions_ended} open stream(s) closed${unassignedNote(r.findings_unassigned)}`,
+        );
       } else {
         const r = await api.deleteUser(pending.user.id);
         toast.success(`${pending.user.username} deleted${unassignedNote(r.findings_unassigned)}`);

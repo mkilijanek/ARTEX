@@ -1,32 +1,17 @@
 "use client";
 
 import * as React from "react";
-import type { Graph as G6Graph } from "@antv/g6";
-import {
-  AppWindow,
-  Building2,
-  Globe,
-  Link2,
-  type LucideIcon,
-  Radio,
-  RefreshCw,
-  Server,
-  Waypoints,
-} from "lucide-react";
 
+import type { Graph as G6Graph } from "@antv/g6";
+import { AppWindow, Building2, Globe, Link2, type LucideIcon, Radio, RefreshCw, Server, Waypoints } from "lucide-react";
+import { toast } from "sonner";
+
+import { ExportMenu } from "@/components/export-menu";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import {
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
-} from "@/components/ui/sheet";
-import { ExportMenu } from "@/components/export-menu";
-import { toast } from "sonner";
-
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
 import { coverageCsv, coverageJson } from "@/lib/coverage-export";
 import { buildGraphSvg, downloadText, exportFileName, MIME, type SvgNode } from "@/lib/data-export";
@@ -204,6 +189,7 @@ function graphLabel(n: CoverageGraphNode): string {
     if (n.port) parts.push(`:${n.port}`);
     if (n.page_title) parts.push(n.page_title);
     if (n.status_code) parts.push(String(n.status_code));
+    // biome-ignore lint/nursery/useNullishCoalescing: an empty domain or ip must fall through to the next value
     return parts.length ? parts.join(" · ") : n.domain || n.ip || n.label;
   }
   if (n.kind === "endpoint" && n.url) {
@@ -336,7 +322,9 @@ function AssetSheet({
           <>
             <SheetHeader className="border-b p-4">
               <div className="flex items-center gap-2.5 pr-8">
-                <span className={cn("flex size-8 shrink-0 items-center justify-center rounded-lg shadow-sm", meta.iconBg)}>
+                <span
+                  className={cn("flex size-8 shrink-0 items-center justify-center rounded-lg shadow-sm", meta.iconBg)}
+                >
                   <Icon className="size-4 text-white" />
                 </span>
                 <div className="min-w-0">
@@ -421,7 +409,9 @@ function FoldSheet({
               <SheetTitle className="text-base">
                 Hidden {meta.label} ({fold.hidden.length})
               </SheetTitle>
-              <p className="text-muted-foreground text-xs">Tested items are shown first. Click "Show more" to pull the next batch into the graph.</p>
+              <p className="text-muted-foreground text-xs">
+                Tested items are shown first. Click "Show more" to pull the next batch into the graph.
+              </p>
             </SheetHeader>
             <ScrollArea className="min-h-0 flex-1">
               <div className="flex flex-col gap-1 p-3">
@@ -511,7 +501,10 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
   // Structure signature: rebuild the graph and re-run layout only when the visible node/edge set changes, to avoid needless jitter.
   const sig = React.useMemo(
     () =>
-      `${renderNodes.map((n) => `${n.key}:${n.fold ? "f" : n.node.tested ? "t" : "u"}`).sort().join(",")}|${renderEdges.length}`,
+      `${renderNodes
+        .map((n) => `${n.key}:${n.fold ? "f" : n.node.tested ? "t" : "u"}`)
+        .sort()
+        .join(",")}|${renderEdges.length}`,
     [renderNodes, renderEdges],
   );
 
@@ -661,7 +654,11 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
             label: n.lbl,
           });
         }
-        downloadText(buildGraphSvg(svgNodes, gDataRef.current.edges, { title: `Task ${taskId} asset coverage` }), name("svg"), MIME.svg);
+        downloadText(
+          buildGraphSvg(svgNodes, gDataRef.current.edges, { title: `Task ${taskId} asset coverage` }),
+          name("svg"),
+          MIME.svg,
+        );
       }
     } catch (reason) {
       toast.error(`Export failed: ${String((reason as Error)?.message ?? reason)}`);
@@ -691,7 +688,9 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
               )}
             </span>
           ) : (
-            <span className="text-muted-foreground">{loading ? "Loading…" : "No in-scope assets yet (anchor the task scope first)"}</span>
+            <span className="text-muted-foreground">
+              {loading ? "Loading…" : "No in-scope assets yet (anchor the task scope first)"}
+            </span>
           )}
           <div className="flex items-center gap-1">
             <ExportMenu

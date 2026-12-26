@@ -1,4 +1,14 @@
-import { addAllowedID, canApproveFrom, pruneApprovalChats, toggleApprovalChat, initialTransport, invalidSignalIDs, isSignalUUID, parseIDs, shortUUID } from "./chat-bridge.ts";
+import {
+  addAllowedID,
+  canApproveFrom,
+  initialTransport,
+  invalidSignalIDs,
+  isSignalUUID,
+  parseIDs,
+  pruneApprovalChats,
+  shortUUID,
+  toggleApprovalChat,
+} from "./chat-bridge.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 

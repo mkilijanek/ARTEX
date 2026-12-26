@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 
 import { CopyButton } from "@/components/copy-button";
+import { DetectionBadge } from "@/components/detection-badge";
 import { Markdown } from "@/components/markdown";
 import { StatusBadge } from "@/components/status-badge";
 import {
@@ -37,7 +38,6 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { DetectionBadge } from "@/components/detection-badge";
 import { statusMeta } from "@/lib/status";
 import type { ActiveFindingDetection, ActiveFindingRetest, Finding, FindingStatus, Severity } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -322,13 +322,23 @@ export function FindingsTable({
                       </Button>
                     ) : null}
                     {!retest && f.finding_id && !f.inherited ? (
-                      <Button size="sm" variant="ghost" onClick={() => onRetest(f)} title="Retest this vulnerability in a separate conversation">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => onRetest(f)}
+                        title="Retest this vulnerability in a separate conversation"
+                      >
                         <RotateCcwIcon data-icon="inline-start" />
                         Retest
                       </Button>
                     ) : null}
                     {detectionEnabled && !detection && f.finding_id && !f.inherited && onDetect ? (
-                      <Button size="sm" variant="ghost" onClick={() => onDetect(f)} title="Generate detection rules for this vulnerability">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => onDetect(f)}
+                        title="Generate detection rules for this vulnerability"
+                      >
                         <ShieldCheckIcon data-icon="inline-start" />
                         Detect
                       </Button>
@@ -359,7 +369,8 @@ export function FindingsTable({
                               <span className="break-all">
                                 {f.name || f.vulnclass || f.summary || `#${f.finding_id}`}
                               </span>
-                              " will be permanently deleted and removed from the findings list, the task findings tab, and the exploration graph. This action cannot be undone.
+                              " will be permanently deleted and removed from the findings list, the task findings tab,
+                              and the exploration graph. This action cannot be undone.
                             </AlertDialogDescription>
                           </AlertDialogHeader>
                           <AlertDialogFooter>
@@ -376,7 +387,10 @@ export function FindingsTable({
                 <TableRow className="hover:bg-transparent">
                   {/* whitespace-normal overrides TableCell's default nowrap, otherwise the expanded area's text
                       is forced onto one line and overflows the cell. */}
-                  <TableCell colSpan={COLUMN_COUNT + (detectionEnabled ? 1 : 0)} className="bg-muted/30 whitespace-normal">
+                  <TableCell
+                    colSpan={COLUMN_COUNT + (detectionEnabled ? 1 : 0)}
+                    className="bg-muted/30 whitespace-normal"
+                  >
                     <div className="flex flex-col gap-2 px-2 py-1">
                       {/* Inline edit: name/category/severity, editable and savable (standalone finding rows only). */}
                       {f.finding_id && edit && (
@@ -490,7 +504,10 @@ export function FindingsTable({
         })}
         {items.length === 0 && (
           <TableRow>
-            <TableCell colSpan={COLUMN_COUNT + (detectionEnabled ? 1 : 0)} className="py-12 text-center text-sm text-muted-foreground">
+            <TableCell
+              colSpan={COLUMN_COUNT + (detectionEnabled ? 1 : 0)}
+              className="py-12 text-center text-sm text-muted-foreground"
+            >
               No matching findings.
             </TableCell>
           </TableRow>

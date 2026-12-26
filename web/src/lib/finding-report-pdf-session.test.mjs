@@ -200,7 +200,12 @@ test("elapsed deadline rejects even when the timer has not run", async () => {
 });
 
 test("rejects out-of-range pages and malformed PDF envelope", async () => {
-  for (const [pages, bytes] of [[0, pdfBytes()], [301, pdfBytes()], [1, new TextEncoder().encode("not pdf %%EOF")], [1, new TextEncoder().encode("%PDF-1.7 truncated")]]) {
+  for (const [pages, bytes] of [
+    [0, pdfBytes()],
+    [301, pdfBytes()],
+    [1, new TextEncoder().encode("not pdf %%EOF")],
+    [1, new TextEncoder().encode("%PDF-1.7 truncated")],
+  ]) {
     const w = fakeWorker();
     const p = run(w);
     w.emit("message", { type: "result", id: w.sent[0].id, bytes, pages });
@@ -211,6 +216,12 @@ test("rejects out-of-range pages and malformed PDF envelope", async () => {
 
 test("final download boundary checks both elapsed time and context", () => {
   assert.doesNotThrow(() => assertPdfDownloadCurrent({ startedAt: 0, now: () => 29999 }));
-  assert.throws(() => assertPdfDownloadCurrent({ startedAt: 0, now: () => 30000 }), (e) => e.code === "timeout");
-  assert.throws(() => assertPdfDownloadCurrent({ startedAt: 0, now: () => 1, isCurrent: () => false }), (e) => e.code === "stale");
+  assert.throws(
+    () => assertPdfDownloadCurrent({ startedAt: 0, now: () => 30000 }),
+    (e) => e.code === "timeout",
+  );
+  assert.throws(
+    () => assertPdfDownloadCurrent({ startedAt: 0, now: () => 1, isCurrent: () => false }),
+    (e) => e.code === "stale",
+  );
 });

@@ -22,6 +22,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart";
 import { Progress } from "@/components/ui/progress";
 import { api } from "@/lib/api";
+import { formatTokens as fmtTokens } from "@/lib/format-tokens";
 import type {
   Activity,
   ConvTokenSummary,
@@ -36,7 +37,6 @@ import type {
   UsageStats,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { formatTokens as fmtTokens } from "@/lib/format-tokens";
 
 // ── chart constants ───────────────────────────────────────────────────────────
 
@@ -377,11 +377,13 @@ export default function DashboardPage() {
     return m;
   }, [usageStats, profileIdByName, defaultProfileId]);
 
-  const displayedCostUnknown = tokenVersion === "new" && (usageStats?.by_profile ?? []).some(
-    (profile) => profile.cost_unknown && (
-      tokenTab === "all" || (profileIdByName.get(profile.profile_name) ?? defaultProfileId) === tokenTab
-    ),
-  );
+  const displayedCostUnknown =
+    tokenVersion === "new" &&
+    (usageStats?.by_profile ?? []).some(
+      (profile) =>
+        profile.cost_unknown &&
+        (tokenTab === "all" || (profileIdByName.get(profile.profile_name) ?? defaultProfileId) === tokenTab),
+    );
 
   const tokenByProfile = tokenVersion === "new" ? tokenByProfileNew : tokenByProfileOld;
 
@@ -500,7 +502,9 @@ export default function DashboardPage() {
             </div>
           </CardHeader>
           <CardContent className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px]">
-            {(tasksByStatus.running ?? 0) > 0 && <span className="text-blue-400">Exploring {tasksByStatus.running}</span>}
+            {(tasksByStatus.running ?? 0) > 0 && (
+              <span className="text-blue-400">Exploring {tasksByStatus.running}</span>
+            )}
             {(tasksByStatus.paused ?? 0) > 0 && <span className="text-amber-400">Paused {tasksByStatus.paused}</span>}
             {(tasksByStatus.done ?? 0) > 0 && <span className="text-emerald-400">Completed {tasksByStatus.done}</span>}
             {tasks.length === 0 && <span className="text-muted-foreground">No tasks</span>}
@@ -662,7 +666,8 @@ export default function DashboardPage() {
 
         {displayedCostUnknown && (
           <p className="mb-4 text-xs text-muted-foreground" role="status">
-            Cost unavailable: a selected profile has missing cache prices or older archived usage without a fresh-input subtotal. Token totals remain available.
+            Cost unavailable: a selected profile has missing cache prices or older archived usage without a fresh-input
+            subtotal. Token totals remain available.
           </p>
         )}
 
@@ -987,7 +992,10 @@ export default function DashboardPage() {
                 return (
                   <tr key={t.id} className="border-b last:border-0 transition-colors hover:bg-muted/30">
                     <td className="max-w-xs px-4 py-3">
-                      <Link href={`/function/tasks/detail?id=${encodeURIComponent(String(t.id))}`} className="group flex flex-col">
+                      <Link
+                        href={`/function/tasks/detail?id=${encodeURIComponent(String(t.id))}`}
+                        className="group flex flex-col"
+                      >
                         <span className="truncate font-medium group-hover:underline">{t.description}</span>
                         <span className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">{t.id}</span>
                       </Link>

@@ -51,7 +51,8 @@ export async function loadPdfFonts({
   subtle = globalThis.crypto?.subtle,
   maxTotal = MAX_FONT_BYTES_TOTAL,
 } = {}) {
-  if (typeof subtle?.digest !== "function") throw new Error("PDF font integrity verification requires Web Crypto (HTTPS or localhost).");
+  if (typeof subtle?.digest !== "function")
+    throw new Error("PDF font integrity verification requires Web Crypto (HTTPS or localhost).");
   const budget = { left: maxTotal };
   const controller = new AbortController();
   const onAbort = () => controller.abort();

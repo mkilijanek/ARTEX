@@ -104,10 +104,7 @@ function AssigneeField({
   const known = value ? options.some((o) => o.id === value.id) : true;
   return (
     <div className="flex min-w-0 flex-col items-end gap-1">
-      <Select
-        value={value?.id ?? UNASSIGNED}
-        onValueChange={(v) => void onChange(v === UNASSIGNED ? null : v)}
-      >
+      <Select value={value?.id ?? UNASSIGNED} onValueChange={(v) => void onChange(v === UNASSIGNED ? null : v)}>
         <SelectTrigger
           size="sm"
           className="h-7 w-auto max-w-full border-none px-1 shadow-none focus-visible:ring-0"
@@ -423,7 +420,10 @@ function FindingDetailInner() {
                       <StatusBadge domain="severity" value={finding.severity} dot />
                     ) : (
                       <Select value={finding.severity} onValueChange={(v) => changeSeverity(v as Severity)}>
-                        <SelectTrigger size="sm" className="h-7 w-auto border-none px-1 shadow-none focus-visible:ring-0">
+                        <SelectTrigger
+                          size="sm"
+                          className="h-7 w-auto border-none px-1 shadow-none focus-visible:ring-0"
+                        >
                           <StatusBadge domain="severity" value={finding.severity} dot />
                         </SelectTrigger>
                         <SelectContent position="popper" align="end">
@@ -445,7 +445,10 @@ function FindingDetailInner() {
                       <StatusBadge domain="finding" value={finding.status} dot />
                     ) : (
                       <Select value={finding.status} onValueChange={(v) => changeStatus(v as FindingStatus)}>
-                        <SelectTrigger size="sm" className="h-7 w-auto border-none px-1 shadow-none focus-visible:ring-0">
+                        <SelectTrigger
+                          size="sm"
+                          className="h-7 w-auto border-none px-1 shadow-none focus-visible:ring-0"
+                        >
                           <StatusBadge domain="finding" value={finding.status} dot />
                         </SelectTrigger>
                         <SelectContent position="popper" align="end">
@@ -472,11 +475,7 @@ function FindingDetailInner() {
 
                   {/* Assignee: an account of this installation; the server checks that it is active */}
                   <FieldRow label="Assignee">
-                    <AssigneeField
-                      value={finding.assignee}
-                      readOnly={!!finding.inherited}
-                      onChange={changeAssignee}
-                    />
+                    <AssigneeField value={finding.assignee} readOnly={!!finding.inherited} onChange={changeAssignee} />
                   </FieldRow>
 
                   {/* Vulnerability type */}
@@ -574,7 +573,9 @@ function FindingDetailInner() {
                 <CardContent>
                   {finding.report_stale ? (
                     <Alert>
-                      <AlertDescription>Traffic evidence has changed; the detailed report is pending an update.</AlertDescription>
+                      <AlertDescription>
+                        Traffic evidence has changed; the detailed report is pending an update.
+                      </AlertDescription>
                     </Alert>
                   ) : null}
                   {finding.report ? (

@@ -57,6 +57,7 @@ export function exportFileName(prefix: string, ext: string, now: Date = new Date
   return `${safe}-${d}.${ext.replace(/[^A-Za-z0-9]/g, "")}`;
 }
 
+// biome-ignore lint/suspicious/noControlCharactersInRegex: tab, LF and CR are the control characters XML 1.0 allows
 const XML_INVALID = /[^\u0009\u000A\u000D -퟿-�\u{10000}-\u{10FFFF}]/gu;
 
 // Escape text for use in XML/SVG text nodes and attribute values; drops characters XML cannot carry.
