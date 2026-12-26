@@ -188,7 +188,8 @@ func (c trustCheck) compilerPaths(exe string) error {
 // mapping. Each argument, or the value of an --option=value argument, that is an absolute path, or a relative path
 // that exists below / (ExecCompiler runs the compiler in /), is checked with the directories above it, through its
 // symbolic links too. An absolute path that does not exist is refused. The directory of every argument that is an
-// existing regular file (and of any *.py argument) is checked with every entry in it, for the path as given and for
+// existing regular file (and of any *.py argument), and every argument that is a directory with a __main__.py (run
+// by python3 <dir>, with <dir> first on sys.path) itself, is checked with every entry in it, for the path as given and for
 // its link target: one of them is the script, and Python puts its directory first on sys.path, so a module planted or
 // changed there would run as the server user. Which argument is the script is not guessed: an interpreter option
 // with a separate value (-X utf8, -W ignore) would make that value look like the script.
@@ -224,11 +225,20 @@ func (c trustCheck) argPaths(args []string) error {
 		if err != nil {
 			return fmt.Errorf("the compiler argument %s cannot be checked: %w", p, err)
 		}
-		if fi.Mode().IsRegular() || strings.HasSuffix(p, ".py") {
-			for _, d := range []string{filepath.Dir(p), filepath.Dir(target)} {
-				if err := c.tree(d); err != nil {
-					return err
-				}
+		var dirs []string
+		switch {
+		case fi.Mode().IsRegular() || strings.HasSuffix(p, ".py"):
+			dirs = []string{filepath.Dir(p), filepath.Dir(target)}
+		case fi.IsDir():
+			// python3 <dir> runs <dir>/__main__.py with <dir> first on sys.path. Other directories (-X dev
+			// resolving to /dev) get the ancestors check only.
+			if _, err := os.Lstat(filepath.Join(target, "__main__.py")); err == nil {
+				dirs = []string{p, target}
+			}
+		}
+		for _, d := range dirs {
+			if err := c.tree(d); err != nil {
+				return err
 			}
 		}
 	}

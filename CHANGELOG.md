@@ -16,7 +16,8 @@ All notable changes to this project are documented in this file. The format is b
   - the server user's home and the pySigma cache below it;
   - the script and mapping files named in `ARTEX_DETECT_SIGMA_ARGS`, with their symbolic link targets;
   - every entry of the directory of each file named there (the script's directory among them, which Python puts first
-    on `sys.path`), whatever the argument order;
+    on `sys.path`), whatever the argument order, and every entry of a script directory given as the script
+    (`__main__.py`);
   - every directory above each of them.
 - The server log records the compiler's exit code and what it means (`3`: prohibited import refused), and each
   refused compile request with its reason. The compiler's message is never logged.
