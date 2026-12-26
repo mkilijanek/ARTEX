@@ -1,0 +1,373 @@
+{
+ "info": {
+  "_postman_id": "SENTINELVALUE",
+  "name": "SENTINELVALUE",
+  "description": "SENTINELVALUE",
+  "schema": "https://schema.getpostman.com/json/collection/v2.0.0/collection.json"
+ },
+ "auth": {
+  "type": "bearer",
+  "bearer": {
+   "token": "SENTINELVALUE"
+  }
+ },
+ "event": [
+  {
+   "listen": "prerequest",
+   "script": {
+    "type": "text/javascript",
+    "exec": [
+     "pm.sendRequest('https://SENTINELVALUE.example')"
+    ]
+   }
+  }
+ ],
+ "variable": [
+  {
+   "key": "baseUrl",
+   "value": "SENTINELVALUE",
+   "description": "SENTINELVALUE"
+  },
+  {
+   "key": "apiKey",
+   "value": "SENTINELVALUE",
+   "description": "SENTINELVALUE"
+  }
+ ],
+ "item": [
+  {
+   "name": "User management",
+   "description": "SENTINELVALUE",
+   "auth": {
+    "type": "bearer",
+    "bearer": [
+     {
+      "key": "token",
+      "value": "SENTINELVALUE",
+      "type": "string"
+     }
+    ]
+   },
+   "event": [
+    {
+     "listen": "prerequest",
+     "script": {
+      "type": "text/javascript",
+      "exec": [
+       "pm.sendRequest('https://SENTINELVALUE.example')"
+      ]
+     }
+    }
+   ],
+   "item": [
+    {
+     "name": "Reports",
+     "item": [
+      {
+       "name": "SENTINELVALUE",
+       "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+         "raw": "{{baseUrl}}/reports?year=SENTINELVALUE",
+         "host": [
+          "{{baseUrl}}"
+         ],
+         "path": [
+          "reports"
+         ],
+         "query": [
+          {
+           "key": "year",
+           "value": "SENTINELVALUE",
+           "description": "SENTINELVALUE"
+          },
+          {
+           "key": "page",
+           "value": "SENTINELVALUE",
+           "description": "SENTINELVALUE",
+           "disabled": true
+          },
+          {
+           "key": "{{dynamic}}",
+           "value": "SENTINELVALUE",
+           "description": "SENTINELVALUE"
+          },
+          {
+           "key": "api_token",
+           "value": "SENTINELVALUE",
+           "description": "SENTINELVALUE"
+          }
+         ]
+        }
+       },
+       "response": []
+      }
+     ]
+    },
+    {
+     "name": "Get user",
+     "event": [
+      {
+       "listen": "prerequest",
+       "script": {
+        "type": "text/javascript",
+        "exec": [
+         "pm.sendRequest('https://SENTINELVALUE.example')"
+        ]
+       }
+      }
+     ],
+     "request": {
+      "method": "GET",
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "SENTINELVALUE",
+         "type": "string"
+        }
+       ]
+      },
+      "description": "SENTINELVALUE",
+      "header": [
+       {
+        "key": "X-Tenant",
+        "value": "SENTINELVALUE",
+        "description": "SENTINELVALUE"
+       },
+       {
+        "key": "Authorization",
+        "value": "SENTINELVALUE",
+        "description": "SENTINELVALUE"
+       },
+       {
+        "key": "Cookie",
+        "value": "SENTINELVALUE",
+        "description": "SENTINELVALUE"
+       },
+       {
+        "key": "Accept",
+        "value": "SENTINELVALUE",
+        "description": "SENTINELVALUE"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/users/:userId",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "users",
+        ":userId"
+       ],
+       "variable": [
+        {
+         "key": "userId",
+         "value": "SENTINELVALUE",
+         "description": "SENTINELVALUE"
+        }
+       ]
+      }
+     },
+     "response": [
+      {
+       "name": "SENTINELVALUE",
+       "originalRequest": {
+        "method": "GET",
+        "url": "https://SENTINELVALUE.example/"
+       },
+       "header": [
+        {
+         "key": "Set-Cookie",
+         "value": "SENTINELVALUE",
+         "description": "SENTINELVALUE"
+        }
+       ],
+       "cookie": [
+        {
+         "key": "sid",
+         "value": "SENTINELVALUE",
+         "description": "SENTINELVALUE"
+        }
+       ],
+       "body": "SENTINELVALUE",
+       "code": 200
+      }
+     ]
+    },
+    {
+     "name": "Create user",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "body": {
+       "mode": "raw",
+       "raw": "{\"password\":\"SENTINELVALUE\"}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      },
+      "url": {
+       "raw": "{{baseUrl}}/users",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "users"
+       ]
+      }
+     },
+     "response": []
+    }
+   ]
+  },
+  {
+   "name": "Forms <b>SENTINELVALUE</b>",
+   "item": [
+    {
+     "name": "urlencoded",
+     "request": {
+      "method": "PUT",
+      "body": {
+       "mode": "urlencoded",
+       "urlencoded": [
+        {
+         "key": "name",
+         "value": "SENTINELVALUE",
+         "description": "SENTINELVALUE",
+         "type": "text"
+        },
+        {
+         "key": "password",
+         "value": "SENTINELVALUE",
+         "description": "SENTINELVALUE",
+         "type": "text"
+        }
+       ]
+      },
+      "url": "https://api.example.com/v1/profile/?lang=SENTINELVALUE&SENTINELVALUE#SENTINELVALUE"
+     }
+    },
+    {
+     "name": "formdata",
+     "request": {
+      "method": "PUT",
+      "body": {
+       "mode": "formdata",
+       "formdata": [
+        {
+         "key": "avatar",
+         "type": "file",
+         "src": "/home/SENTINELVALUE"
+        },
+        {
+         "key": "name",
+         "value": "SENTINELVALUE",
+         "description": "SENTINELVALUE",
+         "type": "text"
+        }
+       ]
+      },
+      "url": "https://api.example.com/v1/profile/?tz=SENTINELVALUE"
+     }
+    },
+    {
+     "name": "graphql",
+     "request": {
+      "method": "POST",
+      "body": {
+       "mode": "graphql",
+       "graphql": {
+        "query": "SENTINELVALUE",
+        "variables": "SENTINELVALUE"
+       }
+      },
+      "url": "{{baseUrl}}/graphql"
+     }
+    }
+   ]
+  },
+  {
+   "name": "root request",
+   "request": {
+    "method": "GET",
+    "url": {
+     "host": "{{baseUrl}}",
+     "path": "/reports",
+     "query": [
+      {
+       "key": "sort",
+       "value": "SENTINELVALUE",
+       "description": "SENTINELVALUE"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "name": "other origin",
+   "request": {
+    "method": "GET",
+    "url": "https://sentinelvalue.example.net/v1/x"
+   }
+  },
+  {
+   "name": "other variable",
+   "request": {
+    "method": "GET",
+    "url": "{{authUrl}}/x"
+   }
+  },
+  {
+   "name": "credentials",
+   "request": {
+    "method": "GET",
+    "url": "https://user:SENTINELVALUE@api.example.com/v1/x"
+   }
+  },
+  {
+   "name": "dynamic path",
+   "request": {
+    "method": "GET",
+    "url": "{{baseUrl}}/users/{{userId}}"
+   }
+  },
+  {
+   "name": "matrix value",
+   "request": {
+    "method": "GET",
+    "url": "{{baseUrl}}/a;jsessionid=SENTINELVALUE"
+   }
+  },
+  {
+   "name": "outside base",
+   "request": {
+    "method": "GET",
+    "url": "https://api.example.com/v2/x"
+   }
+  },
+  {
+   "name": "method",
+   "request": {
+    "method": "SENTINELVALUE",
+    "url": "{{baseUrl}}/x"
+   }
+  },
+  {
+   "name": "no method",
+   "request": "{{baseUrl}}/status"
+  },
+  {
+   "name": "neither"
+  }
+ ]
+}

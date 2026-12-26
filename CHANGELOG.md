@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added: offline Postman collection parser, not wired to an import yet (Refs #578)
+
+- New package `asm/postman` projects a Postman v2.0/v2.1 collection onto declared structural metadata: methods, path templates, folders and parameter names, with the same operation and parameter identities as the offline OpenAPI import. Scripts, auth blocks, variables, values, request bodies, examples and descriptions are never copied, nothing is executed or resolved, and what was left out is reported as counted omissions. A request is attributed to the approved origin only when its literal scheme, host and port match, or when its host is the one variable the caller named. An oversized or malformed document is rejected whole. No route, storage or source kind uses it yet.
+
 ### Fixed: sandbox-required WebFetch and http tool reach in-scope domain targets again (Refs #658)
 
 - With `ARTEX_SANDBOX=required` (the default), the sandbox scope dialer passed the address it pinned to `TargetGuard`, which keyed its checked set by host name. Every directly dialled in-scope **domain** was therefore refused with `TARGET_POLICY_UNAVAILABLE` (the http tool showed `request failed: other`). Only IP literals worked. The guard now looks up the name the sandbox dialer pinned, and dials the sandbox's address only if it also checked that address for the same name and port. Both checks still apply, and a disagreement between them is refused. A proxy configured by name now matches as well. Unchanged: with capture on, required mode refuses the loopback recording proxy (#647).

@@ -17,6 +17,13 @@ type OfflineAPIJSONLimits struct {
 	MaxNodes int
 }
 
+// DecodeOfflineAPIJSON is the strict bounded decoder for the other offline
+// format parsers (asm/postman, #578), so that duplicate keys, trailing data and
+// the size, depth and node limits are decided in one place.
+func DecodeOfflineAPIJSON(data []byte, limits OfflineAPIJSONLimits) (map[string]any, error) {
+	return decodeOfflineAPIJSON(data, limits)
+}
+
 // decodeOfflineAPIJSON rejects duplicate object keys before they can be
 // overwritten by encoding/json. Errors deliberately omit untrusted values.
 func decodeOfflineAPIJSON(data []byte, limits OfflineAPIJSONLimits) (map[string]any, error) {

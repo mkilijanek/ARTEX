@@ -1,0 +1,258 @@
+{
+  "basis": "declared",
+  "source": "offline_postman",
+  "parser_version": "offline-postman/1",
+  "version": "2.1",
+  "origin": {
+    "id": "31c47561803ea4a5f2efa313d4a949a171d0f507ec06a537643a309cf6be4c84",
+    "schedule_id": 7,
+    "scheme": "https",
+    "host": "api.example.com",
+    "port": 443,
+    "base_path": "/v1",
+    "url": "https://api.example.com/v1"
+  },
+  "folders": [
+    {
+      "id": 1,
+      "parent": 0,
+      "name": "User management"
+    },
+    {
+      "id": 2,
+      "parent": 1,
+      "name": "Reports"
+    },
+    {
+      "id": 3,
+      "parent": 0,
+      "withheld": true
+    }
+  ],
+  "operations": [
+    {
+      "id": "bc7608894478837e569d19dbdde0620d9e98d85c2ad7aca5fb9d06f533e52c69",
+      "method": "POST",
+      "path": "/graphql",
+      "status": "partial",
+      "reasons": [
+        "body_ignored"
+      ],
+      "folders": [
+        3
+      ],
+      "parameters": []
+    },
+    {
+      "id": "41c84cea45cc23a53f3f456e66a5db5fab348795d17cb99f41ee7ac148063d0f",
+      "method": "PUT",
+      "path": "/profile/",
+      "status": "partial",
+      "reasons": [
+        "name_unapproved",
+        "query_invalid"
+      ],
+      "folders": [
+        3
+      ],
+      "parameters": [
+        {
+          "id": "9b93fd19e68283ecfb9cd52c6fe0694a7f3537db49b2879f3c92dcfe065dad65",
+          "location": "body",
+          "name": "avatar",
+          "media_type": "multipart/form-data"
+        },
+        {
+          "id": "896159826ee96141150f642d7a323dd3aac6dc9de6582665000b3cccd30cc268",
+          "location": "body",
+          "name": "name",
+          "media_type": "application/x-www-form-urlencoded"
+        },
+        {
+          "id": "9ebc4449a5b3c8e62b3d1531af30a2a93554c9d9f209c8faf59675e990795942",
+          "location": "body",
+          "name": "name",
+          "media_type": "multipart/form-data"
+        },
+        {
+          "id": "301180e061f320329463d75f1005abd6f68c80c66cdb85436b1c6d70bce729d6",
+          "location": "query",
+          "name": "lang"
+        },
+        {
+          "id": "0eb78c67fab5fdbfa604374e0c5e8377492bc287b72dfdeb0e7828f005641942",
+          "location": "query",
+          "name": "tz"
+        }
+      ]
+    },
+    {
+      "id": "1821b3cfcaa69313e3580f715e81ef2c633e427afdcf5f6f38959f895ed2c8f7",
+      "method": "GET",
+      "path": "/reports",
+      "status": "partial",
+      "reasons": [
+        "name_unapproved",
+        "parameter_dynamic"
+      ],
+      "folders": [
+        0,
+        2
+      ],
+      "parameters": [
+        {
+          "id": "ebb0e61401f080224bfa5234c44620787b1bea8fa2bdf91c57be048ce8b62bc7",
+          "location": "query",
+          "name": "page"
+        },
+        {
+          "id": "8ea83f81a5623c91fba5e4f381fea77e14c094e314354e4355ca5d4d1b117678",
+          "location": "query",
+          "name": "sort"
+        },
+        {
+          "id": "c1e47d9215e8c34ca3e59417e60f985b3fa1bc57710d3957d158dd36a826186f",
+          "location": "query",
+          "name": "year"
+        }
+      ]
+    },
+    {
+      "id": "c51cce551ea74d47020afc7e1ec20f7889d78420ed4a64d8595238c2dbb4988d",
+      "method": "unknown",
+      "path": "/status",
+      "status": "partial",
+      "reasons": [
+        "method_missing"
+      ],
+      "folders": [
+        0
+      ],
+      "parameters": []
+    },
+    {
+      "id": "4aae2b872baddb6929dfad7a50c66c18b5dc4876c88dd631c93e9edd57c37e8c",
+      "method": "POST",
+      "path": "/users",
+      "status": "partial",
+      "reasons": [
+        "body_ignored",
+        "header_ignored"
+      ],
+      "folders": [
+        1
+      ],
+      "parameters": []
+    },
+    {
+      "id": "6ac77962c318d266b45238dd5e705196f42d7c29f01007ec1c071f07d5074877",
+      "method": "GET",
+      "path": "/users/{userId}",
+      "status": "partial",
+      "reasons": [
+        "auth_ignored",
+        "examples_ignored",
+        "header_ignored",
+        "scripts_ignored"
+      ],
+      "folders": [
+        1
+      ],
+      "parameters": [
+        {
+          "id": "ff1a0a266b6a64edf20665f774930f650fd0368a1b3fc8ca2d9bd98a19d1a5e0",
+          "location": "header",
+          "name": "x-tenant"
+        },
+        {
+          "id": "36746bcce31296d534e8eb1333fbfd7849cf5ee748f22c7b91cdd01f4f6313c4",
+          "location": "path",
+          "name": "userId"
+        }
+      ]
+    }
+  ],
+  "coverage": {
+    "partial": true,
+    "redacted": true,
+    "requests_omitted": 7,
+    "omissions": [
+      {
+        "code": "auth_ignored",
+        "count": 3
+      },
+      {
+        "code": "base_path_mismatch",
+        "count": 1
+      },
+      {
+        "code": "body_ignored",
+        "count": 2
+      },
+      {
+        "code": "examples_ignored",
+        "count": 1
+      },
+      {
+        "code": "folder_name_invalid",
+        "count": 1
+      },
+      {
+        "code": "header_ignored",
+        "count": 4
+      },
+      {
+        "code": "host_dynamic",
+        "count": 1
+      },
+      {
+        "code": "item_invalid",
+        "count": 1
+      },
+      {
+        "code": "method_missing",
+        "count": 1
+      },
+      {
+        "code": "method_unsupported",
+        "count": 1
+      },
+      {
+        "code": "name_unapproved",
+        "count": 2
+      },
+      {
+        "code": "origin_mismatch",
+        "count": 1
+      },
+      {
+        "code": "parameter_dynamic",
+        "count": 1
+      },
+      {
+        "code": "path_dynamic",
+        "count": 1
+      },
+      {
+        "code": "path_value",
+        "count": 1
+      },
+      {
+        "code": "query_invalid",
+        "count": 1
+      },
+      {
+        "code": "scripts_ignored",
+        "count": 3
+      },
+      {
+        "code": "url_credentials",
+        "count": 1
+      },
+      {
+        "code": "variables_ignored",
+        "count": 1
+      }
+    ]
+  }
+}
