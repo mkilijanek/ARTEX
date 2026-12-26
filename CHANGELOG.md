@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed: the Sigma compiler's diskcache guard hooks imports and covers every mapped log source (Refs #551, #528)
+
+- `TestSigmaScriptNeverLoadsDiskcache` now compiles one benign rule with valid MITRE ATT&CK tags for each of the five
+  log sources of `scripts/detect/mapping.default.json`. A `sys.meta_path` hook refuses and records any attempt to
+  import `diskcache` or `sigma.data.mitre*`, and the modules loaded at exit are still checked. The new
+  `TestSigmaScriptImportGuardCatchesAForbiddenImport` is the positive control: a script that attempts both imports
+  must be caught, and neither module may end up loaded. Both run in the required `sigma-compiler` CI job, which now
+  expects 7 passing tests. No compiler, mapping or dependency change.
+- `docs/detection-validation.md` no longer says CI skips the real compiler tests, and gives the local reproduction
+  command (`scripts/sigma-compiler-gate.sh [VENV_DIR]`).
+
 ### Fixed: sandbox-required WebFetch and http tool reach in-scope domain targets again (Refs #658)
 
 - With `ARTEX_SANDBOX=required` (the default), the sandbox scope dialer passed the address it pinned to `TargetGuard`, which keyed its checked set by host name. Every directly dialled in-scope **domain** was therefore refused with `TARGET_POLICY_UNAVAILABLE` (the http tool showed `request failed: other`). Only IP literals worked. The guard now looks up the name the sandbox dialer pinned, and dials the sandbox's address only if it also checked that address for the same name and port. Both checks still apply, and a disagreement between them is refused. A proxy configured by name now matches as well. Unchanged: with capture on, required mode refuses the loopback recording proxy (#647).

@@ -228,10 +228,24 @@ Tested with a fake Azure (httptest) and fake compilers: window computation, the 
 caching, timespan, workspace in the path, errors without secrets, timeout, row cap), compiler contract, baseline
 labelling, deferral, `telemetry_gap` logic, redaction and caps, and the environment scrub.
 
-The shipped script is tested through `ExecCompiler` with a real pySigma 1.5.1 and Kusto backend 1.0.1 only when
-`ARTEX_TEST_SIGMA_PYTHON` names a Python with the pinned requirements; CI has none, so those tests skip there. They
-compile mapped web and WAF rules, check the output against the reject list, and refuse unmapped fields and log
-sources, keyword detections, a Python YAML tag, two documents and an injected value.
+The shipped script is tested through `ExecCompiler` with a real pySigma 1.5.1 and Kusto backend 1.0.1 (the
+`TestSigmaScript*` tests of `./detectvalidate`). They compile mapped web and WAF rules, check the output against the
+reject list, and refuse unmapped fields and log sources, keyword detections, a Python YAML tag, two documents and an
+injected value. `TestSigmaScriptNeverLoadsDiskcache` compiles one benign rule with valid MITRE ATT&CK tags for every log
+source of the default mapping under an import hook, and fails if the script tries to import `diskcache` or pySigma's
+MITRE data modules or has them loaded at exit (the hook refuses the import, so the vulnerable package is never
+loaded). `TestSigmaScriptImportGuardCatchesAForbiddenImport` is its positive control: a script that attempts both
+imports must be caught.
+
+A plain `go test ./...` skips these tests when `ARTEX_TEST_SIGMA_PYTHON` is unset, so it needs no Python. In CI the
+required `sigma-compiler` job runs `scripts/sigma-compiler-gate.sh`: a fresh venv with the runner's Python 3.12,
+`pip install --require-hashes --only-binary :all: -r scripts/detect/requirements.txt`, `pip check`, then
+`go test -count=1 -v ./detectvalidate -run '^TestSigmaScript'` with `ARTEX_TEST_SIGMA_PYTHON` set to the venv
+interpreter and `ARTEX_REQUIRE_SIGMA_COMPILER=1` (a missing interpreter fails instead of skipping). The job fails if
+any of these tests is skipped or if fewer passed than `func TestSigmaScript*` are declared. Only the install uses the
+network (PyPI, hashes verified); the tests run offline. Reproduce locally with Python 3.12 and Go on `PATH`:
+
+    scripts/sigma-compiler-gate.sh [VENV_DIR]   # VENV_DIR defaults to a temporary directory removed on exit
 
 Not tested, and not claimed: any real Azure call, a compile of a rule from a real finding, the real table mapping, the lab's ingestion
 delay, and acceptance criterion 13 (one web finding gives a Sigma rule with a KQL variant, at least one hit in the

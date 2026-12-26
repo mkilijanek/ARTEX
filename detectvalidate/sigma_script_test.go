@@ -142,31 +142,100 @@ func TestSigmaScriptRefusesAnOversizedRule(t *testing.T) {
 	}
 }
 
-// pySigma pulls in diskcache (all versions up to 5.6.3 unpickle data from the cache directory, GHSA-w8v5-vhqr-4h9v, no
-// fixed release), but only its MITRE tag validation uses it. The compiler must never load it: this runs the script
-// to the end and fails if diskcache or pySigma's MITRE modules are in sys.modules afterwards. If a pySigma upgrade
-// starts importing it, the dismissed Dependabot alert no longer holds and must be looked at again.
-func TestSigmaScriptNeverLoadsDiskcache(t *testing.T) {
-	c := sigmaScriptCompiler(t)
-	const wrapper = `import runpy, sys
+// importGuard runs a Python script the way TestSigmaScriptNeverLoadsDiskcache needs it: a finder at the front of
+// sys.meta_path records every attempt to import diskcache or pySigma's MITRE data modules and refuses it (so nothing
+// of the vulnerable package is ever loaded, let alone fed cache data), and after the script ends the wrapper also
+// looks at sys.modules. Any attempt or loaded module makes the wrapper exit 3 with both lists on stderr; otherwise it
+// exits with the script's own code.
+const importGuard = `import runpy, sys
+def forbidden(name):
+    return name == "diskcache" or name.startswith("diskcache.") or name.startswith("sigma.data.mitre")
+attempts = []
+class Guard:
+    def find_spec(self, name, path=None, target=None):
+        if forbidden(name):
+            attempts.append(name)
+            raise ImportError("import refused by the test: " + name)
+        return None
+sys.meta_path.insert(0, Guard())
 sys.argv = sys.argv[1:]
 code = 0
 try:
     runpy.run_path(sys.argv[0], run_name="__main__")
 except SystemExit as e:
-    code = e.code or 0
-loaded = sorted(m for m in sys.modules if m == "diskcache" or m.startswith("diskcache.") or m.startswith("sigma.data.mitre"))
-if loaded:
-    sys.stderr.write("loaded: " + ",".join(loaded))
+    code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+loaded = sorted(m for m in sys.modules if forbidden(m))
+if attempts or loaded:
+    sys.stderr.write("attempted: " + ",".join(attempts) + "; loaded: " + ",".join(loaded) + "\n")
     sys.exit(3)
 sys.exit(code)
 `
-	args := append([]string{"-I", "-c", wrapper}, c.Args...)
-	cmd := exec.Command(c.Path, args...)
-	cmd.Stdin = strings.NewReader(webRule("  sel:\n    cs_uri_stem|contains: /login\n  condition: sel\n"))
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("compiler run: %v (%s)", err, stderr.String())
+
+func runUnderImportGuard(t *testing.T, py string, args []string, stdin string) (stdout, stderr string, code int) {
+	t.Helper()
+	cmd := exec.Command(py, append([]string{"-I", "-c", importGuard}, args...)...)
+	cmd.Stdin = strings.NewReader(stdin)
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	err := cmd.Run()
+	var ee *exec.ExitError
+	switch {
+	case err == nil:
+	case errors.As(err, &ee):
+		code = ee.ExitCode()
+	default:
+		t.Fatalf("run %s: %v", py, err)
+	}
+	return out.String(), errb.String(), code
+}
+
+// pySigma pulls in diskcache (all versions up to 5.6.3 unpickle data from the cache directory, GHSA-w8v5-vhqr-4h9v, no
+// fixed release), but only its MITRE tag validation uses it. The compiler must never load it: this compiles one
+// benign rule with valid MITRE ATT&CK tags for every log source of the default mapping under importGuard, and fails
+// if the script even tried to import diskcache or pySigma's MITRE modules, or had them loaded at exit. If a pySigma
+// upgrade starts importing them, the dismissed Dependabot alert (137) no longer holds and must be looked at again.
+func TestSigmaScriptNeverLoadsDiskcache(t *testing.T) {
+	c := sigmaScriptCompiler(t)
+	rules := []struct{ name, table, logsource, tags, sel string }{
+		{"webserver", "W3CIISLog", "category: webserver",
+			"tags:\n  - attack.initial_access\n  - attack.t1190\n", "    cs_uri_stem|contains: /login\n"},
+		{"waf", "AzureDiagnostics", "category: waf",
+			"tags:\n  - attack.initial_access\n  - attack.t1190\n", "    rule_id: '942100'\n"},
+		{"windows security", "SecurityEvent", "product: windows\n  service: security",
+			"tags:\n  - attack.credential_access\n  - attack.t1110\n", "    EventID: 4625\n"},
+		{"linux auditd", "Syslog", "product: linux\n  service: auditd",
+			"tags:\n  - attack.execution\n  - attack.t1059.004\n", "    process: bash\n"},
+		{"firewall", "CommonSecurityLog", "category: firewall",
+			"tags:\n  - attack.command_and_control\n  - attack.t1071\n", "    dst_port: 4444\n"},
+	}
+	for _, r := range rules {
+		t.Run(r.name, func(t *testing.T) {
+			rule := "title: t\nlogsource:\n  " + r.logsource + "\n" + r.tags + "detection:\n  sel:\n" + r.sel + "  condition: sel\n"
+			stdout, stderr, code := runUnderImportGuard(t, c.Path, c.Args, rule)
+			if code != 0 {
+				t.Fatalf("compiler run: exit %d (%s)", code, stderr)
+			}
+			if !strings.HasPrefix(stdout, r.table+"\n| where ") {
+				t.Fatalf("compiled query: %q", stdout)
+			}
+		})
+	}
+}
+
+// The positive control of TestSigmaScriptNeverLoadsDiskcache: a script that tries (and is refused) both forbidden
+// imports must make importGuard fail, and the refusal must keep the modules out of sys.modules.
+func TestSigmaScriptImportGuardCatchesAForbiddenImport(t *testing.T) {
+	c := sigmaScriptCompiler(t)
+	probe := filepath.Join(t.TempDir(), "probe.py")
+	const src = "for name in (\"diskcache\", \"sigma.data.mitre_attack\"):\n    try:\n        __import__(name)\n    except ImportError:\n        pass\n"
+	if err := os.WriteFile(probe, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, code := runUnderImportGuard(t, c.Path, []string{probe}, "")
+	if code != 3 {
+		t.Fatalf("a forbidden import attempt went unnoticed: exit %d (%s)", code, stderr)
+	}
+	if want := "attempted: diskcache,sigma.data.mitre_attack; loaded: \n"; stderr != want {
+		t.Fatalf("guard report: got %q, want %q", stderr, want)
 	}
 }
