@@ -129,7 +129,8 @@ that they cannot write the server user's files. With `ARTEX_DETECT_SIGMA_COMPILE
     given and for its link target, with every entry in it. One of them is the script's directory, which Python puts
     first on `sys.path`. The script is not guessed from the argument order, because an interpreter option with a
     separate value (`-X utf8`, `-W ignore`) would be taken for it. A script given as a directory (`python3 <dir>`
-    runs `<dir>/__main__.py`) is checked the same way: every entry of the directory and of its link target. Other
+    runs `<dir>/__main__.py`, `__main__.pyc` or a `__main__` extension module) is checked the same way: every entry
+    of the directory and of its link target, and the target of a `__main__` entry that is a symbolic link. Other
     directories, such as `/dev` for `-X dev`, get only the check of the directories above them.
     Keep the mapping in its own directory (or next to the script), not directly in a shared one such as `/etc`,
     whose every entry would then be checked.

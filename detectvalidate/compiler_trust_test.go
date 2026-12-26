@@ -334,6 +334,22 @@ func TestCompilerTrustCheckOfTheScriptMappingAndScriptDirectory(t *testing.T) {
 			os.Chmod(p, 0o666)
 			return p
 		}, func(f argFixture) []string { return []string{f.dir} }, other},
+		{"module next to a sourceless __main__.pyc of a script directory given as the script", func(f argFixture) string {
+			os.WriteFile(filepath.Join(f.dir, "__main__.pyc"), []byte("x"), 0o644)
+			p := filepath.Join(f.dir, "planted.py")
+			os.WriteFile(p, []byte("x"), 0o666)
+			os.Chmod(p, 0o666)
+			return p
+		}, func(f argFixture) []string { return []string{f.dir} }, other},
+		{"__main__.py a link into a writable directory", func(f argFixture) string {
+			d := filepath.Join(f.root, "drop")
+			os.Mkdir(d, 0o777)
+			os.Chmod(d, 0o777)
+			real := filepath.Join(d, "main.py")
+			os.WriteFile(real, []byte("x"), 0o644)
+			os.Symlink(real, filepath.Join(f.dir, "__main__.py"))
+			return d
+		}, func(f argFixture) []string { return []string{f.dir} }, other},
 		{"mapping missing", func(f argFixture) string { os.Remove(f.mapping); return f.mapping }, nil, other},
 		{"owned by the tool user", func(f argFixture) string { return "owned by the tool user" }, nil, os.Getuid()},
 	}

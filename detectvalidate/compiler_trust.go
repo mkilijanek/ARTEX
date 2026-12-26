@@ -188,8 +188,8 @@ func (c trustCheck) compilerPaths(exe string) error {
 // mapping. Each argument, or the value of an --option=value argument, that is an absolute path, or a relative path
 // that exists below / (ExecCompiler runs the compiler in /), is checked with the directories above it, through its
 // symbolic links too. An absolute path that does not exist is refused. The directory of every argument that is an
-// existing regular file (and of any *.py argument), and every argument that is a directory with a __main__.py (run
-// by python3 <dir>, with <dir> first on sys.path) itself, is checked with every entry in it, for the path as given and for
+// existing regular file (and of any *.py argument), and every argument that is a directory with a __main__ entry
+// (__main__.py, .pyc or an extension module, run by python3 <dir> with <dir> first on sys.path) itself, is checked with every entry in it, for the path as given and for
 // its link target: one of them is the script, and Python puts its directory first on sys.path, so a module planted or
 // changed there would run as the server user. Which argument is the script is not guessed: an interpreter option
 // with a separate value (-X utf8, -W ignore) would make that value look like the script.
@@ -230,9 +230,13 @@ func (c trustCheck) argPaths(args []string) error {
 		case fi.Mode().IsRegular() || strings.HasSuffix(p, ".py"):
 			dirs = []string{filepath.Dir(p), filepath.Dir(target)}
 		case fi.IsDir():
-			// python3 <dir> runs <dir>/__main__.py with <dir> first on sys.path. Other directories (-X dev
-			// resolving to /dev) get the ancestors check only.
-			if _, err := os.Lstat(filepath.Join(target, "__main__.py")); err == nil {
+			// python3 <dir> runs <dir>/__main__.py (or __main__.pyc, or an extension module) with <dir> first on
+			// sys.path. Other directories (-X dev resolving to /dev) get the ancestors check only.
+			mains, err := c.mainEntries(target)
+			if err != nil {
+				return err
+			}
+			if len(mains) > 0 {
 				dirs = []string{p, target}
 			}
 		}
@@ -243,6 +247,38 @@ func (c trustCheck) argPaths(args []string) error {
 		}
 	}
 	return nil
+}
+
+// mainEntries returns the entries of dir named __main__ or __main__.* (what python3 <dir> can run). An entry that is
+// a symbolic link has its target checked like a script argument: the directories above it and every entry of its
+// directory.
+func (c trustCheck) mainEntries(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("the compiler argument %s cannot be listed: %w", dir, err)
+	}
+	var mains []string
+	for _, e := range entries {
+		if n := e.Name(); n != "__main__" && !strings.HasPrefix(n, "__main__.") {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		mains = append(mains, p)
+		if e.Type()&fs.ModeSymlink == 0 {
+			continue
+		}
+		target, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			return nil, fmt.Errorf("%s cannot be resolved: %w", p, err)
+		}
+		if err := c.ancestors(target); err != nil {
+			return nil, err
+		}
+		if err := c.tree(filepath.Dir(target)); err != nil {
+			return nil, err
+		}
+	}
+	return mains, nil
 }
 
 // ancestors checks path and every directory above it (up to / or the boundary). Each entry is checked as it is
