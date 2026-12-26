@@ -18,13 +18,16 @@ import (
 // and exclusion checks must therefore hold on their own, whatever the isolation status says. These tests pin that for
 // the five active probes, which dial from the server's network position.
 //
-// Isolation states covered, each installed for real with sandbox.Activate / sandbox.Set where main allows it:
+// Isolation states exercised, each installed for real with sandbox.Activate / sandbox.Set:
 //   - inactive: no isolation installed (sandbox.Current() falls back to an inactive one);
 //   - unavailable: a host that cannot drop privileges;
-//   - disabled: the same host with ARTEX_TOOL_ISOLATION=off;
-//   - degraded: only through the isolationStatus seam. A real degraded activation needs a drop-capable host, and
-//     Activate then rewrites TMPDIR and PATH of the test process, so it is not built here. The ASM code does not read
-//     the isolation status at all (TestASMToolCodeDoesNotConsultIsolation), so the seam reaches every place that could.
+//   - disabled: the same host with ARTEX_TOOL_ISOLATION=off.
+//
+// Degraded is NOT exercised. A real degraded activation needs a drop-capable host, and Activate then rewrites TMPDIR
+// and PATH of the test process; main has no seam for it. The "degraded-seam" case only sets the isolationStatus seam
+// (read by the route rules, not by ASM) to degraded while the installed isolation stays unavailable, so it is a second
+// unavailable run that shows the seam changes nothing. That degraded cannot differ rests on the static pin
+// TestASMToolCodeDoesNotConsultIsolation: the ASM code reads no isolation status at all.
 
 // asmActiveToolOrder is the five active tools of asmActiveCalls in a fixed order (port scan first).
 var asmActiveToolOrder = []string{"asm_port_scan", "asm_service_probe", "asm_tls_inspect", "asm_http_fingerprint", "asm_path_check"}
