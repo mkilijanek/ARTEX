@@ -4,6 +4,42 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed: a truncated, empty or invalid legacy `assets.json` refuses the legacy history import (Refs #386)
+
+- The one-time legacy ASM history import (`db.ImportASMLegacyHistory`, migration 5020) used to skip a legacy run whose
+  `assets.json` was cut at its cap and count it in `runs_truncated`, and import the rest of the schedule. Following the
+  owner decisions of 2026-12-25 on #386 (option B, then the #675 round), a run the import reads now refuses the import
+  of its whole schedule when its `assets.json` is cut at its cap (`reason=artifact_truncated`), is well-formed but has a
+  field this release does not know (`reason=artifact_schema_incompatible`, new), or is empty, whitespace only or
+  otherwise not a valid `assets.json` (`reason=artifact_invalid`; an explicit `[]` stays valid). The schedule is
+  rolled back as a whole: no imported row, no marker, the runs, artifacts and baseline are untouched, it stays pending
+  and is never reported as imported, and every start refuses it again. The log line names the schedule, the run, the
+  reason and the retained artifacts, and never quotes the artifact.
+- **Preflight.** The import checks its selection (flags first, then content) before it takes the schedule's inventory
+  lock or writes anything, and repeats the checks under the lock. A refused schedule costs reads only at each start: it
+  no longer re-imports and rolls back up to a minute of work while holding the lock, and refused schedules no longer
+  starve the schedules after them.
+- **Retention.** While a schedule's import is pending, the artifact retention keeps the `assets.json` of the runs the
+  import reads (at most the newest 500 legacy runs; new runs never join the set) and logs what it keeps and its size;
+  everything else follows `retention_runs`, and the set is released once the schedule is imported. Retention therefore
+  no longer ends a refusal by pruning the history, which would have imported the schedule without it.
+- Documented bounds are not refusals: runs, assets and observations over the import bounds, candidates and single
+  facts the inventory does not accept (for example a family of more than 32 addresses) are still counted and imported,
+  and an artifact of a run the import does not read (durable, unfinished, past a bound) is not checked.
+- **Originals of schedules v0.8.9m imported with `runs_truncated > 0`** (owner decision Q-R of 2026-12-26 on #675):
+  the retention no longer deletes the `assets.json` of their legacy runs (the cut originals and the imported ones),
+  across restarts, upgrades and retention cycles. Above 500 originals per schedule the protection is reported as
+  exhausted and still deletes nothing. The state is on `GET /api/asm/schedules/{id}/legacy-protection` (admin) and in
+  the `[asm]` log lines of every start and prune. Only `POST /api/asm/schedules/{id}/legacy-protection/release` with
+  `{"confirm": true}`, admin only, removes it; it records the operator and what was protected and is logged as an
+  `[audit]` line.
+- A legacy `assets.json` that is exactly `null` is read as `[]` (owner decision Q-N); other non-list values, trailing
+  data and `null` entries in the list are `artifact_invalid`.
+- No migration. Schedules already imported by v0.8.9m keep their markers and rows (their `runs_truncated` may be
+  non-zero) and are not imported again. A database backup holds the same cut bytes, so restoring one does not lift a
+  refusal; the operator procedure and the open disposition of a permanently truncated original are in
+  `docs/schema-upgrade.md` (migration 5020, "Refused artifacts").
+
 ### Fixed: sandbox-required WebFetch and http tool reach in-scope domain targets again (Refs #658)
 
 - With `ARTEX_SANDBOX=required` (the default), the sandbox scope dialer passed the address it pinned to `TargetGuard`, which keyed its checked set by host name. Every directly dialled in-scope **domain** was therefore refused with `TARGET_POLICY_UNAVAILABLE` (the http tool showed `request failed: other`). Only IP literals worked. The guard now looks up the name the sandbox dialer pinned, and dials the sandbox's address only if it also checked that address for the same name and port. Both checks still apply, and a disagreement between them is refused. A proxy configured by name now matches as well. Unchanged: with capture on, required mode refuses the loopback recording proxy (#647).

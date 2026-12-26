@@ -308,7 +308,8 @@ func TestASMLegacyImportConcurrentStartsImportOnce(t *testing.T) {
 
 // A malformed artifact fails the import of its schedule as a whole: the rows already written for newer runs are rolled
 // back, no marker is left, the schedule stays pending, and the next attempt (after the artifact is readable) imports it.
-// A truncated artifact is a counted skip, not a failure.
+// A truncated artifact is refused the same way (owner decision of 2026-12-25 on #386, option B; it was a counted skip
+// before): the retry imports the schedule only once both artifacts are whole.
 func TestASMLegacyImportFailureRollsBackTheSchedule(t *testing.T) {
 	d := startup(t, dbtest.TempDatabase(t, dbtest.RequireServer(t), "legacyfail").DSN)
 	ctx := context.Background()
@@ -324,9 +325,17 @@ func TestASMLegacyImportFailureRollsBackTheSchedule(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Newest first: the truncated run is skipped, the www run is written, then the malformed oldest run fails.
-	if _, err := d.ImportASMLegacyHistory(ctx, sid, DefaultASMLegacyImportLimits); err == nil {
-		t.Fatal("the import of a malformed artifact succeeded")
+	// Newest first: the truncated newest run refuses the import before anything is written.
+	if _, err := d.ImportASMLegacyHistory(ctx, sid, DefaultASMLegacyImportLimits); !errors.Is(err, ErrASMLegacyArtifactTruncated) {
+		t.Fatalf("the import of a truncated artifact: %v, want a refusal", err)
+	}
+	if state := legacyState(t, d, sid); state != "" {
+		t.Errorf("the refused import left rows: %q", state)
+	}
+	// With the truncated artifact replaced, the www run is written, then the malformed oldest run fails.
+	legacyPut(t, d, trunc, []byte(`[]`))
+	if _, err := d.ImportASMLegacyHistory(ctx, sid, DefaultASMLegacyImportLimits); !errors.Is(err, ErrASMLegacyArtifactInvalid) {
+		t.Fatalf("the import of a malformed artifact: %v, want a refusal", err)
 	}
 	if state := legacyState(t, d, sid); state != "" {
 		t.Errorf("the failed import left rows: %q", state)
@@ -340,7 +349,7 @@ func TestASMLegacyImportFailureRollsBackTheSchedule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep.Counts.RunsImported != 2 || rep.Counts.RunsTruncated != 1 || rep.Counts.Observations != 1 {
+	if rep.Counts.RunsImported != 3 || rep.Counts.RunsTruncated != 0 || rep.Counts.Observations != 1 {
 		t.Errorf("the retried import: %+v", rep.Counts)
 	}
 }

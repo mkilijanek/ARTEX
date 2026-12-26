@@ -361,8 +361,8 @@ func rbeSeedScheduleA(t *testing.T, ctx context.Context, pg *db.DB, sid int64, m
 	if sc.RetentionRuns != 6 {
 		t.Fatalf("schedule a stores retention_runs %d, want 6", sc.RetentionRuns)
 	}
-	if n, err := pg.PruneASMArtifacts(ctx, sid, sc.RetentionRuns, sc.ActionsLogRuns); err != nil || n == 0 {
-		t.Fatalf("prune = %d, %v", n, err)
+	if pr, err := pg.PruneASMArtifacts(ctx, sid, sc.RetentionRuns, sc.ActionsLogRuns); err != nil || pr.Deleted == 0 {
+		t.Fatalf("prune = %+v, %v", pr, err)
 	}
 	for _, k := range []string{"a_filler_47", "a_filler_44"} {
 		if _, err := pg.GetASMRunArtifact(ctx, man.Runs[k], "changes.json"); err == nil {
