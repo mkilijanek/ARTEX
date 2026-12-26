@@ -4,6 +4,199 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: sandbox-required WebFetch and http tool reach in-scope domain targets again (Refs #658)
+
+- With `ARTEX_SANDBOX=required` (the default), the sandbox scope dialer passed the address it pinned to `TargetGuard`, which keyed its checked set by host name. Every directly dialled in-scope **domain** was therefore refused with `TARGET_POLICY_UNAVAILABLE` (the http tool showed `request failed: other`). Only IP literals worked. The guard now looks up the name the sandbox dialer pinned, and dials the sandbox's address only if it also checked that address for the same name and port. Both checks still apply, and a disagreement between them is refused. A proxy configured by name now matches as well. Unchanged: with capture on, required mode refuses the loopback recording proxy (#647).
+- Refusals at connection time and on redirect hops are now typed (`*agent.TargetError`, `errors.Is(err, agent.ErrPolicyRefused)`) and reach WebFetch and the http tool as their code instead of `request failed: other`: `TARGET_SANDBOX_MISMATCH` when the sandbox pinned a name to an address the target policy did not check for that name, `SANDBOX_EGRESS_DENIED` when the task's sandbox scope refuses a connection or redirect hop (fixed reason, no host or address), and the existing `TARGET_*` codes for the target policy and the control-plane denylist. Each redirect hop is decided by both layers for its own name; an approval for one name never authorises another.
+- WebFetch now runs the sandbox scope check on every redirect hop's URL as the http tool does. Through a WebFetch or environment proxy the sandbox dialer only sees the proxy, so a redirect hop outside the task scope used to be fetched through the proxy with the target policy's approval alone. The initial-URL sandbox refusal of both tools is now `SANDBOX_EGRESS_DENIED` with a fixed reason too (it used to forward the sandbox's text, which can name resolved addresses).
+
+### Fixed: ASM no longer reports a TLS value the run did not observe as a certificate change (Refs #654)
+
+- In a partial run or a run with a coverage version, a baseline TLS value that the current run lacks is now carried into
+  `assets.json` and produces no `certificate_changes` entry. This covers the whole `tls` (TLS probe not run, failed,
+  timed out, interrupted) or a single empty `fingerprint`, `issuer` or `not_after`. It used to produce false `X -> ""`
+  entries, then `"" -> X` entries on the next run that observed the same certificate. With a coverage version the
+  carried value is listed in `changes.json` `unverified` with the new kind `tls`, reason `not_capable` (ADR 0022 C1: no
+  check can establish a TLS value absent). A different certificate that the run observed is still a change. A legacy
+  complete run keeps the legacy rule. A legacy partial run, such as a salvaged interrupted run, now carries the value too.
+- The carry ends only when the asset is removed, or when, in a run with a coverage version, a qualifying `port_scan`
+  closed every port of the asset and the run observed no other port (owner decision Q2 on #654). The closure is listed
+  in `closed_ports`, with no certificate change to an empty value. ADR 0022 section 2.4 records this narrow TLS-only
+  exception.
+
+### Security: a host delete on Windows no longer selects a store directory through a path alias (Refs #558)
+
+- Host deletes map each host to a legacy directory under `<data>/traffic` and move it away:
+  `DELETE /api/traffic/hosts` (admin only), the substring host delete, and a task delete or archive (any account;
+  the hosts come from the task's assets or recorded traffic). On Windows, Win32 drops trailing dots and spaces from a path element and
+  resolves 8.3 short names, so a host such as `_ca.`, `_blobs.` or `_DELET~1` named the store's own `_ca`, `_blobs`
+  or `_delete_staging` directory, and a committed delete removed it. `...` named the traffic root itself.
+- On Windows, a host whose sanitized name ends in a dot or space, or has the 8.3 short-name shape (`AB~1`,
+  `EXAMPL~1.COM`), now has no legacy directory, and neither has a device name (`NUL`, `CON`, `COM1`, ...) or a name
+  that uppercases to a store directory (`_ındex` with a dotless i, which NTFS's upcase table may equate). Its index
+  rows are still deleted. Windows never created a directory under a trailing dot or space or a device name; a host
+  literally named in the 8.3 shape keeps its legacy tree on Windows after a delete, since it cannot be told apart from
+  an alias. A `~` anywhere else (`a~b.example`) is unaffected.
+- The name is also checked with `filepath.IsLocal` before it is joined under the store. On Linux and macOS this
+  refuses nothing new: `sanitize` already removes separators, and `.`, `..` and the store's own names were already
+  refused.
+- Code-scanning alerts 29, 30, 31, 33, 34 and 35 (`go/path-injection` in `traffic/traffic.go`) follow this flow.
+  Recovery of an on-disk staging journal is unchanged; its Windows aliases are tracked in #592.
+
+### Added: CI runs the real-backend ASM browser suite (Refs #325)
+
+- New `ci` job `real-backend-e2e`: builds the non-mock export and the fixture server, then runs `web/e2e-real`
+  (`playwright.real-backend.config.ts`, unchanged) in Chromium and Firefox against a throwaway PostgreSQL container
+  with synthetic fixtures only, on loopback. Before this the suite ran only locally.
+- The job is meant to become a required check: it has no paths filter, keeps `retries: 0`, and a report gate
+  (`web/e2e-real/check-report.mjs`) fails it when a browser ran no tests or fewer than 25, or any test was skipped,
+  flaky or failed. The Playwright report and traces are uploaded on failure.
+
+### Changed: a release publishes nothing unless the security audit of its commit passes (Refs #555)
+
+- Owner decision on #555 (option B): `release.yml` calls `security-audit.yml` (now also `workflow_call`) for the
+  commit it publishes, with the release tag as `release_candidate`. `release`, `ghcr`, `sandbox-images`,
+  `ghcr-signal` and `docker` all need it, so a failed, cancelled or skipped audit, a scanner error included, stops
+  every publication. The build jobs (`frontend`, `binaries`, `signal-test`) still run in parallel with it.
+- `scripts/security-audit.sh python` reads `ARTEX_AUDIT_CANDIDATE` (allowed in CI): an exception recorded for another
+  release lapses; one recorded for the candidate before its tag exists is checked as if the tag were on HEAD; an
+  existing candidate tag must point to the audited commit; a malformed candidate is a scanner error. It never keeps
+  an exception recorded for another release alive. `security-audit.yml` takes the same input on `workflow_dispatch`.
+- Option A: `docs/RELEASE-SIGNING.md` gains a pre-tag checklist item: the audit must be green on the exact release
+  candidate before the tag is created.
+
+### Added: weekly Go, npm and Python security audit workflow, restrained Dependabot (Refs #555, #528)
+
+- Failure policy (owner decision of 2026-12-25 on #555): any govulncheck finding fails; any npm advisory fails; a
+  Python advisory fails unless an owner-approved, unexpired exception covers it; Go modules that are only in the
+  module graph are a warning with evidence; a scanner that fails to run is never a clean result.
+- `.github/workflows/security-audit.yml` runs weekly (Monday 04:23 UTC), on demand, on `v*m` release tags, and on pull
+  requests that change
+  `go.mod`/`go.sum`, either npm lockfile, a Python manifest or exception file (`scripts/detect/requirements*.txt`,
+  `scripts/detect/osv-scanner.toml`, and under `docker/` any `requirements*.txt`, `*.lock` or `osv-scanner.toml`,
+  including `docker/python-libs/osv-scanner.toml`) or the audit files themselves. Permissions
+  are `contents: read` only, actions are pinned by SHA, scanners are pinned by version (govulncheck v1.11.0,
+  osv-scanner v2.8.1, both installed with `go install`, so the Go checksum database verifies them), and no secret is used.
+  There is one job per ecosystem (`audit-go`, `audit-npm`, `audit-python`). Nothing from the manifests is installed,
+  upgraded or dismissed.
+- `scripts/security-audit.sh go|npm|python` holds the logic, so a local run does exactly what CI does. Exit 0 means no
+  findings, 1 means findings, 2 means a scanner error. A failed or silent scanner is never reported as clean.
+  - **Go:** govulncheck on `./...`, with each finding shown as called, imported or required. osv-scanner then checks
+    `go list -m all` for modules that are only in the module graph. Those findings are a warning, not a failure (see
+    #553), listed with `go mod why -m` for each module as evidence that it is not built.
+  - **npm:** `npm audit --package-lock-only` for `web/` and `skills/api-recon/scripts/`, run both with and without
+    `--omit=dev`, so findings are split into runtime and dev/build.
+  - **Python:** osv-scanner on each hash-pinned Python manifest listed in the script: the Sigma compiler
+    requirements (required), and `docker/python-libs/requirements.txt` (optional until it is on main; the summary
+    says NOT SCANNED while it is absent).
+- `scripts/detect/osv-scanner.toml` holds only exceptions the owner has explicitly approved. The single entry is
+  diskcache GHSA-w8v5-vhqr-4h9v (Dependabot alert 137, #556), a short-lived exception approved on 2026-12-25 that
+  expires on 2027-01-24 or at the first release after v0.8.9m, whichever comes first. The script checks every entry:
+  an approval line with date and release, a UTC `effectiveUntil` at most 30 days after the approval, no other kind of
+  ignore rule (otherwise exit 2). Once the date passes or any `v*m` tag other than the recorded release or one of its
+  ancestors exists, the exception is not applied and the job fails, so it is never renewed silently. Every tag in the
+  clone counts, not only those reachable from HEAD, so a release tagged outside main also lapses it in the weekly run.
+  A shallow clone, a clone without `v*m` tags or a recorded release tag missing from the clone is a scanner error
+  (exit 2). The summary lists it.
+- `.github/dependabot.yml`: gomod (`/`) and npm (`/web`, `/skills/api-recon/scripts`) weekly with at most 3 open PRs,
+  github-actions and docker (`/`, `/docker/base`, `/docker/signal`) monthly with at most 2; minor and patch updates
+  grouped per ecosystem, security updates grouped for Go and npm. pip (`/scripts/detect`) gets security updates only
+  (`open-pull-requests-limit: 0`), since the owner picks the Sigma compiler versions in the lab. No auto-merge.
+- `scripts/security-audit.sh` was added to the shellcheck step of `ci.yml`.
+
+### Changed: ASM `assets.json` and `changes.json` are written from the durable model (#386, Refs #393)
+
+- The producer switch of ADR 0022 C7. A finalized run's `assets.json` and `changes.json` are `asm.Diff` over the
+  projection of the run's stored observations, candidates and listing, read in the finalize transaction, no longer over
+  the in-memory run buffer. `findings.json`, `actions.log`, the live view of a running run and a failed run's salvage
+  are unchanged.
+- What a normal run's `assets.json` no longer carries: `ports[].version` and `tls.issuer` (the asset is marked
+  `not_retained` instead, which `asm.Diff` reads as unknown), `tls.subject`, `tls.sans`, `http.title`, `http.server`,
+  `http.headers`, `http.redirects`, and the protocols and suites of a cut TLS sweep. None of them is a change against
+  a baseline written before the switch: no version, certificate, port or asset change follows from their absence.
+- The run's candidates in `assets.json` are the stored selection (at most 2,000 per run). A refused candidate record
+  or one with unstorable candidates now makes the run's candidates unknown, as a truncated one did: a baseline
+  candidate the run lacks is carried, never counted as a miss.
+- The run counter `assets` counts the projected assets.
+- Fail closed. A run whose observation could not be stored (`observation_write_failures` > 0), or whose stored rows
+  lack an owned asset or open port the run observed,
+  is not complete: stop reason `observation_missing`, nothing removed, closed or resolved, never a baseline. When the
+  stored rows cannot be read at all, the finalize stores nothing; the model's `asm_finish_run` is refused, and the
+  runner fails the run with stop reason `projection_unavailable`, without `assets.json` or `changes.json`. A finalize
+  that fails for another reason ends the run `finalize_failed`, also without an `assets.json` from the buffer.
+- A resolution with more addresses of one family than an observation holds (32, or the 1,024-byte cap of the fields)
+  is stored truncated, with a validated `omitted` count, instead of failing the write (owner decision D3-a on #386).
+  Deduplicated first; the baseline's addresses that are still in the answer are kept first, then address order; the
+  guard's cut to the first 64 entries is counted too. The run stays complete; the counter `addresses_truncated` and a
+  `summary.md` line report the addresses left out. The host is passed to `asm.Diff` as `DiffOptions.TruncatedIPs` at
+  finalize and at recovery: inventory reconciliation reads no omitted address as absent (no shadow IT, no possibly
+  decommissioned from it; while any set is truncated no inventory address is possibly decommissioned, a conservative
+  rule until per-address accounting exists). A write that fails is still `observation_missing`. Observations without
+  `omitted` (every earlier one) are complete sets. The guard's 64-entry cut is kept: the selection is fully
+  deterministic only within it, and omitted addresses grant nothing (no classification, authorization or scope
+  change). A family the guard cut entirely is stored as an empty `addrs` with `omitted` ≥ 1 (an empty `addrs` is
+  refused otherwise): incompleteness only, never presence, absence, coverage or NXDOMAIN.
+- Projection divergence (known limitation, review B1, option B). The stored observations keep one value per tool,
+  endpoint and kind in a run, so a port that closed between two scans of a host in one run, or a service, TLS or HTTP
+  value that changed between two probes, keeps its first value in `assets.json`. Such a run is now partial with stop
+  reason `projection_divergence` (counter `projection_divergences`, the keys listed in `summary.md`): it removes,
+  closes and resolves nothing and is never a baseline. Detection is per endpoint: a later probe refused as a conflict
+  is compared with the stored observation of the same endpoint, kind and tool (service name; TLS fingerprint,
+  `not_after`, protocols and ciphers of two complete sweeps; HTTP requested status with requested status and final
+  same-host status with final status), and a stored open port with the last
+  scan of the same address. A repeat that differs only in time or evidence reference, a scan of another address of a
+  round-robin host, values not retained, a cut TLS sweep, address sets, candidates and listed IP literals raise no
+  divergence. A value that changes and changes back (X, Y, X) still counts (conservative), and a divergence that
+  cannot be recorded counts as an observation write failure (`observation_missing`). A recovered run cannot be checked (no buffer) and is partial anyway. Exact parity (durable ordered
+  observations) is #614.
+- `http.status` keeps its released meaning, the final same-host hop after redirects (owner decision D1 on #386). The
+  durable `http` observation gains an optional `final_status` (no migration; no redirect URL is stored), and
+  `assets.json` gains `http.requested_status`, the status of the requested URL itself. An observation written before
+  this release that followed a redirect has no final status: `http.status` is then omitted and marked `not_retained`,
+  never taken from the root. Divergence detection compares requested with requested and final with final.
+- Downgrade: a complete run's `assets.json` now carries `not_retained` (and `conflicts` when sources disagree, and
+  `http.requested_status`). v0.8.9m
+  and earlier refuse such a file as a baseline, so each of their runs ends failed `baseline_unreadable` while the newest
+  complete run is one written by this release. Nothing resets a baseline automatically. The way back is the
+  pre-upgrade backup (database and `data/`), verified after the restore; a baseline rebuild without a backup is an
+  explicit operator decision, and no step deletes an observation or a finding. A downgrade below this release is not
+  claimed as supported: the procedure is documented but not tested. See `docs/schema-upgrade.md`, "Going back below
+  the producer switch".
+
+### Changed: an owned IP literal is listed, not present, until a probe observes it (#386, Refs #393)
+
+- Behaviour change of normal runs (owner decisions on #386 of 2026-12-23, Q1 to Q5, accepted as a deliberate semantic
+  correction). Recording an owned IP address with `asm_record_asset` lists it: scope membership only. A literal the run
+  listed without a qualifying observation (an open port, a service, a TLS handshake, an HTTP answer) is no longer in
+  `assets.json` (also not in the live view of a running run or a failed run's salvage), is not a `new_assets` entry and
+  is no miss: a baseline entry of it is carried unchanged, `missed_runs` neither reset nor incremented, never pending
+  or removed, and no finding is resolved by it. A literal a probe observed is present with `first_seen` at its first
+  stored observation, not at its listing. The run counter `assets` counts the present assets only. Existing historical
+  observations, the imported legacy history included, are unchanged.
+- Migration `5026_asm_listed.sql` (downgrade-safe: yes; the next number after `5025`, ADR 0022 C10): the table `asm_listed_addresses` stores, once per run at finalize and in its transaction, every owned literal
+  the run listed with its listing time (address, source, run, time; no host name, banner, secret or digest; at most
+  5,000 per run). The projection of the durable model reads it back. Like the candidate record (#612), the listing of
+  a run that is not running is refused with `db.ErrASMRunNotRunning`: nothing is listed or pruned for an ended run.
+  Drop recipe `rollback-drop-5026.sql` runs first of all the recipes; see `docs/schema-upgrade.md`.
+- Retention of the listing (owner decision R1 of 2026-12-23): the finalize transaction prunes a schedule's
+  `asm_listed_addresses` to the retained runs (the run, the newest runs up to `retention_runs`, and the baseline, which
+  is never pruned), at most (`retention_runs` + 1) × 5,000 rows per schedule: 55,000 at the default of 10, 5,005,000 at
+  the largest allowed `retention_runs` (1000). A failed finalize prunes nothing.
+- Global inventory (owner decision R3 of 2026-12-23): an owned IP literal a run only listed no longer creates or
+  updates a row in the global `assets` table (the Assets page); a literal a probe observed gets its row as before.
+  Existing rows are not deleted.
+- The owned IP literal is no longer a blocker of the `assets.json` producer switch: no blocker is left. The producer
+  is switched by its own entry above.
+
+### Fixed: the Docker runner's Kill needs proof that the in-container kill finished (Refs #620)
+
+- `DockerBackend.Kill` (task Pause/Stop in `artex-runner` mode) used to report success in two cases, keeping the worker:
+  - when the kill-uid exec's stream was cut by its 5 s deadline, because the copy error was discarded;
+  - when Docker reported the exec as still running, because `"ExitCode": null` decoded as 0 and `Running` was ignored.
+- Success now requires a finished exec with exit 0, read with a bounded inspect (the inspect used to run with no
+  timeout while the task's lifecycle lock was held). Every other outcome force-removes the worker container, as the
+  existing fail-closed fallback does. The workspace is kept.
+
 ### Fixed: the skill snapshot root and the sandbox tests no longer depend on the umask (Refs #625)
 
 - `sandbox.ConfigureSkillSnapshot` now gives a snapshot root it creates the documented mode (0755 in the image, 0700
@@ -63,12 +256,12 @@ All notable changes to this project are documented in this file. The format is b
   "unverified"`) the run did not record when its `dns_resolve` entry is ok or observed (ADR 0022 C7, owner decision of
   2026-12-23). A resolving name proves neither presence nor absence: the candidate is carried unchanged, never counted
   as a miss, and listed in `changes.json` `unverified` with the new reason `candidate_no_credit`. Owned assets keep
-  the positive-observation reset. The rule gap is no longer a blocker of the `assets.json` producer switch; the owned
-  IP literal still is.
+  the positive-observation reset. The rule gap is no longer a blocker of the `assets.json` producer switch (the owned
+  IP literal, its last blocker, was removed later in this release, see the entries above).
 
 ### Added: bounded unverified ASM candidates and non-retained values (#386, Refs #246 #362)
 
-- Migration `5025_asm_candidates.sql` (downgrade-safe: yes; the next number after `5024`, provisional until merge, ADR
+- Migration `5025_asm_candidates.sql` (downgrade-safe: yes; the next number after `5024`, final (merged in #599), ADR
   0022 C10): three new tables, `asm_candidate_assets`, `asm_candidate_observations` and `asm_candidate_runs`. A run's
   unverified candidates are stored at finalize, in its transaction, as unverified metadata only (host, addresses,
   classification, source, run, time; no banner, issuer, secret or digest), at most 2,000 per run and 20,000
@@ -80,10 +273,10 @@ All notable changes to this project are documented in this file. The format is b
   (set only when non-zero), and a `summary.md` line when a run's candidate record is truncated, unstorable or refused.
 - `assets.json` may carry the optional asset field `not_retained` (`ports[].version`, `tls.issuer`): values the durable
   model does not store, which `asm.Diff` reads as unknown and never reports as a version or certificate change. It is
-  omitted while empty, so the output of a normal run (written from the run's buffer) is unchanged; today it appears
-  only in the `assets.json` of a recovered run, which is also given the presence-epoch `first_seen` (the run's first
-  observation of the asset; the durable rows keep the first sighting). A binary from before this change refuses such a
-  file as a baseline, and a recovered run is never one.
+  omitted while empty. With the producer switch (entry above) it appears in the `assets.json` of every run with a port
+  or TLS, and a recovered run's file is also given the presence-epoch `first_seen` (the run's first observation of the
+  asset; the durable rows keep the first sighting). A binary from before this change refuses such a file as a
+  baseline (see the downgrade note of the producer switch).
 
 ### Changed: the ASM run-files ZIP is staged on disk (Refs #239, D8)
 
@@ -127,8 +320,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added: declared API responses are kept, bodyless ones included (#324, Refs #328)
 
-- Migration `5024_asm_api_response_declarations.sql` (downgrade-safe: yes; the next number after `5023`, provisional until
-  merge, ADR 0022 C10): two new tables, `asm_api_response_sets` and `asm_api_response_declarations`. An offline OpenAPI
+- Migration `5024_asm_api_response_declarations.sql` (downgrade-safe: yes; the next number after `5023`, final (merged
+  in #569), ADR 0022 C10): two new tables, `asm_api_response_sets` and `asm_api_response_declarations`. An offline OpenAPI
   import now stores, per operation, whether it declares responses and, per declared response, its status selector
   (`100`-`599`, `1XX`-`5XX`, `default`), whether it declares content and its description: bounded to 1024 bytes,
   whitespace collapsed, no control or format character, none of ``< > & ` ]( // www.`` or a `javascript:`, `vbscript:`
@@ -169,8 +362,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed: source-specific ASM observations are kept side by side (#542, Refs #246)
 
-- Migration `5023_asm_observation_source_key.sql` (downgrade-safe: yes; the next number after `5022`, provisional until
-  merge, ADR 0022 C10): the primary key of `asm_observations` gains `source`. Another source's observation of the same
+- Migration `5023_asm_observation_source_key.sql` (downgrade-safe: yes; the next number after `5022`, final (merged
+  in #548), ADR 0022 C10): the primary key of `asm_observations` gains `source`. Another source's observation of the same
   subject and kind in one run is stored as its own row instead of being refused (ADR 0022 C7). An identical re-delivery
   from the same source is still a no-op replay, and other content from the same source is still a conflict. Existing
   rows, their read order and the `assets.json` of a single-source run are unchanged. With two sources, the projection

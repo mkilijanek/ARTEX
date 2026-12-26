@@ -107,12 +107,12 @@ WHERE i.indrelid = 'asm_api_parameter_observations'::regclass AND i.indisprimary
 func TestMigrationAPIIndexOrderOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "idxorderolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil})
+	older := migrationSet(t, fstest.MapFS{indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil, listedMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5022", indexOrderMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5025")
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5026")
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	requireIndexOrderIndex(t, "after the older binary start", conn, true)
@@ -217,7 +217,7 @@ func TestMigrationAPIIndexOrderDropRecipeIsGuardedAndReversible(t *testing.T) {
 // changes nothing.
 func TestMigrationAPIIndexOrderUpgradeKeepsRowsAndPrunes(t *testing.T) {
 	tmp := migrationTemp(t, "idxorderupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil, listedMigration: nil}))
 	conn := tmp.Conn(t)
 	requirePruneIndex(t, "before the upgrade", conn, true)
 	requireIndexOrderIndex(t, "before the upgrade", conn, false)
