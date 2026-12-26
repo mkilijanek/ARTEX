@@ -237,9 +237,10 @@ whitespace-only (`artifact_invalid`), or a well-formed list with a field this re
 - **bbot's `legba` module runs in the panel image** (#694, merged `e545a554`; #691): the binary is on PATH for the
   tool user, sha256- and version-pinned. No release-candidate panel image has been built with this change yet; one
   build before the tag is a #559 section B item.
-- **Third-party tools in the panel image:** HIGH/CRITICAL scanner findings in bundled third-party tools (not ARTEX
-  binaries; for example goldmark below its fixed version in `subfinder` and in bbot's `gowitness`, see #553): residual
-  risk statement pending owner decision (Q9, see #553). The RC image scan (#559 section B) has not run.
+- **Third-party tools in the panel image:** HIGH/CRITICAL scanner findings in bundled third-party tools, not ARTEX
+  binaries (pre-RC triage of a local build of integration candidate `c17f5692` on #553; for example bbot's
+  `fingerprintx` with an old Go standard library, and the npm bundled with Node): residual risk statement pending
+  owner decision (Q9, see #553). The RC image scan (#559 section B) has not run.
 
 ## Dependency exception
 
@@ -338,7 +339,8 @@ the reference catalog hashes), not a migration. The latest migration remains **5
   stop `artex` and `artex-runner`; `dropdb` and `createdb`, then the README restore command; move `data/` aside and
   extract the archive as root with `tar --numeric-owner -xzpf` at the installation root (never into the existing
   `data/`); restore `./skills` if you archived it; start and check the `[schema] drift` line. That procedure ends with
-  `docker compose start`, which keeps the container and its `jwt.key`: recreate the container afterwards (next item).
+  `docker compose start`, which keeps the container and its `jwt.key`: recreate the container afterwards ("Sessions
+  after a restore" below).
 - **Schema drift after a restore.** Restoring the pre-upgrade (v0.8.9m) dump and starting v0.8.9m on it, or upgrading
   it again, logs `[schema] drift: none`. A database restored from a **v0.9.0m** dump (a backup taken after the
   upgrade) logs `[schema] drift: 1 difference ... changed constraint
@@ -371,9 +373,9 @@ the reference catalog hashes), not a migration. The latest migration remains **5
   re-upgrade; (B) refusal of a truncated import; (C) a PostgreSQL restore drill using `scripts/backup.sh` and the
   documented restore command; (D) a data-volume restore drill with the real v0.8.9m and target servers
   (`backup.sh --with-data`, `data/` and database restore, v0.8.9m start on the restored installation, re-upgrade, and
-  a restore of the target's own backup). A–C passed on a local integration probe; D ran on main `e545a554` and on a local merge of
-  main with #670, where every D check that ran passed except D7b (the drift above, fixed by #725). None of this is
-  release evidence. The gate must pass on the exact RC SHA (#559 section B, #393).
+  a restore of the target's own backup). A–C passed on a local integration probe; D ran on main `e545a554` and on a
+  local merge of main with #670, where every D check that ran passed except D7b (the drift above, fixed by #725). None
+  of this is release evidence. The gate must pass on the exact RC SHA (#559 section B, #393).
 
 ## References
 
