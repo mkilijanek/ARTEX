@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: a database restored from a 0.9.0m dump no longer reports schema drift (Refs #393, #559)
+
+- The startup drift report compared the text of `pg_get_constraintdef`. The CHECK of migration `5024` deparses as
+  `((a AND b) AND c)` after the migration and as `(a AND b AND c)` after `pg_dump` and a restore, so every restored
+  database logged `drift: 1 difference ... changed constraint asm_api_response_declarations.asm_api_response_declarations_description_check`
+  (upgrade gate scenario D, check D7b). The catalog now drops the parentheses of an AND chain nested in another AND
+  chain before it hashes a constraint (`db/catalog/normalize.go`); nothing else is normalized, and a definition the
+  normalization does not fully understand is hashed unchanged. The reference catalog is regenerated: three
+  constraint lines change (`asm_api_response_declarations_description_check`, `asm_api_operation_claim_changes_added_check`,
+  `asm_run_coverage_attempts_check`), no migration changes.
+- New test `TestUpgradeDumpAndRestoreIntoAFreshDatabaseHasNoDrift`: migrate, `pg_dump`, restore with `psql` into a
+  fresh database, start, require `drift: none`. The upgrade gate minimum is 263.
+
 ### Fixed: bbot's legba module can run in the panel image (Closes #691)
 
 - The root `Dockerfile` leaves the `legba` binary in bbot's temp directory no longer. Like `docker/base/Dockerfile`,
