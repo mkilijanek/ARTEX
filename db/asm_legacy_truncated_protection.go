@@ -163,8 +163,8 @@ ORDER BY i.schedule_id`, asmLegacyProtectionReleaseKey)
 
 // ReleaseASMLegacyTruncatedProtection releases the protection of a schedule: the explicit admin action of decision Q-R.
 // operator is the authenticated account that releases it and must not be empty. It records the release (operator,
-// time, what was protected) in one transaction, under a lock on the schedule's marker, and returns the state before
-// the release with Release set. ErrASMNotFound, ErrASMLegacyProtectionNotApplicable, ErrASMLegacyProtectionReleased.
+// time, what was protected) in one transaction, under a lock on the schedule's marker, and returns the state after
+// the release (not protected, Release set; on a refusal, the state as read). ErrASMNotFound, ErrASMLegacyProtectionNotApplicable, ErrASMLegacyProtectionReleased.
 func (d *DB) ReleaseASMLegacyTruncatedProtection(ctx context.Context, scheduleID int64, operator string) (st ASMLegacyTruncatedProtection, err error) {
 	operator = strings.TrimSpace(operator)
 	if operator == "" {
@@ -212,6 +212,9 @@ func (d *DB) ReleaseASMLegacyTruncatedProtection(ctx context.Context, scheduleID
 	if err = tx.Commit(); err != nil {
 		return st, err
 	}
+	// The state after the release: nothing is protected any more (the protected set is empty once the release key
+	// exists), and the record says what was protected.
 	st.Release = &rel
+	st.Protected, st.Exhausted, st.Artifacts, st.Bytes = false, false, 0, 0
 	return st, nil
 }

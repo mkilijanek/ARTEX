@@ -158,42 +158,45 @@ func TestASMLegacyTruncatedOriginalsSurviveUpgradeAndRetention(t *testing.T) {
 	}
 }
 
-// Limit exhaustion: a schedule imported with runs_truncated > 0 that has more legacy originals than the limit keeps
-// every one of them (nothing is cut to the limit), and the prune report and the state say the protection is exhausted.
+// Limit exhaustion: a schedule imported with runs_truncated > 0 keeps every one of its legacy originals whatever their
+// number (nothing is cut to the limit). Exactly the limit (500) is not exhausted; one more (501) and beyond (503) is,
+// and the prune report and the state say so.
 func TestASMLegacyTruncatedOriginalsExhaustionDeletesNothing(t *testing.T) {
 	d := startup(t, dbtest.TempDatabase(t, dbtest.RequireServer(t), "qrexhaust").DSN)
 	ctx := context.Background()
-	sid := apiTestSchedule(t, d, "qr-exhausted")
-	total := ASMLegacyTruncatedProtectionLimit + 3
-	if _, err := d.Exec(`INSERT INTO asm_runs (schedule_id, status, complete, started_at, finished_at)
+	for _, total := range []int{ASMLegacyTruncatedProtectionLimit, ASMLegacyTruncatedProtectionLimit + 1, ASMLegacyTruncatedProtectionLimit + 3} {
+		wantExhausted := total > ASMLegacyTruncatedProtectionLimit
+		sid := apiTestSchedule(t, d, fmt.Sprintf("qr-exhausted-%d", total))
+		if _, err := d.Exec(`INSERT INTO asm_runs (schedule_id, status, complete, started_at, finished_at)
 SELECT $1, $2, true, $3::timestamptz + g * interval '1 hour', $3::timestamptz + g * interval '1 hour' + interval '1 minute' FROM generate_series(1, $4) g`,
-		sid, ASMRunComplete, legacyT1, total); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.Exec(`INSERT INTO asm_run_artifacts (run_id, name, content, sha256, size)
+			sid, ASMRunComplete, legacyT1, total); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Exec(`INSERT INTO asm_run_artifacts (run_id, name, content, sha256, size)
 SELECT id, 'assets.json', '[]'::bytea, encode(sha256('[]'::bytea), 'hex'), 2 FROM asm_runs WHERE schedule_id = $1`, sid); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.Exec(`INSERT INTO asm_legacy_imports (schedule_id, counts, over_cap) VALUES ($1, '{"runs_imported":499,"runs_truncated":1,"runs_over_cap":3}'::jsonb, true)`, sid); err != nil {
-		t.Fatal(err)
-	}
-	all := legacyArtifactRuns(t, d, sid, "assets.json")
-	pr, err := d.PruneASMArtifacts(ctx, sid, 1, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := legacyArtifactRuns(t, d, sid, "assets.json"); !slices.Equal(got, all) {
-		t.Errorf("kept %d of %d originals: an exhausted protection deleted protected data", len(got), len(all))
-	}
-	if pr.Deleted != 0 || !pr.TruncatedOriginalsExhausted || pr.TruncatedOriginalsProtected != int64(total) || pr.TruncatedOriginalsKept != int64(total-1) {
-		t.Errorf("prune report %+v, want nothing deleted, %d protected, exhausted", pr, total)
-	}
-	st, err := d.ASMLegacyTruncatedProtectionState(ctx, sid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !st.Protected || !st.Exhausted || st.Artifacts != int64(total) || st.Limit != ASMLegacyTruncatedProtectionLimit {
-		t.Errorf("state %+v, want protected and exhausted", st)
+			t.Fatal(err)
+		}
+		if _, err := d.Exec(`INSERT INTO asm_legacy_imports (schedule_id, counts, over_cap) VALUES ($1, '{"runs_imported":499,"runs_truncated":1}'::jsonb, false)`, sid); err != nil {
+			t.Fatal(err)
+		}
+		all := legacyArtifactRuns(t, d, sid, "assets.json")
+		pr, err := d.PruneASMArtifacts(ctx, sid, 1, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := legacyArtifactRuns(t, d, sid, "assets.json"); !slices.Equal(got, all) || len(all) != total {
+			t.Errorf("%d originals: kept %d of %d: the protection deleted protected data", total, len(got), len(all))
+		}
+		if pr.Deleted != 0 || pr.TruncatedOriginalsExhausted != wantExhausted || pr.TruncatedOriginalsProtected != int64(total) || pr.TruncatedOriginalsKept != int64(total-1) {
+			t.Errorf("%d originals: prune report %+v, want nothing deleted, %d protected, exhausted %v", total, pr, total, wantExhausted)
+		}
+		st, err := d.ASMLegacyTruncatedProtectionState(ctx, sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.Protected || st.Exhausted != wantExhausted || st.Artifacts != int64(total) || st.Limit != ASMLegacyTruncatedProtectionLimit {
+			t.Errorf("%d originals: state %+v, want protected, exhausted %v", total, st, wantExhausted)
+		}
 	}
 }
 
@@ -207,7 +210,9 @@ func TestASMLegacyImportNullArtifact(t *testing.T) {
 		}
 	}
 	for _, doc := range []string{`{}`, `"x"`, `"null"`, `0`, `true`, `null null`, `null []`, `nul`, `Null`, `[null]`,
-		`[{"host":"www.example.com","ownership":"owned"}, null]`, `{"assets":null}`} {
+		`[{"host":"www.example.com","ownership":"owned"}, null]`, `{"assets":null}`,
+		// a stray closing bracket after a complete value (delta review B1)
+		`null]`, `null}`, `[]]`, `[]}`, `[null]]`, `[{"host":"www.example.com","ownership":"owned"}]]`, "[]\n}"} {
 		if _, err := asmLegacyCheckArtifact([]byte(doc)); !errors.Is(err, ErrASMLegacyArtifactInvalid) {
 			t.Errorf("%q: %v, want artifact_invalid", doc, err)
 		}
@@ -223,7 +228,8 @@ func TestASMLegacyImportNullArtifact(t *testing.T) {
 	if rep.Counts.RunsImported != 2 || legacyPending(t, d, sid) {
 		t.Errorf("import report %+v, want both runs imported (run %d with no asset)", rep.Counts, nullRun)
 	}
-	for i, doc := range []string{`{}`, `[null]`, `null null`} {
+	for i, doc := range []string{`{}`, `[null]`, `null null`, `null]`, `null}`, `[]]`, `[]}`, `[null]]`,
+		`[{"host":"www.example.com","ownership":"owned"}]]`} {
 		sid, bad := legacyRefusalSchedule(t, d, fmt.Sprintf("null-%d", i), []byte(doc), false)
 		_, err := d.ImportASMLegacyHistory(ctx, sid, DefaultASMLegacyImportLimits)
 		requireRefused(t, err, ErrASMLegacyArtifactInvalid, bad)

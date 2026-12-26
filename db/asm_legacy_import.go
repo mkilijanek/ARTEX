@@ -361,6 +361,13 @@ func asmLegacyCheckArtifact(content []byte) (asm.Snapshot, error) {
 	if len(trimmed) == 0 {
 		return asm.Snapshot{}, fmt.Errorf("%w (empty or whitespace only)", ErrASMLegacyArtifactInvalid)
 	}
+	// The whole document must be one valid JSON value. asm.ParseSnapshot's decoder stops after the first value and only
+	// rejects trailing data that starts another value, so a stray ']' or '}' after it (null], []], [{...}]]) would pass;
+	// ParseSnapshot is shared with the baseline reads and is not changed here.
+	if !json.Valid(trimmed) {
+		var v any
+		return asm.Snapshot{}, fmt.Errorf("%w (%s)", ErrASMLegacyArtifactInvalid, asmLegacyParseFault(json.Unmarshal(trimmed, &v)))
+	}
 	// A valid JSON null is the empty list (owner decision Q-N of 2026-12-26 on #675): it is normalized to [] explicitly
 	// rather than relying on the decoder leaving the list nil. Only the top-level literal null: anything else that is not
 	// a list of assets (an object, a string, a number, a boolean, trailing data after null, a null entry) is refused below.

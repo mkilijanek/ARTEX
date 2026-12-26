@@ -31,10 +31,10 @@ All notable changes to this project are documented in this file. The format is b
   across restarts, upgrades and retention cycles. Above 500 originals per schedule the protection is reported as
   exhausted and still deletes nothing. The state is on `GET /api/asm/schedules/{id}/legacy-protection` (admin) and in
   the `[asm]` log lines of every start and prune. Only `POST /api/asm/schedules/{id}/legacy-protection/release` with
-  `{"confirm": true}`, admin only, removes it; it records the operator and what was protected and is logged as an
-  `[audit]` line.
+  `{"confirm": true}`, admin only, removes it; it records the operator and what was protected, and every admin attempt
+  (including an unconfirmed one) is logged as an `[audit]` line.
 - A legacy `assets.json` that is exactly `null` is read as `[]` (owner decision Q-N); other non-list values, trailing
-  data and `null` entries in the list are `artifact_invalid`.
+  data (including a stray `]` or `}` after a complete value) and `null` entries in the list are `artifact_invalid`.
 - No migration. Schedules already imported by v0.8.9m keep their markers and rows (their `runs_truncated` may be
   non-zero) and are not imported again. A database backup holds the same cut bytes, so restoring one does not lift a
   refusal; the operator procedure and the open disposition of a permanently truncated original are in

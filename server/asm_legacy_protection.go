@@ -59,11 +59,14 @@ func (s *Server) asmReleaseLegacyProtection(w http.ResponseWriter, r *http.Reque
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
 	dec.DisallowUnknownFields()
+	operator := operatorSubject(r)
 	if err := dec.Decode(&body); err != nil || !body.Confirm {
+		// An unconfirmed attempt changes nothing; it is audited like every other attempt (the body is not logged).
+		log.Printf("[audit] asm legacy-protection release: schedule=%d operator=%s remote=%s result=unconfirmed",
+			id, auditField(operator), auditField(r.RemoteAddr))
 		writeErr(w, 400, `the release must be confirmed with the body {"confirm": true}`)
 		return
 	}
-	operator := operatorSubject(r)
 	result := "ok"
 	st, err := pg.ReleaseASMLegacyTruncatedProtection(r.Context(), id, operator)
 	switch {
@@ -77,9 +80,15 @@ func (s *Server) asmReleaseLegacyProtection(w http.ResponseWriter, r *http.Reque
 	default:
 		result = "error"
 	}
-	// One content-free audit line per attempt: who, which schedule, what was protected, the outcome.
+	// One content-free audit line per attempt: who, which schedule, what was protected, the outcome. On success st is
+	// the state after the release, and what was protected is in its release record.
+	artifacts, bytes, exhausted := st.Artifacts, st.Bytes, st.Exhausted
+	if result == "ok" && st.Release != nil {
+		artifacts, bytes = st.Release.Artifacts, st.Release.Bytes
+		exhausted = artifacts > int64(db.ASMLegacyTruncatedProtectionLimit)
+	}
 	log.Printf("[audit] asm legacy-protection release: schedule=%d operator=%s remote=%s runs_truncated=%d artifacts=%d bytes=%d exhausted=%v result=%s",
-		id, auditField(operator), auditField(r.RemoteAddr), st.RunsTruncated, st.Artifacts, st.Bytes, st.Exhausted, result)
+		id, auditField(operator), auditField(r.RemoteAddr), st.RunsTruncated, artifacts, bytes, exhausted, result)
 	switch result {
 	case "ok":
 		writeJSON(w, 200, st)

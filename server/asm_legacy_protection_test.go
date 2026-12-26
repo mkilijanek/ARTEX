@@ -77,8 +77,9 @@ func TestASMLegacyProtectionReleaseIsAdminOnlyAndAudited(t *testing.T) {
 			}
 		}
 	})
-	if strings.Contains(logged, "[audit]") {
-		t.Errorf("a refused request was logged as a release attempt:\n%s", logged)
+	// The analyst never reaches the handler (the admin route refuses it); each unconfirmed admin attempt is audited.
+	if n := strings.Count(logged, "[audit] asm legacy-protection release:"); n != 5 || strings.Count(logged, "result=unconfirmed") != 5 {
+		t.Errorf("%d audit lines for the 5 unconfirmed attempts, want 5 with result=unconfirmed:\n%s", n, logged)
 	}
 	if st := state(); !st.Protected || st.Release != nil {
 		t.Fatalf("a refused release changed the state: %+v", st)
@@ -91,6 +92,13 @@ func TestASMLegacyProtectionReleaseIsAdminOnlyAndAudited(t *testing.T) {
 		w := f.request("POST", path+"/release", `{"confirm":true}`)
 		if w.Code != 200 {
 			t.Fatalf("admin release: %d %s", w.Code, w.Body)
+		}
+		var got db.ASMLegacyTruncatedProtection
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Protected || got.Artifacts != 0 || got.Release == nil || got.Release.Artifacts != 2 || got.Release.ReleasedBy != "ARTEX" {
+			t.Errorf("release response %+v, want the state after the release", got)
 		}
 		if w := f.request("POST", path+"/release", `{"confirm":true}`); w.Code != 409 {
 			t.Errorf("second release: %d, want 409", w.Code)

@@ -1030,16 +1030,21 @@ source run of its imported observations, the sha256 of the `assets.json` that wa
     - *Release (the only way to remove it).* `POST /api/asm/schedules/{id}/legacy-protection/release` with the body
       `{"confirm": true}`, admin accounts only (an analyst gets 403). It records the operator, the time, `runs_truncated`
       and the number and bytes of the protected originals in the `settings` table (key
-      `asm_legacy_truncated_protection_released:<id>`; no schema change), and writes one audit line per attempt:
+      `asm_legacy_truncated_protection_released:<id>`; no schema change), and writes one audit line per admin attempt:
       `[audit] asm legacy-protection release: schedule=<id> operator=<user> remote=<addr> runs_truncated=<n>
       artifacts=<n> bytes=<n> exhausted=<bool> result=ok|not_found|not_applicable|already_released|error` (no artifact
-      content). 409 for a schedule without such a protection (a pending import's kept set is released only by its
+      content; on success the counts are what was protected), and `... result=unconfirmed` for a request without
+      `{"confirm": true}` (400, nothing changes, the body is not logged). A non-admin request is refused by the admin route
+      gate before the handler (403) and writes no line of its own. The response of a successful release is the state
+      after it (`protected: false`, `release` set). 409 for a schedule without such a protection (a pending import's kept set is released only by its
       import) or one already released. From the next prune on, the originals follow `retention_runs`: release only once
       the disposition of the truncated originals is decided, and after a backup if they must be kept.
   - *`null` as `assets.json` (owner decision Q-N of 2026-12-26 on #675).* A legacy `assets.json` that is exactly the JSON
     literal `null` (surrounding whitespace allowed) is normalized to the empty list `[]` and imported as a run with no
     asset. Nothing else is normalized: malformed JSON, a value of another type (object, string, number, boolean),
-    trailing data after `null` and a `null` entry inside the list are refused as `artifact_invalid`.
+    trailing data after `null` (including a stray closing bracket: `null]`, `[]]`, `[]}`) and a `null` entry inside the
+    list are refused as `artifact_invalid`: the importer requires the whole document to be one valid JSON value before it
+    decodes it (`asm.ParseSnapshot`, shared with the baseline reads, is unchanged).
   - *Legacy runs only.* Runs with a coverage marker or with an observation of another source (the durable path), runs
     that have not ended and runs without an `assets.json` are skipped and counted.
   - *Nothing manufactured.* An entry is an observation of its run only when the run's diff stamped it (`missed_runs` 0
