@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<!DOCTYPE items [
+<!ELEMENT items (item*)>
+<!ATTLIST items burpVersion CDATA "">
+<!ELEMENT item (time, url, host, port, protocol, method, path, extension, request, status, responselength, mimetype, response, comment)>
+<!ELEMENT request (#PCDATA)>
+<!ATTLIST request base64 (true|false) "false">
+]>
+<items burpVersion="2026.1" exportTime="Tue Dec 01 10:00:00 CET 2026">
+  <item>
+    <time>Tue Dec 01 10:00:00 CET 2026</time>
+    <url><![CDATA[https://app.example.test/api?api_key=S3NTINEL&q=1]]></url>
+    <host ip="192.0.2.10">app.example.test</host>
+    <method><![CDATA[GET]]></method>
+    <path><![CDATA[/api?api_key=S3NTINEL&q=1]]></path>
+    <request base64="true"><![CDATA[R0VUIC9hcGk/YXBpX2tleT1TM05USU5FTCZxPTEgSFRUUC8xLjENCkhvc3Q6IGFwcC5leGFtcGxlLnRlc3QNCkF1dGhvcml6YXRpb246IERpZ2VzdCB1c2VybmFtZT0idSIsDQogcmVzcG9uc2U9IlMzTlRJTkVMIg0KQ29va2llOiBhPVMzTlRJTkVMDQpYLUZvbGRlZDogb25lDQoJdHdvDQoNCg==]]></request>
+    <status>200</status>
+    <response base64="true"><![CDATA[SFRUUC8xLjEgMjAwIE9LDQpTZXQtQ29va2llOiBhPVMzTlRJTkVMDQpTZXQtQ29va2llOiBiPVMzTlRJTkVMDQpDb250ZW50LVR5cGU6IGFwcGxpY2F0aW9uL29jdGV0LXN0cmVhbQ0KDQoAAf8NCg0KdGFpbA==]]></response>
+    <comment>S3NTINEL</comment>
+  </item>
+  <item>
+    <url>http://app.example.test/plain</url>
+    <method>POST</method>
+    <request base64="false"><![CDATA[POST /plain HTTP/1.1
+Host: app.example.test
+
+a=1]]></request>
+    <status></status>
+    <response base64="false"></response>
+  </item>
+</items>

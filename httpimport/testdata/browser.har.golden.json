@@ -1,0 +1,125 @@
+{
+  "provenance": "operator_import",
+  "format": "har",
+  "source_sha256": "15a063bdec77a0e135afe67b6032e91256b6541ab7a62832f2c1a93ffb8b1443",
+  "source_bytes": 2743,
+  "redaction_policy": "artex/http-import-redaction/v1",
+  "exchanges": [
+    {
+      "index": 0,
+      "captured_at": "2026-12-01T09:00:00Z",
+      "method": "POST",
+      "url": "https://app.example.test/login;jsessionid=[redacted]/x?next=%2Fhome\u0026access_token=[redacted]\u0026r=[redacted]",
+      "status": 302,
+      "status_known": true,
+      "request_headers": [
+        {
+          "name": "authorization",
+          "value": "[redacted]"
+        },
+        {
+          "name": "Proxy-Authorization",
+          "value": "[redacted]"
+        },
+        {
+          "name": "Cookie",
+          "value": "[redacted]"
+        },
+        {
+          "name": "X-Api-Key",
+          "value": "[redacted]"
+        },
+        {
+          "name": "Referer",
+          "value": "https://app.example.test/cb?code=[redacted]\u0026ok=1"
+        },
+        {
+          "name": "Content-Type",
+          "value": "application/x-www-form-urlencoded"
+        }
+      ],
+      "request_body": {
+        "length": 17,
+        "sha256": "a53b52e8a09fa58715ec5a9cc78d1a2d658d13a0943c3ff9ac6d02dfb721e358",
+        "omitted": true
+      },
+      "response_headers": [
+        {
+          "name": "Set-Cookie",
+          "value": "[redacted]"
+        },
+        {
+          "name": "set-cookie",
+          "value": "[redacted]"
+        },
+        {
+          "name": "Location",
+          "value": "/home?session=[redacted]"
+        },
+        {
+          "name": "WWW-Authenticate",
+          "value": "Basic realm=\"app\""
+        },
+        {
+          "name": "Access-Control-Allow-Credentials",
+          "value": "true"
+        }
+      ],
+      "response_body": {
+        "length": 4,
+        "sha256": "0f4636c78f65d3639ece5a064b5ae753e3408614a14fb18ab4d7540d2c248543",
+        "omitted": true
+      },
+      "redacted": [
+        "url.userinfo",
+        "url.fragment",
+        "url.path",
+        "url.query",
+        "request.header:authorization",
+        "request.header:proxy-authorization",
+        "request.header:cookie",
+        "request.header:x-api-key",
+        "request.header:referer",
+        "response.header:set-cookie",
+        "response.header:location"
+      ]
+    },
+    {
+      "index": 2,
+      "method": "GET",
+      "url": "http://app.example.test:8080/blocked?page=2",
+      "status": 0,
+      "status_known": false,
+      "request_headers": [],
+      "request_body": {
+        "length": 0
+      },
+      "response_headers": [],
+      "response_body": {
+        "length": 0
+      }
+    },
+    {
+      "index": 3,
+      "method": "GET",
+      "url": "https://app.example.test/big.bin",
+      "status": 200,
+      "status_known": true,
+      "request_headers": [],
+      "request_body": {
+        "length": 0
+      },
+      "response_headers": [],
+      "response_body": {
+        "length": 0,
+        "unavailable": true
+      }
+    }
+  ],
+  "skipped": [
+    {
+      "index": 1,
+      "reason": "unsupported_scheme"
+    }
+  ]
+}
