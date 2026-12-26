@@ -41,15 +41,26 @@
 # no row is inserted. The digest leaves out exactly that column and those sequences (STARTUP_NOISE_* below); every other
 # column of agents and every other sequence is compared.
 #
+# Every database comparison is two-fold: the rows (digest, below) and the catalog (pg_dump --schema-only, normalized), so a
+# rollback recipe that leaves an index, constraint, function or type behind fails as well as one that loses a row. Every
+# start of the tree under test, and every start of the tag on a database of its own schema, must log "[schema] drift: none".
+#
+# The tree under test is a commit, never the working tree: it is exported with git archive like the tag, and its
+# migrations, rollback recipes and scripts/backup.sh are taken from that export. The probe source and this script are
+# those of the checkout that runs the gate; their sha256 is printed, so a run on the final candidate is reproducible with
+# the gate of the same commit.
+#
 # Usage:
 #   scripts/upgrade-gate-v089m.sh
 # Environment:
+#   UPGRADE_GATE_TARGET       the commit to upgrade to (default HEAD)
 #   UPGRADE_GATE_FROM_TAG     the release to upgrade from (default v0.8.9m)
 #   UPGRADE_GATE_FROM_COMMIT  the commit that tag must name (default 5f515ca41af5c6020ef0a7cb663b8b66b3e56e95)
 #   UPGRADE_GATE_PG_PORT      loopback port of the container (default 55734)
 #   UPGRADE_GATE_PG_IMAGE     default postgres:16-alpine
 # Needs git with the tag, docker (and gzip), go. Output: check lines and counts, hashes, versions; never row content or a password.
 set -euo pipefail
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/.."
 
 FROM_TAG="${UPGRADE_GATE_FROM_TAG:-v0.8.9m}"
@@ -76,27 +87,33 @@ die() { echo "upgrade-gate-v089m: FAIL $*" >&2; exit 1; }
 # --- the release tag and the two builds ---
 got="$(git rev-parse --verify -q "${FROM_TAG}^{commit}" 2>/dev/null)" || die "tag $FROM_TAG is not in this repository (fetch tags)"
 [ "$got" = "$FROM_COMMIT" ] || die "tag $FROM_TAG names $got, expected $FROM_COMMIT"
-HEAD_SHA="$(git rev-parse HEAD)"
-dirty=""; git diff --quiet HEAD -- . || dirty=" (working tree differs from HEAD)"
-info "from $FROM_TAG ${FROM_COMMIT:0:12} to HEAD ${HEAD_SHA:0:12}$dirty"
+TARGET="${UPGRADE_GATE_TARGET:-HEAD}"
+HEAD_SHA="$(git rev-parse --verify -q "${TARGET}^{commit}")" || die "target $TARGET is not a commit"
+gate_sum="$(cat "$SELF" scripts/upgradeprobe/main.go | sha256sum | cut -c1-16)"
+gate_commit="$(git rev-parse HEAD)"
+gate_state="committed"; git diff --quiet HEAD -- "$SELF" scripts/upgradeprobe/main.go 2>/dev/null && git ls-files --error-unmatch "$SELF" scripts/upgradeprobe/main.go >/dev/null 2>&1 || gate_state="NOT COMMITTED"
+info "target $HEAD_SHA (from $FROM_TAG $FROM_COMMIT)"
+info "gate: script+probe sha256 $gate_sum, checkout ${gate_commit:0:12} ($gate_state)"
 
-mkdir -p "$WORK/tag" "$WORK/bin"
-git archive "$FROM_COMMIT" | tar -x -C "$WORK/tag"
-mkdir -p "$WORK/tag/scripts/upgradeprobe"
-cp scripts/upgradeprobe/main.go "$WORK/tag/scripts/upgradeprobe/main.go"
+mkdir -p "$WORK/tag" "$WORK/head" "$WORK/bin"
 export GOPROXY=off GOFLAGS=-mod=readonly
-(cd "$WORK/tag" && go build -tags upgradeprobe -o "$WORK/bin/tag" ./scripts/upgradeprobe) || die "build of the probe in $FROM_TAG (offline: are its modules in the module cache?)"
-go build -tags upgradeprobe -o "$WORK/bin/head" ./scripts/upgradeprobe || die "build of the probe at HEAD"
+for side in tag head; do
+  commit="$FROM_COMMIT"; [ "$side" = head ] && commit="$HEAD_SHA"
+  git archive "$commit" | tar -x -C "$WORK/$side"
+  mkdir -p "$WORK/$side/scripts/upgradeprobe"
+  cp scripts/upgradeprobe/main.go "$WORK/$side/scripts/upgradeprobe/main.go"
+  (cd "$WORK/$side" && go build -tags upgradeprobe -o "$WORK/bin/$side" ./scripts/upgradeprobe) || die "build of the probe in ${commit:0:12} (offline: are its modules in the module cache?)"
+done
 
 # The tag's newest migration, and the migrations of HEAD newer than it (each needs a rollback recipe).
 tag_last="$(git ls-tree --name-only "$FROM_COMMIT" db/migrations/ | sed -n 's#^db/migrations/\([0-9]\{4\}\)_.*\.sql$#\1#p' | sort -n | tail -1)"
 [ -n "$tag_last" ] || die "no migration in $FROM_TAG"
-mapfile -t newer < <(ls db/migrations | sed -n 's#^\([0-9]\{4\}\)_.*\.sql$#\1#p' | sort -n | awk -v t="$tag_last" '$1+0 > t+0')
+mapfile -t newer < <(ls "$WORK/head/db/migrations" | sed -n 's#^\([0-9]\{4\}\)_.*\.sql$#\1#p' | sort -n | awk -v t="$tag_last" '$1+0 > t+0')
 head_last="${newer[-1]:-$tag_last}"
-info "tag newest migration $tag_last; newer at HEAD: ${newer[*]:-none}"
+info "tag newest migration $tag_last; newer at the target: ${newer[*]:-none}"
 for v in "${newer[@]}"; do
-  f=$(ls db/migrations/${v}_*.sql)
-  [ -f "db/testdata/upgrade/rollback-drop-$v.sql" ] || fail "migration $v has no rollback recipe db/testdata/upgrade/rollback-drop-$v.sql"
+  f=$(ls "$WORK"/head/db/migrations/${v}_*.sql)
+  [ -f "$WORK/head/db/testdata/upgrade/rollback-drop-$v.sql" ] || fail "migration $v has no rollback recipe db/testdata/upgrade/rollback-drop-$v.sql"
   head -1 "$f" | grep -q '^-- downgrade-safe: yes' || fail "migration $v is not downgrade-safe: yes (A5 and the rollback without the dump do not apply)"
 done
 
@@ -121,7 +138,31 @@ run() {
   local st=0
   env "$@" "$WORK/bin/$side" "$cmd" "$(dsn "$db")" >"$WORK/log.$n" 2>&1 || st=$?
   sed -e "s#$PG_PASS#<pw>#g" "$WORK/log.$n" | grep -E '^(upgradeprobe|import|start|seed|\[migrate\])' | sed "s#^#  [$side $cmd $db] #" || true
+  DRIFT="$(grep -o '\[schema\] drift: [a-z]*' "$WORK/log.$n" | head -1 | sed 's/^\[schema\] drift: //')"
   return $st
+}
+
+# drift_none LABEL: the last start logged "[schema] drift: none".
+drift_none() {
+  case "$DRIFT" in
+    none) pass "$1: the start reports schema drift: none" ;;
+    "") fail "$1: the start logged no schema drift report" ;;
+    *) fail "$1: the start reports schema drift ($DRIFT); see [schema] drift lines" ;;
+  esac
+}
+
+# schema DB FILE: the catalog of DB (pg_dump --schema-only), without comments and session settings.
+schema() {
+  docker exec "$CONTAINER" pg_dump --schema-only --no-owner --no-privileges -U "$PG_USER" -d "$1" \
+    | grep -vE '^(--|SET |SELECT pg_catalog\.set_config|\\(un)?restrict )' | sed '/^$/d' >"$2"
+}
+
+# same_schema A B WHAT: equal catalogs, else the differing statement lines (DDL, no data).
+same_schema() {
+  if cmp -s "$1" "$2"; then return 0; fi
+  echo "  catalog differences ($3):" >&2
+  diff "$1" "$2" | grep '^[<>]' | head -20 | sed 's/^/    /' >&2 || true
+  return 1
 }
 
 # The start-time side effects of seedBuiltins (see the header), left out of the digest.
@@ -169,18 +210,19 @@ restrict() { awk 'NR==FNR{k[$1" "$2]=1;next} (($1" "$2) in k)' "$1" "$2"; }
 rollback() {
   local db="$1" i
   for ((i = ${#newer[@]} - 1; i >= 0; i--)); do
-    psqlc "$db" <"db/testdata/upgrade/rollback-drop-${newer[i]}.sql" >/dev/null 2>"$WORK/rb.err" || { sed 's#^#    #' "$WORK/rb.err" >&2; return 1; }
+    psqlc "$db" <"$WORK/head/db/testdata/upgrade/rollback-drop-${newer[i]}.sql" >/dev/null 2>"$WORK/rb.err" || { sed 's#^#    #' "$WORK/rb.err" >&2; return 1; }
   done
 }
 
 # ================= database A =================
 A=gate_a
 run tag seed "$A" || die "seed with $FROM_TAG"
-L0="$(ledger $A)"; digest $A "$WORK/A0"
+L0="$(ledger $A)"; digest $A "$WORK/A0"; schema $A "$WORK/S_A0"
 [ "${L0##* }" = "$((10#$tag_last))" ] && pass "A1 the $FROM_TAG start leaves the ledger at $tag_last" || fail "A1 ledger after the $FROM_TAG start ends at ${L0##* }, want $tag_last"
 
 if run head start "$A"; then
-  L1="$(ledger $A)"; digest $A "$WORK/A1"
+  drift_none "A2c the HEAD start on the $FROM_TAG database"
+  L1="$(ledger $A)"; digest $A "$WORK/A1"; schema $A "$WORK/S_A1"
   want="$L0"; for v in "${newer[@]}"; do want="$want $((10#$v))"; done
   [ "$L1" = "$want" ] && pass "A2a the start of HEAD applies exactly ${newer[*]:-nothing}" || fail "A2a ledger after the HEAD start: [$L1], want [$want]"
   # existing tables and sequences: identical except the ledger, which gains the rows of the newer migrations
@@ -216,20 +258,23 @@ if [ "${#newer[@]}" -gt 0 ]; then
 fi
 
 if rollback "$A"; then
-  digest $A "$WORK/A5"
-  same "$WORK/A0" "$WORK/A5" "rollback" && pass "A6 the rollback recipes give back the $FROM_TAG ledger and every table byte for byte" || fail "A6 the database after the rollback differs from the $FROM_TAG database"
+  digest $A "$WORK/A5"; schema $A "$WORK/S_A5"
+  same "$WORK/A0" "$WORK/A5" "rollback" && pass "A6a the rollback recipes give back the $FROM_TAG ledger and every row and sequence" || fail "A6a the rows after the rollback differ from the $FROM_TAG database"
+  same_schema "$WORK/S_A0" "$WORK/S_A5" "rollback" && pass "A6b the rollback recipes give back the $FROM_TAG catalog exactly" || fail "A6b the catalog after the rollback differs from the $FROM_TAG catalog"
 else
   fail "A6 a rollback recipe refused or failed"
 fi
 if run tag start "$A"; then
+  drift_none "A7b the $FROM_TAG start on the rolled-back database"
   digest $A "$WORK/A6"
   same "$WORK/A5" "$WORK/A6" "$FROM_TAG start after rollback" && pass "A7 the $FROM_TAG start on the rolled-back database succeeds and changes nothing" || fail "A7 the $FROM_TAG start after the rollback changed the database"
 else
   fail "A7 the $FROM_TAG start on the rolled-back database failed"
 fi
 if run head start "$A"; then
-  digest $A "$WORK/A7"
-  same "$WORK/A1" "$WORK/A7" "re-upgrade" && pass "A8a the re-upgrade gives back the upgraded state" || fail "A8a the re-upgraded database differs from the first upgrade"
+  digest $A "$WORK/A7"; schema $A "$WORK/S_A7"
+  same "$WORK/A1" "$WORK/A7" "re-upgrade" && pass "A8a the re-upgrade gives back the upgraded rows" || fail "A8a the re-upgraded database differs from the first upgrade"
+  same_schema "$WORK/S_A1" "$WORK/S_A7" "re-upgrade" && pass "A8c the re-upgrade gives back the upgraded catalog" || fail "A8c the re-upgraded catalog differs from the first upgrade"
   run head start "$A" || true
   digest $A "$WORK/A8"
   same "$WORK/A7" "$WORK/A8" "start after re-upgrade" && pass "A8b a further HEAD start changes nothing" || fail "A8b a further HEAD start changed the database"
@@ -296,9 +341,9 @@ chmod +x "$WORK/shim/docker"
 run tag seed "$C" || die "seed of C with $FROM_TAG"
 run tag seed-pending "$C" || die "seed-pending of C with $FROM_TAG"
 run tag start "$C" || die "the $FROM_TAG start of C"   # a running v0.8.9m installation has imported what it can
-digest $C "$WORK/C0"
+digest $C "$WORK/C0"; schema $C "$WORK/S_C0"
 if PATH="$WORK/shim:$PATH" POSTGRES_USER="$PG_USER" POSTGRES_DB="$C" POSTGRES_PASSWORD="$PG_PASS" \
-     bash scripts/backup.sh --keep 1 --output-dir "$WORK/backups" >"$WORK/backup.log" 2>&1 \
+     bash "$WORK/head/scripts/backup.sh" --keep 1 --output-dir "$WORK/backups" >"$WORK/backup.log" 2>&1 \
    && dump="$(ls "$WORK"/backups/artex-db-*.sql.gz 2>/dev/null | head -1)" && [ -n "$dump" ] && gzip -t "$dump"; then
   pass "C1 scripts/backup.sh wrote a valid dump of the $FROM_TAG database ($(stat -c %s "$dump") bytes)"
   run head start "$C" || fail "C upgrade of C failed"
@@ -308,9 +353,11 @@ if PATH="$WORK/shim:$PATH" POSTGRES_USER="$PG_USER" POSTGRES_DB="$C" POSTGRES_PA
   if gunzip -c "$dump" | PATH="$WORK/shim:$PATH" POSTGRES_USER="$PG_USER" POSTGRES_DB="${C}_restored" PGPASSWORD="$PG_PASS" POSTGRES_PASSWORD="$PG_PASS" \
        bash -c 'PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
        >"$WORK/restore.log" 2>&1 && ! grep -q 'ERROR' "$WORK/restore.log"; then
-    digest "${C}_restored" "$WORK/C1"
+    digest "${C}_restored" "$WORK/C1"; schema "${C}_restored" "$WORK/S_C1"
+    same_schema "$WORK/S_C0" "$WORK/S_C1" "restored vs $FROM_TAG" && pass "C2b the restored catalog equals the $FROM_TAG catalog" || fail "C2b the restored catalog differs from the $FROM_TAG catalog"
     same "$WORK/C0" "$WORK/C1" "restored vs $FROM_TAG" && pass "C2 the restored database equals the $FROM_TAG database (ledger $(ledger "${C}_restored" | awk '{print $NF}'))" || fail "C2 the restored database differs from the $FROM_TAG database"
     if run tag start "${C}_restored"; then
+      drift_none "C3b the $FROM_TAG start on the restored database"
       digest "${C}_restored" "$WORK/C2"
       same "$WORK/C1" "$WORK/C2" "$FROM_TAG start on restored" && pass "C3 the $FROM_TAG start on the restored database succeeds and changes nothing" || fail "C3 the $FROM_TAG start changed the restored database"
     else
@@ -332,7 +379,7 @@ else
 fi
 
 if [ "$fails" -ne 0 ]; then
-  echo "upgrade-gate-v089m: FAIL ($fails check(s)) from $FROM_TAG ${FROM_COMMIT:0:12} to ${HEAD_SHA:0:12}$dirty" >&2
+  echo "upgrade-gate-v089m: FAIL ($fails check(s)) from $FROM_TAG $FROM_COMMIT to $HEAD_SHA (gate $gate_sum, $gate_state)" >&2
   exit 1
 fi
-echo "upgrade-gate-v089m: OK from $FROM_TAG ${FROM_COMMIT:0:12} to ${HEAD_SHA:0:12}$dirty"
+echo "upgrade-gate-v089m: OK from $FROM_TAG $FROM_COMMIT to $HEAD_SHA (gate $gate_sum, $gate_state)"
