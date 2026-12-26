@@ -19,6 +19,10 @@ func TestMain(m *testing.M) {
 	// Backlog B-1: with ARTEX_PG_DSN unset, DSN() would fall back to the config
 	// file, which names the operator's own database. Tests must never use it.
 	dbtest.MustIsolateFromConfigFile()
+	// The child process of the sigkill case of the external-cancellation tests: one start, then exit.
+	if dsn := os.Getenv(migrationChildDSNEnv); dsn != "" {
+		os.Exit(runMigrationChild(dsn, os.Getenv(migrationChildSetEnv)))
+	}
 	code := runSuite(m)
 	// A temporary database of the upgrade tests left behind is a failure (AC11).
 	if err := dbtest.CheckNoLeftovers(); err != nil {

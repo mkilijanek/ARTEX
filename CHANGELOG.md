@@ -104,6 +104,14 @@ All notable changes to this project are documented in this file. The format is b
   (`open-pull-requests-limit: 0`), since the owner picks the Sigma compiler versions in the lab. No auto-merge.
 - `scripts/security-audit.sh` was added to the shellcheck step of `ci.yml`.
 
+### Tests: a migration interrupted from outside the process leaves no partial state (Refs #393)
+
+- New `TestUpgradeV089mExternally*` tests in `db` interrupt 5024, 5025, 5026 and a synthetic data migration on a
+  v0.8.9m database by `pg_cancel_backend`, `pg_terminate_backend`, a database `statement_timeout` and SIGKILL of the
+  migrating process. Every interruption leaves no ledger row, no table and no changed row of the interrupted migration,
+  and frees the schema lock; the next start applies each pending migration once. No production code changes; the
+  upgrade gate minimum rises from 262 to 264.
+
 ### Changed: ASM `assets.json` and `changes.json` are written from the durable model (#386, Refs #393)
 
 - The producer switch of ADR 0022 C7. A finalized run's `assets.json` and `changes.json` are `asm.Diff` over the
