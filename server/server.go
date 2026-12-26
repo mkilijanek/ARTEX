@@ -861,6 +861,7 @@ func (s *Server) Handler() http.Handler {
 	rt.Route("GET /api/exploration/findings/asset-tree", routeAny, s.findingAssetTree)
 	rt.Route("GET /api/exploration/findings/stats", routeAny, s.findingStats)
 	rt.Route("GET /api/exploration/findings/export", routeAny, s.findingsExport)
+	rt.Route("GET /api/exploration/findings/export/sarif", routeAny, s.findingsExportSARIF)
 	s.registerFindingTraffic(rt)
 	s.registerFindingDetections(rt)
 	s.registerFindingComments(rt)
@@ -2381,17 +2382,12 @@ func (s *Server) getFinding(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, dto)
 }
 
-// findingsExport exports the Findings page's vulnerabilities.
-//
-//	scope   = filtered (keep the page filters) | all (everything) | selected (checked ids)
-//	format  = md-single (one combined .md) | md-zip (one .md per vulnerability, zipped)
-//	          | csv | json
-//	ids     = comma-separated finding ids (required when scope=selected)
-//	Filter params severity/status/vulnclass/task_id/q/sort match the list endpoint (used when scope=filtered).
-func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
+// findingsExportSelection resolves the scope, ids and filter parameters of the findings exports (findingsExport and
+// findingsExportSARIF) into the findings to export. On a bad parameter or a database error it writes the answer and
+// returns false.
+func (s *Server) findingsExportSelection(w http.ResponseWriter, r *http.Request) ([]*db.DBFinding, bool) {
 	q := r.URL.Query()
 	scope := q.Get("scope")
-	format := q.Get("format")
 
 	var ids []int64
 	var filter db.FindingFilter
@@ -2405,13 +2401,13 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 			id, err := strconv.ParseInt(part, 10, 64)
 			if err != nil || id <= 0 {
 				writeErr(w, 400, "bad finding id: "+part)
-				return
+				return nil, false
 			}
 			ids = append(ids, id)
 		}
 		if len(ids) == 0 {
 			writeErr(w, 400, "no findings selected")
-			return
+			return nil, false
 		}
 	case "all":
 		// empty filter = no conditions added.
@@ -2419,12 +2415,28 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		filter = findingFilterFromRequest(r)
 	default:
 		writeErr(w, 400, "bad scope: "+scope)
-		return
+		return nil, false
 	}
 
 	fs, err := s.m.pg.ListFindingsForExport(filter, ids)
 	if err != nil {
 		writeErr(w, 500, err.Error())
+		return nil, false
+	}
+	return fs, true
+}
+
+// findingsExport exports the Findings page's vulnerabilities.
+//
+//	scope   = filtered (keep the page filters) | all (everything) | selected (checked ids)
+//	format  = md-single (one combined .md) | md-zip (one .md per vulnerability, zipped)
+//	          | csv | json
+//	ids     = comma-separated finding ids (required when scope=selected)
+//	Filter params severity/status/vulnclass/task_id/q/sort match the list endpoint (used when scope=filtered).
+func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
+	format := r.URL.Query().Get("format")
+	fs, ok := s.findingsExportSelection(w, r)
+	if !ok {
 		return
 	}
 	// Detections are part of the exports only while the feature is on (issue 93); with it off no query is made
