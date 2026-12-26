@@ -307,13 +307,21 @@ on the migration connection. The latest migration remains **5026**. Details per 
   restart.
 - Migrations 5024–5026 are marked `downgrade-safe: yes`, but going back below 5026's producer switch is **not claimed
   as supported** ([schema-upgrade.md](schema-upgrade.md), "Going back below the producer switch"); its documented
-  procedure has no automated test. Starting v0.8.9m on the upgraded database without a restore is refused
+  procedure is exercised only by the #714 gate (scenario A), which is not yet merged. Starting v0.8.9m on the upgraded database without a restore is refused
   ("unknown migration applied") unless `ARTEX_SCHEMA_ALLOW_NEWER` is set; do not rely on that.
 - A restored pre-upgrade `data/` directory brings back the unsanitized traffic stores and legacy files until the #670
   remediation runs again. Rotate the affected proxy credentials regardless.
-- **Not yet verified:** the restore-from-backup rollback has never been run for this release. An actual restore in an
-  isolated environment, with data integrity checked, is a #559 section B gate (#393) and must pass on the RC before
-  publication.
+- **Rollback, then upgrade again, with a refused legacy import** (#675). Suppose v0.9.0m refused a truncated legacy
+  schedule, which stays pending, and you then roll back to v0.8.9m. v0.8.9m imports that schedule as it always did:
+  the cut runs become a counted skip. After the next upgrade the schedule is no longer pending; it carries a
+  `runs_truncated > 0` marker. The owner's Q-R protection then keeps its legacy originals from retention, so nothing
+  is deleted, but the refusal does not happen a second time. If you want the refusal, restore the pre-upgrade backup
+  rather than downgrading the binary.
+- **Not yet verified on the release candidate:** the restore-from-backup rollback. The reusable gate
+  `scripts/upgrade-gate-v089m.sh` (#714) has three scenarios: (A) upgrade, guarded rollback and re-upgrade; (B)
+  refusal of a truncated import; (C) a PostgreSQL restore drill using `scripts/backup.sh` and the documented restore
+  command. It passed on a local integration probe, which is not release evidence. It must pass on the exact RC SHA
+  (#559 section B, #393). Restoring the `data/` volume (SQLite stores, `secrets`) has not been drilled yet.
 
 ## References
 
