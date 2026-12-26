@@ -1,0 +1,84 @@
+{
+  "provenance": "operator_import",
+  "format": "burp",
+  "source_sha256": "e556740d723d21027e0299e2d9d8d0736431f85c6f607d2b40f4cae44b26e27e",
+  "source_bytes": 1478,
+  "redaction_policy": "artex/http-import-redaction/v1",
+  "exchanges": [
+    {
+      "index": 0,
+      "method": "GET",
+      "url": "https://app.example.test/api?api_key=[redacted]\u0026q=1",
+      "status": 200,
+      "status_known": true,
+      "request_headers": [
+        {
+          "name": "Host",
+          "value": "app.example.test"
+        },
+        {
+          "name": "Authorization",
+          "value": "[redacted]"
+        },
+        {
+          "name": "Cookie",
+          "value": "[redacted]"
+        },
+        {
+          "name": "X-Folded",
+          "value": "one two"
+        }
+      ],
+      "request_body": {
+        "length": 0
+      },
+      "response_headers": [
+        {
+          "name": "Set-Cookie",
+          "value": "[redacted]"
+        },
+        {
+          "name": "Set-Cookie",
+          "value": "[redacted]"
+        },
+        {
+          "name": "Content-Type",
+          "value": "application/octet-stream"
+        }
+      ],
+      "response_body": {
+        "length": 11,
+        "sha256": "82f99cfe8b3a592ade144f9c19c8906e5a778e154bf844d4720ace00ec836c16",
+        "omitted": true
+      },
+      "redacted": [
+        "url.query",
+        "request.header:authorization",
+        "request.header:cookie",
+        "response.header:set-cookie"
+      ]
+    },
+    {
+      "index": 1,
+      "method": "POST",
+      "url": "http://app.example.test/plain",
+      "status": 0,
+      "status_known": false,
+      "request_headers": [
+        {
+          "name": "Host",
+          "value": "app.example.test"
+        }
+      ],
+      "request_body": {
+        "length": 3,
+        "sha256": "c22fea5d7428e5cf47ef6354c97c9223c95d6dcdc3e0d2300ff79056b1ff3d85",
+        "omitted": true
+      },
+      "response_headers": [],
+      "response_body": {
+        "length": 0
+      }
+    }
+  ]
+}

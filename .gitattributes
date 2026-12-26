@@ -5,3 +5,5 @@ db/schema.sql -text
 db/testdata/upgrade/** -text
 # Migration bytes are hashed into schema_migrations.checksum and pinned (db/migrate_pins_test.go): never convert line endings.
 db/migrations/*.sql -text
+# Import fixtures are hashed by the golden tests (httpimport/httpimport_test.go): never convert line endings.
+httpimport/testdata/** -text
