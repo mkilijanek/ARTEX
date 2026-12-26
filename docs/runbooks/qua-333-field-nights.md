@@ -58,7 +58,7 @@ A=(-fsS -H "Authorization: Bearer $TOKEN")
 SID=<schedule id>
 # before the window
 ( date -u; docker compose ps; docker compose images; uptime; free -g ) > $E/env-before.txt
-curl "${A[@]}" http://127.0.0.1:8787/api/asm/schedules/$SID | jq '{window_start,window_end,timezone,limits,retention_runs,enabled}'   # scope deliberately not exported > $E/schedule.json
+curl "${A[@]}" http://127.0.0.1:8787/api/asm/schedules/$SID | jq '{window_start,window_end,timezone,limits,retention_runs,enabled}' > $E/schedule.json   # scope deliberately not exported
 docker compose exec artex env | grep -E '^ARTEX_ASM_(PARALLEL_SCANS|FILTERED_PROBE)=' > $E/asm-env.txt || true
 # after the window has closed and the run has finished
 curl "${A[@]}" http://127.0.0.1:8787/api/asm/schedules/$SID/runs | jq 'max_by(.id)' > $E/run.json   # newest run; check its start lies in tonight's window
