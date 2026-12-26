@@ -67,8 +67,9 @@ before the upgrade keep their stored author.
   Every creation, list, read, restore and delete is logged as
   `[task-archive] action=... archive=... task=... operator=... uid=... result=...`, one line per batch item, without
   archive contents, package paths or search strings. No route streams an archive package, and no agent tool calls the
-  archive store; when tool isolation is not `active`, agent tools could reach the package files directly, which is why
-  sessions with tools are then refused unless the trusted administrator LAB mode is set (see `tool-isolation.md`). The
+  archive store; when tool isolation is not `enforced`, agent tools could reach the package files directly, which is why
+  tools are then refused, except in sessions an administrator starts in the trusted administrator LAB mode (see
+  `tool-isolation.md`). The
   Archived tab and the Archive actions of the Tasks page are shown to the admin only.
 
 ## Limits of the separation

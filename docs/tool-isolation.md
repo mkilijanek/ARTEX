@@ -217,9 +217,10 @@ hold **execution-capable tools**. It is enforced in the server, not in the UI:
   the configured compiler as the server user, administrator-configured, no model-controlled command) and the Signal
   sidecar (`signalsidecar`, runs `signal-cli` in its own container) start processes too; neither runs a command a model
   or an analyst chooses, and neither is gated by this check.
-- **Kata contract.** With `ARTEX_SANDBOX=required` the shell runs in the task's guest (`docs/adr/0016-isolated-execution-threat-model.md`),
-  but file tools, MCP stdio servers and custom tools still run on the panel host, so the same check applies: guest
-  execution does not replace verified host isolation.
+- **Kata contract.** With `ARTEX_SANDBOX=required` the shell runs in the task's guest
+  (`docs/adr/0016-isolated-execution-threat-model.md`), but the file tools still run on the panel (E4 of ADR 0016),
+  so the same check applies: guest execution does not replace verified panel isolation. Stdio MCP servers are not
+  started at all in that mode. The official image runs with isolation `enforced` in both modes.
 - **Upgrade note.** Binary installs, non-root or `cap_drop: ALL` containers, `ARTEX_TOOL_ISOLATION=off` and hosts whose
   status is `degraded` used to run agents with a warning. They now refuse execution-capable tools until isolation is
   enforced, or, for an administrator's own sessions only, until the operator sets `ARTEX_INSECURE_ADMIN_LAB=1`. Task

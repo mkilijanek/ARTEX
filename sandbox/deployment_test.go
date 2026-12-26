@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The owner's final matrix of #673 (2026-12-26), row by row: who may hold execution-capable tools.
@@ -37,7 +38,7 @@ func TestAuthorizeMatrix(t *testing.T) {
 		}
 	}
 	// The test-only override: inactive counts as enforced in a test binary, and nothing else changes.
-	if !inTestBinary || authorizeStatus(Inactive, false, InitiatorNone, true) != nil || authorizeStatus(Degraded, false, InitiatorAdmin, true) == nil {
+	if !inTestBinary() || authorizeStatus(Inactive, false, InitiatorNone, true) != nil || authorizeStatus(Degraded, false, InitiatorAdmin, true) == nil {
 		t.Fatal("test-only override")
 	}
 	if AuthorizeStatus(Inactive, false, InitiatorNone) != nil {
@@ -113,5 +114,53 @@ func TestViewAndLogDeployment(t *testing.T) {
 	isoWith(Enforced, false, &logs).logDeployment()
 	if len(logs) != 1 || logs[0] != "[isolation] deployment=multi_user multi_user_supported=true lab=false" {
 		t.Errorf("enforced: %q", logs)
+	}
+}
+
+type recordingKiller struct{ kills chan struct{} }
+
+func (k *recordingKiller) KillAll(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err // a sweep bound to a cancelled context kills nothing
+	}
+	k.kills <- struct{}{}
+	return nil
+}
+func (k *recordingKiller) Left(context.Context) (int, error) { return 0, nil }
+
+// A tool call refused after a status change ends the tool user's processes (forced sweep, even with leases held), at
+// most once a minute; with isolation off there is no tool user and nothing to end.
+func TestEndToolProcessesSweepsOnceAMinute(t *testing.T) {
+	var logs []string
+	k := &recordingKiller{kills: make(chan struct{}, 4)}
+	iso := isoWith(Degraded, false, &logs)
+	iso.on = true
+	iso.leases = NewLeases(k, LeaseOptions{})
+	held, err := iso.leases.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel() // the refused session's context is going away; the sweep must not depend on it
+	iso.EndToolProcesses(ctx)
+	select {
+	case <-k.kills:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no forced sweep after the refusal")
+	}
+	iso.EndToolProcesses(t.Context())
+	select {
+	case <-k.kills:
+		t.Fatal("second sweep within a minute")
+	case <-time.After(200 * time.Millisecond):
+	}
+	off := isoWith(Unavailable, false, &logs)
+	off.leases = NewLeases(k, LeaseOptions{})
+	off.EndToolProcesses(t.Context())
+	select {
+	case <-k.kills:
+		t.Fatal("sweep with isolation off")
+	case <-time.After(100 * time.Millisecond):
 	}
 }

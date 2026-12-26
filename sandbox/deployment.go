@@ -3,10 +3,8 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
-	"os"
-	"path/filepath"
-	"strings"
 	"time"
 )
 
@@ -89,13 +87,15 @@ func DeploymentFor(st Status, lab bool) Deployment {
 	return DeploymentRestricted
 }
 
-// inTestBinary is true in a Go test binary (named <package>.test by go test). The server binary does not import the
-// testing package (session_guard_arch_test.go), so the name is the test-only signal.
-var inTestBinary = strings.HasSuffix(filepath.Base(os.Args[0]), ".test")
+// inTestBinary reports whether this is a Go test binary: testing.MainStart registers the -test.v flag before any
+// test runs, and the server binary neither imports the testing package (session_guard_arch_test.go) nor defines the
+// flag. It is evaluated at call time, not at package init, when the flag is not registered yet. Renaming the server
+// binary does not change it.
+func inTestBinary() bool { return flag.Lookup("test.v") != nil }
 
 // AuthorizeStatus is the decision table.
 func AuthorizeStatus(st Status, lab bool, who Initiator) error {
-	return authorizeStatus(st, lab, who, inTestBinary)
+	return authorizeStatus(st, lab, who, inTestBinary())
 }
 
 // authorizeStatus is the table with the test-only override made explicit: inTest is true only in a test binary,
