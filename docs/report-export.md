@@ -408,3 +408,26 @@ Remove the directory by hand.
 `GET /api/exploration/findings/export?format=csv` (the Findings page export) now uses the same CSV writer: CRLF
 record ends, the formula guard on every text cell, and `500` when a write fails (the error used to be ignored). Its
 11 columns are unchanged.
+
+## Findings as DOCX (renderer only)
+
+`report.FindingsDOCX` renders a selection of findings as an editable Word document (issue #576). **No route or button
+uses it yet**; the existing exports are unchanged. Source: `report/findings_docx.go` and the writer `report/docx`.
+
+- **Input:** the rows of the findings export (`db.ListFindingsForExport`, with their traffic bindings), a locale
+  (`en` or `pl`), an optional title and the generation time. Approved report snapshots (#581) do not exist yet; when
+  they do, they become the source of the same renderer.
+- **Content:** cover with a confidentiality notice, counts by severity, then for each finding its fields, evidence
+  version, description, evidence, detailed report and the references of its traffic records. A detailed report that is
+  older than the evidence gets a notice, and missing evidence or a missing report is stated. Request and response
+  messages and detection rules are not included, and the document says so. Fixed texts are localized, stored texts are
+  not translated.
+- **Order:** severity, then newest first, then id. An unknown or empty severity counts as `info`.
+- **Deterministic:** equal input gives equal bytes. The parts have a fixed order and timestamp and are stored without
+  compression, because compressed bytes may change with the Go release.
+- **Inert:** every stored text, the Markdown of the detailed report included, is plain character data. Control
+  characters and bidirectional overrides are shown as `\xNN` and `\uNNNN`. There are no macros, links, images or
+  external relationships, and the only fields are the page numbers. `docx.Validate` checks the package (parts,
+  content types, relationships) before it is returned; it does not check against the WordprocessingML schema.
+- **Not scrubbed:** like the Markdown export of the findings, the document shows the findings as stored.
+- **Limits:** 2,000 findings and 32 MiB of document markup. Beyond them the export fails; nothing is shortened.
