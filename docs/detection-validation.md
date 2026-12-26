@@ -105,6 +105,33 @@ scrubbed of paths and environment assignments before they are shown (`syntax_err
 Without a compiler, Sigma rules stay `unvalidated` ("Sigma compilation is not available on this server"). Raw KQL is
 not accepted at all (difference 9 below).
 
+**The compiler requires tool isolation `enforced`** (owner decision of 2026-12-26 on #556). The compiler runs as the
+server's user, and its pinned pySigma pulls in diskcache 5.6.3, which unpickles what it finds in its cache directory
+(GHSA-w8v5-vhqr-4h9v). Only with isolation `enforced` do tools run as the tool user (`artex-tool`, uid 30002), so
+that they cannot write the server user's files. With `ARTEX_DETECT_SIGMA_COMPILER` set, the server therefore:
+
+- refuses every compile request while tool isolation is anything but `enforced` (`degraded`, `unavailable`,
+  `disabled`, or not started). It checks again before every compilation, because the status can change while the
+  server runs. The compiler is never run as a fallback. The rule stays `unvalidated` with the reason "the Sigma
+  compiler is refused on this server: tool isolation is degraded, not enforced";
+- checks once at startup that lower-trust processes cannot change what the compiler runs or reads. None of the
+  following may be writable by group or others (a sticky world-writable directory such as `/tmp` counts) or owned by
+  the tool user:
+  - the executable, both the configured path and the target of its symbolic links, and every directory above each;
+  - the venv it belongs to (every file and directory, when the executable is in `bin/` next to `pyvenv.cfg`);
+  - the home directory that Python resolves for the server's uid and every directory above it. The compiler gets no
+    `HOME`, so `Path.home()` falls back to the password entry, for example `/root` in the image;
+  - every entry of the pySigma cache `~/.cache/pysigma` below that home, if it exists.
+
+  A failure refuses the compiler until the next start. The server log names the path; the status names none.
+- logs the refusal at startup (`[detect] Sigma compiler refused: ...`, or `[detect] Sigma compiler configured, but
+  tool isolation is ...`). `GET /api/detection/status` then shows `"sigma_compiler": false` and the reason in
+  `validation.sigma_compiler_refused`.
+
+The check does not read ACLs or group membership; any group-write bit is refused. The script and the mapping file
+named in `ARTEX_DETECT_SIGMA_ARGS` are not checked. Keep them root-owned and not group- or other-writable, like the
+venv.
+
 ### The shipped compiler script and its pinned tooling (not in the image)
 
 `scripts/detect/` has everything the compiler needs, outside the Go binary and outside the Docker image:

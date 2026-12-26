@@ -4,6 +4,20 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Security: the Sigma compiler requires tool isolation `enforced` (Refs #556)
+
+- Owner decision of 2026-12-26 on #556. With `ARTEX_DETECT_SIGMA_COMPILER` set, the server refuses every compile
+  request while tool isolation is not `enforced`, and checks again before each one. It returns
+  `CompilerRefusedError`, the rule stays `unvalidated`, and the compiler never runs as a fallback.
+- At startup the server also checks that lower-trust processes (the tool user, group or others) cannot modify any of
+  these. If they can, the compiler is refused until the next start:
+  - the compiler executable and the target of its symbolic links;
+  - its venv (every entry);
+  - the server user's home and the pySigma cache below it;
+  - every directory above each of them.
+- A refusal is logged at startup. `GET /api/detection/status` shows it as `validation.sigma_compiler_refused`, with
+  no path. Details: `docs/detection-validation.md`.
+
 ### Security: runtime import block in the Sigma compiler script, defense in depth (Refs #556)
 
 - `scripts/detect/sigma_to_kql.py` installs a `sys.meta_path` import block before it imports pySigma. It refuses
