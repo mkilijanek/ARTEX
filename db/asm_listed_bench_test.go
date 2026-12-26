@@ -195,7 +195,7 @@ pg_relation_size('asm_listed_addresses_address_idx')`).Scan(&s.table, &s.indexes
 }
 
 func (b *benchListedDB) vacuumAnalyze() {
-	b.exec(`VACUUM ANALYZE asm_listed_addresses`)
+	b.exec(`VACUUM (ANALYZE, PARALLEL 0) asm_listed_addresses`) // no parallel index vacuum: its DSM outgrows Docker's 64 MB /dev/shm at level 1000
 	b.exec(`VACUUM ANALYZE asm_runs`)
 }
 
