@@ -35,7 +35,7 @@ var (
 	dataWorkspaces = []string{"tasks", "sessions"}      // root 0711, children owned by the tool user
 	// dataClosedDirs exist from the first start, root 0700, so the server's later MkdirAll finds
 	// them already closed instead of creating them with the default mode.
-	dataClosedDirs = []string{"traffic", "transcripts", "evidence", "archives", "export-staging"}
+	dataClosedDirs = []string{"traffic", "transcripts", "evidence", "archives", "export-staging", "secrets"}
 )
 
 // ApplyPermissions applies the permission table at every start. Every change goes through a
@@ -66,6 +66,9 @@ func ApplyPermissions(in PermsInput) (PermsReport, error) {
 	setRoot(in.Layout.Artex, 0o755, false)
 	setRoot(filepath.Join(in.AppDir, "start.sh"), 0o755, false)
 	setRoot(filepath.Join(in.KeyDir, "jwt.key"), 0o600, false)
+	// A pre-migration copy of the evidence public-ID key (#656); the server
+	// moves it into <data>/secrets at start.
+	setRoot(filepath.Join(in.KeyDir, "evidence-id.key"), 0o600, false)
 	if in.Drop {
 		setRoot(in.Layout.PrivateDir, 0o700, true)
 		setRoot(in.Layout.VarsDir, 0o700, true)

@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -45,9 +46,12 @@ func (t *Traffic) RecordExternal(e ExternalExchange) error {
 
 	host := u.Hostname()
 	reqHead := sanitizeRequestHead(fmt.Sprintf("%s %s %s\n%s", method, u.RequestURI(), "HTTP/1.1", headerLines(toHeaderMap(singleLineHeaders(e.RequestHeaders)))))
-	respHead := fmt.Sprintf("HTTP %d\n%s", status, headerLines(toHeaderMap(e.ResponseHeaders)))
+	respHead := sanitizeResponseHead(fmt.Sprintf("HTTP %d\n%s", status, headerLines(toHeaderMap(e.ResponseHeaders))))
 	respCT := e.ResponseHeaders["content-type"]
 
+	if t.dropForMaintenance() {
+		return errors.New("traffic store maintenance in progress: this exchange was not recorded")
+	}
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 
@@ -103,7 +107,7 @@ VALUES(?,?,?,?,?,?,?)`,
 	}
 
 	if t.fts {
-		idx := strings.Join([]string{rawURL, reqHead, reqB.index, respHead, respB.index}, "\n")
+		idx := indexContent(rawURL, reqHead, reqB.index, respHead, respB.index)
 		if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
 			return fmt.Errorf("writing full-text index: %w", err)
 		}

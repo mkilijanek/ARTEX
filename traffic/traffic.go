@@ -2,9 +2,10 @@
 // embedded go-mitmproxy proxy whose addon writes every target HTTP exchange into
 // a human-browsable file tree, with a sidecar SQLite index for paged queries.
 // Full capture, plaintext (no redaction of end-to-end headers such as
-// Authorization or Cookie), target HTTP only. Hop-by-hop headers, the proxy
-// credential Proxy-Authorization among them, are neither forwarded to the
-// target nor stored (see hopheaders.go, #656).
+// Authorization or Cookie), target HTTP only. Hop-by-hop headers are not
+// forwarded to the target; the stored request head is the observed request
+// with only proxy-authentication material (Proxy-Authorization,
+// Proxy-Authentication-Info) removed (see hopheaders.go and httphead, #656).
 package traffic
 
 import (
@@ -77,6 +78,11 @@ CREATE TABLE IF NOT EXISTS blob_refs (
   PRIMARY KEY (hash, exchange_id)
 );
 CREATE INDEX IF NOT EXISTS idx_blob_refs_ex ON blob_refs(exchange_id);
+
+CREATE TABLE IF NOT EXISTS maintenance_state (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 `
 
 // ftsSchema is applied separately from indexSchema: a driver build without FTS5
@@ -151,6 +157,25 @@ type Traffic struct {
 	// build without FTS5: recording and metadata search still work, body search
 	// degrades to unsupported rather than erroring.
 	fts bool
+	// ftsReady reports whether the full-text index may be searched. It is set
+	// once the #656 remediation has rewritten every index entry that held a
+	// proxy credential (remediate.go); until then a substring MATCH would be an
+	// oracle on the old text, so body search stays unavailable. Writes to the
+	// index depend on fts alone.
+	ftsReady atomic.Bool
+	// remediated is closed once the #656 pass started by Open has returned.
+	remediated chan struct{}
+	// remediateBatchRows overrides remediateBatch for a background pass.
+	remediateBatchRows int
+	// maint counts the VACUUMs holding the store (the #656 physical cleanup,
+	// DeleteAll's compaction): while it is non-zero observations are dropped and
+	// counted in dropped instead of waiting (maintenance.go). compacting
+	// reserves the physical cleanup against a second one.
+	maint      atomic.Int32
+	compacting atomic.Bool
+	dropped    atomic.Int64
+	maintMu    sync.Mutex
+	maintState maintState
 	// reaping tracks background reclamation of legacy trees and index space, so
 	// shutdown and tests can wait for it instead of racing it.
 	reaping sync.WaitGroup
@@ -206,6 +231,14 @@ func Open(dir, addr string) (*Traffic, error) {
 		db.Close()
 		return nil, err
 	}
+	// The #656 pass. A small store is done here, before anything is served; a
+	// larger one is done in the background, so a large store does not hold
+	// startup and recording back (measured: about 18 minutes for 100k rows).
+	// Every read path already filters stored heads, so the one thing the pass
+	// must hold back is full-text search: ftsReady stays false until the index
+	// is clean, body search reports itself unavailable, and a pass that fails
+	// or is cut short by Close resumes at the next start.
+	t.startRemediation()
 
 	p, err := mproxy.NewProxy(&mproxy.Options{
 		Addr:        addr,
@@ -399,6 +432,12 @@ func (t *Traffic) DB() *sql.DB { return t.db }
 type sink struct {
 	mproxy.BaseAddon
 	t *Traffic
+	// observed holds, per flow (keyed by Flow.Id), the client's request headers
+	// as they arrived, before Requestheaders applies the forwarding policy to
+	// the shared map. record() stores these, filtered by the evidence policy,
+	// so req_head records the observed request rather than the forwarded one
+	// (B1, #656). An entry is removed by record() or when the flow finishes.
+	observed sync.Map
 }
 
 // Requestheaders runs before go-mitmproxy forwards a request: for plain HTTP,
@@ -410,17 +449,34 @@ type sink struct {
 // runs in go-mitmproxy's entry handler before any addon, so it still sees the
 // credential. On CONNECT the strip changes nothing on the wire: go-mitmproxy
 // builds its own CONNECT to an upstream proxy from the configured proxy URL.
+//
+// Before the strip, the headers as observed are cloned, filtered by the
+// evidence policy at once (so no proxy credential lingers in memory past this
+// call) and kept for record(): forwarding and evidence are separate policies.
 func (s *sink) Requestheaders(f *mproxy.Flow) {
 	if f.Request != nil && f.Request.Header != nil {
+		s.observed.Store(f.Id, observedHeaders(f.Request))
+		go func() {
+			<-f.Done()
+			s.observed.Delete(f.Id)
+		}()
 		stripForwardHeaders(f.Request.Header)
 	}
+}
+
+// takeObserved returns and forgets the observed headers of f, or nil.
+func (s *sink) takeObserved(f *mproxy.Flow) http.Header {
+	if v, ok := s.observed.LoadAndDelete(f.Id); ok {
+		return v.(http.Header)
+	}
+	return nil
 }
 
 func (s *sink) Response(f *mproxy.Flow) {
 	if f.Request == nil || f.Response == nil {
 		return
 	}
-	s.t.record(f)
+	s.t.recordObserved(f, s.takeObserved(f))
 }
 
 // RequestError fires when a request through an established MITM tunnel fails. If
@@ -460,7 +516,16 @@ func proxyCausedErr(err error) bool {
 // record persists one exchange entirely in SQLite: metadata, bodies and the
 // full-text index. Nothing is written to a per-request directory — only bodies
 // above maxInlineBody spill to the content-addressed blob store.
-func (t *Traffic) record(f *mproxy.Flow) {
+func (t *Traffic) record(f *mproxy.Flow) { t.recordObserved(f, nil) }
+
+// recordObserved is record with the client's request header map as it arrived
+// (sink.observed), already filtered by the evidence policy; nil when no
+// Requestheaders hook ran, in which case f.Request.Header is used and filtered
+// the same way.
+func (t *Traffic) recordObserved(f *mproxy.Flow, observed http.Header) {
+	if t.dropForMaintenance() {
+		return
+	}
 	// The write lock covers blob + index writes, so DeleteHost (and its blob GC)
 	// can run under the same lock without racing a concurrent record.
 	t.wmu.Lock()
@@ -474,8 +539,11 @@ func (t *Traffic) record(f *mproxy.Flow) {
 
 	ct := f.Response.Header.Get("Content-Type")
 	url := f.Request.URL.String()
-	reqHead := fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
-	respHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
+	if observed == nil {
+		observed = observedHeaders(f.Request)
+	}
+	reqHead := sanitizeRequestHead(fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request, observed)))
+	respHead := sanitizeResponseHead(fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header)))
 	// Bodies are spilled before the transaction opens: blob writes are filesystem
 	// work and must not sit inside the SQLite write lock.
 	reqB := t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"))
@@ -524,7 +592,7 @@ VALUES(?,?,?,?,?,?,?)`,
 	if t.fts {
 		// The index is fed from memory, so a body that spilled to _blobs is still
 		// fully searchable even though only its preview is stored inline.
-		idx := strings.Join([]string{url, reqHead, reqB.index, respHead, respB.index}, "\n")
+		idx := indexContent(url, reqHead, reqB.index, respHead, respB.index)
 		if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
 			log.Printf("[traffic] failed to record %s (writing full-text index): %v", url, err)
 			return
@@ -534,6 +602,12 @@ VALUES(?,?,?,?,?,?,?)`,
 	if err := tx.Commit(); err != nil {
 		log.Printf("[traffic] failed to record %s (committing): %v", url, err)
 	}
+}
+
+// indexContent is the text one exchange contributes to the full-text index.
+// record, insertExchange and the #656 remediation all build it here.
+func indexContent(url, reqHead, reqIndex, respHead, respIndex string) string {
+	return strings.Join([]string{url, reqHead, reqIndex, respHead, respIndex}, "\n")
 }
 
 // storedBody is one body after the inline/spill decision: inline is what goes in
@@ -674,19 +748,15 @@ func headerLines(h map[string][]string) string {
 	return b.String()
 }
 
-// requestHeaderLines restores the HTTP Host header, which net/http stores on
-// Request.Host rather than in Header. Keeping it in request.http makes the raw
-// capture complete and directly replayable.
-//
-// Hop-by-hop headers are dropped from the stored copy as well, whether or not
-// Requestheaders already removed them, so a stored head never carries a proxy
-// credential and matches what was forwarded.
-func requestHeaderLines(req *mproxy.Request) string {
-	headers := req.Header.Clone()
+// requestHeaderLines renders the stored header lines of a request from headers
+// (the observed, evidence-filtered map; see observedHeaders) and restores the
+// HTTP Host header, which net/http stores on Request.Host rather than in
+// Header. Keeping it in the stored head makes the capture complete.
+func requestHeaderLines(req *mproxy.Request, headers http.Header) string {
+	headers = headers.Clone()
 	if headers == nil {
 		headers = http.Header{}
 	}
-	stripHop(headers)
 	headers.Del("Host")
 	host := req.URL.Host
 	if raw := req.Raw(); raw != nil && strings.TrimSpace(raw.Host) != "" {
@@ -920,7 +990,7 @@ func (t *Traffic) Search(host string, page, size int) ([]ExchangeMeta, error) {
 // tokenizer cannot match — leaving callers to fall back to metadata matching.
 func (t *Traffic) ftsFilter(term string) (cond string, arg any, ok bool) {
 	term = strings.TrimSpace(term)
-	if !t.fts || utf8.RuneCountInString(term) < minTrigram {
+	if !t.fts || !t.ftsReady.Load() || utf8.RuneCountInString(term) < minTrigram {
 		return "", nil, false
 	}
 	return `rowid IN (SELECT rowid FROM ex_fts WHERE ex_fts MATCH ?)`, ftsQuote(term), true
@@ -1079,7 +1149,7 @@ func (t *Traffic) Get(id string) (req, resp string, err error) {
 FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
 		Scan(&reqHead, &reqBody, &reqBlob, &respHead, &respBody, &respBlob, &reqLen, &respLen)
 	if err == nil {
-		return assembleRaw(sanitizeRequestHead(reqHead), reqBody, reqBlob, reqLen), assembleRaw(respHead, respBody, respBlob, respLen), nil
+		return assembleRaw(sanitizeStoredHead(reqHead), reqBody, reqBlob, reqLen), assembleRaw(sanitizeResponseHead(respHead), respBody, respBlob, respLen), nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return "", "", err
@@ -1094,7 +1164,7 @@ FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
 	}
 	rb, _ := os.ReadFile(filepath.Join(t.dir, rel, "request.http"))
 	pb, _ := os.ReadFile(filepath.Join(t.dir, rel, "response.http"))
-	return sanitizeRequestHead(string(rb)), string(pb), nil
+	return sanitizeRequestHead(string(rb)), sanitizeRequestHead(string(pb)), nil
 }
 
 // assembleRaw rebuilds one side's raw HTTP text: head, blank line, body. A body
@@ -1232,7 +1302,16 @@ func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
 	if err := t.gcBlobs(); err != nil {
 		return deleted, 0, err
 	}
-	if err := t.compactIndex(); err != nil {
+	// The VACUUM pauses recording like the physical cleanup does: observations
+	// are dropped, counted and reported instead of holding proxied requests
+	// for its whole run (#670 review R7).
+	resume := t.pauseRecording("delete_all_compaction")
+	if compactHook != nil {
+		compactHook()
+	}
+	err = t.compactIndex()
+	resume(err)
+	if err != nil {
 		// The deletion is already durable; compaction is disk space, not
 		// correctness, so it must not turn a completed purge into a failed one.
 		log.Printf("[traffic] failed to compact index: %v", err)
@@ -1293,8 +1372,15 @@ func (t *Traffic) compactIndex() error {
 	// A legacy database has just been converted, so later deletions can reclaim
 	// space on their own instead of waiting for another purge.
 	t.incrementalVacuum = mode == autoVacuumIncremental
-	if _, err := conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+	// A checkpoint a reader blocks past busy_timeout is not an error: it comes
+	// back as busy=1 with the WAL left as it was, old frames included. The
+	// physical cleanup must not count that as done.
+	var busy, logFrames, done int
+	if err := conn.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &done); err != nil {
 		return fmt.Errorf("truncate WAL: %w", err)
+	}
+	if busy != 0 {
+		return errors.New("truncate WAL: a reader kept the checkpoint from completing")
 	}
 	return nil
 }
@@ -2108,6 +2194,9 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 		if !ok {
 			if !t.fts {
 				return nil, fmt.Errorf("the current instance has no full-text index; body search is unavailable")
+			}
+			if !t.ftsReady.Load() {
+				return nil, fmt.Errorf("the full-text index is not available until its historical-data cleanup completes; body search is unavailable")
 			}
 			return nil, fmt.Errorf("body search keyword needs at least %d characters (currently %d)", minTrigram, utf8.RuneCountInString(b))
 		}

@@ -403,7 +403,7 @@ func (s *Server) toolGetFindingTraffic() actool.CoreTool {
 				if a.Side == "response" {
 					head = b.Snapshot.RespHead
 				}
-				result = map[string]any{"binding_id": strconv.FormatInt(bid, 10), "head": head, "body": preview}
+				result = map[string]any{"binding_id": strconv.FormatInt(bid, 10), "head": head, "body": preview, "evidence_view": b.EvidenceView}
 				return nil
 			})
 			if err != nil {

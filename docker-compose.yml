@@ -133,7 +133,7 @@ services:
       - /tmp:size=${ARTEX_TMP_SIZE:-1g},mode=1777,exec
       - /run/artex-tmp:size=${ARTEX_SERVER_TMP_SIZE:-256m},mode=0711,exec
     volumes:
-      # Bind the data directory (jwt.key, SQLite, etc.) to data/ in the project root,
+      # Bind the data directory (SQLite, task files, secrets/evidence-id.key, etc.) to data/ in the project root,
       # so it is easy to inspect/back up on the host and survives container rebuilds.
       - ./data:/app/data
       # Mount skills/ from the project root as the live skills directory. It hides the image's own

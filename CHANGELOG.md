@@ -24,18 +24,61 @@ All notable changes to this project are documented in this file. The format is b
   in `closed_ports`, with no certificate change to an empty value. ADR 0022 section 2.4 records this narrow TLS-only
   exception.
 
-### Security: the recording proxy no longer forwards or stores proxy credentials and hop-by-hop headers (Refs #656)
+### Security: proxy credentials recorded before #656 are removed from the traffic store, the search index and legacy files, and filtered from finding evidence (Refs #656)
+
+- Before #656 the recording proxy stored the client's `Proxy-Authorization` in request heads. Old full-text index
+  entries let a substring search (traffic UI search, `traffic_search body_contains`) recover such a credential one
+  character at a time, and finding evidence snapshots frozen before the fix served it through the evidence API and
+  tool, the exports and the detection agent's input. No in-tree client sends a proxy credential.
+- **Evidence policy (B1).** Stored and served request and response heads now lose only proxy-authentication
+  material (`Proxy-Authorization`, `Proxy-Authentication-Info`, including malformed, folded, lone-CR, bare-LF-split
+  and injected forms).
+  `Connection`, `Transfer-Encoding`, `TE`, `Upgrade`, `Content-Length`, `Keep-Alive` and the headers `Connection`
+  names are kept as request-smuggling and upgrade evidence. The recording proxy stores the observed incoming request,
+  not the forwarded one; forwarding still strips every hop-by-hop header. Served evidence carries `evidence_view`
+  (`sanitized`, `redaction_policy: artex/evidence-redaction/v2`, `head_modified`, `wire_exact: false`,
+  `req_head_source`): a served head is never a wire-exact copy. `req_head_source` is `observed_request` only for
+  exchanges recorded since the first start of this build, and `forwarded_or_unknown` for every older one.
+- **Public snapshot IDs (B2).** Snapshot IDs are content hashes over the stored head, an offline oracle for a pre-fix
+  credential. Bindings in the API, agent tools and exports now show `ev1_…` HMAC-SHA-256 public IDs
+  (`snapshot_id_scheme: hmac-sha256/v1`) instead; internal IDs, stored rows, integrity checks and task archives are
+  unchanged. The secret is `data/secrets/evidence-id.key` on the data volume (mode 0600 in a 0700 directory, closed
+  to tools under isolation, hidden from the file manager, archives and agents), so public IDs survive container
+  recreation and upgrades. It is created only for a store without evidence. When it is missing while evidence
+  exists, no IDs are served and the state is reported (`GET /api/evidence/id-key`, `/api/stats`) until an
+  administrator restores it (`POST /api/evidence/id-key/reload`) or rotates explicitly
+  (`POST /api/evidence/id-key/rotate`, audited). **Back it up with the database.**
+- **Traffic store.** The first start rewrites every affected `req_head` and its index entry in the same transaction,
+  in batches (inline before the proxy starts for a small store, in the background for a larger one; body search is
+  off until it is done). Legacy `request.http` files are rewritten atomically (temporary file, fsync, rename) with
+  their body and other headers unchanged, through a path checked to contain no link. Progress survives restarts. A
+  file that cannot be rewritten keeps `logical_sanitization: pending` (`legacy_files_failed`) and is retried at
+  every start. A later evidence-policy version scans the store again.
+- **Physical cleanup of `index.sqlite`.** A merge and `VACUUM` remove the old bytes from the active files. It runs
+  automatically only for an index of at most 64 MiB. A larger store reports `physical_cleanup: pending`
+  (`maintenance_window_required`) until an administrator starts it in a maintenance window with
+  `POST /api/traffic/maintenance/physical-cleanup`; recording pauses for about 50 s per GB, and each exchange not
+  recorded meanwhile is counted and reported; the `VACUUM` of `DELETE /api/traffic/all` pauses and reports the same
+  way. States are on `GET /api/traffic/maintenance`, `GET /api/traffic` and `/api/stats`. Free space of twice the
+  index plus 1 GiB is checked first.
+- **Operator note:** PostgreSQL snapshot rows (inline, TOAST, dead tuples), PostgreSQL WAL and backups, earlier
+  backups of `data/traffic`, task archive packages and exports made earlier still hold such a header. This is
+  accepted residual risk, conditional on access controls, protected backups and credential rotation; there is no
+  claim of forensic erasure. **Rotate any proxy credential that was sent through the recording proxy before #662.**
+  Heads recorded by a build with #662 but without this change lost their hop-by-hop headers for good. See "Proxy
+  Credentials in Data Recorded Before #656" in `docs/vulnerability-traffic-evidence.md`.
+
+### Security: the recording proxy no longer forwards proxy credentials or hop-by-hop headers (Refs #656)
 
 - On plain HTTP (and inside intercepted HTTPS), the recording proxy forwarded the client's `Proxy-Authorization`,
   `Proxy-Connection` and the other hop-by-hop headers (RFC 9110 §7.6.1, plus any named in `Connection`) to the target
   and stored them in `req_head`. From there they reached the full-text index, the traffic UI, finding evidence and
   archive exports. No in-tree client sends a proxy credential, so this was latent. It is fixed ahead of any
   authenticated proxy design (#647).
-- These headers are now removed before forwarding, and a stored request head shows what the target received. A
-  WebSocket handshake keeps `Connection` and `Upgrade`. Browser-extension ingest and archive import are filtered too.
-  Heads stored before this change are filtered when the traffic UI, a new finding evidence snapshot or an archive
-  export reads them. Finding evidence snapshots and full-text index entries that already exist are not rewritten. End-to-end headers such as `Authorization` and `Cookie` are still
-  forwarded and recorded unchanged. Response heads are unchanged.
+- These headers are now removed before forwarding. A WebSocket handshake keeps `Connection` and `Upgrade`. The stored
+  head follows the evidence policy of the entry above: only proxy-authentication material is removed from it.
+  Browser-extension ingest and archive import are filtered too. End-to-end headers such as `Authorization` and
+  `Cookie` are still forwarded and recorded unchanged.
 
 ### Security: a host delete on Windows no longer selects a store directory through a path alias (Refs #558)
 
