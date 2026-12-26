@@ -121,16 +121,23 @@ that they cannot write the server user's files. With `ARTEX_DETECT_SIGMA_COMPILE
   - the venv it belongs to (every file and directory, when the executable is in `bin/` next to `pyvenv.cfg`);
   - the home directory that Python resolves for the server's uid and every directory above it. The compiler gets no
     `HOME`, so `Path.home()` falls back to the password entry, for example `/root` in the image;
-  - every entry of the pySigma cache `~/.cache/pysigma` below that home, if it exists.
+  - every entry of the pySigma cache `~/.cache/pysigma` below that home, if it exists;
+  - every file named in `ARTEX_DETECT_SIGMA_ARGS` (an absolute path, the value of `--option=path`, or a relative path
+    that exists below `/`, where the compiler runs), the target of its symbolic links, and every directory above
+    each. An absolute path that does not exist is refused;
+  - the script's directory (the first argument that is not an option, and the directory of any `*.py` argument),
+    with every entry in it, because Python puts it first on `sys.path`.
 
   A failure refuses the compiler until the next start. The server log names the path; the status names none.
 - logs the refusal at startup (`[detect] Sigma compiler refused: ...`, or `[detect] Sigma compiler configured, but
   tool isolation is ...`). `GET /api/detection/status` then shows `"sigma_compiler": false` and the reason in
   `validation.sigma_compiler_refused`.
 
-The check does not read ACLs or group membership; any group-write bit is refused. The script and the mapping file
-named in `ARTEX_DETECT_SIGMA_ARGS` are not checked. Keep them root-owned and not group- or other-writable, like the
-venv.
+The check does not read ACLs or group membership; any group-write bit is refused.
+
+The server log records every compiler exit code and its meaning: 2 means the rule was refused, 3 means a prohibited
+import was refused by the import block, and anything else is a tool failure. It also records every refused compile
+request and its reason. The compiler's message is not logged, because it can quote the rule.
 
 ### The shipped compiler script and its pinned tooling (not in the image)
 

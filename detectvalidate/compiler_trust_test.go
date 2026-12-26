@@ -19,7 +19,7 @@ func gatedConfig(t *testing.T, status *string, pathErr error, logs *[]string) (*
 		IsolationStatus: func() string { return *status },
 		ToolUID:         30002,
 		Logf:            func(f string, a ...any) { *logs = append(*logs, fmt.Sprintf(f, a...)) },
-		checkPaths:      func(string) error { return pathErr },
+		checkPaths:      func(string, []string) error { return pathErr },
 	}
 	v, err := Config{Enabled: true, Creds: testCreds, SigmaCompiler: script(t, "touch "+marker+"; echo 'W3CIISLog | take 1'"), SigmaTrust: trust}.Build("")
 	if err != nil || v == nil {
@@ -236,5 +236,122 @@ func TestCompilerTrustCheckRefusesWhatItCannotVerify(t *testing.T) {
 	os.Chmod(f.home, 0o777)
 	if err := f.check(other); err == nil {
 		t.Fatal("a writable home without a cache must be refused")
+	}
+}
+
+// argFixture is the script and mapping of ARTEX_DETECT_SIGMA_ARGS in their own directory below the fixture root.
+type argFixture struct {
+	trustFixture
+	dir, script, mapping string
+}
+
+func newArgFixture(t *testing.T) argFixture {
+	t.Helper()
+	f := argFixture{trustFixture: newTrustFixture(t)}
+	f.dir = filepath.Join(f.root, "app", "scripts", "detect")
+	f.script, f.mapping = filepath.Join(f.dir, "sigma_to_kql.py"), filepath.Join(f.dir, "mapping.default.json")
+	if err := os.MkdirAll(f.dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{f.script, f.mapping, filepath.Join(f.dir, "helper.py")} {
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, d := range []string{filepath.Join(f.root, "app"), filepath.Join(f.root, "app", "scripts"), f.dir} {
+		if err := os.Chmod(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return f
+}
+
+// checkArgs runs the whole startup check (trustCheck.all) with the fixture's sound venv and home.
+func (f argFixture) checkArgs(toolUID int, args ...string) error {
+	return trustCheck{toolUID: toolUID, home: f.home, boundary: f.root}.all(f.python, args)
+}
+
+func TestCompilerTrustCheckOfTheScriptMappingAndScriptDirectory(t *testing.T) {
+	other := os.Getuid() + 12345
+	if f := newArgFixture(t); f.checkArgs(other, f.script, "--mapping", f.mapping) != nil ||
+		f.checkArgs(other, f.script, "--mapping="+f.mapping, "--limit", "10") != nil {
+		t.Fatalf("sound script and mapping refused: %v", f.checkArgs(other, f.script, "--mapping", f.mapping))
+	}
+	cases := []struct {
+		name   string
+		break_ func(f argFixture) string
+		args   func(f argFixture) []string
+		uid    int
+	}{
+		{"script other-writable", func(f argFixture) string { os.Chmod(f.script, 0o646); return f.script }, nil, other},
+		{"mapping group-writable", func(f argFixture) string { os.Chmod(f.mapping, 0o664); return f.mapping }, nil, other},
+		{"mapping outside the script directory group-writable, as --mapping=", func(f argFixture) string {
+			return filepath.Join(f.root, "etc", "mapping.json")
+		}, func(f argFixture) []string {
+			m := filepath.Join(f.root, "etc", "mapping.json")
+			os.Mkdir(filepath.Dir(m), 0o755)
+			os.Chmod(filepath.Dir(m), 0o755)
+			os.WriteFile(m, []byte("x"), 0o664)
+			os.Chmod(m, 0o664)
+			return []string{f.script, "--mapping=" + m}
+		}, other},
+		{"script directory group-writable", func(f argFixture) string { os.Chmod(f.dir, 0o775); return f.dir }, nil, other},
+		{"other module in the script directory writable", func(f argFixture) string {
+			p := filepath.Join(f.dir, "helper.py")
+			os.Chmod(p, 0o666)
+			return p
+		}, nil, other},
+		{"parent of the script directory sticky world-writable", func(f argFixture) string {
+			p := filepath.Dir(f.dir)
+			os.Chmod(p, 0o1777)
+			return p
+		}, nil, other},
+		{"mapping a link into a writable directory", func(f argFixture) string {
+			d := filepath.Join(f.root, "drop")
+			os.Mkdir(d, 0o777)
+			os.Chmod(d, 0o777)
+			real := filepath.Join(d, "mapping.json")
+			os.WriteFile(real, []byte("x"), 0o644)
+			os.Remove(f.mapping)
+			os.Symlink(real, f.mapping)
+			return d
+		}, nil, other},
+		{"mapping missing", func(f argFixture) string { os.Remove(f.mapping); return f.mapping }, nil, other},
+		{"owned by the tool user", func(f argFixture) string { return "owned by the tool user" }, nil, os.Getuid()},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newArgFixture(t)
+			want := c.break_(f)
+			args := []string{f.script, "--mapping", f.mapping}
+			if c.args != nil {
+				args = c.args(f)
+			}
+			if err := f.checkArgs(c.uid, args...); err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("want a refusal naming %s, got %v", want, err)
+			}
+		})
+	}
+}
+
+func TestCompilerExitCodeIsLoggedWithoutTheMessage(t *testing.T) {
+	var logs []string
+	old := compileLogf
+	compileLogf = func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) }
+	t.Cleanup(func() { compileLogf = old })
+	for code, want := range map[int]string{2: "exited 2 (rule refused)", 3: "exited 3 (prohibited import refused by the import block)", 1: "exited 1 (tool failure)"} {
+		logs = nil
+		_, _ = ExecCompiler{Path: script(t, fmt.Sprintf("echo 'quoted rule body' >&2; exit %d", code))}.Compile(context.Background(), "x")
+		if len(logs) != 1 || !strings.Contains(logs[0], want) || strings.Contains(logs[0], "quoted rule body") {
+			t.Fatalf("exit %d: %q", code, logs)
+		}
+	}
+	logs = nil
+	status := "degraded"
+	var startup []string
+	v, _ := gatedConfig(t, &status, nil, &startup)
+	_, _ = v.Compiler.Compile(context.Background(), "x")
+	if len(logs) != 1 || !strings.Contains(logs[0], "refused: tool isolation is degraded, not enforced") {
+		t.Fatalf("gate refusal log: %q", logs)
 	}
 }

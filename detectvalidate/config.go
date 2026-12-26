@@ -107,7 +107,7 @@ func (c Config) Build(recordingProxyAddr string) (Validator, error) {
 	}
 	var comp SigmaCompiler = UnavailableCompiler{}
 	if c.SigmaCompiler != "" {
-		comp = c.SigmaTrust.gateCompiler(c.SigmaCompiler, ExecCompiler{Path: c.SigmaCompiler, Args: c.SigmaArgs})
+		comp = c.SigmaTrust.gateCompiler(c.SigmaCompiler, c.SigmaArgs, ExecCompiler{Path: c.SigmaCompiler, Args: c.SigmaArgs})
 	}
 	return NewStandard(comp, cl, Options{MinAge: c.MinAge, SampleRows: c.SampleRows, Liveness: c.Liveness}), nil
 }

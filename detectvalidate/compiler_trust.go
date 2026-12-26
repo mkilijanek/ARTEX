@@ -8,6 +8,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"strings"
 )
 
 // The Sigma compiler runs as the server's user (ExecCompiler), not as the tool user. Its pinned dependencies include
@@ -35,13 +36,13 @@ type CompilerTrust struct {
 	// startup and again before every compilation, because the status can change while the server runs. nil counts as
 	// not enforced.
 	IsolationStatus func() string
-	ToolUID         int                    // uid of tool processes (sandbox.ToolUID)
-	Logf            func(string, ...any)   // startup log; nil: no log
-	checkPaths      func(exe string) error // tests only: replaces the file system check
+	ToolUID         int                                   // uid of tool processes (sandbox.ToolUID)
+	Logf            func(string, ...any)                  // startup log; nil: no log
+	checkPaths      func(exe string, args []string) error // tests only: replaces the file system check
 }
 
 // compilerPathRefusal is the reason shown when the file system check fails; the details go to the log only.
-const compilerPathRefusal = "its executable, venv, or the server user's home or cache directory can be changed by lower-trust processes (see the server log)"
+const compilerPathRefusal = "its executable, venv, script, mapping, or the server user's home or cache directory can be changed by lower-trust processes (see the server log)"
 
 // gatedCompiler runs inner only while tool isolation is enforced and the startup file system check passed.
 type gatedCompiler struct {
@@ -59,6 +60,7 @@ func (g gatedCompiler) refusal() string {
 
 func (g gatedCompiler) Compile(ctx context.Context, sigma string) (string, error) {
 	if why := g.refusal(); why != "" {
+		compileLogf("[detect] Sigma compile refused: %s", why)
 		return "", &CompilerRefusedError{Reason: why}
 	}
 	return g.inner.Compile(ctx, sigma)
@@ -80,20 +82,20 @@ func isolationRefusal(status func() string) string {
 }
 
 // gateCompiler wraps the configured compiler in the isolation and file system gate and logs a refusal at startup.
-func (t CompilerTrust) gateCompiler(exe string, inner SigmaCompiler) gatedCompiler {
+func (t CompilerTrust) gateCompiler(exe string, args []string, inner SigmaCompiler) gatedCompiler {
 	logf := t.Logf
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
 	check := t.checkPaths
 	if check == nil {
-		check = func(exe string) error {
+		check = func(exe string, args []string) error {
 			home, err := serverHome()
-			return trustCheck{toolUID: t.ToolUID, home: home, homeErr: err}.compilerPaths(exe)
+			return trustCheck{toolUID: t.ToolUID, home: home, homeErr: err}.all(exe, args)
 		}
 	}
 	g := gatedCompiler{inner: inner, status: t.IsolationStatus}
-	if err := check(exe); err != nil {
+	if err := check(exe, args); err != nil {
 		g.refused = compilerPathRefusal
 		logf("[detect] Sigma compiler refused: %v", err)
 		return g
@@ -126,6 +128,14 @@ type trustCheck struct {
 	// boundary, tests only: the directories above it are not checked (a test's temporary directory sits under the
 	// world-writable /tmp). Empty: up to /.
 	boundary string
+}
+
+// all is the startup check: the compiler, its venv, home and cache, then its script and mapping.
+func (c trustCheck) all(exe string, args []string) error {
+	if err := c.compilerPaths(exe); err != nil {
+		return err
+	}
+	return c.argPaths(args)
 }
 
 // compilerPaths checks the compiler executable (the literal path and, through symbolic links, its target), the venv
@@ -170,6 +180,56 @@ func (c trustCheck) compilerPaths(exe string) error {
 	}
 	if deepest == cache {
 		return c.tree(cache)
+	}
+	return nil
+}
+
+// argPaths checks the files the compiler's fixed arguments (ARTEX_DETECT_SIGMA_ARGS) name: the script and the
+// mapping. Each argument, or the value of an --option=value argument, that is an absolute path, or a relative path
+// that exists below / (ExecCompiler runs the compiler in /), is checked with the directories above it, through its
+// symbolic links too. An absolute path that does not exist is refused. The directory of the script (the first
+// argument that is not an option, and any *.py argument) is checked with every entry in it: Python puts it first on
+// sys.path, so a module planted or changed there would run as the server user.
+func (c trustCheck) argPaths(args []string) error {
+	script := true
+	for _, a := range args {
+		v := a
+		if strings.HasPrefix(a, "-") {
+			_, val, ok := strings.Cut(a, "=")
+			if !ok {
+				continue
+			}
+			v = val
+		}
+		first := script && !strings.HasPrefix(a, "-")
+		if first {
+			script = false
+		}
+		p := v
+		if !filepath.IsAbs(p) {
+			p = filepath.Join("/", p)
+			if _, err := os.Lstat(p); err != nil {
+				continue // a plain value, not a file
+			}
+		}
+		p = filepath.Clean(p)
+		if err := c.ancestors(p); err != nil {
+			return err
+		}
+		target, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			return fmt.Errorf("the compiler argument %s cannot be resolved: %w", p, err)
+		}
+		if err := c.ancestors(target); err != nil {
+			return err
+		}
+		if first || strings.HasSuffix(p, ".py") {
+			for _, d := range []string{filepath.Dir(p), filepath.Dir(target)} {
+				if err := c.tree(d); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	return nil
 }
