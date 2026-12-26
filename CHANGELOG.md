@@ -52,6 +52,33 @@ All notable changes to this project are documented in this file. The format is b
   (`web/e2e-real/check-report.mjs`) fails it when a browser ran no tests or fewer than 25, or any test was skipped,
   flaky or failed. The Playwright report and traces are uploaded on failure.
 
+### Security: `release.yml` is read-only by default and publishes only an existing tag on the built commit (Refs #663)
+
+- Owner decision on #663: the workflow-level token is `contents: read`. Only the publishing jobs widen it: `release`
+  `contents: write`; `ghcr` and `sandbox-images` `packages: write`; `ghcr-signal` `packages`, `id-token` and
+  `attestations: write` (build provenance), the only job with OIDC. `docker` pushes with Docker Hub secrets and keeps
+  `contents: read`. Build-only jobs (`frontend`, `binaries`, `source-sbom`, `signal-test`, the audit) keep read;
+  `resolve-tag` has no token (`permissions: {}`).
+- Every `actions/checkout` in the workflow uses `persist-credentials: false`, so no token sits in `.git/config` while
+  dependencies build or a checkout is the image build context. Actions also receive the job token through input
+  defaults, so the source SBOM (`anchore/sbom-action`) moved out of `release` into a new `source-sbom` job with
+  `contents: read`, and `release` downloads it as a workflow artifact. The only third-party action left holding the
+  `contents: write` token is `softprops/action-gh-release`, which needs it.
+- Every action in `release.yml` outside this repository, `actions/*` included, is pinned to the full commit SHA of
+  the version tag it used before (no upgrades; the version is in the trailing comment), so a moved tag cannot change
+  what runs with `contents: write` or `packages: write` (`docker/login-action` writes the token to
+  `~/.docker/config.json`). `security-audit.yml` was already fully pinned.
+- New `resolve-tag` job, needed by every publishing job next to `security-audit`: a tag push must be a
+  `vMAJOR.MINOR.PATCHm` tag, and a `workflow_dispatch` must name such a tag that already exists on the remote; either
+  way the tag (annotated tags peeled) must point to `github.sha`. A dispatch from any other commit or branch now
+  publishes no image and creates no release or tag; before, `ghcr` pushed images under the dispatched version before
+  the release step. Publishing jobs take the version from this job. `softprops/action-gh-release` has no option that
+  forbids creating a missing tag: `resolve-tag` and the `v*m` tag ruleset guarantee it finds the existing one; it now
+  also fails on an unmatched asset pattern.
+- Behaviour change for maintainers: a manual re-run must be dispatched from the tag itself
+  (`gh workflow run release.yml --ref vX.Y.Zm -f version=vX.Y.Zm`); a dispatch from `main` fails once `main` has
+  moved past the tag.
+
 ### Changed: a release publishes nothing unless the security audit of its commit passes (Refs #555)
 
 - Owner decision on #555 (option B): `release.yml` calls `security-audit.yml` (now also `workflow_call`) for the
