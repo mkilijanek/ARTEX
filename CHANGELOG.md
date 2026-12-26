@@ -33,6 +33,54 @@ All notable changes to this project are documented in this file. The format is b
   Sigma compiler is configured only while tool isolation is `enforced` (owner decision of 2026-12-26; #677 enforces
   it in the server).
 
+### Fixed: sandbox-required WebFetch and http tool reach in-scope domain targets again (Refs #658)
+
+- With `ARTEX_SANDBOX=required` (the default), the sandbox scope dialer passed the address it pinned to `TargetGuard`, which keyed its checked set by host name. Every directly dialled in-scope **domain** was therefore refused with `TARGET_POLICY_UNAVAILABLE` (the http tool showed `request failed: other`). Only IP literals worked. The guard now looks up the name the sandbox dialer pinned, and dials the sandbox's address only if it also checked that address for the same name and port. Both checks still apply, and a disagreement between them is refused. A proxy configured by name now matches as well. Unchanged: with capture on, required mode refuses the loopback recording proxy (#647).
+- Refusals at connection time and on redirect hops are now typed (`*agent.TargetError`, `errors.Is(err, agent.ErrPolicyRefused)`) and reach WebFetch and the http tool as their code instead of `request failed: other`: `TARGET_SANDBOX_MISMATCH` when the sandbox pinned a name to an address the target policy did not check for that name, `SANDBOX_EGRESS_DENIED` when the task's sandbox scope refuses a connection or redirect hop (fixed reason, no host or address), and the existing `TARGET_*` codes for the target policy and the control-plane denylist. Each redirect hop is decided by both layers for its own name; an approval for one name never authorises another.
+- WebFetch now runs the sandbox scope check on every redirect hop's URL as the http tool does. Through a WebFetch or environment proxy the sandbox dialer only sees the proxy, so a redirect hop outside the task scope used to be fetched through the proxy with the target policy's approval alone. The initial-URL sandbox refusal of both tools is now `SANDBOX_EGRESS_DENIED` with a fixed reason too (it used to forward the sandbox's text, which can name resolved addresses).
+
+### Fixed: ASM no longer reports a TLS value the run did not observe as a certificate change (Refs #654)
+
+- In a partial run or a run with a coverage version, a baseline TLS value that the current run lacks is now carried into
+  `assets.json` and produces no `certificate_changes` entry. This covers the whole `tls` (TLS probe not run, failed,
+  timed out, interrupted) or a single empty `fingerprint`, `issuer` or `not_after`. It used to produce false `X -> ""`
+  entries, then `"" -> X` entries on the next run that observed the same certificate. With a coverage version the
+  carried value is listed in `changes.json` `unverified` with the new kind `tls`, reason `not_capable` (ADR 0022 C1: no
+  check can establish a TLS value absent). A different certificate that the run observed is still a change. A legacy
+  complete run keeps the legacy rule. A legacy partial run, such as a salvaged interrupted run, now carries the value too.
+- The carry ends only when the asset is removed, or when, in a run with a coverage version, a qualifying `port_scan`
+  closed every port of the asset and the run observed no other port (owner decision Q2 on #654). The closure is listed
+  in `closed_ports`, with no certificate change to an empty value. ADR 0022 section 2.4 records this narrow TLS-only
+  exception.
+
+### Security: a host delete on Windows no longer selects a store directory through a path alias (Refs #558)
+
+- Host deletes map each host to a legacy directory under `<data>/traffic` and move it away:
+  `DELETE /api/traffic/hosts` (admin only), the substring host delete, and a task delete or archive (any account;
+  the hosts come from the task's assets or recorded traffic). On Windows, Win32 drops trailing dots and spaces from a path element and
+  resolves 8.3 short names, so a host such as `_ca.`, `_blobs.` or `_DELET~1` named the store's own `_ca`, `_blobs`
+  or `_delete_staging` directory, and a committed delete removed it. `...` named the traffic root itself.
+- On Windows, a host whose sanitized name ends in a dot or space, or has the 8.3 short-name shape (`AB~1`,
+  `EXAMPL~1.COM`), now has no legacy directory, and neither has a device name (`NUL`, `CON`, `COM1`, ...) or a name
+  that uppercases to a store directory (`_ındex` with a dotless i, which NTFS's upcase table may equate). Its index
+  rows are still deleted. Windows never created a directory under a trailing dot or space or a device name; a host
+  literally named in the 8.3 shape keeps its legacy tree on Windows after a delete, since it cannot be told apart from
+  an alias. A `~` anywhere else (`a~b.example`) is unaffected.
+- The name is also checked with `filepath.IsLocal` before it is joined under the store. On Linux and macOS this
+  refuses nothing new: `sanitize` already removes separators, and `.`, `..` and the store's own names were already
+  refused.
+- Code-scanning alerts 29, 30, 31, 33, 34 and 35 (`go/path-injection` in `traffic/traffic.go`) follow this flow.
+  Recovery of an on-disk staging journal is unchanged; its Windows aliases are tracked in #592.
+
+### Added: CI runs the real-backend ASM browser suite (Refs #325)
+
+- New `ci` job `real-backend-e2e`: builds the non-mock export and the fixture server, then runs `web/e2e-real`
+  (`playwright.real-backend.config.ts`, unchanged) in Chromium and Firefox against a throwaway PostgreSQL container
+  with synthetic fixtures only, on loopback. Before this the suite ran only locally.
+- The job is meant to become a required check: it has no paths filter, keeps `retries: 0`, and a report gate
+  (`web/e2e-real/check-report.mjs`) fails it when a browser ran no tests or fewer than 25, or any test was skipped,
+  flaky or failed. The Playwright report and traces are uploaded on failure.
+
 ### Changed: a release publishes nothing unless the security audit of its commit passes (Refs #555)
 
 - Owner decision on #555 (option B): `release.yml` calls `security-audit.yml` (now also `workflow_call`) for the
