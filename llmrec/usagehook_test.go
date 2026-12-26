@@ -76,3 +76,28 @@ func BenchmarkUsageHook(b *testing.B) {
 		callUsageHook(u)
 	}
 }
+
+// The metrics hook sees every call once, with or without a task, does not replace the budget's
+// hook, and a panic in it stays contained.
+func TestMetricsHookIsSeparateAndSeesEveryCall(t *testing.T) {
+	var buf bytes.Buffer
+	orig := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(orig)
+	usageHookPanicLog.Store(0)
+	var usage, metrics int
+	SetUsageHook(func(db.LLMUsage) { usage++ })
+	defer SetUsageHook(nil)
+	SetMetricsHook(func(db.LLMUsage) { metrics++; panic("SECRET boom") })
+	defer SetMetricsHook(nil)
+
+	r := &Recorder{model: "m", prof: "p"}
+	r.recordUsage(context.Background(), llm.CompletionRequest{}, "", "", 0, "chat", llm.Usage{}, 1, "ok", "completed")
+	r.recordUsage(context.Background(), llm.CompletionRequest{}, "", "9", 0, "worker", llm.Usage{}, 1, "ok", "completed")
+	if usage != 1 || metrics != 2 {
+		t.Fatalf("usage hook = %d, metrics hook = %d; want 1 and 2", usage, metrics)
+	}
+	if out := buf.String(); !strings.Contains(out, "[telemetry] hook panic (string)") || strings.Contains(out, "SECRET") {
+		t.Fatalf("log = %s", out)
+	}
+}

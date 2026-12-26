@@ -19,6 +19,7 @@ import (
 var (
 	usageHookMu sync.RWMutex
 	usageHookFn func(db.LLMUsage)
+	metricsFn   func(db.LLMUsage)
 
 	usageHookPanicLog   atomic.Int64 // unix nanos of the last logged panic
 	usageHookSuppressed atomic.Int64 // panics left out of the log since the last logged one
@@ -35,9 +36,27 @@ func SetUsageHook(f func(db.LLMUsage)) {
 	usageHookMu.Unlock()
 }
 
+// SetMetricsHook installs (or, with nil, removes) the operational metrics hook. It is separate
+// from the usage hook, which belongs to the budget ledger, and under the same rules. Unlike that
+// hook it also receives calls without a task id, so it counts every call offered to llm_usage.
+func SetMetricsHook(f func(db.LLMUsage)) {
+	usageHookMu.Lock()
+	metricsFn = f
+	usageHookMu.Unlock()
+}
+
+// callMetricsHook hands the row to the metrics hook, if one is installed.
+func callMetricsHook(u db.LLMUsage) {
+	usageHookMu.RLock()
+	f := metricsFn
+	usageHookMu.RUnlock()
+	if f != nil {
+		callContained("telemetry", f, u)
+	}
+}
+
 // callUsageHook copies the hook under the lock and calls it outside it. Rows without a
-// task id are ignored. A panic in the hook is recovered and logged (rate-limited) with its type,
-// the count of panics left out since the last line and the stack, never with the panic value.
+// task id are ignored.
 func callUsageHook(u db.LLMUsage) {
 	if u.TaskID == "" {
 		return
@@ -45,15 +64,21 @@ func callUsageHook(u db.LLMUsage) {
 	usageHookMu.RLock()
 	f := usageHookFn
 	usageHookMu.RUnlock()
-	if f == nil {
-		return
+	if f != nil {
+		callContained("budget", f, u)
 	}
+}
+
+// callContained calls one hook. A panic in it is recovered and logged (rate-limited, over both
+// hooks) with its type, the count of panics left out since the last line and the stack, never
+// with the panic value.
+func callContained(name string, f func(db.LLMUsage), u db.LLMUsage) {
 	defer func() {
 		if r := recover(); r != nil {
 			now := time.Now().UnixNano()
 			last := usageHookPanicLog.Load()
 			if now-last >= int64(usageHookPanicLogEvery) && usageHookPanicLog.CompareAndSwap(last, now) {
-				log.Printf("[budget] hook panic (%s)%s\n%s", budget.PanicSummary(r), suppressedNote(usageHookSuppressed.Swap(0)), debug.Stack())
+				log.Printf("[%s] hook panic (%s)%s\n%s", name, budget.PanicSummary(r), suppressedNote(usageHookSuppressed.Swap(0)), debug.Stack())
 			} else {
 				usageHookSuppressed.Add(1)
 			}
