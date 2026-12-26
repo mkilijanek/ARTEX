@@ -1,0 +1,206 @@
+{
+  "$schema": "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "ARTEX",
+          "version": "0.9.0-test",
+          "informationUri": "https://github.com/mkilijanek/ARTEX",
+          "rules": [
+            {
+              "id": "artex/class-96ef7f5bae6c607b",
+              "shortDescription": {
+                "text": "跨站"
+              },
+              "properties": {
+                "tags": [
+                  "security"
+                ]
+              }
+            },
+            {
+              "id": "artex/open-redirect-login",
+              "shortDescription": {
+                "text": "Open Redirect / login"
+              },
+              "properties": {
+                "tags": [
+                  "security"
+                ]
+              }
+            },
+            {
+              "id": "artex/sqli",
+              "shortDescription": {
+                "text": "SQLi"
+              },
+              "properties": {
+                "tags": [
+                  "security"
+                ]
+              }
+            },
+            {
+              "id": "artex/uncategorized",
+              "shortDescription": {
+                "text": "Uncategorized"
+              },
+              "properties": {
+                "tags": [
+                  "security"
+                ]
+              }
+            },
+            {
+              "id": "artex/xss",
+              "shortDescription": {
+                "text": "xss"
+              },
+              "properties": {
+                "tags": [
+                  "security"
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "artex/sqli",
+          "ruleIndex": 2,
+          "level": "error",
+          "message": {
+            "text": "Second SQL injection"
+          },
+          "fingerprints": {
+            "artex/finding/v1": "49580853873d4236e81abb193927ecf6833cddf5d5758ab0657aab7fff7c6016"
+          },
+          "suppressions": [
+            {
+              "kind": "external",
+              "status": "accepted",
+              "justification": "ARTEX triage status: false_positive"
+            }
+          ],
+          "properties": {
+            "artex/createdAt": "2026-11-03T10:00:00Z",
+            "artex/findingId": 12,
+            "artex/reviewed": true,
+            "artex/severity": "critical",
+            "artex/status": "false_positive",
+            "artex/taskId": 42,
+            "artex/vulnclass": "SQLi"
+          }
+        },
+        {
+          "ruleId": "artex/sqli",
+          "ruleIndex": 2,
+          "level": "error",
+          "message": {
+            "text": "SQL injection in /login"
+          },
+          "fingerprints": {
+            "artex/finding/v1": "33729ac076ce8a80a67c3a041be51f89d52fd87edeb69f470d018147f6de54ee"
+          },
+          "suppressions": [],
+          "properties": {
+            "artex/createdAt": "2026-11-03T10:00:00Z",
+            "artex/findingId": 7,
+            "artex/reviewed": true,
+            "artex/severity": "high",
+            "artex/status": "confirmed",
+            "artex/taskId": 42,
+            "artex/vulnclass": "sqli"
+          }
+        },
+        {
+          "ruleId": "artex/xss",
+          "ruleIndex": 4,
+          "level": "warning",
+          "message": {
+            "text": "Reflected XSS"
+          },
+          "fingerprints": {
+            "artex/finding/v1": "101eb3207ddba907e33fddbe52acfa25c2f14beef0c02b545b5053ab2c5278ea"
+          },
+          "suppressions": [],
+          "properties": {
+            "artex/createdAt": "2026-11-03T11:00:00Z",
+            "artex/findingId": 9,
+            "artex/reviewed": false,
+            "artex/severity": "medium",
+            "artex/status": "pending",
+            "artex/taskId": 42,
+            "artex/vulnclass": "xss"
+          }
+        },
+        {
+          "ruleId": "artex/open-redirect-login",
+          "ruleIndex": 1,
+          "level": "note",
+          "message": {
+            "text": "Open redirect"
+          },
+          "fingerprints": {
+            "artex/finding/v1": "80df85035ab056966a27ce2ef3654f419eaa018c4c9ee1603af4d1509948fb02"
+          },
+          "suppressions": [],
+          "properties": {
+            "artex/createdAt": "2026-11-03T10:00:00Z",
+            "artex/findingId": 13,
+            "artex/reviewed": true,
+            "artex/severity": "low",
+            "artex/status": "fixed",
+            "artex/vulnclass": "Open Redirect / login"
+          }
+        },
+        {
+          "ruleId": "artex/uncategorized",
+          "ruleIndex": 3,
+          "level": "none",
+          "message": {
+            "text": "Uncategorized"
+          },
+          "fingerprints": {
+            "artex/finding/v1": "526e7853264d930d6b19e1dbebde014348b31792a298be93aa2444491eed8a57"
+          },
+          "suppressions": [],
+          "properties": {
+            "artex/createdAt": "2026-11-03T12:00:00Z",
+            "artex/findingId": 11,
+            "artex/reviewed": false,
+            "artex/severity": "",
+            "artex/status": "pending",
+            "artex/vulnclass": ""
+          }
+        },
+        {
+          "ruleId": "artex/class-96ef7f5bae6c607b",
+          "ruleIndex": 0,
+          "level": "none",
+          "message": {
+            "text": "Unicode class"
+          },
+          "fingerprints": {
+            "artex/finding/v1": "087292d785aa53454241f4add20559f995942ef9466d3f140de66b3615dac972"
+          },
+          "suppressions": [],
+          "properties": {
+            "artex/findingId": 14,
+            "artex/reviewed": false,
+            "artex/severity": "weird",
+            "artex/status": "in_progress",
+            "artex/vulnclass": "跨站"
+          }
+        }
+      ],
+      "properties": {
+        "artex/findingCount": 6,
+        "artex/locations": "none"
+      }
+    }
+  ]
+}

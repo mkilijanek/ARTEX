@@ -1,0 +1,110 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://artex.invalid/schemas/sarif-2.1.0-artex-subset.json",
+  "title": "ARTEX structural subset of SARIF 2.1.0 (issue #582)",
+  "description": "Written for ARTEX, not copied from OASIS. It restates the SARIF 2.1.0 constraints (OASIS SARIF v2.1.0 errata 01, sections 3.13, 3.14, 3.18, 3.19, 3.27, 3.34, 3.35, 3.49) on every object the ARTEX projection writes, and forbids properties ARTEX never writes, so a stray field fails. See docs/report-export.md, section SARIF export.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["$schema", "version", "runs"],
+  "properties": {
+    "$schema": {"const": "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json"},
+    "version": {"const": "2.1.0"},
+    "runs": {"type": "array", "minItems": 1, "maxItems": 1, "items": {"$ref": "#/definitions/run"}}
+  },
+  "definitions": {
+    "message": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text"],
+      "properties": {"text": {"type": "string"}}
+    },
+    "propertyBag": {
+      "type": "object",
+      "properties": {
+        "tags": {"type": "array", "uniqueItems": true, "items": {"type": "string"}}
+      }
+    },
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool", "results"],
+      "properties": {
+        "tool": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["driver"],
+          "properties": {"driver": {"$ref": "#/definitions/driver"}}
+        },
+        "results": {"type": "array", "items": {"$ref": "#/definitions/result"}},
+        "properties": {"$ref": "#/definitions/propertyBag"}
+      }
+    },
+    "driver": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "informationUri", "rules"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "version": {"type": "string", "minLength": 1},
+        "informationUri": {"type": "string", "format": "uri"},
+        "rules": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/definitions/rule"}}
+      }
+    },
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "shortDescription"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^artex/[a-z0-9]+(-[a-z0-9]+)*$"},
+        "shortDescription": {"$ref": "#/definitions/message"},
+        "properties": {"$ref": "#/definitions/propertyBag"}
+      }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ruleId", "ruleIndex", "level", "message", "fingerprints", "suppressions", "properties"],
+      "properties": {
+        "ruleId": {"type": "string", "pattern": "^artex/[a-z0-9]+(-[a-z0-9]+)*$"},
+        "ruleIndex": {"type": "integer", "minimum": -1},
+        "level": {"enum": ["none", "note", "warning", "error"]},
+        "message": {"$ref": "#/definitions/message"},
+        "fingerprints": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["artex/finding/v1"],
+          "properties": {"artex/finding/v1": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
+        },
+        "suppressions": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind"],
+            "properties": {
+              "kind": {"enum": ["inSource", "external"]},
+              "status": {"enum": ["accepted", "underReview", "rejected"]},
+              "justification": {"type": "string"}
+            }
+          }
+        },
+        "properties": {
+          "allOf": [{"$ref": "#/definitions/propertyBag"}],
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["artex/findingId", "artex/severity", "artex/status", "artex/reviewed", "artex/vulnclass"],
+          "properties": {
+            "artex/findingId": {"type": "integer", "minimum": 1},
+            "artex/taskId": {"type": "integer"},
+            "artex/severity": {"type": "string"},
+            "artex/status": {"type": "string", "minLength": 1},
+            "artex/reviewed": {"type": "boolean"},
+            "artex/vulnclass": {"type": "string"},
+            "artex/createdAt": {"type": "string", "format": "date-time"}
+          }
+        }
+      }
+    }
+  }
+}
