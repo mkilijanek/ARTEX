@@ -57,6 +57,11 @@ func (l countingListener) Accept() (net.Conn, error) {
 // dialled now has gone through Accept, every earlier connection has too.
 func (l *lab) settledConns(t *testing.T) int64 {
 	t.Helper()
+	// Only addresses accepted from here on can be the sentinel's: no stale entry from an
+	// earlier connection on a reused ephemeral port. conns keeps every count.
+	l.acceptedMu.Lock()
+	l.accepted = map[string]bool{}
+	l.acceptedMu.Unlock()
 	c, err := net.DialTimeout("tcp", l.srv.Listener.Addr().String(), 5*time.Second)
 	if err != nil {
 		t.Fatalf("lab sentinel dial: %v", err)
