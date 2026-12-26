@@ -201,7 +201,7 @@ gunzip -c backups/artex-db-<timestamp>.sql.gz | PGPASSWORD="$POSTGRES_PASSWORD" 
   docker compose exec -T -e PGPASSWORD postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"
 ```
 
-Daily cron example (03:20, in root's crontab: `--with-data` must read the files the container wrote, and the line stops and starts services):
+Daily cron example (03:20, operator crontab):
 
 ```
 20 3 * * * cd /path/to/ARTEX && { docker compose stop artex artex-runner && scripts/backup.sh --with-data; docker compose start artex artex-runner; } >> backups/backup.log 2>&1
@@ -210,7 +210,8 @@ Daily cron example (03:20, in root's crontab: `--with-data` must read the files 
 **Stop the server before `--with-data`.** The data archive is a plain `tar` of `./data`. The running server writes to
 it: `data/traffic/_index/index.sqlite` is a SQLite database in WAL mode (with its `-wal` and `-shm` files), and task
 workspaces change while tasks run. An archive taken while the server records can hold a torn index. Stop the two
-services that write to `./data` first, as the cron line above does. The `postgres` service keeps running, because
+services that write to `./data` first, as the cron line above does (put that line in root's crontab: `--with-data`
+must read the files the container wrote). The `postgres` service keeps running, because
 the dump needs it. Stopping `artex` ends running tasks, so back up when none runs:
 
 ```bash
