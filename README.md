@@ -201,7 +201,7 @@ gunzip -c backups/artex-db-<timestamp>.sql.gz | PGPASSWORD="$POSTGRES_PASSWORD" 
   docker compose exec -T -e PGPASSWORD postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"
 ```
 
-Daily cron example (03:20, operator crontab):
+Daily cron example (03:20, in root's crontab: `--with-data` must read the files the container wrote, and the line stops and starts services):
 
 ```
 20 3 * * * cd /path/to/ARTEX && { docker compose stop artex artex-runner && scripts/backup.sh --with-data; docker compose start artex artex-runner; } >> backups/backup.log 2>&1
