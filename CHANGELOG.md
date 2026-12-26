@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: bbot's legba module can run in the panel image (Closes #691)
+
+- The root `Dockerfile` leaves the `legba` binary in bbot's temp directory no longer. Like `docker/base/Dockerfile`,
+  it moves it into `/opt/bbot-home/.bbot/tools/legba`, links it into `/usr/local/bin` and into the tool home, and
+  checks it against a pinned per-architecture sha256 and its exact version (1.1.1). Before, `command -v legba`
+  failed for the tool user, so the bbot-recon skill's `legba` module (scans run with `--no-deps`) could not start.
+- The build checks as uid 30002 that `legba` is found on PATH and through the tool home's link.
+
 ### Fixed: sandbox-required WebFetch and http tool reach in-scope domain targets again (Refs #658)
 
 - With `ARTEX_SANDBOX=required` (the default), the sandbox scope dialer passed the address it pinned to `TargetGuard`, which keyed its checked set by host name. Every directly dialled in-scope **domain** was therefore refused with `TARGET_POLICY_UNAVAILABLE` (the http tool showed `request failed: other`). Only IP literals worked. The guard now looks up the name the sandbox dialer pinned, and dials the sandbox's address only if it also checked that address for the same name and port. Both checks still apply, and a disagreement between them is refused. A proxy configured by name now matches as well. Unchanged: with capture on, required mode refuses the loopback recording proxy (#647).
