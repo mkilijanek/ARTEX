@@ -1062,10 +1062,12 @@ source)` (issue #542, ADR 0022 C7). The file of `5015` is unchanged.
   run_id, subject_kind, subject_key, kind)` has more than one source, it raises and changes nothing (not the ledger,
   not the key, not a row). Restore the pre-upgrade dump instead. Where no run has two sources for one subject and kind,
   it deletes no row.
-  Run it **first** of all the recipes (before `rollback-drop-5022.sql`); the others refuse while `5023` is recorded.
+  Run it right after `rollback-drop-5024.sql` (it refuses while `5024` is recorded) and before
+  `rollback-drop-5022.sql` (see "Order of the recipes"); the others refuse while `5023` is recorded.
   Tested by `TestMigrationASMObservationSourceKeyDropRecipeIsGuardedAndReversible`, which runs up, down and up again
   on a populated table.
-- **Number.** `5023` is the next free number after `5022` (ADR 0022 C10). It is provisional until merge.
+- **Number.** `5023` is the next free number after `5022` (ADR 0022 C10); it was provisional until it merged on main
+  (#548) and is final.
 
 ### Migration 5024 (API response declarations)
 
@@ -1106,7 +1108,8 @@ source)` (issue #542, ADR 0022 C7). The file of `5015` is unchanged.
   `rollback-drop-5025.sql` (it refuses while `5025` is recorded) and before `rollback-drop-5023.sql`; the others refuse
   while `5024` is recorded. Tested by `TestMigrationAPIResponseDeclarationsDropRecipeIsGuardedAndReversible` (up, down
   and up again).
-- **Number.** `5024` is the next free number after `5023` (ADR 0022 C10). It is provisional until merge.
+- **Number.** `5024` is the next free number after `5023` (ADR 0022 C10); it was provisional until it merged on main
+  (#569) and is final.
 
 ### Migration 5025 (unverified ASM candidates)
 
@@ -1150,7 +1153,8 @@ bounds and non-retained values", owner decision of 2026-12-22).
   unknown candidates. Run it right after `rollback-drop-5026.sql` (it refuses while `5026` is recorded) and before
   `rollback-drop-5024.sql`; the others refuse while `5025` is recorded. Tested by
   `TestMigrationASMCandidatesDropRecipeIsGuardedAndReversible` (up, down and up again).
-- **Number.** `5025` is the next free number after `5024` (ADR 0022 C10). It is provisional until merge.
+- **Number.** `5025` is the next free number after `5024` (ADR 0022 C10); it was provisional until it merged on main
+  (#599) and is final.
 
 ### Migration 5026 (listed owned IP literals)
 
