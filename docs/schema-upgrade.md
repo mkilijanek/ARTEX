@@ -955,9 +955,11 @@ source run of its imported observations, the sha256 of the `assets.json` that wa
     takes the lock, lists the runs again and repeats every check while it imports, so a change between the preflight and
     the lock (an artifact cut or replaced, a run deleted) is refused or imported consistently.
   - *Selection (only it is validated).* The runs the import reads: the legacy runs (below) up to the run bound, newest
-    first, until the observation stop. A truncated or invalid artifact of any other run (a durable or unfinished run, a
-    run past the run bound or the observation stop) does not refuse the import, and the documented bounds, candidates
-    and single facts the inventory does not accept are counted, not refused: an intentional limit is not corruption.
+    first, until the observation stop; the run at which the stop is decided is read and checked too (its observations
+    decide the stop), so its artifact refuses like any other, although the run is then counted over the cap. A
+    truncated or invalid artifact of any other run (a durable or unfinished run, a run past the run bound or after the
+    observation stop) does not refuse the import, and the documented bounds, candidates and single facts the inventory
+    does not accept are counted, not refused: an intentional limit is not corruption.
   - *Retention while the import is pending.* `db.PruneASMArtifacts` (after every run) does not delete the `assets.json`
     of the newest 500 legacy runs (`db.DefaultASMLegacyImportLimits.MaxRuns`, the run bound of the import) of a schedule
     without a marker, the baseline's are kept as before, and every other artifact (`findings.json`, `actions.log`, ...

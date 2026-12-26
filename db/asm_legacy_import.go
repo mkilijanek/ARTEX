@@ -50,7 +50,9 @@ import (
 //     source was written by the durable path (#381, #384) and is skipped; so is a run that has not ended (queued,
 //     running: recovery finalizes it first) and a run without an assets.json (a skipped run). Every skip is counted in
 //     the report, by reason. A truncated artifact of a run skipped for one of these reasons, or of a run past MaxRuns or
-//     the MaxObservations stop (never read), does not refuse the import.
+//     after the MaxObservations stop (never read), does not refuse the import. The run at which the stop is decided is
+//     read and checked first (its observations decide the stop), so its artifact does refuse, although the run is then
+//     counted over the cap.
 //   - Nothing manufactured (ADR 0022 C7). An entry of a run's assets.json is an observation of that run only when the
 //     run's diff stamped it: missed_runs 0 and last_seen not before the run's start (a carried-over baseline entry keeps
 //     an older last_seen and is not imported for this run; it is imported from the run that saw it). observed_at is
@@ -312,7 +314,8 @@ func (d *DB) asmLegacyPreflight(ctx context.Context, scheduleID int64, lim ASMLe
 // asmLegacyWalk reads the selected runs newest first, refuses a truncated, empty, invalid or schema-incompatible
 // artifact (the flag is checked before the content is read, so a refusal does not load up to the cap of a cut
 // artifact), and hands each run's observations to visit until the next run would pass MaxObservations. It returns the
-// number of runs left over by that stop. visit nil only checks (the preflight).
+// number of runs left over by that stop, counting the run that would pass it: that run was read and checked (a refusal
+// there refuses the import), only not imported. visit nil only checks (the preflight).
 func asmLegacyWalk(ctx context.Context, q asmLegacyQuerier, scheduleID int64, runs []asmLegacyRun, lim ASMLegacyImportLimits,
 	visit func(r *asmLegacyRun, assets []asmLegacyAsset, n int, rc *ASMLegacyImportCounts) error) (overCap int, err error) {
 	total := 0
