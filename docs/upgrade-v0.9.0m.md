@@ -274,8 +274,14 @@ on the migration connection. The latest migration remains **5026**. Details per 
 1. **Back up**, with every ARTEX instance stopped: `umask 077; scripts/backup.sh --with-data` (database dump plus the
    `data/` directory, which holds the SQLite traffic stores and, after this release, `data/secrets/`). The script
    fails rather than write a partial archive: run it as a user that can read all of `data/`. See the README,
-   "Backups", and [schema-upgrade.md](schema-upgrade.md), "Before you start". `jwt.key` is not in `data/`: the server
-   keeps it next to the executable (`/app/jwt.key` in the image), so `backup.sh` does not include it.
+   "Backups", and [schema-upgrade.md](schema-upgrade.md), "Before you start".
+   **The JWT signing key is in neither backup** (#715). The server keeps `jwt.key` next to the executable
+   (`config.BaseDir()`), not in `data/`. In the image this is `/app/jwt.key` (root, 0600), in the container's writable
+   layer and outside the data volume. A `jwt.key` placed in `data/` is not used: the server renames it
+   `jwt.key.ignored-<unix>` at start. A restart keeps the key. **Recreating the container generates a new key**:
+   an image upgrade, `docker compose up -d --build`, or `down` then `up` all recreate it. Every session token and the
+   administrator's device cookie are then invalid, and **every user must log in again** after the upgrade. No other
+   data depends on the key. A binary install keeps the key next to the `artex` binary.
 2. Check the deployment mode **before** upgrading. If `tool_isolation.status` is not `enforced`, choose a migration
    path from breaking change 1. If you use the recording proxy from the host, see breaking change 5.
 3. Upgrade the image or binary. Migrations 5024–5026 run at the first start if not yet applied.
@@ -292,6 +298,13 @@ on the migration connection. The latest migration remains **5026**. Details per 
 - **The supported rollback is a restore of the pre-upgrade backup**: the full database dump into a freshly created
   database ([schema-upgrade.md](schema-upgrade.md), "Restores"), and the `data/` directory. Restore both from the same
   backup.
+- **Sessions after a restore** (#715). The dump holds each account's `token_version`, and a session token is
+  accepted while its version equals the stored one (7-day lifetime). If an older dump is restored into a container
+  that kept its `jwt.key`, the restore undoes every revocation made after the dump: password changes and resets,
+  forced admin passwords, disabled and deleted accounts. The old sessions of those accounts become valid again.
+  **After restoring, recreate the container** (`docker compose up -d --force-recreate artex`). The new key it generates
+  ends every session, so old tokens cannot be revived. A binary install: remove `jwt.key` next to the binary, then
+  restart.
 - Migrations 5024–5026 are marked `downgrade-safe: yes`, but going back below 5026's producer switch is **not claimed
   as supported** ([schema-upgrade.md](schema-upgrade.md), "Going back below the producer switch"); its documented
   procedure has no automated test. Starting v0.8.9m on the upgraded database without a restore is refused
@@ -305,4 +318,4 @@ on the migration connection. The latest migration remains **5026**. Details per 
 ## References
 
 Tracker #559 · #673/#674 · #615/#677 · #556/#676 · #386/#675 · #656/#662/#670 · #657/#664 · #668/#671 · #658/#659 ·
-#555/#661 · #663/#705 · #691/#694 · #239/#598/#711 · #610/#707/#712 · #393/#652/#666 · #689 · #672 · #678 · #647
+#555/#661 · #663/#705 · #691/#694 · #239/#598/#711 · #610/#707/#712 · #393/#652/#666 · #715 · #689 · #672 · #678 · #647
