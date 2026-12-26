@@ -175,7 +175,11 @@ func TestLeavingEnforcedEndsToolProcessesWithoutAToolCall(t *testing.T) {
 	k := &recordingKiller{kills: make(chan struct{}, 8)}
 	iso := isoWith(Enforced, false, &logs)
 	var logMu sync.Mutex
-	iso.logf = func(f string, a ...any) { logMu.Lock(); defer logMu.Unlock(); logs = append(logs, fmt.Sprintf(f, a...)) }
+	iso.logf = func(f string, a ...any) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		logs = append(logs, fmt.Sprintf(f, a...))
+	}
 	iso.pre = Preconditions{P1: true, P2: true, P3: true, P4: true, P5: true}
 	iso.recompute()
 	iso.on = true
