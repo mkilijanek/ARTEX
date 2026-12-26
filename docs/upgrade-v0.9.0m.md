@@ -72,7 +72,8 @@ Owner decision Q1 on #673 (2026-12-26). The finding detector's six tools and the
 reviewed **server-native operations**: code-owned tools that run inside the server process. They run in every
 isolation state, because each of them:
 
-- starts no external process;
+- starts no external process of its own (the one exception, the Sigma compiler validation that
+  `run_detection_query` and `record_detection_rule` invoke, is gated separately; see below);
 - has no arbitrary filesystem access or command execution;
 - keeps every authorization, network, scope and exclusion policy (ASM network probes keep their scope, exclusion,
   rate and window checks);
@@ -136,7 +137,7 @@ publish port 8788.
   `-proxy :8788` restores the old exposure and is not supported.
 - In-container consumers (WebFetch, the http tool, tool processes) are unchanged.
 
-### 6. Legacy ASM import refuses truncated or invalid artifacts *(pending #675 at `f252bfb5`; #386)*
+### 6. Legacy ASM import refuses truncated or invalid artifacts *(pending #675 at `fe3d0cc5`; #386)*
 
 The one-time import of pre-durable ASM history (schedules not yet imported by v0.8.9m) now **refuses the whole
 schedule** when an `assets.json` in its bounded import selection is truncated (`artifact_truncated`), invalid, empty or
@@ -151,8 +152,10 @@ whitespace-only (`artifact_invalid`), or a well-formed list with a field this re
   runs of the schedule) is kept; all other artifacts follow `retention_runs`. The kept set is released when the import
   succeeds.
 - **`null` content (owner decision Q-N):** an `assets.json` that is exactly the JSON literal `null` is read as `[]`.
-  Malformed JSON, values of any other type (object, string, number, boolean), trailing data and `null` entries inside
-  the list stay `artifact_invalid`. An explicit `[]` is valid; empty or whitespace-only content is refused.
+  Malformed JSON, values of any other type (object, string, number, boolean), trailing data (including a stray `]` or
+  `}` after a complete value, such as `null]`, `[]]` or `[null]]`) and `null` entries inside the list stay
+  `artifact_invalid`: the import requires the whole document to be one valid JSON value. An explicit `[]` is valid;
+  empty or whitespace-only content is refused.
 - **Schedules v0.8.9m already imported** keep their markers and rows and are not imported again.
 - **Protected originals (owner decision Q-R, option 1):** for a schedule that v0.8.9m imported with
   `runs_truncated > 0`, retention no longer deletes the `assets.json` of its legacy runs (the cut originals and the
@@ -163,14 +166,14 @@ whitespace-only (`artifact_invalid`), or a well-formed list with a field this re
     `[asm] retention: ...` log lines at every start and prune (`EXHAUSTED: ...` when over the limit).
   - The only way to remove the protection is `POST /api/asm/schedules/{id}/legacy-protection/release` with
     `{"confirm": true}`, admin only. It records the operator, time and what was protected (in `settings`, no schema
-    change) and writes one `[audit] asm legacy-protection release: ...` line per attempt. From the next prune on, the
-    originals follow `retention_runs`: release only after the disposition is decided, and after a backup if they must
-    be kept.
+    change) and writes one `[audit] asm legacy-protection release: ...` line per admin attempt, including an
+    unconfirmed one (400, `result=unconfirmed`, nothing changes). A non-admin request is refused with 403 by the admin
+    route gate and writes no line of its own. A successful release answers with the state after it
+    (`protected: false`, `release` set). From the next prune on, the originals follow `retention_runs`: release only
+    after the disposition is decided, and after a backup if they must be kept.
 - **Recovery:** backups hold the same truncated bytes, so restoring one does not lift a refusal. Do not delete the run
   or the artifact; report it on #386. See [schema-upgrade.md](schema-upgrade.md), "Refused artifacts", for the
   operator procedure and the queries.
-- The PR body of #675 predates commit `f252bfb5` and still describes `null` and the operator surface as before Q-R/Q-N;
-  this page follows the code at `f252bfb5`. #675 still needs its delta review.
 
 ## Security changes (no action needed unless noted)
 
@@ -199,10 +202,18 @@ whitespace-only (`artifact_invalid`), or a well-formed list with a field this re
 - **Public evidence IDs** *(pending #670)* are HMAC-derived (`ev1_…`) with a key in
   `<data>/secrets/evidence-id.key` (in the container `/app/data/secrets/evidence-id.key`).
   - **Back up this file with the data directory.**
-  - The key is created automatically only when no evidence snapshot exists. If it is missing while evidence exists, no
-    IDs are served until an admin restores it and calls `POST /api/evidence/id-key/reload`, or explicitly rotates it
+  - The key is created automatically only when the database holds no evidence: no row in
+    `traffic_evidence_snapshots` and no row in `task_archives` (a failed check counts as "evidence exists"). If the
+    key is missing while evidence exists, no IDs are served (a `[evidence] WARNING: evidence public IDs are not
+    served ...` line at start; `GET /api/evidence/id-key` and `/api/stats` → `evidence_id_key` report the state) until
+    an admin restores it and calls `POST /api/evidence/id-key/reload`, or explicitly rotates it
     (`POST /api/evidence/id-key/rotate`, `{"confirm":"rotate"}`, audited).
   - A key left in the binary directory by a pre-release build is moved once, atomically.
+  - **First upgrade of a deployment that already has evidence: pending owner decision (Q11, see #670).** v0.8.9m has
+    no evidence ID key, so there is no key to restore. With the code of #670 at `1c720a86`, the first v0.9.0m start
+    on a database with an evidence snapshot or a task archive creates no key and serves no public evidence IDs; they
+    are served only after an administrator rotates (creates) the key with `POST /api/evidence/id-key/rotate`. A
+    deployment without evidence gets its key created at the first start.
 - **One-time SQLite maintenance** *(pending #670)*: after the upgrade, traffic stores are sanitized in the background.
   - Stores up to 64 MiB are compacted (VACUUM) automatically.
   - Larger stores stay *physical cleanup pending* until an admin starts
@@ -222,10 +233,13 @@ whitespace-only (`artifact_invalid`), or a well-formed list with a field this re
   green on the exact RC SHA, dispatched with `release_candidate=v0.9.0m` and `candidate_sha=<full SHA>`, and its run URL
   and SHA recorded on #559. A `PENDING` exception state in PR and weekly audits is **not** release authorization. The
   release-time audit in `release.yml` stays mandatory.
-- **CI actions pinned to commit SHAs, no persisted checkout credentials** *(pending #705 at `9014db24`; #663)*.
-- **bbot's `legba` module runs in the panel image** *(pending #694 at `bb837b66`; #691)*: the binary is on PATH for the
-  tool user, sha256- and version-pinned. No panel image has been built with this change yet; one build before the tag
-  is a #559 section B item.
+- **CI actions pinned to commit SHAs, no persisted checkout credentials** *(pending #705 at `29c3187b`; #663)*.
+- **bbot's `legba` module runs in the panel image** (#694, merged `e545a554`; #691): the binary is on PATH for the
+  tool user, sha256- and version-pinned. No release-candidate panel image has been built with this change yet; one
+  build before the tag is a #559 section B item.
+- **Third-party tools in the panel image:** HIGH/CRITICAL scanner findings in bundled third-party tools (not ARTEX
+  binaries; for example goldmark below its fixed version in `subfinder` and in bbot's `gowitness`, see #553): residual
+  risk statement pending owner decision (Q9, see #553). The RC image scan (#559 section B) has not run.
 
 ## Dependency exception
 
@@ -238,6 +252,21 @@ whitespace-only (`artifact_invalid`), or a well-formed list with a field this re
 - Conditions: #615 merged before the tag, the Sigma compiler only with isolation `enforced` (#677), and the Kusto
   pySigma-2 re-evaluation trigger checked (#559 section D).
 - The runtime import block in `sigma_to_kql.py` is defense in depth, not remediation (#677).
+
+## ASM runs on a slow database
+
+- **Discovery start** *(pending #720 at `e32b26c5`; #717)*. Today a database that is slow for more than 10 s when a
+  run's discovery starts ends the run `partial` with no assets (stop reason `discovery_error`, log
+  `discovery stage: recover work: timeout ...` or `retire stale work: timeout ...`), even with hours of its window
+  left. With #720 the start waits within the run's window. If the window closes or the run is stopped first, the
+  stage ends `window_closed` or `stopped`; the run is `partial` and removes nothing.
+- **Deferred work** *(pending #723 at `80f8cd4e`, stacked on #720; #721)*. Today the items a run defers for lack of
+  plan budget, and its cut port scans, are recorded in one batch bounded by 10 s in total. On a slow database the
+  tail of a large batch is logged `coverage ... not stored: ... context deadline exceeded`, the run's coverage is
+  marked lost and the stage fails. With #723 each write has its own 10 s bound, so a slow but answering database
+  records every item. A write that gets no answer within its bound makes the rest of the batch fail at once (logged,
+  counted in `coverage_write_failures`, coverage marked lost). The run stays fail-closed either way.
+- No timeout is raised by either change.
 
 ## Known limitations
 
@@ -266,7 +295,8 @@ Migrations added since v0.8.9m (`git diff --name-only v0.8.9m origin/main -- db/
 No open PR outside `beyond-0.9.0` adds a file under `db/migrations` (checked on 2026-12-26 against the merge base of
 every such PR's head, including the heads named on this page). #675 and #670 make no PostgreSQL schema change; #670's
 `maintenance_state` lives in the SQLite traffic store. #666 *(pending)* only sets `client_connection_check_interval`
-on the migration connection. The latest migration remains **5026**. Details per migration:
+on the migration connection. #725 *(pending)* changes only how the drift report hashes constraint definitions (and
+the reference catalog hashes), not a migration. The latest migration remains **5026**. Details per migration:
 [schema-upgrade.md](schema-upgrade.md).
 
 ## Upgrade procedure
@@ -275,13 +305,20 @@ on the migration connection. The latest migration remains **5026**. Details per 
    `data/` directory, which holds the SQLite traffic stores and, after this release, `data/secrets/`). The script
    fails rather than write a partial archive: run it as a user that can read all of `data/`. See the README,
    "Backups", and [schema-upgrade.md](schema-upgrade.md), "Before you start".
-   **The JWT signing key is in neither backup** (#715). The server keeps `jwt.key` next to the executable
-   (`config.BaseDir()`), not in `data/`. In the image this is `/app/jwt.key` (root, 0600), in the container's writable
-   layer and outside the data volume. A `jwt.key` placed in `data/` is not used: the server renames it
-   `jwt.key.ignored-<unix>` at start. A restart keeps the key. **Recreating the container generates a new key**:
-   an image upgrade, `docker compose up -d --build`, or `down` then `up` all recreate it. Every session token and the
-   administrator's device cookie are then invalid, and **every user must log in again** after the upgrade. No other
-   data depends on the key. A binary install keeps the key next to the `artex` binary.
+   With Docker Compose, stop `artex` **and** `artex-runner` before `--with-data` and keep `postgres` running
+   (`docker compose stop artex artex-runner`, then `sudo scripts/backup.sh --with-data`): the traffic index
+   `data/traffic/_index/index.sqlite` is a live SQLite database in WAL mode, and an archive taken while the server
+   writes can hold a torn index *(README procedure pending #722 at `8a0bdca3`)*.
+   **Not in the backup:** `./skills` (skills you added or edited exist only there), `.env` (database password, runner
+   token, settings) and `jwt.key`. Save `./skills` and `.env` yourself *(pending #722)*.
+   **The JWT signing key is in neither backup** *(README text pending #715 at `f69451dd`)*. The server keeps `jwt.key`
+   next to the executable (`config.BaseDir()`, `server/auth.go` `loadOrCreateJWTKey`), not in `data/`. In the image
+   this is `/app/jwt.key` (root, 0600), in the container's writable layer and outside the data volume. A `jwt.key`
+   placed in `data/` is not used: the server renames it `jwt.key.ignored-<unix>` at start. A restart keeps the key.
+   **Recreating the container generates a new key**: an image upgrade, `docker compose up -d --build`, or `down` then
+   `up` all recreate it. Every session token and the administrator's device cookie are then invalid, and **every user
+   must log in again** after the upgrade. No other data depends on the key. A binary install keeps the key next to the
+   `artex` binary.
 2. Check the deployment mode **before** upgrading. If `tool_isolation.status` is not `enforced`, choose a migration
    path from breaking change 1. If you use the recording proxy from the host, see breaking change 5.
 3. Upgrade the image or binary. Migrations 5024–5026 run at the first start if not yet applied.
@@ -297,33 +334,49 @@ on the migration connection. The latest migration remains **5026**. Details per 
 
 - **The supported rollback is a restore of the pre-upgrade backup**: the full database dump into a freshly created
   database ([schema-upgrade.md](schema-upgrade.md), "Restores"), and the `data/` directory. Restore both from the same
-  backup.
-- **Sessions after a restore** (#715). The dump holds each account's `token_version`, and a session token is
-  accepted while its version equals the stored one (7-day lifetime). If an older dump is restored into a container
-  that kept its `jwt.key`, the restore undoes every revocation made after the dump: password changes and resets,
-  forced admin passwords, disabled and deleted accounts. The old sessions of those accounts become valid again.
-  **After restoring, recreate the container** (`docker compose up -d --force-recreate artex`). The new key it generates
-  ends every session, so old tokens cannot be revived. A binary install: remove `jwt.key` next to the binary, then
-  restart.
+  backup. The step-by-step procedure is the README, "Backups" → "Restoring a backup" *(pending #722 at `8a0bdca3`)*:
+  stop `artex` and `artex-runner`; `dropdb` and `createdb`, then the README restore command; move `data/` aside and
+  extract the archive as root with `tar --numeric-owner -xzpf` at the installation root (never into the existing
+  `data/`); restore `./skills` if you archived it; start and check the `[schema] drift` line. That procedure ends with
+  `docker compose start`, which keeps the container and its `jwt.key`: recreate the container afterwards (next item).
+- **Schema drift after a restore.** Restoring the pre-upgrade (v0.8.9m) dump and starting v0.8.9m on it, or upgrading
+  it again, logs `[schema] drift: none`. A database restored from a **v0.9.0m** dump (a backup taken after the
+  upgrade) logs `[schema] drift: 1 difference ... changed constraint
+  asm_api_response_declarations.asm_api_response_declarations_description_check` until #725 merges
+  *(pending #725 at `582dd92a`)*: PostgreSQL re-parses that CHECK with a different AND nesting, and #725 normalizes
+  the nesting in the catalog hash. The two forms mean the same constraint, and the drift report changes nothing.
+  `[schema] drift: none` after restoring a v0.9.0m dump is expected only with #725.
+- **Sessions after a restore** *(README and example-deployment text pending #715 at `f69451dd`)*. The dump holds each
+  account's `token_version`, and a session token is accepted while its version equals the stored one (7-day lifetime).
+  If an older dump is restored into a container that kept its `jwt.key`, the restore undoes every revocation made
+  after the dump: password changes and resets, forced admin passwords, disabled and deleted accounts. The old sessions
+  of those accounts become valid again. **After restoring, recreate the container** (`docker compose up -d
+  --force-recreate artex`). The new key it generates ends every session, so old tokens cannot be revived. A binary
+  install: remove `jwt.key` next to the binary, then restart.
 - Migrations 5024–5026 are marked `downgrade-safe: yes`, but going back below 5026's producer switch is **not claimed
   as supported** ([schema-upgrade.md](schema-upgrade.md), "Going back below the producer switch"); its documented
-  procedure is exercised only by the #714 gate (scenario A), which is not yet merged. Starting v0.8.9m on the upgraded database without a restore is refused
-  ("unknown migration applied") unless `ARTEX_SCHEMA_ALLOW_NEWER` is set; do not rely on that.
+  procedure is exercised only by the #714 gate (scenario A) *(pending #714 at `929966a8`)*. Starting v0.8.9m on the
+  upgraded database without a restore is refused ("unknown migration applied") unless `ARTEX_SCHEMA_ALLOW_NEWER` is
+  set; do not rely on that.
 - A restored pre-upgrade `data/` directory brings back the unsanitized traffic stores and legacy files until the #670
   remediation runs again. Rotate the affected proxy credentials regardless.
-- **Rollback, then upgrade again, with a refused legacy import** (#675). Suppose v0.9.0m refused a truncated legacy
-  schedule, which stays pending, and you then roll back to v0.8.9m. v0.8.9m imports that schedule as it always did:
-  the cut runs become a counted skip. After the next upgrade the schedule is no longer pending; it carries a
+- **Rollback, then upgrade again, with a refused legacy import** *(pending #675)*. Suppose v0.9.0m refused a truncated
+  legacy schedule, which stays pending, and you then roll back to v0.8.9m. v0.8.9m imports that schedule as it always
+  did: the cut runs become a counted skip. After the next upgrade the schedule is no longer pending; it carries a
   `runs_truncated > 0` marker. The owner's Q-R protection then keeps its legacy originals from retention, so nothing
   is deleted, but the refusal does not happen a second time. If you want the refusal, restore the pre-upgrade backup
   rather than downgrading the binary.
 - **Not yet verified on the release candidate:** the restore-from-backup rollback. The reusable gate
-  `scripts/upgrade-gate-v089m.sh` (#714) has three scenarios: (A) upgrade, guarded rollback and re-upgrade; (B)
-  refusal of a truncated import; (C) a PostgreSQL restore drill using `scripts/backup.sh` and the documented restore
-  command. It passed on a local integration probe, which is not release evidence. It must pass on the exact RC SHA
-  (#559 section B, #393). Restoring the `data/` volume (SQLite stores, `secrets`) has not been drilled yet.
+  `scripts/upgrade-gate-v089m.sh` *(pending #714 at `929966a8`)* has four scenarios: (A) upgrade, guarded rollback and
+  re-upgrade; (B) refusal of a truncated import; (C) a PostgreSQL restore drill using `scripts/backup.sh` and the
+  documented restore command; (D) a data-volume restore drill with the real v0.8.9m and target servers
+  (`backup.sh --with-data`, `data/` and database restore, v0.8.9m start on the restored installation, re-upgrade, and
+  a restore of the target's own backup). A–C passed on a local integration probe; D ran on main `e545a554` and on a local merge of
+  main with #670, where every D check that ran passed except D7b (the drift above, fixed by #725). None of this is
+  release evidence. The gate must pass on the exact RC SHA (#559 section B, #393).
 
 ## References
 
 Tracker #559 · #673/#674 · #615/#677 · #556/#676 · #386/#675 · #656/#662/#670 · #657/#664 · #668/#671 · #658/#659 ·
-#555/#661 · #663/#705 · #691/#694 · #239/#598/#711 · #610/#707/#712 · #393/#652/#666 · #715 · #689 · #672 · #678 · #647
+#555/#661 · #663/#705 · #691/#694 · #239/#598/#711 · #610/#707/#712 · #393/#652/#666/#714/#722/#725 · #715 ·
+#717/#720 · #721/#723 · #553 · #689 · #672 · #678 · #647
