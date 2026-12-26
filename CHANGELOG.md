@@ -4,6 +4,26 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Security: task archives are administrator-only and audited; no agent tools without verified isolation (Closes #673)
+
+- **Before this fix:** `GET /api/task-archives[/{id}]`, `POST /api/task-archives/{id}/restore`, `DELETE /api/task-archives/{id}` and their batch routes were `any`-class. Any signed-in analyst could list every account's archives, read their metadata, and queue a restore or delete of an archive another account created. With tool isolation not active, an analyst could also drive an agent's `Bash` to read, change or delete every archive package. This was verified with synthetic fixtures.
+- **Archive routes (owner decisions Q1, Q2):** the six routes above and archive creation, `POST /api/tasks/{id}/archive` and `POST /api/tasks/archive/batch`, are `admin`-class (`server/testdata/route_classes.txt`); an analyst gets `403 forbidden_role`. Tasks are shared, so archiving one removes it from every account's live list: a privileged state transition. This supersedes #77 AC10 ("archive and restore for both roles"). Tasks have no owner, so there is no per-user archive scope to grant instead.
+- **Audit (Q4):**
+  - A refused call is logged as `[authz] denied route=... path=... user=... uid=... role=... remote=...` (a refused batch is one line).
+  - Every creation, list, read, restore and delete by the administrator is logged as `[task-archive] action=create|list|get|restore|delete archive=... task=... operator=... uid=... remote=... result=...`, one line per batch item. A list names the archive and task ids it returned. No line carries archive contents, package paths, search strings or credentials; user-controlled fields cannot forge another field (Unicode spaces and format characters are neutralised).
+- **Fail-closed without verified isolation (Q5, final matrix of 2026-12-26).** One check, `sandbox.Authorize`, decides who may hold execution-capable tools (`docs/tool-isolation.md`, "Deployment modes"):
+  - `enforced`: everyone, under the usual RBAC. Any other status (`degraded`, `unavailable`, `disabled`, never activated, unknown): nobody, except sessions an **administrator** started while the operator set **`ARTEX_INSECURE_ADMIN_LAB=1`** (exactly `1`): a trusted single-administrator lab, reported in the start-up log, the session trace, `/api/stats` and the banner as **not a secure multi-user deployment**. The LAB mode never overrides RBAC, network or tool policy.
+  - Analysts and automatic work with no initiator (resumed task workers, planner rounds, intents, retests, scheduled turns, start-up MCP discovery) get no tools unless isolation is enforced.
+  - The check runs at session creation and before every tool call (a status that drops at run time takes the tools away and ends the tool processes), at every stdio MCP spawn and in `POST /api/tools/custom/test`.
+  - While the status is not `enforced`, analysts are **read-only**: every `any`-class write answers `403 isolation_not_enforced` and is audited (only the password change is exempt).
+  - `ARTEX_ALLOW_ANALYSTS_WITHOUT_ISOLATION` is deprecated (warning at start; removal in #689).
+  - The finding detector and ASM keep their previous behaviour while an owner question on #673 is pending.
+  - `/api/stats` `tool_isolation` gains `deployment`, `multi_user_supported` and `lab_mode`. `/api/health` stays silent about isolation.
+  - A rootless isolation fix needs a change of architecture and is deferred.
+- **Upgrade note:** binary and non-root installs, `ARTEX_TOOL_ISOLATION=off` and hosts whose status is `degraded`, which ran agents with a warning, now refuse execution-capable tools until isolation is enforced or, for an administrator's own sessions only, `ARTEX_INSECURE_ADMIN_LAB=1` is set. A refused worker intent becomes `blocked` (rerun it afterwards); nothing retries in a loop.
+- **Unchanged:** no route streams an archive package. A source test pins that only the archive routes and worker call the archive store, so no agent tool reaches archives through the API.
+- **Web:** the Tasks page shows the Archived tab, the row Archive action and the batch Archive button to the administrator only. The mock mirrors the admin class and the new modes (`?isolation=lab`).
+
 ### Fixed: sandbox-required WebFetch and http tool reach in-scope domain targets again (Refs #658)
 
 - With `ARTEX_SANDBOX=required` (the default), the sandbox scope dialer passed the address it pinned to `TargetGuard`, which keyed its checked set by host name. Every directly dialled in-scope **domain** was therefore refused with `TARGET_POLICY_UNAVAILABLE` (the http tool showed `request failed: other`). Only IP literals worked. The guard now looks up the name the sandbox dialer pinned, and dials the sandbox's address only if it also checked that address for the same name and port. Both checks still apply, and a disagreement between them is refused. A proxy configured by name now matches as well. Unchanged: with capture on, required mode refuses the loopback recording proxy (#647).

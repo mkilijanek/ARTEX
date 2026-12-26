@@ -50,6 +50,7 @@ type Config struct {
 type Isolation struct {
 	layout Layout
 	on     bool
+	lab    bool // EnvAdminLab=1, read once at activation (deployment.go)
 	leases *Leases
 	logf   func(string, ...any)
 
@@ -71,6 +72,7 @@ type Isolation struct {
 	status   Status
 	view     View
 	lastLeft time.Time
+	lastEnd  time.Time // last EndToolProcesses kill
 }
 
 var current atomic.Pointer[Isolation]
@@ -114,6 +116,8 @@ func (i *Isolation) View() View {
 	defer i.mu.Unlock()
 	v := i.view
 	v.Warnings = append([]string{}, v.Warnings...)
+	d := DeploymentFor(v.Status, i.lab)
+	v.Deployment, v.MultiUserSupported, v.LabMode = d, d == DeploymentMultiUser, i.lab
 	return v
 }
 
@@ -123,9 +127,17 @@ func (i *Isolation) SessionWarning() string {
 	v := i.View()
 	switch v.Status {
 	case Unavailable, Disabled:
-		return "tool isolation " + string(v.Status) + ": tools run as the server user (" + v.Reason + ")"
+		w := "tool isolation " + string(v.Status) + ": tools run as the server user (" + v.Reason + ")"
+		if i.Lab() {
+			w += "; trusted administrator LAB mode (" + EnvAdminLab + "=1), not a secure multi-user deployment"
+		}
+		return w
 	case Degraded:
-		return "tool isolation degraded: " + v.Reason
+		w := "tool isolation degraded: " + v.Reason
+		if i.Lab() {
+			w += "; trusted administrator LAB mode (" + EnvAdminLab + "=1), not a secure multi-user deployment"
+		}
+		return w
 	}
 	return ""
 }
@@ -135,23 +147,31 @@ func (i *Isolation) recompute() {
 	i.status, i.view = ComputeStatus(i.pre, i.failed)
 }
 
+// setCheck records a failed check and recomputes the status. When the status leaves enforced, the tool processes are
+// ended at once (leftEnforced), whether or not any session makes another tool call.
 func (i *Isolation) setCheck(c CheckResult) {
 	i.mu.Lock()
-	defer i.mu.Unlock()
+	prev := i.status
+	replaced := false
 	for k := range i.failed {
 		if i.failed[k].ID == c.ID {
 			i.failed[k] = c
-			i.recompute()
-			return
+			replaced = true
+			break
 		}
 	}
-	i.failed = append(i.failed, c)
+	if !replaced {
+		i.failed = append(i.failed, c)
+	}
 	i.recompute()
+	now := i.status
+	i.mu.Unlock()
+	i.statusChanged(prev, now)
 }
 
 func (i *Isolation) clearCheck(id string) {
 	i.mu.Lock()
-	defer i.mu.Unlock()
+	prev := i.status
 	kept := i.failed[:0:0]
 	for _, c := range i.failed {
 		if c.ID != id {
@@ -160,6 +180,20 @@ func (i *Isolation) clearCheck(id string) {
 	}
 	i.failed = kept
 	i.recompute()
+	now := i.status
+	i.mu.Unlock()
+	i.statusChanged(prev, now)
+}
+
+// statusChanged runs after a run-time status change, outside mu. Leaving enforced ends every tool process (#673 F3):
+// sessions lose their execution-capable tools on the transition (Authorize), and a background process a session
+// started while isolation was enforced must not outlive that decision just because the session makes no further tool
+// call. The sweep is forced (it ignores the once-a-minute limit of the per-call path), because each exit from enforced
+// is a new decision; it is not repeated while the status stays below enforced.
+func (i *Isolation) statusChanged(prev, now Status) {
+	if prev == Enforced && now != Enforced {
+		i.endToolProcesses(context.Background(), true, "tool isolation left enforced (now "+string(now)+")")
+	}
 }
 
 // Activate runs the activation steps in their fixed order and returns the isolation. Step 1
@@ -211,7 +245,7 @@ func Activate(ctx context.Context, cfg Config) (*Isolation, error) {
 	if killer == nil {
 		killer = ProcKiller{Layout: l}
 	}
-	iso := &Isolation{layout: l, on: on, logf: cfg.Logf, pre: pre}
+	iso := &Isolation{layout: l, on: on, lab: labFromEnv(probe.Getenv, cfg.Logf), logf: cfg.Logf, pre: pre}
 	iso.status, iso.view = ComputeStatus(pre, nil)
 	userLeft, userClear, userFailure := opt.OnLeftover, opt.OnClear, opt.OnFailure
 	opt.OnLeftover = func(n int) {
@@ -388,6 +422,7 @@ func (i *Isolation) logStatus() {
 		for _, w := range v.Warnings {
 			i.logf("[isolation] warning %s", w)
 		}
+		i.logDeployment()
 		return
 	}
 	i.logWarningBlock()
@@ -409,6 +444,7 @@ func (i *Isolation) logWarningBlock() {
 		i.logf("[isolation] WARNING %s", w)
 	}
 	i.logf("[isolation] WARNING see the \"Tool isolation\" section of the documentation")
+	i.logDeployment()
 }
 
 // ReapplyPermissions runs the permission step again. The server creates top-level entries of the

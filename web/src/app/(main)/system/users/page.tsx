@@ -287,9 +287,9 @@ export default function UsersPage() {
           </CardHeader>
           <CardContent className="text-muted-foreground text-sm">
             {creationBlocked
-              ? "Analysts cannot be created while tool isolation is not enforced: an analyst's agent shell could read the signing key and the database credentials, so the separation from the administrator would not hold. Fix the isolation status, or the operator can set ARTEX_ALLOW_ANALYSTS_WITHOUT_ISOLATION=1 on the server to override."
+              ? "Analysts cannot be created while tool isolation is not enforced: an analyst's agent shell could read the signing key and the database credentials, so the separation from the administrator would not hold. Fix the isolation status, or the operator can set ARTEX_ALLOW_ANALYSTS_WITHOUT_ISOLATION=1 on the server to create the account anyway; it stays read-only until tool isolation is enforced."
               : iso.override && iso.status !== "enforced"
-                ? "Tool isolation is not enforced; analyst creation is allowed only by the operator's explicit override. The separation between analysts and the administrator does not hold in this state."
+                ? "Tool isolation is not enforced; analyst creation is allowed only by the operator's explicit override. The separation between analysts and the administrator does not hold in this state, so analyst accounts are read-only until tool isolation is enforced. This is not a secure multi-user deployment."
                 : "Analysts keep an unprivileged agent shell. MCP and custom-tool environment values stay readable to an agent shell while the server process uses them; the API never returns them to an analyst."}
           </CardContent>
         </Card>

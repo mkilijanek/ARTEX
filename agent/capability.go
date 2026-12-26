@@ -3,6 +3,7 @@ package agent
 import (
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 
 	"github.com/mkilijanek/artex/db"
@@ -107,6 +108,49 @@ func KnownToolClasses() map[string]ToolClass {
 	for k, v := range toolClassByName {
 		out[k] = v
 	}
+	return out
+}
+
+// serverNativeTools is the registry of reviewed server-native operations (#673, owner decision Q1 of 2026-12-26). These
+// are code-owned tools of the restricted profiles (restricted_chat.go) that run inside the server process: each one
+// starts no external process, has no arbitrary filesystem access or command execution, keeps every authorization,
+// network, scope and exclusion policy, and cannot gain tools at run time. They are not agent tool execution, so a
+// restricted session that holds only these names is not subject to the isolation matrix (executionCapable).
+//
+// The registry is the fail-closed list: a restricted session with any other name is execution-capable and goes
+// through sandbox.Authorize like every other session. Adding a name here is a security review, not a refactor: the
+// server test TestServerNativeRegistryIsThePinnedProfiles pins it to the detector's and the ASM agent's allow lists,
+// and TestServerNativeToolFilesStartNoProcess checks their source files.
+//
+// Not server-native: the detector's Sigma compiler validation (run_detection_query and record_detection_rule call
+// detectvalidate.ExecCompiler, which starts the operator's compiler as the server user with model-written input). That
+// execution path is gated separately (#677: refused unless isolation is enforced); it is a merge prerequisite of #674.
+var serverNativeTools = map[string]string{
+	// the finding detector (server/detection_agent.go detectorToolNames)
+	"get_finding_detection_context": "detector", "get_detection_traffic": "detector", "get_detection_trace": "detector",
+	"run_detection_query": "detector", "record_detection_rule": "detector", "record_detection_result": "detector",
+	// the ASM agent (server/asm_agent.go asmToolNames)
+	"asm_get_context": "asm", "asm_get_baseline": "asm", "asm_ct_lookup": "asm", "asm_dns_query": "asm",
+	"asm_whois_asn": "asm", "asm_port_scan": "asm", "asm_service_probe": "asm", "asm_tls_inspect": "asm",
+	"asm_http_fingerprint": "asm", "asm_path_check": "asm", "asm_record_asset": "asm", "asm_record_finding": "asm",
+	"asm_finish_run": "asm",
+}
+
+// IsServerNativeTool reports whether name is a reviewed server-native operation.
+func IsServerNativeTool(name string) bool {
+	_, ok := serverNativeTools[name]
+	return ok
+}
+
+// ServerNativeToolNames returns the registry's names of one subsystem ("detector", "asm"), or of all with "", sorted.
+func ServerNativeToolNames(subsystem string) []string {
+	var out []string
+	for n, sub := range serverNativeTools {
+		if subsystem == "" || sub == subsystem {
+			out = append(out, n)
+		}
+	}
+	sort.Strings(out)
 	return out
 }
 

@@ -1104,6 +1104,8 @@ function isMockAdminPath(path: string): boolean {
   if (path === "/skills" || path.startsWith("/skills/")) return true;
   if (path === "/tools" || path.startsWith("/tools/")) return true;
   if (path === "/agents" || path.startsWith("/agents/")) return true;
+  if (path === "/task-archives" || path.startsWith("/task-archives/")) return true; // #673
+  if (path === "/tasks/archive/batch" || /^\/tasks\/[^/]+\/archive$/.test(path)) return true; // #673: archive creation
   return false;
 }
 

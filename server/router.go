@@ -2,11 +2,13 @@ package server
 
 import (
 	"fmt"
+	"log"
 	"net/http"
 	"sort"
 	"strings"
 
 	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/sandbox"
 )
 
 // The route registrar (docs/design-analyst-accounts.md sections 1.2 and 6.1). Every API route is registered through
@@ -82,7 +84,7 @@ func (rt *router) Route(pattern string, class routeClass, h http.HandlerFunc) {
 		panic(fmt.Sprintf("route %q: the public class and publicRoutes disagree", pattern))
 	}
 	rt.entries = append(rt.entries, routeEntry{Pattern: pattern, Class: class})
-	rt.mux.HandleFunc(pattern, rt.s.classGate(class, h))
+	rt.mux.HandleFunc(pattern, rt.s.classGate(class, pattern, h))
 }
 
 // table lists the registered routes as "class METHOD path", sorted.
@@ -108,7 +110,7 @@ func (rt *router) mount(web http.Handler) http.Handler {
 // classGate wraps h with the class check. The principal normally comes from requireAuth, which wraps the whole mux;
 // when it is missing (a handler served without it) the gate authenticates the request itself, so a route can never
 // run unauthenticated by accident.
-func (s *Server) classGate(class routeClass, h http.HandlerFunc) http.HandlerFunc {
+func (s *Server) classGate(class routeClass, pattern string, h http.HandlerFunc) http.HandlerFunc {
 	if class == routePublic {
 		return h
 	}
@@ -122,11 +124,87 @@ func (s *Server) classGate(class routeClass, h http.HandlerFunc) http.HandlerFun
 			r = r.WithContext(withPrincipal(r.Context(), p))
 		}
 		if class == routeAdmin && p.Role != db.RoleAdmin {
+			if auditedRefusals[pattern] {
+				log.Printf("[authz] denied route=%s path=%s user=%s uid=%d role=%s remote=%s",
+					auditField(pattern), auditField(r.URL.Path), auditField(p.Username), p.ID, auditField(p.Role), auditField(r.RemoteAddr))
+			}
 			refuseRole(w)
+			return
+		}
+		// The request's initiator travels with its context to every execution path the handler reaches (the
+		// isolation check of #673: sandbox.Authorize).
+		r = r.WithContext(sandbox.WithInitiator(r.Context(), initiatorOfPrincipal(p)))
+		if class == routeAny && p.Role != db.RoleAdmin && analystWriteRefused(r.Method, pattern) {
+			st := isolationStatus()
+			log.Printf("[authz] denied route=%s path=%s user=%s uid=%d role=%s remote=%s reason=%s isolation=%s",
+				auditField(pattern), auditField(r.URL.Path), auditField(p.Username), p.ID, auditField(p.Role), auditField(r.RemoteAddr),
+				codeIsolationNotActive, auditField(string(st)))
+			refuseIsolation(w, st)
 			return
 		}
 		h(w, r)
 	}
+}
+
+// initiatorOfPrincipal maps an account to the initiator the isolation check knows. Any role but administrator is an
+// analyst (fail-closed for a role the code does not know).
+func initiatorOfPrincipal(p *Principal) sandbox.Initiator {
+	if p != nil && p.Role == db.RoleAdmin {
+		return sandbox.InitiatorAdmin
+	}
+	return sandbox.InitiatorAnalyst
+}
+
+// initiatorOf is the initiator of a request: the one classGate recorded, else the request's principal.
+func initiatorOf(r *http.Request) sandbox.Initiator {
+	if who := sandbox.InitiatorFrom(r.Context()); who != sandbox.InitiatorNone {
+		return who
+	}
+	return initiatorOfPrincipal(principalOf(r))
+}
+
+// analystWriteRefused is the fail-closed restriction of #673 (owner decision Q5): while tool isolation is not
+// enforced, an account below administrator is read-only. Tasks, chats, findings and workspaces are shared, so every
+// write by an analyst (a task, a hint, a chat message, a rerun, a workspace file, a comment) can start or steer an
+// agent session whose tools would not be confined; the rule therefore covers every non-GET route of the any class by
+// default, not a list of "session" routes that a new route could escape. Only the routes in
+// analystWritesWithoutIsolation stay open. The status is read on every call, so a status that changes at run time
+// (degraded and back) applies at once.
+func analystWriteRefused(method, pattern string) bool {
+	if method == http.MethodGet || method == http.MethodHead || analystWritesWithoutIsolation[pattern] {
+		return false
+	}
+	return isolationStatus() != sandbox.Enforced
+}
+
+// analystWritesWithoutIsolation are the any-class writes an analyst keeps while isolation is not enforced: they
+// reach no agent. Keep this list short; TestAnalystWritesWithoutIsolationAreFew pins it.
+var analystWritesWithoutIsolation = map[string]bool{
+	"POST /api/auth/change-password": true, // the forced first-login change must stay possible
+}
+
+// refuseIsolation is the 403 of the read-only rule. The code is the one the account API already uses for analyst
+// creation, so a client handles both alike.
+func refuseIsolation(w http.ResponseWriter, st sandbox.Status) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusForbidden, map[string]any{
+		"error": "Tool isolation is " + string(st) + " on this server, not enforced: analyst accounts are read-only until it is, " +
+			"because agent tools could reach every account's data and archives. Ask the administrator.",
+		"code": codeIsolationNotActive, "isolation": st})
+}
+
+// auditedRefusals are the admin routes whose refusal is written to the server log: the task archive routes (#673),
+// where a refused creation, list, read, restore or delete by an analyst is a security event the owner asked to be
+// audited. A refused batch is one line: the gate does not read the body.
+var auditedRefusals = map[string]bool{
+	"POST /api/tasks/{id}/archive":          true,
+	"POST /api/tasks/archive/batch":         true,
+	"GET /api/task-archives":                true,
+	"GET /api/task-archives/{id}":           true,
+	"POST /api/task-archives/{id}/restore":  true,
+	"POST /api/task-archives/restore/batch": true,
+	"DELETE /api/task-archives/{id}":        true,
+	"POST /api/task-archives/delete/batch":  true,
 }
 
 // refuseRole is the 403 of the registrar. The code lets a client tell it from a 401 (lost session) and from a

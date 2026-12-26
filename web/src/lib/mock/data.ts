@@ -207,16 +207,19 @@ const grandTotal: TokenTotal = tasks.reduce(
 );
 
 // ── Stats ──────────────────────────────────────────────────────────────────
-// Mock mode shows one isolation state per page load: ?isolation=degraded|unavailable|disabled|warnings (default enforced).
+// Mock mode shows one isolation state per page load: ?isolation=degraded|unavailable|disabled|lab|warnings
+// (default enforced).
 const MOCK_ISOLATION: Record<string, ToolIsolation> = {
-  degraded: { status: "degraded", reason: "mock", warnings: [] },
-  unavailable: { status: "unavailable", reason: "mock", warnings: [] },
-  disabled: { status: "disabled", reason: "mock", warnings: [] },
-  warnings: { status: "enforced", reason: "", warnings: ["mock"] },
+  degraded: { status: "degraded", reason: "mock", warnings: [], deployment: "restricted", multi_user_supported: false },
+  unavailable: { status: "unavailable", reason: "mock", warnings: [], deployment: "restricted", multi_user_supported: false },
+  disabled: { status: "disabled", reason: "mock", warnings: [], deployment: "restricted", multi_user_supported: false },
+  lab: { status: "unavailable", reason: "mock", warnings: [], deployment: "admin_lab", multi_user_supported: false, lab_mode: true },
+  warnings: { status: "enforced", reason: "", warnings: ["mock"], deployment: "multi_user", multi_user_supported: true },
 };
+const MOCK_ENFORCED: ToolIsolation = { status: "enforced", reason: "", warnings: [], deployment: "multi_user", multi_user_supported: true };
 function mockToolIsolation(): ToolIsolation {
   const q = typeof window === "undefined" ? "" : (new URLSearchParams(window.location.search).get("isolation") ?? "");
-  return MOCK_ISOLATION[q] ?? { status: "enforced", reason: "", warnings: [] };
+  return MOCK_ISOLATION[q] ?? MOCK_ENFORCED;
 }
 
 export function stats(

@@ -790,17 +790,17 @@ func (s *Server) Handler() http.Handler {
 	rt.Route("DELETE /api/tasks/{id}/intercept-rules/{rid}", routeAny, s.taskInterceptDeleteRule)
 	rt.Route("POST /api/tasks/{id}/intercept-rules/{rid}/toggle", routeAny, s.taskInterceptToggleRule)
 	rt.Route("POST /api/tasks/control/batch", routeAny, s.controlTasksBatch)
-	rt.Route("GET /api/task-archives", routeAny, s.listTaskArchives)
-	rt.Route("GET /api/task-archives/{id}", routeAny, s.getTaskArchive)
+	rt.Route("GET /api/task-archives", routeAdmin, s.listTaskArchives)
+	rt.Route("GET /api/task-archives/{id}", routeAdmin, s.getTaskArchive)
 	rt.Route("GET /api/tasks/{id}/credentials", routeAny, s.listTaskCredentials)
 	rt.Route("POST /api/tasks/{id}/credentials", routeAny, s.addTaskCredential)
 	rt.Route("DELETE /api/tasks/{id}/credentials/{cid}", routeAny, s.deleteTaskCredential)
-	rt.Route("POST /api/tasks/{id}/archive", routeAny, s.queueTaskArchive)
-	rt.Route("POST /api/tasks/archive/batch", routeAny, s.queueTaskArchivesBatch)
-	rt.Route("POST /api/task-archives/{id}/restore", routeAny, s.queueTaskArchiveRestore)
-	rt.Route("POST /api/task-archives/restore/batch", routeAny, s.restoreTaskArchivesBatch)
-	rt.Route("DELETE /api/task-archives/{id}", routeAny, s.queueTaskArchiveDelete)
-	rt.Route("POST /api/task-archives/delete/batch", routeAny, s.deleteTaskArchivesBatch)
+	rt.Route("POST /api/tasks/{id}/archive", routeAdmin, s.queueTaskArchive)
+	rt.Route("POST /api/tasks/archive/batch", routeAdmin, s.queueTaskArchivesBatch)
+	rt.Route("POST /api/task-archives/{id}/restore", routeAdmin, s.queueTaskArchiveRestore)
+	rt.Route("POST /api/task-archives/restore/batch", routeAdmin, s.restoreTaskArchivesBatch)
+	rt.Route("DELETE /api/task-archives/{id}", routeAdmin, s.queueTaskArchiveDelete)
+	rt.Route("POST /api/task-archives/delete/batch", routeAdmin, s.deleteTaskArchivesBatch)
 	rt.Route("GET /api/tasks/{id}/coverage", routeAny, s.taskCoverage)
 	rt.Route("GET /api/tasks/{id}/budget", routeAny, s.taskBudget)
 	rt.Route("GET /api/tasks/{id}/coverage-graph", routeAny, s.taskCoverageGraph)
@@ -4092,7 +4092,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	mode, reply, err := s.startTaskChat(t, taskChatTurn{Message: req.Message, AgentMessage: agentMessage, Attachments: req.Attachments, Seg: req.Seg})
+	mode, reply, err := s.startTaskChat(t, taskChatTurn{Message: req.Message, AgentMessage: agentMessage, Attachments: req.Attachments, Seg: req.Seg, Initiator: initiatorOf(r)})
 	if err != nil {
 		writeErr(w, 409, err.Error())
 		return
@@ -4116,6 +4116,8 @@ type taskChatTurn struct {
 	// the turn ended without one. Rule mode does not call it: startTaskChat
 	// returns that reply directly.
 	Done func(answer string, err error)
+	// Initiator is who sent the message (#673): an account's request, or none (a chat bridge).
+	Initiator sandbox.Initiator
 }
 
 var (
@@ -4145,7 +4147,7 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 		s.chatMu.Unlock()
 		return "", "", errTaskChatBusy
 	}
-	ctx, cancel := context.WithCancelCause(s.ctx)
+	ctx, cancel := context.WithCancelCause(sandbox.WithInitiator(s.ctx, turn.Initiator))
 	ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: turn.Message})
 	s.chatBusy[t.ID] = true
 	s.chatCancel[t.ID] = cancel

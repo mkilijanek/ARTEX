@@ -680,7 +680,7 @@ func readThroughASession(t *testing.T, tools []actool.CoreTool, dir string) stri
 	t.Helper()
 	p := &scriptedProvider{uses: []llm.ContentBlock{toolUse("u1", "Read", map[string]any{"file_path": "a.txt"})}}
 	opts := agentcore.Options{Provider: p, Tools: tools, WorkingDir: dir, NonStreaming: true, MaxTurns: 3, PermissionMode: permission.ModeBypass}
-	s, closeFn, err := newSession(t.Context(), opts, SessionInfo{Kind: "run", ID: "s1"})
+	s, closeFn, err := newSession(adminCtx(t), opts, SessionInfo{Kind: "run", ID: "s1"})
 	if err != nil {
 		t.Fatal(err)
 	}
