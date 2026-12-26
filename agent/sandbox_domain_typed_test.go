@@ -116,8 +116,8 @@ func TestSandboxRequiredWebFetchDomainDenylistTyped(t *testing.T) {
 
 	out := runWebFetchCtx(t, ctx, "", "http://"+domainLabHost+":"+lab.port+"/ok")
 	requireRefusedWith(t, out, codeControlPlane)
-	if lab.Conns() != 0 {
-		t.Fatalf("control-plane lab got %d connections", lab.Conns())
+	if n := lab.settledConns(t); n != 0 {
+		t.Fatalf("control-plane lab got %d connections", n)
 	}
 }
 
@@ -132,8 +132,8 @@ func TestSandboxRequiredWebFetchMismatchTyped(t *testing.T) {
 
 	out := runWebFetchCtx(t, ctx, "", "http://"+domainLabHost+":"+checked.port+"/ok")
 	requireRefusedWith(t, out, TargetSandboxMismatch)
-	if checked.Conns() != 0 || other.Conns() != 0 {
-		t.Fatalf("connections checked=%d unchecked=%d, want 0/0", checked.Conns(), other.Conns())
+	if nc, no := checked.settledConns(t), other.settledConns(t); nc != 0 || no != 0 {
+		t.Fatalf("connections checked=%d unchecked=%d, want 0/0", nc, no)
 	}
 }
 
@@ -146,7 +146,7 @@ func TestSandboxRequiredWebFetchRedirectDialsAgain(t *testing.T) {
 
 	out := runWebFetchCtx(t, ctx, "", "http://"+domainLabHost+":"+lab.port+"/chain/1")
 	requireFetched(t, out, "chain-end")
-	if n := lab.Conns(); n != 2 {
+	if n := lab.settledConns(t); n != 2 {
 		t.Fatalf("lab connections = %d, want 2 (one dial per hop, no keep-alive reuse)", n)
 	}
 }
@@ -182,7 +182,7 @@ func TestTargetGuardSandboxNameFailsClosed(t *testing.T) {
 	_, err = guard.DialContext(withSandboxDialName(ctx, domainLabHost), "tcp", net.JoinHostPort(domainLabHost, lab.port))
 	requireTargetError(t, err, TargetUnavailable)
 
-	if n := lab.Conns(); n != 0 {
+	if n := lab.settledConns(t); n != 0 {
 		t.Fatalf("lab connections = %d, want 0", n)
 	}
 	conn, err := guard.DialContext(withSandboxDialName(ctx, domainLabHost), "tcp", pinned)
