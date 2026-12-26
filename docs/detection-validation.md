@@ -174,8 +174,9 @@ documented deployments:
 Required operator settings while the exception applies:
 
 1. Configure `ARTEX_DETECT_SIGMA_COMPILER` only on a server whose tool isolation status is `enforced` (the tool
-   isolation banner, `GET /api/stats` or the start-up status line; see `docs/tool-isolation.md`). With isolation
-   `unavailable` or `disabled`, leave the compiler unset (Sigma rules stay `unvalidated`).
+   isolation banner, `GET /api/stats` or the start-up status line; see `docs/tool-isolation.md`). With any other
+   status (`degraded`, `unavailable` or `disabled`), leave the compiler unset (Sigma rules stay `unvalidated`). The
+   server enforces this itself with #677 (owner decision of 2026-12-26).
 2. The compiler uid's home and any existing `~/.cache` and `~/.cache/pysigma` must be owned by that uid and have no
    group or other write permission (`stat -c '%a %U %n' /root /root/.cache /root/.cache/pysigma`). Do not point
    `HOME` or a pySigma cache directory anywhere else.

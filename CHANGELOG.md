@@ -30,7 +30,8 @@ All notable changes to this project are documented in this file. The format is b
   `release.yml` stays mandatory, and automated verification of the earlier run is deferred until after v0.9.0m.
 - `docs/detection-validation.md`: the compiler's pySigma cache directory is the server uid's home (`/root` in the
   image, not writable by the tool user); with tool isolation `unavailable` or `disabled` tools share that uid, so the
-  Sigma compiler must then stay unconfigured.
+  Sigma compiler is configured only while tool isolation is `enforced` (owner decision of 2026-12-26; #677 enforces
+  it in the server).
 
 ### Changed: a release publishes nothing unless the security audit of its commit passes (Refs #555)
 
