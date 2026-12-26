@@ -305,8 +305,9 @@ func (s *Server) openStream(r *http.Request) (context.Context, func()) {
 	}
 	id := s.sessions.add(p.ID, cancel)
 	done := make(chan struct{})
+	// The ticker is made here, before the goroutine starts: the interval is read once, when the stream opens.
+	t := time.NewTicker(streamRecheckInterval)
 	go func() {
-		t := time.NewTicker(streamRecheckInterval)
 		defer t.Stop()
 		for {
 			select {
