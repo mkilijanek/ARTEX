@@ -316,6 +316,7 @@ func (r *Recorder) recordUsage(ctx context.Context, req llm.CompletionRequest, s
 		observe(u)
 	}
 	callUsageHook(u)
+	callMetricsHook(u)
 	if r.pg != nil {
 		if err := r.pg.InsertLLMUsage(&u); err != nil {
 			log.Printf("[llmusage] insert: %v", err)

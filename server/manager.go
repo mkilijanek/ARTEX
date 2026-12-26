@@ -247,6 +247,8 @@ type Manager struct {
 	interceptor *intercept.Interceptor // user-configured tool-call interception rules
 	toolRAG     *toolRAGWriter         // Tool RAG observation writer; stopped first in Close
 
+	stopTelemetry func() // flushes and ends the opt-in metrics export (telemetry.go)
+
 	companyMu sync.Mutex // serializes task/company-scope commits with live handle registration
 	// taskStateMu preserves commit order between PostgreSQL lifecycle writes and
 	// their in-memory mirrors. lifecycleMu makes snapshots race-free, but without
@@ -481,6 +483,7 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 	// Reconcile the seeded browser MCP with the persisted capture state, so a
 	// restart with capture already on keeps Playwright routed through the proxy.
 	m.syncBrowserMCPProxy()
+	m.stopTelemetry = startTelemetry(os.Getenv) // last: nothing above can fail after it
 	return m, nil
 }
 
@@ -915,6 +918,9 @@ func (m *Manager) Close() error {
 	// The observation writer stops first: it drains into the open database (bounded),
 	// and no insert can run once the pool below is closed. It takes no Manager lock.
 	m.toolRAG.Close()
+	if m.stopTelemetry != nil {
+		m.stopTelemetry()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.traffic != nil {
