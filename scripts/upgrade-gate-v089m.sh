@@ -35,6 +35,28 @@
 #           every sequence)
 #        C3 the tag start on the restored database succeeds and changes nothing
 #        C4 the start of the tree on the restored database upgrades it again, and a further start changes nothing
+#   D  data-volume restore drill (#393): the real servers (cmd/artex of the tag and of the tree, built from the same
+#      exports) run against one installation {scripts/backup.sh, data/} and database gate_d. v0.8.9m starts on the
+#      history of A and B, its recording proxy records two synthetic exchanges of a loopback origin (one inline, one
+#      blob) sent with a synthetic Proxy-Authorization (what v0.8.9m stored before #656), and synthetic task, evidence
+#      and transcript files are added. Every start uses a fresh binary directory (jwt.key lives there, not in data/; a
+#      fresh directory is a recreated container, #715). Checks:
+#        D1 the v0.8.9m start logs drift: none, and its proxy recorded the exchanges
+#        D2 scripts/backup.sh --with-data of the running, idle v0.8.9m writes a valid dump and data archive; database and
+#           data/ do not change while it runs; the archive holds no jwt.key
+#        D3 the start of the tree on that installation logs drift: none; with #670 in the tree, the stored proxy
+#           credential is gone from the request heads and the full-text index, every exchange is kept, and
+#           data/secrets/evidence-id.key (0600) exists; the backup of the upgraded installation is consistent
+#        D4 the restore (data/ moved aside, the archive extracted at the installation root; database dropped, created
+#           and restored with the README command) gives back data/ exactly (every path, type, mode, size, sha256), the
+#           database (rows, ledger, sequences, catalog) and the pre-upgrade traffic store (integrity, user_version,
+#           exchanges, stored heads)
+#        D5 v0.8.9m starts on the restored installation (drift: none), serves its traffic store, writes a new jwt.key
+#        D6 the re-upgrade of the restored installation logs drift: none and (with #670) remediates again
+#        D7 the restore of the post-upgrade backup gives back the upgraded installation (data/ and rows), the start of
+#           the tree on it logs drift: none, and (with #670) the backed-up evidence public-ID key is used unchanged
+#      The data/ restore procedure is the inverse of backup.sh (no documented procedure exists); the only HTTP is the
+#      gate's own on loopback (origin: python3 http.server on a directory of synthetic files); egress is off.
 #
 # What every start changes (both releases, db.(*DB).seedBuiltins in db/db.go): the upsert of the built-in agents sets
 # agents.updated_at (trigger) and draws values of agents_id_seq, agent_prompt_vars_id_seq and mcp_servers_id_seq even when
@@ -58,7 +80,9 @@
 #   UPGRADE_GATE_FROM_COMMIT  the commit that tag must name (default 5f515ca41af5c6020ef0a7cb663b8b66b3e56e95)
 #   UPGRADE_GATE_PG_PORT      loopback port of the container (default 55734)
 #   UPGRADE_GATE_PG_IMAGE     default postgres:16-alpine
-# Needs git with the tag, docker (and gzip), go. Output: check lines and counts, hashes, versions; never row content or a password.
+#   UPGRADE_GATE_HTTP_PORT, UPGRADE_GATE_PROXY_PORT, UPGRADE_GATE_ORIGIN_PORT
+#                             loopback ports of scenario D: server, recording proxy, origin (default 55735, 55736, 55737)
+# Needs git with the tag, docker (and gzip, tar), go, curl, python3 (http.server and sqlite3 with FTS5). Output: check lines and counts, hashes, versions; never row content or a password.
 set -euo pipefail
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/.."
@@ -70,9 +94,15 @@ PG_IMAGE="${UPGRADE_GATE_PG_IMAGE:-postgres:16-alpine}"
 PG_USER=artexgate
 PG_PASS="gate-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 CONTAINER="artex-upgrade-gate-v089m-$$"
+HTTP_PORT="${UPGRADE_GATE_HTTP_PORT:-55735}"
+PROXY_PORT="${UPGRADE_GATE_PROXY_PORT:-55736}"
+ORIGIN_PORT="${UPGRADE_GATE_ORIGIN_PORT:-55737}"
+SRV_PID=""; ORIGIN_PID=""
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/upgrade-gate-v089m.XXXXXX")"
 cleanup() {
+  [ -n "$SRV_PID" ] && { kill -KILL "$SRV_PID" 2>/dev/null || true; }
+  [ -n "$ORIGIN_PID" ] && { kill "$ORIGIN_PID" 2>/dev/null || true; }
   docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
@@ -103,6 +133,7 @@ for side in tag head; do
   mkdir -p "$WORK/$side/scripts/upgradeprobe"
   cp scripts/upgradeprobe/main.go "$WORK/$side/scripts/upgradeprobe/main.go"
   (cd "$WORK/$side" && go build -tags upgradeprobe -o "$WORK/bin/$side" ./scripts/upgradeprobe) || die "build of the probe in ${commit:0:12} (offline: are its modules in the module cache?)"
+  (cd "$WORK/$side" && go build -o "$WORK/bin/artex-$side" ./cmd/artex) || die "build of cmd/artex in ${commit:0:12} (scenario D)"
 done
 
 # The tag's newest migration, and the migrations of HEAD newer than it (each needs a rollback recipe).
@@ -138,7 +169,7 @@ run() {
   local st=0
   env "$@" "$WORK/bin/$side" "$cmd" "$(dsn "$db")" >"$WORK/log.$n" 2>&1 || st=$?
   sed -e "s#$PG_PASS#<pw>#g" "$WORK/log.$n" | grep -E '^(upgradeprobe|import|start|seed|\[migrate\])' | sed "s#^#  [$side $cmd $db] #" || true
-  DRIFT="$(grep -o '\[schema\] drift: [a-z]*' "$WORK/log.$n" | head -1 | sed 's/^\[schema\] drift: //')"
+  DRIFT="$(grep -o '\[schema\] drift: [a-z0-9]*' "$WORK/log.$n" | head -1 | sed 's/^\[schema\] drift: //')"
   return $st
 }
 
@@ -377,6 +408,295 @@ else
   sed 's/^/  /' "$WORK/backup.log" >&2
   fail "C1 scripts/backup.sh did not write a valid dump"
 fi
+
+# ================= scenario D: data-volume restore drill =================
+# The real servers (cmd/artex of the tag and of the target, built above) run against one installation directory
+# $INST = {scripts/backup.sh, data/}, the layout scripts/backup.sh archives (it cds to its parent and tars "data").
+# Each start uses a fresh binary directory: jwt.key lives there (config.BaseDir()), not in data/, so a fresh directory is
+# what a recreated container is. The servers listen on loopback only; the only HTTP they carry is the gate's own
+# synthetic requests to a loopback origin (python3 http.server on a directory of synthetic files). Egress is off.
+D=gate_d
+INST="$WORK/inst"
+SENT_USER="gate-sentinel-user"
+SENT_PASS="synthetic-proxy-credential-not-a-secret"
+GATE_SENTINEL_B64="$(printf '%s:%s' "$SENT_USER" "$SENT_PASS" | base64 -w0)"
+export GATE_SENTINEL_B64
+
+# srv_start SIDE BINDIR DB: start the server of SIDE (tag|head) with a binary in BINDIR on $INST/data and DB; wait for
+# /api/health. Log to $WORK/log.<n> ($SRV_LOG); the schema drift report to $DRIFT.
+srv_start() {
+  local side="$1" bindir="$2" db="$3"
+  n=$((n + 1)); SRV_LOG="$WORK/log.$n"; DRIFT=""
+  mkdir -p "$bindir" "$WORK/home" "$WORK/tmp"
+  [ -x "$bindir/artex" ] || cp "$WORK/bin/artex-$side" "$bindir/artex"
+  env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$WORK/home" TMPDIR="$WORK/tmp" ARTEX_PG_DSN="$(dsn "$db")" \
+    "$bindir/artex" -addr "127.0.0.1:$HTTP_PORT" -proxy "127.0.0.1:$PROXY_PORT" -egress "" -data "$INST/data" >"$SRV_LOG" 2>&1 &
+  SRV_PID=$!
+  local ok=0
+  for _ in $(seq 1 240); do
+    kill -0 "$SRV_PID" 2>/dev/null || break
+    if curl -fsS --noproxy '*' -o /dev/null "http://127.0.0.1:$HTTP_PORT/api/health" 2>/dev/null; then ok=1; break; fi
+    sleep 1
+  done
+  sed -e "s#$PG_PASS#<pw>#g" "$SRV_LOG" | grep -E '\[schema\] drift|\[migrate\] applied|\[traffic\]|\[evidence\]|\[auth\] new JWT|panic|FATAL' \
+    | sed -e "s#$WORK#<work>#g" -e "s#^#  [$side server $db] #" || true
+  DRIFT="$(grep -o '\[schema\] drift: [a-z0-9]*' "$SRV_LOG" | head -1 | sed 's/^\[schema\] drift: //')"
+  if [ "$ok" -ne 1 ]; then srv_stop >/dev/null 2>&1 || true; return 1; fi
+}
+
+# srv_stop: SIGTERM, wait at most 60 s; a server that does not exit is killed and the stop fails.
+srv_stop() {
+  [ -n "${SRV_PID:-}" ] || return 0
+  local st=0 i
+  kill -TERM "$SRV_PID" 2>/dev/null || true
+  for i in $(seq 1 60); do kill -0 "$SRV_PID" 2>/dev/null || break; sleep 1; done
+  if kill -0 "$SRV_PID" 2>/dev/null; then kill -KILL "$SRV_PID" 2>/dev/null || true; st=1; fi
+  wait "$SRV_PID" 2>/dev/null || true
+  SRV_PID=""
+  return $st
+}
+
+# proxied PATH: one GET of the loopback origin through the recording proxy, with the synthetic proxy credential (the
+# Proxy-Authorization header a client of the proxy sends; v0.8.9m stored it, #656). Prints the HTTP status.
+proxied() {
+  curl -sS -o /dev/null -w '%{http_code}' --max-time 30 -x "http://127.0.0.1:$PROXY_PORT" --proxy-user "$SENT_USER:$SENT_PASS" \
+    "http://127.0.0.1:$ORIGIN_PORT/$1" 2>/dev/null || echo 000
+}
+
+# trafficstat: the traffic index of $INST/data, read from a copy (index.sqlite and its WAL) so the tree is not touched.
+# Counts only: integrity, user_version, exchanges, blob refs, request heads holding the sentinel and full-text index hits
+# on a substring of it. Never content.
+cat >"$WORK/trafficstat.py" <<'PY'
+import os, shutil, sqlite3, sys
+src, tmp = sys.argv[1], sys.argv[2]
+os.makedirs(tmp, exist_ok=True)
+for suf in ("", "-wal"):
+    if os.path.exists(src + suf):
+        shutil.copyfile(src + suf, os.path.join(tmp, "index.sqlite" + suf))
+c = sqlite3.connect(os.path.join(tmp, "index.sqlite"))
+s = os.environ["GATE_SENTINEL_B64"]
+one = lambda q, *a: c.execute(q, a).fetchone()[0]
+try:
+    fts = one("SELECT count(*) FROM ex_fts WHERE ex_fts MATCH ?", '"' + s[4:20] + '"')
+except sqlite3.Error:
+    fts = "n/a"
+print("integrity=%s user_version=%s exchanges=%s blob_refs=%s sentinel_heads=%s sentinel_fts=%s" % (
+    one("PRAGMA integrity_check"), one("PRAGMA user_version"), one("SELECT count(*) FROM exchanges"),
+    one("SELECT count(*) FROM blob_refs"), one("SELECT count(*) FROM exchange_bodies WHERE instr(req_head, ?) > 0", s), fts))
+PY
+trafficstat() {
+  n=$((n + 1))
+  python3 -I "$WORK/trafficstat.py" "$INST/data/traffic/_index/index.sqlite" "$WORK/sq.$n" 2>&1 | tail -1
+  rm -rf "$WORK/sq.$n"
+}
+field() { sed -n "s/.*\b$1=\([^ ]*\).*/\1/p" <<<"$2"; }
+
+# manifest DIR FILE: every entry of DIR with type, mode, size, path (symlink target), and the sha256 of every file.
+manifest() {
+  (cd "$1" && find . -mindepth 1 \( -type f -printf 'f %m %s %p\n' -o -type d -printf 'd %m - %p\n' -o -printf '%y %m - %p -> %l\n' \) | LC_ALL=C sort -k4
+   find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sed 's/^/sha256 /') >"$2"
+}
+# same_tree A B WHAT: equal manifests; else the paths that differ (never content).
+same_tree() {
+  if cmp -s "$1" "$2"; then return 0; fi
+  echo "  data directory differences ($3):" >&2
+  diff "$1" "$2" | grep '^[<>]' | awk '{print $1, $NF}' | sort -u -k2 | head -30 | sed 's/^/    /' >&2 || true
+  return 1
+}
+# tree_changes A B: INFO lines with the paths added, removed or changed from manifest A to B.
+tree_changes() {
+  local a b
+  a="$(awk '$1=="sha256"{print $3}' "$1" | sort)"; b="$(awk '$1=="sha256"{print $3}' "$2" | sort)"
+  info "  data/ files added: $(comm -13 <(echo "$a") <(echo "$b") | grep -c . || true), removed: $(comm -23 <(echo "$a") <(echo "$b") | grep -c . || true), changed: $(join -1 1 -2 1 <(awk '$1=="sha256"{print $3, $2}' "$1" | sort) <(awk '$1=="sha256"{print $3, $2}' "$2" | sort) | awk '$2!=$3' | grep -c . || true)"
+  { comm -13 <(echo "$a") <(echo "$b") | sed 's/^/added /'; comm -23 <(echo "$a") <(echo "$b") | sed 's/^/removed /'
+    join -1 1 -2 1 <(awk '$1=="sha256"{print $3, $2}' "$1" | sort) <(awk '$1=="sha256"{print $3, $2}' "$2" | sort) | awk '$2!=$3{print "changed", $1}'; } \
+    | grep -v '/\.skills-snapshot/' | head -20 | sed 's/^/  /' || true
+}
+
+# readme_restore DUMP DB: drop and recreate DB (same name: docs/schema-upgrade.md "Restores"), then the restore command
+# of the README, unchanged, through the docker shim of scenario C.
+readme_restore() {
+  psqlc postgres -c "DROP DATABASE IF EXISTS $2" -c "CREATE DATABASE $2" >/dev/null || return 1
+  gunzip -c "$1" | PATH="$WORK/shim:$PATH" POSTGRES_USER="$PG_USER" POSTGRES_DB="$2" PGPASSWORD="$PG_PASS" POSTGRES_PASSWORD="$PG_PASS" \
+    bash -c 'PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
+    >"$WORK/restore-d.log" 2>&1 && ! grep -q 'ERROR' "$WORK/restore-d.log"
+}
+
+# backup_running OUTDIR PREFIX: scripts/backup.sh --with-data of $INST while the server runs idle; digests and
+# manifests before and after (PREFIX.db0/.db1/.m0/.m1) show that nothing changed during it.
+backup_running() {
+  digest "$D" "$WORK/$2.db0"; manifest "$INST/data" "$WORK/$2.m0"
+  PATH="$WORK/shim:$PATH" POSTGRES_USER="$PG_USER" POSTGRES_DB="$D" POSTGRES_PASSWORD="$PG_PASS" \
+    bash "$INST/scripts/backup.sh" --with-data --keep 1 --output-dir "$1" >"$WORK/$2.log" 2>&1 || { sed 's/^/  /' "$WORK/$2.log" >&2; return 1; }
+  digest "$D" "$WORK/$2.db1"; manifest "$INST/data" "$WORK/$2.m1"
+}
+
+# restore_data ARCHIVE: the data/ restore: the current data/ is moved aside (the archive is extracted into an empty
+# place, so nothing the upgrade wrote survives), then the archive is extracted at the installation root.
+restore_data() {
+  local aside="$WORK/data.aside.$((++n))"
+  mv "$INST/data" "$aside" && (cd "$INST" && tar -xzf "$1")
+}
+
+scenario_d() {
+  mkdir -p "$INST/scripts" "$INST/data" "$WORK/origin" "$WORK/backups-d" "$WORK/backups-d2"
+  cp "$WORK/tag/scripts/backup.sh" "$INST/scripts/backup.sh"
+  local bs_tag bs_head
+  bs_tag="$(sha256sum <"$WORK/tag/scripts/backup.sh" | cut -c1-16)"; bs_head="$(sha256sum <"$WORK/head/scripts/backup.sh" | cut -c1-16)"
+  info "D backup.sh: $FROM_TAG $bs_tag, target $bs_head ($([ "$bs_tag" = "$bs_head" ] && echo identical || echo differs)); the pre-upgrade backup uses the $FROM_TAG one"
+
+  # the loopback origin: synthetic files only
+  printf 'synthetic origin page for the upgrade gate\n' >"$WORK/origin/page.txt"
+  head -c 307200 /dev/zero | tr '\0' 'S' >"$WORK/origin/large.txt"   # above maxInlineBody (256 KiB): a blob
+  python3 -I -m http.server --bind 127.0.0.1 --directory "$WORK/origin" "$ORIGIN_PORT" >/dev/null 2>&1 &
+  ORIGIN_PID=$!
+  for _ in $(seq 1 30); do curl -fsS --noproxy '*' -o /dev/null "http://127.0.0.1:$ORIGIN_PORT/page.txt" 2>/dev/null && break; sleep 1; done
+
+  run tag seed "$D" || { fail "D seed with $FROM_TAG"; return; }
+  run tag seed-pending "$D" || { fail "D seed-pending with $FROM_TAG"; return; }
+
+  # --- v0.8.9m in production: start, traffic, files ---
+  srv_start tag "$WORK/bin-tag1" "$D" || { fail "D1 the $FROM_TAG server did not start on its database and data/"; return; }
+  drift_none "D1a the $FROM_TAG server start"
+  local c1 c2 st0
+  c1="$(proxied page.txt)"; c2="$(proxied large.txt)"
+  st0="$(trafficstat)"; info "D $FROM_TAG traffic store: $st0"
+  if [ "$c1" = 200 ] && [ "$c2" = 200 ] && [ "$(field exchanges "$st0")" -ge 2 ] && [ "$(field blob_refs "$st0")" -ge 1 ]; then
+    pass "D1b the $FROM_TAG proxy recorded the synthetic exchanges (one inline, one blob)"
+  else
+    fail "D1b the $FROM_TAG proxy did not record the synthetic exchanges (status $c1 $c2; $st0)"; srv_stop; return
+  fi
+  [ "$(field sentinel_heads "$st0")" -ge 1 ] && info "D $FROM_TAG stored the synthetic proxy credential in req_head (the #656 residue the drill carries)" \
+    || info "D $FROM_TAG did not store the synthetic proxy credential (the remediation checks below have nothing to remove)"
+  local task
+  task="$(psqlc "$D" -c "SELECT id FROM tasks ORDER BY created_at, id LIMIT 1")"
+  mkdir -p "$INST/data/tasks/$task/notes" "$INST/data/evidence" "$INST/data/transcripts"
+  printf 'synthetic workspace note: www.example.com 192.0.2.10\n' >"$INST/data/tasks/$task/notes/scan.md"
+  head -c 70000 /dev/zero | tr '\0' 'w' >"$INST/data/tasks/$task/output.bin"; chmod 600 "$INST/data/tasks/$task/output.bin"
+  printf 'synthetic evidence file 198.51.100.7\n' >"$INST/data/evidence/gate-synthetic.txt"
+  printf '{"synthetic":true}\n' >"$INST/data/transcripts/gate-synthetic.jsonl"
+
+  # --- the documented backup, with v0.8.9m running (idle) ---
+  local dump arch
+  if backup_running "$WORK/backups-d" pre && dump="$(ls "$WORK"/backups-d/artex-db-*.sql.gz 2>/dev/null | head -1)" && [ -n "$dump" ] \
+     && arch="$(ls "$WORK"/backups-d/artex-data-*.tar.gz 2>/dev/null | head -1)" && [ -n "$arch" ] && gzip -t "$dump" && gzip -t "$arch"; then
+    pass "D2a scripts/backup.sh --with-data wrote a valid dump ($(stat -c %s "$dump") bytes) and data archive ($(stat -c %s "$arch") bytes, $(tar -tzf "$arch" | grep -c .) entries)"
+  else
+    fail "D2a scripts/backup.sh --with-data did not write a valid dump and data archive"; srv_stop; return
+  fi
+  { same "$WORK/pre.db0" "$WORK/pre.db1" "database during the backup" && same_tree "$WORK/pre.m0" "$WORK/pre.m1" "data/ during the backup"; } \
+    && pass "D2b the database and data/ did not change while the backup ran (the backup is one consistent point)" \
+    || fail "D2b the database or data/ changed while the backup ran"
+  if tar -tzf "$arch" | grep -qE '(^|/)jwt\.key$'; then
+    fail "D2c the data archive holds a jwt.key"
+  else
+    [ -s "$WORK/bin-tag1/jwt.key" ] && pass "D2c jwt.key is not in the data archive; it lives next to the binary (#715)" || fail "D2c no jwt.key next to the $FROM_TAG binary"
+  fi
+  local jwt1; jwt1="$(sha256sum <"$WORK/bin-tag1/jwt.key" 2>/dev/null | cut -c1-16 || true)"
+  schema "$D" "$WORK/S_D0"
+  srv_stop || fail "D the $FROM_TAG server did not stop within 60 s"
+
+  # --- the upgrade (a recreated container: a new binary directory) ---
+  srv_start head "$WORK/bin-head1" "$D" || { fail "D3 the target server did not start on the upgraded installation"; return; }
+  drift_none "D3a the target server start on the $FROM_TAG database and data/"
+  local st1; st1="$(trafficstat)"; info "D target traffic store after the upgrade: $st1"
+  if [ -f "$WORK/head/traffic/remediate.go" ]; then
+    { [ "$(field sentinel_heads "$st1")" = 0 ] && [ "$(field sentinel_fts "$st1")" = 0 ] && [ "$(field integrity "$st1")" = ok ] \
+      && [ "$(field exchanges "$st1")" = "$(field exchanges "$st0")" ]; } \
+      && pass "D3b the target remediated the stored proxy credential (heads and index) and kept every exchange" \
+      || fail "D3b after the upgrade: $st1 (want sentinel_heads=0 sentinel_fts=0 integrity=ok exchanges=$(field exchanges "$st0"))"
+  else
+    info "D3b NOT_RUN: the target has no traffic remediation (traffic/remediate.go, #670)"
+  fi
+  if [ -d "$WORK/head/evidenceid" ]; then
+    local km; km="$(stat -c %a "$INST/data/secrets/evidence-id.key" 2>/dev/null || echo none)"
+    [ "$km" = 600 ] && pass "D3c the target wrote data/secrets/evidence-id.key (0600)" || fail "D3c data/secrets/evidence-id.key after the upgrade: mode $km, want 600"
+  else
+    info "D3c NOT_RUN: the target has no evidence public-ID key (evidenceid/, #670)"
+  fi
+  info "D post-upgrade request through the target proxy: status $(proxied page.txt)"
+  cp "$WORK/head/scripts/backup.sh" "$INST/scripts/backup.sh"   # the installation's checkout is now the target's
+  local dump2 arch2
+  if backup_running "$WORK/backups-d2" up && dump2="$(ls "$WORK"/backups-d2/artex-db-*.sql.gz | head -1)" && arch2="$(ls "$WORK"/backups-d2/artex-data-*.tar.gz | head -1)"; then
+    { same "$WORK/up.db0" "$WORK/up.db1" "database during the backup" && same_tree "$WORK/up.m0" "$WORK/up.m1" "data/ during the backup"; } \
+      && pass "D3d the target's backup.sh --with-data backed up the upgraded installation at one consistent point" \
+      || fail "D3d the database or data/ changed while the post-upgrade backup ran"
+  else
+    fail "D3d the post-upgrade backup failed"
+  fi
+  schema "$D" "$WORK/S_D1"
+  srv_stop || fail "D the target server did not stop within 60 s"
+  manifest "$INST/data" "$WORK/M_up"
+  info "D what the upgrade and the target's run changed in data/ (paths, .skills-snapshot left out):"
+  tree_changes "$WORK/pre.m0" "$WORK/M_up"
+
+  # --- the restore of the pre-upgrade backup, then v0.8.9m again ---
+  restore_data "$arch" || { fail "D4 the data archive could not be extracted"; return; }
+  if readme_restore "$dump" "$D"; then
+    manifest "$INST/data" "$WORK/M_res"
+    same_tree "$WORK/pre.m0" "$WORK/M_res" "restored vs at backup" && pass "D4a the restored data/ equals data/ at the backup (every path, type, mode, size, sha256)" || fail "D4a the restored data/ differs from data/ at the backup"
+    digest "$D" "$WORK/D_res"; schema "$D" "$WORK/S_Dres"
+    same "$WORK/pre.db0" "$WORK/D_res" "restored vs at backup" && pass "D4b the restored database equals the database at the backup (ledger $(ledger "$D" | awk '{print $NF}'))" || fail "D4b the restored database differs from the database at the backup"
+    same_schema "$WORK/S_D0" "$WORK/S_Dres" "restored vs at backup" && pass "D4c the restored catalog equals the $FROM_TAG catalog" || fail "D4c the restored catalog differs"
+  else
+    grep -c ERROR "$WORK/restore-d.log" | sed 's/^/  restore errors: /' >&2 || true
+    fail "D4 the README restore of the pre-upgrade dump reported errors"; return
+  fi
+  local st2; st2="$(trafficstat)"; info "D restored traffic store: $st2"
+  { [ "$(field integrity "$st2")" = ok ] && [ "$(field user_version "$st2")" = "$(field user_version "$st0")" ] && [ "$(field exchanges "$st2")" = "$(field exchanges "$st0")" ] \
+    && [ "$(field sentinel_heads "$st2")" = "$(field sentinel_heads "$st0")" ]; } \
+    && pass "D4d the restored traffic store is the pre-upgrade one (integrity ok, same exchanges, user_version and stored heads)" \
+    || fail "D4d restored traffic store: $st2, want the pre-upgrade $st0"
+  [ -e "$INST/data/secrets" ] && info "D data/secrets exists after the restore" || info "D data/secrets is absent after the restore (the pre-upgrade backup has none)"
+
+  srv_start tag "$WORK/bin-tag2" "$D" || { fail "D5 the $FROM_TAG server did not start on the restored installation"; return; }
+  drift_none "D5a the $FROM_TAG server start on the restored installation"
+  local st3 jwt2; st3="$(trafficstat)"
+  [ "$(field exchanges "$st3")" = "$(field exchanges "$st0")" ] && [ "$(field integrity "$st3")" = ok ] \
+    && pass "D5b the restored $FROM_TAG serves its traffic store (integrity ok, $(field exchanges "$st3") exchanges)" || fail "D5b after the $FROM_TAG start on the restore: $st3"
+  jwt2="$(sha256sum <"$WORK/bin-tag2/jwt.key" 2>/dev/null | cut -c1-16 || true)"
+  { grep -q '\[auth\] new JWT key written' "$SRV_LOG" && [ -n "$jwt2" ] && [ "$jwt2" != "$jwt1" ]; } \
+    && pass "D5c the recreated $FROM_TAG container writes a new jwt.key (sessions of before the restore end, #715)" \
+    || fail "D5c the restored $FROM_TAG start did not write a new jwt.key"
+  srv_stop || fail "D the $FROM_TAG server did not stop within 60 s"
+
+  # --- the re-upgrade of the restored installation ---
+  srv_start head "$WORK/bin-head2" "$D" || { fail "D6 the target server did not start on the restored installation"; return; }
+  drift_none "D6a the re-upgrade start of the restored installation"
+  local st4; st4="$(trafficstat)"; info "D traffic store after the re-upgrade: $st4"
+  if [ -f "$WORK/head/traffic/remediate.go" ]; then
+    { [ "$(field sentinel_heads "$st4")" = 0 ] && [ "$(field sentinel_fts "$st4")" = 0 ] && [ "$(field exchanges "$st4")" = "$(field exchanges "$st0")" ]; } \
+      && pass "D6b the re-upgrade remediates the restored proxy credential again" || fail "D6b after the re-upgrade: $st4"
+  fi
+  grep -h '\[evidence\]' "$SRV_LOG" | sed -e "s#$WORK#<work>#g" -e 's/^[0-9/ :]*/  /' | head -3 | sed 's/^/  re-upgrade: /' || true
+  srv_stop || fail "D the target server did not stop within 60 s"
+
+  # --- the restore of the post-upgrade backup into the target ---
+  if [ -n "${arch2:-}" ] && restore_data "$arch2" && readme_restore "$dump2" "$D"; then
+    manifest "$INST/data" "$WORK/M_res2"; digest "$D" "$WORK/D_res2"
+    same_tree "$WORK/up.m0" "$WORK/M_res2" "restored vs at the post-upgrade backup" && same "$WORK/up.db0" "$WORK/D_res2" "restored vs at the post-upgrade backup" \
+      && pass "D7a the restored post-upgrade backup equals the upgraded installation at its backup (data/ and database)" || fail "D7a the restored post-upgrade backup differs"
+    local key0 key1
+    key0="$(grep ' ./secrets/evidence-id.key$' "$WORK/up.m0" | awk '$1=="sha256"{print $2}' || true)"
+    if srv_start head "$WORK/bin-head3" "$D"; then
+      drift_none "D7b the target start on its restored backup"
+      key1="$(sha256sum <"$INST/data/secrets/evidence-id.key" 2>/dev/null | cut -d' ' -f1 || true)"
+      if [ -d "$WORK/head/evidenceid" ]; then
+        { [ -n "$key0" ] && [ "$key0" = "$key1" ] && ! grep -q '\[evidence\] WARNING' "$SRV_LOG"; } \
+          && pass "D7c the evidence public-ID key comes back from the backup and is used unchanged (no warning)" \
+          || fail "D7c the evidence public-ID key after the restore of the post-upgrade backup is not the backed-up one, or a warning was logged"
+      fi
+      srv_stop || fail "D the target server did not stop within 60 s"
+    else
+      fail "D7b the target server did not start on its restored backup"
+    fi
+  else
+    fail "D7 the restore of the post-upgrade backup failed"
+  fi
+}
+scenario_d
+srv_stop || true
+[ -n "${ORIGIN_PID:-}" ] && { kill "$ORIGIN_PID" 2>/dev/null || true; wait "$ORIGIN_PID" 2>/dev/null || true; ORIGIN_PID=""; }
 
 if [ "$fails" -ne 0 ]; then
   echo "upgrade-gate-v089m: FAIL ($fails check(s)) from $FROM_TAG $FROM_COMMIT to $HEAD_SHA (gate $gate_sum, $gate_state)" >&2
