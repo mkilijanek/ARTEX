@@ -174,12 +174,22 @@ func TestLoadCoverageInputs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	defer d.Close()
+	// Closed by t.Cleanup, not defer: it is registered before the cleanups below that use d,
+	// so it runs after them (a deferred Close ran first and made them fail on a closed pool).
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("cleanup: close: %v", err)
+		}
+	})
 	task, err := d.CreateTask("coverage loader fixture", "coverage loader goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	t.Cleanup(func() {
+		if err := d.DeleteTask(task.ID); err != nil {
+			t.Errorf("cleanup: DeleteTask: %v", err)
+		}
+	})
 	st := d.Exploration(task.ExplorationID)
 
 	g1, _ := st.AddGoal(map[string]any{"text": "secret goal text", "vulnclass": "SQLi"}, "test")
