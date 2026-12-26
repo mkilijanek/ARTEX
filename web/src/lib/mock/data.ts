@@ -210,7 +210,7 @@ const grandTotal: TokenTotal = tasks.reduce(
 // Mock mode shows one isolation state per page load: ?isolation=degraded|unavailable|disabled|lab|warnings
 // (default enforced).
 const MOCK_ISOLATION: Record<string, ToolIsolation> = {
-  degraded: { status: "degraded", reason: "mock", warnings: [], deployment: "admin_only", multi_user_supported: false },
+  degraded: { status: "degraded", reason: "mock", warnings: [], deployment: "restricted", multi_user_supported: false },
   unavailable: { status: "unavailable", reason: "mock", warnings: [], deployment: "restricted", multi_user_supported: false },
   disabled: { status: "disabled", reason: "mock", warnings: [], deployment: "restricted", multi_user_supported: false },
   lab: { status: "unavailable", reason: "mock", warnings: [], deployment: "admin_lab", multi_user_supported: false, lab_mode: true },

@@ -166,42 +166,67 @@ on its own (see C12 below).
 
 ## Deployment modes
 
-Documentation alone does not keep agents away from other accounts' data when tools run as the server user (owner
-decision on #673). The server therefore derives a **deployment mode** from the status and enforces it at the request
-and session boundaries, not in the UI:
+Documentation alone does not keep agents away from other accounts' data when tools run without verified isolation
+(owner decisions on #673, final matrix of 2026-12-26). One centralized check, `sandbox.Authorize`, decides who may
+hold **execution-capable tools**. It is enforced in the server, not in the UI:
 
-| Status | `ARTEX_INSECURE_ADMIN_LAB` | Mode (`deployment`) | Analysts | Agent sessions with tools | Supported as multi-user |
-|---|---|---|---|---|---|
-| `enforced` | ignored | `multi_user` | as documented | run | **yes** |
-| `degraded` | ignored | `admin_only` | read-only | run (tools still run as uid 30002) | no |
-| `unavailable`, `disabled` | `1` | `admin_lab` | read-only | run, **with the server user's access** | **no** |
-| `unavailable`, `disabled` | unset | `restricted` | read-only | **refused, for every account** | no |
+| Isolation | `ARTEX_INSECURE_ADMIN_LAB` | Mode (`deployment`) | Administrator | Analyst | Automatic work (no initiator) | Supported as multi-user |
+|---|---|---|---|---|---|---|
+| `enforced` | ignored | `multi_user` | allow | allow (RBAC) | allow | **yes** |
+| `degraded` | unset | `restricted` | deny | deny | deny | no |
+| `degraded` | `1` | `admin_lab` | allow, flagged | deny | deny | **no** |
+| `unavailable`, `disabled` | unset | `restricted` | deny | deny | deny | no |
+| `unavailable`, `disabled` | `1` | `admin_lab` | allow, flagged | deny | deny | **no** |
+| `inactive`, unknown, failed | any | `restricted` / `inactive` | deny | deny | deny | no |
 
+- **Initiator.** Every authenticated request carries its account's role as the initiator (`classGate`). It travels
+  with a conversation turn, a main-agent turn and a message to a worker that the request starts. Work that no request
+  started has **no initiator**: resumed task workers, planner rounds, new intents, retests, scheduled conversation
+  turns, chat-bridge messages and the start-up MCP discovery. Tasks have no owner, so the LAB mode never lends such
+  work the administrator's authority: it gets no tools unless isolation is `enforced`.
+- **Where the check runs.**
+  - At agent session creation (`agent/session_guard.go`, `newSession`), for every session that holds a tool, a
+    deferred tool, the SDK's skills or its background tools. A refused session gets no tool; the error
+    `execution_not_isolated: ...` goes to the log (`[isolation] session <kind>/<id> refused: ...`) and to the
+    session's activity trace, and the turn fails with it.
+  - Again before **every tool call** (`guardHooks.PreToolUse`). When the status drops at run time (C10, C12, E1),
+    running sessions lose their tools at their next call (`[isolation] session ... tool <name> refused`), and the tool
+    user's processes are ended (`[isolation] tools refused after a status change: tool processes killed`).
+  - At every stdio MCP spawn (`connectStdioMCP`: start-up discovery, the administrator's discover, ScopeSentry setup,
+    and MCP tools of a session).
+  - In `POST /api/tools/custom/test`, which runs a custom tool's command outside any session (`403 execution_not_isolated`).
 - **Analysts read-only.** While the status is not `enforced`, every write of the `any` route class by an account
   below administrator answers `403 isolation_not_enforced` and is logged as `[authz] denied ... reason=isolation_not_enforced`.
-  Tasks, chats and workspaces are shared, so any analyst write could start or steer an agent; the rule covers every
-  non-GET route by default (only `POST /api/auth/change-password` is exempt). Reads keep working.
-- **Execution-capable sessions refused (`restricted`).** The one place every agent session is built
-  (`agent/session_guard.go`) refuses a session that holds any tool or deferred tool, the SDK's skills or its background
-  tools, before a tool exists. The error is `execution_not_isolated: ...`; it is written to the log
-  (`[isolation] session <kind>/<id> refused: ...`) and to the session's activity trace, and the task, chat or main
-  agent turn fails with it. This applies to the administrator too: an agent processes untrusted target content, and a
-  hijacked agent running as the server user reaches `jwt.key`, the database credentials and every account's data and
-  archives. Sessions with no tool at all (the provider connection test) and the code-owned restricted profiles whose
-  tools run in the server process (the finding detector, ASM) still run.
-- **Trusted administrator LAB mode.** `ARTEX_INSECURE_ADMIN_LAB=1` in the server environment (exactly `1`; read at
-  start) is the operator's statement that this server is a trusted, single-administrator lab. Agent sessions then run
-  as before, with the server user's access, and every session, the start-up log, `/api/stats` and the web banner say
-  that this is **not a secure multi-user deployment and is not supported as one**. Analysts stay read-only. Do not use
-  it on a server that other people log in to.
+  Only `POST /api/auth/change-password` is exempt. Reads keep working.
+- **Trusted administrator LAB mode.** `ARTEX_INSECURE_ADMIN_LAB=1` in the server environment (exactly `1`, no spaces;
+  read at start; never set automatically) is the operator's statement that this server is a trusted,
+  single-administrator lab. It never overrides RBAC, the network (egress, target) policy or the tool policy
+  (capability profiles, approvals, interception): it only lets the administrator's own sessions hold tools while
+  isolation is not verified. The start-up log, every such session's activity trace and `[isolation] WARNING session`
+  log line, `/api/stats` (`deployment: admin_lab`, `lab_mode: true`, `multi_user_supported: false`) and the web banner
+  say that this is **not a secure multi-user deployment and is not supported as one**.
 - **Not a fix.** Running tools as a second user without root (rootless isolation) needs a change of architecture and
   is deferred; the supported multi-user deployment is the official image with its default settings (`enforced`).
-- **Upgrade note.** A binary install, a non-root or `cap_drop: ALL` container and `ARTEX_TOOL_ISOLATION=off` used to
-  run agents with a warning. They now refuse agent sessions with tools until isolation is active, or until the operator
-  sets `ARTEX_INSECURE_ADMIN_LAB=1` for a trusted single-administrator lab. A task that runs into the refusal is not damaged and does not
-  retry in a loop: each refused worker intent is marked `blocked` (rerun it with "Rerun blocked" once the server runs
-  in a mode that allows it), and a refused planner round only logs `[planner] task ... planning error` until the next
-  round.
+- **`ARTEX_ALLOW_ANALYSTS_WITHOUT_ISOLATION` is deprecated** (a warning at start; removal in #689). It only allows
+  creating analyst accounts; they get no tools and are read-only until isolation is enforced.
+- **Finding detector and ASM (owner question pending on #673).** Their sessions run under code-owned allow lists of
+  tools that run inside the server process (no `exec`, no file access; ASM tools open network connections, such as a
+  TCP connect scan). They are not gated by this check and keep their previous behaviour until the owner decides
+  whether they count as tool execution.
+- **Other execution paths, outside agent tools.** The Sigma compiler of detection validation (`detectvalidate`, runs
+  the configured compiler as the server user, administrator-configured, no model-controlled command) and the Signal
+  sidecar (`signalsidecar`, runs `signal-cli` in its own container) start processes too; neither runs a command a model
+  or an analyst chooses, and neither is gated by this check.
+- **Kata contract.** With `ARTEX_SANDBOX=required` the shell runs in the task's guest (`docs/adr/0016-isolated-execution-threat-model.md`),
+  but file tools, MCP stdio servers and custom tools still run on the panel host, so the same check applies: guest
+  execution does not replace verified host isolation.
+- **Upgrade note.** Binary installs, non-root or `cap_drop: ALL` containers, `ARTEX_TOOL_ISOLATION=off` and hosts whose
+  status is `degraded` used to run agents with a warning. They now refuse execution-capable tools until isolation is
+  enforced, or, for an administrator's own sessions only, until the operator sets `ARTEX_INSECURE_ADMIN_LAB=1`. Task
+  workers and planner rounds get no tools in the LAB mode. A task that runs into the refusal is not damaged and does
+  not retry in a loop: each refused worker intent is marked `blocked` (rerun it with "Rerun blocked" once the server
+  runs in a mode that allows it), and a refused planner round only logs `[planner] task ... planning error` until the
+  next round.
 
 ## Checks and what to do
 

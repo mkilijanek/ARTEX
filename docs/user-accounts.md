@@ -83,9 +83,10 @@ The roles separate the API. They do not make an analyst unable to run code:
    for a determined analyst with an agent shell. See [tool-isolation.md](tool-isolation.md).
 2. **With isolation not `active`** (degraded or unavailable, or `ARTEX_SANDBOX=off`) the separation does not exist: a
    shell can read the signing key and the database credentials. This is why creating analysts needs isolation or the
-   explicit override above, why analysts are read-only until the status is `enforced`, and why, with isolation
-   unavailable or disabled, agent sessions with tools are refused for every account unless the operator declares the
-   trusted administrator LAB mode (`ARTEX_INSECURE_ADMIN_LAB=1`), which is not a supported multi-user deployment (see the "Deployment modes" section
+   explicit override above (deprecated; removal in #689), why analysts are read-only and get no tools until the
+   status is `enforced`, and why execution-capable tools are then refused for every account and for automatic task
+   work; only the administrator's own sessions get them, and only when the operator declares the trusted
+   administrator LAB mode (`ARTEX_INSECURE_ADMIN_LAB=1`), which is not a supported multi-user deployment (see the "Deployment modes" section
    of [tool-isolation.md](tool-isolation.md)).
 3. **Platform tools need the admin.** The six tools that change skills, custom tools and MCP servers
    (`create_skill`, `update_skill_file`, `create_custom_tool`, `update_custom_tool`, `create_mcp`, `update_mcp`) stop at

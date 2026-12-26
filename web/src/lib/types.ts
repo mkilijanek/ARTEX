@@ -1503,8 +1503,8 @@ export interface Stats {
 // itself when the status could not be refreshed.
 export type ToolIsolationStatus = "enforced" | "degraded" | "unavailable" | "disabled" | "inactive" | "unknown";
 // The deployment mode (#673): only multi_user is a supported multi-user deployment. admin_lab is the operator's
-// trusted single-administrator LAB (ARTEX_INSECURE_ADMIN_LAB=1); restricted refuses agent sessions with tools.
-export type ToolIsolationDeployment = "multi_user" | "admin_only" | "admin_lab" | "restricted" | "inactive";
+// trusted single-administrator LAB (ARTEX_INSECURE_ADMIN_LAB=1); restricted refuses execution-capable tools to everyone.
+export type ToolIsolationDeployment = "multi_user" | "admin_lab" | "restricted" | "inactive";
 export interface ToolIsolation {
   status: ToolIsolationStatus;
   reason: string;
