@@ -51,11 +51,13 @@
 #           and restored with the README command) gives back data/ exactly (every path, type, mode, size, sha256), the
 #           database (rows, ledger, sequences, catalog) and the pre-upgrade traffic store (integrity, user_version,
 #           exchanges, stored heads)
-#        D5 v0.8.9m starts on the restored installation (drift: none), serves its traffic store, writes a new jwt.key
+#        D5 v0.8.9m starts on the restored installation (drift: none), records into the restored traffic store, and
+#           writes a new jwt.key in its fresh binary directory
 #        D6 the re-upgrade of the restored installation logs drift: none and (with #670) remediates again
 #        D7 the restore of the post-upgrade backup gives back the upgraded installation (data/ and rows), the start of
 #           the tree on it logs drift: none, and (with #670) the backed-up evidence public-ID key is used unchanged
-#      The data/ restore procedure is the inverse of backup.sh (no documented procedure exists); the only HTTP is the
+#      The data/ restore follows docs/schema-upgrade.md ("Going back below the producer switch", step 2: the archive
+#      into an empty data/ directory, from the same backup.sh run as the dump); the only HTTP is the
 #      gate's own on loopback (origin: python3 http.server on a directory of synthetic files); egress is off.
 #
 # What every start changes (both releases, db.(*DB).seedBuiltins in db/db.go): the upsert of the built-in agents sets
@@ -651,12 +653,13 @@ scenario_d() {
 
   srv_start tag "$WORK/bin-tag2" "$D" || { fail "D5 the $FROM_TAG server did not start on the restored installation"; return; }
   drift_none "D5a the $FROM_TAG server start on the restored installation"
-  local st3 jwt2; st3="$(trafficstat)"
-  [ "$(field exchanges "$st3")" = "$(field exchanges "$st0")" ] && [ "$(field integrity "$st3")" = ok ] \
-    && pass "D5b the restored $FROM_TAG serves its traffic store (integrity ok, $(field exchanges "$st3") exchanges)" || fail "D5b after the $FROM_TAG start on the restore: $st3"
+  local st3 jwt2 c3; c3="$(proxied page.txt)"; st3="$(trafficstat)"
+  { [ "$c3" = 200 ] && [ "$(field exchanges "$st3")" = "$(( $(field exchanges "$st0") + 1 ))" ] && [ "$(field integrity "$st3")" = ok ]; } \
+    && pass "D5b the restored $FROM_TAG records into its restored traffic store (integrity ok, $(field exchanges "$st0") restored + 1 new exchange)" \
+    || fail "D5b after the $FROM_TAG start on the restore: status $c3, $st3 (want $(( $(field exchanges "$st0") + 1 )) exchanges)"
   jwt2="$(sha256sum <"$WORK/bin-tag2/jwt.key" 2>/dev/null | cut -c1-16 || true)"
   { grep -q '\[auth\] new JWT key written' "$SRV_LOG" && [ -n "$jwt2" ] && [ "$jwt2" != "$jwt1" ]; } \
-    && pass "D5c the recreated $FROM_TAG container writes a new jwt.key (sessions of before the restore end, #715)" \
+    && pass "D5c the $FROM_TAG start from a fresh binary directory (a recreated container) writes a new jwt.key, unlike the pre-upgrade one (by #715, sessions signed before end)" \
     || fail "D5c the restored $FROM_TAG start did not write a new jwt.key"
   srv_stop || fail "D the $FROM_TAG server did not stop within 60 s"
 
@@ -665,8 +668,10 @@ scenario_d() {
   drift_none "D6a the re-upgrade start of the restored installation"
   local st4; st4="$(trafficstat)"; info "D traffic store after the re-upgrade: $st4"
   if [ -f "$WORK/head/traffic/remediate.go" ]; then
-    { [ "$(field sentinel_heads "$st4")" = 0 ] && [ "$(field sentinel_fts "$st4")" = 0 ] && [ "$(field exchanges "$st4")" = "$(field exchanges "$st0")" ]; } \
+    { [ "$(field sentinel_heads "$st4")" = 0 ] && [ "$(field sentinel_fts "$st4")" = 0 ] && [ "$(field exchanges "$st4")" = "$(field exchanges "$st3")" ]; } \
       && pass "D6b the re-upgrade remediates the restored proxy credential again" || fail "D6b after the re-upgrade: $st4"
+  else
+    info "D6b NOT_RUN: the target has no traffic remediation (traffic/remediate.go, #670)"
   fi
   grep -h '\[evidence\]' "$SRV_LOG" | sed -e "s#$WORK#<work>#g" -e 's/^[0-9/ :]*/  /' | head -3 | sed 's/^/  re-upgrade: /' || true
   srv_stop || fail "D the target server did not stop within 60 s"
@@ -685,6 +690,8 @@ scenario_d() {
         { [ -n "$key0" ] && [ "$key0" = "$key1" ] && ! grep -q '\[evidence\] WARNING' "$SRV_LOG"; } \
           && pass "D7c the evidence public-ID key comes back from the backup and is used unchanged (no warning)" \
           || fail "D7c the evidence public-ID key after the restore of the post-upgrade backup is not the backed-up one, or a warning was logged"
+      else
+        info "D7c NOT_RUN: the target has no evidence public-ID key (evidenceid/, #670)"
       fi
       srv_stop || fail "D the target server did not stop within 60 s"
     else
