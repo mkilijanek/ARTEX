@@ -274,7 +274,8 @@ func (f argFixture) checkArgs(toolUID int, args ...string) error {
 func TestCompilerTrustCheckOfTheScriptMappingAndScriptDirectory(t *testing.T) {
 	other := os.Getuid() + 12345
 	if f := newArgFixture(t); f.checkArgs(other, f.script, "--mapping", f.mapping) != nil ||
-		f.checkArgs(other, f.script, "--mapping="+f.mapping, "--limit", "10") != nil {
+		f.checkArgs(other, f.script, "--mapping="+f.mapping, "--limit", "10") != nil ||
+		f.checkArgs(other, "-X", "utf8", "-W", "ignore", f.script, "--mapping", f.mapping) != nil {
 		t.Fatalf("sound script and mapping refused: %v", f.checkArgs(other, f.script, "--mapping", f.mapping))
 	}
 	cases := []struct {
@@ -316,6 +317,16 @@ func TestCompilerTrustCheckOfTheScriptMappingAndScriptDirectory(t *testing.T) {
 			os.Symlink(real, f.mapping)
 			return d
 		}, nil, other},
+		{"module next to a script without .py after an interpreter option with a separate value", func(f argFixture) string {
+			p := filepath.Join(f.dir, "planted.py")
+			os.WriteFile(p, []byte("x"), 0o666)
+			os.Chmod(p, 0o666)
+			return p
+		}, func(f argFixture) []string {
+			s := filepath.Join(f.dir, "sigma_to_kql")
+			os.WriteFile(s, []byte("x"), 0o644)
+			return []string{"-X", "utf8", s} // no mapping: its directory is the script's and would be walked anyway
+		}, other},
 		{"mapping missing", func(f argFixture) string { os.Remove(f.mapping); return f.mapping }, nil, other},
 		{"owned by the tool user", func(f argFixture) string { return "owned by the tool user" }, nil, os.Getuid()},
 	}

@@ -187,11 +187,12 @@ func (c trustCheck) compilerPaths(exe string) error {
 // argPaths checks the files the compiler's fixed arguments (ARTEX_DETECT_SIGMA_ARGS) name: the script and the
 // mapping. Each argument, or the value of an --option=value argument, that is an absolute path, or a relative path
 // that exists below / (ExecCompiler runs the compiler in /), is checked with the directories above it, through its
-// symbolic links too. An absolute path that does not exist is refused. The directory of the script (the first
-// argument that is not an option, and any *.py argument) is checked with every entry in it: Python puts it first on
-// sys.path, so a module planted or changed there would run as the server user.
+// symbolic links too. An absolute path that does not exist is refused. The directory of every argument that is an
+// existing regular file (and of any *.py argument) is checked with every entry in it, for the path as given and for
+// its link target: one of them is the script, and Python puts its directory first on sys.path, so a module planted or
+// changed there would run as the server user. Which argument is the script is not guessed: an interpreter option
+// with a separate value (-X utf8, -W ignore) would make that value look like the script.
 func (c trustCheck) argPaths(args []string) error {
-	script := true
 	for _, a := range args {
 		v := a
 		if strings.HasPrefix(a, "-") {
@@ -200,10 +201,6 @@ func (c trustCheck) argPaths(args []string) error {
 				continue
 			}
 			v = val
-		}
-		first := script && !strings.HasPrefix(a, "-")
-		if first {
-			script = false
 		}
 		p := v
 		if !filepath.IsAbs(p) {
@@ -223,7 +220,11 @@ func (c trustCheck) argPaths(args []string) error {
 		if err := c.ancestors(target); err != nil {
 			return err
 		}
-		if first || strings.HasSuffix(p, ".py") {
+		fi, err := os.Stat(target)
+		if err != nil {
+			return fmt.Errorf("the compiler argument %s cannot be checked: %w", p, err)
+		}
+		if fi.Mode().IsRegular() || strings.HasSuffix(p, ".py") {
 			for _, d := range []string{filepath.Dir(p), filepath.Dir(target)} {
 				if err := c.tree(d); err != nil {
 					return err

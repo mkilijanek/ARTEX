@@ -125,8 +125,10 @@ that they cannot write the server user's files. With `ARTEX_DETECT_SIGMA_COMPILE
   - every file named in `ARTEX_DETECT_SIGMA_ARGS` (an absolute path, the value of `--option=path`, or a relative path
     that exists below `/`, where the compiler runs), the target of its symbolic links, and every directory above
     each. An absolute path that does not exist is refused;
-  - the script's directory (the first argument that is not an option, and the directory of any `*.py` argument),
-    with every entry in it, because Python puts it first on `sys.path`.
+  - the directory of every argument that is an existing regular file (and of any `*.py` argument), for the path as
+    given and for its link target, with every entry in it. One of them is the script's directory, which Python puts
+    first on `sys.path`. The script is not guessed from the argument order, because an interpreter option with a
+    separate value (`-X utf8`, `-W ignore`) would be taken for it.
 
   A failure refuses the compiler until the next start. The server log names the path; the status names none.
 - logs the refusal at startup (`[detect] Sigma compiler refused: ...`, or `[detect] Sigma compiler configured, but
