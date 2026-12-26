@@ -197,6 +197,13 @@ All notable changes to this project are documented in this file. The format is b
   timeout while the task's lifecycle lock was held). Every other outcome force-removes the worker container, as the
   existing fail-closed fallback does. The workspace is kept.
 
+### Fixed: the skill snapshot root and the sandbox tests no longer depend on the umask (Refs #625)
+
+- `sandbox.ConfigureSkillSnapshot` now gives a snapshot root it creates the documented mode (0755 in the image, 0700
+  below the data directory) whatever the process umask is. An existing root keeps the mode the operator gave it.
+- Three `./sandbox` tests set their fixtures' modes explicitly. Under a umask such as 027 they used to fail falsely,
+  because they could not tell "unchanged" from "changed". `go test ./sandbox/` now passes with umask 022, 027 and 077.
+
 ### Changed: ASM candidates never produce `new_assets`; `assets.json` carries at most 20,000 candidates (Refs #386)
 
 - Owner decision Q-C, variant B, of 2026-12-24 (ADR 0022 C7). An unverified candidate (`ownership: "unverified"`) seen
