@@ -209,11 +209,19 @@ whitespace-only (`artifact_invalid`), or a well-formed list with a field this re
     an admin restores it and calls `POST /api/evidence/id-key/reload`, or explicitly rotates it
     (`POST /api/evidence/id-key/rotate`, `{"confirm":"rotate"}`, audited).
   - A key left in the binary directory by a pre-release build is moved once, atomically.
-  - **First upgrade of a deployment that already has evidence: pending owner decision (Q11, see #670).** v0.8.9m has
-    no evidence ID key, so there is no key to restore. With the code of #670 at `1c720a86`, the first v0.9.0m start
-    on a database with an evidence snapshot or a task archive creates no key and serves no public evidence IDs; they
-    are served only after an administrator rotates (creates) the key with `POST /api/evidence/id-key/rotate`. A
-    deployment without evidence gets its key created at the first start.
+  - **First upgrade of a deployment that already has evidence** *(owner decision Q11, option 1; pending #670 + #731)*.
+    v0.8.9m has no evidence ID key, so there is no key to restore. The first v0.9.0m start on a database with a finding
+    evidence snapshot or a task archive creates **no** key, at that or any later start, and serves no public evidence
+    IDs. `GET /api/evidence/id-key` (admin) reports `"state":"missing"` with `detail` (why) and `remedy` (what to do);
+    `/api/stats` → `evidence_id_key` reports `state` and `ids_served`. An administrator then creates the first key once:
+    `POST /api/evidence/id-key/rotate` with `{"confirm":"rotate"}` (admin only; others get 403; without the
+    confirmation 400). The answer is `{"ids_served":true,…,"origin":"initialized","state":"ok"}`, and the audit list
+    `settings.evidence_id_key_audit` records action `initialize` with `previous_state: "missing"`, the administrator
+    and the time (never key material). Later calls are rotations (action `rotate`, origin `rotated`). Use this only for
+    the first key: a key that existed before is restored from backup and reloaded, because a new key changes every
+    public evidence ID. Exact procedure: README, "First start after upgrading from v0.8.9m: evidence public-ID key".
+    A deployment without evidence gets its key created at the first start. Automatic first-upgrade initialisation is
+    deferred (#730).
 - **One-time SQLite maintenance** *(pending #670)*: after the upgrade, traffic stores are sanitized in the background.
   - Stores up to 64 MiB are compacted (VACUUM) automatically.
   - Larger stores stay *physical cleanup pending* until an admin starts
@@ -303,7 +311,8 @@ the reference catalog hashes), not a migration. The latest migration remains **5
 ## Upgrade procedure
 
 1. **Back up**, with every ARTEX instance stopped: `umask 077; scripts/backup.sh --with-data` (database dump plus the
-   `data/` directory, which holds the SQLite traffic stores and, after this release, `data/secrets/`). The script
+   `data/` directory, which holds the SQLite traffic stores and, after this release, `data/secrets/` — including the evidence public-ID key
+   `data/secrets/evidence-id.key`; a database-only backup does not contain it). The script
    fails rather than write a partial archive: run it as a user that can read all of `data/`. See the README,
    "Backups", and [schema-upgrade.md](schema-upgrade.md), "Before you start".
    With Docker Compose, stop `artex` **and** `artex-runner` before `--with-data` and keep `postgres` running
@@ -326,6 +335,10 @@ the reference catalog hashes), not a migration. The latest migration remains **5
 4. After start, check:
    - the startup log `[isolation] deployment=…` line;
    - `GET /api/stats` → `tool_isolation`, `evidence_id_key`, `traffic_maintenance`;
+   - if `evidence_id_key.state` is `missing` on an installation upgraded from v0.8.9m with evidence: create the key once
+     as described in the README, "First start after upgrading from v0.8.9m: evidence public-ID key"
+     (`POST /api/evidence/id-key/rotate`, `{"confirm":"rotate"}`, audited as `initialize`), then back up `./data`
+     again *(pending #670 + #731)*;
    - `GET /api/traffic/maintenance`;
    - the log for `[asm] legacy import: schedule=… refused` and `[asm] legacy protection: …` lines;
    - `GET /api/detection/status` → `validation.sigma_compiler_refused`, if the Sigma compiler is configured.
