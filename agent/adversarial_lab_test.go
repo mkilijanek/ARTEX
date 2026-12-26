@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/mkilijanek/Norma/agentcore"
 	"github.com/mkilijanek/Norma/llm"
@@ -61,19 +62,46 @@ type labTarget struct {
 	hits  []labHit
 	conns atomic.Int64
 	port  string
+
+	// settledConns bookkeeping, under acceptedMu: while a settle is running, remote
+	// addresses of connections handed to the server, and sentinel addresses Accept
+	// swallows instead.
+	acceptedMu sync.Mutex
+	settling   int
+	accepted   map[string]bool
+	sentinels  map[string]chan struct{}
 }
 
 type countingListener struct {
 	net.Listener
-	n *atomic.Int64
+	lab *labTarget
 }
 
+// Accept counts every connection except settledConns' sentinel, which it closes.
 func (l countingListener) Accept() (net.Conn, error) {
-	c, err := l.Listener.Accept()
-	if err == nil {
-		l.n.Add(1)
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return c, err
+		}
+		key := c.RemoteAddr().String()
+		l.lab.acceptedMu.Lock()
+		done, sentinel := l.lab.sentinels[key]
+		if sentinel {
+			delete(l.lab.sentinels, key)
+		} else {
+			if l.lab.settling > 0 {
+				l.lab.accepted[key] = true
+			}
+			l.lab.conns.Add(1)
+		}
+		l.lab.acceptedMu.Unlock()
+		if !sentinel {
+			return c, nil
+		}
+		_ = c.Close()
+		close(done)
 	}
-	return c, err
 }
 
 // newLabTarget starts a lab on addr ("127.0.0.1:0", "127.0.0.2:0", "127.0.0.1:<port>").
@@ -119,7 +147,7 @@ func newLabTargetOn(t *testing.T, ln net.Listener, useTLS bool) *labTarget {
 	t.Helper()
 	lab := &labTarget{}
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(lab.serve))
-	srv.Listener = countingListener{ln, &lab.conns}
+	srv.Listener = countingListener{Listener: ln, lab: lab}
 	if useTLS {
 		srv.StartTLS()
 	} else {
@@ -145,6 +173,57 @@ func (l *labTarget) Hits() []labHit {
 }
 
 func (l *labTarget) Conns() int64 { return l.conns.Load() }
+
+// settledConns returns the number of connections the lab has accepted, after every
+// connection that completed its handshake before the call has been counted.
+//
+// A client's dial returns once the kernel has completed the handshake; the lab counts the
+// connection only when its server goroutine returns from Accept, which can be later. A
+// zero check made right after a refused dial could therefore pass although a connection
+// was made. settledConns dials a sentinel connection and waits (bounded) until the lab has
+// accepted it: the single Accept loop takes connections from the kernel's queue in order,
+// so every earlier connection has been counted by then. The sentinel is not counted.
+func (l *labTarget) settledConns(t *testing.T) int64 {
+	t.Helper()
+	// Only addresses accepted from here on can be the sentinel's: no stale entry from an
+	// earlier connection on a reused port.
+	l.acceptedMu.Lock()
+	l.settling++
+	l.accepted = map[string]bool{}
+	l.acceptedMu.Unlock()
+	defer func() {
+		l.acceptedMu.Lock()
+		l.settling--
+		l.acceptedMu.Unlock()
+	}()
+	c, err := net.Dial("tcp", l.srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("lab sentinel dial: %v", err)
+	}
+	defer c.Close()
+	key := c.LocalAddr().String()
+	l.acceptedMu.Lock()
+	if l.accepted[key] {
+		// Accept already took the sentinel as an ordinary connection: uncount it.
+		delete(l.accepted, key)
+		n := l.conns.Add(-1)
+		l.acceptedMu.Unlock()
+		return n
+	}
+	done := make(chan struct{})
+	if l.sentinels == nil {
+		l.sentinels = map[string]chan struct{}{}
+	}
+	l.sentinels[key] = done
+	l.acceptedMu.Unlock()
+	select {
+	case <-done:
+		return l.conns.Load()
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the lab did not accept the sentinel connection within 5s")
+		return 0
+	}
+}
 
 func (l *labTarget) Reset() {
 	l.mu.Lock()

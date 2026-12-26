@@ -1,0 +1,127 @@
+name: security-audit
+
+# Weekly advisory lookup for the Go build list, module graph and standard library, the npm lockfiles and the Sigma
+# compiler's Python requirements (issue 555), plus on changes to those manifests. It only reads: nothing is installed from the
+# manifests, upgraded or dismissed, and no secret is used. Each ecosystem is its own job, so one failing scanner
+# cannot hide another; a job fails on findings (exit 1) and, separately reported, on a scanner error (exit 2).
+# Logic and exit codes: scripts/security-audit.sh. CodeQL (default setup) and Dependabot alerts are not repeated here;
+# image scanning stays with release.yml / issue 458.
+# Failure policy (owner decision, 2026-12-25, issue 555): any govulncheck finding (called, imported, required) fails;
+# any npm advisory fails; a Python advisory fails unless an owner-approved, unexpired exception covers it; Go modules
+# that are only in the module graph (not built) are a warning with evidence; a scanner that fails is never clean.
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"
+  # release_candidate: the tag about to be released from the dispatched commit (the pre-tag check of the release
+  # checklist, docs/RELEASE-SIGNING.md). An exception recorded for any other release lapses; one recorded for the
+  # candidate itself counts as approved for the audited commit before its tag exists (scripts/security-audit.sh).
+  workflow_dispatch:
+    inputs:
+      release_candidate:
+        description: Release tag about to be cut from this commit (vMAJOR.MINOR.PATCHm), or empty
+        required: false
+        type: string
+        default: ""
+  # release.yml calls this workflow for the commit it publishes and every publishing job needs it (issue 555, option B).
+  workflow_call:
+    inputs:
+      release_candidate:
+        description: The release tag release.yml publishes (vMAJOR.MINOR.PATCHm)
+        required: true
+        type: string
+  # A release tag: an owner-approved exception lapses at the first release after the one it was approved for, so the
+  # audit of the release commit itself fails until the exception is re-decided.
+  push:
+    tags: ["v*m"]
+  pull_request:
+    paths:
+      - go.mod
+      - go.sum
+      - web/package-lock.json
+      - skills/api-recon/scripts/package-lock.json
+      # Python manifests and their exception files (osv-scanner.toml beside a manifest), runtime and operator ones.
+      - scripts/detect/requirements*.txt
+      - scripts/detect/osv-scanner.toml
+      - docker/python-libs/requirements.txt
+      - docker/python-libs/osv-scanner.toml
+      - docker/**/requirements*.txt
+      - docker/**/*.lock
+      - docker/**/osv-scanner.toml
+      - scripts/security-audit.sh
+      - .github/workflows/security-audit.yml
+
+permissions:
+  contents: read
+
+# Called from release.yml, the github context is the caller's, so the same tag push would share a group with the
+# standalone tag run below and one would cancel the other: the workflow name and the candidate keep them apart.
+concurrency:
+  group: security-audit-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.release_candidate || 'standalone' }}
+  cancel-in-progress: true
+
+env:
+  GOVULNCHECK_VERSION: v1.11.0
+  OSV_SCANNER_VERSION: v2.8.1
+
+jobs:
+  audit-go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      # Both fetched through the Go module proxy and verified against the checksum database. osv-scanner lists
+      # advisories of modules that are only in the module graph (a warning, issue 553).
+      - run: |
+          go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          go install "github.com/google/osv-scanner/v2/cmd/osv-scanner@${OSV_SCANNER_VERSION}"
+        env:
+          # osv-scanner v2.8.1 needs a newer Go than go.mod; auto fetches the toolchain it names (checksum-verified)
+          # for this install only. The audit itself runs with the go.mod toolchain.
+          GOTOOLCHAIN: auto
+      - run: scripts/security-audit.sh go
+        env:
+          GOFLAGS: -mod=readonly
+
+  audit-npm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      # --package-lock-only: the lockfiles are audited without installing anything.
+      - run: scripts/security-audit.sh npm
+
+  audit-python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full history and every tag: an exception lapses at the first release after the one it was approved for,
+          # and every v*m tag counts, not only those reachable from the audited commit.
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      # osv-scanner reads the hash-pinned requirements without installing them. Built from the module proxy and
+      # verified against the checksum database.
+      - run: go install "github.com/google/osv-scanner/v2/cmd/osv-scanner@${OSV_SCANNER_VERSION}"
+        env:
+          GOTOOLCHAIN: auto # osv-scanner v2.8.1 needs a newer Go than go.mod (see audit-go)
+      - run: scripts/security-audit.sh python
+        env:
+          ARTEX_AUDIT_CANDIDATE: ${{ inputs.release_candidate }}
