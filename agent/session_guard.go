@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -140,7 +141,8 @@ func newSession(ctx context.Context, opts agentcore.Options, info SessionInfo) (
 // executionCapable reports whether a session could start a process or reach the filesystem through a tool: any tool
 // or deferred tool, the SDK's skills, or its background tools (Monitor runs a shell). A restricted profile's session
 // (ToolAllow) holds an exact list of the server's in-process tools, already checked by checkRestrictedOptions; it is
-// execution-capable only if one of those names is of a class that runs a process or opens files.
+// not execution-capable only if every name, in the list and in the allow set, is a reviewed server-native operation
+// (serverNativeTools, capability.go). Any other name fails closed: the session is gated like any other.
 func executionCapable(opts agentcore.Options, info SessionInfo) bool {
 	if !opts.DisableBackgroundTasks || len(opts.DeferredTools) > 0 || opts.Skills != nil {
 		return true
@@ -148,9 +150,13 @@ func executionCapable(opts agentcore.Options, info SessionInfo) bool {
 	if info.ToolAllow == nil {
 		return len(opts.Tools) > 0
 	}
+	for _, n := range info.ToolAllow {
+		if !IsServerNativeTool(n) {
+			return true
+		}
+	}
 	for _, t := range opts.Tools {
-		switch ToolClassOf(t.Name()) {
-		case ClassShell, ClassBackground, ClassFile, ClassInteractive:
+		if !IsServerNativeTool(t.Name()) {
 			return true
 		}
 	}
@@ -254,6 +260,12 @@ func (h *guardHooks) PreToolUse(ctx context.Context, name string, input []byte) 
 	// under its own name as well as the dispatcher's). A refused call never reaches the session's own hooks or the tool.
 	if reason := capabilityDenied(h.profile, name); reason != "" {
 		return true, reason, nil
+	}
+	// A restricted session (detector, ASM) runs only the names of its allow list. The chat role's class profile
+	// permits the shell and the file tools, and such a session is not gated when every name is server-native, so the
+	// call of any other name (Bash, Read, an MCP tool the model invents) is refused here, in every isolation state.
+	if h.info.ToolAllow != nil && !slices.Contains(h.info.ToolAllow, name) {
+		return true, fmt.Sprintf("tool %s is not in this restricted session's allow list", name), nil
 	}
 	// The same isolation check as at session creation, on every call: a status that dropped at run time takes the
 	// session's tools away, and the tool processes still running are ended.

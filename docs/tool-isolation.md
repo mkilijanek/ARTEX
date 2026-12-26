@@ -191,7 +191,13 @@ hold **execution-capable tools**. It is enforced in the server, not in the UI:
     session's activity trace, and the turn fails with it.
   - Again before **every tool call** (`guardHooks.PreToolUse`). When the status drops at run time (C10, C12, E1),
     running sessions lose their tools at their next call (`[isolation] session ... tool <name> refused`), and the tool
-    user's processes are ended (`[isolation] tools refused after a status change: tool processes killed`).
+    user's processes are ended (`[isolation] tools refused after a status change: tool processes killed`, at most once
+    a minute from this path).
+  - On the **status transition** itself: when the status leaves `enforced`, the tool user's processes are ended at
+    once, whether or not any session makes another tool call, so a background process (`nohup`, `&`) that a session
+    started while isolation was enforced does not outlive the change (`[isolation] tool isolation left enforced (now
+    <status>): tool processes killed`). This sweep is not rate limited; it runs once per exit from `enforced`. All tool
+    processes run as the one tool user, so it also ends the processes of an administrator's LAB session.
   - At every stdio MCP spawn (`connectStdioMCP`: start-up discovery, the administrator's discover, ScopeSentry setup,
     and MCP tools of a session).
   - In `POST /api/tools/custom/test`, which runs a custom tool's command outside any session (`403 execution_not_isolated`).
@@ -209,14 +215,37 @@ hold **execution-capable tools**. It is enforced in the server, not in the UI:
   is deferred; the supported multi-user deployment is the official image with its default settings (`enforced`).
 - **`ARTEX_ALLOW_ANALYSTS_WITHOUT_ISOLATION` is deprecated** (a warning at start; removal in #689). It only allows
   creating analyst accounts; they get no tools and are read-only until isolation is enforced.
-- **Finding detector and ASM (owner question pending on #673).** Their sessions run under code-owned allow lists of
-  tools that run inside the server process (no `exec`, no file access; ASM tools open network connections, such as a
-  TCP connect scan). They are not gated by this check and keep their previous behaviour until the owner decides
-  whether they count as tool execution.
+- **Server-native operations vs agent tool execution** (owner decision Q1 on #673, 2026-12-26). The isolation matrix
+  governs *agent tool execution*: any tool that can start a process, read or write files, or load tools at run time
+  (shell, file, background, interactive, MCP, custom tools, skills). Reviewed *server-native operations* are code-owned
+  tools that run inside the server process. Each one starts no external process, has no arbitrary filesystem access or
+  command execution, keeps every authorization, scope, exclusion and network policy, and cannot gain tools at run time.
+  They are not tool execution and run in every isolation state.
+  - Today these are the finding detector's six tools and the ASM agent's thirteen tools. Their allow lists are pinned
+    (`server/detection_agent.go` `detectorToolNames`, `server/asm_agent.go` `asmToolNames`) and equal the registry
+    `serverNativeTools` in `agent/capability.go` (test `TestServerNativeRegistryIsThePinnedProfiles`).
+  - The registry fails closed: a restricted session that holds any name outside it is execution-capable and goes
+    through the matrix like every other session. A call of any name outside a restricted session's allow list (`Bash`,
+    `Read`, an MCP tool) is refused in `PreToolUse` in every isolation state. The restricted profile also refuses skills,
+    deferred (MCP) tools, background tools, WebFetch, WebSearch, memory and unlock sets
+    (`checkRestrictedOptions`), and the tool list is rebuilt from code on every turn, so a binding cannot add a tool.
+  - ASM tools open network connections (DNS, CT, whois, a TCP connect scan, TLS and HTTP probes) from the server
+    process; the exception changes none of their scope, exclusion, rate or window checks
+    (`TestASMScopeHoldsWithoutEnforcedIsolation`).
+  - The tool files of both agents import no `os/exec` or `plugin` and call no process-starting function
+    (`TestServerNativeToolFilesStartNoProcess`).
+  - **The detector's Sigma compilation is not server-native.** `run_detection_query` and `record_detection_rule`
+    validate a rule through `detectvalidate`, whose `ExecCompiler` starts the operator's configured compiler as the
+    server user with the rule text the model wrote on its standard input. That is an external process with
+    model-controlled input, so it is outside the exception: it is gated separately and refused unless isolation is
+    `enforced` (#677, which must be merged, together with #615, before the exception of #674 holds). This is the one
+    process path the detector reaches (the architecture test pins its single call site).
+  - Any tool outside the registry, and any change that would make one of these tools start a process, read files or
+    widen a scope, is subject to the matrix and needs a new review.
 - **Other execution paths, outside agent tools.** The Sigma compiler of detection validation (`detectvalidate`, runs
-  the configured compiler as the server user, administrator-configured, no model-controlled command) and the Signal
-  sidecar (`signalsidecar`, runs `signal-cli` in its own container) start processes too; neither runs a command a model
-  or an analyst chooses, and neither is gated by this check.
+  the configured compiler as the server user; the command is administrator-configured, its input is the rule text,
+  which the detector's model writes; gated by #677 as above) and the Signal sidecar (`signalsidecar`, runs `signal-cli`
+  in its own container, no model or analyst input as a command) start processes too.
 - **Kata contract.** With `ARTEX_SANDBOX=required` the shell runs in the task's guest
   (`docs/adr/0016-isolated-execution-threat-model.md`), but the file tools still run on the panel (E4 of ADR 0016),
   so the same check applies: guest execution does not replace verified panel isolation. Stdio MCP servers are not

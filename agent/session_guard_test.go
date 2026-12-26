@@ -370,6 +370,13 @@ func (noKill) Left(context.Context) (int, error) { return 0, nil }
 // activateForTest installs an isolation built from fakes, for the life of the test.
 func activateForTest(t *testing.T, pf *fakePlatform) *sandbox.Isolation {
 	t.Helper()
+	return activateWithKiller(t, pf, noKill{})
+}
+
+// activateWithKiller is activateForTest with the killer of the tool processes given (a recording one in the tests of
+// the sweeps).
+func activateWithKiller(t *testing.T, pf *fakePlatform, killer sandbox.Killer) *sandbox.Isolation {
+	t.Helper()
 	root := t.TempDir()
 	l := sandbox.DefaultLayout()
 	l.Artex = filepath.Join(root, "app", "artex")
@@ -388,7 +395,7 @@ func activateForTest(t *testing.T, pf *fakePlatform) *sandbox.Isolation {
 	t.Setenv("PATH", os.Getenv("PATH"))
 	t.Setenv("TMPDIR", os.Getenv("TMPDIR"))
 	iso, err := sandbox.Activate(t.Context(), sandbox.Config{
-		Layout: l, DataDir: data, KeyDir: filepath.Dir(l.Artex), Probe: pf, Killer: noKill{},
+		Layout: l, DataDir: data, KeyDir: filepath.Dir(l.Artex), Probe: pf, Killer: killer,
 		Runner: func(context.Context, string, string) (string, error) { return "", errors.New("no shell in this test") },
 		Logf:   func(string, ...any) {},
 	})

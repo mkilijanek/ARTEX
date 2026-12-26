@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -162,5 +163,82 @@ func TestEndToolProcessesSweepsOnceAMinute(t *testing.T) {
 	case <-k.kills:
 		t.Fatal("sweep with isolation off")
 	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// #673 F3: a status change out of enforced ends the tool processes by itself. The session that started a background
+// process makes no further tool call here (no Authorize, no EndToolProcesses), and the forced sweep still runs, even
+// right after a per-call sweep (the once-a-minute limit does not apply to the transition). A change that does not
+// leave enforced (a warning, or degraded to degraded) does not sweep.
+func TestLeavingEnforcedEndsToolProcessesWithoutAToolCall(t *testing.T) {
+	var logs []string
+	k := &recordingKiller{kills: make(chan struct{}, 8)}
+	iso := isoWith(Enforced, false, &logs)
+	var logMu sync.Mutex
+	iso.logf = func(f string, a ...any) { logMu.Lock(); defer logMu.Unlock(); logs = append(logs, fmt.Sprintf(f, a...)) }
+	iso.pre = Preconditions{P1: true, P2: true, P3: true, P4: true, P5: true}
+	iso.recompute()
+	iso.on = true
+	iso.leases = NewLeases(k, LeaseOptions{})
+	if iso.Status() != Enforced {
+		t.Fatalf("fixture status %s", iso.Status())
+	}
+	// A session's background process: its lease is held for as long as the session lives.
+	held, err := iso.leases.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+	iso.lastEnd = time.Now() // a per-call sweep just ran; the transition must not wait a minute
+
+	noKill := func(what string) {
+		t.Helper()
+		select {
+		case <-k.kills:
+			t.Fatalf("%s: tool processes were killed", what)
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	iso.setCheck(CheckResult{ID: "C9", Detail: "a warning only"}) // stays enforced
+	noKill("a warning that keeps the status enforced")
+
+	iso.ReportFailure("egress", "the egress forwarder did not start") // enforced -> degraded, no tool call anywhere
+	if iso.Status() != Degraded {
+		t.Fatalf("status %s, want degraded", iso.Status())
+	}
+	select {
+	case <-k.kills:
+	case <-time.After(5 * time.Second):
+		t.Fatal("leaving enforced did not end the tool processes")
+	}
+	iso.setCheck(CheckResult{ID: "C3", Detail: "another failure", Degrades: true}) // degraded -> degraded
+	noKill("a change below enforced")
+
+	iso.clearCheck("C3")
+	iso.clearCheck("egress") // back to enforced: nothing to end
+	if iso.Status() != Enforced {
+		t.Fatalf("status %s, want enforced", iso.Status())
+	}
+	noKill("a return to enforced")
+	iso.setCheck(CheckResult{ID: "C10", Detail: "leftover tool processes", Degrades: true}) // leaves enforced again
+	select {
+	case <-k.kills:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second exit from enforced did not end the tool processes")
+	}
+	logged := func() bool {
+		logMu.Lock()
+		defer logMu.Unlock()
+		for _, l := range logs {
+			if strings.Contains(l, "tool isolation left enforced (now degraded): tool processes killed") {
+				return true
+			}
+		}
+		return false
+	}
+	for deadline := time.Now().Add(5 * time.Second); !logged(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no log line for the sweep")
+		}
 	}
 }

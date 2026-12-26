@@ -156,11 +156,17 @@ func (i *Isolation) Authorize(who Initiator) error {
 // sessions lose their tools, and background processes they started must not outlive the decision. It is rate limited
 // to one kill a minute and does nothing when the drop chain is off (there is no separate tool user to kill).
 func (i *Isolation) EndToolProcesses(ctx context.Context) {
+	i.endToolProcesses(ctx, false, "tools refused after a status change")
+}
+
+// endToolProcesses is EndToolProcesses with the rate limit made explicit: force skips it (the status transition out of
+// enforced, statusChanged). It must not be called with mu held.
+func (i *Isolation) endToolProcesses(ctx context.Context, force bool, why string) {
 	if i == nil || !i.on || i.leases == nil {
 		return
 	}
 	i.mu.Lock()
-	due := time.Since(i.lastEnd) >= time.Minute
+	due := force || time.Since(i.lastEnd) >= time.Minute
 	if due {
 		i.lastEnd = time.Now()
 	}
@@ -170,7 +176,7 @@ func (i *Isolation) EndToolProcesses(ctx context.Context) {
 	}
 	go func() {
 		res, err := i.leases.Sweep(context.WithoutCancel(ctx), true)
-		i.logf("[isolation] tools refused after a status change: tool processes killed (left=%d, err=%v)", res.Left, err)
+		i.logf("[isolation] %s: tool processes killed (left=%d, err=%v)", why, res.Left, err)
 	}()
 }
 

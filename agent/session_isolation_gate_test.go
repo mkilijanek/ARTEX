@@ -11,6 +11,7 @@ import (
 	"github.com/mkilijanek/Norma/agentcore"
 	"github.com/mkilijanek/Norma/llm"
 	"github.com/mkilijanek/Norma/permission"
+	"github.com/mkilijanek/Norma/skill"
 	actool "github.com/mkilijanek/Norma/tool"
 	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/sandbox"
@@ -185,8 +186,9 @@ func TestOnlyExecutionCapableSessionsAreRefused(t *testing.T) {
 	c()
 	ran := 0
 	restricted := base()
-	restricted.Tools = []actool.CoreTool{recordTool("asm_lookup", &ran)}
-	_, c, err = newSession(t.Context(), restricted, SessionInfo{Kind: "chat", ID: "r", ToolAllow: []string{"asm_lookup"}})
+	// A restricted session of reviewed server-native names only (#673 Q1, serverNativeTools) is not tool execution.
+	restricted.Tools = []actool.CoreTool{recordTool("asm_get_context", &ran)}
+	_, c, err = newSession(t.Context(), restricted, SessionInfo{Kind: "chat", ID: "r", ToolAllow: []string{"asm_get_context"}})
 	if err != nil {
 		t.Fatalf("a restricted in-process session was refused: %v", err)
 	}
@@ -201,6 +203,17 @@ func TestOnlyExecutionCapableSessionsAreRefused(t *testing.T) {
 			o.Tools = []actool.CoreTool{actool.NewBash()}
 			i.ToolAllow = []string{"Bash"}
 		},
+		// F2: a restricted name that is not in the server-native registry fails closed, whatever its class.
+		"an unregistered name in a restricted": func(o *agentcore.Options, i *SessionInfo) {
+			o.Tools = []actool.CoreTool{recordTool("asm_lookup", &ran)}
+			i.ToolAllow = []string{"asm_lookup"}
+		},
+		"a registered and an unregistered name in a restricted": func(o *agentcore.Options, i *SessionInfo) {
+			o.Tools = []actool.CoreTool{recordTool("asm_get_context", &ran), recordTool("asm_shell", &ran)}
+			i.ToolAllow = []string{"asm_get_context", "asm_shell"}
+		},
+		// F4(b): the SDK's skills alone (no tool, no background tools) are execution-capable.
+		"skills only": func(o *agentcore.Options, _ *SessionInfo) { o.Skills = skill.NewRegistry() },
 		"Read in a restricted": func(o *agentcore.Options, i *SessionInfo) {
 			o.Tools = []actool.CoreTool{recordTool("Read", &ran)}
 			i.ToolAllow = []string{"Read"}

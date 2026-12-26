@@ -147,23 +147,31 @@ func (i *Isolation) recompute() {
 	i.status, i.view = ComputeStatus(i.pre, i.failed)
 }
 
+// setCheck records a failed check and recomputes the status. When the status leaves enforced, the tool processes are
+// ended at once (leftEnforced), whether or not any session makes another tool call.
 func (i *Isolation) setCheck(c CheckResult) {
 	i.mu.Lock()
-	defer i.mu.Unlock()
+	prev := i.status
+	replaced := false
 	for k := range i.failed {
 		if i.failed[k].ID == c.ID {
 			i.failed[k] = c
-			i.recompute()
-			return
+			replaced = true
+			break
 		}
 	}
-	i.failed = append(i.failed, c)
+	if !replaced {
+		i.failed = append(i.failed, c)
+	}
 	i.recompute()
+	now := i.status
+	i.mu.Unlock()
+	i.statusChanged(prev, now)
 }
 
 func (i *Isolation) clearCheck(id string) {
 	i.mu.Lock()
-	defer i.mu.Unlock()
+	prev := i.status
 	kept := i.failed[:0:0]
 	for _, c := range i.failed {
 		if c.ID != id {
@@ -172,6 +180,20 @@ func (i *Isolation) clearCheck(id string) {
 	}
 	i.failed = kept
 	i.recompute()
+	now := i.status
+	i.mu.Unlock()
+	i.statusChanged(prev, now)
+}
+
+// statusChanged runs after a run-time status change, outside mu. Leaving enforced ends every tool process (#673 F3):
+// sessions lose their execution-capable tools on the transition (Authorize), and a background process a session
+// started while isolation was enforced must not outlive that decision just because the session makes no further tool
+// call. The sweep is forced (it ignores the once-a-minute limit of the per-call path), because each exit from enforced
+// is a new decision; it is not repeated while the status stays below enforced.
+func (i *Isolation) statusChanged(prev, now Status) {
+	if prev == Enforced && now != Enforced {
+		i.endToolProcesses(context.Background(), true, "tool isolation left enforced (now "+string(now)+")")
+	}
 }
 
 // Activate runs the activation steps in their fixed order and returns the isolation. Step 1
