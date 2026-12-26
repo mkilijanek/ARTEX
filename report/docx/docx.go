@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -22,8 +23,8 @@ const ContentType = "application/vnd.openxmlformats-officedocument.wordprocessin
 // ErrTooLarge is returned by Bytes when the document exceeds Properties.MaxBytes. Nothing is ever cut to fit.
 var ErrTooLarge = errors.New("docx: the document exceeds the size limit")
 
-// zipTime is the timestamp of every ZIP member: the earliest date the format can hold.
-var zipTime = time.Date(1980, 1, 1, 0, 0, 0, 0, time.UTC)
+// zipDate is the date of every ZIP member in MS-DOS form: 1980-01-01, the earliest one the format can hold.
+const zipDate = 1<<5 | 1
 
 // textWidth is the width between the page margins (A4, 2 cm) in twentieths of a point.
 const textWidth = 9638
@@ -175,7 +176,13 @@ func (b *Builder) Bytes() ([]byte, error) {
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	for _, p := range parts {
-		w, err := zw.CreateHeader(&zip.FileHeader{Name: p.name, Method: zip.Store, Modified: zipTime})
+		// CreateRaw, because CreateHeader puts the sizes behind the data, and streaming ZIP readers reject that for
+		// uncompressed members.
+		size := uint64(len(p.body))
+		w, err := zw.CreateRaw(&zip.FileHeader{
+			Name: p.name, Method: zip.Store, CreatorVersion: 20, ReaderVersion: 20, ModifiedDate: zipDate,
+			CRC32: crc32.ChecksumIEEE([]byte(p.body)), CompressedSize64: size, UncompressedSize64: size,
+		})
 		if err != nil {
 			return nil, fmt.Errorf("docx: %s: %w", p.name, err)
 		}

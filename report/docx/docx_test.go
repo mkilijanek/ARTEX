@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+var zipTime = time.Date(1980, 1, 1, 0, 0, 0, 0, time.UTC)
+
 var props = Properties{Title: "T <1>", Lang: "en-US", Created: time.Date(2026, 11, 4, 9, 30, 0, 0, time.UTC), Footer: "F & co"}
 
 func sample() *Builder {
@@ -35,9 +37,6 @@ func unpack(t *testing.T, data []byte) []member {
 	}
 	var out []member
 	for _, f := range zr.File {
-		if !f.Modified.Equal(zipTime) {
-			t.Errorf("%s has the timestamp %v", f.Name, f.Modified)
-		}
 		rc, err := f.Open()
 		if err != nil {
 			t.Fatal(err)
@@ -82,6 +81,16 @@ func TestPackageMembersAndRepeatability(t *testing.T) {
 	}
 	if !bytes.Equal(a, b) {
 		t.Error("two builds of the same document differ")
+	}
+	zr, err := zip.NewReader(bytes.NewReader(a), int64(len(a)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range zr.File {
+		// Flag 0x8: the sizes follow the data, which streaming readers reject for uncompressed members.
+		if f.Flags&0x8 != 0 || !f.Modified.Equal(zipTime) {
+			t.Errorf("%s: flags %#x, timestamp %v", f.Name, f.Flags, f.Modified)
+		}
 	}
 	var names []string
 	for _, m := range unpack(t, a) {

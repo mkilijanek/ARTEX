@@ -94,8 +94,8 @@ func mustDOCX(t *testing.T, fs []*db.DBFinding, o DOCXOptions) []byte {
 // files (UPDATE_GOLDEN=1 rewrites them) and copy the new hashes from the failure message.
 func TestFindingsDOCXGolden(t *testing.T) {
 	want := map[string]string{
-		"en": "282d70f9e7cc5ac227026166c5382ce43a82cd9ee260a4cfd9ffef791b8bf603",
-		"pl": "8a071cc0bd38a7d8761793413e6781249732116af5cecddfd73fa6a59c89bf0c",
+		"en": "6112c809dd0cbeba1012ce087fb2947d33c187292731f430149795a7be662bfe",
+		"pl": "186214ba2b91640705ce5edc1a92978789baf89ef76313ad6d64032a973d7b3b",
 	}
 	for _, locale := range []string{"en", "pl"} {
 		out := mustDOCX(t, docxFindings(), DOCXOptions{Locale: locale, GeneratedAt: docxNow})
