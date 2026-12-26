@@ -541,14 +541,15 @@ func (s *Server) asmDeferWork(ctx context.Context, ses *asmSession, items []asm.
 	if len(items) == 0 {
 		return nil
 	}
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
-	defer cancel()
-	man, err := s.m.pg.ASMRunCoverage(wctx, ses.run.ID)
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
+	man, err := s.m.pg.ASMRunCoverage(rctx, ses.run.ID)
+	cancel()
 	if err != nil {
 		return fmt.Errorf("read coverage: %w", err)
 	}
 	done := asmPlanDeferred(man)
 	delta := asmCounters{}
+	seq := newASMWriteSeq(ctx)
 	if !s.asmUnlessSettled(ses.run.ID, func() {
 		for _, it := range items {
 			targets := asmDeferTargets(s, ses, it)
@@ -559,29 +560,68 @@ func (s *Server) asmDeferWork(ctx context.Context, ses *asmSession, items []asm.
 				delta[asmCtrPlanDeferred]++ // nothing to record (a seed the queue cut, #484): counted as before
 				continue
 			}
-			if s.asmRecordDeferral(wctx, ses.run.ID, targets, delta) {
+			if s.asmRecordDeferral(seq, ses.run.ID, targets, delta) {
 				delta[asmCtrPlanDeferred]++
 			}
 		}
 	}) {
 		return nil
 	}
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
+	defer cancel()
 	return s.asmAddCounters(wctx, ses.run.ID, delta)
 }
+
+// asmWriteSeq bounds each write of a sequence of bookkeeping writes (the deferral records of asmDeferWork and
+// asmScansTruncated) by asmWorkWrite on its own, on a context detached from the run's, as asmWorkWrite bounds every
+// bookkeeping write. One bound shared by the whole sequence (hundreds of writes for a large baseline) lost the
+// records after it ran out when the database was merely slow, and the run its coverage (#721). A write that used up its
+// whole bound means the database is not answering: the writes after it fail at once (logged, the coverage marked lost,
+// as a failed write is), so a sequence still holds the run's ledger (asmUnlessSettled) about as long as one bound and
+// not one bound per write.
+type asmWriteSeq struct {
+	base  context.Context
+	stuck bool
+}
+
+func newASMWriteSeq(ctx context.Context) *asmWriteSeq {
+	return &asmWriteSeq{base: context.WithoutCancel(ctx)}
+}
+
+// write runs one write of the sequence with its own bound.
+func (q *asmWriteSeq) write(f func(context.Context)) {
+	if q.stuck {
+		dead, stop := context.WithCancelCause(q.base)
+		stop(errASMWriteSeqStuck)
+		f(dead)
+		return
+	}
+	c, cancel := context.WithTimeout(q.base, asmWorkWrite)
+	defer cancel()
+	f(c)
+	if errors.Is(c.Err(), context.DeadlineExceeded) {
+		q.stuck = true
+	}
+}
+
+// errASMWriteSeqStuck is the cause of the writes of a sequence after one that used up its bound (asmWriteSeq).
+var errASMWriteSeqStuck = errors.New("asm: an earlier write of the sequence timed out; not attempted")
 
 // asmRecordDeferral writes a budget_exhausted PLAN_BUDGET attempt for each (check, target) of one deferred item, adds
 // the failed writes to delta and reports whether any attempt was new. The item is counted in plan_budget_deferred only
 // then, so it is counted exactly once whichever path records it first (asmDeferWork, asmScansTruncated, a pass after a
 // restart): the coverage merge is serialized per run, and a later identical attempt is a replay (#503).
-func (s *Server) asmRecordDeferral(wctx context.Context, runID int64, targets [][2]string, delta asmCounters) bool {
+func (s *Server) asmRecordDeferral(seq *asmWriteSeq, runID int64, targets [][2]string, delta asmCounters) bool {
 	anyNew := false
 	for _, ct := range targets {
-		isNew, failed := s.asmRecordCoverageNew(wctx, runID, asmWorkTool,
-			asm.CoverageEntry{Check: ct[0], Target: ct[1], Outcome: asm.CoverageBudgetExhausted, Detail: asmFPDetailPlanBudget})
-		for k, v := range failed {
-			delta[k] += v
-		}
-		anyNew = anyNew || isNew
+		seq.write(func(wctx context.Context) {
+			isNew, failed := s.asmRecordCoverageNew(wctx, runID, asmWorkTool,
+				asm.CoverageEntry{Check: ct[0], Target: ct[1], Outcome: asm.CoverageBudgetExhausted, Detail: asmFPDetailPlanBudget})
+			for k, v := range failed {
+				delta[k] += v
+			}
+			anyNew = anyNew || isNew
+		})
 	}
 	return anyNew
 }

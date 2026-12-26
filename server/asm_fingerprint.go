@@ -234,9 +234,9 @@ func (s *Server) asmScansTruncated(ctx context.Context, ses *asmSession, rev asm
 	if len(items) == 0 {
 		return nil
 	}
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
-	defer cancel()
-	work, _, err := s.m.pg.ASMRunWork(wctx, ses.run.ID)
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
+	work, _, err := s.m.pg.ASMRunWork(rctx, ses.run.ID)
+	cancel()
 	if err != nil {
 		return fmt.Errorf("read work: %w", err)
 	}
@@ -249,15 +249,18 @@ func (s *Server) asmScansTruncated(ctx context.Context, ses *asmSession, rev asm
 	// Each cut scan is one deferred item: counted in plan_budget_deferred only when its attempt is new, so a scan that
 	// asmPlanWork's deferral already recorded is not counted again (#503).
 	delta := asmCounters{}
+	seq := newASMWriteSeq(ctx) // each deferral write bounded on its own (#721)
 	if !s.asmUnlessSettled(ses.run.ID, func() {
 		for _, it := range items {
-			if !planned[it.Target] && s.asmRecordDeferral(wctx, ses.run.ID, [][2]string{{asm.CheckPortScan, it.Target}}, delta) {
+			if !planned[it.Target] && s.asmRecordDeferral(seq, ses.run.ID, [][2]string{{asm.CheckPortScan, it.Target}}, delta) {
 				delta[asmCtrPlanDeferred]++
 			}
 		}
 	}) {
 		return nil
 	}
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
+	defer cancel()
 	return s.asmAddCounters(wctx, ses.run.ID, delta)
 }
 
