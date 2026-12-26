@@ -248,8 +248,7 @@ whitespace-only (`artifact_invalid`), or a well-formed list with a field this re
 - **Listed-address prune cost grows with `retention_runs`** (#610). Share of the prune in the db-level finalize
   transaction: 3.8% at the default of 10, 15% at 100, 33% at 300, 64% at the maximum of 1000. Measured with the opt-in
   harness of #707 *(pending)*, IPv4 only, 5,000 rows per run, on one shared host; the full server finalize was not
-  measured, so its share is lower. Keep `retention_runs` near the default unless the history is needed. Optimisation:
-  #712, post-0.9.0m.
+  measured, so its share is lower. Method and full results are on #610. Optimisation: #712, post-0.9.0m.
 - **No sanitized archive format** (#672) and **no object-level task ownership** (#678): see above.
 - **Sandbox required with capture on:** the panel's http tool and WebFetch are refused the loopback recording proxy
   (#647, deferred).
@@ -264,8 +263,8 @@ Migrations added since v0.8.9m (`git diff --name-only v0.8.9m origin/main -- db/
 | `5025_asm_candidates.sql` | `asm_candidate_assets`, `asm_candidate_observations`, `asm_candidate_runs` (#386) | yes (three new tables) |
 | `5026_asm_listed.sql` | `asm_listed_addresses` (#386) | yes (one new table) |
 
-No pending release PR adds a file under `db/migrations` (checked at the heads named on this page and #652 `ac23329b`,
-#666 `e2632fd8`, #615 `27a335ed`, #707 `73f612bd`). #675 and #670 make no PostgreSQL schema change; #670's
+No open PR outside `beyond-0.9.0` adds a file under `db/migrations` (checked on 2026-12-26 against the merge base of
+every such PR's head, including the heads named on this page). #675 and #670 make no PostgreSQL schema change; #670's
 `maintenance_state` lives in the SQLite traffic store. #666 *(pending)* only sets `client_connection_check_interval`
 on the migration connection. The latest migration remains **5026**. Details per migration:
 [schema-upgrade.md](schema-upgrade.md).
@@ -273,9 +272,10 @@ on the migration connection. The latest migration remains **5026**. Details per 
 ## Upgrade procedure
 
 1. **Back up**, with every ARTEX instance stopped: `umask 077; scripts/backup.sh --with-data` (database dump plus the
-   `data/` directory, which holds `jwt.key`, the SQLite traffic stores and, after this release, `data/secrets/`). The
-   script fails rather than write a partial archive: run it as a user that can read all of `data/`. See the README,
-   "Backups", and [schema-upgrade.md](schema-upgrade.md), "Before you start".
+   `data/` directory, which holds the SQLite traffic stores and, after this release, `data/secrets/`). The script
+   fails rather than write a partial archive: run it as a user that can read all of `data/`. See the README,
+   "Backups", and [schema-upgrade.md](schema-upgrade.md), "Before you start". `jwt.key` is not in `data/`: the server
+   keeps it next to the executable (`/app/jwt.key` in the image), so `backup.sh` does not include it.
 2. Check the deployment mode **before** upgrading. If `tool_isolation.status` is not `enforced`, choose a migration
    path from breaking change 1. If you use the recording proxy from the host, see breaking change 5.
 3. Upgrade the image or binary. Migrations 5024–5026 run at the first start if not yet applied.
