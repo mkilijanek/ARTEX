@@ -653,10 +653,11 @@ the container (root, mode 0600), not in the data volume. It lives in the contain
 `docker compose restart` and stop/start, but recreating the container (`docker compose up -d` with a new image,
 `down` then `up`, `--force-recreate`) generates a new key. Every session token and the administrator's device
 cookie are then invalid, and every user must log in again; nothing else depends on the key. A `jwt.key` copied
-into the data volume is not used: the server renames it `jwt.key.ignored-<unix>` at start. After restoring an older
-database into a container that keeps its key, tokens that were still within their 7-day lifetime and whose
-account had not changed its token version at the time of the dump become valid again (a password change or role
-change made after the dump is undone with the rest of the data); recreate the container to end every session.
+into the data volume is not used: the server renames it `jwt.key.ignored-<unix>` at start. Restoring an older
+database into a container that keeps its key undoes every session revocation made after the dump: a password
+change or reset, a forced administrator password, or disabling or deleting an account. Tokens issued before the
+dump that are still within their 7-day lifetime become valid again, and a disabled or deleted account comes back
+with them. Recreate the container after a restore to end every session.
 
 ## Stop and remove
 
