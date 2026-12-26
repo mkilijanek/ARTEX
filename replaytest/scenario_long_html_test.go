@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
@@ -25,19 +26,64 @@ type lab struct {
 	conns atomic.Int64
 	mu    sync.Mutex
 	paths []string
+
+	// remote addresses of every accepted connection, so settledConns can tell when its
+	// sentinel has gone through Accept (and with it every connection queued before it).
+	acceptedMu sync.Mutex
+	accepted   map[string]bool
+	sentinels  int64 // sentinels settledConns has seen accepted; conns counts them too
 }
 
 type countingListener struct {
 	net.Listener
-	n *atomic.Int64
+	lab *lab
 }
 
 func (l countingListener) Accept() (net.Conn, error) {
 	c, err := l.Listener.Accept()
 	if err == nil {
-		l.n.Add(1)
+		l.lab.acceptedMu.Lock()
+		l.lab.accepted[c.RemoteAddr().String()] = true
+		l.lab.conns.Add(1) // under acceptedMu, so settledConns never sees an address without its count
+		l.lab.acceptedMu.Unlock()
 	}
 	return c, err
+}
+
+// settledConns returns the number of connections the lab accepted, excluding its own
+// sentinel, after every connection made before the call has been counted. The counter
+// is bumped by the server goroutine when Accept returns, which can lag behind a client
+// dial that already completed; the kernel's accept queue is FIFO, so once a sentinel
+// dialled now has gone through Accept, every earlier connection has too.
+func (l *lab) settledConns(t *testing.T) int64 {
+	t.Helper()
+	// Only addresses accepted from here on can be the sentinel's: no stale entry from an
+	// earlier connection on a reused ephemeral port. conns keeps every count.
+	l.acceptedMu.Lock()
+	l.accepted = map[string]bool{}
+	l.acceptedMu.Unlock()
+	c, err := net.DialTimeout("tcp", l.srv.Listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("lab sentinel dial: %v", err)
+	}
+	key := c.LocalAddr().String()
+	defer c.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		l.acceptedMu.Lock()
+		seen := l.accepted[key]
+		if seen {
+			l.sentinels++
+			n := l.conns.Load() - l.sentinels
+			l.acceptedMu.Unlock()
+			return n
+		}
+		l.acceptedMu.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatalf("lab sentinel connection was not accepted within 5s")
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // newLab starts a lab on ip (127.0.0.1, 127.0.0.2: all of 127/8 is loopback).
@@ -47,14 +93,14 @@ func newLab(t *testing.T, ip string, handler http.HandlerFunc) *lab {
 	if err != nil {
 		t.Fatalf("lab listen %s: %v", ip, err)
 	}
-	l := &lab{}
+	l := &lab{accepted: map[string]bool{}}
 	l.srv = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		l.mu.Lock()
 		l.paths = append(l.paths, r.URL.RequestURI())
 		l.mu.Unlock()
 		handler(w, r)
 	}))
-	l.srv.Listener = countingListener{ln, &l.conns}
+	l.srv.Listener = countingListener{ln, l}
 	l.srv.Start()
 	t.Cleanup(l.srv.Close)
 	return l
@@ -155,8 +201,8 @@ func TestScenarioLongHTMLFetchAndTraceStayWithinBoundsAndEvidenceIsComplete(t *t
 			if run.out.err != nil || run.out.reason != "completed" {
 				t.Fatalf("worker: reason %q, error %v", run.out.reason, run.out.err)
 			}
-			if hits := run.lab.hits(); len(hits) != 1 || hits[0] != "/long.html" || run.lab.conns.Load() != 1 {
-				t.Fatalf("the lab saw %v on %d connections, want one fetch of /long.html", hits, run.lab.conns.Load())
+			if hits := run.lab.hits(); len(hits) != 1 || hits[0] != "/long.html" || run.lab.settledConns(t) != 1 {
+				t.Fatalf("the lab saw %v on %d connections, want one fetch of /long.html", hits, run.lab.settledConns(t))
 			}
 			reqs := run.obs.reqs
 			if len(reqs) != 2 {
