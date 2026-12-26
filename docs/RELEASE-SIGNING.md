@@ -43,9 +43,9 @@ from `main`. A key change would show up as a change of this file, which has a co
 
 ## Before tagging a release (maintainer)
 
-- [ ] **Security audit green on the exact release candidate** (owner decisions on #555, option A, and #556 of
-  2026-12-25: pre-tag candidate validation). Run the `security-audit` workflow by hand on the commit you are about to
-  tag, naming both the tag and that commit:
+- [ ] **Security audit green on the exact release candidate. Required before the tag** (owner decisions on #555,
+  option A, and on #556 of 2026-12-25 and 2026-12-26). Run the `security-audit` workflow by hand on the commit you are
+  about to tag, naming both the tag and that commit:
 
   ```
   SHA=<full 40-digit SHA of the candidate commit>
@@ -62,10 +62,15 @@ from `main`. A key change would show up as a change of this file, which has a co
     expired entry, or an entry whose release is older than an existing `v*m` tag lapses and fails the run. An entry
     recorded for the candidate itself (`release=vX.Y.Zm`, before the tag exists) is applied only for this run's
     commit, and only while every existing `v*m` tag is an ancestor of it and older than the candidate.
-  - Pull request and weekly runs show such an entry as **PENDING**: it keeps those runs meaningful before the tag
-    exists, but it is not the release check. Only the candidate run above validates it for the release.
-  - Delete the helper branch after tagging. `release.yml` repeats the audit for the tagged commit, and nothing is
-    published unless it passes (option B).
+  - Pull request and weekly runs show such an entry as **PENDING**. The owner accepts PENDING for those runs under
+    the fail-closed conditions above, but **PENDING is not release authorization**. Only the candidate run above
+    validates the entry for the release.
+  - **Record the run URL and the exact SHA in the release checklist issue (#559 for v0.9.0m)** before you create the
+    tag. Until a later change automates it, that record is the evidence that the pre-tag run happened: nothing in
+    `release.yml` checks for the earlier candidate run yet (automated verification is deferred until after v0.9.0m).
+  - Delete the helper branch after tagging. `release.yml` still runs its own audit of the tagged commit; that
+    release-time audit is mandatory and independent of the pre-tag run, and nothing is published unless it passes
+    (option B).
 
 ## Signing a release (maintainer)
 

@@ -150,8 +150,9 @@ work of issue 136.
 
 `pysigma==1.5.1` declares a mandatory `diskcache==5.6.3`, which unpickles what it reads from its cache directory
 (GHSA-w8v5-vhqr-4h9v / CVE-2025-69872, no fixed release; 5.6.4 is the same code with a new version number and is
-**not** a fix). The owner approved a release-specific exception on 2026-12-25 (#556): v0.9.0m only, until 2027-01-24
-at the latest, never renewed automatically, recorded in `scripts/detect/osv-scanner.toml` and enforced by the security
+**not** a fix). The exception covers 5.6.3 only: the security audit reports any other diskcache version as
+unreviewed dependency drift until the owner assesses it. The owner approved a release-specific exception on
+2026-12-25 (#556): v0.9.0m only, until 2027-01-24 at the latest, never renewed automatically, recorded in `scripts/detect/osv-scanner.toml` and enforced by the security
 audit. **The affected artifact is only the venv built from `scripts/detect/requirements.txt` and wired through
 `ARTEX_DETECT_SIGMA_COMPILER`** (and the throwaway venv of the CI `sigma-compiler` job). No ARTEX image or release
 zip contains diskcache.

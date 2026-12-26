@@ -19,9 +19,11 @@
 # Affected artifact: only the optional, operator-built Sigma compiler venv installed from scripts/detect/requirements.txt
 # and wired through ARTEX_DETECT_SIGMA_COMPILER (and the ephemeral CI sigma-compiler venv). No image or release zip
 # contains diskcache. Cache-directory requirement: docs/detection-validation.md ("diskcache exception").
-# Conditions (owner decision): #615 merged before the release; diskcache 5.6.4 is NOT remediation (byte-identical code,
-# outside the advisory range only); dependencies stay pinned and hash-verified; lower-trust processes cannot modify
-# the compiler's cache directories. Never renewed automatically.
+# Conditions (owner decisions of 2026-12-25 and 2026-12-26): #615 merged before the release; the exception covers
+# diskcache 5.6.3 only: any other version is unreviewed dependency drift and fails the audit until the owner assesses
+# it (scripts/security-audit.sh exact_only), and 5.6.4 is NOT remediation (byte-identical code, outside the advisory
+# range only); dependencies stay pinned and hash-verified; lower-trust processes cannot modify the compiler's cache
+# directories. Never renewed automatically.
 # Re-evaluate at the first pySigma-backend-kusto release that supports pySigma 2, after 30 days (2027-01-24), or
 # before the next ARTEX release, whichever comes first. The audit enforces the last two: the entry lapses on
 # 2027-01-24 and for any release candidate or tag other than v0.9.0m.

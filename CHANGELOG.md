@@ -19,8 +19,15 @@ All notable changes to this project are documented in this file. The format is b
   any other candidate, a newer or parallel tag, or the expiry lapses it. A candidate is also lapsed by an existing
   newer tag. Expiry checks, scanner-execution checks and fail-closed behaviour are unchanged; no override is allowed
   in CI.
-- A pin of diskcache 5.6.4 is reported as a finding: it is 5.6.3 with a new version number, outside the advisory's
-  range only, and not remediation (owner decision).
+- Any diskcache version other than exactly 5.6.3 is a finding (owner decisions on #556, 2026-12-26): it is
+  unreviewed dependency drift and fails closed until the owner assesses it. This covers every requirements manifest
+  the audit scans and every specifier form (`==`, `===`, `~=`, ranges, unpinned, extras, markers, trailing `.0`,
+  whitespace, direct references) and the versions osv-scanner resolves. Only `==5.6.3` (or `5.6.3.0`) and `===5.6.3`
+  pass. 5.6.4 is 5.6.3 with a new version number, outside the advisory's range only, and not remediation.
+- PENDING (pull request and weekly runs) is accepted by the owner under the fail-closed conditions above, and the
+  summary says that it is not release authorization. `docs/RELEASE-SIGNING.md`: the pre-tag candidate run on the
+  exact SHA is required, its run URL and SHA are recorded in the release checklist (#559), the release-time audit in
+  `release.yml` stays mandatory, and automated verification of the earlier run is deferred until after v0.9.0m.
 - `docs/detection-validation.md`: the compiler's pySigma cache directory is the server uid's home (`/root` in the
   image, not writable by the tool user); with tool isolation `unavailable` or `disabled` tools share that uid, so the
   Sigma compiler must then stay unconfigured.

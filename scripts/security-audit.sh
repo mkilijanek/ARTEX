@@ -216,12 +216,74 @@ python_manifests=(
   "docker/python-libs/requirements.txt|optional|the Python libraries of the panel and worker images (issue 574)"
 )
 
-# Releases that no advisory database lists as vulnerable but that are not a fix: package|version|why. A pin of one is
-# a finding. diskcache 5.6.4 is 5.6.3 with a new version number (the advisory range ends at last_affected 5.6.3), so a
-# bump to it would turn the audit green with the same vulnerable code (owner decision on #556, 2026-12-25).
-not_a_fix=(
-  "diskcache|5.6.4|GHSA-w8v5-vhqr-4h9v not fixed: 5.6.4 is byte-identical to 5.6.3 apart from the version (#556)"
+# Packages pinned to exactly one owner-assessed version: package|version|why. Any other version of the package in a
+# scanned manifest is unreviewed dependency drift and a finding until the owner assesses it, whatever the advisory
+# databases say. diskcache: the owner assessed only 5.6.3, for the v0.9.0m exception (owner decisions on #556,
+# 2026-12-26). The advisory range ends at last_affected 5.6.3, so every later release scans clean; 5.6.4 is 5.6.3
+# with a new version number and is not remediation.
+exact_only=(
+  "diskcache|5.6.3|unreviewed dependency drift: only diskcache 5.6.3 is owner-assessed (GHSA-w8v5-vhqr-4h9v, #556); any other version fails closed until the owner assesses it"
 )
+
+# Writes to $3 one finding row per requirement of an exact_only package that does not pin exactly its version. The
+# manifest is read as pip reads it (continuation lines joined, comments dropped). --hash options, extras and
+# environment markers do not change the version and are ignored. The only accepted specifier is a single == naming
+# the version (PEP 440: trailing .0 components are equal, 5.6.3.0 is 5.6.3) or === naming it. Unpinned, ranges, ~=,
+# !=, wildcards, compound specifiers, direct references, local, pre, post and dev versions are findings. The versions
+# osv-scanner resolved from the manifest (its report) are checked too; a resolved lock is authoritative. An include
+# (-r, -c) is a scanner error: what it would bring in is not checked.
+exact_only_rows() {
+  local req=$1 report=$2 out=$3
+  python3 -I - "$req" "$report" "${exact_only[@]}" >"$out" 2>"$work/exact.err" <<'PY' ||
+import json, re, sys
+req, report, rules = sys.argv[1], sys.argv[2], [r.split("|", 2) for r in sys.argv[3:]]
+norm = lambda n: re.sub(r"[-_.]+", "-", n).lower()
+name_re = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", re.A)
+lines, buf = [], ""
+with open(req, encoding="utf-8") as f:
+    for raw in f.read().splitlines():
+        if raw.endswith("\\"):
+            buf += raw[:-1] + " "
+            continue
+        lines.append(buf + raw)
+        buf = ""
+if buf:
+    lines.append(buf)
+rows = []
+def row(pkg, shown, why):
+    shown = re.sub(r"[|`\s]+", " ", shown).strip()[:80] or "(no version)"
+    rows.append(f"| {pkg} {shown} | {why} | ? | none |")
+for line in lines:
+    s = re.sub(r"(^|\s)#.*", "", line).strip()
+    if re.match(r"(-r|-c|--requirement|--constraint)(\s|=|$)", s):
+        sys.exit(f"{req} includes another file ({s.split()[0]}), which this check does not read")
+    m = name_re.match(s)
+    if not m:
+        continue
+    for pkg, ver, why in rules:
+        if norm(m.group(0)) != norm(pkg):
+            continue
+        spec = re.sub(r"(^|\s)--hash[=\s]\S+", " ", s[m.end():]).strip()
+        spec = re.sub(r"^\[[^\]]*\]\s*", "", spec.split(";", 1)[0].strip())
+        v = re.escape(ver)
+        if not re.fullmatch(rf"==\s*{v}(\.0+)*\s*|===\s*{v}\s*", spec):
+            row(pkg, spec, why)
+with open(report, encoding="utf-8") as f:
+    data = json.load(f)
+for res in data.get("results") or []:
+    for p in res.get("packages") or []:
+        name, got = p["package"]["name"], str(p["package"].get("version", ""))
+        for pkg, ver, why in rules:
+            if norm(name) == norm(pkg) and not re.fullmatch(re.escape(ver) + r"(\.0+)*", got):
+                row(pkg, got + " (resolved)", why)
+for r in dict.fromkeys(rows):
+    print(r)
+PY
+    {
+      cat "$work/exact.err" >&2
+      scanner_error python "exact-version check of $req failed: $(tail -n 1 "$work/exact.err")"
+    }
+}
 
 audit_python() {
   local bin=${OSV_SCANNER:-osv-scanner} status=0 entry req need_it what rc
@@ -393,16 +455,23 @@ python_manifest() {
   # An empty or non-report output (jq prints nothing and exits 0 on an empty file) is a scanner error.
   jq -e 'type == "object" and (.results | type == "array")' "$work/py.json" >/dev/null 2>&1 ||
     scanner_error python "osv-scanner output for $req is not a report"
+  # Before the package count: osv-scanner drops an unpinned or unresolvable requirement, and version drift must be
+  # reported as the finding it is, not only as a count mismatch.
+  exact_only_rows "$req" "$work/py.json" "$work/exact.rows"
   local pinned scanned
   pinned=$(grep -c -E '^[A-Za-z0-9_.-]+==' "$req") || scanner_error python "$req pins no package"
   scanned=$(jq '[.results[]?.packages[]?] | length' "$work/py.json") ||
     scanner_error python "osv-scanner output for $req is not a report"
-  [ "$scanned" -eq "$pinned" ] || scanner_error python "scanned $scanned packages, $req pins $pinned"
+  if [ "$scanned" -ne "$pinned" ]; then
+    # With version drift the run fails anyway (its rows below); without it a mismatch is a scanner error.
+    [ -s "$work/exact.rows" ] || scanner_error python "scanned $scanned packages, $req pins $pinned"
+    say "Scanned $scanned packages, $req pins $pinned: not conclusive because of the version drift reported below."
+  fi
   say "$scanned pinned packages scanned (runtime: $what)."
   if [ -f "$cfg" ] && [ -s "$work/exc" ]; then
     say "Owner-approved exceptions in $cfg (listed, not hidden):"
     awk -F'|' '$1 == "live" && $5 == "pending" {
-        printf "- %s: applied as **PENDING** for release %s (its tag does not exist yet), until %s. Before %s is tagged it must pass a candidate run on the exact commit (release_candidate=%s, candidate_sha); release.yml checks it again.\n", $2, $4, $3, $4, $4 }
+        printf "- %s: applied as **PENDING** for release %s (its tag does not exist yet), until %s. PENDING is not release authorization: before %s is tagged it must pass a candidate run on the exact commit (release_candidate=%s, candidate_sha); release.yml checks it again.\n", $2, $4, $3, $4, $4 }
       $1 == "live" && $5 == "candidate" { printf "- %s: applied for release candidate %s on this exact commit, until %s\n", $2, $4, $3 }
       $1 == "live" && $5 != "pending" && $5 != "candidate" { printf "- %s: applied, until %s or the first release after %s\n", $2, $3, $4 }
       $1 == "lapsed" { printf "- **EXCEPTION LAPSED** %s: %s. Not applied; it needs a new owner decision.\n", $2, $3 }' \
@@ -419,15 +488,8 @@ python_manifest() {
     | .[] | "| \(.pkg) | \(.ids) | \(.sev) | \(.fixed) |"' "$work/py.json" >"$work/py.rows" ||
     scanner_error python "osv-scanner output for $req could not be read"
   [ -s "$work/py.rows" ] || [ "$rc" -eq 0 ] || scanner_error python "osv-scanner exited 1 on $req but listed no vulnerability"
-  # Versions the advisory databases report clean although they are not a fix count as findings (not_a_fix). Any pin
-  # that selects that version counts: == or === and, as in PEP 440, trailing zero components (5.6.4.0 is 5.6.4).
-  local pkg ver note
-  for entry in "${not_a_fix[@]}"; do
-    IFS='|' read -r pkg ver note <<<"$entry"
-    if grep -q -i -E "^${pkg}[[:space:]]*={2,3}[[:space:]]*${ver//./\\.}(\.0+)*([^0-9.]|$)" "$req"; then
-      printf '| %s %s | %s | ? | none |\n' "$pkg" "$ver" "$note" >>"$work/py.rows"
-    fi
-  done
+  # Version drift of an exact_only package is a finding even when the advisory databases list nothing for it.
+  cat "$work/exact.rows" >>"$work/py.rows"
   local n
   n=$(wc -l <"$work/py.rows")
   if [ "$n" -eq 0 ]; then
