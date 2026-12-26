@@ -28,6 +28,9 @@ All notable changes to this project are documented in this file. The format is b
   summary says that it is not release authorization. `docs/RELEASE-SIGNING.md`: the pre-tag candidate run on the
   exact SHA is required, its run URL and SHA are recorded in the release checklist (#559), the release-time audit in
   `release.yml` stays mandatory, and automated verification of the earlier run is deferred until after v0.9.0m.
+- A malformed `release_candidate` or `candidate_sha` is echoed only sanitized (at most 80 characters, anything but
+  letters, digits, `.`, `_` and `-` as `?`), and every scanner error's `::error::` data is escaped (`%`, CR, LF), so a
+  dispatch input cannot inject a workflow command into the log.
 - `docs/detection-validation.md`: the compiler's pySigma cache directory is the server uid's home (`/root` in the
   image, not writable by the tool user); with tool isolation `unavailable` or `disabled` tools share that uid, so the
   Sigma compiler is configured only while tool isolation is `enforced` (owner decision of 2026-12-26; #677 enforces

@@ -29,10 +29,21 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 say() { printf '%s\n' "$@" | tee -a "$summary"; }
+# A scanner error goes to the summary on one line and to the log as one workflow command, its data escaped as
+# GitHub requires (%, CR, LF), so no value in it can start another workflow command.
 scanner_error() {
-  say "**SCANNER ERROR** ($1): $2. This is not a clean result."
-  echo "::error::$1: $2"
+  local msg="$1: $2"
+  say "**SCANNER ERROR** ($1): ${2//[$'\r\n']/ }. This is not a clean result."
+  msg=${msg//%/%25}
+  msg=${msg//$'\r'/%0D}
+  printf '::error::%s\n' "${msg//$'\n'/%0A}"
   exit 2
+}
+# shown prints an untrusted value (a dispatch input) for a message: at most 80 characters, anything but letters,
+# digits, '.', '_' and '-' replaced by '?'. A malformed release_candidate or candidate_sha is echoed only this way.
+shown() {
+  local v=${1:0:80}
+  printf '%s' "${v//[^A-Za-z0-9._-]/?}"
 }
 need() { command -v "$1" >/dev/null 2>&1 || scanner_error "$2" "$1 not found"; }
 
@@ -42,14 +53,14 @@ need() { command -v "$1" >/dev/null 2>&1 || scanner_error "$2" "$1 not found"; }
 check_candidate_commit() {
   local mode=$1 sha=${ARTEX_AUDIT_CANDIDATE_SHA:-} cand=${ARTEX_AUDIT_CANDIDATE:-} head
   [ -z "$cand" ] || [[ "$cand" =~ ^v[0-9]+\.[0-9]+\.[0-9]+m$ ]] ||
-    scanner_error "$mode" "release candidate '$cand' is not vMAJOR.MINOR.PATCHm"
+    scanner_error "$mode" "release candidate '$(shown "$cand")' is not vMAJOR.MINOR.PATCHm"
   if [ -z "$sha" ]; then
     [ -z "$cand" ] || [ "${ARTEX_AUDIT_REQUIRE_CANDIDATE_SHA:-}" != 1 ] ||
       scanner_error "$mode" "release candidate $cand needs the exact candidate commit (candidate_sha, 40 hex digits)"
     return 0
   fi
   [ -n "$cand" ] || scanner_error "$mode" "candidate_sha is set without release_candidate"
-  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || scanner_error "$mode" "candidate_sha '$sha' is not a full 40-digit commit SHA"
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || scanner_error "$mode" "candidate_sha '$(shown "$sha")' is not a full 40-digit commit SHA"
   head=$(git rev-parse HEAD 2>/dev/null) || scanner_error "$mode" "not a git checkout: the candidate commit cannot be checked"
   [ "$head" = "$sha" ] ||
     scanner_error "$mode" "the audited commit is $head, not the candidate $sha: dispatch on a ref that points at the candidate"
@@ -333,7 +344,7 @@ check_exceptions() {
   today=${ARTEX_AUDIT_TODAY:-$(date -u +%F)}
   if [ -n "$cand" ]; then
     [[ "$cand" =~ ^v[0-9]+\.[0-9]+\.[0-9]+m$ ]] ||
-      scanner_error python "release candidate '$cand' is not vMAJOR.MINOR.PATCHm"
+      scanner_error python "release candidate '$(shown "$cand")' is not vMAJOR.MINOR.PATCHm"
     if git rev-parse -q --verify "refs/tags/$cand" >/dev/null; then
       [ "$(git rev-parse "refs/tags/$cand^{commit}")" = "$(git rev-parse HEAD)" ] ||
         scanner_error python "release candidate tag $cand exists and does not point to the audited commit"
