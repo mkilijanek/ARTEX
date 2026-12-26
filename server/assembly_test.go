@@ -40,7 +40,14 @@ func TestAssembleVisibleSkill(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer pg.Close()
+	// t.Cleanup, not defer: the cleanups below use pg and run after the function returns, so
+	// the pool must close after them. A deferred Close made them fail on a closed pool and leak
+	// their rows into later tests (#630).
+	t.Cleanup(func() {
+		if err := pg.Close(); err != nil {
+			t.Errorf("cleanup: Close: %v", err)
+		}
+	})
 
 	// Filesystem skill fixture: <skillDir>/t-assemble/SKILL.md. The directory name
 	// (t-assemble) is the visibility key matched against AgentSkillNames.
@@ -68,7 +75,11 @@ func TestAssembleVisibleSkill(t *testing.T) {
 	if err := pg.SetAgentSkillVisibility(ag.ID, nil); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = pg.SetAgentSkillVisibility(ag.ID, orig) })
+	t.Cleanup(func() {
+		if err := pg.SetAgentSkillVisibility(ag.ID, orig); err != nil {
+			t.Errorf("cleanup: SetAgentSkillVisibility: %v", err)
+		}
+	})
 
 	// before: skill not visible → no Skill meta-tool
 	extra, _, cleanup := agent.ToolAugment()(context.Background(), "planner")
@@ -81,7 +92,11 @@ func TestAssembleVisibleSkill(t *testing.T) {
 	if err := pg.ToggleSkillVisibility(ag.ID, skillName, true); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = pg.ToggleSkillVisibility(ag.ID, skillName, false) })
+	t.Cleanup(func() {
+		if err := pg.ToggleSkillVisibility(ag.ID, skillName, false); err != nil {
+			t.Errorf("cleanup: ToggleSkillVisibility: %v", err)
+		}
+	})
 
 	// after: the Skill meta-tool is packed in
 	extra, _, cleanup = agent.ToolAugment()(context.Background(), "planner")
@@ -137,7 +152,14 @@ func TestSkillLoadFailureLeavesNoMCPToolGlobal(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer pg.Close()
+	// t.Cleanup, not defer: the cleanups below use pg and run after the function returns, so
+	// the pool must close after them. A deferred Close made them fail on a closed pool and leak
+	// their rows into later tests (#630).
+	t.Cleanup(func() {
+		if err := pg.Close(); err != nil {
+			t.Errorf("cleanup: Close: %v", err)
+		}
+	})
 
 	iso, _ := activateEnforcedTree(t)
 	oldConnect := assemblyConnectMCP
@@ -158,7 +180,11 @@ func TestSkillLoadFailureLeavesNoMCPToolGlobal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = pg.DeleteMCP(id) })
+	t.Cleanup(func() {
+		if err := pg.DeleteMCP(id); err != nil {
+			t.Errorf("cleanup: DeleteMCP: %v", err)
+		}
+	})
 	if err := pg.SetAgentVisibilityKind(ag.ID, "mcp", []int64{id}); err != nil {
 		t.Fatal(err)
 	}
