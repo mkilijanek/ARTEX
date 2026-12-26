@@ -24,6 +24,24 @@ All notable changes to this project are documented in this file. The format is b
   in `closed_ports`, with no certificate change to an empty value. ADR 0022 section 2.4 records this narrow TLS-only
   exception.
 
+### Changed: a killed instance no longer holds the schema lock until its migration statement ends (Refs #393)
+
+- At startup, the dedicated migration connection (the session that holds the schema advisory lock) now sets
+  `client_connection_check_interval = 200ms` for its own session, before it takes the lock. If the ARTEX process
+  dies in the middle of a migration statement (SIGKILL, OOM kill, crash), PostgreSQL notices the closed connection
+  within about 200 ms, aborts the statement and rolls the migration back. The schema lock is then free, so a restart
+  no longer waits silently for a lock wait or a long data statement to end.
+- Scope:
+  - Only that session. The value is reset before the connection goes back to the pool, or the connection is
+    discarded if the reset fails.
+  - No server, database or role setting is changed.
+  - Migration atomicity is unchanged.
+- A smaller non-zero value already set by the server, database, role or connection string is kept, and logged.
+- The setting is best effort and never fails a start. A server without the parameter (PostgreSQL before 14) or one
+  that rejects it (a platform without `POLLRDHUP`) is logged as `[migrate] client_connection_check_interval: ...`.
+  The start then goes on as before.
+- The check detects a closed connection. It does not detect a silent network partition, which needs TCP keepalive.
+
 ### Security: a host delete on Windows no longer selects a store directory through a path alias (Refs #558)
 
 - Host deletes map each host to a legacy directory under `<data>/traffic` and move it away:

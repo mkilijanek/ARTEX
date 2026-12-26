@@ -68,7 +68,7 @@ func withSchemaMigrationLock(ctx context.Context, sqlDB *sql.DB, action func(*sq
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer withMigrationConnCheck(ctx, conn)() // client check (best effort), then reset and Close: migrate_conncheck.go
 	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, schemaMigrationLockKey); err != nil {
 		return fmt.Errorf("advisory lock: %w", err)
 	}
