@@ -28,7 +28,9 @@ import (
 //	ports[].service                                 service (observed) of the endpoint, else service_hint (inferred)
 //	tls.fingerprint, tls.not_after, tls.protocols,  tls of the run (ciphers: the suite each accepted version
 //	tls.ciphers                                     negotiated, a fixed vocabulary, #386)
-//	http.status                                     http of the run
+//	http.status                                     final_status of the run's http (the final same-host hop); without it,
+//	                                                status when redirect_count is 0, else not retained (D1, #386)
+//	http.requested_status                           status of the run's http (the response to the requested URL)
 //	first_seen                                      the earliest observed_at of the run for the asset: the start of the
 //	                                                presence epoch when it is new to the baseline (Diff keeps the
 //	                                                baseline's otherwise); for an imported legacy run the asset row's
@@ -42,17 +44,20 @@ import (
 //
 // assets.json is asm.Diff(baseline, current).Assets; the projection is the durable counterpart of current only, so
 // first_seen, last_seen, missed_runs and the carry-over of baseline entries are stamped by Diff whichever input it gets.
-// What a switched producer would still lack (asmProjectionBlockers and asmProjectionAccepted in
-// asm_legacy_import_test.go, with the classification of each, #386). The blocker: an owned IP literal (no observation
-// records an IP literal before its first open port, and membership of the owned space alone is not evidence). Decided
-// (ADR 0022 section 2.4, "C7 bounds and non-retained values"): candidates (stored at finalize as unverified metadata),
+// The producer (#386): asmFinalize writes assets.json and changes.json as Diff over this projection, read in the
+// finalize transaction (asmProjectRunTx); asmRecoverInterrupted (asm_salvage.go) writes a recovered run's the same way
+// from the pool. What the projection gives up against the former buffer producer (asmProjectionAccepted in
+// asm_legacy_import_test.go, with the classification of each; asmProjectionBlockers stays empty). Decided (ADR 0022
+// section 2.4, "C7 bounds and non-retained values"): candidates (stored at finalize as unverified metadata),
 // ports[].version and tls.issuer (not retained, marked not_retained, which Diff reads as unknown), and first_seen (the
-// presence epoch, as the buffer has it). Accepted (c) omissions, which no consumer decides anything from:
-// tls.subject, tls.sans, http.title, http.server, http.headers, http.redirects, and the protocols and suites of a cut
-// TLS sweep. So asmFinalize keeps writing assets.json from asm.Diff over the buffer, unchanged. The parity test (Diff
-// over the buffer against Diff over the projection, assets and changes) fails when a difference appears that is in
-// neither list or a listed one disappears, so the lists stay the exact condition of a switch.
-// asmRecoverInterrupted (asm_salvage.go) already writes a recovered run's assets.json as Diff over this projection.
+// presence epoch, as the buffer has it). Decided by the owner on #386 of 2026-12-23 ("C7 listed record for an owned IP
+// literal"): an owned IP literal has no row before its first stored observation and is no asset of the projection until
+// then; the run's listing of it is read back from asm_listed_addresses into asmProjection.Listed, and the buffer applies
+// the same rule (asm.SplitListed, asm_listed.go: the live view and a failed run's salvage). Accepted (c) omissions,
+// which no consumer decides anything from: tls.subject, tls.sans, http.title, http.server, http.headers,
+// http.redirects, and the protocols and suites of a cut TLS sweep. The parity test (Diff over the buffer against Diff
+// over the projection, assets and changes) stays as the regression of the switch: it fails when a difference appears
+// that is not accepted, or an accepted one disappears.
 //
 // Observed and inferred stay apart: assets.json has one service field, so the projection reports in Inferred every
 // value it filled from an inferred observation (service_hint), and never lets an inferred value replace an observed one.
@@ -80,8 +85,9 @@ import (
 // A run with one source never has a conflict, so its assets.json is byte-identical to the output before #561
 // (conflicts is omitted while empty). The marker is additive (ADR 0022 C7): a consumer that ignores it keeps working,
 // and the marker itself is the evidence of the disagreement. asm.ParseSnapshot knows the field; a binary from before
-// #561 would refuse a file that carries it, but only a recovered run (partial, never a baseline) writes assets.json
-// from this projection.
+// #561 would refuse a file that carries it. Since the producer switch (#386) a complete run, a baseline, can carry it
+// (and not_retained): a downgrade past the switch reads such a baseline as unreadable, and nothing resets it; the way
+// back is the pre-upgrade backup (docs/schema-upgrade.md, "Going back below the producer switch").
 
 // asmFieldClass is the class of a field the projection fills (#561).
 type asmFieldClass string
@@ -160,8 +166,10 @@ var asmProjectionFields = map[string]asmProjectedField{
 	// #561: Diff compares fingerprint, issuer and not_after only; TLS findings come from the inspection's own output).
 	"tls.protocols": {class: asmFieldDescriptive, merge: asmMergeNewest},
 	"tls.ciphers":   {class: asmFieldDescriptive, merge: asmMergeNewest},
-	// http.status: display-only; no Diff rule, finding or view decides anything from it.
-	"http.status": {class: asmFieldDescriptive, merge: asmMergeNewest},
+	// http.status (the final same-host hop) and http.requested_status (the requested URL's response): display-only; no
+	// Diff rule, finding or view decides anything from them (owner decision D1 on #386, asmProjectHTTP).
+	"http.status":           {class: asmFieldDescriptive, merge: asmMergeNewest},
+	"http.requested_status": {class: asmFieldDescriptive, merge: asmMergeNewest},
 	// conflicts is the marker of this table's asmMergeConflict fields.
 	"conflicts": {class: asmFieldLifecycle, merge: asmMergeMarker},
 	// not_retained marks the fields the model never holds (ports[].version, tls.issuer): Diff reports no change of a
@@ -177,6 +185,17 @@ type asmProjection struct {
 	// CandidatesUnknown: a baseline candidate may be missing from the run's stored candidates without being absent
 	// (asmCandidatesUnknown); a diff over this projection passes it as asm.DiffOptions.CandidatesUnknown.
 	CandidatesUnknown bool
+	// Listed are the keys of the owned IP literals the run listed (asm_listed_addresses) that the projection has no asset
+	// for: listed without a qualifying observation. A diff over this projection passes them as asm.DiffOptions.Listed,
+	// as asmFinalize does for the buffer (asm_listed.go). They are never an asset of the projection.
+	Listed []string
+	// TruncatedIPs are the keys of the assets whose ips a stored dns_a or dns_aaaa observation holds truncated (its
+	// omitted field, owner decision D3-a on #386), sorted. A diff over this projection passes them as
+	// asm.DiffOptions.TruncatedIPs, at finalize and at recovery: an omitted address is not absent.
+	TruncatedIPs []string
+	// open are the endpoints of owned assets the run stored a port_open for: what a finalize checks against the run's
+	// last scan of each address (asmRunBuf.divergedLocked, review B1).
+	open []asmOpenEndpoint
 }
 
 // asmProjectAssets is the assets.json view of what run runID of schedule scheduleID observed, from the durable model.
@@ -189,16 +208,54 @@ func (s *Server) asmProjectAssets(ctx context.Context, scheduleID, runID int64) 
 }
 
 func (s *Server) asmProjectRun(ctx context.Context, scheduleID, runID int64) (asmProjection, error) {
-	obs, err := s.m.pg.ListASMRunObservations(ctx, scheduleID, runID)
+	pg := s.m.pg
+	return asmProjectFrom(asmProjectionReader{
+		observations: func() ([]db.ASMRunObservation, error) { return pg.ListASMRunObservations(ctx, scheduleID, runID) },
+		candidates: func() ([]db.ASMRunCandidate, *db.ASMCandidateNotice, error) {
+			return pg.ListASMRunCandidates(ctx, scheduleID, runID)
+		},
+		listed: func() ([]db.ASMRunListed, error) { return pg.ListASMRunListed(ctx, scheduleID, runID) },
+	})
+}
+
+// asmProjectRunTx is the projection of the run locked by t, read in t: the producer of assets.json at finalize
+// (asmFinalize). It reads the candidates and the listing t stored before it commits, and the observations as one
+// consistent cut (db.ASMRunTx.RunObservations). rt.projectTx replaces it in tests.
+func (s *Server) asmProjectRunTx(t *db.ASMRunTx) (asmProjection, error) {
+	if f := s.asmRT().projectTx; f != nil {
+		return f(t)
+	}
+	return asmProjectFrom(asmProjectionReader{observations: t.RunObservations, candidates: t.RunCandidates, listed: t.RunListed})
+}
+
+// asmProjectTxReader builds the projection of the run a finalize transaction holds; nil in the runtime means
+// asmProjectRunTx's own read.
+type asmProjectTxReader func(*db.ASMRunTx) (asmProjection, error)
+
+// asmProjectionReader reads the durable rows of one run: on the pool (asmProjectRun) or in the run's transaction
+// (asmProjectRunTx).
+type asmProjectionReader struct {
+	observations func() ([]db.ASMRunObservation, error)
+	candidates   func() ([]db.ASMRunCandidate, *db.ASMCandidateNotice, error)
+	listed       func() ([]db.ASMRunListed, error)
+}
+
+func asmProjectFrom(r asmProjectionReader) (asmProjection, error) {
+	obs, err := r.observations()
 	if err != nil {
 		return asmProjection{}, err
 	}
-	cands, notice, err := s.m.pg.ListASMRunCandidates(ctx, scheduleID, runID)
+	cands, notice, err := r.candidates()
+	if err != nil {
+		return asmProjection{}, err
+	}
+	listed, err := r.listed()
 	if err != nil {
 		return asmProjection{}, err
 	}
 	p := asmProject(obs, cands...)
 	p.CandidatesUnknown = asmCandidatesUnknown(notice)
+	p.Listed = asmProjectedListed(listed, p.Assets)
 	return p, nil
 }
 
@@ -207,8 +264,8 @@ func (s *Server) asmProjectRun(ctx context.Context, scheduleID, runID int64) (as
 // unreadable baseline), when the record was refused, when some candidates were unstorable (one of them can be a
 // baseline reference), or when the record was truncated by the per-run cap. A truncated record kept every baseline
 // reference (asm.SelectCandidates selects them first or refuses), but the owner decided (Q-A on #386, 2026-12-23) that
-// a candidate's absence from a truncated set must not, on its own, count a miss; asmFinalize applies the same rule to
-// the buffer (asmCandidatesTruncated).
+// a candidate's absence from a truncated set must not, on its own, count a miss. asmFinalize diffs its projection with
+// this value, read from the notice it has just stored.
 func asmCandidatesUnknown(n *db.ASMCandidateNotice) bool {
 	return n == nil || n.Refused || n.Unstorable > 0 || n.Truncated > 0
 }
@@ -260,13 +317,29 @@ func asmProject(obs []db.ASMRunObservation, cands ...db.ASMRunCandidate) asmProj
 		// runFirst is the earliest observed_at of the run; imported is true while every observation is a legacy import.
 		runFirst time.Time
 		imported bool
+		// truncated: a dns_a or dns_aaaa observation left addresses out (its omitted field, owner decision D3-a on #386).
+		truncated bool
+		// httpFinalUnknown: the projected http observation followed a redirect and holds no final_status (an observation
+		// written before owner decision D1 on #386): its http.status is not retained, never the root's.
+		httpFinalUnknown bool
 	}
 	newer := func(at time.Time, key, src string, curAt time.Time, curKey, curSrc string) bool {
 		return at.After(curAt) || (at.Equal(curAt) && (curKey == "" || key < curKey || (key == curKey && src < curSrc)))
 	}
 	byHost := map[string]*assetAcc{}
 	var order []string
+	// cutOnly: hosts with a dns_a or dns_aaaa observation whose every address was left out (an empty addrs with omitted,
+	// owner decision D3-a.2). Such an observation makes nothing present: it only names an asset that other observations
+	// make present as truncated.
+	cutOnly := map[string]bool{}
+	var open []asmOpenEndpoint
 	for _, o := range obs {
+		if (o.Kind == "dns_a" || o.Kind == "dns_aaaa") && len(asmFieldStrings(o.Fields["addrs"])) == 0 {
+			if asmFieldPositive(o.Fields["omitted"]) {
+				cutOnly[o.Host] = true
+			}
+			continue
+		}
 		acc := byHost[o.Host]
 		if acc == nil {
 			acc = &assetAcc{a: asm.Asset{Host: o.Host, Ownership: o.Ownership, ThirdParty: o.ThirdParty,
@@ -319,8 +392,12 @@ func asmProject(obs []db.ASMRunObservation, cands ...db.ASMRunCandidate) asmProj
 				acc.v6 = asmAppendUnique(acc.v6, vals...)
 			}
 			candidate(asmConflictSubject{field: "ips", subject: o.Kind}, asmCanonicalSet(vals))
+			acc.truncated = acc.truncated || asmFieldPositive(o.Fields["omitted"])
 		case "port_open":
 			pk().hasPortOp = true
+			if o.Ownership == asm.OwnershipOwned && o.IP.IsValid() {
+				open = append(open, asmOpenEndpoint{asset: o.Host, ip: o.IP, port: o.Port, proto: asmPortProto(asm.Port{Proto: o.Transport})})
+			}
 		case "service", "service_hint":
 			p := pk()
 			name, _ := o.Fields["name"].(string)
@@ -363,11 +440,12 @@ func asmProject(obs []db.ASMRunObservation, cands ...db.ASMRunCandidate) asmProj
 			if !newer(o.ObservedAt, o.EndpointKey, o.Source, acc.httpAt, acc.httpK, acc.httpS) {
 				continue
 			}
-			st, _ := o.Fields["status"].(float64)
-			acc.a.HTTP, acc.httpAt, acc.httpK, acc.httpS = &asm.HTTPInfo{Status: int(st)}, o.ObservedAt, o.EndpointKey, o.Source
+			h, finalKnown := asmProjectHTTP(o.Fields)
+			acc.a.HTTP, acc.httpAt, acc.httpK, acc.httpS = h, o.ObservedAt, o.EndpointKey, o.Source
+			acc.httpFinalUnknown = !finalKnown
 		}
 	}
-	var out asmProjection
+	out := asmProjection{open: open}
 	for _, h := range order {
 		acc := byHost[h]
 		acc.a.IPs = append(append([]string{}, acc.v4...), acc.v6...)
@@ -428,10 +506,16 @@ func asmProject(obs []db.ASMRunObservation, cands ...db.ASMRunCandidate) asmProj
 		if len(acc.a.Ports) > 0 {
 			acc.a.NotRetained = append(acc.a.NotRetained, asm.NotRetainedVersion)
 		}
+		if acc.a.HTTP != nil && acc.httpFinalUnknown {
+			acc.a.NotRetained = append(acc.a.NotRetained, asm.NotRetainedHTTPStatus)
+		}
 		if acc.a.TLS != nil {
 			acc.a.NotRetained = append(acc.a.NotRetained, asm.NotRetainedIssuer)
 		}
 		out.Assets = append(out.Assets, acc.a)
+		if acc.truncated || cutOnly[h] {
+			out.TruncatedIPs = append(out.TruncatedIPs, acc.a.Key())
+		}
 	}
 	for _, c := range cands {
 		if _, ok := byHost[c.Host]; ok {
@@ -445,6 +529,7 @@ func asmProject(obs []db.ASMRunObservation, cands ...db.ASMRunCandidate) asmProj
 			ExternalHosting: c.ExternalHosting, FirstSeen: c.ObservedAt, LastSeen: c.ObservedAt})
 	}
 	slices.SortStableFunc(out.Assets, func(a, b asm.Asset) int { return strings.Compare(a.Key(), b.Key()) })
+	slices.Sort(out.TruncatedIPs)
 	return out
 }
 
@@ -565,4 +650,37 @@ func asmAppendUnique(dst []string, vals ...string) []string {
 		}
 	}
 	return dst
+}
+
+// asmFieldPositive reports whether a stored integer field is above zero: a number as the database reads it back (float64)
+// or as a writer set it (int, int64).
+func asmFieldPositive(v any) bool {
+	switch x := v.(type) {
+	case float64:
+		return x > 0
+	case int:
+		return x > 0
+	case int64:
+		return x > 0
+	}
+	return false
+}
+
+// asmProjectHTTP is the http of an http observation's fields (owner decision D1 on #386, 2026-12-25): status is the
+// final same-host hop (final_status; the meaning of the released assets.json), requested_status the response to the
+// requested URL (status). An observation without final_status (every one written before D1) holds the final status only
+// when it followed no redirect (redirect_count 0: the root is the final hop); otherwise the final status is unknown
+// (finalKnown false: the caller marks http.status not retained) and is never taken from the root.
+func asmProjectHTTP(f map[string]any) (h *asm.HTTPInfo, finalKnown bool) {
+	root, _ := f["status"].(float64)
+	h = &asm.HTTPInfo{RequestedStatus: int(root)}
+	switch final, ok := f["final_status"].(float64); {
+	case ok:
+		h.Status = int(final)
+	case !asmFieldPositive(f["redirect_count"]):
+		h.Status = int(root)
+	default:
+		return h, false
+	}
+	return h, true
 }

@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
@@ -53,19 +54,92 @@ type credLab struct {
 	hits  []credHit
 	conns atomic.Int64
 	port  string
+
+	// settledConns bookkeeping, under acceptedMu: while a settle is running, remote
+	// addresses of connections handed to the server, and sentinel addresses Accept
+	// swallows instead.
+	acceptedMu sync.Mutex
+	settling   int
+	accepted   map[string]bool
+	sentinels  map[string]chan struct{}
 }
 
 type credCountingListener struct {
 	net.Listener
-	n *atomic.Int64
+	lab *credLab
 }
 
+// Accept counts every connection except settledConns' sentinel, which it closes.
 func (l credCountingListener) Accept() (net.Conn, error) {
-	c, err := l.Listener.Accept()
-	if err == nil {
-		l.n.Add(1)
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return c, err
+		}
+		key := c.RemoteAddr().String()
+		l.lab.acceptedMu.Lock()
+		done, sentinel := l.lab.sentinels[key]
+		if sentinel {
+			delete(l.lab.sentinels, key)
+		} else {
+			if l.lab.settling > 0 {
+				l.lab.accepted[key] = true
+			}
+			l.lab.conns.Add(1)
+		}
+		l.lab.acceptedMu.Unlock()
+		if !sentinel {
+			return c, nil
+		}
+		_ = c.Close()
+		close(done)
 	}
-	return c, err
+}
+
+// settledConns returns the number of accepted connections once every connection that
+// completed its handshake before the call has been counted (the client's dial can return
+// before the lab's Accept does). It dials a sentinel and waits, bounded, until the single
+// Accept loop has taken it from the kernel's in-order queue. The sentinel is not counted.
+func (l *credLab) settledConns(t *testing.T) int64 {
+	t.Helper()
+	// Only addresses accepted from here on can be the sentinel's: no stale entry from an
+	// earlier connection on a reused port.
+	l.acceptedMu.Lock()
+	l.settling++
+	l.accepted = map[string]bool{}
+	l.acceptedMu.Unlock()
+	defer func() {
+		l.acceptedMu.Lock()
+		l.settling--
+		l.acceptedMu.Unlock()
+	}()
+	c, err := net.Dial("tcp", l.srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("lab sentinel dial: %v", err)
+	}
+	defer c.Close()
+	key := c.LocalAddr().String()
+	l.acceptedMu.Lock()
+	if l.accepted[key] {
+		// Accept already took the sentinel as an ordinary connection: uncount it.
+		delete(l.accepted, key)
+		n := l.conns.Add(-1)
+		l.acceptedMu.Unlock()
+		return n
+	}
+	done := make(chan struct{})
+	if l.sentinels == nil {
+		l.sentinels = map[string]chan struct{}{}
+	}
+	l.sentinels[key] = done
+	l.acceptedMu.Unlock()
+	select {
+	case <-done:
+		return l.conns.Load()
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the lab did not accept the sentinel connection within 5s")
+		return 0
+	}
 }
 
 func newCredLab(t *testing.T, addr string, useTLS bool) *credLab {
@@ -112,7 +186,7 @@ func newCredLabOn(t *testing.T, ln net.Listener, useTLS bool) *credLab {
 	t.Helper()
 	lab := &credLab{}
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(lab.serve))
-	srv.Listener = credCountingListener{ln, &lab.conns}
+	srv.Listener = credCountingListener{Listener: ln, lab: lab}
 	if useTLS {
 		srv.StartTLS()
 	} else {
@@ -556,7 +630,7 @@ func TestCustomHTTPInitialURLPolicy(t *testing.T) {
 		if hits := pinned.Hits(); len(hits) != 1 {
 			t.Fatalf("checked ip 127.0.0.2 received %d requests, want 1", len(hits))
 		}
-		if n := trap.conns.Load(); n != 0 {
+		if n := trap.settledConns(t); n != 0 {
 			t.Fatalf("the dial went to the re-resolved address: %d connections on the trap, want 0", n)
 		}
 	})

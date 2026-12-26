@@ -15,22 +15,24 @@ import (
 	"github.com/mkilijanek/artex/db"
 )
 
-// The four producer-switch blockers of #386, end to end (Refs #386, #393).
+// The four producer-switch blockers of #386, end to end (Refs #386, #393). All are closed and the producer is switched:
+// asmFinalize writes assets.json and changes.json from the durable side below. The rows stay as the regression of the
+// switch.
 //
-// TestASMProjectionParityWithLegacyProducer (asm_legacy_import_test.go) proves the blocker list over hand-built
+// TestASMProjectionParityWithLegacyProducer (asm_legacy_import_test.go) proves the gap lists over hand-built
 // observations (asmObservationsOf). The cases here drive the real tools of one schedule instead, so neither side is
 // written by the test:
-//   - legacy: the run's buffer as the live tools filled it, through asm.Diff, which is what asmFinalize writes as
-//     assets.json and changes.json (asm_run.go, Diff(base, buf.snapshotLocked(), opts));
+//   - legacy: the run's buffer as the live tools filled it, through asm.Diff, which is what asmFinalize wrote as
+//     assets.json and changes.json before the switch (Diff over the buffer's present assets);
 //   - durable: the rows #384 committed for the same calls and the candidates finalize stores (asmWriteCandidates), read
-//     back by asmProjectRun, through the same asm.Diff with the same baseline and options.
+//     back by asmProjectRun, through the same asm.Diff with the same baseline and options: what asmFinalize writes now.
 //
-// The mode is the legacy rule (DiffOptions.CoverageVersion 0), as in the parity test. Three of the four gaps are decided
-// (ADR 0022 section 2.4, "C7 bounds and non-retained values", owner decision of 2026-12-22) and their rows are closed:
-// the case shows the mismatch is gone. The owned IP literal without a port stays a mismatch: membership of the owned
-// space alone is not evidence, and how assets.json represents such a literal after a switch is not decided. A closed
-// row that shows a mismatch again, an open row that no longer shows one, or a difference that is not a listed gap fails
-// the test.
+// The mode is the legacy rule (DiffOptions.CoverageVersion 0), as in the parity test. Every gap is decided and its row
+// is closed: the case shows the mismatch is gone. Three by ADR 0022 section 2.4, "C7 bounds and non-retained values"
+// (owner decision of 2026-12-22); the owned IP literal by the owner decisions on #386 of 2026-12-23 (Q1 to Q5): a
+// literal the run only listed is scope membership, in neither path's assets.json, and a literal is present from its
+// first stored observation on both paths (asm_listed.go). A closed row that shows a mismatch again, an open row that no
+// longer shows one, or a difference that is not a listed gap fails the test.
 //
 // Synthetic data only: example.test, 192.0.2.0/24 and 2001:db8::/32. The owned space is 192.0.2.0/25 and
 // 2001:db8:1::/48, so a candidate (under the seed domain, resolving outside the owned space) stays inside 192.0.2.0/24.
@@ -50,7 +52,7 @@ const (
 
 var asmSwitchGaps = []asmSwitchGap{
 	{asmGapCandidates, asmSwitchClosed, "C7 decision #386 (1): candidates are unverified metadata in their own tables, stored at finalize"},
-	{asmGapIPLiteral, asmSwitchMismatch, "pending C7 decision #386 (2): owned-IP membership alone is not evidence; its assets.json representation is open"},
+	{asmGapIPLiteral, asmSwitchClosed, "C7 decision #386 (2026-12-23, Q1 to Q5): a listed owned IP literal is scope membership only, never a present asset; its presence epoch starts at its first stored observation, on both paths"},
 	{asmGapCandidateCoverageCredit, asmSwitchClosed, "C7 decision #386 (2026-12-23): an ok dns_resolve earns a baseline candidate no coverage credit, it is carried unchanged (a rule gap of Diff on both paths, asmRuleGaps)"},
 	{"ports[].version: banner text", asmSwitchClosed, "C7 decision #386 (3): not retained, marked, read as unknown"},
 	{"tls.issuer", asmSwitchClosed, "C7 decision #386 (3): not retained, marked, read as unknown"},
@@ -75,6 +77,8 @@ func newASMSwitchFixture(t *testing.T) *asmActive {
 }
 
 // asmSwitchSides is both paths of one run for one baseline: Diff over the buffer (legacy) and Diff over the projection.
+// The legacy side is the buffer as asmFinalize diffs it: its present assets (the listed rule) and its listed keys; the
+// durable side passes the listed keys the projection reads back.
 type asmSwitchSides struct {
 	buffer, projected []asm.Asset
 	legacy, durable   asm.Result
@@ -87,13 +91,18 @@ func (a *asmActive) switchSides(ctx context.Context, runID int64, base []asm.Ass
 		a.t.Fatal(err)
 	}
 	cur := buf.snapshot()
+	buf.mu.Lock()
+	present, listed := buf.presentLocked()
+	buf.mu.Unlock()
 	p, err := a.s.asmProjectRun(ctx, a.sched.ID, runID)
 	if err != nil {
 		a.t.Fatal(err)
 	}
 	b := asm.Snapshot{Assets: base}
+	lopts, dopts := opts, opts
+	lopts.Listed, dopts.Listed = asm.ListedKeys(listed), p.Listed
 	return asmSwitchSides{buffer: cur.Assets, projected: p.Assets,
-		legacy: asm.Diff(b, cur, opts), durable: asm.Diff(b, asm.Snapshot{Assets: p.Assets}, opts)}
+		legacy: asm.Diff(b, asm.Snapshot{Assets: present, Findings: cur.Findings}, lopts), durable: asm.Diff(b, asm.Snapshot{Assets: p.Assets}, dopts)}
 }
 
 // gaps classifies every difference of the two sides with the parity test's own classifiers.
@@ -150,6 +159,16 @@ func (a *asmActive) writeCandidates(runID int64, base []asm.Asset) {
 	}
 }
 
+// writeListed stores the run's listing as asmFinalize does (asmWriteListed in the run's transaction).
+func (a *asmActive) writeListed(runID int64) {
+	a.t.Helper()
+	if err := a.s.m.pg.WithASMRun(context.Background(), runID, func(tx *db.ASMRunTx) error {
+		return a.s.asmWriteListed(tx, a.bufferOf(runID))
+	}); err != nil {
+		a.t.Fatal(err)
+	}
+}
+
 func TestASMSwitchGapsCurrentMismatch(t *testing.T) {
 	a := newASMSwitchFixture(t)
 	ctx, pg := context.Background(), a.s.m.pg
@@ -165,6 +184,7 @@ func TestASMSwitchGapsCurrentMismatch(t *testing.T) {
 	a.mustOK(a.ctx, "asm_service_probe", `{"host":"www.example.test","port":443}`)
 	a.mustOK(a.ctx, "asm_tls_inspect", `{"host":"www.example.test"}`)
 	a.writeCandidates(a.run, nil)
+	a.writeListed(a.run)
 	now := a.clock.Now().UTC().Add(time.Minute) // the run's end, Diff's Now
 
 	seen := map[string]bool{}
@@ -198,10 +218,14 @@ func TestASMSwitchGapsCurrentMismatch(t *testing.T) {
 
 	t.Run("owned IP literal without ports", func(t *testing.T) {
 		for _, lit := range []string{"192.0.2.21", "2001:db8:1::21"} {
-			// Legacy: record_asset puts the literal into the buffer with its own address as ips and no ports.
-			l, ok := asmSwitchFind(first.legacy.Assets, lit)
-			if !ok || l.Ownership != asm.OwnershipOwned || !slices.Equal(l.IPs, []string{lit}) || len(l.Ports) != 0 || !slices.Contains(first.legacy.Changes.NewAssets, lit) {
-				t.Errorf("legacy: %s %+v (found %v), new_assets %v", lit, l, ok, first.legacy.Changes.NewAssets)
+			// Both paths (owner decisions on #386 of 2026-12-23, Q1 and Q4): record_asset lists the literal in the buffer,
+			// with its own address as ips and no ports, and that listing is scope membership only: neither assets.json has
+			// it and neither changes.json reports it new.
+			if b, ok := asmSwitchFind(first.buffer, lit); !ok || b.Ownership != asm.OwnershipOwned || !slices.Equal(b.IPs, []string{lit}) || len(b.Ports) != 0 {
+				t.Errorf("buffer: %s %+v (found %v), want the listed literal", lit, b, ok)
+			}
+			if l, ok := asmSwitchFind(first.legacy.Assets, lit); ok || slices.Contains(first.legacy.Changes.NewAssets, lit) {
+				t.Errorf("legacy: assets.json has the listed-only %s %+v, new_assets %v", lit, l, first.legacy.Changes.NewAssets)
 			}
 			// Durable: no resolution observation for a literal and no port_open, so no row and no projected asset:
 			// membership of the owned space alone is not evidence.
@@ -263,32 +287,51 @@ func TestASMSwitchGapsCurrentMismatch(t *testing.T) {
 				t.Errorf("%s: version changes %+v, certificate changes %+v, want none", name, res.Changes.VersionChanges, res.Changes.CertificateChanges)
 			}
 		}
-		// The literals, absent from the projection, are pending removal there and present in legacy; the candidate is
-		// present in both.
+		// Against a baseline that has the literals (seen with a port by an earlier run), the listing of this run is neither
+		// presence nor a miss on either path: both carry the baseline entries unchanged, none is pending or removed; the
+		// candidate is present in both.
+		withLits := slices.Clone(first.legacy.Assets)
 		for _, h := range []string{"192.0.2.21", "2001:db8:1::21"} {
-			if !slices.Contains(r.durable.Changes.PendingRemoval, asm.PendingRemoval{Asset: h, MissedRuns: 1}) || len(r.legacy.Changes.PendingRemoval) != 0 {
-				t.Errorf("%s: pending removal durable %+v legacy %+v", h, r.durable.Changes.PendingRemoval, r.legacy.Changes.PendingRemoval)
+			withLits = append(withLits, asm.Asset{Host: h, IPs: []string{h}, Ownership: asm.OwnershipOwned, Ports: []asm.Port{{Port: 443, Proto: "tcp"}},
+				FirstSeen: t1.Add(-48 * time.Hour), LastSeen: t1.Add(-24 * time.Hour), MissedRuns: 1})
+		}
+		r = a.switchSides(ctx, a.run, withLits, asm.DiffOptions{Complete: true, Now: now.Add(time.Hour)})
+		for _, h := range []string{"192.0.2.21", "2001:db8:1::21"} {
+			want, _ := asmSwitchFind(withLits, h)
+			for name, res := range map[string]asm.Result{"legacy": r.legacy, "durable": r.durable} {
+				got, ok := asmSwitchFind(res.Assets, h)
+				if !ok || !reflect.DeepEqual(got, want) || slices.ContainsFunc(res.Changes.PendingRemoval, func(p asm.PendingRemoval) bool { return p.Asset == h }) ||
+					slices.Contains(res.Changes.RemovedAssets, h) {
+					t.Errorf("%s: the listed %s is %+v (found %v), want the baseline entry unchanged %+v; pending %+v removed %v", name, h, got, ok, want,
+						res.Changes.PendingRemoval, res.Changes.RemovedAssets)
+				}
 			}
 		}
 		if slices.ContainsFunc(r.durable.Changes.PendingRemoval, func(p asm.PendingRemoval) bool { return p.Asset == "cand.example.test" }) {
 			t.Errorf("the candidate is pending removal on the durable path: %+v", r.durable.Changes.PendingRemoval)
 		}
-		asmSwitchCheckRow(t, "run 1 against its own legacy assets.json, complete", r.gaps(), []string{asmGapIPLiteral}, seen)
+		asmSwitchCheckRow(t, "run 1 against a baseline with the literals, complete", r.gaps(), nil, seen)
+		r = a.switchSides(ctx, a.run, first.legacy.Assets, asm.DiffOptions{Complete: true, Now: now.Add(time.Hour)})
+		asmSwitchCheckRow(t, "run 1 against its own legacy assets.json, complete", r.gaps(), nil, seen)
 		r = a.switchSides(ctx, a.run, first.legacy.Assets, asm.DiffOptions{Complete: false, Now: now.Add(time.Hour)})
-		asmSwitchCheckRow(t, "run 1 against its own legacy assets.json, partial", r.gaps(), []string{asmGapIPLiteral}, seen)
+		asmSwitchCheckRow(t, "run 1 against its own legacy assets.json, partial", r.gaps(), nil, seen)
 	})
 
-	// Run 1 with an empty baseline: every asset is new; only the literals differ.
+	// Run 1 with an empty baseline: every present asset is new on both paths; the listed literals are on neither.
 	for _, complete := range []bool{true, false} {
 		r := a.switchSides(ctx, a.run, nil, asm.DiffOptions{Complete: complete, Now: now})
 		asmSwitchCheckRow(t, "run 1, empty baseline, complete="+map[bool]string{true: "true", false: "false"}[complete], r.gaps(),
-			[]string{asmGapIPLiteral}, seen)
+			nil, seen)
 	}
-	// asmFinalize stores the run's candidates itself, once: the record written above for the comparison goes first.
+	// asmFinalize stores the run's candidates and listing itself, once: the records written above for the comparison go
+	// first.
 	if _, err := pg.Exec(`DELETE FROM asm_candidate_runs WHERE run_id = $1`, a.run); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pg.Exec(`DELETE FROM asm_candidate_observations WHERE run_id = $1`, a.run); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.Exec(`DELETE FROM asm_listed_addresses WHERE run_id = $1`, a.run); err != nil {
 		t.Fatal(err)
 	}
 	if fin := a.mustOK(a.ctx, "asm_finish_run", `{"summary":"run 1"}`); fin["status"] == "" {
