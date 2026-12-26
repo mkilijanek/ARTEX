@@ -26,6 +26,15 @@ All notable changes to this project are documented in this file. The format is b
 - Documented bounds are not refusals: runs, assets and observations over the import bounds, candidates and single
   facts the inventory does not accept (for example a family of more than 32 addresses) are still counted and imported,
   and an artifact of a run the import does not read (durable, unfinished, past a bound) is not checked.
+- **Originals of schedules v0.8.9m imported with `runs_truncated > 0`** (owner decision Q-R of 2026-12-26 on #675):
+  the retention no longer deletes the `assets.json` of their legacy runs (the cut originals and the imported ones),
+  across restarts, upgrades and retention cycles. Above 500 originals per schedule the protection is reported as
+  exhausted and still deletes nothing. The state is on `GET /api/asm/schedules/{id}/legacy-protection` (admin) and in
+  the `[asm]` log lines of every start and prune. Only `POST /api/asm/schedules/{id}/legacy-protection/release` with
+  `{"confirm": true}`, admin only, removes it; it records the operator and what was protected and is logged as an
+  `[audit]` line.
+- A legacy `assets.json` that is exactly `null` is read as `[]` (owner decision Q-N); other non-list values, trailing
+  data and `null` entries in the list are `artifact_invalid`.
 - No migration. Schedules already imported by v0.8.9m keep their markers and rows (their `runs_truncated` may be
   non-zero) and are not imported again. A database backup holds the same cut bytes, so restoring one does not lift a
   refusal; the operator procedure and the open disposition of a permanently truncated original are in

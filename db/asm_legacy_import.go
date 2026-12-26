@@ -45,7 +45,9 @@ import (
 //   - Retention protects the selection while the import is pending (decision A, PruneASMArtifacts): the assets.json of
 //     the newest MaxRuns legacy runs of a schedule without a marker is not pruned. Every run v0.9.0m starts has a
 //     coverage marker and is never legacy, so the protected set does not grow with new runs; it is released when the
-//     marker is written.
+//     marker is written. A schedule v0.8.9m imported with runs_truncated > 0 keeps the assets.json of all its legacy
+//     runs after that, until an admin releases them (decision Q-R, db/asm_legacy_truncated_protection.go).
+//   - A valid JSON null as assets.json is the empty list (decision Q-N); nothing else is normalized.
 //   - Only legacy runs. A run with a coverage marker (asm_run_coverage_totals) or with an observation of any other
 //     source was written by the durable path (#381, #384) and is skipped; so is a run that has not ended (queued,
 //     running: recovery finalizes it first) and a run without an assets.json (a skipped run). Every skip is counted in
@@ -355,11 +357,30 @@ func asmLegacyWalk(ctx context.Context, q asmLegacyQuerier, scheduleID int64, ru
 // returned error carries the reason and a description that quotes no byte of the artifact (decision C): no key, no
 // value, no character, at most an offset and the name of a field of this release's model.
 func asmLegacyCheckArtifact(content []byte) (asm.Snapshot, error) {
-	if len(bytes.TrimSpace(content)) == 0 {
+	trimmed := bytes.TrimSpace(content)
+	if len(trimmed) == 0 {
 		return asm.Snapshot{}, fmt.Errorf("%w (empty or whitespace only)", ErrASMLegacyArtifactInvalid)
+	}
+	// A valid JSON null is the empty list (owner decision Q-N of 2026-12-26 on #675): it is normalized to [] explicitly
+	// rather than relying on the decoder leaving the list nil. Only the top-level literal null: anything else that is not
+	// a list of assets (an object, a string, a number, a boolean, trailing data after null, a null entry) is refused below.
+	if bytes.Equal(trimmed, []byte("null")) {
+		return asm.Snapshot{Assets: []asm.Asset{}}, nil
 	}
 	snap, perr := asm.ParseSnapshot(content, nil)
 	if perr == nil {
+		// A null entry of the list decodes to an empty asset: it is not an asset the legacy writer wrote, so it is
+		// refused like any other invalid artifact instead of being normalized away.
+		if bytes.Contains(trimmed, []byte("null")) {
+			var raw []json.RawMessage
+			if json.Unmarshal(trimmed, &raw) == nil {
+				for _, e := range raw {
+					if bytes.Equal(bytes.TrimSpace(e), []byte("null")) {
+						return asm.Snapshot{}, fmt.Errorf("%w (a null entry in the list)", ErrASMLegacyArtifactInvalid)
+					}
+				}
+			}
+		}
 		return snap, nil
 	}
 	// Schema drift is identified structurally: the document is well-formed JSON and decodes as a list of assets when

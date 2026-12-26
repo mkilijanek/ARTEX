@@ -45,6 +45,7 @@ admin GET /api/asm/schedules/{id}/api-inventory/sources
 admin GET /api/asm/schedules/{id}/api-inventory/sources/{source}/revisions
 admin GET /api/asm/schedules/{id}/api-inventory/sources/{source}/revisions/{revision}/changes
 admin GET /api/asm/schedules/{id}/api-inventory/sources/{source}/revisions/{revision}/claim-changes
+admin GET /api/asm/schedules/{id}/legacy-protection
 admin GET /api/asm/schedules/{id}/runs
 admin GET /api/asset-intercept/rules
 admin GET /api/chat-bridges
@@ -94,6 +95,7 @@ admin POST /api/agents/{key}/triggers
 admin POST /api/agents/{key}/wrapup/reset
 admin POST /api/agents/{key}/wrapup/task-timeout/reset
 admin POST /api/asm/schedules
+admin POST /api/asm/schedules/{id}/legacy-protection/release
 admin POST /api/asm/schedules/{id}/runs
 admin POST /api/asset-intercept/rules
 admin POST /api/asset-intercept/rules/{id}/toggle

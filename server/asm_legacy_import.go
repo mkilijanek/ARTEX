@@ -61,6 +61,7 @@ func (s *Server) asmImportLegacyHistoryWith(ctx context.Context, lim db.ASMLegac
 	}
 	ctx, cancel := context.WithTimeout(ctx, asmLegacyImportBudget)
 	defer cancel()
+	s.asmLogTruncatedOriginalsProtection(ctx)
 	pending, err := s.m.pg.ASMLegacyImportPending(ctx)
 	if err != nil {
 		log.Printf("[asm] legacy import: listing the schedules: %v; retried at the next start", err)

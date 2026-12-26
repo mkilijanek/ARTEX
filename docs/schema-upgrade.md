@@ -981,9 +981,10 @@ source run of its imported observations, the sha256 of the `assets.json` that wa
 
     (an upper bound of the kept set; the exact set is `db.ASMLegacyImportProtection`, also excluding runs with a
     durable observation and capped at 500 runs). The bound per schedule: at most the 500 newest legacy `assets.json`
-    stored at the upgrade, each at most the artifact cap, and nothing added later. There is no API field, metric or
-    schema column for it in v0.9.0m (feature freeze): the `[asm]` log lines (also in the admin log view, `GET
-    /api/logs` and `/api/logs/history`) and these queries are the operator's view.
+    stored at the upgrade, each at most the artifact cap, and nothing added later. The exact set is also
+    `pending_import` of `GET /api/asm/schedules/{id}/legacy-protection` (admin, read-only; added with decision Q-R
+    below). There is no metric or schema column for it: that endpoint, the `[asm]` log lines (also in the admin log
+    view, `GET /api/logs` and `/api/logs/history`) and these queries are the operator's view.
   - *Operator recovery procedure for a refused schedule.*
     1. Find it: the `refused` log line of each start (schedule, run, reason), and the pending schedules:
        `SELECT s.id, s.name FROM asm_schedules s WHERE NOT EXISTS (SELECT 1 FROM asm_legacy_imports i WHERE i.schedule_id
@@ -1006,11 +1007,39 @@ source run of its imported observations, the sha256 of the `assets.json` that wa
     artifacts kept, and deletes no history.
   - *Schedules v0.8.9m already imported (decision Q1).* v0.8.9m skipped a truncated artifact, counted it in
     `runs_truncated` and imported the rest of the schedule. Those markers and imported rows are kept as they are: the
-    schedule is not imported again, nothing is deleted, and its legacy artifacts follow the normal retention (it has a
-    marker). The skipped runs' history is not in the durable model. Find them with
-    `SELECT schedule_id, (counts->>'runs_truncated')::int AS runs_truncated, completed_at FROM asm_legacy_imports WHERE
-    (counts->>'runs_truncated')::int > 0`. This release never counts a truncated run (it refuses instead), so a
-    non-zero value always comes from v0.8.9m.
+    schedule is not imported again and nothing is deleted. The skipped runs' history is not in the durable model. Find
+    them with `SELECT schedule_id, (counts->>'runs_truncated')::int AS runs_truncated, completed_at FROM
+    asm_legacy_imports WHERE (counts->>'runs_truncated')::int > 0`, or `GET /api/asm/schedules/{id}/legacy-protection`.
+    This release never counts a truncated run (it refuses instead), so a non-zero value always comes from v0.8.9m.
+  - *Retention of the originals of those schedules (owner decision Q-R of 2026-12-26 on #675, option 1).* For a schedule
+    whose marker has `runs_truncated > 0`, `db.PruneASMArtifacts` does not delete the `assets.json` of any of its legacy
+    runs (the definition below: the cut originals v0.8.9m skipped and the originals it imported); their `findings.json`
+    and `actions.log`, the durable runs and every other schedule follow `retention_runs`. The protection is derived from
+    the marker, which is kept, so it holds across restarts, upgrades and every retention cycle. The set never grows
+    (legacy runs are never created again).
+    - *Limit.* 500 per schedule (`db.ASMLegacyTruncatedProtectionLimit`, the bound of the pending import's protection).
+      A schedule with more originals than that keeps **all** of them: the protection is reported as exhausted and
+      nothing protected is deleted because of the limit; the operator decides what to release.
+    - *Visible state.* `GET /api/asm/schedules/{id}/legacy-protection` (admin) returns `truncated_originals`
+      (`runs_truncated`, `protected`, `artifacts`, `bytes`, `limit`, `exhausted`, and `release` once released) and
+      `pending_import` (decision A's kept set). Every start logs `[asm] legacy protection: schedule=<id> imported by
+      v0.8.9m with runs_truncated=<n>: retention keeps its <n> legacy assets.json originals (<bytes> bytes) until an admin
+      releases them ...`, and every prune that keeps such an original past `retention_runs` logs `[asm] retention:
+      schedule=<id> keeps <n> legacy assets.json originals ...`; an exhausted protection adds `EXHAUSTED: <n> originals
+      exceed the protection limit of 500, all of them are kept and nothing is deleted; an admin decision is needed`.
+    - *Release (the only way to remove it).* `POST /api/asm/schedules/{id}/legacy-protection/release` with the body
+      `{"confirm": true}`, admin accounts only (an analyst gets 403). It records the operator, the time, `runs_truncated`
+      and the number and bytes of the protected originals in the `settings` table (key
+      `asm_legacy_truncated_protection_released:<id>`; no schema change), and writes one audit line per attempt:
+      `[audit] asm legacy-protection release: schedule=<id> operator=<user> remote=<addr> runs_truncated=<n>
+      artifacts=<n> bytes=<n> exhausted=<bool> result=ok|not_found|not_applicable|already_released|error` (no artifact
+      content). 409 for a schedule without such a protection (a pending import's kept set is released only by its
+      import) or one already released. From the next prune on, the originals follow `retention_runs`: release only once
+      the disposition of the truncated originals is decided, and after a backup if they must be kept.
+  - *`null` as `assets.json` (owner decision Q-N of 2026-12-26 on #675).* A legacy `assets.json` that is exactly the JSON
+    literal `null` (surrounding whitespace allowed) is normalized to the empty list `[]` and imported as a run with no
+    asset. Nothing else is normalized: malformed JSON, a value of another type (object, string, number, boolean),
+    trailing data after `null` and a `null` entry inside the list are refused as `artifact_invalid`.
   - *Legacy runs only.* Runs with a coverage marker or with an observation of another source (the durable path), runs
     that have not ended and runs without an `assets.json` are skipped and counted.
   - *Nothing manufactured.* An entry is an observation of its run only when the run's diff stamped it (`missed_runs` 0

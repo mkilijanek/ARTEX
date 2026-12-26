@@ -246,6 +246,14 @@ type ASMArtifactPrune struct {
 	// schedule's legacy import is pending and reads them (#386 decision A), and their size.
 	LegacyKept      int64
 	LegacyKeptBytes int64
+	// TruncatedOriginalsKept and TruncatedOriginalsKeptBytes: the assets.json artifacts past the retention that were
+	// kept because the schedule was imported by v0.8.9m with runs_truncated > 0 and its protection is not released
+	// (decision Q-R of 2026-12-26 on #675). TruncatedOriginalsProtected is the whole protected set of the schedule;
+	// TruncatedOriginalsExhausted says it is larger than ASMLegacyTruncatedProtectionLimit (all of it is still kept).
+	TruncatedOriginalsKept      int64
+	TruncatedOriginalsKeptBytes int64
+	TruncatedOriginalsProtected int64
+	TruncatedOriginalsExhausted bool
 }
 
 // PruneASMArtifacts applies the retention of ADR 13 (question 5): of the runs that have artifacts, the artifacts of all
@@ -260,6 +268,11 @@ type ASMArtifactPrune struct {
 // the normal retention. The marker is read in the same statement as the delete, and the import writes it in the
 // transaction that imports, so no interleaving with an import deletes an artifact it still needs. The kept artifacts
 // past the retention are counted in the result.
+//
+// After the import, a schedule imported by v0.8.9m with runs_truncated > 0 keeps the assets.json of all its legacy
+// runs (asmLegacyTruncatedOriginalsSQL, decision Q-R of 2026-12-26 on #675) until an admin releases the protection
+// (ReleaseASMLegacyTruncatedProtection). The release key is read in the same statement as the delete. More protected
+// originals than ASMLegacyTruncatedProtectionLimit are all kept and reported as exhausted, never cut to the limit.
 func (d *DB) PruneASMArtifacts(ctx context.Context, scheduleID int64, keepRuns, keepLogRuns int) (ASMArtifactPrune, error) {
 	var out ASMArtifactPrune
 	if keepRuns < 1 {
@@ -275,20 +288,27 @@ WITH ranked AS (
 ), base AS (
   SELECT id FROM asm_runs WHERE schedule_id=$1 AND status=$7 AND complete ORDER BY id DESC LIMIT 1
 ), legacy AS (`+asmLegacySelectionSQL("$1")+`
+), originals AS (`+asmLegacyTruncatedOriginalsSQL("$1")+`
 ), due AS (
-  SELECT a.run_id, a.name, a.size, (a.name = 'assets.json' AND a.run_id IN (SELECT id FROM legacy)) AS kept
+  SELECT a.run_id, a.name, a.size,
+    (a.name = 'assets.json' AND a.run_id IN (SELECT id FROM legacy)) AS kept,
+    (a.name = 'assets.json' AND a.run_id IN (SELECT id FROM originals)) AS kept_original
   FROM asm_run_artifacts a JOIN ranked r ON r.id = a.run_id
   WHERE r.rn>$2 AND a.run_id NOT IN (SELECT id FROM base)
 ), gone AS (
   DELETE FROM asm_run_artifacts a USING due
-  WHERE a.run_id=due.run_id AND a.name=due.name AND NOT due.kept
+  WHERE a.run_id=due.run_id AND a.name=due.name AND NOT due.kept AND NOT due.kept_original
   RETURNING 1
 )
-SELECT (SELECT count(*) FROM gone), count(*) FILTER (WHERE kept), COALESCE(sum(size) FILTER (WHERE kept), 0) FROM due`,
+SELECT (SELECT count(*) FROM gone), count(*) FILTER (WHERE kept), COALESCE(sum(size) FILTER (WHERE kept), 0),
+  count(*) FILTER (WHERE kept_original), COALESCE(sum(size) FILTER (WHERE kept_original), 0), (SELECT count(*) FROM originals)
+FROM due`,
 		scheduleID, keepRuns, ASMRunSkippedOverlap, ASMRunSkippedWindow, ASMRunQueued, ASMRunRunning, ASMRunComplete).
-		Scan(&out.Deleted, &out.LegacyKept, &out.LegacyKeptBytes); err != nil {
+		Scan(&out.Deleted, &out.LegacyKept, &out.LegacyKeptBytes,
+			&out.TruncatedOriginalsKept, &out.TruncatedOriginalsKeptBytes, &out.TruncatedOriginalsProtected); err != nil {
 		return out, err
 	}
+	out.TruncatedOriginalsExhausted = out.TruncatedOriginalsProtected > ASMLegacyTruncatedProtectionLimit
 	res, err := d.ExecContext(ctx, `
 WITH ranked AS (
   SELECT id, ROW_NUMBER() OVER (ORDER BY id DESC) AS rn FROM asm_runs
