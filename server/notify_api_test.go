@@ -140,15 +140,68 @@ func (f *notifyFixture) channel(t *testing.T, id int64) *db.NotificationChannel 
 	return ch
 }
 
-// deliver fans out events and runs one delivery round for the specified channel
-// only.
+// deliver fans out events and runs delivery rounds for the specified channel
+// only, until the database says the round is complete: no event of this case is
+// left un-fanned-out, no delivery of the channel is due, and none is leased
+// (sending). Only then is the fake receiver's count final: MarkDeliveriesSent runs
+// after Send returns, and the receiver records a body before it replies.
+//
+// One round is not enough when another dispatcher holds part of the work: a
+// FanOutPendingEvents transaction that has the event rows locked (SKIP LOCKED), or
+// a Notifier that claimed a delivery and is still sending it. That is the lease
+// behaviour for two dispatchers; it made the counting tests flaky while test
+// servers leaked live Notifiers (#719). A delivery that failed and waits for its
+// backoff (pending, next_attempt_at in the future) is complete for this round.
+// The bound is the one TestNotifyStatusChangeDelivery uses.
 func (f *notifyFixture) deliver(t *testing.T, chID int64, baseURL string) {
 	t.Helper()
 	ctx := context.Background()
-	if _, _, err := f.pg.FanOutPendingEvents(ctx, 500); err != nil {
-		t.Fatalf("fan-out failed: %v", err)
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		if _, _, err := f.pg.FanOutPendingEvents(ctx, 500); err != nil {
+			t.Fatalf("fan-out failed: %v", err)
+		}
+		f.n.stepRealtime(ctx, f.channel(t, chID), 50, baseURL)
+		var unfanned, due, leased int
+		if err := f.pg.QueryRow(`SELECT count(*) FROM notification_events WHERE id > $1 AND NOT fanned_out`, f.cleanupMark).
+			Scan(&unfanned); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.pg.QueryRow(`SELECT count(*) FILTER (WHERE state=$2 AND next_attempt_at <= now()), count(*) FILTER (WHERE state=$3)
+FROM notification_deliveries WHERE channel_id=$1`, chID, db.NotifyStatePending, db.NotifyStateSending).Scan(&due, &leased); err != nil {
+			t.Fatal(err)
+		}
+		if unfanned == 0 && due == 0 && leased == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("delivery round incomplete after 10s: %d events not fanned out, %d deliveries due, %d sending", unfanned, due, leased)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-	f.n.stepRealtime(ctx, f.channel(t, chID), 50, baseURL)
+}
+
+// deliverDueDigest runs digest rounds for a channel whose whole batch is due (see
+// agePendingBatch) until no delivery of it is pending or sending, for the reason
+// given at deliver. A second message for the same batch would still show in the
+// receiver's count.
+func (f *notifyFixture) deliverDueDigest(t *testing.T, chID int64, baseURL string) {
+	t.Helper()
+	ctx := context.Background()
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		f.n.stepDigest(ctx, f.channel(t, chID), 50, baseURL)
+		var open int
+		if err := f.pg.QueryRow(`SELECT count(*) FROM notification_deliveries WHERE channel_id=$1 AND state IN ($2,$3)`,
+			chID, db.NotifyStatePending, db.NotifyStateSending).Scan(&open); err != nil {
+			t.Fatal(err)
+		}
+		if open == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("digest round incomplete after 10s: %d deliveries pending or sending", open)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 // createChannel creates a channel through the HTTP API, also covering the API's
@@ -446,7 +499,7 @@ func TestNotifyDigestBatchesMultipleFindingsIntoOneMessage(t *testing.T) {
 
 	// After aging the batch: three findings merge into one message.
 	f.agePendingBatch(t, chID)
-	f.n.stepDigest(ctx, ch, 50, "")
+	f.deliverDueDigest(t, chID, "")
 	if got := hook.count(); got != 1 {
 		t.Fatalf("three findings should be digested into one message, actually sent %d", got)
 	}
