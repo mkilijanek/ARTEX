@@ -15,6 +15,7 @@ import (
 
 	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/sandbox"
 )
 
 // postToolTest drives POST /api/tools/custom/test the way the tool editor does: an
@@ -27,7 +28,7 @@ func postToolTest(t *testing.T, urlTemplate string) toolOut {
 	}
 	s := &Server{m: &Manager{pg: &db.DB{}, dir: t.TempDir()}}
 	rec := httptest.NewRecorder()
-	s.pgTestCustomTool(rec, httptest.NewRequest(http.MethodPost, "/api/tools/custom/test", bytes.NewReader(body)))
+	s.pgTestCustomTool(rec, httptest.NewRequest(http.MethodPost, "/api/tools/custom/test", bytes.NewReader(body)).WithContext(adminInitiatorCtx()))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body %q", rec.Code, credTrunc(rec.Body.String()))
 	}
@@ -106,7 +107,7 @@ func TestCustomToolTestEndpointHoldsALeaseWhileTheCommandRuns(t *testing.T) {
 	rec := httptest.NewRecorder()
 	done := make(chan struct{})
 	go func() {
-		s.pgTestCustomTool(rec, httptest.NewRequest(http.MethodPost, "/api/tools/custom/test", bytes.NewReader(body)))
+		s.pgTestCustomTool(rec, httptest.NewRequest(http.MethodPost, "/api/tools/custom/test", bytes.NewReader(body)).WithContext(adminInitiatorCtx()))
 		close(done)
 	}()
 	waitHeld := func(want int) {
@@ -128,4 +129,9 @@ func TestCustomToolTestEndpointHoldsALeaseWhileTheCommandRuns(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "finished") {
 		t.Fatalf("body %s", credTrunc(rec.Body.String()))
 	}
+}
+
+// adminInitiatorCtx is the context of an administrator's request (classGate sets it on a routed request; #673).
+func adminInitiatorCtx() context.Context {
+	return sandbox.WithInitiator(context.Background(), sandbox.InitiatorAdmin)
 }

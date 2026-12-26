@@ -4,6 +4,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"os"
@@ -127,5 +128,35 @@ func TestStatsReportsTheDeploymentMode(t *testing.T) {
 	(&Server{}).health(hw, httptest.NewRequest("GET", "/api/health", nil))
 	if b := strings.ToLower(hw.Body.String()); strings.Contains(b, "lab_mode") || strings.Contains(b, "deployment") || strings.Contains(b, "isolation") {
 		t.Errorf("health: %s", hw.Body.String())
+	}
+}
+
+// The custom tool test and the stdio MCP spawn go through the same check as a session (#673): under unavailable
+// isolation they are refused without the LAB mode, and with it for anything but an administrator's own request.
+func TestExecutionPathsOutsideSessionsUseTheSameCheck(t *testing.T) {
+	for name, c := range map[string]struct {
+		probe sandbox.Probe
+		who   sandbox.Initiator
+		allow bool
+	}{
+		"no LAB, admin":  {platform{}, sandbox.InitiatorAdmin, false},
+		"LAB, analyst":   {labPlatform{}, sandbox.InitiatorAnalyst, false},
+		"LAB, automatic": {labPlatform{}, sandbox.InitiatorNone, false},
+		"LAB, admin":     {labPlatform{}, sandbox.InitiatorAdmin, true},
+	} {
+		activateWith(t, c.probe)
+		ctx := sandbox.WithInitiator(t.Context(), c.who)
+		_, err := connectStdioMCP(ctx, stdioRow("gate", "true", map[string]string{"FOO": "1"}))
+		if refused := errors.Is(err, sandbox.ErrExecutionNotIsolated); refused == c.allow {
+			t.Errorf("%s: MCP spawn err %v, want allowed=%v", name, err, c.allow)
+		}
+		if c.allow {
+			continue
+		}
+		w := httptest.NewRecorder()
+		(&Server{}).pgTestCustomTool(w, httptest.NewRequest("POST", "/api/tools/custom/test", strings.NewReader(`{}`)).WithContext(ctx))
+		if w.Code != 403 || !strings.Contains(w.Body.String(), "execution_not_isolated") {
+			t.Errorf("%s: custom tool test %d %s", name, w.Code, w.Body.String())
+		}
 	}
 }

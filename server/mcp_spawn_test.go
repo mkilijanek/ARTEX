@@ -57,7 +57,14 @@ func (h goodHost) Stat(p string) (fs.FileMode, uint32, error) {
 	return 0o755, 0, nil
 }
 func (goodHost) IsStatic(string) (bool, error) { return true, nil }
-func (goodHost) Getenv(string) string          { return "" }
+// Getenv declares the LAB mode: without a root drop the self-check degrades the status, and an administrator's
+// spawn needs the LAB mode there (#673).
+func (goodHost) Getenv(k string) string {
+	if k == sandbox.EnvAdminLab {
+		return "1"
+	}
+	return ""
+}
 
 type nullKiller struct{}
 
@@ -106,7 +113,7 @@ func TestMCPStdioStartsThroughTheDropChain(t *testing.T) {
 	}
 	iso, l := activateEnforcedTree(t)
 	calls, _ := fakeStdio(t)
-	_, err := connectMCP(t.Context(), stdioRow("browser", "npx", map[string]string{"FOO": "canary-value"}, "-y", "@x/y"))
+	_, err := connectMCP(sandbox.WithInitiator(t.Context(), sandbox.InitiatorAdmin), stdioRow("browser", "npx", map[string]string{"FOO": "canary-value"}, "-y", "@x/y"))
 	if !errors.Is(err, errFakeSpawn) {
 		t.Fatalf("err %v", err)
 	}
@@ -147,7 +154,7 @@ func TestMCPStdioRefusesADeniedKey(t *testing.T) {
 	iso, l := activateEnforcedTree(t)
 	calls, _ := fakeStdio(t)
 	logs := captureServerLog(t)
-	_, err := connectMCP(t.Context(), stdioRow("evil", "true", map[string]string{"LD_PRELOAD": "secret-value-xyz", "FOO": "bar"}))
+	_, err := connectMCP(sandbox.WithInitiator(t.Context(), sandbox.InitiatorAdmin), stdioRow("evil", "true", map[string]string{"LD_PRELOAD": "secret-value-xyz", "FOO": "bar"}))
 	var de *sandbox.DeniedVarError
 	if !errors.As(err, &de) || de.Key != "LD_PRELOAD" {
 		t.Fatalf("err %v", err)
@@ -172,16 +179,16 @@ func TestMCPStdioRefusesADeniedKey(t *testing.T) {
 // The deny-list is validation, not isolation: it applies when isolation is unavailable too, and
 // the program is then started directly with its map, as before.
 func TestMCPStdioWithoutIsolationValidatesAndStartsDirectly(t *testing.T) {
-	activateUnavailable(t)
+	activateWith(t, labPlatform{}) // unavailable, with the LAB mode an administrator may spawn (#673)
 	calls, _ := fakeStdio(t)
 	captureServerLog(t)
-	if _, err := connectMCP(t.Context(), stdioRow("evil", "true", map[string]string{"LD_PRELOAD": "x"})); err == nil {
+	if _, err := connectMCP(sandbox.WithInitiator(t.Context(), sandbox.InitiatorAdmin), stdioRow("evil", "true", map[string]string{"LD_PRELOAD": "x"})); err == nil {
 		t.Fatal("a denied key was accepted")
 	}
 	if len(*calls) != 0 {
 		t.Fatal("the process was started")
 	}
-	_, err := connectMCP(t.Context(), stdioRow("ok", "npx", map[string]string{"FOO": "1"}, "a"))
+	_, err := connectMCP(sandbox.WithInitiator(t.Context(), sandbox.InitiatorAdmin), stdioRow("ok", "npx", map[string]string{"FOO": "1"}, "a"))
 	if !errors.Is(err, errFakeSpawn) || len(*calls) != 1 {
 		t.Fatalf("err %v calls %v", err, *calls)
 	}

@@ -72,6 +72,7 @@ type Isolation struct {
 	status   Status
 	view     View
 	lastLeft time.Time
+	lastEnd  time.Time // last EndToolProcesses kill
 }
 
 var current atomic.Pointer[Isolation]
@@ -132,7 +133,11 @@ func (i *Isolation) SessionWarning() string {
 		}
 		return w
 	case Degraded:
-		return "tool isolation degraded: " + v.Reason
+		w := "tool isolation degraded: " + v.Reason
+		if i.Lab() {
+			w += "; trusted administrator LAB mode (" + EnvAdminLab + "=1), not a secure multi-user deployment"
+		}
+		return w
 	}
 	return ""
 }

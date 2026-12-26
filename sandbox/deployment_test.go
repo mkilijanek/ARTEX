@@ -1,14 +1,50 @@
 package sandbox
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
 )
 
-// The deployment contract of #673 (Q5): only enforced is multi_user; isolation off is restricted unless the LAB mode
-// is set; an unknown status is restricted.
+// The owner's final matrix of #673 (2026-12-26), row by row: who may hold execution-capable tools.
+func TestAuthorizeMatrix(t *testing.T) {
+	const allow, deny = true, false
+	for _, c := range []struct {
+		st               Status
+		lab              bool
+		admin, ana, none bool
+	}{
+		{Enforced, false, allow, allow, allow},
+		{Enforced, true, allow, allow, allow},
+		{Degraded, false, deny, deny, deny},
+		{Degraded, true, allow, deny, deny},
+		{Unavailable, false, deny, deny, deny},
+		{Unavailable, true, allow, deny, deny},
+		{Disabled, false, deny, deny, deny},
+		{Disabled, true, allow, deny, deny},
+		{Inactive, false, deny, deny, deny},
+		{Inactive, true, deny, deny, deny},
+		{Status("bogus"), true, deny, deny, deny},
+		{Status(""), true, deny, deny, deny},
+	} {
+		for who, want := range map[Initiator]bool{InitiatorAdmin: c.admin, InitiatorAnalyst: c.ana, InitiatorNone: c.none} {
+			err := authorizeStatus(c.st, c.lab, who, false)
+			if (err == nil) != want || (err != nil && !errors.Is(err, ErrExecutionNotIsolated)) {
+				t.Errorf("status=%q lab=%v initiator=%q: err=%v, want allow=%v", c.st, c.lab, who, err, want)
+			}
+		}
+	}
+	// The test-only override: inactive counts as enforced in a test binary, and nothing else changes.
+	if !inTestBinary || authorizeStatus(Inactive, false, InitiatorNone, true) != nil || authorizeStatus(Degraded, false, InitiatorAdmin, true) == nil {
+		t.Fatal("test-only override")
+	}
+	if AuthorizeStatus(Inactive, false, InitiatorNone) != nil {
+		t.Fatal("AuthorizeStatus must apply the test override in a test binary")
+	}
+}
+
 func TestDeploymentFor(t *testing.T) {
 	for _, c := range []struct {
 		st   Status
@@ -16,15 +52,35 @@ func TestDeploymentFor(t *testing.T) {
 		want Deployment
 	}{
 		{Enforced, false, DeploymentMultiUser}, {Enforced, true, DeploymentMultiUser},
-		{Degraded, false, DeploymentAdminOnly}, {Degraded, true, DeploymentAdminOnly},
+		{Degraded, false, DeploymentRestricted}, {Degraded, true, DeploymentAdminLab},
 		{Unavailable, false, DeploymentRestricted}, {Unavailable, true, DeploymentAdminLab},
 		{Disabled, false, DeploymentRestricted}, {Disabled, true, DeploymentAdminLab},
 		{Inactive, false, DeploymentInactive},
-		{Status("bogus"), true, DeploymentRestricted}, {Status(""), false, DeploymentRestricted},
+		{Status("bogus"), true, DeploymentRestricted},
 	} {
 		if got := DeploymentFor(c.st, c.lab); got != c.want {
 			t.Errorf("DeploymentFor(%q, %v) = %s, want %s", c.st, c.lab, got, c.want)
 		}
+	}
+}
+
+func TestLabFlagIsExactlyOne(t *testing.T) {
+	var logs []string
+	logf := func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) }
+	for v, want := range map[string]bool{"1": true, "": false, " 1": false, "1 ": false, "true": false, "yes": false, "on": false} {
+		if got := labFromEnv(func(string) string { return v }, logf); got != want {
+			t.Errorf("%q: lab=%v", v, got)
+		}
+	}
+}
+
+func TestInitiatorContext(t *testing.T) {
+	ctx := context.Background()
+	if InitiatorFrom(ctx) != InitiatorNone {
+		t.Fatal("default initiator")
+	}
+	if InitiatorFrom(WithInitiator(ctx, InitiatorAdmin)) != InitiatorAdmin {
+		t.Fatal("round trip")
 	}
 }
 
@@ -33,42 +89,25 @@ func isoWith(st Status, lab bool, logs *[]string) *Isolation {
 		logf: func(f string, a ...any) { *logs = append(*logs, fmt.Sprintf(f, a...)) }}
 }
 
-// ExecutionRefusal refuses exactly the restricted mode, with a typed error; View carries the mode for /api/stats.
-func TestExecutionRefusalAndView(t *testing.T) {
+func TestViewAndLogDeployment(t *testing.T) {
 	var logs []string
-	for _, st := range []Status{Enforced, Degraded, Unavailable, Disabled, Inactive, Status("bogus")} {
+	for _, st := range []Status{Enforced, Degraded, Unavailable, Disabled, Inactive} {
 		for _, lab := range []bool{false, true} {
-			i := isoWith(st, lab, &logs)
-			err := i.ExecutionRefusal()
-			wantRefused := DeploymentFor(st, lab) == DeploymentRestricted
-			if wantRefused != (err != nil) || (err != nil && !errors.Is(err, ErrExecutionNotIsolated)) {
-				t.Errorf("%s lab=%v: err %v, want refused=%v", st, lab, err, wantRefused)
-			}
-			v := i.View()
+			v := isoWith(st, lab, &logs).View()
 			if v.Deployment != DeploymentFor(st, lab) || v.MultiUserSupported != (st == Enforced) || v.LabMode != lab {
 				t.Errorf("%s lab=%v: view %+v", st, lab, v)
 			}
 		}
 	}
-}
-
-// The start-up log names the mode and, for every mode but multi_user, says it is not a secure multi-user deployment
-// or what is refused.
-func TestLogDeployment(t *testing.T) {
-	for st, want := range map[Status]string{
-		Degraded:    "analyst accounts are read-only",
-		Unavailable: "agent sessions with execution-capable tools are refused",
-	} {
-		var logs []string
-		isoWith(st, false, &logs).logDeployment()
-		if !strings.Contains(strings.Join(logs, "\n"), want) || !strings.Contains(logs[0], "multi_user_supported=false") {
-			t.Errorf("%s: %q", st, logs)
-		}
-	}
-	var logs []string
-	isoWith(Disabled, true, &logs).logDeployment()
+	logs = nil
+	isoWith(Degraded, true, &logs).logDeployment()
 	if all := strings.Join(logs, "\n"); !strings.Contains(all, "deployment=admin_lab") || !strings.Contains(all, "NOT a secure multi-user deployment") {
 		t.Errorf("lab: %q", logs)
+	}
+	logs = nil
+	isoWith(Unavailable, false, &logs).logDeployment()
+	if all := strings.Join(logs, "\n"); !strings.Contains(all, "deployment=restricted") || !strings.Contains(all, "refused for every account") {
+		t.Errorf("restricted: %q", logs)
 	}
 	logs = nil
 	isoWith(Enforced, false, &logs).logDeployment()

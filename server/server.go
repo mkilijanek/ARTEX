@@ -4092,7 +4092,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	mode, reply, err := s.startTaskChat(t, taskChatTurn{Message: req.Message, AgentMessage: agentMessage, Attachments: req.Attachments, Seg: req.Seg})
+	mode, reply, err := s.startTaskChat(t, taskChatTurn{Message: req.Message, AgentMessage: agentMessage, Attachments: req.Attachments, Seg: req.Seg, Initiator: initiatorOf(r)})
 	if err != nil {
 		writeErr(w, 409, err.Error())
 		return
@@ -4116,6 +4116,8 @@ type taskChatTurn struct {
 	// the turn ended without one. Rule mode does not call it: startTaskChat
 	// returns that reply directly.
 	Done func(answer string, err error)
+	// Initiator is who sent the message (#673): an account's request, or none (a chat bridge).
+	Initiator sandbox.Initiator
 }
 
 var (
@@ -4145,7 +4147,7 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 		s.chatMu.Unlock()
 		return "", "", errTaskChatBusy
 	}
-	ctx, cancel := context.WithCancelCause(s.ctx)
+	ctx, cancel := context.WithCancelCause(sandbox.WithInitiator(s.ctx, turn.Initiator))
 	ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: turn.Message})
 	s.chatBusy[t.ID] = true
 	s.chatCancel[t.ID] = cancel

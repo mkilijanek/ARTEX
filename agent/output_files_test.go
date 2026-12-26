@@ -204,7 +204,7 @@ func TestGuardRefusesAnUnsafeSpillDirectory(t *testing.T) {
 	opts := func(dir string) agentcore.Options {
 		return agentcore.Options{Provider: &scriptedProvider{}, Tools: []actool.CoreTool{}, ToolOutputDir: dir}
 	}
-	if _, closeFn, err := newSession(t.Context(), opts(good), info); err != nil {
+	if _, closeFn, err := newSession(adminCtx(t), opts(good), info); err != nil {
 		t.Fatal(err)
 	} else {
 		closeFn()
@@ -364,7 +364,7 @@ func runSessionWith(t *testing.T, tools []actool.CoreTool, opts agentcore.Option
 	p := &scriptedProvider{uses: uses}
 	opts.Provider, opts.Tools = p, tools
 	opts.NonStreaming, opts.MaxTurns, opts.PermissionMode = true, 3, permission.ModeBypass
-	s, closeFn, err := newSession(t.Context(), opts, info)
+	s, closeFn, err := newSession(adminCtx(t), opts, info)
 	if err != nil {
 		t.Fatal(err)
 	}

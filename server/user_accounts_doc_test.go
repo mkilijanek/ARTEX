@@ -55,7 +55,7 @@ func TestToolIsolationDocumentationNamesTheDeploymentModes(t *testing.T) {
 		t.Fatal(err)
 	}
 	doc := string(raw)
-	for _, w := range []string{sandbox.EnvAdminLab + "=1", "`" + string(sandbox.DeploymentMultiUser) + "`", "`" + string(sandbox.DeploymentAdminOnly) + "`",
+	for _, w := range []string{sandbox.EnvAdminLab + "=1", "`" + string(sandbox.DeploymentMultiUser) + "`", 
 		"`" + string(sandbox.DeploymentAdminLab) + "`", "`" + string(sandbox.DeploymentRestricted) + "`", sandbox.ErrExecutionNotIsolated.Error(),
 		codeIsolationNotActive, "not a secure multi-user deployment", "multi_user_supported"} {
 		if !strings.Contains(doc, w) {

@@ -46,6 +46,11 @@ type SessionInfo struct {
 	ToolAllow []string
 
 	roots *outputRoots // set by newSession
+
+	// initiator and gated are set by newSession: who started the work (from the context, never from the caller's
+	// options) and whether the session holds execution-capable tools, so every tool call is authorized again.
+	initiator sandbox.Initiator
+	gated     bool
 }
 
 // newSession builds a session. It refuses a nil tool list and any option set that would hand the
@@ -94,12 +99,14 @@ func newSession(ctx context.Context, opts agentcore.Options, info SessionInfo) (
 		opts.DisableBackgroundTasks = true
 	}
 	iso := sandbox.Current()
-	// Fail-closed (#673): with tool isolation off and no trusted administrator LAB declared, a session that could start a
-	// process or touch the filesystem would do so with the server user's access to every account's data and archives.
-	// Such a session is refused here, before any tool exists, whoever asked for it. The checks above have already
-	// narrowed the list, so a session the profile leaves without such tools still runs.
+	// Fail-closed (#673, docs/tool-isolation.md "Deployment modes"): the centralized check decides whether the work's
+	// initiator may hold execution-capable tools under the current isolation status. A refused session never gets a
+	// tool; an allowed one is authorized again before every tool call (guardHooks.PreToolUse). The checks above have
+	// already narrowed the list, so a session the profile leaves without such tools still runs.
+	info.initiator = sandbox.InitiatorFrom(ctx)
 	if executionCapable(opts, info) {
-		if err := iso.ExecutionRefusal(); err != nil {
+		info.gated = true
+		if err := iso.Authorize(info.initiator); err != nil {
 			refuseSession(info, err)
 			return nil, nil, err
 		}
@@ -247,6 +254,16 @@ func (h *guardHooks) PreToolUse(ctx context.Context, name string, input []byte) 
 	// under its own name as well as the dispatcher's). A refused call never reaches the session's own hooks or the tool.
 	if reason := capabilityDenied(h.profile, name); reason != "" {
 		return true, reason, nil
+	}
+	// The same isolation check as at session creation, on every call: a status that dropped at run time takes the
+	// session's tools away, and the tool processes still running are ended.
+	if h.info.gated {
+		iso := sandbox.Current()
+		if err := iso.Authorize(h.info.initiator); err != nil {
+			log.Printf("[isolation] session %s/%s: tool %s refused: %v", h.info.Kind, h.info.ID, name, err)
+			iso.EndToolProcesses(ctx)
+			return true, err.Error(), nil
+		}
 	}
 	if h.inner == nil {
 		return false, "", nil

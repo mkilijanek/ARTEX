@@ -335,7 +335,12 @@ type fakePlatform struct {
 	l    sandbox.Layout
 }
 
-func goodPlatform() *fakePlatform { return &fakePlatform{} }
+// goodPlatform can drop; with no shell the self-check fails, so the status is degraded. The LAB mode is on so that an
+// administrator's session (adminCtx) still gets its tools there and the drop-chain path can be tested (#673).
+func goodPlatform() *fakePlatform { return &fakePlatform{lab: "1"} }
+
+// adminCtx is the context of work an administrator started.
+func adminCtx(t *testing.T) context.Context { return sandbox.WithInitiator(t.Context(), sandbox.InitiatorAdmin) }
 
 func (p *fakePlatform) EUID() int { return p.euid }
 func (p *fakePlatform) StatusFile() ([]byte, error) {

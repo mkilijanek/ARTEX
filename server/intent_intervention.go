@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/sandbox"
 )
 
 const maxWorkerMessageBytes = 64 << 10
@@ -127,7 +128,7 @@ func (s *Server) sendWorkerMessage(w http.ResponseWriter, r *http.Request) {
 	// runDetachedIntent transitions paused->running, emits the user turn and starts a
 	// dedicated run. Root the run at s.ctx so a disconnected browser cannot strand it
 	// while task pause/delete/shutdown still stop it.
-	if err := s.engine.runDetachedIntent(s.ctx, t, iid, requestID, message, agentMessage); err != nil {
+	if err := s.engine.runDetachedIntent(sandbox.WithInitiator(s.ctx, initiatorOf(r)), t, iid, requestID, message, agentMessage); err != nil {
 		switch {
 		case errors.Is(err, db.ErrIntentStateConflict):
 			writeErr(w, http.StatusConflict, err.Error())

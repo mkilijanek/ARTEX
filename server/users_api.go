@@ -424,3 +424,13 @@ func (s *Server) usersDelete(w http.ResponseWriter, r *http.Request) {
 	log.Printf("[users] deleted id=%d by id=%d sessions_ended=%d findings_unassigned=%d", id, p.ID, ended, unassigned)
 	writeJSON(w, 200, map[string]any{"ok": true, "sessions_ended": ended, "findings_unassigned": unassigned})
 }
+
+// LogDeprecatedIsolationOverrides warns at start about ARTEX_ALLOW_ANALYSTS_WITHOUT_ISOLATION (#673): it is deprecated
+// and only lets the administrator create analyst accounts, which get no tools and are read-only until tool isolation
+// is enforced. Its removal is #689.
+func LogDeprecatedIsolationOverrides() {
+	if envTrue(os.Getenv(envAllowAnalystsWithoutIsolation)) {
+		log.Printf("[accounts] WARNING %s is deprecated and will be removed (#689): it only allows creating analyst "+
+			"accounts; analysts get no tools and are read-only until tool isolation is enforced", envAllowAnalystsWithoutIsolation)
+	}
+}

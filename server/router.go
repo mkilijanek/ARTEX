@@ -131,6 +131,9 @@ func (s *Server) classGate(class routeClass, pattern string, h http.HandlerFunc)
 			refuseRole(w)
 			return
 		}
+		// The request's initiator travels with its context to every execution path the handler reaches (the
+		// isolation check of #673: sandbox.Authorize).
+		r = r.WithContext(sandbox.WithInitiator(r.Context(), initiatorOfPrincipal(p)))
 		if class == routeAny && p.Role != db.RoleAdmin && analystWriteRefused(r.Method, pattern) {
 			st := isolationStatus()
 			log.Printf("[authz] denied route=%s path=%s user=%s uid=%d role=%s remote=%s reason=%s isolation=%s",
@@ -141,6 +144,23 @@ func (s *Server) classGate(class routeClass, pattern string, h http.HandlerFunc)
 		}
 		h(w, r)
 	}
+}
+
+// initiatorOfPrincipal maps an account to the initiator the isolation check knows. Any role but administrator is an
+// analyst (fail-closed for a role the code does not know).
+func initiatorOfPrincipal(p *Principal) sandbox.Initiator {
+	if p != nil && p.Role == db.RoleAdmin {
+		return sandbox.InitiatorAdmin
+	}
+	return sandbox.InitiatorAnalyst
+}
+
+// initiatorOf is the initiator of a request: the one classGate recorded, else the request's principal.
+func initiatorOf(r *http.Request) sandbox.Initiator {
+	if who := sandbox.InitiatorFrom(r.Context()); who != sandbox.InitiatorNone {
+		return who
+	}
+	return initiatorOfPrincipal(principalOf(r))
 }
 
 // analystWriteRefused is the fail-closed restriction of #673 (owner decision Q5): while tool isolation is not

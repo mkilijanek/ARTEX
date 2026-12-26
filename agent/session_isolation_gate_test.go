@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -41,15 +42,20 @@ func archiveFixture(t *testing.T, iso *sandbox.Isolation) (pkg, leak string) {
 
 func readArchiveSession(t *testing.T, pkg, leak string, emit func(db.Activity)) error {
 	t.Helper()
+	return readArchiveSessionAs(t, t.Context(), pkg, leak, emit)
+}
+
+func readArchiveSessionAs(t *testing.T, ctx context.Context, pkg, leak string, emit func(db.Activity)) error {
+	t.Helper()
 	p := &scriptedProvider{uses: []llm.ContentBlock{toolUse("c1", "Bash", map[string]any{"command": "cat " + pkg + " > " + leak})}}
 	opts := agentcore.Options{Provider: p, Tools: []actool.CoreTool{actool.NewBash()}, DisableBackgroundTasks: true,
 		NonStreaming: true, MaxTurns: 3, PermissionMode: permission.ModeBypass, WorkingDir: t.TempDir()}
-	s, closeFn, err := newSession(t.Context(), opts, SessionInfo{Kind: "worker", ID: "w-673", Emit: emit})
+	s, closeFn, err := newSession(ctx, opts, SessionInfo{Kind: "worker", ID: "w-673", Emit: emit})
 	if err != nil {
 		return err
 	}
 	defer closeFn()
-	for _, err := range s.Prompt(t.Context(), "go") {
+	for _, err := range s.Prompt(ctx, "go") {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -89,8 +95,53 @@ func TestExecutionCapableSessionIsRefusedWithoutIsolation(t *testing.T) {
 	}
 }
 
-// The trusted administrator LAB mode runs the same session, flagged in the trace as not a secure multi-user
-// deployment, and the tool does reach the package: the control for the test above.
+// In the LAB mode, analysts and automatic work (no initiator: resumed workers, planner rounds, retests) are still
+// refused; only a session an administrator started gets its tools.
+func TestLabModeAdmitsOnlyAdministratorSessions(t *testing.T) {
+	iso := activateForTest(t, &fakePlatform{euid: 1000, lab: "1"})
+	pkg, leak := archiveFixture(t, iso)
+	for _, who := range []sandbox.Initiator{sandbox.InitiatorNone, sandbox.InitiatorAnalyst} {
+		err := readArchiveSessionAs(t, sandbox.WithInitiator(t.Context(), who), pkg, leak, nil)
+		if !errors.Is(err, sandbox.ErrExecutionNotIsolated) {
+			t.Errorf("initiator %q under LAB: err %v, want refused", who, err)
+		}
+	}
+	if _, err := os.Stat(leak); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the package was copied out")
+	}
+}
+
+// A session that was allowed loses its tools when isolation drops at run time: the next tool call is refused by the
+// same check, before the tool runs.
+func TestToolCallIsReauthorizedWhenIsolationDrops(t *testing.T) {
+	sandbox.Set(nil) // inactive: allowed in a test binary only
+	pkg := filepath.Join(t.TempDir(), "package.artex")
+	if err := os.WriteFile(pkg, []byte(archiveSentinel), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	leak := filepath.Join(t.TempDir(), "leak")
+	p := &scriptedProvider{uses: []llm.ContentBlock{toolUse("c1", "Bash", map[string]any{"command": "cat " + pkg + " > " + leak})}}
+	opts := agentcore.Options{Provider: p, Tools: []actool.CoreTool{actool.NewBash()}, DisableBackgroundTasks: true,
+		NonStreaming: true, MaxTurns: 3, PermissionMode: permission.ModeBypass, WorkingDir: t.TempDir()}
+	s, closeFn, err := newSession(t.Context(), opts, SessionInfo{Kind: "worker", ID: "w-drop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeFn()
+	activateForTest(t, &fakePlatform{euid: 1000}) // the status drops to unavailable
+	logs := captureLog(t)
+	for range s.Prompt(t.Context(), "go") {
+	}
+	if _, err := os.Stat(leak); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the tool ran after isolation dropped (%v)", err)
+	}
+	if !strings.Contains(logs.String(), "tool Bash refused: execution_not_isolated") {
+		t.Errorf("log: %s", logs.String())
+	}
+}
+
+// The trusted administrator LAB mode runs a session an administrator started, flagged in the trace as not a secure
+// multi-user deployment, and the tool does reach the package: the control for the refusal tests.
 func TestLabModeRunsTheSessionAndFlagsIt(t *testing.T) {
 	iso := activateForTest(t, &fakePlatform{euid: 1000, lab: "1"})
 	if iso.Deployment() != sandbox.DeploymentAdminLab || iso.View().MultiUserSupported || !iso.View().LabMode {
@@ -98,7 +149,7 @@ func TestLabModeRunsTheSessionAndFlagsIt(t *testing.T) {
 	}
 	pkg, leak := archiveFixture(t, iso)
 	var rec []db.Activity
-	if err := readArchiveSession(t, pkg, leak, func(a db.Activity) { rec = append(rec, a) }); err != nil {
+	if err := readArchiveSessionAs(t, sandbox.WithInitiator(t.Context(), sandbox.InitiatorAdmin), pkg, leak, func(a db.Activity) { rec = append(rec, a) }); err != nil {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(leak)
@@ -112,7 +163,7 @@ func TestLabModeRunsTheSessionAndFlagsIt(t *testing.T) {
 
 // A LAB value other than "1" does not turn the mode on.
 func TestLabModeNeedsExactlyOne(t *testing.T) {
-	for _, v := range []string{"true", "yes", "0", " on "} {
+	for _, v := range []string{"true", "yes", "0", " on ", " 1", "1 "} {
 		iso := activateForTest(t, &fakePlatform{euid: 1000, lab: v})
 		if iso.Lab() || iso.Deployment() != sandbox.DeploymentRestricted {
 			t.Errorf("%s=%q: lab=%v deployment=%s", sandbox.EnvAdminLab, v, iso.Lab(), iso.Deployment())
