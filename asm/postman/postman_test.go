@@ -518,6 +518,13 @@ func TestCredentialSegmentsAreWithheld(t *testing.T) {
 		{"user-profile-settings-2024-v3", false},
 		{"Get-User-Account-Settings-V2", false},
 		{"openapi.v3.yaml", false},
+		{"AWS.EC2.DescribeInstances", false},
+		{"AWS.EC2.Describe-Instances", false},
+		{"EU-WEST-1A.Prod.Cluster01", false},
+		{"IMG_20240101_123456.jpg", false},
+		{"main.a1b2c3d4e5f6a7b8.js", false}, // content-hashed asset
+		{"Microsoft.Graph.Beta.Users.Item.GetMemberGroups", false},
+		{"bootstrap-5.3.2.bundle.min.js", false},
 	} {
 		if got := credentialSegment(c.seg); got != c.want {
 			t.Errorf("credentialSegment(%q) = %v, want %v", c.seg, got, c.want)

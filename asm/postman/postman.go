@@ -787,25 +787,35 @@ var (
 // base64url run that is a vendor key, a long hex digest, or a long run that
 // mixes letter cases with digits the way random tokens do and identifiers do
 // not. Runs are checked one by one, so punctuation around a token hides
-// nothing, and checked again with '.', '-' and '_' removed, so a token split
-// into short pieces (aB3dE5gH9j.kL2mN4pQ6r) is still one token.
+// nothing. A token split by '.', '-' or '_' into pieces of at least 8
+// characters each (aB3dE5gH9j.kL2mN4pQ6r) is checked again as one run; shorter
+// pieces are acronyms, versions or extensions (AWS.EC2.DescribeInstances,
+// IMG_20240101_123456.jpg) and are not glued together.
 func credentialSegment(s string) bool {
 	if jwtRE.MatchString(s) {
 		return true
 	}
-	joined := strings.Map(func(r rune) rune {
-		if r == '.' || r == '-' || r == '_' {
-			return -1
+	for _, run := range strings.FieldsFunc(s, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-')
+	}) {
+		if credentialRun(run) {
+			return true
 		}
-		return r
-	}, s)
-	for _, v := range []string{s, joined} {
-		for _, run := range strings.FieldsFunc(v, func(r rune) bool {
-			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-')
-		}) {
-			if credentialRun(run) {
-				return true
-			}
+	}
+	pieces := strings.FieldsFunc(s, func(r rune) bool { return r == '.' || r == '-' || r == '_' })
+	if len(pieces) < 2 {
+		return false
+	}
+	for _, p := range pieces {
+		if len(p) < 8 {
+			return false
+		}
+	}
+	for _, run := range strings.FieldsFunc(strings.Join(pieces, ""), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9')
+	}) {
+		if credentialRun(run) {
+			return true
 		}
 	}
 	return false
