@@ -25,6 +25,11 @@ const RedactionPolicyVersion = "artex/http-import-redaction/v1"
 // Redacted replaces a masked value.
 const Redacted = "[redacted]"
 
+// maxParams bounds the parameters of one query, matrix list or header value
+// that are masked one by one. A value with more is masked whole: no client
+// sends that many, and masking each costs regexp runs.
+const maxParams = 64
+
 // minTokenBytes is the length of the shortest text tokenRe matches ("basic "
 // and eight characters).
 const minTokenBytes = 14
@@ -35,6 +40,10 @@ var (
 		"privatekey", "signature", "csrf", "xsrf", "otp", "saml", "assertion",
 	}
 	secretNames = map[string]bool{"sid": true, "key": true, "sig": true, "code": true, "ticket": true, "pin": true}
+	// secretSuffixes end a credential name such as Ocp-Apim-Subscription-Key,
+	// X-Functions-Key or subscription-key. Sec-WebSocket-Key is masked too,
+	// which costs nothing.
+	secretSuffixes = []string{"key", "secret", "token", "signature", "sig"}
 	// plainHeaders match a secret part but hold no secret.
 	plainHeaders = map[string]bool{
 		"www-authenticate": true, "proxy-authenticate": true, "access-control-allow-credentials": true,
@@ -63,6 +72,11 @@ func secretName(name string) bool {
 	n := nameSeparators.Replace(strings.ToLower(decoded))
 	if secretNames[n] {
 		return true
+	}
+	for _, sfx := range secretSuffixes {
+		if strings.HasSuffix(n, sfx) {
+			return true
+		}
 	}
 	for _, p := range secretParts {
 		if strings.Contains(n, p) {
@@ -116,6 +130,9 @@ func maskParam(p string) string {
 }
 
 func maskList(s, sep string) string {
+	if strings.Count(s, sep) >= maxParams {
+		return Redacted
+	}
 	parts := strings.Split(s, sep)
 	for i := range parts {
 		parts[i] = maskParam(parts[i])
@@ -178,6 +195,9 @@ func (e *Exchange) redactURL(u *url.URL) string {
 
 // maskText masks credentials inside a header value that is not itself one.
 func maskText(s string) string {
+	if strings.Count(s, "=") > maxParams {
+		return Redacted
+	}
 	s = userinfoRe.ReplaceAllString(s, "${1}"+Redacted+"@")
 	s = paramRe.ReplaceAllStringFunc(s, func(m string) string { return m[:1] + maskParam(m[1:]) })
 	return tokenRe.ReplaceAllString(s, Redacted)

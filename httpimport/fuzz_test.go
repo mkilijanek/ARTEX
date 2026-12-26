@@ -94,9 +94,9 @@ func FuzzRedaction(f *testing.F) {
 		secret := before + sentinel + after
 		q := url.QueryEscape(secret)
 		u := "https://" + url.UserPassword("u", secret).String() + "@a.test/p;jsessionid=" + url.PathEscape(secret) +
-			"?token=" + q + "&next=" + url.QueryEscape("/cb?code="+q) + "#" + url.PathEscape(secret)
+			"?token=" + q + "&subscription-key=" + q + "&next=" + url.QueryEscape("/cb?code="+q) + "#" + url.PathEscape(secret)
 		var hs []string
-		names := []string{"Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie", "X-Api-Key"}
+		names := []string{"Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie", "X-Api-Key", "Ocp-Apim-Subscription-Key", "X-Functions-Key"}
 		req := "GET / HTTP/1.1\r\n"
 		for _, n := range names {
 			hs = append(hs, harHeader(n, secret))

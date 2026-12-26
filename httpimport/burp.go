@@ -14,7 +14,11 @@ import (
 type burpItem struct {
 	fields map[string]string
 	base64 map[string]bool
+	seen   map[string]bool // every child element, imported or not
 }
+
+// maxBurpFields caps the child elements of one <item>.
+const maxBurpFields = 32
 
 var burpFields = map[string]bool{"url": true, "method": true, "status": true, "request": true, "response": true}
 
@@ -75,15 +79,18 @@ func ParseBurp(r io.Reader, opts Options) (*Result, error) {
 				if index == o.MaxEntries {
 					return nil, docErr(ErrTooManyEntries, "")
 				}
-				item = &burpItem{fields: map[string]string{}, base64: map[string]bool{}}
+				item = &burpItem{fields: map[string]string{}, base64: map[string]bool{}, seen: map[string]bool{}}
 			case 3:
 				field = t.Name.Local
 				text.Reset()
+				// Burp writes about 14 fields, each once; the cap bounds the
+				// tokens one item can make the decoder produce.
+				if len(item.seen) == maxBurpFields || item.seen[field] {
+					return nil, &Error{Kind: ErrMalformed, Entry: index, Detail: "duplicate or too many fields"}
+				}
+				item.seen[field] = true
 				if !burpFields[field] {
 					break
-				}
-				if _, dup := item.fields[field]; dup {
-					return nil, &Error{Kind: ErrMalformed, Entry: index, Detail: "duplicate field"}
 				}
 				for _, a := range t.Attr {
 					if a.Name.Local == "base64" {

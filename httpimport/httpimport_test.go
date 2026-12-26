@@ -89,6 +89,13 @@ func burpItemXML(u, req, resp string) string {
 		u, e([]byte(req)), e([]byte(resp)))
 }
 
+var manyBurpFields = func() (s string) {
+	for i := range maxBurpFields - 2 { // with url, request and response one too many
+		s += fmt.Sprintf("<f%d/>", i)
+	}
+	return s
+}()
+
 const (
 	okURL = "https://a.test/"
 	okReq = "GET / HTTP/1.1\r\nHost: a.test\r\n\r\n"
@@ -143,6 +150,8 @@ func TestRejects(t *testing.T) {
 		{"burp stray element", ParseBurp, "<items><S3NTINEL/></items>", Options{}, ErrMalformed},
 		{"burp nested element", ParseBurp, "<items><item><request><b/></request></item></items>", Options{}, ErrMalformed},
 		{"burp duplicate field", ParseBurp, "<items><item><url>a</url><url>b</url></item></items>", Options{}, ErrMalformed},
+		{"burp duplicate unknown field", ParseBurp, burp(strings.Replace(burpItemXML(okURL, okReq, ""), "<item>", "<item><a/><a/>", 1)), Options{}, ErrMalformed},
+		{"burp too many fields", ParseBurp, burp(strings.Replace(burpItemXML(okURL, okReq, ""), "<item>", "<item>"+manyBurpFields, 1)), Options{}, ErrMalformed},
 		{"burp stylesheet", ParseBurp, `<?xml-stylesheet href="x"?><items/>`, Options{}, ErrMalformed},
 		{"burp charset", ParseBurp, `<?xml version="1.0" encoding="utf-7"?><items/>`, Options{}, ErrMalformed},
 		{"burp external entity", ParseBurp, `<!DOCTYPE items [<!ENTITY x SYSTEM "file:///etc/passwd">]><items><item><url>&x;</url></item></items>`, Options{}, ErrXMLEntity},
@@ -322,5 +331,84 @@ func TestImportsStayPure(t *testing.T) {
 				t.Errorf("%s imports %s", f, path)
 			}
 		}
+	}
+}
+
+// Credential names, in every slot of both formats: request and response
+// headers, and parameters of the request URL, Referer and Location.
+func TestCredentialNames(t *testing.T) {
+	headers := []string{
+		"Ocp-Apim-Subscription-Key", "X-Functions-Key", "X-Key", "X-Api-Key", "Api-Key", "X-Client-Secret",
+		"X-Auth-Token", "X-Csrf-Token", "X-Signature", "X-Hub-Signature-256", "X-Request-Sig", "X-Goog-Api-Key",
+	}
+	params := []string{
+		"subscription-key", "subscription_key", "x-functions-key", "key", "apikey", "api_key", "code",
+		"client_secret", "access_token", "id_token", "sig", "signature", "X-Amz-Signature", "hmac_sig",
+	}
+	for _, n := range headers {
+		if got, _ := redactHeader(n, sentinel); got != Redacted {
+			t.Errorf("header %s kept %q", n, got)
+		}
+	}
+	for _, p := range params {
+		q := "?a=1&" + p + "=" + sentinel
+		u := "https://a.test/p" + q
+		hreq := harHeader("Referer", u)
+		hresp := harHeader("Location", "/next"+q) + "," + harHeader("Content-Location", u)
+		var raw string
+		for _, n := range headers {
+			hreq += "," + harHeader(n, sentinel)
+			hresp += "," + harHeader(n, sentinel)
+			raw += n + ": " + sentinel + "\r\n"
+		}
+		harDoc := har(fmt.Sprintf(`{"request":{"method":"GET","url":%s,"headers":[%s]},"response":{"status":302,"headers":[%s]}}`,
+			quote(u), hreq, hresp))
+		req := "GET /p" + q + " HTTP/1.1\r\nHost: a.test\r\nReferer: " + u + "\r\n" + raw + "\r\n"
+		resp := "HTTP/1.1 302 Found\r\nLocation: /next" + q + "\r\nContent-Location: " + u + "\r\n" + raw + "\r\n"
+		for _, in := range []struct {
+			parse parseFunc
+			doc   string
+		}{{ParseHAR, harDoc}, {ParseBurp, burp(burpItemXML(u, req, resp))}} {
+			res, err := in.parse(strings.NewReader(in.doc), Options{})
+			if err != nil {
+				t.Fatalf("%s: %v", p, err)
+			}
+			if len(res.Exchanges) != 1 || res.Exchanges[0].Status != 302 {
+				t.Fatalf("%s: %+v", p, res)
+			}
+			out, _ := json.Marshal(res)
+			if strings.Contains(string(out), sentinel) {
+				t.Errorf("%s: credential survived: %s", p, out)
+			}
+		}
+	}
+	// Names that hold no credential stay readable.
+	for _, n := range []string{"Content-Type", "Accept", "Host", "X-Request-Id", "Cache-Control"} {
+		if got, _ := redactHeader(n, "v"); got != "v" {
+			t.Errorf("%s masked", n)
+		}
+	}
+	if got, _ := redactHeader("Location", "/next?page=2&sort=asc"); got != "/next?page=2&sort=asc" {
+		t.Errorf("plain query masked: %q", got)
+	}
+}
+
+// Past maxParams, a query, matrix list or header value is masked whole.
+func TestParamLimit(t *testing.T) {
+	many := strings.Repeat("a=b&", maxParams) + "z=1"
+	u, err := url.Parse("https://a.test/p?" + many)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var e Exchange
+	if got := e.redactURL(u); got != "https://a.test/p?"+Redacted {
+		t.Errorf("got %q", got)
+	}
+	if got, _ := redactHeader("Link", "<https://a.test/?"+many+">"); got != Redacted {
+		t.Errorf("header got %q", got)
+	}
+	few := strings.Repeat("a=b&", maxParams-2) + "z=1"
+	if got, _ := redactHeader("Location", "/p?"+few); got != "/p?"+few {
+		t.Errorf("under the limit got %q", got)
 	}
 }
