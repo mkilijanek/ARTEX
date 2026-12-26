@@ -620,12 +620,21 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 		return ExecResponse{}, fmt.Errorf("%w: task %s worker was removed", ErrNotFound, taskID)
 	}
 
+	// The wrapper replaces a timeout_ms <= 0 with 600000 (DefaultTimeoutMS). Use the same
+	// effective value here, so the wrapper's timer, the stream deadline and the timeout check
+	// below all agree, also for a caller that skipped ValidateExecRequest.
+	timeoutMS := req.TimeoutMS
+	if timeoutMS <= 0 {
+		timeoutMS = DefaultTimeoutMS
+	}
+	timeout := time.Duration(timeoutMS) * time.Millisecond
+
 	// Wrap argv with artex-exec-wrap so every exec gets its own process group,
 	// enforces timeout_ms (SIGTERM group -> 5s -> SIGKILL -> exit 124) without
 	// relying on any agent-writable state.
 	wrappedArgv := append([]string{
 		"/usr/local/bin/artex-exec-wrap",
-		strconv.Itoa(req.TimeoutMS),
+		strconv.Itoa(timeoutMS),
 		"--",
 	}, req.Argv...)
 
@@ -660,9 +669,12 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 	}
 
 	// Give the HTTP start stream a small buffer over timeout_ms (5s SIGKILL grace + 5s slack).
-	execCtx, cancel := context.WithTimeout(ctx, time.Duration(req.TimeoutMS)*time.Millisecond+12*time.Second)
+	execCtx, cancel := context.WithTimeout(ctx, timeout+12*time.Second)
 	defer cancel()
 
+	// The wrapper's timer starts after this request reaches it, so a wrapper timeout is never
+	// observed here as less than timeout_ms after this point.
+	execStarted := time.Now()
 	startResp, err := b.dockerDo(execCtx, http.MethodPost, "/exec/"+url.PathEscape(created.ID)+"/start", map[string]any{
 		"Detach": false,
 		"Tty":    false,
@@ -698,7 +710,10 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 	}
 
 	exitCode := *ins.ExitCode
-	timedOut := exitCode == 124
+	// 124 is also what the command itself may return (GNU timeout, or "exit 124"). It is the
+	// wrapper's timeout only once timeout_ms has passed: before that the wrapper had not killed
+	// anything, and the code is the command's own, which must not destroy the task's container.
+	timedOut := exitCode == 124 && time.Since(execStarted) >= timeout
 	if timedOut || ctx.Err() != nil {
 		// Process-group timeout cannot kill setsid/double-fork descendants.
 		// Destroy the captured container, including its PID namespace and cgroup.
