@@ -79,6 +79,19 @@ All notable changes to this project are documented in this file. The format is b
   (`web/e2e-real/check-report.mjs`) fails it when a browser ran no tests or fewer than 25, or any test was skipped,
   flaky or failed. The Playwright report and traces are uploaded on failure.
 
+### Changed: a release publishes nothing unless the security audit of its commit passes (Refs #555)
+
+- Owner decision on #555 (option B): `release.yml` calls `security-audit.yml` (now also `workflow_call`) for the
+  commit it publishes, with the release tag as `release_candidate`. `release`, `ghcr`, `sandbox-images`,
+  `ghcr-signal` and `docker` all need it, so a failed, cancelled or skipped audit, a scanner error included, stops
+  every publication. The build jobs (`frontend`, `binaries`, `signal-test`) still run in parallel with it.
+- `scripts/security-audit.sh python` reads `ARTEX_AUDIT_CANDIDATE` (allowed in CI): an exception recorded for another
+  release lapses; one recorded for the candidate before its tag exists is checked as if the tag were on HEAD; an
+  existing candidate tag must point to the audited commit; a malformed candidate is a scanner error. It never keeps
+  an exception recorded for another release alive. `security-audit.yml` takes the same input on `workflow_dispatch`.
+- Option A: `docs/RELEASE-SIGNING.md` gains a pre-tag checklist item: the audit must be green on the exact release
+  candidate before the tag is created.
+
 ### Added: weekly Go, npm and Python security audit workflow, restrained Dependabot (Refs #555, #528)
 
 - Failure policy (owner decision of 2026-12-25 on #555): any govulncheck finding fails; any npm advisory fails; a
