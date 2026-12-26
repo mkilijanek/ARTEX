@@ -4,6 +4,26 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: sandbox-required WebFetch and http tool reach in-scope domain targets again (Refs #658)
+
+- With `ARTEX_SANDBOX=required` (the default), the sandbox scope dialer passed the address it pinned to `TargetGuard`, which keyed its checked set by host name. Every directly dialled in-scope **domain** was therefore refused with `TARGET_POLICY_UNAVAILABLE` (the http tool showed `request failed: other`). Only IP literals worked. The guard now looks up the name the sandbox dialer pinned, and dials the sandbox's address only if it also checked that address for the same name and port. Both checks still apply, and a disagreement between them is refused. A proxy configured by name now matches as well. Unchanged: with capture on, required mode refuses the loopback recording proxy (#647).
+- Refusals at connection time and on redirect hops are now typed (`*agent.TargetError`, `errors.Is(err, agent.ErrPolicyRefused)`) and reach WebFetch and the http tool as their code instead of `request failed: other`: `TARGET_SANDBOX_MISMATCH` when the sandbox pinned a name to an address the target policy did not check for that name, `SANDBOX_EGRESS_DENIED` when the task's sandbox scope refuses a connection or redirect hop (fixed reason, no host or address), and the existing `TARGET_*` codes for the target policy and the control-plane denylist. Each redirect hop is decided by both layers for its own name; an approval for one name never authorises another.
+- WebFetch now runs the sandbox scope check on every redirect hop's URL as the http tool does. Through a WebFetch or environment proxy the sandbox dialer only sees the proxy, so a redirect hop outside the task scope used to be fetched through the proxy with the target policy's approval alone. The initial-URL sandbox refusal of both tools is now `SANDBOX_EGRESS_DENIED` with a fixed reason too (it used to forward the sandbox's text, which can name resolved addresses).
+
+### Fixed: ASM no longer reports a TLS value the run did not observe as a certificate change (Refs #654)
+
+- In a partial run or a run with a coverage version, a baseline TLS value that the current run lacks is now carried into
+  `assets.json` and produces no `certificate_changes` entry. This covers the whole `tls` (TLS probe not run, failed,
+  timed out, interrupted) or a single empty `fingerprint`, `issuer` or `not_after`. It used to produce false `X -> ""`
+  entries, then `"" -> X` entries on the next run that observed the same certificate. With a coverage version the
+  carried value is listed in `changes.json` `unverified` with the new kind `tls`, reason `not_capable` (ADR 0022 C1: no
+  check can establish a TLS value absent). A different certificate that the run observed is still a change. A legacy
+  complete run keeps the legacy rule. A legacy partial run, such as a salvaged interrupted run, now carries the value too.
+- The carry ends only when the asset is removed, or when, in a run with a coverage version, a qualifying `port_scan`
+  closed every port of the asset and the run observed no other port (owner decision Q2 on #654). The closure is listed
+  in `closed_ports`, with no certificate change to an empty value. ADR 0022 section 2.4 records this narrow TLS-only
+  exception.
+
 ### Security: the recording proxy listens on the container's loopback and is no longer published (Refs #657)
 
 - The traffic recording proxy has no authentication. The image started it with `-proxy :8788`, so it listened on
@@ -53,6 +73,58 @@ All notable changes to this project are documented in this file. The format is b
 - The job is meant to become a required check: it has no paths filter, keeps `retries: 0`, and a report gate
   (`web/e2e-real/check-report.mjs`) fails it when a browser ran no tests or fewer than 25, or any test was skipped,
   flaky or failed. The Playwright report and traces are uploaded on failure.
+
+### Changed: a release publishes nothing unless the security audit of its commit passes (Refs #555)
+
+- Owner decision on #555 (option B): `release.yml` calls `security-audit.yml` (now also `workflow_call`) for the
+  commit it publishes, with the release tag as `release_candidate`. `release`, `ghcr`, `sandbox-images`,
+  `ghcr-signal` and `docker` all need it, so a failed, cancelled or skipped audit, a scanner error included, stops
+  every publication. The build jobs (`frontend`, `binaries`, `signal-test`) still run in parallel with it.
+- `scripts/security-audit.sh python` reads `ARTEX_AUDIT_CANDIDATE` (allowed in CI): an exception recorded for another
+  release lapses; one recorded for the candidate before its tag exists is checked as if the tag were on HEAD; an
+  existing candidate tag must point to the audited commit; a malformed candidate is a scanner error. It never keeps
+  an exception recorded for another release alive. `security-audit.yml` takes the same input on `workflow_dispatch`.
+- Option A: `docs/RELEASE-SIGNING.md` gains a pre-tag checklist item: the audit must be green on the exact release
+  candidate before the tag is created.
+
+### Added: weekly Go, npm and Python security audit workflow, restrained Dependabot (Refs #555, #528)
+
+- Failure policy (owner decision of 2026-12-25 on #555): any govulncheck finding fails; any npm advisory fails; a
+  Python advisory fails unless an owner-approved, unexpired exception covers it; Go modules that are only in the
+  module graph are a warning with evidence; a scanner that fails to run is never a clean result.
+- `.github/workflows/security-audit.yml` runs weekly (Monday 04:23 UTC), on demand, on `v*m` release tags, and on pull
+  requests that change
+  `go.mod`/`go.sum`, either npm lockfile, a Python manifest or exception file (`scripts/detect/requirements*.txt`,
+  `scripts/detect/osv-scanner.toml`, and under `docker/` any `requirements*.txt`, `*.lock` or `osv-scanner.toml`,
+  including `docker/python-libs/osv-scanner.toml`) or the audit files themselves. Permissions
+  are `contents: read` only, actions are pinned by SHA, scanners are pinned by version (govulncheck v1.11.0,
+  osv-scanner v2.8.1, both installed with `go install`, so the Go checksum database verifies them), and no secret is used.
+  There is one job per ecosystem (`audit-go`, `audit-npm`, `audit-python`). Nothing from the manifests is installed,
+  upgraded or dismissed.
+- `scripts/security-audit.sh go|npm|python` holds the logic, so a local run does exactly what CI does. Exit 0 means no
+  findings, 1 means findings, 2 means a scanner error. A failed or silent scanner is never reported as clean.
+  - **Go:** govulncheck on `./...`, with each finding shown as called, imported or required. osv-scanner then checks
+    `go list -m all` for modules that are only in the module graph. Those findings are a warning, not a failure (see
+    #553), listed with `go mod why -m` for each module as evidence that it is not built.
+  - **npm:** `npm audit --package-lock-only` for `web/` and `skills/api-recon/scripts/`, run both with and without
+    `--omit=dev`, so findings are split into runtime and dev/build.
+  - **Python:** osv-scanner on each hash-pinned Python manifest listed in the script: the Sigma compiler
+    requirements (required), and `docker/python-libs/requirements.txt` (optional until it is on main; the summary
+    says NOT SCANNED while it is absent).
+- `scripts/detect/osv-scanner.toml` holds only exceptions the owner has explicitly approved. The single entry is
+  diskcache GHSA-w8v5-vhqr-4h9v (Dependabot alert 137, #556), a short-lived exception approved on 2026-12-25 that
+  expires on 2027-01-24 or at the first release after v0.8.9m, whichever comes first. The script checks every entry:
+  an approval line with date and release, a UTC `effectiveUntil` at most 30 days after the approval, no other kind of
+  ignore rule (otherwise exit 2). Once the date passes or any `v*m` tag other than the recorded release or one of its
+  ancestors exists, the exception is not applied and the job fails, so it is never renewed silently. Every tag in the
+  clone counts, not only those reachable from HEAD, so a release tagged outside main also lapses it in the weekly run.
+  A shallow clone, a clone without `v*m` tags or a recorded release tag missing from the clone is a scanner error
+  (exit 2). The summary lists it.
+- `.github/dependabot.yml`: gomod (`/`) and npm (`/web`, `/skills/api-recon/scripts`) weekly with at most 3 open PRs,
+  github-actions and docker (`/`, `/docker/base`, `/docker/signal`) monthly with at most 2; minor and patch updates
+  grouped per ecosystem, security updates grouped for Go and npm. pip (`/scripts/detect`) gets security updates only
+  (`open-pull-requests-limit: 0`), since the owner picks the Sigma compiler versions in the lab. No auto-merge.
+- `scripts/security-audit.sh` was added to the shellcheck step of `ci.yml`.
 
 ### Changed: ASM `assets.json` and `changes.json` are written from the durable model (#386, Refs #393)
 

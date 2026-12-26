@@ -119,6 +119,19 @@ Other refusals:
   model gets a fixed reason, not the store error.
 - `TARGET_UNRESOLVED`: the name does not resolve locally and no global or
   environment proxy is set.
+- `TARGET_SANDBOX_MISMATCH` (`ARTEX_SANDBOX=required`): the sandbox egress policy
+  pinned the destination name to an address this policy did not check for that same
+  name and port. Neither layer's approval stands in for the other's.
+- `SANDBOX_EGRESS_DENIED` (`ARTEX_SANDBOX=required`): the task's sandbox scope refused
+  a connection or a redirect hop. The reason is fixed and carries no host or address.
+
+In `ARTEX_SANDBOX=required` mode both layers decide every hop for its own name: the
+sandbox scope pins an address for the name, and that address is dialled only if this
+policy checked it for the same name and port. Each redirect hop's URL is also checked
+against the sandbox scope, so a hop sent through a proxy (where the sandbox sees only the
+proxy connection) still gets both decisions. These refusals are typed
+(`*agent.TargetError`, `errors.Is(err, agent.ErrPolicyRefused)`), so the http tool and
+WebFetch report the code, not a generic connection error.
 
 On a direct connection, ARTEX dials only the addresses it checked, so a second DNS
 answer cannot change the destination. When IP or CIDR allow rules alone admit a

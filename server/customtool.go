@@ -563,7 +563,8 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	if agent.SandboxRequired() {
 		sbPolicy = agent.SandboxEgressPolicy(ctx)
 		if err := sbPolicy.CheckURL(ctx, rawURL); err != nil {
-			return actool.Errorf("sandbox http tool blocked: " + err.Error()), nil
+			// Typed, fixed reason: the sandbox's text names hosts and resolved addresses.
+			return refusalResult(agent.SandboxRefusal(0), refuse)
 		}
 		if proxyStr == "" {
 			tr.Proxy = nil
@@ -600,7 +601,7 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	client.CheckRedirect = func(r *http.Request, via []*http.Request) error {
 		if sbPolicy != nil {
 			if err := sbPolicy.CheckURL(r.Context(), r.URL.String()); err != nil {
-				return fmt.Errorf("sandbox http tool blocked redirect: %w", err)
+				return agent.SandboxRefusal(len(via)) // typed refusal, not a transport failure
 			}
 		}
 		if err := guard.CheckRedirect(r, via); err != nil {
@@ -679,6 +680,9 @@ func errClass(err error) string {
 	var unknownCA x509.UnknownAuthorityError
 	var hostErr x509.HostnameError
 	switch {
+	case errors.Is(err, agent.ErrPolicyRefused):
+		// Backstop: callers map a *agent.TargetError to its code first (refusalResult).
+		return "policy_refused"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
 	case errors.Is(err, context.Canceled):
