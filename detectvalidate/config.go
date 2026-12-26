@@ -48,6 +48,9 @@ type Config struct {
 	SigmaCompiler string
 	SigmaArgs     []string
 	Liveness      map[string]string
+	// SigmaTrust gates the compiler: it runs only while tool isolation is enforced and lower-trust processes cannot
+	// change its files (compiler_trust.go). main sets it after isolation start-up; the zero value refuses it.
+	SigmaTrust CompilerTrust
 }
 
 func (c Config) String() string {
@@ -104,7 +107,7 @@ func (c Config) Build(recordingProxyAddr string) (Validator, error) {
 	}
 	var comp SigmaCompiler = UnavailableCompiler{}
 	if c.SigmaCompiler != "" {
-		comp = ExecCompiler{Path: c.SigmaCompiler, Args: c.SigmaArgs}
+		comp = c.SigmaTrust.gateCompiler(c.SigmaCompiler, c.SigmaArgs, ExecCompiler{Path: c.SigmaCompiler, Args: c.SigmaArgs})
 	}
 	return NewStandard(comp, cl, Options{MinAge: c.MinAge, SampleRows: c.SampleRows, Liveness: c.Liveness}), nil
 }

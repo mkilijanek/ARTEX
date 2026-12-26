@@ -200,6 +200,10 @@ func run() int {
 	}
 
 	options := []server.Option{server.WithControlPlane(*addr, *proxy), server.WithEnvLLM(envLLM, envLLMOK)}
+	// The Sigma compiler runs as the server's user: it is refused unless tool isolation is enforced (#556).
+	detectCfg.SigmaTrust = detectvalidate.CompilerTrust{
+		IsolationStatus: func() string { return string(sandbox.Current().Status()) }, ToolUID: sandbox.ToolUID, Logf: log.Printf,
+	}
 	if dv, err := detectCfg.Build(*proxy); err != nil {
 		log.Printf("[detect] validation backend not started: %v", err)
 	} else if dv != nil {

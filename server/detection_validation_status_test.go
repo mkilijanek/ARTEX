@@ -40,6 +40,19 @@ func TestDetectionStatusReportsTheValidationBackendWithoutSecrets(t *testing.T) 
 	if v["configured"] != true || v["sigma_compiler"] != false || v["samples"] != false || v["ingest_delay_seconds"] != float64(600) {
 		t.Fatalf("configured validator without a compiler: %v", v)
 	}
+	// A configured compiler that the server refuses (here the zero CompilerTrust: no isolation status, and tool uid 0
+	// owns /bin/true, so the file system check refuses it first) is reported as such, with a reason that names no path.
+	dv, err := detectvalidate.Config{Enabled: true, SigmaCompiler: "/bin/true", Creds: detectvalidate.Credentials{
+		TenantID: "11111111-1111-1111-1111-111111111111", ClientID: "22222222-2222-2222-2222-222222222222",
+		ClientSecret: "s3cr3t-value", WorkspaceID: "33333333-3333-3333-3333-333333333333"}}.Build("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.a.s.detectValidator = dv
+	v = statusValidation(t, h)
+	if why, _ := v["sigma_compiler_refused"].(string); v["sigma_compiler"] != false || why == "" || strings.Contains(why, "/") {
+		t.Fatalf("refused compiler: %v", v)
+	}
 	// An unconfigured validator (no client) is reported as not configured, and nothing in the body names a path or id.
 	h.a.s.detectValidator = detectvalidate.NewStandard(nil, nil, detectvalidate.Options{})
 	if v := statusValidation(t, h); v["configured"] != false {
