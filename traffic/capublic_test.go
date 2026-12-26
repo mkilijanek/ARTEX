@@ -23,6 +23,7 @@ func openForCA(t *testing.T) (*Traffic, string) {
 // The CA certificate tools must trust is published in the data directory's public folder, where
 // the tool user can read it while the rest of the traffic store is closed to it.
 func TestPublishCACopiesTheCertificateToThePublicFolder(t *testing.T) {
+	standInRoots(t)
 	tr, data := openForCA(t)
 	src := filepath.Join(data, "traffic", "_ca", "mitmproxy-ca-cert.pem")
 	want, err := os.ReadFile(src)
@@ -56,14 +57,14 @@ func TestPublishCACopiesTheCertificateToThePublicFolder(t *testing.T) {
 			t.Errorf("owner %d", st.Uid)
 		}
 	}
-	// no temporary file is left behind
+	// no temporary file is left behind: the certificate and the bundle only
 	ents, _ := os.ReadDir(pub)
-	if len(ents) != 1 {
+	if len(ents) != 2 {
 		t.Errorf("files in the public folder: %v", ents)
 	}
 	// the private key stays where it was and is not copied
 	for _, e := range ents {
-		if e.Name() != "traffic-ca-cert.pem" {
+		if e.Name() != "traffic-ca-cert.pem" && e.Name() != "traffic-ca-bundle.pem" {
 			t.Errorf("unexpected file %s", e.Name())
 		}
 	}

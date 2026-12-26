@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -96,4 +98,34 @@ func TestToolEnvCaptureOnKeepsTheRecordingProxyAndCA(t *testing.T) {
 			t.Errorf("toolEnv with CA missing %s: %v", want, env)
 		}
 	}
+}
+
+// Capture on with a published bundle: the variables that replace a client's trust store name the
+// bundle (system roots plus the CA, so a host the proxy tunnels still verifies); NODE_EXTRA_CA_CERTS
+// adds to node's roots and keeps the CA alone. Without a bundle every variable names the CA.
+func TestToolEnvPointsTrustStoreVariablesAtTheBundle(t *testing.T) {
+	dir := t.TempDir()
+	ca := filepath.Join(dir, "traffic-ca-cert.pem")
+	bundle := filepath.Join(dir, "traffic-ca-bundle.pem")
+	if err := os.WriteFile(ca, []byte("ca"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	replacing := []string{"SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "GIT_SSL_CAINFO"}
+	check := func(wantReplacing string) {
+		t.Helper()
+		env := toolEnv("http://127.0.0.1:8788", ca)
+		for _, name := range replacing {
+			if v, _ := envValue(env, name); v != wantReplacing {
+				t.Errorf("%s = %q, want %q", name, v, wantReplacing)
+			}
+		}
+		if v, _ := envValue(env, "NODE_EXTRA_CA_CERTS"); v != ca {
+			t.Errorf("NODE_EXTRA_CA_CERTS = %q, want the CA %q", v, ca)
+		}
+	}
+	check(ca)
+	if err := os.WriteFile(bundle, []byte("bundle"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	check(bundle)
 }
