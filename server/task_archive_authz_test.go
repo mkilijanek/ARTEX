@@ -405,3 +405,25 @@ func TestTaskArchiveCreationIsAudited(t *testing.T) {
 		t.Errorf("an audit line names a package path: %q", logged)
 	}
 }
+
+// Requests the handlers reject before any object is reached are audited too: an invalid id on a single restore or
+// delete, and a malformed batch.
+func TestTaskArchiveRejectedRequestsAreAudited(t *testing.T) {
+	g := &archiveAuthzRig{newAcctRig(t)}
+	for _, c := range []struct{ method, path, body, want string }{
+		{"POST", "/api/task-archives/x/restore", "{}", "action=restore archive=- task=- operator=ARTEX uid="},
+		{"DELETE", "/api/task-archives/x", "", "action=delete archive=- task=- operator=ARTEX uid="},
+		{"POST", "/api/task-archives/restore/batch", `{"archive_ids":[]}`, "action=restore archive=- task=- operator=ARTEX"},
+		{"POST", "/api/task-archives/delete/batch", `not json`, "action=delete archive=- task=- operator=ARTEX"},
+		{"POST", "/api/tasks/archive/batch", `{"task_ids":[]}`, "action=create archive=- task=- operator=ARTEX"},
+	} {
+		before := g.logs.String()
+		w := g.call(c.method, c.path, g.adminTok, c.body)
+		if w.Code != 400 {
+			t.Errorf("%s %s: %d, want 400", c.method, c.path, w.Code)
+		}
+		if line := strings.TrimPrefix(g.logs.String(), before); !strings.Contains(line, c.want) {
+			t.Errorf("%s %s: no audit line %q in %q", c.method, c.path, c.want, line)
+		}
+	}
+}

@@ -503,6 +503,7 @@ func (s *Server) queueTaskArchive(w http.ResponseWriter, r *http.Request) {
 func (s *Server) queueTaskArchiveRestore(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathInt(r, "id")
 	if !ok {
+		auditArchive(r, "restore", "-", "-", "invalid_id")
 		writeErr(w, 400, "invalid archive id")
 		return
 	}
@@ -519,6 +520,7 @@ func (s *Server) queueTaskArchiveRestore(w http.ResponseWriter, r *http.Request)
 func (s *Server) queueTaskArchiveDelete(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathInt(r, "id")
 	if !ok {
+		auditArchive(r, "delete", "-", "-", "invalid_id")
 		writeErr(w, 400, "invalid archive id")
 		return
 	}
@@ -535,15 +537,18 @@ func (s *Server) queueTaskArchiveDelete(w http.ResponseWriter, r *http.Request) 
 func (s *Server) queueTaskArchivesBatch(w http.ResponseWriter, r *http.Request) {
 	var request archiveBatchRequest
 	if err := decode(r, &request); err != nil {
+		auditArchive(r, "create", "-", "-", "bad_request")
 		writeErr(w, 400, err.Error())
 		return
 	}
 	parsed := normalizeBatchTaskIDs(request.TaskIDs)
 	if len(parsed) == 0 {
+		auditArchive(r, "create", "-", "-", "bad_request")
 		writeErr(w, 400, "task_ids cannot be empty")
 		return
 	}
 	if len(parsed) > 100 {
+		auditArchive(r, "create", "-", "-", "bad_request")
 		writeErr(w, 400, "at most 100 tasks can be processed at once")
 		return
 	}
@@ -577,11 +582,13 @@ func (s *Server) queueTaskArchivesBatch(w http.ResponseWriter, r *http.Request) 
 func (s *Server) queueTaskArchiveActionBatch(w http.ResponseWriter, r *http.Request, action string) {
 	var request archiveBatchRequest
 	if err := decode(r, &request); err != nil {
+		auditArchive(r, action, "-", "-", "bad_request")
 		writeErr(w, 400, err.Error())
 		return
 	}
 	ids, err := normalizeArchiveIDs(request.ArchiveIDs)
 	if err != nil {
+		auditArchive(r, action, "-", "-", "bad_request")
 		writeErr(w, 400, err.Error())
 		return
 	}
