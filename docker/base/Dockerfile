@@ -19,7 +19,7 @@
 # user through the same privilege drop the server uses.
 
 # ------------------------------------------------------------------- core ---
-FROM python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df AS core
+FROM python:3.15-slim-bookworm@sha256:d774b04182cb28e408cc2857045ca7de23fcd4e813e901ea7c7038c0f43c8017 AS core
 ARG TARGETARCH
 # Common tools: ripgrep / curl / vim, plus a set of recon staples (add/remove as needed).
 # Node 22.x is the official nodejs.org tarball, unpacked into /usr (the layout the NodeSource package had):
