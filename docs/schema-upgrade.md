@@ -1334,6 +1334,12 @@ refuse. This is older behaviour, not new in this release, but after a restore in
 looks like data loss. If the console asks for first-run setup after an upgrade or a restore, stop and compare the
 database name in `ARTEX_PG_DSN` (or `POSTGRES_DB` with Docker Compose) with the one you restored into.
 
+**Sessions after a restore or an upgrade.** The JWT signing key is not in the database dump or the `data/` archive:
+the server keeps `jwt.key` next to its executable (`/app/jwt.key` in the image, the container's writable layer). An
+upgrade or a restore that recreates the container generates a new key, and every user must log in again; nothing
+else depends on the key. A restore into a container that keeps its key leaves sessions valid whose account's token
+version matches the restored row, including sessions ended after the dump; recreate the container to end them all.
+
 With Docker Compose, `ARTEX_SCHEMA_ALLOW_NEWER` is read from `.env` and passed to the container by
 `docker-compose.yml`; an empty value means it is not set.
 

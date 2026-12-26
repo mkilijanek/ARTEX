@@ -133,8 +133,10 @@ services:
       - /tmp:size=${ARTEX_TMP_SIZE:-1g},mode=1777,exec
       - /run/artex-tmp:size=${ARTEX_SERVER_TMP_SIZE:-256m},mode=0711,exec
     volumes:
-      # Bind the data directory (jwt.key, SQLite, etc.) to data/ in the project root,
-      # so it is easy to inspect/back up on the host and survives container rebuilds.
+      # Bind the data directory (SQLite, workspaces, evidence, etc.) to data/ in the project root,
+      # so it is easy to inspect/back up on the host and survives container rebuilds. The JWT signing
+      # key is not in it: it is /app/jwt.key, next to the executable, in the container's writable
+      # layer, so recreating the container generates a new key and every user must log in again.
       - ./data:/app/data
       # Mount skills/ from the project root as the live skills directory. It hides the image's own
       # /app/skills, but not /app/skills.dist: at start (and with `artex skills sync`) the server copies
