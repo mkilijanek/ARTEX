@@ -43,12 +43,12 @@ func dropSchemaClaimsMigrationIfRecorded(t *testing.T, d *DB) {
 func TestMigrationAPISchemaClaimsOlderBinaryRefusesUnlessAllowed(t *testing.T) {
 	tmp := migrationTemp(t, "apiclaimolder")
 	startMigrated(t, tmp, embeddedMigrations())
-	older := migrationSet(t, fstest.MapFS{schemaClaimsMigration: nil, partialReasonMigration: nil, assetInventoryMigration: nil, runCoverageMigration: nil, discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil, indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil})
+	older := migrationSet(t, fstest.MapFS{schemaClaimsMigration: nil, partialReasonMigration: nil, assetInventoryMigration: nil, runCoverageMigration: nil, discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil, indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil, listedMigration: nil})
 
 	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "")
 	requireRefusal(t, tmp, older, "unknown", "5013", schemaClaimsMigration, "ARTEX_SCHEMA_ALLOW_NEWER")
 
-	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5025") // 5014 to 5024 are on record too
+	t.Setenv("ARTEX_SCHEMA_ALLOW_NEWER", "5026") // 5014 to 5024 are on record too
 	startMigrated(t, tmp, older)
 	conn := tmp.Conn(t)
 	for _, tbl := range append(append([]string{}, schemaClaimsTables...), apiInventoryTables...) {
@@ -142,7 +142,7 @@ func TestMigrationAPISchemaClaimsDropRecipeIsGuardedAndReversible(t *testing.T) 
 // digest has no claims and is unchanged, D1 of #323), the new tables are empty, and a second start changes nothing.
 func TestMigrationAPISchemaClaimsUpgradeKeepsStoredRevisionsReplayable(t *testing.T) {
 	tmp := migrationTemp(t, "apiclaimupg")
-	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{schemaClaimsMigration: nil, partialReasonMigration: nil, assetInventoryMigration: nil, runCoverageMigration: nil, discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil, indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil}))
+	startMigrated(t, tmp, migrationSet(t, fstest.MapFS{schemaClaimsMigration: nil, partialReasonMigration: nil, assetInventoryMigration: nil, runCoverageMigration: nil, discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil, indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil, listedMigration: nil}))
 	conn := tmp.Conn(t)
 	for _, tbl := range schemaClaimsTables {
 		if migrationTableExists(t, conn, tbl) {
@@ -155,7 +155,7 @@ func TestMigrationAPISchemaClaimsUpgradeKeepsStoredRevisionsReplayable(t *testin
 	// The revision as the release before 5013 stores it: the first revision of a source touches no table of 5013, so the
 	// ingest runs on the old schema; its digest is the golden value computed by that release.
 	in := apiTestRevision(apiGoldenSchedule, "spec", "r1", "complete", "specification", 2)
-	pre, err := openWithMigrations(tmp.DSN, migrationSet(t, fstest.MapFS{schemaClaimsMigration: nil, partialReasonMigration: nil, assetInventoryMigration: nil, runCoverageMigration: nil, discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil, indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil}))
+	pre, err := openWithMigrations(tmp.DSN, migrationSet(t, fstest.MapFS{schemaClaimsMigration: nil, partialReasonMigration: nil, assetInventoryMigration: nil, runCoverageMigration: nil, discoveryWorkMigration: nil, pruneIndexMigration: nil, operationClaimsMigration: nil, legacyImportMigration: nil, hostScanMigration: nil, indexOrderMigration: nil, sourceKeyMigration: nil, responseDeclarationsMigration: nil, candidatesMigration: nil, listedMigration: nil}))
 	if err != nil {
 		t.Fatalf("start of the release before 5013 failed (%s)", dbtest.AtomicErrorSummary(err))
 	}

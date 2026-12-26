@@ -78,6 +78,25 @@ type DiffOptions struct {
 	// counted as a miss, under the legacy rule and with coverage (reason
 	// incomplete).
 	CandidatesUnknown bool
+	// Listed are the keys of the owned IP literals the run listed without
+	// observing them (SplitListed, ADR 0022 C7, owner decision on #386 of
+	// 2026-12-23). A listing is scope membership only: such a literal is not in
+	// the current snapshot, and a baseline entry of it is carried unchanged,
+	// missed_runs neither reset nor incremented, never pending or removed.
+	// With a coverage version an IP literal's absence never qualifies anyway
+	// (nothing resolves it), so the entry is carried and listed as unverified
+	// as before; this field changes only the legacy rule.
+	Listed []string
+	// TruncatedIPs are the keys of the current assets whose ips the run stored
+	// truncated: the resolution returned more addresses of a family than an
+	// observation holds, and the rest were left out (owner decision D3-a on
+	// #386 of 2026-12-24). An omitted address is not absent. Inventory
+	// reconciliation (Inventory) then does not call such an asset shadow IT
+	// when none of its stored addresses matches (an omitted one may), and,
+	// while any set is truncated, does not call an inventory IP address
+	// possibly decommissioned (it may be one of the omitted). A match through
+	// a stored address is kept. Nothing else in Diff reads it.
+	TruncatedIPs []string
 }
 
 // FindingCoverageRef names the check that re-tests a finding and the exact
@@ -303,8 +322,9 @@ type Result struct {
 // is not owned and absent while opts.CandidatesUnknown is set (the run's
 // candidate set was truncated, or its record refused, unstorable or missing;
 // ADR 0022 C7, owner decision Q-A on #386) is kept unchanged, never a miss,
-// under the legacy rule and with coverage. The current slice is not
-// modified.
+// under the legacy rule and with coverage. An owned IP literal the run only
+// listed (DiffOptions.Listed) is not in current and is no miss: a baseline
+// entry of it is kept unchanged. The current slice is not modified.
 //
 // Candidate cap (owner decision Q-C on #386): once every asset is decided,
 // the inventory keeps at most MaxCandidatesInAssetsArtifact unverified
@@ -314,6 +334,14 @@ type Result struct {
 // Unverified are exactly those without the cap, so a dropped candidate is
 // never a removal, a pending removal, a resolution, coverage or a scope
 // change. Owned assets are never dropped or counted.
+//
+// TLS (#654): in a partial run (legacy rule included, so also a salvaged run)
+// and in any run with a coverage version, a baseline TLS value the current
+// asset lacks is carried, never a certificate change (see carryTLS). Only a
+// legacy complete run compares a missing TLS as "". With a coverage version
+// the carry ends, again without a certificate change, once every baseline
+// port of the asset closed on qualifying evidence (tlsEndpointsClosed) or the
+// asset is removed.
 //
 // The rules above are the legacy rule, applied exactly when
 // opts.CoverageVersion is 0. With a coverage version (ADR 0022 C1, C2, C4)
@@ -409,6 +437,10 @@ func diff(baseline, current Snapshot, opts DiffOptions, maxCandidates int) Resul
 	base := indexAssets(baseline.Assets)
 	cur := indexAssets(current.Assets)
 	conflicted := map[string]conflictSet{} // current assets with a conflicting field (#561)
+	listed := map[string]bool{}
+	for _, k := range opts.Listed {
+		listed[k] = true
+	}
 
 	for _, key := range sortedKeys(cur) {
 		a := cur[key]
@@ -458,6 +490,11 @@ func diff(baseline, current Snapshot, opts DiffOptions, maxCandidates int) Resul
 			if kept, keep := cov.missedAsset(&ch, key, b, n); keep {
 				res.Assets = append(res.Assets, kept)
 			}
+			continue
+		}
+		if listed[key] && IsOwnedIPLiteral(b) {
+			// Listed by this run, not observed: no presence and no miss (ADR 0022 C7, #386 Q2).
+			res.Assets = append(res.Assets, b)
 			continue
 		}
 		if !opts.Complete {
@@ -564,6 +601,10 @@ func reconcile(ch *Changes, cur map[string]Asset, opts DiffOptions, cov *coverag
 			inv[k] = true
 		}
 	}
+	truncated := map[string]bool{}
+	for _, k := range opts.TruncatedIPs {
+		truncated[k] = true
+	}
 	seen := map[string]bool{}
 	for _, key := range sortedKeys(cur) {
 		a := cur[key]
@@ -575,11 +616,19 @@ func reconcile(ch *Changes, cur map[string]Asset, opts DiffOptions, cov *coverag
 				matched = matched || inv[k]
 			}
 		}
-		if !matched {
+		if !matched && !truncated[key] { // an omitted address may match (D3-a): unknown, not shadow IT
 			ch.ShadowITCandidates = append(ch.ShadowITCandidates, key)
 		}
 	}
+	// An inventory address no stored set holds may be one a truncated set omitted (D3-a): its absence is unknown. A
+	// host name entry is matched by key, which truncation never hides.
+	hidden := func(k string) bool {
+		_, ip, _ := NormalizeHost(k)
+		return ip.IsValid() && len(truncated) > 0
+	}
 	if cov != nil {
+		// With coverage an inventory address never qualifies anyway (nothing resolves it): it is reported unverified,
+		// reason no_target, by inventoryAbsent.
 		for _, k := range sortedKeys(inv) {
 			if !seen[k] && cov.inventoryAbsent(k) {
 				ch.PossiblyDecommissioned = append(ch.PossiblyDecommissioned, k)
@@ -591,7 +640,7 @@ func reconcile(ch *Changes, cur map[string]Asset, opts DiffOptions, cov *coverag
 		return
 	}
 	for _, k := range sortedKeys(inv) {
-		if !seen[k] {
+		if !seen[k] && !hidden(k) {
 			ch.PossiblyDecommissioned = append(ch.PossiblyDecommissioned, k)
 		}
 	}
@@ -641,6 +690,7 @@ func diffAsset(ch *Changes, key string, b, a Asset, complete bool, cov *coverage
 	for _, p := range a.Ports {
 		ap[p.key()] = p
 	}
+	closed := 0                   // baseline ports reported closed by this run
 	restored := map[string]Port{} // coverage: ports whose unverified service is kept from the baseline
 	var carried []Port            // coverage: baseline ports whose absence is unverified
 	versionUnknown := notRetained(a, b, NotRetainedVersion)
@@ -685,6 +735,7 @@ func diffAsset(ch *Changes, key string, b, a Asset, complete bool, cov *coverage
 					continue
 				}
 				ch.ClosedPorts = append(ch.ClosedPorts, PortRef{Asset: key, Port: p.Port, Proto: p.proto()})
+				closed++
 			}
 		}
 	}
@@ -699,6 +750,14 @@ func diffAsset(ch *Changes, key string, b, a Asset, complete bool, cov *coverage
 		a.Ports = append(ports, carried...)
 	}
 
+	if b.TLS != nil && (cov != nil || !complete) {
+		if a.TLS == nil && cov != nil && tlsEndpointsClosed(b, a, closed) {
+			// Every endpoint the baseline TLS can belong to closed on qualifying evidence (owner decision Q2 on #654):
+			// the value is no longer carried. The closure is in closed_ports; no certificate change to an empty value.
+			return a
+		}
+		a = carryTLS(key, b, a, cov)
+	}
 	if b.TLS != nil || a.TLS != nil {
 		bt, at := b.TLS, a.TLS
 		if bt == nil {
@@ -718,6 +777,58 @@ func diffAsset(ch *Changes, key string, b, a Asset, complete bool, cov *coverage
 		}
 		add("not_after", fmtTime(bt.NotAfter), fmtTime(at.NotAfter))
 	}
+	return a
+}
+
+// tlsEndpointsClosed reports whether every endpoint the baseline TLS of b
+// can belong to was closed by this run on qualifying evidence (owner decision
+// Q2 on #654). assets.json does not tie the TLS value to a port, so every
+// baseline port is a relevant endpoint: the value stops being carried only
+// when the baseline had at least one port, closed counts every one of them as
+// reported closed (closed_ports, which with a coverage version needs a
+// qualifying port_scan), and the current asset holds no port at all (none
+// observed, none carried as unverified). A baseline without ports has no
+// endpoint to tie the TLS to: no disappearance is inferred.
+func tlsEndpointsClosed(b, a Asset, closed int) bool {
+	return len(b.Ports) > 0 && closed == len(b.Ports) && len(a.Ports) == 0
+}
+
+// carryTLS returns the TLS of the current asset a to store and compare, for a
+// partial run or a run with a coverage version (#654). The TLS inspection is
+// capable of no fact but findings (CoverageCapable): no outcome of it, and no
+// run that did not execute it, establishes a certificate value absent (ADR
+// 0022 C1). A value the baseline b holds and the current run lacks (the whole
+// tls, or an empty fingerprint, issuer or not_after) is missing, not changed:
+// the baseline value is kept, so no certificate_changes entry follows, and
+// with a coverage version it is listed in Unverified (kind tls, reason
+// not_capable). An observed value that differs is still a change. a.TLS is
+// never modified; a legacy complete run keeps the legacy rule.
+func carryTLS(key string, b, a Asset, cov *coverageDiff) Asset {
+	bt := b.TLS
+	if a.TLS == nil {
+		t := *bt
+		cov.tlsMissing(key)
+		a.TLS = &t
+		if slices.Contains(b.NotRetained, NotRetainedIssuer) && !slices.Contains(a.NotRetained, NotRetainedIssuer) {
+			a.NotRetained = append(slices.Clone(a.NotRetained), NotRetainedIssuer) // the carried tls keeps its mark
+		}
+		return a
+	}
+	t := *a.TLS
+	missing := false
+	if t.Fingerprint == "" && bt.Fingerprint != "" {
+		t.Fingerprint, missing = bt.Fingerprint, true
+	}
+	if t.Issuer == "" && bt.Issuer != "" && !notRetained(a, b, NotRetainedIssuer) {
+		t.Issuer, missing = bt.Issuer, true
+	}
+	if t.NotAfter.IsZero() && !bt.NotAfter.IsZero() {
+		t.NotAfter, missing = bt.NotAfter, true
+	}
+	if missing {
+		cov.tlsMissing(key)
+	}
+	a.TLS = &t
 	return a
 }
 
