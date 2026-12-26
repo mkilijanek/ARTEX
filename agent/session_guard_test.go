@@ -340,7 +340,9 @@ type fakePlatform struct {
 func goodPlatform() *fakePlatform { return &fakePlatform{lab: "1"} }
 
 // adminCtx is the context of work an administrator started.
-func adminCtx(t *testing.T) context.Context { return sandbox.WithInitiator(t.Context(), sandbox.InitiatorAdmin) }
+func adminCtx(t *testing.T) context.Context {
+	return sandbox.WithInitiator(t.Context(), sandbox.InitiatorAdmin)
+}
 
 func (p *fakePlatform) EUID() int { return p.euid }
 func (p *fakePlatform) StatusFile() ([]byte, error) {

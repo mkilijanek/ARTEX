@@ -57,6 +57,7 @@ func (h goodHost) Stat(p string) (fs.FileMode, uint32, error) {
 	return 0o755, 0, nil
 }
 func (goodHost) IsStatic(string) (bool, error) { return true, nil }
+
 // Getenv declares the LAB mode: without a root drop the self-check degrades the status, and an administrator's
 // spawn needs the LAB mode there (#673).
 func (goodHost) Getenv(k string) string {
