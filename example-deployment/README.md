@@ -81,7 +81,8 @@ later command (`pull`, `logs`, `exec`, `down`).
   a tag can. `ARTEX_VERSION` is still required and should match.
 - **data-bind**: `ARTEX_DATA_DIR` (default `./data`). The image runs the server as root and
   creates and owns its subdirectories itself, so no `chown` on the host is needed; keep the
-  directory private (it holds `jwt.key`). It does not copy existing data: stop the stack and copy
+  directory private (it holds workspaces, evidence and transcripts; the JWT signing key is not in
+  it, see [Backups](#backups)). It does not copy existing data: stop the stack and copy
   the volume content first if you switch.
 - **skills**: `ARTEX_SKILLS_DIR` (default `./skills`). The mount hides the image's own copy, but
   the image's shipped set (`/app/skills.dist`) is synced into it at start: new and unmodified built-in skills
@@ -632,7 +633,7 @@ gunzip -c artex-db-<timestamp>.sql.gz | PGPASSWORD="$POSTGRES_PASSWORD" \
   docker compose exec -T -e PGPASSWORD postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"
 ```
 
-Data directory (`jwt.key`, workspaces, evidence, transcripts): with the default named volume,
+Data directory (workspaces, evidence, transcripts): with the default named volume,
 archive it through a throwaway container (the volume is named `<project>_artexdata`; the project
 is the directory name, `example-deployment`, unless you set `-p`/`COMPOSE_PROJECT_NAME`):
 
@@ -646,6 +647,16 @@ With `docker-compose.data-bind.yml` the data is the host directory `ARTEX_DATA_D
 secrets. Repository-level details: [../README.md](../README.md#backups). With the Signal override, read
 [Backup of the account](#backup-of-the-account): the volume `artex-signal-data` is a live credential, and a database
 dump needs care when it is restored into a fresh volume.
+
+**The JWT signing key is in neither backup.** The server keeps `jwt.key` next to its executable, `/app/jwt.key` in
+the container (root, mode 0600), not in the data volume. It lives in the container's writable layer: it survives
+`docker compose restart` and stop/start, but recreating the container (`docker compose up -d` with a new image,
+`down` then `up`, `--force-recreate`) generates a new key. Every session token and the administrator's device
+cookie are then invalid, and every user must log in again; nothing else depends on the key. A `jwt.key` copied
+into the data volume is not used: the server renames it `jwt.key.ignored-<unix>` at start. After restoring an older
+database into a container that keeps its key, tokens that were still within their 7-day lifetime and whose
+account had not changed its token version at the time of the dump become valid again (a password change or role
+change made after the dump is undone with the rest of the data); recreate the container to end every session.
 
 ## Stop and remove
 

@@ -8,7 +8,8 @@
 # inside the container, and the server creates and owns its subdirectories itself (some
 # are root 0700, workspaces are uid 30002). So any directory root can write to works, and
 # nothing on the host needs chown. Do not make the directory writable by other host users:
-# it holds jwt.key and session data. With SELinux enforcing, add the
+# it holds workspaces, evidence and transcripts. (The JWT signing key is not in it: it is
+# /app/jwt.key in the container.) With SELinux enforcing, add the
 # :z label (done below). Rootless Docker / user namespaces map container root to your user.
 # Note: this does not migrate existing data; copy the content of the old volume first.
 services:

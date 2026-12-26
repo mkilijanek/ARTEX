@@ -107,8 +107,10 @@ services:
       - "${ARTEX_BIND_ADDR:-127.0.0.1}:8787:8787"
       - "127.0.0.1:8788:8788"
     volumes:
-      # Data (jwt.key, SQLite, workspaces, ...) in a named volume. For a host directory
-      # instead, add docker-compose.data-bind.yml. Skills come from the image
+      # Data (SQLite, workspaces, evidence, ...) in a named volume. For a host directory
+      # instead, add docker-compose.data-bind.yml. The JWT signing key is not in the volume: it is
+      # /app/jwt.key in the container's writable layer, so recreating the container generates a new
+      # key and every user must log in again. Skills come from the image
       # (/app/skills); to keep them in a host directory, add docker-compose.skills.yml (the image's
       # shipped set in /app/skills.dist is then synced into it at start).
       - artexdata:/app/data
