@@ -204,8 +204,73 @@ gunzip -c backups/artex-db-<timestamp>.sql.gz | PGPASSWORD="$POSTGRES_PASSWORD" 
 Daily cron example (03:20, operator crontab):
 
 ```
-20 3 * * * cd /path/to/ARTEX && scripts/backup.sh --with-data >> backups/backup.log 2>&1
+20 3 * * * cd /path/to/ARTEX && { docker compose stop artex artex-runner && scripts/backup.sh --with-data; docker compose start artex artex-runner; } >> backups/backup.log 2>&1
 ```
+
+**Stop the server before `--with-data`.** The data archive is a plain `tar` of `./data`. The running server writes to
+it: `data/traffic/_index/index.sqlite` is a SQLite database in WAL mode (with its `-wal` and `-shm` files), and task
+workspaces change while tasks run. An archive taken while the server records can hold a torn index. Stop the two
+services that write to `./data` first, as the cron line above does (put that line in root's crontab: `--with-data`
+must read the files the container wrote). The `postgres` service keeps running, because
+the dump needs it. Stopping `artex` ends running tasks, so back up when none runs:
+
+```bash
+docker compose stop artex artex-runner
+sudo scripts/backup.sh --with-data      # root: container-written files in data/ are not readable otherwise
+docker compose start artex artex-runner
+```
+
+A database-only backup (`scripts/backup.sh` without `--with-data`) needs no stop: `pg_dump` reads one consistent
+snapshot.
+
+**Not in the backup.** `scripts/backup.sh` writes the database dump and, with `--with-data`, `./data`. It does not
+save:
+
+- `./skills`, the live skills directory (mounted at `/app/skills`). Skills you added or edited exist only there. Archive
+  it next to the other files, for example `tar -czf backups/artex-skills-<timestamp>.tar.gz skills`.
+- `.env`, which holds the database password, the runner token and the other settings. Keep a copy where you keep
+  secrets.
+- `jwt.key`, the JWT signing key. This is by design: the key is not in `./data` (#715 documents where it lives and
+  what a restore means for sessions).
+
+### Restoring a backup
+
+Restore the dump and the data archive **from the same `scripts/backup.sh` run** (the same `<timestamp>`). Run the
+commands from the installation root, as root for the `data/` steps. The archive holds files that the container users
+own, root and the tool user (uid 30002), with modes such as 0600 and 0700; only root can restore them unchanged.
+
+1. Stop the services that use the data. `postgres` keeps running:
+   ```bash
+   docker compose stop artex artex-runner
+   ```
+2. If the current state is worth keeping, back it up first to another directory:
+   `sudo scripts/backup.sh --with-data --output-dir backups/before-restore`.
+3. Restore the database into a freshly created database with the same name:
+   ```bash
+   set -a; . ./.env; set +a
+   PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres dropdb -U "$POSTGRES_USER" "$POSTGRES_DB"
+   PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres createdb -U "$POSTGRES_USER" "$POSTGRES_DB"
+   gunzip -c backups/artex-db-<timestamp>.sql.gz | PGPASSWORD="$POSTGRES_PASSWORD" \
+     docker compose exec -T -e PGPASSWORD postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+   ```
+4. Restore `./data` into an empty directory. Move the current one aside, then extract the archive at the installation
+   root. The archive holds the paths `data/...`. `-p` and `--numeric-owner` keep every mode and the numeric owners:
+   ```bash
+   sudo mv data data.before-restore-$(date -u +%Y%m%dT%H%M%SZ)
+   sudo tar --numeric-owner -xzpf backups/artex-data-<timestamp>.tar.gz
+   ```
+   Do not extract into the existing `data/`. Files created after the backup would stay, next to the restored index
+   and workspaces.
+5. If you archived `./skills`, restore it the same way (`mv skills skills.before-restore-<timestamp>`, then
+   `tar -xzpf backups/artex-skills-<timestamp>.tar.gz`).
+6. Start, and check the log:
+   ```bash
+   docker compose start artex artex-runner
+   docker compose logs artex | grep -E '\[schema\] drift|\[migrate\]'
+   ```
+   Expect `[schema] drift: none`. If the console asks for first-run setup, the server is connected to another
+   database name than the one you restored into (docs/schema-upgrade.md, "Restores").
+7. When everything checks out, remove `data.before-restore-*`.
 
 ## Updating and upgrading
 

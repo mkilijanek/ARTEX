@@ -1328,6 +1328,30 @@ ledger then come from the same moment, and the pending migrations run once. A pa
 and manual edits of `schema_migrations` are **unsupported**: the ledger would no longer describe the data, and a
 migration could run twice or be skipped.
 
+**Restore `data/` with the dump.** `scripts/backup.sh --with-data` writes the dump and `artex-data-<timestamp>.tar.gz`
+in one run. Restore both from the same run, with `artex` and `artex-runner` stopped. The database goes into a freshly
+created database. `data/` goes into an empty directory: move the current one aside, then extract the archive at the
+installation root (it holds the paths `data/...`). Do this as root, so that the modes and the numeric owners of the
+container-written files (root and the tool user, uid 30002) come back unchanged:
+
+```bash
+docker compose stop artex artex-runner
+set -a; . ./.env; set +a
+PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres dropdb -U "$POSTGRES_USER" "$POSTGRES_DB"
+PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres createdb -U "$POSTGRES_USER" "$POSTGRES_DB"
+gunzip -c backups/artex-db-<timestamp>.sql.gz | PGPASSWORD="$POSTGRES_PASSWORD" \
+  docker compose exec -T -e PGPASSWORD postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+sudo mv data data.before-restore-$(date -u +%Y%m%dT%H%M%SZ)
+sudo tar --numeric-owner -xzpf backups/artex-data-<timestamp>.tar.gz
+docker compose start artex artex-runner
+```
+
+Extracting into the existing `data/` is not a restore: files created after the backup stay next to the restored
+SQLite index and workspaces. The archive is only consistent if `artex` and `artex-runner` were stopped while
+`--with-data` ran, because `data/traffic/_index/index.sqlite` is a live SQLite database in WAL mode. The backup
+contains neither `./skills`, `.env` nor `jwt.key`. The full sequence, with the checks after the start, is in the
+README, "Backups".
+
 **Check the database name after a restore.** If the DSN names a database that does not exist on the server, ARTEX
 creates it and starts as a fresh installation: an empty schema, a new ledger, the first-run setup. It does not
 refuse. This is older behaviour, not new in this release, but after a restore into a database with another name it
