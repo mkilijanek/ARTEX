@@ -566,11 +566,16 @@ func TestMigrationDetectionRecipesRunInTheDocumentedOrder(t *testing.T) {
 
 	order := []step{drop5026, drop5025, drop5024, drop5023, drop5022, drop5021, drop5020, drop5019, drop5018, drop5017, drop5016, drop5015, drop5014, drop5013, drop5012, drop5011, drop5010, drop5009, drop5008, drop5007, drop5006, drop5005, drop5004, drop5003, drop5002, recipe0004, cleanup}
 	for i, turn := range order {
-		// Every recipe after this one is refused now.
+		// Every recipe after this one is refused now. Nothing runs between one refusal and the
+		// next, so the state captured after a refusal is the state before the next one: chain the
+		// snapshots instead of capturing twice per refusal (the same comparisons, half the catalog
+		// and digest captures of this quadratic loop).
+		before := captureMigrationState(t, tmp)
 		for _, later := range order[i+1:] {
-			before := captureMigrationState(t, tmp)
 			requireGuardRefusal(t, later.name+" before "+turn.name, later.run(), later.refuse)
-			requireMigrationStateUnchanged(t, later.name+" before "+turn.name+": after the refusal", before, captureMigrationState(t, tmp))
+			after := captureMigrationState(t, tmp)
+			requireMigrationStateUnchanged(t, later.name+" before "+turn.name+": after the refusal", before, after)
+			before = after
 		}
 		if err := turn.run(); err != nil {
 			t.Fatalf("%s failed on its turn (%s)", turn.name, dbtest.AtomicErrorSummary(err))

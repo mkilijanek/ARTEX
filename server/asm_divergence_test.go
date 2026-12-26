@@ -532,6 +532,10 @@ func TestASMDivergenceSameHostRedirectIsNone(t *testing.T) {
 			}
 			if www, _ := asmSwitchFind(a.bufferOf(a.run), "www.example.test"); www.HTTP == nil || www.HTTP.Status != 200 {
 				t.Fatalf("precondition: the buffer's status is the final same-host hop, 200: %+v", www.HTTP)
+			} else if www.HTTP.RequestedStatus != c.root {
+				// The buffer (the live view and a failed run's salvaged assets.json) states the requested URL's own
+				// response as requested_status, as the projection does (owner decision D1 on #386).
+				t.Errorf("buffer http %+v: want requested_status %d (the root response)", www.HTTP, c.root)
 			}
 			if o := asmDivFinish(t, a, a.ctx, a.run); o.Status != db.ASMRunComplete || o.Diverged != 0 || o.Section != "" {
 				t.Errorf("run %+v: want complete without divergence", o)
@@ -625,6 +629,36 @@ func TestASMNoteConflictFailsClosed(t *testing.T) {
 	in.Fields = map[string]any{"status": 200}
 	if !a.s.asmNoteConflict(context.Background(), ses, in, conflict) {
 		t.Error("a repeat (nothing to record) was reported as a failure")
+	}
+}
+
+// The caller's side of a divergence that cannot be recorded (review N2): asmRecordObservations counts it as an
+// observation write failure, so the run ends observation_missing instead of complete. The write is refused as a
+// conflict with a changed status, and the run's buffer cannot be read (not cached, and the call's context is done, so
+// it cannot be rebuilt). A repeat in the same situation records nothing and counts nothing.
+func TestASMNoteConflictFailureIsCountedByTheRecorder(t *testing.T) {
+	a := newASMActive(t, "")
+	ses := &asmSession{run: &db.ASMRun{ID: a.run, ScheduleID: a.sched.ID}}
+	a.s.asmRT().recordObs = func(context.Context, db.ASMObservationInput) (db.ASMObservationResult, error) {
+		return db.ASMObservationResult{}, &db.ASMObservationConflictError{Stored: map[string]any{"status": float64(200)}}
+	}
+	t.Cleanup(func() { a.s.asmRT().recordObs = nil })
+	in := db.ASMObservationInput{Asset: db.ASMAssetInput{Host: "www.asm-t.example", Ownership: asm.OwnershipOwned},
+		Endpoint: &db.ASMEndpointInput{IP: netip.MustParseAddr("203.0.113.10"), Port: 443, Transport: "tcp", Scheme: "https"},
+		Kind:     "http"}
+	a.s.asmDropBuf(a.run) // the buffer is not cached ...
+	done, cancel := context.WithCancel(context.Background())
+	cancel() // ... and cannot be rebuilt with the call's context
+	if _, err := a.s.asmBuf(done, a.run); err == nil {
+		t.Fatal("precondition: the run's buffer can still be read")
+	}
+	in.Fields = map[string]any{"status": 404}
+	if got := a.s.asmRecordObservations(done, ses, "asm_http_fingerprint", a.clock.Now(), []db.ASMObservationInput{in}); got[asmObservationWriteFailures] != 1 {
+		t.Errorf("a changed status that could not be recorded: counters %v, want %s 1", got, asmObservationWriteFailures)
+	}
+	in.Fields = map[string]any{"status": 200}
+	if got := a.s.asmRecordObservations(done, ses, "asm_http_fingerprint", a.clock.Now(), []db.ASMObservationInput{in}); got != nil {
+		t.Errorf("a repeat (nothing to record): counters %v, want none", got)
 	}
 }
 
