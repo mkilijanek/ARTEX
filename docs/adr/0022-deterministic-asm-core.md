@@ -267,7 +267,75 @@ switch of the `assets.json` producer ("C7 producer switch" below).
   gives an asset the time of its first observation in the run, and `asm.Diff` keeps the baseline's value for an asset
   that stayed present, so a returning asset starts a new epoch. The durable rows keep the historical first sighting
   (`asm_assets.first_seen`, `db.ASMRunObservation.AssetFirstSeen`). An imported legacy run keeps the `first_seen` of
-  its artifact.
+  its artifact. The approved rules are below ("Presence epoch and `first_seen`").
+
+**Presence epoch and `first_seen` (owner decision on #386 of 2026-12-25).** The owner approved the behaviour above as
+the contract. Two timestamps are distinct and neither stands in for the other:
+
+- `first_seen` in `assets.json` (the compatibility projection) is the start of the asset's current presence epoch.
+  For an asset new to the baseline it is the earliest `observed_at` of the run for it (`asmProjectRun`), or the
+  artifact's value for an imported legacy run. Against a baseline entry `asm.Diff` keeps the baseline's value.
+- The durable model keeps the historical observation timestamps: `asm_assets.first_seen` and `asm_endpoints.first_seen`
+  only move outwards (`LEAST`, `db/asm_inventory.go`), observations keep their own `observed_at`, and an epoch restart
+  in `assets.json` never rewrites them.
+
+The rules, each pinned by tests:
+
+1. **Only a genuine removal ends an epoch.** A genuine removal means the asset reached `RemovalAfterRuns` qualifying
+   misses in complete runs (under a coverage version, misses backed by qualifying negative evidence, C2), so it is in
+   `removed_assets` and leaves the inventory. When it returns, it is in `new_assets` and its `first_seen` is the
+   returning run's observation. An asset present throughout keeps its epoch. Pinned by
+   `TestDiffPresenceEpochRestartsAfterAGenuineRemoval` (asm), `TestASMProjectionFirstSeenRemoveAndReappear` and
+   `TestUpgradeV089mFirstRunAfterUpgradeKeepsLegacyFactsAndReplays` (server).
+2. **Nothing else resets it.** The following carry the asset with its baseline `first_seen`, and the asset keeps it
+   when it is observed again:
+   - a pending removal (fewer than N misses);
+   - a partial run;
+   - a listing of an owned IP literal;
+   - a failed, timed-out or partial `dns_resolve`, or no coverage entry;
+   - a coverage version without a manifest (fail closed);
+   - an unknown candidate set.
+
+   A run that ends partial (`projection_divergence`, `observation_missing`, `interrupted`) or failed is never a
+   baseline: `db.LatestCompleteASMRun` selects only `status = complete AND complete`, so the next run diffs against the
+   last complete one, which still holds the epoch. Pinned by `TestDiffPresenceEpochIsNotResetWithoutAGenuineRemoval`,
+   `TestDiffAssetReappearsResetsCounter` and `TestListedLiteralIsNeitherPresenceNorMiss` (asm), and by
+   `TestUpgradeV089mPartialRunAfterUpgradeRemovesAndResolvesNothing` and `TestASMListedLiteralKeepsTheBaselineUnchanged`
+   (server). For the stops: `TestASMDivergencePortClosedBetweenScans` (`projection_divergence`) and
+   `TestASMDivergenceRecoveryIsPartialAndNotABaseline` (`interrupted`) assert that the run is partial and that the
+   baseline stays the previous complete run. `TestASMFinalizeFailsClosedOnAMissingObservation` (`observation_missing`)
+   asserts that the run is partial and not complete, which `db.LatestCompleteASMRun` excludes.
+   End to end through finalize, `TestASMFirstSeenSurvivesAnObservationMissingRun` (server) runs a complete run, then
+   an `observation_missing` run in which every observation of the asset failed to be stored, then a complete run that
+   observes it again: `assets.json` keeps the first run's `first_seen`, the asset is in neither `new_assets` nor
+   `removed_assets`, and the durable first sighting is unchanged. `TestASMFirstSeenSurvivesAFailedObservation`
+   (server) does the same when the middle run is complete but the asset's `dns_resolve` failed or timed out, so that
+   run is the next run's baseline.
+3. **Durable rows keep the original timestamps.** Pinned by `TestASMProjectionFirstSeenRemoveAndReappear` (server: the
+   durable `AssetFirstSeen` of the returning asset stays the first sighting) and by
+   `TestUpgradeV089mHistorySurvivesStartup` and `TestUpgradeV089mLiveWritesAfterUpgradeKeepTheEpochAndReplay` (db).
+4. **Promotion keeps its approved semantics.** A baseline candidate observed as owned is an `ownership_changes` entry
+   only, not `new_assets`, and keeps its `first_seen` (decision of 2026-12-24 above). Pinned by
+   `TestDiffCandidateBecomingOwnedIsAnOwnershipChange`, `TestDiffOwnershipFlapIsOnlyOwnershipChanges` and
+   `TestDiffPresenceEpochPromotionKeepsFirstSeen` (asm).
+5. **No timestamp is fabricated.** A new epoch starts at a stored observation of the run, never at a listing time
+   (`TestObservedLiteralStartsItsEpochAtTheFirstObservation`). An imported legacy run keeps its artifact's value.
+   `asm.Diff` fills a zero `first_seen` with `DiffOptions.Now` only for an asset observed in the run. No history is
+   rewritten to match an epoch.
+
+Two further cases are outside rules 1 and 2. The owner approved both as they are on 2026-12-25 (second round on
+#386), and the no-tombstone rule stands:
+
+- **Candidate dropped by the cap.** A candidate dropped by the `assets.json` cap and seen again has no baseline entry,
+  so its projected `first_seen` restarts at the returning run's observation. This follows the no-tombstone rule in
+  "Candidates in `assets.json`" above: it is treated as a first-seen candidate. Neither the drop nor the return is a
+  removal or an owned-asset discovery event. Its durable `asm_candidate_assets.first_seen` keeps the earliest
+  retained sighting (`LEAST`, `db/asm_candidates.go`). Pinned by `TestDiffResightedDroppedCandidateIsNoChange` and
+  `TestDiffPresenceEpochApprovedEdgeCases` (asm).
+- **Third-party asset.** A third-party asset disappears quietly after a qualifying miss in a complete run and is
+  never listed in `removed_assets`. Its return starts a new projected epoch and is no owned-asset event. Under a
+  coverage version a failed or timed-out `dns_resolve` is no qualifying miss: the asset is carried with its epoch.
+  Pinned by `TestDiffThirdPartyAssetsAreQuiet` and `TestDiffPresenceEpochApprovedEdgeCases` (asm).
 
 **C7 `listed` record for an owned IP literal (#386, owner decisions of 2026-12-23, Q1 to Q5).** These rules hold on
 the buffer path (the live view and a failed run's salvage) and on the projection path, the `assets.json` producer.
