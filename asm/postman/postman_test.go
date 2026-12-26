@@ -502,6 +502,22 @@ func TestCredentialSegmentsAreWithheld(t *testing.T) {
 		{"ABCDEFGHIJKLMNOPQRSTUVWX", false}, // one case, no digits
 		{"x:run", false},
 		{"v1.json", false},
+		// A token split by '.', '-' or '_' into runs shorter than 20 is one token.
+		{"aB3dE5gH9j" + ".kL2mN4pQ6r", true},
+		{"d41d8cd98f00b204" + ".e9800998ecf8427e", true},
+		{"aB3dE5gH9j" + "-kL2mN4pQ6r", true},
+		{"aB3dE5gH9j" + "_kL2mN4pQ6r", true},
+		{"d41d8cd9" + "-8f00b204-e9800998-ecf8427e", true},
+		{"README.md", false},
+		{"api-docs", false},
+		{"v1.2.3", false},
+		{"oauth2", false},
+		{"authorize", false},
+		{"Microsoft.Graph.Users.GetById", false},
+		{"com.example.service.v1.2.3-beta", false},
+		{"user-profile-settings-2024-v3", false},
+		{"Get-User-Account-Settings-V2", false},
+		{"openapi.v3.yaml", false},
 	} {
 		if got := credentialSegment(c.seg); got != c.want {
 			t.Errorf("credentialSegment(%q) = %v, want %v", c.seg, got, c.want)
@@ -516,6 +532,7 @@ func TestCredentialSegmentsAreWithheld(t *testing.T) {
 		"{{baseUrl}}/blobs/d41d8cd98f00b204e9800998ecf8427e/raw",
 		"{{baseUrl}}/invite/Zx9_qL2mN8vR4tY6wE1uI3oP",
 		"{{baseUrl}}/keys/sk" + "-proj-Ab12Cd34Ef56Gh78Ij90%2F",
+		"{{baseUrl}}/invite/aB3dE5gH9j" + ".kL2mN4pQ6r",
 	} {
 		r := parse(t, collection(`[{"request":{"method":"GET","url":"`+u+`"}}]`), testOrigin, pol)
 		if len(r.Operations) != 0 || omitted(r, "path_value") != 1 {
@@ -537,6 +554,7 @@ func TestConcreteIdentifiersBecomeParameters(t *testing.T) {
 		{"/users/42a", "/users/42a", ""},
 		{"/users/me/v2", "/users/me/v2", ""},
 		{"/:id2/42", "/{id2}/{id}", "id2,id"},
+		{"/oauth2/authorize/api-docs/v1.2.3/README.md", "/oauth2/authorize/api-docs/v1.2.3/README.md", ""},
 	} {
 		path, names, code := template(c.in)
 		if code != "" || path != c.path || strings.Join(names, ",") != c.names {

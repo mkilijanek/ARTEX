@@ -787,16 +787,25 @@ var (
 // base64url run that is a vendor key, a long hex digest, or a long run that
 // mixes letter cases with digits the way random tokens do and identifiers do
 // not. Runs are checked one by one, so punctuation around a token hides
-// nothing.
+// nothing, and checked again with '.', '-' and '_' removed, so a token split
+// into short pieces (aB3dE5gH9j.kL2mN4pQ6r) is still one token.
 func credentialSegment(s string) bool {
 	if jwtRE.MatchString(s) {
 		return true
 	}
-	for _, run := range strings.FieldsFunc(s, func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-')
-	}) {
-		if credentialRun(run) {
-			return true
+	joined := strings.Map(func(r rune) rune {
+		if r == '.' || r == '-' || r == '_' {
+			return -1
+		}
+		return r
+	}, s)
+	for _, v := range []string{s, joined} {
+		for _, run := range strings.FieldsFunc(v, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-')
+		}) {
+			if credentialRun(run) {
+				return true
+			}
 		}
 	}
 	return false
