@@ -545,7 +545,10 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 		return refuse(codeOriginMismatch, "the rendered url leaves the origin fixed by the tool's url template", 0)
 	}
 
-	tr, proxyStr := s.httpProxyTransport(spec)
+	tr, proxyStr, err := s.httpProxyTransport(spec)
+	if err != nil {
+		return actool.Errorf("request failed: " + err.Error()), nil
+	}
 	var guard *agent.TargetGuard
 	if tr != nil {
 		guard = agent.NewTargetGuard(proxyStr, false)
@@ -802,22 +805,28 @@ func templateOrigin(tmpl string) (pin *url.URL, templated bool) {
 
 // httpProxyTransport builds a Transport for the http tool's proxy config, or nil
 // (direct), plus the proxy URL it uses. use_recording_proxy routes through the
-// recording proxy + trusts its CA.
-func (s *Server) httpProxyTransport(spec httpExec) (*http.Transport, string) {
+// recording proxy + trusts its CA. ProxyAddr is already a URL (#643); an empty or
+// malformed one is an error, never a direct connection.
+func (s *Server) httpProxyTransport(spec httpExec) (*http.Transport, string, error) {
 	proxyStr := strings.TrimSpace(spec.Proxy)
 	var caFile string
 	if spec.UseRecordingProxy {
-		if addr := s.m.ProxyAddr(); addr != "" {
-			proxyStr = "http://" + addr
-			caFile = s.m.ProxyCACert()
+		addr := strings.TrimSpace(s.m.ProxyAddr())
+		u, err := url.Parse(addr)
+		if addr == "" || err != nil || u.Scheme != "http" || u.Hostname() == "" || u.Port() == "" ||
+			(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+			// Fixed text: the address may carry the global proxy's credentials.
+			return nil, "", errors.New("use_recording_proxy: no usable proxy address (want http://host:port)")
 		}
+		proxyStr = addr
+		caFile = s.m.ProxyCACert()
 	}
 	if proxyStr == "" {
-		return nil, ""
+		return nil, "", nil
 	}
 	pu, err := url.Parse(proxyStr)
 	if err != nil {
-		return nil, ""
+		return nil, "", errors.New("invalid proxy address")
 	}
 	tr := &http.Transport{Proxy: http.ProxyURL(pu)}
 	if caFile != "" {
@@ -828,7 +837,7 @@ func (s *Server) httpProxyTransport(spec httpExec) (*http.Transport, string) {
 			}
 		}
 	}
-	return tr, proxyStr
+	return tr, proxyStr, nil
 }
 
 // ---------- helpers ----------
