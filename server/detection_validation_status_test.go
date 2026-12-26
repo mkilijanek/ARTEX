@@ -40,8 +40,8 @@ func TestDetectionStatusReportsTheValidationBackendWithoutSecrets(t *testing.T) 
 	if v["configured"] != true || v["sigma_compiler"] != false || v["samples"] != false || v["ingest_delay_seconds"] != float64(600) {
 		t.Fatalf("configured validator without a compiler: %v", v)
 	}
-	// A configured compiler that the server refuses (here: no tool isolation status at all) is reported as such,
-	// with a reason that names no path.
+	// A configured compiler that the server refuses (here the zero CompilerTrust: no isolation status, and tool uid 0
+	// owns /bin/true, so the file system check refuses it first) is reported as such, with a reason that names no path.
 	dv, err := detectvalidate.Config{Enabled: true, SigmaCompiler: "/bin/true", Creds: detectvalidate.Credentials{
 		TenantID: "11111111-1111-1111-1111-111111111111", ClientID: "22222222-2222-2222-2222-222222222222",
 		ClientSecret: "s3cr3t-value", WorkspaceID: "33333333-3333-3333-3333-333333333333"}}.Build("")

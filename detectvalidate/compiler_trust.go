@@ -139,11 +139,11 @@ func (c trustCheck) compilerPaths(exe string) error {
 	if err := c.ancestors(exe); err != nil {
 		return err
 	}
-	real, err := filepath.EvalSymlinks(exe)
+	target, err := filepath.EvalSymlinks(exe)
 	if err != nil {
 		return fmt.Errorf("the compiler %s cannot be resolved: %w", exe, err)
 	}
-	if err := c.ancestors(real); err != nil {
+	if err := c.ancestors(target); err != nil {
 		return err
 	}
 	if bin := filepath.Dir(exe); filepath.Base(bin) == "bin" {

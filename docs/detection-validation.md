@@ -167,7 +167,11 @@ until the mapped names are given to the engine's prompt or the agent's context. 
 
 Install and wire it (the paths are examples; no spaces, because `ARTEX_DETECT_SIGMA_ARGS` is split on spaces):
 
+Install as root with `umask 022`: the server refuses a venv with a group- or other-writable entry, and a umask of 002
+would create them.
+
 ```
+umask 022
 python3 -m venv /opt/artex-sigma
 /opt/artex-sigma/bin/pip install --require-hashes -r scripts/detect/requirements.txt
 ARTEX_DETECT_SIGMA_COMPILER=/opt/artex-sigma/bin/python
