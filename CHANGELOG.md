@@ -4,6 +4,38 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed: diskcache exception re-decided for v0.9.0m only; pre-tag candidate validation on the exact SHA (Refs #556, #555, #663)
+
+- Owner decision on #556 (2026-12-25): `scripts/detect/osv-scanner.toml` replaces the v0.8.9m diskcache entry
+  (GHSA-w8v5-vhqr-4h9v / CVE-2025-69872, diskcache 5.6.3) with a release-specific one: `release=v0.9.0m`, approved
+  2026-12-25, `effectiveUntil` 2027-01-24, never renewed automatically. Conditions, affected artifact (the optional
+  operator-built Sigma compiler venv) and re-evaluation triggers are recorded beside the entry.
+- Pre-tag candidate validation: `security-audit.yml` `workflow_dispatch` takes `candidate_sha` next to
+  `release_candidate`. Every audit job checks that it audits exactly that commit and fails closed otherwise; a
+  hand-dispatched candidate without the SHA is refused. `docs/RELEASE-SIGNING.md` describes the run.
+- `scripts/security-audit.sh`: an exception recorded for a release whose tag does not exist yet is live only while
+  that release is newer than every `v*m` tag and every `v*m` tag is an ancestor of HEAD. Without a candidate it is
+  shown as **PENDING** (pull request and weekly runs); with the matching candidate it is validated for that commit;
+  any other candidate, a newer or parallel tag, or the expiry lapses it. A candidate is also lapsed by an existing
+  newer tag. Expiry checks, scanner-execution checks and fail-closed behaviour are unchanged; no override is allowed
+  in CI.
+- Any diskcache version other than exactly 5.6.3 is a finding (owner decisions on #556, 2026-12-26): it is
+  unreviewed dependency drift and fails closed until the owner assesses it. This covers every requirements manifest
+  the audit scans and every specifier form (`==`, `===`, `~=`, ranges, unpinned, extras, markers, trailing `.0`,
+  whitespace, direct references) and the versions osv-scanner resolves. Only `==5.6.3` (or `5.6.3.0`) and `===5.6.3`
+  pass. 5.6.4 is 5.6.3 with a new version number, outside the advisory's range only, and not remediation.
+- PENDING (pull request and weekly runs) is accepted by the owner under the fail-closed conditions above, and the
+  summary says that it is not release authorization. `docs/RELEASE-SIGNING.md`: the pre-tag candidate run on the
+  exact SHA is required, its run URL and SHA are recorded in the release checklist (#559), the release-time audit in
+  `release.yml` stays mandatory, and automated verification of the earlier run is deferred until after v0.9.0m.
+- A malformed `release_candidate` or `candidate_sha` is echoed only sanitized (at most 80 characters, anything but
+  letters, digits, `.`, `_` and `-` as `?`), and every scanner error's `::error::` data is escaped (`%`, CR, LF), so a
+  dispatch input cannot inject a workflow command into the log.
+- `docs/detection-validation.md`: the compiler's pySigma cache directory is the server uid's home (`/root` in the
+  image, not writable by the tool user); with tool isolation `unavailable` or `disabled` tools share that uid, so the
+  Sigma compiler is configured only while tool isolation is `enforced` (owner decision of 2026-12-26; #677 enforces
+  it in the server).
+
 ### Fixed: sandbox-required WebFetch and http tool reach in-scope domain targets again (Refs #658)
 
 - With `ARTEX_SANDBOX=required` (the default), the sandbox scope dialer passed the address it pinned to `TargetGuard`, which keyed its checked set by host name. Every directly dialled in-scope **domain** was therefore refused with `TARGET_POLICY_UNAVAILABLE` (the http tool showed `request failed: other`). Only IP literals worked. The guard now looks up the name the sandbox dialer pinned, and dials the sandbox's address only if it also checked that address for the same name and port. Both checks still apply, and a disagreement between them is refused. A proxy configured by name now matches as well. Unchanged: with capture on, required mode refuses the loopback recording proxy (#647).

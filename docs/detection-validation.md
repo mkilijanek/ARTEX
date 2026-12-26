@@ -146,6 +146,43 @@ The script is not a sandbox. The network, filesystem and credential boundary is 
 host without egress, without the ARTEX data directory and without the `ARTEX_DETECT_*` values); that is the sandbox
 work of issue 136.
 
+### diskcache exception (v0.9.0m only) and the compiler's cache directory
+
+`pysigma==1.5.1` declares a mandatory `diskcache==5.6.3`, which unpickles what it reads from its cache directory
+(GHSA-w8v5-vhqr-4h9v / CVE-2025-69872, no fixed release; 5.6.4 is the same code with a new version number and is
+**not** a fix). The exception covers 5.6.3 only: the security audit reports any other diskcache version as
+unreviewed dependency drift until the owner assesses it. The owner approved a release-specific exception on
+2026-12-25 (#556): v0.9.0m only, until 2027-01-24 at the latest, never renewed automatically, recorded in `scripts/detect/osv-scanner.toml` and enforced by the security
+audit. **The affected artifact is only the venv built from `scripts/detect/requirements.txt` and wired through
+`ARTEX_DETECT_SIGMA_COMPILER`** (and the throwaway venv of the CI `sigma-compiler` job). No ARTEX image or release
+zip contains diskcache.
+
+`sigma_to_kql.py` never imports diskcache or pySigma's MITRE modules (tested in the required `sigma-compiler` job).
+They would open a cache at `Path.home()/.cache/pysigma/mitre_attack` and `.../mitre_d3fend`. `ExecCompiler` starts
+the compiler with an empty environment (no `HOME`), so `Path.home()` is the home directory of the **server's own
+uid** in the password database, and anyone who can write there can plant a pickle. Verified on 2026-12-25 for the
+documented deployments:
+
+- **Docker image (tool isolation enforced):** the server, and so the compiler, runs as root. The compiler's home is
+  `/root` (`drwx------ root:root`); model-driven tools run as `artex-tool` (uid 30002), which cannot create, list or
+  write anything under `/root` (checked in the panel image with `setpriv --reuid=30002`). `~/.cache/pysigma` does not
+  exist and is not created by compiling a rule. Lower-trust processes cannot modify the cache directory.
+- **Tool isolation `unavailable` or `disabled`** (the server is not root, for example a bare-metal `start.sh`): tools
+  run **as the server user**, which is also the compiler's uid, so a tool could write the compiler's
+  `~/.cache/pysigma`. The cache is then **not** protected.
+
+Required operator settings while the exception applies:
+
+1. Configure `ARTEX_DETECT_SIGMA_COMPILER` only on a server whose tool isolation status is `enforced` (the tool
+   isolation banner, `GET /api/stats` or the start-up status line; see `docs/tool-isolation.md`). With any other
+   status (`degraded`, `unavailable` or `disabled`), leave the compiler unset (Sigma rules stay `unvalidated`). The
+   server enforces this itself with #677 (owner decision of 2026-12-26).
+2. The compiler uid's home and any existing `~/.cache` and `~/.cache/pysigma` must be owned by that uid and have no
+   group or other write permission (`stat -c '%a %U %n' /root /root/.cache /root/.cache/pysigma`). Do not point
+   `HOME` or a pySigma cache directory anywhere else.
+3. The venv (`/opt/artex-sigma` in the example) and `scripts/detect/` must be owned by root (or the server uid) and not
+   writable by group, other or the tool user: write access to them is code execution regardless of the cache.
+
 ### Field and table mapping (configuration, not code)
 
 A compiled query only matches when the Sigma `logsource` maps to the workspace's real tables and columns. The mapping

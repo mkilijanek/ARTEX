@@ -1,23 +1,34 @@
 # osv-scanner configuration for the Sigma compiler requirements (scripts/detect/requirements.txt), used by
 # scripts/security-audit.sh python (.github/workflows/security-audit.yml). Only exceptions the owner has explicitly
 # approved belong here. scripts/security-audit.sh enforces, for every [[IgnoredVulns]] entry:
-#   - an approval line naming it:  # exception <id>: approved=<YYYY-MM-DD> release=<latest release tag at approval>
+#   - an approval line naming it:  # exception <id>: approved=<YYYY-MM-DD> release=<the release it is approved for>
 #   - an effectiveUntil at most 30 days after the approval date;
 #   - the exception lapses, and the audit fails, once effectiveUntil passes or a release after the recorded one exists,
 #     whichever comes first. Every v*m tag in the clone counts, not only those reachable from HEAD: any tag that is not
-#     the recorded release or one of its ancestors lapses it. The recorded release tag must exist in the clone.
+#     the recorded release or one of its ancestors lapses it. A recorded release whose tag does not exist yet must be
+#     newer than every v*m tag; it is "pending" until a candidate run on the exact commit (release_candidate and
+#     candidate_sha, docs/RELEASE-SIGNING.md) validates it, and any other release candidate lapses it.
 # An exception is never renewed or broadened without a new owner decision (and with it a new approval date).
 # osv-scanner rejects unknown keys, so the approval metadata lives in the comment line, not in a field.
 
-# diskcache 5.6.3 (transitive via pySigma): unpickles cache data, no fixed release (GHSA-w8v5-vhqr-4h9v,
-# CVE-2025-69872, Dependabot alert 137). Short-lived exception approved by the owner on 2026-12-25:
-#   https://github.com/mkilijanek/ARTEX/issues/555#issuecomment-8061372190
-#   https://github.com/mkilijanek/ARTEX/issues/556#issuecomment-8061372608
-# Mitigation: sigma_to_kql.py never imports diskcache or pySigma's MITRE modules (TestSigmaScriptNeverLoadsDiskcache,
-# required sigma-compiler CI job). Expires 2027-01-24 or at the first release after v0.8.9m, whichever comes first.
-# The supported upstream fix is tracked in #556.
-# exception GHSA-w8v5-vhqr-4h9v: approved=2026-12-25 release=v0.8.9m
+# diskcache 5.6.3 (transitive via pysigma 1.5.1 / pysigma-backend-kusto 1.0.1): unpickles cache data, no fixed
+# release (GHSA-w8v5-vhqr-4h9v, CVE-2025-69872, PYSEC-2026-2447, Dependabot alert 137).
+# Release-specific exception for v0.9.0m ONLY, approved by the owner on 2026-12-25 (replaces the v0.8.9m entry):
+#   https://github.com/mkilijanek/ARTEX/issues/556#issuecomment-8075675665
+#   evidence: https://github.com/mkilijanek/ARTEX/issues/556#issuecomment-8073475532
+# Affected artifact: only the optional, operator-built Sigma compiler venv installed from scripts/detect/requirements.txt
+# and wired through ARTEX_DETECT_SIGMA_COMPILER (and the ephemeral CI sigma-compiler venv). No image or release zip
+# contains diskcache. Cache-directory requirement: docs/detection-validation.md ("diskcache exception").
+# Conditions (owner decisions of 2026-12-25 and 2026-12-26): #615 merged before the release; the exception covers
+# diskcache 5.6.3 only: any other version is unreviewed dependency drift and fails the audit until the owner assesses
+# it (scripts/security-audit.sh exact_only), and 5.6.4 is NOT remediation (byte-identical code, outside the advisory
+# range only); dependencies stay pinned and hash-verified; lower-trust processes cannot modify the compiler's cache
+# directories. Never renewed automatically.
+# Re-evaluate at the first pySigma-backend-kusto release that supports pySigma 2, after 30 days (2027-01-24), or
+# before the next ARTEX release, whichever comes first. The audit enforces the last two: the entry lapses on
+# 2027-01-24 and for any release candidate or tag other than v0.9.0m.
+# exception GHSA-w8v5-vhqr-4h9v: approved=2026-12-25 release=v0.9.0m
 [[IgnoredVulns]]
 id = "GHSA-w8v5-vhqr-4h9v"
 effectiveUntil = 2027-01-24T00:00:00Z
-reason = "owner-approved 2026-12-25 (#555, #556): never loaded (TestSigmaScriptNeverLoadsDiskcache); expires 2027-01-24 or at the first release after v0.8.9m; fix in #556"
+reason = "owner-approved 2026-12-25 for v0.9.0m only (#556): diskcache 5.6.3 in the optional operator Sigma compiler venv, never loaded by sigma_to_kql.py; 5.6.4 is not a fix; expires 2027-01-24 or at any release other than v0.9.0m; no automatic renewal"
