@@ -197,6 +197,13 @@ All notable changes to this project are documented in this file. The format is b
   timeout while the task's lifecycle lock was held). Every other outcome force-removes the worker container, as the
   existing fail-closed fallback does. The workspace is kept.
 
+### Fixed: the first tool call after an `artex-runner` restart no longer fails with HTTP 409 (Refs #621)
+
+- `DockerBackend.Recover` adopts a task's worker container by label without looking at its state. After a host or
+  Docker restart that worker is stopped, and the next `ensureTask` recreated the proxy but never started the worker,
+  so Docker refused the exec (`container ... is not running`) until a second call. `ensureTask` now starts an adopted
+  worker, and removes and recreates it in the same call if it cannot be started.
+
 ### Changed: ASM candidates never produce `new_assets`; `assets.json` carries at most 20,000 candidates (Refs #386)
 
 - Owner decision Q-C, variant B, of 2026-12-24 (ADR 0022 C7). An unverified candidate (`ownership: "unverified"`) seen
