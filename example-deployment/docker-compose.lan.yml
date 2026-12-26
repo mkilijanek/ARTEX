@@ -9,10 +9,10 @@
 # the default loopback binding instead.
 #
 # ARTEX_BIND_ADDR in .env selects one address (for example a LAN IP); unset means 0.0.0.0.
-# The traffic-capture proxy port 8788 stays on 127.0.0.1.
+# The traffic recording proxy (8788) is not published here either: it has no authentication and
+# listens on the container's loopback only (issue 657).
 services:
   artex:
     # !override replaces the base list (otherwise both 8787 mappings would be merged).
     ports: !override
       - "${ARTEX_BIND_ADDR:-0.0.0.0}:8787:8787"
-      - "127.0.0.1:8788:8788"

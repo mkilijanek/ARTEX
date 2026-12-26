@@ -290,9 +290,34 @@ Optional: `ARTEX_LLM_PROVIDER` (anthropic | openai | openai-responses | ollama) 
 
 **Concurrency**: the number of work agents per task is configured in "System Settings" (default 3).
 
-**Common flags**: `./start.sh -addr :8787 -proxy :8788` (`-addr` frontend+API, `-proxy` traffic recording proxy, `-egress` the local forwarder agent tools use to reach the global egress proxy, default `127.0.0.1:8789`, loopback only; empty disables it, and tools then have no route through a global egress proxy). The startup script passes arguments through to `artex` verbatim.
+**Common flags**: `./start.sh -addr :8787 -proxy 127.0.0.1:8788` (`-addr` frontend+API, `-proxy` traffic recording proxy, loopback only, see [Traffic recording proxy](#traffic-recording-proxy), `-egress` the local forwarder agent tools use to reach the global egress proxy, default `127.0.0.1:8789`, loopback only; empty disables it, and tools then have no route through a global egress proxy). The startup script passes arguments through to `artex` verbatim.
 
 **Tool isolation**: `ARTEX_TOOL_ISOLATION=off` (environment only) makes agent tools run as the server's user, with warnings. See [docs/tool-isolation.md](docs/tool-isolation.md).
+
+### Traffic recording proxy
+
+The recording proxy (`-proxy`) is a MITM forward proxy with **no authentication**: whoever can connect to it gets the
+egress path of the ARTEX process (including the credential-free egress forwarder and, with traffic capture on, the
+global egress proxy as its upstream) and writes into the traffic store. It therefore listens on loopback only:
+
+- The binary's default and the Docker image (`CMD ... -proxy 127.0.0.1:8788`) bind it to `127.0.0.1:8788`, which in
+  the image is the **container's own loopback**. Its users are all in the same process or container: the agents'
+  WebFetch and http tool, tool processes (`HTTP_PROXY`), the browser MCP server and asset enrichment. They keep working
+  unchanged.
+- No Compose file publishes port 8788 any more (`docker-compose.yml`, `example-deployment/`, including the `lan`
+  override). Other containers on the Compose networks and processes on the Docker host cannot reach it.
+- **Manual capture from your own browser or tool:** use the [traffic capture browser extension](#traffic-capture-browser-extension),
+  which sends to the authenticated `POST /api/traffic/ingest`. For a one-off request through the proxy, run it inside
+  the container, for example `docker compose exec artex curl -x http://127.0.0.1:8788 --cacert /app/data/public/traffic-ca-cert.pem https://target.example/`.
+  An SSH tunnel to the Docker host does not reach the container's loopback.
+- **There is no supported way to expose the proxy outside the container.** A non-loopback `-proxy` (such as the old
+  `-proxy :8788`), a `ports:` entry for 8788, or host networking makes it an open proxy for everyone who can reach that
+  address. External operator access will need proxy authentication (#656), and will be an explicit opt-in.
+
+Upgrading from an earlier release: if you set `HTTP_PROXY=http://127.0.0.1:8788` on the Docker host, that no longer
+works (the connection is refused). A local Compose file or override that still publishes `127.0.0.1:8788:8788` keeps
+starting, but the mapping leads nowhere; remove it. A custom `command:` that passes `-proxy :8788` brings the old
+exposure back; change it to `-proxy 127.0.0.1:8788`.
 
 ### Reverse proxy deployment (HTTPS / only exposing 443)
 

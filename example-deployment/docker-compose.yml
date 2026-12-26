@@ -105,7 +105,8 @@ services:
       ARTEX_ASM_FILTERED_PROBE: ${ARTEX_ASM_FILTERED_PROBE:-}
     ports:
       - "${ARTEX_BIND_ADDR:-127.0.0.1}:8787:8787"
-      - "127.0.0.1:8788:8788"
+      # The recording proxy (8788) is not published: it has no authentication and listens on the container's
+      # loopback only (issue 657). See ../README.md, "Traffic recording proxy".
     volumes:
       # Data (jwt.key, SQLite, workspaces, ...) in a named volume. For a host directory
       # instead, add docker-compose.data-bind.yml. Skills come from the image

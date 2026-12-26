@@ -91,8 +91,9 @@ later command (`pull`, `logs`, `exec`, `down`).
   `degraded`. Skills are snapshotted at start: restart after host edits.
 - **lan**: publishes `8787` on `0.0.0.0` (or `ARTEX_BIND_ADDR` if you set it), over plain HTTP.
   Use only on a trusted network or put a TLS reverse proxy in front
-  ([../README.md](../README.md#reverse-proxy-deployment-https--only-exposing-443)). Port `8788`
-  stays on `127.0.0.1`.
+  ([../README.md](../README.md#reverse-proxy-deployment-https--only-exposing-443)). The traffic
+  recording proxy (`8788`) is not published in any profile; it listens on the container's loopback only
+  ([../README.md](../README.md#traffic-recording-proxy)).
 - **resources**: example limits (artex 2 CPUs / 4 GiB, postgres 1 CPU / 1 GiB). Tune them.
 - **signal**: needs `ARTEX_SIGNAL_DB_PASSWORD` in `.env` (Compose refuses to start without it). Adds the service
   `artex-signal`, the network `signal-egress` and the volumes `artex-signal-data` and `artex-signal-sock`, and gives

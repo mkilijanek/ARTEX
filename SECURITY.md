@@ -63,6 +63,11 @@ vulnerability.
   isolation status; where it does not (binary installs, `cap_drop: ALL`,
   `ARTEX_TOOL_ISOLATION=off`), agent tools run with the server's own access. See
   [docs/tool-isolation.md](docs/tool-isolation.md), including its "Limits".
+- **The traffic recording proxy is not authenticated.** It listens on the ARTEX
+  container's loopback (`-proxy 127.0.0.1:8788`) and no Compose file publishes it,
+  so only processes in that container, the server and agent tools, can use it. A
+  non-loopback `-proxy` address, a published port 8788 or host networking exposes
+  it to everyone who can reach that address and is not supported (issue #657).
 - **Targets are untrusted.** Content returned by a target, including pages, API
   responses, recorded traffic and anything an agent reads, must never gain
   operator privileges, escape the configured scope, or alter stored evidence. A
