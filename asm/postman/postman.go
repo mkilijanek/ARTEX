@@ -21,6 +21,11 @@
 //     whole ":name" segment becomes "{name}", so an operation has the same
 //     identity as the one an OpenAPI document declares. A path with a "{{...}}"
 //     expression is omitted: its shape is not known;
+//   - a numeric or UUID segment ("/users/42") becomes "{id}" ("{id2}", ...),
+//     so requests for different records share one operation. A segment shaped
+//     like a credential (a JWT, a vendor key such as "sk-..." or "ghp_...", a
+//     long hex digest or a long mixed-case base64url run) is a value: the
+//     request is omitted as path_value, whatever the path policy approves;
 //   - parameter names are declared facts without a type or requiredness, which a
 //     collection does not state. A parameter disabled in Postman is still a
 //     declared one;
@@ -29,8 +34,8 @@
 //     does not mention is absent.
 //
 // The name, path and folder policies are best-effort filters: a collection is
-// written from concrete requests, so a value typed into a literal path segment
-// ("/users/alice") is only withheld when the policy recognizes it.
+// written from concrete requests, so any other value typed into a literal path
+// segment ("/users/alice") is only withheld when the policy recognizes it.
 package postman
 
 import (
@@ -730,6 +735,7 @@ func template(path string) (string, []string, string) {
 	segs := strings.Split(path, "/")
 	var names []string
 	seen := map[string]bool{}
+	var ids []int // concrete identifiers, named after the declared parameters
 	for i, s := range segs {
 		if name, ok := strings.CutPrefix(s, ":"); ok {
 			if !pathParamRE.MatchString(name) || seen[name] {
@@ -744,10 +750,86 @@ func template(path string) (string, []string, string) {
 		if err != nil || plain == "." || plain == ".." || strings.ContainsAny(plain, "{}") {
 			return "", nil, "path_invalid"
 		}
-		if strings.ContainsAny(plain, ";=@&") {
-			// Matrix parameters, key=value pairs and addresses are data.
+		if numericIDRE.MatchString(plain) || uuidRE.MatchString(plain) {
+			ids = append(ids, i)
+			continue
+		}
+		if strings.ContainsAny(plain, ";=@&") || credentialSegment(plain) {
+			// Matrix parameters, key=value pairs, addresses and credentials are data.
 			return "", nil, "path_value"
 		}
 	}
+	for _, i := range ids {
+		name := "id"
+		for k := 2; seen[name]; k++ {
+			name = "id" + strconv.Itoa(k)
+		}
+		seen[name] = true
+		names = append(names, name)
+		segs[i] = "{" + name + "}"
+	}
 	return strings.Join(segs, "/"), names, ""
+}
+
+var (
+	numericIDRE = regexp.MustCompile(`^[0-9]+$`)
+	uuidRE      = regexp.MustCompile(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$`)
+	// jwtRE is a JSON Web Token: a base64url JSON header, then a dot.
+	jwtRE = regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])eyJ[A-Za-z0-9_-]*\.`)
+	// keyRE is a vendor key: a known prefix and a token body; the body must
+	// also hold a digit, which hyphenated words such as sk-customer-settings lack.
+	keyRE = regexp.MustCompile(`^(?:(?:sk|pk|rk)[-_](?:live_|test_|proj-)?|gh[poursa]_|github_pat_|xox[abprse]-|glpat-|AKIA|ASIA|AIza)[A-Za-z0-9_-]{16,}$`)
+	hexRE = regexp.MustCompile(`^[0-9A-Fa-f]{32,}$`)
+	b64RE = regexp.MustCompile(`^[A-Za-z0-9_-]{20,}$`)
+)
+
+// credentialSegment reports a segment holding a secret: a JWT, or a
+// base64url run that is a vendor key, a long hex digest, or a long run that
+// mixes letter cases with digits the way random tokens do and identifiers do
+// not. Runs are checked one by one, so punctuation around a token hides
+// nothing.
+func credentialSegment(s string) bool {
+	if jwtRE.MatchString(s) {
+		return true
+	}
+	for _, run := range strings.FieldsFunc(s, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-')
+	}) {
+		if credentialRun(run) {
+			return true
+		}
+	}
+	return false
+}
+
+func credentialRun(s string) bool {
+	if hexRE.MatchString(s) ||
+		keyRE.MatchString(s) && strings.ContainsAny(s, "0123456789") {
+		return true
+	}
+	if !b64RE.MatchString(s) {
+		return false
+	}
+	var lower, upper, digit int
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z':
+			lower++
+		case r >= 'A' && r <= 'Z':
+			upper++
+		case r >= '0' && r <= '9':
+			digit++
+		}
+	}
+	// A token mixes at least two of the classes. camelCase words carry an
+	// upper-case letter every few characters; a random token has about one
+	// upper-case letter or digit in two. Fails closed: an upper-case constant
+	// with digits (ERROR_CODE_404_NOT_FOUND) is withheld too.
+	classes := 0
+	for _, n := range []int{lower, upper, digit} {
+		if n > 0 {
+			classes++
+		}
+	}
+	return classes >= 2 && (upper+digit)*10 >= len(s)*3
 }

@@ -458,3 +458,94 @@ func FuzzParse(f *testing.F) {
 		}
 	})
 }
+
+// Token fixtures are split by concatenation so secret scanners do not flag them.
+// Credential-shaped segments are values: they never reach a path or an
+// operation identity, even under a policy that approves every path.
+func TestCredentialSegmentsAreWithheld(t *testing.T) {
+	for _, c := range []struct {
+		seg  string
+		want bool
+	}{
+		{"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl", true},
+		{"eyJhbGciOiJIUzI1NiJ9.", true},
+		{"sk" + "-proj-Ab12Cd34Ef56Gh78Ij90", true},
+		{"sk" + "-1234567890abcdef1234", true},
+		{"pk" + "_live_51HxYzAbCdEfGh1234", true},
+		{"gh" + "p_1a2B3c4D5e6F7g8H9i0JkLmNoPqRsTuVwXyZ", true},
+		{"gi" + "thub_pat_11ABCDEFG0123456789_abcdef", true},
+		{"xo" + "xb-123456789012-abcdefghijklmnop", true},
+		{"gl" + "pat-x1y2z3a4b5c6d7e8f9g0", true},
+		{"AK" + "IAIOSFODNN7EXAMPLE", true},
+		{"AI" + "zaSyA1b2C3d4E5f6G7h8I9j0KlMnOpQrStUv", true},
+		{"d41d8cd98f00b204e9800998ecf8427e", true},         // 32 hex
+		{"DA39A3EE5E6B4B0D3255BFEF95601890AFD80709", true}, // 40 hex
+		{"Zx9_qL2mN8vR4tY6wE1uI3oP", true},                 // random base64url
+		{"a8Kf3Lq9Zm2Xr7Vb", false},                        // shorter than 20
+		{"users", false},
+		{"getUserAccountSettings", false},
+		{"oauth2AuthorizationCode", false},
+		{"verify_email_address_v2", false},
+		{"list-all-the-things-v2", false},
+		{"sk-customer-settings-page", false},
+		{"pk-products", false},
+		{"eyJ", false},
+		{"report.final-summary.pdf", false},
+		{"A1B2C3D4E5F6G7H8I9J0K1L2", true},
+		{"JBSWY3DPEHPK3PXPJBSWY3DP", true}, // base32 TOTP secret
+		{"internationalization_settings", false},
+		{"eyJhbGciOiJ9.e30.c2ln", true},            // short JWT
+		{"abcdefabcdefabcdefabcdefabcdefab", true}, // 32 hex letters
+		{"abcdefabcdefabcdefabcdefabcdefa", false}, // 31
+		{"token.Zx9_qL2mN8vR4tY6wE1uI3oP", true},
+		{"x.eyJhbGciOiJIUzI1NiJ9.e30", true},
+		{"ABCDEFGHIJKLMNOPQRSTUVWX", false}, // one case, no digits
+		{"x:run", false},
+		{"v1.json", false},
+	} {
+		if got := credentialSegment(c.seg); got != c.want {
+			t.Errorf("credentialSegment(%q) = %v, want %v", c.seg, got, c.want)
+		}
+	}
+
+	pol := testPolicy()
+	pol.ApprovePath = func(string) bool { return true }
+	for _, u := range []string{
+		"{{baseUrl}}/reset/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl",
+		"{{baseUrl}}/keys/sk" + "-proj-Ab12Cd34Ef56Gh78Ij90",
+		"{{baseUrl}}/blobs/d41d8cd98f00b204e9800998ecf8427e/raw",
+		"{{baseUrl}}/invite/Zx9_qL2mN8vR4tY6wE1uI3oP",
+		"{{baseUrl}}/keys/sk" + "-proj-Ab12Cd34Ef56Gh78Ij90%2F",
+	} {
+		r := parse(t, collection(`[{"request":{"method":"GET","url":"`+u+`"}}]`), testOrigin, pol)
+		if len(r.Operations) != 0 || omitted(r, "path_value") != 1 {
+			t.Errorf("%s: want omission path_value, got %+v %+v", u, r.Operations, r.Coverage)
+		}
+	}
+}
+
+// Concrete numeric and UUID identifiers become template parameters, so
+// requests for different records share one operation.
+func TestConcreteIdentifiersBecomeParameters(t *testing.T) {
+	for _, c := range []struct{ in, path, names string }{
+		{"/users/42", "/users/{id}", "id"},
+		{"/users/42/orders/7", "/users/{id}/orders/{id2}", "id,id2"},
+		{"/users/:id/orders/7", "/users/{id}/orders/{id2}", "id,id2"},
+		{"/users/123e4567-e89b-12d3-a456-426614174000", "/users/{id}", "id"},
+		{"/users/123E4567-E89B-12D3-A456-426614174000/x", "/users/{id}/x", "id"},
+		{"/v1/users", "/v1/users", ""},
+		{"/users/42a", "/users/42a", ""},
+		{"/users/me/v2", "/users/me/v2", ""},
+		{"/:id2/42", "/{id2}/{id}", "id2,id"},
+	} {
+		path, names, code := template(c.in)
+		if code != "" || path != c.path || strings.Join(names, ",") != c.names {
+			t.Errorf("template(%q) = %q %v %q, want %q %q", c.in, path, names, code, c.path, c.names)
+		}
+	}
+	r := parse(t, collection(`[{"request":{"method":"GET","url":"{{baseUrl}}/users/1"}},{"request":{"method":"GET","url":"{{baseUrl}}/users/2"}}]`), testOrigin, testPolicy())
+	if len(r.Operations) != 1 || r.Operations[0].Path != "/users/{id}" || len(r.Operations[0].Parameters) != 1 ||
+		r.Operations[0].Parameters[0].Location != "path" || r.Operations[0].Parameters[0].Name != "id" {
+		t.Fatalf("want one /users/{id} operation with a path parameter: %+v", r.Operations)
+	}
+}
