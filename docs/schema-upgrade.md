@@ -242,6 +242,18 @@ Notes.
   views, and schemas or extensions that should not exist. The list of what it does not cover (owners, grants,
   comments, storage parameters, row-level security, rules, user types and the rest) is in the header of the
   reference and in `db/catalog/catalog.go`.
+- Constraint definitions (`pg_get_constraintdef`) are compared after one normalization, and only this one: the
+  parentheses of an AND chain that is a whole operand of another AND chain are dropped, so `((a AND b) AND c)`,
+  `(a AND (b AND c))` and `(a AND b AND c)` compare equal. PostgreSQL does not deparse every CHECK into a text that
+  parses back into the same tree: the CHECK of `5024` (`x BETWEEN 1 AND 1024 AND y`) is stored nested, `pg_dump`
+  writes the nested text, and the restore parses it flat. Without the normalization every database restored from a
+  dump of 0.9.0m reported `changed constraint asm_api_response_declarations.asm_api_response_declarations_description_check`.
+  AND is associative and the operand order is kept, so no real change is hidden: OR, NOT, CASE, literals, quoted
+  identifiers and every other kind of object are compared as before, and a definition the normalization does not
+  fully understand is compared unchanged (`db/catalog/normalize.go`). The test
+  `TestUpgradeDumpAndRestoreIntoAFreshDatabaseHasNoDrift` dumps a fully migrated database with `pg_dump`, restores
+  it with `psql` into a fresh database and requires `drift: none`; it needs the PostgreSQL 16 (or newer) client
+  tools on `PATH`.
 - `db/schema.sql` re-creates its own triggers and CHECK constraints on every start, before the report, so a hand
   change to those objects is repaired by the start and does not show. The report matters for what a migration
   created once: indexes, the triggers of `5003`, the tables.
