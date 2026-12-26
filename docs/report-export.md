@@ -408,3 +408,116 @@ Remove the directory by hand.
 `GET /api/exploration/findings/export?format=csv` (the Findings page export) now uses the same CSV writer: CRLF
 record ends, the formula guard on every text cell, and `500` when a write fails (the error used to be ignored). Its
 11 columns are unchanged.
+
+## SARIF export
+
+`GET /api/exploration/findings/export/sarif` exports findings as one SARIF 2.1.0 log (issue #582), for CI gates and
+ASPM tools that read SARIF. The SARIF file is a projection of existing findings. Generating it runs no scan or
+verification and uses no network. ARTEX does not upload the file anywhere.
+
+Source: `report/sarif.go` (the projection, pure: no clock, database or network) and
+`server/findings_export_sarif.go` (the route).
+
+### Selection and access
+
+The SARIF route uses the same finding selection and access class as the Findings page export
+(`GET /api/exploration/findings/export`). Both routes use the same code path (`findingsExportSelection`):
+
+- **Access class:** `any`, meaning any authenticated, enabled account (administrator or analyst), the same as
+  the existing export.
+- **Parameters:** `scope=filtered|all|selected`, `ids` (with `selected`), and the list filters (with
+  `filtered`, the default).
+- **Errors:** `400 bad scope: …`, `400 no findings selected` and `400 bad finding id: …` are the same answers,
+  byte for byte. A database failure answers `500`.
+- **Unchanged contract:** the existing export's formats and answers do not change. The asset filter (`asset_scope`)
+  applies only with `scope=filtered`, as before. It is a filter, not an access control.
+
+A selection that matches no finding exports an empty, valid log (`results: []`, `rules: []`).
+
+Response: `200`, `Content-Type: application/sarif+json`,
+`Content-Disposition: attachment; filename="findings-<YYYYMMDD-HHMMSS>.sarif"`, `Cache-Control: no-store`,
+`X-Content-Type-Options: nosniff`. No evidence is staged, and no detection data is loaded.
+
+```bash
+curl -fsS -OJ -H "Authorization: Bearer $ARTEX_TOKEN" \
+  "https://artex.example.com/api/exploration/findings/export/sarif?scope=selected&ids=7,9"
+```
+
+### What is exported
+
+**Allowlist.** Only these finding fields are read: id, title (`name`, else `vulnclass`, else `Uncategorized`),
+`vulnclass`, `severity`, `status` (`pending` when empty), `task_id` and `created_at`.
+
+**Never exported:** `summary`, `evidence`, `report`, the task description, `worker`, `ticket_id`, the assignee,
+and the traffic bindings (URLs, headers, notes). Summary, evidence and report are free text that can quote target
+data or secrets, and this export runs no secret scrub. Ticket and assignee are operator metadata. A test plants a
+sentinel in every excluded field and checks that it does not appear in the output.
+
+| SARIF | Value |
+|---|---|
+| `$schema`, `version` | the OASIS errata 01 schema URI, `2.1.0` |
+| `runs[0].tool.driver` | `name` `ARTEX`, `version` the server build version, `informationUri` the repository |
+| `rules[]` (sorted by `id`) | one per rule id. `shortDescription.text` is the vulnerability class. If several classes map to one id, it is the smallest of them. `properties.tags` is `["security"]` |
+| `result.ruleId`, `ruleIndex` | `artex/` + the class in lowercase. Each run of characters other than `a-z0-9` becomes one `-`, and the slug is cut at 64 characters. An empty class gives `artex/uncategorized`. A class with no such character gives `artex/class-<16 hex digits of its SHA-256>` |
+| `result.level` | see the table below |
+| `result.message.text` | the title |
+| `result.fingerprints` | `artex/finding/v1`: hex SHA-256 of `artex/finding/v1`, a NUL byte and the finding id. Triage edits (severity, status, name, class) do not change it |
+| `result.suppressions` | for status `false_positive`, `ignored`, `duplicate` or `risk_accepted`: one suppression of kind `external` with status `accepted` and the justification `ARTEX triage status: <status>`. Otherwise `[]` (known not suppressed) |
+| `result.properties` | `artex/findingId`, `artex/severity` (as stored), `artex/status`, `artex/reviewed`, `artex/vulnclass`, `artex/taskId` (when set), `artex/createdAt` (RFC 3339, UTC) |
+| `runs[0].properties` | `artex/findingCount`, `artex/locations` (`none`) |
+
+`artex/reviewed` is `true` for an analyst decision (`confirmed`, `resolved`, `fixed`, `false_positive`, `ignored`,
+`duplicate`, `risk_accepted`). It is `false` for `pending`, `in_progress` and any unknown status, so unreviewed
+findings stay labelled.
+
+| ARTEX severity (case ignored) | SARIF `level` |
+|---|---|
+| `critical`, `high` | `error` |
+| `medium` | `warning` |
+| `low`, `info`, `informational` | `note` |
+| empty or anything else | `none` (the raw value is in `artex/severity`) |
+
+**Order.** Results are ordered by severity (critical, high, medium, low, then everything else), then by finding id.
+The output does not depend on the input order, and it contains no timestamps of its own, so the same findings and
+server version always give the same bytes.
+
+**Not in the model, so never written:**
+
+- **Confidence, CVSS, CWE, CVE.** The ARTEX findings model has no such fields. None is derived from free text such
+  as `vulnclass` or the name. No numeric score is written, including GitHub's `security-severity`.
+- **Locations.** ARTEX findings have no source file or line, so results carry no `locations`. They also carry no
+  logical location built from asset or endpoint data.
+
+### Schema validation
+
+The official schema (`sarif-schema-2.1.0.json`, OASIS SARIF v2.1.0 errata 01) is **not vendored**. Its repository
+(`oasis-tcs/sarif-spec`) states only the OASIS IPR policy (GitHub reports `NOASSERTION`), with no redistribution
+license for the file. The tests validate offline in two ways:
+
+1. **Always:** `report/testdata/sarif-2.1.0-subset.schema.json`, a structural subset written for ARTEX (not
+   copied). It restates the SARIF 2.1.0 constraints on every object the projection writes and forbids any property
+   ARTEX does not write. Tests check the golden file and an empty export against it. They also check that it
+   rejects invalid documents (bad `level`, missing `message.text`, wrong `version`, bad suppression `kind`), so a
+   pass means something. The validator (`santhosh-tekuri/jsonschema/v6`, already a dependency) runs with a loader
+   that refuses every URL.
+2. **Opt-in, against the official schema:** download the file once and name it in `ARTEX_SARIF_SCHEMA`. The test
+   refuses any file whose SHA-256 is not
+   `c3b4bb2d6093897483348925aaa73af03b3e3f4bd4ca38cef26dcb4212a2682e`. Without the variable the test is skipped.
+
+```bash
+curl -fsSL -o /tmp/sarif-schema-2.1.0.json \
+  https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json
+ARTEX_SARIF_SCHEMA=/tmp/sarif-schema-2.1.0.json go test -count=1 -run SARIF ./report/
+```
+
+The golden file is `report/testdata/findings.sarif`. `UPDATE_GOLDEN=1` rewrites it. Use it only for an intended
+change of the output.
+
+### Not done yet
+
+- A code-scanning subset (for example GitHub code scanning, which needs a physical location per result). It needs
+  a real location model first.
+- Confidence, CVSS and CWE/CVE, once the findings model has them as stored fields.
+- Whether `fixed` and `resolved` findings belong in a CI-gate export. Today they are exported with their severity
+  level and their status in `artex/status`.
+- A console button.

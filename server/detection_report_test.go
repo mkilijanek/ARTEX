@@ -299,6 +299,7 @@ func TestReportAndExportsAreNotReadByAgents(t *testing.T) {
 	allowed := map[string]bool{
 		"server/server.go":                   true, // getReport and findingsExport
 		"server/finding_traffic_export.go":   true, // the per-finding zip of the export
+		"server/findings_export_sarif.go":    true, // the SARIF download (#582): only the GET route registered in server.go calls it
 		"server/detection_report.go":         true, // the detection data of the two handlers above
 		"server/task_report_export.go":       true, // the CSV bundle download
 		"server/task_report_export_build.go": true,

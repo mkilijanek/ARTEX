@@ -190,6 +190,7 @@ any GET /api/exploration/findings
 any GET /api/exploration/findings/asset-tree
 any GET /api/exploration/findings/detections/active
 any GET /api/exploration/findings/export
+any GET /api/exploration/findings/export/sarif
 any GET /api/exploration/findings/groups
 any GET /api/exploration/findings/retests/active
 any GET /api/exploration/findings/stats
