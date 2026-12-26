@@ -34,9 +34,14 @@ import (
 //     key);
 //   - a key left in the binary directory by an earlier build of #670: moved
 //     once, atomically, into secrets/;
-//   - evidence exists: nothing is created. No public ID is served, the state is
-//     logged and reported (GET /api/evidence/id-key, /api/stats) until an
-//     administrator restores the file from backup and reloads it, or rotates.
+//   - evidence exists: nothing is created, at this or any later start. No
+//     public ID is served, the state is logged and reported (GET
+//     /api/evidence/id-key, /api/stats) until an administrator restores the
+//     file from backup and reloads it, or creates a key with the rotate route.
+//     An installation upgraded from a release without the key (v0.8.9m and
+//     older) has no file to restore: its administrator creates the first key
+//     with the rotate route, which the audit records as "initialize" (owner
+//     decision Q11 on #670).
 //
 // An empty, short or malformed file is treated as missing, never as valid.
 
@@ -50,8 +55,19 @@ type evidenceKeyring struct {
 	audit       func(event map[string]any)
 	state       string
 	detail      string
-	origin      string // existing, created, migrated, restored, rotated
+	origin      string // existing, created, migrated, restored, rotated, initialized
 }
+
+// evidenceKeyWithEvidence is the detail of a missing key on a store that holds
+// evidence. hasEvidence counts finding evidence snapshots and task archives.
+const evidenceKeyWithEvidence = "no key file exists while the database holds evidence (finding evidence snapshots or task archives), and a key is never created automatically over existing evidence"
+
+// evidenceKeyRemedy says how an administrator ends a state other than ok. It
+// names files and routes only, never key material.
+const evidenceKeyRemedy = "If this installation was upgraded from a release without the key (v0.8.9m or older), " +
+	`create the first key once: POST /api/evidence/id-key/rotate with {"confirm":"rotate"} (admin; audited as "initialize"). ` +
+	"If a key existed before, restore <data>/secrets/evidence-id.key from the backup and POST /api/evidence/id-key/reload " +
+	"(or restart); rotating instead changes every public evidence ID"
 
 // evidenceKeyTestSeed, when set (tests only), is written as the key of a data
 // directory that has none, before the rules below run: the server tests share
@@ -78,7 +94,7 @@ func (k *evidenceKeyring) install(key []byte, origin string) {
 func (k *evidenceKeyring) uninstall(state, detail string) {
 	evidenceid.SetKey(nil)
 	k.state, k.detail, k.origin = state, detail, ""
-	log.Printf("[evidence] WARNING: evidence public IDs are not served: %s. Restore %s from backup and reload it (POST /api/evidence/id-key/reload), or rotate (POST /api/evidence/id-key/rotate)", detail, k.path)
+	log.Printf("[evidence] WARNING: evidence public IDs are not served: %s (%s). %s", detail, k.path, evidenceKeyRemedy)
 }
 
 // init installs the key at start; see the type comment for the rules.
@@ -123,9 +139,9 @@ func (k *evidenceKeyring) init() {
 	}
 	if k.hasEvidence() {
 		state := evidenceid.StateMissing
-		detail := "the key file is missing while evidence snapshots exist"
+		detail := evidenceKeyWithEvidence
 		if !absent {
-			state, detail = evidenceid.StateInvalid, "the key file is empty or malformed while evidence snapshots exist"
+			state, detail = evidenceid.StateInvalid, "the key file is empty or malformed while the database holds evidence (finding evidence snapshots or task archives); it is not replaced automatically"
 		}
 		k.uninstall(state, detail)
 		return
@@ -175,6 +191,9 @@ func (k *evidenceKeyring) Status() map[string]any {
 	if k.origin != "" {
 		out["origin"] = k.origin
 	}
+	if k.state != evidenceid.StateOK {
+		out["remedy"] = evidenceKeyRemedy
+	}
 	return out
 }
 
@@ -193,27 +212,53 @@ func (k *evidenceKeyring) reload() error {
 	return nil
 }
 
+// keyChange is what rotate did, for the audit record. It holds no key material.
+type keyChange struct {
+	retired       string // base name of the kept previous file, "" when there was none
+	previousState string // the state before the call: ok, missing or invalid
+	initialized   bool   // no key was installed and no key file existed: the first key
+}
+
 // rotate replaces the key with a new one. The previous file, if any, is kept
 // beside it as evidence-id.key.retired-<unix> (0600) so the rotation can be
 // undone by restoring it.
-func (k *evidenceKeyring) rotate() (retired string, err error) {
+//
+// When no key is installed and no key file exists, the call creates the first
+// key (initialized, origin "initialized"): on an installation upgraded from a
+// release without the key that is the only way a key comes to exist while
+// evidence exists. It cannot prove that no key ever existed (a file lost from
+// the data volume looks the same); a restore from backup with reload is the
+// right action in that case, and the remedy text says so.
+func (k *evidenceKeyring) rotate() (keyChange, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	ch := keyChange{previousState: k.state}
 	nk, err := evidenceid.NewKey()
 	if err != nil {
-		return "", err
+		return ch, err
 	}
-	if _, err := os.Lstat(k.path); err == nil {
-		retired = fmt.Sprintf("%s.retired-%d", k.path, time.Now().Unix())
+	_, statErr := os.Lstat(k.path)
+	switch {
+	case statErr == nil:
+		retired := fmt.Sprintf("%s.retired-%d", k.path, time.Now().Unix())
 		if err := os.Link(k.path, retired); err != nil {
-			return "", fmt.Errorf("keep the previous key: %w", err)
+			return ch, fmt.Errorf("keep the previous key: %w", err)
 		}
+		ch.retired = filepath.Base(retired)
+	case errors.Is(statErr, fs.ErrNotExist):
+		ch.initialized = k.state != evidenceid.StateOK
+	default:
+		return ch, statErr
 	}
 	if err := evidenceid.ReplaceKey(k.path, nk); err != nil {
-		return "", err
+		return ch, err
 	}
-	k.install(nk, "rotated")
-	return filepath.Base(retired), nil
+	origin := "rotated"
+	if ch.initialized {
+		origin = "initialized"
+	}
+	k.install(nk, origin)
+	return ch, nil
 }
 
 // ---- admin routes -----------------------------------------------------------------------------------------------
@@ -261,7 +306,11 @@ func (s *Server) reloadEvidenceKey(w http.ResponseWriter, r *http.Request) {
 }
 
 // rotateEvidenceKey is the explicit rotation. It requires {"confirm":"rotate"},
-// because every public ID shown afterwards changes.
+// because every public ID shown afterwards changes. The same call creates the
+// first key of an installation that has none (upgrade from v0.8.9m with
+// evidence, owner decision Q11 on #670); the audit records that as action
+// "initialize" and every other call as "rotate", decided by the server from the
+// state before the call, never from the request.
 func (s *Server) rotateEvidenceKey(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Confirm string `json:"confirm"`
@@ -270,8 +319,12 @@ func (s *Server) rotateEvidenceKey(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, `rotation changes every public evidence ID; send {"confirm":"rotate"}`)
 		return
 	}
-	retired, err := s.evKeys.rotate()
-	s.auditEvidenceKey(r, "rotate", map[string]any{"ok": err == nil, "retired_file": retired})
+	ch, err := s.evKeys.rotate()
+	action := "rotate"
+	if ch.initialized {
+		action = "initialize"
+	}
+	s.auditEvidenceKey(r, action, map[string]any{"ok": err == nil, "retired_file": ch.retired, "previous_state": ch.previousState})
 	if err != nil {
 		writeErr(w, 500, "rotation failed: "+err.Error())
 		return

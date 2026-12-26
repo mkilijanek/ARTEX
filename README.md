@@ -190,6 +190,15 @@ scripts/backup.sh --with-data          # db dump + data/ archive, keep 14
 scripts/backup.sh --keep 7             # db only, keep 7
 ```
 
+**The evidence public-ID key is part of `./data`.** The key that derives the public evidence snapshot IDs is
+`data/secrets/evidence-id.key` (in the container `/app/data/secrets/evidence-id.key`; a binary install keeps it in
+`secrets/` of its data directory, by default `data/` next to the `artex` binary). `--with-data` archives it with the
+rest of `./data`; a database-only backup does not contain it. Under tool isolation the file and `secrets/` belong to
+root (0600 and 0700), so the archive must be taken as root. Restore it from the same backup as the database dump: put
+it back with mode 0600, then call `POST /api/evidence/id-key/reload` as administrator or restart the server. Without
+it, a database that holds evidence serves no public evidence IDs, and creating a new key changes every public ID
+([docs/vulnerability-traffic-evidence.md](docs/vulnerability-traffic-evidence.md), "Public snapshot identifiers").
+
 Restore only **full** dumps, into a freshly created database: a partial or data-only restore, or an edit of the
 migration ledger table `schema_migrations`, is unsupported (see [docs/schema-upgrade.md](docs/schema-upgrade.md),
 "Restores"). Restore a dump into a running stack (with the variables of `.env` in your shell; the database has no
@@ -268,6 +277,59 @@ cp -r web/out server/webui/dist
 CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 # restart ./start.sh
 ```
+
+### First start after upgrading from v0.8.9m: evidence public-ID key
+
+v0.9.0m derives the public IDs of finding evidence snapshots from a secret key, `data/secrets/evidence-id.key`.
+v0.8.9m and older had no such key. On the first start the server creates the key **only if the database holds no
+evidence**, that is no finding evidence snapshot and no task archive. If it holds either, no key is created, at the
+first or any later start: the server serves no public evidence IDs and logs, at every start,
+
+```
+[evidence] WARNING: evidence public IDs are not served: no key file exists while the database holds evidence ...
+```
+
+The key is never created silently over existing evidence. On an installation upgraded from v0.8.9m there is no key
+file to restore, so an administrator creates the first key once, with the explicit call below. Use it only for this
+first key: if the key existed before (a later upgrade, a restore), restore the file from backup instead (see
+"Backups"), because a new key changes every public evidence ID.
+
+1. Check the state (replace the address if the server does not listen on `localhost:8787`; `jq` reads the token
+   from the login answer, and the password is read from the terminal, never put on a command line):
+
+   ```bash
+   read -rp 'admin user: ' ARTEX_ADMIN; read -rsp 'password: ' ARTEX_PW; echo
+   TOKEN=$(jq -n --arg u "$ARTEX_ADMIN" --arg p "$ARTEX_PW" '{username:$u,password:$p}' |
+     curl -fsS -H 'Content-Type: application/json' --data @- http://localhost:8787/api/auth/login | jq -r .token)
+   unset ARTEX_PW
+   curl -fsS -H "Authorization: Bearer $TOKEN" http://localhost:8787/api/evidence/id-key
+   ```
+
+   `"state":"missing"` and `"ids_served":false`, with `detail` (why) and `remedy` (what to do), mean the key has to
+   be created. `"state":"ok"` means there is nothing to do. `"state":"invalid"` means a key file exists but is
+   unusable: restore it from backup, do not continue here.
+2. Create the key (administrator only; any other account gets `403`; without the confirmation the call is refused
+   with `400` and changes nothing):
+
+   ```bash
+   curl -fsS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+     -d '{"confirm":"rotate"}' http://localhost:8787/api/evidence/id-key/rotate
+   ```
+
+   Expected answer (no key material):
+   `{"ids_served":true,"location":"<data>/secrets/evidence-id.key","origin":"initialized","scheme":"hmac-sha256/v1","state":"ok"}`.
+   `origin` is `initialized` because no key existed before. The call is logged
+   (`[evidence] [audit] evidence public-ID key {"action":"initialize",...}`) and recorded with the administrator's
+   name, the time and `"previous_state":"missing"` in the audit list `settings.evidence_id_key_audit`. The same call on
+   an installation that already has a key is a rotation (`"origin":"rotated"`, audit action `rotate`).
+3. Verify: `GET /api/evidence/id-key` answers `"state":"ok"`, `GET /api/stats` shows
+   `"evidence_id_key":{"ids_served":true,"state":"ok"}`, and evidence bindings carry `ev1_…` snapshot IDs again.
+   After the next restart the state stays `ok` with `"origin":"existing"`.
+4. Back up `./data` (`scripts/backup.sh --with-data`), so the new key is in the backup.
+
+An upgraded installation without evidence needs none of this: its key is created at the first start
+(`"origin":"created"`). Details: [docs/vulnerability-traffic-evidence.md](docs/vulnerability-traffic-evidence.md),
+"Public snapshot identifiers".
 
 ---
 
