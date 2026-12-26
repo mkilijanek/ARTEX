@@ -170,11 +170,20 @@ func (c *asmCallCov) endpoint(scheduleID int64, host string, ip netip.Addr, port
 // is reports whether the call is recorded under check.
 func (c *asmCallCov) is(check string) bool { return c != nil && c.check == check }
 
-// asmURLPort is the TCP port a URL of asmHTTPTarget is dialled on (0 when its port is not a number).
+// asmParsePort reads a URL port: a number in 1..65535, else ok false.
+func asmParsePort(s string) (int, bool) {
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 || n > 65535 {
+		return 0, false
+	}
+	return n, true
+}
+
+// asmURLPort is the TCP port a URL of asmHTTPTarget is dialled on (0 when its port is not a number in 1..65535).
 func asmURLPort(u *url.URL) int {
 	if p := u.Port(); p != "" {
-		n, err := strconv.Atoi(p)
-		if err != nil {
+		n, ok := asmParsePort(p)
+		if !ok {
 			return 0
 		}
 		return n

@@ -20,12 +20,16 @@ import (
 // The one-time legacy history import seen from the server (#386 [ASM-CORE-M3], ADR 0022 C7), and the parity of the
 // assets.json projection with the legacy producer.
 
-// The assets.json contract of a producer switch (ADR 0022 C7): assets.json is asm.Diff(baseline, current).Assets, and
-// a switch replaces only the current input, the run's buffer, with the projection of the run's durable observations.
-// The parity test therefore compares Diff over the buffer with Diff over the projection, for the same baseline and the
-// same options, on the assets and on the changes Diff reports from them (the consumers of assets.json are the next
-// run's Diff, through the baseline, and the readers of the artifact). first_seen, last_seen, missed_runs and the
-// carry-over of baseline entries are stamped by Diff in both paths and are not gaps.
+// The assets.json contract of the producer switch (ADR 0022 C7): assets.json is asm.Diff(baseline, current).Assets, and
+// the switch (#386) replaced only the current input, the run's buffer, with the projection of the run's durable rows
+// (asmFinalize, asmProjectRunTx). The parity test compares Diff over the buffer with Diff over the projection, for the
+// same baseline and the same options, on the assets and on the changes Diff reports from them (the consumers of
+// assets.json are the next run's Diff, through the baseline, and the readers of the artifact). first_seen, last_seen,
+// missed_runs and the carry-over of baseline entries are stamped by Diff in both paths and are not gaps. Since the
+// switch it is the regression of the producer: the buffer is still filled by the same tools (the live view, the
+// findings, the scanned port sets and a failed run's salvage read it), so a difference between the two that is not
+// accepted is a change of assets.json that nobody decided. TestASMFinalizeWritesTheProjection pins that the stored
+// artifact is the projection side.
 //
 // Each gap is classified (#386):
 //   - (a) closed in the projection from data the model holds: the ips of an IP literal (the literal itself, as the
@@ -43,21 +47,24 @@ import (
 //     unknown: the assets differ (asmProjectionAccepted), the changes do not, and an unmarked omission is still an
 //     UNEXPECTED change; first_seen is the start of the current presence epoch on both paths (the projection gives an
 //     asset its first observation of the run, Diff keeps the baseline's), the durable rows keep the first sighting.
-//   - blockers (asmProjectionBlockers), each of which keeps the producer on the buffer: an owned IP literal (record_asset
-//     writes no observation for it: without an open port it has no row, and its first observation is its first port,
-//     not its recording). Membership of the owned space alone is not evidence; how assets.json represents such a literal
-//     after a switch is not decided.
+//   - blockers (asmProjectionBlockers), each of which keeps the producer on the buffer: none is left. The owned IP
+//     literal was the last (record_asset writes no observation for it: without an open port it has no row, and its
+//     first observation is its first port, not its recording). Decided by the owner on #386 of 2026-12-23 (Q1 to Q5,
+//     ADR 0022 section 2.4, "C7 listed record for an owned IP literal"): a literal the run only listed is scope
+//     membership, never a present asset, on both paths (asm.SplitListed on the buffer, no row in the projection; the
+//     listing is stored in asm_listed_addresses and a baseline entry of it is carried unchanged, DiffOptions.Listed),
+//     and a literal is present from its first stored observation, which starts its presence epoch on both paths. The
+//     buffer path was corrected to this rule (Q4), so the gap no longer appears and its entry is removed (Q5). With no
+//     blocker left the producer was switched (#386 delivery plan); the list must stay empty.
 //   - decided rule gap (owner decision on #386 of 2026-12-23): with a coverage version, an ok dns_resolve entry for a
 //     baseline candidate the run lacks reset its missed_runs, coverage credit for a candidate (ADR 0022 C7: a candidate
 //     earns none). asm.Diff now carries such a candidate unchanged (unverified, candidate_no_credit); asmRuleGaps keeps
 //     the scenario: the gap is no longer a blocker, and its closed row in asmSwitchGaps fails if it reappears.
 //
-// While asmProjectionBlockers is not empty the producer stays the buffer (asmFinalize). The test fails on a difference
-// that is in neither list and on a listed one that no longer appears, so the lists stay the exact condition of the
-// switch.
-var asmProjectionBlockers = []string{
-	asmGapIPLiteral,
-}
+// The producer is the projection (asmFinalize). The test fails on a difference that is in neither list, on a listed one
+// that no longer appears, and on any blocker, so the accepted list stays the exact difference of assets.json from the
+// former buffer producer.
+var asmProjectionBlockers = []string{}
 
 // asmProjectionAccepted are the (c) omissions and the (d) not-retained values the assets.json contract accepts (see
 // above).
@@ -248,6 +255,9 @@ func asmParityGaps(legacy, projected []asm.Asset) []string {
 			if l.HTTP.Status != p.HTTP.Status {
 				add("UNEXPECTED http status of " + l.Host)
 			}
+			if l.HTTP.RequestedStatus != p.HTTP.RequestedStatus {
+				add("UNEXPECTED http requested_status of " + l.Host)
+			}
 			for name, gap := range map[string]bool{"http.title": l.HTTP.Title != p.HTTP.Title, "http.server": l.HTTP.Server != p.HTTP.Server,
 				"http.headers": !reflect.DeepEqual(l.HTTP.Headers, p.HTTP.Headers), "http.redirects": !slices.Equal(l.HTTP.Redirects, p.HTTP.Redirects)} {
 				if gap {
@@ -372,17 +382,31 @@ func asmLegacyFixtures(t *testing.T) map[string][]asm.Asset {
 		{Host: "cdn.example.net", IPs: []string{"198.51.100.7"}, Ownership: asm.OwnershipUnverified, ThirdParty: true, FirstSeen: seen, LastSeen: seen},
 		{Host: "old.example.test", IPs: []string{"203.0.113.30"}, Ownership: asm.OwnershipOwned, FirstSeen: first, LastSeen: first, MissedRuns: 1},
 	}
+	// Same-host redirects as asm_http_fingerprint records them (review B-1, owner decision D1): the chain is
+	// "status url" per hop; status is the final same-host hop's, requested_status the root's, on both paths.
+	out["synthetic_same_host_redirect"] = []asm.Asset{
+		{Host: "app.example.test", IPs: []string{"203.0.113.40"}, Ownership: asm.OwnershipOwned, Ports: []asm.Port{{Port: 443, Proto: "tcp", Service: "https"}},
+			HTTP:      &asm.HTTPInfo{Status: 200, Redirects: []string{"302 https://app.example.test/", "200 https://app.example.test/login"}},
+			FirstSeen: first, LastSeen: seen},
+		{Host: "plain.example.test", IPs: []string{"203.0.113.41"}, Ownership: asm.OwnershipOwned, Ports: []asm.Port{{Port: 80, Proto: "tcp", Service: "http"}},
+			HTTP:      &asm.HTTPInfo{Status: 200, Redirects: []string{"301 http://plain.example.test/", "200 https://plain.example.test/"}},
+			FirstSeen: first, LastSeen: seen},
+	}
 	return out
 }
 
 // asmParityRun is one run of a parity case: the buffer as the live tools fill it, and the projection of what #384
-// writes for it and of the candidates finalize stores (asmWriteCandidates).
+// writes for it and of the candidates and listings finalize stores (asmWriteCandidates, asmWriteListed). Both sides are
+// returned as asmFinalize and a switched producer feed them to Diff: the buffer through the listed rule
+// (asm.SplitListed over the run's stored observations of owned literals, as asmNoteObserved notes them) with its listed
+// keys, the projection with the listed keys it reads back (asmProjectedListed).
 // The asset is recorded at at (its dns observation has the same instant); the tools complete later, at probed. The
 // durable first sighting of an asset is durableFirst when the model saw it in an earlier run, else its first
 // observation of this run. cutTLS is a TLS sweep cut before every version was tried.
-func asmParityRun(legacy []asm.Asset, at, probed, durableFirst time.Time, cutTLS bool) (buffer, projected []asm.Asset) {
+func asmParityRun(legacy []asm.Asset, at, probed, durableFirst time.Time, cutTLS bool) (buffer []asm.Asset, bufListed []string, projected []asm.Asset, projListed []string) {
 	var obs []db.ASMRunObservation
 	var cands []db.ASMRunCandidate
+	var raw []asm.Asset // the buffer as recorded, before the listed rule
 	for _, a := range legacy {
 		if a.MissedRuns > 0 {
 			continue // carried over from the baseline: not in the run's buffer, not an observation of the run
@@ -393,11 +417,16 @@ func asmParityRun(legacy []asm.Asset, at, probed, durableFirst time.Time, cutTLS
 		// (asm_active.go, the port scan).
 		b := a
 		b.FirstSeen, b.LastSeen, b.MissedRuns = at, at, 0
+		if a.HTTP != nil { // the buffer records the requested URL's status beside the final hop's (owner decision D1)
+			h := *a.HTTP
+			h.RequestedStatus = asmRootStatus(h)
+			b.HTTP = &h
+		}
 		if _, lit, _ := asm.NormalizeHost(a.Host); lit.IsValid() {
 			b.IPs = []string{lit.String()}
 		}
 		b.Ports = slices.DeleteFunc(slices.Clone(a.Ports), func(p asm.Port) bool { return p.Proto != "" && p.Proto != "tcp" })
-		buffer = append(buffer, b)
+		raw = append(raw, b)
 		if a.Ownership != asm.OwnershipOwned {
 			// A candidate is stored at finalize as unverified metadata, from the buffer: its addresses and classification.
 			cands = append(cands, db.ASMRunCandidate{Host: b.Host, IPs: slices.Clone(b.IPs), ThirdParty: b.ThirdParty,
@@ -420,13 +449,29 @@ func asmParityRun(legacy []asm.Asset, at, probed, durableFirst time.Time, cutTLS
 			obs = append(obs, o)
 		}
 	}
-	return buffer, asmProject(obs, cands...).Assets
+	// The buffer side: the presence epochs of owned literals are their stored observations (asmNoteObserved).
+	observed := map[string]time.Time{}
+	for _, o := range obs {
+		if k, ok := asmObservedLiteral(o.Host, o.Ownership); ok {
+			if cur, seen := observed[k]; !seen || o.ObservedAt.Before(cur) {
+				observed[k] = o.ObservedAt
+			}
+		}
+	}
+	present, listed := asm.SplitListed(raw, observed)
+	// The durable side: the listings finalize stores for the run (asmListedInputs), read back.
+	var rows []db.ASMRunListed
+	for _, l := range asmListedInputs(raw) {
+		rows = append(rows, db.ASMRunListed{Address: l.Address, Source: asmListedSource, ListedAt: l.ListedAt})
+	}
+	projected = asmProject(obs, cands...).Assets
+	return present, asm.ListedKeys(listed), projected, asmProjectedListed(rows, projected)
 }
 
-// Parity of the producer switch with the legacy producer (ADR 0022 C7): for every legacy fixture, with an empty
+// Parity of the switched producer with the legacy producer (ADR 0022 C7): for every legacy fixture, with an empty
 // baseline, with the fixture as the baseline and with an asset the durable model saw before, complete and partial,
-// Diff over the projection differs from Diff over the buffer exactly by the listed gaps, in the assets and in the
-// changes. The producer is not switched while a gap is listed (#386).
+// Diff over the projection differs from Diff over the buffer exactly by the accepted gaps, in the assets and in the
+// changes (#386).
 func TestASMProjectionParityWithLegacyProducer(t *testing.T) {
 	at := time.Date(2026, 12, 8, 2, 30, 0, 0, time.UTC) // a tool's completion time, the buffer's record time
 	end := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC) // the run's end, Diff's Now
@@ -451,12 +496,14 @@ func TestASMProjectionParityWithLegacyProducer(t *testing.T) {
 			{"returning assets", nil, at.Add(-30 * 24 * time.Hour), false},
 			{"cut tls sweep", baseline, at, true},
 		} {
-			buffer, projected := asmParityRun(legacy, at, at.Add(5*time.Minute), c.durableFirst, c.cutTLS)
+			buffer, bufListed, projected, projListed := asmParityRun(legacy, at, at.Add(5*time.Minute), c.durableFirst, c.cutTLS)
 			for _, complete := range []bool{true, false} {
 				opts := asm.DiffOptions{Complete: complete, Now: end}
 				base := asm.Snapshot{Assets: c.baseline}
-				l := asm.Diff(base, asm.Snapshot{Assets: buffer}, opts)
-				p := asm.Diff(base, asm.Snapshot{Assets: projected}, opts)
+				lopts, popts := opts, opts
+				lopts.Listed, popts.Listed = bufListed, projListed
+				l := asm.Diff(base, asm.Snapshot{Assets: buffer}, lopts)
+				p := asm.Diff(base, asm.Snapshot{Assets: projected}, popts)
 				all := append(append([]asm.Asset{}, legacy...), buffer...)
 				gaps := append(asmParityGaps(l.Assets, p.Assets), asmParityChangeGaps(l.Changes, p.Changes, all)...)
 				for _, g := range gaps {
@@ -470,7 +517,7 @@ func TestASMProjectionParityWithLegacyProducer(t *testing.T) {
 				rev := slices.Clone(projected)
 				slices.Reverse(rev)
 				b1, err1 := asm.MarshalAssets(p.Assets)
-				b2, err2 := asm.MarshalAssets(asm.Diff(base, asm.Snapshot{Assets: rev}, opts).Assets)
+				b2, err2 := asm.MarshalAssets(asm.Diff(base, asm.Snapshot{Assets: rev}, popts).Assets)
 				if err1 != nil || err2 != nil || string(b1) != string(b2) {
 					t.Errorf("%s, %s: the projected assets.json is not byte-stable (%v %v)", name, c.name, err1, err2)
 				}
@@ -482,11 +529,14 @@ func TestASMProjectionParityWithLegacyProducer(t *testing.T) {
 	}
 	for _, g := range append(slices.Clone(asmProjectionBlockers), asmProjectionAccepted...) {
 		if !union[g] {
-			t.Errorf("the listed gap %q no longer appears: remove it from its list (no blocker left allows the producer switch)", g)
+			t.Errorf("the listed gap %q no longer appears: remove it from its list", g)
 		}
 	}
-	if len(asmProjectionBlockers) == 0 {
-		t.Error("no blocker is left: switch the assets.json producer to the projection (#386) and remove this guard")
+	// The producer is switched (#386): asmFinalize writes Diff over the projection. A blocker is a difference the
+	// projection may not have against the buffer; with the projection the producer, a new one is a regression of
+	// assets.json, never a reason to go back to the buffer.
+	if len(asmProjectionBlockers) != 0 {
+		t.Errorf("blockers %q: the projection is the assets.json producer (#386), so a difference that is not accepted is a regression to fix, not a blocker", asmProjectionBlockers)
 	}
 }
 
