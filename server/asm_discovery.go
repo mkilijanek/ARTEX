@@ -618,9 +618,8 @@ func (s *Server) asmDeferCut(ctx context.Context, ses *asmSession, cut []asm.Wor
 // coverage yet: a process that stopped between the enqueue and asmDeferCut left them without one (#503). Run once per
 // executor (asmWorkBegin); asmDeferWork skips the ones already recorded.
 func (s *Server) asmDeferTruncated(ctx context.Context, ses *asmSession) error {
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
-	items, _, err := s.m.pg.ASMRunWork(wctx, ses.run.ID)
-	cancel()
+	// A read before any work, bounded by the run's context as the other writes of asmWorkBegin are (#717).
+	items, _, err := s.m.pg.ASMRunWork(ctx, ses.run.ID)
 	if err != nil {
 		return fmt.Errorf("read work: %w", err)
 	}
@@ -675,9 +674,14 @@ func (s *Server) asmWorkBegin(ctx context.Context, ses *asmSession) (context.Con
 		return nil, nil, asm.WorkRevision{}, err
 	}
 	ctx, stop := asmDiscoveryContext(intercept.WithConvID(ctx, *ses.run.ConversationID))
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
-	defer cancel()
-	if _, err := s.m.pg.RetireStaleASMWork(wctx, ses.run.ID, rev); err != nil {
+	// The writes that begin an executor are bounded by the run's own context (its window and a stop), not by
+	// asmWorkWrite: they are not the settling of work a cut left behind (what asmWorkWrite bounds, on a context
+	// detached from the run's), but prerequisites of the work, made while the run is live, as the claims of asmWorkLoop
+	// are. A fixed short bound here turned a database that was slow for a few seconds at the start of a run (host load,
+	// the first start after an upgrade) into discovery_error for the whole run, with hours of its window left (#717).
+	// Now such a run waits for the database within its window; when the window closes or the run is stopped first,
+	// asmStageStop classifies the stage window_closed or stopped, and the run is partial and removes nothing.
+	if _, err := s.m.pg.RetireStaleASMWork(ctx, ses.run.ID, rev); err != nil {
 		stop()
 		return nil, nil, rev, fmt.Errorf("retire stale work: %w", err)
 	}
@@ -685,7 +689,7 @@ func (s *Server) asmWorkBegin(ctx context.Context, ses *asmSession) (context.Con
 	// gone): a running item of another live executor of the run here is its claim, which it settles itself.
 	rt := s.asmRT()
 	if first := rt.enterExecutor(ses.run.ID); first {
-		if _, err := s.m.pg.RecoverASMWork(wctx, ses.run.ID); err != nil {
+		if _, err := s.m.pg.RecoverASMWork(ctx, ses.run.ID); err != nil {
 			rt.leaveExecutor(ses.run.ID)
 			stop()
 			return nil, nil, rev, fmt.Errorf("recover work: %w", err)
