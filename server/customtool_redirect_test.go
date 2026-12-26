@@ -799,7 +799,8 @@ func TestCustomHTTPErrorTextIsContentFree(t *testing.T) {
 func TestCustomHTTPRecordingProxyPath(t *testing.T) {
 	px := newCredProxy(t)
 	setCredPolicy(t, credStaticRules(nil, nil), "9", nil)
-	s := &Server{m: &Manager{globalProxy: strings.TrimPrefix(px.URL(), "http://")}}
+	// globalProxy holds what SetGlobalProxy stores: a validated URL with its scheme (#643).
+	s := &Server{m: &Manager{globalProxy: px.URL()}}
 	run := func(u string) toolOut {
 		raw, _ := json.Marshal(map[string]any{"method": "GET", "url": u, "use_recording_proxy": true, "headers": map[string]string{"X-Api-Key": "k"}})
 		res, err := s.runHTTPTool(agent.WithRunInfo(t.Context(), credRI), raw, map[string]any{}, nil)
