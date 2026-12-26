@@ -8,7 +8,8 @@
 -- per-run notices of their record; after the next start of a release that ships 5025 the runs before it have unknown
 -- candidates, never reconstructed. The assets.json artifacts, which list the candidates as before, are not touched. No
 -- schedule, run, artifact, verified asset, endpoint, observation, coverage row, task or finding changes.
--- Order of the recipes on a database this release started: this file first, then rollback-drop-5024.sql, then
+-- Order of the recipes on a database this release started: rollback-drop-5026.sql first (this file refuses while 5026
+-- is recorded), then this file, then rollback-drop-5024.sql, then
 -- rollback-drop-5023.sql, then rollback-drop-5022.sql, then rollback-drop-5021.sql, then rollback-drop-5020.sql, then
 -- rollback-drop-5019.sql, then rollback-drop-5018.sql, then rollback-drop-5017.sql, then rollback-drop-5016.sql, then
 -- rollback-drop-5015.sql, then rollback-drop-5014.sql, then rollback-drop-5013.sql, then rollback-drop-5012.sql, then

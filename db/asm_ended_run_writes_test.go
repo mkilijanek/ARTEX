@@ -15,8 +15,8 @@ import (
 	"github.com/mkilijanek/artex/asm"
 )
 
-// Writes to ended ASM runs are refused (#386, owner decision 5 of 2026-12-24): an observation, a coverage attempt or a
-// candidate record of a run that is not running stores nothing, the status check and the write are one transaction, and
+// Writes to ended ASM runs are refused (#386, owner decision 5 of 2026-12-24): an observation, a coverage attempt, a
+// candidate record or a listing of a run that is not running stores nothing, the status check and the write are one transaction, and
 // a write racing finalize is either part of the run or refused. Synthetic data only: example.test and 192.0.2.0/24.
 
 // asmEndedTables are the durable rows a run's writes produce, hashed by asmEndedDigest. Artifacts and the run's counters
@@ -31,6 +31,7 @@ var asmEndedTables = []struct{ name, query string }{
 	{"asm_candidate_observations", `SELECT run_id, asset_key, source, addrs::text, observed_at FROM asm_candidate_observations WHERE schedule_id = $1 ORDER BY 1, 2`},
 	{"asm_candidate_runs", `SELECT run_id, offered, recorded, truncated, unstorable, refused FROM asm_candidate_runs WHERE schedule_id = $1 ORDER BY 1`},
 	{"asm_discovery_work", `SELECT run_id, item_id, state, attempts, outcome, detail, evidence, updated_at FROM asm_discovery_work WHERE schedule_id = $1 ORDER BY 1, 2`},
+	{"asm_listed_addresses", `SELECT run_id, address, source, listed_at FROM asm_listed_addresses WHERE schedule_id = $1 ORDER BY 1, 2`},
 	{"asm_discovery_work_totals", `SELECT t.run_id, t.items, t.truncated, t.truncated_unrecorded FROM asm_discovery_work_totals t JOIN asm_runs r ON r.id = t.run_id WHERE r.schedule_id = $1 ORDER BY 1`},
 }
 
@@ -131,8 +132,8 @@ func asmEndedCandidates(n int) ASMCandidateRecord {
 }
 
 // Every write path of a run refuses a run that is not running, with ErrASMRunNotRunning, and stores nothing: not the
-// observation, not the asset or endpoint upsert (last_seen does not move), not the coverage attempt and not the
-// candidate record, not a work item planned, claimed, recovered or retired. A run that ended after it wrote keeps its
+// observation, not the asset or endpoint upsert (last_seen does not move), not the coverage attempt, not the
+// candidate record and not the listing (nor its prune), not a work item planned, claimed, recovered or retired. A run that ended after it wrote keeps its
 // rows byte for byte.
 func TestASMEndedRunRefusesDurableWrites(t *testing.T) {
 	d, sid, _ := asmInvTestDB(t, "asmendedw")
@@ -155,6 +156,13 @@ func TestASMEndedRunRefusesDurableWrites(t *testing.T) {
 			mustEnqueue(t, d, run, workTestRev, 0, 0, workTestDNS(3))
 			mustEnqueue(t, d, run, workTestRev2, 0, 0, []asm.WorkItem{{Kind: asm.WorkDNSResolve, Target: "r2.example.test", Depth: 1, Origin: "ct_names:example.test"}})
 			mustClaim(t, d, run, workTestRev, 1)
+			// The run's listing, written while it runs (as its finalize does), so the digest has listed rows.
+			if err := d.WithASMRun(ctx, run, func(tx *ASMRunTx) error {
+				_, err := tx.RecordListed("asm_record_asset", []ASMListedInput{{Address: "192.0.2.30", ListedAt: asmT0}})
+				return err
+			}); err != nil {
+				t.Fatalf("running run, listing: %v", err)
+			}
 			asmEndRun(t, d, run, status)
 			before := asmEndedDigest(t, d, sid)
 
@@ -203,6 +211,12 @@ func TestASMEndedRunRefusesDurableWrites(t *testing.T) {
 				"work retire": func() error {
 					_, err := d.RetireStaleASMWork(ctx, run, workTestRev)
 					return err
+				},
+				"listing": func() error {
+					return d.WithASMRun(ctx, run, func(tx *ASMRunTx) error {
+						_, err := tx.RecordListed("asm_record_asset", []ASMListedInput{{Address: "192.0.2.31", ListedAt: late}})
+						return err
+					})
 				},
 				"candidate record": func() error {
 					return d.WithASMRun(ctx, run, func(tx *ASMRunTx) error {

@@ -262,16 +262,26 @@ DELETE FROM asm_candidate_assets a USING victims v WHERE a.schedule_id = $1 AND 
 // ListASMRunCandidates returns the stored candidates of one run of a schedule, by host, and the run's notice; the
 // notice is nil when the run stored no record (its candidates are unknown). A run of another schedule has neither.
 func (d *DB) ListASMRunCandidates(ctx context.Context, scheduleID, runID int64) ([]ASMRunCandidate, *ASMCandidateNotice, error) {
+	return listASMRunCandidates(ctx, d, scheduleID, runID)
+}
+
+// RunCandidates is ListASMRunCandidates of the locked run, read in its transaction, so it includes the record this
+// transaction stored (RecordCandidates) before it commits (server asmFinalize, #386).
+func (t *ASMRunTx) RunCandidates() ([]ASMRunCandidate, *ASMCandidateNotice, error) {
+	return listASMRunCandidates(t.ctx, t.tx, t.Run.ScheduleID, t.Run.ID)
+}
+
+func listASMRunCandidates(ctx context.Context, q asmQuerier, scheduleID, runID int64) ([]ASMRunCandidate, *ASMCandidateNotice, error) {
 	var n ASMCandidateNotice
 	notice := &n
-	switch err := d.QueryRowContext(ctx, `SELECT offered, recorded, truncated, unstorable, refused FROM asm_candidate_runs
+	switch err := q.QueryRowContext(ctx, `SELECT offered, recorded, truncated, unstorable, refused FROM asm_candidate_runs
 WHERE run_id = $1 AND schedule_id = $2`, runID, scheduleID).Scan(&n.Offered, &n.Recorded, &n.Truncated, &n.Unstorable, &n.Refused); {
 	case errors.Is(err, sql.ErrNoRows):
 		notice = nil
 	case err != nil:
 		return nil, nil, err
 	}
-	rows, err := d.QueryContext(ctx, `SELECT a.host, o.addrs::text, o.third_party, o.external_hosting, o.source, o.observed_at, a.first_seen, a.last_seen
+	rows, err := q.QueryContext(ctx, `SELECT a.host, o.addrs::text, o.third_party, o.external_hosting, o.source, o.observed_at, a.first_seen, a.last_seen
 FROM asm_candidate_observations o
 JOIN asm_candidate_assets a ON a.schedule_id = o.schedule_id AND a.asset_key = o.asset_key
 WHERE o.schedule_id = $1 AND o.run_id = $2

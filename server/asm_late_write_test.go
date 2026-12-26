@@ -120,7 +120,7 @@ func TestASMLateExecutorWritesAfterFinalize(t *testing.T) {
 				lateErrs = append(lateErrs, x.s.asmDeferWork(ctx, held, []asm.WorkItem{probe(8445)}))
 				x.s.asmRecordSteps(ctx, held, [][2]string{{asm.CheckPortScan, "late.asm-t.example"}}, asm.CoverageNotRun, asm.ReasonWindowClosed)
 				obs, _ := asmResolutionObservations(db.ASMAssetInput{Host: "late.asm-t.example", Ownership: asm.OwnershipOwned},
-					[]netip.Addr{netip.MustParseAddr("203.0.113.40")})
+					[]netip.Addr{netip.MustParseAddr("203.0.113.40")}, [2]int{}, nil)
 				if d := x.s.asmRecordObservations(ctx, held, "asm_record_asset", x.clock.Now(), obs); d != nil {
 					lateErrs = append(lateErrs, fmt.Errorf("late observations counted %v", d))
 				}

@@ -1,0 +1,76 @@
+# Restrained Dependabot configuration (owner decision, 2026-12-25, issue 555). Security updates are enabled in the
+# repository settings and follow the groups below; version updates run on a fixed weekly or monthly schedule with a
+# low open-PR limit, minor and patch updates grouped per ecosystem, majors one PR each. Nothing is auto-merged: every
+# PR goes through the normal CI (including security-audit.yml for manifest changes) and owner review.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: deps
+    groups:
+      go-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+      go-security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  - package-ecosystem: npm
+    directories:
+      - /web
+      - /skills/api-recon/scripts
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: deps
+    groups:
+      npm-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+      npm-security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  # The Sigma compiler requirements are pinned and hashed versions the owner picks in the lab
+  # (docs/detection-validation.md): security updates only, no version-update PRs.
+  - package-ecosystem: pip
+    directory: /scripts/detect
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 0
+    commit-message:
+      prefix: deps
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: ci
+    groups:
+      actions-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+
+  - package-ecosystem: docker
+    directories:
+      - /
+      - /docker/base
+      - /docker/signal
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: deps
+    groups:
+      docker-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
