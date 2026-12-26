@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/mkilijanek/Norma/agentcore"
 	"github.com/mkilijanek/Norma/permission"
@@ -116,13 +115,9 @@ func TestSandboxScopeDialContextDomainThroughGuard(t *testing.T) {
 	}
 	_ = conn.Close()
 	// The lab counts a connection when its server goroutine returns from Accept, which can
-	// happen after the client's dial has already completed; wait for that, then require
+	// happen after the client's dial has already completed: settle the count, then require
 	// exactly one connection.
-	deadline := time.Now().Add(5 * time.Second)
-	for lab.Conns() < 1 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if n := lab.Conns(); n != 1 {
+	if n := lab.settledConns(t); n != 1 {
 		t.Fatalf("lab connections = %d, want 1", n)
 	}
 }
