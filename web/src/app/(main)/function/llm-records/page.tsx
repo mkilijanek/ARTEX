@@ -167,7 +167,9 @@ export default function LLMRecordsPage() {
       .then((s) => {
         if (alive) setRecEnabled(!!s.llm_record);
       })
-      .catch(() => {});
+      .catch(() => {
+        /* best effort: keep the current state */
+      });
     return () => {
       alive = false;
     };
@@ -193,11 +195,13 @@ export default function LLMRecordsPage() {
   }, [session]);
 
   // Reset page on filter change.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the listed filters are the trigger: changing one resets the page
   React.useEffect(() => {
     setPage(0);
   }, [sessionQ, model, size, pickedTask]);
 
   // Load list.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick is a manual refetch trigger
   React.useEffect(() => {
     let alive = true;
     setLoading(true);
@@ -214,14 +218,18 @@ export default function LLMRecordsPage() {
         setRecords(r.records ?? []);
         setTotal(r.total ?? 0);
       })
-      .catch(() => {})
+      .catch(() => {
+        /* best effort: keep the current state */
+      })
       .finally(() => alive && setLoading(false));
     api
       .llmTasks()
       .then((r) => {
         if (alive) setTasks(r.tasks ?? []);
       })
-      .catch(() => {});
+      .catch(() => {
+        /* best effort: keep the current state */
+      });
     return () => {
       alive = false;
     };
@@ -240,7 +248,9 @@ export default function LLMRecordsPage() {
         setPage(0);
         setReloadTick((t) => t + 1);
       })
-      .catch(() => {})
+      .catch(() => {
+        /* the dialog stays open so the user can retry */
+      })
       .finally(() => setDeleting(false));
   };
 
@@ -258,7 +268,9 @@ export default function LLMRecordsPage() {
       .then((d) => {
         if (alive) setDetail(d);
       })
-      .catch(() => {})
+      .catch(() => {
+        /* best effort: keep the current state */
+      })
       .finally(() => {
         if (alive) setDetailLoading(false);
       });

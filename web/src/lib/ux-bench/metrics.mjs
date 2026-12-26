@@ -60,7 +60,8 @@ export function aggregate(raw) {
   const byJourney = {};
   for (const s of raw.samples) {
     if (s.phase !== "measure") continue;
-    const a = (byJourney[s.journey] ??= { n: 0, failures: 0, values: Object.fromEntries(METRICS.map((m) => [m, []])) });
+    byJourney[s.journey] ??= { n: 0, failures: 0, values: Object.fromEntries(METRICS.map((m) => [m, []])) };
+    const a = byJourney[s.journey];
     a.n += 1;
     if (!s.ok) {
       a.failures += 1;

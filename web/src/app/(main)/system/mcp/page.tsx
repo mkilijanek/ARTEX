@@ -58,19 +58,25 @@ export default function MCPPage() {
     api
       .agents()
       .then(setAgents)
-      .catch(() => {});
+      .catch(() => {
+        /* best effort: keep the current state */
+      });
     api
       .mcpServers()
       .then((ss) => {
         setServers(ss);
-        ss.forEach((s) =>
+        ss.forEach((s) => {
           api
             .resourceVisibility("mcp", s.id)
             .then((ids) => setVisibility((v) => ({ ...v, [s.id]: ids })))
-            .catch(() => {}),
-        );
+            .catch(() => {
+              /* best effort: keep the current state */
+            });
+        });
       })
-      .catch(() => {});
+      .catch(() => {
+        /* best effort: keep the current state */
+      });
   }, []);
   React.useEffect(() => {
     load();
@@ -125,7 +131,7 @@ export default function MCPPage() {
     });
     setTab("config");
     setOpen(true);
-    loadTools(s.id);
+    void loadTools(s.id);
   }
 
   async function loadTools(id: number) {
@@ -416,6 +422,8 @@ export default function MCPPage() {
                     not connected yet
                   </Badge>
                 )}
+                {/* biome-ignore lint/a11y/useKeyWithClickEvents: only stops clicks from reaching the card; not a control */}
+                {/* biome-ignore lint/a11y/noStaticElementInteractions: only stops clicks from reaching the card; not a control */}
                 <div className="ml-auto flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
                   <Switch checked={s.enabled} onCheckedChange={() => toggleEnabled(s)} aria-label="Enable" />
                   <Button size="icon" variant="outline" aria-label="Delete" onClick={() => removeServer(s)}>
@@ -428,6 +436,8 @@ export default function MCPPage() {
               <p className="text-muted-foreground text-sm">
                 {s.tools && s.tools.length > 0 ? `${s.tools.length} tools` : "No tools discovered yet"}
               </p>
+              {/* biome-ignore lint/a11y/useKeyWithClickEvents: only stops clicks from reaching the card; not a control */}
+              {/* biome-ignore lint/a11y/noStaticElementInteractions: only stops clicks from reaching the card; not a control */}
               <div className="grid gap-2" onClick={(e) => e.stopPropagation()}>
                 <span className="text-muted-foreground text-xs">Visibility (granted per agent)</span>
                 <div className="flex flex-wrap gap-x-4 gap-y-2">

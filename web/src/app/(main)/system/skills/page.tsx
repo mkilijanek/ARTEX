@@ -354,27 +354,37 @@ export default function SkillsPage() {
     api
       .agents()
       .then(setAgents)
-      .catch(() => {});
+      .catch(() => {
+        /* best effort: keep the current state */
+      });
     api
       .mcpServers()
       .then(setMcpOptions)
-      .catch(() => {});
+      .catch(() => {
+        /* best effort: keep the current state */
+      });
     api
       .missingSkills()
       .then(setMissing)
-      .catch(() => {});
+      .catch(() => {
+        /* best effort: keep the current state */
+      });
     api
       .skills()
       .then((ss) => {
         setSkills(ss);
-        ss.forEach((s) =>
+        ss.forEach((s) => {
           api
             .skillVisibility(s.name)
             .then((ids) => setVisibility((v) => ({ ...v, [s.name]: ids })))
-            .catch(() => {}),
-        );
+            .catch(() => {
+              /* best effort: keep the current state */
+            });
+        });
       })
-      .catch(() => {});
+      .catch(() => {
+        /* best effort: keep the current state */
+      });
   }, []);
 
   React.useEffect(() => {
@@ -406,7 +416,7 @@ export default function SkillsPage() {
   function onUploadPick(e: React.ChangeEvent<HTMLInputElement>) {
     const f = e.target.files?.[0];
     e.target.value = ""; // reset so picking the same file again re-fires
-    if (f) uploadZip(f);
+    if (f) void uploadZip(f);
   }
 
   React.useEffect(() => {
@@ -689,6 +699,8 @@ export default function SkillsPage() {
         const open = expanded.has(key);
         return (
           <div key={node.path}>
+            {/* biome-ignore lint/a11y/useKeyWithClickEvents: pointer-only tree row; keyboard support is a behaviour change */}
+            {/* biome-ignore lint/a11y/noStaticElementInteractions: pointer-only tree row; keyboard support is a behaviour change */}
             <div
               className="group relative flex cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-sm hover:bg-muted"
               style={{ paddingLeft: baseIndent }}
@@ -756,6 +768,8 @@ export default function SkillsPage() {
       // file node
       const isSelected = selected?.skill === skill && selected.path === node.path;
       return (
+        // biome-ignore lint/a11y/useKeyWithClickEvents: pointer-only tree row; keyboard support is a behaviour change
+        // biome-ignore lint/a11y/noStaticElementInteractions: pointer-only tree row; keyboard support is a behaviour change
         <div
           key={node.path}
           className={cn(
@@ -871,6 +885,8 @@ export default function SkillsPage() {
                 return (
                   <div key={s.name}>
                     {/* skill root node */}
+                    {/* biome-ignore lint/a11y/useKeyWithClickEvents: pointer-only tree row; keyboard support is a behaviour change */}
+                    {/* biome-ignore lint/a11y/noStaticElementInteractions: pointer-only tree row; keyboard support is a behaviour change */}
                     <div
                       className={cn(
                         "group relative flex cursor-pointer select-none items-center gap-1 rounded px-2 py-1 text-sm",

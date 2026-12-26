@@ -138,7 +138,11 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
                         variant="ghost"
                         className="size-7"
                         aria-label="Copy password"
-                        onClick={() => navigator.clipboard?.writeText(c.password).catch(() => {})}
+                        onClick={() =>
+                          navigator.clipboard?.writeText(c.password).catch(() => {
+                            /* clipboard access denied: nothing to do */
+                          })
+                        }
                       >
                         <CopyIcon />
                       </Button>

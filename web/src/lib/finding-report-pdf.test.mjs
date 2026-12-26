@@ -216,7 +216,10 @@ test("the definition handed to the library contains only whitelisted keys and no
   ]);
   const seen = [];
   const walk = (node, path) => {
-    if (Array.isArray(node)) node.forEach((x, i) => walk(x, `${path}[${i}]`));
+    if (Array.isArray(node))
+      node.forEach((x, i) => {
+        walk(x, `${path}[${i}]`);
+      });
     else if (node && typeof node === "object") {
       for (const [k, v] of Object.entries(node)) {
         // `background` is only legal as a text highlight colour string, never as a page background definition
