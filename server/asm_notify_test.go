@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/notify"
@@ -75,20 +76,45 @@ func (n *asmNotifyFixture) events(run *db.ASMRun) []notify.Snapshot {
 	return out
 }
 
-// deliver fans out and runs one delivery round of both channels.
+// deliver fans out and delivers to both channels, and returns once nothing is left in flight.
+//
+// The fixture's server is live, so its own background Notifier (server.New, one tick every notifyTick) runs on the same
+// database and may fan out and claim these deliveries first (#719). A claimed row is leased, so this round's
+// stepRealtime skips it and the message arrives once that dispatcher's send returns. A single round therefore does not
+// mean every message was sent: wait for the real condition, every event fanned out and no delivery of either channel
+// pending or claimed, before the test counts what the receivers got. The wait is on the database, not on the receiver's
+// count, so a duplicate send still shows up as an extra message.
 func (n *asmNotifyFixture) deliver() {
 	n.t.Helper()
 	ctx := context.Background()
-	if _, _, err := n.s.m.pg.FanOutPendingEvents(ctx, 500); err != nil {
-		n.t.Fatal(err)
-	}
+	pg := n.s.m.pg
 	nt := newNotifier(n.s)
-	for _, id := range []int64{n.inID, n.outID} {
-		ch, err := n.s.m.pg.NotificationChannelByID(ctx, id)
-		if err != nil {
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		if _, _, err := pg.FanOutPendingEvents(ctx, 500); err != nil {
 			n.t.Fatal(err)
 		}
-		nt.stepRealtime(ctx, ch, 50, "https://artex.example")
+		for _, id := range []int64{n.inID, n.outID} {
+			ch, err := pg.NotificationChannelByID(ctx, id)
+			if err != nil {
+				n.t.Fatal(err)
+			}
+			nt.stepRealtime(ctx, ch, 50, "https://artex.example")
+		}
+		var unfanned int
+		var open string
+		if err := pg.QueryRow(`SELECT (SELECT count(*) FROM notification_events WHERE id > $1 AND NOT fanned_out),
+			(SELECT COALESCE(string_agg(id || ':' || state, ','), '') FROM notification_deliveries
+			  WHERE channel_id IN ($2, $3) AND state IN ($4, $5))`,
+			n.cleanupAbove, n.inID, n.outID, db.NotifyStatePending, db.NotifyStateSending).Scan(&unfanned, &open); err != nil {
+			n.t.Fatal(err)
+		}
+		if unfanned == 0 && open == "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			n.t.Fatalf("delivery did not settle: %d events not fanned out, deliveries in flight [%s]", unfanned, open)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
