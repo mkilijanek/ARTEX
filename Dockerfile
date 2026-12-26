@@ -173,6 +173,12 @@ ARG BBOT_VERSION=3.0.2
 ARG GOWITNESS_VERSION=3.2.2
 ARG GOWITNESS_SHA256_AMD64=063ac21063ec96992a9bd7216bf05b3e96afa01a05e1a908490a2b42f573a12a
 ARG GOWITNESS_SHA256_ARM64=207f4abd2e6129f601346e44a3768e0549dd39a4498ee8602b1774b1a100c477
+# legba: the version bbot's legba module installs (its default). The values are the sha256 of the legba binary
+# inside legba-<version>-linux-{x86_64,arm64}.tar.gz of the GitHub release, whose archives match the .sha256 files
+# published with the release. A bbot upgrade that changes the version fails the build here.
+ARG LEGBA_VERSION=1.1.1
+ARG LEGBA_SHA256_AMD64=774295da827ec7ce9caa24c8eaad3b5fd28c11a9562ee1eb84361d959b00ce31
+ARG LEGBA_SHA256_ARM64=945405901636733754ce773bb82e50edc3460cb2a18540f31b83abba91cab8ca
 # bbot keeps its dependencies under $HOME/.bbot, so the install runs with HOME=/opt/bbot-home:
 # a shared, root-owned tree that the tool user can read (chmod in the same RUN, so no layer
 # copies the files again). The tool home gets a link per tool (bbot needs the directories
@@ -202,6 +208,17 @@ RUN set -eux; \
     # preset or skill enables it, and its binary carries Critical/High findings from an old Go toolchain (#212).
     # Remove the binary: a scan that enables the module fails loudly instead of running a vulnerable tool.
     rm -rf /opt/bbot-home/.bbot/tools/trajan; [ ! -e /opt/bbot-home/.bbot/tools/trajan ]; \
+    # legba (#691): bbot's installer leaves the binary in its temp directory, but the legba module runs plain
+    # `legba`, and scans use --no-deps. Move it into the tools directory (the tool home gets its link below), link it
+    # into /usr/local/bin and check it against the pinned sha256, as docker/base/Dockerfile does.
+    case "$TARGETARCH" in amd64) lb_sha="$LEGBA_SHA256_AMD64";; arm64) lb_sha="$LEGBA_SHA256_ARM64";; *) echo "unsupported TARGETARCH $TARGETARCH" >&2; exit 1;; esac; \
+    set -- /opt/bbot-home/.bbot/temp/legba-*/legba; \
+    [ "$#" -eq 1 ] && [ -f "$1" ]; \
+    echo "$lb_sha  $1" | sha256sum -c -; \
+    install -m 0755 -o root -g root "$1" /opt/bbot-home/.bbot/tools/legba; \
+    rm -rf /opt/bbot-home/.bbot/temp/legba-*; \
+    ln -s /opt/bbot-home/.bbot/tools/legba /usr/local/bin/legba; \
+    [ "$(legba --version)" = "legba ${LEGBA_VERSION}" ]; \
     bbot -c modules.gowitness.version=${GOWITNESS_VERSION} -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0 --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness >/dev/null 2>&1 || true; \
     bbot -c modules.gowitness.version=${GOWITNESS_VERSION} -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0 --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness --no-color >/tmp/bbot-dry.log 2>&1 || true; \
     ! grep -qE "Installing|ERRR|CRITICAL" /tmp/bbot-dry.log || { cat /tmp/bbot-dry.log; exit 1; }; \
@@ -216,6 +233,13 @@ RUN set -eux; \
         bbot -c modules.gowitness.version=${GOWITNESS_VERSION} -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0 --dry-run --no-deps -y -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness --no-color \
         >/tmp/bbot-tool-dry.log 2>&1 ) || { cat /tmp/bbot-tool-dry.log; exit 1; }; \
     ! grep -qE "Installing|ERRR|CRIT" /tmp/bbot-tool-dry.log || { cat /tmp/bbot-tool-dry.log; exit 1; }; \
+    # The tool user finds legba the way bbot's module runs it (PATH) and through the tool home's link (#691).
+    ( cd /; setpriv --reuid=30002 --regid=30002 --clear-groups --inh-caps=-all --ambient-caps=-all \
+        --bounding-set=-all --no-new-privs env -i HOME="$th" PATH="$PATH" \
+        sh -c 'command -v legba && legba --version && "$HOME/.bbot/tools/legba" --version' ) \
+      | tee /tmp/legba-tool.log; \
+    [ "$(grep -c "^legba ${LEGBA_VERSION}\$" /tmp/legba-tool.log)" -eq 2 ] || { cat /tmp/legba-tool.log; exit 1; }; \
+    rm -f /tmp/legba-tool.log; \
     rm -rf "$th/.bbot/scans" "$th/.bbot/logs" "$th/.bbot/temp" "$th/.config" /tmp/bbot-tool-dry.log
 
 

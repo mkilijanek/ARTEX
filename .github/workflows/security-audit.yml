@@ -13,7 +13,23 @@ name: security-audit
 on:
   schedule:
     - cron: "23 4 * * 1"
+  # release_candidate: the tag about to be released from the dispatched commit (the pre-tag check of the release
+  # checklist, docs/RELEASE-SIGNING.md). An exception recorded for any other release lapses; one recorded for the
+  # candidate itself counts as approved for the audited commit before its tag exists (scripts/security-audit.sh).
   workflow_dispatch:
+    inputs:
+      release_candidate:
+        description: Release tag about to be cut from this commit (vMAJOR.MINOR.PATCHm), or empty
+        required: false
+        type: string
+        default: ""
+  # release.yml calls this workflow for the commit it publishes and every publishing job needs it (issue 555, option B).
+  workflow_call:
+    inputs:
+      release_candidate:
+        description: The release tag release.yml publishes (vMAJOR.MINOR.PATCHm)
+        required: true
+        type: string
   # A release tag: an owner-approved exception lapses at the first release after the one it was approved for, so the
   # audit of the release commit itself fails until the exception is re-decided.
   push:
@@ -38,8 +54,10 @@ on:
 permissions:
   contents: read
 
+# Called from release.yml, the github context is the caller's, so the same tag push would share a group with the
+# standalone tag run below and one would cancel the other: the workflow name and the candidate keep them apart.
 concurrency:
-  group: security-audit-${{ github.event_name }}-${{ github.ref }}
+  group: security-audit-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.release_candidate || 'standalone' }}
   cancel-in-progress: true
 
 env:
@@ -105,3 +123,5 @@ jobs:
         env:
           GOTOOLCHAIN: auto # osv-scanner v2.8.1 needs a newer Go than go.mod (see audit-go)
       - run: scripts/security-audit.sh python
+        env:
+          ARTEX_AUDIT_CANDIDATE: ${{ inputs.release_candidate }}
