@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/mkilijanek/artex/db/dbtest"
@@ -193,7 +194,8 @@ func TestUpgradeV089mEvidenceKey(t *testing.T) {
 
 			// The administrator's explicit call creates the first key, audited as an initialization.
 			w = upgV089mCall(s, "POST", "/api/evidence/id-key/rotate", admin, `{"confirm":"rotate"}`)
-			if w.Code != 200 || !strings.Contains(w.Body.String(), `"origin":"initialized"`) || !strings.Contains(w.Body.String(), `"state":"ok"`) {
+			if w.Code != 200 || !strings.Contains(w.Body.String(), `"origin":"initialized"`) || !strings.Contains(w.Body.String(), `"state":"ok"`) ||
+				!strings.Contains(w.Body.String(), `"audit_recorded":true`) {
 				t.Fatalf("initialization: %d %s", w.Code, w.Body)
 			}
 			key := mustRead(t, keyPath)
@@ -232,6 +234,84 @@ func TestUpgradeV089mEvidenceKey(t *testing.T) {
 			if got := evidenceid.Public(sampleRawID); got == "" || got == want {
 				t.Fatal("the rotation did not change the public IDs")
 			}
+			// A key file that disappears while the key is installed (IDs were already served under it) is not a first
+			// key: the next call is a rotation, never an initialization.
+			if err := os.Remove(keyPath); err != nil {
+				t.Fatal(err)
+			}
+			w = upgV089mCall(s, "POST", "/api/evidence/id-key/rotate", admin, `{"confirm":"rotate"}`)
+			if w.Code != 200 || !strings.Contains(w.Body.String(), `"origin":"rotated"`) {
+				t.Fatalf("rotation after the file was lost at runtime: %d %s", w.Code, w.Body)
+			}
+			a = upgV089mKeyAudit(t, s)
+			if len(a) != 3 || a[2]["action"] != "rotate" || a[2]["previous_state"] != evidenceid.StateOK || a[2]["retired_file"] != "" {
+				t.Fatalf("a lost key file after the first key was audited as %v", a)
+			}
 		})
+	}
+}
+
+// TestEvidenceKeyAuditConcurrent: concurrent administrator key actions (rotate and reload) each leave exactly one audit
+// entry, and the list keeps the newest evidenceKeyAuditMax entries.
+func TestEvidenceKeyAuditConcurrent(t *testing.T) {
+	noSeed(t)
+	tmp := dbtest.TempDatabase(t, dbtest.RequireServer(t), "evkey_audit")
+	m, err := NewManager(t.TempDir(), "", tmp.DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close() })
+	s := &Server{m: m, evKeys: keyringAt(t.TempDir(), t.TempDir(), false)}
+
+	run := func(n int) {
+		t.Helper()
+		var wg sync.WaitGroup
+		codes := make(chan string, n)
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				w := httptest.NewRecorder()
+				if i%2 == 0 {
+					s.rotateEvidenceKey(w, adminReq(httptest.NewRequest("POST", "/api/evidence/id-key/rotate", strings.NewReader(`{"confirm":"rotate"}`))))
+				} else {
+					s.reloadEvidenceKey(w, adminReq(httptest.NewRequest("POST", "/api/evidence/id-key/reload", nil)))
+				}
+				if w.Code != 200 || !strings.Contains(w.Body.String(), `"audit_recorded":true`) {
+					codes <- w.Body.String()
+				}
+			}(i)
+		}
+		wg.Wait()
+		close(codes)
+		for c := range codes {
+			t.Errorf("key action: %s", c)
+		}
+	}
+	const n = 16
+	run(n)
+	a := upgV089mKeyAudit(t, s)
+	if len(a) != n {
+		t.Fatalf("%d concurrent key actions left %d audit entries", n, len(a))
+	}
+	var rotations, reloads int
+	for _, e := range a {
+		switch e["action"] {
+		case "rotate":
+			rotations++
+		case "reload":
+			reloads++
+		}
+		if e["ok"] != true {
+			t.Errorf("entry %v", e)
+		}
+	}
+	if rotations != n/2 || reloads != n/2 {
+		t.Fatalf("audit: %d rotations, %d reloads, want %d each", rotations, reloads, n/2)
+	}
+	// The cap: 16 + 48 actions keep the newest 50.
+	run(48)
+	if a := upgV089mKeyAudit(t, s); len(a) != evidenceKeyAuditMax {
+		t.Fatalf("audit list has %d entries, want the cap %d", len(a), evidenceKeyAuditMax)
 	}
 }

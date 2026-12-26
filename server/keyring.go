@@ -240,9 +240,18 @@ func (k *evidenceKeyring) rotate() (keyChange, error) {
 	_, statErr := os.Lstat(k.path)
 	switch {
 	case statErr == nil:
-		retired := fmt.Sprintf("%s.retired-%d", k.path, time.Now().Unix())
-		if err := os.Link(k.path, retired); err != nil {
-			return ch, fmt.Errorf("keep the previous key: %w", err)
+		// Two rotations within one second get retired-<unix> and retired-<unix>-1, ...
+		base := fmt.Sprintf("%s.retired-%d", k.path, time.Now().Unix())
+		retired := base
+		for i := 1; ; i++ {
+			err := os.Link(k.path, retired)
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, fs.ErrExist) || i > 1000 {
+				return ch, fmt.Errorf("keep the previous key: %w", err)
+			}
+			retired = fmt.Sprintf("%s-%d", base, i)
 		}
 		ch.retired = filepath.Base(retired)
 	case errors.Is(statErr, fs.ErrNotExist):
@@ -273,36 +282,57 @@ func (s *Server) getEvidenceKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, s.evKeys.Status())
 }
 
+// evidenceKeyAuditMax bounds the audit list in the settings table.
+const evidenceKeyAuditMax = 50
+
 // auditEvidenceKey records an administrator's key action in the server log and
-// in a bounded list in the settings table. No key material is recorded.
-func (s *Server) auditEvidenceKey(r *http.Request, action string, extra map[string]any) {
+// in a bounded list in the settings table. No key material is recorded. The
+// append runs under a row lock (db.UpdateSettingLocked), so concurrent key
+// actions never overwrite each other's entries. A failed write is logged and
+// returned: the caller reports it in the response, so a key change whose audit
+// entry is missing is visible.
+func (s *Server) auditEvidenceKey(r *http.Request, action string, extra map[string]any) error {
 	ev := map[string]any{"action": action, "by": operatorSubject(r), "at": time.Now().UTC().Format(time.RFC3339)}
 	for k, v := range extra {
 		ev[k] = v
 	}
 	raw, _ := json.Marshal(ev)
 	log.Printf("[evidence] [audit] evidence public-ID key %s", raw)
-	var list []map[string]any
-	if v, ok, err := s.m.pg.GetSetting(evidenceKeyAuditSetting); err == nil && ok {
-		_ = json.Unmarshal([]byte(v), &list)
+	err := s.m.pg.UpdateSettingLocked(evidenceKeyAuditSetting, func(old string, ok bool) (string, error) {
+		var list []map[string]any
+		if ok {
+			_ = json.Unmarshal([]byte(old), &list) // an unreadable list starts over; the log keeps every entry
+		}
+		list = append(list, ev)
+		if len(list) > evidenceKeyAuditMax {
+			list = list[len(list)-evidenceKeyAuditMax:]
+		}
+		b, err := json.Marshal(list)
+		return string(b), err
+	})
+	if err != nil {
+		log.Printf("[evidence] [audit] ERROR: the audit entry of evidence public-ID key action %q was not stored: %v", action, err)
 	}
-	list = append(list, ev)
-	if len(list) > 50 {
-		list = list[len(list)-50:]
+	return err
+}
+
+// withAudit adds the outcome of the audit write to a key action's response.
+func withAudit(st map[string]any, err error) map[string]any {
+	st["audit_recorded"] = err == nil
+	if err != nil {
+		st["audit_error"] = "the audit entry was not stored; see the server log"
 	}
-	if b, err := json.Marshal(list); err == nil {
-		_ = s.m.pg.SetSetting(evidenceKeyAuditSetting, string(b))
-	}
+	return st
 }
 
 func (s *Server) reloadEvidenceKey(w http.ResponseWriter, r *http.Request) {
 	err := s.evKeys.reload()
-	s.auditEvidenceKey(r, "reload", map[string]any{"ok": err == nil})
+	aerr := s.auditEvidenceKey(r, "reload", map[string]any{"ok": err == nil})
 	if err != nil {
 		writeErr(w, 409, "the key file is missing or unusable; restore it from backup first, or rotate")
 		return
 	}
-	writeJSON(w, 200, s.evKeys.Status())
+	writeJSON(w, 200, withAudit(s.evKeys.Status(), aerr))
 }
 
 // rotateEvidenceKey is the explicit rotation. It requires {"confirm":"rotate"},
@@ -324,10 +354,10 @@ func (s *Server) rotateEvidenceKey(w http.ResponseWriter, r *http.Request) {
 	if ch.initialized {
 		action = "initialize"
 	}
-	s.auditEvidenceKey(r, action, map[string]any{"ok": err == nil, "retired_file": ch.retired, "previous_state": ch.previousState})
+	aerr := s.auditEvidenceKey(r, action, map[string]any{"ok": err == nil, "retired_file": ch.retired, "previous_state": ch.previousState})
 	if err != nil {
 		writeErr(w, 500, "rotation failed: "+err.Error())
 		return
 	}
-	writeJSON(w, 200, s.evKeys.Status())
+	writeJSON(w, 200, withAudit(s.evKeys.Status(), aerr))
 }

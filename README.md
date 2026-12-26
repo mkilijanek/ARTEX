@@ -198,6 +198,11 @@ root (0600 and 0700), so the archive must be taken as root. Restore it from the 
 it back with mode 0600, then call `POST /api/evidence/id-key/reload` as administrator or restart the server. Without
 it, a database that holds evidence serves no public evidence IDs, and creating a new key changes every public ID
 ([docs/vulnerability-traffic-evidence.md](docs/vulnerability-traffic-evidence.md), "Public snapshot identifiers").
+**On a rebuild or disaster recovery, put `data/secrets/` (or all of `./data`) back before the first start of the
+server.** A server that starts on an empty database with no key file creates a new key at once; after the dump is
+loaded it then serves public IDs under that new key, and every public ID silently differs from the ones shown before.
+If that happened, stop the server, put the backed-up `data/secrets/evidence-id.key` in place of the new one and start
+it again (or call `POST /api/evidence/id-key/reload`).
 
 Restore only **full** dumps, into a freshly created database: a partial or data-only restore, or an edit of the
 migration ledger table `schema_migrations`, is unsupported (see [docs/schema-upgrade.md](docs/schema-upgrade.md),
@@ -295,14 +300,15 @@ first key: if the key existed before (a later upgrade, a restore), restore the f
 "Backups"), because a new key changes every public evidence ID.
 
 1. Check the state (replace the address if the server does not listen on `localhost:8787`; `jq` reads the token
-   from the login answer, and the password is read from the terminal, never put on a command line):
+   from the login answer; the password is read from the terminal and passed to `jq` in its environment, and the token
+   to `curl` on standard input, so neither appears on a command line or in the process list; needs jq 1.5 and curl 7.55 or later):
 
    ```bash
    read -rp 'admin user: ' ARTEX_ADMIN; read -rsp 'password: ' ARTEX_PW; echo
-   TOKEN=$(jq -n --arg u "$ARTEX_ADMIN" --arg p "$ARTEX_PW" '{username:$u,password:$p}' |
+   TOKEN=$(ARTEX_PW="$ARTEX_PW" jq -n --arg u "$ARTEX_ADMIN" '{username:$u,password:$ENV.ARTEX_PW}' |
      curl -fsS -H 'Content-Type: application/json' --data @- http://localhost:8787/api/auth/login | jq -r .token)
    unset ARTEX_PW
-   curl -fsS -H "Authorization: Bearer $TOKEN" http://localhost:8787/api/evidence/id-key
+   printf 'Authorization: Bearer %s\n' "$TOKEN" | curl -fsS -H @- http://localhost:8787/api/evidence/id-key
    ```
 
    `"state":"missing"` and `"ids_served":false`, with `detail` (why) and `remedy` (what to do), mean the key has to
@@ -312,19 +318,28 @@ first key: if the key existed before (a later upgrade, a restore), restore the f
    with `400` and changes nothing):
 
    ```bash
-   curl -fsS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+   printf 'Authorization: Bearer %s\n' "$TOKEN" | curl -fsS -X POST -H @- -H 'Content-Type: application/json' \
      -d '{"confirm":"rotate"}' http://localhost:8787/api/evidence/id-key/rotate
    ```
 
    Expected answer (no key material):
-   `{"ids_served":true,"location":"<data>/secrets/evidence-id.key","origin":"initialized","scheme":"hmac-sha256/v1","state":"ok"}`.
+   `{"audit_recorded":true,"ids_served":true,"location":"<data>/secrets/evidence-id.key","origin":"initialized","scheme":"hmac-sha256/v1","state":"ok"}`.
+   `"audit_recorded":false` means the key was created but its audit entry could not be stored (the server log has the
+   reason and the `[evidence] [audit]` line); record the action yourself.
    `origin` is `initialized` because no key existed before. The call is logged
    (`[evidence] [audit] evidence public-ID key {"action":"initialize",...}`) and recorded with the administrator's
    name, the time and `"previous_state":"missing"` in the audit list `settings.evidence_id_key_audit`. The same call on
    an installation that already has a key is a rotation (`"origin":"rotated"`, audit action `rotate`).
-3. Verify: `GET /api/evidence/id-key` answers `"state":"ok"`, `GET /api/stats` shows
-   `"evidence_id_key":{"ids_served":true,"state":"ok"}`, and evidence bindings carry `ev1_…` snapshot IDs again.
-   After the next restart the state stays `ok` with `"origin":"existing"`.
+3. Verify, then drop the token from the shell:
+
+   ```bash
+   printf 'Authorization: Bearer %s\n' "$TOKEN" | curl -fsS -H @- http://localhost:8787/api/evidence/id-key
+   printf 'Authorization: Bearer %s\n' "$TOKEN" | curl -fsS -H @- http://localhost:8787/api/stats | jq .evidence_id_key
+   unset TOKEN
+   ```
+
+   The first answers `"state":"ok"`, the second `{"ids_served":true,"state":"ok"}`, and evidence bindings carry
+   `ev1_…` snapshot IDs again. After the next restart the state stays `ok` with `"origin":"existing"`.
 4. Back up `./data` (`scripts/backup.sh --with-data`), so the new key is in the backup.
 
 An upgraded installation without evidence needs none of this: its key is created at the first start
