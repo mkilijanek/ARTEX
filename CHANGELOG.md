@@ -75,10 +75,12 @@ All notable changes to this project are documented in this file. The format is b
   and stored them in `req_head`. From there they reached the full-text index, the traffic UI, finding evidence and
   archive exports. No in-tree client sends a proxy credential, so this was latent. It is fixed ahead of any
   authenticated proxy design (#647).
-- These headers are now removed before forwarding. A WebSocket handshake keeps `Connection` and `Upgrade`. The stored
-  head follows the evidence policy of the entry above: only proxy-authentication material is removed from it.
-  Browser-extension ingest and archive import are filtered too. End-to-end headers such as `Authorization` and
-  `Cookie` are still forwarded and recorded unchanged.
+- These headers are now removed before forwarding. A WebSocket handshake keeps `Upgrade` and `Connection: Upgrade`, but
+  loses the other headers named in `Connection`. As in `httputil.ReverseProxy`, a request that offered `TE: trailers` is
+  forwarded with exactly `TE: trailers` (gRPC servers may require it); other `TE` values are dropped from the forwarded
+  request. The stored head follows the evidence policy of the entry above: only proxy-authentication material is
+  removed from it, so `TE` stays as observed. Browser-extension ingest and archive import are filtered too.
+  End-to-end headers such as `Authorization` and `Cookie` are still forwarded and recorded unchanged.
 
 ### Security: a host delete on Windows no longer selects a store directory through a path alias (Refs #558)
 
