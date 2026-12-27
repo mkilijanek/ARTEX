@@ -12,8 +12,9 @@
 
 v0.9.0m is a stabilization release. It changes some defaults to **fail closed**. Read the
 breaking changes before upgrading a deployment that runs without root, without tool isolation, or that uses the
-recording proxy from the host. Image tool removals (fingerprintx, subfinder, the worker's SSH client, the panel's
-Java/jadx) affect custom skills and scan presets that call them.
+recording proxy from the host. Image tool removals affect custom skills and scan presets that call the removed
+tools: subfinder *(MERGED #600)*; fingerprintx, the worker's SSH client and the panel's Java/jadx are *PENDING*
+(breaking changes 7–9).
 
 ## Breaking changes
 
@@ -331,6 +332,39 @@ The exact list, the updated tool profiles and the verification follow the PR.
 - Conditions: #615 merged before the tag *(MERGED #615 `49d8fd5b`)*, the Sigma compiler only with isolation `enforced` (#677), and the Kusto
   pySigma-2 re-evaluation trigger checked (#559 section D).
 - The runtime import block in `sigma_to_kql.py` is defense in depth, not remediation (#677).
+
+## ASM run outputs *(MERGED; read before comparing runs across the upgrade)*
+
+These changes are on main. They change what a run writes to `assets.json`, `changes.json`, `summary.md` and the run
+notification. Details are in [../CHANGELOG.md](../CHANGELOG.md).
+
+- **Artifacts come from the durable model** *(MERGED #606 `5749499c`; #386, ADR 0022 C7, the "producer switch")*. A
+  finalized run's `assets.json` and `changes.json` are computed from the run's stored observations, not from the
+  in-memory buffer. Some display fields are no longer carried (`ports[].version` and `tls.issuer` become
+  `not_retained`; `tls.subject`, `tls.sans`, `http.title`, `http.server`, `http.headers`, `http.redirects` are gone),
+  without producing changes against an older baseline. New fail-closed stop reasons: `observation_missing`,
+  `projection_unavailable`, `finalize_failed` and `projection_divergence` (all partial or failed, never a baseline).
+  `http.requested_status` is new; `http.status` keeps its meaning (the final same-host hop).
+  **Downgrade consequence:** v0.8.9m and earlier refuse an `assets.json` written by this release as a baseline, so
+  their runs end failed `baseline_unreadable`. The way back is the pre-upgrade backup (see "Rollback").
+- **An owned IP literal is listed, not present, until a probe observes it** *(MERGED #606 `5749499c`; migration
+  `5026`)*. A literal recorded with `asm_record_asset` but never observed (no open port, service, TLS or HTTP answer)
+  is no longer in `assets.json`, not a `new_assets` entry and no miss. It no longer creates a row on the Assets page.
+  The run counter `assets` counts present assets only.
+- **Candidates never produce `new_assets`; at most 20,000 in `assets.json`** *(MERGED #611 `a27679cb`; owner decision
+  Q-C)*. The `new_assets` count of the notification, `summary.md` and the run explorer no longer include unverified
+  candidates (also `external_hosting` names). Dropped candidates set the counter `candidates_dropped`. Related
+  candidate fixes: #599 `ad8b9112`, #607 `df273e07`, #608 `9c61e6dd`.
+- **No false certificate changes from TLS values a run did not observe** *(MERGED #660 `f14e53dc`; #654)*. A
+  baseline TLS value the run lacks is carried, and listed in `changes.json` `unverified` with the new kind `tls`.
+- **Conflict-aware multi-source projection** *(MERGED #567 `5271f371`; #561)*. Where sources disagree on `ips`,
+  `ports[].service`, `ports[].version`, `tls.fingerprint` or `tls.not_after`, no winner is picked: the asset gets a
+  `conflicts` marker, and `asm.Diff` keeps the last verified value (no version or certificate change from a conflict).
+- **Ended runs** *(MERGED #612 `9d945766`, #613 `7abe4305`)*: durable writes to an ended run are refused, and a run
+  that ends before discovery begins stops quietly.
+- **Declared API responses** are stored, bodyless ones included *(MERGED #569 `39fba045`; migration `5024`)*.
+- Image hardening with no operator action: Node.js from a sha256-pinned tarball (#602 `26714731`), ffuf and dalfox
+  archives checked against pinned sha256 (#601 `75e994c6`).
 
 ## ASM runs on a slow database
 
