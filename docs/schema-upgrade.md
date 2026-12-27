@@ -242,6 +242,18 @@ Notes.
   views, and schemas or extensions that should not exist. The list of what it does not cover (owners, grants,
   comments, storage parameters, row-level security, rules, user types and the rest) is in the header of the
   reference and in `db/catalog/catalog.go`.
+- Constraint definitions (`pg_get_constraintdef`) are compared after one normalization, and only this one: the
+  parentheses of an AND chain that is a whole operand of another AND chain are dropped, so `((a AND b) AND c)`,
+  `(a AND (b AND c))` and `(a AND b AND c)` compare equal. PostgreSQL does not deparse every CHECK into a text that
+  parses back into the same tree: the CHECK of `5024` (`x BETWEEN 1 AND 1024 AND y`) is stored nested, `pg_dump`
+  writes the nested text, and the restore parses it flat. Without the normalization every database restored from a
+  dump of 0.9.0m reported `changed constraint asm_api_response_declarations.asm_api_response_declarations_description_check`.
+  AND is associative and the operand order is kept, so no real change is hidden: OR, NOT, CASE, literals, quoted
+  identifiers and every other kind of object are compared as before, and a definition the normalization does not
+  fully understand is compared unchanged (`db/catalog/normalize.go`). The test
+  `TestUpgradeDumpAndRestoreIntoAFreshDatabaseHasNoDrift` dumps a fully migrated database with `pg_dump`, restores
+  it with `psql` into a fresh database and requires `drift: none`; it needs the PostgreSQL 16 (or newer) client
+  tools on `PATH`.
 - `db/schema.sql` re-creates its own triggers and CHECK constraints on every start, before the report, so a hand
   change to those objects is repaired by the start and does not show. The report matters for what a migration
   created once: indexes, the triggers of `5003`, the tables.
@@ -1449,6 +1461,56 @@ ledger then come from the same moment, and the pending migrations run once. A pa
 and manual edits of `schema_migrations` are **unsupported**: the ledger would no longer describe the data, and a
 migration could run twice or be skipped.
 
+**Restore `data/` with the dump.** `scripts/backup.sh --with-data` writes the dump and `artex-data-<timestamp>.tar.gz`
+in one run. Restore both from the same run, never into a running stack, as root: only root restores the modes and
+numeric owners of the container-written files (root and the tool user, uid 30002) unchanged. Save the block as `artex-restore.sh` at the installation root and run it with the timestamp
+of the backup: `sudo bash artex-restore.sh 20260101T032000Z`. Do not paste it into a shell: a typo in a pasted block
+does not stop the lines after it. It runs with `set -euo pipefail`: the first command that fails ends it, so nothing
+is dropped, deleted or moved unless every check before it passed, and the services stay stopped after a failure.
+
+```bash
+#!/bin/bash
+# artex-restore.sh <timestamp>: restore the backup <timestamp>; see the text above the block
+set -euo pipefail
+umask 077
+TS=${1:?usage: bash artex-restore.sh <timestamp> of backups/artex-db-<timestamp>.sql.gz and backups/artex-data-<timestamp>.tar.gz}
+set -a; . ./.env; set +a
+NOW=$(date -u +%Y%m%dT%H%M%SZ)
+# 1. the files to restore must be complete
+gzip -t "backups/artex-db-$TS.sql.gz"
+gzip -t "backups/artex-data-$TS.tar.gz"
+# 2. stop the services and every task container the runner started (stopping the runner does not stop them)
+docker compose stop artex artex-runner
+docker ps -q --filter label=artex.managed_by=artex-runner | xargs -r docker stop
+[ -z "$(docker ps -q --filter label=artex.managed_by=artex-runner)" ]
+# 3. back up the current state into a new directory, and check it
+scripts/backup.sh --with-data --output-dir "backups/before-restore-$NOW"
+gzip -t "backups/before-restore-$NOW"/artex-db-*.sql.gz
+gzip -t "backups/before-restore-$NOW"/artex-data-*.tar.gz
+# 4. the database, into a freshly created database
+PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres dropdb -U "$POSTGRES_USER" "$POSTGRES_DB"
+PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres createdb -U "$POSTGRES_USER" "$POSTGRES_DB"
+gunzip -c "backups/artex-db-$TS.sql.gz" | PGPASSWORD="$POSTGRES_PASSWORD" \
+  docker compose exec -T -e PGPASSWORD postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+# 5. data/, into an empty directory
+mv data "data.before-restore-$NOW"
+tar --numeric-owner -xzpf "backups/artex-data-$TS.tar.gz"
+# 6. recreate the containers: a new JWT signing key ends every session
+docker compose up -d --force-recreate artex artex-runner
+echo "restore complete; the state before it is in backups/before-restore-$NOW and data.before-restore-$NOW"
+```
+
+Without `restore complete`, read the first error, fix the cause and run the script again. If it failed after
+`dropdb`, the backup of the state before the restore is in the `before-restore` directory of the first run, not
+of the repeat. A failing statement, such as a missing `artex_signal` role (see "Restore." of the `5004` recipe
+above), stops the database restore. Extracting into the existing `data/` is not a restore: files created after the
+backup stay next to the restored SQLite index and workspaces. Recreate the containers rather than start them: a
+kept container keeps its `/app/jwt.key`, and with it the restored database undoes every session revocation made
+after the dump. The archive is only consistent if `artex`, `artex-runner` and the task containers were stopped while
+`--with-data` ran, because `data/traffic/_index/index.sqlite` is a live SQLite database in WAL mode. The backup
+contains neither `./skills`, `.env` nor `jwt.key`. The same sequence, step by step and with the checks after the
+start, is in the README, "Backups".
+
 **Check the database name after a restore.** If the DSN names a database that does not exist on the server, ARTEX
 creates it and starts as a fresh installation: an empty schema, a new ledger, the first-run setup. It does not
 refuse. This is older behaviour, not new in this release, but after a restore into a database with another name it
@@ -1589,7 +1651,9 @@ ARTEX_PG_DSN='postgres://USER:PASS@HOST:5432/DB?sslmode=disable' scripts/upgrade
   `TestLedger*`, `TestLoadMigrations*`, and `TestToolRag*`) with `go test -json`, and fails unless `go test` exits 0, at
   least `MIN_UPGRADE_TESTS` top-level tests passed and **none** skipped (a skipped test reads as passed
   in plain `go test`). It then runs `TestGitHistoryFixtures` and the migration tag check: every file of
-  `db/migrations/` that a release tag (`v*`) contains must exist byte-identical at `HEAD`, and the upstream files
+  `db/migrations/` that a fork release tag (`v*m`) contains must exist byte-identical at `HEAD` (upstream's own
+  tags, such as `v0.7.1`, are not fork releases and are not compared; the upstream files are checked against the pinned
+  commit instead), and the upstream files
   (numbered below 5000) must equal the pinned upstream commit `278de8b2e09a3702f77bbbd065ef35e4b7fdb1d0` when
   that object is in the repository (it is never fetched). Without a `.git` directory these comparisons are
   reported `NOT RUN`; `UPGRADE_GATE_REQUIRE_GIT=1` turns that into a failure (hosted CI sets it). Raise
@@ -1772,7 +1836,7 @@ reference line, one more `added` entry per shape, seven more gate tests).
 
 **Integrity controls for migration files.** A released file is checked by: the pins test (`TestMigrationPins`, no
 database); `.gitattributes` (`db/migrations/*.sql -text`: no line-ending conversion, because the checksum is over
-bytes); the gate's tag check (a file that a `v*` tag holds must be unchanged, undeleted and unrenamed at `HEAD`, and the
+bytes); the gate's tag check (a file that a fork release tag `v*m` holds must be unchanged, undeleted and unrenamed at `HEAD`, and the
 upstream files must equal the pinned upstream commit); and `.github/CODEOWNERS`, which names the owner for
 `db/migrations/`, `db/migrate.go`, `db/db.go`, `db/schema.sql`, `db/migrate_pins_test.go`, `scripts/upgrade-gate.sh`,
 `.github/workflows/`, `.gitattributes`, `.github/CODEOWNERS`, `db/upgrade_gatescript_test.go` and the rollback

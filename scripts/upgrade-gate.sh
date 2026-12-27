@@ -8,7 +8,7 @@
 #   * at least MIN_UPGRADE_TESTS top-level tests passed,
 #   * no test, at any level, was skipped,
 # then compares the recorded schema fixtures with git history (TestGitHistoryFixtures), and checks the
-# migrations against the release tags: every file of db/migrations/ that any release tag (v*) contains
+# migrations against the release tags: every file of db/migrations/ that any fork release tag (v*m) contains
 # must exist, byte-identical, at HEAD, and the upstream files (0001-4999) must be byte-identical to the
 # pinned upstream commit when that commit is in the repository (check_migration_tags below).
 #
@@ -47,7 +47,7 @@ cd "$(dirname "$0")/.."
 # and the 13 database tests of the tool RAG table and its report (TestToolRag*: 5 of the table, 8 of
 # scripts/toolrag/report.sql), so that none of those can skip unseen. Raise the count with the tests, never lower it
 # to make the gate pass.
-MIN_UPGRADE_TESTS=262
+MIN_UPGRADE_TESTS=263
 PATTERN='^(TestUpgrade|TestConfigFileDSNIsNotUsed|TestMigration|TestLedger|TestLoadMigrations|TestToolRag)'
 PACKAGES=(./db ./db/dbtest ./agent ./server)
 
@@ -57,10 +57,14 @@ UPSTREAM_COMMIT="${UPGRADE_GATE_UPSTREAM_COMMIT:-278de8b2e09a3702f77bbbd065ef35e
 MIGRATIONS_DIR=db/migrations
 
 # check_migration_tags REPO prints the outcome and returns 0 (identical, or not run) or 1 (a violation).
-#   1. For every release tag v* and every file the tag holds under db/migrations/: the file must exist at
+#   1. For every fork release tag v*m and every file the tag holds under db/migrations/: the file must exist at
 #      HEAD with the same git blob id (the same bytes; .gitattributes keeps the bytes unconverted). A
 #      changed or a deleted tagged file is a violation. Until the first release with migrations exists this
 #      compares nothing, and the pins test (TestMigrationPins) is the guard of that window.
+#      Only fork release tags count: every release of this fork is tagged vX.Y.Zm (the release workflow and
+#      scripts/security-audit.sh match 'v*m' too). A clone that fetches the upstream repository also holds
+#      upstream's own tags (v0.7.0, v0.7.1, ...); their migrations follow upstream's numbering, so comparing them
+#      with this fork's HEAD would fail falsely. The upstream files are guarded by step 2 instead.
 #   2. When UPSTREAM_COMMIT is in the repository: every NNNN_*.sql below 5000 at HEAD must have the blob id
 #      it has in that commit; a file that commit does not have is a violation. The object is never fetched.
 # Without git history the check is NOT RUN, or a failure with UPGRADE_GATE_REQUIRE_GIT=1. It prints file
@@ -95,7 +99,7 @@ check_migration_tags() {
         bad=1
       fi
     done <"$list"
-  done < <(git -C "$repo" tag --list 'v*')
+  done < <(git -C "$repo" tag --list 'v*m')
   if [ "$files_seen" -eq 0 ]; then
     echo "upgrade-gate: migration tag check: no release tag holds a file of $MIGRATIONS_DIR yet ($tags_seen tag(s) looked at): nothing to compare"
   elif [ "$bad" -eq 0 ]; then

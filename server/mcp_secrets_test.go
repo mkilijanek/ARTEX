@@ -3,7 +3,6 @@
 package server
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -203,7 +202,7 @@ func TestMCPRoutesRequireAuth(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = m.Close() })
 	td := t.TempDir()
-	s := New(context.Background(), m, td, td, td)
+	s := newLiveTestServer(t, m, td, td, td)
 	h := s.Handler()
 	for _, rt := range []struct{ method, path string }{
 		{http.MethodGet, "/api/mcp"},
