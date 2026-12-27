@@ -63,6 +63,10 @@ const (
 	// statePolicy holds the evidence policy version the last complete logical
 	// pass applied; a store whose value differs is scanned again.
 	statePolicy = "evidence_policy"
+	// stateHighWater holds "<rowid> <id>" of the newest exchange_bodies row
+	// when a pass of this build last completed (or this build last closed the
+	// store): every row up to it is clean. See catchUpFrom.
+	stateHighWater = "remediated_high_water"
 )
 
 // EvidencePolicyVersion is httphead.EvidencePolicyVersion, the policy the
