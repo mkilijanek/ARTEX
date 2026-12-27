@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -291,8 +292,11 @@ func (g *sessionRegistry) end(uid int64) int {
 func (s *Server) endSessions(uid int64) int { return s.sessions.end(uid) }
 
 // streamRecheckInterval is how often an open stream re-checks that its account may still be served. The registry
-// closes streams at once; this is the backstop for a notification that was missed.
-var streamRecheckInterval = 15 * time.Second
+// closes streams at once; this is the backstop for a notification that was missed. It holds a time.Duration and is
+// atomic because a test shortens it while stream goroutines of the same server read it.
+var streamRecheckInterval atomic.Int64
+
+func init() { streamRecheckInterval.Store(int64(15 * time.Second)) }
 
 // openStream returns the context a stream handler must use in place of r.Context(): it ends when the client goes away,
 // when the account's sessions are ended, and at the first periodic re-check that finds the account disabled, deleted or
@@ -306,7 +310,7 @@ func (s *Server) openStream(r *http.Request) (context.Context, func()) {
 	id := s.sessions.add(p.ID, cancel)
 	done := make(chan struct{})
 	go func() {
-		t := time.NewTicker(streamRecheckInterval)
+		t := time.NewTicker(time.Duration(streamRecheckInterval.Load()))
 		defer t.Stop()
 		for {
 			select {

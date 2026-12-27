@@ -393,7 +393,16 @@ func (s *Server) asmRecordCoverage(wctx context.Context, runID int64, tool strin
 
 // asmRecordCoverageNew is asmRecordCoverage that also reports whether any of the attempts was new (not a replay).
 func (s *Server) asmRecordCoverageNew(wctx context.Context, runID int64, tool string, entries ...asm.CoverageEntry) (bool, asmCounters) {
+	anyNew, delta, _ := s.asmRecordCoverageErr(wctx, runID, tool, entries...)
+	return anyNew, delta
+}
+
+// asmRecordCoverageErr is asmRecordCoverageNew that also returns the error of the last write that failed (nil when
+// every write succeeded), so that a sequence of writes (asmWriteSeq) can tell a write the database did not answer in
+// time from one that succeeded.
+func (s *Server) asmRecordCoverageErr(wctx context.Context, runID int64, tool string, entries ...asm.CoverageEntry) (bool, asmCounters, error) {
 	var delta asmCounters
+	var last error
 	anyNew := false
 	for _, e := range entries {
 		isNew, err := s.asmCovWriteNew(wctx, runID, e)
@@ -401,6 +410,7 @@ func (s *Server) asmRecordCoverageNew(wctx context.Context, runID int64, tool st
 			anyNew = anyNew || isNew
 			continue
 		}
+		last = err
 		if delta == nil {
 			delta = asmCounters{}
 		}
@@ -412,7 +422,19 @@ func (s *Server) asmRecordCoverageNew(wctx context.Context, runID int64, tool st
 		log.Printf("[asm] run=%d coverage %s %s/%s=%s not stored: %v; the run cannot end complete (%s)",
 			runID, tool, e.Check, e.Target, e.Outcome, err, asm.CoverageMissing)
 	}
-	return anyNew, delta
+	return anyNew, delta, last
+}
+
+// asmCoverageLate accounts for coverage attempts that were not written because the run's calls were settled first
+// (asmUnlessSettled refused the step, #721): each is logged and counted in delta as a failed write, and the run's
+// coverage is marked lost, so a late attempt is never dropped silently.
+func (s *Server) asmCoverageLate(runID int64, tool string, delta asmCounters, entries ...asm.CoverageEntry) {
+	for _, e := range entries {
+		delta[asmCoverageWriteFailures]++
+		s.asmRT().markCoverageLost(runID)
+		log.Printf("[asm] run=%d coverage %s %s/%s=%s not stored: late, the run's calls are settled; the run cannot end complete (%s)",
+			runID, tool, e.Check, e.Target, e.Outcome, asm.CoverageMissing)
+	}
 }
 
 // markCoverageLost notes that a coverage attempt of the run could not be stored. The counter says the same durably; the

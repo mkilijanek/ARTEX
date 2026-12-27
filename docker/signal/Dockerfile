@@ -102,7 +102,7 @@ RUN install -d -o 10001 -g 10001 -m 0700 /rootfs/data /rootfs/sock
 # smoke test. The sidecar starts /usr/bin/java with a fixed command line, so the
 # stand-in is installed at that path. There is no signal-cli and there are no native
 # libraries in this image.
-FROM gcr.io/distroless/java25-debian13@sha256:d1b024b25b9dd0a363c14e2927e8059c94bff102f2e2a645eb849ea36766292a AS smoke
+FROM gcr.io/distroless/java25-debian13@sha256:954d156a5bc4f3a7ccd53b2e07cb7b246f50a0ccd77713a7fb735e8d86432815 AS smoke
 COPY --from=build --chown=0:0 --chmod=0555 /out/artex-signal /usr/local/bin/artex-signal
 COPY --from=build --chown=0:0 --chmod=0555 /out/fakecli /usr/bin/java
 COPY --from=dirs /rootfs/ /
@@ -114,7 +114,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
 ENTRYPOINT ["/usr/local/bin/artex-signal"]
 
 # --------------------------------------------------------------- runtime ---
-FROM gcr.io/distroless/java25-debian13@sha256:d1b024b25b9dd0a363c14e2927e8059c94bff102f2e2a645eb849ea36766292a AS runtime
+FROM gcr.io/distroless/java25-debian13@sha256:954d156a5bc4f3a7ccd53b2e07cb7b246f50a0ccd77713a7fb735e8d86432815 AS runtime
 ARG ARTEX_VERSION=dev
 ARG SIGNAL_CLI_VERSION=0.14.10
 LABEL org.opencontainers.image.title="artex-signal" \
