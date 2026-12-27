@@ -25,6 +25,11 @@ func TestMain(m *testing.M) {
 	// The tests share one database: an import pass started by one test's server would import the legacy-looking runs
 	// of another test's schedule. The import tests call it for their own schedules (asm_legacy_import_test.go).
 	asmLegacyImportAtStart.Store(false)
+	// The same holds for the Scheduler and the Notifier, which act on every schedule and channel in the database: a
+	// test server whose context stays live would fire other tests' ASM schedules and claim their deliveries (#719).
+	// The production default is kept for TestTimerLoopsStartByDefault.
+	timerLoopsDefault = timerLoopsAtStart.Load()
+	timerLoopsAtStart.Store(false)
 	// Backlog B-1: with ARTEX_PG_DSN unset, db.DSN() would fall back to the config
 	// file, which names the operator's own database. Tests must never use it.
 	dbtest.MustIsolateFromConfigFile()
@@ -68,7 +73,14 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "server tests: seeding the test administrator:", err)
 		os.Exit(1)
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	// A test that turned the loops on must have stopped its server: a loop still running here ran on through the tests
+	// after it.
+	if sc, nt := liveTimerLoops(); code == 0 && sc+nt > 0 {
+		fmt.Fprintf(os.Stderr, "server tests: %d scheduler and %d notifier loops still running after the tests (#719)\n", sc, nt)
+		code = 1
+	}
+	os.Exit(code)
 }
 
 // testDSN resolves the connection string the way the binary's main does and hands it to

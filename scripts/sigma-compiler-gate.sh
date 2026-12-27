@@ -15,7 +15,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-MIN_SIGMA_TESTS=6
+MIN_SIGMA_TESTS=7
 
 venv=${1:-}
 tmp_venv=

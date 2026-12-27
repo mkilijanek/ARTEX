@@ -619,17 +619,84 @@ Database dump (the database has no network, so this goes through `docker compose
 variables come from your `.env`):
 
 ```bash
+umask 077   # backups hold secrets: keep the files private (mode 0600)
 set -a; . ./.env; set +a
+set -o pipefail
 PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres \
   pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" | gzip > "artex-db-$(date +%Y%m%d-%H%M%S).sql.gz"
 ```
 
-Restore only full dumps into a freshly created database; see "Restores" in
-[../docs/schema-upgrade.md](../docs/schema-upgrade.md). Restore command for a running stack:
+Restore only full dumps into a freshly created database (see "Restores" in
+[../docs/schema-upgrade.md](../docs/schema-upgrade.md)), never into a running stack, together with the data archive
+taken at the same time with `artex` stopped (backup commands for the named volume below; with
+`docker-compose.data-bind.yml`, stop `artex` and run
+`sudo sh -c 'umask 077; tar --numeric-owner -czf artex-data-<timestamp>.tar.gz -C "$ARTEX_DATA_DIR" .'`). This
+deployment has no task runner, so stopping `artex` stops everything that writes to the data. With the Signal
+override, `artex-signal` holds a database connection and is stopped and recreated too.
+
+Save the block below as `artex-restore.sh` in this directory and run it as root, with the timestamp of the backup to
+restore: `sudo bash artex-restore.sh 20260101-032000`. Do not paste it into a shell: a typo in a pasted block does
+not stop the lines after it. It needs the overrides you use in `COMPOSE_FILE` in `.env` (or add your `-f` options to
+every `docker compose` in it). It runs with `set -euo pipefail`: the first command that fails ends it, so nothing is
+dropped, deleted or moved unless every check before it passed, and the services stay stopped after a failure. It finds where
+`/app/data` really is (the named volume, whatever the project name, or the data-bind directory) from the `artex`
+container, backs up the current state without starting anything, then restores and recreates the containers.
+
+Without `restore complete`, read the first error, fix the cause and run the script again; if it failed after
+`dropdb`, the backup of the state before the restore is the `before-restore` pair of the first run. With the Signal
+override, create the database role first if the restore stops at `role "artex_signal" does not exist` (see
+[Backup of the account](#backup-of-the-account)). Recreate the containers rather than start them: a kept container
+keeps its `/app/jwt.key`, and with it the restored database undoes every session revocation made after the dump.
+
+`artex-restore.sh`:
 
 ```bash
-gunzip -c artex-db-<timestamp>.sql.gz | PGPASSWORD="$POSTGRES_PASSWORD" \
-  docker compose exec -T -e PGPASSWORD postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+#!/bin/bash
+# artex-restore.sh <timestamp>: restore the backup <timestamp>; see the text above the block
+set -euo pipefail
+umask 077
+TS=${1:?usage: bash artex-restore.sh <timestamp> of artex-db-<timestamp>.sql.gz and artex-data-<timestamp>.tar.gz here}
+set -a; . ./.env; set +a
+NOW=$(date +%Y%m%d-%H%M%S)
+SERVICES=artex
+if docker compose config --services | grep -x artex-signal >/dev/null; then SERVICES="artex artex-signal"; fi
+# where /app/data is: "volume <name>" or, with docker-compose.data-bind.yml, "bind <host directory>"
+CID=$(docker compose ps -a -q artex)
+[ -n "$CID" ]
+read -r MTYPE MSRC < <(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{.Type}} {{if eq .Type "volume"}}{{.Name}}{{else}}{{.Source}}{{end}}{{end}}{{end}}' "$CID")
+case "$MTYPE" in volume) docker volume inspect "$MSRC" >/dev/null ;; bind) [ -d "$MSRC" ] ;; *) false ;; esac
+# 1. the files to restore must be complete
+gzip -t "artex-db-$TS.sql.gz"
+gzip -t "artex-data-$TS.tar.gz"
+# 2. stop, then back up the current state; nothing is started again here
+docker compose stop $SERVICES
+PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres \
+  pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" | gzip > "artex-db-before-restore-$NOW.sql.gz"
+if [ "$MTYPE" = volume ]; then
+  docker run --rm -v "$MSRC":/data:ro -v "$PWD":/backup alpine \
+    sh -c "umask 077; tar czf /backup/artex-data-before-restore-$NOW.tar.gz -C /data ."
+else
+  tar --numeric-owner -czf "artex-data-before-restore-$NOW.tar.gz" -C "$MSRC" .
+fi
+gzip -t "artex-db-before-restore-$NOW.sql.gz"
+gzip -t "artex-data-before-restore-$NOW.tar.gz"
+# 3. the database, into a freshly created database
+PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres dropdb -U "$POSTGRES_USER" "$POSTGRES_DB"
+PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres createdb -U "$POSTGRES_USER" "$POSTGRES_DB"
+gunzip -c "artex-db-$TS.sql.gz" | PGPASSWORD="$POSTGRES_PASSWORD" \
+  docker compose exec -T -e PGPASSWORD postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+# 4. the data, into an empty volume or a new directory
+if [ "$MTYPE" = volume ]; then
+  docker run --rm -v "$MSRC":/data -v "$PWD":/backup:ro alpine \
+    sh -c "find /data -mindepth 1 -delete && tar xzpf /backup/artex-data-$TS.tar.gz -C /data"
+else
+  mv "$MSRC" "$MSRC.before-restore-$NOW"
+  mkdir "$MSRC"
+  tar --numeric-owner -xzpf "artex-data-$TS.tar.gz" -C "$MSRC"
+fi
+# 5. recreate, not start: a new JWT signing key ends every session
+docker compose up -d --force-recreate $SERVICES
+echo "restore complete; the state before it is in artex-*-before-restore-$NOW.*"
 ```
 
 Data directory (`jwt.key`, workspaces, evidence, transcripts): with the default named volume,
@@ -637,12 +704,14 @@ archive it through a throwaway container (the volume is named `<project>_artexda
 is the directory name, `example-deployment`, unless you set `-p`/`COMPOSE_PROJECT_NAME`):
 
 ```bash
+docker compose stop artex    # a consistent archive: the server writes to the volume (a live SQLite index)
 docker run --rm -v example-deployment_artexdata:/data:ro -v "$PWD":/backup alpine \
-  tar czf /backup/artex-data-$(date +%Y%m%d-%H%M%S).tar.gz -C /data .
+  sh -c "umask 077; tar czf /backup/artex-data-$(date +%Y%m%d-%H%M%S).tar.gz -C /data ."
+docker compose start artex
 ```
 
-With `docker-compose.data-bind.yml` the data is the host directory `ARTEX_DATA_DIR`; stop the stack
-(or accept a slightly inconsistent copy) and archive it as root. Keep backups private: they contain
+With `docker-compose.data-bind.yml` the data is the host directory `ARTEX_DATA_DIR`; stop `artex`
+first and archive it as root. Keep backups private: they contain
 secrets. Repository-level details: [../README.md](../README.md#backups). With the Signal override, read
 [Backup of the account](#backup-of-the-account): the volume `artex-signal-data` is a live credential, and a database
 dump needs care when it is restored into a fresh volume.

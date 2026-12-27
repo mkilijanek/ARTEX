@@ -151,13 +151,21 @@ func asmStageStop(stage string, ctx context.Context, err error) string {
 	switch {
 	case errors.Is(err, errASMDiscoveryRevision):
 		return asmStopScopeChanged
-	case ctx.Err() != nil && errors.Is(context.Cause(ctx), context.DeadlineExceeded):
+	case ctx.Err() != nil && errors.Is(context.Cause(ctx), context.DeadlineExceeded), asmPastDeadline(ctx):
 		return "window_closed"
 	case ctx.Err() != nil && !errors.Is(context.Cause(ctx), errASMTokenBudget):
 		return "stopped"
 	}
 	log.Printf("[asm] %s stage: %v", stage, err)
 	return stage + "_error"
+}
+
+// asmPastDeadline reports whether ctx's deadline (the run's window) has passed, also when ctx is not done yet: an
+// executor's context carries the same deadline on its own timer (asmDiscoveryContext), which can fire, and fail the
+// executor's call, an instant before ctx's (#717).
+func asmPastDeadline(ctx context.Context) bool {
+	dl, ok := ctx.Deadline()
+	return ok && !time.Now().Before(dl)
 }
 
 // asmWorkCut reports why the deterministic work of a run did not reach its end although both executors returned: the
