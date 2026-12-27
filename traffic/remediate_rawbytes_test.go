@@ -242,8 +242,13 @@ func TestRemediationRunsInBackgroundForLargeStores(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Recording goes on while the pass runs; whether this lands before or after
-	// a batch, the pass must still finish.
+	// a batch, the pass must still finish. The write takes wmu like record()
+	// does: a raw write beside a batch or the VACUUM otherwise waits on SQLite's
+	// 5 s busy timeout, which a -race run can exceed (SQLITE_BUSY flake, also
+	// on 1c720a86).
+	tr.wmu.Lock()
 	seedPreFix(t, tr, "9-live", "live.example.com", "GET /live HTTP/1.1\nAuthorization: Bearer "+remE2EToken+"\n", nil, []byte("ok"), "", "ok")
+	tr.wmu.Unlock()
 	if err := tr.Close(); err != nil { // may cut the pass short
 		t.Fatal(err)
 	}
