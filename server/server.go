@@ -3519,14 +3519,34 @@ func (s *Server) getTrafficMaintenance(w http.ResponseWriter, r *http.Request) {
 // it starts the pending physical cleanup (VACUUM) of the traffic store, which
 // pauses recording while it runs. Progress and the count of observations not
 // recorded are reported by GET /api/traffic/maintenance.
+//
+// With {"force": true} it is the explicit forced cleanup (#670 F1): it puts a
+// cleanup reported done or not needed back to pending and starts it, with the
+// same disk check and recording pause. Every request is audited.
 func (s *Server) startTrafficPhysicalCleanup(w http.ResponseWriter, r *http.Request) {
 	tr := s.m.Traffic()
 	if tr == nil {
 		writeErr(w, 409, "traffic recording is not enabled")
 		return
 	}
-	switch err := tr.StartPhysicalCleanup(); {
-	case errors.Is(err, traffic.ErrCleanupNotPending), errors.Is(err, traffic.ErrCleanupBusy):
+	var req struct {
+		Force bool `json:"force"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, 400, "invalid JSON body")
+			return
+		}
+	}
+	start := tr.StartPhysicalCleanup
+	action := "start"
+	if req.Force {
+		start, action = tr.ForcePhysicalCleanup, "force"
+	}
+	err := start()
+	s.auditTrafficMaintenance(r, action, err)
+	switch {
+	case errors.Is(err, traffic.ErrCleanupNotPending), errors.Is(err, traffic.ErrCleanupBusy), errors.Is(err, traffic.ErrCleanupNotReady):
 		writeErr(w, 409, err.Error())
 	case errors.Is(err, traffic.ErrCleanupNoSpace):
 		writeErr(w, 507, err.Error())
@@ -3534,6 +3554,30 @@ func (s *Server) startTrafficPhysicalCleanup(w http.ResponseWriter, r *http.Requ
 		writeErr(w, 500, err.Error())
 	default:
 		writeJSON(w, 202, tr.Maintenance())
+	}
+}
+
+const trafficMaintenanceAuditSetting = "traffic_maintenance_audit"
+
+// auditTrafficMaintenance records an administrator's physical-cleanup request
+// (actor, action, outcome) in the server log and in a bounded settings list.
+func (s *Server) auditTrafficMaintenance(r *http.Request, action string, err error) {
+	ev := map[string]any{"action": action, "by": operatorSubject(r), "at": time.Now().UTC().Format(time.RFC3339), "ok": err == nil}
+	if err != nil {
+		ev["error"] = err.Error()
+	}
+	raw, _ := json.Marshal(ev)
+	log.Printf("[traffic] [audit] physical cleanup %s", raw)
+	var list []map[string]any
+	if v, ok, gerr := s.m.pg.GetSetting(trafficMaintenanceAuditSetting); gerr == nil && ok {
+		_ = json.Unmarshal([]byte(v), &list)
+	}
+	list = append(list, ev)
+	if len(list) > 50 {
+		list = list[len(list)-50:]
+	}
+	if b, merr := json.Marshal(list); merr == nil {
+		_ = s.m.pg.SetSetting(trafficMaintenanceAuditSetting, string(b))
 	}
 }
 

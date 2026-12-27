@@ -168,6 +168,8 @@ type Traffic struct {
 	// highWaterSet reports that a pass completed in this process, so Close may
 	// move the high-water mark up to the newest row (setHighWater).
 	highWaterSet atomic.Bool
+	// freshStore reports that this Open created the index (no earlier writer).
+	freshStore bool
 	// remediateBatchRows overrides remediateBatch for a background pass.
 	remediateBatchRows int
 	// maint counts the VACUUMs holding the store (the #656 physical cleanup,
@@ -241,6 +243,10 @@ func Open(dir, addr string) (*Traffic, error) {
 	// must hold back is full-text search: ftsReady stays false until the index
 	// is clean, body search reports itself unavailable, and a pass that fails
 	// or is cut short by Close resumes at the next start.
+	if err := t.reconcileForeignWrites(context.Background(), t.freshStore); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("traffic index: checking for writes by another build: %w", err)
+	}
 	t.startRemediation()
 
 	p, err := mproxy.NewProxy(&mproxy.Options{
@@ -307,6 +313,7 @@ func (t *Traffic) initIndex() error {
 	if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table'`).Scan(&tables); err != nil {
 		return err
 	}
+	t.freshStore = tables == 0
 	if tables == 0 {
 		for _, p := range []string{`PRAGMA auto_vacuum=incremental`, `VACUUM`} {
 			if _, err := conn.ExecContext(ctx, p); err != nil {
@@ -422,6 +429,11 @@ func (t *Traffic) Close() error {
 		if err := t.setHighWater(context.Background(), t.db); err != nil {
 			log.Printf("[traffic] recording the remediation high-water mark at close: %v", err)
 		}
+	}
+	// Last: from here on a write by any other build sets the foreign-write
+	// flag (foreignwrite.go). If this fails, the next start compacts once.
+	if err := t.releaseOwner(); err != nil {
+		log.Printf("[traffic] releasing the store at close: %v", err)
 	}
 	return t.db.Close()
 }

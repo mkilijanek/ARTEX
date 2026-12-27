@@ -56,6 +56,11 @@ All notable changes to this project are documented in this file. The format is b
   every start. A later evidence-policy version scans the store again. Rows recorded by an older release after a
   downgrade are found at the next start of this build (a persisted high-water mark) and cleaned the same way; until
   then the cleanup is reported `pending` (`unremediated_rows`).
+  Triggers in the store's schema, which older releases run too, record any write by another build; a write, a
+  leftover marker of an unclean shutdown or a missing trigger puts `physical_cleanup` back to `pending`
+  (`physical_invalidated`), so rows an older release wrote and deleted again are compacted away as well. The first
+  upgrade from a release without the triggers therefore always runs one physical cleanup. Administrators can force a
+  cleanup with `POST /api/traffic/maintenance/physical-cleanup` `{"force": true}` (audited).
 - **Physical cleanup of `index.sqlite`.** A merge and `VACUUM` remove the old bytes from the active files. It runs
   automatically only for an index of at most 64 MiB. A larger store reports `physical_cleanup: pending`
   (`maintenance_window_required`) until an administrator starts it in a maintenance window with
