@@ -2,7 +2,9 @@ package server
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/mkilijanek/artex/traffic"
 )
@@ -41,5 +43,49 @@ func TestTrafficMaintenanceStatusAndAdminAction(t *testing.T) {
 	w = request("POST", "/api/traffic/maintenance/physical-cleanup", "")
 	if w.Code != 409 {
 		t.Errorf("cleanup with nothing pending = %d, want 409", w.Code)
+	}
+}
+
+// TestTrafficForcedPhysicalCleanup (#670 F1): {"force":true} reruns the
+// physical cleanup on a store that reports it not needed, and the request is
+// audited (actor, action, outcome). The route is admin-only (route_classes.txt).
+func TestTrafficForcedPhysicalCleanup(t *testing.T) {
+	s, request := ingestServer(t)
+	if w := request("POST", "/api/traffic/maintenance/physical-cleanup", `{"force":"yes"}`); w.Code != 400 {
+		t.Errorf("malformed body = %d, want 400", w.Code)
+	}
+	w := request("POST", "/api/traffic/maintenance/physical-cleanup", `{"force":true}`)
+	if w.Code != 202 {
+		t.Fatalf("forced cleanup = %d %s, want 202", w.Code, w.Body)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	var st traffic.MaintenanceStatus
+	for time.Now().Before(deadline) {
+		st = s.m.Traffic().Maintenance()
+		if st.PhysicalCleanup == traffic.StateDone {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if st.PhysicalCleanup != traffic.StateDone || st.LastPhysicalCleanup == nil || st.LastPhysicalCleanup.Trigger != "admin" || st.PhysicalInvalidated != "" {
+		t.Fatalf("after the forced cleanup: %+v", st)
+	}
+	v, ok, err := s.m.pg.GetSetting(trafficMaintenanceAuditSetting)
+	if err != nil || !ok {
+		t.Fatalf("audit list missing: %v", err)
+	}
+	var list []map[string]any
+	if err := json.Unmarshal([]byte(v), &list); err != nil {
+		t.Fatal(err)
+	}
+	var actions []string
+	for _, ev := range list {
+		actions = append(actions, ev["action"].(string))
+		if ev["by"] == nil || ev["by"] == "" {
+			t.Errorf("audit event without actor: %v", ev)
+		}
+	}
+	if !strings.Contains(strings.Join(actions, ","), "force") {
+		t.Fatalf("forced cleanup not audited: %v", list)
 	}
 }

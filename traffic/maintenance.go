@@ -121,11 +121,15 @@ type MaintenanceStatus struct {
 	IndexSanitization     string `json:"index_sanitization"`
 	PhysicalCleanup       string `json:"physical_cleanup"`
 	PhysicalPendingReason string `json:"physical_pending_reason,omitempty"`
-	IndexBytes            int64  `json:"index_bytes"`
-	CompactNeedBytes      uint64 `json:"compact_need_bytes,omitempty"`
-	FreeBytes             uint64 `json:"free_bytes,omitempty"`
-	AutoCompactMaxBytes   int64  `json:"auto_compact_max_bytes"`
-	Recording             string `json:"recording"`
+	// PhysicalInvalidated says why a physical cleanup reported done was put
+	// back to pending (foreign_write, unclean_shutdown, trigger_missing,
+	// administrator_request); cleared when a cleanup succeeds.
+	PhysicalInvalidated string `json:"physical_invalidated,omitempty"`
+	IndexBytes          int64  `json:"index_bytes"`
+	CompactNeedBytes    uint64 `json:"compact_need_bytes,omitempty"`
+	FreeBytes           uint64 `json:"free_bytes,omitempty"`
+	AutoCompactMaxBytes int64  `json:"auto_compact_max_bytes"`
+	Recording           string `json:"recording"`
 	// MaintenanceActivity names what pauses recording while Recording is
 	// paused: physical_cleanup or delete_all_compaction.
 	MaintenanceActivity string `json:"maintenance_activity,omitempty"`
@@ -210,6 +214,7 @@ func (t *Traffic) Maintenance() MaintenanceStatus {
 		return st
 	}
 	ctx := context.Background()
+	st.PhysicalInvalidated, _, _ = getState(ctx, t.db, statePhysicalInvalidated)
 	st.EvidencePolicy, _, _ = getState(ctx, t.db, statePolicy)
 	st.LegacyFilesFailed, _ = legacyFailedCount(ctx, t.db)
 	t.maintMu.Lock()
@@ -399,6 +404,9 @@ func (t *Traffic) reservedCleanup(trigger string) error {
 	}
 	if err == nil {
 		err = setState(context.Background(), t.db, statePhysical, StateDone)
+	}
+	if err == nil {
+		err = deleteState(context.Background(), t.db, statePhysicalInvalidated)
 	}
 	run.RecordingPausedMS = time.Since(paused).Milliseconds()
 	t.wmu.Unlock()
