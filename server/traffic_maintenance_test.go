@@ -51,6 +51,10 @@ func TestTrafficMaintenanceStatusAndAdminAction(t *testing.T) {
 // audited (actor, action, outcome). The route is admin-only (route_classes.txt).
 func TestTrafficForcedPhysicalCleanup(t *testing.T) {
 	s, request := ingestServer(t)
+	// The test database outlives a run: start from an empty audit list.
+	if err := s.m.pg.SetSetting(trafficMaintenanceAuditSetting, "[]"); err != nil {
+		t.Fatal(err)
+	}
 	if w := request("POST", "/api/traffic/maintenance/physical-cleanup", `{"force":"yes"}`); w.Code != 400 {
 		t.Errorf("malformed body = %d, want 400", w.Code)
 	}
