@@ -32,7 +32,9 @@ All notable changes to this project are documented in this file. The format is b
   archive exports. No in-tree client sends a proxy credential, so this was latent. It is fixed ahead of any
   authenticated proxy design (#647).
 - These headers are now removed before forwarding, and a stored request head shows what the target received. A
-  WebSocket handshake keeps `Connection` and `Upgrade`. Browser-extension ingest and archive import are filtered too.
+  WebSocket handshake keeps `Upgrade` and `Connection: Upgrade`, but loses the other headers named in `Connection`.
+  As in `httputil.ReverseProxy`, a request that offered `TE: trailers` is forwarded with exactly `TE: trailers` (gRPC
+  servers may require it); other `TE` values are dropped. Browser-extension ingest and archive import are filtered too.
   Heads stored before this change are filtered when the traffic UI, a new finding evidence snapshot or an archive
   export reads them. Finding evidence snapshots and full-text index entries that already exist are not rewritten. End-to-end headers such as `Authorization` and `Cookie` are still
   forwarded and recorded unchanged. Response heads are unchanged.

@@ -3,6 +3,8 @@ package traffic
 import (
 	"net/http"
 	"strings"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 // hopHeaders are the hop-by-hop headers of RFC 9110 §7.6.1 (the same list
@@ -15,7 +17,9 @@ import (
 // The egress forwarder strips them in both directions. The recording proxy
 // strips them from the request before it is forwarded (sink.Requestheaders),
 // and every stored request head is filtered the same way (sanitizeRequestHead),
-// so a recorded req_head shows the headers the target received.
+// so a recorded req_head shows the headers the target received, except that
+// the forwarded request keeps "TE: trailers" (see stripForwardHeaders) and the
+// store filter drops TE like every other hop-by-hop header.
 var hopHeaders = []string{
 	"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization",
 	"Te", "Trailer", "Transfer-Encoding", "Upgrade",
@@ -50,18 +54,39 @@ func isWebSocketUpgrade(h http.Header) bool {
 }
 
 // stripForwardHeaders prepares a request the recording proxy is about to
-// forward. Ordinary requests lose every hop-by-hop header. A WebSocket
-// handshake keeps Connection and Upgrade, which the WebSocket relay needs,
-// but still loses the proxy credentials and the other hop-by-hop headers.
+// forward. Ordinary requests lose every hop-by-hop header and every header
+// named in Connection. A WebSocket handshake keeps Upgrade and a Connection
+// reduced to the single token "Upgrade", which the WebSocket relay needs, but
+// still loses the proxy credentials, the other hop-by-hop headers and every
+// other header named in Connection.
+//
+// As net/http/httputil.ReverseProxy does, a request that offered "TE: trailers"
+// is forwarded with exactly "TE: trailers": the token only says the client
+// accepts trailer fields, some servers (gRPC) require it, and it carries no
+// credential. Every other TE value is dropped.
 func stripForwardHeaders(h http.Header) {
-	if !isWebSocketUpgrade(h) {
-		stripHop(h)
-		return
-	}
-	for _, k := range hopHeaders {
-		if k != "Connection" && k != "Upgrade" {
-			h.Del(k)
+	trailers := httpguts.HeaderValuesContainsToken(h.Values("Te"), "trailers")
+	if isWebSocketUpgrade(h) {
+		for _, v := range h.Values("Connection") {
+			for _, name := range strings.Split(v, ",") {
+				name = strings.TrimSpace(name)
+				if name == "" || strings.EqualFold(name, "Upgrade") || strings.EqualFold(name, "Connection") {
+					continue
+				}
+				h.Del(name)
+			}
 		}
+		for _, k := range hopHeaders {
+			if k != "Connection" && k != "Upgrade" {
+				h.Del(k)
+			}
+		}
+		h.Set("Connection", "Upgrade")
+	} else {
+		stripHop(h)
+	}
+	if trailers {
+		h.Set("Te", "trailers")
 	}
 }
 
