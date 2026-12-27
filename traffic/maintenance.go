@@ -344,6 +344,12 @@ func (t *Traffic) StartPhysicalCleanup() error {
 	if version != mergePending {
 		return ErrCleanupNotPending
 	}
+	if t.compacting.Load() {
+		return ErrCleanupBusy
+	}
+	if !t.logicalComplete() {
+		return ErrCleanupNotReady
+	}
 	// The run is reserved here, before the caller answers 202: a concurrent
 	// request gets ErrCleanupBusy, and a status read right after shows running.
 	if !t.compacting.CompareAndSwap(false, true) {
@@ -361,6 +367,18 @@ func (t *Traffic) StartPhysicalCleanup() error {
 		_ = t.reservedCleanup("admin")
 	})
 	return nil
+}
+
+// logicalComplete reports whether no remediation pass or catch-up is running
+// or outstanding and every index entry is sanitized, so a VACUUM started now
+// leaves no unscanned row behind it. The administrator's entry points
+// (StartPhysicalCleanup, ForcePhysicalCleanup) refuse otherwise; the pass
+// itself starts its cleanup only once it has finished (#670 review F2).
+func (t *Traffic) logicalComplete() bool {
+	t.maintMu.Lock()
+	busy := t.maintState.remediating || t.maintState.catchUp
+	t.maintMu.Unlock()
+	return !busy && t.Maintenance().IndexSanitization == StateDone
 }
 
 // physicalCleanup runs the VACUUM once. While it holds wmu, recording is

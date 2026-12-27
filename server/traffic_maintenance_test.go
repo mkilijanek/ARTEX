@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -91,5 +92,43 @@ func TestTrafficForcedPhysicalCleanup(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(actions, ","), "force") {
 		t.Fatalf("forced cleanup not audited: %v", list)
+	}
+}
+
+// TestTrafficPhysicalCleanupRequiresAdmin (#670 delta review F4): the forced
+// cleanup is refused to an analyst (403) and to an anonymous caller (401), and
+// neither request changes the cleanup state, starts a cleanup or is audited.
+func TestTrafficPhysicalCleanupRequiresAdmin(t *testing.T) {
+	s, _ := ingestServer(t)
+	if err := s.m.pg.SetSetting(trafficMaintenanceAuditSetting, "[]"); err != nil {
+		t.Fatal(err)
+	}
+	_, analystTok := makeTestAnalyst(t, s, "fc-analyst")
+	before := s.m.Traffic().Maintenance()
+	for name, tc := range map[string]struct {
+		token string
+		want  int
+	}{
+		"analyst":   {analystTok, 403},
+		"anonymous": {"", 401},
+	} {
+		r := httptest.NewRequest("POST", "/api/traffic/maintenance/physical-cleanup", strings.NewReader(`{"force":true}`))
+		r.Header.Set("Content-Type", "application/json")
+		if tc.token != "" {
+			r.Header.Set("Authorization", "Bearer "+tc.token)
+		}
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Errorf("%s: forced cleanup = %d, want %d", name, w.Code, tc.want)
+		}
+	}
+	time.Sleep(200 * time.Millisecond) // a cleanup wrongly started would be visible by now
+	after := s.m.Traffic().Maintenance()
+	if after.PhysicalCleanup != before.PhysicalCleanup || after.PhysicalInvalidated != "" || after.LastPhysicalCleanup != nil {
+		t.Errorf("a refused request changed the cleanup state: before %+v, after %+v", before, after)
+	}
+	if v, _, _ := s.m.pg.GetSetting(trafficMaintenanceAuditSetting); v != "[]" {
+		t.Errorf("a refused request was audited as an action: %s", v)
 	}
 }
