@@ -3,6 +3,7 @@ package traffic
 import (
 	"database/sql"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -290,5 +291,63 @@ VALUES('1700000000-0001',1700000000,'old.example.com','GET','/x','http://x/x',20
 	st := waitCleanup(t, tr)
 	if st.PhysicalCleanup != StateDone || st.LastPhysicalCleanup == nil {
 		t.Fatalf("first upgrade without the trigger: %+v, want a completed physical cleanup", st)
+	}
+}
+
+// TestCleanupRefusedDuringCatchUp (#670 delta review F2): while a catch-up
+// that has not yet scanned the rows of another build is running, neither the
+// forced nor the ordinary administrator cleanup may start a VACUUM (which would
+// report physical cleanup done with unscanned rows left); the state stays
+// pending, and the pass finishes the job afterwards.
+func TestCleanupRefusedDuringCatchUp(t *testing.T) {
+	dir := openRemediatedStore(t, 2)
+	appendLikeV089m(t, dir, "held", remediateSyncRows+20)
+	release := make(chan struct{})
+	started := make(chan struct{})
+	remediationStartHook = func() {
+		close(started)
+		select {
+		case <-release:
+		case <-time.After(10 * time.Second):
+		}
+	}
+	t.Cleanup(func() { remediationStartHook = nil })
+	tr, err := Open(dir, "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { tr.Close() })
+	<-started
+	if err := tr.ForcePhysicalCleanup(); !errors.Is(err, ErrCleanupNotReady) {
+		t.Errorf("forced cleanup during the catch-up = %v, want ErrCleanupNotReady", err)
+	}
+	if err := tr.StartPhysicalCleanup(); !errors.Is(err, ErrCleanupNotReady) {
+		t.Errorf("cleanup during the catch-up = %v, want ErrCleanupNotReady", err)
+	}
+	// A refused request changes nothing, not even the recorded reason.
+	if st := tr.Maintenance(); st.PhysicalCleanup == StateDone || st.LogicalSanitization == StateDone || tr.compacting.Load() || st.PhysicalInvalidated != InvalidatedForeignWrite {
+		t.Errorf("state during the refused cleanup: %+v", st)
+	}
+	close(release)
+	<-tr.remediated
+	assertDowngradeRowsClean(t, tr, dir, "held")
+}
+
+// TestCloseStopsProxyBeforeRelease (#670 delta review F3): Close stops the
+// recording proxy before it releases the owner marker, so no exchange is
+// recorded afterwards (which would set the foreign-write flag and cost one
+// spurious cleanup at the next start).
+func TestCloseStopsProxyBeforeRelease(t *testing.T) {
+	tr, addr := startRecordingProxy(t)
+	<-tr.remediated
+	if err := tr.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+		c.Close()
+		t.Fatal("the recording proxy still accepts connections after Close")
+	}
+	if _, ok := rawState(t, tr.dir, stateForeignWrite); ok {
+		t.Fatal("foreign-write flag set by this build's own shutdown")
 	}
 }

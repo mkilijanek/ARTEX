@@ -422,6 +422,12 @@ func (t *Traffic) Close() error {
 	if t.closed != nil {
 		t.closeOnce.Do(func() { close(t.closed) })
 	}
+	// No new exchange is accepted from here on, so none is recorded after the
+	// owner marker is released below (which would cost one spurious physical
+	// cleanup at the next start). Start then returns http.ErrServerClosed.
+	if t.proxy != nil {
+		_ = t.proxy.Close()
+	}
 	t.reaping.Wait()
 	if t.highWaterSet.Load() {
 		// Every row this process wrote is filtered; moving the mark keeps the
@@ -432,6 +438,10 @@ func (t *Traffic) Close() error {
 	}
 	// Last: from here on a write by any other build sets the foreign-write
 	// flag (foreignwrite.go). If this fails, the next start compacts once.
+	// An exchange already past the proxy writes under wmu; holding it until the
+	// database is closed keeps such a write from landing after the release.
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
 	if err := t.releaseOwner(); err != nil {
 		log.Printf("[traffic] releasing the store at close: %v", err)
 	}

@@ -75,8 +75,9 @@ WHEN NOT EXISTS (SELECT 1 FROM maintenance_state WHERE key='` + stateOwner + `')
 BEGIN INSERT OR REPLACE INTO maintenance_state(key,value) VALUES('` + stateForeignWrite + `','update'); END`},
 }
 
-// ErrCleanupNotReady is returned by ForcePhysicalCleanup while the logical
-// sanitization has not completed.
+// ErrCleanupNotReady is returned by StartPhysicalCleanup and
+// ForcePhysicalCleanup while a remediation pass or catch-up is running or the
+// logical sanitization has not completed.
 var ErrCleanupNotReady = errors.New("logical sanitization has not completed; the physical cleanup follows it")
 
 // reconcileForeignWrites; see the comment above. fresh is true for a store
@@ -202,7 +203,7 @@ func (t *Traffic) ForcePhysicalCleanup() error {
 		if err := t.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
 			return err
 		}
-		if version != indexPurged && version != mergePending {
+		if version != indexPurged && version != mergePending || !t.logicalComplete() {
 			return ErrCleanupNotReady
 		}
 		tx, err := t.db.BeginTx(ctx, nil)
