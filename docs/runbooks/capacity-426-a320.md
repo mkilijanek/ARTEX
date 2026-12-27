@@ -9,7 +9,8 @@ Status: prepared 2026-12-26, **not run**. This runbook completes the #426 commen
 2. **Access:** how the host is reached (the SSH alias `a320` and user), or that the owner runs the runbook and posts the
    output.
 3. **Permission to change the host for the run:** create and remove the network `cap426-net`, the containers
-   `cap426-pg` and the test containers, and pull `postgres:16-alpine` and `golang:<version>` if they are not present.
+   `cap426-pg` and the test containers, pull `postgres:16-alpine` and `golang:<version>` if they are not present, and
+   let the build container download the Go modules of the SHA from the network (the Go module proxy) into `$W/.gomod`.
 
 Without all three, nothing on a320 is started, pulled or created.
 
@@ -72,12 +73,15 @@ docker run -d --name cap426-pg --network cap426-net --cpuset-cpus <PG_CORES> --e
   -e POSTGRES_DB=cap426 postgres:16-alpine \
   -c shared_preload_libraries=pg_stat_statements -c pg_stat_statements.track=all -c track_io_timing=on
 until docker exec cap426-pg pg_isready -U postgres -q; do sleep 1; done
+docker exec cap426-pg psql -U postgres -d cap426 -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements'
 docker exec cap426-pg psql -U postgres -c 'select version()' -c 'show all' > pg.txt
-# build the two test binaries in a container, against the exact SHA
-docker run --rm -v $W/src:/src -v $W:/out -w /src golang:$GOV \
+# build the two test binaries in a container, against the exact SHA, as the invoking user so that cleanup can remove
+# every file ($W is not root-owned); -modcacherw keeps the module cache removable with rm -rf
+docker run --rm --user "$(id -u):$(id -g)" -e HOME=/out -e GOCACHE=/out/.gocache -e GOMODCACHE=/out/.gomod \
+  -e GOFLAGS=-modcacherw -v $W/src:/src -v $W:/out -w /src golang:$GOV \
   sh -c 'go test -c -o /out/db.test ./db/ && go test -c -o /out/server.test ./server/'
 T() { uptime >> load.txt
-      docker run --rm --network cap426-net --cpuset-cpus <TEST_CORES> -v $W:/w -w /w \
+      docker run --rm --user "$(id -u):$(id -g)" -e HOME=/w --network cap426-net --cpuset-cpus <TEST_CORES> -v $W:/w -w /w \
         --env-file $W/test.env -e ARTEX_API_CAPACITY=1 "$@"
       uptime >> load.txt; }
 for sh in observation_424 specification_import; do for lv in 50 100; do
@@ -88,7 +92,8 @@ for lv in 50 100; do
   T -e ARTEX_API_CAPACITY_LEVEL=$lv -e ARTEX_API_CAPACITY_IMPORT_OUT=/w/import-e2e-$lv.json \
     golang:$GOV ./server.test -test.run 'TestOfflineImportCapacityMaxSize$' -test.v -test.count=1 -test.timeout 180m 2>&1 | tee e2e-$lv.log
 done
-docker exec cap426-pg psql -U postgres -d cap426 -c 'select query, calls, mean_exec_time, total_exec_time from pg_stat_statements order by total_exec_time desc limit 20' > pgss.txt
+# pg_stat_statements is cluster-wide: the tests run in their own databases, so name the database of every row
+docker exec cap426-pg psql -U postgres -d cap426 -c 'select d.datname, s.dbid, s.query, s.calls, s.mean_exec_time, s.total_exec_time from pg_stat_statements s join pg_database d on d.oid = s.dbid order by s.total_exec_time desc limit 20' > pgss.txt
 sha256sum *.json *.log *.txt > SHA256SUMS                      # pg.env and test.env are not evidence
 ```
 
