@@ -53,7 +53,9 @@ All notable changes to this project are documented in this file. The format is b
   off until it is done). Legacy `request.http` files are rewritten atomically (temporary file, fsync, rename) with
   their body and other headers unchanged, through a path checked to contain no link. Progress survives restarts. A
   file that cannot be rewritten keeps `logical_sanitization: pending` (`legacy_files_failed`) and is retried at
-  every start. A later evidence-policy version scans the store again.
+  every start. A later evidence-policy version scans the store again. Rows recorded by an older release after a
+  downgrade are found at the next start of this build (a persisted high-water mark) and cleaned the same way; until
+  then the cleanup is reported `pending` (`unremediated_rows`).
 - **Physical cleanup of `index.sqlite`.** A merge and `VACUUM` remove the old bytes from the active files. It runs
   automatically only for an index of at most 64 MiB. A larger store reports `physical_cleanup: pending`
   (`maintenance_window_required`) until an administrator starts it in a maintenance window with

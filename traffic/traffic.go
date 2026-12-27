@@ -165,6 +165,9 @@ type Traffic struct {
 	ftsReady atomic.Bool
 	// remediated is closed once the #656 pass started by Open has returned.
 	remediated chan struct{}
+	// highWaterSet reports that a pass completed in this process, so Close may
+	// move the high-water mark up to the newest row (setHighWater).
+	highWaterSet atomic.Bool
 	// remediateBatchRows overrides remediateBatch for a background pass.
 	remediateBatchRows int
 	// maint counts the VACUUMs holding the store (the #656 physical cleanup,
@@ -413,6 +416,13 @@ func (t *Traffic) Close() error {
 		t.closeOnce.Do(func() { close(t.closed) })
 	}
 	t.reaping.Wait()
+	if t.highWaterSet.Load() {
+		// Every row this process wrote is filtered; moving the mark keeps the
+		// next start to one probe instead of a scan of this session's rows.
+		if err := t.setHighWater(context.Background(), t.db); err != nil {
+			log.Printf("[traffic] recording the remediation high-water mark at close: %v", err)
+		}
+	}
 	return t.db.Close()
 }
 

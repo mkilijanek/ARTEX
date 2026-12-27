@@ -56,8 +56,12 @@ const (
 	// ReasonPolicyChanged: the store was sanitized under an older evidence
 	// policy and is being scanned again under the current one.
 	ReasonPolicyChanged = "evidence_policy_changed"
-	RecordingActive     = "active"
-	RecordingPaused     = "paused_for_maintenance"
+	// ReasonUnremediatedRows: rows were added to a remediated store by a build
+	// that does not filter them (a downgrade, then an upgrade) and are being
+	// scanned (#670 review F1).
+	ReasonUnremediatedRows = "unremediated_rows"
+	RecordingActive        = "active"
+	RecordingPaused        = "paused_for_maintenance"
 
 	statePhysical    = "physical_cleanup"
 	stateLastCleanup = "last_physical_cleanup"
@@ -144,8 +148,11 @@ type maintState struct {
 	// from memory while the VACUUM holds the database.
 	policy       string
 	legacyFailed int64
-	activity     string
-	lastPause    *RecordingPause
+	// catchUp is set from Open until the rows above the high-water mark have
+	// been scanned (catchUpFrom).
+	catchUp   bool
+	activity  string
+	lastPause *RecordingPause
 }
 
 // pauseRecording marks the store as held by a VACUUM: from now until the
@@ -264,11 +271,17 @@ func (t *Traffic) refreshMaintMirror() {
 
 // logicalPending lowers a completed logical state when it is not complete
 // under the current policy: never "done" while a legacy file still holds the
-// credential or while a rescan under a newer policy is outstanding.
+// credential, while a rescan under a newer policy is outstanding, or while rows
+// added by another build are not yet scanned.
 func (t *Traffic) logicalPending(st *MaintenanceStatus, ms maintState) {
 	switch {
 	case st.EvidencePolicy != EvidencePolicyVersion:
 		st.LogicalSanitization, st.IndexSanitization, st.LogicalPendingReason = StatePending, StatePending, ReasonPolicyChanged
+		if ms.remediating {
+			st.LogicalSanitization = StateRunning
+		}
+	case ms.catchUp:
+		st.LogicalSanitization, st.IndexSanitization, st.LogicalPendingReason = StatePending, StatePending, ReasonUnremediatedRows
 		if ms.remediating {
 			st.LogicalSanitization = StateRunning
 		}

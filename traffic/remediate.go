@@ -90,6 +90,10 @@ const (
 	compactHeadroom = 1 << 30
 )
 
+// remediationStartHook, when set (tests only), runs at the start of the pass
+// startRemediation launches, before it reads anything.
+var remediationStartHook func()
+
 // remediateRows is the batch size of this pass.
 func (t *Traffic) remediateRows() int {
 	if t.remediateBatchRows > 0 {
@@ -113,6 +117,9 @@ func (t *Traffic) startRemediation() {
 		t.maintMu.Lock()
 		t.maintState.remediating = true
 		t.maintMu.Unlock()
+		if remediationStartHook != nil {
+			remediationStartHook()
+		}
 		stats, err := t.remediateStoredHeads(ctx)
 		t.maintMu.Lock()
 		t.maintState.remediating = false
@@ -134,10 +141,29 @@ func (t *Traffic) startRemediation() {
 	// A completed store runs inline only when nothing is to be redone: a policy
 	// rescan or a legacy retry of a large store goes to the background too.
 	upToDate := false
-	if version == indexPurged {
-		applied, _, _ := getState(context.Background(), t.db, statePolicy)
-		failed, _ := legacyFailedCount(context.Background(), t.db)
-		upToDate = applied == EvidencePolicyVersion && failed == 0
+	if version == indexPurged || version == mergePending {
+		// Rows above the high-water mark were written by something other than
+		// this build (a downgrade to a pre-#656 release, then an upgrade): until
+		// they are processed, logical sanitization is not reported done.
+		from, err := catchUpFrom(context.Background(), t.db)
+		if err != nil || from >= 0 {
+			t.maintMu.Lock()
+			t.maintState.catchUp = true
+			t.maintMu.Unlock()
+		}
+		if version == indexPurged && err == nil {
+			applied, _, _ := getState(context.Background(), t.db, statePolicy)
+			failed, _ := legacyFailedCount(context.Background(), t.db)
+			upToDate = applied == EvidencePolicyVersion && failed == 0
+			if upToDate && from > 0 {
+				// A short tail is processed inline, before anything is served.
+				var tail int64
+				_ = t.db.QueryRow(`SELECT count(*) FROM (SELECT 1 FROM exchange_bodies WHERE rowid > ? LIMIT ?)`, from, remediateSyncRows+1).Scan(&tail)
+				upToDate = tail <= remediateSyncRows
+			} else if from == 0 {
+				upToDate = false
+			}
+		}
 	}
 	if upToDate || (rows <= remediateSyncRows && size <= remediateSyncBytes) {
 		run(context.Background())
@@ -193,11 +219,26 @@ func (t *Traffic) remediateStoredHeads(ctx context.Context) (RemediationStats, e
 		return stats, err
 	}
 	policyRescan := applied != EvidencePolicyVersion && (version == indexPurged || version == mergePending)
-	if version == indexPurged && !policyRescan && failedBefore == 0 {
+	// catchUp is where rows not yet seen by a completed pass start (-1: none).
+	// A store this build completed has every row up to the high-water mark
+	// clean; rows above it, or every row when the mark no longer names the row
+	// it was set on, may have been written by a pre-#656 build (downgrade and
+	// re-upgrade: those builds never touch user_version) and are scanned by the
+	// same batches as the full pass (#670 review F1).
+	catchUp := int64(-1)
+	if (version == indexPurged || version == mergePending) && !policyRescan {
+		if catchUp, err = catchUpFrom(ctx, conn); err != nil {
+			return stats, err
+		}
+	}
+	if version == indexPurged && !policyRescan && failedBefore == 0 && catchUp < 0 {
+		// Every row is at or below a valid mark: Close may move it up.
+		t.highWaterSet.Store(true)
+		t.endCatchUp()
 		t.ftsReady.Store(t.fts)
 		return stats, nil
 	}
-	if (version == indexPurged || version == mergePending) && !policyRescan {
+	if (version == indexPurged || version == mergePending) && !policyRescan && catchUp < 0 {
 		// Only a legacy-file retry: the index entries of those rows were fixed
 		// before the files, so search stays served.
 		t.ftsReady.Store(t.fts)
@@ -211,18 +252,28 @@ func (t *Traffic) remediateStoredHeads(ctx context.Context) (RemediationStats, e
 	defer conn.ExecContext(context.Background(), `PRAGMA secure_delete=OFF`) //nolint:errcheck // best effort on a pooled connection
 
 	if version == indexPurged || version == mergePending {
-		if policyRescan || failedBefore > 0 {
-			if policyRescan {
-				if err := t.remediateBodies(ctx, conn, &stats); err != nil {
+		if policyRescan || failedBefore > 0 || catchUp >= 0 {
+			switch {
+			case policyRescan:
+				if err := t.remediateBodies(ctx, conn, 0, &stats); err != nil {
+					return stats, err
+				}
+			case catchUp >= 0:
+				if err := t.remediateBodies(ctx, conn, catchUp, &stats); err != nil {
 					return stats, err
 				}
 			}
-			if err := t.remediateLegacy(ctx, conn, &stats); err != nil {
-				return stats, err
+			if policyRescan || failedBefore > 0 {
+				if err := t.remediateLegacy(ctx, conn, &stats); err != nil {
+					return stats, err
+				}
 			}
 			if err := setState(ctx, conn, statePolicy, EvidencePolicyVersion); err != nil {
 				return stats, err
 			}
+		}
+		if err := t.setHighWater(ctx, conn); err != nil {
+			return stats, err
 		}
 		if version == indexPurged && stats.Rewritten == 0 && stats.Reindexed == 0 {
 			// Nothing changed in the store: the physical state stays as it was.
@@ -235,13 +286,16 @@ func (t *Traffic) remediateStoredHeads(ctx context.Context) (RemediationStats, e
 			return stats, err
 		}
 	} else {
-		if err := t.remediateBodies(ctx, conn, &stats); err != nil {
+		if err := t.remediateBodies(ctx, conn, 0, &stats); err != nil {
 			return stats, err
 		}
 		if err := t.remediateLegacy(ctx, conn, &stats); err != nil {
 			return stats, err
 		}
 		if err := setState(ctx, conn, statePolicy, EvidencePolicyVersion); err != nil {
+			return stats, err
+		}
+		if err := t.setHighWater(ctx, conn); err != nil {
 			return stats, err
 		}
 		if version == remediationNone && stats.Rewritten == 0 && stats.Reindexed == 0 && !t.fileHoldsProxyCredential() {
@@ -283,6 +337,78 @@ func (t *Traffic) remediateStoredHeads(ctx context.Context) (RemediationStats, e
 	t.autoCleanup()
 	stats.Merged = t.fts && t.physicalDone()
 	return stats, nil
+}
+
+// catchUpFrom returns the exchange_bodies rowid above which rows have not been
+// seen by a completed pass of this build, or -1 when there are none. A
+// pre-#656 build (a downgrade, then an upgrade again) records into the store
+// without touching user_version or maintenance_state, so its rows, and the
+// full-text entries it wrote for them, sit above the high-water mark. Such a
+// build may also delete the newest rows and reuse their rowids (the tables have
+// no AUTOINCREMENT): the mark therefore also names the id of the row it was set
+// on, and when that row is gone or differs every row is scanned again (0). A
+// store with no mark yet (completed by an earlier build of this change) is
+// scanned in full once. In the steady state this is one primary-key lookup and
+// one rowid range probe.
+func catchUpFrom(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (int64, error) {
+	v, ok, err := getState(ctx, q, stateHighWater)
+	if err != nil {
+		return -1, err
+	}
+	if !ok {
+		return 0, nil
+	}
+	rowStr, id, _ := strings.Cut(v, " ")
+	hw, err := strconv.ParseInt(rowStr, 10, 64)
+	if err != nil || hw < 0 {
+		return 0, nil
+	}
+	var cur sql.NullString
+	var above bool
+	if err := q.QueryRowContext(ctx, `SELECT (SELECT id FROM exchange_bodies WHERE rowid=?), EXISTS(SELECT 1 FROM exchange_bodies WHERE rowid>?)`, hw, hw).
+		Scan(&cur, &above); err != nil {
+		return -1, err
+	}
+	if hw > 0 && (!cur.Valid || cur.String != id) {
+		return 0, nil
+	}
+	if above {
+		return hw, nil
+	}
+	return -1, nil
+}
+
+// setHighWater records the newest exchange_bodies row as the high-water mark.
+// It is called when a pass completes and, once one has, when the store is
+// closed: while this build holds the store it is the only writer, and every
+// head it writes is already filtered, so every row up to the newest is clean.
+func (t *Traffic) setHighWater(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}) error {
+	var rowid int64
+	var id string
+	err := q.QueryRowContext(ctx, `SELECT rowid, id FROM exchange_bodies ORDER BY rowid DESC LIMIT 1`).Scan(&rowid, &id)
+	if errors.Is(err, sql.ErrNoRows) {
+		rowid, id = 0, ""
+	} else if err != nil {
+		return err
+	}
+	if err := setState(ctx, q, stateHighWater, strconv.FormatInt(rowid, 10)+" "+id); err != nil {
+		return err
+	}
+	t.highWaterSet.Store(true)
+	t.endCatchUp()
+	return nil
+}
+
+// endCatchUp clears the status flag startRemediation set for unseen rows.
+func (t *Traffic) endCatchUp() {
+	t.maintMu.Lock()
+	t.maintState.catchUp = false
+	t.maintMu.Unlock()
 }
 
 // physicalDone reports whether the physical cleanup has completed.
@@ -368,12 +494,11 @@ type headRow struct {
 	exRowID   sql.NullInt64
 }
 
-// remediateBodies rewrites every exchange_bodies row whose req_head still holds
+// remediateBodies rewrites every exchange_bodies row above rowid after whose req_head still holds
 // proxy authentication material (the evidence policy of httphead; other
 // hop-by-hop headers stay as evidence), and rebuilds its index entry. Rows are
 // walked by the body table's rowid; an UPDATE does not change it.
-func (t *Traffic) remediateBodies(ctx context.Context, conn *sql.Conn, stats *RemediationStats) error {
-	var after int64
+func (t *Traffic) remediateBodies(ctx context.Context, conn *sql.Conn, after int64, stats *RemediationStats) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
