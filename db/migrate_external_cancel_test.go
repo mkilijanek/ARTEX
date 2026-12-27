@@ -337,14 +337,15 @@ func interruptStart(t *testing.T, tmp *dbtest.Temp, admin *sql.DB, setName strin
 		if cmd.ProcessState.ExitCode() != -1 {
 			t.Fatalf("the child was not killed by the signal: exit %d\n%s", cmd.ProcessState.ExitCode(), out.String())
 		}
-		// PostgreSQL notices a vanished client only when it next reads from or writes to the socket (unless
-		// client_connection_check_interval is set, which the runner does not do). The orphaned backend therefore stays
-		// queued on the gate with its transaction open and the schema lock held, and a restart meanwhile waits on that
-		// lock. That is a delay, not a correctness problem: the transaction never commits. Record it, then let the
+		// PostgreSQL notices a vanished client when it next reads from or writes to the socket, or sooner when the
+		// session sets client_connection_check_interval (the runner sets it once #666 is in: the orphan then ends
+		// within about 0.1 s). Without it the orphaned backend stays queued on the gate with its transaction open and the
+		// schema lock held, and a restart meanwhile waits on that lock. Either way it is a delay, not a correctness
+		// problem: the transaction never commits. Record which case this run saw, assert nothing on it, then let the
 		// orphan run on.
 		killed := time.Now()
 		time.Sleep(500 * time.Millisecond)
-		t.Logf("sigkill: %dms after the kill the orphaned backend %d still holds the schema lock: %v",
+		t.Logf("sigkill: %dms after the kill, does the orphaned backend %d still hold the schema lock: %v",
 			time.Since(killed).Milliseconds(), pid, holdsSchemaLock(t, admin, pid))
 		release()
 		// With the gate gone the orphan finishes the statement, finds the client gone and rolls the transaction back.
