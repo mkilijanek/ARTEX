@@ -305,11 +305,14 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		if asmLegacyImportAtStart.Load() {
 			go s.asmImportLegacyHistory(s.ctx)
 		}
-		s.seedPythonInterpreter()     // custom script tool: detect the python interpreter at boot and store it (only when empty)
-		go newScheduler(s).Run(s.ctx) // P3 trigger scheduling (scheduled/finding/goal events), custom agents only
-		// Vulnerability IM push delivery engine. Sits beside the Scheduler but independent: push latency demands (3s)
-		// differ from the triggers' business cadence, and neither's failures drag the other down — a stuck push must not affect agent triggers.
-		go newNotifier(s).Run(s.ctx)
+		s.seedPythonInterpreter() // custom script tool: detect the python interpreter at boot and store it (only when empty)
+		// Both loops act on the rows of the whole database; the server test suite turns them off (timer_loops.go).
+		if timerLoopsAtStart.Load() {
+			go newScheduler(s).Run(s.ctx) // P3 trigger scheduling (scheduled/finding/goal events), custom agents only
+			// Vulnerability IM push delivery engine. Sits beside the Scheduler but independent: push latency demands (3s)
+			// differ from the triggers' business cadence, and neither's failures drag the other down — a stuck push must not affect agent triggers.
+			go newNotifier(s).Run(s.ctx)
+		}
 		// Inbound chat bridge (issue #9): an operator drives ARTEX from a chat app. Off until an administrator enables a
 		// bridge, and only allowlisted chats are served; long polling only, so no inbound port is opened.
 		s.chatBridges = newChatBridgeRunner(m.pg)
