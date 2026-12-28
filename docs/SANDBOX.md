@@ -196,10 +196,12 @@ task scope applied to the URL, every redirect hop and every connection.
   `docker rm -f artex-worker-retest-<id> artex-egress-retest-<id>`), then
   `rm -rf data/tasks/retest-<id>`. A delete with `delete_files: false` keeps all retest
   workspaces, like the task's own.
-- Known gap: archiving a task does not take its retests' workspaces into the archive
-  package, and does not remove them. They stay in `data/tasks/retest-<id>` after the
-  archive, also after the archive is deleted or restored, until they are removed by hand as
-  above (open owner question on #784). Their sandboxes are removed at the next start.
+- v0.9.0m limitation: ARTEX never deletes retest evidence on its own. Archiving a task does
+  not take its retests' workspaces into the archive package and does not remove them. They
+  stay in `data/tasks/retest-<id>` after the archive, also after the archive is deleted or
+  restored. Workspaces kept by a task delete (above) stay too. Both are removed only by hand,
+  as above. Their sandboxes are removed at the next start. Archive, retention, recovery and
+  removal of retest workspaces are tracked in #787 (after the release).
 - Workspace: `/workspace` of the retest's `Bash` is `data/tasks/retest-<id>`, and its file
   tools are confined to that directory. The task's workspace is not reachable from a retest,
   and the file tools still start in the conversation directory, so use absolute paths under
