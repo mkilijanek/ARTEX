@@ -149,6 +149,43 @@ All notable changes to this project are documented in this file. The format is b
   in `closed_ports`, with no certificate change to an empty value. ADR 0022 section 2.4 records this narrow TLS-only
   exception.
 
+### Security: the recording proxy listens on the container's loopback and is no longer published (Refs #657)
+
+- The traffic recording proxy has no authentication. The image started it with `-proxy :8788`, so it listened on
+  every interface of the `artex` container, and the Compose files published it on the host's `127.0.0.1:8788`. Local
+  users of the Docker host and containers on the Compose `default` and `runner-net` networks could use it as an open
+  forward proxy and MITM: egress from the ARTEX process (including the credential-free egress forwarder, and the
+  global egress proxy as its upstream with capture on), without target policy, writing unattributed exchanges into the
+  traffic store. Workers were not affected, and nothing was published on external host interfaces.
+- The image now starts it with `-proxy 127.0.0.1:8788` (the binary's default) and no longer `EXPOSE`s 8788.
+  `docker-compose.yml`, `example-deployment/docker-compose.yml` and `example-deployment/docker-compose.lan.yml` no
+  longer publish 8788. `docker-compose.bench.yml` (host networking, not buildable as shipped) documents that the proxy
+  must stay on loopback there.
+- Unchanged: the panel's own users of the proxy (WebFetch, the http tool, tool processes, the browser MCP server,
+  asset enrichment) run in the same container; the address they get is `http://127.0.0.1:8788` as before.
+- There is no supported non-loopback setting until proxy authentication exists (#656). New tests in `cmd/artex` pin
+  the loopback default, the image's `-proxy` and the absence of an 8788 publish in the shipped Compose files.
+- **Operator migration:** setting `HTTP_PROXY=http://127.0.0.1:8788` on the Docker host no longer works. Use the
+  traffic capture browser extension (authenticated `POST /api/traffic/ingest`) for manual capture, or run a one-off
+  request inside the container (`docker compose exec artex curl -x http://127.0.0.1:8788 ...`); see README.md,
+  "Traffic recording proxy". A local override that still publishes `127.0.0.1:8788:8788` starts but leads nowhere;
+  remove it. A custom `command:` with `-proxy :8788` restores the old exposure; change it to `-proxy 127.0.0.1:8788`.
+
+### Security: the recording-proxy checks recognise IPv4-mapped loopback (Closes #668)
+
+- A detection run refuses an LLM profile, and the detection validator refuses an egress proxy, when the proxy is
+  the traffic recording proxy. Both checks compared a fixed list of host spellings (`127.0.0.1`, `localhost`, `::1`,
+  `0.0.0.0`, `::`), so `http://[::ffff:127.0.0.1]:8788`, `[::ffff:7f00:1]`, `[::ffff:0.0.0.0]`, `127.0.0.2` or
+  `0:0:0:0:0:0:0:1` reached the recording proxy's listener and were accepted.
+- Both checks now use one helper (`localaddr`): every loopback address of IPv4, IPv6 and their IPv4-mapped forms,
+  the unspecified addresses, `localhost` in any case with or without a trailing dot, and the empty host are one
+  local host; an IPv6 zone is ignored. Non-local hosts are compared in canonical form (`::ffff:10.0.0.5` is
+  `10.0.0.5`), and a port as the number dialled (`08788` is `8788`). The server check also reads the profile proxy as
+  `net/url` does, as the LLM client does, and refuses when either reading matches.
+- The legacy `inet_aton` spellings (`127.1`, `0x7f000001`, `2130706433`) are host names, not addresses, as they are
+  to Go's dialer (the shipped build is `CGO_ENABLED=0`): they are not treated as loopback. The checks only ever
+  refuse more than before; nothing that was refused is accepted.
+
 ### Security: a host delete on Windows no longer selects a store directory through a path alias (Refs #558)
 
 - Host deletes map each host to a legacy directory under `<data>/traffic` and move it away:
@@ -333,6 +370,20 @@ All notable changes to this project are documented in this file. The format is b
 - Success now requires a finished exec with exit 0, read with a bounded inspect (the inspect used to run with no
   timeout while the task's lifecycle lock was held). Every other outcome force-removes the worker container, as the
   existing fail-closed fallback does. The workspace is kept.
+
+### Fixed: the first tool call after an `artex-runner` restart no longer fails with HTTP 409 (Refs #621)
+
+- `DockerBackend.Recover` adopts a task's worker container by label without looking at its state. After a host or
+  Docker restart that worker is stopped, and the next `ensureTask` recreated the proxy but never started the worker,
+  so Docker refused the exec (`container ... is not running`) until a second call. `ensureTask` now starts an adopted
+  worker, and removes and recreates it in the same call if it cannot be started.
+
+### Fixed: the skill snapshot root and the sandbox tests no longer depend on the umask (Refs #625)
+
+- `sandbox.ConfigureSkillSnapshot` now gives a snapshot root it creates the documented mode (0755 in the image, 0700
+  below the data directory) whatever the process umask is. An existing root keeps the mode the operator gave it.
+- Three `./sandbox` tests set their fixtures' modes explicitly. Under a umask such as 027 they used to fail falsely,
+  because they could not tell "unchanged" from "changed". `go test ./sandbox/` now passes with umask 022, 027 and 077.
 
 ### Changed: ASM candidates never produce `new_assets`; `assets.json` carries at most 20,000 candidates (Refs #386)
 

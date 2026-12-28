@@ -50,7 +50,7 @@ type Server struct {
 	sandboxMode   string
 
 	skillDir string // root directory for skill subdirectories
-	jwtKey   []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
+	jwtKey   []byte // HS256 signing key loaded from / generated into keyDir/jwt.key (config.BaseDir(), not dataDir)
 
 	// the provider config main read from the environment once, before the secrets were removed
 	envLLM   agent.Config

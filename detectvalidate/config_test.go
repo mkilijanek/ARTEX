@@ -58,6 +58,47 @@ func TestBuildRefusesTheRecordingProxy(t *testing.T) {
 	if v, err := (Config{Enabled: true, Creds: testCreds, EgressProxy: "http://proxy.internal:3128"}).Build(":8788"); err != nil || v == nil {
 		t.Errorf("other proxy: %v", err)
 	}
+	// #668: IPv4-mapped and other spellings of a local host are the recording proxy too.
+	for _, c := range []struct{ proxy, rec string }{
+		{"http://[::ffff:127.0.0.1]:8788", ":8788"},
+		{"http://[::ffff:127.0.0.1]:8788", "127.0.0.1:8788"},
+		{"http://[::ffff:7f00:1]:8788", "127.0.0.1:8788"},
+		{"http://[::ffff:0.0.0.0]:8788", ":8788"},
+		{"http://[0:0:0:0:0:0:0:1]:8788", "localhost:8788"},
+		{"http://127.0.0.2:8788", "127.0.0.1:8788"},
+		{"http://LOCALHOST.:8788", "[::1]:8788"},
+		{"http://127.0.0.1:08788", "127.0.0.1:8788"},
+		{"http://[::ffff:10.0.0.5]:8788", "10.0.0.5:8788"},
+	} {
+		if _, err := (Config{Enabled: true, Creds: testCreds, EgressProxy: c.proxy}).Build(c.rec); err == nil || !strings.Contains(err.Error(), "recording proxy") {
+			t.Errorf("%s accepted as detection proxy with the recording proxy on %s: %v", c.proxy, c.rec, err)
+		}
+	}
+}
+
+func TestIsRecordingProxy(t *testing.T) {
+	for _, c := range []struct {
+		proxy, rec string
+		want       bool
+	}{
+		{"http://[::ffff:127.0.0.1]:8788", "127.0.0.1:8788", true},
+		{"socks5://[::ffff:7f00:1]:8788", ":8788", true},
+		{"http://[::ffff:0.0.0.0]:8788", "[::1]:8788", true},
+		{"http://[::1%25lo]:8788", "127.0.0.1:8788", true},
+		{"http://[::ffff:10.0.0.5]:8788", "10.0.0.5:8788", true},
+		{"http://[::ffff:127.0.0.1]:3128", "127.0.0.1:8788", false},
+		{"http://[::ffff:8.8.8.8]:8788", "127.0.0.1:8788", false},
+		{"http://[fe80::1%25lo]:8788", "127.0.0.1:8788", false},
+		{"http://127.1:8788", "127.0.0.1:8788", false},
+		{"http://0x7f000001:8788", "127.0.0.1:8788", false},
+		{"http://2130706433:8788", "127.0.0.1:8788", false},
+		{"http://proxy.corp:8788", "127.0.0.1:8788", false},
+		{"http://localhost:8788", "", false},
+	} {
+		if got := isRecordingProxy(c.proxy, c.rec); got != c.want {
+			t.Errorf("isRecordingProxy(%q, %q) = %v, want %v", c.proxy, c.rec, got, c.want)
+		}
+	}
 }
 
 func TestCredentialsFile(t *testing.T) {

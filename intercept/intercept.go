@@ -510,9 +510,9 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 	configJSON, _ := json.Marshal(cfg)
 	out.ConfigDigest = digestInput(configJSON)
 	if out.Message == "" {
-		out.Message = "[model] " + judgeActionLabel(out.Action)
-	} else if !strings.HasPrefix(out.Message, "[model]") {
-		out.Message = "[model] " + out.Message
+		out.Message = db.ModelReasonPrefix + " " + judgeActionLabel(out.Action)
+	} else if !strings.HasPrefix(out.Message, db.ModelReasonPrefix) {
+		out.Message = db.ModelReasonPrefix + " " + out.Message
 	}
 	if out.Action == "ask" {
 		out.TimeoutEnabled = true

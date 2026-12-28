@@ -37,7 +37,7 @@ type InterceptPending struct {
 	ToolInput      json.RawMessage `json:"tool_input"`
 	Status         string          `json:"status"`
 	DecisionSource string          `json:"decision_source"`
-	Reason         string          `json:"reason"` // rule message or model decision reason (prefixed with [Model])
+	Reason         string          `json:"reason"` // rule message or model decision reason (prefixed with ModelReasonPrefix)
 	DecidedAt      *time.Time      `json:"decided_at"`
 	CreatedAt      time.Time       `json:"created_at"`
 	// Redacted is set by the API, never stored: the content of the item was withheld from the caller (an analyst
@@ -228,10 +228,21 @@ func scanInterceptApprovalRow(rows interface{ Scan(...any) error }, r *Intercept
 	)
 }
 
-// Keep legacy rows without decision_source consistent with their displayed source.
-const approvalDecisionSource = `COALESCE(NULLIF(ip.decision_source,''), CASE
+// ModelReasonPrefix starts the reason of every decision of the intercept model judge (intercept.Interceptor).
+// Classification matches it case-insensitively: rows written before #768 were stored as 'unknown' because the
+// writer used "[model]" while the classifier looked for "[Model]".
+const ModelReasonPrefix = "[model]"
+
+// approvalDecisionSource is the source of a row as listed and as filtered (the filter's WHERE uses this same
+// expression). A stored source wins, except a stored 'unknown' of a row without a rule whose reason starts with
+// ModelReasonPrefix: that is a model decision misfiled before #768, and it reads as 'model' without a data
+// rewrite. Legacy rows without decision_source are classified the same way. ILIKE: '[' is not special in LIKE.
+const approvalDecisionSource = `(CASE
+ WHEN NULLIF(ip.decision_source,'') IS NOT NULL
+  AND NOT (ip.decision_source='unknown' AND ip.rule_id IS NULL AND ip.reason ILIKE '` + ModelReasonPrefix + `%')
+  THEN ip.decision_source
  WHEN ip.rule_id IS NOT NULL THEN 'rule'
- WHEN ip.reason LIKE '[Model]%' THEN 'model' ELSE 'unknown' END)`
+ WHEN ip.reason ILIKE '` + ModelReasonPrefix + `%' THEN 'model' ELSE 'unknown' END)`
 
 const approvalRowColumns = `ip.id, ip.rule_id, ip.conversation_id, ip.task_id, ip.agent_name,
        ip.tool_name, ip.tool_input, ip.status, ip.reason, ip.decided_at, ip.created_at, ` + approvalDecisionSource + `,
@@ -251,10 +262,15 @@ func interceptSource(ruleID int64, reason string) string {
 	if ruleID != 0 {
 		return "rule"
 	}
-	if strings.HasPrefix(reason, "[Model]") {
+	if IsModelReason(reason) {
 		return "model"
 	}
 	return "unknown"
+}
+
+// IsModelReason reports whether reason starts with ModelReasonPrefix, in any letter case.
+func IsModelReason(reason string) bool {
+	return len(reason) >= len(ModelReasonPrefix) && strings.EqualFold(reason[:len(ModelReasonPrefix)], ModelReasonPrefix)
 }
 
 func firstAudit(audits []*InterceptAudit) any {
