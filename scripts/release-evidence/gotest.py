@@ -12,7 +12,8 @@ Stdlib only. Two subcommands:
   verdict JSON [--expect A,B] [--want-count N] [--allow-skip-file F] [--allow-skip A,B] [--deny-skip A,B]
       Reads one `go test -json` stream. Exit 0 only if: the package passed; no top-level test failed; there is
       no DATA RACE and no timeout panic; every --expect test ran and PASSED (a SKIP or a missing test fails);
-      every SKIP is in the allow list and not in the deny list; and, with --want-count, exactly N top-level
+      every SKIP is in the allow list and not in the deny list; no subtest of an --expect test skipped unless it
+      is in --allow-subtest-skip; and, with --want-count, exactly N top-level
       tests ran. Prints a Markdown table of the top-level tests and the reasons for any failure.
 """
 import argparse
@@ -72,7 +73,7 @@ def split(v):
 
 
 def cmd_verdict(a):
-    res, outs, pkg, raced, timed_out = {}, {}, "none", False, False
+    res, sub_skips, outs, pkg, raced, timed_out = {}, [], {}, "none", False, False
     with open(a.json, encoding="utf-8", errors="replace") as f:
         for line in f:
             try:
@@ -91,6 +92,8 @@ def cmd_verdict(a):
                     pkg = act
                 elif "/" not in t:
                     res[t] = act
+                elif act == "skip":
+                    sub_skips.append(t)
     allow = split(a.allow_skip)
     if a.allow_skip_file:
         with open(a.allow_skip_file, encoding="utf-8") as f:
@@ -109,6 +112,10 @@ def cmd_verdict(a):
             why.append(f"{t} FAILED")
         if r == "skip" and (t in deny or (t not in allow and t not in expect)):
             why.append(f"{t} SKIPPED (not an accepted skip)")
+    allow_sub = split(a.allow_subtest_skip)
+    for t in sorted(set(sub_skips)):
+        if t.split("/", 1)[0] in expect and t not in allow_sub:
+            why.append(f"subtest {t} of a required test SKIPPED (not an accepted subtest skip)")
     for t in sorted(expect):
         if t not in res:
             why.append(f"{t} did not run (missing at this SHA or not selected)")
@@ -148,6 +155,7 @@ def main():
     v.add_argument("--allow-skip")
     v.add_argument("--allow-skip-file")
     v.add_argument("--deny-skip")
+    v.add_argument("--allow-subtest-skip", help="Parent/sub names whose SKIP under a required test is accepted (none today)")
     a = p.parse_args()
     return cmd_partitions(a) if a.cmd == "partitions" else cmd_verdict(a)
 

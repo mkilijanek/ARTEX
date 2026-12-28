@@ -278,9 +278,16 @@ func TestDockerWorkerHardeningLive(t *testing.T) {
 		}
 	}
 	taskDir := b.hostTaskDir(ctx, task)
+	// Every mount: no volume (named or anonymous) at all, and no source other than the task
+	// directory. The only exception is a tmpfs at a path the spec declares (should the daemon
+	// list HostConfig.Tmpfs entries among Mounts); it has no host source.
 	for _, m := range info.Mounts {
-		if m.Type == "bind" && m.Source != taskDir {
-			t.Errorf("the worker bind-mounts %s at %s (only %s is allowed)", m.Source, m.Destination, taskDir)
+		switch {
+		case m.Type == "volume":
+			t.Errorf("the worker has a volume mount %+v", m)
+		case m.Type == "tmpfs" && m.Source == "" && want.Tmpfs[m.Destination] != "":
+		case m.Source != taskDir:
+			t.Errorf("the worker mounts %s (%s) at %s; only %s is allowed", m.Source, m.Type, m.Destination, taskDir)
 		}
 		if strings.Contains(m.Source, "docker.sock") || strings.Contains(m.Destination, "docker.sock") {
 			t.Errorf("the worker mounts the Docker socket: %+v", m)
