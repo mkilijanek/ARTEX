@@ -615,7 +615,21 @@ func TestBudgetSeedFenceCountsEachCallOnce(t *testing.T) {
 	}
 	// The seed read the rows of c1 and c2 (hooked, then inserted before its snapshot). c3 was hooked but
 	// its insert landed after the snapshot, c4 was hooked after the fence was asked for.
+	//
+	// That story holds only if c2 and c3 were reported before the seed asked for the fence (the contract of
+	// db.TaskBudgetSeedFenced: hooked runs after the aggregates were read). The seed starts in its own
+	// goroutine on the first report (c1), so the seed below asks for the fence only once the test has
+	// reported c3 (#765), and the test makes the seed start before c2 every time: the interleaving that
+	// flaked is now the one that always runs. The wait ends with the seed's own deadline (budgetSeedTimeout).
+	started, recorded := make(chan struct{}), make(chan struct{})
+	var startOnce sync.Once
 	e.budget.loadSeed = func(ctx context.Context, _ string, hooked func() []db.UsageKey) (db.BudgetSeed, error) {
+		startOnce.Do(func() { close(started) })
+		select {
+		case <-recorded:
+		case <-ctx.Done():
+			return db.BudgetSeed{}, ctx.Err()
+		}
 		keys := hooked()
 		slices.SortFunc(keys, func(a, b db.UsageKey) int {
 			return strings.Compare(a.CallID+strconv.Itoa(a.Attempt), b.CallID+strconv.Itoa(b.Attempt))
@@ -630,9 +644,16 @@ func TestBudgetSeedFenceCountsEachCallOnce(t *testing.T) {
 		}, nil
 	}
 	e.budget.loadPrices = func(context.Context) (map[string]budget.Prices, error) { return nil, nil }
-	e.budgetOnUsage(row("c1", 0))
+	e.budgetOnUsage(row("c1", 0)) // creates the ledger and starts the seed
+	select {
+	case <-started: // the seed runs before c2 and c3 are reported
+	case <-time.After(budgetSeedTimeout):
+		t.Fatal("the seed did not start")
+	}
 	e.budgetOnUsage(row("c2", 1))
 	e.budgetOnUsage(row("c3", 0))
+	// c1 to c3 are hooked: the seed may ask for the fence.
+	close(recorded)
 	e.budgetOnUsage(usageRow("1", 0, 100, 10)) // no call id: cannot be fenced, counted live
 	snap, ok := e.BudgetSnapshot("1")
 	if !ok || snap.RehydrateError {
