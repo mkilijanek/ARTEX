@@ -177,9 +177,14 @@ func TestASMTaskViewListsPersistedFindingsWithoutGraph(t *testing.T) {
 		if d.ID != "f"+d.FindingID {
 			t.Errorf("id = %q, want f%s", d.ID, d.FindingID)
 		}
-		if d.TaskID != strconv.FormatInt(tid, 10) || d.Name != g.Name || d.VulnClass != g.VulnClass || d.Severity != g.Severity ||
-			d.Status != g.Status || d.Summary != g.Summary || d.Evidence != g.Evidence || d.TS != g.TS {
-			t.Errorf("task view row differs from the global row:\n task   %+v\n global %+v", d, g)
+		// The whole row is the global page's (same projection, redaction and detection summary), but for the task
+		// view's own id; the global row's id is the finding id. Compared as JSON, field by field.
+		dc, gc := d, g
+		dc.ID, gc.ID = "", ""
+		dj, _ := json.Marshal(dc)
+		gj, _ := json.Marshal(gc)
+		if d.TaskID != strconv.FormatInt(tid, 10) || string(dj) != string(gj) {
+			t.Errorf("task view row differs from the global row:\n task   %s\n global %s", dj, gj)
 		}
 		if !strings.HasPrefix(d.VulnClass, "asm_") || d.Inherited {
 			t.Errorf("source attribution: class %q inherited %v", d.VulnClass, d.Inherited)
