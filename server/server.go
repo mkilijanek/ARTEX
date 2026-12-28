@@ -2255,6 +2255,12 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 	}
 	assets := s.resolveAssetIDs(aidSet)
 	out := findingDTOsForTask(t, f, meta, assets)
+	nodeless, err := s.nodelessFindingDTOs(r.Context(), tid)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	out = append(out, nodeless...)
 
 	// Related-task findings are a live, read-only view. Provenance metadata lets
 	// the task UI suppress mutation affordances while retaining stable ids.
@@ -2288,9 +2294,37 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 			sourceMeta,
 			s.resolveAssetIDs(sourceAssetIDs),
 		)...)
+		nodeless, listErr := s.nodelessFindingDTOs(r.Context(), source.Task.TaskID)
+		if listErr != nil {
+			writeErr(w, 500, listErr.Error())
+			return
+		}
+		for i := range nodeless {
+			nodeless[i].SourceTaskID = i64s(source.Task.TaskID)
+			nodeless[i].Inherited = true
+		}
+		out = append(out, nodeless...)
 	}
 	s.attachDetectionSummaries(r.Context(), out)
 	writeJSON(w, 200, out)
+}
+
+// nodelessFindingDTOs lists a task's findings stored without a graph node (ASM runs), which the node-based part of the
+// per-task list cannot see. In that list ID is a node id, so these get "f<finding id>" to keep the two from colliding;
+// FindingID is the real id, as everywhere else.
+func (s *Server) nodelessFindingDTOs(ctx context.Context, taskID int64) ([]FindingDTO, error) {
+	fs, err := s.m.pg.ListTaskFindingsWithoutNode(ctx, taskID, 200)
+	if err != nil {
+		return nil, err
+	}
+	assets := s.resolveFindingAssets(fs)
+	out := make([]FindingDTO, 0, len(fs))
+	for _, f := range fs {
+		d := findingFromDB(f, assets)
+		d.ID = "f" + d.FindingID
+		out = append(out, d)
+	}
+	return out, nil
 }
 
 // normFilter maps the frontend's "all" sentinel (and empty) to "" so the DB layer

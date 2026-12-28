@@ -176,6 +176,26 @@ func (d *DB) ListFindings(limit int) ([]*DBFinding, error) {
 	return scanFindings(rows)
 }
 
+// ListTaskFindingsWithoutNode returns a task's findings that have no exploration node, newest first. ASM runs write
+// theirs this way on purpose, so a list built from the graph alone never shows them.
+func (d *DB) ListTaskFindingsWithoutNode(ctx context.Context, taskID int64, limit int) ([]*DBFinding, error) {
+	if taskID <= 0 {
+		return nil, nil
+	}
+	rows, err := d.QueryContext(ctx, `
+		SELECT `+findingSelectCols+`
+		FROM findings f
+		LEFT JOIN tasks t ON f.task_id = t.id
+		WHERE f.task_id = $1 AND f.node_id IS NULL
+		ORDER BY f.created_at DESC, f.id DESC
+		LIMIT $2`, taskID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanFindings(rows)
+}
+
 // FindingFilter narrows a paginated findings query. Empty-string fields mean "no
 // filter on that column". Sort is "severity" (severity desc, then newest) or
 // anything else (newest first).
