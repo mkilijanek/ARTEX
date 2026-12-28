@@ -1655,3 +1655,47 @@ func TestBudgetObserveChangesNoOutcome(t *testing.T) {
 		t.Fatalf("ledgers: unlimited %d, limited %d, off %d", eFree.budgetLedgerCount(), eLimited.budgetLedgerCount(), eOff.budgetLedgerCount())
 	}
 }
+
+// #756: a caller that found the prices stale, and reaches the shared read only after another caller's read has
+// ended, must not read again within the same TTL window. The hook pauses the first caller between its freshness
+// check and joining the read, while a second caller reads and finishes.
+func TestBudgetPriceReadAfterAFinishedReadWithinTheTTLDoesNotReadAgain(t *testing.T) {
+	e, _ := newBudgetUnitEngine(budgetEnv{})
+	var reads atomic.Int32
+	e.budget.loadPrices = func(context.Context) (map[string]budget.Prices, error) {
+		reads.Add(1)
+		return map[string]budget.Prices{"p": {Input: 2, Output: 4}}, nil
+	}
+	paused, resume := make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	e.budget.afterPriceCheck = func() {
+		if first.CompareAndSwap(false, true) {
+			close(paused)
+			<-resume
+		}
+	}
+	type result struct {
+		prices map[string]budget.Prices
+		err    error
+	}
+	resA := make(chan result, 1)
+	go func() {
+		p, _, err := e.budgetPrices(context.Background())
+		resA <- result{p, err}
+	}()
+	<-paused // A found the prices stale and has not joined a read yet
+	if p, _, err := e.budgetPrices(context.Background()); err != nil || p["p"].Input != 2 {
+		t.Fatalf("second caller: prices=%v err=%v", p, err)
+	}
+	if n := reads.Load(); n != 1 {
+		t.Fatalf("the second caller read the prices %d times, want 1", n)
+	}
+	close(resume)
+	a := <-resA
+	if a.err != nil || a.prices["p"].Input != 2 {
+		t.Fatalf("first caller: prices=%v err=%v", a.prices, a.err)
+	}
+	if n := reads.Load(); n != 1 {
+		t.Fatalf("two callers within one TTL window read the prices %d times, want 1", n)
+	}
+}
