@@ -260,6 +260,11 @@ func TestBudgetAPICancelledRequestStopsTheSeed(t *testing.T) {
 	f := newBudgetPGFixture(t)
 	task := f.newTask()
 	s, token := budgetAPIServer(t, f)
+	// New restores the task and starts its ledger's seed on a goroutine that reads budget.loadSeed. Let
+	// that seed finish before the swap below: otherwise it can read the test's seed (a data race on the
+	// field), run it with its own 2 s timeout instead of the request's context, and end with "deadline
+	// exceeded" (#765).
+	s.engine.budgetSettle()
 	s.engine.budgetEvict(task.ID) // no ledger: the answer is a one-shot snapshot
 	t.Cleanup(func() { s.engine.budget.loadSeed = nil })
 	started, seedEnded := make(chan struct{}), make(chan error, 1)
