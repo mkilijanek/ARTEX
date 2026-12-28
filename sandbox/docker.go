@@ -622,7 +622,28 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 
 // Exec runs req.Argv directly inside the task's worker container via /usr/local/bin/artex-exec-wrap
 // (zero shell interpolation, isolated process group, SIGTERM -> 5s -> SIGKILL on timeout).
+//
+// The worker is shared by all intents of a task, and a cancelled exec removes it. An exec that hits the removed worker
+// before its command started is retried once on a new one; a command that ran never is.
 func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest) (ExecResponse, error) {
+	resp, err := b.execOnce(ctx, taskID, req)
+	if ctx.Err() == nil && execNeverStarted(resp, err) {
+		time.Sleep(750 * time.Millisecond) // the removal may still be running
+		return b.execOnce(ctx, taskID, req)
+	}
+	return resp, err
+}
+
+func execNeverStarted(resp ExecResponse, err error) bool {
+	if err != nil {
+		return errors.Is(err, ErrNotFound) || strings.Contains(err.Error(), "create exec: HTTP 404") || strings.Contains(err.Error(), "create exec: HTTP 409")
+	}
+	out := strings.TrimSpace(resp.Stdout + resp.Stderr)
+	return resp.ExitCode >= 126 && resp.ExitCode <= 128 && strings.HasPrefix(out, "OCI runtime exec failed") &&
+		(strings.Contains(out, "stopped container") || strings.Contains(out, "is not running"))
+}
+
+func (b *DockerBackend) execOnce(ctx context.Context, taskID string, req ExecRequest) (ExecResponse, error) {
 	start := time.Now()
 	tc, err := b.ensureTask(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs)
 	if err != nil {
