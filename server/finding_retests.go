@@ -240,6 +240,24 @@ func (s *Server) seedFindingRetester() error {
 	return tx.Commit()
 }
 
+// withFindingSandbox runs a retest in the sandbox of the task that filed the finding: same worker, egress scope and
+// proxy as the original test. Conversations carry no task context of their own, so without this every Bash and
+// WebFetch call of a retest is refused. A finding without a task leaves ctx unchanged and those tools stay refused.
+func (s *Server) withFindingSandbox(ctx context.Context, findingID int64) context.Context {
+	if s.engine == nil {
+		return ctx
+	}
+	f, err := s.m.pg.GetFinding(findingID)
+	if err != nil {
+		log.Printf("[retest] sandbox for finding %d: %v", findingID, err)
+		return ctx
+	}
+	if f == nil || f.TaskID == nil || *f.TaskID <= 0 {
+		return ctx
+	}
+	return s.engine.withTaskSandbox(ctx, strconv.FormatInt(*f.TaskID, 10))
+}
+
 func (s *Server) finishRetest(id int64, status, reason string) {
 	if err := s.m.pg.FinishFindingRetest(id, status, reason); err != nil {
 		// Surface failure to the conversation runner rather than inventing a result.
