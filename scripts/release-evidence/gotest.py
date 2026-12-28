@@ -155,6 +155,9 @@ def cmd_verdict(a):
 # from an assertion of a selected test but from the build, a crash, a timeout or the environment.
 BUILD_MARKERS = ("[build failed]", "[setup failed]")
 TIMEOUT_MARKER = "panic: test timed out"
+# The race detector's reports: a run with one is INVALID (never a kill), and a baseline with one is a failed
+# baseline, even when a _test.go: line is present (owner rule: only an assertion failure is a kill).
+RACE_MARKERS = ("WARNING: DATA RACE", "race detected during execution of test")
 # Go prints these at the start of a line when the test binary itself dies.
 PANIC_PREFIXES = ("panic: ", "fatal error: ", "SIGSEGV", "SIGBUS", "signal: killed")
 
@@ -164,7 +167,7 @@ def classify_run(path):
 
     kind is one of PASS (package pass, at least one test ran, none failed), ASSERTION_FAIL (at least one top-level
     or sub test failed with an assertion line from a _test.go file, and no build/timeout/panic marker), or an
-    INVALID reason: BUILD, TIMEOUT, PANIC, NO_TESTS, PACKAGE_FAIL_WITHOUT_TEST_FAIL, FAIL_WITHOUT_ASSERTION,
+    INVALID reason: BUILD, TIMEOUT, RACE, PANIC, NO_TESTS, PACKAGE_FAIL_WITHOUT_TEST_FAIL, FAIL_WITHOUT_ASSERTION,
     NO_RESULT."""
     pkg, tests, failed, assertion, outs, events = None, set(), [], set(), [], 0
     with open(path, encoding="utf-8", errors="replace") as f:
@@ -196,6 +199,8 @@ def classify_run(path):
         return "BUILD", "build or setup failed", failed
     if TIMEOUT_MARKER in text:
         return "TIMEOUT", "the test binary hit -timeout", failed
+    if any(m in text for m in RACE_MARKERS):
+        return "RACE", "the race detector reported a data race", failed
     if any(l.startswith(PANIC_PREFIXES) for l in lines):
         return "PANIC", "a panic or crash of the test binary", failed
     if pkg is None:
@@ -229,7 +234,7 @@ def cmd_mutant(a):
     return 0 if result in ("KILLED", "BASELINE_PASS") else 1
 
 
-GATES = ("b19-live", "race-sandbox", "race-server-plan", "race-server", "mutations")
+GATES = ("selftest", "b19-live", "race-sandbox", "race-server-plan", "race-server", "mutations")
 JOB_STATUS = {"success": "PASS", "failure": "FAIL", "cancelled": "NOT_RUN (cancelled)", "skipped": "NOT_RUN (not requested or skipped)"}
 
 

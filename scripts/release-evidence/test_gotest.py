@@ -55,6 +55,19 @@ class Mutant(Base):
         rc, r = self.result(p)
         self.assertTrue(rc == 1 and r.startswith("INVALID(PANIC"), r)
 
+    def test_race_is_invalid_even_with_a_test_line(self):
+        p = self.stream(out("TestK", "==================\n"), out("TestK", "WARNING: DATA RACE\n"),
+                        out("TestK", "    k_test.go:7: some t.Log line\n"),
+                        out("TestK", "    testing.go:1490: race detected during execution of test\n"),
+                        {"Action": "fail", "Test": "TestK"}, {"Action": "fail"})
+        rc, r = self.result(p)
+        self.assertTrue(rc == 1 and r.startswith("INVALID(RACE"), r)
+
+    def test_baseline_with_a_race_is_a_failed_baseline(self):
+        p = self.stream(out("TestK", "WARNING: DATA RACE\n"), {"Action": "pass", "Test": "TestK"}, {"Action": "pass"})
+        rc, r = self.result(p, "--baseline")
+        self.assertTrue(rc == 1 and "RACE" in r and not r.startswith("BASELINE_PASS"), r)
+
     def test_build_failure_is_invalid(self):
         p = self.stream({"ImportPath": "x/sandbox", "Action": "build-output", "Output": "docker.go:3:1: syntax error\n"},
                         {"ImportPath": "x/sandbox", "Action": "build-fail"},
@@ -123,6 +136,7 @@ class Record(Base):
         self.assertIn("| race-sandbox | PASS |", so)
         self.assertIn("| mutations | NOT_RUN", so)
         self.assertIn("| race-server | NOT_RUN", so)
+        self.assertIn("| selftest | NOT_RUN", so)
         self.assertIn("not published images", so)
         self.assertIn("attempt `2`", so)
 
