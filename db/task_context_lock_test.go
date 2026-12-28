@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -13,7 +14,13 @@ func TestTaskLLMProfileMutationsLockTaskBeforeProfile(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer d.Close()
+	// Closed by t.Cleanup, not defer: it is registered before the cleanups below that use d,
+	// so it runs after them (a deferred Close ran first and made them fail on a closed pool).
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("cleanup: close: %v", err)
+		}
+	})
 
 	suffix := time.Now().UnixNano()
 	first, err := d.SaveProfile(&LLMProfile{
@@ -38,9 +45,16 @@ func TestTaskLLMProfileMutationsLockTaskBeforeProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = d.DeleteTask(task.ID)
-		_ = d.DeleteProfile(first)
-		_ = d.DeleteProfile(second)
+		if err := d.DeleteTask(task.ID); err != nil {
+			t.Errorf("cleanup: DeleteTask: %v", err)
+		}
+		if err := d.DeleteProfile(first); err != nil {
+			t.Errorf("cleanup: DeleteProfile: %v", err)
+		}
+		// The test body deletes second itself; NotFound means it did.
+		if err := d.DeleteProfile(second); err != nil && !errors.Is(err, ErrLLMProfileNotFound) {
+			t.Errorf("cleanup: DeleteProfile: %v", err)
+		}
 	})
 
 	replaceDB, replacePID := openSingleConnectionTestDB(t, dsn)
@@ -323,7 +337,13 @@ func TestCreateConversationAndDeleteProfileDoNotDeadlock(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer d.Close()
+	// Closed by t.Cleanup, not defer: it is registered before the cleanups below that use d,
+	// so it runs after them (a deferred Close ran first and made them fail on a closed pool).
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("cleanup: close: %v", err)
+		}
+	})
 
 	suffix := time.Now().UnixNano()
 	profileID, err := d.SaveProfile(&LLMProfile{
@@ -334,8 +354,13 @@ func TestCreateConversationAndDeleteProfileDoNotDeadlock(t *testing.T) {
 	}
 	title := fmt.Sprintf("conversation create race %d", suffix)
 	t.Cleanup(func() {
-		_, _ = d.Exec(`DELETE FROM conversations WHERE title=$1`, title)
-		_ = d.DeleteProfile(profileID)
+		if _, err := d.Exec(`DELETE FROM conversations WHERE title=$1`, title); err != nil {
+			t.Errorf("cleanup: Exec: %v", err)
+		}
+		// The test body deletes the profile itself; NotFound means it did.
+		if err := d.DeleteProfile(profileID); err != nil && !errors.Is(err, ErrLLMProfileNotFound) {
+			t.Errorf("cleanup: DeleteProfile: %v", err)
+		}
 	})
 
 	profileBlocker, err := d.Begin()
@@ -403,7 +428,13 @@ func TestDeleteProfileRetriesReferenceCommittedAfterInitialScan(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer d.Close()
+	// Closed by t.Cleanup, not defer: it is registered before the cleanups below that use d,
+	// so it runs after them (a deferred Close ran first and made them fail on a closed pool).
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("cleanup: close: %v", err)
+		}
+	})
 
 	suffix := time.Now().UnixNano()
 	profileID, err := d.SaveProfile(&LLMProfile{
@@ -418,8 +449,13 @@ func TestDeleteProfileRetriesReferenceCommittedAfterInitialScan(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = d.DeleteTask(task.ID)
-		_ = d.DeleteProfile(profileID)
+		if err := d.DeleteTask(task.ID); err != nil {
+			t.Errorf("cleanup: DeleteTask: %v", err)
+		}
+		// The test body deletes the profile itself; NotFound means it did.
+		if err := d.DeleteProfile(profileID); err != nil && !errors.Is(err, ErrLLMProfileNotFound) {
+			t.Errorf("cleanup: DeleteProfile: %v", err)
+		}
 	})
 
 	// Keep the new reference uncommitted while deletion takes its initial
