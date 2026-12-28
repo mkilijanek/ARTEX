@@ -2361,6 +2361,10 @@ type taskFindingsPage struct {
 	NodelessTotal    int          `json:"nodeless_total"`
 	OwnNodelessTotal int          `json:"own_nodeless_total"`
 	NodesLimited     bool         `json:"nodes_limited"`
+	// NodelessVersion changes whenever the findings without a node of the task and its sources, or that set of tasks,
+	// change (db.CountTaskFindingsWithoutNode). Pages loaded under another version are not current: a client drops
+	// them and continues from the first page's cursor.
+	NodelessVersion string `json:"nodeless_version"`
 }
 
 // taskNodelessPage lists one page of the findings without a graph node (ASM runs) of the task and its direct sources,
@@ -2376,11 +2380,11 @@ func (s *Server) taskNodelessPage(ctx context.Context, taskID int64, sources []d
 	if err != nil {
 		return taskFindingsPage{}, err
 	}
-	counts, err := s.m.pg.CountTaskFindingsWithoutNode(ctx, ids)
+	counts, version, err := s.m.pg.CountTaskFindingsWithoutNode(ctx, ids)
 	if err != nil {
 		return taskFindingsPage{}, err
 	}
-	page := taskFindingsPage{Items: make([]FindingDTO, 0, len(fs)), OwnNodelessTotal: counts[taskID]}
+	page := taskFindingsPage{Items: make([]FindingDTO, 0, len(fs)), OwnNodelessTotal: counts[taskID], NodelessVersion: version}
 	for _, n := range counts {
 		page.NodelessTotal += n
 	}

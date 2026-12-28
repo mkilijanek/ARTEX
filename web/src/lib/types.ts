@@ -536,6 +536,7 @@ export interface TaskFindingsPage {
   nodeless_total: number; // findings without a node, the task's and its sources'
   own_nodeless_total: number; // findings without a node of the task itself
   nodes_limited: boolean; // a node findings list reached its cap of 200
+  nodeless_version: string; // changes when those findings or the source set change: older pages are then not current
 }
 
 // FindingsPage is the server-side paginated response of the findings list.

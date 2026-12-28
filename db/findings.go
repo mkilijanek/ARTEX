@@ -2,7 +2,9 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -242,26 +244,42 @@ func (d *DB) ListTaskFindingsWithoutNode(ctx context.Context, taskIDs []int64, a
 	return out, &NodelessFindingsCursor{CreatedAt: last.CreatedAt, ID: last.ID}, nil
 }
 
-// CountTaskFindingsWithoutNode counts, per task, the findings of the given tasks that have no exploration node.
-func (d *DB) CountTaskFindingsWithoutNode(ctx context.Context, taskIDs []int64) (map[int64]int, error) {
+// CountTaskFindingsWithoutNode counts, per task, the findings of the given tasks that have no exploration node, and
+// returns a version of that set: a digest of the task ids asked for and, per task, the count and the sum of a hash of
+// every row's listed columns (id, status, severity, name, class, summary, ticket, assignee, evidence and report versions,
+// assets). Any insert, delete, edit of those or change of the task set changes it (barring a hash collision), so a
+// client that paged with cursors can tell that pages it loaded earlier are no longer current. It reads the rows the
+// count reads; the sum needs no sort (about 9 ms against 1.6 ms for the bare count on 5000 rows of one task, #772).
+func (d *DB) CountTaskFindingsWithoutNode(ctx context.Context, taskIDs []int64) (map[int64]int, string, error) {
 	out := map[int64]int{}
 	if len(taskIDs) == 0 {
-		return out, nil
+		return out, "", nil
 	}
-	rows, err := d.QueryContext(ctx, `SELECT task_id, count(*) FROM findings WHERE task_id = ANY($1::bigint[]) AND node_id IS NULL GROUP BY task_id`, taskIDs)
+	rows, err := d.QueryContext(ctx, `SELECT f.task_id, count(*), sum(hashtextextended(concat_ws('|', f.id, f.status, f.severity, f.name, f.vulnclass,
+			f.summary, f.ticket_id, f.assignee_id, f.evidence_version, f.report_evidence_version, f.asset_ids), 0)::numeric)::text
+		FROM findings f WHERE f.task_id = ANY($1::bigint[]) AND f.node_id IS NULL GROUP BY f.task_id`, taskIDs)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer rows.Close()
+	digests := map[int64]string{}
 	for rows.Next() {
 		var id int64
 		var n int
-		if err := rows.Scan(&id, &n); err != nil {
-			return nil, err
+		var digest string
+		if err := rows.Scan(&id, &n, &digest); err != nil {
+			return nil, "", err
 		}
-		out[id] = n
+		out[id], digests[id] = n, digest
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, "", err
+	}
+	h := sha256.New()
+	for _, id := range taskIDs {
+		fmt.Fprintf(h, "%d:%d:%s;", id, out[id], digests[id])
+	}
+	return out, hex.EncodeToString(h.Sum(nil))[:16], nil
 }
 
 // FindingFilter narrows a paginated findings query. Empty-string fields mean "no

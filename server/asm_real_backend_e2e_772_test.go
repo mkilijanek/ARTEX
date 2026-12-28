@@ -24,6 +24,8 @@ type rbeTaskFindingsFixture struct {
 	Empty      int64 `json:"empty"`
 	Large      int64 `json:"large"`
 	LargeCount int   `json:"large_count"`
+	// Linked is a task (not an ASM run's) whose direct source is Task: it inherits Task's findings, read-only.
+	Linked int64 `json:"linked"`
 	// Findings maps each task but Large (as a string) to its findings: finding id -> title.
 	Findings map[string]map[string]string `json:"findings"`
 }
@@ -90,5 +92,18 @@ func rbeSeedTaskFindings(t *testing.T, ctx context.Context, s *Server,
 		large[i] = row{"exposed_rdp", fmt.Sprintf("rbe-g large %03d", i), "high"}
 	}
 	fx.Large = seed(large)
+	// Created as asmCreateTask does, keeping the manager's active task as it was.
+	s.m.mu.RLock()
+	prev := s.m.active
+	s.m.mu.RUnlock()
+	linked, err := s.m.CreateTaskWithOptions("rbe-g linked task", "reads the findings of an ASM task",
+		db.TaskCreateOptions{SourceTaskIDs: []int64{fx.Task}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.m.mu.Lock()
+	s.m.active = prev
+	s.m.mu.Unlock()
+	fx.Linked, _ = strconv.ParseInt(linked.ID, 10, 64)
 	return fx
 }

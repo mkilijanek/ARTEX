@@ -145,20 +145,22 @@ type LoadState =
   | { kind: "error"; message: string } // the first load failed: nothing to show
   | { kind: "ready" };
 
+// Older pages loaded with "Load older": their rows, the cursor after the last one, and the nodeless_version they were
+// read under. They count only while the latest first page has the same version (#772).
+type Older = { items: Finding[]; cursor: string | null; version: string };
+
+// FindingsTab is mounted per task (key={taskId} in the detail page), so no response of another task can reach it.
 export function FindingsTab({ taskId }: { taskId: string }) {
-  // rows: every finding loaded in this view, by id. The 3 s refresh replaces the first page's rows; rows of older pages
-  // loaded with "Load older" stay (so a refresh never drops them) until the task changes.
-  const [rows, setRows] = React.useState<Map<string, Finding>>(new Map());
   const [state, setState] = React.useState<LoadState>({ kind: "loading" });
   const [stale, setStale] = React.useState<{ message: string; since: Date } | null>(null);
   const [first, setFirst] = React.useState<TaskFindingsPage | null>(null);
-  // olderCursor: the continuation after the last older page loaded; null until "Load older" was used.
-  const [olderCursor, setOlderCursor] = React.useState<string | null>(null);
-  const [olderLoaded, setOlderLoaded] = React.useState(false);
+  const [older, setOlder] = React.useState<Older | null>(null);
+  // Local status edits, applied over the loaded rows until the next answer carries them.
+  const [edits, setEdits] = React.useState<Record<string, FindingStatus>>({});
   const [loadingOlder, setLoadingOlder] = React.useState(false);
   const [olderError, setOlderError] = React.useState<string | null>(null);
   const [loadedAt, setLoadedAt] = React.useState<Date | null>(null);
-  const olderLoadedRef = React.useRef(false);
+  const mounted = React.useRef(true);
   const [sortPreference, setSortPreference] = useStoredSortPreference(
     FINDING_SORT_PREFERENCE_KEY,
     FINDING_SORT_FIELDS,
@@ -167,34 +169,27 @@ export function FindingsTab({ taskId }: { taskId: string }) {
   );
 
   React.useEffect(() => {
-    let active = true;
+    mounted.current = true;
     let ok = false;
-    setRows(new Map());
-    setState({ kind: "loading" });
-    setStale(null);
-    setFirst(null);
-    setOlderCursor(null);
-    setOlderLoaded(false);
-    setOlderError(null);
-    olderLoadedRef.current = false;
+    // sent: requests started; shown: the newest one whose answer was applied. An older answer never replaces a newer.
+    let sent = 0;
+    let shown = 0;
     const load = () => {
+      const n = ++sent;
       api
         .taskFindingsPage(taskId)
         .then((page) => {
-          if (!active) return;
+          if (!mounted.current || n < shown) return;
+          shown = n;
           ok = true;
           setFirst(page);
-          setRows((cur) => {
-            const next = olderLoadedRef.current ? new Map(cur) : new Map<string, Finding>();
-            for (const f of page.items) next.set(f.id, f);
-            return next;
-          });
+          setEdits({});
           setState({ kind: "ready" });
           setStale(null);
           setLoadedAt(new Date());
         })
         .catch((e) => {
-          if (!active) return;
+          if (!mounted.current) return;
           const message = (e as Error).message || "request failed";
           // Keep the last successful snapshot during transient refresh failures, and say that it is stale.
           if (ok) setStale((cur) => cur ?? { message, since: new Date() });
@@ -204,44 +199,48 @@ export function FindingsTab({ taskId }: { taskId: string }) {
     load();
     const t = setInterval(load, 3000);
     return () => {
-      active = false;
+      mounted.current = false;
       clearInterval(t);
     };
   }, [taskId]);
 
-  const nextCursor = olderLoaded ? olderCursor : (first?.next_cursor ?? null);
+  // Older pages read under another version are not current: they are dropped from view (and said so), and paging
+  // starts again from the first page's cursor, so no row is stale, repeated or skipped.
+  const olderValid = older && first && older.version === first.nodeless_version ? older : null;
+  const nextCursor = olderValid ? olderValid.cursor : (first?.next_cursor ?? null);
 
-  const loadOlder = React.useCallback(async () => {
-    if (!nextCursor || loadingOlder) return;
+  const loadOlder = async () => {
+    if (!nextCursor || !first || loadingOlder) return;
     setLoadingOlder(true);
     setOlderError(null);
     try {
       const page = await api.taskFindingsPage(taskId, nextCursor);
-      olderLoadedRef.current = true;
-      setRows((cur) => {
-        const next = new Map(cur);
-        for (const f of page.items) if (!next.has(f.id)) next.set(f.id, f);
-        return next;
+      if (!mounted.current) return;
+      if (page.nodeless_version !== first.nodeless_version) {
+        setOlderError("the findings changed meanwhile; try again");
+        return;
+      }
+      setOlder({
+        items: [...(olderValid?.items ?? []), ...page.items],
+        cursor: page.next_cursor ?? null,
+        version: page.nodeless_version,
       });
-      setOlderCursor(page.next_cursor ?? null);
-      setOlderLoaded(true);
     } catch (e) {
-      setOlderError((e as Error).message || "request failed");
+      if (mounted.current) setOlderError((e as Error).message || "request failed");
     } finally {
-      setLoadingOlder(false);
+      if (mounted.current) setLoadingOlder(false);
     }
-  }, [taskId, nextCursor, loadingOlder]);
+  };
+
+  const rows = new Map<string, Finding>();
+  for (const f of [...(first?.items ?? []), ...(olderValid?.items ?? [])]) {
+    if (!rows.has(f.id)) rows.set(f.id, edits[f.id] ? { ...f, status: edits[f.id] } : f);
+  }
 
   const onStatus = React.useCallback(async (f: Finding, next: FindingStatus) => {
     if (f.inherited || !f.finding_id || next === f.status) return;
+    const put = (status: FindingStatus) => setEdits((cur) => ({ ...cur, [f.id]: status }));
     const prev = f.status;
-    const put = (status: FindingStatus) =>
-      setRows((cur) => {
-        const m = new Map(cur);
-        const x = m.get(f.id);
-        if (x) m.set(f.id, { ...x, status });
-        return m;
-      });
     put(next);
     try {
       await api.setFindingStatus(f.finding_id, next);
@@ -292,6 +291,11 @@ export function FindingsTab({ taskId }: { taskId: string }) {
           >
             Refreshing the findings failed ({stale.message}). Showing the results loaded at{" "}
             {loadedAt ? loadedAt.toLocaleTimeString("zh-CN") : "an earlier time"}.
+          </p>
+        )}
+        {older && !olderValid && (
+          <p role="status" className="border-b px-4 py-2 text-xs text-muted-foreground">
+            The findings changed since older ones were loaded: showing the newest. Load the older findings again.
           </p>
         )}
         {state.kind === "ready" && first?.nodes_limited && (

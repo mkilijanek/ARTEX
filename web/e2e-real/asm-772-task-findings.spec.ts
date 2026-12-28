@@ -5,8 +5,9 @@ import { readFileSync } from "node:fs";
 // Real-backend evidence of #772 (with #775): the task detail of an ASM task (no graph) lists the findings its run wrote
 // to the findings table, the same rows the global Findings page lists for the task. The fixture is schedule g of
 // server/asm_real_backend_e2e_test.go (asm_real_backend_e2e_772_test.go): four finished runs, each with its own task,
-// holding two findings, one, none, and 205 (more than one page of the task view). Nothing here changes the server's
-// state; the error and stale states are produced by failing the browser's request, not the server.
+// holding two findings, one, none, and 205 (more than one page of the task view), and a task linked to the first. Only
+// the #783 edit test changes the server's state (one status, restored); the error and stale states are produced by
+// failing the browser's request, not the server.
 
 interface Fixture {
   schedule: number;
@@ -15,6 +16,7 @@ interface Fixture {
   empty: number;
   large: number;
   large_count: number;
+  linked: number;
   findings: Record<string, Record<string, string>>;
 }
 interface FindingRow {
@@ -22,6 +24,9 @@ interface FindingRow {
   finding_id?: string;
   task_id?: string;
   name: string;
+  status?: string;
+  inherited?: boolean;
+  source_task_id?: string;
 }
 interface TaskPage {
   items: FindingRow[];
@@ -29,6 +34,7 @@ interface TaskPage {
   nodeless_total: number;
   own_nodeless_total: number;
   nodes_limited: boolean;
+  nodeless_version: string;
 }
 
 const manifestPath = process.env.ARTEX_E2E_REAL_MANIFEST;
@@ -176,5 +182,97 @@ test("#772 a failed first load is an error, not an empty list; a failed refresh 
   await expect(page.getByText(title, { exact: true })).toBeVisible();
   await page.route(TASK_VIEW, (route) => route.fulfill(FAIL));
   await expect(page.getByText(/^Refreshing the findings failed/)).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText(title, { exact: true })).toBeVisible();
+});
+
+// allRows lists every row of a task through the paged view.
+async function allRows(request: APIRequestContext, task: number): Promise<FindingRow[]> {
+  const out: FindingRow[] = [];
+  let cursor = "";
+  for (let i = 0; i < 10; i++) {
+    const r = await request.get(
+      `/api/exploration/findings?task=${task}&paged=1${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
+      { headers: auth(M.admin_token) },
+    );
+    expect(r.status()).toBe(200);
+    const page = (await r.json()) as TaskPage;
+    out.push(...page.items);
+    if (!page.next_cursor) return out;
+    cursor = page.next_cursor;
+  }
+  throw new Error("the cursor does not end");
+}
+
+async function setStatus(request: APIRequestContext, id: string, status: string) {
+  const r = await request.patch(`/api/exploration/findings/${id}`, { headers: auth(M.admin_token), data: { status } });
+  expect(r.status(), `status ${status} of finding ${id}`).toBe(200);
+}
+
+test("#783 an older row edited after it was loaded: the older pages are dropped, not shown stale, and load again", async ({
+  page,
+  request,
+}) => {
+  const row = (await allRows(request, F.large)).find((r) => r.name === "rbe-g large 000");
+  if (!row?.finding_id || !row.status) throw new Error("fixture row rbe-g large 000 not found");
+  const id = row.finding_id;
+  const before = row.status;
+  const after = before === "confirmed" ? "in_progress" : "confirmed";
+  await openFindingsTab(page, F.large);
+  await page.getByRole("button", { name: "Load older findings" }).click();
+  await expect(page.getByText("rbe-g large 000", { exact: true })).toBeVisible();
+  try {
+    // A real change on the server (the fixture state is restored below): the next refresh carries a new version.
+    await setStatus(request, id, after);
+    await expect(page.getByText(/^The findings changed since older ones were loaded/)).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText("rbe-g large 000", { exact: true })).toHaveCount(0);
+    await expect(page.getByText(/^Limited: showing 200 of /)).toBeVisible();
+    await page.getByRole("button", { name: "Load older findings" }).click();
+    await expect(page.getByText("rbe-g large 000", { exact: true })).toBeVisible();
+    await expect(page.getByText(/^The findings changed/)).toHaveCount(0);
+    await expect(page.getByText(/^Limited:/)).toHaveCount(0);
+    expect((await allRows(request, F.large)).find((r) => r.finding_id === id)?.status).toBe(after);
+  } finally {
+    await setStatus(request, id, before);
+  }
+});
+
+test("#783 a linked task lists its source's findings read-only, with no status control", async ({ page, request }) => {
+  const want = F.findings[String(F.task)];
+  const view = await taskView(request, F.linked);
+  expect(ids(view)).toEqual(Object.keys(want).sort());
+  for (const r of view) {
+    expect(r.inherited).toBe(true);
+    expect(r.source_task_id).toBe(String(F.task));
+  }
+  await openFindingsTab(page, F.linked);
+  for (const title of Object.values(want)) await expect(page.getByText(title, { exact: true })).toBeVisible();
+  await expect(page.getByText(`Source #${F.task} · read-only`)).toHaveCount(Object.keys(want).length);
+  await expect(page.getByRole("tabpanel").getByRole("combobox")).toHaveCount(0);
+});
+
+test("#783 an older page of task A that answers after the view moved to task B is not shown in B", async ({ page }) => {
+  let release = () => {};
+  const gate = new Promise<void>((r) => {
+    release = r;
+  });
+  let held = 0;
+  await page.route(/paged=1&cursor=/, async (route) => {
+    held++;
+    await gate;
+    await route.continue();
+  });
+  await openFindingsTab(page, F.large);
+  await page.getByRole("button", { name: "Load older findings" }).click();
+  await expect.poll(() => held).toBe(1);
+  // In-app navigation to task B (the router follows the history API), while A's older page is still held.
+  await page.evaluate((id) => window.history.pushState(null, "", `${location.pathname}?id=${id}`), F.task);
+  await page.getByRole("tab", { name: "Findings" }).click();
+  const title = Object.values(F.findings[String(F.task)])[0];
+  await expect(page.getByText(title, { exact: true })).toBeVisible();
+  release();
+  await page.waitForTimeout(1500);
+  await expect(page.getByText(/^rbe-g large/)).toHaveCount(0);
+  await expect(page.getByText(/^Limited:/)).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Load older findings" })).toHaveCount(0);
   await expect(page.getByText(title, { exact: true })).toBeVisible();
 });

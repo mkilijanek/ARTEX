@@ -497,3 +497,131 @@ func TestASMTaskViewPagesPastTheFirst200(t *testing.T) {
 		t.Fatalf("bad cursor = %d, want 400", w.Code)
 	}
 }
+
+// asm772Page reads one page of the paged task view (cursor "" for the first page, limit 90).
+func asm772Page(t *testing.T, f *asmFixture, tid int64, cursor string) taskFindingsPage {
+	t.Helper()
+	path := "/api/exploration/findings?task=" + strconv.FormatInt(tid, 10) + "&paged=1&limit=90"
+	if cursor != "" {
+		path += "&cursor=" + url.QueryEscape(cursor)
+	}
+	w := f.request(http.MethodGet, path, "")
+	var page taskFindingsPage
+	if err := json.Unmarshal(w.Body.Bytes(), &page); w.Code != 200 || err != nil {
+		t.Fatalf("paged view %s = %d %v %s", path, w.Code, err, w.Body)
+	}
+	return page
+}
+
+// nodeless_version tells a client when pages it loaded earlier are no longer current (#783 review): it is stable while
+// nothing changes and changes on a status edit of an older row, on more than a page of new rows, on a deletion and when
+// a source is unlinked; a continuation read after a change carries the new version, so the client discards it instead
+// of appending it to pages of the old snapshot. Reads change no run or task state.
+func TestASMTaskViewVersionTracksChanges(t *testing.T) {
+	f := newASMFixture(t, "")
+	pg := f.s.m.pg
+	run, src := asm772Run(t, f, nil)
+	for i := 0; i < 250; i++ {
+		if _, err := pg.AddFinding(src, 0, "asm_exposed_rdp", fmt.Sprintf("old %03d", i), "high", "s", "e", "asm", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linked, err := f.s.m.CreateTaskWithOptions("#783 linked task", "reads its ASM source", db.TaskCreateOptions{SourceTaskIDs: []int64{src}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lid, _ := strconv.ParseInt(linked.ID, 10, 64)
+	t.Cleanup(func() { _ = pg.DeleteTask(lid) })
+
+	first := asm772Page(t, f, lid, "")
+	v0 := first.NodelessVersion
+	if v0 == "" || first.NextCursor == "" || first.NodelessTotal != 250 {
+		t.Fatalf("first page: version %q cursor %q total %d", v0, first.NextCursor, first.NodelessTotal)
+	}
+	if again := asm772Page(t, f, lid, ""); again.NodelessVersion != v0 {
+		t.Fatalf("version changed with nothing changed: %s -> %s", v0, again.NodelessVersion)
+	}
+	older := asm772Page(t, f, lid, first.NextCursor)
+	if older.NodelessVersion != v0 || len(older.Items) == 0 {
+		t.Fatalf("continuation of an unchanged snapshot: version %s (want %s), %d rows", older.NodelessVersion, v0, len(older.Items))
+	}
+	target := older.Items[0] // a row of an older page, inherited from the source
+
+	// A status edit of that row (on the source task, where it is not read-only) changes the version; undoing it
+	// restores it, since the version follows the content.
+	status := func(id, s string) {
+		t.Helper()
+		if w := f.request(http.MethodPatch, "/api/exploration/findings/"+id, `{"status":"`+s+`"}`); w.Code != 200 {
+			t.Fatalf("status %s of finding %s = %d %s", s, id, w.Code, w.Body)
+		}
+	}
+	status(target.FindingID, "confirmed")
+	if v := asm772Page(t, f, lid, "").NodelessVersion; v == v0 {
+		t.Fatal("a status edit of an older row did not change the version")
+	}
+	status(target.FindingID, target.Status)
+	if v := asm772Page(t, f, lid, "").NodelessVersion; v != v0 {
+		t.Fatalf("undoing the edit gives version %s, want %s", v, v0)
+	}
+
+	// More than a page of new rows between two reads: the version changes, and a continuation read with the old
+	// cursor carries the new version (the client discards it and pages again from the new first page, without a gap).
+	for i := 0; i < 210; i++ {
+		if _, err := pg.AddFinding(src, 0, "asm_exposed_rdp", fmt.Sprintf("new %03d", i), "high", "s", "e", "asm", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	grown := asm772Page(t, f, lid, "")
+	if grown.NodelessVersion == v0 || grown.NodelessTotal != 460 {
+		t.Fatalf("after 210 new rows: version %s (was %s), total %d", grown.NodelessVersion, v0, grown.NodelessTotal)
+	}
+	if late := asm772Page(t, f, lid, first.NextCursor); late.NodelessVersion != grown.NodelessVersion {
+		t.Fatalf("continuation with an old cursor carries version %s, want the current %s", late.NodelessVersion, grown.NodelessVersion)
+	}
+	// Paging the new snapshot from its first page reaches every row once.
+	seen := map[string]bool{}
+	for cursor, page := "", grown; ; {
+		for _, d := range page.Items {
+			if seen[d.ID] {
+				t.Fatalf("row %s twice", d.ID)
+			}
+			seen[d.ID] = true
+		}
+		if page.NextCursor == "" {
+			break
+		}
+		cursor = page.NextCursor
+		page = asm772Page(t, f, lid, cursor)
+		if page.NodelessVersion != grown.NodelessVersion {
+			t.Fatal("version changed while nothing changed")
+		}
+	}
+	if len(seen) != 460 {
+		t.Fatalf("paging the new snapshot reached %d rows, want 460", len(seen))
+	}
+
+	// A deletion changes the version and the total.
+	if w := f.request(http.MethodDelete, "/api/exploration/findings/"+target.FindingID, ""); w.Code/100 != 2 {
+		t.Fatalf("delete finding %s = %d %s", target.FindingID, w.Code, w.Body)
+	}
+	deleted := asm772Page(t, f, lid, "")
+	if deleted.NodelessVersion == grown.NodelessVersion || deleted.NodelessTotal != 459 {
+		t.Fatalf("after a deletion: version %s (was %s), total %d", deleted.NodelessVersion, grown.NodelessVersion, deleted.NodelessTotal)
+	}
+
+	// Unlinking the source: no inherited row is left, the totals drop to zero and the version changes.
+	if _, err := pg.Exec(`DELETE FROM task_relations WHERE task_id=$1`, lid); err != nil {
+		t.Fatal(err)
+	}
+	unlinked := asm772Page(t, f, lid, "")
+	if len(unlinked.Items) != 0 || unlinked.NodelessTotal != 0 || unlinked.NextCursor != "" || unlinked.NodelessVersion == deleted.NodelessVersion {
+		t.Fatalf("after unlinking the source: %d rows, total %d, cursor %q, version %s (was %s)",
+			len(unlinked.Items), unlinked.NodelessTotal, unlinked.NextCursor, unlinked.NodelessVersion, deleted.NodelessVersion)
+	}
+
+	// Reading changed neither the run nor the task.
+	cur, err := pg.GetASMRun(context.Background(), run.ID)
+	if err != nil || cur.Status != run.Status {
+		t.Fatalf("run %d status %v (%v), want %s", run.ID, cur, err, run.Status)
+	}
+}
