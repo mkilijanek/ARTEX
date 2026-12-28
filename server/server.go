@@ -4423,6 +4423,11 @@ func atoiDefault(s string, d int) int {
 // pause is then persisted (tasks.paused/paused_at) so it survives a restart exactly like a user pause (issue 188). Persisting takes
 // concMu and waits for the task operation barrier, so it runs off the calling worker goroutine.
 func (s *Server) onSandboxUnavailable(taskID string, err error) {
+	if _, perr := strconv.ParseInt(taskID, 10, 64); perr != nil {
+		// Not a task: a retest's own sandbox (retest-<id>, #774). Its call fails; no task is paused.
+		log.Printf("[sandbox] runner unavailable for %s (%v); the call is refused (no local fallback)", taskID, err)
+		return
+	}
 	log.Printf("[sandbox] runner unavailable for task %s (%v): pausing task (no local fallback)", taskID, err)
 	cause := agent.Causef(agent.AbortPausedRunnerUnavailable.Code, agent.AbortPausedRunnerUnavailable.Short, "%s: %v", agent.AbortPausedRunnerUnavailable.Text, err)
 	s.engine.Pause(taskID, cause)

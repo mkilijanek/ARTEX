@@ -58,6 +58,11 @@ type SandboxRunInfo struct {
 	// scope lists are then empty and every sandbox exec and panel-side fetch of
 	// the task is refused (fail closed), never run with an empty or open scope.
 	ScopeErr error
+	// Admit, when set, is asked before every sandbox exec and every panel-side
+	// fetch of this context, for work that outlives the check made when the
+	// context was built (a finding retest, #774). An error refuses the call (fail
+	// closed); release is called once the runner call is over.
+	Admit func(ctx context.Context) (release func(), err error)
 }
 
 type sandboxCtxKey struct{}
@@ -102,6 +107,13 @@ func ExecInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 	}
 	if info.ScopeErr != nil {
 		return sandbox.ExecResponse{}, fmt.Errorf("sandbox exec refused, egress scope unresolved: %w", info.ScopeErr)
+	}
+	if info.Admit != nil {
+		release, err := info.Admit(ctx)
+		if err != nil {
+			return sandbox.ExecResponse{}, fmt.Errorf("sandbox exec refused: %w", err)
+		}
+		defer release()
 	}
 	if ex.Runner == nil {
 		err := fmt.Errorf("%w: runner client is not configured", sandbox.ErrRunnerUnavailable)
@@ -202,12 +214,20 @@ func formatSandboxExecResult(resp sandbox.ExecResponse, tc *actool.ToolContext) 
 }
 
 // SandboxEgressPolicy builds the egress policy of the task whose sandbox metadata
-// ctx carries: its scope domains and CIDRs, nothing else. A task without scope, or
-// one whose scope does not parse, gets a policy that allows no host.
+// ctx carries: its scope domains and CIDRs, nothing else. A task without scope, one
+// whose scope does not parse, or a context its Admit refuses gets a policy that
+// allows no host.
 func SandboxEgressPolicy(ctx context.Context) *sandbox.EgressPolicy {
 	info, _ := SandboxRunInfoFromContext(ctx)
+	admitted := true
+	if info.Admit != nil {
+		release, err := info.Admit(ctx)
+		if admitted = err == nil; admitted {
+			release()
+		}
+	}
 	pol, err := sandbox.NewEgressPolicy(info.TaskID, info.ScopeDomains, info.ScopeCIDRs, nil)
-	if err != nil || info.ScopeErr != nil {
+	if err != nil || info.ScopeErr != nil || !admitted {
 		pol, _ = sandbox.NewEgressPolicy(info.TaskID, nil, nil, nil)
 	}
 	return pol

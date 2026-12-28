@@ -142,7 +142,7 @@ panel process instead of the task's container is routed, gated or refused:
 
 | Path | In `required` mode |
 |---|---|
-| `Bash`, command custom tools | run in the task's worker container; with no task context (chat, triggered runs, sub-agents) they fail, never run locally |
+| `Bash`, command custom tools | run in the task's worker container; with no task context (chat, triggered runs, sub-agents, follow-up turns of a finding retest) they fail, never run locally |
 | `WebFetch`, `http` custom tools | the task's egress policy applies to the URL, every redirect hop and every connection (pinned IP) |
 | `script` custom tools (Python) | refused: the interpreter would run on the panel |
 | stdio MCP servers, including the seeded Playwright `browser` MCP | refused: no browser tool in this mode (remote MCP transports work) |
@@ -151,6 +151,33 @@ panel process instead of the task's container is routed, gated or refused:
 If the runner is unreachable, new tasks are refused and running tasks are paused
 and their containers killed; there is no local fallback. Pausing or deleting a task
 kills its worker and egress proxy.
+
+### Finding retests
+
+The turn that executes a finding retest runs `Bash` in a sandbox of its own, runner key
+`retest-<retest id>`: its own worker, egress proxy and internal network, with the egress scope
+of the task that filed the finding. It never uses the task's worker, so stopping the retest,
+or a retest command that times out (both remove the retest's worker), does not end a command
+of the task. `WebFetch` is not run in the worker: it is the panel-side fetch with that same
+task scope applied to the URL, every redirect hop and every connection.
+
+- Every `Bash` call and every `WebFetch` connection of the retest is admitted again. It is
+  refused once the task is being deleted or deleted, once the finding no longer belongs to the
+  task, and once the task's scope changed or cannot be resolved since the retest started
+  (start a new retest then). Pausing the task does not stop a running retest.
+- When the turn ends (completed, failed or stopped) new calls are refused, calls already at
+  the runner are waited for, and the retest's worker, proxy and network are removed. If the
+  server stops during a retest, the runner keeps the idle `retest-<id>` containers until they
+  are removed by hand (`docker rm -f artex-worker-retest-<id> artex-egress-retest-<id>`).
+- Workspace: `/workspace` of the retest's `Bash` is `data/tasks/retest-<id>`, and its file
+  tools are confined to that directory. The task's workspace is not reachable from a retest,
+  and the file tools still start in the conversation directory, so use absolute paths under
+  the retest workspace. The directory is kept after the retest.
+- A finding with no task has no scope: its retest's `Bash` and `WebFetch` stay refused.
+- Follow-up messages on a finished retest conversation get no sandbox: their `Bash` is refused.
+- Tool isolation applies as to all automatic work: a retest has no initiator, so it holds
+  tools only while isolation is `enforced`, also when an administrator started it in the
+  trusted administrator LAB mode ([tool-isolation.md](tool-isolation.md#deployment-modes)).
 
 ## Egress scope
 
