@@ -615,7 +615,7 @@ func TestTaskDeleteRemovesItsRetestWorkspacesAndSandboxes(t *testing.T) {
 				_ = json.Unmarshal(rec.Body.Bytes(), &out)
 				return rec.Code, out
 			}
-			code, out := do("POST", "/api/tasks", map[string]string{"description": "retest delete", "goal": "Probe the lab target at http://127.0.0.1:9/v1 and stop."})
+			code, out := do("POST", "/api/tasks", map[string]string{"description": "retest delete", "goal": "Probe the lab target at http://127.0.0.1:9/v1 for unauthenticated data exposure; record one record as evidence and stop."})
 			if code != 201 {
 				t.Fatalf("create task: %d %v", code, out)
 			}
