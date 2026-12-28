@@ -185,7 +185,12 @@ task scope applied to the URL, every redirect hop and every connection.
   `docker rm -f artex-worker-retest-<id> artex-egress-retest-<id>` removes them.
 - Deleting a task with its files removes the sandboxes and the workspaces
   (`data/tasks/retest-<id>`) of its findings' retests together with the task's own
-  workspace (same staging and rollback).
+  workspace (same staging and rollback). The delete makes one removal attempt per retest
+  sandbox, bounded by the request and 10 seconds in all, and stops at the first failure,
+  so a hung runner does not stall it. The task is still deleted; the workspaces of the
+  retests whose sandbox may remain are kept, so the sweep at the next start finds and
+  removes those sandboxes (`[retest] remove sandbox retest-<id> of task <id>` is logged with
+  the `docker rm -f` command). Those workspaces are then left behind.
 - Known gap: archiving a task does not yet move its retests' workspaces into the archive
   package; they stay in `data/tasks/retest-<id>` after the archive (their sandboxes are
   removed at the next start).

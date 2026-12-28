@@ -153,6 +153,9 @@ type Server struct {
 	// concurrency reconcile). Nothing in production waits on it; a test that replaces s.ctx after New waits first.
 	startWG sync.WaitGroup
 	side    *sideQuestionState
+
+	// retestSweepDone is closed when the start-time sweep of retest sandboxes has returned.
+	retestSweepDone chan struct{}
 	// det is the detection engine (issue #94). It always exists; its workers run only with ARTEX_DETECTION=on.
 	det *detectionEngine
 }
@@ -200,7 +203,11 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		o(s)
 	}
 	s.engine.SetSandbox(s.sandboxClient, s.sandboxMode, dataDir)
-	go s.sweepRetestSandboxes(m.interruptedRetests)
+	s.retestSweepDone = make(chan struct{})
+	go func() {
+		defer close(s.retestSweepDone)
+		s.sweepRetestSandboxes(m.interruptedRetests)
+	}()
 	if s.sandboxMode != "" {
 		agent.SetSandboxExecutor(&agent.SandboxExecutor{
 			Mode:          s.sandboxMode,

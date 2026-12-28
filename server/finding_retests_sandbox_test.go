@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -427,7 +428,7 @@ func TestRetestOfAPausedOrDeletedTaskRecreatesNothing(t *testing.T) {
 // is found by its workspace, tasks/retest-<id>.
 func TestRetestSandboxSweepAtStart(t *testing.T) {
 	dataDir := t.TempDir()
-	for _, d := range []string{"retest-5", "retest-9", "42", "retest-x", "retest-07"} {
+	for _, d := range []string{"retest-5", "retest-9", "42", "retest-x", "retest-08"} {
 		if err := os.MkdirAll(filepath.Join(dataDir, "tasks", d), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -447,6 +448,36 @@ func TestRetestSandboxSweepAtStart(t *testing.T) {
 	s.sweepRetestSandboxes([]int64{7})
 	if len(off.deletes) != 0 {
 		t.Fatalf("sandbox off: deletes=%v", off.deletes)
+	}
+}
+
+// G2 review of #784: the start-time sweep leaves the sandbox of a pending or running retest
+// alone, even when the restart reported it interrupted and it has a workspace.
+func TestRetestSandboxSweepSparesActiveRetests(t *testing.T) {
+	s, fid := newRetestServer(t)
+	r, _, _, err := s.m.pg.CreateFindingRetest(context.Background(), fid, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = s.m.pg.Exec(`UPDATE finding_retests SET status='failed' WHERE id=$1`, r.ID) })
+	done := r.ID + 1000000 // a retest that is not active: no row
+	for _, id := range []int64{r.ID, done} {
+		if err := os.MkdirAll(filepath.Join(s.m.dir, "tasks", retestSandboxKey(id)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, status := range []string{"pending", "running"} {
+		t.Run(status, func(t *testing.T) {
+			if _, err := s.m.pg.Exec(`UPDATE finding_retests SET status=$2 WHERE id=$1`, r.ID, status); err != nil {
+				t.Fatal(err)
+			}
+			stub := &stubSandboxClient{}
+			installRunner(t, s, stub)
+			s.sweepRetestSandboxes([]int64{r.ID})
+			if !slices.Equal(stub.deletes, []string{retestSandboxKey(done)}) {
+				t.Fatalf("deletes=%v, want only %s (the %s retest %d must keep its sandbox)", stub.deletes, retestSandboxKey(done), status, r.ID)
+			}
+		})
 	}
 }
 
@@ -497,43 +528,155 @@ func TestRetestTeardownIsRetriedBounded(t *testing.T) {
 	}
 }
 
-// G2 review of #784, finding 2: deleting a task with its files removes the workspaces and the
-// runner sandboxes of its findings' retests, through the task delete path, and no other
-// retest's workspace.
-func TestTaskDeleteRemovesItsRetestWorkspacesAndSandboxes(t *testing.T) {
-	s, fid := newRetestServer(t)
-	taskID, _ := retestTask(t, s, fid)
-	tid := strconv.FormatInt(taskID, 10)
-	r, _, _, err := s.m.pg.CreateFindingRetest(context.Background(), fid, "")
+// taskDeleteClient is a runner stub whose Delete of a retest key can fail or hang.
+type taskDeleteClient struct {
+	*stubSandboxClient
+	fail map[string]error
+	hang map[string]bool
+}
+
+func (c *taskDeleteClient) Delete(ctx context.Context, key string) (sandbox.DeleteResponse, error) {
+	resp, _ := c.stubSandboxClient.Delete(ctx, key)
+	c.mu.Lock()
+	hang, err := c.hang[key], c.fail[key]
+	c.mu.Unlock()
+	if hang {
+		<-ctx.Done()
+		return sandbox.DeleteResponse{}, ctx.Err()
+	}
 	if err != nil {
-		t.Fatal(err)
+		return sandbox.DeleteResponse{}, err
 	}
-	ids, err := s.m.pg.FindingRetestIDsForTask(taskID)
-	if err != nil || !slices.Equal(ids, []int64{r.ID}) {
-		t.Fatalf("retests of the task: %v %v, want [%d]", ids, err, r.ID)
-	}
-	other := retestSandboxKey(r.ID + 1000000)
-	for _, d := range []string{tid, retestSandboxKey(r.ID), other} {
-		if err := os.MkdirAll(filepath.Join(s.m.dir, "tasks", d, "out"), 0o755); err != nil {
-			t.Fatal(err)
+	return resp, nil
+}
+
+func (c *taskDeleteClient) deleteCount(key string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, k := range c.deletes {
+		if k == key {
+			n++
 		}
 	}
-	stub := &stubSandboxClient{}
-	installRunner(t, s, stub)
-	s.removeTaskRetestSandboxes(tid)
-	if !slices.Equal(stub.deletes, []string{retestSandboxKey(r.ID)}) {
-		t.Fatalf("runner deletes=%v", stub.deletes)
-	}
-	if _, err := s.m.DeleteTask(tid, DeleteTaskOptions{DeleteFiles: true}); err != nil {
-		t.Fatalf("delete task: %v", err)
-	}
-	for _, d := range []string{tid, retestSandboxKey(r.ID)} {
-		if _, err := os.Lstat(filepath.Join(s.m.dir, "tasks", d)); !os.IsNotExist(err) {
-			t.Fatalf("tasks/%s survived the task delete: %v", d, err)
-		}
-	}
-	if _, err := os.Lstat(filepath.Join(s.m.dir, "tasks", other)); err != nil {
-		t.Fatalf("another retest's workspace was removed: %v", err)
+	return n
+}
+
+// G2 review of #784, finding 2: DELETE /api/tasks/{id} with delete_files removes the runner
+// sandboxes and the workspaces of the task's findings' retests, and no other retest's
+// workspace. The removal makes one attempt per retest, bounded by the request; when it fails
+// or the runner hangs, it stops, the DELETE still completes, and the workspaces of the retests
+// whose sandbox may remain stay for the start-time sweep.
+func TestTaskDeleteRemovesItsRetestWorkspacesAndSandboxes(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		fail       bool
+		hang       bool
+		wantGone   bool // the retest workspaces were removed with the task
+		wantSecond int  // Delete calls for the second retest
+	}{
+		{name: "removed", wantGone: true, wantSecond: 1},
+		{name: "runner fails", fail: true},
+		{name: "runner hangs", hang: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldTimeout := retestTaskDeleteTimeout
+			retestTaskDeleteTimeout = 200 * time.Millisecond
+			t.Cleanup(func() { retestTaskDeleteTimeout = oldTimeout })
+			oldExec := agent.CurrentSandboxExecutor()
+			t.Cleanup(func() { agent.SetSandboxExecutor(oldExec) })
+
+			dir := t.TempDir()
+			m, err := NewManager(dir, "", testDSN())
+			if err != nil {
+				t.Skipf("postgres unavailable (%v)", err)
+			}
+			t.Cleanup(func() { m.Close() })
+			client := &taskDeleteClient{stubSandboxClient: &stubSandboxClient{}, fail: map[string]error{}, hang: map[string]bool{}}
+			keys := t.TempDir()
+			s := newLiveTestServer(t, m, keys, dir, keys, WithSandbox(client, sandbox.ModeRequired))
+			<-s.retestSweepDone
+			tok, err := signJWT(s.jwtKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			do := func(method, path string, body any) (int, map[string]any) {
+				b, _ := json.Marshal(body)
+				req := httptest.NewRequest(method, path, bytes.NewReader(b))
+				req.Header.Set("Authorization", "Bearer "+tok)
+				rec := httptest.NewRecorder()
+				s.Handler().ServeHTTP(rec, req)
+				var out map[string]any
+				_ = json.Unmarshal(rec.Body.Bytes(), &out)
+				return rec.Code, out
+			}
+			code, out := do("POST", "/api/tasks", map[string]string{"description": "retest delete", "goal": "Probe the lab target at http://127.0.0.1:9/v1 and stop."})
+			if code != 201 {
+				t.Fatalf("create task: %d %v", code, out)
+			}
+			tid, _ := out["id"].(string)
+			nid, err := strconv.ParseInt(tid, 10, 64)
+			if err != nil {
+				t.Fatalf("task id %q: %v", tid, err)
+			}
+			var retests []int64
+			for i := range 2 {
+				fid, err := m.pg.AddFinding(nid, 0, "retest-task-delete", "finding "+strconv.Itoa(i), db.SeverityHigh, "summary", "evidence", "tester", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r, _, _, err := m.pg.CreateFindingRetest(context.Background(), fid, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Not active, so no other path touches its sandbox.
+				if _, err := m.pg.Exec(`UPDATE finding_retests SET status='failed' WHERE id=$1`, r.ID); err != nil {
+					t.Fatal(err)
+				}
+				retests = append(retests, r.ID)
+			}
+			slices.Sort(retests)
+			first, second := retestSandboxKey(retests[0]), retestSandboxKey(retests[1])
+			other := retestSandboxKey(retests[1] + 1000000)
+			for _, d := range []string{tid, first, second, other} {
+				if err := os.MkdirAll(filepath.Join(dir, "tasks", d, "out"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			client.mu.Lock()
+			if tc.fail {
+				client.fail[first] = errors.New("runner down")
+			}
+			client.hang[first] = tc.hang
+			client.mu.Unlock()
+
+			start := time.Now()
+			code, out = do("DELETE", "/api/tasks/"+tid, map[string]bool{"delete_files": true, "delete_findings": true})
+			if code != 200 {
+				t.Fatalf("delete task: %d %v", code, out)
+			}
+			if took := time.Since(start); took > 5*time.Second {
+				t.Fatalf("the DELETE took %v; a hung runner stalled it", took)
+			}
+			if n := client.deleteCount(first); n != 1 {
+				t.Fatalf("runner Delete of %s called %d times, want one attempt", first, n)
+			}
+			if n := client.deleteCount(second); n != tc.wantSecond {
+				t.Fatalf("runner Delete of %s called %d times, want %d", second, n, tc.wantSecond)
+			}
+			if _, err := os.Lstat(filepath.Join(dir, "tasks", tid)); !os.IsNotExist(err) {
+				t.Fatalf("the task workspace survived the delete: %v", err)
+			}
+			for _, d := range []string{first, second} {
+				_, err := os.Lstat(filepath.Join(dir, "tasks", d))
+				if gone := os.IsNotExist(err); gone != tc.wantGone {
+					t.Fatalf("tasks/%s removed=%v, want %v (err %v)", d, gone, tc.wantGone, err)
+				}
+			}
+			if _, err := os.Lstat(filepath.Join(dir, "tasks", other)); err != nil {
+				t.Fatalf("another retest's workspace was removed: %v", err)
+			}
+		})
 	}
 }
 

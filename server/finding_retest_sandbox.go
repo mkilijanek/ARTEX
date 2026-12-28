@@ -223,23 +223,45 @@ func (s *Server) sweepRetestSandboxes(interrupted []int64) {
 	}
 }
 
+// retestTaskDeleteTimeout bounds the removal of all of a task's retest sandboxes in a task
+// delete, so a hung runner cannot stall the DELETE request.
+var retestTaskDeleteTimeout = 10 * time.Second
+
 // removeTaskRetestSandboxes removes the runner sandboxes of the retests of a task's findings
-// before the task is deleted, so none is left behind once their workspaces go.
-func (s *Server) removeTaskRetestSandboxes(taskID string) {
+// before the task is deleted. It makes one attempt per retest, bounded by ctx and
+// retestTaskDeleteTimeout, and stops at the first error other than not found. It returns the
+// retests whose sandbox may still exist, or keepAll when it could not list them: their
+// workspaces must stay so the start-time sweep still finds and removes those sandboxes.
+func (s *Server) removeTaskRetestSandboxes(ctx context.Context, taskID string) (keep map[int64]bool, keepAll bool) {
+	client := s.engine.sandboxClient
+	if client == nil || s.engine.sandboxMode != sandbox.ModeRequired {
+		return nil, false
+	}
 	tid, err := strconv.ParseInt(taskID, 10, 64)
 	if err != nil || s.m == nil || s.m.pg == nil {
-		return
+		return nil, false
 	}
 	ids, err := s.m.pg.FindingRetestIDsForTask(tid)
 	if err != nil {
-		log.Printf("[retest] list the retests of task %s: %v; their sandboxes are removed at the next start", taskID, err)
-		return
+		log.Printf("[retest] list the retests of task %s: %v; their workspaces are kept and their sandboxes removed at the next start", taskID, err)
+		return nil, true
 	}
-	for _, id := range ids {
-		if err := s.deleteRetestSandbox(retestSandboxKey(id)); err != nil {
-			log.Printf("[retest] remove sandbox %s of task %s: %v", retestSandboxKey(id), taskID, err)
+	ctx, cancel := context.WithTimeout(ctx, retestTaskDeleteTimeout)
+	defer cancel()
+	for i, id := range ids {
+		key := retestSandboxKey(id)
+		_, err := client.Delete(ctx, key)
+		if err == nil || errors.Is(err, sandbox.ErrNotFound) {
+			continue
 		}
+		keep = map[int64]bool{}
+		for _, k := range ids[i:] {
+			keep[k] = true
+		}
+		log.Printf("[retest] remove sandbox %s of task %s: %v; kept the workspaces of %d retest(s) for the sweep at the next start, or remove it by hand: docker rm -f artex-worker-%[1]s artex-egress-%[1]s", key, taskID, err, len(keep))
+		return keep, false
 	}
+	return nil, false
 }
 
 // close refuses new calls, waits for the calls at the runner, then removes the retest's

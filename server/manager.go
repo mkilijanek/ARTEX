@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -222,6 +223,11 @@ type DeleteTaskOptions struct {
 	DeleteFiles      bool `json:"delete_files"`
 	DeleteFindings   bool `json:"delete_findings"`
 	DeleteLLMRecords bool `json:"delete_llm_records"`
+
+	// keepRetests are retests whose runner sandbox may still exist: their workspaces stay so
+	// the start-time sweep still finds them. keepAllRetests keeps every retest workspace.
+	keepRetests    map[int64]bool
+	keepAllRetests bool
 }
 
 // DeleteTaskResult makes destructive cleanup auditable to API callers.
@@ -1656,6 +1662,7 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 		if err != nil {
 			return result, fmt.Errorf("list the task's retests: %w", err)
 		}
+		retests = slices.DeleteFunc(retests, func(rid int64) bool { return opts.keepAllRetests || opts.keepRetests[rid] })
 		fileStage, err = stageTaskFiles(m.dir, id, registered.ExplorationID, retests...)
 		if err != nil {
 			return result, err
