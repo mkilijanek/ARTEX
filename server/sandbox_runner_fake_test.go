@@ -24,6 +24,9 @@ import (
 //	hold:<k>         runs until Release(k) (exit 0, "released:<k>") or until its container
 //	                 is removed (exit 137, killed with the container)
 //	sleep124:<ms>    the exec wrapper's timeout: exit 124 after <ms>
+//	late:<k>         its first exec create waits until its container is removed, then is
+//	                 refused (404): the exec picked a worker that a sibling's cleanup removes
+//	                 (#780); later creates and the run behave as "anything else"
 //	anything else    exit 0, "ran:<container name>"
 type fakeEngine struct {
 	mu       sync.Mutex
@@ -35,6 +38,7 @@ type fakeEngine struct {
 	removed  []string // container names, in order
 	execRuns []string // "<container name> <command>" of every user exec start
 	stop     chan struct{}
+	late     map[string]chan struct{} // closed when the first create of late:<k> is waiting
 }
 
 type fakeContainer struct {
@@ -51,7 +55,7 @@ type fakeExec struct {
 }
 
 func newFakeEngine() *fakeEngine {
-	return &fakeEngine{byID: map[string]*fakeContainer{}, byName: map[string]string{}, execs: map[string]*fakeExec{}, release: map[string]chan struct{}{}, stop: make(chan struct{})}
+	return &fakeEngine{byID: map[string]*fakeContainer{}, byName: map[string]string{}, execs: map[string]*fakeExec{}, release: map[string]chan struct{}{}, stop: make(chan struct{}), late: map[string]chan struct{}{}}
 }
 
 func (f *fakeEngine) holdChan(k string) chan struct{} {
@@ -172,6 +176,20 @@ func (f *fakeEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"message":"container is not running"}`, http.StatusConflict)
 			return
 		}
+		if n := len(body.Cmd); n > 0 {
+			if k, ok := strings.CutPrefix(body.Cmd[n-1], "late:"); ok && f.late[k] == nil {
+				waiting := make(chan struct{})
+				f.late[k] = waiting
+				f.mu.Unlock()
+				close(waiting)
+				select {
+				case <-c.gone:
+				case <-f.stop:
+				}
+				http.Error(w, `{"message":"No such container"}`, http.StatusNotFound)
+				return
+			}
+		}
 		eid := "exec-" + strconv.Itoa(len(f.execs))
 		f.execs[eid] = &fakeExec{c: c, argv: body.Cmd}
 		f.mu.Unlock()
@@ -244,6 +262,21 @@ func (f *fakeEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusNotFound)
 	}
+}
+
+// lateWaiting waits until the first exec create of late:<k> is held.
+func (f *fakeEngine) lateWaiting(t *testing.T, k string) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		f.mu.Lock()
+		ch := f.late[k]
+		f.mu.Unlock()
+		if ch != nil {
+			<-ch
+			return
+		}
+	}
+	t.Fatalf("exec create of late:%s never arrived", k)
 }
 
 // newFakeRunner serves the real runner (RunnerServer over DockerBackend) against a fakeEngine
