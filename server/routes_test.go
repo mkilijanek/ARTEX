@@ -32,7 +32,7 @@ func routeServer(t *testing.T) *Server {
 	}
 	t.Cleanup(func() { m.Close() })
 	td := t.TempDir()
-	s := New(context.Background(), m, td, td, td)
+	s := newLiveTestServer(t, m, td, td, td)
 	s.Handler()
 	return s
 }
