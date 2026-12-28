@@ -1,7 +1,7 @@
 # Upgrading to v0.9.0m
 
 > **Status: draft.** This page is filled in as the v0.9.0m release blockers merge (tracker #559).
-> State as of main `6deda885` (2026-12-27). Every item carries a marker:
+> State as of main `2d0b1cc6` (2026-12-28). Every item carries a marker:
 > - *(MERGED #NNN `<merge commit>`)*: on main. MERGED is not VERIFIED: no item has been verified on a release
 >   candidate.
 > - *(PENDING #NNN at `<head>`)*: owner-approved behaviour whose PR has not merged. The text follows the PR at the head
@@ -143,7 +143,7 @@ publish port 8788.
   `-proxy :8788` restores the old exposure and is not supported.
 - In-container consumers (WebFetch, the http tool, tool processes) are unchanged.
 
-### 6. Legacy ASM import refuses truncated or invalid artifacts *(PENDING #675 at `fe3d0cc5`; #386)*
+### 6. Legacy ASM import refuses truncated or invalid artifacts *(PENDING #675 at `c4822487`; #386)*
 
 The one-time import of pre-durable ASM history (schedules not yet imported by v0.8.9m) now **refuses the whole
 schedule** when an `assets.json` in its bounded import selection is truncated (`artifact_truncated`), invalid, empty or
@@ -218,7 +218,7 @@ The exact list, the updated tool profiles and the verification follow the PR.
 
 ## Security changes (no action needed unless noted)
 
-- **Recording proxy credentials** *(PENDING #662 at `98bc7400`, then #670 at `281c8b14`; #656; merge order #662 → #670 → #731)*. Two separate
+- **Recording proxy credentials** *(PENDING #662 at `9846e5fc`, then #670 at `ceb0dd54`; #656; merge order #662 → #670 → #731)*. Two separate
   policies apply:
   - *Forwarding:* requests the recording proxy and the egress forwarder pass on lose every RFC 9110 hop-by-hop header
     and every header named in `Connection` (a WebSocket handshake keeps `Connection` and `Upgrade`). The target no
@@ -240,7 +240,7 @@ The exact list, the updated tool profiles and the verification follow the PR.
   - End-to-end headers (`Authorization`, `Cookie`, custom headers) and bodies are still recorded unchanged. A task
     archive or export is therefore **not guaranteed to be free of sensitive data**. A sanitized derivative archive
     format is not part of this release (#672).
-- **Public evidence IDs** *(PENDING #670 at `281c8b14`)* are HMAC-derived (`ev1_…`) with a key in
+- **Public evidence IDs** *(PENDING #670 at `ceb0dd54`)* are HMAC-derived (`ev1_…`) with a key in
   `<data>/secrets/evidence-id.key` (in the container `/app/data/secrets/evidence-id.key`).
   - **Back up this file with the data directory.**
   - The key is created automatically only when the database holds no evidence: no row in
@@ -251,7 +251,7 @@ The exact list, the updated tool profiles and the verification follow the PR.
     (`POST /api/evidence/id-key/rotate`, `{"confirm":"rotate"}`, audited).
   - A key left in the binary directory by a pre-release build is moved once, atomically.
   - **First upgrade of a deployment that already has evidence** *(owner decision Q11, option 1; PENDING #670 + #731 at
-    `97628d26`)*.
+    `ff47b20e`)*.
     v0.8.9m has no evidence ID key, so there is no key to restore. The first v0.9.0m start on a database with a finding
     evidence snapshot or a task archive creates **no** key, at that or any later start, and serves no public evidence
     IDs. `GET /api/evidence/id-key` (admin) reports `"state":"missing"` with `detail` (why) and `remedy` (what to do);
@@ -264,21 +264,27 @@ The exact list, the updated tool profiles and the verification follow the PR.
     public evidence ID. Exact procedure: README, "First start after upgrading from v0.8.9m: evidence public-ID key".
     A deployment without evidence gets its key created at the first start. Automatic first-upgrade initialisation is
     deferred (#730).
-- **One-time SQLite maintenance** *(PENDING #670 at `281c8b14`; the F1 part below awaits its independent delta
-  review)*: after the upgrade, traffic stores are sanitized in the background.
+- **One-time SQLite maintenance** *(PENDING #670 at `ceb0dd54`; the F1 part below is still under its independent
+  delta review)*: after the upgrade, traffic stores are sanitized in the background.
   - Stores up to 64 MiB are compacted (VACUUM) automatically.
   - Larger stores stay *physical cleanup pending* until an admin starts
     `POST /api/traffic/maintenance/physical-cleanup` in a maintenance window. Free space of twice the index plus 1 GiB
     is required. Recording pauses during the VACUUM (the proxy keeps forwarding), and dropped observations are counted.
   - Status: `GET /api/traffic/maintenance`. Physical cleanup is never reported `done` before the VACUUM succeeded.
+  - An administrator's physical cleanup, normal or forced, is refused with **409** (`ErrCleanupNotReady`) while a
+    remediation pass or catch-up is running or index sanitization is not complete; a refused forced request changes
+    nothing (`physical_invalidated` stays as it was). Retry when `GET /api/traffic/maintenance` shows the logical
+    sanitization done.
   - **Downgrade, then upgrade again (owner decision F1, option A).** Triggers stored in `index.sqlite` record every
     write by another build, v0.8.9m included, in the same transaction as the write. At the next v0.9.0m start, a
     recorded foreign write, a leftover marker of an unclean shutdown, or a missing or altered trigger puts physical
     cleanup back to `pending` (`physical_invalidated`). Rows an older release wrote and deleted again are compacted away
-    too. Expect one physical cleanup at the first upgrade from v0.8.9m, and one after each downgrade or unclean
-    shutdown; above 64 MiB it waits for a maintenance window as above.
-  - **Forced cleanup:** `POST /api/traffic/maintenance/physical-cleanup` with `{"force": true}` (admin only, audited)
-    runs a cleanup even when the state says `done` or `not_needed`.
+    too. **Behaviour change: the first upgrade from a release without the triggers (v0.8.9m and earlier) always runs
+    one physical cleanup**, even on a store that held no affected row; after that, one after each detected downgrade
+    or unclean shutdown. Above 64 MiB it waits for a maintenance window as above.
+  - **Forced cleanup:** `POST /api/traffic/maintenance/physical-cleanup` with `{"force": true}` runs a cleanup even
+    when the state says `done` or `not_needed`. It is **admin only**, and every request to the route, forced or not,
+    is **audited** (server log and the bounded `traffic_maintenance_audit` list: actor, action, outcome).
 - **WebFetch / http tool:** domain targets in scope work again in sandbox-required mode *(MERGED #659 `0c38a051`;
   #658)*.
 - **Loopback detection:** the recording-proxy checks recognise IPv4-mapped loopback and unspecified addresses
@@ -406,8 +412,8 @@ Migrations added since v0.8.9m (`git diff --name-only v0.8.9m origin/main -- db/
 | `5025_asm_candidates.sql` | `asm_candidate_assets`, `asm_candidate_observations`, `asm_candidate_runs` (#386) | yes (three new tables) |
 | `5026_asm_listed.sql` | `asm_listed_addresses` (#386) | yes (one new table) |
 
-No open PR outside `beyond-0.9.0` adds a file under `db/migrations` (checked on 2026-12-27 against the merge base of
-each of the 51 open PRs' heads with main `6deda885`). #675, #670 and #731 make no PostgreSQL schema change; #670's
+No open PR outside `beyond-0.9.0` adds a file under `db/migrations` (checked on 2026-12-28 against the merge base of
+each of the 52 open PRs' heads with main `2d0b1cc6`). #675, #670 and #731 make no PostgreSQL schema change; #670's
 `maintenance_state` and triggers live in the SQLite traffic store. #666 *(PENDING)* only sets
 `client_connection_check_interval` on the migration connection. #725 *(MERGED `e28c70a9`)* changes only how the drift
 report hashes constraint definitions (and the reference catalog hashes), not a migration. The latest migration remains **5026**. Details per migration:
@@ -430,7 +436,7 @@ report hashes constraint definitions (and the reference catalog hashes), not a m
    the same `POSTGRES_USER`.** The dump keeps object ownership, and a restore under another user stops at
    `role "<old user>" does not exist` *(documentation PENDING #753; the behaviour is that of `pg_dump` on main)*.
    **The JWT signing key is in neither backup** *(the code is on main; README, "Not in the backup", MERGED #722; the
-   remaining README and example-deployment corrections PENDING #715 at `f69451dd`)*. The server keeps `jwt.key`
+   remaining README and example-deployment corrections PENDING #715 at `96f2ab83`)*. The server keeps `jwt.key`
    next to the executable (`config.BaseDir()`, `server/auth.go` `loadOrCreateJWTKey`), not in `data/`. In the image
    this is `/app/jwt.key` (root, 0600), in the container's writable layer and outside the data volume. A `jwt.key`
    placed in `data/` is not used: the server renames it `jwt.key.ignored-<unix>` at start. A restart keeps the key.
@@ -476,7 +482,7 @@ report hashes constraint definitions (and the reference catalog hashes), not a m
   that nesting. Before #725 this showed as `changed constraint ...` after every restore. Re-verification by the #714
   gate (check D7b) on the RC SHA is still required.
 - **Sessions after a restore** *(README "Restoring a backup" step 6 MERGED #722; the remaining README and
-  example-deployment text PENDING #715 at `f69451dd`)*. The dump holds each
+  example-deployment text PENDING #715 at `96f2ab83`)*. The dump holds each
   account's `token_version`, and a session token is accepted while its version equals the stored one (7-day lifetime).
   If an older dump is restored into a container that kept its `jwt.key`, the restore undoes every revocation made
   after the dump: password changes and resets, forced admin passwords, disabled and deleted accounts. The old sessions
@@ -505,7 +511,8 @@ report hashes constraint definitions (and the reference catalog hashes), not a m
   a restore of the target's own backup). A–C passed on a local integration probe; D ran on main `e545a554` and on a
   local merge of main with #670, where every D check that ran passed except D7b (the drift above, fixed by #725). None
   of this is release evidence. The gate must pass on the exact RC SHA, without `UPGRADE_GATE_ALLOW_NOT_RUN`, with at
-  least the `MIN_UPGRADE_TESTS` of main (263) (#559 section B, #393).
+  least the `MIN_UPGRADE_TESTS` value in `scripts/upgrade-gate.sh` at the RC SHA, which is never lowered (#559
+  section B, #393).
 
 ## References
 
