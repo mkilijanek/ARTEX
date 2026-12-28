@@ -19,6 +19,14 @@ from disposable per-task **worker** containers (`artex-worker:local`).
    `/home/exec`, mounted **only** with the task's own `/app/data/tasks/<id>` (read-write, at `/workspace` and at the
    same path as in the panel, which is the one agents are given), and
    attached **only** to the per-task `internal: true` network `artex-task-<id>`.
+   The second path is the runner's `ARTEX_WORKSPACE_ROOT/<id>`; it matches the panel's path when
+   `ARTEX_WORKSPACE_ROOT` is the panel's `<data>/tasks` (`/app/data/tasks` in the shipped compose files). A relative
+   root, or one that would cover `/workspace`, `/tmp`, `/home/exec` or a system directory or lie inside `/workspace`
+   or a system directory, gives `/workspace` only.
+   Exec working directories stay confined to `/workspace`. Only workers created after the upgrade get the
+   second path: a worker that already exists (running, or adopted after a runner restart) keeps `/workspace` only
+   and is never recreated for this; it gets both paths only when the runner replaces it for its own reasons (an exec
+   timed out, the worker cannot be started or cleanly killed, or the task is deleted and created again).
 4. **`artex-egress-<id>` (`artex-egress-proxy:local`)**: Attached to
    `artex-task-<id>` and `egress-net`. Enforces the task's domain suffix and CIDR
    allowlists (deny by default, blocking RFC1918, loopback, link-local, metadata
