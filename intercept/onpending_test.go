@@ -10,9 +10,19 @@ import (
 // the tool input, and a decision made through it settles HandleAsk like any other.
 func TestHandleAskAnnouncesAPendingRequestAndAChatDecisionSettlesIt(t *testing.T) {
 	pg := openAskDB(t)
-	defer pg.Close()
+	// Closed by t.Cleanup, not defer: it is registered before the cleanups below that use pg,
+	// so it runs after them (a deferred Close ran first and made them fail on a closed pool).
+	t.Cleanup(func() {
+		if err := pg.Close(); err != nil {
+			t.Errorf("cleanup: close: %v", err)
+		}
+	})
 	tool := "t-onpending-" + time.Now().Format("150405.000000")
-	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM intercept_pending WHERE tool_name=$1`, tool) })
+	t.Cleanup(func() {
+		if _, err := pg.Exec(`DELETE FROM intercept_pending WHERE tool_name=$1`, tool); err != nil {
+			t.Errorf("cleanup: Exec: %v", err)
+		}
+	})
 	i := New(pg)
 	got := make(chan PendingInfo, 2)
 	i.SetOnPending(func(p PendingInfo) { got <- p })
@@ -50,9 +60,19 @@ func TestHandleAskAnnouncesAPendingRequestAndAChatDecisionSettlesIt(t *testing.T
 
 func TestNoTimeoutMeansNoTimeoutInTheAnnouncement(t *testing.T) {
 	pg := openAskDB(t)
-	defer pg.Close()
+	// Closed by t.Cleanup, not defer: it is registered before the cleanups below that use pg,
+	// so it runs after them (a deferred Close ran first and made them fail on a closed pool).
+	t.Cleanup(func() {
+		if err := pg.Close(); err != nil {
+			t.Errorf("cleanup: close: %v", err)
+		}
+	})
 	tool := "t-onpending2-" + time.Now().Format("150405.000000")
-	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM intercept_pending WHERE tool_name=$1`, tool) })
+	t.Cleanup(func() {
+		if _, err := pg.Exec(`DELETE FROM intercept_pending WHERE tool_name=$1`, tool); err != nil {
+			t.Errorf("cleanup: Exec: %v", err)
+		}
+	})
 	i := New(pg)
 	got := make(chan PendingInfo, 1)
 	i.SetOnPending(func(p PendingInfo) { got <- p })

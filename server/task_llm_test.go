@@ -644,7 +644,13 @@ func TestProfileDeleteRestoresQuotaBlockedIntentWhenFallbackAvailable(t *testing
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer m.Close()
+	// Closed by t.Cleanup, not defer: it is registered before the cleanups below that use m,
+	// so it runs after them (a deferred Close ran first and made them fail on a closed pool).
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Errorf("cleanup: close: %v", err)
+		}
+	})
 
 	profileID, err := m.pg.SaveProfile(&db.LLMProfile{
 		Name:   fmt.Sprintf("delete-quota-fallback-%d", time.Now().UnixNano()),
@@ -663,8 +669,13 @@ func TestProfileDeleteRestoresQuotaBlockedIntentWhenFallbackAvailable(t *testing
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = m.DeleteTask(task.ID, DeleteTaskOptions{})
-		_ = m.pg.DeleteProfile(profileID)
+		if _, err := m.DeleteTask(task.ID, DeleteTaskOptions{}); err != nil {
+			t.Errorf("cleanup: DeleteTask: %v", err)
+		}
+		// The test body deletes the profile itself; it is only left when the test stopped earlier.
+		if err := m.pg.DeleteProfile(profileID); err != nil && !errors.Is(err, db.ErrLLMProfileNotFound) {
+			t.Errorf("cleanup: DeleteProfile: %v", err)
+		}
 	})
 
 	intentID, err := task.Store.AddIntent(map[string]any{"action": "retry after fallback"}, 1, nil, "planner")
