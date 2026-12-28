@@ -1,0 +1,348 @@
+# Release evidence on a disposable GitHub-hosted runner (#559). Dispatch only, for one exact commit (the RC SHA):
+#
+#   b19-live       builds the worker and egress images from that commit (tagged :local, as the tests expect), then
+#                  runs the live-Docker sandbox tests (checklist row B19) with -race against the runner's own daemon.
+#   race-sandbox   go test -race ./sandbox, as root so the root-only tests run; only the live-Docker tests may skip.
+#   race-server    go test -race ./server in partitions (one job each, -timeout 25m as in ci.yml), after a check
+#                  that every top-level test of ./server is in exactly one partition.
+#   mutations      optional: every testdata/mutations/<id>/*.patch must make its named tests FAIL.
+#
+# Every job fails on a skipped required test (a SKIP is not a PASS) and uploads its go test -json, the SHA and the
+# environment as an artifact. Read-only token, no secrets, no environment, no registry login, nothing is pushed or
+# published, no pull_request_target, hosted runners only. workflow_dispatch works once this file is on main.
+name: release-evidence
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Full 40-character commit SHA to test (the RC SHA)"
+        required: true
+        type: string
+      b19_tests:
+        description: "Required live-Docker tests (package:Test, comma separated); each must PASS"
+        required: false
+        type: string
+        default: "./sandbox:TestDockerSandboxE2EContainment,./sandbox:TestDockerWorkerPanelPathLive,./sandbox:TestDockerWorkerTaskDirAtBothPaths,./agent:TestSandboxBashThroughRunnerToWorker"
+      mutations_dir:
+        description: "Optional: directory of mutation patches at that commit, e.g. testdata/mutations/780"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-evidence-${{ inputs.ref }}
+  cancel-in-progress: false
+
+env:
+  GOFLAGS: -mod=readonly
+  GOPROXY: https://proxy.golang.org,direct
+  GOSUMDB: sum.golang.org
+  TMPDIR: /tmp
+
+jobs:
+  meta:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.v.outputs.sha }}
+    steps:
+      - id: v
+        name: Validate the inputs
+        env:
+          REF: ${{ inputs.ref }}
+          MUT: ${{ inputs.mutations_dir }}
+          B19: ${{ inputs.b19_tests }}
+        run: |
+          set -euo pipefail
+          [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::ref must be a full 40-character lowercase commit SHA"; exit 1; }
+          [[ -z "$MUT" || "$MUT" =~ ^testdata/mutations/[A-Za-z0-9._-]+$ ]] || { echo "::error::mutations_dir must be testdata/mutations/<id>"; exit 1; }
+          [[ "$B19" =~ ^\./[a-z0-9/_-]+:Test[A-Za-z0-9_]+(,\./[a-z0-9/_-]+:Test[A-Za-z0-9_]+)*$ ]] || { echo "::error::b19_tests must be ./pkg:TestName,..."; exit 1; }
+          echo "sha=$REF" >> "$GITHUB_OUTPUT"
+
+  b19-live:
+    needs: meta
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - name: Record the commit and the Docker host
+        env:
+          SHA: ${{ needs.meta.outputs.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "::error::checked out $(git rev-parse HEAD), want $SHA"; exit 1; }
+          echo "$SHA" > evidence/sha.txt
+          {
+            echo "## uname"; uname -a
+            echo "## id"; id
+            echo "## cgroup"; stat -fc %T /sys/fs/cgroup
+            echo "## docker version"; docker version
+            echo "## docker info"; docker info
+          } > evidence/host.txt 2>&1
+          docker info --format '{{json .}}' > evidence/docker-info.json
+      - name: Build the worker and egress images from this commit
+        # Same Dockerfiles, context and platform as release.yml's sandbox-images; tagged :local because the live
+        # tests use DefaultWorkerImage / DefaultProxyImage. Built here, never pushed.
+        run: |
+          set -euo pipefail
+          docker build --pull --no-cache --platform linux/amd64 -f Dockerfile.worker -t artex-worker:local .
+          docker build --pull --no-cache --platform linux/amd64 -f Dockerfile.egress-proxy -t artex-egress-proxy:local .
+          for i in artex-worker:local artex-egress-proxy:local; do
+            echo "$i $(docker image inspect -f '{{.Id}}' "$i")"
+          done | tee evidence/images.txt
+      - name: Run the B19 live-Docker tests with -race
+        env:
+          B19: ${{ inputs.b19_tests }}
+          ARTEX_SANDBOX_DOCKER_TEST: "1"
+        run: |
+          set -euo pipefail
+          rc=0
+          for pkg in $(tr ',' '\n' <<< "$B19" | cut -d: -f1 | sort -u); do
+            names=$(tr ',' '\n' <<< "$B19" | awk -F: -v p="$pkg" '$1==p {print $2}' | paste -sd'|')
+            expect=$(tr '|' ',' <<< "$names")
+            out="evidence/b19-$(tr '/.' '__' <<< "$pkg").json"
+            go test -json -race -count=1 -timeout 25m -run "^($names)\$" "$pkg" > "$out" || true
+            {
+              echo "### B19 $pkg"
+              python3 -I scripts/release-evidence/gotest.py verdict "$out" --expect "$expect" || rc=1
+            } | tee -a evidence/b19-verdict.md
+          done
+          cat evidence/b19-verdict.md >> "$GITHUB_STEP_SUMMARY"
+          grep -q '^VERDICT: FAIL' evidence/b19-verdict.md && rc=1
+          exit $rc
+      - name: Containers and networks left behind
+        if: always()
+        run: |
+          { docker ps -a; docker network ls; } | tee evidence/leftovers.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: b19-live-${{ needs.meta.outputs.sha }}
+          path: evidence/
+          retention-days: 90
+
+  race-sandbox:
+    needs: meta
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - name: go test -race ./sandbox (as root)
+        # Root, as ci.yml's root-only step, so the tests that hand files to the tool user run instead of skipping.
+        env:
+          SHA: ${{ needs.meta.outputs.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "::error::checked out the wrong commit"; exit 1; }
+          echo "$SHA" > evidence/sha.txt
+          go mod download
+          # shellcheck disable=SC2024 # the runner user writes the JSON file, on purpose
+          sudo -E env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" "TMPDIR=/tmp" \
+            go test -json -race -count=1 -timeout 25m ./sandbox > evidence/race-sandbox.json || true
+          rc=0
+          python3 -I scripts/release-evidence/gotest.py verdict evidence/race-sandbox.json \
+            --allow-skip-file scripts/release-evidence/sandbox-allow-skip.txt > evidence/race-sandbox.md || rc=$?
+          cat evidence/race-sandbox.md | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: race-sandbox-${{ needs.meta.outputs.sha }}
+          path: evidence/
+          retention-days: 90
+
+  race-server-plan:
+    needs: meta
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - id: plan
+        name: Every ./server test is in exactly one partition
+        run: |
+          set -euo pipefail
+          go test -list . ./server > server.list
+          rc=0
+          python3 -I scripts/release-evidence/gotest.py partitions server.list scripts/release-evidence/server-race-partitions.txt > coverage.txt || rc=$?
+          grep -v '^matrix=' coverage.txt | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$rc" -eq 0 ] || { echo "::error::a ./server test is in zero or two partitions, or a partition is empty"; exit 1; }
+          grep '^matrix=' coverage.txt >> "$GITHUB_OUTPUT"
+
+  race-server:
+    needs: [meta, race-server-plan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.race-server-plan.outputs.matrix) }}
+    name: race-server (${{ matrix.name }})
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: artex
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: artextest
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U artex"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ARTEX_PG_DSN: postgres://artex:testpass@localhost:5432/artextest?sslmode=disable
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - name: go test -race ./server (${{ matrix.name }})
+        env:
+          SHA: ${{ needs.meta.outputs.sha }}
+          RUN: ${{ matrix.run }}
+          COUNT: ${{ matrix.count }}
+          PART: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "::error::checked out the wrong commit"; exit 1; }
+          echo "$SHA" > evidence/sha.txt
+          go test -json -race -count=1 -p 1 -timeout 25m -run "$RUN" ./server > "evidence/race-server-$PART.json" || true
+          rc=0
+          python3 -I scripts/release-evidence/gotest.py verdict "evidence/race-server-$PART.json" --want-count "$COUNT" \
+            --allow-skip-file scripts/release-evidence/server-race-allow-skip.txt --deny-skip TestInterceptFilterHTTP \
+            > "evidence/race-server-$PART.md" || rc=$?
+          { echo "### ./server -race partition $PART (-run $RUN)"; cat "evidence/race-server-$PART.md"; } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: race-server-${{ matrix.name }}-${{ needs.meta.outputs.sha }}
+          path: evidence/
+          retention-days: 90
+
+  mutations:
+    needs: meta
+    if: inputs.mutations_dir != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: artex
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: artextest
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U artex"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ARTEX_PG_DSN: postgres://artex:testpass@localhost:5432/artextest?sslmode=disable
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - name: Every mutant must be killed
+        # Patch format (testdata/mutations/<id>/*.patch): line 1 "# run: <go test -run regex> <package>",
+        # line 2 "# expect: FAIL", then a unified diff. For each patch: the selected tests must PASS on the
+        # unmodified tree (baseline), the diff must apply, and with it at least one selected test must FAIL
+        # (a build failure does not count). It runs without -race first; a mutant that survives is retried
+        # with -race (for race properties) and is killed only if a test then fails. A survivor fails the job.
+        env:
+          SHA: ${{ needs.meta.outputs.sha }}
+          DIR: ${{ inputs.mutations_dir }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "::error::checked out the wrong commit"; exit 1; }
+          echo "$SHA" > evidence/sha.txt
+          [ -d "$DIR" ] || { echo "::error::$DIR does not exist at $SHA"; exit 1; }
+          shopt -s nullglob
+          patches=("$DIR"/*.patch)
+          [ "${#patches[@]}" -gt 0 ] || { echo "::error::no *.patch in $DIR"; exit 1; }
+          # failed TEST names from a go test -json stream (top-level and subtests)
+          failed() { python3 -I -c 'import json,sys
+          n=0
+          for l in open(sys.argv[1],errors="replace"):
+              try: e=json.loads(l)
+              except ValueError: continue
+              if e.get("Test") and e.get("Action")=="fail": n+=1
+          print(n)' "$1"; }
+          table=evidence/mutations.md
+          printf '| Mutant | Selection | Baseline | Result | Failed tests |\n|---|---|---|---|---|\n' > "$table"
+          survivors=0
+          for p in "${patches[@]}"; do
+            m=$(basename "$p" .patch)
+            l1=$(sed -n 1p "$p"); l2=$(sed -n 2p "$p")
+            if [[ ! "$l1" =~ ^#\ run:\ (.+)\ ([^\ ]+)$ ]] || [ "$l2" != "# expect: FAIL" ]; then
+              echo "| $m | bad header | - | INVALID | - |" >> "$table"; survivors=$((survivors + 1)); continue
+            fi
+            rx="${BASH_REMATCH[1]}"; pkg="${BASH_REMATCH[2]}"
+            [[ "$pkg" =~ ^\./[A-Za-z0-9/_.-]*$ ]] || { echo "| $m | bad package $pkg | - | INVALID | - |" >> "$table"; survivors=$((survivors + 1)); continue; }
+            tail -n +3 "$p" > "/tmp/$m.diff"
+            base=PASS
+            go test -json -count=1 -timeout 25m -run "$rx" "$pkg" > "evidence/$m.baseline.json" || base=FAIL
+            if [ "$base" != PASS ] || [ "$(failed "evidence/$m.baseline.json")" != 0 ]; then
+              echo "| $m | \`$rx\` $pkg | FAIL | INVALID (baseline does not pass) | - |" >> "$table"; survivors=$((survivors + 1)); continue
+            fi
+            git apply --check "/tmp/$m.diff" || { echo "| $m | \`$rx\` $pkg | PASS | INVALID (does not apply) | - |" >> "$table"; survivors=$((survivors + 1)); continue; }
+            git apply "/tmp/$m.diff"
+            result=SURVIVED
+            go test -json -count=1 -timeout 25m -run "$rx" "$pkg" > "evidence/$m.json" || true
+            n=$(failed "evidence/$m.json")
+            if [ "$n" != 0 ]; then result=KILLED; else
+              go test -json -race -count=1 -timeout 25m -run "$rx" "$pkg" > "evidence/$m.race.json" || true
+              n=$(failed "evidence/$m.race.json")
+              [ "$n" != 0 ] && result="KILLED (-race)"
+            fi
+            git apply -R "/tmp/$m.diff"
+            git diff --quiet && [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "::error::tree not restored after $m"; exit 1; }
+            [ "$result" = SURVIVED ] && survivors=$((survivors + 1))
+            echo "| $m | \`$rx\` $pkg | PASS | $result | $n |" >> "$table"
+          done
+          tee -a "$GITHUB_STEP_SUMMARY" < "$table"
+          [ "$survivors" -eq 0 ] || { echo "::error::$survivors mutant(s) survived or were invalid"; exit 1; }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutations-${{ needs.meta.outputs.sha }}
+          path: evidence/
+          retention-days: 90

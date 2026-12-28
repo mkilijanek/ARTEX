@@ -1,0 +1,5 @@
+# ./sandbox tests whose SKIP is accepted in the race-sandbox job (run as root, so the root-only tests run):
+# the live-Docker tests, which run in the b19-live job against the RC images instead.
+TestDockerSandboxE2EContainment
+TestDockerWorkerPanelPathLive
+TestDockerWorkerTaskDirAtBothPaths
