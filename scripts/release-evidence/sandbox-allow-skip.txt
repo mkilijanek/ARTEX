@@ -3,3 +3,4 @@
 TestDockerSandboxE2EContainment
 TestDockerWorkerPanelPathLive
 TestDockerWorkerTaskDirAtBothPaths
+TestDockerWorkerHardeningLive
