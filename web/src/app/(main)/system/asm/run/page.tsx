@@ -22,7 +22,10 @@ import {
   type ASMArtifact,
   type ASMChangesView,
   type ASMCoverageView,
+  type ASMPreviewContent,
+  type ASMPreviewFailureKind,
   type ASMRun,
+  artifactPreviewContent,
   COVERAGE_UNKNOWN_OUTCOME,
   coverageChecks,
   coverageDetailLabel,
@@ -36,8 +39,7 @@ import {
   outOfWindowLabel,
   parseChanges,
   parseCoverage,
-  prettyJson,
-  previewText,
+  previewFailure,
   runCounters,
   runDuration,
   runIsActive,
@@ -46,14 +48,30 @@ import {
 import { errMsg, RunStatusBadge, ToneBadge, when } from "../_components/asm-bits";
 import { ASMSections } from "../_components/asm-sections";
 
-interface Preview {
-  name: string;
-  text: string;
-  cut: boolean; // the view is not the whole stored file
-  storedTruncated: boolean; // the server cut the file at its size cap
-  changes: ASMChangesView | null;
-  coverage: ASMCoverageView | null;
-}
+// Preview is the View pane of one run file (#773). It is shown, scrolled to and focused as soon as View is pressed,
+// so the loading state, the failure or the content is visible where the user looks; before #773 the pane was added
+// below the files table, off screen, and View looked like it did nothing.
+type Preview =
+  | { name: string; state: "loading" }
+  | { name: string; state: "error"; kind: ASMPreviewFailureKind; message: string }
+  | {
+      name: string;
+      state: "ready";
+      content: ASMPreviewContent;
+      text: string;
+      cut: boolean; // the view is not the whole stored file
+      storedTruncated: boolean; // the server cut the file at its size cap
+      changes: ASMChangesView | null;
+      coverage: ASMCoverageView | null;
+    };
+
+const FAILURE_TITLE: Record<ASMPreviewFailureKind, string> = {
+  not_found: "File not found",
+  forbidden: "Access denied",
+  network: "Network error",
+  server: "Server error",
+  other: "The file cannot be shown",
+};
 
 function save(blob: Blob, name: string) {
   const url = URL.createObjectURL(blob);
@@ -251,6 +269,9 @@ function RunInner() {
   const [tz, setTz] = React.useState(""); // the schedule's IANA timezone; until it is known the times show UTC, named
   const [preview, setPreview] = React.useState<Preview | null>(null);
   const [loadingName, setLoadingName] = React.useState("");
+  const previewRef = React.useRef<HTMLDivElement>(null);
+  const previewSeq = React.useRef(0); // the latest View; an older answer that arrives later is dropped
+  const [revealSeq, setRevealSeq] = React.useState(0);
 
   const load = React.useCallback(() => {
     if (!id) return;
@@ -299,24 +320,41 @@ function RunInner() {
     }
   };
 
+  // Each View brings the pane into sight once, when it is pressed; loading the content does not move the page again.
+  React.useEffect(() => {
+    if (revealSeq === 0) return;
+    const el = previewRef.current;
+    el?.scrollIntoView({ block: "start" });
+    el?.focus({ preventScroll: true });
+  }, [revealSeq]);
+
   const show = async (name: string) => {
+    const seq = ++previewSeq.current;
     setLoadingName(name);
+    setPreview({ name, state: "loading" });
+    setRevealSeq(seq);
     try {
       const { blob, truncated } = await api.asmArtifactBlob(id, name);
       const full = await blob.text();
-      const { text, truncated: cut } = previewText(name.endsWith(".json") ? prettyJson(full) : full);
+      if (seq !== previewSeq.current) return;
+      const content = artifactPreviewContent(name, full);
       setPreview({
         name,
-        text,
-        cut,
+        state: "ready",
+        content,
+        text: content.kind === "empty" ? "" : content.text,
+        cut: content.kind !== "empty" && content.cut,
         storedTruncated: truncated,
         changes: name === "changes.json" ? parseChanges(full) : null,
         coverage: name === "coverage.json" ? parseCoverage(full) : null,
       });
     } catch (e) {
+      if (seq !== previewSeq.current) return;
+      const failure = previewFailure(e);
+      setPreview({ name, state: "error", ...failure });
       toast.error(`Preview failed: ${errMsg(e)}`);
     } finally {
-      setLoadingName("");
+      if (seq === previewSeq.current) setLoadingName("");
     }
   };
 
@@ -511,10 +549,17 @@ function RunInner() {
       ) : null}
 
       {preview ? (
-        <Card>
+        <Card
+          ref={previewRef}
+          tabIndex={-1}
+          role="region"
+          aria-label={`Preview of ${preview.name}`}
+          aria-busy={preview.state === "loading"}
+          className="scroll-mt-4 outline-none focus-visible:ring-2"
+        >
           <CardHeader>
             <CardTitle className="font-mono text-base">{preview.name}</CardTitle>
-            {preview.storedTruncated || preview.cut ? (
+            {preview.state === "ready" && (preview.storedTruncated || preview.cut) ? (
               <CardDescription>
                 {preview.storedTruncated ? "The stored file was cut at its size cap. " : ""}
                 {preview.cut ? "Only the start is shown here; download the file for the rest." : ""}
@@ -522,60 +567,90 @@ function RunInner() {
             ) : null}
           </CardHeader>
           <CardContent>
-            {preview.coverage ? <CoverageView view={preview.coverage} text={preview.text} /> : null}
-            {!preview.coverage && preview.changes ? (
-              <div className="space-y-3">
-                {preview.changes.initial ? (
-                  <p className="text-muted-foreground text-xs">
-                    First run: there was no baseline, so everything is new.
-                  </p>
-                ) : null}
-                {!preview.changes.complete ? (
-                  <p className="text-muted-foreground text-xs">
-                    The run is partial: removals and resolved findings are not concluded.
-                  </p>
-                ) : null}
-                {preview.changes.coverageError ? (
-                  <p className="text-destructive text-xs">
-                    Coverage error: {preview.changes.coverageError}. The run had no usable coverage manifest, so nothing
-                    was removed, closed or resolved.
-                  </p>
-                ) : null}
-                {preview.changes.rows.map((row) => (
-                  <details
-                    key={row.key}
-                    open={
-                      row.items.length > 0 &&
-                      ["new_assets", "removed_assets", "new_findings", "resolved_findings"].includes(row.key)
-                    }
-                  >
-                    <summary className="cursor-pointer text-sm font-medium">
-                      {row.label} <span className="text-muted-foreground">({row.items.length})</span>
-                    </summary>
-                    <ul className="mt-1 list-disc pl-5 font-mono text-xs break-all">
-                      {row.items.map((it, i) => (
-                        // biome-ignore lint/suspicious/noArrayIndexKey: a static list, rendered once.
-                        <li key={i}>{it}</li>
-                      ))}
-                    </ul>
-                  </details>
-                ))}
-                <details>
-                  <summary className="text-muted-foreground cursor-pointer text-xs">Raw file</summary>
-                  <pre className="bg-muted mt-2 max-h-[60vh] overflow-auto rounded-md p-3 text-xs whitespace-pre-wrap break-all">
-                    {preview.text}
-                  </pre>
-                </details>
-              </div>
+            {preview.state === "loading" ? (
+              <p role="status" className="text-muted-foreground text-sm">
+                Loading {preview.name}...
+              </p>
             ) : null}
-            {preview.coverage || preview.changes ? null : (
-              <pre className="bg-muted max-h-[70vh] overflow-auto rounded-md p-3 text-xs whitespace-pre-wrap break-all">
-                {preview.text}
-              </pre>
-            )}
+            {preview.state === "error" ? (
+              <Alert variant="destructive">
+                <AlertTitle>{FAILURE_TITLE[preview.kind]}</AlertTitle>
+                <AlertDescription>{preview.message}</AlertDescription>
+              </Alert>
+            ) : null}
+            {preview.state === "ready" ? <ReadyPreview preview={preview} /> : null}
           </CardContent>
         </Card>
       ) : null}
+    </div>
+  );
+}
+
+// ReadyPreview shows a fetched run file: the change and coverage views of their files, otherwise the text. JSON that
+// does not parse is shown raw under a warning; an empty file says so. All of it is React text, never markup.
+function ReadyPreview({ preview }: { preview: Extract<Preview, { state: "ready" }> }) {
+  const { content } = preview;
+  if (content.kind === "empty") return <p className="text-muted-foreground text-sm">The file is empty.</p>;
+  return (
+    <div className="space-y-3">
+      {content.kind === "invalid_json" ? (
+        <Alert>
+          <AlertTitle>Not valid JSON: shown as raw text</AlertTitle>
+          <AlertDescription>
+            {preview.storedTruncated ? "The stored file was cut at its size cap, so it is not complete JSON. " : ""}
+            Parse error: {content.error}
+          </AlertDescription>
+        </Alert>
+      ) : null}
+      {preview.coverage ? <CoverageView view={preview.coverage} text={preview.text} /> : null}
+      {!preview.coverage && preview.changes ? (
+        <div className="space-y-3">
+          {preview.changes.initial ? (
+            <p className="text-muted-foreground text-xs">First run: there was no baseline, so everything is new.</p>
+          ) : null}
+          {!preview.changes.complete ? (
+            <p className="text-muted-foreground text-xs">
+              The run is partial: removals and resolved findings are not concluded.
+            </p>
+          ) : null}
+          {preview.changes.coverageError ? (
+            <p className="text-destructive text-xs">
+              Coverage error: {preview.changes.coverageError}. The run had no usable coverage manifest, so nothing was
+              removed, closed or resolved.
+            </p>
+          ) : null}
+          {preview.changes.rows.map((row) => (
+            <details
+              key={row.key}
+              open={
+                row.items.length > 0 &&
+                ["new_assets", "removed_assets", "new_findings", "resolved_findings"].includes(row.key)
+              }
+            >
+              <summary className="cursor-pointer text-sm font-medium">
+                {row.label} <span className="text-muted-foreground">({row.items.length})</span>
+              </summary>
+              <ul className="mt-1 list-disc pl-5 font-mono text-xs break-all">
+                {row.items.map((it, i) => (
+                  // biome-ignore lint/suspicious/noArrayIndexKey: a static list, rendered once.
+                  <li key={i}>{it}</li>
+                ))}
+              </ul>
+            </details>
+          ))}
+          <details>
+            <summary className="text-muted-foreground cursor-pointer text-xs">Raw file</summary>
+            <pre className="bg-muted mt-2 max-h-[60vh] overflow-auto rounded-md p-3 text-xs whitespace-pre-wrap break-all">
+              {preview.text}
+            </pre>
+          </details>
+        </div>
+      ) : null}
+      {preview.coverage || preview.changes ? null : (
+        <pre className="bg-muted max-h-[70vh] overflow-auto rounded-md p-3 text-xs whitespace-pre-wrap break-all">
+          {preview.text}
+        </pre>
+      )}
     </div>
   );
 }
