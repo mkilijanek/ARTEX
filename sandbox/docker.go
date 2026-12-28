@@ -40,6 +40,10 @@ type taskContainers struct {
 	proxyID   string
 	netName   string
 	scopeHash string
+	// lifecycleGen counts the Kill and Delete calls on this task. It changes only under
+	// cleanupMu. Exec reads it when it picks the worker: an exec that a stale worker
+	// refused is renewed only if no Kill (pause/stop) or Delete happened since (#780).
+	lifecycleGen uint64
 	// cleanupMu serializes creation, recovery on exec, and cleanup for this task.
 	// Commands may execute concurrently, but lifecycle changes share this lock.
 	cleanupMu sync.Mutex
@@ -65,6 +69,10 @@ type DockerBackend struct {
 	http  *http.Client
 	mu    sync.Mutex
 	tasks map[string]*taskContainers
+	// beforeExecCreate is nil outside tests. Tests set it to act in the window after an
+	// exec picked its worker and before it asks Docker to create the exec, where a sibling
+	// exec's cleanup can remove that worker (#780).
+	beforeExecCreate func(taskID, workerID string)
 }
 
 // NewDockerBackend creates a DockerBackend talking to cfg.SocketPath.
@@ -455,7 +463,17 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 	if !current {
 		return nil, fmt.Errorf("%w: task %s was deleted", ErrNotFound, taskID)
 	}
+	if err := b.ensureLocked(ctx, tc, scopeDomains, scopeCIDRs); err != nil {
+		return nil, err
+	}
+	return tc, nil
+}
 
+// ensureLocked makes the worker, proxy and network of tc exist and run. It must be
+// called with tc.cleanupMu held, for a tc that is still the task's current entry: it
+// never adds a task to the map, so it cannot bring back a deleted task.
+func (b *DockerBackend) ensureLocked(ctx context.Context, tc *taskContainers, scopeDomains, scopeCIDRs []string) error {
+	taskID := tc.taskID
 	netName := b.cfg.TaskNetPrefix + taskID
 	tc.netName = netName
 	proxyName := "artex-egress-" + taskID
@@ -474,7 +492,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 			tc.workerID = ""
 		}
 		if proxyOK && workerOK {
-			return tc, nil
+			return nil
 		}
 	}
 
@@ -495,10 +513,10 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 
 	// Ensure per-task internal network (no direct egress) and shared egress-net for the proxy.
 	if err := b.ensureNetwork(ctx, netName, true, taskID); err != nil {
-		return nil, err
+		return err
 	}
 	if err := b.ensureNetwork(ctx, b.cfg.EgressNet, false, ""); err != nil {
-		return nil, err
+		return err
 	}
 
 	// Recreate proxy if missing or scope changed.
@@ -533,15 +551,15 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 		}
 		pid, err := b.createContainer(ctx, proxyName, proxySpec)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if err := b.connectNetwork(ctx, b.cfg.EgressNet, pid); err != nil {
 			b.removeContainer(ctx, pid)
-			return nil, err
+			return err
 		}
 		if err := b.startContainer(ctx, pid); err != nil {
 			b.removeContainer(ctx, pid)
-			return nil, err
+			return err
 		}
 		tc.proxyID = pid
 		tc.scopeHash = sh
@@ -556,7 +574,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 			rerr := b.removeContainer(cctx, tc.workerID)
 			cancel()
 			if rerr != nil {
-				return nil, fmt.Errorf("worker of task %s cannot be started (%v) or removed: %w", taskID, err, rerr)
+				return fmt.Errorf("worker of task %s cannot be started (%v) or removed: %w", taskID, err, rerr)
 			}
 			b.clearWorkerID(tc, tc.workerID)
 		}
@@ -608,52 +626,105 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 		}
 		wid, err := b.createContainer(ctx, workerName, workerSpec)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if err := b.startContainer(ctx, wid); err != nil {
 			b.removeContainer(ctx, wid)
-			return nil, err
+			return err
 		}
 		tc.workerID = wid
 	}
 
-	return tc, nil
+	return nil
 }
+
+// errExecNotCreated marks an exec that Docker refused at create (HTTP 404 or 409): no exec
+// instance exists, so the command never ran. It is the only outcome Exec may renew (#780).
+var errExecNotCreated = errors.New("exec not created")
+
+// execRefused is an exec that never reached Docker's exec start, on workerID.
+type execRefused struct {
+	workerID string
+	err      error
+}
+
+func (e *execRefused) Error() string { return e.err.Error() }
+func (e *execRefused) Unwrap() error { return e.err }
 
 // Exec runs req.Argv directly inside the task's worker container via /usr/local/bin/artex-exec-wrap
 // (zero shell interpolation, isolated process group, SIGTERM -> 5s -> SIGKILL on timeout).
 //
-// The worker is shared by all intents of a task, and a cancelled exec removes it. An exec that hits the removed worker
-// before its command started is retried once on a new one; a command that ran never is.
+// All execs of a task share one worker, and a sibling exec's timeout or cancellation
+// removes it on purpose (removeExecWorker). An exec that picked that worker just before
+// can find it gone. It is renewed once, on a new worker, only when the runner's own state
+// proves the command never ran: the worker was gone before any Docker call, or Docker
+// refused to create the exec (no exec instance exists). Nothing from exec start onward
+// (stream, inspect, exit code, output) is ever a reason to run the command again, and the
+// renewal respects Delete, Kill and cancellation (renewStaleWorker).
 func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest) (ExecResponse, error) {
-	resp, err := b.execOnce(ctx, taskID, req)
-	if ctx.Err() == nil && execNeverStarted(resp, err) {
-		time.Sleep(750 * time.Millisecond) // the removal may still be running
-		return b.execOnce(ctx, taskID, req)
-	}
-	return resp, err
-}
-
-func execNeverStarted(resp ExecResponse, err error) bool {
-	if err != nil {
-		return errors.Is(err, ErrNotFound) || strings.Contains(err.Error(), "create exec: HTTP 404") || strings.Contains(err.Error(), "create exec: HTTP 409")
-	}
-	out := strings.TrimSpace(resp.Stdout + resp.Stderr)
-	return resp.ExitCode >= 126 && resp.ExitCode <= 128 && strings.HasPrefix(out, "OCI runtime exec failed") &&
-		(strings.Contains(out, "stopped container") || strings.Contains(out, "is not running"))
-}
-
-func (b *DockerBackend) execOnce(ctx context.Context, taskID string, req ExecRequest) (ExecResponse, error) {
 	start := time.Now()
 	tc, err := b.ensureTask(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs)
 	if err != nil {
 		return ExecResponse{}, err
 	}
 	tc.cleanupMu.Lock()
-	workerID := tc.workerID
+	workerID, gen := tc.workerID, tc.lifecycleGen
 	tc.cleanupMu.Unlock()
+	resp, err := b.execIn(ctx, tc, workerID, req, start)
+	var refused *execRefused
+	if !errors.As(err, &refused) {
+		return resp, err
+	}
+	renewed, rerr := b.renewStaleWorker(ctx, tc, refused.workerID, gen, req)
+	if rerr != nil {
+		// Not renewed: report the refusal itself, with the reason it was not renewed.
+		return ExecResponse{}, fmt.Errorf("%w (not retried: %v)", refused.err, rerr)
+	}
+	resp, err = b.execIn(ctx, tc, renewed, req, start)
+	if errors.As(err, &refused) {
+		return resp, refused.err // the second refusal is the result: no further attempt
+	}
+	return resp, err
+}
+
+// renewStaleWorker decides, under the task's lifecycle lock, whether an exec refused on
+// staleID may run once more, and prepares the worker it runs on. The lock also waits for
+// a sibling's removal that is still in progress. It refuses when the caller is cancelled,
+// the task was deleted (its entry is no longer current), a Kill or Delete happened since
+// the worker was picked (gen changed: a pause, stop or delete), or staleID is still the
+// task's recorded worker (Docker refused the exec, but the runner did not remove that
+// worker, so it is not a sibling cleanup). It never creates a task entry.
+func (b *DockerBackend) renewStaleWorker(ctx context.Context, tc *taskContainers, staleID string, gen uint64, req ExecRequest) (string, error) {
+	tc.cleanupMu.Lock()
+	defer tc.cleanupMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	b.mu.Lock()
+	current := b.tasks[tc.taskID] == tc
+	b.mu.Unlock()
+	switch {
+	case !current:
+		return "", fmt.Errorf("%w: task %s was deleted", ErrNotFound, tc.taskID)
+	case tc.lifecycleGen != gen:
+		return "", fmt.Errorf("task %s was stopped or deleted meanwhile", tc.taskID)
+	case staleID != "" && tc.workerID == staleID:
+		return "", fmt.Errorf("worker %s of task %s was not removed by the runner", staleID, tc.taskID)
+	}
+	if err := b.ensureLocked(ctx, tc, req.ScopeDomains, req.ScopeCIDRs); err != nil {
+		return "", err
+	}
+	return tc.workerID, nil
+}
+
+// execIn runs req once on workerID. An *execRefused error means the command never ran.
+func (b *DockerBackend) execIn(ctx context.Context, tc *taskContainers, workerID string, req ExecRequest, start time.Time) (ExecResponse, error) {
+	taskID := tc.taskID
 	if workerID == "" {
-		return ExecResponse{}, fmt.Errorf("%w: task %s worker was removed", ErrNotFound, taskID)
+		return ExecResponse{}, &execRefused{err: fmt.Errorf("%w: task %s worker was removed", ErrNotFound, taskID)}
+	}
+	if b.beforeExecCreate != nil {
+		b.beforeExecCreate(taskID, workerID)
 	}
 
 	// Wrap argv with artex-exec-wrap so every exec gets its own process group,
@@ -686,7 +757,12 @@ func (b *DockerBackend) execOnce(ctx context.Context, taskID string, req ExecReq
 	defer createResp.Body.Close()
 	if createResp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(createResp.Body, 4096))
-		return ExecResponse{}, fmt.Errorf("create exec: HTTP %d: %s", createResp.StatusCode, string(raw))
+		err := fmt.Errorf("create exec: HTTP %d: %s", createResp.StatusCode, strings.TrimSpace(string(raw)))
+		if createResp.StatusCode == http.StatusNotFound || createResp.StatusCode == http.StatusConflict {
+			// No such container, or it is not running: Docker created no exec instance.
+			return ExecResponse{}, &execRefused{workerID: workerID, err: fmt.Errorf("%w: %w", errExecNotCreated, err)}
+		}
+		return ExecResponse{}, err
 	}
 	var created struct {
 		ID string `json:"Id"`
@@ -790,6 +866,7 @@ func (b *DockerBackend) Kill(ctx context.Context, taskID string) error {
 
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
+	tc.lifecycleGen++
 	if tc.workerID == "" {
 		return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
 	}
@@ -921,6 +998,7 @@ func (b *DockerBackend) Delete(ctx context.Context, taskID string) error {
 
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
+	tc.lifecycleGen++
 
 	cctx, cancel := cleanupContext(ctx)
 	defer cancel()
