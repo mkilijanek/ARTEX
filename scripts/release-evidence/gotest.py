@@ -9,6 +9,15 @@ Stdlib only. Two subcommands:
       must match exactly one partition. Prints the GitHub matrix JSON on the line `matrix=<json>` and a coverage
       report; exit 1 if a test matches zero or two partitions, if a partition is empty, or if there are no tests.
 
+  mutant JSON [--baseline]
+      Classifies one mutant run. KILLED only if a selected test failed with an assertion line (a _test.go:N
+      output) and there is no build failure, panic, crash or timeout; a clean pass is SURVIVED; everything else
+      is INVALID(<reason>). With --baseline, the run must be a clean pass with at least one test (BASELINE_PASS).
+
+  record --dir D --code-sha S --workflow-sha W --run-id I --run-attempt N --needs JSON
+      Writes the evidence record of a run: SHAs, run ID and attempt, image provenance and digests, base image
+      digests, and a per-gate table with PASS / FAIL / NOT_RUN and the per-test SKIPs (never folded into PASS).
+
   verdict JSON [--expect A,B] [--want-count N] [--allow-skip-file F] [--allow-skip A,B] [--deny-skip A,B]
       Reads one `go test -json` stream. Exit 0 only if: the package passed; no top-level test failed; there is
       no DATA RACE and no timeout panic; every --expect test ran and PASSED (a SKIP or a missing test fails);
@@ -142,6 +151,126 @@ def cmd_verdict(a):
     return 0
 
 
+# Markers in a go test -json stream that make a mutant run INVALID rather than a kill: the failure did not come
+# from an assertion of a selected test but from the build, a crash, a timeout or the environment.
+BUILD_MARKERS = ("[build failed]", "[setup failed]")
+TIMEOUT_MARKER = "panic: test timed out"
+# Go prints these at the start of a line when the test binary itself dies.
+PANIC_PREFIXES = ("panic: ", "fatal error: ", "SIGSEGV", "SIGBUS", "signal: killed")
+
+
+def classify_run(path):
+    """Classify one go test -json run. Returns (kind, detail, failed_tests).
+
+    kind is one of PASS (package pass, at least one test ran, none failed), ASSERTION_FAIL (at least one top-level
+    or sub test failed with an assertion line from a _test.go file, and no build/timeout/panic marker), or an
+    INVALID reason: BUILD, TIMEOUT, PANIC, NO_TESTS, PACKAGE_FAIL_WITHOUT_TEST_FAIL, FAIL_WITHOUT_ASSERTION,
+    NO_RESULT."""
+    pkg, tests, failed, assertion, outs, events = None, set(), [], set(), [], 0
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                outs.append(line)  # non-JSON lines: build output printed by go test -json itself
+                continue
+            events += 1
+            act, t = e.get("Action"), e.get("Test")
+            if act in ("build-output", "build-fail") or e.get("FailedBuild"):
+                outs.append("[build failed]\n")
+            if act == "output":
+                o = e.get("Output", "")
+                outs.append(o)
+                if t and "_test.go:" in o:
+                    assertion.add(t)
+            elif act in ("pass", "fail", "skip"):
+                if t is None:
+                    pkg = act
+                else:
+                    tests.add(t)
+                    if act == "fail":
+                        failed.append(t)
+    text = "".join(outs)
+    lines = text.splitlines()
+    if any(m in text for m in BUILD_MARKERS):
+        return "BUILD", "build or setup failed", failed
+    if TIMEOUT_MARKER in text:
+        return "TIMEOUT", "the test binary hit -timeout", failed
+    if any(l.startswith(PANIC_PREFIXES) for l in lines):
+        return "PANIC", "a panic or crash of the test binary", failed
+    if pkg is None:
+        return "NO_RESULT", "no package result (infrastructure?)", failed
+    if pkg == "pass":
+        if not tests:
+            return "NO_TESTS", "the selection ran no test", failed
+        return ("PASS", "package pass", failed) if not failed else ("PACKAGE_FAIL_WITHOUT_TEST_FAIL", "inconsistent", failed)
+    if not failed:
+        return "PACKAGE_FAIL_WITHOUT_TEST_FAIL", "package failed but no test failed", failed
+    # A failed test counts only with an assertion line of its own or of one of its subtests.
+    asserted = [t for t in failed if t in assertion or any(a.startswith(t + "/") for a in assertion)]
+    if not asserted:
+        return "FAIL_WITHOUT_ASSERTION", "tests failed without an assertion line", failed
+    return "ASSERTION_FAIL", "selected test(s) failed an assertion", failed
+
+
+def cmd_mutant(a):
+    kind, detail, failed = classify_run(a.json)
+    names = ",".join(sorted({t.split("/", 1)[0] for t in failed}))
+    if a.baseline:
+        result = "BASELINE_PASS" if kind == "PASS" else f"INVALID(baseline {kind}: {detail})"
+    elif kind == "ASSERTION_FAIL":
+        result = "KILLED"
+    elif kind == "PASS":
+        result = "SURVIVED"
+    else:
+        result = f"INVALID({kind}: {detail})"
+    print(f"RESULT {result}")
+    print(f"FAILED {names or '-'}")
+    return 0 if result in ("KILLED", "BASELINE_PASS") else 1
+
+
+GATES = ("b19-live", "race-sandbox", "race-server-plan", "race-server", "mutations")
+JOB_STATUS = {"success": "PASS", "failure": "FAIL", "cancelled": "NOT_RUN (cancelled)", "skipped": "NOT_RUN (not requested or skipped)"}
+
+
+def cmd_record(a):
+    import glob
+    import os
+    needs = json.loads(a.needs)
+    def read(pattern):
+        out = []
+        for f in sorted(glob.glob(os.path.join(a.dir, pattern))):
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                out.append(fh.read().strip())
+        return "\n".join(out)
+    o = ["# Release evidence record", "",
+         f"- Code SHA (input ref): `{a.code_sha}`",
+         f"- Workflow SHA (`github.workflow_sha`): `{a.workflow_sha}`",
+         f"- Run: `{a.run_id}`, attempt `{a.run_attempt}`", ""]
+    prov = read("b19-live-*/provenance.txt")
+    o += ["## Images", "", f"Provenance: {prov or 'NOT_RUN (b19-live produced no record)'}", "", "```",
+          read("b19-live-*/images.txt") or "(none)", "```", "", "Base images (FROM references of the Dockerfiles):",
+          "", "```", read("b19-live-*/base-images.txt") or "(none)", "```", ""]
+    o += ["## Gates", "", "| Gate | Result | Skipped tests (listed, never PASS) | Not run tests |", "|---|---|---|---|"]
+    rc = 0
+    for g in GATES:
+        res = JOB_STATUS.get(needs.get(g, {}).get("result", ""), "NOT_RUN (no result)")
+        rc |= res == "FAIL"
+        skips, notrun = [], []
+        for f in sorted(glob.glob(os.path.join(a.dir, f"{g}-*", "*.md"))):
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                for l in fh:
+                    m = re.match(r"^\| `([^`]+)` \| (SKIP[^|]*|NOT_RUN)\s*\|", l)
+                    if m:
+                        (notrun if m.group(2) == "NOT_RUN" else skips).append(f"{m.group(1)} ({m.group(2).strip()})")
+        o.append(f"| {g} | {res} | {', '.join(skips) or '-'} | {', '.join(notrun) or '-'} |")
+    mut = read("mutations-*/mutations.md")
+    if mut:
+        o += ["", "## Mutations", "", mut]
+    print("\n".join(o))
+    return 1 if rc else 0
+
+
 def main():
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -156,8 +285,18 @@ def main():
     v.add_argument("--allow-skip-file")
     v.add_argument("--deny-skip")
     v.add_argument("--allow-subtest-skip", help="Parent/sub names whose SKIP under a required test is accepted (none today)")
+    m = sub.add_parser("mutant", help="classify one mutant (or baseline) run: KILLED only on an assertion failure")
+    m.add_argument("json")
+    m.add_argument("--baseline", action="store_true")
+    r = sub.add_parser("record", help="write the evidence record (Markdown) of a workflow run")
+    r.add_argument("--dir", required=True)
+    r.add_argument("--code-sha", required=True)
+    r.add_argument("--workflow-sha", required=True)
+    r.add_argument("--run-id", required=True)
+    r.add_argument("--run-attempt", required=True)
+    r.add_argument("--needs", required=True, help="toJSON(needs) of the record job")
     a = p.parse_args()
-    return cmd_partitions(a) if a.cmd == "partitions" else cmd_verdict(a)
+    return {"partitions": cmd_partitions, "verdict": cmd_verdict, "mutant": cmd_mutant, "record": cmd_record}[a.cmd](a)
 
 
 if __name__ == "__main__":

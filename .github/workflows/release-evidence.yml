@@ -1,12 +1,16 @@
 # Release evidence on a disposable GitHub-hosted runner (#559). Dispatch only, for one exact commit (the RC SHA):
 #
-#   b19-live       builds the worker and egress images from that commit (tagged :local, as the tests expect), then
+#   b19-live       pulls the given image digests or rebuilds the images from that commit (tagged :local), then
 #                  runs the live-Docker sandbox tests (checklist row B19) with -race against the runner's own daemon.
 #   race-sandbox   go test -race ./sandbox, as root so the root-only tests run; only the live-Docker tests may skip.
 #   race-server    go test -race ./server in partitions (one job each, -timeout 25m as in ci.yml), after a check
 #                  that every top-level test of ./server is in exactly one partition.
-#   mutations      optional: every testdata/mutations/<id>/*.patch must make its named tests FAIL.
+#   mutations      optional: every testdata/mutations/<id>/*.patch must make a selected test fail an assertion
+#                  (build failure, panic, timeout or infrastructure error = INVALID, never a kill).
+#   record         the evidence record: code SHA, workflow SHA, run ID/attempt, image provenance ("RC digest" or
+#                  "REBUILD, not RC digests"), base image digests, and PASS / FAIL / NOT_RUN per gate with SKIPs apart.
 #
+# The verdict scripts are checked out from the workflow's own commit (github.workflow_sha), not from the tested ref.
 # Every job fails on a skipped required test (a SKIP is not a PASS) and uploads its go test -json, the SHA and the
 # environment as an artifact. Read-only token, no secrets, no environment, no registry login, nothing is pushed or
 # published, no pull_request_target, hosted runners only. workflow_dispatch works once this file is on main.
@@ -52,6 +56,9 @@ env:
   GOPROXY: https://proxy.golang.org,direct
   GOSUMDB: sum.golang.org
   TMPDIR: /tmp
+  # gotest.py and its lists come from the workflow's own commit (github.workflow_sha), checked out beside the
+  # tested code, so the ref under test can neither lack nor alter the verdict logic.
+  EVIDENCE_TOOLS: .evidence-tools/scripts/release-evidence
 
 jobs:
   meta:
@@ -89,6 +96,13 @@ jobs:
         with:
           ref: ${{ needs.meta.outputs.sha }}
           persist-credentials: false
+      - name: Evidence tools from the workflow's own commit (never from the tested ref)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .evidence-tools
+          persist-credentials: false
+          sparse-checkout: scripts/release-evidence
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
@@ -135,9 +149,13 @@ jobs:
           fi
           echo "$note" | tee evidence/provenance.txt
           { echo "### Image provenance"; echo; echo "$note"; } >> "$GITHUB_STEP_SUMMARY"
-          for i in artex-worker:local artex-egress-proxy:local; do
-            echo "$i id=$(docker image inspect -f '{{.Id}}' "$i") repodigests=$(docker image inspect -f '{{json .RepoDigests}}' "$i")"
-          done | tee evidence/images.txt
+          if [ -n "$WIMG" ]; then
+            printf 'RC digest: artex-worker:local = %s\nRC digest: artex-egress-proxy:local = %s\n' "$WIMG" "$EIMG"
+          else
+            for i in artex-worker:local artex-egress-proxy:local; do
+              echo "REBUILD, not RC digests: $i = local image ID $(docker image inspect -f '{{.Id}}' "$i")"
+            done
+          fi | tee evidence/images.txt
           # Base images: the FROM references of both Dockerfiles at this commit and the digest they resolve to now
           # (for a rebuild, the ones --pull just used; for published images, the current digest of the same refs).
           for ref in $(awk 'toupper($1)=="FROM" {for (i=2;i<=NF;i++) if ($i !~ /^--/) {print $i; break}}' Dockerfile.worker Dockerfile.egress-proxy | sort -u); do
@@ -163,7 +181,7 @@ jobs:
             # No pipe here: the verdict's exit status is kept, and the verdict file must hold exactly one
             # "VERDICT: PASS" line and no FAIL; a missing or garbled verdict is a FAIL.
             vrc=0
-            python3 -I scripts/release-evidence/gotest.py verdict "$base.json" --expect "$expect" > "$base.md" 2>&1 || vrc=$?
+            python3 -I "$EVIDENCE_TOOLS/gotest.py" verdict "$base.json" --expect "$expect" > "$base.md" 2>&1 || vrc=$?
             passes=$(grep -c '^VERDICT: PASS$' "$base.md" || true)
             if [ "$vrc" -ne 0 ] || [ "$passes" -ne 1 ] || grep -q '^VERDICT: FAIL' "$base.md"; then
               rc=1; echo "::error::B19 $pkg: verdict exit $vrc, $passes PASS line(s)"
@@ -192,6 +210,13 @@ jobs:
         with:
           ref: ${{ needs.meta.outputs.sha }}
           persist-credentials: false
+      - name: Evidence tools from the workflow's own commit (never from the tested ref)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .evidence-tools
+          persist-credentials: false
+          sparse-checkout: scripts/release-evidence
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
@@ -209,8 +234,8 @@ jobs:
           sudo -E env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" "TMPDIR=/tmp" \
             go test -json -race -count=1 -timeout 25m ./sandbox > evidence/race-sandbox.json || true
           rc=0
-          python3 -I scripts/release-evidence/gotest.py verdict evidence/race-sandbox.json \
-            --allow-skip-file scripts/release-evidence/sandbox-allow-skip.txt > evidence/race-sandbox.md || rc=$?
+          python3 -I "$EVIDENCE_TOOLS/gotest.py" verdict evidence/race-sandbox.json \
+            --allow-skip-file "$EVIDENCE_TOOLS/sandbox-allow-skip.txt" > evidence/race-sandbox.md || rc=$?
           cat evidence/race-sandbox.md | tee -a "$GITHUB_STEP_SUMMARY"
           exit $rc
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -231,16 +256,25 @@ jobs:
         with:
           ref: ${{ needs.meta.outputs.sha }}
           persist-credentials: false
+      - name: Evidence tools from the workflow's own commit (never from the tested ref)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .evidence-tools
+          persist-credentials: false
+          sparse-checkout: scripts/release-evidence
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
+      - name: Self-test of the verdict logic (synthetic go test -json streams)
+        run: python3 -I "$EVIDENCE_TOOLS/test_gotest.py"
       - id: plan
         name: Every ./server test is in exactly one partition
         run: |
           set -euo pipefail
           go test -list . ./server > server.list
           rc=0
-          python3 -I scripts/release-evidence/gotest.py partitions server.list scripts/release-evidence/server-race-partitions.txt > coverage.txt || rc=$?
+          python3 -I "$EVIDENCE_TOOLS/gotest.py" partitions server.list "$EVIDENCE_TOOLS/server-race-partitions.txt" > coverage.txt || rc=$?
           grep -v '^matrix=' coverage.txt | tee -a "$GITHUB_STEP_SUMMARY"
           [ "$rc" -eq 0 ] || { echo "::error::a ./server test is in zero or two partitions, or a partition is empty"; exit 1; }
           grep '^matrix=' coverage.txt >> "$GITHUB_OUTPUT"
@@ -274,6 +308,13 @@ jobs:
         with:
           ref: ${{ needs.meta.outputs.sha }}
           persist-credentials: false
+      - name: Evidence tools from the workflow's own commit (never from the tested ref)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .evidence-tools
+          persist-credentials: false
+          sparse-checkout: scripts/release-evidence
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
@@ -290,8 +331,8 @@ jobs:
           echo "$SHA" > evidence/sha.txt
           go test -json -race -count=1 -p 1 -timeout 25m -run "$RUN" ./server > "evidence/race-server-$PART.json" || true
           rc=0
-          python3 -I scripts/release-evidence/gotest.py verdict "evidence/race-server-$PART.json" --want-count "$COUNT" \
-            --allow-skip-file scripts/release-evidence/server-race-allow-skip.txt --deny-skip TestInterceptFilterHTTP \
+          python3 -I "$EVIDENCE_TOOLS/gotest.py" verdict "evidence/race-server-$PART.json" --want-count "$COUNT" \
+            --allow-skip-file "$EVIDENCE_TOOLS/server-race-allow-skip.txt" --deny-skip TestInterceptFilterHTTP \
             > "evidence/race-server-$PART.md" || rc=$?
           { echo "### ./server -race partition $PART (-run $RUN)"; cat "evidence/race-server-$PART.md"; } | tee -a "$GITHUB_STEP_SUMMARY"
           exit $rc
@@ -328,15 +369,23 @@ jobs:
         with:
           ref: ${{ needs.meta.outputs.sha }}
           persist-credentials: false
+      - name: Evidence tools from the workflow's own commit (never from the tested ref)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .evidence-tools
+          persist-credentials: false
+          sparse-checkout: scripts/release-evidence
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
       - name: Every mutant must be killed
         # Patch format (testdata/mutations/<id>/*.patch): line 1 "# run: <go test -run regex> <package>",
         # line 2 "# expect: FAIL", then a unified diff. For each patch: the selected tests must PASS on the
-        # unmodified tree (baseline), the diff must apply, and with it at least one selected test must FAIL
-        # (a build failure does not count). It runs without -race first; a mutant that survives is retried
-        # with -race (for race properties) and is killed only if a test then fails. A survivor fails the job.
+        # unmodified tree (baseline), the diff must apply, and with it at least one selected test must fail an
+        # assertion: a build failure, panic, crash, -timeout, package-only FAIL or infrastructure error is
+        # INVALID, never a kill (gotest.py mutant). It runs without -race first; a survivor is retried under
+        # -race after a -race baseline. Any SURVIVED or INVALID mutant fails the job.
         env:
           SHA: ${{ needs.meta.outputs.sha }}
           DIR: ${{ inputs.mutations_dir }}
@@ -352,67 +401,102 @@ jobs:
           shopt -s nullglob
           patches=("$DIR"/*.patch)
           [ "${#patches[@]}" -gt 0 ] || { echo "::error::no *.patch in $DIR"; exit 1; }
-          # failed TEST names from a go test -json stream (top-level and subtests)
-          failed() { python3 -I -c 'import json,sys
-          n=0
-          for l in open(sys.argv[1],errors="replace"):
-              try: e=json.loads(l)
-              except ValueError: continue
-              if e.get("Test") and e.get("Action")=="fail": n+=1
-          print(n)' "$1"; }
+          # classify <json> [--baseline]: gotest.py's verdict for one run. KILLED only on an assertion failure of
+          # a selected test; a build failure, panic, crash, timeout, a package FAIL without a test FAIL or an
+          # infrastructure error is INVALID; a clean pass is SURVIVED (BASELINE_PASS with --baseline).
+          classify() { python3 -I "$EVIDENCE_TOOLS/gotest.py" mutant "$@" > "$1.verdict" || true
+            res=$(sed -n 's/^RESULT //p' "$1.verdict"); fails=$(sed -n 's/^FAILED //p' "$1.verdict"); res=${res:-"INVALID(no verdict)"}; }
           table=evidence/mutations.md
-          printf '| Mutant | Selection | Baseline | Result | Failed tests |\n|---|---|---|---|---|\n' > "$table"
-          survivors=0
+          printf '| Mutant | Selection | Baseline | Result | Failed tests (assertion) |\n|---|---|---|---|---|\n' > "$table"
+          bad=0
+          row() { echo "| $m | $1 | $2 | $3 | $4 |" >> "$table"; case "$3" in KILLED*) ;; *) bad=$((bad + 1)) ;; esac; }
           for p in "${patches[@]}"; do
             m=$(basename "$p" .patch)
             case "$(realpath -e "$p")" in "$real"/*) ;; *) echo "::error::$p resolves outside $DIR"; exit 1 ;; esac
             l1=$(sed -n 1p "$p"); l2=$(sed -n 2p "$p")
             if [[ ! "$l1" =~ ^#\ run:\ (.+)\ ([^\ ]+)$ ]] || [ "$l2" != "# expect: FAIL" ]; then
-              echo "| $m | bad header | - | INVALID | - |" >> "$table"; survivors=$((survivors + 1)); continue
+              row "bad header" - "INVALID(header)" -; continue
             fi
-            rx="${BASH_REMATCH[1]}"; pkg="${BASH_REMATCH[2]}"
-            if [[ ! "$pkg" =~ ^\./[A-Za-z0-9_/-]+$ || "$pkg" == *..* ]]; then
-              echo "| $m | bad package | - | INVALID | - |" >> "$table"; survivors=$((survivors + 1)); continue
-            fi
+            rx="${BASH_REMATCH[1]}"; pkg="${BASH_REMATCH[2]}"; sel="\`$rx\` $pkg"
+            if [[ ! "$pkg" =~ ^\./[A-Za-z0-9_/-]+$ || "$pkg" == *..* ]]; then row "bad package" - "INVALID(package)" -; continue; fi
             tail -n +3 "$p" > "/tmp/$m.diff"
             # A mutant changes production code only: never a test, test data, the workflows or these scripts.
             if ! touched=$(git apply --numstat "/tmp/$m.diff" | cut -f3-) || [ -z "$touched" ] \
-               || grep -qE '(_test\.go|(^|/)testdata/|^\.github/|^scripts/release-evidence/)' <<< "$touched"; then
-              echo "| $m | \`$rx\` $pkg | - | INVALID (touches tests, testdata or CI, or unreadable diff) | - |" >> "$table"; survivors=$((survivors + 1)); continue
+               || grep -qE '(_test\.go|(^|/)testdata/|^\.github/|^scripts/release-evidence/|^\.evidence-tools/)' <<< "$touched"; then
+              row "$sel" - "INVALID(touches tests, testdata or CI, or unreadable diff)" -; continue
             fi
-            base=PASS
-            go test -json -count=1 -timeout 25m -run "$rx" "$pkg" > "evidence/$m.baseline.json" || base=FAIL
-            if [ "$base" != PASS ] || [ "$(failed "evidence/$m.baseline.json")" != 0 ]; then
-              echo "| $m | \`$rx\` $pkg | FAIL | INVALID (baseline does not pass) | - |" >> "$table"; survivors=$((survivors + 1)); continue
-            fi
-            git apply --check "/tmp/$m.diff" || { echo "| $m | \`$rx\` $pkg | PASS | INVALID (does not apply) | - |" >> "$table"; survivors=$((survivors + 1)); continue; }
+            go test -json -count=1 -timeout 25m -run "$rx" "$pkg" > "evidence/$m.baseline.json" 2>&1 || true
+            classify "evidence/$m.baseline.json" --baseline
+            if [ "$res" != BASELINE_PASS ]; then row "$sel" "$res" "INVALID(baseline)" -; continue; fi
+            git apply --check "/tmp/$m.diff" || { row "$sel" PASS "INVALID(does not apply)" -; continue; }
             git apply "/tmp/$m.diff"
-            result=SURVIVED
-            go test -json -count=1 -timeout 25m -run "$rx" "$pkg" > "evidence/$m.json" || true
-            n=$(failed "evidence/$m.json")
-            if [ "$n" != 0 ]; then result=KILLED; else
+            go test -json -count=1 -timeout 25m -run "$rx" "$pkg" > "evidence/$m.json" 2>&1 || true
+            classify "evidence/$m.json"
+            result=$res; failed_tests=$fails
+            if [ "$result" = SURVIVED ]; then
               # Retry under -race, after a -race baseline on the unmodified tree (it must pass too).
               git apply -R "/tmp/$m.diff"
-              rbase=PASS
-              go test -json -race -count=1 -timeout 25m -run "$rx" "$pkg" > "evidence/$m.race-baseline.json" || rbase=FAIL
-              [ "$(failed "evidence/$m.race-baseline.json")" = 0 ] || rbase=FAIL
+              go test -json -race -count=1 -timeout 25m -run "$rx" "$pkg" > "evidence/$m.race-baseline.json" 2>&1 || true
+              classify "evidence/$m.race-baseline.json" --baseline
+              rbase=$res
               git apply "/tmp/$m.diff"
-              if [ "$rbase" != PASS ]; then result="INVALID (-race baseline does not pass)"; else
-                go test -json -race -count=1 -timeout 25m -run "$rx" "$pkg" > "evidence/$m.race.json" || true
-                n=$(failed "evidence/$m.race.json")
-                [ "$n" != 0 ] && result="KILLED (-race)"
+              if [ "$rbase" != BASELINE_PASS ]; then result="INVALID(-race baseline: $rbase)"; else
+                go test -json -race -count=1 -timeout 25m -run "$rx" "$pkg" > "evidence/$m.race.json" 2>&1 || true
+                classify "evidence/$m.race.json"
+                failed_tests=$fails
+                case "$res" in KILLED) result="KILLED (-race)" ;; SURVIVED) result=SURVIVED ;; *) result="$res (-race)" ;; esac
               fi
             fi
             git apply -R "/tmp/$m.diff"
             git diff --quiet && [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "::error::tree not restored after $m"; exit 1; }
-            case "$result" in KILLED*) ;; *) survivors=$((survivors + 1)) ;; esac
-            echo "| $m | \`$rx\` $pkg | PASS | $result | $n |" >> "$table"
+            row "$sel" PASS "$result" "$failed_tests"
           done
           tee -a "$GITHUB_STEP_SUMMARY" < "$table"
-          [ "$survivors" -eq 0 ] || { echo "::error::$survivors mutant(s) survived or were invalid"; exit 1; }
+          [ "$bad" -eq 0 ] || { echo "::error::$bad mutant(s) survived or were invalid"; exit 1; }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: mutations-${{ needs.meta.outputs.sha }}
           path: evidence/
+          retention-days: 90
+
+  # The evidence record of this run: code SHA, workflow SHA, run ID and attempt, image provenance and digests,
+  # base image digests, and one row per gate with PASS / FAIL / NOT_RUN and the per-test SKIPs listed apart.
+  record:
+    needs: [meta, b19-live, race-sandbox, race-server-plan, race-server, mutations]
+    if: always() && needs.meta.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Evidence tools from the workflow's own commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .evidence-tools
+          persist-credentials: false
+          sparse-checkout: scripts/release-evidence
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          pattern: "*-${{ needs.meta.outputs.sha }}"
+      - name: Write the evidence record
+        env:
+          SHA: ${{ needs.meta.outputs.sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          mkdir -p record
+          rc=0
+          python3 -I "$EVIDENCE_TOOLS/gotest.py" record --dir artifacts --code-sha "$SHA" --workflow-sha "$WORKFLOW_SHA" \
+            --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --needs "$NEEDS" > record/evidence-record.md || rc=$?
+          tee -a "$GITHUB_STEP_SUMMARY" < record/evidence-record.md
+          exit $rc
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: evidence-record-${{ needs.meta.outputs.sha }}
+          path: record/
           retention-days: 90
