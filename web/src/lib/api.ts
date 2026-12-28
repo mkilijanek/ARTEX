@@ -1057,7 +1057,8 @@ export const api = {
       } catch {
         // Keep the status-based message.
       }
-      throw new Error(message);
+      // The status lets the run page's View tell not found, forbidden and server failures apart (#773).
+      throw Object.assign(new Error(message), { status: r.status });
     }
     return { blob: await r.blob(), truncated: r.headers.get("X-Artifact-Truncated") === "true" };
   },

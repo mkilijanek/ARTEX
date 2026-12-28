@@ -282,6 +282,11 @@ Gate B must have passed; follow [Boundaries and prohibitions](#boundaries-and-pr
 
 Set `"runtimeMode": "depth" | "coverage" | "both"` in `config.json` (template in reference).
 
+**Runtime profile**: Phase 3 needs Node and a browser, which only the panel image has
+(`ARTEX_SANDBOX=off`); `npm install` also needs registry access. The worker image used with the sandbox on
+has neither: there, record Phase 3 as not run (runtime unavailable) and continue with the Python phases,
+whose scripts use the standard library only.
+
 ### Hook and stub (shared by depth + coverage)
 
 | Layer | Scope | Purpose |
