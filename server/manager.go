@@ -241,7 +241,8 @@ type DeleteTaskResult struct {
 	LLMRecordsDeleted int64  `json:"llm_records_deleted"`
 	CleanupWarning    string `json:"cleanup_warning,omitempty"`
 	// RetestWorkspacesKept counts the retest workspaces (tasks/retest-<id>) a files delete
-	// kept because the runner could not remove their sandboxes; the start sweep removes them.
+	// kept because the runner could not remove their sandboxes. The start sweep removes the
+	// sandboxes only; the workspaces stay on disk until removed by hand (docs/SANDBOX.md).
 	RetestWorkspacesKept int `json:"retest_workspaces_kept,omitempty"`
 }
 
@@ -1675,7 +1676,7 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 			return true
 		})
 		if result.RetestWorkspacesKept > 0 {
-			log.Printf("[task-delete] WARNING: task %s: kept %d retest workspace(s) whose runner sandbox may remain; the sweep at the next start removes the sandboxes and then the workspaces", id, result.RetestWorkspacesKept)
+			log.Printf("[task-delete] WARNING: task %s: kept %d retest workspace(s) whose runner sandbox may remain; the sweep at the next start removes the sandboxes; then remove the workspaces data/tasks/retest-<id> by hand (see docs/SANDBOX.md)", id, result.RetestWorkspacesKept)
 		}
 		fileStage, err = stageTaskFiles(m.dir, id, registered.ExplorationID, retests...)
 		if err != nil {

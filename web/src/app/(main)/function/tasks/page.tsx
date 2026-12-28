@@ -209,7 +209,7 @@ function deleteDetails(result: DeleteCounts): string[] {
   if (result.findings_deleted > 0) details.push(`Deleted ${result.findings_deleted} findings`);
   if (result.llm_records_deleted > 0) details.push(`Deleted ${result.llm_records_deleted} LLM request/response records`);
   if ((result.retest_workspaces_kept ?? 0) > 0) {
-    details.push(`Kept ${result.retest_workspaces_kept} retest workspaces (runner unavailable; removed at next start)`);
+    details.push(`Kept ${result.retest_workspaces_kept} retest workspaces (runner unavailable; remove them by hand, see SANDBOX.md)`);
   }
   return details;
 }
