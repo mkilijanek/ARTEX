@@ -16,7 +16,6 @@ supported cmd nc -h
 supported cmd nmap --version
 supported cmd perl -v
 supported cmd python3 -V
-supported cmd ssh -V
 supported cmd ps --version
 supported cmd pgrep --version
 supported cmd openssl version
@@ -60,6 +59,11 @@ excluded cmd ffuf
 excluded cmd dalfox
 excluded cmd sqlmap
 excluded cmd subfinder
+# OpenSSH client: not shipped in either image (#748, CVE-2026-60002 in openssh-client, no bookworm fix)
+excluded cmd ssh
+excluded cmd scp
+excluded cmd sftp
+excluded cmd ssh-keyscan
 excluded cmd pip
 excluded cmd pip3
 excluded py pip

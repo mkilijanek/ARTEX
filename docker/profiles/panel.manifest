@@ -54,11 +54,12 @@ supported cmd sqlmap --version
 
 # ---- installed for another component, not offered to agents
 # pip belongs to the image Python; bbot has its own venv (/opt/bbot) that the image python3 does not see.
-# java is a runtime that bbot's dependency install brings in; there is no JDK (no javac, javap).
 present cmd pip
 present cmd pip3
 present py pip
-present cmd java
+# Xvfb: the virtual display for headed Chromium (runtime_harvest.js); kept in v0.9.0m by the owner's #747 decision.
+present cmd Xvfb
+present cmd xvfb-run
 
 # ---- python3 (3.12, the image Python): the standard library only
 supported py json
@@ -74,6 +75,23 @@ supported py base64
 
 # ---- excluded
 excluded cmd subfinder
+# OpenSSH client: not shipped in either image (#748, CVE-2026-60002 in openssh-client, no bookworm fix)
+excluded cmd ssh
+excluded cmd scp
+excluded cmd sftp
+excluded cmd ssh-keyscan
+# Removed after bbot's dependency install with the build toolchain (#747, #762): Java and jadx (bbot's jadx module
+# has no binary in the panel), the C toolchain, binutils and lsb_release. They are in the tools base `full` variant.
+excluded cmd java
+excluded cmd jadx
+excluded cmd gcc
+excluded cmd cc
+excluded cmd make
+excluded cmd strings
+excluded cmd objdump
+excluded cmd readelf
+excluded cmd nm
+excluded cmd lsb_release
 
 # ---- unavailable: Node module resolution of Playwright (issue 572); the CLI and MCP work, require() does not
 unavailable node playwright
@@ -81,7 +99,6 @@ unavailable node playwright-core
 unavailable py playwright
 
 # ---- unavailable: utilities reported missing in issue 573 (no profile decision yet)
-unavailable cmd ssh
 unavailable cmd zip
 unavailable cmd xxd
 unavailable cmd bc

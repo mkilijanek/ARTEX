@@ -48,13 +48,17 @@ func TestWorkerProfileNoteMatchesManifest(t *testing.T) {
 			class[f[2]] = f[0]
 		}
 	}
-	for _, tool := range []string{"bash", "curl", "dig", "nslookup", "git", "ping", "jq", "nc", "nmap", "openssl", "perl", "ssh", "ps", "python3"} {
+	for _, tool := range []string{"bash", "curl", "dig", "nslookup", "git", "ping", "jq", "nc", "nmap", "openssl", "perl", "ps", "python3"} {
 		if !strings.Contains(workerProfileNote, " "+tool) {
 			t.Errorf("the note does not name %s", tool)
 		}
 		if class[tool] != "supported" {
 			t.Errorf("the note says the worker has %s, the manifest says %q", tool, class[tool])
 		}
+	}
+	// The OpenSSH client is in neither image (#748): the note must not offer it.
+	if strings.Contains(workerProfileNote, "ssh") || class["ssh"] != "excluded" {
+		t.Errorf("ssh: the note must not name it and the manifest must exclude it (manifest says %q)", class["ssh"])
 	}
 	for _, tool := range []string{"node", "npm", "npx", "pip", "playwright", "bbot", "nuclei", "httpx", "katana", "ffuf", "dalfox", "sqlmap", "sudo"} {
 		if !strings.Contains(workerProfileNote, tool) {
