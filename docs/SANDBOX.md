@@ -162,13 +162,16 @@ of the task. `WebFetch` is not run in the worker: it is the panel-side fetch wit
 task scope applied to the URL, every redirect hop and every connection.
 
 - Every `Bash` call and every `WebFetch` connection of the retest is admitted again. It is
-  refused once the task is being deleted or deleted, once the finding no longer belongs to the
-  task, and once the task's scope changed or cannot be resolved since the retest started
-  (start a new retest then). Pausing the task does not stop a running retest.
+  refused while the task is paused, once it is being deleted or deleted, once the finding no
+  longer belongs to the task, and once the task's scope changed or cannot be resolved since
+  the retest started (start a new retest then). A finished task does not refuse a retest; a
+  paused one does until it is resumed. A command already running is not ended by the
+  task's pause; it ends with its own timeout or the retest's stop.
 - When the turn ends (completed, failed or stopped) new calls are refused, calls already at
   the runner are waited for, and the retest's worker, proxy and network are removed. If the
-  server stops during a retest, the runner keeps the idle `retest-<id>` containers until they
-  are removed by hand (`docker rm -f artex-worker-retest-<id> artex-egress-retest-<id>`).
+  server stops during a retest, the next server start removes them (best effort: when the
+  runner cannot be reached then, `[retest] remove sandbox retest-<id> left by the restart`
+  is logged and `docker rm -f artex-worker-retest-<id> artex-egress-retest-<id>` removes them).
 - Workspace: `/workspace` of the retest's `Bash` is `data/tasks/retest-<id>`, and its file
   tools are confined to that directory. The task's workspace is not reachable from a retest,
   and the file tools still start in the conversation directory, so use absolute paths under

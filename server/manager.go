@@ -247,6 +247,10 @@ type Manager struct {
 	interceptor *intercept.Interceptor // user-configured tool-call interception rules
 	toolRAG     *toolRAGWriter         // Tool RAG observation writer; stopped first in Close
 
+	// interruptedRetests are the retests a previous server process left running; their
+	// runner sandboxes (retest-<id>) are removed once the runner client is wired (#774).
+	interruptedRetests []int64
+
 	companyMu sync.Mutex // serializes task/company-scope commits with live handle registration
 	// taskStateMu preserves commit order between PostgreSQL lifecycle writes and
 	// their in-memory mirrors. lifecycleMu makes snapshots race-free, but without
@@ -393,6 +397,14 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
+	var interrupted []int64
+	if active, err := pg.ListActiveFindingRetests(context.Background()); err != nil {
+		log.Printf("[retest] list retests interrupted by the restart: %v; their runner sandboxes are not removed", err)
+	} else {
+		for _, r := range active {
+			interrupted = append(interrupted, r.ID)
+		}
+	}
 	if err := pg.RecoverFindingRetests(); err != nil {
 		pg.Close()
 		return nil, fmt.Errorf("recover finding retests: %w", err)
@@ -403,7 +415,7 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 	} else {
 		log.Printf("[detect] recovered stopped=%d queued=%d", stopped, queued)
 	}
-	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg), toolRAG: newToolRAGWriter(pg.InsertToolRAGObservation), egressAddr: traffic.DefaultEgressAddr}
+	m := &Manager{interruptedRetests: interrupted, dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg), toolRAG: newToolRAGWriter(pg.InsertToolRAGObservation), egressAddr: traffic.DefaultEgressAddr}
 	if proxyAddr != "" {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
 		if err != nil {

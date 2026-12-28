@@ -303,6 +303,14 @@ func TestRetestSandboxIsRefusedWhenTheTaskChanges(t *testing.T) {
 			s.engine.BeginDelete(tid)
 			t.Cleanup(func() { s.engine.AbortDelete(tid, false) })
 		},
+		"task paused": func(t *testing.T, s *Server, taskID, _ int64) {
+			s.engine.Pause(strconv.FormatInt(taskID, 10), nil)
+		},
+		"task paused (persisted)": func(t *testing.T, s *Server, taskID, _ int64) {
+			if err := s.m.pg.SetPaused(taskID, true); err != nil {
+				t.Error(err)
+			}
+		},
 		"task deleted": func(t *testing.T, s *Server, taskID, _ int64) {
 			if _, err := s.m.pg.Exec(`UPDATE tasks SET deleted_at=now() WHERE id=$1`, taskID); err != nil {
 				t.Error(err)
@@ -358,5 +366,81 @@ func TestRetestSandboxIsRefusedWhenTheTaskChanges(t *testing.T) {
 				t.Fatalf("teardown deletes=%v, want [%s]", stub.deletes, key)
 			}
 		})
+	}
+}
+
+// Owner requirement: pausing or deleting a task recreates none of its resources. Through the
+// real runner chain: the task has run a command, then it is paused (Kill) or deleted
+// (Delete); a retest of its finding started afterwards is refused before the runner, and no
+// container of the task, or of the retest, is created after that point.
+func TestRetestOfAPausedOrDeletedTaskRecreatesNothing(t *testing.T) {
+	for _, state := range []string{"paused", "deleted"} {
+		t.Run(state, func(t *testing.T) {
+			s, fid := newRetestServer(t)
+			taskID, dom := retestTask(t, s, fid)
+			tid := strconv.FormatInt(taskID, 10)
+			client, eng := newFakeRunner(t)
+			installRunner(t, s, client)
+			if _, err := client.Exec(context.Background(), tid, sandbox.ExecRequest{Argv: []string{"bash", "-c", "id"}, TimeoutMS: 10000, Workdir: "/workspace", ScopeDomains: []string{dom}}); err != nil {
+				t.Fatalf("task command: %v", err)
+			}
+			switch state {
+			case "paused":
+				s.engine.Pause(tid, nil)
+			case "deleted":
+				if !s.engine.BeginDelete(tid) {
+					t.Fatal("begin delete")
+				}
+				if _, err := client.Delete(context.Background(), tid); err != nil {
+					t.Fatalf("runner delete: %v", err)
+				}
+				if _, err := s.m.pg.Exec(`UPDATE tasks SET deleted_at=now() WHERE id=$1`, taskID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, _, runsBefore := eng.snapshot()
+
+			var mu sync.Mutex
+			var transcript []byte
+			scriptRetest(s, []retestStep{{"Bash", `{"command":"id"}`}, {"record_finding_retest_result", recordInconclusive}}, nil, &transcript, &mu)
+			startRetestRun(t, s, fid)
+			waitRetestIdle(t, s)
+
+			after, _, runsAfter := eng.snapshot()
+			if len(after) != len(before) || len(runsAfter) != len(runsBefore) {
+				t.Fatalf("resources recreated after the task was %s: created %v -> %v, runs %v -> %v", state, before, after, runsBefore, runsAfter)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !bytes.Contains(transcript, []byte("sandbox exec refused")) {
+				t.Fatalf("retest Bash of a %s task was not refused: %s", state, transcript)
+			}
+		})
+	}
+}
+
+// Retests that a previous server process left running are removed from the runner at start.
+func TestInterruptedRetestSandboxesAreRemovedAtStart(t *testing.T) {
+	stub := &stubSandboxClient{}
+	s := &Server{engine: &Engine{}}
+	s.engine.SetSandbox(stub, sandbox.ModeRequired, t.TempDir())
+	s.removeRetestSandboxes([]int64{5, 6})
+	if !slices.Equal(stub.deletes, []string{"retest-5", "retest-6"}) {
+		t.Fatalf("deletes=%v", stub.deletes)
+	}
+	off := &stubSandboxClient{}
+	s.engine.SetSandbox(off, sandbox.ModeOff, t.TempDir())
+	s.removeRetestSandboxes([]int64{7})
+	if len(off.deletes) != 0 {
+		t.Fatalf("sandbox off: deletes=%v", off.deletes)
+	}
+}
+
+// A runner outage seen by a retest's own sandbox fails that call; it pauses no task.
+func TestRunnerUnavailableOnARetestKeyPausesNoTask(t *testing.T) {
+	s := &Server{engine: &Engine{}}
+	s.onSandboxUnavailable(retestSandboxKey(5), sandbox.ErrRunnerUnavailable)
+	if s.engine.IsPaused(retestSandboxKey(5)) || s.engine.IsPaused("5") {
+		t.Fatal("a retest key's runner outage paused a task")
 	}
 }

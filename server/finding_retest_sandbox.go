@@ -32,11 +32,12 @@ import (
 //     file tools are confined to that same directory. The task's workspace is neither
 //     readable nor writable from a retest.
 //   - Admission: every exec and every panel-side fetch is checked again (admit). It is
-//     refused once the turn ended, when the task is deleted or being deleted, when the
+//     refused once the turn ended, when the task is paused, deleted or being deleted, when the
 //     finding no longer belongs to the task, or when the task's egress scope changed or
 //     cannot be resolved since the retest started (start a new retest then).
 //   - Teardown: when the turn ends, new calls are refused, calls already at the runner
 //     are waited for, and the runner's worker, proxy and network of the key are removed.
+//     Retests a previous server process left running are removed at start.
 //   - Authorization (#673/#674) is unchanged: a retest has no initiator, so it holds
 //     tools only while isolation is enforced, also for an administrator in LAB mode.
 
@@ -110,12 +111,15 @@ func (sb *retestSandbox) check(ctx context.Context) error {
 	if e.IsDeleting(tid) {
 		return fmt.Errorf("task %s is being deleted", tid)
 	}
-	var one int
-	switch err := pg.QueryRowContext(ctx, `SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL`, sb.taskID).Scan(&one); {
+	var paused bool
+	switch err := pg.QueryRowContext(ctx, `SELECT paused FROM tasks WHERE id=$1 AND deleted_at IS NULL`, sb.taskID).Scan(&paused); {
 	case errors.Is(err, sql.ErrNoRows):
 		return fmt.Errorf("task %s no longer exists", tid)
 	case err != nil:
 		return fmt.Errorf("check task %s: %w", tid, err)
+	}
+	if paused || e.IsPaused(tid) {
+		return fmt.Errorf("task %s is paused; resume it to run the retest's tools", tid)
 	}
 	f, err := pg.GetFinding(sb.findingID)
 	if err != nil {
@@ -132,6 +136,23 @@ func (sb *retestSandbox) check(ctx context.Context) error {
 		return fmt.Errorf("the egress scope of task %s changed since the retest started; start a new retest", tid)
 	}
 	return nil
+}
+
+// removeRetestSandboxes removes, best effort, the runner sandboxes of retests that a
+// previous server process left running (the runner adopted their containers on start).
+func (s *Server) removeRetestSandboxes(ids []int64) {
+	client := s.engine.sandboxClient
+	if client == nil || s.engine.sandboxMode != sandbox.ModeRequired {
+		return
+	}
+	for _, id := range ids {
+		ctx, cancel := context.WithTimeout(context.Background(), retestSandboxTeardown)
+		_, err := client.Delete(ctx, retestSandboxKey(id))
+		cancel()
+		if err != nil && !errors.Is(err, sandbox.ErrNotFound) {
+			log.Printf("[retest] remove sandbox %s left by the restart: %v; remove its containers by hand", retestSandboxKey(id), err)
+		}
+	}
 }
 
 // close refuses new calls, waits for the calls at the runner, then removes the retest's

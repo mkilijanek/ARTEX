@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -113,4 +114,30 @@ func (r *admitRunner) Exec(context.Context, string, sandbox.ExecRequest) (sandbo
 		r.onExec()
 	}
 	return sandbox.ExecResponse{}, nil
+}
+
+// A retest-shaped context (its own runner key, its task's scope, Admit set) keeps the
+// redirect rule: a hop out of the task's scope is refused and gets no request.
+func TestSandboxRequiredWebFetchAdmittedRedirectOutOfScopeIsRefused(t *testing.T) {
+	a, b := newLabPair(t, "127.0.0.1", "127.0.0.2")
+	table := map[string][]string{domainLabHost: {"127.0.0.1"}, otherLabHost: {"127.0.0.2"}, "localhost": {"127.0.0.1"}}
+	setTestTargetPolicy(t, staticRules(nil, nil), testControlPlane("1", newFakeResolver(table)), false)
+	gate := &admitSwitch{}
+	prev := CurrentSandboxExecutor()
+	SetSandboxExecutor(&SandboxExecutor{Mode: sandbox.ModeRequired})
+	t.Cleanup(func() { SetSandboxExecutor(prev) })
+	ctx := WithRunInfo(t.Context(), policyRI)
+	ctx = WithSandboxRunInfo(ctx, SandboxRunInfo{TaskID: "retest-7", ScopeDomains: []string{domainLabHost}, ScopeCIDRs: []string{"127.0.0.0/24"}, Admit: gate.admit})
+	ctx = sandbox.WithResolver(ctx, func(_ context.Context, host string) ([]netip.Addr, error) {
+		return newFakeResolver(table).Resolve(context.Background(), host)
+	})
+
+	start := "http://" + domainLabHost + ":" + a.port + "/redir?to=" + url.QueryEscape("http://"+otherLabHost+":"+b.port+"/ok")
+	out := runWebFetchCtx(t, ctx, "", start)
+	requireRefusedWith(t, out, SandboxEgressDenied)
+	requireHits(t, "first hop lab", a, 1)
+	requireHits(t, "out-of-scope lab", b, 0)
+	if gate.calls.Load() == 0 || gate.held.Load() != 0 {
+		t.Fatalf("admission calls=%d held=%d", gate.calls.Load(), gate.held.Load())
+	}
 }
