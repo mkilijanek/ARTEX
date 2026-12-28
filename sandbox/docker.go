@@ -46,7 +46,14 @@ type taskContainers struct {
 	// stops counts the Kill and Delete requests for this task (guarded by DockerBackend.mu).
 	// An exec admitted before one must not start or create anything after it.
 	stops int
+	// starting holds the execs that passed their last check and have not returned (guarded by
+	// DockerBackend.mu). Their process may not exist yet, so the process scan cannot prove them
+	// stopped: Kill removes the worker while there is one (#780).
+	starting map[*execFlight]struct{}
 }
+
+// execFlight is one exec between its last check and its return.
+type execFlight struct{ execID, workerID string }
 
 // errWorkerRemoved: the worker an exec was about to use is gone, and its command was never started.
 var errWorkerRemoved = fmt.Errorf("%w: the worker was removed before the command started", ErrNotFound)
@@ -695,15 +702,32 @@ func (b *DockerBackend) execOnce(ctx context.Context, tc *taskContainers, stops 
 	})
 	// Last look before the start request. The lock waits for a removal in progress: Docker still accepts an
 	// exec in a dying worker and reports the failure only in the output stream, which proves nothing.
+	// The exec is registered under the same lock: a Kill that comes after this check finds it and
+	// removes the worker, so the command cannot run after Kill returned.
 	tc.cleanupMu.Lock()
 	gate := b.mayStart(ctx, tc, stops)
 	if gate == nil && tc.workerID != workerID {
 		gate = errWorkerRemoved
 	}
+	var flight *execFlight
+	if gate == nil && err == nil {
+		flight = &execFlight{execID: execID, workerID: workerID}
+		b.mu.Lock()
+		if tc.starting == nil {
+			tc.starting = map[*execFlight]struct{}{}
+		}
+		tc.starting[flight] = struct{}{}
+		b.mu.Unlock()
+	}
 	tc.cleanupMu.Unlock()
 	if err := errors.Join(gate, err); err != nil {
 		return ExecResponse{}, err
 	}
+	defer func() {
+		b.mu.Lock()
+		delete(tc.starting, flight)
+		b.mu.Unlock()
+	}()
 
 	// Give the HTTP start stream a small buffer over timeout_ms (5s SIGKILL grace + 5s slack).
 	execCtx, cancel := context.WithTimeout(ctx, time.Duration(req.TimeoutMS)*time.Millisecond+12*time.Second)
@@ -831,7 +855,28 @@ func (b *DockerBackend) Kill(ctx context.Context, taskID string) error {
 	if tc.workerID == "" {
 		return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
 	}
+	// An exec admitted before this Kill may have passed its last check and not have a process yet: Docker
+	// may report an exec as running before its process exists, so neither the process scan nor an inspect
+	// can prove that nothing starts after Kill returns. While any exec of the current worker is past its
+	// last check, the worker is removed instead of scanned (fail closed; /workspace is kept).
+	if n := b.execsPastCheck(tc); n > 0 {
+		return b.forceRemoveWorker(ctx, tc, fmt.Errorf("%d exec(s) past their last check", n))
+	}
 	return b.killCaptured(ctx, tc)
+}
+
+// execsPastCheck counts the execs of tc's current worker that passed their last check and have not returned.
+// Called with tc.cleanupMu held, so no exec passes its check meanwhile. An exec of a removed worker cannot run.
+func (b *DockerBackend) execsPastCheck(tc *taskContainers) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := 0
+	for f := range tc.starting {
+		if f.workerID == tc.workerID {
+			n++
+		}
+	}
+	return n
 }
 
 // killCaptured runs the kill sequence for the worker recorded in tc. It must be
@@ -853,16 +898,22 @@ func (b *DockerBackend) killCaptured(ctx context.Context, tc *taskContainers) er
 		return nil
 	}
 
+	return b.forceRemoveWorker(ctx, tc, fmt.Errorf("proc scan: %w", err))
+}
+
+// forceRemoveWorker is Kill's fail-closed path, called with tc.cleanupMu held.
+func (b *DockerBackend) forceRemoveWorker(ctx context.Context, tc *taskContainers, err error) error {
+	workerID := tc.workerID
 	// Fail closed: force-remove the worker container (kernel destroys the
 	// entire PID namespace & cgroup) while keeping /workspace and the task
 	// network/proxy intact so the next exec recreates a clean worker.
-	log.Printf("[runner] /proc uid kill for task %s failed (%v); force-removing worker container", tc.taskID, err)
+	log.Printf("[runner] kill for task %s: %v; force-removing worker container", tc.taskID, err)
 	cctx, cancel := cleanupContext(ctx)
 	defer cancel()
 	if rerr := b.removeContainer(cctx, workerID); rerr != nil {
 		// Keep the ID: a retry must still be able to find and remove the worker,
 		// and a paused task must not look cleaned up while the container lives.
-		return fmt.Errorf("kill task %s: proc scan: %v; %w", tc.taskID, err, rerr)
+		return fmt.Errorf("kill task %s: %v; %w", tc.taskID, err, rerr)
 	}
 	b.clearWorkerID(tc, workerID)
 	return nil

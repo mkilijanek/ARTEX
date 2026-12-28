@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -29,6 +30,8 @@ type raceDocker struct {
 	created    map[string]int           // command -> exec create requests
 	startReqs  map[string]int           // command -> exec start requests
 	ran        map[string][]string      // command -> container IDs it started in
+	begun      map[string]bool          // exec ID -> Docker has handled its start request
+	running    map[string]bool          // exec ID -> its "hang" command is still running
 	workers    []string                 // IDs of all workers ever created
 	execStatus int                      // answer exec creates with this status
 	hook       func(event string)       // called before the request is handled, without the lock
@@ -123,11 +126,19 @@ func (d *raceDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]string{"Id": eid})
 	case op == "POST exec start":
 		d.mu.Lock()
-		cid, cmd := d.execs[id][0], d.execs[id][1]
+		cmd := d.execs[id][1]
+		d.mu.Unlock()
+		d.event("start " + cmd) // the request has reached Docker, which has not started anything yet
+		d.mu.Lock()
+		cid := d.execs[id][0]
 		removed := d.containers[cid]
 		d.startReqs[cmd]++
 		if removed != nil && cmd != "refused" && cmd != "dying" {
 			d.ran[cmd] = append(d.ran[cmd], cid)
+			d.begun[id] = true
+		}
+		if removed != nil && strings.HasPrefix(cmd, "hang") {
+			d.running[id] = true
 		}
 		d.mu.Unlock()
 		switch {
@@ -142,6 +153,9 @@ func (d *raceDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if cmd == "forge" || cmd == "dying" {
 			_, _ = w.Write(append(binary.BigEndian.AppendUint32([]byte{2, 0, 0, 0}, uint32(len(dockerRefusal))), dockerRefusal...))
 		}
+		if cmd == "cut" { // the stream ends inside a frame header
+			_, _ = w.Write([]byte{1, 0, 0, 0})
+		}
 		if strings.HasPrefix(cmd, "hang") {
 			w.(http.Flusher).Flush()
 			if cmd == "hang" {
@@ -152,14 +166,22 @@ func (d *raceDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			case <-removed:
 			case <-r.Context().Done():
 			}
+			d.mu.Lock()
+			d.running[id] = false
+			d.mu.Unlock()
 		}
 	case op == "GET exec json":
 		d.mu.Lock()
 		cid, cmd := d.execs[id][0], d.execs[id][1]
+		begun, running := d.begun[id], d.running[id]
 		d.mu.Unlock()
 		d.event("inspect " + cmd)
 		if !d.alive(cid) || cmd == "dying" {
 			http.Error(w, "no such exec instance", http.StatusNotFound)
+			return
+		}
+		if !begun || running || cmd == "still-running" { // as Docker: created only, or running: no exit code
+			_ = json.NewEncoder(w).Encode(map[string]any{"ExitCode": nil, "Running": begun && (running || cmd == "still-running")})
 			return
 		}
 		code := 0
@@ -175,7 +197,8 @@ func (d *raceDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func newRace(t *testing.T) (*DockerBackend, *raceDocker) {
 	t.Helper()
 	d := &raceDocker{containers: map[string]chan struct{}{}, names: map[string]string{}, execs: map[string][2]string{},
-		created: map[string]int{}, startReqs: map[string]int{}, ran: map[string][]string{}, hanging: make(chan struct{}, 100)}
+		created: map[string]int{}, startReqs: map[string]int{}, ran: map[string][]string{}, begun: map[string]bool{},
+		running: map[string]bool{}, hanging: make(chan struct{}, 100)}
 	b := newFakeDockerBackend(t, d)
 	b.cfg.WorkspaceRoot, b.cfg.AuditRoot = t.TempDir(), t.TempDir()
 	return b, d
@@ -238,6 +261,10 @@ func TestExecMovesToANewWorkerWhenASiblingRemovedItsWorker(t *testing.T) {
 				if got := d.ran["victim"]; !slices.Equal(got, d.workers[1:]) {
 					t.Fatalf("the command ran in %v, want once in %s", got, d.workers[1])
 				}
+				// The Docker calls of the renewal: two exec creates (one per worker), one start request.
+				if d.created["victim"] != 2 || d.startReqs["victim"] != 1 {
+					t.Fatalf("%d exec creates, %d start requests; want 2 and 1", d.created["victim"], d.startReqs["victim"])
+				}
 			})
 		}
 	}
@@ -256,6 +283,9 @@ func TestExecIsNeverRepeatedAfterItsStartRequest(t *testing.T) {
 		{"worker removed while it runs", "hang-victim", "run hang-victim", 1, true},
 		{"start refused", "refused", "", 0, true},
 		{"start accepted by a dying container", "dying", "", 0, true},
+		// The outcome after the start request is unknown: never retried, the worker is removed.
+		{"stream cut", "cut", "", 1, true},
+		{"still running after its stream ended", "still-running", "", 1, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			b, d := newRace(t)
@@ -428,5 +458,98 @@ func TestParallelExecsStartAtMostOnce(t *testing.T) {
 	}
 	if err := b.Delete(t.Context(), "7"); err != nil || len(d.containers) != 0 {
 		t.Fatalf("delete: %v, containers left: %v", err, d.names)
+	}
+}
+
+// #780 owner review P1: an exec that passed its last check before a Kill or Delete, and whose start request has not
+// been handled by Docker yet, must not run after Kill or Delete returned. Kill cannot see it in its process scan, so it
+// must remove the worker; Delete removes it anyway. A cancel in the same place removes the worker before Exec returns.
+func TestNoCommandRunsAfterKillOrDeleteBetweenTheLastCheckAndStart(t *testing.T) {
+	for _, stop := range []string{"Kill", "Delete", "cancel"} {
+		t.Run(stop, func(t *testing.T) {
+			b, d := newRace(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var stopErr error
+			stopped := false
+			d.hook = func(e string) {
+				if e != "start victim" || stopped {
+					return
+				}
+				switch stop {
+				case "Kill":
+					stopErr = b.Kill(context.Background(), "7")
+				case "Delete":
+					stopErr = b.Delete(context.Background(), "7")
+				case "cancel":
+					cancel()
+				}
+				stopped = true
+				// Kill or Delete has returned: from here on the command must not run in the task's worker.
+				if stop != "cancel" && d.alive(d.workers[0]) {
+					t.Errorf("%s returned with the worker alive and the start request on its way", stop)
+				}
+			}
+			_, err := raceExec(ctx, b, "7", "victim")
+			if stopErr != nil {
+				t.Fatalf("%s: %v", stop, stopErr)
+			}
+			if err == nil || d.created["victim"] != 1 || d.startReqs["victim"] != 1 {
+				t.Fatalf("exec error %v, %d creates, %d start requests: want an error, no retry", err, d.created["victim"], d.startReqs["victim"])
+			}
+			if stop != "cancel" && len(d.ran["victim"]) != 0 {
+				t.Fatalf("the command ran after %s returned: %v", stop, d.ran["victim"])
+			}
+			// Whatever Docker did with the start request, the worker it went to is gone once Exec returned.
+			if len(d.workers) != 1 || d.alive(d.workers[0]) {
+				t.Fatalf("workers %v, first alive = %v", d.workers, d.alive(d.workers[0]))
+			}
+			if deleted := stop == "Delete"; (b.WorkerCount() == 0) != deleted {
+				t.Fatalf("%d tracked tasks after %s", b.WorkerCount(), stop)
+			}
+			if _, err := raceExec(t.Context(), b, "7", "later"); err != nil || len(d.ran["later"]) != 1 {
+				t.Fatalf("a new exec after %s: %v, ran %v", stop, err, d.ran["later"])
+			}
+		})
+	}
+}
+
+// Kill while a command runs: Docker may report an exec running before its process exists, so Kill does not trust the
+// scan while an exec is past its last check. The worker is removed, the command ends with an error and is not retried;
+// a Kill with no exec in flight still scans and keeps the worker.
+func TestKillRemovesTheWorkerWhileAnExecIsPastItsCheck(t *testing.T) {
+	b, d := newRace(t)
+	done := make(chan error, 1)
+	go func() {
+		_, err := raceExec(t.Context(), b, "7", "hang")
+		done <- err
+	}()
+	<-d.hanging
+	if err := b.Kill(context.Background(), "7"); err != nil {
+		t.Fatalf("kill: %v", err)
+	}
+	if err := <-done; err == nil {
+		t.Fatal("the killed command reported success")
+	}
+	kill := strconv.Itoa(WorkerUID)
+	d.mu.Lock()
+	first, scans, hangCreates := d.workers[0], d.startReqs[kill], d.created["hang"]
+	d.mu.Unlock()
+	if d.alive(first) || scans != 0 || hangCreates != 1 {
+		t.Fatalf("worker alive = %v, %d kill-uid scans, %d creates: want removal, no scan, no retry", d.alive(first), scans, hangCreates)
+	}
+
+	// Nothing in flight: the scan, and the new worker stays.
+	if _, err := raceExec(t.Context(), b, "7", "later"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Kill(context.Background(), "7"); err != nil {
+		t.Fatalf("kill: %v", err)
+	}
+	d.mu.Lock()
+	second, scans2 := d.workers[1], d.startReqs[kill]
+	d.mu.Unlock()
+	if !d.alive(second) || scans2 != 1 {
+		t.Fatalf("worker alive = %v, %d kill-uid scans: want the scan and the worker kept", d.alive(second), scans2)
 	}
 }
