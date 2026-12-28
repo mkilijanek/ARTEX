@@ -36,6 +36,7 @@ func TestDockerWorkerPanelPathLive(t *testing.T) {
 	for _, d := range []string{wsRoot, auditRoot} {
 		_ = os.Chmod(d, 0o755)
 	}
+	requirePanelPathRoot(t, wsRoot)
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano()%1_000_000_000)
 	cfg := DockerConfig{
 		SocketPath:        "/var/run/docker.sock",

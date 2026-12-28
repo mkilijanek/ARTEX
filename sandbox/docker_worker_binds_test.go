@@ -33,6 +33,7 @@ func TestWorkerMountsTheTaskDirAtBothPaths(t *testing.T) {
 		d.ServeHTTP(w, r)
 	}))
 	b.cfg.WorkspaceRoot, b.cfg.AuditRoot = t.TempDir(), t.TempDir()
+	requirePanelPathRoot(t, b.cfg.WorkspaceRoot)
 	b.cfg.HostWorkspaceRoot = "/srv/artex/tasks"
 	if _, err := b.Exec(t.Context(), "task-1", recoverExecReq); err != nil {
 		t.Fatal(err)
@@ -142,6 +143,16 @@ func TestExistingWorkerIsNotRecreatedForThePanelPath(t *testing.T) {
 	}
 }
 
+// requirePanelPathRoot fails (never skips) when root/<id> would be refused by panelPathInWorker, e.g. a
+// t.TempDir() under /var: then the worker has no second mount and the test would only report confusing
+// mount mismatches. A live run in B19 must not pass by skipping.
+func requirePanelPathRoot(t *testing.T, root string) {
+	t.Helper()
+	if _, ok := panelPathInWorker(filepath.Join(root, "x")); !ok {
+		t.Fatalf("WorkspaceRoot %q is under a guarded path (panelPathInWorker refuses it); set ARTEX_WORKSPACE_ROOT or TMPDIR=/tmp", root)
+	}
+}
+
 // The same with real containers, through pause, recovery and delete. Enable with ARTEX_SANDBOX_DOCKER_TEST=1 after
 // building the images. The runner's variables name other images or roots; in a container, mount the roots, and their
 // path on the host is found as the runner finds it.
@@ -154,6 +165,7 @@ func TestDockerWorkerTaskDirAtBothPaths(t *testing.T) {
 		WorkspaceRoot: cmp.Or(os.Getenv(EnvWorkspaceRoot), t.TempDir()), AuditRoot: cmp.Or(os.Getenv(EnvAuditRoot), t.TempDir()),
 		TaskNetPrefix: "artex-test-binds-", EgressNet: "artex-test-binds-egress",
 	}
+	requirePanelPathRoot(t, cfg.WorkspaceRoot)
 	b := NewDockerBackend(cfg)
 	ctx := context.Background()
 	if err := b.Ping(ctx); err != nil {
@@ -237,6 +249,9 @@ func TestDockerWorkerTaskDirAtBothPaths(t *testing.T) {
 	for i := 0; i < 100 && !fileExists(filepath.Join(panel, "started")); i++ {
 		time.Sleep(50 * time.Millisecond)
 	}
+	if !fileExists(filepath.Join(panel, "started")) {
+		t.Fatal("the process at the panel's path never started (no \"started\" file after 5s)")
+	}
 	if err := b.Kill(ctx, task); err != nil {
 		t.Fatal(err)
 	}
@@ -274,6 +289,12 @@ func TestDockerWorkerTaskDirAtBothPaths(t *testing.T) {
 	}
 	if got := run(b, "cat /workspace/b "+panel+"/b"); got != "b\nb" {
 		t.Errorf("in the worker created after it: %q", got)
+	}
+
+	// The worker (uid 30002) created i1/ and its files; open them up so the test user's cleanup of the
+	// roots cannot fail after the assertions passed.
+	if got := run(b, "chmod -R a+rwX "+panel+" && echo ok"); got != "ok" {
+		t.Errorf("chmod before teardown: %q", got)
 	}
 
 	// Delete removes the containers and the network, and no file.
