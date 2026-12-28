@@ -206,20 +206,131 @@ it again (or call `POST /api/evidence/id-key/reload`).
 
 Restore only **full** dumps, into a freshly created database: a partial or data-only restore, or an edit of the
 migration ledger table `schema_migrations`, is unsupported (see [docs/schema-upgrade.md](docs/schema-upgrade.md),
-"Restores"). Restore a dump into a running stack (with the variables of `.env` in your shell; the database has no
-network, so this goes through `docker compose exec`, and a database volume created with the current
-`docker-compose.yml` requires the password):
+"Restores"). Never restore into a running stack: follow "Restoring a backup" below, which stops the services, keeps
+a verified backup of the current state, recreates the database and the containers. Its restore command (with the
+variables of `.env` in your shell and `set -o pipefail`; the database has no network, so this goes through
+`docker compose exec`, and a database volume created with the current `docker-compose.yml` requires the password):
 
 ```bash
 gunzip -c backups/artex-db-<timestamp>.sql.gz | PGPASSWORD="$POSTGRES_PASSWORD" \
-  docker compose exec -T -e PGPASSWORD postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+  docker compose exec -T -e PGPASSWORD postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"
 ```
 
 Daily cron example (03:20, operator crontab):
 
 ```
-20 3 * * * cd /path/to/ARTEX && scripts/backup.sh --with-data >> backups/backup.log 2>&1
+20 3 * * * cd /path/to/ARTEX && umask 077 && { docker compose stop artex artex-runner && scripts/backup.sh --with-data; docker compose start artex artex-runner; } >> backups/backup.log 2>&1
 ```
+
+**Stop the server before `--with-data`.** The data archive is a plain `tar` of `./data`. The running server writes to
+it: `data/traffic/_index/index.sqlite` is a SQLite database in WAL mode (with its `-wal` and `-shm` files), and task
+workspaces change while tasks run. An archive taken while the server records can hold a torn index. Stop the two
+services that write to `./data` first, as the cron line above does (put that line in root's crontab: `--with-data`
+must read the files the container wrote). The `postgres` service keeps running, because the dump needs it.
+
+Stopping `artex` interrupts the tasks that are running, every night for the cron line: schedule it for a window in
+which no task runs. Stopping `artex` and `artex-runner` does **not** stop the task containers the runner started
+(worker and egress proxy, label `artex.managed_by=artex-runner`): the runner only closes its API on `SIGTERM`, and
+at its next start it adopts the containers it finds by that label. A task container that still runs keeps writing
+to its workspace under `data/tasks/`. Check that none runs, and stop them if one does:
+
+```bash
+docker ps --filter label=artex.managed_by=artex-runner                       # must list nothing
+docker ps -q --filter label=artex.managed_by=artex-runner | xargs -r docker stop
+```
+
+Backups hold secrets (the dump has every user's data, `data/` the evidence and transcripts): keep them private.
+`umask 077` makes the files mode 0600; run the backup in a root shell with that umask (`sudo` does not always keep
+the caller's umask). The files and `backups/` then belong to root:
+
+```bash
+docker compose stop artex artex-runner
+docker ps --filter label=artex.managed_by=artex-runner                       # must list nothing
+sudo sh -c 'umask 077; scripts/backup.sh --with-data'   # root: container-written files in data/ are not readable otherwise
+docker compose start artex artex-runner
+```
+
+A database-only backup (`scripts/backup.sh` without `--with-data`) needs no stop: `pg_dump` reads one consistent
+snapshot. Use `umask 077` for it too.
+
+**Not in the backup.** `scripts/backup.sh` writes the database dump and, with `--with-data`, `./data`. It does not
+save:
+
+- `./skills`, the live skills directory (mounted at `/app/skills`). Skills you added or edited exist only there. Archive
+  it next to the other files as root, for example
+  `sudo sh -c 'umask 077; tar --numeric-owner -czf backups/artex-skills-<timestamp>.tar.gz skills'`.
+- `.env`, which holds the database password, the runner token and the other settings. Keep a copy where you keep
+  secrets.
+- `jwt.key`, the JWT signing key, by design: the server keeps it next to its executable (`/app/jwt.key`, in the
+  container's writable layer), not in `./data`.
+
+### Restoring a backup
+
+Restore the dump and the data archive **from the same `scripts/backup.sh` run** (the same `<timestamp>`). Run every
+command below in one root shell at the installation root (`sudo -s`, then `cd` there and `umask 077`): the backups
+belong to root, and the archive holds files that the container users own, root and the tool user (uid 30002), with
+modes such as 0600 and 0700, which only root can restore unchanged.
+
+1. Stop the services that use the data, and every task container. `postgres` keeps running:
+   ```bash
+   docker compose stop artex artex-runner
+   docker ps -q --filter label=artex.managed_by=artex-runner | xargs -r docker stop
+   docker ps --filter label=artex.managed_by=artex-runner                     # must list nothing
+   ```
+2. **Back up the current state first**, into a new directory, and check that the new backup and the files to
+   restore are readable. The next step drops the database; without this backup, everything recorded since the
+   backup you restore is lost:
+   ```bash
+   NOW=$(date -u +%Y%m%dT%H%M%SZ)
+   scripts/backup.sh --with-data --output-dir "backups/before-restore-$NOW" \
+     && gzip -t "backups/before-restore-$NOW"/artex-db-*.sql.gz \
+     && gzip -t "backups/before-restore-$NOW"/artex-data-*.tar.gz \
+     && echo backup ok
+   gzip -t backups/artex-db-<timestamp>.sql.gz && gzip -t backups/artex-data-<timestamp>.tar.gz && echo restore source ok
+   ```
+   Go on only after both `ok` lines.
+3. Restore the database into a freshly created database with the same name. Each command runs only if the one
+   before it succeeded; `set -o pipefail` and `ON_ERROR_STOP=1` make a broken archive or a failing statement stop
+   the restore with an error instead of leaving a half-restored database:
+   ```bash
+   set -a; . ./.env; set +a
+   set -o pipefail
+   PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres dropdb -U "$POSTGRES_USER" "$POSTGRES_DB" \
+     && PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres createdb -U "$POSTGRES_USER" "$POSTGRES_DB" \
+     && gunzip -c backups/artex-db-<timestamp>.sql.gz | PGPASSWORD="$POSTGRES_PASSWORD" \
+          docker compose exec -T -e PGPASSWORD postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+     && echo restore ok
+   ```
+   Without `restore ok`, fix the cause and repeat this step. Go on with step 4 only after `restore ok`. With the
+   Signal override, a dump holds grants for the role `artex_signal`; if the restore stops at
+   `role "artex_signal" does not exist`, create the role first (example-deployment/README.md, "Backup of the
+   account").
+4. Restore `./data` into an empty directory. Move the current one aside, then extract the archive at the installation
+   root. The archive holds the paths `data/...`. `-p` and `--numeric-owner` keep every mode and the numeric owners:
+   ```bash
+   mv data data.before-restore-$(date -u +%Y%m%dT%H%M%SZ)
+   tar --numeric-owner -xzpf backups/artex-data-<timestamp>.tar.gz
+   ```
+   Do not extract into the existing `data/`. Files created after the backup would stay, next to the restored index
+   and workspaces.
+5. If you archived `./skills`, restore it the same way:
+   `mv skills skills.before-restore-<timestamp>`, then
+   `tar --numeric-owner -xzpf backups/artex-skills-<timestamp>.tar.gz`.
+6. **Recreate** the containers (not `start`), and check the log:
+   ```bash
+   docker compose up -d --force-recreate artex artex-runner
+   docker compose logs artex | grep -E '\[schema\] drift|\[migrate\]'
+   ```
+   A container that is only started again keeps its `/app/jwt.key`. With the old key, the restored database
+   undoes every session revocation made after the dump (a password change or reset, a forced administrator
+   password, a disabled or deleted account): tokens issued before the dump that are still within their 7-day
+   lifetime become valid again. The recreated container generates a new key, so every session ends and every user
+   logs in again; nothing else depends on the key. The recreated container also starts a fresh log, so the
+   `grep` shows only this start. Expect `[schema] drift: none`. If the console asks for first-run setup, the
+   server is connected to another database name than the one you restored into (docs/schema-upgrade.md,
+   "Restores").
+7. When everything checks out, remove `data.before-restore-*` (and keep `backups/before-restore-<time>` as long
+   as you might need to go back).
 
 ## Updating and upgrading
 

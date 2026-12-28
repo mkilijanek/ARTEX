@@ -119,7 +119,7 @@ var catalogQueries = []string{
 	   LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
 	   LEFT JOIN pg_collation co ON co.oid = a.attcollation AND a.attcollation <> 0
 	  WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped`,
-	// constraints: definition and validity
+	// constraints: definition and validity; Catalog normalizes the AND nesting of the definition
 	`SELECT 'constraint', c.relname || '.' || k.conname, k.contype::text || '|' || pg_get_constraintdef(k.oid) || '|' || k.convalidated::text
 	   FROM pg_constraint k
 	   JOIN pg_class c ON c.oid = k.conrelid
@@ -171,6 +171,10 @@ func Catalog(ctx context.Context, q Queryer) ([]Entry, error) {
 			if err := rows.Scan(&e.Kind, &e.Name, &e.Def); err != nil {
 				rows.Close()
 				return nil, fmt.Errorf("catalog query %d: scan failed", i)
+			}
+			if e.Kind == "constraint" {
+				// A dump and restore can flatten the AND nesting of a CHECK (NormalizeAndNesting).
+				e.Def = NormalizeAndNesting(e.Def)
 			}
 			out = append(out, e)
 		}
