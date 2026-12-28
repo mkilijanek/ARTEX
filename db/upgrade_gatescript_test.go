@@ -67,7 +67,7 @@ func (r *gateRepo) commit(message string) {
 }
 
 // newGateRepo makes the base history: the upstream commit (0001_up.sql), then a commit that adds the fork
-// file 5001_fork.sql and carries the release tag v1.0.0, so the tag holds two migration files.
+// file 5001_fork.sql and carries the fork release tag v1.0.0m, so the tag holds two migration files.
 func newGateRepo(t *testing.T) *gateRepo {
 	t.Helper()
 	r := &gateRepo{t: t, dir: t.TempDir()}
@@ -77,7 +77,7 @@ func newGateRepo(t *testing.T) *gateRepo {
 	r.upstream = r.git("rev-parse", "HEAD")
 	r.write("db/migrations/5001_fork.sql", "-- downgrade-safe: yes: test\nSELECT 2;\n")
 	r.commit("release")
-	r.git("tag", "v1.0.0")
+	r.git("tag", "v1.0.0m")
 	return r
 }
 
@@ -149,7 +149,7 @@ func TestUpgradeGateMigrationTagCheck(t *testing.T) {
 		r.write("db/migrations/5001_fork.sql", "-- downgrade-safe: yes: test\nSELECT 2; -- edited\n")
 		r.commit("edit a released migration")
 		gateRun(t, r.dir, "UPGRADE_GATE_UPSTREAM_COMMIT="+r.upstream).require(t, 1, "",
-			"db/migrations/5001_fork.sql differs at HEAD from release tag v1.0.0")
+			"db/migrations/5001_fork.sql differs at HEAD from release tag v1.0.0m")
 	})
 
 	t.Run("a tagged upstream file edited at HEAD fails both checks", func(t *testing.T) {
@@ -157,7 +157,7 @@ func TestUpgradeGateMigrationTagCheck(t *testing.T) {
 		r.write("db/migrations/0001_up.sql", "SELECT 1; -- edited\n")
 		r.commit("edit an upstream migration")
 		res := gateRun(t, r.dir, "UPGRADE_GATE_UPSTREAM_COMMIT="+r.upstream)
-		res.require(t, 1, "", "db/migrations/0001_up.sql differs at HEAD from release tag v1.0.0")
+		res.require(t, 1, "", "db/migrations/0001_up.sql differs at HEAD from release tag v1.0.0m")
 		res.require(t, 1, "", "db/migrations/0001_up.sql differs from upstream commit")
 	})
 
@@ -166,14 +166,14 @@ func TestUpgradeGateMigrationTagCheck(t *testing.T) {
 		r.git("rm", "-q", "db/migrations/5001_fork.sql")
 		r.commit("delete a released migration")
 		gateRun(t, r.dir, "UPGRADE_GATE_UPSTREAM_COMMIT="+r.upstream).require(t, 1, "",
-			"db/migrations/5001_fork.sql is in release tag v1.0.0 and is missing at HEAD")
+			"db/migrations/5001_fork.sql is in release tag v1.0.0m and is missing at HEAD")
 	})
 
 	t.Run("a tagged file renamed at HEAD fails", func(t *testing.T) {
 		r := newGateRepo(t)
 		r.git("mv", "db/migrations/5001_fork.sql", "db/migrations/5001_other.sql")
 		r.commit("rename a released migration")
-		gateRun(t, r.dir, "UPGRADE_GATE_UPSTREAM_COMMIT="+r.upstream).require(t, 1, "", "5001_fork.sql is in release tag v1.0.0 and is missing at HEAD")
+		gateRun(t, r.dir, "UPGRADE_GATE_UPSTREAM_COMMIT="+r.upstream).require(t, 1, "", "5001_fork.sql is in release tag v1.0.0m and is missing at HEAD")
 	})
 
 	t.Run("a tag that is not a release tag is ignored", func(t *testing.T) {
@@ -181,8 +181,44 @@ func TestUpgradeGateMigrationTagCheck(t *testing.T) {
 		r.git("tag", "draft-1")
 		r.write("db/migrations/5001_fork.sql", "-- downgrade-safe: no: edited\nSELECT 4;\n")
 		r.commit("edit after a draft tag")
-		r.git("tag", "-d", "v1.0.0")
+		r.git("tag", "-d", "v1.0.0m")
 		gateRun(t, r.dir, "UPGRADE_GATE_UPSTREAM_COMMIT="+r.upstream).require(t, 0, "no release tag holds a file of db/migrations yet", "")
+	})
+
+	t.Run("every fork release tag (v*m) is compared", func(t *testing.T) {
+		r := newGateRepo(t)
+		r.write("db/migrations/5002_next.sql", "-- downgrade-safe: yes: test\nSELECT 3;\n")
+		r.commit("second release")
+		r.git("tag", "v1.1.0m")
+		gateRun(t, r.dir, "UPGRADE_GATE_UPSTREAM_COMMIT="+r.upstream).require(t, 0,
+			"5 tagged file(s) in 2 tag(s) are identical at HEAD", "")
+		r.write("db/migrations/5001_fork.sql", "-- downgrade-safe: yes: test\nSELECT 2; -- edited\n")
+		r.commit("edit a migration both fork tags hold")
+		res := gateRun(t, r.dir, "UPGRADE_GATE_UPSTREAM_COMMIT="+r.upstream)
+		res.require(t, 1, "", "db/migrations/5001_fork.sql differs at HEAD from release tag v1.0.0m")
+		res.require(t, 1, "", "db/migrations/5001_fork.sql differs at HEAD from release tag v1.1.0m")
+	})
+
+	t.Run("an upstream release tag without the m suffix is not compared", func(t *testing.T) {
+		// The upstream repository's own tags (v0.7.0, v0.7.1, ...) end up in a clone that fetches upstream. Their
+		// migrations follow upstream's numbering, not the fork's, so comparing them with the fork's HEAD is a false
+		// failure; the upstream files are guarded by the pinned upstream commit instead.
+		r := newGateRepo(t)
+		head := r.git("rev-parse", "HEAD")
+		r.git("checkout", "-q", r.upstream)
+		r.write("db/migrations/0002_upstream_later.sql", "SELECT 7;\n")
+		r.write("db/migrations/5001_fork.sql", "SELECT 'upstream numbering';\n")
+		r.commit("an upstream release")
+		r.git("tag", "v0.7.1")
+		r.git("tag", "v0.7.0", r.upstream)
+		r.git("checkout", "-q", head)
+		gateRun(t, r.dir, "UPGRADE_GATE_UPSTREAM_COMMIT="+r.upstream).require(t, 0,
+			"2 tagged file(s) in 1 tag(s) are identical at HEAD", "")
+		// The fork tag is still compared next to the upstream tags.
+		r.write("db/migrations/5001_fork.sql", "-- downgrade-safe: yes: test\nSELECT 2; -- edited\n")
+		r.commit("edit a released migration")
+		gateRun(t, r.dir, "UPGRADE_GATE_UPSTREAM_COMMIT="+r.upstream).require(t, 1, "",
+			"db/migrations/5001_fork.sql differs at HEAD from release tag v1.0.0m")
 	})
 
 	t.Run("an upstream-range file that upstream does not have fails", func(t *testing.T) {
