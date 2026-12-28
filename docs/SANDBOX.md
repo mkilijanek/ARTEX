@@ -165,17 +165,34 @@ task scope applied to the URL, every redirect hop and every connection.
   refused while the task is paused, once it is being deleted or deleted, once the finding no
   longer belongs to the task, and once the task's scope changed or cannot be resolved since
   the retest started (start a new retest then). A finished task does not refuse a retest; a
-  paused one does until it is resumed. A command already running is not ended by the
-  task's pause; it ends with its own timeout or the retest's stop.
+  paused one does until it is resumed.
+- A command already running is **not** stopped when the task is paused or deleted, or when
+  its scope changes. It runs until its own timeout (10 minutes by default, at most 60
+  minutes) or until the retest is stopped, and keeps the egress scope the retest started
+  with until then, through the retest's own proxy.
+- Residual risk: the check and a pause, delete or scope change are not serialized. A change
+  that lands after a call was admitted and before the runner starts it does not stop that
+  call. The next call is refused.
+- Cost: each admission reads the task, the finding and the task's scope from PostgreSQL. For
+  `WebFetch` this happens for every connection and every redirect hop of a retest (it does
+  not apply to task workers).
 - When the turn ends (completed, failed or stopped) new calls are refused, calls already at
-  the runner are waited for, and the retest's worker, proxy and network are removed. If the
-  server stops during a retest, the next server start removes them (best effort: when the
-  runner cannot be reached then, `[retest] remove sandbox retest-<id> left by the restart`
-  is logged and `docker rm -f artex-worker-retest-<id> artex-egress-retest-<id>` removes them).
+  the runner are waited for, and the retest's worker, proxy and network are removed; a
+  failed removal is tried twice more (after 2 and 5 seconds). At every server start, the
+  sandbox of every retest that is not running and still has a workspace is removed again,
+  which covers a server stop during a retest and a removal that failed at turn end. When the
+  runner cannot be reached then either, `[retest] remove sandbox retest-<id>` is logged and
+  `docker rm -f artex-worker-retest-<id> artex-egress-retest-<id>` removes them.
+- Deleting a task with its files removes the sandboxes and the workspaces
+  (`data/tasks/retest-<id>`) of its findings' retests together with the task's own
+  workspace (same staging and rollback).
+- Known gap: archiving a task does not yet move its retests' workspaces into the archive
+  package; they stay in `data/tasks/retest-<id>` after the archive (their sandboxes are
+  removed at the next start).
 - Workspace: `/workspace` of the retest's `Bash` is `data/tasks/retest-<id>`, and its file
   tools are confined to that directory. The task's workspace is not reachable from a retest,
   and the file tools still start in the conversation directory, so use absolute paths under
-  the retest workspace. The directory is kept after the retest.
+  the retest workspace. The directory is kept after the retest, until its task is deleted.
 - A finding with no task has no scope: its retest's `Bash` and `WebFetch` stay refused.
 - Follow-up messages on a finished retest conversation get no sandbox: their `Bash` is refused.
 - Tool isolation applies as to all automatic work: a retest has no initiator, so it holds

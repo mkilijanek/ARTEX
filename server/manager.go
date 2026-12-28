@@ -1650,7 +1650,13 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 
 	var fileStage *taskFileDeleteStage
 	if opts.DeleteFiles {
-		fileStage, err = stageTaskFiles(m.dir, id, registered.ExplorationID)
+		// The workspaces of the retests of this task's findings (tasks/retest-<id>) go with
+		// the task's own workspace, staged and committed or rolled back together (#774).
+		retests, err := m.pg.FindingRetestIDsForTask(n)
+		if err != nil {
+			return result, fmt.Errorf("list the task's retests: %w", err)
+		}
+		fileStage, err = stageTaskFiles(m.dir, id, registered.ExplorationID, retests...)
 		if err != nil {
 			return result, err
 		}
@@ -1769,17 +1775,24 @@ type taskFileDeleteStage struct {
 	done     bool
 }
 
-// stageTaskFiles atomically renames the task workspace and owned transcripts to
-// a same-filesystem staging directory. The trailing dash in the transcript
-// prefix is significant: exploration 12 must not match exploration 123.
-func stageTaskFiles(dataDir, taskID string, explorationID int64) (*taskFileDeleteStage, error) {
+// stageTaskFiles atomically renames the task workspace, the workspaces of the given
+// retests (tasks/retest-<id>) and owned transcripts to a same-filesystem staging
+// directory. The trailing dash in the transcript prefix is significant: exploration 12
+// must not match exploration 123.
+func stageTaskFiles(dataDir, taskID string, explorationID int64, retestIDs ...int64) (*taskFileDeleteStage, error) {
 	stage := &taskFileDeleteStage{}
 	var targets []string
-	taskDir := filepath.Join(dataDir, "tasks", taskID)
-	if _, err := os.Lstat(taskDir); err == nil {
-		targets = append(targets, taskDir)
-	} else if !os.IsNotExist(err) {
-		return nil, err
+	dirs := []string{taskID}
+	for _, id := range retestIDs {
+		dirs = append(dirs, retestSandboxKey(id))
+	}
+	for _, name := range dirs {
+		dir := filepath.Join(dataDir, "tasks", name)
+		if _, err := os.Lstat(dir); err == nil {
+			targets = append(targets, dir)
+		} else if !os.IsNotExist(err) {
+			return nil, err
+		}
 	}
 
 	transcriptDir := filepath.Join(dataDir, "transcripts")

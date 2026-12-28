@@ -200,7 +200,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		o(s)
 	}
 	s.engine.SetSandbox(s.sandboxClient, s.sandboxMode, dataDir)
-	go s.removeRetestSandboxes(m.interruptedRetests)
+	go s.sweepRetestSandboxes(m.interruptedRetests)
 	if s.sandboxMode != "" {
 		agent.SetSandboxExecutor(&agent.SandboxExecutor{
 			Mode:          s.sandboxMode,

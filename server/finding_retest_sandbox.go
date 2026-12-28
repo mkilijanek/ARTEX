@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -37,7 +38,9 @@ import (
 //     cannot be resolved since the retest started (start a new retest then).
 //   - Teardown: when the turn ends, new calls are refused, calls already at the runner
 //     are waited for, and the runner's worker, proxy and network of the key are removed.
-//     Retests a previous server process left running are removed at start.
+//     The removal is retried a bounded number of times; at the next start every retest
+//     sandbox whose retest is not running is removed again (by its workspace). Deleting a
+//     task removes the sandboxes and the workspaces of its findings' retests.
 //   - Authorization (#673/#674) is unchanged: a retest has no initiator, so it holds
 //     tools only while isolation is enforced, also for an administrator in LAB mode.
 
@@ -138,19 +141,103 @@ func (sb *retestSandbox) check(ctx context.Context) error {
 	return nil
 }
 
-// removeRetestSandboxes removes, best effort, the runner sandboxes of retests that a
-// previous server process left running (the runner adopted their containers on start).
-func (s *Server) removeRetestSandboxes(ids []int64) {
+// retestTeardownBackoff spaces the attempts to remove a retest's sandbox: one attempt,
+// then one more after each pause. Each attempt is bounded by retestSandboxTeardown.
+var retestTeardownBackoff = []time.Duration{2 * time.Second, 5 * time.Second}
+
+// deleteRetestSandbox removes the runner's worker, proxy and network of key, retrying a
+// bounded number of times. A key the runner does not know is already removed.
+func (s *Server) deleteRetestSandbox(key string) error {
 	client := s.engine.sandboxClient
 	if client == nil || s.engine.sandboxMode != sandbox.ModeRequired {
+		return nil
+	}
+	var err error
+	for attempt := 0; ; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), retestSandboxTeardown)
+		_, err = client.Delete(ctx, key)
+		cancel()
+		if err == nil || errors.Is(err, sandbox.ErrNotFound) {
+			return nil
+		}
+		if attempt >= len(retestTeardownBackoff) {
+			return err
+		}
+		time.Sleep(retestTeardownBackoff[attempt])
+	}
+}
+
+// retestWorkspaceIDs lists the retests that have a workspace, <data>/tasks/retest-<id>.
+// The runner creates it with the retest's first sandbox, so it marks every retest whose
+// sandbox may still exist.
+func retestWorkspaceIDs(dataDir string) []int64 {
+	entries, err := os.ReadDir(filepath.Join(dataDir, "tasks"))
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("[retest] list retest workspaces: %v", err)
+		}
+		return nil
+	}
+	var ids []int64
+	for _, e := range entries {
+		rest, ok := strings.CutPrefix(e.Name(), "retest-")
+		if !ok || !e.IsDir() {
+			continue
+		}
+		if id, err := strconv.ParseInt(rest, 10, 64); err == nil && id > 0 && retestSandboxKey(id) == e.Name() {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// sweepRetestSandboxes runs at start. It removes the runner sandbox of every retest that is
+// not running: those a previous server process left running (interrupted) and those whose
+// turn-end removal failed, found by their workspace. A key the runner does not know costs
+// one call that answers not found.
+func (s *Server) sweepRetestSandboxes(interrupted []int64) {
+	if s.engine.sandboxClient == nil || s.engine.sandboxMode != sandbox.ModeRequired {
+		return
+	}
+	ids := append(slices.Clone(interrupted), retestWorkspaceIDs(s.engine.sandboxDataDir)...)
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	running := map[int64]bool{}
+	if s.m != nil && s.m.pg != nil {
+		active, err := s.m.pg.ListActiveFindingRetests(context.Background())
+		if err != nil {
+			log.Printf("[retest] sweep retest sandboxes: %v; skipped until the next start", err)
+			return
+		}
+		for _, r := range active {
+			running[r.ID] = true
+		}
+	}
+	for _, id := range ids {
+		if running[id] {
+			continue
+		}
+		if err := s.deleteRetestSandbox(retestSandboxKey(id)); err != nil {
+			log.Printf("[retest] remove sandbox %s: %v; retried at the next start, or remove artex-worker-%[1]s and artex-egress-%[1]s by hand", retestSandboxKey(id), err)
+		}
+	}
+}
+
+// removeTaskRetestSandboxes removes the runner sandboxes of the retests of a task's findings
+// before the task is deleted, so none is left behind once their workspaces go.
+func (s *Server) removeTaskRetestSandboxes(taskID string) {
+	tid, err := strconv.ParseInt(taskID, 10, 64)
+	if err != nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	ids, err := s.m.pg.FindingRetestIDsForTask(tid)
+	if err != nil {
+		log.Printf("[retest] list the retests of task %s: %v; their sandboxes are removed at the next start", taskID, err)
 		return
 	}
 	for _, id := range ids {
-		ctx, cancel := context.WithTimeout(context.Background(), retestSandboxTeardown)
-		_, err := client.Delete(ctx, retestSandboxKey(id))
-		cancel()
-		if err != nil && !errors.Is(err, sandbox.ErrNotFound) {
-			log.Printf("[retest] remove sandbox %s left by the restart: %v; remove its containers by hand", retestSandboxKey(id), err)
+		if err := s.deleteRetestSandbox(retestSandboxKey(id)); err != nil {
+			log.Printf("[retest] remove sandbox %s of task %s: %v", retestSandboxKey(id), taskID, err)
 		}
 	}
 }
@@ -161,13 +248,7 @@ func (sb *retestSandbox) close() {
 	sb.mu.Lock()
 	sb.closed = true
 	sb.mu.Unlock()
-	client := sb.s.engine.sandboxClient
-	if client == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), retestSandboxTeardown)
-	defer cancel()
-	if _, err := client.Delete(ctx, sb.key); err != nil && !errors.Is(err, sandbox.ErrNotFound) {
-		log.Printf("[retest] remove sandbox %s: %v", sb.key, err)
+	if err := sb.s.deleteRetestSandbox(sb.key); err != nil {
+		log.Printf("[retest] remove sandbox %s: %v; retried at the next start", sb.key, err)
 	}
 }

@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"sync"
@@ -419,20 +422,153 @@ func TestRetestOfAPausedOrDeletedTaskRecreatesNothing(t *testing.T) {
 	}
 }
 
-// Retests that a previous server process left running are removed from the runner at start.
-func TestInterruptedRetestSandboxesAreRemovedAtStart(t *testing.T) {
+// G2 review of #784, finding 1: at start, the sandbox of every retest that is not running is
+// removed, not only of those the restart interrupted. A retest whose turn-end removal failed
+// is found by its workspace, tasks/retest-<id>.
+func TestRetestSandboxSweepAtStart(t *testing.T) {
+	dataDir := t.TempDir()
+	for _, d := range []string{"retest-5", "retest-9", "42", "retest-x", "retest-07"} {
+		if err := os.MkdirAll(filepath.Join(dataDir, "tasks", d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "tasks", "retest-11"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	stub := &stubSandboxClient{}
 	s := &Server{engine: &Engine{}}
-	s.engine.SetSandbox(stub, sandbox.ModeRequired, t.TempDir())
-	s.removeRetestSandboxes([]int64{5, 6})
-	if !slices.Equal(stub.deletes, []string{"retest-5", "retest-6"}) {
+	s.engine.SetSandbox(stub, sandbox.ModeRequired, dataDir)
+	s.sweepRetestSandboxes([]int64{7, 9})
+	if !slices.Equal(stub.deletes, []string{"retest-5", "retest-7", "retest-9"}) {
 		t.Fatalf("deletes=%v", stub.deletes)
 	}
 	off := &stubSandboxClient{}
-	s.engine.SetSandbox(off, sandbox.ModeOff, t.TempDir())
-	s.removeRetestSandboxes([]int64{7})
+	s.engine.SetSandbox(off, sandbox.ModeOff, dataDir)
+	s.sweepRetestSandboxes([]int64{7})
 	if len(off.deletes) != 0 {
 		t.Fatalf("sandbox off: deletes=%v", off.deletes)
+	}
+}
+
+// flakyDeleteClient fails the first failures Delete calls with err.
+type flakyDeleteClient struct {
+	*stubSandboxClient
+	failures int
+	err      error
+}
+
+func (c *flakyDeleteClient) Delete(ctx context.Context, key string) (sandbox.DeleteResponse, error) {
+	resp, _ := c.stubSandboxClient.Delete(ctx, key)
+	c.mu.Lock()
+	n := len(c.deletes)
+	c.mu.Unlock()
+	if n <= c.failures {
+		return sandbox.DeleteResponse{}, c.err
+	}
+	return resp, nil
+}
+
+// G2 review of #784, finding 1: the turn-end removal is retried, a bounded number of times.
+func TestRetestTeardownIsRetriedBounded(t *testing.T) {
+	old := retestTeardownBackoff
+	retestTeardownBackoff = []time.Duration{0, 0}
+	t.Cleanup(func() { retestTeardownBackoff = old })
+	down := errors.New("runner down")
+	for _, tc := range []struct {
+		name      string
+		failures  int
+		err       error
+		wantCalls int
+		wantErr   bool
+	}{
+		{"recovers", 2, down, 3, false},
+		{"gives up", 10, down, 3, true},
+		{"not found is removed", 10, sandbox.ErrNotFound, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &flakyDeleteClient{stubSandboxClient: &stubSandboxClient{}, failures: tc.failures, err: tc.err}
+			s := &Server{engine: &Engine{}}
+			s.engine.SetSandbox(c, sandbox.ModeRequired, t.TempDir())
+			err := s.deleteRetestSandbox("retest-5")
+			if (err != nil) != tc.wantErr || len(c.deletes) != tc.wantCalls {
+				t.Fatalf("err=%v calls=%d, want error=%v calls=%d", err, len(c.deletes), tc.wantErr, tc.wantCalls)
+			}
+		})
+	}
+}
+
+// G2 review of #784, finding 2: deleting a task with its files removes the workspaces and the
+// runner sandboxes of its findings' retests, through the task delete path, and no other
+// retest's workspace.
+func TestTaskDeleteRemovesItsRetestWorkspacesAndSandboxes(t *testing.T) {
+	s, fid := newRetestServer(t)
+	taskID, _ := retestTask(t, s, fid)
+	tid := strconv.FormatInt(taskID, 10)
+	r, _, _, err := s.m.pg.CreateFindingRetest(context.Background(), fid, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := s.m.pg.FindingRetestIDsForTask(taskID)
+	if err != nil || !slices.Equal(ids, []int64{r.ID}) {
+		t.Fatalf("retests of the task: %v %v, want [%d]", ids, err, r.ID)
+	}
+	other := retestSandboxKey(r.ID + 1000000)
+	for _, d := range []string{tid, retestSandboxKey(r.ID), other} {
+		if err := os.MkdirAll(filepath.Join(s.m.dir, "tasks", d, "out"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stub := &stubSandboxClient{}
+	installRunner(t, s, stub)
+	s.removeTaskRetestSandboxes(tid)
+	if !slices.Equal(stub.deletes, []string{retestSandboxKey(r.ID)}) {
+		t.Fatalf("runner deletes=%v", stub.deletes)
+	}
+	if _, err := s.m.DeleteTask(tid, DeleteTaskOptions{DeleteFiles: true}); err != nil {
+		t.Fatalf("delete task: %v", err)
+	}
+	for _, d := range []string{tid, retestSandboxKey(r.ID)} {
+		if _, err := os.Lstat(filepath.Join(s.m.dir, "tasks", d)); !os.IsNotExist(err) {
+			t.Fatalf("tasks/%s survived the task delete: %v", d, err)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(s.m.dir, "tasks", other)); err != nil {
+		t.Fatalf("another retest's workspace was removed: %v", err)
+	}
+}
+
+// The staged task-file delete moves retest workspaces with the task's own and restores both on
+// rollback (a failed PostgreSQL delete).
+func TestTaskFileStageCarriesRetestWorkspaces(t *testing.T) {
+	dataDir := t.TempDir()
+	for _, d := range []string{"77", "retest-5", "retest-6"} {
+		if err := os.MkdirAll(filepath.Join(dataDir, "tasks", d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stage, err := stageTaskFiles(dataDir, "77", 12, 5, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.rollback(); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	for _, d := range []string{"77", "retest-5", "retest-6"} {
+		if _, err := os.Lstat(filepath.Join(dataDir, "tasks", d)); err != nil {
+			t.Fatalf("rollback lost tasks/%s: %v", d, err)
+		}
+	}
+	stage, err = stageTaskFiles(dataDir, "77", 12, 5, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.commit(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	for d, want := range map[string]bool{"77": false, "retest-5": false, "retest-6": true} {
+		if _, err := os.Lstat(filepath.Join(dataDir, "tasks", d)); (err == nil) != want {
+			t.Fatalf("tasks/%s present=%v, want %v", d, err == nil, want)
+		}
 	}
 }
 
