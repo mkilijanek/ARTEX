@@ -188,9 +188,13 @@ task scope applied to the URL, every redirect hop and every connection.
   workspace (same staging and rollback). The delete makes one removal attempt per retest
   sandbox, bounded by the request and 10 seconds in all, and stops at the first failure,
   so a hung runner does not stall it. The task is still deleted; the workspaces of the
-  retests whose sandbox may remain are kept, so the sweep at the next start finds and
-  removes those sandboxes (`[retest] remove sandbox retest-<id> of task <id>` is logged with
-  the `docker rm -f` command). Those workspaces are then left behind.
+  retests whose sandbox may remain are kept, the response reports their number in
+  `retest_workspaces_kept`, and a warning is logged with the `docker rm -f` command. The
+  sweep at the next start removes those sandboxes and then, once a sandbox is gone and its
+  retest no longer belongs to an existing task row, its workspace. A retest of an archived
+  task keeps its workspace. If the runner stays unreachable, the workspace stays until a
+  later start succeeds; it can also be removed by hand (`rm -rf data/tasks/retest-<id>`
+  after `docker rm -f artex-worker-retest-<id> artex-egress-retest-<id>`).
 - Known gap: archiving a task does not yet move its retests' workspaces into the archive
   package; they stay in `data/tasks/retest-<id>` after the archive (their sandboxes are
   removed at the next start).

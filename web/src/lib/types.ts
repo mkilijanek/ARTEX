@@ -77,6 +77,8 @@ export interface DeleteTaskResult {
   findings_deleted: number;
   llm_records_deleted: number;
   cleanup_warning?: string;
+  /** Retest workspaces kept because the runner could not remove their sandboxes; the next server start removes them. */
+  retest_workspaces_kept?: number;
 }
 
 export type TaskArchiveState =

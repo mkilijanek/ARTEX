@@ -219,8 +219,42 @@ func (s *Server) sweepRetestSandboxes(interrupted []int64) {
 		}
 		if err := s.deleteRetestSandbox(retestSandboxKey(id)); err != nil {
 			log.Printf("[retest] remove sandbox %s: %v; retried at the next start, or remove artex-worker-%[1]s and artex-egress-%[1]s by hand", retestSandboxKey(id), err)
+			continue
 		}
+		s.removeOrphanRetestWorkspace(id)
 	}
+}
+
+// removeOrphanRetestWorkspace removes tasks/retest-<id> once the retest's sandbox is gone and
+// the retest no longer belongs to a task row (a task delete kept it because the runner was
+// down). A retest of an existing or archived task keeps its workspace. The path is built from
+// the canonical key only and must be a directory directly under the tasks root, not a link.
+func (s *Server) removeOrphanRetestWorkspace(id int64) {
+	if s.m == nil || s.m.pg == nil || id <= 0 {
+		return
+	}
+	hasTask, err := s.m.pg.FindingRetestHasTask(id)
+	if err != nil {
+		log.Printf("[retest] check the task of retest %d: %v; its workspace is kept", id, err)
+		return
+	}
+	if hasTask {
+		return
+	}
+	root := filepath.Join(s.engine.sandboxDataDir, "tasks")
+	dir := filepath.Join(root, retestSandboxKey(id))
+	if filepath.Dir(dir) != root {
+		return
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil || !fi.IsDir() {
+		return
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		log.Printf("[retest] remove the workspace of retest %d of a deleted task: %v; remove %s by hand", id, err, dir)
+		return
+	}
+	log.Printf("[retest] removed the workspace of retest %d of a deleted task", id)
 }
 
 // retestTaskDeleteTimeout bounds the removal of all of a task's retest sandboxes in a task

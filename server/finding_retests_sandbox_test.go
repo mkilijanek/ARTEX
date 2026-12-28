@@ -637,7 +637,25 @@ func TestTaskDeleteRemovesItsRetestWorkspacesAndSandboxes(t *testing.T) {
 			}
 			slices.Sort(retests)
 			first, second := retestSandboxKey(retests[0]), retestSandboxKey(retests[1])
-			other := retestSandboxKey(retests[1] + 1000000)
+			// A retest of another task that still exists: neither the delete nor the sweep
+			// may remove its workspace.
+			otherTask, err := m.pg.CreateTaskWithOptions("retest-delete-other", "goal", db.TaskCreateOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = m.pg.DeleteTask(otherTask.ID) })
+			otherFinding, err := m.pg.AddFinding(otherTask.ID, 0, "retest-task-delete", "other", db.SeverityHigh, "summary", "evidence", "tester", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			otherRetest, _, _, err := m.pg.CreateFindingRetest(context.Background(), otherFinding, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.pg.Exec(`UPDATE finding_retests SET status='failed' WHERE id=$1`, otherRetest.ID); err != nil {
+				t.Fatal(err)
+			}
+			other := retestSandboxKey(otherRetest.ID)
 			for _, d := range []string{tid, first, second, other} {
 				if err := os.MkdirAll(filepath.Join(dir, "tasks", d, "out"), 0o755); err != nil {
 					t.Fatal(err)
@@ -675,6 +693,33 @@ func TestTaskDeleteRemovesItsRetestWorkspacesAndSandboxes(t *testing.T) {
 			}
 			if _, err := os.Lstat(filepath.Join(dir, "tasks", other)); err != nil {
 				t.Fatalf("another retest's workspace was removed: %v", err)
+			}
+			// G2 review of #784: the response reports the kept workspaces.
+			kept, _ := out["retest_workspaces_kept"].(float64)
+			if want := map[bool]float64{true: 0, false: 2}[tc.wantGone]; kept != want {
+				t.Fatalf("retest_workspaces_kept=%v, want %v (%v)", kept, want, out)
+			}
+			if tc.wantGone {
+				return
+			}
+			// The runner is back at the next start: the sweep removes the sandboxes, then the
+			// workspaces of the deleted task's retests, and leaves the other task's alone.
+			before := map[string]int{first: client.deleteCount(first), second: client.deleteCount(second)}
+			client.mu.Lock()
+			clear(client.fail)
+			clear(client.hang)
+			client.mu.Unlock()
+			s.sweepRetestSandboxes(nil)
+			for _, key := range []string{first, second} {
+				if client.deleteCount(key) != before[key]+1 {
+					t.Fatalf("the sweep did not remove the sandbox %s once: deletes %d before, %d after", key, before[key], client.deleteCount(key))
+				}
+				if _, err := os.Lstat(filepath.Join(dir, "tasks", key)); !os.IsNotExist(err) {
+					t.Fatalf("the sweep left the workspace %s of a deleted task: %v", key, err)
+				}
+			}
+			if _, err := os.Lstat(filepath.Join(dir, "tasks", other)); err != nil {
+				t.Fatalf("the sweep removed the workspace of a retest whose task exists: %v", err)
 			}
 		})
 	}

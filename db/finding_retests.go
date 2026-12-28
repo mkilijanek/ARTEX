@@ -277,6 +277,15 @@ func (d *DB) FindingRetestIDsForTask(taskID int64) ([]int64, error) {
 	return ids, rows.Err()
 }
 
+// FindingRetestHasTask reports whether retest id still belongs to a task row: the retest,
+// its finding and the finding's task exist. An archived task keeps its row, so it counts.
+func (d *DB) FindingRetestHasTask(id int64) (bool, error) {
+	var ok bool
+	err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM finding_retests r JOIN findings f ON f.id = r.finding_id
+	JOIN tasks t ON t.id = f.task_id WHERE r.id = $1)`, id).Scan(&ok)
+	return ok, err
+}
+
 func (d *DB) RecoverFindingRetests() error {
 	_, err := d.Exec(`UPDATE finding_retests SET status='stopped', error='Server restarted; the retest was interrupted, please start it again', finished_at=now() WHERE status IN ('pending','running')`)
 	return err

@@ -240,6 +240,9 @@ type DeleteTaskResult struct {
 	FindingsDeleted   int64  `json:"findings_deleted"`
 	LLMRecordsDeleted int64  `json:"llm_records_deleted"`
 	CleanupWarning    string `json:"cleanup_warning,omitempty"`
+	// RetestWorkspacesKept counts the retest workspaces (tasks/retest-<id>) a files delete
+	// kept because the runner could not remove their sandboxes; the start sweep removes them.
+	RetestWorkspacesKept int `json:"retest_workspaces_kept,omitempty"`
 }
 
 // Manager owns the PostgreSQL data source (asset graph + every task's exploration
@@ -1662,7 +1665,18 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 		if err != nil {
 			return result, fmt.Errorf("list the task's retests: %w", err)
 		}
-		retests = slices.DeleteFunc(retests, func(rid int64) bool { return opts.keepAllRetests || opts.keepRetests[rid] })
+		retests = slices.DeleteFunc(retests, func(rid int64) bool {
+			if !opts.keepAllRetests && !opts.keepRetests[rid] {
+				return false
+			}
+			if _, err := os.Lstat(filepath.Join(m.dir, "tasks", retestSandboxKey(rid))); err == nil {
+				result.RetestWorkspacesKept++
+			}
+			return true
+		})
+		if result.RetestWorkspacesKept > 0 {
+			log.Printf("[task-delete] WARNING: task %s: kept %d retest workspace(s) whose runner sandbox may remain; the sweep at the next start removes the sandboxes and then the workspaces", id, result.RetestWorkspacesKept)
+		}
 		fileStage, err = stageTaskFiles(m.dir, id, registered.ExplorationID, retests...)
 		if err != nil {
 			return result, err

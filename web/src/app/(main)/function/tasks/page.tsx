@@ -208,6 +208,9 @@ function deleteDetails(result: DeleteCounts): string[] {
   if (result.files_deleted) details.push("Deleted task files");
   if (result.findings_deleted > 0) details.push(`Deleted ${result.findings_deleted} findings`);
   if (result.llm_records_deleted > 0) details.push(`Deleted ${result.llm_records_deleted} LLM request/response records`);
+  if ((result.retest_workspaces_kept ?? 0) > 0) {
+    details.push(`Kept ${result.retest_workspaces_kept} retest workspaces (runner unavailable; removed at next start)`);
+  }
   return details;
 }
 
@@ -637,6 +640,9 @@ export default function TasksPage() {
           total.files_deleted = total.files_deleted || r.files_deleted;
           total.findings_deleted += r.findings_deleted;
           total.llm_records_deleted += r.llm_records_deleted;
+          if (r.retest_workspaces_kept) {
+            total.retest_workspaces_kept = (total.retest_workspaces_kept ?? 0) + r.retest_workspaces_kept;
+          }
           if (r.cleanup_warning) warnings.push(`#${id}: ${r.cleanup_warning}`);
           deleted.push(id);
         } catch (e) {
