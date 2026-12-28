@@ -2362,7 +2362,7 @@ type taskFindingsPage struct {
 	OwnNodelessTotal int          `json:"own_nodeless_total"`
 	NodesLimited     bool         `json:"nodes_limited"`
 	// NodelessVersion changes whenever the findings without a node of the task and its sources, or that set of tasks,
-	// change (db.CountTaskFindingsWithoutNode). Pages loaded under another version are not current: a client drops
+	// change (db.TaskFindingsWithoutNode). Pages loaded under another version are not current: a client drops
 	// them and continues from the first page's cursor.
 	NodelessVersion string `json:"nodeless_version"`
 }
@@ -2376,20 +2376,17 @@ func (s *Server) taskNodelessPage(ctx context.Context, taskID int64, sources []d
 	for _, source := range sources {
 		ids = append(ids, source.Task.TaskID)
 	}
-	fs, next, err := s.m.pg.ListTaskFindingsWithoutNode(ctx, ids, after, limit)
+	res, err := s.m.pg.TaskFindingsWithoutNode(ctx, ids, after, limit)
 	if err != nil {
 		return taskFindingsPage{}, err
 	}
-	counts, version, err := s.m.pg.CountTaskFindingsWithoutNode(ctx, ids)
-	if err != nil {
-		return taskFindingsPage{}, err
-	}
-	page := taskFindingsPage{Items: make([]FindingDTO, 0, len(fs)), OwnNodelessTotal: counts[taskID], NodelessVersion: version}
-	for _, n := range counts {
+	fs := res.Findings
+	page := taskFindingsPage{Items: make([]FindingDTO, 0, len(fs)), OwnNodelessTotal: res.Counts[taskID], NodelessVersion: res.Version}
+	for _, n := range res.Counts {
 		page.NodelessTotal += n
 	}
-	if next != nil {
-		page.NextCursor = next.String()
+	if res.Next != nil {
+		page.NextCursor = res.Next.String()
 	}
 	assets := s.resolveFindingAssets(fs)
 	for _, f := range fs {
