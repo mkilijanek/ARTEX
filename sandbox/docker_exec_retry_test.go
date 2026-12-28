@@ -553,3 +553,58 @@ func TestKillRemovesTheWorkerWhileAnExecIsPastItsCheck(t *testing.T) {
 		t.Fatalf("worker alive = %v, %d kill-uid scans: want the scan and the worker kept", d.alive(second), scans2)
 	}
 }
+
+// lastCheck registers the exec iff it passes, under the lifecycle lock: while Kill holds the lock the exec neither
+// passes nor registers, and after Kill's stop it is refused with nothing registered.
+func TestLastCheckRegistersOnlyUnderTheLockAndOnlyWhenItPasses(t *testing.T) {
+	b, d := newRace(t)
+	if _, err := raceExec(t.Context(), b, "7", "first"); err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	tc := b.tasks["7"]
+	stops := tc.stops
+	b.mu.Unlock()
+	registered := func() int {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return len(tc.starting)
+	}
+
+	f, err := b.lastCheck(t.Context(), tc, stops, d.workers[0], "exec-x", nil)
+	if err != nil || f == nil || registered() != 1 {
+		t.Fatalf("passing check: flight %v, error %v, %d registered", f, err, registered())
+	}
+	b.mu.Lock()
+	delete(tc.starting, f)
+	b.mu.Unlock()
+
+	// Kill's stop comes while the exec waits for the lock (held as Kill holds it): refused, nothing registered.
+	tc.cleanupMu.Lock()
+	type res struct {
+		f   *execFlight
+		err error
+	}
+	out := make(chan res, 1)
+	go func() {
+		f, err := b.lastCheck(t.Context(), tc, stops, d.workers[0], "exec-y", nil)
+		out <- res{f, err}
+	}()
+	if n := registered(); n != 0 {
+		t.Fatalf("%d registered while the lock was held", n)
+	}
+	b.stopTask("7")
+	tc.cleanupMu.Unlock()
+	r := <-out
+	if r.err == nil || !strings.Contains(r.err.Error(), "was stopped") || r.f != nil || registered() != 0 {
+		t.Fatalf("after a stop: flight %v, error %v, %d registered", r.f, r.err, registered())
+	}
+
+	// A failed create and a changed worker are refused without registration; only the removal is renewable.
+	if _, err := b.lastCheck(t.Context(), tc, tc.stops, d.workers[0], "exec-z", errors.New("create exec: HTTP 500")); err == nil || errors.Is(err, errWorkerRemoved) || registered() != 0 {
+		t.Fatalf("create failure: %v, %d registered", err, registered())
+	}
+	if _, err := b.lastCheck(t.Context(), tc, tc.stops, "another-worker", "exec-w", nil); !errors.Is(err, errWorkerRemoved) || registered() != 0 {
+		t.Fatalf("changed worker: %v, %d registered", err, registered())
+	}
+}

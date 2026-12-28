@@ -700,27 +700,8 @@ func (b *DockerBackend) execOnce(ctx context.Context, tc *taskContainers, stops 
 		"Env":          envList,
 		"Cmd":          wrappedArgv,
 	})
-	// Last look before the start request. The lock waits for a removal in progress: Docker still accepts an
-	// exec in a dying worker and reports the failure only in the output stream, which proves nothing.
-	// The exec is registered under the same lock: a Kill that comes after this check finds it and
-	// removes the worker, so the command cannot run after Kill returned.
-	tc.cleanupMu.Lock()
-	gate := b.mayStart(ctx, tc, stops)
-	if gate == nil && tc.workerID != workerID {
-		gate = errWorkerRemoved
-	}
-	var flight *execFlight
-	if gate == nil && err == nil {
-		flight = &execFlight{execID: execID, workerID: workerID}
-		b.mu.Lock()
-		if tc.starting == nil {
-			tc.starting = map[*execFlight]struct{}{}
-		}
-		tc.starting[flight] = struct{}{}
-		b.mu.Unlock()
-	}
-	tc.cleanupMu.Unlock()
-	if err := errors.Join(gate, err); err != nil {
+	flight, err := b.lastCheck(ctx, tc, stops, workerID, execID, err)
+	if err != nil {
 		return ExecResponse{}, err
 	}
 	defer func() {
@@ -790,6 +771,31 @@ func (b *DockerBackend) execOnce(ctx context.Context, tc *taskContainers, stops 
 		TimedOut:   timedOut,
 		DurationMS: time.Since(start).Milliseconds(),
 	}, nil
+}
+
+// lastCheck is an exec's last look before its start request, and its registration in tc.starting, both under
+// tc.cleanupMu: a Kill that takes the lock after it finds the exec and removes the worker, so the command cannot
+// run after Kill returned (#780). The lock waits for a removal in progress: Docker still accepts an exec in a dying
+// worker and reports the failure only in the output stream, which proves nothing. createErr is the exec create's
+// error; the record is checked in any case, so a create refused because a sibling removed the worker is renewed.
+func (b *DockerBackend) lastCheck(ctx context.Context, tc *taskContainers, stops int, workerID, execID string, createErr error) (*execFlight, error) {
+	tc.cleanupMu.Lock()
+	defer tc.cleanupMu.Unlock()
+	gate := b.mayStart(ctx, tc, stops)
+	if gate == nil && tc.workerID != workerID {
+		gate = errWorkerRemoved
+	}
+	if err := errors.Join(gate, createErr); err != nil {
+		return nil, err
+	}
+	flight := &execFlight{execID: execID, workerID: workerID}
+	b.mu.Lock()
+	if tc.starting == nil {
+		tc.starting = map[*execFlight]struct{}{}
+	}
+	tc.starting[flight] = struct{}{}
+	b.mu.Unlock()
+	return flight, nil
 }
 
 func (b *DockerBackend) createExec(ctx context.Context, workerID string, spec map[string]any) (string, error) {
