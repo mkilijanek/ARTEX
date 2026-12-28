@@ -234,9 +234,9 @@ func (s *Server) asmScansTruncated(ctx context.Context, ses *asmSession, rev asm
 	if len(items) == 0 {
 		return nil
 	}
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
-	defer cancel()
-	work, _, err := s.m.pg.ASMRunWork(wctx, ses.run.ID)
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
+	work, _, err := s.m.pg.ASMRunWork(rctx, ses.run.ID)
+	cancel()
 	if err != nil {
 		return fmt.Errorf("read work: %w", err)
 	}
@@ -249,15 +249,14 @@ func (s *Server) asmScansTruncated(ctx context.Context, ses *asmSession, rev asm
 	// Each cut scan is one deferred item: counted in plan_budget_deferred only when its attempt is new, so a scan that
 	// asmPlanWork's deferral already recorded is not counted again (#503).
 	delta := asmCounters{}
-	if !s.asmUnlessSettled(ses.run.ID, func() {
-		for _, it := range items {
-			if !planned[it.Target] && s.asmRecordDeferral(wctx, ses.run.ID, [][2]string{{asm.CheckPortScan, it.Target}}, delta) {
-				delta[asmCtrPlanDeferred]++
-			}
+	seq := s.newASMWriteSeq(ctx, ses.run.ID) // one step, one ledger lock and one bound per scan (#721)
+	for _, it := range items {
+		if !planned[it.Target] && s.asmRecordDeferral(seq, ses.run.ID, [][2]string{{asm.CheckPortScan, it.Target}}, delta) {
+			delta[asmCtrPlanDeferred]++
 		}
-	}) {
-		return nil
 	}
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
+	defer cancel()
 	return s.asmAddCounters(wctx, ses.run.ID, delta)
 }
 
@@ -591,22 +590,28 @@ func (s *Server) asmCloseSteps(ctx context.Context, ses *asmSession, steps []asm
 }
 
 // asmRecordSteps writes one coverage attempt per (check, target) with outcome and detail and counts a failed write.
+// Each attempt is one step of an asmWriteSeq (#721): its own ledger lock and bound. An attempt the run's end made late is
+// counted as a failed write with the coverage marked lost (asmCoverageLate), never dropped silently.
 func (s *Server) asmRecordSteps(ctx context.Context, ses *asmSession, pairs [][2]string, outcome asm.CoverageOutcome, detail string) {
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
-	defer cancel()
-	var failed asmCounters
+	failed := asmCounters{}
+	seq := s.newASMWriteSeq(ctx, ses.run.ID)
 	for _, p := range pairs {
 		if p[0] == "" || p[1] == "" {
 			continue
 		}
-		if !s.asmUnlessSettled(ses.run.ID, func() {
-			failed = asmAddDelta(failed, s.asmRecordCoverage(wctx, ses.run.ID, asmWorkTool, asm.CoverageEntry{Check: p[0], Target: p[1], Outcome: outcome, Detail: detail}))
+		e := asm.CoverageEntry{Check: p[0], Target: p[1], Outcome: outcome, Detail: detail}
+		if !seq.step(func(wctx context.Context) error {
+			_, d, err := s.asmRecordCoverageErr(wctx, ses.run.ID, asmWorkTool, e)
+			failed = asmAddDelta(failed, d)
+			return err
 		}) {
-			break // late: the run is being finalized
+			s.asmCoverageLate(ses.run.ID, asmWorkTool, failed, e)
 		}
 	}
 	if len(failed) > 0 {
-		_ = s.asmAddCounters(wctx, ses.run.ID, failed) // the lost attempt is logged and marked by asmRecordCoverage
+		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asmWorkWrite)
+		defer cancel()
+		_ = s.asmAddCounters(wctx, ses.run.ID, failed) // the lost attempts are logged and marked
 	}
 }
 

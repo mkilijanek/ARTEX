@@ -38,6 +38,13 @@ profiles, agents, skills) use secret-free `/api/options/*` routes.
   account again does not restore them.
 - Creating an analyst is refused (`403 isolation_not_enforced`) unless tool isolation is enforced, or the server
   environment sets `ARTEX_ALLOW_ANALYSTS_WITHOUT_ISOLATION=1`. See the limits below.
+- **Analysts are read-only while tool isolation is not enforced (#673).** Whenever the status is anything but
+  `enforced`, every write of the `any` class by an analyst (creating or steering a task, a chat message, a hint, a
+  workspace file, a comment, ...) answers `403 isolation_not_enforced` and is logged as
+  `[authz] denied ... reason=isolation_not_enforced isolation=<status>`; reads keep working, and so does
+  `POST /api/auth/change-password`. Tasks and chats are shared, so any analyst write could start or steer an agent whose
+  tools would not be confined. `ARTEX_ALLOW_ANALYSTS_WITHOUT_ISOLATION=1` only allows creating the account; it does
+  not lift this rule. The status is read on every request, so the rule follows a status that changes at run time.
 
 Actions that record an author (finding comments, finding assignment changes) use the real account; comments written
 before the upgrade keep their stored author.
@@ -52,6 +59,18 @@ before the upgrade keep their stored author.
   `reset-password.sh` updates both places.
 - Chats, tasks and findings are shared: every analyst sees every task, chat and finding. Per-user or per-task
   permissions, teams, custom roles, SSO and an audit log beyond the attribution above are not part of this release.
+- **Task archives are admin-only (#673).** Archiving a task (single or batch), listing and reading archive metadata,
+  restoring an archive and deleting one are `admin` routes: tasks are shared, so taking one out of every account's
+  live list is a privileged state transition. This supersedes #77 AC10 ("archive and restore for both roles").
+  Because tasks have no owner, there is no per-user archive scope to grant instead (task attribution is a follow-up
+  after this release). Every refused call is logged as `[authz] denied route=... user=... uid=... role=analyst`.
+  Every creation, list, read, restore and delete is logged as
+  `[task-archive] action=... archive=... task=... operator=... uid=... result=...`, one line per batch item, without
+  archive contents, package paths or search strings. No route streams an archive package, and no agent tool calls the
+  archive store; when tool isolation is not `enforced`, agent tools could reach the package files directly, which is why
+  tools are then refused, except in sessions an administrator starts in the trusted administrator LAB mode (see
+  `tool-isolation.md`). The
+  Archived tab and the Archive actions of the Tasks page are shown to the admin only.
 
 ## Limits of the separation
 
@@ -65,7 +84,11 @@ The roles separate the API. They do not make an analyst unable to run code:
    for a determined analyst with an agent shell. See [tool-isolation.md](tool-isolation.md).
 2. **With isolation not `active`** (degraded or unavailable, or `ARTEX_SANDBOX=off`) the separation does not exist: a
    shell can read the signing key and the database credentials. This is why creating analysts needs isolation or the
-   explicit override above.
+   explicit override above (deprecated; removal in #689), why analysts are read-only and get no tools until the
+   status is `enforced`, and why execution-capable tools are then refused for every account and for automatic task
+   work; only the administrator's own sessions get them, and only when the operator declares the trusted
+   administrator LAB mode (`ARTEX_INSECURE_ADMIN_LAB=1`), which is not a supported multi-user deployment (see the "Deployment modes" section
+   of [tool-isolation.md](tool-isolation.md)).
 3. **Platform tools need the admin.** The six tools that change skills, custom tools and MCP servers
    (`create_skill`, `update_skill_file`, `create_custom_tool`, `update_custom_tool`, `create_mcp`, `update_mcp`) stop at
    an approval that only the admin can decide; an analyst sees the item with its content redacted. Because sessions

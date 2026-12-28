@@ -259,7 +259,8 @@ func (s *Server) usersCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if allowed, _, _ := analystCreationState(); !allowed {
 		writeJSON(w, http.StatusForbidden, map[string]any{"code": codeIsolationNotActive,
-			"error": "Analysts cannot be created while tool isolation is not enforced: an analyst's agent shell could read the signing key. Fix the isolation status, or set " + envAllowAnalystsWithoutIsolation + "=1 to override"})
+			"error": "Analysts cannot be created while tool isolation is not enforced: an analyst's agent shell could read the signing key. Fix the isolation status, or set " + envAllowAnalystsWithoutIsolation + "=1 to create the account anyway; " +
+				"it stays read-only until tool isolation is enforced (#673)"})
 		return
 	}
 	pw, generated, ok := chooseTemporaryPassword(w, req.Password)
@@ -422,4 +423,14 @@ func (s *Server) usersDelete(w http.ResponseWriter, r *http.Request) {
 	ended := s.endSessions(id)
 	log.Printf("[users] deleted id=%d by id=%d sessions_ended=%d findings_unassigned=%d", id, p.ID, ended, unassigned)
 	writeJSON(w, 200, map[string]any{"ok": true, "sessions_ended": ended, "findings_unassigned": unassigned})
+}
+
+// LogDeprecatedIsolationOverrides warns at start about ARTEX_ALLOW_ANALYSTS_WITHOUT_ISOLATION (#673): it is deprecated
+// and only lets the administrator create analyst accounts, which get no tools and are read-only until tool isolation
+// is enforced. Its removal is #689.
+func LogDeprecatedIsolationOverrides() {
+	if envTrue(os.Getenv(envAllowAnalystsWithoutIsolation)) {
+		log.Printf("[accounts] WARNING %s is deprecated and will be removed (#689): it only allows creating analyst "+
+			"accounts; analysts get no tools and are read-only until tool isolation is enforced", envAllowAnalystsWithoutIsolation)
+	}
 }

@@ -327,7 +327,7 @@ func TestWebFetchNoDirectRetryWithGlobalProxy(t *testing.T) {
 			if strings.Contains(out.Text, codeControlPlane) {
 				t.Fatalf("the configured proxy must stay dialable, got %q", truncateForLog(out.Text))
 			}
-			if n := lab.Conns(); n != 0 {
+			if n := lab.settledConns(t); n != 0 {
 				t.Fatalf("direct retry reached the target: %d connections, want 0", n)
 			}
 		})
@@ -341,7 +341,7 @@ func TestWebFetchDirectRetryLogged(t *testing.T) {
 	if !out.IsError {
 		t.Fatalf("the https lab has an untrusted certificate, the retried fetch must still fail, got %q", truncateForLog(out.Text))
 	}
-	if n := lab.Conns(); n < 1 {
+	if n := lab.settledConns(t); n < 1 {
 		t.Fatalf("direct retry was not made: %d connections, want >= 1", n)
 	}
 	line := logs.String()
@@ -413,7 +413,7 @@ func TestWebFetchDialPinnedAgainstRebinding(t *testing.T) {
 		}
 		requireFetched(t, out, "lab-ok")
 		requireHits(t, "checked ip 127.0.0.2", pinned, 1)
-		if n := trap.Conns(); n != 0 {
+		if n := trap.settledConns(t); n != 0 {
 			t.Fatalf("the dial went to the re-resolved address: %d connections on the trap, want 0", n)
 		}
 	})
@@ -658,7 +658,7 @@ func TestWebFetchIPAllowRuleDialsOnlyMatchingAddress(t *testing.T) {
 	setTestTargetPolicy(t, staticRules(nil, []db.AssetInterceptRule{rule("cidr", "127.0.0.2/32")}), testControlPlane("1", res), false)
 	requireFetched(t, fetchURLs(t, policyRI, "", "http://localhost:"+allowed.port+"/ok")[0], "lab-ok")
 	requireHits(t, "the allowed address", allowed, 1)
-	if n := trap.Conns(); n != 0 {
+	if n := trap.settledConns(t); n != 0 {
 		t.Fatalf("the dial used an address no allow rule matches: %d connections on the trap", n)
 	}
 }

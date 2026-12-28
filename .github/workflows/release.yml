@@ -88,9 +88,20 @@ jobs:
           name: bin-linux-${{ matrix.goarch }}
           path: dist/artex-linux-${{ matrix.goarch }}/artex
 
+  # Security audit of the commit this run publishes (issue 555, option B): the Go, npm and Python jobs of
+  # security-audit.yml, with this release tag as the candidate, so an exception recorded for an earlier release
+  # lapses. Every publishing job needs it: a failed, cancelled or skipped audit (a scanner error included) stops
+  # publication. No secrets are passed; the audit only reads.
+  security-audit:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/security-audit.yml
+    with:
+      release_candidate: ${{ inputs.version || github.ref_name }}
+
   # ③ Collect all zips → create the GitHub Release
   release:
-    needs: [binaries, ghcr, ghcr-signal, sandbox-images]
+    needs: [binaries, ghcr, ghcr-signal, sandbox-images, security-audit]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -174,7 +185,7 @@ jobs:
   # job stays skipped unless the repository defines DOCKERHUB_ENABLED (set it to true
   # and provide DOCKERHUB_USERNAME / DOCKERHUB_TOKEN secrets plus DOCKERHUB_IMAGE).
   docker:
-    needs: binaries
+    needs: [binaries, security-audit]
     if: ${{ github.event_name == 'push' && vars.DOCKERHUB_ENABLED == 'true' }}
     runs-on: ubuntu-latest
     steps:
@@ -213,7 +224,7 @@ jobs:
   # Fork releases are identifiable by the trailing m. Publish the exact tagged
   # source, including its versioned binary, before creating the GitHub Release.
   ghcr:
-    needs: binaries
+    needs: [binaries, security-audit]
     runs-on: ubuntu-latest
     env:
       # No personal data in labels or annotations: no author, vendor or maintainer fields.
@@ -296,7 +307,7 @@ jobs:
   # ARTEX_SANDBOX=required the panel image cannot run agent commands without them, so they are
   # published from the same tag, under the same owner and with the same SBOM attestation.
   sandbox-images:
-    needs: binaries
+    needs: [binaries, security-audit]
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -375,7 +386,7 @@ jobs:
   # The Signal sidecar image: same trigger, same version tag and same checks as the ARTEX
   # image above. Pushed by digest first and tagged only after the attestations are verified.
   ghcr-signal:
-    needs: [binaries, signal-test]
+    needs: [binaries, signal-test, security-audit]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:

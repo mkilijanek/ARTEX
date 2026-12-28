@@ -253,12 +253,21 @@ type Status struct {
 	SigmaCompiler      bool `json:"sigma_compiler"`
 	IngestDelaySeconds int  `json:"ingest_delay_seconds"`
 	Samples            bool `json:"samples"`
+	// SigmaCompilerRefused is why a configured compiler is refused (tool isolation not enforced, or its files can be
+	// changed by lower-trust processes); empty when it runs or none is configured. It names no path.
+	SigmaCompilerRefused string `json:"sigma_compiler_refused,omitempty"`
 }
 
 // Status reports the configuration the validator runs with.
 func (s *Standard) Status() Status {
 	_, none := s.Compiler.(UnavailableCompiler)
-	return Status{Configured: s.Enabled(), SigmaCompiler: !none, IngestDelaySeconds: int(s.Opt.MinAge / time.Second), Samples: s.Opt.SampleRows > 0}
+	st := Status{Configured: s.Enabled(), SigmaCompiler: !none, IngestDelaySeconds: int(s.Opt.MinAge / time.Second), Samples: s.Opt.SampleRows > 0}
+	if g, ok := s.Compiler.(gatedCompiler); ok {
+		if why := g.refusal(); why != "" {
+			st.SigmaCompiler, st.SigmaCompilerRefused = false, why
+		}
+	}
+	return st
 }
 
 func unval(reason string) Result { return Result{Validation: Unvalidated, Reason: reason} }
@@ -349,9 +358,13 @@ func (s *Standard) Validate(ctx context.Context, req Request) Result {
 	case FormatSigma:
 		k, cerr := s.Compiler.Compile(ctx, req.Body)
 		var ce *CompileError
+		var refused *CompilerRefusedError
 		switch {
 		case errors.As(cerr, &ce):
 			res.Validation, res.Reason = SyntaxError, ce.Message
+			return res
+		case errors.As(cerr, &refused):
+			res.Validation, res.Reason = Unvalidated, refused.Error()
 			return res
 		case errors.Is(cerr, ErrCompilerUnavailable):
 			res.Validation, res.Reason = Unvalidated, ErrCompilerUnavailable.Error()

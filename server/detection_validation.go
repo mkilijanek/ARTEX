@@ -23,8 +23,12 @@ func (s *Server) detectionValidationStatus() map[string]any {
 	}
 	if r, ok := v.(interface{ Status() detectvalidate.Status }); ok {
 		st := r.Status()
-		return map[string]any{"configured": st.Configured, "sigma_compiler": st.SigmaCompiler,
+		out := map[string]any{"configured": st.Configured, "sigma_compiler": st.SigmaCompiler,
 			"ingest_delay_seconds": st.IngestDelaySeconds, "samples": st.Samples}
+		if st.SigmaCompilerRefused != "" {
+			out["sigma_compiler_refused"] = st.SigmaCompilerRefused
+		}
+		return out
 	}
 	return map[string]any{"configured": true}
 }

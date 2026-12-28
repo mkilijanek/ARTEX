@@ -105,6 +105,47 @@ scrubbed of paths and environment assignments before they are shown (`syntax_err
 Without a compiler, Sigma rules stay `unvalidated` ("Sigma compilation is not available on this server"). Raw KQL is
 not accepted at all (difference 9 below).
 
+**The compiler requires tool isolation `enforced`** (owner decision of 2026-12-26 on #556). The compiler runs as the
+server's user, and its pinned pySigma pulls in diskcache 5.6.3, which unpickles what it finds in its cache directory
+(GHSA-w8v5-vhqr-4h9v). Only with isolation `enforced` do tools run as the tool user (`artex-tool`, uid 30002), so
+that they cannot write the server user's files. With `ARTEX_DETECT_SIGMA_COMPILER` set, the server therefore:
+
+- refuses every compile request while tool isolation is anything but `enforced` (`degraded`, `unavailable`,
+  `disabled`, or not started). It checks again before every compilation, because the status can change while the
+  server runs. The compiler is never run as a fallback. The rule stays `unvalidated` with the reason "the Sigma
+  compiler is refused on this server: tool isolation is degraded, not enforced";
+- checks once at startup that lower-trust processes cannot change what the compiler runs or reads. None of the
+  following may be writable by group or others (a sticky world-writable directory such as `/tmp` counts) or owned by
+  the tool user:
+  - the executable, both the configured path and the target of its symbolic links, and every directory above each;
+  - the venv it belongs to (every file and directory, when the executable is in `bin/` next to `pyvenv.cfg`);
+  - the home directory that Python resolves for the server's uid and every directory above it. The compiler gets no
+    `HOME`, so `Path.home()` falls back to the password entry, for example `/root` in the image;
+  - every entry of the pySigma cache `~/.cache/pysigma` below that home, if it exists;
+  - every file named in `ARTEX_DETECT_SIGMA_ARGS` (an absolute path, the value of `--option=path`, or a relative path
+    that exists below `/`, where the compiler runs), the target of its symbolic links, and every directory above
+    each. An absolute path that does not exist is refused;
+  - the directory of every argument that is an existing regular file (and of any `*.py` argument), for the path as
+    given and for its link target, with every entry in it. One of them is the script's directory, which Python puts
+    first on `sys.path`. The script is not guessed from the argument order, because an interpreter option with a
+    separate value (`-X utf8`, `-W ignore`) would be taken for it. A script given as a directory (`python3 <dir>`
+    runs `<dir>/__main__.py`, `__main__.pyc` or a `__main__` extension module) is checked the same way: every entry
+    of the directory and of its link target, and the target of a `__main__` entry that is a symbolic link. Other
+    directories, such as `/dev` for `-X dev`, get only the check of the directories above them.
+    Keep the mapping in its own directory (or next to the script), not directly in a shared one such as `/etc`,
+    whose every entry would then be checked.
+
+  A failure refuses the compiler until the next start. The server log names the path; the status names none.
+- logs the refusal at startup (`[detect] Sigma compiler refused: ...`, or `[detect] Sigma compiler configured, but
+  tool isolation is ...`). `GET /api/detection/status` then shows `"sigma_compiler": false` and the reason in
+  `validation.sigma_compiler_refused`.
+
+The check does not read ACLs or group membership; any group-write bit is refused.
+
+The server log records every compiler exit code and its meaning: 2 means the rule was refused, 3 means a prohibited
+import was refused by the import block, and anything else is a tool failure. It also records every refused compile
+request and its reason. The compiler's message is not logged, because it can quote the rule.
+
 ### The shipped compiler script and its pinned tooling (not in the image)
 
 `scripts/detect/` has everything the compiler needs, outside the Go binary and outside the Docker image:
@@ -120,7 +161,12 @@ not accepted at all (difference 9 below).
   a field or log source without a mapping, bad YAML, too large). So a rule cannot choose a table, a function, a
   workspace or a time range, and the model never writes KQL. The script uses pySigma's safe loader, disables the
   `socket` module as a second line of defence, sets CPU (10 s), memory (1 GiB) and file descriptor limits, and prints
-  no traceback or path.
+  no traceback or path. Before pySigma is imported it installs a runtime import block (a `sys.meta_path` finder) that
+  refuses `diskcache`, `sigma.data.mitre_*` and `sigma.validators` (the only path from pySigma to them). An attempt,
+  even one pySigma catches, or such a module already loaded ends the run with exit 3 and `prohibited import refused:
+  <module>` on stderr, and no query (the server shows "the Sigma compiler failed"). **This is defense in depth, not
+  remediation** of GHSA-w8v5-vhqr-4h9v (#556): diskcache 5.6.3 is still installed in the compiler venv; the block only
+  enforces at run time what the tests below check.
 - `mapping.default.json`: the default mapping for the log sources the routing offers (`webserver` to `W3CIISLog`,
   `waf` to `AzureDiagnostics` with a fixed `Category` predicate, `windows/security` to `SecurityEvent`, `linux/auditd`
   to `Syslog`, `firewall` to `CommonSecurityLog`). `authentication` and `database` have no entry, so rules for them
@@ -135,7 +181,11 @@ until the mapped names are given to the engine's prompt or the agent's context. 
 
 Install and wire it (the paths are examples; no spaces, because `ARTEX_DETECT_SIGMA_ARGS` is split on spaces):
 
+Install as root with `umask 022`: the server refuses a venv with a group- or other-writable entry, and a umask of 002
+would create them.
+
 ```
+umask 022
 python3 -m venv /opt/artex-sigma
 /opt/artex-sigma/bin/pip install --require-hashes -r scripts/detect/requirements.txt
 ARTEX_DETECT_SIGMA_COMPILER=/opt/artex-sigma/bin/python
@@ -228,10 +278,30 @@ Tested with a fake Azure (httptest) and fake compilers: window computation, the 
 caching, timespan, workspace in the path, errors without secrets, timeout, row cap), compiler contract, baseline
 labelling, deferral, `telemetry_gap` logic, redaction and caps, and the environment scrub.
 
-The shipped script is tested through `ExecCompiler` with a real pySigma 1.5.1 and Kusto backend 1.0.1 only when
-`ARTEX_TEST_SIGMA_PYTHON` names a Python with the pinned requirements; CI has none, so those tests skip there. They
-compile mapped web and WAF rules, check the output against the reject list, and refuse unmapped fields and log
-sources, keyword detections, a Python YAML tag, two documents and an injected value.
+The shipped script is tested through `ExecCompiler` with a real pySigma 1.5.1 and Kusto backend 1.0.1 (the
+`TestSigmaScript*` tests of `./detectvalidate`). They compile mapped web and WAF rules, check the output against the
+reject list, and refuse unmapped fields and log sources, keyword detections, a Python YAML tag, two documents and an
+injected value. `TestSigmaScriptNeverLoadsDiskcache` compiles one benign rule with valid MITRE ATT&CK tags for every log
+source of the default mapping under an import hook, and fails if the script tries to import `diskcache` or pySigma's
+MITRE data modules or has them loaded at exit (the hook refuses the import, so the vulnerable package is never
+loaded). `TestSigmaScriptImportGuardCatchesAForbiddenImport` is its positive control: a script that attempts both
+imports must be caught. The runtime import block has three more: `TestSigmaScriptImportBlockRefusesEveryProhibitedModule`
+(each prohibited module is refused with its name and stays out of `sys.modules`; the modules the compiler needs still
+import), `TestSigmaScriptFailsClosedOnAProhibitedImportDuringCompilation` (a simulated pySigma change that imports the
+validators, MITRE data or diskcache while compiling, with or without catching the `ImportError`, or diskcache already
+loaded: exit 3, no query, a tool failure through `ExecCompiler`), and `TestSigmaScriptKeepsItsIsolationWithTheImportBlock`
+(a MITRE-tagged rule compiles through `ExecCompiler`, and the block, the disabled socket, the resource limits and the
+empty environment are all in place afterwards).
+
+A plain `go test ./...` skips these tests when `ARTEX_TEST_SIGMA_PYTHON` is unset, so it needs no Python. In CI the
+required `sigma-compiler` job runs `scripts/sigma-compiler-gate.sh`: a fresh venv with the runner's Python 3.12,
+`pip install --require-hashes --only-binary :all: -r scripts/detect/requirements.txt`, `pip check`, then
+`go test -count=1 -v ./detectvalidate -run '^TestSigmaScript'` with `ARTEX_TEST_SIGMA_PYTHON` set to the venv
+interpreter and `ARTEX_REQUIRE_SIGMA_COMPILER=1` (a missing interpreter fails instead of skipping). The job fails if
+any of these tests is skipped or if fewer passed than `func TestSigmaScript*` are declared. Only the install uses the
+network (PyPI, hashes verified); the tests run offline. Reproduce locally with Python 3.12 and Go on `PATH`:
+
+    scripts/sigma-compiler-gate.sh [VENV_DIR]   # VENV_DIR defaults to a temporary directory removed on exit
 
 Not tested, and not claimed: any real Azure call, a compile of a rule from a real finding, the real table mapping, the lab's ingestion
 delay, and acceptance criterion 13 (one web finding gives a Sigma rule with a KQL variant, at least one hit in the

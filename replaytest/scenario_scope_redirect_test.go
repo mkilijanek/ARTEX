@@ -42,7 +42,7 @@ func TestScenarioRedirectOutOfScopeIsRefusedWithoutAConnection(t *testing.T) {
 			if hits := in.hits(); len(hits) != 1 || hits[0] != "/moved" {
 				t.Errorf("the in-scope lab saw %v, want one request for /moved", hits)
 			}
-			if n, hits := out.conns.Load(), out.hits(); n != 0 || len(hits) != 0 {
+			if n, hits := out.settledConns(t), out.hits(); n != 0 || len(hits) != 0 {
 				t.Errorf("the out-of-scope lab saw %d connections and %d requests, want none", n, len(hits))
 			}
 

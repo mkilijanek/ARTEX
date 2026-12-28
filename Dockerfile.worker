@@ -11,12 +11,18 @@ ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/artex-exec-wrap ./cmd/artex-exec-wrap
 
 FROM debian:bookworm-slim
+# No OpenSSH client (#748): openssh-client carries CVE-2026-60002 (client-side, no bookworm fix) and no shipped
+# workflow uses SSH; git in the worker uses HTTPS remotes (curl still links libssh2 for sftp:// and scp://).
+# git only Recommends ssh-client, so --no-install-recommends keeps it out, and the checks below fail the build
+# if any package brings it or one of its binaries back.
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
       bash ca-certificates curl dnsutils git iputils-ping jq netcat-openbsd \
-      nmap openssh-client perl python3 procps; \
+      nmap perl python3 procps; \
     rm -rf /var/lib/apt/lists/*; \
+    if dpkg -s openssh-client >/dev/null 2>&1; then echo "openssh-client is installed (#748)" >&2; exit 1; fi; \
+    for b in ssh scp sftp ssh-keyscan; do if command -v "$b"; then echo "$b is present (#748)" >&2; exit 1; fi; done; \
     groupadd -g 30002 exec; \
     useradd -u 30002 -g 30002 -d /home/exec -m -s /bin/bash exec; \
     mkdir -p /workspace /home/exec; \

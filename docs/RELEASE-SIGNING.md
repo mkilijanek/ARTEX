@@ -41,6 +41,16 @@ git verify-tag $TAG                                                # needs the k
 `git show $TAG:release-signers` works only for releases that contain the file; for older tags take it
 from `main`. A key change would show up as a change of this file, which has a code owner.
 
+## Before tagging a release (maintainer)
+
+- [ ] **Security audit green on the exact release candidate** (owner decision on #555, option A). Run the
+  `security-audit` workflow by hand on the commit you are about to tag, with `release_candidate` set to that tag
+  (`gh workflow run security-audit.yml -R mkilijanek/ARTEX --ref <branch at that commit> -f release_candidate=vX.Y.Zm`).
+  All three jobs (`audit-go`, `audit-npm`, `audit-python`) must succeed on that SHA. A failure, a scanner error or a
+  missing run means no tag. An exception in an `osv-scanner.toml` that names an earlier release lapses in this run,
+  so it needs a new owner decision first. `release.yml` repeats the same audit for the tagged commit, and nothing
+  is published unless it passes (option B).
+
 ## Signing a release (maintainer)
 
 After the release workflow has finished and the images are on GHCR:

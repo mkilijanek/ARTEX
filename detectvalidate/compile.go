@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -112,7 +113,14 @@ func (c ExecCompiler) Compile(ctx context.Context, sigma string) (string, error)
 	}
 	if err != nil {
 		var ee *exec.ExitError
-		if errors.As(err, &ee) && ee.ExitCode() == 2 {
+		if !errors.As(err, &ee) {
+			compileLogf("[detect] Sigma compiler did not run: %v", err)
+			return "", errors.New("the Sigma compiler failed")
+		}
+		// The exit code goes to the server log, never the compiler's message (it can quote the rule).
+		code := ee.ExitCode()
+		compileLogf("[detect] Sigma compiler exited %d (%s)", code, exitMeaning(code))
+		if code == 2 {
 			return "", &CompileError{Message: scrubCompilerMessage(errb.String())}
 		}
 		return "", errors.New("the Sigma compiler failed")
@@ -122,6 +130,22 @@ func (c ExecCompiler) Compile(ctx context.Context, sigma string) (string, error)
 		return "", errors.New("the Sigma compiler produced no query")
 	}
 	return kql, nil
+}
+
+// compileLogf is the server log of the compiler (a variable for the tests).
+var compileLogf = log.Printf
+
+// exitMeaning names a compiler exit code of the contract (sigma_to_kql.py: 2 rule refused, 3 prohibited import).
+func exitMeaning(code int) string {
+	switch code {
+	case 2:
+		return "rule refused"
+	case 3:
+		return "prohibited import refused by the import block"
+	case -1:
+		return "killed by a signal"
+	}
+	return "tool failure"
 }
 
 // limitedBuffer keeps at most max bytes and notes when more arrived. It does not embed bytes.Buffer: that would

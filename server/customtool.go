@@ -151,6 +151,12 @@ type testToolReq struct {
 // flag, so the editor can debug a tool before saving it. Per-kind timeouts still
 // apply from the exec spec (with defaults); the outer ceiling is a hard backstop.
 func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
+	// The test runs the tool's command outside any session: the same isolation check as a session (#673).
+	if err := sandbox.Current().Authorize(initiatorOf(r)); err != nil {
+		log.Printf("[customtool] test refused: %v", err)
+		writeJSON(w, http.StatusForbidden, map[string]any{"code": sandbox.ErrExecutionNotIsolated.Error(), "error": err.Error()})
+		return
+	}
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -563,7 +569,8 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	if agent.SandboxRequired() {
 		sbPolicy = agent.SandboxEgressPolicy(ctx)
 		if err := sbPolicy.CheckURL(ctx, rawURL); err != nil {
-			return actool.Errorf("sandbox http tool blocked: " + err.Error()), nil
+			// Typed, fixed reason: the sandbox's text names hosts and resolved addresses.
+			return refusalResult(agent.SandboxRefusal(0), refuse)
 		}
 		if proxyStr == "" {
 			tr.Proxy = nil
@@ -600,7 +607,7 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	client.CheckRedirect = func(r *http.Request, via []*http.Request) error {
 		if sbPolicy != nil {
 			if err := sbPolicy.CheckURL(r.Context(), r.URL.String()); err != nil {
-				return fmt.Errorf("sandbox http tool blocked redirect: %w", err)
+				return agent.SandboxRefusal(len(via)) // typed refusal, not a transport failure
 			}
 		}
 		if err := guard.CheckRedirect(r, via); err != nil {
@@ -679,6 +686,9 @@ func errClass(err error) string {
 	var unknownCA x509.UnknownAuthorityError
 	var hostErr x509.HostnameError
 	switch {
+	case errors.Is(err, agent.ErrPolicyRefused):
+		// Backstop: callers map a *agent.TargetError to its code first (refusalResult).
+		return "policy_refused"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
 	case errors.Is(err, context.Canceled):

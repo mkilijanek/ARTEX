@@ -34,8 +34,12 @@ func (t *Traffic) PublishCA(publicDir string) error {
 	}
 	defer parent.Close()
 	base := filepath.Base(publicDir)
-	if err := parent.Mkdir(base, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
-		return fmt.Errorf("publish the CA certificate: %w", err)
+	created := true
+	if err := parent.Mkdir(base, 0o755); err != nil {
+		if !errors.Is(err, fs.ErrExist) {
+			return fmt.Errorf("publish the CA certificate: %w", err)
+		}
+		created = false
 	}
 	lfi, err := parent.Lstat(base)
 	if err != nil {
@@ -51,6 +55,14 @@ func (t *Traffic) PublishCA(publicDir string) error {
 	defer pub.Close()
 	if pfi, err := pub.Stat("."); err != nil || !os.SameFile(lfi, pfi) {
 		return fmt.Errorf("publish the CA certificate: %s changed while it was being opened", publicDir)
+	}
+	// Mkdir applies the umask: a folder created here gets 0755 whatever it is (issue 633), so the tool user can
+	// reach the certificate. It is changed through the opened folder, never a path; an existing folder keeps the
+	// mode the operator gave it.
+	if created {
+		if err := pub.Chmod(".", 0o755); err != nil {
+			return fmt.Errorf("publish the CA certificate: %w", err)
+		}
 	}
 	var raw [8]byte
 	if _, err := rand.Read(raw[:]); err != nil {

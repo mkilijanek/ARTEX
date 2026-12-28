@@ -41,6 +41,16 @@ func (c *coverageDiff) conflict(u UnverifiedAbsence) {
 	}
 }
 
+// tlsMissing records, for a run with a coverage version, a baseline TLS value
+// of asset key that the current run did not observe and that Diff carried
+// (#654). No check is capable of a TLS value (CoverageCapable), so the reason
+// is always not_capable. Without a coverage version it does nothing.
+func (c *coverageDiff) tlsMissing(key string) {
+	if c != nil {
+		c.report(UnverifiedAbsence{Kind: FactTLS, Asset: key, Check: CheckTLS}, AbsenceReasonNotCapable)
+	}
+}
+
 // UnverifiedAbsence is a fact the run did not observe and could not prove
 // absent: it is carried over unchanged. Check and Target are the check and
 // target that would have qualified the absence (empty when none applies);

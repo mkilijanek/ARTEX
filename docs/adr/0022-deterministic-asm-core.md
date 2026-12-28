@@ -243,7 +243,26 @@ switch of the `assets.json` producer ("C7 producer switch" below).
   (`asm_assets`, `asm_endpoints`, `asm_observations`) are never touched.
 - **Values that are not stored.** The projection marks `ports[].version` and `tls.issuer` in the additive asset field
   `not_retained`. `asm.Diff` treats a marked field as unknown: no `version_changes` entry for the version, no issuer
-  `certificate_changes` entry, and no removal or close follows from it. An unmarked omission is still a change.
+  `certificate_changes` entry, and no removal or close follows from it. An unmarked omission is still a change, with
+  the one exception below.
+- **A TLS value the run did not observe (owner decisions Q1 and Q2 on #654, 2026-12-25).** This exception covers TLS
+  only. A missing TLS observation is not evidence of a change or a disappearance. It does not authorize treating any
+  other missing ASM fact as unchanged; every other omission keeps the rule above and C1.
+  - *Q1, the carry.* In a partial run (also a salvaged one) and in any run with a coverage version, `asm.Diff` keeps
+    the baseline value when the current asset lacks it: the whole `tls`, or an empty `fingerprint`, `issuer` or
+    `not_after`. The run records no `certificate_changes` entry for it. With a coverage version the run lists it in
+    `unverified` as kind `tls`, reason `not_capable`, because no check can establish a TLS value absent.
+  - *What is still a change.* A certificate change is recorded only when comparable, positively observed values
+    differ. `not_retained` keeps its meaning. A legacy complete run (coverage version 0) keeps the legacy rule and its
+    golden fixture.
+  - *Q2, when the carry ends.* The carry stops only when the asset is removed, or when, in a run with a coverage
+    version, qualifying `port_scan` evidence closed every endpoint the value can belong to.
+    - `assets.json` does not tie the TLS to a port, so every baseline port counts as relevant.
+    - The carry continues when any of those ports is still present, carried as unverified, or lacks qualifying
+      coverage.
+    - It also continues when the current run observed a new port, or when the baseline has no port at all (no
+      endpoint to tie it to, so no disappearance is inferred).
+    - A closure is reported in `closed_ports`, never as a certificate change to an empty value.
 - **`first_seen`.** `assets.json` keeps the legacy meaning, the start of the current presence epoch: the projection
   gives an asset the time of its first observation in the run, and `asm.Diff` keeps the baseline's value for an asset
   that stayed present, so a returning asset starts a new epoch. The durable rows keep the historical first sighting

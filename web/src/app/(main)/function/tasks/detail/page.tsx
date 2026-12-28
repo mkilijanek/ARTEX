@@ -36,6 +36,7 @@ import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
 import type { OptionLLMProfile, Task } from "@/lib/types";
 import { useDetectionEnabled } from "@/lib/use-detection-enabled";
@@ -214,6 +215,8 @@ function TaskDetailInner() {
   const [task, setTask] = React.useState<Task | null>(null);
   const [paused, setPaused] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
+  // Archiving a task is administrator-only (#673): the server refuses it for an analyst, and the page does not offer it.
+  const isAdmin = useCurrentUser().role === "admin";
   const [tab, setTab] = React.useState("sessions");
   // Detections ship switched off; the tab exists only while the server says they are on.
   const detectionEnabled = useDetectionEnabled() === true;
@@ -374,7 +377,7 @@ function TaskDetailInner() {
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
           <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
-          {canArchive ? (
+          {isAdmin && canArchive && (
             <AlertDialog>
               <AlertDialogTrigger asChild>{archiveTrigger}</AlertDialogTrigger>
               <AlertDialogContent>
@@ -391,7 +394,8 @@ function TaskDetailInner() {
                 </AlertDialogFooter>
               </AlertDialogContent>
             </AlertDialog>
-          ) : (
+          )}
+          {isAdmin && !canArchive && (
             <Tooltip>
               <TooltipTrigger asChild>
                 <span className="inline-flex">{archiveTrigger}</span>

@@ -4,6 +4,231 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+
+### Removed: Java, jadx and the build-only packages from the panel image (Refs #747, Refs #559)
+
+- bbot's `--install-all-deps` installs Java (for its `jadx` module) and a C toolchain with `-dev` packages (to compile
+  massdns, masscan and medusa), plus `python3-apt` for Ansible. The panel `Dockerfile` now removes them after the
+  install, as the tools base `slim` target already does: every library the tools load is kept (`check-tools.sh
+  scan-libs`, plus `libpcap0.8`, `libssl3`, and `file` with `libmagic1`), then `default-jre*`, `openjdk-17-jre*`,
+  `java-common`, `gcc`, `make`, `autoconf`, `automake`, `libtool`, `libssl-dev`, `libpcap0.8-dev`, `manpages-dev` and
+  `python3-apt` are purged with
+  their unused dependencies (153 packages in a local build, among them `linux-libc-dev`, `libc6-dev` and the
+  `libgd3`/`libavif15`/`libheif1`/`libaom3` chain). The list is in `/usr/share/artex/panel-removed-packages.txt`.
+  Playwright's `--with-deps` step installs 34 of them again for Xvfb (Mesa, LLVM, X libraries), so the image goes from
+  422 to 303 packages.
+  jadx is removed. bbot's core-dependency marker is copied to the tool home, so bbot does not look for the build tools
+  at start. The build fails if Java, gcc, make, `linux-libc-dev`, `libc6-dev`, `libaom3` or `python3-apt` are present
+  after the purge or come back with Playwright's system dependencies, if `file` is missing, or if masscan cannot load
+  `libpcap0.8`.
+- Removed in v0.9.0m with the build toolchain: binutils (`strings`, `objdump`, `readelf`, `nm`) and `lsb_release`;
+  Java and jadx. `file` stays.
+- Consequence: bbot's `jadx` module has no binary in the panel image (APK decompiling). Java, jadx and the toolchain are
+  in the `full` variant of the tools base image. `dnsutils` and `vim` stay (owner decisions on #747). The compiled
+  tools (masscan, massdns, medusa) stay and run. Debian's Python 3.11 goes with `python3-apt`; `python3` on PATH is the
+  image's Python 3.12.
+- Owner decisions of 2026-12-27 on #747, items 2 and 4. Tool profiles: `docs/SANDBOX.md`.
+
+### Fixed: a database restored from a 0.9.0m dump no longer reports schema drift (Refs #393, #559)
+
+- The startup drift report compared the text of `pg_get_constraintdef`. The CHECK of migration `5024` deparses as
+  `((a AND b) AND c)` after the migration and as `(a AND b AND c)` after `pg_dump` and a restore, so every restored
+  database logged `drift: 1 difference ... changed constraint asm_api_response_declarations.asm_api_response_declarations_description_check`
+  (upgrade gate scenario D, check D7b). The catalog now drops the parentheses of an AND chain nested in another AND
+  chain before it hashes a constraint (`db/catalog/normalize.go`); nothing else is normalized, and a definition the
+  normalization does not fully understand is hashed unchanged. The reference catalog is regenerated: three
+  constraint lines change (`asm_api_response_declarations_description_check`, `asm_api_operation_claim_changes_added_check`,
+  `asm_run_coverage_attempts_check`), no migration changes.
+- New test `TestUpgradeDumpAndRestoreIntoAFreshDatabaseHasNoDrift`: migrate, `pg_dump`, restore with `psql` into a
+  fresh database, start, require `drift: none`. The upgrade gate minimum is 263.
+
+### Removed: fingerprintx from the images (Refs #553, Refs #559)
+
+- bbot's `--install-all-deps` installed the `fingerprintx` binary (built with Go 1.19.5; Critical findings in the Go standard
+  library, among them CVE-2023-24538, CVE-2023-24540, CVE-2024-24790 and CVE-2025-68121). The root `Dockerfile` and
+  `docker/base/Dockerfile` now remove the binary and bbot's `fingerprintx` module from the bbot venv. Removing only the
+  binary was not enough: with `--no-deps` a scan still loaded the module without an error, and without `--no-deps` bbot
+  downloaded the binary again. Now `-m fingerprintx` and the `tech-detect` preset stop with `Could not find scan module`
+  before the scan starts (bbot exits 0), and the `service-enum` flag is gone. Both Dockerfiles check that with a dry run;
+  `docker/base/check-tools.sh` has rows that fail if the binary or module is present or the dry run does not stop.
+- The bbot-recon skill no longer lists `fingerprintx`, names `nmap -sV` for service detection, and says that bbot's
+  `legba` and `medusa` modules get almost no input without it (they act on `PROTOCOL` events); credential testing runs
+  the standalone `legba` against services `nmap -sV` confirmed. A maintained, security-verified replacement is tracked
+  separately.
+
+### Fixed: bbot's legba module can run in the panel image (Closes #691)
+
+- The root `Dockerfile` leaves the `legba` binary in bbot's temp directory no longer. Like `docker/base/Dockerfile`,
+  it moves it into `/opt/bbot-home/.bbot/tools/legba`, links it into `/usr/local/bin` and into the tool home, and
+  checks it against a pinned per-architecture sha256 and its exact version (1.1.1). Before, `command -v legba`
+  failed for the tool user, so the bbot-recon skill's `legba` module (scans run with `--no-deps`) could not start.
+- The build checks as uid 30002 that `legba` is found on PATH and through the tool home's link.
+
+### Security: the Sigma compiler requires tool isolation `enforced` (Refs #556)
+
+- Owner decision of 2026-12-26 on #556. With `ARTEX_DETECT_SIGMA_COMPILER` set, the server refuses every compile
+  request while tool isolation is not `enforced`, and checks again before each one. It returns
+  `CompilerRefusedError`, the rule stays `unvalidated`, and the compiler never runs as a fallback.
+- At startup the server also checks that lower-trust processes (the tool user, group or others) cannot modify any of
+  these. If they can, the compiler is refused until the next start:
+  - the compiler executable and the target of its symbolic links;
+  - its venv (every entry);
+  - the server user's home and the pySigma cache below it;
+  - the script and mapping files named in `ARTEX_DETECT_SIGMA_ARGS`, with their symbolic link targets;
+  - every entry of the directory of each file named there (the script's directory among them, which Python puts first
+    on `sys.path`), whatever the argument order, and every entry of a script directory given as the script
+    (`__main__.py`);
+  - every directory above each of them.
+- The server log records the compiler's exit code and what it means (`3`: prohibited import refused), and each
+  refused compile request with its reason. The compiler's message is never logged.
+- A refusal is logged at startup. `GET /api/detection/status` shows it as `validation.sigma_compiler_refused`, with
+  no path. Details: `docs/detection-validation.md`.
+
+### Security: runtime import block in the Sigma compiler script, defense in depth (Refs #556)
+
+- `scripts/detect/sigma_to_kql.py` installs a `sys.meta_path` import block before it imports pySigma. It refuses
+  `diskcache`, `sigma.data.mitre_*` and `sigma.validators`, the same set the `sigma-compiler` test guard checks plus the
+  validators package that leads to it. An attempt, even one that library code catches, or a prohibited module already
+  loaded ends the run with exit 3, `prohibited import refused: <module>` on stderr and no query. The server reports it
+  as a compiler failure, never as a rule error.
+- **Defense in depth, not remediation** of GHSA-w8v5-vhqr-4h9v / CVE-2025-69872: diskcache 5.6.3 stays installed in the
+  operator's compiler venv under the v0.9.0m-only exception (owner decision of 2026-12-25 on #556). Normal Sigma-to-KQL
+  output, the empty environment, the disabled socket and the resource limits are unchanged.
+- Three new `TestSigmaScript*` tests (explicit refusal of each module, fail-closed during compilation including a
+  swallowed `ImportError`, isolation unchanged on a MITRE-tagged rule). `scripts/sigma-compiler-gate.sh` now expects at
+  least 10.
+
+### Changed: the Sigma compiler's diskcache guard hooks imports and covers every mapped log source (Refs #551, #528)
+
+- `TestSigmaScriptNeverLoadsDiskcache` now compiles one benign rule with valid MITRE ATT&CK tags for each of the five
+  log sources of `scripts/detect/mapping.default.json`. A `sys.meta_path` hook refuses and records any attempt to
+  import `diskcache` or `sigma.data.mitre*`, and the modules loaded at exit are still checked. The new
+  `TestSigmaScriptImportGuardCatchesAForbiddenImport` is the positive control: a script that attempts both imports
+  must be caught, and neither module may end up loaded. Both run in the required `sigma-compiler` CI job, which now
+  expects 7 passing tests. No compiler, mapping or dependency change.
+- `docs/detection-validation.md` no longer says CI skips the real compiler tests, and gives the local reproduction
+  command (`scripts/sigma-compiler-gate.sh [VENV_DIR]`).
+
+### Security: task archives are administrator-only and audited; no agent tools without verified isolation (Closes #673)
+
+- **Before this fix:** `GET /api/task-archives[/{id}]`, `POST /api/task-archives/{id}/restore`, `DELETE /api/task-archives/{id}` and their batch routes were `any`-class. Any signed-in analyst could list every account's archives, read their metadata, and queue a restore or delete of an archive another account created. With tool isolation not active, an analyst could also drive an agent's `Bash` to read, change or delete every archive package. This was verified with synthetic fixtures.
+- **Archive routes (owner decisions Q1, Q2):** the six routes above and archive creation, `POST /api/tasks/{id}/archive` and `POST /api/tasks/archive/batch`, are `admin`-class (`server/testdata/route_classes.txt`); an analyst gets `403 forbidden_role`. Tasks are shared, so archiving one removes it from every account's live list: a privileged state transition. This supersedes #77 AC10 ("archive and restore for both roles"). Tasks have no owner, so there is no per-user archive scope to grant instead.
+- **Audit (Q4):**
+  - A refused call is logged as `[authz] denied route=... path=... user=... uid=... role=... remote=...` (a refused batch is one line).
+  - Every creation, list, read, restore and delete by the administrator is logged as `[task-archive] action=create|list|get|restore|delete archive=... task=... operator=... uid=... remote=... result=...`, one line per batch item. A list names the archive and task ids it returned. No line carries archive contents, package paths, search strings or credentials; user-controlled fields cannot forge another field (Unicode spaces and format characters are neutralised).
+- **Fail-closed without verified isolation (Q5, final matrix of 2026-12-26).** One check, `sandbox.Authorize`, decides who may hold execution-capable tools (`docs/tool-isolation.md`, "Deployment modes"):
+  - `enforced`: everyone, under the usual RBAC. Any other status (`degraded`, `unavailable`, `disabled`, never activated, unknown): nobody, except sessions an **administrator** started while the operator set **`ARTEX_INSECURE_ADMIN_LAB=1`** (exactly `1`): a trusted single-administrator lab, reported in the start-up log, the session trace, `/api/stats` and the banner as **not a secure multi-user deployment**. The LAB mode never overrides RBAC, network or tool policy.
+  - Analysts and automatic work with no initiator (resumed task workers, planner rounds, intents, retests, scheduled turns, start-up MCP discovery) get no tools unless isolation is enforced.
+  - The check runs at session creation and before every tool call (a status that drops at run time takes the tools away and ends the tool processes), at every stdio MCP spawn and in `POST /api/tools/custom/test`.
+  - While the status is not `enforced`, analysts are **read-only**: every `any`-class write answers `403 isolation_not_enforced` and is audited (only the password change is exempt).
+  - `ARTEX_ALLOW_ANALYSTS_WITHOUT_ISOLATION` is deprecated (warning at start; removal in #689).
+  - The finding detector and ASM keep their previous behaviour while an owner question on #673 is pending.
+  - `/api/stats` `tool_isolation` gains `deployment`, `multi_user_supported` and `lab_mode`. `/api/health` stays silent about isolation.
+  - A rootless isolation fix needs a change of architecture and is deferred.
+- **Upgrade note:** binary and non-root installs, `ARTEX_TOOL_ISOLATION=off` and hosts whose status is `degraded`, which ran agents with a warning, now refuse execution-capable tools until isolation is enforced or, for an administrator's own sessions only, `ARTEX_INSECURE_ADMIN_LAB=1` is set. A refused worker intent becomes `blocked` (rerun it afterwards); nothing retries in a loop.
+- **Unchanged:** no route streams an archive package. A source test pins that only the archive routes and worker call the archive store, so no agent tool reaches archives through the API.
+- **Web:** the Tasks page shows the Archived tab, the row Archive action and the batch Archive button to the administrator only. The mock mirrors the admin class and the new modes (`?isolation=lab`).
+
+### Fixed: sandbox-required WebFetch and http tool reach in-scope domain targets again (Refs #658)
+
+- With `ARTEX_SANDBOX=required` (the default), the sandbox scope dialer passed the address it pinned to `TargetGuard`, which keyed its checked set by host name. Every directly dialled in-scope **domain** was therefore refused with `TARGET_POLICY_UNAVAILABLE` (the http tool showed `request failed: other`). Only IP literals worked. The guard now looks up the name the sandbox dialer pinned, and dials the sandbox's address only if it also checked that address for the same name and port. Both checks still apply, and a disagreement between them is refused. A proxy configured by name now matches as well. Unchanged: with capture on, required mode refuses the loopback recording proxy (#647).
+- Refusals at connection time and on redirect hops are now typed (`*agent.TargetError`, `errors.Is(err, agent.ErrPolicyRefused)`) and reach WebFetch and the http tool as their code instead of `request failed: other`: `TARGET_SANDBOX_MISMATCH` when the sandbox pinned a name to an address the target policy did not check for that name, `SANDBOX_EGRESS_DENIED` when the task's sandbox scope refuses a connection or redirect hop (fixed reason, no host or address), and the existing `TARGET_*` codes for the target policy and the control-plane denylist. Each redirect hop is decided by both layers for its own name; an approval for one name never authorises another.
+- WebFetch now runs the sandbox scope check on every redirect hop's URL as the http tool does. Through a WebFetch or environment proxy the sandbox dialer only sees the proxy, so a redirect hop outside the task scope used to be fetched through the proxy with the target policy's approval alone. The initial-URL sandbox refusal of both tools is now `SANDBOX_EGRESS_DENIED` with a fixed reason too (it used to forward the sandbox's text, which can name resolved addresses).
+
+### Fixed: ASM no longer reports a TLS value the run did not observe as a certificate change (Refs #654)
+
+- In a partial run or a run with a coverage version, a baseline TLS value that the current run lacks is now carried into
+  `assets.json` and produces no `certificate_changes` entry. This covers the whole `tls` (TLS probe not run, failed,
+  timed out, interrupted) or a single empty `fingerprint`, `issuer` or `not_after`. It used to produce false `X -> ""`
+  entries, then `"" -> X` entries on the next run that observed the same certificate. With a coverage version the
+  carried value is listed in `changes.json` `unverified` with the new kind `tls`, reason `not_capable` (ADR 0022 C1: no
+  check can establish a TLS value absent). A different certificate that the run observed is still a change. A legacy
+  complete run keeps the legacy rule. A legacy partial run, such as a salvaged interrupted run, now carries the value too.
+- The carry ends only when the asset is removed, or when, in a run with a coverage version, a qualifying `port_scan`
+  closed every port of the asset and the run observed no other port (owner decision Q2 on #654). The closure is listed
+  in `closed_ports`, with no certificate change to an empty value. ADR 0022 section 2.4 records this narrow TLS-only
+  exception.
+
+### Security: a host delete on Windows no longer selects a store directory through a path alias (Refs #558)
+
+- Host deletes map each host to a legacy directory under `<data>/traffic` and move it away:
+  `DELETE /api/traffic/hosts` (admin only), the substring host delete, and a task delete or archive (any account;
+  the hosts come from the task's assets or recorded traffic). On Windows, Win32 drops trailing dots and spaces from a path element and
+  resolves 8.3 short names, so a host such as `_ca.`, `_blobs.` or `_DELET~1` named the store's own `_ca`, `_blobs`
+  or `_delete_staging` directory, and a committed delete removed it. `...` named the traffic root itself.
+- On Windows, a host whose sanitized name ends in a dot or space, or has the 8.3 short-name shape (`AB~1`,
+  `EXAMPL~1.COM`), now has no legacy directory, and neither has a device name (`NUL`, `CON`, `COM1`, ...) or a name
+  that uppercases to a store directory (`_ındex` with a dotless i, which NTFS's upcase table may equate). Its index
+  rows are still deleted. Windows never created a directory under a trailing dot or space or a device name; a host
+  literally named in the 8.3 shape keeps its legacy tree on Windows after a delete, since it cannot be told apart from
+  an alias. A `~` anywhere else (`a~b.example`) is unaffected.
+- The name is also checked with `filepath.IsLocal` before it is joined under the store. On Linux and macOS this
+  refuses nothing new: `sanitize` already removes separators, and `.`, `..` and the store's own names were already
+  refused.
+- Code-scanning alerts 29, 30, 31, 33, 34 and 35 (`go/path-injection` in `traffic/traffic.go`) follow this flow.
+  Recovery of an on-disk staging journal is unchanged; its Windows aliases are tracked in #592.
+
+### Added: CI runs the real-backend ASM browser suite (Refs #325)
+
+- New `ci` job `real-backend-e2e`: builds the non-mock export and the fixture server, then runs `web/e2e-real`
+  (`playwright.real-backend.config.ts`, unchanged) in Chromium and Firefox against a throwaway PostgreSQL container
+  with synthetic fixtures only, on loopback. Before this the suite ran only locally.
+- The job is meant to become a required check: it has no paths filter, keeps `retries: 0`, and a report gate
+  (`web/e2e-real/check-report.mjs`) fails it when a browser ran no tests or fewer than 25, or any test was skipped,
+  flaky or failed. The Playwright report and traces are uploaded on failure.
+
+### Changed: a release publishes nothing unless the security audit of its commit passes (Refs #555)
+
+- Owner decision on #555 (option B): `release.yml` calls `security-audit.yml` (now also `workflow_call`) for the
+  commit it publishes, with the release tag as `release_candidate`. `release`, `ghcr`, `sandbox-images`,
+  `ghcr-signal` and `docker` all need it, so a failed, cancelled or skipped audit, a scanner error included, stops
+  every publication. The build jobs (`frontend`, `binaries`, `signal-test`) still run in parallel with it.
+- `scripts/security-audit.sh python` reads `ARTEX_AUDIT_CANDIDATE` (allowed in CI): an exception recorded for another
+  release lapses; one recorded for the candidate before its tag exists is checked as if the tag were on HEAD; an
+  existing candidate tag must point to the audited commit; a malformed candidate is a scanner error. It never keeps
+  an exception recorded for another release alive. `security-audit.yml` takes the same input on `workflow_dispatch`.
+- Option A: `docs/RELEASE-SIGNING.md` gains a pre-tag checklist item: the audit must be green on the exact release
+  candidate before the tag is created.
+
+### Added: weekly Go, npm and Python security audit workflow, restrained Dependabot (Refs #555, #528)
+
+- Failure policy (owner decision of 2026-12-25 on #555): any govulncheck finding fails; any npm advisory fails; a
+  Python advisory fails unless an owner-approved, unexpired exception covers it; Go modules that are only in the
+  module graph are a warning with evidence; a scanner that fails to run is never a clean result.
+- `.github/workflows/security-audit.yml` runs weekly (Monday 04:23 UTC), on demand, on `v*m` release tags, and on pull
+  requests that change
+  `go.mod`/`go.sum`, either npm lockfile, a Python manifest or exception file (`scripts/detect/requirements*.txt`,
+  `scripts/detect/osv-scanner.toml`, and under `docker/` any `requirements*.txt`, `*.lock` or `osv-scanner.toml`,
+  including `docker/python-libs/osv-scanner.toml`) or the audit files themselves. Permissions
+  are `contents: read` only, actions are pinned by SHA, scanners are pinned by version (govulncheck v1.11.0,
+  osv-scanner v2.8.1, both installed with `go install`, so the Go checksum database verifies them), and no secret is used.
+  There is one job per ecosystem (`audit-go`, `audit-npm`, `audit-python`). Nothing from the manifests is installed,
+  upgraded or dismissed.
+- `scripts/security-audit.sh go|npm|python` holds the logic, so a local run does exactly what CI does. Exit 0 means no
+  findings, 1 means findings, 2 means a scanner error. A failed or silent scanner is never reported as clean.
+  - **Go:** govulncheck on `./...`, with each finding shown as called, imported or required. osv-scanner then checks
+    `go list -m all` for modules that are only in the module graph. Those findings are a warning, not a failure (see
+    #553), listed with `go mod why -m` for each module as evidence that it is not built.
+  - **npm:** `npm audit --package-lock-only` for `web/` and `skills/api-recon/scripts/`, run both with and without
+    `--omit=dev`, so findings are split into runtime and dev/build.
+  - **Python:** osv-scanner on each hash-pinned Python manifest listed in the script: the Sigma compiler
+    requirements (required), and `docker/python-libs/requirements.txt` (optional until it is on main; the summary
+    says NOT SCANNED while it is absent).
+- `scripts/detect/osv-scanner.toml` holds only exceptions the owner has explicitly approved. The single entry is
+  diskcache GHSA-w8v5-vhqr-4h9v (Dependabot alert 137, #556), a short-lived exception approved on 2026-12-25 that
+  expires on 2027-01-24 or at the first release after v0.8.9m, whichever comes first. The script checks every entry:
+  an approval line with date and release, a UTC `effectiveUntil` at most 30 days after the approval, no other kind of
+  ignore rule (otherwise exit 2). Once the date passes or any `v*m` tag other than the recorded release or one of its
+  ancestors exists, the exception is not applied and the job fails, so it is never renewed silently. Every tag in the
+  clone counts, not only those reachable from HEAD, so a release tagged outside main also lapses it in the weekly run.
+  A shallow clone, a clone without `v*m` tags or a recorded release tag missing from the clone is a scanner error
+  (exit 2). The summary lists it.
+- `.github/dependabot.yml`: gomod (`/`) and npm (`/web`, `/skills/api-recon/scripts`) weekly with at most 3 open PRs,
+  github-actions and docker (`/`, `/docker/base`, `/docker/signal`) monthly with at most 2; minor and patch updates
+  grouped per ecosystem, security updates grouped for Go and npm. pip (`/scripts/detect`) gets security updates only
+  (`open-pull-requests-limit: 0`), since the owner picks the Sigma compiler versions in the lab. No auto-merge.
+- `scripts/security-audit.sh` was added to the shellcheck step of `ci.yml`.
+
 ### Fixed: the worker's tool profile is declared, checked in the image, and told to the model (Refs #575)
 
 - `docker/profiles/` declares the panel and worker tool profiles (`supported`, `present`, `excluded`, `unavailable`,

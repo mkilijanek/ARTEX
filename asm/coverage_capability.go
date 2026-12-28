@@ -37,6 +37,10 @@ const (
 	FactPort    FactKind = "port"    // a port of an asset is open
 	FactService FactKind = "service" // the service/version of an open port is known
 	FactFinding FactKind = "finding" // a finding is present
+	// FactTLS is a certificate value of an asset (tls.fingerprint, tls.issuer,
+	// tls.not_after). No check is capable of it: a TLS value the run did not
+	// observe is always carried, never a change (#654).
+	FactTLS FactKind = "tls"
 )
 
 type checkCapability struct {

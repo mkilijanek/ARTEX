@@ -156,6 +156,7 @@ func run() int {
 		return 1
 	}
 	sandbox.Set(iso)
+	server.LogDeprecatedIsolationOverrides()
 	notify.SetSignalRecheck(iso.RecheckSignal) // C12 is also re-run after a Signal send or test; Run repeats it while the socket is absent
 	go iso.Run(ctx)
 	agent.SweepSpill(absData) // old spill directories, before any session runs
@@ -200,6 +201,10 @@ func run() int {
 	}
 
 	options := []server.Option{server.WithControlPlane(*addr, *proxy), server.WithEnvLLM(envLLM, envLLMOK)}
+	// The Sigma compiler runs as the server's user: it is refused unless tool isolation is enforced (#556).
+	detectCfg.SigmaTrust = detectvalidate.CompilerTrust{
+		IsolationStatus: func() string { return string(sandbox.Current().Status()) }, ToolUID: sandbox.ToolUID, Logf: log.Printf,
+	}
 	if dv, err := detectCfg.Build(*proxy); err != nil {
 		log.Printf("[detect] validation backend not started: %v", err)
 	} else if dv != nil {

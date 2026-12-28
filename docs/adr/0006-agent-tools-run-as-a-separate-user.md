@@ -43,6 +43,11 @@ Constraints:
    tool user (C1-C11) and later failures (S13, E1) can only make the status `degraded`. Every status other than
    `enforced` is reported at every start, at every session start and as a UI banner. `ARTEX_TOOL_ISOLATION=off` is the
    operator's override.
+   *Amended by #673 (owner decisions of 2026-12-25 and 2026-12-26):* in every status but `enforced`, execution-capable
+   tools are refused: at session creation, before every tool call, at stdio MCP spawns and in the custom tool test.
+   The only exception is sessions an administrator started while the operator sets `ARTEX_INSECURE_ADMIN_LAB=1`
+   (a trusted single-administrator lab, not a supported multi-user deployment). Analysts and automatic work never get
+   tools then, and analysts are read-only. See the "Deployment modes" section of `docs/tool-isolation.md`.
 7. **Human approval for the six platform tools** that write skills, custom tools and MCP servers, inside the tools
    themselves, never through the AI judge.
 8. **Login throttling per source** (local addresses as one source, IPv6 per /64) with a signed per-device cookie; no

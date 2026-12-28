@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -702,6 +703,44 @@ func isStoreDirName(name string) bool {
 	return false
 }
 
+// windowsPathAliases enables isWindowsPathAlias. It is a variable so that tests
+// can check the Windows rules on any OS.
+var windowsPathAliases = runtime.GOOS == "windows"
+
+// isWindowsPathAlias reports whether Windows may resolve the path element name
+// to a different directory: a trailing dot or space is dropped, and a name in
+// the 8.3 short-name shape may be another directory's short name. Device names
+// are refused by filepath.IsLocal.
+//
+// NTFS compares names through its upcase table rather than by case folding, so
+// "_ındex" (dotless i, which uppercases to "I") may name "_index" although
+// strings.EqualFold keeps the two apart. The uppercased name is therefore also
+// checked against the store's own directories.
+func isWindowsPathAlias(name string) bool {
+	return strings.TrimRight(name, ". ") != name || isWindowsShortName(name) ||
+		isStoreDirName(strings.ToUpper(name))
+}
+
+// isWindowsShortName reports whether name has the shape of a generated 8.3
+// short name: a base of at most 8 bytes ending in "~" and digits, and at most
+// one extension of up to 3 bytes ("_DELET~1", "EXAMPL~1.COM").
+func isWindowsShortName(name string) bool {
+	base, ext, _ := strings.Cut(name, ".")
+	if len(base) > 8 || len(ext) > 3 || strings.Contains(ext, ".") {
+		return false
+	}
+	tilde := strings.LastIndexByte(base, '~')
+	if tilde < 1 || tilde == len(base)-1 {
+		return false
+	}
+	for _, c := range base[tilde+1:] {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // legacyHostDir maps a host to the directory the pre-SQLite layout used for it.
 // A host is request-controlled (API input or a recorded Host value), and the
 // directory it names is later renamed away and removed, so the result must be a
@@ -711,12 +750,22 @@ func isStoreDirName(name string) bool {
 // for deletion. The comparison ignores case because the filesystem may. Any
 // other name, including an underscore-prefixed host, keeps its tree so that an
 // exact delete still removes it. ok=false means "no legacy directory".
+//
+// On Windows a name can also stand for another directory: Win32 drops trailing
+// dots and spaces from a path element ("_ca." is "_ca", "..." is the traffic
+// root itself), resolves an 8.3 short name ("_DELET~1") to its long name, and
+// maps device names. Such a name gets no legacy directory there. Windows never
+// created a directory under a trailing dot or space or a device name, since the
+// same rules apply when writing; a host literally in the 8.3 shape keeps its
+// legacy tree on Windows, because the name cannot be told apart from an alias.
 func (t *Traffic) legacyHostDir(host string) (dir string, ok bool) {
 	name := sanitize(host)
-	if name == "." || name == ".." {
+	// IsLocal refuses "", ".." and, on Windows, device names; "." is local but
+	// names the root itself.
+	if name == "." || !filepath.IsLocal(name) {
 		return "", false
 	}
-	if isStoreDirName(name) {
+	if isStoreDirName(name) || (windowsPathAliases && isWindowsPathAlias(name)) {
 		return "", false
 	}
 	root := filepath.Clean(t.dir)

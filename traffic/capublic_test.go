@@ -142,3 +142,36 @@ func TestPublishCAFailsWithoutACertificate(t *testing.T) {
 		t.Fatal("published nothing without error")
 	}
 }
+
+// Issue 633: a public folder PublishCA creates gets 0755 whatever the umask is, so the tool user can reach the
+// certificate; an existing folder keeps the mode it has.
+func TestPublishCAFolderModeIgnoresTheUmask(t *testing.T) {
+	old := syscall.Umask(0o077)
+	defer syscall.Umask(old)
+
+	tr, data := openForCA(t)
+	pub := filepath.Join(data, "public")
+	if err := tr.PublishCA(pub); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Lstat(pub); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o755 {
+		t.Fatalf("created public folder under umask 077: %v %v, want a 0755 directory", fi, err)
+	}
+	if fi, err := os.Stat(filepath.Join(pub, caPublicName)); err != nil || fi.Mode().Perm() != 0o644 {
+		t.Fatalf("certificate: %v %v, want 0644", fi, err)
+	}
+
+	existing := filepath.Join(t.TempDir(), "public")
+	if err := os.Mkdir(existing, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(existing, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.PublishCA(existing); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Lstat(existing); fi.Mode().Perm() != 0o711 {
+		t.Fatalf("an existing public folder's mode was changed to %o", fi.Mode().Perm())
+	}
+}

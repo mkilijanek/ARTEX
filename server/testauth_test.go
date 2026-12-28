@@ -10,6 +10,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/sandbox"
 )
 
 // Test helpers for the account model. Tokens are issued by the server with uid and tv; a token without them is the
@@ -69,8 +70,11 @@ func removeTestAdmin(t *testing.T, pg *db.DB) {
 
 // makeTestAnalyst creates an active analyst (password-change gate already cleared) and returns it with a session token.
 // The row is removed when the test ends.
+// makeTestAnalyst creates an analyst and, as the server requires for analysts (analystCreationState and the read-only
+// rule of #673), sets the tool isolation status to enforced for the test. A test of the other statuses sets it after.
 func makeTestAnalyst(t *testing.T, s *Server, username string) (*db.User, string) {
 	t.Helper()
+	setIsolationStatus(t, sandbox.Enforced)
 	hash, err := bcrypt.GenerateFromPassword([]byte(testAdminPassword), bcrypt.MinCost)
 	if err != nil {
 		t.Fatal(err)
@@ -101,4 +105,12 @@ func makeTestAnalyst(t *testing.T, s *Server, username string) (*db.User, string
 // adminReq returns r carrying the administrator principal, for tests that call a handler directly (past requireAuth).
 func adminReq(r *http.Request) *http.Request {
 	return r.WithContext(withPrincipal(r.Context(), &Principal{ID: 1, Username: "ARTEX", DisplayName: "ARTEX", Role: "admin"}))
+}
+
+// setIsolationStatus sets the status the server's account and route rules read, for the rest of the test.
+func setIsolationStatus(t *testing.T, st sandbox.Status) {
+	t.Helper()
+	old := isolationStatus
+	isolationStatus = func() sandbox.Status { return st }
+	t.Cleanup(func() { isolationStatus = old })
 }
