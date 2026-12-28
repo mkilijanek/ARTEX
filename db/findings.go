@@ -176,24 +176,92 @@ func (d *DB) ListFindings(limit int) ([]*DBFinding, error) {
 	return scanFindings(rows)
 }
 
-// ListTaskFindingsWithoutNode returns a task's findings that have no exploration node, newest first. ASM runs write
-// theirs this way on purpose, so a list built from the graph alone never shows them.
-func (d *DB) ListTaskFindingsWithoutNode(ctx context.Context, taskID int64, limit int) ([]*DBFinding, error) {
-	if taskID <= 0 {
-		return nil, nil
+// NodelessFindingsCursor is the position after the last row of a page of ListTaskFindingsWithoutNode: the row's
+// created_at and id, the page order (newest first) being (created_at, id) descending.
+type NodelessFindingsCursor struct {
+	CreatedAt time.Time
+	ID        int64
+}
+
+// String encodes the cursor for an API continuation: "<created_at, RFC 3339 with nanoseconds>_<id>".
+func (c NodelessFindingsCursor) String() string {
+	return c.CreatedAt.UTC().Format(time.RFC3339Nano) + "_" + strconv.FormatInt(c.ID, 10)
+}
+
+// ParseNodelessFindingsCursor decodes NodelessFindingsCursor.String.
+func ParseNodelessFindingsCursor(s string) (NodelessFindingsCursor, error) {
+	i := strings.LastIndexByte(s, '_')
+	if i <= 0 {
+		return NodelessFindingsCursor{}, errors.New("invalid cursor")
+	}
+	at, err := time.Parse(time.RFC3339Nano, s[:i])
+	if err != nil {
+		return NodelessFindingsCursor{}, errors.New("invalid cursor")
+	}
+	id, err := strconv.ParseInt(s[i+1:], 10, 64)
+	if err != nil || id <= 0 {
+		return NodelessFindingsCursor{}, errors.New("invalid cursor")
+	}
+	return NodelessFindingsCursor{CreatedAt: at, ID: id}, nil
+}
+
+// ListTaskFindingsWithoutNode returns one page of the findings of the given tasks that have no exploration node,
+// newest first: at most limit rows after the cursor (nil: from the newest), and the cursor of the next page when more
+// rows follow (nil: none). ASM runs write their findings this way on purpose, so a list built from the graph alone never
+// shows them (#772). The query is bounded by limit and uses idx_findings_task.
+func (d *DB) ListTaskFindingsWithoutNode(ctx context.Context, taskIDs []int64, after *NodelessFindingsCursor, limit int) ([]*DBFinding, *NodelessFindingsCursor, error) {
+	if len(taskIDs) == 0 || limit <= 0 {
+		return nil, nil, nil
+	}
+	args := []any{taskIDs, limit + 1}
+	keyset := ""
+	if after != nil {
+		args = append(args, after.CreatedAt, after.ID)
+		keyset = ` AND (f.created_at, f.id) < ($3, $4)`
 	}
 	rows, err := d.QueryContext(ctx, `
 		SELECT `+findingSelectCols+`
 		FROM findings f
 		LEFT JOIN tasks t ON f.task_id = t.id
-		WHERE f.task_id = $1 AND f.node_id IS NULL
+		WHERE f.task_id = ANY($1::bigint[]) AND f.node_id IS NULL`+keyset+`
 		ORDER BY f.created_at DESC, f.id DESC
-		LIMIT $2`, taskID, limit)
+		LIMIT $2`, args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	out, err := scanFindings(rows)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(out) <= limit {
+		return out, nil, nil
+	}
+	out = out[:limit]
+	last := out[len(out)-1]
+	return out, &NodelessFindingsCursor{CreatedAt: last.CreatedAt, ID: last.ID}, nil
+}
+
+// CountTaskFindingsWithoutNode counts, per task, the findings of the given tasks that have no exploration node.
+func (d *DB) CountTaskFindingsWithoutNode(ctx context.Context, taskIDs []int64) (map[int64]int, error) {
+	out := map[int64]int{}
+	if len(taskIDs) == 0 {
+		return out, nil
+	}
+	rows, err := d.QueryContext(ctx, `SELECT task_id, count(*) FROM findings WHERE task_id = ANY($1::bigint[]) AND node_id IS NULL GROUP BY task_id`, taskIDs)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	return scanFindings(rows)
+	for rows.Next() {
+		var id int64
+		var n int
+		if err := rows.Scan(&id, &n); err != nil {
+			return nil, err
+		}
+		out[id] = n
+	}
+	return out, rows.Err()
 }
 
 // FindingFilter narrows a paginated findings query. Empty-string fields mean "no

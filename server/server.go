@@ -2234,9 +2234,44 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"items": out, "total": total, "page": page, "page_size": limit})
 		return
 	}
+	paged := q.Get("paged") == "1"
 	t := s.m.ResolveTask(taskParam)
 	if t == nil {
+		if paged {
+			writeJSON(w, 200, taskFindingsPage{Items: []FindingDTO{}})
+			return
+		}
 		writeJSON(w, 200, []any{})
+		return
+	}
+	limit := taskNodelessPageMax
+	var after *db.NodelessFindingsCursor
+	if paged {
+		limit = findingPaginationParam(q.Get("limit"), taskNodelessPageMax, taskNodelessPageMax)
+		if c := q.Get("cursor"); c != "" {
+			cur, err := db.ParseNodelessFindingsCursor(c)
+			if err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+			after = &cur
+		}
+	}
+	tid, _ := strconv.ParseInt(t.ID, 10, 64)
+	sources, err := t.Store.DirectSourceStores()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if after != nil {
+		// A continuation lists the next rows without a node only; the node findings came with the first page.
+		page, err := s.taskNodelessPage(r.Context(), tid, sources, after, limit)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		s.attachDetectionSummaries(r.Context(), page.Items)
+		writeJSON(w, 200, page)
 		return
 	}
 	f, err := t.Store.ListByKind(db.KindFinding, 200)
@@ -2244,7 +2279,7 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	tid, _ := strconv.ParseInt(t.ID, 10, 64)
+	nodesLimited := len(f) >= 200
 	meta, err := s.m.pg.FindingMetaByNodeID(tid)
 	if err != nil {
 		log.Printf("[findings] task=%s meta: %v", t.ID, err)
@@ -2255,26 +2290,16 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 	}
 	assets := s.resolveAssetIDs(aidSet)
 	out := findingDTOsForTask(t, f, meta, assets)
-	nodeless, err := s.nodelessFindingDTOs(r.Context(), tid)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	out = append(out, nodeless...)
 
 	// Related-task findings are a live, read-only view. Provenance metadata lets
 	// the task UI suppress mutation affordances while retaining stable ids.
-	sources, err := t.Store.DirectSourceStores()
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
 	for _, source := range sources {
 		nodes, listErr := source.Store.ListByKind(db.KindFinding, 200)
 		if listErr != nil {
 			writeErr(w, 500, listErr.Error())
 			return
 		}
+		nodesLimited = nodesLimited || len(nodes) >= 200
 		for _, node := range nodes {
 			node.SourceTaskID = source.Task.TaskID
 			node.Inherited = true
@@ -2294,37 +2319,85 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 			sourceMeta,
 			s.resolveAssetIDs(sourceAssetIDs),
 		)...)
-		nodeless, listErr := s.nodelessFindingDTOs(r.Context(), source.Task.TaskID)
-		if listErr != nil {
-			writeErr(w, 500, listErr.Error())
-			return
-		}
-		for i := range nodeless {
-			nodeless[i].SourceTaskID = i64s(source.Task.TaskID)
-			nodeless[i].Inherited = true
-		}
-		out = append(out, nodeless...)
 	}
+	// Findings without a node (ASM runs, #772), the task's own and its sources', one bounded page newest first.
+	page, err := s.taskNodelessPage(r.Context(), tid, sources, nil, limit)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	out = append(out, page.Items...)
 	s.attachDetectionSummaries(r.Context(), out)
-	writeJSON(w, 200, out)
+	if !paged {
+		// The bare array keeps its shape for existing clients; a cut is said in a header, never silently.
+		var cut []string
+		if nodesLimited {
+			cut = append(cut, "nodes")
+		}
+		if page.NextCursor != "" {
+			cut = append(cut, "nodeless")
+		}
+		if len(cut) > 0 {
+			w.Header().Set("X-Artex-Findings-Limited", strings.Join(cut, ","))
+		}
+		writeJSON(w, 200, out)
+		return
+	}
+	page.Items = out
+	page.NodesLimited = nodesLimited
+	writeJSON(w, 200, page)
 }
 
-// nodelessFindingDTOs lists a task's findings stored without a graph node (ASM runs), which the node-based part of the
-// per-task list cannot see. In that list ID is a node id, so these get "f<finding id>" to keep the two from colliding;
-// FindingID is the real id, as everywhere else.
-func (s *Server) nodelessFindingDTOs(ctx context.Context, taskID int64) ([]FindingDTO, error) {
-	fs, err := s.m.pg.ListTaskFindingsWithoutNode(ctx, taskID, 200)
+// taskNodelessPageMax is the most findings without a node one page of the task view carries.
+const taskNodelessPageMax = 200
+
+// taskFindingsPage is the task view's paged response (GET /api/exploration/findings?task=<id>&paged=1). The first
+// page holds the node findings (the task's and its sources', each list capped at 200 as before; NodesLimited says a cap
+// was reached) and the first page of the findings without a node; NextCursor continues the latter (&cursor=), and a
+// continuation holds those only. The totals count the findings without a node, so a client can say how many are shown.
+type taskFindingsPage struct {
+	Items            []FindingDTO `json:"items"`
+	NextCursor       string       `json:"next_cursor,omitempty"`
+	NodelessTotal    int          `json:"nodeless_total"`
+	OwnNodelessTotal int          `json:"own_nodeless_total"`
+	NodesLimited     bool         `json:"nodes_limited"`
+}
+
+// taskNodelessPage lists one page of the findings without a graph node (ASM runs) of the task and its direct sources,
+// which the node-based part of the task view cannot see (#772), and counts them. In the task view ID is a node id, so
+// these get "f<finding id>" to keep the two from colliding; FindingID is the real id, as everywhere else. A source's
+// rows are inherited and read-only.
+func (s *Server) taskNodelessPage(ctx context.Context, taskID int64, sources []db.DirectSourceStore, after *db.NodelessFindingsCursor, limit int) (taskFindingsPage, error) {
+	ids := []int64{taskID}
+	for _, source := range sources {
+		ids = append(ids, source.Task.TaskID)
+	}
+	fs, next, err := s.m.pg.ListTaskFindingsWithoutNode(ctx, ids, after, limit)
 	if err != nil {
-		return nil, err
+		return taskFindingsPage{}, err
+	}
+	counts, err := s.m.pg.CountTaskFindingsWithoutNode(ctx, ids)
+	if err != nil {
+		return taskFindingsPage{}, err
+	}
+	page := taskFindingsPage{Items: make([]FindingDTO, 0, len(fs)), OwnNodelessTotal: counts[taskID]}
+	for _, n := range counts {
+		page.NodelessTotal += n
+	}
+	if next != nil {
+		page.NextCursor = next.String()
 	}
 	assets := s.resolveFindingAssets(fs)
-	out := make([]FindingDTO, 0, len(fs))
 	for _, f := range fs {
 		d := findingFromDB(f, assets)
 		d.ID = "f" + d.FindingID
-		out = append(out, d)
+		if f.TaskID != nil && *f.TaskID != taskID {
+			d.SourceTaskID = i64s(*f.TaskID)
+			d.Inherited = true
+		}
+		page.Items = append(page.Items, d)
 	}
-	return out, nil
+	return page, nil
 }
 
 // normFilter maps the frontend's "all" sentinel (and empty) to "" so the DB layer
