@@ -443,6 +443,11 @@ func TestRetestSandboxSweepAtStart(t *testing.T) {
 	if !slices.Equal(stub.deletes, []string{"retest-5", "retest-7", "retest-9"}) {
 		t.Fatalf("deletes=%v", stub.deletes)
 	}
+	for _, d := range []string{"retest-5", "retest-9", "42", "retest-x", "retest-08", "retest-11"} {
+		if _, err := os.Lstat(filepath.Join(dataDir, "tasks", d)); err != nil {
+			t.Fatalf("the sweep removed tasks/%s: %v", d, err)
+		}
+	}
 	off := &stubSandboxClient{}
 	s.engine.SetSandbox(off, sandbox.ModeOff, dataDir)
 	s.sweepRetestSandboxes([]int64{7})
@@ -702,8 +707,9 @@ func TestTaskDeleteRemovesItsRetestWorkspacesAndSandboxes(t *testing.T) {
 			if tc.wantGone {
 				return
 			}
-			// The runner is back at the next start: the sweep removes the sandboxes, then the
-			// workspaces of the deleted task's retests, and leaves the other task's alone.
+			// The runner is back at the next start: the sweep removes the sandboxes and never a
+			// workspace, also not those of the deleted task's retests (G2 review of #784: an
+			// archive purge or a single finding delete makes a retest look the same).
 			before := map[string]int{first: client.deleteCount(first), second: client.deleteCount(second)}
 			client.mu.Lock()
 			clear(client.fail)
@@ -714,12 +720,11 @@ func TestTaskDeleteRemovesItsRetestWorkspacesAndSandboxes(t *testing.T) {
 				if client.deleteCount(key) != before[key]+1 {
 					t.Fatalf("the sweep did not remove the sandbox %s once: deletes %d before, %d after", key, before[key], client.deleteCount(key))
 				}
-				if _, err := os.Lstat(filepath.Join(dir, "tasks", key)); !os.IsNotExist(err) {
-					t.Fatalf("the sweep left the workspace %s of a deleted task: %v", key, err)
-				}
 			}
-			if _, err := os.Lstat(filepath.Join(dir, "tasks", other)); err != nil {
-				t.Fatalf("the sweep removed the workspace of a retest whose task exists: %v", err)
+			for _, key := range []string{first, second, other} {
+				if _, err := os.Lstat(filepath.Join(dir, "tasks", key, "out")); err != nil {
+					t.Fatalf("the sweep removed the workspace %s: %v", key, err)
+				}
 			}
 		})
 	}

@@ -190,18 +190,21 @@ task scope applied to the URL, every redirect hop and every connection.
   so a hung runner does not stall it. The task is still deleted; the workspaces of the
   retests whose sandbox may remain are kept, the response reports their number in
   `retest_workspaces_kept`, and a warning is logged with the `docker rm -f` command. The
-  sweep at the next start removes those sandboxes and then, once a sandbox is gone and its
-  retest no longer belongs to an existing task row, its workspace. A retest of an archived
-  task keeps its workspace. If the runner stays unreachable, the workspace stays until a
-  later start succeeds; it can also be removed by hand (`rm -rf data/tasks/retest-<id>`
-  after `docker rm -f artex-worker-retest-<id> artex-egress-retest-<id>`).
-- Known gap: archiving a task does not yet move its retests' workspaces into the archive
-  package; they stay in `data/tasks/retest-<id>` after the archive (their sandboxes are
-  removed at the next start).
+  sweep at the next start removes those sandboxes; it never removes a workspace. Remove a
+  workspace reported as kept by hand once its sandbox is gone: check that
+  `docker ps -a --filter name=retest-<id>` lists nothing (else run
+  `docker rm -f artex-worker-retest-<id> artex-egress-retest-<id>`), then
+  `rm -rf data/tasks/retest-<id>`. A delete with `delete_files: false` keeps all retest
+  workspaces, like the task's own.
+- Known gap: archiving a task does not take its retests' workspaces into the archive
+  package, and does not remove them. They stay in `data/tasks/retest-<id>` after the
+  archive, also after the archive is deleted or restored, until they are removed by hand as
+  above (open owner question on #784). Their sandboxes are removed at the next start.
 - Workspace: `/workspace` of the retest's `Bash` is `data/tasks/retest-<id>`, and its file
   tools are confined to that directory. The task's workspace is not reachable from a retest,
   and the file tools still start in the conversation directory, so use absolute paths under
-  the retest workspace. The directory is kept after the retest, until its task is deleted.
+  the retest workspace. The directory is kept after the retest, until its task is deleted
+  with its files.
 - A finding with no task has no scope: its retest's `Bash` and `WebFetch` stay refused.
 - Follow-up messages on a finished retest conversation get no sandbox: their `Bash` is refused.
 - Tool isolation applies as to all automatic work: a retest has no initiator, so it holds
