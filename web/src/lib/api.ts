@@ -118,6 +118,7 @@ import type {
   TaskConstraint,
   TaskCredential,
   TaskCredentialInput,
+  TaskFindingsPage,
   TaskGoal,
   TaskLLMResolutions,
   TaskNode,
@@ -648,6 +649,11 @@ export const api = {
   // ---- exploration (per task) ----
   frontier: (task?: string) => get<TaskNode[]>(`/exploration/frontier${tq(task)}`).then(arr),
   findings: (task?: string) => get<Finding[]>(`/exploration/findings${tq(task)}`).then(arr),
+  // The task view, paged (#772): the first page without cursor, then the next findings without a node.
+  taskFindingsPage: (task: string, cursor?: string) =>
+    get<TaskFindingsPage>(
+      `/exploration/findings?task=${encodeURIComponent(task)}&paged=1${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
+    ),
   findingsPage: (q: FindingQuery) => {
     const p = findingFilterParams(q);
     p.set("page", String(q.page));
