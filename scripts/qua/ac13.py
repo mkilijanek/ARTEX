@@ -167,32 +167,42 @@ def parse_actions(text):
     return out
 
 
-def parse_scan_ends(text, full_ports=None):
+def parse_scan_ends(text, full_ports=None, stats=None):
     """scan-ends.txt from the collector, one line per port-scan call with at least one open port:
     <call id hash>|<min observed_at, epoch s>|<max observed_at, epoch s>|<scanned>. observed_at of every port_open row of
     one call is the same instant `now`, taken right after the call's last dial (server/asm_active.go:599, passed at :634
     to asmRecordObservations, stored as asm_observations.observed_at). Lines whose two instants differ, or without a
-    scanned count, are dropped; a call id that appears with conflicting values is dropped."""
+    scanned count, are dropped; a call id that appears with conflicting values is dropped. stats["dropped"] counts the
+    non-empty lines dropped: a run with any is missing data and cannot be "fewer than 2 usable scans" (n/a)."""
     seen = {}
+    dropped = 0
     for ln in (text or "").splitlines():
+        if not ln.strip():
+            continue
         parts = ln.strip().split("|")
         if len(parts) != 4:
+            dropped += 1
             continue
         cid, a, b, y = parts
         try:
             ea, eb = float(a), float(b)
         except ValueError:
+            dropped += 1
             continue
         y = y.strip()
         if y == "FULL" and full_ports:
             y = str(full_ports)  # coverage ok/empty: every port of the run's list completed a dial
         if not re.fullmatch(r"\d+", y) or abs(ea - eb) > 1e-6:
+            dropped += 1
             continue
         v = (ea, int(y))
         if cid in seen and seen[cid] not in (v, None):
             seen[cid] = None
+            dropped += 1
         elif cid not in seen:
             seen[cid] = v
+    if stats is not None:
+        stats["dropped"] = dropped
     return [v for v in seen.values() if v is not None]
 
 
@@ -439,7 +449,8 @@ def eval_run(rd, run, env, rps, full_ports_hint):
     dens = {ln["scanned"][1] for ln in (lines or []) if ln["tool"] == "asm_port_scan" and ln["scanned"]}
     full_ports = dens.pop() if len(dens) == 1 else full_ports_hint
     se = read(os.path.join(rd, "scan-ends.txt"))
-    ends = parse_scan_ends(se, full_ports) if se is not None else None
+    se_stats = {}
+    ends = parse_scan_ends(se, full_ports, se_stats) if se is not None else None
     c1 = check_overlap(lines, hints, env, ends, rps)
     c4 = check_interrupted(run, read(os.path.join(rd, "interrupted-total.txt")), lines)
     executed = None if lines is None else sum(1 for ln in lines if ln["tool"] == "asm_port_scan" and ln["t"] and ln["scanned"])
@@ -450,7 +461,11 @@ def eval_run(rd, run, env, rps, full_ports_hint):
     ns = c4[2].get("actions_log_not_started_lines")
     return {
         "lines": lines, "c1": c1, "c4": c4, "executed": executed, "raw": raw,
-        "qualifying": c1[2].get("usable_scans", 0) >= 2 if c1[2].get("usable_scans") is not None else None,
+        # None (unknown) blocks the night's check 1 unless this run proves overlap: no usable-scan count, or scan-end rows
+        # dropped for missing or inconsistent data (a scan without a count is not "too few scans")
+        "qualifying": (None if se_stats.get("dropped") or c1[2].get("usable_scans") is None
+                       else c1[2]["usable_scans"] >= 2),
+        "scan_end_rows_dropped": se_stats.get("dropped"),
         "counters": {k: int(c.get(k, 0)) for k in ("interrupted", "interrupted_not_started", "filtered_hosts", "active_probes", "tool_calls")},
         "summary_interrupted": [int(m1.group(1)), int(m1.group(2))] if m1 else None,
         "ledger_settled": None if ns is None else ns == int(c.get("interrupted_not_started", 0)),
@@ -572,7 +587,7 @@ def analyze(e):
                    minutes=round((rf_ - rs).total_seconds() / 60, 1) if rs and rf_ else None,
                    c1=r["c1"][0], c1_reason=r["c1"][1], c1_data={k: v for k, v in r["c1"][2].items() if k != "excerpt_group"},
                    c4=r["c4"][0], c4_reason=r["c4"][1], c4_data=r["c4"][2], executed=r["executed"], raw=r["raw"],
-                   qualifying=r["qualifying"], counters=r["counters"], summary_interrupted=r["summary_interrupted"],
+                   qualifying=r["qualifying"], scan_end_rows_dropped=r["scan_end_rows_dropped"], counters=r["counters"], summary_interrupted=r["summary_interrupted"],
                    ledger_settled=r["ledger_settled"], excerpt=r["c1"][2].get("excerpt_group", []))
         run_issues = []
         if run.get("status") == "failed":
@@ -758,7 +773,8 @@ def render(r):
             d = p.get("c1_data", {})
             a(f"   - R{p['n']}: {p.get('c1')}: {p.get('c1_reason')} (usable scans {d.get('usable_scans', 'n/a')}, pairs "
               f"{d.get('proven_pairs', 'n/a')}, most at once {d.get('max_concurrent_proven', 'n/a')}; indirect same-second "
-              f"FILTERED groups {d.get('indirect_same_second_filtered_groups', 'n/a')})")
+              f"FILTERED groups {d.get('indirect_same_second_filtered_groups', 'n/a')}; scan-end rows dropped for missing or "
+              f"inconsistent data {p.get('scan_end_rows_dropped') if p.get('scan_end_rows_dropped') is not None else 'n/a'})")
             for m, (s0, e0, y, dd) in enumerate(p.get("excerpt", [])[:3], 1):
                 et = dt.datetime.fromtimestamp(e0, dt.timezone.utc)
                 a(f"     - scan S{m}: ended {fmt_rel(et, p['start']) if p.get('start') else '?'} after the run start (exact), "
