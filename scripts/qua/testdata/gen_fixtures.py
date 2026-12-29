@@ -66,9 +66,24 @@ SERIAL_ENDS = scan_ends([400, 650, 900, 1150])     # 250 s apart: each dial phas
 OVERLAP_ENDS = scan_ends([400.25, 410.5, 420.75])  # 10 s apart: three scans proven at once
 
 
-def server_log(extra=()):
+def slot_line(slot, outcome="run started", at=None):
+    """The scheduler's line for a slot (server/scheduler_asm.go), behind docker's and Go's own timestamps. It is logged
+    after the start returns: at = when (default 1 s after the slot)."""
+    at = at or slot + dt.timedelta(seconds=1)
+    return f"{z(at)[:-1]}.123456789Z {at:%Y/%m/%d %H:%M:%S} [asm] schedule=7 slot {z(slot)}: {outcome}"
+
+
+def window_line(night, s=None, hours=6.5):
+    """The preflight's line for a night (preflight_checks.py schedule_nights): 1..3 is 22:00+01:00 for 6 h 30 min."""
+    s = s or dt.datetime(2026, 12, 29, 22, 0, tzinfo=dt.timezone(dt.timedelta(hours=1))) + dt.timedelta(days=night - 1)
+    e = s + dt.timedelta(hours=hours)
+    return (f"PASS  schedule-window: night {s.date()}: window {s.isoformat()} to {e.isoformat()} (x to y); use these as "
+            "--window-start/--window-end: 1 slot(s), first x, run span slot -> window_end x\n")
+
+
+def server_log(extra=(), slots=(RUN_START,)):
     L = [f"{z(RUN_START - dt.timedelta(minutes=1))} [asm] scheduler tick",
-         f"{z(RUN_START)} [asm] run=4242 started",
+         *[slot_line(s) for s in slots],
          f"{z(RUN_END)} [asm] run=4242 late tool result after finalize: tool=asm_port_scan not started",
          f"{z(RUN_END + dt.timedelta(seconds=2))} [asm] run=4242 finished partial"]
     return "\n".join(list(L) + list(extra)) + "\n"
@@ -93,7 +108,8 @@ def base():
         "asm-env.txt": "",
         "image-after.txt": f"ghcr.io/mkilijanek/artex@{PINNED}\n",
         "container-started.txt": "2026-12-28T09:59:00.123456789Z\n",
-        "preflight.txt": "PASS  digest: ...\nRESULT night 1 preflight: PASS (0 fail, 0 warn). Report: x\n",
+        "preflight.txt": "PASS  digest: ...\n" + "".join(map(window_line, (1, 2, 3))) +
+                         "RESULT night 1 preflight: PASS (0 fail, 0 warn). Report: x\n",
         "schedule-check.txt": "scope=same\nschedule=same\n",
         "schedule-settings.json": json.dumps(SETTINGS),
     }
@@ -180,7 +196,7 @@ CASES = {
     "run_record_unreadable": ({"run-full.json": ""}, [], exp("INCONCLUSIVE", c1="INCONCLUSIVE", c2="INCONCLUSIVE",
                                                               c3="INCONCLUSIVE", c4="INCONCLUSIVE")),
     "stopped_by_operator": ({"run-full.json": runs_with(stop_reason="stopped")}, [], exp("FAIL")),
-    # variant A: a run that started more than SLOT_MATCH after its slot is not the slot's run (the slot is missing)
+    # variant A: a run that started more than SLOT_START_MAX after its slot is not the slot's run (the slot is missing)
     "started_late": ({"run-full.json": runs_with(started_at=z(RUN_START + dt.timedelta(minutes=20)))}, [],
                      exp("INCONCLUSIVE", c1="INCONCLUSIVE", c2="INCONCLUSIVE", c3="INCONCLUSIVE", c4="INCONCLUSIVE")),
     "failed_run": ({"run-full.json": runs_with(status="failed", stop_reason="error")}, [], exp("FAIL")),
@@ -236,7 +252,8 @@ def multi(specs, rows_extra=(), drop_rows=(), cron=MULTI_CRON):
     meta = json.loads(files["meta.json"])
     meta["collected_runs"] = [r["id"] for r in rows if r["status"] in ("complete", "partial", "failed")]
     files["meta.json"] = json.dumps(meta)
-    files["server.log"] = server_log()
+    files["server.log"] = server_log([slot_line(s["start"].replace(second=0, microsecond=0),
+                                                at=s["start"] + dt.timedelta(seconds=1)) for s in specs], slots=())
     return files
 
 
@@ -248,6 +265,9 @@ ADMIN_RUN_NOW = {"id": 5009, "schedule_id": 7, "status": "complete", "started_at
 SKIPPED_R3 = {"id": 5003, "schedule_id": 7, "status": "skipped_overlap", "started_at": z(RUN_START + 4 * H),
               "finished_at": z(RUN_START + 4 * H), "out_of_window": False}
 
+# an expected run without evidence: checks 1, 2 and 4 cannot be PASS; check 3 (server log) is its own
+NO_SLOT = exp("INCONCLUSIVE", c1="INCONCLUSIVE", c2="INCONCLUSIVE", c4="INCONCLUSIVE")
+
 MULTI = {
     # all three expected runs, each with proven overlap and matching interrupted counts; an admin run-now in the window
     # that matches no slot is excluded
@@ -255,9 +275,9 @@ MULTI = {
     # one of the runs failed: it is included in every check and fails the night
     "multi_one_failed_run": (multi([R1, dict(R2, status="failed"), R3]), exp("FAIL"), {}),
     # the third slot has no run row at all
-    "multi_missing_slot": (multi([R1, R2, R3], drop_rows=[5003]), exp("INCONCLUSIVE"), {}),
+    "multi_missing_slot": (multi([R1, R2, R3], drop_rows=[5003]), NO_SLOT, {}),
     # the third slot was refused (skipped_overlap)
-    "multi_skipped_slot": (multi([R1, R2], rows_extra=[SKIPPED_R3]), exp("INCONCLUSIVE"), {}),
+    "multi_skipped_slot": (multi([R1, R2], rows_extra=[SKIPPED_R3]), NO_SLOT, {}),
     # two run intervals overlap by 1 h (21:00-00:00 and 23:00-02:00; v0.8.9m refuses a second active run of a schedule,
     # so this only tests the arithmetic): run time is their union, 300 min, not the 360 min sum. 2 x 250 executed scans:
     # 500 / 300 min = 100/h PASS, where dividing by the sum (83.3/h) would wrongly FAIL
@@ -294,7 +314,9 @@ MULTI = {
     "window_morning_start_crosses_midnight": (dict(multi([R1, R2, R3]), **{
         "schedule-settings.json": json.dumps(dict(SETTINGS, cron=MULTI_CRON, window_start="09:00", window_end="04:00")),
         "meta.json": json.dumps(dict(json.loads(base()["meta.json"]), collected_runs=[5001, 5002, 5003],
-                                     window_start="2026-12-29T09:00:00Z", window_end="2026-12-30T04:00:00Z"))}), exp("PASS"), {}),
+                                     window_start="2026-12-29T09:00:00Z", window_end="2026-12-30T04:00:00Z")),
+        "preflight.txt": window_line(1, dt.datetime(2026, 12, 29, 9, 0, tzinfo=dt.timezone.utc), hours=19) +
+                         "RESULT night 1 preflight: PASS (0 fail, 0 warn). Report: x\n"}), exp("PASS"), {}),
     # the same schedule with the next day's occurrence given (the old noon rule's choice): the night's runs are not in
     # it, its slots are missing: never PASS
     "window_morning_start_wrong_day": (dict(multi([R1, R2, R3]), **{
@@ -308,10 +330,175 @@ MULTI = {
         "meta.json": json.dumps(dict(json.loads(base()["meta.json"]), night=3, collected_runs=[5001, 5002, 5003],
                                      window_start="2026-12-31T22:00:00+01:00", window_end="2027-01-01T04:30:00+01:00",
                                      collected_at="2027-01-01T07:00:00Z")),
-        "preflight.txt": "RESULT night 3 preflight: PASS (0 fail, 0 warn). Report: x\n"}), exp("PASS"), {}),
+        "preflight.txt": "".join(map(window_line, (1, 2, 3))) +
+                         "RESULT night 3 preflight: PASS (0 fail, 0 warn). Report: x\n"}), exp("PASS"), {}),
     # one run not finished yet: the night is NOT_RUN until collected again
     "multi_one_still_running": (multi([R1, R2, dict(R3, status="running")]),
                                 exp("NOT_RUN", c1="NOT_RUN", c2="NOT_RUN", c3="NOT_RUN", c4="NOT_RUN"), {}),
+}
+
+
+# ---- regressions of the 2026-12-29 independent review --------------------------------------------------------------
+
+def later(spec, seconds):
+    return dict(spec, start=spec["start"] + dt.timedelta(seconds=seconds))
+
+
+def patch(files, name, fn):
+    """files with fn applied to the text of one of them."""
+    return dict(files, **{name: fn(files[name])})
+
+
+def patch_run(files, rid, **kw):
+    def fn(body):
+        j = json.loads(body)
+        j["run"].update(kw)
+        return json.dumps(j)
+    return patch(files, f"runs/{rid}/run-full.json", fn)
+
+
+def patch_meta(files, **kw):
+    return patch(files, "meta.json", lambda body: json.dumps(dict(json.loads(body), **kw)))
+
+
+def three(**r2):
+    return multi([R1, dict(R2, **r2), R3])
+
+
+def without(files, name):
+    return {k: v for k, v in files.items() if k != name}
+
+
+def ends2(offsets=(400.25, 410.5, 420.75), **kw):
+    return scan_ends(list(offsets), start=R2["start"], **kw)
+
+
+SKIP_AFTER_MANUAL = dict(SKIPPED_R3, id=5010, started_at=z(R3["start"] + dt.timedelta(seconds=4)))
+TWO_LINES = (RUN_START, RUN_START + 2 * H)  # the scheduler started only the first two slots
+C1 = exp("INCONCLUSIVE", c1="INCONCLUSIVE")
+C2 = exp("INCONCLUSIVE", c2="INCONCLUSIVE")
+C3 = exp("INCONCLUSIVE", c3="INCONCLUSIVE")
+C4 = exp("INCONCLUSIVE", c4="INCONCLUSIVE")
+LOG2 = "runs/5002/artifacts/actions.log"
+CUT = "[actions.log is at its size cap; later lines were dropped]\n"
+NIGHT2_PREFLIGHT = base()["preflight.txt"].replace("RESULT night 1", "RESULT night 2")
+NIGHT2 = dt.timedelta(days=1)
+
+
+def night2(files):
+    return dict(patch_meta(files, night=2), **{"preflight.txt": NIGHT2_PREFLIGHT})
+
+
+REGRESSIONS = {
+    # 1: a hand-started run 1 s after the slot, the scheduler's skipped_overlap row 4 s after it: the slot was skipped
+    "manual_hides_skip": (multi([R1, R2, later(R3, 1)], rows_extra=[SKIP_AFTER_MANUAL]), NO_SLOT,
+                          {"1": {"runs_evaluated": 2}}),
+    # 2: no scheduler row for the third slot; a hand-started run 4 minutes later is not the slot's run
+    "manual_replaces_missing": (multi([R1, R2, later(R3, 240)]), NO_SLOT, {"1": {"runs_evaluated": 2}}),
+    # 2: the same within the tolerance, but the server log has no "run started" line for the slot
+    "manual_in_bound_no_log_line": (dict(multi([R1, R2, later(R3, 10)]), **{"server.log": server_log(slots=TWO_LINES)}),
+                                    NO_SLOT, {"1": {"runs_evaluated": 2}}),
+    # 2: a scheduled run that failed at its start ("start failed" line) is still the slot's run: FAIL stays FAIL
+    "scheduled_start_failed": (dict(multi([R1, R2, dict(R3, status="failed")]), **{
+        "server.log": server_log([slot_line(R3["start"], "start failed: x")], slots=TWO_LINES)}), exp("FAIL"), {}),
+    # 3: an empty server log, or one without a line from inside the window, proves no zero
+    "serverlog_empty": (dict(multi([R1, R2, R3]), **{"server.log": ""}), C3, {}),
+    "serverlog_outside_window": (dict(multi([R1, R2, R3]), **{
+        "server.log": f"{z(RUN_START - H)} [asm] scheduler tick\n"}), C3, {}),
+    # 4: actions.log of an executed run that is empty, cut or has unreadable lines is incomplete evidence
+    "actionslog_empty": (dict(three(minutes=5, ends=""), **{LOG2: ""}), C2, {}),
+    "actionslog_cut": (patch(three(), LOG2, lambda b: b + CUT), C2, {}),
+    "actionslog_binary": (dict(three(minutes=5, ends=""), **{LOG2: "\x00garbage\n"}), C2, {}),
+    "actionslog_one_bad_line": (patch(three(), LOG2, lambda b: b + "not a log line\n"), C2, {}),
+    "actionslog_bad_time": (patch(three(), LOG2, lambda b: b + "2026-13-45T99:00:00Z tool=asm_port_scan ok x\n"), C2, {}),
+    # 5: a run is "n/a" for check 1 only when no scan end line was dropped and its hints were collected
+    "ends_inconsistent_R2": (three(ends=ends2(spread=0.5)), C1, {}),
+    "ends_noscanned_R2": (three(ends=ends2(scanned="")), C1, {}),
+    "ends_garbage_R2": (three(ends="ERROR\n"), C1, {}),
+    "ends_conflicting_R2": (three(ends=ends2((400.25,)) + ends2((410.5,))), C1, {}),
+    "ends_FULL_mixed_denoms": (patch(three(ends=ends2(scanned="FULL")), LOG2,
+                                     lambda b: b.replace("scanned=1000/1000", "scanned=1001/1001")), C1, {}),
+    "no_hints_no_ends_R2": (without(three(ends=""), "runs/5002/context-hints.txt"), C1, {}),
+    # 6: a counter that is null or not a number: no crash, check 4 cannot be PASS
+    "counter_null": (patch_run(three(), 5002, counters={"interrupted": None}), C4, {}),
+    "counter_str": (patch_run(three(), 5002, counters={"interrupted": "x"}), C4, {}),
+    "counter_ns_null": (patch_run(three(), 5002, counters={"interrupted": 3, "filtered_hosts": None}), C4, {}),
+    "counter_mismatch_stays_fail": (patch_run(three(total=2), 5002, counters={"interrupted": 3, "tool_calls": "x"}),
+                                    exp("FAIL", c4="FAIL"), {}),
+    # 7: a run without positive run time must not add scans to the rate
+    "zero_len_run_scans": (patch_run(multi([R1, R2, dict(R3, groups=20)]), 5003, finished_at=z(R3["start"])), C2, {}),
+    # 8: free text of the run record is not published (the self-test greps the summary for it)
+    "leak_label": (patch_run(three(), 5002, stop_reason="srv-db01"), exp("PASS"), {}),
+    "leak_status": (patch_run(three(), 5002, status="srv-db02"), exp("PASS"), {}),
+    # owner question, behaviour unchanged: unmatched failed and running runs stay excluded but are counted by status
+    "unmatched_failed_and_running": (multi([R1, R2, R3], rows_extra=[dict(ADMIN_RUN_NOW, status="failed"),
+                                     dict(ADMIN_RUN_NOW, id=5011, status="running")]), exp("PASS"), {}),
+    # 12: the window must be the one the night's preflight lists for this night number
+    "night2_same_window": (night2(multi([R1, R2, R3])), exp("INCONCLUSIVE"), {}),
+    "night2_own_window": (night2(dict(patch_meta(multi([later(R1, 86400), later(R2, 86400), later(R3, 86400)]),
+                                                 window_start="2026-12-30T22:00:00+01:00",
+                                                 window_end="2026-12-31T04:30:00+01:00",
+                                                 collected_at="2026-12-31T07:00:00Z"),
+                                      **{"server.log": server_log(slots=[s + NIGHT2 for s in (
+                                          RUN_START, RUN_START + 2 * H, RUN_START + 4 * H)])})), exp("PASS"), {}),
+    "preflight_without_windows": (dict(multi([R1, R2, R3]), **{
+        "preflight.txt": "RESULT night 1 preflight: PASS (0 fail, 0 warn). Report: x\n"}), exp("INCONCLUSIVE"), {}),
+}
+
+
+# ---- regressions of the re-review: the slot's log line is bound to one row --------------------------------------
+
+SLOTS3 = (RUN_START, RUN_START + 2 * H, RUN_START + 4 * H)
+
+
+def after(spec, seconds):
+    return spec["start"] + dt.timedelta(seconds=seconds)
+
+
+def two_rows(manual, scheduled, line_at):
+    """A hand-started run and the scheduler's own in the third slot; the slot's line is stamped line_at s after it."""
+    files = multi([R1, R2, dict(R3, rid=4999, **manual), dict(R3, **scheduled)])
+    return dict(files, **{"server.log": server_log([slot_line(R3["start"], at=after(R3, line_at))], slots=TWO_LINES)})
+
+
+def hand(**kw):
+    return dict(dict(start=after(R3, 1), minutes=0.3, groups=1, ends=""), **kw)
+
+
+def whole_second_line():
+    """The line's stamp without a fraction, and the scheduler's run started inside that same second."""
+    files = two_rows(hand(), dict(start=after(R3, 20)), 20)
+    files["server.log"] = files["server.log"].replace(f"{z(after(R3, 20))[:-1]}.123456789Z", z(after(R3, 20)))
+    rows = json.loads(files["runs.json"])
+    for r in rows:
+        if r["id"] == 5003:
+            r["started_at"] = z(after(R3, 20))[:-1] + ".500000Z"
+    return dict(files, **{"runs.json": json.dumps(rows)})
+
+
+REREVIEW = {
+    "manual_ok_then_scheduled_failed": (two_rows(hand(), dict(start=after(R3, 20), status="failed"), 21),
+                                        exp("FAIL"), {}),
+    "manual_failed_then_scheduled_ok": (two_rows(hand(status="failed"), dict(start=after(R3, 20)), 21), exp("PASS"),
+                                        {"1": {"runs_evaluated": 3}}),
+    # the scheduler's run started more than 5 min late: the slot is missing; the hand run before it never stands in
+    "manual_ok_scheduled_beyond_tolerance": (two_rows(hand(), dict(start=after(R3, 360), status="failed"), 361),
+                                             NO_SLOT, {"1": {"runs_evaluated": 2}}),
+    # the only run started after the slot's line was logged: it is not the run that line reports
+    "row_started_after_the_line": (dict(multi([R1, R2, later(R3, 10)]), **{"server.log": server_log(slots=SLOTS3)}),
+                                   NO_SLOT, {"1": {"runs_evaluated": 2}}),
+    "whole_second_line_is_ambiguous": (whole_second_line(), NO_SLOT, {"1": {"runs_evaluated": 2}}),
+    # a late start that the slot's own line confirms is the slot's run
+    "scheduled_late_45s_with_line": (multi([R1, R2, later(R3, 45)]), exp("PASS"), {"1": {"runs_evaluated": 3}}),
+    "scheduled_late_4min_with_line": (dict(multi([R1, R2, later(R3, 240)]), **{"server.log": server_log(
+        [slot_line(R3["start"], at=after(R3, 241))], slots=TWO_LINES)}), exp("PASS"), {"1": {"runs_evaluated": 3}}),
+    # every actions.log line ends with a newline: a last line without one was cut
+    "actionslog_no_final_newline": (patch(three(), LOG2, lambda b: b[:-1]), C2, {}),
+    "actionslog_cut_mid_line": (patch(three(), LOG2, lambda b: b[:b.rindex(" stopped=")]), C2, {}),
+    # free text of the environment values is not published (the self-test greps the summary for it)
+    "env_free_text": (dict(multi([R1, R2, R3]), **{"asm-env.txt": "ARTEX_ASM_FILTERED_PROBE=srv-db01\n"}), exp("PASS"), {}),
+    "settings_not_object": (dict(multi([R1, R2, R3]), **{"schedule-settings.json": "[1]"}),
+                            exp("INCONCLUSIVE", c1="INCONCLUSIVE", c2="INCONCLUSIVE", c3="INCONCLUSIVE", c4="INCONCLUSIVE"), {}),
 }
 
 
@@ -345,6 +532,8 @@ def single(changes, removed):
 def main(out):
     cases = {n: (single(c, r), e, {}) for n, (c, r, e) in CASES.items()}
     cases.update(MULTI)
+    cases.update(REGRESSIONS)
+    cases.update(REREVIEW)
     for name, (files, expected, data) in cases.items():
         d = os.path.join(out, name)
         write(d, files)
