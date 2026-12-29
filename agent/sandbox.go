@@ -50,8 +50,13 @@ func SandboxRequired() bool {
 
 // SandboxRunInfo carries per-task sandbox metadata on context.Context.
 type SandboxRunInfo struct {
-	TaskID       string
-	TaskDir      string // panel host path for /app/data/tasks/<id>
+	TaskID string
+	// TaskDir is the panel host directory the file tools are confined to in required mode; a
+	// working directory under it maps onto /workspace for Bash. For a task it is
+	// <data>/tasks/<id>, the worker's /workspace. For a finding retest it is the session
+	// directory <data>/sessions/conv-<id>, which is not the retest's /workspace
+	// (<data>/tasks/retest-<id>): there the file tools and Bash do not share files.
+	TaskDir      string
 	ScopeDomains []string
 	ScopeCIDRs   []string
 	// ScopeErr is set when the task's egress scope could not be resolved. The

@@ -264,7 +264,9 @@ task scope applied to the URL, every redirect hop and every connection.
   removal of retest workspaces are tracked in #787 (after the release).
 - Workspace: `/workspace` of the retest's `Bash` is `data/tasks/retest-<id>`. Its file tools
   are confined to the conversation directory `data/sessions/conv-<id>`, where they start, so
-  they and `Bash` do not share files. The task's workspace is not reachable from a retest.
+  they and `Bash` do not share files: a file written with `Write` or `Edit` is not visible to
+  `Bash`, and a file `Bash` writes under `/workspace` is not readable with `Read`. Pass data
+  between them through the conversation. The task's workspace is not reachable from a retest.
   The `retest-<id>` directory is kept after the retest, until its task is deleted
   with its files.
 - A finding with no task has no scope: its retest's `Bash` and `WebFetch` stay refused.

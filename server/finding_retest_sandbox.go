@@ -90,7 +90,9 @@ func (s *Server) withRetestSandbox(ctx context.Context, r *db.FindingRetest) (co
 	info := taskSandboxRunInfo(s.m.pg, e.sandboxDataDir, taskID)
 	sb := &retestSandbox{s: s, key: retestSandboxKey(r.ID), taskID: *f.TaskID, findingID: r.FindingID, scope: scopeFingerprintOf(info)}
 	info.TaskID = sb.key
-	info.TaskDir = filepath.Join(e.sandboxDataDir, "sessions", s.convBusyKey(*r.ConversationID)) // where the file tools work
+	// The file tools work in the session's directory, the one its prompt names; Bash works in
+	// the retest's own workspace, tasks/retest-<id>, mounted by the runner from the key.
+	info.TaskDir = filepath.Join(s.m.dir, "sessions", s.convBusyKey(*r.ConversationID))
 	info.RulesTaskID = sb.taskID
 	info.Admit = sb.admit
 	return agent.WithSandboxRunInfo(ctx, info), sb.close
