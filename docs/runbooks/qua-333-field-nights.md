@@ -191,13 +191,19 @@ summary. Code facts are from the v0.8.9m tag `5f515ca4`.
      End times from `actions.log` are therefore **indirect evidence only and never a PASS**.
    - **The proof the collector uses instead** needs no bound on the log delay. The exact end of a scan with open ports
      is `asm_observations.observed_at` of its `port_open` rows: the clock read at asm_active.go line 599, before the
-     scan slot is released, joined to the call by `evidence_ref` (the tool use id); the call's `scanned` count comes
-     from its own `tool_result`. Each completed dial takes one token of the per-address bucket (`asm/limiter.go`: rate
+     scan slot is released, joined to the call by `evidence_ref`. For a model call that is its tool use id, and the
+     `scanned` count comes from its own `tool_result`. For a scan of the deterministic pipeline (the default, which
+     starts the host scans together under the scan slot; server/asm_fingerprint.go) it is the work evidence, and the
+     count is the run's whole port list when the call's `port_scan` coverage attempt with that evidence is `ok` or
+     `empty` (every port completed a dial; the list length is the one `N` of the `scanned=x/N` lines). Each completed dial takes one token of the per-address bucket (`asm/limiter.go`: rate
      `rps_per_host` r, burst b = max(1, ceil(r))), so a scan that completed y dials dialled for at least
      D = (y − 2b) / r seconds (2b allows one reset of the run's limiter). Two scans whose intervals [E − D, E] intersect
      dialled at the same time. In serial mode the next scan starts only after the previous one returned, so
      E_j − E_i ≥ D_j and no pair can qualify, however the lines are logged (self-test
      `negative_serial_logged_same_second`). Only a hash of the call id, two instants and a count leave the database.
+   - Limits: only scans with at least one open port have an exact end; a pipeline scan whose coverage is not `ok`
+     or `empty` (FILTERED, cut) has no exact count and is left out; the QUA host's clock must not be stepped backwards
+     during the night (a step back could fake an intersection).
    - PASS: at least one such pair.
    - FAIL: `parallel_scans` is 1 (from `asm_get_context`) or `ARTEX_ASM_PARALLEL_SCANS=1`: the scans ran serially.
    - INCONCLUSIVE: otherwise: no scan with open ports and an exact end, `rps_per_host` unknown, end times that do not

@@ -165,6 +165,11 @@ CASES = {
                                         "meta.json": json.dumps(dict(json.loads(base()["meta.json"]), accepted_digests=[PINNED, PLATFORM]))},
                                        [], exp("PASS")),
     "digest_platform_image_not_accepted": ({"image-after.txt": f"ghcr.io/mkilijanek/artex@{PLATFORM}\n"}, [], exp("FAIL")),
+    # scans of the deterministic pipeline: no tool_result, the count comes from an ok coverage attempt (FULL = the
+    # run's port list, the one denominator of the scanned=x/N lines)
+    "pipeline_full_scans": ({"scan-ends.txt": scan_ends([400.25, 410.5, 420.75], scanned="FULL")}, [], exp("PASS")),
+    "pipeline_full_without_port_list": ({"scan-ends.txt": scan_ends([400.25, 410.5, 420.75], scanned="FULL")},
+                                        ["artifacts/actions.log"], exp("INCONCLUSIVE", c1="INCONCLUSIVE", c2="INCONCLUSIVE")),
     "scope_changed": ({"schedule-check.txt": "scope=changed\nschedule=same\n"}, [], exp("FAIL")),
 }
 
