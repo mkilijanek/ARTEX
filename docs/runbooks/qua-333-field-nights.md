@@ -1,7 +1,8 @@
 # Runbook: #333 AC13, three QUA field nights on v0.8.9m
 
-Status: prepared 2026-12-26, **not run**. Nobody starts this until the owner confirms the QUA host, the window and
-the authorized scope. Coding agents never start field runs.
+Status: prepared 2026-12-26; the three nights were approved by the owner on 2026-12-29 (below). **Not run.** Nobody
+starts a night until the owner confirms the QUA host is available. Coding agents never start field runs: the owner
+runs every night, and the scripts in `scripts/qua/` only check and collect.
 
 ## Decisions this runbook follows
 
@@ -11,6 +12,46 @@ the authorized scope. Coding agents never start field runs.
 | If night 1 has not started by **2026-12-29**, the #340 scope decision is taken on 2026-12-29. | Owner, #333, 2026-12-26 |
 | QUA evidence and synthetic CI evidence are kept separate. A night that did not complete is reported as such, never as a pass. | #559 Gate 0 |
 | A night passes only if all four AC13 checks hold. | #333, AC13 checklist (2026-12-25) |
+| The three nights are **29/30.12, 30/31.12 and 31.12/01.01**, on the conditions quoted below. | Owner, #333, 2026-12-29 |
+
+Owner decision of 2026-12-29 (#333), quoted verbatim:
+
+> Approved: three full nights following runbook #713, on 29/30.12, 30/31.12 and 31.12/01.01.
+>
+> **Conditions**
+> - The existing QUA host, once the owner has confirmed it is available.
+> - v0.8.9m, with the same image digest on all three nights.
+> - Only the already-authorised QUA scope, with the existing exclusions and limits.
+> - The full windows of the existing schedule.
+> - Isolation enforced.
+> - A backup before the first night.
+> - No configuration changes between nights.
+> - No interruption of active tasks or of the #426 measurements.
+>
+> **AC13 evidence per night**
+> 1. Scan times confirmed to overlap.
+> 2. Throughput meets the AC13 threshold.
+> 3. Zero `counters: context deadline exceeded` errors.
+> 4. The interrupted counter matches the stored results.
+>
+> Results are posted here without environment or target data.
+>
+> **Who does what.** The coordinator prepares the preflight and the evidence collection (scripts in #713). The owner
+> runs the actual nights, as the runbook says. A night counts only once the run has actually finished and all four
+> checks are PASS. NOT_RUN or missing data is not PASS.
+
+How the scripts enforce the conditions:
+
+| Condition | Where |
+|---|---|
+| Existing QUA host, owner confirmed | Owner, before step 1 of the checklist. The scripts do not choose or contact a host. |
+| v0.8.9m, same digest all nights | `preflight-333.sh` (running image vs the pinned digest, every service's image vs night 1); `collect-333.sh` (image after the night, container not restarted during the run) |
+| Authorised scope, exclusions and limits | `preflight-333.sh` and `collect-333.sh`: the hash of the scope and of the schedule (window, limits, cron, prompt length, inventory size) equals night 1's. The scope itself is never exported. |
+| Full windows of the schedule | `collect-333.sh` takes only a run that started inside tonight's window and is not an admin run-now (`out_of_window`). Nobody starts a run by hand. |
+| Isolation enforced | `preflight-333.sh`: `/api/stats` `tool_isolation.status` must be `enforced` (`degraded` fails) |
+| Backup before night 1 | `preflight-333.sh --night 1`: a valid gzip pg_dump, taken less than 24 h before and not after the window start; its sha256 is kept |
+| No configuration change between nights | `preflight-333.sh`: fingerprint of the compose files, `.env` and the artex container environment (values hashed per key) equals night 1's |
+| No interruption of tasks or #426 | `preflight-333.sh` warns (never stops anything) on an active task, a queued or running run, the host being a320 or a running `c1-426-*` / `cap426-*` container |
 
 **Only field runs on the QUA host count.** CI jobs, GitHub-hosted runners, synthetic or replayed runs, local test
 runs and runs on any other host never substitute for a night, whatever their result.
@@ -33,10 +74,9 @@ hold). `partial` alone is neither a pass nor a failure.
 
 - Release v0.8.9m: https://github.com/mkilijanek/ARTEX/releases/tag/v0.8.9m. Tag commit
   `5f515ca41af5c6020ef0a7cb663b8b66b3e56e95`.
-- Image: `ghcr.io/mkilijanek/artex:v0.8.9m`, **pinned by digest** for all three nights. Record the digest once:
-  ```sh
-  docker buildx imagetools inspect ghcr.io/mkilijanek/artex:v0.8.9m | grep -m1 Digest
-  ```
+- Image: `ghcr.io/mkilijanek/artex:v0.8.9m`, **pinned by digest** for all three nights. The release notes publish
+  `sha256:9f061db61601b4cef713c27e59f0e592dcee7f26cde358440336a4f6fb37ff1f`; both scripts use it by default
+  (`--pinned` overrides). If the host already runs another digest of v0.8.9m, stop and ask the owner: do not repull.
   All three nights must run the same digest. A digest change restarts the count.
 
 ## Prerequisites (owner)
@@ -46,11 +86,12 @@ hold). `partial` alone is neither a pass nor a failure.
    `COMPOSE_FILE=docker-compose.yml:docker-compose.digest.yml`.
 2. The **authorized scope**: the ASM schedule with its targets, exclusions and window. Its targets, domains and
    addresses never go into GitHub.
-3. Tool isolation reads `enforced`:
+3. Tool isolation reads `enforced`. The preflight checks it through `/api/stats` (`tool_isolation.status`, the
+   value the UI banner shows); the start-up log line is printed as a secondary signal only:
    ```sh
    docker compose logs artex | grep "\[isolation\] status="
    ```
-4. A backup before the first night, if this is an existing installation. The database runs inside the compose stack.
+4. A backup before the first night (owner condition), taken less than 24 h before the night-1 window. The database runs inside the compose stack.
    The password goes to the container as an environment variable named on the command line, never as a value on it:
    ```sh
    umask 077
@@ -63,9 +104,29 @@ hold). `partial` alone is neither a pass nor a failure.
    - `ARTEX_ASM_PARALLEL_SCANS` and `ARTEX_ASM_FILTERED_PROBE` (unset means the default);
    - the schedule's `limits` (`rps_global`, `rps_per_host`, `max_conns_per_host`).
 
-   Changing any of them restarts the count.
+   Changing any of them restarts the count. The preflight fingerprints them with the rest of `.env`, the compose
+   files and the container environment, so any change between nights is a FAIL.
+6. Nothing of #426 runs on the host during a night, and no active task is interrupted. The preflight warns; it never
+   stops anything.
 
-## Per night: commands
+## Scripts
+
+All three are in `scripts/qua/` and run on the QUA host, in the deployment directory (the one with `.env` and the
+compose files), from a checkout or a copy of this branch. They need `docker` (compose v2), `jq`, `curl`, `unzip`,
+`gzip`, `sha256sum` and `python3` (standard library only, run as `python3 -I`).
+
+| Script | When | What it does | Writes |
+|---|---|---|---|
+| `preflight-333.sh` | before each night's window | read-only checks, PASS / FAIL / WARN per item, exit 1 on any FAIL | `qua-333-state/` (0700): the night-1 baseline (hashes only) and one report per run |
+| `collect-333.sh` | the morning after each night | gathers the evidence of tonight's run (GET API, compose logs, artifacts, SELECT on the run's conversation) and computes the four checks | `qua-night-N/` (0700): the private evidence, `ac13.json`, `summary-333.md` |
+| `selftest-333.sh` | any time, anywhere | runs the evaluation on synthetic fixtures (`testdata/gen_fixtures.py`); no Docker, database or network | a temporary directory, removed |
+
+Neither script starts or stops a run, a task or a container, changes configuration or contacts a scan target. The
+evidence directory and the state directory stay on the QUA host. Only `summary-333.md` is posted, after the owner has
+read it; the evaluation refuses to write it if it would contain an address, a domain, a `host=` field, a path or a
+token.
+
+## Per night: checklist
 
 Use the same shell on the QUA host. Use a token from an **admin** login, and never paste the token anywhere. No
 secret goes on a command line: the password is read from the terminal, the token reaches `curl` through a mode-0600
@@ -74,96 +135,87 @@ header file (`-H @file`), and the database password through the environment.
 ```sh
 umask 077
 N=1                                   # night number 1..3
-E=qua-night-$N; mkdir -p $E
-PINNED=sha256:...                     # the digest recorded once under "Candidate"
+SID=<schedule id>
+WS="<RFC3339 start>"                  # tonight's window start and end, from the schedule (RFC3339 with offset)
+WE="<RFC3339 end>"
 read -rsp 'admin password: ' PW; echo
 TOKEN=$(curl -fsS -X POST http://127.0.0.1:8787/api/auth/login -H 'Content-Type: application/json' \
   --data-binary @- <<<"{\"username\":\"admin\",\"password\":\"$PW\"}" | jq -r .token); unset PW
-printf 'Authorization: Bearer %s\n' "$TOKEN" > $E/.auth; unset TOKEN     # printf is a shell builtin: no argv
-A=(-fsS -H @$E/.auth)
-SID=<schedule id>
-# before the window
-( date -u; docker compose ps; docker compose images; uptime; free -g ) > $E/env-before.txt
-# prove the image of the running artex container: its repo digest must be the pinned one
-IMG=$(docker inspect --format '{{.Image}}' "$(docker compose ps -q artex)")
-docker image inspect --format '{{join .RepoDigests "\n"}}' "$IMG" | tee $E/image-digest-before.txt
-grep -q "@$PINNED\$" $E/image-digest-before.txt && echo 'digest ok' || echo 'DIGEST MISMATCH: the series restarts'
-curl "${A[@]}" http://127.0.0.1:8787/api/asm/schedules/$SID | jq '{window_start,window_end,timezone,limits,retention_runs,enabled}' > $E/schedule.json   # scope deliberately not exported
-docker compose exec artex env | grep -E '^ARTEX_ASM_(PARALLEL_SCANS|FILTERED_PROBE)=' > $E/asm-env.txt || true
-# after the window has closed and the run has finished
-curl "${A[@]}" http://127.0.0.1:8787/api/asm/schedules/$SID/runs | jq 'max_by(.id)' > $E/run.json   # newest run; check its start lies in tonight's window
-RID=$(jq -r .id $E/run.json)
-curl "${A[@]}" http://127.0.0.1:8787/api/asm/runs/$RID > $E/run-full.json   # {"run": {...}, "artifacts": [...]}
-jq '.run | {id, status, stop_reason, started_at, finished_at, conversation_id, counters}' $E/run-full.json > $E/run-summary.json
-curl "${A[@]}" -o $E/artifacts.zip http://127.0.0.1:8787/api/asm/runs/$RID/artifacts.zip
-unzip -o -q $E/artifacts.zip -d $E/artifacts
-docker compose logs --since <window start, RFC3339> --until <run end + 15 min> artex > $E/server.log
-# the image after the run: the same digest must have run the whole night
-IMG=$(docker inspect --format '{{.Image}}' "$(docker compose ps -q artex)")
-docker image inspect --format '{{join .RepoDigests "\n"}}' "$IMG" > $E/image-digest-after.txt
-docker compose ps --format '{{.Name}} {{.Status}}' artex >> $E/image-digest-after.txt   # a restart during the night shows here
-grep -q "@$PINNED\$" $E/image-digest-after.txt && echo 'digest ok' || echo 'DIGEST MISMATCH: the series restarts'
-# check 4, second number: interrupted tool results in the run's conversation (see "The four AC13 checks")
-CID=$(jq -r '.run.conversation_id // empty' $E/run-full.json)
-set -a; . ./.env; set +a
-[ -n "$CID" ] && PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres \
-  psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v cid="$CID" > $E/interrupted-results.txt <<'SQL'
-SELECT tool, count(*) AS interrupted_results
-  FROM conversation_activities
- WHERE conversation_id = :cid AND kind = 'tool_result' AND is_error
-   AND detail = 'tool execution interrupted'
- GROUP BY ROLLUP (tool) ORDER BY tool NULLS LAST;
-SQL
-sha256sum $E/artifacts.zip $E/server.log $E/run-full.json $E/image-digest-*.txt $E/interrupted-results.txt > $E/SHA256SUMS
-rm -f $E/.auth
+mkdir -p qua-333-state && printf 'Authorization: Bearer %s\n' "$TOKEN" > qua-333-state/.auth; unset TOKEN
 ```
+
+1. **Owner:** confirm the host is available and nothing of #426 runs on it tonight.
+2. **Night 1 only, before the window:** take the backup (prerequisite 4), then
+   `scripts/qua/preflight-333.sh --night 1 --schedule $SID --auth qua-333-state/.auth --window-start $WS --backup qua-pre-night1-<stamp>.sql.gz`.
+   Nights 2 and 3: `scripts/qua/preflight-333.sh --night $N --schedule $SID --auth qua-333-state/.auth`.
+3. **Any FAIL:** do not let the night count. Fix nothing on the fly (a change of image, configuration or schedule
+   restarts the series); post the failing item names on #333 and ask the owner. A WARN needs the owner's look, not a
+   change.
+4. **Owner:** the scheduled run starts by itself in the window. Do not start it by hand, do not stop it, do not
+   touch the stack during the night.
+5. **The morning after** (the schedule keeps `actions.log` only for its last `actions_log_runs` runs, 3 by default):
+   `scripts/qua/collect-333.sh --night $N --schedule $SID --auth qua-333-state/.auth --window-start $WS --window-end $WE`.
+   If the run is still `queued` or `running`, the result is NOT_RUN for now: collect again after it ends.
+6. **Read** `qua-night-$N/summary-333.md`, then post it on #333 as that night's comment. Keep `qua-night-$N/` on
+   the host.
+7. `rm -f qua-333-state/.auth`.
 
 ## The four AC13 checks
 
-Each is computed from the files above. The method is part of the evidence.
+`collect-333.sh` computes them in `scripts/qua/ac13.py`; the method is part of the evidence and is printed in the
+summary. Code facts are from the v0.8.9m tag `5f515ca4`.
 
-1. **Overlap.** Show `tool=asm_port_scan` lines in `artifacts/actions.log` that overlap in time. An `actions.log` line
-   is `<RFC3339 end time> tool=<name> <outcome>`. Use the duration the outcome reports to derive each scan's start. If
-   the outcome carries no duration, report "overlap not determinable from actions.log". Then give `parallel_scans` (from
-   `asm_get_context` in the run's conversation) and the throughput. Do not infer overlap from throughput alone: a
-   night whose overlap is not determinable gets **INCONCLUSIVE** for check 1, not PASS.
-2. **Throughput.**
-   ```sh
-   grep -c 'tool=asm_port_scan' $E/artifacts/actions.log
+1. **Overlap.** An `actions.log` line is `<RFC3339 time, whole seconds> tool=<name> <outcome> <detail>`, written when
+   the call is logged after it returned (`server/asm_agent.go`, `asmLog`). The line carries **no start time and no
+   duration**, so overlap is shown from end times: a scan that ended `ok ... stopped=FILTERED` had each of its first
+   K probes time out, so it dialled for at least one connect timeout T (3 s, `asmConnectTimeout`; the run's own value
+   comes from `port_scan.connect_timeout_seconds` of `asm_get_context`). Two such lines with the **same second**
+   ended less than 1 s apart; the later scan therefore started before the earlier one's last dial ended, provided the
+   writes between a scan's last dial and its log line take under 1 s (local database writes). Such a pair is proof of
+   overlap; k lines in one second are k scans at once.
+   - PASS: at least one such pair.
+   - FAIL: `parallel_scans` is 1 (from `asm_get_context`) or `ARTEX_ASM_PARALLEL_SCANS=1`: the scans ran serially.
+   - INCONCLUSIVE: otherwise (for example parallel scans configured but no FILTERED scans ending in the same second),
+     or when the end times show overlap but the run reports serial scans.
+   The summary shows up to six lines of the largest group, with hosts as H1..Hn and times relative to the run start.
+2. **Throughput.** Scans divided by the minutes between the first and the last port-scan line. The verdict counts
+   **executed scans**: `tool=asm_port_scan` lines with `scanned=x/y` (complete, FILTERED and cut scans). The raw
+   `grep -c 'tool=asm_port_scan'`, which also counts refusals and calls that never started, is reported beside it.
+   Target: **≥ 5 × 121 / 386 min × 60 = 94.04 scans per hour**. Fewer than two scans, or no elapsed time: INCONCLUSIVE.
+3. **Server log.** `docker compose logs --timestamps` of `artex` from the window start to 15 min after the run's end.
+   `counters: context deadline exceeded` must be **0**; any line is FAIL. The count for `run=<id>` and the number of
+   `late tool result after` lines are reported. Zero only counts if the retained log provably covers the run: its
+   oldest line is older than the run's start (Docker drops the oldest lines first, and a recreated container loses
+   all of them). Otherwise INCONCLUSIVE.
+4. **Interrupted accounting.** The run's `counters.interrupted` (absent means 0) must equal the number of
+   interrupted `tool_result` activities in the run's conversation:
+   ```sql
+   SELECT count(*) FROM conversation_activities
+    WHERE conversation_id = :cid AND kind = 'tool_result' AND is_error AND detail = 'tool execution interrupted';
    ```
-   Divide by the minutes between the first and last port-scan line. Count every scan, including those that ended
-   `stopped=FILTERED`. Target: **≥ 5 × 121 / 386 min ≈ 94 scans per hour**.
-3. **Server log.** Both counts must be reported; the first must be **0**:
-   ```sh
-   grep -c 'counters: context deadline exceeded' $E/server.log
-   grep -c 'late tool result after' $E/server.log
-   ```
-4. **Interrupted accounting.** The `interrupted` counter must equal the number of interrupted `tool_result`
-   activities in the run's conversation. Give both numbers.
-   - First number: `jq '.run.counters.interrupted // 0' $E/run-full.json`.
-   - Second number: the total row (empty `tool`) of `$E/interrupted-results.txt`. When the tool context ends, the
-     agent harness answers every call that had not returned with a synthetic `tool_result` with `is_error` and the
-     text `tool execution interrupted` (Norma `harness/streaming.go`), and ARTEX stores each one in
-     `conversation_activities` (`kind = 'tool_result'`, `is_error`, `detail` = that text; `agent/capture.go`). The
-     query counts exactly those rows of the run's conversation (`conversation_id` from `run-full.json`), per tool and
-     in total. Checked against the v0.8.9m schema (`db/schema.sql`, `conversation_activities`) on a throwaway
-     database with synthetic rows; it has not run on a QUA database.
-   - If `conversation_id` is null or the query fails, check 4 is **INCONCLUSIVE**.
-   - Cross-check only, not the second number: `grep -c ' interrupted ' $E/artifacts/actions.log`.
+   When the tool context ends, the agent harness answers every call that had not returned with a synthetic
+   `tool_result` with `is_error` and the text `tool execution interrupted` (Norma `harness/streaming.go`), and ARTEX
+   stores each one in `conversation_activities` (`agent/capture.go`). Checked against the v0.8.9m schema on a
+   throwaway database with synthetic rows; it has not run on a QUA database. If `conversation_id` is null or the query
+   fails: INCONCLUSIVE. Cross-check, not the second number: the `interrupted` lines of `actions.log`.
+
+**The night's verdict** is PASS only when all four checks are PASS and none of these conditions is violated or
+unknown: the image after the night carries the pinned digest; the artex container was not started after the run
+began; this night's preflight passed; the schedule and scope hashes equal night 1's. A violated condition makes the
+night FAIL (the series restarts); an unknown one makes it INCONCLUSIVE. Missing data is never PASS.
 
 ## What gets posted on #333: one comment per night
 
-Use the per-night checklist in #333 (comment of 2026-12-25 19:21). It needs:
-- the night number, the run id, the image digest, the window, and the actual start and end;
-- the settings;
-- the four checks with their numbers;
-- the end status (`complete`, or `partial` with its reason);
-- the interrupted and never-started counts;
-- whether the baseline is consistent;
-- the sha256 of the evidence files.
+`summary-333.md` covers the per-night checklist of #333 (comment of 2026-12-25 19:21): the night, the run id, the
+image digest, the window and the actual start and end, the settings, the four checks with their numbers, the end
+status and stop reason, the counters (`interrupted`, `interrupted_not_started`, `filtered_hosts`, `active_probes`,
+`tool_calls`), the `summary.md` lines, whether the ledger settled (`not_started` lines = `interrupted_not_started`),
+whether a complete baseline exists, the conditions and the sha256 of the evidence files.
 
-Redact target names, domains and addresses. Counts, timestamps and run ids are enough. The raw evidence directory
-stays on the QUA host, or with the owner.
+It carries no target name, domain, address, host name, path or token: counts, durations, timestamps, run ids, image
+digests, the code SHA and a hash of the scope. The raw evidence directory stays on the QUA host, or with the owner.
+Not in the summary, to add by hand if the night did not end `complete`: the number of hosts scanned out of the total
+in scope (mode C's `n`).
 
 ## Failure handling
 
@@ -174,19 +226,19 @@ stays on the QUA host, or with the owner.
   and #340.
 - **A check cannot be determined:** INCONCLUSIVE, with the reason. The night does not pass. The owner decides whether
   it counts toward the series.
-- **Any check fails** (overlap absent, throughput under 94/h, a non-zero `context deadline exceeded`, or a counter
+- **Any check fails** (overlap absent, throughput under 94.04/h, a non-zero `context deadline exceeded`, or a counter
   mismatch): record it as FAIL with the numbers. Do not re-run the same night and do not change settings mid-series.
   The owner decides whether the series continues.
-- **Image or settings changed** (`DIGEST MISMATCH`, a different `asm-env.txt` or `schedule.json` `limits`): the
-  series restarts at night 1.
+- **Image, configuration, schedule or scope changed** (a FAIL of `digest-series`, `config` or `schedule` in the
+  preflight, or a violated condition in the summary): the series restarts at night 1 (`preflight-333.sh --night 1
+  --new-series`).
 
 ## Cleanup
 
-- Delete `$E/artifacts.zip` copies outside the QUA host once their sha256 is posted.
-- The script deletes the header file `$E/.auth` and keeps the token in a shell variable only until it is written there
-  (`curl -H @file` needs curl 7.55 or later). If a night is aborted, delete
-  `$E/.auth` by hand. Nothing else is created on the host. The backup from prerequisite 4 is kept until
-  the owner releases it.
+- Delete `qua-333-state/.auth` after each collection, and by hand if a night is aborted.
+- Delete copies of `artifacts.zip` outside the QUA host once their sha256 is posted.
+- Keep `qua-333-state/` until night 3 is posted: nights 2 and 3 compare with its baseline. Keep the backup from
+  prerequisite 4 until the owner releases it. Nothing else is created on the host.
 
 ## After night 3
 

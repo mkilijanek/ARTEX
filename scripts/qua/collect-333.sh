@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# Evidence collection for one #333 AC13 QUA field night (runbook docs/runbooks/qua-333-field-nights.md).
+#
+# Run on the QUA host, in the deployment directory, after the night's window has closed and the run has finished
+# (the morning after: the schedule keeps actions.log only for its last actions_log_runs runs, 3 by default).
+#
+# Read-only towards ARTEX: it reads the local API (GET only), the compose logs, the run's artifacts and, with SELECT
+# only, the run's conversation in the database. It never starts or stops a run, never changes configuration and never
+# contacts a scan target. It writes only the evidence directory (mode 0700).
+#
+# Usage:
+#   scripts/qua/collect-333.sh --night N --schedule SID --auth FILE \
+#       --window-start "<RFC3339 start>" --window-end "<RFC3339 end>"
+# Options:
+#   --night N            1, 2 or 3.
+#   --schedule SID       the ASM schedule id.
+#   --auth FILE          mode-0600 file with one line "Authorization: Bearer <admin token>".
+#   --window-start/end   tonight's window (RFC3339 with offset). The run must have started inside it.
+#   --pinned DIGEST      the pinned artex digest (default: v0.8.9m from the release notes).
+#   --state DIR          the preflight state directory (default ./qua-333-state).
+#   --out DIR            evidence directory (default ./qua-night-N).
+#   --api URL            ARTEX base URL (default http://127.0.0.1:8787).
+#
+# Output: the private evidence directory, with ac13.json (full result) and summary-333.md (sanitised: no hostnames,
+# addresses, domains, targets, tokens or paths) to post on #333. Exit 0 when the summary was written.
+set -uo pipefail
+umask 077
+
+PUBLISHED_ARTEX_DIGEST=sha256:9f061db61601b4cef713c27e59f0e592dcee7f26cde358440336a4f6fb37ff1f
+HERE=$(cd "$(dirname "$0")" && pwd)
+NIGHT="" SID="" AUTH="" WS="" WE="" PINNED="$PUBLISHED_ARTEX_DIGEST" STATE="./qua-333-state" OUT="" API="http://127.0.0.1:8787"
+usage() { sed -n '2,27p' "$0" >&2; exit 2; }
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--night) NIGHT="${2:-}"; shift 2 ;;
+	--schedule) SID="${2:-}"; shift 2 ;;
+	--auth) AUTH="${2:-}"; shift 2 ;;
+	--window-start) WS="${2:-}"; shift 2 ;;
+	--window-end) WE="${2:-}"; shift 2 ;;
+	--pinned) PINNED="${2:-}"; shift 2 ;;
+	--state) STATE="${2:-}"; shift 2 ;;
+	--out) OUT="${2:-}"; shift 2 ;;
+	--api) API="${2:-}"; shift 2 ;;
+	-h | --help) usage ;;
+	*) echo "unknown option: $1" >&2; usage ;;
+	esac
+done
+case "$NIGHT" in 1 | 2 | 3) ;; *) echo "--night must be 1, 2 or 3" >&2; usage ;; esac
+[[ "$SID" =~ ^[0-9]+$ ]] || { echo "--schedule must be a schedule id" >&2; usage; }
+[[ "$PINNED" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "--pinned must be sha256:<64 hex>" >&2; usage; }
+[ -r "$AUTH" ] || { echo "--auth must name a readable header file" >&2; usage; }
+if ! date -d "$WS" +%s >/dev/null 2>&1 || ! date -d "$WE" +%s >/dev/null 2>&1; then echo "--window-start/--window-end must be dates" >&2; usage; fi
+for t in docker jq curl unzip sha256sum python3; do command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 2; }; done
+
+E="${OUT:-qua-night-$NIGHT}"
+mkdir -p "$E" && chmod 700 "$E"
+A=(-fsS --max-time 60 -H @"$AUTH")
+note() { printf '%s\n' "$*" >&2; }
+
+# ---- the run of tonight's window ---------------------------------------------------------------------------------------
+curl "${A[@]}" "$API/api/asm/schedules/$SID/runs" > "$E/runs.json" || { note "cannot list the runs of schedule $SID"; exit 1; }
+SEL=$(python3 -I "$HERE/ac13.py" select-run "$E/runs.json" --schedule "$SID" --window-start "$WS" --window-end "$WE") || exit 1
+RID="" REASON=""
+case "$SEL" in NONE*) REASON="${SEL#NONE }" ;; *) RID="$SEL" ;; esac
+[[ -z "$RID" || "$RID" =~ ^[0-9]+$ ]] || { note "unexpected run id"; exit 1; }
+
+# ---- schedule and scope compared with night 1 (hashes only) ------------------------------------------------------------
+SCOPE_HASH=""
+if curl "${A[@]}" "$API/api/asm/schedules/$SID" > "$E/.schedule.json"; then
+	SCOPE_HASH=$(jq -cS '.scope' "$E/.schedule.json" | sha256sum | cut -c1-64)
+	SCHED_HASH=$(jq -cS 'del(.last_slot) | .scope = "<hashed>" | .prompt = (.prompt | length)' "$E/.schedule.json" | sha256sum | cut -c1-64)
+	jq -cS '{enabled, cron, timezone, window_start, window_end, limits, retention_runs, actions_log_runs, inventory_size}' "$E/.schedule.json" > "$E/schedule-settings.json"
+	rm -f "$E/.schedule.json"
+	B="$STATE/baseline"
+	{
+		if [ -f "$B/scope.sha256" ]; then [ "$SCOPE_HASH" = "$(cat "$B/scope.sha256")" ] && echo scope=same || echo scope=changed; else echo scope=unknown; fi
+		if [ -f "$B/schedule.sha256" ]; then [ "$SCHED_HASH" = "$(cat "$B/schedule.sha256")" ] && echo schedule=same || echo schedule=changed; else echo schedule=unknown; fi
+	} > "$E/schedule-check.txt"
+else
+	printf 'scope=unknown\nschedule=unknown\n' > "$E/schedule-check.txt"
+fi
+# this night's preflight report (the newest one)
+PF=$(find "$STATE" -maxdepth 1 -name "preflight-night$NIGHT-*.txt" 2>/dev/null | sort | tail -n1)
+[ -n "$PF" ] && cp "$PF" "$E/preflight.txt"
+
+# ---- the image and container after the night ---------------------------------------------------------------------------
+CID=$(docker compose ps -q artex 2>/dev/null | head -n1)
+if [ -n "$CID" ]; then
+	IMG=$(docker inspect --format '{{.Image}}' "$CID")
+	docker image inspect --format '{{join .RepoDigests "\n"}}' "$IMG" > "$E/image-after.txt"
+	docker inspect --format '{{.State.StartedAt}}' "$CID" > "$E/container-started.txt"
+	docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$CID" | grep -E '^ARTEX_ASM_(PARALLEL_SCANS|FILTERED_PROBE)=' > "$E/asm-env.txt" || true
+fi
+
+COLLECTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+if [ -n "$RID" ]; then
+	curl "${A[@]}" "$API/api/asm/runs/$RID" > "$E/run-full.json" || note "cannot read run $RID"
+	if ! { curl "${A[@]}" -o "$E/artifacts.zip" "$API/api/asm/runs/$RID/artifacts.zip" && unzip -o -q "$E/artifacts.zip" -d "$E/artifacts"; }; then
+		note "cannot fetch the artifacts of run $RID: checks 1 and 2 will be INCONCLUSIVE"
+	fi
+	FIN=$(jq -r '.run.finished_at // empty' "$E/run-full.json" 2>/dev/null)
+	UNTIL="$COLLECTED"
+	if [ -n "$FIN" ] && FS=$(date -d "$FIN" +%s 2>/dev/null); then UNTIL=$(date -u -d "@$((FS + 900))" +%Y-%m-%dT%H:%M:%SZ); fi
+	if [ -n "$CID" ]; then
+		docker compose logs --timestamps --no-color --no-log-prefix --since "$(date -u -d "$WS" +%Y-%m-%dT%H:%M:%SZ)" --until "$UNTIL" artex > "$E/server.log" 2>/dev/null ||
+			rm -f "$E/server.log"
+		# the oldest retained line: the log covers the run only if it reaches back before the run started
+		docker compose logs --timestamps --no-color --no-log-prefix artex 2>/dev/null | head -n1 | cut -d' ' -f1 > "$E/server-log-earliest.txt"
+	fi
+	CONV=$(jq -r '.run.conversation_id // empty' "$E/run-full.json" 2>/dev/null)
+	if [[ "$CONV" =~ ^[0-9]+$ ]]; then
+		# Database password through the environment, never on a command line. SELECT only.
+		(
+			set -a
+			# shellcheck disable=SC1091 # the deployment's .env, as in the runbook
+			. ./.env
+			set +a
+			PSQL=(docker compose exec -T -e PGPASSWORD postgres psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v cid="$CONV")
+			export PGPASSWORD="$POSTGRES_PASSWORD"
+			"${PSQL[@]}" > "$E/interrupted-results.txt" <<-'SQL'
+				SELECT tool, count(*) AS interrupted_results
+				  FROM conversation_activities
+				 WHERE conversation_id = :cid AND kind = 'tool_result' AND is_error
+				   AND detail = 'tool execution interrupted'
+				 GROUP BY ROLLUP (tool) ORDER BY tool NULLS LAST;
+			SQL
+			"${PSQL[@]}" -At > "$E/interrupted-total.txt" <<-'SQL'
+				SELECT count(*) FROM conversation_activities
+				 WHERE conversation_id = :cid AND kind = 'tool_result' AND is_error
+				   AND detail = 'tool execution interrupted';
+			SQL
+			# only two numbers of the port_scan block of asm_get_context; nothing else of its answer leaves the database
+			"${PSQL[@]}" -At > "$E/context-hints.txt" <<-'SQL'
+				SELECT coalesce(substring(detail from '"parallel_scans":([0-9]+)'), ''),
+				       coalesce(substring(detail from '"connect_timeout_seconds":([0-9.]+)'), '')
+				  FROM conversation_activities
+				 WHERE conversation_id = :cid AND kind = 'tool_result' AND tool = 'asm_get_context' AND NOT is_error;
+			SQL
+		) || { note "the database queries failed: check 4 will be INCONCLUSIVE"; rm -f "$E/interrupted-total.txt"; }
+	fi
+fi
+
+jq -n --argjson night "$NIGHT" --arg rid "$RID" --arg reason "$REASON" --arg ws "$WS" --arg we "$WE" --arg pinned "$PINNED" \
+	--arg collected "$COLLECTED" --arg scope "$SCOPE_HASH" \
+	'{night: $night, rid: (if $rid == "" then null else ($rid | tonumber) end), select_reason: $reason, window_start: $ws,
+	  window_end: $we, pinned: $pinned, collected_at: $collected, scope_hash: $scope}' > "$E/meta.json"
+
+# shellcheck disable=SC2094 # find excludes the file being written
+(cd "$E" && find . -type f ! -name SHA256SUMS ! -name .sums.tmp ! -name 'summary-333.md' ! -name ac13.json -print0 | sort -z | xargs -0 sha256sum > .sums.tmp && mv .sums.tmp SHA256SUMS)
+python3 -I "$HERE/ac13.py" analyze "$E" || exit 1
+note "private evidence: $E (stays on this host); post $E/summary-333.md on #333 after reading it"
