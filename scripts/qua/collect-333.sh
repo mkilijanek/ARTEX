@@ -18,7 +18,7 @@
 #   --night N            1, 2 or 3.
 #   --schedule SID       the ASM schedule id.
 #   --auth FILE          mode-0600 file with one line "Authorization: Bearer <admin token>".
-#   --window-start/end   tonight's window (RFC3339 with offset): the schedule's window occurrence of the night.
+#   --window-start/end   tonight's window (RFC3339 with offset): the schedule's occurrence, as the preflight prints it.
 #   --pinned DIGEST      the pinned artex digest (default: v0.8.9m from the release notes).
 #   --state DIR          the preflight state directory (default ./qua-333-state).
 #   --out DIR            evidence directory (default ./qua-night-N).

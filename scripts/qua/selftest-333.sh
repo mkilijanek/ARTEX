@@ -97,5 +97,62 @@ asns_with_frozen_prefixes|PASS|{"id":7,"scope":{"owned_cidrs":[],"owned_asns":["
 asns_froze_nothing|WARN|{"id":7,"scope":{"owned_cidrs":[],"owned_asns":["AS64496"]}}|[{"id":5,"schedule_id":7,"owned_prefixes":[]}]
 CASES
 
+# window dates (v0.8.9m asm/window.go and asm/cron.go, local times through Go's time.Date): which night a window and a
+# slot belong to. want = FAIL/WARN counts; the pattern must appear in the output (UTC instants).
+W='"roe_id":"RoE-1","roe_approver":"owner","roe_valid_until":"2027-12-31T23:59:00Z","enabled":true,"timezone":"Europe/Warsaw"'
+while IFS='|' read -r name nights want pat sched; do
+	printf '{%s,%s}\n' "$W" "$sched" > "$T/sched.json"
+	out=$(python3 -I "$HERE/preflight_checks.py" schedule-nights "$T/sched.json" "$nights")
+	got="$(grep -c '^FAIL' <<<"$out")/$(grep -c '^WARN' <<<"$out")"
+	if [ "$got" = "$want" ] && grep -qF -- "$pat" <<<"$out"; then ok "window-dates $name"; else bad "window-dates $name" "got $got, want $want and '$pat': $(head -c 300 <<<"$out")"; fi
+done <<'CASES'
+slot_just_before_midnight|2026-12-29|0/1|(2026-12-29T21:00:00Z to 2026-12-30T03:26:00Z); use these as --window-start/--window-end: 1 slot(s), first 2026-12-29T22:59:00Z|"window_start":"22:00","window_end":"04:26","cron":"59 23 * * *"
+slot_just_after_midnight|2026-12-29|0/1|1 slot(s), first 2026-12-29T23:01:00Z|"window_start":"22:00","window_end":"04:26","cron":"1 0 * * *"
+window_end_next_day_morning_start|2026-12-29|0/0|(2026-12-29T09:00:00Z to 2026-12-30T04:00:00Z)|"window_start":"10:00","window_end":"05:00","cron":"0 10 * * *"
+window_23_to_0830|2026-12-29|0/0|(2026-12-29T22:00:00Z to 2026-12-30T07:30:00Z)|"window_start":"23:00","window_end":"08:30","cron":"0 1 * * *"
+new_year_slot_only_jan_1|2026-12-29,2026-12-30,2026-12-31|2/0|night 2026-12-31: window 2027-01-01T00:00:00+01:00 to|"window_start":"00:00","window_end":"06:00","cron":"0 0 1 1 *"
+new_year_night_3|2026-12-31|0/0|(2026-12-31T21:00:00Z to 2027-01-01T03:26:00Z); use these as --window-start/--window-end: 3 slot(s), first 2026-12-31T21:00:00Z|"window_start":"22:00","window_end":"04:26","cron":"0 22,0,2 * * *"
+dst_spring_gap_no_slot|2027-03-27|1/0|no cron slot inside the window|"window_start":"22:00","window_end":"04:26","cron":"30 2 * * *"
+dst_autumn_ambiguous_one_slot|2027-10-30|0/1|1 slot(s), first 2027-10-31T01:30:00Z|"window_start":"22:00","window_end":"04:26","cron":"30 2 * * *"
+equal_start_end_refused|2026-12-29|1/0|window_start equals window_end|"window_start":"22:00","window_end":"22:00","cron":"0 22 * * *"
+CASES
+
+# retention (owner: retention_runs and actions_log_runs approved before the freeze): each at least one night's expected
+# runs + 2; want = FAIL/WARN counts
+while IFS='|' read -r name want sched; do
+	printf '{%s,%s}\n' "$W" "$sched" > "$T/sched.json"
+	out=$(python3 -I "$HERE/preflight_checks.py" retention "$T/sched.json" 2026-12-29,2026-12-30,2026-12-31)
+	got="$(grep -c '^FAIL' <<<"$out")/$(grep -c '^WARN' <<<"$out")"
+	if [ "$got" = "$want" ]; then ok "retention $name ($got)"; else bad "retention $name" "got $got, want $want: $out"; fi
+done <<'CASES'
+sixty_covers_three_slots|0/0|"window_start":"22:00","window_end":"04:26","cron":"0 22,0,2 * * *","retention_runs":60,"actions_log_runs":60
+default_three_too_few|1/0|"window_start":"22:00","window_end":"04:26","cron":"0 22,0,2 * * *","retention_runs":10,"actions_log_runs":3
+both_too_few|2/0|"window_start":"22:00","window_end":"04:26","cron":"*/10 * * * *","retention_runs":30,"actions_log_runs":30
+run_list_may_be_cut|2/1|"window_start":"22:00","window_end":"04:26","cron":"* * * * *","retention_runs":60,"actions_log_runs":60
+unreadable|1/0|"window_start":"22:00","window_end":"04:26","cron":"0 22 * * *","retention_runs":60
+CASES
+
+# backup: a large dump, so a reader that stops early (gzip -dc | head under pipefail) really gets SIGPIPE (141); the
+# check reads the whole archive and still requires the completion line
+B="$T/backup"
+mkdir -p "$B"
+{
+	printf -- '--\n-- PostgreSQL database dump\n--\n'
+	python3 -I -c 'import sys; w = sys.stdout.write
+for i in range(400000): w("INSERT INTO synthetic VALUES (%d, %r);\n" % (i, "x" * 40))'
+	printf -- '--\n-- PostgreSQL database dump complete\n--\n'
+} | gzip -1 > "$B/full.sql.gz"
+( set -o pipefail; gzip -dc "$B/full.sql.gz" | head -n 40 | grep -q 'PostgreSQL database dump' ); rc=$?
+if [ "$rc" != 0 ]; then ok "backup: the old gzip|head check fails on a large dump (exit $rc, reproduced)"; else bad backup-repro "gzip|head did not fail"; fi
+if python3 -I "$HERE/preflight_checks.py" backup "$B/full.sql.gz" > "$B/out" && grep -q '^PASS' "$B/out"; then ok "backup: large complete dump PASS"; else bad backup-full "$(cat "$B/out")"; fi
+head -c $(($(stat -c %s "$B/full.sql.gz") / 2)) "$B/full.sql.gz" > "$B/cut.sql.gz"
+if ! python3 -I "$HERE/preflight_checks.py" backup "$B/cut.sql.gz" > "$B/out"; then ok "backup: truncated archive FAIL"; else bad backup-cut "$(cat "$B/out")"; fi
+gzip -dc "$B/full.sql.gz" | sed '$d' | sed '$d' | gzip -1 > "$B/nocomplete.sql.gz"
+if ! python3 -I "$HERE/preflight_checks.py" backup "$B/nocomplete.sql.gz" > "$B/out" && grep -q 'completion line' "$B/out"; then ok "backup: no completion line FAIL"; else bad backup-nocomplete "$(cat "$B/out")"; fi
+printf 'not a dump\n' | gzip > "$B/other.sql.gz"
+if ! python3 -I "$HERE/preflight_checks.py" backup "$B/other.sql.gz" > "$B/out" && grep -q 'start like a pg_dump' "$B/out"; then ok "backup: not a pg_dump FAIL"; else bad backup-other "$(cat "$B/out")"; fi
+printf 'plain' > "$B/plain.sql.gz"
+if ! python3 -I "$HERE/preflight_checks.py" backup "$B/plain.sql.gz" > /dev/null; then ok "backup: not gzip FAIL"; else bad backup-plain "accepted"; fi
+
 echo "selftest: $((N - FAILS))/$N passed"
 [ "$FAILS" = 0 ]
