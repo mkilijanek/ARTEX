@@ -44,12 +44,15 @@ cd "$(dirname "$0")/.."
 # TestMigrationAPIIndexOrder*, 4 are those of migration 5023, TestMigrationASMObservationSourceKey*, 4 are those of
 # migration 5024, TestMigrationAPIResponseDeclarations*, 4 are those of migration 5025, TestMigrationASMCandidates*,
 # and 4 are those of migration 5026, TestMigrationASMListed*; ./server also has TestUpgradeV089mListedLiteralKeepsHistory;
-# ./db also has the 7 tests of the connection check of a running migration, TestMigrationConnCheck*, #393, and
-# TestUpgradeV089mASMFindingsVisibleInTaskView, #772: 270 passed in CI before it, 271 with it)
+# ./db also has the 7 tests of the connection check of a running migration, TestMigrationConnCheck*, #393,
+# TestUpgradeV089mASMFindingsVisibleInTaskView, #772 (270 passed in CI before it, 271 with it), the 2 tests of a
+# migration interrupted from outside the process, TestUpgradeV089mExternally*, #393 (#652), and the 2 tests of the
+# evidence public-ID key on the first upgrade from v0.8.9m, TestUpgradeV089mEvidenceKey (./server) and
+# TestUpgradeV089mEvidenceKeyCheck (./db), #731: 275 with all four)
 # and the 13 database tests of the tool RAG table and its report (TestToolRag*: 5 of the table, 8 of
 # scripts/toolrag/report.sql), so that none of those can skip unseen. Raise the count with the tests, never lower it
 # to make the gate pass.
-MIN_UPGRADE_TESTS=271
+MIN_UPGRADE_TESTS=275
 PATTERN='^(TestUpgrade|TestConfigFileDSNIsNotUsed|TestMigration|TestLedger|TestLoadMigrations|TestToolRag)'
 PACKAGES=(./db ./db/dbtest ./agent ./server)
 
