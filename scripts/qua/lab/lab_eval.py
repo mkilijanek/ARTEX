@@ -35,6 +35,8 @@ def worst(vs):
     """FAIL before INCONCLUSIVE before NOT_RUN; PASS only when every value is exactly "PASS". Any other value (an unknown
     verdict, a lower-case one, a non-string) is INCONCLUSIVE, never PASS."""
     vs = list(vs)
+    if not vs:
+        return INCONCLUSIVE  # nothing judged is not a PASS
     if FAIL in vs:
         return FAIL
     if INCONCLUSIVE in vs or any(v not in (PASS, NOT_RUN) for v in vs):

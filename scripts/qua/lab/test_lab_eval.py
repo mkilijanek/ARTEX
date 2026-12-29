@@ -161,6 +161,7 @@ class RunTests(unittest.TestCase):
         self.assertEqual(le.worst(["NOT_RUN", "INCONCLUSIVE"]), "INCONCLUSIVE")
         self.assertEqual(le.worst(["INCONCLUSIVE", "FAIL"]), "FAIL")
         self.assertEqual(le.worst(["PASS", "PASS"]), "PASS")
+        self.assertEqual(le.worst([]), "INCONCLUSIVE")
         for odd in ("SKIP", "pass", "inconclusive", None, 1, ""):
             self.assertEqual(le.worst(["PASS", odd]), "INCONCLUSIVE", odd)
 
