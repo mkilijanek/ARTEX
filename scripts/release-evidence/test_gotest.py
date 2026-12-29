@@ -166,8 +166,12 @@ class Gate4(Base):
             f.write(log)
         return os.path.join(d, "gate.log"), os.path.join(d, "req.txt")
 
+    # Ends with the summary lines the gate always prints (summary() in scripts/upgrade-gate-v089m.sh).
     OK = ("upgrade-gate-v089m: PASS A1 ledger\nupgrade-gate-v089m: NOT_RUN D3b no #670\n"
-          "upgrade-gate-v089m: PASS D3e listed\nupgrade-gate-v089m: RESULT OK: PASS=2\n")
+          "upgrade-gate-v089m: PASS D3e listed\n"
+          "upgrade-gate-v089m: checks: 3 expected; FAIL [] NOT_RUN [D3b] MISSING [] unknown IDs []\n"
+          "upgrade-gate-v089m: NOT_RUN allowed by UPGRADE_GATE_ALLOW_NOT_RUN: [D3b]; NOT_RUN not allowed: []\n"
+          "upgrade-gate-v089m: RESULT OK: PASS=2 FAIL=0 NOT_RUN=1 MISSING=0 allowed_not_run=[D3b] from v0.8.9m 5f515ca41af5 to abc\n")
 
     def gate4(self, log, *args, exit_=0):
         lg, req = self.files(log)

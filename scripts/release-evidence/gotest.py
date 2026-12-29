@@ -244,7 +244,9 @@ def cmd_mutant(a):
 def cmd_gate4(a):
     rank = {"PASS": 0, "NOT_RUN": 1, "FAIL": 2}
     res, notes, problems, results, aborted = {}, {}, [], [], False
-    line_re = re.compile(r"^upgrade-gate-v089m: (PASS|NOT_RUN|FAIL) ([A-Za-z0-9.]+)(?: (.*))?$")
+    # Check IDs start with an upper-case letter (P1, A3.drift, D.stop, D3e); the summary line "NOT_RUN allowed by ..."
+    # is not a check.
+    line_re = re.compile(r"^upgrade-gate-v089m: (PASS|NOT_RUN|FAIL) ([A-Z][A-Za-z0-9.]*)(?: (.*))?$")
     with open(a.log, encoding="utf-8", errors="replace") as f:
         for l in f:
             l = l.rstrip("\n")

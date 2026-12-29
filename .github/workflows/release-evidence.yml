@@ -576,10 +576,12 @@ jobs:
           mkdir -p "$tag_export"
           git -C target archive "$FROM_COMMIT" | tar -x -C "$tag_export"
           want_go=$(go env GOVERSION)
-          # GOFLAGS=-mod=readonly (workflow env): go.mod and go.sum are never rewritten; a module whose hash is not in
-          # go.sum is checked against sum.golang.org, and go mod verify rehashes the module cache against go.sum.
+          # go mod download checks every module against go.sum (and sum.golang.org for one go.sum lacks); go mod verify
+          # rehashes the module cache against go.sum. Neither go.mod nor go.sum may change: hashed before and after.
           for tree in target "$tag_export"; do
+            before=$(cat "$tree/go.mod" "$tree/go.sum" | sha256sum)
             (cd "$tree" && go mod download && go mod verify)
+            [ "$(cat "$tree/go.mod" "$tree/go.sum" | sha256sum)" = "$before" ] || { echo "::error::go.mod or go.sum of $tree changed during the download"; exit 1; }
           done
           {
             echo "code SHA: $SHA"
