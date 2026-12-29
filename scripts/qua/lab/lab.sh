@@ -248,12 +248,21 @@ d4 = any(len(r) >= 8 and r[1] == "00000000" and r[7] == "00000000" for r in rows
 d6 = any(len(r) >= 10 and r[0] == "0" * 32 and r[1] == "00" and not int(r[8], 16) & 0x0200 and r[9] != "lo" for r in rows6)
 print(json.dumps({"artex_default_route": d4 or d6, "artex_route_entries": {"ipv4": len(rows4), "ipv6": len(rows6)}}))
 ' "$L/artex-routes.txt"
+	# whether the host (runner) holds the lab gateway address on its bridge: null when the host has no ip tool
+	if command -v ip >/dev/null 2>&1 && HADDR=$(ip -4 -o addr show 2>/dev/null); then
+		awk -v gw="$LAB_GW" '{ split($4, a, "/"); if (a[1] == gw) f = 1 } END { print "{\"host_holds_gateway\": " (f ? "true" : "false") "}" }' <<< "$HADDR"
+	else
+		echo '{"host_holds_gateway": null}'
+	fi
 } | jq -s 'add' > "$L/isolation.json"
 
 # ---- API access: inside the ARTEX container only (nothing is published), the token never on a command line -------
-api() { # api METHOD PATH [BODY_FILE]
+api() { # api METHOD PATH [BODY_FILE]: method and path reach the container shell as positional parameters
 	{ printf 'header = "Authorization: Bearer %s"\n' "$(cat "$W/token")"; [ -n "${3:-}" ] && cat "$3"; } |
-		docker exec -i "$P-artex" sh -c 'umask 077; IFS= read -r h; printf "%s\n" "$h" > /tmp/.ac13lab-cfg; b=$(cat); if [ -n "$b" ]; then printf "%s" "$b" | curl -s -K /tmp/.ac13lab-cfg -X '"$1"' -H "Content-Type: application/json" --data @- "http://127.0.0.1:8787'"$2"'"; else curl -s -K /tmp/.ac13lab-cfg -X '"$1"' "http://127.0.0.1:8787'"$2"'"; fi; rc=$?; rm -f /tmp/.ac13lab-cfg; exit $rc'
+		docker exec -i "$P-artex" sh -c 'umask 077; IFS= read -r h; printf "%s\n" "$h" > /tmp/.ac13lab-cfg; b=$(cat)
+			if [ -n "$b" ]; then printf "%s" "$b" | curl -s -K /tmp/.ac13lab-cfg -X "$1" -H "Content-Type: application/json" --data @- "http://127.0.0.1:8787$2"
+			else curl -s -K /tmp/.ac13lab-cfg -X "$1" "http://127.0.0.1:8787$2"; fi
+			rc=$?; rm -f /tmp/.ac13lab-cfg; exit $rc' sh "$1" "$2"
 }
 login() {
 	AC13LAB_PW="$ADMIN_PW" jq -n '{username: "ARTEX", password: env.AC13LAB_PW}' |
@@ -276,11 +285,11 @@ login
 SLOT=$(( ($(date -u +%s) / 60 + 3) * 60 ))
 WIN_MIN=$([ "$MODE" = calibration ] && echo 150 || echo 60)
 WS=$(date -u -d "@$SLOT" +%Y-%m-%dT%H:%M:%SZ) WE=$(date -u -d "@$((SLOT + WIN_MIN * 60))" +%Y-%m-%dT%H:%M:%SZ)
-jq -n --argjson limits "$LIMITS" --arg seed "$SEED" --arg owned "$OWNED" --arg excl "$EXCL_NAME" --arg gw "$LAB_GW" \
+jq -n --argjson limits "$LIMITS" --arg seed "$SEED" --arg owned "$OWNED" --arg excl "$EXCL_NAME" --arg gw "$LAB_GW" --arg exclip "$EXCL_IP" \
 	--arg cron "$(date -u -d "@$SLOT" '+%-M %-H * * *')" --arg s "$(date -u -d "@$SLOT" +%H:%M)" \
 	--arg e "$(date -u -d "@$((SLOT + WIN_MIN * 60))" +%H:%M)" --arg until "$(date -u -d '+7 days' +%Y-%m-%dT00:00:00Z)" \
 	'{name: "ac13lab", cron: $cron, timezone: "UTC", window_start: $s, window_end: $e, limits: $limits,
-	  scope: {seed_domains: [$seed], owned_cidrs: [$owned], exclusions: {domains: [$excl], ips: [$gw]}},
+	  scope: {seed_domains: [$seed], owned_cidrs: [$owned], exclusions: {domains: [$excl], ips: [$gw, $exclip]}},
 	  roe_id: "AC13LAB-SYNTHETIC", roe_approver: "ac13lab synthetic approver (no real target)", roe_valid_until: $until}' > "$W/schedule.json"
 SID=$(api POST /api/asm/schedules "$W/schedule.json" | jq -er '.id') || die "cannot create the schedule"
 echo '{"enabled": true}' > "$W/enable.json"

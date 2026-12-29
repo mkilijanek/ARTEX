@@ -32,10 +32,22 @@ HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
 def worst(vs):
-    for v in (FAIL, INCONCLUSIVE, NOT_RUN):
-        if v in vs:
-            return v
+    """FAIL before INCONCLUSIVE before NOT_RUN; PASS only when every value is exactly "PASS". Any other value (an unknown
+    verdict, a lower-case one, a non-string) is INCONCLUSIVE, never PASS."""
+    vs = list(vs)
+    if FAIL in vs:
+        return FAIL
+    if INCONCLUSIVE in vs or any(v not in (PASS, NOT_RUN) for v in vs):
+        return INCONCLUSIVE
+    if NOT_RUN in vs:
+        return NOT_RUN
     return PASS
+
+
+def docker_at_least(version, want=(26, 0, 0)):
+    """True when the Docker server version is at least want; None when it cannot be read."""
+    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)", str(version or ""))
+    return None if not m else tuple(int(x) for x in m.groups()) >= want
 
 
 def read_json(path):
@@ -204,10 +216,18 @@ def run(a):
     nets = iso.get("networks") or []
     entries = (iso.get("artex_route_entries") or {}).get("ipv4")
     # False, not merely absent: the route tables were read (at least one IPv4 entry) and hold no default route
-    isolated = (len(nets) == 3 and all(n.get("internal") is True for n in nets) and iso.get("artex_default_route") is False
-                and isinstance(entries, int) and entries > 0)
-    cond("isolation", PASS if isolated else INCONCLUSIVE,
-         "every lab network internal, no default route in ARTEX" if isolated else "the lab was not isolated as declared")
+    routes_ok = iso.get("artex_default_route") is False and isinstance(entries, int) and entries > 0
+    nets_ok = len(nets) == 3 and all(n.get("internal") is True for n in nets)
+    # CVE-2024-29018: before 26.0.0 the embedded DNS forwards external queries even from --internal networks
+    dns_ok = docker_at_least((lab.get("host") or {}).get("docker")) is True
+    # the host must not hold the lab gateway address: otherwise ARTEX could reach host services through it
+    gw_ok = iso.get("host_holds_gateway") is False
+    bad = [w for ok, w in ((nets_ok, "not every lab network is internal"), (routes_ok, "ARTEX's route tables were not read or hold a default route"),
+                           (dns_ok, "Docker is older than 26.0.0 or unknown (CVE-2024-29018)"),
+                           (gw_ok, "the host holds the lab gateway address, or it is unknown")) if not ok]
+    cond("isolation", INCONCLUSIVE if bad else PASS,
+         "; ".join(bad) if bad else "every lab network internal, no default route in ARTEX, Docker >= 26.0.0, gateway not on the host",
+         {"networks_internal": nets_ok, "routes_read_no_default": routes_ok, "docker_ge_26": dns_ok, "gateway_not_on_host": gw_ok})
 
     conds = ac.get("conditions") or {}
     for k in ("digest", "no_restart"):

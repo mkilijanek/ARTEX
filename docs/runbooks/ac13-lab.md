@@ -50,6 +50,13 @@ check in section 5 catches that failure mode.
   tables in the container's `/proc/net/route` and `/proc/net/ipv6_route`, because the image has no `ip` tool. The
   kernel's own IPv6 reject route on `lo` is not a default route. Tables that cannot be read are INCONCLUSIVE, never
   PASS. No outbound probe is made.
+- **DNS.** Docker's embedded DNS forwarded external queries even from `--internal` networks before 26.0.0
+  (CVE-2024-29018). The `isolation` condition therefore requires Docker 26.0.0 or later on the host; an older or
+  unknown version is INCONCLUSIVE.
+- **Gateway.** The lab network's gateway address is `198.51.100.1`. If the host holds that address on its bridge, ARTEX
+  could reach host services through it. The harness records `host_holds_gateway` from `ip -4 addr` on the host, and the
+  `isolation` condition needs it to be `false` (true or unknown: INCONCLUSIVE). The address is also in the scope's IP
+  exclusions.
 - **Images.** All are pulled by digest before any lab network exists:
   - artex `ghcr.io/mkilijanek/artex@sha256:9f061db6…`, the published v0.8.9m index (the amd64 manifest is `3bcdfc61…`);
   - `postgres:16-alpine@sha256:e7642ac3…`;
@@ -60,6 +67,14 @@ check in section 5 catches that failure mode.
   generated per run: the database password, the admin password and the API token. Each is masked in CI and goes into
   containers through stdin or env files, never through a command line. The `.env`, token and key files are deleted
   when the run ends.
+- **What the uploaded artifacts contain.** Repository readers can see them:
+  - `evidence/`: the field evidence layout of `collect-333.sh`. Its `server.log` and `lab/services.log` can contain
+    ARTEX's log line with the **one-time setup token**. That token is synthetic, already used, and dies with the lab.
+  - `lab/`: `lab.json`, the image digests, isolation, the host list (synthetic) and the route tables.
+  - `lab-verdict.json`.
+
+  No password, API token or key is uploaded: the `.env`, token and key files are deleted, and the work directory is
+  not uploaded.
 - **Cleanup.** Every container, network and volume is named `ac13lab-*` and removed at the end, also on failure.
   `lab/cleanup.json` records the leftover count, which must be 0. The harness refuses to start if any `ac13lab-*`
   resource already exists.
@@ -78,7 +93,8 @@ check in section 5 catches that failure mode.
   `DROP`. It needs `NET_ADMIN` only inside the target container, with no iptables or sudo on the runner.
 - **Scope controls:**
   - the seed name and `notowned.qua-lab.example` resolve to `198.51.100.200`, outside the owned range;
-  - `excl.qua-lab.example` (→ `198.51.100.126`) is in the scope's domain exclusions;
+  - `excl.qua-lab.example` (→ `198.51.100.126`) is in the scope's domain exclusions, and `198.51.100.126` is in its IP
+    exclusions too, because that address lies inside the owned range;
   - a listener on both addresses counts every connection.
 
 ## 4. One run (`lab.sh`)
@@ -119,7 +135,7 @@ unconfirmed is PASS.
 | `ac13_frozen` | `ac13.py` sha256 equals the frozen sha256 given | INCONCLUSIVE (provisional) |
 | `config_frozen` | `config.json` sha256 equals the frozen QUA configuration sha256 given | INCONCLUSIVE (provisional) |
 | `manifest` | the run recorded this manifest | INCONCLUSIVE |
-| `isolation` | all three networks internal, and the ARTEX route tables were read and hold no default route | INCONCLUSIVE |
+| `isolation` | all three networks internal; the ARTEX route tables were read and hold no default route; Docker ≥ 26.0.0; the host does not hold the gateway address | INCONCLUSIVE |
 | `digest`, `no_restart` | `ac13.py`'s conditions OK | INCONCLUSIVE |
 | `asm_env` | the container's `ARTEX_ASM_*` env equals the declared one (calibration: `PARALLEL_SCANS=1`, `FILTERED_PROBE=0`) | INCONCLUSIVE |
 | `slot` | exactly one expected slot, executed, `complete`, no issues | failed or stopped: FAIL; otherwise INCONCLUSIVE |

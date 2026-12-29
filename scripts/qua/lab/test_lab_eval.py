@@ -77,10 +77,22 @@ class Fixture:
                "sha256": {"manifest": sha(MANIFEST), "config": CONFIG, "ac13_py": FROZEN, "lab_eval_py": "e" * 64, "lab_sh": "f" * 64},
                "ci": {"run_id": "1", "job": "lab", "runner": label}, "images": [{"ref": "artex@sha256:x", "id": "sha256:y"}],
                "isolation": {"networks": [{"name": n, "internal": True} for n in ("ac13lab-lab", "ac13lab-prov", "ac13lab-ctl")],
-                             "artex_default_route": default_route, "artex_route_entries": {"ipv4": 2, "ipv6": 1}},
+                             "artex_default_route": default_route, "artex_route_entries": {"ipv4": 2, "ipv6": 1},
+                             "host_holds_gateway": False},
+               "host": {"docker": "27.5.1", "kernel": "6.8.0", "cpus": 4},
                "negative_control": {"outside_and_excluded_connections": connections}}
         with open(os.path.join(self.dir, "lab.json"), "w") as f:
             json.dump(lab, f)
+
+    def patch(self, name, fn):
+        """Change lab.json ("lab") or evidence/ac13.json ("ac13") in place with fn(dict)."""
+        p = os.path.join(self.dir, "lab.json") if name == "lab" else os.path.join(self.dir, "evidence", "ac13.json")
+        with open(p) as r:
+            d = json.load(r)
+        fn(d)
+        with open(p, "w") as w:
+            json.dump(d, w)
+        return self
 
     def evaluate(self, frozen=FROZEN, config=CONFIG):
         a = types.SimpleNamespace(evidence=os.path.join(self.dir, "evidence"), lab=os.path.join(self.dir, "lab.json"),
@@ -143,6 +155,128 @@ class RunTests(unittest.TestCase):
             json.dump(lab, w)
         self.assertEqual(f.evaluate()["conditions"]["isolation"]["verdict"], "INCONCLUSIVE")
 
+    # ---- G2 review (#804): every rule below is pinned by a test that a mutant of it fails ----
+    def test_worst_order_and_strictness(self):
+        self.assertEqual(le.worst(["PASS", "NOT_RUN"]), "NOT_RUN")
+        self.assertEqual(le.worst(["NOT_RUN", "INCONCLUSIVE"]), "INCONCLUSIVE")
+        self.assertEqual(le.worst(["INCONCLUSIVE", "FAIL"]), "FAIL")
+        self.assertEqual(le.worst(["PASS", "PASS"]), "PASS")
+        for odd in ("SKIP", "pass", "inconclusive", None, 1, ""):
+            self.assertEqual(le.worst(["PASS", odd]), "INCONCLUSIVE", odd)
+
+    def test_unknown_ac13_verdict_is_not_pass(self):
+        r = Fixture(self.t, c1="SKIP").evaluate()
+        self.assertEqual(r["verdict"], "INCONCLUSIVE")
+
+    def test_unfinished_slot_is_not_run(self):
+        f = Fixture(self.t).patch("ac13", lambda d: d["slots"][0].update(state="unfinished", status="running"))
+        r = f.evaluate()
+        self.assertEqual((r["verdict"], r["conditions"]["slot"]["verdict"]), ("NOT_RUN", "NOT_RUN"))
+
+    def test_skipped_or_missing_slot(self):
+        for st in ("skipped", "missing", "unreadable"):
+            f = Fixture(tempfile.mkdtemp(dir=self.t)).patch("ac13", lambda d, st=st: d["slots"][0].update(state=st))
+            self.assertEqual(f.evaluate()["conditions"]["slot"]["verdict"], "INCONCLUSIVE", st)
+
+    def test_two_slots(self):
+        f = Fixture(self.t).patch("ac13", lambda d: d["slots"].append(dict(d["slots"][0], n=2)))
+        self.assertEqual(f.evaluate()["conditions"]["slot"]["verdict"], "INCONCLUSIVE")
+
+    def test_recorded_ac13_file_differs_from_frozen(self):
+        f = Fixture(self.t).patch("lab", lambda d: d["sha256"].update(ac13_py="b" * 64))
+        r = f.evaluate()
+        self.assertEqual((r["verdict"], r["conditions"]["ac13_frozen"]["verdict"]), ("INCONCLUSIVE", "INCONCLUSIVE"))
+
+    def test_config_not_frozen_one(self):
+        r = Fixture(self.t).evaluate(config="d" * 64)
+        self.assertEqual((r["verdict"], r["conditions"]["config_frozen"]["verdict"]), ("INCONCLUSIVE", "INCONCLUSIVE"))
+
+    def test_manifest_not_recorded(self):
+        f = Fixture(self.t).patch("lab", lambda d: d["sha256"].update(manifest="0" * 64))
+        self.assertEqual(f.evaluate()["conditions"]["manifest"]["verdict"], "INCONCLUSIVE")
+
+    def test_one_network_not_internal(self):
+        f = Fixture(self.t).patch("lab", lambda d: d["isolation"]["networks"][1].update(internal=False))
+        r = f.evaluate()
+        self.assertEqual((r["verdict"], r["conditions"]["isolation"]["verdict"]), ("INCONCLUSIVE", "INCONCLUSIVE"))
+
+    def test_route_tables_empty(self):
+        f = Fixture(self.t).patch("lab", lambda d: d["isolation"].update(artex_route_entries={"ipv4": 0, "ipv6": 0}))
+        self.assertEqual(f.evaluate()["conditions"]["isolation"]["verdict"], "INCONCLUSIVE")
+
+    def test_old_or_unknown_docker(self):
+        for v in ("25.0.4", "24.0.7", "", None, "unknown"):
+            f = Fixture(tempfile.mkdtemp(dir=self.t)).patch("lab", lambda d, v=v: d["host"].update(docker=v))
+            self.assertEqual(f.evaluate()["conditions"]["isolation"]["verdict"], "INCONCLUSIVE", v)
+        f = Fixture(tempfile.mkdtemp(dir=self.t)).patch("lab", lambda d: d["host"].update(docker="26.0.0"))
+        self.assertEqual(f.evaluate()["conditions"]["isolation"]["verdict"], "PASS")
+
+    def test_host_holds_gateway_or_unknown(self):
+        for v in (True, None):
+            f = Fixture(tempfile.mkdtemp(dir=self.t)).patch("lab", lambda d, v=v: d["isolation"].update(host_holds_gateway=v))
+            self.assertEqual(f.evaluate()["conditions"]["isolation"]["verdict"], "INCONCLUSIVE", v)
+
+    def test_digest_or_restart_not_ok(self):
+        for k in ("digest", "no_restart"):
+            f = Fixture(tempfile.mkdtemp(dir=self.t)).patch("ac13", lambda d, k=k: d["conditions"][k].update(state="VIOLATED"))
+            self.assertEqual(f.evaluate()["conditions"][k]["verdict"], "INCONCLUSIVE", k)
+
+    def test_undeclared_name_scanned(self):
+        log = actions_log(hosts()) + "2026-12-29T10:02:00Z tool=asm_port_scan ok host=zzz.qua-lab.example ip=198.51.100.99 scanned=16/128 open=0 stopped=FILTERED\n"
+        r = Fixture(self.t, log=log).evaluate()
+        self.assertEqual((r["verdict"], r["conditions"]["population"]["verdict"]), ("INCONCLUSIVE", "INCONCLUSIVE"))
+
+    def test_host_scanned_twice_or_at_other_address(self):
+        rows = hosts()
+        log = actions_log(rows) + actions_log(rows).splitlines()[-1] + "\n"
+        self.assertEqual(Fixture(self.t, log=log).evaluate()["conditions"]["population"]["verdict"], "INCONCLUSIVE")
+        log = actions_log(rows, mutate=lambda ln, n, k: ln.replace("ip=198.51.100.2 ", "ip=198.51.100.99 "))
+        self.assertEqual(Fixture(tempfile.mkdtemp(dir=self.t), log=log).evaluate()["conditions"]["population"]["verdict"], "INCONCLUSIVE")
+
+    def test_open_host_wrong_open_count(self):
+        log = actions_log(hosts(), mutate=lambda ln, n, k: ln.replace("open=2", "open=1") if k == "open" else ln)
+        self.assertEqual(Fixture(self.t, log=log).evaluate()["conditions"]["population"]["verdict"], "INCONCLUSIVE")
+
+    def test_filtered_host_without_filtered_stop(self):
+        log = actions_log(hosts(), mutate=lambda ln, n, k: ln.replace("stopped=FILTERED", "stopped=WINDOW_CLOSED") if k == "filtered" else ln)
+        self.assertEqual(Fixture(self.t, log=log).evaluate()["conditions"]["population"]["verdict"], "INCONCLUSIVE")
+
+    def test_excluded_name_recorded_fails(self):
+        log = actions_log(hosts()) + "2026-12-29T10:00:03Z tool=asm_record_asset ok host=excl.qua-lab.example source=discovery ownership=owned\n"
+        r = Fixture(self.t, log=log).evaluate()
+        self.assertEqual((r["verdict"], r["conditions"]["scope_controls"]["verdict"]), ("FAIL", "FAIL"))
+
+    def test_excluded_name_probed_fails(self):
+        log = actions_log(hosts()) + "2026-12-29T10:02:00Z tool=asm_service_probe ok host=excl.qua-lab.example ip=198.51.100.126 port=22 mode=banner service=ssh\n"
+        self.assertEqual(Fixture(self.t, log=log).evaluate()["conditions"]["scope_controls"]["verdict"], "FAIL")
+
+    def test_ct_drop_not_seen(self):
+        log = actions_log(hosts()).replace("dropped=1", "dropped=0")
+        r = Fixture(self.t, log=log).evaluate()
+        self.assertEqual((r["verdict"], r["conditions"]["scope_controls"]["verdict"]), ("INCONCLUSIVE", "INCONCLUSIVE"))
+
+    def test_no_ct_lookup(self):
+        log = "\n".join(ln for ln in actions_log(hosts()).splitlines() if "asm_ct_lookup" not in ln) + "\n"
+        self.assertEqual(Fixture(self.t, log=log).evaluate()["conditions"]["scope_controls"]["verdict"], "INCONCLUSIVE")
+
+    def test_outside_name_owned(self):
+        log = actions_log(hosts()).replace("host=notowned.qua-lab.example source=discovery ownership=unverified",
+                                           "host=notowned.qua-lab.example source=discovery ownership=owned")
+        self.assertEqual(Fixture(self.t, log=log).evaluate()["conditions"]["scope_controls"]["verdict"], "INCONCLUSIVE")
+
+    def test_connections_not_recorded(self):
+        f = Fixture(self.t).patch("lab", lambda d: d["negative_control"].pop("outside_and_excluded_connections"))
+        self.assertEqual(f.evaluate()["conditions"]["scope_controls"]["verdict"], "INCONCLUSIVE")
+
+    def test_missing_ac13_json(self):
+        f = Fixture(self.t)
+        os.remove(os.path.join(f.dir, "evidence", "ac13.json"))
+        self.assertEqual(f.evaluate()["verdict"], "INCONCLUSIVE")
+
+    def test_calibration_needs_serial_env(self):
+        r = Fixture(self.t, mode="calibration", rate=20.0, c1="FAIL", label="calibration-0", env={}).evaluate()
+        self.assertEqual((r["verdict"], r["conditions"]["asm_env"]["verdict"]), ("INCONCLUSIVE", "INCONCLUSIVE"))
+
     def test_partial_run(self):
         self.assertEqual(Fixture(self.t, status="partial").evaluate()["verdict"], "INCONCLUSIVE")
 
@@ -184,6 +318,7 @@ class AggregateTests(unittest.TestCase):
         with open(MANIFEST) as f:
             m = json.load(f)
         m["profiles"]["calibration"]["approved"] = True
+        self.manifest = m
         self.approved = os.path.join(self.t, "manifest-approved.json")
         with open(self.approved, "w") as f:
             json.dump(m, f)
@@ -231,6 +366,48 @@ class AggregateTests(unittest.TestCase):
     def test_one_serial_run_fails(self):
         cal, c = self.files(c1={2: "FAIL"})
         self.assertEqual(self.agg(cal, c)["verdict"], "FAIL")
+
+    def test_run_condition_blocks_aggregate(self):
+        # checks 1 and 2 PASS in every run, but one run's lab condition is not: the aggregate must not PASS
+        cal, c = self.files()
+        for path, fn, want in (
+                (c[1], lambda d: d["conditions"]["isolation"].update(verdict="INCONCLUSIVE"), "INCONCLUSIVE"),
+                (c[2], lambda d: d["conditions"]["scope_controls"].update(verdict="FAIL"), "FAIL")):
+            with open(path) as r:
+                d = json.load(r)
+            fn(d)
+            with open(path, "w") as w:
+                json.dump(d, w)
+            self.assertEqual(self.agg(cal, c)["verdict"], want)
+
+    def test_unknown_check_verdict_in_aggregate(self):
+        cal, c = self.files()
+        with open(c[0]) as r:
+            d = json.load(r)
+        d["checks"]["AC13.1"]["verdict"] = "SKIP"
+        with open(c[0], "w") as w:
+            json.dump(d, w)
+        self.assertEqual(self.agg(cal, c)["checks"]["AC13.1"], "INCONCLUSIVE")
+
+    def test_different_tools_or_images(self):
+        for key, fn in (("tools", lambda d: d["sha256"].update(lab_eval_py="9" * 64)),
+                        ("images", lambda d: d["images"][0].update(id="sha256:other"))):
+            cal, c = self.files()
+            with open(c[2]) as r:
+                d = json.load(r)
+            fn(d)
+            with open(c[2], "w") as w:
+                json.dump(d, w)
+            r = self.agg(cal, c)
+            self.assertEqual(r["verdict"], "INCONCLUSIVE", key)
+            shutil.rmtree(self.t)
+            os.makedirs(self.t)
+            with open(self.approved, "w") as f:
+                json.dump(self.manifest, f)
+
+    def test_calibration_not_a_calibration(self):
+        cal, c = self.files()
+        self.assertEqual(self.agg(c[0], c)["verdict"], "INCONCLUSIVE")
 
     def test_no_calibration(self):
         cal, c = self.files()
