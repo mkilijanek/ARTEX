@@ -1,0 +1,16 @@
+# run: ^TestExecDoesNotStartAfterCancelKillOrDelete$ ./sandbox
+# expect: FAIL
+diff --git a/sandbox/docker.go b/sandbox/docker.go
+index 2231d004..78c7af83 100644
+--- a/sandbox/docker.go
++++ b/sandbox/docker.go
+@@ -457,9 +457,6 @@ func scopeFingerprint(domains, cidrs []string) string {
+ func (b *DockerBackend) mayStart(ctx context.Context, tc *taskContainers, stops int) error {
+ 	b.mu.Lock()
+ 	defer b.mu.Unlock()
+-	if b.tasks[tc.taskID] != tc {
+-		return fmt.Errorf("%w: task %s was deleted", ErrNotFound, tc.taskID)
+-	}
+ 	if tc.stops != stops {
+ 		return fmt.Errorf("%w: task %s was stopped before the command started", ErrNotFound, tc.taskID)
+ 	}
