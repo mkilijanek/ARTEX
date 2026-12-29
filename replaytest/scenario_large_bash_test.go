@@ -49,6 +49,10 @@ func runLargeBash(t *testing.T, a adapter, v variant) *largeBashRun {
 	t.Helper()
 	setFlags(t, v.flags)
 	r := newRig(t)
+	// Task-less (#794, #806): the scenario measures how a large Bash result is capped and saved, not authorisation.
+	// A task-bound run with the sandbox off no longer gets Bash; a run bound to no task does, as when the fixture
+	// was recorded. Task-bound refusal is tested in agent/task_scope_test.go and server/task_scope_tools_test.go.
+	r.taskless = true
 	g := r.newGraph("large bash goal", markerAlpha+" probe")
 	if err := os.WriteFile(filepath.Join(r.dir, largeOutputName), largeBytes, 0o600); err != nil {
 		t.Fatalf("write the local output: %v", err)
