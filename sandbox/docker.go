@@ -446,43 +446,70 @@ func (b *DockerBackend) localTaskDir(taskID string) string {
 func (b *DockerBackend) workerBinds(ctx context.Context, taskID string) []string {
 	src := b.hostTaskDir(ctx, taskID)
 	binds := []string{src + ":/workspace:rw"}
-	if dst, ok := panelPathInWorker(b.localTaskDir(taskID)); ok {
-		binds = append(binds, src+":"+dst+":rw")
+	dir := b.localTaskDir(taskID)
+	if why := panelPathProblem(dir); why == "" {
+		binds = append(binds, src+":"+dir+":rw")
 	} else {
-		log.Printf("[runner] task %s: worker gets /workspace only; %q is not a usable container path for the panel's task directory", taskID, b.localTaskDir(taskID))
+		log.Printf("[runner] task %s: worker gets /workspace only; the panel's task directory %q is not mounted a second time: %s", taskID, dir, why)
 	}
 	return binds
 }
 
-// The second worker bind must not cover the workspace, the worker's tmpfs mounts or the image's
-// system directories (workerCoveredPaths), and must not lie inside the workspace or a system
-// directory (workerClosedPaths), where it could shadow a file of the image. A path inside the
-// worker's tmpfs is fine: Docker mounts the tmpfs first and the bind on top of it.
-var (
-	workerClosedPaths = []string{"/workspace", "/proc", "/sys", "/dev", "/etc", "/usr", "/bin", "/sbin",
-		"/lib", "/lib32", "/lib64", "/libx32", "/var", "/run", "/root", "/boot"}
-	workerCoveredPaths = append([]string{"/tmp", "/home/exec"}, workerClosedPaths...)
-)
+// workerTmpfsPaths are the worker's scratch tmpfs mounts. The second worker bind must not be one of
+// them, cover one or lie inside one: inside a tmpfs it exposes the task directory to anything that
+// cleans scratch space, and a worker's `rm -rf /tmp/*` deleted the task's files on the host through
+// such a bind (B19 run 52437012455, TestDockerSandboxE2EContainment with the root under /tmp).
+var workerTmpfsPaths = []string{"/tmp", "/home/exec"}
+
+// workerClosedPaths are the workspace and the image's system directories. The second bind must not
+// be one of them, cover one (it would hide it) or lie inside one (it could shadow a file of the image).
+var workerClosedPaths = []string{"/workspace", "/proc", "/sys", "/dev", "/etc", "/usr",
+	"/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/var", "/run", "/root", "/boot"}
 
 // panelPathInWorker reports whether dir can be the worker's second mount point of the task
 // directory: absolute, already clean, not "/", free of Docker's bind separator, and clear of the
-// paths above. A relative or odd ARTEX_WORKSPACE_ROOT then keeps the worker as it was
-// (/workspace only) instead of making Docker refuse to create it.
+// paths above. Anything else fails closed: the worker keeps /workspace only, as before #777,
+// instead of a mount Docker refuses or one that collides with the worker's own mounts.
+//
+// dir is compared as a string after it is required to be path.Clean (workerBinds passes
+// filepath.Join(WorkspaceRoot, id), which already resolves "..", "." and repeated or trailing
+// slashes; an unclean dir is refused, never cleaned here). Symlinks are not resolved, and need not
+// be: the bind target is resolved by Docker inside the worker's read-only image rootfs, not on the
+// host, and the worker image has no symlink outside the closed paths (/bin, /sbin and /lib* are
+// symlinks into /usr there, and all of them are closed).
 func panelPathInWorker(dir string) (string, bool) {
-	if !path.IsAbs(dir) || path.Clean(dir) != dir || dir == "/" || strings.Contains(dir, ":") {
+	if panelPathProblem(dir) != "" {
 		return "", false
 	}
-	for _, r := range workerCoveredPaths {
-		if dir == r || strings.HasPrefix(r, dir+"/") {
-			return "", false
+	return dir, true
+}
+
+// panelPathProblem says why dir cannot be the worker's second mount point, or "" when it can.
+func panelPathProblem(dir string) string {
+	switch {
+	case !path.IsAbs(dir):
+		return "not an absolute path"
+	case path.Clean(dir) != dir:
+		return "not a clean path"
+	case dir == "/":
+		return "the root directory"
+	case strings.Contains(dir, ":"):
+		return "contains ':', Docker's bind separator"
+	}
+	collides := func(r string) bool {
+		return dir == r || strings.HasPrefix(r, dir+"/") || strings.HasPrefix(dir, r+"/")
+	}
+	for _, r := range workerTmpfsPaths {
+		if collides(r) {
+			return "collides with the worker's tmpfs " + r + ", whose cleanup would reach the task's files"
 		}
 	}
 	for _, r := range workerClosedPaths {
-		if strings.HasPrefix(dir, r+"/") {
-			return "", false
+		if collides(r) {
+			return "collides with the worker's " + r
 		}
 	}
-	return dir, true
+	return ""
 }
 
 func (b *DockerBackend) hostAuditDir(ctx context.Context, taskID string) string {

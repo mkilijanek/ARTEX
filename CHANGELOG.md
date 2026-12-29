@@ -4,6 +4,20 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: the worker no longer mounts the task directory inside its own `/tmp` or `/home/exec` (Refs #782, Refs #559)
+
+- Since #782, a sandbox worker also gets its task directory at the panel's path, `ARTEX_WORKSPACE_ROOT/<id>`. With
+  `ARTEX_WORKSPACE_ROOT` under `/tmp` or `/home/exec`, that path lay inside the worker's scratch tmpfs. A worker's
+  `rm -rf /tmp/*` then deleted the task's files on the host (found by the B19 live test on #782's merge commit).
+- The runner now leaves the second path out, keeps `/workspace` only and logs why, when the path is equal to, a parent
+  of or inside `/tmp` or `/home/exec`, as it already did for `/workspace` and the system directories. The path is
+  checked after normalisation (`..`, `.`, repeated and trailing slashes).
+- The shipped compose files (`/app/data/tasks`) are not affected. A worker that already exists keeps the mounts it was
+  created with until the runner replaces it for its own reasons. No worker of an active task is recreated or
+  interrupted for this.
+- `release-evidence.yml` runs the B19 step with `TMPDIR=$RUNNER_TEMP`, so the live tests' temporary roots are not
+  under `/tmp`. B19 also runs the new live regression `TestDockerWorkerTmpRootKeepsTaskFiles`.
+
 
 ### Removed: Java, jadx and the build-only packages from the panel image (Refs #747, Refs #559)
 
