@@ -32,7 +32,16 @@ func TestWorkerMountsTheTaskDirAtBothPaths(t *testing.T) {
 		}
 		d.ServeHTTP(w, r)
 	}))
-	b.cfg.WorkspaceRoot, b.cfg.AuditRoot = t.TempDir(), t.TempDir()
+	// The root lives beside the package, not in TMPDIR: /tmp is a guarded path (the worker's tmpfs).
+	root, err := os.MkdirTemp(".", "binds-root-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	if root, err = filepath.Abs(root); err != nil {
+		t.Fatal(err)
+	}
+	b.cfg.WorkspaceRoot, b.cfg.AuditRoot = root, t.TempDir()
 	requirePanelPathRoot(t, b.cfg.WorkspaceRoot)
 	b.cfg.HostWorkspaceRoot = "/srv/artex/tasks"
 	if _, err := b.Exec(t.Context(), "task-1", recoverExecReq); err != nil {
@@ -63,11 +72,11 @@ func TestPanelPathInWorker(t *testing.T) {
 		"/":                        false,
 		"/workspace":               false,
 		"/workspace/42":            false,
-		"/tmp/tasks/42":            true, // inside the worker tmpfs: Docker mounts the bind on top of it
+		"/tmp/tasks/42":            false, // inside the worker tmpfs: `rm -rf /tmp/*` would delete the task's files
 		"/tmp":                     false,
 		"/home/exec":               false,
 		"/var/lib/artex/42":        false,
-		"/home/exec/42":            true,
+		"/home/exec/42":            false,
 		"/home":                    false, // would cover /home/exec
 		"/usr/local/bin/42":        false,
 		"/etc/42":                  false,
@@ -144,12 +153,13 @@ func TestExistingWorkerIsNotRecreatedForThePanelPath(t *testing.T) {
 }
 
 // requirePanelPathRoot fails (never skips) when root/<id> would be refused by panelPathInWorker, e.g. a
+// t.TempDir() under /tmp (the worker's tmpfs) or
 // t.TempDir() under /var: then the worker has no second mount and the test would only report confusing
 // mount mismatches. A live run in B19 must not pass by skipping.
 func requirePanelPathRoot(t *testing.T, root string) {
 	t.Helper()
 	if _, ok := panelPathInWorker(filepath.Join(root, "x")); !ok {
-		t.Fatalf("WorkspaceRoot %q is under a guarded path (panelPathInWorker refuses it); set ARTEX_WORKSPACE_ROOT or TMPDIR=/tmp", root)
+		t.Fatalf("WorkspaceRoot %q is under a guarded path (panelPathInWorker refuses it); set ARTEX_WORKSPACE_ROOT or a TMPDIR outside /tmp, e.g. TMPDIR=$RUNNER_TEMP", root)
 	}
 }
 
@@ -293,7 +303,8 @@ func TestDockerWorkerTaskDirAtBothPaths(t *testing.T) {
 
 	// The worker (uid 30002) created i1/ and its files; open them up so the test user's cleanup of the
 	// roots cannot fail after the assertions passed.
-	if got := run(b, "chmod -R a+rwX "+panel+" && echo ok"); got != "ok" {
+	// Only the entries the worker owns: the test user owns the rest and the worker may not chmod them.
+	if got := run(b, "find "+panel+" -mindepth 1 -user 30002 -exec chmod a+rwX {} + && echo ok"); got != "ok" {
 		t.Errorf("chmod before teardown: %q", got)
 	}
 

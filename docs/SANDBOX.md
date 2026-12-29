@@ -21,7 +21,7 @@ from disposable per-task **worker** containers (`artex-worker:local`).
    attached **only** to the per-task `internal: true` network `artex-task-<id>`.
    The second path is the runner's `ARTEX_WORKSPACE_ROOT/<id>`; it matches the panel's path when
    `ARTEX_WORKSPACE_ROOT` is the panel's `<data>/tasks` (`/app/data/tasks` in the shipped compose files). A relative
-   root, or one that would cover `/workspace`, `/tmp`, `/home/exec` or a system directory or lie inside `/workspace`
+   root, or one that would cover or lie inside `/workspace`, `/tmp`, `/home/exec` (the worker's tmpfs, which tools clean)
    or a system directory, gives `/workspace` only.
    Exec working directories stay confined to `/workspace`. Only workers created after the upgrade get the
    second path: a worker that already exists (running, or adopted after a runner restart) keeps `/workspace` only

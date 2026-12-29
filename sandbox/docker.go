@@ -441,15 +441,13 @@ func (b *DockerBackend) workerBinds(ctx context.Context, taskID string) []string
 	return binds
 }
 
-// The second worker bind must not cover the workspace, the worker's tmpfs mounts or the image's
-// system directories (workerCoveredPaths), and must not lie inside the workspace or a system
-// directory (workerClosedPaths), where it could shadow a file of the image. A path inside the
-// worker's tmpfs is fine: Docker mounts the tmpfs first and the bind on top of it.
-var (
-	workerClosedPaths = []string{"/workspace", "/proc", "/sys", "/dev", "/etc", "/usr", "/bin", "/sbin",
-		"/lib", "/lib32", "/lib64", "/libx32", "/var", "/run", "/root", "/boot"}
-	workerCoveredPaths = append([]string{"/tmp", "/home/exec"}, workerClosedPaths...)
-)
+// The second worker bind must neither cover nor lie inside the workspace, the worker's tmpfs
+// mounts (/tmp, /home/exec) or the image's system directories. Inside a system directory it could
+// shadow a file of the image; inside a tmpfs it would expose the task directory to anything that
+// cleans scratch space: a worker's `rm -rf /tmp/*` deleted the task's files through such a bind
+// (B19 run 52437012455, TestDockerSandboxE2EContainment with the root under /tmp).
+var workerClosedPaths = []string{"/workspace", "/tmp", "/home/exec", "/proc", "/sys", "/dev", "/etc", "/usr",
+	"/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/var", "/run", "/root", "/boot"}
 
 // panelPathInWorker reports whether dir can be the worker's second mount point of the task
 // directory: absolute, already clean, not "/", free of Docker's bind separator, and clear of the
@@ -459,13 +457,8 @@ func panelPathInWorker(dir string) (string, bool) {
 	if !path.IsAbs(dir) || path.Clean(dir) != dir || dir == "/" || strings.Contains(dir, ":") {
 		return "", false
 	}
-	for _, r := range workerCoveredPaths {
-		if dir == r || strings.HasPrefix(r, dir+"/") {
-			return "", false
-		}
-	}
 	for _, r := range workerClosedPaths {
-		if strings.HasPrefix(dir, r+"/") {
+		if dir == r || strings.HasPrefix(r, dir+"/") || strings.HasPrefix(dir, r+"/") {
 			return "", false
 		}
 	}
