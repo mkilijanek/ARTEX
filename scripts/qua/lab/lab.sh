@@ -238,6 +238,12 @@ for s in ct open open-srv filtered ctl ctl-srv; do
 	for _ in $(seq 1 60); do docker compose -p "$P" logs "$s" 2>/dev/null | grep -q READY && break; sleep 1; done
 	docker compose -p "$P" logs "$s" 2>/dev/null | grep -q READY || die "lab service $s did not come up"
 done
+# the listeners must hold every address they were given: an open host without a listener, or a control address
+# nobody watches, would pass for filtered or for zero connections
+docker compose -p "$P" logs open-srv 2>/dev/null | python3 -I "$HERE/labsrv.py" ready open "$(wc -w <<<"$OPEN_IPS")" ||
+	die "open-srv does not listen on every open-host address"
+docker compose -p "$P" logs ctl-srv 2>/dev/null | python3 -I "$HERE/labsrv.py" ready count 2 ||
+	die "ctl-srv does not listen on both negative-control addresses"
 docker compose -p "$P" up -d artex >/dev/null 2>>"$L/compose-up.err" || die "cannot start artex"
 for _ in $(seq 1 180); do docker compose -p "$P" logs artex 2>/dev/null | grep -q 'backend listening on' && break; sleep 1; done
 docker compose -p "$P" logs artex 2>/dev/null | grep -q 'backend listening on' || die "artex did not start"

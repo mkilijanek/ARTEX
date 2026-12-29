@@ -41,6 +41,12 @@ PATH="$T/bin:$PATH" "$HERE/curl-in-artex.sh" -H @"$T/auth2" http://127.0.0.1:878
 if grep -qxF 'header = "Authorization: Bearer a\"b\\c"' "$T/stdin"; then ok "shim: quotes and backslashes escaped in the config"; else bad shim-escape "$(cat "$T/stdin")"; fi
 
 bash -n "$HERE/lab.sh" && ok "lab.sh parses" || bad lab.sh "syntax"
+# the listeners' READY address count is checked against the expected count for both listener services
+if [ "$(grep -c 'labsrv.py" ready open "$(wc -w <<<"$OPEN_IPS")"' "$HERE/lab.sh")" = 1 ] && [ "$(grep -c 'labsrv.py" ready count 2 ||' "$HERE/lab.sh")" = 1 ]; then
+	ok "lab.sh checks the READY address count of open-srv and ctl-srv"
+else
+	bad ready-wiring "lab.sh does not check the READY address count of both listeners"
+fi
 
 # C2: once pins.json holds a value, lab.sh refuses an option that differs from it (before any Docker work)
 mkdir -p "$T/lab" && cp "$HERE"/*.sh "$HERE"/*.json "$HERE"/*.py "$T/lab/"

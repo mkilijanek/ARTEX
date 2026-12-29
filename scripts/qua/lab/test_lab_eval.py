@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Synthetic self-tests of lab_eval.py (no Docker, no network). Run: python3 -I scripts/qua/lab/test_lab_eval.py"""
+"""Synthetic self-tests of lab_eval.py and labsrv.py's argument checks (no Docker, no network). Run: python3 -I scripts/qua/lab/test_lab_eval.py"""
 import hashlib
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import types
@@ -12,6 +13,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import lab_eval as le  # noqa: E402
+import labsrv  # noqa: E402
 
 MANIFEST = os.path.join(HERE, "manifest.json")
 FROZEN = "a" * 64
@@ -476,6 +478,42 @@ class AggregateTests(unittest.TestCase):
     def test_no_calibration(self):
         cal, c = self.files()
         self.assertEqual(self.agg("", c)["verdict"], "INCONCLUSIVE")
+
+
+
+class LabsrvTests(unittest.TestCase):
+    """A listener given no address must not report READY, and the harness must check the address count it reports.
+    Only argument handling runs here: every case exits before a socket is opened."""
+    SRV = os.path.join(HERE, "labsrv.py")
+
+    def run_srv(self, *args, stdin=""):
+        return subprocess.run([sys.executable, "-I", self.SRV, *args], input=stdin, capture_output=True, text=True,
+                              timeout=20)
+
+    def test_empty_address_list_refused(self):
+        for kind, ports, addrs in (("open", "22,80", ""), ("count", "22", ","), ("open", "", "198.51.100.2")):
+            p = self.run_srv(kind, ports, addrs)
+            self.assertEqual(p.returncode, 1, (kind, ports, addrs, p.stderr))
+            self.assertNotIn("READY", p.stdout)
+            self.assertIn("refusing to report READY", p.stderr)
+
+    def test_ready_addresses_parse(self):
+        log = ("open-srv-1  | READY open 22,80 on 1 address(es)\n"
+               "open-srv-1  | READY open 22,80 on 2 address(es)\n")
+        self.assertEqual(labsrv.ready_addresses(log, "open"), 2)
+        self.assertIsNone(labsrv.ready_addresses(log, "count"))
+        self.assertIsNone(labsrv.ready_addresses("READY ct\n", "open"))
+        self.assertEqual(labsrv.ready_addresses("READY count 22,80,443,8080 on 0 address(es)\n", "count"), 0)
+
+    def test_ready_check(self):
+        line = "x | READY open 22,80 on 2 address(es)\n"
+        self.assertEqual(self.run_srv("ready", "open", "2", stdin=line).returncode, 0)
+        for args, stdin in ((("open", "3"), line), (("count", "2"), line), (("open", "0"), line),
+                            (("open", "0"), "READY open 22 on 0 address(es)\n"), (("open", "2"), ""),
+                            (("open", "2"), "READY open 22,80\n")):
+            p = self.run_srv("ready", *args, stdin=stdin)
+            self.assertEqual(p.returncode, 1, (args, stdin))
+            self.assertIn("expected", p.stderr)
 
 
 if __name__ == "__main__":

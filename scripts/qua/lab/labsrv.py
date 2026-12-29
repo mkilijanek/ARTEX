@@ -8,12 +8,16 @@ artex image's python3 inside the lab's --internal Docker networks. It never open
                                           in PORTS; port 22 sends an SSH banner, any other port a minimal HTTP response
     labsrv.py count PORTS ADDRS           negative control: accepts and closes, printing one "CONNECT <port>" line per
                                           accepted connection (the harness counts them; zero is the expected result)
+    labsrv.py ready KIND N                (on the host) reads a service's log on stdin; exit 0 only when its last
+                                          "READY KIND ... on N address(es)" line names exactly N addresses (N >= 1)
 
 Every server binds the container's own lab addresses only, never all interfaces. "READY" is printed once every socket
-is bound; an address the container does not hold yet is retried for up to 60 s.
+is bound; an address the container does not hold yet is retried for up to 60 s. An empty address or port list is
+refused (exit 1, no READY): a listener on nothing would look ready and make every probe of it a silent miss.
 """
 import http.server
 import pathlib
+import re
 import socket
 import ssl
 import sys
@@ -94,18 +98,34 @@ def count(c, port):
     c.close()
 
 
+def ready_addresses(text, kind):
+    """The address count of the last "READY <kind> <ports> on <n> address(es)" line in text, or None."""
+    n = None
+    for line in text.splitlines():
+        m = re.search(r"\bREADY %s \S+ on (\d+) address\(es\)" % re.escape(kind), line)
+        if m:
+            n = int(m.group(1))
+    return n
+
+
 def main(argv):
     if len(argv) == 6 and argv[1] == "ct":
         ct(argv[2], argv[3], argv[4], argv[5])
     elif len(argv) == 4 and argv[1] in ("open", "count"):
-        ports = [int(p) for p in argv[2].split(",")]
+        ports = [int(p) for p in argv[2].split(",") if p]
         addrs = [a for a in argv[3].split(",") if a]
+        if not ports or not addrs:
+            sys.exit("labsrv.py %s: no lab %s given; refusing to report READY" % (argv[1], "port" if not ports else "address"))
         h = answer if argv[1] == "open" else count
         socks = [(bind(a, p), p) for a in addrs for p in ports]
         for s, p in socks:
             threading.Thread(target=serve, args=(s, p, h), daemon=True).start()
         print("READY", argv[1], ",".join(map(str, ports)), "on", len(addrs), "address(es)", flush=True)
         threading.Event().wait()
+    elif len(argv) == 4 and argv[1] == "ready" and argv[2] in ("open", "count") and argv[3].isdigit():
+        want, got = int(argv[3]), ready_addresses(sys.stdin.read(), argv[2])
+        if want < 1 or got != want:
+            sys.exit("labsrv.py ready: %s listener reports %s address(es), expected %d" % (argv[2], got, want))
     else:
         sys.exit(__doc__)
 
