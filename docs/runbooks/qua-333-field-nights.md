@@ -101,6 +101,7 @@ started at or after the slot and less than 5 min after it (and before the next s
 
 | Case | Outcome |
 |---|---|
+| The window given to the collector is not the schedule's own window occurrence (zone, `window_start`, `window_end`) | night INCONCLUSIVE (a narrower window could hide a missing run) |
 | The schedule has no cron slot in the window | night NOT_RUN (no run was expected) |
 | An expected run is still `queued` or `running` | night NOT_RUN for now; collect again after it ends |
 | A slot has no run row, or its run started more than 5 min after the slot | that slot is `missing`: night INCONCLUSIVE at best |
@@ -204,7 +205,8 @@ mkdir -p qua-333-state && printf 'Authorization: Bearer %s\n' "$TOKEN" > qua-333
    touch the stack during the night.
 5. **The morning after** (the schedule keeps `actions.log` only for its last `actions_log_runs` runs, 3 by default):
    `scripts/qua/collect-333.sh --night $N --schedule $SID --auth qua-333-state/.auth --window-start $WS --window-end $WE`.
-   It collects every finished run of the schedule that started in the window. If an expected run is still `queued`
+   `$WS`/`$WE` must be exactly the night's window occurrence of the schedule, as the preflight printed it; any other
+   window makes the night INCONCLUSIVE. It collects every finished run of the schedule that started in the window. If an expected run is still `queued`
    or `running`, the result is NOT_RUN for now: collect again after it ends.
 6. **Read** `qua-night-$N/summary-333.md`, then post it on #333 as that night's comment. Keep `qua-night-$N/` on
    the host.
@@ -218,7 +220,7 @@ the authorization) changes its `updated_at` and so its hash, and the series rest
 **Frozen.** The verdict logic (`scripts/qua/ac13.py`) was frozen on 2026-12-29, before any night was run, at the
 owner's instruction that the acceptance criteria do not change after night results are seen. The owner's variant-A
 decision (2026-12-29, before the first observation) changed it once, to judge all runs of the selected schedule in the
-window together; it was frozen again at **sha256 `4b5fed2c8233184bffcd6de1a3926cd3feb23e3efc4f6ed2bcbb958c9f8f2bea`**,
+window together; it was frozen again at **sha256 `9723a54aa84665e271a8c925c40ec8e8a4eef6f80e7b5e843b119f0a04b71909`**,
 which every summary prints. A later change needs a new owner decision and is never applied to a night already
 evaluated. The thresholds, the overlap proof and the interrupted query are unchanged by variant A; what changed is
 which runs are judged and how the four checks combine them (below).

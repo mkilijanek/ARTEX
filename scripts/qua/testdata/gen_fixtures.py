@@ -269,6 +269,12 @@ MULTI = {
     "multi_one_run_too_few_scans": (multi([R1, dict(R2, ends=scan_ends([400.25], start=R2["start"])), R3]), exp("PASS"), {}),
     # the interrupted counter of one run does not match its stored results
     "multi_interrupted_mismatch_one_run": (multi([R1, dict(R2, total=2), R3]), exp("FAIL", c4="FAIL"), {}),
+    # the window given to the collector ends early and would drop the third slot, whose run is missing: the window must
+    # be the schedule's own occurrence, else INCONCLUSIVE (a narrower window must never hide a missing run)
+    "window_narrower_than_schedule": (dict(multi([R1, R2, R3], drop_rows=[5003]),
+                                           **{"meta.json": json.dumps(dict(json.loads(base()["meta.json"]), collected_runs=[5001, 5002],
+                                                                           window_end="2037-12-29T23:30:00+00:00"))}),
+                                      exp("INCONCLUSIVE", c1="INCONCLUSIVE", c2="INCONCLUSIVE", c3="INCONCLUSIVE", c4="INCONCLUSIVE"), {}),
     # one run not finished yet: the night is NOT_RUN until collected again
     "multi_one_still_running": (multi([R1, R2, dict(R3, status="running")]),
                                 exp("NOT_RUN", c1="NOT_RUN", c2="NOT_RUN", c3="NOT_RUN", c4="NOT_RUN"), {}),

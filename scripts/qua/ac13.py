@@ -350,6 +350,25 @@ def expected_slots(settings, ws, we):
         return None
 
 
+def window_occurrence(settings, ws):
+    """The schedule's own window occurrence that starts on the local date of ws: window_start .. window_end in the
+    schedule's zone, crossing midnight when end <= start (as asm/window.go). None if it cannot be computed."""
+    tz = load_tz(str(settings.get("timezone") or ""))
+    hm = [re.fullmatch(r"(\d\d):(\d\d)", str(settings.get(k) or "")) for k in ("window_start", "window_end")]
+    if tz is None or not all(hm):
+        return None
+    (h0, m0), (h1, m1) = ((int(m.group(1)), int(m.group(2))) for m in hm)
+    day = ws.astimezone(tz).date()
+    try:
+        s = dt.datetime(day.year, day.month, day.day, h0, m0, tzinfo=tz)
+        e = dt.datetime(day.year, day.month, day.day, h1, m1, tzinfo=tz)
+    except ValueError:
+        return None
+    if e <= s:
+        e = dt.datetime.combine(day + dt.timedelta(days=1), dt.time(h1, m1), tzinfo=tz)
+    return s.astimezone(dt.timezone.utc), e.astimezone(dt.timezone.utc)
+
+
 def match_slots(slots, rows, sid, ws, we):
     """Each expected slot takes the earliest row of the schedule that started in [slot, min(slot + SLOT_MATCH, next slot)).
     Rows in the window that match no slot (an admin run-now, a late start) are excluded and counted. Rows flagged
@@ -493,6 +512,12 @@ def analyze(e):
     if ws is None or we is None or we <= ws or not isinstance(sid, int):
         return finish(INCONCLUSIVE, "the night's window or schedule is not known")
     settings = read_json(os.path.join(e, "schedule-settings.json")) or {}
+    occ = window_occurrence(settings, ws)
+    if occ is None:
+        return finish(INCONCLUSIVE, "the schedule's window cannot be read")
+    if occ != (ws, we):
+        # a narrower window would drop expected slots, and a missing run in them could pass unseen
+        return finish(INCONCLUSIVE, "the window given to the collector is not the schedule's window occurrence")
     slots = expected_slots(settings, ws, we)
     if slots is None:
         return finish(INCONCLUSIVE, "the expected runs cannot be computed (schedule cron or time zone not readable)")
