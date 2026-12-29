@@ -257,6 +257,26 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 	return tx.Commit()
 }
 
+// FindingRetestIDsForTask lists the retests, in every status, of the findings that task
+// taskID filed. Their runner sandboxes and workspaces (retest-<id>) belong to that task.
+func (d *DB) FindingRetestIDsForTask(taskID int64) ([]int64, error) {
+	rows, err := d.Query(`SELECT r.id FROM finding_retests r JOIN findings f ON f.id = r.finding_id
+	WHERE f.task_id = $1 ORDER BY r.id`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 func (d *DB) RecoverFindingRetests() error {
 	_, err := d.Exec(`UPDATE finding_retests SET status='stopped', error='Server restarted; the retest was interrupted, please start it again', finished_at=now() WHERE status IN ('pending','running')`)
 	return err

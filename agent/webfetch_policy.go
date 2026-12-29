@@ -442,6 +442,9 @@ func stateFrom(ctx context.Context) *fetchState {
 func (g *TargetGuard) Check(ctx context.Context, u *url.URL) (context.Context, error) {
 	pol := currentTargetPolicy()
 	ri := RunInfoFrom(ctx)
+	if info, ok := SandboxRunInfoFromContext(ctx); ok && ri.TaskID == 0 {
+		ri.TaskID = info.RulesTaskID
+	}
 	st := &fetchState{ri: ri, pol: pol, resolve: pol.cp.Resolver, checked: map[string][]netip.Addr{}}
 	if st.resolve == nil {
 		st.resolve = systemResolver
