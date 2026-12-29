@@ -42,6 +42,7 @@ var BuildVersion = "dev"
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
 type Server struct {
+	evKeys *evidenceKeyring // evidence public-ID key (keyring.go)
 	m      *Manager
 	engine *Engine
 	ctx    context.Context
@@ -201,6 +202,22 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
 	for _, o := range opts {
 		o(s)
+	}
+	// The secret of the public evidence snapshot IDs (B2, #656): persistent,
+	// in <data>/secrets, never created silently over existing evidence
+	// (keyring.go).
+	var hasEvidence func() bool
+	if m.pg != nil {
+		hasEvidence = m.pg.HasEvidenceSnapshots
+	}
+	s.evKeys = newEvidenceKeyring(dataDir, keyDir, hasEvidence)
+	s.evKeys.init()
+	if m.pg != nil {
+		// From now on recorded request heads are the observed request (#670
+		// review R8); exchanges recorded earlier are labelled forwarded_or_unknown.
+		if _, err := m.pg.MarkEvidenceObservedSince(time.Now()); err != nil {
+			log.Printf("[evidence] cannot record the observed-head cutover; heads are labelled forwarded_or_unknown: %v", err)
+		}
 	}
 	s.engine.SetSandbox(s.sandboxClient, s.sandboxMode, dataDir)
 	s.retestSweepDone = make(chan struct{})
@@ -873,6 +890,7 @@ func (s *Server) Handler() http.Handler {
 	rt.Route("GET /api/exploration/findings/stats", routeAny, s.findingStats)
 	rt.Route("GET /api/exploration/findings/export", routeAny, s.findingsExport)
 	s.registerFindingTraffic(rt)
+	s.registerEvidenceKeyRoutes(rt)
 	s.registerFindingDetections(rt)
 	s.registerFindingComments(rt)
 	rt.Route("GET /api/exploration/findings/{id}", routeAny, s.getFinding)
@@ -909,6 +927,8 @@ func (s *Server) Handler() http.Handler {
 	rt.Route("GET /api/traffic/exchange", routeAny, s.getTrafficExchange)
 	rt.Route("GET /api/traffic/blob", routeAny, s.getTrafficBlob)
 	rt.Route("POST /api/traffic/ingest", routeAny, s.ingestTraffic)
+	rt.Route("GET /api/traffic/maintenance", routeAny, s.getTrafficMaintenance)
+	rt.Route("POST /api/traffic/maintenance/physical-cleanup", routeAdmin, s.startTrafficPhysicalCleanup)
 	rt.Route("GET /api/commands", routeAdmin, s.pgListCommands)
 	rt.Route("GET /api/commands/stats", routeAny, s.pgToolStats) // aggregate call counts per tool
 	rt.Route("GET /api/llm/records", routeAdmin, s.pgListLLMRecords)
@@ -1097,10 +1117,15 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	if d := diskHealth(); d != nil {
 		out["disk"] = d // same numbers as /api/health, for the authenticated UI
 	}
+	if s.evKeys != nil {
+		st := s.evKeys.Status()
+		out["evidence_id_key"] = map[string]any{"state": st["state"], "ids_served": st["ids_served"]}
+	}
 	if tr := s.m.Traffic(); tr != nil {
 		c, _ := tr.Count()
 		out["traffic"] = c
 		out["traffic_enabled"] = true
+		out["traffic_maintenance"] = tr.Maintenance()
 	}
 	if counts, err := s.m.Assets().CountsByType(); err == nil {
 		total := 0
@@ -3593,7 +3618,86 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 		"page":      page,
 		"size":      size,
 		"exchanges": trafficDTOs(ex),
+		// #656 cleanup states and recording status (traffic/maintenance.go).
+		"maintenance": tr.Maintenance(),
 	})
+}
+
+// getTrafficMaintenance reports the #656 cleanup states of the traffic store
+// (logical, index, physical) and whether recording is paused for maintenance.
+func (s *Server) getTrafficMaintenance(w http.ResponseWriter, r *http.Request) {
+	tr := s.m.Traffic()
+	if tr == nil {
+		writeJSON(w, 200, map[string]any{"enabled": false})
+		return
+	}
+	writeJSON(w, 200, tr.Maintenance())
+}
+
+// startTrafficPhysicalCleanup is the administrator's maintenance-window action:
+// it starts the pending physical cleanup (VACUUM) of the traffic store, which
+// pauses recording while it runs. Progress and the count of observations not
+// recorded are reported by GET /api/traffic/maintenance.
+//
+// With {"force": true} it is the explicit forced cleanup (#670 F1): it puts a
+// cleanup reported done or not needed back to pending and starts it, with the
+// same disk check and recording pause. Every request is audited.
+func (s *Server) startTrafficPhysicalCleanup(w http.ResponseWriter, r *http.Request) {
+	tr := s.m.Traffic()
+	if tr == nil {
+		writeErr(w, 409, "traffic recording is not enabled")
+		return
+	}
+	var req struct {
+		Force bool `json:"force"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, 400, "invalid JSON body")
+			return
+		}
+	}
+	start := tr.StartPhysicalCleanup
+	action := "start"
+	if req.Force {
+		start, action = tr.ForcePhysicalCleanup, "force"
+	}
+	err := start()
+	s.auditTrafficMaintenance(r, action, err)
+	switch {
+	case errors.Is(err, traffic.ErrCleanupNotPending), errors.Is(err, traffic.ErrCleanupBusy), errors.Is(err, traffic.ErrCleanupNotReady):
+		writeErr(w, 409, err.Error())
+	case errors.Is(err, traffic.ErrCleanupNoSpace):
+		writeErr(w, 507, err.Error())
+	case err != nil:
+		writeErr(w, 500, err.Error())
+	default:
+		writeJSON(w, 202, tr.Maintenance())
+	}
+}
+
+const trafficMaintenanceAuditSetting = "traffic_maintenance_audit"
+
+// auditTrafficMaintenance records an administrator's physical-cleanup request
+// (actor, action, outcome) in the server log and in a bounded settings list.
+func (s *Server) auditTrafficMaintenance(r *http.Request, action string, err error) {
+	ev := map[string]any{"action": action, "by": operatorSubject(r), "at": time.Now().UTC().Format(time.RFC3339), "ok": err == nil}
+	if err != nil {
+		ev["error"] = err.Error()
+	}
+	raw, _ := json.Marshal(ev)
+	log.Printf("[traffic] [audit] physical cleanup %s", raw)
+	var list []map[string]any
+	if v, ok, gerr := s.m.pg.GetSetting(trafficMaintenanceAuditSetting); gerr == nil && ok {
+		_ = json.Unmarshal([]byte(v), &list)
+	}
+	list = append(list, ev)
+	if len(list) > 50 {
+		list = list[len(list)-50:]
+	}
+	if b, merr := json.Marshal(list); merr == nil {
+		_ = s.m.pg.SetSetting(trafficMaintenanceAuditSetting, string(b))
+	}
 }
 
 // getTrafficHosts returns distinct recorded hosts with counts, for the page's

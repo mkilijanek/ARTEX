@@ -19,6 +19,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/mkilijanek/artex/httphead"
 )
 
 // Synthetic credential only: base64("synth:secret").
@@ -164,12 +166,37 @@ func storedReqHeads(t *testing.T, tr *Traffic) map[string]string {
 	return out
 }
 
+// assertHeadClean fails if a stored or served head still carries proxy
+// authentication material. Under the evidence policy (B1, #656) the other
+// hop-by-hop headers are evidence and may stay; see assertHopEvidenceKept.
 func assertHeadClean(t *testing.T, where, head string) {
 	t.Helper()
-	low := strings.ToLower(head)
-	for _, bad := range []string{synthProxyCred, "proxy-authorization", "proxy-connection", "keep-alive", "x-hop"} {
-		if strings.Contains(low, strings.ToLower(bad)) {
-			t.Errorf("%s contains %q:\n%s", where, bad, head)
+	if strings.Contains(head, synthProxyCred) {
+		t.Errorf("%s contains the synthetic proxy credential", where)
+	}
+	// A header value may name Proxy-Authorization (Connection, Trailer) and is
+	// evidence; a line carrying the header itself is not.
+	for _, line := range strings.FieldsFunc(head, func(r rune) bool { return r == '\n' || r == '\r' }) {
+		if name, _, ok := strings.Cut(line, ":"); ok && httphead.IsEvidenceRemoved(name) {
+			t.Errorf("%s still has a %s line", where, strings.TrimSpace(name))
+		}
+	}
+}
+
+// assertHopEvidenceKept checks that a stored head kept the hop-by-hop headers
+// setEndToEndAndHopHeaders set, and the end-to-end header Connection names:
+// evidence is the observed request, not the forwarded one.
+func assertHopEvidenceKept(t *testing.T, where, head string) {
+	t.Helper()
+	h := headLinesToHeader(head)
+	for k, want := range map[string]string{
+		"Proxy-Connection": "keep-alive",
+		"Keep-Alive":       "timeout=5",
+		"Connection":       "X-Hop",
+		"X-Hop":            "synthetic-hop-value",
+	} {
+		if got := h.Get(k); got != want {
+			t.Errorf("%s: evidence header %s = %q, want %q", where, k, got, want)
 		}
 	}
 }
@@ -266,6 +293,9 @@ func TestRecordingProxyStripsProxyCredentialsPlainHTTP(t *testing.T) {
 	for id, head := range heads {
 		ids = append(ids, id)
 		assertHeadClean(t, "req_head "+id, head)
+		// B1: the stored head is the observed request, so the hop-by-hop
+		// headers the target never saw are still evidence here.
+		assertHopEvidenceKept(t, "req_head "+id, head)
 		for _, want := range []string{
 			"Authorization: Bearer synthetic-end-to-end-token\n",
 			"Cookie: session=synthetic-cookie\n",
@@ -411,8 +441,9 @@ func TestRecordingProxyKeepsWebSocketHandshake(t *testing.T) {
 }
 
 // TestRecordStripsHopHeadersWithoutHook checks the store filter on its own: a
-// flow that never went through Requestheaders still records no proxy credential
-// and no hop-by-hop header, while end-to-end headers stay.
+// flow that never went through Requestheaders still records no proxy
+// credential, while end-to-end headers and the other hop-by-hop headers stay
+// as evidence.
 func TestRecordStripsHopHeadersWithoutHook(t *testing.T) {
 	tr, _ := openTraffic(t)
 	f := newFlow("api.example.com", "GET", "/v1/data", nil, []byte(`{"ok":true}`))
@@ -423,6 +454,7 @@ func TestRecordStripsHopHeadersWithoutHook(t *testing.T) {
 	id := onlyExchangeID(t, tr)
 	head := storedReqHeads(t, tr)[id]
 	assertHeadClean(t, "req_head", head)
+	assertHopEvidenceKept(t, "req_head", head)
 	assertEndToEndHeaders(t, "req_head", headLinesToHeader(head))
 	assertExportsClean(t, tr, "api.example.com", []string{id})
 }
@@ -531,9 +563,9 @@ func TestReadPathsSanitizeStoredHeads(t *testing.T) {
 func TestSanitizeRequestHead(t *testing.T) {
 	cases := []struct{ name, in, want string }{
 		{
-			name: "drops hop-by-hop and Connection-named headers case-insensitively",
+			name: "drops only the proxy credential; hop-by-hop and Connection-named headers are evidence",
 			in:   "GET / HTTP/1.1\nHost: h\nproxy-authorization: " + synthProxyAuth + "\nConnection: X-Hop, keep-alive\nx-hop: v\nKeep-Alive: 5\nAuthorization: Bearer t\nCookie: c=1\n",
-			want: "GET / HTTP/1.1\nHost: h\nAuthorization: Bearer t\nCookie: c=1\n",
+			want: "GET / HTTP/1.1\nHost: h\nConnection: X-Hop, keep-alive\nx-hop: v\nKeep-Alive: 5\nAuthorization: Bearer t\nCookie: c=1\n",
 		},
 		{
 			name: "keeps CRLF and a legacy body after the blank line",

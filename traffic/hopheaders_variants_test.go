@@ -143,6 +143,7 @@ func TestRecordingProxyRawHeaderVariants(t *testing.T) {
 		{"/ws-plain-two-conn", "Connection: Upgrade\r\nConnection: X-Smuggle\r\nUpgrade: websocket\r\nProxy-Authorization: " + synthProxyAuth + "\r\n", ""},
 		{"/obs-fold", "Proxy-Authorization: Basic\r\n " + synthProxyCred + "\r\n", ""},
 		{"/space-colon", "Proxy-Authorization : " + synthProxyAuth + "\r\n", ""},
+		{"/h2c", "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\nProxy-Authorization: " + synthProxyAuth + "\r\n", ""},
 		{"/chunked-trailer", "Proxy-Authorization: " + synthProxyAuth + "\r\nTransfer-Encoding: chunked\r\nTrailer: Proxy-Authorization\r\nTe: trailers\r\n",
 			"5\r\nhello\r\n0\r\nProxy-Authorization: " + synthProxyAuth + "\r\n\r\n"},
 	}
@@ -172,24 +173,51 @@ func TestRecordingProxyRawHeaderVariants(t *testing.T) {
 		if strings.Contains(seen, synthProxyCred) || strings.Contains(strings.ToLower(seen), "proxy-authorization") {
 			t.Errorf("%s: target saw the proxy credential:\n%s", v.path, seen)
 		}
+		if v.path == "/h2c" && strings.Contains(strings.ToLower(seen), "h2c") {
+			t.Errorf("%s: the forwarding policy let the h2c upgrade through:\n%s", v.path, seen)
+		}
 		if v.path == "/chunked-trailer" && !strings.Contains(seen, "body: hello") {
 			t.Errorf("%s: chunked body did not arrive intact:\n%s", v.path, seen)
 		}
 	}
-	for _, p := range []string{"/lower-dup", "/conn-nominated", "/chunked-trailer"} {
+	for _, p := range []string{"/lower-dup", "/conn-nominated", "/chunked-trailer", "/h2c"} {
 		if _, _, ok := log.get(p); !ok {
 			t.Errorf("%s: never reached the target (status %d); a legitimate request was lost", p, status[p])
 		}
 	}
 	var ids []string
+	byPath := map[string]string{}
 	for id, head := range storedReqHeads(t, tr) {
 		ids = append(ids, id)
 		assertHeadClean(t, "req_head "+id, head)
+		if f := strings.Fields(strings.SplitN(head, "\n", 2)[0]); len(f) > 1 {
+			byPath[f[1]] = head
+		}
 	}
 	if len(ids) == 0 {
 		t.Fatal("nothing was recorded")
 	}
 	assertExportsClean(t, tr, "127.0.0.1", ids)
+	// B1: the stored head is the observed request. Framing and connection
+	// headers the target never saw are kept as evidence, Transfer-Encoding
+	// included (Go's parser moves it out of the header map; observedHeaders
+	// puts it back).
+	for path, wants := range map[string][]string{
+		"/chunked-trailer": {"Transfer-Encoding: chunked\n", "Te: trailers\n", "Trailer: Proxy-Authorization\n"},
+		"/conn-nominated":  {"Connection: proxy-authorization, keep-alive\n"},
+		"/h2c":             {"Connection: Upgrade, HTTP2-Settings\n", "Upgrade: h2c\n", "Http2-Settings: AAMAAABkAAQAAP__\n"},
+	} {
+		head, ok := byPath[path]
+		if !ok {
+			t.Errorf("%s was not recorded", path)
+			continue
+		}
+		for _, want := range wants {
+			if !strings.Contains(head, want) {
+				t.Errorf("%s: stored head lost evidence %q:\n%s", path, want, head)
+			}
+		}
+	}
 }
 
 // upstreamProxyLog is a synthetic upstream HTTP proxy: it records the headers of

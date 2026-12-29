@@ -401,9 +401,9 @@ RUN chmod +x /app/artex /app/start.sh
 # a host mount (docker-compose.yml). Without a mount /app/skills simply is the image's own copy.
 COPY --chown=0:0 skills/ /app/skills.dist/
 COPY --chown=0:0 skills/ /app/skills/
-# persistence point for data/ (SQLite, workspaces, evidence). jwt.key is NOT in it: the server keeps
-# the signing key next to the executable (/app/jwt.key, root 0600), in the container's writable layer.
-# Recreating the container generates a new key and every user must log in again.
+# persistence point for data/ (SQLite traffic index, task files, secrets/evidence-id.key). jwt.key is
+# NOT in it: the server keeps the signing key next to the executable (/app/jwt.key, root 0600), in the
+# container's writable layer. Recreating the container generates a new key and every user must log in again.
 VOLUME ["/app/data"]
 # The recording proxy has no authentication, so it listens on the container's own loopback only:
 # the panel's clients reach it there, and nothing outside the container can (issue 657).
