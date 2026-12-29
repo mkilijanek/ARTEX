@@ -20,6 +20,7 @@ import (
 	"github.com/mkilijanek/Norma/agentcore"
 	actool "github.com/mkilijanek/Norma/tool"
 	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/sandbox"
 )
 
 // Egress policy for WebFetch and the custom http tool (Phase D.1, design D1/D6).
@@ -47,6 +48,9 @@ const (
 	// hop (ARTEX_SANDBOX=required). The reason is fixed; the sandbox's own text names hosts
 	// and resolved addresses and stays out of the tool result.
 	SandboxEgressDenied = "SANDBOX_EGRESS_DENIED"
+	// TaskScopeDenied: outside ARTEX_SANDBOX=required mode, the authorised scope of the task the run is bound to
+	// (task_scope, #794) does not include the destination or a redirect hop. The reason is fixed.
+	TaskScopeDenied = "TASK_SCOPE_DENIED"
 )
 
 // ErrPolicyRefused matches every *TargetError with errors.Is: a refusal by the egress target
@@ -56,6 +60,7 @@ var ErrPolicyRefused = errors.New("egress policy refusal")
 // Fixed reasons of the dial-time refusals.
 const (
 	reasonSandboxScope    = "the task's sandbox egress scope does not allow this destination"
+	reasonTaskScope       = "the destination is outside the task's authorised scope (task_scope), which applies with ARTEX_SANDBOX=off too"
 	reasonSandboxMismatch = "the sandbox resolved the destination to an address the egress policy did not check for that name"
 )
 
@@ -379,6 +384,8 @@ type fetchState struct {
 
 	rulesLoaded  bool
 	block, allow []db.AssetInterceptRule
+	scope        *sandbox.EgressPolicy // the task scope outside required mode (#794); nil: none applies
+	scopeLoaded  bool
 	rulesTask    int64 // the task whose rules were loaded: the run's own, else RulesTaskIDFrom (#794); 0 = global only
 
 	mu          sync.Mutex
@@ -617,6 +624,20 @@ func (g *TargetGuard) checkURL(ctx context.Context, st *fetchState, u *url.URL, 
 					break
 				}
 			}
+		}
+		ips = pin
+	}
+	// The task's authorised scope, cumulative with the rules (#794): outside required mode a task-bound run reaches only
+	// a destination in its task_scope, and dials only the resolved addresses the scope admits (the same decision the
+	// required mode's sandbox policy makes; it applies there through the sandbox layers instead).
+	if !st.scopeLoaded {
+		st.scope, _ = offModeScope(ctx)
+		st.scopeLoaded = true
+	}
+	if st.scope != nil {
+		pin, err := st.scope.AllowedAddrs(host, ips)
+		if err != nil {
+			return st.refuse(hop, TaskScopeDenied, reasonTaskScope)
 		}
 		ips = pin
 	}

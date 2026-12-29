@@ -112,6 +112,13 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				if !directVisible && !skillGated {
 					continue // neither directly visible nor referenced by a visible skill
 				}
+				stdio := m.Transport == "stdio"
+				if stdio && agent.ProcessToolRefusal(ctx, "stdio MCP server") != "" {
+					// A stdio server is a process on the server: a task-bound run outside required mode does not
+					// start it, because the task's authorised scope cannot be enforced on it (#794).
+					log.Printf("[mcp] %s not started for a task-bound run: ARTEX_SANDBOX=off cannot confine a stdio server to the task's scope", m.Name)
+					continue
+				}
 				cl, err := assemblyConnectMCP(ctx, m)
 				if err != nil {
 					log.Printf("[mcp] %s connect failed: %v", m.Name, err)
@@ -130,7 +137,11 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 					// MCP tools return target-influenced content (browser pages, remote
 					// analyses). Flag it in the description (cached prompt + on-demand
 					// schema) so the model treats their output as data, not instructions.
-					extra = append(extra, agent.DecorateTool(t, t.Description()+mcpUntrustedNote, nil))
+					dt := agent.DecorateTool(t, t.Description()+mcpUntrustedNote, nil)
+					if stdio {
+						dt = agent.ScopeUnenforceableTool(dt) // refused per call for a task-bound run outside required mode (#794)
+					}
+					extra = append(extra, dt)
 					allNames = append(allNames, t.Name())
 					serverTools[m.Name] = append(serverTools[m.Name], t.Name())
 					if directVisible && !skillGated {
@@ -372,7 +383,8 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		// web_search), NOT by tools-table binding. When on, inject the 5 shell_* tools
 		// and COUPLE the Bash description addendum so it points at shell_open — and never
 		// dangles when off. See docs/interactive-shell-design.md §14.2.
-		if !actool.InteractiveShellDisabled() && !agent.SandboxRequired() {
+		// Not for a task-bound run outside required mode either: the PTY runs on the server, outside the task's scope (#794).
+		if !actool.InteractiveShellDisabled() && !agent.SandboxRequired() && agent.ProcessToolRefusal(ctx, "shell_open") == "" {
 			if a, err := pg.GetAgentByKey(agentKey); err == nil && a != nil && a.InteractiveShell {
 				out = append(out, actool.ShellSessionTools()...)
 				for i, t := range out {

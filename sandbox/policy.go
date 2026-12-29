@@ -250,6 +250,43 @@ func (p *EgressPolicy) resolve(ctx context.Context, host string) ([]netip.Addr, 
 	return out, nil
 }
 
+// AllowedAddrs applies the scope to a destination the caller has resolved itself (the panel's target policy, which
+// must not resolve a second time): the decision ResolveAndCheck makes, over every address. A literal IP must be in
+// the scope CIDRs. A name must match the scope domains; of its addresses, those in the scope CIDRs and those that are
+// not default-denied (private, metadata, IPv6) are returned, and none of them is a refusal. A name with no addresses
+// (only a remote-resolving proxy can resolve it) is admitted by its name alone. The error text names the host.
+func (p *EgressPolicy) AllowedAddrs(host string, addrs []netip.Addr) ([]netip.Addr, error) {
+	h := strings.TrimSpace(host)
+	h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
+	if h == "" {
+		return nil, errors.New("egress denied: empty host")
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		addr = addr.WithZone("").Unmap()
+		if !p.ipInScopeCIDR(addr) {
+			return nil, fmt.Errorf("egress denied: IP %s is not in task scope CIDRs", addr)
+		}
+		return []netip.Addr{addr}, nil
+	}
+	if !p.domainAllowed(h) {
+		return nil, fmt.Errorf("egress denied: domain %q is not in task scope", h)
+	}
+	if len(addrs) == 0 {
+		return nil, nil
+	}
+	var out []netip.Addr
+	for _, a := range addrs {
+		a = a.WithZone("").Unmap()
+		if p.ipInScopeCIDR(a) || !isDefaultDeniedAddr(a) {
+			out = append(out, a)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("egress denied: %q resolved only to disallowed/private/IPv6 addresses", h)
+	}
+	return out, nil
+}
+
 // ResolveAndCheck validates host against the allowlist, resolves DNS once if host is
 // a domain name, checks every resolved IP against default-deny/private/metadata/IPv6
 // rules, and returns the pinned IP address to dial directly (zero rebinding window).

@@ -1,0 +1,190 @@
+//go:build unix
+
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	actool "github.com/mkilijanek/Norma/tool"
+	"github.com/mkilijanek/artex/agent"
+	"github.com/mkilijanek/artex/db"
+)
+
+// #794 step 2: with ARTEX_SANDBOX=off a task-bound run (a task's own, a retest) is refused every tool that would run a
+// process on the server; a conversation bound to no task keeps them. Each server-side gate is tested on its own.
+
+func scopeTaskCtx() context.Context {
+	return agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: 794})
+}
+func scopeRetestCtx() context.Context {
+	return agent.WithRulesTaskID(agent.WithRunInfo(context.Background(), agent.RunInfo{SessionID: "conv-794"}), 794)
+}
+func scopeChatCtx() context.Context {
+	return agent.WithRunInfo(context.Background(), agent.RunInfo{SessionID: "conv-chat"})
+}
+
+func requireSandboxOff(t *testing.T) {
+	t.Helper()
+	if agent.SandboxRequired() {
+		t.Fatal("test expects ARTEX_SANDBOX=off")
+	}
+}
+
+// Gate: a command custom tool refuses itself, by its own name, before Bash runs.
+func TestCommandCustomToolRefusedForTaskBoundRun(t *testing.T) {
+	requireSandboxOff(t)
+	s := &Server{m: &Manager{dir: t.TempDir()}}
+	marker := filepath.Join(t.TempDir(), "cmd-ran")
+	tool := s.buildCustomTool(&db.Tool{Key: "touch_tool", Kind: "command", Exec: json.RawMessage(`{"command":"touch ` + marker + `"}`)})
+	for name, ctx := range map[string]context.Context{"task": scopeTaskCtx(), "retest": scopeRetestCtx()} {
+		res, err := tool.Call(ctx, json.RawMessage(`{}`), &actool.ToolContext{WorkingDir: t.TempDir()})
+		if err != nil || !res.IsError || !strings.Contains(res.Flatten(), "touch_tool refused: with ARTEX_SANDBOX=off") {
+			t.Fatalf("%s: %v %q", name, err, res.Flatten())
+		}
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("the command ran for a task-bound run")
+	}
+	res, err := tool.Call(scopeChatCtx(), json.RawMessage(`{}`), &actool.ToolContext{WorkingDir: t.TempDir()})
+	if err != nil || res.IsError {
+		t.Fatalf("task-less: %v %q", err, res.Flatten())
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("the command did not run for a conversation bound to no task")
+	}
+	// An http custom tool is not marked: the target policy confines it.
+	httpTool := s.buildCustomTool(&db.Tool{Key: "http_tool", Kind: "http", Exec: json.RawMessage(`{"url":"http://192.0.2.1/"}`)})
+	if res, _ := httpTool.Call(scopeTaskCtx(), json.RawMessage(`{}`), nil); strings.Contains(res.Flatten(), "refused: with ARTEX_SANDBOX=off") {
+		t.Fatalf("http tool refused as a process tool: %q", res.Flatten())
+	}
+}
+
+// Gate: the script tool path refuses a task-bound run itself (the test endpoint and a direct call reach it unwrapped).
+func TestScriptToolRefusedForTaskBoundRun(t *testing.T) {
+	requireSandboxOff(t)
+	s := &Server{m: &Manager{dir: t.TempDir()}}
+	res, err := s.runScriptTool(scopeTaskCtx(), "py_tool", json.RawMessage(`{"code":"print(1)"}`), nil, nil)
+	if err != nil || !res.IsError || !strings.Contains(res.Flatten(), "script tool py_tool refused: with ARTEX_SANDBOX=off") {
+		t.Fatalf("%v %q", err, res.Flatten())
+	}
+}
+
+// Gates: a stdio MCP server is not started for a task-bound run; for a conversation bound to no task it is, and its
+// tools carry the mark, so a task-bound call is still refused.
+func TestStdioMCPNotStartedForTaskBoundRun(t *testing.T) {
+	requireSandboxOff(t)
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skipf("no database config (%v)", err)
+	}
+	pg, err := db.Open(dsn)
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	t.Cleanup(func() { _ = pg.Close() })
+	var connects atomic.Int32
+	oldConnect := assemblyConnectMCP
+	assemblyConnectMCP = func(_ context.Context, m *db.MCPServer) (mcpClient, error) {
+		connects.Add(1)
+		return fakeMCP{name: m.Name}, nil
+	}
+	t.Cleanup(func() { assemblyConnectMCP = oldConnect })
+	ag, _ := pg.GetAgentByKey("worker")
+	if ag == nil {
+		t.Fatal("worker agent missing")
+	}
+	origMCP, _ := pg.AgentVisible(ag.ID, "mcp")
+	origSkills, _ := pg.AgentSkillNames(ag.ID)
+	t.Cleanup(func() {
+		_ = pg.SetAgentVisibilityKind(ag.ID, "mcp", origMCP)
+		_ = pg.SetAgentSkillVisibility(ag.ID, origSkills)
+	})
+	_ = pg.SetAgentSkillVisibility(ag.ID, nil)
+	id, err := pg.SaveMCP(&db.MCPServer{Name: uniq("stdio794"), Transport: "stdio", Command: "true", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pg.DeleteMCP(id) })
+	if err := pg.SetAgentVisibilityKind(ag.ID, "mcp", []int64{id}); err != nil {
+		t.Fatal(err)
+	}
+	wireAgentAugment(pg, t.TempDir(), nil)
+	t.Cleanup(func() { agent.SetToolAugment(nil) })
+
+	for name, ctx := range map[string]context.Context{"task": scopeTaskCtx(), "retest": scopeRetestCtx()} {
+		extra, _, cleanup := agent.ToolAugment()(ctx, "worker")
+		cleanup()
+		if n := fakeMCPNames(extra); len(n) != 0 || connects.Load() != 0 {
+			t.Fatalf("%s: stdio MCP started (connects %d, tools %v)", name, connects.Load(), n)
+		}
+	}
+	extra, _, cleanup := agent.ToolAugment()(scopeChatCtx(), "worker")
+	defer cleanup()
+	if connects.Load() != 1 || len(fakeMCPNames(extra)) != 1 {
+		t.Fatalf("task-less: connects %d tools %v", connects.Load(), fakeMCPNames(extra))
+	}
+	var mcpTool actool.CoreTool
+	for _, tl := range extra {
+		if strings.HasPrefix(tl.Name(), "fakemcp_") {
+			mcpTool = tl
+		}
+	}
+	res, _ := mcpTool.Call(scopeTaskCtx(), json.RawMessage(`{}`), nil)
+	if !res.IsError || !strings.Contains(res.Flatten(), "refused: with ARTEX_SANDBOX=off") {
+		t.Fatalf("a stdio MCP tool ran for a task-bound call: %q", res.Flatten())
+	}
+	if res, _ := mcpTool.Call(scopeChatCtx(), json.RawMessage(`{}`), nil); res.IsError {
+		t.Fatalf("task-less call: %q", res.Flatten())
+	}
+}
+
+// Gate: the interactive shell tools are not injected for a task-bound run.
+func TestInteractiveShellNotOfferedToTaskBoundRun(t *testing.T) {
+	requireSandboxOff(t)
+	if actool.InteractiveShellDisabled() {
+		t.Skip("interactive shell disabled in this build")
+	}
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skipf("no database config (%v)", err)
+	}
+	pg, err := db.Open(dsn)
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	t.Cleanup(func() { _ = pg.Close() })
+	ag, _ := pg.GetAgentByKey("worker")
+	if ag == nil {
+		t.Fatal("worker agent missing")
+	}
+	orig := ag.InteractiveShell
+	if err := pg.SetAgentInteractiveShell("worker", true); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pg.SetAgentInteractiveShell("worker", orig) })
+	wireTools(pg, nil)
+	t.Cleanup(func() { agent.SetToolResolve(nil) })
+	base := []actool.CoreTool{agent.NewBashTool()}
+	hasShell := func(ts []actool.CoreTool) bool {
+		for _, tl := range ts {
+			if strings.HasPrefix(tl.Name(), "shell_") {
+				return true
+			}
+		}
+		return false
+	}
+	for name, ctx := range map[string]context.Context{"task": scopeTaskCtx(), "retest": scopeRetestCtx()} {
+		if hasShell(agent.ToolResolve()(ctx, "worker", base)) {
+			t.Fatalf("%s: interactive shell offered with the sandbox off", name)
+		}
+	}
+	if !hasShell(agent.ToolResolve()(scopeChatCtx(), "worker", base)) {
+		t.Fatal("control: the interactive shell is not offered to a conversation bound to no task")
+	}
+}

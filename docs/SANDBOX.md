@@ -212,6 +212,33 @@ egress proxy and the network are kept; everything else inside the worker (the
 lost, and the next command starts in a fresh worker. A pause with no command in
 flight stops the worker's processes and keeps the container.
 
+## What `off` mode refuses to task runs and retests
+
+**Behaviour change in 0.9.0m (#794).** A task's authorised scope (`task_scope`), its target rules and the global
+target rules apply cumulatively to every run bound to a task, whatever `ARTEX_SANDBOX` says and with or without the
+administrator LAB mode (`ARTEX_INSECURE_ADMIN_LAB`). A run is bound to a task when it is the task's own worker,
+planner or main-agent run, or a turn of a finding retest (which acts for the task that filed the finding). With
+`ARTEX_SANDBOX=off`:
+
+| Path | For a task run or a retest with `ARTEX_SANDBOX=off` |
+|---|---|
+| `WebFetch`, its redirects, `http` custom tools | the panel's target policy checks the URL, every redirect hop and every direct connection against the task's scope as well as the rules; a destination outside the scope is refused with `TASK_SCOPE_DENIED` and is not contacted. The leg to a configured proxy is not checked (the URL and the hops were); the proxy resolves the name itself |
+| `Bash`, `command` and `script` custom tools, interactive shell tools (`shell_*`), the SDK background tools (`Monitor`, `TaskOutput`, `TaskStop`, `TaskList`), stdio MCP servers (including the Playwright `browser` MCP) | refused: they would run on the panel, where the scope cannot be enforced. The session does not get them (its trace says which tools were withheld and why), stdio MCP servers are not started, and a call that still arrives is refused with a message naming `ARTEX_SANDBOX=off` and the reason. Skills that work through `Bash` (bbot, playwright-cli and the like) are therefore unavailable too |
+
+The scope is the one `required` mode enforces (see "Egress scope" below): only operator (`manual`) and goal-agent
+(`agent`) rows and the task's `allow` rules grant anything. A literal IP must lie in a scope CIDR; a name must
+match a scope domain, and of the addresses it resolves to only those in a scope CIDR or public ones are dialled, so a
+private, loopback or link-local target needs an explicit CIDR, as in `required` mode. A task with an empty scope
+reaches no target. If the scope cannot be read, nothing is reached.
+
+Conversations bound to no task are unchanged: their own (global) target rules apply, no task scope, and they keep
+every tool their profile permits. Run the server with `ARTEX_SANDBOX=required` to give task runs `Bash` and the other
+process tools in the task's worker container behind its egress proxy.
+
+Remote MCP servers (`sse`, `http`) are not covered: the remote server makes the connection, so ARTEX cannot confine
+it to a task's scope in any mode. The owner's decision on them is pending (#794); the mechanism that withholds a tool
+from task-bound runs can mark them too.
+
 ## Egress scope
 
 A task's egress allowlist is built from its own scope domains and CIDRs and its
@@ -224,7 +251,8 @@ scope entries or allow rules. Porting the approval record is a follow-up.
 
 ## Known limits
 
-- `ARTEX_SANDBOX=off` keeps the panel-side exposure (tools run in the panel container).
+- `ARTEX_SANDBOX=off` keeps the panel-side exposure for conversations bound to no task (their tools run in the panel
+  container); task runs and retests are limited as described in "What `off` mode refuses to task runs and retests".
 - The panel's own database tools, the file tools and the file manager still run on the panel
   (tool isolation `artex-tool` applies there), not in the worker.
 - **File tools are confined to the task directory.** `Read`, `Write`, `Edit`, `LS`, `Glob` and `Grep` run on the

@@ -155,6 +155,10 @@ func (t *sandboxBashTool) Prompt() string {
 
 func (t *sandboxBashTool) Call(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 	if !SandboxRequired() {
+		// A task-bound run (a task's own, a retest) cannot be confined to its task's scope on the server (#794).
+		if msg := ProcessToolRefusal(ctx, "Bash"); msg != "" {
+			return actool.Errorf(msg), nil
+		}
 		if msg := heavyToolRefusal(input); msg != "" {
 			return actool.Errorf(msg), nil
 		}
