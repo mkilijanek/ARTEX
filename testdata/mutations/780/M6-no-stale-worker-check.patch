@@ -1,0 +1,16 @@
+# run: ^TestExecMovesToANewWorkerWhenASiblingRemovedItsWorker$ ./sandbox
+# expect: FAIL
+diff --git a/sandbox/docker.go b/sandbox/docker.go
+index 2231d004..5daa97ec 100644
+--- a/sandbox/docker.go
++++ b/sandbox/docker.go
+@@ -782,9 +782,6 @@ func (b *DockerBackend) lastCheck(ctx context.Context, tc *taskContainers, stops
+ 	tc.cleanupMu.Lock()
+ 	defer tc.cleanupMu.Unlock()
+ 	gate := b.mayStart(ctx, tc, stops)
+-	if gate == nil && tc.workerID != workerID {
+-		gate = errWorkerRemoved
+-	}
+ 	if err := errors.Join(gate, createErr); err != nil {
+ 		return nil, err
+ 	}
