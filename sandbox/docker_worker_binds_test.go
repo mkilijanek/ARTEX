@@ -292,8 +292,9 @@ func TestDockerWorkerTaskDirAtBothPaths(t *testing.T) {
 	}
 
 	// The worker (uid 30002) created i1/ and its files; open them up so the test user's cleanup of the
-	// roots cannot fail after the assertions passed.
-	if got := run(b, "chmod -R a+rwX "+panel+" && echo ok"); got != "ok" {
+	// roots cannot fail after the assertions passed. Only the entries the worker owns: the rest (the task
+	// dir, the test's own files) belong to the test user, and the worker may not chmod them (EPERM).
+	if got := run(b, fmt.Sprintf("find %s -user %d -exec chmod a+rwX {} + && echo ok", panel, WorkerUID)); got != "ok" {
 		t.Errorf("chmod before teardown: %q", got)
 	}
 

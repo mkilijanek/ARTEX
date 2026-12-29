@@ -1,0 +1,12 @@
+# Partitions of `go test -race ./server` for the release-evidence workflow: name=regex over the top-level test
+# names (matched as `go test -run` does). The plan job proves that every test of ./server at the checked-out SHA
+# matches exactly one line; each partition is its own job and go test binary with -timeout 25m (the ci.yml limit).
+# Same split as the coordinator's rc-gates runner (sized for <= 18 m each under -race).
+asm-a-c=^TestASM[A-C]
+asm-d-f=^TestASM[D-F]
+asm-g-z=^TestASM[G-Z]
+a-c=^Test(A([^S]|S[^M]|SM[^A-Z])|[BC])
+d-l=^Test[D-L]
+m-r=^Test[M-R]
+s=^TestS
+t-z=^Test([T-Z]|[^A-Z])
