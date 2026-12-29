@@ -99,13 +99,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Evidence tools from the workflow's own commit
+      - name: Evidence tools and this workflow file from the workflow's own commit
+        # Full checkout (no sparse cone): the self-test also lints .github/workflows/release-evidence.yml.
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.workflow_sha }}
           path: .evidence-tools
           persist-credentials: false
-          sparse-checkout: scripts/release-evidence
       - run: python3 -I "$EVIDENCE_TOOLS/test_gotest.py"
 
   b19-live:
@@ -132,6 +132,9 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
+          # No Actions cache: the tested code runs in this job, and a cache saved from a dispatch run lands in
+          # main's scope, where release.yml could restore it (cache poisoning). test_gotest.py enforces this.
+          cache: false
       - name: Record the commit and the Docker host
         env:
           SHA: ${{ needs.meta.outputs.sha }}
@@ -255,6 +258,9 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
+          # No Actions cache: the tested code runs in this job, and a cache saved from a dispatch run lands in
+          # main's scope, where release.yml could restore it (cache poisoning). test_gotest.py enforces this.
+          cache: false
       - name: go test -race ./sandbox (as root)
         # Root, as ci.yml's root-only step, so the tests that hand files to the tool user run instead of skipping.
         env:
@@ -310,6 +316,9 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
+          # No Actions cache: the tested code runs in this job, and a cache saved from a dispatch run lands in
+          # main's scope, where release.yml could restore it (cache poisoning). test_gotest.py enforces this.
+          cache: false
       - id: plan
         name: Every ./server test is in exactly one partition
         run: |
@@ -366,6 +375,9 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
+          # No Actions cache: the tested code runs in this job, and a cache saved from a dispatch run lands in
+          # main's scope, where release.yml could restore it (cache poisoning). test_gotest.py enforces this.
+          cache: false
       - name: go test -race ./server (${{ matrix.name }})
         env:
           SHA: ${{ needs.meta.outputs.sha }}
@@ -436,6 +448,9 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
+          # No Actions cache: the tested code runs in this job, and a cache saved from a dispatch run lands in
+          # main's scope, where release.yml could restore it (cache poisoning). test_gotest.py enforces this.
+          cache: false
       - name: Every mutant must be killed
         # Patch format (testdata/mutations/<id>/*.patch): line 1 "# run: <go test -run regex> <package>",
         # line 2 "# expect: FAIL", then a unified diff. For each patch: the selected tests must PASS on the
