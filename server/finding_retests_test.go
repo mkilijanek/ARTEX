@@ -51,7 +51,12 @@ func newRetestServer(t *testing.T) (*Server, int64) {
 	if err := s.seedFindingRetester(); err != nil {
 		t.Fatal(err)
 	}
-	fid, err := pg.AddFinding(0, 0, "retest-server", "retest test", "high", "summary", "original proof", "worker", nil)
+	// A retest inherits its finding's task's authorisation (#794): the finding is filed by a task.
+	task, err := pg.CreateTaskWithOptions("retest-server", "retest server goal", db.TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fid, err := pg.AddFinding(task.ID, 0, "retest-server", "retest test", "high", "summary", "original proof", "worker", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,6 +74,7 @@ func newRetestServer(t *testing.T) (*Server, int64) {
 		agent.SetPromptOverride(oldPrompt)
 		_, _ = pg.Exec(`DELETE FROM conversations WHERE id IN (SELECT conversation_id FROM finding_retests WHERE finding_id=$1)`, fid)
 		_, _ = pg.DeleteFinding(fid)
+		_, _ = pg.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID)
 		pg.Close()
 	})
 	return s, fid
