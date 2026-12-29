@@ -1,0 +1,26 @@
+{
+  "schema": "ac13-lab-manifest/1",
+  "note": "Synthetic AC13.1/2 lab population (docs/runbooks/ac13-lab.md). RFC 5737 documentation ranges and the reserved .example/.test names only. Fixed before the first counted run; any change changes its sha256, which every run records.",
+  "seed_domain": "qua-lab.example",
+  "lab_subnet": "198.51.100.0/24",
+  "lab_gateway": "198.51.100.1",
+  "owned_cidr": "198.51.100.0/25",
+  "artex_ip": "198.51.100.250",
+  "dead_gateway_ip": "198.51.100.254",
+  "prov_subnet": "203.0.113.0/24",
+  "ct_ip": "203.0.113.10",
+  "ct_name": "ct.lab.test",
+  "first_host_ip": 2,
+  "open_ports": [22, 80],
+  "profiles": {
+    "counted": {"open": 12, "filtered": 109, "why": "121 hosts as the 121 port scans of the historical baseline run; about 10 % open hosts give check 1 enough scans with exact end times"},
+    "calibration": {"open": 2, "filtered": 18, "approved": true, "why": "Owner O3 (2026-12-29, #333): 20 representative synthetic hosts, fixed before the measurement. The counted mix (about 10 % open) at 20 hosts: o001-o002 open at 198.51.100.2-.3 (ports 22, 80), f001-f018 filtered at 198.51.100.4-.21, assigned in this order by lab.sh. The serial full-port control run (about 179 s per host, about 60 min) fits a hosted job; the criterion is a per-hour rate and does not change the 94.04/h threshold"}
+  },
+  "negative_controls": {
+    "excluded_name": "excl.qua-lab.example",
+    "excluded_ip": "198.51.100.126",
+    "outside_name": "notowned.qua-lab.example",
+    "outside_ip": "198.51.100.200",
+    "control_ports": [22, 80, 443, 8080]
+  }
+}
