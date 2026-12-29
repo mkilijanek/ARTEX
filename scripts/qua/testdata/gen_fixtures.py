@@ -361,6 +361,17 @@ def patch_meta(files, **kw):
     return patch(files, "meta.json", lambda body: json.dumps(dict(json.loads(body), **kw)))
 
 
+def patch_both(files, rid, **kw):
+    """patch_run, and the same change in the run's row of runs.json, so both API answers agree."""
+    def fn(body):
+        rows = json.loads(body)
+        for r in rows:
+            if r.get("id") == rid:
+                r.update(kw)
+        return json.dumps(rows)
+    return patch(patch_run(files, rid, **kw), "runs.json", fn)
+
+
 def three(**r2):
     return multi([R1, dict(R2, **r2), R3])
 
@@ -426,10 +437,20 @@ REGRESSIONS = {
     "counter_mismatch_stays_fail": (patch_run(three(total=2), 5002, counters={"interrupted": 3, "tool_calls": "x"}),
                                     exp("FAIL", c4="FAIL"), {}),
     # 7: a run without positive run time must not add scans to the rate
-    "zero_len_run_scans": (patch_run(multi([R1, R2, dict(R3, groups=20)]), 5003, finished_at=z(R3["start"])), C2, {}),
+    "zero_len_run_scans": (patch_both(multi([R1, R2, dict(R3, groups=20)]), 5003, finished_at=z(R3["start"])), C2, {}),
     # 8: free text of the run record is not published (the self-test greps the summary for it)
-    "leak_label": (patch_run(three(), 5002, stop_reason="srv-db01"), exp("PASS"), {}),
-    "leak_status": (patch_run(three(), 5002, status="srv-db02"), exp("PASS"), {}),
+    "leak_label": (patch_both(three(), 5002, stop_reason="srv-db01"), exp("PASS"), {}),
+    # owner decision 2026-12-29: the run list (runs.json) and the run record (run-full.json) must agree for every
+    # expected run; a mismatch makes that slot INCONCLUSIVE, never PASS
+    "crosscheck_status_differs": (patch_run(three(), 5002, status="failed"), NO_SLOT, {}),
+    "crosscheck_finished_differs": (patch_run(three(), 5002, finished_at=z(R2["start"] + dt.timedelta(minutes=100))), NO_SLOT, {}),
+    "crosscheck_started_same_instant": (patch_run(three(), 5002, started_at=R2["start"].strftime("%Y-%m-%dT%H:%M:%S+00:00")),
+                                        exp("PASS"), {}),
+    "crosscheck_stop_reason_differs": (patch_run(three(), 5002, stop_reason="stopped"), NO_SLOT, {}),
+    "crosscheck_conversation_differs": (patch_run(three(), 5002, conversation_id=99), NO_SLOT, {}),
+    "crosscheck_schedule_differs": (patch_run(three(), 5002, schedule_id=8), NO_SLOT, {}),
+    # the run record's status differs from the run list's: the cross-check stops it, and the value is still not printed
+    "leak_status": (patch_run(three(), 5002, status="srv-db02"), NO_SLOT, {}),
     # owner question, behaviour unchanged: unmatched failed and running runs stay excluded but are counted by status
     "unmatched_failed_and_running": (multi([R1, R2, R3], rows_extra=[dict(ADMIN_RUN_NOW, status="failed"),
                                      dict(ADMIN_RUN_NOW, id=5011, status="running")]), exp("PASS"), {}),

@@ -118,13 +118,14 @@ judged with the others.
 | A slot has no run row that the scheduler started (no scheduler line for it in `server.log`, or no run that the line can be bound to, as above) | that slot is `missing`: night INCONCLUSIVE at best |
 | A slot's row is `skipped_overlap` or `skipped_window` | that slot is `skipped`: night INCONCLUSIVE at best |
 | A slot's run record cannot be read | that slot is `unreadable`: night INCONCLUSIVE at best |
+| The run list (`runs.json`) and the run record (`run-full.json`) of a slot's run differ in `schedule_id`, `status`, `started_at`, `finished_at` (as instants), `stop_reason`, `out_of_window` or `conversation_id` | that slot is `inconsistent`: night INCONCLUSIVE at best (owner decision 2026-12-29: run status cross-check between the two API answers) |
 | A run ended `failed` | it is included in all four checks, and the night is FAIL |
 | A run was `stopped` (operator or server shutdown) | it is included in all four checks, and the night is FAIL |
 | A run in the window that matches no slot (an admin run-now, or a late start) | excluded from the checks, whatever its status, and counted in the summary by status (the owner sees an excluded `failed` or `running` run there); an admin run-now outside the window (`out_of_window`) is never in it |
 | The run list was cut at its 500-row limit before the window start | night INCONCLUSIVE (runs may be missing) |
 
-"INCONCLUSIVE at best": a FAIL elsewhere still makes the night FAIL. With a slot `missing`, `skipped` or
-`unreadable`, checks 1, 2 and 4 are not PASS either (a FAIL stays FAIL); check 3 is judged on its own. In v0.8.9m a schedule never has two active runs
+"INCONCLUSIVE at best": a FAIL elsewhere still makes the night FAIL. With a slot `missing`, `skipped`,
+`unreadable` or `inconsistent`, checks 1, 2 and 4 are not PASS either (a FAIL stays FAIL); check 3 is judged on its own. In v0.8.9m a schedule never has two active runs
 (a slot that fires while a run is active is recorded `skipped_overlap`), so if the cron fires more often than a run
 lasts, the night has skipped slots and cannot pass. The schedule keeps `actions.log` only for its last
 `actions_log_runs` executed runs, and artifacts for its last `retention_runs` (defaults 3 and 10; db/asm_work.go
@@ -283,7 +284,8 @@ Each can only withhold a PASS; none changes a threshold or a criterion.
 - Check 3 needs at least one `server.log` line stamped inside the window.
 - Check 1 treats a run without collected context hints and without usable scan ends as unknown, not `n/a`.
 - Check 2 is INCONCLUSIVE when a run's `finished_at` is not after its `started_at`.
-- With a slot `missing`, `skipped` or `unreadable`, checks 1, 2 and 4 are not shown as PASS.
+- With a slot `missing`, `skipped`, `unreadable` or `inconsistent`, checks 1, 2 and 4 are not shown as PASS.
+- A slot's run whose two API answers (the run list and the run record) differ is `inconsistent`.
 
 `collect-333.sh` computes them in `scripts/qua/ac13.py`; the method is part of the evidence and is printed in the
 summary. Code facts are from the v0.8.9m tag `5f515ca4`.

@@ -622,6 +622,27 @@ def night_conditions(e, meta, first_start, window):
     return out
 
 
+# the fields of a run that both API answers carry and that the evaluation relies on: GET /api/asm/schedules/{id}/runs
+# (runs.json) and GET /api/asm/runs/{id} (run-full.json) serialise the same db.ASMRun (server/asm_api.go asmListRuns,
+# asmGetRun), so for a finished run they must agree
+CROSS_FIELDS = ("schedule_id", "status", "started_at", "finished_at", "stop_reason", "out_of_window", "conversation_id")
+
+
+def cross_check(row, run):
+    """The names of the CROSS_FIELDS in which the run list's row and the run record differ (times compared as instants;
+    a field absent from both is equal)."""
+    out = []
+    for k in CROSS_FIELDS:
+        a, b = row.get(k), run.get(k)
+        if k in ("started_at", "finished_at") and a is not None and b is not None:
+            a, b = ts(a), ts(b)
+            if a is None or b is None or a != b:  # unreadable, or two different instants
+                out.append(k)
+        elif a != b:
+            out.append(k)
+    return out
+
+
 def worst(vs):
     for v in (FAIL, INCONCLUSIVE):
         if v in vs:
@@ -705,6 +726,12 @@ def analyze(e):
         if run is None or run.get("id") != row.get("id"):
             rec.update(state="unreadable", status=st, verdict=INCONCLUSIVE, reason="run record not readable: run the collector again")
             continue
+        differ = cross_check(row, run)
+        if differ:
+            # the run list and the run record must tell the same story (owner decision 2026-12-29)
+            rec.update(state="inconsistent", status=st, verdict=INCONCLUSIVE,
+                       reason="the run list and the run record differ in " + ", ".join(differ))
+            continue
         rs, rf_ = ts(run.get("started_at")), ts(run.get("finished_at"))
         r = eval_run(rd, run, env, rps, None)
         rec.update(state="executed", status=run.get("status"), stop_reason=run.get("stop_reason") or "",
@@ -730,7 +757,7 @@ def analyze(e):
         rec["verdict"] = worst([v for v, _ in run_issues] + [rec["c1"] if rec["c1"] != "n/a" else PASS, r["c4"][0]])
         evaluated.append((rec, run, r))
     out["slots"] = per
-    slot_bad = [p for p in per if p["state"] in ("missing", "skipped", "unreadable")]
+    slot_bad = [p for p in per if p["state"] in ("missing", "skipped", "unreadable", "inconsistent")]
 
     unfinished = [p for p in per if p["state"] == "unfinished"]
     if unfinished:
