@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -237,6 +239,92 @@ func TestRetestRulesTaskIDFailsClosed(t *testing.T) {
 	unreadable := &Server{m: &Manager{pg: closed}}
 	if _, err := unreadable.retestRulesTaskID(r); err == nil {
 		t.Fatal("an unreadable finding gave a rules task")
+	}
+}
+
+// A finding that belongs to no task has no authorisation a retest could inherit: starting one is refused up front.
+func TestRetestOfATasklessFindingIsRefused(t *testing.T) {
+	x := newRetestRulesFixture(t)
+	if _, err := x.s.m.pg.Exec(`UPDATE findings SET task_id=NULL WHERE id=$1`, x.fid); err != nil {
+		t.Fatal(err)
+	}
+	w := retestRequest(x.s.startFindingRetest, "POST", x.fid, `{}`)
+	if w.Code != 409 || !strings.Contains(w.Body.String(), "belongs to no task") {
+		t.Fatalf("start: %d %s", w.Code, w.Body)
+	}
+	if rows, _ := x.s.m.pg.ListFindingRetests(x.fid); len(rows) != 0 || x.calls.Load() != 0 {
+		t.Fatalf("a retest was created (%d) or ran (%d calls)", len(rows), x.calls.Load())
+	}
+}
+
+// G2 finding 1: the finding's task is deleted after its retest was created (findings.task_id is set NULL, the task's
+// rules cascade away). The executing turn and every follow-up are refused, the pending retest is sealed, and the
+// target, which the task's allow rules forbade, is never reached.
+func TestRetestOfAFindingWhoseTaskWasDeletedFailsClosed(t *testing.T) {
+	x := newRetestRulesFixture(t)
+	x.rule(t, "allow", "exact_ip", "127.0.0.2")
+	pg := x.s.m.pg
+	retest, conv, created, err := pg.CreateFindingRetest(context.Background(), x.fid, "")
+	if err != nil || !created || conv == nil {
+		t.Fatalf("create retest: %v %v %v", err, created, conv)
+	}
+	if _, err := pg.Exec(`DELETE FROM task_intercept_rules WHERE task_id=$1`, x.taskID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.Exec(`UPDATE findings SET task_id=NULL WHERE id=$1`, x.fid); err != nil {
+		t.Fatal(err)
+	}
+	// The executing turn, as startFindingRetest runs it.
+	key := x.s.convBusyKey(conv.ID)
+	x.s.chatMu.Lock()
+	x.s.chatBusy[key] = true
+	x.s.chatMu.Unlock()
+	x.s.runConversation(conv, retest.InitialMessage(), key)
+	waitRetestIdle(t, x.s)
+	rows, err := pg.ListFindingRetests(x.fid)
+	if err != nil || len(rows) != 1 || rows[0].Status != "failed" {
+		t.Fatalf("the refused retest is not sealed: %+v %v", rows, err)
+	}
+	// A follow-up turn on the sealed retest.
+	x.followUp(t, conv.ID)
+	if x.calls.Load() != 0 || x.hits.Load() != 0 {
+		t.Fatalf("a turn ran (%d provider calls) or reached the target (%d hits)", x.calls.Load(), x.hits.Load())
+	}
+	acts, _, err := pg.ConvActivityList(conv.ID, 0, 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refusals := 0
+	for _, a := range acts {
+		if a.IsError && strings.Contains(a.Summary, "retest refused") {
+			refusals++
+		}
+	}
+	if refusals != 2 {
+		t.Fatalf("want a visible refusal on both turns, got %d", refusals)
+	}
+}
+
+// G2 M5: a retest row whose finding no longer exists gives no rules task.
+func TestRetestRulesTaskIDOfAMissingFinding(t *testing.T) {
+	x := newRetestRulesFixture(t)
+	if _, err := x.s.retestRulesTaskID(&db.FindingRetest{FindingID: 1 << 60}); err == nil {
+		t.Fatal("a missing finding gave a rules task")
+	}
+}
+
+// G2 finding 2: the rule loader refuses a task that no longer exists instead of returning its (cascaded, empty) rules.
+func TestTargetRulesOfAVanishedTaskFailClosed(t *testing.T) {
+	x := newRetestRulesFixture(t)
+	u, _ := url.Parse(x.web.URL + "/probe")
+	g := agent.NewTargetGuard("", false)
+	if _, err := g.Check(agent.WithRulesTaskID(context.Background(), x.taskID), u); err != nil {
+		t.Fatalf("existing task: %v", err)
+	}
+	_, err := g.Check(agent.WithRulesTaskID(context.Background(), 1<<60), u)
+	var te *agent.TargetError
+	if !errors.As(err, &te) || te.Code != agent.TargetUnavailable {
+		t.Fatalf("vanished task: want %s, got %v", agent.TargetUnavailable, err)
 	}
 }
 
