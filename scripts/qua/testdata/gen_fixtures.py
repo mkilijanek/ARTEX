@@ -275,6 +275,10 @@ MULTI = {
     # overlap in one run, the other's end times do not prove it: INCONCLUSIVE
     "multi_overlap_one_unproven": (multi([R1, dict(R2, ends=scan_ends([400, 650, 900, 1150], start=R2["start"])), R3]),
                                    exp("INCONCLUSIVE", c1="INCONCLUSIVE"), {}),
+    # G3 M1: every scan-end row of one run lacks its scanned count (dropped as missing data): that run is not "too few
+    # scans" but unknown, so another run's proof cannot make the night PASS check 1
+    "multi_one_run_scan_ends_without_count": (multi([R1, dict(R2, ends=scan_ends([400.25, 410.5, 420.75], scanned="", start=R2["start"])), R3]),
+                                              exp("INCONCLUSIVE", c1="INCONCLUSIVE"), {}),
     # a run with fewer than 2 usable scans neither proves nor blocks overlap; the others prove it
     "multi_one_run_too_few_scans": (multi([R1, dict(R2, ends=scan_ends([400.25], start=R2["start"])), R3]), exp("PASS"), {}),
     # the interrupted counter of one run does not match its stored results

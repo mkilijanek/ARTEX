@@ -154,5 +154,12 @@ if ! python3 -I "$HERE/preflight_checks.py" backup "$B/other.sql.gz" > "$B/out" 
 printf 'plain' > "$B/plain.sql.gz"
 if ! python3 -I "$HERE/preflight_checks.py" backup "$B/plain.sql.gz" > /dev/null; then ok "backup: not gzip FAIL"; else bad backup-plain "accepted"; fi
 
+# collect-333.sh reads .env as data (G3 M3): last KEY=VALUE wins, quotes removed, nothing expanded or executed
+E2="$T/envtest"
+mkdir -p "$E2"
+printf '%s\n' '# comment' 'POSTGRES_USER=u1' 'export POSTGRES_DB="d1"' "POSTGRES_PASSWORD='p\$(touch $E2/pwned)\`touch $E2/pwned2\`x'" 'POSTGRES_USER=u2' 'NOT A PAIR' > "$E2/.env"
+envres=$(cd "$E2" && eval "$(sed -n '/^envget() {/,/^}/p' "$HERE/collect-333.sh")" && printf '%s|%s|%s' "$(envget POSTGRES_USER)" "$(envget POSTGRES_DB)" "$(envget POSTGRES_PASSWORD)")
+if [ "$envres" = "u2|d1|p\$(touch $E2/pwned)\`touch $E2/pwned2\`x" ] && [ ! -e "$E2/pwned" ] && [ ! -e "$E2/pwned2" ]; then ok "collector .env parsed as data"; else bad env-parse "got '$envres'"; fi
+
 echo "selftest: $((N - FAILS))/$N passed"
 [ "$FAILS" = 0 ]

@@ -59,6 +59,23 @@ E="${OUT:-qua-night-$NIGHT}"
 mkdir -p "$E" && chmod 700 "$E"
 A=(-fsS --max-time 60 -H @"$AUTH")
 note() { printf '%s\n' "$*" >&2; }
+# envget KEY: the value of KEY in ./.env, read as data: KEY=VALUE lines only (an optional "export "), the last one wins,
+# one pair of surrounding quotes removed; no expansion, no command substitution, nothing executed. Never printed.
+envget() {
+	local line k v val=""
+	[ -r ./.env ] || return 0
+	while IFS= read -r line || [ -n "$line" ]; do
+		line=${line%$'\r'}
+		line=${line#export }
+		[[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
+		k=${line%%=*}
+		[ "$k" = "$1" ] || continue
+		v=${line#*=}
+		if [[ "$v" =~ ^\"(.*)\"$ ]] || [[ "$v" =~ ^\'(.*)\'$ ]]; then v=${BASH_REMATCH[1]}; fi
+		val=$v
+	done < ./.env
+	printf '%s' "$val"
+}
 
 # ---- the runs of tonight's window (owner decision 2026-12-29, variant A: all runs of the schedule in the window) -------
 # limit=500 is the most the API returns; ac13.py refuses a list cut before the window start (INCONCLUSIVE)
@@ -111,15 +128,12 @@ for RID in "${RIDS[@]}"; do
 	(
 	# Database password through the environment, never on a command line. SELECT only. A query that fails leaves no
 	# file, so its check is INCONCLUSIVE for this run.
-	set -a
-	# shellcheck disable=SC1091 # the deployment's .env, as in the runbook
-	. ./.env
-	set +a
+	PGU=$(envget POSTGRES_USER) PGD=$(envget POSTGRES_DB) PGPW=$(envget POSTGRES_PASSWORD)
 	q() { # q OUTFILE [psql options]: the SQL comes on stdin
 		local out="$1"
 		shift
-		if ! PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres psql -X -q -v ON_ERROR_STOP=1 \
-			-U "$POSTGRES_USER" -d "$POSTGRES_DB" -v cid="${CONV:-0}" -v rid="$RID" "$@" > "$out"; then
+		if ! PGPASSWORD="$PGPW" docker compose exec -T -e PGPASSWORD postgres psql -X -q -v ON_ERROR_STOP=1 \
+			-U "$PGU" -d "$PGD" -v cid="${CONV:-0}" -v rid="$RID" "$@" > "$out"; then
 			rm -f "$out"
 			note "database query for run $RID $(basename "$out") failed"
 		fi

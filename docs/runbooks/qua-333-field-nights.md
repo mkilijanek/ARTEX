@@ -243,9 +243,10 @@ the authorization) changes its `updated_at` and so its hash, and the series rest
 **Frozen.** The verdict logic (`scripts/qua/ac13.py`) was frozen on 2026-12-29, before any night was run, at the
 owner's instruction that the acceptance criteria do not change after night results are seen. The owner's variant-A
 decision (2026-12-29, before the first observation) changed it once, to judge all runs of the selected schedule in the
-window together. One bug fix followed before any night result existed (check 3 missed the `timeout:` and
-`context already done` forms of a counters deadline, found in independent review; the fix is stricter). It is frozen at
-**sha256 `fa05d2e7241fcf0ef6407fec0efc39cb98bd3f8462ba31ca3f53480c20ade6d7`**, which every summary prints. A later change needs a new owner decision and is never applied to a night already
+window together. Two fixes found in independent review followed before any night result existed, both stricter:
+check 3 missed the `timeout:` and `context already done` forms of a counters deadline, and check 1 treated a run whose
+scan-end rows were dropped for missing data as "fewer than 2 usable scans" instead of unknown. It is frozen at
+**sha256 `35a9f5dab6e4951233cda1a9d377a2b777467aa84e7270909ac799e6bbe7db5b`**, which every summary prints. A later change needs a new owner decision and is never applied to a night already
 evaluated. The thresholds, the overlap proof and the interrupted query are unchanged by variant A; what changed is
 which runs are judged and how the four checks combine them (below).
 
@@ -296,7 +297,8 @@ summary. Code facts are from the v0.8.9m tag `5f515ca4`.
    **Night rule (variant A):** FAIL if any run scanned serially. PASS only if at least one run proves overlap and every
    run with 2 or more usable scans (exact end and a positive duration floor) proves it. A run with fewer than 2 usable
    scans can neither prove nor disprove overlap and is shown as `n/a`; a run whose end times or `rps_per_host` are
-   missing blocks a PASS. Otherwise INCONCLUSIVE.
+   missing, or any of whose scan-end rows was dropped (no scanned count, inconsistent instants, conflicting values),
+   blocks a PASS unless that run itself proves overlap. Otherwise INCONCLUSIVE.
    The summary shows, per run, up to three scans of the largest proven group, as S1..Sn with exact end times relative
    to the run start and their duration floor.
 2. **Throughput.** The **executed scans** of all expected runs (`tool=asm_port_scan` lines with `scanned=x/y`:
