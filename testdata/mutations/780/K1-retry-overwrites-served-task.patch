@@ -1,0 +1,17 @@
+# run: ^TestKillAndDeleteOfAnUnknownTaskAreUnconfirmedUntilRecoverSucceeds$ ./sandbox
+# expect: FAIL
+diff --git a/sandbox/docker.go b/sandbox/docker.go
+index 8ec2a402..919a1c48 100644
+--- a/sandbox/docker.go
++++ b/sandbox/docker.go
+@@ -223,8 +223,8 @@ func (b *DockerBackend) Recover(ctx context.Context) (_ int, err error) {
+ 		if tc == nil {
+ 			tc = &taskContainers{taskID: tid, netName: b.cfg.TaskNetPrefix + tid}
+ 			b.tasks[tid], adopted[tid] = tc, true
+-		} else if !adopted[tid] {
+-			continue // served since the restart: its IDs are newer than this list
++		} else if false && !adopted[tid] { // MUTATION: a retry overwrites a served task
++			continue
+ 		}
+ 		switch c.Labels[LabelComponent] {
+ 		case ComponentWorker:

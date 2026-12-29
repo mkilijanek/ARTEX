@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -47,9 +48,9 @@ type taskContainers struct {
 	// stops counts the Kill and Delete requests for this task (guarded by DockerBackend.mu).
 	// An exec admitted before one must not start or create anything after it.
 	stops int
-	// starting holds the execs that passed their last check and have not returned (guarded by
-	// DockerBackend.mu). Their process may not exist yet, so the process scan cannot prove them
-	// stopped: Kill removes the worker while there is one (#780).
+	// starting holds the execs of this worker that passed their last check, until Docker proves their end or
+	// the worker is removed (guarded by DockerBackend.mu). Their process may not exist yet, so the process
+	// scan cannot prove them stopped: Kill removes the worker while there is one (#780).
 	starting map[*execFlight]struct{}
 }
 
@@ -79,7 +80,14 @@ type DockerBackend struct {
 	http  *http.Client
 	mu    sync.Mutex
 	tasks map[string]*taskContainers
+	// recoveryIncomplete is set while the last Recover failed (guarded by mu): a task the runner does not know may
+	// still have containers from before a restart, so Kill and Delete cannot confirm it has none.
+	recoveryIncomplete bool
 }
+
+// errRecoveryIncomplete answers Kill and Delete for an unknown task while Recover has not succeeded. It is an
+// unconfirmed stop, never "not found": the runner maps it to 409 and the panel logs it as a failed stop.
+var errRecoveryIncomplete = fmt.Errorf("%w: container recovery is incomplete, so the runner cannot confirm that the task has no running container", ErrDockerUnavailable)
 
 // NewDockerBackend creates a DockerBackend talking to cfg.SocketPath.
 func NewDockerBackend(cfg DockerConfig) *DockerBackend {
@@ -170,7 +178,16 @@ func (b *DockerBackend) WorkerCount() int {
 
 // Recover discovers existing runner-created containers by label on startup.
 // It strictly filters by artex.managed_by=artex-runner so it never adopts foreign containers.
-func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
+// A failure marks recovery incomplete until a later Recover succeeds (see RetryRecover); a task the runner already
+// knows keeps its own state, so a retry adopts only the tasks it does not know.
+func (b *DockerBackend) Recover(ctx context.Context) (_ int, err error) {
+	defer func() {
+		if err != nil {
+			b.mu.Lock()
+			b.recoveryIncomplete = true
+			b.mu.Unlock()
+		}
+	}()
 	filters, _ := json.Marshal(map[string][]string{
 		"label": {LabelManagedBy + "=" + ManagedByRunner},
 	})
@@ -193,6 +210,7 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	adopted := map[string]bool{}
 	for _, c := range list {
 		if c.Labels[LabelManagedBy] != ManagedByRunner {
 			continue
@@ -204,7 +222,9 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 		tc := b.tasks[tid]
 		if tc == nil {
 			tc = &taskContainers{taskID: tid, netName: b.cfg.TaskNetPrefix + tid}
-			b.tasks[tid] = tc
+			b.tasks[tid], adopted[tid] = tc, true
+		} else if !adopted[tid] {
+			continue // served since the restart: its IDs are newer than this list
 		}
 		switch c.Labels[LabelComponent] {
 		case ComponentWorker:
@@ -213,7 +233,32 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 			tc.proxyID = c.ID
 		}
 	}
+	b.recoveryIncomplete = false // under mu with the adoption: an unknown task is now really unknown
 	return len(b.tasks), nil
+}
+
+// RecoveryIncomplete reports whether the last Recover failed.
+func (b *DockerBackend) RecoveryIncomplete() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.recoveryIncomplete
+}
+
+// RetryRecover repeats Recover while the last one failed, waiting first, then twice as long each time up to maxWait,
+// until one succeeds or ctx ends.
+func (b *DockerBackend) RetryRecover(ctx context.Context, first, maxWait time.Duration) {
+	for wait := first; b.RecoveryIncomplete(); wait = min(2*wait, maxWait) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		if n, err := b.Recover(ctx); err != nil {
+			log.Printf("[runner] container recovery retry failed (next in at most %v): %v", maxWait, err)
+		} else {
+			log.Printf("[runner] container recovery complete after a retry: %d task(s)", n)
+		}
+	}
 }
 
 func (b *DockerBackend) ensureNetwork(ctx context.Context, name string, internal bool, taskID string) error {
@@ -308,22 +353,28 @@ func (b *DockerBackend) removeNetwork(ctx context.Context, name string) error {
 // removeContainer force-deletes one container. As with removeNetwork, 404 means
 // the container is proven absent, and every other failure is reported.
 func (b *DockerBackend) removeContainer(ctx context.Context, idOrName string) error {
+	_, err := b.removeContainerFound(ctx, idOrName)
+	return err
+}
+
+// removeContainerFound is removeContainer that also reports whether the container existed (false on 404).
+func (b *DockerBackend) removeContainerFound(ctx context.Context, idOrName string) (bool, error) {
 	if idOrName == "" {
-		return nil
+		return false, nil
 	}
 	resp, err := b.dockerDo(ctx, http.MethodDelete, "/containers/"+url.PathEscape(idOrName)+"?force=true&v=true", nil)
 	if err != nil {
-		return fmt.Errorf("remove container %s: %w", idOrName, err)
+		return false, fmt.Errorf("remove container %s: %w", idOrName, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return nil
+		return false, nil
 	}
 	if resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("remove container %s: HTTP %d: %s", idOrName, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return false, fmt.Errorf("remove container %s: HTTP %d: %s", idOrName, resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
-	return nil
+	return true, nil
 }
 
 func (b *DockerBackend) startContainer(ctx context.Context, id string) error {
@@ -567,10 +618,6 @@ func (b *DockerBackend) ensureTask(ctx context.Context, tc *taskContainers, stop
 			b.removeContainer(ctx, tc.proxyID)
 			tc.proxyID = ""
 		}
-		if !workerOK && tc.workerID != "" {
-			b.removeContainer(ctx, tc.workerID)
-			tc.workerID = ""
-		}
 		if proxyOK && workerOK {
 			return tc, nil
 		}
@@ -709,7 +756,16 @@ func (b *DockerBackend) ensureTask(ctx context.Context, tc *taskContainers, stop
 			return nil, err
 		}
 		if err := b.startContainer(ctx, wid); err != nil {
-			b.removeContainer(ctx, wid)
+			// A failed or cancelled start may still have started the worker. Remove it past a cancelled
+			// ctx; if that fails, keep its ID so Kill and Delete still find it instead of answering
+			// "not found" while it runs.
+			cctx, cancel := cleanupContext(ctx)
+			rerr := b.removeContainer(cctx, wid)
+			cancel()
+			if rerr != nil {
+				tc.workerID = wid
+				return nil, fmt.Errorf("worker of task %s cannot be started (%w) or removed: %w", taskID, err, rerr)
+			}
 			return nil, err
 		}
 		tc.workerID = wid
@@ -781,12 +837,6 @@ func (b *DockerBackend) execOnce(ctx context.Context, tc *taskContainers, stops 
 	if err != nil {
 		return ExecResponse{}, err
 	}
-	defer func() {
-		b.mu.Lock()
-		delete(tc.starting, flight)
-		b.mu.Unlock()
-	}()
-
 	// Give the HTTP start stream a small buffer over timeout_ms (5s SIGKILL grace + 5s slack).
 	execCtx, cancel := context.WithTimeout(ctx, time.Duration(req.TimeoutMS)*time.Millisecond+12*time.Second)
 	defer cancel()
@@ -828,6 +878,9 @@ func (b *DockerBackend) execOnce(ctx context.Context, tc *taskContainers, stops 
 		return ExecResponse{}, errors.Join(fmt.Errorf("cannot prove exec completed (HTTP %d): %v", inspectResp.StatusCode, decodeErr), b.removeExecWorker(ctx, tc, workerID))
 	}
 
+	b.mu.Lock()
+	delete(tc.starting, flight)
+	b.mu.Unlock()
 	exitCode := *ins.ExitCode
 	// 124 is also what the command itself may return (GNU timeout, or "exit 124"). It is the
 	// wrapper's timeout only once timeout_ms has passed: before that the wrapper had not killed
@@ -909,6 +962,22 @@ func (b *DockerBackend) removeExecWorker(ctx context.Context, tc *taskContainers
 	return nil
 }
 
+// stopKnownTask is stopTask for Kill and Delete. For a task the runner does not know it returns ErrNotFound, or,
+// while recovery is incomplete, errRecoveryIncomplete: the task may have a container from before a restart.
+// The lookup and the flag are read under one lock, so a Recover that adopts the task cannot fall in between.
+func (b *DockerBackend) stopKnownTask(taskID string) (*taskContainers, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if tc := b.tasks[taskID]; tc != nil {
+		tc.stops++
+		return tc, nil
+	}
+	if b.recoveryIncomplete {
+		return nil, fmt.Errorf("%w (task %s)", errRecoveryIncomplete, taskID)
+	}
+	return nil, fmt.Errorf("%w: task %s", ErrNotFound, taskID)
+}
+
 // stopTask returns the task's entry (nil if unknown) and bars every exec admitted so far from starting.
 func (b *DockerBackend) stopTask(taskID string) *taskContainers {
 	b.mu.Lock()
@@ -928,15 +997,15 @@ func (b *DockerBackend) stopTask(taskID string) *taskContainers {
 // The worker ID is cleared only once the container is proven stopped or absent;
 // a cleanup that cannot be proven returns an error so the caller can retry.
 func (b *DockerBackend) Kill(ctx context.Context, taskID string) error {
-	tc := b.stopTask(taskID)
+	tc, err := b.stopKnownTask(taskID)
 	if tc == nil {
-		return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
+		return err
 	}
 
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
 	if tc.workerID == "" {
-		return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
+		return b.killUnrecordedWorker(ctx, taskID)
 	}
 	// An exec admitted before this Kill may have passed its last check and not have a process yet: Docker
 	// may report an exec as running before its process exists, so neither the process scan nor an inspect
@@ -946,6 +1015,25 @@ func (b *DockerBackend) Kill(ctx context.Context, taskID string) error {
 		return b.forceRemoveWorker(ctx, tc, fmt.Errorf("%d exec(s) past their last check", n))
 	}
 	return b.killCaptured(ctx, tc)
+}
+
+// killUnrecordedWorker is Kill for a task with no recorded worker, called with tc.cleanupMu held (so no ensureTask
+// records one meanwhile). An empty ID does not prove that no worker runs: a worker from before a restart whose
+// Recover failed, or a create whose ID never arrived, still has the task's name. Docker decides: "not found" only on
+// 404; a worker found by name is removed (as forceRemoveWorker, /workspace is kept) and nil means the removal is
+// confirmed; any other answer is an unconfirmed stop.
+func (b *DockerBackend) killUnrecordedWorker(ctx context.Context, taskID string) error {
+	cctx, cancel := cleanupContext(ctx)
+	defer cancel()
+	found, err := b.removeContainerFound(cctx, "artex-worker-"+taskID)
+	switch {
+	case err != nil:
+		return fmt.Errorf("%w: kill task %s: no recorded worker, and the stop cannot be confirmed: %v", ErrDockerUnavailable, taskID, err)
+	case found:
+		log.Printf("[runner] kill for task %s: removed an unrecorded worker found by name", taskID)
+		return nil
+	}
+	return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
 }
 
 // execsPastCheck counts the execs of tc's current worker that passed their last check and have not returned.
@@ -1005,7 +1093,7 @@ func (b *DockerBackend) forceRemoveWorker(ctx context.Context, tc *taskContainer
 func (b *DockerBackend) clearWorkerID(tc *taskContainers, workerID string) {
 	b.mu.Lock()
 	if cur := b.tasks[tc.taskID]; cur == tc && cur.workerID == workerID {
-		cur.workerID = ""
+		cur.workerID, cur.starting = "", nil
 	}
 	b.mu.Unlock()
 }
@@ -1084,9 +1172,9 @@ var killExecTimeout = 5 * time.Second
 // absent: a failed cleanup must remain visible and retryable instead of leaving
 // a worker or proxy running while the control plane forgets its identifiers.
 func (b *DockerBackend) Delete(ctx context.Context, taskID string) error {
-	tc := b.stopTask(taskID)
+	tc, err := b.stopKnownTask(taskID)
 	if tc == nil {
-		return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
+		return err
 	}
 
 	tc.cleanupMu.Lock()
@@ -1098,13 +1186,14 @@ func (b *DockerBackend) Delete(ctx context.Context, taskID string) error {
 	// Removing the worker also stops its processes and detaches the network
 	// endpoint. A process scan alone leaves PID 1 and the endpoint alive.
 	workerID := tc.workerID
-	if err := b.removeContainer(cctx, workerID); err != nil {
+	// Without an ID the name is used: a cancelled create leaves a container whose ID never arrived.
+	if err := b.removeContainer(cctx, cmp.Or(workerID, "artex-worker-"+taskID)); err != nil {
 		return fmt.Errorf("delete task %s worker: %w", taskID, err)
 	}
 	b.clearWorkerID(tc, workerID)
 
 	var errs []error
-	if err := b.removeContainer(cctx, tc.proxyID); err != nil {
+	if err := b.removeContainer(cctx, cmp.Or(tc.proxyID, "artex-egress-"+taskID)); err != nil {
 		errs = append(errs, err)
 	} else {
 		tc.proxyID = ""
