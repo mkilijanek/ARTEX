@@ -133,7 +133,7 @@ type observation struct {
 	reason string
 }
 
-func (r *rig) sub(t *testing.T) *rig { return &rig{t: t, d: r.d, dir: r.dir} }
+func (r *rig) sub(t *testing.T) *rig { return &rig{t: t, d: r.d, dir: r.dir, taskless: r.taskless} }
 
 // observe runs the scenario under the variant, on the shared graph so that
 // every variant sees the same ids and the same bytes of graph.

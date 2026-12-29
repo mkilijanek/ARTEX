@@ -191,6 +191,10 @@ func enlargeGraph(r *rig, g *graph) {
 // names the lane and both numbers.
 func TestEnlargedGraphFailsTheContextByteCheck(t *testing.T) {
 	r := newRig(t)
+	// Task-less (#794, #806): the ceilings were set for the worker's tool list with Bash, which a task-bound run with
+	// the sandbox off no longer gets; a run bound to no task does. The check measures request size, not
+	// authorisation. Task-bound refusal is tested in agent/task_scope_test.go and server/task_scope_tools_test.go.
+	r.taskless = true
 	g := r.newGraph("size goal", markerAlpha+" assigned intent")
 	sd := seedVariantGraph(r, g)
 	enlargeGraph(r, g)

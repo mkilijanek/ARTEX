@@ -323,6 +323,19 @@ type rig struct {
 	t   *testing.T
 	d   *db.DB
 	dir string // {{WORKDIR}}, HOME and the working directory of the test
+	// taskless runs the worker and planner as runs bound to no task (task id 0) on the task's graph. Since #794
+	// (#806) a task-bound run with the sandbox off does not get Bash, which the scenarios that measure output
+	// capping and request size were recorded with; those scenarios set it. Their usage rows still go to the
+	// graph's task. Task-bound refusal itself is tested in agent/task_scope_test.go and server/task_scope_tools_test.go.
+	taskless bool
+}
+
+// runTaskID is the task id a run of the rig is bound to: the graph's task, or none for a taskless rig.
+func (r *rig) runTaskID(g *graph) int64 {
+	if r.taskless {
+		return 0
+	}
+	return g.task.ID
 }
 
 // newRig isolates the process and returns the rig. The tool isolation of the
@@ -441,7 +454,7 @@ func (r *rig) runWorkerWithin(w *agent.Worker, g *graph, limit time.Duration) ou
 		mu.Unlock()
 	}
 	start := time.Now()
-	reason, writes, err := w.Execute(ctx, "replay-worker", g.task.ID, r.d.Assets(), g.ts, g.intent, nil, emit, nil, nil)
+	reason, writes, err := w.Execute(ctx, "replay-worker", r.runTaskID(g), r.d.Assets(), g.ts, g.intent, nil, emit, nil, nil)
 	mu.Lock()
 	defer mu.Unlock()
 	return outcome{reason: fmt.Sprint(reason), writes: writes, err: err, activities: acts, took: time.Since(start)}
@@ -452,7 +465,7 @@ func (r *rig) runPlanner(p *agent.Planner, g *graph, goal string) (met bool, rea
 	r.t.Helper()
 	ctx, cancel := context.WithTimeout(llmrec.WithTaskID(r.t.Context(), strconv.FormatInt(g.task.ID, 10)), 90*time.Second)
 	defer cancel()
-	return p.Plan(ctx, g.task.ID, r.d.Assets(), g.ts, goal, nil, nil)
+	return p.Plan(ctx, r.runTaskID(g), r.d.Assets(), g.ts, goal, nil, nil)
 }
 
 // usageRow is one llm_usage row, the columns the cross-checks read.
