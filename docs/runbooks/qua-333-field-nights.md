@@ -196,8 +196,11 @@ As v0.8.9m builds them (asm/window.go `WindowAt`, asm/cron.go `LatestSlot`, serv
 ## Scripts
 
 All three are in `scripts/qua/` and run on the QUA host, in the deployment directory (the one with `.env` and the
-compose files), from a checkout or a copy of this branch. They need `docker` (compose v2), `jq`, `curl`, `unzip`,
-`gzip`, `sha256sum` and `python3` (standard library only, run as `python3 -I`).
+compose files), from a checkout or a copy of this branch. They need `docker` (compose v2), `jq`, `curl`,
+`gzip`, `sha256sum` and `python3` (standard library only, run as `python3 -I`). `unzip` is not needed: the collector
+unpacks each run's `artifacts.zip` with Python's `zipfile`, checks every member's CRC, and rejects the whole archive if
+a member name is absolute, has a `..` component, a backslash or a drive letter, is a link, or lands outside the target
+directory, or if the archive unpacks to more than 2 GiB.
 
 | Script | When | What it does | Writes |
 |---|---|---|---|

@@ -53,12 +53,62 @@ case "$NIGHT" in 1 | 2 | 3) ;; *) echo "--night must be 1, 2 or 3" >&2; usage ;;
 [[ "$PINNED" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "--pinned must be sha256:<64 hex>" >&2; usage; }
 [ -r "$AUTH" ] || { echo "--auth must name a readable header file" >&2; usage; }
 if ! date -d "$WS" +%s >/dev/null 2>&1 || ! date -d "$WE" +%s >/dev/null 2>&1; then echo "--window-start/--window-end must be dates" >&2; usage; fi
-for t in docker jq curl unzip sha256sum python3; do command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 2; }; done
+for t in docker jq curl sha256sum python3; do command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 2; }; done
 
 E="${OUT:-qua-night-$NIGHT}"
 mkdir -p "$E" && chmod 700 "$E"
 A=(-fsS --max-time 60 -H @"$AUTH")
 note() { printf '%s\n' "$*" >&2; }
+# unpack ZIP DIR: the run's artifacts.zip into DIR with Python's zipfile (the host need not have unzip). Every member is
+# CRC-checked; an absolute name, a ".." component, a backslash, a drive letter, a link or a name outside DIR rejects the
+# whole archive, as does more than UNPACK_MAX_BYTES uncompressed. DIR appears only when everything was written.
+UNPACK_MAX_BYTES=$((2 * 1024 * 1024 * 1024))
+unpack() {
+	python3 -I -c '
+import os, shutil, stat, sys, tempfile, zipfile
+src, dest, cap = sys.argv[1], sys.argv[2], int(sys.argv[3])
+def bad(why):
+    sys.exit("unpack: " + why)
+try:
+    zf = zipfile.ZipFile(src)
+except (OSError, zipfile.BadZipFile) as e:
+    bad("not a readable zip (%s)" % type(e).__name__)
+with zf:
+    infos = zf.infolist()
+    total = 0
+    for i in infos:
+        n = i.filename
+        parts = n.split("/")
+        if (not n or n.startswith("/") or "\\" in n or ":" in parts[0] or ".." in parts
+                or stat.S_ISLNK(i.external_attr >> 16)):
+            bad("unsafe member name rejected")
+        total += i.file_size
+        if total > cap:
+            bad("archive larger than the cap")
+    if os.path.lexists(dest):
+        bad("destination already exists")
+    parent = os.path.dirname(os.path.abspath(dest))
+    tmp = tempfile.mkdtemp(prefix=".unpack-", dir=parent)
+    try:
+        root = os.path.realpath(tmp)
+        for i in infos:
+            target = os.path.realpath(os.path.join(root, i.filename))
+            if os.path.commonpath([root, target]) != root:
+                bad("member outside the destination rejected")
+            if i.is_dir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with zf.open(i) as r, open(target, "xb") as w:
+                shutil.copyfileobj(r, w)
+        os.rename(tmp, dest)
+    except BaseException as e:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if isinstance(e, SystemExit):
+            raise
+        bad("cannot unpack (%s)" % type(e).__name__)
+' "$1" "$2" "$UNPACK_MAX_BYTES"
+}
 # envget KEY: the value of KEY in ./.env, read as data: KEY=VALUE lines only (an optional "export "), the last one wins,
 # one pair of surrounding quotes removed; no expansion, no command substitution, nothing executed. Never printed.
 envget() {
@@ -127,7 +177,7 @@ for RID in "${RIDS[@]}"; do
 	R="$E/runs/$RID"
 	mkdir -p "$R"
 	curl "${A[@]}" "$API/api/asm/runs/$RID" > "$R/run-full.json" || { rm -f "$R/run-full.json"; note "cannot read run $RID"; }
-	if ! { curl "${A[@]}" -o "$R/artifacts.zip" "$API/api/asm/runs/$RID/artifacts.zip" && unzip -o -q "$R/artifacts.zip" -d "$R/artifacts"; }; then
+	if ! { curl "${A[@]}" -o "$R/artifacts.zip" "$API/api/asm/runs/$RID/artifacts.zip" && unpack "$R/artifacts.zip" "$R/artifacts"; }; then
 		rm -rf "$R/artifacts" "$R/artifacts.zip" # a partly fetched or partly unpacked archive is not evidence
 		note "cannot fetch the artifacts of run $RID: its checks 1 and 2 will be INCONCLUSIVE"
 	fi
