@@ -131,8 +131,8 @@ if [ -n "$RID" ]; then
 			SQL
 			# only two numbers of the port_scan block of asm_get_context; nothing else of its answer leaves the database
 			"${PSQL[@]}" -At > "$E/context-hints.txt" <<-'SQL'
-				SELECT coalesce(substring(detail from '"parallel_scans":([0-9]+)'), ''),
-				       coalesce(substring(detail from '"connect_timeout_seconds":([0-9.]+)'), '')
+				SELECT coalesce(substring(detail from '"parallel_scans":\s*([0-9]+)'), ''),
+				       coalesce(substring(detail from '"connect_timeout_seconds":\s*([0-9.]+)'), '')
 				  FROM conversation_activities
 				 WHERE conversation_id = :cid AND kind = 'tool_result' AND tool = 'asm_get_context' AND NOT is_error;
 			SQL

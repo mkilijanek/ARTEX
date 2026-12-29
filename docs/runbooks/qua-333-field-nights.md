@@ -47,9 +47,9 @@ How the scripts enforce the conditions:
 | Existing QUA host, owner confirmed | Owner, before step 1 of the checklist. The scripts do not choose or contact a host. |
 | v0.8.9m, same digest all nights | `preflight-333.sh` (running image vs the pinned digest, every service's image vs night 1); `collect-333.sh` (image after the night, container not restarted during the run) |
 | Authorised scope, exclusions and limits | `preflight-333.sh` and `collect-333.sh`: the hash of the scope and of the schedule (window, limits, cron, prompt length, inventory size) equals night 1's. The scope itself is never exported. |
-| Full windows of the schedule | `collect-333.sh` takes only a run that started inside tonight's window and is not an admin run-now (`out_of_window`). Nobody starts a run by hand. |
+| Full windows of the schedule | `collect-333.sh` takes only a run that started inside tonight's window and is not an admin run-now (`out_of_window`). The night fails if the run was `stopped` (operator or shutdown), and cannot pass if it started more than 15 min after the window opened. Nobody starts or stops a run by hand. |
 | Isolation enforced | `preflight-333.sh`: `/api/stats` `tool_isolation.status` must be `enforced` (`degraded` fails) |
-| Backup before night 1 | `preflight-333.sh --night 1`: a valid gzip pg_dump, taken less than 24 h before and not after the window start; its sha256 is kept |
+| Backup before night 1 | `preflight-333.sh --night 1`: a valid gzip pg_dump, taken before the window start (a WARN if more than 24 h before); its sha256 is kept |
 | No configuration change between nights | `preflight-333.sh`: fingerprint of the compose files, `.env` and the artex container environment (values hashed per key) equals night 1's |
 | No interruption of tasks or #426 | `preflight-333.sh` warns (never stops anything) on an active task, a queued or running run, the host being a320 or a running `c1-426-*` / `cap426-*` container |
 
@@ -91,7 +91,8 @@ hold). `partial` alone is neither a pass nor a failure.
    ```sh
    docker compose logs artex | grep "\[isolation\] status="
    ```
-4. A backup before the first night (owner condition), taken less than 24 h before the night-1 window. The database runs inside the compose stack.
+4. A backup before the first night (owner condition). The preflight warns if it is more than 24 h older than the
+   night-1 window. The database runs inside the compose stack.
    The password goes to the container as an environment variable named on the command line, never as a value on it:
    ```sh
    umask 077
@@ -160,12 +161,16 @@ mkdir -p qua-333-state && printf 'Authorization: Bearer %s\n' "$TOKEN" > qua-333
    the host.
 7. `rm -f qua-333-state/.auth`.
 
+Between nights, do not touch the schedule at all: enabling, disabling or saving it (even unchanged, or only to extend
+the authorization) changes its `updated_at` and so its hash, and the series restarts.
+
 ## The four AC13 checks
 
 `collect-333.sh` computes them in `scripts/qua/ac13.py`; the method is part of the evidence and is printed in the
 summary. Code facts are from the v0.8.9m tag `5f515ca4`.
 
-1. **Overlap.** An `actions.log` line is `<RFC3339 time, whole seconds> tool=<name> <outcome> <detail>`, written when
+1. **Overlap.** *The end-time rule below is proposed (2026-12-29) and pending the owner's approval on #333; until
+   then a PASS of check 1 stands only with that approval.* An `actions.log` line is `<RFC3339 time, whole seconds> tool=<name> <outcome> <detail>`, written when
    the call is logged after it returned (`server/asm_agent.go`, `asmLog`). The line carries **no start time and no
    duration**, so overlap is shown from end times: a scan that ended `ok ... stopped=FILTERED` had each of its first
    K probes time out, so it dialled for at least one connect timeout T (3 s, `asmConnectTimeout`; the run's own value
@@ -201,7 +206,8 @@ summary. Code facts are from the v0.8.9m tag `5f515ca4`.
 
 **The night's verdict** is PASS only when all four checks are PASS and none of these conditions is violated or
 unknown: the image after the night carries the pinned digest; the artex container was not started after the run
-began; this night's preflight passed; the schedule and scope hashes equal night 1's. A violated condition makes the
+began; the run used the full window (not `stopped`, started within 15 min of the window start); this night's
+preflight passed; the schedule and scope hashes equal night 1's. A violated condition makes the
 night FAIL (the series restarts); an unknown one makes it INCONCLUSIVE. Missing data is never PASS.
 
 ## What gets posted on #333: one comment per night

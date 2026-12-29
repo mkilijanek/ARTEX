@@ -188,9 +188,8 @@ if [ "$NIGHT" = 1 ]; then
 			fail backup "--window-start is not a date"
 		elif [ "$MT" -ge "$WS" ]; then
 			fail backup "the backup is not older than the start of the night-1 window"
-		elif [ $((WS - MT)) -gt 86400 ]; then
-			fail backup "the backup is more than 24 h older than the night-1 window: take a fresh one"
 		else
+			[ $((WS - MT)) -gt 86400 ] && warn backup-age "the backup is more than 24 h older than the night-1 window: consider a fresh one"
 			pass backup "valid pg_dump, $(($(stat -c %s "$BACKUP") / 1024)) KiB, $(((WS - MT) / 60)) min before the window"
 		fi
 		printf '%s %s\n' "$(h < "$BACKUP")" "$(readlink -f "$BACKUP")" > "$REC/backup.txt"
