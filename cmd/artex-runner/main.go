@@ -53,7 +53,10 @@ func main() {
 	defer stop()
 
 	if n, err := backend.Recover(ctx); err != nil {
-		log.Printf("[runner] startup container recovery warning: %v", err)
+		// Serve anyway (every other task stays available), but Kill and Delete of a task the runner does not know
+		// answer "unconfirmed" instead of "not found" until a retry succeeds.
+		log.Printf("[runner] startup container recovery failed, retrying in the background: %v", err)
+		go backend.RetryRecover(ctx, 2*time.Second, time.Minute)
 	} else {
 		log.Printf("[runner] recovered %d managed task container(s) by label", n)
 	}
