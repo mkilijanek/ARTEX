@@ -379,6 +379,7 @@ type fetchState struct {
 
 	rulesLoaded  bool
 	block, allow []db.AssetInterceptRule
+	rulesTask    int64 // the task whose rules were loaded: the run's own, else RulesTaskIDFrom (#794); 0 = global only
 
 	mu          sync.Mutex
 	checked     map[string][]netip.Addr // normalised host:port -> checked addresses
@@ -473,14 +474,20 @@ func (st *fetchState) loadRules(ctx context.Context) error {
 	if st.pol.loader == nil {
 		return errors.New("no rule loader registered")
 	}
-	block, allow, err := st.pol.loader(ctx, st.ri.TaskID)
+	// A run without a task id of its own that acts for a task (a finding retest, #794) gets
+	// that task's block and allow rules, exactly as the task's own runs do.
+	taskID := st.ri.TaskID
+	if taskID == 0 {
+		taskID = RulesTaskIDFrom(ctx)
+	}
+	block, allow, err := st.pol.loader(ctx, taskID)
 	if err != nil {
 		return err
 	}
-	if st.ri.TaskID == 0 {
+	if taskID == 0 {
 		allow = nil
 	}
-	st.block, st.allow, st.rulesLoaded = block, allow, true
+	st.block, st.allow, st.rulesTask, st.rulesLoaded = block, allow, taskID, true
 	return nil
 }
 
@@ -627,7 +634,7 @@ func (g *TargetGuard) checkURL(ctx context.Context, st *fetchState, u *url.URL, 
 // policy state. It matches against the addresses Check compared.
 func (g *TargetGuard) TaskAllowMatches(ctx context.Context, u *url.URL) bool {
 	st := stateFrom(ctx)
-	if st == nil || st.ri.TaskID == 0 || u == nil {
+	if st == nil || st.rulesTask == 0 || u == nil {
 		return false
 	}
 	var enabled []db.AssetInterceptRule

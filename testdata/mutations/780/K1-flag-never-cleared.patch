@@ -1,0 +1,15 @@
+# run: ^TestKillAndDeleteOfAnUnknownTaskAreUnconfirmedUntilRecoverSucceeds$ ./sandbox
+# expect: FAIL
+diff --git a/sandbox/docker.go b/sandbox/docker.go
+index 8ec2a402..4f299962 100644
+--- a/sandbox/docker.go
++++ b/sandbox/docker.go
+@@ -233,7 +233,7 @@ func (b *DockerBackend) Recover(ctx context.Context) (_ int, err error) {
+ 			tc.proxyID = c.ID
+ 		}
+ 	}
+-	b.recoveryIncomplete = false // under mu with the adoption: an unknown task is now really unknown
++	// MUTATION: the mark is never cleared
+ 	return len(b.tasks), nil
+ }
+ 
