@@ -60,13 +60,16 @@ mkdir -p "$E" && chmod 700 "$E"
 A=(-fsS --max-time 60 -H @"$AUTH")
 note() { printf '%s\n' "$*" >&2; }
 # unpack ZIP DIR: the run's artifacts.zip into DIR with Python's zipfile (the host need not have unzip). Every member is
-# CRC-checked; an absolute name, a ".." component, a backslash, a drive letter, a link or a name outside DIR rejects the
-# whole archive, as does more than UNPACK_MAX_BYTES uncompressed. DIR appears only when everything was written.
+# CRC-checked. The whole archive is rejected by any of three independent layers: a member that is not one of the six run
+# files v0.8.9m writes (db/asm.go ASMArtifactNames, flat names only: server/asm_api.go asmZipEntryName); an absolute
+# name, a ".." component, a backslash, a drive letter or a link; a name that resolves outside DIR. Also by more than
+# UNPACK_MAX_BYTES uncompressed, a duplicate name or an existing DIR. DIR appears only when everything was written.
 UNPACK_MAX_BYTES=$((2 * 1024 * 1024 * 1024))
 unpack() {
 	python3 -I -c '
 import os, shutil, stat, sys, tempfile, zipfile
 src, dest, cap = sys.argv[1], sys.argv[2], int(sys.argv[3])
+NAMES = ("actions.log", "assets.json", "findings.json", "changes.json", "summary.md", "coverage.json")
 def bad(why):
     sys.exit("unpack: " + why)
 try:
@@ -78,6 +81,8 @@ with zf:
     total = 0
     for i in infos:
         n = i.filename
+        if n not in NAMES:
+            bad("member that is not a run file rejected")
         parts = n.split("/")
         if (not n or n.startswith("/") or "\\" in n or ":" in parts[0] or ".." in parts
                 or stat.S_ISLNK(i.external_attr >> 16)):
