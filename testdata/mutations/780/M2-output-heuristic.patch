@@ -1,0 +1,15 @@
+# run: ^TestExecIsNeverRepeatedAfterItsStartRequest$ ./sandbox
+# expect: FAIL
+diff --git a/sandbox/docker.go b/sandbox/docker.go
+index 2231d004..c1f5d922 100644
+--- a/sandbox/docker.go
++++ b/sandbox/docker.go
+@@ -657,7 +657,7 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
+ 	b.mu.Unlock()
+ 	// Both attempts use this admission, so the second one cannot bring back a deleted or stopped task.
+ 	resp, err := b.execOnce(ctx, tc, stops, req)
+-	if errors.Is(err, errWorkerRemoved) {
++	if errors.Is(err, errWorkerRemoved) || (err == nil && strings.Contains(resp.Stderr, "cannot exec in a stopped container")) {
+ 		return b.execOnce(ctx, tc, stops, req)
+ 	}
+ 	return resp, err

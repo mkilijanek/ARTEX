@@ -204,6 +204,26 @@ f_no_subfinder() {
   echo "subfinder is not installed"
 }
 
+# fingerprintx is not shipped (#553): its binary is built with Go 1.19.5 (Critical findings in the standard
+# library). The Dockerfile removes the binary and bbot's module, so bbot can neither run it nor download it again.
+# f_no_fingerprintx fails when the binary is on PATH or a file of that name is under the tool and bbot trees (bbot's
+# own tests aside); f_bbot_no_fingerprintx fails when a dry run with the module does not stop with bbot's
+# "Could not find scan module" error (bbot exits 0 then, so the log line is what counts).
+f_no_fingerprintx() {
+  local found
+  if command -v fingerprintx; then echo "fingerprintx is on PATH"; return 1; fi
+  found=$(find /usr /opt /home /root -name 'fingerprintx*' ! -path '*/bbot/test/*' 2>/dev/null)
+  if [ -n "$found" ]; then printf '%s\n' "$found"; return 1; fi
+  echo "fingerprintx is not installed"
+}
+
+f_bbot_no_fingerprintx() {
+  local log="$CT_WORK/tool/bbot-fx-$$.log"
+  ( cd "$HOME" && timeout -k 10 300 bbot --dry-run --no-deps -y -t example.com -m fingerprintx --no-color ) >"$log" 2>&1
+  grep -F 'Could not find scan module "fingerprintx"' "$log" || { cat "$log"; return 1; }
+  rm -f "$log"
+}
+
 f_setuid() {
   local expected got
   expected=$(sort "$CT_WORK/setuid-expected.txt") || return 1
@@ -370,6 +390,8 @@ main_checks() {
   both "nuclei -version" nuclei -version
   both "httpx -version" httpx -version
   both "subfinder is not installed" f_no_subfinder
+  both "fingerprintx and its bbot module are not installed" f_no_fingerprintx
+  row tool "bbot -m fingerprintx stops with \"Could not find scan module\"" f_bbot_no_fingerprintx
   both "katana -version" katana -version
   both "vulnx --help" vulnx --help
   both "ffuf -V" ffuf -V

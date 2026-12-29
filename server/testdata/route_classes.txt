@@ -10,6 +10,7 @@ admin DELETE /api/notify/channels/{id}
 admin DELETE /api/notify/signal/link
 admin DELETE /api/skills/{name}
 admin DELETE /api/skills/{name}/files/{file...}
+admin DELETE /api/task-archives/{id}
 admin DELETE /api/tools/custom/{key}
 admin DELETE /api/traffic/all
 admin DELETE /api/traffic/hosts
@@ -78,6 +79,8 @@ admin GET /api/skills/missing
 admin GET /api/skills/{name}/files
 admin GET /api/skills/{name}/files/{file...}
 admin GET /api/skills/{name}/usage
+admin GET /api/task-archives
+admin GET /api/task-archives/{id}
 admin GET /api/tools
 admin GET /api/users
 admin GET /api/visibility/skill/{name}
@@ -123,6 +126,11 @@ admin POST /api/skills
 admin POST /api/skills/upload
 admin POST /api/skills/{name}/dirs
 admin POST /api/sync/scopesentry/datasource
+admin POST /api/task-archives/delete/batch
+admin POST /api/task-archives/restore/batch
+admin POST /api/task-archives/{id}/restore
+admin POST /api/tasks/archive/batch
+admin POST /api/tasks/{id}/archive
 admin POST /api/tools/custom
 admin POST /api/tools/custom/test
 admin POST /api/tools/{key}/reset
@@ -153,7 +161,6 @@ any DELETE /api/conversations/{id}/side-questions
 any DELETE /api/exploration/detections/{id}
 any DELETE /api/exploration/findings/{id}
 any DELETE /api/exploration/findings/{id}/traffic/{binding_id}
-any DELETE /api/task-archives/{id}
 any DELETE /api/task-categories/{id}
 any DELETE /api/task-templates/{id}
 any DELETE /api/tasks/{id}
@@ -225,8 +232,6 @@ any GET /api/stats
 any GET /api/sync/scopesentry/projects
 any GET /api/sync/scopesentry/status
 any GET /api/sync/scopesentry/tasks
-any GET /api/task-archives
-any GET /api/task-archives/{id}
 any GET /api/task-categories
 any GET /api/task-templates
 any GET /api/tasks
@@ -293,16 +298,11 @@ any POST /api/exploration/main-session/new
 any POST /api/intercept/pending/{id}/decide
 any POST /api/side-questions/{requestID}/cancel
 any POST /api/sync/scopesentry/sync
-any POST /api/task-archives/delete/batch
-any POST /api/task-archives/restore/batch
-any POST /api/task-archives/{id}/restore
 any POST /api/task-categories
 any POST /api/task-templates
 any POST /api/tasks
-any POST /api/tasks/archive/batch
 any POST /api/tasks/category/batch
 any POST /api/tasks/control/batch
-any POST /api/tasks/{id}/archive
 any POST /api/tasks/{id}/assets
 any POST /api/tasks/{id}/chat/side-questions
 any POST /api/tasks/{id}/chat/stop

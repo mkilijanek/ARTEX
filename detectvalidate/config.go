@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mkilijanek/artex/localaddr"
 )
 
 // Environment variables. All of them are read once at startup (ConfigFromEnv) and removed from the process
@@ -48,6 +50,9 @@ type Config struct {
 	SigmaCompiler string
 	SigmaArgs     []string
 	Liveness      map[string]string
+	// SigmaTrust gates the compiler: it runs only while tool isolation is enforced and lower-trust processes cannot
+	// change its files (compiler_trust.go). main sets it after isolation start-up; the zero value refuses it.
+	SigmaTrust CompilerTrust
 }
 
 func (c Config) String() string {
@@ -104,7 +109,7 @@ func (c Config) Build(recordingProxyAddr string) (Validator, error) {
 	}
 	var comp SigmaCompiler = UnavailableCompiler{}
 	if c.SigmaCompiler != "" {
-		comp = ExecCompiler{Path: c.SigmaCompiler, Args: c.SigmaArgs}
+		comp = c.SigmaTrust.gateCompiler(c.SigmaCompiler, c.SigmaArgs, ExecCompiler{Path: c.SigmaCompiler, Args: c.SigmaArgs})
 	}
 	return NewStandard(comp, cl, Options{MinAge: c.MinAge, SampleRows: c.SampleRows, Liveness: c.Liveness}), nil
 }
@@ -151,7 +156,8 @@ func LoadCredentialsFile(path string) (Credentials, error) {
 }
 
 // isRecordingProxy reports whether the proxy URL points at the recording proxy's listen address. An address that
-// names only a port (":8788") matches that port on any loopback or wildcard host.
+// names only a port (":8788") matches that port on any local host: IPv4, IPv6 and IPv4-mapped loopback, the
+// unspecified addresses and localhost are one host (see localaddr), and a port is compared as a number.
 func isRecordingProxy(proxyURL, recording string) bool {
 	if recording == "" {
 		return false
@@ -165,15 +171,8 @@ func isRecordingProxy(proxyURL, recording string) bool {
 		return false
 	}
 	rh, rp, err := net.SplitHostPort(recording)
-	if err != nil || pp != rp {
+	if err != nil || localaddr.NormalizePort(pp) != localaddr.NormalizePort(rp) {
 		return false
 	}
-	local := func(h string) bool {
-		switch strings.ToLower(h) {
-		case "", "localhost", "127.0.0.1", "::1", "0.0.0.0", "::":
-			return true
-		}
-		return false
-	}
-	return strings.EqualFold(ph, rh) || (local(ph) && local(rh))
+	return localaddr.SameHost(ph, rh)
 }

@@ -5,9 +5,15 @@ description: "Invoke this skill when a hunt task needs breadth-first recon on an
 
 # bbot-recon: recursive recon under program-policy gates
 
+**Runtime profile**: bbot is in the panel image only. With the sandbox on
+(`ARTEX_SANDBOX=required`, the default) commands run in the worker image, which
+has no bbot: `command -v bbot` fails there, so record bbot as unavailable for the
+task and use the worker's tools (curl, dig, nmap, python3) instead. Do not try to
+install it. See docs/SANDBOX.md, "Tool profiles".
+
 bbot (blacklanternsecurity/bbot, AGPL-3.0 like ARTEX, pinned v3.0.2 at
 `/usr/local/bin/bbot`, venv `/opt/bbot`, module dependencies preinstalled in
-the image) chains every discovery into an event graph and emits structured
+the panel image) chains every discovery into an event graph and emits structured
 JSON. Use it for breadth. Keep the single-purpose tools (httpx,
 katana, ffuf, nuclei) when you need exact control over individual requests or
 a single host.
@@ -48,7 +54,7 @@ nothing enters scope and no module contacts the target. Sources: `crt`,
 **Mode A (active-safe)**, when the program allows active scanning: adds
 `dnsresolve`, `dnscommonsrv`, `baddns`, `baddns_direct`, `baddns_zone`
 (takeover), `sslcert`, `robots`, `securitytxt`, `oauth`,
-`graphql_introspection`, `fingerprintx`, `reflected_parameters`, `retirejs`,
+`graphql_introspection`, `reflected_parameters`, `retirejs`,
 `badsecrets`, `gowitness`, `iis_shortnames` (loud but targeted),
 `filedownload`, `newsletters`, `hunt`, and the `http` spider (cap it, see
 rate control).
@@ -58,6 +64,18 @@ rate control).
 `bypass403`, `dnsbrute`, `dnsbrute_mutations`, `portscan`, `lightfuzz`,
 `nuclei`, `legba`, `medusa`, `host_header`, `url_manipulation`,
 `generic_ssrf`.
+
+**Not in the image: `fingerprintx`.** Its binary carried Critical findings, so
+the image ships neither the binary nor bbot's module: `-m fingerprintx` and
+the `tech-detect` preset stop with `Could not find scan module`, and the
+`service-enum` flag no longer exists. For service detection use nmap
+(`nmap -sV -p <ports> <host>`, the same rate and permission rules as any
+active scan). Without fingerprintx, bbot's `legba` and `medusa` get almost no
+input (they act on `PROTOCOL` events, which fingerprintx produced; only
+non-HTTP URIs found in HTTP responses and the keyed `censys_ip` module still
+yield some). For credential
+testing run the standalone `legba` (on PATH) against the services that
+`nmap -sV` confirmed, under the same explicit permission.
 
 ## Recipes
 
@@ -130,3 +148,5 @@ Record the scan id and output path in the task so every fact is traceable.
   via `-c` so runs stay reproducible.
 - If a scan's error.log shows a module failed, retry once without it instead
   of widening the scan.
+- `Could not find scan module` (or `Could not find flag`) means nothing ran:
+  bbot exits 0 and writes no output directory. Drop the module and rerun.

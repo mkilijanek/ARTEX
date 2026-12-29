@@ -13,6 +13,7 @@ it, and what to set up when you do not use the shipped `docker-compose.yml`. The
 
 - [What it does](#what-it-does)
 - [The status](#the-status)
+- [Deployment modes](#deployment-modes)
 - [Checks and what to do](#checks-and-what-to-do)
 - [Log lines](#log-lines)
 - [Turning it off](#turning-it-off)
@@ -139,7 +140,11 @@ removed at the next server start.
 Only the platform preconditions P1-P5 switch isolation off. A check that runs a tool process (C1-C12) can only move the
 status from `enforced` to `degraded`.
 
-**Sessions run in every status.** The status itself refuses nothing; it is reported instead (a session start still fails, with `[workspace] session start refused: ...`, when its workspace cannot be created or handed to the tool user, for example with a reduced capability set or a link where a workspace directory belongs):
+**What runs in each status is the deployment mode** (next section, #673). With isolation `unavailable` or `disabled`,
+agent sessions that hold tools are refused unless the operator declared the trusted administrator LAB mode; with any
+status other than `enforced`, analyst accounts are read-only. A session start also fails, with
+`[workspace] session start refused: ...`, when its workspace cannot be created or handed to the tool user, for example
+with a reduced capability set or a link where a workspace directory belongs. The status is reported:
 
 - **Server log:** `[isolation] status=<status> tool_uid=<30002|none>` at every start. For any status other than
   `enforced`, a block of `[isolation] WARNING` lines follows; it is repeated every 6 hours.
@@ -151,12 +156,107 @@ status from `enforced` to `degraded`.
   - `enforced` with warnings (C7, C8 or C9 whose probe ran and connected): a yellow notice that can be dismissed;
   - the page reads the status every 60 seconds and when the window gets focus. After 2 failed reads in a row it shows
     "Tool isolation status is unknown".
-- **API:** `GET /api/stats` (authenticated) returns `tool_isolation: {status, reason, warnings}`. `GET /api/health`
-  does not carry the status.
+- **API:** `GET /api/stats` (authenticated) returns
+  `tool_isolation: {status, reason, warnings, deployment, multi_user_supported, lab_mode}`. `GET /api/health` is
+  public and does not carry the status or the mode: it would tell anyone how the server is protected.
 
 The self-check runs once, at start. After fixing the cause of a C1-C9, C11, S13 or E1 entry, **restart the server**
 (`docker compose restart artex`). Two entries can change without a restart: C10 clears by itself, and C12 is re-run
 on its own (see C12 below).
+
+## Deployment modes
+
+Documentation alone does not keep agents away from other accounts' data when tools run without verified isolation
+(owner decisions on #673, final matrix of 2026-12-26). One centralized check, `sandbox.Authorize`, decides who may
+hold **execution-capable tools**. It is enforced in the server, not in the UI:
+
+| Isolation | `ARTEX_INSECURE_ADMIN_LAB` | Mode (`deployment`) | Administrator | Analyst | Automatic work (no initiator) | Supported as multi-user |
+|---|---|---|---|---|---|---|
+| `enforced` | ignored | `multi_user` | allow | allow (RBAC) | allow | **yes** |
+| `degraded` | unset | `restricted` | deny | deny | deny | no |
+| `degraded` | `1` | `admin_lab` | allow, flagged | deny | deny | **no** |
+| `unavailable`, `disabled` | unset | `restricted` | deny | deny | deny | no |
+| `unavailable`, `disabled` | `1` | `admin_lab` | allow, flagged | deny | deny | **no** |
+| `inactive`, unknown, failed | any | `restricted` / `inactive` | deny | deny | deny | no |
+
+- **Initiator.** Every authenticated request carries its account's role as the initiator (`classGate`). It travels
+  with a conversation turn, a main-agent turn and a message to a worker that the request starts. Work that no request
+  started has **no initiator**: resumed task workers, planner rounds, new intents, retests, scheduled conversation
+  turns, chat-bridge messages and the start-up MCP discovery. Tasks have no owner, so the LAB mode never lends such
+  work the administrator's authority: it gets no tools unless isolation is `enforced`.
+- **Where the check runs.**
+  - At agent session creation (`agent/session_guard.go`, `newSession`), for every session that holds a tool, a
+    deferred tool, the SDK's skills or its background tools. A refused session gets no tool; the error
+    `execution_not_isolated: ...` goes to the log (`[isolation] session <kind>/<id> refused: ...`) and to the
+    session's activity trace, and the turn fails with it.
+  - Again before **every tool call** (`guardHooks.PreToolUse`). When the status drops at run time (C10, C12, E1),
+    running sessions lose their tools at their next call (`[isolation] session ... tool <name> refused`), and the tool
+    user's processes are ended (`[isolation] tools refused after a status change: tool processes killed`, at most once
+    a minute from this path).
+  - On the **status transition** itself: when the status leaves `enforced`, the tool user's processes are ended at
+    once, whether or not any session makes another tool call, so a background process (`nohup`, `&`) that a session
+    started while isolation was enforced does not outlive the change (`[isolation] tool isolation left enforced (now
+    <status>): tool processes killed`). This sweep is not rate limited; it runs once per exit from `enforced`. All tool
+    processes run as the one tool user, so it also ends the processes of an administrator's LAB session.
+  - At every stdio MCP spawn (`connectStdioMCP`: start-up discovery, the administrator's discover, ScopeSentry setup,
+    and MCP tools of a session).
+  - In `POST /api/tools/custom/test`, which runs a custom tool's command outside any session (`403 execution_not_isolated`).
+- **Analysts read-only.** While the status is not `enforced`, every write of the `any` route class by an account
+  below administrator answers `403 isolation_not_enforced` and is logged as `[authz] denied ... reason=isolation_not_enforced`.
+  Only `POST /api/auth/change-password` is exempt. Reads keep working.
+- **Trusted administrator LAB mode.** `ARTEX_INSECURE_ADMIN_LAB=1` in the server environment (exactly `1`, no spaces;
+  read at start; never set automatically) is the operator's statement that this server is a trusted,
+  single-administrator lab. It never overrides RBAC, the network (egress, target) policy or the tool policy
+  (capability profiles, approvals, interception): it only lets the administrator's own sessions hold tools while
+  isolation is not verified. The start-up log, every such session's activity trace and `[isolation] WARNING session`
+  log line, `/api/stats` (`deployment: admin_lab`, `lab_mode: true`, `multi_user_supported: false`) and the web banner
+  say that this is **not a secure multi-user deployment and is not supported as one**.
+- **Not a fix.** Running tools as a second user without root (rootless isolation) needs a change of architecture and
+  is deferred; the supported multi-user deployment is the official image with its default settings (`enforced`).
+- **`ARTEX_ALLOW_ANALYSTS_WITHOUT_ISOLATION` is deprecated** (a warning at start; removal in #689). It only allows
+  creating analyst accounts; they get no tools and are read-only until isolation is enforced.
+- **Server-native operations vs agent tool execution** (owner decision Q1 on #673, 2026-12-26). The isolation matrix
+  governs *agent tool execution*: any tool that can start a process, read or write files, or load tools at run time
+  (shell, file, background, interactive, MCP, custom tools, skills). Reviewed *server-native operations* are code-owned
+  tools that run inside the server process. Each one starts no external process, has no arbitrary filesystem access or
+  command execution, keeps every authorization, scope, exclusion and network policy, and cannot gain tools at run time.
+  They are not tool execution and run in every isolation state.
+  - Today these are the finding detector's six tools and the ASM agent's thirteen tools. Their allow lists are pinned
+    (`server/detection_agent.go` `detectorToolNames`, `server/asm_agent.go` `asmToolNames`) and equal the registry
+    `serverNativeTools` in `agent/capability.go` (test `TestServerNativeRegistryIsThePinnedProfiles`).
+  - The registry fails closed: a restricted session that holds any name outside it is execution-capable and goes
+    through the matrix like every other session. A call of any name outside a restricted session's allow list (`Bash`,
+    `Read`, an MCP tool) is refused in `PreToolUse` in every isolation state. The restricted profile also refuses skills,
+    deferred (MCP) tools, background tools, WebFetch, WebSearch, memory and unlock sets
+    (`checkRestrictedOptions`), and the tool list is rebuilt from code on every turn, so a binding cannot add a tool.
+  - ASM tools open network connections (DNS, CT, whois, a TCP connect scan, TLS and HTTP probes) from the server
+    process; the exception changes none of their scope, exclusion, rate or window checks
+    (`TestASMScopeHoldsWithoutEnforcedIsolation`).
+  - The tool files of both agents import no `os/exec` or `plugin` and call no process-starting function
+    (`TestServerNativeToolFilesStartNoProcess`).
+  - **The detector's Sigma compilation is not server-native.** `run_detection_query` and `record_detection_rule`
+    validate a rule through `detectvalidate`, whose `ExecCompiler` starts the operator's configured compiler as the
+    server user with the rule text the model wrote on its standard input. That is an external process with
+    model-controlled input, so it is outside the exception: it is gated separately and refused unless isolation is
+    `enforced` (#677, which must be merged, together with #615, before the exception of #674 holds). This is the one
+    process path the detector reaches (the architecture test pins its single call site).
+  - Any tool outside the registry, and any change that would make one of these tools start a process, read files or
+    widen a scope, is subject to the matrix and needs a new review.
+- **Other execution paths, outside agent tools.** The Sigma compiler of detection validation (`detectvalidate`, runs
+  the configured compiler as the server user; the command is administrator-configured, its input is the rule text,
+  which the detector's model writes; gated by #677 as above) and the Signal sidecar (`signalsidecar`, runs `signal-cli`
+  in its own container, no model or analyst input as a command) start processes too.
+- **Kata contract.** With `ARTEX_SANDBOX=required` the shell runs in the task's guest
+  (`docs/adr/0016-isolated-execution-threat-model.md`), but the file tools still run on the panel (E4 of ADR 0016),
+  so the same check applies: guest execution does not replace verified panel isolation. Stdio MCP servers are not
+  started at all in that mode. The official image runs with isolation `enforced` in both modes.
+- **Upgrade note.** Binary installs, non-root or `cap_drop: ALL` containers, `ARTEX_TOOL_ISOLATION=off` and hosts whose
+  status is `degraded` used to run agents with a warning. They now refuse execution-capable tools until isolation is
+  enforced, or, for an administrator's own sessions only, until the operator sets `ARTEX_INSECURE_ADMIN_LAB=1`. Task
+  workers and planner rounds get no tools in the LAB mode. A task that runs into the refusal is not damaged and does
+  not retry in a loop: each refused worker intent is marked `blocked` (rerun it with "Rerun blocked" once the server
+  runs in a mode that allows it), and a refused planner round only logs `[planner] task ... planning error` until the
+  next round.
 
 ## Checks and what to do
 
@@ -230,6 +330,9 @@ Both make the status `degraded` and stay until the server restarts.
 | `[isolation] warning <id>: <detail>` | with status `enforced`: a check that only warns (C7, C8 or C9 whose probe ran and connected) |
 | `[isolation] WARNING ...` | the warning block; repeated every 6 hours while the status is not `enforced` |
 | `[isolation] WARNING session <kind>/<id>: ...` | a session started while the status is not `enforced` |
+| `[isolation] deployment=<mode> multi_user_supported=<bool> lab=<bool>` | the deployment mode, at start and with every warning block; followed by a `WARNING` line for every mode but `multi_user` |
+| `[isolation] session <kind>/<id> refused: execution_not_isolated: ...` | an agent session with tools refused in the `restricted` mode |
+| `[authz] denied route=... reason=isolation_not_enforced isolation=<status>` | an analyst write refused while the status is not `enforced` |
 | `[isolation] N leftover tool processes; killing again every few seconds` / `leftover tool processes are gone` | C10 |
 | `[isolation] idle sweep failed: ...; trying again every few seconds` | a failed cleanup (at most once a minute; C10) |
 | `[isolation] idle sweep skipped: N leases held for > 1 h` | sessions have held tool processes for more than an hour |
@@ -254,8 +357,10 @@ ARTEX_TOOL_ISOLATION=off
 ```
 
 Then `docker compose up -d`. Only `off` changes anything (an empty value means unset). It is read from the
-environment only; there is no setting in the UI. Tools then run as the server's user, and every start, session and
-page shows the warnings. The other changes of this release (socket-only database, workspace API, archives, login
+environment only; there is no setting in the UI. The mode is then `restricted`: agent sessions with tools are refused
+and analysts are read-only, unless you also set `ARTEX_INSECURE_ADMIN_LAB=1` for a trusted single-administrator lab
+(see [Deployment modes](#deployment-modes)); tools then run as the server's user, and every start, session and page
+shows the warnings. The other changes of this release (socket-only database, workspace API, archives, login
 throttling, platform-tool approval, MCP name checks) stay.
 
 ## Custom Compose files
@@ -303,7 +408,9 @@ volumes:
 - **Binary installs** (`./start.sh`, `start.bat`, `install.sh` option 2, `update.sh` option 2): the server runs as
   your login user and cannot change users, so the status is `unavailable`. Agent tools run as your login user and can
   read what it can read, including this server's configuration, its database and your home directory. `install.sh`
-  and `update.sh` print this. Use the Docker image when you need tools separated from the server.
+  and `update.sh` print this. Agent sessions with tools are therefore refused unless `ARTEX_INSECURE_ADMIN_LAB=1` is
+  set, which is only for a trusted single-administrator lab ([Deployment modes](#deployment-modes)). Use the Docker
+  image when you need tools separated from the server or more than one account.
 - **Kubernetes or `docker run`:** run the container as root with Docker's default capabilities, and mount the
   database socket under `/run/artex-private/postgres`. Without an init process, `start.sh` as PID 1 collects ended
   processes. `runAsNonRoot` with a non-zero user exits at start, as in earlier releases.
@@ -365,6 +472,19 @@ following links:
 `skipped_entries`). If an entry changes while it is packed, the archive job fails with
 `entry changed during packaging`; archive the task again once it is idle.
 
+**Who can read archive packages (#673).** Packages are written 0600 in 0700 directories under `data/archives`. With
+isolation `active`, `archives` is root 0700 and agent tools, which run as the tool user, cannot open it. With
+isolation `unavailable` or `disabled` (non-root containers, `cap_drop: ALL`, binary installs, or
+`ARTEX_TOOL_ISOLATION=off`), agent `Bash` and file tools run as the server's own user and **can read, modify or delete
+the original archive packages**, including any credential-bearing snapshots in them. Restore hashes the package
+against the SHA-256 stored in the database before it unpacks it, which catches a package changed at rest; it does not
+stop a process of the same user that rewrites the file between the hash and the read. A deleted package is lost. Fixing this needs a second user, so it cannot
+be done without a change of architecture, and is deferred. Instead, in those statuses no agent session with tools
+starts unless the operator declared the trusted administrator LAB mode ([Deployment modes](#deployment-modes)), and
+analysts are read-only, so an analyst cannot drive an agent to the packages. Run the official image as root when
+archives must stay out of agents' reach in a multi-user deployment. The archive API (creation included) is admin-only
+whatever the isolation status, every call is audited, and no agent tool calls it.
+
 ## Limits
 
 - **One tool user for all tasks.** Tools of different tasks and chats run as the same uid. While one session is
@@ -385,7 +505,8 @@ following links:
   host's own address, unrecorded. Use Bash for target traffic.
 - **Tool interception rules for Bash** do not see custom command and script tools.
 - **Hosts without link protection** (C11) run `degraded`.
-- **Binary installs** run tools with the server's access (`unavailable`).
+- **Binary installs** are `unavailable`: agent sessions with tools are refused, or, with
+  `ARTEX_INSECURE_ADMIN_LAB=1`, run with the server's access in a mode that is not a secure multi-user deployment.
 
 ## Rollback
 

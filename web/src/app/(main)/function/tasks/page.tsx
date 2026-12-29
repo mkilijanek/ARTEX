@@ -302,6 +302,9 @@ function compareTasks(left: Task, right: Task, field: TaskSortField, direction: 
 export default function TasksPage() {
   const currentRole = useCurrentUser().role;
   const [activeTab, setActiveTab] = React.useState("current");
+  // Archiving a task, archive metadata, restore and delete are administrator-only (#673): the server refuses them for an
+  // analyst, and the page does not offer them.
+  const isAdmin = currentRole === "admin";
   const [tasks, setTasks] = React.useState<Task[]>([]);
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
   const [categoriesLoaded, setCategoriesLoaded] = React.useState(false);
@@ -779,7 +782,7 @@ export default function TasksPage() {
     <Tabs value={activeTab} onValueChange={setActiveTab} className="gap-4">
       <TabsList className="mx-4 lg:mx-6">
         <TabsTrigger value="current">Current tasks</TabsTrigger>
-        <TabsTrigger value="archived">Archived</TabsTrigger>
+        {isAdmin ? <TabsTrigger value="archived">Archived</TabsTrigger> : null}
       </TabsList>
       <TabsContent value="current">
         <Card>
@@ -874,7 +877,7 @@ export default function TasksPage() {
                       Resume {resumableTaskIDs.length}
                     </Button>
                   )}
-                  {archivableTaskIDs.length > 0 && (
+                  {isAdmin && archivableTaskIDs.length > 0 && (
                     <ArchiveConfirmDialog
                       count={archivableTaskIDs.length}
                       onConfirm={archiveSelectedTasks}
@@ -987,7 +990,7 @@ export default function TasksPage() {
                       onControl={controlTask}
                       onRename={renameTask}
                       onTogglePinned={toggleTaskPinned}
-                      onArchive={queueTaskArchive}
+                      onArchive={isAdmin ? queueTaskArchive : undefined}
                       selected={selectedIds.has(task.id)}
                       onSelectedChange={toggleSelected}
                     />
@@ -1008,9 +1011,11 @@ export default function TasksPage() {
           </CardContent>
         </Card>
       </TabsContent>
-      <TabsContent value="archived">
-        <TaskArchivesPanel onChanged={load} />
-      </TabsContent>
+      {isAdmin ? (
+        <TabsContent value="archived">
+          <TaskArchivesPanel onChanged={load} />
+        </TabsContent>
+      ) : null}
     </Tabs>
   );
 }
@@ -1172,7 +1177,7 @@ const TaskRow = React.memo(function TaskRow({
   onControl: (id: string, action: "pause" | "resume") => Promise<void>;
   onRename: (task: Task, name: string) => Promise<void>;
   onTogglePinned: (task: Task) => Promise<void>;
-  onArchive: (task: Task) => Promise<void>;
+  onArchive?: (task: Task) => Promise<void>; // absent for an analyst (#673)
   selected: boolean;
   onSelectedChange: (id: string, checked: boolean) => void;
 }) {
@@ -1288,7 +1293,7 @@ const TaskRow = React.memo(function TaskRow({
           </Button>
           <TaskControlButton task={task} onControl={onControl} />
           <TaskPinAction task={task} onTogglePinned={onTogglePinned} />
-          <TaskArchiveAction task={task} onArchive={onArchive} />
+          {onArchive ? <TaskArchiveAction task={task} onArchive={onArchive} /> : null}
           <DeleteTaskDialog task={task} onDelete={onDelete} />
         </div>
       </TableCell>

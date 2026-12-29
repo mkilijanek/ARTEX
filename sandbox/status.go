@@ -5,7 +5,8 @@ import (
 	"strings"
 )
 
-// Status is where tool isolation stands. Sessions run in every status (warn, do not refuse).
+// Status is where tool isolation stands. What the server lets run in each status is the deployment mode
+// (deployment.go): with isolation off, agent sessions with execution-capable tools are refused unless the LAB mode is set.
 type Status string
 
 const (
@@ -59,6 +60,11 @@ type View struct {
 	Status   Status   `json:"status"`
 	Reason   string   `json:"reason"`
 	Warnings []string `json:"warnings"`
+	// Deployment, MultiUserSupported and LabMode are filled by Isolation.View (deployment.go). Only multi_user is a
+	// supported multi-user deployment.
+	Deployment         Deployment `json:"deployment"`
+	MultiUserSupported bool       `json:"multi_user_supported"`
+	LabMode            bool       `json:"lab_mode"`
 }
 
 // ComputeStatus derives the status from the preconditions and the failed checks. The

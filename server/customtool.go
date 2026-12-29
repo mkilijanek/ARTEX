@@ -151,6 +151,12 @@ type testToolReq struct {
 // flag, so the editor can debug a tool before saving it. Per-kind timeouts still
 // apply from the exec spec (with defaults); the outer ceiling is a hard backstop.
 func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
+	// The test runs the tool's command outside any session: the same isolation check as a session (#673).
+	if err := sandbox.Current().Authorize(initiatorOf(r)); err != nil {
+		log.Printf("[customtool] test refused: %v", err)
+		writeJSON(w, http.StatusForbidden, map[string]any{"code": sandbox.ErrExecutionNotIsolated.Error(), "error": err.Error()})
+		return
+	}
 	pg := s.pg(w)
 	if pg == nil {
 		return

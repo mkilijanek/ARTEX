@@ -50,7 +50,7 @@ type Server struct {
 	sandboxMode   string
 
 	skillDir string // root directory for skill subdirectories
-	jwtKey   []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
+	jwtKey   []byte // HS256 signing key loaded from / generated into keyDir/jwt.key (config.BaseDir(), not dataDir)
 
 	// the provider config main read from the environment once, before the secrets were removed
 	envLLM   agent.Config
@@ -793,17 +793,17 @@ func (s *Server) Handler() http.Handler {
 	rt.Route("DELETE /api/tasks/{id}/intercept-rules/{rid}", routeAny, s.taskInterceptDeleteRule)
 	rt.Route("POST /api/tasks/{id}/intercept-rules/{rid}/toggle", routeAny, s.taskInterceptToggleRule)
 	rt.Route("POST /api/tasks/control/batch", routeAny, s.controlTasksBatch)
-	rt.Route("GET /api/task-archives", routeAny, s.listTaskArchives)
-	rt.Route("GET /api/task-archives/{id}", routeAny, s.getTaskArchive)
+	rt.Route("GET /api/task-archives", routeAdmin, s.listTaskArchives)
+	rt.Route("GET /api/task-archives/{id}", routeAdmin, s.getTaskArchive)
 	rt.Route("GET /api/tasks/{id}/credentials", routeAny, s.listTaskCredentials)
 	rt.Route("POST /api/tasks/{id}/credentials", routeAny, s.addTaskCredential)
 	rt.Route("DELETE /api/tasks/{id}/credentials/{cid}", routeAny, s.deleteTaskCredential)
-	rt.Route("POST /api/tasks/{id}/archive", routeAny, s.queueTaskArchive)
-	rt.Route("POST /api/tasks/archive/batch", routeAny, s.queueTaskArchivesBatch)
-	rt.Route("POST /api/task-archives/{id}/restore", routeAny, s.queueTaskArchiveRestore)
-	rt.Route("POST /api/task-archives/restore/batch", routeAny, s.restoreTaskArchivesBatch)
-	rt.Route("DELETE /api/task-archives/{id}", routeAny, s.queueTaskArchiveDelete)
-	rt.Route("POST /api/task-archives/delete/batch", routeAny, s.deleteTaskArchivesBatch)
+	rt.Route("POST /api/tasks/{id}/archive", routeAdmin, s.queueTaskArchive)
+	rt.Route("POST /api/tasks/archive/batch", routeAdmin, s.queueTaskArchivesBatch)
+	rt.Route("POST /api/task-archives/{id}/restore", routeAdmin, s.queueTaskArchiveRestore)
+	rt.Route("POST /api/task-archives/restore/batch", routeAdmin, s.restoreTaskArchivesBatch)
+	rt.Route("DELETE /api/task-archives/{id}", routeAdmin, s.queueTaskArchiveDelete)
+	rt.Route("POST /api/task-archives/delete/batch", routeAdmin, s.deleteTaskArchivesBatch)
 	rt.Route("GET /api/tasks/{id}/coverage", routeAny, s.taskCoverage)
 	rt.Route("GET /api/tasks/{id}/budget", routeAny, s.taskBudget)
 	rt.Route("GET /api/tasks/{id}/coverage-graph", routeAny, s.taskCoverageGraph)
@@ -2234,9 +2234,44 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"items": out, "total": total, "page": page, "page_size": limit})
 		return
 	}
+	paged := q.Get("paged") == "1"
 	t := s.m.ResolveTask(taskParam)
 	if t == nil {
+		if paged {
+			writeJSON(w, 200, taskFindingsPage{Items: []FindingDTO{}})
+			return
+		}
 		writeJSON(w, 200, []any{})
+		return
+	}
+	limit := taskNodelessPageMax
+	var after *db.NodelessFindingsCursor
+	if paged {
+		limit = findingPaginationParam(q.Get("limit"), taskNodelessPageMax, taskNodelessPageMax)
+		if c := q.Get("cursor"); c != "" {
+			cur, err := db.ParseNodelessFindingsCursor(c)
+			if err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+			after = &cur
+		}
+	}
+	tid, _ := strconv.ParseInt(t.ID, 10, 64)
+	sources, err := t.Store.DirectSourceStores()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if after != nil {
+		// A continuation lists the next rows without a node only; the node findings came with the first page.
+		page, err := s.taskNodelessPage(r.Context(), tid, sources, after, limit)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		s.attachDetectionSummaries(r.Context(), page.Items)
+		writeJSON(w, 200, page)
 		return
 	}
 	f, err := t.Store.ListByKind(db.KindFinding, 200)
@@ -2244,7 +2279,7 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	tid, _ := strconv.ParseInt(t.ID, 10, 64)
+	nodesLimited := len(f) >= 200
 	meta, err := s.m.pg.FindingMetaByNodeID(tid)
 	if err != nil {
 		log.Printf("[findings] task=%s meta: %v", t.ID, err)
@@ -2258,17 +2293,13 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 
 	// Related-task findings are a live, read-only view. Provenance metadata lets
 	// the task UI suppress mutation affordances while retaining stable ids.
-	sources, err := t.Store.DirectSourceStores()
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
 	for _, source := range sources {
 		nodes, listErr := source.Store.ListByKind(db.KindFinding, 200)
 		if listErr != nil {
 			writeErr(w, 500, listErr.Error())
 			return
 		}
+		nodesLimited = nodesLimited || len(nodes) >= 200
 		for _, node := range nodes {
 			node.SourceTaskID = source.Task.TaskID
 			node.Inherited = true
@@ -2289,8 +2320,85 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 			s.resolveAssetIDs(sourceAssetIDs),
 		)...)
 	}
+	// Findings without a node (ASM runs, #772), the task's own and its sources', one bounded page newest first.
+	page, err := s.taskNodelessPage(r.Context(), tid, sources, nil, limit)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	out = append(out, page.Items...)
 	s.attachDetectionSummaries(r.Context(), out)
-	writeJSON(w, 200, out)
+	if !paged {
+		// The bare array keeps its shape for existing clients; a cut is said in a header, never silently.
+		var cut []string
+		if nodesLimited {
+			cut = append(cut, "nodes")
+		}
+		if page.NextCursor != "" {
+			cut = append(cut, "nodeless")
+		}
+		if len(cut) > 0 {
+			w.Header().Set("X-Artex-Findings-Limited", strings.Join(cut, ","))
+		}
+		writeJSON(w, 200, out)
+		return
+	}
+	page.Items = out
+	page.NodesLimited = nodesLimited
+	writeJSON(w, 200, page)
+}
+
+// taskNodelessPageMax is the most findings without a node one page of the task view carries.
+const taskNodelessPageMax = 200
+
+// taskFindingsPage is the task view's paged response (GET /api/exploration/findings?task=<id>&paged=1). The first
+// page holds the node findings (the task's and its sources', each list capped at 200 as before; NodesLimited says a cap
+// was reached) and the first page of the findings without a node; NextCursor continues the latter (&cursor=), and a
+// continuation holds those only. The totals count the findings without a node, so a client can say how many are shown.
+type taskFindingsPage struct {
+	Items            []FindingDTO `json:"items"`
+	NextCursor       string       `json:"next_cursor,omitempty"`
+	NodelessTotal    int          `json:"nodeless_total"`
+	OwnNodelessTotal int          `json:"own_nodeless_total"`
+	NodesLimited     bool         `json:"nodes_limited"`
+	// NodelessVersion changes whenever the findings without a node of the task and its sources, or that set of tasks,
+	// change (db.TaskFindingsWithoutNode). Pages loaded under another version are not current: a client drops
+	// them and continues from the first page's cursor.
+	NodelessVersion string `json:"nodeless_version"`
+}
+
+// taskNodelessPage lists one page of the findings without a graph node (ASM runs) of the task and its direct sources,
+// which the node-based part of the task view cannot see (#772), and counts them. In the task view ID is a node id, so
+// these get "f<finding id>" to keep the two from colliding; FindingID is the real id, as everywhere else. A source's
+// rows are inherited and read-only.
+func (s *Server) taskNodelessPage(ctx context.Context, taskID int64, sources []db.DirectSourceStore, after *db.NodelessFindingsCursor, limit int) (taskFindingsPage, error) {
+	ids := []int64{taskID}
+	for _, source := range sources {
+		ids = append(ids, source.Task.TaskID)
+	}
+	res, err := s.m.pg.TaskFindingsWithoutNode(ctx, ids, after, limit)
+	if err != nil {
+		return taskFindingsPage{}, err
+	}
+	fs := res.Findings
+	page := taskFindingsPage{Items: make([]FindingDTO, 0, len(fs)), OwnNodelessTotal: res.Counts[taskID], NodelessVersion: res.Version}
+	for _, n := range res.Counts {
+		page.NodelessTotal += n
+	}
+	if res.Next != nil {
+		page.NextCursor = res.Next.String()
+	}
+	assets := s.resolveFindingAssets(fs)
+	for _, f := range fs {
+		d := findingFromDB(f, assets)
+		d.ID = "f" + d.FindingID
+		if f.TaskID != nil && *f.TaskID != taskID {
+			d.SourceTaskID = i64s(*f.TaskID)
+			d.Inherited = true
+		}
+		page.Items = append(page.Items, d)
+	}
+	return page, nil
 }
 
 // normFilter maps the frontend's "all" sentinel (and empty) to "" so the DB layer
@@ -4095,7 +4203,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	mode, reply, err := s.startTaskChat(t, taskChatTurn{Message: req.Message, AgentMessage: agentMessage, Attachments: req.Attachments, Seg: req.Seg})
+	mode, reply, err := s.startTaskChat(t, taskChatTurn{Message: req.Message, AgentMessage: agentMessage, Attachments: req.Attachments, Seg: req.Seg, Initiator: initiatorOf(r)})
 	if err != nil {
 		writeErr(w, 409, err.Error())
 		return
@@ -4119,6 +4227,8 @@ type taskChatTurn struct {
 	// the turn ended without one. Rule mode does not call it: startTaskChat
 	// returns that reply directly.
 	Done func(answer string, err error)
+	// Initiator is who sent the message (#673): an account's request, or none (a chat bridge).
+	Initiator sandbox.Initiator
 }
 
 var (
@@ -4148,7 +4258,7 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 		s.chatMu.Unlock()
 		return "", "", errTaskChatBusy
 	}
-	ctx, cancel := context.WithCancelCause(s.ctx)
+	ctx, cancel := context.WithCancelCause(sandbox.WithInitiator(s.ctx, turn.Initiator))
 	ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: turn.Message})
 	s.chatBusy[t.ID] = true
 	s.chatCancel[t.ID] = cancel

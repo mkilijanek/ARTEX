@@ -1,0 +1,16 @@
+# run: ^(TestNoCommandRunsAfterKillOrDeleteBetweenTheLastCheckAndStart|TestKillRemovesTheWorkerWhileAnExecIsPastItsCheck)$ ./sandbox
+# expect: FAIL
+diff --git a/sandbox/docker.go b/sandbox/docker.go
+index 2231d004..602d313b 100644
+--- a/sandbox/docker.go
++++ b/sandbox/docker.go
+@@ -865,9 +865,6 @@ func (b *DockerBackend) Kill(ctx context.Context, taskID string) error {
+ 	// may report an exec as running before its process exists, so neither the process scan nor an inspect
+ 	// can prove that nothing starts after Kill returns. While any exec of the current worker is past its
+ 	// last check, the worker is removed instead of scanned (fail closed; /workspace is kept).
+-	if n := b.execsPastCheck(tc); n > 0 {
+-		return b.forceRemoveWorker(ctx, tc, fmt.Errorf("%d exec(s) past their last check", n))
+-	}
+ 	return b.killCaptured(ctx, tc)
+ }
+ 

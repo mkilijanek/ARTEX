@@ -118,6 +118,7 @@ import type {
   TaskConstraint,
   TaskCredential,
   TaskCredentialInput,
+  TaskFindingsPage,
   TaskGoal,
   TaskLLMResolutions,
   TaskNode,
@@ -648,6 +649,11 @@ export const api = {
   // ---- exploration (per task) ----
   frontier: (task?: string) => get<TaskNode[]>(`/exploration/frontier${tq(task)}`).then(arr),
   findings: (task?: string) => get<Finding[]>(`/exploration/findings${tq(task)}`).then(arr),
+  // The task view, paged (#772): the first page without cursor, then the next findings without a node.
+  taskFindingsPage: (task: string, cursor?: string) =>
+    get<TaskFindingsPage>(
+      `/exploration/findings?task=${encodeURIComponent(task)}&paged=1${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
+    ),
   findingsPage: (q: FindingQuery) => {
     const p = findingFilterParams(q);
     p.set("page", String(q.page));
@@ -1051,7 +1057,8 @@ export const api = {
       } catch {
         // Keep the status-based message.
       }
-      throw new Error(message);
+      // The status lets the run page's View tell not found, forbidden and server failures apart (#773).
+      throw Object.assign(new Error(message), { status: r.status });
     }
     return { blob: await r.blob(), truncated: r.headers.get("X-Artifact-Truncated") === "true" };
   },

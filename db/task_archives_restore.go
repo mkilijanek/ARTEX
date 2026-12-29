@@ -704,12 +704,14 @@ func restoreInterceptRows(tx *sql.Tx, raw json.RawMessage) error {
 		return err
 	}
 	for _, row := range rows {
-		// Archives predating approval snapshots lack this NOT NULL column.
+		// Archives predating approval snapshots lack this NOT NULL column; classify it like interceptSource. An
+		// archived 'unknown' is restored as it was: approvalDecisionSource reads it as 'model' when it is a model
+		// decision misfiled before #768.
 		if source, _ := row["decision_source"].(string); source == "" {
 			source = "unknown"
 			if row["rule_id"] != nil {
 				source = "rule"
-			} else if reason, _ := row["reason"].(string); strings.HasPrefix(reason, "[Model]") {
+			} else if reason, _ := row["reason"].(string); IsModelReason(reason) {
 				source = "model"
 			}
 			row["decision_source"] = source

@@ -394,8 +394,13 @@ func TestLinkedWorkDirsAreRefused(t *testing.T) {
 		if err := os.Chmod(outside, 0o700); err != nil {
 			t.Fatal(err)
 		}
+		// The first run leaves the work directory in place: replace whatever is there by the
+		// link, so the link is what the next run meets (the test used to skip on EEXIST here).
+		if err := os.RemoveAll(filepath.Join(live, name)); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.Symlink(outside, filepath.Join(live, name)); err != nil {
-			t.Skip(err)
+			t.Fatal(err)
 		}
 		write(t, live, "alpha/SKILL.md", "edited", 0o644)
 		write(t, dist, "alpha/SKILL.md", "alpha v2", 0o644)

@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/mkilijanek/artex/sandbox"
 )
 
 // Issue 77, acceptance criterion 11: the user documentation states the roles, the upgrade notes and the limits. The
@@ -23,7 +25,7 @@ func TestUserAccountsDocumentationNamesWhatTheCodeEnforces(t *testing.T) {
 	for dir := range wsAnalystDirs {
 		want = append(want, "`"+dir+"`")
 	}
-	want = append(want, envAllowAnalystsWithoutIsolation, codeIsolationNotActive, codeForbiddenRole, codePasswordChangeRequired,
+	want = append(want, sandbox.EnvAdminLab, envAllowAnalystsWithoutIsolation, codeIsolationNotActive, codeForbiddenRole, codePasswordChangeRequired,
 		"route_classes.txt", "5008_users.sql", "reset-password.sh", "tool-isolation.md")
 	sort.Strings(want)
 	for _, w := range want {
@@ -41,6 +43,23 @@ func TestUserAccountsDocumentationNamesWhatTheCodeEnforces(t *testing.T) {
 	for _, link := range []string{"design-analyst-accounts.md", "schema-upgrade.md", "tool-isolation.md"} {
 		if _, err := os.Stat("../docs/" + link); err != nil {
 			t.Errorf("docs/user-accounts.md links %s: %v", link, err)
+		}
+	}
+}
+
+// #673 (Q5): the operator page names the LAB switch, every deployment mode and the refusal codes the code uses, so an
+// unsafe configuration is documented as what it is.
+func TestToolIsolationDocumentationNamesTheDeploymentModes(t *testing.T) {
+	raw, err := os.ReadFile("../docs/tool-isolation.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(raw)
+	for _, w := range []string{sandbox.EnvAdminLab + "=1", "`" + string(sandbox.DeploymentMultiUser) + "`",
+		"`" + string(sandbox.DeploymentAdminLab) + "`", "`" + string(sandbox.DeploymentRestricted) + "`", sandbox.ErrExecutionNotIsolated.Error(),
+		codeIsolationNotActive, "not a secure multi-user deployment", "multi_user_supported"} {
+		if !strings.Contains(doc, w) {
+			t.Errorf("docs/tool-isolation.md does not mention %s", w)
 		}
 	}
 }

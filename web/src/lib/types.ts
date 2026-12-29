@@ -528,6 +528,17 @@ export interface Finding {
   ts: string;
 }
 
+// TaskFindingsPage is the task view's paged response (GET /exploration/findings?task=<id>&paged=1, #772). The first
+// page holds the node findings and the first findings without a node (ASM runs); next_cursor continues the latter.
+export interface TaskFindingsPage {
+  items: Finding[];
+  next_cursor?: string;
+  nodeless_total: number; // findings without a node, the task's and its sources'
+  own_nodeless_total: number; // findings without a node of the task itself
+  nodes_limited: boolean; // a node findings list reached its cap of 200
+  nodeless_version: string; // changes when those findings or the source set change: older pages are then not current
+}
+
 // FindingsPage is the server-side paginated response of the findings list.
 export interface FindingsPage {
   items: Finding[];
@@ -1502,10 +1513,17 @@ export interface Stats {
 // GET /api/stats tool_isolation. "inactive" only occurs in server tests; "unknown" is set by the page
 // itself when the status could not be refreshed.
 export type ToolIsolationStatus = "enforced" | "degraded" | "unavailable" | "disabled" | "inactive" | "unknown";
+// The deployment mode (#673): only multi_user is a supported multi-user deployment. admin_lab is the operator's
+// trusted single-administrator LAB (ARTEX_INSECURE_ADMIN_LAB=1); restricted refuses execution-capable tools to everyone.
+export type ToolIsolationDeployment = "multi_user" | "admin_lab" | "restricted" | "inactive";
 export interface ToolIsolation {
   status: ToolIsolationStatus;
   reason: string;
   warnings: string[];
+  // Absent from a server that predates #673.
+  deployment?: ToolIsolationDeployment;
+  multi_user_supported?: boolean;
+  lab_mode?: boolean;
 }
 
 // ---- Intercept Rules ----

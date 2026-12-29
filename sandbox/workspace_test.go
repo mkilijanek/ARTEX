@@ -110,6 +110,9 @@ func TestEnsureWorkspaceRefusesLinksFilesAndOddNames(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(base, "real"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Chmod(filepath.Join(base, "real"), 0o755); err != nil { // independent of the umask (issue 625)
+		t.Fatal(err)
+	}
 	if err := os.Symlink("real", filepath.Join(base, "inside")); err != nil { // stays inside the base
 		t.Fatal(err)
 	}

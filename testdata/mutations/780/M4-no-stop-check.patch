@@ -1,0 +1,16 @@
+# run: ^TestExecDoesNotStartAfterCancelKillOrDelete$ ./sandbox
+# expect: FAIL
+diff --git a/sandbox/docker.go b/sandbox/docker.go
+index 2231d004..79af3a2b 100644
+--- a/sandbox/docker.go
++++ b/sandbox/docker.go
+@@ -460,9 +460,6 @@ func (b *DockerBackend) mayStart(ctx context.Context, tc *taskContainers, stops
+ 	if b.tasks[tc.taskID] != tc {
+ 		return fmt.Errorf("%w: task %s was deleted", ErrNotFound, tc.taskID)
+ 	}
+-	if tc.stops != stops {
+-		return fmt.Errorf("%w: task %s was stopped before the command started", ErrNotFound, tc.taskID)
+-	}
+ 	return ctx.Err()
+ }
+ 
