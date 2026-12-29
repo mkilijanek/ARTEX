@@ -49,6 +49,10 @@ SCHEDULER_TICK = 5  # seconds, server/scheduler.go:37
 # It is no punctuality rule: the scheduler starts due schedules one after another, so a later start that the slot's own
 # log line reports counts (up to SLOT_MATCH).
 SLOT_START_MAX = 6 * SCHEDULER_TICK
+# the server log slice must reach at least this far past the later of the window end and the last run's end: counters
+# writes of late tool results and the settle of a run's calls log after finished_at (server/asm_agent.go:431-435,
+# asmSettleGrace 10 s at :482); the collector asks for 15 min
+LOG_TAIL = 5 * 60
 RUNS_LIST_LIMIT = 500  # GET /api/asm/schedules/{id}/runs?limit=500, the most db.ListASMRuns returns (db/asm.go:547)
 SCHEMA = "qua-333-ac13/2"
 
@@ -833,6 +837,15 @@ def analyze(e):
         covered = bool(first and collected and first <= start_needed and collected >= end_needed)
         in_window = window_lines(text, ws, we)
         covered = covered and in_window  # an empty or foreign server.log shows no zero, whatever the other inputs say
+        # the period the collector asked docker for (owner decision 2026-12-29: completeness of the log collection
+        # period): from no later than the window start to at least LOG_TAIL after the window end and the last run's end,
+        # and the collection itself made after that point
+        since, until = ts(meta.get("log_since")), ts(meta.get("log_until"))
+        period_end = min(until, collected) if until and collected else None
+        period_ok = bool(since and period_end and since <= start_needed
+                         and period_end >= end_needed + dt.timedelta(seconds=LOG_TAIL))
+        d3["log_period_complete"] = period_ok
+        covered = covered and period_ok
         d3["log_covers_window"] = covered
         if d3["deadline_errors_window"] > 0:
             c3 = (FAIL, f"{d3['deadline_errors_window']} counters deadline error line(s) in the window")
@@ -840,6 +853,9 @@ def analyze(e):
             c3 = (INCONCLUSIVE, f"0 deadline errors, but {len(other)} other counters error line(s) in the window")
         elif not in_window:
             c3 = (INCONCLUSIVE, "server.log is empty or has no line from inside the window")
+        elif not period_ok:
+            c3 = (INCONCLUSIVE, "0 errors found, but the log collection period does not cover the whole window and every "
+                                f"run up to {LOG_TAIL // 60} min after the last end")
         elif not covered:
             c3 = (INCONCLUSIVE, "0 errors found, but the retained log does not provably cover the whole window")
         else:
@@ -960,7 +976,7 @@ def render(r):
         a(f"3. counters deadline errors (`counters: [timeout: ]context deadline exceeded`, `counters: ... context already done: ...`): "
           f"{d3.get('deadline_errors_window', 'n/a')} in the window; other counters errors: {d3.get('other_counters_errors_window', 'n/a')} "
           f"(per run {d3.get('deadline_errors_per_run', 'n/a')}); `late tool result after`: {d3.get('late_tool_results', 'n/a')}; "
-          f"retained log covers the whole window: {d3.get('log_covers_window', 'n/a')}.")
+          f"log collection period complete: {d3.get('log_period_complete', 'n/a')}; retained log covers the whole window: {d3.get('log_covers_window', 'n/a')}.")
         a("4. Per run, `interrupted` counter vs interrupted `tool_result` activities of its conversation:")
         for p in ex:
             d = p.get("c4_data", {})
