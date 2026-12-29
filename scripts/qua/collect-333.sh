@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Evidence collection for one #333 AC13 QUA field night (runbook docs/runbooks/qua-333-field-nights.md).
 #
-# Run on the QUA host, in the deployment directory, after the night's window has closed and the run has finished
-# (the morning after: the schedule keeps actions.log only for its last actions_log_runs runs, 3 by default).
+# Run on the QUA host, in the deployment directory, after the night's window has closed and its runs have finished
+# (the morning after: the schedule keeps actions.log only for its last actions_log_runs runs, 3 by default, so a night
+# with more runs than that loses the oldest runs' actions.log and their checks 1 and 2 become INCONCLUSIVE).
+# It collects every finished run of the schedule that started in the window (owner decision 2026-12-29, variant A);
+# ac13.py matches them to the schedule's cron slots in the window and gives one verdict for the night.
 #
-# Read-only towards ARTEX: it reads the local API (GET only), the compose logs, the run's artifacts and, with SELECT
-# only, the run's conversation in the database. It never starts or stops a run, never changes configuration and never
+# Read-only towards ARTEX: it reads the local API (GET only), the compose logs, the runs' artifacts and, with SELECT
+# only, the runs' conversations and observations in the database. It never starts or stops a run, never changes configuration and never
 # contacts a scan target. It writes only the evidence directory (mode 0700).
 #
 # Usage:
@@ -15,7 +18,7 @@
 #   --night N            1, 2 or 3.
 #   --schedule SID       the ASM schedule id.
 #   --auth FILE          mode-0600 file with one line "Authorization: Bearer <admin token>".
-#   --window-start/end   tonight's window (RFC3339 with offset). The run must have started inside it.
+#   --window-start/end   tonight's window (RFC3339 with offset): the schedule's window occurrence of the night.
 #   --pinned DIGEST      the pinned artex digest (default: v0.8.9m from the release notes).
 #   --state DIR          the preflight state directory (default ./qua-333-state).
 #   --out DIR            evidence directory (default ./qua-night-N).
@@ -57,12 +60,12 @@ mkdir -p "$E" && chmod 700 "$E"
 A=(-fsS --max-time 60 -H @"$AUTH")
 note() { printf '%s\n' "$*" >&2; }
 
-# ---- the run of tonight's window ---------------------------------------------------------------------------------------
-curl "${A[@]}" "$API/api/asm/schedules/$SID/runs" > "$E/runs.json" || { note "cannot list the runs of schedule $SID"; exit 1; }
-SEL=$(python3 -I "$HERE/ac13.py" select-run "$E/runs.json" --schedule "$SID" --window-start "$WS" --window-end "$WE") || exit 1
-RID="" REASON=""
-case "$SEL" in NONE*) REASON="${SEL#NONE }" ;; *) RID="$SEL" ;; esac
-[[ -z "$RID" || "$RID" =~ ^[0-9]+$ ]] || { note "unexpected run id"; exit 1; }
+# ---- the runs of tonight's window (owner decision 2026-12-29, variant A: all runs of the schedule in the window) -------
+# limit=500 is the most the API returns; ac13.py refuses a list cut before the window start (INCONCLUSIVE)
+curl "${A[@]}" "$API/api/asm/schedules/$SID/runs?limit=500" > "$E/runs.json" || { note "cannot list the runs of schedule $SID"; exit 1; }
+mapfile -t RIDS < <(python3 -I "$HERE/ac13.py" window-runs "$E/runs.json" --schedule "$SID" --window-start "$WS" --window-end "$WE") || exit 1
+for r in "${RIDS[@]}"; do [[ "$r" =~ ^[0-9]+$ ]] || { note "unexpected run id"; exit 1; }; done
+note "finished runs of the schedule in the window: ${#RIDS[@]} (unfinished, skipped and missing slots are judged by ac13.py)"
 
 # ---- schedule and scope compared with night 1 (hashes only) ------------------------------------------------------------
 SCOPE_HASH=""
@@ -93,91 +96,93 @@ if [ -n "$CID" ]; then
 fi
 
 COLLECTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-if [ -n "$RID" ]; then
-	curl "${A[@]}" "$API/api/asm/runs/$RID" > "$E/run-full.json" || note "cannot read run $RID"
-	if ! { curl "${A[@]}" -o "$E/artifacts.zip" "$API/api/asm/runs/$RID/artifacts.zip" && unzip -o -q "$E/artifacts.zip" -d "$E/artifacts"; }; then
-		note "cannot fetch the artifacts of run $RID: checks 1 and 2 will be INCONCLUSIVE"
+LAST=$(date -d "$WE" +%s)
+for RID in "${RIDS[@]}"; do
+	R="$E/runs/$RID"
+	mkdir -p "$R"
+	curl "${A[@]}" "$API/api/asm/runs/$RID" > "$R/run-full.json" || { rm -f "$R/run-full.json"; note "cannot read run $RID"; }
+	if ! { curl "${A[@]}" -o "$R/artifacts.zip" "$API/api/asm/runs/$RID/artifacts.zip" && unzip -o -q "$R/artifacts.zip" -d "$R/artifacts"; }; then
+		note "cannot fetch the artifacts of run $RID: its checks 1 and 2 will be INCONCLUSIVE"
 	fi
-	FIN=$(jq -r '.run.finished_at // empty' "$E/run-full.json" 2>/dev/null)
-	UNTIL="$COLLECTED"
-	if [ -n "$FIN" ] && FS=$(date -d "$FIN" +%s 2>/dev/null); then UNTIL=$(date -u -d "@$((FS + 900))" +%Y-%m-%dT%H:%M:%SZ); fi
-	if [ -n "$CID" ]; then
-		docker compose logs --timestamps --no-color --no-log-prefix --since "$(date -u -d "$WS" +%Y-%m-%dT%H:%M:%SZ)" --until "$UNTIL" artex > "$E/server.log" 2>/dev/null ||
-			rm -f "$E/server.log"
-		# the oldest retained line: the log covers the run only if it reaches back before the run started
-		docker compose logs --timestamps --no-color --no-log-prefix artex 2>/dev/null | head -n1 | cut -d' ' -f1 > "$E/server-log-earliest.txt"
-	fi
-	CONV=$(jq -r '.run.conversation_id // empty' "$E/run-full.json" 2>/dev/null)
+	FIN=$(jq -r '.run.finished_at // empty' "$R/run-full.json" 2>/dev/null)
+	if [ -n "$FIN" ] && FS=$(date -d "$FIN" +%s 2>/dev/null) && [ "$FS" -gt "$LAST" ]; then LAST=$FS; fi
+	CONV=$(jq -r '.run.conversation_id // empty' "$R/run-full.json" 2>/dev/null)
 	[[ "$CONV" =~ ^[0-9]+$ ]] || CONV=""
-	if [ -n "$RID" ]; then
-		(
-		# Database password through the environment, never on a command line. SELECT only. A query that fails leaves no
-		# file, so its check is INCONCLUSIVE.
-		set -a
-		# shellcheck disable=SC1091 # the deployment's .env, as in the runbook
-		. ./.env
-		set +a
-		q() { # q OUTFILE [psql options]: the SQL comes on stdin
-			local out="$1"
-			shift
-			if ! PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres psql -X -q -v ON_ERROR_STOP=1 \
-				-U "$POSTGRES_USER" -d "$POSTGRES_DB" -v cid="${CONV:-0}" -v rid="$RID" "$@" > "$out"; then
-				rm -f "$out"
-				note "database query for $(basename "$out") failed"
-			fi
-		}
-		# checks 2-4 read the run's conversation; without one (no LLM stage) check 4 stays INCONCLUSIVE
-		[ -n "$CONV" ] && q "$E/interrupted-results.txt" <<-'SQL'
-			SELECT tool, count(*) AS interrupted_results
-			  FROM conversation_activities
-			 WHERE conversation_id = :cid AND kind = 'tool_result' AND is_error
-			   AND detail = 'tool execution interrupted'
-			 GROUP BY ROLLUP (tool) ORDER BY tool NULLS LAST;
-		SQL
-		[ -n "$CONV" ] && q "$E/interrupted-total.txt" -At <<-'SQL'
-			SELECT count(*) FROM conversation_activities
-			 WHERE conversation_id = :cid AND kind = 'tool_result' AND is_error
-			   AND detail = 'tool execution interrupted';
-		SQL
-		# only two numbers of the port_scan block of asm_get_context; nothing else of its answer leaves the database
-		[ -n "$CONV" ] && q "$E/context-hints.txt" -At <<-'SQL'
-			SELECT coalesce(substring(detail from '"parallel_scans":\s*([0-9]+)'), ''),
-			       coalesce(substring(detail from '"connect_timeout_seconds":\s*([0-9.]+)'), '')
-			  FROM conversation_activities
-			 WHERE conversation_id = :cid AND kind = 'tool_result' AND tool = 'asm_get_context' AND NOT is_error;
-		SQL
-		# check 1: the exact end of every port scan with open ports (observed_at of its port_open rows, one instant per
-		# call, evidence_ref = the call's tool use id or, for a scan of the deterministic pipeline, its work evidence) and
-		# its completed dials: the scanned count of the model's tool_result, or FULL when the call's port_scan coverage
-		# attempt is ok or empty (every port of the run's list completed a dial). Only a hash of the call id, two instants
-		# and a count leave the database: no host, address or port.
-		q "$E/scan-ends.txt" -At -F '|' <<-'SQL'
-			SELECT md5(o.evidence_ref),
-			       extract(epoch FROM min(o.observed_at)), extract(epoch FROM max(o.observed_at)),
-			       coalesce(
-			         (SELECT max(substring(a.detail from '"scanned":\s*([0-9]+)'))
-			            FROM conversation_activities a
-			           WHERE a.conversation_id = :cid AND a.kind = 'tool_result' AND a.tool = 'asm_port_scan'
-			             AND NOT a.is_error AND a.tool_use_id = o.evidence_ref),
-			         (SELECT 'FULL' FROM asm_run_coverage c, jsonb_array_elements(c.attempts) att
-			           WHERE c.run_id = :rid AND c.check_name = 'port_scan' AND att->>'evidence' = o.evidence_ref
-			             AND att->>'outcome' IN ('ok', 'empty') LIMIT 1),
-			         '')
-			  FROM asm_observations o
-			 WHERE o.run_id = :rid AND o.source = 'asm_port_scan' AND o.kind = 'port_open' AND o.evidence_ref <> ''
-			 GROUP BY o.evidence_ref;
-		SQL
-		) || note "the database queries stopped early: the checks without their file are INCONCLUSIVE"
-	fi
+	(
+	# Database password through the environment, never on a command line. SELECT only. A query that fails leaves no
+	# file, so its check is INCONCLUSIVE for this run.
+	set -a
+	# shellcheck disable=SC1091 # the deployment's .env, as in the runbook
+	. ./.env
+	set +a
+	q() { # q OUTFILE [psql options]: the SQL comes on stdin
+		local out="$1"
+		shift
+		if ! PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres psql -X -q -v ON_ERROR_STOP=1 \
+			-U "$POSTGRES_USER" -d "$POSTGRES_DB" -v cid="${CONV:-0}" -v rid="$RID" "$@" > "$out"; then
+			rm -f "$out"
+			note "database query for run $RID $(basename "$out") failed"
+		fi
+	}
+	# check 4 reads the run's conversation; without one (no LLM stage) check 4 stays INCONCLUSIVE for this run
+	[ -n "$CONV" ] && q "$R/interrupted-results.txt" <<-'SQL'
+		SELECT tool, count(*) AS interrupted_results
+		  FROM conversation_activities
+		 WHERE conversation_id = :cid AND kind = 'tool_result' AND is_error
+		   AND detail = 'tool execution interrupted'
+		 GROUP BY ROLLUP (tool) ORDER BY tool NULLS LAST;
+	SQL
+	[ -n "$CONV" ] && q "$R/interrupted-total.txt" -At <<-'SQL'
+		SELECT count(*) FROM conversation_activities
+		 WHERE conversation_id = :cid AND kind = 'tool_result' AND is_error
+		   AND detail = 'tool execution interrupted';
+	SQL
+	# only two numbers of the port_scan block of asm_get_context; nothing else of its answer leaves the database
+	[ -n "$CONV" ] && q "$R/context-hints.txt" -At <<-'SQL'
+		SELECT coalesce(substring(detail from '"parallel_scans":\s*([0-9]+)'), ''),
+		       coalesce(substring(detail from '"connect_timeout_seconds":\s*([0-9.]+)'), '')
+		  FROM conversation_activities
+		 WHERE conversation_id = :cid AND kind = 'tool_result' AND tool = 'asm_get_context' AND NOT is_error;
+	SQL
+	# check 1: the exact end of every port scan with open ports (observed_at of its port_open rows, one instant per
+	# call, evidence_ref = the call's tool use id or, for a scan of the deterministic pipeline, its work evidence) and
+	# its completed dials: the scanned count of the model's tool_result, or FULL when the call's port_scan coverage
+	# attempt is ok or empty (every port of the run's list completed a dial). Only a hash of the call id, two instants
+	# and a count leave the database: no host, address or port.
+	q "$R/scan-ends.txt" -At -F '|' <<-'SQL'
+		SELECT md5(o.evidence_ref),
+		       extract(epoch FROM min(o.observed_at)), extract(epoch FROM max(o.observed_at)),
+		       coalesce(
+		         (SELECT max(substring(a.detail from '"scanned":\s*([0-9]+)'))
+		            FROM conversation_activities a
+		           WHERE a.conversation_id = :cid AND a.kind = 'tool_result' AND a.tool = 'asm_port_scan'
+		             AND NOT a.is_error AND a.tool_use_id = o.evidence_ref),
+		         (SELECT 'FULL' FROM asm_run_coverage c, jsonb_array_elements(c.attempts) att
+		           WHERE c.run_id = :rid AND c.check_name = 'port_scan' AND att->>'evidence' = o.evidence_ref
+		             AND att->>'outcome' IN ('ok', 'empty') LIMIT 1),
+		         '')
+		  FROM asm_observations o
+		 WHERE o.run_id = :rid AND o.source = 'asm_port_scan' AND o.kind = 'port_open' AND o.evidence_ref <> ''
+		 GROUP BY o.evidence_ref;
+	SQL
+	) || note "the database queries of run $RID stopped early: the checks without their file are INCONCLUSIVE"
+done
+
+# check 3: the server log of the whole window, up to 15 min after the window end or the last run's end
+if [ -n "$CID" ]; then
+	docker compose logs --timestamps --no-color --no-log-prefix --since "$(date -u -d "$WS" +%Y-%m-%dT%H:%M:%SZ)" \
+		--until "$(date -u -d "@$((LAST + 900))" +%Y-%m-%dT%H:%M:%SZ)" artex > "$E/server.log" 2>/dev/null || rm -f "$E/server.log"
+	# the oldest retained line: the log covers the window only if it reaches back before the window opened
+	docker compose logs --timestamps --no-color --no-log-prefix artex 2>/dev/null | head -n1 | cut -d' ' -f1 > "$E/server-log-earliest.txt"
 fi
 
 # the digests the night-1 preflight accepted: the pinned one and, if the host runs it, its platform image (owner Q2)
 ACCEPTED=$(grep -hE '^sha256:[0-9a-f]{64}$' "$STATE/baseline/accepted-digests.txt" 2>/dev/null | sort -u | jq -R . | jq -sc .)
-jq -n --argjson night "$NIGHT" --arg rid "$RID" --arg reason "$REASON" --arg ws "$WS" --arg we "$WE" --arg pinned "$PINNED" \
+RIDS_JSON=$(printf '%s\n' "${RIDS[@]}" | jq -R 'select(. != "") | tonumber' | jq -sc .)
+jq -n --argjson night "$NIGHT" --argjson sid "$SID" --argjson rids "${RIDS_JSON:-[]}" --arg ws "$WS" --arg we "$WE" --arg pinned "$PINNED" \
 	--arg collected "$COLLECTED" --arg scope "$SCOPE_HASH" --argjson accepted "${ACCEPTED:-[]}" \
-	'{night: $night, rid: (if $rid == "" then null else ($rid | tonumber) end), select_reason: $reason, window_start: $ws,
-	  window_end: $we, pinned: $pinned, accepted_digests: ($accepted + [$pinned] | unique), collected_at: $collected,
-	  scope_hash: $scope}' > "$E/meta.json"
+	'{night: $night, schedule_id: $sid, collected_runs: $rids, window_start: $ws, window_end: $we, pinned: $pinned,
+	  accepted_digests: ($accepted + [$pinned] | unique), collected_at: $collected, scope_hash: $scope}' > "$E/meta.json"
 
 # shellcheck disable=SC2094 # find excludes the file being written
 (cd "$E" && find . -type f ! -name SHA256SUMS ! -name .sums.tmp ! -name 'summary-333.md' ! -name ac13.json -print0 | sort -z | xargs -0 sha256sum > .sums.tmp && mv .sums.tmp SHA256SUMS)
