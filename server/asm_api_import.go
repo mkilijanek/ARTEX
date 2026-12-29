@@ -185,6 +185,9 @@ type asmSpecSource struct {
 	// import does; a source without it keeps every response's status and content flag and withholds each description as
 	// asm.OfflineOpenAPIDescriptionSourcePolicy.
 	Descriptions bool
+	// LargeClass lets a large revision of this source use asmImportLargeTimeout (#426); without it every revision of the
+	// source gets asmImportTimeout. Each source constructor sets it in one place.
+	LargeClass bool
 }
 
 // asmImportSource is the source of the supplemental offline import: "import-<origin id>", the import policy and
@@ -194,6 +197,7 @@ var asmImportSource = asmSpecSource{
 	Policy:   asmImportPolicyRevision, Domain: "offline_import", Prefix: "imp-",
 	Evidence:     func(rid string) string { return rid },
 	Descriptions: true,
+	LargeClass:   true,
 }
 
 // asmSpecPolicy is the normalizer policy of the source src: the import's path and field-name policies and, when the
@@ -226,13 +230,24 @@ func asmImportRows(in db.APIRevisionInput) int {
 	return n
 }
 
-// asmImportDeadline is the deadline of an import of the mapped revision in, counted from the start of its normalization:
-// asmImportLargeTimeout for a large import (asmImportRows at least asmImportLargeRows), asmImportTimeout otherwise.
-func asmImportDeadline(in db.APIRevisionInput) time.Duration {
-	if asmImportRows(in) >= asmImportLargeRows {
+// asmImportDeadline is the deadline of an import of the mapped revision in from the source src, counted from the start
+// of its normalization: asmImportLargeTimeout for a large import (asmImportRows at least asmImportLargeRows) of a source
+// with LargeClass, asmImportTimeout otherwise.
+func asmImportDeadline(in db.APIRevisionInput, src asmSpecSource) time.Duration {
+	if src.LargeClass && asmImportRows(in) >= asmImportLargeRows {
 		return asmImportLargeTimeout
 	}
 	return asmImportTimeout
+}
+
+// asmImportNormalizeBy is when the normalization and mapping of an import that started at start must end: the class is
+// not known before the mapping, so always asmImportTimeout from the start.
+func asmImportNormalizeBy(start time.Time) time.Time { return start.Add(asmImportTimeout) }
+
+// asmImportIngestBy is when the ingest (and its COMMIT) of the mapped revision in from src must end: the class deadline
+// from the same start as the normalization, never from the moment the ingest begins.
+func asmImportIngestBy(start time.Time, in db.APIRevisionInput, src asmSpecSource) time.Time {
+	return start.Add(asmImportDeadline(in, src))
 }
 
 // asmImportBeforeIngest, when set (tests only), sees the context and the revision right before the ingest; an error
@@ -257,7 +272,7 @@ func (s *Server) asmIngestSpec(ctx context.Context, scope, base *asm.Scope, doc 
 	// ingest and its COMMIT under the deadline of the mapped revision's class, from the same start (#426). A caller's
 	// earlier deadline still applies. The transaction is unchanged: one ingest, all or nothing.
 	start := time.Now()
-	nctx, ncancel := context.WithDeadline(ctx, start.Add(asmImportTimeout))
+	nctx, ncancel := context.WithDeadline(ctx, asmImportNormalizeBy(start))
 	defer ncancel()
 	res, err := asm.NormalizeOfflineOpenAPI(nctx, doc, asm.DefaultOfflineOpenAPILimits(), mapping, asmSpecPolicy(src))
 	if err != nil {
@@ -267,7 +282,7 @@ func (s *Server) asmIngestSpec(ctx context.Context, scope, base *asm.Scope, doc 
 	if err != nil {
 		return "", false, errASMImportRejected
 	}
-	ictx, icancel := context.WithDeadline(ctx, start.Add(asmImportDeadline(in)))
+	ictx, icancel := context.WithDeadline(ctx, asmImportIngestBy(start, in, src))
 	defer icancel()
 	if hook := asmImportBeforeIngest; hook != nil {
 		if err := hook(ictx, in); err != nil {

@@ -40,7 +40,7 @@ func TestASMImportDeadlineClassBoundary(t *testing.T) {
 		if got := asmImportRows(in); got != c.rows {
 			t.Fatalf("rows of %d parameters: %d", c.rows, got)
 		}
-		if got := asmImportDeadline(in); got != c.want {
+		if got := asmImportDeadline(in, asmImportSource); got != c.want {
 			t.Errorf("%d rows: deadline %v, want %v", c.rows, got, c.want)
 		}
 	}
@@ -55,6 +55,41 @@ func TestASMImportDeadlineClassBoundary(t *testing.T) {
 	}
 	if got := asmImportRows(in); got != 2+2+3+3+1+2 {
 		t.Fatalf("rows %d, want 13", got)
+	}
+}
+
+// One window from one start (#801 review, mutants N3 and N7): the normalization ends exactly start+10 s, whatever the
+// class; the ingest ends exactly start+class, never counted from when the ingest begins. A source without LargeClass
+// keeps 10 s for a large revision; each source says in one place whether it may use the large class.
+func TestASMImportWindowsFromOneStart(t *testing.T) {
+	start := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	large := db.APIRevisionInput{Parameters: make([]db.APIIngestParameter, asmImportLargeRows)}
+	small := db.APIRevisionInput{Parameters: make([]db.APIIngestParameter, asmImportLargeRows-1)}
+	if got := asmImportNormalizeBy(start); !got.Equal(start.Add(10 * time.Second)) {
+		t.Errorf("normalization ends %v after the start, want exactly 10 s", got.Sub(start))
+	}
+	noLarge := asmImportSource
+	noLarge.LargeClass = false
+	for _, c := range []struct {
+		name string
+		in   db.APIRevisionInput
+		src  asmSpecSource
+		want time.Duration
+	}{
+		{"large import", large, asmImportSource, 30 * time.Second},
+		{"normal import", small, asmImportSource, 10 * time.Second},
+		{"large, source without the large class", large, noLarge, 10 * time.Second},
+		{"normal, source without the large class", small, noLarge, 10 * time.Second},
+	} {
+		if got := asmImportIngestBy(start, c.in, c.src); !got.Equal(start.Add(c.want)) {
+			t.Errorf("%s: ingest ends %v after the start, want exactly %v", c.name, got.Sub(start), c.want)
+		}
+	}
+	if !asmImportSource.LargeClass {
+		t.Error("the offline import source does not use the large class")
+	}
+	if got := asmAPIDocSource("/openapi.json", 1).LargeClass; got != asmAPIDocLargeClass {
+		t.Errorf("the discovery source's LargeClass is %v, not asmAPIDocLargeClass (%v)", got, asmAPIDocLargeClass)
 	}
 }
 

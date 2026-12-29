@@ -41,6 +41,12 @@ import (
 //     state, #426 comment 8171112640). The fill is setup, untimed: about 100 large and 100 normal stores per run. 0 skips
 //     it; the JSON then says the samples are not at steady state.
 //   - ARTEX_API_CAPACITY_LEVEL: measure one level only (the fill still runs).
+//
+// Shrinking API (#801 review): after the other sets of the last measured level, "reobservation_shrink" imports normal
+// (499-operation) documents into the large probe source, whose retained revisions are all 2,000-operation ones at
+// steady state, so each measured import diffs against a large predecessor and prunes a large revision. It has at most
+// db.APIRetainRevisions/2 samples of two imports each (after that the oldest retained revision is a small one) and the
+// normal deadline.
 
 // asmImportCapTypes are the parameter types of the documents; parameter j takes the j-th base-4 digit of the variant
 // (variants 0 and 1 are the documents of the earlier measurements).
@@ -165,7 +171,7 @@ func asmImportCapPhaseRun(t *testing.T, f *asmFixture, doc []byte, mapping asm.A
 		t.Fatal(err)
 	}
 	start := time.Now()
-	nctx, ncancel := context.WithDeadline(context.Background(), start.Add(asmImportTimeout))
+	nctx, ncancel := context.WithDeadline(context.Background(), asmImportNormalizeBy(start))
 	defer ncancel()
 	res, err := asm.NormalizeOfflineOpenAPI(nctx, doc, asm.DefaultOfflineOpenAPILimits(), mapping,
 		asmImportPolicy())
@@ -178,10 +184,10 @@ func asmImportCapPhaseRun(t *testing.T, f *asmFixture, doc []byte, mapping asm.A
 	if err != nil {
 		t.Fatalf("mapping: %v", err)
 	}
-	if lim := asmImportDeadline(in); ph.limit != lim {
+	if lim := asmImportDeadline(in, asmImportSource); ph.limit != lim {
 		t.Fatalf("the document's deadline class is %v, the set's %v", lim, ph.limit)
 	}
-	ctx, cancel := context.WithDeadline(context.Background(), start.Add(ph.limit))
+	ctx, cancel := context.WithDeadline(context.Background(), asmImportIngestBy(start, in, asmImportSource))
 	defer cancel()
 	_, err = f.s.m.pg.IngestAPIRevision(ctx, in)
 	t3 := time.Now()
@@ -295,11 +301,11 @@ func TestOfflineImportCapacityMaxSize(t *testing.T) {
 			t.Fatalf("document maps to %d operations, %d parameters, %d claims", len(in.Operations), len(in.Parameters), claims)
 		}
 		return in, map[string]any{"bytes": len(doc), "operations": len(in.Operations), "parameters": len(in.Parameters), "claims": claims,
-			"rows": asmImportRows(in), "deadline_ms": asmImportDeadline(in).Milliseconds()}
+			"rows": asmImportRows(in), "deadline_ms": asmImportDeadline(in, asmImportSource).Milliseconds()}
 	}
 	largeIn, largeShape := shapeOf(ops)
 	smallIn, smallShape := shapeOf(smallOps)
-	largeLim, smallLim := asmImportDeadline(largeIn), asmImportDeadline(smallIn)
+	largeLim, smallLim := asmImportDeadline(largeIn, asmImportSource), asmImportDeadline(smallIn, asmImportSource)
 	if largeLim != asmImportLargeTimeout || smallLim != asmImportTimeout {
 		t.Fatalf("classes: %d operations -> %v, %d operations -> %v; want the large and the normal deadline", ops, largeLim, smallOps, smallLim)
 	}
@@ -420,6 +426,10 @@ func TestOfflineImportCapacityMaxSize(t *testing.T) {
 		return ph, last
 	}
 	onlyLevel := os.Getenv("ARTEX_API_CAPACITY_LEVEL") // measure one level only (the fill still runs)
+	lastLevel := 100
+	if onlyLevel == "50" {
+		lastLevel = 50
+	}
 	var levels []map[string]any
 	verdicts := map[string]string{}
 	for _, pct := range []int{50, 100} {
@@ -473,11 +483,26 @@ func TestOfflineImportCapacityMaxSize(t *testing.T) {
 			asmImportCapEndToEnd(t, f, lastDoc, mapping("probe"), replay)
 		}
 		lv["replay"] = replay.summary()
+		sets := map[string]*asmImportCapPhases{"first_insert": first, "reobservation": reobs, "reobservation_normal": reobsSmall, "replay": replay}
+		if pct == lastLevel {
+			// Shrinking API: normal documents into the source of large revisions (last level only: the large source is
+			// not measured again afterwards).
+			shrink := &asmImportCapPhases{limit: smallLim}
+			n := min(reobsN, db.APIRetainRevisions/2) // two imports a sample
+			for k := 0; k < n; k++ {
+				asmImportCapPhaseRun(t, f, fresh(smallOps, mapping("probe")), mapping("probe"), shrink)
+				asmImportCapEndToEnd(t, f, fresh(smallOps, mapping("probe")), mapping("probe"), shrink)
+			}
+			lv["reobservation_shrink"] = shrink.summary()
+			lv["reobservation_shrink_note"] = fmt.Sprintf("%d-operation imports into the source of %d-operation revisions; %d samples of two imports (capped at half the retained revisions, %d)",
+				smallOps, ops, n, db.APIRetainRevisions)
+			sets["reobservation_shrink"] = shrink
+		}
 		lv["operations"] = filled
 		lv["load_after"] = asmImportCapLoad()
 		levels = append(levels, lv)
 		results["levels"] = levels
-		for name, set := range map[string]*asmImportCapPhases{"first_insert": first, "reobservation": reobs, "reobservation_normal": reobsSmall, "replay": replay} {
+		for name, set := range sets {
 			v, why := set.verdict()
 			verdicts[fmt.Sprintf("%d%%/%s", pct, name)] = v
 			if v != "PASS" {

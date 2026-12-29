@@ -165,6 +165,14 @@ func (x *asmDocFix) next() int64 {
 	return run.ID
 }
 
+// asmAPIDocLargeTimeout is the deadline a large discovered document gets under the discovery switch.
+func asmAPIDocLargeTimeout() time.Duration {
+	if asmAPIDocLargeClass {
+		return asmImportLargeTimeout
+	}
+	return asmImportTimeout
+}
+
 // (a) Through discovery: a large document's ingest gets start+30 s, a normal one's start+10 s.
 func TestASMAPIDocDiscoveryClassDeadline(t *testing.T) {
 	x := newASMDocFix(t)
@@ -174,7 +182,7 @@ func TestASMAPIDocDiscoveryClassDeadline(t *testing.T) {
 		large bool
 		want  time.Duration
 	}{
-		{500, true, asmImportLargeTimeout},
+		{500, true, asmAPIDocLargeTimeout()},
 		{499, false, asmImportTimeout},
 	} {
 		if i == 0 {

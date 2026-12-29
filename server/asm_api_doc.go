@@ -96,6 +96,11 @@ type asmAPIDocOrigin struct {
 	port        int
 }
 
+// asmAPIDocLargeClass is whether a large discovered document gets the 30 s class deadline of #426 (owner decision on
+// #801: one policy for every source). It is the one switch for discovery: false keeps every discovered document at
+// asmImportTimeout.
+const asmAPIDocLargeClass = true
+
 // asmAPIDocSource is the documented-discovered source of one (origin, approved path).
 func asmAPIDocSource(path string, runID int64) asmSpecSource {
 	pd := asmAPIDocPathDigest(path)
@@ -103,7 +108,8 @@ func asmAPIDocSource(path string, runID int64) asmSpecSource {
 	return asmSpecSource{
 		SourceID: func(originID string) string { return "disc-" + originID + "-" + pd },
 		Policy:   asmAPIDocPolicyRevision, Domain: "doc_discovery", Prefix: "dsc-", RunID: &run,
-		Evidence: func(rid string) string { return rid },
+		Evidence:   func(rid string) string { return rid },
+		LargeClass: asmAPIDocLargeClass,
 	}
 }
 

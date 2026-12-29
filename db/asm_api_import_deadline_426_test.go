@@ -32,7 +32,7 @@ func (c *apiExpiringCtx) Err() error {
 }
 
 // Issue #426 variant (a): a longer import deadline does not change the transaction. An ingest whose deadline passes in
-// the middle of the transaction (after each stage of the fault injector, including right before COMMIT) fails and
+// the middle of the transaction (after each stage of the fault injector, the last one before the retention prune and COMMIT) fails and
 // leaves every asm_api_* table of the schedule exactly as before: nothing of a first import, and the previous revision
 // untouched for a re-import.
 

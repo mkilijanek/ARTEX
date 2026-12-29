@@ -19,6 +19,12 @@
 >   class deadlines, after filling the probe sources to retention steady state (`ARTEX_API_CAPACITY_RETENTION`,
 >   default on). Verdict per level (50 / 100 %) and set: PASS = p95 <= the class deadline and zero timeouts. The sample
 >   count is `ARTEX_API_CAPACITY_REOBS` (default 20); the owner's final acceptance needs >= 300 worst-case samples.
+> - **Shrinking API:** the gate's `reobservation_shrink` set (last measured level) imports the 499-operation shape into
+>   the source whose retained revisions are 2,000-operation ones, so each import diffs against and prunes a large
+>   revision. It has at most 50 samples per run (two imports a sample, half the 100 retained revisions); more need a
+>   refilled source. Whether that is enough for the >= 300-sample acceptance is C1's call; it is recorded, not hidden.
+> - **Discovery:** discovered documents follow the same rule (owner decision on #801), switched in one place
+>   (`asmAPIDocLargeClass`, `server/asm_api_doc.go`). The run's context (window, stop) still bounds the ingest.
 > - **Post-release** (not in 0.9.0): retention prune outside the import transaction, skipping unchanged imports, fewer
 >   FK checks, fewer indexes on the write path, `fillfactor` (migration).
 >
