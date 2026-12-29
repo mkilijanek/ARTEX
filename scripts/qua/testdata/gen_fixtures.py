@@ -131,6 +131,11 @@ CASES = {
     "digest_changed": ({"image-after.txt": f"ghcr.io/mkilijanek/artex@{OTHER}\n"}, [], exp("FAIL")),
     "container_restarted": ({"container-started.txt": "2026-12-29T23:30:00Z\n"}, [], exp("FAIL")),
     "preflight_missing": ({}, ["preflight.txt"], exp("INCONCLUSIVE")),
+    "run_record_unreadable": ({"run-full.json": ""}, [], exp("INCONCLUSIVE", c1="INCONCLUSIVE", c2="INCONCLUSIVE",
+                                                              c3="INCONCLUSIVE", c4="INCONCLUSIVE")),
+    "stopped_by_operator": ({"run-full.json": runs_with(stop_reason="stopped")}, [], exp("FAIL")),
+    "started_late": ({"meta.json": json.dumps(dict(json.loads(base()["meta.json"]), window_start="2026-12-29T21:30:00+01:00"))}, [],
+                     exp("INCONCLUSIVE")),
     "scope_changed": ({"schedule-check.txt": "scope=changed\nschedule=same\n"}, [], exp("FAIL")),
 }
 
@@ -159,6 +164,7 @@ def main(out):
             {"id": 4241, "schedule_id": 7, "status": "partial", "started_at": "2026-12-28T21:00:00Z", "out_of_window": False},
             {"id": 4242, "schedule_id": 7, "status": "partial", "started_at": z(RUN_START), "out_of_window": False},
             {"id": 4243, "schedule_id": 7, "status": "complete", "started_at": "2026-12-29T22:10:00Z", "out_of_window": True},
+            {"id": 4245, "schedule_id": 7, "status": "skipped_overlap", "started_at": "2026-12-29T22:30:00Z", "out_of_window": False},
             {"id": 4244, "schedule_id": 8, "status": "complete", "started_at": "2026-12-29T21:30:00Z", "out_of_window": False},
         ], f)
 

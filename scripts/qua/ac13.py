@@ -37,6 +37,7 @@ DEFAULT_CONNECT_TIMEOUT = 3.0  # server/asm_active.go asmConnectTimeout at 5f515
 # coverage: local database writes) takes under this many seconds.
 MAX_WRITE_LAG = 1.0
 TERMINAL = {"complete", "partial", "failed"}
+FULL_WINDOW_START_SLACK = 15 * 60  # seconds after the window start within which the scheduled run must start
 SCHEMA = "qua-333-ac13/1"
 
 LINE_RE = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)) tool=([a-z0-9_]+) (\S+)(.*)$")
@@ -103,11 +104,12 @@ def select_run(runs, sid, ws, we):
             continue
         if r.get("out_of_window"):
             continue  # an admin run-now outside the window is not a night of the schedule
-        cand.append((st, r.get("id"), r))
+        executed = not str(r.get("status", "")).startswith("skipped")
+        cand.append((executed, st, r.get("id"), r))
     if not cand:
         return None, "no run of the schedule started in tonight's window"
-    cand.sort(key=lambda x: (x[0], x[1]))
-    return cand[-1][2], ""
+    cand.sort(key=lambda x: (x[0], x[1], x[2]))  # an executed run beats a later skipped_* row
+    return cand[-1][3], ""
 
 
 # ---- the four checks ---------------------------------------------------------------------------------------------------
@@ -282,6 +284,16 @@ def conditions(e, meta, run):
         out["no_restart"] = ("OK", "the artex container ran unchanged through the run")
     else:
         out["no_restart"] = ("VIOLATED", "the artex container was (re)started after the run began")
+    ws = ts(meta.get("window_start"))
+    stop = run.get("stop_reason") or ""
+    if stop == "stopped":
+        out["full_window"] = ("VIOLATED", "the run was stopped (operator or server shutdown) before its end")
+    elif rst is None or ws is None:
+        out["full_window"] = ("UNKNOWN", "run start or window start not known")
+    elif (rst - ws).total_seconds() > FULL_WINDOW_START_SLACK:
+        out["full_window"] = ("UNKNOWN", f"the run started {int((rst - ws).total_seconds() // 60)} min after the window opened")
+    else:
+        out["full_window"] = ("OK", f"started within {FULL_WINDOW_START_SLACK // 60} min of the window start; stop reason {stop or '-'}")
     pf = read(os.path.join(e, "preflight.txt"))
     if pf is None:
         out["preflight"] = ("UNKNOWN", "no preflight report for this night")
@@ -352,6 +364,10 @@ def analyze(e):
         out["verdict"], out["reason"] = verdict, reason
         return out
 
+    if meta.get("rid") and run is None:
+        for k in ("1", "2", "3", "4"):
+            out["checks"][k] = {"verdict": INCONCLUSIVE, "reason": "run record not readable"}
+        return finish(INCONCLUSIVE, f"run {meta.get('rid')} was selected but its record could not be read: run the collector again")
     if not meta.get("rid") or run is None:
         for k in ("1", "2", "3", "4"):
             out["checks"][k] = {"verdict": NOT_RUN, "reason": "no run"}
@@ -473,7 +489,7 @@ def render(r):
         d1, d2 = r["checks"]["1"].get("data", {}), r["checks"]["2"].get("data", {})
         d3, d4 = r["checks"]["3"].get("data", {}), r["checks"]["4"].get("data", {})
         a("Details:")
-        a(f"1. Method: {d1.get('method', 'n/a')}; connect timeout {d1.get('connect_timeout_seconds', 'n/a')} s "
+        a(f"1. Method (proposed in #713, pending the owner's approval): {d1.get('method', 'n/a')}; connect timeout {d1.get('connect_timeout_seconds', 'n/a')} s "
           f"({d1.get('connect_timeout_source', 'n/a')}); FILTERED scans {d1.get('filtered_scans', 'n/a')}, proven overlapping pairs "
           f"{d1.get('proven_pairs', 'n/a')}, most at once {d1.get('max_concurrent_proven', 'n/a')}; `parallel_scans` {d1.get('parallel_scans', 'n/a')}.")
         if r["checks"]["1"].get("excerpt"):
