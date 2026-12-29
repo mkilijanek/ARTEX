@@ -3,9 +3,9 @@
 
 Owner decision 2026-12-29, variant A: one aggregate verdict for ALL runs of the selected schedule within one night
 window. Every cron slot of the schedule inside the window is an expected run; its run is the one the scheduler started:
-within SLOT_START_MAX of the slot and, where server.log covers the slot, with the scheduler's log line for it. Check 1
-and check 4 are judged per run (overlap only within a run, never across runs), check 2 over the union of the run
-intervals, check 3 over the whole window.
+the one the slot's log line in server.log reports (within SLOT_MATCH), or, where server.log does not cover the slot, one
+that started within SLOT_START_MAX of it. Check 1 and check 4 are judged per run (overlap only within a run, never across
+runs), check 2 over the union of the run intervals, check 3 over the whole window.
 
 Run with ``python3 -I``. Standard library only. It reads an evidence directory that collect-333.sh filled
 and never touches the network, Docker or the database.
@@ -43,10 +43,11 @@ THRESHOLD_PER_HOUR = FACTOR * BASELINE_SCANS / BASELINE_MINUTES * 60  # 94.04...
 CODE_SHA = "5f515ca41af5c6020ef0a7cb663b8b66b3e56e95"
 TERMINAL = {"complete", "partial", "failed"}
 SKIPPED = ("skipped_overlap", "skipped_window")
-SLOT_MATCH = 5 * 60  # a skipped_* row within 5 min of a slot (and before the next one) belongs to that slot
+SLOT_MATCH = 5 * 60  # a row of a slot (skipped, or bound to its log line) starts within 5 min of it, before the next
 SCHEDULER_TICK = 5  # seconds, server/scheduler.go:37
-# A scheduled run's started_at is taken by the tick that sees the slot (server/asm_run.go StartASMRun, before any slow
-# step): a few ticks. A run that started later is not the slot's run (a hand start, a restart catching up).
+# Only where server.log does not cover a slot: a scheduled run's started_at is then expected within a few ticks of it.
+# It is no punctuality rule: the scheduler starts due schedules one after another, so a later start that the slot's own
+# log line reports counts (up to SLOT_MATCH).
 SLOT_START_MAX = 6 * SCHEDULER_TICK
 RUNS_LIST_LIMIT = 500  # GET /api/asm/schedules/{id}/runs?limit=500, the most db.ListASMRuns returns (db/asm.go:547)
 SCHEMA = "qua-333-ac13/2"
@@ -153,7 +154,8 @@ def cron_slots(expr, tz, start, end):
 
 def log_gap(text):
     """Why the actions.log of an executed run is not complete evidence, or None. The server writes one line per call,
-    "<time> tool=<name> <outcome> ...", and LOG_CUT_MARKER as the last line when it drops the rest."""
+    "<time> tool=<name> <outcome> ...", each ended by a newline (server/asm_agent.go:454, asm_run.go:589), and
+    LOG_CUT_MARKER as the last line when it drops the rest."""
     if text is None:
         return "actions.log is missing"
     rows = [r for r in text.split("\n") if r.strip()]
@@ -161,6 +163,8 @@ def log_gap(text):
         return "actions.log is empty"
     if LOG_CUT_MARKER in rows:
         return "actions.log was cut at its size cap"
+    if not text.endswith("\n"):
+        return "actions.log ends inside a line: it was cut"
     bad = sum(1 for r in rows if not ((m := LINE_RE.match(r)) and ts(m.group(1))))
     return f"actions.log has {bad} unreadable line(s)" if bad else None
 
@@ -446,26 +450,46 @@ def retained_from(e):
 
 
 def scheduler_evidence(e, sid, ws, we):
-    """A test whether the scheduler started row for slot, from its log line (server/scheduler_asm.go:68 "slot T: run
-    started", :73 "slot T: start failed: ..." for a run that failed at its start). Where server.log does not cover the
-    slot the log says nothing and the time bound stands alone; check 3 is then not PASS."""
+    """pick(slot, hi, rows) -> the row the scheduler started for slot, or None. rows: (started_at, row) of the schedule's
+    rows that are not skipped, oldest first.
+
+    The scheduler logs "slot T: run started" (server/scheduler_asm.go:68) or "slot T: start failed: ..." (:73) after
+    StartASMRun has returned, and a schedule has one active run at a time: the line reports the newest row that started
+    at or before the line's own time (docker's stamp; Go's prefix has whole seconds only). That row must have started
+    in [slot, hi); a stamp without a fraction with a row starting inside its second is ambiguous and binds nothing.
+    Without a line: nothing where server.log covers the slot, else a start within SLOT_START_MAX (check 3 is then not
+    PASS)."""
     log, first = read(os.path.join(e, "server.log")), retained_from(e)
-    lines = re.findall(r"\[asm\] schedule=%d slot (\S+): (run started(?=\s*$)|start failed(?=: ))" % sid, log or "", re.M)
-    said = {(ts(slot), what) for slot, what in lines}
+    said = {}
+    for at, slot, what in re.findall(
+            r"^(\S+) [^\n]*?\[asm\] schedule=%d slot (\S+): (run started(?=\s*$)|start failed(?=: ))" % sid, log or "", re.M):
+        said[ts(slot)] = None if ts(slot) in said else (at, what)  # two lines for one slot: ambiguous
     covers = first is not None and window_lines(log, ws, we)
 
-    def scheduled(slot, row):
-        if not covers or first > slot:
-            return True
-        return (slot, "run started") in said or (row.get("status") == "failed" and (slot, "start failed") in said)
-    return scheduled
+    def pick(slot, hi, rows):
+        if slot not in said:
+            if covers and first <= slot:
+                return None
+            return next((r for st, r in rows if slot <= st <= slot + dt.timedelta(seconds=SLOT_START_MAX) and st < hi), None)
+        at, what = said[slot] or (None, None)
+        line = ts(at)
+        if line is None or ("." not in at and any(line < st < line + dt.timedelta(seconds=1) for st, _ in rows)):
+            return None
+        before = [(st, r) for st, r in rows if st <= line]
+        if not before:
+            return None
+        st, row = before[-1]
+        if not slot <= st < hi or (what == "start failed" and row.get("status") != "failed"):
+            return None
+        return row
+    return pick
 
 
-def match_slots(slots, rows, sid, ws, we, scheduled):
+def match_slots(slots, rows, sid, ws, we, pick):
     """A skipped_* row of the schedule in [slot, min(slot + SLOT_MATCH, next slot)) makes the slot skipped, whatever else
-    (a hand-started run) started there. Otherwise the slot takes the earliest row that started within SLOT_START_MAX of it
-    and that scheduled(slot, row) accepts. Rows in the window that match no slot (an admin run-now, a late start) are
-    excluded and counted. Rows flagged out_of_window are admin run-nows outside the window and are never in it."""
+    (a hand-started run) started there. Otherwise the slot takes the row pick() binds to the scheduler, which started in
+    that same interval. Rows in the window that match no slot (an admin run-now, a late start) are excluded and counted.
+    Rows flagged out_of_window are admin run-nows outside the window and are never in it."""
     mine = []
     for r in rows if isinstance(rows, list) else []:
         if isinstance(r, dict) and r.get("schedule_id") == sid:
@@ -473,16 +497,15 @@ def match_slots(slots, rows, sid, ws, we, scheduled):
             if st is not None and ws <= st < we:
                 mine.append((st, r.get("id") or 0, r))
     mine.sort(key=lambda x: (x[0], x[1]))
+    started = [(st, r) for st, _, r in mine if r.get("status") not in SKIPPED]
     used, out = set(), []
     for i, s in enumerate(slots):
         hi = s + dt.timedelta(seconds=SLOT_MATCH)
         if i + 1 < len(slots):
             hi = min(hi, slots[i + 1])
-        near = [(st, r) for st, rid, r in mine if s <= st < hi and rid not in used]
-        skipped = [r for _, r in near if r.get("status") in SKIPPED]
-        ran = [r for st, r in near if st <= s + dt.timedelta(seconds=SLOT_START_MAX) and scheduled(s, r)][:1]
-        row = (skipped or ran or [None])[0]
-        used.update(r.get("id") or 0 for r in (skipped or ran))
+        skipped = [r for st, rid, r in mine if s <= st < hi and rid not in used and r.get("status") in SKIPPED]
+        row = skipped[0] if skipped else pick(s, hi, started)
+        used.update(r.get("id") or 0 for r in (skipped or ([row] if row else [])))
         out.append((s, row))
     unmatched = [r for _, rid, r in mine if rid not in used]
     return out, unmatched
@@ -606,6 +629,13 @@ def worst(vs):
     return PASS
 
 
+def env_value(env, key):
+    """An environment value as published: empty, unset or a plain number; any other text could name a host."""
+    if key not in env:
+        return "unset (default)"
+    return env[key] if re.fullmatch(r"(?:[0-9]+(?:\.[0-9]+)?)?", env[key]) else "other"
+
+
 def analyze(e):
     meta = read_json(os.path.join(e, "meta.json")) or {}
     ws, we = ts(meta.get("window_start")), ts(meta.get("window_end"))
@@ -622,7 +652,9 @@ def analyze(e):
 
     if ws is None or we is None or we <= ws or not isinstance(sid, int):
         return finish(INCONCLUSIVE, "the night's window or schedule is not known")
-    settings = read_json(os.path.join(e, "schedule-settings.json")) or {}
+    settings = read_json(os.path.join(e, "schedule-settings.json"))
+    if not isinstance(settings, dict):
+        settings = {}  # unreadable: the schedule's window cannot be read either
     occ = window_occurrence(settings, ws)
     if occ is None:
         return finish(INCONCLUSIVE, "the schedule's window cannot be read")
@@ -803,8 +835,7 @@ def analyze(e):
 
     out["conditions"] = {k: {"state": s, "reason": r} for k, (s, r) in night_conditions(e, meta, first_start, (ws, we)).items()}
     out["settings"] = {"parallel_scans": sorted({x for p, _, _ in evaluated for x in (p["c1_data"].get("parallel_scans") or [])}),
-                       "ARTEX_ASM_PARALLEL_SCANS": env.get("ARTEX_ASM_PARALLEL_SCANS", "unset (default)"),
-                       "ARTEX_ASM_FILTERED_PROBE": env.get("ARTEX_ASM_FILTERED_PROBE", "unset (default)")}
+                       **{k: env_value(env, k) for k in ("ARTEX_ASM_PARALLEL_SCANS", "ARTEX_ASM_FILTERED_PROBE")}}
     for k in ("rps_global", "rps_per_host", "max_conns_per_host", "top_ports", "run_max_tool_calls"):
         v = lim.get(k)
         out["settings"][k] = v if isinstance(v, (int, float)) and not isinstance(v, bool) else None

@@ -70,7 +70,11 @@ for mode in refused crashed; do
 	cp -r "$T/pass_all" "$d"
 	echo "stale night: PASS" > "$d/summary-333.md"
 	echo '{"verdict":"STALE"}' > "$d/ac13.json"
-	if [ "$mode" = refused ]; then echo "ARTEX_ASM_FILTERED_PROBE=h1.example.test" > "$d/asm-env.txt"; else echo '[1]' > "$d/meta.json"; fi
+	if [ "$mode" = refused ]; then
+		jq -c '.pinned = "h1.example.test"' "$T/pass_all/meta.json" > "$d/meta.json" # a domain in the summary: refused
+	else
+		echo '[1]' > "$d/meta.json"
+	fi
 	python3 -I "$HERE/ac13.py" analyze "$d" > /dev/null 2>&1; rc=$?
 	if [ "$rc" != 0 ] && [ ! -e "$d/summary-333.md" ] && ! grep -qs STALE "$d/ac13.json"; then
 		ok "analyze $mode: no stale summary or result"
