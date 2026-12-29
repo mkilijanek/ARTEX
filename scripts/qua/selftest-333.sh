@@ -51,21 +51,41 @@ PY
 )
 if [ "$leak" = ok ]; then ok "sanitiser"; else bad sanitiser "$leak"; fi
 
-# schedule-nights (preflight, owner Q4): windows and cron slots of the three approved nights
+# schedule-nights (preflight only, owner Q4 as corrected): a cron slot inside each night's window, roe_valid_until at or
+# after window_end; a run span under 6 h is a WARN. want = FAIL lines / WARN lines.
 while IFS='|' read -r name want sched; do
 	printf '%s\n' "$sched" > "$T/sched.json"
-	got=$(python3 -I "$HERE/ac13.py" schedule-nights "$T/sched.json" 2026-12-29,2026-12-30,2026-12-31 | grep -c '^FAIL')
-	if [ "$got" = "$want" ]; then ok "schedule-nights $name ($got FAIL)"; else bad "schedule-nights $name" "got $got FAIL line(s), want $want"; fi
+	out=$(python3 -I "$HERE/preflight_checks.py" schedule-nights "$T/sched.json" 2026-12-29,2026-12-30,2026-12-31)
+	got="$(grep -c '^FAIL' <<<"$out")/$(grep -c '^WARN' <<<"$out")"
+	if [ "$got" = "$want" ]; then ok "schedule-nights $name ($got)"; else bad "schedule-nights $name" "got $got FAIL/WARN, want $want"; fi
 done <<'CASES'
-daily_covers|0|{"enabled":true,"timezone":"Europe/Warsaw","window_start":"22:00","window_end":"04:26","cron":"0 22 * * *"}
-weekdays_mon_tue|2|{"enabled":true,"timezone":"Europe/Warsaw","window_start":"22:00","window_end":"04:26","cron":"0 22 * * 1-2"}
-slot_late_in_window|3|{"enabled":true,"timezone":"Europe/Warsaw","window_start":"22:00","window_end":"04:26","cron":"0 23 * * *"}
-slot_before_window|3|{"enabled":true,"timezone":"Europe/Warsaw","window_start":"22:00","window_end":"04:26","cron":"30 21 * * *"}
-disabled|1|{"enabled":false,"timezone":"Europe/Warsaw","window_start":"22:00","window_end":"04:26","cron":"0 22 * * *"}
-roe_ends_31_12|1|{"enabled":true,"timezone":"Europe/Warsaw","window_start":"22:00","window_end":"04:26","cron":"0 22 * * *","roe_valid_until":"2026-12-31T12:00:00Z"}
-morning_window|0|{"enabled":true,"timezone":"UTC","window_start":"01:00","window_end":"06:00","cron":"0 1 * * *"}
-morning_window_jan_missing|1|{"enabled":true,"timezone":"UTC","window_start":"01:00","window_end":"06:00","cron":"0 1 * 12 *"}
-unknown_zone|1|{"enabled":true,"timezone":"Nowhere/Example","window_start":"22:00","window_end":"04:26","cron":"0 22 * * *"}
+daily_covers|0/0|{"enabled":true,"timezone":"Europe/Warsaw","window_start":"22:00","window_end":"04:26","cron":"0 22 * * *","roe_id":"RoE-1","roe_approver":"owner","roe_valid_until":"2027-01-06T23:59:00Z"}
+window_opens_hours_before_slot|0/0|{"enabled":true,"timezone":"Europe/Warsaw","window_start":"23:00","window_end":"08:30","cron":"0 1 * * *","roe_id":"RoE-1","roe_approver":"owner","roe_valid_until":"2027-01-06T23:59:00Z"}
+slot_late_short_span|0/3|{"enabled":true,"timezone":"Europe/Warsaw","window_start":"22:00","window_end":"04:26","cron":"0 1 * * *","roe_id":"RoE-1","roe_approver":"owner","roe_valid_until":"2027-01-06T23:59:00Z"}
+slot_outside_window|3/0|{"enabled":true,"timezone":"Europe/Warsaw","window_start":"23:00","window_end":"08:30","cron":"0 10 * * *","roe_id":"RoE-1","roe_approver":"owner","roe_valid_until":"2027-01-06T23:59:00Z"}
+slot_before_window|3/0|{"enabled":true,"timezone":"Europe/Warsaw","window_start":"22:00","window_end":"04:26","cron":"30 21 * * *","roe_id":"RoE-1","roe_approver":"owner","roe_valid_until":"2027-01-06T23:59:00Z"}
+weekdays_mon_tue|2/0|{"enabled":true,"timezone":"Europe/Warsaw","window_start":"22:00","window_end":"04:26","cron":"0 22 * * 1-2","roe_id":"RoE-1","roe_approver":"owner","roe_valid_until":"2027-01-06T23:59:00Z"}
+disabled|1/0|{"enabled":false,"timezone":"Europe/Warsaw","window_start":"22:00","window_end":"04:26","cron":"0 22 * * *","roe_id":"RoE-1","roe_approver":"owner","roe_valid_until":"2027-01-06T23:59:00Z"}
+roe_ends_31_12|1/0|{"enabled":true,"timezone":"Europe/Warsaw","window_start":"22:00","window_end":"04:26","cron":"0 22 * * *","roe_id":"RoE-1","roe_approver":"owner","roe_valid_until":"2026-12-31T12:00:00Z"}
+roe_expired|3/0|{"enabled":true,"timezone":"Europe/Warsaw","window_start":"22:00","window_end":"04:26","cron":"0 22 * * *","roe_id":"RoE-1","roe_approver":"owner","roe_valid_until":"2026-12-28T00:00:00Z"}
+roe_missing|1/0|{"enabled":true,"timezone":"Europe/Warsaw","window_start":"22:00","window_end":"04:26","cron":"0 22 * * *","roe_id":"RoE-1","roe_approver":"owner"}
+morning_window|0/0|{"enabled":true,"timezone":"UTC","window_start":"01:00","window_end":"07:30","cron":"0 1 * * *","roe_id":"RoE-1","roe_approver":"owner","roe_valid_until":"2027-01-06T23:59:00Z"}
+morning_window_jan_missing|1/0|{"enabled":true,"timezone":"UTC","window_start":"01:00","window_end":"07:30","cron":"0 1 * 12 *","roe_id":"RoE-1","roe_approver":"owner","roe_valid_until":"2027-01-06T23:59:00Z"}
+unknown_zone|1/0|{"enabled":true,"timezone":"Nowhere/Example","window_start":"22:00","window_end":"04:26","cron":"0 22 * * *","roe_id":"RoE-1","roe_approver":"owner","roe_valid_until":"2027-01-06T23:59:00Z"}
+CASES
+
+# scope (preflight only): an owned active scope must exist; counts only. want = verdict of the one line.
+while IFS='|' read -r name want sched runs; do
+	printf '%s\n' "$sched" > "$T/sched.json"
+	printf '%s\n' "$runs" > "$T/runs-scope.json"
+	out=$(python3 -I "$HERE/preflight_checks.py" scope "$T/sched.json" "$T/runs-scope.json")
+	got=${out%% *}
+	if [ "$got" = "$want" ] && ! grep -qE '192\.0\.2\.|198\.51\.100\.|AS6449' <<<"$out"; then ok "scope $name ($got)"; else bad "scope $name" "got '$out', want $want and no prefix"; fi
+done <<'CASES'
+empty_scope|FAIL|{"id":7,"scope":{"seed_domains":["example.test"],"owned_cidrs":[],"owned_asns":[]}}|[]
+owned_cidrs|PASS|{"id":7,"scope":{"seed_domains":[],"owned_cidrs":["192.0.2.0/24","198.51.100.0/24"],"owned_asns":[]}}|[]
+asns_with_frozen_prefixes|PASS|{"id":7,"scope":{"owned_cidrs":[],"owned_asns":["AS64496"]}}|[{"id":5,"schedule_id":7,"owned_prefixes":["192.0.2.0/24"]}]
+asns_froze_nothing|WARN|{"id":7,"scope":{"owned_cidrs":[],"owned_asns":["AS64496"]}}|[{"id":5,"schedule_id":7,"owned_prefixes":[]}]
 CASES
 
 echo "selftest: $((N - FAILS))/$N passed"

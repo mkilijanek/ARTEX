@@ -263,9 +263,19 @@ if api "/api/asm/schedules/$SID" "$WORK/schedule.json"; then
 		case "$v" in
 		PASS) pass schedule-window "$m" ;;
 		FAIL) fail schedule-window "$m" ;;
+		WARN) warn schedule-window "$m" ;;
 		*) say "INFO  $m" ;;
 		esac
-	done < <(python3 -I "$HERE/ac13.py" schedule-nights "$WORK/schedule.json" "$NIGHTS")
+	done < <(python3 -I "$HERE/preflight_checks.py" schedule-nights "$WORK/schedule.json" "$NIGHTS")
+	# the schedule must own an active scope, or every port_scan/http/tls is OUT_OF_SCOPE (counts only, never prefixes)
+	while read -r v m; do
+		case "$v" in
+		PASS) pass scope-owned "$m" ;;
+		FAIL) fail scope-owned "$m" ;;
+		WARN) warn scope-owned "$m" ;;
+		*) say "INFO  $m" ;;
+		esac
+	done < <(python3 -I "$HERE/preflight_checks.py" scope "$WORK/schedule.json" "$WORK/runs.json")
 	EN=$(jq -r .enabled "$WORK/schedule.json")
 	if [ "$EN" = true ]; then pass schedule-enabled "the schedule is enabled"; else fail schedule-enabled "the schedule is disabled: the night will not run"; fi
 	RV=$(jq -r '.roe_valid_until // empty' "$WORK/schedule.json")
