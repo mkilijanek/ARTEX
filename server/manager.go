@@ -1722,6 +1722,7 @@ func rollbackTaskDelete(cause error, trafficStage *traffic.HostDeleteStage, file
 }
 
 func (m *Manager) forgetTask(id string, numericID int64) {
+	agent.ForgetTaskScopeAudit(numericID) // its once-per-task audit keys (#794)
 	m.mu.Lock()
 	delete(m.tasks, id)
 	for _, task := range m.tasks {

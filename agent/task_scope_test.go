@@ -357,3 +357,39 @@ func TestRemoteMCPToolRefusedToTaskBoundRunsInEveryMode(t *testing.T) {
 		})
 	}
 }
+
+// The once-per-task audit keys hold the task and the sandbox mode: a second task records its own setup and
+// MCP-connection entries, a switch to required mode records new ones, and a forgotten task records again (G2 on #806).
+func TestScopeAuditOncePerTaskAndMode(t *testing.T) {
+	got := map[string]int{}
+	SetScopeRefusalRecorder(func(taskID int64, tool, reason string) {
+		got[fmt.Sprintf("%d %s", taskID, reason[:strings.Index(reason, "(")])]++
+	})
+	t.Cleanup(func() { SetScopeRefusalRecorder(nil) })
+	const a, b = 990001, 990002
+	t.Cleanup(func() { ForgetTaskScopeAudit(a); ForgetTaskScopeAudit(b) })
+	round := func() {
+		for _, id := range []int64{a, b, a, b} {
+			ctx := WithRunInfo(context.Background(), RunInfo{TaskID: id})
+			AuditScopeRefusal(ctx, "assembly", scopeKindRemoteMCP, "remote_tool")
+			AuditScopeRefusal(ctx, "mcp-connect", scopeKindRemoteMCP, "remote-server")
+		}
+	}
+	round()
+	if len(got) != 4 {
+		t.Fatalf("off: want one setup and one connect entry per task, got %v", got)
+	}
+	SetSandboxExecutor(&SandboxExecutor{Mode: sandbox.ModeRequired})
+	t.Cleanup(func() { SetSandboxExecutor(nil) })
+	round()
+	for k, n := range got {
+		if n != 2 {
+			t.Fatalf("required: every key must be recorded once more after the mode switch, %q has %d: %v", k, n, got)
+		}
+	}
+	ForgetTaskScopeAudit(a)
+	round()
+	if got[fmt.Sprintf("%d task_scope: remote-mcp refused at mcp-connect ", a)] != 3 {
+		t.Fatalf("a forgotten task records again: %v", got)
+	}
+}

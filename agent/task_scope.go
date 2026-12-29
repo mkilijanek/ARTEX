@@ -191,6 +191,17 @@ func AuditScopeRefusal(ctx context.Context, stage, kind, name string) {
 	}
 }
 
+// ForgetTaskScopeAudit drops a deleted task's once-per-task keys, so the set lives as long as the task does.
+func ForgetTaskScopeAudit(taskID int64) {
+	prefix := strconv.FormatInt(taskID, 10) + "|"
+	scopeSetupRecorded.Range(func(k, _ any) bool {
+		if ks, _ := k.(string); strings.HasPrefix(ks, prefix) {
+			scopeSetupRecorded.Delete(k)
+		}
+		return true
+	})
+}
+
 // scopeSetupRecorded holds the keys of the once-per-task entries already in a task's audit (session setup by kind and
 // mode; MCP connections by server and mode).
 var scopeSetupRecorded sync.Map
