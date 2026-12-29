@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/mkilijanek/artex/evidenceid"
 )
 
 // Workspace file manager — browse / view / edit / download / upload / delete the
@@ -619,6 +621,21 @@ func sanitizeFilename(name string) string {
 // processes (traffic, transcripts, evidence, archives, export-staging): every chat, the task snapshots with approval
 // inputs and recorded prompts, evidence. An analyst may use the directories that tools may traverse and nothing else;
 // the administrator keeps the whole tree. The listing of the root omits everything else.
+// wsServerSecretDirs are top-level data directories the file manager never lists or opens, for any role: the
+// server-managed secrets (the evidence public-ID key, #656).
+var wsServerSecretDirs = []string{evidenceid.SecretsDir}
+
+// wsIsServerSecretDir matches name without regard to case, so a
+// case-insensitive file system cannot reach the directory as SECRETS.
+func wsIsServerSecretDir(name string) bool {
+	for _, d := range wsServerSecretDirs {
+		if strings.EqualFold(name, d) {
+			return true
+		}
+	}
+	return false
+}
+
 var wsAnalystDirs = map[string]bool{"tasks": true, "sessions": true, "spill": true, "drafts": true, "noa": true}
 
 // wsTopLevel returns the first component of a cleaned path ("" for the root).
@@ -633,10 +650,15 @@ func wsTopLevel(rel string) string {
 // wsAllowed refuses a path outside the analyst allow list with 403. The root itself is allowed only where allowRoot is
 // set (listing, which is filtered). The role comes from the principal, never from the request.
 func wsAllowed(w http.ResponseWriter, r *http.Request, rel string, allowRoot bool) bool {
+	top := wsTopLevel(rel)
+	if wsIsServerSecretDir(top) {
+		// Server secrets are never served, not even to the administrator.
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "This directory is not available", "code": "workspace_restricted"})
+		return false
+	}
 	if principalOf(r).IsAdmin() {
 		return true
 	}
-	top := wsTopLevel(rel)
 	if (top == "" && allowRoot) || wsAnalystDirs[top] {
 		return true
 	}
@@ -647,6 +669,9 @@ func wsAllowed(w http.ResponseWriter, r *http.Request, rel string, allowRoot boo
 // wsVisible reports whether an entry of a listing may be shown: everything for the administrator; for an analyst, at
 // the root only the allowed directories (a file or a closed directory at the root is omitted).
 func wsVisible(r *http.Request, dirRel, name string, isDir bool) bool {
+	if wsTopLevel(dirRel) == "" && wsIsServerSecretDir(name) {
+		return false
+	}
 	if principalOf(r).IsAdmin() || wsTopLevel(dirRel) != "" {
 		return true
 	}

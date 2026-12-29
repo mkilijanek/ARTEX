@@ -35,6 +35,12 @@ func openLegacyIndex(t *testing.T, dir string) *sql.DB {
 // named "file:/…" — an empty index, with every recorded exchange apparently
 // gone. The assertions below are what prove that does not happen.
 func TestUpgradeFromOldInstall(t *testing.T) {
+	// Since #670 F1 an upgraded store without the foreign-write triggers always
+	// gets a physical cleanup, which converts a legacy file; here it waits for
+	// a maintenance window (the store counts as large), as it does for a large
+	// store, so the legacy shape is still what the new version runs on.
+	defer func(v int64) { AutoCompactMaxBytes = v }(AutoCompactMaxBytes)
+	AutoCompactMaxBytes = 1
 	dir := t.TempDir()
 	path := filepath.Join(dir, "_index", "index.sqlite")
 	old := openLegacyIndex(t, dir)

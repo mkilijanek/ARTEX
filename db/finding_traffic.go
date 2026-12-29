@@ -8,9 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/mkilijanek/artex/evidenceid"
+	"github.com/mkilijanek/artex/httphead"
 	"github.com/mkilijanek/artex/notify"
 )
 
@@ -97,6 +101,29 @@ type FindingTrafficBinding struct {
 	Position   int                     `json:"position"`
 	CreatedAt  time.Time               `json:"created_at"`
 	Snapshot   TrafficEvidenceSnapshot `json:"snapshot"`
+	// EvidenceView marks the served request head as a sanitized derivative of
+	// the stored original and names the redaction policy (B1, #656). It lives on
+	// the binding, never on the snapshot, whose fields are hashed into its ID.
+	EvidenceView httphead.EvidenceView `json:"evidence_view"`
+}
+
+// MarshalJSON is the binding as every ordinary interface shows it (the
+// evidence API, agent tools, finding DTOs and the md-zip manifest): the
+// snapshot's internal content-hash ID is replaced, in snapshot_id and
+// snapshot.id, by its public ID (evidenceid.Public; B2, #656). The internal ID
+// is a hash over the stored request head, which for a pre-#656 snapshot may
+// hold a proxy credential, so serving it would let a reader test guesses
+// offline. Nothing looks evidence up by snapshot ID; privileged task archives
+// read the table directly and keep the internal IDs for integrity checks.
+func (b FindingTrafficBinding) MarshalJSON() ([]byte, error) {
+	type plain FindingTrafficBinding
+	p := plain(b)
+	p.SnapshotID = evidenceid.Public(b.SnapshotID)
+	p.Snapshot.ID = evidenceid.Public(b.Snapshot.ID)
+	return json.Marshal(struct {
+		plain
+		IDScheme string `json:"snapshot_id_scheme"`
+	}{p, evidenceid.Scheme})
 }
 
 type FindingTraffic struct {
@@ -124,6 +151,23 @@ func (s TrafficEvidenceSnapshot) Normalize() TrafficEvidenceSnapshot {
 	s.ContentType = utf8Clean(s.ContentType)
 	s.ReqHead = utf8Clean(s.ReqHead)
 	s.RespHead = utf8Clean(s.RespHead)
+	return s
+}
+
+// Served is the read-time view of a stored snapshot: its request head filtered
+// by the evidence policy (httphead.SanitizeStoredHead), which removes proxy
+// authentication material and keeps every other header (B1, #656). Snapshots frozen
+// before #656 may hold such a header, and their ID is the hash of exactly those
+// bytes, re-checked on insert and on task archive restore, so the stored row is
+// never rewritten. Instead both readers that hand snapshots to the rest of the
+// server (FindingTrafficTx and GetTrafficEvidenceSnapshot) return this view, and
+// every sink (evidence API and tool, finding zip export, detection input and
+// tool) sees only filtered heads. Its ID still names the stored original: never
+// pass a served snapshot to TrafficSnapshotID or InsertEvidenceSnapshotTx. Task
+// archives read the table directly and keep the original bytes.
+func (s TrafficEvidenceSnapshot) Served() TrafficEvidenceSnapshot {
+	s.ReqHead = httphead.SanitizeStoredHead(s.ReqHead)
+	s.RespHead = httphead.SanitizeResponseHead(s.RespHead)
 	return s
 }
 
@@ -248,6 +292,7 @@ func FindingTrafficTx(tx *sql.Tx, findingID int64) (*FindingTraffic, error) {
 		}
 		return nil, err
 	}
+	since, _ := evidenceObservedSince(tx) // read before the rows: one statement at a time on a transaction
 	rows, err := tx.Query(`SELECT b.id,b.finding_id,b.snapshot_id,b.role,b.note,b.position,b.created_at,to_jsonb(s)
 FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id WHERE b.finding_id=$1 ORDER BY b.position,b.id`, findingID)
 	if err != nil {
@@ -263,6 +308,7 @@ FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snap
 		if err := json.Unmarshal(raw, &b.Snapshot); err != nil {
 			return nil, err
 		}
+		b.EvidenceView = servedView(&b.Snapshot, since)
 		out.Bindings = append(out.Bindings, b)
 	}
 	return out, rows.Err()
@@ -483,17 +529,95 @@ func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, 
 // GetTrafficEvidenceSnapshot reads one evidence snapshot by its id, or ErrEvidenceNotFound. A detection run reads
 // the exchanges it froze at its start through this, not through the live bindings of the finding.
 func (d *DB) GetTrafficEvidenceSnapshot(ctx context.Context, id string) (*TrafficEvidenceSnapshot, error) {
+	out, _, err := d.GetTrafficEvidenceSnapshotView(ctx, id)
+	return out, err
+}
+
+// GetTrafficEvidenceSnapshotView is GetTrafficEvidenceSnapshot with the
+// evidence view of the served request head (B1, #656). id is the internal ID;
+// callers resolve it server-side (a detection run's frozen bindings), never from
+// a client.
+func (d *DB) GetTrafficEvidenceSnapshotView(ctx context.Context, id string) (*TrafficEvidenceSnapshot, httphead.EvidenceView, error) {
+	var view httphead.EvidenceView
 	var raw []byte
 	err := d.QueryRowContext(ctx, `SELECT to_jsonb(s) FROM traffic_evidence_snapshots s WHERE s.id=$1`, id).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrEvidenceNotFound
+		return nil, view, ErrEvidenceNotFound
 	}
 	if err != nil {
-		return nil, err
+		return nil, view, err
 	}
 	var out TrafficEvidenceSnapshot
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, err
+		return nil, view, err
 	}
-	return &out, nil
+	since, _ := evidenceObservedSince(d)
+	view = servedView(&out, since)
+	return &out, view, nil
+}
+
+// EvidenceObservedSinceSetting holds the unix time from which this deployment
+// records observed request heads under the evidence policy (#670 review R8).
+// It is written once, at the first start of a build with the policy, and never
+// changed.
+const EvidenceObservedSinceSetting = "evidence_observed_since"
+
+var observedSince atomic.Int64
+
+// MarkEvidenceObservedSince records now as the cutover if none is recorded yet
+// and returns the recorded value. The server calls it at start.
+func (d *DB) MarkEvidenceObservedSince(now time.Time) (int64, error) {
+	if _, err := d.InsertSettingIfAbsent(EvidenceObservedSinceSetting, strconv.FormatInt(now.Unix(), 10)); err != nil {
+		return 0, err
+	}
+	return evidenceObservedSince(d)
+}
+
+// evidenceObservedSince reads the cutover (0 when none is recorded). It is
+// cached once read: the value never changes.
+func evidenceObservedSince(q interface {
+	QueryRow(string, ...any) *sql.Row
+}) (int64, error) {
+	if v := observedSince.Load(); v > 0 {
+		return v, nil
+	}
+	var v string
+	err := q.QueryRow(`SELECT value FROM settings WHERE key=$1`, EvidenceObservedSinceSetting).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	observedSince.Store(n)
+	return n, nil
+}
+
+// servedView replaces s with its served view and returns the evidence view:
+// whether the policy changed either head, and the provenance of the request
+// head (observed only for exchanges recorded since the cutover).
+func servedView(s *TrafficEvidenceSnapshot, since int64) httphead.EvidenceView {
+	reqBefore, respBefore := s.ReqHead, s.RespHead
+	*s = s.Served()
+	return httphead.NewEvidenceView(reqBefore != s.ReqHead || respBefore != s.RespHead, httphead.ReqHeadSourceOf(s.SourceTrafficID, since))
+}
+
+// HasEvidenceSnapshots reports whether any finding evidence snapshot exists, live
+// or inside a task archive (a restore brings its snapshots back). The evidence
+// public-ID key is created automatically only while this is false (#656); an
+// error counts as true, so a failed check never creates a key.
+func (d *DB) HasEvidenceSnapshots() bool {
+	has, err := d.EvidenceSnapshotsExist()
+	return has || err != nil
+}
+
+// EvidenceSnapshotsExist is HasEvidenceSnapshots with the error.
+func (d *DB) EvidenceSnapshotsExist() (bool, error) {
+	var has bool
+	err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM traffic_evidence_snapshots) OR EXISTS(SELECT 1 FROM task_archives)`).Scan(&has)
+	return has, err
 }

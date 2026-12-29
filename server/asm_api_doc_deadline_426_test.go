@@ -201,9 +201,16 @@ func asmAPIDocLargeTimeout() time.Duration {
 }
 
 // (a) Through discovery: a large document's ingest gets start+30 s, a normal one's start+10 s.
+//
+// The start of the import window is pinned with asmImportNow ten minutes ahead, and the deadline is asserted exactly
+// against it. The class assignment is what this test checks, through the real discovery path and a real ingest; how
+// long a 15,500-row ingest takes is a property of the machine (a hosted runner's 499-operation ingest once ran into
+// the real 10 s deadline, run 52589614698), measured by the #426 boundary measurement, not here. The run's window
+// (3 h ahead in the fixture) does not bind.
 func TestASMAPIDocDiscoveryClassDeadline(t *testing.T) {
 	x := newASMDocFix(t)
 	seen := asmRecordIngests(t, nil)
+	t.Cleanup(func() { asmImportNow = time.Now })
 	for i, c := range []struct {
 		ops   int
 		large bool
@@ -218,7 +225,8 @@ func TestASMAPIDocDiscoveryClassDeadline(t *testing.T) {
 			x.next()
 		}
 		x.doc.set("/openapi.json", asmDocJSON(asmDocCap(c.ops, i)))
-		lo := time.Now()
+		start := time.Now().Add(10 * time.Minute)
+		asmImportNow = func() time.Time { return start }
 		sum := x.discover(x.run)
 		got := seen()
 		if len(got) != i+1 {
@@ -228,9 +236,9 @@ func TestASMAPIDocDiscoveryClassDeadline(t *testing.T) {
 		if (s.rows >= asmImportLargeRows) != c.large {
 			t.Fatalf("%d operations: %d rows, large=%v wanted", c.ops, s.rows, c.large)
 		}
-		if s.deadline.Before(lo.Add(c.want)) || s.deadline.After(s.at.Add(c.want)) {
-			t.Errorf("%d operations (%d rows): ingest deadline %v after discovery began, want %v from the start of the normalization",
-				c.ops, s.rows, s.deadline.Sub(lo), c.want)
+		if !s.deadline.Equal(start.Add(c.want)) {
+			t.Errorf("%d operations (%d rows): ingest deadline %v after the pinned start of the normalization, want exactly %v",
+				c.ops, s.rows, s.deadline.Sub(start), c.want)
 		}
 		if sum.Ingested != 1 {
 			t.Fatalf("%d operations: summary %+v, want one ingested revision", c.ops, sum)
