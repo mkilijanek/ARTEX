@@ -48,9 +48,9 @@ type taskContainers struct {
 	// stops counts the Kill and Delete requests for this task (guarded by DockerBackend.mu).
 	// An exec admitted before one must not start or create anything after it.
 	stops int
-	// starting holds the execs that passed their last check and have not returned (guarded by
-	// DockerBackend.mu). Their process may not exist yet, so the process scan cannot prove them
-	// stopped: Kill removes the worker while there is one (#780).
+	// starting holds the execs of this worker that passed their last check, until Docker proves their end or
+	// the worker is removed (guarded by DockerBackend.mu). Their process may not exist yet, so the process
+	// scan cannot prove them stopped: Kill removes the worker while there is one (#780).
 	starting map[*execFlight]struct{}
 }
 
@@ -751,12 +751,6 @@ func (b *DockerBackend) execOnce(ctx context.Context, tc *taskContainers, stops 
 	if err != nil {
 		return ExecResponse{}, err
 	}
-	defer func() {
-		b.mu.Lock()
-		delete(tc.starting, flight)
-		b.mu.Unlock()
-	}()
-
 	// Give the HTTP start stream a small buffer over timeout_ms (5s SIGKILL grace + 5s slack).
 	execCtx, cancel := context.WithTimeout(ctx, time.Duration(req.TimeoutMS)*time.Millisecond+12*time.Second)
 	defer cancel()
@@ -798,6 +792,9 @@ func (b *DockerBackend) execOnce(ctx context.Context, tc *taskContainers, stops 
 		return ExecResponse{}, errors.Join(fmt.Errorf("cannot prove exec completed (HTTP %d): %v", inspectResp.StatusCode, decodeErr), b.removeExecWorker(ctx, tc, workerID))
 	}
 
+	b.mu.Lock()
+	delete(tc.starting, flight)
+	b.mu.Unlock()
 	exitCode := *ins.ExitCode
 	// 124 is also what the command itself may return (GNU timeout, or "exit 124"). It is the
 	// wrapper's timeout only once timeout_ms has passed: before that the wrapper had not killed
@@ -975,7 +972,7 @@ func (b *DockerBackend) forceRemoveWorker(ctx context.Context, tc *taskContainer
 func (b *DockerBackend) clearWorkerID(tc *taskContainers, workerID string) {
 	b.mu.Lock()
 	if cur := b.tasks[tc.taskID]; cur == tc && cur.workerID == workerID {
-		cur.workerID = ""
+		cur.workerID, cur.starting = "", nil
 	}
 	b.mu.Unlock()
 }
