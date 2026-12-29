@@ -21,6 +21,16 @@ func asmArtifactNames(t *testing.T, d *DB, runID int64) map[string]bool {
 	return out
 }
 
+// asmMarkImported gives the schedule its legacy import marker, as every schedule has once the import of #386 ran: the
+// retention then follows retention_runs alone (a pending import's selection is kept, see
+// TestASMLegacyRetentionProtectsExactlyTheSelection).
+func asmMarkImported(t *testing.T, d *DB, scheduleID int64) {
+	t.Helper()
+	if _, err := d.Exec(`INSERT INTO asm_legacy_imports (schedule_id, counts, over_cap) VALUES ($1, '{}'::jsonb, false)`, scheduleID); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func asmAddRun(t *testing.T, d *DB, scheduleID int64, status string, complete bool) *ASMRun {
 	t.Helper()
 	run, err := d.CreateASMRun(context.Background(), ASMRun{ScheduleID: scheduleID, Status: status, Complete: complete})
@@ -41,6 +51,7 @@ func TestPruneASMArtifactsDefaultsAndOtherSchedule(t *testing.T) {
 	ctx := context.Background()
 	s := asmCreate(t, d, asmTestInput("asm-prune"))
 	other := asmCreate(t, d, asmTestInput("asm-prune-other"))
+	asmMarkImported(t, d, s.ID)
 	var runs []*ASMRun
 	for range 12 {
 		runs = append(runs, asmAddRun(t, d, s.ID, ASMRunComplete, true))
@@ -83,6 +94,7 @@ func TestPruneASMArtifactsKeepsTheBaseline(t *testing.T) {
 	d := asmTestDB(t)
 	ctx := context.Background()
 	s := asmCreate(t, d, asmTestInput("asm-prune-base"))
+	asmMarkImported(t, d, s.ID)
 	baseline := asmAddRun(t, d, s.ID, ASMRunComplete, true)
 	var partials []*ASMRun
 	for range 12 {
