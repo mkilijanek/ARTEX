@@ -200,7 +200,7 @@ panel process instead of the task's container is routed, gated or refused:
 
 | Path | In `required` mode |
 |---|---|
-| `Bash`, command custom tools | run in the task's worker container; with no task context (chat, triggered runs, sub-agents) they fail, never run locally |
+| `Bash`, command custom tools | run in the task's worker container; with no task context (chat, triggered runs, sub-agents, follow-up turns of a finding retest) they fail, never run locally |
 | `WebFetch`, `http` custom tools | the task's egress policy applies to the URL, every redirect hop and every connection (pinned IP) |
 | `script` custom tools (Python) | refused: the interpreter would run on the panel |
 | stdio MCP servers, including the seeded Playwright `browser` MCP | refused: no browser tool in this mode (remote MCP transports work) |
@@ -217,6 +217,69 @@ egress proxy and the network are kept; everything else inside the worker (the
 `/tmp` tmpfs, the home directory, state a command left in the container) is
 lost, and the next command starts in a fresh worker. A pause with no command in
 flight stops the worker's processes and keeps the container.
+
+### Finding retests
+
+The turn that executes a finding retest runs `Bash` in a sandbox of its own, runner key
+`retest-<retest id>`: its own worker, egress proxy and internal network, with the egress scope
+of the task that filed the finding. It never uses the task's worker, so stopping the retest,
+or a retest command that times out (both remove the retest's worker), does not end a command
+of the task. `WebFetch` is not run in the worker: it is the panel-side fetch with that same
+task scope applied to the URL, every redirect hop and every connection.
+
+- Every `Bash` call and every `WebFetch` connection of the retest is admitted again. It is
+  refused while the task is paused, once it is being deleted or deleted, once the finding no
+  longer belongs to the task, and once the task's scope changed or cannot be resolved since
+  the retest started (start a new retest then). A finished task does not refuse a retest; a
+  paused one does until it is resumed.
+- A command already running is **not** stopped when the task is paused or deleted, or when
+  its scope changes. It runs until its own timeout (10 minutes by default, at most 60
+  minutes) or until the retest is stopped, and keeps the egress scope the retest started
+  with until then, through the retest's own proxy.
+- Residual risk: the check and a pause, delete or scope change are not serialized. A change
+  that lands after a call was admitted and before the runner starts it does not stop that
+  call. The next call is refused.
+- Cost: each admission reads the task, the finding and the task's scope from PostgreSQL. For
+  `WebFetch` this happens for every connection and every redirect hop of a retest (it does
+  not apply to task workers).
+- When the turn ends (completed, failed or stopped) new calls are refused, calls already at
+  the runner are waited for, and the retest's worker, proxy and network are removed; a
+  failed removal is tried twice more (after 2 and 5 seconds). At every server start, the
+  sandbox of every retest that is not running and still has a workspace is removed again,
+  which covers a server stop during a retest and a removal that failed at turn end. When the
+  runner cannot be reached then either, `[retest] remove sandbox retest-<id>` is logged and
+  `docker rm -f artex-worker-retest-<id> artex-egress-retest-<id>` removes them.
+- Deleting a task with its files removes the sandboxes and the workspaces
+  (`data/tasks/retest-<id>`) of its findings' retests together with the task's own
+  workspace (same staging and rollback). The delete makes one removal attempt per retest
+  sandbox, bounded by the request and 10 seconds in all, and stops at the first failure,
+  so a hung runner does not stall it. The task is still deleted; the workspaces of the
+  retests whose sandbox may remain are kept, the response reports their number in
+  `retest_workspaces_kept`, and a warning is logged with the `docker rm -f` command. The
+  sweep at the next start removes those sandboxes; it never removes a workspace. Remove a
+  workspace reported as kept by hand once its sandbox is gone: check that
+  `docker ps -a --filter name=retest-<id>` lists nothing (else run
+  `docker rm -f artex-worker-retest-<id> artex-egress-retest-<id>`), then
+  `rm -rf data/tasks/retest-<id>`. A delete with `delete_files: false` keeps all retest
+  workspaces, like the task's own.
+- v0.9.0m limitation: ARTEX never deletes retest evidence on its own. Archiving a task does
+  not take its retests' workspaces into the archive package and does not remove them. They
+  stay in `data/tasks/retest-<id>` after the archive, also after the archive is deleted or
+  restored. Workspaces kept by a task delete (above) stay too. Both are removed only by hand,
+  as above. Their sandboxes are removed at the next start. Archive, retention, recovery and
+  removal of retest workspaces are tracked in #787 (after the release).
+- Workspace: `/workspace` of the retest's `Bash` is `data/tasks/retest-<id>`. Its file tools
+  are confined to the conversation directory `data/sessions/conv-<id>`, where they start, so
+  they and `Bash` do not share files: a file written with `Write` or `Edit` is not visible to
+  `Bash`, and a file `Bash` writes under `/workspace` is not readable with `Read`. Pass data
+  between them through the conversation. The task's workspace is not reachable from a retest.
+  The `retest-<id>` directory is kept after the retest, until its task is deleted
+  with its files.
+- A finding with no task has no scope: its retest's `Bash` and `WebFetch` stay refused.
+- Follow-up messages on a finished retest conversation get no sandbox: their `Bash` is refused.
+- Tool isolation applies as to all automatic work: a retest has no initiator, so it holds
+  tools only while isolation is `enforced`, also when an administrator started it in the
+  trusted administrator LAB mode ([tool-isolation.md](tool-isolation.md#deployment-modes)).
 
 ## Egress scope
 
