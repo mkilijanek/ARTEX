@@ -238,8 +238,9 @@ outside() { [ -e "$Z/evil" ] || [ -e "$T/evil" ] || [ -e "$T/evil-abs" ]; }
 upres=$(cd "$Z" && eval "$UNPACK_SRC" && {
 	if unpack good.zip out-good 2>/dev/null && [ "$(cat out-good/summary.md)" = "# Run" ] &&
 		grep -q 'tool=asm_get_context ok' out-good/actions.log; then printf 'good=ok '; else printf 'good=BAD '; fi
-	mkdir -p out-exists && echo keep > out-exists/marker
-	if unpack good.zip out-exists 2>/dev/null || [ "$(ls -A out-exists)" != marker ] || [ "$(cat out-exists/marker)" != keep ]; then
+	# an EMPTY existing directory: os.rename would replace it silently, so only the explicit check refuses it
+	mkdir -p out-exists
+	if unpack good.zip out-exists 2>/dev/null || [ -n "$(ls -A out-exists)" ]; then
 		printf 'exists=BAD '
 	else
 		printf 'exists=ok '
@@ -258,11 +259,15 @@ if [[ "$upres" != *BAD* ]]; then ok "collector unpacks artifacts.zip with stdlib
 
 # each layer of the unpacker on its own (G2): the function with the other layers cut out must still reject what that
 # layer is for, and the mutation must really have changed the function
-layer() { # layer NAME SED_SCRIPT ZIPS...: unpack with the edited function; every ZIP must be rejected, nothing written outside
-	local name=$1 script=$2 src res=""
+layer() { # layer NAME SED_EDITS ZIPS... (SED_EDITS: one sed edit per line): unpack with the edited function; every ZIP must be rejected, nothing written outside
+	local name=$1 script=$2 src res="" e
 	shift 2
+	# every edit on its own must change the function, or the layer would not be isolated
+	mapfile -t edits <<<"$script" # one sed edit per line
+	for e in "${edits[@]}"; do
+		if [ "$(sed -E "$e" <<<"$UNPACK_SRC")" = "$UNPACK_SRC" ]; then bad "unpack layer $name" "edit '$e' did not apply"; return; fi
+	done
 	src=$(sed -E "$script" <<<"$UNPACK_SRC")
-	if [ "$src" = "$UNPACK_SRC" ]; then bad "unpack layer $name" "the mutation did not apply"; return; fi
 	res=$(cd "$Z" && eval "$src" && for b in "$@"; do
 		rm -rf "out-L-$b"
 		if unpack "$b.zip" "out-L-$b" 2>/dev/null || [ -e "out-L-$b" ] || outside; then printf '%s=BAD ' "$b"; else printf '%s=ok ' "$b"; fi
@@ -274,15 +279,15 @@ NO_NAME_CHECKS='s/if \(not n or n\.startswith/if False and (not n or n.startswit
 NO_DOTDOT='s/ or "\.\." in parts//'
 NO_RESOLVED='s/if os\.path\.commonpath\(\[root, target\]\) != root:/if False:/'
 # the allow-list alone rejects every name that is not a run file
-layer allow-list "$NO_NAME_CHECKS; $NO_RESOLVED" abs unknown dotdot dotdot_mid backslash drive link
+layer allow-list "$NO_NAME_CHECKS"$'\n'"$NO_RESOLVED" abs unknown dotdot dotdot_mid backslash drive link
 # the name checks alone reject absolute, "..", backslash, drive-letter and link members
-layer name-checks "$NO_ALLOW; $NO_RESOLVED" abs dotdot dotdot_mid backslash drive link
+layer name-checks "$NO_ALLOW"$'\n'"$NO_RESOLVED" abs dotdot dotdot_mid backslash drive link
 # without the allow-list and without the ".." check, the resolved-path check still stops ".." members
-layer resolved-path-without-dotdot "$NO_ALLOW; $NO_DOTDOT" dotdot dotdot_mid
+layer resolved-path-without-dotdot "$NO_ALLOW"$'\n'"$NO_DOTDOT" dotdot dotdot_mid
 # the resolved-path check alone (no allow-list, no name checks) stops every member that would land outside
-layer resolved-path "$NO_ALLOW; $NO_NAME_CHECKS" abs dotdot dotdot_mid
+layer resolved-path "$NO_ALLOW"$'\n'"$NO_NAME_CHECKS" abs dotdot dotdot_mid
 # control: with all three layers cut, a ".." member does escape, so the checks above can see an escape
-ctl=$(cd "$Z" && eval "$(sed -E "$NO_ALLOW; $NO_NAME_CHECKS; $NO_RESOLVED" <<<"$UNPACK_SRC")" && unpack dotdot.zip out-ctl 2>/dev/null; outside && echo escaped)
+ctl=$(cd "$Z" && eval "$(sed -E "$NO_ALLOW"$'\n'"$NO_NAME_CHECKS"$'\n'"$NO_RESOLVED" <<<"$UNPACK_SRC")" && unpack dotdot.zip out-ctl 2>/dev/null; outside && echo escaped)
 rm -rf "$Z/evil" "$Z/out-ctl"
 if [ "$ctl" = escaped ]; then ok "unpack: with every layer cut a '..' member escapes (control)"; else bad "unpack control" "no escape seen: the layer cases may not detect one"; fi
 
