@@ -534,9 +534,17 @@ notification. Details are in [../CHANGELOG.md](../CHANGELOG.md).
   - unchanged: network timeouts, document size limits, concurrency and the ASM run budget; an import stays one
     transaction, and one that overruns its deadline rolls back completely.
   The 15,500-row threshold was derived from one diagnostic (worst 16,359 ms for the largest admissible revision,
-  62,000 rows, on the shipped PostgreSQL defaults) on the assumption that cost grows linearly with rows; it **remains
-  to be confirmed by #426 measurements**. Until the capacity gate passes with the owner's sample count, this release
-  makes no capacity claim for imports of maximum size. Details: `docs/perf/api-inventory-ingest-426.md`.
+  62,000 rows, on the shipped PostgreSQL defaults) on the assumption that cost grows linearly with rows. **The
+  threshold is confirmed by owner decision after window A (2026-12-29); window B results are recorded in #426.**
+  - **Slower hardware:** the threshold was derived on the dedicated measurement host (a320/B550, NVMe, shipped
+    PostgreSQL defaults). On slower hardware (CPU or storage), an import below 15,500 mapped rows can exceed its 10 s
+    deadline.
+  - **A failed import is rolled back atomically:** an import that overruns its deadline, or fails for another reason,
+    fails as a whole and nothing of it is stored. #801's tests check this: `TestAPIInventoryIngestDeadlineOverrunLeavesNothing`
+    (`db`) and `TestASMAPIDocDiscoveryDeadlineMidTransactionLeavesNothing` (`server`, discovery path).
+  - The threshold and both deadlines are constants in v0.9.0m and cannot be configured.
+  - Capacity criterion C4 per import class, whatever the document's source (owner decision of 2026-12-29, #426): **standard** (< 15,500 mapped rows): p95 ≤ 10 s and 0 timed-out samples; **large** (≥ 15,500 mapped rows): p95 ≤ 30 s and 0 timed-out samples; both conditions must hold at 50 % **and** at 100 % occupancy. Until that gate passes with the owner's sample count, this release makes no capacity claim for
+    imports of maximum size. Details: `docs/perf/api-inventory-ingest-426.md`.
 - **Decided after v0.9.0m** (owner, 2026-12-28): optional SOCKS5 upstream for the ASM probes and task workers (#776),
   ASM `seed_ips` for owned addresses without a DNS name (#779), and isolation check C11 in an unprivileged LXD
   container (#777; its worker path fix ships separately as #782). None of them is part of this release.
