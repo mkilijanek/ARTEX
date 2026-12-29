@@ -70,8 +70,9 @@ How the scripts enforce the conditions:
 | Full windows of the schedule | `preflight-333.sh` reads the schedule (read-only, `scripts/qua/preflight_checks.py`): its time zone, and for each of the nights 29/30, 30/31 and 31.12/01.01 at least one cron slot inside that night's window, and an authorization (`roe_id`, `roe_approver`, `roe_valid_until` at or after window_end); otherwise FAIL, and nothing is changed. It prints the first slot and the run span slot → window_end, with an informational WARN under 6 h. `collect-333.sh` collects every finished run of the schedule that started inside tonight's window; `ac13.py` expects one run per cron slot inside the window (see "Expected runs" below). The night fails if a run was `stopped` (operator or shutdown) or `failed`, and cannot pass if an expected run is missing, skipped or started more than 5 min after its slot. Nobody starts or stops a run by hand. |
 | Authorised scope is active | `preflight-333.sh`: the schedule's scope must own something (`owned_cidrs`, or `owned_asns` whose prefixes each run freezes in `owned_prefixes`); otherwise FAIL "schedule has no owned active scope: port_scan/http/tls will be OUT_OF_SCOPE, AC13 cannot be evidenced". Counts only, never prefixes; a WARN if the scope owns only ASNs and the latest run froze none |
 | Isolation enforced | `preflight-333.sh`: `/api/stats` `tool_isolation.status` must be `enforced` (`degraded` fails) |
-| Backup before night 1 | `preflight-333.sh --night 1`: mandatory. FAIL if it is missing, not valid gzip, not a pg_dump or lacks the pg_dump completion line, or was not taken before the window start; WARN if more than 24 h before (a fresh copy is preferred). Its sha256 is kept |
+| Backup before night 1 | `preflight-333.sh --night 1`: mandatory. The whole archive is read once (`preflight_checks.py backup`; no reader closes a pipe early, which under `pipefail` gave exit 141 on a large dump). FAIL if it is missing, not valid gzip, truncated, not a pg_dump or lacks the pg_dump completion line, or was not taken before the window start; WARN if more than 24 h before (a fresh copy is preferred). Its sha256 is kept |
 | No configuration change between nights | `preflight-333.sh`: fingerprint of the compose files, `.env` and the artex container environment (values hashed per key) equals night 1's |
+| Retention (owner: `retention_runs=60`, `actions_log_runs=60`, before the freeze) | `preflight-333.sh`: each must be at least one night's expected runs + 2, and equal night 1's values; FAIL otherwise. A WARN if the cron fires so often that the 500-row run list could be cut before the window start by the morning. Numbers only |
 | No interruption of tasks or #426 | `preflight-333.sh` warns (never stops anything) on an active task, a queued or running run, the host being a320 or a running `c1-426-*` / `cap426-*` container |
 
 **Only field runs on the QUA host count.** CI jobs, GitHub-hosted runners, synthetic or replayed runs, local test
@@ -115,8 +116,30 @@ started at or after the slot and less than 5 min after it (and before the next s
 "INCONCLUSIVE at best": a FAIL elsewhere still makes the night FAIL. In v0.8.9m a schedule never has two active runs
 (a slot that fires while a run is active is recorded `skipped_overlap`), so if the cron fires more often than a run
 lasts, the night has skipped slots and cannot pass. The schedule keeps `actions.log` only for its last
-`actions_log_runs` runs (3 by default): with more runs than that in one night, the oldest runs lose it and checks 1
-and 2 become INCONCLUSIVE.
+`actions_log_runs` executed runs, and artifacts for its last `retention_runs` (defaults 3 and 10; db/asm_work.go
+PruneASMArtifacts): with more runs than that in one night, the oldest runs lose them and checks 1 and 2 become
+INCONCLUSIVE. The owner approved `retention_runs=60` and `actions_log_runs=60`, set before the configuration freeze;
+the preflight checks both (below).
+
+### Which night a window and a slot belong to
+
+As v0.8.9m builds them (asm/window.go `WindowAt`, asm/cron.go `LatestSlot`, server/asm_run.go `StartASMRun`):
+- A window occurrence starts on a local date at `window_start` in the schedule's zone and ends at `window_end` the
+  same day, or the next day when `window_end` ≤ `window_start` (equal times are refused).
+- A slot is a local date, hour and minute of the cron in that zone, built with Go's `time.Date`. A slot belongs to the
+  occurrence that contains its instant; a slot outside every occurrence is recorded `skipped_window`.
+- A run ends at the occurrence's end, clipped to `roe_valid_until`. The preflight FAILs a night whose authorization
+  ends before its `window_end`.
+- **Night D/D+1** (29/30, 30/31, 31.12/01.01) is the occurrence that contains the midnight between D and D+1 when the
+  window crosses midnight, so it starts on D (for example 10:00 → 05:00 is 29.12 10:00 to 30.12 05:00; 23:00 → 08:30
+  is 29.12 23:00 to 30.12 08:30). A window that does not cross midnight belongs to the night if it opens before noon
+  on D+1 (01:00 → 07:30 on 30.12), otherwise it opens on D.
+- The preflight prints each night's window, in the zone and in UTC, and its slots; pass exactly those times to the
+  collector. `ac13.py` checks that the window it is given is the schedule's occurrence on that date.
+- Daylight saving time: Europe/Warsaw has no transition between 29.12 and 01.01 (UTC+1 throughout). In general, a local
+  time in the spring gap moves forward and is no cron slot; an ambiguous autumn time is the later (standard-time)
+  instant, and the slot fires once. The preflight reproduces Go's rule; `ac13.py` uses Python's earlier instant there,
+  which only matters on an autumn transition night, not on the approved nights.
 
 ## Candidate
 
@@ -186,7 +209,7 @@ header file (`-H @file`), and the database password through the environment.
 umask 077
 N=1                                   # night number 1..3
 SID=<schedule id>
-WS="<RFC3339 start>"                  # tonight's window start and end, from the schedule (RFC3339 with offset)
+WS="<RFC3339 start>"                  # tonight's window start and end exactly as the preflight prints them (RFC3339)
 WE="<RFC3339 end>"
 read -rsp 'admin password: ' PW; echo
 TOKEN=$(curl -fsS -X POST http://127.0.0.1:8787/api/auth/login -H 'Content-Type: application/json' \
@@ -203,7 +226,7 @@ mkdir -p qua-333-state && printf 'Authorization: Bearer %s\n' "$TOKEN" > qua-333
    change.
 4. **Owner:** the scheduled run starts by itself in the window. Do not start it by hand, do not stop it, do not
    touch the stack during the night.
-5. **The morning after** (the schedule keeps `actions.log` only for its last `actions_log_runs` runs, 3 by default):
+5. **The morning after** (the schedule keeps `actions.log` only for its last `actions_log_runs` runs):
    `scripts/qua/collect-333.sh --night $N --schedule $SID --auth qua-333-state/.auth --window-start $WS --window-end $WE`.
    `$WS`/`$WE` must be exactly the night's window occurrence of the schedule, as the preflight printed it; any other
    window makes the night INCONCLUSIVE. It collects every finished run of the schedule that started in the window. If an expected run is still `queued`
@@ -220,8 +243,9 @@ the authorization) changes its `updated_at` and so its hash, and the series rest
 **Frozen.** The verdict logic (`scripts/qua/ac13.py`) was frozen on 2026-12-29, before any night was run, at the
 owner's instruction that the acceptance criteria do not change after night results are seen. The owner's variant-A
 decision (2026-12-29, before the first observation) changed it once, to judge all runs of the selected schedule in the
-window together; it was frozen again at **sha256 `9723a54aa84665e271a8c925c40ec8e8a4eef6f80e7b5e843b119f0a04b71909`**,
-which every summary prints. A later change needs a new owner decision and is never applied to a night already
+window together. One bug fix followed before any night result existed (check 3 missed the `timeout:` and
+`context already done` forms of a counters deadline, found in independent review; the fix is stricter). It is frozen at
+**sha256 `fa05d2e7241fcf0ef6407fec0efc39cb98bd3f8462ba31ca3f53480c20ade6d7`**, which every summary prints. A later change needs a new owner decision and is never applied to a night already
 evaluated. The thresholds, the overlap proof and the interrupted query are unchanged by variant A; what changed is
 which runs are judged and how the four checks combine them (below).
 
@@ -285,8 +309,12 @@ summary. Code facts are from the v0.8.9m tag `5f515ca4`.
    rate is likewise per unit of run time, summed over its runs. An `actions.log` or a start or end missing for any
    run, or no run time: INCONCLUSIVE.
 3. **Server log.** `docker compose logs --timestamps` of `artex` from the window start to 15 min after the later of
-   the window end and the last run's end. `counters: context deadline exceeded` must be **0** in the whole window; any
-   line is FAIL. The count per run (`run=<id>`) and the number of `late tool result after` lines are reported. Zero
+   the window end and the last run's end. Counters deadline errors must be **0** in the whole window; any line is
+   FAIL. v0.8.9m logs a failed counters write as `[asm] run=N counters: <error>` (server/asm_agent.go line 474; also
+   `pipeline counters`, `settle coverage counters`, `token counters`), and pgx v5 words a deadline as
+   `context deadline exceeded`, `timeout: context deadline exceeded` (hit during a lock wait or a slow query) or
+   `... context already done: ...`; all three count. Any other counters error in the window makes the check
+   INCONCLUSIVE, never PASS. The count per run (`run=<id>`) and the number of `late tool result after` lines are reported. Zero
    only counts if the retained log provably covers the whole window: its oldest line is no later than the window start
    (and the first run's start), and it was collected after the window end and the last run's end (Docker drops the
    oldest lines first, and a recreated container loses all of them). Otherwise INCONCLUSIVE.

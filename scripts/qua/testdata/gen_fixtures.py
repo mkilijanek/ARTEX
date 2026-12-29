@@ -146,6 +146,15 @@ CASES = {
     "throughput_above_just": ({"artifacts/actions.log": actions(group=4, every_s=150, groups=152)}, [], exp("PASS")),
     "deadline_error": ({"server.log": server_log([f"{z(RUN_END)} [asm] run=4242 counters: context deadline exceeded"])}, [],
                        exp("FAIL", c3="FAIL")),
+    # check 3 forms (G3): pgx v5 reports a deadline hit in a lock wait or slow query as "timeout: context deadline exceeded"
+    "deadline_error_timeout_form": ({"server.log": server_log([f"{z(RUN_END)} [asm] run=4242 counters: timeout: context deadline exceeded"])}, [],
+                                    exp("FAIL", c3="FAIL")),
+    "deadline_error_context_already_done": ({"server.log": server_log([f"{z(RUN_END)} [asm] run=4242 counters: begin: context already done: context deadline exceeded"])}, [],
+                                            exp("FAIL", c3="FAIL")),
+    "deadline_error_pipeline_counters": ({"server.log": server_log([f"{z(RUN_END)} [asm] run=4242 pipeline counters: timeout: context deadline exceeded"])}, [],
+                                         exp("FAIL", c3="FAIL")),
+    "counters_unknown_error": ({"server.log": server_log([f"{z(RUN_END)} [asm] run=4242 counters: ERROR: deadlock detected (SQLSTATE 40P01)"])}, [],
+                               exp("INCONCLUSIVE", c3="INCONCLUSIVE")),
     "log_does_not_cover_run": ({"server-log-earliest.txt": "2037-12-29T22:00:00Z\n"}, [], exp("INCONCLUSIVE", c3="INCONCLUSIVE")),
     "server_log_missing": ({}, ["server.log"], exp("INCONCLUSIVE", c3="INCONCLUSIVE")),
     "interrupted_mismatch": ({"interrupted-total.txt": "2\n"}, [], exp("FAIL", c4="FAIL")),
@@ -209,6 +218,7 @@ def run_files(rid, start, minutes, status="partial", groups=52, ends=None, hints
 
 
 H = dt.timedelta(hours=1)
+NY = dt.datetime(2037, 12, 31, 20, 0, 0, tzinfo=dt.timezone.utc)
 MULTI_CRON = "0 20,22,0 * * *"  # three slots in the window: 20:00Z, 22:00Z, 00:00Z
 
 
@@ -275,6 +285,26 @@ MULTI = {
                                            **{"meta.json": json.dumps(dict(json.loads(base()["meta.json"]), collected_runs=[5001, 5002],
                                                                            window_end="2037-12-29T23:30:00+00:00"))}),
                                       exp("INCONCLUSIVE", c1="INCONCLUSIVE", c2="INCONCLUSIVE", c3="INCONCLUSIVE", c4="INCONCLUSIVE"), {}),
+    # a window opening in the morning and ending next morning (08:00-03:00 UTC): night 29/30 is the occurrence that
+    # starts on the 29th, as asm/window.go and the preflight print it; its evening and after-midnight slots are expected
+    "window_morning_start_crosses_midnight": (dict(multi([R1, R2, R3]), **{
+        "schedule-settings.json": json.dumps(dict(SETTINGS, cron=MULTI_CRON, window_start="08:00", window_end="03:00")),
+        "meta.json": json.dumps(dict(json.loads(base()["meta.json"]), collected_runs=[5001, 5002, 5003],
+                                     window_start="2037-12-29T08:00:00Z", window_end="2037-12-30T03:00:00Z"))}), exp("PASS"), {}),
+    # the same schedule with the next day's occurrence given (the old noon rule's choice): the night's runs are not in
+    # it, its slots are missing: never PASS
+    "window_morning_start_wrong_day": (dict(multi([R1, R2, R3]), **{
+        "schedule-settings.json": json.dumps(dict(SETTINGS, cron=MULTI_CRON, window_start="08:00", window_end="03:00")),
+        "meta.json": json.dumps(dict(json.loads(base()["meta.json"]), collected_runs=[],
+                                     window_start="2037-12-30T08:00:00Z", window_end="2037-12-31T03:00:00Z"))}),
+        exp("INCONCLUSIVE", c1="INCONCLUSIVE", c2="INCONCLUSIVE", c3="INCONCLUSIVE", c4="INCONCLUSIVE"), {}),
+    # night 3 across New Year: slots on 31.12 and 01.01, a slot at 00:00Z just after midnight
+    "new_year_night_3": (dict(multi([dict(R1, start=NY), dict(R2, start=NY + 2 * H), dict(R3, start=NY + 4 * H)],
+                                    cron="0 20,22,0 * * *"), **{
+        "meta.json": json.dumps(dict(json.loads(base()["meta.json"]), night=3, collected_runs=[5001, 5002, 5003],
+                                     window_start="2037-12-31T20:00:00+00:00", window_end="2038-01-01T02:30:00+00:00",
+                                     collected_at="2038-01-01T06:00:00Z")),
+        "preflight.txt": "RESULT night 3 preflight: PASS (0 fail, 0 warn). Report: x\n"}), exp("PASS"), {}),
     # one run not finished yet: the night is NOT_RUN until collected again
     "multi_one_still_running": (multi([R1, R2, dict(R3, status="running")]),
                                 exp("NOT_RUN", c1="NOT_RUN", c2="NOT_RUN", c3="NOT_RUN", c4="NOT_RUN"), {}),

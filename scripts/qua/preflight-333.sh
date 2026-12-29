@@ -213,10 +213,9 @@ if [ "$NIGHT" = 1 ]; then
 		fail backup "no backup file given (--backup) or it is empty"
 	elif ! gzip -t "$BACKUP" 2>/dev/null; then
 		fail backup "the backup is not a valid gzip file"
-	elif ! gzip -dc "$BACKUP" 2>/dev/null | head -n 40 | grep -q 'PostgreSQL database dump'; then
-		fail backup "the backup does not start like a pg_dump"
-	elif ! gzip -dc "$BACKUP" 2>/dev/null | tail -n 20 | grep -q 'PostgreSQL database dump complete'; then
-		fail backup "the backup has no pg_dump completion line: it is truncated or failed"
+	elif ! BMSG=$(python3 -I "$HERE/preflight_checks.py" backup "$BACKUP"); then
+		# one full read of the archive, no pipe a reader can close early (gzip | head under pipefail gave 141)
+		fail backup "${BMSG#FAIL }"
 	else
 		MT=$(stat -c %Y "$BACKUP")
 		if [ -z "$WSTART" ]; then
@@ -276,6 +275,24 @@ if api "/api/asm/schedules/$SID" "$WORK/schedule.json"; then
 		*) say "INFO  $m" ;;
 		esac
 	done < <(python3 -I "$HERE/preflight_checks.py" scope "$WORK/schedule.json" "$WORK/runs.json")
+	# retention (owner, before the configuration freeze): actions_log_runs and retention_runs hold one night's expected
+	# runs plus a margin, and do not change between nights (numbers only)
+	while read -r v m; do
+		case "$v" in
+		PASS) pass retention "$m" ;;
+		FAIL) fail retention "$m" ;;
+		WARN) warn retention "$m" ;;
+		*) say "INFO  $m" ;;
+		esac
+	done < <(python3 -I "$HERE/preflight_checks.py" retention "$WORK/schedule.json" "$NIGHTS")
+	jq -r '"retention_runs=\(.retention_runs) actions_log_runs=\(.actions_log_runs)"' "$WORK/schedule.json" > "$REC/retention.txt"
+	if [ "$NIGHT" != 1 ]; then
+		if cmp -s "$REC/retention.txt" "$BASE/retention.txt"; then
+			pass retention "unchanged from night 1 ($(cat "$REC/retention.txt"))"
+		else
+			fail retention "changed since night 1 (now $(cat "$REC/retention.txt"), night 1 $(cat "$BASE/retention.txt" 2>/dev/null || echo unknown)): the series restarts"
+		fi
+	fi
 	EN=$(jq -r .enabled "$WORK/schedule.json")
 	if [ "$EN" = true ]; then pass schedule-enabled "the schedule is enabled"; else fail schedule-enabled "the schedule is disabled: the night will not run"; fi
 	RV=$(jq -r '.roe_valid_until // empty' "$WORK/schedule.json")
