@@ -250,6 +250,9 @@ func asmImportIngestBy(start time.Time, in db.APIRevisionInput, src asmSpecSourc
 	return start.Add(asmImportDeadline(in, src))
 }
 
+// asmImportNow is the clock of the import window's start (tests only replace it, to pin the deadlines at the call site).
+var asmImportNow = time.Now
+
 // asmImportBeforeIngest, when set (tests only), sees the context and the revision right before the ingest; an error
 // it returns ends the import as a store error without ingesting. Nil in production.
 var asmImportBeforeIngest func(ctx context.Context, in db.APIRevisionInput) error
@@ -271,7 +274,7 @@ func (s *Server) asmIngestSpec(ctx context.Context, scope, base *asm.Scope, doc 
 	// One window from here: normalization and mapping under asmImportTimeout (the class is not known yet), then the
 	// ingest and its COMMIT under the deadline of the mapped revision's class, from the same start (#426). A caller's
 	// earlier deadline still applies. The transaction is unchanged: one ingest, all or nothing.
-	start := time.Now()
+	start := asmImportNow()
 	nctx, ncancel := context.WithDeadline(ctx, asmImportNormalizeBy(start))
 	defer ncancel()
 	res, err := asm.NormalizeOfflineOpenAPI(nctx, doc, asm.DefaultOfflineOpenAPILimits(), mapping, asmSpecPolicy(src))

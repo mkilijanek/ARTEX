@@ -93,6 +93,49 @@ func TestASMImportWindowsFromOneStart(t *testing.T) {
 	}
 }
 
+// The call site of asmIngestSpec uses the window functions with the one start (#801 review: a mutant such as
+// asmImportIngestBy(time.Now(), ...) or a normalization under the class deadline must fail). The start is pinned with
+// asmImportNow: the ingest deadline is exactly start+class; a start more than 10 s back has already ended the
+// normalization window, so the import is rejected before any ingest, even for a large document.
+func TestASMImportWindowsAtTheCallSite(t *testing.T) {
+	f := newASMFixtureWith(t, "", nil)
+	mapping := func(name string) asm.APIOriginIdentity {
+		return asm.APIOriginIdentity{ScheduleID: f.sched.ID, Scheme: "https", Host: "www.asm-t.example", BasePath: "/" + name}
+	}
+	t.Cleanup(func() { asmImportNow = time.Now })
+	stop := errors.New("stop before the ingest")
+	for _, c := range []struct {
+		ops  int
+		want time.Duration
+	}{{499, asmImportTimeout}, {500, asmImportLargeTimeout}} {
+		start := time.Now().Add(-2 * time.Second)
+		asmImportNow = func() time.Time { return start }
+		var dl time.Time
+		asmImportBeforeIngest = func(ctx context.Context, _ db.APIRevisionInput) error {
+			dl, _ = ctx.Deadline()
+			return stop
+		}
+		_, err := f.s.asmImportOfflineOpenAPI(context.Background(), f.sched.ID, asmImportCapDoc(c.ops, 10, 0, 0), mapping("w"+asmImportLetters(c.ops)))
+		asmImportBeforeIngest = nil
+		if !errors.Is(err, stop) {
+			t.Fatalf("%d operations: %v, want the hook's stop", c.ops, err)
+		}
+		if !dl.Equal(start.Add(c.want)) {
+			t.Errorf("%d operations: ingest deadline %v after the pinned start, want exactly %v", c.ops, dl.Sub(start), c.want)
+		}
+	}
+	// The normalization window is start+10 s, not the class deadline: with the start 11 s back it has ended.
+	asmImportNow = func() time.Time { return time.Now().Add(-11 * time.Second) }
+	called := false
+	asmImportBeforeIngest = func(context.Context, db.APIRevisionInput) error { called = true; return stop }
+	_, err := f.s.asmImportOfflineOpenAPI(context.Background(), f.sched.ID, asmImportCapDoc(500, 10, 0, 0), mapping("late"))
+	asmImportBeforeIngest = nil
+	asmImportNow = time.Now
+	if called || !errors.Is(err, errASMImportRejected) {
+		t.Fatalf("normalization 11 s after the start: hook called %v, err %v; want rejected before the ingest", called, err)
+	}
+}
+
 // asmImportDeadlineSeen imports doc through the production entry point with a hook that records the ingest deadline and
 // stops before the ingest; it returns the deadline relative to the call and the rows of the mapped revision.
 func asmImportDeadlineSeen(t *testing.T, f *asmFixture, ctx context.Context, doc []byte, mapping asm.APIOriginIdentity) (lo, hi time.Time, dl time.Time, rows int) {

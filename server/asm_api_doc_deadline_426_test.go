@@ -70,38 +70,65 @@ func asmRecordIngests(t *testing.T, then func(ctx context.Context, in db.APIRevi
 	}
 }
 
-// asmAPITableCounts counts the schedule's rows in every asm_api_* table with a schedule_id column.
-func asmAPITableCounts(t *testing.T, pg *db.DB, sid int64) map[string]int {
+// asmAPITableDigests is a content digest of every asm_api_* table: md5 of its rows as text in a fixed order, so a
+// partial UPDATE is seen as well as an insert or delete. A table with a schedule_id column is read for the schedule's
+// rows; one without (a child table) is read whole (the tests of this file are the only writers while they run).
+func asmAPITableDigests(t *testing.T, pg *db.DB, sid int64) map[string]string {
 	t.Helper()
-	rows, err := pg.Query(`SELECT c.table_name FROM information_schema.columns c
-JOIN information_schema.tables t ON t.table_schema = c.table_schema AND t.table_name = c.table_name AND t.table_type = 'BASE TABLE'
-WHERE c.table_schema = current_schema() AND c.table_name LIKE 'asm\_api\_%' AND c.column_name = 'schedule_id' ORDER BY 1`)
+	rows, err := pg.Query(`SELECT t.table_name, EXISTS (SELECT 1 FROM information_schema.columns c
+WHERE c.table_schema = t.table_schema AND c.table_name = t.table_name AND c.column_name = 'schedule_id')
+FROM information_schema.tables t WHERE t.table_schema = current_schema() AND t.table_type = 'BASE TABLE'
+AND t.table_name LIKE 'asm\_api\_%' ORDER BY 1`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var tables []string
+	type tbl struct {
+		name  string
+		sched bool
+	}
+	var tables []tbl
 	for rows.Next() {
-		var n string
-		if err := rows.Scan(&n); err != nil {
+		var x tbl
+		if err := rows.Scan(&x.name, &x.sched); err != nil {
 			t.Fatal(err)
 		}
-		tables = append(tables, n)
+		tables = append(tables, x)
 	}
 	if err := rows.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if len(tables) < 8 {
+	if len(tables) < 14 {
 		t.Fatalf("found only %d asm_api_* tables", len(tables))
 	}
-	out := map[string]int{}
-	for _, tbl := range tables {
+	out := map[string]string{}
+	for _, x := range tables {
+		q := `SELECT count(*), coalesce(md5(string_agg(r::text, '|' ORDER BY r::text)), '') FROM ` + x.name + ` r`
+		args := []any{}
+		if x.sched {
+			q += ` WHERE r.schedule_id = $1`
+			args = append(args, sid)
+		}
 		var n int
-		if err := pg.QueryRow(`SELECT count(*) FROM `+tbl+` WHERE schedule_id = $1`, sid).Scan(&n); err != nil {
+		var d string
+		if err := pg.QueryRow(q, args...).Scan(&n, &d); err != nil {
 			t.Fatal(err)
 		}
-		out[tbl] = n
+		out[x.name] = fmt.Sprintf("%d:%s", n, d)
 	}
 	return out
+}
+
+// asmAPIDigestsEqual reports every table whose digest changed.
+func asmAPIDigestsEqual(t *testing.T, what string, before, after map[string]string) {
+	t.Helper()
+	for tbl, b := range before {
+		if after[tbl] != b {
+			t.Errorf("%s: %s changed (rows:md5 %s -> %s)", what, tbl, b, after[tbl])
+		}
+	}
+	if len(after) != len(before) {
+		t.Errorf("%s: %d tables before, %d after", what, len(before), len(after))
+	}
 }
 
 // asmHoldLock runs lockSQL ($1 = schedule id) in a transaction of another connection and watches pg_stat_activity
@@ -229,7 +256,7 @@ func TestASMAPIDocDiscoveryDeadlineMidTransactionLeavesNothing(t *testing.T) {
 	// Second run: five more operations (and their parameters), and other parameter types.
 	x.next()
 	x.doc.set("/openapi.json", asmDocJSON(asmDocCap(25, 1)))
-	before := asmAPITableCounts(t, pg, sid)
+	before := asmAPITableDigests(t, pg, sid)
 	seen := asmRecordIngests(t, nil)
 	_, release := asmHoldLock(t, pg, sid, `SELECT 1 FROM asm_api_parameters WHERE schedule_id = $1 FOR UPDATE`, "INSERT INTO asm_api_parameters")
 	began := time.Now()
@@ -257,9 +284,7 @@ func TestASMAPIDocDiscoveryDeadlineMidTransactionLeavesNothing(t *testing.T) {
 	if cov := x.docCov(x.run); len(cov) != len(asm.DefaultAPIDocPaths()) {
 		t.Errorf("discovery did not go on to every approved path after the failure: %v", cov)
 	}
-	if after := asmAPITableCounts(t, pg, sid); fmt.Sprint(after) != fmt.Sprint(before) {
-		t.Fatalf("partial data after the deadline:\nbefore %v\nafter  %v", before, after)
-	}
+	asmAPIDigestsEqual(t, "after the deadline", before, asmAPITableDigests(t, pg, sid))
 	// The lock is gone: the next run stores the document.
 	x.next()
 	if sum := x.discover(x.run); sum.Ingested != 1 {
@@ -287,7 +312,7 @@ func TestASMAPIDocRunStopAbortsTheIngest(t *testing.T) {
 	f.drive(func(context.Context, *db.Conversation) error { return nil })
 	f.clock.set(f.window.Add(-20 * time.Second))
 
-	before := asmAPITableCounts(t, pg, sid)
+	before := asmAPITableDigests(t, pg, sid)
 	var mu sync.Mutex
 	var runDeadline time.Time
 	var runID int64
@@ -410,9 +435,7 @@ AND wait_event_type = 'Lock' AND position('INSERT INTO asm_api_sources' in query
 	} else if c := context.Cause(ictx); !errors.Is(c, agent.AbortChatStoppedByUser) {
 		t.Errorf("the ingest context ended with %v, want the run's stop cause", c)
 	}
-	if after := asmAPITableCounts(t, pg, sid); fmt.Sprint(after) != fmt.Sprint(before) {
-		t.Fatalf("partial data after the stop:\nbefore %v\nafter  %v", before, after)
-	}
+	asmAPIDigestsEqual(t, "after the stop", before, asmAPITableDigests(t, pg, sid))
 	if run.Status != db.ASMRunPartial || run.StopReason != "stopped" {
 		t.Fatalf("run %+v, want partial stopped", run)
 	}
