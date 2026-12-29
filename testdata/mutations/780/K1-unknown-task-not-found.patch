@@ -1,0 +1,15 @@
+# run: ^TestKillAndDeleteOfAnUnknownTaskAreUnconfirmedUntilRecoverSucceeds$ ./sandbox
+# expect: FAIL
+diff --git a/sandbox/docker.go b/sandbox/docker.go
+index 8ec2a402..2e47e422 100644
+--- a/sandbox/docker.go
++++ b/sandbox/docker.go
+@@ -939,7 +939,7 @@ func (b *DockerBackend) stopKnownTask(taskID string) (*taskContainers, error) {
+ 		tc.stops++
+ 		return tc, nil
+ 	}
+-	if b.recoveryIncomplete {
++	if false { // MUTATION: an incomplete recovery is ignored
+ 		return nil, fmt.Errorf("%w (task %s)", errRecoveryIncomplete, taskID)
+ 	}
+ 	return nil, fmt.Errorf("%w: task %s", ErrNotFound, taskID)
