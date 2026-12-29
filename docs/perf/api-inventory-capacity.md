@@ -248,7 +248,8 @@ Peak RSS is reached with the first 2000x10 revisions and does not grow with occu
 
 The targets in #314 are the per-import ceilings (2,000 operations / 20,000 parameter entries), list pages of 100/200 rows,
 and the **10 s import deadline** (proposed when this was measured; now `asmImportTimeout` of the offline import,
-`server/asm_api_import.go`). Against those targets:
+`server/asm_api_import.go`; since #426 variant (a) an import of at least 15,500 rows gets 30 s, see
+`api-inventory-ingest-426.md`). Against those targets:
 
 1. **Yes, in the tail: a max-size revision against the 10 s import deadline.**
    - Storing one revision at the per-import ceiling (2,000 x 10) takes p50 4.8 / 6.5 / 8.3 s at 10 / 50 / 100 % occupancy.

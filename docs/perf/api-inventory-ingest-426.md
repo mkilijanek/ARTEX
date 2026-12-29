@@ -1,5 +1,29 @@
 # Maximum-size import ingest against the 10 s import deadline (#426): re-measurement
 
+> **Update: owner decision, variant (a) (2026-12-29).** A large import gets **30 s**
+> (`asmImportLargeTimeout`), every other import keeps **10 s** (`asmImportTimeout`), both counted from the start of the
+> normalization (`asmIngestSpec`, `server/asm_api_import.go`). The rule applies to every caller of `asmIngestSpec`:
+> the offline import and the OpenAPI documents fetched by discovery.
+>
+> - **Class:** an import is large when its mapped revision has at least `asmImportLargeRows` = **15,500 rows**
+>   (`asmImportRows`: operations + parameters + operation and parameter claims + declared responses). It is a constant,
+>   not configurable, computed before any database access from the document alone.
+> - **Threshold derivation:** C1's diagnostic on 4dfe3405 (baseline B1, shipped PostgreSQL defaults, retention steady
+>   state, 100 % occupancy, #426 comment 8171112640) measured the largest admissible revision, 62,000 rows, at worst
+>   16,359 ms (n=100), i.e. 0.264 ms a row. At that rate the 10 s class stays at half its deadline up to 18,950 rows. The
+>   threshold is a quarter of the largest revision (15,500 rows, predicted worst 4.1 s). It assumes cost linear in rows.
+> - **Unchanged:** one transaction, all or nothing; no fsync / `synchronous_commit` change; no migration. An ingest that
+>   overruns its deadline rolls back fully (`TestAPIInventoryIngestDeadlineOverrunLeavesNothing`).
+> - **Gate:** `TestOfflineImportCapacityMaxSize` (ARTEX_API_CAPACITY=1) measures the largest import of each class
+>   (2,000 and 499 operations x 10 parameters) through `asmImportOfflineOpenAPI` and the phase-by-phase path with the
+>   class deadlines, after filling the probe sources to retention steady state (`ARTEX_API_CAPACITY_RETENTION`,
+>   default on). Verdict per level (50 / 100 %) and set: PASS = p95 <= the class deadline and zero timeouts. The sample
+>   count is `ARTEX_API_CAPACITY_REOBS` (default 20); the owner's final acceptance needs >= 300 worst-case samples.
+> - **Post-release** (not in 0.9.0): retention prune outside the import transaction, skipping unchanged imports, fewer
+>   FK checks, fewer indexes on the write path, `fillfactor` (migration).
+>
+> The measurements below predate the fixes C1 measured and are kept as history.
+
 Scope: where the time of a maximum-size ingest (2,000 operations x 10 parameters) goes, at 50 % and 100 % of the
 schedule limits, and whether batched writes would bring a maximum-size offline import under `asmImportTimeout` (10 s).
 Measurements only. **No production code was changed.** Follows `api-inventory-capacity.md` (#424) and #425 (index 5018).

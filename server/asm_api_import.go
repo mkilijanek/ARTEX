@@ -88,8 +88,20 @@ import (
 
 const (
 	asmImportPolicyRevision = "asm-offline-openapi-import-v1"
-	// asmImportTimeout is the #314 initial import deadline (normalization and ingest).
+	// asmImportTimeout is the #314 import deadline (normalization and ingest) of every import that is not large
+	// (asmImportDeadline). Normalization and mapping always run under it: the class is known only after mapping.
 	asmImportTimeout = 10 * time.Second
+	// asmImportLargeTimeout is the deadline of a large import (#426 variant (a), owner decision 2026-12-29), counted from
+	// the same start as asmImportTimeout: normalization, mapping, ingest and COMMIT together.
+	asmImportLargeTimeout = 30 * time.Second
+	// asmImportLargeRows is the size (asmImportRows) from which an import is large. Derivation (#426): the worst
+	// in-window sample measured is 16,359 ms for the largest revision the limits admit, 62,000 rows (2,000 operations,
+	// 20,000 parameters, 40,000 claims), re-observed at retention steady state on the shipped PostgreSQL defaults (C1,
+	// #426 comment 8171112640, SHA 4dfe3405, baseline B1, 100 % occupancy), i.e. 0.264 ms a row. The 10 s class must stay
+	// at or below half its deadline at that worst rate, 18,950 rows; the threshold is a quarter of the largest
+	// revision, 15,500 rows (predicted worst 4.1 s), below that. This assumes the cost grows linearly with the rows; the
+	// capacity gate (asm_api_import_capacity_test.go) measures the largest import of each class against its deadline.
+	asmImportLargeRows = 15500
 	// asmImportClaimConfidence is the confidence (issue 323, D3) of a documented claim: the claim restates exactly what the
 	// approved document declares for a node the normalizer read completely. It says nothing about the live API; that is
 	// the fact "documented", not the confidence.
@@ -197,6 +209,36 @@ func asmSpecPolicy(src asmSpecSource) asm.OfflineOpenAPIPolicy {
 // asmImportPolicy is the normalizer policy of the offline import.
 func asmImportPolicy() asm.OfflineOpenAPIPolicy { return asmSpecPolicy(asmImportSource) }
 
+// asmImportRows is the size of a mapped revision that decides its deadline class: the rows IngestAPIRevision writes for
+// it, i.e. its operations, parameters, parameter and operation claims, and declared responses. It is computed from the
+// mapped revision, before any database access, and depends only on the document (never on what is stored).
+func asmImportRows(in db.APIRevisionInput) int {
+	n := len(in.Operations) + len(in.Parameters)
+	for _, op := range in.Operations {
+		n += len(op.Claims)
+		if op.Responses != nil {
+			n += len(op.Responses.Declarations)
+		}
+	}
+	for _, p := range in.Parameters {
+		n += len(p.Claims)
+	}
+	return n
+}
+
+// asmImportDeadline is the deadline of an import of the mapped revision in, counted from the start of its normalization:
+// asmImportLargeTimeout for a large import (asmImportRows at least asmImportLargeRows), asmImportTimeout otherwise.
+func asmImportDeadline(in db.APIRevisionInput) time.Duration {
+	if asmImportRows(in) >= asmImportLargeRows {
+		return asmImportLargeTimeout
+	}
+	return asmImportTimeout
+}
+
+// asmImportBeforeIngest, when set (tests only), sees the context and the revision right before the ingest; an error
+// it returns ends the import as a store error without ingesting. Nil in production.
+var asmImportBeforeIngest func(ctx context.Context, in db.APIRevisionInput) error
+
 // asmIngestSpec normalizes doc under the default limits, checks the mapped origin against scope offline (the scope the
 // caller authorized the origin under: the schedule's for the import, the run's for discovery), keys the revision by the
 // schedule's scope base, maps
@@ -211,9 +253,13 @@ func (s *Server) asmIngestSpec(ctx context.Context, scope, base *asm.Scope, doc 
 	if err != nil {
 		return "", false, errASMImportSchedule
 	}
-	ctx, cancel := context.WithTimeout(ctx, asmImportTimeout)
-	defer cancel()
-	res, err := asm.NormalizeOfflineOpenAPI(ctx, doc, asm.DefaultOfflineOpenAPILimits(), mapping, asmSpecPolicy(src))
+	// One window from here: normalization and mapping under asmImportTimeout (the class is not known yet), then the
+	// ingest and its COMMIT under the deadline of the mapped revision's class, from the same start (#426). A caller's
+	// earlier deadline still applies. The transaction is unchanged: one ingest, all or nothing.
+	start := time.Now()
+	nctx, ncancel := context.WithDeadline(ctx, start.Add(asmImportTimeout))
+	defer ncancel()
+	res, err := asm.NormalizeOfflineOpenAPI(nctx, doc, asm.DefaultOfflineOpenAPILimits(), mapping, asmSpecPolicy(src))
 	if err != nil {
 		return "", false, errASMImportRejected
 	}
@@ -221,7 +267,14 @@ func (s *Server) asmIngestSpec(ctx context.Context, scope, base *asm.Scope, doc 
 	if err != nil {
 		return "", false, errASMImportRejected
 	}
-	out, err := s.m.pg.IngestAPIRevision(ctx, in)
+	ictx, icancel := context.WithDeadline(ctx, start.Add(asmImportDeadline(in)))
+	defer icancel()
+	if hook := asmImportBeforeIngest; hook != nil {
+		if err := hook(ictx, in); err != nil {
+			return "", false, fmt.Errorf("%w: %w", errASMImportStore, err)
+		}
+	}
+	out, err := s.m.pg.IngestAPIRevision(ictx, in)
 	if err != nil {
 		return "", false, fmt.Errorf("%w: %w", errASMImportStore, asmImportStoreCause(err))
 	}

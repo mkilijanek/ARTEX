@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,28 +17,40 @@ import (
 	"github.com/mkilijanek/artex/db"
 )
 
-// Issue #426: the end-to-end cost of a maximum-size offline OpenAPI import, at 50 % and 100 % of the schedule's
-// operation limit. A measurement, not a correctness test: it runs only with ARTEX_API_CAPACITY=1 (a skip is not a pass)
-// and asserts only that the fixture is admissible and that the expected imports succeed or time out. Results go to
-// ARTEX_API_CAPACITY_IMPORT_OUT (default api-import-capacity.json).
+// Issue #426: the capacity gate of the offline OpenAPI import, at 50 % and 100 % of the schedule's operation limit, through
+// the production path with the deadlines of variant (a) (asmImportDeadline: 30 s for a large import, 10 s otherwise). It
+// runs only with ARTEX_API_CAPACITY=1 (a skip is not a pass). Results go to ARTEX_API_CAPACITY_IMPORT_OUT (default
+// api-import-capacity.json).
 //
-// The document is the largest the default limits admit with ten parameters per operation: 2,000 GET operations, each
-// with ten $ref'd required query parameters (20,000 parameters, 40,000 claims, the repository's claim limit). Inline
-// parameters would not fit the 50,000-node JSON limit. Variant bits choose string or integer per parameter, so documents
-// with the same members and other claims have other revision ids.
+// Two shapes, each the largest of its deadline class, with ten $ref'd required query parameters per GET operation (31 rows
+// an operation): "large", 2,000 operations (20,000 parameters, 40,000 claims: the largest the default limits admit; inline
+// parameters would not fit the 50,000-node JSON limit), and "normal", 499 operations (15,469 rows, just under
+// asmImportLargeRows). Each parameter's type is chosen by a base-4 digit of the variant (string, integer, number,
+// boolean), so documents with the same members and other claims have other revision ids; every measured document is
+// checked to be new for its source before it is timed (a replay would be a fast, meaningless sample).
 //
-// Phases are timed separately on the same document (normalization, mapping, then the ingest under what is left of the
-// 10 s deadline, exactly as asmImportOfflineOpenAPI does), and the real entry point is timed end to end on every sample.
-// A sample over the deadline is counted as a timeout, never discarded.
+// Verdict per level, shape and set (the owner's #426 criteria): p95 at or below the class deadline and zero timeouts, end
+// to end and in the phase runs, and no other error. A failing set fails the test. A sample over its deadline is counted,
+// never discarded; timeouts are counted against every sample of the set.
+//
+// Environment:
+//   - ARTEX_API_CAPACITY_REOBS: re-observation samples per level and shape (default 20; each is one phase run and one end
+//     to end run). The ≥300 worst-case measurement of the owner's decision sets it.
+//   - ARTEX_API_CAPACITY_RETENTION: 1 (default) fills every probe source to db.APIRetainRevisions revisions before its
+//     re-observations, so each measured re-import also prunes the oldest revision inside its transaction (retention steady
+//     state, #426 comment 8171112640). The fill is setup, untimed: about 100 large and 100 normal stores per run. 0 skips
+//     it; the JSON then says the samples are not at steady state.
+//   - ARTEX_API_CAPACITY_LEVEL: measure one level only (the fill still runs).
+
+// asmImportCapTypes are the parameter types of the documents; parameter j takes the j-th base-4 digit of the variant
+// (variants 0 and 1 are the documents of the earlier measurements).
+var asmImportCapTypes = [4]string{"string", "integer", "number", "boolean"}
 
 func asmImportCapDoc(nOps, nParams, opFrom, variant int) []byte {
 	var b strings.Builder
 	b.WriteString(`{"openapi":"3.1.0","info":{"title":"t","version":"1"},"components":{"parameters":{`)
-	for j := 0; j < nParams; j++ {
-		typ := "string"
-		if variant>>j&1 == 1 {
-			typ = "integer"
-		}
+	for j, v := 0, variant; j < nParams; j, v = j+1, v/4 {
+		typ := asmImportCapTypes[v%4]
 		if j > 0 {
 			b.WriteString(",")
 		}
@@ -91,16 +104,50 @@ type asmImportCapPhases struct {
 	normalize, mapping, ingest, phasesTotal, endToEnd asmImportCapDur
 	timeouts, phaseTimeouts                           int
 	errs                                              []string
+	limit                                             time.Duration // the class deadline of the set's documents
+}
+
+// verdict is the owner's #426 criterion for one set: p95 at or below the deadline and zero timeouts, end to end and in
+// the phase runs (when the set has them), and no other error.
+func (p *asmImportCapPhases) verdict() (string, []string) {
+	var why []string
+	lim := float64(p.limit.Milliseconds())
+	if p.limit <= 0 {
+		why = append(why, "no deadline recorded")
+	}
+	if len(p.endToEnd) == 0 {
+		why = append(why, "no end-to-end sample")
+	}
+	if v := p.endToEnd.ms(95); v > lim {
+		why = append(why, fmt.Sprintf("end-to-end p95 %.0f ms > %.0f ms", v, lim))
+	}
+	if v := p.phasesTotal.ms(95); len(p.phasesTotal) > 0 && v > lim {
+		why = append(why, fmt.Sprintf("phase-run p95 %.0f ms > %.0f ms", v, lim))
+	}
+	if p.timeouts > 0 || p.phaseTimeouts > 0 {
+		why = append(why, fmt.Sprintf("timeouts: %d/%d end to end, %d/%d phase runs", p.timeouts, len(p.endToEnd), p.phaseTimeouts, len(p.phasesTotal)))
+	}
+	if len(p.errs) > 0 {
+		why = append(why, fmt.Sprintf("%d other errors", len(p.errs)))
+	}
+	if len(why) > 0 {
+		return "FAIL", why
+	}
+	return "PASS", nil
 }
 
 func (p *asmImportCapPhases) summary() map[string]any {
+	v, why := p.verdict()
 	return map[string]any{"normalize": p.normalize.summary(), "mapping": p.mapping.summary(), "ingest": p.ingest.summary(),
 		"normalize_map_ingest_sum": p.phasesTotal.summary(), "end_to_end_asmImportOfflineOpenAPI": p.endToEnd.summary(),
 		"end_to_end_timeouts": p.timeouts, "end_to_end_timeout_rate": float64(p.timeouts) / float64(max(1, len(p.endToEnd))),
-		"phase_run_timeouts": p.phaseTimeouts, "other_errors": p.errs}
+		"phase_run_timeouts": p.phaseTimeouts, "other_errors": p.errs, "deadline_ms": p.limit.Milliseconds(),
+		"verdict": v, "verdict_reasons": why}
 }
 
-// asmImportCapPhaseRun times one document: phase by phase: the steps of asmImportOfflineOpenAPI under one 10 s deadline, committed.
+// asmImportCapPhaseRun times one document phase by phase: the steps of asmImportOfflineOpenAPI (asmIngestSpec) under its
+// deadlines, committed: normalization under asmImportTimeout, then the ingest under the class deadline of the mapped
+// revision (asmImportDeadline), both from the same start.
 // It stores the revision, so an end-to-end run of the same document would be a replay; the caller passes another
 // document (or origin) to asmImportCapEndToEnd.
 func asmImportCapPhaseRun(t *testing.T, f *asmFixture, doc []byte, mapping asm.APIOriginIdentity, ph *asmImportCapPhases) (db.APIRevisionInput, bool) {
@@ -118,9 +165,9 @@ func asmImportCapPhaseRun(t *testing.T, f *asmFixture, doc []byte, mapping asm.A
 		t.Fatal(err)
 	}
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), asmImportTimeout)
-	defer cancel()
-	res, err := asm.NormalizeOfflineOpenAPI(ctx, doc, asm.DefaultOfflineOpenAPILimits(), mapping,
+	nctx, ncancel := context.WithDeadline(context.Background(), start.Add(asmImportTimeout))
+	defer ncancel()
+	res, err := asm.NormalizeOfflineOpenAPI(nctx, doc, asm.DefaultOfflineOpenAPILimits(), mapping,
 		asmImportPolicy())
 	t1 := time.Now()
 	if err != nil {
@@ -131,6 +178,11 @@ func asmImportCapPhaseRun(t *testing.T, f *asmFixture, doc []byte, mapping asm.A
 	if err != nil {
 		t.Fatalf("mapping: %v", err)
 	}
+	if lim := asmImportDeadline(in); ph.limit != lim {
+		t.Fatalf("the document's deadline class is %v, the set's %v", lim, ph.limit)
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), start.Add(ph.limit))
+	defer cancel()
 	_, err = f.s.m.pg.IngestAPIRevision(ctx, in)
 	t3 := time.Now()
 	ph.normalize = append(ph.normalize, t1.Sub(start))
@@ -193,13 +245,25 @@ func TestOfflineImportCapacityMaxSize(t *testing.T) {
 	if out == "" {
 		out = "api-import-capacity.json"
 	}
-	const ops, params = 2000, 10
+	reobsN := 20
+	if v := os.Getenv("ARTEX_API_CAPACITY_REOBS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			t.Fatalf("ARTEX_API_CAPACITY_REOBS=%q is not a positive number", v)
+		}
+		reobsN = n
+	}
+	steady := os.Getenv("ARTEX_API_CAPACITY_RETENTION") != "0"
+	const ops, smallOps, params = 2000, 499, 10
 	f := newASMFixtureWith(t, "", nil)
 	pg, sid := f.s.m.pg, f.sched.ID
 	mapping := func(name string) asm.APIOriginIdentity {
 		return asm.APIOriginIdentity{ScheduleID: sid, Scheme: "https", Host: "www.asm-t.example", BasePath: "/" + name}
 	}
-	results := map[string]any{"load_start": asmImportCapLoad(), "deadline_ms": asmImportTimeout.Milliseconds()}
+	results := map[string]any{"load_start": asmImportCapLoad(),
+		"deadlines": map[string]any{"normal_ms": asmImportTimeout.Milliseconds(), "large_ms": asmImportLargeTimeout.Milliseconds(),
+			"large_rows_threshold": asmImportLargeRows},
+		"reobservation_samples": reobsN, "retention_steady_state": steady, "retain_revisions": db.APIRetainRevisions}
 	write := func() {
 		b, err := json.MarshalIndent(results, "", "  ")
 		if err != nil {
@@ -211,26 +275,38 @@ func TestOfflineImportCapacityMaxSize(t *testing.T) {
 	}
 	defer write()
 
-	// Admissibility of the maximum document, and normalization plus mapping alone (no database).
-	doc := asmImportCapDoc(ops, params, 0, 0)
-	res, err := asm.NormalizeOfflineOpenAPI(context.Background(), doc, asm.DefaultOfflineOpenAPILimits(), mapping("probe"),
-		asmImportPolicy())
-	if err != nil {
-		t.Fatalf("the maximum document is not admissible: %v", err)
+	// Admissibility and class of both shapes, and normalization plus mapping alone (no database).
+	shapeOf := func(n int) (db.APIRevisionInput, map[string]any) {
+		doc := asmImportCapDoc(n, params, 0, 0)
+		res, err := asm.NormalizeOfflineOpenAPI(context.Background(), doc, asm.DefaultOfflineOpenAPILimits(), mapping("probe"),
+			asmImportPolicy())
+		if err != nil {
+			t.Fatalf("the %d-operation document is not admissible: %v", n, err)
+		}
+		in, err := asmImportRevision(res, mapping("probe"), "scope", time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		claims := 0
+		for _, p := range in.Parameters {
+			claims += len(p.Claims)
+		}
+		if len(in.Operations) != n || len(in.Parameters) != n*params || claims != 2*n*params {
+			t.Fatalf("document maps to %d operations, %d parameters, %d claims", len(in.Operations), len(in.Parameters), claims)
+		}
+		return in, map[string]any{"bytes": len(doc), "operations": len(in.Operations), "parameters": len(in.Parameters), "claims": claims,
+			"rows": asmImportRows(in), "deadline_ms": asmImportDeadline(in).Milliseconds()}
 	}
-	in, err := asmImportRevision(res, mapping("probe"), "scope", time.Now())
-	if err != nil {
-		t.Fatal(err)
+	largeIn, largeShape := shapeOf(ops)
+	smallIn, smallShape := shapeOf(smallOps)
+	largeLim, smallLim := asmImportDeadline(largeIn), asmImportDeadline(smallIn)
+	if largeLim != asmImportLargeTimeout || smallLim != asmImportTimeout {
+		t.Fatalf("classes: %d operations -> %v, %d operations -> %v; want the large and the normal deadline", ops, largeLim, smallOps, smallLim)
 	}
-	claims := 0
-	for _, p := range in.Parameters {
-		claims += len(p.Claims)
-	}
-	if len(in.Operations) != ops || len(in.Parameters) != ops*params || claims != 2*ops*params {
-		t.Fatalf("document maps to %d operations, %d parameters, %d claims", len(in.Operations), len(in.Parameters), claims)
-	}
-	results["document"] = map[string]any{"bytes": len(doc), "operations": len(in.Operations), "parameters": len(in.Parameters), "claims": claims}
+	results["document"] = largeShape
+	results["document_normal"] = smallShape
 	var norm, mp asmImportCapDur
+	doc := asmImportCapDoc(ops, params, 0, 0)
 	for i := 0; i < 20; i++ {
 		s := time.Now()
 		r, err := asm.NormalizeOfflineOpenAPI(context.Background(), doc, asm.DefaultOfflineOpenAPILimits(), mapping("probe"),
@@ -263,9 +339,8 @@ func TestOfflineImportCapacityMaxSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// store imports a document without the deadline (setup, not measured), with the schedule's scope revision, so it is
-	// the revision the entry point would store.
-	store := func(doc []byte, m asm.APIOriginIdentity) {
+	// revisionOf maps a document as the entry point would (the schedule's scope revision).
+	revisionOf := func(doc []byte, m asm.APIOriginIdentity) db.APIRevisionInput {
 		r, err := asm.NormalizeOfflineOpenAPI(context.Background(), doc, asm.DefaultOfflineOpenAPILimits(), m,
 			asmImportPolicy())
 		if err != nil {
@@ -275,9 +350,50 @@ func TestOfflineImportCapacityMaxSize(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := pg.IngestAPIRevision(context.Background(), in); err != nil {
+		return in
+	}
+	// store imports a document without the deadline (setup, not measured), with the schedule's scope revision, so it is
+	// the revision the entry point would store.
+	store := func(doc []byte, m asm.APIOriginIdentity) {
+		if _, err := pg.IngestAPIRevision(context.Background(), revisionOf(doc, m)); err != nil {
 			t.Fatalf("store: %v", err)
 		}
+	}
+	// fresh returns the next probe document of n operations (a new variant) after checking that its revision is new for
+	// the source and has the shape's rows: a measured re-observation is never a replay.
+	variant := 1
+	fresh := func(n int, m asm.APIOriginIdentity) []byte {
+		t.Helper()
+		variant++
+		doc := asmImportCapDoc(n, params, 0, variant)
+		in := revisionOf(doc, m)
+		if asmImportRows(in) != 31*n {
+			t.Fatalf("variant %d of %d operations maps to %d rows, want %d", variant, n, asmImportRows(in), 31*n)
+		}
+		var k int
+		if err := pg.QueryRow(`SELECT count(*) FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2 AND revision_id = $3`,
+			sid, in.SourceID, in.RevisionID).Scan(&k); err != nil {
+			t.Fatal(err)
+		}
+		if k != 0 {
+			t.Fatalf("variant %d of %d operations is already stored for its source: it would be a replay", variant, n)
+		}
+		return doc
+	}
+	revisions := func(m asm.APIOriginIdentity) int {
+		in := revisionOf(asmImportCapDoc(1, params, 0, 0), m)
+		var k int
+		if err := pg.QueryRow(`SELECT count(*) FROM asm_api_source_revisions WHERE schedule_id = $1 AND source_id = $2`, sid, in.SourceID).Scan(&k); err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	// toSteady fills the source of m to db.APIRetainRevisions revisions (setup), so the next import prunes.
+	toSteady := func(n int, m asm.APIOriginIdentity) int {
+		for steady && revisions(m) < db.APIRetainRevisions {
+			store(fresh(n, m), m)
+		}
+		return revisions(m)
 	}
 	fillTo := func(target int) {
 		for filled < target {
@@ -291,8 +407,21 @@ func TestOfflineImportCapacityMaxSize(t *testing.T) {
 			fills++
 		}
 	}
+	// reobserve measures n re-observations of the source of m: per sample a phase run and an end-to-end run, each a new
+	// revision against its predecessor.
+	reobserve := func(nOps int, m asm.APIOriginIdentity, lim time.Duration) (*asmImportCapPhases, []byte) {
+		ph := &asmImportCapPhases{limit: lim}
+		var last []byte
+		for k := 0; k < reobsN; k++ {
+			asmImportCapPhaseRun(t, f, fresh(nOps, m), m, ph)
+			last = fresh(nOps, m)
+			asmImportCapEndToEnd(t, f, last, m, ph)
+		}
+		return ph, last
+	}
 	onlyLevel := os.Getenv("ARTEX_API_CAPACITY_LEVEL") // measure one level only (the fill still runs)
 	var levels []map[string]any
+	verdicts := map[string]string{}
 	for _, pct := range []int{50, 100} {
 		target := 50000 * pct / 100
 		lv := map[string]any{"level_pct": pct, "load_before": asmImportCapLoad()}
@@ -304,7 +433,9 @@ func TestOfflineImportCapacityMaxSize(t *testing.T) {
 			break // nothing left to measure: do not fill a level that is not measured
 		}
 		if pct == 50 {
-			// The probe origin's first document counts towards the occupancy.
+			// The probe origins' first documents count towards the occupancy.
+			store(asmImportCapDoc(smallOps, params, 0, 1), mapping("probe10"))
+			filled += smallOps
 			fillTo(firstAt - ops)
 			store(asmImportCapDoc(ops, params, 0, 1), mapping("probe"))
 			filled += ops
@@ -315,9 +446,9 @@ func TestOfflineImportCapacityMaxSize(t *testing.T) {
 			fillTo(target)
 			continue
 		}
-		// First insert: a new origin per sample, deleted again afterwards. The phase run and the end-to-end run use two
-		// origins, so both are first inserts.
-		first := &asmImportCapPhases{}
+		// First insert (large): a new origin per sample, deleted again afterwards. The phase run and the end-to-end run
+		// use two origins, so both are first inserts.
+		first := &asmImportCapPhases{limit: largeLim}
 		for k := 0; k < 10; k++ {
 			ma, mb := mapping(fmt.Sprintf("new%sa", asmImportLetters(pct*100+k))), mapping(fmt.Sprintf("new%sb", asmImportLetters(pct*100+k)))
 			asmImportCapPhaseRun(t, f, asmImportCapDoc(ops, params, 0, 0), ma, first)
@@ -328,21 +459,16 @@ func TestOfflineImportCapacityMaxSize(t *testing.T) {
 		lv["first_insert"] = first.summary()
 		lv["first_insert_occupancy_operations"] = firstAt
 		fillTo(target)
-		// Re-observation: a new document of the probe origin with the same members (other claim values): the phase run
-		// takes variant 2k, the end-to-end run variant 2k+1, each a new revision against its predecessor.
-		reobs := &asmImportCapPhases{}
-		var lastDoc []byte
-		for k := 0; k < 20; k++ {
-			v := 2 + pct*64 + 2*k
-			asmImportCapPhaseRun(t, f, asmImportCapDoc(ops, params, 0, v), mapping("probe"), reobs)
-			lastDoc = asmImportCapDoc(ops, params, 0, v+1)
-			asmImportCapEndToEnd(t, f, lastDoc, mapping("probe"), reobs)
-		}
+		// Re-observation of both shapes, after their sources reached retention steady state (unless disabled).
+		lv["revisions_before_reobservation"] = map[string]int{"large": toSteady(ops, mapping("probe")), "normal": toSteady(smallOps, mapping("probe10"))}
+		reobs, lastDoc := reobserve(ops, mapping("probe"), largeLim)
 		lv["reobservation"] = reobs.summary()
-		// Exact replay of the last document, end to end. The last sample may have timed out, so it is stored first
+		reobsSmall, _ := reobserve(smallOps, mapping("probe10"), smallLim)
+		lv["reobservation_normal"] = reobsSmall.summary()
+		// Exact replay of the last large document, end to end. The last sample may have timed out, so it is stored first
 		// without the deadline (a no-op when it is already stored).
 		store(lastDoc, mapping("probe"))
-		replay := &asmImportCapPhases{}
+		replay := &asmImportCapPhases{limit: largeLim}
 		for k := 0; k < 20; k++ {
 			asmImportCapEndToEnd(t, f, lastDoc, mapping("probe"), replay)
 		}
@@ -351,9 +477,21 @@ func TestOfflineImportCapacityMaxSize(t *testing.T) {
 		lv["load_after"] = asmImportCapLoad()
 		levels = append(levels, lv)
 		results["levels"] = levels
+		for name, set := range map[string]*asmImportCapPhases{"first_insert": first, "reobservation": reobs, "reobservation_normal": reobsSmall, "replay": replay} {
+			v, why := set.verdict()
+			verdicts[fmt.Sprintf("%d%%/%s", pct, name)] = v
+			if v != "PASS" {
+				t.Errorf("%d%% %s (deadline %v): FAIL: %s", pct, name, set.limit, strings.Join(why, "; "))
+			}
+		}
+		results["verdicts"] = verdicts
 		write()
-		t.Logf("%d%%: first e2e p50/p95 %.0f/%.0f ms (%d timeouts), re-observation e2e p50/p95 %.0f/%.0f ms (%d timeouts), replay p50 %.0f ms",
-			pct, first.endToEnd.ms(50), first.endToEnd.ms(95), first.timeouts, reobs.endToEnd.ms(50), reobs.endToEnd.ms(95), reobs.timeouts, replay.endToEnd.ms(50))
+		t.Logf("%d%%: first e2e p50/p95 %.0f/%.0f ms (%d timeouts), re-observation e2e p50/p95 %.0f/%.0f ms (%d timeouts), normal-class re-observation e2e p50/p95 %.0f/%.0f ms (%d timeouts), replay p50 %.0f ms",
+			pct, first.endToEnd.ms(50), first.endToEnd.ms(95), first.timeouts, reobs.endToEnd.ms(50), reobs.endToEnd.ms(95), reobs.timeouts,
+			reobsSmall.endToEnd.ms(50), reobsSmall.endToEnd.ms(95), reobsSmall.timeouts, replay.endToEnd.ms(50))
+	}
+	if !steady {
+		results["note"] = "ARTEX_API_CAPACITY_RETENTION=0: the re-observations are not at retention steady state"
 	}
 	results["fill"] = fillDur.summary()
 	results["load_end"] = asmImportCapLoad()
