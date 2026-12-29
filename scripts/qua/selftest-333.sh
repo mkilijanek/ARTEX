@@ -108,12 +108,14 @@ curl() {
 	*'/runs?limit=500') cat "$C/src/runs.json" ;;
 	*/api/asm/schedules/7) [ "$BROKEN" != 1 ] && cat "$C/schedule.json" ;;
 	*/artifacts.zip)
-		if [ "$BROKEN" = 0 ]; then
+		if [ "$BROKEN" = 0 ] || [ "$BROKEN" = 3 ]; then
 			python3 -I -c 'import os, sys, zipfile
-src, out = sys.argv[1], sys.argv[2]
+src, out, evil = sys.argv[1], sys.argv[2], sys.argv[3] == "3"
 with zipfile.ZipFile(out, "w") as z:
     for n in sorted(os.listdir(src)):
-        z.write(os.path.join(src, n), n)' "$C/src/runs/4242/artifacts" "$out"
+        z.write(os.path.join(src, n), n)
+    if evil:
+        z.writestr("../evil-e2e", "x")' "$C/src/runs/4242/artifacts" "$out" "$BROKEN"
 		else
 			echo partial > "$out"
 			return 18 # a partial transfer
@@ -147,7 +149,7 @@ docker() {
 }
 export -f curl docker
 export C
-collect() { # collect BROKEN(0 nothing, 1 docker, schedule, artifacts; 2 artifacts only) WINDOW_START STATE_DIR
+collect() { # collect BROKEN(0 nothing, 1 docker, schedule, artifacts; 2 artifacts only; 3 an unsafe archive) WINDOW_START STATE_DIR
 	(cd "$C/deploy" && BROKEN=$1 bash "$HERE/collect-333.sh" --night 1 --schedule 7 --auth "$C/auth" --window-start "$2" \
 		--window-end 2037-12-30T02:30:00+00:00 --state "$3" --out "$C/out" --api http://127.0.0.1:9) > "$C/log" 2>&1 || return
 	# the collector stamps collected_at with the real clock; judge the collection as made after the synthetic night
@@ -167,6 +169,17 @@ if [ "$(verdict)" = INCONCLUSIVE ] && [ ! -e "$C/out/runs/4242/artifacts" ] && [
 	ok "collector: artifacts that failed to unzip are not taken from the earlier collection"
 else
 	bad "collector stale artifacts" "rc=$rc verdict=$(verdict)"
+fi
+
+# the download succeeds but the archive carries a ".." member: nothing of it is unpacked, the night is not PASS
+collect 0 2037-12-29T20:00:00+00:00 "$C/state"
+collect 3 2037-12-29T20:00:00+00:00 "$C/state"; rc=$?
+c2=$(jq -r '.checks["2"].verdict' "$C/out/ac13.json" 2>/dev/null)
+if [ "$(verdict)" = INCONCLUSIVE ] && [ "$c2" = INCONCLUSIVE ] && [ ! -e "$C/out/runs/4242/artifacts" ] &&
+	[ ! -e "$C/out/runs/evil-e2e" ] && [ ! -e "$C/out/runs/4242/evil-e2e" ] && grep -q 'cannot fetch the artifacts' "$C/log"; then
+	ok "collector: a downloaded but unsafe archive is not unpacked (INCONCLUSIVE)"
+else
+	bad "collector unsafe archive" "rc=$rc verdict=$(verdict) check2=$c2"
 fi
 
 # the next one: docker, the schedule and the artifacts fail, no preflight report
@@ -206,24 +219,33 @@ def mk(name, members):
             if mode:
                 i.external_attr = mode[0] << 16
             f.writestr(i, data)
-mk("good.zip", [("actions.log", "2037-12-29T20:00:20Z tool=asm_get_context ok\n"), ("sub/summary.md", "# Run\n")])
-mk("abs.zip", [("/tmp/evil-q1", "x")])
+mk("good.zip", [("actions.log", "2037-12-29T20:00:20Z tool=asm_get_context ok\n"), ("summary.md", "# Run\n")])
+mk("abs.zip", [(os.path.join(os.path.dirname(z), "evil-abs"), "x")])
+mk("unknown.zip", [("actions.log", "x"), ("notes.txt", "x")])
 mk("dotdot.zip", [("ok.txt", "x"), ("../evil", "x")])
 mk("dotdot_mid.zip", [("a/../../evil", "x")])
 mk("backslash.zip", [("..\\evil", "x")])
 mk("drive.zip", [("C:/evil", "x")])
 mk("link.zip", [("lnk", "/etc/passwd", stat.S_IFLNK | 0o777)])
-mk("dup.zip", [("a.txt", "1"), ("a.txt", "2")])
+mk("dup.zip", [("summary.md", "1"), ("summary.md", "2")])
 data = open(os.path.join(z, "good.zip"), "rb").read()
 i = data.find(b"# Run")
 open(os.path.join(z, "corrupt.zip"), "wb").write(data[:i] + b"# Rux" + data[i + 5:])
 open(os.path.join(z, "notzip.zip"), "w").write("partial")
 ZIPS
-upres=$(cd "$Z" && eval "$(sed -n '/^UNPACK_MAX_BYTES=/p; /^unpack() {/,/^}/p' "$HERE/collect-333.sh")" && {
-	if unpack good.zip out-good 2>/dev/null && [ "$(cat out-good/sub/summary.md)" = "# Run" ] &&
+UNPACK_SRC=$(sed -n '/^UNPACK_MAX_BYTES=/p; /^unpack() {/,/^}/p' "$HERE/collect-333.sh")
+outside() { [ -e "$Z/evil" ] || [ -e "$T/evil" ] || [ -e "$T/evil-abs" ]; }
+upres=$(cd "$Z" && eval "$UNPACK_SRC" && {
+	if unpack good.zip out-good 2>/dev/null && [ "$(cat out-good/summary.md)" = "# Run" ] &&
 		grep -q 'tool=asm_get_context ok' out-good/actions.log; then printf 'good=ok '; else printf 'good=BAD '; fi
-	for b in abs dotdot dotdot_mid backslash drive link dup corrupt notzip; do
-		if unpack "$b.zip" "out-$b" 2>/dev/null || [ -e "out-$b" ] || [ -e "$T/evil" ] || [ -e /tmp/evil-q1 ]; then
+	mkdir -p out-exists && echo keep > out-exists/marker
+	if unpack good.zip out-exists 2>/dev/null || [ "$(ls -A out-exists)" != marker ] || [ "$(cat out-exists/marker)" != keep ]; then
+		printf 'exists=BAD '
+	else
+		printf 'exists=ok '
+	fi
+	for b in abs unknown dotdot dotdot_mid backslash drive link dup corrupt notzip; do
+		if unpack "$b.zip" "out-$b" 2>/dev/null || [ -e "out-$b" ] || outside; then
 			printf '%s=BAD ' "$b"
 		else
 			printf '%s=ok ' "$b"
@@ -233,6 +255,36 @@ upres=$(cd "$Z" && eval "$(sed -n '/^UNPACK_MAX_BYTES=/p; /^unpack() {/,/^}/p' "
 	if find . -maxdepth 1 -name '.unpack-*' | grep -q .; then printf ' tmp-left=BAD'; fi
 })
 if [[ "$upres" != *BAD* ]]; then ok "collector unpacks artifacts.zip with stdlib, rejects unsafe archives ($upres)"; else bad unpack "$upres"; fi
+
+# each layer of the unpacker on its own (G2): the function with the other layers cut out must still reject what that
+# layer is for, and the mutation must really have changed the function
+layer() { # layer NAME SED_SCRIPT ZIPS...: unpack with the edited function; every ZIP must be rejected, nothing written outside
+	local name=$1 script=$2 src res=""
+	shift 2
+	src=$(sed -E "$script" <<<"$UNPACK_SRC")
+	if [ "$src" = "$UNPACK_SRC" ]; then bad "unpack layer $name" "the mutation did not apply"; return; fi
+	res=$(cd "$Z" && eval "$src" && for b in "$@"; do
+		rm -rf "out-L-$b"
+		if unpack "$b.zip" "out-L-$b" 2>/dev/null || [ -e "out-L-$b" ] || outside; then printf '%s=BAD ' "$b"; else printf '%s=ok ' "$b"; fi
+	done)
+	if [[ "$res" != *BAD* ]]; then ok "unpack layer $name alone ($res)"; else bad "unpack layer $name" "$res"; fi
+}
+NO_ALLOW='/if n not in NAMES:/{N;d}'
+NO_NAME_CHECKS='s/if \(not n or n\.startswith/if False and (not n or n.startswith/'
+NO_DOTDOT='s/ or "\.\." in parts//'
+NO_RESOLVED='s/if os\.path\.commonpath\(\[root, target\]\) != root:/if False:/'
+# the allow-list alone rejects every name that is not a run file
+layer allow-list "$NO_NAME_CHECKS; $NO_RESOLVED" abs unknown dotdot dotdot_mid backslash drive link
+# the name checks alone reject absolute, "..", backslash, drive-letter and link members
+layer name-checks "$NO_ALLOW; $NO_RESOLVED" abs dotdot dotdot_mid backslash drive link
+# without the allow-list and without the ".." check, the resolved-path check still stops ".." members
+layer resolved-path-without-dotdot "$NO_ALLOW; $NO_DOTDOT" dotdot dotdot_mid
+# the resolved-path check alone (no allow-list, no name checks) stops every member that would land outside
+layer resolved-path "$NO_ALLOW; $NO_NAME_CHECKS" abs dotdot dotdot_mid
+# control: with all three layers cut, a ".." member does escape, so the checks above can see an escape
+ctl=$(cd "$Z" && eval "$(sed -E "$NO_ALLOW; $NO_NAME_CHECKS; $NO_RESOLVED" <<<"$UNPACK_SRC")" && unpack dotdot.zip out-ctl 2>/dev/null; outside && echo escaped)
+rm -rf "$Z/evil" "$Z/out-ctl"
+if [ "$ctl" = escaped ]; then ok "unpack: with every layer cut a '..' member escapes (control)"; else bad "unpack control" "no escape seen: the layer cases may not detect one"; fi
 
 # the sanitiser refuses a summary that would carry an address, a domain, a host field or a path
 leak=$(python3 -I - "$HERE" <<'PY'
