@@ -79,7 +79,8 @@
 #           GET /api/exploration/findings?task=<id>&paged=1 (90 a page) and lists each exactly once with vulnclass, name,
 #           severity, status, summary, evidence and ticket ID as in the database before the upgrade; the totals say 205,
 #           the snapshot version is one for every page; afterwards those rows are unchanged, no finding and no ASM run
-#           was added (no rescan) and no migration newer than D3E_MAX_MIGRATION was applied (the fix needs none).
+#           was added, no run that had ended before the upgrade changed in any column (no rescan, also not into an
+#           existing run), and no migration newer than D3E_MAX_MIGRATION was applied (the fix needs none).
 #           NOT_RUN only on a target without the task view of #783 (no db.TaskFindingsWithoutNode); a target that
 #           contains #783 (D3E_FIX_COMMIT) and lacks it FAILs
 #        D4a-D4d the restore (data/ moved aside, the archive extracted at the installation root; the database restored with
@@ -937,9 +938,20 @@ D3E_TRIAGED=6
 F_TASK=""
 
 # d3e_snapshot DB PREFIX: the findings of $F_TASK (PREFIX.json, the fields the task view shows, by id), the ids of every
-# asm_runs row (PREFIX.runs) and the count and newest id of findings (PREFIX.fmax). Content stays in $WORK.
+# asm_runs row (PREFIX.runs), the count and newest id of findings (PREFIX.fmax), and the full rows (every column a rescan
+# or a reused run would change, as v0.8.9m has them) of the runs that were not running before the upgrade
+# (PREFIX.runrows; their ids are fixed by the pre-upgrade snapshot in F0.ended). A run still running before the upgrade
+# may be finished by the target's start (asmRecoverInterrupted); an ended run must not change. Content stays in $WORK.
 d3e_snapshot() {
   [ -n "$F_TASK" ] || return 1
+  if [ ! -e "$WORK/F0.ended" ]; then
+    psqlc "$1" -c "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM asm_runs WHERE status <> 'running'" >"$WORK/F0.ended" || return 1
+  fi
+  psqlc "$1" -c "SELECT coalesce(json_agg(json_build_object('id', r.id, 'schedule_id', r.schedule_id, 'task_id', r.task_id,
+      'conversation_id', r.conversation_id, 'status', r.status, 'started_at', r.started_at, 'finished_at', r.finished_at,
+      'window_end', r.window_end, 'complete', r.complete, 'owned_prefixes', r.owned_prefixes, 'counters', r.counters,
+      'stop_reason', r.stop_reason, 'out_of_window', r.out_of_window, 'out_of_window_by', r.out_of_window_by) ORDER BY r.id), '[]')
+      FROM asm_runs r WHERE r.id = ANY (string_to_array(nullif('$(cat "$WORK/F0.ended")', ''), ',')::bigint[])" >"$2.runrows" || return 1
   psqlc "$1" -c "SELECT coalesce(json_agg(json_build_object('id', f.id, 'task_id', f.task_id, 'node_id', f.node_id,
       'vulnclass', f.vulnclass, 'name', f.name, 'severity', f.severity, 'status', f.status, 'summary', f.summary,
       'evidence', f.evidence, 'ticket_id', f.ticket_id) ORDER BY f.id), '[]') FROM findings f WHERE f.task_id = $F_TASK" >"$2.json" || return 1
@@ -1045,7 +1057,7 @@ check_d3e() {
     else notrun D3e "the target has no task view of findings without a node (db.TaskFindingsWithoutNode, #783)"; fi
     return
   fi
-  [ -s "$WORK/F0.json" ] && [ -s "$WORK/F0.runs" ] && [ -s "$WORK/F0.fmax" ] || { fail D3e "no pre-upgrade snapshot of the seeded findings"; return; }
+  [ -s "$WORK/F0.json" ] && [ -s "$WORK/F0.runs" ] && [ -s "$WORK/F0.fmax" ] && [ -s "$WORK/F0.runrows" ] || { fail D3e "no pre-upgrade snapshot of the seeded findings"; return; }
   printf '%s' "$D3E_CLIENT" >"$WORK/d3e.py"
   out="$(python3 -I "$WORK/d3e.py" "$HTTP_PORT" "$F_TASK" "$WORK/F0.json" "$SRV_LOG" "$D3E_FINDINGS" "$D3E_TRIAGED" 2>&1)" || rc=$?
   sed 's/^/  /' <<<"$out"
@@ -1054,9 +1066,11 @@ check_d3e() {
   cmp -s "$WORK/F0.json" "$WORK/F1.json" || { fail D3e "the findings rows of task $F_TASK in the database differ from the pre-upgrade snapshot"; return; }
   cmp -s "$WORK/F0.fmax" "$WORK/F1.fmax" || { fail D3e "findings were added after the upgrade (count/newest id $(cat "$WORK/F0.fmax") -> $(cat "$WORK/F1.fmax"))"; return; }
   cmp -s "$WORK/F0.runs" "$WORK/F1.runs" || { fail D3e "the set of ASM runs changed after the upgrade (a rescan or a new run)"; return; }
+  cmp -s "$WORK/F0.runrows" "$WORK/F1.runrows" || { fail D3e "an ASM run that had ended before the upgrade changed (status, times, counters, task or stop reason: a rescan into an existing run)"; return; }
+  grep -q '"task_id" : '"$F_TASK"'[,}]' "$WORK/F0.runrows" || { fail D3e "precondition: the run of task $F_TASK is not among the ended runs compared"; return; }
   mx="$(psqlc "$D" -c "SELECT max(version) FROM schema_migrations")"
   [[ "$mx" =~ ^[0-9]+$ ]] && [ "$mx" -le "$D3E_MAX_MIGRATION" ] || { fail D3e "the upgrade applied migration $mx, newer than $D3E_MAX_MIGRATION (the #772 fix needs none)"; return; }
-  pass D3e "the target's task view lists the $D3E_FINDINGS findings without a node of the v0.8.9m ASM run task once each, unchanged ($D3E_TRIAGED triaged); no finding, ASM run or migration after $D3E_MAX_MIGRATION was added"
+  pass D3e "the target's task view lists the $D3E_FINDINGS findings without a node of the v0.8.9m ASM run task once each, unchanged ($D3E_TRIAGED triaged); no finding, ASM run or migration after $D3E_MAX_MIGRATION was added, and no ended run changed"
 }
 
 scenario_d() {

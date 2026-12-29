@@ -559,7 +559,9 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: target/go.mod
-          cache-dependency-path: target/go.sum
+          # No Actions cache: nothing the tested code built or downloaded is saved for another workflow (release.yml
+          # restores main's caches), and the gate's offline build uses no restored GOCACHE that go mod verify cannot check.
+          cache: false
       - name: The commit, the tag and the modules of both trees (online, verified against go.sum)
         env:
           SHA: ${{ needs.meta.outputs.sha }}
@@ -591,6 +593,7 @@ jobs:
             echo "go.mod go/toolchain lines: target [$(grep -E '^(go|toolchain) ' target/go.mod | paste -sd' ')], $FROM_TAG [$(grep -E '^(go|toolchain) ' "$tag_export/go.mod" | paste -sd' ')]"
             echo "go.sum sha256: target $(sha256sum < target/go.sum | cut -d' ' -f1), $FROM_TAG $(sha256sum < "$tag_export/go.sum" | cut -d' ' -f1)"
             echo "go mod verify: both trees: all modules verified"
+            echo "v0.8.9m side: REBUILD from tag source $tag_commit (go build -trimpath, build.sh ldflags, without -tags embedui and -X main.version); NOT the published v0.8.9m release binary or image digest (sha256:9f061db6...): its sha256 below is of this rebuild"
           } | tee evidence/integrity.txt
           rm -rf "$tag_export"
       - name: The PostgreSQL image (pulled once; the gate pins it to its digest and never pulls)
@@ -621,6 +624,8 @@ jobs:
           # The binaries the gate built and ran (full sha256, from its build lines).
           grep -E '^upgrade-gate-v089m: INFO build(:| tag | head )' evidence/gate4.log | tee -a evidence/integrity.txt || true
           [ "$(git -C target status --porcelain | wc -l)" -eq 0 ] || { echo "::error::the gate left the checkout dirty"; rc=1; }
+          left=$(docker ps -a -q --filter name=artex-upgrade-gate-v089m | wc -l)
+          [ "$left" -eq 0 ] || { echo "::error::the gate left $left container(s) behind"; rc=1; }
           vrc=0
           sha256sum --quiet -c "$RUNNER_TEMP/evidence-tools.sha256" || { echo "::error::the evidence tools changed during the gate"; exit 1; }
           python3 -I "$EVIDENCE_TOOLS/gotest.py" gate4 evidence/gate4.log --exit "$rc" \

@@ -339,7 +339,9 @@ def cmd_record(a):
         o.append(f"| {g} | {res} | {', '.join(skips) or '-'} | {', '.join(notrun) or '-'} |")
     g4 = read("gate4-*/integrity.txt")
     if g4:
-        o += ["", "## Gate 4 (upgrade from v0.8.9m): build integrity", "", "```", g4, "```"]
+        o += ["", "## Gate 4 (upgrade from v0.8.9m): build integrity", "",
+              "The v0.8.9m side is a REBUILD from the tag's source, not the published release binary or image digest.",
+              "", "```", g4, "```"]
     mut = read("mutations-*/mutations.md")
     if mut:
         o += ["", "## Mutations", "", mut]

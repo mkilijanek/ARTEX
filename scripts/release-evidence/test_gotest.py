@@ -153,6 +153,7 @@ class Record(Base):
         self.assertEqual(rc, 0)
         self.assertIn("| gate4 | PASS | - | D3b (NOT_RUN) |", so)
         self.assertIn("tag v0.8.9m -> 5f515ca4", so)
+        self.assertIn("REBUILD from the tag's source, not the published release", so)
 
 
 class Gate4(Base):
@@ -198,6 +199,19 @@ class Gate4(Base):
         self.assertEqual(self.gate4(self.OK, *allow, exit_=1)[0], 1)
         self.assertEqual(self.gate4(self.OK.replace("RESULT OK", "RESULT NOT OK"), *allow)[0], 1)
         self.assertEqual(self.gate4(self.OK + "upgrade-gate-v089m: RESULT OK: again\n", *allow)[0], 1)
+
+    def test_unknown_check_id_line_fails(self):
+        log = self.OK + "upgrade-gate-v089m: FAIL [Z9] is not an expected check ID (gate defect): PASS x\n"
+        self.assertEqual(self.gate4(log, "--allow-not-run", "D3b")[0], 1)
+
+    def test_extra_not_required_id(self):
+        extra = self.OK + "upgrade-gate-v089m: NOT_RUN X1 not in the required list\n"
+        rc, so = self.gate4(extra, "--allow-not-run", "D3b")
+        self.assertEqual(rc, 1, so)
+        self.assertIn("| `X1` | NOT_RUN | NOT allowed:", so)
+        rc, so = self.gate4(self.OK + "upgrade-gate-v089m: PASS X2 extra\n", "--allow-not-run", "D3b")
+        self.assertEqual(rc, 0, so)
+        self.assertIn("(not in the required list)", so)
 
 
 if __name__ == "__main__":
