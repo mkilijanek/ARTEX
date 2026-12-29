@@ -29,7 +29,7 @@ umask 077
 PUBLISHED_ARTEX_DIGEST=sha256:9f061db61601b4cef713c27e59f0e592dcee7f26cde358440336a4f6fb37ff1f
 HERE=$(cd "$(dirname "$0")" && pwd)
 NIGHT="" SID="" AUTH="" WS="" WE="" PINNED="$PUBLISHED_ARTEX_DIGEST" STATE="./qua-333-state" OUT="" API="http://127.0.0.1:8787"
-usage() { sed -n '2,27p' "$0" >&2; exit 2; }
+usage() { awk 'NR > 1 && /^#/ { print; next } NR > 1 { exit }' "$0" >&2; exit 2; }
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--night) NIGHT="${2:-}"; shift 2 ;;
@@ -109,41 +109,66 @@ if [ -n "$RID" ]; then
 	fi
 	CONV=$(jq -r '.run.conversation_id // empty' "$E/run-full.json" 2>/dev/null)
 	if [[ "$CONV" =~ ^[0-9]+$ ]]; then
-		# Database password through the environment, never on a command line. SELECT only.
 		(
-			set -a
-			# shellcheck disable=SC1091 # the deployment's .env, as in the runbook
-			. ./.env
-			set +a
-			PSQL=(docker compose exec -T -e PGPASSWORD postgres psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v cid="$CONV")
-			export PGPASSWORD="$POSTGRES_PASSWORD"
-			"${PSQL[@]}" > "$E/interrupted-results.txt" <<-'SQL'
-				SELECT tool, count(*) AS interrupted_results
-				  FROM conversation_activities
-				 WHERE conversation_id = :cid AND kind = 'tool_result' AND is_error
-				   AND detail = 'tool execution interrupted'
-				 GROUP BY ROLLUP (tool) ORDER BY tool NULLS LAST;
-			SQL
-			"${PSQL[@]}" -At > "$E/interrupted-total.txt" <<-'SQL'
-				SELECT count(*) FROM conversation_activities
-				 WHERE conversation_id = :cid AND kind = 'tool_result' AND is_error
-				   AND detail = 'tool execution interrupted';
-			SQL
-			# only two numbers of the port_scan block of asm_get_context; nothing else of its answer leaves the database
-			"${PSQL[@]}" -At > "$E/context-hints.txt" <<-'SQL'
-				SELECT coalesce(substring(detail from '"parallel_scans":\s*([0-9]+)'), ''),
-				       coalesce(substring(detail from '"connect_timeout_seconds":\s*([0-9.]+)'), '')
-				  FROM conversation_activities
-				 WHERE conversation_id = :cid AND kind = 'tool_result' AND tool = 'asm_get_context' AND NOT is_error;
-			SQL
-		) || { note "the database queries failed: check 4 will be INCONCLUSIVE"; rm -f "$E/interrupted-total.txt"; }
+		# Database password through the environment, never on a command line. SELECT only. A query that fails leaves no
+		# file, so its check is INCONCLUSIVE.
+		set -a
+		# shellcheck disable=SC1091 # the deployment's .env, as in the runbook
+		. ./.env
+		set +a
+		q() { # q OUTFILE [psql options]: the SQL comes on stdin
+			local out="$1"
+			shift
+			if ! PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres psql -X -q -v ON_ERROR_STOP=1 \
+				-U "$POSTGRES_USER" -d "$POSTGRES_DB" -v cid="$CONV" -v rid="$RID" "$@" > "$out"; then
+				rm -f "$out"
+				note "database query for $(basename "$out") failed"
+			fi
+		}
+		q "$E/interrupted-results.txt" <<-'SQL'
+			SELECT tool, count(*) AS interrupted_results
+			  FROM conversation_activities
+			 WHERE conversation_id = :cid AND kind = 'tool_result' AND is_error
+			   AND detail = 'tool execution interrupted'
+			 GROUP BY ROLLUP (tool) ORDER BY tool NULLS LAST;
+		SQL
+		q "$E/interrupted-total.txt" -At <<-'SQL'
+			SELECT count(*) FROM conversation_activities
+			 WHERE conversation_id = :cid AND kind = 'tool_result' AND is_error
+			   AND detail = 'tool execution interrupted';
+		SQL
+		# only two numbers of the port_scan block of asm_get_context; nothing else of its answer leaves the database
+		q "$E/context-hints.txt" -At <<-'SQL'
+			SELECT coalesce(substring(detail from '"parallel_scans":\s*([0-9]+)'), ''),
+			       coalesce(substring(detail from '"connect_timeout_seconds":\s*([0-9.]+)'), '')
+			  FROM conversation_activities
+			 WHERE conversation_id = :cid AND kind = 'tool_result' AND tool = 'asm_get_context' AND NOT is_error;
+		SQL
+		# check 1: the exact end of every port scan with open ports (observed_at of its port_open rows, one instant per
+		# call) and its scanned count from the call's own tool_result. Only a hash of the call id, two instants and a
+		# number leave the database: no host, address or port.
+		q "$E/scan-ends.txt" -At -F '|' <<-'SQL'
+			SELECT md5(o.evidence_ref),
+			       extract(epoch FROM min(o.observed_at)), extract(epoch FROM max(o.observed_at)),
+			       coalesce(max(substring(a.detail from '"scanned":\s*([0-9]+)')), '')
+			  FROM asm_observations o
+			  JOIN conversation_activities a
+			    ON a.conversation_id = :cid AND a.kind = 'tool_result' AND a.tool = 'asm_port_scan'
+			   AND NOT a.is_error AND a.tool_use_id = o.evidence_ref
+			 WHERE o.run_id = :rid AND o.source = 'asm_port_scan' AND o.kind = 'port_open' AND o.evidence_ref <> ''
+			 GROUP BY o.evidence_ref;
+		SQL
+		) || note "the database queries stopped early: the checks without their file are INCONCLUSIVE"
 	fi
 fi
 
+# the digests the night-1 preflight accepted: the pinned one and, if the host runs it, its platform image (owner Q2)
+ACCEPTED=$(grep -hE '^sha256:[0-9a-f]{64}$' "$STATE/baseline/accepted-digests.txt" 2>/dev/null | sort -u | jq -R . | jq -sc .)
 jq -n --argjson night "$NIGHT" --arg rid "$RID" --arg reason "$REASON" --arg ws "$WS" --arg we "$WE" --arg pinned "$PINNED" \
-	--arg collected "$COLLECTED" --arg scope "$SCOPE_HASH" \
+	--arg collected "$COLLECTED" --arg scope "$SCOPE_HASH" --argjson accepted "${ACCEPTED:-[]}" \
 	'{night: $night, rid: (if $rid == "" then null else ($rid | tonumber) end), select_reason: $reason, window_start: $ws,
-	  window_end: $we, pinned: $pinned, collected_at: $collected, scope_hash: $scope}' > "$E/meta.json"
+	  window_end: $we, pinned: $pinned, accepted_digests: ($accepted + [$pinned] | unique), collected_at: $collected,
+	  scope_hash: $scope}' > "$E/meta.json"
 
 # shellcheck disable=SC2094 # find excludes the file being written
 (cd "$E" && find . -type f ! -name SHA256SUMS ! -name .sums.tmp ! -name 'summary-333.md' ! -name ac13.json -print0 | sort -z | xargs -0 sha256sum > .sums.tmp && mv .sums.tmp SHA256SUMS)
