@@ -1,8 +1,14 @@
 # Runbook: #426 maximum-size import capacity on a320/B550
 
 Status: prepared 2026-12-26. **Run once on 2026-12-28 on main `4dfe3405`: FAIL at 50 % and at 100 %** (#426
-issuecomment-8162280395). The 10 s deadline censors the tail, so the true latency above 10 s was not measured; the
-owner's decision on how to proceed is pending on #426. The cleanup below now also removes the PostgreSQL data volume
+issuecomment-8162280395). The 10 s deadline censors the tail, so the true latency above 10 s was not measured.
+**Owner decision of 2026-12-29, variant (a), merged as #801 (`da70e860`):** an import whose mapped revision has at
+least 15,500 rows gets a 30 s deadline, every other import keeps 10 s, for offline and discovery imports alike; network
+timeouts and the ASM run budget are unchanged. The 15,500-row threshold assumes cost linear in rows and **remains to be
+confirmed by #426 measurements**. The gate on main measures the largest import of each class against its class
+deadline (`docs/perf/api-inventory-ingest-426.md`); before the next run, check the commands below against that gate
+(retention fill, `ARTEX_API_CAPACITY_REOBS`, the owner's >= 300 worst-case samples). The start condition below is
+unchanged: nothing runs until the owner confirms host availability and access. The cleanup below now also removes the PostgreSQL data volume
 (review finding C1: `docker rm -f` alone leaves the anonymous volume behind). This runbook completes the #426 comment "quiet-host capacity runbook"
 (2026-12-25) for the a320 host. It does not change it.
 
@@ -25,9 +31,9 @@ equivalent to the dedicated host and is never #426 evidence; at most it is diagn
 
 | Parameter | Value |
 |---|---|
-| Threshold | `asmImportTimeout` = **10 s**, unchanged (`server/asm_api_import.go`). |
+| Threshold | Since #801: `asmImportTimeout` = **10 s** below `asmImportLargeRows` = 15,500 mapped rows, `asmImportLargeTimeout` = **30 s** from 15,500 rows (`server/asm_api_import.go`). The run of 2026-12-28 measured against 10 s only. |
 | Measure | p95 **end to end** (normalize + map + ingest + commit), at 50 % and 100 % occupancy. Every timed-out sample is kept, and n is stated. |
-| Verdict | **Owner decision C4, option 1 (2026-12-28, #426):** PASS requires **both** p95 ≤ 10 s **and** zero timed-out samples, applied **independently at 50 % and at 100 % occupancy**. Each occupancy level gets its own verdict; both must PASS. A timed-out sample is any sample over the deadline: the end-to-end timeouts (`end_to_end_timeouts`) and the timed-out phase runs (`phase_run_timeouts`) of first insert, re-observation and replay. Slow samples are never excluded, and the import deadline is not raised. Anything that is not PASS is FAIL with the measured gap, and goes to the owner as options (a)–(d) in #426. No alternative deadline, no lower cap, no tuning made only to fit the number. |
+| Verdict | **Owner decision C4, option 1 (2026-12-28, #426):** PASS requires **both** p95 ≤ the deadline (10 s at the time; since #801 the class deadline) **and** zero timed-out samples, applied **independently at 50 % and at 100 % occupancy**. Each occupancy level gets its own verdict; both must PASS. A timed-out sample is any sample over the deadline: the end-to-end timeouts (`end_to_end_timeouts`) and the timed-out phase runs (`phase_run_timeouts`) of first insert, re-observation and replay. Slow samples are never excluded, and the import deadline is not raised. Anything that is not PASS is FAIL with the measured gap, and goes to the owner as options (a)–(d) in #426. No alternative deadline, no lower cap, no tuning made only to fit the number. |
 | Host | a320 (AMD Ryzen 5 5500, 12 threads, 31 GiB, NVMe, 79 GB free on `/` at the 2026-12-26 pre-check). |
 | Unrelated workloads | **Not interrupted** (owner, 2026-12-26). The two `llama-server` processes and the `ioc-local-ci-postgres` and `freebsd-rag-qdrant-1` containers stay up. Their CPU and IO are sampled for the whole run and reported. |
 | Window | 4–6 h that avoid the host's cron jobs (00/06/12/18:00, 04:30, 04:40, 05:00). For example 06:15–11:45 or 12:15–17:45 host time. The owner confirms the exact window. |
@@ -120,7 +126,7 @@ run time; the image only gives it a libc and the network to PostgreSQL. Check th
   5022 spike check).
 - The SHA256SUMS. Attach the JSON files, or give their hashes if they are too large.
 - **Per occupancy level (50 % and 100 %), separately:** sample counts (n per sample set), p95, every timed-out
-  sample (which set, its duration and its index), other errors, and the verdict: PASS only if p95 ≤ 10 s **and** the
+  sample (which set, its duration and its index), other errors, and the verdict: PASS only if p95 ≤ the class deadline (10 s or 30 s, see Threshold) **and** the
   timed-out count is 0.
 - **Atomic-failure behaviour** for every timed-out or failed import: a refused import must leave no partial state (no
   import source, operation or parameter rows of that import). The capacity tests at `a5d302c5` count timeouts but do
