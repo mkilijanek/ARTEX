@@ -1,10 +1,10 @@
 # run: ^TestLastCheckRegistersOnlyUnderTheLockAndOnlyWhenItPasses$ ./sandbox
 # expect: FAIL
 diff --git a/sandbox/docker.go b/sandbox/docker.go
-index 2231d004..beeb67f6 100644
+index 3726d51c..4f91b34b 100644
 --- a/sandbox/docker.go
 +++ b/sandbox/docker.go
-@@ -704,6 +704,12 @@ func (b *DockerBackend) execOnce(ctx context.Context, tc *taskContainers, stops
+@@ -751,6 +751,12 @@ func (b *DockerBackend) execOnce(ctx context.Context, tc *taskContainers, stops
  	if err != nil {
  		return ExecResponse{}, err
  	}
@@ -14,10 +14,10 @@ index 2231d004..beeb67f6 100644
 +	}
 +	tc.starting[flight] = struct{}{}
 +	b.mu.Unlock()
- 	defer func() {
- 		b.mu.Lock()
- 		delete(tc.starting, flight)
-@@ -788,14 +794,7 @@ func (b *DockerBackend) lastCheck(ctx context.Context, tc *taskContainers, stops
+ 	// Give the HTTP start stream a small buffer over timeout_ms (5s SIGKILL grace + 5s slack).
+ 	execCtx, cancel := context.WithTimeout(ctx, time.Duration(req.TimeoutMS)*time.Millisecond+12*time.Second)
+ 	defer cancel()
+@@ -832,14 +838,7 @@ func (b *DockerBackend) lastCheck(ctx context.Context, tc *taskContainers, stops
  	if err := errors.Join(gate, createErr); err != nil {
  		return nil, err
  	}

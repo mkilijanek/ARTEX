@@ -725,8 +725,18 @@ func (s *Server) asmAfterRun(ctx context.Context, run *db.ASMRun, taskID string)
 	}
 	s.asmNotifyRun(ctx, run) // the one summary of the run (ADR 8); once, however often the run is ended
 	if sc, err := pg.GetASMSchedule(ctx, run.ScheduleID); err == nil {
-		if _, err := pg.PruneASMArtifacts(ctx, sc.ID, sc.RetentionRuns, sc.ActionsLogRuns); err != nil {
+		pr, err := pg.PruneASMArtifacts(ctx, sc.ID, sc.RetentionRuns, sc.ActionsLogRuns)
+		if err != nil {
 			log.Printf("[asm] run=%d retention: %v", run.ID, err)
+		} else if pr.LegacyKept > 0 {
+			// #386 decision A: surfaced at every prune while the schedule's legacy import is pending.
+			log.Printf("[asm] retention: schedule=%d keeps %d legacy assets.json (%d bytes) past retention_runs=%d: its legacy import is pending (refused or not yet run) and reads them; they are released once it is imported",
+				sc.ID, pr.LegacyKept, pr.LegacyKeptBytes, sc.RetentionRuns)
+		}
+		if err == nil && (pr.TruncatedOriginalsKept > 0 || pr.TruncatedOriginalsExhausted) {
+			// #675 decision Q-R: surfaced at every prune while the protection is in force.
+			log.Printf("[asm] retention: schedule=%d keeps %d legacy assets.json originals (%d bytes) past retention_runs=%d: imported by v0.8.9m with runs_truncated > 0, protected until an admin releases them (POST /api/asm/schedules/%d/legacy-protection/release)%s",
+				sc.ID, pr.TruncatedOriginalsKept, pr.TruncatedOriginalsKeptBytes, sc.RetentionRuns, sc.ID, asmExhaustedNote(pr.TruncatedOriginalsExhausted, pr.TruncatedOriginalsProtected))
 		}
 	}
 	s.asmDropBuf(run.ID)

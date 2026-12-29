@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
@@ -32,6 +33,15 @@ func (s *Server) registerTargetPolicy() {
 			return nil, nil, err
 		}
 		if taskID > 0 {
+			// The task must still exist: its rules cascade away with it, and an empty rule set would let the run
+			// continue under the global rules only (#794). A vanished task is a refusal.
+			var exists bool
+			if err := m.pg.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1)`, taskID).Scan(&exists); err != nil {
+				return nil, nil, err
+			}
+			if !exists {
+				return nil, nil, fmt.Errorf("task %d no longer exists", taskID)
+			}
 			tb, ta, err := m.assets.TaskInterceptRulesSplit(taskID)
 			if err != nil {
 				return nil, nil, err

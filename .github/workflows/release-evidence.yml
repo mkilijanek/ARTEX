@@ -33,7 +33,7 @@ on:
         description: "Required live-Docker tests (package:Test, comma separated); each must PASS"
         required: false
         type: string
-        default: "./sandbox:TestDockerSandboxE2EContainment,./sandbox:TestDockerWorkerHardeningLive,./sandbox:TestDockerWorkerPanelPathLive,./sandbox:TestDockerWorkerTaskDirAtBothPaths,./agent:TestSandboxBashThroughRunnerToWorker"
+        default: "./sandbox:TestDockerSandboxE2EContainment,./sandbox:TestDockerWorkerHardeningLive,./sandbox:TestDockerWorkerPanelPathLive,./sandbox:TestDockerWorkerTaskDirAtBothPaths,./sandbox:TestDockerWorkerTmpRootKeepsTaskFiles,./agent:TestSandboxBashThroughRunnerToWorker"
       mutations_dir:
         description: "Optional: directory of mutation patches at that commit, e.g. testdata/mutations/780"
         required: false
@@ -198,6 +198,10 @@ jobs:
         env:
           B19: ${{ inputs.b19_tests }}
           ARTEX_SANDBOX_DOCKER_TEST: "1"
+          # Only this step: the live tests' t.TempDir() roots must not lie in the worker's /tmp tmpfs, which
+          # the guard refuses as a second mount point (#782). The other jobs keep TMPDIR=/tmp: three ./sandbox
+          # unit tests bind unix sockets there, and a longer path exceeds the socket path limit.
+          TMPDIR: ${{ runner.temp }}
         run: |
           set -euo pipefail
           rc=0

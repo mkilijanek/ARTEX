@@ -1,0 +1,15 @@
+# run: ^TestKillRemovesAnUnrecordedWorkerByName$ ./sandbox
+# expect: FAIL
+diff --git a/sandbox/docker.go b/sandbox/docker.go
+index 826bfbeb..ea3eb728 100644
+--- a/sandbox/docker.go
++++ b/sandbox/docker.go
+@@ -978,7 +978,7 @@ func (b *DockerBackend) Kill(ctx context.Context, taskID string) error {
+ 	tc.cleanupMu.Lock()
+ 	defer tc.cleanupMu.Unlock()
+ 	if tc.workerID == "" {
+-		return b.killUnrecordedWorker(ctx, taskID)
++		return fmt.Errorf("%w: task %s", ErrNotFound, taskID) // MUTATION: an empty ID taken as no worker
+ 	}
+ 	// An exec admitted before this Kill may have passed its last check and not have a process yet: Docker
+ 	// may report an exec as running before its process exists, so neither the process scan nor an inspect

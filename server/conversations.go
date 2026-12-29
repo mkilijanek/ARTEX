@@ -532,6 +532,21 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 			}
 			return
 		}
+		// Every turn of a retest conversation, the executing one and every follow-up, runs
+		// under the target rules (block and allow) of the task that filed the finding, in
+		// every sandbox mode (#794). When they cannot be determined the turn does not run.
+		rulesTask, err := s.retestRulesTaskID(r)
+		if err != nil {
+			log.Printf("[conv %d] retest target rules: %v", c.ID, err)
+			if err := s.m.pg.FailPendingRetestForConversation(c.ID, "the finding's task rules could not be read; please start it again"); err != nil {
+				log.Printf("[conv %d] seal retest: %v", c.ID, err)
+			}
+			const refused = "retest refused: the target rules of the finding's task cannot be applied"
+			_, _ = s.m.pg.AppendConvActivity(c.ID, db.Activity{Worker: c.AgentKey, Kind: "text", IsError: true,
+				Summary: "(error: " + refused + ")", Detail: refused})
+			return
+		}
+		ctx = agent.WithRulesTaskID(ctx, rulesTask)
 		if r != nil && r.Status == "pending" {
 			defer func() {
 				if ctx.Err() != nil {
@@ -878,4 +893,28 @@ func firstLine(s string, max int) string {
 		s = string([]rune(s)[:max]) + "…"
 	}
 	return s
+}
+
+// retestRulesTaskID is the task whose target rules a retest conversation's turns run under:
+// the task of the retested finding (#794). It is an error when the retest or its finding no
+// longer exists (a deleted finding removes its retests), cannot be read, or belongs to no task
+// (never filed by one, or its task was deleted): the caller then refuses the turn and seals a
+// pending retest rather than run it with the global rules only.
+func (s *Server) retestRulesTaskID(r *db.FindingRetest) (int64, error) {
+	if r == nil {
+		return 0, errors.New("the conversation has no retest (its finding was deleted)")
+	}
+	f, err := s.m.pg.GetFinding(r.FindingID)
+	if err != nil {
+		return 0, fmt.Errorf("read finding %d: %w", r.FindingID, err)
+	}
+	if f == nil {
+		return 0, fmt.Errorf("finding %d no longer exists", r.FindingID)
+	}
+	if f.TaskID == nil || *f.TaskID <= 0 {
+		// Never filed by a task, or its task was deleted (findings.task_id ON DELETE SET NULL, and the task's rules
+		// cascade away): there is no task authorisation to inherit, so the turn is refused in every mode (#794).
+		return 0, fmt.Errorf("finding %d belongs to no task, so its task's scope and rules cannot be inherited", r.FindingID)
+	}
+	return *f.TaskID, nil
 }
