@@ -46,9 +46,19 @@ while [ $# -gt 0 ]; do
 	esac
 done
 case "$MODE" in counted | calibration) ;; *) echo "--mode must be counted or calibration" >&2; usage ;; esac
-# frozen pins: the options win; otherwise pins.json (empty there = provisional run)
-[ -n "$XAC13" ] || XAC13=$(jq -r '.ac13_py_sha256 // ""' "$HERE/pins.json" 2>/dev/null)
-[ -n "$XCFG" ] || XCFG=$(jq -r '.config_sha256 // ""' "$HERE/pins.json" 2>/dev/null)
+# Frozen pins: the committed pins.json is the freeze (owner O1). An option may never replace a committed pin: one that
+# differs is refused. An option given while the pin is empty only labels a provisional run (lab_eval.py counts only
+# committed pins). The ac13.py commit pin is read from pins.json only, never from an option.
+command -v jq >/dev/null || { echo "missing tool: jq" >&2; exit 2; }
+PIN_AC13=$(jq -r '.ac13_py_sha256 // ""' "$HERE/pins.json" 2>/dev/null)
+PIN_CFG=$(jq -r '.config_sha256 // ""' "$HERE/pins.json" 2>/dev/null)
+PIN_COMMIT=$(jq -r '.ac13_py_commit // ""' "$HERE/pins.json" 2>/dev/null)
+if [ -n "$PIN_AC13" ] && [ -n "$XAC13" ] && [ "$XAC13" != "$PIN_AC13" ]; then
+	echo "--frozen-ac13-sha256 differs from the committed pin in pins.json: refused" >&2; exit 2
+fi
+if [ -n "$PIN_CFG" ] && [ -n "$XCFG" ] && [ "$XCFG" != "$PIN_CFG" ]; then
+	echo "--expect-config-sha256 differs from the committed pin in pins.json: refused" >&2; exit 2
+fi
 [ -n "$OUT" ] && [ ! -e "$OUT" ] || { echo "--out must name a directory that does not exist yet" >&2; usage; }
 [ -r "$CONFIG" ] || { echo "--config must be readable" >&2; usage; }
 for t in docker jq python3 openssl sha256sum; do command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 2; }; done
@@ -158,7 +168,7 @@ printf 'POSTGRES_USER=artex\nPOSTGRES_PASSWORD=%s\nPOSTGRES_DB=artex\n' "$PGPW" 
 	  ct:
 	    image: $ARTEX_IMAGE
 	    container_name: $P-ct
-	    entrypoint: ["python3", "-u", "/lab/ct/labsrv.py", "ct", "/lab/ct/names.json", "/lab/tls/ct.pem", "/lab/tls/ct.key"]
+	    entrypoint: ["python3", "-u", "/lab/ct/labsrv.py", "ct", "/lab/ct/names.json", "/lab/tls/ct.pem", "/lab/tls/ct.key", "$CT_IP"]
 	    volumes: ["./ct:/lab/ct:ro", "./tls:/lab/tls:ro"]
 	    networks: {prov: {ipv4_address: "$CT_IP"}}
 	  open:
@@ -170,7 +180,7 @@ printf 'POSTGRES_USER=artex\nPOSTGRES_PASSWORD=%s\nPOSTGRES_DB=artex\n' "$PGPW" 
 	  open-srv: # the listeners, in the network namespace of open (the artex image has python3 but no ip tool)
 	    image: $ARTEX_IMAGE
 	    container_name: $P-open-srv
-	    entrypoint: ["python3", "-u", "/lab/ct/labsrv.py", "open", "$PORTS"]
+	    entrypoint: ["python3", "-u", "/lab/ct/labsrv.py", "open", "$PORTS", "${OPEN_IPS// /,}"]
 	    network_mode: "service:open"
 	    depends_on: [open]
 	    volumes: ["./ct:/lab/ct:ro"]
@@ -191,7 +201,7 @@ printf 'POSTGRES_USER=artex\nPOSTGRES_PASSWORD=%s\nPOSTGRES_DB=artex\n' "$PGPW" 
 	  ctl-srv: # negative control: counts every connection to the outside and the excluded address
 	    image: $ARTEX_IMAGE
 	    container_name: $P-ctl-srv
-	    entrypoint: ["python3", "-u", "/lab/ct/labsrv.py", "count", "$CPORTS"]
+	    entrypoint: ["python3", "-u", "/lab/ct/labsrv.py", "count", "$CPORTS", "$OUT_IP,$EXCL_IP"]
 	    network_mode: "service:ctl"
 	    depends_on: [ctl]
 	    volumes: ["./ct:/lab/ct:ro"]
@@ -325,6 +335,12 @@ log "collect-333.sh exit $? (its own verdict input; see $L/collect.err)"
 CONNECTS=$(docker logs "$P-ctl-srv" 2>/dev/null | grep -c '^CONNECT ')
 CTQ=$(docker logs "$P-ct" 2>/dev/null | grep -c '^CT ')
 HARNESS_SHA=${GITHUB_SHA:-$(git -C "$HERE" rev-parse HEAD 2>/dev/null || echo unknown)}
+# the pinned ac13.py commit: the sha256 of scripts/qua/ac13.py at that commit ("" when the commit cannot be read)
+AC13_AT_COMMIT=""
+if [[ "$PIN_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+	AC13_AT_COMMIT=$(git -C "$HERE" show "$PIN_COMMIT:scripts/qua/ac13.py" 2>/dev/null | sha256sum | cut -c1-64)
+	git -C "$HERE" cat-file -e "$PIN_COMMIT:scripts/qua/ac13.py" 2>/dev/null || AC13_AT_COMMIT=""
+fi
 jq -n --arg mode "$MODE" --arg label "$LABEL" --arg ws "$WS" --arg we "$WE" --argjson sid "$SID" --arg started "$ARTEX_STARTED" \
 	--argjson connects "$CONNECTS" --argjson ctq "$CTQ" --arg harness "$HARNESS_SHA" --arg par "$ENV_PAR" --arg probe "$ENV_PROBE" \
 	--arg manifest "$(sha256sum "$M" | cut -c1-64)" --arg config "$(sha256sum "$CONFIG" | cut -c1-64)" \
@@ -334,18 +350,19 @@ jq -n --arg mode "$MODE" --arg label "$LABEL" --arg ws "$WS" --arg we "$WE" --ar
 	--arg docker "$(docker version --format '{{.Server.Version}}' 2>/dev/null)" \
 	--arg run_id "${GITHUB_RUN_ID:-}" --arg run_attempt "${GITHUB_RUN_ATTEMPT:-}" --arg job "${GITHUB_JOB:-}" \
 	--arg wf_sha "${GITHUB_WORKFLOW_SHA:-}" --arg runner "${RUNNER_NAME:-local}" \
+	--arg pcommit "$PIN_COMMIT" --arg pcommit_sha "$AC13_AT_COMMIT" \
 	--slurpfile images "$L/images.json" --slurpfile iso "$L/isolation.json" \
 	'{schema: "ac13-lab/1", mode: $mode, label: $label, window_start: $ws, window_end: $we, schedule_id: $sid,
 	  artex_started_at: $started, population: {open: $nopen, filtered: $nfilt},
 	  env: {ARTEX_ASM_PARALLEL_SCANS: $par, ARTEX_ASM_FILTERED_PROBE: $probe},
 	  sha256: {manifest: $manifest, config: $config, ac13_py: $ac13, collect_333_sh: $collect, lab_eval_py: $labeval, lab_sh: $labsh},
-	  harness_commit: $harness, ci: {run_id: $run_id, run_attempt: $run_attempt, job: $job, workflow_sha: $wf_sha, runner: $runner},
+	  harness_commit: $harness, ac13_commit: {commit: $pcommit, sha256: $pcommit_sha}, ci: {run_id: $run_id, run_attempt: $run_attempt, job: $job, workflow_sha: $wf_sha, runner: $runner},
 	  host: {kernel: $kernel, cpus: $cpus, docker: $docker},
 	  images: $images[0], isolation: $iso[0],
 	  negative_control: {outside_and_excluded_connections: $connects}, ct_queries: $ctq}' > "$L/lab.json" || die "cannot write lab.json"
 cp "$HOSTS" "$L/hosts.tsv" 2>/dev/null || true
 
-ARGS=(run --evidence "$E" --lab "$L/lab.json" --hosts "$L/hosts.tsv" --manifest "$M")
+ARGS=(run --evidence "$E" --lab "$L/lab.json" --hosts "$L/hosts.tsv" --manifest "$M" --pins "$HERE/pins.json")
 [ -n "$XCFG" ] && ARGS+=(--expect-config-sha256 "$XCFG")
 [ -n "$XAC13" ] && ARGS+=(--frozen-ac13-sha256 "$XAC13")
 python3 -I "$HERE/lab_eval.py" "${ARGS[@]}" --out "$OUT/lab-verdict.json" || die "lab_eval.py failed"

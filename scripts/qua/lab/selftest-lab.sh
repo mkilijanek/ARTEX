@@ -41,6 +41,19 @@ PATH="$T/bin:$PATH" "$HERE/curl-in-artex.sh" -H @"$T/auth2" http://127.0.0.1:878
 if grep -qxF 'header = "Authorization: Bearer a\"b\\c"' "$T/stdin"; then ok "shim: quotes and backslashes escaped in the config"; else bad shim-escape "$(cat "$T/stdin")"; fi
 
 bash -n "$HERE/lab.sh" && ok "lab.sh parses" || bad lab.sh "syntax"
+
+# C2: once pins.json holds a value, lab.sh refuses an option that differs from it (before any Docker work)
+mkdir -p "$T/lab" && cp "$HERE"/*.sh "$HERE"/*.json "$HERE"/*.py "$T/lab/"
+printf '{"ac13_py_commit": "%s", "ac13_py_sha256": "%s", "config_sha256": "%s"}\n' "$(printf 1%.0s $(seq 40))" "$(printf a%.0s $(seq 64))" "$(printf c%.0s $(seq 64))" > "$T/lab/pins.json"
+for opt in --frozen-ac13-sha256 --expect-config-sha256; do
+	"$T/lab/lab.sh" --mode counted --out "$T/never" "$opt" "$(printf b%.0s $(seq 64))" > "$T/refuse.out" 2>&1
+	rc=$?
+	if [ "$rc" = 2 ] && grep -q "differs from the committed pin" "$T/refuse.out" && [ ! -e "$T/never" ]; then
+		ok "lab.sh refuses $opt that differs from the committed pin"
+	else
+		bad "refuse$opt" "exit $rc: $(tail -n1 "$T/refuse.out")"
+	fi
+done
 python3 -I -c 'import json,sys; [json.load(open(p)) for p in sys.argv[1:]]' "$HERE/manifest.json" "$HERE/config.json" "$HERE/pins.json" && ok "manifest.json, config.json and pins.json parse" || bad json "parse"
 
 [ "$FAILS" = 0 ] && echo "ALL PASS" || echo "$FAILS FAILED"

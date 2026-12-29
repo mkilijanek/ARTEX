@@ -10,20 +10,21 @@
 # networks with synthetic RFC 5737 targets and a synthetic CT provider: no scan traffic leaves the runner, and ARTEX has
 # no default route (recorded in lab/isolation.json). Read-only token, no secrets, no environment, no registry login,
 # nothing pushed or published, no cache, no pull_request_target, hosted runners only. The harness, ac13.py and
-# collect-333.sh are those of the workflow's own commit (github.workflow_sha). Dispatch inputs are visible in the run:
-# only sha256 pins are taken as inputs, never a configuration or a scope.
+# collect-333.sh are those of the workflow's own commit (github.workflow_sha). The committed scripts/qua/lab/pins.json is
+# the freeze: the two optional inputs can only repeat a committed pin (a different value is refused) or label a
+# provisional run; they never make a run count. Inputs are visible in the run; no configuration or scope is an input.
 name: ac13-lab
 
 on:
   workflow_dispatch:
     inputs:
       frozen_ac13_sha256:
-        description: "sha256 of the frozen ac13.py; empty = scripts/qua/lab/pins.json (empty there = provisional run)"
+        description: "Optional: must equal ac13_py_sha256 in scripts/qua/lab/pins.json when that is set (else refused); never makes a run count"
         required: false
         type: string
         default: ""
       expect_config_sha256:
-        description: "sha256 of scripts/qua/lab/config.json as frozen; empty = scripts/qua/lab/pins.json (empty there = provisional run)"
+        description: "Optional: must equal config_sha256 in scripts/qua/lab/pins.json when that is set (else refused); never makes a run count"
         required: false
         type: string
         default: ""
@@ -62,6 +63,7 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
+          fetch-depth: 0 # lab.sh reads scripts/qua/ac13.py at the pinned ac13_py_commit
       - name: Run the lab
         env:
           MODE: ${{ matrix.mode }}

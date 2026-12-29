@@ -1,7 +1,7 @@
 # Runbook: #333 AC13.1/2 lab part (isolated lab, published v0.8.9m)
 
 - **Status:** test infrastructure. No counted run has been made. Every run is **provisional** until the frozen
-  `ac13.py` sha256 and the frozen configuration sha256 are set in `scripts/qua/lab/pins.json` (or given at dispatch).
+  `ac13.py` commit and sha256 and the frozen configuration sha256 are committed in `scripts/qua/lab/pins.json`.
   The owner's decisions and the remaining open points are in [section 8](#8-decisions-and-open-points).
 - **Not evidence of production isolation.** The lab isolation protects the measurement; a lab result says nothing
   about the isolation of a production deployment (owner, 2026-12-29).
@@ -97,6 +97,8 @@ recorded by every run, fixes this selection.
 
 - **One address per name.** A shared address would share the per-address token bucket and distort the timings.
 - **Open hosts.** They listen on 22 (SSH banner) and 80 (minimal HTTP). Their closed ports answer RST.
+- **Lab servers bind only their own lab addresses**, never all interfaces: each open host's address, the two control
+  addresses, and the CT address `203.0.113.10`. The synthetic CT service accepts TLS 1.2 or later only.
 - **Filtered hosts.** SYNs arrive, but the replies to ARTEX are routed to a gateway that does not exist. ARTEX sees no
   SYN-ACK, no RST and no ICMP, so every dial waits its full 3 s connect timeout. From ARTEX's side this is equivalent to
   `DROP`. It needs `NET_ADMIN` only inside the target container, with no iptables or sudo on the runner.
@@ -141,8 +143,9 @@ unconfirmed is PASS.
 |---|---|---|
 | AC13.1 | `ac13.py` check 1 PASS: overlap proven from exact `observed_at` ends and the rate floor | as `ac13.py` |
 | AC13.2 | `ac13.py` check 2 PASS: ≥ 94.04 executed scans per hour of run time | as `ac13.py` |
-| `ac13_frozen` | `ac13.py` sha256 equals the frozen sha256 given | INCONCLUSIVE (provisional) |
-| `config_frozen` | `config.json` sha256 equals the frozen QUA configuration sha256 given | INCONCLUSIVE (provisional) |
+| `ac13_frozen` | `pins.json` holds both `ac13_py_commit` and `ac13_py_sha256`; the `ac13.py` that ran has that sha256; and `scripts/qua/ac13.py` at the pinned commit hashes to it (checked by `lab.sh` with `git show`, recorded in `lab.json`) | INCONCLUSIVE (provisional) |
+| `config_frozen` | `pins.json` holds `config_sha256`, and `config.json` has that sha256 | INCONCLUSIVE (provisional) |
+| `pins` | no option or dispatch input differs from a committed pin (`lab.sh` refuses such a run up front) | INCONCLUSIVE |
 | `manifest` | the run recorded this manifest | INCONCLUSIVE |
 | `isolation` | all three networks internal; the ARTEX route tables were read and hold no default route; Docker ≥ 26.0.0; the host does not hold the gateway address | INCONCLUSIVE |
 | `digest`, `no_restart` | `ac13.py`'s conditions OK | INCONCLUSIVE |
@@ -192,7 +195,9 @@ unconfirmed is PASS.
   - The workflow runs one calibration job and three counted jobs, each on a fresh runner, then the aggregate.
   - Permissions: `contents: read`, no secrets, no login, no cache, no publishing. Actions are pinned by SHA.
   - `workflow_dispatch` runs only once the file is on main.
-  - Dispatch inputs are visible in the run, so only sha256 pins are inputs; the configuration is the committed file.
+  - **The committed `pins.json` is the freeze.** The two optional dispatch inputs can only repeat a committed pin
+    (`lab.sh` refuses a different value) or label a provisional run while the pin is empty; they never make a run count.
+    The configuration is the committed file, never an input.
   - **The limits are public anyway.** The field `summary-333.md`, which is posted on #333, prints the limits and the
     `ARTEX_ASM_*` values (`ac13.py` `render()`, "Settings:"). The committed `config.json`, the uploaded
     `schedule-settings.json` and `ac13.json` therefore disclose nothing the field summary does not. The scope, targets

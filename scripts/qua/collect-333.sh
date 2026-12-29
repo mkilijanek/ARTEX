@@ -13,7 +13,7 @@
 #
 # Usage:
 #   scripts/qua/collect-333.sh --night N --schedule SID --auth FILE \
-#       --window-start 2026-12-29T22:00:00+01:00 --window-end 2026-12-30T04:26:00+01:00
+#       --window-start "<RFC3339 start>" --window-end "<RFC3339 end>"
 # Options:
 #   --night N            1, 2 or 3.
 #   --schedule SID       the ASM schedule id.

@@ -2,7 +2,7 @@
 """AC13.1/2 lab evaluator for #333 (method: docs/runbooks/ac13-lab.md). Standard library only; run with python3 -I.
 
     lab_eval.py run --evidence DIR --lab LAB_JSON --hosts HOSTS_TSV --manifest MANIFEST --out FILE
-                    [--expect-config-sha256 HEX] [--frozen-ac13-sha256 HEX]
+                    [--pins PINS_JSON] [--expect-config-sha256 HEX] [--frozen-ac13-sha256 HEX]
         one lab run: ac13.py's checks 1 and 2 (from DIR/ac13.json, which the unchanged collect-333.sh and ac13.py
         wrote) plus the lab's own conditions. ac13.py's night-wide conditions that only the field has (preflight,
         night window, schedule and scope against night 1) are not lab conditions and are not read; check 3 and check 4
@@ -11,7 +11,8 @@
         the lab verdict over one calibration run and three counted runs, each from its own fresh environment.
 
 Verdicts: PASS, FAIL, INCONCLUSIVE, NOT_RUN. Nothing missing, skipped or unconfirmed is ever PASS. A run is provisional
-(INCONCLUSIVE) until ac13.py's frozen sha256 and the frozen QUA configuration's sha256 are given and match.
+(INCONCLUSIVE) until the ac13.py commit and sha256 and the configuration sha256 are committed in pins.json and match;
+an input never replaces a committed pin.
 """
 
 import argparse
@@ -195,21 +196,35 @@ def run(a):
     out["ac13"] = {"verdict": ac.get("verdict"), "logic_sha256": ac.get("logic_sha256"), "schema": ac.get("schema")}
     sh = lab.get("sha256") or {}
 
-    # provisional until both pins are given and match
-    fz = (a.frozen_ac13_sha256 or "").lower()
-    if not HEX64.fullmatch(fz):
-        cond("ac13_frozen", INCONCLUSIVE, "no frozen ac13.py sha256 given: provisional result")
-    elif ac.get("logic_sha256") != fz or sh.get("ac13_py") != fz:
+    # The committed pins.json is the freeze (owner O1, G2 C1/C2). Only committed pins can make a run count: an input
+    # given while a pin is empty labels a provisional run, and an input that differs from a committed pin is a conflict.
+    pins = (read_json(a.pins) if getattr(a, "pins", "") else None) or {}
+    pin_sha = str(pins.get("ac13_py_sha256") or "").lower()
+    pin_cfg = str(pins.get("config_sha256") or "").lower()
+    pin_commit = str(pins.get("ac13_py_commit") or "").lower()
+    in_sha = (a.frozen_ac13_sha256 or "").lower()
+    in_cfg = (a.expect_config_sha256 or "").lower()
+    conflicts = [n for n, pin, given in (("ac13.py sha256", pin_sha, in_sha), ("configuration sha256", pin_cfg, in_cfg))
+                 if pin and given and given != pin]
+    cond("pins", INCONCLUSIVE if conflicts else PASS,
+         ("an input differs from the committed pin: " + ", ".join(conflicts)) if conflicts else "no input differs from a committed pin")
+    at = lab.get("ac13_commit") or {}
+    if not HEX64.fullmatch(pin_sha) or not re.fullmatch(r"[0-9a-f]{40}", pin_commit):
+        cond("ac13_frozen", INCONCLUSIVE, "ac13.py commit and sha256 are not both committed in pins.json: provisional result")
+    elif ac.get("logic_sha256") != pin_sha or sh.get("ac13_py") != pin_sha:
         cond("ac13_frozen", INCONCLUSIVE, "ac13.py is not the frozen version")
+    elif at.get("commit") != pin_commit or at.get("sha256") != pin_sha:
+        cond("ac13_frozen", INCONCLUSIVE, "ac13.py at the pinned commit does not hash to the pinned sha256, or was not checked")
     else:
-        cond("ac13_frozen", PASS, "ac13.py is the frozen version")
-    xc = (a.expect_config_sha256 or "").lower()
-    if not HEX64.fullmatch(xc):
-        cond("config_frozen", INCONCLUSIVE, "no frozen QUA configuration sha256 given: provisional result")
-    elif sh.get("config") != xc:
+        cond("ac13_frozen", PASS, "ac13.py is the frozen version, as at the pinned commit")
+    if not HEX64.fullmatch(pin_cfg):
+        cond("config_frozen", INCONCLUSIVE, "no configuration sha256 committed in pins.json: provisional result")
+    elif sh.get("config") != pin_cfg:
         cond("config_frozen", INCONCLUSIVE, "the configuration is not the frozen QUA configuration")
     else:
         cond("config_frozen", PASS, "the configuration is the frozen QUA configuration")
+    out["pins"] = {"committed": {"ac13_py_commit": pin_commit, "ac13_py_sha256": pin_sha, "config_sha256": pin_cfg},
+                   "inputs": {"ac13_py_sha256": in_sha, "config_sha256": in_cfg}, "ac13_at_commit": at}
     ms = sha256(a.manifest)
     cond("manifest", PASS if ms and sh.get("manifest") == ms else INCONCLUSIVE,
          "the run used this manifest" if ms and sh.get("manifest") == ms else "the run did not record this manifest")
@@ -363,6 +378,7 @@ def main(argv):
         r.add_argument(k, required=True)
     r.add_argument("--expect-config-sha256", default="")
     r.add_argument("--frozen-ac13-sha256", default="")
+    r.add_argument("--pins", default="")
     g = sp.add_parser("aggregate")
     g.add_argument("--calibration", default="")
     g.add_argument("--counted", nargs="*", default=[])

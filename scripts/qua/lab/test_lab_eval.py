@@ -16,6 +16,7 @@ import lab_eval as le  # noqa: E402
 MANIFEST = os.path.join(HERE, "manifest.json")
 FROZEN = "a" * 64
 CONFIG = "c" * 64
+COMMIT = "1" * 40
 N = 128
 
 
@@ -75,6 +76,7 @@ class Fixture:
         lab = {"schema": "ac13-lab/1", "mode": mode, "label": label, "window_start": f"2026-12-29T10:0{run_id % 10}:00Z",
                "env": {"ARTEX_ASM_PARALLEL_SCANS": env.get("ARTEX_ASM_PARALLEL_SCANS", ""), "ARTEX_ASM_FILTERED_PROBE": env.get("ARTEX_ASM_FILTERED_PROBE", "")},
                "sha256": {"manifest": sha(MANIFEST), "config": CONFIG, "ac13_py": FROZEN, "lab_eval_py": "e" * 64, "lab_sh": "f" * 64},
+               "ac13_commit": {"commit": COMMIT, "sha256": FROZEN},
                "ci": {"run_id": "1", "job": "lab", "runner": label}, "images": [{"ref": "artex@sha256:x", "id": "sha256:y"}],
                "isolation": {"networks": [{"name": n, "internal": True} for n in ("ac13lab-lab", "ac13lab-prov", "ac13lab-ctl")],
                              "artex_default_route": default_route, "artex_route_entries": {"ipv4": 2, "ipv6": 1},
@@ -94,10 +96,14 @@ class Fixture:
             json.dump(d, w)
         return self
 
-    def evaluate(self, frozen=FROZEN, config=CONFIG):
+    def evaluate(self, frozen=FROZEN, config=CONFIG, commit=COMMIT, in_frozen="", in_config=""):
+        """frozen, config and commit are the values committed in pins.json; in_* are dispatch inputs."""
+        pins = os.path.join(self.dir, "pins.json")
+        with open(pins, "w") as f:
+            json.dump({"ac13_py_commit": commit, "ac13_py_sha256": frozen, "config_sha256": config}, f)
         a = types.SimpleNamespace(evidence=os.path.join(self.dir, "evidence"), lab=os.path.join(self.dir, "lab.json"),
-                                  hosts=os.path.join(self.dir, "hosts.tsv"), manifest=MANIFEST,
-                                  expect_config_sha256=config, frozen_ac13_sha256=frozen)
+                                  hosts=os.path.join(self.dir, "hosts.tsv"), manifest=MANIFEST, pins=pins,
+                                  expect_config_sha256=in_config, frozen_ac13_sha256=in_frozen)
         r = le.run(a)
         self.verdict_file = os.path.join(self.dir, "lab-verdict.json")
         with open(self.verdict_file, "w") as f:
@@ -277,6 +283,51 @@ class RunTests(unittest.TestCase):
     def test_calibration_needs_serial_env(self):
         r = Fixture(self.t, mode="calibration", rate=20.0, c1="FAIL", label="calibration-0", env={}).evaluate()
         self.assertEqual((r["verdict"], r["conditions"]["asm_env"]["verdict"]), ("INCONCLUSIVE", "INCONCLUSIVE"))
+
+    # ---- G2 C1/C2 on #807: the committed pins.json is the freeze ----
+    def test_commit_pin_empty(self):
+        r = Fixture(self.t).evaluate(commit="")
+        self.assertEqual((r["verdict"], r["conditions"]["ac13_frozen"]["verdict"]), ("INCONCLUSIVE", "INCONCLUSIVE"))
+
+    def test_commit_pin_empty_even_if_recorded_empty(self):
+        f = Fixture(self.t).patch("lab", lambda d: d["ac13_commit"].update(commit=""))
+        self.assertEqual(f.evaluate(commit="")["conditions"]["ac13_frozen"]["verdict"], "INCONCLUSIVE")
+
+    def test_commit_pin_not_a_commit(self):
+        self.assertEqual(Fixture(self.t).evaluate(commit="abc")["conditions"]["ac13_frozen"]["verdict"], "INCONCLUSIVE")
+
+    def test_ac13_at_commit_hashes_differently(self):
+        f = Fixture(self.t).patch("lab", lambda d: d["ac13_commit"].update(sha256="b" * 64))
+        self.assertEqual(f.evaluate()["conditions"]["ac13_frozen"]["verdict"], "INCONCLUSIVE")
+
+    def test_ac13_at_commit_not_checked(self):
+        f = Fixture(self.t).patch("lab", lambda d: d["ac13_commit"].update(sha256=""))
+        self.assertEqual(f.evaluate()["conditions"]["ac13_frozen"]["verdict"], "INCONCLUSIVE")
+
+    def test_run_recorded_another_commit(self):
+        f = Fixture(self.t).patch("lab", lambda d: d["ac13_commit"].update(commit="2" * 40))
+        self.assertEqual(f.evaluate()["conditions"]["ac13_frozen"]["verdict"], "INCONCLUSIVE")
+
+    def test_input_equal_to_committed_pin(self):
+        r = Fixture(self.t).evaluate(in_frozen=FROZEN, in_config=CONFIG)
+        self.assertEqual((r["verdict"], r["conditions"]["pins"]["verdict"]), ("PASS", "PASS"))
+
+    def test_input_differs_from_committed_pin(self):
+        for kw in ({"in_frozen": "b" * 64}, {"in_config": "d" * 64}):
+            r = Fixture(tempfile.mkdtemp(dir=self.t)).evaluate(**kw)
+            self.assertEqual((r["verdict"], r["conditions"]["pins"]["verdict"]), ("INCONCLUSIVE", "INCONCLUSIVE"), kw)
+
+    def test_input_without_committed_pin_is_provisional(self):
+        r = Fixture(self.t).evaluate(frozen="", config="", in_frozen=FROZEN, in_config=CONFIG)
+        self.assertEqual((r["verdict"], r["conditions"]["ac13_frozen"]["verdict"], r["conditions"]["config_frozen"]["verdict"]),
+                         ("INCONCLUSIVE", "INCONCLUSIVE", "INCONCLUSIVE"))
+
+    def test_no_pins_file(self):
+        f = Fixture(self.t)
+        a = types.SimpleNamespace(evidence=os.path.join(f.dir, "evidence"), lab=os.path.join(f.dir, "lab.json"),
+                                  hosts=os.path.join(f.dir, "hosts.tsv"), manifest=MANIFEST, pins="",
+                                  expect_config_sha256=CONFIG, frozen_ac13_sha256=FROZEN)
+        self.assertEqual(le.run(a)["verdict"], "INCONCLUSIVE")
 
     def test_partial_run(self):
         self.assertEqual(Fixture(self.t, status="partial").evaluate()["verdict"], "INCONCLUSIVE")
