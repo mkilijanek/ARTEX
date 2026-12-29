@@ -153,6 +153,9 @@ type Server struct {
 	// concurrency reconcile). Nothing in production waits on it; a test that replaces s.ctx after New waits first.
 	startWG sync.WaitGroup
 	side    *sideQuestionState
+
+	// retestSweepDone is closed when the start-time sweep of retest sandboxes has returned.
+	retestSweepDone chan struct{}
 	// det is the detection engine (issue #94). It always exists; its workers run only with ARTEX_DETECTION=on.
 	det *detectionEngine
 }
@@ -200,6 +203,11 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		o(s)
 	}
 	s.engine.SetSandbox(s.sandboxClient, s.sandboxMode, dataDir)
+	s.retestSweepDone = make(chan struct{})
+	go func() {
+		defer close(s.retestSweepDone)
+		s.sweepRetestSandboxes(m.interruptedRetests)
+	}()
 	if s.sandboxMode != "" {
 		agent.SetSandboxExecutor(&agent.SandboxExecutor{
 			Mode:          s.sandboxMode,
@@ -4531,6 +4539,11 @@ func atoiDefault(s string, d int) int {
 // pause is then persisted (tasks.paused/paused_at) so it survives a restart exactly like a user pause (issue 188). Persisting takes
 // concMu and waits for the task operation barrier, so it runs off the calling worker goroutine.
 func (s *Server) onSandboxUnavailable(taskID string, err error) {
+	if _, perr := strconv.ParseInt(taskID, 10, 64); perr != nil {
+		// Not a task: a retest's own sandbox (retest-<id>, #774). Its call fails; no task is paused.
+		log.Printf("[sandbox] runner unavailable for %s (%v); the call is refused (no local fallback)", taskID, err)
+		return
+	}
 	log.Printf("[sandbox] runner unavailable for task %s (%v): pausing task (no local fallback)", taskID, err)
 	cause := agent.Causef(agent.AbortPausedRunnerUnavailable.Code, agent.AbortPausedRunnerUnavailable.Short, "%s: %v", agent.AbortPausedRunnerUnavailable.Text, err)
 	s.engine.Pause(taskID, cause)

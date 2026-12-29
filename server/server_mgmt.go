@@ -176,6 +176,7 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		if derr != nil && !errors.Is(derr, sandbox.ErrNotFound) {
 			log.Printf("[sandbox] delete task %s container resources: %v", id, derr)
 		}
+		opts.keepRetests, opts.keepAllRetests = s.removeTaskRetestSandboxes(r.Context(), id)
 	}
 	result, err := s.m.DeleteTask(id, opts)
 	if err != nil {

@@ -565,6 +565,12 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 			if !started {
 				return
 			}
+			// Only this executing turn gets a sandbox: its own worker with the
+			// finding's task scope (#774). Sealed follow-up turns get none, so their
+			// Bash and WebFetch stay refused.
+			var closeSandbox func()
+			ctx, closeSandbox = s.withRetestSandbox(ctx, r)
+			defer closeSandbox()
 		}
 	}
 	// The detector's first turn runs its detection run (issue 89); a follow-up turn may explain the sealed result,

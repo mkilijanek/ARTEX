@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -222,6 +223,11 @@ type DeleteTaskOptions struct {
 	DeleteFiles      bool `json:"delete_files"`
 	DeleteFindings   bool `json:"delete_findings"`
 	DeleteLLMRecords bool `json:"delete_llm_records"`
+
+	// keepRetests are retests whose runner sandbox may still exist: their workspaces stay so
+	// the start-time sweep still finds them. keepAllRetests keeps every retest workspace.
+	keepRetests    map[int64]bool
+	keepAllRetests bool
 }
 
 // DeleteTaskResult makes destructive cleanup auditable to API callers.
@@ -234,6 +240,10 @@ type DeleteTaskResult struct {
 	FindingsDeleted   int64  `json:"findings_deleted"`
 	LLMRecordsDeleted int64  `json:"llm_records_deleted"`
 	CleanupWarning    string `json:"cleanup_warning,omitempty"`
+	// RetestWorkspacesKept counts the retest workspaces (tasks/retest-<id>) a files delete
+	// kept because the runner could not remove their sandboxes. The start sweep removes the
+	// sandboxes only; the workspaces stay on disk until removed by hand (docs/SANDBOX.md).
+	RetestWorkspacesKept int `json:"retest_workspaces_kept,omitempty"`
 }
 
 // Manager owns the PostgreSQL data source (asset graph + every task's exploration
@@ -246,6 +256,10 @@ type Manager struct {
 	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
 	interceptor *intercept.Interceptor // user-configured tool-call interception rules
 	toolRAG     *toolRAGWriter         // Tool RAG observation writer; stopped first in Close
+
+	// interruptedRetests are the retests a previous server process left running; their
+	// runner sandboxes (retest-<id>) are removed once the runner client is wired (#774).
+	interruptedRetests []int64
 
 	companyMu sync.Mutex // serializes task/company-scope commits with live handle registration
 	// taskStateMu preserves commit order between PostgreSQL lifecycle writes and
@@ -393,6 +407,14 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
+	var interrupted []int64
+	if active, err := pg.ListActiveFindingRetests(context.Background()); err != nil {
+		log.Printf("[retest] list retests interrupted by the restart: %v; their runner sandboxes are not removed", err)
+	} else {
+		for _, r := range active {
+			interrupted = append(interrupted, r.ID)
+		}
+	}
 	if err := pg.RecoverFindingRetests(); err != nil {
 		pg.Close()
 		return nil, fmt.Errorf("recover finding retests: %w", err)
@@ -403,7 +425,7 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 	} else {
 		log.Printf("[detect] recovered stopped=%d queued=%d", stopped, queued)
 	}
-	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg), toolRAG: newToolRAGWriter(pg.InsertToolRAGObservation), egressAddr: traffic.DefaultEgressAddr}
+	m := &Manager{interruptedRetests: interrupted, dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg), toolRAG: newToolRAGWriter(pg.InsertToolRAGObservation), egressAddr: traffic.DefaultEgressAddr}
 	if proxyAddr != "" {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
 		if err != nil {
@@ -1638,7 +1660,25 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 
 	var fileStage *taskFileDeleteStage
 	if opts.DeleteFiles {
-		fileStage, err = stageTaskFiles(m.dir, id, registered.ExplorationID)
+		// The workspaces of the retests of this task's findings (tasks/retest-<id>) go with
+		// the task's own workspace, staged and committed or rolled back together (#774).
+		retests, err := m.pg.FindingRetestIDsForTask(n)
+		if err != nil {
+			return result, fmt.Errorf("list the task's retests: %w", err)
+		}
+		retests = slices.DeleteFunc(retests, func(rid int64) bool {
+			if !opts.keepAllRetests && !opts.keepRetests[rid] {
+				return false
+			}
+			if _, err := os.Lstat(filepath.Join(m.dir, "tasks", retestSandboxKey(rid))); err == nil {
+				result.RetestWorkspacesKept++
+			}
+			return true
+		})
+		if result.RetestWorkspacesKept > 0 {
+			log.Printf("[task-delete] WARNING: task %s: kept %d retest workspace(s) whose runner sandbox may remain; the sweep at the next start removes the sandboxes; then remove the workspaces data/tasks/retest-<id> by hand (see docs/SANDBOX.md)", id, result.RetestWorkspacesKept)
+		}
+		fileStage, err = stageTaskFiles(m.dir, id, registered.ExplorationID, retests...)
 		if err != nil {
 			return result, err
 		}
@@ -1757,17 +1797,24 @@ type taskFileDeleteStage struct {
 	done     bool
 }
 
-// stageTaskFiles atomically renames the task workspace and owned transcripts to
-// a same-filesystem staging directory. The trailing dash in the transcript
-// prefix is significant: exploration 12 must not match exploration 123.
-func stageTaskFiles(dataDir, taskID string, explorationID int64) (*taskFileDeleteStage, error) {
+// stageTaskFiles atomically renames the task workspace, the workspaces of the given
+// retests (tasks/retest-<id>) and owned transcripts to a same-filesystem staging
+// directory. The trailing dash in the transcript prefix is significant: exploration 12
+// must not match exploration 123.
+func stageTaskFiles(dataDir, taskID string, explorationID int64, retestIDs ...int64) (*taskFileDeleteStage, error) {
 	stage := &taskFileDeleteStage{}
 	var targets []string
-	taskDir := filepath.Join(dataDir, "tasks", taskID)
-	if _, err := os.Lstat(taskDir); err == nil {
-		targets = append(targets, taskDir)
-	} else if !os.IsNotExist(err) {
-		return nil, err
+	dirs := []string{taskID}
+	for _, id := range retestIDs {
+		dirs = append(dirs, retestSandboxKey(id))
+	}
+	for _, name := range dirs {
+		dir := filepath.Join(dataDir, "tasks", name)
+		if _, err := os.Lstat(dir); err == nil {
+			targets = append(targets, dir)
+		} else if !os.IsNotExist(err) {
+			return nil, err
+		}
 	}
 
 	transcriptDir := filepath.Join(dataDir, "transcripts")
