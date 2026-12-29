@@ -77,10 +77,18 @@ envget() {
 	printf '%s' "$val"
 }
 
+# Nothing of an earlier collection into this directory may be read as tonight's: every file written below is removed
+# first, so a command that fails leaves its file absent (ac13.py: INCONCLUSIVE). Only what this script writes.
+(cd "$E" && rm -rf runs/[0-9]* && rm -f runs.json .schedule.json schedule-settings.json schedule-check.txt preflight.txt \
+	image-after.txt container-started.txt asm-env.txt server.log server-log-earliest.txt meta.json SHA256SUMS .sums.tmp \
+	ac13.json summary-333.md) || { note "cannot clear the earlier collection in $E"; exit 1; }
+
 # ---- the runs of tonight's window (owner decision 2026-12-29, variant A: all runs of the schedule in the window) -------
 # limit=500 is the most the API returns; ac13.py refuses a list cut before the window start (INCONCLUSIVE)
 curl "${A[@]}" "$API/api/asm/schedules/$SID/runs?limit=500" > "$E/runs.json" || { note "cannot list the runs of schedule $SID"; exit 1; }
-mapfile -t RIDS < <(python3 -I "$HERE/ac13.py" window-runs "$E/runs.json" --schedule "$SID" --window-start "$WS" --window-end "$WE") || exit 1
+# captured first: mapfile does not see the exit status of a process substitution
+RUN_IDS=$(python3 -I "$HERE/ac13.py" window-runs "$E/runs.json" --schedule "$SID" --window-start "$WS" --window-end "$WE") || exit 1
+mapfile -t RIDS < <(printf '%s' "$RUN_IDS")
 for r in "${RIDS[@]}"; do [[ "$r" =~ ^[0-9]+$ ]] || { note "unexpected run id"; exit 1; }; done
 note "finished runs of the schedule in the window: ${#RIDS[@]} (unfinished, skipped and missing slots are judged by ac13.py)"
 
@@ -89,7 +97,7 @@ SCOPE_HASH=""
 if curl "${A[@]}" "$API/api/asm/schedules/$SID" > "$E/.schedule.json"; then
 	SCOPE_HASH=$(jq -cS '.scope' "$E/.schedule.json" | sha256sum | cut -c1-64)
 	SCHED_HASH=$(jq -cS 'del(.last_slot) | .scope = "<hashed>" | .prompt = (.prompt | length)' "$E/.schedule.json" | sha256sum | cut -c1-64)
-	jq -cS '{enabled, cron, timezone, window_start, window_end, limits, retention_runs, actions_log_runs, inventory_size}' "$E/.schedule.json" > "$E/schedule-settings.json"
+	jq -cS '{enabled, cron, timezone, window_start, window_end, limits, retention_runs, actions_log_runs, inventory_size}' "$E/.schedule.json" > "$E/schedule-settings.json" || rm -f "$E/schedule-settings.json"
 	rm -f "$E/.schedule.json"
 	B="$STATE/baseline"
 	{
@@ -101,15 +109,16 @@ else
 fi
 # this night's preflight report (the newest one)
 PF=$(find "$STATE" -maxdepth 1 -name "preflight-night$NIGHT-*.txt" 2>/dev/null | sort | tail -n1)
-[ -n "$PF" ] && cp "$PF" "$E/preflight.txt"
+if [ -n "$PF" ]; then cp "$PF" "$E/preflight.txt" || rm -f "$E/preflight.txt"; fi
 
 # ---- the image and container after the night ---------------------------------------------------------------------------
 CID=$(docker compose ps -q artex 2>/dev/null | head -n1)
 if [ -n "$CID" ]; then
 	IMG=$(docker inspect --format '{{.Image}}' "$CID")
-	docker image inspect --format '{{join .RepoDigests "\n"}}' "$IMG" > "$E/image-after.txt"
-	docker inspect --format '{{.State.StartedAt}}' "$CID" > "$E/container-started.txt"
-	docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$CID" | grep -E '^ARTEX_ASM_(PARALLEL_SCANS|FILTERED_PROBE)=' > "$E/asm-env.txt" || true
+	docker image inspect --format '{{join .RepoDigests "\n"}}' "$IMG" > "$E/image-after.txt" || rm -f "$E/image-after.txt"
+	docker inspect --format '{{.State.StartedAt}}' "$CID" > "$E/container-started.txt" || rm -f "$E/container-started.txt"
+	docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$CID" | grep -E '^ARTEX_ASM_(PARALLEL_SCANS|FILTERED_PROBE)=' > "$E/asm-env.txt"
+	[ "${PIPESTATUS[0]}" = 0 ] || rm -f "$E/asm-env.txt" # no matching variable is normal; a failed inspect is not
 fi
 
 COLLECTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -119,6 +128,7 @@ for RID in "${RIDS[@]}"; do
 	mkdir -p "$R"
 	curl "${A[@]}" "$API/api/asm/runs/$RID" > "$R/run-full.json" || { rm -f "$R/run-full.json"; note "cannot read run $RID"; }
 	if ! { curl "${A[@]}" -o "$R/artifacts.zip" "$API/api/asm/runs/$RID/artifacts.zip" && unzip -o -q "$R/artifacts.zip" -d "$R/artifacts"; }; then
+		rm -rf "$R/artifacts" "$R/artifacts.zip" # a partly fetched or partly unpacked archive is not evidence
 		note "cannot fetch the artifacts of run $RID: its checks 1 and 2 will be INCONCLUSIVE"
 	fi
 	FIN=$(jq -r '.run.finished_at // empty' "$R/run-full.json" 2>/dev/null)
@@ -188,6 +198,8 @@ if [ -n "$CID" ]; then
 		--until "$(date -u -d "@$((LAST + 900))" +%Y-%m-%dT%H:%M:%SZ)" artex > "$E/server.log" 2>/dev/null || rm -f "$E/server.log"
 	# the oldest retained line: the log covers the window only if it reaches back before the window opened
 	docker compose logs --timestamps --no-color --no-log-prefix artex 2>/dev/null | head -n1 | cut -d' ' -f1 > "$E/server-log-earliest.txt"
+	# head closes the pipe early, so the pipeline's status says nothing: only an empty result is a failure
+	[ -s "$E/server-log-earliest.txt" ] || rm -f "$E/server-log-earliest.txt"
 fi
 
 # the digests the night-1 preflight accepted: the pinned one and, if the host runs it, its platform image (owner Q2)
@@ -196,7 +208,7 @@ RIDS_JSON=$(printf '%s\n' "${RIDS[@]}" | jq -R 'select(. != "") | tonumber' | jq
 jq -n --argjson night "$NIGHT" --argjson sid "$SID" --argjson rids "${RIDS_JSON:-[]}" --arg ws "$WS" --arg we "$WE" --arg pinned "$PINNED" \
 	--arg collected "$COLLECTED" --arg scope "$SCOPE_HASH" --argjson accepted "${ACCEPTED:-[]}" \
 	'{night: $night, schedule_id: $sid, collected_runs: $rids, window_start: $ws, window_end: $we, pinned: $pinned,
-	  accepted_digests: ($accepted + [$pinned] | unique), collected_at: $collected, scope_hash: $scope}' > "$E/meta.json"
+	  accepted_digests: ($accepted + [$pinned] | unique), collected_at: $collected, scope_hash: $scope}' > "$E/meta.json" || rm -f "$E/meta.json"
 
 # shellcheck disable=SC2094 # find excludes the file being written
 (cd "$E" && find . -type f ! -name SHA256SUMS ! -name .sums.tmp ! -name 'summary-333.md' ! -name ac13.json -print0 | sort -z | xargs -0 sha256sum > .sums.tmp && mv .sums.tmp SHA256SUMS)
