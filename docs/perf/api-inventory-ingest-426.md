@@ -22,7 +22,7 @@
 > - **Post-release** (not in 0.9.0): retention prune outside the import transaction, skipping unchanged imports, fewer
 >   FK checks, fewer indexes on the write path, `fillfactor` (migration).
 >
-> The measurements below predate the fixes C1 measured and are kept as history.
+> The measurements below are the earlier #426 re-measurement, kept as history; the threshold uses C1's later diagnostic above.
 
 Scope: where the time of a maximum-size ingest (2,000 operations x 10 parameters) goes, at 50 % and 100 % of the
 schedule limits, and whether batched writes would bring a maximum-size offline import under `asmImportTimeout` (10 s).

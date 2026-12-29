@@ -4,9 +4,32 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sync"
 	"testing"
-	"time"
 )
+
+// apiExpiringCtx is a context whose deadline passes exactly when expire is called (no timer, so a slow runner cannot
+// let it pass before the transaction reaches the stage under test).
+type apiExpiringCtx struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func newAPIExpiringCtx() *apiExpiringCtx {
+	return &apiExpiringCtx{Context: context.Background(), done: make(chan struct{})}
+}
+
+func (c *apiExpiringCtx) expire()               { c.once.Do(func() { close(c.done) }) }
+func (c *apiExpiringCtx) Done() <-chan struct{} { return c.done }
+func (c *apiExpiringCtx) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
 
 // Issue #426 variant (a): a longer import deadline does not change the transaction. An ingest whose deadline passes in
 // the middle of the transaction (after each stage of the fault injector, including right before COMMIT) fails and
@@ -58,17 +81,17 @@ func TestAPIInventoryIngestDeadlineOverrunLeavesNothing(t *testing.T) {
 		t.Helper()
 		before := apiAllTableTotals(t, d, sid)
 		for _, stage := range []string{"after_inventory", "after_claims", "after_operation_claims", "before_commit"} {
-			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			ctx := newAPIExpiringCtx()
 			reached := false
 			opt := apiIngestOptions{fault: func(s string) error {
 				if s == stage {
 					reached = true
-					<-ctx.Done() // the deadline passes inside the transaction
+					ctx.expire() // the deadline passes inside the transaction
 				}
 				return nil
 			}}
 			_, err := d.ingestAPIRevision(ctx, in, opt)
-			cancel()
+			ctx.expire()
 			if !reached {
 				t.Fatalf("%s %s: the stage was not reached", label, stage)
 			}
