@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 
-### Security: task scope and task rules in every sandbox mode, for tasks and retests (Refs #794, Refs #559)
+### Security: task scope and task rules in every sandbox mode, for tasks and retests; remote MCP disabled for them (Refs #794, Refs #805, Refs #559)
 
 - **Behaviour change for `ARTEX_SANDBOX=off`** (with or without the administrator LAB mode). A task's authorised scope
   (`task_scope`), its target rules and the global target rules now apply cumulatively to every run bound to the task:
@@ -20,8 +20,19 @@ All notable changes to this project are documented in this file. The format is b
 - A finding retest now runs under the block and allow rules of the finding's task in every mode (it used to get the
   global rules only), on its executing turn and on every follow-up turn. A retest whose finding is gone or cannot be
   read is refused instead of running with the global rules.
-- Conversations bound to no task are unchanged. `ARTEX_SANDBOX=required` is unchanged. Remote MCP servers are not yet
-  confined (pending decision). See `docs/SANDBOX.md`, "What `off` mode refuses to task runs and retests".
+- **Deliberate, temporary restriction: remote MCP tools are disabled for task runs and retests in every mode** (also
+  with `ARTEX_SANDBOX=required` and in LAB). A remote MCP server (`http`, `sse`) makes its own connections, so a task's
+  scope cannot be enforced on them. Task-bound runs do not connect remote MCP servers, do not get their tools, and a
+  call that still arrives is refused with a message saying so. MCP server configurations are kept, and conversations
+  that belong to no task use them as before. Per-server and per-tool declarations, scope enforcement and per-task
+  authorisation follow after the release (#805).
+- Every such refusal (a withheld tool, a refused call, an MCP server not started or not connected) is written to the
+  server log as `[audit] scope-refusal …`, without the call's arguments or results.
+- A retest of a finding that belongs to no task (never filed by one, or its task was deleted) is refused (HTTP 409 at
+  start; any turn of an existing one is refused and the retest sealed). A task deleted during a run makes its target
+  rules unavailable, so the run's fetches are refused instead of falling back to the global rules.
+- Conversations bound to no task are unchanged; `ARTEX_SANDBOX=required` is unchanged apart from remote MCP. See
+  `docs/SANDBOX.md`, "What `off` mode refuses to task runs and retests", and `docs/mcp-remote-clients.md`.
 
 
 ### Removed: Java, jadx and the build-only packages from the panel image (Refs #747, Refs #559)

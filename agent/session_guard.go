@@ -57,7 +57,7 @@ type SessionInfo struct {
 	// scopeBound and unenforceable are set by newSession for a task-bound run outside required mode (#794): the
 	// session's tools that the task scope cannot confine are refused by name before every call.
 	scopeBound    bool
-	unenforceable map[string]bool
+	unenforceable map[string]string // tool name -> kind (scopeKindProcess, scopeKindRemoteMCP)
 }
 
 // newSession builds a session. It refuses a nil tool list and any option set that would hand the
@@ -105,17 +105,19 @@ func newSession(ctx context.Context, opts agentcore.Options, info SessionInfo) (
 		// are not routed through the sandbox executor; drop them for every session kind.
 		opts.DisableBackgroundTasks = true
 	}
-	if !SandboxRequired() && ScopeTaskID(ctx) > 0 {
-		// A run bound to a task outside required mode (#794): a tool that starts a process on the server cannot be
-		// confined to the task's authorised scope there, so the session does not get it, whatever the isolation status
-		// or the LAB mode; guardHooks.PreToolUse refuses such a call again by name, and the marked tools refuse it
-		// themselves.
+	if ScopeTaskID(ctx) > 0 {
+		// A run bound to a task (#794): a tool the task's authorised scope cannot confine is not given to the session:
+		// with ARTEX_SANDBOX=off the tools that start a process on the server, and in every mode the remote MCP tools,
+		// whatever the isolation status or the LAB mode. guardHooks.PreToolUse refuses such a call again by name, and
+		// the marked tools refuse it themselves.
 		info.scopeBound = true
-		info.unenforceable = map[string]bool{}
+		info.unenforceable = map[string]string{}
 		var dropped []string
-		opts.Tools, opts.DeferredTools, dropped = dropScopeUnenforceable(opts.Tools, opts.DeferredTools, info.unenforceable)
-		opts.DisableBackgroundTasks = true
-		reportScopeDropped(info, dropped)
+		opts.Tools, opts.DeferredTools, dropped = dropScopeUnenforceable(ctx, opts.Tools, opts.DeferredTools, info.unenforceable)
+		if !SandboxRequired() {
+			opts.DisableBackgroundTasks = true
+		}
+		reportScopeDropped(ctx, info, dropped)
 	}
 	iso := sandbox.Current()
 	// Fail-closed (#673, docs/tool-isolation.md "Deployment modes"): the centralized check decides whether the work's
@@ -181,17 +183,20 @@ func executionCapable(opts agentcore.Options, info SessionInfo) bool {
 	return false
 }
 
-// dropScopeUnenforceable removes from a task-bound session outside required mode every tool the task scope cannot
-// confine (refusedForScope) and every deferred name of such a class, recording the marked names in marked. The
-// results are never nil for a non-nil input, so an empty session stays "no tools".
-func dropScopeUnenforceable(tools []actool.CoreTool, deferred []string, marked map[string]bool) (kept []actool.CoreTool, keptDeferred, dropped []string) {
+// dropScopeUnenforceable removes from a task-bound session every tool the task scope cannot confine in the current
+// mode (toolScopeKind, scopeRefusal) and every deferred name of such a tool, recording each marked tool's kind in
+// marked (also the ones kept, so the per-call hook knows them). The results are never nil for a non-nil input, so an
+// empty session stays "no tools".
+func dropScopeUnenforceable(ctx context.Context, tools []actool.CoreTool, deferred []string, marked map[string]string) (kept []actool.CoreTool, keptDeferred, dropped []string) {
 	kept = make([]actool.CoreTool, 0, len(tools))
 	for _, t := range tools {
-		if refusedForScope(t) {
-			if isScopeUnenforceable(t) {
-				marked[t.Name()] = true
-			}
+		kind := toolScopeKind(t)
+		if kind != "" && !processToolClass(t.Name()) {
+			marked[t.Name()] = kind
+		}
+		if kind != "" && scopeRefusal(ctx, kind, t.Name()) != "" {
 			dropped = append(dropped, t.Name())
+			AuditScopeRefusal(ctx, "assembly", kind, t.Name())
 			continue
 		}
 		kept = append(kept, t)
@@ -200,7 +205,11 @@ func dropScopeUnenforceable(tools []actool.CoreTool, deferred []string, marked m
 		keptDeferred = make([]string, 0, len(deferred))
 	}
 	for _, n := range deferred {
-		if processToolClass(n) || marked[n] {
+		kind := marked[n]
+		if processToolClass(n) {
+			kind = scopeKindProcess
+		}
+		if kind != "" && scopeRefusal(ctx, kind, n) != "" {
 			dropped = append(dropped, n)
 			continue
 		}
@@ -209,13 +218,20 @@ func dropScopeUnenforceable(tools []actool.CoreTool, deferred []string, marked m
 	return kept, keptDeferred, dropped
 }
 
-// reportScopeDropped says, in the log and in the session's activity trace, which tools a task-bound session outside
-// required mode does not get and why.
-func reportScopeDropped(info SessionInfo, dropped []string) {
+// reportScopeDropped says, in the log and in the session's activity trace, which tools a task-bound session does not
+// get and why.
+func reportScopeDropped(ctx context.Context, info SessionInfo, dropped []string) {
 	if len(dropped) == 0 {
 		return
 	}
-	msg := fmt.Sprintf("ARTEX_SANDBOX=off: %d tool(s) that would run on the ARTEX server are not available to this task-bound session, because the task's authorised scope (task_scope) cannot be enforced on them there: %s. WebFetch and http tools stay available within the task's scope.", len(dropped), strings.Join(dropped, ", "))
+	why := "remote MCP tools are disabled for task runs and retests in v0.9.0m (the remote server's connections cannot be confined to the task's scope)"
+	if !SandboxRequired() {
+		why = "with ARTEX_SANDBOX=off, tools that would run on the ARTEX server, and in every mode remote MCP tools, cannot be confined to the task's authorised scope (task_scope)"
+	}
+	msg := fmt.Sprintf("%d tool(s) are not available to this task-bound session: %s. Withheld: %s.", len(dropped), why, strings.Join(dropped, ", "))
+	if !SandboxRequired() {
+		msg = "ARTEX_SANDBOX=off: " + msg + " WebFetch and http tools stay available within the task's scope."
+	}
 	log.Printf("[task-scope] session %s/%s: %s", info.Kind, info.ID, msg)
 	if info.Emit != nil {
 		info.Emit(db.Activity{Worker: "system", Kind: "text", Summary: msg, Detail: msg})
@@ -327,8 +343,13 @@ func (h *guardHooks) PreToolUse(ctx context.Context, name string, input []byte) 
 		return true, fmt.Sprintf("tool %s is not in this restricted session's allow list", name), nil
 	}
 	// A task-bound run outside required mode: a process-starting tool is refused on every call (#794).
-	if h.info.scopeBound && (processToolClass(name) || h.info.unenforceable[name]) {
-		if msg := ProcessToolRefusal(ctx, name); msg != "" {
+	if h.info.scopeBound {
+		kind := h.info.unenforceable[name]
+		if processToolClass(name) {
+			kind = scopeKindProcess
+		}
+		if msg := scopeRefusal(ctx, kind, name); msg != "" {
+			AuditScopeRefusal(ctx, "call", kind, name)
 			return true, msg, nil
 		}
 	}

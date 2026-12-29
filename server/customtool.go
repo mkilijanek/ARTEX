@@ -381,6 +381,7 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 		return actool.Errorf("script code is empty"), nil
 	}
 	if msg := agent.ProcessToolRefusal(ctx, "script tool "+key); msg != "" {
+		agent.AuditScopeRefusal(ctx, "call", "process", key)
 		return actool.Errorf(msg), nil // a task-bound run outside required mode (#794)
 	}
 	if agent.SandboxRequired() {

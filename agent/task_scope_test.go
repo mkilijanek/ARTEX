@@ -49,7 +49,6 @@ func chatCtx() context.Context {
 	return WithRunInfo(context.Background(), RunInfo{SessionID: "conv-2"})
 }
 
-
 func TestOffModeScopeByRun(t *testing.T) {
 	withScope(t, []string{"in.example"}, []string{"192.0.2.0/24"}, nil)
 	if ScopeTaskID(taskCtx()) != 7 || ScopeTaskID(retestCtx()) != 7 || ScopeTaskID(chatCtx()) != 0 {
@@ -216,7 +215,7 @@ func TestTaskScopeMarkedToolRefused(t *testing.T) {
 		return actool.Text("ran"), nil
 	}})
 	tool := DecorateTool(ScopeUnenforceableTool(inner), "", nil)
-	if !isScopeUnenforceable(tool) || isScopeUnenforceable(inner) {
+	if scopeKindOf(tool) != scopeKindProcess || scopeKindOf(inner) != "" {
 		t.Fatal("mark not found through the decorator chain")
 	}
 	res, _ := tool.Call(taskCtx(), json.RawMessage(`{}`), &actool.ToolContext{})
@@ -238,13 +237,13 @@ func TestTaskScopeSessionDropsAndHookRefuses(t *testing.T) {
 		}})
 	}
 	tools := []actool.CoreTool{NewBashTool(), mk("shell_open"), mk("Monitor"), ScopeUnenforceableTool(mk("stdio_tool")), mk("Read"), mk("http_tool")}
-	marked := map[string]bool{}
-	kept, keptDeferred, dropped := dropScopeUnenforceable(tools, []string{"Bash", "shell_send", "http_tool", "stdio_tool"}, marked)
+	marked := map[string]string{}
+	kept, keptDeferred, dropped := dropScopeUnenforceable(taskCtx(), tools, []string{"Bash", "shell_send", "http_tool", "stdio_tool"}, marked)
 	var names []string
 	for _, k := range kept {
 		names = append(names, k.Name())
 	}
-	if strings.Join(names, ",") != "Read,http_tool" || strings.Join(keptDeferred, ",") != "http_tool" || len(dropped) != 7 || !marked["stdio_tool"] {
+	if strings.Join(names, ",") != "Read,http_tool" || strings.Join(keptDeferred, ",") != "http_tool" || len(dropped) != 7 || marked["stdio_tool"] != scopeKindProcess {
 		t.Fatalf("kept %v deferred %v dropped %v marked %v", names, keptDeferred, dropped, marked)
 	}
 
@@ -262,7 +261,7 @@ func TestTaskScopeSessionDropsAndHookRefuses(t *testing.T) {
 		t.Fatalf("the drop is not reported: %v", emitted)
 	}
 
-	h := newGuardHooks(nil, SessionInfo{Kind: "worker", scopeBound: true, unenforceable: map[string]bool{"stdio_tool": true}})
+	h := newGuardHooks(nil, SessionInfo{Kind: "worker", scopeBound: true, unenforceable: map[string]string{"stdio_tool": scopeKindProcess}})
 	for _, n := range []string{"Bash", "shell_open", "TaskOutput", "stdio_tool"} {
 		if deny, why, _ := h.PreToolUse(taskCtx(), n, nil); !deny || !strings.Contains(why, n+" refused") {
 			t.Fatalf("%s: deny=%v %q", n, deny, why)
@@ -297,5 +296,64 @@ func TestTaskScopeRequiredModeUnchanged(t *testing.T) {
 	}
 	if n.Load() != 0 {
 		t.Fatal("required mode consulted the off-mode scope loader")
+	}
+}
+
+// Remote MCP (owner decision option 1, #794/#805): a task-bound run is refused a remote MCP tool in every mode, the
+// refusal is audited, and a conversation bound to no task keeps it.
+func TestRemoteMCPToolRefusedToTaskBoundRunsInEveryMode(t *testing.T) {
+	var ran atomic.Int32
+	inner := actool.Build(actool.Spec{Name: "remote_tool", Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
+		ran.Add(1)
+		return actool.Text("ran"), nil
+	}})
+	tool := DecorateTool(RemoteMCPTool(inner), "", nil)
+	if scopeKindOf(tool) != scopeKindRemoteMCP {
+		t.Fatal("remote mark not found through the decorator chain")
+	}
+	for _, mode := range []string{"off", "required"} {
+		t.Run(mode, func(t *testing.T) {
+			if mode == "required" {
+				SetSandboxExecutor(&SandboxExecutor{Mode: sandbox.ModeRequired})
+				t.Cleanup(func() { SetSandboxExecutor(nil) })
+			}
+			logs := captureLog(t)
+			for name, ctx := range map[string]context.Context{"task": taskCtx(), "retest": retestCtx()} {
+				res, _ := tool.Call(ctx, json.RawMessage(`{}`), &actool.ToolContext{})
+				if !res.IsError || !strings.Contains(res.Flatten(), "remote_tool refused: remote MCP tools are disabled for task runs and retests in ARTEX v0.9.0m") {
+					t.Fatalf("%s: %q", name, res.Flatten())
+				}
+			}
+			if ran.Load() != 0 {
+				t.Fatal("a remote MCP tool ran for a task-bound run")
+			}
+			out := logs.String()
+			if !strings.Contains(out, "[audit] scope-refusal stage=call kind=remote-mcp tool=remote_tool task=7 run=task") ||
+				!strings.Contains(out, "kind=remote-mcp tool=remote_tool task=7 run=retest") || !strings.Contains(out, "sandbox="+mode) {
+				t.Fatalf("refusal not audited: %s", out)
+			}
+			// Session assembly withholds it and the hook refuses it, in this mode too.
+			marked := map[string]string{}
+			kept, _, dropped := dropScopeUnenforceable(taskCtx(), []actool.CoreTool{tool}, nil, marked)
+			if len(kept) != 0 || len(dropped) != 1 || marked["remote_tool"] != scopeKindRemoteMCP {
+				t.Fatalf("assembly kept %d dropped %v", len(kept), dropped)
+			}
+			h := newGuardHooks(nil, SessionInfo{Kind: "worker", scopeBound: true, unenforceable: marked})
+			if deny, why, _ := h.PreToolUse(taskCtx(), "remote_tool", nil); !deny || !strings.Contains(why, "remote MCP tools are disabled") {
+				t.Fatalf("hook: deny=%v %q", deny, why)
+			}
+			if !strings.Contains(logs.String(), "stage=assembly kind=remote-mcp tool=remote_tool") {
+				t.Fatal("the assembly refusal is not audited")
+			}
+			// A conversation bound to no task is unchanged.
+			if res, _ := tool.Call(chatCtx(), json.RawMessage(`{}`), &actool.ToolContext{}); res.IsError {
+				t.Fatalf("task-less: %q", res.Flatten())
+			}
+			kept, _, _ = dropScopeUnenforceable(chatCtx(), []actool.CoreTool{tool}, nil, map[string]string{})
+			if len(kept) != 1 {
+				t.Fatal("a conversation bound to no task lost the remote MCP tool")
+			}
+			ran.Store(0)
+		})
 	}
 }

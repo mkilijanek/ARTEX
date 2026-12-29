@@ -197,7 +197,7 @@ panel process instead of the task's container is routed, gated or refused:
 | `Bash`, command custom tools | run in the task's worker container; with no task context (chat, triggered runs, sub-agents) they fail, never run locally |
 | `WebFetch`, `http` custom tools | the task's egress policy applies to the URL, every redirect hop and every connection (pinned IP) |
 | `script` custom tools (Python) | refused: the interpreter would run on the panel |
-| stdio MCP servers, including the seeded Playwright `browser` MCP | refused: no browser tool in this mode (remote MCP transports work) |
+| stdio MCP servers, including the seeded Playwright `browser` MCP | refused: no browser tool in this mode (remote MCP transports work for conversations bound to no task; task runs and retests do not get them, see below) |
 | interactive shell tools (`shell_*`) | not offered |
 
 If the runner is unreachable, new tasks are refused and running tasks are paused
@@ -235,9 +235,16 @@ Conversations bound to no task are unchanged: their own (global) target rules ap
 every tool their profile permits. Run the server with `ARTEX_SANDBOX=required` to give task runs `Bash` and the other
 process tools in the task's worker container behind its egress proxy.
 
-Remote MCP servers (`sse`, `http`) are not covered: the remote server makes the connection, so ARTEX cannot confine
-it to a task's scope in any mode. The owner's decision on them is pending (#794); the mechanism that withholds a tool
-from task-bound runs can mark them too.
+**Remote MCP servers (`sse`, `http`) in every mode.** The remote server makes its own connections, so ARTEX cannot
+confine them to a task's scope in any mode. In v0.9.0m task runs and retests therefore do not connect remote MCP
+servers or get their tools, with `ARTEX_SANDBOX=required` too and with or without LAB; a call that still arrives is
+refused. This is a deliberate, temporary restriction (owner decision on #794; follow-up #805). The servers'
+configurations are unchanged and conversations bound to no task keep them. See
+[mcp-remote-clients.md](mcp-remote-clients.md).
+
+Every refusal of this section (a withheld tool at session assembly, a refused call, an MCP server not started or not
+connected) is written to the server log as an audit line: `[audit] scope-refusal stage=… kind=process|remote-mcp
+tool=… task=… run=task|retest session=… sandbox=off|required`.
 
 ## Egress scope
 

@@ -117,6 +117,14 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 					// A stdio server is a process on the server: a task-bound run outside required mode does not
 					// start it, because the task's authorised scope cannot be enforced on it (#794).
 					log.Printf("[mcp] %s not started for a task-bound run: ARTEX_SANDBOX=off cannot confine a stdio server to the task's scope", m.Name)
+					agent.AuditScopeRefusal(ctx, "mcp-connect", "process", m.Name)
+					continue
+				}
+				if !stdio && agent.RemoteMCPRefusal(ctx, "remote MCP server") != "" {
+					// A remote server makes its own connections: a task-bound run does not use it in any mode, LAB
+					// included (#794, owner decision option 1; follow-up #805). Its configuration is unchanged.
+					log.Printf("[mcp] %s not connected for a task-bound run: remote MCP tools are disabled for tasks and retests in v0.9.0m", m.Name)
+					agent.AuditScopeRefusal(ctx, "mcp-connect", "remote-mcp", m.Name)
 					continue
 				}
 				cl, err := assemblyConnectMCP(ctx, m)
@@ -140,6 +148,8 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 					dt := agent.DecorateTool(t, t.Description()+mcpUntrustedNote, nil)
 					if stdio {
 						dt = agent.ScopeUnenforceableTool(dt) // refused per call for a task-bound run outside required mode (#794)
+					} else {
+						dt = agent.RemoteMCPTool(dt) // refused per call for a task-bound run in every mode (#794, #805)
 					}
 					extra = append(extra, dt)
 					allNames = append(allNames, t.Name())

@@ -7,7 +7,9 @@ import (
 	"log"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync/atomic"
+	"unicode"
 
 	actool "github.com/mkilijanek/Norma/tool"
 
@@ -33,8 +35,12 @@ import (
 // Conversations bound to no task keep their own rules: the global target rules, no scope, every tool their profile
 // permits.
 //
-// A tool that cannot enforce the scope in some mode is marked with ScopeUnenforceableTool; the session guard drops it
-// and the wrapper refuses it per call. Remote MCP tools can be marked the same way if the owner decides so.
+// Remote MCP tools (sse, http transports) cannot be confined in any mode: a task-bound run is refused them in every
+// mode, LAB included (RemoteMCPRefusal; owner decision option 1, a temporary restriction of v0.9.0m, follow-up #805).
+//
+// A tool that cannot enforce the scope is marked with its kind (ScopeUnenforceableTool, RemoteMCPTool); the session
+// guard drops it from a task-bound session, the per-call hook refuses it by name, and the wrapper refuses it itself.
+// Every refusal is written to the audit log (AuditScopeRefusal).
 
 // ScopeTaskID returns the task whose authorisation binds the run of ctx: the run's own task, else the task a retest
 // acts for (WithRulesTaskID). 0 means the run is bound to no task.
@@ -112,54 +118,130 @@ func processToolClass(name string) bool {
 	return false
 }
 
-// scopeUnenforceable marks a tool whose effect the task scope cannot confine outside required mode.
-type scopeUnenforceable interface{ scopeUnenforceable() }
+// RemoteMCPRefusal returns why a remote MCP tool (sse, http transport) may not run for ctx, or "" when it may. The
+// remote server makes its connections itself, so ARTEX cannot confine them to a task's scope in any mode: a task-bound
+// run is refused every remote MCP tool, whatever ARTEX_SANDBOX says and with or without the LAB mode (owner decision
+// of 2026-12-29 on #794, option 1: a deliberate, temporary restriction of v0.9.0m; follow-up #805). A conversation
+// bound to no task keeps them.
+func RemoteMCPRefusal(ctx context.Context, tool string) string {
+	if ScopeTaskID(ctx) <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("Error: %s refused: remote MCP tools are disabled for task runs and retests in ARTEX v0.9.0m, because the remote server makes its own connections and the task's authorised scope (task_scope) cannot be enforced on them, in any sandbox mode. The MCP server's configuration is unchanged and it stays available to conversations that belong to no task.", tool)
+}
+
+// Kinds of tools the task scope cannot confine.
+const (
+	scopeKindProcess   = "process"    // runs a process on the server: refused to task-bound runs outside required mode
+	scopeKindRemoteMCP = "remote-mcp" // a remote MCP tool: refused to task-bound runs in every mode
+)
+
+// scopeRefusal returns why a tool of kind may not run for ctx, or "".
+func scopeRefusal(ctx context.Context, kind, tool string) string {
+	switch kind {
+	case scopeKindProcess:
+		return ProcessToolRefusal(ctx, tool)
+	case scopeKindRemoteMCP:
+		return RemoteMCPRefusal(ctx, tool)
+	}
+	return ""
+}
+
+// AuditScopeRefusal writes the audit line of a tool the task scope refused to a task-bound run: the stage (session
+// assembly, a call, an MCP server not started), the kind, the tool or server, the task, whether the run is the task's
+// own or a retest, and the sandbox mode. It carries no input or output of the tool.
+func AuditScopeRefusal(ctx context.Context, stage, kind, name string) {
+	run := "task"
+	if RunInfoFrom(ctx).TaskID <= 0 {
+		run = "retest"
+	}
+	mode := "off"
+	if SandboxRequired() {
+		mode = "required"
+	}
+	log.Printf("[audit] scope-refusal stage=%s kind=%s tool=%s task=%d run=%s session=%s sandbox=%s",
+		auditSafe(stage), auditSafe(kind), auditSafe(name), ScopeTaskID(ctx), run, auditSafe(RunInfoFrom(ctx).SessionID), mode)
+}
+
+// auditSafe makes a value one key=value field: spaces and non-graphic characters become "_", empty is "-".
+func auditSafe(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || !unicode.IsGraphic(r) || r == '=' {
+			return '_'
+		}
+		return r
+	}, s)
+	if len(s) > 200 {
+		s = s[:200]
+	}
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+// scopeMarked marks a tool the task scope cannot confine, with its kind.
+type scopeMarked interface{ scopeKind() string }
 
 // ScopeUnenforceableTool marks t as a tool that starts a process on the server (a command or script custom tool, a
 // stdio MCP tool): a task-bound session outside required mode does not get it, and its every call is refused there.
 // Other runs call it unchanged.
-func ScopeUnenforceableTool(t actool.CoreTool) actool.CoreTool {
-	if t == nil || isScopeUnenforceable(t) {
+func ScopeUnenforceableTool(t actool.CoreTool) actool.CoreTool { return markScope(t, scopeKindProcess) }
+
+// RemoteMCPTool marks t as a tool of a remote MCP server: a task-bound session does not get it in any mode, and its
+// every call is refused there. Other runs call it unchanged.
+func RemoteMCPTool(t actool.CoreTool) actool.CoreTool { return markScope(t, scopeKindRemoteMCP) }
+
+func markScope(t actool.CoreTool, kind string) actool.CoreTool {
+	if t == nil || scopeKindOf(t) != "" {
 		return t
 	}
-	return &unenforceableTool{CoreTool: t}
+	return &unenforceableTool{CoreTool: t, kind: kind}
 }
 
-type unenforceableTool struct{ actool.CoreTool }
+type unenforceableTool struct {
+	actool.CoreTool
+	kind string
+}
 
-func (*unenforceableTool) scopeUnenforceable() {}
+func (t *unenforceableTool) scopeKind() string { return t.kind }
 
 func (t *unenforceableTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
-	if msg := ProcessToolRefusal(ctx, t.Name()); msg != "" {
+	if msg := scopeRefusal(ctx, t.kind, t.Name()); msg != "" {
+		AuditScopeRefusal(ctx, "call", t.kind, t.Name())
 		return actool.Errorf(msg), nil
 	}
 	return t.CoreTool.Call(ctx, in, tc)
 }
 
-// isScopeUnenforceable walks the decorator chain (embedded CoreTool fields) for the mark.
-func isScopeUnenforceable(t actool.CoreTool) bool {
+// scopeKindOf walks the decorator chain (embedded CoreTool fields) for the mark and returns its kind, or "".
+func scopeKindOf(t actool.CoreTool) string {
 	for depth := 0; depth < 32 && t != nil; depth++ {
-		if _, ok := t.(scopeUnenforceable); ok {
-			return true
+		if m, ok := t.(scopeMarked); ok {
+			return m.scopeKind()
 		}
 		v := reflect.ValueOf(t)
 		if v.Kind() != reflect.Pointer || v.IsNil() || v.Elem().Kind() != reflect.Struct {
-			return false
+			return ""
 		}
 		f := v.Elem().FieldByName("CoreTool")
 		if !f.IsValid() || f.Kind() != reflect.Interface || f.IsNil() || !f.CanInterface() {
-			return false
+			return ""
 		}
 		inner, ok := f.Interface().(actool.CoreTool)
 		if !ok {
-			return false
+			return ""
 		}
 		t = inner
 	}
-	return false
+	return ""
 }
 
-// refusedForScope reports whether a session bound to a task outside required mode must not hold or call t.
-func refusedForScope(t actool.CoreTool) bool {
-	return processToolClass(t.Name()) || isScopeUnenforceable(t)
+// toolScopeKind returns the kind under which a task-bound session must not hold t: the process classes by name, else
+// the tool's mark; "" when it may hold it.
+func toolScopeKind(t actool.CoreTool) string {
+	if processToolClass(t.Name()) {
+		return scopeKindProcess
+	}
+	return scopeKindOf(t)
 }

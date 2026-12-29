@@ -5,15 +5,18 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
 	actool "github.com/mkilijanek/Norma/tool"
 	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/sandbox"
 )
 
 // #794 step 2: with ARTEX_SANDBOX=off a task-bound run (a task's own, a retest) is refused every tool that would run a
@@ -187,4 +190,131 @@ func TestInteractiveShellNotOfferedToTaskBoundRun(t *testing.T) {
 	if !hasShell(agent.ToolResolve()(scopeChatCtx(), "worker", base)) {
 		t.Fatal("control: the interactive shell is not offered to a conversation bound to no task")
 	}
+}
+
+// Remote MCP (owner decision option 1, #794/#805): a remote server is not connected for a task-bound run in any mode,
+// LAB included; for a conversation bound to no task it is, and its tools carry the mark, so a task-bound call is still
+// refused. Each refusal is audited; the server's configuration is untouched.
+func TestRemoteMCPNotUsedByTaskBoundRunsInEveryMode(t *testing.T) {
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skipf("no database config (%v)", err)
+	}
+	pg, err := db.Open(dsn)
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	t.Cleanup(func() { _ = pg.Close() })
+	var connects atomic.Int32
+	oldConnect := assemblyConnectMCP
+	assemblyConnectMCP = func(_ context.Context, m *db.MCPServer) (mcpClient, error) {
+		connects.Add(1)
+		return fakeMCP{name: m.Name}, nil
+	}
+	t.Cleanup(func() { assemblyConnectMCP = oldConnect })
+	ag, _ := pg.GetAgentByKey("worker")
+	if ag == nil {
+		t.Fatal("worker agent missing")
+	}
+	origMCP, _ := pg.AgentVisible(ag.ID, "mcp")
+	origSkills, _ := pg.AgentSkillNames(ag.ID)
+	t.Cleanup(func() {
+		_ = pg.SetAgentVisibilityKind(ag.ID, "mcp", origMCP)
+		_ = pg.SetAgentSkillVisibility(ag.ID, origSkills)
+	})
+	_ = pg.SetAgentSkillVisibility(ag.ID, nil)
+	name := uniq("remote794")
+	id, err := pg.SaveMCP(&db.MCPServer{Name: name, Transport: "http", URL: "http://192.0.2.1/mcp", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pg.DeleteMCP(id) })
+	if err := pg.SetAgentVisibilityKind(ag.ID, "mcp", []int64{id}); err != nil {
+		t.Fatal(err)
+	}
+	wireAgentAugment(pg, t.TempDir(), nil)
+	t.Cleanup(func() { agent.SetToolAugment(nil) })
+
+	for _, mode := range []string{"off", "required"} {
+		t.Run(mode, func(t *testing.T) {
+			prev := agent.CurrentSandboxExecutor()
+			if mode == "required" {
+				agent.SetSandboxExecutor(&agent.SandboxExecutor{Mode: sandbox.ModeRequired})
+			} else {
+				agent.SetSandboxExecutor(nil)
+			}
+			t.Cleanup(func() { agent.SetSandboxExecutor(prev) })
+			logs := captureSyncLog(t)
+			connects.Store(0)
+			for run, ctx := range map[string]context.Context{"task": scopeTaskCtx(), "retest": scopeRetestCtx()} {
+				extra, _, cleanup := agent.ToolAugment()(ctx, "worker")
+				cleanup()
+				if n := fakeMCPNames(extra); len(n) != 0 || connects.Load() != 0 {
+					t.Fatalf("%s: remote MCP used (connects %d, tools %v)", run, connects.Load(), n)
+				}
+			}
+			if !strings.Contains(logs.String(), "[audit] scope-refusal stage=mcp-connect kind=remote-mcp tool="+name) {
+				t.Fatalf("the refusal is not audited: %s", logs.String())
+			}
+			extra, _, cleanup := agent.ToolAugment()(scopeChatCtx(), "worker")
+			defer cleanup()
+			if connects.Load() != 1 || len(fakeMCPNames(extra)) != 1 {
+				t.Fatalf("task-less: connects %d tools %v", connects.Load(), fakeMCPNames(extra))
+			}
+			var mcpTool actool.CoreTool
+			for _, tl := range extra {
+				if strings.HasPrefix(tl.Name(), "fakemcp_") {
+					mcpTool = tl
+				}
+			}
+			res, _ := mcpTool.Call(scopeRetestCtx(), json.RawMessage(`{}`), nil)
+			if !res.IsError || !strings.Contains(res.Flatten(), "remote MCP tools are disabled for task runs and retests") {
+				t.Fatalf("a remote MCP tool ran for a task-bound call: %q", res.Flatten())
+			}
+			if res, _ := mcpTool.Call(scopeChatCtx(), json.RawMessage(`{}`), nil); res.IsError {
+				t.Fatalf("task-less call: %q", res.Flatten())
+			}
+		})
+	}
+	// The configuration is unchanged.
+	all, err := pg.ListMCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept *db.MCPServer
+	for _, m := range all {
+		if m.ID == id {
+			kept = m
+		}
+	}
+	if kept == nil || !kept.Enabled || kept.Transport != "http" || kept.URL != "http://192.0.2.1/mcp" {
+		t.Fatalf("the MCP server's configuration changed: %+v", kept)
+	}
+}
+
+// captureSyncLog collects the standard logger's output for the test.
+func captureSyncLog(t *testing.T) *syncBuffer {
+	t.Helper()
+	b := &syncBuffer{}
+	prev := log.Writer()
+	log.SetOutput(b)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	return b
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
