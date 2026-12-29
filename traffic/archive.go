@@ -91,6 +91,8 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 		} else if err != nil {
 			return 0, err
 		}
+		// Rows recorded before #656 may still hold a proxy credential.
+		item.ReqHead = sanitizeRequestHead(item.ReqHead)
 		item.ReqBlob, item.RespBlob = reqBlob.String, respBlob.String
 		for _, hash := range []string{item.ReqBlob, item.RespBlob} {
 			if hash != "" {
@@ -188,6 +190,8 @@ VALUES(?,?,?,?,?,?,?,?,?,?,'')`, item.ID, item.TS, item.Host, item.Method, item.
 		if n == 0 {
 			continue
 		}
+		// An archive written before #656 may carry a proxy credential.
+		item.ReqHead = sanitizeRequestHead(item.ReqHead)
 		if _, err := tx.Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
 VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.ReqBlob),
 			item.RespHead, item.RespBody, nullIfEmpty(item.RespBlob)); err != nil {
