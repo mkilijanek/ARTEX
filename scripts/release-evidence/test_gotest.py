@@ -154,7 +154,8 @@ class Record(Base):
         self.assertEqual(rc, 0)
         self.assertIn("| gate4 | PASS | - | D3b (NOT_RUN) |", so)
         self.assertIn("tag v0.8.9m -> 5f515ca4", so)
-        self.assertIn("REBUILD from the tag's source, not the published release", so)
+        self.assertIn("server under test is the OFFICIAL release binary", so)
+        self.assertIn("never stands in for the official binary", so)
 
 
 class Gate4(Base):
