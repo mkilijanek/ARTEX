@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -1071,13 +1072,14 @@ func (b *DockerBackend) Delete(ctx context.Context, taskID string) error {
 	// Removing the worker also stops its processes and detaches the network
 	// endpoint. A process scan alone leaves PID 1 and the endpoint alive.
 	workerID := tc.workerID
-	if err := b.removeContainer(cctx, workerID); err != nil {
+	// Without an ID the name is used: a cancelled create leaves a container whose ID never arrived.
+	if err := b.removeContainer(cctx, cmp.Or(workerID, "artex-worker-"+taskID)); err != nil {
 		return fmt.Errorf("delete task %s worker: %w", taskID, err)
 	}
 	b.clearWorkerID(tc, workerID)
 
 	var errs []error
-	if err := b.removeContainer(cctx, tc.proxyID); err != nil {
+	if err := b.removeContainer(cctx, cmp.Or(tc.proxyID, "artex-egress-"+taskID)); err != nil {
 		errs = append(errs, err)
 	} else {
 		tc.proxyID = ""
