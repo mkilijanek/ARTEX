@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"context"
 	"database/sql"
 	"os"
 	"testing"
@@ -11,6 +12,12 @@ import (
 	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/db/dbtest"
 )
+
+// legacyTestScope admits every address and the test domains the target-policy tests use; it is the scope setTestTargetPolicy gives a test that installs none of its own.
+func legacyTestScope(context.Context, int64) ([]string, []string, error) {
+	return []string{"example", "com", "org", "net", "test", "invalid", "localhost", "x", "a", "lab", "internal", "local", "postgres"},
+		[]string{"0.0.0.0/0", "::/0"}, nil
+}
 
 // TestMain acquires a PostgreSQL advisory lock (7337741002) for the entire
 // agent test suite so cross-package DELETE cleanup races with db/server

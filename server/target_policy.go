@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
@@ -52,4 +53,26 @@ func (s *Server) registerTargetPolicy() {
 		return block, allow, nil
 	}
 	agent.SetTargetPolicy(loader, cp, m != nil && m.GlobalProxy() != "")
+	// The authorised scope of a task (#794): the same rows the required mode's per-task egress proxy and sandbox
+	// policy read (taskSandboxRunInfo: operator- and goal-approved task_scope rows plus the task's allow rules). A run
+	// bound to a task obeys it in every sandbox mode; an unresolved scope allows nothing.
+	agent.SetTaskScopeLoader(func(_ context.Context, taskID int64) (domains, cidrs []string, err error) {
+		if m == nil || m.pg == nil {
+			return nil, nil, errors.New("task scope store not available")
+		}
+		info := taskSandboxRunInfo(m.pg, "", strconv.FormatInt(taskID, 10))
+		if info.ScopeErr != nil {
+			return nil, nil, info.ScopeErr
+		}
+		return info.ScopeDomains, info.ScopeCIDRs, nil
+	})
+	// A refusal of a task's own run is also recorded in the task's audit of blocked calls (GET /api/audit?task=).
+	agent.SetScopeRefusalRecorder(func(taskID int64, tool, reason string) {
+		if m == nil {
+			return
+		}
+		if t := m.ResolveTask(strconv.FormatInt(taskID, 10)); t != nil && t.Guard != nil {
+			t.Guard.RecordBlock(tool, reason)
+		}
+	})
 }
