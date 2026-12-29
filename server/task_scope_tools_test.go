@@ -380,3 +380,49 @@ func TestTaskScopeRefusalRecordedInTheTasksAudit(t *testing.T) {
 		t.Fatalf("task audit: %+v", out.Entries)
 	}
 }
+
+// A long task opens many sessions, and each withholds the same tools and skips the same MCP servers again. Only the
+// first of those per task, kind (or server) and mode goes into the task's audit, so they cannot evict the guard's own
+// blocks from its 2,000-entry ring; every refused call is still recorded (G2 on #806).
+func TestTaskAuditKeepsRealBlocksOverManySessions(t *testing.T) {
+	x := newRetestRulesFixture(t)
+	id := strconv.FormatInt(x.taskID, 10)
+	g := guard.New()
+	x.s.m.mu.Lock()
+	x.s.m.tasks[id] = &Task{ID: id, Guard: g}
+	x.s.m.mu.Unlock()
+	t.Cleanup(func() {
+		x.s.m.mu.Lock()
+		delete(x.s.m.tasks, id)
+		x.s.m.mu.Unlock()
+	})
+	g.RecordBlock("Bash", "intercept rule: a real block of the task")
+	ctx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: x.taskID})
+	for i := 0; i < 3000; i++ { // 3,000 sessions
+		agent.AuditScopeRefusal(ctx, "assembly", "process", "Bash")
+		agent.AuditScopeRefusal(ctx, "assembly", "process", "Monitor")
+		agent.AuditScopeRefusal(ctx, "assembly", "remote-mcp", "remote_tool")
+		agent.AuditScopeRefusal(ctx, "mcp-connect", "remote-mcp", "remote-server")
+		agent.AuditScopeRefusal(ctx, "mcp-connect", "process", "stdio-server")
+	}
+	agent.AuditScopeRefusal(ctx, "call", "remote-mcp", "remote_tool")
+	agent.AuditScopeRefusal(ctx, "call", "remote-mcp", "remote_tool")
+	var real, setup, connect, calls int
+	for _, e := range g.Audit() {
+		switch {
+		case e.Reason == "intercept rule: a real block of the task":
+			real++
+		case strings.Contains(e.Reason, "withheld at session setup"):
+			setup++
+		case strings.Contains(e.Reason, "refused at mcp-connect"):
+			connect++
+		case strings.Contains(e.Reason, "refused at call"):
+			calls++
+		default:
+			t.Fatalf("unexpected entry %+v", e)
+		}
+	}
+	if real != 1 || setup != 2 || connect != 2 || calls != 2 {
+		t.Fatalf("real %d, setup %d (want one per kind), connect %d (one per server), calls %d (every one)", real, setup, connect, calls)
+	}
+}

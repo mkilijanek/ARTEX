@@ -28,7 +28,8 @@ All notable changes to this project are documented in this file. The format is b
   authorisation follow after the release (#805).
 - Every such refusal (a withheld tool, a refused call, an MCP server not started or not connected) is written to the
   server log as `[audit] scope-refusal …`, without the call's arguments or results. A refusal in a task's own run is
-  also recorded in the task's audit of blocked calls (`GET /api/audit?task=<id>`, in memory, lost on restart); a
+  also recorded in the task's audit of blocked calls (`GET /api/audit?task=<id>`, in memory, lost on restart: every
+  refused call, and once per task the withheld tools of each kind and each skipped MCP server); a
   retest's record is the log line and the retest conversation's activity trace.
 - **Upgrade warning for `ARTEX_SANDBOX=off`:** a task reaches only its approved scope (`manual` and `agent`
   `task_scope` rows plus its `allow` rules). An existing task with none of these reaches nothing: every WebFetch and

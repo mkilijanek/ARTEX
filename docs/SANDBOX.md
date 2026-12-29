@@ -246,7 +246,9 @@ Every refusal of this section (a withheld tool at session assembly, a refused ca
 connected) is written to the server log as an audit line: `[audit] scope-refusal stage=… kind=process|remote-mcp
 tool=… task=… run=task|retest session=… sandbox=off|required`. For a task's own runs it is also recorded in the
 task's audit of blocked calls (`GET /api/audit?task=<id>`, action `block`, reason `task_scope: <kind> refused at
-<stage> (sandbox=<mode>)`); that audit is kept in memory and is lost when the server restarts. A retest has no
+<stage> (sandbox=<mode>)`): every refused call, a refused MCP server connection once per task, server and mode, and
+one "withheld at session setup" entry per task, tool kind and mode, so that repeated sessions cannot push the
+guard's own blocks out of that 2,000-entry audit; that audit is kept in memory and is lost when the server restarts. A retest has no
 task audit of its own: its record is the log line and the retest conversation's activity trace (the withheld tools
 and the refused call's error). Neither record holds a call's arguments or results.
 

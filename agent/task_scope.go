@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"unicode"
 
@@ -163,12 +164,36 @@ func AuditScopeRefusal(ctx context.Context, stage, kind, name string) {
 		auditSafe(stage), auditSafe(kind), auditSafe(name), ScopeTaskID(ctx), run, auditSafe(RunInfoFrom(ctx).SessionID), mode)
 	// A task's own run also records the refusal in the task's audit of blocked calls (GET /api/audit?task=). A retest
 	// is a conversation with no task guard of its own: its record is this line and its activity trace.
+	//
+	// That audit is a ring of the guard's recent blocks, so only refusals worth an entry go there: every refused call,
+	// a refused MCP server connection once per task, server and sandbox mode, and at most one "withheld at session
+	// setup" entry per task, tool kind and sandbox mode, for the task's lifetime. Every session of a task withholds the same tools again; recording each of those
+	// would evict the guard's own blocks. The log line above records every one.
 	if id := RunInfoFrom(ctx).TaskID; id > 0 {
-		if rec := scopeRefusalRecorder.Load(); rec != nil {
-			(*rec)(id, name, fmt.Sprintf("task_scope: %s refused at %s (sandbox=%s)", kind, stage, mode))
+		rec := scopeRefusalRecorder.Load()
+		if rec == nil {
+			return
 		}
+		tool, reason := name, fmt.Sprintf("task_scope: %s refused at %s (sandbox=%s)", kind, stage, mode)
+		if stage == "assembly" {
+			if _, seen := scopeSetupRecorded.LoadOrStore(fmt.Sprintf("%d|%s|%s", id, kind, mode), struct{}{}); seen {
+				return
+			}
+			tool = "session setup (" + kind + ")"
+			reason = fmt.Sprintf("task_scope: %s tools withheld at session setup (sandbox=%s), first: %s; recorded once per task, every session is in the server log", kind, mode, name)
+		}
+		if stage == "mcp-connect" { // every session of the task skips the server again: once per task, server and mode
+			if _, seen := scopeSetupRecorded.LoadOrStore(fmt.Sprintf("%d|%s|%s|%s", id, stage, name, mode), struct{}{}); seen {
+				return
+			}
+		}
+		(*rec)(id, tool, reason)
 	}
 }
+
+// scopeSetupRecorded holds the keys of the once-per-task entries already in a task's audit (session setup by kind and
+// mode; MCP connections by server and mode).
+var scopeSetupRecorded sync.Map
 
 // ScopeRefusalRecorder records a task-scope refusal of a task's own run in that task's audit.
 type ScopeRefusalRecorder func(taskID int64, tool, reason string)
