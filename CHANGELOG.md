@@ -19,6 +19,43 @@ All notable changes to this project are documented in this file. The format is b
   under `/tmp`. B19 also runs the new live regression `TestDockerWorkerTmpRootKeepsTaskFiles`.
 
 
+### Security: task scope and task rules in every sandbox mode, for tasks and retests; remote MCP disabled for them (Refs #794, Refs #805, Refs #559)
+
+- **Behaviour change for `ARTEX_SANDBOX=off`** (with or without the administrator LAB mode). A task's authorised scope
+  (`task_scope`), its target rules and the global target rules now apply cumulatively to every run bound to the task:
+  its worker, planner and main-agent runs and every turn of a finding retest, which acts for the task that filed the
+  finding. `WebFetch`, its redirects and `http` custom tools are checked against the scope in the panel's target
+  policy (`TASK_SCOPE_DENIED`), on the same resolution as the rules, and only admitted addresses are dialled.
+- With `ARTEX_SANDBOX=off`, task runs and retests no longer get the tools that would run on the panel, where the scope
+  cannot be enforced: `Bash`, `command` and `script` custom tools, the interactive shell tools, the SDK background
+  tools and stdio MCP servers (so also the skills that work through `Bash`). They are withheld at session assembly,
+  stdio MCP servers are not started, and a call is refused again before it runs, with a message that names the mode
+  and the reason. Use `ARTEX_SANDBOX=required` (the default) to run them in the task's worker.
+- A finding retest now runs under the block and allow rules of the finding's task in every mode (it used to get the
+  global rules only), on its executing turn and on every follow-up turn. A retest whose finding is gone or cannot be
+  read is refused instead of running with the global rules.
+- **Deliberate, temporary restriction: remote MCP tools are disabled for task runs and retests in every mode** (also
+  with `ARTEX_SANDBOX=required` and in LAB). A remote MCP server (`http`, `sse`) makes its own connections, so a task's
+  scope cannot be enforced on them. Task-bound runs do not connect remote MCP servers, do not get their tools, and a
+  call that still arrives is refused with a message saying so. MCP server configurations are kept, and conversations
+  that belong to no task use them as before. Per-server and per-tool declarations, scope enforcement and per-task
+  authorisation follow after the release (#805).
+- Every such refusal (a withheld tool, a refused call, an MCP server not started or not connected) is written to the
+  server log as `[audit] scope-refusal …`, without the call's arguments or results. A refusal in a task's own run is
+  also recorded in the task's audit of blocked calls (`GET /api/audit?task=<id>`, in memory, lost on restart: every
+  refused call, and once per task the withheld tools of each kind and each skipped MCP server); a
+  retest's record is the log line and the retest conversation's activity trace.
+- **Upgrade warning for `ARTEX_SANDBOX=off`:** a task reaches only its approved scope (`manual` and `agent`
+  `task_scope` rows plus its `allow` rules). An existing task with none of these reaches nothing: every WebFetch and
+  `http` call of its runs and retests is refused with `TASK_SCOPE_DENIED`. Add the task's targets to its scope before
+  resuming it, and use `ARTEX_SANDBOX=required` for `Bash`-based work.
+- A retest of a finding that belongs to no task (never filed by one, or its task was deleted) is refused (HTTP 409 at
+  start; any turn of an existing one is refused and the retest sealed). A task deleted during a run makes its target
+  rules unavailable, so the run's fetches are refused instead of falling back to the global rules.
+- Conversations bound to no task are unchanged; `ARTEX_SANDBOX=required` is unchanged apart from remote MCP. See
+  `docs/SANDBOX.md`, "What `off` mode refuses to task runs and retests", and `docs/mcp-remote-clients.md`.
+
+
 ### Removed: Java, jadx and the build-only packages from the panel image (Refs #747, Refs #559)
 
 - bbot's `--install-all-deps` installs Java (for its `jadx` module) and a C toolchain with `-dev` packages (to compile

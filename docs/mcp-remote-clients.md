@@ -4,6 +4,25 @@ ARTEX connects to MCP servers over three transports. The code is `mcphttp/` (Str
 SSE) and the Norma SDK `mcp` package (stdio). Only the tools subset is implemented: `initialize` /
 `server/discover`, `tools/list` (with paging) and `tools/call`.
 
+
+## Not available to task runs and retests in v0.9.0m
+
+**Deliberate, temporary restriction (owner decision of 2026-12-29 on #794, option 1; follow-up #805).** A remote MCP
+server (`http` or `sse`) makes its own connections, so ARTEX cannot confine what its tools reach to a task's authorised
+scope (`task_scope`) or exclusions, in any sandbox mode. An allow-list of trusted servers would confirm trust in the
+server, not that its tools respect the scope. Until #805 adds per-server and per-tool declarations, scope enforcement
+and per-task authorisation:
+
+- a task's own runs (worker, planner, main agent) and every turn of a finding retest do not connect remote MCP
+  servers and do not get their tools, whatever `ARTEX_SANDBOX` says and with or without the administrator LAB mode;
+- a call that still reaches such a tool is refused before anything is sent, with a message saying that remote MCP is
+  disabled for task runs and retests in v0.9.0m because the task's scope cannot be enforced on it;
+- every refusal is written to the server log as an audit line, `[audit] scope-refusal stage=<mcp-connect|assembly|call>
+  kind=remote-mcp tool=<server or tool> task=<id> run=<task|retest> session=<id> sandbox=<off|required>`, without the
+  call's arguments or results; a refusal in a task's own run is also recorded in the task's audit of blocked calls
+  (`GET /api/audit?task=<id>`, in memory), while a retest's record is the log line and its activity trace;
+- MCP server configurations are not changed or removed, and conversations that belong to no task use them as before.
+
 ## Protocol revisions per transport
 
 | Transport (`mcp_servers.transport`) | Client | Revisions | Era handling |
