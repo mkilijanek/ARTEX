@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/mkilijanek/artex/db/dbtest"
 	"github.com/mkilijanek/artex/traffic"
 )
 
@@ -130,5 +132,64 @@ func TestTrafficPhysicalCleanupRequiresAdmin(t *testing.T) {
 	}
 	if v, _, _ := s.m.pg.GetSetting(trafficMaintenanceAuditSetting); v != "[]" {
 		t.Errorf("a refused request was audited as an action: %s", v)
+	}
+}
+
+// TestTrafficMaintenanceAuditConcurrent (#731 review F1): concurrent
+// physical-cleanup requests each leave exactly one audit entry (the append runs
+// under a row lock), and the list keeps the newest trafficMaintenanceAuditMax.
+func TestTrafficMaintenanceAuditConcurrent(t *testing.T) {
+	noSeed(t)
+	tmp := dbtest.TempDatabase(t, dbtest.RequireServer(t), "traffic_maint_audit")
+	m, err := NewManager(t.TempDir(), "", tmp.DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close() })
+	s := &Server{m: m}
+	run := func(n int) {
+		t.Helper()
+		var wg sync.WaitGroup
+		errs := make(chan error, n)
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				r := adminReq(httptest.NewRequest("POST", "/api/traffic/maintenance/physical-cleanup", nil))
+				action := "start"
+				if i%2 == 0 {
+					action = "force"
+				}
+				if err := s.auditTrafficMaintenance(r, action, nil); err != nil {
+					errs <- err
+				}
+			}(i)
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Errorf("audit write: %v", err)
+		}
+	}
+	list := func() []map[string]any {
+		t.Helper()
+		v, ok, err := s.m.pg.GetSetting(trafficMaintenanceAuditSetting)
+		if err != nil || !ok {
+			t.Fatalf("audit list: %q %v %v", v, ok, err)
+		}
+		var l []map[string]any
+		if err := json.Unmarshal([]byte(v), &l); err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	const n = 16
+	run(n)
+	if got := len(list()); got != n {
+		t.Fatalf("%d concurrent audit writes left %d entries", n, got)
+	}
+	run(trafficMaintenanceAuditMax)
+	if got := len(list()); got != trafficMaintenanceAuditMax {
+		t.Fatalf("audit list holds %d entries, want the cap %d", got, trafficMaintenanceAuditMax)
 	}
 }

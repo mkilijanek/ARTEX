@@ -61,3 +61,30 @@ func (d *DB) SetBool(key string, val bool) error {
 	}
 	return d.SetSetting(key, "false")
 }
+
+// UpdateSettingLocked rewrites one setting under a row lock: fn gets the current
+// value (ok=false when the key was unset) and returns the new one. Concurrent
+// callers, in this process or another, are serialised by the lock, so a
+// read-modify-write such as appending to a list never loses an update.
+func (d *DB) UpdateSettingLocked(key string, fn func(old string, ok bool) (string, error)) error {
+	if _, err := d.Exec(`INSERT INTO settings(key, value) VALUES ($1, '') ON CONFLICT (key) DO NOTHING`, key); err != nil {
+		return err
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var old string
+	if err := tx.QueryRow(`SELECT value FROM settings WHERE key=$1 FOR UPDATE`, key).Scan(&old); err != nil {
+		return err
+	}
+	nv, err := fn(old, old != "")
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE settings SET value=$2, updated_at=now() WHERE key=$1`, key, nv); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

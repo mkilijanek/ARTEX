@@ -190,6 +190,20 @@ scripts/backup.sh --with-data          # db dump + data/ archive, keep 14
 scripts/backup.sh --keep 7             # db only, keep 7
 ```
 
+**The evidence public-ID key is part of `./data`.** The key that derives the public evidence snapshot IDs is
+`data/secrets/evidence-id.key` (in the container `/app/data/secrets/evidence-id.key`; a binary install keeps it in
+`secrets/` of its data directory, by default `data/` next to the `artex` binary). `--with-data` archives it with the
+rest of `./data`; a database-only backup does not contain it. Under tool isolation the file and `secrets/` belong to
+root (0600 and 0700), so the archive must be taken as root. Restore it from the same backup as the database dump: put
+it back with mode 0600, then call `POST /api/evidence/id-key/reload` as administrator or restart the server. Without
+it, a database that holds evidence serves no public evidence IDs, and creating a new key changes every public ID
+([docs/vulnerability-traffic-evidence.md](docs/vulnerability-traffic-evidence.md), "Public snapshot identifiers").
+**On a rebuild or disaster recovery, put `data/secrets/` (or all of `./data`) back before the first start of the
+server.** A server that starts on an empty database with no key file creates a new key at once; after the dump is
+loaded it then serves public IDs under that new key, and every public ID silently differs from the ones shown before.
+If that happened, stop the server, put the backed-up `data/secrets/evidence-id.key` in place of the new one and start
+it again (or call `POST /api/evidence/id-key/reload`).
+
 Restore only **full** dumps, into a freshly created database: a partial or data-only restore, or an edit of the
 migration ledger table `schema_migrations`, is unsupported (see [docs/schema-upgrade.md](docs/schema-upgrade.md),
 "Restores"). Never restore into a running stack: follow "Restoring a backup" below, which stops the services, keeps
@@ -381,6 +395,69 @@ cp -r web/out server/webui/dist
 CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 # restart ./start.sh
 ```
+
+### First start after upgrading from v0.8.9m: evidence public-ID key
+
+v0.9.0m derives the public IDs of finding evidence snapshots from a secret key, `data/secrets/evidence-id.key`.
+v0.8.9m and older had no such key. On the first start the server creates the key **only if the database holds no
+evidence**, that is no finding evidence snapshot and no task archive. If it holds either, no key is created, at the
+first or any later start: the server serves no public evidence IDs and logs, at every start,
+
+```
+[evidence] WARNING: evidence public IDs are not served: no key file exists while the database holds evidence ...
+```
+
+The key is never created silently over existing evidence. On an installation upgraded from v0.8.9m there is no key
+file to restore, so an administrator creates the first key once, with the explicit call below. Use it only for this
+first key: if the key existed before (a later upgrade, a restore), restore the file from backup instead (see
+"Backups"), because a new key changes every public evidence ID.
+
+1. Check the state (replace the address if the server does not listen on `localhost:8787`; `jq` reads the token
+   from the login answer; the password is read from the terminal and passed to `jq` in its environment, and the token
+   to `curl` on standard input, so neither appears on a command line or in the process list; needs jq 1.5 and curl 7.55 or later):
+
+   ```bash
+   read -rp 'admin user: ' ARTEX_ADMIN; read -rsp 'password: ' ARTEX_PW; echo
+   TOKEN=$(ARTEX_PW="$ARTEX_PW" jq -n --arg u "$ARTEX_ADMIN" '{username:$u,password:$ENV.ARTEX_PW}' |
+     curl -fsS -H 'Content-Type: application/json' --data @- http://localhost:8787/api/auth/login | jq -r .token)
+   unset ARTEX_PW
+   printf 'Authorization: Bearer %s\n' "$TOKEN" | curl -fsS -H @- http://localhost:8787/api/evidence/id-key
+   ```
+
+   `"state":"missing"` and `"ids_served":false`, with `detail` (why) and `remedy` (what to do), mean the key has to
+   be created. `"state":"ok"` means there is nothing to do. `"state":"invalid"` means a key file exists but is
+   unusable: restore it from backup, do not continue here.
+2. Create the key (administrator only; any other account gets `403`; without the confirmation the call is refused
+   with `400` and changes nothing):
+
+   ```bash
+   printf 'Authorization: Bearer %s\n' "$TOKEN" | curl -fsS -X POST -H @- -H 'Content-Type: application/json' \
+     -d '{"confirm":"rotate"}' http://localhost:8787/api/evidence/id-key/rotate
+   ```
+
+   Expected answer (no key material):
+   `{"audit_recorded":true,"ids_served":true,"location":"<data>/secrets/evidence-id.key","origin":"initialized","scheme":"hmac-sha256/v1","state":"ok"}`.
+   `"audit_recorded":false` means the key was created but its audit entry could not be stored (the server log has the
+   reason and the `[evidence] [audit]` line); record the action yourself.
+   `origin` is `initialized` because no key existed before. The call is logged
+   (`[evidence] [audit] evidence public-ID key {"action":"initialize",...}`) and recorded with the administrator's
+   name, the time and `"previous_state":"missing"` in the audit list `settings.evidence_id_key_audit`. The same call on
+   an installation that already has a key is a rotation (`"origin":"rotated"`, audit action `rotate`).
+3. Verify, then drop the token from the shell:
+
+   ```bash
+   printf 'Authorization: Bearer %s\n' "$TOKEN" | curl -fsS -H @- http://localhost:8787/api/evidence/id-key
+   printf 'Authorization: Bearer %s\n' "$TOKEN" | curl -fsS -H @- http://localhost:8787/api/stats | jq .evidence_id_key
+   unset TOKEN
+   ```
+
+   The first answers `"state":"ok"`, the second `{"ids_served":true,"state":"ok"}`, and evidence bindings carry
+   `ev1_…` snapshot IDs again. After the next restart the state stays `ok` with `"origin":"existing"`.
+4. Back up `./data` (`scripts/backup.sh --with-data`), so the new key is in the backup.
+
+An upgraded installation without evidence needs none of this: its key is created at the first start
+(`"origin":"created"`). Details: [docs/vulnerability-traffic-evidence.md](docs/vulnerability-traffic-evidence.md),
+"Public snapshot identifiers".
 
 ---
 

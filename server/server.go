@@ -3663,7 +3663,7 @@ func (s *Server) startTrafficPhysicalCleanup(w http.ResponseWriter, r *http.Requ
 		start, action = tr.ForcePhysicalCleanup, "force"
 	}
 	err := start()
-	s.auditTrafficMaintenance(r, action, err)
+	_ = s.auditTrafficMaintenance(r, action, err) // a failed write is logged
 	switch {
 	case errors.Is(err, traffic.ErrCleanupNotPending), errors.Is(err, traffic.ErrCleanupBusy), errors.Is(err, traffic.ErrCleanupNotReady):
 		writeErr(w, 409, err.Error())
@@ -3678,26 +3678,36 @@ func (s *Server) startTrafficPhysicalCleanup(w http.ResponseWriter, r *http.Requ
 
 const trafficMaintenanceAuditSetting = "traffic_maintenance_audit"
 
+// trafficMaintenanceAuditMax bounds the audit list in the settings table.
+const trafficMaintenanceAuditMax = 50
+
 // auditTrafficMaintenance records an administrator's physical-cleanup request
 // (actor, action, outcome) in the server log and in a bounded settings list.
-func (s *Server) auditTrafficMaintenance(r *http.Request, action string, err error) {
+func (s *Server) auditTrafficMaintenance(r *http.Request, action string, err error) error {
 	ev := map[string]any{"action": action, "by": operatorSubject(r), "at": time.Now().UTC().Format(time.RFC3339), "ok": err == nil}
 	if err != nil {
 		ev["error"] = err.Error()
 	}
 	raw, _ := json.Marshal(ev)
 	log.Printf("[traffic] [audit] physical cleanup %s", raw)
-	var list []map[string]any
-	if v, ok, gerr := s.m.pg.GetSetting(trafficMaintenanceAuditSetting); gerr == nil && ok {
-		_ = json.Unmarshal([]byte(v), &list)
+	// The append runs under a row lock (db.UpdateSettingLocked), so concurrent
+	// requests never overwrite each other's entries.
+	werr := s.m.pg.UpdateSettingLocked(trafficMaintenanceAuditSetting, func(old string, ok bool) (string, error) {
+		var list []map[string]any
+		if ok {
+			_ = json.Unmarshal([]byte(old), &list) // an unreadable list starts over; the log keeps every entry
+		}
+		list = append(list, ev)
+		if len(list) > trafficMaintenanceAuditMax {
+			list = list[len(list)-trafficMaintenanceAuditMax:]
+		}
+		b, merr := json.Marshal(list)
+		return string(b), merr
+	})
+	if werr != nil {
+		log.Printf("[traffic] [audit] ERROR: the audit entry of physical cleanup %q was not stored: %v", action, werr)
 	}
-	list = append(list, ev)
-	if len(list) > 50 {
-		list = list[len(list)-50:]
-	}
-	if b, merr := json.Marshal(list); merr == nil {
-		_ = s.m.pg.SetSetting(trafficMaintenanceAuditSetting, string(b))
-	}
+	return werr
 }
 
 // getTrafficHosts returns distinct recorded hosts with counts, for the page's

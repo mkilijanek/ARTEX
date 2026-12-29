@@ -270,3 +270,85 @@ func TestEvidenceKeyNotExposed(t *testing.T) {
 		t.Fatal("archive staging moved the key")
 	}
 }
+
+// TestEvidenceKeyMissingWithEvidenceStaysMissingAcrossStarts (owner decision Q11
+// on #670): a missing key over existing evidence is never created, at the first
+// or any later start, and the status explains why and what to do, without key
+// material. Only the explicit rotate call creates it, as an initialization; a
+// later call is a rotation.
+func TestEvidenceKeyMissingWithEvidenceStaysMissingAcrossStarts(t *testing.T) {
+	noSeed(t)
+	data := t.TempDir()
+	keyPath := filepath.Join(data, evidenceid.SecretsDir, evidenceid.KeyFilename)
+	var k *evidenceKeyring
+	for start := 1; start <= 3; start++ {
+		k = keyringAt(data, t.TempDir(), true)
+		st := k.Status()
+		if st["state"] != evidenceid.StateMissing || st["ids_served"] != false || evidenceid.Public(sampleRawID) != "" {
+			t.Fatalf("start %d: %v", start, st)
+		}
+		if _, err := os.Lstat(keyPath); !os.IsNotExist(err) {
+			t.Fatalf("start %d created a key over existing evidence (%v)", start, err)
+		}
+		d, _ := st["detail"].(string)
+		r, _ := st["remedy"].(string)
+		if !strings.Contains(d, "task archives") || !strings.Contains(d, "never created automatically") {
+			t.Fatalf("start %d: detail does not say why: %q", start, d)
+		}
+		if !strings.Contains(r, "/api/evidence/id-key/rotate") || !strings.Contains(r, "v0.8.9m") || !strings.Contains(r, "/api/evidence/id-key/reload") {
+			t.Fatalf("start %d: remedy does not say what to do: %q", start, r)
+		}
+	}
+	ch, err := k.rotate()
+	if err != nil || !ch.initialized || ch.retired != "" || ch.previousState != evidenceid.StateMissing {
+		t.Fatalf("first key: %+v %v", ch, err)
+	}
+	st := k.Status()
+	if st["state"] != evidenceid.StateOK || st["origin"] != "initialized" || st["remedy"] != nil || st["detail"] != nil {
+		t.Fatalf("after initialization: %v", st)
+	}
+	want := evidenceid.Public(sampleRawID)
+	if want == "" {
+		t.Fatal("no public ID after initialization")
+	}
+	evidenceid.SetKey(nil)
+	k = keyringAt(data, t.TempDir(), true)
+	if st := k.Status(); st["state"] != evidenceid.StateOK || st["origin"] != "existing" || evidenceid.Public(sampleRawID) != want {
+		t.Fatalf("restart after initialization: %v", st)
+	}
+	ch, err = k.rotate()
+	if err != nil || ch.initialized || ch.retired == "" || ch.previousState != evidenceid.StateOK {
+		t.Fatalf("second call is a rotation: %+v %v", ch, err)
+	}
+	if k.Status()["origin"] != "rotated" {
+		t.Fatalf("origin after rotation: %v", k.Status())
+	}
+}
+
+// TestEvidenceKeyRotateClassification: only "no key installed and no file"
+// counts as an initialization. A file deleted while a key is installed, or an
+// unusable file, is a rotation.
+func TestEvidenceKeyRotateClassification(t *testing.T) {
+	noSeed(t)
+	data := t.TempDir()
+	keyPath := filepath.Join(data, evidenceid.SecretsDir, evidenceid.KeyFilename)
+	k := keyringAt(data, t.TempDir(), false)
+	if err := os.Remove(keyPath); err != nil {
+		t.Fatal(err)
+	}
+	if ch, err := k.rotate(); err != nil || ch.initialized || ch.previousState != evidenceid.StateOK {
+		t.Fatalf("installed key, file deleted: %+v %v", ch, err)
+	}
+	if err := os.WriteFile(keyPath, []byte("abcd"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	evidenceid.SetKey(nil)
+	k = keyringAt(data, t.TempDir(), true)
+	if k.Status()["state"] != evidenceid.StateInvalid {
+		t.Fatalf("unusable file: %v", k.Status())
+	}
+	ch, err := k.rotate()
+	if err != nil || ch.initialized || ch.retired == "" || ch.previousState != evidenceid.StateInvalid {
+		t.Fatalf("unusable file: %+v %v", ch, err)
+	}
+}
