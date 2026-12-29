@@ -16,6 +16,11 @@
 # when a manifest has exceptions.
 # Exit status: 0 no findings, 1 findings, 2 scanner error. A scanner error is never reported as "no findings".
 # A Markdown summary goes to stdout and, in GitHub Actions, to $GITHUB_STEP_SUMMARY.
+#
+# Pre-tag candidate validation (owner decision on #556, 2026-12-25): ARTEX_AUDIT_CANDIDATE names the release about to
+# be tagged and ARTEX_AUDIT_CANDIDATE_SHA the full commit SHA it will be tagged on. Every mode first checks that the
+# audited checkout is exactly that commit (check_candidate_commit); ARTEX_AUDIT_REQUIRE_CANDIDATE_SHA=1 (set by
+# security-audit.yml for a hand-dispatched candidate run) makes the SHA mandatory. See docs/RELEASE-SIGNING.md.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -24,12 +29,43 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 say() { printf '%s\n' "$@" | tee -a "$summary"; }
+# A scanner error goes to the summary on one line and to the log as one workflow command, its data escaped as
+# GitHub requires (%, CR, LF), so no value in it can start another workflow command.
 scanner_error() {
-  say "**SCANNER ERROR** ($1): $2. This is not a clean result."
-  echo "::error::$1: $2"
+  local msg="$1: $2"
+  say "**SCANNER ERROR** ($1): ${2//[$'\r\n']/ }. This is not a clean result."
+  msg=${msg//%/%25}
+  msg=${msg//$'\r'/%0D}
+  printf '::error::%s\n' "${msg//$'\n'/%0A}"
   exit 2
 }
+# shown prints an untrusted value (a dispatch input) for a message: at most 80 characters, anything but letters,
+# digits, '.', '_' and '-' replaced by '?'. A malformed release_candidate or candidate_sha is echoed only this way.
+shown() {
+  local v=${1:0:80}
+  printf '%s' "${v//[^A-Za-z0-9._-]/?}"
+}
 need() { command -v "$1" >/dev/null 2>&1 || scanner_error "$2" "$1 not found"; }
+
+# The pre-tag check audits one exact commit: the candidate SHA must be a full commit id and be the checked-out HEAD
+# (the workflow is dispatched on a ref at that commit; it never checks out another commit, which would run an older
+# copy of this script). A candidate release without the SHA is refused when the caller requires it.
+check_candidate_commit() {
+  local mode=$1 sha=${ARTEX_AUDIT_CANDIDATE_SHA:-} cand=${ARTEX_AUDIT_CANDIDATE:-} head
+  [ -z "$cand" ] || [[ "$cand" =~ ^v[0-9]+\.[0-9]+\.[0-9]+m$ ]] ||
+    scanner_error "$mode" "release candidate '$(shown "$cand")' is not vMAJOR.MINOR.PATCHm"
+  if [ -z "$sha" ]; then
+    [ -z "$cand" ] || [ "${ARTEX_AUDIT_REQUIRE_CANDIDATE_SHA:-}" != 1 ] ||
+      scanner_error "$mode" "release candidate $cand needs the exact candidate commit (candidate_sha, 40 hex digits)"
+    return 0
+  fi
+  [ -n "$cand" ] || scanner_error "$mode" "candidate_sha is set without release_candidate"
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || scanner_error "$mode" "candidate_sha '$(shown "$sha")' is not a full 40-digit commit SHA"
+  head=$(git rev-parse HEAD 2>/dev/null) || scanner_error "$mode" "not a git checkout: the candidate commit cannot be checked"
+  [ "$head" = "$sha" ] ||
+    scanner_error "$mode" "the audited commit is $head, not the candidate $sha: dispatch on a ref that points at the candidate"
+  say "Candidate commit: $sha (release candidate $cand), checked out exactly."
+}
 
 audit_go() {
   local bin=${GOVULNCHECK:-govulncheck}
@@ -191,6 +227,75 @@ python_manifests=(
   "docker/python-libs/requirements.txt|optional|the Python libraries of the panel and worker images (issue 574)"
 )
 
+# Packages pinned to exactly one owner-assessed version: package|version|why. Any other version of the package in a
+# scanned manifest is unreviewed dependency drift and a finding until the owner assesses it, whatever the advisory
+# databases say. diskcache: the owner assessed only 5.6.3, for the v0.9.0m exception (owner decisions on #556,
+# 2026-12-26). The advisory range ends at last_affected 5.6.3, so every later release scans clean; 5.6.4 is 5.6.3
+# with a new version number and is not remediation.
+exact_only=(
+  "diskcache|5.6.3|unreviewed dependency drift: only diskcache 5.6.3 is owner-assessed (GHSA-w8v5-vhqr-4h9v, #556); any other version fails closed until the owner assesses it"
+)
+
+# Writes to $3 one finding row per requirement of an exact_only package that does not pin exactly its version. The
+# manifest is read as pip reads it (continuation lines joined, comments dropped). --hash options, extras and
+# environment markers do not change the version and are ignored. The only accepted specifier is a single == naming
+# the version (PEP 440: trailing .0 components are equal, 5.6.3.0 is 5.6.3) or === naming it. Unpinned, ranges, ~=,
+# !=, wildcards, compound specifiers, direct references, local, pre, post and dev versions are findings. The versions
+# osv-scanner resolved from the manifest (its report) are checked too; a resolved lock is authoritative. An include
+# (-r, -c) is a scanner error: what it would bring in is not checked.
+exact_only_rows() {
+  local req=$1 report=$2 out=$3
+  python3 -I - "$req" "$report" "${exact_only[@]}" >"$out" 2>"$work/exact.err" <<'PY' ||
+import json, re, sys
+req, report, rules = sys.argv[1], sys.argv[2], [r.split("|", 2) for r in sys.argv[3:]]
+norm = lambda n: re.sub(r"[-_.]+", "-", n).lower()
+name_re = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", re.A)
+lines, buf = [], ""
+with open(req, encoding="utf-8") as f:
+    for raw in f.read().splitlines():
+        if raw.endswith("\\"):
+            buf += raw[:-1] + " "
+            continue
+        lines.append(buf + raw)
+        buf = ""
+if buf:
+    lines.append(buf)
+rows = []
+def row(pkg, shown, why):
+    shown = re.sub(r"[|`\s]+", " ", shown).strip()[:80] or "(no version)"
+    rows.append(f"| {pkg} {shown} | {why} | ? | none |")
+for line in lines:
+    s = re.sub(r"(^|\s)#.*", "", line).strip()
+    if re.match(r"(-r|-c|--requirement|--constraint)(\s|=|$)", s):
+        sys.exit(f"{req} includes another file ({s.split()[0]}), which this check does not read")
+    m = name_re.match(s)
+    if not m:
+        continue
+    for pkg, ver, why in rules:
+        if norm(m.group(0)) != norm(pkg):
+            continue
+        spec = re.sub(r"(^|\s)--hash[=\s]\S+", " ", s[m.end():]).strip()
+        spec = re.sub(r"^\[[^\]]*\]\s*", "", spec.split(";", 1)[0].strip())
+        v = re.escape(ver)
+        if not re.fullmatch(rf"==\s*{v}(\.0+)*\s*|===\s*{v}\s*", spec):
+            row(pkg, spec, why)
+with open(report, encoding="utf-8") as f:
+    data = json.load(f)
+for res in data.get("results") or []:
+    for p in res.get("packages") or []:
+        name, got = p["package"]["name"], str(p["package"].get("version", ""))
+        for pkg, ver, why in rules:
+            if norm(name) == norm(pkg) and not re.fullmatch(re.escape(ver) + r"(\.0+)*", got):
+                row(pkg, got + " (resolved)", why)
+for r in dict.fromkeys(rows):
+    print(r)
+PY
+    {
+      cat "$work/exact.err" >&2
+      scanner_error python "exact-version check of $req failed: $(tail -n 1 "$work/exact.err")"
+    }
+}
+
 audit_python() {
   local bin=${OSV_SCANNER:-osv-scanner} status=0 entry req need_it what rc
   need jq python
@@ -211,28 +316,35 @@ audit_python() {
 }
 
 # Checks the owner-approved exceptions of an osv-scanner.toml (format: scripts/detect/osv-scanner.toml) and writes
-# one line per entry to $work/exc: "live|<id>|<effectiveUntil>|<release>" or "lapsed|<id>|<why>". An entry without
-# an approval line, reason or UTC effectiveUntil, one that expires more than 30 days after its approval, or any other
-# kind of ignore rule is a policy error (exit 2), never a clean result.
+# one line per entry to $work/exc: "live|<id>|<effectiveUntil>|<release>|<state>" or "lapsed|<id>|<why>". An entry
+# without an approval line, reason or UTC effectiveUntil, one that expires more than 30 days after its approval, or
+# any other kind of ignore rule is a policy error (exit 2), never a clean result.
 # Release lapse: every v*m tag in the clone counts, not only the tags reachable from HEAD (a release tagged on a commit
 # outside main would otherwise never lapse the exception in the weekly run). The exception is live only while every
 # v*m tag is the recorded release or one of its ancestors; any other tag is a later or parallel release and lapses it.
-# A shallow clone, a clone without v*m tags or a recorded release tag that is not in the clone is a scanner error.
+# A shallow clone, a clone without v*m tags or a v*m tag that is not vMAJOR.MINOR.PATCHm is a scanner error.
+# The recorded release is the release the owner approved the exception for. Its tag may not exist yet (the tag is cut
+# only after the pre-tag candidate check, docs/RELEASE-SIGNING.md). Then the entry is checked as if that tag were on
+# HEAD, and it is live only while the recorded release is strictly newer (by version) than every existing v*m tag
+# and every existing v*m tag is an ancestor of HEAD:
+#   - without a candidate (pull request, weekly and tag-less runs) the state is "pending": the summary says that the
+#     release still needs its own candidate run on the exact commit;
+#   - with ARTEX_AUDIT_CANDIDATE equal to the recorded release the state is "candidate";
+#   - with any other candidate the exception lapses (it belongs to another release).
+# Once the recorded tag exists the state is "released": live until the expiry or the next v*m tag, whichever is first.
 # ARTEX_AUDIT_TODAY (YYYY-MM-DD) and ARTEX_AUDIT_RELEASE replace today's date and the release tags (one tag, the
 # current release), for self-tests only; the summary says so.
 # ARTEX_AUDIT_CANDIDATE (vMAJOR.MINOR.PATCHm, allowed in CI; release.yml passes the tag it publishes) names the
 # release being cut from the audited commit, whose tag may not exist yet. An exception recorded for another release
-# lapses. An exception recorded for the candidate itself, before its tag exists, is checked as if the tag were on HEAD
-# (every other v*m tag must be an ancestor of HEAD): without the candidate that same entry is a scanner error (recorded
-# tag missing), so the candidate is the one input that makes it live, and only for that release's own commit.
-# An existing candidate tag must point to HEAD.
+# lapses, and so does one whose release is older than an existing v*m tag. An existing candidate tag must point to
+# HEAD.
 check_exceptions() {
   local cfg=$1 today tags cand=${ARTEX_AUDIT_CANDIDATE:-}
   need python3 python
   today=${ARTEX_AUDIT_TODAY:-$(date -u +%F)}
   if [ -n "$cand" ]; then
     [[ "$cand" =~ ^v[0-9]+\.[0-9]+\.[0-9]+m$ ]] ||
-      scanner_error python "release candidate '$cand' is not vMAJOR.MINOR.PATCHm"
+      scanner_error python "release candidate '$(shown "$cand")' is not vMAJOR.MINOR.PATCHm"
     if git rev-parse -q --verify "refs/tags/$cand" >/dev/null; then
       [ "$(git rev-parse "refs/tags/$cand^{commit}")" = "$(git rev-parse HEAD)" ] ||
         scanner_error python "release candidate tag $cand exists and does not point to the audited commit"
@@ -262,18 +374,31 @@ def git_ok(*args):
         sys.exit(f"git {' '.join(args)} exited {r.returncode}")
     return r.returncode == 0
 
+def version(tag, what):
+    m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)m", tag)
+    if not m:
+        sys.exit(f"{what} {tag!r} is not vMAJOR.MINOR.PATCHm")
+    return tuple(int(g) for g in m.groups())
+
+for t in tags:
+    version(t, "release tag")
+
 def later_releases(vid, rel):
-    # The release tags that are neither the recorded release nor one of its ancestors, plus a release candidate
-    # other than the recorded release.
+    # Returns (later, state): the release tags that are neither the recorded release nor one of its ancestors, plus
+    # a release candidate other than the recorded release; and the state of a live entry.
     later = [cand] if cand and cand != rel else []
     if override:
-        return later + ([] if override == rel else [override])
+        return later + ([] if override == rel else [override]), "self-test"
     rel_ref = f"{rel}^{{commit}}"
+    state = "released"
     if not git_ok("rev-parse", "-q", "--verify", f"refs/tags/{rel_ref}"):
-        if rel != cand:
-            sys.exit(f"{vid}: the recorded release tag {rel} is not in this clone")
-        rel_ref = "HEAD"  # recorded for the release being cut, whose tag does not exist yet
-    return later + [t for t in tags if t not in (rel, cand) and not git_ok("merge-base", "--is-ancestor", f"{t}^{{commit}}", rel_ref)]
+        # Recorded for a release whose tag does not exist yet: checked as if it were on HEAD. It must be newer than
+        # every existing release, or an older, never-tagged release name would keep the entry alive.
+        rel_v = version(rel, f"{vid}: recorded release")
+        later += [t for t in tags if t != cand and version(t, "release tag") > rel_v]
+        rel_ref = "HEAD"
+        state = "candidate" if cand == rel else "pending"
+    return later + [t for t in tags if t not in (rel, cand) and not git_ok("merge-base", "--is-ancestor", f"{t}^{{commit}}", rel_ref)], state
 raw = open(cfg, encoding="utf-8").read()
 data = tomllib.loads(raw)
 extra = sorted(set(data) - {"IgnoredVulns"})
@@ -302,11 +427,11 @@ for e in data.get("IgnoredVulns", []):
     why = []
     if now >= until:
         why.append(f"expired {until.date()}")
-    later = later_releases(vid, rel)
+    later, state = later_releases(vid, rel)
     if later:
         shown = ", ".join(sorted(later)[:5]) + (f" and {len(later) - 5} more" if len(later) > 5 else "")
         why.append(f"approved for release {rel}, later or parallel release tag(s): {shown}")
-    print(f"lapsed|{vid}|{'; '.join(why)}" if why else f"live|{vid}|{until.date()}|{rel}")
+    print(f"lapsed|{vid}|{'; '.join(why)}" if why else f"live|{vid}|{until.date()}|{rel}|{state}")
 PY
     {
       cat "$work/exc.err" >&2
@@ -341,15 +466,25 @@ python_manifest() {
   # An empty or non-report output (jq prints nothing and exits 0 on an empty file) is a scanner error.
   jq -e 'type == "object" and (.results | type == "array")' "$work/py.json" >/dev/null 2>&1 ||
     scanner_error python "osv-scanner output for $req is not a report"
+  # Before the package count: osv-scanner drops an unpinned or unresolvable requirement, and version drift must be
+  # reported as the finding it is, not only as a count mismatch.
+  exact_only_rows "$req" "$work/py.json" "$work/exact.rows"
   local pinned scanned
   pinned=$(grep -c -E '^[A-Za-z0-9_.-]+==' "$req") || scanner_error python "$req pins no package"
   scanned=$(jq '[.results[]?.packages[]?] | length' "$work/py.json") ||
     scanner_error python "osv-scanner output for $req is not a report"
-  [ "$scanned" -eq "$pinned" ] || scanner_error python "scanned $scanned packages, $req pins $pinned"
+  if [ "$scanned" -ne "$pinned" ]; then
+    # With version drift the run fails anyway (its rows below); without it a mismatch is a scanner error.
+    [ -s "$work/exact.rows" ] || scanner_error python "scanned $scanned packages, $req pins $pinned"
+    say "Scanned $scanned packages, $req pins $pinned: not conclusive because of the version drift reported below."
+  fi
   say "$scanned pinned packages scanned (runtime: $what)."
   if [ -f "$cfg" ] && [ -s "$work/exc" ]; then
     say "Owner-approved exceptions in $cfg (listed, not hidden):"
-    awk -F'|' '$1 == "live" { printf "- %s: applied, until %s or the first release after %s\n", $2, $3, $4 }
+    awk -F'|' '$1 == "live" && $5 == "pending" {
+        printf "- %s: applied as **PENDING** for release %s (its tag does not exist yet), until %s. PENDING is not release authorization: before %s is tagged it must pass a candidate run on the exact commit (release_candidate=%s, candidate_sha); release.yml checks it again.\n", $2, $4, $3, $4, $4 }
+      $1 == "live" && $5 == "candidate" { printf "- %s: applied for release candidate %s on this exact commit, until %s\n", $2, $4, $3 }
+      $1 == "live" && $5 != "pending" && $5 != "candidate" { printf "- %s: applied, until %s or the first release after %s\n", $2, $3, $4 }
       $1 == "lapsed" { printf "- **EXCEPTION LAPSED** %s: %s. Not applied; it needs a new owner decision.\n", $2, $3 }' \
       "$work/exc" | tee -a "$summary"
   else
@@ -363,6 +498,9 @@ python_manifest() {
                  | if length == 0 then "none" else join(", ") end)}]
     | .[] | "| \(.pkg) | \(.ids) | \(.sev) | \(.fixed) |"' "$work/py.json" >"$work/py.rows" ||
     scanner_error python "osv-scanner output for $req could not be read"
+  [ -s "$work/py.rows" ] || [ "$rc" -eq 0 ] || scanner_error python "osv-scanner exited 1 on $req but listed no vulnerability"
+  # Version drift of an exact_only package is a finding even when the advisory databases list nothing for it.
+  cat "$work/exact.rows" >>"$work/py.rows"
   local n
   n=$(wc -l <"$work/py.rows")
   if [ "$n" -eq 0 ]; then
@@ -380,9 +518,9 @@ python_manifest() {
 }
 
 case ${1:-} in
-go) audit_go ;;
-npm) audit_npm ;;
-python) audit_python ;;
+go) check_candidate_commit go && audit_go ;;
+npm) check_candidate_commit npm && audit_npm ;;
+python) check_candidate_commit python && audit_python ;;
 *)
   echo "usage: $0 go|npm|python" >&2
   exit 2

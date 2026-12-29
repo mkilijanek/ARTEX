@@ -216,6 +216,38 @@ All notable changes to this project are documented in this file. The format is b
   refusal; the operator procedure and the open disposition of a permanently truncated original are in
   `docs/schema-upgrade.md` (migration 5020, "Refused artifacts").
 
+### Changed: diskcache exception re-decided for v0.9.0m only; pre-tag candidate validation on the exact SHA (Refs #556, #555, #663)
+
+- Owner decision on #556 (2026-12-25): `scripts/detect/osv-scanner.toml` replaces the v0.8.9m diskcache entry
+  (GHSA-w8v5-vhqr-4h9v / CVE-2025-69872, diskcache 5.6.3) with a release-specific one: `release=v0.9.0m`, approved
+  2026-12-25, `effectiveUntil` 2027-01-24, never renewed automatically. Conditions, affected artifact (the optional
+  operator-built Sigma compiler venv) and re-evaluation triggers are recorded beside the entry.
+- Pre-tag candidate validation: `security-audit.yml` `workflow_dispatch` takes `candidate_sha` next to
+  `release_candidate`. Every audit job checks that it audits exactly that commit and fails closed otherwise; a
+  hand-dispatched candidate without the SHA is refused. `docs/RELEASE-SIGNING.md` describes the run.
+- `scripts/security-audit.sh`: an exception recorded for a release whose tag does not exist yet is live only while
+  that release is newer than every `v*m` tag and every `v*m` tag is an ancestor of HEAD. Without a candidate it is
+  shown as **PENDING** (pull request and weekly runs); with the matching candidate it is validated for that commit;
+  any other candidate, a newer or parallel tag, or the expiry lapses it. A candidate is also lapsed by an existing
+  newer tag. Expiry checks, scanner-execution checks and fail-closed behaviour are unchanged; no override is allowed
+  in CI.
+- Any diskcache version other than exactly 5.6.3 is a finding (owner decisions on #556, 2026-12-26): it is
+  unreviewed dependency drift and fails closed until the owner assesses it. This covers every requirements manifest
+  the audit scans and every specifier form (`==`, `===`, `~=`, ranges, unpinned, extras, markers, trailing `.0`,
+  whitespace, direct references) and the versions osv-scanner resolves. Only `==5.6.3` (or `5.6.3.0`) and `===5.6.3`
+  pass. 5.6.4 is 5.6.3 with a new version number, outside the advisory's range only, and not remediation.
+- PENDING (pull request and weekly runs) is accepted by the owner under the fail-closed conditions above, and the
+  summary says that it is not release authorization. `docs/RELEASE-SIGNING.md`: the pre-tag candidate run on the
+  exact SHA is required, its run URL and SHA are recorded in the release checklist (#559), the release-time audit in
+  `release.yml` stays mandatory, and automated verification of the earlier run is deferred until after v0.9.0m.
+- A malformed `release_candidate` or `candidate_sha` is echoed only sanitized (at most 80 characters, anything but
+  letters, digits, `.`, `_` and `-` as `?`), and every scanner error's `::error::` data is escaped (`%`, CR, LF), so a
+  dispatch input cannot inject a workflow command into the log.
+- `docs/detection-validation.md`: the compiler's pySigma cache directory is the server uid's home (`/root` in the
+  image, not writable by the tool user); with tool isolation `unavailable` or `disabled` tools share that uid, so the
+  Sigma compiler is configured only while tool isolation is `enforced` (owner decision of 2026-12-26; #677 enforces
+  it in the server).
+
 ### Fixed: sandbox-required WebFetch and http tool reach in-scope domain targets again (Refs #658)
 
 - With `ARTEX_SANDBOX=required` (the default), the sandbox scope dialer passed the address it pinned to `TargetGuard`, which keyed its checked set by host name. Every directly dialled in-scope **domain** was therefore refused with `TARGET_POLICY_UNAVAILABLE` (the http tool showed `request failed: other`). Only IP literals worked. The guard now looks up the name the sandbox dialer pinned, and dials the sandbox's address only if it also checked that address for the same name and port. Both checks still apply, and a disagreement between them is refused. A proxy configured by name now matches as well. Unchanged: with capture on, required mode refuses the loopback recording proxy (#647).
@@ -328,6 +360,33 @@ All notable changes to this project are documented in this file. The format is b
   (`web/e2e-real/check-report.mjs`) fails it when a browser ran no tests or fewer than 25, or any test was skipped,
   flaky or failed. The Playwright report and traces are uploaded on failure.
 
+### Security: `release.yml` is read-only by default and publishes only an existing tag on the built commit (Refs #663)
+
+- Owner decision on #663: the workflow-level token is `contents: read`. Only the publishing jobs widen it: `release`
+  `contents: write`; `ghcr` and `sandbox-images` `packages: write`; `ghcr-signal` `packages`, `id-token` and
+  `attestations: write` (build provenance), the only job with OIDC. `docker` pushes with Docker Hub secrets and keeps
+  `contents: read`. Build-only jobs (`frontend`, `binaries`, `source-sbom`, `signal-test`, the audit) keep read;
+  `resolve-tag` has no token (`permissions: {}`).
+- Every `actions/checkout` in the workflow uses `persist-credentials: false`, so no token sits in `.git/config` while
+  dependencies build or a checkout is the image build context. Actions also receive the job token through input
+  defaults, so the source SBOM (`anchore/sbom-action`) moved out of `release` into a new `source-sbom` job with
+  `contents: read`, and `release` downloads it as a workflow artifact. The only third-party action left holding the
+  `contents: write` token is `softprops/action-gh-release`, which needs it.
+- Every action in `release.yml` outside this repository, `actions/*` included, is pinned to the full commit SHA of
+  the version tag it used before (no upgrades; the version is in the trailing comment), so a moved tag cannot change
+  what runs with `contents: write` or `packages: write` (`docker/login-action` writes the token to
+  `~/.docker/config.json`). `security-audit.yml` was already fully pinned.
+- New `resolve-tag` job, needed by every publishing job next to `security-audit`: a tag push must be a
+  `vMAJOR.MINOR.PATCHm` tag, and a `workflow_dispatch` must name such a tag that already exists on the remote; either
+  way the tag (annotated tags peeled) must point to `github.sha`. A dispatch from any other commit or branch now
+  publishes no image and creates no release or tag; before, `ghcr` pushed images under the dispatched version before
+  the release step. Publishing jobs take the version from this job. `softprops/action-gh-release` has no option that
+  forbids creating a missing tag: `resolve-tag` and the `v*m` tag ruleset guarantee it finds the existing one; it now
+  also fails on an unmatched asset pattern.
+- Behaviour change for maintainers: a manual re-run must be dispatched from the tag itself
+  (`gh workflow run release.yml --ref vX.Y.Zm -f version=vX.Y.Zm`); a dispatch from `main` fails once `main` has
+  moved past the tag.
+
 ### Changed: a release publishes nothing unless the security audit of its commit passes (Refs #555)
 
 - Owner decision on #555 (option B): `release.yml` calls `security-audit.yml` (now also `workflow_call`) for the
@@ -391,6 +450,18 @@ All notable changes to this project are documented in this file. The format is b
   (Node, pip, third-party Python libraries, a browser, the panel's recon tools). The bbot-recon, playwright-cli and
   api-recon skills say they need the panel profile. `docs/SANDBOX.md` corrects the tool table (the panel has no ssh
   client; the worker's ping did not run).
+
+### Docs: the ASM presence epoch of `first_seen` is the approved contract (Refs #386)
+
+- ADR 0022 records the owner decision of 2026-12-25. In `assets.json`, `first_seen` is the start of the asset's
+  current presence epoch. Only a genuine removal (in `removed_assets`) ends it, so an asset that returns after one
+  starts a new epoch. A pending removal, a partial or failed run, a listing, a failed or incomplete observation and an
+  unknown candidate set never reset it. Candidate-to-owned promotion keeps `first_seen`. The durable rows keep the
+  historical first sighting, and no timestamp is invented. Behaviour is unchanged; new `asm` tests pin each rule.
+- The owner also approved the two adjacent cases (second round, 2026-12-25): a candidate dropped by the 20,000 cap
+  and seen again restarts its projected `first_seen` with no removal or discovery event, and a third-party asset
+  disappears quietly and starts a new epoch on return. New server tests check end to end that an
+  `observation_missing` run or a failed or timed-out check does not reset the epoch.
 
 ### Changed: ASM `assets.json` and `changes.json` are written from the durable model (#386, Refs #393)
 
