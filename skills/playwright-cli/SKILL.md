@@ -6,6 +6,11 @@ allowed-tools: Bash(playwright-cli:*) Bash(npx:*) Bash(npm:*)
 
 # Browser Automation with playwright-cli
 
+**Runtime profile**: playwright-cli, Playwright, Node and Chromium are in the panel image only. With the
+sandbox on (`ARTEX_SANDBOX=required`, the default) commands run in the worker image, which has no browser
+and no Node: this skill cannot run there. Record browser automation as unavailable for the task, use curl
+for plain HTTP, and do not try to install anything (`npx` and `npm install` cannot fetch packages).
+
 ## Quick start
 
 ```bash

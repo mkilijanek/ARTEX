@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -435,6 +436,55 @@ func (b *DockerBackend) localTaskDir(taskID string) string {
 	return filepath.Join(b.cfg.WorkspaceRoot, taskID)
 }
 
+// workerBinds is the worker's only bind mount: the task's own directory, at /workspace and,
+// when it is a safe container path, a second time at the panel's path (WorkspaceRoot/<id>).
+// Agents are told the panel's path (/app/data/tasks/<id>/...), so a Bash command that uses it
+// must work in the worker too (#777). The source is the same task directory in both entries, so
+// the worker sees nothing new; exec working directories stay confined to /workspace (validate.go).
+// Only workers created from now on get the second path: a worker that already exists (running,
+// or adopted by Recover) keeps its mounts until it is removed, and nothing forces that.
+func (b *DockerBackend) workerBinds(ctx context.Context, taskID string) []string {
+	src := b.hostTaskDir(ctx, taskID)
+	binds := []string{src + ":/workspace:rw"}
+	if dst, ok := panelPathInWorker(b.localTaskDir(taskID)); ok {
+		binds = append(binds, src+":"+dst+":rw")
+	} else {
+		log.Printf("[runner] task %s: worker gets /workspace only; %q is not a usable container path for the panel's task directory", taskID, b.localTaskDir(taskID))
+	}
+	return binds
+}
+
+// The second worker bind must not cover the workspace, the worker's tmpfs mounts or the image's
+// system directories (workerCoveredPaths), and must not lie inside the workspace or a system
+// directory (workerClosedPaths), where it could shadow a file of the image. A path inside the
+// worker's tmpfs is fine: Docker mounts the tmpfs first and the bind on top of it.
+var (
+	workerClosedPaths = []string{"/workspace", "/proc", "/sys", "/dev", "/etc", "/usr", "/bin", "/sbin",
+		"/lib", "/lib32", "/lib64", "/libx32", "/var", "/run", "/root", "/boot"}
+	workerCoveredPaths = append([]string{"/tmp", "/home/exec"}, workerClosedPaths...)
+)
+
+// panelPathInWorker reports whether dir can be the worker's second mount point of the task
+// directory: absolute, already clean, not "/", free of Docker's bind separator, and clear of the
+// paths above. A relative or odd ARTEX_WORKSPACE_ROOT then keeps the worker as it was
+// (/workspace only) instead of making Docker refuse to create it.
+func panelPathInWorker(dir string) (string, bool) {
+	if !path.IsAbs(dir) || path.Clean(dir) != dir || dir == "/" || strings.Contains(dir, ":") {
+		return "", false
+	}
+	for _, r := range workerCoveredPaths {
+		if dir == r || strings.HasPrefix(r, dir+"/") {
+			return "", false
+		}
+	}
+	for _, r := range workerClosedPaths {
+		if strings.HasPrefix(dir, r+"/") {
+			return "", false
+		}
+	}
+	return dir, true
+}
+
 func (b *DockerBackend) hostAuditDir(ctx context.Context, taskID string) string {
 	return filepath.Join(b.resolveHostAuditRoot(ctx), taskID)
 }
@@ -623,7 +673,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, tc *taskContainers, stop
 					"/tmp":       "rw,noexec,nosuid,size=512m",
 					"/home/exec": fmt.Sprintf("rw,nosuid,size=128m,uid=%d,gid=%d,mode=0700", WorkerUID, WorkerGID),
 				},
-				"Binds":       []string{b.hostTaskDir(ctx, taskID) + ":/workspace:rw"},
+				"Binds":       b.workerBinds(ctx, taskID),
 				"NetworkMode": netName,
 			},
 		}
