@@ -15,15 +15,27 @@ func TestDeleteTaskTrafficHostsUseOneLockedTransaction(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer d.Close()
+	// Closed by t.Cleanup, not defer: it is registered before the cleanups below that use d,
+	// so it runs after them (a deferred Close ran first and made them fail on a closed pool).
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("cleanup: close: %v", err)
+		}
+	})
 
 	t.Run("sharing committed before deletion lock is observed", func(t *testing.T) {
 		first, second, host, rootAssetID := createTaskDeleteRaceFixture(t, d)
 		serviceURL := "https://" + host + "/concurrent-owner"
 		t.Cleanup(func() {
-			_ = d.DeleteTask(first.ID)
-			_ = d.DeleteTask(second.ID)
-			_, _ = d.Exec(`DELETE FROM assets WHERE id=$1 OR url=$2`, rootAssetID, serviceURL)
+			if err := d.DeleteTask(first.ID); err != nil {
+				t.Errorf("cleanup: DeleteTask: %v", err)
+			}
+			if err := d.DeleteTask(second.ID); err != nil {
+				t.Errorf("cleanup: DeleteTask: %v", err)
+			}
+			if _, err := d.Exec(`DELETE FROM assets WHERE id=$1 OR url=$2`, rootAssetID, serviceURL); err != nil {
+				t.Errorf("cleanup: Exec: %v", err)
+			}
 		})
 
 		writer, _ := openTaskDeleteTestDB(t, dsn)
@@ -74,9 +86,15 @@ VALUES ('service', $1, 'http', $2, ARRAY[$3]::bigint[])`, serviceURL, host, seco
 		first, second, host, rootAssetID := createTaskDeleteRaceFixture(t, d)
 		serviceURL := "https://" + host + "/late-owner"
 		t.Cleanup(func() {
-			_ = d.DeleteTask(first.ID)
-			_ = d.DeleteTask(second.ID)
-			_, _ = d.Exec(`DELETE FROM assets WHERE id=$1 OR url=$2`, rootAssetID, serviceURL)
+			if err := d.DeleteTask(first.ID); err != nil {
+				t.Errorf("cleanup: DeleteTask: %v", err)
+			}
+			if err := d.DeleteTask(second.ID); err != nil {
+				t.Errorf("cleanup: DeleteTask: %v", err)
+			}
+			if _, err := d.Exec(`DELETE FROM assets WHERE id=$1 OR url=$2`, rootAssetID, serviceURL); err != nil {
+				t.Errorf("cleanup: Exec: %v", err)
+			}
 		})
 
 		deleter, _ := openTaskDeleteTestDB(t, dsn)

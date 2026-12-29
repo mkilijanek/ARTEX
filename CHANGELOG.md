@@ -19,6 +19,43 @@ All notable changes to this project are documented in this file. The format is b
   under `/tmp`. B19 also runs the new live regression `TestDockerWorkerTmpRootKeepsTaskFiles`.
 
 
+### Security: task scope and task rules in every sandbox mode, for tasks and retests; remote MCP disabled for them (Refs #794, Refs #805, Refs #559)
+
+- **Behaviour change for `ARTEX_SANDBOX=off`** (with or without the administrator LAB mode). A task's authorised scope
+  (`task_scope`), its target rules and the global target rules now apply cumulatively to every run bound to the task:
+  its worker, planner and main-agent runs and every turn of a finding retest, which acts for the task that filed the
+  finding. `WebFetch`, its redirects and `http` custom tools are checked against the scope in the panel's target
+  policy (`TASK_SCOPE_DENIED`), on the same resolution as the rules, and only admitted addresses are dialled.
+- With `ARTEX_SANDBOX=off`, task runs and retests no longer get the tools that would run on the panel, where the scope
+  cannot be enforced: `Bash`, `command` and `script` custom tools, the interactive shell tools, the SDK background
+  tools and stdio MCP servers (so also the skills that work through `Bash`). They are withheld at session assembly,
+  stdio MCP servers are not started, and a call is refused again before it runs, with a message that names the mode
+  and the reason. Use `ARTEX_SANDBOX=required` (the default) to run them in the task's worker.
+- A finding retest now runs under the block and allow rules of the finding's task in every mode (it used to get the
+  global rules only), on its executing turn and on every follow-up turn. A retest whose finding is gone or cannot be
+  read is refused instead of running with the global rules.
+- **Deliberate, temporary restriction: remote MCP tools are disabled for task runs and retests in every mode** (also
+  with `ARTEX_SANDBOX=required` and in LAB). A remote MCP server (`http`, `sse`) makes its own connections, so a task's
+  scope cannot be enforced on them. Task-bound runs do not connect remote MCP servers, do not get their tools, and a
+  call that still arrives is refused with a message saying so. MCP server configurations are kept, and conversations
+  that belong to no task use them as before. Per-server and per-tool declarations, scope enforcement and per-task
+  authorisation follow after the release (#805).
+- Every such refusal (a withheld tool, a refused call, an MCP server not started or not connected) is written to the
+  server log as `[audit] scope-refusal …`, without the call's arguments or results. A refusal in a task's own run is
+  also recorded in the task's audit of blocked calls (`GET /api/audit?task=<id>`, in memory, lost on restart: every
+  refused call, and once per task the withheld tools of each kind and each skipped MCP server); a
+  retest's record is the log line and the retest conversation's activity trace.
+- **Upgrade warning for `ARTEX_SANDBOX=off`:** a task reaches only its approved scope (`manual` and `agent`
+  `task_scope` rows plus its `allow` rules). An existing task with none of these reaches nothing: every WebFetch and
+  `http` call of its runs and retests is refused with `TASK_SCOPE_DENIED`. Add the task's targets to its scope before
+  resuming it, and use `ARTEX_SANDBOX=required` for `Bash`-based work.
+- A retest of a finding that belongs to no task (never filed by one, or its task was deleted) is refused (HTTP 409 at
+  start; any turn of an existing one is refused and the retest sealed). A task deleted during a run makes its target
+  rules unavailable, so the run's fetches are refused instead of falling back to the global rules.
+- Conversations bound to no task are unchanged; `ARTEX_SANDBOX=required` is unchanged apart from remote MCP. See
+  `docs/SANDBOX.md`, "What `off` mode refuses to task runs and retests", and `docs/mcp-remote-clients.md`.
+
+
 ### Removed: Java, jadx and the build-only packages from the panel image (Refs #747, Refs #559)
 
 - bbot's `--install-all-deps` installs Java (for its `jadx` module) and a C toolchain with `-dev` packages (to compile
@@ -178,6 +215,38 @@ All notable changes to this project are documented in this file. The format is b
   non-zero) and are not imported again. A database backup holds the same cut bytes, so restoring one does not lift a
   refusal; the operator procedure and the open disposition of a permanently truncated original are in
   `docs/schema-upgrade.md` (migration 5020, "Refused artifacts").
+
+### Changed: diskcache exception re-decided for v0.9.0m only; pre-tag candidate validation on the exact SHA (Refs #556, #555, #663)
+
+- Owner decision on #556 (2026-12-25): `scripts/detect/osv-scanner.toml` replaces the v0.8.9m diskcache entry
+  (GHSA-w8v5-vhqr-4h9v / CVE-2025-69872, diskcache 5.6.3) with a release-specific one: `release=v0.9.0m`, approved
+  2026-12-25, `effectiveUntil` 2027-01-24, never renewed automatically. Conditions, affected artifact (the optional
+  operator-built Sigma compiler venv) and re-evaluation triggers are recorded beside the entry.
+- Pre-tag candidate validation: `security-audit.yml` `workflow_dispatch` takes `candidate_sha` next to
+  `release_candidate`. Every audit job checks that it audits exactly that commit and fails closed otherwise; a
+  hand-dispatched candidate without the SHA is refused. `docs/RELEASE-SIGNING.md` describes the run.
+- `scripts/security-audit.sh`: an exception recorded for a release whose tag does not exist yet is live only while
+  that release is newer than every `v*m` tag and every `v*m` tag is an ancestor of HEAD. Without a candidate it is
+  shown as **PENDING** (pull request and weekly runs); with the matching candidate it is validated for that commit;
+  any other candidate, a newer or parallel tag, or the expiry lapses it. A candidate is also lapsed by an existing
+  newer tag. Expiry checks, scanner-execution checks and fail-closed behaviour are unchanged; no override is allowed
+  in CI.
+- Any diskcache version other than exactly 5.6.3 is a finding (owner decisions on #556, 2026-12-26): it is
+  unreviewed dependency drift and fails closed until the owner assesses it. This covers every requirements manifest
+  the audit scans and every specifier form (`==`, `===`, `~=`, ranges, unpinned, extras, markers, trailing `.0`,
+  whitespace, direct references) and the versions osv-scanner resolves. Only `==5.6.3` (or `5.6.3.0`) and `===5.6.3`
+  pass. 5.6.4 is 5.6.3 with a new version number, outside the advisory's range only, and not remediation.
+- PENDING (pull request and weekly runs) is accepted by the owner under the fail-closed conditions above, and the
+  summary says that it is not release authorization. `docs/RELEASE-SIGNING.md`: the pre-tag candidate run on the
+  exact SHA is required, its run URL and SHA are recorded in the release checklist (#559), the release-time audit in
+  `release.yml` stays mandatory, and automated verification of the earlier run is deferred until after v0.9.0m.
+- A malformed `release_candidate` or `candidate_sha` is echoed only sanitized (at most 80 characters, anything but
+  letters, digits, `.`, `_` and `-` as `?`), and every scanner error's `::error::` data is escaped (`%`, CR, LF), so a
+  dispatch input cannot inject a workflow command into the log.
+- `docs/detection-validation.md`: the compiler's pySigma cache directory is the server uid's home (`/root` in the
+  image, not writable by the tool user); with tool isolation `unavailable` or `disabled` tools share that uid, so the
+  Sigma compiler is configured only while tool isolation is `enforced` (owner decision of 2026-12-26; #677 enforces
+  it in the server).
 
 ### Fixed: sandbox-required WebFetch and http tool reach in-scope domain targets again (Refs #658)
 
@@ -358,6 +427,33 @@ All notable changes to this project are documented in this file. The format is b
   (`web/e2e-real/check-report.mjs`) fails it when a browser ran no tests or fewer than 25, or any test was skipped,
   flaky or failed. The Playwright report and traces are uploaded on failure.
 
+### Security: `release.yml` is read-only by default and publishes only an existing tag on the built commit (Refs #663)
+
+- Owner decision on #663: the workflow-level token is `contents: read`. Only the publishing jobs widen it: `release`
+  `contents: write`; `ghcr` and `sandbox-images` `packages: write`; `ghcr-signal` `packages`, `id-token` and
+  `attestations: write` (build provenance), the only job with OIDC. `docker` pushes with Docker Hub secrets and keeps
+  `contents: read`. Build-only jobs (`frontend`, `binaries`, `source-sbom`, `signal-test`, the audit) keep read;
+  `resolve-tag` has no token (`permissions: {}`).
+- Every `actions/checkout` in the workflow uses `persist-credentials: false`, so no token sits in `.git/config` while
+  dependencies build or a checkout is the image build context. Actions also receive the job token through input
+  defaults, so the source SBOM (`anchore/sbom-action`) moved out of `release` into a new `source-sbom` job with
+  `contents: read`, and `release` downloads it as a workflow artifact. The only third-party action left holding the
+  `contents: write` token is `softprops/action-gh-release`, which needs it.
+- Every action in `release.yml` outside this repository, `actions/*` included, is pinned to the full commit SHA of
+  the version tag it used before (no upgrades; the version is in the trailing comment), so a moved tag cannot change
+  what runs with `contents: write` or `packages: write` (`docker/login-action` writes the token to
+  `~/.docker/config.json`). `security-audit.yml` was already fully pinned.
+- New `resolve-tag` job, needed by every publishing job next to `security-audit`: a tag push must be a
+  `vMAJOR.MINOR.PATCHm` tag, and a `workflow_dispatch` must name such a tag that already exists on the remote; either
+  way the tag (annotated tags peeled) must point to `github.sha`. A dispatch from any other commit or branch now
+  publishes no image and creates no release or tag; before, `ghcr` pushed images under the dispatched version before
+  the release step. Publishing jobs take the version from this job. `softprops/action-gh-release` has no option that
+  forbids creating a missing tag: `resolve-tag` and the `v*m` tag ruleset guarantee it finds the existing one; it now
+  also fails on an unmatched asset pattern.
+- Behaviour change for maintainers: a manual re-run must be dispatched from the tag itself
+  (`gh workflow run release.yml --ref vX.Y.Zm -f version=vX.Y.Zm`); a dispatch from `main` fails once `main` has
+  moved past the tag.
+
 ### Changed: a release publishes nothing unless the security audit of its commit passes (Refs #555)
 
 - Owner decision on #555 (option B): `release.yml` calls `security-audit.yml` (now also `workflow_call`) for the
@@ -429,6 +525,18 @@ All notable changes to this project are documented in this file. The format is b
   migrating process. Every interruption leaves no ledger row, no table and no changed row of the interrupted migration,
   and frees the schema lock; the next start applies each pending migration once. No production code changes; the
   upgrade gate minimum rises from 262 to 264.
+
+### Docs: the ASM presence epoch of `first_seen` is the approved contract (Refs #386)
+
+- ADR 0022 records the owner decision of 2026-12-25. In `assets.json`, `first_seen` is the start of the asset's
+  current presence epoch. Only a genuine removal (in `removed_assets`) ends it, so an asset that returns after one
+  starts a new epoch. A pending removal, a partial or failed run, a listing, a failed or incomplete observation and an
+  unknown candidate set never reset it. Candidate-to-owned promotion keeps `first_seen`. The durable rows keep the
+  historical first sighting, and no timestamp is invented. Behaviour is unchanged; new `asm` tests pin each rule.
+- The owner also approved the two adjacent cases (second round, 2026-12-25): a candidate dropped by the 20,000 cap
+  and seen again restarts its projected `first_seen` with no removal or discovery event, and a third-party asset
+  disappears quietly and starts a new epoch on return. New server tests check end to end that an
+  `observation_missing` run or a failed or timed-out check does not reset the epoch.
 
 ### Changed: ASM `assets.json` and `changes.json` are written from the durable model (#386, Refs #393)
 

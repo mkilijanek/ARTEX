@@ -69,9 +69,19 @@ func TestHandleAskLogsAFailedPendingInsertAndDenies(t *testing.T) {
 func TestHandleAskLogsAFailedTimeoutResolutionAndDenies(t *testing.T) {
 	pg := openAskDB(t)
 	probe := openAskDB(t)
-	defer probe.Close()
+	// Closed by t.Cleanup, not defer: it is registered before the cleanups below that use probe,
+	// so it runs after them (a deferred Close ran first and made them fail on a closed pool).
+	t.Cleanup(func() {
+		if err := probe.Close(); err != nil {
+			t.Errorf("cleanup: close: %v", err)
+		}
+	})
 	tool := "t-timeout-" + time.Now().Format("150405.000000")
-	t.Cleanup(func() { _, _ = probe.Exec(`DELETE FROM intercept_pending WHERE tool_name=$1`, tool) })
+	t.Cleanup(func() {
+		if _, err := probe.Exec(`DELETE FROM intercept_pending WHERE tool_name=$1`, tool); err != nil {
+			t.Errorf("cleanup: Exec: %v", err)
+		}
+	})
 	logs := captureLog(t)
 	i := New(pg)
 	res := make(chan bool, 1)

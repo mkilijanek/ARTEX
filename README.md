@@ -113,7 +113,9 @@ In the image, agent tools (Bash, file tools, MCP stdio servers, custom tools) ru
 The server checks this at every start and shows the result in its log and as a banner in the UI. Statuses, checks,
 custom Compose files and limits: [docs/tool-isolation.md](docs/tool-isolation.md).
 
-For remote MCP, you can choose `http` (Streamable HTTP) or `sse` (legacy SSE) in system settings.
+For remote MCP, you can choose `http` (Streamable HTTP) or `sse` (legacy SSE) in system settings. In v0.9.0m remote
+MCP tools are available to conversations only, not to task runs and retests, because a task's scope cannot be enforced
+on them ([docs/mcp-remote-clients.md](docs/mcp-remote-clients.md), #805).
 Legacy SSE servers usually establish the event stream with `GET /sse`, then receive JSON-RPC requests via the
 `/message?sessionId=...` returned by the server; when configuring, set the URL to `/sse` and the request header as
 `Authorization=Bearer <token>`.
@@ -260,7 +262,8 @@ save:
   it next to the other files as root, for example
   `sudo sh -c 'umask 077; tar --numeric-owner -czf backups/artex-skills-<timestamp>.tar.gz skills'`.
 - `.env`, which holds the database password, the runner token and the other settings. Keep a copy where you keep
-  secrets.
+  secrets. A restore needs it: the dump keeps object ownership, so it restores only under the same `POSTGRES_USER`
+  (see step 3 of "Restoring a backup").
 - `jwt.key`, the JWT signing key, by design: the server keeps it next to its executable (`/app/jwt.key`, in the
   container's writable layer), not in `./data`. It survives `docker compose restart` and stop/start, a recreated
   container generates a new one (see "Restoring a backup"), a `jwt.key` placed in `./data` is not used (the server
@@ -307,6 +310,11 @@ modes such as 0600 and 0700, which only root can restore unchanged.
    Signal override, a dump holds grants for the role `artex_signal`; if the restore stops at
    `role "artex_signal" does not exist`, create the role first (example-deployment/README.md, "Backup of the
    account").
+   The dump names the `POSTGRES_USER` that made it as the owner of every object (`ALTER ... OWNER TO <user>`). Run
+   the restore under the same `POSTGRES_USER`, with the original `.env`. With another user it stops at
+   `role "<old user>" does not exist`; create that role without login, repeat this step, then move the objects to
+   the current user with `REASSIGN OWNED BY <old user> TO <current user>` and `DROP ROLE <old user>` (commands in
+   docs/schema-upgrade.md, "Restores").
 4. Restore `./data` into an empty directory. Move the current one aside, then extract the archive at the installation
    root. The archive holds the paths `data/...`. `-p` and `--numeric-owner` keep every mode and the numeric owners:
    ```bash

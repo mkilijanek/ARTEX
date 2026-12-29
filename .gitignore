@@ -4,6 +4,7 @@
 *.db-wal
 *.db-shm
 config.json
+!scripts/qua/lab/config.json
 scheduler_state.json
 __pycache__/
 *.pyc

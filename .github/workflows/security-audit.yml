@@ -13,13 +13,20 @@ name: security-audit
 on:
   schedule:
     - cron: "23 4 * * 1"
-  # release_candidate: the tag about to be released from the dispatched commit (the pre-tag check of the release
-  # checklist, docs/RELEASE-SIGNING.md). An exception recorded for any other release lapses; one recorded for the
-  # candidate itself counts as approved for the audited commit before its tag exists (scripts/security-audit.sh).
+  # Pre-tag candidate validation (docs/RELEASE-SIGNING.md, owner decisions on #555 and #556): release_candidate is the
+  # tag about to be cut and candidate_sha the exact commit it will be cut on. Dispatch on a ref that points at that
+  # commit: every job checks that the audited checkout is candidate_sha and fails closed otherwise, and a candidate
+  # without candidate_sha is refused. An exception recorded for any other release lapses; one recorded for the
+  # candidate itself is validated for that commit before its tag exists (scripts/security-audit.sh).
   workflow_dispatch:
     inputs:
       release_candidate:
         description: Release tag about to be cut from this commit (vMAJOR.MINOR.PATCHm), or empty
+        required: false
+        type: string
+        default: ""
+      candidate_sha:
+        description: Full 40-digit SHA of the candidate commit (required with release_candidate)
         required: false
         type: string
         default: ""
@@ -30,6 +37,11 @@ on:
         description: The release tag release.yml publishes (vMAJOR.MINOR.PATCHm)
         required: true
         type: string
+      candidate_sha:
+        description: Optional full SHA the caller expects to be audited (release.yml audits its own commit and omits it)
+        required: false
+        type: string
+        default: ""
   # A release tag: an owner-approved exception lapses at the first release after the one it was approved for, so the
   # audit of the release commit itself fails until the exception is re-decided.
   push:
@@ -87,6 +99,10 @@ jobs:
           GOTOOLCHAIN: auto
       - run: scripts/security-audit.sh go
         env:
+          ARTEX_AUDIT_CANDIDATE: ${{ inputs.release_candidate }}
+          ARTEX_AUDIT_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          # A hand-dispatched candidate run must name its commit; release.yml (workflow_call) audits its own tag commit.
+          ARTEX_AUDIT_REQUIRE_CANDIDATE_SHA: ${{ github.workflow == 'security-audit' && github.event_name == 'workflow_dispatch' && '1' || '' }}
           GOFLAGS: -mod=readonly
 
   audit-npm:
@@ -101,6 +117,11 @@ jobs:
           node-version: "22"
       # --package-lock-only: the lockfiles are audited without installing anything.
       - run: scripts/security-audit.sh npm
+        env:
+          ARTEX_AUDIT_CANDIDATE: ${{ inputs.release_candidate }}
+          ARTEX_AUDIT_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          # A hand-dispatched candidate run must name its commit; release.yml (workflow_call) audits its own tag commit.
+          ARTEX_AUDIT_REQUIRE_CANDIDATE_SHA: ${{ github.workflow == 'security-audit' && github.event_name == 'workflow_dispatch' && '1' || '' }}
 
   audit-python:
     runs-on: ubuntu-latest
@@ -125,3 +146,6 @@ jobs:
       - run: scripts/security-audit.sh python
         env:
           ARTEX_AUDIT_CANDIDATE: ${{ inputs.release_candidate }}
+          ARTEX_AUDIT_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          # A hand-dispatched candidate run must name its commit; release.yml (workflow_call) audits its own tag commit.
+          ARTEX_AUDIT_REQUIRE_CANDIDATE_SHA: ${{ github.workflow == 'security-audit' && github.event_name == 'workflow_dispatch' && '1' || '' }}

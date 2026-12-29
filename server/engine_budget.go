@@ -272,6 +272,8 @@ type budgetState struct {
 	loadSeed   func(ctx context.Context, taskID string, hooked func() []db.UsageKey) (db.BudgetSeed, error)
 	loadPrices func(ctx context.Context) (map[string]budget.Prices, error)
 	rank       func(*budgetEntry) int // eviction rank of a ledger; nil means the default
+	// afterPriceCheck runs in budgetPrices between the freshness check and joining the shared read.
+	afterPriceCheck func()
 }
 
 // budgetPendingMax bounds the calls an entry holds while its seed runs.
@@ -863,7 +865,14 @@ func (e *Engine) budgetPrices(ctx context.Context) (prices map[string]budget.Pri
 	if p, st, ok := pc.fresh(); ok {
 		return p, st, nil
 	}
+	if h := e.budget.afterPriceCheck; h != nil {
+		h()
+	}
 	if _, err := e.budget.priceFlight.do(ctx, "prices", func(c context.Context) struct{} {
+		// A read may have ended between the check above and this call (#756): it counts for this window too.
+		if _, _, ok := pc.fresh(); ok {
+			return struct{}{}
+		}
 		e.budgetReadPrices(c)
 		return struct{}{}
 	}); err != nil {

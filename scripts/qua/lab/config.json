@@ -1,0 +1,15 @@
+{
+  "schema": "ac13-lab-config/1",
+  "status": "PLACEHOLDER: the v0.8.9m defaults. Before a counted run this file holds only the owner-approved traffic-rate and concurrency limits of the frozen QUA configuration (owner O2): no host, address, domain, scope or other QUA infrastructure data. Its sha256 then goes into pins.json config_sha256.",
+  "limits": {
+    "rps_per_host": 2,
+    "rps_global": 20,
+    "max_conns_per_host": 2,
+    "top_ports": 1000,
+    "user_agent": "ARTEX-ASM-ac13lab (+https://ac13lab.invalid/contact)"
+  },
+  "env": {
+    "ARTEX_ASM_PARALLEL_SCANS": "",
+    "ARTEX_ASM_FILTERED_PROBE": ""
+  }
+}

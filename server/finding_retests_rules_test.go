@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,14 +34,16 @@ type retestRulesFixture struct {
 	web    *httptest.Server
 	calls  atomic.Int32
 	mu     sync.Mutex
-	result []string // the WebFetch tool_result text of each turn
+	result []string // the tool_result text of each turn
+	tool   string   // the tool the provider calls: WebFetch (default) or Bash
+	marker string   // the file the Bash call would create
 }
 
 func newRetestRulesFixture(t *testing.T) *retestRulesFixture {
 	t.Helper()
 	s, _ := newRetestServer(t)
 	pg := s.m.pg
-	x := &retestRulesFixture{s: s}
+	x := &retestRulesFixture{s: s, tool: "WebFetch", marker: filepath.Join(t.TempDir(), "bash-ran")}
 	x.web = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		x.hits.Add(1)
 		_, _ = w.Write([]byte("rules-marker"))
@@ -58,6 +62,7 @@ func newRetestRulesFixture(t *testing.T) *retestRulesFixture {
 		_, _ = pg.Exec(`DELETE FROM conversations WHERE id IN (SELECT conversation_id FROM finding_retests WHERE finding_id=$1)`, x.fid)
 		_, _ = pg.DeleteFinding(x.fid)
 		_, _ = pg.Exec(`DELETE FROM task_intercept_rules WHERE task_id=$1`, x.taskID)
+		_, _ = pg.Exec(`DELETE FROM task_scope WHERE task_id=$1`, x.taskID)
 		_, _ = pg.Exec(`DELETE FROM tasks WHERE id=$1`, x.taskID)
 	})
 	// The production loader (global rules plus the task's), ARTEX's own ports unset and no database endpoint, so the
@@ -67,7 +72,11 @@ func newRetestRulesFixture(t *testing.T) *retestRulesFixture {
 	s.dbEndpoints, s.dbCaptured = nil, true
 	s.tpMu.Unlock()
 	s.registerTargetPolicy()
-	t.Cleanup(func() { agent.SetTargetPolicy(nil, agent.ControlPlane{}, false) })
+	t.Cleanup(func() {
+		agent.SetTargetPolicy(nil, agent.ControlPlane{}, false)
+		agent.SetTaskScopeLoader(nil)
+		agent.SetScopeRefusalRecorder(nil)
+	})
 
 	setRetestProvider(s, retestProvider{complete: func(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 		// A request that carries a tool result ends the turn; its WebFetch result is recorded.
@@ -87,7 +96,10 @@ func newRetestRulesFixture(t *testing.T) *retestRulesFixture {
 		}
 		n := x.calls.Add(1)
 		in, _ := json.Marshal(map[string]string{"url": x.web.URL + "/probe", "prompt": "read the page"})
-		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "wf" + string(rune('0'+n)), Name: "WebFetch", Input: in}}}, "tool_use", llm.Usage{}, nil
+		if x.tool == "Bash" {
+			in, _ = json.Marshal(map[string]string{"command": "touch " + x.marker})
+		}
+		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "wf" + string(rune('0'+n)), Name: x.tool, Input: in}}}, "tool_use", llm.Usage{}, nil
 	}})
 	return x
 }
@@ -95,6 +107,14 @@ func newRetestRulesFixture(t *testing.T) *retestRulesFixture {
 func (x *retestRulesFixture) rule(t *testing.T, action, kind, pattern string) {
 	t.Helper()
 	if _, err := x.s.m.pg.Assets().CreateTaskInterceptRule(x.taskID, action, kind, pattern, "test #794", true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// scope adds a task_scope row (kind cidr) for the fixture's task.
+func (x *retestRulesFixture) scope(t *testing.T, cidr, source string) {
+	t.Helper()
+	if _, err := x.s.m.pg.Exec(`INSERT INTO task_scope(task_id, kind, net, source) VALUES ($1,'cidr',$2::cidr,$3)`, x.taskID, cidr, source); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -138,24 +158,34 @@ func (x *retestRulesFixture) lastResult(t *testing.T) string {
 	return x.result[len(x.result)-1]
 }
 
-func TestRetestAppliesTheTasksTargetRulesOutsideRequiredMode(t *testing.T) {
+func TestRetestAppliesTheTasksTargetRulesAndScopeOutsideRequiredMode(t *testing.T) {
 	if agent.SandboxRequired() {
 		t.Fatal("test expects the default (non-required) sandbox mode")
 	}
+	inScope := [][2]string{{"127.0.0.1/32", "manual"}}
 	cases := []struct {
 		name    string
+		scope   [][2]string // cidr, source
 		rules   [][3]string // action, kind, pattern
 		fetched bool
 		code    string
 	}{
-		{"no task rule fetches", nil, true, ""},
-		{"a task block rule refuses", [][3]string{{"block", "exact_ip", "127.0.0.1"}}, false, db.EgressBlocked},
-		{"outside the task's allow rules refuses", [][3]string{{"allow", "exact_ip", "127.0.0.2"}}, false, db.EgressNotAllowed},
-		{"inside the task's allow rules fetches", [][3]string{{"allow", "exact_ip", "127.0.0.1"}}, true, ""},
+		{"in scope, no task rule fetches", inScope, nil, true, ""},
+		{"a task block rule refuses", inScope, [][3]string{{"block", "exact_ip", "127.0.0.1"}}, false, db.EgressBlocked},
+		{"outside the task's allow rules refuses", inScope, [][3]string{{"allow", "exact_ip", "127.0.0.2"}}, false, db.EgressNotAllowed},
+		{"inside the task's allow rules fetches", inScope, [][3]string{{"allow", "exact_ip", "127.0.0.1"}}, true, ""},
+		// The task's authorised scope (#794 step 2), cumulative with the rules.
+		{"an empty task scope refuses", nil, nil, false, agent.TaskScopeDenied},
+		{"outside the task scope refuses", [][2]string{{"192.0.2.0/24", "manual"}}, nil, false, agent.TaskScopeDenied},
+		{"a scope row the operator did not approve grants nothing", [][2]string{{"127.0.0.1/32", "auto"}}, nil, false, agent.TaskScopeDenied},
+		{"a goal-agent scope row grants", [][2]string{{"127.0.0.1/32", "agent"}}, nil, true, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			x := newRetestRulesFixture(t)
+			for _, sc := range tc.scope {
+				x.scope(t, sc[0], sc[1])
+			}
 			for _, r := range tc.rules {
 				x.rule(t, r[0], r[1], r[2])
 			}
@@ -242,6 +272,31 @@ func TestRetestRulesTaskIDFailsClosed(t *testing.T) {
 	}
 }
 
+// With ARTEX_SANDBOX=off a retest is refused Bash (#794 step 2): the session does not get it, nothing runs, and the
+// conversation says why.
+func TestRetestBashRefusedOutsideRequiredMode(t *testing.T) {
+	x := newRetestRulesFixture(t)
+	x.scope(t, "127.0.0.1/32", "manual")
+	x.tool = "Bash"
+	conv := x.start(t)
+	if _, err := os.Stat(x.marker); err == nil {
+		t.Fatal("Bash ran for a retest with the sandbox off")
+	}
+	acts, _, err := x.s.m.pg.ConvActivityList(conv, 0, 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var told bool
+	for _, a := range acts {
+		if strings.Contains(a.Summary, "ARTEX_SANDBOX=off") && strings.Contains(a.Summary, "Bash") {
+			told = true
+		}
+	}
+	if !told {
+		t.Fatal("the conversation does not say why Bash is unavailable")
+	}
+}
+
 // A finding that belongs to no task has no authorisation a retest could inherit: starting one is refused up front.
 func TestRetestOfATasklessFindingIsRefused(t *testing.T) {
 	x := newRetestRulesFixture(t)
@@ -316,6 +371,7 @@ func TestRetestRulesTaskIDOfAMissingFinding(t *testing.T) {
 // G2 finding 2: the rule loader refuses a task that no longer exists instead of returning its (cascaded, empty) rules.
 func TestTargetRulesOfAVanishedTaskFailClosed(t *testing.T) {
 	x := newRetestRulesFixture(t)
+	x.scope(t, "127.0.0.1/32", "manual") // the existing task's fetch is in scope, so only the rules decide
 	u, _ := url.Parse(x.web.URL + "/probe")
 	g := agent.NewTargetGuard("", false)
 	if _, err := g.Check(agent.WithRulesTaskID(context.Background(), x.taskID), u); err != nil {

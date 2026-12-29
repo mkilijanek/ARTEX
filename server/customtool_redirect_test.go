@@ -342,7 +342,17 @@ func setCredPolicy(t *testing.T, loader agent.TargetRuleLoader, ctlPort string, 
 		Resolver:       res.Resolve,
 		InterfaceAddrs: func() ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr("10.77.0.5")}, nil },
 	}, false)
-	t.Cleanup(func() { agent.SetTargetPolicy(nil, agent.ControlPlane{}, false) })
+	// credRI is a task-bound run, which since #794 also obeys the task's authorised scope with the sandbox off. These
+	// tests test the target rules and the redirect handling, so the task's scope admits every address; the scope
+	// itself is tested in task_scope_tools_test.go and finding_retests_rules_test.go. A loader left behind by an
+	// earlier test (one that wired a Server whose database is closed now) is replaced, never inherited.
+	agent.SetTaskScopeLoader(func(context.Context, int64) ([]string, []string, error) {
+		return []string{"localhost", "test", "invalid", "example"}, []string{"0.0.0.0/0", "::/0"}, nil
+	})
+	t.Cleanup(func() {
+		agent.SetTargetPolicy(nil, agent.ControlPlane{}, false)
+		agent.SetTaskScopeLoader(nil)
+	})
 }
 
 var credRI = agent.RunInfo{TaskID: 7, ExplorationID: 1}
