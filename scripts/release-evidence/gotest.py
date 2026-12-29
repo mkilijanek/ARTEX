@@ -340,7 +340,9 @@ def cmd_record(a):
     g4 = read("gate4-*/integrity.txt")
     if g4:
         o += ["", "## Gate 4 (upgrade from v0.8.9m): build integrity", "",
-              "The v0.8.9m side is a REBUILD from the tag's source, not the published release binary or image digest.",
+              "The v0.8.9m server under test is the OFFICIAL release binary, verified against the release's SHA256SUMS. "
+              "The probe (seeding) and a comparison rebuild are built from the tag's source; the rebuild is additional "
+              "evidence only and never stands in for the official binary.",
               "", "```", g4, "```"]
     mut = read("mutations-*/mutations.md")
     if mut:

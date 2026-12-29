@@ -4,7 +4,8 @@
 #
 # Scope: this is a SOURCE-LEVEL gate. Both releases are built here from `git archive` of their commits (the tag and the
 # target commit) with the Dockerfile's Go flags; the gate does not run the released container images and makes no claim
-# about their digests. The tie between the target commit and the published image digests is covered by the release
+# about their digests. With UPGRADE_GATE_FROM_SERVER_BIN the real v0.8.9m server is the official release binary instead
+# of the rebuild (see below); the probe stays a rebuild. The tie between the target commit and the published image digests is covered by the release
 # workflow and the image gates of #559, not here.
 #
 # scripts/upgrade-gate.sh runs the upgrade tests of this tree; their "v0.8.9m database" is this tree's migrations up to
@@ -66,6 +67,8 @@
 #      (jwt.key lives there, not in data/; a fresh directory is a recreated container, #715). The restores go into the
 #      second container of C.
 #        D0 the loopback origin serves, the seeded database holds rows in every table the checks rely on
+#        D0b before any seeding, the real v0.8.9m server (the official binary with UPGRADE_GATE_FROM_SERVER_BIN) creates
+#            the schema of the empty database: its ledger ends at the tag's newest migration, drift: none
 #        D1a/D1b the v0.8.9m server start logs drift: none, and its proxy recorded the exchanges
 #        D2a/D2b/D2c backup.sh --with-data of the running, idle v0.8.9m writes a valid dump and data archive; database and
 #           data/ do not change while it runs; the archive holds no jwt.key
@@ -113,6 +116,13 @@
 #   UPGRADE_GATE_ALLOW_DIRTY    1: run from a dirty checkout (P1 FAILs: the result is never OK)
 #   UPGRADE_GATE_FROM_TAG       the release to upgrade from (default v0.8.9m)
 #   UPGRADE_GATE_FROM_COMMIT    the commit that tag must name (default 5f515ca41af5c6020ef0a7cb663b8b66b3e56e95)
+#   UPGRADE_GATE_FROM_SERVER_BIN  a prebuilt cmd/artex of the release to upgrade from (the OFFICIAL linux-amd64 binary
+#                               of the v0.8.9m release, verified by the caller against the release's SHA256SUMS). Every
+#                               start of the real release server (A5c, A7c, D0b, D1, D5) then runs it; the server is
+#                               still rebuilt from the tag, its sha256 compared with the official one (IDENTICAL or NOT
+#                               IDENTICAL, expected NOT: the release adds -tags embedui and -X main.version), and the
+#                               rebuild is not used. Unset: the servers run the rebuild (REBUILD in the output). The probe
+#                               (seed, seed-pending, seed-findings, start) is a test tool and is always a rebuild.
 #   UPGRADE_GATE_PG_IMAGE       default postgres:16-alpine; must be present locally (it is pinned to its RepoDigest)
 #   UPGRADE_GATE_PG_PORT, UPGRADE_GATE_PG_PORT_RESTORE, UPGRADE_GATE_PG_PORT_ALT
 #                               loopback ports of the source, restore and C5 containers (default 55734, 55738, 55739)
@@ -151,7 +161,7 @@ EXPECTED=(P1 P2 P3 P4
   A0 A1 A2a A2b A2c A3 A3.drift A4 A5 A5b A5c A6a A6b A7 A7b A7c A8a A8b A8c A8.drift
   B0 B1a B1b B1.drift B2 B2.drift
   C0 C1 C1b C2 C2b C3 C3b C4 C4.drift
-  D0 D1a D1b D2a D2b D2c D3a D3b D3c D3d D3e D4a D4b D4c D4d D5a D5b D5c D6a D6b D7a D7b D7c D.stop)
+  D0 D0b D1a D1b D2a D2b D2c D3a D3b D3c D3d D3e D4a D4b D4c D4d D5a D5b D5c D6a D6b D7a D7b D7c D.stop)
 declare -A RES=()
 UNKNOWN=()
 COMPLETED=0
@@ -292,6 +302,24 @@ for side in tag head; do
   (cd "$WORK/$side" && go build -trimpath -ldflags "$LDFLAGS" -o "$WORK/bin/artex-$side" ./cmd/artex) || die "build of cmd/artex in ${commit:0:12}"
   info "build $side ${commit:0:12}: Dockerfile toolchain $(grep -m1 -oE 'golang:[^ ]+' "$WORK/$side/Dockerfile" 2>/dev/null || echo unknown); sha256 probe $(sha256sum <"$WORK/bin/$side" | cut -d' ' -f1), cmd/artex $(sha256sum <"$WORK/bin/artex-$side" | cut -d' ' -f1)"
 done
+
+# The real server of the release to upgrade from: the official prebuilt binary when given, else the rebuild.
+TAG_SERVER_KIND=REBUILD
+reb_sum="$(sha256sum <"$WORK/bin/artex-tag" | cut -d' ' -f1)"
+if [ -n "${UPGRADE_GATE_FROM_SERVER_BIN:-}" ]; then
+  [ -f "$UPGRADE_GATE_FROM_SERVER_BIN" ] && [ -x "$UPGRADE_GATE_FROM_SERVER_BIN" ] || die "UPGRADE_GATE_FROM_SERVER_BIN is not an executable file"
+  [ "$(head -c4 "$UPGRADE_GATE_FROM_SERVER_BIN" | od -An -tx1 | tr -d ' \n')" = 7f454c46 ] || die "UPGRADE_GATE_FROM_SERVER_BIN is not an ELF binary"
+  off_sum="$(sha256sum <"$UPGRADE_GATE_FROM_SERVER_BIN" | cut -d' ' -f1)"
+  mv "$WORK/bin/artex-tag" "$WORK/bin/artex-tag-rebuild"
+  cp "$UPGRADE_GATE_FROM_SERVER_BIN" "$WORK/bin/artex-tag"
+  [ "$(sha256sum <"$WORK/bin/artex-tag" | cut -d' ' -f1)" = "$off_sum" ] || die "copy of the official $FROM_TAG binary differs"
+  TAG_SERVER_KIND=OFFICIAL
+  info "server $FROM_TAG: OFFICIAL prebuilt binary sha256 $off_sum; every real $FROM_TAG server start (A5c, A7c, D0b, D1, D5) runs it"
+  info "server $FROM_TAG: rebuild from tag source sha256 $reb_sum is $([ "$off_sum" = "$reb_sum" ] && echo IDENTICAL || echo NOT IDENTICAL) to the official binary (expected NOT IDENTICAL: the release build adds -tags embedui and -X main.version); the rebuild is not used"
+else
+  info "server $FROM_TAG: REBUILD from tag source sha256 $reb_sum (no UPGRADE_GATE_FROM_SERVER_BIN): not the published release binary"
+fi
+info "probe $FROM_TAG: REBUILD from tag source (a test tool: its seed and start run the tag's db code compiled here)"
 
 # P3: the migrations of the target newer than the tag (each needs a guarded rollback recipe and downgrade-safe: yes).
 tag_last="$(git ls-tree --name-only "$FROM_COMMIT" db/migrations/ | sed -n 's#^db/migrations/\([0-9]\{4\}\)_.*\.sql$#\1#p' | sort -n | tail -1)"
@@ -1089,6 +1117,19 @@ scenario_d() {
   for _ in $(seq 1 30); do curl -fsS --noproxy '*' -o /dev/null "http://127.0.0.1:$ORIGIN_PORT/page.txt" 2>/dev/null && { up=1; break; }; sleep 1; done
   { [ "$up" -eq 1 ] && kill -0 "$ORIGIN_PID" 2>/dev/null; } || { fail D0 "the loopback origin did not serve on 127.0.0.1:$ORIGIN_PORT within 30 s"; return; }
 
+  # D0b: the real v0.8.9m server, not the probe, creates the database the history is then written into
+  if srv_start tag "$WORK/bin-tag0" "$D" "$WORK/data-d0b"; then
+    local d0b_drift="$DRIFT" d0b_ledger
+    d0b_ledger="$(ledger "$D")" || d0b_ledger=""
+    stop_check D.stop "the $FROM_TAG server on the empty database"
+    if [ "$d0b_drift" = none ] && [ "${d0b_ledger##* }" = "$((10#$tag_last))" ]; then
+      pass D0b "the $FROM_TAG server ($TAG_SERVER_KIND) created the schema of the empty database up to $tag_last (drift: none)"
+    else
+      fail D0b "the $FROM_TAG server ($TAG_SERVER_KIND) on the empty database: drift ${d0b_drift:-not logged}, ledger ends at ${d0b_ledger##* } (want $tag_last)"
+    fi
+  else
+    fail D0b "the $FROM_TAG server ($TAG_SERVER_KIND) did not start on the empty database"
+  fi
   run tag seed "$D" || { fail D0 "D seed with $FROM_TAG"; return; }
   run tag seed-pending "$D" || { fail D0 "D seed-pending with $FROM_TAG"; return; }
   run tag seed-findings "$D" || { fail D0 "D seed-findings with $FROM_TAG"; return; }
