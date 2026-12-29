@@ -134,7 +134,7 @@ envget() {
 
 # Nothing of an earlier collection into this directory may be read as tonight's: every file written below is removed
 # first, so a command that fails leaves its file absent (ac13.py: INCONCLUSIVE). Only what this script writes.
-(cd "$E" && rm -rf runs/[0-9]* && rm -f runs.json .schedule.json schedule-settings.json schedule-check.txt preflight.txt \
+(cd "$E" && rm -rf runs/[0-9]* && rm -f runs.json other-runs.json .schedules.json .other.jsonl .schedule.json schedule-settings.json schedule-check.txt preflight.txt \
 	image-after.txt container-started.txt asm-env.txt server.log server-log-earliest.txt meta.json SHA256SUMS .sums.tmp \
 	ac13.json summary-333.md) || { note "cannot clear the earlier collection in $E"; exit 1; }
 
@@ -146,6 +146,28 @@ RUN_IDS=$(python3 -I "$HERE/ac13.py" window-runs "$E/runs.json" --schedule "$SID
 mapfile -t RIDS < <(printf '%s' "$RUN_IDS")
 for r in "${RIDS[@]}"; do [[ "$r" =~ ^[0-9]+$ ]] || { note "unexpected run id"; exit 1; }; done
 note "finished runs of the schedule in the window: ${#RIDS[@]} (unfinished, skipped and missing slots are judged by ac13.py)"
+
+# ---- the other schedules' runs (owner decision M3, 2026-12-29): GET only, and only each run's id, status, start and end
+# are kept (no schedule names, scope or ids). ac13.py makes check 2 INCONCLUSIVE when one ran at the same time as a
+# measured run, and when this file is missing or not complete (concurrency then cannot be verified).
+other_runs() {
+	local oid ids
+	curl "${A[@]}" "$API/api/asm/schedules" > "$E/.schedules.json" || return 1
+	ids=$(jq -r --argjson sid "$SID" 'if type == "array" then .[] | .id | select(. != $sid) else error("not a list") end' "$E/.schedules.json") || return 1
+	: > "$E/.other.jsonl"
+	for oid in $ids; do
+		[[ "$oid" =~ ^[0-9]+$ ]] || return 1
+		curl "${A[@]}" "$API/api/asm/schedules/$oid/runs?limit=500" |
+			jq -c 'if type == "array" then {rows: [.[] | {id, status, started_at, finished_at}]} else error("not a list") end' \
+				>> "$E/.other.jsonl" || return 1
+	done
+	jq -s -c '{complete: true, schedules: .}' "$E/.other.jsonl" > "$E/other-runs.json"
+}
+if ! other_runs; then
+	rm -f "$E/other-runs.json"
+	note "cannot read the other schedules' runs: check 2 will be INCONCLUSIVE"
+fi
+rm -f "$E/.schedules.json" "$E/.other.jsonl"
 
 # ---- schedule and scope compared with night 1 (hashes only) ------------------------------------------------------------
 SCOPE_HASH=""

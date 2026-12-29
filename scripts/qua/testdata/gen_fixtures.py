@@ -112,7 +112,15 @@ def base():
                          "RESULT night 1 preflight: PASS (0 fail, 0 warn). Report: x\n",
         "schedule-check.txt": "scope=same\nschedule=same\n",
         "schedule-settings.json": json.dumps(SETTINGS),
+        "other-runs.json": json.dumps(OTHER_RUNS),
     }
+
+
+# M3: the other schedules' runs as the collector keeps them: one schedule ran the night before, and a skipped row of it
+# inside the window is no run
+OTHER_RUNS = {"complete": True, "schedules": [{"rows": [
+    {"id": 6001, "status": "complete", "started_at": "2037-12-28T20:00:00Z", "finished_at": "2037-12-28T21:00:00Z"},
+    {"id": 6002, "status": "skipped_window", "started_at": "2037-12-29T22:30:00Z", "finished_at": "2037-12-29T22:30:00Z"}]}]}
 
 
 # the schedule: one slot at the window start (UTC zone, so the slots are plain to read)
@@ -234,15 +242,18 @@ def run_files(rid, start, minutes, status="partial", groups=52, ends=None, hints
 
 
 H = dt.timedelta(hours=1)
+M = dt.timedelta(minutes=1)
 NY = dt.datetime(2037, 12, 31, 20, 0, 0, tzinfo=dt.timezone.utc)
 MULTI_CRON = "0 20,22,0 * * *"  # three slots in the window: 20:00Z, 22:00Z, 00:00Z
 
 
-def multi(specs, rows_extra=(), drop_rows=(), cron=MULTI_CRON):
+def multi(specs, rows_extra=(), drop_rows=(), cron=MULTI_CRON, manual=()):
+    """specs: the scheduled runs (with a scheduler line each); manual: finished manual runs, collected like any run of
+    the window but with no scheduler line; rows_extra: rows of the run list only."""
     files = {k: v for k, v in base().items() if k not in PER_RUN}
     files["schedule-settings.json"] = json.dumps(dict(SETTINGS, cron=cron))
     rows = []
-    for spec in specs:
+    for spec in list(specs) + list(manual):
         run, fs = run_files(**spec)
         files.update(fs)
         if run["id"] not in drop_rows:
@@ -260,8 +271,12 @@ def multi(specs, rows_extra=(), drop_rows=(), cron=MULTI_CRON):
 R1 = dict(rid=5001, start=RUN_START, minutes=110)
 R2 = dict(rid=5002, start=RUN_START + 2 * H, minutes=110)
 R3 = dict(rid=5003, start=RUN_START + 4 * H, minutes=110)
-ADMIN_RUN_NOW = {"id": 5009, "schedule_id": 7, "status": "complete", "started_at": z(RUN_START + 1 * H + dt.timedelta(minutes=10)),
-                 "finished_at": z(RUN_START + 1 * H + dt.timedelta(minutes=40)), "out_of_window": False}
+# an admin run-now after the last measured run (R3 ends 01:50) and inside the window: v0.8.9m refuses one while a run of
+# the schedule is active, so it cannot run beside a measured run
+ADMIN_RUN_NOW = {"id": 5009, "schedule_id": 7, "status": "complete", "started_at": z(RUN_START + 5 * H + dt.timedelta(minutes=55)),
+                 "finished_at": z(RUN_START + 6 * H + dt.timedelta(minutes=10)), "out_of_window": False}
+# the same run, collected with its files (the collector collects every finished run of the window)
+ADMIN = dict(rid=5009, start=RUN_START + 5 * H + dt.timedelta(minutes=55), minutes=15, status="complete", groups=5)
 SKIPPED_R3 = {"id": 5003, "schedule_id": 7, "status": "skipped_overlap", "started_at": z(RUN_START + 4 * H),
               "finished_at": z(RUN_START + 4 * H), "out_of_window": False}
 
@@ -271,7 +286,7 @@ NO_SLOT = exp("INCONCLUSIVE", c1="INCONCLUSIVE", c2="INCONCLUSIVE", c4="INCONCLU
 MULTI = {
     # all three expected runs, each with proven overlap and matching interrupted counts; an admin run-now in the window
     # that matches no slot is excluded
-    "multi_all_slots_pass": (multi([R1, R2, R3], rows_extra=[ADMIN_RUN_NOW]), exp("PASS"), {}),
+    "multi_all_slots_pass": (multi([R1, R2, R3], manual=[ADMIN]), exp("PASS"), {}),
     # one of the runs failed: it is included in every check and fails the night
     "multi_one_failed_run": (multi([R1, dict(R2, status="failed"), R3]), exp("FAIL"), {}),
     # the third slot has no run row at all
@@ -451,9 +466,91 @@ REGRESSIONS = {
     "crosscheck_schedule_differs": (patch_run(three(), 5002, schedule_id=8), NO_SLOT, {}),
     # the run record's status differs from the run list's: the cross-check stops it, and the value is still not printed
     "leak_status": (patch_run(three(), 5002, status="srv-db02"), NO_SLOT, {}),
-    # owner question, behaviour unchanged: unmatched failed and running runs stay excluded but are counted by status
+    # owner decision 2026-12-29, manual runs: excluded from slots and throughput; INCONCLUSIVE when one ran at the same
+    # time as a measured run (R1 20:00-21:50, R2 22:00-23:50, R3 00:00-01:50)
+    "manual_overlaps_measured": (multi([R1, R2, R3], manual=[dict(ADMIN, start=RUN_START + 2 * H + 30 * M, minutes=20)]),
+                                 C2, {"2": {"manual_runs_overlapping": 1}}),
+    # M2: in a gap it does not affect throughput (it is listed in the report: the self-test greps the summary)
+    "manual_in_gap": (multi([R1, R2, R3], manual=[dict(ADMIN, start=RUN_START + 1 * H + 51 * M, minutes=7)]),
+                      exp("PASS"), {"2": {"manual_runs_overlapping": 0}}),
+    # ends exactly when R2 starts: the times only touch
+    "manual_touches_measured": (multi([R1, R2, R3], manual=[dict(ADMIN, start=RUN_START + 1 * H + 51 * M, minutes=9)]),
+                                exp("PASS"), {"2": {"manual_runs_overlapping": 0}}),
+    # still running (no end) since before R2 started: overlapping, and its accounting is not known (M1)
+    "manual_running_from_gap": (multi([R1, R2, R3], rows_extra=[dict(ADMIN_RUN_NOW, status="running", finished_at=None,
+                                                                    started_at=z(RUN_START + 1 * H + 51 * M))]),
+                                exp("INCONCLUSIVE", c2="INCONCLUSIVE", c3="INCONCLUSIVE", c4="INCONCLUSIVE"),
+                                {"2": {"manual_runs_overlapping": 1}, "3": {"manual_run_end_unknown": True}}),
+    "manual_failed_overlaps": (multi([R1, R2, R3], manual=[dict(ADMIN, status="failed", start=RUN_START + 30 * M, minutes=10)]),
+                               exp("INCONCLUSIVE", c2="INCONCLUSIVE", c4="INCONCLUSIVE"), {"2": {"manual_runs_overlapping": 1}}),
+    # an end that cannot be read is no end: it may reach into a later measured run (and the run list and the run
+    # record then differ: M1 INCONCLUSIVE too)
+    "manual_end_unreadable": (patch(multi([R1, R2, R3], manual=[dict(ADMIN, start=RUN_START + 1 * H + 51 * M, minutes=7)]),
+                                    "runs.json", lambda b: b.replace(z(RUN_START + 1 * H + 58 * M), "x")),
+                              exp("INCONCLUSIVE", c2="INCONCLUSIVE", c3="INCONCLUSIVE", c4="INCONCLUSIVE"),
+                              {"2": {"manual_runs_overlapping": 1}, "3": {"manual_run_end_unknown": True, "log_period_complete": False}}),
+    # a skipped row of a manual start is no run
+    "manual_skipped_row": (multi([R1, R2, R3], rows_extra=[dict(ADMIN_RUN_NOW, status="skipped_overlap", started_at=z(RUN_START + 30 * M),
+                                                               finished_at=z(RUN_START + 30 * M))]),
+                           exp("PASS"), {"2": {"manual_runs_overlapping": 0}}),
+    # M1: stability (checks 3 and 4) covers manual runs. Its interrupted counter differs from its stored results: FAIL
+    "manual_interrupted_mismatch": (multi([R1, R2, R3], manual=[dict(ADMIN, total=2)]), exp("FAIL", c4="FAIL"), {}),
+    # its deadline error is a check 3 FAIL (the window-wide count)
+    "manual_deadline_error": (patch(multi([R1, R2, R3], manual=[ADMIN]), "server.log", lambda b: b + (
+        f"{z(ADMIN['start'] + 5 * M)} [asm] run=5009 counters: context deadline exceeded\n")), exp("FAIL", c3="FAIL"), {}),
+    # stopped, with its accounting in order: no FAIL by itself, but not explained either
+    "manual_stopped": (patch_both(multi([R1, R2, R3], manual=[ADMIN]), 5009, stop_reason="stopped"),
+                       exp("INCONCLUSIVE", c4="INCONCLUSIVE"), {}),
+    # its record was not collected
+    "manual_record_missing": ({k: v for k, v in multi([R1, R2, R3], manual=[ADMIN]).items() if k != "runs/5009/run-full.json"},
+                              exp("INCONCLUSIVE", c4="INCONCLUSIVE"), {}),
+    # its run list row and run record differ
+    "manual_record_differs": (patch_run(multi([R1, R2, R3], manual=[ADMIN]), 5009, status="partial"),
+                              exp("INCONCLUSIVE", c4="INCONCLUSIVE"), {}),
+    # unmatched failed and running rows without collected records: both unexplained (M1; was PASS before M1). The
+    # running one started after the last measured run, so throughput is not affected; its end is not known, so the log
+    # margin after it is not either (G2 C1 on #811: check 3 INCONCLUSIVE)
     "unmatched_failed_and_running": (multi([R1, R2, R3], rows_extra=[dict(ADMIN_RUN_NOW, status="failed"),
-                                     dict(ADMIN_RUN_NOW, id=5011, status="running")]), exp("PASS"), {}),
+                                     dict(ADMIN_RUN_NOW, id=5011, status="running", finished_at=None)]),
+                                     exp("INCONCLUSIVE", c3="INCONCLUSIVE", c4="INCONCLUSIVE"),
+                                     {"2": {"manual_runs_overlapping": 0}, "3": {"manual_run_end_unknown": True}}),
+    # G2 C1 on #811 (M4 with M1): the margin follows a manual run that ends after the window and after every measured
+    # run (ADMIN 01:55-02:40 against window end 02:30 and R3 end 01:50: margin end 02:45)
+    "manual_end_margin_1s_early": (patch_meta(multi([R1, R2, R3], manual=[dict(ADMIN, minutes=45)]), log_since="2037-12-29T20:00:00Z",
+                                              log_until="2037-12-30T02:45:00Z", collected_at="2037-12-30T02:44:59Z"),
+                                   C3, {"3": {"log_period_complete": False}}),
+    "manual_end_margin_exact": (patch_meta(multi([R1, R2, R3], manual=[dict(ADMIN, minutes=45)]), log_since="2037-12-29T20:00:00Z",
+                                           log_until="2037-12-30T02:45:00Z", collected_at="2037-12-30T02:45:00Z"),
+                                exp("PASS"), {"3": {"log_period_complete": True}}),
+    # log_until short of the manual run's margin, though past the measured runs' and the window's
+    "manual_end_margin_until_short": (patch_meta(multi([R1, R2, R3], manual=[dict(ADMIN, minutes=45)]), log_since="2037-12-29T20:00:00Z",
+                                                 log_until="2037-12-30T02:44:59Z"),
+                                      C3, {"3": {"log_period_complete": False}}),
+    # M3: runs of other schedules. One ran at the same time as R2
+    "other_overlap": (dict(multi([R1, R2, R3]), **{"other-runs.json": json.dumps({"complete": True, "schedules": [
+        {"rows": [{"id": 6003, "status": "complete", "started_at": z(RUN_START + 2 * H + 10 * M), "finished_at": z(RUN_START + 2 * H + 40 * M)}]}]})}),
+                      C2, {"2": {"other_schedules_verified": True, "other_schedule_runs_overlapping": 1}}),
+    # still running, started before the window
+    "other_running": (dict(multi([R1, R2, R3]), **{"other-runs.json": json.dumps({"complete": True, "schedules": [
+        {"rows": [{"id": 6003, "status": "running", "started_at": "2037-12-29T19:00:00Z", "finished_at": None}]}]})}),
+                      C2, {"2": {"other_schedule_runs_overlapping": 1}}),
+    "other_none": (dict(multi([R1, R2, R3]), **{"other-runs.json": json.dumps({"complete": True, "schedules": []})}),
+                   exp("PASS"), {"2": {"other_schedules_verified": True, "other_schedule_runs_overlapping": 0}}),
+    # concurrency cannot be verified: the file is missing, incomplete or malformed, or a list was cut after the window start
+    "other_missing": ({k: v for k, v in multi([R1, R2, R3]).items() if k != "other-runs.json"}, C2,
+                      {"2": {"other_schedules_verified": False}}),
+    "other_incomplete": (dict(multi([R1, R2, R3]), **{"other-runs.json": json.dumps(dict(OTHER_RUNS, complete=False))}), C2,
+                         {"2": {"other_schedules_verified": False}}),
+    "other_malformed": (dict(multi([R1, R2, R3]), **{"other-runs.json": json.dumps({"complete": True, "schedules": [{"rows": [1]}]})}),
+                        C2, {"2": {"other_schedules_verified": False}}),
+    "other_capped_after_window_start": (dict(multi([R1, R2, R3]), **{"other-runs.json": json.dumps({"complete": True, "schedules": [
+        {"rows": [{"id": 7000 + i, "status": "skipped_window", "started_at": "2037-12-30T03:00:00Z", "finished_at": "2037-12-30T03:00:00Z"}
+                  for i in range(500)]}]})}), C2, {"2": {"other_schedules_verified": False}}),
+    "other_capped_reaching_back": (dict(multi([R1, R2, R3]), **{"other-runs.json": json.dumps({"complete": True, "schedules": [
+        {"rows": [{"id": 7000 + i, "status": "skipped_window", "started_at": "2037-12-30T03:00:00Z", "finished_at": "2037-12-30T03:00:00Z"}
+                  for i in range(499)] + [{"id": 6999, "status": "complete", "started_at": "2037-12-28T20:00:00Z",
+                                           "finished_at": "2037-12-28T21:00:00Z"}]}]})}),
+                                   exp("PASS"), {"2": {"other_schedules_verified": True}}),
     # 12: the window must be the one the night's preflight lists for this night number
     "night2_same_window": (night2(multi([R1, R2, R3])), exp("INCONCLUSIVE"), {}),
     "night2_own_window": (night2(dict(patch_meta(multi([later(R1, 86400), later(R2, 86400), later(R3, 86400)]),
@@ -500,8 +597,9 @@ def whole_second_line():
 REREVIEW = {
     "manual_ok_then_scheduled_failed": (two_rows(hand(), dict(start=after(R3, 20), status="failed"), 21),
                                         exp("FAIL"), {}),
-    "manual_failed_then_scheduled_ok": (two_rows(hand(status="failed"), dict(start=after(R3, 20)), 21), exp("PASS"),
-                                        {"1": {"runs_evaluated": 3}}),
+    # owner decision M1 (2026-12-29): a failed manual run is no FAIL, but unexplained: check 4 INCONCLUSIVE (was PASS)
+    "manual_failed_then_scheduled_ok": (two_rows(hand(status="failed"), dict(start=after(R3, 20)), 21),
+                                        exp("INCONCLUSIVE", c4="INCONCLUSIVE"), {"1": {"runs_evaluated": 3}}),
     # the scheduler's run started more than 5 min late: the slot is missing; the hand run before it never stands in
     "manual_ok_scheduled_beyond_tolerance": (two_rows(hand(), dict(start=after(R3, 360), status="failed"), 361),
                                              NO_SLOT, {"1": {"runs_evaluated": 2}}),

@@ -121,7 +121,13 @@ judged with the others.
 | The run list (`runs.json`) and the run record (`run-full.json`) of a slot's run differ in `schedule_id`, `status`, `started_at`, `finished_at` (as instants), `stop_reason`, `out_of_window` or `conversation_id` | that slot is `inconsistent`: night INCONCLUSIVE at best (owner decision 2026-12-29: run status cross-check between the two API answers) |
 | A run ended `failed` | it is included in all four checks, and the night is FAIL |
 | A run was `stopped` (operator or server shutdown) | it is included in all four checks, and the night is FAIL |
-| A run in the window that matches no slot (an admin run-now, or a late start) | excluded from the checks, whatever its status, and counted in the summary by status (the owner sees an excluded `failed` or `running` run there); an admin run-now outside the window (`out_of_window`) is never in it |
+| A run in the window that matches no slot (an admin run-now, or a late start) | excluded from slot matching and throughput, whatever its status, and counted in the summary by status (the owner sees an excluded `failed` or `running` run there); an admin run-now outside the window (`out_of_window`) is never in it |
+| Such a run ran at the same time as a measured run (its `[started_at, finished_at]` meets a measured run's; no or an unreadable end counts as still going) | check 2 INCONCLUSIVE: the manual run disturbs the measurement (owner decision 2026-12-29). v0.8.9m refuses a run-now while a run of the schedule is active, so this guards the arithmetic; a run-now that makes a slot refused already shows as `skipped` |
+| Such a run in a gap between measured runs, causing no skipped slot | no effect on throughput (owner decision M2); every manual run is listed in the summary (M1..Mn, times relative to the window start, overlap yes/no, its check 4) |
+| A manual run's `interrupted` counter differs from its stored results | check 4 FAIL (owner decision M1: stability, checks 3 and 4, covers manual runs); its deadline errors are in check 3 already |
+| A manual run ended `failed` or `stopped`, is still going, or its record is missing or differs from the run list | no FAIL by itself; check 4 INCONCLUSIVE at best (M1: an unexplained failure relevant to stability) |
+| A run of another schedule ran at the same time as a measured run (no or an unreadable end counts as still going) | check 2 INCONCLUSIVE (owner decision M3) |
+| The other schedules' runs cannot be read (`other-runs.json` missing or not complete, or a run list cut at 500 rows after the window start) | check 2 INCONCLUSIVE: concurrency is not verified (M3) |
 | The run list was cut at its 500-row limit before the window start | night INCONCLUSIVE (runs may be missing) |
 
 "INCONCLUSIVE at best": a FAIL elsewhere still makes the night FAIL. With a slot `missing`, `skipped`,
@@ -363,12 +369,17 @@ summary. Code facts are from the v0.8.9m tag `5f515ca4`.
    collection period is complete (owner decision 2026-12-29): the collector records the period it asked Docker for in
    `meta.json` (`log_since`, `log_until`), and it must start no later than the window start (and the first run's
    start) and reach at least 5 min (`LOG_TAIL` = 300 s, owner decision M4) past the later of the window end and the
-   last run's end; the collection itself must be made at or after that point too, so a collector run too early never
+   last run's end, measured and manual runs alike (a manual run whose end is missing or unreadable leaves the period
+   incomplete; G2 C1 on #811, owner decisions M1 and M4); the collection itself must be made at or after that point too, so a collector run too early never
    shortens the margin (late counters writes and the 10 s settle log after `finished_at`; the collector asks for 15 min). A
    period that is missing, unreadable or shorter makes the check INCONCLUSIVE, as does any other condition above not met. **Limit:** this does not show that the log reaches the end of the last run. A night whose slots all
    ran has the scheduler's line of every slot, so the log is shown up to the last slot's line; a log that ends after
    that line but before the last run ends is not detected, and neither is a gap inside it. v0.8.9m writes no line at
    the end of every run (`finishASMRun` and `asmAfterRun` log only errors), so none can be required.
+   **Concurrency (owner decision M3).** The collector also reads, GET only, the run lists of the other schedules and
+   keeps each run's id, status, start and end only (`other-runs.json`; no names, scope or schedule ids). A run of
+   another schedule at the same time as a measured run, or a list that cannot be read in full, makes check 2
+   INCONCLUSIVE. The summary carries only counts.
 4. **Interrupted accounting, per run.** Each run's `counters.interrupted` (absent means 0) must equal the number of
    interrupted `tool_result` activities in that run's conversation; the night is FAIL if any run fails, and
    INCONCLUSIVE if any run lacks either number or has a reported counter that is not a number:
