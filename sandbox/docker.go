@@ -541,10 +541,6 @@ func (b *DockerBackend) ensureTask(ctx context.Context, tc *taskContainers, stop
 			b.removeContainer(ctx, tc.proxyID)
 			tc.proxyID = ""
 		}
-		if !workerOK && tc.workerID != "" {
-			b.removeContainer(ctx, tc.workerID)
-			tc.workerID = ""
-		}
 		if proxyOK && workerOK {
 			return tc, nil
 		}
