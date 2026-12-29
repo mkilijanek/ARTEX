@@ -1,0 +1,120 @@
+# #333 AC13.1/2 lab evidence on disposable GitHub-hosted runners (method: docs/runbooks/ac13-lab.md). Dispatch only.
+#
+#   calibration   one control run: ARTEX_ASM_PARALLEL_SCANS=1, ARTEX_ASM_FILTERED_PROBE=0 (serial, full ports) on the
+#                 calibration population; its rate must be within +-20 % of the historical 18.81/h. It never counts
+#                 toward PASS.
+#   counted       three runs, one per fresh runner (matrix), on the counted population with the configuration given.
+#   aggregate     lab_eval.py aggregate: AC13.1 and AC13.2 of the lab part.
+#
+# Each lab job pulls the published v0.8.9m image by its pinned digest, then runs everything on Docker --internal
+# networks with synthetic RFC 5737 targets and a synthetic CT provider: no scan traffic leaves the runner, and ARTEX has
+# no default route (recorded in lab/isolation.json). Read-only token, no secrets, no environment, no registry login,
+# nothing pushed or published, no cache, no pull_request_target, hosted runners only. The harness, ac13.py and
+# collect-333.sh are those of the workflow's own commit (github.workflow_sha). Dispatch inputs are visible in the run:
+# only sha256 pins are taken as inputs, never a configuration or a scope.
+name: ac13-lab
+
+on:
+  workflow_dispatch:
+    inputs:
+      frozen_ac13_sha256:
+        description: "sha256 of the frozen ac13.py; empty = scripts/qua/lab/pins.json (empty there = provisional run)"
+        required: false
+        type: string
+        default: ""
+      expect_config_sha256:
+        description: "sha256 of scripts/qua/lab/config.json as frozen; empty = scripts/qua/lab/pins.json (empty there = provisional run)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ac13-lab
+  cancel-in-progress: false
+
+jobs:
+  lab:
+    name: lab (${{ matrix.mode }} ${{ matrix.n }})
+    runs-on: ubuntu-24.04
+    # calibration: 20 hosts x about 179 s serial = about 60 min, window 150 min; counted: about 10 min, window 60 min
+    timeout-minutes: ${{ matrix.mode == 'calibration' && 200 || 90 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {mode: calibration, n: 0}
+          - {mode: counted, n: 1}
+          - {mode: counted, n: 2}
+          - {mode: counted, n: 3}
+    steps:
+      - name: Validate the inputs
+        env:
+          A: ${{ inputs.frozen_ac13_sha256 }}
+          C: ${{ inputs.expect_config_sha256 }}
+        run: |
+          for v in "$A" "$C"; do
+            [ -z "$v" ] || [[ "$v" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::an input is not a lowercase sha256"; exit 1; }
+          done
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Run the lab
+        env:
+          MODE: ${{ matrix.mode }}
+          N: ${{ matrix.n }}
+          A: ${{ inputs.frozen_ac13_sha256 }}
+          C: ${{ inputs.expect_config_sha256 }}
+        run: |
+          args=(--mode "$MODE" --out "$RUNNER_TEMP/ac13lab-$MODE-$N" --label "$MODE-$N")
+          [ -z "$A" ] || args+=(--frozen-ac13-sha256 "$A")
+          [ -z "$C" ] || args+=(--expect-config-sha256 "$C")
+          scripts/qua/lab/lab.sh "${args[@]}"
+      - name: Upload the evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ac13lab-${{ matrix.mode }}-${{ matrix.n }}
+          # the work directory holds no secret after the run (lab.sh removes .env, the token and the keys)
+          path: |
+            ${{ runner.temp }}/ac13lab-${{ matrix.mode }}-${{ matrix.n }}/evidence
+            ${{ runner.temp }}/ac13lab-${{ matrix.mode }}-${{ matrix.n }}/lab
+            ${{ runner.temp }}/ac13lab-${{ matrix.mode }}-${{ matrix.n }}/lab-verdict.json
+          if-no-files-found: warn
+          retention-days: 90
+
+  aggregate:
+    needs: lab
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ac13lab-*
+          path: ${{ runner.temp }}/in
+      - name: Lab verdict (AC13.1, AC13.2)
+        env:
+          IN: ${{ runner.temp }}/in
+        run: |
+          v() { [ -f "$IN/ac13lab-$1/lab-verdict.json" ] && echo "$IN/ac13lab-$1/lab-verdict.json" || echo "$IN/missing-$1.json"; }
+          python3 -I scripts/qua/lab/lab_eval.py aggregate --calibration "$(v calibration-0)" \
+            --counted "$(v counted-1)" "$(v counted-2)" "$(v counted-3)" --manifest scripts/qua/lab/manifest.json --out "$RUNNER_TEMP/ac13lab-aggregate.json"
+          {
+            echo "## AC13 lab part (#333): $(jq -r .verdict "$RUNNER_TEMP/ac13lab-aggregate.json")"
+            jq -r '"- AC13.1: \(.checks["AC13.1"])", "- AC13.2: \(.checks["AC13.2"])", "- calibration: \(.calibration.verdict)", "- reason: \(.reason)"' "$RUNNER_TEMP/ac13lab-aggregate.json"
+            echo "- workflow SHA: ${GITHUB_WORKFLOW_SHA}, run ${GITHUB_RUN_ID} attempt ${GITHUB_RUN_ATTEMPT}"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ac13lab-aggregate
+          path: ${{ runner.temp }}/ac13lab-aggregate.json
+          retention-days: 90

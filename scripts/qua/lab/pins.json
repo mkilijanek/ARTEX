@@ -1,0 +1,7 @@
+{
+  "schema": "ac13-lab-pins/1",
+  "note": "Frozen pins for counted AC13.1/2 lab runs (owner O1, O2, 2026-12-29 on #333). Empty until frozen: every run is provisional (INCONCLUSIVE) while a pin is empty. A dispatch input, when given, overrides the value here.",
+  "ac13_py_commit": "",
+  "ac13_py_sha256": "",
+  "config_sha256": ""
+}
