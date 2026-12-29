@@ -1,0 +1,7 @@
+{
+  "schema": "ac13-lab-pins/1",
+  "note": "The freeze for counted AC13.1/2 lab runs (owner O1, O2, 2026-12-29 on #333). Every run is provisional (INCONCLUSIVE) while a pin is empty. Only the values committed here count: lab.sh refuses an option or dispatch input that differs from a set pin, and an input given while a pin is empty only labels a provisional run. lab.sh checks that scripts/qua/ac13.py at ac13_py_commit hashes to ac13_py_sha256 and records the result.",
+  "ac13_py_commit": "",
+  "ac13_py_sha256": "",
+  "config_sha256": ""
+}
