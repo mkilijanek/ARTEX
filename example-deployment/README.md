@@ -650,6 +650,29 @@ override, create the database role first if the restore stops at `role "artex_si
 [Backup of the account](#backup-of-the-account)). Recreate the containers rather than start them: a kept container
 keeps its `/app/jwt.key`, and with it the restored database undoes every session revocation made after the dump.
 
+**Restore under the same `POSTGRES_USER`.** The dump keeps object ownership: every table, sequence, view and function
+gets an `ALTER ... OWNER TO <user>` line naming the `POSTGRES_USER` that made the backup. Restore into a stack with
+the same `POSTGRES_USER`, so keep `.env` with the backups. On a new host, put the original `.env` in place before the
+first `docker compose up`: the `postgres` image creates the role only when it initializes an empty volume, and a
+later change of `POSTGRES_USER` in `.env` does not rename it. With another user, the restore stops at
+`ERROR:  role "<old user>" does not exist`, after `dropdb`, and the services stay stopped. To restore under the
+other user anyway, give the old owner a role without login, run the script again, then hand everything to the
+current user and remove the role (`<old user>` exactly as the dump prints it after `OWNER TO`):
+
+```bash
+set -a; . ./.env; set +a
+gunzip -c artex-db-<timestamp>.sql.gz | grep -m1 -oE 'OWNER TO [^;]+'   # OWNER TO <old user>
+PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres \
+  psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c 'CREATE ROLE <old user> NOLOGIN'
+sudo bash artex-restore.sh <timestamp>                                    # prints restore complete
+PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres \
+  psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+  -c "REASSIGN OWNED BY <old user> TO \"$POSTGRES_USER\"" -c 'DROP ROLE <old user>'
+```
+
+Do not strip the `OWNER TO` lines from the dump with `sed`: a data row can match the same pattern. Details:
+[../docs/schema-upgrade.md](../docs/schema-upgrade.md), "Restores".
+
 `artex-restore.sh`:
 
 ```bash

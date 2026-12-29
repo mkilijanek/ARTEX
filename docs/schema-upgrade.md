@@ -1511,6 +1511,33 @@ after the dump. The archive is only consistent if `artex`, `artex-runner` and th
 contains neither `./skills`, `.env` nor `jwt.key`. The same sequence, step by step and with the checks after the
 start, is in the README, "Backups".
 
+**Restore under the same `POSTGRES_USER`.** `scripts/backup.sh` runs a plain `pg_dump`, which keeps object
+ownership: the dump has an `ALTER ... OWNER TO <user>` line for every table, sequence, view and function (166 on a
+database at `5026`), naming the `POSTGRES_USER` of the installation that made it. Restore it into a stack with the
+**same** `POSTGRES_USER`, so keep the original `.env` with the backups. On a new host, put that `.env` in place before
+the first `docker compose up`: the `postgres` image creates the `POSTGRES_USER` role only when it initializes an
+empty volume, and changing `.env` afterwards does not rename the role. With another user, the restore stops at the
+first `ALTER ... OWNER TO` with `ERROR:  role "<old user>" does not exist` (`ON_ERROR_STOP=1`), after `dropdb` and
+`createdb`, with part of the dump restored; the services stay stopped. (Without `ON_ERROR_STOP`, `psql` would go
+on, print that error once per object and leave every object owned by the new user.) To restore under the other
+user anyway, give the old owner a role without login, run the script again, then hand every object to the current
+user and remove the role:
+
+```bash
+set -a; . ./.env; set +a
+gunzip -c "backups/artex-db-$TS.sql.gz" | grep -m1 -oE 'OWNER TO [^;]+'   # OWNER TO <old user>
+PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres \
+  psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c 'CREATE ROLE <old user> NOLOGIN'
+sudo bash artex-restore.sh "$TS"                                           # prints restore complete
+PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres \
+  psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+  -c "REASSIGN OWNED BY <old user> TO \"$POSTGRES_USER\"" -c 'DROP ROLE <old user>'
+```
+
+Write `<old user>` exactly as the dump prints it after `OWNER TO`. `REASSIGN OWNED` acts on the database it runs in,
+here the restored one. Do not delete the `OWNER TO` lines from the dump with `sed` instead: a data row of a `COPY`
+block can match the same pattern. A dump in plain SQL cannot be restored with `pg_restore --no-owner` either.
+
 **Check the database name after a restore.** If the DSN names a database that does not exist on the server, ARTEX
 creates it and starts as a fresh installation: an empty schema, a new ledger, the first-run setup. It does not
 refuse. This is older behaviour, not new in this release, but after a restore into a database with another name it
