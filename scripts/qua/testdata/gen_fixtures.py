@@ -234,6 +234,7 @@ def run_files(rid, start, minutes, status="partial", groups=52, ends=None, hints
 
 
 H = dt.timedelta(hours=1)
+M = dt.timedelta(minutes=1)
 NY = dt.datetime(2037, 12, 31, 20, 0, 0, tzinfo=dt.timezone.utc)
 MULTI_CRON = "0 20,22,0 * * *"  # three slots in the window: 20:00Z, 22:00Z, 00:00Z
 
@@ -260,8 +261,10 @@ def multi(specs, rows_extra=(), drop_rows=(), cron=MULTI_CRON):
 R1 = dict(rid=5001, start=RUN_START, minutes=110)
 R2 = dict(rid=5002, start=RUN_START + 2 * H, minutes=110)
 R3 = dict(rid=5003, start=RUN_START + 4 * H, minutes=110)
-ADMIN_RUN_NOW = {"id": 5009, "schedule_id": 7, "status": "complete", "started_at": z(RUN_START + 1 * H + dt.timedelta(minutes=10)),
-                 "finished_at": z(RUN_START + 1 * H + dt.timedelta(minutes=40)), "out_of_window": False}
+# an admin run-now after the last measured run (R3 ends 01:50) and inside the window: v0.8.9m refuses one while a run of
+# the schedule is active, so it cannot run beside a measured run
+ADMIN_RUN_NOW = {"id": 5009, "schedule_id": 7, "status": "complete", "started_at": z(RUN_START + 5 * H + dt.timedelta(minutes=55)),
+                 "finished_at": z(RUN_START + 6 * H + dt.timedelta(minutes=10)), "out_of_window": False}
 SKIPPED_R3 = {"id": 5003, "schedule_id": 7, "status": "skipped_overlap", "started_at": z(RUN_START + 4 * H),
               "finished_at": z(RUN_START + 4 * H), "out_of_window": False}
 
@@ -454,6 +457,33 @@ REGRESSIONS = {
     # owner question, behaviour unchanged: unmatched failed and running runs stay excluded but are counted by status
     "unmatched_failed_and_running": (multi([R1, R2, R3], rows_extra=[dict(ADMIN_RUN_NOW, status="failed"),
                                      dict(ADMIN_RUN_NOW, id=5011, status="running")]), exp("PASS"), {}),
+    # owner decision 2026-12-29, manual runs: excluded from slots and throughput; INCONCLUSIVE when one ran at the same
+    # time as a measured run (R1 20:00-21:50, R2 22:00-23:50, R3 00:00-01:50)
+    "manual_overlaps_measured": (multi([R1, R2, R3], rows_extra=[dict(ADMIN_RUN_NOW, started_at=z(RUN_START + 2 * H + 30 * M),
+                                                                     finished_at=z(RUN_START + 2 * H + 50 * M))]),
+                                 C2, {"2": {"manual_runs_overlapping": 1}}),
+    "manual_in_gap": (multi([R1, R2, R3], rows_extra=[dict(ADMIN_RUN_NOW, started_at=z(RUN_START + 1 * H + 51 * M),
+                                                          finished_at=z(RUN_START + 1 * H + 58 * M))]),
+                      exp("PASS"), {"2": {"manual_runs_overlapping": 0}}),
+    # ends exactly when R2 starts: the times only touch
+    "manual_touches_measured": (multi([R1, R2, R3], rows_extra=[dict(ADMIN_RUN_NOW, started_at=z(RUN_START + 1 * H + 51 * M),
+                                                                    finished_at=z(RUN_START + 2 * H))]),
+                                exp("PASS"), {"2": {"manual_runs_overlapping": 0}}),
+    # still running (no end) since before R2 started
+    "manual_running_from_gap": (multi([R1, R2, R3], rows_extra=[dict(ADMIN_RUN_NOW, status="running", finished_at=None,
+                                                                    started_at=z(RUN_START + 1 * H + 51 * M))]),
+                                C2, {"2": {"manual_runs_overlapping": 1}}),
+    "manual_failed_overlaps": (multi([R1, R2, R3], rows_extra=[dict(ADMIN_RUN_NOW, status="failed", started_at=z(RUN_START + 30 * M),
+                                                                   finished_at=z(RUN_START + 40 * M))]),
+                               C2, {"2": {"manual_runs_overlapping": 1}}),
+    # an end that cannot be read is no end: it may reach into a later measured run
+    "manual_end_unreadable": (multi([R1, R2, R3], rows_extra=[dict(ADMIN_RUN_NOW, started_at=z(RUN_START + 1 * H + 51 * M),
+                                                                  finished_at="x")]),
+                              C2, {"2": {"manual_runs_overlapping": 1}}),
+    # a skipped row of a manual start is no run
+    "manual_skipped_row": (multi([R1, R2, R3], rows_extra=[dict(ADMIN_RUN_NOW, status="skipped_overlap", started_at=z(RUN_START + 30 * M),
+                                                               finished_at=z(RUN_START + 30 * M))]),
+                           exp("PASS"), {"2": {"manual_runs_overlapping": 0}}),
     # 12: the window must be the one the night's preflight lists for this night number
     "night2_same_window": (night2(multi([R1, R2, R3])), exp("INCONCLUSIVE"), {}),
     "night2_own_window": (night2(dict(patch_meta(multi([later(R1, 86400), later(R2, 86400), later(R3, 86400)]),

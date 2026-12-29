@@ -121,7 +121,8 @@ judged with the others.
 | The run list (`runs.json`) and the run record (`run-full.json`) of a slot's run differ in `schedule_id`, `status`, `started_at`, `finished_at` (as instants), `stop_reason`, `out_of_window` or `conversation_id` | that slot is `inconsistent`: night INCONCLUSIVE at best (owner decision 2026-12-29: run status cross-check between the two API answers) |
 | A run ended `failed` | it is included in all four checks, and the night is FAIL |
 | A run was `stopped` (operator or server shutdown) | it is included in all four checks, and the night is FAIL |
-| A run in the window that matches no slot (an admin run-now, or a late start) | excluded from the checks, whatever its status, and counted in the summary by status (the owner sees an excluded `failed` or `running` run there); an admin run-now outside the window (`out_of_window`) is never in it |
+| A run in the window that matches no slot (an admin run-now, or a late start) | excluded from slot matching and throughput, whatever its status, and counted in the summary by status (the owner sees an excluded `failed` or `running` run there); an admin run-now outside the window (`out_of_window`) is never in it |
+| Such a run ran at the same time as a measured run (its `[started_at, finished_at]` meets a measured run's; no or an unreadable end counts as still going) | check 2 INCONCLUSIVE: the manual run disturbs the measurement (owner decision 2026-12-29). v0.8.9m refuses a run-now while a run of the schedule is active, so this guards the arithmetic; a run-now that makes a slot refused already shows as `skipped` |
 | The run list was cut at its 500-row limit before the window start | night INCONCLUSIVE (runs may be missing) |
 
 "INCONCLUSIVE at best": a FAIL elsewhere still makes the night FAIL. With a slot `missing`, `skipped`,

@@ -812,6 +812,25 @@ def analyze(e):
             th["union_per_hour"] = round(rate, 2)
             c2 = (PASS if rate >= THRESHOLD_PER_HOUR else FAIL,
                   f"{rate:.1f}/h of run time {'>=' if rate >= THRESHOLD_PER_HOUR else '<'} {THRESHOLD_PER_HOUR:.2f}/h", th)
+    # manual runs (owner decision 2026-12-29): excluded from slot matching and throughput, and INCONCLUSIVE when they
+    # disturb the measurement. A run that matches no slot and whose time [started_at, finished_at] (an unknown end:
+    # still going) meets a measured run's time shares the server with it, so the rate of the measured runs is not
+    # theirs alone. v0.8.9m refuses a second active run of one schedule (db.ErrASMRunActive), so this guards the
+    # arithmetic; a manual run that makes a slot refused already shows as a skipped slot.
+    meas = [(p["start"], p["end"]) for p, _, _ in evaluated if p.get("start") and p.get("end")]
+    disturbing = 0
+    for r in unmatched:
+        if r.get("status") in SKIPPED:
+            continue
+        a, b = ts(r.get("started_at")), ts(r.get("finished_at"))
+        if a is None or (r.get("finished_at") is not None and b is None) or \
+                any(a < me and (b is None or b > ms) for ms, me in meas):
+            disturbing += 1
+    out["unmatched_runs_overlapping"] = disturbing
+    c2[2]["manual_runs_overlapping"] = disturbing
+    if disturbing:
+        c2 = (INCONCLUSIVE, f"{disturbing} run(s) that match no slot ran at the same time as a measured run "
+                            f"(measured: {c2[1]})", c2[2])
     out["checks"]["2"] = {"verdict": c2[0], "reason": c2[1], "data": c2[2]}
 
     # check 3: the server log of the whole window
@@ -925,7 +944,7 @@ def render(r):
     by_status = ", ".join(f"{k} {n}" for k, n in sorted(r.get("unmatched_runs_by_status", {}).items()))
     a(f"- One aggregate verdict for all runs of the selected schedule within one night window (owner decision 2026-12-29). "
       f"Expected runs (cron slots in the window): {len(r.get('slots', []))}; runs in the window that match no expected slot "
-      f"(excluded, e.g. an admin run-now): {r.get('unmatched_runs_excluded', 0)}{f' ({by_status})' if by_status else ''}. Runs are numbered R1..Rn; times are relative "
+      f"(excluded, e.g. an admin run-now): {r.get('unmatched_runs_excluded', 0)}{f' ({by_status})' if by_status else ''}, of them at the same time as a measured run: {r.get('unmatched_runs_overlapping', 'n/a')}. Runs are numbered R1..Rn; times are relative "
       f"to the window start (slots) or to the run's start (scans).")
     if r.get("scope_hash"):
         a(f"- Scope: unchanged hash `{r['scope_hash'][:16]}` (the scope itself is not published).")
