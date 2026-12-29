@@ -75,6 +75,7 @@ func newRetestRulesFixture(t *testing.T) *retestRulesFixture {
 	t.Cleanup(func() {
 		agent.SetTargetPolicy(nil, agent.ControlPlane{}, false)
 		agent.SetTaskScopeLoader(nil)
+		agent.SetScopeRefusalRecorder(nil)
 	})
 
 	setRetestProvider(s, retestProvider{complete: func(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {

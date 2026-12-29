@@ -161,6 +161,27 @@ func AuditScopeRefusal(ctx context.Context, stage, kind, name string) {
 	}
 	log.Printf("[audit] scope-refusal stage=%s kind=%s tool=%s task=%d run=%s session=%s sandbox=%s",
 		auditSafe(stage), auditSafe(kind), auditSafe(name), ScopeTaskID(ctx), run, auditSafe(RunInfoFrom(ctx).SessionID), mode)
+	// A task's own run also records the refusal in the task's audit of blocked calls (GET /api/audit?task=). A retest
+	// is a conversation with no task guard of its own: its record is this line and its activity trace.
+	if id := RunInfoFrom(ctx).TaskID; id > 0 {
+		if rec := scopeRefusalRecorder.Load(); rec != nil {
+			(*rec)(id, name, fmt.Sprintf("task_scope: %s refused at %s (sandbox=%s)", kind, stage, mode))
+		}
+	}
+}
+
+// ScopeRefusalRecorder records a task-scope refusal of a task's own run in that task's audit.
+type ScopeRefusalRecorder func(taskID int64, tool, reason string)
+
+var scopeRefusalRecorder atomic.Pointer[ScopeRefusalRecorder]
+
+// SetScopeRefusalRecorder installs the recorder (the server: the task's guard audit); nil removes it.
+func SetScopeRefusalRecorder(r ScopeRefusalRecorder) {
+	if r == nil {
+		scopeRefusalRecorder.Store(nil)
+		return
+	}
+	scopeRefusalRecorder.Store(&r)
 }
 
 // auditSafe makes a value one key=value field: spaces and non-graphic characters become "_", empty is "-".

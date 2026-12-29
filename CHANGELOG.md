@@ -27,7 +27,13 @@ All notable changes to this project are documented in this file. The format is b
   that belong to no task use them as before. Per-server and per-tool declarations, scope enforcement and per-task
   authorisation follow after the release (#805).
 - Every such refusal (a withheld tool, a refused call, an MCP server not started or not connected) is written to the
-  server log as `[audit] scope-refusal …`, without the call's arguments or results.
+  server log as `[audit] scope-refusal …`, without the call's arguments or results. A refusal in a task's own run is
+  also recorded in the task's audit of blocked calls (`GET /api/audit?task=<id>`, in memory, lost on restart); a
+  retest's record is the log line and the retest conversation's activity trace.
+- **Upgrade warning for `ARTEX_SANDBOX=off`:** a task reaches only its approved scope (`manual` and `agent`
+  `task_scope` rows plus its `allow` rules). An existing task with none of these reaches nothing: every WebFetch and
+  `http` call of its runs and retests is refused with `TASK_SCOPE_DENIED`. Add the task's targets to its scope before
+  resuming it, and use `ARTEX_SANDBOX=required` for `Bash`-based work.
 - A retest of a finding that belongs to no task (never filed by one, or its task was deleted) is refused (HTTP 409 at
   start; any turn of an existing one is refused and the retest sealed). A task deleted during a run makes its target
   rules unavailable, so the run's fetches are refused instead of falling back to the global rules.

@@ -19,7 +19,8 @@ and per-task authorisation:
   disabled for task runs and retests in v0.9.0m because the task's scope cannot be enforced on it;
 - every refusal is written to the server log as an audit line, `[audit] scope-refusal stage=<mcp-connect|assembly|call>
   kind=remote-mcp tool=<server or tool> task=<id> run=<task|retest> session=<id> sandbox=<off|required>`, without the
-  call's arguments or results;
+  call's arguments or results; a refusal in a task's own run is also recorded in the task's audit of blocked calls
+  (`GET /api/audit?task=<id>`, in memory), while a retest's record is the log line and its activity trace;
 - MCP server configurations are not changed or removed, and conversations that belong to no task use them as before.
 
 ## Protocol revisions per transport

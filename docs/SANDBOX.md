@@ -244,7 +244,19 @@ configurations are unchanged and conversations bound to no task keep them. See
 
 Every refusal of this section (a withheld tool at session assembly, a refused call, an MCP server not started or not
 connected) is written to the server log as an audit line: `[audit] scope-refusal stage=… kind=process|remote-mcp
-tool=… task=… run=task|retest session=… sandbox=off|required`.
+tool=… task=… run=task|retest session=… sandbox=off|required`. For a task's own runs it is also recorded in the
+task's audit of blocked calls (`GET /api/audit?task=<id>`, action `block`, reason `task_scope: <kind> refused at
+<stage> (sandbox=<mode>)`); that audit is kept in memory and is lost when the server restarts. A retest has no
+task audit of its own: its record is the log line and the retest conversation's activity trace (the withheld tools
+and the refused call's error). Neither record holds a call's arguments or results.
+
+**Before upgrading a deployment that runs with `ARTEX_SANDBOX=off`:** a task reaches only its approved scope. An
+existing task with no `manual` or `agent` `task_scope` row and no `allow` rule reaches **nothing**: every WebFetch
+and `http` call of its runs and retests is refused with `TASK_SCOPE_DENIED`. Add the task's targets as operator
+scope entries (the scope list on the task's Overview tab, or `POST /api/tasks/<id>/scope`, which records `manual` rows; or `allow`
+rules on the task) before resuming such a task, and run the server
+with `ARTEX_SANDBOX=required` for work that needs `Bash` or other process tools. `WebSearch` is the model provider's
+search, not a connection from ARTEX to a target, and is not affected.
 
 ## Egress scope
 

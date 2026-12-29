@@ -66,4 +66,13 @@ func (s *Server) registerTargetPolicy() {
 		}
 		return info.ScopeDomains, info.ScopeCIDRs, nil
 	})
+	// A refusal of a task's own run is also recorded in the task's audit of blocked calls (GET /api/audit?task=).
+	agent.SetScopeRefusalRecorder(func(taskID int64, tool, reason string) {
+		if m == nil {
+			return
+		}
+		if t := m.ResolveTask(strconv.FormatInt(taskID, 10)); t != nil && t.Guard != nil {
+			t.Guard.RecordBlock(tool, reason)
+		}
+	})
 }

@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +18,7 @@ import (
 	actool "github.com/mkilijanek/Norma/tool"
 	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/guard"
 	"github.com/mkilijanek/artex/sandbox"
 )
 
@@ -317,4 +320,63 @@ func (s *syncBuffer) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.b.String()
+}
+
+// A custom http tool of a task's own run, with the sandbox off, reaches only the task's authorised scope, read by the
+// production loader: a scope that does not hold the target refuses the request before anything is sent (G2 on #806).
+func TestHTTPToolRefusedByANarrowTaskScope(t *testing.T) {
+	x := newRetestRulesFixture(t)
+	ri := agent.RunInfo{TaskID: x.taskID}
+	x.scope(t, "192.0.2.0/24", "manual")
+	requireRefusal(t, callHTTPTool(t, ri, httpSpec(x.web.URL+"/probe", nil), nil), agent.TaskScopeDenied)
+	if n := x.hits.Load(); n != 0 {
+		t.Fatalf("the target was reached %d times outside the task's scope", n)
+	}
+	x.scope(t, "127.0.0.1/32", "manual")
+	requireRan(t, callHTTPTool(t, ri, httpSpec(x.web.URL+"/probe", nil), nil))
+	if n := x.hits.Load(); n != 1 {
+		t.Fatalf("in scope: %d hits, want 1", n)
+	}
+}
+
+// A refusal of a task's own run is recorded in the task's audit of blocked calls (GET /api/audit?task=), besides the
+// log line; a retest has no task guard, so it is not recorded there (G2 condition A1 on #806).
+func TestTaskScopeRefusalRecordedInTheTasksAudit(t *testing.T) {
+	x := newRetestRulesFixture(t)
+	id := strconv.FormatInt(x.taskID, 10)
+	x.s.m.mu.Lock()
+	x.s.m.tasks[id] = &Task{ID: id, Guard: guard.New()}
+	x.s.m.mu.Unlock()
+	t.Cleanup(func() {
+		x.s.m.mu.Lock()
+		delete(x.s.m.tasks, id)
+		x.s.m.mu.Unlock()
+	})
+	var ran atomic.Int32
+	tool := agent.RemoteMCPTool(actool.Build(actool.Spec{Name: "remote_tool", Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
+		ran.Add(1)
+		return actool.Text("ran"), nil
+	}}))
+	taskCtx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: x.taskID})
+	retestCtx := agent.WithRulesTaskID(agent.WithRunInfo(context.Background(), agent.RunInfo{SessionID: "conv-1"}), x.taskID)
+	for _, ctx := range []context.Context{taskCtx, retestCtx} {
+		if res, _ := tool.Call(ctx, json.RawMessage(`{}`), nil); !res.IsError {
+			t.Fatalf("not refused: %q", res.Flatten())
+		}
+	}
+	if ran.Load() != 0 {
+		t.Fatal("the remote tool ran")
+	}
+	rec := httptest.NewRecorder()
+	x.s.getAudit(rec, httptest.NewRequest("GET", "/api/audit?task="+id, nil))
+	var out struct {
+		Entries []guard.AuditEntry `json:"entries"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("%v: %s", err, rec.Body)
+	}
+	if len(out.Entries) != 1 || out.Entries[0].Tool != "remote_tool" || out.Entries[0].Action != "block" ||
+		!strings.Contains(out.Entries[0].Reason, "task_scope: remote-mcp refused at call") {
+		t.Fatalf("task audit: %+v", out.Entries)
+	}
 }
