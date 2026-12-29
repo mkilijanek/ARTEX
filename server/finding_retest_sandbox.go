@@ -91,6 +91,7 @@ func (s *Server) withRetestSandbox(ctx context.Context, r *db.FindingRetest) (co
 	sb := &retestSandbox{s: s, key: retestSandboxKey(r.ID), taskID: *f.TaskID, findingID: r.FindingID, scope: scopeFingerprintOf(info)}
 	info.TaskID = sb.key
 	info.TaskDir = filepath.Join(e.sandboxDataDir, "tasks", sb.key)
+	info.RulesTaskID = sb.taskID
 	info.Admit = sb.admit
 	return agent.WithSandboxRunInfo(ctx, info), sb.close
 }

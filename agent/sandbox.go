@@ -58,6 +58,9 @@ type SandboxRunInfo struct {
 	// scope lists are then empty and every sandbox exec and panel-side fetch of
 	// the task is refused (fail closed), never run with an empty or open scope.
 	ScopeErr error
+	// RulesTaskID is the task whose target rules (block, allow) apply to WebFetch and http tools
+	// when the run itself is not a task's (a finding retest); 0 = the global rules only.
+	RulesTaskID int64
 	// Admit, when set, is asked before every sandbox exec and every panel-side
 	// fetch of this context, for work that outlives the check made when the
 	// context was built (a finding retest, #774). An error refuses the call (fail
