@@ -305,13 +305,18 @@ func (s *Server) buildCustomTool(t *db.Tool) actool.CoreTool {
 			return actool.Errorf("unknown custom tool kind: " + kind), nil
 		}
 	}
-	return actool.Build(actool.Spec{
+	built := actool.Build(actool.Spec{
 		Name: key, Description: t.Description, Schema: schema,
 		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
 			return permission.Allowed()
 		},
 		Run: run,
 	})
+	if kind == "command" || kind == "script" {
+		// It starts a process on the server outside required mode: a task-bound session there does not get it (#794).
+		return agent.ScopeUnenforceableTool(built)
+	}
+	return built
 }
 
 // hasSchemaProps reports whether raw is a JSON-Schema object with ≥1 property.
@@ -374,6 +379,10 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 	_ = json.Unmarshal(execRaw, &spec)
 	if strings.TrimSpace(spec.Code) == "" {
 		return actool.Errorf("script code is empty"), nil
+	}
+	if msg := agent.ProcessToolRefusal(ctx, "script tool "+key); msg != "" {
+		agent.AuditScopeRefusal(ctx, "call", "process", key)
+		return actool.Errorf(msg), nil // a task-bound run outside required mode (#794)
 	}
 	if agent.SandboxRequired() {
 		// The interpreter would run on the panel as the tool user, outside the task's

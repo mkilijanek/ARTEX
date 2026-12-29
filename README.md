@@ -113,7 +113,9 @@ In the image, agent tools (Bash, file tools, MCP stdio servers, custom tools) ru
 The server checks this at every start and shows the result in its log and as a banner in the UI. Statuses, checks,
 custom Compose files and limits: [docs/tool-isolation.md](docs/tool-isolation.md).
 
-For remote MCP, you can choose `http` (Streamable HTTP) or `sse` (legacy SSE) in system settings.
+For remote MCP, you can choose `http` (Streamable HTTP) or `sse` (legacy SSE) in system settings. In v0.9.0m remote
+MCP tools are available to conversations only, not to task runs and retests, because a task's scope cannot be enforced
+on them ([docs/mcp-remote-clients.md](docs/mcp-remote-clients.md), #805).
 Legacy SSE servers usually establish the event stream with `GET /sse`, then receive JSON-RPC requests via the
 `/message?sessionId=...` returned by the server; when configuring, set the URL to `/sse` and the request header as
 `Authorization=Bearer <token>`.

@@ -29,6 +29,10 @@ type windowRun struct {
 func runWindow(t *testing.T, windowK int) *windowRun {
 	t.Helper()
 	r := newRig(t)
+	// Task-less (#794, #806): the scenario compares request sizes at two context windows, which needs the Bash
+	// output the fixture was recorded with. A task-bound run with the sandbox off no longer gets Bash; a run bound to
+	// no task does. Task-bound refusal is tested in agent/task_scope_test.go and server/task_scope_tools_test.go.
+	r.taskless = true
 	g := r.newGraph("window goal", markerAlpha+" probe")
 	if err := os.WriteFile(filepath.Join(r.dir, "context-source.txt"), []byte(strings.Repeat("line of the local source 0123456789\n", 400)), 0o600); err != nil {
 		t.Fatal(err)

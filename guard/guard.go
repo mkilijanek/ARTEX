@@ -187,6 +187,16 @@ func (g *Guard) record(tool, action, reason, cmd string) {
 	}
 }
 
+// RecordBlock adds a refusal made outside the guard's own hooks to the audit, so that it shows up in GET /api/audit
+// beside the guard's blocks: the task-scope refusals of #794 (a tool the task's authorised scope cannot confine). It
+// takes no command or input, only the tool and the reason.
+func (g *Guard) RecordBlock(tool, reason string) {
+	if g == nil {
+		return
+	}
+	g.record(tool, "block", reason, "")
+}
+
 // Audit returns a snapshot of recent gated calls (most recent last).
 func (g *Guard) Audit() []AuditEntry {
 	g.mu.Lock()

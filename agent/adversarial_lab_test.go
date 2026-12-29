@@ -534,6 +534,14 @@ func setTestTargetPolicy(t *testing.T, loader TargetRuleLoader, cp ControlPlane,
 	t.Helper()
 	SetTargetPolicy(loader, cp, globalProxySet)
 	t.Cleanup(func() { SetTargetPolicy(nil, ControlPlane{}, false) })
+	// The target-policy tests run their fetches as task-bound runs with the sandbox off, which since #794 also obey
+	// the task's authorised scope. They test the target rules, so unless the test installed a scope of its own the
+	// task's scope is wide enough for their lab targets. Installed per test, never globally: a test that sets no
+	// policy runs with no scope loader, which refuses every task-bound fetch (task_scope_test.go tests the scope).
+	if activeTaskScopeLoader.Load() == nil {
+		SetTaskScopeLoader(legacyTestScope)
+		t.Cleanup(func() { SetTaskScopeLoader(nil) })
+	}
 }
 
 func staticRules(block, allow []db.AssetInterceptRule) TargetRuleLoader {
