@@ -2,6 +2,7 @@
 """Self-test of gotest.py on synthetic go test -json streams (stdlib unittest). Run: python3 -I test_gotest.py"""
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -139,6 +140,44 @@ class Record(Base):
         self.assertIn("| selftest | NOT_RUN", so)
         self.assertIn("not published images", so)
         self.assertIn("attempt `2`", so)
+
+
+class WorkflowLint(unittest.TestCase):
+    """release-evidence.yml runs tested (possibly contributor) code: it must never save an Actions cache, which a
+    dispatch run would store in main's scope where release.yml could restore it."""
+
+    WORKFLOW = os.path.join(HERE, "..", "..", ".github", "workflows", "release-evidence.yml")
+
+    def steps(self):
+        with open(self.WORKFLOW, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        steps, cur = [], None
+        for l in lines:
+            if re.match(r"^\s*- (uses|name|run|id)\b", l):
+                cur = [l]
+                steps.append(cur)
+            elif cur is not None:
+                if re.match(r"^\s{0,4}\S", l):  # back at job or top level
+                    cur = None
+                else:
+                    cur.append(l)
+        return steps
+
+    def test_every_setup_go_disables_the_cache(self):
+        found = 0
+        for st in self.steps():
+            text = "\n".join(st)
+            if "actions/setup-go@" in text:
+                found += 1
+                self.assertRegex(text, r"(?m)^\s+cache:\s*false\s*$", f"setup-go without cache: false:\n{text}")
+        self.assertGreater(found, 0, "no setup-go step found: the lint is not looking at the workflow")
+
+    def test_no_cache_action(self):
+        with open(self.WORKFLOW, encoding="utf-8") as f:
+            text = f.read()
+        self.assertNotRegex(text, r"actions/cache(/save|/restore)?@", "an actions/cache step in release-evidence.yml")
+        self.assertNotRegex(text, r"(?m)^\s+cache:\s*true\b", "cache: true in release-evidence.yml")
+        self.assertNotRegex(text, r"--cache-to|--cache-from|type=gha", "a docker build cache export/import")
 
 
 if __name__ == "__main__":
