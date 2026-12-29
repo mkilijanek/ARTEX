@@ -89,8 +89,11 @@ compiled tools and every library they load stay, and the removed package names a
 `/usr/share/artex/panel-removed-packages.txt` inside the image. `file` and its libmagic are kept on purpose; binutils
 (strings, objdump, readelf, nm) and lsb_release go with the toolchain. bbot's `jadx` module therefore has no binary in the
 panel image, and nothing installs Java again at run time: scans run with `--no-deps`, and bbot's core-dependency
-check finds its marker in the tool home. Java, jadx and the toolchain are in the `full` variant of the tools base
-image (`docker/base/Dockerfile`).
+check finds its marker in the tool home. **jadx is not operational in the panel image or in the tools base `slim`
+variant**: bbot still lists the `jadx` module, but it finds nothing there; removing or gating the module is post-release
+(#771). Java, jadx and the toolchain are available only in the `full` variant of the tools base image
+(`docker/base/Dockerfile`). Xvfb and its Mesa/LLVM chain stay in the panel for v0.9.0m (owner decision 2026-12-28, the
+api-recon browser harvest can run a headed browser); minimizing them is post-release (#770).
 
 Before #575 the worker's ping was present but could not run: it carried the file capability `cap_net_raw+ep`, and
 under `--cap-drop ALL` the kernel refuses to execute such a file (EPERM). The worker image now drops the capability,
