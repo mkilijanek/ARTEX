@@ -7,6 +7,7 @@
 //
 //	upgradeprobe seed   DSN   write synthetic history with this tree's writers (run by the v0.8.9m build)
 //	upgradeprobe seed-pending DSN   add legacy schedules no start has imported yet (one complete, one truncated)
+//	upgradeprobe seed-findings DSN  an ASM run's task with findings that have no graph node, as v0.8.9m's run end writes them (#772)
 //	upgradeprobe start  DSN   what a start does to the database: db.Open, then the legacy import of every pending schedule
 //
 // The digest of the tables and the ledger are read by the script with psql, never through db.Open (which migrates).
@@ -29,7 +30,7 @@ import (
 
 func main() {
 	if len(os.Args) != 3 {
-		fmt.Fprintln(os.Stderr, "usage: upgradeprobe seed|seed-pending|start DSN")
+		fmt.Fprintln(os.Stderr, "usage: upgradeprobe seed|seed-pending|seed-findings|start DSN")
 		os.Exit(2)
 	}
 	var err error
@@ -38,6 +39,8 @@ func main() {
 		err = seed(os.Args[2])
 	case "seed-pending":
 		err = seedPending(os.Args[2])
+	case "seed-findings":
+		err = seedFindings(os.Args[2])
 	case "start":
 		err = start(os.Args[2])
 	default:
@@ -248,6 +251,75 @@ func seedPending(dsn string) error {
 		return err
 	}
 	fmt.Printf("seed ok schedules=%d,%d\n", s3, s4)
+	return nil
+}
+
+// Findings of the ASM run task seedFindings writes (#772): how many, and how many an operator triaged.
+const (
+	asmFindings        = 205 // more than one page of the task view (200)
+	asmFindingsTriaged = 6
+)
+
+// seedFindings writes what a finished v0.8.9m ASM run leaves for its task (server/asm_run.go of the tag): a task made
+// like asmCreateTask's (asset coverage off) and linked to a queued run of "upg-imported" (written by seed), the run
+// completed, the task "done", and the run's findings written by the release's own db.AddFinding with no graph node
+// (node 0) and no asset, as asmWriteRows does; then an operator triages some of them. These are the findings the task
+// view of v0.8.9m did not show (#772). Run by the v0.8.9m build, after seed.
+func seedFindings(dsn string) error {
+	d, err := db.Open(dsn)
+	if err != nil {
+		return fmt.Errorf("open: %w", err)
+	}
+	defer d.Close()
+	ctx := context.Background()
+	var sid int64
+	if err := d.QueryRow(`SELECT id FROM asm_schedules WHERE name = 'upg-imported'`).Scan(&sid); err != nil {
+		return fmt.Errorf("schedule upg-imported (run seed first): %w", err)
+	}
+	started := tDurable.Add(7 * 24 * time.Hour)
+	run, err := d.CreateASMRun(ctx, db.ASMRun{ScheduleID: sid, Status: db.ASMRunQueued, StartedAt: started})
+	if err != nil {
+		return fmt.Errorf("run: %w", err)
+	}
+	coverage := false
+	t, err := d.CreateTaskWithOptions(
+		fmt.Sprintf("ASM run %d of the schedule %q: passive discovery of the external attack surface", run.ID, "upg-imported"),
+		"Record the assets and findings of this ASM run; they are written when the run ends. This task is a record: no planner or worker runs for it.",
+		db.TaskCreateOptions{Name: "ASM upg-imported " + started.Format("2006-01-02"), CoverageEnabled: &coverage})
+	if err != nil {
+		return fmt.Errorf("task: %w", err)
+	}
+	if err := d.SetASMRunTask(ctx, run.ID, t.ID); err != nil {
+		return fmt.Errorf("link run %d to task %d: %w", run.ID, t.ID, err)
+	}
+	if _, err := d.Exec(`INSERT INTO asm_run_coverage_totals(run_id) VALUES ($1)`, run.ID); err != nil {
+		return err
+	}
+	if _, err := d.Exec(`UPDATE asm_runs SET status = 'complete', complete = true, finished_at = $2 WHERE id = $1`, run.ID, started.Add(time.Hour)); err != nil {
+		return err
+	}
+	sevs := []string{"critical", "high", "medium", "low"}
+	classes := []string{"tls_expired", "exposed_service", "missing_header", "dns_dangling"}
+	ids := make([]int64, 0, asmFindings)
+	for i := 0; i < asmFindings; i++ {
+		host := fmt.Sprintf("h%03d.example.com", i)
+		summary := fmt.Sprintf("Synthetic ASM finding %d on %s (192.0.2.%d).\n\nRecommendation: synthetic recommendation %d.", i, host, i%250+1, i)
+		id, err := d.AddFinding(t.ID, 0, "asm_"+classes[i%len(classes)], fmt.Sprintf("Synthetic ASM finding %d", i),
+			sevs[i%len(sevs)], summary, fmt.Sprintf("synthetic evidence %d: %s 2001:db8::%x", i, host, i), "asm", nil)
+		if err != nil {
+			return fmt.Errorf("finding %d: %w", i, err)
+		}
+		ids = append(ids, id)
+	}
+	for i, st := range []string{"confirmed", "false_positive", "confirmed", "in_progress", "risk_accepted", "confirmed"}[:asmFindingsTriaged] {
+		if _, err := d.SetFindingStatus(ids[i*31], st); err != nil {
+			return fmt.Errorf("triage finding %d: %w", ids[i*31], err)
+		}
+	}
+	if err := d.SetStatus(t.ID, "done"); err != nil {
+		return fmt.Errorf("task status: %w", err)
+	}
+	fmt.Printf("seed-findings ok task=%d run=%d findings=%d triaged=%d\n", t.ID, run.ID, len(ids), asmFindingsTriaged)
 	return nil
 }
 

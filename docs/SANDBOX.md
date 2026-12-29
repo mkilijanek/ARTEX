@@ -204,6 +204,14 @@ If the runner is unreachable, new tasks are refused and running tasks are paused
 and their containers killed; there is no local fallback. Pausing or deleting a task
 kills its worker and egress proxy.
 
+A pause (runner `Kill`) while any command of the task is in flight removes the
+task's worker container instead of only stopping its processes, so that no
+command admitted before the pause can start afterwards (#780). `/workspace`, the
+egress proxy and the network are kept; everything else inside the worker (the
+`/tmp` tmpfs, the home directory, state a command left in the container) is
+lost, and the next command starts in a fresh worker. A pause with no command in
+flight stops the worker's processes and keeps the container.
+
 ## Egress scope
 
 A task's egress allowlist is built from its own scope domains and CIDRs and its
