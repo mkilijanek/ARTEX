@@ -102,6 +102,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [stats, setStats] = React.useState<Stats | null>(null);
   const [intents, setIntents] = React.useState<TaskNode[]>([]);
   const [findings, setFindings] = React.useState<Finding[]>([]);
+  // The task's own findings without a graph node (ASM runs, #772) are counted by the server; the list holds a page.
+  const [ownNodelessTotal, setOwnNodelessTotal] = React.useState(0);
+  const [findingsLimited, setFindingsLimited] = React.useState(false);
   const [coverage, setCoverage] = React.useState<{
     enabled: boolean;
     scope_rows: number;
@@ -353,7 +356,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           api.task(taskId),
           api.stats(taskId),
           api.intents(taskId),
-          api.findings(taskId),
+          api.taskFindingsPage(taskId),
         ]);
         if (cancelled) return;
         const activeTask = statsResp.active_task;
@@ -371,7 +374,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         );
         setStats(statsResp);
         setIntents(intentsResp);
-        setFindings(findingsResp);
+        setFindings(findingsResp.items);
+        setOwnNodelessTotal(findingsResp.own_nodeless_total);
+        setFindingsLimited(findingsResp.nodes_limited);
         // coverage is independent + may 503 when no asset store — fetch separately so
         // its failure never blocks the others.
         api
@@ -410,6 +415,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const open = intents.filter((i) => i.state === "open");
   const blocked = intents.filter((i) => i.state === "blocked");
   const taskFindings = findings.filter((f) => f.task_id === taskId);
+  // Node findings are listed in full up to their cap (nodes_limited); findings without a node ("f<id>") by their total.
+  const taskFindingsCount = taskFindings.filter((f) => !f.id.startsWith("f")).length + ownNodelessTotal;
+  const taskFindingsLabel = `${taskFindingsCount}${findingsLimited ? "+" : ""}`;
   const goalsPct = task?.goals_total ? Math.round(((task.goals_met ?? 0) / task.goals_total) * 100) : 0;
   // Token totals (across all models) for the card header overview.
   const tokenTotals = modelTokens.reduce(
@@ -958,7 +966,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </CardHeader>
           <CardContent className="grid grid-cols-2 gap-3 text-sm">
             <div>
-              <div className="text-2xl font-semibold tabular-nums text-red-600">{taskFindings.length}</div>
+              <div className="text-2xl font-semibold tabular-nums text-red-600">{taskFindingsLabel}</div>
               <div className="text-xs text-muted-foreground">Confirmed vulnerabilities</div>
             </div>
             <div>
@@ -1037,7 +1045,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       {/* Stat cards */}
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-3">
         <StatCard label="Open intents" value={open.length} icon={ShieldCheckIcon} sub="frontier open" />
-        <StatCard label="Confirmed findings" value={taskFindings.length} icon={BugIcon} sub="this task" />
+        <StatCard label="Confirmed findings" value={taskFindingsLabel} icon={BugIcon} sub="this task" />
         <StatCard label="Total intents" value={intents.length} icon={AlertTriangleIcon} sub="all intents of this task" />
       </div>
     </div>

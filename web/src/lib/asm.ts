@@ -945,6 +945,51 @@ export function prettyJson(text: string): string {
   }
 }
 
+// ASMPreviewContent is what the View action of a run file shows (#773). A .json file is indented when it parses;
+// when it does not (a file cut at its size cap, or malformed), its raw text is shown with the parse error instead.
+// An empty file says so rather than leaving a blank pane. The text is always rendered as React text, never as markup.
+export type ASMPreviewContent =
+  | { kind: "empty" }
+  | { kind: "json"; text: string; cut: boolean }
+  | { kind: "invalid_json"; text: string; cut: boolean; error: string }
+  | { kind: "text"; text: string; cut: boolean };
+
+export function artifactPreviewContent(
+  name: string,
+  full: string,
+  max: number = ASM_PREVIEW_MAX_CHARS,
+): ASMPreviewContent {
+  if (full.trim() === "") return { kind: "empty" };
+  const cut = (t: string) => {
+    const p = previewText(t, max);
+    return { text: p.text, cut: p.truncated };
+  };
+  if (!name.endsWith(".json")) return { kind: "text", ...cut(full) };
+  let doc: unknown;
+  try {
+    doc = JSON.parse(full);
+  } catch (e) {
+    return { kind: "invalid_json", ...cut(full), error: e instanceof Error ? e.message : String(e) };
+  }
+  return { kind: "json", ...cut(JSON.stringify(doc, null, 2)) };
+}
+
+// ASMPreviewFailure tells why a run file could not be fetched for viewing (#773), so the preview names the cause
+// instead of staying blank: a fetch that never reached the server is a TypeError, the others carry the HTTP status
+// that api.asmArtifactBlob attaches.
+export type ASMPreviewFailureKind = "not_found" | "forbidden" | "network" | "server" | "other";
+
+export function previewFailure(e: unknown): { kind: ASMPreviewFailureKind; message: string } {
+  const message = e instanceof Error ? e.message : String(e);
+  if (e instanceof TypeError) return { kind: "network", message: "The server could not be reached. Retry View." };
+  const status = (e as { status?: unknown } | null)?.status;
+  if (status === 404) return { kind: "not_found", message: `The file is not stored for this run (${message}).` };
+  if (status === 403) return { kind: "forbidden", message: `You are not allowed to view this file (${message}).` };
+  if (typeof status === "number" && status >= 500)
+    return { kind: "server", message: `The server could not return the file (${message}). Retry View.` };
+  return { kind: "other", message };
+}
+
 // inventoryFileProblem checks the CSV before upload, the way the server does: 1 byte to 2 MiB (db.ASMInventoryMaxBytes) and a header with a host or an ip column.
 export const ASM_INVENTORY_MAX_BYTES = 2 << 20;
 

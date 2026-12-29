@@ -2,7 +2,9 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -174,6 +176,130 @@ func (d *DB) ListFindings(limit int) ([]*DBFinding, error) {
 	}
 	defer rows.Close()
 	return scanFindings(rows)
+}
+
+// NodelessFindingsCursor is the position after the last row of a page of ListTaskFindingsWithoutNode: the row's
+// created_at and id, the page order (newest first) being (created_at, id) descending.
+type NodelessFindingsCursor struct {
+	CreatedAt time.Time
+	ID        int64
+}
+
+// String encodes the cursor for an API continuation: "<created_at, RFC 3339 with nanoseconds>_<id>".
+func (c NodelessFindingsCursor) String() string {
+	return c.CreatedAt.UTC().Format(time.RFC3339Nano) + "_" + strconv.FormatInt(c.ID, 10)
+}
+
+// ParseNodelessFindingsCursor decodes NodelessFindingsCursor.String.
+func ParseNodelessFindingsCursor(s string) (NodelessFindingsCursor, error) {
+	i := strings.LastIndexByte(s, '_')
+	if i <= 0 {
+		return NodelessFindingsCursor{}, errors.New("invalid cursor")
+	}
+	at, err := time.Parse(time.RFC3339Nano, s[:i])
+	if err != nil {
+		return NodelessFindingsCursor{}, errors.New("invalid cursor")
+	}
+	id, err := strconv.ParseInt(s[i+1:], 10, 64)
+	if err != nil || id <= 0 {
+		return NodelessFindingsCursor{}, errors.New("invalid cursor")
+	}
+	return NodelessFindingsCursor{CreatedAt: at, ID: id}, nil
+}
+
+// NodelessFindingsPage is one page of the findings of some tasks that have no exploration node, with their per-task
+// counts and the version of the whole set, all read from one snapshot (TaskFindingsWithoutNode).
+type NodelessFindingsPage struct {
+	Findings []*DBFinding
+	Next     *NodelessFindingsCursor // the cursor of the next page; nil when no rows follow
+	Counts   map[int64]int           // per task id; a task without such findings is absent
+	Version  string
+}
+
+// nodelessBetweenReads, when set (tests only), runs between the page query and the count query of
+// TaskFindingsWithoutNode, inside its transaction.
+var nodelessBetweenReads func()
+
+// TaskFindingsWithoutNode returns one page of the findings of the given tasks that have no exploration node, newest
+// first (at most limit rows after the cursor; nil: from the newest), their per-task counts and the version of the set.
+// ASM runs write their findings this way on purpose, so a list built from the graph alone never shows them (#772).
+//
+// The page and the version are read in one REPEATABLE READ READ ONLY transaction: a change committed between the two
+// queries cannot give a page of the old rows the new version, which would let a client keep it as current (#783).
+//
+// The version is a digest of the task ids asked for and, per task, the count and the sum of a hash of every row's
+// listed columns: id, status, severity, name, class, summary, evidence, ticket, assignee, evidence and report versions,
+// asset ids (nullable ones coalesced, so a NULL cannot shift the fields). Any insert, delete, edit of those or change of
+// the task set changes it, barring a hash collision. Not covered: the asset labels and detection summaries a list
+// shows, which live in other tables and are refreshed with the first page only. It reads the rows the count reads
+// (idx_findings_task); the sum needs no sort. The page query is bounded by limit.
+func (d *DB) TaskFindingsWithoutNode(ctx context.Context, taskIDs []int64, after *NodelessFindingsCursor, limit int) (NodelessFindingsPage, error) {
+	page := NodelessFindingsPage{Counts: map[int64]int{}}
+	if len(taskIDs) == 0 || limit <= 0 {
+		return page, nil
+	}
+	tx, err := d.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return page, err
+	}
+	defer tx.Rollback()
+	args := []any{taskIDs, limit + 1}
+	keyset := ""
+	if after != nil {
+		args = append(args, after.CreatedAt, after.ID)
+		keyset = ` AND (f.created_at, f.id) < ($3, $4)`
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT `+findingSelectCols+`
+		FROM findings f
+		LEFT JOIN tasks t ON f.task_id = t.id
+		WHERE f.task_id = ANY($1::bigint[]) AND f.node_id IS NULL`+keyset+`
+		ORDER BY f.created_at DESC, f.id DESC
+		LIMIT $2`, args...)
+	if err != nil {
+		return page, err
+	}
+	out, err := scanFindings(rows)
+	rows.Close()
+	if err != nil {
+		return page, err
+	}
+	if len(out) > limit {
+		out = out[:limit]
+		last := out[len(out)-1]
+		page.Next = &NodelessFindingsCursor{CreatedAt: last.CreatedAt, ID: last.ID}
+	}
+	page.Findings = out
+	if nodelessBetweenReads != nil {
+		nodelessBetweenReads()
+	}
+	crow, err := tx.QueryContext(ctx, `SELECT f.task_id, count(*), sum(hashtextextended(concat_ws('|', f.id, f.status, f.severity,
+			f.name, f.vulnclass, f.summary, f.evidence, f.ticket_id, coalesce(f.assignee_id::text, ''), f.evidence_version,
+			f.report_evidence_version, f.asset_ids::text), 0)::numeric)::text
+		FROM findings f WHERE f.task_id = ANY($1::bigint[]) AND f.node_id IS NULL GROUP BY f.task_id`, taskIDs)
+	if err != nil {
+		return page, err
+	}
+	defer crow.Close()
+	digests := map[int64]string{}
+	for crow.Next() {
+		var id int64
+		var n int
+		var digest string
+		if err := crow.Scan(&id, &n, &digest); err != nil {
+			return page, err
+		}
+		page.Counts[id], digests[id] = n, digest
+	}
+	if err := crow.Err(); err != nil {
+		return page, err
+	}
+	h := sha256.New()
+	for _, id := range taskIDs {
+		fmt.Fprintf(h, "%d:%d:%s;", id, page.Counts[id], digests[id])
+	}
+	page.Version = hex.EncodeToString(h.Sum(nil))[:16]
+	return page, nil
 }
 
 // FindingFilter narrows a paginated findings query. Empty-string fields mean "no
