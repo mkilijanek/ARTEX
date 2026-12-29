@@ -679,7 +679,16 @@ func (b *DockerBackend) ensureTask(ctx context.Context, tc *taskContainers, stop
 			return nil, err
 		}
 		if err := b.startContainer(ctx, wid); err != nil {
-			b.removeContainer(ctx, wid)
+			// A failed or cancelled start may still have started the worker. Remove it past a cancelled
+			// ctx; if that fails, keep its ID so Kill and Delete still find it instead of answering
+			// "not found" while it runs.
+			cctx, cancel := cleanupContext(ctx)
+			rerr := b.removeContainer(cctx, wid)
+			cancel()
+			if rerr != nil {
+				tc.workerID = wid
+				return nil, fmt.Errorf("worker of task %s cannot be started (%w) or removed: %w", taskID, err, rerr)
+			}
 			return nil, err
 		}
 		tc.workerID = wid
