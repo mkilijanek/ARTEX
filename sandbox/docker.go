@@ -353,22 +353,28 @@ func (b *DockerBackend) removeNetwork(ctx context.Context, name string) error {
 // removeContainer force-deletes one container. As with removeNetwork, 404 means
 // the container is proven absent, and every other failure is reported.
 func (b *DockerBackend) removeContainer(ctx context.Context, idOrName string) error {
+	_, err := b.removeContainerFound(ctx, idOrName)
+	return err
+}
+
+// removeContainerFound is removeContainer that also reports whether the container existed (false on 404).
+func (b *DockerBackend) removeContainerFound(ctx context.Context, idOrName string) (bool, error) {
 	if idOrName == "" {
-		return nil
+		return false, nil
 	}
 	resp, err := b.dockerDo(ctx, http.MethodDelete, "/containers/"+url.PathEscape(idOrName)+"?force=true&v=true", nil)
 	if err != nil {
-		return fmt.Errorf("remove container %s: %w", idOrName, err)
+		return false, fmt.Errorf("remove container %s: %w", idOrName, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return nil
+		return false, nil
 	}
 	if resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("remove container %s: HTTP %d: %s", idOrName, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return false, fmt.Errorf("remove container %s: HTTP %d: %s", idOrName, resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
-	return nil
+	return true, nil
 }
 
 func (b *DockerBackend) startContainer(ctx context.Context, id string) error {
@@ -972,7 +978,7 @@ func (b *DockerBackend) Kill(ctx context.Context, taskID string) error {
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
 	if tc.workerID == "" {
-		return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
+		return b.killUnrecordedWorker(ctx, taskID)
 	}
 	// An exec admitted before this Kill may have passed its last check and not have a process yet: Docker
 	// may report an exec as running before its process exists, so neither the process scan nor an inspect
@@ -982,6 +988,25 @@ func (b *DockerBackend) Kill(ctx context.Context, taskID string) error {
 		return b.forceRemoveWorker(ctx, tc, fmt.Errorf("%d exec(s) past their last check", n))
 	}
 	return b.killCaptured(ctx, tc)
+}
+
+// killUnrecordedWorker is Kill for a task with no recorded worker, called with tc.cleanupMu held (so no ensureTask
+// records one meanwhile). An empty ID does not prove that no worker runs: a worker from before a restart whose
+// Recover failed, or a create whose ID never arrived, still has the task's name. Docker decides: "not found" only on
+// 404; a worker found by name is removed (as forceRemoveWorker, /workspace is kept) and nil means the removal is
+// confirmed; any other answer is an unconfirmed stop.
+func (b *DockerBackend) killUnrecordedWorker(ctx context.Context, taskID string) error {
+	cctx, cancel := cleanupContext(ctx)
+	defer cancel()
+	found, err := b.removeContainerFound(cctx, "artex-worker-"+taskID)
+	switch {
+	case err != nil:
+		return fmt.Errorf("%w: kill task %s: no recorded worker, and the stop cannot be confirmed: %v", ErrDockerUnavailable, taskID, err)
+	case found:
+		log.Printf("[runner] kill for task %s: removed an unrecorded worker found by name", taskID)
+		return nil
+	}
+	return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
 }
 
 // execsPastCheck counts the execs of tc's current worker that passed their last check and have not returned.
