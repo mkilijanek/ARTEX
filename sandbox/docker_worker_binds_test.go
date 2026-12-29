@@ -82,6 +82,23 @@ func TestPanelPathInWorker(t *testing.T) {
 		"/etc/42":                  false,
 		"/proc/42":                 false,
 		"/app/da:ta/tasks/42":      false, // a colon breaks Docker's bind syntax
+		// The worker's tmpfs mounts: equal, parent and child paths, and unclean spellings, all refused.
+		"/tmp/42":               false,
+		"/tmp/a/b/c/42":         false,
+		"/home/exec/a/42":       false,
+		"/home/exec/.cache/42":  false,
+		"/tmp/":                 false, // trailing slash: not clean
+		"//tmp/42":              false, // double slash: not clean
+		"/tmp//42":              false,
+		"/srv/../tmp/42":        false, // "..": not clean (filepath.Join would clean it to /tmp/42, refused too)
+		"/tmp/./42":             false,
+		"/home/exec/../exec/42": false,
+		// Look-alikes of the tmpfs paths are ordinary directories.
+		"/tmpdata/tasks/42":       true,
+		"/home/executor/tasks/42": true,
+		"/home/exe/42":            true,
+		"/opt/tmp/tasks/42":       true,
+		"/srv/home/exec/42":       true,
 	} {
 		if got, gotOK := panelPathInWorker(dir); gotOK != ok || (ok && got != dir) {
 			t.Errorf("panelPathInWorker(%q) = %q, %v; want ok=%v", dir, got, gotOK, ok)
@@ -98,6 +115,32 @@ func TestWorkerBindsKeepOnlyWorkspaceForAnUnusableRoot(t *testing.T) {
 		b.cfg.WorkspaceRoot = root
 		got := b.workerBinds(t.Context(), "task-1")
 		if want := []string{"/srv/artex/tasks/task-1:/workspace:rw"}; !slices.Equal(got, want) {
+			t.Errorf("WorkspaceRoot %q: binds %v, want %v", root, got, want)
+		}
+	}
+	// Through workerBinds, which joins (and so cleans) the root: every spelling of a root in or over
+	// the worker's tmpfs falls back to /workspace only; standard roots get the second path, cleaned.
+	for root, second := range map[string]string{
+		"/tmp":                    "",
+		"/tmp/":                   "",
+		"//tmp//tasks/":           "",
+		"/srv/../tmp/tasks":       "",
+		"/tmp/./a/../tasks":       "",
+		"/home/exec":              "",
+		"/home/exec/tasks":        "",
+		"/home/./exec//tasks":     "",
+		"/app/data/tasks":         "/app/data/tasks/task-1",
+		"/app/data/tasks/":        "/app/data/tasks/task-1",
+		"/app//data/./tasks":      "/app/data/tasks/task-1",
+		"/srv/artex/tasks":        "/srv/artex/tasks/task-1",
+		"/tmp/../srv/artex/tasks": "/srv/artex/tasks/task-1",
+	} {
+		b.cfg.WorkspaceRoot = root
+		want := []string{"/srv/artex/tasks/task-1:/workspace:rw"}
+		if second != "" {
+			want = append(want, "/srv/artex/tasks/task-1:"+second+":rw")
+		}
+		if got := b.workerBinds(t.Context(), "task-1"); !slices.Equal(got, want) {
 			t.Errorf("WorkspaceRoot %q: binds %v, want %v", root, got, want)
 		}
 	}
@@ -153,13 +196,13 @@ func TestExistingWorkerIsNotRecreatedForThePanelPath(t *testing.T) {
 }
 
 // requirePanelPathRoot fails (never skips) when root/<id> would be refused by panelPathInWorker, e.g. a
-// t.TempDir() under /tmp (the worker's tmpfs) or
-// t.TempDir() under /var: then the worker has no second mount and the test would only report confusing
-// mount mismatches. A live run in B19 must not pass by skipping.
+// t.TempDir() under /tmp (the worker's tmpfs, refused since the B19 data-loss finding on #782) or
+// under /var: then the worker has no second mount and the test would only report confusing mount
+// mismatches. A live run in B19 must not pass by skipping; B19 sets TMPDIR=$RUNNER_TEMP for this.
 func requirePanelPathRoot(t *testing.T, root string) {
 	t.Helper()
 	if _, ok := panelPathInWorker(filepath.Join(root, "x")); !ok {
-		t.Fatalf("WorkspaceRoot %q is under a guarded path (panelPathInWorker refuses it); set ARTEX_WORKSPACE_ROOT or a TMPDIR outside /tmp, e.g. TMPDIR=$RUNNER_TEMP", root)
+		t.Fatalf("WorkspaceRoot %q is refused by panelPathInWorker (%s); run with TMPDIR outside /tmp, /home/exec and the system directories, e.g. TMPDIR=$RUNNER_TEMP in CI or TMPDIR=$HOME/tmp locally", root, panelPathProblem(filepath.Join(root, "x")))
 	}
 }
 

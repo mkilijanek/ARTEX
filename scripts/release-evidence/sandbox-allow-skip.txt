@@ -5,4 +5,5 @@ TestDockerSandboxE2EContainment
 TestDockerWorkerPanelPathLive
 TestDockerWorkerTaskDirAtBothPaths
 TestDockerWorkerHardeningLive
+TestDockerWorkerTmpRootKeepsTaskFiles
 TestMigrateLargeTreeMeasurement  # ARTEX_WORKSPACE_BIG=<entries> (opt-in measurement; the job runs as root, so needRoot passes)
