@@ -1,0 +1,16 @@
+# ./server tests whose SKIP is accepted in the release-evidence race run: each skips by design outside its harness
+# (coordinator decisions of 2026-12-28, as in the rc-gates runner). A skip is reported as SKIP, never as PASS.
+# TestInterceptFilterHTTP is deliberately NOT here: its skip hides a production defect (#768) and fails the gate.
+TestASMFairPlanMeasure  # ARTEX_ASM_MEASURE=1 (measurement only)
+TestASMRealBackendBrowserFixture  # ARTEX_E2E_REAL_BACKEND=1 (web/e2e-real harness)
+TestAskOperatorHandsTheCopyToTheToolUser  # needs root (ci.yml's root-only step runs it)
+TestAskOperatorInTheImage  # ARTEX_ISO_ASK_DATA / ARTEX_ISO_ASK_TASK (image harness)
+TestOfflineImportCapacityMaxSize  # ARTEX_API_CAPACITY=1 (capacity measurement)
+TestChatUploadOwnership  # needs root (ci.yml's root-only step)
+TestMCPStdioStartsThroughTheDropChain  # needs root (ci.yml's root-only step)
+TestScriptFileIsTheServersAndOutOfTheToolsReach  # needs root (ci.yml's root-only step)
+TestASMZipMaximumFixtureMeasured  # ARTEX_ASM_ZIP_MAX=1 (opt-in measurement)
+TestReportExportSizeSharedAncestors  # ARTEX_REPORT_EXPORT_SIZE_TEST=1 (opt-in measurement)
+TestCustomHTTPSchemeChild  # helper child process of TestCustomHTTPCrossOriginStripsHeaders
+TestLiveContextReview  # ARTEX_REVIEW_LIVE_CONFIG (external private model)
+TestDetectionDiffAgainstMainTouchesNoForbiddenFile  # branch-dependent (skips off a detection work branch)

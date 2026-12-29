@@ -142,6 +142,12 @@ func connectStdioMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 		}
 		return nil, err
 	}
+	// The isolation check of #673: an MCP stdio server is a process with the tool user's (or, without isolation, the
+	// server user's) access. Start-up discovery has no initiator; an administrator's discover or setup request does.
+	if err := iso.Authorize(sandbox.InitiatorFrom(ctx)); err != nil {
+		log.Printf("[mcp] refused server %s: %v", logSafe(m.Name), err)
+		return nil, err
+	}
 	lease, err := iso.Leases().Acquire(ctx)
 	if err != nil {
 		return nil, err

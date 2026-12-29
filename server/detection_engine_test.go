@@ -708,12 +708,41 @@ func TestDetectionEngineNoProfileAndRecordingProxy(t *testing.T) {
 	if _, err := p.e.complete(context.Background(), detectionCall{profileID: 1, maxTokens: 10, system: "s", user: "u"}); err == nil || err.Error() != "detection run failed: profile_proxy_refused" {
 		t.Fatalf("helper: %v", err)
 	}
+	// #668: the IPv4-mapped spellings reach the same listener and are refused the same way.
+	for _, proxy := range []string{"http://[::ffff:127.0.0.1]:8081", "http://[::ffff:7f00:1]:8081", "http://[::ffff:0.0.0.0]:8081"} {
+		p.e.providerFor = func(int64) (llm.Provider, agent.Config, bool) {
+			return p.model, agent.Config{Proxy: proxy}, true
+		}
+		if w := p.a.post(fmt.Sprintf("/api/exploration/findings/%d/detections", p.a.finding), `{}`); w.Code != 409 {
+			t.Fatalf("start with %s: %d %s", proxy, w.Code, w.Body)
+		}
+		if _, err := p.e.complete(context.Background(), detectionCall{profileID: 1, maxTokens: 10, system: "s", user: "u"}); err == nil || err.Error() != "detection run failed: profile_proxy_refused" {
+			t.Fatalf("helper with %s: %v", proxy, err)
+		}
+	}
+	if p.model.count() != 0 {
+		t.Fatalf("a refused profile reached the model: %d calls", p.model.count())
+	}
 	for _, c := range []struct {
 		profile, rec string
 		want         bool
 	}{
 		{"http://localhost:8081", "127.0.0.1:8081", true}, {"127.0.0.1:8081", ":8081", true}, {"http://[::1]:8081", "localhost:8081", true},
 		{"http://proxy.corp:8081", "127.0.0.1:8081", false}, {"http://localhost:3128", "127.0.0.1:8081", false}, {"", "127.0.0.1:8081", false}, {"http://localhost:8081", "", false},
+		// #668: IPv4, IPv6 and IPv4-mapped loopback, the unspecified addresses and localhost are one host.
+		{"http://[::ffff:127.0.0.1]:8081", "127.0.0.1:8081", true}, {"http://[::ffff:7f00:1]:8081", ":8081", true},
+		{"http://[::ffff:0.0.0.0]:8081", "127.0.0.1:8081", true}, {"socks5://[::ffff:127.0.0.1]:8081", "[::1]:8081", true},
+		{"[::ffff:127.0.0.1]:8081", "127.0.0.1:8081", true}, {"http://[0:0:0:0:0:0:0:1]:8081", "localhost:8081", true},
+		{"http://127.0.0.2:8081", "127.0.0.1:8081", true}, {"http://LOCALHOST.:8081", "127.0.0.1:8081", true},
+		{"http://[::1%25lo]:8081", "127.0.0.1:8081", true}, {"http://u:p@[::ffff:127.0.0.1]:8081/x", "127.0.0.1:8081", true},
+		{"http://127.0.0.1:08081", "127.0.0.1:8081", true},
+		{"http://[::ffff:10.0.0.5]:8081", "10.0.0.5:8081", true}, {"http://[::ffff:127.0.0.1]", "127.0.0.1:80", true},
+		{"http://[::ffff:127.0.0.1]:3128", "127.0.0.1:8081", false}, {"http://[::ffff:8.8.8.8]:8081", "127.0.0.1:8081", false},
+		{"http://[fe80::1%25lo]:8081", "127.0.0.1:8081", false}, {"http://10.0.0.1:8081", "127.0.0.1:8081", false},
+		{"http://127.1:8081", "127.0.0.1:8081", false}, {"http://0x7f000001:8081", "127.0.0.1:8081", false},
+		{"http://2130706433:8081", "127.0.0.1:8081", false}, {"http://garbage:8081", "127.0.0.1:8081", false},
+		// net/url refuses an escape in a host name, so the LLM client cannot use this proxy at all.
+		{"http://local%68ost:8081", "127.0.0.1:8081", false},
 	} {
 		if got := proxyIsRecording(c.profile, c.rec); got != c.want {
 			t.Errorf("proxyIsRecording(%q,%q)=%v", c.profile, c.rec, got)

@@ -151,6 +151,12 @@ type testToolReq struct {
 // flag, so the editor can debug a tool before saving it. Per-kind timeouts still
 // apply from the exec spec (with defaults); the outer ceiling is a hard backstop.
 func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
+	// The test runs the tool's command outside any session: the same isolation check as a session (#673).
+	if err := sandbox.Current().Authorize(initiatorOf(r)); err != nil {
+		log.Printf("[customtool] test refused: %v", err)
+		writeJSON(w, http.StatusForbidden, map[string]any{"code": sandbox.ErrExecutionNotIsolated.Error(), "error": err.Error()})
+		return
+	}
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -808,7 +814,11 @@ func (s *Server) httpProxyTransport(spec httpExec) (*http.Transport, string) {
 	var caFile string
 	if spec.UseRecordingProxy {
 		if addr := s.m.ProxyAddr(); addr != "" {
-			proxyStr = "http://" + addr
+			// Both the recording proxy's address and the global proxy are full URLs already.
+			proxyStr = addr
+			if !strings.Contains(addr, "://") {
+				proxyStr = "http://" + addr
+			}
 			caFile = s.m.ProxyCACert()
 		}
 	}
@@ -822,13 +832,32 @@ func (s *Server) httpProxyTransport(spec httpExec) (*http.Transport, string) {
 	tr := &http.Transport{Proxy: http.ProxyURL(pu)}
 	if caFile != "" {
 		if pem, err := os.ReadFile(caFile); err == nil {
-			pool := x509.NewCertPool()
-			if pool.AppendCertsFromPEM(pem) {
+			if pool := recordingProxyRoots(pem); pool != nil {
 				tr.TLSClientConfig = &tls.Config{RootCAs: pool}
 			}
 		}
 	}
 	return tr, proxyStr
+}
+
+// systemCertPool is x509.SystemCertPool; tests replace it.
+var systemCertPool = x509.SystemCertPool
+
+// recordingProxyRoots is the trust of a tool that goes through the recording proxy: the system
+// roots plus the proxy's CA, as WebFetch has it. A host the proxy cannot intercept is tunnelled
+// (passthrough) and shows its own certificate, which only the system roots verify. Only when the
+// system roots cannot be loaded does the pool hold the CA alone, and that is logged. nil when pem
+// holds no certificate.
+func recordingProxyRoots(pem []byte) *x509.CertPool {
+	pool, err := systemCertPool()
+	if err != nil || pool == nil {
+		log.Printf("[http-tool] the system roots could not be loaded (%v): the recording proxy's CA alone is trusted, so a host the proxy tunnels will fail verification", err)
+		pool = x509.NewCertPool()
+	}
+	if !pool.AppendCertsFromPEM(pem) {
+		return nil
+	}
+	return pool
 }
 
 // ---------- helpers ----------

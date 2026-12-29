@@ -1104,6 +1104,8 @@ function isMockAdminPath(path: string): boolean {
   if (path === "/skills" || path.startsWith("/skills/")) return true;
   if (path === "/tools" || path.startsWith("/tools/")) return true;
   if (path === "/agents" || path.startsWith("/agents/")) return true;
+  if (path === "/task-archives" || path.startsWith("/task-archives/")) return true; // #673
+  if (path === "/tasks/archive/batch" || /^\/tasks\/[^/]+\/archive$/.test(path)) return true; // #673: archive creation
   return false;
 }
 
@@ -2379,12 +2381,15 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     if (task) {
       const owner = mockTasks.find((item) => item.id === task);
       const sources = new Set(owner?.source_task_ids ?? []);
-      return mockFindings
+      const items = mockFindings
         .filter((f) => f.task_id === task || (!!f.task_id && sources.has(f.task_id)))
         .map((f) => ({
           ...withFid(f),
           ...(f.task_id !== task ? { inherited: true, source_task_id: f.task_id } : {}),
         }));
+      // The task view's paged shape (#772): the mock's findings are all node findings, so one page and no cursor.
+      if (q.get("paged") === "1") return { items, nodeless_total: 0, own_nodeless_total: 0, nodes_limited: false, nodeless_version: "" };
+      return items;
     }
     // Global: with page/limit → a pagination object; otherwise a bare array (dashboard).
     if (!q.has("page") && !q.has("limit")) return mockFindings.map(withFid);

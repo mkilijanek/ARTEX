@@ -69,6 +69,9 @@ fi
 gzip -t "$DB_OUT"
 echo "wrote $DB_OUT ($(du -h "$DB_OUT" | cut -f1))"
 
+# The JWT signing key is not in data/: the server keeps it next to its executable
+# (/app/jwt.key in the container's writable layer), so it is in neither archive. A
+# recreated container generates a new key and every user logs in again (README, "Backups").
 if [ "$WITH_DATA" -eq 1 ]; then
   DATA_OUT="$OUTPUT_DIR/artex-data-$TS.tar.gz"
   # data/ contains files written by the container (root); unreadable ones make

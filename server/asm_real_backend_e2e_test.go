@@ -80,8 +80,9 @@ type rbeManifest struct {
 	Observations []rbeObservation          `json:"observations"`
 	Meta         map[string]rbeScheduleOut `json:"meta"`
 	Omissions    *rbeOmissionFixture       `json:"omissions"`
-	Hostile      *rbeHostileFixture        `json:"hostile"`   // #314 A18/A19 (asm_real_backend_e2e_a18_test.go)
-	Responses    *rbeResponseFixture       `json:"responses"` // #324 declared responses (asm_real_backend_e2e_324_test.go)
+	Hostile      *rbeHostileFixture        `json:"hostile"`       // #314 A18/A19 (asm_real_backend_e2e_a18_test.go)
+	Responses    *rbeResponseFixture       `json:"responses"`     // #324 declared responses (asm_real_backend_e2e_324_test.go)
+	TaskFindings *rbeTaskFindingsFixture   `json:"task_findings"` // #772 ASM task findings (asm_real_backend_e2e_772_test.go)
 }
 
 type rbeScheduleOut struct {
@@ -139,6 +140,7 @@ func TestASMRealBackendBrowserFixture(t *testing.T) {
 	man.Omissions = rbeSeedOmissions(t, ctx, pg, man.Schedules["d"], request)
 	man.Hostile = rbeSeedHostile(t, ctx, pg, request, filepath.Dir(manifestPath))
 	man.Responses = rbeSeedResponses(t, ctx, s, request)
+	man.TaskFindings = rbeSeedTaskFindings(t, ctx, s, request)
 
 	admin, err := pg.AdminUser(ctx)
 	if err != nil {

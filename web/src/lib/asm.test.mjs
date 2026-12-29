@@ -1,5 +1,6 @@
 import {
   ageText,
+  artifactPreviewContent,
   authorizationGaps,
   deleteWarning,
   emptyForm,
@@ -15,6 +16,7 @@ import {
   parseCoverage,
   parseStartRun,
   parseStatuses,
+  previewFailure,
   previewText,
   runCounters,
   runDuration,
@@ -833,4 +835,73 @@ test("staleness: anything unreadable stays unknown, never fresh or stale", () =>
     assert.equal(r.state, "unknown", String(last));
     assert.match(r.reason, why);
   }
+});
+
+// #773: what View shows for a run file. Structured JSON is indented; empty, invalid and cut files are named, never a
+// blank pane; markup stays a literal string (the page renders it as React text).
+test("#773 artifactPreviewContent indents structured JSON", () => {
+  const c = artifactPreviewContent("findings.json", '[{"id":"f1","sev":"high","tags":["a","b"],"n":{"x":1}}]');
+  assert.equal(c.kind, "json");
+  assert.equal(c.cut, false);
+  assert.equal(c.text, JSON.stringify([{ id: "f1", sev: "high", tags: ["a", "b"], n: { x: 1 } }], null, 2));
+  assert.match(c.text, /\n {4}"id": "f1"/);
+  assert.deepEqual(artifactPreviewContent("assets.json", "[]"), { kind: "json", text: "[]", cut: false });
+});
+
+test("#773 artifactPreviewContent names an empty file instead of a blank pane", () => {
+  for (const name of ["assets.json", "findings.json", "actions.log", "summary.md"]) {
+    assert.deepEqual(artifactPreviewContent(name, ""), { kind: "empty" });
+    assert.deepEqual(artifactPreviewContent(name, " \n\t"), { kind: "empty" });
+  }
+});
+
+test("#773 artifactPreviewContent shows invalid JSON raw with the parse error", () => {
+  const c = artifactPreviewContent("changes.json", '{"new_assets": ["a.example",');
+  assert.equal(c.kind, "invalid_json");
+  assert.equal(c.text, '{"new_assets": ["a.example",');
+  assert.ok(c.error.length > 0);
+  // A stored file cut at its size cap is not complete JSON: same raw view, not an empty one.
+  const cut = artifactPreviewContent("assets.json", `[${'{"host":"h.example"},'.repeat(10)}`);
+  assert.equal(cut.kind, "invalid_json");
+});
+
+test("#773 artifactPreviewContent keeps the preview limit", () => {
+  const big = JSON.stringify(Array.from({ length: 50 }, (_, i) => ({ host: `h${i}.example` })));
+  const c = artifactPreviewContent("assets.json", big, 100);
+  assert.equal(c.kind, "json");
+  assert.equal(c.cut, true);
+  assert.equal(c.text.length, 100);
+  const bad = artifactPreviewContent("assets.json", `{${"x".repeat(500)}`, 100);
+  assert.equal(bad.kind, "invalid_json");
+  assert.equal(bad.cut, true);
+  assert.equal(bad.text.length, 100);
+  const log = artifactPreviewContent("actions.log", "y".repeat(500), 100);
+  assert.deepEqual([log.kind, log.cut, log.text.length], ["text", true, 100]);
+});
+
+test("#773 artifactPreviewContent keeps markup and Unicode as literal text", () => {
+  const hostile = '{"title":"<img src=x onerror=alert(1)><script>alert(2)</script>","host":"żółw-ü.example"}';
+  const c = artifactPreviewContent("findings.json", hostile);
+  assert.equal(c.kind, "json");
+  assert.ok(c.text.includes("<img src=x onerror=alert(1)><script>alert(2)</script>"));
+  assert.ok(c.text.includes("żółw-ü.example"));
+  const t = artifactPreviewContent("summary.md", "# <b>x</b>");
+  assert.deepEqual(t, { kind: "text", text: "# <b>x</b>", cut: false });
+  // Only the name decides JSON handling: a log line that happens to be JSON stays as written.
+  assert.deepEqual(artifactPreviewContent("actions.log", '{"a":1}'), { kind: "text", text: '{"a":1}', cut: false });
+});
+
+test("#773 previewFailure tells not found, forbidden, server and network failures apart", () => {
+  const withStatus = (status, msg = "boom") => Object.assign(new Error(msg), { status });
+  assert.equal(previewFailure(withStatus(404, "not found")).kind, "not_found");
+  assert.match(previewFailure(withStatus(404, "not found")).message, /not stored for this run/);
+  assert.equal(previewFailure(withStatus(403, "administrators only")).kind, "forbidden");
+  assert.match(previewFailure(withStatus(403, "administrators only")).message, /not allowed.*administrators only/);
+  assert.equal(previewFailure(withStatus(500)).kind, "server");
+  assert.equal(previewFailure(withStatus(503)).kind, "server");
+  assert.equal(previewFailure(new TypeError("Failed to fetch")).kind, "network");
+  assert.equal(previewFailure(new TypeError("NetworkError when attempting to fetch resource.")).kind, "network");
+  assert.deepEqual(previewFailure(withStatus(400, "bad id")), { kind: "other", message: "bad id" });
+  assert.deepEqual(previewFailure(new Error("Unauthorized")), { kind: "other", message: "Unauthorized" });
+  assert.deepEqual(previewFailure("text"), { kind: "other", message: "text" });
 });

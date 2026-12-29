@@ -54,12 +54,18 @@ jobs:
       # - TestSideUsageRecordedOnceOnConsumerCancellation: concurrency/cancellation
       #   test that passes locally but is timing-sensitive on 2-core CI runners.
       # They now skip themselves in code (t.Skip with a pointer to the issue).
+      - name: ./db test partitions cover every test exactly once
+        # ./db runs as several partitions (scripts/db-test-partitions.sh, #559). Fails when a
+        # top-level test of ./db is in no partition or in two, when a named partition selects no
+        # test, or when the steps below do not run every partition once plainly and once with -race.
+        run: bash scripts/db-test-partitions.sh check
       - name: Sidecar packages are part of the test run
-        # The sidecar packages are covered by ./... below (same database, same DSN, go on PATH
-        # for the fake CLI build). Fail if a layout change ever drops them from the pattern.
+        # The sidecar packages are covered by the go test step below (every package of ./...
+        # but ./db; same database, same DSN, go on PATH for the fake CLI build). Fail if a layout
+        # change ever drops them from that list.
         run: |
           set -euo pipefail
-          listed=$(go list ./...)
+          listed=$(bash scripts/db-test-partitions.sh others)
           for pkg in signalsidecar cmd/artex-signal; do
             grep -q "/$pkg$" <<< "$listed" || { echo "::error::package $pkg is not matched by ./..."; exit 1; }
           done
@@ -71,7 +77,30 @@ jobs:
         # -timeout 25m: ./db takes 390-550 s on a shared runner (measured on green main
         # runs of 2026-12-14) against the 10 minute default, so a slow runner fails the job
         # with "panic: test timed out" while no test fails. Same limit as the race step.
-        run: go test -timeout 25m -p 1 ./...
+        # ./db runs in the partition steps below, not here (#559): every other package of ./...
+        # runs here. The list is taken under pipefail, so a failing go list fails the step.
+        run: |
+          set -euo pipefail
+          packages=$(bash scripts/db-test-partitions.sh others)
+          # shellcheck disable=SC2086 # one package per word
+          go test -timeout 25m -p 1 $packages
+      - name: go test ./db (upgrade tests)
+        # ./db is one test binary and -timeout applies to each binary: it took 1304 s of its
+        # 1500 s in this step on a shared runner (#725), so it runs as four partitions by test
+        # name prefix instead of raising the timeout (#559). scripts/db-test-partitions.sh holds
+        # the patterns; the check step above proves that every test runs in exactly one of them.
+        # All four steps are required, without continue-on-error, with the 25 minute timeout,
+        # one after the other on the same database as before (<database>_db); no test runs twice
+        # on it. Each step is its own go test process, so TestMain and its leftover check run in each.
+        run: bash scripts/db-test-partitions.sh run upgrade -timeout 25m -p 1
+      - name: go test ./db (migration tests)
+        run: bash scripts/db-test-partitions.sh run migration -timeout 25m -p 1
+      - name: go test ./db (ASM, API, finding and signal tests)
+        run: bash scripts/db-test-partitions.sh run domain -timeout 25m -p 1
+      - name: go test ./db (all other tests)
+        # The catch-all: -skip with every pattern of the named partitions, so a test matching
+        # no prefix runs here.
+        run: bash scripts/db-test-partitions.sh run rest -timeout 25m -p 1
       - name: go test (root-only tests, run as root)
         # The runner user is not root, so the plain step above skips every test that needs
         # root (ownership hand-over to the tool user, root-owned script directories). Run
@@ -119,25 +148,35 @@ jobs:
         env:
           ARTEX_PG_DSN: postgres://artex:testpass@localhost:5432/artextest_race?sslmode=disable
 
-        # ./db runs in the two steps below, not here (#559).
+        # ./db runs in the partition steps below, not here (#559).
         run: >-
           go test -race -timeout 25m -p 1 ./agent ./cmd/artex ./config ./db/dbtest ./evidence ./guard
           ./intercept ./llmpool ./llmrec ./mcphttp ./notify ./sidequestion ./traffic ./llmreplay/... ./replaytest
       - name: go test -race ./db (upgrade tests)
         # ./db is one test binary, and -timeout applies to each binary: under -race it took
         # 1031-1462 s of its 1500 s on shared runners, and the dump-and-restore test added for
-        # the restore drift (#725) costs another 100-120 s. Its tests are split in two
-        # binaries instead of raising the timeout. -run below and -skip in the next step take
-        # the same pattern, so every test runs in exactly one of the two steps; both steps are
-        # required, without continue-on-error, and keep the 25 minute timeout.
+        # the restore drift (#725) costs another 100-120 s. Its tests run in the partitions of
+        # scripts/db-test-partitions.sh instead of raising the timeout (#727 split off the
+        # upgrade tests; the rest still took 1353 s of 1500 s and is split three ways, #559).
+        # The check step above proves that every test runs in exactly one partition; all steps
+        # are required, without continue-on-error, keep the 25 minute timeout and run one after
+        # the other on artextest_race.
         # The upgrade tests work in their own temporary databases (<database>_<package>_upg_<case>).
         env:
           ARTEX_PG_DSN: postgres://artex:testpass@localhost:5432/artextest_race?sslmode=disable
-        run: go test -race -timeout 25m -p 1 -run '^TestUpgrade' ./db
+        run: bash scripts/db-test-partitions.sh run upgrade -race -timeout 25m -p 1
+      - name: go test -race ./db (migration tests)
+        env:
+          ARTEX_PG_DSN: postgres://artex:testpass@localhost:5432/artextest_race?sslmode=disable
+        run: bash scripts/db-test-partitions.sh run migration -race -timeout 25m -p 1
+      - name: go test -race ./db (ASM, API, finding and signal tests)
+        env:
+          ARTEX_PG_DSN: postgres://artex:testpass@localhost:5432/artextest_race?sslmode=disable
+        run: bash scripts/db-test-partitions.sh run domain -race -timeout 25m -p 1
       - name: go test -race ./db (all other tests)
         env:
           ARTEX_PG_DSN: postgres://artex:testpass@localhost:5432/artextest_race?sslmode=disable
-        run: go test -race -timeout 25m -p 1 -skip '^TestUpgrade' ./db
+        run: bash scripts/db-test-partitions.sh run rest -race -timeout 25m -p 1
       - name: Norma server adapter races
         run: go test -race ./server -run 'TestNormaRetry|TestNormaOpaque|TestFixedEndpointConnection' -timeout=180s
 
@@ -170,7 +209,7 @@ jobs:
       # shellcheck is preinstalled on the ubuntu runners. -S warning: the scripts
       # currently have only info-level notes (intentional A && B || C chains in
       # update.sh, an unquoted glob in backup.sh's prune), so fail on warnings.
-      - run: shellcheck -S warning install.sh update.sh start.sh scripts/backup.sh scripts/upgrade-gate.sh scripts/sigma-compiler-gate.sh scripts/security-audit.sh
+      - run: shellcheck -S warning install.sh update.sh start.sh scripts/backup.sh scripts/upgrade-gate.sh scripts/sigma-compiler-gate.sh scripts/security-audit.sh scripts/db-test-partitions.sh docker/profiles/check-profile.sh docker/profiles/run-check.sh
 
   web:
     runs-on: ubuntu-latest
@@ -330,3 +369,33 @@ jobs:
           if [ "$size" -gt "$SIZE_BUDGET_BYTES" ]; then
             echo "::warning::artex-signal is $((size / 1048576)) MiB, over the $((SIZE_BUDGET_BYTES / 1048576)) MiB budget"
           fi
+
+  # The worker image against its declared tool profile (issue 575): built from this commit, checked as
+  # uid 30002 with the confinement the runner gives a worker container, no network. Fails on a missing
+  # supported tool, on an excluded tool that is present, and on any skipped row.
+  worker-profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the worker image
+        run: docker build -f Dockerfile.worker -t artex-worker:ci .
+      - name: Check the worker profile
+        run: |
+          set -euo pipefail
+          rc=0
+          docker/profiles/run-check.sh worker artex-worker:ci > worker-profile.txt 2>&1 || rc=$?
+          cat worker-profile.txt
+          [ "$rc" -eq 0 ] || { echo "::error::the worker image does not match docker/profiles/worker.manifest (exit $rc)"; exit 1; }
+          grep -qE '^check-profile: [0-9]+ passed, 0 failed, 0 skipped \(profile worker\)$' worker-profile.txt \
+            || { echo "::error::the worker check reported failed or skipped rows, or no result line"; exit 1; }
+          size=$(docker image inspect -f '{{.Size}}' artex-worker:ci)
+          {
+            echo "## Worker profile"
+            echo
+            echo "$(tail -n1 worker-profile.txt); image $(docker image inspect -f '{{.Id}}' artex-worker:ci), $size bytes ($((size / 1048576)) MiB)"
+          } >> "$GITHUB_STEP_SUMMARY"

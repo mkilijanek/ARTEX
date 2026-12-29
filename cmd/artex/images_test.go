@@ -83,3 +83,118 @@ func TestSandboxDocDescribesToolProfiles(t *testing.T) {
 		}
 	}
 }
+
+// The worker ships no SSH client (#748): openssh-client carried a client-side CRITICAL with no bookworm fix and
+// nothing shipped uses SSH. The apt list must not name it, every install must skip recommends (git recommends
+// ssh-client), and the build must keep both guards with their `exit 1`: the dpkg check and the PATH check for
+// ssh, scp, sftp and ssh-keyscan. A package that depends on openssh-client (sshfs, for example) is caught only by
+// those build guards at image build time, not by this static test.
+func TestWorkerImageHasNoSSHClient(t *testing.T) {
+	checkWorkerNoSSHClient(t, codeLines(t, "../../Dockerfile.worker"))
+}
+
+func checkWorkerNoSSHClient(t testing.TB, lines []string) {
+	t.Helper()
+	dpkgGuard, pathGuard := false, false
+	for _, line := range lines {
+		if strings.Contains(line, "dpkg -s openssh-client") {
+			if strings.Contains(line, "exit 1") {
+				dpkgGuard = true
+			}
+			continue
+		}
+		if strings.Contains(line, "command -v") {
+			f := strings.Fields(strings.NewReplacer(";", " ").Replace(line))
+			has := map[string]bool{}
+			for _, w := range f {
+				has[w] = true
+			}
+			if has["ssh"] && has["scp"] && has["sftp"] && has["ssh-keyscan"] && strings.Contains(line, "exit 1") {
+				pathGuard = true
+			}
+		}
+		if strings.Contains(line, "openssh") {
+			t.Errorf("Dockerfile.worker names openssh: %s", line)
+		}
+		if strings.Contains(line, "apt-get install") && !strings.Contains(line, "--no-install-recommends") {
+			t.Errorf("Dockerfile.worker installs recommends (git recommends ssh-client): %s", line)
+		}
+	}
+	if !dpkgGuard {
+		t.Error("Dockerfile.worker lost the dpkg check (with exit 1) that fails the build when openssh-client is installed")
+	}
+	if !pathGuard {
+		t.Error("Dockerfile.worker lost the PATH check (with exit 1) for ssh, scp, sftp and ssh-keyscan")
+	}
+}
+
+// Each weakening of the worker's SSH guards must make the check fail.
+func TestWorkerNoSSHClientCheckCatchesMutations(t *testing.T) {
+	base := codeLines(t, "../../Dockerfile.worker")
+	mutations := map[string]func(string) string{
+		"dpkg guard without exit 1": func(l string) string {
+			if strings.Contains(l, "dpkg -s openssh-client") {
+				return strings.Replace(l, "exit 1", "true", 1)
+			}
+			return l
+		},
+		"dpkg guard removed": func(l string) string {
+			if strings.Contains(l, "dpkg -s openssh-client") {
+				return ""
+			}
+			return l
+		},
+		"PATH guard removed": func(l string) string {
+			if strings.Contains(l, "command -v") {
+				return ""
+			}
+			return l
+		},
+		"PATH guard without exit 1": func(l string) string {
+			if strings.Contains(l, "command -v") {
+				return strings.Replace(l, "exit 1", "true", 1)
+			}
+			return l
+		},
+		"PATH guard drops sftp": func(l string) string {
+			if strings.Contains(l, "command -v") {
+				return strings.Replace(l, " sftp", "", 1)
+			}
+			return l
+		},
+		"openssh-client back in the apt list": func(l string) string {
+			return strings.Replace(l, "nmap perl", "nmap openssh-client perl", 1)
+		},
+		"recommends installed": func(l string) string {
+			return strings.Replace(l, " --no-install-recommends", "", 1)
+		},
+	}
+	for name, mutate := range mutations {
+		var lines []string
+		changed := false
+		for _, l := range base {
+			m := mutate(l)
+			changed = changed || m != l
+			lines = append(lines, m)
+		}
+		if !changed {
+			t.Errorf("%s: the mutation matched nothing; the Dockerfile moved", name)
+			continue
+		}
+		rec := &recorder{}
+		checkWorkerNoSSHClient(rec, lines)
+		if !rec.failed {
+			t.Errorf("%s: the check still passes", name)
+		}
+	}
+}
+
+// recorder is a testing.TB that only records whether the check reported an error.
+type recorder struct {
+	testing.TB
+	failed bool
+}
+
+func (r *recorder) Helper()                        {}
+func (r *recorder) Error(args ...any)              { r.failed = true }
+func (r *recorder) Errorf(format string, a ...any) { r.failed = true }

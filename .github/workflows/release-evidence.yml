@@ -1,0 +1,766 @@
+# Release evidence on a disposable GitHub-hosted runner (#559). Dispatch only, for one exact commit (the RC SHA):
+#
+#   b19-live       pulls the given image digests or rebuilds the images from that commit (tagged :local), then
+#                  runs the live-Docker sandbox tests (checklist row B19) with -race against the runner's own daemon.
+#   race-sandbox   go test -race ./sandbox, as root so the root-only tests run; only the live-Docker tests may skip.
+#   race-server    go test -race ./server in partitions (one job each, -timeout 25m as in ci.yml), after a check
+#                  that every top-level test of ./server is in exactly one partition.
+#   mutations      optional: every testdata/mutations/<id>/*.patch must make a selected test fail an assertion
+#                  (build failure, panic, timeout or infrastructure error = INVALID, never a kill).
+#   gate4          scripts/upgrade-gate-v089m.sh of that commit (#559 Gate 4: upgrade from the real v0.8.9m, rollback,
+#                  restore drills, the #772 findings in the task view) against throwaway PostgreSQL containers on the
+#                  runner's own Docker. The tag must name 5f515ca4...; the modules of both trees are downloaded and
+#                  verified against their go.sum before the gate builds offline (GOPROXY=off). PASS only with every
+#                  required check (scripts/release-evidence/gate4-required.txt) PASS; NOT_RUN only for the checks the
+#                  gate documents as target-dependent, derived here from the tested tree and listed in the record.
+#   record         the evidence record: code SHA, workflow SHA, run ID/attempt, image provenance ("RC digest" or
+#                  "REBUILD, not RC digests"), base image digests, and PASS / FAIL / NOT_RUN per gate with SKIPs apart.
+#
+# The verdict scripts are checked out from the workflow's own commit (github.workflow_sha), not from the tested ref.
+# Every job fails on a skipped required test (a SKIP is not a PASS) and uploads its go test -json, the SHA and the
+# environment as an artifact. Read-only token, no secrets, no environment, no registry login, nothing is pushed or
+# published, no pull_request_target, hosted runners only. workflow_dispatch works once this file is on main.
+name: release-evidence
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Full 40-character commit SHA to test (the RC SHA)"
+        required: true
+        type: string
+      b19_tests:
+        description: "Required live-Docker tests (package:Test, comma separated); each must PASS"
+        required: false
+        type: string
+        default: "./sandbox:TestDockerSandboxE2EContainment,./sandbox:TestDockerWorkerHardeningLive,./sandbox:TestDockerWorkerPanelPathLive,./sandbox:TestDockerWorkerTaskDirAtBothPaths,./agent:TestSandboxBashThroughRunnerToWorker"
+      mutations_dir:
+        description: "Optional: directory of mutation patches at that commit, e.g. testdata/mutations/780"
+        required: false
+        type: string
+        default: ""
+      worker_image:
+        description: "Optional: published worker image to test, <repo>@sha256:<64 hex> (both images or neither; default: rebuild from ref)"
+        required: false
+        type: string
+        default: ""
+      egress_image:
+        description: "Optional: published egress-proxy image to test, <repo>@sha256:<64 hex>"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-evidence-${{ inputs.ref }}
+  cancel-in-progress: false
+
+env:
+  GOFLAGS: -mod=readonly
+  GOPROXY: https://proxy.golang.org,direct
+  GOSUMDB: sum.golang.org
+  TMPDIR: /tmp
+  # gotest.py and its lists come from the workflow's own commit (github.workflow_sha), checked out beside the
+  # tested code, so the ref under test can neither lack nor alter the verdict logic.
+  EVIDENCE_TOOLS: .evidence-tools/scripts/release-evidence
+
+jobs:
+  meta:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.v.outputs.sha }}
+    steps:
+      - id: v
+        name: Validate the inputs
+        env:
+          REF: ${{ inputs.ref }}
+          MUT: ${{ inputs.mutations_dir }}
+          B19: ${{ inputs.b19_tests }}
+          WIMG: ${{ inputs.worker_image }}
+          EIMG: ${{ inputs.egress_image }}
+        run: |
+          set -euo pipefail
+          [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::ref must be a full 40-character lowercase commit SHA"; exit 1; }
+          [[ -z "$MUT" || "$MUT" =~ ^testdata/mutations/[A-Za-z0-9_-]+$ ]] || { echo "::error::mutations_dir must be testdata/mutations/<id> ([A-Za-z0-9_-] only)"; exit 1; }
+          img='^[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}$'
+          if [ -n "$WIMG$EIMG" ]; then
+            [[ "$WIMG" =~ $img && "$EIMG" =~ $img ]] || { echo "::error::worker_image and egress_image must both be <repo>@sha256:<64 hex>"; exit 1; }
+            [[ "$WIMG$EIMG" != *..* ]] || { echo "::error::image references must not contain '..'"; exit 1; }
+          fi
+          [[ "$B19" =~ ^\./[a-z0-9/_-]+:Test[A-Za-z0-9_]+(,\./[a-z0-9/_-]+:Test[A-Za-z0-9_]+)*$ ]] || { echo "::error::b19_tests must be ./pkg:TestName,..."; exit 1; }
+          echo "sha=$REF" >> "$GITHUB_OUTPUT"
+
+  # The verdict logic's own self-test (synthetic go test -json streams); every gate that uses it needs it.
+  selftest:
+    needs: meta
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Evidence tools and this workflow file from the workflow's own commit
+        # Full checkout (no sparse cone): the self-test also lints .github/workflows/release-evidence.yml.
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .evidence-tools
+          persist-credentials: false
+      - run: python3 -I "$EVIDENCE_TOOLS/test_gotest.py"
+
+  b19-live:
+    needs: [meta, selftest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+          persist-credentials: false
+      - name: Evidence tools from the workflow's own commit (never from the tested ref)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .evidence-tools
+          persist-credentials: false
+          sparse-checkout: scripts/release-evidence
+      - name: Fingerprint the evidence tools
+        run: |
+          set -euo pipefail
+          find .evidence-tools -type f -not -path '*/.git/*' -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/evidence-tools.sha256"
+          wc -l < "$RUNNER_TEMP/evidence-tools.sha256"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          # No Actions cache: the tested code runs in this job, and a cache saved from a dispatch run lands in
+          # main's scope, where release.yml could restore it (cache poisoning). test_gotest.py enforces this.
+          cache: false
+      - name: Record the commit and the Docker host
+        env:
+          SHA: ${{ needs.meta.outputs.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "::error::checked out $(git rev-parse HEAD), want $SHA"; exit 1; }
+          echo "$SHA" > evidence/sha.txt
+          {
+            echo "## uname"; uname -a
+            echo "## id"; id
+            echo "## cgroup"; stat -fc %T /sys/fs/cgroup
+            echo "## docker version"; docker version
+            echo "## docker info"; docker info
+          } > evidence/host.txt 2>&1
+          docker info --format '{{json .}}' > evidence/docker-info.json
+      - name: Worker and egress images (published by digest, or rebuilt from this commit)
+        # With worker_image/egress_image: pull those exact digests (public, no login) and tag them :local, so B19
+        # tests the published candidate images. Without: rebuild with release.yml's Dockerfiles, context and
+        # platform, and say so. Tagged :local because the live tests use DefaultWorkerImage / DefaultProxyImage.
+        # Nothing is pushed.
+        env:
+          SHA: ${{ needs.meta.outputs.sha }}
+          WIMG: ${{ inputs.worker_image }}
+          EIMG: ${{ inputs.egress_image }}
+        run: |
+          set -euo pipefail
+          if [ -n "$WIMG" ]; then
+            for pair in "$WIMG=artex-worker:local" "$EIMG=artex-egress-proxy:local"; do
+              src="${pair%%=*}"; dst="${pair#*=}"
+              docker pull --platform linux/amd64 "$src"
+              docker tag "$src" "$dst"
+              docker image inspect -f '{{json .RepoDigests}}' "$dst" | grep -qF "${src#*@}" \
+                || { echo "::error::$dst does not carry the digest of $src"; exit 1; }
+            done
+            note="evidence covers the published images $WIMG and $EIMG (pulled by digest), tested at source $SHA"
+          else
+            docker build --pull --no-cache --platform linux/amd64 -f Dockerfile.worker -t artex-worker:local .
+            docker build --pull --no-cache --platform linux/amd64 -f Dockerfile.egress-proxy -t artex-egress-proxy:local .
+            note="evidence covers a rebuild from $SHA, not published images"
+          fi
+          echo "$note" | tee evidence/provenance.txt
+          { echo "### Image provenance"; echo; echo "$note"; } >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$WIMG" ]; then
+            printf 'RC digest: artex-worker:local = %s\nRC digest: artex-egress-proxy:local = %s\n' "$WIMG" "$EIMG"
+          else
+            for i in artex-worker:local artex-egress-proxy:local; do
+              echo "REBUILD, not RC digests: $i = local image ID $(docker image inspect -f '{{.Id}}' "$i")"
+            done
+          fi | tee evidence/images.txt
+          # Base images: the FROM references of both Dockerfiles at this commit and the digest they resolve to now
+          # (for a rebuild, the ones --pull just used; for published images, the current digest of the same refs).
+          for ref in $(awk 'toupper($1)=="FROM" {for (i=2;i<=NF;i++) if ($i !~ /^--/) {print $i; break}}' Dockerfile.worker Dockerfile.egress-proxy | sort -u); do
+            docker pull -q --platform linux/amd64 "$ref" >/dev/null
+            echo "$ref $(docker image inspect -f '{{json .RepoDigests}}' "$ref")"
+          done | tee evidence/base-images.txt
+          for i in artex-worker:local artex-egress-proxy:local; do
+            docker run --rm --network none --entrypoint dpkg-query "$i" -W > "evidence/dpkg-$(cut -d: -f1 <<< "$i").txt"
+          done
+      - name: Run the B19 live-Docker tests with -race
+        env:
+          B19: ${{ inputs.b19_tests }}
+          ARTEX_SANDBOX_DOCKER_TEST: "1"
+        run: |
+          set -euo pipefail
+          rc=0
+          : > evidence/b19-verdict.md
+          for pkg in $(tr ',' '\n' <<< "$B19" | cut -d: -f1 | sort -u); do
+            names=$(tr ',' '\n' <<< "$B19" | awk -F: -v p="$pkg" '$1==p {print $2}' | paste -sd'|')
+            expect=$(tr '|' ',' <<< "$names")
+            base="evidence/b19-$(tr '/.' '__' <<< "$pkg")"
+            go test -json -race -count=1 -timeout 25m -run "^($names)\$" "$pkg" > "$base.json" || true
+            # No pipe here: the verdict's exit status is kept, and the verdict file must hold exactly one
+            # "VERDICT: PASS" line and no FAIL; a missing or garbled verdict is a FAIL.
+            vrc=0
+            sha256sum --quiet -c "$RUNNER_TEMP/evidence-tools.sha256" || { echo "::error::the evidence tools changed during the test step"; exit 1; }
+            python3 -I "$EVIDENCE_TOOLS/gotest.py" verdict "$base.json" --expect "$expect" > "$base.md" 2>&1 || vrc=$?
+            passes=$(grep -c '^VERDICT: PASS$' "$base.md" || true)
+            if [ "$vrc" -ne 0 ] || [ "$passes" -ne 1 ] || grep -q '^VERDICT: FAIL' "$base.md"; then
+              rc=1; echo "::error::B19 $pkg: verdict exit $vrc, $passes PASS line(s)"
+            fi
+            { echo "### B19 $pkg"; cat "$base.md"; echo; } >> evidence/b19-verdict.md
+          done
+          cat evidence/b19-verdict.md | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - name: Containers and networks left behind
+        if: always()
+        run: |
+          { docker ps -a; docker network ls; } | tee evidence/leftovers.txt
+      - name: Evidence tools unchanged after the test steps
+        if: always()
+        run: sha256sum --quiet -c "$RUNNER_TEMP/evidence-tools.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: b19-live-${{ needs.meta.outputs.sha }}
+          path: evidence/
+          retention-days: 90
+
+  race-sandbox:
+    needs: [meta, selftest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+          persist-credentials: false
+      - name: Evidence tools from the workflow's own commit (never from the tested ref)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .evidence-tools
+          persist-credentials: false
+          sparse-checkout: scripts/release-evidence
+      - name: Fingerprint the evidence tools
+        run: |
+          set -euo pipefail
+          find .evidence-tools -type f -not -path '*/.git/*' -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/evidence-tools.sha256"
+          wc -l < "$RUNNER_TEMP/evidence-tools.sha256"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          # No Actions cache: the tested code runs in this job, and a cache saved from a dispatch run lands in
+          # main's scope, where release.yml could restore it (cache poisoning). test_gotest.py enforces this.
+          cache: false
+      - name: go test -race ./sandbox (as root)
+        # Root, as ci.yml's root-only step, so the tests that hand files to the tool user run instead of skipping.
+        env:
+          SHA: ${{ needs.meta.outputs.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "::error::checked out the wrong commit"; exit 1; }
+          echo "$SHA" > evidence/sha.txt
+          go mod download
+          # shellcheck disable=SC2024 # the runner user writes the JSON file, on purpose
+          sudo -E env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" "TMPDIR=/tmp" \
+            go test -json -race -count=1 -timeout 25m ./sandbox > evidence/race-sandbox.json || true
+          rc=0
+          sha256sum --quiet -c "$RUNNER_TEMP/evidence-tools.sha256" || { echo "::error::the evidence tools changed during the test step"; exit 1; }
+          python3 -I "$EVIDENCE_TOOLS/gotest.py" verdict evidence/race-sandbox.json \
+            --allow-skip-file "$EVIDENCE_TOOLS/sandbox-allow-skip.txt" > evidence/race-sandbox.md || rc=$?
+          cat evidence/race-sandbox.md | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - name: Evidence tools unchanged after the test steps
+        if: always()
+        run: sha256sum --quiet -c "$RUNNER_TEMP/evidence-tools.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: race-sandbox-${{ needs.meta.outputs.sha }}
+          path: evidence/
+          retention-days: 90
+
+  race-server-plan:
+    needs: [meta, selftest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+          persist-credentials: false
+      - name: Evidence tools from the workflow's own commit (never from the tested ref)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .evidence-tools
+          persist-credentials: false
+          sparse-checkout: scripts/release-evidence
+      - name: Fingerprint the evidence tools
+        run: |
+          set -euo pipefail
+          find .evidence-tools -type f -not -path '*/.git/*' -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/evidence-tools.sha256"
+          wc -l < "$RUNNER_TEMP/evidence-tools.sha256"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          # No Actions cache: the tested code runs in this job, and a cache saved from a dispatch run lands in
+          # main's scope, where release.yml could restore it (cache poisoning). test_gotest.py enforces this.
+          cache: false
+      - id: plan
+        name: Every ./server test is in exactly one partition
+        run: |
+          set -euo pipefail
+          go test -list . ./server > server.list
+          rc=0
+          sha256sum --quiet -c "$RUNNER_TEMP/evidence-tools.sha256" || { echo "::error::the evidence tools changed during go test -list"; exit 1; }
+          python3 -I "$EVIDENCE_TOOLS/gotest.py" partitions server.list "$EVIDENCE_TOOLS/server-race-partitions.txt" > coverage.txt || rc=$?
+          grep -v '^matrix=' coverage.txt | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$rc" -eq 0 ] || { echo "::error::a ./server test is in zero or two partitions, or a partition is empty"; exit 1; }
+          grep '^matrix=' coverage.txt >> "$GITHUB_OUTPUT"
+
+  race-server:
+    needs: [meta, race-server-plan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.race-server-plan.outputs.matrix) }}
+    name: race-server (${{ matrix.name }})
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: artex
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: artextest
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U artex"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ARTEX_PG_DSN: postgres://artex:testpass@localhost:5432/artextest?sslmode=disable
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+          persist-credentials: false
+      - name: Evidence tools from the workflow's own commit (never from the tested ref)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .evidence-tools
+          persist-credentials: false
+          sparse-checkout: scripts/release-evidence
+      - name: Fingerprint the evidence tools
+        run: |
+          set -euo pipefail
+          find .evidence-tools -type f -not -path '*/.git/*' -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/evidence-tools.sha256"
+          wc -l < "$RUNNER_TEMP/evidence-tools.sha256"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          # No Actions cache: the tested code runs in this job, and a cache saved from a dispatch run lands in
+          # main's scope, where release.yml could restore it (cache poisoning). test_gotest.py enforces this.
+          cache: false
+      - name: go test -race ./server (${{ matrix.name }})
+        env:
+          SHA: ${{ needs.meta.outputs.sha }}
+          RUN: ${{ matrix.run }}
+          COUNT: ${{ matrix.count }}
+          PART: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "::error::checked out the wrong commit"; exit 1; }
+          echo "$SHA" > evidence/sha.txt
+          go test -json -race -count=1 -p 1 -timeout 25m -run "$RUN" ./server > "evidence/race-server-$PART.json" || true
+          rc=0
+          sha256sum --quiet -c "$RUNNER_TEMP/evidence-tools.sha256" || { echo "::error::the evidence tools changed during the test step"; exit 1; }
+          python3 -I "$EVIDENCE_TOOLS/gotest.py" verdict "evidence/race-server-$PART.json" --want-count "$COUNT" \
+            --allow-skip-file "$EVIDENCE_TOOLS/server-race-allow-skip.txt" --deny-skip TestInterceptFilterHTTP \
+            > "evidence/race-server-$PART.md" || rc=$?
+          { echo "### ./server -race partition $PART (-run $RUN)"; cat "evidence/race-server-$PART.md"; } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - name: Evidence tools unchanged after the test steps
+        if: always()
+        run: sha256sum --quiet -c "$RUNNER_TEMP/evidence-tools.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: race-server-${{ matrix.name }}-${{ needs.meta.outputs.sha }}
+          path: evidence/
+          retention-days: 90
+
+  mutations:
+    needs: [meta, selftest]
+    if: inputs.mutations_dir != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: artex
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: artextest
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U artex"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ARTEX_PG_DSN: postgres://artex:testpass@localhost:5432/artextest?sslmode=disable
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+          persist-credentials: false
+      - name: Evidence tools from the workflow's own commit (never from the tested ref)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .evidence-tools
+          persist-credentials: false
+          sparse-checkout: scripts/release-evidence
+      - name: Fingerprint the evidence tools
+        run: |
+          set -euo pipefail
+          find .evidence-tools -type f -not -path '*/.git/*' -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/evidence-tools.sha256"
+          wc -l < "$RUNNER_TEMP/evidence-tools.sha256"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          # No Actions cache: the tested code runs in this job, and a cache saved from a dispatch run lands in
+          # main's scope, where release.yml could restore it (cache poisoning). test_gotest.py enforces this.
+          cache: false
+      - name: Every mutant must be killed
+        # Patch format (testdata/mutations/<id>/*.patch): line 1 "# run: <go test -run regex> <package>",
+        # line 2 "# expect: FAIL", then a unified diff. For each patch: the selected tests must PASS on the
+        # unmodified tree (baseline), the diff must apply, and with it at least one selected test must fail an
+        # assertion: a build failure, panic, crash, -timeout, package-only FAIL or infrastructure error is
+        # INVALID, never a kill (gotest.py mutant). It runs without -race first; a survivor is retried under
+        # -race after a -race baseline. Any SURVIVED or INVALID mutant fails the job.
+        env:
+          SHA: ${{ needs.meta.outputs.sha }}
+          DIR: ${{ inputs.mutations_dir }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "::error::checked out the wrong commit"; exit 1; }
+          echo "$SHA" > evidence/sha.txt
+          [[ "$DIR" =~ ^testdata/mutations/[A-Za-z0-9_-]+$ ]] || { echo "::error::bad mutations_dir"; exit 1; }
+          [ -d "$DIR" ] || { echo "::error::$DIR does not exist at $SHA"; exit 1; }
+          root=$(realpath -e testdata/mutations); real=$(realpath -e "$DIR")
+          case "$real/" in "$root"/?*/) ;; *) echo "::error::$DIR resolves outside testdata/mutations"; exit 1 ;; esac
+          shopt -s nullglob
+          patches=("$DIR"/*.patch)
+          [ "${#patches[@]}" -gt 0 ] || { echo "::error::no *.patch in $DIR"; exit 1; }
+          # classify <json> [--baseline]: gotest.py's verdict for one run. KILLED only on an assertion failure of
+          # a selected test; a build failure, panic, crash, timeout, a package FAIL without a test FAIL or an
+          # infrastructure error is INVALID; a clean pass is SURVIVED (BASELINE_PASS with --baseline).
+          classify() { sha256sum --quiet -c "$RUNNER_TEMP/evidence-tools.sha256" || { echo "::error::the evidence tools changed during the test step"; exit 1; }
+            python3 -I "$EVIDENCE_TOOLS/gotest.py" mutant "$@" > "$1.verdict" || true
+            res=$(sed -n 's/^RESULT //p' "$1.verdict"); fails=$(sed -n 's/^FAILED //p' "$1.verdict"); res=${res:-"INVALID(no verdict)"}; }
+          table=evidence/mutations.md
+          printf '| Mutant | Selection | Baseline | Result | Failed tests (assertion) |\n|---|---|---|---|---|\n' > "$table"
+          bad=0
+          row() { echo "| $m | $1 | $2 | $3 | $4 |" >> "$table"; case "$3" in KILLED*) ;; *) bad=$((bad + 1)) ;; esac; }
+          for p in "${patches[@]}"; do
+            m=$(basename "$p" .patch)
+            case "$(realpath -e "$p")" in "$real"/*) ;; *) echo "::error::$p resolves outside $DIR"; exit 1 ;; esac
+            l1=$(sed -n 1p "$p"); l2=$(sed -n 2p "$p")
+            if [[ ! "$l1" =~ ^#\ run:\ (.+)\ ([^\ ]+)$ ]] || [ "$l2" != "# expect: FAIL" ]; then
+              row "bad header" - "INVALID(header)" -; continue
+            fi
+            rx="${BASH_REMATCH[1]}"; pkg="${BASH_REMATCH[2]}"; sel="\`$rx\` $pkg"
+            if [[ ! "$pkg" =~ ^\./[A-Za-z0-9_/-]+$ || "$pkg" == *..* ]]; then row "bad package" - "INVALID(package)" -; continue; fi
+            tail -n +3 "$p" > "/tmp/$m.diff"
+            # A mutant changes production code only: never a test, test data, the workflows or these scripts.
+            if ! touched=$(git apply --numstat "/tmp/$m.diff" | cut -f3-) || [ -z "$touched" ] \
+               || grep -qE '(_test\.go|(^|/)testdata/|^\.github/|^scripts/release-evidence/|^\.evidence-tools/)' <<< "$touched"; then
+              row "$sel" - "INVALID(touches tests, testdata or CI, or unreadable diff)" -; continue
+            fi
+            go test -json -count=1 -timeout 25m -run "$rx" "$pkg" > "evidence/$m.baseline.json" 2>&1 || true
+            classify "evidence/$m.baseline.json" --baseline
+            if [ "$res" != BASELINE_PASS ]; then row "$sel" "$res" "INVALID(baseline)" -; continue; fi
+            git apply --check "/tmp/$m.diff" || { row "$sel" PASS "INVALID(does not apply)" -; continue; }
+            git apply "/tmp/$m.diff"
+            go test -json -count=1 -timeout 25m -run "$rx" "$pkg" > "evidence/$m.json" 2>&1 || true
+            classify "evidence/$m.json"
+            result=$res; failed_tests=$fails
+            if [ "$result" = SURVIVED ]; then
+              # Retry under -race, after a -race baseline on the unmodified tree (it must pass too).
+              git apply -R "/tmp/$m.diff"
+              go test -json -race -count=1 -timeout 25m -run "$rx" "$pkg" > "evidence/$m.race-baseline.json" 2>&1 || true
+              classify "evidence/$m.race-baseline.json" --baseline
+              rbase=$res
+              git apply "/tmp/$m.diff"
+              if [ "$rbase" != BASELINE_PASS ]; then result="INVALID(-race baseline: $rbase)"; else
+                go test -json -race -count=1 -timeout 25m -run "$rx" "$pkg" > "evidence/$m.race.json" 2>&1 || true
+                classify "evidence/$m.race.json"
+                failed_tests=$fails
+                case "$res" in KILLED) result="KILLED (-race)" ;; SURVIVED) result=SURVIVED ;; *) result="$res (-race)" ;; esac
+              fi
+            fi
+            git apply -R "/tmp/$m.diff"
+            git diff --quiet && [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "::error::tree not restored after $m"; exit 1; }
+            row "$sel" PASS "$result" "$failed_tests"
+          done
+          tee -a "$GITHUB_STEP_SUMMARY" < "$table"
+          [ "$bad" -eq 0 ] || { echo "::error::$bad mutant(s) survived or were invalid"; exit 1; }
+      - name: Evidence tools unchanged after the test steps
+        if: always()
+        run: sha256sum --quiet -c "$RUNNER_TEMP/evidence-tools.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutations-${{ needs.meta.outputs.sha }}
+          path: evidence/
+          retention-days: 90
+
+  # Gate 4 (#559): the upgrade gate from the real release v0.8.9m. Its server is the OFFICIAL linux-amd64 binary of the
+  # v0.8.9m GitHub release, verified against that release's SHA256SUMS (Q-C2); the probe and a comparison rebuild are
+  # built from the tag's source and never stand in for the official binary. The tested commit is checked out
+  # in target/ so that the gate's clean-checkout precondition (P1) sees only that commit; the evidence tools and the
+  # evidence stay outside it.
+  gate4:
+    needs: [meta, selftest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      FROM_TAG: v0.8.9m
+      FROM_COMMIT: 5f515ca41af5c6020ef0a7cb663b8b66b3e56e95
+      # The merge of #783 (task view of the findings without a node, #772): on a ref that contains it, D3e must PASS.
+      D3E_FIX_COMMIT: f3ba1b395e67e35fa2d1fa68bfc78e380832be03
+      PG_IMAGE: postgres:16-alpine
+      # Only the toolchain setup-go installs; never a download of another one (the gate builds offline).
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+          path: target
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: Evidence tools from the workflow's own commit (never from the tested ref)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .evidence-tools
+          persist-credentials: false
+          sparse-checkout: scripts/release-evidence
+      - name: Fingerprint the evidence tools
+        run: |
+          set -euo pipefail
+          find .evidence-tools -type f -not -path '*/.git/*' -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/evidence-tools.sha256"
+          wc -l < "$RUNNER_TEMP/evidence-tools.sha256"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: target/go.mod
+          # No Actions cache: nothing the tested code built or downloaded is saved for another workflow (release.yml
+          # restores main's caches), and the gate's offline build uses no restored GOCACHE that go mod verify cannot check.
+          cache: false
+      - name: The commit, the tag and the modules of both trees (online, verified against go.sum)
+        env:
+          SHA: ${{ needs.meta.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          [ "$(git -C target rev-parse HEAD)" = "$SHA" ] || { echo "::error::checked out $(git -C target rev-parse HEAD), want $SHA"; exit 1; }
+          echo "$SHA" > evidence/sha.txt
+          tag_commit=$(git -C target rev-parse --verify -q "refs/tags/$FROM_TAG^{commit}") || { echo "::error::tag $FROM_TAG is not in the checkout"; exit 1; }
+          [ "$tag_commit" = "$FROM_COMMIT" ] || { echo "::error::tag $FROM_TAG names $tag_commit, want $FROM_COMMIT"; exit 1; }
+          tag_export="$RUNNER_TEMP/tag-export"
+          mkdir -p "$tag_export"
+          git -C target archive "$FROM_COMMIT" | tar -x -C "$tag_export"
+          want_go=$(go env GOVERSION)
+          # go mod download checks every module against go.sum (and sum.golang.org for one go.sum lacks); go mod verify
+          # rehashes the module cache against go.sum. Neither go.mod nor go.sum may change: hashed before and after.
+          for tree in target "$tag_export"; do
+            before=$(cat "$tree/go.mod" "$tree/go.sum" | sha256sum)
+            (cd "$tree" && go mod download && go mod verify)
+            [ "$(cat "$tree/go.mod" "$tree/go.sum" | sha256sum)" = "$before" ] || { echo "::error::go.mod or go.sum of $tree changed during the download"; exit 1; }
+          done
+          {
+            echo "code SHA: $SHA"
+            echo "run: $RUN_ID attempt $RUN_ATTEMPT"
+            echo "tag $FROM_TAG -> $tag_commit (tag object type $(git -C target cat-file -t "refs/tags/$FROM_TAG"), tree $(git -C target rev-parse "$FROM_COMMIT^{tree}"))"
+            echo "toolchain: $(go version) (GOVERSION $want_go, GOTOOLCHAIN $GOTOOLCHAIN)"
+            echo "go.mod go/toolchain lines: target [$(grep -E '^(go|toolchain) ' target/go.mod | paste -sd' ')], $FROM_TAG [$(grep -E '^(go|toolchain) ' "$tag_export/go.mod" | paste -sd' ')]"
+            echo "go.sum sha256: target $(sha256sum < target/go.sum | cut -d' ' -f1), $FROM_TAG $(sha256sum < "$tag_export/go.sum" | cut -d' ' -f1)"
+            echo "go mod verify: both trees: all modules verified"
+            echo "v0.8.9m probe (seed, start): REBUILD from tag source $tag_commit, a test tool"
+            echo "v0.8.9m comparison rebuild of cmd/artex: from tag source $tag_commit (go build -trimpath, build.sh ldflags, without -tags embedui and -X main.version); additional evidence only, never the server under test"
+          } | tee evidence/integrity.txt
+          rm -rf "$tag_export"
+      - id: official
+        name: The official v0.8.9m release binary, verified against the release's SHA256SUMS
+        # Read-only GITHUB_TOKEN (contents: read), no secret. The archives carry no signature; if the release ever
+        # publishes one (a .sig/.pem/.sigstore/.intoto asset) or GitHub holds an attestation for the archive, it is
+        # verified, else its absence is recorded.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          rel="$RUNNER_TEMP/release-$FROM_TAG"; mkdir -p "$rel"
+          zip="artex-${FROM_TAG#v}-linux-amd64.zip"
+          gh release download "$FROM_TAG" -R "$REPO" -p SHA256SUMS -p "$zip" -D "$rel"
+          grep -E "^[0-9a-f]{64}  (\./)?$zip\$" "$rel/SHA256SUMS" | sed "s#  \./#  #" > "$rel/zip.sum"
+          [ "$(wc -l < "$rel/zip.sum")" -eq 1 ] || { echo "::error::SHA256SUMS of $FROM_TAG lists $zip $(wc -l < "$rel/zip.sum") times, want once"; exit 1; }
+          (cd "$rel" && sha256sum --strict -c zip.sum) || { echo "::error::$zip does not match the release's SHA256SUMS"; exit 1; }
+          zip_sum=$(cut -d' ' -f1 "$rel/zip.sum")
+          api=$(gh release view "$FROM_TAG" -R "$REPO" --json assets --jq ".assets[] | select(.name == \"$zip\") | .digest")
+          [ "$api" = "sha256:$zip_sum" ] || { echo "::error::GitHub's asset digest of $zip ($api) differs from SHA256SUMS"; exit 1; }
+          sigs=$(gh release view "$FROM_TAG" -R "$REPO" --json assets --jq '.assets[].name' | grep -E '\.(sig|pem|sigstore|sigstore\.json|intoto\.jsonl|bundle)$' || true)
+          # An attestation lookup that fails for any reason but "none exists" (HTTP 404) fails the step.
+          att_n=0
+          if ! att_n=$(gh api "repos/$REPO/attestations/sha256:$zip_sum" --jq '.attestations | length' 2> "$rel/att.err"); then
+            grep -q 'HTTP 404' "$rel/att.err" || { echo "::error::attestation lookup failed: $(head -c 200 "$rel/att.err")"; exit 1; }
+            att_n=0
+          fi
+          if [ "$att_n" -gt 0 ]; then
+            gh attestation verify "$rel/$zip" -R "$REPO" || { echo "::error::the attestation of $zip does not verify"; exit 1; }
+            att="attestation: $att_n, verified (gh attestation verify)"
+          else
+            att="attestation: none published for the archive (GitHub API: 404)"
+          fi
+          [ -z "$sigs" ] || { echo "::error::the release publishes signature files ($sigs): add their verification to this step"; exit 1; }
+          unzip -q "$rel/$zip" -d "$rel/x"
+          bin="$rel/x/artex-${FROM_TAG#v}-linux-amd64/artex"
+          if [ ! -f "$bin" ] || [ -L "$bin" ]; then echo "::error::$zip has no artex-${FROM_TAG#v}-linux-amd64/artex"; exit 1; fi
+          chmod 0755 "$bin"
+          bin_sum=$(sha256sum < "$bin" | cut -d' ' -f1)
+          {
+            echo "v0.8.9m server under test: OFFICIAL release binary"
+            echo "  release $FROM_TAG asset $zip sha256 $zip_sum: matches SHA256SUMS (sha256 of SHA256SUMS $(sha256sum < "$rel/SHA256SUMS" | cut -d' ' -f1)) and GitHub's asset digest"
+            echo "  signature files: none published; $att"
+            echo "  binary artex-${FROM_TAG#v}-linux-amd64/artex sha256 $bin_sum ($(file -b "$bin" | cut -c1-120))"
+          } | tee -a evidence/integrity.txt
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+          echo "sha256=$bin_sum" >> "$GITHUB_OUTPUT"
+      - name: The PostgreSQL image (pulled once; the gate pins it to its digest and never pulls)
+        run: |
+          set -euo pipefail
+          docker pull -q "$PG_IMAGE" >/dev/null
+          echo "postgres image: $PG_IMAGE = $(docker image inspect -f '{{index .RepoDigests 0}}' "$PG_IMAGE") (image id $(docker image inspect -f '{{.Id}}' "$PG_IMAGE"))" | tee -a evidence/integrity.txt
+          { echo "## docker version"; docker version; echo "## uname"; uname -a; } > evidence/host.txt 2>&1
+      - name: Run Gate 4 (scripts/upgrade-gate-v089m.sh of the tested commit, offline builds)
+        env:
+          SHA: ${{ needs.meta.outputs.sha }}
+          OFFICIAL_BIN: ${{ steps.official.outputs.bin }}
+          OFFICIAL_SHA256: ${{ steps.official.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          # The NOT_RUN the gate documents as target-dependent, decided from the tested tree by the gate's own
+          # conditions: D3b/D6b without traffic/remediate.go, D3c/D7c without evidenceid/ (#670), D3e only without the
+          # task view of #783 on a ref that does not contain it. Nothing else may be NOT_RUN.
+          allow=(); must=()
+          [ -f target/traffic/remediate.go ] || allow+=(D3b D6b)
+          [ -d target/evidenceid ] || allow+=(D3c D7c)
+          if git -C target merge-base --is-ancestor "$D3E_FIX_COMMIT" HEAD; then must+=(D3e)
+          elif ! grep -q '^func (d \*DB) TaskFindingsWithoutNode(' target/db/findings.go; then allow+=(D3e); fi
+          allow_csv=$(IFS=,; echo "${allow[*]:-}"); must_csv=$(IFS=,; echo "${must[*]:-}")
+          echo "allowed NOT_RUN (target-dependent): [${allow_csv}]; must PASS: [${must_csv}]" | tee -a evidence/integrity.txt
+          rc=0
+          UPGRADE_GATE_TARGET="$SHA" UPGRADE_GATE_ALLOW_NOT_RUN="$allow_csv" UPGRADE_GATE_FROM_TAG="$FROM_TAG" \
+            UPGRADE_GATE_FROM_COMMIT="$FROM_COMMIT" UPGRADE_GATE_PG_IMAGE="$PG_IMAGE" UPGRADE_GATE_FROM_SERVER_BIN="$OFFICIAL_BIN" \
+            target/scripts/upgrade-gate-v089m.sh > evidence/gate4.log 2>&1 || rc=$?
+          # The binaries the gate built and ran (full sha256, from its build and server lines).
+          grep -E '^upgrade-gate-v089m: INFO (build(:| tag | head )|server v0\.8\.9m: |probe v0\.8\.9m: )' evidence/gate4.log | tee -a evidence/integrity.txt || true
+          # The gate must have run the official binary (a gate without UPGRADE_GATE_FROM_SERVER_BIN ignores it).
+          grep -qF "upgrade-gate-v089m: INFO server $FROM_TAG: OFFICIAL prebuilt binary sha256 $OFFICIAL_SHA256;" evidence/gate4.log \
+            || { echo "::error::the gate did not run the official $FROM_TAG binary (sha256 $OFFICIAL_SHA256)"; rc=1; }
+          cmpl=$(grep -oE "rebuild from tag source sha256 [0-9a-f]{64} is (NOT )?IDENTICAL" evidence/gate4.log || true)
+          echo "official vs rebuild: ${cmpl:-no comparison line} (the verdict never uses the rebuild)" | tee -a evidence/integrity.txt
+          [ "$(git -C target status --porcelain | wc -l)" -eq 0 ] || { echo "::error::the gate left the checkout dirty"; rc=1; }
+          left=$(docker ps -a -q --filter name=artex-upgrade-gate-v089m | wc -l)
+          [ "$left" -eq 0 ] || { echo "::error::the gate left $left container(s) behind"; rc=1; }
+          vrc=0
+          sha256sum --quiet -c "$RUNNER_TEMP/evidence-tools.sha256" || { echo "::error::the evidence tools changed during the gate"; exit 1; }
+          python3 -I "$EVIDENCE_TOOLS/gotest.py" gate4 evidence/gate4.log --exit "$rc" \
+            --required-file "$EVIDENCE_TOOLS/gate4-required.txt" --allow-not-run "$allow_csv" --must-pass "$must_csv" \
+            > evidence/gate4.md || vrc=$?
+          { echo "### Gate 4 (upgrade from $FROM_TAG), exit $rc"; grep -E '^upgrade-gate-v089m: (RESULT|checks:|NOT_RUN allowed)' evidence/gate4.log || true; echo; cat evidence/gate4.md; } | tee -a "$GITHUB_STEP_SUMMARY"
+          passes=$(grep -c '^VERDICT: PASS$' evidence/gate4.md || true)
+          if [ "$vrc" -ne 0 ] || [ "$passes" -ne 1 ]; then echo "::error::Gate 4: verdict exit $vrc, $passes PASS line(s), gate exit $rc"; exit 1; fi
+      - name: Containers and volumes left behind
+        if: always()
+        run: |
+          { docker ps -a; docker volume ls; } | tee evidence/leftovers.txt
+      - name: Evidence tools unchanged after the test steps
+        if: always()
+        run: sha256sum --quiet -c "$RUNNER_TEMP/evidence-tools.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: gate4-${{ needs.meta.outputs.sha }}
+          path: evidence/
+          retention-days: 90
+
+  # The evidence record of this run: code SHA, workflow SHA, run ID and attempt, image provenance and digests,
+  # base image digests, and one row per gate with PASS / FAIL / NOT_RUN and the per-test SKIPs listed apart.
+  record:
+    needs: [meta, selftest, b19-live, race-sandbox, race-server-plan, race-server, mutations, gate4]
+    if: always() && needs.meta.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Evidence tools from the workflow's own commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .evidence-tools
+          persist-credentials: false
+          sparse-checkout: scripts/release-evidence
+      - name: Fingerprint the evidence tools
+        run: |
+          set -euo pipefail
+          find .evidence-tools -type f -not -path '*/.git/*' -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/evidence-tools.sha256"
+          wc -l < "$RUNNER_TEMP/evidence-tools.sha256"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          pattern: "*-${{ needs.meta.outputs.sha }}"
+      - name: Write the evidence record
+        env:
+          SHA: ${{ needs.meta.outputs.sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          mkdir -p record
+          rc=0
+          python3 -I "$EVIDENCE_TOOLS/gotest.py" record --dir artifacts --code-sha "$SHA" --workflow-sha "$WORKFLOW_SHA" \
+            --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --needs "$NEEDS" > record/evidence-record.md || rc=$?
+          tee -a "$GITHUB_STEP_SUMMARY" < record/evidence-record.md
+          exit $rc
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: evidence-record-${{ needs.meta.outputs.sha }}
+          path: record/
+          retention-days: 90

@@ -465,3 +465,50 @@ func TestConfigureSkillSnapshotUnwritableLoadsNothing(t *testing.T) {
 		t.Fatal("ConfigureSkillSnapshot without a data directory must fail")
 	}
 }
+
+// Issue 625: a snapshot root created here gets the documented mode whatever the umask is,
+// and an existing root keeps the mode the operator gave it.
+func TestConfigureSkillSnapshotModeIgnoresTheUmask(t *testing.T) {
+	_, _ = useTempSnapshotRoot(t)
+	oldE, oldI := skillsEuid, skillImageRoot
+	t.Cleanup(func() { skillsEuid, skillImageRoot = oldE, oldI })
+	old := syscall.Umask(0o077)
+	t.Cleanup(func() { syscall.Umask(old) })
+
+	skillsEuid = func() int { return 0 }
+	skillImageRoot = filepath.Join(t.TempDir(), "skills")
+	if err := ConfigureSkillSnapshot(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if got := mode(t, skillImageRoot); got != 0o755 {
+		t.Fatalf("image root mode %o under umask 077, want 0755", got)
+	}
+
+	existing := filepath.Join(t.TempDir(), "existing")
+	if err := os.Mkdir(existing, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(existing, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	skillImageRoot = existing
+	if err := ConfigureSkillSnapshot(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if got := mode(t, existing); got != 0o711 {
+		t.Fatalf("an existing root's mode was changed to %o", got)
+	}
+
+	// A root that already exists as a link is not chmodded through the link.
+	link := filepath.Join(t.TempDir(), "linked")
+	if err := os.Symlink(existing, link); err != nil {
+		t.Fatal(err)
+	}
+	skillImageRoot = link
+	if err := ConfigureSkillSnapshot(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if got := mode(t, existing); got != 0o711 {
+		t.Fatalf("the link target's mode was changed to %o", got)
+	}
+}

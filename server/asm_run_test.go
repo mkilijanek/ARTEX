@@ -809,8 +809,11 @@ func (f *asmFixture) driveEmit(fn func(ctx context.Context, c *db.Conversation, 
 
 // shortWindow puts the fixture's clock d before the end of the schedule's window, so a run started now has d left.
 func (f *asmFixture) shortWindow(d time.Duration) {
-	f.clock.set(time.Date(2026, 12, 8, 5, 0, 0, 0, time.UTC).Add(-d))
+	f.clock.set(asmTestWindowEnd.Add(-d))
 }
+
+// asmTestWindowEnd is the end of the window of the fixture's schedule on the day the fixture's clock is set to.
+var asmTestWindowEnd = time.Date(2026, 12, 8, 5, 0, 0, 0, time.UTC)
 
 func (f *asmFixture) ledgerFor(ctx context.Context, c *db.Conversation) *asmLedger {
 	run, err := f.s.m.pg.ASMRunForConversation(context.WithoutCancel(ctx), c.ID)
@@ -1044,10 +1047,52 @@ type asmHoldDial struct {
 	entered chan struct{}
 	release chan struct{}
 	once    sync.Once
+	freed   sync.Once
+	// missed is closed, with why set, when the held scan returned without reaching the dial (#740): nothing would
+	// ever close entered then.
+	missed  chan struct{}
+	why     string
+	started time.Time
 }
 
+// asmHeldWait bounds every wait of the held-scan harness for the dial (#740). It is far above the time the scan needs
+// to reach the dial; a wait that runs out fails the test with what the scan did instead of hanging the package.
+const asmHeldWait = 30 * time.Second
+
 func newASMHoldDial() *asmHoldDial {
-	return &asmHoldDial{entered: make(chan struct{}), release: make(chan struct{})}
+	return &asmHoldDial{entered: make(chan struct{}), release: make(chan struct{}), missed: make(chan struct{}), started: time.Now()}
+}
+
+// free releases the held dial; it may be called more than once (the test, then its cleanup).
+func (h *asmHoldDial) free() { h.freed.Do(func() { close(h.release) }) }
+
+// miss records that the held scan returned without reaching the dial, with its result.
+func (h *asmHoldDial) miss(why string) {
+	h.why = why
+	close(h.missed)
+}
+
+// waitEntered waits, at most asmHeldWait, until the held scan is in the dial. It reports why not: the scan returned
+// first (with its result), or the wait ran out. It never blocks for longer than asmHeldWait.
+func (h *asmHoldDial) waitEntered(ctx context.Context) error {
+	t := time.NewTimer(asmHeldWait)
+	defer t.Stop()
+	select {
+	case <-h.entered:
+		return nil
+	case <-h.missed:
+		return fmt.Errorf("the held scan returned %v after its start without reaching the dial: %s", time.Since(h.started).Round(time.Millisecond), h.why)
+	case <-t.C:
+		return fmt.Errorf("the held scan did not reach the dial within %v (ctx err %v)", asmHeldWait, ctx.Err())
+	}
+}
+
+// mustEnter is waitEntered for the test goroutine: it fails the test instead of returning the reason.
+func (h *asmHoldDial) mustEnter(t *testing.T) {
+	t.Helper()
+	if err := h.waitEntered(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (h *asmHoldDial) dial(context.Context, string, string) (net.Conn, error) {
@@ -1056,9 +1101,17 @@ func (h *asmHoldDial) dial(context.Context, string, string) (net.Conn, error) {
 	return nil, errors.New("connection refused")
 }
 
-// asmHeldScan drives a run whose one scan is in a dial that ignores cancellation when the deadline passes; the driver
-// returns at the deadline, as the harness does, and the scan goes on in its own goroutine.
+// asmHeldScan drives a run whose one scan is in a dial that ignores cancellation when the window ends; the driver
+// returns at the window's end, as the harness does, and the scan goes on in its own goroutine.
+//
+// The run's window is generous (asmSettleTestWindow of real time) and the driver ends it itself once the scan is in the
+// dial (#740): the run's clock is moved to the window's end and the run's context is cancelled with the cause the
+// deadline would give (DeadlineExceeded), as in TestASMSettleAfterModelFinished (#445). With a window of a few seconds
+// of real time, a loaded host could spend it before the scan reached the dial: the scan was then cut before it
+// started, nothing closed h.entered and the driver waited for it forever. Every wait for the dial is bounded
+// (asmHeldWait) and fails with what the scan did instead.
 func asmHeldScan(t *testing.T, f *asmFixture, h *asmHoldDial, done *sync.WaitGroup) {
+	t.Cleanup(h.free) // a test that fails before it releases the dial leaves no scan blocked in it
 	f.s.asmRT().dial = h.dial
 	f.s.asmRT().connectTimeout = time.Minute
 	scan := `{"host":"www.asm-t.example"}`
@@ -1071,9 +1124,23 @@ func asmHeldScan(t *testing.T, f *asmFixture, h *asmHoldDial, done *sync.WaitGro
 		go func() {
 			defer done.Done()
 			text, isErr := f.toolID(ctx, "toolu_scan", "asm_port_scan", scan)
+			select {
+			case <-h.entered:
+			default: // the scan never reached the dial: say why, so no wait of the harness is left without an end
+				h.miss(fmt.Sprintf("isErr=%v ctx=%v cause=%v result=%s", isErr, ctx.Err(), context.Cause(ctx), text))
+			}
 			emit(asmToolResult("toolu_scan", "asm_port_scan", isErr, text))
 		}()
-		<-h.entered
+		if err := h.waitEntered(ctx); err != nil {
+			return err // the run ends; the test fails on the same reason (mustEnter)
+		}
+		// The window ends now, with the scan in the dial: on the run's clock, and as the deadline of the run's context.
+		f.clock.set(asmTestWindowEnd)
+		acct := asmTokensFrom(ctx)
+		if acct == nil || acct.cancel == nil {
+			return errors.New("the run's context has no cancel")
+		}
+		acct.cancel(context.DeadlineExceeded)
 		<-ctx.Done()
 		return ctx.Err()
 	})
@@ -1084,8 +1151,9 @@ func asmHeldScan(t *testing.T, f *asmFixture, h *asmHoldDial, done *sync.WaitGro
 func TestASMFinalizeWaitsForInflightCalls(t *testing.T) {
 	t.Run("waits for the call", func(t *testing.T) {
 		f := newRunFixture(t, nil)
-		f.shortWindow(2 * time.Second)
-		f.modelOnly() // the subject is the model's call in flight (the pipeline's: TestASMPipelineFinalizeBoundsAHeldScan)
+		f.shortWindow(asmSettleTestWindow) // asmHeldScan ends the window once the scan is in the dial (#740)
+		// The subject is the model's call in flight (the pipeline's: TestASMPipelineFinalizeBoundsAHeldScan).
+		f.modelOnly()
 		f.s.asmRT().settleGrace = 20 * time.Second
 		h := newASMHoldDial()
 		var scans sync.WaitGroup
@@ -1094,7 +1162,7 @@ func TestASMFinalizeWaitsForInflightCalls(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		<-h.entered
+		h.mustEnter(t)
 		// Release the dial once the run's end is settling, that is, waiting for the scan.
 		if !asmWaitFor(10*time.Second, func() bool {
 			led := f.s.asmRT().ledgerOf(run.ID)
@@ -1106,7 +1174,7 @@ func TestASMFinalizeWaitsForInflightCalls(t *testing.T) {
 		}) {
 			t.Fatal("the run's end did not start settling")
 		}
-		close(h.release)
+		h.free()
 		run = f.runDone(run)
 		scans.Wait()
 		stored, err := f.s.m.pg.GetASMRunArtifact(context.Background(), run.ID, "actions.log")
@@ -1189,13 +1257,15 @@ func TestASMFinalizeWaitsForInflightCalls(t *testing.T) {
 func TestASMLateCallAfterDropBuf(t *testing.T) {
 	logs := asmCaptureLog(t)
 	f := newRunFixture(t, nil)
-	f.shortWindow(2 * time.Second)
+	// asmHeldScan ends the window once the scan is in the dial (#740).
+	f.shortWindow(asmSettleTestWindow)
 	f.modelOnly() // the subject is the model's own call at the window's end
 	f.s.asmRT().settleGrace = 200 * time.Millisecond
 	h := newASMHoldDial()
 	var scans sync.WaitGroup
 	asmHeldScan(t, f, h, &scans)
 	run := f.mustRun(ASMRunRequest{})
+	h.mustEnter(t) // else the run below did not hold a scan at its end, and the test would prove nothing
 	if run.Status != db.ASMRunPartial {
 		t.Fatalf("run %s %s", run.Status, run.StopReason)
 	}
@@ -1214,7 +1284,7 @@ func TestASMLateCallAfterDropBuf(t *testing.T) {
 	if f.s.asmRT().ledgerOf(run.ID) == nil || !f.s.asmRT().ledgerOf(run.ID).dropped.Load() {
 		t.Fatal("the run's ledger was not closed when its buffer was dropped")
 	}
-	close(h.release) // the scan returns after the run's end
+	h.free() // the scan returns after the run's end
 	scans.Wait()
 	log1, sum1, c1 := read()
 	if log1 != log0 || sum1 != sum0 || string(c1) != string(c0) {

@@ -1,0 +1,19 @@
+# run: ^TestExecMovesToANewWorkerWhenASiblingRemovedItsWorker$ ./sandbox
+# expect: FAIL
+diff --git a/sandbox/docker.go b/sandbox/docker.go
+index 2231d004..ac2b9bd1 100644
+--- a/sandbox/docker.go
++++ b/sandbox/docker.go
+@@ -656,11 +656,7 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
+ 	stops := tc.stops
+ 	b.mu.Unlock()
+ 	// Both attempts use this admission, so the second one cannot bring back a deleted or stopped task.
+-	resp, err := b.execOnce(ctx, tc, stops, req)
+-	if errors.Is(err, errWorkerRemoved) {
+-		return b.execOnce(ctx, tc, stops, req)
+-	}
+-	return resp, err
++	return b.execOnce(ctx, tc, stops, req)
+ }
+ 
+ func (b *DockerBackend) execOnce(ctx context.Context, tc *taskContainers, stops int, req ExecRequest) (ExecResponse, error) {

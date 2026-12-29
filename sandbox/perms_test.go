@@ -69,6 +69,13 @@ func newPermTree(t *testing.T) permTree {
 	if err := os.WriteFile(p.outsideFile, []byte("s"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// Explicit modes, independent of the umask (issue 625): the tests assert these are unchanged.
+	if err := os.Chmod(p.outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p.outsideFile, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	p.in = PermsInput{Layout: p.l, AppDir: p.app, KeyDir: p.app, DataDir: p.data, Drop: true}
 	return p
 }

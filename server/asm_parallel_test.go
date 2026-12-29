@@ -100,6 +100,20 @@ type asmParDial struct {
 	maxSlot     int
 	times       map[string][]time.Time
 	all         []time.Time
+	// round, when set (gate), holds every dial until the test releases the round (rounds): the dials end in rounds the
+	// test controls, not after hold, so what runs at once does not depend on the host's load (#732).
+	round    *asmParRound
+	released map[string]int // per checked IP, the dials that ended because their round was released
+}
+
+// asmParRound is one round of a gated asmParDial: the dials waiting in it, per checked IP, until release is closed.
+type asmParRound struct {
+	release chan struct{}
+	ips     map[string]int
+}
+
+func newASMParRound() *asmParRound {
+	return &asmParRound{release: make(chan struct{}), ips: map[string]int{}}
 }
 
 func newASMParDialer(hold time.Duration, clock *asmFakeClock, slot func() int) *asmParDial {
@@ -121,6 +135,10 @@ func (d *asmParDial) dial(ctx context.Context, network, addr string) (net.Conn, 
 	}
 	d.times[ip] = append(d.times[ip], now)
 	d.all = append(d.all, now)
+	r := d.round
+	if r != nil {
+		r.ips[ip]++
+	}
 	d.mu.Unlock()
 	defer func() {
 		d.mu.Lock()
@@ -129,12 +147,96 @@ func (d *asmParDial) dial(ctx context.Context, network, addr string) (net.Conn, 
 		}
 		d.mu.Unlock()
 	}()
+	if r != nil {
+		select {
+		case <-r.release:
+			d.mu.Lock()
+			d.released[ip]++
+			d.mu.Unlock()
+		case <-ctx.Done():
+			d.mu.Lock()
+			if r.ips[ip]--; r.ips[ip] == 0 {
+				delete(r.ips, ip)
+			}
+			d.mu.Unlock()
+			return nil, &net.OpError{Op: "dial", Net: network, Err: ctx.Err()}
+		}
+		return nil, &net.OpError{Op: "dial", Net: network, Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
+	}
 	select {
 	case <-time.After(d.hold):
 	case <-ctx.Done():
 		return nil, &net.OpError{Op: "dial", Net: network, Err: ctx.Err()}
 	}
 	return nil, &net.OpError{Op: "dial", Net: network, Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
+}
+
+// gate makes every later dial wait in a round until rounds releases it.
+func (d *asmParDial) gate() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.round, d.released = newASMParRound(), map[string]int{}
+}
+
+// ungate releases the dials waiting now and lets every later dial run on its hold. It may be called more than once.
+func (d *asmParDial) ungate() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.round != nil {
+		close(d.round.release)
+		d.round = nil
+	}
+}
+
+// asmParRoundWait bounds the wait for one round of a gated dialer. A round needs only the scans to reach their next
+// dial, which takes milliseconds; a round that does not fill in this time is the failure it reports, not load.
+const asmParRoundWait = 30 * time.Second
+
+// rounds drives a gated dialer until every address of ips has had ports dials released, then ungates it. Each round
+// is released only when the dials waiting in it come from min(parallel, unfinished) distinct addresses, unfinished
+// being the addresses with fewer than ports dials released: whenever hosts are left to scan, as many of them as the
+// scan slot allows have a dial in flight at once, from the first round to the last. A scan that runs serially, or
+// that runs in parallel only for a while, leaves a round short of addresses: rounds then fails after asmParRoundWait
+// with the round, the addresses waiting in it and the dials released so far. It returns the rounds released.
+func (d *asmParDial) rounds(ips []string, ports, parallel int) (int, error) {
+	defer d.ungate()
+	n := 0
+	for {
+		end := time.Now().Add(asmParRoundWait)
+		for {
+			d.mu.Lock()
+			if d.round == nil {
+				d.mu.Unlock()
+				return n, errors.New("the dialer was ungated before every scan ended")
+			}
+			unfinished := 0
+			for _, ip := range ips {
+				if d.released[ip] < ports {
+					unfinished++
+				}
+			}
+			if unfinished == 0 {
+				d.mu.Unlock()
+				return n, nil
+			}
+			want, waiting := min(parallel, unfinished), maps.Clone(d.round.ips)
+			if len(waiting) >= want {
+				old := d.round
+				d.round = newASMParRound()
+				close(old.release)
+				d.mu.Unlock()
+				n++
+				break
+			}
+			released := maps.Clone(d.released)
+			d.mu.Unlock()
+			if time.Now().After(end) {
+				return n, fmt.Errorf("round %d: the dials waiting at once came from %d distinct addresses %v, want %d (%d of %d hosts have not had their %d ports dialled; dials released per address: %v)",
+					n+1, len(waiting), waiting, want, unfinished, len(ips), ports, released)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
 }
 
 func (d *asmParDial) stats() (maxDistinct, maxSlot int, maxPerIP map[string]int) {
@@ -224,9 +326,15 @@ const asmParLimits = `{"user_agent":"` + asmActiveUA + `","top_ports":8,"max_con
 
 const asmParHold = 300 * time.Millisecond
 
-// AC2: six scans of six hosts started at once run in parallel: at some instant all six checked addresses have a dial in
-// flight, no more than the cap hold a scan slot, and the batch takes less than twice one scan. With a cap below six
-// (rps_global 6 / rps_per_host 2 = 3) exactly the cap scan at once.
+// AC2: six scans of six hosts started at once run in parallel: no more than the cap hold a scan slot, and as long as
+// hosts are left to scan, min(cap, hosts left) of them have a dial in flight at once, from the first dial to the last.
+// With a cap below six (rps_global 6 / rps_per_host 2 = 3) exactly the cap scan at once, so the six scans run in two
+// waves of three.
+//
+// The dials of the six scans are released in rounds by the test (asmParDial.rounds), not after a wall-clock hold
+// compared with the wall time of one scan alone (#732): that ratio of two timings taken at different moments failed on
+// loaded runners (3.10 against 3.0) although the scans ran in parallel. A round counts the scans with a dial in it,
+// which load cannot change; scans that run serially, or in parallel only for a while, leave a round short and fail.
 func TestASMPortScanRunsInParallelAcrossHosts(t *testing.T) {
 	for _, c := range []struct {
 		name   string
@@ -242,16 +350,34 @@ func TestASMPortScanRunsInParallelAcrossHosts(t *testing.T) {
 			if got := ctx["limits"].(map[string]any)["parallel_scans"]; got != float64(c.cap) {
 				t.Fatalf("parallel_scans %v, want %d", got, c.cap)
 			}
-			// One scan alone (h7) is the baseline of the wall time.
-			one, _ := a.scanAll(asmParHost(7))
+			// One scan alone (h7), on the hold: a scan that runs by itself.
+			a.scanAll(asmParHost(7))
 			d.mu.Lock()
 			d.maxDistinct, d.maxSlot = 0, 0
 			d.mu.Unlock()
-			hosts := make([]string, 6)
+			hosts, ips := make([]string, 6), make([]string, 6)
 			for i := range hosts {
-				hosts[i] = asmParHost(i + 1)
+				hosts[i], ips[i] = asmParHost(i+1), fmt.Sprintf("203.0.113.%d", 11+i)
 			}
-			six, outs := a.scanAll(hosts...)
+			// The rounds, not the connect timeout, end a dial: a dial may wait for the other scans' next dial.
+			a.s.asmRT().connectTimeout = 2 * asmParRoundWait
+			d.gate()
+			t.Cleanup(d.ungate)
+			type roundsResult struct {
+				n   int
+				err error
+			}
+			done := make(chan roundsResult, 1)
+			go func() {
+				n, err := d.rounds(ips, 8, c.cap)
+				done <- roundsResult{n, err}
+			}()
+			_, outs := a.scanAll(hosts...)
+			if r := <-done; r.err != nil {
+				t.Fatalf("the six scans did not run in parallel: %v", r.err)
+			} else {
+				t.Logf("six scans: %d rounds of dials", r.n)
+			}
 			distinct, slot, perIP := d.stats()
 			want := min(6, c.cap)
 			if distinct < want || distinct > c.cap {
@@ -269,14 +395,6 @@ func TestASMPortScanRunsInParallelAcrossHosts(t *testing.T) {
 				if o["scanned"] != float64(8) || o["host"] != hosts[i] {
 					t.Fatalf("scan %d: %v", i, o)
 				}
-			}
-			// Six scans in rounds of the cap: ceil(6/cap) rounds of one scan, below twice one scan for cap >= 6.
-			rounds := (6 + c.cap - 1) / c.cap
-			if limit := time.Duration(rounds+1) * one; six >= limit {
-				t.Fatalf("six scans took %s, one took %s: want below %s", six, one, limit)
-			}
-			if c.cap >= 6 && six >= 2*one {
-				t.Fatalf("six parallel scans took %s, one took %s: want below twice one scan", six, one)
 			}
 			cnt := a.counters()
 			if cnt["active_probes"] != 7 || cnt["tool_calls"] != 7+7+1 || cnt["interrupted"] != 0 { // 7 records, 7 scans, get_context

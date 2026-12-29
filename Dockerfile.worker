@@ -1,6 +1,6 @@
 # ARTEX isolated per-task worker image (CONTRACT.md §4).
 # Runs as uid/gid 30002, read-only rootfs, cap_drop ALL, no-new-privileges,
-# mounted ONLY with /app/data/tasks/<id>:/workspace:rw and connected ONLY to
+# mounted ONLY with /app/data/tasks/<id> (rw, at /workspace and at the same path as in the panel) and connected ONLY to
 # the per-task internal network artex-task-<id>.
 FROM --platform=$BUILDPLATFORM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS wrap-build
 WORKDIR /src
@@ -11,17 +11,28 @@ ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/artex-exec-wrap ./cmd/artex-exec-wrap
 
 FROM debian:bookworm-slim
+# No OpenSSH client (#748): openssh-client carries CVE-2026-60002 (client-side, no bookworm fix) and no shipped
+# workflow uses SSH; git in the worker uses HTTPS remotes (curl still links libssh2 for sftp:// and scp://).
+# git only Recommends ssh-client, so --no-install-recommends keeps it out, and the checks below fail the build
+# if any package brings it or one of its binaries back.
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
       bash ca-certificates curl dnsutils git iputils-ping jq netcat-openbsd \
-      nmap openssh-client perl python3 procps; \
+      nmap perl python3 procps; \
     rm -rf /var/lib/apt/lists/*; \
+    if dpkg -s openssh-client >/dev/null 2>&1; then echo "openssh-client is installed (#748)" >&2; exit 1; fi; \
+    for b in ssh scp sftp ssh-keyscan; do if command -v "$b"; then echo "$b is present (#748)" >&2; exit 1; fi; done; \
     groupadd -g 30002 exec; \
     useradd -u 30002 -g 30002 -d /home/exec -m -s /bin/bash exec; \
     mkdir -p /workspace /home/exec; \
     chown -R 30002:30002 /workspace /home/exec; \
-    find / -xdev -perm /6000 -type f -exec chmod a-s {} +
+    find / -xdev -perm /6000 -type f -exec chmod a-s {} +; \
+    # No file capabilities either (issue 575). ping ships with cap_net_raw+ep; under cap-drop ALL the
+    # bounding set is empty, so execve of such a file fails with EPERM and ping was unusable. Without
+    # the capability ping uses ICMP datagram sockets, as it does in the panel image.
+    python3 -c 'import os; [os.removexattr(p, "security.capability") for p in ("/usr/bin/ping",) if "security.capability" in os.listxattr(p)]'; \
+    python3 -c 'import os, sys; bad = [os.path.join(d, f) for t in ("/usr", "/opt") for d, _, fs in os.walk(t) for f in fs if not os.path.islink(os.path.join(d, f)) and "security.capability" in os.listxattr(os.path.join(d, f))]; sys.exit("file capabilities left: %s" % bad if bad else 0)'
 
 COPY --from=wrap-build /out/artex-exec-wrap /usr/local/bin/artex-exec-wrap
 RUN chmod 0755 /usr/local/bin/artex-exec-wrap

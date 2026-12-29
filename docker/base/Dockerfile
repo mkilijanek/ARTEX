@@ -162,6 +162,46 @@ ARG BBOT_VERSION=3.0.2
 ARG GOWITNESS_VERSION=3.2.2
 ARG GOWITNESS_SHA256_AMD64=063ac21063ec96992a9bd7216bf05b3e96afa01a05e1a908490a2b42f573a12a
 ARG GOWITNESS_SHA256_ARM64=207f4abd2e6129f601346e44a3768e0549dd39a4498ee8602b1774b1a100c477
+# community.general (with its dependency community.library_inventory_filtering_v1): bbot's installer runs
+# `ansible-galaxy collection install community.general` without a version, which fetches whatever Galaxy
+# serves at build time and fails the build while galaxy.ansible.com is down. The collections are seeded
+# from the ansible wheel on PyPI instead: the wheel is pinned by its sha256 (ansible 15.1.0 ships
+# community.general 14.1.0 and community.library_inventory_filtering_v1 1.1.5, the versions Galaxy served
+# to the last successful build), and each MANIFEST.json is checked against the sha256 of the one
+# installed from Galaxy. MANIFEST.json holds the sha256 of FILES.json, which holds the sha256 of every
+# file; the wheel leaves out the collections' tests, docs and CI files, so `ansible-galaxy collection
+# verify` reports those as missing. ansible-galaxy then finds the collection installed and does not
+# contact Galaxy. Only the two collection trees are taken from the wheel; it is never pip-installed
+# (it needs Python 3.13 and a newer ansible-core than the bbot venv has).
+#  - Verification chain: wheel sha256 (pip --require-hashes) -> pinned MANIFEST.json sha256 -> the
+#    FILES.json sha256 recorded in MANIFEST.json -> every extracted file against its FILES.json sha256.
+#    The build fails when a file is not in FILES.json or differs from it, when a FILES.json file outside
+#    the omitted set below is missing, when anything in the trees is a symlink (file or directory), or
+#    when the number of files is not ANSIBLE_COLLECTION_FILES (876 = 852 + 20 listed files + the two
+#    MANIFEST.json and FILES.json). The check runs again after bbot's installer. Archive entries with an
+#    absolute path, a `..` component or a symlink type fail the build before anything is written.
+#  - Omitted from the wheel compared with the Galaxy tarball (FILES.json still lists them, so they are
+#    the only files `collection verify` reports): community.general: tests/ (2454 files), docs/ (41),
+#    .github/ (17), .azure-pipelines/ (12), .devcontainer/ (4), .ansible-lint, .editorconfig,
+#    .git-blame-ignore-revs, .gitignore, .mypy.ini, .pre-commit-config.yaml, .yamllint (2535 of 3387);
+#    community.library_inventory_filtering_v1: tests/ (35), docs/ (4), .github/ (4), .yamllint,
+#    .yamllint-docs, .git-blame-ignore-revs (46 of 66). plugins/, meta/ and the licences are present; the
+#    Galaxy tarball's LICENSES/GPL-3.0-or-later.txt symlink is a regular file with the same sha256.
+#  - There is no Galaxy fallback: if the wheel or a hash does not match, the build fails. Do not go back to
+#    an unpinned `ansible-galaxy collection install` or a floating version when Galaxy is available again.
+#  - Bump recipe (change the five ARGs together, in both Dockerfiles): pick an ansible release whose
+#    ansible-build-data <major>/ansible-<ver>.deps lists the wanted collection versions; take the wheel
+#    sha256 from https://pypi.org/pypi/ansible/<ver>/json (the py3-none-any wheel) and check its provenance
+#    (https://pypi.org/integrity/ansible/<ver>/ansible-<ver>-py3-none-any.whl/provenance: publisher
+#    GitHub ansible-community/ansible-build-data, workflow ansible-release.yml); then for each collection
+#    `unzip -p ansible-<ver>-py3-none-any.whl ansible_collections/community/<name>/MANIFEST.json | sha256sum`.
+#    ANSIBLE_COLLECTION_FILES is the count the check prints after a build with the new pins (it must equal
+#    the FILES.json entries outside the omitted set plus 4).
+ARG ANSIBLE_WHEEL_VERSION=15.1.0
+ARG ANSIBLE_WHEEL_SHA256=41746068bc0a87f9d574af37a2ad0666731e173ba6c92757643979db59c0f4d9
+ARG COMMUNITY_GENERAL_MANIFEST_SHA256=2f36138955c924f30ab6aa643721c5104f3e795672de621953f9693860ec0014
+ARG COMMUNITY_LIF_MANIFEST_SHA256=54250b53c47a747513146ea8c2b01260d0c69d6ded09b27929fb7c1a6e624168
+ARG ANSIBLE_COLLECTION_FILES=876
 # bbot keeps its dependencies under $HOME/.bbot, so the install runs with HOME=/opt/bbot-home:
 # a shared, root-owned tree that the tool user can read (chmod in the same RUN, so no layer
 # copies the files again). The tool home gets a link per tool (bbot needs the directories
@@ -201,10 +241,24 @@ RUN --mount=type=bind,source=check-tools.sh,target=/mnt/check-tools.sh \
     python -m venv /opt/bbot; \
     /opt/bbot/bin/pip install --no-cache-dir "bbot==${BBOT_VERSION}"; \
     ln -s /opt/bbot/bin/bbot /usr/local/bin/bbot; \
+    # Seed the pinned community collections (see the ARGs above) so bbot's installer does not need Galaxy.
+    aw="$(mktemp -d)"; ac=/opt/bbot-home/.ansible/collections; \
+    printf 'ansible==%s --hash=sha256:%s\n' "${ANSIBLE_WHEEL_VERSION}" "${ANSIBLE_WHEEL_SHA256}" >"$aw/req.txt"; \
+    /opt/bbot/bin/pip download --no-cache-dir --no-deps --only-binary=:all: --python-version 3.13 --require-hashes -r "$aw/req.txt" -d "$aw"; \
+    mkdir -p "$ac"; \
+    /opt/bbot/bin/python -I -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); p = ("ansible_collections/community/general/", "ansible_collections/community/library_inventory_filtering_v1/"); m = [i for i in z.infolist() if i.filename.startswith(p)]; bad = [i.filename for i in m if i.filename.startswith("/") or ".." in i.filename.split("/") or (i.external_attr >> 16) & 0o170000 == 0o120000]; sys.exit("unsafe or missing wheel entries: %r" % bad) if bad or not m else [z.extract(i, sys.argv[2]) for i in m]' "$aw/ansible-${ANSIBLE_WHEEL_VERSION}-py3-none-any.whl" "$ac"; \
+    rm -rf "$aw"; \
+    printf '%s  %s\n' "${COMMUNITY_GENERAL_MANIFEST_SHA256}" "$ac/ansible_collections/community/general/MANIFEST.json" "${COMMUNITY_LIF_MANIFEST_SHA256}" "$ac/ansible_collections/community/library_inventory_filtering_v1/MANIFEST.json" >/tmp/ansible-collections.sha256; \
+    sha256sum -c /tmp/ansible-collections.sha256; \
+    acchk='import sys, os, json, hashlib; h = lambda f: hashlib.sha256(open(f, "rb").read()).hexdigest(); om = lambda n: n.startswith(("tests/", "docs/", ".github/", ".azure-pipelines/", ".devcontainer/")) or ("/" not in n and n.startswith(".")); wk = lambda c: [(os.path.relpath(os.path.join(r, x), c), os.path.islink(os.path.join(r, x)), x in fs) for r, ds, fs in os.walk(c) for x in ds + fs]; fl = lambda c: {e["name"]: e["chksum_sha256"] for e in json.load(open(os.path.join(c, "FILES.json")))["files"] if e["ftype"] == "file"}; mf = lambda c: json.load(open(os.path.join(c, "MANIFEST.json")))["file_manifest_file"]["chksum_sha256"]; rf = lambda w: [n for n, l, f in w if f and not l]; bad = lambda c, w, m: ["symlink: " + n for n, l, f in w if l] + ([] if h(os.path.join(c, "FILES.json")) == mf(c) else ["FILES.json"]) + ["missing: " + n for n in sorted(set(k for k in m if not om(k)) - set(rf(w)))] + ["unlisted or changed: " + n for n in rf(w) if n not in ("MANIFEST.json", "FILES.json") and m.get(n) != h(os.path.join(c, n))]; e = [(c, x) for c in sys.argv[2:] for x in bad(c, wk(c), fl(c))]; n = sum(len(rf(wk(c))) for c in sys.argv[2:]); sys.exit("collection files do not match FILES.json: %r (%d files, %s expected)" % (e[:20], n, sys.argv[1])) if e or n != int(sys.argv[1]) else print("collections: %d files match FILES.json, none missing" % n)'; \
+    /opt/bbot/bin/python -I -c "$acchk" "${ANSIBLE_COLLECTION_FILES}" "$ac/ansible_collections/community/general" "$ac/ansible_collections/community/library_inventory_filtering_v1"; \
     # Under --install-all-deps the module defaults apply: the gowitness pin below does not change what is
     # installed (the replacement after this step does); the pin only keeps the later dry runs consistent.
     bbot -y --install-all-deps -c modules.gowitness.version=${GOWITNESS_VERSION} -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0; \
     bbot --version >/dev/null; \
+    # bbot's installer found the seeded collections and left them as they were.
+    sha256sum -c /tmp/ansible-collections.sha256; rm -f /tmp/ansible-collections.sha256; \
+    /opt/bbot/bin/python -I -c "$acchk" "${ANSIBLE_COLLECTION_FILES}" "$ac/ansible_collections/community/general" "$ac/ansible_collections/community/library_inventory_filtering_v1"; \
     # Replace the gowitness binary bbot installed (same path, mode and owner: get_url wrote it 0755 root).
     case "$TARGETARCH" in amd64) gw_sha="$GOWITNESS_SHA256_AMD64";; arm64) gw_sha="$GOWITNESS_SHA256_ARM64";; *) echo "unsupported TARGETARCH $TARGETARCH" >&2; exit 1;; esac; \
     [ -f "$bh/tools/gowitness" ]; \
@@ -216,6 +270,15 @@ RUN --mount=type=bind,source=check-tools.sh,target=/mnt/check-tools.sh \
     # preset or skill enables it, and its binary carries Critical/High findings from an old Go toolchain (#212).
     # Remove the binary: a scan that enables the module fails loudly instead of running a vulnerable tool.
     rm -rf /opt/bbot-home/.bbot/tools/trajan; [ ! -e /opt/bbot-home/.bbot/tools/trajan ]; \
+    # fingerprintx (service fingerprinting) is installed the same way; its binary is built with Go 1.19.5 and carries
+    # Critical findings in the Go standard library (#553). Removing the binary alone is not enough: with --no-deps a
+    # scan still loads the module without an error, and without --no-deps bbot downloads the binary again. So the
+    # module goes too: `-m fingerprintx` and the tech-detect preset then stop with `Could not find scan module` before
+    # the scan starts. Service detection is nmap -sV (the bbot-recon skill says so).
+    bm=/opt/bbot/lib/python3.12/site-packages/bbot/modules; \
+    [ -f "$bm/fingerprintx.py" ]; [ -f /opt/bbot-home/.bbot/tools/fingerprintx ]; \
+    rm -f /opt/bbot-home/.bbot/tools/fingerprintx "$bm/fingerprintx.py" "$bm"/__pycache__/fingerprintx.*.pyc; \
+    [ -z "$(find /opt/bbot /opt/bbot-home -name 'fingerprintx*' ! -path '*/test/*')" ]; \
     [ -L "$bh/tools/chrome-linux" ]; \
     find /opt/ms-playwright -type f -perm /6000 -exec chmod ug-s {} +; \
     mv "$bh"/temp/legba-*/legba "$bh/tools/legba"; \
@@ -270,6 +333,9 @@ RUN --mount=type=bind,source=check-tools.sh,target=/mnt/check-tools.sh \
     bbot -c modules.gowitness.version=${GOWITNESS_VERSION} -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0 --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness >/dev/null 2>&1 || true; \
     bbot -c modules.gowitness.version=${GOWITNESS_VERSION} -c modules.trajan.version=1.0.2 -c modules.retirejs.version=6.1.2 -c modules.retirejs.node_version=24.23.0 --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness --no-color >/tmp/bbot-dry.log 2>&1 || true; \
     ! grep -qE "Installing|ERRR|CRITICAL" /tmp/bbot-dry.log || { cat /tmp/bbot-dry.log; exit 1; }; \
+    bbot --dry-run --no-deps -y -t example.com -m fingerprintx --no-color >/tmp/bbot-fx.log 2>&1 || true; \
+    grep -qF 'Could not find scan module "fingerprintx"' /tmp/bbot-fx.log || { cat /tmp/bbot-fx.log; exit 1; }; \
+    rm -f /tmp/bbot-fx.log; \
     rm -rf "$bh/scans" "$bh/logs"; \
     chmod -R a+rX /opt/bbot-home; \
     mkdir -p "$th/.bbot" "$th/.bbot/tools" "$th/.bbot/lib" "$th/.bbot/cache" "$th/.bbot/cache/depsinstaller"; \
