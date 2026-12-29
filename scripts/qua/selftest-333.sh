@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Self-test of the #333 AC13 evaluation (ac13.py) on synthetic fixtures only (testdata/gen_fixtures.py).
-# No Docker, no database, no network. Prints PASS/FAIL per case; exit 0 only when every case passes.
+# No Docker, no database, no network (collect-333.sh runs against shell-function stubs). Prints PASS/FAIL per case; exit 0 only when every case passes.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 T=$(mktemp -d)
@@ -30,8 +30,8 @@ for d in "$T"/*/; do
 		continue
 	fi
 	# the summary for #333 must carry none of the synthetic environment data: hosts, addresses, paths, the window and
-	# its zone offset, the schedule's cron, run and schedule ids
-	if grep -nE '192\.0\.2\.|example\.test|host=|ip=|Europe|/opt/|qua-333-state|[0-9]\+00:00|T20:00|0 20|424[0-9]|500[0-9]|schedule 7' "$d/summary-333.md" > "$T/$c.leak"; then
+	# its zone offset, the schedule's cron, run and schedule ids (hashes dropped first: their hex can spell an id)
+	if sed -E 's/[0-9a-f]{64}//g' "$d/summary-333.md" | grep -nE '192\.0\.2\.|example\.test|srv-db0|host=|ip=|Europe|/opt/|qua-333-state|[0-9]\+00:00|T20:00|0 20|424[0-9]|500[0-9]|schedule 7' > "$T/$c.leak"; then
 		bad "$c" "summary-333.md leaks: $(head -n1 "$T/$c.leak")"
 		continue
 	fi
@@ -44,6 +44,139 @@ sel=$(python3 -I "$HERE/ac13.py" window-runs "$T/runs.json" --schedule 7 --windo
 if [ "$sel" = 4242,4243 ]; then ok "window-runs lists the window's finished runs"; else bad window-runs "got '$sel', want 4242,4243"; fi
 sel=$(python3 -I "$HERE/ac13.py" window-runs "$T/runs.json" --schedule 7 --window-start 2037-12-30T20:00:00+00:00 --window-end 2037-12-31T02:30:00+00:00)
 if [ -z "$sel" ]; then ok "window-runs: no run in the window lists nothing"; else bad window-runs-none "got '$sel'"; fi
+
+# unmatched runs stay excluded, and the summary says how many of which status
+if grep -q 'match no expected slot (excluded, e.g. an admin run-now): 2 (failed 1, running 1)' "$T/unmatched_failed_and_running/summary-333.md"; then
+	ok "unmatched runs are counted by status"
+else
+	bad unmatched-status "the summary does not count the unmatched runs by status"
+fi
+
+# the preflight's own window lines (not the fixture's copy) satisfy the night-window condition
+cp -r "$T/pass_all" "$T/real-preflight"
+printf '%s\n' '{"enabled":true,"timezone":"UTC","window_start":"20:00","window_end":"02:30","cron":"0 20 * * *","roe_id":"RoE-1","roe_approver":"owner","roe_valid_until":"2038-01-06T23:59:00Z"}' > "$T/sched-real.json"
+{
+	python3 -I "$HERE/preflight_checks.py" schedule-nights "$T/sched-real.json" 2037-12-29,2037-12-30,2037-12-31 |
+		while read -r v m; do [ "$v" = INFO ] || printf '%s  schedule-window: %s\n' "$v" "$m"; done
+	echo "RESULT night 1 preflight: PASS (0 fail, 0 warn). Report: x"
+} > "$T/real-preflight/preflight.txt"
+python3 -I "$HERE/ac13.py" analyze "$T/real-preflight" > /dev/null 2>&1
+got=$(jq -r '"\(.verdict) \(.conditions.night_window.state)"' "$T/real-preflight/ac13.json")
+if [ "$got" = "PASS OK" ]; then ok "night window read from preflight_checks.py output"; else bad real-preflight "got '$got', want PASS OK"; fi
+
+# analyze leaves no earlier summary or result behind when it refuses or crashes
+for mode in refused crashed; do
+	d="$T/stale-$mode"
+	cp -r "$T/pass_all" "$d"
+	echo "stale night: PASS" > "$d/summary-333.md"
+	echo '{"verdict":"STALE"}' > "$d/ac13.json"
+	if [ "$mode" = refused ]; then echo "ARTEX_ASM_FILTERED_PROBE=h1.example.test" > "$d/asm-env.txt"; else echo '[1]' > "$d/meta.json"; fi
+	python3 -I "$HERE/ac13.py" analyze "$d" > /dev/null 2>&1; rc=$?
+	if [ "$rc" != 0 ] && [ ! -e "$d/summary-333.md" ] && ! grep -qs STALE "$d/ac13.json"; then
+		ok "analyze $mode: no stale summary or result"
+	else
+		bad "stale-$mode" "rc=$rc, left: $(cd "$d" && ls summary-333.md ac13.json 2>/dev/null | tr '\n' ' ')"
+	fi
+done
+
+# ---- collect-333.sh against stub docker, curl and unzip (exported shell functions: nothing real is contacted) --------
+C="$T/collector"
+mkdir -p "$C/deploy" "$C/state/baseline"
+cp -r "$T/pass_all" "$C/src"
+printf 'POSTGRES_USER=u\nPOSTGRES_PASSWORD=x\nPOSTGRES_DB=d\n' > "$C/deploy/.env"
+printf 'Authorization: Bearer synthetic\n' > "$C/auth"
+jq '. + {id: 7, scope: {owned_cidrs: ["192.0.2.0/24"]}, prompt: ""}' "$C/src/schedule-settings.json" > "$C/schedule.json"
+jq -cS '.scope' "$C/schedule.json" | sha256sum | cut -c1-64 > "$C/state/baseline/scope.sha256"
+jq -cS 'del(.last_slot) | .scope = "<hashed>" | .prompt = (.prompt | length)' "$C/schedule.json" | sha256sum | cut -c1-64 > "$C/state/baseline/schedule.sha256"
+cp "$C/src/preflight.txt" "$C/state/preflight-night1-20261229T200000Z.txt"
+curl() {
+	local out="" url=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		-o) out=$2; shift 2 ;;
+		--max-time | -H) shift 2 ;;
+		-*) shift ;;
+		*) url=$1; shift ;;
+		esac
+	done
+	case "$url" in
+	*'/runs?limit=500') cat "$C/src/runs.json" ;;
+	*/api/asm/schedules/7) [ "$BROKEN" != 1 ] && cat "$C/schedule.json" ;;
+	*/artifacts.zip) echo partial > "$out"; [ "$BROKEN" = 0 ] ;;
+	*/api/asm/runs/4242) cat "$C/src/runs/4242/run-full.json" ;;
+	*) return 22 ;;
+	esac
+}
+unzip() { # unzip -o -q ZIP -d DIR
+	mkdir -p "$5" && cp "$C/src/runs/4242/artifacts/"* "$5/"
+}
+docker() {
+	[ "$BROKEN" != 1 ] || return 1
+	case "$*" in
+	"compose ps -q artex") echo cid ;;
+	*'{{.Image}}'*) echo img ;;
+	"image inspect"*) cat "$C/src/image-after.txt" ;;
+	*StartedAt*) cat "$C/src/container-started.txt" ;;
+	*Config.Env*) echo ARTEX_ASM_FILTERED_PROBE=1 ;;
+	"compose logs"*--since*) cat "$C/src/server.log" ;;
+	"compose logs"*) cat "$C/src/server-log-earliest.txt" ;;
+	"compose exec"*)
+		local sql
+		sql=$(cat)
+		case "$sql" in
+		*'md5(o.evidence_ref)'*) cat "$C/src/runs/4242/scan-ends.txt" ;;
+		*parallel_scans*) cat "$C/src/runs/4242/context-hints.txt" ;;
+		*ROLLUP*) echo ;;
+		*'SELECT count(*)'*) cat "$C/src/runs/4242/interrupted-total.txt" ;;
+		esac
+		;;
+	*) return 1 ;;
+	esac
+}
+export -f curl unzip docker
+export C
+collect() { # collect BROKEN(0 nothing, 1 docker, schedule, artifacts; 2 artifacts only) WINDOW_START STATE_DIR
+	(cd "$C/deploy" && BROKEN=$1 bash "$HERE/collect-333.sh" --night 1 --schedule 7 --auth "$C/auth" --window-start "$2" \
+		--window-end 2037-12-30T02:30:00+00:00 --state "$3" --out "$C/out" --api http://127.0.0.1:9) > "$C/log" 2>&1 || return
+	# the collector stamps collected_at with the real clock; judge the collection as made after the synthetic night
+	jq '.collected_at = "2037-12-30T06:00:00Z"' "$C/out/meta.json" > "$C/meta.json" && cp "$C/meta.json" "$C/out/meta.json"
+	python3 -I "$HERE/ac13.py" analyze "$C/out" >> "$C/log" 2>&1
+}
+verdict() { jq -r .verdict "$C/out/ac13.json" 2>/dev/null || echo none; }
+DERIVED="server.log server-log-earliest.txt image-after.txt container-started.txt asm-env.txt schedule-settings.json preflight.txt
+runs/4242/artifacts runs/4242/artifacts.zip"
+
+collect 0 2037-12-29T20:00:00+00:00 "$C/state"; rc=$?
+if [ "$rc" = 0 ] && [ "$(verdict)" = PASS ]; then ok "collector: a complete collection"; else bad "collector complete" "rc=$rc verdict=$(verdict): $(tail -n3 "$C/log")"; fi
+
+# a second collection into the same directory with only the artifacts failing: the earlier actions.log must not count
+collect 2 2037-12-29T20:00:00+00:00 "$C/state"; rc=$?
+if [ "$(verdict)" = INCONCLUSIVE ] && [ ! -e "$C/out/runs/4242/artifacts" ] && [ ! -e "$C/out/runs/4242/artifacts.zip" ]; then
+	ok "collector: artifacts that failed to unzip are not taken from the earlier collection"
+else
+	bad "collector stale artifacts" "rc=$rc verdict=$(verdict)"
+fi
+
+# the next one: docker, the schedule and the artifacts fail, no preflight report
+mkdir -p "$C/empty-state"
+collect 0 2037-12-29T20:00:00+00:00 "$C/state"
+collect 1 2037-12-29T20:00:00+00:00 "$C/empty-state"; rc=$?
+left=""
+for f in $DERIVED; do [ ! -e "$C/out/$f" ] || left="$left $f"; done
+if [ -z "$left" ] && [ "$(verdict)" = INCONCLUSIVE ]; then
+	ok "collector: a failed re-collection leaves nothing of the earlier one"
+else
+	bad "collector re-collection" "rc=$rc verdict=$(verdict), left:$left"
+fi
+
+# a window start that date(1) accepts and ac13.py rejects: window-runs fails and so must the collector
+collect 0 "2037-12-29 20:00" "$C/state"; rc=$?
+if [ "$rc" != 0 ] && [ ! -e "$C/out/summary-333.md" ] && [ ! -e "$C/out/ac13.json" ]; then
+	ok "collector: a failing window-runs stops the collection"
+else
+	bad "collector window-runs" "rc=$rc, verdict=$(verdict): $(tail -n3 "$C/log")"
+fi
+unset -f curl unzip docker
 
 # the sanitiser refuses a summary that would carry an address, a domain, a host field or a path
 leak=$(python3 -I - "$HERE" <<'PY'

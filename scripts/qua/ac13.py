@@ -2,9 +2,10 @@
 """AC13 evaluation of one #333 QUA field night (runbook docs/runbooks/qua-333-field-nights.md).
 
 Owner decision 2026-12-29, variant A: one aggregate verdict for ALL runs of the selected schedule within one night
-window. Every cron slot of the schedule inside the window is an expected run; each is matched to the run that started
-within SLOT_MATCH of it. Check 1 and check 4 are judged per run (overlap only within a run, never across runs), check 2
-over the union of the run intervals, check 3 over the whole window.
+window. Every cron slot of the schedule inside the window is an expected run; its run is the one the scheduler started:
+within SLOT_START_MAX of the slot and, where server.log covers the slot, with the scheduler's log line for it. Check 1
+and check 4 are judged per run (overlap only within a run, never across runs), check 2 over the union of the run
+intervals, check 3 over the whole window.
 
 Run with ``python3 -I``. Standard library only. It reads an evidence directory that collect-333.sh filled
 and never touches the network, Docker or the database.
@@ -41,7 +42,12 @@ BASELINE_SCANS, BASELINE_MINUTES, FACTOR = 121, 386, 5
 THRESHOLD_PER_HOUR = FACTOR * BASELINE_SCANS / BASELINE_MINUTES * 60  # 94.04...; runbook and #333 agree
 CODE_SHA = "5f515ca41af5c6020ef0a7cb663b8b66b3e56e95"
 TERMINAL = {"complete", "partial", "failed"}
-SLOT_MATCH = 5 * 60  # a slot's run must start within 5 min of the slot (the scheduler ticks every 5 s, server/scheduler.go:37)
+SKIPPED = ("skipped_overlap", "skipped_window")
+SLOT_MATCH = 5 * 60  # a skipped_* row within 5 min of a slot (and before the next one) belongs to that slot
+SCHEDULER_TICK = 5  # seconds, server/scheduler.go:37
+# A scheduled run's started_at is taken by the tick that sees the slot (server/asm_run.go StartASMRun, before any slow
+# step): a few ticks. A run that started later is not the slot's run (a hand start, a restart catching up).
+SLOT_START_MAX = 6 * SCHEDULER_TICK
 RUNS_LIST_LIMIT = 500  # GET /api/asm/schedules/{id}/runs?limit=500, the most db.ListASMRuns returns (db/asm.go:547)
 SCHEMA = "qua-333-ac13/2"
 
@@ -53,6 +59,7 @@ LINE_RE = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\
 # is not a deadline but keeps the check from passing.
 DEADLINE_RE = re.compile(r"counters: (?:timeout: )?context deadline exceeded|counters: .*context already done: ")
 COUNTERS_ERR_RE = re.compile(r"\[asm\] run=\d+ (?:[a-z ]+ )?counters: \S")
+LOG_CUT_MARKER = "[actions.log is at its size cap; later lines were dropped]"  # server/asm_buf.go:81
 TS_RE = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))")
 
 
@@ -144,9 +151,23 @@ def cron_slots(expr, tz, start, end):
     return out
 
 
+def log_gap(text):
+    """Why the actions.log of an executed run is not complete evidence, or None. The server writes one line per call,
+    "<time> tool=<name> <outcome> ...", and LOG_CUT_MARKER as the last line when it drops the rest."""
+    if text is None:
+        return "actions.log is missing"
+    rows = [r for r in text.split("\n") if r.strip()]
+    if not rows:
+        return "actions.log is empty"
+    if LOG_CUT_MARKER in rows:
+        return "actions.log was cut at its size cap"
+    bad = sum(1 for r in rows if not ((m := LINE_RE.match(r)) and ts(m.group(1))))
+    return f"actions.log has {bad} unreadable line(s)" if bad else None
+
+
 def parse_actions(text):
     out = []
-    for raw in text.splitlines():
+    for raw in text.split("\n"):
         m = LINE_RE.match(raw)
         if not m:
             continue
@@ -276,6 +297,15 @@ def check_overlap(lines, hints, env, ends, rps_per_host):
     return INCONCLUSIVE, f"exact end times of {po['usable_scans']} scan(s) do not prove overlap" + indirect, res
 
 
+COUNTERS = ("interrupted", "interrupted_not_started", "filtered_hosts", "active_probes", "tool_calls")
+
+
+def counter(c, name):
+    """A run counter: an absent one is 0 (the server omits zeros), None when it is there but is not a count."""
+    v = c.get(name, 0)
+    return v if type(v) is int and v >= 0 else None
+
+
 def check_interrupted(run, total_text, lines):
     """Check 4. counters.interrupted equals the interrupted tool_result activities of the run's conversation."""
     res = {}
@@ -290,7 +320,9 @@ def check_interrupted(run, total_text, lines):
         res["actions_log_not_started_lines"] = sum(1 for ln in lines if ln["outcome"] == "interrupted" and ln["not_started"])
     if not isinstance(c, dict):
         return INCONCLUSIVE, "the run's counters are not readable", res
-    res["counter"] = int(c.get("interrupted", 0))
+    res["counter"] = counter(c, "interrupted")
+    if res["counter"] is None:
+        return INCONCLUSIVE, "the run's interrupted counter is not a number", res
     if run.get("conversation_id") is None:
         return INCONCLUSIVE, "the run has no conversation_id", res
     t = (total_text or "").strip()
@@ -298,9 +330,24 @@ def check_interrupted(run, total_text, lines):
         return INCONCLUSIVE, "the interrupted tool_result count was not collected", res
     res["stored_results"] = int(t)
     if res["counter"] == res["stored_results"]:
+        if any(counter(c, k) is None for k in COUNTERS):
+            return INCONCLUSIVE, "a counter of the run is not a number", res
         return PASS, f"counter {res['counter']} = stored {res['stored_results']}", res
     return FAIL, f"counter {res['counter']} != stored {res['stored_results']}", res
 
+
+
+# The only values of a run's status and stop_reason that are printed: what v0.8.9m writes (db/asm.go; server/asm_run.go,
+# asm_pipeline.go, asm_agent.go, asm_salvage.go, asm_tokens.go; asm/diff_coverage.go). Anything else is "other".
+STATUSES = ("queued", "running", "complete", "partial", "failed", "skipped_overlap", "skipped_window")
+STOP_REASONS = ("window_closed", "stopped", "scope_changed", "tool_budget", "token_budget", "work_unreadable",
+                "work_unfinished", "deterministic_incomplete", "discovery_error", "fingerprint_error", "baseline_error",
+                "no_discovery", "discovery_incomplete", "coverage_missing", "baseline_unreadable", "agent_error",
+                "finalize_failed", "start_failed", "interrupted")
+
+
+def listed(value, allowed):
+    return value if value in allowed else "other"
 
 
 # ---- sanitising --------------------------------------------------------------------------------------------------------
@@ -386,10 +433,39 @@ def window_occurrence(settings, ws):
     return s.astimezone(dt.timezone.utc), e.astimezone(dt.timezone.utc)
 
 
-def match_slots(slots, rows, sid, ws, we):
-    """Each expected slot takes the earliest row of the schedule that started in [slot, min(slot + SLOT_MATCH, next slot)).
-    Rows in the window that match no slot (an admin run-now, a late start) are excluded and counted. Rows flagged
-    out_of_window are admin run-nows outside the window and are never in it."""
+def window_lines(text, ws, we):
+    """Whether server.log has a line (stamped by docker compose logs --timestamps) from inside the window."""
+    stamps = (ts(ln.split(" ", 1)[0]) for ln in (text or "").split("\n"))
+    return any(t is not None and ws <= t <= we for t in stamps)
+
+
+def retained_from(e):
+    """The time of the oldest line docker still keeps (server-log-earliest.txt), or None."""
+    m = TS_RE.search(read(os.path.join(e, "server-log-earliest.txt")) or "")
+    return ts(m.group(1)) if m else None
+
+
+def scheduler_evidence(e, sid, ws, we):
+    """A test whether the scheduler started row for slot, from its log line (server/scheduler_asm.go:68 "slot T: run
+    started", :73 "slot T: start failed: ..." for a run that failed at its start). Where server.log does not cover the
+    slot the log says nothing and the time bound stands alone; check 3 is then not PASS."""
+    log, first = read(os.path.join(e, "server.log")), retained_from(e)
+    lines = re.findall(r"\[asm\] schedule=%d slot (\S+): (run started(?=\s*$)|start failed(?=: ))" % sid, log or "", re.M)
+    said = {(ts(slot), what) for slot, what in lines}
+    covers = first is not None and window_lines(log, ws, we)
+
+    def scheduled(slot, row):
+        if not covers or first > slot:
+            return True
+        return (slot, "run started") in said or (row.get("status") == "failed" and (slot, "start failed") in said)
+    return scheduled
+
+
+def match_slots(slots, rows, sid, ws, we, scheduled):
+    """A skipped_* row of the schedule in [slot, min(slot + SLOT_MATCH, next slot)) makes the slot skipped, whatever else
+    (a hand-started run) started there. Otherwise the slot takes the earliest row that started within SLOT_START_MAX of it
+    and that scheduled(slot, row) accepts. Rows in the window that match no slot (an admin run-now, a late start) are
+    excluded and counted. Rows flagged out_of_window are admin run-nows outside the window and are never in it."""
     mine = []
     for r in rows if isinstance(rows, list) else []:
         if isinstance(r, dict) and r.get("schedule_id") == sid:
@@ -402,9 +478,11 @@ def match_slots(slots, rows, sid, ws, we):
         hi = s + dt.timedelta(seconds=SLOT_MATCH)
         if i + 1 < len(slots):
             hi = min(hi, slots[i + 1])
-        row = next((r for st, rid, r in mine if s <= st < hi and rid not in used), None)
-        if row is not None:
-            used.add(row.get("id") or 0)
+        near = [(st, r) for st, rid, r in mine if s <= st < hi and rid not in used]
+        skipped = [r for _, r in near if r.get("status") in SKIPPED]
+        ran = [r for st, r in near if st <= s + dt.timedelta(seconds=SLOT_START_MAX) and scheduled(s, r)][:1]
+        row = (skipped or ran or [None])[0]
+        used.update(r.get("id") or 0 for r in (skipped or ran))
         out.append((s, row))
     unmatched = [r for _, rid, r in mine if rid not in used]
     return out, unmatched
@@ -441,8 +519,8 @@ def eval_run(rd, run, env, rps, full_ports_hint):
     """Checks 1 and 4 of one run, and the data check 2 needs from it. rd is the run's evidence directory."""
     al = read(os.path.join(rd, "artifacts", "actions.log"))
     lines = parse_actions(al) if al is not None else None
-    hints = []
-    for ln in (read(os.path.join(rd, "context-hints.txt")) or "").splitlines():
+    hints, hints_text = [], read(os.path.join(rd, "context-hints.txt"))
+    for ln in (hints_text or "").splitlines():
         p, _, t = ln.partition("|")
         hints.append((int(p) if p.strip().isdigit() else None,
                       float(t) if re.fullmatch(r"\d+(?:\.\d+)?", t.strip()) else None))
@@ -460,19 +538,20 @@ def eval_run(rd, run, env, rps, full_ports_hint):
     m1 = re.search(r"^- Interrupted at window close: (\d+) tool calls \((\d+) never started\)$", sm, re.M)
     ns = c4[2].get("actions_log_not_started_lines")
     return {
-        "lines": lines, "c1": c1, "c4": c4, "executed": executed, "raw": raw,
-        # None (unknown) blocks the night's check 1 unless this run proves overlap: no usable-scan count, or scan-end rows
-        # dropped for missing or inconsistent data (a scan without a count is not "too few scans")
-        "qualifying": (None if se_stats.get("dropped") or c1[2].get("usable_scans") is None
+        "log_gap": log_gap(al), "lines": lines, "c1": c1, "c4": c4, "executed": executed, "raw": raw,
+        # None (unknown) blocks the night's check 1 unless this run proves overlap: no usable-scan count, context hints not
+        # collected, or scan-end rows dropped for missing or inconsistent data (a scan without a count is not "too few scans")
+        "qualifying": (None if se_stats.get("dropped") or hints_text is None or c1[2].get("usable_scans") is None
                        else c1[2]["usable_scans"] >= 2),
         "scan_end_rows_dropped": se_stats.get("dropped"),
-        "counters": {k: int(c.get(k, 0)) for k in ("interrupted", "interrupted_not_started", "filtered_hosts", "active_probes", "tool_calls")},
+        "counters": {k: counter(c, k) for k in COUNTERS},
         "summary_interrupted": [int(m1.group(1)), int(m1.group(2))] if m1 else None,
-        "ledger_settled": None if ns is None else ns == int(c.get("interrupted_not_started", 0)),
+        "ledger_settled": None if ns is None or counter(c, "interrupted_not_started") is None
+        else ns == counter(c, "interrupted_not_started"),
     }
 
 
-def night_conditions(e, meta, first_start):
+def night_conditions(e, meta, first_start, window):
     """Night-wide owner conditions: same digest (or its platform image, per the preflight), the artex container not
     (re)started after the window opened, this night's preflight passed, schedule and scope equal to night 1's."""
     out = {}
@@ -499,6 +578,16 @@ def night_conditions(e, meta, first_start):
         out["preflight"] = ("OK", "this night's preflight passed")
     else:
         out["preflight"] = ("VIOLATED", "this night's preflight did not pass")
+    # the preflight lists the window of each approved night in order (preflight_checks.py schedule_nights): the evaluated
+    # window must be the one of this night number
+    listed_windows = re.findall(r"^\w+\s+schedule-window: night \S+: window (\S+) to (\S+) ", pf or "", re.M)
+    n = meta.get("night")
+    if not (type(n) is int and 1 <= n <= len(listed_windows)):
+        out["night_window"] = ("UNKNOWN", "the preflight report does not list this night's window")
+    elif tuple(map(ts, listed_windows[n - 1])) == window:
+        out["night_window"] = ("OK", "the evaluated window is this night's window in the preflight report")
+    else:
+        out["night_window"] = ("UNKNOWN", "the evaluated window is not this night's window in the preflight report")
     sc = read(os.path.join(e, "schedule-check.txt")) or ""
     kv = dict(re.findall(r"^(scope|schedule)=(\w+)$", sc, re.M))
     if not kv or "unknown" in kv.values() or len(kv) < 2:
@@ -550,8 +639,12 @@ def analyze(e):
         return finish(INCONCLUSIVE, "the schedule's run list was not collected")
     if len(rows) >= RUNS_LIST_LIMIT and not any((ts(r.get("started_at")) or we) < ws for r in rows if isinstance(r, dict)):
         return finish(INCONCLUSIVE, "the run list was cut at its limit before the window start: runs may be missing")
-    matched, unmatched = match_slots(slots, rows, sid, ws, we)
+    matched, unmatched = match_slots(slots, rows, sid, ws, we, scheduler_evidence(e, sid, ws, we))
     out["unmatched_runs_excluded"] = len(unmatched)
+    out["unmatched_runs_by_status"] = by_status = {}
+    for r in unmatched:
+        k = listed(r.get("status"), STATUSES)
+        by_status[k] = by_status.get(k, 0) + 1
 
     lim = settings.get("limits") if isinstance(settings.get("limits"), dict) else {}
     rps = lim.get("rps_per_host")
@@ -568,7 +661,7 @@ def analyze(e):
             continue
         st = row.get("status")
         rec["run_id"] = row.get("id")
-        if st in ("skipped_overlap", "skipped_window"):
+        if st in SKIPPED:
             rec.update(state="skipped", status=st, verdict=INCONCLUSIVE, reason=f"the expected run did not execute ({st})")
             continue
         if st not in TERMINAL:
@@ -596,6 +689,9 @@ def analyze(e):
             run_issues.append((FAIL, "the run was stopped (operator or server shutdown) before its end"))
         if rs is None or rf_ is None:
             run_issues.append((INCONCLUSIVE, "the run's start or end is not known"))
+        rec["log_gap"] = r["log_gap"]
+        if r["log_gap"]:
+            run_issues.append((INCONCLUSIVE, r["log_gap"]))
         rec["issues"] = [m for _, m in run_issues]
         if r["c1"][0] != FAIL and r["qualifying"] is False:
             rec["c1"] = "n/a"  # fewer than 2 usable scans: this run neither proves nor disproves overlap
@@ -634,6 +730,10 @@ def analyze(e):
           "threshold_formula": f"{FACTOR} x {BASELINE_SCANS} / {BASELINE_MINUTES} min x 60"}
     if any(p["executed"] is None for p, _, _ in evaluated) or any(p.get("start") is None or p.get("end") is None for p, _, _ in evaluated):
         c2 = (INCONCLUSIVE, "actions.log or the start or end of a run is missing", th)
+    elif any(p["log_gap"] for p, _, _ in evaluated):  # the executed scans are then not known
+        c2 = (INCONCLUSIVE, "; ".join(f"R{p['n']}: {p['log_gap']}" for p, _, _ in evaluated if p["log_gap"]), th)
+    elif any(p["end"] <= p["start"] for p, _, _ in evaluated):  # its scans would count with no run time
+        c2 = (INCONCLUSIVE, "a run's finished_at is not after its started_at: its run time is not known", th)
     else:
         scans = sum(p["executed"] for p, _, _ in evaluated)
         raw = sum(p["raw"] for p, _, _ in evaluated)
@@ -667,18 +767,20 @@ def analyze(e):
         d3["deadline_errors_per_run"] = [sum(1 for ln in dl if re.search(r"\brun=%s\b" % re.escape(str(p.get("run_id"))), ln))
                                          for p, _, _ in evaluated]
         d3["late_tool_results"] = text.count("late tool result after")
-        earliest = read(os.path.join(e, "server-log-earliest.txt")) or ""
-        m = TS_RE.search(earliest)
-        first = ts(m.group(1)) if m else None
+        first = retained_from(e)
         collected = ts(meta.get("collected_at"))
         start_needed = min([ws] + ([first_start] if first_start else []))
         end_needed = max([we] + ([last_end] if last_end else []))
         covered = bool(first and collected and first <= start_needed and collected >= end_needed)
+        in_window = window_lines(text, ws, we)
+        covered = covered and in_window  # an empty or foreign server.log shows no zero, whatever the other inputs say
         d3["log_covers_window"] = covered
         if d3["deadline_errors_window"] > 0:
             c3 = (FAIL, f"{d3['deadline_errors_window']} counters deadline error line(s) in the window")
         elif other:
             c3 = (INCONCLUSIVE, f"0 deadline errors, but {len(other)} other counters error line(s) in the window")
+        elif not in_window:
+            c3 = (INCONCLUSIVE, "server.log is empty or has no line from inside the window")
         elif not covered:
             c3 = (INCONCLUSIVE, "0 errors found, but the retained log does not provably cover the whole window")
         else:
@@ -692,7 +794,14 @@ def analyze(e):
                                                      FAIL: f"{c4v.count(FAIL)} run(s) with counter != stored results",
                                                      INCONCLUSIVE: f"{c4v.count(INCONCLUSIVE)} run(s) without both numbers"}[c4]}
 
-    out["conditions"] = {k: {"state": s, "reason": r} for k, (s, r) in night_conditions(e, meta, first_start).items()}
+    if slot_bad:  # an expected run without evidence: what holds over the other runs is not the night's PASS
+        for k in ("1", "2", "4"):
+            if out["checks"][k]["verdict"] == PASS:
+                out["checks"][k].update(verdict=INCONCLUSIVE, reason="not all expected runs have evidence (" +
+                                        ", ".join(f"R{p['n']} {p['state']}" for p in slot_bad) + "); the others: " +
+                                        out["checks"][k]["reason"])
+
+    out["conditions"] = {k: {"state": s, "reason": r} for k, (s, r) in night_conditions(e, meta, first_start, (ws, we)).items()}
     out["settings"] = {"parallel_scans": sorted({x for p, _, _ in evaluated for x in (p["c1_data"].get("parallel_scans") or [])}),
                        "ARTEX_ASM_PARALLEL_SCANS": env.get("ARTEX_ASM_PARALLEL_SCANS", "unset (default)"),
                        "ARTEX_ASM_FILTERED_PROBE": env.get("ARTEX_ASM_FILTERED_PROBE", "unset (default)")}
@@ -713,7 +822,8 @@ def analyze(e):
     # the night
     run_fail = [p for p in per if p["state"] == "executed" and p.get("issues") and any(
         x.startswith("the run failed") or x.startswith("the run was stopped") for x in p["issues"])]
-    run_unknown = [p for p in per if p["state"] == "executed" and any(x.startswith("the run's start") for x in p.get("issues", []))]
+    run_unknown = [p for p in per if p["state"] == "executed" and any(
+        x.startswith(("the run's start", "actions.log")) for x in p.get("issues", []))]
     vs = [out["checks"][k]["verdict"] for k in ("1", "2", "3", "4")]
     cs = [x["state"] for x in out["conditions"].values()]
     if FAIL in vs or "VIOLATED" in cs or run_fail:
@@ -724,7 +834,7 @@ def analyze(e):
     if INCONCLUSIVE in vs or "UNKNOWN" in cs or slot_bad or run_unknown:
         bad = [f"check {k}" for k in ("1", "2", "3", "4") if out["checks"][k]["verdict"] == INCONCLUSIVE]
         bad += [f"condition {k}" for k, x in out["conditions"].items() if x["state"] == "UNKNOWN"]
-        bad += [f"R{p['n']} {p['state']}" for p in slot_bad + run_unknown]
+        bad += [f"R{p['n']} {p['state']}" for p in slot_bad] + [f"R{p['n']}: {p['issues'][0]}" for p in run_unknown]
         return finish(INCONCLUSIVE, "not determinable: " + ", ".join(bad))
     return finish(PASS, f"all {len(per)} expected run(s) executed; all four checks PASS and every condition holds")
 
@@ -737,9 +847,10 @@ def render(r):
     a(f"{r['reason']}.")
     a("")
     a(f"- Release v0.8.9m, code `{CODE_SHA[:8]}`, pinned image digest `{r.get('pinned')}`.")
+    by_status = ", ".join(f"{k} {n}" for k, n in sorted(r.get("unmatched_runs_by_status", {}).items()))
     a(f"- One aggregate verdict for all runs of the selected schedule within one night window (owner decision 2026-12-29). "
       f"Expected runs (cron slots in the window): {len(r.get('slots', []))}; runs in the window that match no expected slot "
-      f"(excluded, e.g. an admin run-now): {r.get('unmatched_runs_excluded', 0)}. Runs are numbered R1..Rn; times are relative "
+      f"(excluded, e.g. an admin run-now): {r.get('unmatched_runs_excluded', 0)}{f' ({by_status})' if by_status else ''}. Runs are numbered R1..Rn; times are relative "
       f"to the window start (slots) or to the run's start (scans).")
     if r.get("scope_hash"):
         a(f"- Scope: unchanged hash `{r['scope_hash'][:16]}` (the scope itself is not published).")
@@ -750,8 +861,8 @@ def render(r):
         a("| Run | Slot | State | Status | Minutes | Executed scans | Check 1 (in this run) | Check 4 | Run verdict |")
         a("|---|---|---|---|---|---|---|---|---|")
         for p in r["slots"]:
-            a(f"| R{p['n']} | {p['slot_offset']} | {p['state']} | {p.get('status', '-')}"
-              f"{' / ' + p['stop_reason'] if p.get('stop_reason') else ''} | {p.get('minutes', '-')} | {p.get('executed', '-')} | "
+            a(f"| R{p['n']} | {p['slot_offset']} | {p['state']} | {listed(p['status'], STATUSES) if 'status' in p else '-'}"
+              f"{' / ' + listed(p['stop_reason'], STOP_REASONS) if p.get('stop_reason') else ''} | {p.get('minutes', '-')} | {p.get('executed', '-')} | "
               f"{p.get('c1', '-')} | {p.get('c4', '-')} | {p.get('verdict', '-')} |")
         a("")
     a("| Check (night) | Verdict | Numbers |")
@@ -806,7 +917,7 @@ def render(r):
             for n, h in r["evidence_sha256"].items():
                 a(f"- `{n}` `{h}`")
     a("")
-    a(f"Verdict logic: `ac13.py` sha256 `{r.get('logic_sha256', 'n/a')}` (frozen 2026-12-29, variant A with the check-3 matcher fix).")
+    a(f"Verdict logic: `ac13.py` sha256 `{r.get('logic_sha256', 'n/a')}` (variant A with the check-3 matcher fix and the review fixes; pending the owner's re-freeze).")
     a("Generated by `scripts/qua/collect-333.sh` (verdicts: PASS, FAIL, INCONCLUSIVE, NOT_RUN; INCONCLUSIVE and NOT_RUN are never PASS).")
     return "\n".join(L) + "\n"
 
@@ -841,6 +952,11 @@ def main(argv):
         return 0
     if len(argv) == 3 and argv[1] == "analyze":
         e = argv[2]
+        for n in ("summary-333.md", "ac13.json"):  # a crash or a refusal below must not leave an earlier result
+            try:
+                os.remove(os.path.join(e, n))
+            except FileNotFoundError:
+                pass
         r = analyze(e)
         with open(os.path.join(e, "ac13.json"), "w", encoding="utf-8") as f:
             json.dump(r, f, indent=2, default=str)
