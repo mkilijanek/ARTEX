@@ -162,6 +162,13 @@ runs/4242/artifacts runs/4242/artifacts.zip"
 
 collect 0 2037-12-29T20:00:00+00:00 "$C/state"; rc=$?
 if [ "$rc" = 0 ] && [ "$(verdict)" = PASS ]; then ok "collector: a complete collection"; else bad "collector complete" "rc=$rc verdict=$(verdict): $(tail -n3 "$C/log")"; fi
+# the collector records the log period it asked docker for (owner decision 2026-12-29: completeness of that period)
+if [ "$(jq -r '.log_since + " " + (.log_until | type)' "$C/out/meta.json" 2>/dev/null)" = "2037-12-29T20:00:00Z string" ] &&
+	[ "$(jq -r .checks.\"3\".data.log_period_complete "$C/out/ac13.json")" = true ]; then
+	ok "collector: records the log collection period"
+else
+	bad "collector log period" "$(jq -c '{log_since, log_until}' "$C/out/meta.json" 2>&1)"
+fi
 
 # a second collection into the same directory with only the artifacts failing: the earlier actions.log must not count
 collect 2 2037-12-29T20:00:00+00:00 "$C/state"; rc=$?
@@ -188,8 +195,9 @@ collect 0 2037-12-29T20:00:00+00:00 "$C/state"
 collect 1 2037-12-29T20:00:00+00:00 "$C/empty-state"; rc=$?
 left=""
 for f in $DERIVED; do [ ! -e "$C/out/$f" ] || left="$left $f"; done
-if [ -z "$left" ] && [ "$(verdict)" = INCONCLUSIVE ]; then
-	ok "collector: a failed re-collection leaves nothing of the earlier one"
+if [ -z "$left" ] && [ "$(verdict)" = INCONCLUSIVE ] && [ "$(jq -r '.log_since, .log_until' "$C/out/meta.json")" = "null
+null" ]; then
+	ok "collector: a failed re-collection leaves nothing of the earlier one, and no log period"
 else
 	bad "collector re-collection" "rc=$rc verdict=$(verdict), left:$left"
 fi

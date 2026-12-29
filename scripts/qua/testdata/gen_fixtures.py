@@ -520,6 +520,39 @@ REREVIEW = {
     "env_free_text": (dict(multi([R1, R2, R3]), **{"asm-env.txt": "ARTEX_ASM_FILTERED_PROBE=srv-db01\n"}), exp("PASS"), {}),
     "settings_not_object": (dict(multi([R1, R2, R3]), **{"schedule-settings.json": "[1]"}),
                             exp("INCONCLUSIVE", c1="INCONCLUSIVE", c2="INCONCLUSIVE", c3="INCONCLUSIVE", c4="INCONCLUSIVE"), {}),
+    # owner decision 2026-12-29, completeness of the log collection period (window 20:00-02:30, last run end 01:50):
+    # the collector recorded no period (its log request failed, or an older collector)
+    "log_period_missing": (patch_meta(multi([R1, R2, R3]), log_since=None, log_until=None), C3, {"3": {"log_period_complete": False}}),
+    # the period starts after the window opened
+    "log_period_starts_late": (patch_meta(multi([R1, R2, R3]), log_since="2037-12-29T20:00:01Z", log_until="2037-12-30T06:00:00Z"),
+                               C3, {"3": {"log_period_complete": False}}),
+    # the period ends at the window end: no tail for late counters writes
+    "log_period_no_tail": (patch_meta(multi([R1, R2, R3]), log_since="2037-12-29T20:00:00Z", log_until="2037-12-30T02:30:00Z"),
+                           C3, {"3": {"log_period_complete": False}}),
+    # exactly the 5 min tail after the window end: complete
+    "log_period_tail_exact": (patch_meta(multi([R1, R2, R3]), log_since="2037-12-29T19:59:00Z", log_until="2037-12-30T02:35:00Z"),
+                              exp("PASS"), {"3": {"log_period_complete": True}}),
+    # a period asked to reach later than the collection itself reaches only up to the collection
+    "log_period_until_after_collection": (patch_meta(multi([R1, R2, R3]), log_since="2037-12-29T20:00:00Z",
+                                                     log_until="2037-12-30T09:00:00Z", collected_at="2037-12-30T02:31:00Z"),
+                                          C3, {"3": {"log_period_complete": False}}),
+    # M4: a collection 1 s before the full margin (02:35) is too early, even when log_until reaches far beyond it
+    "log_period_collected_1s_early": (patch_meta(multi([R1, R2, R3]), log_since="2037-12-29T20:00:00Z",
+                                                 log_until="2037-12-30T09:00:00Z", collected_at="2037-12-30T02:34:59Z"),
+                                      C3, {"3": {"log_period_complete": False}}),
+    "log_period_collected_at_margin": (patch_meta(multi([R1, R2, R3]), log_since="2037-12-29T20:00:00Z",
+                                                  log_until="2037-12-30T02:35:00Z", collected_at="2037-12-30T02:35:00Z"),
+                                       exp("PASS"), {"3": {"log_period_complete": True}}),
+    "log_period_until_1s_short": (patch_meta(multi([R1, R2, R3]), log_since="2037-12-29T20:00:00Z",
+                                             log_until="2037-12-30T02:34:59Z"),
+                                  C3, {"3": {"log_period_complete": False}}),
+    # a run that ends after the window end needs the tail after its own end
+    "log_period_run_past_window": (patch_both(patch_meta(multi([R1, R2, R3]), log_since="2037-12-29T20:00:00Z",
+                                                         log_until="2037-12-30T02:40:00Z"),
+                                              5003, finished_at=z(RUN_START + 6 * H + dt.timedelta(minutes=38))),
+                                   C3, {"3": {"log_period_complete": False}}),
+    "log_period_unreadable": (patch_meta(multi([R1, R2, R3]), log_since="yesterday", log_until="2037-12-30T06:00:00Z"),
+                              C3, {"3": {"log_period_complete": False}}),
 }
 
 
@@ -556,6 +589,12 @@ def main(out):
     cases.update(REGRESSIONS)
     cases.update(REREVIEW)
     for name, (files, expected, data) in cases.items():
+        if "meta.json" in files:
+            # the log collection period the collector records: by default the window start up to the collection, as the
+            # collector asks for; the log-period cases set their own
+            m = json.loads(files["meta.json"])
+            if isinstance(m, dict) and "log_since" not in m:
+                files = dict(files, **{"meta.json": json.dumps(dict(m, log_since=m.get("window_start"), log_until=m.get("collected_at")))})
         d = os.path.join(out, name)
         write(d, files)
         with open(os.path.join(d, "expected.json"), "w", encoding="utf-8") as f:

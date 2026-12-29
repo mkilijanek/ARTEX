@@ -249,8 +249,12 @@ done
 
 # check 3: the server log of the whole window, up to 15 min after the window end or the last run's end
 if [ -n "$CID" ]; then
-	docker compose logs --timestamps --no-color --no-log-prefix --since "$(date -u -d "$WS" +%Y-%m-%dT%H:%M:%SZ)" \
-		--until "$(date -u -d "@$((LAST + 900))" +%Y-%m-%dT%H:%M:%SZ)" artex > "$E/server.log" 2>/dev/null || rm -f "$E/server.log"
+	# the period asked for is recorded in meta.json (log_since, log_until): ac13.py checks that it covers the window and
+	# every run, with a tail after the last end
+	LOG_SINCE=$(date -u -d "$WS" +%Y-%m-%dT%H:%M:%SZ)
+	LOG_UNTIL=$(date -u -d "@$((LAST + 900))" +%Y-%m-%dT%H:%M:%SZ)
+	docker compose logs --timestamps --no-color --no-log-prefix --since "$LOG_SINCE" --until "$LOG_UNTIL" artex > "$E/server.log" 2>/dev/null ||
+		{ rm -f "$E/server.log"; LOG_SINCE="" LOG_UNTIL=""; }
 	# the oldest retained line: the log covers the window only if it reaches back before the window opened
 	docker compose logs --timestamps --no-color --no-log-prefix artex 2>/dev/null | head -n1 | cut -d' ' -f1 > "$E/server-log-earliest.txt"
 	# head closes the pipe early, so the pipeline's status says nothing: only an empty result is a failure
@@ -261,9 +265,11 @@ fi
 ACCEPTED=$(grep -hE '^sha256:[0-9a-f]{64}$' "$STATE/baseline/accepted-digests.txt" 2>/dev/null | sort -u | jq -R . | jq -sc .)
 RIDS_JSON=$(printf '%s\n' "${RIDS[@]}" | jq -R 'select(. != "") | tonumber' | jq -sc .)
 jq -n --argjson night "$NIGHT" --argjson sid "$SID" --argjson rids "${RIDS_JSON:-[]}" --arg ws "$WS" --arg we "$WE" --arg pinned "$PINNED" \
+	--arg log_since "${LOG_SINCE:-}" --arg log_until "${LOG_UNTIL:-}" \
 	--arg collected "$COLLECTED" --arg scope "$SCOPE_HASH" --argjson accepted "${ACCEPTED:-[]}" \
 	'{night: $night, schedule_id: $sid, collected_runs: $rids, window_start: $ws, window_end: $we, pinned: $pinned,
-	  accepted_digests: ($accepted + [$pinned] | unique), collected_at: $collected, scope_hash: $scope}' > "$E/meta.json" || rm -f "$E/meta.json"
+	  accepted_digests: ($accepted + [$pinned] | unique), collected_at: $collected, scope_hash: $scope,
+	  log_since: (if $log_since == "" then null else $log_since end), log_until: (if $log_until == "" then null else $log_until end)}' > "$E/meta.json" || rm -f "$E/meta.json"
 
 # shellcheck disable=SC2094 # find excludes the file being written
 (cd "$E" && find . -type f ! -name SHA256SUMS ! -name .sums.tmp ! -name 'summary-333.md' ! -name ac13.json -print0 | sort -z | xargs -0 sha256sum > .sums.tmp && mv .sums.tmp SHA256SUMS)

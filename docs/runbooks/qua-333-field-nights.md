@@ -282,6 +282,7 @@ Each can only withhold a PASS; none changes a threshold or a criterion.
   with a newline.
 - Check 4 is INCONCLUSIVE when any reported counter is not a number.
 - Check 3 needs at least one `server.log` line stamped inside the window.
+- Check 3 needs a complete log collection period in `meta.json` (window start to 5 min past the last end).
 - Check 1 treats a run without collected context hints and without usable scan ends as unknown, not `n/a`.
 - Check 2 is INCONCLUSIVE when a run's `finished_at` is not after its `started_at`.
 - With a slot `missing`, `skipped`, `unreadable` or `inconsistent`, checks 1, 2 and 4 are not shown as PASS.
@@ -358,8 +359,13 @@ summary. Code facts are from the v0.8.9m tag `5f515ca4`.
    INCONCLUSIVE, never PASS. The count per run (`run=<id>`) and the number of `late tool result after` lines are reported. Zero
    only counts if the oldest retained line is no later than the window start (and the first run's start), the log was
    collected after the window end and the last run's end (Docker drops the oldest lines first, and a recreated
-   container loses all of them), and `server.log` itself has at least one line stamped inside the window. Otherwise
-   INCONCLUSIVE. **Limit:** this does not show that the log reaches the end of the last run. A night whose slots all
+   container loses all of them), `server.log` itself has at least one line stamped inside the window, and the log
+   collection period is complete (owner decision 2026-12-29): the collector records the period it asked Docker for in
+   `meta.json` (`log_since`, `log_until`), and it must start no later than the window start (and the first run's
+   start) and reach at least 5 min (`LOG_TAIL` = 300 s, owner decision M4) past the later of the window end and the
+   last run's end; the collection itself must be made at or after that point too, so a collector run too early never
+   shortens the margin (late counters writes and the 10 s settle log after `finished_at`; the collector asks for 15 min). A
+   period that is missing, unreadable or shorter makes the check INCONCLUSIVE, as does any other condition above not met. **Limit:** this does not show that the log reaches the end of the last run. A night whose slots all
    ran has the scheduler's line of every slot, so the log is shown up to the last slot's line; a log that ends after
    that line but before the last run ends is not detected, and neither is a gap inside it. v0.8.9m writes no line at
    the end of every run (`finishASMRun` and `asmAfterRun` log only errors), so none can be required.
