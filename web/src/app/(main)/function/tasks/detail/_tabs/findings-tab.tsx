@@ -14,7 +14,7 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger } from "@
 import { api } from "@/lib/api";
 import { useStoredSortPreference } from "@/lib/sort-preference";
 import { statusMeta } from "@/lib/status";
-import type { Finding, FindingStatus } from "@/lib/types";
+import type { Finding, FindingStatus, TaskFindingsPage } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 type FindingSortField = "time";
@@ -137,8 +137,30 @@ function Row({
   );
 }
 
+// isNodeless says a row is a finding without a graph node (ASM runs, #772): its id is "f<finding id>".
+const isNodeless = (f: Finding) => f.id.startsWith("f");
+
+type LoadState =
+  | { kind: "loading" }
+  | { kind: "error"; message: string } // the first load failed: nothing to show
+  | { kind: "ready" };
+
+// Older pages loaded with "Load older": their rows, the cursor after the last one, and the nodeless_version they were
+// read under. They count only while the latest first page has the same version (#772).
+type Older = { items: Finding[]; cursor: string | null; version: string };
+
+// FindingsTab is mounted per task (key={taskId} in the detail page), so no response of another task can reach it.
 export function FindingsTab({ taskId }: { taskId: string }) {
-  const [findings, setFindings] = React.useState<Finding[]>([]);
+  const [state, setState] = React.useState<LoadState>({ kind: "loading" });
+  const [stale, setStale] = React.useState<{ message: string; since: Date } | null>(null);
+  const [first, setFirst] = React.useState<TaskFindingsPage | null>(null);
+  const [older, setOlder] = React.useState<Older | null>(null);
+  // Local status edits, applied over the loaded rows until the next answer carries them.
+  const [edits, setEdits] = React.useState<Record<string, FindingStatus>>({});
+  const [loadingOlder, setLoadingOlder] = React.useState(false);
+  const [olderError, setOlderError] = React.useState<string | null>(null);
+  const [loadedAt, setLoadedAt] = React.useState<Date | null>(null);
+  const mounted = React.useRef(true);
   const [sortPreference, setSortPreference] = useStoredSortPreference(
     FINDING_SORT_PREFERENCE_KEY,
     FINDING_SORT_FIELDS,
@@ -147,45 +169,96 @@ export function FindingsTab({ taskId }: { taskId: string }) {
   );
 
   React.useEffect(() => {
-    let active = true;
+    mounted.current = true;
+    let ok = false;
+    // sent: requests started; shown: the newest one whose answer was applied. An older answer never replaces a newer.
+    let sent = 0;
+    let shown = 0;
     const load = () => {
+      const n = ++sent;
       api
-        .findings(taskId)
-        .then((fs) => {
-          if (active) setFindings(fs);
+        .taskFindingsPage(taskId)
+        .then((page) => {
+          if (!mounted.current || n < shown) return;
+          shown = n;
+          ok = true;
+          setFirst(page);
+          setEdits({});
+          setState({ kind: "ready" });
+          setStale(null);
+          setLoadedAt(new Date());
         })
-        .catch(() => {
-          // Keep the last successful snapshot during transient refresh failures.
+        .catch((e) => {
+          if (!mounted.current) return;
+          const message = (e as Error).message || "request failed";
+          // Keep the last successful snapshot during transient refresh failures, and say that it is stale.
+          if (ok) setStale((cur) => cur ?? { message, since: new Date() });
+          else setState({ kind: "error", message });
         });
     };
     load();
     const t = setInterval(load, 3000);
     return () => {
-      active = false;
+      mounted.current = false;
       clearInterval(t);
     };
   }, [taskId]);
 
+  // Older pages read under another version are not current: they are dropped from view (and said so), and paging
+  // starts again from the first page's cursor, so no row is stale, repeated or skipped.
+  const olderValid = older && first && older.version === first.nodeless_version ? older : null;
+  const nextCursor = olderValid ? olderValid.cursor : (first?.next_cursor ?? null);
+
+  const loadOlder = async () => {
+    if (!nextCursor || !first || loadingOlder) return;
+    setLoadingOlder(true);
+    setOlderError(null);
+    try {
+      const page = await api.taskFindingsPage(taskId, nextCursor);
+      if (!mounted.current) return;
+      if (page.nodeless_version !== first.nodeless_version) {
+        setOlderError("the findings changed meanwhile; try again");
+        return;
+      }
+      setOlder({
+        items: [...(olderValid?.items ?? []), ...page.items],
+        cursor: page.next_cursor ?? null,
+        version: page.nodeless_version,
+      });
+    } catch (e) {
+      if (mounted.current) setOlderError((e as Error).message || "request failed");
+    } finally {
+      if (mounted.current) setLoadingOlder(false);
+    }
+  };
+
+  const rows = new Map<string, Finding>();
+  for (const f of [...(first?.items ?? []), ...(olderValid?.items ?? [])]) {
+    if (!rows.has(f.id)) rows.set(f.id, edits[f.id] ? { ...f, status: edits[f.id] } : f);
+  }
+
   const onStatus = React.useCallback(async (f: Finding, next: FindingStatus) => {
     if (f.inherited || !f.finding_id || next === f.status) return;
+    const put = (status: FindingStatus) => setEdits((cur) => ({ ...cur, [f.id]: status }));
     const prev = f.status;
-    setFindings((cur) => cur.map((x) => (x.id === f.id ? { ...x, status: next } : x)));
+    put(next);
     try {
       await api.setFindingStatus(f.finding_id, next);
       toast.success(`Marked as "${statusMeta("finding", next).label}"`);
     } catch (e) {
-      setFindings((cur) => cur.map((x) => (x.id === f.id ? { ...x, status: prev } : x)));
+      put(prev);
       toast.error("Update failed: " + (e as Error).message);
     }
   }, []);
 
-  const items = findings
+  const items = [...rows.values()]
     .filter((f) => f.task_id === taskId || f.inherited)
     .sort((a, b) => {
       const compared = Date.parse(a.ts) - Date.parse(b.ts);
       if (compared !== 0) return sortPreference.direction === "asc" ? compared : -compared;
       return b.id.localeCompare(a.id, undefined, { numeric: true });
     });
+  const nodelessShown = [...rows.values()].filter(isNodeless).length;
 
   return (
     <Card className="overflow-hidden py-0">
@@ -211,11 +284,62 @@ export function FindingsTab({ taskId }: { taskId: string }) {
             )}
           </button>
         </div>
+        {stale && (
+          <p
+            role="status"
+            className="border-b bg-amber-50 px-4 py-2 text-xs text-amber-900 dark:bg-amber-950 dark:text-amber-100"
+          >
+            Refreshing the findings failed ({stale.message}). Showing the results loaded at{" "}
+            {loadedAt ? loadedAt.toLocaleTimeString("zh-CN") : "an earlier time"}.
+          </p>
+        )}
+        {older && !olderValid && (
+          <p role="status" className="border-b px-4 py-2 text-xs text-muted-foreground">
+            The findings changed since older ones were loaded: showing the newest. Load the older findings again.
+          </p>
+        )}
+        {state.kind === "ready" && first?.nodes_limited && (
+          <p role="status" className="border-b px-4 py-2 text-xs text-muted-foreground">
+            Limited: the findings recorded in the task graph are listed up to the newest 200 per task.
+          </p>
+        )}
         {items.map((f) => (
           <Row key={f.id} f={f} contextTaskId={taskId} onStatus={onStatus} />
         ))}
-        {items.length === 0 && (
-          <p className="px-4 py-8 text-center text-sm text-muted-foreground">No confirmed findings yet for this task or its directly linked tasks.</p>
+        {state.kind === "loading" && (
+          <p role="status" className="px-4 py-8 text-center text-sm text-muted-foreground">
+            Loading findings…
+          </p>
+        )}
+        {state.kind === "error" && (
+          <p role="alert" className="px-4 py-8 text-center text-sm text-destructive">
+            Could not load the findings of this task: {state.message}
+          </p>
+        )}
+        {state.kind === "ready" && items.length === 0 && (
+          <p className="px-4 py-8 text-center text-sm text-muted-foreground">
+            No confirmed findings yet for this task or its directly linked tasks.
+          </p>
+        )}
+        {state.kind === "ready" && nextCursor && first && (
+          <div className="flex flex-wrap items-center justify-center gap-3 border-t px-4 py-3 text-xs text-muted-foreground">
+            <span role="status">
+              Limited: showing {nodelessShown} of {first.nodeless_total} findings recorded without the task graph.
+            </span>
+            <button
+              type="button"
+              className="rounded-md border px-2 py-1 font-medium text-foreground hover:bg-accent disabled:opacity-50"
+              onClick={loadOlder}
+              disabled={loadingOlder}
+            >
+              {loadingOlder ? "Loading…" : "Load older findings"}
+            </button>
+            {olderError && (
+              <span role="alert" className="text-destructive">
+                Loading older findings failed: {olderError}
+              </span>
+            )}
+          </div>
         )}
       </CardContent>
     </Card>
