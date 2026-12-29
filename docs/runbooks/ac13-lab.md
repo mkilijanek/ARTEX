@@ -139,11 +139,11 @@ unconfirmed is PASS.
 
 ## 6. Deviations from QUA
 
-**Approved in the coordinator's GO:**
+**Declared in the coordinator's GO (2026-12-29); owner acknowledgement on #333/#559 pending:**
 1. **Synthetic CT source** instead of crt.sh.
 2. **`SSL_CERT_FILE`** replaces the panel container's trust store with the lab CA.
 
-**Declared here, pending acknowledgement (#333/#559):**
+**Declared here; owner acknowledgement on #333/#559 pending:**
 
 3. **`ARTEX_SANDBOX=off`.** ASM runs in the panel process, and the sandbox mode only governs agent commands. Running
    with the sandbox required would need the runner and worker stack in the lab.
@@ -168,6 +168,10 @@ unconfirmed is PASS.
   - Permissions: `contents: read`, no secrets, no login, no cache, no publishing. Actions are pinned by SHA.
   - `workflow_dispatch` runs only once the file is on main.
   - Dispatch inputs are visible in the run, so only sha256 pins are inputs; the configuration is the committed file.
+  - **The limits are public anyway.** The field `summary-333.md`, which is posted on #333, prints the limits and the
+    `ARTEX_ASM_*` values (`ac13.py` `render()`, "Settings:"). The committed `config.json`, the uploaded
+    `schedule-settings.json` and `ac13.json` therefore disclose nothing the field summary does not. The scope, targets
+    and addresses of QUA never enter the lab.
 - **Isolated VM (fallback).** Run the same command, with the same refusal to start next to `ac13lab-*` leftovers:
 
   ```bash
