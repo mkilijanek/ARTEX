@@ -1,7 +1,7 @@
 # Upgrading to v0.9.0m
 
 > **Status: draft.** This page is filled in as the v0.9.0m release blockers merge (tracker #559).
-> State as of main `3e2a826d` (2026-12-29). Every item carries a marker:
+> State as of main `2f67ed57` (2026-12-29). Every item carries a marker:
 > - *(MERGED #NNN `<merge commit>`)*: on main. MERGED is not VERIFIED: no item has been verified on a release
 >   candidate.
 > - *(PENDING #NNN at `<head>`)*: owner-approved behaviour whose PR has not merged. The text follows the PR at the head
@@ -277,7 +277,7 @@ Details: [SANDBOX.md](SANDBOX.md), "What `off` mode refuses to task runs and ret
 
 ## Security changes (no action needed unless noted)
 
-- **Recording proxy credentials** *(PENDING #662 at `9846e5fc`, then #670 at `ceb0dd54`; #656; merge order #662 → #670 → #731)*. Two separate
+- **Recording proxy credentials** *(MERGED #662, #670 and #731 together via #813 `2f67ed57`; #656)*. Two separate
   policies apply:
   - *Forwarding:* requests the recording proxy and the egress forwarder pass on lose every RFC 9110 hop-by-hop header
     and every header named in `Connection` (a WebSocket handshake keeps `Connection` and `Upgrade`). The target no
@@ -299,7 +299,7 @@ Details: [SANDBOX.md](SANDBOX.md), "What `off` mode refuses to task runs and ret
   - End-to-end headers (`Authorization`, `Cookie`, custom headers) and bodies are still recorded unchanged. A task
     archive or export is therefore **not guaranteed to be free of sensitive data**. A sanitized derivative archive
     format is not part of this release (#672).
-- **Public evidence IDs** *(PENDING #670 at `ceb0dd54`)* are HMAC-derived (`ev1_…`) with a key in
+- **Public evidence IDs** *(MERGED #670 via #813 `2f67ed57`)* are HMAC-derived (`ev1_…`) with a key in
   `<data>/secrets/evidence-id.key` (in the container `/app/data/secrets/evidence-id.key`).
   - **Back up this file with the data directory.**
   - The key is created automatically only when the database holds no evidence: no row in
@@ -309,8 +309,8 @@ Details: [SANDBOX.md](SANDBOX.md), "What `off` mode refuses to task runs and ret
     an admin restores it and calls `POST /api/evidence/id-key/reload`, or explicitly rotates it
     (`POST /api/evidence/id-key/rotate`, `{"confirm":"rotate"}`, audited).
   - A key left in the binary directory by a pre-release build is moved once, atomically.
-  - **First upgrade of a deployment that already has evidence** *(owner decision Q11, option 1; PENDING #670 + #731 at
-    `ff47b20e`)*.
+  - **First upgrade of a deployment that already has evidence** *(owner decision Q11, option 1; MERGED #670 + #731
+    via #813 `2f67ed57`)*.
     v0.8.9m has no evidence ID key, so there is no key to restore. The first v0.9.0m start on a database with a finding
     evidence snapshot or a task archive creates **no** key, at that or any later start, and serves no public evidence
     IDs. `GET /api/evidence/id-key` (admin) reports `"state":"missing"` with `detail` (why) and `remedy` (what to do);
@@ -323,8 +323,8 @@ Details: [SANDBOX.md](SANDBOX.md), "What `off` mode refuses to task runs and ret
     public evidence ID. Exact procedure: README, "First start after upgrading from v0.8.9m: evidence public-ID key".
     A deployment without evidence gets its key created at the first start. Automatic first-upgrade initialisation is
     deferred (#730).
-- **One-time SQLite maintenance** *(PENDING #670 at `ceb0dd54`; the F1 part below is still under its independent
-  delta review)*: after the upgrade, traffic stores are sanitized in the background.
+- **One-time SQLite maintenance** *(MERGED #670 via #813 `2f67ed57`; the F1 part below was reviewed under
+  #670 at `b9c95559`)*: after the upgrade, traffic stores are sanitized in the background.
   - Stores up to 64 MiB are compacted (VACUUM) automatically.
   - Larger stores stay *physical cleanup pending* until an admin starts
     `POST /api/traffic/maintenance/physical-cleanup` in a maintenance window. Free space of twice the index plus 1 GiB
@@ -564,7 +564,10 @@ each of the 51 open PRs' heads with main `a5d302c5`). Owner decision on #768 (20
 migration, and **migration `5026` is the final migration of v0.9.0m**. #675, #670 and #731 make no PostgreSQL schema change; #670's
 `maintenance_state` and triggers live in the SQLite traffic store. #666 *(MERGED `b3c9ba1d`)* only sets
 `client_connection_check_interval` on the migration connection. #725 *(MERGED `e28c70a9`)* changes only how the drift
-report hashes constraint definitions (and the reference catalog hashes), not a migration. The latest migration remains **5026**. Details per migration:
+report hashes constraint definitions (and the reference catalog hashes), not a migration. #652 *(MERGED via #813
+`2f67ed57`)* adds upgrade tests only: a migration interrupted from outside the process leaves no partial state
+(`TestUpgradeV089mExternallyCancelledMigrationLeavesNoPartialState`, `TestUpgradeV089mExternallyCancelledDataMigrationIsAtomic`).
+The upgrade gate minimum on main is 275. The latest migration remains **5026**. Details per migration:
 [schema-upgrade.md](schema-upgrade.md).
 
 ## Upgrade procedure
@@ -601,7 +604,7 @@ report hashes constraint definitions (and the reference catalog hashes), not a m
    - if `evidence_id_key.state` is `missing` on an installation upgraded from v0.8.9m with evidence: create the key once
      as described in the README, "First start after upgrading from v0.8.9m: evidence public-ID key"
      (`POST /api/evidence/id-key/rotate`, `{"confirm":"rotate"}`, audited as `initialize`), then back up `./data`
-     again *(PENDING #670 + #731)*;
+     again *(MERGED #670 + #731 via #813 `2f67ed57`)*;
    - `GET /api/traffic/maintenance`;
    - the log for `[asm] legacy import: schedule=… refused` and `[asm] legacy protection: …` lines;
    - `GET /api/detection/status` → `validation.sigma_compiler_refused`, if the Sigma compiler is configured.
@@ -643,7 +646,7 @@ report hashes constraint definitions (and the reference catalog hashes), not a m
   upgraded database without a restore is refused ("unknown migration applied") unless `ARTEX_SCHEMA_ALLOW_NEWER` is
   set; do not rely on that.
 - A restored pre-upgrade `data/` directory brings back the unsanitized traffic stores and legacy files until the #670
-  remediation runs again at the next v0.9.0m start, including one physical cleanup *(PENDING #670)*. Rotate the
+  remediation runs again at the next v0.9.0m start, including one physical cleanup *(MERGED #670 via #813 `2f67ed57`)*. Rotate the
   affected proxy credentials regardless.
 - **Rollback, then upgrade again, with a refused legacy import** *(MERGED #675 `3491156f`)*. Suppose v0.9.0m refused a truncated
   legacy schedule, which stays pending, and you then roll back to v0.8.9m. v0.8.9m imports that schedule as it always
@@ -665,7 +668,7 @@ report hashes constraint definitions (and the reference catalog hashes), not a m
 ## References
 
 Tracker #559 · #673/#674 · #615/#677 · #556/#676 · #386/#675 · #656/#662/#670 · #657/#664 · #668/#671 · #658/#659 ·
-#555/#661 · #663/#705 · #691/#694 · #239/#598/#711 · #610/#707/#712 · #393/#652/#666/#714/#722/#725 · #715 ·
+#555/#661 · #663/#705 · #691/#694 · #239/#598/#711 · #610/#707/#712 · #393/#652/#666/#714/#722/#725/#813 · #715 ·
 #717/#720 · #721/#723 · #553 · #689 · #672 · #678 · #647 · #728 · #729 · #600 · #741 · #736/#734 · #748/#750 ·
-#747/#762/#770/#771 · #749 · #731 · #753 · #768/#769 · #426 ·
+#747/#762/#770/#771 · #749 · #731 · #753 · #768/#769 · #426/#801/#815 · #794/#806/#805 · #797 ·
 #772/#775/#783 · #773/#781 · #774/#784/#787 · #777/#782 · #780/#786 · #776 · #779

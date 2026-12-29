@@ -335,8 +335,6 @@ All notable changes to this project are documented in this file. The format is b
   prefixes and equivalent decompositions keep the cycle revision, and canonicalization never broadens the set.
   `CycleEvidenceID` is a type distinct from work item IDs. No production code references them; no behaviour changes.
 
-### Security: the recording proxy no longer forwards or stores proxy credentials and hop-by-hop headers (Refs #656)
-
 ### Security: proxy credentials recorded before #656 are removed from the traffic store, the search index and legacy files, and filtered from finding evidence (Refs #656)
 
 - Before #656 the recording proxy stored the client's `Proxy-Authorization` in request heads. Old full-text index
