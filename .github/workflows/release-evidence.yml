@@ -7,6 +7,12 @@
 #                  that every top-level test of ./server is in exactly one partition.
 #   mutations      optional: every testdata/mutations/<id>/*.patch must make a selected test fail an assertion
 #                  (build failure, panic, timeout or infrastructure error = INVALID, never a kill).
+#   gate4          scripts/upgrade-gate-v089m.sh of that commit (#559 Gate 4: upgrade from the real v0.8.9m, rollback,
+#                  restore drills, the #772 findings in the task view) against throwaway PostgreSQL containers on the
+#                  runner's own Docker. The tag must name 5f515ca4...; the modules of both trees are downloaded and
+#                  verified against their go.sum before the gate builds offline (GOPROXY=off). PASS only with every
+#                  required check (scripts/release-evidence/gate4-required.txt) PASS; NOT_RUN only for the checks the
+#                  gate documents as target-dependent, derived here from the tested tree and listed in the record.
 #   record         the evidence record: code SHA, workflow SHA, run ID/attempt, image provenance ("RC digest" or
 #                  "REBUILD, not RC digests"), base image digests, and PASS / FAIL / NOT_RUN per gate with SKIPs apart.
 #
@@ -530,10 +536,193 @@ jobs:
           path: evidence/
           retention-days: 90
 
+  # Gate 4 (#559): the upgrade gate from the real release v0.8.9m. Its server is the OFFICIAL linux-amd64 binary of the
+  # v0.8.9m GitHub release, verified against that release's SHA256SUMS (Q-C2); the probe and a comparison rebuild are
+  # built from the tag's source and never stand in for the official binary. The tested commit is checked out
+  # in target/ so that the gate's clean-checkout precondition (P1) sees only that commit; the evidence tools and the
+  # evidence stay outside it.
+  gate4:
+    needs: [meta, selftest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      FROM_TAG: v0.8.9m
+      FROM_COMMIT: 5f515ca41af5c6020ef0a7cb663b8b66b3e56e95
+      # The merge of #783 (task view of the findings without a node, #772): on a ref that contains it, D3e must PASS.
+      D3E_FIX_COMMIT: f3ba1b395e67e35fa2d1fa68bfc78e380832be03
+      PG_IMAGE: postgres:16-alpine
+      # Only the toolchain setup-go installs; never a download of another one (the gate builds offline).
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+          path: target
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: Evidence tools from the workflow's own commit (never from the tested ref)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .evidence-tools
+          persist-credentials: false
+          sparse-checkout: scripts/release-evidence
+      - name: Fingerprint the evidence tools
+        run: |
+          set -euo pipefail
+          find .evidence-tools -type f -not -path '*/.git/*' -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/evidence-tools.sha256"
+          wc -l < "$RUNNER_TEMP/evidence-tools.sha256"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: target/go.mod
+          # No Actions cache: nothing the tested code built or downloaded is saved for another workflow (release.yml
+          # restores main's caches), and the gate's offline build uses no restored GOCACHE that go mod verify cannot check.
+          cache: false
+      - name: The commit, the tag and the modules of both trees (online, verified against go.sum)
+        env:
+          SHA: ${{ needs.meta.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          [ "$(git -C target rev-parse HEAD)" = "$SHA" ] || { echo "::error::checked out $(git -C target rev-parse HEAD), want $SHA"; exit 1; }
+          echo "$SHA" > evidence/sha.txt
+          tag_commit=$(git -C target rev-parse --verify -q "refs/tags/$FROM_TAG^{commit}") || { echo "::error::tag $FROM_TAG is not in the checkout"; exit 1; }
+          [ "$tag_commit" = "$FROM_COMMIT" ] || { echo "::error::tag $FROM_TAG names $tag_commit, want $FROM_COMMIT"; exit 1; }
+          tag_export="$RUNNER_TEMP/tag-export"
+          mkdir -p "$tag_export"
+          git -C target archive "$FROM_COMMIT" | tar -x -C "$tag_export"
+          want_go=$(go env GOVERSION)
+          # go mod download checks every module against go.sum (and sum.golang.org for one go.sum lacks); go mod verify
+          # rehashes the module cache against go.sum. Neither go.mod nor go.sum may change: hashed before and after.
+          for tree in target "$tag_export"; do
+            before=$(cat "$tree/go.mod" "$tree/go.sum" | sha256sum)
+            (cd "$tree" && go mod download && go mod verify)
+            [ "$(cat "$tree/go.mod" "$tree/go.sum" | sha256sum)" = "$before" ] || { echo "::error::go.mod or go.sum of $tree changed during the download"; exit 1; }
+          done
+          {
+            echo "code SHA: $SHA"
+            echo "run: $RUN_ID attempt $RUN_ATTEMPT"
+            echo "tag $FROM_TAG -> $tag_commit (tag object type $(git -C target cat-file -t "refs/tags/$FROM_TAG"), tree $(git -C target rev-parse "$FROM_COMMIT^{tree}"))"
+            echo "toolchain: $(go version) (GOVERSION $want_go, GOTOOLCHAIN $GOTOOLCHAIN)"
+            echo "go.mod go/toolchain lines: target [$(grep -E '^(go|toolchain) ' target/go.mod | paste -sd' ')], $FROM_TAG [$(grep -E '^(go|toolchain) ' "$tag_export/go.mod" | paste -sd' ')]"
+            echo "go.sum sha256: target $(sha256sum < target/go.sum | cut -d' ' -f1), $FROM_TAG $(sha256sum < "$tag_export/go.sum" | cut -d' ' -f1)"
+            echo "go mod verify: both trees: all modules verified"
+            echo "v0.8.9m probe (seed, start): REBUILD from tag source $tag_commit, a test tool"
+            echo "v0.8.9m comparison rebuild of cmd/artex: from tag source $tag_commit (go build -trimpath, build.sh ldflags, without -tags embedui and -X main.version); additional evidence only, never the server under test"
+          } | tee evidence/integrity.txt
+          rm -rf "$tag_export"
+      - id: official
+        name: The official v0.8.9m release binary, verified against the release's SHA256SUMS
+        # Read-only GITHUB_TOKEN (contents: read), no secret. The archives carry no signature; if the release ever
+        # publishes one (a .sig/.pem/.sigstore/.intoto asset) or GitHub holds an attestation for the archive, it is
+        # verified, else its absence is recorded.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          rel="$RUNNER_TEMP/release-$FROM_TAG"; mkdir -p "$rel"
+          zip="artex-${FROM_TAG#v}-linux-amd64.zip"
+          gh release download "$FROM_TAG" -R "$REPO" -p SHA256SUMS -p "$zip" -D "$rel"
+          grep -E "^[0-9a-f]{64}  (\./)?$zip\$" "$rel/SHA256SUMS" | sed "s#  \./#  #" > "$rel/zip.sum"
+          [ "$(wc -l < "$rel/zip.sum")" -eq 1 ] || { echo "::error::SHA256SUMS of $FROM_TAG lists $zip $(wc -l < "$rel/zip.sum") times, want once"; exit 1; }
+          (cd "$rel" && sha256sum --strict -c zip.sum) || { echo "::error::$zip does not match the release's SHA256SUMS"; exit 1; }
+          zip_sum=$(cut -d' ' -f1 "$rel/zip.sum")
+          api=$(gh release view "$FROM_TAG" -R "$REPO" --json assets --jq ".assets[] | select(.name == \"$zip\") | .digest")
+          [ "$api" = "sha256:$zip_sum" ] || { echo "::error::GitHub's asset digest of $zip ($api) differs from SHA256SUMS"; exit 1; }
+          sigs=$(gh release view "$FROM_TAG" -R "$REPO" --json assets --jq '.assets[].name' | grep -E '\.(sig|pem|sigstore|sigstore\.json|intoto\.jsonl|bundle)$' || true)
+          # An attestation lookup that fails for any reason but "none exists" (HTTP 404) fails the step.
+          att_n=0
+          if ! att_n=$(gh api "repos/$REPO/attestations/sha256:$zip_sum" --jq '.attestations | length' 2> "$rel/att.err"); then
+            grep -q 'HTTP 404' "$rel/att.err" || { echo "::error::attestation lookup failed: $(head -c 200 "$rel/att.err")"; exit 1; }
+            att_n=0
+          fi
+          if [ "$att_n" -gt 0 ]; then
+            gh attestation verify "$rel/$zip" -R "$REPO" || { echo "::error::the attestation of $zip does not verify"; exit 1; }
+            att="attestation: $att_n, verified (gh attestation verify)"
+          else
+            att="attestation: none published for the archive (GitHub API: 404)"
+          fi
+          [ -z "$sigs" ] || { echo "::error::the release publishes signature files ($sigs): add their verification to this step"; exit 1; }
+          unzip -q "$rel/$zip" -d "$rel/x"
+          bin="$rel/x/artex-${FROM_TAG#v}-linux-amd64/artex"
+          if [ ! -f "$bin" ] || [ -L "$bin" ]; then echo "::error::$zip has no artex-${FROM_TAG#v}-linux-amd64/artex"; exit 1; fi
+          chmod 0755 "$bin"
+          bin_sum=$(sha256sum < "$bin" | cut -d' ' -f1)
+          {
+            echo "v0.8.9m server under test: OFFICIAL release binary"
+            echo "  release $FROM_TAG asset $zip sha256 $zip_sum: matches SHA256SUMS (sha256 of SHA256SUMS $(sha256sum < "$rel/SHA256SUMS" | cut -d' ' -f1)) and GitHub's asset digest"
+            echo "  signature files: none published; $att"
+            echo "  binary artex-${FROM_TAG#v}-linux-amd64/artex sha256 $bin_sum ($(file -b "$bin" | cut -c1-120))"
+          } | tee -a evidence/integrity.txt
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+          echo "sha256=$bin_sum" >> "$GITHUB_OUTPUT"
+      - name: The PostgreSQL image (pulled once; the gate pins it to its digest and never pulls)
+        run: |
+          set -euo pipefail
+          docker pull -q "$PG_IMAGE" >/dev/null
+          echo "postgres image: $PG_IMAGE = $(docker image inspect -f '{{index .RepoDigests 0}}' "$PG_IMAGE") (image id $(docker image inspect -f '{{.Id}}' "$PG_IMAGE"))" | tee -a evidence/integrity.txt
+          { echo "## docker version"; docker version; echo "## uname"; uname -a; } > evidence/host.txt 2>&1
+      - name: Run Gate 4 (scripts/upgrade-gate-v089m.sh of the tested commit, offline builds)
+        env:
+          SHA: ${{ needs.meta.outputs.sha }}
+          OFFICIAL_BIN: ${{ steps.official.outputs.bin }}
+          OFFICIAL_SHA256: ${{ steps.official.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          # The NOT_RUN the gate documents as target-dependent, decided from the tested tree by the gate's own
+          # conditions: D3b/D6b without traffic/remediate.go, D3c/D7c without evidenceid/ (#670), D3e only without the
+          # task view of #783 on a ref that does not contain it. Nothing else may be NOT_RUN.
+          allow=(); must=()
+          [ -f target/traffic/remediate.go ] || allow+=(D3b D6b)
+          [ -d target/evidenceid ] || allow+=(D3c D7c)
+          if git -C target merge-base --is-ancestor "$D3E_FIX_COMMIT" HEAD; then must+=(D3e)
+          elif ! grep -q '^func (d \*DB) TaskFindingsWithoutNode(' target/db/findings.go; then allow+=(D3e); fi
+          allow_csv=$(IFS=,; echo "${allow[*]:-}"); must_csv=$(IFS=,; echo "${must[*]:-}")
+          echo "allowed NOT_RUN (target-dependent): [${allow_csv}]; must PASS: [${must_csv}]" | tee -a evidence/integrity.txt
+          rc=0
+          UPGRADE_GATE_TARGET="$SHA" UPGRADE_GATE_ALLOW_NOT_RUN="$allow_csv" UPGRADE_GATE_FROM_TAG="$FROM_TAG" \
+            UPGRADE_GATE_FROM_COMMIT="$FROM_COMMIT" UPGRADE_GATE_PG_IMAGE="$PG_IMAGE" UPGRADE_GATE_FROM_SERVER_BIN="$OFFICIAL_BIN" \
+            target/scripts/upgrade-gate-v089m.sh > evidence/gate4.log 2>&1 || rc=$?
+          # The binaries the gate built and ran (full sha256, from its build and server lines).
+          grep -E '^upgrade-gate-v089m: INFO (build(:| tag | head )|server v0\.8\.9m: |probe v0\.8\.9m: )' evidence/gate4.log | tee -a evidence/integrity.txt || true
+          # The gate must have run the official binary (a gate without UPGRADE_GATE_FROM_SERVER_BIN ignores it).
+          grep -qF "upgrade-gate-v089m: INFO server $FROM_TAG: OFFICIAL prebuilt binary sha256 $OFFICIAL_SHA256;" evidence/gate4.log \
+            || { echo "::error::the gate did not run the official $FROM_TAG binary (sha256 $OFFICIAL_SHA256)"; rc=1; }
+          cmpl=$(grep -oE "rebuild from tag source sha256 [0-9a-f]{64} is (NOT )?IDENTICAL" evidence/gate4.log || true)
+          echo "official vs rebuild: ${cmpl:-no comparison line} (the verdict never uses the rebuild)" | tee -a evidence/integrity.txt
+          [ "$(git -C target status --porcelain | wc -l)" -eq 0 ] || { echo "::error::the gate left the checkout dirty"; rc=1; }
+          left=$(docker ps -a -q --filter name=artex-upgrade-gate-v089m | wc -l)
+          [ "$left" -eq 0 ] || { echo "::error::the gate left $left container(s) behind"; rc=1; }
+          vrc=0
+          sha256sum --quiet -c "$RUNNER_TEMP/evidence-tools.sha256" || { echo "::error::the evidence tools changed during the gate"; exit 1; }
+          python3 -I "$EVIDENCE_TOOLS/gotest.py" gate4 evidence/gate4.log --exit "$rc" \
+            --required-file "$EVIDENCE_TOOLS/gate4-required.txt" --allow-not-run "$allow_csv" --must-pass "$must_csv" \
+            > evidence/gate4.md || vrc=$?
+          { echo "### Gate 4 (upgrade from $FROM_TAG), exit $rc"; grep -E '^upgrade-gate-v089m: (RESULT|checks:|NOT_RUN allowed)' evidence/gate4.log || true; echo; cat evidence/gate4.md; } | tee -a "$GITHUB_STEP_SUMMARY"
+          passes=$(grep -c '^VERDICT: PASS$' evidence/gate4.md || true)
+          if [ "$vrc" -ne 0 ] || [ "$passes" -ne 1 ]; then echo "::error::Gate 4: verdict exit $vrc, $passes PASS line(s), gate exit $rc"; exit 1; fi
+      - name: Containers and volumes left behind
+        if: always()
+        run: |
+          { docker ps -a; docker volume ls; } | tee evidence/leftovers.txt
+      - name: Evidence tools unchanged after the test steps
+        if: always()
+        run: sha256sum --quiet -c "$RUNNER_TEMP/evidence-tools.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: gate4-${{ needs.meta.outputs.sha }}
+          path: evidence/
+          retention-days: 90
+
   # The evidence record of this run: code SHA, workflow SHA, run ID and attempt, image provenance and digests,
   # base image digests, and one row per gate with PASS / FAIL / NOT_RUN and the per-test SKIPs listed apart.
   record:
-    needs: [meta, selftest, b19-live, race-sandbox, race-server-plan, race-server, mutations]
+    needs: [meta, selftest, b19-live, race-sandbox, race-server-plan, race-server, mutations, gate4]
     if: always() && needs.meta.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
