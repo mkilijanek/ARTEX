@@ -1,7 +1,7 @@
 # Upgrading to v0.9.0m
 
 > **Status: draft.** This page is filled in as the v0.9.0m release blockers merge (tracker #559).
-> State as of main `2d0b1cc6` (2026-12-28). Every item carries a marker:
+> State as of main `2f67ed57` (2026-12-29). Every item carries a marker:
 > - *(MERGED #NNN `<merge commit>`)*: on main. MERGED is not VERIFIED: no item has been verified on a release
 >   candidate.
 > - *(PENDING #NNN at `<head>`)*: owner-approved behaviour whose PR has not merged. The text follows the PR at the head
@@ -13,12 +13,13 @@
 v0.9.0m is a stabilization release. It changes some defaults to **fail closed**. Read the
 breaking changes before upgrading a deployment that runs without root, without tool isolation, or that uses the
 recording proxy from the host. Image tool removals affect custom skills and scan presets that call the removed
-tools: subfinder *(MERGED #600)*; fingerprintx, the worker's SSH client and the panel's Java/jadx are *PENDING*
-(breaking changes 7–9).
+tools: subfinder *(MERGED #600)*, fingerprintx *(MERGED #736)*, the worker's SSH client *(MERGED #750)* and the
+panel's Java, jadx and build toolchain *(MERGED #762)* (breaking changes 7–9). Task runs and finding retests now
+enforce their task scope in every sandbox mode, and remote MCP tools are disabled for them (breaking change 10).
 
 ## Breaking changes
 
-### 1. Agent tools require enforced tool isolation *(PENDING #674 at `f6490799`; closes #673)*
+### 1. Agent tools require enforced tool isolation *(MERGED #674 `d53f63c4`; closes #673)*
 
 Before v0.9.0m, a deployment whose tool isolation was not `enforced` (binary installs, non-root or `cap_drop: ALL`
 containers, `ARTEX_TOOL_ISOLATION=off`, hosts whose status is `degraded`) still ran agents with tools and only logged
@@ -72,7 +73,7 @@ One check, `sandbox.Authorize`, decides who may hold execution-capable tools:
      interception).
    - **This is not a supported multi-user deployment.** Rootless isolation is not part of this release.
 
-#### Server-native operations are not agent tool execution *(PENDING #674; holds only after #615 → #677 → #674 merge; #615 MERGED `49d8fd5b`)*
+#### Server-native operations are not agent tool execution *(MERGED #674 `d53f63c4`, after #615 `49d8fd5b` and #677 `290310ac`)*
 
 Owner decision Q1 on #673 (2026-12-26). The finding detector's six tools and the ASM agent's thirteen tools are
 reviewed **server-native operations**: code-owned tools that run inside the server process. They run in every
@@ -92,9 +93,9 @@ state. Any operation outside this boundary is subject to the matrix.
 
 **The detector's Sigma compiler validation is not server-native.** It starts the operator's configured compiler as an
 external process with model-written input, and is refused unless isolation is `enforced` (breaking change 4, #677).
-The exception of #674 holds only together with that gate, so #615 and #677 must merge before #674.
+The exception of #674 holds only together with that gate; #615 and #677 merged before #674, as required.
 
-### 2. Task archives are admin-only *(PENDING #674 at `f6490799`)*
+### 2. Task archives are admin-only *(MERGED #674 `d53f63c4`)*
 
 Creating, listing, reading, restoring and deleting task archives, including the batch routes, now requires the
 admin role; an analyst gets `403 forbidden_role`. This supersedes #77 AC10. The web UI shows the archive actions to
@@ -107,7 +108,7 @@ administrators only.
 - Archive contents, package paths, search strings and credentials are never logged.
 - Object-level task and archive ownership is not part of this release (#678, post-0.9.0m).
 
-### 3. `ARTEX_ALLOW_ANALYSTS_WITHOUT_ISOLATION` is deprecated *(PENDING #674; removal: #689, post-0.9.0m)*
+### 3. `ARTEX_ALLOW_ANALYSTS_WITHOUT_ISOLATION` is deprecated *(MERGED #674 `d53f63c4`; removal: #689, post-0.9.0m)*
 
 Creating an analyst account still requires isolation `enforced`. The variable still lets an administrator create
 analyst accounts while isolation is not enforced, but those analysts get no tools and are read-only (breaking
@@ -115,7 +116,7 @@ change 1), so it grants nothing else. Setting it logs a deprecation warning at s
 (`[accounts] WARNING ARTEX_ALLOW_ANALYSTS_WITHOUT_ISOLATION is deprecated and will be removed (#689) ...`). Its removal
 is tracked in #689 for a release after v0.9.0m.
 
-### 4. Sigma compiler requires enforced isolation and trusted paths *(PENDING #677 at `3dc72d68`; #615 MERGED `49d8fd5b`; #556)*
+### 4. Sigma compiler requires enforced isolation and trusted paths *(MERGED #677 `290310ac`; #615 MERGED `49d8fd5b`; #556)*
 
 When `ARTEX_DETECT_SIGMA_COMPILER` is set, the compiler runs only while tool isolation is exactly `enforced`
 (`degraded` is refused too). The check runs at startup and before every compile; a refused compile starts no process
@@ -131,7 +132,7 @@ refused until restart, and `GET /api/detection/status` reports `validation.sigma
 - `scripts/detect/sigma_to_kql.py` refuses `diskcache`, `sigma.data.mitre*` and `sigma.validators` at run time
   (exit 3, "prohibited import refused"). This is defense in depth, not remediation (see "Dependency exception").
 
-### 5. Recording proxy is no longer published on the host *(PENDING #664 at `139a0995`; #657)*
+### 5. Recording proxy is no longer published on the host *(MERGED #664 `81d8dd8b`; #657)*
 
 The recording proxy now listens on `127.0.0.1:8788` inside the container, and the shipped Compose files no longer
 publish port 8788.
@@ -143,7 +144,7 @@ publish port 8788.
   `-proxy :8788` restores the old exposure and is not supported.
 - In-container consumers (WebFetch, the http tool, tool processes) are unchanged.
 
-### 6. Legacy ASM import refuses truncated or invalid artifacts *(PENDING #675 at `c4822487`; #386)*
+### 6. Legacy ASM import refuses truncated or invalid artifacts *(MERGED #675 `3491156f`; #386)*
 
 The one-time import of pre-durable ASM history (schedules not yet imported by v0.8.9m) now **refuses the whole
 schedule** when an `assets.json` in its bounded import selection is truncated (`artifact_truncated`), invalid, empty or
@@ -181,7 +182,7 @@ whitespace-only (`artifact_invalid`), or a well-formed list with a field this re
   or the artifact; report it on #386. See [schema-upgrade.md](schema-upgrade.md), "Refused artifacts", for the
   operator procedure and the queries.
 
-### 7. fingerprintx is removed from the images *(PENDING #736 at `e2adeccb`; owner decision Q10a; #553)*
+### 7. fingerprintx is removed from the images *(MERGED #736 `f15337cc`; owner decision Q10a; #553)*
 
 The bundled fingerprintx 1.1.4 was built with Go 1.19.5 and carries four CRITICAL findings. The build removes both the
 binary and bbot's `fingerprintx` module from the panel image and the tools base image. Removing only the binary is not
@@ -197,7 +198,7 @@ again into the tool home.
 - A maintained replacement is evaluated after the release (#734).
 - The image build of this change depends on #741 (Ansible collections, below).
 
-### 8. The worker image has no SSH client *(PENDING #750 at `f98459fe`; #748)*
+### 8. The worker image has no SSH client *(MERGED #750 `b0f88e20`; #748)*
 
 `openssh-client` (CRITICAL CVE-2026-60002, reachable: an agent could `ssh` to a hostile server) is removed from the
 per-task worker image (`Dockerfile.worker`), and the build fails if it or `ssh`, `scp`, `sftp` or `ssh-keyscan`
@@ -209,16 +210,74 @@ returns.
 - The panel image already had no `openssh-client`. Panel, runner and egress images are unchanged by this item.
 - If your own skills or prompts use SSH from the worker, they stop working.
 
-### 9. Java and jadx are removed from the panel image *(PENDING, no PR yet; owner decision of 2026-12-27 on #559, #747)*
+### 9. Java, jadx and the build toolchain are removed from the panel image *(MERGED #762 `a5d302c5`; owner decisions of 2026-12-27 and 2026-12-28 on #747)*
 
-Owner decision: the panel image no longer ships Java or jadx; both stay available in the `full` variant of the tools
-base image (`docker/base/Dockerfile`), and bbot must not install them again at run time. Build-only dependencies are
-removed after compilation. Expect bbot modules that need Java (such as `jadx`) to be unavailable in the panel image.
-The exact list, the updated tool profiles and the verification follow the PR.
+Owner decision (#747 items 2 and 4): the panel image no longer ships Java (default-jre, OpenJDK 17) or jadx, and the
+packages bbot's `--install-all-deps` installed only to compile massdns, masscan and medusa are purged after the build:
+gcc/cc, make, autoconf, automake, libtool, the `-dev` headers (libc6-dev, linux-libc-dev, libssl-dev,
+libpcap0.8-dev), binutils (`strings`, `objdump`, `readelf`, `nm`), `lsb_release` and python3-apt. The removed package
+names are listed in `/usr/share/artex/panel-removed-packages.txt` inside the image. The build fails if Java, gcc, make,
+linux-libc-dev, libc6-dev, libaom3 or python3-apt come back, or if `file` or masscan's libpcap is missing.
+
+- **Kept:** `file` (libmagic), libpcap (masscan), dnsutils, vim, and **xvfb** with its Mesa/LLVM chain. xvfb stays in
+  v0.9.0m by owner decision (2026-12-28): the api-recon browser harvest
+  (`skills/api-recon/scripts/runtime_harvest.js`) can run a headed browser (`"headless": false`), which needs it.
+  Reducing that dependency is post-release work (#770).
+- **jadx is not operational in the panel image or in the tools-base `slim` variant.** bbot still lists its `jadx`
+  module, but the module has no binary there and finds nothing; bbot does not install Java or jadx again at run time.
+  Removing or gating the module is deferred to after the release (#771). Java and jadx are available only in the
+  tools-base `full` variant (`docker/base/Dockerfile`).
+- Scripts, skills or custom tools in the panel that call `java`, `jadx`, `gcc`, `make`, `strings`, `objdump`,
+  `readelf`, `nm` or `lsb_release` stop working; run them in an image built from the `full` variant instead.
+- Python: Debian's Python 3.11 goes with python3-apt; `python3` on PATH is the image's Python 3.12.
+- Tool profiles: [SANDBOX.md](SANDBOX.md).
+
+### 10. Task scope in every sandbox mode; remote MCP disabled for task runs and retests *(MERGED #806 `f2673751`; #794, follow-up #805)*
+
+A task's authorised scope (`task_scope`), its target rules and the global target rules now apply **cumulatively** to
+every run bound to the task (its worker, planner and main-agent runs, and every turn of a finding retest, which acts
+for the task that filed the finding), whatever `ARTEX_SANDBOX` says and with or without the administrator LAB mode.
+Where a tool cannot enforce the scope in the current mode, it is refused (fail closed).
+
+- **`ARTEX_SANDBOX=off`, network tools:** `WebFetch`, its redirects and `http` custom tools are checked against the
+  task's scope in the panel's target policy (`TASK_SCOPE_DENIED`). Only operator (`manual`) and goal-agent (`agent`)
+  `task_scope` rows and the task's `allow` rules grant anything. A private, loopback or link-local target needs an
+  explicit scope CIDR, as in `required` mode. If the scope cannot be read, nothing is reached.
+- **`ARTEX_SANDBOX=off`, process tools:** task runs and retests no longer get `Bash`, `command` and `script` custom
+  tools, the interactive shell tools, the SDK background tools or stdio MCP servers (so also the skills that work
+  through `Bash`). They are withheld when the session is assembled, stdio MCP servers are not started, and a call is
+  refused again before it runs, with a message that names the mode and the reason.
+- **Remote MCP, every mode (deliberate, temporary restriction):** a remote MCP server (`http`, `sse`) makes its own
+  connections, so a task's scope cannot be enforced on them. Task runs and retests do not connect remote MCP servers
+  or get their tools, also with `ARTEX_SANDBOX=required` and in LAB; a call that still arrives is refused with a message
+  saying so. **MCP server configurations are kept**, and conversations that belong to no task use them as before.
+  Per-server and per-tool declarations, scope enforcement and per-task authorisation are follow-up #805, after the
+  release.
+- **Retests:** a retest runs under the block and allow rules of its finding's task in every mode, on every turn. A
+  retest of a finding that belongs to no task (never filed by one, or its task was deleted) is refused (HTTP 409 at
+  start; a turn of an existing one is refused and the retest sealed).
+- **Audit:** every refusal (withheld tool, refused call, MCP server not started or not connected) is written to the
+  server log as `[audit] scope-refusal …`, without the call's arguments or results. A task's own refusals are also in
+  its audit of blocked calls (`GET /api/audit?task=<id>`; in memory, lost on restart). A retest's record is the log
+  line and the retest conversation's activity trace.
+- **Unchanged:** conversations bound to no task (their own target rules, no task scope, every tool their profile
+  permits); `ARTEX_SANDBOX=required` apart from remote MCP.
+
+**Before upgrading a deployment that runs with `ARTEX_SANDBOX=off`:**
+- An existing task with **no approved scope** (no `manual` or `agent` `task_scope` row and no `allow` rule, or a scope
+  that cannot be read) reaches **nothing**: every `WebFetch` and `http` call of its runs and retests is refused with
+  `TASK_SCOPE_DENIED`. Review each task's scope and add its targets (the scope list on the task's Overview tab,
+  `POST /api/tasks/<id>/scope`, or `allow` rules), with explicit CIDRs for private targets, before resuming it.
+- Work that needs `Bash` or other process tools, or stdio MCP, needs `ARTEX_SANDBOX=required` (the default), which
+  runs them in the task's worker behind its egress proxy.
+- Custom skills or presets that call remote MCP tools in task runs or retests stop working in every mode until #805.
+
+Details: [SANDBOX.md](SANDBOX.md), "What `off` mode refuses to task runs and retests", and
+[mcp-remote-clients.md](mcp-remote-clients.md).
 
 ## Security changes (no action needed unless noted)
 
-- **Recording proxy credentials** *(PENDING #662 at `9846e5fc`, then #670 at `ceb0dd54`; #656; merge order #662 → #670 → #731)*. Two separate
+- **Recording proxy credentials** *(MERGED #662, #670 and #731 together via #813 `2f67ed57`; #656)*. Two separate
   policies apply:
   - *Forwarding:* requests the recording proxy and the egress forwarder pass on lose every RFC 9110 hop-by-hop header
     and every header named in `Connection` (a WebSocket handshake keeps `Connection` and `Upgrade`). The target no
@@ -240,7 +299,7 @@ The exact list, the updated tool profiles and the verification follow the PR.
   - End-to-end headers (`Authorization`, `Cookie`, custom headers) and bodies are still recorded unchanged. A task
     archive or export is therefore **not guaranteed to be free of sensitive data**. A sanitized derivative archive
     format is not part of this release (#672).
-- **Public evidence IDs** *(PENDING #670 at `ceb0dd54`)* are HMAC-derived (`ev1_…`) with a key in
+- **Public evidence IDs** *(MERGED #670 via #813 `2f67ed57`)* are HMAC-derived (`ev1_…`) with a key in
   `<data>/secrets/evidence-id.key` (in the container `/app/data/secrets/evidence-id.key`).
   - **Back up this file with the data directory.**
   - The key is created automatically only when the database holds no evidence: no row in
@@ -250,8 +309,8 @@ The exact list, the updated tool profiles and the verification follow the PR.
     an admin restores it and calls `POST /api/evidence/id-key/reload`, or explicitly rotates it
     (`POST /api/evidence/id-key/rotate`, `{"confirm":"rotate"}`, audited).
   - A key left in the binary directory by a pre-release build is moved once, atomically.
-  - **First upgrade of a deployment that already has evidence** *(owner decision Q11, option 1; PENDING #670 + #731 at
-    `ff47b20e`)*.
+  - **First upgrade of a deployment that already has evidence** *(owner decision Q11, option 1; MERGED #670 + #731
+    via #813 `2f67ed57`)*.
     v0.8.9m has no evidence ID key, so there is no key to restore. The first v0.9.0m start on a database with a finding
     evidence snapshot or a task archive creates **no** key, at that or any later start, and serves no public evidence
     IDs. `GET /api/evidence/id-key` (admin) reports `"state":"missing"` with `detail` (why) and `remedy` (what to do);
@@ -264,8 +323,8 @@ The exact list, the updated tool profiles and the verification follow the PR.
     public evidence ID. Exact procedure: README, "First start after upgrading from v0.8.9m: evidence public-ID key".
     A deployment without evidence gets its key created at the first start. Automatic first-upgrade initialisation is
     deferred (#730).
-- **One-time SQLite maintenance** *(PENDING #670 at `ceb0dd54`; the F1 part below is still under its independent
-  delta review)*: after the upgrade, traffic stores are sanitized in the background.
+- **One-time SQLite maintenance** *(MERGED #670 via #813 `2f67ed57`; the F1 part below was reviewed under
+  #670 at `b9c95559`)*: after the upgrade, traffic stores are sanitized in the background.
   - Stores up to 64 MiB are compacted (VACUUM) automatically.
   - Larger stores stay *physical cleanup pending* until an admin starts
     `POST /api/traffic/maintenance/physical-cleanup` in a maintenance window. Free space of twice the index plus 1 GiB
@@ -273,8 +332,8 @@ The exact list, the updated tool profiles and the verification follow the PR.
   - Status: `GET /api/traffic/maintenance`. Physical cleanup is never reported `done` before the VACUUM succeeded.
   - An administrator's physical cleanup, normal or forced, is refused with **409** (`ErrCleanupNotReady`) while a
     remediation pass or catch-up is running or index sanitization is not complete; a refused forced request changes
-    nothing (`physical_invalidated` stays as it was). Retry when `GET /api/traffic/maintenance` shows the logical
-    sanitization done.
+    nothing (`physical_invalidated` stays as it was). Retry when `GET /api/traffic/maintenance` shows
+    `logical_sanitization` done and no `maintenance_activity`.
   - **Downgrade, then upgrade again (owner decision F1, option A).** Triggers stored in `index.sqlite` record every
     write by another build, v0.8.9m included, in the same transaction as the write. At the next v0.9.0m start, a
     recorded foreign write, a leftover marker of an unclean shutdown, or a missing or altered trigger puts physical
@@ -288,13 +347,72 @@ The exact list, the updated tool profiles and the verification follow the PR.
 - **WebFetch / http tool:** domain targets in scope work again in sandbox-required mode *(MERGED #659 `0c38a051`;
   #658)*.
 - **Loopback detection:** the recording-proxy checks recognise IPv4-mapped loopback and unspecified addresses
-  (`[::ffff:127.0.0.1]` and similar) *(PENDING #671 at `f2426e1c`; #668)*.
+  (`[::ffff:127.0.0.1]` and similar) *(MERGED #671 `e732df2c`; #668)*.
+- **Task workers see the panel's task path** *(MERGED #782 `1d1eb8ed`; split from #777; corrected by #797)*. The agent is given
+  absolute panel paths (`<data>/tasks/<id>/...`, for example attachments), but its Bash runs in the worker, where the
+  task directory was mounted only at `/workspace`. A new worker now mounts the same task directory a second time at the
+  panel's task path, when that path is a usable container path (absolute, not `/`, not covering `/workspace`, `/tmp`,
+  `/home/exec` or a system directory). Same source, no parent or sibling task directory, no new capability, network
+  or environment; the exec working directory stays confined to `/workspace`. **Existing workers keep `/workspace`
+  only** until the runner replaces them; they are not recreated for this. With the shipped compose files
+  (`ARTEX_WORKSPACE_ROOT=/app/data/tasks`) both paths name the same directory.
+  - **A workspace root inside the worker's own scratch space gets `/workspace` only** *(MERGED #797 `4e3b4c05`)*. With
+    #782 alone, an `ARTEX_WORKSPACE_ROOT` under `/tmp` or `/home/exec` put the second path inside the worker's tmpfs,
+    and a worker's `rm -rf /tmp/*` deleted the task's files on the host (found by the B19 live test on #782's merge
+    commit). The runner now leaves the second path out, keeps `/workspace` only and logs why, when the path is equal to,
+    a parent of or inside `/tmp` or `/home/exec`, checked after normalisation. The shipped compose files are not
+    affected. A worker that already exists keeps the mounts it was created with until the runner replaces it for its own
+    reasons; no worker of an active task is recreated or interrupted for this.
+- **Model-judge interception decisions are classified as `model` again** *(MERGED #769 `3ac5ea97`; owner decision
+  on #768, option A; known issue fixed)*. The interception judge writes its reasons with the prefix `[model]`, but the
+  classifier compared against `[Model]`, so every model-judge decision was stored and listed as `decision_source:
+  unknown` and the `decision_source=model` filter missed them. The prefix now matches in any letter case when a
+  decision is recorded, listed, filtered or restored from a task archive. **No migration and no data rewrite:**
+  stored values stay as they are, and a historical row stored as `unknown` with no rule and a `[model]` reason is
+  read as `model`; listing, filtering and archive restore use the same expression. The classification is a label
+  only and plays no part in authorization. Migration `5026` stays the last migration of this release.
+
+## Other fixes in scope
+
+- **JSON View on the ASM run page shows the file** *(MERGED #781 `26f248b9`; fixes #773)*. The preview opened
+  below the file table, off screen, with nothing scrolled or focused, so "View" seemed to do nothing. The preview now
+  opens visibly in a loading state, is scrolled into view and focused, and reports empty files, invalid JSON and HTTP
+  errors. Web only; no backend change and no migration.
+- **ASM findings in a task without a graph** *(MERGED #783 `f3ba1b39`; #772, integrates #775 by @barteqpl; owner
+  decision variant A)*. The task's Findings tab lists the task's findings that have no graph node (ASM runs store their
+  findings without one), paged.
+  - **Operational limitation:** the findings of an ASM run that is **still running** are not shown until the run ends.
+  - **Upgrade only after active ASM runs have finished naturally; do not interrupt them for the upgrade.** A restart or
+    crash in the middle of a run can lose that run's findings; that is not new in this release.
+  - Findings written before the upgrade are visible after it, with no rescan and no data change. Verification:
+    `TestUpgradeV089mASMFindingsVisibleInTaskView` (on main).
+  - Known characteristic: the task view polls this list; at 50,000 findings one poll costs about 136 ms (p50).
+- **Finding retests run in their own sandbox** *(MERGED #784 `ac914792`; integrates #774 by @barteqpl; owner
+  decision variant A)*. Under `ARTEX_SANDBOX=required` a retest's Bash and WebFetch were refused ("missing task sandbox
+  context"). A retest now gets its own runner sandbox (`retest-<id>`: own worker, egress proxy and network) with the
+  egress scope of the task that filed the finding; it never touches the task's worker. A retest is automatic work: it
+  gets no tools unless isolation is `enforced`, also in LAB mode. A retest's WebFetch and `http` tools obey the target
+  rules of the finding's task, its file tools stay in the directory its session works in, and a retest of a finding
+  that belongs to no task is refused (see also breaking change 10).
+  - **v0.9.0m limitation: retest workspaces (`data/tasks/retest-<id>`) are not archived and not removed
+    automatically.** ARTEX never deletes retest evidence on its own: archiving a task neither packs nor removes its
+    retests' workspaces. Only deleting a task with its files removes them; a workspace whose sandbox the runner could
+    not remove is kept, counted in the response field `retest_workspaces_kept`, and logged with the `docker rm -f`
+    command. Remove such workspaces by hand as described in [SANDBOX.md](SANDBOX.md), "Finding retests". Archiving,
+    retention, recovery and removal are follow-up #787.
+- **A parallel command no longer fails because a sibling's cleanup removed the shared worker** *(MERGED #786
+  `dcfca893`; integrates #780 by @barteqpl)*. An exec whose worker was removed before its start request was sent is
+  retried once on a new worker; Kill and Delete still stop every exec admitted before them.
+  - **Behaviour change:** a pause (Kill) while a command is running now **removes the worker** instead of scanning it.
+    `/workspace`, the egress proxy and the network are kept, but state outside `/workspace` (the `/tmp` tmpfs, the
+    home directory, anything a command left in the container) is lost, and the next command gets a fresh worker. A
+    pause with nothing running keeps the worker, as before.
 
 ## Release pipeline and images
 
 - **A release publishes nothing unless the security audit of its exact commit passes** *(MERGED #661 `213e3ffd`;
   #555)*.
-- **Pre-tag candidate audit** *(PENDING #676 at `43099343`)*: before tagging, the `security-audit` workflow must be
+- **Pre-tag candidate audit** *(MERGED #676 via #814 `3e2a826d`)*: before tagging, the `security-audit` workflow must be
   green on the exact RC SHA, dispatched with `release_candidate=v0.9.0m` and `candidate_sha=<full SHA>`, and its run URL
   and SHA recorded on #559. A `PENDING` exception state in PR and weekly audits is **not** release authorization. The
   release-time audit in `release.yml` stays mandatory.
@@ -310,7 +428,7 @@ The exact list, the updated tool profiles and the verification follow the PR.
 - **subfinder is no longer in the images** *(MERGED #600 `953620fe`)*. It is not installed in the panel or the tools
   base image, and the image check fails if a `subfinder` binary is present. Skills or scans that call it directly fail
   with "command not found"; bbot 3.0.2 has no module that runs it.
-- **bbot's Ansible collections come from a hash-pinned wheel, not from Galaxy** *(PENDING #741 at `4ce27c0a`; owner
+- **bbot's Ansible collections come from a hash-pinned wheel, not from Galaxy** *(MERGED #741 `0e5a9df4`; owner
   approved subject to the supply-chain review and a full panel build)*. At image build time bbot installs
   `community.general` without a version from galaxy.ansible.com, which was down (HTTP 503) and is unsigned. The images
   now seed `community.general` 14.1.0 and `community.library_inventory_filtering_v1` 1.1.5 from the sha256-pinned PyPI
@@ -323,8 +441,9 @@ The exact list, the updated tool profiles and the verification follow the PR.
 - **Image findings (Q9)**: the owner accepted residual risk only conditionally (2026-12-26 and 2026-12-27 on #559).
   Applicable, reachable CRITICAL findings without sufficient mitigation block the release. Fixable HIGH findings have
   the deadline 2027-02-03. Findings without a fix get a monthly review and a fix within 14 days of one appearing.
-  Removals before the RC: fingerprintx (breaking change 7), `openssh-client` in the worker (breaking change 8), and
-  Java/jadx in the panel (breaking change 9). The per-finding register is *(PENDING #749)*. The RC image scan on fresh
+  Removals before the RC, all merged: fingerprintx (breaking change 7, #736), `openssh-client` in the worker (breaking
+  change 8, #750), and Java, jadx and the build toolchain in the panel (breaking change 9, #762). They count as FIXED
+  only once the RC image scan shows the findings absent. The per-finding register is *(MERGED #749 via #814 `3e2a826d`)*. The RC image scan on fresh
   images built from the RC SHA (#559 section B) has not run, and pre-RC scans are not release evidence.
 
 ## Dependency exception
@@ -333,8 +452,9 @@ The exact list, the updated tool profiles and the verification follow the PR.
   compiler venv (`scripts/detect/requirements.txt`). No ARTEX image or release zip build step installs it; the RC image
   scan (#559 section B) has not run yet and must confirm this.
 - Owner exception: v0.9.0m only, diskcache **5.6.3 only** (any other version fails the audit closed), expires
-  2027-01-24, never renewed automatically *(PENDING #676; #556)*. Main still carries the v0.8.9m entry, which lapses at
-  the first release after v0.8.9m, so without #676 the v0.9.0m release audit fails.
+  2027-01-24, never renewed automatically *(MERGED #676 via #814 `3e2a826d`; #556)*. It replaces the v0.8.9m entry, which
+  lapsed at the first release after v0.8.9m. The exception state `PENDING` is not release authorization: the pre-tag
+  candidate audit and the release-time audit stay mandatory.
 - Conditions: #615 merged before the tag *(MERGED #615 `49d8fd5b`)*, the Sigma compiler only with isolation `enforced` (#677), and the Kusto
   pySigma-2 re-evaluation trigger checked (#559 section D).
 - The runtime import block in `sigma_to_kql.py` is defense in depth, not remediation (#677).
@@ -401,6 +521,33 @@ notification. Details are in [../CHANGELOG.md](../CHANGELOG.md).
 - **No sanitized archive format** (#672) and **no object-level task ownership** (#678): see above.
 - **Sandbox required with capture on:** the panel's http tool and WebFetch are refused the loopback recording proxy
   (#647, deferred).
+- **Import deadline classes; maximum-size import capacity is not certified** (#426). The measurement on the dedicated
+  host (a320/B550, main `4dfe3405`, 2026-12-28) **failed** at 50 % and at 100 % occupancy against the owner's
+  criterion (p95 ≤ 10 s and zero timed-out samples): most first-insert and re-observation imports of a maximum-size
+  API specification reached the 10 s import deadline. Owner decision of 2026-12-29 (variant (a)) *(MERGED #801
+  `da70e860`)*:
+  - an import whose mapped revision has **at least 15,500 rows** (operations, parameters, operation and parameter
+    claims and declared responses) gets **30 s**; every other import keeps **10 s**. Both count from the start of the
+    normalization, and normalization and mapping always run under 10 s. The threshold is a constant, not configurable;
+  - the same policy applies to offline imports and to OpenAPI documents fetched by discovery; the run's window and stop
+    still bound a discovery import;
+  - unchanged: network timeouts, document size limits, concurrency and the ASM run budget; an import stays one
+    transaction, and one that overruns its deadline rolls back completely.
+  The 15,500-row threshold was derived from one diagnostic (worst 16,359 ms for the largest admissible revision,
+  62,000 rows, on the shipped PostgreSQL defaults) on the assumption that cost grows linearly with rows. **The
+  threshold is confirmed by owner decision after window A (2026-12-29); window B results are recorded in #426.**
+  - **Slower hardware:** the threshold was derived on the dedicated measurement host (a320/B550, NVMe, shipped
+    PostgreSQL defaults). On slower hardware (CPU or storage), an import below 15,500 mapped rows can exceed its 10 s
+    deadline.
+  - **A failed import is rolled back atomically:** an import that overruns its deadline, or fails for another reason,
+    fails as a whole and nothing of it is stored. #801's tests check this: `TestAPIInventoryIngestDeadlineOverrunLeavesNothing`
+    (`db`) and `TestASMAPIDocDiscoveryDeadlineMidTransactionLeavesNothing` (`server`, discovery path).
+  - The threshold and both deadlines are constants in v0.9.0m and cannot be configured.
+  - Capacity criterion C4 per import class, whatever the document's source (owner decision of 2026-12-29, #426): **standard** (< 15,500 mapped rows): p95 ≤ 10 s and 0 timed-out samples; **large** (≥ 15,500 mapped rows): p95 ≤ 30 s and 0 timed-out samples; both conditions must hold at 50 % **and** at 100 % occupancy. Until that gate passes with the owner's sample count, this release makes no capacity claim for
+    imports of maximum size. Details: `docs/perf/api-inventory-ingest-426.md`.
+- **Decided after v0.9.0m** (owner, 2026-12-28): optional SOCKS5 upstream for the ASM probes and task workers (#776),
+  ASM `seed_ips` for owned addresses without a DNS name (#779), and isolation check C11 in an unprivileged LXD
+  container (#777; its worker path fix ships separately as #782). None of them is part of this release.
 
 ## Schema migrations
 
@@ -413,10 +560,14 @@ Migrations added since v0.8.9m (`git diff --name-only v0.8.9m origin/main -- db/
 | `5026_asm_listed.sql` | `asm_listed_addresses` (#386) | yes (one new table) |
 
 No open PR outside `beyond-0.9.0` adds a file under `db/migrations` (checked on 2026-12-28 against the merge base of
-each of the 52 open PRs' heads with main `2d0b1cc6`). #675, #670 and #731 make no PostgreSQL schema change; #670's
-`maintenance_state` and triggers live in the SQLite traffic store. #666 *(PENDING)* only sets
+each of the 51 open PRs' heads with main `a5d302c5`). Owner decision on #768 (2026-12-28): its fix (#769) adds no
+migration, and **migration `5026` is the final migration of v0.9.0m**. #675, #670 and #731 make no PostgreSQL schema change; #670's
+`maintenance_state` and triggers live in the SQLite traffic store. #666 *(MERGED `b3c9ba1d`)* only sets
 `client_connection_check_interval` on the migration connection. #725 *(MERGED `e28c70a9`)* changes only how the drift
-report hashes constraint definitions (and the reference catalog hashes), not a migration. The latest migration remains **5026**. Details per migration:
+report hashes constraint definitions (and the reference catalog hashes), not a migration. #652 *(MERGED via #813
+`2f67ed57`)* adds upgrade tests only: a migration interrupted from outside the process leaves no partial state
+(`TestUpgradeV089mExternallyCancelledMigrationLeavesNoPartialState`, `TestUpgradeV089mExternallyCancelledDataMigrationIsAtomic`).
+The upgrade gate minimum on main is 275. The latest migration remains **5026**. Details per migration:
 [schema-upgrade.md](schema-upgrade.md).
 
 ## Upgrade procedure
@@ -434,9 +585,9 @@ report hashes constraint definitions (and the reference catalog hashes), not a m
    **Not in the backup:** `./skills` (skills you added or edited exist only there), `.env` (database password, runner
    token, settings) and `jwt.key`. Save `./skills` and `.env` yourself *(MERGED #722)*. **Keep `.env`: a restore needs
    the same `POSTGRES_USER`.** The dump keeps object ownership, and a restore under another user stops at
-   `role "<old user>" does not exist` *(documentation PENDING #753; the behaviour is that of `pg_dump` on main)*.
+   `role "<old user>" does not exist` *(documentation MERGED #753 via #814 `3e2a826d`)*.
    **The JWT signing key is in neither backup** *(the code is on main; README, "Not in the backup", MERGED #722; the
-   remaining README and example-deployment corrections PENDING #715 at `96f2ab83`)*. The server keeps `jwt.key`
+   remaining README and example-deployment corrections MERGED #715 via batch #759 `4dfe3405`)*. The server keeps `jwt.key`
    next to the executable (`config.BaseDir()`, `server/auth.go` `loadOrCreateJWTKey`), not in `data/`. In the image
    this is `/app/jwt.key` (root, 0600), in the container's writable layer and outside the data volume. A `jwt.key`
    placed in `data/` is not used: the server renames it `jwt.key.ignored-<unix>` at start. A restart keeps the key.
@@ -453,7 +604,7 @@ report hashes constraint definitions (and the reference catalog hashes), not a m
    - if `evidence_id_key.state` is `missing` on an installation upgraded from v0.8.9m with evidence: create the key once
      as described in the README, "First start after upgrading from v0.8.9m: evidence public-ID key"
      (`POST /api/evidence/id-key/rotate`, `{"confirm":"rotate"}`, audited as `initialize`), then back up `./data`
-     again *(PENDING #670 + #731)*;
+     again *(MERGED #670 + #731 via #813 `2f67ed57`)*;
    - `GET /api/traffic/maintenance`;
    - the log for `[asm] legacy import: schedule=… refused` and `[asm] legacy protection: …` lines;
    - `GET /api/detection/status` → `validation.sigma_compiler_refused`, if the Sigma compiler is configured.
@@ -470,7 +621,7 @@ report hashes constraint definitions (and the reference catalog hashes), not a m
   `data/` aside and extract the archive as root with `tar --numeric-owner -xzpf` (never into the existing `data/`);
   restore `./skills` if you archived it; **recreate** the containers (`docker compose up -d --force-recreate`), which
   gives a new `jwt.key` ("Sessions after a restore" below); check the `[schema] drift` line.
-- **Same `POSTGRES_USER` for a restore** *(documentation PENDING #753; Refs #714 C5)*. `scripts/backup.sh` dumps keep
+- **Same `POSTGRES_USER` for a restore** *(documentation MERGED #753 via #814 `3e2a826d`; Refs #714 C5)*. `scripts/backup.sh` dumps keep
   object ownership (`ALTER ... OWNER TO <user>` for every table, sequence, view and function). Restore into a stack with
   the `POSTGRES_USER` of the `.env` the backup was made with. With another user, the restore stops at
   `role "<old user>" does not exist` after `dropdb`; the recovery (a `NOLOGIN` role for the old owner, the restore
@@ -482,7 +633,7 @@ report hashes constraint definitions (and the reference catalog hashes), not a m
   that nesting. Before #725 this showed as `changed constraint ...` after every restore. Re-verification by the #714
   gate (check D7b) on the RC SHA is still required.
 - **Sessions after a restore** *(README "Restoring a backup" step 6 MERGED #722; the remaining README and
-  example-deployment text PENDING #715 at `96f2ab83`)*. The dump holds each
+  example-deployment text MERGED #715 via batch #759 `4dfe3405`)*. The dump holds each
   account's `token_version`, and a session token is accepted while its version equals the stored one (7-day lifetime).
   If an older dump is restored into a container that kept its `jwt.key`, the restore undoes every revocation made
   after the dump: password changes and resets, forced admin passwords, disabled and deleted accounts. The old sessions
@@ -491,20 +642,20 @@ report hashes constraint definitions (and the reference catalog hashes), not a m
   install: remove `jwt.key` next to the binary, then restart.
 - Migrations 5024–5026 are marked `downgrade-safe: yes`, but going back below 5026's producer switch is **not claimed
   as supported** ([schema-upgrade.md](schema-upgrade.md), "Going back below the producer switch"); its documented
-  procedure is exercised only by the #714 gate (scenario A) *(PENDING #714 at `08849a39`)*. Starting v0.8.9m on the
+  procedure is exercised only by the #714 gate (scenario A) *(MERGED #714 `ce67e023`)*. Starting v0.8.9m on the
   upgraded database without a restore is refused ("unknown migration applied") unless `ARTEX_SCHEMA_ALLOW_NEWER` is
   set; do not rely on that.
 - A restored pre-upgrade `data/` directory brings back the unsanitized traffic stores and legacy files until the #670
-  remediation runs again at the next v0.9.0m start, including one physical cleanup *(PENDING #670)*. Rotate the
+  remediation runs again at the next v0.9.0m start, including one physical cleanup *(MERGED #670 via #813 `2f67ed57`)*. Rotate the
   affected proxy credentials regardless.
-- **Rollback, then upgrade again, with a refused legacy import** *(PENDING #675)*. Suppose v0.9.0m refused a truncated
+- **Rollback, then upgrade again, with a refused legacy import** *(MERGED #675 `3491156f`)*. Suppose v0.9.0m refused a truncated
   legacy schedule, which stays pending, and you then roll back to v0.8.9m. v0.8.9m imports that schedule as it always
   did: the cut runs become a counted skip. After the next upgrade the schedule is no longer pending; it carries a
   `runs_truncated > 0` marker. The owner's Q-R protection then keeps its legacy originals from retention, so nothing
   is deleted, but the refusal does not happen a second time. If you want the refusal, restore the pre-upgrade backup
   rather than downgrading the binary.
 - **Not yet verified on the release candidate:** the restore-from-backup rollback. The reusable gate
-  `scripts/upgrade-gate-v089m.sh` *(PENDING #714 at `08849a39`)* has four scenarios: (A) upgrade, guarded rollback and
+  `scripts/upgrade-gate-v089m.sh` *(MERGED #714 `ce67e023`)* has four scenarios: (A) upgrade, guarded rollback and
   re-upgrade; (B) refusal of a truncated import; (C) a PostgreSQL restore drill using `scripts/backup.sh` and the
   documented restore command; (D) a data-volume restore drill with the real v0.8.9m and target servers
   (`backup.sh --with-data`, `data/` and database restore, v0.8.9m start on the restored installation, re-upgrade, and
@@ -517,6 +668,7 @@ report hashes constraint definitions (and the reference catalog hashes), not a m
 ## References
 
 Tracker #559 · #673/#674 · #615/#677 · #556/#676 · #386/#675 · #656/#662/#670 · #657/#664 · #668/#671 · #658/#659 ·
-#555/#661 · #663/#705 · #691/#694 · #239/#598/#711 · #610/#707/#712 · #393/#652/#666/#714/#722/#725 · #715 ·
+#555/#661 · #663/#705 · #691/#694 · #239/#598/#711 · #610/#707/#712 · #393/#652/#666/#714/#722/#725/#813 · #715 ·
 #717/#720 · #721/#723 · #553 · #689 · #672 · #678 · #647 · #728 · #729 · #600 · #741 · #736/#734 · #748/#750 ·
-#747 · #749 · #731 · #753
+#747/#762/#770/#771 · #749 · #731 · #753 · #768/#769 · #426/#801/#815 · #794/#806/#805 · #797 ·
+#772/#775/#783 · #773/#781 · #774/#784/#787 · #777/#782 · #780/#786 · #776 · #779

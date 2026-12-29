@@ -74,8 +74,11 @@ All notable changes to this project are documented in this file. The format is b
   `libpcap0.8`.
 - Removed in v0.9.0m with the build toolchain: binutils (`strings`, `objdump`, `readelf`, `nm`) and `lsb_release`;
   Java and jadx. `file` stays.
-- Consequence: bbot's `jadx` module has no binary in the panel image (APK decompiling). Java, jadx and the toolchain are
-  in the `full` variant of the tools base image. `dnsutils` and `vim` stay (owner decisions on #747). The compiled
+- Consequence: jadx is **not operational** in the panel image or in the tools base `slim` variant: bbot still lists its
+  `jadx` module, but the module has no binary there (APK decompiling) and nothing installs one at run time. Removing or
+  gating the module is post-release (#771). Java, jadx and the toolchain are available only in the `full` variant of
+  the tools base image. `xvfb` and its Mesa/LLVM chain stay in v0.9.0m (owner decision 2026-12-28: the api-recon
+  browser harvest can run a headed browser); minimizing them is post-release (#770). `dnsutils` and `vim` stay (owner decisions on #747). The compiled
   tools (masscan, massdns, medusa) stay and run. Debian's Python 3.11 goes with `python3-apt`; `python3` on PATH is the
   image's Python 3.12.
 - Owner decisions of 2026-12-27 on #747, items 2 and 4. Tool profiles: `docs/SANDBOX.md`.
@@ -173,7 +176,7 @@ All notable changes to this project are documented in this file. The format is b
   - The check runs at session creation and before every tool call (a status that drops at run time takes the tools away and ends the tool processes), at every stdio MCP spawn and in `POST /api/tools/custom/test`.
   - While the status is not `enforced`, analysts are **read-only**: every `any`-class write answers `403 isolation_not_enforced` and is audited (only the password change is exempt).
   - `ARTEX_ALLOW_ANALYSTS_WITHOUT_ISOLATION` is deprecated (warning at start; removal in #689).
-  - The finding detector and ASM keep their previous behaviour while an owner question on #673 is pending.
+  - The finding detector and ASM keep running in every isolation state (owner decision Q1 on #673, 2026-12-26): their tools are reviewed **server-native operations** that start no external process, give no arbitrary filesystem access or command execution, keep every authorization, network, scope and exclusion policy, and cannot gain tools at run time. The exception is a fixed registry (`serverNativeTools` in `agent/capability.go`); any other tool goes through the matrix above. The detector's Sigma compiler validation is **not** server-native: it runs only while isolation is `enforced` (#677).
   - `/api/stats` `tool_isolation` gains `deployment`, `multi_user_supported` and `lab_mode`. `/api/health` stays silent about isolation.
   - A rootless isolation fix needs a change of architecture and is deferred.
 - **Upgrade note:** binary and non-root installs, `ARTEX_TOOL_ISOLATION=off` and hosts whose status is `degraded`, which ran agents with a warning, now refuse execution-capable tools until isolation is enforced or, for an administrator's own sessions only, `ARTEX_INSECURE_ADMIN_LAB=1` is set. A refused worker intent becomes `blocked` (rerun it afterwards); nothing retries in a loop.
@@ -331,8 +334,6 @@ All notable changes to this project are documented in this file. The format is b
   minimal CIDR set of the addresses they cover (IPv4 and IPv6 separately), so reordering, duplicates, covered
   prefixes and equivalent decompositions keep the cycle revision, and canonicalization never broadens the set.
   `CycleEvidenceID` is a type distinct from work item IDs. No production code references them; no behaviour changes.
-
-### Security: the recording proxy no longer forwards or stores proxy credentials and hop-by-hop headers (Refs #656)
 
 ### Security: proxy credentials recorded before #656 are removed from the traffic store, the search index and legacy files, and filtered from finding evidence (Refs #656)
 

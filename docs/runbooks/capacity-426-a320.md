@@ -1,6 +1,15 @@
 # Runbook: #426 maximum-size import capacity on a320/B550
 
-Status: prepared 2026-12-26, **not run**. This runbook completes the #426 comment "quiet-host capacity runbook"
+Status: prepared 2026-12-26. **Run once on 2026-12-28 on main `4dfe3405`: FAIL at 50 % and at 100 %** (#426
+issuecomment-8162280395). The 10 s deadline censors the tail, so the true latency above 10 s was not measured.
+**Owner decision of 2026-12-29, variant (a), merged as #801 (`da70e860`):** an import whose mapped revision has at
+least 15,500 rows gets a 30 s deadline, every other import keeps 10 s, for offline and discovery imports alike; network
+timeouts and the ASM run budget are unchanged. The 15,500-row threshold is confirmed by owner decision after window A
+(2026-12-29); window B results are recorded in #426. The gate on main measures the largest import of each class against its class
+deadline (`docs/perf/api-inventory-ingest-426.md`); before the next run, check the commands below against that gate
+(retention fill, `ARTEX_API_CAPACITY_REOBS`, the owner's >= 300 worst-case samples). The start condition below is
+unchanged: nothing runs until the owner confirms host availability and access. The cleanup below now also removes the PostgreSQL data volume
+(review finding C1: `docker rm -f` alone leaves the anonymous volume behind). This runbook completes the #426 comment "quiet-host capacity runbook"
 (2026-12-25) for the a320 host. It does not change it.
 
 ## Start condition (owner, all three, recorded on #426 before anything runs)
@@ -22,9 +31,9 @@ equivalent to the dedicated host and is never #426 evidence; at most it is diagn
 
 | Parameter | Value |
 |---|---|
-| Threshold | `asmImportTimeout` = **10 s**, unchanged (`server/asm_api_import.go`). |
+| Threshold | Since #801: `asmImportTimeout` = **10 s** below `asmImportLargeRows` = 15,500 mapped rows, `asmImportLargeTimeout` = **30 s** from 15,500 rows (`server/asm_api_import.go`). The run of 2026-12-28 measured against 10 s only. |
 | Measure | p95 **end to end** (normalize + map + ingest + commit), at 50 % and 100 % occupancy. Every timed-out sample is kept, and n is stated. |
-| Verdict | p95 ≤ 10 s, measured as above. **Proposed, requires owner confirmation:** PASS also requires zero timeouts. That part comes from the agent's runbook comment on #426 (2026-12-25, "Threshold, as recorded"), not from an owner decision; the owner question is on #426. Anything that is not PASS is FAIL with the measured gap, and goes to the owner as options (a)–(d) in #426. No alternative deadline, no lower cap, no tuning made only to fit the number. |
+| Verdict | **Per import class (owner decision of 2026-12-29, #426), whatever the document's source:** standard (< 15,500 mapped rows) p95 ≤ 10 s and 0 timed-out samples; large (≥ 15,500 mapped rows) p95 ≤ 30 s and 0 timed-out samples; both must hold at 50 % and at 100 % occupancy. Before that, **owner decision C4, option 1 (2026-12-28, #426):** PASS requires **both** p95 ≤ the deadline (10 s at the time; since #801 the class deadline) **and** zero timed-out samples, applied **independently at 50 % and at 100 % occupancy**. Each occupancy level gets its own verdict; both must PASS. A timed-out sample is any sample over the deadline: the end-to-end timeouts (`end_to_end_timeouts`) and the timed-out phase runs (`phase_run_timeouts`) of first insert, re-observation and replay. Slow samples are never excluded, and the import deadline is not raised. Anything that is not PASS is FAIL with the measured gap, and goes to the owner as options (a)–(d) in #426. No alternative deadline, no lower cap, no tuning made only to fit the number. |
 | Host | a320 (AMD Ryzen 5 5500, 12 threads, 31 GiB, NVMe, 79 GB free on `/` at the 2026-12-26 pre-check). |
 | Unrelated workloads | **Not interrupted** (owner, 2026-12-26). The two `llama-server` processes and the `ioc-local-ci-postgres` and `freebsd-rag-qdrant-1` containers stay up. Their CPU and IO are sampled for the whole run and reported. |
 | Window | 4–6 h that avoid the host's cron jobs (00/06/12/18:00, 04:30, 04:40, 05:00). For example 06:15–11:45 or 12:15–17:45 host time. The owner confirms the exact window. |
@@ -59,6 +68,7 @@ GOV=$(sed -n 's/^go //p' src/go.mod)       # 1.26.12 at the time of writing
 # images and networks present before the run: cleanup removes only what this run added
 docker images --format '{{.Repository}}:{{.Tag}} {{.ID}}' | sort > images-before.txt
 docker network ls --format '{{.Name}}' | sort > networks-before.txt
+docker volume ls -q | sort > volumes-before.txt
 # the throwaway database password stays off every command line: an env file, mode 0600
 umask 077
 PGPW=$(head -c 18 /dev/urandom | base64 | tr -d '/+=')
@@ -115,13 +125,22 @@ run time; the image only gives it a libc and the network to PostgreSQL. Check th
 - From `phases-*.json`: p50 and p95 per phase, WAL per ingest, checkpoint deltas, and the first two fill times (the
   5022 spike check).
 - The SHA256SUMS. Attach the JSON files, or give their hashes if they are too large.
-- The verdict against 10 s.
+- **Per occupancy level (50 % and 100 %), separately:** sample counts (n per sample set), p95, every timed-out
+  sample (which set, its duration and its index), other errors, and the verdict: PASS only if p95 ≤ the class deadline (10 s or 30 s, see Threshold) **and** the
+  timed-out count is 0.
+- **Atomic-failure behaviour** for every timed-out or failed import: a refused import must leave no partial state (no
+  import source, operation or parameter rows of that import). The capacity tests at `a5d302c5` count timeouts but do
+  not check this themselves; if any sample times out or fails, record the rows of that import before cleanup, or
+  report the atomicity as **NOT_VERIFIED** for that sample. It is never assumed from the transaction code.
+- **Host contention:** `bg-load.txt` per cell (max and mean CPU and IO of each background service), and every cell
+  marked "contended" with its timestamps.
+- The overall verdict: PASS only if both occupancy levels PASS.
 
 ## Failure handling
 
 - **A test FAILs or hits its 180 m timeout:** keep it and report it as is. **Do not selectively re-run cells.**
 - **A background service goes busy** (sustained > 1 core, or IO spikes visible in `bg-load.txt`): mark the affected
-  cells "contended" with the timestamps. They are reported, not discarded. The owner decides on a repeat window.
+  cells "contended" with the timestamps. They are reported, not discarded, and their samples count toward the verdict. The owner decides on a repeat window.
 - **The host becomes unavailable mid-run:** stop, clean up, report a partial result as NOT_RUN for the missing cells.
 - **a320 is not available or not confirmed:** NOT_RUN, blocker on #426. No substitute host (see "No fallback").
 - **The window ends before all six cells are done:** stop at the end of the current cell. The rest are NOT_RUN.
@@ -130,13 +149,19 @@ run time; the image only gives it a libc and the network to PostgreSQL. Check th
 
 ```sh
 kill $(cat $W/sampler.pid)
-docker rm -f cap426-pg; docker network rm cap426-net
+# -v also removes cap426-pg's anonymous data volume (the postgres image declares VOLUME /var/lib/postgresql/data);
+# without it, `docker rm -f` leaves that volume behind
+docker rm -f -v cap426-pg; docker network rm cap426-net
 rm -f $W/pg.env $W/test.env
 # remove only the images this run pulled: compare with images-before.txt
 docker images --format '{{.Repository}}:{{.Tag}} {{.ID}}' | sort > $W/images-after.txt
 comm -13 $W/images-before.txt $W/images-after.txt | cut -d' ' -f1 | xargs -r docker image rm
 docker images --format '{{.Repository}}:{{.Tag}} {{.ID}}' | sort | diff $W/images-before.txt - && echo "images as before"
 docker network ls --format '{{.Name}}' | sort | diff $W/networks-before.txt - && echo "networks as before"
+# any volume left that was not there before was created by this run (remove only those, then check again)
+docker volume ls -q | sort > $W/volumes-after.txt
+comm -13 $W/volumes-before.txt $W/volumes-after.txt | xargs -r docker volume rm
+docker volume ls -q | sort | diff $W/volumes-before.txt - && echo "volumes as before"
 # copy the evidence off the host, verify SHA256SUMS, then:
 rm -rf $W
 ```
