@@ -16,6 +16,7 @@ import (
 	"github.com/mkilijanek/Norma/transcript"
 	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/intercept"
+	"github.com/mkilijanek/artex/traffic"
 )
 
 // Worker is an LLM work agent (docs §4.4): it claims ONE intent, completes it
@@ -247,11 +248,16 @@ func toolEnv(proxyAddr, caCert string) []string {
 		"NODE_USE_ENV_PROXY=1", // Node 24+: honor HTTP(S)_PROXY in built-in fetch/http
 	}
 	if caCert != "" {
+		// SSL_CERT_FILE, CURL_CA_BUNDLE, REQUESTS_CA_BUNDLE and GIT_SSL_CAINFO replace the client's trust
+		// store, so they name the bundle (system roots plus the CA): a host the proxy tunnels unchanged
+		// (passthrough) shows its own certificate, which the CA alone does not verify (#640). Without a
+		// bundle they keep the CA. NODE_EXTRA_CA_CERTS adds to node's roots and keeps the CA alone.
+		bundle := traffic.CABundlePath(caCert)
 		env = append(env,
-			"SSL_CERT_FILE="+caCert,
-			"CURL_CA_BUNDLE="+caCert,
-			"REQUESTS_CA_BUNDLE="+caCert,
-			"GIT_SSL_CAINFO="+caCert,
+			"SSL_CERT_FILE="+bundle,
+			"CURL_CA_BUNDLE="+bundle,
+			"REQUESTS_CA_BUNDLE="+bundle,
+			"GIT_SSL_CAINFO="+bundle,
 			"NODE_EXTRA_CA_CERTS="+caCert,
 		)
 	}
