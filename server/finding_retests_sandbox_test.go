@@ -148,6 +148,25 @@ func TestRetestBashRunsInFindingTaskSandbox(t *testing.T) {
 			installRunner(t, s, stub)
 			var transcript []byte
 			scriptRetest(s, []retestStep{{"Bash", `{"command":"id"}`}, {"record_finding_retest_result", recordInconclusive}}, nil, &transcript, &mu)
+			if !withTask {
+				// The fixture files its finding under a task since #802 (#794); a finding without a task is one
+				// whose task_id is NULL. Its retest is refused before any turn or sandbox (#802: HTTP 409), so
+				// nothing runs and no sandbox is created or removed: still fail-closed, one step earlier than
+				// the per-call "missing task sandbox context" refusal this case asserted before #802.
+				if _, err := s.m.pg.Exec(`UPDATE findings SET task_id=NULL WHERE id=$1`, fid); err != nil {
+					t.Fatal(err)
+				}
+				w := retestRequest(s.startFindingRetest, "POST", fid, `{}`)
+				waitRetestIdle(t, s)
+				mu.Lock()
+				defer mu.Unlock()
+				stub.mu.Lock()
+				defer stub.mu.Unlock()
+				if w.Code != 409 || len(keys) != 0 || len(stub.deletes) != 0 || len(transcript) != 0 {
+					t.Fatalf("finding without a task: start %d %s, execs=%v deletes=%v transcript=%s", w.Code, w.Body, keys, stub.deletes, transcript)
+				}
+				return
+			}
 			r := startRetestRun(t, s, fid)
 			waitRetestIdle(t, s)
 
@@ -155,12 +174,6 @@ func TestRetestBashRunsInFindingTaskSandbox(t *testing.T) {
 			defer mu.Unlock()
 			stub.mu.Lock()
 			defer stub.mu.Unlock()
-			if !withTask {
-				if len(keys) != 0 || len(stub.deletes) != 0 || !bytes.Contains(transcript, []byte("missing task sandbox context")) {
-					t.Fatalf("finding without a task: execs=%v deletes=%v transcript=%s", keys, stub.deletes, transcript)
-				}
-				return
-			}
 			key := retestSandboxKey(r.ID)
 			if !slices.Equal(keys, []string{key}) || !bytes.Contains(transcript, []byte("sandbox-marker")) {
 				t.Fatalf("execs=%v want [%s], transcript=%s", keys, key, transcript)
