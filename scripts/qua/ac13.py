@@ -874,6 +874,12 @@ def analyze(e):
     # check 3: the server log of the whole window
     first_start = min(p["start"] for p, _, _ in evaluated if p.get("start")) if any(p.get("start") for p, _, _ in evaluated) else None
     last_end = max(p["end"] for p, _, _ in evaluated if p.get("end")) if any(p.get("end") for p, _, _ in evaluated) else None
+    # M4 with M1: the margin follows the latest end of the measured AND the manual runs, whose late counters writes
+    # check 3 judges too. A manual run whose end is missing (still going) or unreadable leaves that end unknown.
+    manual_ends = [m["end"] for m in manual if m["end"] is not None]
+    manual_end_unknown = any(m["end"] is None for m in manual)
+    if manual_ends:
+        last_end = max([last_end] + manual_ends) if last_end else max(manual_ends)
     text = read(os.path.join(e, "server.log"))
     d3 = {}
     if text is None:
@@ -900,8 +906,9 @@ def analyze(e):
         # early never shortens the margin, whatever log_until it asked for
         since, until = ts(meta.get("log_since")), ts(meta.get("log_until"))
         tail_end = end_needed + dt.timedelta(seconds=LOG_TAIL)
-        period_ok = bool(since and until and collected and since <= start_needed
+        period_ok = bool(since and until and collected and since <= start_needed and not manual_end_unknown
                          and until >= tail_end and collected >= tail_end)
+        d3["manual_run_end_unknown"] = manual_end_unknown
         d3["log_period_complete"] = period_ok
         covered = covered and period_ok
         d3["log_covers_window"] = covered

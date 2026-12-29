@@ -479,14 +479,16 @@ REGRESSIONS = {
     # still running (no end) since before R2 started: overlapping, and its accounting is not known (M1)
     "manual_running_from_gap": (multi([R1, R2, R3], rows_extra=[dict(ADMIN_RUN_NOW, status="running", finished_at=None,
                                                                     started_at=z(RUN_START + 1 * H + 51 * M))]),
-                                exp("INCONCLUSIVE", c2="INCONCLUSIVE", c4="INCONCLUSIVE"), {"2": {"manual_runs_overlapping": 1}}),
+                                exp("INCONCLUSIVE", c2="INCONCLUSIVE", c3="INCONCLUSIVE", c4="INCONCLUSIVE"),
+                                {"2": {"manual_runs_overlapping": 1}, "3": {"manual_run_end_unknown": True}}),
     "manual_failed_overlaps": (multi([R1, R2, R3], manual=[dict(ADMIN, status="failed", start=RUN_START + 30 * M, minutes=10)]),
                                exp("INCONCLUSIVE", c2="INCONCLUSIVE", c4="INCONCLUSIVE"), {"2": {"manual_runs_overlapping": 1}}),
     # an end that cannot be read is no end: it may reach into a later measured run (and the run list and the run
     # record then differ: M1 INCONCLUSIVE too)
     "manual_end_unreadable": (patch(multi([R1, R2, R3], manual=[dict(ADMIN, start=RUN_START + 1 * H + 51 * M, minutes=7)]),
                                     "runs.json", lambda b: b.replace(z(RUN_START + 1 * H + 58 * M), "x")),
-                              exp("INCONCLUSIVE", c2="INCONCLUSIVE", c4="INCONCLUSIVE"), {"2": {"manual_runs_overlapping": 1}}),
+                              exp("INCONCLUSIVE", c2="INCONCLUSIVE", c3="INCONCLUSIVE", c4="INCONCLUSIVE"),
+                              {"2": {"manual_runs_overlapping": 1}, "3": {"manual_run_end_unknown": True, "log_period_complete": False}}),
     # a skipped row of a manual start is no run
     "manual_skipped_row": (multi([R1, R2, R3], rows_extra=[dict(ADMIN_RUN_NOW, status="skipped_overlap", started_at=z(RUN_START + 30 * M),
                                                                finished_at=z(RUN_START + 30 * M))]),
@@ -506,10 +508,24 @@ REGRESSIONS = {
     "manual_record_differs": (patch_run(multi([R1, R2, R3], manual=[ADMIN]), 5009, status="partial"),
                               exp("INCONCLUSIVE", c4="INCONCLUSIVE"), {}),
     # unmatched failed and running rows without collected records: both unexplained (M1; was PASS before M1). The
-    # running one started after the last measured run, so throughput is not affected
+    # running one started after the last measured run, so throughput is not affected; its end is not known, so the log
+    # margin after it is not either (G2 C1 on #811: check 3 INCONCLUSIVE)
     "unmatched_failed_and_running": (multi([R1, R2, R3], rows_extra=[dict(ADMIN_RUN_NOW, status="failed"),
                                      dict(ADMIN_RUN_NOW, id=5011, status="running", finished_at=None)]),
-                                     exp("INCONCLUSIVE", c4="INCONCLUSIVE"), {"2": {"manual_runs_overlapping": 0}}),
+                                     exp("INCONCLUSIVE", c3="INCONCLUSIVE", c4="INCONCLUSIVE"),
+                                     {"2": {"manual_runs_overlapping": 0}, "3": {"manual_run_end_unknown": True}}),
+    # G2 C1 on #811 (M4 with M1): the margin follows a manual run that ends after the window and after every measured
+    # run (ADMIN 01:55-02:40 against window end 02:30 and R3 end 01:50: margin end 02:45)
+    "manual_end_margin_1s_early": (patch_meta(multi([R1, R2, R3], manual=[dict(ADMIN, minutes=45)]), log_since="2037-12-29T20:00:00Z",
+                                              log_until="2037-12-30T02:45:00Z", collected_at="2037-12-30T02:44:59Z"),
+                                   C3, {"3": {"log_period_complete": False}}),
+    "manual_end_margin_exact": (patch_meta(multi([R1, R2, R3], manual=[dict(ADMIN, minutes=45)]), log_since="2037-12-29T20:00:00Z",
+                                           log_until="2037-12-30T02:45:00Z", collected_at="2037-12-30T02:45:00Z"),
+                                exp("PASS"), {"3": {"log_period_complete": True}}),
+    # log_until short of the manual run's margin, though past the measured runs' and the window's
+    "manual_end_margin_until_short": (patch_meta(multi([R1, R2, R3], manual=[dict(ADMIN, minutes=45)]), log_since="2037-12-29T20:00:00Z",
+                                                 log_until="2037-12-30T02:44:59Z"),
+                                      C3, {"3": {"log_period_complete": False}}),
     # M3: runs of other schedules. One ran at the same time as R2
     "other_overlap": (dict(multi([R1, R2, R3]), **{"other-runs.json": json.dumps({"complete": True, "schedules": [
         {"rows": [{"id": 6003, "status": "complete", "started_at": z(RUN_START + 2 * H + 10 * M), "finished_at": z(RUN_START + 2 * H + 40 * M)}]}]})}),
