@@ -362,8 +362,9 @@ summary. Code facts are from the v0.8.9m tag `5f515ca4`.
    container loses all of them), `server.log` itself has at least one line stamped inside the window, and the log
    collection period is complete (owner decision 2026-12-29): the collector records the period it asked Docker for in
    `meta.json` (`log_since`, `log_until`), and it must start no later than the window start (and the first run's
-   start) and reach, capped at the collection time, at least 5 min past the later of the window end and the last
-   run's end (late counters writes and the 10 s settle log after `finished_at`; the collector asks for 15 min). A
+   start) and reach at least 5 min (`LOG_TAIL` = 300 s, owner decision M4) past the later of the window end and the
+   last run's end; the collection itself must be made at or after that point too, so a collector run too early never
+   shortens the margin (late counters writes and the 10 s settle log after `finished_at`; the collector asks for 15 min). A
    period that is missing, unreadable or shorter makes the check INCONCLUSIVE, as does any other condition above not met. **Limit:** this does not show that the log reaches the end of the last run. A night whose slots all
    ran has the scheduler's line of every slot, so the log is shown up to the last slot's line; a log that ends after
    that line but before the last run ends is not detected, and neither is a gap inside it. v0.8.9m writes no line at

@@ -837,13 +837,14 @@ def analyze(e):
         covered = bool(first and collected and first <= start_needed and collected >= end_needed)
         in_window = window_lines(text, ws, we)
         covered = covered and in_window  # an empty or foreign server.log shows no zero, whatever the other inputs say
-        # the period the collector asked docker for (owner decision 2026-12-29: completeness of the log collection
-        # period): from no later than the window start to at least LOG_TAIL after the window end and the last run's end,
-        # and the collection itself made after that point
+        # the period the collector asked docker for (owner decisions 2026-12-29, completeness of the log collection
+        # period, and M4): from no later than the window start to at least LOG_TAIL after the later of the window end
+        # and the last run's end. The collection itself must also be made at or after that point: a collector run too
+        # early never shortens the margin, whatever log_until it asked for
         since, until = ts(meta.get("log_since")), ts(meta.get("log_until"))
-        period_end = min(until, collected) if until and collected else None
-        period_ok = bool(since and period_end and since <= start_needed
-                         and period_end >= end_needed + dt.timedelta(seconds=LOG_TAIL))
+        tail_end = end_needed + dt.timedelta(seconds=LOG_TAIL)
+        period_ok = bool(since and until and collected and since <= start_needed
+                         and until >= tail_end and collected >= tail_end)
         d3["log_period_complete"] = period_ok
         covered = covered and period_ok
         d3["log_covers_window"] = covered

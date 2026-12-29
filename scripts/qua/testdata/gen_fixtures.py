@@ -536,6 +536,16 @@ REREVIEW = {
     "log_period_until_after_collection": (patch_meta(multi([R1, R2, R3]), log_since="2037-12-29T20:00:00Z",
                                                      log_until="2037-12-30T09:00:00Z", collected_at="2037-12-30T02:31:00Z"),
                                           C3, {"3": {"log_period_complete": False}}),
+    # M4: a collection 1 s before the full margin (02:35) is too early, even when log_until reaches far beyond it
+    "log_period_collected_1s_early": (patch_meta(multi([R1, R2, R3]), log_since="2037-12-29T20:00:00Z",
+                                                 log_until="2037-12-30T09:00:00Z", collected_at="2037-12-30T02:34:59Z"),
+                                      C3, {"3": {"log_period_complete": False}}),
+    "log_period_collected_at_margin": (patch_meta(multi([R1, R2, R3]), log_since="2037-12-29T20:00:00Z",
+                                                  log_until="2037-12-30T02:35:00Z", collected_at="2037-12-30T02:35:00Z"),
+                                       exp("PASS"), {"3": {"log_period_complete": True}}),
+    "log_period_until_1s_short": (patch_meta(multi([R1, R2, R3]), log_since="2037-12-29T20:00:00Z",
+                                             log_until="2037-12-30T02:34:59Z"),
+                                  C3, {"3": {"log_period_complete": False}}),
     # a run that ends after the window end needs the tail after its own end
     "log_period_run_past_window": (patch_both(patch_meta(multi([R1, R2, R3]), log_since="2037-12-29T20:00:00Z",
                                                          log_until="2037-12-30T02:40:00Z"),
