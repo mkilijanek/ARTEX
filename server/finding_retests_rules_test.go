@@ -370,6 +370,7 @@ func TestRetestRulesTaskIDOfAMissingFinding(t *testing.T) {
 // G2 finding 2: the rule loader refuses a task that no longer exists instead of returning its (cascaded, empty) rules.
 func TestTargetRulesOfAVanishedTaskFailClosed(t *testing.T) {
 	x := newRetestRulesFixture(t)
+	x.scope(t, "127.0.0.1/32", "manual") // the existing task's fetch is in scope, so only the rules decide
 	u, _ := url.Parse(x.web.URL + "/probe")
 	g := agent.NewTargetGuard("", false)
 	if _, err := g.Check(agent.WithRulesTaskID(context.Background(), x.taskID), u); err != nil {
