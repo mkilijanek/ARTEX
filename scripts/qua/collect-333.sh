@@ -108,7 +108,8 @@ if [ -n "$RID" ]; then
 		docker compose logs --timestamps --no-color --no-log-prefix artex 2>/dev/null | head -n1 | cut -d' ' -f1 > "$E/server-log-earliest.txt"
 	fi
 	CONV=$(jq -r '.run.conversation_id // empty' "$E/run-full.json" 2>/dev/null)
-	if [[ "$CONV" =~ ^[0-9]+$ ]]; then
+	[[ "$CONV" =~ ^[0-9]+$ ]] || CONV=""
+	if [ -n "$RID" ]; then
 		(
 		# Database password through the environment, never on a command line. SELECT only. A query that fails leaves no
 		# file, so its check is INCONCLUSIVE.
@@ -120,41 +121,49 @@ if [ -n "$RID" ]; then
 			local out="$1"
 			shift
 			if ! PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres psql -X -q -v ON_ERROR_STOP=1 \
-				-U "$POSTGRES_USER" -d "$POSTGRES_DB" -v cid="$CONV" -v rid="$RID" "$@" > "$out"; then
+				-U "$POSTGRES_USER" -d "$POSTGRES_DB" -v cid="${CONV:-0}" -v rid="$RID" "$@" > "$out"; then
 				rm -f "$out"
 				note "database query for $(basename "$out") failed"
 			fi
 		}
-		q "$E/interrupted-results.txt" <<-'SQL'
+		# checks 2-4 read the run's conversation; without one (no LLM stage) check 4 stays INCONCLUSIVE
+		[ -n "$CONV" ] && q "$E/interrupted-results.txt" <<-'SQL'
 			SELECT tool, count(*) AS interrupted_results
 			  FROM conversation_activities
 			 WHERE conversation_id = :cid AND kind = 'tool_result' AND is_error
 			   AND detail = 'tool execution interrupted'
 			 GROUP BY ROLLUP (tool) ORDER BY tool NULLS LAST;
 		SQL
-		q "$E/interrupted-total.txt" -At <<-'SQL'
+		[ -n "$CONV" ] && q "$E/interrupted-total.txt" -At <<-'SQL'
 			SELECT count(*) FROM conversation_activities
 			 WHERE conversation_id = :cid AND kind = 'tool_result' AND is_error
 			   AND detail = 'tool execution interrupted';
 		SQL
 		# only two numbers of the port_scan block of asm_get_context; nothing else of its answer leaves the database
-		q "$E/context-hints.txt" -At <<-'SQL'
+		[ -n "$CONV" ] && q "$E/context-hints.txt" -At <<-'SQL'
 			SELECT coalesce(substring(detail from '"parallel_scans":\s*([0-9]+)'), ''),
 			       coalesce(substring(detail from '"connect_timeout_seconds":\s*([0-9.]+)'), '')
 			  FROM conversation_activities
 			 WHERE conversation_id = :cid AND kind = 'tool_result' AND tool = 'asm_get_context' AND NOT is_error;
 		SQL
 		# check 1: the exact end of every port scan with open ports (observed_at of its port_open rows, one instant per
-		# call) and its scanned count from the call's own tool_result. Only a hash of the call id, two instants and a
-		# number leave the database: no host, address or port.
+		# call, evidence_ref = the call's tool use id or, for a scan of the deterministic pipeline, its work evidence) and
+		# its completed dials: the scanned count of the model's tool_result, or FULL when the call's port_scan coverage
+		# attempt is ok or empty (every port of the run's list completed a dial). Only a hash of the call id, two instants
+		# and a count leave the database: no host, address or port.
 		q "$E/scan-ends.txt" -At -F '|' <<-'SQL'
 			SELECT md5(o.evidence_ref),
 			       extract(epoch FROM min(o.observed_at)), extract(epoch FROM max(o.observed_at)),
-			       coalesce(max(substring(a.detail from '"scanned":\s*([0-9]+)')), '')
+			       coalesce(
+			         (SELECT max(substring(a.detail from '"scanned":\s*([0-9]+)'))
+			            FROM conversation_activities a
+			           WHERE a.conversation_id = :cid AND a.kind = 'tool_result' AND a.tool = 'asm_port_scan'
+			             AND NOT a.is_error AND a.tool_use_id = o.evidence_ref),
+			         (SELECT 'FULL' FROM asm_run_coverage c, jsonb_array_elements(c.attempts) att
+			           WHERE c.run_id = :rid AND c.check_name = 'port_scan' AND att->>'evidence' = o.evidence_ref
+			             AND att->>'outcome' IN ('ok', 'empty') LIMIT 1),
+			         '')
 			  FROM asm_observations o
-			  JOIN conversation_activities a
-			    ON a.conversation_id = :cid AND a.kind = 'tool_result' AND a.tool = 'asm_port_scan'
-			   AND NOT a.is_error AND a.tool_use_id = o.evidence_ref
 			 WHERE o.run_id = :rid AND o.source = 'asm_port_scan' AND o.kind = 'port_open' AND o.evidence_ref <> ''
 			 GROUP BY o.evidence_ref;
 		SQL
