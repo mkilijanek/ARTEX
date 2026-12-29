@@ -22,19 +22,28 @@ for d in "$T"/*/; do
 		bad "$c" "got $got, want $want"
 		continue
 	fi
-	# the summary for #333 must carry none of the synthetic environment data
-	if grep -nE '192\.0\.2\.|example\.test|host=|ip=|Europe|/opt/|qua-333-state' "$d/summary-333.md" > "$T/$c.leak"; then
+	# numbers the case pins beyond the verdicts (expected.json "data": check -> key -> value)
+	dbad=$(jq -r --slurpfile got "$d/ac13.json" '.data | to_entries[] | .key as $k | .value | to_entries[]
+		| select(($got[0].checks[$k].data[.key]) != .value) | "check \($k) \(.key)=\($got[0].checks[$k].data[.key]) want \(.value)"' "$d/expected.json")
+	if [ -n "$dbad" ]; then
+		bad "$c" "$dbad"
+		continue
+	fi
+	# the summary for #333 must carry none of the synthetic environment data: hosts, addresses, paths, the window and
+	# its zone offset, the schedule's cron, run and schedule ids
+	if grep -nE '192\.0\.2\.|example\.test|host=|ip=|Europe|/opt/|qua-333-state|[0-9]\+00:00|T20:00|0 20|424[0-9]|500[0-9]|schedule 7' "$d/summary-333.md" > "$T/$c.leak"; then
 		bad "$c" "summary-333.md leaks: $(head -n1 "$T/$c.leak")"
 		continue
 	fi
 	ok "$c ($(jq -r .verdict "$d/ac13.json"))"
 done
 
-# select-run: the scheduled run of tonight's window, not the admin run-now in it, not another schedule's run
-sel=$(python3 -I "$HERE/ac13.py" select-run "$T/runs.json" --schedule 7 --window-start 2037-12-29T20:00:00+00:00 --window-end 2037-12-30T02:30:00+00:00)
-if [ "$sel" = 4242 ]; then ok "select-run picks the window's run"; else bad select-run "got '$sel', want 4242"; fi
-sel=$(python3 -I "$HERE/ac13.py" select-run "$T/runs.json" --schedule 7 --window-start 2037-12-30T20:00:00+00:00 --window-end 2037-12-31T02:30:00+00:00)
-case "$sel" in NONE*) ok "select-run: no run in the window is NONE" ;; *) bad select-run-none "got '$sel'" ;; esac
+# window-runs (variant A): every finished run of the schedule that started in the window, the admin run-now included (the
+# analysis excludes it when it matches no slot); not the skipped row, not the night before, not another schedule's run
+sel=$(python3 -I "$HERE/ac13.py" window-runs "$T/runs.json" --schedule 7 --window-start 2037-12-29T20:00:00+00:00 --window-end 2037-12-30T02:30:00+00:00 | paste -sd,)
+if [ "$sel" = 4242,4243 ]; then ok "window-runs lists the window's finished runs"; else bad window-runs "got '$sel', want 4242,4243"; fi
+sel=$(python3 -I "$HERE/ac13.py" window-runs "$T/runs.json" --schedule 7 --window-start 2037-12-30T20:00:00+00:00 --window-end 2037-12-31T02:30:00+00:00)
+if [ -z "$sel" ]; then ok "window-runs: no run in the window lists nothing"; else bad window-runs-none "got '$sel'"; fi
 
 # the sanitiser refuses a summary that would carry an address, a domain, a host field or a path
 leak=$(python3 -I - "$HERE" <<'PY'

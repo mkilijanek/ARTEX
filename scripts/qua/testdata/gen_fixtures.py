@@ -27,11 +27,12 @@ def host(i):
     return f"host=h{i:03d}.example.test ip=192.0.2.{i % 250 + 1}"
 
 
-def actions(group=4, every_s=120, groups=190, serial_s=None):
+def actions(group=4, every_s=120, groups=190, serial_s=None, start=None, end=None):
     """Port scans: `groups` groups of `group` FILTERED scans ending in the same second, a group every `every_s` seconds.
     serial_s: instead one FILTERED scan every serial_s seconds (no two in the same second)."""
-    L = [f"{z(RUN_START + dt.timedelta(seconds=20))} tool=asm_get_context ok"]
-    t0 = RUN_START + dt.timedelta(minutes=1)
+    start, end = start or RUN_START, end or RUN_END
+    L = [f"{z(start + dt.timedelta(seconds=20))} tool=asm_get_context ok"]
+    t0 = start + dt.timedelta(minutes=1)
     n = 0
     if serial_s:
         for i in range(group * groups):
@@ -48,16 +49,16 @@ def actions(group=4, every_s=120, groups=190, serial_s=None):
     # a responsive host, a refusal, an executing scan cut at the window and two calls that never started
     L.append(f"{z(last + dt.timedelta(seconds=7))} tool=asm_port_scan ok {host(900)} scanned=1000/1000 open=2 stopped=")
     L.append(f"{z(last + dt.timedelta(seconds=8))} tool=asm_service_probe refused UNKNOWN_ASSET {host(901)}")
-    L.append(f"{z(RUN_END - dt.timedelta(seconds=5))} tool=asm_port_scan interrupted WINDOW_CLOSED {host(902)} scanned=10/1000 open=0 stopped=WINDOW_CLOSED")
-    L.append(f"{z(RUN_END - dt.timedelta(seconds=4))} tool=asm_port_scan interrupted WINDOW_CLOSED not_started")
-    L.append(f"{z(RUN_END - dt.timedelta(seconds=4))} tool=asm_port_scan interrupted WINDOW_CLOSED not_started")
+    L.append(f"{z(end - dt.timedelta(seconds=5))} tool=asm_port_scan interrupted WINDOW_CLOSED {host(902)} scanned=10/1000 open=0 stopped=WINDOW_CLOSED")
+    L.append(f"{z(end - dt.timedelta(seconds=4))} tool=asm_port_scan interrupted WINDOW_CLOSED not_started")
+    L.append(f"{z(end - dt.timedelta(seconds=4))} tool=asm_port_scan interrupted WINDOW_CLOSED not_started")
     return "\n".join(L) + "\n"
 
 
-def scan_ends(offsets, scanned=1000, spread=0.0):
+def scan_ends(offsets, scanned=1000, spread=0.0, start=None):
     """scan-ends.txt: <call hash>|<min observed_at>|<max observed_at>|<scanned>, one line per scan with open ports,
     ending `offsets` seconds after the run start. With rps_per_host 5 (burst 5) a 1000-port scan dials >= 198 s."""
-    base = RUN_START.timestamp()
+    base = (start or RUN_START).timestamp()
     return "".join(f"{i:064x}|{base + o:.6f}|{base + o + spread:.6f}|{scanned}\n" for i, o in enumerate(offsets, 1))
 
 
@@ -78,7 +79,7 @@ def base():
            "started_at": z(RUN_START), "finished_at": z(RUN_END), "complete": False, "out_of_window": False,
            "counters": {"interrupted": 3, "interrupted_not_started": 2, "filtered_hosts": 200, "active_probes": 203, "tool_calls": 260}}
     return {
-        "meta.json": json.dumps({"night": 1, "rid": 4242, "select_reason": "", "window_start": "2037-12-29T20:00:00+00:00",
+        "meta.json": json.dumps({"night": 1, "schedule_id": 7, "collected_runs": [4242], "window_start": "2037-12-29T20:00:00+00:00",
                                  "window_end": "2037-12-30T02:30:00+00:00", "pinned": PINNED,
                                  "collected_at": "2037-12-30T06:00:00Z", "scope_hash": "ab" * 32}),
         "run-full.json": json.dumps({"run": run, "artifacts": []}),
@@ -94,9 +95,15 @@ def base():
         "container-started.txt": "2037-12-28T08:59:00.123456789Z\n",
         "preflight.txt": "PASS  digest: ...\nRESULT night 1 preflight: PASS (0 fail, 0 warn). Report: x\n",
         "schedule-check.txt": "scope=same\nschedule=same\n",
-        "schedule-settings.json": json.dumps({"enabled": True, "window_start": "20:00", "window_end": "02:30", "timezone": "Europe/Example",
-                                              "limits": {"rps_global": 50, "rps_per_host": 5, "max_conns_per_host": 4, "top_ports": 1000}}),
+        "schedule-settings.json": json.dumps(SETTINGS),
     }
+
+
+# the schedule: one slot at the window start (UTC zone, so the slots are plain to read)
+SETTINGS = {"enabled": True, "cron": "0 20 * * *", "timezone": "UTC", "window_start": "20:00", "window_end": "02:30",
+            "limits": {"rps_global": 50, "rps_per_host": 5, "max_conns_per_host": 4, "top_ports": 1000}}
+PER_RUN = {"run-full.json", "artifacts/actions.log", "artifacts/summary.md", "interrupted-total.txt", "context-hints.txt",
+           "scan-ends.txt", "interrupted-results.txt"}
 
 
 def runs_with(**kw):
@@ -128,7 +135,7 @@ CASES = {
     # second (a delayed log write). End times alone never prove overlap: INCONCLUSIVE, never PASS.
     "negative_serial_logged_same_second": ({"scan-ends.txt": SERIAL_ENDS}, [], exp("INCONCLUSIVE", c1="INCONCLUSIVE")),
     "end_times_only": ({}, ["scan-ends.txt"], exp("INCONCLUSIVE", c1="INCONCLUSIVE")),
-    "rps_per_host_unknown": ({"schedule-settings.json": json.dumps({"limits": {"rps_global": 50}})}, [],
+    "rps_per_host_unknown": ({"schedule-settings.json": json.dumps(dict(SETTINGS, limits={"rps_global": 50}))}, [],
                              exp("INCONCLUSIVE", c1="INCONCLUSIVE")),
     "observed_at_inconsistent": ({"scan-ends.txt": scan_ends([400.25, 410.5, 420.75], spread=0.5)}, [],
                                  exp("INCONCLUSIVE", c1="INCONCLUSIVE")),
@@ -147,10 +154,15 @@ CASES = {
     "interrupted_not_collected": ({}, ["interrupted-total.txt"], exp("INCONCLUSIVE", c4="INCONCLUSIVE")),
     "no_conversation": ({"run-full.json": runs_with(conversation_id=None)}, [], exp("INCONCLUSIVE", c4="INCONCLUSIVE")),
     "actions_log_missing": ({}, ["artifacts/actions.log"], exp("INCONCLUSIVE", c2="INCONCLUSIVE")),  # check 1 needs no actions.log
-    "not_run_no_run": ({"meta.json": json.dumps({"night": 2, "rid": None, "select_reason": "no run of the schedule started in tonight's window",
-                                                 "window_start": "2037-12-30T20:00:00+00:00", "window_end": "2037-12-31T02:30:00+00:00",
-                                                 "pinned": PINNED})},
-                       ["run-full.json"], exp("NOT_RUN", c1="NOT_RUN", c2="NOT_RUN", c3="NOT_RUN", c4="NOT_RUN")),
+    # variant A: the night's one slot has no run: a missing expected run is INCONCLUSIVE, never PASS (was NOT_RUN)
+    "no_run_missing_slot": ({"meta.json": json.dumps(dict(json.loads(base()["meta.json"]), night=2, collected_runs=[],
+                                                          window_start="2037-12-30T20:00:00+00:00", window_end="2037-12-31T02:30:00+00:00"))},
+                            [], exp("INCONCLUSIVE", c1="INCONCLUSIVE", c2="INCONCLUSIVE", c3="INCONCLUSIVE", c4="INCONCLUSIVE")),
+    "no_slot_in_window": ({"schedule-settings.json": json.dumps(dict(SETTINGS, cron="0 12 * * *"))}, [],
+                          exp("NOT_RUN", c1="NOT_RUN", c2="NOT_RUN", c3="NOT_RUN", c4="NOT_RUN")),
+    "skipped_slot": ({"runs.json": json.dumps([{"id": 4242, "schedule_id": 7, "status": "skipped_overlap", "started_at": z(RUN_START),
+                                                "finished_at": z(RUN_START), "out_of_window": False}])}, ["run-full.json"],
+                     exp("INCONCLUSIVE", c1="INCONCLUSIVE", c2="INCONCLUSIVE", c3="INCONCLUSIVE", c4="INCONCLUSIVE")),
     "not_run_still_running": ({"run-full.json": runs_with(status="running", finished_at=None)}, [],
                               exp("NOT_RUN", c1="NOT_RUN", c2="NOT_RUN", c3="NOT_RUN", c4="NOT_RUN")),
     "digest_changed": ({"image-after.txt": f"ghcr.io/mkilijanek/artex@{OTHER}\n"}, [], exp("FAIL")),
@@ -159,8 +171,10 @@ CASES = {
     "run_record_unreadable": ({"run-full.json": ""}, [], exp("INCONCLUSIVE", c1="INCONCLUSIVE", c2="INCONCLUSIVE",
                                                               c3="INCONCLUSIVE", c4="INCONCLUSIVE")),
     "stopped_by_operator": ({"run-full.json": runs_with(stop_reason="stopped")}, [], exp("FAIL")),
-    "started_late": ({"meta.json": json.dumps(dict(json.loads(base()["meta.json"]), window_start="2037-12-29T19:30:00+00:00"))}, [],
-                     exp("INCONCLUSIVE")),
+    # variant A: a run that started more than SLOT_MATCH after its slot is not the slot's run (the slot is missing)
+    "started_late": ({"run-full.json": runs_with(started_at=z(RUN_START + dt.timedelta(minutes=20)))}, [],
+                     exp("INCONCLUSIVE", c1="INCONCLUSIVE", c2="INCONCLUSIVE", c3="INCONCLUSIVE", c4="INCONCLUSIVE")),
+    "failed_run": ({"run-full.json": runs_with(status="failed", stop_reason="error")}, [], exp("FAIL")),
     "digest_platform_image_accepted": ({"image-after.txt": f"ghcr.io/mkilijanek/artex@{PLATFORM}\n",
                                         "meta.json": json.dumps(dict(json.loads(base()["meta.json"]), accepted_digests=[PINNED, PLATFORM]))},
                                        [], exp("PASS")),
@@ -174,6 +188,93 @@ CASES = {
 }
 
 
+# ---- several runs in one window (owner decision 2026-12-29, variant A) -----------------------------------------------
+
+def run_files(rid, start, minutes, status="partial", groups=52, ends=None, hints="4|3\n", interrupted=3, total=None,
+              serial_s=None, conv=None):
+    end = start + dt.timedelta(minutes=minutes)
+    run = {"id": rid, "schedule_id": 7, "conversation_id": conv if conv is not None else rid + 1000, "status": status,
+           "stop_reason": "window_closed" if status == "partial" else "", "started_at": z(start), "finished_at": z(end),
+           "complete": status == "complete", "out_of_window": False,
+           "counters": {"interrupted": interrupted, "interrupted_not_started": 2, "filtered_hosts": 4 * groups, "tool_calls": 300}}
+    d = f"runs/{rid}/"
+    return run, {
+        d + "run-full.json": json.dumps({"run": run, "artifacts": []}),
+        d + "artifacts/actions.log": actions(groups=groups, serial_s=serial_s, start=start, end=end),
+        d + "artifacts/summary.md": f"# Run\n- Interrupted at window close: {interrupted} tool calls (2 never started)\n",
+        d + "interrupted-total.txt": f"{interrupted if total is None else total}\n",
+        d + "context-hints.txt": hints,
+        d + "scan-ends.txt": ends if ends is not None else scan_ends([400.25, 410.5, 420.75], start=start),
+    }
+
+
+H = dt.timedelta(hours=1)
+MULTI_CRON = "0 20,22,0 * * *"  # three slots in the window: 20:00Z, 22:00Z, 00:00Z
+
+
+def multi(specs, rows_extra=(), drop_rows=(), cron=MULTI_CRON):
+    files = {k: v for k, v in base().items() if k not in PER_RUN}
+    files["schedule-settings.json"] = json.dumps(dict(SETTINGS, cron=cron))
+    rows = []
+    for spec in specs:
+        run, fs = run_files(**spec)
+        files.update(fs)
+        if run["id"] not in drop_rows:
+            rows.append(run)
+    rows += list(rows_extra)
+    files["runs.json"] = json.dumps(sorted(rows, key=lambda r: -r["id"]))
+    meta = json.loads(files["meta.json"])
+    meta["collected_runs"] = [r["id"] for r in rows if r["status"] in ("complete", "partial", "failed")]
+    files["meta.json"] = json.dumps(meta)
+    files["server.log"] = server_log()
+    return files
+
+
+R1 = dict(rid=5001, start=RUN_START, minutes=110)
+R2 = dict(rid=5002, start=RUN_START + 2 * H, minutes=110)
+R3 = dict(rid=5003, start=RUN_START + 4 * H, minutes=110)
+ADMIN_RUN_NOW = {"id": 5009, "schedule_id": 7, "status": "complete", "started_at": z(RUN_START + 1 * H + dt.timedelta(minutes=10)),
+                 "finished_at": z(RUN_START + 1 * H + dt.timedelta(minutes=40)), "out_of_window": False}
+SKIPPED_R3 = {"id": 5003, "schedule_id": 7, "status": "skipped_overlap", "started_at": z(RUN_START + 4 * H),
+              "finished_at": z(RUN_START + 4 * H), "out_of_window": False}
+
+MULTI = {
+    # all three expected runs, each with proven overlap and matching interrupted counts; an admin run-now in the window
+    # that matches no slot is excluded
+    "multi_all_slots_pass": (multi([R1, R2, R3], rows_extra=[ADMIN_RUN_NOW]), exp("PASS"), {}),
+    # one of the runs failed: it is included in every check and fails the night
+    "multi_one_failed_run": (multi([R1, dict(R2, status="failed"), R3]), exp("FAIL"), {}),
+    # the third slot has no run row at all
+    "multi_missing_slot": (multi([R1, R2, R3], drop_rows=[5003]), exp("INCONCLUSIVE"), {}),
+    # the third slot was refused (skipped_overlap)
+    "multi_skipped_slot": (multi([R1, R2], rows_extra=[SKIPPED_R3]), exp("INCONCLUSIVE"), {}),
+    # two run intervals overlap by 1 h (20:00-23:00 and 22:00-01:00; v0.8.9m refuses a second active run of a schedule,
+    # so this only tests the arithmetic): run time is their union, 300 min, not the 360 min sum. 2 x 250 executed scans:
+    # 500 / 300 min = 100/h PASS, where dividing by the sum (83.3/h) would wrongly FAIL
+    "multi_union_overlapping_runs": (multi([dict(R1, minutes=180, groups=62), dict(R2, minutes=180, groups=62)],
+                                           cron="0 20,22 * * *"), exp("PASS"),
+                                     {"2": {"union_minutes": 300.0, "sum_run_minutes": 360.0, "executed_scans": 500,
+                                            "union_per_hour": 100.0}}),
+    # 2 x 222 executed scans over the same union: 88.8/h < 94.04/h
+    "multi_union_below_threshold": (multi([dict(R1, minutes=180, groups=55), dict(R2, minutes=180, groups=55)],
+                                          cron="0 20,22 * * *"), exp("FAIL", c2="FAIL"),
+                                    {"2": {"union_minutes": 300.0, "executed_scans": 444}}),
+    # overlap proven in one run, the other ran serially: never PASS
+    "multi_overlap_one_serial": (multi([R1, dict(R2, hints="1|3\n", serial_s=25, ends=scan_ends([400, 650, 900, 1150], start=R2["start"])), R3]),
+                                 exp("FAIL", c1="FAIL"), {}),
+    # overlap in one run, the other's end times do not prove it: INCONCLUSIVE
+    "multi_overlap_one_unproven": (multi([R1, dict(R2, ends=scan_ends([400, 650, 900, 1150], start=R2["start"])), R3]),
+                                   exp("INCONCLUSIVE", c1="INCONCLUSIVE"), {}),
+    # a run with fewer than 2 usable scans neither proves nor blocks overlap; the others prove it
+    "multi_one_run_too_few_scans": (multi([R1, dict(R2, ends=scan_ends([400.25], start=R2["start"])), R3]), exp("PASS"), {}),
+    # the interrupted counter of one run does not match its stored results
+    "multi_interrupted_mismatch_one_run": (multi([R1, dict(R2, total=2), R3]), exp("FAIL", c4="FAIL"), {}),
+    # one run not finished yet: the night is NOT_RUN until collected again
+    "multi_one_still_running": (multi([R1, R2, dict(R3, status="running")]),
+                                exp("NOT_RUN", c1="NOT_RUN", c2="NOT_RUN", c3="NOT_RUN", c4="NOT_RUN"), {}),
+}
+
+
 def write(root, files):
     for name, body in files.items():
         p = os.path.join(root, name)
@@ -182,17 +283,34 @@ def write(root, files):
             f.write(body)
 
 
+def single(changes, removed):
+    """The one-run night: base() with the case's changes, the per-run files under runs/4242/, and the API's run list
+    (the run's row; a case may give its own runs.json)."""
+    files = base()
+    files.update(changes)
+    for r in removed:
+        files.pop(r, None)
+    out = {}
+    for k, v in files.items():
+        out["runs/4242/" + k if k in PER_RUN else k] = v
+    if "runs.json" not in out:
+        try:
+            row = json.loads(out.get("runs/4242/run-full.json", ""))["run"]
+        except ValueError:
+            row = json.loads(base()["run-full.json"])["run"]
+        out["runs.json"] = json.dumps([row])
+    return out
+
+
 def main(out):
-    for name, (changes, removed, expected) in CASES.items():
+    cases = {n: (single(c, r), e, {}) for n, (c, r, e) in CASES.items()}
+    cases.update(MULTI)
+    for name, (files, expected, data) in cases.items():
         d = os.path.join(out, name)
-        files = base()
-        files.update(changes)
-        for r in removed:
-            files.pop(r, None)
         write(d, files)
         with open(os.path.join(d, "expected.json"), "w", encoding="utf-8") as f:
-            json.dump(expected, f)
-    # select-run input: three runs, one in tonight's window, one admin run-now in it, one of another schedule
+            json.dump(dict(expected, data=data), f)
+    # window-runs input: the window's run, an admin run-now in it, a skipped row, the night before, another schedule
     with open(os.path.join(out, "runs.json"), "w", encoding="utf-8") as f:
         json.dump([
             {"id": 4241, "schedule_id": 7, "status": "partial", "started_at": "2037-12-28T20:00:00Z", "out_of_window": False},
