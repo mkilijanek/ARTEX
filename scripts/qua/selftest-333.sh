@@ -31,7 +31,7 @@ for d in "$T"/*/; do
 	fi
 	# the summary for #333 must carry none of the synthetic environment data: hosts, addresses, paths, the window and
 	# its zone offset, the schedule's cron, run and schedule ids (hashes dropped first: their hex can spell an id)
-	if sed -E 's/[0-9a-f]{64}//g' "$d/summary-333.md" | grep -nE '192\.0\.2\.|example\.test|srv-db0|host=|ip=|Europe|/opt/|qua-333-state|[0-9]\+00:00|T20:00|0 20|424[0-9]|500[0-9]|schedule 7' > "$T/$c.leak"; then
+	if sed -E 's/[0-9a-f]{64}//g' "$d/summary-333.md" | grep -nE '192\.0\.2\.|example\.test|srv-db0|host=|ip=|Europe|/opt/|qua-333-state|[0-9]\+00:00|T20:00|0 20|424[0-9]|500[0-9]|600[0-9]|70[0-9][0-9]|schedule 7' > "$T/$c.leak"; then
 		bad "$c" "summary-333.md leaks: $(head -n1 "$T/$c.leak")"
 		continue
 	fi
@@ -50,6 +50,13 @@ if grep -q 'match no expected slot (excluded, e.g. an admin run-now): 2 (failed 
 	ok "unmatched runs are counted by status"
 else
 	bad unmatched-status "the summary does not count the unmatched runs by status"
+fi
+# M2: a manual run in a gap is listed in the report, with times relative to the window start
+if grep -qF '| M1 | t+01:51:00 | t+01:58:00 | complete | no | PASS |  |' "$T/manual_in_gap/summary-333.md" &&
+	grep -qF '| M1 | t+05:55:00 | t+06:10:00 | complete | no | PASS |  |' "$T/multi_all_slots_pass/summary-333.md"; then
+	ok "manual runs are listed in the report"
+else
+	bad manual-listed "$(grep -F '| M1 |' "$T/manual_in_gap/summary-333.md")"
 fi
 
 # the preflight's own window lines (not the fixture's copy) satisfy the night-window condition
@@ -105,6 +112,8 @@ curl() {
 		esac
 	done
 	case "$url" in
+	*/api/asm/schedules) [ "$BROKEN" != 1 ] && echo '[{"id": 8, "name": "other-secret-name"}, {"id": 7, "name": "n"}]' ;;
+	*/api/asm/schedules/8/runs'?limit=500') echo '[{"id": 6001, "schedule_id": 8, "status": "complete", "started_at": "2037-12-28T20:00:00Z", "finished_at": "2037-12-28T21:00:00Z", "stop_reason": "other-secret-reason"}]' ;;
 	*'/runs?limit=500') cat "$C/src/runs.json" ;;
 	*/api/asm/schedules/7) [ "$BROKEN" != 1 ] && cat "$C/schedule.json" ;;
 	*/artifacts.zip)
@@ -157,7 +166,7 @@ collect() { # collect BROKEN(0 nothing, 1 docker, schedule, artifacts; 2 artifac
 	python3 -I "$HERE/ac13.py" analyze "$C/out" >> "$C/log" 2>&1
 }
 verdict() { jq -r .verdict "$C/out/ac13.json" 2>/dev/null || echo none; }
-DERIVED="server.log server-log-earliest.txt image-after.txt container-started.txt asm-env.txt schedule-settings.json preflight.txt
+DERIVED="other-runs.json server.log server-log-earliest.txt image-after.txt container-started.txt asm-env.txt schedule-settings.json preflight.txt
 runs/4242/artifacts runs/4242/artifacts.zip"
 
 collect 0 2037-12-29T20:00:00+00:00 "$C/state"; rc=$?
@@ -168,6 +177,14 @@ if [ "$(jq -r '.log_since + " " + (.log_until | type)' "$C/out/meta.json" 2>/dev
 	ok "collector: records the log collection period"
 else
 	bad "collector log period" "$(jq -c '{log_since, log_until}' "$C/out/meta.json" 2>&1)"
+fi
+# M3: the other schedules' runs, with id, status, start and end only; nothing of them in the summary
+if [ "$(jq -c . "$C/out/other-runs.json" 2>/dev/null)" = '{"complete":true,"schedules":[{"rows":[{"id":6001,"status":"complete","started_at":"2037-12-28T20:00:00Z","finished_at":"2037-12-28T21:00:00Z"}]}]}' ] &&
+	! grep -rq 'other-secret' "$C/out" && [ ! -e "$C/out/.schedules.json" ] &&
+	[ "$(jq -r .checks.\"2\".data.other_schedules_verified "$C/out/ac13.json")" = true ]; then
+	ok "collector: keeps only the minimum of the other schedules' runs"
+else
+	bad "collector other schedules" "$(cat "$C/out/other-runs.json" 2>&1)"
 fi
 
 # a second collection into the same directory with only the artifacts failing: the earlier actions.log must not count
@@ -196,7 +213,7 @@ collect 1 2037-12-29T20:00:00+00:00 "$C/empty-state"; rc=$?
 left=""
 for f in $DERIVED; do [ ! -e "$C/out/$f" ] || left="$left $f"; done
 if [ -z "$left" ] && [ "$(verdict)" = INCONCLUSIVE ] && [ "$(jq -r '.log_since, .log_until' "$C/out/meta.json")" = "null
-null" ]; then
+null" ] && [ ! -e "$C/out/other-runs.json" ]; then
 	ok "collector: a failed re-collection leaves nothing of the earlier one, and no log period"
 else
 	bad "collector re-collection" "rc=$rc verdict=$(verdict), left:$left"

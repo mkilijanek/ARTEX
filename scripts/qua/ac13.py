@@ -647,6 +647,35 @@ def cross_check(row, run):
     return out
 
 
+def overlaps_measured(r, meas):
+    """Whether a run row's [started_at, finished_at] meets one of the measured intervals. A start that cannot be read,
+    or an end that is missing (still going) or cannot be read, is taken as meeting them: concurrency is not excluded."""
+    a, b = ts(r.get("started_at")), ts(r.get("finished_at"))
+    if a is None or (r.get("finished_at") is not None and b is None):
+        return True
+    return any(a < me and (b is None or b > ms) for ms, me in meas)
+
+
+def other_schedules(doc, ws, meas):
+    """M3: the other schedules' runs as the collector kept them ({"complete": true, "schedules": [{"rows": [{id, status,
+    started_at, finished_at}]}]}). verified is False when the list is missing, malformed, not complete, or a schedule's
+    run list hit the API limit after the window start (older runs may be missing)."""
+    out = {"verified": False, "overlapping": 0}
+    if not isinstance(doc, dict) or doc.get("complete") is not True or not isinstance(doc.get("schedules"), list):
+        return out
+    n = 0
+    for sch in doc["schedules"]:
+        rows = sch.get("rows") if isinstance(sch, dict) else None
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            return out
+        if len(rows) >= RUNS_LIST_LIMIT:
+            starts = [ts(r.get("started_at")) for r in rows]
+            if any(x is None for x in starts) or min(starts) >= ws:
+                return out
+        n += sum(1 for r in rows if r.get("status") not in SKIPPED and overlaps_measured(r, meas))
+    return {"verified": True, "overlapping": n}
+
+
 def worst(vs):
     for v in (FAIL, INCONCLUSIVE):
         if v in vs:
@@ -818,18 +847,27 @@ def analyze(e):
     # theirs alone. v0.8.9m refuses a second active run of one schedule (db.ErrASMRunActive), so this guards the
     # arithmetic; a manual run that makes a slot refused already shows as a skipped slot.
     meas = [(p["start"], p["end"]) for p, _, _ in evaluated if p.get("start") and p.get("end")]
-    disturbing = 0
-    for r in unmatched:
-        if r.get("status") in SKIPPED:
-            continue
+    manual = []  # M2 (owner decision 2026-12-29): every manual run is listed in the report
+    for r in sorted((r for r in unmatched if r.get("status") not in SKIPPED), key=lambda r: (ts(r.get("started_at")), r.get("id") or 0)):
         a, b = ts(r.get("started_at")), ts(r.get("finished_at"))
-        if a is None or (r.get("finished_at") is not None and b is None) or \
-                any(a < me and (b is None or b > ms) for ms, me in meas):
-            disturbing += 1
+        m = {"n": len(manual) + 1, "run_id": r.get("id"), "status": r.get("status"), "start": a, "end": b,
+             "overlaps": overlaps_measured(r, meas)}
+        manual.append(m)
+    disturbing = sum(1 for m in manual if m["overlaps"])
     out["unmatched_runs_overlapping"] = disturbing
     c2[2]["manual_runs_overlapping"] = disturbing
     if disturbing:
         c2 = (INCONCLUSIVE, f"{disturbing} run(s) that match no slot ran at the same time as a measured run "
+                            f"(measured: {c2[1]})", c2[2])
+    # M3 (owner decision 2026-12-29): runs of the other schedules share the server and its global rate limit. Any of
+    # them at the same time as a measured run, or no way to tell, makes check 2 INCONCLUSIVE. Only counts are kept.
+    oth = other_schedules(read_json(os.path.join(e, "other-runs.json")), ws, meas)
+    c2[2]["other_schedules_verified"] = oth["verified"]
+    c2[2]["other_schedule_runs_overlapping"] = oth["overlapping"]
+    if not oth["verified"]:
+        c2 = (INCONCLUSIVE, f"the runs of the other schedules cannot be checked for concurrency (measured: {c2[1]})", c2[2])
+    elif oth["overlapping"]:
+        c2 = (INCONCLUSIVE, f"{oth['overlapping']} run(s) of other schedules ran at the same time as a measured run "
                             f"(measured: {c2[1]})", c2[2])
     out["checks"]["2"] = {"verdict": c2[0], "reason": c2[1], "data": c2[2]}
 
@@ -888,6 +926,37 @@ def analyze(e):
     out["checks"]["4"] = {"verdict": c4, "reason": {PASS: f"counter = stored results in all {len(c4v)} run(s)",
                                                      FAIL: f"{c4v.count(FAIL)} run(s) with counter != stored results",
                                                      INCONCLUSIVE: f"{c4v.count(INCONCLUSIVE)} run(s) without both numbers"}[c4]}
+    # M1 (owner decision 2026-12-29): stability (checks 3 and 4) holds for manual runs too. Their deadline errors are in
+    # the whole-window check 3 already; here a manual run whose interrupted counter differs from its stored results is
+    # a FAIL of check 4. A failed or stopped manual run is no FAIL by itself, but nothing here explains it: INCONCLUSIVE,
+    # as is a manual run whose accounting cannot be read (unfinished, or its records missing or not agreeing).
+    for m in manual:
+        st = m["status"]
+        if st not in TERMINAL:
+            m.update(c4=INCONCLUSIVE, issue="not finished: its accounting is not known yet")
+            continue
+        rd = os.path.join(e, "runs", str(m["run_id"]))
+        rf = read_json(os.path.join(rd, "run-full.json"))
+        run = rf.get("run") if isinstance(rf, dict) and isinstance(rf.get("run"), dict) else None
+        row = next((r for r in unmatched if r.get("id") == m["run_id"]), {})
+        if run is None or run.get("id") != m["run_id"] or cross_check(row, run):
+            m.update(c4=INCONCLUSIVE, issue="its run record is missing or differs from the run list")
+            continue
+        m["c4"] = eval_run(rd, run, env, rps, None)["c4"][0]
+        if st == "failed" or (run.get("stop_reason") or "") == "stopped":
+            m["issue"] = "failed or stopped, and the evidence does not explain why"
+    m_fail = [m for m in manual if m.get("c4") == FAIL]
+    m_unknown = [m for m in manual if m.get("c4") != FAIL and (m.get("c4") != PASS or m.get("issue"))]
+    out["manual_runs"] = [dict({k: m.get(k) for k in ("n", "status", "overlaps", "c4", "issue")},
+                               start_offset=fmt_rel(m["start"], ws) if m["start"] else None,
+                               end_offset=fmt_rel(m["end"], ws) if m["end"] else None) for m in manual]
+    if m_fail:
+        out["checks"]["4"] = {"verdict": FAIL, "reason": out["checks"]["4"]["reason"] +
+                              f"; {len(m_fail)} manual run(s) with counter != stored results"}
+    elif m_unknown and out["checks"]["4"]["verdict"] == PASS:
+        out["checks"]["4"] = {"verdict": INCONCLUSIVE, "reason": out["checks"]["4"]["reason"] +
+                              f"; but {len(m_unknown)} manual run(s) unexplained: " +
+                              ", ".join(f"M{m['n']} {m.get('issue') or 'accounting not shown'}" for m in m_unknown)}
 
     if slot_bad:  # an expected run without evidence: what holds over the other runs is not the night's PASS
         for k in ("1", "2", "4"):
@@ -958,6 +1027,15 @@ def render(r):
             a(f"| R{p['n']} | {p['slot_offset']} | {p['state']} | {listed(p['status'], STATUSES) if 'status' in p else '-'}"
               f"{' / ' + listed(p['stop_reason'], STOP_REASONS) if p.get('stop_reason') else ''} | {p.get('minutes', '-')} | {p.get('executed', '-')} | "
               f"{p.get('c1', '-')} | {p.get('c4', '-')} | {p.get('verdict', '-')} |")
+        a("")
+    if r.get("manual_runs"):
+        a("Runs in the window that match no slot (manual runs; excluded from slot matching and throughput, listed per owner decision M2):")
+        a("")
+        a("| Manual run | Start | End | Status | At the same time as a measured run | Check 4 | Note |")
+        a("|---|---|---|---|---|---|---|")
+        for m in r["manual_runs"]:
+            a(f"| M{m['n']} | {m.get('start_offset') or '-'} | {m.get('end_offset') or '-'} | {listed(m.get('status'), STATUSES)} | "
+              f"{'yes' if m.get('overlaps') else 'no'} | {m.get('c4') or '-'} | {m.get('issue') or ''} |")
         a("")
     a("| Check (night) | Verdict | Numbers |")
     a("|---|---|---|")
