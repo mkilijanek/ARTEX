@@ -88,6 +88,12 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "finding not found")
 		return
 	}
+	if f.TaskID == nil || *f.TaskID <= 0 {
+		// A retest runs under its finding's task's authorisation (scope and target rules, #794); a finding without a
+		// task (never filed by one, or its task was deleted) has none to inherit.
+		writeErr(w, 409, "the finding belongs to no task (its task may have been deleted), so a retest cannot inherit a task's scope and rules")
+		return
+	}
 	a, err := pg.GetAgentByKey(db.FindingRetestAgentKey)
 	if err != nil {
 		writeErr(w, 500, err.Error())

@@ -890,10 +890,10 @@ func firstLine(s string, max int) string {
 }
 
 // retestRulesTaskID is the task whose target rules a retest conversation's turns run under:
-// the task of the retested finding (#794). A finding without a task has none (0: the global
-// rules only, as for any conversation). It is an error when the retest or its finding no
-// longer exists (a deleted finding removes its retests) or cannot be read: the caller then
-// refuses the turn rather than run it with the global rules only.
+// the task of the retested finding (#794). It is an error when the retest or its finding no
+// longer exists (a deleted finding removes its retests), cannot be read, or belongs to no task
+// (never filed by one, or its task was deleted): the caller then refuses the turn and seals a
+// pending retest rather than run it with the global rules only.
 func (s *Server) retestRulesTaskID(r *db.FindingRetest) (int64, error) {
 	if r == nil {
 		return 0, errors.New("the conversation has no retest (its finding was deleted)")
@@ -906,7 +906,9 @@ func (s *Server) retestRulesTaskID(r *db.FindingRetest) (int64, error) {
 		return 0, fmt.Errorf("finding %d no longer exists", r.FindingID)
 	}
 	if f.TaskID == nil || *f.TaskID <= 0 {
-		return 0, nil
+		// Never filed by a task, or its task was deleted (findings.task_id ON DELETE SET NULL, and the task's rules
+		// cascade away): there is no task authorisation to inherit, so the turn is refused in every mode (#794).
+		return 0, fmt.Errorf("finding %d belongs to no task, so its task's scope and rules cannot be inherited", r.FindingID)
 	}
 	return *f.TaskID, nil
 }
