@@ -83,7 +83,8 @@ for mode in refused crashed; do
 	fi
 done
 
-# ---- collect-333.sh against stub docker, curl and unzip (exported shell functions: nothing real is contacted) --------
+# ---- collect-333.sh against stub docker and curl (exported shell functions: nothing real is contacted); the artifacts
+# are a real zip, unpacked by the collector's own stdlib unpacker -----------------------------------------------------
 C="$T/collector"
 mkdir -p "$C/deploy" "$C/state/baseline"
 cp -r "$T/pass_all" "$C/src"
@@ -106,13 +107,20 @@ curl() {
 	case "$url" in
 	*'/runs?limit=500') cat "$C/src/runs.json" ;;
 	*/api/asm/schedules/7) [ "$BROKEN" != 1 ] && cat "$C/schedule.json" ;;
-	*/artifacts.zip) echo partial > "$out"; [ "$BROKEN" = 0 ] ;;
+	*/artifacts.zip)
+		if [ "$BROKEN" = 0 ]; then
+			python3 -I -c 'import os, sys, zipfile
+src, out = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, "w") as z:
+    for n in sorted(os.listdir(src)):
+        z.write(os.path.join(src, n), n)' "$C/src/runs/4242/artifacts" "$out"
+		else
+			echo partial > "$out"
+			return 18 # a partial transfer
+		fi ;;
 	*/api/asm/runs/4242) cat "$C/src/runs/4242/run-full.json" ;;
 	*) return 22 ;;
 	esac
-}
-unzip() { # unzip -o -q ZIP -d DIR
-	mkdir -p "$5" && cp "$C/src/runs/4242/artifacts/"* "$5/"
 }
 docker() {
 	[ "$BROKEN" != 1 ] || return 1
@@ -137,7 +145,7 @@ docker() {
 	*) return 1 ;;
 	esac
 }
-export -f curl unzip docker
+export -f curl docker
 export C
 collect() { # collect BROKEN(0 nothing, 1 docker, schedule, artifacts; 2 artifacts only) WINDOW_START STATE_DIR
 	(cd "$C/deploy" && BROKEN=$1 bash "$HERE/collect-333.sh" --night 1 --schedule 7 --auth "$C/auth" --window-start "$2" \
@@ -180,7 +188,51 @@ if [ "$rc" != 0 ] && [ ! -e "$C/out/summary-333.md" ] && [ ! -e "$C/out/ac13.jso
 else
 	bad "collector window-runs" "rc=$rc, verdict=$(verdict): $(tail -n3 "$C/log")"
 fi
-unset -f curl unzip docker
+unset -f curl docker
+
+# the collector's stdlib unpacker (the QUA host has no unzip): a good archive unpacks byte for byte; an absolute or ".."
+# member, a backslash name, a drive letter, a link, a duplicate, a corrupt member, a non-zip or an archive over the size
+# cap rejects the whole archive and leaves no directory behind
+Z="$T/unpack"
+mkdir -p "$Z"
+python3 -I - "$Z" <<'ZIPS'
+import os, stat, sys, warnings, zipfile
+warnings.simplefilter("ignore")
+z = sys.argv[1]
+def mk(name, members):
+    with zipfile.ZipFile(os.path.join(z, name), "w") as f:
+        for n, data, *mode in members:
+            i = zipfile.ZipInfo(n)
+            if mode:
+                i.external_attr = mode[0] << 16
+            f.writestr(i, data)
+mk("good.zip", [("actions.log", "2026-12-29T21:00:20Z tool=asm_get_context ok\n"), ("sub/summary.md", "# Run\n")])
+mk("abs.zip", [("/tmp/evil-q1", "x")])
+mk("dotdot.zip", [("ok.txt", "x"), ("../evil", "x")])
+mk("dotdot_mid.zip", [("a/../../evil", "x")])
+mk("backslash.zip", [("..\\evil", "x")])
+mk("drive.zip", [("C:/evil", "x")])
+mk("link.zip", [("lnk", "/etc/passwd", stat.S_IFLNK | 0o777)])
+mk("dup.zip", [("a.txt", "1"), ("a.txt", "2")])
+data = open(os.path.join(z, "good.zip"), "rb").read()
+i = data.find(b"# Run")
+open(os.path.join(z, "corrupt.zip"), "wb").write(data[:i] + b"# Rux" + data[i + 5:])
+open(os.path.join(z, "notzip.zip"), "w").write("partial")
+ZIPS
+upres=$(cd "$Z" && eval "$(sed -n '/^UNPACK_MAX_BYTES=/p; /^unpack() {/,/^}/p' "$HERE/collect-333.sh")" && {
+	if unpack good.zip out-good 2>/dev/null && [ "$(cat out-good/sub/summary.md)" = "# Run" ] &&
+		grep -q 'tool=asm_get_context ok' out-good/actions.log; then printf 'good=ok '; else printf 'good=BAD '; fi
+	for b in abs dotdot dotdot_mid backslash drive link dup corrupt notzip; do
+		if unpack "$b.zip" "out-$b" 2>/dev/null || [ -e "out-$b" ] || [ -e "$T/evil" ] || [ -e /tmp/evil-q1 ]; then
+			printf '%s=BAD ' "$b"
+		else
+			printf '%s=ok ' "$b"
+		fi
+	done
+	if UNPACK_MAX_BYTES=10 unpack good.zip out-cap 2>/dev/null || [ -e out-cap ]; then printf 'cap=BAD'; else printf 'cap=ok'; fi
+	if find . -maxdepth 1 -name '.unpack-*' | grep -q .; then printf ' tmp-left=BAD'; fi
+})
+if [[ "$upres" != *BAD* ]]; then ok "collector unpacks artifacts.zip with stdlib, rejects unsafe archives ($upres)"; else bad unpack "$upres"; fi
 
 # the sanitiser refuses a summary that would carry an address, a domain, a host field or a path
 leak=$(python3 -I - "$HERE" <<'PY'
