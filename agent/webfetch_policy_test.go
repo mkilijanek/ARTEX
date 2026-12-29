@@ -539,7 +539,15 @@ func TestWebFetchToolSetPerRole(t *testing.T) {
 					t.Errorf("%s offers tool %q %d times", h.role, n, c)
 				}
 			}
-			for _, must := range []string{"Bash", "Read"} {
+			// With the sandbox off a task role does not get Bash (#794: the task's scope cannot be enforced on it);
+			// a conversation bound to no task keeps it.
+			must := []string{"Read"}
+			if h.role == "chat" {
+				must = append(must, "Bash")
+			} else if seen["Bash"] != 0 {
+				t.Errorf("%s offers Bash with the sandbox off (tools: %v)", h.role, p.ToolNames())
+			}
+			for _, must := range must {
 				if seen[must] != 1 {
 					t.Errorf("%s lost default tool %s (tools: %v)", h.role, must, p.ToolNames())
 				}

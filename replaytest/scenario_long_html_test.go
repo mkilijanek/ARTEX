@@ -127,7 +127,17 @@ func allowOnly(t *testing.T, ips ...string) {
 		return nil, allow, nil
 	}
 	agent.SetTargetPolicy(loader, agent.ControlPlane{DBCaptured: true}, false)
-	t.Cleanup(func() { agent.SetTargetPolicy(nil, agent.ControlPlane{}, false) })
+	// The worker runs are task-bound with the sandbox off, so since #794 the task's authorised scope applies too: the
+	// allowed lab addresses are the task's scope as well. A host outside them is still refused by the rules first.
+	var cidrs []string
+	for _, ip := range ips {
+		cidrs = append(cidrs, ip+"/32")
+	}
+	agent.SetTaskScopeLoader(func(context.Context, int64) ([]string, []string, error) { return nil, cidrs, nil })
+	t.Cleanup(func() {
+		agent.SetTargetPolicy(nil, agent.ControlPlane{}, false)
+		agent.SetTaskScopeLoader(nil)
+	})
 	// No proxy variable may send a fetch of the lab anywhere else.
 	for _, k := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"} {
 		t.Setenv(k, "")

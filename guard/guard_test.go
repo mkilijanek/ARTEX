@@ -37,3 +37,17 @@ func TestPreToolUsePassthrough(t *testing.T) {
 }
 
 var _ = hook.PreToolUse
+
+// RecordBlock adds a block made outside the guard's hooks (the task-scope refusals of #794) to the audit, with no
+// command; a nil guard ignores it.
+func TestRecordBlock(t *testing.T) {
+	g := New()
+	g.RecordBlock("remote_tool", "task_scope: remote-mcp refused at call (sandbox=off)")
+	a := g.Audit()
+	if len(a) != 1 || a[0].Tool != "remote_tool" || a[0].Action != "block" || a[0].Command != "" ||
+		a[0].Reason != "task_scope: remote-mcp refused at call (sandbox=off)" || a[0].TS == 0 {
+		t.Fatalf("audit: %+v", a)
+	}
+	var none *Guard
+	none.RecordBlock("x", "y") // must not panic
+}
