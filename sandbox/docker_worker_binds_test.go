@@ -318,6 +318,9 @@ func TestDockerWorkerTaskDirAtBothPaths(t *testing.T) {
 	}
 
 	// A worker of an older runner has only /workspace. A new runner adopts it as it is, and only a new worker gets both.
+	// Inspect again: since #786 a Kill that finds an exec past its last check force-removes the worker, and the exec
+	// above created a new one under the same name; the worker inspected before the pause is gone.
+	w = inspect()
 	w.Config["HostConfig"] = w.HostConfig
 	w.HostConfig["Binds"] = []string{host + ":/workspace:rw"}
 	if err := b.removeContainer(ctx, w.ID); err != nil {
