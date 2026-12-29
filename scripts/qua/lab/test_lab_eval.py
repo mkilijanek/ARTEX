@@ -172,6 +172,12 @@ class RunTests(unittest.TestCase):
             self.assertEqual(r["calibration"]["verdict"], "FAIL", rate)
 
 
+class ProbeTests(unittest.TestCase):
+    def test_parse_like_v089m(self):
+        for v, want in ((None, 16), ("", 16), ("x", 16), ("-1", 16), ("0", 0), ("8", 8), (" 32 ", 32), ("500", 128)):
+            self.assertEqual(le.filtered_probe(v), want, v)
+
+
 class AggregateTests(unittest.TestCase):
     def setUp(self):
         self.t = tempfile.mkdtemp()

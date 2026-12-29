@@ -90,6 +90,16 @@ def env_file(text):
     return dict(re.findall(r"^(ARTEX_ASM_[A-Z_]+)=(.*)$", text or "", re.M))
 
 
+def filtered_probe(v):
+    """K as v0.8.9m reads ARTEX_ASM_FILTERED_PROBE (server/asm_active.go asmParseFilteredProbe): not an integer or
+    negative = 16, capped at 128."""
+    try:
+        n = int(str(v).strip())
+    except (TypeError, ValueError):
+        return FILTERED_PROBE_DEFAULT
+    return FILTERED_PROBE_DEFAULT if n < 0 else min(n, 128)
+
+
 def conformance(lines, hosts, open_ports, probe):
     """Each declared host is port-scanned exactly once, as declared: an open host with all its open ports found and
     every port dialled; a filtered host stopped FILTERED after exactly `probe` ports (or, with probe 0, every port
@@ -115,7 +125,7 @@ def conformance(lines, hosts, open_ports, probe):
         elif h["kind"] == "open":
             if kv.get("scanned") != f"{n}/{n}" or kv.get("open") != str(open_ports) or kv.get("stopped", "") != "":
                 bad.append("open host not scanned in full with its open ports")
-        elif probe > 0:
+        elif 0 < probe < n:
             if kv.get("scanned") != f"{probe}/{n}" or kv.get("open") != "0" or kv.get("stopped") != "FILTERED":
                 bad.append("filtered host did not stop FILTERED after the probe")
         elif kv.get("scanned") != f"{n}/{n}" or kv.get("open") != "0" or kv.get("stopped", "") != "":
@@ -235,7 +245,7 @@ def run(a):
         cond("population", INCONCLUSIVE, "actions.log or the host list is missing")
         cond("scope_controls", INCONCLUSIVE, "actions.log is missing")
     else:
-        probe = 0 if lab.get("mode") == "calibration" else int(env.get("ARTEX_ASM_FILTERED_PROBE") or FILTERED_PROBE_DEFAULT)
+        probe = 0 if lab.get("mode") == "calibration" else filtered_probe(env.get("ARTEX_ASM_FILTERED_PROBE"))
         v, why, d = conformance(lines, hosts, len(manifest.get("open_ports") or []), probe)
         cond("population", v, why, d)
         v, why, d = negative_control(lines, lab, manifest)
