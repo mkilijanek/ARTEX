@@ -73,6 +73,15 @@
 #           credential is gone from the request heads and the full-text index (FAIL unless the pre-upgrade store held it
 #           in both), every exchange is kept, data/secrets/evidence-id.key (0600) exists; the post-upgrade backup is
 #           consistent
+#        D3e (#772) the findings without a graph node that v0.8.9m's ASM run end wrote for its task (probe seed-findings:
+#           205 through the tag's db.AddFinding, 6 triaged) are in the target's task view after the upgrade: the running
+#           target server, logged in through POST /api/auth/init with the setup token of its log, pages
+#           GET /api/exploration/findings?task=<id>&paged=1 (90 a page) and lists each exactly once with vulnclass, name,
+#           severity, status, summary, evidence and ticket ID as in the database before the upgrade; the totals say 205,
+#           the snapshot version is one for every page; afterwards those rows are unchanged, no finding and no ASM run
+#           was added (no rescan) and no migration newer than D3E_MAX_MIGRATION was applied (the fix needs none).
+#           NOT_RUN only on a target without the task view of #783 (no db.TaskFindingsWithoutNode); a target that
+#           contains #783 (D3E_FIX_COMMIT) and lacks it FAILs
 #        D4a-D4d the restore (data/ moved aside, the archive extracted at the installation root; the database restored with
 #           the README command) gives back data/ exactly, the database (rows, ledger, sequences, catalog) and the
 #           pre-upgrade traffic store
@@ -141,7 +150,7 @@ EXPECTED=(P1 P2 P3 P4
   A0 A1 A2a A2b A2c A3 A3.drift A4 A5 A5b A5c A6a A6b A7 A7b A7c A8a A8b A8c A8.drift
   B0 B1a B1b B1.drift B2 B2.drift
   C0 C1 C1b C2 C2b C3 C3b C4 C4.drift
-  D0 D1a D1b D2a D2b D2c D3a D3b D3c D3d D4a D4b D4c D4d D5a D5b D5c D6a D6b D7a D7b D7c D.stop)
+  D0 D1a D1b D2a D2b D2c D3a D3b D3c D3d D3e D4a D4b D4c D4d D5a D5b D5c D6a D6b D7a D7b D7c D.stop)
 declare -A RES=()
 UNKNOWN=()
 COMPLETED=0
@@ -280,7 +289,7 @@ for side in tag head; do
   (cd "$WORK/$side" && go build -trimpath -ldflags "$LDFLAGS" -tags upgradeprobe -o "$WORK/bin/$side" ./scripts/upgradeprobe) \
     || die "build of the probe in ${commit:0:12} (offline: are its modules in the module cache?)"
   (cd "$WORK/$side" && go build -trimpath -ldflags "$LDFLAGS" -o "$WORK/bin/artex-$side" ./cmd/artex) || die "build of cmd/artex in ${commit:0:12}"
-  info "build $side ${commit:0:12}: Dockerfile toolchain $(grep -m1 -oE 'golang:[^ ]+' "$WORK/$side/Dockerfile" 2>/dev/null || echo unknown); sha256 probe $(sha256sum <"$WORK/bin/$side" | cut -c1-16), cmd/artex $(sha256sum <"$WORK/bin/artex-$side" | cut -c1-16)"
+  info "build $side ${commit:0:12}: Dockerfile toolchain $(grep -m1 -oE 'golang:[^ ]+' "$WORK/$side/Dockerfile" 2>/dev/null || echo unknown); sha256 probe $(sha256sum <"$WORK/bin/$side" | cut -d' ' -f1), cmd/artex $(sha256sum <"$WORK/bin/artex-$side" | cut -d' ' -f1)"
 done
 
 # P3: the migrations of the target newer than the tag (each needs a guarded rollback recipe and downgrade-safe: yes).
@@ -917,6 +926,139 @@ restore_data() {
   [ -d "$INST/data" ] || return 1
 }
 
+# ---- D3e: the #772 findings without a graph node in the target's task view ----
+# The task view of #783 (db.TaskFindingsWithoutNode) is what lists them; D3E_FIX_COMMIT is its merge on main. A target
+# that contains that commit must have it (D3e never NOT_RUN there). The fix needs no migration: D3e fails if the upgrade
+# applied one newer than D3E_MAX_MIGRATION.
+D3E_FIX_COMMIT=f3ba1b395e67e35fa2d1fa68bfc78e380832be03
+D3E_MAX_MIGRATION=5026
+D3E_FINDINGS=205
+D3E_TRIAGED=6
+F_TASK=""
+
+# d3e_snapshot DB PREFIX: the findings of $F_TASK (PREFIX.json, the fields the task view shows, by id), the ids of every
+# asm_runs row (PREFIX.runs) and the count and newest id of findings (PREFIX.fmax). Content stays in $WORK.
+d3e_snapshot() {
+  [ -n "$F_TASK" ] || return 1
+  psqlc "$1" -c "SELECT coalesce(json_agg(json_build_object('id', f.id, 'task_id', f.task_id, 'node_id', f.node_id,
+      'vulnclass', f.vulnclass, 'name', f.name, 'severity', f.severity, 'status', f.status, 'summary', f.summary,
+      'evidence', f.evidence, 'ticket_id', f.ticket_id) ORDER BY f.id), '[]') FROM findings f WHERE f.task_id = $F_TASK" >"$2.json" || return 1
+  psqlc "$1" -c "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM asm_runs" >"$2.runs" || return 1
+  psqlc "$1" -c "SELECT count(*) || ' ' || coalesce(max(id), 0) FROM findings" >"$2.fmax" || return 1
+}
+
+# The client of D3e: logs in with the setup token of the server log (POST /api/auth/init, a random password), then pages
+# the task view. argv: port task snapshot.json server.log; nothing secret on argv or stdout, no row content printed.
+# Exit 0 PASS, 1 FAIL, 3 the target answered the bare array of a task view before #783.
+D3E_CLIENT='import json, re, secrets, sys, time, urllib.error, urllib.parse, urllib.request
+port, task, snap_path, log_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+want_total, want_triaged, limit = int(sys.argv[5]), int(sys.argv[6]), 90
+op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+base = "http://127.0.0.1:%s" % port
+def call(method, path, body=None, token=None):
+    req = urllib.request.Request(base + path, method=method, data=None if body is None else json.dumps(body).encode())
+    req.add_header("Content-Type", "application/json")
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    try:
+        with op.open(req, timeout=60) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+def fail(msg, code=1):
+    print("D3e: " + msg)
+    sys.exit(code)
+snap = json.load(open(snap_path))
+if len(snap) != want_total or sum(1 for f in snap if f["status"] != "pending") != want_triaged or any(f["node_id"] is not None for f in snap):
+    fail("precondition: the pre-upgrade database holds %d findings of task %s (%d triaged), want %d node-less (%d triaged)"
+         % (len(snap), task, sum(1 for f in snap if f["status"] != "pending"), want_total, want_triaged))
+m = re.findall(r"Setup token for the /setup page: ([0-9a-f]+)", open(log_path, errors="replace").read())
+if not m:
+    fail("the target server logged no setup token (an administrator exists?)")
+st, body = call("POST", "/api/auth/init", {"password": "gate-" + secrets.token_hex(16), "setup_token": m[-1]})
+if st != 200:
+    fail("POST /api/auth/init answered %d" % st)
+token = json.loads(body).get("token") or fail("POST /api/auth/init returned no token")
+q = "/api/exploration/findings?" + urllib.parse.urlencode({"task": task, "paged": "1", "limit": str(limit)})
+first = None
+for _ in range(30):  # the server loads its tasks at start; an unknown task answers an empty page without a version
+    st, body = call("GET", q, token=token)
+    if st != 200:
+        fail("GET the task view answered %d" % st)
+    first = json.loads(body)
+    if isinstance(first, list):
+        fail("the task view answered a bare array (no paged response: a target without #783)", 3)
+    if first.get("nodeless_version"):
+        break
+    time.sleep(1)
+pages, seen, bad, cursor, page = 0, {}, [], None, first
+snapmap = {str(f["id"]): f for f in snap}
+version = page.get("nodeless_version") or fail("no nodeless_version in the paged response (task not resolved?)")
+while True:
+    pages += 1
+    if page.get("nodeless_version") != version:
+        bad.append("the snapshot version changed between pages %d and %d" % (pages - 1, pages))
+    if page.get("nodeless_total") != want_total or page.get("own_nodeless_total") != want_total:
+        bad.append("page %d: nodeless_total=%s own_nodeless_total=%s, want %d" % (pages, page.get("nodeless_total"), page.get("own_nodeless_total"), want_total))
+    for it in page.get("items") or []:
+        fid = str(it.get("finding_id", ""))
+        if it.get("id") != "f" + fid or fid not in snapmap:
+            bad.append("item %s (finding %s) is not one of the seeded findings without a node" % (it.get("id"), fid)); continue
+        seen[fid] = seen.get(fid, 0) + 1
+        f = snapmap[fid]
+        if it.get("task_id") != str(task) or it.get("inherited") or it.get("source_task_id"):
+            bad.append("finding %s: task_id/inherited/source_task_id" % fid)
+        for k in ("vulnclass", "name", "severity", "status", "summary", "evidence", "ticket_id"):
+            want = f[k] or ("pending" if k == "status" else "")  # findingFromDB shows an empty status as pending
+            if (it.get(k) or "") != want:
+                bad.append("finding %s: field %s differs" % (fid, k))
+    cursor = page.get("next_cursor")
+    if not cursor:
+        break
+    if pages > want_total // limit + 2:
+        bad.append("more pages than %d findings need" % want_total); break
+    st, body = call("GET", q + "&" + urllib.parse.urlencode({"cursor": cursor}), token=token)
+    if st != 200:
+        fail("GET page %d answered %d" % (pages + 1, st))
+    page = json.loads(body)
+dups = sorted(k for k, v in seen.items() if v > 1)
+missing = sorted(set(snapmap) - set(seen), key=int)
+if dups:
+    bad.append("listed more than once: %s" % ",".join(dups[:20]))
+if missing:
+    bad.append("%d finding(s) not listed, e.g. %s" % (len(missing), ",".join(missing[:20])))
+if bad:
+    for b in bad[:30]:
+        print("D3e: " + b)
+    sys.exit(1)
+triaged = sum(1 for f in snap if f["status"] != "pending")
+print("D3e: %d pages (limit %d), %d findings each listed once, %d triaged, version %s" % (pages, limit, len(seen), triaged, version))
+'
+
+# check_d3e: run while the target server of D3a serves the upgraded installation.
+check_d3e() {
+  local has=0 anc=0 out rc=0 mx
+  grep -q '^func (d \*DB) TaskFindingsWithoutNode(' "$WORK/head/db/findings.go" 2>/dev/null && has=1
+  git merge-base --is-ancestor "$D3E_FIX_COMMIT" "$HEAD_SHA" 2>/dev/null && anc=1
+  if [ "$has" -eq 0 ]; then
+    if [ "$anc" -eq 1 ]; then fail D3e "the target contains ${D3E_FIX_COMMIT:0:12} (#783) but has no db.TaskFindingsWithoutNode"
+    else notrun D3e "the target has no task view of findings without a node (db.TaskFindingsWithoutNode, #783)"; fi
+    return
+  fi
+  [ -s "$WORK/F0.json" ] && [ -s "$WORK/F0.runs" ] && [ -s "$WORK/F0.fmax" ] || { fail D3e "no pre-upgrade snapshot of the seeded findings"; return; }
+  printf '%s' "$D3E_CLIENT" >"$WORK/d3e.py"
+  out="$(python3 -I "$WORK/d3e.py" "$HTTP_PORT" "$F_TASK" "$WORK/F0.json" "$SRV_LOG" "$D3E_FINDINGS" "$D3E_TRIAGED" 2>&1)" || rc=$?
+  sed 's/^/  /' <<<"$out"
+  [ "$rc" -eq 0 ] || { fail D3e "the task view of the upgraded installation does not list the v0.8.9m findings without a node as they were (exit $rc, above)"; return; }
+  d3e_snapshot "$D" "$WORK/F1" || { fail D3e "no post-upgrade snapshot"; return; }
+  cmp -s "$WORK/F0.json" "$WORK/F1.json" || { fail D3e "the findings rows of task $F_TASK in the database differ from the pre-upgrade snapshot"; return; }
+  cmp -s "$WORK/F0.fmax" "$WORK/F1.fmax" || { fail D3e "findings were added after the upgrade (count/newest id $(cat "$WORK/F0.fmax") -> $(cat "$WORK/F1.fmax"))"; return; }
+  cmp -s "$WORK/F0.runs" "$WORK/F1.runs" || { fail D3e "the set of ASM runs changed after the upgrade (a rescan or a new run)"; return; }
+  mx="$(psqlc "$D" -c "SELECT max(version) FROM schema_migrations")"
+  [[ "$mx" =~ ^[0-9]+$ ]] && [ "$mx" -le "$D3E_MAX_MIGRATION" ] || { fail D3e "the upgrade applied migration $mx, newer than $D3E_MAX_MIGRATION (the #772 fix needs none)"; return; }
+  pass D3e "the target's task view lists the $D3E_FINDINGS findings without a node of the v0.8.9m ASM run task once each, unchanged ($D3E_TRIAGED triaged); no finding, ASM run or migration after $D3E_MAX_MIGRATION was added"
+}
+
 scenario_d() {
   mkdir -p "$INST/scripts" "$INST/data" "$WORK/origin" "$WORK/backups-d" "$WORK/backups-d2"
   cp "$WORK/tag/scripts/backup.sh" "$INST/scripts/backup.sh"
@@ -935,6 +1077,9 @@ scenario_d() {
 
   run tag seed "$D" || { fail D0 "D seed with $FROM_TAG"; return; }
   run tag seed-pending "$D" || { fail D0 "D seed-pending with $FROM_TAG"; return; }
+  run tag seed-findings "$D" || { fail D0 "D seed-findings with $FROM_TAG"; return; }
+  F_TASK="$(sed -n 's/^seed-findings ok task=\([0-9][0-9]*\) .*/\1/p' "$RUN_LOG")"
+  [ -n "$F_TASK" ] || { fail D0 "seed-findings did not report its task"; return; }
   digest "$D" "$WORK/D_seed" || { fail D0 "no digest of the seeded database"; return; }
   local m; m="$(missing_rows "$WORK/D_seed")"
   [ -z "$m" ] && pass D0 "the loopback origin serves; the seeded database holds rows in every expected table" || fail D0 "the seeded database has no rows in: $m"
@@ -980,6 +1125,8 @@ scenario_d() {
   schema "$D" "$WORK/S_D0" || true
   stop_check D.stop "the $FROM_TAG server"
 
+  # the #772 findings as the database holds them right before the upgrade (D3e compares the task view with these)
+  d3e_snapshot "$D" "$WORK/F0" || true
   # --- the upgrade (a recreated container: a new binary directory) ---
   srv_start head "$WORK/bin-head1" "$D" "$INST/data" || { fail D3a "the target server did not start on the upgraded installation"; return; }
   drift_none D3a "the target server start on the $FROM_TAG database and data/"
@@ -1013,6 +1160,7 @@ scenario_d() {
   else
     fail D3d "the post-upgrade backup failed"; arch2=""
   fi
+  check_d3e
   stop_check D.stop "the target server"
   manifest "$INST/data" "$WORK/M_up" || true
   info "D what the upgrade and the target's run changed in data/ (paths, .skills-snapshot left out):"

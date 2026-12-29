@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verdicts over `go test -json` output for the release-evidence workflow (#559).
 
-Stdlib only. Two subcommands:
+Stdlib only. Subcommands:
 
   partitions LIST PARTS
       LIST is `go test -list . <pkg>` output, PARTS a file of `name=regex` lines (the regexes are matched as
@@ -24,6 +24,13 @@ Stdlib only. Two subcommands:
       every SKIP is in the allow list and not in the deny list; no subtest of an --expect test skipped unless it
       is in --allow-subtest-skip; and, with --want-count, exactly N top-level
       tests ran. Prints a Markdown table of the top-level tests and the reasons for any failure.
+
+  gate4 LOG --exit N --required-file F [--allow-not-run A,B] [--must-pass A,B]
+      Reads the output of scripts/upgrade-gate-v089m.sh (Gate 4; the script comes from the tested ref, this
+      verdict from the workflow's commit). PASS only if: the script exited 0; it printed exactly one RESULT line
+      and that is RESULT OK; no check FAILed and nothing aborted; every check ID of F has a result, which is PASS,
+      or NOT_RUN when the ID is in --allow-not-run (the target-dependent checks the workflow derived from the
+      tested tree); every --must-pass ID PASSed. Prints a row per check (NOT_RUN rows are listed in the record).
 """
 import argparse
 import json
@@ -234,7 +241,66 @@ def cmd_mutant(a):
     return 0 if result in ("KILLED", "BASELINE_PASS") else 1
 
 
-GATES = ("selftest", "b19-live", "race-sandbox", "race-server-plan", "race-server", "mutations")
+def cmd_gate4(a):
+    rank = {"PASS": 0, "NOT_RUN": 1, "FAIL": 2}
+    res, notes, problems, results, aborted = {}, {}, [], [], False
+    line_re = re.compile(r"^upgrade-gate-v089m: (PASS|NOT_RUN|FAIL) ([A-Za-z0-9.]+)(?: (.*))?$")
+    with open(a.log, encoding="utf-8", errors="replace") as f:
+        for l in f:
+            l = l.rstrip("\n")
+            if l.startswith("upgrade-gate-v089m: RESULT "):
+                results.append(l[len("upgrade-gate-v089m: RESULT "):])
+                continue
+            if l.startswith("upgrade-gate-v089m: FAIL (aborted)") or l.startswith("upgrade-gate-v089m: FAIL ["):
+                aborted = True
+                problems.append(l[len("upgrade-gate-v089m: "):][:200])
+                continue
+            m = line_re.match(l)
+            if m:
+                st, cid = m.group(1), m.group(2)
+                if cid not in res or rank[st] > rank[res[cid]]:
+                    res[cid] = st
+                    notes[cid] = (m.group(3) or "")[:160].replace("|", "/")
+    with open(a.required_file, encoding="utf-8") as f:
+        required = [l.split("#", 1)[0].strip() for l in f]
+    required = [r for r in required if r]
+    allow = set(x for x in (a.allow_not_run or "").split(",") if x)
+    must = set(x for x in (a.must_pass or "").split(",") if x)
+    if a.exit != 0:
+        problems.append(f"the gate exited {a.exit}")
+    if len(results) != 1 or not results[0].startswith("OK:"):
+        problems.append(f"want exactly one RESULT OK line, got {results or 'none'}")
+    if not required:
+        problems.append("the required check list is empty")
+    rows = ["| Check | Result | Note |", "|---|---|---|"]
+    for cid in required + sorted(set(res) - set(required)):
+        st = res.get(cid, "MISSING")
+        extra = cid not in required
+        if st == "FAIL":
+            problems.append(f"{cid} FAILed")
+        elif st == "MISSING":
+            problems.append(f"{cid} has no result")
+        elif st == "NOT_RUN" and cid not in allow:
+            problems.append(f"{cid} NOT_RUN is not target-dependent for this ref (allowed: {sorted(allow) or 'none'})")
+        if cid in must and st != "PASS":
+            problems.append(f"{cid} must PASS on this ref, got {st}")
+        note = notes.get(cid, "") + (" (not in the required list)" if extra else "")
+        if st == "NOT_RUN":
+            note = ("target-dependent, allowed: " if cid in allow else "NOT allowed: ") + note
+        rows.append(f"| `{cid}` | {st} | {note} |")
+    for cid in sorted(must - set(required)):
+        problems.append(f"--must-pass {cid} is not a required check")
+    if aborted:
+        problems.append("the gate reported an abort or an unknown check ID")
+    print("\n".join(rows))
+    print()
+    for p_ in problems:
+        print(f"- {p_}")
+    print("VERDICT: FAIL" if problems else "VERDICT: PASS")
+    return 1 if problems else 0
+
+
+GATES = ("selftest", "b19-live", "race-sandbox", "race-server-plan", "race-server", "mutations", "gate4")
 JOB_STATUS = {"success": "PASS", "failure": "FAIL", "cancelled": "NOT_RUN (cancelled)", "skipped": "NOT_RUN (not requested or skipped)"}
 
 
@@ -269,6 +335,9 @@ def cmd_record(a):
                     if m:
                         (notrun if m.group(2) == "NOT_RUN" else skips).append(f"{m.group(1)} ({m.group(2).strip()})")
         o.append(f"| {g} | {res} | {', '.join(skips) or '-'} | {', '.join(notrun) or '-'} |")
+    g4 = read("gate4-*/integrity.txt")
+    if g4:
+        o += ["", "## Gate 4 (upgrade from v0.8.9m): build integrity", "", "```", g4, "```"]
     mut = read("mutations-*/mutations.md")
     if mut:
         o += ["", "## Mutations", "", mut]
@@ -300,8 +369,15 @@ def main():
     r.add_argument("--run-id", required=True)
     r.add_argument("--run-attempt", required=True)
     r.add_argument("--needs", required=True, help="toJSON(needs) of the record job")
+    g = sub.add_parser("gate4", help="verdict over the output of scripts/upgrade-gate-v089m.sh")
+    g.add_argument("log")
+    g.add_argument("--exit", type=int, required=True, help="exit status of the gate script")
+    g.add_argument("--required-file", required=True)
+    g.add_argument("--allow-not-run")
+    g.add_argument("--must-pass")
     a = p.parse_args()
-    return {"partitions": cmd_partitions, "verdict": cmd_verdict, "mutant": cmd_mutant, "record": cmd_record}[a.cmd](a)
+    return {"partitions": cmd_partitions, "verdict": cmd_verdict, "mutant": cmd_mutant, "record": cmd_record,
+            "gate4": cmd_gate4}[a.cmd](a)
 
 
 if __name__ == "__main__":

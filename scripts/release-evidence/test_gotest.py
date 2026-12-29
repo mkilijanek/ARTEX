@@ -139,6 +139,61 @@ class Record(Base):
         self.assertIn("| selftest | NOT_RUN", so)
         self.assertIn("not published images", so)
         self.assertIn("attempt `2`", so)
+        self.assertIn("| gate4 | NOT_RUN", so)
+
+    def test_gate4_not_run_rows_and_integrity_are_listed(self):
+        d = tempfile.mkdtemp()
+        os.makedirs(os.path.join(d, "gate4-abc"))
+        with open(os.path.join(d, "gate4-abc", "gate4.md"), "w") as f:
+            f.write("| `D3b` | NOT_RUN | target-dependent, allowed: no #670 |\n| `D3e` | PASS | ok |\n")
+        with open(os.path.join(d, "gate4-abc", "integrity.txt"), "w") as f:
+            f.write("tag v0.8.9m -> 5f515ca4\n")
+        rc, so = run("record", "--dir", d, "--code-sha", "abc", "--workflow-sha", "wf", "--run-id", "1",
+                     "--run-attempt", "1", "--needs", json.dumps({"gate4": {"result": "success"}}))
+        self.assertEqual(rc, 0)
+        self.assertIn("| gate4 | PASS | - | D3b (NOT_RUN) |", so)
+        self.assertIn("tag v0.8.9m -> 5f515ca4", so)
+
+
+class Gate4(Base):
+    REQ = "A1\nD3b\nD3e\n"
+
+    def files(self, log):
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, "req.txt"), "w") as f:
+            f.write("# comment\n" + self.REQ)
+        with open(os.path.join(d, "gate.log"), "w") as f:
+            f.write(log)
+        return os.path.join(d, "gate.log"), os.path.join(d, "req.txt")
+
+    OK = ("upgrade-gate-v089m: PASS A1 ledger\nupgrade-gate-v089m: NOT_RUN D3b no #670\n"
+          "upgrade-gate-v089m: PASS D3e listed\nupgrade-gate-v089m: RESULT OK: PASS=2\n")
+
+    def gate4(self, log, *args, exit_=0):
+        lg, req = self.files(log)
+        return run("gate4", lg, "--exit", str(exit_), "--required-file", req, *args)
+
+    def test_pass_with_allowed_not_run(self):
+        rc, so = self.gate4(self.OK, "--allow-not-run", "D3b", "--must-pass", "D3e")
+        self.assertEqual(rc, 0, so)
+        self.assertIn("| `D3b` | NOT_RUN | target-dependent, allowed:", so)
+        self.assertIn("VERDICT: PASS", so)
+
+    def test_not_run_not_allowed_fails(self):
+        self.assertEqual(self.gate4(self.OK)[0], 1)
+
+    def test_must_pass_not_run_fails(self):
+        log = self.OK.replace("PASS D3e", "NOT_RUN D3e")
+        self.assertEqual(self.gate4(log, "--allow-not-run", "D3b,D3e", "--must-pass", "D3e")[0], 1)
+
+    def test_missing_fail_abort_exit_and_result_fail(self):
+        allow = ("--allow-not-run", "D3b")
+        self.assertEqual(self.gate4(self.OK.replace("upgrade-gate-v089m: PASS A1 ledger\n", ""), *allow)[0], 1)
+        self.assertEqual(self.gate4(self.OK + "upgrade-gate-v089m: FAIL A1 changed\n", *allow)[0], 1)
+        self.assertEqual(self.gate4(self.OK + "upgrade-gate-v089m: FAIL (aborted) line 9\n", *allow)[0], 1)
+        self.assertEqual(self.gate4(self.OK, *allow, exit_=1)[0], 1)
+        self.assertEqual(self.gate4(self.OK.replace("RESULT OK", "RESULT NOT OK"), *allow)[0], 1)
+        self.assertEqual(self.gate4(self.OK + "upgrade-gate-v089m: RESULT OK: again\n", *allow)[0], 1)
 
 
 if __name__ == "__main__":

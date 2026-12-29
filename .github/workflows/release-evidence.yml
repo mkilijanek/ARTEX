@@ -7,6 +7,12 @@
 #                  that every top-level test of ./server is in exactly one partition.
 #   mutations      optional: every testdata/mutations/<id>/*.patch must make a selected test fail an assertion
 #                  (build failure, panic, timeout or infrastructure error = INVALID, never a kill).
+#   gate4          scripts/upgrade-gate-v089m.sh of that commit (#559 Gate 4: upgrade from the real v0.8.9m, rollback,
+#                  restore drills, the #772 findings in the task view) against throwaway PostgreSQL containers on the
+#                  runner's own Docker. The tag must name 5f515ca4...; the modules of both trees are downloaded and
+#                  verified against their go.sum before the gate builds offline (GOPROXY=off). PASS only with every
+#                  required check (scripts/release-evidence/gate4-required.txt) PASS; NOT_RUN only for the checks the
+#                  gate documents as target-dependent, derived here from the tested tree and listed in the record.
 #   record         the evidence record: code SHA, workflow SHA, run ID/attempt, image provenance ("RC digest" or
 #                  "REBUILD, not RC digests"), base image digests, and PASS / FAIL / NOT_RUN per gate with SKIPs apart.
 #
@@ -515,10 +521,130 @@ jobs:
           path: evidence/
           retention-days: 90
 
+  # Gate 4 (#559): the upgrade gate from the real release v0.8.9m, built from source. The tested commit is checked out
+  # in target/ so that the gate's clean-checkout precondition (P1) sees only that commit; the evidence tools and the
+  # evidence stay outside it.
+  gate4:
+    needs: [meta, selftest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      FROM_TAG: v0.8.9m
+      FROM_COMMIT: 5f515ca41af5c6020ef0a7cb663b8b66b3e56e95
+      # The merge of #783 (task view of the findings without a node, #772): on a ref that contains it, D3e must PASS.
+      D3E_FIX_COMMIT: f3ba1b395e67e35fa2d1fa68bfc78e380832be03
+      PG_IMAGE: postgres:16-alpine
+      # Only the toolchain setup-go installs; never a download of another one (the gate builds offline).
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+          path: target
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: Evidence tools from the workflow's own commit (never from the tested ref)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .evidence-tools
+          persist-credentials: false
+          sparse-checkout: scripts/release-evidence
+      - name: Fingerprint the evidence tools
+        run: |
+          set -euo pipefail
+          find .evidence-tools -type f -not -path '*/.git/*' -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/evidence-tools.sha256"
+          wc -l < "$RUNNER_TEMP/evidence-tools.sha256"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: target/go.mod
+          cache-dependency-path: target/go.sum
+      - name: The commit, the tag and the modules of both trees (online, verified against go.sum)
+        env:
+          SHA: ${{ needs.meta.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          [ "$(git -C target rev-parse HEAD)" = "$SHA" ] || { echo "::error::checked out $(git -C target rev-parse HEAD), want $SHA"; exit 1; }
+          echo "$SHA" > evidence/sha.txt
+          tag_commit=$(git -C target rev-parse --verify -q "refs/tags/$FROM_TAG^{commit}") || { echo "::error::tag $FROM_TAG is not in the checkout"; exit 1; }
+          [ "$tag_commit" = "$FROM_COMMIT" ] || { echo "::error::tag $FROM_TAG names $tag_commit, want $FROM_COMMIT"; exit 1; }
+          tag_export="$RUNNER_TEMP/tag-export"
+          mkdir -p "$tag_export"
+          git -C target archive "$FROM_COMMIT" | tar -x -C "$tag_export"
+          want_go=$(go env GOVERSION)
+          # GOFLAGS=-mod=readonly (workflow env): go.mod and go.sum are never rewritten; a module whose hash is not in
+          # go.sum is checked against sum.golang.org, and go mod verify rehashes the module cache against go.sum.
+          for tree in target "$tag_export"; do
+            (cd "$tree" && go mod download && go mod verify)
+          done
+          {
+            echo "code SHA: $SHA"
+            echo "run: $RUN_ID attempt $RUN_ATTEMPT"
+            echo "tag $FROM_TAG -> $tag_commit (tag object type $(git -C target cat-file -t "refs/tags/$FROM_TAG"), tree $(git -C target rev-parse "$FROM_COMMIT^{tree}"))"
+            echo "toolchain: $(go version) (GOVERSION $want_go, GOTOOLCHAIN $GOTOOLCHAIN)"
+            echo "go.mod go/toolchain lines: target [$(grep -E '^(go|toolchain) ' target/go.mod | paste -sd' ')], $FROM_TAG [$(grep -E '^(go|toolchain) ' "$tag_export/go.mod" | paste -sd' ')]"
+            echo "go.sum sha256: target $(sha256sum < target/go.sum | cut -d' ' -f1), $FROM_TAG $(sha256sum < "$tag_export/go.sum" | cut -d' ' -f1)"
+            echo "go mod verify: both trees: all modules verified"
+          } | tee evidence/integrity.txt
+          rm -rf "$tag_export"
+      - name: The PostgreSQL image (pulled once; the gate pins it to its digest and never pulls)
+        run: |
+          set -euo pipefail
+          docker pull -q "$PG_IMAGE" >/dev/null
+          echo "postgres image: $PG_IMAGE = $(docker image inspect -f '{{index .RepoDigests 0}}' "$PG_IMAGE") (image id $(docker image inspect -f '{{.Id}}' "$PG_IMAGE"))" | tee -a evidence/integrity.txt
+          { echo "## docker version"; docker version; echo "## uname"; uname -a; } > evidence/host.txt 2>&1
+      - name: Run Gate 4 (scripts/upgrade-gate-v089m.sh of the tested commit, offline builds)
+        env:
+          SHA: ${{ needs.meta.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # The NOT_RUN the gate documents as target-dependent, decided from the tested tree by the gate's own
+          # conditions: D3b/D6b without traffic/remediate.go, D3c/D7c without evidenceid/ (#670), D3e only without the
+          # task view of #783 on a ref that does not contain it. Nothing else may be NOT_RUN.
+          allow=(); must=()
+          [ -f target/traffic/remediate.go ] || allow+=(D3b D6b)
+          [ -d target/evidenceid ] || allow+=(D3c D7c)
+          if git -C target merge-base --is-ancestor "$D3E_FIX_COMMIT" HEAD; then must+=(D3e)
+          elif ! grep -q '^func (d \*DB) TaskFindingsWithoutNode(' target/db/findings.go; then allow+=(D3e); fi
+          allow_csv=$(IFS=,; echo "${allow[*]:-}"); must_csv=$(IFS=,; echo "${must[*]:-}")
+          echo "allowed NOT_RUN (target-dependent): [${allow_csv}]; must PASS: [${must_csv}]" | tee -a evidence/integrity.txt
+          rc=0
+          UPGRADE_GATE_TARGET="$SHA" UPGRADE_GATE_ALLOW_NOT_RUN="$allow_csv" UPGRADE_GATE_FROM_TAG="$FROM_TAG" \
+            UPGRADE_GATE_FROM_COMMIT="$FROM_COMMIT" UPGRADE_GATE_PG_IMAGE="$PG_IMAGE" \
+            target/scripts/upgrade-gate-v089m.sh > evidence/gate4.log 2>&1 || rc=$?
+          # The binaries the gate built and ran (full sha256, from its build lines).
+          grep -E '^upgrade-gate-v089m: INFO build(:| tag | head )' evidence/gate4.log | tee -a evidence/integrity.txt || true
+          [ "$(git -C target status --porcelain | wc -l)" -eq 0 ] || { echo "::error::the gate left the checkout dirty"; rc=1; }
+          vrc=0
+          sha256sum --quiet -c "$RUNNER_TEMP/evidence-tools.sha256" || { echo "::error::the evidence tools changed during the gate"; exit 1; }
+          python3 -I "$EVIDENCE_TOOLS/gotest.py" gate4 evidence/gate4.log --exit "$rc" \
+            --required-file "$EVIDENCE_TOOLS/gate4-required.txt" --allow-not-run "$allow_csv" --must-pass "$must_csv" \
+            > evidence/gate4.md || vrc=$?
+          { echo "### Gate 4 (upgrade from $FROM_TAG), exit $rc"; grep -E '^upgrade-gate-v089m: (RESULT|checks:|NOT_RUN allowed)' evidence/gate4.log || true; echo; cat evidence/gate4.md; } | tee -a "$GITHUB_STEP_SUMMARY"
+          passes=$(grep -c '^VERDICT: PASS$' evidence/gate4.md || true)
+          if [ "$vrc" -ne 0 ] || [ "$passes" -ne 1 ]; then echo "::error::Gate 4: verdict exit $vrc, $passes PASS line(s), gate exit $rc"; exit 1; fi
+      - name: Containers and volumes left behind
+        if: always()
+        run: |
+          { docker ps -a; docker volume ls; } | tee evidence/leftovers.txt
+      - name: Evidence tools unchanged after the test steps
+        if: always()
+        run: sha256sum --quiet -c "$RUNNER_TEMP/evidence-tools.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: gate4-${{ needs.meta.outputs.sha }}
+          path: evidence/
+          retention-days: 90
+
   # The evidence record of this run: code SHA, workflow SHA, run ID and attempt, image provenance and digests,
   # base image digests, and one row per gate with PASS / FAIL / NOT_RUN and the per-test SKIPs listed apart.
   record:
-    needs: [meta, selftest, b19-live, race-sandbox, race-server-plan, race-server, mutations]
+    needs: [meta, selftest, b19-live, race-sandbox, race-server-plan, race-server, mutations, gate4]
     if: always() && needs.meta.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
