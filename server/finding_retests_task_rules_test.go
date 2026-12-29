@@ -6,12 +6,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/sandbox"
 )
 
 // A retest's WebFetch obeys the target rules (block, allow) of the finding's task, not only the global ones: an address
@@ -60,5 +62,29 @@ func TestRetestWebFetchObeysTheTasksTargetRules(t *testing.T) {
 				t.Fatalf("refused=%v, want %v: %s", refused, blocked, transcript)
 			}
 		})
+	}
+}
+
+// The file tools of a retest are confined to the directory the session works in, the one its prompt names. Confined to
+// another directory, every relative path and every path from the prompt is refused.
+func TestRetestFileToolsAreConfinedToTheirWorkingDirectory(t *testing.T) {
+	s, fid := newRetestServer(t)
+	retestTask(t, s, fid)
+	var mu sync.Mutex
+	var confine string
+	installRunner(t, s, &stubSandboxClient{execFn: func(ctx context.Context, _ string, _ sandbox.ExecRequest) (sandbox.ExecResponse, error) {
+		info, _ := agent.SandboxRunInfoFromContext(ctx)
+		mu.Lock()
+		confine = info.TaskDir
+		mu.Unlock()
+		return sandbox.ExecResponse{Stdout: "ok"}, nil
+	}})
+	scriptRetest(s, []retestStep{{"Bash", `{"command":"id"}`}, {"record_finding_retest_result", recordInconclusive}}, nil, nil, &mu)
+	r := startRetestRun(t, s, fid)
+	waitRetestIdle(t, s)
+	mu.Lock()
+	defer mu.Unlock()
+	if want := filepath.Join(s.m.dir, "sessions", s.convBusyKey(*r.ConversationID)); confine != want {
+		t.Fatalf("file tools confined to %s, the session works in %s", confine, want)
 	}
 }

@@ -262,10 +262,10 @@ task scope applied to the URL, every redirect hop and every connection.
   restored. Workspaces kept by a task delete (above) stay too. Both are removed only by hand,
   as above. Their sandboxes are removed at the next start. Archive, retention, recovery and
   removal of retest workspaces are tracked in #787 (after the release).
-- Workspace: `/workspace` of the retest's `Bash` is `data/tasks/retest-<id>`, and its file
-  tools are confined to that directory. The task's workspace is not reachable from a retest,
-  and the file tools still start in the conversation directory, so use absolute paths under
-  the retest workspace. The directory is kept after the retest, until its task is deleted
+- Workspace: `/workspace` of the retest's `Bash` is `data/tasks/retest-<id>`. Its file tools
+  are confined to the conversation directory `data/sessions/conv-<id>`, where they start, so
+  they and `Bash` do not share files. The task's workspace is not reachable from a retest.
+  The `retest-<id>` directory is kept after the retest, until its task is deleted
   with its files.
 - A finding with no task has no scope: its retest's `Bash` and `WebFetch` stay refused.
 - Follow-up messages on a finished retest conversation get no sandbox: their `Bash` is refused.
