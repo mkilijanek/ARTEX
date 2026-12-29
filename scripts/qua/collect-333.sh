@@ -134,7 +134,7 @@ envget() {
 
 # Nothing of an earlier collection into this directory may be read as tonight's: every file written below is removed
 # first, so a command that fails leaves its file absent (ac13.py: INCONCLUSIVE). Only what this script writes.
-(cd "$E" && rm -rf runs/[0-9]* && rm -f runs.json .schedule.json schedule-settings.json schedule-check.txt preflight.txt \
+(cd "$E" && rm -rf runs/[0-9]* && rm -f runs.json other-runs.json .schedules.json .other.jsonl .schedule.json schedule-settings.json schedule-check.txt preflight.txt \
 	image-after.txt container-started.txt asm-env.txt server.log server-log-earliest.txt meta.json SHA256SUMS .sums.tmp \
 	ac13.json summary-333.md) || { note "cannot clear the earlier collection in $E"; exit 1; }
 
@@ -146,6 +146,28 @@ RUN_IDS=$(python3 -I "$HERE/ac13.py" window-runs "$E/runs.json" --schedule "$SID
 mapfile -t RIDS < <(printf '%s' "$RUN_IDS")
 for r in "${RIDS[@]}"; do [[ "$r" =~ ^[0-9]+$ ]] || { note "unexpected run id"; exit 1; }; done
 note "finished runs of the schedule in the window: ${#RIDS[@]} (unfinished, skipped and missing slots are judged by ac13.py)"
+
+# ---- the other schedules' runs (owner decision M3, 2026-12-29): GET only, and only each run's id, status, start and end
+# are kept (no schedule names, scope or ids). ac13.py makes check 2 INCONCLUSIVE when one ran at the same time as a
+# measured run, and when this file is missing or not complete (concurrency then cannot be verified).
+other_runs() {
+	local oid ids
+	curl "${A[@]}" "$API/api/asm/schedules" > "$E/.schedules.json" || return 1
+	ids=$(jq -r --argjson sid "$SID" 'if type == "array" then .[] | .id | select(. != $sid) else error("not a list") end' "$E/.schedules.json") || return 1
+	: > "$E/.other.jsonl"
+	for oid in $ids; do
+		[[ "$oid" =~ ^[0-9]+$ ]] || return 1
+		curl "${A[@]}" "$API/api/asm/schedules/$oid/runs?limit=500" |
+			jq -c 'if type == "array" then {rows: [.[] | {id, status, started_at, finished_at}]} else error("not a list") end' \
+				>> "$E/.other.jsonl" || return 1
+	done
+	jq -s -c '{complete: true, schedules: .}' "$E/.other.jsonl" > "$E/other-runs.json"
+}
+if ! other_runs; then
+	rm -f "$E/other-runs.json"
+	note "cannot read the other schedules' runs: check 2 will be INCONCLUSIVE"
+fi
+rm -f "$E/.schedules.json" "$E/.other.jsonl"
 
 # ---- schedule and scope compared with night 1 (hashes only) ------------------------------------------------------------
 SCOPE_HASH=""
@@ -249,8 +271,12 @@ done
 
 # check 3: the server log of the whole window, up to 15 min after the window end or the last run's end
 if [ -n "$CID" ]; then
-	docker compose logs --timestamps --no-color --no-log-prefix --since "$(date -u -d "$WS" +%Y-%m-%dT%H:%M:%SZ)" \
-		--until "$(date -u -d "@$((LAST + 900))" +%Y-%m-%dT%H:%M:%SZ)" artex > "$E/server.log" 2>/dev/null || rm -f "$E/server.log"
+	# the period asked for is recorded in meta.json (log_since, log_until): ac13.py checks that it covers the window and
+	# every run, with a tail after the last end
+	LOG_SINCE=$(date -u -d "$WS" +%Y-%m-%dT%H:%M:%SZ)
+	LOG_UNTIL=$(date -u -d "@$((LAST + 900))" +%Y-%m-%dT%H:%M:%SZ)
+	docker compose logs --timestamps --no-color --no-log-prefix --since "$LOG_SINCE" --until "$LOG_UNTIL" artex > "$E/server.log" 2>/dev/null ||
+		{ rm -f "$E/server.log"; LOG_SINCE="" LOG_UNTIL=""; }
 	# the oldest retained line: the log covers the window only if it reaches back before the window opened
 	docker compose logs --timestamps --no-color --no-log-prefix artex 2>/dev/null | head -n1 | cut -d' ' -f1 > "$E/server-log-earliest.txt"
 	# head closes the pipe early, so the pipeline's status says nothing: only an empty result is a failure
@@ -261,9 +287,11 @@ fi
 ACCEPTED=$(grep -hE '^sha256:[0-9a-f]{64}$' "$STATE/baseline/accepted-digests.txt" 2>/dev/null | sort -u | jq -R . | jq -sc .)
 RIDS_JSON=$(printf '%s\n' "${RIDS[@]}" | jq -R 'select(. != "") | tonumber' | jq -sc .)
 jq -n --argjson night "$NIGHT" --argjson sid "$SID" --argjson rids "${RIDS_JSON:-[]}" --arg ws "$WS" --arg we "$WE" --arg pinned "$PINNED" \
+	--arg log_since "${LOG_SINCE:-}" --arg log_until "${LOG_UNTIL:-}" \
 	--arg collected "$COLLECTED" --arg scope "$SCOPE_HASH" --argjson accepted "${ACCEPTED:-[]}" \
 	'{night: $night, schedule_id: $sid, collected_runs: $rids, window_start: $ws, window_end: $we, pinned: $pinned,
-	  accepted_digests: ($accepted + [$pinned] | unique), collected_at: $collected, scope_hash: $scope}' > "$E/meta.json" || rm -f "$E/meta.json"
+	  accepted_digests: ($accepted + [$pinned] | unique), collected_at: $collected, scope_hash: $scope,
+	  log_since: (if $log_since == "" then null else $log_since end), log_until: (if $log_until == "" then null else $log_until end)}' > "$E/meta.json" || rm -f "$E/meta.json"
 
 # shellcheck disable=SC2094 # find excludes the file being written
 (cd "$E" && find . -type f ! -name SHA256SUMS ! -name .sums.tmp ! -name 'summary-333.md' ! -name ac13.json -print0 | sort -z | xargs -0 sha256sum > .sums.tmp && mv .sums.tmp SHA256SUMS)

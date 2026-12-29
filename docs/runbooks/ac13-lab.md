@@ -218,7 +218,7 @@ Owner decision 2026-12-29 on #333:
 
 | # | Point | Decision | State |
 |---|---|---|---|
-| O1 | `ac13.py` freeze | APPROVED: freeze its final commit SHA and sha256 **before** the measurement | OPEN: waits for the three QUA-side changes (#713: manual runs, the run-status cross-check between the two API answers, the completeness of the log collection period). The current sha256 `69469349…` is **not frozen**; `pins.json` stays empty until then |
+| O1 | `ac13.py` freeze | APPROVED: freeze its final commit SHA and sha256 **before** the measurement | DONE (#333, #559): `ac13.py` frozen at `docs/090-runbooks` commit `4646372b79210cfcfe550120b71997f855f44015`, sha256 `5a171625efa47799bde7a49702285a10cfd7d3d2ea057e286ebfcf780ea71ec0` (`collect-333.sh` `48c8efdc7f821173dddd1cbbbde3d9993c072420e17d5d95d2a7d1c810f66edb`); both are byte-identical here, and the commit and sha256 are committed in `pins.json`. `lab.sh` reads the pinned commit from the checkout's full history (the workflow fetches every branch with `fetch-depth: 0`); an unreachable commit leaves the run INCONCLUSIVE |
 | O2 | Configuration | APPROVED: publish only the approved traffic-rate and concurrency limits, no QUA infrastructure data | OPEN: `config.json` holds the v0.8.9m defaults (placeholder) until the approved values are supplied; then its sha256 goes into `pins.json` |
 | O3 | Calibration population | APPROVED: 20 representative synthetic hosts, chosen before the measurement | DONE: section 3, `approved: true` in the manifest |
 | O4 | Deviations (section 6) | APPROVED, including `ARTEX_SANDBOX=off` **only** inside the isolated lab | DONE |
