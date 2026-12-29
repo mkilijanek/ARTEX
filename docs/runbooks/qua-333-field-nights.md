@@ -98,18 +98,24 @@ Every cron slot of the selected schedule inside the night's window (the schedule
 `asm/cron.go`) is an **expected run**, R1..Rn in slot order. The scheduler checks every 5 s (server/scheduler.go line
 37) and starts the run of the latest slot, or records a `skipped_*` row for it (server/asm_run.go). A `skipped_*` row
 of the schedule at or after the slot and less than 5 min after it (and before the next slot) makes the slot skipped,
-whatever else started there. Otherwise the slot takes the earliest run that started at or after the slot and at most
-30 s after it and, where `server.log` covers the slot, for which it has the scheduler's line
-`[asm] schedule=<id> slot <time>: run started` (server/scheduler_asm.go line 68; `start failed:` for a run with status
-`failed`). A hand-started run therefore does not stand in for a scheduled one. Nothing is excluded selectively; a
-failed run is judged with the others.
+whatever else started there. Otherwise the slot takes the run that the scheduler's own line
+`[asm] schedule=<id> slot <time>: run started` in `server.log` reports (server/scheduler_asm.go line 68;
+`start failed:`, line 73, for a run with status `failed`). The server writes it after the start has returned
+(server/asm_run.go StartASMRun) and a schedule has one active run at a time, so it is the newest run of the schedule
+that is not `skipped_*` and started at or before the line's time (the stamp `docker compose logs --timestamps` puts in
+front; a stamp without a fraction with a run starting inside its second is ambiguous and binds nothing). That run must
+have started at or after the slot, less than 5 min after it and before the next slot. The scheduler starts due
+schedules one after another, so this is no punctuality rule. Only where `server.log` does not cover the slot (check 3
+is then not PASS) is a run taken without the line: the earliest that started at most 30 s after the slot. A
+hand-started run therefore does not stand in for a scheduled one. Nothing is excluded selectively; a failed run is
+judged with the others.
 
 | Case | Outcome |
 |---|---|
 | The window given to the collector is not the schedule's own window occurrence (zone, `window_start`, `window_end`) | night INCONCLUSIVE (a narrower window could hide a missing run) |
 | The schedule has no cron slot in the window | night NOT_RUN (no run was expected) |
 | An expected run is still `queued` or `running` | night NOT_RUN for now; collect again after it ends |
-| A slot has no run row that the scheduler started (more than 30 s late, or no scheduler line for it in `server.log`) | that slot is `missing`: night INCONCLUSIVE at best |
+| A slot has no run row that the scheduler started (no scheduler line for it in `server.log`, or no run that the line can be bound to, as above) | that slot is `missing`: night INCONCLUSIVE at best |
 | A slot's row is `skipped_overlap` or `skipped_window` | that slot is `skipped`: night INCONCLUSIVE at best |
 | A slot's run record cannot be read | that slot is `unreadable`: night INCONCLUSIVE at best |
 | A run ended `failed` | it is included in all four checks, and the night is FAIL |
@@ -178,7 +184,8 @@ As v0.8.9m builds them (asm/window.go `WindowAt`, asm/cron.go `LatestSlot`, serv
      pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" | gzip > qua-pre-night1-$(date -u +%Y%m%dT%H%MZ).sql.gz
    ```
 5. The settings stay fixed for all three nights:
-   - `ARTEX_ASM_PARALLEL_SCANS` and `ARTEX_ASM_FILTERED_PROBE` (unset means the default);
+   - `ARTEX_ASM_PARALLEL_SCANS` and `ARTEX_ASM_FILTERED_PROBE` (unset means the default; the summary prints a value
+     only if it is empty or a plain number, any other text reads `other`);
    - the schedule's `limits` (`rps_global`, `rps_per_host`, `max_conns_per_host`).
 
    Changing any of them restarts the count. The preflight fingerprints them with the rest of `.env`, the compose
@@ -260,6 +267,19 @@ scan-end rows were dropped for missing data as "fewer than 2 usable scans" inste
 evaluated. The thresholds, the overlap proof and the interrupted query are unchanged by variant A; what changed is
 which runs are judged and how the four checks combine them (below).
 
+For the re-freeze: these evidence-completeness guards are new since the last frozen version (sha256 `35a9f5da…`).
+Each can only withhold a PASS; none changes a threshold or a criterion.
+
+- The night number must match its window in the preflight's `schedule-window` lines (condition `night_window`).
+- A slot's run is bound to the scheduler's line for that slot (above).
+- An executed run's `actions.log` must be complete: present, not empty, every line readable, no size-cap marker, ending
+  with a newline.
+- Check 4 is INCONCLUSIVE when any reported counter is not a number.
+- Check 3 needs at least one `server.log` line stamped inside the window.
+- Check 1 treats a run without collected context hints and without usable scan ends as unknown, not `n/a`.
+- Check 2 is INCONCLUSIVE when a run's `finished_at` is not after its `started_at`.
+- With a slot `missing`, `skipped` or `unreadable`, checks 1, 2 and 4 are not shown as PASS.
+
 `collect-333.sh` computes them in `scripts/qua/ac13.py`; the method is part of the evidence and is printed in the
 summary. Code facts are from the v0.8.9m tag `5f515ca4`.
 
@@ -320,7 +340,8 @@ summary. Code facts are from the v0.8.9m tag `5f515ca4`.
    measurement: the baseline is 121 port scans in 386 min of one run (#333), a rate per unit of run time; the night's
    rate is likewise per unit of run time, summed over its runs. INCONCLUSIVE if, for any run, the start or end is
    missing, `finished_at` is not after `started_at`, or `actions.log` is incomplete (missing, empty, with a line that
-   cannot be read, or ending in the server's size-cap marker); also if there is no run time at all.
+   cannot be read, ending in the server's size-cap marker, or ending inside a line: the server ends every line with a
+   newline); also if there is no run time at all.
 3. **Server log.** `docker compose logs --timestamps` of `artex` from the window start to 15 min after the later of
    the window end and the last run's end. Counters deadline errors must be **0** in the whole window; any line is
    FAIL. v0.8.9m logs a failed counters write as `[asm] run=N counters: <error>` (server/asm_agent.go line 474; also
@@ -328,10 +349,13 @@ summary. Code facts are from the v0.8.9m tag `5f515ca4`.
    `context deadline exceeded`, `timeout: context deadline exceeded` (hit during a lock wait or a slow query) or
    `... context already done: ...`; all three count. Any other counters error in the window makes the check
    INCONCLUSIVE, never PASS. The count per run (`run=<id>`) and the number of `late tool result after` lines are reported. Zero
-   only counts if the retained log provably covers the whole window: its oldest line is no later than the window start
-   (and the first run's start), and it was collected after the window end and the last run's end (Docker drops the
-   oldest lines first, and a recreated container loses all of them), and `server.log` itself has at least one line
-   stamped inside the window. Otherwise INCONCLUSIVE.
+   only counts if the oldest retained line is no later than the window start (and the first run's start), the log was
+   collected after the window end and the last run's end (Docker drops the oldest lines first, and a recreated
+   container loses all of them), and `server.log` itself has at least one line stamped inside the window. Otherwise
+   INCONCLUSIVE. **Limit:** this does not show that the log reaches the end of the last run. A night whose slots all
+   ran has the scheduler's line of every slot, so the log is shown up to the last slot's line; a log that ends after
+   that line but before the last run ends is not detected, and neither is a gap inside it. v0.8.9m writes no line at
+   the end of every run (`finishASMRun` and `asmAfterRun` log only errors), so none can be required.
 4. **Interrupted accounting, per run.** Each run's `counters.interrupted` (absent means 0) must equal the number of
    interrupted `tool_result` activities in that run's conversation; the night is FAIL if any run fails, and
    INCONCLUSIVE if any run lacks either number or has a reported counter that is not a number:
@@ -361,13 +385,13 @@ run's state, end status, stop reason (only the values v0.8.9m writes; anything e
 unmatched runs per status, length and executed scans, the settings, the four checks with their numbers,
 the counters (`interrupted`, `interrupted_not_started`, `filtered_hosts`, `active_probes`,
 `tool_calls`), the `summary.md` lines, whether the ledger settled (`not_started` lines = `interrupted_not_started`),
-whether a complete baseline exists, the conditions and the sha256 of the evidence files.
+the conditions and the sha256 of the evidence files.
 
 It carries no target name, domain, address, host name, path or token, and no schedule id, run id, cron, window time
 or zone: counts, durations, relative times, image digests, the code SHA, the logic sha256 and a hash of the scope.
 The absolute times and ids stay in the private `ac13.json`. The raw evidence directory stays on the QUA host, or with the owner.
-Not in the summary, to add by hand if the night did not end `complete`: the number of hosts scanned out of the total
-in scope (mode C's `n`).
+Not in the summary, to add by hand: whether a complete baseline exists; and, if the night did not end `complete`, the
+number of hosts scanned out of the total in scope (mode C's `n`).
 
 ## Failure handling
 

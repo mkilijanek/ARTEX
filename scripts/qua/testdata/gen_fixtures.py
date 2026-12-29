@@ -66,9 +66,10 @@ SERIAL_ENDS = scan_ends([400, 650, 900, 1150])     # 250 s apart: each dial phas
 OVERLAP_ENDS = scan_ends([400.25, 410.5, 420.75])  # 10 s apart: three scans proven at once
 
 
-def slot_line(slot, outcome="run started"):
-    """The scheduler's line for a slot (server/scheduler_asm.go), behind docker's and Go's own timestamps."""
-    at = slot + dt.timedelta(seconds=1)
+def slot_line(slot, outcome="run started", at=None):
+    """The scheduler's line for a slot (server/scheduler_asm.go), behind docker's and Go's own timestamps. It is logged
+    after the start returns: at = when (default 1 s after the slot)."""
+    at = at or slot + dt.timedelta(seconds=1)
     return f"{z(at)[:-1]}.123456789Z {at:%Y/%m/%d %H:%M:%S} [asm] schedule=7 slot {z(slot)}: {outcome}"
 
 
@@ -251,7 +252,8 @@ def multi(specs, rows_extra=(), drop_rows=(), cron=MULTI_CRON):
     meta = json.loads(files["meta.json"])
     meta["collected_runs"] = [r["id"] for r in rows if r["status"] in ("complete", "partial", "failed")]
     files["meta.json"] = json.dumps(meta)
-    files["server.log"] = server_log(slots=[s["start"].replace(second=0, microsecond=0) for s in specs])
+    files["server.log"] = server_log([slot_line(s["start"].replace(second=0, microsecond=0),
+                                                at=s["start"] + dt.timedelta(seconds=1)) for s in specs], slots=())
     return files
 
 
@@ -444,6 +446,62 @@ REGRESSIONS = {
 }
 
 
+# ---- regressions of the re-review: the slot's log line is bound to one row --------------------------------------
+
+SLOTS3 = (RUN_START, RUN_START + 2 * H, RUN_START + 4 * H)
+
+
+def after(spec, seconds):
+    return spec["start"] + dt.timedelta(seconds=seconds)
+
+
+def two_rows(manual, scheduled, line_at):
+    """A hand-started run and the scheduler's own in the third slot; the slot's line is stamped line_at s after it."""
+    files = multi([R1, R2, dict(R3, rid=4999, **manual), dict(R3, **scheduled)])
+    return dict(files, **{"server.log": server_log([slot_line(R3["start"], at=after(R3, line_at))], slots=TWO_LINES)})
+
+
+def hand(**kw):
+    return dict(dict(start=after(R3, 1), minutes=0.3, groups=1, ends=""), **kw)
+
+
+def whole_second_line():
+    """The line's stamp without a fraction, and the scheduler's run started inside that same second."""
+    files = two_rows(hand(), dict(start=after(R3, 20)), 20)
+    files["server.log"] = files["server.log"].replace(f"{z(after(R3, 20))[:-1]}.123456789Z", z(after(R3, 20)))
+    rows = json.loads(files["runs.json"])
+    for r in rows:
+        if r["id"] == 5003:
+            r["started_at"] = z(after(R3, 20))[:-1] + ".500000Z"
+    return dict(files, **{"runs.json": json.dumps(rows)})
+
+
+REREVIEW = {
+    "manual_ok_then_scheduled_failed": (two_rows(hand(), dict(start=after(R3, 20), status="failed"), 21),
+                                        exp("FAIL"), {}),
+    "manual_failed_then_scheduled_ok": (two_rows(hand(status="failed"), dict(start=after(R3, 20)), 21), exp("PASS"),
+                                        {"1": {"runs_evaluated": 3}}),
+    # the scheduler's run started more than 5 min late: the slot is missing; the hand run before it never stands in
+    "manual_ok_scheduled_beyond_tolerance": (two_rows(hand(), dict(start=after(R3, 360), status="failed"), 361),
+                                             NO_SLOT, {"1": {"runs_evaluated": 2}}),
+    # the only run started after the slot's line was logged: it is not the run that line reports
+    "row_started_after_the_line": (dict(multi([R1, R2, later(R3, 10)]), **{"server.log": server_log(slots=SLOTS3)}),
+                                   NO_SLOT, {"1": {"runs_evaluated": 2}}),
+    "whole_second_line_is_ambiguous": (whole_second_line(), NO_SLOT, {"1": {"runs_evaluated": 2}}),
+    # a late start that the slot's own line confirms is the slot's run
+    "scheduled_late_45s_with_line": (multi([R1, R2, later(R3, 45)]), exp("PASS"), {"1": {"runs_evaluated": 3}}),
+    "scheduled_late_4min_with_line": (dict(multi([R1, R2, later(R3, 240)]), **{"server.log": server_log(
+        [slot_line(R3["start"], at=after(R3, 241))], slots=TWO_LINES)}), exp("PASS"), {"1": {"runs_evaluated": 3}}),
+    # every actions.log line ends with a newline: a last line without one was cut
+    "actionslog_no_final_newline": (patch(three(), LOG2, lambda b: b[:-1]), C2, {}),
+    "actionslog_cut_mid_line": (patch(three(), LOG2, lambda b: b[:b.rindex(" stopped=")]), C2, {}),
+    # free text of the environment values is not published (the self-test greps the summary for it)
+    "env_free_text": (dict(multi([R1, R2, R3]), **{"asm-env.txt": "ARTEX_ASM_FILTERED_PROBE=srv-db01\n"}), exp("PASS"), {}),
+    "settings_not_object": (dict(multi([R1, R2, R3]), **{"schedule-settings.json": "[1]"}),
+                            exp("INCONCLUSIVE", c1="INCONCLUSIVE", c2="INCONCLUSIVE", c3="INCONCLUSIVE", c4="INCONCLUSIVE"), {}),
+}
+
+
 def write(root, files):
     for name, body in files.items():
         p = os.path.join(root, name)
@@ -475,6 +533,7 @@ def main(out):
     cases = {n: (single(c, r), e, {}) for n, (c, r, e) in CASES.items()}
     cases.update(MULTI)
     cases.update(REGRESSIONS)
+    cases.update(REREVIEW)
     for name, (files, expected, data) in cases.items():
         d = os.path.join(out, name)
         write(d, files)
