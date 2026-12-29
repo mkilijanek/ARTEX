@@ -51,5 +51,22 @@ PY
 )
 if [ "$leak" = ok ]; then ok "sanitiser"; else bad sanitiser "$leak"; fi
 
+# schedule-nights (preflight, owner Q4): windows and cron slots of the three approved nights
+while IFS='|' read -r name want sched; do
+	printf '%s\n' "$sched" > "$T/sched.json"
+	got=$(python3 -I "$HERE/ac13.py" schedule-nights "$T/sched.json" 2037-12-29,2037-12-30,2037-12-31 | grep -c '^FAIL')
+	if [ "$got" = "$want" ]; then ok "schedule-nights $name ($got FAIL)"; else bad "schedule-nights $name" "got $got FAIL line(s), want $want"; fi
+done <<'CASES'
+daily_covers|0|{"enabled":true,"timezone":"Europe/Warsaw","window_start":"23:15","window_end":"05:41","cron":"15 23 * * *"}
+weekdays_mon_tue|2|{"enabled":true,"timezone":"Europe/Warsaw","window_start":"23:15","window_end":"05:41","cron":"15 23 * * 1-2"}
+slot_late_in_window|3|{"enabled":true,"timezone":"Europe/Warsaw","window_start":"23:15","window_end":"05:41","cron":"15 0 * * *"}
+slot_before_window|3|{"enabled":true,"timezone":"Europe/Warsaw","window_start":"23:15","window_end":"05:41","cron":"45 22 * * *"}
+disabled|1|{"enabled":false,"timezone":"Europe/Warsaw","window_start":"23:15","window_end":"05:41","cron":"15 23 * * *"}
+roe_ends_31_12|1|{"enabled":true,"timezone":"Europe/Warsaw","window_start":"23:15","window_end":"05:41","cron":"15 23 * * *","roe_valid_until":"2037-12-31T12:00:00Z"}
+morning_window|0|{"enabled":true,"timezone":"UTC","window_start":"01:00","window_end":"06:00","cron":"0 1 * * *"}
+morning_window_jan_missing|1|{"enabled":true,"timezone":"UTC","window_start":"01:00","window_end":"06:00","cron":"0 1 * 12 *"}
+unknown_zone|1|{"enabled":true,"timezone":"Nowhere/Example","window_start":"23:15","window_end":"05:41","cron":"15 23 * * *"}
+CASES
+
 echo "selftest: $((N - FAILS))/$N passed"
 [ "$FAILS" = 0 ]

@@ -14,6 +14,7 @@ import sys
 
 PINNED = "sha256:9f061db61601b4cef713c27e59f0e592dcee7f26cde358440336a4f6fb37ff1f"
 OTHER = "sha256:" + "0" * 64
+PLATFORM = "sha256:" + "1" * 64  # a synthetic platform image of the pinned manifest list
 RUN_START = dt.datetime(2037, 12, 29, 20, 0, 0, tzinfo=dt.timezone.utc)
 RUN_END = RUN_START + dt.timedelta(minutes=386, seconds=10)
 
@@ -53,6 +54,17 @@ def actions(group=4, every_s=120, groups=190, serial_s=None):
     return "\n".join(L) + "\n"
 
 
+def scan_ends(offsets, scanned=1000, spread=0.0):
+    """scan-ends.txt: <call hash>|<min observed_at>|<max observed_at>|<scanned>, one line per scan with open ports,
+    ending `offsets` seconds after the run start. With rps_per_host 5 (burst 5) a 1000-port scan dials >= 198 s."""
+    base = RUN_START.timestamp()
+    return "".join(f"{i:064x}|{base + o:.6f}|{base + o + spread:.6f}|{scanned}\n" for i, o in enumerate(offsets, 1))
+
+
+SERIAL_ENDS = scan_ends([400, 650, 900, 1150])     # 250 s apart: each dial phase >= 198 s, so no overlap is proven
+OVERLAP_ENDS = scan_ends([400.25, 410.5, 420.75])  # 10 s apart: three scans proven at once
+
+
 def server_log(extra=()):
     L = [f"{z(RUN_START - dt.timedelta(minutes=1))} [asm] scheduler tick",
          f"{z(RUN_START)} [asm] run=4242 started",
@@ -76,6 +88,7 @@ def base():
         "server-log-earliest.txt": "2037-12-28T09:00:00.000000000Z\n",
         "interrupted-total.txt": "3\n",
         "context-hints.txt": "4|3\n4|3\n",
+        "scan-ends.txt": OVERLAP_ENDS,
         "asm-env.txt": "",
         "image-after.txt": f"ghcr.io/mkilijanek/artex@{PINNED}\n",
         "container-started.txt": "2037-12-28T08:59:00.123456789Z\n",
@@ -104,11 +117,23 @@ def exp(night, **checks):
 CASES = {
     # name: (changes, removed files, expected)
     "pass_all": ({}, [], exp("PASS")),
-    "overlap_absent_serial": ({"artifacts/actions.log": actions(serial_s=30), "context-hints.txt": "1|3\n"}, [],
-                              exp("FAIL", c1="FAIL")),
+    "overlap_absent_serial": ({"artifacts/actions.log": actions(serial_s=30), "context-hints.txt": "1|3\n",
+                               "scan-ends.txt": SERIAL_ENDS}, [], exp("FAIL", c1="FAIL")),
     "overlap_absent_env_serial": ({"artifacts/actions.log": actions(serial_s=30), "context-hints.txt": "",
-                                   "asm-env.txt": "ARTEX_ASM_PARALLEL_SCANS=1\n"}, [], exp("FAIL", c1="FAIL")),
-    "overlap_not_determinable": ({"artifacts/actions.log": actions(serial_s=30)}, [], exp("INCONCLUSIVE", c1="INCONCLUSIVE")),
+                                   "asm-env.txt": "ARTEX_ASM_PARALLEL_SCANS=1\n", "scan-ends.txt": SERIAL_ENDS}, [],
+                                  exp("FAIL", c1="FAIL")),
+    "overlap_not_determinable": ({"artifacts/actions.log": actions(serial_s=30), "scan-ends.txt": SERIAL_ENDS}, [],
+                                 exp("INCONCLUSIVE", c1="INCONCLUSIVE")),
+    # owner Q1 negative test: serial scans that ended at different moments but whose actions.log lines carry the same
+    # second (a delayed log write). End times alone never prove overlap: INCONCLUSIVE, never PASS.
+    "negative_serial_logged_same_second": ({"scan-ends.txt": SERIAL_ENDS}, [], exp("INCONCLUSIVE", c1="INCONCLUSIVE")),
+    "end_times_only": ({}, ["scan-ends.txt"], exp("INCONCLUSIVE", c1="INCONCLUSIVE")),
+    "rps_per_host_unknown": ({"schedule-settings.json": json.dumps({"limits": {"rps_global": 50}})}, [],
+                             exp("INCONCLUSIVE", c1="INCONCLUSIVE")),
+    "observed_at_inconsistent": ({"scan-ends.txt": scan_ends([400.25, 410.5, 420.75], spread=0.5)}, [],
+                                 exp("INCONCLUSIVE", c1="INCONCLUSIVE")),
+    "short_scans_no_floor": ({"scan-ends.txt": scan_ends([400.25, 400.5, 400.75], scanned=8)}, [],
+                             exp("INCONCLUSIVE", c1="INCONCLUSIVE")),
     "overlap_contradicts_serial": ({"context-hints.txt": "1|3\n"}, [], exp("INCONCLUSIVE", c1="INCONCLUSIVE")),
     "throughput_below": ({"artifacts/actions.log": actions(every_s=240, groups=95)}, [], exp("FAIL", c2="FAIL")),
     "throughput_above_just": ({"artifacts/actions.log": actions(group=4, every_s=150, groups=152)}, [], exp("PASS")),
@@ -121,7 +146,7 @@ CASES = {
                                exp("PASS")),
     "interrupted_not_collected": ({}, ["interrupted-total.txt"], exp("INCONCLUSIVE", c4="INCONCLUSIVE")),
     "no_conversation": ({"run-full.json": runs_with(conversation_id=None)}, [], exp("INCONCLUSIVE", c4="INCONCLUSIVE")),
-    "actions_log_missing": ({}, ["artifacts/actions.log"], exp("INCONCLUSIVE", c1="INCONCLUSIVE", c2="INCONCLUSIVE")),
+    "actions_log_missing": ({}, ["artifacts/actions.log"], exp("INCONCLUSIVE", c2="INCONCLUSIVE")),  # check 1 needs no actions.log
     "not_run_no_run": ({"meta.json": json.dumps({"night": 2, "rid": None, "select_reason": "no run of the schedule started in tonight's window",
                                                  "window_start": "2037-12-30T20:00:00+00:00", "window_end": "2037-12-31T02:30:00+00:00",
                                                  "pinned": PINNED})},
@@ -136,6 +161,10 @@ CASES = {
     "stopped_by_operator": ({"run-full.json": runs_with(stop_reason="stopped")}, [], exp("FAIL")),
     "started_late": ({"meta.json": json.dumps(dict(json.loads(base()["meta.json"]), window_start="2037-12-29T19:30:00+00:00"))}, [],
                      exp("INCONCLUSIVE")),
+    "digest_platform_image_accepted": ({"image-after.txt": f"ghcr.io/mkilijanek/artex@{PLATFORM}\n",
+                                        "meta.json": json.dumps(dict(json.loads(base()["meta.json"]), accepted_digests=[PINNED, PLATFORM]))},
+                                       [], exp("PASS")),
+    "digest_platform_image_not_accepted": ({"image-after.txt": f"ghcr.io/mkilijanek/artex@{PLATFORM}\n"}, [], exp("FAIL")),
     "scope_changed": ({"schedule-check.txt": "scope=changed\nschedule=same\n"}, [], exp("FAIL")),
 }
 

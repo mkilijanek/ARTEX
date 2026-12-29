@@ -16,14 +16,16 @@ and none of the owner's conditions (digest, configuration, schedule and scope) i
 Code facts this relies on, all at the v0.8.9m tag 5f515ca4:
 - actions.log line: "<RFC3339 time, seconds> tool=<name> <outcome> <detail>", the time taken when the call is
   logged, after it returned (server/asm_agent.go asmLog). There is no per-call start time or duration.
-- a finished port scan logs "ok host=.. ip=.. scanned=x/y open=n stopped=<why>" (server/asm_active.go);
-  stopped=FILTERED means each of the first K probes timed out, so the scan dialled for at least one full
-  connect timeout (asmConnectTimeout = 3 s, reported as port_scan.connect_timeout_seconds by asm_get_context).
+- a finished port scan logs "ok host=.. ip=.. scanned=x/y open=n stopped=<why>" (server/asm_active.go:669).
+- the exact end of a scan with open ports is asm_observations.observed_at of its port_open rows (asm_active.go:599,
+  :634), joined to the call by evidence_ref = tool use id; its scanned count is in the call's tool_result.
+- each completed dial takes one token of the per-address bucket (asm/limiter.go), which bounds a scan's duration below.
 """
 
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -32,10 +34,6 @@ PASS, FAIL, INCONCLUSIVE, NOT_RUN = "PASS", "FAIL", "INCONCLUSIVE", "NOT_RUN"
 BASELINE_SCANS, BASELINE_MINUTES, FACTOR = 121, 386, 5
 THRESHOLD_PER_HOUR = FACTOR * BASELINE_SCANS / BASELINE_MINUTES * 60  # 94.04...; runbook and #333 agree
 CODE_SHA = "5f515ca41af5c6020ef0a7cb663b8b66b3e56e95"
-DEFAULT_CONNECT_TIMEOUT = 3.0  # server/asm_active.go asmConnectTimeout at 5f515ca4
-# The overlap rule assumes the write between a scan's last dial and its actions.log line (asset, observations,
-# coverage: local database writes) takes under this many seconds.
-MAX_WRITE_LAG = 1.0
 TERMINAL = {"complete", "partial", "failed"}
 FULL_WINDOW_START_SLACK = 15 * 60  # seconds after the window start within which the scheduled run must start
 SCHEMA = "qua-333-ac13/1"
@@ -112,6 +110,95 @@ def select_run(runs, sid, ws, we):
     return cand[-1][3], ""
 
 
+# ---- schedule-nights (preflight, owner Q4) ------------------------------------------------------------------------------
+
+def _cron_set(field, lo, hi):
+    out, star = set(), field.startswith("*")
+    for item in field.split(","):
+        rng, _, step = item.partition("/")
+        st = int(step) if step else 1
+        if rng == "*":
+            a, b = lo, hi
+        elif "-" in rng:
+            a, b = (int(x) for x in rng.split("-", 1))
+        else:
+            a = int(rng)
+            b = hi if step else a
+        out.update(range(a, b + 1, st))
+    return out, star
+
+
+def cron_slots(expr, tz, start, end):
+    """The cron slots in [start, end), minute by minute, with the matching rules of asm/cron.go (dayMatches: day of month
+    and day of week are ANDed when either is *, else ORed; 7 is Sunday; a local time in a DST gap does not exist)."""
+    p = expr.split()
+    if len(p) != 5:
+        raise ValueError("cron must have 5 fields")
+    mi, _ = _cron_set(p[0], 0, 59)
+    hr, _ = _cron_set(p[1], 0, 23)
+    dom, dom_star = _cron_set(p[2], 1, 31)
+    mon, _ = _cron_set(p[3], 1, 12)
+    dow, dow_star = _cron_set(p[4], 0, 7)
+    dow = {0 if d == 7 else d for d in dow}
+    out, t = [], start.replace(second=0, microsecond=0)
+    if t < start:
+        t += dt.timedelta(minutes=1)
+    while t < end:
+        lt = t.astimezone(tz)
+        d_ok, w_ok = lt.day in dom, (lt.isoweekday() % 7) in dow
+        day = (d_ok and w_ok) if (dom_star or dow_star) else (d_ok or w_ok)
+        if lt.month in mon and day and lt.hour in hr and lt.minute in mi:
+            out.append(t)
+        t += dt.timedelta(minutes=1)
+    return out
+
+
+def schedule_nights(sched, nights):
+    """Lines of (verdict, message) for the owner's nights: each night D/D+1 must have a window occurrence (window_start ..
+    window_end in the schedule's zone, crossing midnight when end <= start, as asm/window.go WindowAt) and a cron slot
+    inside it, early enough for a full window. Times are printed in the schedule's zone and in UTC (local output only)."""
+    from zoneinfo import ZoneInfo
+    res = []
+    tzname = sched.get("timezone") or ""
+    try:
+        tz = ZoneInfo(tzname)
+    except Exception:  # noqa: BLE001 - any failure to load the zone means the windows cannot be evaluated
+        return [(FAIL, f"time zone {tzname!r} cannot be loaded on this host: windows not evaluated")]
+    res.append(("INFO", f"schedule time zone {tzname}, window {sched.get('window_start')}-{sched.get('window_end')}, cron {sched.get('cron')!r}"))
+    try:
+        a = [int(x) for x in str(sched.get("window_start")).split(":")]
+        b = [int(x) for x in str(sched.get("window_end")).split(":")]
+    except ValueError:
+        return res + [(FAIL, "window_start or window_end is not HH:MM")]
+    if not sched.get("enabled"):
+        res.append((FAIL, "the schedule is disabled: no night will run"))
+    roe = ts(sched.get("roe_valid_until")) if sched.get("roe_valid_until") else None
+    for d in nights:
+        day = dt.date.fromisoformat(d)
+        if a[0] * 60 + a[1] < 12 * 60:  # a window that opens before noon belongs to the night ending on that morning
+            day = day + dt.timedelta(days=1)
+        s0 = dt.datetime(day.year, day.month, day.day, a[0], a[1], tzinfo=tz)
+        e0 = dt.datetime(day.year, day.month, day.day, b[0], b[1], tzinfo=tz)
+        if e0 <= s0:
+            e0 = e0 + dt.timedelta(days=1)
+            e0 = dt.datetime(e0.year, e0.month, e0.day, b[0], b[1], tzinfo=tz)
+        label = f"night {d}: window {s0.isoformat()} to {e0.isoformat()} ({iso(s0)} to {iso(e0)})"
+        try:
+            slots = cron_slots(sched.get("cron") or "", tz, s0.astimezone(dt.timezone.utc), e0.astimezone(dt.timezone.utc))
+        except (ValueError, TypeError):
+            res.append((FAIL, f"{label}: the cron expression cannot be evaluated"))
+            continue
+        if not slots:
+            res.append((FAIL, f"{label}: no cron slot inside the window, so no run starts"))
+        elif (slots[0] - s0).total_seconds() > FULL_WINDOW_START_SLACK:
+            res.append((FAIL, f"{label}: the first cron slot is {iso(slots[0])}, more than 15 min after the window opens (not a full window)"))
+        else:
+            res.append((PASS, f"{label}: first cron slot {iso(slots[0])}, {int((e0 - s0).total_seconds() // 60)} min window"))
+        if roe is not None and roe < e0:
+            res.append((FAIL, f"night {d}: the authorization (roe_valid_until {iso(roe)}) ends before the window does"))
+    return res
+
+
 # ---- the four checks ---------------------------------------------------------------------------------------------------
 
 def parse_actions(text):
@@ -137,47 +224,100 @@ def parse_actions(text):
     return out
 
 
-def check_overlap(lines, hints, env):
-    """Check 1. Proof from end times: two FILTERED scans whose lines carry the same second ended less than 1 s apart;
-    each dialled for at least one connect timeout T > 1 s + MAX_WRITE_LAG, so the later one started before the earlier
-    one's last dial ended: they ran at the same time. Pairwise-overlapping intervals share a point, so a group of k such
-    lines in one second is k scans running at once."""
-    res = {"method": "same-second end times of stopped=FILTERED scans (each >= one connect timeout long)"}
-    if lines is None:
-        return INCONCLUSIVE, "actions.log missing", res
+def parse_scan_ends(text):
+    """scan-ends.txt from the collector, one line per port-scan call with at least one open port:
+    <call id hash>|<min observed_at, epoch s>|<max observed_at, epoch s>|<scanned>. observed_at of every port_open row of
+    one call is the same instant `now`, taken right after the call's last dial (server/asm_active.go:599, passed at :634
+    to asmRecordObservations, stored as asm_observations.observed_at). Lines whose two instants differ, or without a
+    scanned count, are dropped; a call id that appears with conflicting values is dropped."""
+    seen = {}
+    for ln in (text or "").splitlines():
+        parts = ln.strip().split("|")
+        if len(parts) != 4:
+            continue
+        cid, a, b, y = parts
+        try:
+            ea, eb = float(a), float(b)
+        except ValueError:
+            continue
+        if not re.fullmatch(r"\d+", y.strip()) or abs(ea - eb) > 1e-6:
+            continue
+        v = (ea, int(y))
+        if cid in seen and seen[cid] not in (v, None):
+            seen[cid] = None
+        elif cid not in seen:
+            seen[cid] = v
+    return [v for v in seen.values() if v is not None]
+
+
+def proven_overlap(ends, rps_per_host):
+    """Overlap from exact end times and a floor on each scan's dial phase. A scan that completed y dials to one address
+    took y tokens of that address's bucket (asm/limiter.go: rate r = rps_per_host, burst b = max(1, ceil(r)), tokens
+    never above b), so its last dial started at least (y - b) / r seconds after its first; 2b is used to allow for one
+    reset of the run's limiter map. The dial phase [S, E] therefore contains [E - D, E] with D = (y - 2b) / r. Two such
+    sub-intervals that intersect prove the two scans dialled at the same time. In serial mode the next scan starts only
+    after the previous one returned (the scan slot is released on return, server/asm_active.go:498), so E_j - E_i >= D_j
+    and no pair can qualify, however the log lines are written."""
+    if not rps_per_host or rps_per_host <= 0:
+        return None
+    b = max(1, math.ceil(rps_per_host))
+    iv = []
+    for e, y in ends:
+        d = (y - 2 * b) / rps_per_host
+        if d > 0:
+            iv.append((e - d, e, y, d))
+    iv.sort(key=lambda x: x[1])
+    pairs = 0
+    for j in range(len(iv)):
+        for i in range(j):
+            if iv[j][0] < iv[i][1]:  # S_j <= E_j - D_j < E_i <= E_j
+                pairs += 1
+    best, best_t = 0, None
+    for _, e, _, _ in iv:  # the most sub-intervals that contain one instant (checked at each end point)
+        n = sum(1 for s0, e0, _, _ in iv if s0 < e <= e0)
+        if n > best:
+            best, best_t = n, e
+    group = [x for x in iv if best_t is not None and x[0] < best_t <= x[1]] if best > 1 else []
+    return {"usable_scans": len(iv), "pairs": pairs, "max_at_once": best if pairs else min(best, 1), "group": group}
+
+
+def check_overlap(lines, hints, env, ends, rps_per_host):
+    """Check 1. Direct proof only from exact end times (asm_observations.observed_at) and the rate-limit floor of each
+    scan's duration (proven_overlap). actions.log end times alone are indirect evidence: the time on a line is taken after
+    the ledger lock and a database write (server/asm_agent.go:428, :444, :454), which code does not bound below the
+    connect timeout, so serial scans can be logged in the same second. They are reported, never a PASS."""
+    res = {"method": "exact scan end times (asm_observations.observed_at) and the per-host rate floor of each scan's duration"}
     par = sorted({p for p, _ in hints if p is not None})
-    tmo = sorted({t for _, t in hints if t is not None})
     res["parallel_scans"] = par
-    serial_env = env.get("ARTEX_ASM_PARALLEL_SCANS") == "1"
-    T = tmo[0] if tmo else DEFAULT_CONNECT_TIMEOUT
-    res["connect_timeout_seconds"] = T
-    res["connect_timeout_source"] = "asm_get_context" if tmo else "v0.8.9m code constant"
-    scans = [ln for ln in lines if ln["tool"] == "asm_port_scan"]
-    filt = [ln for ln in scans if ln["outcome"] == "ok" and ln["stopped"] == "FILTERED" and ln["t"]]
-    groups = {}
-    for ln in filt:
-        groups.setdefault(ln["t"].replace(microsecond=0), []).append(ln)
-    pairs = sum(len(g) * (len(g) - 1) // 2 for g in groups.values())
-    best = max(groups.values(), key=len) if groups else []
-    res.update({"filtered_scans": len(filt), "proven_pairs": pairs, "max_concurrent_proven": len(best) if pairs else (1 if filt else 0)})
-    any_groups = {}
-    for ln in scans:
-        if ln["t"] and ln["scanned"]:
-            any_groups.setdefault(ln["t"].replace(microsecond=0), 0)
-            any_groups[ln["t"].replace(microsecond=0)] += 1
-    res["supporting_same_second_scan_ends"] = sum(1 for n in any_groups.values() if n > 1)
-    res["excerpt_group"] = best if pairs else []
-    if T <= 1.0 + MAX_WRITE_LAG:
-        return INCONCLUSIVE, f"connect timeout {T:g} s is too short for the end-time rule", res
-    if pairs and ((par and max(par) <= 1) or serial_env):
-        return INCONCLUSIVE, "end times show overlap but the run reports serial scans: contradictory evidence", res
-    if pairs:
-        return PASS, f"{pairs} pair(s) of FILTERED scans provably overlapped; up to {len(best)} at once", res
-    if (par and max(par) <= 1) or serial_env:
+    res["rps_per_host"] = rps_per_host
+    serial = (bool(par) and max(par) <= 1) or env.get("ARTEX_ASM_PARALLEL_SCANS") == "1"
+    po = proven_overlap(ends or [], rps_per_host) if ends is not None else None
+    res["scans_with_exact_end"] = len(ends) if ends is not None else None
+    if po:
+        res.update({"usable_scans": po["usable_scans"], "proven_pairs": po["pairs"], "max_concurrent_proven": po["max_at_once"]})
+        res["excerpt_group"] = po["group"]
+    # indirect: same-second FILTERED lines of actions.log
+    if lines is not None:
+        filt = [ln for ln in lines if ln["tool"] == "asm_port_scan" and ln["outcome"] == "ok" and ln["stopped"] == "FILTERED" and ln["t"]]
+        groups = {}
+        for ln in filt:
+            k = ln["t"].replace(microsecond=0)
+            groups[k] = groups.get(k, 0) + 1
+        res["indirect_same_second_filtered_groups"] = sum(1 for n in groups.values() if n > 1)
+        res["indirect_largest_group"] = max(groups.values()) if groups else 0
+    ind = res.get("indirect_same_second_filtered_groups") or 0
+    indirect = f"; indirect only: {ind} second(s) with several FILTERED scan lines" if ind else ""
+    if po and po["pairs"]:
+        if serial:
+            return INCONCLUSIVE, "exact end times show overlap but the run reports serial scans: contradictory evidence", res
+        return PASS, f"{po['pairs']} pair(s) of scans provably overlapped (exact end times); up to {po['max_at_once']} at once", res
+    if serial:
         return FAIL, "scans ran serially (parallel_scans=1)", res
-    if not par:
-        return INCONCLUSIVE, "no overlap shown by end times and parallel_scans unknown", res
-    return INCONCLUSIVE, f"parallel_scans={max(par)} but end times do not prove overlap ({len(filt)} FILTERED scans)", res
+    if ends is None:
+        return INCONCLUSIVE, "no exact scan end times collected" + indirect, res
+    if po is None:
+        return INCONCLUSIVE, "rps_per_host unknown: no duration floor" + indirect, res
+    return INCONCLUSIVE, f"exact end times of {po['usable_scans']} scan(s) do not prove overlap" + indirect, res
 
 
 def check_throughput(lines):
@@ -269,11 +409,12 @@ def conditions(e, meta, run):
     from passing."""
     out = {}
     pinned = meta.get("pinned", "")
+    accepted = [d for d in (meta.get("accepted_digests") or [pinned]) if re.fullmatch(r"sha256:[0-9a-f]{64}", str(d))]
     img = read(os.path.join(e, "image-after.txt"))
     if img is None or not pinned:
         out["digest"] = ("UNKNOWN", "image digest after the night not collected")
-    elif re.search(r"@" + re.escape(pinned) + r"\s*$", img, re.M):
-        out["digest"] = ("OK", "the running artex image carries the pinned digest")
+    elif any(re.search(r"@" + re.escape(d) + r"\s*$", img, re.M) for d in accepted):
+        out["digest"] = ("OK", "the running artex image carries the pinned digest (or its platform image, per the preflight)")
     else:
         out["digest"] = ("VIOLATED", "the running artex image does not carry the pinned digest")
     started = ts((read(os.path.join(e, "container-started.txt")) or "").strip())
@@ -390,7 +531,12 @@ def analyze(e):
     env = dict(re.findall(r"^(ARTEX_ASM_[A-Z_]+)=(.*)$", read(os.path.join(e, "asm-env.txt")) or "", re.M))
     collected = ts(meta.get("collected_at"))
 
-    c1 = check_overlap(lines, hints, env)
+    ss = read_json(os.path.join(e, "schedule-settings.json")) or {}
+    lim = ss.get("limits") if isinstance(ss.get("limits"), dict) else {}
+    rps = lim.get("rps_per_host")
+    rps = float(rps) if isinstance(rps, (int, float)) and not isinstance(rps, bool) and rps > 0 else None
+    se = read(os.path.join(e, "scan-ends.txt"))
+    c1 = check_overlap(lines, hints, env, parse_scan_ends(se) if se is not None else None, rps)
     c2 = check_throughput(lines)
     c3 = check_server_log(read(os.path.join(e, "server.log")), read(os.path.join(e, "server-log-earliest.txt")),
                           run, collected, run.get("id"))
@@ -404,10 +550,10 @@ def analyze(e):
     for ln in (lines or []):
         if ln["host"] and ln["host"] not in hosts:
             hosts[ln["host"]] = "H%d" % (len(hosts) + 1)
-    for ln in c1[2].get("excerpt_group", [])[:6]:
-        sc = "%d/%d" % ln["scanned"] if ln["scanned"] else "?"
-        excerpt.append(f"{fmt_rel(ln['t'], base) if base else '?'} asm_port_scan {hosts.get(ln['host'], 'H?')} ok "
-                       f"scanned={sc} open={ln['open'] if ln['open'] is not None else '?'} stopped={ln['stopped'] or ''}")
+    for n, (s0, e0, y, d) in enumerate(c1[2].get("excerpt_group", [])[:6], 1):
+        et = dt.datetime.fromtimestamp(e0, dt.timezone.utc)
+        excerpt.append(f"scan S{n}: ended {fmt_rel(et, base) if base else '?'} (exact), scanned={y}, "
+                       f"dial phase >= {d:.1f} s by the rate floor")
     out["checks"]["1"]["excerpt"] = excerpt
 
     c = run.get("counters")
@@ -428,8 +574,6 @@ def analyze(e):
     out["settings"] = {"parallel_scans": c1[2].get("parallel_scans"),
                        "ARTEX_ASM_PARALLEL_SCANS": env.get("ARTEX_ASM_PARALLEL_SCANS", "unset (default)"),
                        "ARTEX_ASM_FILTERED_PROBE": env.get("ARTEX_ASM_FILTERED_PROBE", "unset (default)")}
-    ss = read_json(os.path.join(e, "schedule-settings.json")) or {}
-    lim = ss.get("limits") if isinstance(ss.get("limits"), dict) else {}
     for k in ("rps_global", "rps_per_host", "max_conns_per_host", "top_ports", "run_max_tool_calls"):
         v = lim.get(k)
         out["settings"][k] = v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
@@ -489,9 +633,12 @@ def render(r):
         d1, d2 = r["checks"]["1"].get("data", {}), r["checks"]["2"].get("data", {})
         d3, d4 = r["checks"]["3"].get("data", {}), r["checks"]["4"].get("data", {})
         a("Details:")
-        a(f"1. Method (proposed in #713, pending the owner's approval): {d1.get('method', 'n/a')}; connect timeout {d1.get('connect_timeout_seconds', 'n/a')} s "
-          f"({d1.get('connect_timeout_source', 'n/a')}); FILTERED scans {d1.get('filtered_scans', 'n/a')}, proven overlapping pairs "
-          f"{d1.get('proven_pairs', 'n/a')}, most at once {d1.get('max_concurrent_proven', 'n/a')}; `parallel_scans` {d1.get('parallel_scans', 'n/a')}.")
+        a(f"1. Method: {d1.get('method', 'n/a')}; scans with an exact end {d1.get('scans_with_exact_end', 'n/a')}, usable "
+          f"{d1.get('usable_scans', 'n/a')}, proven overlapping pairs {d1.get('proven_pairs', 'n/a')}, most at once "
+          f"{d1.get('max_concurrent_proven', 'n/a')}; `parallel_scans` {d1.get('parallel_scans', 'n/a')}, `rps_per_host` "
+          f"{d1.get('rps_per_host', 'n/a')}. Indirect only (actions.log end times, not a proof): "
+          f"{d1.get('indirect_same_second_filtered_groups', 'n/a')} second(s) with several FILTERED lines, largest "
+          f"{d1.get('indirect_largest_group', 'n/a')}.")
         if r["checks"]["1"].get("excerpt"):
             a("   ```")
             for x in r["checks"]["1"]["excerpt"]:
@@ -540,6 +687,22 @@ def main(argv):
         r, why = select_run(runs, sid, ws, we)
         print(r["id"] if r else "NONE " + why)
         return 0
+    if len(argv) >= 3 and argv[1] == "schedule-nights":
+        sched = read_json(argv[2])
+        nights = argv[3].split(",") if len(argv) > 3 else ["2026-12-29", "2026-12-30", "2026-12-31"]
+        if not isinstance(sched, dict):
+            print("FAIL the schedule is not readable")
+            return 1
+        try:
+            for d in nights:
+                dt.date.fromisoformat(d)
+        except ValueError:
+            print("usage: schedule-nights SCHEDULE_JSON [YYYY-MM-DD,...]", file=sys.stderr)
+            return 2
+        lines = schedule_nights(sched, nights)
+        for v, m in lines:
+            print(f"{v} {m}")
+        return 1 if any(v == FAIL for v, _ in lines) else 0
     if len(argv) == 3 and argv[1] == "analyze":
         e = argv[2]
         r = analyze(e)

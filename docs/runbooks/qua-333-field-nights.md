@@ -45,11 +45,11 @@ How the scripts enforce the conditions:
 | Condition | Where |
 |---|---|
 | Existing QUA host, owner confirmed | Owner, before step 1 of the checklist. The scripts do not choose or contact a host. |
-| v0.8.9m, same digest all nights | `preflight-333.sh` (running image vs the pinned digest, every service's image vs night 1); `collect-333.sh` (image after the night, container not restarted during the run) |
+| v0.8.9m, same digest all nights | `preflight-333.sh` (running image vs the pinned digest `sha256:9f061db6…1ff1f`; if it differs, a read-only look at the pinned manifest list tells whether it is that list's platform image, and nothing is pulled, updated or restarted; every service's image vs night 1); `collect-333.sh` (image after the night, container not restarted during the run) |
 | Authorised scope, exclusions and limits | `preflight-333.sh` and `collect-333.sh`: the hash of the scope and of the schedule (window, limits, cron, prompt length, inventory size) equals night 1's. The scope itself is never exported. |
-| Full windows of the schedule | `collect-333.sh` takes only a run that started inside tonight's window and is not an admin run-now (`out_of_window`). The night fails if the run was `stopped` (operator or shutdown), and cannot pass if it started more than 15 min after the window opened. Nobody starts or stops a run by hand. |
+| Full windows of the schedule | `preflight-333.sh` reads the schedule (read-only): its time zone, and for each of the nights 29/30, 30/31 and 31.12/01.01 a window occurrence with a cron slot no later than 15 min after it opens and an authorization (`roe_valid_until`) that lasts to its end; otherwise FAIL, and nothing is changed. `collect-333.sh` takes only a run that started inside tonight's window and is not an admin run-now (`out_of_window`). The night fails if the run was `stopped` (operator or shutdown), and cannot pass if it started more than 15 min after the window opened. Nobody starts or stops a run by hand. |
 | Isolation enforced | `preflight-333.sh`: `/api/stats` `tool_isolation.status` must be `enforced` (`degraded` fails) |
-| Backup before night 1 | `preflight-333.sh --night 1`: a valid gzip pg_dump, taken before the window start (a WARN if more than 24 h before); its sha256 is kept |
+| Backup before night 1 | `preflight-333.sh --night 1`: mandatory. FAIL if it is missing, not valid gzip, not a pg_dump or lacks the pg_dump completion line, or was not taken before the window start; WARN if more than 24 h before (a fresh copy is preferred). Its sha256 is kept |
 | No configuration change between nights | `preflight-333.sh`: fingerprint of the compose files, `.env` and the artex container environment (values hashed per key) equals night 1's |
 | No interruption of tasks or #426 | `preflight-333.sh` warns (never stops anything) on an active task, a queued or running run, the host being a320 or a running `c1-426-*` / `cap426-*` container |
 
@@ -166,23 +166,49 @@ the authorization) changes its `updated_at` and so its hash, and the series rest
 
 ## The four AC13 checks
 
+**Frozen.** The verdict logic (`scripts/qua/ac13.py`) was frozen on 2026-12-29, before any night was run, at the
+owner's instruction that the acceptance criteria do not change after night results are seen. A later change needs a
+new owner decision and is never applied to a night already evaluated.
+
 `collect-333.sh` computes them in `scripts/qua/ac13.py`; the method is part of the evidence and is printed in the
 summary. Code facts are from the v0.8.9m tag `5f515ca4`.
 
-1. **Overlap.** *The end-time rule below is proposed (2026-12-29) and pending the owner's approval on #333; until
-   then a PASS of check 1 stands only with that approval.* An `actions.log` line is `<RFC3339 time, whole seconds> tool=<name> <outcome> <detail>`, written when
-   the call is logged after it returned (`server/asm_agent.go`, `asmLog`). The line carries **no start time and no
-   duration**, so overlap is shown from end times: a scan that ended `ok ... stopped=FILTERED` had each of its first
-   K probes time out, so it dialled for at least one connect timeout T (3 s, `asmConnectTimeout`; the run's own value
-   comes from `port_scan.connect_timeout_seconds` of `asm_get_context`). Two such lines with the **same second**
-   ended less than 1 s apart; the later scan therefore started before the earlier one's last dial ended, provided the
-   writes between a scan's last dial and its log line take under 1 s (local database writes). Such a pair is proof of
-   overlap; k lines in one second are k scans at once.
+1. **Overlap.** Owner Q1 (#333, 2026-12-29): the end-time rule was accepted only on conditions, which the v0.8.9m code
+   (tag `5f515ca4`; line numbers below are at that tag) was checked against.
+   - **(a) Minimum duration of a FILTERED scan: confirmed.** A dial counts as a timeout only when the dial itself timed
+     out while the scan context was alive (server/asm_active.go lines 148-162); a refused, unreachable (ICMP) or other
+     fast failure, and any cut by the scan or run context, is not a timeout and keeps the scan from ending FILTERED
+     (`asmFilteredStop`, `:165-176`). The dial is one `net.Dialer{Timeout: 3 s}` per port to a literal address, with no
+     retry (`:208-217`, `:555`); `asmConnectTimeout = 3 s` (`:70`) is overridable only by a test field
+     (`asmRuntime.connectTimeout`, server/asm_agent.go line 178). So every FILTERED scan dialled for at least 3 s
+     (a kernel `ETIMEDOUT` also counts as a timeout, but it comes only after SYN retransmissions: about 127 s by
+     default, about 3 s at the minimum `net.ipv4.tcp_syn_retries` of 1). The proof below does not rely on this floor.
+   - **(b) Delay from a scan's end to its `actions.log` time: not bounded.** The scan ends at asm_active.go line 599; then
+     the asset buffer, the observations (database, 5 s budget, `:634`) and the scan-slot release (`:498`); then
+     `asmCall` → `asmLog`, which waits for the run's ledger lock (asm_agent.go line 428), writes coverage to the database
+     (`:444`, 5 s budget `asmWriteTimeout`, `:139`) and only then reads the clock for the line (`:454`). Calls waiting on
+     the lock during a database stall are released together, so **serial scans can be logged in the same second**.
+     End times from `actions.log` are therefore **indirect evidence only and never a PASS**.
+   - **The proof the collector uses instead** needs no bound on the log delay. The exact end of a scan with open ports
+     is `asm_observations.observed_at` of its `port_open` rows: the clock read at asm_active.go line 599, before the
+     scan slot is released, joined to the call by `evidence_ref` (the tool use id); the call's `scanned` count comes
+     from its own `tool_result`. Each completed dial takes one token of the per-address bucket (`asm/limiter.go`: rate
+     `rps_per_host` r, burst b = max(1, ceil(r))), so a scan that completed y dials dialled for at least
+     D = (y − 2b) / r seconds (2b allows one reset of the run's limiter). Two scans whose intervals [E − D, E] intersect
+     dialled at the same time. In serial mode the next scan starts only after the previous one returned, so
+     E_j − E_i ≥ D_j and no pair can qualify, however the lines are logged (self-test
+     `negative_serial_logged_same_second`). Only a hash of the call id, two instants and a count leave the database.
    - PASS: at least one such pair.
    - FAIL: `parallel_scans` is 1 (from `asm_get_context`) or `ARTEX_ASM_PARALLEL_SCANS=1`: the scans ran serially.
-   - INCONCLUSIVE: otherwise (for example parallel scans configured but no FILTERED scans ending in the same second),
-     or when the end times show overlap but the run reports serial scans.
-   The summary shows up to six lines of the largest group, with hosts as H1..Hn and times relative to the run start.
+   - INCONCLUSIVE: otherwise: no scan with open ports and an exact end, `rps_per_host` unknown, end times that do not
+     prove overlap, or exact end times that show overlap while the run reports serial scans. Same-second FILTERED lines
+     of `actions.log` are reported beside it as indirect evidence.
+   - No other source gives a start time: `conversation_activities.created_at` of a `tool_use` is the request, not the
+     start (calls wait for the scan slot); `tool_usage.ts` is taken at call entry, also before the slot; coverage rows,
+     `assets.json` `last_seen` (rewritten at finalize) and the server log carry no per-scan start. The collector reads
+     only existing rows; there are no extra scans and no change to the v0.8.9m binary.
+   The summary shows up to six scans of the largest proven group, as S1..Sn with exact end times relative to the run
+   start and their duration floor.
 2. **Throughput.** Scans divided by the minutes between the first and the last port-scan line. The verdict counts
    **executed scans**: `tool=asm_port_scan` lines with `scanned=x/y` (complete, FILTERED and cut scans). The raw
    `grep -c 'tool=asm_port_scan'`, which also counts refusals and calls that never started, is reported beside it.

@@ -3,7 +3,9 @@
 #
 # Read-only. It never starts a scan, never changes configuration, never stops or restarts a container
 # and never contacts a scan target. It reads the compose stack on this host, the local ARTEX API
-# (127.0.0.1 by default) and files in the deployment directory. Its only writes are under the state
+# (127.0.0.1 by default) and files in the deployment directory. Only when the running artex digest differs from the
+# pinned one does it read the pinned manifest list from the image registry (docker buildx imagetools inspect --raw,
+# read-only, owner Q2) to tell whether the running image is that list's platform image. Its only writes are under the state
 # directory (mode 0700): the night-1 baseline (hashes only, never the scope itself) and one report per run.
 #
 # Usage (run in the deployment directory on the QUA host, before each night's window):
@@ -22,9 +24,12 @@
 #   --state DIR          state directory (default ./qua-333-state).
 #   --api URL            ARTEX base URL (default http://127.0.0.1:8787).
 #   --new-series         night 1 only: replace an existing baseline (a series restart). Never needed otherwise.
+#   --nights D,D,D       the evening dates of the approved nights (default 2026-12-29,2026-12-30,2026-12-31); the
+#                        schedule's windows and cron must cover each of them.
 #
 # Output: one line per item, PASS / FAIL / WARN, then a verdict. Exit 0 when nothing FAILs, 1 otherwise, 2 on usage.
-# Nothing it prints contains a hostname, an address, a target or a secret; hashes and counts only.
+# Nothing it prints contains a hostname, an address, a target or a secret (it prints hashes, counts and the schedule's
+# window times, for the operator on the host; the report is not posted).
 set -uo pipefail
 umask 077
 
@@ -32,8 +37,9 @@ umask 077
 PUBLISHED_ARTEX_DIGEST=sha256:9f061db61601b4cef713c27e59f0e592dcee7f26cde358440336a4f6fb37ff1f
 
 NIGHT="" SID="" AUTH="" PINNED="$PUBLISHED_ARTEX_DIGEST" WSTART="" BACKUP="" STATE="./qua-333-state"
-API="http://127.0.0.1:8787" NEW_SERIES=0
-usage() { sed -n '2,30p' "$0" >&2; exit 2; }
+API="http://127.0.0.1:8787" NEW_SERIES=0 NIGHTS="2026-12-29,2026-12-30,2026-12-31"
+HERE=$(cd "$(dirname "$0")" && pwd)
+usage() { awk 'NR > 1 && /^#/ { print; next } NR > 1 { exit }' "$0" >&2; exit 2; }
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--night) NIGHT="${2:-}"; shift 2 ;;
@@ -45,6 +51,7 @@ while [ $# -gt 0 ]; do
 	--state) STATE="${2:-}"; shift 2 ;;
 	--api) API="${2:-}"; shift 2 ;;
 	--new-series) NEW_SERIES=1; shift ;;
+	--nights) NIGHTS="${2:-}"; shift 2 ;;
 	-h | --help) usage ;;
 	*) echo "unknown option: $1" >&2; usage ;;
 	esac
@@ -52,7 +59,7 @@ done
 case "$NIGHT" in 1 | 2 | 3) ;; *) echo "--night must be 1, 2 or 3" >&2; usage ;; esac
 [[ "$SID" =~ ^[0-9]+$ ]] || { echo "--schedule must be a schedule id" >&2; usage; }
 [[ "$PINNED" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "--pinned must be sha256:<64 hex>" >&2; usage; }
-for t in docker jq curl sha256sum gzip; do command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 2; }; done
+for t in docker jq curl sha256sum gzip python3; do command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 2; }; done
 
 BASE="$STATE/baseline"
 NOW=$(date -u +%Y%m%dT%H%M%SZ)
@@ -99,15 +106,43 @@ if [ -z "$CID" ]; then
 	fail digest "no running artex container in this compose project (run in the deployment directory)"
 else
 	IMG=$(docker inspect --format '{{.Image}}' "$CID")
-	if docker image inspect --format '{{join .RepoDigests "\n"}}' "$IMG" | grep -q "@$PINNED\$"; then
+	docker image inspect --format '{{join .RepoDigests "\n"}}' "$IMG" | sed -n 's/.*@\(sha256:[0-9a-f]\{64\}\)$/\1/p' | sort -u > "$WORK/running-digests.txt"
+	if grep -qx "$PINNED" "$WORK/running-digests.txt"; then
 		pass digest "the running artex image carries the pinned digest $PINNED"
 	else
-		fail digest "the running artex image does not carry the pinned digest $PINNED: the series cannot use it"
+		# Owner Q2: is it the platform image of the pinned multi-platform manifest list? Read-only registry lookup of the
+		# pinned digest; nothing is pulled, updated or restarted.
+		REPO=$(sed -n 's/^ARTEX_IMAGE=//p' .env 2>/dev/null | tail -n1 | tr -d "\"' ")
+		REPO=${REPO:-ghcr.io/mkilijanek/artex}
+		if docker buildx imagetools inspect --raw "$REPO@$PINNED" > "$WORK/index.json" 2>/dev/null && jq -e '.manifests | type == "array"' "$WORK/index.json" >/dev/null 2>&1; then
+			jq -r '.manifests[] | select((.platform.os // "") != "unknown") | "\(.digest) \(.platform.os // "?")/\(.platform.architecture // "?")"' "$WORK/index.json" > "$WORK/platforms.txt"
+			MATCH="" PLAT=""
+			while read -r d p; do
+				if grep -qx "$d" "$WORK/running-digests.txt"; then MATCH=$d PLAT=$p; break; fi
+				# an image without a repo digest of its own: compare its id with the platform manifest's config digest
+				if docker buildx imagetools inspect --raw "$REPO@$d" 2>/dev/null | jq -e --arg id "$IMG" '.config.digest == $id' >/dev/null 2>&1; then
+					MATCH=$d PLAT=$p
+					break
+				fi
+			done < "$WORK/platforms.txt"
+			if [ -n "$MATCH" ]; then
+				pass digest "the running image is the $PLAT platform image $MATCH of the pinned manifest list $PINNED"
+				ACCEPTED_PLATFORM=$MATCH
+			else
+				fail digest "the running image ($(tr '\n' ' ' < "$WORK/running-digests.txt")) is neither the pinned digest nor a platform image of its manifest list: nothing was changed; ask the owner"
+			fi
+		else
+			fail digest "the running image differs from the pinned digest and the pinned manifest list could not be read (docker buildx imagetools, registry access): nothing was changed; ask the owner"
+		fi
 	fi
 fi
+{
+	printf '%s\n' "$PINNED"
+	[ -n "${ACCEPTED_PLATFORM:-}" ] && printf '%s\n' "$ACCEPTED_PLATFORM"
+} > "$REC/accepted-digests.txt"
 ENV_DIGEST=$(sed -n 's/^ARTEX_IMAGE_DIGEST=//p' .env 2>/dev/null | tail -n1 | tr -d "\"' ")
-if [ "$ENV_DIGEST" = "$PINNED" ]; then
-	pass digest-env ".env ARTEX_IMAGE_DIGEST is the pinned digest"
+if grep -qx "$ENV_DIGEST" "$REC/accepted-digests.txt" 2>/dev/null && [ -n "$ENV_DIGEST" ]; then
+	pass digest-env ".env ARTEX_IMAGE_DIGEST is the pinned digest$([ "$ENV_DIGEST" != "$PINNED" ] && echo " (its platform image)")"
 else
 	fail digest-env ".env ARTEX_IMAGE_DIGEST is missing or differs from the pinned digest"
 fi
@@ -180,6 +215,8 @@ if [ "$NIGHT" = 1 ]; then
 		fail backup "the backup is not a valid gzip file"
 	elif ! gzip -dc "$BACKUP" 2>/dev/null | head -n 40 | grep -q 'PostgreSQL database dump'; then
 		fail backup "the backup does not start like a pg_dump"
+	elif ! gzip -dc "$BACKUP" 2>/dev/null | tail -n 20 | grep -q 'PostgreSQL database dump complete'; then
+		fail backup "the backup has no pg_dump completion line: it is truncated or failed"
 	else
 		MT=$(stat -c %Y "$BACKUP")
 		if [ -z "$WSTART" ]; then
@@ -221,6 +258,14 @@ if api "/api/asm/schedules/$SID" "$WORK/schedule.json"; then
 	jq -cS 'del(.last_slot) | .scope = "<hashed>" | .prompt = (.prompt | length)' "$WORK/schedule.json" | h > "$REC/schedule.sha256"
 	jq -cS '{enabled, cron, timezone, window_start, window_end, limits, retention_runs, actions_log_runs, inventory_size, roe_valid_until}' \
 		"$WORK/schedule.json" > "$REC/schedule-settings.json"
+	# Owner Q4: the schedule's time zone and its windows for the three approved nights (read-only)
+	while read -r v m; do
+		case "$v" in
+		PASS) pass schedule-window "$m" ;;
+		FAIL) fail schedule-window "$m" ;;
+		*) say "INFO  $m" ;;
+		esac
+	done < <(python3 -I "$HERE/ac13.py" schedule-nights "$WORK/schedule.json" "$NIGHTS")
 	EN=$(jq -r .enabled "$WORK/schedule.json")
 	if [ "$EN" = true ]; then pass schedule-enabled "the schedule is enabled"; else fail schedule-enabled "the schedule is disabled: the night will not run"; fi
 	RV=$(jq -r '.roe_valid_until // empty' "$WORK/schedule.json")
