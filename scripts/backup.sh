@@ -2,34 +2,42 @@
 # Backup the ARTEX database (and optionally the data directory) with rotation.
 #
 # Usage:
-#   scripts/backup.sh [--with-data] [--keep N] [--output-dir DIR]
+#   scripts/backup.sh [--with-data] [--stop-services] [--keep N] [--output-dir DIR]
 #
-#   --with-data    also archive the bind-mounted data/ directory (worker
-#                  artifacts, evidence, skills state) as a tar.gz
-#   --keep N       number of db dumps to keep (default 14; data archives rotate
-#                  to the same count)
-#   --output-dir   where to write (default backups/, relative to the repo root)
+#   --with-data      also archive the bind-mounted data/ directory (worker
+#                    artifacts, evidence, skills state) as a tar.gz
+#   --stop-services  for a consistent data/ archive (the cron job): stop artex,
+#                    artex-runner and this installation's task containers
+#                    (scripts/task-containers.sh) first, and start again the
+#                    services that were running, also when the backup fails
+#   --keep N         number of db dumps to keep (default 14; data archives rotate
+#                    to the same count)
+#   --output-dir     where to write (default backups/, relative to the repo root)
 #
 # The database dump runs inside the postgres compose service, so no psql client
 # is needed on the host. The bundled database listens on a Unix socket only and
 # needs the password even there: it is read from POSTGRES_PASSWORD (.env) and
-# handed over as an environment variable, never on a command line. Restore:
-#   set -a; . ./.env; set +a
+# handed over as an environment variable, never on a command line.
+# Restore with scripts/restore.sh (README, "Restoring a backup"); the database
+# part alone, into a freshly created database, stopping at the first error:
+#   set -euo pipefail; set -a; . ./.env; set +a
 #   gunzip -c backups/artex-db-<ts>.sql.gz | PGPASSWORD="$POSTGRES_PASSWORD" \
-#     docker compose exec -T -e PGPASSWORD postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+#     docker compose exec -T -e PGPASSWORD postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-usage() { sed -n '2,20p' "$0" | sed 's/^# \?//'; }
+usage() { sed -n '2,25p' "$0" | sed 's/^# \?//'; }
 
 KEEP=14
 OUTPUT_DIR="backups"
 WITH_DATA=0
+STOP_SERVICES=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --keep) KEEP="${2:?}"; shift 2 ;;
     --output-dir) OUTPUT_DIR="${2:?}"; shift 2 ;;
     --with-data) WITH_DATA=1; shift ;;
+    --stop-services) STOP_SERVICES=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -50,6 +58,24 @@ PGDATABASE_NAME="${POSTGRES_DB:-artex}"
 # The bundled database requires the password on every connection (scram on a new
 # volume; an old volume accepts and ignores it). Without it pg_dump fails.
 [ -n "${POSTGRES_PASSWORD:-}" ] || { echo "POSTGRES_PASSWORD is not set (.env): pg_dump cannot authenticate" >&2; exit 1; }
+
+# --stop-services: nothing that writes to data/ runs while the archive is taken. The services that were running
+# are started again when this script ends, whatever its exit status; the task containers are not (the runner
+# adopts or replaces them at its start, and their tasks were interrupted when artex stopped).
+if [ "$STOP_SERVICES" -eq 1 ]; then
+  WAS_RUNNING=$(docker compose ps --status running --services artex artex-runner)
+  restart_services() {
+    local st=$?
+    if [ -n "$WAS_RUNNING" ]; then
+      # shellcheck disable=SC2086 # one service name per word
+      docker compose start $WAS_RUNNING || { echo "could not start again: $WAS_RUNNING" >&2; st=1; }
+    fi
+    exit "$st"
+  }
+  trap restart_services EXIT
+  docker compose stop artex artex-runner
+  scripts/task-containers.sh stop
+fi
 
 mkdir -p "$OUTPUT_DIR"
 TS=$(date -u +%Y%m%dT%H%M%SZ)

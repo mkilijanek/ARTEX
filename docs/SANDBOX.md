@@ -344,6 +344,13 @@ scope entries or allow rules. Porting the approval record is a follow-up.
 
 ## Known limits
 
+- **One installation with a task sandbox per Docker daemon** (owner decision Q-B6b, #393). The runner adopts every
+  container labelled `artex.managed_by=artex-runner` on its daemon at start, and task container names
+  (`artex-worker-<id>`, `artex-egress-<id>`) are unique only per daemon. Two installations on one daemon interfere with
+  each other's tasks. Use separate hosts or VMs with separate Docker daemons, and check the daemon before every
+  install and upgrade (README, "Installation" → "One installation per Docker daemon"). `scripts/task-containers.sh`
+  scopes backup and restore to one installation; it does not isolate installations. Per-installation identity in
+  the runner is tracked for after v0.9.0m in #837.
 - `ARTEX_SANDBOX=off` keeps the panel-side exposure for conversations bound to no task (their tools run in the panel
   container); task runs and retests are limited as described in "What `off` mode refuses to task runs and retests".
 - The panel's own database tools, the file tools and the file manager still run on the panel

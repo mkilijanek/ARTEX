@@ -4,6 +4,42 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: backup and restore procedures (Refs #393, Refs #559; owner decision Q-B6 variant A)
+
+- **Two restore procedures, one script.** `scripts/restore.sh --existing <timestamp>` restores into an installation
+  that holds data; `--new-host <timestamp>` is the disaster recovery on a new host: it starts only `postgres`, requires
+  the database to be empty and skips the backup of a state that does not exist. Both stop at the first error of any
+  stage (`set -euo pipefail`, `psql -v ON_ERROR_STOP=1`, checks of every archive and of the start's
+  `[schema] drift: none`), delete nothing (the current state is backed up or checked empty; `data/` and `skills/` are
+  moved aside with a timestamp) and recreate the containers. It replaces the `artex-restore.sh` block of
+  docs/schema-upgrade.md and the step-by-step commands of README "Restoring a backup", which on a new host could not be
+  followed without deviations.
+- **Only this installation's task containers (backup and restore only; see the limit below).** `scripts/task-containers.sh list|stop` selects the containers labelled
+  `artex.managed_by=artex-runner` whose bind mounts come from this installation's `data/tasks` or `data/egress-audit`.
+  The documented `docker ps -q --filter label=artex.managed_by=artex-runner | xargs -r docker stop` stopped the task
+  containers of every installation on the Docker daemon.
+- **Consistent cron backups.** `scripts/backup.sh --stop-services` stops `artex`, `artex-runner` and this
+  installation's task containers before the backup, fails if one still runs, and starts the services that were
+  running again afterwards, also after a failure. The documented cron line uses it; the old one left task containers
+  writing to `data/tasks` during the archive.
+- The restore command in the `scripts/backup.sh` header now has `set -o pipefail` and `psql -v ON_ERROR_STOP=1`.
+- The data archive is extracted into a staging directory first, so a failed extraction leaves `data/` as it was.
+- `.dockerignore` leaves out `backups`, `data.before-restore-*`, `skills.before-restore-*` and `restore-staging-*`:
+  they belong to root (mode 0700) after a backup or restore, so `docker compose build` failed with `permission
+  denied`, and the dumps would otherwise be sent to the build context.
+- The cron line creates `backups/` first: its log redirection failed on the first run.
+- Review fixes: `scripts/task-containers.sh` fails on any Docker error instead of reporting "none running", compares
+  canonical paths (`realpath -m`), reads the host roots from the runner container, and refuses a root of `/`;
+  `scripts/restore.sh` waits for the end of the database's first initialisation, restores the dump in one transaction
+  (`psql -1`), accepts an absent database on a rerun, restores `data/` before the database on a new host (so every
+  failure before stage 6 can be rerun in the same mode), waits for the listen line before its start checks, and
+  checks the skills archive like the data archive.
+- No change to the server, the runner or the image contents. Without `--stop-services`, `scripts/backup.sh` behaves as before.
+- **Documented limit (owner decision Q-B6b):** one ARTEX installation with a task sandbox per Docker daemon. The
+  runner still adopts every `artex.managed_by=artex-runner` container on its daemon at start; these procedures do
+  not isolate installations from each other. README, SANDBOX.md and the upgrade notes describe the check of the
+  daemon before install and upgrade, and recommend separate hosts or VMs for independent installations. Runner fix after v0.9.0m: #837.
+
 ### Fixed: the worker no longer mounts the task directory inside its own `/tmp` or `/home/exec` (Refs #782, Refs #559)
 
 - Since #782, a sandbox worker also gets its task directory at the panel's path, `ARTEX_WORKSPACE_ROOT/<id>`. With

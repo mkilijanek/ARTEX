@@ -510,6 +510,15 @@ notification. Details are in [../CHANGELOG.md](../CHANGELOG.md).
 
 ## Known limitations
 
+- **One ARTEX installation with a task sandbox per Docker daemon** (owner decision Q-B6b, #393). The runner adopts
+  every container labelled `artex.managed_by=artex-runner` on its daemon at start, and task container names depend on
+  the task ID alone, so two installations on one daemon interfere with each other's tasks. The backup and restore
+  procedures of this release (`scripts/task-containers.sh`, `scripts/backup.sh --stop-services`,
+  `scripts/restore.sh`) act only on this installation's task containers, but they do **not** isolate installations,
+  and the runner's lifecycle is unchanged. Run independent installations on separate hosts or VMs with separate
+  Docker daemons. Before installing or upgrading, check the daemon (README, "Installation" → "One installation per
+  Docker daemon"); if a container belongs to another installation, or you cannot tell, do not start `artex-runner`
+  and do not stop or remove that container. Per-installation runner identity is planned for after v0.9.0m (#837).
 - **ASM run-files ZIP** (#239 D8): the ZIP is staged on disk in a private `0600` file and served only when complete;
   a failure before that is a plain 500 or 503, never a partial download *(MERGED #598 `0c093e59`)*. At most 2 builds run
   at once (others get 503 with Retry-After), each with a 2-minute deadline. Residuals, post-0.9.0m (#711): no startup
@@ -595,8 +604,14 @@ The upgrade gate minimum on main is 275. The latest migration remains **5026**. 
    `up` all recreate it. Every session token and the administrator's device cookie are then invalid, and **every user
    must log in again** after the upgrade. No other data depends on the key. A binary install keeps the key next to the
    `artex` binary.
-2. Check the deployment mode **before** upgrading. If `tool_isolation.status` is not `enforced`, choose a migration
-   path from breaking change 1. If you use the recording proxy from the host, see breaking change 5.
+2. Before upgrading:
+   1. Check the Docker daemon: every container labelled `artex.managed_by=artex-runner` must belong to this
+      installation. The check in the README, "Installation" → "One installation per Docker daemon", needs only Docker
+      and works on v0.8.9m, which has no `scripts/task-containers.sh`. If a container is not this installation's, or
+      you cannot tell, stop here: do not run `update.sh`, `docker compose up` or `artex-runner`, and do not stop or
+      remove that container.
+   2. Check the deployment mode. If `tool_isolation.status` is not `enforced`, choose a migration path from breaking
+      change 1. If you use the recording proxy from the host, see breaking change 5.
 3. Upgrade the image or binary. Migrations 5024–5026 run at the first start if not yet applied.
 4. After start, check:
    - the startup log `[isolation] deployment=…` line;
@@ -614,9 +629,10 @@ The upgrade gate minimum on main is 275. The latest migration remains **5026**. 
 
 - **The supported rollback is a restore of the pre-upgrade backup**: the full database dump into a freshly created
   database ([schema-upgrade.md](schema-upgrade.md), "Restores"), and the `data/` directory. Restore both from the same
-  backup run *(MERGED #722 `e4b1abd6`)*. The step-by-step procedure is the README, "Backups" → "Restoring a backup"; the
-  same sequence as one script, `artex-restore.sh`, is in [schema-upgrade.md](schema-upgrade.md), "Restores", and for
-  the example deployment in its README, "Backups". In short: stop `artex`, `artex-runner` and every task container;
+  backup run *(MERGED #722 `e4b1abd6`)*. The procedure is the README, "Backups" → "Restoring a backup": `sudo scripts/restore.sh
+  --existing <timestamp>` (or `--new-host` on a new host), described in [schema-upgrade.md](schema-upgrade.md),
+  "Restores"; for the example deployment, its README, "Backups". In short: stop `artex`, `artex-runner` and this
+  installation's task containers (`scripts/task-containers.sh stop`);
   back up the current state; `dropdb` and `createdb`, then restore the dump with `psql -v ON_ERROR_STOP=1`; move
   `data/` aside and extract the archive as root with `tar --numeric-owner -xzpf` (never into the existing `data/`);
   restore `./skills` if you archived it; **recreate** the containers (`docker compose up -d --force-recreate`), which
