@@ -73,6 +73,10 @@ func asmZipRelease(path string) {
 // produces and that no live build or download holds. It never follows a symbolic link: a root that is not a real
 // directory is left alone, and an entry that is not a regular file (a link, a directory) is skipped. It does not
 // descend into subdirectories, so the task report export's directories are untouched. It returns the number removed.
+//
+// It assumes one server process per data directory, as the rest of the server does: the live registry is in this
+// process's memory, so a second process sharing the data directory could have a stage file it is still writing
+// removed by this sweep at its start (that download then fails with a 500; nothing outside staging is touched).
 func sweepASMZipStage(root string) (int, error) {
 	asmZipLive.Lock()
 	defer asmZipLive.Unlock()
