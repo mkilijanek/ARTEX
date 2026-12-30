@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -382,4 +383,117 @@ func TestASMZipDeadlineExceeded(t *testing.T) {
 		t.Fatalf("answer = %d %v %q", w.Code, w.Header(), w.Body)
 	}
 	e.assertNoStaging()
+}
+
+// Opt-in (ARTEX_ASM_ZIP_MAX=1): two maximum-size exports at once (issue 603). Both builds hold their slot and are past
+// their first read before either goes on, so they overlap; a third request during the overlap is answered 503. Reports
+// the peak Go heap (sampled every 20 ms) and the peak RSS of the test process (VmHWM, reset after the fixture is stored).
+func TestASMZipTwoMaximumExportsMeasured(t *testing.T) {
+	if os.Getenv("ARTEX_ASM_ZIP_MAX") != "1" {
+		t.Skip("set ARTEX_ASM_ZIP_MAX=1 to run the maximum-size measurement")
+	}
+	e := newASMZipEnv(t, "max2", nil)
+	rng := rand.New(rand.NewSource(1))
+	total := 0
+	for _, n := range db.ASMArtifactNames {
+		size := db.ASMJSONArtifactMaxBytes
+		if n == "actions.log" {
+			size = db.ASMActionsLogMaxBytes
+		}
+		buf := make([]byte, size)
+		rng.Read(buf)
+		if _, err := e.s.m.pg.PutASMRunArtifact(context.Background(), e.run.ID, n, buf); err != nil {
+			t.Fatal(err)
+		}
+		total += size
+	}
+	var mu sync.Mutex
+	var staged []int64
+	asmZipObserver = func(_ string, size int64) { mu.Lock(); staged = append(staged, size); mu.Unlock() }
+	t.Cleanup(func() { asmZipObserver = nil })
+	// Rendezvous at the first read of each build.
+	var entered atomic.Int32
+	both := make(chan struct{})
+	asmZipHook = func(point string) error {
+		if point != "read" {
+			return nil
+		}
+		if entered.Add(1) == 2 {
+			close(both)
+		}
+		<-both
+		return nil
+	}
+	t.Cleanup(func() { asmZipHook = nil })
+
+	debug.FreeOSMemory()
+	var base runtime.MemStats
+	runtime.ReadMemStats(&base)
+	rssReset := os.WriteFile("/proc/self/clear_refs", []byte("5"), 0) == nil
+	rssBase := procStatusKiB(t, "VmRSS")
+	var peak atomic.Uint64
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var m runtime.MemStats
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+			runtime.ReadMemStats(&m)
+			if m.HeapAlloc > peak.Load() {
+				peak.Store(m.HeapAlloc)
+			}
+		}
+	}()
+	serve := func() *discardResponse {
+		r := httptest.NewRequest(http.MethodGet, e.rbase+"/artifacts.zip", nil)
+		r.Header.Set("Authorization", "Bearer "+e.token)
+		rw := &discardResponse{h: http.Header{}}
+		e.s.Handler().ServeHTTP(rw, r)
+		return rw
+	}
+	results := make(chan *discardResponse, 2)
+	start := time.Now()
+	for i := 0; i < 2; i++ {
+		go func() { results <- serve() }()
+	}
+	<-both
+	if third := serve(); third.code != http.StatusServiceUnavailable {
+		t.Errorf("third request during the overlap = %d, want 503", third.code)
+	}
+	for i := 0; i < 2; i++ {
+		if rw := <-results; rw.code != 200 {
+			t.Errorf("export %d answer = %d", i, rw.code)
+		}
+	}
+	elapsed := time.Since(start)
+	close(stop)
+	<-done
+	if len(staged) != 2 {
+		t.Fatalf("staged %d archives, want 2", len(staged))
+	}
+	hwm := procStatusKiB(t, "VmHWM")
+	t.Logf("two concurrent exports: stored artifacts %d MiB per run; staged archives %d MiB and %d MiB; heap before %d MiB, peak heap during the requests %d MiB (20 ms sampling); RSS before %d MiB, peak RSS %d MiB (VmHWM, reset=%v); %s",
+		total>>20, staged[0]>>20, staged[1]>>20, base.HeapAlloc>>20, peak.Load()>>20, rssBase>>10, hwm>>10, rssReset, elapsed.Round(time.Millisecond))
+	e.assertNoStaging()
+}
+
+// procStatusKiB returns a kB field of /proc/self/status, or 0 where there is none.
+func procStatusKiB(t *testing.T, field string) uint64 {
+	t.Helper()
+	b, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(line, field+":"); ok {
+			n, _ := strconv.ParseUint(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(v), "kB")), 10, 64)
+			return n
+		}
+	}
+	return 0
 }

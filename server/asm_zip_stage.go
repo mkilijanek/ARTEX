@@ -6,10 +6,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sync"
 	"time"
 
 	"github.com/mkilijanek/artex/db"
@@ -44,6 +48,79 @@ var (
 	asmZipObserver func(path string, size int64)
 )
 
+// asmZipStagePattern is the os.CreateTemp pattern of a stage file; asmZipStageName matches exactly the names it
+// produces (CreateTemp puts decimal digits in place of the star).
+const asmZipStagePattern = "asm-zip-*.zip"
+
+var asmZipStageName = regexp.MustCompile(`^asm-zip-[0-9]+\.zip$`)
+
+// asmZipLive holds the paths of the stage files a running build or download holds. Its lock is held across the
+// creation and registration of a stage file and across the whole sweep, so the sweep never sees a file that is created
+// but not yet registered.
+var asmZipLive = struct {
+	sync.Mutex
+	paths map[string]struct{}
+}{paths: map[string]struct{}{}}
+
+func asmZipRelease(path string) {
+	asmZipLive.Lock()
+	delete(asmZipLive.paths, path)
+	asmZipLive.Unlock()
+}
+
+// sweepASMZipStage removes, from the staging directory root, the stage files an earlier process left behind (a kill,
+// an OOM or a power loss skips the normal removal). It removes only regular files whose name is one asmZipStagePattern
+// produces and that no live build or download holds. It never follows a symbolic link: a root that is not a real
+// directory is left alone, and an entry that is not a regular file (a link, a directory) is skipped. It does not
+// descend into subdirectories, so the task report export's directories are untouched. It returns the number removed.
+func sweepASMZipStage(root string) (int, error) {
+	asmZipLive.Lock()
+	defer asmZipLive.Unlock()
+	fi, err := os.Lstat(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if !fi.IsDir() {
+		return 0, fmt.Errorf("staging path %s is not a directory", root)
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return 0, err
+	}
+	removed := 0
+	var firstErr error
+	for _, e := range entries {
+		if !e.Type().IsRegular() || !asmZipStageName.MatchString(e.Name()) {
+			continue
+		}
+		p := filepath.Join(root, e.Name())
+		if _, live := asmZipLive.paths[p]; live {
+			continue
+		}
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		removed++
+	}
+	return removed, firstErr
+}
+
+// sweepASMZipStageAtStart runs the sweep on the server's staging directory and logs the outcome.
+func (s *Server) sweepASMZipStageAtStart() {
+	n, err := sweepASMZipStage(filepath.Join(s.m.dir, reportStagingDir))
+	if err != nil {
+		log.Printf("[asm] zip staging sweep: removed %d, error: %v", n, err)
+	} else if n > 0 {
+		log.Printf("[asm] zip staging sweep: removed %d leftover stage files", n)
+	}
+}
+
 func asmZipHookCall(point string) error {
 	if h := asmZipHook; h != nil {
 		return h(point)
@@ -75,6 +152,7 @@ type stagedASMZip struct {
 func (st *stagedASMZip) close() {
 	_ = st.file.Close()
 	_ = os.Remove(st.path)
+	asmZipRelease(st.path)
 }
 
 // hookWriter fails a write when the "write" hook says so.
@@ -94,16 +172,21 @@ func (s *Server) stageASMZip(ctx context.Context, pg *db.DB, runID int64, names 
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return nil, fmt.Errorf("staging directory: %w", err)
 	}
-	f, err := os.CreateTemp(root, "asm-zip-*.zip")
+	asmZipLive.Lock()
+	f, err := os.CreateTemp(root, asmZipStagePattern)
 	if err != nil {
+		asmZipLive.Unlock()
 		return nil, fmt.Errorf("staging file: %w", err)
 	}
 	path := f.Name()
+	asmZipLive.paths[path] = struct{}{}
+	asmZipLive.Unlock()
 	done := false
 	defer func() {
 		if !done {
 			_ = f.Close()
 			_ = os.Remove(path)
+			asmZipRelease(path)
 		}
 	}()
 
