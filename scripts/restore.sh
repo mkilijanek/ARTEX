@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# Restore a scripts/backup.sh backup (README, "Restoring a backup").
+#
+# Usage, as root (the archives and data/ hold files of root and of the tool user):
+#   sudo scripts/restore.sh --existing <timestamp>   # into this installation, which holds data now
+#   sudo scripts/restore.sh --new-host <timestamp>   # on a new host: nothing started yet, no data/ yet
+#
+#   <timestamp> names backups/artex-db-<timestamp>.sql.gz and backups/artex-data-<timestamp>.tar.gz, written by
+#   one scripts/backup.sh --with-data run; backups/artex-skills-<timestamp>.tar.gz is restored too when present.
+#
+# Every stage stops the script at its first error (set -euo pipefail, psql ON_ERROR_STOP=1, explicit checks); the
+# services then stay stopped and the last line printed is the failing stage. Nothing is deleted: the current
+# database is backed up (--existing) or checked to be empty (--new-host) before it is dropped, and data/ and
+# skills/ are moved aside with a timestamp, never removed.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+
+usage() { sed -n '2,14p' "$0" | sed 's/^# \?//' >&2; exit 2; }
+[ $# -eq 2 ] || usage
+case "$1" in --existing|--new-host) MODE=${1#--} ;; *) usage ;; esac
+TS=$2
+case "$TS" in (''|*[!0-9A-Za-z-]*) echo "invalid timestamp: $TS" >&2; exit 2 ;; esac
+NOW=$(date -u +%Y%m%dT%H%M%SZ)
+DB_ARCHIVE="backups/artex-db-$TS.sql.gz"
+DATA_ARCHIVE="backups/artex-data-$TS.tar.gz"
+SKILLS_ARCHIVE="backups/artex-skills-$TS.tar.gz"
+
+stage() { printf '\n== %s\n' "$*"; }
+fail() { echo "restore stopped: $*" >&2; exit 1; }
+
+stage "1. check the backup and .env"
+[ "$(id -u)" -eq 0 ] || fail "run it as root (sudo scripts/restore.sh ...)"
+[ -f .env ] || fail ".env is missing: put the .env of the installation that made the backup in place first"
+set -a; . ./.env; set +a
+[ -n "${POSTGRES_PASSWORD:-}" ] || fail "POSTGRES_PASSWORD is not set in .env"
+PGUSER_NAME=${POSTGRES_USER:-artex}
+PGDATABASE_NAME=${POSTGRES_DB:-artex}
+gzip -t "$DB_ARCHIVE"
+gzip -t "$DATA_ARCHIVE"
+# The data archive must hold data/ and nothing else: it is extracted at the installation root.
+LIST=$(tar -tzf "$DATA_ARCHIVE")
+BAD=$(printf '%s\n' "$LIST" | grep -cv '^data\(/.*\)\?$' || true)
+[ "$BAD" = 0 ] || fail "$DATA_ARCHIVE holds $BAD entries outside data/"
+if [ -e "$SKILLS_ARCHIVE" ]; then gzip -t "$SKILLS_ARCHIVE"; fi
+echo "backup $TS complete; database $PGDATABASE_NAME of user $PGUSER_NAME"
+
+# The services that use the database: with the Signal override (example-deployment), artex-signal holds a
+# connection too and is stopped and recreated with artex.
+SERVICES="artex artex-runner"
+if docker compose config --services | grep -qx artex-signal; then SERVICES="$SERVICES artex-signal"; fi
+
+pg() {   # pg CMD ARGS...: a client command in the postgres service, password from the environment
+  PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgres "$@"
+}
+
+if [ "$MODE" = existing ]; then
+  stage "2. stop the services and this installation's task containers"
+  [ -d data ] || fail "no data/ here: this is not an existing installation (use --new-host)"
+  # shellcheck disable=SC2086 # one service name per word
+  docker compose stop $SERVICES
+  scripts/task-containers.sh stop
+
+  stage "3. back up the current state into backups/before-restore-$NOW"
+  scripts/backup.sh --with-data --output-dir "backups/before-restore-$NOW"
+  gzip -t "backups/before-restore-$NOW"/artex-db-*.sql.gz
+  gzip -t "backups/before-restore-$NOW"/artex-data-*.tar.gz
+  echo "state before the restore: backups/before-restore-$NOW"
+else
+  stage "2. new host: start only the database service"
+  # artex must not start before data/ is back: on an empty database without data/secrets/evidence-id.key it would
+  # create a new evidence key, and every public evidence ID would differ from the backed-up ones.
+  # shellcheck disable=SC2086 # one service name per word
+  [ -z "$(docker compose ps -a -q $SERVICES)" ] \
+    || fail "containers of $SERVICES exist: this is not a new host (use --existing)"
+  docker compose up -d postgres
+  for _ in $(seq 1 60); do
+    if pg pg_isready -q -U "$PGUSER_NAME" -d "$PGDATABASE_NAME" 2>/dev/null; then break; fi
+    sleep 2
+  done
+  pg pg_isready -q -U "$PGUSER_NAME" -d "$PGDATABASE_NAME" || fail "the database service did not become ready"
+
+  stage "3. new host: the database must be empty (nothing to keep)"
+  TABLES=$(pg psql -X -v ON_ERROR_STOP=1 -At -U "$PGUSER_NAME" -d "$PGDATABASE_NAME" \
+    -c "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','p') AND n.nspname NOT IN ('pg_catalog','information_schema')")
+  [ "$TABLES" = 0 ] || fail "database $PGDATABASE_NAME already holds $TABLES tables: this is not a new host (use --existing, which backs it up first)"
+  echo "database $PGDATABASE_NAME is empty"
+fi
+
+stage "4. the database, into a freshly created database"
+pg dropdb -U "$PGUSER_NAME" "$PGDATABASE_NAME"
+pg createdb -U "$PGUSER_NAME" "$PGDATABASE_NAME"
+gunzip -c "$DB_ARCHIVE" | pg psql -X -q -v ON_ERROR_STOP=1 -U "$PGUSER_NAME" -d "$PGDATABASE_NAME" >/dev/null
+echo "database restored from $DB_ARCHIVE"
+
+stage "5. data/ (and skills/), moved aside and extracted"
+if [ -e data ]; then mv data "data.before-restore-$NOW"; echo "data/ moved to data.before-restore-$NOW"; fi
+tar --numeric-owner -xzpf "$DATA_ARCHIVE"
+[ -d data ] || fail "$DATA_ARCHIVE did not create data/"
+if [ -e "$SKILLS_ARCHIVE" ]; then
+  if [ -e skills ]; then mv skills "skills.before-restore-$NOW"; echo "skills/ moved to skills.before-restore-$NOW"; fi
+  tar --numeric-owner -xzpf "$SKILLS_ARCHIVE"
+  [ -d skills ] || fail "$SKILLS_ARCHIVE did not create skills/"
+fi
+echo "data/ restored from $DATA_ARCHIVE"
+
+stage "6. recreate $SERVICES (a new JWT signing key ends every session) and check the start"
+# shellcheck disable=SC2086 # one service name per word
+docker compose up -d --force-recreate $SERVICES
+DRIFT=""
+for _ in $(seq 1 150); do
+  DRIFT=$(docker compose logs --no-color artex 2>&1 | grep -o '\[schema\] drift: .*' | tail -1 || true)
+  [ -n "$DRIFT" ] && break
+  sleep 2
+done
+docker compose logs --no-color artex 2>&1 | grep -E '\[schema\] drift|\[migrate\]' || true
+[ -n "$DRIFT" ] || fail "artex logged no [schema] drift line within 300 s: docker compose logs artex"
+case "$DRIFT" in "[schema] drift: none"*) ;; *) fail "artex reports schema drift: $DRIFT" ;; esac
+if docker compose logs --no-color artex 2>&1 | grep -q 'no administrator exists'; then
+  fail "artex asks for first-run setup: it is connected to another database than $PGDATABASE_NAME (docs/schema-upgrade.md, \"Restores\")"
+fi
+
+printf '\nrestore complete\n'
+if [ "$MODE" = existing ]; then
+  echo "the state before it: backups/before-restore-$NOW and data.before-restore-$NOW (skills.before-restore-$NOW)"
+fi

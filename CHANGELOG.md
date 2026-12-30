@@ -4,6 +4,27 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: backup and restore procedures (Refs #393, Refs #559; owner decision Q-B6 variant A)
+
+- **Two restore procedures, one script.** `scripts/restore.sh --existing <timestamp>` restores into an installation
+  that holds data; `--new-host <timestamp>` is the disaster recovery on a new host: it starts only `postgres`, requires
+  the database to be empty and skips the backup of a state that does not exist. Both stop at the first error of any
+  stage (`set -euo pipefail`, `psql -v ON_ERROR_STOP=1`, checks of every archive and of the start's
+  `[schema] drift: none`), delete nothing (the current state is backed up or checked empty; `data/` and `skills/` are
+  moved aside with a timestamp) and recreate the containers. It replaces the `artex-restore.sh` block of
+  docs/schema-upgrade.md and the step-by-step commands of README "Restoring a backup", which on a new host could not be
+  followed without deviations.
+- **Only this installation's task containers.** `scripts/task-containers.sh list|stop` selects the containers labelled
+  `artex.managed_by=artex-runner` whose bind mounts come from this installation's `data/tasks` or `data/egress-audit`.
+  The documented `docker ps -q --filter label=artex.managed_by=artex-runner | xargs -r docker stop` stopped the task
+  containers of every installation on the Docker host.
+- **Consistent cron backups.** `scripts/backup.sh --stop-services` stops `artex`, `artex-runner` and this
+  installation's task containers before the backup, fails if one still runs, and starts the services that were
+  running again afterwards, also after a failure. The documented cron line uses it; the old one left task containers
+  writing to `data/tasks` during the archive.
+- The restore command in the `scripts/backup.sh` header now has `set -o pipefail` and `psql -v ON_ERROR_STOP=1`.
+- No change to the server, the runner or the images. Without `--stop-services`, `scripts/backup.sh` behaves as before.
+
 ### Fixed: the worker no longer mounts the task directory inside its own `/tmp` or `/home/exec` (Refs #782, Refs #559)
 
 - Since #782, a sandbox worker also gets its task directory at the panel's path, `ARTEX_WORKSPACE_ROOT/<id>`. With

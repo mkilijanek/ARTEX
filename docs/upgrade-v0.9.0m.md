@@ -614,9 +614,10 @@ The upgrade gate minimum on main is 275. The latest migration remains **5026**. 
 
 - **The supported rollback is a restore of the pre-upgrade backup**: the full database dump into a freshly created
   database ([schema-upgrade.md](schema-upgrade.md), "Restores"), and the `data/` directory. Restore both from the same
-  backup run *(MERGED #722 `e4b1abd6`)*. The step-by-step procedure is the README, "Backups" → "Restoring a backup"; the
-  same sequence as one script, `artex-restore.sh`, is in [schema-upgrade.md](schema-upgrade.md), "Restores", and for
-  the example deployment in its README, "Backups". In short: stop `artex`, `artex-runner` and every task container;
+  backup run *(MERGED #722 `e4b1abd6`)*. The procedure is the README, "Backups" → "Restoring a backup": `sudo scripts/restore.sh
+  --existing <timestamp>` (or `--new-host` on a new host), described in [schema-upgrade.md](schema-upgrade.md),
+  "Restores"; for the example deployment, its README, "Backups". In short: stop `artex`, `artex-runner` and this
+  installation's task containers (`scripts/task-containers.sh stop`);
   back up the current state; `dropdb` and `createdb`, then restore the dump with `psql -v ON_ERROR_STOP=1`; move
   `data/` aside and extract the archive as root with `tar --numeric-owner -xzpf` (never into the existing `data/`);
   restore `./skills` if you archived it; **recreate** the containers (`docker compose up -d --force-recreate`), which
