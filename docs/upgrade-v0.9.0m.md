@@ -535,7 +535,7 @@ notification. Details are in [../CHANGELOG.md](../CHANGELOG.md).
     transaction, and one that overruns its deadline rolls back completely.
   The 15,500-row threshold was derived from one diagnostic (worst 16,359 ms for the largest admissible revision,
   62,000 rows, on the shipped PostgreSQL defaults) on the assumption that cost grows linearly with rows. **The
-  threshold is confirmed by owner decision after window A (2026-12-29); window B results are recorded in #426.**
+  threshold is confirmed by owner decision after window A (2026-12-29);** window B (50 %) is done (#426 issuecomment-8207937144): on `da70e860`, a320, per-class C4 PASS at 100 % and at 50 %, 0 timeouts. 100 %: large (62,000 rows) p95 18.6 s (max 21.5 s), standard boundary (15,469 rows) p95 4.1 s; 50 %: large p95 16.1 s (max 18.6 s), standard p95 3.6 s. Thinnest margin: one shrink import at 50 % took 8.98 s against the 10 s deadline. NOT_RUN: the 15,500-row large-class minimum on its own, and discovery as a separate entry point. Atomic rollback was not exercised in this run.
   - **Slower hardware:** the threshold was derived on the dedicated measurement host (a320/B550, NVMe, shipped
     PostgreSQL defaults). On slower hardware (CPU or storage), an import below 15,500 mapped rows can exceed its 10 s
     deadline.
