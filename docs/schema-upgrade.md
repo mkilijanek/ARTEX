@@ -1478,14 +1478,16 @@ nothing. With `--existing` it stops `artex`, `artex-runner` (and `artex-signal` 
 installation's task containers (`scripts/task-containers.sh stop`: the containers labelled
 `artex.managed_by=artex-runner` whose bind mounts come from this installation's `data/`, never those of another
 installation on the host), backs up the current state into `backups/before-restore-<now>` and checks it, then
-restores the database into a freshly created one, moves `data/` (and `skills/`, when
-`backups/artex-skills-<timestamp>.tar.gz` exists) aside with the timestamp and extracts the archives, recreates the
-containers and fails unless the start logs `[schema] drift: none`. With `--new-host` it starts only `postgres`
-(`artex` must not start before `data/` is back, or it creates a new evidence key), requires the database to be
-empty instead of backing it up, and otherwise does the same. The earlier `artex-restore.sh` block of this section is
+restores the database into a freshly created one (in one transaction, `psql -1`), extracts the archives into a
+staging directory and only then moves `data/` (and `skills/`, when `backups/artex-skills-<timestamp>.tar.gz` exists)
+aside with the timestamp, recreates the containers and fails unless the start logs `[schema] drift: none`. With
+`--new-host` it starts only `postgres` and waits for its first initialisation (`artex` must not start before `data/`
+is back, or it creates a new evidence key), requires the database to be empty or absent instead of backing it up,
+restores `data/` before the database, and otherwise does the same. The earlier `artex-restore.sh` block of this section is
 replaced by the script.
 
-Without `restore complete`, read the first error, fix the cause and run the script again. If it failed after
+Without `restore complete`, read the first error, fix the cause and run the script again with the same timestamp: in
+the same mode after a failure in stages 1 to 5, with `--existing` after a failure in stage 6. If it failed after
 `dropdb`, the backup of the state before the restore is in the `before-restore` directory of the first run, not
 of the repeat. A failing statement, such as a missing `artex_signal` role (see "Restore." of the `5004` recipe
 above), stops the database restore. Extracting into the existing `data/` is not a restore: files created after the

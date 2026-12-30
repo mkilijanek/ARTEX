@@ -330,7 +330,7 @@ and `skills/` are moved aside with a timestamp. Read its output to the end: it f
       the `postgres` service. `artex` must not start before `data/` is back: on an empty database without
       `data/secrets/evidence-id.key` it creates a new evidence key, and every public evidence ID would differ;
    3. waits until the database service has finished its first initialisation, then checks that the database is
-      empty or does not exist (an initialised, unused volume, or an earlier run that stopped in stage 4), otherwise it
+      empty or does not exist (an initialised, unused volume, or an earlier run that stopped in the database stage), otherwise it
       stops and points to `--existing`;
    4. restores `data/` (and `skills/`) as stage 5 of an existing installation does, and only then
    5. the database, as stage 4 there: a failure in either stage leaves an empty (or absent) database;
@@ -338,7 +338,7 @@ and `skills/` are moved aside with a timestamp. Read its output to the end: it f
 
 The database stage is this command, with the variables of `.env` in the shell. The script runs it with two additions:
 `psql -1` (the whole dump in one transaction, so a failing statement leaves an empty database and the script can
-simply be run again) and `dropdb --if-exists`.
+simply be run again) and `dropdb --if-exists` (both tools with `--maintenance-db=postgres`).
 
 ```bash
 set -a; . ./.env; set +a
