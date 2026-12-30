@@ -284,7 +284,7 @@ Restore the dump and the data archive **from the same `scripts/backup.sh --with-
 with `scripts/restore.sh`, as root, at the installation root. There are two procedures: one for an installation that
 exists and holds data now, one for a new host (disaster recovery). Each is complete as written; do not combine them.
 The script stops at the first error of any stage (`set -euo pipefail`, `psql -v ON_ERROR_STOP=1`, explicit checks):
-the services then stay stopped, and the last line printed names the failing stage. It deletes nothing: the current
+the services then stay stopped, and the last `== N.` header printed names the failing stage. It deletes nothing: the current
 database is backed up (existing installation) or checked to be empty (new host) before it is dropped, and `data/`
 and `skills/` are moved aside with a timestamp. Read its output to the end: it finishes with `restore complete`.
 
@@ -329,11 +329,16 @@ and `skills/` are moved aside with a timestamp. Read its output to the end: it f
    2. refuses to go on if containers of `artex` or `artex-runner` exist (use `--existing` then), and starts **only**
       the `postgres` service. `artex` must not start before `data/` is back: on an empty database without
       `data/secrets/evidence-id.key` it creates a new evidence key, and every public evidence ID would differ;
-   3. checks that the database is empty (an initialised, unused volume), otherwise it stops and points to
-      `--existing`;
-   4. to 6. as for an existing installation; a `data/` or `skills/` that exists is moved aside, never removed.
+   3. waits until the database service has finished its first initialisation, then checks that the database is
+      empty or does not exist (an initialised, unused volume, or an earlier run that stopped in stage 4), otherwise it
+      stops and points to `--existing`;
+   4. restores `data/` (and `skills/`) as stage 5 of an existing installation does, and only then
+   5. the database, as stage 4 there: a failure in either stage leaves an empty (or absent) database;
+   6. as for an existing installation. A `data/` or `skills/` that exists is moved aside, never removed.
 
-The database stage is this command, with the variables of `.env` in the shell:
+The database stage is this command, with the variables of `.env` in the shell. The script runs it with two additions:
+`psql -1` (the whole dump in one transaction, so a failing statement leaves an empty database and the script can
+simply be run again) and `dropdb --if-exists`.
 
 ```bash
 set -a; . ./.env; set +a
@@ -353,7 +358,8 @@ script again. The dump names the `POSTGRES_USER` that made it as the owner of ev
 the current user with `REASSIGN OWNED BY <old user> TO <current user>` and `DROP ROLE <old user>` (commands in
 docs/schema-upgrade.md, "Restores"). A failure after the database was dropped leaves the services stopped; the
 state before the restore is in `backups/before-restore-<now>` of that run (existing installation). Fix the cause and
-run the script again with the same `<timestamp>`.
+run the script again with the same `<timestamp>`: after a failure in stages 1 to 5 in the same mode, after a failure
+in stage 6 with `--existing` (everything is restored by then, and the containers exist).
 
 Recreating the containers matters: a container that is only started again keeps its `/app/jwt.key`. With the old key,
 the restored database undoes every session revocation made after the dump (a password change or reset, a forced

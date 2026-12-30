@@ -28,6 +28,12 @@ All notable changes to this project are documented in this file. The format is b
   they belong to root (mode 0700) after a backup or restore, so `docker compose build` failed with `permission
   denied`, and the dumps would otherwise be sent to the build context.
 - The cron line creates `backups/` first: its log redirection failed on the first run.
+- Review fixes: `scripts/task-containers.sh` fails on any Docker error instead of reporting "none running", compares
+  canonical paths (`realpath -m`), reads the host roots from the runner container, and refuses a root of `/`;
+  `scripts/restore.sh` waits for the end of the database's first initialisation, restores the dump in one transaction
+  (`psql -1`), accepts an absent database on a rerun, restores `data/` before the database on a new host (so every
+  failure before stage 6 can be rerun in the same mode), waits for the listen line before its start checks, and
+  checks the skills archive like the data archive.
 - No change to the server, the runner or the image contents. Without `--stop-services`, `scripts/backup.sh` behaves as before.
 
 ### Fixed: the worker no longer mounts the task directory inside its own `/tmp` or `/home/exec` (Refs #782, Refs #559)
