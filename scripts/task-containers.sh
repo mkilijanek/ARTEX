@@ -9,7 +9,7 @@
 #
 # How an installation's containers are recognised. The runner labels every container it creates with
 # artex.managed_by=artex-runner, artex.task=<task id> and artex.component=worker|egress-proxy (sandbox/types.go).
-# Those labels are the same for every installation on a Docker host, so they are only the first filter: a
+# Those labels are the same for every installation on a Docker daemon, so they are only the first filter: a
 # container belongs to this installation when one of its bind mounts comes from this installation's data
 # directory. The runner bind-mounts data/tasks/<id> into the worker and data/egress-audit/<id> into the egress
 # proxy, with the host path it reads from its own container's mounts (or from ARTEX_HOST_WORKSPACE_ROOT and

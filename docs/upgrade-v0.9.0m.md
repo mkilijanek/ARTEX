@@ -518,7 +518,7 @@ notification. Details are in [../CHANGELOG.md](../CHANGELOG.md).
   and the runner's lifecycle is unchanged. Run independent installations on separate hosts or VMs with separate
   Docker daemons. Before installing or upgrading, check the daemon (README, "Installation" → "One installation per
   Docker daemon"); if a container belongs to another installation, or you cannot tell, do not start `artex-runner`
-  and do not stop or remove that container. Per-installation runner identity is planned for after v0.9.0m.
+  and do not stop or remove that container. Per-installation runner identity is planned for after v0.9.0m (#837).
 - **ASM run-files ZIP** (#239 D8): the ZIP is staged on disk in a private `0600` file and served only when complete;
   a failure before that is a plain 500 or 503, never a partial download *(MERGED #598 `0c093e59`)*. At most 2 builds run
   at once (others get 503 with Retry-After), each with a 2-minute deadline. Residuals, post-0.9.0m (#711): no startup
@@ -604,11 +604,14 @@ The upgrade gate minimum on main is 275. The latest migration remains **5026**. 
    `up` all recreate it. Every session token and the administrator's device cookie are then invalid, and **every user
    must log in again** after the upgrade. No other data depends on the key. A binary install keeps the key next to the
    `artex` binary.
-2. Check the Docker daemon **before** upgrading: every container labelled `artex.managed_by=artex-runner` must belong
-   to this installation (README, "Installation" → "One installation per Docker daemon"). If one does not, or you
-   cannot tell, stop here: do not start `artex-runner` and do not remove that container.
-   Check the deployment mode **before** upgrading. If `tool_isolation.status` is not `enforced`, choose a migration
-   path from breaking change 1. If you use the recording proxy from the host, see breaking change 5.
+2. Before upgrading:
+   1. Check the Docker daemon: every container labelled `artex.managed_by=artex-runner` must belong to this
+      installation. The check in the README, "Installation" → "One installation per Docker daemon", needs only Docker
+      and works on v0.8.9m, which has no `scripts/task-containers.sh`. If a container is not this installation's, or
+      you cannot tell, stop here: do not run `update.sh`, `docker compose up` or `artex-runner`, and do not stop or
+      remove that container.
+   2. Check the deployment mode. If `tool_isolation.status` is not `enforced`, choose a migration path from breaking
+      change 1. If you use the recording proxy from the host, see breaking change 5.
 3. Upgrade the image or binary. Migrations 5024–5026 run at the first start if not yet applied.
 4. After start, check:
    - the startup log `[isolation] deployment=…` line;

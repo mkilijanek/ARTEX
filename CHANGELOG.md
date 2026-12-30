@@ -14,10 +14,10 @@ All notable changes to this project are documented in this file. The format is b
   moved aside with a timestamp) and recreate the containers. It replaces the `artex-restore.sh` block of
   docs/schema-upgrade.md and the step-by-step commands of README "Restoring a backup", which on a new host could not be
   followed without deviations.
-- **Only this installation's task containers.** `scripts/task-containers.sh list|stop` selects the containers labelled
+- **Only this installation's task containers (backup and restore only; see the limit below).** `scripts/task-containers.sh list|stop` selects the containers labelled
   `artex.managed_by=artex-runner` whose bind mounts come from this installation's `data/tasks` or `data/egress-audit`.
   The documented `docker ps -q --filter label=artex.managed_by=artex-runner | xargs -r docker stop` stopped the task
-  containers of every installation on the Docker host.
+  containers of every installation on the Docker daemon.
 - **Consistent cron backups.** `scripts/backup.sh --stop-services` stops `artex`, `artex-runner` and this
   installation's task containers before the backup, fails if one still runs, and starts the services that were
   running again afterwards, also after a failure. The documented cron line uses it; the old one left task containers
@@ -38,7 +38,7 @@ All notable changes to this project are documented in this file. The format is b
 - **Documented limit (owner decision Q-B6b):** one ARTEX installation with a task sandbox per Docker daemon. The
   runner still adopts every `artex.managed_by=artex-runner` container on its daemon at start; these procedures do
   not isolate installations from each other. README, SANDBOX.md and the upgrade notes describe the check of the
-  daemon before install and upgrade, and recommend separate hosts or VMs for independent installations.
+  daemon before install and upgrade, and recommend separate hosts or VMs for independent installations. Runner fix after v0.9.0m: #837.
 
 ### Fixed: the worker no longer mounts the task directory inside its own `/tmp` or `/home/exec` (Refs #782, Refs #559)
 

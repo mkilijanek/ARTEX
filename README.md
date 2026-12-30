@@ -81,18 +81,24 @@ ARTEX supports **one installation with a task sandbox per Docker daemon**. Its r
 installation on the same daemon interferes with the first one's tasks (owner decision Q-B6b, #393). For independent
 installations, use separate hosts or VMs with separate Docker daemons.
 
-Before you install, and before every upgrade, check the daemon:
+Before you install, before every upgrade and before a restore on a new host, check the daemon. The check needs only
+Docker, so it also works on a release older than 0.9.0m; run it at the installation root before `update.sh`,
+`docker compose build` or `docker compose up`:
 
 ```bash
-docker ps -a --filter label=artex.managed_by=artex-runner --format '{{.ID}} {{.Names}} {{.Status}}'
+for id in $(docker ps -aq --filter label=artex.managed_by=artex-runner); do
+  docker inspect -f '{{.Name}} {{.State.Status}} {{range .Mounts}}{{if eq .Type "bind"}}{{.Source}} {{end}}{{end}}' "$id"
+done
 ```
 
-- **New installation:** the list must be empty.
-- **Upgrade:** every container in it must also appear in `scripts/task-containers.sh list`, run at this
-  installation's root.
+- **New installation, or a restore on a new host:** no output.
+- **Upgrade:** every line must show a mount source under this installation's `data/tasks` or `data/egress-audit`
+  (or under `ARTEX_HOST_WORKSPACE_ROOT` or `ARTEX_HOST_AUDIT_ROOT` from `.env`, if you set them). From 0.9.0m on,
+  `scripts/task-containers.sh list` lists exactly those containers.
 
-If a container belongs to another installation, or you cannot tell, **do not start `artex-runner`** and **do not
-stop or remove that container**: install on a separate host or VM instead, or find out whose container it is first.
+If a container belongs to another installation, or you cannot tell, **do not start `artex-runner`** (do not run
+`update.sh`, `docker compose up` or `scripts/restore.sh`) and **do not stop or remove that container**: install on a
+separate host or VM instead, or find out whose container it is first. Tracked for after v0.9.0m: #837.
 
 ### Option 1: one-click install script (recommended)
 
@@ -259,7 +265,7 @@ Stopping `artex` interrupts the tasks that are running, every night for the cron
 which no task runs. Stopping `artex` and `artex-runner` alone does **not** stop the task containers the runner
 started: the runner only closes its API on `SIGTERM`. `scripts/task-containers.sh` finds this installation's task
 containers: the ones labelled `artex.managed_by=artex-runner` whose bind mounts come from this installation's
-`data/tasks` or `data/egress-audit`. Task containers of another ARTEX installation on the same Docker host carry the
+`data/tasks` or `data/egress-audit`. Task containers of another ARTEX installation on the same Docker daemon carry the
 same labels and are never listed or stopped by it; that protects only the backup and the restore, it does not make
 two installations on one Docker daemon a supported setup (see below). Do not stop containers by the label alone.
 
@@ -341,6 +347,8 @@ and `skills/` are moved aside with a timestamp. Read its output to the end: it f
 #### Restore on a new host (disaster recovery)
 
 1. Check out the same ARTEX release as the installation that made the backup, and do not start anything.
+   Check the Docker daemon as in "Installation" → "One installation per Docker daemon": the list must be empty
+   (`scripts/restore.sh --new-host` starts `artex-runner` in its last stage).
 2. Put the `.env` of that installation at the installation root, and the backup files in `backups/`:
    `artex-db-<timestamp>.sql.gz`, `artex-data-<timestamp>.tar.gz` and, if you made it,
    `artex-skills-<timestamp>.tar.gz`.
@@ -394,6 +402,10 @@ else depends on the key. If the console asks for first-run setup, the server is 
 than the one restored into (docs/schema-upgrade.md, "Restores"); the script checks for it.
 
 ## Updating and upgrading
+
+> **Before upgrading, check the Docker daemon** as in "Installation" → "One installation per Docker daemon". Do not
+> run `update.sh` or `docker compose up` if a container labelled `artex.managed_by=artex-runner` is not this
+> installation's.
 
 > Upgrading only swaps the program and never touches data: the Postgres volume `pgdata`, `./data` (SQLite, workspaces, etc.), and `./skills` are all preserved (the JWT signing key `/app/jwt.key` is not: a recreated container generates a new one, so users log in again, see "Backups"); at start the image adds new shipped skills to `./skills` and updates the built-in ones you never edited, and keeps everything else ([docs/skills-sync.md](docs/skills-sync.md)). **No manual database migration is needed**: on every start `artex` re-runs the frozen `schema.sql` (with `ADD COLUMN` / `CREATE INDEX IF NOT EXISTS`) and then applies the numbered migrations in `db/migrations/` that are not yet recorded in the table `schema_migrations`, i.e. "restart equals migrate". **Back up the database (`scripts/backup.sh`) and `./data` before upgrading**, stop older instances, and do not run `pg_dump` during the upgrade: migration statements wait at most 60 seconds for a lock and then fail. The first start of a release with migrations writes the table `schema_migrations` (four baseline rows, one more for each later migration) and applies the migrations after them: `0004` builds the index `idx_llm_usage_ts` on `llm_usage` (writes to that table wait for the build, which runs before the server listens; for a large table pre-build it, see the page below), and `5002` adds the table `tool_rag_observations`, and `5003` adds the four detection tables (storage only: no API or UI yet; task archives carry them, see [docs/detections.md](docs/detections.md)); going back to 0.5.14m or older needs nothing (they ignore the tables), going back to 0.5.15m needs `ARTEX_SCHEMA_ALLOW_NEWER=5003` (the override covers `0004`, `5002` and `5003`; use `5002` on a database that never ran `5003`) or the guarded recipes, and a binary that has the ledger but does not ship `5003` (0.5.17m) refuses the ledger entry `5003` unless it is started with `ARTEX_SCHEMA_ALLOW_NEWER=5003` (0.5.16m, which does not ship `5002` either, needs the same value). The start refuses a database it does not understand (for example one that a newer release migrated) before it writes anything; the message names the fix, and `ARTEX_SCHEMA_ALLOW_NEWER` is a capped override for keeping the service up. Details, refusals, rollback and what is not covered: [docs/schema-upgrade.md](docs/schema-upgrade.md).
 
