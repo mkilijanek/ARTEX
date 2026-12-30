@@ -510,6 +510,15 @@ notification. Details are in [../CHANGELOG.md](../CHANGELOG.md).
 
 ## Known limitations
 
+- **One ARTEX installation with a task sandbox per Docker daemon** (owner decision Q-B6b, #393). The runner adopts
+  every container labelled `artex.managed_by=artex-runner` on its daemon at start, and task container names depend on
+  the task ID alone, so two installations on one daemon interfere with each other's tasks. The backup and restore
+  procedures of this release (`scripts/task-containers.sh`, `scripts/backup.sh --stop-services`,
+  `scripts/restore.sh`) act only on this installation's task containers, but they do **not** isolate installations,
+  and the runner's lifecycle is unchanged. Run independent installations on separate hosts or VMs with separate
+  Docker daemons. Before installing or upgrading, check the daemon (README, "Installation" → "One installation per
+  Docker daemon"); if a container belongs to another installation, or you cannot tell, do not start `artex-runner`
+  and do not stop or remove that container. Per-installation runner identity is planned for after v0.9.0m.
 - **ASM run-files ZIP** (#239 D8): the ZIP is staged on disk in a private `0600` file and served only when complete;
   a failure before that is a plain 500 or 503, never a partial download *(MERGED #598 `0c093e59`)*. At most 2 builds run
   at once (others get 503 with Retry-After), each with a 2-minute deadline. Residuals, post-0.9.0m (#711): no startup
@@ -595,7 +604,10 @@ The upgrade gate minimum on main is 275. The latest migration remains **5026**. 
    `up` all recreate it. Every session token and the administrator's device cookie are then invalid, and **every user
    must log in again** after the upgrade. No other data depends on the key. A binary install keeps the key next to the
    `artex` binary.
-2. Check the deployment mode **before** upgrading. If `tool_isolation.status` is not `enforced`, choose a migration
+2. Check the Docker daemon **before** upgrading: every container labelled `artex.managed_by=artex-runner` must belong
+   to this installation (README, "Installation" → "One installation per Docker daemon"). If one does not, or you
+   cannot tell, stop here: do not start `artex-runner` and do not remove that container.
+   Check the deployment mode **before** upgrading. If `tool_isolation.status` is not `enforced`, choose a migration
    path from breaking change 1. If you use the recording proxy from the host, see breaking change 5.
 3. Upgrade the image or binary. Migrations 5024–5026 run at the first start if not yet applied.
 4. After start, check:

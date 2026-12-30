@@ -35,6 +35,10 @@ All notable changes to this project are documented in this file. The format is b
   failure before stage 6 can be rerun in the same mode), waits for the listen line before its start checks, and
   checks the skills archive like the data archive.
 - No change to the server, the runner or the image contents. Without `--stop-services`, `scripts/backup.sh` behaves as before.
+- **Documented limit (owner decision Q-B6b):** one ARTEX installation with a task sandbox per Docker daemon. The
+  runner still adopts every `artex.managed_by=artex-runner` container on its daemon at start; these procedures do
+  not isolate installations from each other. README, SANDBOX.md and the upgrade notes describe the check of the
+  daemon before install and upgrade, and recommend separate hosts or VMs for independent installations.
 
 ### Fixed: the worker no longer mounts the task directory inside its own `/tmp` or `/home/exec` (Refs #782, Refs #559)
 

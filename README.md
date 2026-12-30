@@ -74,6 +74,26 @@ Sync asset data directly from [ScopeSentry](https://github.com/Autumn-27/ScopeSe
 
 > Requires a **PostgreSQL** database; exploration requires an **LLM** (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, which can also be configured in the UI).
 
+### One installation per Docker daemon
+
+ARTEX supports **one installation with a task sandbox per Docker daemon**. Its runner adopts every container labelled
+`artex.managed_by=artex-runner` on the daemon and names task containers after the task ID alone, so a second
+installation on the same daemon interferes with the first one's tasks (owner decision Q-B6b, #393). For independent
+installations, use separate hosts or VMs with separate Docker daemons.
+
+Before you install, and before every upgrade, check the daemon:
+
+```bash
+docker ps -a --filter label=artex.managed_by=artex-runner --format '{{.ID}} {{.Names}} {{.Status}}'
+```
+
+- **New installation:** the list must be empty.
+- **Upgrade:** every container in it must also appear in `scripts/task-containers.sh list`, run at this
+  installation's root.
+
+If a container belongs to another installation, or you cannot tell, **do not start `artex-runner`** and **do not
+stop or remove that container**: install on a separate host or VM instead, or find out whose container it is first.
+
 ### Option 1: one-click install script (recommended)
 
 ```bash
@@ -240,17 +260,22 @@ which no task runs. Stopping `artex` and `artex-runner` alone does **not** stop 
 started: the runner only closes its API on `SIGTERM`. `scripts/task-containers.sh` finds this installation's task
 containers: the ones labelled `artex.managed_by=artex-runner` whose bind mounts come from this installation's
 `data/tasks` or `data/egress-audit`. Task containers of another ARTEX installation on the same Docker host carry the
-same labels and are never listed or stopped by it. Do not stop containers by the label alone.
+same labels and are never listed or stopped by it; that protects only the backup and the restore, it does not make
+two installations on one Docker daemon a supported setup (see below). Do not stop containers by the label alone.
 
 ```bash
 scripts/task-containers.sh list    # this installation's task containers and their state
 scripts/task-containers.sh stop    # stop the running ones; fails unless none runs afterwards
 ```
 
-**One ARTEX installation per Docker host for the task sandbox.** The runner names its task containers
-`artex-worker-<task id>` and `artex-egress-<task id>` and, at its start, adopts every container labelled
-`artex.managed_by=artex-runner` on the host. Two installations with task sandboxes on one Docker host therefore
-interfere with each other's tasks, whatever the backup does.
+**One ARTEX installation with a task sandbox per Docker daemon** (owner decision Q-B6b, #393). The runner names its
+task containers `artex-worker-<task id>` and `artex-egress-<task id>` and, at its start, adopts every container
+labelled `artex.managed_by=artex-runner` on its Docker daemon. Two installations with task sandboxes on one daemon
+therefore interfere with each other's tasks. `scripts/task-containers.sh` only keeps the backup and the restore of one
+installation from stopping another's containers; it does **not** isolate installations from each other, and the
+runner's lifecycle is unchanged. Run independent installations on separate hosts or VMs, each with its own Docker
+daemon. Check the daemon before every install and upgrade, as described in "Installation" → "One installation per
+Docker daemon".
 
 Backups hold secrets (the dump has every user's data, `data/` the evidence and transcripts): keep them private.
 `umask 077` makes the files mode 0600; run the backup in a root shell with that umask (`sudo` does not always keep
