@@ -223,7 +223,7 @@ gunzip -c backups/artex-db-<timestamp>.sql.gz | PGPASSWORD="$POSTGRES_PASSWORD" 
 Daily backup by cron (03:20, **root's** crontab: `--with-data` must read the files the containers wrote):
 
 ```
-20 3 * * * cd /path/to/ARTEX && umask 077 && scripts/backup.sh --with-data --stop-services >> backups/backup.log 2>&1
+20 3 * * * cd /path/to/ARTEX && umask 077 && mkdir -p backups && scripts/backup.sh --with-data --stop-services >> backups/backup.log 2>&1
 ```
 
 **The data archive is consistent only while nothing writes to `./data`.** It is a plain `tar` of `./data`, and the
@@ -305,8 +305,9 @@ and `skills/` are moved aside with a timestamp. Read its output to the end: it f
    3. backs up the current state with `scripts/backup.sh --with-data --output-dir backups/before-restore-<now>` and
       checks both new files;
    4. restores the database into a freshly created database of the same name (the command below);
-   5. moves `data/` to `data.before-restore-<now>` and extracts the archive; with
-      `backups/artex-skills-<timestamp>.tar.gz`, moves `skills/` to `skills.before-restore-<now>` and extracts it too;
+   5. extracts the data archive (and `backups/artex-skills-<timestamp>.tar.gz` when it exists) into a staging
+      directory `restore-staging-<now>`, and only then moves `data/` to `data.before-restore-<now>` (and `skills/` to
+      `skills.before-restore-<now>`) and the extracted directories into place;
    6. **recreates** the containers (`docker compose up -d --force-recreate`) and waits for the start: it fails
       unless artex logs `[schema] drift: none` and asks for no first-run setup.
 3. When everything checks out, remove `data.before-restore-<now>` and `skills.before-restore-<now>`, and keep

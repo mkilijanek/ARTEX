@@ -23,7 +23,12 @@ All notable changes to this project are documented in this file. The format is b
   running again afterwards, also after a failure. The documented cron line uses it; the old one left task containers
   writing to `data/tasks` during the archive.
 - The restore command in the `scripts/backup.sh` header now has `set -o pipefail` and `psql -v ON_ERROR_STOP=1`.
-- No change to the server, the runner or the images. Without `--stop-services`, `scripts/backup.sh` behaves as before.
+- The data archive is extracted into a staging directory first, so a failed extraction leaves `data/` as it was.
+- `.dockerignore` leaves out `backups`, `data.before-restore-*`, `skills.before-restore-*` and `restore-staging-*`:
+  they belong to root (mode 0700) after a backup or restore, so `docker compose build` failed with `permission
+  denied`, and the dumps would otherwise be sent to the build context.
+- The cron line creates `backups/` first: its log redirection failed on the first run.
+- No change to the server, the runner or the image contents. Without `--stop-services`, `scripts/backup.sh` behaves as before.
 
 ### Fixed: the worker no longer mounts the task directory inside its own `/tmp` or `/home/exec` (Refs #782, Refs #559)
 

@@ -93,15 +93,23 @@ pg createdb -U "$PGUSER_NAME" "$PGDATABASE_NAME"
 gunzip -c "$DB_ARCHIVE" | pg psql -X -q -v ON_ERROR_STOP=1 -U "$PGUSER_NAME" -d "$PGDATABASE_NAME" >/dev/null
 echo "database restored from $DB_ARCHIVE"
 
-stage "5. data/ (and skills/), moved aside and extracted"
-if [ -e data ]; then mv data "data.before-restore-$NOW"; echo "data/ moved to data.before-restore-$NOW"; fi
-tar --numeric-owner -xzpf "$DATA_ARCHIVE"
-[ -d data ] || fail "$DATA_ARCHIVE did not create data/"
+stage "5. data/ (and skills/): extracted into a staging directory, then the current one moved aside"
+# Extracted first, so a failing or incomplete extraction leaves data/ as it was.
+STAGING="restore-staging-$NOW"
+mkdir "$STAGING"
+tar --numeric-owner -xzpf "$DATA_ARCHIVE" -C "$STAGING"
+[ -d "$STAGING/data" ] && [ ! -L "$STAGING/data" ] || fail "$DATA_ARCHIVE did not create a data/ directory (staging kept in $STAGING)"
 if [ -e "$SKILLS_ARCHIVE" ]; then
-  if [ -e skills ]; then mv skills "skills.before-restore-$NOW"; echo "skills/ moved to skills.before-restore-$NOW"; fi
-  tar --numeric-owner -xzpf "$SKILLS_ARCHIVE"
-  [ -d skills ] || fail "$SKILLS_ARCHIVE did not create skills/"
+  tar --numeric-owner -xzpf "$SKILLS_ARCHIVE" -C "$STAGING"
+  [ -d "$STAGING/skills" ] && [ ! -L "$STAGING/skills" ] || fail "$SKILLS_ARCHIVE did not create a skills/ directory (staging kept in $STAGING)"
 fi
+if [ -e data ] || [ -L data ]; then mv data "data.before-restore-$NOW"; echo "data/ moved to data.before-restore-$NOW"; fi
+mv "$STAGING/data" data
+if [ -d "$STAGING/skills" ]; then
+  if [ -e skills ] || [ -L skills ]; then mv skills "skills.before-restore-$NOW"; echo "skills/ moved to skills.before-restore-$NOW"; fi
+  mv "$STAGING/skills" skills
+fi
+rmdir "$STAGING"
 echo "data/ restored from $DATA_ARCHIVE"
 
 stage "6. recreate $SERVICES (a new JWT signing key ends every session) and check the start"
@@ -109,7 +117,7 @@ stage "6. recreate $SERVICES (a new JWT signing key ends every session) and chec
 docker compose up -d --force-recreate $SERVICES
 DRIFT=""
 for _ in $(seq 1 150); do
-  DRIFT=$(docker compose logs --no-color artex 2>&1 | grep -o '\[schema\] drift: .*' | tail -1 || true)
+  DRIFT=$(docker compose logs --no-color artex 2>&1 | grep -o '\[schema\] drift: .*' | head -1 || true)
   [ -n "$DRIFT" ] && break
   sleep 2
 done
@@ -122,5 +130,6 @@ fi
 
 printf '\nrestore complete\n'
 if [ "$MODE" = existing ]; then
-  echo "the state before it: backups/before-restore-$NOW and data.before-restore-$NOW (skills.before-restore-$NOW)"
+  echo "the state before it: backups/before-restore-$NOW and data.before-restore-$NOW"
+  if [ -e "skills.before-restore-$NOW" ]; then echo "skills/ before it: skills.before-restore-$NOW"; fi
 fi
