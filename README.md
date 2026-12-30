@@ -86,14 +86,22 @@ Docker, so it also works on a release older than 0.9.0m; run it at the installat
 `docker compose build` or `docker compose up`:
 
 ```bash
-for id in $(docker ps -aq --filter label=artex.managed_by=artex-runner); do
-  docker inspect -f '{{.Name}} {{.State.Status}} {{range .Mounts}}{{if eq .Type "bind"}}{{.Source}} {{end}}{{end}}' "$id"
-done
+if ids=$(docker ps -aq --filter label=artex.managed_by=artex-runner); then
+  for id in $ids; do
+    docker inspect -f '{{.Name}} {{.State.Status}} {{range .Mounts}}{{if eq .Type "bind"}}{{.Source}} {{end}}{{end}}' "$id"
+  done
+  echo "check done: $(printf '%s\n' $ids | grep -c .) labelled container(s)"
+else
+  echo "CHECK FAILED: Docker is not reachable (run it as a user that may use Docker)"
+fi
 ```
 
-- **New installation, or a restore on a new host:** no output.
-- **Upgrade:** every line must show a mount source under this installation's `data/tasks` or `data/egress-audit`
-  (or under `ARTEX_HOST_WORKSPACE_ROOT` or `ARTEX_HOST_AUDIT_ROOT` from `.env`, if you set them). From 0.9.0m on,
+The check passes only when its last line is `check done: …`; `CHECK FAILED` or no such line means it did not run.
+
+- **New installation, or a restore on a new host:** `check done: 0 labelled container(s)` and nothing else.
+- **Upgrade:** every line before it must show a mount source under this installation's `data/tasks` or
+  `data/egress-audit` (or under `ARTEX_HOST_WORKSPACE_ROOT` or `ARTEX_HOST_AUDIT_ROOT` from `.env`, if you set them);
+  compare with `realpath data/tasks data/egress-audit`, since a symlinked path can be written differently. From 0.9.0m on,
   `scripts/task-containers.sh list` lists exactly those containers.
 
 If a container belongs to another installation, or you cannot tell, **do not start `artex-runner`** (do not run
@@ -347,7 +355,8 @@ and `skills/` are moved aside with a timestamp. Read its output to the end: it f
 #### Restore on a new host (disaster recovery)
 
 1. Check out the same ARTEX release as the installation that made the backup, and do not start anything.
-   Check the Docker daemon as in "Installation" → "One installation per Docker daemon": the list must be empty
+   Check the Docker daemon as in "Installation" → "One installation per Docker daemon": it must print only
+   `check done: 0 labelled container(s)`
    (`scripts/restore.sh --new-host` starts `artex-runner` in its last stage).
 2. Put the `.env` of that installation at the installation root, and the backup files in `backups/`:
    `artex-db-<timestamp>.sql.gz`, `artex-data-<timestamp>.tar.gz` and, if you made it,
