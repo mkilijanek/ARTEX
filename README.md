@@ -82,7 +82,7 @@ installation on the same daemon interferes with the first one's tasks (owner dec
 installations, use separate hosts or VMs with separate Docker daemons.
 
 Before you install, before every upgrade and before a restore on a new host, check the daemon. The check needs only
-Docker, so it also works on a release older than 0.9.0m; run it at the installation root before `update.sh`,
+Docker and bash (in zsh, the default on macOS, run `bash` first), so it also works on a release older than 0.9.0m; run it before `update.sh`,
 `docker compose build` or `docker compose up`:
 
 ```bash
