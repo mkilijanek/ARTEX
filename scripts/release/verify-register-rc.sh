@@ -26,16 +26,21 @@
 #             The panel needs PostgreSQL to start: a throwaway PostgreSQL (--pg-image, default postgres:16-alpine,
 #             local only) runs with --network none and data on tmpfs, and the panel joins its network namespace
 #             (--network container:<pg>), so both see only that namespace's loopback; the DSN uses a synthetic
-#             password. The panel check waits for :8787 to listen (up to 120 s); without that it is NOT_RUN
+#             password. The panel check waits for :8787 to listen (up to 120 s); without that it is NOT_RUN.
+#   probe     (panel, INFO only) in that running panel, one headless Chromium page on about:blank through the
+#             image's global Playwright module; reports any dbus-daemon or AT-SPI bus process that appears and the
+#             process chain that started it. It never changes a row verdict
 #
 # Rows (expected sets are the ones the register names; anything outside them is FAIL, to be registered or
 # escalated):
 #   P11      panel libxml2: named absent; reverse dependencies and the owners of the direct linkers within
-#            {bind9-libs, shared-mime-info, libllvm15, librsvg2-2} (+ libxml2's own packages); dig/host/nslookup
+#            {bind9-libs, shared-mime-info, libllvm15} (+ libxml2's own packages); dig/host/nslookup
 #            open no XML data file
 #   P12–P13  panel glib: no D-Bus daemon, process or bus socket in the running panel
-#   P14      panel sqlite: reverse dependencies and direct-linker owners within {libpython3.11-stdlib, libnss3}.
-#            Linkage only: "no shipped component runs target-supplied SQL" stays a review item
+#   P14      panel sqlite: reverse dependencies and direct-linker owners within {libnss3}, plus exactly one linker
+#            without a dpkg owner, pinned by path: the python:3.12 base's
+#            /usr/local/lib/python3.12/lib-dynload/_sqlite3.cpython-312-x86_64-linux-gnu.so (any other unowned
+#            linker is FAIL). Linkage only: "no shipped component runs target-supplied SQL" stays a review item
 #   P15–P17  panel liblmdb: named absent; reverse dependencies and direct-linker owners within {bind9-libs}; no
 #            *.mdb file; dig/host/nslookup open no LMDB file
 #   W3, W4, W5–W7   as P11, P14, P15–P17 for the worker, with the sets {bind9-libs}, {libpython3.11-stdlib},
@@ -303,6 +308,62 @@ kill "$stub" 2>/dev/null
 echo "CHECK dns DONE"
 SH
 
+cat >"$SCR/probe.js" <<'JS'
+// P12–P13 probe: one headless Chromium page (about:blank) through the image's Playwright, then any D-Bus or
+// AT-SPI bus process that appeared, with its parent chain. Offline: about:blank only.
+const fs = require("fs");
+function procs() {
+  const out = [];
+  for (const d of fs.readdirSync("/proc")) {
+    if (!/^[0-9]+$/.test(d)) continue;
+    try {
+      const st = fs.readFileSync(`/proc/${d}/stat`, "utf8");
+      const ppid = st.slice(st.lastIndexOf(")") + 2).split(" ")[1];
+      const comm = fs.readFileSync(`/proc/${d}/comm`, "utf8").trim();
+      const cmd = fs.readFileSync(`/proc/${d}/cmdline`, "utf8").split("\0").join(" ").trim().slice(0, 200);
+      out.push({ pid: d, ppid, comm, cmd });
+    } catch (e) { /* process gone */ }
+  }
+  return out;
+}
+function chain(all, p) {
+  const by = Object.fromEntries(all.map((x) => [x.pid, x]));
+  const c = []; let cur = by[p.ppid];
+  while (cur && c.length < 8) { c.push(`${cur.pid}:${cur.comm}`); cur = by[cur.ppid]; }
+  return c.join(" <- ") || "parent not visible";
+}
+const bus = (x) => /dbus|at-spi/i.test(x.comm) || /dbus-daemon|at-spi-bus-launcher|at-spi2-registryd/.test(x.cmd);
+(async () => {
+  let pw;
+  try { pw = require("playwright"); } catch (e) { console.log(`CHECK dbus-probe NOT_RUN playwright module not found: ${e.message}`); return; }
+  const before = new Set(procs().filter(bus).map((x) => x.pid));
+  let browser;
+  try {
+    browser = await pw.chromium.launch({ headless: true });
+    const page = await browser.newPage();
+    await page.goto("about:blank");
+    await new Promise((r) => setTimeout(r, 5000));
+    console.log(`PROBE page ${page.url()} chromium ${browser.version()}`);
+  } catch (e) {
+    console.log(`CHECK dbus-probe NOT_RUN Chromium did not start: ${String(e.message).split("\n")[0]}`);
+    if (browser) await browser.close();
+    return;
+  }
+  const all = procs();
+  for (const x of all) console.log(`PROBE-PROC ${x.pid} ${x.ppid} ${x.comm} ${x.cmd}`);
+  const seen = all.filter((x) => bus(x) && !before.has(x.pid));
+  await browser.close();
+  await new Promise((r) => setTimeout(r, 2000));
+  const left = procs().filter((x) => bus(x) && !before.has(x.pid));
+  if (seen.length === 0) {
+    console.log("CHECK dbus-probe NONE no dbus-daemon or AT-SPI bus process appeared while the page was open");
+  } else {
+    const d = seen.map((x) => `${x.pid}:${x.comm} [${x.cmd}] started by ${chain(all, x)}`).join("; ");
+    console.log(`CHECK dbus-probe INFO bus process appeared while the page was open: ${d}; still running after close: ${left.length}`);
+  }
+})();
+JS
+
 cat >"$SCR/dbus.sh" <<'SH'
 #!/bin/sh
 # in-container (docker exec into the image started with its default entrypoint): D-Bus presence
@@ -372,6 +433,12 @@ check_image() { # role ref
       echo "STARTUP $up"
       if [ "$up" = exited ]; then echo "CHECK dbus NOT_RUN the container exited before the check"
       else docker exec -i "$c" sh -s <"$SCR/dbus.sh" || echo "CHECK dbus NOT_RUN exec into the container failed"; fi
+      if [ "$role" = panel ] && [ "$up" != exited ]; then
+        echo "----- Chromium probe"
+        docker exec -i "$c" sh -c 'cat >/tmp/verify-probe.js' <"$SCR/probe.js" \
+          && docker exec "$c" sh -c 'NODE_PATH="$(npm root -g 2>/dev/null)" timeout -k 5 90 node /tmp/verify-probe.js' \
+          || echo "CHECK dbus-probe NOT_RUN the probe could not run (exit $?)"
+      fi
     } >"$ev.dbus.txt" 2>&1
     case "$up" in listening*|running*) ;; *) echo "CHECK dbus-start NOT_RUN container did not reach a running state ($up)" >>"$ev.dbus.txt" ;; esac
     docker rm -f "$c" >/dev/null 2>&1 || true
@@ -404,8 +471,8 @@ chk() { # file check-name -> "STATUS detail" of the first CHECK line, "NOT_RUN m
   [ -n "$l" ] && echo "${l#CHECK "$2" }" || echo "NOT_RUN $2 check produced no result"
 }
 
-lib_rows() { # role libpkg soname allowed-set rowname extra-checks...
-  local role="$1" lib="$2" so="$3" allowed="$4" f="$OUT/$1.static.txt" rd own bad
+lib_rows() { # role libpkg soname allowed-set [pinned unowned linker paths, space-separated]
+  local role="$1" lib="$2" so="$3" allowed="$4" pinned="${5:-}" f="$OUT/$1.static.txt" rd own bad unowned x ok=""
   rd="$(awk -v l="$lib" '$1 == "RDEPS" && $2 == l {print $3}' "$f")"
   [ -n "$rd" ] || { echo "NOT_RUN reverse dependencies of $lib not read"; return; }
   bad="$(outside "$rd" "$allowed")"
@@ -413,9 +480,14 @@ lib_rows() { # role libpkg soname allowed-set rowname extra-checks...
   own="$(awk -v s="$so" '$1 == "LINK" && $2 == s && $3 == "direct" {print $5}' "$f" | sort -u | paste -sd, -)"
   bad="$(outside "${own:-none}" "$allowed $lib ${lib}-utils -")"
   if [ -n "$bad" ]; then echo "FAIL direct linkers of $so owned by packages outside the register set: $bad"
-  elif awk -v s="$so" '$1 == "LINK" && $2 == s && $3 == "direct" && $5 == "-"' "$f" | grep -q .; then
-    echo "FAIL direct linkers of $so not owned by any package: $(awk -v s="$so" '$1 == "LINK" && $2 == s && $3 == "direct" && $5 == "-" {print $4}' "$f" | head -5 | paste -sd' ' -)"
-  else echo "PASS direct linkers of $so owned by: ${own:-none} ($(grep -m1 "^LINK-COUNT $so " "$f" | cut -d' ' -f3-))"; fi
+    return
+  fi
+  # a linker without a dpkg owner passes only when its exact path is pinned for this row
+  unowned="$(awk -v s="$so" '$1 == "LINK" && $2 == s && $3 == "direct" && $5 == "-" {print $4}' "$f")"
+  bad=""
+  for x in $unowned; do if [[ " $pinned " == *" $x "* ]]; then ok="$ok $x"; else bad="$bad $x"; fi; done
+  if [ -n "$bad" ]; then echo "FAIL direct linkers of $so not owned by any package and not pinned for this row:$(echo "$bad" | tr ' ' '\n' | head -6 | paste -sd' ' -)"
+  else echo "PASS direct linkers of $so owned by: ${own:-none}${ok:+; pinned unowned:$ok} ($(grep -m1 "^LINK-COUNT $so " "$f" | cut -d' ' -f3-))"; fi
 }
 
 dns_check() { # role kind(xml|lmdb)
@@ -431,6 +503,12 @@ dns_check() { # role kind(xml|lmdb)
   else echo "PASS dig (udp, tcp, ANY+dnssec), host, nslookup against the stub: no $k data file opened ($n traced runs)"; fi
 }
 
+probe_check() {
+  local f="$OUT/$1.dbus.txt" l
+  l="$(grep -m1 '^CHECK dbus-probe ' "$f" 2>/dev/null || true)"
+  [ -n "$l" ] && echo "${l#CHECK dbus-probe }" || echo "NOT_RUN the probe produced no result"
+}
+
 dbus_check() {
   local f="$OUT/$1.dbus.txt" s
   s="$(grep -m1 '^CHECK dbus-start ' "$f" 2>/dev/null || true)"
@@ -444,13 +522,16 @@ PANEL_OK=0 WORKER_OK=0
 [ -n "$PANEL" ] && check_image panel "$PANEL" && PANEL_OK=1
 [ -n "$WORKER" ] && check_image worker "$WORKER" && WORKER_OK=1
 
-P_XML="bind9-libs shared-mime-info libllvm15 librsvg2-2"
+P_XML="bind9-libs shared-mime-info libllvm15"
+# P14: the panel's Python 3.12 comes from the python:3.12-slim base under /usr/local, without a dpkg owner
+P14_PINNED="/usr/local/lib/python3.12/lib-dynload/_sqlite3.cpython-312-x86_64-linux-gnu.so"
 if [ "$PANEL_OK" = 1 ]; then
   pf="$OUT/panel.static.txt"
   mapfile -t a < <(lib_rows panel libxml2 libxml2.so.2 "$P_XML")
   row P11 panel "$(chk "$pf" named)" "${a[@]}" "$(dns_check panel xml)"
   row P12–P13 panel "$(dbus_check panel)"
-  mapfile -t a < <(lib_rows panel libsqlite3-0 libsqlite3.so.0 "libpython3.11-stdlib libnss3")
+  echo "INFO     panel   P12–P13 Chromium probe (does not change the row): $(probe_check panel)" | tee -a "$OUT/rows.txt"
+  mapfile -t a < <(lib_rows panel libsqlite3-0 libsqlite3.so.0 "libnss3" "$P14_PINNED")
   row P14 panel "${a[@]}" "NOTE linkage only; \"no shipped component runs target-supplied SQL\" is a review item, not machine-checked"
   mapfile -t a < <(lib_rows panel liblmdb0 liblmdb.so.0 "bind9-libs")
   row P15–P17 panel "$(chk "$pf" named)" "${a[@]}" "$(chk "$pf" mdb)" "$(dns_check panel lmdb)"
