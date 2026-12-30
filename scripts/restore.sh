@@ -75,7 +75,7 @@ if [ "$MODE" = existing ]; then
   DBEXISTS=$(pg psql -X -v ON_ERROR_STOP=1 -At -U "$PGUSER_NAME" -d postgres \
     -c "SELECT count(*) FROM pg_database WHERE datname = '$PGDATABASE_NAME'")
   if [ "$DBEXISTS" != 1 ]; then
-    pg createdb -U "$PGUSER_NAME" -d postgres "$PGDATABASE_NAME"
+    pg createdb -U "$PGUSER_NAME" --maintenance-db=postgres "$PGDATABASE_NAME"
     echo "database $PGDATABASE_NAME did not exist (an earlier run stopped in stage 4): created empty"
   fi
   scripts/backup.sh --with-data --output-dir "backups/before-restore-$NOW"
@@ -117,8 +117,8 @@ fi
 
 restore_db() {
   # One transaction (-1): a failing statement leaves an empty database, so the script can simply be run again.
-  pg dropdb --if-exists -U "$PGUSER_NAME" -d postgres "$PGDATABASE_NAME"
-  pg createdb -U "$PGUSER_NAME" -d postgres "$PGDATABASE_NAME"
+  pg dropdb --if-exists -U "$PGUSER_NAME" --maintenance-db=postgres "$PGDATABASE_NAME"
+  pg createdb -U "$PGUSER_NAME" --maintenance-db=postgres "$PGDATABASE_NAME"
   gunzip -c "$DB_ARCHIVE" | pg psql -X -q -1 -v ON_ERROR_STOP=1 -U "$PGUSER_NAME" -d "$PGDATABASE_NAME" >/dev/null
   echo "database restored from $DB_ARCHIVE"
 }
