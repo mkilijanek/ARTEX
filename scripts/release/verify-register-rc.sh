@@ -6,27 +6,37 @@
 #   scripts/release/verify-register-rc.sh --panel <ref> --worker <ref> [--out <dir>] [--no-strace] [--pg-image <ref>]
 #
 #   <ref> is a local image (name:tag, image ID, or name@sha256:<digest> that is already pulled). The script never
-#   pulls (`--pull never`) and never builds.
+#   pulls (`--pull never`) and never builds. Both images are expected: with only one of them the other image's rows
+#   are NOT_RUN and the exit code is 3 (incomplete).
+#   --out names the evidence directory. It must not exist yet or be empty, and must not resolve inside this
+#   repository; without --out a fresh `mktemp -d` directory under ${TMPDIR:-/tmp} is used. The script never deletes
+#   anything outside the containers it starts.
 #
-# Every container runs with `docker run --rm --network none --pull never`. The only host mount is a read-only
-# scripts dir ($OUT/scripts, mounted at /mnt/v) that holds the in-container helpers and, when the host has strace,
-# a self-contained strace bundle (host strace, its libraries and the host loader). No privileges are added.
+# Every container runs with `docker run --rm --network none --pull never` (the panel's D-Bus run: see dbus below).
+# The only host mount is a read-only scripts dir (a fresh `mktemp -d` dir $OUT/scripts.XXXXXX, mounted at /mnt/v)
+# that holds the in-container helpers and, when the host has strace, a self-contained strace bundle (host strace,
+# its libraries and the host loader). No privileges or capabilities are added. The linkage, named and *.mdb scans
+# run as root (`--user 0`) in their throwaway container so that no directory is skipped; the DNS clients run as the
+# image's default user.
 #
 # Checks per image:
 #   linkage   which installed packages depend on libxml2, liblmdb0, libglib2.0-0 and libsqlite3-0 (dpkg status,
 #             Depends + Pre-Depends), and which ELF files link their sonames, directly (DT_NEEDED) and
-#             transitively (through other libraries in the image), with the owning dpkg package of each file
+#             transitively (through other libraries in the image), with the owning dpkg package of each file.
+#             A scan that did not finish, or hit unreadable paths, makes the linkage check NOT_RUN, never PASS
 #   named     whether bind9 (named) is installed
 #   mdb       any *.mdb file in the image
 #   dns       dig, host and nslookup against a local DNS stub on 127.0.0.1 under strace: every open/openat/creat of
 #             an XML or LMDB data file (shared-library loads are not data opens); NOT_RUN without strace or when
 #             ptrace is refused, or when a client gets no answer from the stub
-#   dbus      the image started with its default entrypoint and command: any D-Bus process, dbus-daemon or
-#             dbus-broker binary, bus socket in /run/dbus or /var/run/dbus, or D-Bus entry in /proc/net/unix.
+#   dbus      the image started with its default entrypoint and command: FAIL on any D-Bus process, bus socket in
+#             /run/dbus or /var/run/dbus, D-Bus entry in /proc/net/unix, or DBUS_SESSION_BUS_ADDRESS in a process
+#             environment. Installed dbus-daemon, dbus-broker or at-spi-bus-launcher binaries are only reported.
 #             The panel needs PostgreSQL to start: a throwaway PostgreSQL (--pg-image, default postgres:16-alpine,
 #             local only) runs with --network none and data on tmpfs, and the panel joins its network namespace
 #             (--network container:<pg>), so both see only that namespace's loopback; the DSN uses a synthetic
-#             password. The panel check waits for :8787 to listen (up to 120 s); without that it is NOT_RUN.
+#             password. The panel check waits up to 120 s for :8787 to listen. If it never listens, an observed
+#             D-Bus process or socket is still FAIL; a clean result is then NOT_RUN.
 #   probe     (panel, INFO only) in that running panel, one headless Chromium page on about:blank through the
 #             image's global Playwright module; reports any dbus-daemon or AT-SPI bus process that appears and the
 #             process chain that started it. It never changes a row verdict
@@ -48,10 +58,135 @@
 # A row is NOT_RUN when any of its checks is NOT_RUN, FAIL when any is FAIL, PASS otherwise.
 #
 # Output: one line per row (PASS / FAIL / NOT_RUN and the reasons) on stdout and in $OUT/rows.txt; evidence per
-# image in $OUT/<role>.image.txt, <role>.static.txt, <role>.links.txt, <role>.dbus.txt and <role>.dbus.log.
-# Exit: 0 all PASS, 1 any FAIL, 3 NOT_RUN without FAIL, 2 usage or setup error.
+# image in $OUT/<role>.image.txt, <role>.static.txt (root scan), <role>.dns.txt (DNS clients), <role>.links.txt,
+# <role>.dbus.txt and <role>.dbus.log.
+# Exit: 0 all PASS, 1 any FAIL, 3 NOT_RUN without FAIL (including a run on one image only), 2 usage or setup error.
+# Tests on made-up input: scripts/release/verify-register-rc-test.sh (sources this file with
+# VERIFY_REGISTER_RC_SOURCE_ONLY=1, which defines the row functions and returns before doing anything).
 set -euo pipefail
 umask 022
+
+# ---------------------------------------------------------------- row evaluation (pure functions on evidence files)
+declare -A R=()
+# subset check: every comma item of $1 within the space list $2
+outside() { local x out=""; IFS=, read -ra xs <<<"$1"; for x in "${xs[@]}"; do [ "$x" = none ] && continue; [[ " $2 " == *" $x "* ]] || out="$out $x"; done; echo "${out# }"; }
+
+row() { # id role desc checks...   (each check: "STATUS reason")
+  local id="$1" role="$2"; shift 2
+  local st=PASS reasons="" c
+  for c in "$@"; do
+    case "$c" in FAIL*) st=FAIL ;; NOT_RUN*) [ "$st" = PASS ] && st=NOT_RUN ;; esac
+    reasons="$reasons; $c"
+  done
+  # NOT_RUN wins over PASS, FAIL wins over both, but a NOT_RUN is kept visible in the reasons
+  printf '%-8s %-7s %s:%s\n' "$id" "$st" "$role" "${reasons#;}" | tee -a "$OUT/rows.txt"
+  R[$id]=$st
+}
+
+chk() { # file check-name -> "STATUS detail" of the first CHECK line, "NOT_RUN missing" otherwise
+  local l; l="$(grep -m1 "^CHECK $2 " "$1" 2>/dev/null || true)"
+  [ -n "$l" ] && echo "${l#CHECK "$2" }" || echo "NOT_RUN $2 check produced no result"
+}
+
+lib_rows() { # role libpkg soname allowed-set [pinned unowned linker paths, space-separated]
+  local role="$1" lib="$2" so="$3" allowed="$4" pinned="${5:-}" f="$OUT/$1.static.txt" rd own bad unowned x ok="" done_l errs
+  rd="$(awk -v l="$lib" '$1 == "RDEPS" && $2 == l {print $3}' "$f" 2>/dev/null)"
+  if [ -z "$rd" ]; then echo "NOT_RUN reverse dependencies of $lib not read"
+  else
+    bad="$(outside "$rd" "$allowed")"
+    if [ -n "$bad" ]; then echo "FAIL reverse dependencies of $lib outside the register set: $bad"; else echo "PASS reverse dependencies of $lib: $rd"; fi
+  fi
+  # the linkage scan must have finished, without unreadable paths, and must have counted this soname
+  done_l="$(grep -m1 '^ELF-SCAN-DONE ' "$f" 2>/dev/null || true)"
+  if [ -z "$done_l" ]; then echo "NOT_RUN linkage scan did not finish (no ELF-SCAN-DONE)"; return; fi
+  errs="$(sed -n 's/.* errors=\([0-9][0-9]*\).*/\1/p' <<<"$done_l")"
+  if [ "${errs:-x}" != 0 ]; then echo "NOT_RUN linkage scan incomplete: ${errs:-unknown} unreadable paths ($done_l)"; return; fi
+  if ! grep -q "^LINK-COUNT $so " "$f"; then echo "NOT_RUN linkage scan for $so produced no result"; return; fi
+  own="$(awk -v s="$so" '$1 == "LINK" && $2 == s && $3 == "direct" {print $5}' "$f" | sort -u | paste -sd, -)"
+  bad="$(outside "${own:-none}" "$allowed $lib ${lib}-utils -")"
+  if [ -n "$bad" ]; then echo "FAIL direct linkers of $so owned by packages outside the register set: $bad"
+    return
+  fi
+  # a linker without a dpkg owner passes only when its exact path is pinned for this row
+  unowned="$(awk -v s="$so" '$1 == "LINK" && $2 == s && $3 == "direct" && $5 == "-" {print $4}' "$f")"
+  bad=""
+  for x in $unowned; do if [[ " $pinned " == *" $x "* ]]; then ok="$ok $x"; else bad="$bad $x"; fi; done
+  if [ -n "$bad" ]; then echo "FAIL direct linkers of $so not owned by any package and not pinned for this row:$(echo "$bad" | tr ' ' '\n' | head -6 | paste -sd' ' -)"
+  else echo "PASS direct linkers of $so owned by: ${own:-none}${ok:+; pinned unowned:$ok} ($(grep -m1 "^LINK-COUNT $so " "$f" | cut -d' ' -f3-))"; fi
+}
+
+dns_check() { # role kind(xml|lmdb)
+  local f="$OUT/$1.dns.txt" k="$2" l n bad="" nr=""
+  l="$(chk "$f" dns)"
+  case "$l" in NOT_RUN*) echo "$l"; return ;; esac
+  nr="$(grep -E '^CHECK dns-[a-z-]+ NOT_RUN' "$f" | sed 's/^CHECK //' | paste -sd';' -)"
+  n="$(grep -c '^OPENS ' "$f" || true)"
+  bad="$(grep '^OPENS ' "$f" | awk -v k="$k" '{for (i = 3; i <= NF; i++) if ($i ~ "^" k "=" && $i != k "=none") print $2 ":" substr($i, length(k) + 2)}' | paste -sd' ' -)"
+  if [ -n "$bad" ]; then echo "FAIL DNS clients opened $k data files: $bad"
+  elif [ -n "$nr" ]; then echo "NOT_RUN $nr"
+  elif [ "$n" -lt 5 ]; then echo "NOT_RUN only $n of 5 DNS client runs traced"
+  else echo "PASS dig (udp, tcp, ANY+dnssec), host, nslookup against the stub: no $k data file opened ($n traced runs)"; fi
+}
+
+probe_check() {
+  local f="$OUT/$1.dbus.txt" l
+  l="$(grep -m1 '^CHECK dbus-probe ' "$f" 2>/dev/null || true)"
+  [ -n "$l" ] && echo "${l#CHECK dbus-probe }" || echo "NOT_RUN the probe produced no result"
+}
+
+dbus_check() {
+  local f="$OUT/$1.dbus.txt" s inner up
+  inner="$(chk "$f" dbus)"
+  up="$(grep -m1 '^STARTUP ' "$f" 2>/dev/null | cut -d' ' -f2- || true)"
+  # an observed bus is positive evidence even when the panel never finished starting
+  case "$inner" in FAIL*) echo "$inner (startup: ${up:-unknown})"; return ;; esac
+  s="$(grep -m1 '^CHECK dbus-start ' "$f" 2>/dev/null || true)"
+  [ -n "$s" ] && { echo "${s#CHECK dbus-start } [$inner]"; return; }
+  echo "$inner (${up:-startup unknown})"
+}
+
+P_XML="bind9-libs shared-mime-info libllvm15"
+# P14: the panel's Python 3.12 comes from the python:3.12-slim base under /usr/local, without a dpkg owner
+P14_PINNED="/usr/local/lib/python3.12/lib-dynload/_sqlite3.cpython-312-x86_64-linux-gnu.so"
+evaluate_rows() { # uses PANEL, WORKER, PANEL_OK, WORKER_OK, OUT
+  local pf wf id a
+if [ "$PANEL_OK" = 1 ]; then
+  pf="$OUT/panel.static.txt"
+  mapfile -t a < <(lib_rows panel libxml2 libxml2.so.2 "$P_XML")
+  row P11 panel "$(chk "$pf" named)" "${a[@]}" "$(dns_check panel xml)"
+  row P12–P13 panel "$(dbus_check panel)"
+  echo "INFO     panel   P12–P13 Chromium probe (does not change the row): $(probe_check panel)" | tee -a "$OUT/rows.txt"
+  mapfile -t a < <(lib_rows panel libsqlite3-0 libsqlite3.so.0 "libnss3" "$P14_PINNED")
+  row P14 panel "${a[@]}" "NOTE linkage only; \"no shipped component runs target-supplied SQL\" is a review item, not machine-checked"
+  mapfile -t a < <(lib_rows panel liblmdb0 liblmdb.so.0 "bind9-libs")
+  row P15–P17 panel "$(chk "$pf" named)" "${a[@]}" "$(chk "$pf" mdb)" "$(dns_check panel lmdb)"
+elif [ -n "$PANEL" ]; then for id in P11 P12–P13 P14 P15–P17; do row "$id" panel "NOT_RUN image $PANEL not present"; done
+else for id in P11 P12–P13 P14 P15–P17; do row "$id" panel "NOT_RUN not requested (no --panel)"; done; fi
+if [ "$WORKER_OK" = 1 ]; then
+  wf="$OUT/worker.static.txt"
+  mapfile -t a < <(lib_rows worker libxml2 libxml2.so.2 "bind9-libs")
+  row W3 worker "$(chk "$wf" named)" "${a[@]}" "$(dns_check worker xml)"
+  mapfile -t a < <(lib_rows worker libsqlite3-0 libsqlite3.so.0 "libpython3.11-stdlib")
+  row W4 worker "${a[@]}" "NOTE linkage only; \"no shipped component runs target-supplied SQL\" is a review item, not machine-checked"
+  mapfile -t a < <(lib_rows worker liblmdb0 liblmdb.so.0 "bind9-libs")
+  row W5–W7 worker "$(chk "$wf" named)" "${a[@]}" "$(chk "$wf" mdb)" "$(dns_check worker lmdb)"
+  echo "INFO     worker  D-Bus at default start (no register row): $(dbus_check worker)" | tee -a "$OUT/rows.txt"
+elif [ -n "$WORKER" ]; then for id in W3 W4 W5–W7; do row "$id" worker "NOT_RUN image $WORKER not present"; done
+else for id in W3 W4 W5–W7; do row "$id" worker "NOT_RUN not requested (no --worker)"; done; fi
+}
+
+
+final_rc() { # prints the exit code; summary on stderr
+  local id rc=0 np=0 nf=0 nn=0
+  for id in "${!R[@]}"; do
+    case "${R[$id]}" in PASS) np=$((np + 1)) ;; FAIL) nf=$((nf + 1)); rc=1 ;; *) nn=$((nn + 1)); [ "$rc" = 0 ] && rc=3 ;; esac
+  done
+  [ "${#R[@]}" -gt 0 ] || rc=3
+  echo "verify-register-rc: rows $np PASS, $nf FAIL, $nn NOT_RUN; evidence $OUT" >&2
+  echo "$rc"
+}
+
+[ "${VERIFY_REGISTER_RC_SOURCE_ONLY:-0}" = 1 ] && return 0
 
 PANEL="" WORKER="" OUT="" USE_STRACE=1 PG_IMAGE=postgres:16-alpine
 while [ $# -gt 0 ]; do
@@ -61,18 +196,27 @@ while [ $# -gt 0 ]; do
     --out) OUT="${2:-}"; shift 2 ;;
     --no-strace) USE_STRACE=0; shift ;;
     --pg-image) PG_IMAGE="${2:-}"; shift 2 ;;
-    -h|--help) sed -n '2,45p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d'; exit 0 ;;
     *) echo "verify-register-rc: unknown argument $1" >&2; exit 2 ;;
   esac
 done
 [ -n "$PANEL" ] || [ -n "$WORKER" ] || { echo "usage: $0 --panel <ref> --worker <ref> [--out <dir>] [--no-strace]" >&2; exit 2; }
+REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
+if [ -n "$OUT" ]; then
+  t="$(realpath -m -- "$OUT")"
+  case "$t/" in "$REPO_ROOT"/*) echo "verify-register-rc: --out $OUT resolves inside the repository ($REPO_ROOT): refused" >&2; exit 2 ;; esac
+  if [ -e "$t" ] || [ -L "$t" ]; then
+    { [ -d "$t" ] && [ -z "$(ls -A -- "$t")" ]; } || { echo "verify-register-rc: --out $OUT exists and is not an empty directory: refused" >&2; exit 2; }
+  fi
+  mkdir -p -- "$t"; OUT="$t"
+else
+  OUT="$(mktemp -d "${TMPDIR:-/tmp}/verify-register-rc.XXXXXX")"
+fi
 command -v docker >/dev/null || { echo "verify-register-rc: docker not found" >&2; exit 2; }
 command -v python3 >/dev/null || { echo "verify-register-rc: python3 not found" >&2; exit 2; }
-OUT="${OUT:-${TMPDIR:-/tmp}/verify-register-rc-$(date -u +%Y%m%dT%H%M%SZ)}"
-mkdir -p "$OUT"
-OUT="$(cd "$OUT" && pwd)"
-SCR="$OUT/scripts"
-rm -rf "$SCR"; mkdir -p "$SCR"
+# a fresh directory for the helpers; readable by the image's default user (the DNS run)
+SCR="$(mktemp -d "$OUT/scripts.XXXXXX")"
+chmod 0755 "$SCR"
 
 DNS_PORT=5300
 CONTAINERS=()
@@ -85,7 +229,7 @@ cat >"$SCR/inspect.py" <<'PY'
 """In-container helper: dpkg reverse dependencies, ELF linkage scan, strace open classification."""
 import os, re, stat, struct, sys
 
-def owners():
+def owners(errors):
     m = {}
     d = "/var/lib/dpkg/info"
     for f in os.listdir(d):
@@ -96,7 +240,7 @@ def owners():
                     for line in fh:
                         m.setdefault(line.rstrip("\n"), pkg)
             except OSError:
-                pass
+                errors.append(os.path.join(d, f))
     return m
 
 def rdeps(libpkg):
@@ -160,10 +304,11 @@ def elf_dyn(path):
         return (s(soname_off) if soname_off is not None else "", [s(o) for o in needed])
 
 def elfscan(targets):
-    own = owners()
+    errors = []
+    own = owners(errors)
     root_dev = os.stat("/").st_dev
     files = {}
-    for dp, dns, fns in os.walk("/"):
+    for dp, dns, fns in os.walk("/", onerror=lambda e: errors.append(getattr(e, "filename", None) or str(e))):
         try:
             if os.lstat(dp).st_dev != root_dev:
                 dns[:] = []; continue
@@ -175,7 +320,16 @@ def elfscan(targets):
             try:
                 st = os.lstat(p)
                 if not stat.S_ISREG(st.st_mode) or st.st_size < 64: continue
+            except FileNotFoundError:
+                continue
+            except OSError:
+                errors.append(p); continue
+            try:
                 r = elf_dyn(p)
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                errors.append(p); continue
             except (OSError, struct.error):
                 continue
             if r is not None:
@@ -201,6 +355,9 @@ def elfscan(targets):
         for p in sorted(linked - direct):
             print("LINK %s transitive %s %s" % (t, p, own.get(p, "-")))
         print("LINK-COUNT %s direct=%d transitive=%d" % (t, len(direct), len(linked - direct)))
+    for e in errors[:20]:
+        print("ELF-SCAN-ERROR %s" % e)
+    print("ELF-SCAN-DONE files=%d errors=%d" % (len(files), len(errors)))
 
 LIBEXT = re.compile(r"\.so(\.[0-9]+)*$")
 def opens(tool, log):
@@ -275,15 +432,20 @@ PY
 
 cat >"$SCR/static.sh" <<'SH'
 #!/bin/sh
-# in-container: linkage, named, *.mdb, DNS clients under strace. Runs as the image's default user.
-P=/mnt/v; PORT="$1"
+# in-container. "scan" (run as root): named, reverse dependencies, linkage, *.mdb. "dns" (run as the image's
+# default user): the DNS clients under strace against a local stub.
+P=/mnt/v; MODE="$1"; PORT="$2"
 PY="$(command -v python3)" || { echo "CHECK python3 NOT_RUN no python3 in the image"; exit 0; }
 echo "IMAGE-USER $(id)"
-if dpkg -s bind9 >/dev/null 2>&1; then echo "CHECK named FAIL named installed (bind9)"; else echo "CHECK named PASS named-absent"; fi
-"$PY" -I "$P/inspect.py" rdeps libxml2 liblmdb0 libglib2.0-0 libsqlite3-0
-"$PY" -I "$P/inspect.py" elfscan libxml2.so.2 liblmdb.so.0 libglib-2.0.so.0 libgio-2.0.so.0 libsqlite3.so.0
-m="$(find / -xdev \( -name '*.mdb' -o -name 'data.mdb' \) -type f 2>/dev/null | head -20 | tr '\n' ' ')"
-if [ -z "$m" ]; then echo "CHECK mdb PASS no *.mdb file"; else echo "CHECK mdb FAIL $m"; fi
+if [ "$MODE" = scan ]; then
+  if dpkg -s bind9 >/dev/null 2>&1; then echo "CHECK named FAIL named installed (bind9)"; else echo "CHECK named PASS named-absent"; fi
+  "$PY" -I "$P/inspect.py" rdeps libxml2 liblmdb0 libglib2.0-0 libsqlite3-0
+  "$PY" -I "$P/inspect.py" elfscan libxml2.so.2 liblmdb.so.0 libglib-2.0.so.0 libgio-2.0.so.0 libsqlite3.so.0
+  m="$(find / -xdev \( -name '*.mdb' -o -name 'data.mdb' \) -type f 2>/tmp/find.err | head -20 | tr '\n' ' ')"
+  if [ -s /tmp/find.err ]; then echo "CHECK mdb NOT_RUN find reported errors: $(head -c 300 /tmp/find.err | tr '\n' ' ')"
+  elif [ -z "$m" ]; then echo "CHECK mdb PASS no *.mdb file"; else echo "CHECK mdb FAIL $m"; fi
+  exit 0
+fi
 
 # DNS clients under strace against the local stub
 if [ ! -x "$P/strace/strace" ]; then echo "CHECK dns NOT_RUN no strace bundle"; exit 0; fi
@@ -393,18 +555,20 @@ else
 fi
 
 # ---------------------------------------------------------------- per image
-declare -A R=()
 check_image() { # role ref
   local role="$1" ref="$2" ev="$OUT/$1"
   if ! docker image inspect "$ref" >/dev/null 2>&1; then
     echo "IMAGE $role $ref: not present locally (this script does not pull)" | tee "$ev.static.txt" >&2; return 1
   fi
   { echo "ref $ref"; docker image inspect "$ref"; } >"$ev.image.txt"
-  docker run --rm --network none --pull never -v "$SCR:/mnt/v:ro" --entrypoint sh "$ref" /mnt/v/static.sh "$DNS_PORT" \
+  docker run --rm --network none --pull never --user 0 -v "$SCR:/mnt/v:ro" --entrypoint sh "$ref" /mnt/v/static.sh scan "$DNS_PORT" \
     >"$ev.static.txt" 2>&1 || echo "static run exit $?" >>"$ev.static.txt"
-  grep -E '^(LINK|COPY|ELF-FILES)' "$ev.static.txt" >"$ev.links.txt" || true
+  grep -E '^(LINK|COPY|ELF-)' "$ev.static.txt" >"$ev.links.txt" || true
+  docker run --rm --network none --pull never -v "$SCR:/mnt/v:ro" --entrypoint sh "$ref" /mnt/v/static.sh dns "$DNS_PORT" \
+    >"$ev.dns.txt" 2>&1 || echo "dns run exit $?" >>"$ev.dns.txt"
 
-  # default entrypoint and command, no mount; wait for the panel's :8787 listener (0x2253) or 60 s
+  # default entrypoint and command, no mount; poll every 2 s, up to 60 times (120 s), for the panel's :8787
+  # listener (0x2253); the worker counts as started once it has run for 10 s
   local c="verify-rc-$role-$$" net=(--network none) env=() pg="verify-rc-pg-$$" i
   CONTAINERS+=("$c")
   if [ "$role" = panel ]; then
@@ -451,105 +615,12 @@ check_image() { # role ref
   return 0
 }
 
-# subset check: every comma item of $1 within the space list $2
-outside() { local x out=""; IFS=, read -ra xs <<<"$1"; for x in "${xs[@]}"; do [ "$x" = none ] && continue; [[ " $2 " == *" $x "* ]] || out="$out $x"; done; echo "${out# }"; }
-
-row() { # id role desc checks...   (each check: "STATUS reason")
-  local id="$1" role="$2"; shift 2
-  local st=PASS reasons="" c
-  for c in "$@"; do
-    case "$c" in FAIL*) st=FAIL ;; NOT_RUN*) [ "$st" = PASS ] && st=NOT_RUN ;; esac
-    reasons="$reasons; $c"
-  done
-  # NOT_RUN wins over PASS, FAIL wins over both, but a NOT_RUN is kept visible in the reasons
-  printf '%-8s %-7s %s:%s\n' "$id" "$st" "$role" "${reasons#;}" | tee -a "$OUT/rows.txt"
-  R[$id]=$st
-}
-
-chk() { # file check-name -> "STATUS detail" of the first CHECK line, "NOT_RUN missing" otherwise
-  local l; l="$(grep -m1 "^CHECK $2 " "$1" 2>/dev/null || true)"
-  [ -n "$l" ] && echo "${l#CHECK "$2" }" || echo "NOT_RUN $2 check produced no result"
-}
-
-lib_rows() { # role libpkg soname allowed-set [pinned unowned linker paths, space-separated]
-  local role="$1" lib="$2" so="$3" allowed="$4" pinned="${5:-}" f="$OUT/$1.static.txt" rd own bad unowned x ok=""
-  rd="$(awk -v l="$lib" '$1 == "RDEPS" && $2 == l {print $3}' "$f")"
-  [ -n "$rd" ] || { echo "NOT_RUN reverse dependencies of $lib not read"; return; }
-  bad="$(outside "$rd" "$allowed")"
-  if [ -n "$bad" ]; then echo "FAIL reverse dependencies of $lib outside the register set: $bad"; else echo "PASS reverse dependencies of $lib: $rd"; fi
-  own="$(awk -v s="$so" '$1 == "LINK" && $2 == s && $3 == "direct" {print $5}' "$f" | sort -u | paste -sd, -)"
-  bad="$(outside "${own:-none}" "$allowed $lib ${lib}-utils -")"
-  if [ -n "$bad" ]; then echo "FAIL direct linkers of $so owned by packages outside the register set: $bad"
-    return
-  fi
-  # a linker without a dpkg owner passes only when its exact path is pinned for this row
-  unowned="$(awk -v s="$so" '$1 == "LINK" && $2 == s && $3 == "direct" && $5 == "-" {print $4}' "$f")"
-  bad=""
-  for x in $unowned; do if [[ " $pinned " == *" $x "* ]]; then ok="$ok $x"; else bad="$bad $x"; fi; done
-  if [ -n "$bad" ]; then echo "FAIL direct linkers of $so not owned by any package and not pinned for this row:$(echo "$bad" | tr ' ' '\n' | head -6 | paste -sd' ' -)"
-  else echo "PASS direct linkers of $so owned by: ${own:-none}${ok:+; pinned unowned:$ok} ($(grep -m1 "^LINK-COUNT $so " "$f" | cut -d' ' -f3-))"; fi
-}
-
-dns_check() { # role kind(xml|lmdb)
-  local f="$OUT/$1.static.txt" k="$2" l n bad="" nr=""
-  l="$(chk "$f" dns)"
-  case "$l" in NOT_RUN*) echo "$l"; return ;; esac
-  nr="$(grep -E '^CHECK dns-[a-z-]+ NOT_RUN' "$f" | sed 's/^CHECK //' | paste -sd';' -)"
-  n="$(grep -c '^OPENS ' "$f" || true)"
-  bad="$(grep '^OPENS ' "$f" | awk -v k="$k" '{for (i = 3; i <= NF; i++) if ($i ~ "^" k "=" && $i != k "=none") print $2 ":" substr($i, length(k) + 2)}' | paste -sd' ' -)"
-  if [ -n "$bad" ]; then echo "FAIL DNS clients opened $k data files: $bad"
-  elif [ -n "$nr" ]; then echo "NOT_RUN $nr"
-  elif [ "$n" -lt 5 ]; then echo "NOT_RUN only $n of 5 DNS client runs traced"
-  else echo "PASS dig (udp, tcp, ANY+dnssec), host, nslookup against the stub: no $k data file opened ($n traced runs)"; fi
-}
-
-probe_check() {
-  local f="$OUT/$1.dbus.txt" l
-  l="$(grep -m1 '^CHECK dbus-probe ' "$f" 2>/dev/null || true)"
-  [ -n "$l" ] && echo "${l#CHECK dbus-probe }" || echo "NOT_RUN the probe produced no result"
-}
-
-dbus_check() {
-  local f="$OUT/$1.dbus.txt" s
-  s="$(grep -m1 '^CHECK dbus-start ' "$f" 2>/dev/null || true)"
-  [ -n "$s" ] && { echo "${s#CHECK dbus-start } [$(chk "$f" dbus)]"; return; }
-  echo "$(chk "$f" dbus) ($(grep -m1 '^STARTUP ' "$f" | cut -d' ' -f2-))"
-}
-
 echo "verify-register-rc: evidence in $OUT" >&2
 : >"$OUT/rows.txt"
 PANEL_OK=0 WORKER_OK=0
 [ -n "$PANEL" ] && check_image panel "$PANEL" && PANEL_OK=1
 [ -n "$WORKER" ] && check_image worker "$WORKER" && WORKER_OK=1
 
-P_XML="bind9-libs shared-mime-info libllvm15"
-# P14: the panel's Python 3.12 comes from the python:3.12-slim base under /usr/local, without a dpkg owner
-P14_PINNED="/usr/local/lib/python3.12/lib-dynload/_sqlite3.cpython-312-x86_64-linux-gnu.so"
-if [ "$PANEL_OK" = 1 ]; then
-  pf="$OUT/panel.static.txt"
-  mapfile -t a < <(lib_rows panel libxml2 libxml2.so.2 "$P_XML")
-  row P11 panel "$(chk "$pf" named)" "${a[@]}" "$(dns_check panel xml)"
-  row P12–P13 panel "$(dbus_check panel)"
-  echo "INFO     panel   P12–P13 Chromium probe (does not change the row): $(probe_check panel)" | tee -a "$OUT/rows.txt"
-  mapfile -t a < <(lib_rows panel libsqlite3-0 libsqlite3.so.0 "libnss3" "$P14_PINNED")
-  row P14 panel "${a[@]}" "NOTE linkage only; \"no shipped component runs target-supplied SQL\" is a review item, not machine-checked"
-  mapfile -t a < <(lib_rows panel liblmdb0 liblmdb.so.0 "bind9-libs")
-  row P15–P17 panel "$(chk "$pf" named)" "${a[@]}" "$(chk "$pf" mdb)" "$(dns_check panel lmdb)"
-elif [ -n "$PANEL" ]; then for id in P11 P12–P13 P14 P15–P17; do row "$id" panel "NOT_RUN image $PANEL not present"; done; fi
-if [ "$WORKER_OK" = 1 ]; then
-  wf="$OUT/worker.static.txt"
-  mapfile -t a < <(lib_rows worker libxml2 libxml2.so.2 "bind9-libs")
-  row W3 worker "$(chk "$wf" named)" "${a[@]}" "$(dns_check worker xml)"
-  mapfile -t a < <(lib_rows worker libsqlite3-0 libsqlite3.so.0 "libpython3.11-stdlib")
-  row W4 worker "${a[@]}" "NOTE linkage only; \"no shipped component runs target-supplied SQL\" is a review item, not machine-checked"
-  mapfile -t a < <(lib_rows worker liblmdb0 liblmdb.so.0 "bind9-libs")
-  row W5–W7 worker "$(chk "$wf" named)" "${a[@]}" "$(chk "$wf" mdb)" "$(dns_check worker lmdb)"
-  echo "INFO     worker  D-Bus at default start (no register row): $(dbus_check worker)" | tee -a "$OUT/rows.txt"
-elif [ -n "$WORKER" ]; then for id in W3 W4 W5–W7; do row "$id" worker "NOT_RUN image $WORKER not present"; done; fi
-
-rc=0
-for id in "${!R[@]}"; do case "${R[$id]}" in FAIL) rc=1 ;; NOT_RUN) [ "$rc" = 0 ] && rc=3 ;; esac; done
-np=0 nf=0 nn=0
-for id in "${!R[@]}"; do case "${R[$id]}" in PASS) np=$((np + 1)) ;; FAIL) nf=$((nf + 1)) ;; *) nn=$((nn + 1)) ;; esac; done
-echo "verify-register-rc: rows $np PASS, $nf FAIL, $nn NOT_RUN; evidence $OUT" >&2
+evaluate_rows
+rc="$(final_rc)"
 exit "$rc"
