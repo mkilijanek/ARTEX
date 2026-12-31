@@ -593,6 +593,43 @@ exposure back; change it to `-proxy 127.0.0.1:8788`.
 
 ### Reverse proxy deployment (HTTPS / only exposing 443)
 
+**Optional, and owned by whoever runs the proxy.** ARTEX needs no reverse proxy: the web UI is published on
+`127.0.0.1` by default and an SSH tunnel (`ssh -L 8787:127.0.0.1:8787 user@host`) covers remote access. If you
+terminate TLS in front of ARTEX, that proxy is yours to choose, version and patch.
+
+**No NGINX ships with ARTEX.** NGINX appears in this repository only as documentation: the example block below and the
+checklist that follows it. There is no NGINX image, no NGINX service in `docker-compose.yml` or in
+[example-deployment/](example-deployment/README.md), no reverse-proxy configuration file and no pinned NGINX version.
+(The `scripts/poc/php2shell/lab/` research fixture writes its own nginx configuration for a manual PHP lab; it is not a
+reverse proxy for ARTEX, is not part of the ARTEX image and is tracked separately in #984.) The default deployment serves plain HTTP on loopback, and the server and its traffic recording proxy are Go
+implementations (`net/http`), which are not NGINX and are not covered by NGINX advisories. Whether a proxy sits in
+front, which product and version it is and how it is patched are the operator's decisions and the operator's update
+duty, outside this project's releases.
+
+**Use a vendor-fixed release, and check the version you run.** For CVE-2026-123007 and CVE-2026-123633 the fix is in
+the NGINX release, or the distribution package, that your vendor ships; there is nothing for ARTEX to patch. Read the
+vendor advisories for the branches and backports that carry the fixes and run one of those. This page names no fixed
+version on purpose: the fixed branches are the vendor's statement and change over time.
+
+- **F5:** <https://my.f5.com/manage/s/article/K000163928>, and the CVE-specific notices linked from it;
+- **your distribution**, if you run its package: Debian/Ubuntu, Alpine and RHEL/Fedora/SUSE publish their own advisory
+  and package version, and a distribution often backports the fix into an older `nginx -v` version.
+
+Check what is actually installed, on the host or in the container that terminates TLS:
+
+```bash
+nginx -v                          # version of the NGINX binary that will be used
+nginx -V                          # the same, with build flags and configured modules
+dpkg -l nginx                     # Debian/Ubuntu package: installed version (dpkg -s nginx for detail)
+rpm -q nginx                      # RHEL/Fedora/SUSE package: installed version (rpm -qi nginx for detail)
+docker exec <container> nginx -v  # inside a proxy container, if the proxy runs in Docker
+```
+
+Compare that with the vendor advisory (for a distribution package the `dpkg`/`rpm` version is the one to compare, not
+only the `nginx -v` number) and upgrade the package, not ARTEX. An unpatched proxy in front of ARTEX is an
+operator-owned exposure: it terminates TLS, so it sees credentials, bearer tokens and session cookies, and a
+compromised proxy defeats ARTEX's own authentication.
+
 The frontend and API/SSE are served by the same backend port (default `:8787`), and the realtime activity stream uses the **same-origin** address by default, so **there is no need to configure `NEXT_PUBLIC_SSE_BASE`**: just expose 443 publicly and keep 8787 on the internal network.
 
 SSE is a long-lived connection with continuous pushes, so the reverse proxy **must disable buffering**, otherwise the browser connects but never receives events (the activity stream spins forever). Nginx example:
@@ -617,6 +654,27 @@ server {
     }
 }
 ```
+
+**What the example has to keep.** Dropping any of these breaks the deployment; `server/readme_reverse_proxy_doc_test.go` in this
+repository checks the block above against them, statically and offline (`go test ./server -run TestReadmeNginxExample`):
+
+- **TLS on the public listener** (`listen 443 ssl`, with `ssl_certificate` and `ssl_certificate_key`): do not bind a
+  wildcard address over plain HTTP. A plain-HTTP listener is acceptable only on loopback, for a local test.
+- **A loopback or private backend** (`proxy_pass http://127.0.0.1:8787`, or the private address ARTEX has on an
+  internal Docker network), never a public one; the backend port stays on loopback where the proxy runs on the same
+  host (the [`lan` override](example-deployment/README.md) publishes it over plain HTTP for a trusted network only,
+  with its warning).
+- **SSE left unbuffered:** `proxy_buffering off` for the path that carries `/api/**` (the activity stream and other
+  long-running calls), a long `proxy_read_timeout`, `proxy_http_version 1.1` and an empty `Connection` header, so the
+  connection stays upgrade-capable. SSE needs that, and so does a WebSocket-speaking client put in front of the app.
+- **Authentication stays ARTEX's own:** the proxy must not be the only authentication for the UI, and any
+  authentication it adds has to cover `/api/**` and the SSE stream as well, or it breaks both. The proxy sees the
+  bearer token and the `artex_device` cookie, so its access log is as sensitive as ARTEX's own: do not log request
+  bodies or `Authorization` headers.
+- **The trusted-proxy boundary is ARTEX's, not the proxy's:** ARTEX never reads `X-Forwarded-For`, `X-Real-IP` or
+  `Forwarded`. The login throttle counts the address of the connection, so every client behind the proxy is one
+  source (next section); adding a forwarded header does not give per-client throttling, and expecting that is
+  unsupported. Behind a TLS-terminating proxy the `artex_device` cookie is not marked `Secure` (next section).
 
 > Only when SSE needs a different origin from the page (e.g. a dedicated subdomain) should you set `NEXT_PUBLIC_SSE_BASE` **at build time** (this variable is baked into the static bundle during `next build`; setting it at container runtime has no effect).
 

@@ -92,7 +92,9 @@ later command (`pull`, `logs`, `exec`, `down`).
   `degraded`. Skills are snapshotted at start: restart after host edits.
 - **lan**: publishes `8787` on `0.0.0.0` (or `ARTEX_BIND_ADDR` if you set it), over plain HTTP.
   Use only on a trusted network or put a TLS reverse proxy in front
-  ([../README.md](../README.md#reverse-proxy-deployment-https--only-exposing-443)). The traffic
+  ([../README.md](../README.md#reverse-proxy-deployment-https--only-exposing-443)). That proxy is
+  optional and yours: this deployment ships no NGINX service, image or configuration file
+  ([TLS reverse proxy](#tls-reverse-proxy-optional-operator-owned)). The traffic
   recording proxy (`8788`) is not published in any profile; it listens on the container's loopback only
   ([../README.md](../README.md#traffic-recording-proxy)).
 - **resources**: example limits (artex 2 CPUs / 4 GiB, postgres 1 CPU / 1 GiB). Tune them.
@@ -106,6 +108,30 @@ Validate any combination without starting anything:
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.lan.yml config
 ```
+
+## TLS reverse proxy (optional, operator-owned)
+
+Nothing in this directory terminates TLS. The stack publishes the UI on `127.0.0.1:8787` by default and serves plain
+HTTP; if clients reach it from another machine, you either put a TLS reverse proxy in front of it or keep the loopback
+binding and use an SSH tunnel. That proxy is not part of this deployment:
+
+- **No artifact here.** There is no NGINX service in any file of this directory, no NGINX image in `example.env`, and
+  no reverse-proxy configuration file in this deployment or elsewhere in the repository (the manual
+  `scripts/poc/php2shell/lab/` research fixture has its own nginx configuration, is not a proxy for ARTEX and is not
+  shipped; see #984). The only NGINX artifact is the
+  example block in [../README.md](../README.md#reverse-proxy-deployment-https--only-exposing-443), which you copy and
+  own.
+- **The version is yours to verify and patch.** For CVE-2026-123007 and CVE-2026-123633 the fix is in the release, or
+  the distribution package, that your NGINX vendor ships; there is nothing for ARTEX to patch. Check the vendor
+  advisory for the fixed branches and backports, and check what you actually run:
+  `nginx -v` (binary), `dpkg -l nginx` (Debian/Ubuntu package) or `rpm -q nginx` (RHEL/Fedora/SUSE package), and
+  `docker exec <container> nginx -v` for a proxy container. F5: <https://my.f5.com/manage/s/article/K000163928> and the
+  CVE-specific notices linked from it; your distribution publishes its own advisory and package version. No fixed
+  version is named here: the fixed branches are the vendor's statement and change over time.
+- **Keep what makes it work.** TLS on the public listener, `proxy_pass` to the loopback or private address of this
+  stack, `proxy_buffering off` with a long `proxy_read_timeout` for `/api/**` (the SSE activity stream), and ARTEX's own
+  authentication as the real gate. ARTEX never reads `X-Forwarded-For`, so every client behind the proxy shares one
+  login-throttle source. The full checklist and the example are in the README section linked above.
 
 ## Signal notifications (optional)
 
