@@ -211,6 +211,9 @@ type Traffic struct {
 	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
 	// An https:// proxy is reached through the verifying relay (upstream_relay.go).
 	upstream atomic.Pointer[url.URL]
+	// upstreamBlocked is set while a configured global proxy could not be
+	// applied; every request then fails instead of going direct (upstream_guard.go).
+	upstreamBlocked atomic.Bool
 	// The private loopback relay to an https:// upstream proxy, started on first use.
 	relayOnce sync.Once
 	relay     *Forwarder
@@ -281,7 +284,7 @@ func Open(dir, addr string) (*Traffic, error) {
 	// SslInsecure above is the target-side policy only: go-mitmproxy would apply
 	// it to an https:// upstream proxy too, so such a proxy is reached through a
 	// relay that verifies it (recorderUpstream, upstream_relay.go; #868).
-	p.SetUpstreamProxy(t.recorderUpstream)
+	p.SetUpstreamProxy(t.guardedUpstream)
 	// MITM every CONNECT, except a host:port inside a bounded passthrough
 	// window or an explicitly marked host: those are tunneled unrecorded, and
 	// each such connection is logged and counted (passthrough.go).
@@ -376,17 +379,25 @@ func (t *Traffic) ProxyAddr() string {
 // (http/https/socks5, optional user:pass in the URL). An empty raw string clears
 // it, restoring direct dialing. The change is atomic and takes effect on the next
 // connection — no restart, no proxy rebuild. go-mitmproxy dials all three schemes
-// itself, so socks5 works uniformly here regardless of the target tool.
+// itself, so socks5 works uniformly here regardless of the target tool. An
+// invalid value is refused, and the recorder then refuses every request (no
+// direct fallback) until a valid or an empty value is set (GHSA-mrm4).
 func (t *Traffic) SetUpstreamProxy(raw string) error {
 	if strings.TrimSpace(raw) == "" {
 		t.upstream.Store(nil)
+		t.upstreamBlocked.Store(false)
 		return nil
 	}
 	u, err := ValidateProxyURL(raw)
 	if err != nil {
+		// Fail closed (GHSA-mrm4): a proxy that is configured but unusable must
+		// not leave the recorder dialing directly, nor keep an older proxy.
+		t.upstream.Store(nil)
+		t.upstreamBlocked.Store(true)
 		return err
 	}
 	t.upstream.Store(u)
+	t.upstreamBlocked.Store(false)
 	return nil
 }
 

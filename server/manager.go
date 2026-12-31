@@ -426,6 +426,15 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 		log.Printf("[detect] recovered stopped=%d queued=%d", stopped, queued)
 	}
 	m := &Manager{interruptedRetests: interrupted, dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg), toolRAG: newToolRAGWriter(pg.InsertToolRAGObservation), egressAddr: traffic.DefaultEgressAddr}
+	// Global egress proxy (default: direct), read before the recorder starts so
+	// it never serves a request without it; a failed read stops startup rather
+	// than letting traffic leave directly (GHSA-mrm4-399q-c43x).
+	gp, err := loadGlobalProxy(pg.GetSetting)
+	if err != nil {
+		pg.Close()
+		return nil, err
+	}
+	m.globalProxy = gp
 	if proxyAddr != "" {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
 		if err != nil {
@@ -455,6 +464,7 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 				log.Printf("[traffic] the CA certificate could not be published for tools: %v", err)
 			}
 			m.traffic = tr
+			applyRecorderUpstream(tr, gp)
 			go func() {
 				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
 				if err := tr.Start(); err != nil {
@@ -488,22 +498,37 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 	if v, ok, _ := pg.GetSetting(settingWebSearchProxy); ok {
 		m.webSearchProxy = v
 	}
-	// Global egress proxy (default: direct). When capture is on, feed it to the
-	// MITM as its upstream so recorded traffic exits through it; when capture is
-	// off, ProxyAddr hands it to agents directly (bash env / WebFetch).
-	if v, ok, _ := pg.GetSetting(settingGlobalProxy); ok {
-		m.globalProxy = strings.TrimSpace(v)
-	}
-	if m.traffic != nil {
-		if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
-			log.Printf("[proxy] global proxy %q invalid, ignored: %v", m.globalProxy, err)
-		}
-	}
 	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
 	// Reconcile the seeded browser MCP with the persisted capture state, so a
 	// restart with capture already on keeps Playwright routed through the proxy.
 	m.syncBrowserMCPProxy()
 	return m, nil
+}
+
+// loadGlobalProxy reads the saved global egress proxy ("" = direct). When
+// capture is on it is the recorder's upstream, so recorded traffic exits
+// through it; when capture is off, ProxyAddr hands it to agents directly. A
+// read error is returned: whether a proxy is configured is then unknown, and
+// assuming none would send traffic out directly.
+func loadGlobalProxy(get func(string) (string, bool, error)) (string, error) {
+	v, ok, err := get(settingGlobalProxy)
+	if err != nil {
+		return "", fmt.Errorf("read the global egress proxy setting: %w", err)
+	}
+	if !ok {
+		return "", nil
+	}
+	return strings.TrimSpace(v), nil
+}
+
+// applyRecorderUpstream gives the recorder its upstream before it starts. An
+// invalid saved proxy leaves the recorder refusing requests (fail closed, see
+// traffic.SetUpstreamProxy) until a valid one is saved. The value is not
+// logged: it may carry the proxy's credentials.
+func applyRecorderUpstream(tr *traffic.Traffic, globalProxy string) {
+	if err := tr.SetUpstreamProxy(globalProxy); err != nil {
+		log.Printf("[proxy] the saved global egress proxy is invalid; the recording proxy refuses every request until a valid one is saved in Settings")
+	}
 }
 
 // TrafficEnabled reports whether traffic capture is on (default off). When off,
