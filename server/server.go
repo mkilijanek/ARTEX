@@ -500,14 +500,24 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 			}
 		}
 	}
-	newID, err := s.m.pg.SaveProfile(&db.LLMProfile{
+	prof := &db.LLMProfile{
 		ID: id, Name: "default", Format: format, Model: cfg.Model, BaseURL: cfg.BaseURL, Proxy: cfg.Proxy,
 		APIKey: cfg.APIKey, RatePerSecond: cfg.RatePerSecond, RatePerMinute: cfg.RatePerMinute,
 		ContextWindowK: cfg.ContextWindowK, ThinkingType: cfg.ThinkingType, ReasoningEffort: cfg.ReasoningEffort, IsDefault: true,
 		Priority: priority, PoolExclude: poolExclude, Streaming: streaming,
 		MaxTokens: maxTokens, MaxTokensField: maxTokensField, SessionHeaderKey: sessionHeaderKey, UserAgent: userAgent, EndpointMode: cfg.EndpointMode,
 		Retry: retry,
-	})
+	}
+	// An empty key keeps the stored one only for the same endpoint; another endpoint clears it
+	// (keyless Ollama reaches here without a key; GHSA-vcmh).
+	if id != 0 && prof.APIKey == "" {
+		prev, err := s.m.pg.ProfileByID(id)
+		if err != nil {
+			return err
+		}
+		bindStoredLLMKey(prof, prev)
+	}
+	newID, err := s.m.pg.SaveProfile(prof)
 	if err != nil {
 		return err
 	}

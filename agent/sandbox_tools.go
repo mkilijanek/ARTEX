@@ -233,13 +233,17 @@ func (t *isolatedFileTool) Call(ctx context.Context, input json.RawMessage, tc *
 	// A task's workspace is written by its worker container. In required mode the file tools may
 	// only touch it confined to that directory, which needs the helper; without isolation they would
 	// run in this process, as the server user, and follow whatever link the worker planted.
+	// EnvFileToolsUnconfined only drops the Landlock confinement of the tool-user helper; it never
+	// lets the tools run in this process on a task directory (GHSA-378j-3gmc-33xr).
 	confine := ""
 	if SandboxRequired() {
-		if info, ok := SandboxRunInfoFromContext(ctx); ok && info.TaskDir != "" && os.Getenv(EnvFileToolsUnconfined) != "1" {
+		if info, ok := SandboxRunInfoFromContext(ctx); ok && info.TaskDir != "" {
 			if !iso.On() {
 				return actool.Errorf("Error: file tools are unavailable in ARTEX_SANDBOX=required mode without tool isolation (they would run as the server user on a directory the worker writes)"), nil
 			}
-			confine = filepath.Clean(info.TaskDir)
+			if os.Getenv(EnvFileToolsUnconfined) != "1" {
+				confine = filepath.Clean(info.TaskDir)
+			}
 		}
 	}
 	if !iso.On() {
