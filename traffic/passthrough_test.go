@@ -259,3 +259,21 @@ func TestPassthroughConcurrent(t *testing.T) {
 		}
 	}
 }
+
+// TestPassthroughDisabled: maxPassthroughArms=0 is the "no automatic
+// passthrough" option (upstream's): no window ever opens, each failure is
+// counted as refused.
+func TestPassthroughDisabled(t *testing.T) {
+	fakeClock(t)
+	prev := maxPassthroughArms
+	maxPassthroughArms = 0
+	t.Cleanup(func() { maxPassthroughArms = prev })
+	tr := &Traffic{}
+	tr.maybePassthrough(flowFor("https://t.test/"), errH2)
+	if tr.tunnelUnrecorded("t.test:443") {
+		t.Fatal("a window opened with automatic passthrough disabled")
+	}
+	if st := tr.passthroughStatus(); st.ArmedTotal != 0 || st.RefusedTotal != 1 || len(st.Active) != 0 {
+		t.Fatalf("status = %+v", st)
+	}
+}

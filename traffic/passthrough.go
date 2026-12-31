@@ -36,7 +36,10 @@ import (
 // passthroughTTL is how long one passthrough window lasts.
 var passthroughTTL = time.Minute
 
-// maxPassthroughArms is the number of windows one host:port may get per process.
+// maxPassthroughArms is the number of windows one host:port may get per
+// process. 0 disables automatic passthrough altogether (upstream's choice):
+// every target then stays intercepted and recorded, and a request that breaks
+// interception fails with 502 instead of reaching the target unrecorded.
 var maxPassthroughArms = 3
 
 // maxPassthroughTargets bounds the number of host:port entries kept for the
@@ -155,14 +158,18 @@ func (t *Traffic) maybePassthrough(f *mproxy.Flow, err error) {
 	if e != nil && now.Before(e.until) {
 		return // already open
 	}
+	arms := 0
+	if e != nil {
+		arms = e.arms
+	}
+	if arms >= maxPassthroughArms {
+		p.refused++
+		log.Printf("[traffic] evidence integrity: MITM with %s failed (%s); no passthrough window left (%d per target), so it stays intercepted and recorded (requests that break fail)", key, reason, maxPassthroughArms)
+		return
+	}
 	if e == nil && len(p.entries) >= maxPassthroughTargets {
 		p.refused++
 		log.Printf("[traffic] evidence integrity: MITM with %s failed (%s); passthrough table full, the target stays intercepted and recorded", key, reason)
-		return
-	}
-	if e != nil && e.arms >= maxPassthroughArms {
-		p.refused++
-		log.Printf("[traffic] evidence integrity: MITM with %s failed (%s) again; it used its %d passthrough windows, so it stays intercepted and recorded (requests that break fail)", key, reason, maxPassthroughArms)
 		return
 	}
 	if p.entries == nil {
