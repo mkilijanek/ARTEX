@@ -257,7 +257,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			"plan_heartbeat_seconds": map[string]any{"type": "integer", "description": "optional: planner heartbeat interval (seconds). When this much time has passed since the last planning round ended/the task started with no trigger in between → run one planning round (deadlock backstop + wakes the planner to supervise in-flight workers). Empty or 0 = default 600 (10min);"},
 			"seed_first_intent":      map[string]any{"type": "boolean", "description": "optional: enable for simple tasks to issue one seed intent at creation (content = description + goal) so a worker can start testing right away without waiting for the first planner round; default false (the standard plan-then-execute flow)."},
 		}, "description", "goal"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				Description          string          `json:"description"`
 				Goal                 string          `json:"goal"`
@@ -289,11 +289,24 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				if err != nil || id <= 0 || seenSources[id] {
 					return actool.Errorf("invalid or duplicate source task id"), nil
 				}
-				if _, ok := s.m.Task(strconv.FormatInt(id, 10)); !ok {
+				src, _ := s.m.Task(strconv.FormatInt(id, 10))
+				// The subtask would read the source: a run acting for a task passes only tasks it may read (GHSA-g669).
+				if err := s.delegateTaskAccess(ctx, raw, src, false); err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				if src == nil {
 					return actool.Errorf(fmt.Sprintf("source task #%d not found", id)), nil
 				}
 				seenSources[id] = true
 				sourceIDs = append(sourceIDs, id)
+			}
+			if a.ParentRef != "" {
+				parent, _ := s.m.Task(a.ParentRef)
+				if _, scoped := delegateCallerTasks(ctx); scoped {
+					if err := s.delegateTaskAccess(ctx, a.ParentRef, parent, false); err != nil {
+						return actool.Errorf(err.Error()), nil
+					}
+				}
 			}
 			// LLM profile resolution: explicit id > inherit parent's pin > active(nil).
 			var pin *int64
@@ -337,13 +350,16 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 func (s *Server) toolPauseTask() actool.CoreTool {
 	return wrTool("pause_task", "Pause the given task (stops its planner/worker loops).",
 		objSchema(map[string]any{"task_id": strParam("the id of the task to pause")}, "task_id"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				TaskID string `json:"task_id"`
 			}
 			_ = json.Unmarshal(in, &a)
-			t, ok := s.m.Task(a.TaskID)
-			if !ok {
+			t, _ := s.m.Task(a.TaskID)
+			if err := s.delegateTaskAccess(ctx, a.TaskID, t, true); err != nil { // GHSA-g669
+				return actool.Errorf(err.Error()), nil
+			}
+			if t == nil {
 				return actool.Errorf("task not found: " + a.TaskID), nil
 			}
 			if _, err := s.applyTaskControlWithCause(t, "pause", agent.AbortPausedByOrchestrator); err != nil {

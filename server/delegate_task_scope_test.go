@@ -577,3 +577,79 @@ func TestTriggerScopeBackfillForOlderConversations(t *testing.T) {
 		t.Fatalf("second backfill: %d %v", n, err)
 	}
 }
+
+// Every tool the reporter and the orchestrator (auto) are given that addresses a task or a finding by
+// id is enumerated from their real tool sets and must refuse a foreign target to a run acting for
+// another task. A new task-addressed tool without a case here fails the test.
+func TestTaskAddressedToolsOfReporterAndAutoAreGuarded(t *testing.T) {
+	s, f, _ := trafficEvidenceServer(t)
+	pg := s.m.pg
+	if err := pg.SetBool(settingAgentTrafficBinding, true); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pg.SetBool(settingAgentTrafficBinding, false) })
+	finding, err := pg.GetFinding(f.FindingID)
+	if err != nil || finding == nil || finding.TaskID == nil {
+		t.Fatal(finding, err)
+	}
+	foreign := strconv.FormatInt(*finding.TaskID, 10)
+	_, mine := delegateScopeTask(t, s, "scope mine")
+	ctx := withTriggerTaskScope(context.Background(), []int64{mine})
+	inputs := map[string]map[string]any{
+		"get_task_graph":            {"task_id": foreign},
+		"list_task_findings":        {"task_id": foreign},
+		"get_task_node_detail":      {"task_id": foreign, "id": f.NodeID},
+		"get_task_worker_trace":     {"task_id": foreign, "intent_id": 1},
+		"list_task_worker_traces":   {"task_id": foreign},
+		"search_task_worker_traces": {"task_id": foreign, "q": "x"},
+		"add_task_hint":             {"task_id": foreign, "text": "x"},
+		"pause_task":                {"task_id": foreign},
+		"spawn_task":                {"description": "d", "goal": "g", "source_task_ids": []string{foreign}},
+		"spawn_task/parent_ref":     {"description": "d", "goal": "g", "parent_ref": foreign},
+		"get_finding_traffic":       {"finding_id": f.FindingID},
+		"bind_finding_traffic":      {"finding_id": f.FindingID, "traffic_refs": []map[string]any{{"traffic_id": "none", "role": "proof"}}},
+		"update_finding_report":     {"finding_id": f.NodeID, "report": "FOREIGN"},
+	}
+	addressing := []string{"task_id", "finding_id", "source_task_ids", "parent_ref", "task_ids", "finding_ids"}
+	checked := 0
+	for _, key := range []string{"reporter", "auto"} {
+		tools, _, cleanup := agent.AugmentTools(context.Background(), key, nil)
+		for _, tool := range tools {
+			raw, _ := json.Marshal(tool.InputSchema())
+			var schema struct {
+				Properties map[string]json.RawMessage `json:"properties"`
+			}
+			_ = json.Unmarshal(raw, &schema)
+			for _, p := range addressing {
+				if _, ok := schema.Properties[p]; !ok {
+					continue
+				}
+				name := tool.Name()
+				if p == "parent_ref" {
+					name += "/parent_ref"
+				}
+				in, ok := inputs[name]
+				if !ok {
+					t.Errorf("%s: %s addresses a task or finding (%s) but has no guard case", key, tool.Name(), p)
+					continue
+				}
+				out, isErr := delegateScopeCall(t, ctx, tool, in)
+				if !isErr || !(strings.Contains(out, "cannot access task") || strings.Contains(out, "cannot read this finding") || strings.Contains(out, "cannot update finding")) {
+					t.Errorf("%s: %s with a foreign %s: error=%v out=%s", key, tool.Name(), p, isErr, out)
+				}
+				checked++
+			}
+		}
+		cleanup()
+	}
+	if checked < 20 {
+		t.Fatalf("only %d tool cases checked; the enumeration found too few tools", checked)
+	}
+	var tasks int
+	if err := pg.QueryRow(`SELECT count(*) FROM tasks WHERE description='d' AND deleted_at IS NULL`).Scan(&tasks); err != nil || tasks != 0 {
+		t.Fatalf("a refused spawn_task created %d tasks (%v)", tasks, err)
+	}
+	if got, _ := pg.GetFinding(f.FindingID); got == nil || strings.Contains(got.Report, "FOREIGN") {
+		t.Fatal("a refused report write landed")
+	}
+}
