@@ -292,8 +292,9 @@ daemon. Check the daemon before every install and upgrade, as described in "Inst
 Docker daemon".
 
 Backups hold secrets (the dump has every user's data, `data/` the evidence and transcripts): keep them private.
-`umask 077` makes the files mode 0600; run the backup in a root shell with that umask (`sudo` does not always keep
-the caller's umask). The files and `backups/` then belong to root. By hand:
+`scripts/backup.sh` writes the dump and the data archive with mode 0600 and makes its output directory 0700,
+whatever the caller's umask (an existing directory is narrowed too); `umask 077` in the line above also covers
+`backup.log`. The files and `backups/` then belong to root. By hand:
 
 ```bash
 sudo sh -c 'umask 077; scripts/backup.sh --with-data --stop-services'   # root: container-written files in data/ are not readable otherwise

@@ -209,7 +209,10 @@ jobs:
       # shellcheck is preinstalled on the ubuntu runners. -S warning: the scripts
       # currently have only info-level notes (intentional A && B || C chains in
       # update.sh, an unquoted glob in backup.sh's prune), so fail on warnings.
-      - run: shellcheck -S warning install.sh update.sh start.sh scripts/backup.sh scripts/restore.sh scripts/task-containers.sh scripts/upgrade-gate.sh scripts/sigma-compiler-gate.sh scripts/security-audit.sh scripts/db-test-partitions.sh docker/profiles/check-profile.sh docker/profiles/run-check.sh
+      - run: shellcheck -S warning install.sh update.sh start.sh scripts/backup.sh scripts/backup_test.sh scripts/restore.sh scripts/task-containers.sh scripts/upgrade-gate.sh scripts/sigma-compiler-gate.sh scripts/security-audit.sh scripts/db-test-partitions.sh docker/profiles/check-profile.sh docker/profiles/run-check.sh
+      - name: backup.sh writes owner-only files (GHSA-wc3q-x4pj-qp5r)
+        # Fake docker on PATH and synthetic data: no daemon, no database, no network.
+        run: bash scripts/backup_test.sh
 
   web:
     runs-on: ubuntu-latest

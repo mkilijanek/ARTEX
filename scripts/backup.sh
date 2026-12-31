@@ -25,6 +25,10 @@
 #     docker compose exec -T -e PGPASSWORD postgres psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# The dump holds password hashes and secrets and the data archive holds data/secrets/: whatever the caller's umask,
+# everything this script creates is readable by its owner only (GHSA-wc3q-x4pj-qp5r). The output directory is made
+# 0700 and each file it writes 0600 below as well, so a directory or file that already existed is narrowed too.
+umask 077
 
 usage() { sed -n '2,25p' "$0" | sed 's/^# \?//'; }
 
@@ -78,6 +82,7 @@ if [ "$STOP_SERVICES" -eq 1 ]; then
 fi
 
 mkdir -p "$OUTPUT_DIR"
+chmod 700 "$OUTPUT_DIR"
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 DB_OUT="$OUTPUT_DIR/artex-db-$TS.sql.gz"
 if [ -e "$DB_OUT" ]; then
@@ -92,6 +97,7 @@ if ! PGPASSWORD="$POSTGRES_PASSWORD" docker compose exec -T -e PGPASSWORD postgr
   echo "pg_dump failed (is the stack running?)" >&2
   exit 1
 fi
+chmod 600 "$DB_OUT"
 gzip -t "$DB_OUT"
 echo "wrote $DB_OUT ($(du -h "$DB_OUT" | cut -f1))"
 
@@ -110,6 +116,7 @@ if [ "$WITH_DATA" -eq 1 ]; then
     exit 1
   fi
   rm -f "$OUTPUT_DIR/.tar.err"
+  chmod 600 "$DATA_OUT"
   echo "wrote $DATA_OUT ($(du -h "$DATA_OUT" | cut -f1))"
 fi
 
