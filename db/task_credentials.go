@@ -61,10 +61,13 @@ func (in TaskCredentialInput) normalize() (TaskCredentialInput, error) {
 	return in, nil
 }
 
-// taskCredentialLockClass serialises credential writes of one task, so the
-// case-insensitive protection check below and the write it guards cannot
-// interleave with another writer of the same task.
-const taskCredentialLockClass = 0x54435244 // "TCRD"
+// taskCredentialLockKeySQL is the two-int advisory lock key that serialises the
+// credential writes of one task ($1 = task id, bigint), so the case-insensitive
+// protection check below and the write it guards cannot interleave with another
+// writer of the same task. Class 1413698116 = 0x54435244 ("TCRD"); the second key
+// is a 32-bit hash of the full 64-bit id computed by PostgreSQL, so the id is
+// never narrowed in Go and ids that differ only above bit 31 do not share a key.
+const taskCredentialLockKeySQL = `1413698116, hashtext('task_credentials:' || $1::bigint::text)`
 
 // credentialKeySQL is the canonical (domain, username) of a row, the form the
 // protection check compares: domain lower-cased without a trailing dot, username
@@ -95,7 +98,7 @@ func (d *DB) UpsertTaskCredential(taskID int64, in TaskCredentialInput) (TaskCre
 		return TaskCredential{}, err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock($1, $2)`, int32(taskCredentialLockClass), int32(taskID)); err != nil {
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(`+taskCredentialLockKeySQL+`)`, taskID); err != nil {
 		return TaskCredential{}, err
 	}
 	const cols = `id, task_id, domain, username, password, source, note, created_at, updated_at`
