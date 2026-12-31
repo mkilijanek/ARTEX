@@ -126,8 +126,12 @@ func (s *Server) agentFindingTrafficAccess(ctx context.Context, id int64, write 
 	if f == nil {
 		return fmt.Errorf("%w: finding_id=%d. Evidence tools use the standalone finding record ID; read it from the finding_id field of list_task_findings / get_task_node_detail; do not pass id / finding_node_id", db.ErrFindingNotFound, id)
 	}
-	if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 {
-		task := s.m.ResolveTask(strconv.FormatInt(ri.TaskID, 10))
+	// The task the call acts for: the run's own, a retest's, or the task whose
+	// finding triggered a reporter run (trafficReadTask). Traffic evidence
+	// reads are scoped to that task, so a finding of another task must not
+	// receive its exchanges (GHSA-g4mw-cg56-22h8).
+	if tid := trafficReadTask(ctx); tid > 0 {
+		task := s.m.ResolveTask(strconv.FormatInt(tid, 10))
 		if task == nil {
 			return errors.New("task not found")
 		}
