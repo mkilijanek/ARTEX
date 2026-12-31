@@ -54,21 +54,22 @@ var (
 	indentedCodeRe = regexp.MustCompile(`(?m)(?:^(?: {4}|\t)[^\n]*(?:\n|$))+`)
 	privateKeyRe   = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
 	urlUserinfoRe  = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/?#@]+@`)
-	authHeaderRe   = regexp.MustCompile(`(?im)\b((?:proxy-)?authorization|cookie|set-cookie|x-api-key|x-auth-token)(\s*:\s*)[^\r\n]+`)
+	authHeaderRe   = regexp.MustCompile(`(?i)\b(?:proxy-)?(?:authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*`)
 	bearerRe       = regexp.MustCompile(`(?i)\b(bearer|basic)(\s+)[A-Za-z0-9._~+/=-]{8,}`)
-	curlUserRe     = regexp.MustCompile(`(?i)((?:^|\s)(?:-u|--user|--proxy-user)(?:\s+|=))(?:"[^"\n]*"|'[^'\n]*'|\S+)`)
+	curlUserRe     = regexp.MustCompile(`(?i)(?:^|\s)(?:-u|--user|--proxy-user)(?:\s+|=)`)
 	jwtRe          = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}`)
 	apiKeyRe       = regexp.MustCompile(`\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,})`)
-	sessionIDRe    = regexp.MustCompile(`(?i)\b((?:[a-z0-9_-]+\.)?sid|[a-z0-9_]*sess[a-z0-9_]*)(\s*=\s*)[^\s"',;&]+`)
+	sessionIDRe    = regexp.MustCompile(`(?i)\b(?:(?:[a-z0-9_-]+\.)?sid|[a-z0-9_]*sess[a-z0-9_]*)\s*=\s*`)
 	// Command-line password forms: a credential flag with its value as the next word, mysql -pVALUE, the -p/-a value
 	// of tools that take a password that way, xfreerdp /p:VALUE, smbclient -U user%VALUE and user:VALUE@host
 	// (impacket, ssh-style targets).
-	cliSecretFlagRe = regexp.MustCompile(`(?i)((?:^|\s)--?(?:` + secretKey + `|` + secretWord + `)\s+)("[^"\n]*"|'[^'\n]*'|[^\s"']\S*)`)
-	mysqlPwRe       = regexp.MustCompile(`((?i:\b(?:mysql|mysqldump|mysqladmin|mysqlshow|mysqlimport|mysqlcheck|mariadb[a-z-]*))\b[^\n;|&]*?\s-p)("[^"\n]*"|'[^'\n]*'|[^\s"']\S*)`)
-	toolPwFlagRe    = regexp.MustCompile(`((?i:\b(?:sshpass|hydra|nxc|netexec|crackmapexec|cme|medusa|ncrack|patator|evil-winrm|smbmap|kerbrute|rdesktop|wmiexec|psexec|smbexec))\b[^\n;|&]*?\s-p\s*)("[^"\n]*"|'[^'\n]*'|\S+)`)
-	redisPwRe       = regexp.MustCompile(`((?i:\bredis-cli)\b[^\n;|&]*?\s-a\s*)("[^"\n]*"|'[^'\n]*'|\S+)`)
-	slashPwRe       = regexp.MustCompile(`(?i)((?:^|\s)/p(?:assword)?:)("[^"\n]*"|'[^'\n]*'|\S+)`)
-	smbUserPwRe     = regexp.MustCompile(`((?:^|\s)-U\s*['"]?[^\s%'"]+%)([^\s'"]+)`)
+	// Each of these matches only up to where the value starts; secretValueEnd reads the value itself.
+	cliSecretFlagRe = regexp.MustCompile(`(?i)(?:^|\s)--?(?:` + secretKey + `|` + secretWord + `)\s+`)
+	mysqlPwRe       = regexp.MustCompile(`(?i:\b(?:mysql|mysqldump|mysqladmin|mysqlshow|mysqlimport|mysqlcheck|mariadb[a-z-]*))\b[^\n;|&]*?\s-p`)
+	toolPwFlagRe    = regexp.MustCompile(`(?i:\b(?:sshpass|hydra|nxc|netexec|crackmapexec|cme|medusa|ncrack|patator|evil-winrm|smbmap|kerbrute|rdesktop|wmiexec|psexec|smbexec))\b[^\n;|&]*?\s-p\s*`)
+	redisPwRe       = regexp.MustCompile(`(?i:\bredis-cli)\b[^\n;|&]*?\s-a\s*`)
+	slashPwRe       = regexp.MustCompile(`(?i)(?:^|\s)/p(?:assword)?:`)
+	smbUserRe       = regexp.MustCompile(`(?:^|\s)-U\s*`)
 	userPassAtRe    = regexp.MustCompile(`\b([A-Za-z0-9_.$-]+(?:/[A-Za-z0-9_.$-]+)?):([^@\s/:'"]+)@([A-Za-z0-9\[])`)
 	// secretPairKeyRe finds a credential key and its separator; maskSecretPairs then reads the value. The quotes around
 	// key and value may be backslash-escaped any number of times: \"password\":\"...\" is how a credential looks
@@ -125,19 +126,107 @@ func IsSecretName(name string) bool {
 	return false
 }
 
-// maskSecretPairs masks the value after every credential key in free text. A quoted value ends at the same quote
-// with the same number of backslashes before it as the opening one, so a value cannot end inside an escaped quote of
-// a later pair, and a quoted value may span lines; a quote that is never closed masks to the end of the text.
-func maskSecretPairs(s string) string {
+// maskValuesAfter masks the value that follows every match of prefix, a pattern that ends where a credential value
+// starts (a key and its separator, a flag). The extent of the value is secretValueEnd's, the same for every pattern.
+// keep, when set, decides whether a found value is one to mask.
+func maskValuesAfter(s string, prefix *regexp.Regexp, keep func(string) bool) string {
 	var out strings.Builder
 	pos := 0
 	for pos < len(s) {
-		loc := secretPairKeyRe.FindStringIndex(s[pos:])
+		loc := prefix.FindStringIndex(s[pos:])
 		if loc == nil {
 			break
 		}
 		vs := pos + loc[1]
 		ve := secretValueEnd(s, vs)
+		out.WriteString(s[pos:vs])
+		if ve > vs && (keep == nil || keep(s[vs:ve])) {
+			out.WriteString(Redacted)
+		} else {
+			out.WriteString(s[vs:ve])
+		}
+		if ve <= pos { // an empty match at pos: copy one byte and move on
+			out.WriteByte(s[pos])
+			ve = pos + 1
+		}
+		pos = ve
+	}
+	out.WriteString(s[pos:])
+	return out.String()
+}
+
+// secretValueEnd is where the credential value that starts at i ends, read as a shell word: up to whitespace or one
+// of , ; &, and a quoted part, anywhere in the word, runs to the same quote with the same number of backslashes
+// before it as the opening one, across lines; a quote that is never closed runs to the end of the text. So a value
+// cannot end inside an escaped quote of a later pair or at a line break inside quotes (review of #903).
+func secretValueEnd(s string, i int) int {
+	j := i
+	for j < len(s) {
+		n := 0
+		for j+n < len(s) && s[j+n] == '\\' {
+			n++
+		}
+		if j+n < len(s) && (s[j+n] == '"' || s[j+n] == '\'') {
+			j = quotedEnd(s, j+n, n)
+			continue
+		}
+		if n > 0 {
+			j += n
+			continue
+		}
+		if strings.IndexByte(" \t\r\n,;&", s[j]) >= 0 {
+			break
+		}
+		j++
+	}
+	return j
+}
+
+// quotedEnd is the index after the quote that closes the one at q, which has n backslashes before it; len(s) when
+// none does.
+func quotedEnd(s string, q, n int) int {
+	for j := q + 1; j < len(s); j++ {
+		if s[j] != s[q] {
+			continue
+		}
+		k := 0
+		for j-1-k > q && s[j-1-k] == '\\' {
+			k++
+		}
+		if k == n {
+			return j + 1
+		}
+	}
+	return len(s)
+}
+
+// maskHeaderValues masks the value of an auth header: the rest of its line, and when the header sits inside a quote
+// that opened earlier on the line (curl -H "Authorization: ..."), up to that quote's close, across lines.
+func maskHeaderValues(s string) string {
+	var out strings.Builder
+	pos := 0
+	for pos < len(s) {
+		loc := authHeaderRe.FindStringIndex(s[pos:])
+		if loc == nil {
+			break
+		}
+		ks, vs := pos+loc[0], pos+loc[1]
+		ve := strings.IndexByte(s[vs:], '\n')
+		if ve < 0 {
+			ve = len(s)
+		} else {
+			ve += vs
+		}
+		lineStart := strings.LastIndexByte(s[:ks], '\n') + 1
+		for _, q := range []byte{'"', '\''} {
+			if open := strings.LastIndexByte(s[lineStart:ks], q); open >= 0 && strings.Count(s[lineStart:ks], string(q))%2 == 1 {
+				n := 0
+				for o := lineStart + open - 1; o >= lineStart && s[o] == '\\'; o-- {
+					n++
+				}
+				ve = max(ve, quotedEnd(s, lineStart+open, n))
+			}
+		}
 		out.WriteString(s[pos:vs])
 		if ve > vs {
 			out.WriteString(Redacted)
@@ -146,34 +235,6 @@ func maskSecretPairs(s string) string {
 	}
 	out.WriteString(s[pos:])
 	return out.String()
-}
-
-func secretValueEnd(s string, i int) int {
-	n := 0
-	for i+n < len(s) && s[i+n] == '\\' {
-		n++
-	}
-	if i+n < len(s) && (s[i+n] == '"' || s[i+n] == '\'') {
-		q := s[i+n]
-		for j := i + n + 1; j < len(s); j++ {
-			if s[j] != q {
-				continue
-			}
-			k := 0
-			for j-1-k > i+n && s[j-1-k] == '\\' {
-				k++
-			}
-			if k == n {
-				return j + 1
-			}
-		}
-		return len(s)
-	}
-	j := i
-	for j < len(s) && !strings.ContainsRune(" \t\r\n\"',;&", rune(s[j])) {
-		j++
-	}
-	return j
 }
 
 // dropFencedCode replaces fenced code with CodeOmitted (GHSA-mrv3). A fence is a run of three or more backticks or
@@ -262,20 +323,20 @@ func safeText(text string, secrets []string, maxRunes int) (string, bool) {
 		apply(strings.ReplaceAll(out, form, Redacted))
 	}
 	apply(urlUserinfoRe.ReplaceAllString(out, "${1}"+Redacted+"@"))
-	apply(authHeaderRe.ReplaceAllString(out, "${1}${2}"+Redacted))
+	apply(maskHeaderValues(out))
 	apply(bearerRe.ReplaceAllString(out, "${1}${2}"+Redacted))
-	apply(curlUserRe.ReplaceAllString(out, "${1}"+Redacted))
-	apply(mysqlPwRe.ReplaceAllString(out, "${1}"+Redacted))
-	apply(toolPwFlagRe.ReplaceAllString(out, "${1}"+Redacted))
-	apply(redisPwRe.ReplaceAllString(out, "${1}"+Redacted))
-	apply(slashPwRe.ReplaceAllString(out, "${1}"+Redacted))
-	apply(smbUserPwRe.ReplaceAllString(out, "${1}"+Redacted))
+	apply(maskValuesAfter(out, curlUserRe, nil))
+	apply(maskValuesAfter(out, mysqlPwRe, nil))
+	apply(maskValuesAfter(out, toolPwFlagRe, nil))
+	apply(maskValuesAfter(out, redisPwRe, nil))
+	apply(maskValuesAfter(out, slashPwRe, nil))
+	apply(maskValuesAfter(out, smbUserRe, func(v string) bool { return strings.Contains(v, "%") }))
 	apply(userPassAtRe.ReplaceAllString(out, "${1}:"+Redacted+"@${3}"))
-	apply(cliSecretFlagRe.ReplaceAllString(out, "${1}"+Redacted))
+	apply(maskValuesAfter(out, cliSecretFlagRe, nil))
 	apply(jwtRe.ReplaceAllString(out, Redacted))
 	apply(apiKeyRe.ReplaceAllString(out, Redacted))
-	apply(sessionIDRe.ReplaceAllString(out, "${1}${2}"+Redacted))
-	apply(maskSecretPairs(out))
+	apply(maskValuesAfter(out, sessionIDRe, nil))
+	apply(maskValuesAfter(out, secretPairKeyRe, nil))
 	out = strings.TrimSpace(out)
 	if maxRunes > 0 && utf8.RuneCountInString(out) > maxRunes {
 		r := []rune(out)
