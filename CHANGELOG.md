@@ -4,6 +4,18 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed: leftover ASM run-files ZIP stage files are removed at start (Refs #698, Refs #603, Refs #559; owner-approved freeze exception)
+
+- At start the server removes the stage files (`asm-zip-<digits>.zip`) that a hard kill, an OOM or a power loss left in
+  `<data dir>/export-staging`. Only regular files with that name directly in the directory are removed, and only when
+  no build or download of this process holds them; symbolic links (the directory or an entry) are not followed and the
+  task report export's `export-*` directories are not touched. A failure is logged (`[asm] zip staging sweep: …`) and
+  does not stop the start.
+- **One server process per data directory** is assumed, as elsewhere in the server: the registry of live stage files is
+  in the process's memory, so a second process on the same data directory could remove a file the first is still
+  writing, and that download would fail with a 500.
+- The export limits (2 builds at once, the 2-minute deadline, 32 MiB per stored file) are unchanged.
+
 ### Fixed: backup and restore procedures (Refs #393, Refs #559; owner decision Q-B6 variant A)
 
 - **Two restore procedures, one script.** `scripts/restore.sh --existing <timestamp>` restores into an installation
