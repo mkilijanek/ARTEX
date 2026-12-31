@@ -19,7 +19,11 @@ func TestEvidenceEligibility(t *testing.T) {
 		hasRow     bool
 		ok         bool
 	}{
-		{"observed target response", KindFact, "confirmed", "work#3", fact("target_response", "observed"), "", false, true},
+		// target_response never proves a goal (#842): the target could have planted it.
+		{"observed target response", KindFact, "confirmed", "work#3", fact("target_response", "observed"), "", false, false},
+		{"target response, any case", KindFact, "confirmed", "work#3", fact(" Target_Response ", "observed"), "", false, false},
+		{"observed tool output", KindFact, "confirmed", "work#3", fact("tool_output", "observed"), "", false, true},
+		{"observed third-party intel", KindFact, "confirmed", "work#3", fact("third_party_intel", "observed"), "", false, true},
 		{"source is case and space tolerant", KindFact, "confirmed", "work#3", fact(" Tool_Output ", "Observed"), "", false, true},
 		{"inference", KindFact, "confirmed", "work#3", fact("inference", "observed"), "", false, false},
 		{"empty source", KindFact, "confirmed", "work#3", fact("", "observed"), "", false, false},

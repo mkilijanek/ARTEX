@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // Goal proof and task completion (issue #249).
@@ -69,8 +70,11 @@ type GoalProofResult struct {
 // factSourcesAsEvidence are the declared fact sources that name an observation of the
 // target or of the world. `inference` (also the default for a fact with no source) and
 // anything unknown is an assertion, not an observation.
+//
+// target_response is not among them: content the target returned can be planted by the
+// target itself, so it never proves a goal on its own (#842, upstream #124); a
+// vulnerability it shows is reported as a finding, which has its own checks.
 var factSourcesAsEvidence = map[string]bool{
-	"target_response":   true,
 	"tool_output":       true,
 	"third_party_intel": true,
 }
@@ -93,7 +97,8 @@ func workerOrigin(origin string) bool {
 //   - finding: written by a worker, and needs a findings row that was not triaged away (false positive, ignored,
 //     duplicate). The row is written by report_finding, not by the declared payload.
 //   - fact: not the task root; written by a worker (server-set origin, see workerOrigin); a declared
-//     source that names an observation (not inference); confidence "observed".
+//     source that names an observation (not inference, not target_response); confidence "observed".
+//     ProveGoal additionally requires factEvidenceBinding (recorded tool output of its intent).
 //
 // A node that fails is review-required, not rejected as false: the operator can still
 // complete the task by hand.
@@ -123,7 +128,11 @@ func EvidenceEligibility(kind, state, origin string, payload json.RawMessage, fi
 			Confidence string `json:"confidence"`
 		}
 		_ = json.Unmarshal(payload, &p)
-		if !factSourcesAsEvidence[strings.ToLower(strings.TrimSpace(p.Source))] {
+		src := strings.ToLower(strings.TrimSpace(p.Source))
+		if src == "target_response" {
+			return "fact source is target_response: content the target returned could have been planted by it; report a finding instead"
+		}
+		if !factSourcesAsEvidence[src] {
 			return "fact source is not an observation (inference or unknown)"
 		}
 		if strings.ToLower(strings.TrimSpace(p.Confidence)) != "observed" {
@@ -132,6 +141,136 @@ func EvidenceEligibility(kind, state, origin string, payload json.RawMessage, fi
 		return ""
 	}
 	return "node kind cannot be evidence"
+}
+
+// minBoundEvidenceRunes is the shortest evidence line that can bind a fact to a tool
+// result: shorter fragments ("200", "OK") occur in almost any output.
+const minBoundEvidenceRunes = 8
+
+// factEvidenceLines splits a fact's evidence and detail into candidate lines: one per
+// text line, and the parts of a line around the separators models use to put a command
+// and its output on one line ("→", "->", " | ").
+func factEvidenceLines(texts ...string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, text := range texts {
+		for _, line := range strings.Split(text, "\n") {
+			parts := []string{line}
+			for _, sep := range []string{"\u2192", "->", " | "} {
+				var next []string
+				for _, p := range parts {
+					next = append(next, strings.Split(p, sep)...)
+				}
+				parts = next
+			}
+			for _, p := range parts {
+				p = strings.TrimSpace(p)
+				if utf8.RuneCountInString(p) >= minBoundEvidenceRunes && !seen[p] {
+					seen[p] = true
+					out = append(out, p)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// jsonStringForms returns how line appears inside a JSON-encoded tool input: the raw
+// text, and its JSON string escaping with and without HTML escaping.
+func jsonStringForms(line string) []string {
+	forms := []string{line}
+	for _, html := range []bool{true, false} {
+		var b strings.Builder
+		enc := json.NewEncoder(&b)
+		enc.SetEscapeHTML(html)
+		if err := enc.Encode(line); err == nil {
+			f := strings.TrimSuffix(b.String(), "\n")
+			f = strings.TrimSuffix(strings.TrimPrefix(f, `"`), `"`)
+			if f != line {
+				forms = append(forms, f)
+			}
+		}
+	}
+	return forms
+}
+
+// factEvidenceBinding is the server-side provenance check of a fact used as goal
+// evidence (#842, GHSA-592j-hmmj-89jw class). The declared source and confidence are
+// the model's words; this ties them to what the platform recorded:
+//
+//   - the fact must be yielded by an intent (intent -yields-> fact) of its exploration;
+//   - at least one evidence/detail line must occur verbatim in a successful tool_result
+//     activity recorded for that intent;
+//   - that line must not occur in any tool_use input recorded in the exploration before
+//     that result (raw or JSON-escaped): text the agent itself fed to a tool (echo, printf,
+//     a heredoc, a file it wrote) is not an observation when it comes back. Inputs after
+//     the result (the record_fact call quoting it, prove_goal) are not considered.
+//
+// It returns "" when bound, else a reason. It reads only recorded rows; the model's
+// reason string never reaches it.
+func factEvidenceBinding(ctx context.Context, tx *sql.Tx, expID, factID int64, payload json.RawMessage) (string, error) {
+	var p struct {
+		Evidence string `json:"evidence"`
+		Detail   string `json:"detail"`
+	}
+	_ = json.Unmarshal(payload, &p)
+	lines := factEvidenceLines(p.Evidence, p.Detail)
+	if len(lines) == 0 {
+		return fmt.Sprintf("fact has no evidence line of at least %d characters quoting recorded tool output", minBoundEvidenceRunes), nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT src_id FROM exploration_edges WHERE exploration_id=$1 AND dst_id=$2 AND rel=$3`,
+		expID, factID, RelYields)
+	if err != nil {
+		return "", err
+	}
+	var intents []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return "", err
+		}
+		intents = append(intents, id)
+	}
+	if err := rows.Close(); err != nil {
+		return "", err
+	}
+	if len(intents) == 0 {
+		return "fact is not linked to the intent that produced it, so its evidence cannot be tied to recorded tool output", nil
+	}
+	echoed := false
+	for _, line := range lines {
+		var actID int64
+		err := tx.QueryRowContext(ctx, `SELECT id FROM activity
+WHERE exploration_id=$1 AND node_id = ANY($2::bigint[]) AND kind='tool_result' AND NOT is_error
+  AND strpos(COALESCE(detail,''), $3) > 0
+ORDER BY id LIMIT 1`, expID, intents, line).Scan(&actID)
+		if err == sql.ErrNoRows {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		var inInput bool
+		for _, form := range jsonStringForms(line) {
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM activity
+WHERE exploration_id=$1 AND kind='tool_use' AND id < $3 AND strpos(COALESCE(detail,''), $2) > 0)`, expID, form, actID).Scan(&inInput); err != nil {
+				return "", err
+			}
+			if inInput {
+				break
+			}
+		}
+		if inInput {
+			echoed = true
+			continue
+		}
+		return "", nil
+	}
+	if echoed {
+		return "the evidence quotes text that was written into a tool's input in this task; text the agent supplied is not an observation", nil
+	}
+	return "the evidence does not quote any line of the recorded tool output of the fact's intent", nil
 }
 
 // ProveGoal validates goalID (a goal of this exploration) and evidenceID (a fact or
@@ -196,6 +335,15 @@ FROM exploration_nodes WHERE id=$1 FOR SHARE`, evidenceID).Scan(&evExp, &evKind,
 	}
 	if why := EvidenceEligibility(evKind, evState, evOrigin, evPayload, findingStatus, hasRow); why != "" {
 		return res, goalRefuse(GoalReasonEvidenceIneligible, why)
+	}
+	if evKind == KindFact {
+		why, err := factEvidenceBinding(ctx, tx, evExp, evidenceID, evPayload)
+		if err != nil {
+			return res, err
+		}
+		if why != "" {
+			return res, goalRefuse(GoalReasonEvidenceIneligible, why)
+		}
 	}
 
 	r, err := tx.ExecContext(ctx, `

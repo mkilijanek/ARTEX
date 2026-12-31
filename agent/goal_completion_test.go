@@ -53,15 +53,76 @@ func (f goalFixture) goal(t *testing.T, text string) int64 {
 	return id
 }
 
+// observedFact writes a fact the way a worker's record_fact produces it at runtime
+// (agent/capture.go): the intent, a bash tool_use and its tool_result recorded on that
+// intent, the record_fact tool_use quoting the output, the fact, and intent -yields->
+// fact. Its evidence quotes a line of the recorded output, so it is bound
+// (db.factEvidenceBinding); eligibility then depends on origin, source and confidence.
 func observedFact(t *testing.T, ts *db.ExplorationStore, origin, source, confidence string) int64 {
 	t.Helper()
-	p := map[string]any{"summary": "obs", "source": source}
+	return boundFactWith(t, ts, origin, source, confidence, factBinding{})
+}
+
+// factBinding varies one part of the recorded chain for the binding tests.
+type factBinding struct {
+	noYields      bool   // the fact is not linked to its intent
+	echoInput     bool   // the quoted line is also in the bash command (echo/heredoc)
+	errorResult   bool   // the tool_result is an error
+	evidence      string // evidence text to record instead of the bound line
+	resultOnOther bool   // the output is recorded on another intent
+}
+
+var boundFactSeq int
+
+func boundFactWith(t *testing.T, ts *db.ExplorationStore, origin, source, confidence string, b factBinding) int64 {
+	t.Helper()
+	boundFactSeq++
+	line := fmt.Sprintf("Server: nginx/1.25.3 (fixture %d)", boundFactSeq)
+	cmd := "curl -sI http://target.test/"
+	if b.echoInput {
+		cmd = "printf '" + line + "\\n'"
+	}
+	intent, err := ts.AddIntent(map[string]any{"summary": "fingerprint"}, 1, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resultNode := intent
+	if b.resultOnOther {
+		if resultNode, err = ts.AddIntent(map[string]any{"summary": "other"}, 1, nil, "planner"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tu := fmt.Sprintf("tu-%d", boundFactSeq)
+	input, _ := json.Marshal(map[string]any{"command": cmd})
+	evidence := cmd + " \u2192 " + line
+	if b.evidence != "" {
+		evidence = b.evidence
+	}
+	for _, a := range []db.Activity{
+		{NodeID: &intent, Worker: origin, Kind: "tool_use", Tool: "bash", ToolUseID: tu, Detail: string(input)},
+		{NodeID: &resultNode, Worker: origin, Kind: "tool_result", Tool: "bash", ToolUseID: tu, IsError: b.errorResult,
+			Detail: "HTTP/1.1 200 OK\n" + line + "\nContent-Length: 0\n"},
+	} {
+		if _, err := ts.AppendActivity(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := map[string]any{"summary": "obs", "source": source, "evidence": evidence}
 	if confidence != "" {
 		p["confidence"] = confidence
+	}
+	rf, _ := json.Marshal(map[string]any{"intent_id": intent, "summary": "obs", "evidence": evidence, "source": source, "confidence": confidence})
+	if _, err := ts.AppendActivity(db.Activity{NodeID: &intent, Worker: origin, Kind: "tool_use", Tool: "record_fact", ToolUseID: tu + "-rf", Detail: string(rf)}); err != nil {
+		t.Fatal(err)
 	}
 	id, err := ts.AddNode(db.KindFact, p, 5, "confirmed", origin, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !b.noYields {
+		if err := ts.Link(intent, db.RelYields, id); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return id
 }
@@ -112,18 +173,39 @@ func TestProveGoalEvidenceEligibility(t *testing.T) {
 		evidence func() int64
 		want     string // "" = accepted, else the refusal code
 	}{
-		{"observed target response by a worker", func() int64 { return observedFact(t, f.ts, "worker-1", "target_response", "observed") }, ""},
-		{"observed fact by an engine-named worker", func() int64 { return observedFact(t, f.ts, "work#4", "target_response", "observed") }, ""},
-		{"orchestrator-written fact", func() int64 { return observedFact(t, f.ts, "orchestrator", "target_response", "observed") }, db.GoalReasonEvidenceIneligible},
+		// target_response no longer proves a goal (#842): content the target returned could
+		// have been planted by it.
+		{"observed target response by a worker", func() int64 { return observedFact(t, f.ts, "worker-1", "target_response", "observed") }, db.GoalReasonEvidenceIneligible},
+		{"observed fact by an engine-named worker", func() int64 { return observedFact(t, f.ts, "work#4", "tool_output", "observed") }, ""},
+		{"observed third-party intel by a worker", func() int64 { return observedFact(t, f.ts, "worker-1", "third_party_intel", "observed") }, ""},
+		{"orchestrator-written fact", func() int64 { return observedFact(t, f.ts, "orchestrator", "tool_output", "observed") }, db.GoalReasonEvidenceIneligible},
 		{"observed tool output by a worker", func() int64 { return observedFact(t, f.ts, "worker-1", "tool_output", "observed") }, ""},
-		{"observed fact of a directly related task", func() int64 { return observedFact(t, f.srcTS, "worker-2", "target_response", "observed") }, ""},
+		{"observed fact of a directly related task", func() int64 { return observedFact(t, f.srcTS, "worker-2", "tool_output", "observed") }, ""},
+		{"fact not linked to its intent", func() int64 {
+			return boundFactWith(t, f.ts, "worker-1", "tool_output", "observed", factBinding{noYields: true})
+		}, db.GoalReasonEvidenceIneligible},
+		{"evidence the agent wrote into the tool input", func() int64 {
+			return boundFactWith(t, f.ts, "worker-1", "tool_output", "observed", factBinding{echoInput: true})
+		}, db.GoalReasonEvidenceIneligible},
+		{"evidence quoting an error result", func() int64 {
+			return boundFactWith(t, f.ts, "worker-1", "tool_output", "observed", factBinding{errorResult: true})
+		}, db.GoalReasonEvidenceIneligible},
+		{"evidence recorded on another intent", func() int64 {
+			return boundFactWith(t, f.ts, "worker-1", "tool_output", "observed", factBinding{resultOnOther: true})
+		}, db.GoalReasonEvidenceIneligible},
+		{"evidence not in the recorded output", func() int64 {
+			return boundFactWith(t, f.ts, "worker-1", "tool_output", "observed", factBinding{evidence: "Server: Apache/2.4.58 (made up)"})
+		}, db.GoalReasonEvidenceIneligible},
+		{"evidence too short to bind", func() int64 {
+			return boundFactWith(t, f.ts, "worker-1", "tool_output", "observed", factBinding{evidence: "200 OK"})
+		}, db.GoalReasonEvidenceIneligible},
 		{"inference source", func() int64 { return observedFact(t, f.ts, "worker-1", "inference", "observed") }, db.GoalReasonEvidenceIneligible},
 		{"no declared source", func() int64 { return observedFact(t, f.ts, "worker-1", "", "observed") }, db.GoalReasonEvidenceIneligible},
 		{"unknown source", func() int64 { return observedFact(t, f.ts, "worker-1", "operator_input", "observed") }, db.GoalReasonEvidenceIneligible},
-		{"inferred confidence", func() int64 { return observedFact(t, f.ts, "worker-1", "target_response", "inferred") }, db.GoalReasonEvidenceIneligible},
-		{"no confidence", func() int64 { return observedFact(t, f.ts, "worker-1", "target_response", "") }, db.GoalReasonEvidenceIneligible},
-		{"written by the planner itself", func() int64 { return observedFact(t, f.ts, "planner", "target_response", "observed") }, db.GoalReasonEvidenceIneligible},
-		{"fact of an unrelated task", func() int64 { return observedFact(t, f.otherTS, "worker-1", "target_response", "observed") }, db.GoalReasonEvidenceNotVisible},
+		{"inferred confidence", func() int64 { return observedFact(t, f.ts, "worker-1", "tool_output", "inferred") }, db.GoalReasonEvidenceIneligible},
+		{"no confidence", func() int64 { return observedFact(t, f.ts, "worker-1", "tool_output", "") }, db.GoalReasonEvidenceIneligible},
+		{"written by the planner itself", func() int64 { return observedFact(t, f.ts, "planner", "tool_output", "observed") }, db.GoalReasonEvidenceIneligible},
+		{"fact of an unrelated task", func() int64 { return observedFact(t, f.otherTS, "worker-1", "tool_output", "observed") }, db.GoalReasonEvidenceNotVisible},
 		{"nonexistent node", func() int64 { return 1 << 60 }, db.GoalReasonEvidenceNotFound},
 		{"an intent", func() int64 {
 			id, err := f.ts.AddIntent(map[string]any{"summary": "x"}, 1, nil, "planner")
@@ -165,7 +247,7 @@ func TestProveGoalEvidenceEligibility(t *testing.T) {
 func TestProveGoalRefusesNonGoalAndForeignGoal(t *testing.T) {
 	f := newGoalFixture(t)
 	tsx := NewToolSet(f.ts, "planner")
-	ev := observedFact(t, f.ts, "worker-1", "target_response", "observed")
+	ev := observedFact(t, f.ts, "worker-1", "tool_output", "observed")
 	foreign, err := f.srcTS.AddGoal(map[string]any{"text": "related goal"}, "human")
 	if err != nil {
 		t.Fatal(err)
@@ -207,7 +289,7 @@ func TestProveGoalRollsBackWhenASecondWriteFails(t *testing.T) {
 			f := newGoalFixture(t)
 			tsx := NewToolSet(f.ts, "planner")
 			goal := f.goal(t, "only goal")
-			ev := observedFact(t, f.ts, "worker-1", "target_response", "observed")
+			ev := observedFact(t, f.ts, "worker-1", "tool_output", "observed")
 			if mode == "state update fails" {
 				failProveWrite(t, f, "exploration_nodes", "UPDATE OF state")
 			}
@@ -233,7 +315,7 @@ func TestProveGoalIsIdempotent(t *testing.T) {
 	tsx := NewToolSet(f.ts, "planner")
 	goal := f.goal(t, "g1")
 	_ = f.goal(t, "g2 stays open")
-	ev := observedFact(t, f.ts, "worker-1", "target_response", "observed")
+	ev := observedFact(t, f.ts, "worker-1", "tool_output", "observed")
 	var v1 int
 	for i := 0; i < 3; i++ {
 		res := callProve(t, tsx, goal, ev, "")
@@ -269,7 +351,7 @@ func TestProveGoalIsIdempotent(t *testing.T) {
 func TestProveGoalConcurrentSameGoal(t *testing.T) {
 	f := newGoalFixture(t)
 	goal := f.goal(t, "contended")
-	ev := observedFact(t, f.ts, "worker-1", "target_response", "observed")
+	ev := observedFact(t, f.ts, "worker-1", "tool_output", "observed")
 	var wg sync.WaitGroup
 	errs := make(chan string, 16)
 	for i := 0; i < 16; i++ {
@@ -309,7 +391,7 @@ func TestGoalMetNeedsServerCheckedGoals(t *testing.T) {
 	}
 
 	// unrelated evidence (another task's fact) proves nothing
-	if r := callProve(t, tsx, g1, observedFact(t, f.otherTS, "worker-1", "target_response", "observed"), ""); !r.IsError {
+	if r := callProve(t, tsx, g1, observedFact(t, f.otherTS, "worker-1", "tool_output", "observed"), ""); !r.IsError {
 		t.Fatal("unrelated evidence accepted")
 	}
 	if r := callGoalMet(t, tsx, "done"); !r.IsError || tsx.GoalMet {
@@ -317,7 +399,7 @@ func TestGoalMetNeedsServerCheckedGoals(t *testing.T) {
 	}
 
 	// one of two goals proven: still not complete, by either path
-	ev := observedFact(t, f.ts, "worker-1", "target_response", "observed")
+	ev := observedFact(t, f.ts, "worker-1", "tool_output", "observed")
 	if r := callProve(t, tsx, g1, ev, ""); r.IsError || tsx.GoalMet || !strings.Contains(r.Flatten(), "1 of 2 goals still open") {
 		t.Fatalf("first proof: %q GoalMet=%v", r.Flatten(), tsx.GoalMet)
 	}
@@ -374,7 +456,7 @@ FROM generate_series(1, 1001) n`, f.ts.ID()); err != nil {
 	if err := f.d.QueryRow(`SELECT min(id) FROM exploration_nodes WHERE exploration_id=$1 AND kind='goal'`, f.ts.ID()).Scan(&oldest); err != nil {
 		t.Fatal(err)
 	}
-	if r := callProve(t, tsx, oldest, observedFact(t, f.ts, "worker-1", "target_response", "observed"), ""); r.IsError || !tsx.GoalMet {
+	if r := callProve(t, tsx, oldest, observedFact(t, f.ts, "worker-1", "tool_output", "observed"), ""); r.IsError || !tsx.GoalMet {
 		t.Fatalf("closing the oldest goal: %q GoalMet=%v", r.Flatten(), tsx.GoalMet)
 	}
 	// historical met goals were not touched

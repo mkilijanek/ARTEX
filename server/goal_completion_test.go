@@ -46,10 +46,7 @@ func TestCompletionHoldsRechecksTheServerPredicate(t *testing.T) {
 	if e.completionHolds(ctx, task) {
 		t.Fatal("a task with an open goal completed")
 	}
-	ev, err := store.AddNode(db.KindFact, map[string]any{"summary": "s", "source": "tool_output", "confidence": "observed"}, 5, "confirmed", "worker-1", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ev := boundTestFact(t, store)
 	if _, err := store.ProveGoal(ctx, g, ev); err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +65,7 @@ func TestCompletionHoldsRechecksTheServerPredicate(t *testing.T) {
 	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM explorations WHERE id=$1`, store2exp) })
 	s2 := pg.Exploration(store2exp)
 	g2, _ := s2.AddGoal(map[string]any{"text": "g"}, "human")
-	ev2, _ := s2.AddNode(db.KindFact, map[string]any{"summary": "s", "source": "tool_output", "confidence": "observed"}, 5, "confirmed", "worker-1", nil)
+	ev2 := boundTestFact(t, s2)
 	if _, err := s2.ProveGoal(ctx, g2, ev2); err != nil {
 		t.Fatal(err)
 	}
@@ -88,4 +85,32 @@ func TestCompletionHoldsRechecksTheServerPredicate(t *testing.T) {
 	if !e.completionHolds(cctx, t2) {
 		t.Fatal("a cancelled context made the predicate unreadable")
 	}
+}
+
+// boundTestFact writes a worker fact the way record_fact produces it at runtime: an
+// intent, the bash tool_use and tool_result recorded on it, the fact quoting a line of
+// that output, and intent -yields-> fact. ProveGoal binds such a fact to its evidence.
+func boundTestFact(t *testing.T, store *db.ExplorationStore) int64 {
+	t.Helper()
+	intent, err := store.AddIntent(map[string]any{"summary": "fingerprint"}, 1, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := "Server: nginx/1.25.3 (fixture)"
+	for _, a := range []db.Activity{
+		{NodeID: &intent, Worker: "worker-1", Kind: "tool_use", Tool: "bash", ToolUseID: "tu-1", Detail: `{"command":"curl -sI http://target.test/"}`},
+		{NodeID: &intent, Worker: "worker-1", Kind: "tool_result", Tool: "bash", ToolUseID: "tu-1", Detail: "HTTP/1.1 200 OK\n" + line + "\n"},
+	} {
+		if _, err := store.AppendActivity(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ev, err := store.AddNode(db.KindFact, map[string]any{"summary": "s", "source": "tool_output", "confidence": "observed", "evidence": line}, 5, "confirmed", "worker-1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Link(intent, db.RelYields, ev); err != nil {
+		t.Fatal(err)
+	}
+	return ev
 }

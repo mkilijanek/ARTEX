@@ -244,7 +244,26 @@ func TestProveGoalUsesFactSource(t *testing.T) {
 	planner := NewToolSet(ts, "planner")
 	for _, src := range wantFactSources {
 		t.Run(src, func(t *testing.T) {
-			fact := recordedFactID(t, recordFactCall(t, worker, `{"summary":"proof by `+src+`","confidence":"observed","source":"`+src+`"}`))
+			// The runtime chain (agent/capture.go): the worker's bash call and its output are
+			// recorded on the intent, then record_fact quotes the output as evidence.
+			intent, err := ts.AddIntent(map[string]any{"summary": "probe " + src}, 1, nil, "planner")
+			if err != nil {
+				t.Fatal(err)
+			}
+			line := "X-Fixture-Header: provenance-" + src
+			for _, a := range []db.Activity{
+				{NodeID: &intent, Worker: "worker-1", Kind: "tool_use", Tool: "bash", ToolUseID: "tu-" + src, Detail: `{"command":"curl -sI http://target.test/"}`},
+				{NodeID: &intent, Worker: "worker-1", Kind: "tool_result", Tool: "bash", ToolUseID: "tu-" + src, Detail: "HTTP/1.1 200 OK\n" + line + "\n"},
+			} {
+				if _, err := ts.AppendActivity(a); err != nil {
+					t.Fatal(err)
+				}
+			}
+			call := fmt.Sprintf(`{"intent_id":%d,"summary":"proof by %s","confidence":"observed","source":"%s","evidence":"%s"}`, intent, src, src, line)
+			if _, err := ts.AppendActivity(db.Activity{NodeID: &intent, Worker: "worker-1", Kind: "tool_use", Tool: "record_fact", ToolUseID: "rf-" + src, Detail: call}); err != nil {
+				t.Fatal(err)
+			}
+			fact := recordedFactID(t, recordFactCall(t, worker, call))
 			goal, err := ts.AddNode(db.KindGoal, map[string]any{"summary": "goal " + src}, 5, "open", "planner", nil)
 			if err != nil {
 				t.Fatal(err)
@@ -253,7 +272,8 @@ func TestProveGoalUsesFactSource(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if src == "inference" {
+			// target_response never proves a goal (#842): the target could have planted it.
+			if src == "inference" || src == "target_response" {
 				if !res.IsError || !strings.Contains(res.Flatten(), "evidence_ineligible") {
 					t.Fatalf("an inference fact proved a goal: %q", res.Flatten())
 				}

@@ -47,10 +47,7 @@ func newFenceFixture(t *testing.T) *fenceFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ev, err := task.Store.AddNode(db.KindFact, map[string]any{"summary": "s", "source": "tool_output", "confidence": "observed"}, 5, "confirmed", "worker-1", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ev := boundTestFact(t, task.Store)
 	if _, err := task.Store.ProveGoal(ctx, g, ev); err != nil {
 		t.Fatal(err)
 	}
