@@ -52,6 +52,17 @@ func TestAssetGateCanonicalEquivalence(t *testing.T) {
 		{"cidr ip field octal", rule("cidr", "10.0.0.0/8"), nil, []string{"012.0.0.1"}, nil, true},
 		{"cidr ip field decimal", rule("cidr", "169.254.0.0/16"), nil, []string{"2852039166"}, nil, true},
 		{"fuzzy_ip ip field short form", rule("fuzzy_ip", "127.0.0."), nil, []string{"127.1"}, nil, true},
+		// review probes: legacy IPv4 in the IP field
+		{"cidr ip field hex dotted", rule("cidr", "10.0.0.0/8"), nil, []string{"0xa.0.0.1"}, nil, true},
+		// review probes: URLs net/url cannot parse or reads without a host
+		{"fuzzy .gov percent-encoded dot in url host", rule("fuzzy_domain", ".gov"), nil, nil, []string{"http://whitehouse%2Egov/"}, true},
+		{"fuzzy_url .gov percent-encoded dot in url host", rule("fuzzy_url", ".gov/"), nil, nil, []string{"http://whitehouse%2Egov/"}, true},
+		{"fuzzy .gov scheme-less ideographic url", rule("fuzzy_domain", ".gov"), nil, nil, []string{"whitehouse\u3002gov/x"}, true},
+		{"fuzzy .gov scheme-less url", rule("fuzzy_domain", ".gov"), nil, nil, []string{"whitehouse.gov/x"}, true},
+		{"fuzzy .gov backslash url", rule("fuzzy_domain", ".gov"), nil, nil, []string{"http:\\\\whitehouse.gov\\x"}, true},
+		{"fuzzy .gov userinfo and port", rule("fuzzy_domain", ".gov"), nil, nil, []string{"https://u:p@Agency.GOV.:8443/x"}, true},
+		{"exact_ip url host percent-encoded", rule("exact_ip", "127.0.0.1"), nil, nil, []string{"http://127%2E0%2E0%2E1/"}, true},
+		{"neg: url to ordinary host", rule("fuzzy_domain", ".gov"), nil, nil, []string{"https://shop.example.com/gov/x"}, false},
 		// IPv4 embedded in IPv6 (ipembed.Forms) is seen by block rules
 		{"cidr vs NAT64", rule("cidr", "169.254.0.0/16"), nil, []string{"64:ff9b::a9fe:a9fe"}, nil, true},
 		{"exact_ip vs 6to4", rule("exact_ip", "10.1.2.3"), nil, []string{"2002:a01:203::1"}, nil, true},
@@ -104,6 +115,12 @@ func TestAssetGateAllowRulesCanonical(t *testing.T) {
 		}
 		if got := EvaluateAssetGate(nil, allowIP, nil, []string{bad}, nil); got.Allowed {
 			t.Errorf("unparseable IP field %q allowed with allow rules enabled", bad)
+		}
+	}
+	// a URL candidate with no readable host is refused while rules are enabled
+	for _, u := range []string{"http://%zz/", "http://@/x", "http://[::1/", "///"} {
+		if got := EvaluateAssetGate(block, nil, nil, nil, []string{u}); got.Allowed {
+			t.Errorf("URL without a readable host %q allowed with block rules enabled", u)
 		}
 	}
 	if got := EvaluateAssetGate(nil, allowIP, nil, []string{"64:ff9b::cb00:7107"}, nil); got.Allowed {

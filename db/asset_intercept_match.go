@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"golang.org/x/net/idna"
@@ -176,8 +177,8 @@ func idnaMapOnly(p string) (string, error) {
 // IP fields are canonicalised as egress canonicalises a host (CanonicalEgressHost):
 // besides netip forms that covers the legacy IPv4 spellings getaddrinfo accepts
 // (inet_aton: "127.1", "2130706433", "0x7f.1", "0177.0.0.1"). A value in an IP field
-// that is still not an address is reported in bad (fail closed).
-func gateCandidatesEmbed(domains, ips, urls []string) (cd, ci, cu, embed, bad []string) {
+// that is still not an address is reported in bad and badIP (fail closed).
+func gateCandidatesEmbed(domains, ips, urls []string) (cd, ci, cu, embed, bad, badIP []string) {
 	seen := map[string]bool{}
 	add := func(dst *[]string, kind, v string) {
 		if v == "" || seen[kind+"\x00"+v] {
@@ -227,6 +228,7 @@ func gateCandidatesEmbed(domains, ips, urls []string) (cd, ci, cu, embed, bad []
 			}
 		}
 		bad = append(bad, ip)
+		badIP = append(badIP, ip)
 		add(&ci, "i", strings.ToLower(ip))
 	}
 	for _, u := range urls {
@@ -235,14 +237,72 @@ func gateCandidatesEmbed(domains, ips, urls []string) (cd, ci, cu, embed, bad []
 			continue
 		}
 		add(&cu, "u", u)
-		if pu, err := url.Parse(u); err == nil && pu.Host != "" {
-			host(pu.Hostname())
-			if c := canonicalGateURL(u); c != "" {
-				add(&cu, "u", c)
+		if c := canonicalGateURL(u); c != "" {
+			add(&cu, "u", c)
+		}
+		// The host is read the way a browser or a WHATWG parser reads it, not only the
+		// way net/url does: no scheme means http, "\\" ends the authority like "/", and
+		// percent-escapes in the host are decoded ("whitehouse%2Egov"). A URL with no
+		// host that can be read is refused while rules are enabled (fail closed).
+		scheme, h, port, rest, ok := gateURLParts(u)
+		if !ok {
+			bad = append(bad, u)
+			continue
+		}
+		host(h)
+		if c, cok := CanonicalEgressHost(h); cok {
+			if a, err := netip.ParseAddr(c); err == nil && a.Is6() {
+				c = "[" + c + "]"
 			}
+			if port != "" {
+				c += ":" + port
+			}
+			add(&cu, "u", scheme+"://"+c+rest)
 		}
 	}
-	return cd, ci, cu, embed, bad
+	return cd, ci, cu, embed, bad, badIP
+}
+
+// gateURLSchemeRE matches a scheme and the slashes or backslashes after it ("http://",
+// "HTTPS:\\\\", "http:/"): a WHATWG parser skips any run of them for a special scheme.
+var gateURLSchemeRE = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9+.-]*):[/\\]+`)
+
+// gateURLParts splits a URL candidate into lower-case scheme ("http" when absent),
+// percent-decoded host, port and the rest (path, query, fragment). ok is false when
+// no host can be read.
+func gateURLParts(raw string) (scheme, host, port, rest string, ok bool) {
+	s := strings.TrimSpace(raw)
+	scheme = "http"
+	if m := gateURLSchemeRE.FindStringSubmatch(s); m != nil {
+		scheme = strings.ToLower(m[1])
+		s = s[len(m[0]):]
+	} else {
+		s = strings.TrimLeft(s, "/\\")
+	}
+	end := strings.IndexAny(s, "/\\?#")
+	if end < 0 {
+		end = len(s)
+	}
+	auth, rest := s[:end], strings.ReplaceAll(s[end:], "\\", "/")
+	if at := strings.LastIndexByte(auth, '@'); at >= 0 {
+		auth = auth[at+1:]
+	}
+	if strings.HasPrefix(auth, "[") {
+		rb := strings.IndexByte(auth, ']')
+		if rb < 0 {
+			return "", "", "", "", false
+		}
+		host, port = auth[1:rb], strings.TrimPrefix(auth[rb+1:], ":")
+	} else if c := strings.LastIndexByte(auth, ':'); c >= 0 {
+		host, port = auth[:c], auth[c+1:]
+	} else {
+		host = auth
+	}
+	dec, err := url.PathUnescape(host)
+	if err != nil || strings.TrimSpace(dec) == "" {
+		return "", "", "", "", false
+	}
+	return scheme, dec, port, rest, true
 }
 
 // canonicalGateURL rewrites a URL's host to its canonical form (lower-case scheme and
@@ -271,7 +331,7 @@ func canonicalGateURL(raw string) string {
 // domain/IP/URL candidates, plus the concrete matched value.
 // Used by insert_assets to match raw input (assetInputItem not yet persisted).
 func MatchAssetInterceptRules(rules []AssetInterceptRule, domains, ips, urls []string) (AssetInterceptRule, string, bool) {
-	cd, ci, cu, embed, _ := gateCandidatesEmbed(domains, ips, urls)
+	cd, ci, cu, embed, _, _ := gateCandidatesEmbed(domains, ips, urls)
 	return matchCanonical(rules, cd, append(ci, embed...), cu)
 }
 
@@ -360,13 +420,17 @@ type AssetGateDecision struct {
 // (i.e. no whitelist, everything is allowed), so that "no allow rules
 // configured" does not block every asset.
 func EvaluateAssetGate(blockRules, allowRules []AssetInterceptRule, domains, ips, urls []string) AssetGateDecision {
-	cd, ci, cu, embed, bad := gateCandidatesEmbed(domains, ips, urls)
+	cd, ci, cu, embed, bad, badIP := gateCandidatesEmbed(domains, ips, urls)
 	if rule, _, ok := matchCanonical(blockRules, cd, append(append([]string(nil), ci...), embed...), cu); ok {
 		return AssetGateDecision{Allowed: false, Reason: rule.Reason()}
 	}
 	// A host egress could not canonicalise cannot be judged against the rules: with any
 	// rule enabled it is refused (fail closed), never waved through.
 	if len(bad) > 0 && (hasEnabledRule(blockRules) || hasEnabledRule(allowRules)) {
+		if len(badIP) > 0 {
+			// Same guidance as ValidateAssetIP, so the agent can fix the item.
+			return AssetGateDecision{Allowed: false, Reason: fmt.Sprintf("%v (the task's interception rules cannot be applied to it)", ValidateAssetIP(badIP[0]))}
+		}
 		return AssetGateDecision{Allowed: false, Reason: fmt.Sprintf("Host or address %q cannot be canonicalised, so the task's interception rules cannot be applied", bad[0])}
 	}
 	if hasEnabledRule(allowRules) {
