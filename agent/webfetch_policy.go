@@ -703,8 +703,11 @@ func (g *TargetGuard) CheckRedirect(req *http.Request, via []*http.Request) erro
 // the name (direct dials only). An address that was not checked is refused, except the
 // configured proxy and the environment proxy of the request being served, which are
 // dialled as given. Through ANY proxy (recording, per-tool, global, environment) only
-// the proxy address is dialled: the proxy re-resolves the name, so DNS rebinding and
-// IP-based allow rules are not enforced on that leg (residual).
+// the proxy address is dialled and the proxy re-resolves the name. The in-panel recording
+// proxy checks the address it dials against this control-plane denylist itself
+// (RecorderDialDenied, traffic/upstream_guard.go, #955) when no global proxy is set; the
+// task's IP-based allow rules are not re-applied there. Through a per-tool, global or
+// environment proxy neither DNS rebinding nor IP rules are enforced on that leg (residual).
 func (g *TargetGuard) DialContext(ctx context.Context, network, addr string) (conn net.Conn, err error) {
 	// The transport dials on its own goroutine, where a panic would end the process.
 	defer func() {
