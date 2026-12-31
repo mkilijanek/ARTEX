@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/mkilijanek/artex/ipembed"
 	"github.com/mkilijanek/artex/sandbox/ipmatch"
 	"golang.org/x/net/idna"
 )
@@ -204,7 +205,7 @@ func (p *EgressPolicy) deniedName(host string) error {
 // deniedAddr reports whether an address, in any embedded IPv4 form, is refused by a
 // block rule.
 func (p *EgressPolicy) deniedAddr(addr netip.Addr) error {
-	for _, f := range ipmatch.Forms(addr) {
+	for _, f := range ipembed.Forms(addr) {
 		for _, r := range p.deny {
 			hit := false
 			switch r.kind {

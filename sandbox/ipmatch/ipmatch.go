@@ -1,7 +1,7 @@
-// Package ipmatch holds the address checks that must not be bypassed by an address
-// spelling and that both the egress proxy (built from sandbox/ only) and the panel
-// gates use: the IPv4 forms embedded in an IPv6 address (GHSA-x658, GHSA-73vq) and
-// the fuzzy_ip rule (GHSA-5m26). It is a leaf package: net/netip and strconv only.
+// Package ipmatch is the parsed meaning of a fuzzy_ip rule (GHSA-5m26), shared by the
+// asset gate, the WebFetch matcher and the sandbox egress block rules. Callers that
+// must not be bypassed by an address spelling test every ipembed.Forms form. It is a
+// leaf package: net/netip, strconv and strings only.
 package ipmatch
 
 import (
@@ -9,54 +9,6 @@ import (
 	"strconv"
 	"strings"
 )
-
-// Forms returns addr (v4-mapped unmapped, zone dropped) followed by every IPv4
-// address embedded in it: NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48 at
-// each RFC 6052 length, 6to4 2002::/16, Teredo 2001::/32 (server and client),
-// ISATAP and IPv4-compatible ::a.b.c.d. An extra form only makes a refusal stricter.
-// It mirrors ipembed.Forms (#895, GHSA-73vq): the egress-proxy image is built from
-// sandbox/ only, so the classifier the proxy uses has to live under sandbox/.
-func Forms(ip netip.Addr) []netip.Addr {
-	if !ip.IsValid() {
-		return nil
-	}
-	ip = ip.WithZone("").Unmap()
-	forms := []netip.Addr{ip}
-	if !ip.Is6() {
-		return forms
-	}
-	b := ip.As16()
-	add := func(v4 [4]byte) { forms = append(forms, netip.AddrFrom4(v4)) }
-	switch {
-	case b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && b[4] == 0x00 && b[5] == 0x01:
-		add([4]byte{b[6], b[7], b[9], b[10]})   // /48
-		add([4]byte{b[7], b[9], b[10], b[11]})  // /56
-		add([4]byte{b[9], b[10], b[11], b[12]}) // /64
-		add([4]byte(b[12:16]))                  // /96
-	case b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b:
-		add([4]byte(b[12:16]))
-	case b[0] == 0x20 && b[1] == 0x02:
-		add([4]byte(b[2:6]))
-	case b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00:
-		add([4]byte(b[4:8]))
-		add([4]byte{^b[12], ^b[13], ^b[14], ^b[15]})
-	case isZero(b[0:12]):
-		add([4]byte(b[12:16]))
-	}
-	if (b[8]|0x02) == 0x02 && b[9] == 0x00 && b[10] == 0x5e && b[11] == 0xfe {
-		add([4]byte(b[12:16]))
-	}
-	return forms
-}
-
-func isZero(b []byte) bool {
-	for _, v := range b {
-		if v != 0 {
-			return false
-		}
-	}
-	return true
-}
 
 // Fuzzy is a parsed fuzzy_ip rule: one whole address, or a prefix of whole IPv4
 // octets ("10.1", "10.1." = 10.1.0.0/16) or whole IPv6 groups ("2001:db8",

@@ -35,22 +35,3 @@ func TestParseFuzzyAndMatch(t *testing.T) {
 		}
 	}
 }
-
-func TestForms(t *testing.T) {
-	for in, want := range map[string]string{
-		"::ffff:10.0.0.1":             "10.0.0.1",
-		"64:ff9b::a9fe:a9fe":          "169.254.169.254",
-		"2002:a9fe:a9fe::1":           "169.254.169.254",
-		"::a9fe:a9fe":                 "169.254.169.254",
-		"2001:0:cb00:7101::5601:5601": "169.254.169.254",
-		"2001:db8::5efe:a9fe:a9fe":    "169.254.169.254",
-	} {
-		found := false
-		for _, f := range Forms(netip.MustParseAddr(in)) {
-			found = found || f == netip.MustParseAddr(want)
-		}
-		if !found {
-			t.Errorf("Forms(%s)=%v, missing %s", in, Forms(netip.MustParseAddr(in)), want)
-		}
-	}
-}

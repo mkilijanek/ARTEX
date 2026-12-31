@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/mkilijanek/artex/ipembed"
 	"github.com/mkilijanek/artex/sandbox/ipmatch"
 )
 
@@ -165,7 +166,7 @@ func candidateAddrs(s string, block bool) []netip.Addr {
 	}
 	var forms []netip.Addr
 	for _, a := range out {
-		forms = append(forms, ipmatch.Forms(a)...)
+		forms = append(forms, ipembed.Forms(a)...)
 	}
 	return forms
 }

@@ -6,26 +6,24 @@ import (
 	"net"
 	"net/netip"
 
-	"github.com/mkilijanek/artex/sandbox/ipmatch"
+	"github.com/mkilijanek/artex/ipembed"
 )
 
 // neverPrefixes are never reachable through any egress policy, whatever its scope
 // (GHSA-x658-jhf8-jxvx): the unspecified addresses (they reach the dialling host),
-// link-local including the cloud metadata services, the other metadata endpoints,
-// and multicast/reserved space. They are checked before the scope CIDRs, over every
-// IPv4 address embedded in an IPv6 address (ipmatch.Forms).
-var neverPrefixes = mustParsePrefixes([]string{
+// link-local, every cloud metadata endpoint (ipembed.MetadataPrefixes, the list
+// WebFetch and notifications refuse too) and multicast/reserved space. They are
+// checked before the scope CIDRs, over every IPv4 address embedded in an IPv6
+// address (ipembed.Forms).
+var neverPrefixes = append(mustParsePrefixes([]string{
 	"0.0.0.0/8",
-	"169.254.0.0/16",     // link-local, AWS/GCP/Azure IMDS 169.254.169.254, ECS 169.254.170.2
-	"100.100.100.200/32", // Alibaba Cloud metadata
-	"168.63.129.16/32",   // Azure wireserver / metadata
+	"169.254.0.0/16", // link-local, incl. IMDS 169.254.169.254 and ECS 169.254.170.2
 	"224.0.0.0/4",
 	"240.0.0.0/4",
 	"::/128",
 	"fe80::/10",
-	"fd00:ec2::254/128", // AWS IPv6 IMDS
 	"ff00::/8",
-})
+}), ipembed.MetadataPrefixes()...)
 
 // ProxyNeverPrefixes are the additional prefixes the egress proxy binary never
 // dials: its own loopback. The proxy also never dials the subnets of its own
@@ -75,7 +73,7 @@ func (p *EgressPolicy) neverAddr(addr netip.Addr) error {
 		}
 		local = l
 	}
-	for _, f := range ipmatch.Forms(addr) {
+	for _, f := range ipembed.Forms(addr) {
 		for _, set := range [][]netip.Prefix{neverPrefixes, p.Never, local} {
 			for _, pfx := range set {
 				if pfx.Contains(f) {
