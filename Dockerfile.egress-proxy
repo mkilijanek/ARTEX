@@ -3,6 +3,8 @@ FROM --platform=$BUILDPLATFORM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY sandbox/ ./sandbox/
+# ipembed: the shared embedded-IPv4 classifier the sandbox egress policy imports (GHSA-73vq).
+COPY ipembed/ ./ipembed/
 COPY cmd/artex-egress-proxy/ ./cmd/artex-egress-proxy/
 ARG TARGETOS=linux
 ARG TARGETARCH
