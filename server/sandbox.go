@@ -66,6 +66,12 @@ func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo 
 			info.ScopeDomains = append(info.ScopeDomains, d)
 		}
 	}
+	addExact := func(h string) {
+		if e := sandbox.ExactDomainEntry(h); e != "" && !seenDom[e] {
+			seenDom[e] = true
+			info.ScopeDomains = append(info.ScopeDomains, e)
+		}
+	}
 	addCIDR := func(c string) {
 		c = strings.TrimSpace(c)
 		if c != "" && !seenCIDR[c] {
@@ -101,10 +107,16 @@ func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo 
 		// freezes a company's hosts (task_scope_egress upstream) is not part of this
 		// port, and live company assets would let the planner widen egress by itself.
 		case "root_domain", "subdomain":
-			if dom != "" {
-				addDom(dom)
+			if dom == "" {
+				dom = val
+			}
+			// A root domain covers its subdomains; a subdomain entry is "a single
+			// precise subdomain" (add_task_scope) and admits that host only, unless
+			// it is written as a wildcard ("*.x" or ".x"), which names the subdomains.
+			if d := strings.TrimSpace(dom); kind == "subdomain" && !strings.HasPrefix(d, "*.") && !strings.HasPrefix(d, ".") {
+				addExact(dom)
 			} else {
-				addDom(val)
+				addDom(dom)
 			}
 		case "cidr", "ip":
 			if netStr != "" {
@@ -130,7 +142,9 @@ func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo 
 			return fail("task_intercept_rules scan", err)
 		}
 		switch kind {
-		case "exact_domain", "domain_suffix":
+		case "exact_domain": // the host only, not its subdomains (GHSA-rh6h-27q3-r5hw)
+			addExact(pat)
+		case "domain_suffix":
 			addDom(pat)
 		// The single-address kind is exact_ip; NewEgressPolicy reads a bare address as a host prefix.
 		case "cidr", "ip", "exact_ip":
