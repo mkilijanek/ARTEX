@@ -192,17 +192,41 @@ func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request, tok
 	return p, true
 }
 
-// extractToken reads the JWT from the Authorization: Bearer header or the ?token= query parameter (EventSource, which
-// cannot set a header). Both are put on the request by the caller. The artex_token cookie is NOT a credential: the
-// browser attaches it on its own, also to a request that a page of another origin on the same site sends (another port
-// of the host, a sibling subdomain; SameSite=Lax does not separate them), so accepting it let such a page change state
-// with the operator's session (GHSA-722v-v7rm-x93c). The panel sends the header on every API call; the cookie only
-// tells the web route guard that a session exists.
+// extractToken reads the JWT from the Authorization: Bearer header or, on the event streams only (queryTokenAllowed),
+// the ?token= query parameter (EventSource cannot set a header). Both are put on the request by the caller. A token
+// in a URL can leak through proxy logs, history and Referer, so no other route takes it (#970). The artex_token cookie
+// is NOT a credential: the browser attaches it on its own, also to a request that a page of another origin on the same
+// site sends (another port of the host, a sibling subdomain; SameSite=Lax does not separate them), so accepting it let
+// such a page change state with the operator's session (GHSA-722v-v7rm-x93c). The panel sends the header on every
+// other API call; the cookie only tells the web route guard that a session exists.
 func extractToken(r *http.Request) string {
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		return strings.TrimPrefix(h, "Bearer ")
 	}
+	if !queryTokenAllowed(r) {
+		return ""
+	}
 	return r.URL.Query().Get("token")
+}
+
+// queryTokenAllowed reports whether r is a GET (or HEAD) of one of the event streams the panel opens with EventSource
+// (web/src/lib/api.ts sseUrl): /api/logs/stream, /api/exploration/activity/stream and
+// /api/side-questions/{requestID}/events. The decoded path must match exactly, with one non-empty segment for the id.
+func queryTokenAllowed(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	switch p := r.URL.Path; p {
+	case "/api/logs/stream", "/api/exploration/activity/stream":
+		return true
+	default:
+		id, ok := strings.CutPrefix(p, "/api/side-questions/")
+		if !ok {
+			return false
+		}
+		id, ok = strings.CutSuffix(id, "/events")
+		return ok && id != "" && !strings.Contains(id, "/")
+	}
 }
 
 // requireAuth wraps the whole mux: every request except the exact public routes is authenticated, and the principal
