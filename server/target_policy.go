@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"strconv"
 
 	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/sandbox"
+	"github.com/mkilijanek/artex/traffic"
 )
 
 // registerTargetPolicy installs the WebFetch egress policy (design D1): the rule loader
@@ -53,6 +57,12 @@ func (s *Server) registerTargetPolicy() {
 		return block, allow, nil
 	}
 	agent.SetTargetPolicy(loader, cp, m != nil && m.GlobalProxy() != "")
+	// The LLM endpoint guard (GHSA-7w8h, GHSA-39w9, GHSA-pm4x) protects the same control plane
+	// plus the sandbox runner and the egress forwarder. Without captured database endpoints it
+	// stays unregistered and every LLM dial is refused (agent.llmDenylist).
+	if cp.DBCaptured {
+		agent.SetLLMEgressPolicy(cp, llmControlPlaneExtras(m))
+	}
 	// The authorised scope of a task (#794): the same rows the required mode's per-task egress proxy and sandbox
 	// policy read (taskSandboxRunInfo: operator- and goal-approved task_scope rows plus the task's allow rules). A run
 	// bound to a task obeys it in every sandbox mode; an unresolved scope allows nothing.
@@ -75,4 +85,53 @@ func (s *Server) registerTargetPolicy() {
 			t.Guard.RecordBlock(tool, reason)
 		}
 	})
+}
+
+// llmControlPlaneExtras lists the ARTEX services outside the listen and database addresses that
+// an LLM endpoint must never be: the sandbox runner (ARTEX_RUNNER_URL or its default) and the
+// egress forwarder (its default and its current address).
+func llmControlPlaneExtras(m *Manager) []agent.DBEndpoint {
+	var out []agent.DBEndpoint
+	addHostPort := func(hp string) {
+		host, port, err := netSplitHostPortNum(hp)
+		if err == nil {
+			out = append(out, agent.DBEndpoint{Host: host, Port: port})
+		}
+	}
+	runner := sandbox.DefaultRunnerURL
+	if pc, err := sandbox.PanelConfigFromEnv(); err == nil && pc.RunnerURL != "" {
+		runner = pc.RunnerURL
+	}
+	for _, raw := range []string{runner, sandbox.DefaultRunnerURL} {
+		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
+			port := u.Port()
+			if port == "" {
+				port = map[string]string{"http": "80", "https": "443"}[u.Scheme]
+			}
+			addHostPort(u.Hostname() + ":" + port)
+		}
+	}
+	addHostPort(traffic.DefaultEgressAddr)
+	if m != nil {
+		m.mu.RLock()
+		addr := m.egressAddr
+		m.mu.RUnlock()
+		addHostPort(addr)
+	}
+	return out
+}
+
+func netSplitHostPortNum(hp string) (string, uint16, error) {
+	host, p, err := net.SplitHostPort(hp)
+	if err != nil {
+		return "", 0, err
+	}
+	n, err := strconv.ParseUint(p, 10, 16)
+	if err != nil || n == 0 {
+		return "", 0, fmt.Errorf("bad port")
+	}
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	return host, uint16(n), nil
 }

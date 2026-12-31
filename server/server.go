@@ -1537,6 +1537,10 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "api_key required")
 		return
 	}
+	if err := agent.CheckLLMEndpoint(r.Context(), cfg.BaseURL, cfg.Proxy); err != nil { // GHSA-pm4x
+		writeErr(w, 400, safeLLMError(err))
+		return
+	}
 	// Validate provider construction before persisting it as the active profile.
 	if _, err := cfg.NewProvider(); err != nil {
 		writeErr(w, 400, "provider init failed: "+err.Error())
@@ -1625,6 +1629,11 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	// No control-plane or metadata destination (GHSA-39w9); the provider dials through the same guard.
+	if err := agent.CheckLLMEndpoint(r.Context(), cfg.BaseURL, cfg.Proxy); err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": safeLLMError(err)})
+		return
+	}
 	// mirror production: send the SAME thinking params so a provider that rejects the
 	// reasoning_effort/thinking field fails the test too (no false "test ok, run 400").
 	cfg.ThinkingType = req.ThinkingType
@@ -1701,7 +1710,9 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// is a runtime concern.
 	lat, reply, err := agent.TestConnection(r.Context(), cfg)
 	if err != nil {
-		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+		// A fixed summary only: the body of whatever answered is not reflected (GHSA-39w9).
+		log.Printf("[llm-test] failed: %v", err)
+		writeJSON(w, 200, map[string]any{"ok": false, "error": safeLLMError(err)})
 		return
 	}
 	// Return the model's actual reply so a "passed" test has evidence: you can see it really spoke, not just an HTTP 200.
