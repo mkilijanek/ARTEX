@@ -3612,14 +3612,17 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 		Order:   q.Get("order"),
 	}, page, size)
 	count, _ := tr.Count() // global total, for the stat card
+	proxyView, proxyCreds := s.trafficProxyView(r)
 	writeJSON(w, 200, map[string]any{
 		"enabled":   s.m.TrafficEnabled(), // reflect the capture toggle
-		"proxy":     s.m.ProxyAddr(),
+		"proxy":     proxyView,
 		"count":     count,   // total recorded (unfiltered)
 		"total":     matched, // rows matching the current filter (for pagination)
 		"page":      page,
 		"size":      size,
 		"exchanges": trafficDTOs(ex),
+		// Whether the shown global proxy has credentials (never the credentials, GHSA-vh6w).
+		"proxy_has_credentials": proxyCreds,
 		// #656 cleanup states and recording status (traffic/maintenance.go).
 		"maintenance": tr.Maintenance(),
 	})
@@ -3870,6 +3873,7 @@ func (s *Server) settingsPayload() map[string]any {
 	if concLimit == 0 {
 		concLimit = defaultConcurrencyLimit // when off, still echo a sane default to the UI
 	}
+	shownProxy := traffic.MaskProxyUserinfo(s.m.GlobalProxy())
 	payload := map[string]any{
 		"traffic_capture":          s.m.TrafficEnabled(),
 		"agent_traffic_binding":    s.m.pg.GetBool(settingAgentTrafficBinding, false),
@@ -3879,7 +3883,7 @@ func (s *Server) settingsPayload() map[string]any {
 		"brave_key_set":            strings.TrimSpace(braveKey) != "",
 		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
 		"web_search_proxy":         proxy,                       // dedicated egress proxy (http/https/socks5), empty = direct
-		"global_proxy":             s.m.GlobalProxy(),           // global egress proxy (http/https/socks5), all target traffic goes through it, empty = direct
+		"global_proxy":             shownProxy,                  // global egress proxy (http/https/socks5), all target traffic goes through it, empty = direct; credentials masked (GHSA-vh6w)
 		"python_interpreter":       strings.TrimSpace(pyStored), // user/auto-set value (empty = use runtime detection)
 		"workers":                  s.m.Workers(),               // number of concurrent worker agents (default 3); applies to tasks started afterwards
 		"task_concurrency_enabled": concOn,                      // task concurrency cap switch (default off)
@@ -4163,7 +4167,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.GlobalProxy != nil {
 		// Validation failure (bad scheme/host) is a client error, not a 500.
-		err := s.m.SetGlobalProxy(*req.GlobalProxy)
+		raw, err := s.globalProxyToStore(*req.GlobalProxy) // the masked form sent back keeps the credentials (GHSA-vh6w)
+		if err == nil {
+			err = s.m.SetGlobalProxy(raw)
+		}
 		s.registerTargetPolicy() // the direct retry follows the proxy even if a later step failed
 		if err != nil {
 			writeErr(w, 400, err.Error())

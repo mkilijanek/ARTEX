@@ -496,7 +496,8 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 	}
 	if m.traffic != nil {
 		if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
-			log.Printf("[proxy] global proxy %q invalid, ignored: %v", m.globalProxy, err)
+			// The URL is not logged: it carries the proxy's credentials (GHSA-vh6w-8q8w-qc48).
+			log.Printf("[proxy] stored global proxy invalid, ignored: %v", err)
 		}
 	}
 	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)

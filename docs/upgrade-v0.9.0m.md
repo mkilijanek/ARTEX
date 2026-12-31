@@ -371,6 +371,14 @@ Details: [SANDBOX.md](SANDBOX.md), "What `off` mode refuses to task runs and ret
   stored values stay as they are, and a historical row stored as `unknown` with no rule and a `[model]` reason is
   read as `model`; listing, filtering and archive restore use the same expression. The classification is a label
   only and plays no part in authorization. Migration `5026` stays the last migration of this release.
+- **Global proxy credentials are never shown or logged** *(#842, GHSA-vh6w-8q8w-qc48)*. `GET /api/traffic` (any
+  account) returned the saved `global_proxy` URL with its `user:password` while capture was off, `GET
+  /api/settings` returned it in clear, and proxy validation errors and a start-up log line quoted it. Now:
+  `GET /api/traffic` shows the global proxy only to administrators, as `scheme://host:port` with
+  `proxy_has_credentials`; `GET /api/settings` shows it as `scheme://__masked__@host:port`. **Behaviour change:**
+  saving the settings page with that value unchanged keeps the stored credentials; to change the proxy's address or
+  scheme, type the credentials again (a masked value on another address is refused with `400`). Validation errors
+  no longer quote the submitted URL.
 
 ## Other fixes in scope
 
