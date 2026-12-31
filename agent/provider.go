@@ -12,6 +12,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -542,14 +543,15 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Clie
 	} else {
 		proxyURL, err := url.Parse(proxy)
 		if err != nil {
-			return nil, fmt.Errorf("llm: invalid proxy %q: %w", proxy, err)
+			// The messages never quote the proxy URL: it can carry credentials (GHSA-vh6w-8q8w-qc48).
+			return nil, errors.New("llm: the proxy address cannot be parsed (use scheme://[user:password@]host:port)")
 		}
 		switch proxyURL.Scheme {
 		case "http", "https", "socks5":
 		case "":
-			return nil, fmt.Errorf("llm: proxy %q missing scheme (use http://, https:// or socks5://)", proxy)
+			return nil, errors.New("llm: the proxy address is missing a scheme (use http://, https:// or socks5://)")
 		default:
-			return nil, fmt.Errorf("llm: unsupported proxy scheme %q (use http, https or socks5)", proxyURL.Scheme)
+			return nil, errors.New("llm: unsupported proxy scheme (use http, https or socks5)")
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}

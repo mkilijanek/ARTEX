@@ -177,7 +177,7 @@ func (b *ScrubberBuilder) Build() (*Scrubber, error) {
 	addProxy := func(raw string) error {
 		u, err := url.Parse(raw)
 		if err != nil {
-			return err
+			return errors.New("the URL cannot be parsed") // url.Parse's error quotes the URL and its credentials
 		}
 		if u.User != nil {
 			if pw, ok := u.User.Password(); ok {

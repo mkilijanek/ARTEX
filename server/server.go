@@ -1476,7 +1476,7 @@ func (s *Server) getLLM(w http.ResponseWriter, r *http.Request) {
 		"model":            s.llmCfg.Model,
 		"base_url":         s.llmCfg.BaseURL,
 		"endpoint_mode":    s.llmCfg.EndpointMode,
-		"proxy":            s.llmCfg.Proxy,
+		"proxy":            traffic.MaskProxyUserinfo(s.llmCfg.Proxy),
 		"key_set":          s.llmCfg.APIKey != "",
 		"rate_per_second":  s.llmCfg.RatePerSecond,
 		"rate_per_minute":  s.llmCfg.RatePerMinute,
@@ -1505,7 +1505,15 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	cfg := agent.ConfigFromEndpoint(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy, req.EndpointMode)
+	s.cfgMu.Lock()
+	storedProxy := s.llmCfg.Proxy
+	s.cfgMu.Unlock()
+	proxy, err := unmaskProxy(req.Proxy, storedProxy) // GET /api/llm shows it masked (GHSA-vh6w)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	cfg := agent.ConfigFromEndpoint(req.Provider, req.Model, req.BaseURL, req.APIKey, proxy, req.EndpointMode)
 	cfg.RatePerSecond, cfg.RatePerMinute = req.RatePerSecond, req.RatePerMinute
 	cfg.ThinkingType = req.ThinkingType
 	cfg.ReasoningEffort = req.ReasoningEffort
@@ -1593,6 +1601,13 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(req.Proxy) == "" {
 			req.Proxy = stored.Proxy
 		}
+		// The form shows the stored proxy masked (GHSA-vh6w).
+		p, err := unmaskProxy(req.Proxy, stored.Proxy)
+		if err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		req.Proxy = p
 		if req.Streaming == nil {
 			st := stored.Streaming
 			req.Streaming = &st
@@ -1603,6 +1618,18 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(req.ReasoningEffort) == "" {
 			req.ReasoningEffort = stored.ReasoningEffort
 		}
+	}
+	if stored == nil {
+		// The LLM page shows the current proxy masked (GHSA-vh6w).
+		s.cfgMu.Lock()
+		current := s.llmCfg.Proxy
+		s.cfgMu.Unlock()
+		p, err := unmaskProxy(req.Proxy, current)
+		if err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		req.Proxy = p
 	}
 	mode := ""
 	if req.EndpointMode != nil {
@@ -3874,6 +3901,7 @@ func (s *Server) settingsPayload() map[string]any {
 		concLimit = defaultConcurrencyLimit // when off, still echo a sane default to the UI
 	}
 	shownProxy := traffic.MaskProxyUserinfo(s.m.GlobalProxy())
+	shownSearch := traffic.MaskProxyUserinfo(proxy)
 	payload := map[string]any{
 		"traffic_capture":          s.m.TrafficEnabled(),
 		"agent_traffic_binding":    s.m.pg.GetBool(settingAgentTrafficBinding, false),
@@ -3882,7 +3910,7 @@ func (s *Server) settingsPayload() map[string]any {
 		"web_search_backend":       backend,
 		"brave_key_set":            strings.TrimSpace(braveKey) != "",
 		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
-		"web_search_proxy":         proxy,                       // dedicated egress proxy (http/https/socks5), empty = direct
+		"web_search_proxy":         shownSearch,                 // dedicated egress proxy (http/https/socks5), empty = direct
 		"global_proxy":             shownProxy,                  // global egress proxy (http/https/socks5), all target traffic goes through it, empty = direct; credentials masked (GHSA-vh6w)
 		"python_interpreter":       strings.TrimSpace(pyStored), // user/auto-set value (empty = use runtime detection)
 		"workers":                  s.m.Workers(),               // number of concurrent worker agents (default 3); applies to tasks started afterwards
@@ -4180,7 +4208,15 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.WebSearchEnabled != nil || req.WebSearchBackend != nil || req.BraveKey != nil || req.TavilyKey != nil || req.WebSearchProxy != nil {
 		// Fill unspecified fields from current state so a partial PUT doesn't reset them.
-		on, backend, _, _, _ := s.m.WebSearch()
+		on, backend, _, _, storedSearchProxy := s.m.WebSearch()
+		if req.WebSearchProxy != nil { // GET /api/settings shows it masked (GHSA-vh6w)
+			p, err := unmaskProxy(*req.WebSearchProxy, storedSearchProxy)
+			if err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+			req.WebSearchProxy = &p
+		}
 		if req.WebSearchEnabled != nil {
 			on = *req.WebSearchEnabled
 		}
@@ -4225,13 +4261,17 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	_, backend, storedBraveKey, storedTavilyKey, _ := s.m.WebSearch()
+	_, backend, storedBraveKey, storedTavilyKey, storedSearchProxy := s.m.WebSearch()
 	if strings.TrimSpace(req.Backend) != "" {
 		backend = req.Backend
 	}
 	// Proxy is taken from the form as-is (empty = direct), so testing reflects exactly
 	// what's shown — including an intentional "clear proxy to test direct" before saving.
-	proxy := strings.TrimSpace(req.Proxy)
+	proxy, err := unmaskProxy(req.Proxy, storedSearchProxy) // shown masked (GHSA-vh6w)
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
 	// API keys are secrets the form omits when already saved, so fall back to stored.
 	braveKey := storedBraveKey
 	if strings.TrimSpace(req.BraveKey) != "" {

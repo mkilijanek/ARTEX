@@ -29,3 +29,10 @@ func (s *Server) trafficProxyView(r *http.Request) (string, bool) {
 func (s *Server) globalProxyToStore(submitted string) (string, error) {
 	return traffic.UnmaskProxyURL(strings.TrimSpace(submitted), s.m.GlobalProxy())
 }
+
+// unmaskProxy maps a proxy URL a form sends back to the value to use: the form shows stored
+// proxies masked (traffic.MaskProxyUserinfo), and the masked form of stored means stored. The
+// mask on any other address is refused (traffic.UnmaskProxyURL).
+func unmaskProxy(submitted, stored string) (string, error) {
+	return traffic.UnmaskProxyURL(strings.TrimSpace(submitted), strings.TrimSpace(stored))
+}

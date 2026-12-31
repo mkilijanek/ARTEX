@@ -1949,6 +1949,17 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// The profile list shows the stored proxy masked (GHSA-vh6w): sending it back keeps it.
+	previousProxy := ""
+	if previous != nil {
+		previousProxy = previous.Proxy
+	}
+	if proxy, err := unmaskProxy(p.Proxy, previousProxy); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	} else {
+		p.Proxy = proxy
+	}
 	if body.EndpointMode != nil {
 		p.EndpointMode = strings.TrimSpace(*body.EndpointMode)
 	} else if previous != nil {
@@ -2181,6 +2192,21 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			stored = p
 			profileUA = strings.TrimSpace(p.UserAgent)
 		}
+	}
+	// The forms show stored proxies masked (GHSA-vh6w): the profile's, else the current LLM's.
+	storedProxy := ""
+	if stored != nil {
+		storedProxy = stored.Proxy
+	} else {
+		s.cfgMu.Lock()
+		storedProxy = s.llmCfg.Proxy
+		s.cfgMu.Unlock()
+	}
+	if p, err := unmaskProxy(req.Proxy, storedProxy); err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+		return
+	} else {
+		req.Proxy = p
 	}
 	if apiKey == "" && stored != nil {
 		if stored.EndpointMode != agent.EndpointFixed && sameLLMEndpoint(req.Provider, req.BaseURL, stored.Format, stored.BaseURL, req.Proxy, stored.Proxy) {
