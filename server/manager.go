@@ -454,6 +454,9 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 			if err := tr.PublishCA(filepath.Join(dir, "public")); err != nil {
 				log.Printf("[traffic] the CA certificate could not be published for tools: %v", err)
 			}
+			// Agent reads act for the task of their run, or of the finding
+			// that triggered them (GHSA-g4mw-cg56-22h8).
+			tr.SetReadScope(trafficReadTask)
 			m.traffic = tr
 			go func() {
 				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
@@ -814,6 +817,27 @@ func (m *Manager) ProxyAddr() string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.globalProxy
+}
+
+// TaskProxyAddr is ProxyAddr for the in-process tools of taskID: with capture on
+// it carries the task's attribution marker, so what they record is visible to
+// that task's agents (traffic.TaskProxyAddr). It holds a credential of this
+// process and must not be logged or shown to a model.
+func (m *Manager) TaskProxyAddr(taskID int64) string {
+	if m.traffic != nil && m.TrafficEnabled() {
+		return m.traffic.TaskProxyAddr(taskID)
+	}
+	return m.ProxyAddr()
+}
+
+// trafficReadTask is the task an agent read of the traffic store acts for: the
+// run's own task (or the task a retest acts for), else the task of the finding
+// that triggered a reporter run. 0 = none, which the agent tools refuse.
+func trafficReadTask(ctx context.Context) int64 {
+	if id := agent.ScopeTaskID(ctx); id > 0 {
+		return id
+	}
+	return traffic.TaskScopeFrom(ctx)
 }
 
 // ToolProxyAddr returns the proxy address tool processes get, as ProxyAddr but never the operator's

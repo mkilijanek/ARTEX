@@ -32,9 +32,18 @@ func (t *Traffic) ReadEvidence(ctx context.Context, ids []string, consume func(E
 	}
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
+	// A call acting for a task may copy only that task's exchanges into a
+	// finding (GHSA-g4mw-cg56-22h8): binding is otherwise a way around the
+	// scoped traffic tools. The panel acts for no task and reads any.
+	task := t.readTask(ctx)
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if task > 0 {
+			if err := t.exchangeInTask(id, task); err != nil {
+				return fmt.Errorf("traffic %s: %w", id, err)
+			}
 		}
 		if err := t.readEvidence(id, consume); err != nil {
 			return fmt.Errorf("traffic %s: %w", id, err)

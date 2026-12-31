@@ -560,7 +560,7 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 		return refuse(codeOriginMismatch, "the rendered url leaves the origin fixed by the tool's url template", 0)
 	}
 
-	tr, proxyStr := s.httpProxyTransport(spec)
+	tr, proxyStr := s.httpProxyTransportTask(spec, agent.ScopeTaskID(ctx))
 	var guard *agent.TargetGuard
 	if tr != nil {
 		guard = agent.NewTargetGuard(proxyStr, false)
@@ -608,6 +608,11 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	}
 	for k, v := range spec.Headers {
 		req.Header.Set(k, renderTemplate(v, params, identity))
+	}
+	if spec.UseRecordingProxy && proxyStr != "" {
+		// The tool's configured headers are operator secrets, not evidence: the
+		// recorder stores a marker in their place (GHSA-g4mw-cg56-22h8).
+		defer s.m.Traffic().ProtectRequestHeaders(recordedSecretHeaders(spec.Headers, req.Header))()
 	}
 	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000), Transport: tr}
 	// net/http copies the ORIGINAL request's headers onto every hop, so the strip runs on
@@ -819,10 +824,17 @@ func templateOrigin(tmpl string) (pin *url.URL, templated bool) {
 // (direct), plus the proxy URL it uses. use_recording_proxy routes through the
 // recording proxy + trusts its CA.
 func (s *Server) httpProxyTransport(spec httpExec) (*http.Transport, string) {
+	return s.httpProxyTransportTask(spec, 0)
+}
+
+// httpProxyTransportTask is httpProxyTransport for a call acting for taskID:
+// the recording proxy is reached with the task's attribution marker, so the
+// exchange is visible to that task's agents only (Manager.TaskProxyAddr).
+func (s *Server) httpProxyTransportTask(spec httpExec, taskID int64) (*http.Transport, string) {
 	proxyStr := strings.TrimSpace(spec.Proxy)
 	var caFile string
 	if spec.UseRecordingProxy {
-		if addr := s.m.ProxyAddr(); addr != "" {
+		if addr := s.m.TaskProxyAddr(taskID); addr != "" {
 			// Both the recording proxy's address and the global proxy are full URLs already.
 			proxyStr = addr
 			if !strings.Contains(addr, "://") {
@@ -847,6 +859,29 @@ func (s *Server) httpProxyTransport(spec httpExec) (*http.Transport, string) {
 		}
 	}
 	return tr, proxyStr
+}
+
+// nonSecretHeaders are configured headers that describe the request rather
+// than authenticate it; they stay readable in recorded evidence.
+var nonSecretHeaders = map[string]bool{
+	"Accept": true, "Accept-Encoding": true, "Accept-Language": true, "Content-Type": true,
+	"Content-Length": true, "Host": true, "User-Agent": true,
+}
+
+// recordedSecretHeaders returns the values, as sent, of the tool's configured
+// headers that the recorder must not store.
+func recordedSecretHeaders(configured map[string]string, sent http.Header) map[string]string {
+	out := map[string]string{}
+	for k := range configured {
+		name := http.CanonicalHeaderKey(strings.TrimSpace(k))
+		if nonSecretHeaders[name] {
+			continue
+		}
+		if v := sent.Get(name); v != "" {
+			out[name] = v
+		}
+	}
+	return out
 }
 
 // systemCertPool is x509.SystemCertPool; tests replace it.

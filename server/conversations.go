@@ -18,6 +18,7 @@ import (
 	"github.com/mkilijanek/artex/intercept"
 	"github.com/mkilijanek/artex/sandbox"
 	"github.com/mkilijanek/artex/sidequestion"
+	"github.com/mkilijanek/artex/traffic"
 )
 
 const (
@@ -880,7 +881,11 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 	s.chatMu.Lock()
 	s.chatBusy[busyKey] = true
 	s.chatMu.Unlock()
-	s.runConversationSync(c, msg, busyKey)
+	// As runConversationSync, with the run's traffic reads scoped to the task
+	// whose finding or goal fired it (GHSA-g4mw-cg56-22h8).
+	ctx, cancel := s.conversationRunContext(c.ID, busyKey)
+	ctx = traffic.WithTaskScope(ctx, item.taskID)
+	s.runConversationTurn(ctx, cancel, c, msg, busyKey)
 }
 
 // firstLine returns a single-line, length-capped preview (shared with summaries).
