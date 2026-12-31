@@ -11,9 +11,9 @@ artifacts and the owner has approved the promotion.
 |---|---|
 | Built and verified before promotion | Every image is built once and pushed **by digest only** into a private staging package (`ghcr.io/<owner>/artex-staging`, `-staging-runner`, `-staging-worker`, `-staging-egress-proxy`, `-staging-signal`). The archives and `SHA256SUMS` are built and checked in the same run. |
 | B10 / B13 / B14 on the real digests | `verify-images` scans each staged digest with trivy (pinned version and archive checksum) and requires every HIGH/CRITICAL (package, ID) to be listed for that image in the appendix of `docs/release/<version>-residual-risk.md` (`scripts/release/scan-register-gate.py`); it checks the SPDX SBOM and the SLSA provenance on each digest. `release-assets` checks `SHA256SUMS`. `security-audit` audits the candidate commit with `release_candidate` and `candidate_sha` (B14). |
-| Promoted without a rebuild | `promote-images` copies each verified digest to its public package with `docker buildx imagetools create` and asserts that every new tag resolves to the verified digest, then checks SBOM and provenance again on the public reference. |
+| Promoted without a rebuild | `promote-images` (`scripts/release/promote-digests.sh`) validates the whole manifest first, then copies each verified digest to its public package with `docker buildx imagetools create` and asserts that every new tag resolves to the verified digest, then checks SBOM and provenance again on the public reference. |
 | Nothing public before validation and approval | No staging package may be anonymously readable (`scripts/release/ghcr-private-probe.sh`, before and after the push; it fails closed when it cannot tell). `promote-images` runs in the `release-publish` environment and needs every validation job; the public version tags, `latest-m` (moved last) and the GitHub Release (`publish-release`, created as a draft, asset digests checked, then published) come only after the approval. |
-| A failed check blocks publication | `promote-images` needs `preflight`, `stage-images`, `verify-images`, `release-assets`, `security-audit`, `signal-test` and `manifest`; a failed, cancelled or skipped job stops it. The preflight of a release run refuses to start when `release-publish` has no required reviewer, when the version already has a public image tag or a GitHub Release, or when an existing tag points elsewhere. |
+| A failed check blocks publication | `promote-images` needs `preflight`, `stage-images`, `verify-images`, `release-assets`, `security-audit`, `signal-test`, `verify-config` (the example deployment's `ARTEX_VERSION` equals the version) and `manifest`; a failed, cancelled or skipped job stops it. The preflight of a release run refuses to start when `release-publish` has no required reviewer, when the version already has a public image tag or a GitHub Release, or when an existing tag points elsewhere. |
 
 The workflow never creates, moves or deletes a git tag. There is no tag-push trigger: pushing `vX.Y.Zm` publishes
 nothing (the `security-audit` workflow still runs on it). The former Docker Hub job is removed: it rebuilt the image
@@ -23,9 +23,11 @@ on a tag push, outside the verified path, and was never enabled.
 
 1. **Environment `release-publish`**: Settings → Environments → New environment `release-publish`; *Required
    reviewers*: the owner; *Deployment branches and tags*: selected branches `release-candidate/*` (and `main` if
-   releases are dispatched from it). A release run fails in `preflight` until it exists with a required reviewer.
-   (`release-rehearsal` is created automatically, unprotected, by the first rehearsal run; it only ever copies into
-   private packages. Protect it too if you want to approve rehearsals.)
+   releases are dispatched from it). Leave *Prevent self-review* off: the run is dispatched with the owner's account,
+   and self-review blocking would make the approval impossible. *Allow administrators to bypass* lets an admin skip
+   the approval; turn it off if the approval must never be skipped. A release run fails in `preflight` until the
+   environment exists with a required reviewer. Rehearsals use no environment (job `rehearsal-copy`, private
+   packages only).
 2. **Staging and rehearsal packages stay private.** GitHub creates a new package of a personal account as private,
    and a package linked to a repository does not inherit the repository's visibility. The first rehearsal creates
    `artex-staging*` and `artex-rehearsal*`; check under Packages that all ten are *Private* and never change that.
@@ -49,6 +51,9 @@ gh workflow run release.yml -R mkilijanek/ARTEX --ref "release-candidate/$VERSIO
 gh workflow run release.yml -R mkilijanek/ARTEX --ref "release-candidate/$VERSION" \
   -f version="$VERSION" -f candidate_sha="$SHA" -f mode=release
 ```
+
+Before the release run, `example-deployment/example.env` must set `ARTEX_VERSION=$VERSION` (checked by
+`verify-config`).
 
 In a release run, when every check has passed the run waits at `promote-images`:
 
@@ -78,6 +83,13 @@ tags exist:
   patch version.
 
 ## Not covered
+
+- **Fresh scan at run time.** The images are built with `pull` and `no-cache` from unpinned Debian/Python bases and
+  scanned with a fresh trivy DB, so a HIGH or CRITICAL published between the RC freeze and the release run fails the
+  register gate. Registering it changes the register, i.e. a new RC SHA. That is the fail-closed behaviour; plan for it.
+- **Scanner version.** The workflow pins trivy 0.77.0. The v0.9.0m register was produced with trivy 0.52.2; the two
+  versions report the panel's npm findings differently (0.77.0 lists packages bundled in npm, e.g. `cross-spawn`,
+  where 0.52.2 lists `nodejs`), so the register must be reconciled under 0.77.0 before the release run.
 
 - The register gate checks that each finding is *registered* for that image, not that its recorded disposition is
   still adequate; that judgement stays with the reviewer who approves the promotion.

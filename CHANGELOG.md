@@ -17,12 +17,15 @@ All notable changes to this project are documented in this file. The format is b
   archives; B14, the security audit of the candidate commit with `candidate_sha`.
 - `promote-images` runs only after every check has passed and the owner approved the `release-publish` environment
   (a release run fails at the start if that environment has no required reviewer). It copies the verified digests
-  to the public packages without a rebuild, asserts that each public tag resolves to the verified digest, checks SBOM
+  to the public packages without a rebuild (`scripts/release/promote-digests.sh`; rehearsals copy into private
+  `artex-rehearsal*` packages in a separate job without an environment), asserts that each public tag resolves to the verified digest, checks SBOM
   and provenance again, moves `latest-m` last and attests the signal image. `publish-release` then creates the GitHub
   Release as a draft, checks its asset digests against `SHA256SUMS`, and publishes it. The workflow never creates a
   tag: the owner's signed tag must be on the candidate before the approval.
 - SLSA provenance (`mode=max`) is now explicit on all five images; `scripts/sign-release.sh` also signs the
   `artex-signal` digest. The never-enabled Docker Hub job, which rebuilt the image on a tag push, is removed.
+- `example-deployment/example.env` pins `ARTEX_VERSION=v0.9.0m` (was the stale `v0.6.0m`); the release run fails
+  (`verify-config`) unless it names the version being released.
 - Runbook: `docs/release/RELEASE-PROCESS.md`.
 
 ### Fixed: leftover ASM run-files ZIP stage files are removed at start (Refs #698, Refs #603, Refs #559; owner-approved freeze exception)

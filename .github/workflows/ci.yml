@@ -209,9 +209,11 @@ jobs:
       # shellcheck is preinstalled on the ubuntu runners. -S warning: the scripts
       # currently have only info-level notes (intentional A && B || C chains in
       # update.sh, an unquoted glob in backup.sh's prune), so fail on warnings.
-      - run: shellcheck -S warning install.sh update.sh start.sh scripts/backup.sh scripts/restore.sh scripts/task-containers.sh scripts/upgrade-gate.sh scripts/sigma-compiler-gate.sh scripts/security-audit.sh scripts/db-test-partitions.sh docker/profiles/check-profile.sh docker/profiles/run-check.sh scripts/sign-release.sh scripts/release/ghcr-private-probe.sh
+      - run: shellcheck -S warning install.sh update.sh start.sh scripts/backup.sh scripts/restore.sh scripts/task-containers.sh scripts/upgrade-gate.sh scripts/sigma-compiler-gate.sh scripts/security-audit.sh scripts/db-test-partitions.sh docker/profiles/check-profile.sh docker/profiles/run-check.sh scripts/sign-release.sh scripts/release/ghcr-private-probe.sh scripts/release/promote-digests.sh scripts/release/promote-digests-test.sh
       # The B10 register gate of release.yml (scan-register-gate.py), against fixtures and this tree's register.
       - run: python3 -I scripts/release/test_scan_register_gate.py
+      # Promotion order and refusals of promote-digests.sh, with a stub docker (no registry).
+      - run: scripts/release/promote-digests-test.sh
 
   web:
     runs-on: ubuntu-latest
