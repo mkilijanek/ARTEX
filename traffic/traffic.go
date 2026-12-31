@@ -16,6 +16,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -219,7 +220,15 @@ type Traffic struct {
 	// through (nil = dial targets directly). Both the intercepted and the
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
 	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
+	// An https:// proxy is reached through the verifying relay (upstream_relay.go).
 	upstream atomic.Pointer[url.URL]
+	// The private loopback relay to an https:// upstream proxy, started on first use.
+	relayOnce sync.Once
+	relay     *Forwarder
+	relayURL  *url.URL
+	relayErr  error
+	// upstreamRoots replaces the system roots for the relay's proxy verification; tests only.
+	upstreamRoots *x509.CertPool
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -288,7 +297,10 @@ func Open(dir, addr string) (*Traffic, error) {
 	// a direct dial. When a global egress proxy IS configured (SetUpstreamProxy),
 	// every captured request — intercepted AND transparently tunneled — is
 	// forwarded through it instead, so no host leaks the real source IP.
-	p.SetUpstreamProxy(func(*http.Request) (*url.URL, error) { return t.upstream.Load(), nil })
+	// SslInsecure above is the target-side policy only: go-mitmproxy would apply
+	// it to an https:// upstream proxy too, so such a proxy is reached through a
+	// relay that verifies it (recorderUpstream, upstream_relay.go; #868).
+	p.SetUpstreamProxy(t.recorderUpstream)
 	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
 	// can't intercept without breaking (see maybePassthrough). Those are tunneled
 	// transparently so the request still reaches the target instead of being killed.
@@ -453,6 +465,7 @@ func (t *Traffic) Close() error {
 	if t.proxy != nil {
 		_ = t.proxy.Close()
 	}
+	t.closeUpstreamRelay()
 	t.reaping.Wait()
 	if t.highWaterSet.Load() {
 		// Every row this process wrote is filtered; moving the mark keeps the
