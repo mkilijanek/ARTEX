@@ -42,6 +42,21 @@ func TestAssetGateCanonicalEquivalence(t *testing.T) {
 		{"cidr vs v4-mapped candidate", rule("cidr", "10.0.0.0/8"), nil, []string{"::ffff:10.1.2.3"}, nil, true},
 		{"cidr vs url host decimal ip", rule("cidr", "127.0.0.0/8"), nil, nil, []string{"http://2130706433/"}, true},
 		{"fuzzy_ip upper-case rule", rule("fuzzy_ip", "2001:DB8:"), nil, []string{"2001:db8::5"}, nil, true},
+		// legacy IPv4 spellings in the IP field (inet_aton: short, decimal, hex, octal)
+		{"exact_ip ip field short form", rule("exact_ip", "127.0.0.1"), nil, []string{"127.1"}, nil, true},
+		{"exact_ip ip field decimal", rule("exact_ip", "127.0.0.1"), nil, []string{"2130706433"}, nil, true},
+		{"exact_ip ip field hex short", rule("exact_ip", "127.0.0.1"), nil, []string{"0x7f.1"}, nil, true},
+		{"exact_ip ip field octal", rule("exact_ip", "127.0.0.1"), nil, []string{"0177.0.0.1"}, nil, true},
+		{"exact_ip ip field hex whole", rule("exact_ip", "127.0.0.1"), nil, []string{"0x7F000001"}, nil, true},
+		{"cidr ip field short form", rule("cidr", "10.0.0.0/8"), nil, []string{"10.1"}, nil, true},
+		{"cidr ip field octal", rule("cidr", "10.0.0.0/8"), nil, []string{"012.0.0.1"}, nil, true},
+		{"cidr ip field decimal", rule("cidr", "169.254.0.0/16"), nil, []string{"2852039166"}, nil, true},
+		{"fuzzy_ip ip field short form", rule("fuzzy_ip", "127.0.0."), nil, []string{"127.1"}, nil, true},
+		// IPv4 embedded in IPv6 (ipembed.Forms) is seen by block rules
+		{"cidr vs NAT64", rule("cidr", "169.254.0.0/16"), nil, []string{"64:ff9b::a9fe:a9fe"}, nil, true},
+		{"exact_ip vs 6to4", rule("exact_ip", "10.1.2.3"), nil, []string{"2002:a01:203::1"}, nil, true},
+		{"exact_ip vs IPv4-compatible", rule("exact_ip", "127.0.0.1"), nil, []string{"::127.0.0.1"}, nil, true},
+		{"cidr vs NAT64 url host", rule("cidr", "10.0.0.0/8"), nil, nil, []string{"http://[64:ff9b::a01:203]/"}, true},
 		// negatives: legitimate targets stay allowed
 		{"neg: lookalike not .gov", rule("fuzzy_domain", ".gov"), []string{"gov-news.example.com"}, nil, nil, false},
 		{"neg: different host", rule("exact_domain", "blocked.example"), []string{"allowed.example"}, nil, nil, false},
@@ -76,8 +91,28 @@ func TestAssetGateAllowRulesCanonical(t *testing.T) {
 			t.Errorf("uncanonicalisable host %q allowed with block rules enabled", d)
 		}
 	}
+	// IP fields: a legacy IPv4 spelling is judged as its address by an allow rule; a
+	// value that is not an address is refused while rules are enabled (fail closed);
+	// an IPv4 embedded in an IPv6 candidate never satisfies an allow rule.
+	allowIP := []AssetInterceptRule{{Kind: "cidr", Pattern: "203.0.113.0/24", Enabled: true}}
+	if got := EvaluateAssetGate(nil, allowIP, nil, []string{"0313.0.0161.7"}, nil); !got.Allowed {
+		t.Errorf("octal spelling of an allowed address refused: %s", got.Reason)
+	}
+	for _, bad := range []string{"127.0.0.1.evil", "0x7g.1", "1.2.3.4.5", "999.1.1.1"} {
+		if got := EvaluateAssetGate(rulesBlockLoopback, nil, nil, []string{bad}, nil); got.Allowed {
+			t.Errorf("unparseable IP field %q allowed with block rules enabled", bad)
+		}
+		if got := EvaluateAssetGate(nil, allowIP, nil, []string{bad}, nil); got.Allowed {
+			t.Errorf("unparseable IP field %q allowed with allow rules enabled", bad)
+		}
+	}
+	if got := EvaluateAssetGate(nil, allowIP, nil, []string{"64:ff9b::cb00:7107"}, nil); got.Allowed {
+		t.Error("NAT64 form of an allowed IPv4 satisfied the allow rule")
+	}
 	// No enabled rule: the gate is inert, as before.
 	if got := EvaluateAssetGate(nil, nil, []string{"bad\u3002\u3002gov"}, nil, nil); !got.Allowed {
 		t.Errorf("inert gate refused: %s", got.Reason)
 	}
 }
+
+var rulesBlockLoopback = []AssetInterceptRule{{Kind: "cidr", Pattern: "127.0.0.0/8", Enabled: true}}
