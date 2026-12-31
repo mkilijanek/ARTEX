@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-spider_mpa.py <BASE_URL> <OUTDIR> [--cookie "k=v; k2=v2"] [--max 200] [--depth 4]
+spider_mpa.py <BASE_URL> <OUTDIR> [--cookie "k=v; k2=v2"] [--max 200] [--depth 4] [--insecure]
 
 Reference template — not a turnkey product. Adjust --exclude, cookie, depth/max and other same-domain policies for the target before running.
 
@@ -13,12 +13,26 @@ the same origin and extracts:
   - api_inline.txt : url-ish strings found in inline <script> / onclick (fetch/ajax)
 
 Stdlib only. Same-origin, bounded, polite. Provide --cookie for an authed crawl.
+
+TLS certificates and host names are verified (the system store; SSL_CERT_FILE names another bundle), so the
+--cookie session is only sent over a verified connection. --insecure turns verification off for a lab target with a
+self-signed certificate: anyone on the path can then read the session. It prints a warning.
 """
 import sys, os, re, ssl, argparse, urllib.error, urllib.request, urllib.parse, time
 from html.parser import HTMLParser
 from collections import deque
 
-CTX = ssl.create_default_context(); CTX.check_hostname = False; CTX.verify_mode = ssl.CERT_NONE
+INSECURE_WARNING = ("[!] --insecure: TLS certificates and host names are NOT verified; anyone on the network path "
+                    "can read the --cookie session. Use it only for a lab target with a self-signed certificate.")
+
+
+def tls_context(insecure=False):
+    """The TLS context of the crawl: verified by default; certificate and host name checks off only for --insecure."""
+    ctx = ssl.create_default_context()
+    if insecure:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
 UA = "Mozilla/5.0 (spa-api-recon spider)"
 _env_ua = os.environ.get("ARTEX_USER_AGENT")
 if _env_ua:  # set by the server only when the User-Agent switch shows one
@@ -55,7 +69,11 @@ class SameOriginRedirects(urllib.request.HTTPRedirectHandler):
             return None
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
-OPENER = urllib.request.build_opener(urllib.request.HTTPSHandler(context=CTX), SameOriginRedirects())
+def build_opener(insecure=False):
+    return urllib.request.build_opener(urllib.request.HTTPSHandler(context=tls_context(insecure)), SameOriginRedirects())
+
+OPENER = build_opener()
+_tls_warned = set()
 
 def fetch(url, cookie):
     h = {"User-Agent": UA}
@@ -67,6 +85,15 @@ def fetch(url, cookie):
             return r.read().decode("utf-8", "ignore"), ct
     except urllib.error.HTTPError as e:  # also an unfollowed redirect
         e.close()
+        return "", ""
+    except urllib.error.URLError as e:
+        # a certificate that does not verify ends the handshake before the request (and the cookie) is sent
+        if isinstance(e.reason, ssl.SSLCertVerificationError):
+            o = http_origin(url)
+            if o not in _tls_warned:
+                _tls_warned.add(o)
+                print(f"[!] TLS certificate of {url} not verified ({e.reason.verify_message}); nothing was sent. "
+                      "For a lab target with a self-signed certificate pass --insecure.", file=sys.stderr)
         return "", ""
     except Exception:
         return "", ""
@@ -107,7 +134,13 @@ def main():
     ap.add_argument("--cookie", default=""); ap.add_argument("--max", type=int, default=200)
     ap.add_argument("--depth", type=int, default=4); ap.add_argument("--delay", type=float, default=0.1)
     ap.add_argument("--include", default=""); ap.add_argument("--exclude", default="logout|signout|delete|remove|destroy")
+    ap.add_argument("--insecure", action="store_true",
+                    help="do not verify TLS certificates or host names (lab targets with self-signed certificates only)")
     args = ap.parse_args()
+    global OPENER
+    OPENER = build_opener(args.insecure)
+    if args.insecure:
+        print(INSECURE_WARNING, file=sys.stderr)
     base = args.base if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", args.base) else "https://" + args.base
     crawl_origin = http_origin(base)
     if crawl_origin is None:

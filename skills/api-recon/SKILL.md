@@ -148,10 +148,10 @@ Fetch the entry HTML and **create `OUTDIR`** (do not modify the skill's `scripts
 - **MPA**: SSR + `<form>`, no endpoint bundle → after gate A:
 
 ```bash
-python3 recon/spider_mpa.py <BASE_URL> <OUTDIR> [--cookie "session=..."] [--max 300] [--depth 5] [--exclude "logout|delete|destroy"]
+python3 recon/spider_mpa.py <BASE_URL> <OUTDIR> [--cookie "session=..."] [--max 300] [--depth 5] [--exclude "logout|delete|destroy"] [--insecure]
 ```
 
-Produces `forms.txt`, `links.txt`, `api_inline.txt`. For an SPA, if forms ≈ 0 → switch to Phase 1.
+Produces `forms.txt`, `links.txt`, `api_inline.txt`. TLS certificates and host names are verified, so the `--cookie` session only goes over a verified connection; `--insecure` (lab targets with self-signed certificates only, prints a warning) turns that off. For an SPA, if forms ≈ 0 → switch to Phase 1.
 
 ---
 
