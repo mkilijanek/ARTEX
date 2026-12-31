@@ -18,8 +18,12 @@ import (
 //   - img-src/connect-src/font-src/media-src: the panel's own origin (plus inline data: and blob: images and fonts);
 //   - script-src: the panel's own files plus exactly the inline scripts of the page being served (Next's static export
 //     inlines its bootstrap and the theme boot script), by SHA-256 hash; no 'unsafe-inline', no 'unsafe-eval';
-//   - style-src keeps 'unsafe-inline': the export carries style attributes and the UI kit sets inline styles. A style
-//     cannot run script, and with img-src/font-src limited to the origin it cannot fetch from elsewhere either;
+//   - style-src keeps 'unsafe-inline': four libraries insert <style> elements at run time (measured with style-src
+//     'self': sonner's toaster CSS, vaul's drawer CSS, React's hoisted <style> of the chart colours (components/ui/
+//     chart.tsx, selectors built from a per-render id) and react-remove-scroll's scroll lock (gap computed at run time,
+//     used by the Radix dialogs). The last two change per render, so no hash can name them, and a nonce would need a
+//     per-response nonce in a static export. A style cannot run script, and with img-src/font-src limited to the
+//     origin it cannot fetch from elsewhere either;
 //   - no plugins, no frames, no framing of the panel, no <base> or form posts elsewhere.
 const webuiCSPBase = "default-src 'self'; " +
 	"style-src 'self' 'unsafe-inline'; " +
