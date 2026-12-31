@@ -332,6 +332,44 @@ func TestLegacyLLMKeyBoundToEndpoint(t *testing.T) {
 	}
 }
 
+// Combination: another stored profile renamed to "default" through POST /api/llm/profiles (same
+// endpoint, allowed), then moved by the legacy endpoint to a keyless format on another base.
+func TestLegacyLLMRenamedProfileKeyBoundToEndpoint(t *testing.T) {
+	s, m := llmBindEnv(t)
+	stored, _ := headerCanary(t)
+	other, otherLeaks := headerCanary(t)
+	// keep exactly one "default": park an existing one under another name for this test
+	if old := defaultProfileID(t, m); old != 0 {
+		if _, err := m.pg.Exec("UPDATE llm_profiles SET name=$1 WHERE id=$2", uniq("parked-default"), old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pid, err := m.pg.SaveProfile(&db.LLMProfile{Name: uniq("bind-other"), Format: "openai", Model: "m", BaseURL: stored.URL + "/v1", APIKey: bindMarker})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := postHandler(t, s.pgSaveProfile, "/api/llm/profiles", map[string]any{"id": pid, "name": "default", "format": "openai", "model": "m", "base_url": stored.URL + "/v1", "streaming": false}); rec.Code != http.StatusOK {
+		t.Fatalf("rename: %d %s", rec.Code, rec.Body.String())
+	}
+	if p, _ := m.pg.ProfileByID(pid); p == nil || p.APIKey != bindMarker {
+		t.Fatal("same-endpoint rename lost the key")
+	}
+	if err := m.pg.SetActiveProfile(pid); err != nil {
+		t.Fatal(err)
+	}
+	if rec := postHandler(t, s.setLLM, "/api/llm", map[string]any{"provider": "ollama", "model": "m", "base_url": other.URL + "/v1"}); rec.Code != http.StatusOK {
+		t.Fatalf("switch: %d %s", rec.Code, rec.Body.String())
+	}
+	p, _ := m.pg.ProfileByID(pid)
+	if p == nil || p.APIKey != "" || p.APIKeyHint != "" {
+		t.Fatal("renamed profile kept its key on the new endpoint")
+	}
+	postHandler(t, s.testLLM, "/api/llm/test", map[string]any{"profile_id": pid, "streaming": false})
+	if otherLeaks.Load() != 0 {
+		t.Fatalf("stored key reached the new endpoint %d times", otherLeaks.Load())
+	}
+}
+
 // Legitimate uses keep working: an Ollama gateway keeps its key on a same-endpoint edit, and a
 // key-requiring format moved without a key is still a 400 that changes nothing.
 func TestLegacyLLMSameEndpointKeepsKey(t *testing.T) {
