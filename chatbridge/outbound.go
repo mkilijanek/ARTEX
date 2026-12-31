@@ -6,8 +6,12 @@ import (
 	"errors"
 	"io"
 	"regexp"
+	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // A chat app is an external data surface: messages leave the deployment,
@@ -26,7 +30,11 @@ import (
 //     URLs, Authorization and Cookie headers, bearer tokens, JWTs, well-known
 //     API key formats, curl -u, session cookies and key=value pairs whose key
 //     names a password, secret, token or key, quoted values included, also
-//     when the quotes are backslash-escaped (JSON inside a string, GHSA-hx8x).
+//     when the quotes are backslash-escaped (JSON inside a string, GHSA-hx8x),
+//     and command-line password forms (mysql -p, --password VALUE, sshpass -p,
+//     redis-cli -a, /p:, -U user%pass, user:pass@host).
+//   - Invisible format characters are dropped and the text is NFKC-normalized
+//     first, so they can neither split a key or a secret nor hide text.
 //
 // Pattern masking cannot know every shape a credential takes. That is why
 // excerpts are an opt-in and the full text stays in ARTEX.
@@ -37,10 +45,12 @@ const Redacted = "[redacted]"
 // CodeOmitted replaces a dropped code block.
 const CodeOmitted = "[code block omitted, open ARTEX to see it]"
 
-const secretKey = `[a-z0-9_.-]*(?:password|passwd|passphrase|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|credential|sessid|session[_-]?id|auth)[a-z0-9_.-]*`
+const secretKey = `[a-z0-9_.-]*(?:password|passwd|passphrase|passcode|pwd|secret|token|api[_ .-]?key|access[_ .-]?key|private[_ .-]?key|client[_ .-]?secret|credential|sessid|session[_ .-]?id|auth)[a-z0-9_.-]*`
+
+// secretWord are short credential names that are matched only as a whole word (pass, not bypass).
+const secretWord = `pass|pw|pin|otp`
 
 var (
-	fencedCodeRe   = regexp.MustCompile("(?s)(```|~~~).*?(```|~~~|$)")
 	indentedCodeRe = regexp.MustCompile(`(?m)(?:^(?: {4}|\t)[^\n]*(?:\n|$))+`)
 	privateKeyRe   = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
 	urlUserinfoRe  = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/?#@]+@`)
@@ -50,12 +60,179 @@ var (
 	jwtRe          = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}`)
 	apiKeyRe       = regexp.MustCompile(`\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,})`)
 	sessionIDRe    = regexp.MustCompile(`(?i)\b((?:[a-z0-9_-]+\.)?sid|[a-z0-9_]*sess[a-z0-9_]*)(\s*=\s*)[^\s"',;&]+`)
-	// The quotes around key and value may be backslash-escaped any number of times: \"password\":\"...\" is how a
-	// credential looks inside a JSON string (GHSA-hx8x).
-	secretKVRe = regexp.MustCompile(`(?i)\b(` + secretKey + `)(\\*["']?\s*[:=]\s*)(\\*"[^"\n]*?\\*"|\\*'[^'\n]*?\\*'|[^\s"',;&]+)`)
-	// secretNameRe is a JSON key or header name whose value is a credential.
-	secretNameRe = regexp.MustCompile(`(?i)^(?:` + secretKey + `|(?:proxy-)?authorization|cookie|set-cookie|x-api-key|x-auth-token)$`)
+	// Command-line password forms: a credential flag with its value as the next word, mysql -pVALUE, the -p/-a value
+	// of tools that take a password that way, xfreerdp /p:VALUE, smbclient -U user%VALUE and user:VALUE@host
+	// (impacket, ssh-style targets).
+	cliSecretFlagRe = regexp.MustCompile(`(?i)((?:^|\s)--?(?:` + secretKey + `|` + secretWord + `)\s+)("[^"\n]*"|'[^'\n]*'|[^\s"']\S*)`)
+	mysqlPwRe       = regexp.MustCompile(`((?i:\b(?:mysql|mysqldump|mysqladmin|mysqlshow|mysqlimport|mysqlcheck|mariadb[a-z-]*))\b[^\n;|&]*?\s-p)("[^"\n]*"|'[^'\n]*'|[^\s"']\S*)`)
+	toolPwFlagRe    = regexp.MustCompile(`((?i:\b(?:sshpass|hydra|nxc|netexec|crackmapexec|cme|medusa|ncrack|patator|evil-winrm|smbmap|kerbrute|rdesktop|wmiexec|psexec|smbexec))\b[^\n;|&]*?\s-p\s*)("[^"\n]*"|'[^'\n]*'|\S+)`)
+	redisPwRe       = regexp.MustCompile(`((?i:\bredis-cli)\b[^\n;|&]*?\s-a\s*)("[^"\n]*"|'[^'\n]*'|\S+)`)
+	slashPwRe       = regexp.MustCompile(`(?i)((?:^|\s)/p(?:assword)?:)("[^"\n]*"|'[^'\n]*'|\S+)`)
+	smbUserPwRe     = regexp.MustCompile(`((?:^|\s)-U\s*['"]?[^\s%'"]+%)([^\s'"]+)`)
+	userPassAtRe    = regexp.MustCompile(`\b([A-Za-z0-9_.$-]+(?:/[A-Za-z0-9_.$-]+)?):([^@\s/:'"]+)@([A-Za-z0-9\[])`)
+	// secretPairKeyRe finds a credential key and its separator; maskSecretPairs then reads the value. The quotes around
+	// key and value may be backslash-escaped any number of times: \"password\":\"...\" is how a credential looks
+	// inside a JSON string (GHSA-hx8x).
+	secretPairKeyRe = regexp.MustCompile(`(?i)\b(?:` + secretKey + `|(?:` + secretWord + `)\b)\\*["']?\s*[:=]\s*`)
 )
+
+// credentialNames are the normalized names (folded, letters and digits only) that make a JSON key or header a
+// credential when the name contains them; credentialWords when the name is exactly one of them.
+var (
+	credentialNames = []string{"password", "passwd", "passphrase", "passcode", "pwd", "secret", "token", "apikey",
+		"accesskey", "privatekey", "credential", "sessid", "sessionid", "auth", "cookie", "bearer", "jwt", "signature"}
+	credentialWords = map[string]bool{"pass": true, "pw": true, "pin": true, "otp": true, "totp": true, "sid": true}
+)
+
+// normalizeName is a key or header name as compared with the credential names: NFKC, letters and digits only (spaces,
+// separators and invisible characters dropped), each letter case-folded over its whole Unicode fold orbit, as JSON
+// key matching does.
+func normalizeName(name string) string {
+	var b strings.Builder
+	for _, r := range norm.NFKC.String(name) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(foldRune(r))
+		}
+	}
+	return b.String()
+}
+
+// foldRune maps r to one representative of its case-fold orbit (s, S and ſ give the same rune).
+func foldRune(r rune) rune {
+	m := r
+	for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+		if f < m {
+			m = f
+		}
+	}
+	return unicode.ToLower(m)
+}
+
+// IsSecretName reports whether a JSON key or header name names a credential.
+func IsSecretName(name string) bool {
+	n := normalizeName(name)
+	if n == "" {
+		return false
+	}
+	if credentialWords[n] {
+		return true
+	}
+	for _, c := range credentialNames {
+		if strings.Contains(n, c) {
+			return true
+		}
+	}
+	return false
+}
+
+// maskSecretPairs masks the value after every credential key in free text. A quoted value ends at the same quote
+// with the same number of backslashes before it as the opening one, so a value cannot end inside an escaped quote of
+// a later pair; a quote that is never closed masks to the end of the line.
+func maskSecretPairs(s string) string {
+	var out strings.Builder
+	pos := 0
+	for pos < len(s) {
+		loc := secretPairKeyRe.FindStringIndex(s[pos:])
+		if loc == nil {
+			break
+		}
+		vs := pos + loc[1]
+		ve := secretValueEnd(s, vs)
+		out.WriteString(s[pos:vs])
+		if ve > vs {
+			out.WriteString(Redacted)
+		}
+		pos = ve
+	}
+	out.WriteString(s[pos:])
+	return out.String()
+}
+
+func secretValueEnd(s string, i int) int {
+	n := 0
+	for i+n < len(s) && s[i+n] == '\\' {
+		n++
+	}
+	if i+n < len(s) && (s[i+n] == '"' || s[i+n] == '\'') {
+		q := s[i+n]
+		for j := i + n + 1; j < len(s); j++ {
+			if s[j] == '\n' {
+				return j
+			}
+			if s[j] != q {
+				continue
+			}
+			k := 0
+			for j-1-k > i+n && s[j-1-k] == '\\' {
+				k++
+			}
+			if k == n {
+				return j + 1
+			}
+		}
+		return len(s)
+	}
+	j := i
+	for j < len(s) && !strings.ContainsRune(" \t\r\n\"',;&", rune(s[j])) {
+		j++
+	}
+	return j
+}
+
+// dropFencedCode replaces fenced code with CodeOmitted (GHSA-mrv3). A fence is a run of three or more backticks or
+// tildes anywhere in the text, info string or not; it is closed only by a later run of the same character that is at
+// least as long, so a longer fence around a shorter one, a tilde fence inside a backtick fence and the other way round
+// all stay hidden. A fence that is never closed hides everything after it: fail closed.
+func dropFencedCode(s string) string {
+	var out strings.Builder
+	i := 0
+	for i < len(s) {
+		open, n := nextFence(s, i, 0, 0)
+		if open < 0 {
+			break
+		}
+		c := s[open]
+		out.WriteString(s[i:open])
+		out.WriteString(CodeOmitted)
+		closeAt, m := nextFence(s, open+n, c, n)
+		if closeAt < 0 {
+			return out.String()
+		}
+		i = closeAt + m
+	}
+	out.WriteString(s[i:])
+	return out.String()
+}
+
+// nextFence finds the next run of three or more backticks or tildes from i. With c set, only runs of c at least min
+// long count. It returns the start and the length of the run, or -1.
+func nextFence(s string, i int, c byte, min int) (int, int) {
+	for i < len(s) {
+		b := s[i]
+		if b != '`' && b != '~' {
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && s[j] == b {
+			j++
+		}
+		if n := j - i; n >= 3 && (c == 0 || (b == c && n >= min)) {
+			return i, n
+		}
+		i = j
+	}
+	return -1, 0
+}
+
+// invisible drops format characters (zero-width spaces and joiners, bidi controls, soft hyphens): they can split a
+// key name or a secret and hide text from the person who reads the excerpt.
+func invisible(r rune) rune {
+	if unicode.Is(unicode.Cf, r) {
+		return -1
+	}
+	return r
+}
 
 // SafeText prepares untrusted text for a chat message: it drops code, masks
 // secrets and cuts the result to maxRunes runes (0 = no cut), marking a cut
@@ -76,20 +253,32 @@ func safeText(text string, secrets []string, maxRunes int) (string, bool) {
 			out = next
 		}
 	}
-	apply(fencedCodeRe.ReplaceAllString(out, CodeOmitted))
+	forms := secretForms(secrets)
+	for _, form := range forms {
+		apply(strings.ReplaceAll(out, form, Redacted))
+	}
+	apply(norm.NFKC.String(strings.Map(invisible, out)))
+	apply(dropFencedCode(out))
 	apply(indentedCodeRe.ReplaceAllString(out, CodeOmitted+"\n"))
 	apply(privateKeyRe.ReplaceAllString(out, Redacted))
-	for _, form := range secretForms(secrets) {
+	for _, form := range forms {
 		apply(strings.ReplaceAll(out, form, Redacted))
 	}
 	apply(urlUserinfoRe.ReplaceAllString(out, "${1}"+Redacted+"@"))
 	apply(authHeaderRe.ReplaceAllString(out, "${1}${2}"+Redacted))
 	apply(bearerRe.ReplaceAllString(out, "${1}${2}"+Redacted))
 	apply(curlUserRe.ReplaceAllString(out, "${1}"+Redacted))
+	apply(mysqlPwRe.ReplaceAllString(out, "${1}"+Redacted))
+	apply(toolPwFlagRe.ReplaceAllString(out, "${1}"+Redacted))
+	apply(redisPwRe.ReplaceAllString(out, "${1}"+Redacted))
+	apply(slashPwRe.ReplaceAllString(out, "${1}"+Redacted))
+	apply(smbUserPwRe.ReplaceAllString(out, "${1}"+Redacted))
+	apply(userPassAtRe.ReplaceAllString(out, "${1}:"+Redacted+"@${3}"))
+	apply(cliSecretFlagRe.ReplaceAllString(out, "${1}"+Redacted))
 	apply(jwtRe.ReplaceAllString(out, Redacted))
 	apply(apiKeyRe.ReplaceAllString(out, Redacted))
 	apply(sessionIDRe.ReplaceAllString(out, "${1}${2}"+Redacted))
-	apply(secretKVRe.ReplaceAllString(out, "${1}${2}"+Redacted))
+	apply(maskSecretPairs(out))
 	out = strings.TrimSpace(out)
 	if maxRunes > 0 && utf8.RuneCountInString(out) > maxRunes {
 		r := []rune(out)
@@ -108,13 +297,17 @@ func secretForms(secrets []string) []string {
 		if s = strings.TrimSpace(s); utf8.RuneCountInString(s) < 4 {
 			continue
 		}
-		e1 := jsonStringBody(s)
-		forms = append(forms, s)
-		if e1 != s {
-			forms = append(forms, e1, jsonStringBody(e1))
+		for _, v := range []string{s, norm.NFKC.String(strings.Map(invisible, s))} {
+			e1 := jsonStringBody(v)
+			forms = append(forms, v)
+			if e1 != v {
+				forms = append(forms, e1, jsonStringBody(e1))
+			}
 		}
 	}
-	return forms
+	// Longest first, so a longer spelling is not cut by a shorter one it contains.
+	slices.SortStableFunc(forms, func(a, b string) int { return len(b) - len(a) })
+	return slices.Compact(forms)
 }
 
 func jsonStringBody(s string) string {
@@ -214,7 +407,7 @@ func repeatsKeys(raw []byte) bool {
 		}
 		if top != nil && top.object && top.key {
 			if k, isKey := tok.(string); isKey {
-				lk := strings.ToLower(k)
+				lk := foldKey(k)
 				if top.seen[lk] {
 					return true
 				}
@@ -249,6 +442,12 @@ func repeatsKeys(raw []byte) bool {
 	}
 }
 
+// foldKey is a key as JSON matches keys: each rune folded over its case orbit (encoding/json treats ſ as s and the
+// Kelvin sign as k).
+func foldKey(k string) string {
+	return strings.Map(foldRune, k)
+}
+
 // pairNameKeys are the keys that name the header or field of a name/value pair.
 var pairNameKeys = map[string]bool{"name": true, "key": true, "header": true, "field": true}
 
@@ -263,7 +462,7 @@ func maskJSON(v any, secrets []string, depth int) (out any, changed, ok bool) {
 		// A name/value pair whose name is a credential field: every other member is its value.
 		pairSecret := false
 		for k, val := range t {
-			if s, isStr := val.(string); isStr && pairNameKeys[strings.ToLower(k)] && secretNameRe.MatchString(strings.TrimSpace(s)) {
+			if s, isStr := val.(string); isStr && pairNameKeys[normalizeName(k)] && IsSecretName(s) {
 				pairSecret = true
 			}
 		}
@@ -272,9 +471,9 @@ func maskJSON(v any, secrets []string, depth int) (out any, changed, ok bool) {
 			key, kch := safeText(k, secrets, 0)
 			changed = changed || kch
 			switch {
-			case secretNameRe.MatchString(strings.TrimSpace(k)):
+			case IsSecretName(k):
 				m[key], changed = Redacted, true
-			case pairSecret && !pairNameKeys[strings.ToLower(k)]:
+			case pairSecret && !pairNameKeys[normalizeName(k)]:
 				m[key], changed = Redacted, true
 			default:
 				mv, vch, vok := maskJSON(val, secrets, depth+1)

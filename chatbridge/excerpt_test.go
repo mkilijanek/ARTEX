@@ -40,6 +40,33 @@ func TestApprovalExcerptMasksEveryEncodingOfASecret(t *testing.T) {
 		{"task credential", mustJSON(t, map[string]string{"command": "login admin Correct-Horse-9"}), []string{"Correct-Horse-9"}},
 		{"task credential with a quote", mustJSON(t, map[string]string{"note": "pw " + taskSecret}), []string{"W0rd"}},
 		{"task credential with a quote, encoded twice", mustJSON(t, map[string]string{"cmd": "curl -d '" + mustJSON(t, map[string]string{"x": taskSecret}) + "'"}), []string{"W0rd"}},
+		// Review of #903 (G1): every row below reached the chat with the excerpt marked complete.
+		{"short key pass", `{"user":"admin","pass":"S-PASS"}`, []string{"S-PASS"}},
+		{"short key pw", `{"user":"admin","PW":"S-PW"}`, []string{"S-PW"}},
+		{"key with a space", `{"Api Key":"S-SPACE"}`, []string{"S-SPACE"}},
+		{"key with a dash", `{"api-key":"S-DASH"}`, []string{"S-DASH"}},
+		{"key upper snake", `{"API_KEY":"S-SNAKE"}`, []string{"S-SNAKE"}},
+		{"key with a zero-width space", "{\"pass\u200bword\":\"S-ZW\"}", []string{"S-ZW"}},
+		{"key with a bidi control", "{\"pass\u202eword\":\"S-BIDI\"}", []string{"S-BIDI"}},
+		{"key in fullwidth letters", "{\"\uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44\":\"S-FULL\"}", []string{"S-FULL"}},
+		{"key with long s", "{\"pa\u017f\u017fword\":\"S-LONGS\"}", []string{"S-LONGS"}},
+		{"unterminated quote", mustJSON(t, map[string]string{"command": `echo password="S-UNTERM tail`}), []string{"S-UNTERM", "tail"}},
+		{"unterminated escaped quote", mustJSON(t, map[string]string{"command": `echo {\"password\":\"S-UNESC tail`}), []string{"S-UNESC", "tail"}},
+		{"lazy match across pairs", mustJSON(t, map[string]string{"command": `password="S8 open and token=\"S9 x`}), []string{"S8", "S9"}},
+		{"mysql -p", mustJSON(t, map[string]string{"command": "mysql -u root -pS-MYSQL db"}), []string{"S-MYSQL"}},
+		{"mysqldump -p quoted", mustJSON(t, map[string]string{"command": "mysqldump -h 127.0.0.1 -p'S-DUMP x' db"}), []string{"S-DUMP"}},
+		{"--password value", mustJSON(t, map[string]string{"command": "tool --password S-LONGFLAG --verbose"}), []string{"S-LONGFLAG"}},
+		{"--password=value", mustJSON(t, map[string]string{"command": "wget --http-password=S-EQ http://127.0.0.1:9/"}), []string{"S-EQ"}},
+		{"PGPASSWORD", mustJSON(t, map[string]string{"command": "PGPASSWORD=S-PG psql -h 127.0.0.1"}), []string{"S-PG"}},
+		{"sshpass -p", mustJSON(t, map[string]string{"command": "sshpass -p S-SSHPASS ssh admin@127.0.0.1"}), []string{"S-SSHPASS"}},
+		{"hydra -p", mustJSON(t, map[string]string{"command": "hydra -l admin -p S-HYDRA 127.0.0.1 ssh"}), []string{"S-HYDRA"}},
+		{"redis-cli -a", mustJSON(t, map[string]string{"command": "redis-cli -h 127.0.0.1 -a S-REDIS ping"}), []string{"S-REDIS"}},
+		{"xfreerdp /p:", mustJSON(t, map[string]string{"command": "xfreerdp /u:admin /p:S-RDP /v:127.0.0.1"}), []string{"S-RDP"}},
+		{"smbclient -U user%pass", mustJSON(t, map[string]string{"command": "smbclient //127.0.0.1/c -U admin%S-SMB"}), []string{"S-SMB"}},
+		{"impacket user:pass@host", mustJSON(t, map[string]string{"command": "secretsdump.py lab/admin:S-IMPK@127.0.0.1"}), []string{"S-IMPK"}},
+		{"Authorization Basic", mustJSON(t, map[string]string{"command": "curl -H 'Authorization: Basic S-BASIC1234' http://127.0.0.1:9/"}), []string{"S-BASIC1234"}},
+		{"URL userinfo", mustJSON(t, map[string]string{"url": "http://admin:S-URLPW@127.0.0.1:9/"}), []string{"S-URLPW"}},
+		{"secret with a zero-width space", mustJSON(t, map[string]string{"note": "pw is Correct-\u200bHorse-9"}), []string{"Horse"}},
 		{"bearer token", mustJSON(t, map[string]string{"command": "curl -H 'X: y' --oauth2-bearer x; echo Bearer S-BEARER-123456"}), []string{"S-BEARER-123456"}},
 	}
 	secrets := []string{"Correct-Horse-9", taskSecret}
@@ -65,6 +92,8 @@ func TestApprovalExcerptKeepsOrdinaryInput(t *testing.T) {
 		`{"url":"https://target.example/login","method":"GET"}`,
 		`{"file_path":"/tmp/report.json","content":"{\"findings\":[1,2]}"}`,
 		`{"count":3,"dry_run":false,"note":null}`,
+		`{"command":"nmap -p 80,443 -sV 127.0.0.1","bypass_cache":false}`,
+		`{"command":"ssh -p 2222 admin@127.0.0.1","description":"spin up the compass check"}`,
 	} {
 		out, complete := ApprovalExcerpt([]byte(in), []string{"Correct-Horse-9"}, 0)
 		if !complete || out == "" {
@@ -87,6 +116,11 @@ func TestApprovalExcerptReportsEveryLoss(t *testing.T) {
 		{"repeated key", `{"command":"ls","command":"rm -rf /tmp/x"}`},
 		{"repeated key in another case", `{"command":"ls","COMMAND":"rm -rf /tmp/x"}`},
 		{"repeated key in nested JSON string", `{"body":"{\"a\":1,\"A\":2}"}`},
+		{"four-backtick fence around a three-backtick one", mustJSON(t, map[string]string{"text": "````\n```\n```\nhidden\n````"})},
+		{"repeated key under JSON case folding", "{\"s\":\"a\",\"\u017f\":\"b\"}"},
+		{"repeated key with the Kelvin sign", "{\"k\":\"a\",\"\u212a\":\"b\"}"},
+		{"invisible character in a value", mustJSON(t, map[string]string{"command": "rm -rf /tmp/\u202ex"})},
+		{"zero-width character in a value", mustJSON(t, map[string]string{"command": "ls\u200b"})},
 	}
 	for _, c := range cases {
 		if _, complete := ApprovalExcerpt([]byte(c.in), nil, 200); complete {
