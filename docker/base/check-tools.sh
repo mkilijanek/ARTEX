@@ -317,7 +317,7 @@ write_mcp_driver() {
 import json, os, queue, signal, subprocess, sys, threading, time
 
 url, marker = sys.argv[1], sys.argv[2]
-cmd = ["npx", "@playwright/mcp", "--headless", "--browser", "chromium"]
+cmd = ["playwright-mcp", "--headless", "--browser", "chromium"]
 p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                      text=True, bufsize=1, start_new_session=True)
 out_q, err_lines = queue.Queue(), []

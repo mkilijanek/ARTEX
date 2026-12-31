@@ -132,7 +132,12 @@ func connectStdioMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 		return nil, fmt.Errorf("stdio MCP servers are not started with ARTEX_SANDBOX=required (use a remote MCP transport)")
 	}
 	iso := sandbox.Current()
-	env := jsonStrMap(m.Env)
+	args := jsonStrSlice(m.Args)
+	env, err := guardPackageRunner(m.Command, args, jsonStrMap(m.Env))
+	if err != nil {
+		log.Printf("[mcp] refused server %s: %s", logSafe(m.Name), logSafe(err.Error()))
+		return nil, err
+	}
 	if err := sandbox.ValidateVars(env); err != nil {
 		var de *sandbox.DeniedVarError
 		if errors.As(err, &de) {
@@ -152,7 +157,7 @@ func connectStdioMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 	if err != nil {
 		return nil, err
 	}
-	spec := sandbox.Spec{Program: m.Command, Args: jsonStrSlice(m.Args), Vars: env}
+	spec := sandbox.Spec{Program: m.Command, Args: args, Vars: env}
 	if iso.On() {
 		dir, err := sandbox.EnsureToolDir(iso.Layout().ToolHome, "mcp", mcpDirName(m.Name))
 		if err != nil {
@@ -174,7 +179,7 @@ func connectStdioMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 	cleanup() // the chain unlinked the file when it opened it; this covers a spawn that never got there
 	if err != nil {
 		lease.Release()
-		return nil, err
+		return nil, runnerSpawnHint(m.Command, args, err)
 	}
 	return &leasedMCPClient{mcpClient: c, lease: lease}, nil
 }
