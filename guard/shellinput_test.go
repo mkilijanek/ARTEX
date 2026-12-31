@@ -35,7 +35,7 @@ func TestShellSendWithLineEditingFailsClosed(t *testing.T) {
 				b, _ := json.Marshal(c.input)
 				raw = string(b)
 			}
-			dec, matched := g.shellSendDecision(hookEvent("shell_send", raw))
+			dec, matched := g.shellSendDecision(hookEvent("shell_send", raw), nil)
 			if !matched || dec.Action != "ask" || dec.TimeoutAction != "deny" || !dec.TimeoutEnabled {
 				t.Fatalf("decision %+v matched=%v, want ask with timeout deny", dec, matched)
 			}

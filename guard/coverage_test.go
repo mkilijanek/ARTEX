@@ -107,8 +107,11 @@ func TestShellSendIsMatchedOnWhatItTypes(t *testing.T) {
 		{"backspace fix of a typo", map[string]any{"session_id": "s1", "text": "lss\x7f -la", "submit": true}},
 		{"unknown key (the tool refuses it)", map[string]any{"session_id": "s1", "keys": []string{"hyperspace"}}},
 	}
-	for _, c := range allow {
+	for k, c := range allow {
 		t.Run("allow/"+c.name, func(t *testing.T) {
+			// Each case is a shell of its own: the guard follows a shell's line across calls, and an arrow key sent to
+			// a shell makes its next submitted line one to ask about (shellline_test.go).
+			c.input.(map[string]any)["session_id"] = fmt.Sprintf("allow-%d", k)
 			if blocked, msg := preToolUse(g, ctx, "shell_send", c.input); blocked {
 				t.Fatalf("blocked: %q", msg)
 			}

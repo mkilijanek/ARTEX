@@ -35,6 +35,7 @@ type Guard struct {
 	attrib      map[string]int // failure attribution counts (Observer / G5)
 	reg         *hook.Registry
 	interceptor *intercept.Interceptor // optional; nil disables user-configured rules
+	lines       shellLines             // the line each interactive shell session has typed so far
 }
 
 // New creates a Guard without user-configured intercept rules (used for pentest
@@ -80,12 +81,35 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 		}
 	}
 	g.record(ev.ToolName, "allow", "", cmd)
-	return g.applyIntercept(ctx, ev)
+	// The line a shell_send call types into is advanced before the rules see it, and set back when the call is
+	// refused: what the session's line holds is then what was really typed (GHSA-x74w-mcqq-g9jv, across calls).
+	var lines []submittedLine
+	if ev.ToolName == "shell_send" && g.interceptor != nil {
+		if p, ok := shellSendPayload(ev.Input); ok {
+			var undo func()
+			lines, undo = g.lines.advance(shellKey(ctx, ev.Input), p)
+			res := g.applyIntercept(ctx, ev, lines)
+			if res.Decision == "block" {
+				undo()
+			}
+			return res
+		}
+	}
+	return g.applyIntercept(ctx, ev, lines)
+}
+
+// shellKey is the line-state key of a shell_send or shell_close call: the agent session and the shell's id.
+func shellKey(ctx context.Context, input []byte) lineKey {
+	var in struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.Unmarshal(input, &in)
+	return lineKey{scope: shellScopeFrom(ctx), id: in.SessionID}
 }
 
 // applyIntercept evaluates user-configured intercept rules against the tool call.
 // Both rules and the fallback judge receive the complete tool input.
-func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
+func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, lines []submittedLine) hook.Result {
 	if g.interceptor == nil {
 		return hook.Result{}
 	}
@@ -100,7 +124,7 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 		return hook.Result{}
 	}
 	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
-	dec, matched := g.shellSendDecision(ev)
+	dec, matched := g.shellSendDecision(ev, lines)
 	if !matched {
 		dec, matched = g.interceptor.Match(policyTool, ev.Input)
 	}
@@ -146,9 +170,21 @@ const shellSendUncheckedWait = 300
 // and paste decoded, backspaces applied (GHSA-x74w-mcqq-g9jv). The raw input is matched afterwards as for any tool.
 // When the call types text with line-editing bytes that the decoding cannot follow, and a rule or the judge could
 // stop a call, it fails closed: a person decides, and no answer denies.
-func (g *Guard) shellSendDecision(ev hook.Event) (intercept.Decision, bool) {
+func (g *Guard) shellSendDecision(ev hook.Event, lines []submittedLine) (intercept.Decision, bool) {
 	if ev.ToolName != "shell_send" {
 		return intercept.Decision{}, false
+	}
+	// Every line the call submits, as the session's line editor holds it with what earlier calls typed.
+	uncertain, uncertainText := false, ""
+	sid := shellKey(context.Background(), ev.Input).id
+	for _, l := range lines {
+		in, _ := json.Marshal(map[string]string{"session_id": sid, "text": l.text})
+		if dec, matched := g.interceptor.MatchRestrictive(ev.ToolName, in); matched {
+			return dec, true
+		}
+		if l.uncertain && !uncertain {
+			uncertain, uncertainText = true, l.text
+		}
 	}
 	payload, ok := shellSendPayload(ev.Input)
 	if !ok {
@@ -164,13 +200,20 @@ func (g *Guard) shellSendDecision(ev hook.Event) (intercept.Decision, bool) {
 	if dec, matched := g.interceptor.MatchRestrictive(ev.ToolName, decoded); matched {
 		return dec, true
 	}
-	if checkable || !g.interceptor.Restricts() {
+	if (checkable && !uncertain) || !g.interceptor.Restricts() {
 		return intercept.Decision{}, false
 	}
-	shown := text
-	if r := []rune(shown); len(r) > 200 {
-		shown = string(r[:200]) + "…"
+	if uncertain {
+		return intercept.Decision{
+			RuleName:       "shell_send line not checkable",
+			Action:         "ask",
+			Message:        "shell_send submits a line that was edited with cursor, history or completion keys, here or in an earlier call (or whose start is not known), so the command the shell runs cannot be checked against the intercept rules; the line as typed: " + strconv.Quote(clip(uncertainText)) + ". To avoid this, send Ctrl+C to discard the line and type the whole command again without editing keys",
+			TimeoutEnabled: true,
+			TimeoutSeconds: shellSendUncheckedWait,
+			TimeoutAction:  "deny",
+		}, true
 	}
+	shown := clip(text)
 	return intercept.Decision{
 		RuleName:       "shell_send input not checkable",
 		Action:         "ask",
@@ -179,6 +222,14 @@ func (g *Guard) shellSendDecision(ev hook.Event) (intercept.Decision, bool) {
 		TimeoutSeconds: shellSendUncheckedWait,
 		TimeoutAction:  "deny",
 	}, true
+}
+
+// clip shortens text shown in an approval request.
+func clip(text string) string {
+	if r := []rune(text); len(r) > 200 {
+		return string(r[:200]) + "…"
+	}
+	return text
 }
 
 // systemBlockMessage frames an intercept block as an ARTEX platform-governance
@@ -203,7 +254,10 @@ var reBlocked = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit
 // postToolUse is the Observer failure-attribution hook (G5): it classifies tool
 // results into blocked / error / ok so the planner can change strategy instead
 // of giving up at a WAF.
-func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
+func (g *Guard) postToolUse(ctx context.Context, ev hook.Event) hook.Result {
+	if ev.ToolName == "shell_close" && !ev.IsError {
+		g.lines.forget(shellKey(ctx, ev.Input))
+	}
 	if ev.ToolName != "Bash" {
 		return hook.Result{}
 	}
