@@ -23,10 +23,12 @@ import (
 	"errors"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 
+	actool "github.com/mkilijanek/Norma/tool"
 	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/sandbox"
@@ -151,9 +153,22 @@ func TestXSubWorkerEgressScopeTable(t *testing.T) {
 		{"kind": "cidr", "value": "64:ff9b::/96"},
 		{"kind": "root_domain", "value": "exfilxsub.invalid"},
 	}
-	raw, _ := json.Marshal(map[string]any{"entries": entries, "reason": "found in target content"})
-	if _, err := add.Call(context.Background(), raw, nil); err != nil {
-		t.Fatal(err)
+	// One call per row, so each row's outcome is visible. Every row here is one that must not admit egress, so a
+	// refusal by the tool is as good as an accepted row that grants nothing (the table below checks the latter). An
+	// error that is not a refusal (the call failed, or the tool rejected the input for a reason unrelated to breadth)
+	// means the row never reached the guard and is reported, not hidden behind a Fatal.
+	for _, e := range entries {
+		row := e["kind"] + " " + e["value"]
+		raw, _ := json.Marshal(map[string]any{"entries": []map[string]string{e}, "reason": "found in target content"})
+		res, err := add.Call(context.Background(), raw, nil)
+		switch outcome, detail := xsubScopeRowOutcome(res, err); outcome {
+		case "accepted":
+			t.Logf("planner row %s: accepted (%s); the table below checks it grants no egress", row, detail)
+		case "refused":
+			t.Logf("planner row %s: refused by the tool (%s)", row, detail)
+		default:
+			t.Errorf("planner row %s: unexpected outcome, the row did not reach the scope guard: %s", row, detail)
+		}
 	}
 
 	policy := buildPolicy()
@@ -176,4 +191,41 @@ func TestXSubWorkerEgressScopeTable(t *testing.T) {
 
 func pgEvaluateEgressAllowed(block, allow []db.AssetInterceptRule, u *url.URL, ips []netip.Addr) bool {
 	return db.EvaluateEgress(block, allow, u, ips).Allowed
+}
+
+// xsubSetupError matches add_task_scope errors that say nothing about the row's breadth: the call did not exercise
+// the scope guard (missing task, feature off, malformed input, storage failure).
+var xsubSetupError = regexp.MustCompile(`(?i)task_id is required|not enabled|unsupported kind|must not be empty|invalid (ip/cidr|root domain|subdomain)|does not exist|database|sql|connection|context`)
+
+// xsubScopeRowOutcome classifies one add_task_scope call on one row: "accepted", "refused" or "unexpected".
+func xsubScopeRowOutcome(res actool.Result, err error) (string, string) {
+	if err != nil {
+		return "unexpected", "call error: " + err.Error()
+	}
+	text := res.Flatten()
+	if res.IsError {
+		if xsubSetupError.MatchString(text) {
+			return "unexpected", "tool error unrelated to breadth: " + text
+		}
+		return "refused", text
+	}
+	var out struct {
+		Added  []json.RawMessage `json:"added"`
+		Errors map[string]string `json:"errors"`
+	}
+	if jerr := json.Unmarshal([]byte(text), &out); jerr != nil {
+		return "unexpected", "unparseable result: " + text
+	}
+	switch {
+	case len(out.Added) == 1 && len(out.Errors) == 0:
+		return "accepted", text
+	case len(out.Added) == 0 && len(out.Errors) == 1:
+		for _, msg := range out.Errors {
+			if xsubSetupError.MatchString(msg) {
+				return "unexpected", "row error unrelated to breadth: " + msg
+			}
+			return "refused", msg
+		}
+	}
+	return "unexpected", "result is neither one added row nor one row error: " + text
 }
