@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"regexp"
 	"strconv"
 
 	"github.com/mkilijanek/artex/agent"
+	"github.com/mkilijanek/artex/db"
 )
 
 // Caller task scope of the task_id-taking orchestration tools (GHSA-g669-c7wm-fgx7).
@@ -60,24 +62,32 @@ func (s *Server) bindTriggeredConversation(convID int64, ids []int64) error {
 	return s.m.pg.SetSchedState(triggerScopeStateKey(convID), string(b))
 }
 
-// withConversationTaskScope attaches the recorded trigger scope of a conversation to ctx. A
-// conversation without a record is an operator conversation. A record that cannot be read scopes the
-// turn to no task.
-func (s *Server) withConversationTaskScope(ctx context.Context, convID int64) context.Context {
-	if s.m == nil || s.m.pg == nil {
+// triggerTitleRE matches the titles the scheduler gives the conversations it creates (scheduler.go, and the merged
+// runs of conversations.go), as stored (cut to 60 runes).
+var triggerTitleRE = regexp.MustCompile(`^(?:(?:Scheduled|Finding|Goal|Timeout|Task-create|Tool) trigger · |Merged triggers · )`)
+
+// withConversationTaskScope attaches the recorded trigger scope of a conversation to ctx. A conversation without a
+// record is an operator conversation, unless its title says a trigger created it: then it is scoped to no task (fail
+// closed). A record that cannot be read scopes the turn to no task.
+func (s *Server) withConversationTaskScope(ctx context.Context, c *db.Conversation) context.Context {
+	if s.m == nil || s.m.pg == nil || c == nil {
 		return ctx
 	}
-	raw, err := s.m.pg.GetSchedState(triggerScopeStateKey(convID))
+	raw, err := s.m.pg.GetSchedState(triggerScopeStateKey(c.ID))
 	if err != nil {
-		log.Printf("[conv %d] read trigger task scope: %v; task tools denied for this turn", convID, err)
+		log.Printf("[conv %d] read trigger task scope: %v; task tools denied for this turn", c.ID, err)
 		return withTriggerTaskScope(ctx, nil)
 	}
 	if raw == "" {
+		if triggerTitleRE.MatchString(c.Title) {
+			log.Printf("[conv %d] trigger conversation without a recorded task scope; task tools denied", c.ID)
+			return withTriggerTaskScope(ctx, nil)
+		}
 		return ctx
 	}
 	var ids []int64
 	if err := json.Unmarshal([]byte(raw), &ids); err != nil {
-		log.Printf("[conv %d] decode trigger task scope: %v; task tools denied for this turn", convID, err)
+		log.Printf("[conv %d] decode trigger task scope: %v; task tools denied for this turn", c.ID, err)
 		return withTriggerTaskScope(ctx, nil)
 	}
 	return withTriggerTaskScope(ctx, ids)

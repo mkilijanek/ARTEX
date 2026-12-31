@@ -605,7 +605,7 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 		return
 	}
 	// A trigger-created conversation acts only for the tasks that fired it, on every turn (GHSA-g669).
-	ctx = s.withConversationTaskScope(ctx, c.ID)
+	ctx = s.withConversationTaskScope(ctx, c)
 	// precedence: the conversation agent's own binding → this conversation's pin → global.
 	ca := s.resolveChatAgent(c)
 	if ca == nil {

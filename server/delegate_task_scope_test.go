@@ -237,6 +237,14 @@ func TestTriggeredConversationTaskScopeRecorded(t *testing.T) {
 	s, a, b, _, bNode := delegateScopeFixture(t)
 	pg := s.m.pg
 	bs := strconv.FormatInt(b, 10)
+	convOf := func(id int64) *pgdb.Conversation {
+		t.Helper()
+		c, err := pg.GetConversation(id)
+		if err != nil || c == nil {
+			t.Fatal(c, err)
+		}
+		return c
+	}
 	conversationFor := func(title string) int64 {
 		t.Helper()
 		var id int64
@@ -249,7 +257,7 @@ func TestTriggeredConversationTaskScopeRecorded(t *testing.T) {
 	title := "g669 trigger " + strconv.FormatInt(a, 10)
 	s.runTriggeredRun(triggeredRun{agentKey: "reporter", title: title, message: "synthetic", taskID: a, taskIDs: []int64{a}, mergeable: true})
 	conv := conversationFor(title)
-	ctx := s.withConversationTaskScope(context.Background(), conv)
+	ctx := s.withConversationTaskScope(context.Background(), convOf(conv))
 	if ids, scoped := delegateCallerTasks(ctx); !scoped || len(ids) != 1 || ids[0] != a {
 		t.Fatalf("recorded scope = %v %v", ids, scoped)
 	}
@@ -259,7 +267,7 @@ func TestTriggeredConversationTaskScopeRecorded(t *testing.T) {
 	// An interval fire (no task) is recorded as an empty list, not as "no record".
 	title0 := "g669 interval " + strconv.FormatInt(a, 10)
 	s.runTriggeredRun(triggeredRun{agentKey: "reporter", title: title0, message: "synthetic"})
-	ctx0 := s.withConversationTaskScope(context.Background(), conversationFor(title0))
+	ctx0 := s.withConversationTaskScope(context.Background(), convOf(conversationFor(title0)))
 	if ids, scoped := delegateCallerTasks(ctx0); !scoped || len(ids) != 0 {
 		t.Fatalf("interval scope = %v %v", ids, scoped)
 	}
@@ -267,12 +275,18 @@ func TestTriggeredConversationTaskScopeRecorded(t *testing.T) {
 	if err := pg.SetSchedState(triggerScopeStateKey(conv), "not json"); err != nil {
 		t.Fatal(err)
 	}
-	if ids, scoped := delegateCallerTasks(s.withConversationTaskScope(context.Background(), conv)); !scoped || len(ids) != 0 {
+	if ids, scoped := delegateCallerTasks(s.withConversationTaskScope(context.Background(), convOf(conv))); !scoped || len(ids) != 0 {
 		t.Fatalf("corrupt scope = %v %v", ids, scoped)
 	}
-	// A conversation without a record (operator chat, or one created before this change) is unscoped.
-	if _, scoped := delegateCallerTasks(s.withConversationTaskScope(context.Background(), 1<<40)); scoped {
-		t.Fatal("conversation without a record is scoped")
+	// A conversation without a record is an operator conversation (unscoped), unless its title says a trigger made it:
+	// then it is scoped to no task (fail closed).
+	if _, scoped := delegateCallerTasks(s.withConversationTaskScope(context.Background(), &pgdb.Conversation{ID: 1 << 40, Title: "my chat about Tool trigger · x"})); scoped {
+		t.Fatal("operator conversation without a record is scoped")
+	}
+	for _, title := range []string{"Tool trigger · report_finding · task#1", "Finding trigger · task#2", "Scheduled trigger · 10:00", "Merged triggers · all · 3 items", "Goal trigger · task#3", "Timeout trigger · task#4", "Task-create trigger · task#5"} {
+		if ids, scoped := delegateCallerTasks(s.withConversationTaskScope(context.Background(), &pgdb.Conversation{ID: 1 << 40, Title: title})); !scoped || len(ids) != 0 {
+			t.Errorf("unrecorded trigger conversation %q: scope %v %v", title, ids, scoped)
+		}
 	}
 	t.Cleanup(func() {
 		pg.Exec(`DELETE FROM scheduler_state WHERE key LIKE 'trigger_conv_scope:%'`)
