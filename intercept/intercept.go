@@ -130,9 +130,14 @@ type Interceptor struct {
 	mu           sync.RWMutex
 	cached       []compiledRule  // sorted by priority DESC; nil means not loaded yet
 	enabledTools map[string]bool // nil means not loaded yet
-	pending      *pendingManager
-	reviewer     Reviewer // nil = LLM fallback judge not wired
-	onPending    func(PendingInfo)
+	// enabledAll gates every tool: the saved intercept_enabled_tools setting could not
+	// be parsed, so the scope is unknown and fails closed (GHSA-3gwj).
+	enabledAll bool
+	// enabledMCP gates every MCP tool (mcp__server__tool) under the default scope.
+	enabledMCP bool
+	pending    *pendingManager
+	reviewer   Reviewer // nil = LLM fallback judge not wired
+	onPending  func(PendingInfo)
 }
 
 // PendingInfo describes a request that now waits for a person: what an approval push to a chat app needs, and no more.
@@ -173,12 +178,17 @@ func (i *Interceptor) SetReviewer(r Reviewer) {
 }
 
 // defaultEnabledTools is the hard-coded set of tools that enter the intercept
-// rule system when no intercept_enabled_tools setting has been saved.
+// rule system when no intercept_enabled_tools setting has been saved. Under that
+// default scope every MCP tool (mcp__*) and every custom tool is gated too
+// (GHSA-3gwj): they run code or reach targets the same way the built-ins do.
 var defaultEnabledTools = []string{
 	"Bash", "WebFetch", "web_search",
 	"shell_open", "shell_send",
 	"Write", "Edit", "MultiEdit",
+	"Monitor", "ExecuteExtraTool",
 }
+
+const mcpToolPrefix = "mcp__"
 
 // New creates an Interceptor backed by d. The rule cache is lazy-loaded on
 // first use.
@@ -219,17 +229,32 @@ func (i *Interceptor) loadLocked() error {
 	i.cached = out
 
 	// Load enabled-tools set from settings, falling back to hard-coded defaults.
-	val, ok, _ := i.db.GetSetting("intercept_enabled_tools")
+	val, ok, err := i.db.GetSetting("intercept_enabled_tools")
+	if err != nil {
+		return err
+	}
+	i.enabledAll, i.enabledMCP = false, false
 	if !ok {
-		m := make(map[string]bool, len(defaultEnabledTools))
+		custom, err := i.db.ListCustomTools()
+		if err != nil {
+			return err
+		}
+		m := make(map[string]bool, len(defaultEnabledTools)+len(custom))
 		for _, n := range defaultEnabledTools {
 			m[n] = true
 		}
+		for _, t := range custom {
+			m[t.Key] = true
+		}
 		i.enabledTools = m
+		i.enabledMCP = true
 	} else {
 		var names []string
 		if json.Unmarshal([]byte(val), &names) != nil {
+			// An unreadable scope must not switch gating off: gate every tool.
+			log.Printf("[intercept] intercept_enabled_tools setting is not a JSON list of tool names: every tool call is gated until it is saved again")
 			i.enabledTools = map[string]bool{}
+			i.enabledAll = true
 		} else {
 			m := make(map[string]bool, len(names))
 			for _, n := range names {
@@ -267,7 +292,7 @@ func (i *Interceptor) rules() ([]compiledRule, error) {
 func (i *Interceptor) IsToolEnabled(name string) bool {
 	i.mu.RLock()
 	if i.enabledTools != nil {
-		v := i.enabledTools[name]
+		v := i.toolEnabledLocked(name)
 		i.mu.RUnlock()
 		return v
 	}
@@ -276,9 +301,17 @@ func (i *Interceptor) IsToolEnabled(name string) bool {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.enabledTools == nil {
-		_ = i.loadLocked()
+		if err := i.loadLocked(); err != nil {
+			// Unknown scope: gate the call, and Match then refuses it (GHSA-3gwj).
+			log.Printf("[intercept] intercept configuration could not be loaded (%s): tool %s is gated", errClass(err), logSafe(name))
+			return true
+		}
 	}
-	return i.enabledTools[name]
+	return i.toolEnabledLocked(name)
+}
+
+func (i *Interceptor) toolEnabledLocked(name string) bool {
+	return i.enabledAll || i.enabledTools[name] || (i.enabledMCP && strings.HasPrefix(name, mcpToolPrefix))
 }
 
 // GetEnabledTools returns the ordered list of tool names that are currently
@@ -296,7 +329,7 @@ func (i *Interceptor) GetEnabledTools() ([]string, error) {
 	}
 	var names []string
 	if err := json.Unmarshal([]byte(val), &names); err != nil {
-		return []string{}, nil
+		return nil, errors.New("intercept_enabled_tools setting is malformed; every tool call is gated until the list is saved again")
 	}
 	return names, nil
 }
@@ -541,7 +574,13 @@ func judgeActionLabel(action string) string {
 // (Decision{}, false) if no rule matches.
 func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 	rules, err := i.rules()
-	if err != nil || len(rules) == 0 {
+	if err != nil {
+		// The rules cannot be read, so no rule can be evaluated: refuse rather than
+		// let the call run unchecked (GHSA-3gwj).
+		log.Printf("[intercept] intercept rules could not be loaded (%s): tool %s denied", errClass(err), logSafe(toolName))
+		return Decision{Action: "deny", Message: "intercept rules could not be loaded, so this call cannot be checked and is refused"}, true
+	}
+	if len(rules) == 0 {
 		return Decision{}, false
 	}
 	var forms *shellForms // decoded lazily, only when a restrictive rule needs it
@@ -598,14 +637,14 @@ type shellForms struct {
 	err   error // non-nil: the command could not be fully decoded
 }
 
-// decodeShell extracts the command text of a shell tool call (Bash and shell_open:
+// decodeShell extracts the command text of a shell tool call (Bash, shell_open and Monitor:
 // command; shell_send: text) and decodes it. Other tools, and inputs that are not a
 // JSON object with that string field, yield no forms and no error: they are matched
 // on the raw input only, as before.
 func decodeShell(toolName string, input []byte) *shellForms {
 	var field string
 	switch toolName {
-	case "Bash", "shell_open":
+	case "Bash", "shell_open", "Monitor":
 		field = "command"
 	case "shell_send":
 		field = "text"

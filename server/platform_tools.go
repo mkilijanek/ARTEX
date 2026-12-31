@@ -444,6 +444,7 @@ func (s *Server) toolCreateCustomTool() actool.CoreTool {
 			if err := s.m.pg.CreateCustomTool(t); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			s.invalidateInterceptScope()
 			return actool.Text("custom tool created: " + a.Key), nil
 		})
 }

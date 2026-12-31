@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/mkilijanek/artex/cmdpolicy"
 	"github.com/mkilijanek/artex/db"
 )
 
@@ -41,6 +42,15 @@ var undecodable = []string{
 	"curl -s http://127.0.0.1/install.sh | bash",
 	"$(which python3) x.py",
 	"echo {0..2147483648}",
+	nestedShells(cmdpolicy.MaxDepth + 2), // GHSA-3558: unwrap depth exceeded
+}
+
+func nestedShells(n int) string {
+	s := "true"
+	for k := 0; k < n; k++ {
+		s = "bash -c '" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	}
+	return s
 }
 
 // A deny rule that cannot be evaluated against the decoded command fails closed with
@@ -150,4 +160,84 @@ func TestMatchWithDecodingIsRaceFree(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+// GHSA-3gwj: a rule set that cannot be loaded refuses the call instead of letting
+// it run with no rule evaluated, and the tool is gated while the scope is unknown.
+func TestUnreadableRulesFailClosed(t *testing.T) {
+	pg := openAskDB(t)
+	pg.Close() // every statement now fails
+	i := New(pg)
+	if !i.IsToolEnabled("Read") {
+		t.Fatal("tool scope unreadable: the call must be gated")
+	}
+	dec, ok := i.Match("Bash", bashInput("ls"))
+	if !ok || dec.Action != "deny" {
+		t.Fatalf("rules unreadable: want deny, got matched=%v %+v", ok, dec)
+	}
+}
+
+// GHSA-3gwj: a malformed intercept_enabled_tools setting gates every tool instead of
+// none, and a later valid save restores the configured scope.
+func TestMalformedEnabledToolsGatesEveryTool(t *testing.T) {
+	pg := openAskDB(t)
+	t.Cleanup(func() { pg.Close() })
+	prev, had, err := pg.GetSetting("intercept_enabled_tools")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if had {
+			_ = pg.SetSetting("intercept_enabled_tools", prev)
+		} else {
+			_, _ = pg.Exec(`DELETE FROM settings WHERE key = 'intercept_enabled_tools'`)
+		}
+	})
+	if err := pg.SetSetting("intercept_enabled_tools", "{not json"); err != nil {
+		t.Fatal(err)
+	}
+	i := New(pg)
+	for _, name := range []string{"Bash", "Read", "some_custom_tool", "mcp__srv__x"} {
+		if !i.IsToolEnabled(name) {
+			t.Errorf("malformed scope: %s must be gated", name)
+		}
+	}
+	if _, err := i.GetEnabledTools(); err == nil {
+		t.Error("GetEnabledTools must report the malformed setting")
+	}
+	if err := i.SetEnabledTools([]string{"Bash"}); err != nil {
+		t.Fatal(err)
+	}
+	if !i.IsToolEnabled("Bash") || i.IsToolEnabled("Read") {
+		t.Error("a valid saved scope must apply again")
+	}
+}
+
+// GHSA-3gwj: under the default scope MCP tools, custom tools, Monitor and the
+// deferred-tool dispatcher are gated; read-only built-ins stay out of scope.
+func TestDefaultScopeCoversExecTools(t *testing.T) {
+	pg := openAskDB(t)
+	t.Cleanup(func() { pg.Close() })
+	prev, had, err := pg.GetSetting("intercept_enabled_tools")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if had {
+		_, _ = pg.Exec(`DELETE FROM settings WHERE key = 'intercept_enabled_tools'`)
+		t.Cleanup(func() { _ = pg.SetSetting("intercept_enabled_tools", prev) })
+	}
+	key := "cmdpolicy_scope_probe_tool"
+	if err := pg.CreateCustomTool(&db.Tool{Key: key, Kind: "command", Description: "synthetic", Schema: json.RawMessage(`{}`), Exec: json.RawMessage(`{"command":"true"}`), Enabled: true}); err != nil {
+		t.Fatalf("create custom tool: %v", err)
+	}
+	t.Cleanup(func() { _ = pg.DeleteCustomTool(key) })
+	i := New(pg)
+	for _, name := range []string{"Bash", "Monitor", "ExecuteExtraTool", "mcp__srv__tool", key} {
+		if !i.IsToolEnabled(name) {
+			t.Errorf("default scope: %s must be gated", name)
+		}
+	}
+	if i.IsToolEnabled("Read") {
+		t.Error("default scope: Read must stay out of scope")
+	}
 }
