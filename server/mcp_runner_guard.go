@@ -119,6 +119,36 @@ func checkNPMFlags(kind string, args []string) error {
 	return nil
 }
 
+// legacyBrowserMCPArgs are the arguments the browser MCP was seeded with before #988, as
+// `npx @playwright/mcp --headless`. Upgraded databases keep that row (the seed never overwrites a row,
+// and the frozen upgrade fixtures stay unchanged: owner decision on #988, option B).
+var legacyBrowserMCPArgs = []string{"@playwright/mcp", "--headless"}
+
+// mapLegacyBrowserMCP starts the old seeded row as the image's pinned binary. Only that exact row is
+// mapped: command npx, the seeded arguments, and at most the --proxy-server/--proxy-bypass flags that
+// syncBrowserMCPProxy appends after them; no npm_config_* variable. Anything else is not the seed and
+// stays under the guard.
+func mapLegacyBrowserMCP(command string, args []string, env map[string]string) (string, []string, bool) {
+	if command != "npx" || len(args) < len(legacyBrowserMCPArgs) {
+		return command, args, false
+	}
+	for i, a := range legacyBrowserMCPArgs {
+		if args[i] != a {
+			return command, args, false
+		}
+	}
+	rest := args[len(legacyBrowserMCPArgs):]
+	if len(stripProxyArgs(rest)) != 0 {
+		return command, args, false
+	}
+	for k := range env {
+		if strings.HasPrefix(strings.ToLower(k), "npm_config_") {
+			return command, args, false
+		}
+	}
+	return browserMCPCommand, append([]string{"--headless"}, rest...), true
+}
+
 // runnerSpawnHint explains a failed start of a runner: offline, npm cannot fetch a package that is
 // neither installed nor cached.
 func runnerSpawnHint(command string, args []string, err error) error {

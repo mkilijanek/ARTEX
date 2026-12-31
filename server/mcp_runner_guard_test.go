@@ -48,3 +48,25 @@ func TestGuardPackageRunnerLeavesOtherCommands(t *testing.T) {
 		}
 	}
 }
+
+// The mapping never writes the caller's slice (rows are shared between concurrent starts).
+func TestMapLegacyBrowserMCPCopies(t *testing.T) {
+	in := []string{"@playwright/mcp", "--headless", "--proxy-server", "http://127.0.0.1:8081"}
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cmd, out, ok := mapLegacyBrowserMCP("npx", in, nil)
+			if !ok || cmd != browserMCPCommand || len(out) != 3 {
+				t.Errorf("%v %s %v", ok, cmd, out)
+				return
+			}
+			out[0] = "changed"
+		}()
+	}
+	wg.Wait()
+	if in[0] != "@playwright/mcp" || in[1] != "--headless" {
+		t.Fatalf("input written: %v", in)
+	}
+}

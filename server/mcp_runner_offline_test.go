@@ -20,15 +20,14 @@ func adminSpawn(t *testing.T, command string, env map[string]string, args ...str
 	return err, *calls
 }
 
-// The old seeded command (npx @playwright/mcp) starts with npm held offline, and the failure of
-// such a start says what to do.
+// A runner row starts with npm held offline, and the failure of such a start says what to do.
 func TestMCPStdioNpxStartsOffline(t *testing.T) {
 	activateWith(t, labPlatform{})
 	for _, c := range []struct {
 		command string
 		args    []string
 	}{
-		{"npx", []string{"@playwright/mcp", "--headless"}},
+		{"npx", []string{"@playwright/mcp", "--headless", "--browser", "chromium"}},
 		{"/usr/bin/npx", []string{"-y", "@playwright/mcp"}},
 		{"npm", []string{"exec", "--", "@playwright/mcp", "--headless"}},
 		{"npm", []string{"x", "-y", "@playwright/mcp"}},
@@ -138,6 +137,88 @@ func TestMCPStdioLegitimateCommandsStart(t *testing.T) {
 		}
 		if !c.npm && (len(got.env) != 1 || got.env["FOO"] != "1") {
 			t.Errorf("%s %v: environment changed: %v", c.command, c.args, got.env)
+		}
+	}
+}
+
+// Owner decision on #988 (option B): the exact row older releases seeded (npx @playwright/mcp
+// --headless, as stored in the frozen upgrade fixtures) starts as the image's pinned binary, also with
+// the proxy flags and CA variable syncBrowserMCPProxy adds; the row itself is not changed.
+func TestMCPStdioLegacyBrowserRowStartsThePinnedBinary(t *testing.T) {
+	activateWith(t, labPlatform{})
+	logs := captureServerLog(t)
+	for _, c := range []struct {
+		env  map[string]string
+		args []string
+		want []string
+	}{
+		{nil, []string{"@playwright/mcp", "--headless"}, []string{"--headless"}},
+		{map[string]string{"NODE_EXTRA_CA_CERTS": "/app/data/ca.pem"},
+			[]string{"@playwright/mcp", "--headless", "--proxy-server", "http://127.0.0.1:8081"},
+			[]string{"--headless", "--proxy-server", "http://127.0.0.1:8081"}},
+	} {
+		err, calls := adminSpawn(t, "npx", c.env, c.args...)
+		if !errors.Is(err, errFakeSpawn) || len(calls) != 1 {
+			t.Fatalf("%v: err %v calls %d", c.args, err, len(calls))
+		}
+		got := calls[0]
+		if got.command != "/usr/bin/playwright-mcp" || strings.Join(got.args, " ") != strings.Join(c.want, " ") {
+			t.Errorf("%v: started as %s %v, want /usr/bin/playwright-mcp %v", c.args, got.command, got.args, c.want)
+		}
+		if _, set := got.env["npm_config_offline"]; set {
+			t.Errorf("%v: the pinned binary got npm variables: %v", c.args, got.env)
+		}
+		if strings.Contains(err.Error(), "npm runs offline") {
+			t.Errorf("%v: the npm hint on a binary start: %v", c.args, err)
+		}
+	}
+	if n := strings.Count(logs.String(), "the old seeded command npx @playwright/mcp starts as /usr/bin/playwright-mcp"); n != 2 {
+		t.Errorf("substitution logged %d times for 2 launches:\n%s", n, logs.String())
+	}
+}
+
+// Anything that is not exactly the old seed is not mapped: it starts through npx under the guard
+// (offline), or the guard refuses it.
+func TestMCPStdioLegacyBrowserNearMissesStayUnderTheGuard(t *testing.T) {
+	activateWith(t, labPlatform{})
+	started := []struct {
+		command string
+		args    []string
+	}{
+		{"npx", []string{"@playwright/mcp", "--headless", "--browser", "chromium"}}, // extra argument
+		{"npx", []string{"@playwright/mcp@latest", "--headless"}},                   // version suffix
+		{"npx", []string{"@playwright/mcp@0.0.86", "--headless"}},
+		{"npx", []string{"@playwright/mcpx", "--headless"}}, // another package
+		{"npx", []string{"@playwright/mcp"}},                // fewer arguments
+		{"npx", []string{"-y", "@playwright/mcp", "--headless"}},
+		{"/usr/bin/npx", []string{"@playwright/mcp", "--headless"}},
+		{"npx", []string{"@playwright/mcp", "--headless", "--offline=false"}}, // the package's flag, npm offline still
+	}
+	for _, c := range started {
+		err, calls := adminSpawn(t, c.command, nil, c.args...)
+		if !errors.Is(err, errFakeSpawn) || len(calls) != 1 {
+			t.Fatalf("%s %v: err %v calls %d", c.command, c.args, err, len(calls))
+		}
+		got := calls[0]
+		if got.command != c.command || got.env["npm_config_offline"] != "true" {
+			t.Errorf("%s %v: mapped or not offline: %s %v %v", c.command, c.args, got.command, got.args, got.env)
+		}
+	}
+	refused := []struct {
+		env  map[string]string
+		args []string
+	}{
+		{map[string]string{"npm_config_registry": "http://127.0.0.1:1/"}, []string{"@playwright/mcp", "--headless"}},
+		{map[string]string{"NPM_CONFIG_OFFLINE": "false"}, []string{"@playwright/mcp", "--headless"}},
+		{nil, []string{"--headless", "@playwright/mcp"}}, // order: --headless is an npm flag there
+		{nil, []string{"--offline=false", "@playwright/mcp", "--headless"}},
+		{nil, []string{"--no-offline", "@playwright/mcp", "--headless"}},
+		{nil, []string{"--prefer-online", "@playwright/mcp", "--headless"}},
+	}
+	for _, c := range refused {
+		err, calls := adminSpawn(t, "npx", c.env, c.args...)
+		if err == nil || errors.Is(err, errFakeSpawn) || len(calls) != 0 {
+			t.Errorf("%v env %v: started (err %v, calls %d)", c.args, c.env, err, len(calls))
 		}
 	}
 }
