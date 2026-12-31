@@ -4205,7 +4205,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 // backend/proxy/key to verify the config can actually reach a search backend —
 // mirroring testLLM. Backend/proxy come from the request (so the form's unsaved
 // edits are tested); empty API keys fall back to stored values so the user need
-// not retype them. Always 200 with {ok, error?, count?, backend?}.
+// not retype them, but only on the saved proxy route (see webSearchTestRoute).
+// Always 200 with {ok, error?, count?, backend?}.
 func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Backend   string `json:"web_search_backend"`
@@ -4218,21 +4219,29 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	_, backend, storedBraveKey, storedTavilyKey, _ := s.m.WebSearch()
+	_, backend, storedBraveKey, storedTavilyKey, storedProxy := s.m.WebSearch()
 	if strings.TrimSpace(req.Backend) != "" {
 		backend = req.Backend
 	}
 	// Proxy is taken from the form as-is (empty = direct), so testing reflects exactly
 	// what's shown — including an intentional "clear proxy to test direct" before saving.
-	proxy := strings.TrimSpace(req.Proxy)
-	// API keys are secrets the form omits when already saved, so fall back to stored.
-	braveKey := storedBraveKey
-	if strings.TrimSpace(req.BraveKey) != "" {
-		braveKey = req.BraveKey
+	proxy, savedRoute, err := webSearchTestRoute(req.Proxy, storedProxy)
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error(), "backend": backend})
+		return
 	}
-	tavilyKey := storedTavilyKey
-	if strings.TrimSpace(req.TavilyKey) != "" {
-		tavilyKey = req.TavilyKey
+	// API keys are secrets the form omits when already saved, so fall back to stored —
+	// only on the saved route (GHSA-rp7j): a saved key never goes through a proxy typed into the form.
+	braveKey, tavilyKey := req.BraveKey, req.TavilyKey
+	if strings.TrimSpace(braveKey) == "" && savedRoute {
+		braveKey = storedBraveKey
+	}
+	if strings.TrimSpace(tavilyKey) == "" && savedRoute {
+		tavilyKey = storedTavilyKey
+	}
+	if msg := webSearchKeyWithheld(backend, savedRoute, braveKey, tavilyKey, storedBraveKey, storedTavilyKey); msg != "" {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": msg, "backend": backend})
+		return
 	}
 	cfg := actool.WebSearchConfig{Backend: backend, BraveAPIKey: braveKey, TavilyAPIKey: tavilyKey, Proxy: proxy}
 	// Hard cap so a slow/blocked proxy can't hang the request.
