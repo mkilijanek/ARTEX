@@ -52,7 +52,7 @@ var (
 	sessionIDRe    = regexp.MustCompile(`(?i)\b((?:[a-z0-9_-]+\.)?sid|[a-z0-9_]*sess[a-z0-9_]*)(\s*=\s*)[^\s"',;&]+`)
 	// The quotes around key and value may be backslash-escaped any number of times: \"password\":\"...\" is how a
 	// credential looks inside a JSON string (GHSA-hx8x).
-	secretKVRe = regexp.MustCompile(`(?i)\b(` + secretKey + `)(\\*["']?\s*[:=]\s*)(\\*"[^"\n]*?\\*"|\\*'[^'\n]*?\\*'|[^\s"',;&\\]+)`)
+	secretKVRe = regexp.MustCompile(`(?i)\b(` + secretKey + `)(\\*["']?\s*[:=]\s*)(\\*"[^"\n]*?\\*"|\\*'[^'\n]*?\\*'|[^\s"',;&]+)`)
 	// secretNameRe is a JSON key or header name whose value is a credential.
 	secretNameRe = regexp.MustCompile(`(?i)^(?:` + secretKey + `|(?:proxy-)?authorization|cookie|set-cookie|x-api-key|x-auth-token)$`)
 )

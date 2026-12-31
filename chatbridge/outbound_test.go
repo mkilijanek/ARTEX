@@ -61,6 +61,9 @@ func TestSafeTextReviewCases(t *testing.T) {
 		{"curl -u in prose", "I ran curl -u admin:Winter2026! https://target.example/api", []string{"Winter2026!"}},
 		{"curl -u quoted with spaces", `I ran curl -u "admin:my pass 2026!" https://target.example/api`, []string{"my", "pass", "2026!"}},
 		{"api keys in prose", "keys sk-proj-AbCdEf1234567890XyZ and ghp_1234567890abcdefghijABCDEFGHIJ012345 work", []string{"AbCdEf1234567890XyZ", "ghp_1234567890"}},
+		{"unquoted value with a backslash", `password=abc\def and more`, []string{"abc", "def"}},
+		{"windows path value", `pwd=C:\secret\vault next`, []string{"secret", "vault"}},
+		{"escaped quotes around a value", `{\"token\":\"tail-of-it\"} rest`, []string{"tail-of-it"}},
 		{"credentials in a URL", "connect to https://admin:Winter2026!@db.target.example:5432/prod now", []string{"Winter2026!", "admin:"}},
 	}
 	for _, c := range cases {
