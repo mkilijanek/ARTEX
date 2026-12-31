@@ -370,6 +370,23 @@ jobs:
             echo "::warning::artex-signal is $((size / 1048576)) MiB, over the $((SIZE_BUDGET_BYTES / 1048576)) MiB budget"
           fi
 
+  # The runner and egress-proxy images build from a narrow context (go.mod, sandbox/, ipembed/ and their cmd/):
+  # a package the sandbox starts importing outside that context breaks the release image, and nothing else
+  # here builds them.
+  sandbox-images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the egress-proxy image
+        run: docker build -f Dockerfile.egress-proxy -t artex-egress-proxy:ci .
+      - name: Build the runner image
+        run: docker build -f Dockerfile.runner -t artex-runner:ci .
+
   # The worker image against its declared tool profile (issue 575): built from this commit, checked as
   # uid 30002 with the confinement the runner gives a worker container, no network. Fails on a missing
   # supported tool, on an excluded tool that is present, and on any skipped row.

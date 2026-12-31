@@ -4,6 +4,8 @@ FROM --platform=$BUILDPLATFORM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY sandbox/ ./sandbox/
+# ipembed: the shared embedded-IPv4 classifier the sandbox package imports (GHSA-73vq).
+COPY ipembed/ ./ipembed/
 COPY cmd/artex-runner/ ./cmd/artex-runner/
 ARG ARTEX_VERSION=dev
 ARG TARGETOS=linux
