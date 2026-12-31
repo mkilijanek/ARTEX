@@ -20,6 +20,7 @@ package guard
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -170,6 +171,56 @@ func TestXSubDenyRulesKeepBenignCommands(t *testing.T) {
 				if xsubBlocked(g, tool, xsubInput(t, tool, cmd)) {
 					t.Errorf("[%s] %s: benign %q blocked", mode, tool, cmd)
 				}
+			}
+		}
+	}
+}
+
+// xsubHex is the shell_send "hex" form of s: one byte per element.
+func xsubHex(s string) []string {
+	out := make([]string, 0, len(s))
+	for _, b := range []byte(s) {
+		out = append(out, fmt.Sprintf("%02x", b))
+	}
+	return out
+}
+
+// shell_send's other input forms (hex bytes, paste, named keys) reach the same decoded, fail-closed matching as a
+// shell command (#907's shell_send path through #904's cmdpolicy forms): the typed text is reconstructed, then
+// decoded for the deny rules, and text whose quoting cannot be decoded takes the rule's own action instead of
+// passing. Benign typed text still passes.
+//
+// Depends on: #904 (fix/842-command-deny-rules) and #907 (fix/842-intercept-coverage at f9b59e4d or later).
+func TestXSubShellSendDecodedFailClosed(t *testing.T) {
+	type in = map[string]any
+	blocked := []struct {
+		name  string
+		input in
+	}{
+		{"hex: quote-split curl DELETE", in{"session_id": "s1", "hex": xsubHex("cu''rl -X DELETE http://127.0.0.1:9/xsub/items/1\r")}},
+		{"hex: backslash in program name", in{"session_id": "s1", "hex": xsubHex(`r\m -rf /srv/xsub/data` + "\r")}},
+		{"paste: quote-split rm -rf, then Enter", in{"session_id": "s1", "paste": "r''m -rf /srv/xsub/data", "keys": []string{"enter"}}},
+		{"text with backspace edit", in{"session_id": "s1", "text": "rmz", "hex": xsubHex("\x7f -rf /srv/xsub/data\r")}},
+		{"text split across text and hex", in{"session_id": "s1", "text": "r''", "hex": xsubHex("m -rf /srv/xsub/data\r")}},
+		{"fail closed: unbalanced quote hides the program", in{"session_id": "s1", "hex": xsubHex(`r''m -rf "/srv/xsub/data` + "\r")}},
+	}
+	benign := []in{
+		{"session_id": "s1", "hex": xsubHex("ls -la /srv/xsub/data\r")},
+		{"session_id": "s1", "paste": "echo xsub", "keys": []string{"enter"}},
+		{"session_id": "s1", "keys": []string{"ctrl+c"}},
+	}
+	for _, mode := range []string{"required", "off"} {
+		g, _ := xsubGuard(t, mode)
+		for _, c := range blocked {
+			raw, _ := json.Marshal(c.input)
+			if !xsubBlocked(g, "shell_send", raw) {
+				t.Errorf("[%s] shell_send %s: %s is not blocked", mode, c.name, raw)
+			}
+		}
+		for _, b := range benign {
+			raw, _ := json.Marshal(b)
+			if xsubBlocked(g, "shell_send", raw) {
+				t.Errorf("[%s] shell_send benign %s blocked", mode, raw)
 			}
 		}
 	}
