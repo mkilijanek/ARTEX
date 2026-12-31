@@ -24,6 +24,7 @@ var neverCases = []string{
 	"::",                          // unspecified
 	"fe80::1",                     // IPv6 link-local
 	"fd00:ec2::254",               // AWS IPv6 IMDS
+	"fd20:ce::254",                // GCP IPv6 metadata (shared ipembed list)
 	"::ffff:169.254.169.254",      // v4-mapped
 	"64:ff9b::a9fe:a9fe",          // NAT64 of IMDS
 	"2002:a9fe:a9fe::1",           // 6to4 of IMDS

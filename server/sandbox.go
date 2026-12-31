@@ -159,6 +159,13 @@ func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo 
 			addDom(pat)
 		// The single-address kind is exact_ip; NewEgressPolicy reads a bare address as a host prefix.
 		case "cidr", "ip", "exact_ip":
+			// The breadth guardrail of operator scope lines (db.ParseScopeLine: IPv4 >= /16,
+			// IPv6 >= /32) applies to allow rules too: a rule like 0.0.0.0/0 or ::/0 grants
+			// no egress (it is logged and skipped; the rest of the scope stands).
+			if _, err := db.ParseScopeLine(strings.TrimSpace(pat)); err != nil {
+				log.Printf("[sandbox] task %s: allow rule %q grants no egress: %v", taskID, pat, err)
+				continue
+			}
 			addCIDR(pat)
 		}
 	}
