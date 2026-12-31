@@ -2318,12 +2318,12 @@ func (t *Traffic) legacyBlobRefs(refs map[string]struct{}) error {
 // substring. Default page size is intentionally small (3) to keep tool results
 // lightweight and capped at 10; page is 0-based (page*limit offset).
 func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([]ExchangeMeta, error) {
-	return t.queryTask(0, host, contains, bodyContains, page, limit)
+	return t.queryTask(nil, host, contains, bodyContains, page, limit)
 }
 
-// queryTask is query restricted to the exchanges recorded for taskID; 0 is the
-// unscoped internal path. Agent tools always pass their call's task.
-func (t *Traffic) queryTask(taskID int64, host, contains, bodyContains string, page, limit int) ([]ExchangeMeta, error) {
+// queryTask is query restricted to the exchanges recorded for tasks; nil is the
+// unscoped internal path. Agent tools always pass their call's tasks.
+func (t *Traffic) queryTask(tasks []int64, host, contains, bodyContains string, page, limit int) ([]ExchangeMeta, error) {
 	if limit <= 0 {
 		limit = 3
 	}
@@ -2335,9 +2335,10 @@ func (t *Traffic) queryTask(taskID int64, host, contains, bodyContains string, p
 	}
 	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges WHERE 1=1`
 	args := []any{}
-	if taskID > 0 {
-		q += ` AND task_id=?`
-		args = append(args, taskID)
+	if tasks != nil {
+		cond, ids := taskIn("task_id", tasks)
+		q += ` AND task_id>0 AND ` + cond
+		args = append(args, ids...)
 	}
 	if host != "" {
 		hostName, port, err := normalizeSearchHost(host)
@@ -2456,7 +2457,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		ReadOnly:    ro,
 		Permissions: allow,
 		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			task, err := t.toolTask(ctx)
+			tasks, err := t.toolTasks(ctx)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -2470,7 +2471,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 			if strings.TrimSpace(a.Host) == "" {
 				return actool.Errorf("host is a required parameter: specify a bare host, host:port, or full URL to avoid a full-database scan."), nil
 			}
-			rows, err := t.queryTask(task, a.Host, a.Contains, a.BodyContains, a.Page, a.Limit)
+			rows, err := t.queryTask(tasks, a.Host, a.Contains, a.BodyContains, a.Page, a.Limit)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -2505,13 +2506,13 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		ReadOnly:    ro,
 		Permissions: allow,
 		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			task, err := t.toolTask(ctx)
+			tasks, err := t.toolTasks(ctx)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			var a struct{ ID string }
 			_ = json.Unmarshal(in, &a)
-			if err := t.exchangeInTask(a.ID, task); err != nil {
+			if err := t.exchangeInTask(a.ID, tasks); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			req, resp, err := t.Get(a.ID)
@@ -2537,7 +2538,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		ReadOnly:    ro,
 		Permissions: allow,
 		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			task, err := t.toolTask(ctx)
+			tasks, err := t.toolTasks(ctx)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -2547,7 +2548,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 				Length int64
 			}
 			_ = json.Unmarshal(in, &a)
-			if err := t.blobInTask(a.Hash, task); err != nil {
+			if err := t.blobInTask(a.Hash, tasks); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			if a.Length <= 0 || a.Length > maxBlobRead {

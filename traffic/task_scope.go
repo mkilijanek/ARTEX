@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -38,25 +39,23 @@ import (
 // TaskProxyUser is the proxy username of a task attribution marker.
 const TaskProxyUser = "artex-task"
 
-// TaskScope returns the task a call acts for, or 0 when it acts for none.
-type TaskScope func(context.Context) int64
+// TaskScope returns the tasks a call acts for, and whether it is scoped at all.
+// A scoped call with no task reads nothing (fail closed); an unscoped call is
+// the panel or an operator conversation.
+type TaskScope func(context.Context) (tasks []int64, scoped bool)
 
 type taskScopeKey struct{}
 
-// WithTaskScope marks ctx as acting for taskID in traffic reads, for runs that
-// act for a task without being one of its runs (a reporter triggered by one of
-// the task's findings).
-func WithTaskScope(ctx context.Context, taskID int64) context.Context {
-	if taskID <= 0 {
-		return ctx
-	}
-	return context.WithValue(ctx, taskScopeKey{}, taskID)
+// WithTaskScope marks ctx as acting for tasks in traffic reads (none: scoped to
+// nothing). For callers without a server-side scope, such as tests.
+func WithTaskScope(ctx context.Context, tasks ...int64) context.Context {
+	return context.WithValue(ctx, taskScopeKey{}, append([]int64{}, tasks...))
 }
 
-// TaskScopeFrom returns the task set by WithTaskScope, or 0.
-func TaskScopeFrom(ctx context.Context) int64 {
-	id, _ := ctx.Value(taskScopeKey{}).(int64)
-	return id
+// TaskScopeFrom returns the tasks set by WithTaskScope and whether it was set.
+func TaskScopeFrom(ctx context.Context) ([]int64, bool) {
+	ids, ok := ctx.Value(taskScopeKey{}).([]int64)
+	return ids, ok
 }
 
 var (
@@ -64,7 +63,7 @@ var (
 	errTrafficNoTask    = errors.New("traffic tools require a task context; no task is attached to this call")
 )
 
-// SetReadScope installs the function that names the task an agent call acts
+// SetReadScope installs the function that names the tasks an agent call acts
 // for. Until it is set every agent tool call is refused.
 func (t *Traffic) SetReadScope(scope TaskScope) {
 	if scope == nil {
@@ -74,28 +73,46 @@ func (t *Traffic) SetReadScope(scope TaskScope) {
 	t.readScope.Store(&scope)
 }
 
-// readTask returns the task ctx acts for, or 0.
-func (t *Traffic) readTask(ctx context.Context) int64 {
+// readTasks returns the positive task ids ctx acts for and whether it is scoped.
+// Without a read scope installed nothing is scoped: the agent tools refuse
+// every call (toolTasks) and evidence reads are the panel's.
+func (t *Traffic) readTasks(ctx context.Context) ([]int64, bool) {
 	p := t.readScope.Load()
 	if p == nil || *p == nil {
-		return 0
+		return nil, false
 	}
-	if id := (*p)(ctx); id > 0 {
-		return id
+	ids, scoped := (*p)(ctx)
+	if !scoped {
+		return nil, false
 	}
-	return 0
+	var out []int64
+	for _, id := range ids {
+		if id > 0 && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out, true
 }
 
-// toolTask is readTask for an agent tool call, which must act for a task.
-func (t *Traffic) toolTask(ctx context.Context) (int64, error) {
-	if id := t.readTask(ctx); id > 0 {
-		return id, nil
+// toolTasks is readTasks for an agent tool call, which must act for a task.
+func (t *Traffic) toolTasks(ctx context.Context) ([]int64, error) {
+	if ids, scoped := t.readTasks(ctx); scoped && len(ids) > 0 {
+		return ids, nil
 	}
-	return 0, errTrafficNoTask
+	return nil, errTrafficNoTask
 }
 
-// exchangeInTask reports whether exchange id was recorded for taskID.
-func (t *Traffic) exchangeInTask(id string, taskID int64) error {
+// taskIn is the SQL condition "<col> is one of tasks" and its arguments.
+func taskIn(col string, tasks []int64) (string, []any) {
+	args := make([]any, len(tasks))
+	for i, id := range tasks {
+		args[i] = id
+	}
+	return col + ` IN (` + strings.TrimSuffix(strings.Repeat("?,", len(tasks)), ",") + `)`, args
+}
+
+// exchangeInTask reports whether exchange id was recorded for one of tasks.
+func (t *Traffic) exchangeInTask(id string, tasks []int64) error {
 	var owner int64
 	err := t.db.QueryRow(`SELECT task_id FROM exchanges WHERE id=?`, id).Scan(&owner)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -104,16 +121,20 @@ func (t *Traffic) exchangeInTask(id string, taskID int64) error {
 	if err != nil {
 		return err
 	}
-	if taskID <= 0 || owner != taskID {
+	if owner <= 0 || !slices.Contains(tasks, owner) {
 		return errTrafficNotInTask
 	}
 	return nil
 }
 
-// blobInTask reports whether a blob is a body of an exchange of taskID.
-func (t *Traffic) blobInTask(hash string, taskID int64) error {
+// blobInTask reports whether a blob is a body of an exchange of one of tasks.
+func (t *Traffic) blobInTask(hash string, tasks []int64) error {
+	if len(tasks) == 0 {
+		return errTrafficNotInTask
+	}
+	cond, args := taskIn("e.task_id", tasks)
 	var one int
-	err := t.db.QueryRow(`SELECT 1 FROM blob_refs r JOIN exchanges e ON e.id=r.exchange_id WHERE r.hash=? AND e.task_id=? AND e.task_id>0 LIMIT 1`, hash, taskID).Scan(&one)
+	err := t.db.QueryRow(`SELECT 1 FROM blob_refs r JOIN exchanges e ON e.id=r.exchange_id WHERE r.hash=? AND e.task_id>0 AND `+cond+` LIMIT 1`, append([]any{hash}, args...)...).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return errTrafficNotInTask
 	}

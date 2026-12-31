@@ -22,19 +22,22 @@ import (
 func TestTrafficReadTask(t *testing.T) {
 	bg := context.Background()
 	for name, c := range map[string]struct {
-		ctx  context.Context
-		want int64
+		ctx    context.Context
+		want   []int64
+		scoped bool
 	}{
-		"task run":          {agent.WithRunInfo(bg, agent.RunInfo{TaskID: 5}), 5},
-		"retest of a task":  {agent.WithRulesTaskID(bg, 6), 6},
-		"triggered by task": {traffic.WithTaskScope(bg, 9), 9},
-		"chat session":      {agent.WithRunInfo(bg, agent.RunInfo{SessionID: "c1"}), 0},
-		"panel":             {bg, 0},
-		"run wins":          {traffic.WithTaskScope(agent.WithRunInfo(bg, agent.RunInfo{TaskID: 5}), 9), 5},
-		"zero scope":        {traffic.WithTaskScope(bg, 0), 0},
+		"task run":                   {agent.WithRunInfo(bg, agent.RunInfo{TaskID: 5}), []int64{5}, true},
+		"retest of a task":           {agent.WithRulesTaskID(bg, 6), []int64{6}, true},
+		"trigger conversation":       {withTriggerTaskScope(bg, []int64{9}), []int64{9}, true},
+		"merged trigger":             {withTriggerTaskScope(bg, []int64{9, 10}), []int64{9, 10}, true},
+		"trigger for no task":        {withTriggerTaskScope(bg, nil), []int64{}, true},
+		"operator chat session":      {agent.WithRunInfo(bg, agent.RunInfo{SessionID: "c1"}), nil, false},
+		"panel":                      {bg, nil, false},
+		"traffic-only marker unused": {traffic.WithTaskScope(bg, 9), nil, false},
 	} {
-		if got := trafficReadTask(c.ctx); got != c.want {
-			t.Errorf("%s: trafficReadTask = %d, want %d", name, got, c.want)
+		got, scoped := trafficReadTask(c.ctx)
+		if scoped != c.scoped || fmt.Sprint(got) != fmt.Sprint(c.want) {
+			t.Errorf("%s: trafficReadTask = %v/%v, want %v/%v", name, got, scoped, c.want, c.scoped)
 		}
 	}
 }
@@ -188,11 +191,11 @@ func TestBindFindingTrafficStaysInTheCallersTask(t *testing.T) {
 		}
 		return b.String(), res.IsError
 	}
-	asOther := traffic.WithTaskScope(context.Background(), otherID)
+	asOther := withTriggerTaskScope(context.Background(), []int64{otherID})
 	if out, isErr := bind(asOther, "1700000000-0102"); !isErr {
 		t.Errorf("a run for task %d bound its exchange into task %d's finding: %s", otherID, ownID, out)
 	}
-	asOwn := traffic.WithTaskScope(context.Background(), ownID)
+	asOwn := withTriggerTaskScope(context.Background(), []int64{ownID})
 	if out, isErr := bind(asOwn, "1700000000-0102"); !isErr {
 		t.Errorf("task %d bound task %d's exchange into its finding: %s", ownID, otherID, out)
 	}

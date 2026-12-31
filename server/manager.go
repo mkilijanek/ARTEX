@@ -830,14 +830,13 @@ func (m *Manager) TaskProxyAddr(taskID int64) string {
 	return m.ProxyAddr()
 }
 
-// trafficReadTask is the task an agent read of the traffic store acts for: the
-// run's own task (or the task a retest acts for), else the task of the finding
-// that triggered a reporter run. 0 = none, which the agent tools refuse.
-func trafficReadTask(ctx context.Context) int64 {
-	if id := agent.ScopeTaskID(ctx); id > 0 {
-		return id
-	}
-	return traffic.TaskScopeFrom(ctx)
+// trafficReadTask names the tasks an agent read of the traffic store acts for: the
+// caller task scope of the run (delegateCallerTasks: its own task, a retest's, or
+// the tasks recorded for a trigger-created conversation, on every turn of it).
+// A scoped run with no task reads nothing; an unscoped one (operator
+// conversation) is refused by the agent tools and reads evidence like the panel.
+func trafficReadTask(ctx context.Context) ([]int64, bool) {
+	return delegateCallerTasks(ctx)
 }
 
 // ToolProxyAddr returns the proxy address tool processes get, as ProxyAddr but never the operator's
