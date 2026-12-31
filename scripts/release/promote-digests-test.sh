@@ -43,7 +43,20 @@ case "$1" in
 esac
 EOF
 chmod +x "$work/bin/docker"
-export PATH="$work/bin:$PATH" STUB_DIR="$work"
+# Stub gh: "attestation verify oci://<ref> ..." succeeds for the expected workflow and commit, unless <ref> is listed
+# in $STUB_DIR/unattested.
+cat > "$work/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+echo "gh $*" >> "$STUB_DIR/calls"
+[ "$1 $2" = "attestation verify" ] || exit 9
+ref=${3#oci://}
+case " $* " in *" --signer-workflow o2/r/.github/workflows/release.yml "*) ;; *) exit 8 ;; esac
+case " $* " in *" --source-digest 0000000000000000000000000000000000000000 "*) ;; *) exit 8 ;; esac
+case " $* " in *" --deny-self-hosted-runners "*) ;; *) exit 8 ;; esac
+! grep -qx "$ref" "$STUB_DIR/unattested" 2>/dev/null
+STUB
+chmod +x "$work/bin/gh"
+export PATH="$work/bin:$PATH" STUB_DIR="$work" ATTEST_REPO=o2/r
 
 fail=0
 ok() { echo "ok   $1"; }
@@ -93,7 +106,41 @@ for case in missing dup foreign; do
   fi
 done
 
-# 4. Bad mode and bad version.
+# 4. Attestations: the staged digest is verified before its copy, the target after; a failure stops the promotion.
+: > "$work/calls"; : > "$work/tags"
+"$here/promote-digests.sh" release "$work/manifest.txt" o v9.9.9m > /dev/null 2>&1 || true
+staged_check=$(grep -n "attestation verify oci://ghcr.io/o/artex-staging-signal@" "$work/calls" | head -1 | cut -d: -f1)
+signal_copy=$(grep -n "create -t ghcr.io/o/artex-signal:v9.9.9m" "$work/calls" | head -1 | cut -d: -f1)
+if [ -n "$staged_check" ] && [ -n "$signal_copy" ] && [ "$staged_check" -lt "$signal_copy" ] \
+  && grep -q "attestation verify oci://ghcr.io/o/artex-signal:latest-m" "$work/calls"; then
+  ok "attestation verified on the staged digest before the copy and on the public tags after"
+else
+  bad "attestation order"
+fi
+: > "$work/calls"; : > "$work/tags"; echo "ghcr.io/o/artex-staging@$(d 1)" > "$work/unattested"
+if "$here/promote-digests.sh" release "$work/manifest.txt" o v9.9.9m > "$work/log" 2>&1; then
+  bad "unattested staged digest accepted"
+elif ! grep -q '^ghcr.io/o/artex:' "$work/tags"; then
+  ok "unattested staged digest not copied"
+else
+  bad "unattested staged digest copied"
+fi
+: > "$work/calls"; : > "$work/tags"; echo "ghcr.io/o/artex-worker:v9.9.9m" > "$work/unattested"
+if "$here/promote-digests.sh" release "$work/manifest.txt" o v9.9.9m > "$work/log" 2>&1; then
+  bad "unattested target accepted"
+elif ! grep -q 'latest-m' "$work/calls"; then
+  ok "unattested target stops before latest-m"
+else
+  bad "unattested target moved latest-m"
+fi
+rm -f "$work/unattested"
+if ATTEST_REPO='' "$here/promote-digests.sh" release "$work/manifest.txt" o v9.9.9m > /dev/null 2>&1; then
+  bad "missing ATTEST_REPO accepted"
+else
+  ok "missing ATTEST_REPO refused"
+fi
+
+# 5. Bad mode and bad version.
 if "$here/promote-digests.sh" publish "$work/manifest.txt" o v9.9.9m > /dev/null 2>&1; then bad "bad mode accepted"; else ok "bad mode refused"; fi
 if "$here/promote-digests.sh" release "$work/manifest.txt" o 9.9.9 > /dev/null 2>&1; then bad "bad version accepted"; else ok "bad version refused"; fi
 

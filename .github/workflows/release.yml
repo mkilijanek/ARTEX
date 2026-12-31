@@ -7,25 +7,30 @@ name: release
 #                      tag or GitHub Release for this version
 #   2. build + stage   five platform archives, the source SBOM, and the five images pushed BY DIGEST ONLY into
 #                      private staging packages (ghcr.io/<owner>/artex-staging*), each with an SBOM and provenance;
-#                      the staging package is probed before and after the push and must not be anonymously readable
-#   3. verify          B10: trivy scan of every staged digest, every HIGH/CRITICAL (package, ID) must be in the
-#                      register (scripts/release/scan-register-gate.py); B13: SBOM and provenance on every staged
-#                      digest, SHA256SUMS of the archives; B14: the security audit of this exact commit
+#                      the staging package is probed before and after the push and must not be anonymously readable.
+#                      No job that produces a release artefact restores an Actions cache (cache poisoning)
+#   3. sign + verify   attest-staged: Sigstore provenance attestation of every staged digest (the only job with
+#                      id-token). B10: trivy scan of every staged digest, every HIGH/CRITICAL (package, ID) must be in
+#                      the register (scripts/release/scan-register-gate.py); B13: SBOM, provenance and the attestation
+#                      on every staged digest, SHA256SUMS of the archives; B14: the security audit of this exact commit
 #   4. promote-images  environment release-publish (owner as required reviewer): the approval is the publication
-#                      GO. Copies the verified digests to the public packages without a rebuild (the copy keeps the
-#                      digest, which is asserted), checks SBOM and provenance again on the public references, moves
-#                      latest-m last, attests the signal image
+#                      GO. Requires the owner's signed, annotated tag on the candidate whose message is the release
+#                      statement of exactly these digests (scripts/release/release-statement.sh). Verifies each staged
+#                      attestation, copies the verified digests to the public packages without a rebuild (the copy
+#                      keeps the digest, which is asserted), checks SBOM, provenance and attestation again on the
+#                      public references, moves latest-m last
 #   5. publish-release the GitHub Release from the verified archives: created as a draft, asset digests checked
 #                      against SHA256SUMS, then published
-#
+
 # Any failed or skipped check stops the run before step 4: promote-images needs every validation job.
 #
 # Two modes (input mode):
 #   rehearsal  steps 1-3, then job rehearsal-copy: the same copy into the private ghcr.io/<owner>/artex-rehearsal*
 #              packages (tag rehearsal-<run>), without an environment. No public image, tag or Release. Use it to
 #              prove the pipeline on a candidate before the RC freeze.
-#   release    the full flow. The signed tag vX.Y.Zm must exist on the candidate commit before the owner approves
-#              step 4 (promote-images checks it); this workflow never creates, moves or deletes a tag.
+#   release    the full flow. The owner's signed tag vX.Y.Zm, carrying the release statement, must exist on the
+#              candidate before the owner approves step 4 (promote-images checks it); this workflow never creates,
+#              moves or deletes a tag.
 #
 # Dispatch from a branch whose head is the candidate commit (runbook: docs/release/RELEASE-PROCESS.md):
 #   gh workflow run release.yml --ref release-candidate/vX.Y.Zm -f version=vX.Y.Zm -f candidate_sha=<40 hex> -f mode=rehearsal
@@ -161,8 +166,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
+          # No Actions cache in any job that produces a release artefact: a cache written by another workflow run
+          # could otherwise end up in the shipped archives (cache poisoning).
       - run: npm ci
         working-directory: web
       - run: npm run build:static
@@ -191,7 +196,7 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false # no Actions cache in a job that produces a release artefact
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: web-dist
@@ -315,6 +320,7 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
+          cache: false # the gate in front of the signal image restores nothing from the Actions cache
       - name: go test (sidecar)
         run: go test -p 1 -count=1 ./signalsidecar/... ./cmd/artex-signal/...
 
@@ -425,14 +431,59 @@ jobs:
           path: digest/${{ matrix.name }}.txt
           if-no-files-found: error
 
+  # Sigstore provenance attestation of every STAGED digest, made before any check or approval: the public copy has
+  # the same digest, so the attestation covers the published image too. The only job with id-token: write; it has no
+  # other permission, no registry login and no checkout: only the pinned attest action on a digest from stage-images.
+  # Note: the repository is public, so each attestation (digest, workflow, commit) is logged in the public Sigstore
+  # transparency log at this point, rehearsals included. No image becomes pullable by it.
+  attest-staged:
+    needs: [preflight, stage-images]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      id-token: write # Sigstore signing certificate for this workflow
+      attestations: write # record the attestation in the repository's attestation API (looked up by digest)
+    strategy:
+      fail-fast: true
+      matrix:
+        name: [panel, runner, worker, egress-proxy, signal]
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: digest-${{ matrix.name }}
+          path: digest
+      - name: Read the staged digest and name the subject
+        id: d
+        env:
+          NAME: ${{ matrix.name }}
+          MODE: ${{ inputs.mode }}
+          OWNER: ${{ needs.preflight.outputs.owner }}
+        run: |
+          set -euo pipefail
+          read -r _ suffix _ digest < "digest/$NAME.txt"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::bad digest"; exit 1; }
+          [[ "$suffix" =~ ^artex(-[a-z-]+)?$ ]] || { echo "::error::bad package name"; exit 1; }
+          # The subject is the name users will pull: the public package in a release, the rehearsal package in a
+          # rehearsal. Verification looks the attestation up by digest, so it holds for the staged copy too.
+          if [ "$MODE" = release ]; then subject="ghcr.io/$OWNER/$suffix"; else subject="ghcr.io/$OWNER/artex-rehearsal${suffix#artex}"; fi
+          { echo "subject=$subject"; echo "digest=$digest"; } >> "$GITHUB_OUTPUT"
+      - name: Attest build provenance of the staged digest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.d.outputs.subject }}
+          subject-digest: ${{ steps.d.outputs.digest }}
+          push-to-registry: false
+          create-storage-record: false
+
   # B10 and the image part of B13, on the staged digests, in a separate job with a read-only package token.
   verify-images:
-    needs: [preflight, stage-images]
+    needs: [preflight, stage-images, attest-staged]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
       packages: read # pull the private staged digests
+      attestations: read # verify the Sigstore attestation of each staged digest
     strategy:
       fail-fast: false # report every image
       matrix:
@@ -469,6 +520,18 @@ jobs:
           jq -e '.SLSA.buildDefinition' evidence/provenance.json > /dev/null \
             || { echo "::error::no provenance attestation on $ref"; exit 1; }
           echo "B13 $NAME: SBOM and provenance present on $ref" | tee evidence/b13.txt
+      - name: B13 - Sigstore attestation of the staged digest (this workflow, this commit, hosted runner)
+        env:
+          NAME: ${{ matrix.name }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          read -r _ _ staging digest < "digest/$NAME.txt"
+          gh attestation verify "oci://$staging@$digest" -R "$REPO" \
+            --signer-workflow "$REPO/.github/workflows/release.yml" --source-digest "$GITHUB_SHA" \
+            --deny-self-hosted-runners --format json > evidence/attestation-verify.json
+          echo "B13 $NAME: Sigstore provenance attestation verified for $staging@$digest" | tee -a evidence/b13.txt
       - name: Install trivy (pinned, checksum-verified)
         run: |
           set -euo pipefail
@@ -545,7 +608,7 @@ jobs:
 
   # One record of what was verified: the digests the promotion will copy and the checksum file of the archives.
   manifest:
-    needs: [preflight, stage-images, verify-images, release-assets, security-audit, signal-test, verify-config]
+    needs: [preflight, stage-images, attest-staged, verify-images, release-assets, security-audit, signal-test, verify-config]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -595,12 +658,13 @@ jobs:
   # Rehearsal only: the same copy into private rehearsal packages, with no environment and no signing permission.
   rehearsal-copy:
     if: inputs.mode == 'rehearsal'
-    needs: [preflight, manifest, stage-images, verify-images, release-assets, security-audit, signal-test, verify-config]
+    needs: [preflight, manifest, stage-images, attest-staged, verify-images, release-assets, security-audit, signal-test, verify-config]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
       packages: write # copy into the private artex-rehearsal* packages
+      attestations: read # verify the attestations made in attest-staged, before and after the copy
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -619,24 +683,25 @@ jobs:
         env:
           OWNER: ${{ needs.preflight.outputs.owner }}
           VERSION: ${{ needs.preflight.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          ATTEST_REPO: ${{ github.repository }}
         run: scripts/release/promote-digests.sh rehearsal manifest/release-manifest.txt "$OWNER" "$VERSION"
 
   # The approval of this job (environment release-publish, owner as required reviewer) is the publication GO.
   # It needs every validation job, so a failed or skipped check never reaches it. Copies by digest; no rebuild.
   promote-images:
     if: inputs.mode == 'release'
-    needs: [preflight, manifest, stage-images, verify-images, release-assets, security-audit, signal-test, verify-config]
+    needs: [preflight, manifest, stage-images, attest-staged, verify-images, release-assets, security-audit, signal-test, verify-config]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment:
       name: release-publish
-    # packages: copy into the public packages; id-token and attestations: only the Sigstore provenance attestation
-    # of the signal image.
+    # packages: copy into the public packages; attestations: read, to verify the attestations made in attest-staged.
+    # No id-token: nothing is signed after the approval.
     permissions:
       contents: read
       packages: write
-      id-token: write
-      attestations: write
+      attestations: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -645,20 +710,36 @@ jobs:
         with:
           name: release-manifest
           path: manifest
-      - name: Require the signed tag on the verified candidate
+      - name: Require the owner's signed release tag carrying the statement of exactly these digests
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
           CANDIDATE: ${{ inputs.candidate_sha }}
           REPO: ${{ github.repository }}
-          SERVER: ${{ github.server_url }}
+          OWNER: ${{ needs.preflight.outputs.owner }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # The owner creates the signed tag on the candidate before approving. This workflow never creates one.
-          refs="$(git ls-remote "$SERVER/$REPO.git" "refs/tags/$VERSION" "refs/tags/$VERSION^{}")"
-          sha="$(awk -v r="refs/tags/$VERSION^{}" '$2 == r { print $1 }' <<< "$refs")"
-          [ -n "$sha" ] || sha="$(awk -v r="refs/tags/$VERSION" '$2 == r { print $1 }' <<< "$refs")"
-          [ -n "$sha" ] || { echo "::error::tag $VERSION does not exist; create the signed tag on $CANDIDATE, then re-run this job"; exit 1; }
-          [ "$sha" = "$CANDIDATE" ] || { echo "::error::tag $VERSION points to $sha, not to the verified candidate $CANDIDATE"; exit 1; }
+          # The owner signs the release statement of this run's verified digests as the message of the release tag
+          # (git tag -s -F, scripts/release/release-statement.sh) and pushes it before approving; this workflow never
+          # creates a tag. Two independent checks, both required:
+          #   1. GitHub (API): the ref is an annotated tag object on the candidate whose signature GitHub verifies;
+          #   2. git (scripts/release/verify-release-tag.sh): the fetched tag object is annotated, on the candidate,
+          #      verifies with the key in release-signers of the candidate checkout (code-owned file), and its message
+          #      is exactly the release statement of this run's manifest.
+          ref=$(gh api "repos/$REPO/git/ref/tags/$VERSION" 2>/dev/null) \
+            || { echo "::error::tag $VERSION does not exist; create the signed tag on $CANDIDATE (docs/release/RELEASE-PROCESS.md), then re-run this job"; exit 1; }
+          [ "$(jq -r .object.type <<< "$ref")" = tag ] \
+            || { echo "::error::$VERSION is a lightweight tag; a release needs an annotated, signed tag (git tag -s)"; exit 1; }
+          tag=$(gh api "repos/$REPO/git/tags/$(jq -r .object.sha <<< "$ref")")
+          if [ "$(jq -r .object.type <<< "$tag")" != commit ] || [ "$(jq -r .object.sha <<< "$tag")" != "$CANDIDATE" ]; then
+            echo "::error::tag $VERSION does not point to the verified candidate $CANDIDATE"; exit 1
+          fi
+          [ "$(jq -r .verification.verified <<< "$tag")" = true ] \
+            || { echo "::error::GitHub does not verify the signature of tag $VERSION ($(jq -r .verification.reason <<< "$tag"))"; exit 1; }
+          git fetch -q --no-tags origin "+refs/tags/$VERSION:refs/tags/$VERSION"
+          scripts/release/release-statement.sh "$VERSION" manifest/release-manifest.txt "$REPO" "ghcr.io/$OWNER" > "$RUNNER_TEMP/statement"
+          scripts/release/verify-release-tag.sh "$VERSION" "$CANDIDATE" release-signers "$RUNNER_TEMP/statement"
+          { echo "Tag $VERSION verified (GitHub and release-signers); its signed message is the release statement:"; echo '```'; cat "$RUNNER_TEMP/statement"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -670,15 +751,9 @@ jobs:
         env:
           OWNER: ${{ needs.preflight.outputs.owner }}
           VERSION: ${{ needs.preflight.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          ATTEST_REPO: ${{ github.repository }}
         run: scripts/release/promote-digests.sh release manifest/release-manifest.txt "$OWNER" "$VERSION"
-      - name: Attest build provenance of the signal image
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-name: ghcr.io/${{ needs.preflight.outputs.owner }}/artex-signal
-          subject-digest: ${{ steps.copy.outputs.signal_digest }}
-          push-to-registry: true
-          create-storage-record: false
-
   # The GitHub Release, from the archives verified before the approval. Created as a draft, its assets checked
   # against SHA256SUMS, then published. Release mode only, after the images are public and checked.
   publish-release:
@@ -714,6 +789,8 @@ jobs:
           subject=""
           if [ "$(git for-each-ref "refs/tags/$RELEASE_TAG" --format='%(objecttype)')" = "tag" ]; then
             subject="$(git for-each-ref "refs/tags/$RELEASE_TAG" --format='%(contents:subject)')"
+            # The tag message is the signed release statement; its first line is not a description.
+            [ "$subject" != "artex-release-statement v1" ] || subject=""
           fi
           prev="$(git describe --tags --abbrev=0 --match 'v*m' "HEAD^" 2>/dev/null || true)"
           {
@@ -732,7 +809,7 @@ jobs:
             echo
             echo "- Five platform archives and \`SHA256SUMS\`."
             echo "- \`artex-$RELEASE_TAG-source.spdx.json\`: SBOM of the tagged source (SPDX)."
-            echo "- Images \`ghcr.io/$OWNER/artex\`, \`artex-runner\`, \`artex-worker\`, \`artex-egress-proxy\` and \`artex-signal\`, tag \`$RELEASE_TAG\` (\`linux/amd64\`), each with SBOM and provenance attestations; the signal image also has a Sigstore provenance attestation. The digests are in the workflow summary and in the signed release statement."
+            echo "- Images \`ghcr.io/$OWNER/artex\`, \`artex-runner\`, \`artex-worker\`, \`artex-egress-proxy\` and \`artex-signal\`, tag \`$RELEASE_TAG\` (\`linux/amd64\`), each with SBOM and provenance attestations and a Sigstore provenance attestation (\`gh attestation verify oci://<image>@<digest> -R $GITHUB_REPOSITORY\`). The digests are in the signed release tag, the workflow summary and the signed release statement."
             echo
             echo "Details: \`CHANGELOG.md\`."
           } > ../release-notes.md

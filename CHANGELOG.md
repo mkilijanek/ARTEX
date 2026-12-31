@@ -19,9 +19,16 @@ All notable changes to this project are documented in this file. The format is b
   (a release run fails at the start if that environment has no required reviewer). It copies the verified digests
   to the public packages without a rebuild (`scripts/release/promote-digests.sh`; rehearsals copy into private
   `artex-rehearsal*` packages in a separate job without an environment), asserts that each public tag resolves to the verified digest, checks SBOM
-  and provenance again, moves `latest-m` last and attests the signal image. `publish-release` then creates the GitHub
+  and provenance again, moves `latest-m` last; nothing is signed after the approval. `publish-release` then creates the GitHub
   Release as a draft, checks its asset digests against `SHA256SUMS`, and publishes it. The workflow never creates a
   tag: the owner's signed tag must be on the candidate before the approval.
+- Signed before promotion: `attest-staged` (the only job with `id-token: write`, no checkout) attests every staged
+  digest; `verify-images` and `promote-images` verify the attestations (before each copy and again on the public
+  tags). The owner's signed release tag must be annotated, verified by GitHub and against `release-signers`, and its
+  message must be the release statement of the run's verified digests (`scripts/release/release-statement.sh`);
+  `scripts/sign-release.sh` checks that the published release matches it.
+- No job that produces a release artefact restores an Actions cache (setup-node and setup-go caches off; images
+  built with `no-cache`).
 - SLSA provenance (`mode=max`) is now explicit on all five images; `scripts/sign-release.sh` also signs the
   `artex-signal` digest. The never-enabled Docker Hub job, which rebuilt the image on a tag push, is removed.
 - `example-deployment/example.env` pins `ARTEX_VERSION=v0.9.0m` (was the stale `v0.6.0m`); the release run fails

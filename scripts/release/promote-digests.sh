@@ -13,8 +13,11 @@
 #   rehearsal  targets the private ghcr.io/<owner>/artex-rehearsal<suffix after "artex">, tag rehearsal-<run id>;
 #              each target must not be anonymously readable before and after the copy (ghcr-private-probe.sh)
 #
-# Every new tag must resolve to the verified digest (the copy keeps the manifest; anything else fails) and carry the
-# SPDX SBOM and the SLSA provenance. The first failure stops the script. Writes signal_digest=<digest> to
+# Before each copy the staged digest's Sigstore attestation (made by release.yml's attest-staged job) must verify:
+# signed by .github/workflows/release.yml of $ATTEST_REPO, from the manifest's commit, on a GitHub-hosted runner
+# (`gh attestation verify`, needs GH_TOKEN). After the copy every new tag must resolve to the verified digest (the
+# copy keeps the manifest; anything else fails), carry the SPDX SBOM and the SLSA provenance, and verify the same
+# attestation on the target reference. The first failure stops the script. Writes signal_digest=<digest> to
 # $GITHUB_OUTPUT when set, and one summary line per image to $GITHUB_STEP_SUMMARY when set.
 set -euo pipefail
 
@@ -29,6 +32,15 @@ summary=${GITHUB_STEP_SUMMARY:-/dev/null}
 case "$mode" in release|rehearsal) ;; *) echo "promote: mode must be release or rehearsal" >&2; exit 2 ;; esac
 [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+m$ ]] || { echo "::error::'$version' is not vMAJOR.MINOR.PATCHm"; exit 1; }
 [[ "$owner" =~ ^[a-z0-9-]+$ ]] || { echo "::error::owner '$owner' must be lower case"; exit 1; }
+repo=${ATTEST_REPO:?ATTEST_REPO (owner/name of the repository whose release.yml signed the attestations) is required}
+commit=$(awk '$1 == "commit" { print $2 }' "$manifest")
+[[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::the manifest names no commit"; exit 1; }
+
+attested() { # <ref>: the Sigstore provenance attestation of the digest verifies (workflow, commit, hosted runner)
+  gh attestation verify "oci://$1" -R "$repo" --signer-workflow "$repo/.github/workflows/release.yml" \
+    --source-digest "$commit" --deny-self-hosted-runners > /dev/null \
+    || { echo "::error::no valid release.yml attestation for $1"; exit 1; }
+}
 
 check() { # <ref> <digest>: the tag resolves to the verified digest, which carries SBOM and provenance
   local got
@@ -38,6 +50,7 @@ check() { # <ref> <digest>: the tag resolves to the verified digest, which carri
     || { echo "::error::no SBOM on $1"; exit 1; }
   docker buildx imagetools inspect "$1" --format '{{ json .Provenance }}' | jq -e '.SLSA.buildDefinition' > /dev/null \
     || { echo "::error::no provenance on $1"; exit 1; }
+  attested "$1"
 }
 
 [ "$(grep -cE '^(panel|runner|worker|egress-proxy|signal) ' "$manifest")" -eq 5 ] \
@@ -64,6 +77,7 @@ while read -r name suffix staging digest _; do
     "$here/ghcr-private-probe.sh" "${target#ghcr.io/}"
     tags=("rehearsal-${GITHUB_RUN_ID:-local}")
   fi
+  attested "$staging@$digest"
   args=()
   for t in "${tags[@]}"; do args+=(-t "$target:$t"); done
   docker buildx imagetools create "${args[@]}" "$staging@$digest"

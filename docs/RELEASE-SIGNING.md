@@ -79,8 +79,11 @@ from `main`. A key change would show up as a change of this file, which has a co
 ## Signing a release (maintainer)
 
 From v0.9.0m the release workflow stages, verifies and then promotes the artifacts by digest after the owner's
-approval (docs/release/RELEASE-PROCESS.md). Sign after its `publish-release` job has finished: the images are then
-public under the version tag, at the digests the workflow verified, and the GitHub Release exists:
+approval (docs/release/RELEASE-PROCESS.md). The owner signs the statement **before** the approval, as the message of
+the signed release tag (`scripts/release/release-statement.sh` on the run's `release-manifest`); `promote-images`
+refuses to copy anything unless that tag verifies and its message names exactly the verified digests. After its
+`publish-release` job has finished, the script below recomputes the statement from the public release, requires it to
+equal the one signed in the tag, and attaches the statement and its signature to the Release:
 
 ```bash
 scripts/sign-release.sh v0.8.2m --upload
