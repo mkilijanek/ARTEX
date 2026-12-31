@@ -3,8 +3,11 @@ package db
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strings"
+
+	"golang.org/x/net/idna"
 )
 
 // Matching/enforcement layer for asset interception rules. asset_intercept.go only
@@ -44,7 +47,9 @@ func (r AssetInterceptRule) Reason() string {
 }
 
 // matchOne checks whether a single enabled rule matches the given domain/IP/URL
-// candidates, and returns the concrete matched value.
+// candidates, and returns the concrete matched value. The candidates are already
+// canonical (gateCandidates); the rule's pattern is canonicalised here the same way, so
+// any spelling of a rule matches any spelling of its target (#842, GHSA-3vq4).
 func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) {
 	p := strings.TrimSpace(r.Pattern)
 	if p == "" {
@@ -52,61 +57,202 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 	}
 	switch r.Kind {
 	case "exact_domain":
+		cp, ok := CanonicalEgressHost(p)
+		if !ok {
+			cp = strings.ToLower(strings.TrimRight(p, "."))
+		}
 		for _, d := range domains {
-			if strings.EqualFold(strings.TrimSpace(d), p) {
+			if d == cp {
 				return d, true
 			}
 		}
 	case "exact_ip":
+		pa, err := netip.ParseAddr(p)
+		if err != nil {
+			return "", false
+		}
+		pa = pa.WithZone("").Unmap()
 		for _, ip := range ips {
-			if strings.TrimSpace(ip) == p {
+			if a, err := netip.ParseAddr(ip); err == nil && a == pa {
 				return ip, true
 			}
 		}
 	case "exact_url":
+		cp := canonicalGateURL(p)
 		for _, u := range urls {
-			if strings.TrimSpace(u) == p {
+			if u == p || u == cp {
 				return u, true
 			}
 		}
 	case "fuzzy_domain":
-		lp := strings.ToLower(p)
-		for _, d := range domains {
-			if d != "" && strings.Contains(strings.ToLower(d), lp) {
-				return d, true
+		for _, lp := range fuzzyHostPatterns(p) {
+			for _, d := range domains {
+				if d != "" && strings.Contains(d, lp) {
+					return d, true
+				}
 			}
 		}
 	case "fuzzy_ip":
+		lp := strings.ToLower(p)
 		for _, ip := range ips {
-			if ip != "" && strings.Contains(ip, p) {
+			if ip != "" && strings.Contains(strings.ToLower(ip), lp) {
 				return ip, true
+			}
+		}
+		// An expanded / upper-case IPv6 pattern names the same address prefix only when
+		// it parses; compare it in canonical form too.
+		if pa, err := netip.ParseAddr(p); err == nil {
+			cp := pa.WithZone("").Unmap().String()
+			for _, ip := range ips {
+				if ip != "" && strings.Contains(ip, cp) {
+					return ip, true
+				}
 			}
 		}
 	case "fuzzy_url":
-		lp := strings.ToLower(p)
-		for _, u := range urls {
-			if u != "" && strings.Contains(strings.ToLower(u), lp) {
-				return u, true
+		for _, lp := range fuzzyHostPatterns(p) {
+			for _, u := range urls {
+				if u != "" && strings.Contains(strings.ToLower(u), lp) {
+					return u, true
+				}
 			}
 		}
 	case "cidr":
-		_, ipnet, err := net.ParseCIDR(p)
+		pfx, err := netip.ParsePrefix(p)
 		if err != nil {
 			return "", false
 		}
+		pfx = pfx.Masked()
 		for _, ip := range ips {
-			if pip := net.ParseIP(strings.TrimSpace(ip)); pip != nil && ipnet.Contains(pip) {
+			if a, err := netip.ParseAddr(ip); err == nil && pfx.Contains(a.Unmap()) {
 				return ip, true
+			}
+			// A v4-mapped rule prefix covers the unmapped address too.
+			if a, err := netip.ParseAddr(ip); err == nil && pfx.Addr().Is4In6() && a.Unmap().Is4() {
+				if pfx.Contains(netip.AddrFrom16(a.Unmap().As16())) {
+					return ip, true
+				}
 			}
 		}
 	}
 	return "", false
 }
 
+// fuzzyHostPatterns returns the forms a fuzzy domain/url pattern is matched in: lower
+// case, and with the IDNA mapping applied (a fullwidth or ideographic full stop, fullwidth
+// letters), so a pattern typed in either spelling hits canonical candidates.
+func fuzzyHostPatterns(p string) []string {
+	out := []string{strings.ToLower(p)}
+	if !isASCII(p) {
+		if m, err := idnaMapOnly(p); err == nil && m != "" && m != out[0] {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// idnaMapOnly applies the IDNA lookup mapping to a pattern fragment (it may start with a
+// dot or be a single label) and lower-cases it.
+func idnaMapOnly(p string) (string, error) {
+	m, err := idna.Lookup.ToASCII(p)
+	if err != nil {
+		return "", err
+	}
+	return strings.ToLower(m), nil
+}
+
+// gateCandidates canonicalises the gate's candidates the way egress judges and dials a
+// host (CanonicalEgressHost): IDNA to ASCII, lower case, trailing dots stripped, IP
+// spellings in netip form, a name that is an IPv4 literal to getaddrinfo moved to the
+// IPs. A URL is reduced to scheme://canonical-host[:port]/path... and its host added to
+// the domain or IP candidates. bad lists the hosts that cannot be canonicalised.
+func gateCandidates(domains, ips, urls []string) (cd, ci, cu, bad []string) {
+	seen := map[string]bool{}
+	add := func(dst *[]string, kind, v string) {
+		if v == "" || seen[kind+"\x00"+v] {
+			return
+		}
+		seen[kind+"\x00"+v] = true
+		*dst = append(*dst, v)
+	}
+	host := func(h string) {
+		h = strings.TrimSpace(h)
+		if h == "" {
+			return
+		}
+		c, ok := CanonicalEgressHost(h)
+		if !ok {
+			bad = append(bad, h)
+			add(&cd, "d", c)
+			return
+		}
+		if a, err := netip.ParseAddr(c); err == nil {
+			add(&ci, "i", a.String())
+			return
+		}
+		add(&cd, "d", c)
+	}
+	for _, d := range domains {
+		host(d)
+	}
+	for _, ip := range ips {
+		ip = strings.TrimSpace(ip)
+		if ip == "" {
+			continue
+		}
+		if a, err := netip.ParseAddr(ip); err == nil {
+			add(&ci, "i", a.WithZone("").Unmap().String())
+			continue
+		}
+		add(&ci, "i", strings.ToLower(ip))
+	}
+	for _, u := range urls {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			continue
+		}
+		add(&cu, "u", u)
+		if pu, err := url.Parse(u); err == nil && pu.Host != "" {
+			host(pu.Hostname())
+			if c := canonicalGateURL(u); c != "" {
+				add(&cu, "u", c)
+			}
+		}
+	}
+	return cd, ci, cu, bad
+}
+
+// canonicalGateURL rewrites a URL's host to its canonical form (lower-case scheme and
+// host, IDNA to ASCII); "" when the URL or its host cannot be canonicalised.
+func canonicalGateURL(raw string) string {
+	pu, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || pu.Host == "" {
+		return ""
+	}
+	c, ok := CanonicalEgressHost(pu.Hostname())
+	if !ok {
+		return ""
+	}
+	if a, err := netip.ParseAddr(c); err == nil && a.Is6() {
+		c = "[" + c + "]"
+	}
+	if port := pu.Port(); port != "" {
+		c += ":" + port
+	}
+	pu.Host = c
+	pu.Scheme = strings.ToLower(pu.Scheme)
+	return pu.String()
+}
+
 // MatchAssetInterceptRules returns the first enabled rule matching the given
 // domain/IP/URL candidates, plus the concrete matched value.
 // Used by insert_assets to match raw input (assetInputItem not yet persisted).
 func MatchAssetInterceptRules(rules []AssetInterceptRule, domains, ips, urls []string) (AssetInterceptRule, string, bool) {
+	cd, ci, cu, _ := gateCandidates(domains, ips, urls)
+	return matchCanonical(rules, cd, ci, cu)
+}
+
+func matchCanonical(rules []AssetInterceptRule, domains, ips, urls []string) (AssetInterceptRule, string, bool) {
 	for _, r := range rules {
 		if !r.Enabled {
 			continue
@@ -191,11 +337,17 @@ type AssetGateDecision struct {
 // (i.e. no whitelist, everything is allowed), so that "no allow rules
 // configured" does not block every asset.
 func EvaluateAssetGate(blockRules, allowRules []AssetInterceptRule, domains, ips, urls []string) AssetGateDecision {
-	if rule, _, ok := MatchAssetInterceptRules(blockRules, domains, ips, urls); ok {
+	cd, ci, cu, bad := gateCandidates(domains, ips, urls)
+	if rule, _, ok := matchCanonical(blockRules, cd, ci, cu); ok {
 		return AssetGateDecision{Allowed: false, Reason: rule.Reason()}
 	}
+	// A host egress could not canonicalise cannot be judged against the rules: with any
+	// rule enabled it is refused (fail closed), never waved through.
+	if len(bad) > 0 && (hasEnabledRule(blockRules) || hasEnabledRule(allowRules)) {
+		return AssetGateDecision{Allowed: false, Reason: fmt.Sprintf("Host %q is not a valid host name (it cannot be canonicalised), so the task's interception rules cannot be applied", bad[0])}
+	}
 	if hasEnabledRule(allowRules) {
-		if _, _, ok := MatchAssetInterceptRules(allowRules, domains, ips, urls); !ok {
+		if _, _, ok := matchCanonical(allowRules, cd, ci, cu); !ok {
 			return AssetGateDecision{Allowed: false, Reason: "Not in the task's allowed (whitelist) scope; testing is not permitted"}
 		}
 	}
