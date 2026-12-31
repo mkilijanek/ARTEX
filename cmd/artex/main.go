@@ -85,6 +85,13 @@ func run() int {
 	server.StartLogCapture()
 	notify.LogSignalConfig() // the Signal settings are parsed in init, before the sink existed
 
+	// The initial environment (/proc/<pid>/environ) keeps the startup secrets after ScrubSecretEnv;
+	// a non-dumpable process refuses it to every reader without CAP_SYS_PTRACE (GHSA-prm8-vw2v-wjwh).
+	if err := server.SealProcess(); err != nil {
+		log.Printf("[isolation] cannot seal the process environment: %v", err)
+		return 1
+	}
+
 	// surface which config file the binary reads (absolute, so `go run`'s relative
 	// "config.json" — resolved against the CWD — is unambiguous).
 	cfgPath := config.Path()
@@ -138,6 +145,8 @@ func run() int {
 	}
 	// The detection validation workspace's credentials, read once like the others and scrubbed with them.
 	detectCfg := detectvalidate.ConfigFromEnv(os.Getenv)
+	// The runner token is a startup secret too: read with the sandbox settings, then scrubbed.
+	sandboxCfg, sandboxCfgErr := sandbox.PanelConfigFromEnv()
 	server.ScrubSecretEnv()
 
 	// Steps 2-7: kill leftovers, TMPDIR, PATH, permissions, the self-check, the mode.
@@ -180,9 +189,8 @@ func run() int {
 		iso.ReportFailure("E1", "the egress forwarder is not running ("+err.Error()+"): tools cannot use the global egress proxy")
 	}
 
-	sandboxCfg, err := sandbox.PanelConfigFromEnv()
-	if err != nil {
-		log.Printf("[sandbox] invalid configuration: %v", err)
+	if sandboxCfgErr != nil {
+		log.Printf("[sandbox] invalid configuration: %v", sandboxCfgErr)
 		return 1
 	}
 	var sandboxClient server.SandboxClient
