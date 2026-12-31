@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -14,9 +15,10 @@ import (
 type recoverDocker struct {
 	mu         sync.Mutex
 	running    map[string]bool
-	startFail  map[string]bool // container ids whose start fails
-	deleteFail map[string]bool // container ids whose removal fails
-	created    []string        // names of the containers created
+	startFail  map[string]bool   // container ids whose start fails
+	deleteFail map[string]bool   // container ids whose removal fails
+	created    []string          // names of the containers created
+	env        map[string]string // their environment, joined, by name
 	calls      []string
 }
 
@@ -37,6 +39,12 @@ func (d *recoverDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	case r.Method == http.MethodPost && p == "/containers/create":
 		d.created = append(d.created, r.URL.Query().Get("name"))
+		var spec struct{ Env []string }
+		_ = json.NewDecoder(r.Body).Decode(&spec)
+		if d.env == nil {
+			d.env = map[string]string{}
+		}
+		d.env[r.URL.Query().Get("name")] = strings.Join(spec.Env, "\n")
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]string{"Id": r.URL.Query().Get("name") + "-new"})
 	case r.Method == http.MethodPost && strings.HasSuffix(p, "/start") && strings.HasPrefix(p, "/containers/"):
@@ -134,5 +142,32 @@ func TestExecAfterRecoverFailsClosedWhenTheWorkerCanNeitherStartNorBeRemoved(t *
 		if strings.HasPrefix(name, "artex-worker-") {
 			t.Fatalf("a second worker was created: %v", d.created)
 		}
+	}
+}
+
+// A runner restarted with another ARTEX_EGRESS_UPSTREAM does not keep an adopted egress proxy, which still has the old
+// value: the first command of the task replaces it. The worker never gets the variable, and unset adds none.
+func TestExecAfterRecoverReplacesTheProxyWithTheCurrentUpstream(t *testing.T) {
+	for _, upstream := range []string{"socks5://u:s3cret@proxy.test:1080", ""} {
+		d := &recoverDocker{running: map[string]bool{}, startFail: map[string]bool{"worker-old": true}} // so the worker is created too
+		b := recoveredBackend(t, d)
+		b.cfg.EgressUpstream = upstream
+		for range 2 {
+			if _, err := b.Exec(context.Background(), "task-1", recoverExecReq); err != nil {
+				t.Fatal(err)
+			}
+		}
+		d.mu.Lock()
+		if !slices.Equal(d.created, []string{"artex-egress-task-1", "artex-worker-task-1"}) || !slices.Contains(d.calls, "DELETE /containers/artex-egress-task-1") || d.running["proxy-old"] {
+			t.Errorf("%q: created %v, calls %v", upstream, d.created, d.calls)
+		}
+		proxyEnv := d.env["artex-egress-task-1"]
+		if strings.Contains(proxyEnv, EnvEgressUpstream) != (upstream != "") || !strings.Contains(proxyEnv, upstream) {
+			t.Errorf("%q: egress proxy environment %q", upstream, proxyEnv)
+		}
+		if w := d.env["artex-worker-task-1"]; w == "" || strings.Contains(w, EnvEgressUpstream) || strings.Contains(w, "s3cret") {
+			t.Errorf("%q: worker environment %q", upstream, w)
+		}
+		d.mu.Unlock()
 	}
 }

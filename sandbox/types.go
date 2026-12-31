@@ -22,6 +22,9 @@ const (
 	EnvAuditRoot     = "ARTEX_AUDIT_ROOT"
 	EnvTaskNetPrefix = "ARTEX_TASK_NET_PREFIX"
 	EnvEgressNet     = "ARTEX_EGRESS_NET"
+	// EnvEgressUpstream is a SOCKS5 proxy, socks5://[user:password@]host:port. The active ASM probes and the per-task
+	// egress proxies reach public targets through it; empty = direct.
+	EnvEgressUpstream = "ARTEX_EGRESS_UPSTREAM"
 
 	DefaultRunnerURL     = "http://artex-runner:8789"
 	DefaultRunnerAddr    = ":8789"

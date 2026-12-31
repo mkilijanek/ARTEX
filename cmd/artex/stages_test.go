@@ -337,3 +337,13 @@ func TestChainLimitsTheToolUsersProcesses(t *testing.T) {
 		t.Fatalf("limits %q, want soft and hard %s", out, want)
 	}
 }
+
+// A wrong ARTEX_EGRESS_UPSTREAM stops the start before anything is opened, and the log does not show the value.
+func TestInvalidEgressUpstreamStopsTheStart(t *testing.T) {
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "ARTEX_TEST_AS_BIN=1", "ARTEX_PG_DSN=postgres://artex@127.0.0.1:1/artex", sandbox.EnvEgressUpstream+"=http://u:s3cret@proxy.test:1080")
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "invalid "+sandbox.EnvEgressUpstream) || strings.Contains(string(out), "s3cret") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}

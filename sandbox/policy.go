@@ -209,11 +209,14 @@ func (p *EgressPolicy) ipInScopeCIDR(addr netip.Addr) bool {
 }
 
 func isDefaultDeniedAddr(addr netip.Addr) bool {
-	addr = addr.Unmap()
 	// Deny all IPv6 unless explicitly in ARTEX_SCOPE_CIDRS (CONTRACT.md §5).
-	if addr.Is6() {
-		return true
-	}
+	return addr.Unmap().Is6() || isReservedAddr(addr)
+}
+
+// isReservedAddr reports whether addr is in defaultDeniedPrefixes: private, loopback, metadata, multicast. A public
+// IPv6 address is not, although isDefaultDeniedAddr denies it.
+func isReservedAddr(addr netip.Addr) bool {
+	addr = addr.Unmap()
 	for _, pfx := range defaultDeniedPrefixes {
 		if pfx.Contains(addr) {
 			return true

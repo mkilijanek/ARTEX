@@ -104,6 +104,8 @@ services:
       # rate limits, filtered-host probe 16). See .env.example.
       ARTEX_ASM_PARALLEL_SCANS: ${ARTEX_ASM_PARALLEL_SCANS:-}
       ARTEX_ASM_FILTERED_PROBE: ${ARTEX_ASM_FILTERED_PROBE:-}
+      # SOCKS5 proxy of the active ASM probes for public targets; see docs/SANDBOX.md, "Egress upstream".
+      ARTEX_EGRESS_UPSTREAM: ${ARTEX_EGRESS_UPSTREAM:-}
       # Detection validation backend (issue 90), off unless ARTEX_DETECT_VALIDATION=1 and the four credential
       # values (or ARTEX_DETECT_CREDENTIALS_FILE) are set. Read once at startup and removed from the environment.
       # See docs/detection-validation.md.
@@ -171,6 +173,8 @@ services:
       ARTEX_HOST_AUDIT_ROOT: ${ARTEX_HOST_AUDIT_ROOT:-./data/egress-audit}
       ARTEX_TASK_NET_PREFIX: ${ARTEX_TASK_NET_PREFIX:-artex-task-}
       ARTEX_EGRESS_NET: ${ARTEX_EGRESS_NET:-egress-net}
+      # The runner hands it to the per-task egress proxies, never to a worker.
+      ARTEX_EGRESS_UPSTREAM: ${ARTEX_EGRESS_UPSTREAM:-}
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS -H \"Authorization: Bearer $$ARTEX_RUNNER_TOKEN\" http://127.0.0.1:8789/v1/health"]
       interval: 5s

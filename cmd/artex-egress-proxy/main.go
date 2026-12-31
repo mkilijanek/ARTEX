@@ -40,6 +40,14 @@ func main() {
 	if err != nil {
 		log.Fatalf("[egress-proxy] invalid scope policy: %v", err)
 	}
+	if up := strings.TrimSpace(os.Getenv(sandbox.EnvEgressUpstream)); up != "" {
+		dial, where, err := sandbox.NewUpstreamDialer(up)
+		if err != nil {
+			log.Fatalf("[egress-proxy] invalid %s: %v", sandbox.EnvEgressUpstream, err)
+		}
+		policy.Dialer = dial
+		log.Printf("[egress-proxy] public targets via upstream socks5 %s, private ones in scope directly", where)
+	}
 	proxy := sandbox.NewEgressProxy(policy)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

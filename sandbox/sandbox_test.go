@@ -324,7 +324,7 @@ func TestComposeSandboxConfigBoundary(t *testing.T) {
 		t.Skip("docker CLI not available")
 	}
 	cmd := exec.Command("docker", "compose", "-f", "../docker-compose.yml", "config", "--format", "json")
-	cmd.Env = append(os.Environ(), "POSTGRES_PASSWORD=test", "ARTEX_RUNNER_TOKEN=testtoken")
+	cmd.Env = append(os.Environ(), "POSTGRES_PASSWORD=test", "ARTEX_RUNNER_TOKEN=testtoken", EnvEgressUpstream+"=socks5://proxy.test:1080")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("docker compose config failed: %v\n%s", err, out)
@@ -356,6 +356,12 @@ func TestComposeSandboxConfigBoundary(t *testing.T) {
 	}
 	if artexSvc.Environment["ARTEX_SANDBOX"] != "required" {
 		t.Fatalf("artex ARTEX_SANDBOX = %q, want required", artexSvc.Environment["ARTEX_SANDBOX"])
+	}
+	// The upstream reaches the panel (ASM probes) and the runner (egress proxies) and no other service.
+	for name, svc := range cfg.Services {
+		if got := svc.Environment[EnvEgressUpstream]; (got != "") != (name == "artex" || name == "artex-runner") {
+			t.Errorf("%s: %s = %q", name, EnvEgressUpstream, got)
+		}
 	}
 	hasSock := false
 	for _, v := range runnerSvc.Volumes {

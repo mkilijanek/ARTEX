@@ -316,11 +316,15 @@ func (s *Server) asmPromptBody(sched *db.ASMSchedule, limits asm.Limits, windowE
 			org = c.Name
 		}
 	}
+	egress := "the egress address of this ARTEX server"
+	if s.asmDial != nil {
+		egress = "for public targets the egress address of the upstream SOCKS5 proxy, for private ones the address of this ARTEX server"
+	}
 	return strings.NewReplacer(
 		"[organisation]", org,
 		"[organization]", org,
 		"[RoE-ID]", sched.RoeID,
-		"[scanner egress IPs]", "the egress address of this ARTEX server (port scans, service, TLS, HTTP and path probes of in-scope hosts)",
+		"[scanner egress IPs]", egress+" (port scans, service, TLS, HTTP and path probes of in-scope hosts)",
 		"[user agent]", limits.UserAgent,
 		"[window]", fmt.Sprintf("%s to %s %s", sched.WindowStart, sched.WindowEnd, sched.Timezone),
 		"[window end]", windowEnd.UTC().Format(time.RFC3339),

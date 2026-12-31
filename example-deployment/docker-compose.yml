@@ -103,6 +103,8 @@ services:
       # rate limits, filtered-host probe 16). See .env.example.
       ARTEX_ASM_PARALLEL_SCANS: ${ARTEX_ASM_PARALLEL_SCANS:-}
       ARTEX_ASM_FILTERED_PROBE: ${ARTEX_ASM_FILTERED_PROBE:-}
+      # SOCKS5 proxy of the active ASM probes for public targets; see docs/SANDBOX.md, "Egress upstream".
+      ARTEX_EGRESS_UPSTREAM: ${ARTEX_EGRESS_UPSTREAM:-}
     ports:
       - "${ARTEX_BIND_ADDR:-127.0.0.1}:8787:8787"
       # The recording proxy (8788) is not published: it has no authentication and listens on the container's

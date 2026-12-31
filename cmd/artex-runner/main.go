@@ -37,6 +37,15 @@ func main() {
 	hostWSRoot := envOr("ARTEX_HOST_WORKSPACE_ROOT", wsRoot)
 	auditRoot := envOr(sandbox.EnvAuditRoot, sandbox.DefaultAuditRoot)
 	hostAuditRoot := envOr("ARTEX_HOST_AUDIT_ROOT", auditRoot)
+	// Checked here, so that a wrong value stops the runner and not every task's egress proxy later.
+	upstream := strings.TrimSpace(os.Getenv(sandbox.EnvEgressUpstream))
+	if upstream != "" {
+		_, where, err := sandbox.NewUpstreamDialer(upstream)
+		if err != nil {
+			log.Fatalf("[runner] invalid %s: %v", sandbox.EnvEgressUpstream, err)
+		}
+		log.Printf("[runner] tasks reach public targets via upstream socks5 %s, private ones in scope directly", where)
+	}
 	backend := sandbox.NewDockerBackend(sandbox.DockerConfig{
 		SocketPath:        sock,
 		WorkerImage:       envOr(sandbox.EnvWorkerImage, sandbox.DefaultWorkerImage),
@@ -47,6 +56,7 @@ func main() {
 		HostAuditRoot:     hostAuditRoot,
 		TaskNetPrefix:     envOr(sandbox.EnvTaskNetPrefix, sandbox.DefaultTaskNetPrefix),
 		EgressNet:         envOr(sandbox.EnvEgressNet, sandbox.DefaultEgressNet),
+		EgressUpstream:    upstream,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

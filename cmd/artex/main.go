@@ -138,6 +138,17 @@ func run() int {
 	}
 	// The detection validation workspace's credentials, read once like the others and scrubbed with them.
 	detectCfg := detectvalidate.ConfigFromEnv(os.Getenv)
+	// A wrong value stops the start: scanning directly instead would show the address the proxy is there to hide.
+	var upstream server.Option
+	if raw := strings.TrimSpace(os.Getenv(sandbox.EnvEgressUpstream)); raw != "" {
+		dial, where, err := sandbox.NewUpstreamDialer(raw)
+		if err != nil {
+			log.Printf("[config] invalid %s: %v", sandbox.EnvEgressUpstream, err)
+			return 1
+		}
+		log.Printf("[config] active ASM probes reach public targets via upstream socks5 %s, private ones in scope directly", where)
+		upstream = server.WithEgressUpstream(dial)
+	}
 	server.ScrubSecretEnv()
 
 	// Steps 2-7: kill leftovers, TMPDIR, PATH, permissions, the self-check, the mode.
@@ -198,9 +209,15 @@ func run() int {
 		}
 	} else {
 		server.LogSandboxOffBanner()
+		if upstream != nil {
+			log.Printf("[sandbox] ARTEX_SANDBOX=off: agent commands do NOT use %s, only the active ASM probes do", sandbox.EnvEgressUpstream)
+		}
 	}
 
 	options := []server.Option{server.WithControlPlane(*addr, *proxy), server.WithEnvLLM(envLLM, envLLMOK)}
+	if upstream != nil {
+		options = append(options, upstream)
+	}
 	// The Sigma compiler runs as the server's user: it is refused unless tool isolation is enforced (#556).
 	detectCfg.SigmaTrust = detectvalidate.CompilerTrust{
 		IsolationStatus: func() string { return string(sandbox.Current().Status()) }, ToolUID: sandbox.ToolUID, Logf: log.Printf,

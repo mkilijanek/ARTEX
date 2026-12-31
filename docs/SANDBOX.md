@@ -342,6 +342,76 @@ line), and that record is not ported, so live company assets must not let the
 planner widen egress by itself. A task that needs a company's hosts needs explicit
 scope entries or allow rules. Porting the approval record is a follow-up.
 
+## Egress upstream
+
+`ARTEX_EGRESS_UPSTREAM=socks5://[user:password@]host:port` is optional. ARTEX often runs inside the network it tests;
+with this variable it connects to public targets through a SOCKS5 proxy, for example one outside that network. Unset
+(the default) means direct connections. It changes the route only. Scope, exclusions, DNS pinning and rate limits are
+applied by ARTEX before the connection, and the proxy gets the checked `address:port`, never a name. It is not a scope
+layer and not phase 9 of ADR 0018.
+
+| Traffic | Route when the variable is set |
+|---|---|
+| Active ASM probes to public addresses (port scan, banner, TLS, HTTP), from the panel | upstream |
+| Commands in a task's worker to public addresses, through the task's egress proxy | upstream |
+| Both of these to an address of a private, loopback, link-local or metadata range that the scope lists | direct |
+| Public IPv6 that the scope lists | upstream; the connection fails if the proxy has no IPv6 |
+| Commands of agents with `ARTEX_SANDBOX=off` | not used (the panel logs this at start) |
+| `WebFetch`, `http` custom tools, web search, remote MCP servers | not used; where the panel has a proxy setting for them, that one applies |
+| DNS lookups, ASM provider lookups (CT, RDAP, BGP), LLM calls, notifications | not used |
+
+There is one fixed proxy: no rotation, no second attempt around a block, and no fallback to a direct connection. Targets
+see the address of the proxy, so it belongs in the authorization of the test. The placeholder `[scanner egress IPs]` of an ASM
+schedule's prompt says so too; the run itself does not record which route it used.
+
+**Results.** Only a complete SOCKS5 answer is evidence about a target: code 0 (connected) and code 5 (refused). A timeout,
+a cut or malformed answer and every other code are unknown. An ASM port scan with such a port is partial
+(`stopped_early: EGRESS_PROXY`), and the ports known from earlier scans stay. A silent port and a silent proxy look the
+same, so through the upstream a host that drops packets is never reported as filtered, and a port that became filtered is
+never reported as closed. The proxy must answer code 0 only after it has connected: one that answers at once makes every
+port look open.
+
+**Trust.** The operator of the proxy sees the address and port of every connection and the content of unencrypted ones,
+and can forge the answers that ASM stores. SOCKS5 encrypts neither the login nor the traffic, so the path to the proxy must
+be trusted. Use a login that is valid for this proxy only.
+
+| Place | What is visible there |
+|---|---|
+| `.env`, `docker compose config` | the full value |
+| `artex` container | the full value in `docker inspect`. The panel reads it once and removes it from its environment, so no child process inherits it; tools cannot read the original environment while tool isolation is on (`docs/tool-isolation.md`) |
+| `artex-runner` container | the full value, in `docker inspect` and in the environment of the runner, which holds the Docker socket and is therefore trusted as root |
+| `artex-egress-<id>` containers | the full value, in `docker inspect` and in the environment of the proxy process |
+| `artex-worker-<id>` containers | nothing: the variable is not set there, and the errors of the egress proxy name neither the upstream nor the login |
+| Logs of the three services | `host:port` of the upstream at start, never the login |
+
+The panel (ASM) and the runner (workers) read the variable separately. `docker-compose.yml` gives both the same value; a
+compose override can give each its own proxy and login, or leave one direct:
+
+```yaml
+services:
+  artex:
+    environment:
+      ARTEX_EGRESS_UPSTREAM: ${ASM_UPSTREAM:-}
+  artex-runner:
+    environment:
+      ARTEX_EGRESS_UPSTREAM: ${WORKER_UPSTREAM:-}
+```
+
+**Start and change.** The panel, the runner and each egress proxy check the value at start and exit when it is not valid.
+The value is read once, so a change needs `docker compose up -d artex artex-runner`. After its restart the runner replaces
+the egress proxy of a task at the task's first command, so no new command uses the old route. A command that still runs
+from before the restart keeps the old route until then. To change the route without such a mix:
+
+1. Pause the running tasks (this ends their commands) and wait for ASM runs to end.
+2. Change `.env` and run `docker compose up -d artex artex-runner`.
+3. Check the line `via upstream socks5 host:port` in the logs of both services (no such line means direct), then resume the
+   tasks.
+
+A version of ARTEX without this option ignores the variable and connects directly. Before a downgrade, pause the schedules
+and tasks that rely on the proxy: targets would see the address of this server.
+
+`example-deployment/` has no runner. There the variable covers the ASM probes only.
+
 ## Known limits
 
 - **One installation with a task sandbox per Docker daemon** (owner decision Q-B6b, #393). The runner adopts every

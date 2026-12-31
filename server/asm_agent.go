@@ -221,7 +221,7 @@ func (s *Server) asmRT() *asmRuntime {
 	s.asmMu.Lock()
 	defer s.asmMu.Unlock()
 	if s.asmRuntime == nil {
-		s.asmRuntime = &asmRuntime{lookups: newASMNet(), resolver: asm.NetResolver{}, clock: asm.SystemClock{}}
+		s.asmRuntime = &asmRuntime{lookups: newASMNet(), resolver: asm.NetResolver{}, clock: asm.SystemClock{}, dial: s.asmDial}
 	}
 	return s.asmRuntime
 }

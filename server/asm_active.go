@@ -112,6 +112,9 @@ func asmPortsToScan(sc *asm.Scope, topN int) []int {
 // asmStopFiltered is stopped_early of a port scan that skipped the rest of the top ports of a filtered host (#330).
 const asmStopFiltered = "FILTERED"
 
+// asmStopProxy is stopped_early of a port scan with a port the egress upstream gave no clear answer about.
+const asmStopProxy = "EGRESS_PROXY"
+
 // asmFilteredProbeDefault is K of the early filtered-host stop (OD2): the first 16 of asmTopPorts cover web, remote
 // admin, mail, DNS, SMB and RPC. ARTEX_ASM_FILTERED_PROBE overrides it: 0 turns the stop off, values above
 // asmFilteredProbeMax are clamped, anything else that is not a whole number >= 0 keeps the default.
@@ -137,21 +140,35 @@ func asmParseFilteredProbe(v string) int {
 type asmDialClass int
 
 const (
-	asmDialCut     asmDialClass = iota // the scan context was done: the dial did not complete and says nothing
+	asmDialCut     asmDialClass = iota // the scan context was done, or the egress upstream gave no clear answer: says nothing
 	asmDialOpen                        // connected
 	asmDialRefused                     // ECONNREFUSED (a RST): the port is closed
 	asmDialTimeout                     // the connect deadline of this attempt passed while the scan was alive
 	asmDialOther                       // any other error (host or network unreachable, ...)
 )
 
+// asmUpstreamError is an error of the egress upstream (WithEgressUpstream). Only Refused is evidence about the port;
+// without Asked the proxy itself failed, and the next probe would fail the same way.
+type asmUpstreamError interface {
+	error
+	Refused() bool
+	Asked() bool
+}
+
 // asmClassifyDial classifies the result err of one dial; scanErr is the scan context's Err() read after the dial. A
 // dial cut by a done scan context is never a timeout, even when the cut is the window deadline.
 func asmClassifyDial(err, scanErr error) asmDialClass {
 	var ne net.Error
+	var up asmUpstreamError
 	switch {
 	case err == nil:
 		return asmDialOpen
 	case scanErr != nil:
+		return asmDialCut
+	case errors.As(err, &up):
+		if up.Refused() {
+			return asmDialRefused
+		}
 		return asmDialCut
 	case errors.Is(err, syscall.ECONNREFUSED):
 		return asmDialRefused
@@ -507,6 +524,7 @@ func (s *Server) asmPortScanCall(ctx context.Context, host string) func(ses *asm
 			scanned = map[int]asmDialClass{} // only ports whose dial completed (never asmDialCut)
 			open    []int
 			stopWhy string
+			upErr   asmUpstreamError // the last probe the egress upstream gave no clear answer about
 		)
 		workers := max(1, ses.limits.MaxConnsPerHost)
 		// scan probes list with the workers and returns when every probe of it ended or the scan stopped.
@@ -568,6 +586,9 @@ func (s *Server) asmPortScanCall(ctx context.Context, host string) func(ses *asm
 						if c == asmDialOpen {
 							open = append(open, p)
 						}
+						if c == asmDialCut && sctx.Err() == nil && errors.As(derr, &upErr) && !upErr.Asked() && stopWhy == "" {
+							stopWhy = asmStopProxy // the next probe would fail the same way
+						}
 						mu.Unlock()
 					}
 				}()
@@ -584,14 +605,17 @@ func (s *Server) asmPortScanCall(ctx context.Context, host string) func(ses *asm
 			scan(first)
 			if stopWhy == "" {
 				rest := ports[k:]
-				if asmFilteredStop(first, scanned) {
-					filtered = true
+				filtered = asmFilteredStop(first, scanned)
+				if filtered || upErr != nil && len(scanned) == 0 { // through the upstream: no clear answer about any of them
 					rest = asmCustomPortsAfter(ses.scope, first)
 				}
 				scan(rest)
 			}
 		} else {
 			scan(ports)
+		}
+		if upErr != nil && stopWhy == "" {
+			stopWhy = asmStopProxy
 		}
 		sort.Ints(open)
 		// The probes were already sent; storing them sends nothing, so it must not depend on ctx still being live.
@@ -679,6 +703,8 @@ func (s *Server) asmPortScanCall(ctx context.Context, host string) func(ses *asm
 			}
 		case stopWhy == asmStopFiltered:
 			ses.cov.set(asm.CoveragePartial, asmStopFiltered)
+		case stopWhy == asmStopProxy:
+			ses.cov.set(asm.CoveragePartial, asmStopProxy)
 		case stopWhy == asm.ReasonRateWaitTimeout:
 			ses.cov.set(asm.CoverageBudgetExhausted, stopWhy)
 		case stopWhy == asm.ReasonWindowClosed:
@@ -686,7 +712,11 @@ func (s *Server) asmPortScanCall(ctx context.Context, host string) func(ses *asm
 		default: // the scan's own deadline (asmScanMax) cut it; a cut of the call's context is interrupted (asmCall)
 			ses.cov.set(asm.CoverageTimeout, "SCAN_MAX")
 		}
-		return res, fmt.Sprintf("%s scanned=%d/%d open=%d stopped=%s", detail, len(scanned), len(ports), len(open), stopWhy), delta, nil
+		detail = fmt.Sprintf("%s scanned=%d/%d open=%d stopped=%s", detail, len(scanned), len(ports), len(open), stopWhy)
+		if upErr != nil {
+			detail += " (" + upErr.Error() + ")"
+		}
+		return res, detail, delta, nil
 	}
 }
 
@@ -784,7 +814,7 @@ func (s *Server) asmServiceProbeCall(ctx context.Context, host string, port int,
 		conn, err := rt.dialTCP(ctx, addr, asmConnectTimeout)
 		if err != nil {
 			ses.cov.fail(err, asmReasonConnect)
-			return nil, detail, nil, refuse(asmReasonConnect, "the port did not accept a connection")
+			return nil, detail, nil, refuse(asmReasonConnect, "the connection to the port failed")
 		}
 		defer conn.Close()
 		var banner string
@@ -976,7 +1006,7 @@ func (s *Server) asmTLSInspectCall(ctx context.Context, host string, port int) f
 				rel()
 				if i == 0 {
 					ses.cov.fail(derr, asmReasonConnect)
-					return nil, detail, nil, refuse(asmReasonConnect, "the port did not accept a connection")
+					return nil, detail, nil, refuse(asmReasonConnect, "the connection to the port failed")
 				}
 				dialFailed++
 				continue
