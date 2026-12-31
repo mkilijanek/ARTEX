@@ -295,3 +295,60 @@ func TestTaskScopeBreadthErrorTable(t *testing.T) {
 		}
 	}
 }
+
+// TestTaskScopeIDNStoredLikeAssets: the breadth guard judges an IDN in canonical form,
+// but the row keeps DomainKey's spelling, which is the spelling assets.domain uses, so
+// an IDN scope row still matches its own asset.
+func TestTaskScopeIDNStoredLikeAssets(t *testing.T) {
+	d, taskID := openScopeEgressDB(t)
+	as := d.Assets()
+	for _, src := range []string{"auto", "manual"} {
+		host := "Bücher-" + src + ".Example.DE."
+		if _, err := as.AddAgentScope(taskID, "subdomain", host, "idn", src); err != nil {
+			t.Fatalf("%s: %v", src, err)
+		}
+		want := DomainKey(host)
+		if got := scopeRowSource(t, d, taskID, "subdomain", want, ""); got != src {
+			t.Fatalf("%s: row %q source=%q", src, want, got)
+		}
+	}
+	// IDNA-equivalent public suffix is still refused for the operator.
+	if _, err := as.AddAgentScope(taskID, "root_domain", "ｃｏ。ｕｋ", "x", "manual"); err == nil {
+		t.Fatal("fullwidth co.uk accepted as operator scope")
+	}
+}
+
+// TestAgentRootDomainIsNotBroadened: an agent that names a host as a root domain
+// records exactly that host (a subdomain row, which egress reads as that host only),
+// never its registrable domain. Only the operator's root_domain is broadened to the
+// registrable domain. An apex named by an agent stays a root_domain row.
+func TestAgentRootDomainIsNotBroadened(t *testing.T) {
+	d, taskID := openScopeEgressDB(t)
+	as := d.Assets()
+	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+	for _, src := range []string{"agent", "auto"} {
+		host := "corp-" + src + "." + suffix + "-example.test"
+		ts, err := as.AddAgentScope(taskID, "root_domain", "Corp-"+src+"."+suffix+"-Example.test.", "agent root", src)
+		if err != nil {
+			t.Fatalf("%s: %v", src, err)
+		}
+		if ts.Kind != "subdomain" || ts.Domain != host {
+			t.Fatalf("%s root_domain stored as %s %q; want subdomain %q", src, ts.Kind, ts.Domain, host)
+		}
+		var broad int
+		if err := d.QueryRow(`SELECT count(*) FROM task_scope WHERE task_id=$1 AND domain=$2`, taskID, suffix+"-example.test").Scan(&broad); err != nil {
+			t.Fatal(err)
+		}
+		if broad != 0 {
+			t.Fatalf("%s: the registrable domain was stored", src)
+		}
+	}
+	apex := "apex-" + suffix + ".test"
+	if ts, err := as.AddAgentScope(taskID, "root_domain", apex, "apex", "agent"); err != nil || ts.Kind != "root_domain" || ts.Domain != apex {
+		t.Fatalf("agent apex: %+v %v", ts, err)
+	}
+	op := "www.op-" + suffix + ".test"
+	if ts, err := as.AddAgentScope(taskID, "root_domain", op, "op", "manual"); err != nil || ts.Kind != "root_domain" || ts.Domain != "op-"+suffix+".test" {
+		t.Fatalf("operator root_domain: %+v %v", ts, err)
+	}
+}

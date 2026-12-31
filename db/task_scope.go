@@ -191,7 +191,7 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 		}
 		ts.CompanyID = &comp.ID
 	case "root_domain":
-		d := scopeDomainKey(stripHostPort(value))
+		d := DomainKey(stripHostPort(value))
 		root, _ := RootDomain(d)
 		if root == "" {
 			root = d
@@ -199,9 +199,17 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 		if root == "" {
 			return ts, fmt.Errorf("invalid root domain: %s", value)
 		}
+		if source != "manual" && root != d {
+			// Only the operator may broaden a host to its registrable domain (#842):
+			// an agent that names corp.example.test as a root domain records that host
+			// exactly, never every *.example.test.
+			ts.Kind = "subdomain"
+			ts.Domain = d
+			break
+		}
 		ts.Domain = root
 	case "subdomain":
-		d := scopeDomainKey(stripHostPort(value))
+		d := DomainKey(stripHostPort(value))
 		if d == "" {
 			return ts, fmt.Errorf("invalid subdomain: %s", value)
 		}
@@ -239,13 +247,15 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 	return ts, nil
 }
 
-// scopeDomainKey normalizes a scope domain the way the egress allowlist reads it
-// (server/sandbox.go addDom): a leading "*." or "." is dropped, so the breadth guard
-// judges the suffix that egress will actually admit. The rest is canonicalised as
-// egress canonicalises a host (CanonicalEgressHost: IDNA to ASCII, so a fullwidth or
-// ideographic full stop is a dot, lower case, trailing dots stripped); a value that
-// cannot be canonicalised keeps its lower-case spelling, which matches no host.
-func scopeDomainKey(v string) string {
+// scopeBreadthKey is the form the breadth guard judges: a leading "*." or "." is
+// dropped, as the egress allowlist reads it (server/sandbox.go addDom), so the guard
+// judges the suffix egress would admit; the rest is canonicalised as egress
+// canonicalises a host (CanonicalEgressHost: IDNA to ASCII, so a fullwidth or
+// ideographic full stop is a dot, lower case, trailing dots stripped). A value that
+// cannot be canonicalised is judged as spelled. The stored form stays DomainKey's,
+// the form assets.domain uses (and the wildcard prefix that marks a subdomain row as
+// covering subdomains is kept), so this key is never written.
+func scopeBreadthKey(v string) string {
 	d := DomainKey(v)
 	d = strings.TrimPrefix(d, "*.")
 	d = strings.TrimPrefix(d, ".")
@@ -309,7 +319,7 @@ func TaskScopeBreadthError(kind, domain, netStr, source string) error {
 			return fmt.Errorf("network too broad for %s scope (IPv6 requires >= /%d): %s", scopeWriter(operator), minV6, netStr)
 		}
 	case "root_domain", "subdomain":
-		d := scopeDomainKey(domain)
+		d := scopeBreadthKey(domain)
 		if d == "" {
 			return fmt.Errorf("invalid domain: %q", domain)
 		}
