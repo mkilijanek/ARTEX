@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 test("a plain command is shown", () => {
-  assert.deepEqual(toolCommand({ command: "ls -la", timeout_ms: 5 }), { kind: "command", command: "ls -la" });
+  assert.equal(toolCommand({ command: "ls -la", timeout_ms: 5 }), "ls -la");
 });
 
 test("a single case-variant key is the command the tool runs (GHSA-cv78)", () => {
-  assert.deepEqual(toolCommand({ COMMAND: "echo other" }), { kind: "command", command: "echo other" });
+  assert.equal(toolCommand({ COMMAND: "echo other" }), "echo other");
 });
 
 test("case-variant duplicates never present one of them as the command (GHSA-cv78)", () => {
@@ -16,18 +16,16 @@ test("case-variant duplicates never present one of them as the command (GHSA-cv7
     { COMMAND: "echo other", command: "ls" },
     { command: "ls", Command: "x", cOMMAND: "y" },
   ]) {
-    const got = toolCommand(input);
-    assert.equal(got.kind, "ambiguous");
-    assert.equal(got.keys.length, Object.keys(input).length);
+    assert.equal(toolCommand(input), undefined);
   }
 });
 
 test("no command, or not a string, shows nothing", () => {
   for (const input of [null, undefined, "ls", [], {}, { url: "http://a" }, { command: 5 }]) {
-    assert.deepEqual(toolCommand(input), { kind: "none" });
+    assert.equal(toolCommand(input), undefined);
   }
 });
 
 test("values that merely mention command are not keys", () => {
-  assert.deepEqual(toolCommand({ description: "COMMAND", command: "id" }), { kind: "command", command: "id" });
+  assert.equal(toolCommand({ description: "COMMAND", command: "id" }), "id");
 });
