@@ -83,7 +83,38 @@ func taskEmitFromCtx(ctx context.Context) func(db.Activity) {
 type compiledRule struct {
 	db.InterceptRule
 	re *regexp.Regexp
+	// programs are the program names a tool_input regex rule is anchored on
+	// (cmdpolicy.RulePrograms); empty for content rules.
+	programs []string
 }
+
+// IncompleteArgPolicy says what a deny/ask tool_input rule does with a shell command
+// one of whose arguments is only partly known before it runs (an environment
+// variable, a substitution whose output cannot be derived from the command text).
+// Concrete candidate values (an unset variable as empty, ${v:-w} as w, a value
+// assigned earlier in the command, ...) are always matched; this decides the
+// remaining, unknown part.
+type IncompleteArgPolicy int
+
+const (
+	// FailClosedOnIncompleteArg refuses (with the rule's action) whenever any
+	// argument is incomplete and a deny/ask tool_input rule is in force.
+	FailClosedOnIncompleteArg IncompleteArgPolicy = iota
+	// FailClosedWhenProgramNamed refuses only when a deny/ask rule names the
+	// program the command runs (cmdpolicy.RulePrograms: rm, dd, curl, kill, ...)
+	// and an argument of that command is incomplete. Rules that name no program
+	// (SQL keywords inside a script, endpoint paths) stay content matches on the
+	// decoded forms.
+	FailClosedWhenProgramNamed
+)
+
+// IncompleteArgs is the policy in force: a single switch, pending the owner's
+// decision on the trade-off between the two modes (#887).
+var IncompleteArgs = FailClosedWhenProgramNamed
+
+// undecodedRuleName names fail-closed refusals in the audit log: the reason is the
+// command, not the rule whose evaluation was incomplete.
+const undecodedRuleName = "[fail-closed] shell command could not be fully decoded"
 
 // pendingManager tracks in-flight "ask" requests via per-request channels.
 type pendingManager struct {
@@ -177,6 +208,21 @@ func (i *Interceptor) SetReviewer(r Reviewer) {
 	i.mu.Unlock()
 }
 
+func compileRule(r db.InterceptRule) (compiledRule, error) {
+	cr := compiledRule{InterceptRule: r}
+	if r.MatchType == "regex" {
+		re, err := regexp.Compile(r.Pattern)
+		if err != nil {
+			return cr, err
+		}
+		cr.re = re
+		if r.MatchTarget == "tool_input" {
+			cr.programs = cmdpolicy.RulePrograms(r.Pattern)
+		}
+	}
+	return cr, nil
+}
+
 // defaultEnabledTools is the hard-coded set of tools that enter the intercept
 // rule system when no intercept_enabled_tools setting has been saved. Every MCP
 // tool (mcp__*) and every custom tool is gated in addition, with the default and
@@ -217,13 +263,9 @@ func (i *Interceptor) loadLocked() error {
 		if !r.Enabled {
 			continue
 		}
-		cr := compiledRule{InterceptRule: r}
-		if r.MatchType == "regex" {
-			re, err := regexp.Compile(r.Pattern)
-			if err != nil {
-				continue // skip rules with bad regex rather than crashing
-			}
-			cr.re = re
+		cr, err := compileRule(r)
+		if err != nil {
+			continue // skip rules with bad regex rather than crashing
 		}
 		out = append(out, cr)
 	}
@@ -602,10 +644,34 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 			// (a program name only known at run time, a script piped in from an
 			// unknown producer, unbalanced quoting, a work limit): fail closed with the
 			// rule's own action, in the worker and on the host shell alike.
-			return ruleDecision(r, "intercept rule ["+r.Name+"] could not be evaluated because the shell command could not be fully decoded ("+forms.err.Error()+"), so the call is not run unchecked. Rewrite the command with a literal program name, balanced quoting and no script piped into a shell"), true
+			return failClosed(r, "the shell command could not be fully decoded ("+forms.err.Error()+")"), true
+		}
+		if len(forms.wild) > 0 {
+			switch IncompleteArgs {
+			case FailClosedWhenProgramNamed:
+				if prog, ok := forms.namedProgram(r); ok {
+					return failClosed(r, "an argument of "+prog+" is only known at run time (an unresolved variable or substitution), and intercept rules restrict "+prog), true
+				}
+			default:
+				return failClosed(r, "an argument is only known at run time (an unresolved variable or substitution)"), true
+			}
 		}
 	}
 	return Decision{}, false
+}
+
+// failClosed refuses a call whose command could not be checked completely, with the
+// action of the deny/ask rule that could not be evaluated (deny, or ask for a person
+// to decide). The decision names the reason, not that rule.
+func failClosed(r compiledRule, reason string) Decision {
+	d := ruleDecision(r, "")
+	d.RuleName = undecodedRuleName
+	d.RuleID = 0 // recorded as no rule (NULL), as for a model verdict
+	// Nobody deciding a fail-closed ask must not let the call run, whatever the
+	// rule's own timeout says.
+	d.TimeoutAction = "deny"
+	d.Message = "the call cannot be checked against the intercept rules: " + reason + ". Rewrite the command with literal values, a literal program name, balanced quoting and no script piped into a shell"
+	return d
 }
 
 func ruleDecision(r compiledRule, msg string) Decision {
@@ -630,7 +696,8 @@ func ruleDecision(r compiledRule, msg string) Decision {
 // shellForms is the decoded form of a shell tool call's command (cmdpolicy.Forms).
 type shellForms struct {
 	forms []string
-	err   error // non-nil: the command could not be fully decoded
+	wild  []string // forms with run-time parts (cmdpolicy.Wild)
+	err   error    // non-nil: the command could not be fully decoded
 }
 
 // decodeShell extracts the command text of a shell tool call (Bash, shell_open and Monitor:
@@ -655,8 +722,22 @@ func decodeShell(toolName string, input []byte) *shellForms {
 	if raw, ok := obj[field]; !ok || json.Unmarshal(raw, &cmd) != nil {
 		return &shellForms{}
 	}
-	f, err := cmdpolicy.Forms(cmd)
-	return &shellForms{forms: f, err: err}
+	d := cmdpolicy.Decode(cmd)
+	return &shellForms{forms: d.Forms, wild: d.Wild, err: d.Err}
+}
+
+// namedProgram returns the program of a command with incomplete arguments that r
+// is anchored on, if any.
+func (f *shellForms) namedProgram(r compiledRule) (string, bool) {
+	if len(r.programs) == 0 {
+		return "", false
+	}
+	for _, s := range f.wild {
+		if p := cmdpolicy.FormProgram(s); cmdpolicy.NamesProgram(r.programs, p) {
+			return p, true
+		}
+	}
+	return "", false
 }
 
 func (f *shellForms) matches(r compiledRule) bool {

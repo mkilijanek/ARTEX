@@ -344,6 +344,16 @@ scope entries or allow rules. Porting the approval record is a follow-up.
 
 ## Known limits
 
+- **Intercept command rules are a guard against accidents and naive obfuscation, not a security boundary.** The
+  deny and ask rules on `Bash`, `shell_*` and `Monitor` commands are matched against the command text and against
+  forms decoded from it (quoting, brace expansion, wrappers, values assigned or derivable in the command itself).
+  A command whose program or script is only known at run time is refused; one with an argument only known at run
+  time is refused when a deny or ask rule names its program (the default; the stricter mode refuses any such
+  argument, see `intercept.IncompleteArgs`). They cannot see what an interpreter or a script file does: `python3
+  x.py`, `node -e "..."`, a script written with `Write` and then run, a config file read by the program (`curl -K
+  file`) or an action spelled as an option (`find / -delete`) pass unless a rule names them. The boundary is the
+  task sandbox (`ARTEX_SANDBOX=required`: the worker container), its egress proxy and the task scope.
+
 - **One installation with a task sandbox per Docker daemon** (owner decision Q-B6b, #393). The runner adopts every
   container labelled `artex.managed_by=artex-runner` on its daemon at start, and task container names
   (`artex-worker-<id>`, `artex-egress-<id>`) are unique only per daemon. Two installations on one daemon interfere with

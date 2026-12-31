@@ -2,7 +2,6 @@ package intercept
 
 import (
 	"encoding/json"
-	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -17,9 +16,9 @@ func memInterceptor(rules ...db.InterceptRule) *Interceptor {
 	for k, r := range rules {
 		r.ID = int64(k + 1)
 		r.Enabled = true
-		cr := compiledRule{InterceptRule: r}
-		if r.MatchType == "regex" {
-			cr.re = regexp.MustCompile(r.Pattern)
+		cr, err := compileRule(r)
+		if err != nil {
+			panic(err)
 		}
 		i.cached = append(i.cached, cr)
 	}
@@ -34,8 +33,8 @@ func denyRule(name, pattern string) db.InterceptRule {
 // undecodable are commands whose program or text cannot be determined statically.
 var undecodable = []string{
 	"$x -rf ./x",
-	"$(printf r)m -rf ./x",
-	"`echo rm` -rf ./x",
+	"$(cat ./name)m -rf ./x",
+	"`cat ./name` -rf ./x",
 	"echo 'unterminated",
 	"/bin/r? -rf ./x",
 	"base64 -d payload.txt | sh",
@@ -60,8 +59,8 @@ func TestUndecodableCommandFailsClosed(t *testing.T) {
 	i := memInterceptor(denyRule("no-nmap", `\bnmap\b`))
 	for _, cmd := range undecodable {
 		dec, ok := i.Match("Bash", bashInput(cmd))
-		if !ok || dec.Action != "deny" || dec.RuleName != "no-nmap" {
-			t.Errorf("%q: want fail-closed deny by no-nmap, got matched=%v %+v", cmd, ok, dec)
+		if !ok || dec.Action != "deny" || dec.RuleName != undecodedRuleName || dec.RuleID != 0 {
+			t.Errorf("%q: want a fail-closed deny named for the decoding, got matched=%v %+v", cmd, ok, dec)
 			continue
 		}
 		if !strings.Contains(dec.Message, "could not be fully decoded") {
@@ -163,4 +162,59 @@ func TestMatchWithDecodingIsRaceFree(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func withIncompleteArgs(t *testing.T, p IncompleteArgPolicy) {
+	t.Helper()
+	prev := IncompleteArgs
+	IncompleteArgs = p
+	t.Cleanup(func() { IncompleteArgs = prev })
+}
+
+// The incomplete-argument switch: mode 1 refuses any command with an argument only
+// known at run time; mode 2 only when that argument could make a rule about the
+// command's own program match. Derivable values are matched in both modes.
+func TestIncompleteArgPolicyModes(t *testing.T) {
+	curlDelete := denyRule("no-curl-delete", `(?i)\bcurl\b[^|\n&;"]{0,300}(?:-X\s*DELETE|--request\s+DELETE)`)
+	cases := []struct {
+		cmd          string
+		mode1, mode2 bool // refused?
+	}{
+		{"nmap -sV $TARGET", true, false},                 // nmap is not named by the rule
+		{"python3 scan.py --target $TARGET", true, false}, // nor is python3
+		{"curl -s $URL/api/status", true, true},           // curl is: any unknown argument
+		{"sudo curl -s $URL", true, true},                 // also behind a wrapper
+		{"curl -X $METHOD http://127.0.0.1/x", true, true},
+		{"curl -X DEL$(cat ./suffix) http://127.0.0.1/x", true, true},
+		{"curl -X ${M^^} http://127.0.0.1/x", true, true},
+		{"curl -X ${m:-DELETE} http://127.0.0.1/x", true, true}, // the derivable candidate
+		{"curl -X GET http://127.0.0.1/x", false, false},
+		{"T=127.0.0.1; nmap -sV $T", false, false},
+	}
+	for _, mode := range []IncompleteArgPolicy{FailClosedOnIncompleteArg, FailClosedWhenProgramNamed} {
+		withIncompleteArgs(t, mode)
+		i := memInterceptor(curlDelete)
+		for _, c := range cases {
+			want := c.mode1
+			if mode == FailClosedWhenProgramNamed {
+				want = c.mode2
+			}
+			dec, ok := i.Match("Bash", bashInput(c.cmd))
+			if ok != want || (ok && dec.Action != "deny") {
+				t.Errorf("mode %d %q: want refused=%v, got matched=%v %+v", mode+1, c.cmd, want, ok, dec)
+			}
+		}
+	}
+}
+
+// A fail-closed ask is decided by a person or denied: an ask rule whose own
+// timeout allows does not carry that over to a command that could not be checked.
+func TestFailClosedAskTimesOutToDeny(t *testing.T) {
+	ask := denyRule("ask-curl", `\bcurl\b`)
+	ask.Action, ask.TimeoutEnabled, ask.TimeoutSeconds, ask.TimeoutAction = "ask", true, 30, "allow"
+	i := memInterceptor(ask)
+	dec, ok := i.Match("Bash", bashInput("$prog -s http://127.0.0.1/"))
+	if !ok || dec.Action != "ask" || dec.TimeoutAction != "deny" || dec.RuleName != undecodedRuleName {
+		t.Fatalf("want a fail-closed ask that times out to deny, got matched=%v %+v", ok, dec)
+	}
 }

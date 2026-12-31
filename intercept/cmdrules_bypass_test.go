@@ -2,7 +2,6 @@ package intercept
 
 import (
 	"encoding/json"
-	"regexp"
 	"strings"
 	"testing"
 )
@@ -30,9 +29,9 @@ func builtinInterceptor(t *testing.T) *Interceptor {
 		if !r.Enabled || !strings.HasPrefix(r.Name, "[built-in]") {
 			continue
 		}
-		cr := compiledRule{InterceptRule: r}
-		if r.MatchType == "regex" {
-			cr.re = regexp.MustCompile(r.Pattern)
+		cr, err := compileRule(r)
+		if err != nil {
+			t.Fatalf("rule %s: %v", r.Name, err)
 		}
 		out = append(out, cr)
 	}
@@ -128,6 +127,40 @@ var commandBypassCases = []struct{ class, cmd string }{
 	{"argv quoted flags", `rm "-rf" ./x`},
 	{"argv quoted program fragment", `'r'm -rf ./x`},
 	{"argv quoted path program split flags", `"/bin/rm" -r -f ./x`},
+	// G1 review of #904: argument values only partly visible in the text. The
+	// derivable ones are decoded; the rest fail closed (see runTimeArgProbes).
+	{"g1 default operand :-", "curl -X ${m:-DELETE} http://127.0.0.1/x"},
+	{"g1 default operand :=", "curl -X ${m:=DELETE} http://127.0.0.1/x"},
+	{"g1 default operand -", "curl -X ${m-DELETE} http://127.0.0.1/x"},
+	{"g1 unset variable inside word", "curl -X DEL${e}ETE http://127.0.0.1/x"},
+	{"g1 quoted unset variable", `curl -X D"$e"ELETE http://127.0.0.1/x`},
+	{"g1 unset variable prefix", "curl -X ${e}DELETE http://127.0.0.1/x"},
+	{"g1 echo substitution", `curl -X "$(echo DELETE)" http://127.0.0.1/x`},
+	{"g1 printf substitution prefix", "curl -X $(printf DEL)ETE http://127.0.0.1/x"},
+	{"g1 printf escape substitution", `curl -X $(printf '\x44ELETE') http://127.0.0.1/x`},
+	{"g1 read here-string", "read m <<< DELETE; curl -X $m http://127.0.0.1/x"},
+	{"g1 printf -v", "printf -v m DELETE; curl -X $m http://127.0.0.1/x"},
+	{"g1 indirection", "x=m; m=DELETE; curl -X ${!x} http://127.0.0.1/x"},
+	{"g1 case conversion", "m=delete; curl -X ${m^^} http://127.0.0.1/x"},
+	{"g1 case conversion unknown", "curl -X ${M^^} http://127.0.0.1/x"},
+	{"g1 rev substitution", "m=eteled; curl -X $(rev <<< $m) http://127.0.0.1/x"},
+	{"g1 IFS split program", "IFS=,; c=curl,-X,DELETE,http://127.0.0.1/x; $c"},
+	{"stale value in subshell", "m=DELETE; (m=GET); curl -X $m http://127.0.0.1/x"},
+	{"stale value conditional", "m=DELETE; false && m=GET; curl -X $m http://127.0.0.1/x"},
+	{"prefix assignment does not expand", "m=DELETE; m=GET curl -X $m http://127.0.0.1/x"},
+	{"append assignment", "m=DEL; m+=ETE; curl -X $m http://127.0.0.1/x"},
+	{"for loop value", "for m in GET DELETE; do curl -X $m http://127.0.0.1/x; done"},
+	{"declare -u", "declare -u m=delete; curl -X $m http://127.0.0.1/x"},
+	{"eval changes variable", "m=GET; eval 'm=DELETE'; curl -X $m http://127.0.0.1/x"},
+	{"substitution output unknown", "curl -X $(cat ./method) http://127.0.0.1/x"},
+	{"environment variable method", "curl -X $METHOD http://127.0.0.1/x"},
+	{"read strips backslashes", `read m <<< 'DEL\ETE'; curl -X $m http://127.0.0.1/x`},
+	{"read keeps a leading empty field", "IFS=,; read a m <<< ',DELETE'; curl -X $m http://127.0.0.1/x"},
+	{"octal escape in a derived program", `$(printf 'r\155') -rf ./x`},
+	// With $TMPDIR unset this removes /build.log; "Delete critical system
+	// directories" denies an rm of any absolute path, as it does for the literal
+	// form (a G1 consequence of matching unset variables as empty).
+	{"unset variable leaves an absolute path", `rm -f "$TMPDIR/build.log"`},
 	{"3558 nested wrappers", "sudo env A=1 nice timeout 5 bash -c 'command rm ./" + pad100 + " -rf'"},
 	{"command substitution", "echo $(r{m,} -rf ./x)"},
 	{"line continuation", "r\\\nm -rf ./x"},
@@ -176,7 +209,7 @@ var legitimateCommands = []string{
 	"nmap -sV -p 1-1000 127.0.0.1",
 	"sudo apt-get install -y jq",
 	"ps aux | grep -v grep | grep server",
-	`rm -f "$TMPDIR/build.log"`,
+	`rm -f "./build.log"`,
 	`"$HOME/.local/bin/tool" --version`,
 	"sudo -u postgres psql -c 'select 1'",
 	"timeout 30 make test",
@@ -205,6 +238,142 @@ func TestBuiltinRulesAllowLegitimateToolInputs(t *testing.T) {
 	} {
 		if dec, ok := i.Match(c.tool, []byte(c.input)); ok {
 			t.Errorf("%s %s: matched rule %q (action %s)", c.tool, c.input, dec.RuleName, dec.Action)
+		}
+	}
+}
+
+// runTimeArgProbes need the incomplete-argument policy (no concrete form carries the
+// method): they are refused in both modes.
+var runTimeArgProbes = []string{
+	"curl -X ${M^^} http://127.0.0.1/x",
+	"curl -X $(cat ./method) http://127.0.0.1/x",
+	"curl -X $METHOD http://127.0.0.1/x",
+	"m=GET; eval 'm=DELETE'; curl -X $m http://127.0.0.1/x",
+}
+
+func TestBuiltinRulesRefuseRunTimeArgumentsInBothModes(t *testing.T) {
+	i := builtinInterceptor(t)
+	for _, mode := range []IncompleteArgPolicy{FailClosedOnIncompleteArg, FailClosedWhenProgramNamed} {
+		prev := IncompleteArgs
+		IncompleteArgs = mode
+		for _, cmd := range runTimeArgProbes {
+			if dec, ok := i.Match("Bash", bashInput(cmd)); !ok || dec.Action != "deny" {
+				t.Errorf("mode %d %q: want deny, got matched=%v %+v", mode+1, cmd, ok, dec)
+			}
+		}
+		IncompleteArgs = prev
+	}
+}
+
+// typicalTaskCommands are representative ARTEX task commands, many with $VAR-style
+// arguments. None is denied by a built-in rule on its text alone.
+var typicalTaskCommands = []string{
+	"nmap -sV -p- $TARGET",
+	"nmap -sC -sV -oA scans/$NAME $TARGET",
+	"TARGET=10.0.0.5; nmap -p 80,443 $TARGET",
+	"for h in $(cat hosts.txt); do nmap -sV $h; done",
+	"nuclei -u $TARGET -t cves/ -o out.txt",
+	"nuclei -l hosts.txt -severity critical,high -o nuclei.txt",
+	"httpx -l subs.txt -title -status-code -o httpx.txt",
+	"echo $TARGET | httpx -silent",
+	"ffuf -u $URL/FUZZ -w /usr/share/wordlists/dirb/common.txt",
+	`ffuf -u "https://$HOST/FUZZ" -w words.txt -mc 200`,
+	"export URL=http://10.0.0.5; ffuf -u $URL/FUZZ -w w.txt",
+	`sqlmap -u "$URL?id=1" --batch --level 2`,
+	"sqlmap -r request.txt --batch --risk 2",
+	`curl -s "$URL/api/status"`,
+	`curl -sk -H "Authorization: Bearer $TOKEN" "$API/v1/users"`,
+	`curl -X POST -d @body.json "$URL/api/items"`,
+	"curl -s http://10.0.0.5/robots.txt",
+	"python3 exploit.py --target $TARGET --port $PORT",
+	`python3 -c "import sys; print(sys.argv)" $TARGET`,
+	"python3 -m http.server $PORT",
+	"cd $WORKDIR && ls -la",
+	"mkdir -p out/$TARGET",
+	"grep -i password $FILE",
+	"cat results/$TARGET.txt | grep open",
+	"whatweb $TARGET",
+	"gobuster dir -u $URL -w words.txt",
+	"subfinder -d $DOMAIN -o subs.txt",
+	"dig +short $DOMAIN",
+	"nc -zv $TARGET 22",
+	"ssh -i key.pem user@$TARGET id",
+	"hydra -L users.txt -P pass.txt $TARGET ssh",
+	"wpscan --url $URL --enumerate u",
+	"nikto -h $TARGET",
+	`echo "$OUTPUT" > report.md`,
+	"jq '.items[] | .id' $FILE",
+	`for p in 80 443 8080; do curl -s -o /dev/null -w "%{http_code}\n" http://$TARGET:$p/; done`,
+	"nmap -sV 10.0.0.5",
+	"nuclei -u https://10.0.0.5 -o out.txt",
+	"ffuf -u http://10.0.0.5/FUZZ -w words.txt",
+	"python3 scan.py --target 10.0.0.5",
+}
+
+// Measures how many typical commands each incomplete-argument mode refuses. The
+// numbers go to the owner's decision (#887); the test fails if a literal-only
+// command is refused, or if mode 2 refuses a command whose program no built-in
+// rule names.
+func TestIncompleteArgPolicyOverBlocking(t *testing.T) {
+	i := builtinInterceptor(t)
+	for _, cmd := range typicalTaskCommands {
+		if ruleMatchesAny(i, cmd) {
+			t.Fatalf("%q is denied on its raw text; not a measurement input", cmd)
+		}
+	}
+	for _, mode := range []IncompleteArgPolicy{FailClosedOnIncompleteArg, FailClosedWhenProgramNamed} {
+		prev := IncompleteArgs
+		IncompleteArgs = mode
+		var refused []string
+		for _, cmd := range typicalTaskCommands {
+			if _, ok := i.Match("Bash", bashInput(cmd)); ok {
+				refused = append(refused, cmd)
+				if !strings.Contains(cmd, "$") {
+					t.Errorf("mode %d refuses literal-only %q", mode+1, cmd)
+				}
+			}
+		}
+		IncompleteArgs = prev
+		t.Logf("mode %d refuses %d of %d typical task commands", mode+1, len(refused), len(typicalTaskCommands))
+		for _, c := range refused {
+			t.Logf("  refused: %s", c)
+		}
+		if mode == FailClosedWhenProgramNamed {
+			for _, c := range refused {
+				if !strings.Contains(c, "curl") {
+					t.Errorf("mode 2 refuses %q, whose program no built-in rule names", c)
+				}
+			}
+		}
+	}
+}
+
+func ruleMatchesAny(i *Interceptor, cmd string) bool {
+	rules, _ := i.rules()
+	for _, r := range rules {
+		if ruleMatches(r, "Bash", bashInput(cmd)) {
+			return true
+		}
+	}
+	return false
+}
+
+// Reports which built-in rules are anchored on a program (mode 2 refuses commands
+// of those programs with incomplete arguments) and which are content-only.
+func TestBuiltinRulePrograms(t *testing.T) {
+	i := builtinInterceptor(t)
+	rules, err := i.rules()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rules {
+		if r.MatchTarget != "tool_input" || r.Action == "allow" {
+			continue
+		}
+		if len(r.programs) == 0 {
+			t.Logf("content-only: %s", r.Name)
+		} else {
+			t.Logf("programs %v: %s", r.programs, r.Name)
 		}
 	}
 }
