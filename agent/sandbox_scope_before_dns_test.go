@@ -63,6 +63,9 @@ func TestSandboxRequiredWebFetchOutOfScopeNameIsNeverResolved(t *testing.T) {
 		{"http://Secret-Label.EXFIL.test./x", "secret-label.exfil.test"},
 		{"https://secret-label.exfil.test:8443/x", "secret-label.exfil.test"},
 		{"http://bücher.exfil.test/", "xn--bcher-kva.exfil.test"},
+		// An upper-case scheme skips policyWebFetch's prefix test and goes straight to the
+		// inner tool: the outer scope wrapper must still refuse it without a lookup.
+		{"HTTP://secret-label.exfil.test/", "secret-label.exfil.test"},
 	} {
 		t.Run(c.url, func(t *testing.T) {
 			table := map[string][]string{c.canonical: {"127.0.0.1"}, "localhost": {"127.0.0.1"}}
