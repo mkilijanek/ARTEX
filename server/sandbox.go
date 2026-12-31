@@ -75,8 +75,11 @@ func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo 
 	}
 	// Only operator-approved rows grant egress: source 'manual' (operator) and
 	// 'agent' (goal agent from the task text). 'auto' rows are the conservative
-	// scope the worker's own inserted assets imply; granting egress from them
-	// would let the worker widen its own egress. A failure anywhere below leaves
+	// scope the worker's own inserted assets imply, and the scope the planner or
+	// main agent records through add_task_scope; granting egress from them would
+	// let an agent widen its own egress (#842). A stored row broader than the
+	// breadth guard of its source (db.TaskScopeBreadthError; e.g. a row written
+	// before the guard existed) is skipped: that narrows egress, never widens it. A failure anywhere below leaves
 	// the scope unresolved: it is recorded in ScopeErr, the lists are cleared and
 	// every sandbox exec / panel-side fetch of the task is refused (fail closed).
 	fail := func(what string, err error) agent.SandboxRunInfo {
@@ -86,32 +89,35 @@ func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo 
 		info.ScopeErr = err
 		return info
 	}
-	rows, err := pg.Query(`SELECT kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,'') FROM task_scope WHERE task_id=$1 AND source IN ('agent','manual')`, tid)
+	rows, err := pg.Query(`SELECT kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,''), source FROM task_scope WHERE task_id=$1 AND source IN ('agent','manual')`, tid)
 	if err != nil {
 		return fail("task_scope query", err)
 	}
 	for rows.Next() {
-		var kind, dom, netStr, val string
-		if err := rows.Scan(&kind, &dom, &netStr, &val); err != nil {
+		var kind, dom, netStr, val, src string
+		if err := rows.Scan(&kind, &dom, &netStr, &val, &src); err != nil {
 			_ = rows.Close()
 			return fail("task_scope scan", err)
+		}
+		if kind == "root_domain" || kind == "subdomain" {
+			if dom == "" {
+				dom = val
+			}
+		} else if (kind == "cidr" || kind == "ip") && netStr == "" {
+			netStr = val
+		}
+		if err := db.TaskScopeBreadthError(kind, dom, netStr, src); err != nil {
+			log.Printf("[sandbox] task %s: %s scope row not used for egress: %v", taskID, src, err)
+			continue
 		}
 		switch kind {
 		// Company scope entries grant no egress here: the operator-approval record that
 		// freezes a company's hosts (task_scope_egress upstream) is not part of this
 		// port, and live company assets would let the planner widen egress by itself.
 		case "root_domain", "subdomain":
-			if dom != "" {
-				addDom(dom)
-			} else {
-				addDom(val)
-			}
+			addDom(dom)
 		case "cidr", "ip":
-			if netStr != "" {
-				addCIDR(netStr)
-			} else {
-				addCIDR(val)
-			}
+			addCIDR(netStr)
 		}
 	}
 	if err := rows.Err(); err != nil {
