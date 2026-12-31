@@ -218,3 +218,48 @@ func TestFailClosedAskTimesOutToDeny(t *testing.T) {
 		t.Fatalf("want a fail-closed ask that times out to deny, got matched=%v %+v", ok, dec)
 	}
 }
+
+// The policy reads a shell tool's input as its executor does (encoding/json into a
+// struct: keys match without regard to letter case and the last one wins), and an
+// input the two could read differently fails closed.
+func TestShellInputReadsLikeTheExecutor(t *testing.T) {
+	cases := []struct {
+		tool, input string
+		text        string // what runs; "" with wantErr false: nothing decoded
+		wantErr     bool
+	}{
+		{"Bash", `{"command":"ls -la"}`, "ls -la", false},
+		{"Bash", `{"command":"echo hi","Command":"rm -r -f ./d"}`, "", true},
+		{"Bash", `{"Command":"rm -r -f ./d","command":"echo hi"}`, "", true},
+		{"Bash", `{"COMMAND":"rm -r -f ./d"}`, "", true},
+		{"Bash", `{"command":"echo hi","command":"rm -r -f ./d"}`, "", true},
+		{"Bash", `{"comm\u0061nd":"rm -r -f ./d"}`, "rm -r -f ./d", false},
+		{"Bash", `{"command":"ls","description":"list"}`, "ls", false},
+		{"Monitor", `{"command":"x","Command":"rm -r -f ./d"}`, "", true},
+		{"shell_open", `{"Command":"rm -r -f ./d"}`, "", true},
+		{"shell_send", `{"session_id":"s","Text":"rm -r -f ./d\n"}`, "", true},
+		{"shell_send", `{"session_id":"s","text":"echo hi\n","paste":"rm -r -f ./d\n"}`, "echo hi\nrm -r -f ./d\n", false},
+		{"shell_send", `{"session_id":"s","text":"rm -r -f ./d","submit":true}`, "rm -r -f ./d\n", false},
+		{"shell_send", `{"session_id":"s","hex":["72","6d","0a"]}`, "rm\n", false},
+		{"shell_send", `{"session_id":"s","keys":["ctrl+c"]}`, "\x03", false},
+		{"shell_send", `{"session_id":"s","text":"r","keys":["tab","enter"]}`, "", true},
+		{"shell_send", `{"session_id":"s","text":"ls\u007f\u007frm -r -f ./d\r"}`, "", true},
+		{"WebFetch", `{"url":"http://127.0.0.1/"}`, "", false},
+		{"Bash", `["rm -r -f ./d"]`, "", false},
+	}
+	for _, c := range cases {
+		text, ok, err := shellInput(c.tool, []byte(c.input))
+		if (err != nil) != c.wantErr {
+			t.Errorf("%s %s: err=%v, want error=%v", c.tool, c.input, err, c.wantErr)
+			continue
+		}
+		if !c.wantErr && c.text != "" && (!ok || text != c.text) {
+			t.Errorf("%s %s: got %q (ok=%v), want %q", c.tool, c.input, text, ok, c.text)
+		}
+	}
+	// An ambiguous input fails closed even when only a content rule is in force.
+	i := memInterceptor(denyRule("no-drop", `(?i)\bDROP\s+TABLE\b`))
+	if dec, ok := i.Match("Bash", []byte(`{"command":"ls","Command":"psql -c 'select 1'"}`)); !ok || dec.RuleName != undecodedRuleName {
+		t.Errorf("ambiguous input: want a fail-closed refusal, got matched=%v %+v", ok, dec)
+	}
+}

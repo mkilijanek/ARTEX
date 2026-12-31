@@ -36,6 +36,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -48,7 +49,46 @@ const (
 	MaxForms      = 50000     // rendered forms for the whole command
 	MaxTotalWords = 16384     // words of all simple commands together
 	maxSeqItems   = 256       // items of one {a..b} sequence
+	// MaxBytes bounds the memory Decode builds (expanded words, rendered forms),
+	// and MaxTime the wall-clock time it spends: decoding runs synchronously before
+	// a tool call, so neither may grow with a crafted command. Exceeding either
+	// fails closed.
+	MaxBytes = 32 << 20
+	MaxTime  = 500 * time.Millisecond
 )
+
+// budget is the work allowance of one Decode call.
+type budget struct {
+	deadline time.Time
+	bytes    int
+	calls    int
+	err      error
+}
+
+func newBudget() *budget { return &budget{deadline: time.Now().Add(MaxTime)} }
+
+// chSize approximates the memory of one ch of an expanded word (a rune, three
+// flags and a slice header on 64-bit).
+const chSize = 40
+
+// spend charges n bytes of built text and reports a non-nil error once the bytes
+// or the time are used up; after that every call fails. A nil budget is unlimited
+// (helpers decoding a few literal characters).
+func (b *budget) spend(n int) error {
+	if b == nil {
+		return nil
+	}
+	if b.err != nil {
+		return b.err
+	}
+	b.bytes += n
+	if b.bytes > MaxBytes {
+		b.err = incomplete("decoding builds more than %d bytes", MaxBytes)
+	} else if b.calls++; b.calls&63 == 0 && time.Now().After(b.deadline) {
+		b.err = incomplete("decoding takes longer than %s", MaxTime)
+	}
+	return b.err
+}
 
 // ErrIncomplete reports that Forms could not decode the whole command, so a rule
 // that matched none of the returned forms is not evidence that the command is safe.
@@ -81,7 +121,7 @@ type Decoded struct {
 
 // Decode decodes the shell command cmd.
 func Decode(cmd string) Decoded {
-	r := &renderer{seen: map[string]bool{}, wildSeen: map[string]bool{}, done: map[*string]bool{}}
+	r := &renderer{seen: map[string]bool{}, wildSeen: map[string]bool{}, done: map[*string]bool{}, b: newBudget()}
 	if len(cmd) > MaxInput {
 		return Decoded{Err: incomplete("command longer than %d bytes", MaxInput)}
 	}
@@ -98,6 +138,7 @@ type renderer struct {
 	stop     bool             // a work limit was hit: return what was built so far
 	words    int              // words rendered so far, against MaxTotalWords
 	done     map[*string]bool // command suffixes already rendered (wrapper fan-out)
+	b        *budget
 }
 
 func (r *renderer) fail(err error) {
@@ -113,6 +154,10 @@ func (r *renderer) limit(err error) {
 }
 
 func (r *renderer) emit(s string) {
+	if err := r.b.spend(len(s)); err != nil {
+		r.limit(err)
+		return
+	}
 	if strings.ContainsRune(s, Wild) {
 		if !r.wildSeen[s] && len(r.wild) < MaxForms {
 			r.wildSeen[s] = true
@@ -143,7 +188,7 @@ func (r *renderer) script(src string, depth int) {
 	if strings.ContainsRune(src, Wild) {
 		r.fail(incomplete("a script is only known at run time"))
 	}
-	l := newLexer(src, nil)
+	l := newLexer(src, nil, r.b)
 	cmds, err := l.parse()
 	r.fail(err)
 	for _, sub := range l.nested {
@@ -155,8 +200,12 @@ func (r *renderer) script(src string, depth int) {
 		if r.stop {
 			return
 		}
-		combos, err := c.expand()
+		combos, err := c.expand(r.b)
 		r.fail(err) // word or combination cap: render what was expanded
+		if r.b.err != nil {
+			r.limit(r.b.err)
+			return
+		}
 		var stdin func() ([]string, error)
 		if c.piped {
 			pw, pb := prev, prevBodies
@@ -215,9 +264,10 @@ type simpleCmd struct {
 }
 
 type pendingDoc struct {
-	delim string
-	strip bool // <<- strips leading tabs
-	owner int  // index the owning command gets in cmds
+	delim  string
+	quoted bool // a quoted delimiter: the body is not expanded
+	strip  bool // <<- strips leading tabs
+	owner  int  // index the owning command gets in cmds
 }
 
 // varVal is what is statically known about a shell variable: the values it may
@@ -249,6 +299,8 @@ type lexer struct {
 	docOp  bool // next word is a heredoc delimiter
 	docTab bool
 	piped  bool // the command being read follows a |
+	b      *budget
+	docErr error // a heredoc body could not be decoded
 }
 
 func (l *lexer) peek(off int) rune {
@@ -258,11 +310,11 @@ func (l *lexer) peek(off int) rune {
 	return 0
 }
 
-func newLexer(src string, vars map[string]*varVal) *lexer {
+func newLexer(src string, vars map[string]*varVal, b *budget) *lexer {
 	if vars == nil {
 		vars = map[string]*varVal{"IFS": {vals: []string{" \t\n"}}} // bash ignores IFS from the environment
 	}
-	return &lexer{src: []rune(src), vars: vars}
+	return &lexer{src: []rune(src), vars: vars, b: b}
 }
 
 // endCmd finishes the current simple command; sep is the operator that ended it
@@ -303,7 +355,7 @@ func (l *lexer) parse() ([]simpleCmd, error) {
 		switch {
 		case l.docOp:
 			l.docOp = false
-			l.docs = append(l.docs, pendingDoc{delim: plain(cw), strip: l.docTab, owner: len(l.cmds)})
+			l.docs = append(l.docs, pendingDoc{delim: plain(cw), quoted: anyQuoted(cw), strip: l.docTab, owner: len(l.cmds)})
 		case l.hsWord:
 			l.hsWord = false
 			for _, t := range wordTexts(cw) {
@@ -464,7 +516,40 @@ func (l *lexer) finish(err error) ([]simpleCmd, error) {
 	if err != nil {
 		l.endCmd("")
 	}
+	if err == nil {
+		err = l.docErr
+	}
 	return l.cmds, err
+}
+
+// bodySubstitutions records the command substitutions of an unquoted heredoc body
+// as nested scripts.
+func (l *lexer) bodySubstitutions(body string) error {
+	src := []rune(body)
+	for i := 0; i < len(src); i++ {
+		switch {
+		case src[i] == '\\':
+			i++
+		case src[i] == '$' && i+1 < len(src) && src[i+1] == '(':
+			if i+2 < len(src) && src[i+2] == '(' {
+				continue // $(( arithmetic ))
+			}
+			end, err := matchParen(src, i+2)
+			if err != nil {
+				return err
+			}
+			l.nested = append(l.nested, string(src[i+2:end]))
+			i = end
+		case src[i] == '`':
+			end := indexRune(src, i+1, '`')
+			if end < 0 {
+				return incomplete("unterminated backtick substitution in a heredoc")
+			}
+			l.nested = append(l.nested, string(src[i+1:end]))
+			i = end
+		}
+	}
+	return nil
 }
 
 // redirOp consumes a redirection operator starting at l.i and arranges for the
@@ -522,6 +607,13 @@ func (l *lexer) readHeredocs() {
 			}
 			body.WriteString(line)
 			body.WriteByte('\n')
+		}
+		if !d.quoted {
+			// An unquoted body is expanded like a double-quoted string: its command
+			// substitutions run, whatever the body is used for.
+			if err := l.bodySubstitutions(body.String()); err != nil {
+				l.docErr = err
+			}
 		}
 		if d.owner < len(l.cmds) {
 			l.cmds[d.owner].bodies = append(l.cmds[d.owner].bodies, body.String())
@@ -761,11 +853,11 @@ func (l *lexer) dollar(quoted bool) (word, error) {
 	c := l.peek(0)
 	switch {
 	case c == '(' && l.peek(1) == '(':
-		end, err := matchParen(l.src, l.i+1)
+		end, err := matchParen(l.src, l.i+2)
 		if err != nil {
 			return nil, err
 		}
-		if l.peek(end-l.i+1) != ')' {
+		if end+1 >= len(l.src) || l.src[end+1] != ')' {
 			return nil, incomplete("unterminated $((...))")
 		}
 		l.i = end + 2
@@ -963,7 +1055,7 @@ func caseConvert(s, op string) string {
 // subWords lexes the operand of ${v:-word} and similar, in the quoting context of
 // the expansion, into its possible values.
 func (l *lexer) subWords(text string, quoted bool) ([]word, error) {
-	sub := newLexer(text, copyVars(l.vars))
+	sub := newLexer(text, copyVars(l.vars), l.b)
 	if quoted {
 		sub.src = append(sub.src, '"')
 		w, err := sub.dquote()
@@ -1005,12 +1097,12 @@ func (l *lexer) substitution(inner string, quoted bool, text string) word {
 
 // staticOutput derives the output of a command substitution without running it.
 func (l *lexer) staticOutput(inner string) ([]string, bool) {
-	sub := newLexer(inner, copyVars(l.vars))
+	sub := newLexer(inner, copyVars(l.vars), l.b)
 	cmds, err := sub.parse()
 	if err != nil || len(cmds) != 1 || len(sub.nested) > 0 {
 		return nil, false
 	}
-	combos, err := cmds[0].expand()
+	combos, err := cmds[0].expand(l.b)
 	if err != nil || len(combos) == 0 {
 		return nil, false
 	}
@@ -1484,6 +1576,13 @@ func matchParen(src []rune, i int) (int, error) {
 			if depth == 0 {
 				return i, nil
 			}
+		case 'c':
+			// A case statement's patterns end in an unbalanced ')': where the
+			// substitution ends cannot be told by counting parentheses.
+			if (i == 0 || strings.ContainsRune(" \t\n;(&|", src[i-1])) && i+4 <= len(src) &&
+				string(src[i:i+4]) == "case" && (i+4 == len(src) || strings.ContainsRune(" \t\n", src[i+4])) {
+				return 0, incomplete("a case statement inside a command substitution")
+			}
 		}
 		i++
 	}
@@ -1495,13 +1594,13 @@ func matchParen(src []rune, i int) (int, error) {
 
 // expand resolves value alternatives (one word list per combination), then applies
 // brace expansion and $IFS field splitting to each.
-func (c simpleCmd) expand() ([][]string, error) {
-	combos, err := resolveAlts(c.words)
+func (c simpleCmd) expand(b *budget) ([][]string, error) {
+	combos, err := resolveAlts(c.words, b)
 	var out [][]string
 	for _, words := range combos {
 		var list []string
 		for _, w := range words {
-			parts, e := braceExpand(w, 0)
+			parts, e := braceExpand(w, 0, b)
 			if e != nil && err == nil {
 				err = e
 			}
@@ -1521,7 +1620,7 @@ func (c simpleCmd) expand() ([][]string, error) {
 
 // resolveAlts enumerates the combinations of the alternatives in words, at most
 // maxCombos of them; beyond that the command is incomplete.
-func resolveAlts(words []word) ([][]word, error) {
+func resolveAlts(words []word, b *budget) ([][]word, error) {
 	var out [][]word
 	var walk func(ws []word) bool
 	walk = func(ws []word) bool {
@@ -1531,6 +1630,9 @@ func resolveAlts(words []word) ([][]word, error) {
 					continue
 				}
 				for _, a := range c.alts {
+					if b.spend((len(w)+len(a))*chSize) != nil {
+						return false
+					}
 					nw := make(word, 0, len(w)+len(a))
 					nw = append(nw, w[:j]...)
 					nw = append(nw, a...)
@@ -1550,6 +1652,9 @@ func resolveAlts(words []word) ([][]word, error) {
 		return true
 	}
 	if !walk(words) {
+		if b != nil && b.err != nil {
+			return out, b.err
+		}
 		return out, incomplete("more than %d value combinations in one command", maxCombos)
 	}
 	return out, nil
@@ -1558,7 +1663,7 @@ func resolveAlts(words []word) ([][]word, error) {
 // wordTexts returns the possible values of a single word (no field splitting),
 // with text only known at run time replaced by Wild.
 func wordTexts(w word) []string {
-	combos, _ := resolveAlts([]word{w})
+	combos, _ := resolveAlts([]word{w}, nil)
 	var out []string
 	for _, ws := range combos {
 		var b strings.Builder
@@ -1596,41 +1701,41 @@ func hasAlts(w word) bool {
 }
 
 // braceExpand expands the first valid unquoted brace expression in w and recurses.
-func braceExpand(w word, n int) ([]word, error) {
-	for i := 0; i < len(w); i++ {
-		if w[i].r != '{' || w[i].q || w[i].split {
+// The braces and their top-level commas are matched in one pass, so a word with
+// many (nested) braces costs linear time per expansion step; the text built is
+// charged to b.
+func braceExpand(w word, n int, b *budget) ([]word, error) {
+	open := map[int]int{}     // index of '{' -> index of its matching '}'
+	commas := map[int][]int{} // index of '{' -> its top-level commas
+	var stack []int
+	for j, c := range w {
+		if c.q || c.split {
 			continue
 		}
-		depth := 0
-		var commas []int
-		end := -1
-	scan:
-		for j := i; j < len(w); j++ {
-			if w[j].q || w[j].split {
-				continue
+		switch c.r {
+		case '{':
+			stack = append(stack, j)
+		case '}':
+			if len(stack) > 0 {
+				open[stack[len(stack)-1]] = j
+				stack = stack[:len(stack)-1]
 			}
-			switch w[j].r {
-			case '{':
-				depth++
-			case '}':
-				depth--
-				if depth == 0 {
-					end = j
-					break scan
-				}
-			case ',':
-				if depth == 1 {
-					commas = append(commas, j)
-				}
+		case ',':
+			if len(stack) > 0 {
+				top := stack[len(stack)-1]
+				commas[top] = append(commas[top], j)
 			}
 		}
-		if end < 0 {
-			return []word{w}, nil
+	}
+	for i := 0; i < len(w); i++ {
+		end, ok := open[i]
+		if !ok {
+			continue
 		}
 		var alts []word
-		if len(commas) > 0 {
+		if cs := commas[i]; len(cs) > 0 {
 			prev := i + 1
-			for _, c := range append(commas, end) {
+			for _, c := range append(cs, end) {
 				alts = append(alts, w[prev:c])
 				prev = c + 1
 			}
@@ -1643,11 +1748,14 @@ func braceExpand(w word, n int) ([]word, error) {
 		}
 		var out []word
 		for _, a := range alts {
+			if err := b.spend(len(w) * chSize); err != nil {
+				return append(out, w), err
+			}
 			nw := make(word, 0, len(w))
 			nw = append(nw, w[:i]...)
 			nw = append(nw, a...)
 			nw = append(nw, w[end+1:]...)
-			sub, err := braceExpand(nw, n+len(out))
+			sub, err := braceExpand(nw, n+len(out), b)
 			out = append(out, sub...)
 			if err != nil {
 				return out, err
@@ -1670,7 +1778,9 @@ const seqBound = 1 << 30
 // ok is false when the body is not a sequence (it stays literal text); err is set
 // when it is a numeric sequence whose values cannot be decoded safely.
 func sequence(body word) (out []word, ok bool, err error) {
-	if anyQuoted(body) {
+	// The longest valid body is two 11-character integers and a step; checking
+	// longer bodies is wasted work on every brace of a crafted word.
+	if len(body) > 40 || anyQuoted(body) {
 		return nil, false, nil
 	}
 	parts := strings.Split(plain(body), "..")
@@ -1793,6 +1903,7 @@ const (
 	flagQuoted = 1 << iota
 	flagDynBase
 	flagGlobBase
+	flagAssign // an assignment word: unquoted NAME= or NAME+= prefix, any value
 )
 
 func render(w word) string {
@@ -1807,13 +1918,16 @@ func render(w word) string {
 			base = i + 1
 		}
 	}
-	for _, c := range w[base:] {
+	for i, c := range w[base:] {
 		if c.dyn {
 			flags |= flagDynBase
 		}
-		if !c.q && (c.r == '*' || c.r == '?' || c.r == '[') {
+		if !c.q && (c.r == '*' || c.r == '?' || (c.r == '[' && closesBracket(w[base+i+1:]))) {
 			flags |= flagGlobBase
 		}
+	}
+	if _, _, ok := assignment(w); ok {
+		flags |= flagAssign
 	}
 	b.WriteByte(byte('0' + flags))
 	inDyn := false
@@ -1831,6 +1945,23 @@ func render(w word) string {
 		}
 	}
 	return b.String()
+}
+
+// closesBracket reports whether rest holds an unquoted ']': only then is a '['
+// a glob bracket expression (`[` and `[[` alone are the test commands).
+func closesBracket(rest word) bool {
+	for _, c := range rest {
+		if c.r == ']' && !c.q {
+			return true
+		}
+	}
+	return false
+}
+
+// isAssignWord reports whether a rendered word is a shell assignment, judged by
+// its unquoted NAME= prefix as bash does (A="1" and x=$(...) are assignments).
+func isAssignWord(s string) bool {
+	return s != "" && int(s[0]-'0')&flagAssign != 0
 }
 
 func wordInfo(s string) (text string, quoted, dynBase bool) {
@@ -1854,7 +1985,7 @@ var keywords = map[string]bool{
 var wrappers = map[string]bool{
 	"sudo": true, "doas": true, "env": true, "command": true, "builtin": true, "exec": true,
 	"nice": true, "nohup": true, "time": true, "timeout": true, "stdbuf": true, "ionice": true,
-	"setsid": true, "xargs": true, "busybox": true, "chroot": true, "unbuffer": true,
+	"setsid": true, "busybox": true, "toybox": true, "sshpass": true, "chroot": true, "unbuffer": true,
 	"strace": true, "ltrace": true, "chrt": true, "taskset": true, "flock": true, "runuser": true,
 	"fakeroot": true, "proot": true, "firejail": true, "nsenter": true, "unshare": true,
 	"parallel": true, "watch": true, "caffeinate": true, "torsocks": true, "proxychains": true,
@@ -1882,15 +2013,34 @@ func (r *renderer) command(words []string, bodies []string, stdin func() ([]stri
 	if r.stop || len(words) == 0 || r.done[&words[0]] {
 		return
 	}
+	if err := r.b.spend(0); err != nil {
+		r.limit(err)
+		return
+	}
 	r.done[&words[0]] = true
 	p := 0
 	for p < len(words) {
 		t, quoted, _ := wordInfo(words[p])
+		if !quoted && t == "time" {
+			p++
+			for p < len(words) { // time -p, time --
+				if u, q, _ := wordInfo(words[p]); !q && (u == "-p" || u == "--") {
+					p++
+					continue
+				}
+				break
+			}
+			continue
+		}
+		if !quoted && t == "function" {
+			p += 2 // function NAME { body... }: the body follows
+			continue
+		}
 		if !quoted && keywords[t] {
 			p++
 			continue
 		}
-		if !quoted && isAssignmentText(t) {
+		if isAssignWord(words[p]) {
 			p++
 			continue
 		}
@@ -1901,8 +2051,8 @@ func (r *renderer) command(words []string, bodies []string, stdin func() ([]stri
 	}
 	if t, quoted, _ := wordInfo(words[p]); !quoted {
 		switch t {
-		case "for", "select", "case", "function", "in":
-			return // loop/case headers and function names run nothing themselves
+		case "for", "select", "case", "in":
+			return // loop/case headers run nothing themselves
 		}
 	}
 	prog, _, dyn := wordInfo(words[p])
@@ -1920,17 +2070,51 @@ func (r *renderer) command(words []string, bodies []string, stdin func() ([]stri
 	// Commands run by this command.
 	switch {
 	case shells[base]:
-		if script, ok := shellScript(args); ok {
+		script, cflag, operand := shellScript(base, args)
+		switch {
+		case cflag:
 			r.script(script, depth+1)
-		} else if stdin != nil && readsStdin(args) {
+		case operand == procSubPath:
+			r.fail(incomplete("%s runs a script produced by a process substitution", base))
+		case operand == "" || operand == "-" || operand == "/dev/stdin":
+			if len(bodies) > 0 {
+				break // bash <<EOF / bash <<< '...': below
+			}
+			if stdin == nil {
+				r.fail(incomplete("%s reads its script from an unknown input", base))
+				break
+			}
 			scripts, err := stdin()
 			r.fail(err)
 			for _, s := range scripts {
 				r.script(s, depth+1)
 			}
 		}
-		for _, b := range bodies { // bash <<EOF / bash <<< '...'
+		for _, b := range bodies {
 			r.script(b, depth+1)
+		}
+	case base == "source" || base == ".":
+		if len(args) == 0 {
+			break
+		}
+		switch f, _, _ := wordInfo(args[0]); f {
+		case procSubPath:
+			r.fail(incomplete("%s runs a script produced by a process substitution", base))
+		case "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0", "-":
+			if stdin == nil && len(bodies) == 0 {
+				r.fail(incomplete("%s reads its script from an unknown input", base))
+				break
+			}
+			if stdin != nil {
+				scripts, err := stdin()
+				r.fail(err)
+				for _, s := range scripts {
+					r.script(s, depth+1)
+				}
+			}
+			for _, b := range bodies {
+				r.script(b, depth+1)
+			}
 		}
 	case base == "eval":
 		var parts []string
@@ -1939,6 +2123,18 @@ func (r *renderer) command(words []string, bodies []string, stdin func() ([]stri
 			parts = append(parts, t)
 		}
 		r.script(strings.Join(parts, " "), depth+1)
+	case base == "alias":
+		for _, a := range args {
+			if t, _, _ := wordInfo(a); strings.Contains(t, "=") {
+				_, v, _ := strings.Cut(t, "=")
+				r.script(v, depth+1) // what the alias runs when it is used
+			}
+		}
+	case base == "printf" || base == "echo":
+		// The text it prints, for rules about content (SQL piped into a client).
+		if out, ok := producerOutput(base, args); ok {
+			r.emit(strings.TrimRight(out, "\n"))
+		}
 	case base == "find":
 		for i := 0; i < len(args); i++ {
 			t, _, _ := wordInfo(args[i])
@@ -1956,24 +2152,163 @@ func (r *renderer) command(words []string, bodies []string, stdin func() ([]stri
 			r.command(args[i+1:j], nil, nil, depth+1)
 			i = j
 		}
+	case base == "xargs":
+		r.xargs(args, stdin, depth)
+	case runnerScript[base] != nil:
+		if script, ok := runnerScript[base](args); ok {
+			r.script(script, depth+1)
+		}
+		if base == "env" || base == "flock" || base == "watch" {
+			r.wrapped(args, bodies, stdin, depth)
+		}
+	case base == "ssh":
+		if script, ok := sshRemote(args); ok {
+			r.script(script, depth+1)
+		}
+	case containerTools[base]:
+		r.container(args, bodies, stdin, depth)
 	case wrappers[base]:
-		operands := 0
-		for k := 0; k < len(args) && operands < maxWrapperOperands && !r.stop; k++ {
-			t, _, _ := wordInfo(args[k])
-			if strings.HasPrefix(t, "-") || isAssignmentText(t) {
-				continue
-			}
-			if r.words += len(args) - k; r.words > MaxTotalWords {
-				r.limit(incomplete("more than %d words in total", MaxTotalWords))
+		r.wrapped(args, bodies, stdin, depth)
+	}
+}
+
+// procSubPath is the argument a process substitution <(...) leaves in a command.
+const procSubPath = "/dev/fd/63"
+
+// wrapped renders the command a wrapper runs: each position after the wrapper's
+// options is tried as the start of that command.
+func (r *renderer) wrapped(args []string, bodies []string, stdin func() ([]string, error), depth int) {
+	operands := 0
+	for k := 0; k < len(args) && operands < maxWrapperOperands && !r.stop; k++ {
+		t, _, _ := wordInfo(args[k])
+		if strings.HasPrefix(t, "-") || isAssignWord(args[k]) || isAssignmentText(t) {
+			continue
+		}
+		if r.words += len(args) - k; r.words > MaxTotalWords {
+			r.limit(incomplete("more than %d words in total", MaxTotalWords))
+			return
+		}
+		r.command(args[k:], bodies, stdin, depth+1)
+		// A word right after an option may be that option's value (sudo -u root);
+		// it is tried but does not use up an operand.
+		if prev, _, _ := wordInfo(prevArg(args, k)); !strings.HasPrefix(prev, "-") || strings.Contains(prev, "=") {
+			operands++
+		}
+	}
+}
+
+// containerTools run a command inside a container or pod: docker/podman/nerdctl
+// exec|run, kubectl exec. The command is rendered like a wrapped one.
+var containerTools = map[string]bool{"docker": true, "podman": true, "nerdctl": true, "kubectl": true, "oc": true}
+
+func (r *renderer) container(args []string, bodies []string, stdin func() ([]string, error), depth int) {
+	for k, a := range args {
+		t, _, _ := wordInfo(a)
+		if strings.HasPrefix(t, "-") {
+			continue
+		}
+		if t != "exec" && t != "run" {
+			return // another subcommand (ps, logs, ...) runs no command of ours
+		}
+		rest := args[k+1:]
+		for j, b := range rest {
+			if u, _, _ := wordInfo(b); u == "--" { // kubectl exec POD -- CMD
+				r.command(rest[j+1:], bodies, stdin, depth+1)
 				return
 			}
-			r.command(args[k:], bodies, stdin, depth+1)
-			// A word right after an option may be that option's value (sudo -u root);
-			// it is tried but does not use up an operand.
-			if prev, _, _ := wordInfo(prevArg(args, k)); !strings.HasPrefix(prev, "-") || strings.Contains(prev, "=") {
-				operands++
+		}
+		r.wrapped(rest, bodies, stdin, depth)
+		return
+	}
+}
+
+// xargs renders the command xargs runs with the words it reads: those of a known
+// producer piped in (echo, printf, a heredoc), else run-time words (Wild).
+func (r *renderer) xargs(args []string, stdin func() ([]string, error), depth int) {
+	valued := map[string]bool{"-a": true, "-d": true, "-E": true, "-e": true, "-I": true, "-L": true, "-l": true,
+		"-n": true, "-P": true, "-s": true, "--arg-file": true, "--delimiter": true, "--eof": true, "--replace": true,
+		"--max-lines": true, "--max-args": true, "--max-procs": true, "--max-chars": true, "--process-slot-var": true}
+	repl, fromFile, delim := "", false, ""
+	k := 0
+	for ; k < len(args); k++ {
+		t, _, _ := wordInfo(args[k])
+		if t == "--" {
+			k++
+			break
+		}
+		if !strings.HasPrefix(t, "-") || t == "-" {
+			break
+		}
+		name, val, hasVal := strings.Cut(t, "=")
+		switch {
+		case valued[name] && !hasVal && k+1 < len(args):
+			k++
+			val, _, _ = wordInfo(args[k])
+		case strings.HasPrefix(t, "-I") && len(t) > 2:
+			name, val = "-I", t[2:]
+		case strings.HasPrefix(t, "-i"):
+			name, val = "-I", strings.TrimPrefix(t, "-i")
+			if val == "" {
+				val = "{}"
+			}
+		case strings.HasPrefix(t, "-a") && len(t) > 2:
+			name = "-a"
+		}
+		switch name {
+		case "-I", "--replace":
+			repl = val
+		case "-a", "--arg-file":
+			fromFile = true
+		case "-0", "--null":
+			delim = "\x00"
+		case "-d", "--delimiter":
+			delim = decodeEscapes(val)
+		}
+	}
+	cmd := args[k:]
+	if len(cmd) == 0 {
+		cmd = []string{"0echo"}
+	}
+	var inputs []string // what xargs reads
+	known := false
+	if stdin != nil && !fromFile {
+		if texts, err := stdin(); err == nil {
+			known = true
+			inputs = texts
+		}
+	}
+	wild := "2" + string(Wild)
+	if !known {
+		inputs = []string{string(Wild)}
+	}
+	for _, in := range inputs {
+		if repl != "" {
+			for _, line := range strings.Split(strings.TrimRight(in, "\n"), "\n") {
+				out := make([]string, len(cmd))
+				for i, c := range cmd {
+					out[i] = c[:1] + strings.ReplaceAll(c[1:], repl, line)
+				}
+				r.command(out, nil, nil, depth+1)
+			}
+			continue
+		}
+		fields := strings.Fields(in)
+		if delim != "" {
+			// One item per delimiter, taken literally (no quote or blank handling).
+			fields = strings.Split(strings.TrimSuffix(in, delim), delim)
+		}
+		if len(fields) > maxSeqItems {
+			fields = []string{string(Wild)}
+		}
+		out := append([]string(nil), cmd...)
+		for _, f := range fields {
+			if strings.ContainsRune(f, Wild) {
+				out = append(out, wild)
+			} else {
+				out = append(out, "0"+f)
 			}
 		}
+		r.command(out, nil, nil, depth+1)
 	}
 }
 
@@ -1984,41 +2319,218 @@ func prevArg(args []string, k int) string {
 	return args[k-1]
 }
 
-// shellScript returns the -c script argument of a shell invocation.
-// Quoting does not matter to the shell's option parser, so neither does it here.
-func shellScript(args []string) (string, bool) {
+// shellScript parses a shell's arguments as the shell does: options (clusters,
+// +options, -o/-O/+o/+O NAME, --rcfile/--init-file FILE, other long options), then
+// either the -c command string (the first operand after the options) or a script
+// file operand. operand is that file ("" when the shell reads standard input).
+// su takes the command string from -c/--command anywhere among its arguments.
+func shellScript(base string, args []string) (script string, cflag bool, operand string) {
+	text := func(i int) string { t, _, _ := wordInfo(args[i]); return t }
+	if base == "su" {
+		for i := 0; i < len(args); i++ {
+			t := text(i)
+			switch {
+			case t == "-c" || t == "--command":
+				if i+1 < len(args) {
+					return text(i + 1), true, ""
+				}
+			case strings.HasPrefix(t, "--command="):
+				return strings.TrimPrefix(t, "--command="), true, ""
+			case strings.HasPrefix(t, "-c") && len(t) > 2:
+				return t[2:], true, ""
+			}
+		}
+		return "", false, "su"
+	}
+	for i := 0; i < len(args); i++ {
+		t := text(i)
+		switch {
+		case t == "--" || t == "-":
+			if cflag && i+1 < len(args) {
+				return text(i + 1), true, ""
+			}
+			if t == "-" {
+				return "", false, "-"
+			}
+			if i+1 < len(args) {
+				return "", false, text(i + 1)
+			}
+			return "", false, ""
+		case t == "--rcfile" || t == "--init-file":
+			i++
+		case strings.HasPrefix(t, "--"):
+		case len(t) > 1 && (t[0] == '-' || t[0] == '+'):
+			for _, o := range t[1:] {
+				switch o {
+				case 'c':
+					if t[0] == '-' {
+						cflag = true
+					}
+				case 'o', 'O':
+					i++ // the option name
+				}
+			}
+		default:
+			if cflag {
+				return t, true, ""
+			}
+			return "", false, t
+		}
+	}
+	return "", false, ""
+}
+
+// runnerScript extracts the command string a runner hands to sh -c.
+var runnerScript = map[string]func(args []string) (string, bool){
+	"env":    envSplitString,
+	"flock":  func(args []string) (string, bool) { return optionValue(args, "-c", "--command") },
+	"script": func(args []string) (string, bool) { return optionValue(args, "-c", "--command") },
+	"watch":  watchCommand,
+}
+
+// optionValue returns the value of a -c-style option, given separately, joined
+// (-cCMD, --command=CMD) or at the end of a short-option cluster (-qc CMD).
+func optionValue(args []string, short, long string) (string, bool) {
 	for i, a := range args {
 		t, _, _ := wordInfo(a)
-		if !strings.HasPrefix(t, "-") || t == "--" {
-			return "", false
-		}
-		if strings.HasPrefix(t, "--") {
-			continue
-		}
-		if strings.ContainsRune(t[1:], 'c') && i+1 < len(args) {
-			s, _, _ := wordInfo(args[i+1])
-			return s, true
+		switch {
+		case t == short || t == long:
+			if i+1 < len(args) {
+				v, _, _ := wordInfo(args[i+1])
+				return v, true
+			}
+		case strings.HasPrefix(t, long+"="):
+			return strings.TrimPrefix(t, long+"="), true
+		case len(t) > 2 && t[0] == '-' && t[1] != '-':
+			if k := strings.IndexByte(t, short[1]); k > 0 {
+				if k < len(t)-1 {
+					return t[k+1:], true
+				}
+				if i+1 < len(args) {
+					v, _, _ := wordInfo(args[i+1])
+					return v, true
+				}
+			}
 		}
 	}
 	return "", false
 }
 
-// readsStdin reports whether a shell invocation without -c takes its script from
-// standard input: no script-file operand, or an explicit - / -s.
-func readsStdin(args []string) bool {
-	for _, a := range args {
+// envSplitString returns env -S/--split-string's argument followed by the rest of
+// the command line: env splits it into words and runs them.
+func envSplitString(args []string) (string, bool) {
+	for i, a := range args {
 		t, _, _ := wordInfo(a)
-		if t == "-" || t == "-s" {
-			return true
+		var v string
+		switch {
+		case t == "-S" || t == "--split-string":
+			if i+1 >= len(args) {
+				return "", false
+			}
+			v, _, _ = wordInfo(args[i+1])
+			i++
+		case strings.HasPrefix(t, "--split-string="):
+			v = strings.TrimPrefix(t, "--split-string=")
+		case strings.HasPrefix(t, "-S"):
+			v = t[2:]
+		case strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && strings.Contains(t, "S"):
+			k := strings.IndexByte(t, 'S')
+			v = t[k+1:]
+			if v == "" && i+1 < len(args) {
+				v, _, _ = wordInfo(args[i+1])
+				i++
+			}
+		default:
+			continue
 		}
-		if !strings.HasPrefix(t, "-") {
-			return false
+		parts := []string{v}
+		for _, rest := range args[i+1:] {
+			u, _, _ := wordInfo(rest)
+			parts = append(parts, shQuote(u))
 		}
+		return strings.Join(parts, " "), true
 	}
-	return true
+	return "", false
 }
 
-// stdinScript recovers what the previous pipeline stage writes to a shell's stdin.
+// watchCommand returns the command watch runs through sh -c: its operands joined.
+func watchCommand(args []string) (string, bool) {
+	valued := map[string]bool{"-n": true, "--interval": true, "-d": false, "-q": true, "--equexit": true, "--errexit": false}
+	for i := 0; i < len(args); i++ {
+		t, _, _ := wordInfo(args[i])
+		if t == "--" {
+			i++
+		} else if strings.HasPrefix(t, "-") {
+			if strings.Contains(t, "x") && !strings.HasPrefix(t, "--") || t == "--exec" {
+				return "", false // runs the operands directly: rendered as a wrapper
+			}
+			if valued[t] {
+				i++
+			}
+			continue
+		}
+		var parts []string
+		for _, a := range args[i:] {
+			u, _, _ := wordInfo(a)
+			parts = append(parts, u)
+		}
+		return strings.Join(parts, " "), len(parts) > 0
+	}
+	return "", false
+}
+
+// sshRemote returns the command ssh runs on the remote host: the operands after the
+// destination, joined with spaces and parsed there by the remote shell.
+func sshRemote(args []string) (string, bool) {
+	const valued = "BbcDEeFIiJLlmOoPpQRSWw"
+	for i := 0; i < len(args); i++ {
+		t, _, _ := wordInfo(args[i])
+		if t == "--" {
+			i++
+		} else if len(t) > 1 && t[0] == '-' {
+			if last := t[len(t)-1]; len(t) == 2 && strings.IndexByte(valued, last) >= 0 {
+				i++
+			}
+			continue
+		}
+		if i+1 >= len(args) {
+			return "", false
+		}
+		var parts []string
+		for _, a := range args[i+1:] {
+			u, _, _ := wordInfo(a)
+			parts = append(parts, u)
+		}
+		return strings.Join(parts, " "), true
+	}
+	return "", false
+}
+
+// shQuote quotes s as one shell word.
+func shQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// producerOutput derives what echo or printf writes, when every argument is known.
+func producerOutput(prog string, args []string) (string, bool) {
+	var texts []string
+	for _, a := range args {
+		t, _, dyn := wordInfo(a)
+		if dyn && strings.ContainsRune(t, Wild) {
+			return "", false
+		}
+		texts = append(texts, t)
+	}
+	if prog == "echo" {
+		return echoOutput(texts) + "\n", true
+	}
+	if len(texts) == 0 {
+		return "", false
+	}
+	return printfOutput(texts[0], texts[1:])
+}
+
+// stdinScript recovers what the previous pipeline stage writes to a reader's stdin.
 // echo, printf and cat/heredoc producers are decoded; anything else is unknown.
 func stdinScript(prev []string, prevBodies []string) ([]string, error) {
 	if len(prev) == 0 {
@@ -2028,31 +2540,19 @@ func stdinScript(prev []string, prevBodies []string) ([]string, error) {
 	if i := strings.LastIndexByte(prog, '/'); i >= 0 {
 		prog = prog[i+1:]
 	}
-	var texts []string
-	for _, a := range prev[1:] {
-		t, _, _ := wordInfo(a)
-		texts = append(texts, t)
-	}
 	switch prog {
-	case "echo":
-		escapes := false
-		for len(texts) > 0 && len(texts[0]) > 1 && strings.Trim(texts[0], "-neE") == "" && texts[0][0] == '-' {
-			escapes = escapes || strings.ContainsRune(texts[0], 'e')
-			texts = texts[1:]
+	case "echo", "printf":
+		out, ok := producerOutput(prog, prev[1:])
+		if !ok {
+			return prevBodies, incomplete("the output of %s is only known at run time", prog)
 		}
-		s := strings.Join(texts, " ")
-		if escapes {
-			s = decodeEscapes(s)
-		}
-		return append(prevBodies, s), nil
-	case "printf":
-		return append(prevBodies, decodeEscapes(strings.Join(texts, " "))), nil
+		return append(prevBodies, out), nil
 	case "cat":
-		if len(prevBodies) > 0 && len(texts) == 0 {
+		if len(prevBodies) > 0 && len(prev) == 1 {
 			return prevBodies, nil
 		}
 	}
-	return prevBodies, incomplete("shell reads its script from the output of %q", trunc(prog))
+	return prevBodies, incomplete("the input comes from the output of %q", trunc(prog))
 }
 
 // decodeEscapes applies $'...' escape decoding to s (echo -e / printf formats).

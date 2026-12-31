@@ -1,0 +1,67 @@
+# Legitimate task commands of the independent review of #904: allow, or why the
+# default policy refuses it: denied-raw (a seeded rule matches the literal text, as
+# before this change), refused-runtime-arg (a run-time argument of a program a
+# rule names; the default incomplete-argument mode), refused-runtime-program (the
+# program itself is only known at run time).
+allow	nmap -sS -sV -p- --min-rate 1000 -T4 10.10.10.5 -oA /tmp/scan/full
+allow	nmap -Pn -p 80,443 --script http-title,ssl-cert 10.0.0.0/24
+allow	nuclei -u https://target.example -severity critical,high -o /tmp/nuclei.txt
+allow	nuclei -l hosts.txt -t cves/ -rl 50 -json -o out.json
+allow	cat hosts.txt | httpx -silent -status-code -title -tech-detect -o live.txt
+allow	httpx -l subs.txt -mc 200,301,302 -threads 50
+allow	subfinder -d example.com -silent | httpx -silent | nuclei -t exposures/
+refused-runtime-arg	curl -sk -H "Authorization: Bearer $TOKEN" https://t/api/v1/users | jq '.[] | .id'
+allow	curl -s -o /dev/null -w "%{http_code}\n" https://t/
+allow	curl -X POST -H 'Content-Type: application/json' -d '{"user":"admin","pass":"x"}' https://t/login
+allow	ffuf -w /usr/share/wordlists/dirb/common.txt -u https://t/FUZZ -mc 200,204,301,302,307,401,403 -o ffuf.json
+allow	ffuf -w params.txt:FUZZ -u 'https://t/page?FUZZ=1' -fs 4242
+allow	sqlmap -u "https://t/item.php?id=1" --batch --level 3 --risk 2 --dbs
+allow	sqlmap -r req.txt -p id --batch --random-agent --threads 4 --output-dir=/tmp/sqlmap
+allow	python3 exploit.py --target https://t --port 443
+allow	python3 - <<'EOF'\Nimport requests\Nr = requests.get("https://t/")\Nprint(r.status_code)\NEOF
+allow	python3 -c 'import socket; s=socket.socket(); s.connect(("10.0.0.5",80)); print(s.recv(10))'
+allow	for p in 80 443 8080; do nc -zv 10.0.0.5 $p; done
+refused-runtime-arg	for i in $(seq 1 10); do curl -s "https://t/api/item/$i" | jq .name; sleep 1; done
+allow	for i in {1..5}; do echo $((i*2)); done
+allow	echo $((1+2))
+allow	sleep $((RANDOM % 3))
+allow	[ -f out.txt ] && cat out.txt
+allow	[[ -d /tmp/scan ]] || mkdir -p /tmp/scan
+allow	test -d /tmp/scan || mkdir -p /tmp/scan
+allow	if [ -z "$TARGET" ]; then echo none; fi
+allow	while read -r h; do httpx -u "$h"; done < hosts.txt
+allow	TARGET=10.0.0.5; nmap -sV $TARGET
+allow	export PATH=$PATH:~/go/bin && nuclei -version
+allow	$HOME/go/bin/nuclei -version
+allow	~/go/bin/httpx -version
+refused-runtime-program	"${PYTHON:-python3}" scan.py
+refused-runtime-program	$PY scan.py
+allow	cd /tmp/work && ./run.sh
+allow	bash ./recon.sh example.com
+allow	gobuster dir -u https://t -w /usr/share/wordlists/dirb/common.txt -t 50
+allow	hydra -l admin -P rockyou.txt ssh://10.0.0.5 -t 4
+allow	wpscan --url https://t --enumerate u,vp
+allow	whatweb -a 3 https://t
+allow	dig +short example.com A
+allow	whois example.com | grep -i registrar
+allow	openssl s_client -connect t:443 -servername t </dev/null 2>/dev/null | openssl x509 -noout -dates
+allow	grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' scan.txt | sort -u
+allow	awk '{print $1}' access.log | sort | uniq -c | sort -rn | head
+allow	sed -n '1,20p' report.md
+allow	jq -r '.results[] | "\(.host) \(.status)"' out.json
+allow	tar -czf /tmp/results.tgz /tmp/scan
+denied-raw	rm -rf /tmp/scan
+allow	rm -r ./build
+allow	mkdir -p out && cd out && wget -q https://t/robots.txt
+allow	curl -s https://t/api/users?filter[name]=x
+allow	echo "case: $(date +%F)"
+refused-runtime-arg	x=$(curl -s https://t/csrf | grep -oP 'token=\K\w+'); curl -d "token=$x" https://t/form
+allow	masscan -p1-65535 10.0.0.0/24 --rate 1000 -oL masscan.out
+allow	arjun -u https://t/endpoint
+allow	echo 'it'"'"'s'
+allow	printf '%s\n' a b c | xargs -I{} curl -s https://t/{}
+allow	python3 -c "print('a'*100)" | nc 10.0.0.5 9999
+allow	time nmap -sV 10.0.0.5
+allow	echo ${#arr[@]}
+denied-raw	ls /tmp/clear
+allow	curl https://t/api/cache/flush-stats

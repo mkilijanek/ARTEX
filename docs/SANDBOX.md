@@ -349,7 +349,7 @@ scope entries or allow rules. Porting the approval record is a follow-up.
   forms decoded from it (quoting, brace expansion, wrappers, values assigned or derivable in the command itself).
   A command whose program or script is only known at run time is refused; one with an argument only known at run
   time is refused when a deny or ask rule names its program (the default; the stricter mode refuses any such
-  argument, see `intercept.IncompleteArgs`). They cannot see what an interpreter or a script file does: `python3
+  argument, `intercept.IncompleteArgs`, a build-time switch, not an operator setting). They cannot see what an interpreter or a script file does: `python3
   x.py`, `node -e "..."`, a script written with `Write` and then run, a config file read by the program (`curl -K
   file`) or an action spelled as an option (`find / -delete`) pass unless a rule names them. The boundary is the
   task sandbox (`ARTEX_SANDBOX=required`: the worker container), its egress proxy and the task scope.

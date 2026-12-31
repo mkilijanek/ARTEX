@@ -700,32 +700,6 @@ type shellForms struct {
 	err   error    // non-nil: the command could not be fully decoded
 }
 
-// decodeShell extracts the command text of a shell tool call (Bash, shell_open and Monitor:
-// command; shell_send: text) and decodes it. Other tools, and inputs that are not a
-// JSON object with that string field, yield no forms and no error: they are matched
-// on the raw input only, as before.
-func decodeShell(toolName string, input []byte) *shellForms {
-	var field string
-	switch toolName {
-	case "Bash", "shell_open", "Monitor":
-		field = "command"
-	case "shell_send":
-		field = "text"
-	default:
-		return &shellForms{}
-	}
-	var obj map[string]json.RawMessage
-	if json.Unmarshal(input, &obj) != nil {
-		return &shellForms{}
-	}
-	var cmd string
-	if raw, ok := obj[field]; !ok || json.Unmarshal(raw, &cmd) != nil {
-		return &shellForms{}
-	}
-	d := cmdpolicy.Decode(cmd)
-	return &shellForms{forms: d.Forms, wild: d.Wild, err: d.Err}
-}
-
 // namedProgram returns the program of a command with incomplete arguments that r
 // is anchored on, if any.
 func (f *shellForms) namedProgram(r compiledRule) (string, bool) {

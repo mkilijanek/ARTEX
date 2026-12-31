@@ -308,6 +308,10 @@ var typicalTaskCommands = []string{
 	"nuclei -u https://10.0.0.5 -o out.txt",
 	"ffuf -u http://10.0.0.5/FUZZ -w words.txt",
 	"python3 scan.py --target 10.0.0.5",
+	"wget -q $URL/robots.txt",
+	"rm -r ./out/$NAME",
+	"kill $PID",
+	"rm -f ./tmp/$NAME.log",
 }
 
 // Measures how many typical commands each incomplete-argument mode refuses. The
@@ -340,7 +344,7 @@ func TestIncompleteArgPolicyOverBlocking(t *testing.T) {
 		}
 		if mode == FailClosedWhenProgramNamed {
 			for _, c := range refused {
-				if !strings.Contains(c, "curl") {
+				if !strings.Contains(c, "curl") && !strings.Contains(c, "wget") && !strings.Contains(c, "rm ") && !strings.Contains(c, "kill") {
 					t.Errorf("mode 2 refuses %q, whose program no built-in rule names", c)
 				}
 			}
