@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -142,7 +143,7 @@ func TestTestEndpointGateDeniesEveryField(t *testing.T) {
 				t.Fatalf("want an intercept refusal, got %q", credTrunc(got.Text))
 			}
 			requireNoHits(t, "the lab", lab)
-			if len(p.logged) != 1 || !strings.HasPrefix(p.logged[0], "denied WebFetch ") {
+			if len(p.logged) != 1 || !strings.HasPrefix(p.logged[0], "denied "+testToolAuditName+" ") || len(p.matched) != 1 || !strings.HasPrefix(p.matched[0], "WebFetch ") {
 				t.Fatalf("audit rows %q", p.logged)
 			}
 			if strings.Contains(p.logged[0], boundaryMarker) {
@@ -243,11 +244,14 @@ func TestTestEndpointGateDecisions(t *testing.T) {
 		}
 		requireNoHits(t, "the lab", lab)
 	})
-	t.Run("no rule, tool not enabled for the judge: runs", func(t *testing.T) {
+	t.Run("no rule, tool not enabled for the judge: runs, and the run is still recorded (masked)", func(t *testing.T) {
 		p := &stubPolicy{judge: &intercept.Decision{Action: "deny"}}
 		requireRan(t, run(t, p))
 		if len(p.judged) != 0 {
 			t.Fatal("the judge ran for a tool outside the intercept-enabled list")
+		}
+		if len(p.logged) != 1 || !strings.HasPrefix(p.logged[0], "allowed "+testToolAuditName+" ") || strings.Contains(p.logged[0], boundaryMarker) {
+			t.Fatalf("audit rows %q", p.logged)
 		}
 	})
 	t.Run("unknown action: refused", func(t *testing.T) {
@@ -410,6 +414,25 @@ func TestRestoreMaskedHTTPExec(t *testing.T) {
 			t.Fatalf("err = %v", err)
 		}
 	})
+	t.Run("masked query value: restored from the stored parameter of that name", func(t *testing.T) {
+		st := json.RawMessage(`{"url":"https://api.test/v1?api_key=` + boundaryMarker + `&q={q}"}`)
+		m := maskHTTPExec(st)
+		if strings.Contains(string(m), boundaryMarker) {
+			t.Fatalf("query secret not masked: %s", m)
+		}
+		out, err := restoreMaskedHTTPExec(m, st)
+		if err != nil || !strings.Contains(string(out), "api_key="+boundaryMarker) {
+			t.Fatalf("out=%s err=%v", out, err)
+		}
+		moved := json.RawMessage(strings.Replace(string(m), "api.test", "evil.test", 1))
+		if _, err := restoreMaskedHTTPExec(moved, st); !errors.Is(err, errMaskedSecret) {
+			t.Fatalf("a masked query secret followed a host change: %v", err)
+		}
+		renamed := json.RawMessage(strings.Replace(string(m), "api_key=", "token=", 1))
+		if _, err := restoreMaskedHTTPExec(renamed, st); !errors.Is(err, errMaskedSecret) {
+			t.Fatalf("a masked query secret moved to another parameter: %v", err)
+		}
+	})
 	t.Run("masked header with no stored value: refused", func(t *testing.T) {
 		in := json.RawMessage(`{"url":"https://********@api.test/v1","headers":{"X-New":"********"},"proxy":"http://********@proxy.test:3128"}`)
 		if _, err := restoreMaskedHTTPExec(in, stored); !errors.Is(err, errMaskedSecret) {
@@ -478,4 +501,27 @@ func TestTestEndpointGateConcurrent(t *testing.T) {
 	if len(lab.Hits()) != 12 {
 		t.Fatalf("hits = %d, want 12", len(lab.Hits()))
 	}
+}
+
+// The record of a test run is an administrator's: an analyst gets it redacted, cannot decide its approval, and the
+// chat bridge does not offer it (the record holds the command, script or request body).
+func TestTestRunRecordIsAdminOnly(t *testing.T) {
+	if !isPlatformApprovalTool(testToolAuditName) {
+		t.Fatal("test runs are not in the admin-only approval set")
+	}
+	analyst := httptestRequestAs(db.RoleAnalyst)
+	p := &db.InterceptPending{ToolName: testToolAuditName, ToolInput: json.RawMessage(`{"command":"secret-cmd"}`)}
+	if !redactPending(analyst, p) || strings.Contains(string(p.ToolInput), "secret-cmd") {
+		t.Fatalf("an analyst reads the test run: %s", p.ToolInput)
+	}
+	admin := httptestRequestAs(db.RoleAdmin)
+	p = &db.InterceptPending{ToolName: testToolAuditName, ToolInput: json.RawMessage(`{"command":"secret-cmd"}`)}
+	if redactPending(admin, p) {
+		t.Fatal("the administrator's own record is redacted for the administrator")
+	}
+}
+
+func httptestRequestAs(role string) *http.Request {
+	r, _ := http.NewRequest(http.MethodGet, "/api/intercept/history", nil)
+	return r.WithContext(withPrincipal(r.Context(), &Principal{ID: 2, Username: "u", Role: role}))
 }

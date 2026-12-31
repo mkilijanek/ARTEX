@@ -599,8 +599,7 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 		return refuse(codeOriginMismatch, "the rendered url leaves the origin fixed by the tool's url template", 0)
 	}
 
-	tr, proxyStr := s.httpProxyTransport(spec)
-	recording := spec.UseRecordingProxy && s.m.ProxyAddr() != ""
+	tr, proxyStr, recording := s.httpProxyTransport(spec)
 	var guard *agent.TargetGuard
 	switch {
 	case tr == nil && strings.TrimSpace(spec.Proxy) != "" && !recording:
@@ -634,18 +633,23 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 		}
 		tr.DialContext = agent.SandboxScopeDialContext("http tool", sbPolicy, tr.DialContext)
 	}
-	// Direct dials are pinned to the checked IPs per request. Through any proxy only the
-	// proxy address is dialled: the proxy resolves the name itself, so DNS rebinding and
-	// IP-based allow rules are NOT enforced on the proxy leg (residual).
+	// Direct dials are pinned to the checked IPs per request. Through a proxy only the
+	// proxy address is dialled. The tool's own proxy is resolved, checked and pinned like a
+	// destination (NewCheckedProxyTargetGuard, GHSA-269j / GHSA-9v26); the recording and
+	// environment proxies are ARTEX's own. The proxy resolves the TARGET name itself, so on
+	// the leg behind any proxy the target's IP pin and IP-only allow rules are name-only
+	// (residual, see #889).
 	tr.DisableKeepAlives = true
 
 	reqCtx, err := guard.Check(runCtx, target)
 	if err != nil {
 		return refusalResult(err, refuse)
 	}
-	// URL userinfo is a stored credential like a header: net/http sends it as Basic auth (GHSA-92gq).
-	if templated && (len(spec.Headers) > 0 || target.User != nil) && !guard.TaskAllowMatches(reqCtx, target) {
-		return refuse(codeTemplatedOrigin, "a url template with a placeholder in its host may carry operator headers or url credentials only to hosts matched by a task allow rule", 0)
+	// Stored credentials go only to a fixed origin or to a host a task allow rule matches: headers, a stored body,
+	// a secret-named query parameter with a literal value, and url userinfo, which net/http sends as Basic auth
+	// (GHSA-8wjf, GHSA-92gq).
+	if templated && (httpToolCarriesSecrets(spec) || target.User != nil) && !guard.TaskAllowMatches(reqCtx, target) {
+		return refuse(codeTemplatedOrigin, "a url template with a placeholder in its host may carry operator headers, a stored body or url credentials only to hosts matched by a task allow rule", 0)
 	}
 	req, err := http.NewRequestWithContext(reqCtx, method, target.String(), bodyReader)
 	if err != nil {
@@ -866,12 +870,14 @@ func templateOrigin(tmpl string) (pin *url.URL, templated bool) {
 
 // httpProxyTransport builds a Transport for the http tool's proxy config, or nil
 // (direct), plus the proxy URL it uses. use_recording_proxy routes through the
-// recording proxy + trusts its CA.
-func (s *Server) httpProxyTransport(spec httpExec) (*http.Transport, string) {
-	proxyStr := strings.TrimSpace(spec.Proxy)
+// recording proxy + trusts its CA. recording reports that the proxy is ARTEX's recording or global proxy, read
+// once here, and not the tool's own proxy (which the caller must check, GHSA-269j).
+func (s *Server) httpProxyTransport(spec httpExec) (tr *http.Transport, proxyStr string, recording bool) {
+	proxyStr = strings.TrimSpace(spec.Proxy)
 	var caFile string
 	if spec.UseRecordingProxy {
 		if addr := s.m.ProxyAddr(); addr != "" {
+			recording = true
 			// Both the recording proxy's address and the global proxy are full URLs already.
 			proxyStr = addr
 			if !strings.Contains(addr, "://") {
@@ -881,13 +887,13 @@ func (s *Server) httpProxyTransport(spec httpExec) (*http.Transport, string) {
 		}
 	}
 	if proxyStr == "" {
-		return nil, ""
+		return nil, "", recording
 	}
 	pu, err := url.Parse(proxyStr)
 	if err != nil {
-		return nil, ""
+		return nil, "", recording
 	}
-	tr := &http.Transport{Proxy: http.ProxyURL(pu)}
+	tr = &http.Transport{Proxy: http.ProxyURL(pu)}
 	if caFile != "" {
 		if pem, err := os.ReadFile(caFile); err == nil {
 			if pool := recordingProxyRoots(pem); pool != nil {
@@ -895,7 +901,7 @@ func (s *Server) httpProxyTransport(spec httpExec) (*http.Transport, string) {
 			}
 		}
 	}
-	return tr, proxyStr
+	return tr, proxyStr, recording
 }
 
 // systemCertPool is x509.SystemCertPool; tests replace it.
@@ -926,12 +932,27 @@ func identity(s string) string { return s }
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 // renderTemplate replaces {name} placeholders with each param's rendered value.
+// The template is scanned once, left to right: a {name} token whose name is a parameter is replaced, and the
+// inserted value is never scanned again. Replacing one name at a time over the whole string (in map order) let a
+// value that holds another {placeholder} be expanded inside an already quoted value and break the quoting
+// (GHSA-fcx3-hv8m-jq46). A token whose name is not a parameter stays as written.
 func renderTemplate(tmpl string, params map[string]any, quote func(string) string) string {
-	out := tmpl
-	for k, v := range params {
-		out = strings.ReplaceAll(out, "{"+k+"}", quote(valToStr(v)))
+	var b strings.Builder
+	b.Grow(len(tmpl))
+	for i := 0; i < len(tmpl); {
+		if tmpl[i] == '{' {
+			if j := strings.IndexAny(tmpl[i+1:], "{}"); j >= 0 && tmpl[i+1+j] == '}' {
+				if v, ok := params[tmpl[i+1:i+1+j]]; ok {
+					b.WriteString(quote(valToStr(v)))
+					i += j + 2
+					continue
+				}
+			}
+		}
+		b.WriteByte(tmpl[i])
+		i++
 	}
-	return out
+	return b.String()
 }
 
 // valToStr renders a param value: scalars as-is, arrays/objects as compact JSON.

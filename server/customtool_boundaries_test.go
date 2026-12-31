@@ -94,6 +94,58 @@ func TestCustomHTTPTemplatedHostUserinfoIsACredential(t *testing.T) {
 	})
 }
 
+// GHSA-8wjf: a stored body or a secret-named query parameter with a literal value is a stored credential too; a
+// templated host gets it only when a task allow rule matches.
+func TestCustomHTTPTemplatedHostStoredSecrets(t *testing.T) {
+	b := newCredLab(t, "127.0.0.2:0", false)
+	loader := func(_ context.Context, taskID int64) ([]db.AssetInterceptRule, []db.AssetInterceptRule, error) {
+		if taskID == 7 {
+			return nil, []db.AssetInterceptRule{credRule("exact_ip", "127.0.0.2")}, nil
+		}
+		return nil, nil, nil
+	}
+	setCredPolicy(t, loader, "1", nil)
+	params := map[string]any{"host": "127.0.0.2:" + b.port, "q": "v"}
+	secret := []struct {
+		name string
+		spec map[string]any
+	}{
+		{"stored body", map[string]any{"method": "POST", "url": "http://{host}/echo", "body": `{"key":"` + boundaryMarker + `"}`}},
+		{"stored body with a placeholder", map[string]any{"method": "POST", "url": "http://{host}/echo", "body": `k=` + boundaryMarker + `&q={q}`}},
+		{"api_key query literal", map[string]any{"method": "GET", "url": "http://{host}/echo?api_key=" + boundaryMarker}},
+		{"token query literal after another parameter", map[string]any{"method": "GET", "url": "http://{host}/echo?q={q}&Token=" + boundaryMarker}},
+	}
+	for _, c := range secret {
+		t.Run(c.name+": no task allow rule: refused, nothing sent", func(t *testing.T) {
+			b.Reset()
+			requireRefusal(t, callHTTPTool(t, agent.RunInfo{SessionID: "chat-1"}, c.spec, params), credCodeTemplatedOrigin)
+			requireNoHits(t, "the templated host", b)
+		})
+		t.Run(c.name+": matching task allow rule: sent", func(t *testing.T) {
+			b.Reset()
+			requireRan(t, callHTTPTool(t, credRI, c.spec, params))
+			if len(b.Hits()) != 1 {
+				t.Fatalf("hits = %d", len(b.Hits()))
+			}
+		})
+	}
+	t.Run("query values the call supplies are not stored secrets: runs", func(t *testing.T) {
+		b.Reset()
+		requireRan(t, callHTTPTool(t, agent.RunInfo{SessionID: "chat-1"}, httpSpec("http://{host}/echo?token={q}&page=2", nil), params))
+		if len(b.Hits()) != 1 {
+			t.Fatalf("hits = %d", len(b.Hits()))
+		}
+	})
+	t.Run("fixed host with a stored body: sent (legitimate use)", func(t *testing.T) {
+		b.Reset()
+		spec := map[string]any{"method": "POST", "url": "http://127.0.0.2:" + b.port + "/echo", "body": "k=" + boundaryMarker}
+		requireRan(t, callHTTPTool(t, agent.RunInfo{SessionID: "chat-1"}, spec, params))
+		if hits := b.Hits(); len(hits) != 1 || hits[0].Body != "k="+boundaryMarker {
+			t.Fatalf("hits %+v", hits)
+		}
+	})
+}
+
 // ---------- GHSA-269j: the per-tool proxy is a destination of the control-plane policy ----------
 
 // proxyPort is the port of a stand-in proxy.
@@ -236,6 +288,24 @@ func TestCustomToolTestEndpointAppliesInterceptRules(t *testing.T) {
 			requireNoHits(t, "the lab", lab)
 		})
 	}
+	t.Run("every test run is recorded under the admin-only name, without stored credentials", func(t *testing.T) {
+		var before int
+		_ = pg.QueryRow(`SELECT count(*) FROM intercept_pending WHERE tool_name=$1`, testToolAuditName).Scan(&before)
+		lab.Reset()
+		exec := map[string]any{"method": "POST", "url": "http://svc:" + boundaryMarker + "@" + lab.Host() + "/echo", "headers": map[string]string{"X-K": boundaryMarker}, "body": "ok"}
+		requireRan(t, postToolTestOn(t, s, "http", exec, nil))
+		requireRan(t, postToolTestOn(t, s, "command", map[string]any{"command": "true"}, nil))
+		var after int
+		_ = pg.QueryRow(`SELECT count(*) FROM intercept_pending WHERE tool_name=$1`, testToolAuditName).Scan(&after)
+		if after-before != 2 {
+			t.Fatalf("test runs recorded: %d, want 2", after-before)
+		}
+		var leaked int
+		_ = pg.QueryRow(`SELECT count(*) FROM intercept_pending WHERE tool_name=$1 AND tool_input::text LIKE '%' || $2 || '%'`, testToolAuditName, boundaryMarker).Scan(&leaked)
+		if leaked != 0 {
+			t.Fatalf("%d audit row(s) carry a stored credential", leaked)
+		}
+	})
 	t.Run("http: no rule matches: runs (legitimate use)", func(t *testing.T) {
 		lab.Reset()
 		got := postToolTestOn(t, s, "http", map[string]any{"method": "POST", "url": lab.URL() + "/echo", "body": "harmless"}, nil)
@@ -278,7 +348,7 @@ func TestListToolsMasksHTTPToolCredentials(t *testing.T) {
 	_ = pg.DeleteCustomTool(key)
 	exec := map[string]any{
 		"method":  "GET",
-		"url":     "https://svc:" + boundaryMarker + "u@api.vendor.test/v1?q={q}",
+		"url":     "https://svc:" + boundaryMarker + "u@api.vendor.test/v1?q={q}&api_key=" + boundaryMarker + "k",
 		"headers": map[string]string{"Authorization": "Bearer " + boundaryMarker + "h"},
 		"proxy":   "http://pu:" + boundaryMarker + "p@proxy.vendor.test:3128",
 	}

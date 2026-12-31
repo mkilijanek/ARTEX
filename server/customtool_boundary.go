@@ -42,6 +42,69 @@ func splitAuthority(u string) (head, userinfo string, hasUser bool, hostport, ta
 	return head, "", false, auth, tail
 }
 
+// secretQueryKeys are query parameter names whose literal value in a url template is a stored credential.
+var secretQueryKeys = map[string]bool{
+	"password": true, "passwd": true, "passphrase": true, "pwd": true, "secret": true, "token": true,
+	"api_key": true, "apikey": true, "api-key": true, "access_key": true, "private_key": true, "client_secret": true,
+	"access_token": true, "refresh_token": true, "auth": true, "authorization": true, "key": true, "sig": true,
+	"signature": true, "session": true, "sessionid": true, "credential": true, "credentials": true,
+}
+
+// splitQuery returns the text up to and including '?', the query, and the fragment (with '#').
+func splitQuery(u string) (prefix, query, frag string, ok bool) {
+	i := strings.IndexByte(u, '?')
+	if i < 0 {
+		return u, "", "", false
+	}
+	prefix, rest := u[:i+1], u[i+1:]
+	if j := strings.IndexByte(rest, '#'); j >= 0 {
+		return prefix, rest[:j], rest[j:], true
+	}
+	return prefix, rest, "", true
+}
+
+// isPurePlaceholder reports whether v is exactly one {name} token (a value the call supplies, not a stored one).
+func isPurePlaceholder(v string) bool {
+	loc := placeholderRe.FindStringIndex(v)
+	return loc != nil && loc[0] == 0 && loc[1] == len(v)
+}
+
+// mapSecretQuery calls f for every secret-named parameter with a literal value and rebuilds the url from what f
+// returns.
+func mapSecretQuery(u string, f func(key, value string) (string, error)) (string, error) {
+	prefix, query, frag, ok := splitQuery(u)
+	if !ok || query == "" {
+		return u, nil
+	}
+	parts := strings.Split(query, "&")
+	for i, part := range parts {
+		k, v, found := strings.Cut(part, "=")
+		if !found || v == "" || isPurePlaceholder(v) || !secretQueryKeys[strings.ToLower(strings.TrimSpace(k))] {
+			continue
+		}
+		nv, err := f(k, v)
+		if err != nil {
+			return "", err
+		}
+		parts[i] = k + "=" + nv
+	}
+	return prefix + strings.Join(parts, "&") + frag, nil
+}
+
+func maskURLQuery(u string) string {
+	out, _ := mapSecretQuery(u, func(string, string) (string, error) { return maskedSecret, nil })
+	return out
+}
+
+// httpToolCarriesSecrets reports whether a tool stores a credential besides url userinfo: a header, a body, or a
+// secret-named query parameter with a literal value (GHSA-8wjf).
+func httpToolCarriesSecrets(spec httpExec) bool {
+	if len(spec.Headers) > 0 || strings.TrimSpace(spec.Body) != "" {
+		return true
+	}
+	return maskURLQuery(spec.URL) != spec.URL
+}
+
 func maskURLUserinfo(u string) string {
 	head, _, has, hostport, tail := splitAuthority(u)
 	if !has {
@@ -68,8 +131,8 @@ func foldKeys(m map[string]json.RawMessage, name string) []string {
 	return out
 }
 
-// maskHTTPExec returns an http exec spec with every header value and the userinfo of url and proxy replaced by
-// maskedSecret. Other fields are kept as they are. A spec that does not decode is returned unchanged only when it
+// maskHTTPExec returns an http exec spec with every header value, the userinfo of url and proxy and the literal
+// value of every secret-named query parameter replaced by maskedSecret. Other fields are kept as they are. A spec that does not decode is returned unchanged only when it
 // is not an object; an object that does not decode field by field is reduced to {} rather than shown raw.
 func maskHTTPExec(raw json.RawMessage) json.RawMessage {
 	var m map[string]json.RawMessage
@@ -82,7 +145,7 @@ func maskHTTPExec(raw json.RawMessage) json.RawMessage {
 			delete(m, k)
 			continue
 		}
-		m[k], _ = json.Marshal(maskURLUserinfo(v))
+		m[k], _ = json.Marshal(maskURLQuery(maskURLUserinfo(v)))
 	}
 	for _, k := range foldKeys(m, "headers") {
 		var h map[string]any
@@ -115,6 +178,11 @@ func hasMaskedHTTPSecret(raw json.RawMessage) bool {
 	}
 	for _, u := range []string{spec.URL, spec.Proxy} {
 		if _, ui, has, _, _ := splitAuthority(u); has && ui == maskedSecret {
+			return true
+		}
+		masked := false
+		_, _ = mapSecretQuery(u, func(_, v string) (string, error) { masked = masked || v == maskedSecret; return v, nil })
+		if masked {
 			return true
 		}
 	}
@@ -155,6 +223,21 @@ func restoreMaskedHTTPExec(incoming, stored json.RawMessage) (json.RawMessage, e
 	}
 	var err error
 	if in.URL, err = restoreUser(in.URL, st.URL); err != nil {
+		return nil, err
+	}
+	// A masked query value comes back from the stored url's parameter of the same name.
+	_, stQuery, _, _ := splitQuery(st.URL)
+	if in.URL, err = mapSecretQuery(in.URL, func(k, v string) (string, error) {
+		if v != maskedSecret {
+			return v, nil
+		}
+		for _, part := range strings.Split(stQuery, "&") {
+			if sk, sv, ok := strings.Cut(part, "="); ok && sk == k && sv != maskedSecret {
+				return sv, nil
+			}
+		}
+		return "", errMaskedSecret
+	}); err != nil {
 		return nil, err
 	}
 	if in.Proxy, err = restoreUser(in.Proxy, st.Proxy); err != nil {
@@ -247,7 +330,7 @@ func testToolCall(kind string, execRaw json.RawMessage, params map[string]any) (
 		}
 		p := placeholderSafeParams(params)
 		call := map[string]any{"method": method, "url": renderTemplate(spec.URL, p, identity)}
-		masked := map[string]any{"method": method, "url": maskURLUserinfo(renderTemplate(spec.URL, p, identity))}
+		masked := map[string]any{"method": method, "url": maskURLQuery(maskURLUserinfo(renderTemplate(spec.URL, p, identity)))}
 		if len(spec.Headers) > 0 {
 			h, mh := map[string]string{}, map[string]string{}
 			for k, v := range spec.Headers {
@@ -271,6 +354,12 @@ func testToolCall(kind string, execRaw json.RawMessage, params map[string]any) (
 	return "", nil, nil
 }
 
+// testToolAuditName is the tool name a test run is recorded and approved under. The rules match under the built-in
+// equivalent (Bash, WebFetch), so the seeded rules apply; the record goes under this name, which is in
+// platformApprovalTools: an analyst reads it redacted, cannot decide its approval, and the chat bridge does not
+// offer it.
+const testToolAuditName = "custom_tool_test"
+
 // testRefusal frames an intercept refusal like the agent path does (guard.systemBlockMessage).
 func testRefusal(reason string) string {
 	return "[ARTEX platform control, not target defense] This test run was refused by the platform's intercept rules. " +
@@ -282,8 +371,9 @@ var errTestPolicyUnavailable = errors.New("the intercept rules are unavailable; 
 
 // gateTestTool evaluates the intercept rules on what the test endpoint is about to run, before anything starts.
 // It returns a refusal text ("" = run) or errTestPolicyUnavailable. Like a worker's call: a rule decides first, the
-// AI judge (when enabled for the tool) decides an unmatched call, deny and allow are logged, ask waits for a human
-// approval (conversation 0: it shows on the approvals page) and is refused without one.
+// AI judge (when enabled for the tool) decides an unmatched call, ask waits for an administrator's approval
+// (conversation 0: it shows on the approvals page) and is refused without one. Every outcome is recorded under
+// testToolAuditName with the masked input.
 func (s *Server) gateTestTool(ctx context.Context, kind string, execRaw json.RawMessage, params map[string]any) (string, error) {
 	tool, match, audit := testToolCall(kind, execRaw, params)
 	if tool == "" {
@@ -297,30 +387,33 @@ func (s *Server) gateTestTool(ctx context.Context, kind string, execRaw json.Raw
 		log.Printf("[customtool] test refused: intercept rules unavailable")
 		return "", errTestPolicyUnavailable
 	}
-	ctx = intercept.WithCall(ctx, tool, audit)
+	ctx = intercept.WithCall(ctx, testToolAuditName, audit)
 	dec, matched := pol.Match(tool, match)
 	if !matched && pol.IsToolEnabled(tool) {
 		dec, matched = pol.Judge(ctx, tool, audit)
 	}
+	convID := intercept.ConvIDFromContext(ctx)
 	if !matched {
+		// Every test run leaves an audit row, as the agent path's calls do in the tool history (GHSA-m27c).
+		pol.Log(ctx, convID, intercept.Decision{Action: "allow", Message: "test run: no intercept rule matched (" + tool + ")"}, testToolAuditName, audit, "allowed")
 		return "", nil
 	}
-	convID := intercept.ConvIDFromContext(ctx)
 	switch dec.Action {
 	case "allow":
-		pol.Log(ctx, convID, dec, tool, audit, "allowed")
+		pol.Log(ctx, convID, dec, testToolAuditName, audit, "allowed")
 		return "", nil
 	case "deny":
-		pol.Log(ctx, convID, dec, tool, audit, "denied")
+		pol.Log(ctx, convID, dec, testToolAuditName, audit, "denied")
 		return testRefusal(dec.Message), nil
 	case "ask":
 		if ctx.Err() != nil {
 			return testRefusal("request cancelled"), nil
 		}
-		if !pol.HandleAsk(ctx, convID, dec, tool, audit) {
+		if !pol.HandleAsk(ctx, convID, dec, testToolAuditName, audit) {
 			return testRefusal("manual approval not granted (user rejected or approval timed out)"), nil
 		}
 		return "", nil
 	}
+	pol.Log(ctx, convID, dec, testToolAuditName, audit, "denied")
 	return testRefusal("unknown intercept decision"), nil
 }
