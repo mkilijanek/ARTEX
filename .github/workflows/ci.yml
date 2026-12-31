@@ -206,6 +206,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      - name: Supply-chain pins (GHSA-h7g8-472j-7hxr)
+        # Reads the tree only: base images by digest, npm lockfile integrity, no "@latest" in skills, Dependabot cooldown.
+        run: python3 -m unittest -v scripts/check_supply_pins_test.py && python3 scripts/check-supply-pins.py
       # shellcheck is preinstalled on the ubuntu runners. -S warning: the scripts
       # currently have only info-level notes (intentional A && B || C chains in
       # update.sh, an unquoted glob in backup.sh's prune), so fail on warnings.
