@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mkilijanek/artex/ipembed"
 )
 
 // Metadata and reserved private prefixes denied by default unless explicitly
@@ -133,16 +135,49 @@ type EgressPolicy struct {
 	Resolver func(ctx context.Context, host string) ([]netip.Addr, error)
 	Dialer   func(ctx context.Context, network, addr string) (net.Conn, error)
 	Logger   *EgressLogger
+
+	// ExactDomains admit only the name itself (entries given as ExactDomainEntry);
+	// Domains are suffixes that also admit every subdomain.
+	ExactDomains []string
 }
 
-// NewEgressPolicy parses comma-separated domain suffixes and IP/CIDR entries.
+// ExactDomainPrefix marks a scope domain entry that admits only the name itself,
+// not its subdomains (an exact_domain allow rule). It travels inside the domain
+// list (ARTEX_SCOPE_DOMAINS, the container scope fingerprint), so an exact and a
+// suffix entry for one name differ everywhere. An egress proxy that predates it
+// reads "=host" as a suffix no real host name matches: it denies (fails closed).
+const ExactDomainPrefix = "="
+
+// ExactDomainEntry returns the scope domain entry admitting only host, or "" for
+// an empty host.
+func ExactDomainEntry(host string) string {
+	h := normalizeExactDomain(host)
+	if h == "" {
+		return ""
+	}
+	return ExactDomainPrefix + h
+}
+
+func normalizeExactDomain(host string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+}
+
+// NewEgressPolicy parses comma-separated domain suffixes, exact domains
+// (ExactDomainEntry) and IP/CIDR entries.
 func NewEgressPolicy(taskID string, domains, cidrs []string, logger *EgressLogger) (*EgressPolicy, error) {
 	p := &EgressPolicy{
 		TaskID: taskID,
 		Logger: logger,
 	}
 	for _, d := range domains {
-		d = strings.ToLower(strings.TrimSpace(d))
+		d = strings.TrimSpace(d)
+		if rest, ok := strings.CutPrefix(d, ExactDomainPrefix); ok {
+			if h := normalizeExactDomain(rest); h != "" {
+				p.ExactDomains = append(p.ExactDomains, h)
+			}
+			continue
+		}
+		d = strings.ToLower(d)
 		d = strings.TrimPrefix(d, "*.")
 		d = strings.TrimPrefix(d, ".")
 		d = strings.TrimSuffix(d, ".")
@@ -190,6 +225,11 @@ func (p *EgressPolicy) domainAllowed(host string) bool {
 	if h == "" {
 		return false
 	}
+	for _, exact := range p.ExactDomains {
+		if h == exact {
+			return true
+		}
+	}
 	for _, suffix := range p.Domains {
 		if h == suffix || strings.HasSuffix(h, "."+suffix) {
 			return true
@@ -198,8 +238,24 @@ func (p *EgressPolicy) domainAllowed(host string) bool {
 	return false
 }
 
+// ipInScopeCIDR reports whether addr is in the scope CIDRs. An IPv6 address in scope
+// that embeds a default-denied IPv4 address (NAT64, 6to4, Teredo, ISATAP, ::a.b.c.d)
+// is in scope only if that IPv4 address is too: scoping 64:ff9b::/96 to reach public
+// IPv4 through NAT64 must not open loopback or metadata through it (GHSA-73vq).
 func (p *EgressPolicy) ipInScopeCIDR(addr netip.Addr) bool {
 	addr = addr.Unmap()
+	if !p.cidrsContain(addr) {
+		return false
+	}
+	for _, f := range ipembed.Forms(addr)[1:] {
+		if isDefaultDeniedAddr(f) && !p.cidrsContain(f) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *EgressPolicy) cidrsContain(addr netip.Addr) bool {
 	for _, pfx := range p.CIDRs {
 		if pfx.Contains(addr) {
 			return true
