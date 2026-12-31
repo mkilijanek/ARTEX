@@ -4441,7 +4441,7 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 			taskDir := filepath.Join(s.m.dir, "tasks", t.ID)
 			agentMsg := composeAgentMessage(agentMessage, turn.Attachments, taskDir)
 			s.engine.BeginLLMCall(t.ID)
-			out, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, emit, t.Notify, resume,
+			out, err := ma.Chat(taskSessionCtx(ctx, t, "mainagent", emit), maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, emit, t.Notify, resume,
 				func(texts []string) { t.NotifyGoalFrom(db.OriginMainAgent, texts) },
 				func(texts []string) { t.NotifyHintFrom(db.OriginMainAgent, texts) })
 			s.engine.EndLLMCall(t.ID)

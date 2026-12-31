@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/mkilijanek/Norma/llm"
+	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/guard"
 	"github.com/mkilijanek/artex/intercept"
@@ -618,4 +619,25 @@ func webApproverRef(r *http.Request) string {
 		return intercept.WebApproverRef(p.ID)
 	}
 	return ""
+}
+
+// taskSessionCtx gives a planner, goal-decomposition or main-agent session of task t the task's intercept guard: the
+// same guard.Guard its workers use (the task's rules, the judge and the approval flow), with the task and agent name
+// an approval request is filed under and the activity stream its inline card goes to (#842). Before, these sessions
+// ran their Bash, shell and MCP tools with no intercept rule at all.
+func taskSessionCtx(ctx context.Context, t *Task, agentName string, emit func(db.Activity)) context.Context {
+	if t == nil || t.Guard == nil {
+		return ctx
+	}
+	var cardEmit func(db.Activity)
+	if emit != nil {
+		cardEmit = func(a db.Activity) {
+			if a.Worker == "" {
+				a.Worker = agentName
+			}
+			emit(a)
+		}
+	}
+	ctx = intercept.WithTaskContext(ctx, t.ID, agentName, cardEmit)
+	return agent.WithSessionGuard(ctx, t.Guard.Hooks())
 }
