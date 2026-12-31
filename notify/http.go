@@ -49,11 +49,15 @@ func allowLocalTargets() bool {
 	return v == "1" || strings.EqualFold(v, "true")
 }
 
-// metadataPrefixes are cloud metadata / platform service addresses that are not
-// covered by the loopback / link-local checks below (GHSA-3v2q): Alibaba Cloud
-// metadata, Azure wireserver, AWS IPv6 IMDS and GCP IPv6 metadata. They are refused
-// like loopback; the surrounding intranet ranges (100.64.0.0/10, ULA) stay allowed.
+// metadataPrefixes are cloud metadata / platform service addresses (GHSA-3v2q): the
+// link-local IMDS and ECS credential endpoints, Alibaba Cloud metadata, Azure
+// wireserver, AWS IPv6 IMDS and GCP IPv6 metadata. They are refused in every spelling
+// even with the ARTEX_NOTIFY_ALLOW_LOCAL escape hatch, which exists for local relays,
+// not for credential services; the surrounding intranet ranges (100.64.0.0/10, ULA)
+// stay allowed.
 var metadataPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("169.254.169.254/32"),
+	netip.MustParsePrefix("169.254.170.2/32"),
 	netip.MustParsePrefix("100.100.100.200/32"),
 	netip.MustParsePrefix("168.63.129.16/32"),
 	netip.MustParsePrefix("fd00:ec2::254/128"),
@@ -83,6 +87,18 @@ func isBlockedDialIP(ip net.IP) bool {
 			a.IsInterfaceLocalMulticast() || a.IsUnspecified() || a.IsMulticast() {
 			return true
 		}
+	}
+	return isMetadataIP(ip)
+}
+
+// isMetadataIP reports whether ip, or an IPv4 address embedded in it, is a cloud
+// metadata service (metadataPrefixes). An unparsable address counts as one.
+func isMetadataIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	for _, a := range ipembed.Forms(addr) {
 		for _, p := range metadataPrefixes {
 			if p.Contains(a) {
 				return true
@@ -102,9 +118,6 @@ func isBlockedDialIP(ip net.IP) bool {
 // (cross-host redirects are already refused, but a same-host redirect can still
 // point the path elsewhere).
 func blockInternalDial(_, address string, _ syscall.RawConn) error {
-	if allowLocalTargets() {
-		return nil
-	}
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
 		return err
@@ -112,6 +125,12 @@ func blockInternalDial(_, address string, _ syscall.RawConn) error {
 	ip := net.ParseIP(host)
 	if ip == nil {
 		return fmt.Errorf("cannot parse target address %q", host)
+	}
+	if isMetadataIP(ip) {
+		return fmt.Errorf("refusing to deliver to cloud metadata address %s", ip)
+	}
+	if allowLocalTargets() {
+		return nil
 	}
 	if isBlockedDialIP(ip) {
 		return fmt.Errorf("refusing to deliver to loopback/link-local/metadata address %s (if you really need to deliver to a local service, set %s=1)", ip, AllowLocalTargetsEnv)

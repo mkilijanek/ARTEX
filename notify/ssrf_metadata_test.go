@@ -3,6 +3,7 @@ package notify
 import (
 	"net"
 	"net/netip"
+	"net/url"
 	"testing"
 )
 
@@ -136,4 +137,49 @@ func TestNotifyLocalUseNAT64FailsClosed(t *testing.T) {
 	if s := "64:ff9b:1:cb00:71:a00:cb00:710a"; isBlockedDialIP(net.ParseIP(s)) {
 		t.Fatalf("%s is refused", s)
 	}
+}
+
+// The ARTEX_NOTIFY_ALLOW_LOCAL escape hatch exists for a local relay (postfix on
+// 127.0.0.1:25); it must never open a cloud metadata service, in any spelling.
+func TestNotifyEscapeHatchNeverOpensMetadata(t *testing.T) {
+	t.Setenv(AllowLocalTargetsEnv, "1")
+	for _, v4 := range []string{"169.254.169.254", "169.254.170.2", "100.100.100.200", "168.63.129.16"} {
+		for form, s := range embedV4(v4) {
+			if _, err := url.Parse("http://" + bracket(s) + "/"); err != nil {
+				t.Fatalf("fixture %s does not parse: %v", s, err)
+			}
+			host := bracket(s)
+			t.Run(v4+"/"+form+"/"+s, func(t *testing.T) {
+				if err := blockInternalDial("tcp", net.JoinHostPort(s, "80"), nil); err == nil {
+					t.Fatalf("dial guard admitted %s with the escape hatch on", s)
+				}
+				if err := validateHTTPURL("http://" + host + "/latest/meta-data/"); err == nil {
+					t.Fatalf("configuration check admitted %s with the escape hatch on", s)
+				}
+			})
+		}
+	}
+	for _, s := range []string{"fd00:ec2::254", "fd20:ce::254", "64:ff9b:1:a9fe:a9:fe00::"} {
+		t.Run(s, func(t *testing.T) {
+			if err := blockInternalDial("tcp", net.JoinHostPort(s, "80"), nil); err == nil {
+				t.Fatalf("dial guard admitted %s with the escape hatch on", s)
+			}
+			if err := validateHTTPURL("http://[" + s + "]/"); err == nil {
+				t.Fatalf("configuration check admitted %s with the escape hatch on", s)
+			}
+		})
+	}
+	// The hatch still opens what it is for: loopback relays and other link-local hosts.
+	for _, s := range []string{"127.0.0.1", "::1", "169.254.1.1", "64:ff9b::7f00:1"} {
+		if err := blockInternalDial("tcp", net.JoinHostPort(s, "25"), nil); err != nil {
+			t.Fatalf("escape hatch did not open %s: %v", s, err)
+		}
+	}
+}
+
+func bracket(s string) string {
+	if netip.MustParseAddr(s).Is6() {
+		return "[" + s + "]"
+	}
+	return s
 }
