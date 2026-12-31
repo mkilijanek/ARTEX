@@ -431,18 +431,14 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 		if err != nil {
 			log.Printf("[traffic] disabled: %v", err)
 		} else {
-			err = tr.RecoverHostDeleteStages(func(_ int64, taskID int64) (bool, error) {
-				if taskID <= 0 {
-					return false, errors.New("archived traffic staging log is missing the task ID")
-				}
-				task, taskErr := pg.GetTask(taskID)
-				if taskErr != nil {
-					return false, taskErr
-				}
-				// Archived/permanently deleted tasks are hidden from GetTask. A
-				// restored task is visible and needs the staged traffic put back.
-				return task == nil, nil
+			err = tr.RecoverHostDeleteStages(func(archiveID, taskID int64) (bool, error) {
+				return trafficArchiveCommitted(pg, archiveID, taskID)
 			})
+			if traffic.OnlyRejectedStages(err) {
+				// Refused journals are left in place with their files; nothing was replayed from them.
+				log.Printf("[traffic] start-up recovery refused delete-staging journals: %v", err)
+				err = nil
+			}
 			if err != nil {
 				_ = tr.Close()
 				_ = pg.Close()
@@ -2100,4 +2096,36 @@ func (t *Task) drainTriggers() []agent.TriggerEvent {
 	ev := t.pendingTriggers
 	t.pendingTriggers = nil
 	return ev
+}
+
+// trafficArchiveLookup is the part of the database that trafficArchiveCommitted reads.
+type trafficArchiveLookup interface {
+	GetTaskArchive(id int64) (*pgdb.TaskArchive, error)
+	GetTask(id int64) (*pgdb.Task, error)
+}
+
+// trafficArchiveCommitted decides whether an interrupted traffic delete of a task archive is completed (the hosts'
+// rows deleted) or rolled back. The journal is a file on disk, so it is completed only when the database confirms it:
+// the archive exists, belongs to that task and was compacted (archived_at set), and the task is hidden. Anything
+// else rolls back, which keeps the traffic.
+func trafficArchiveCommitted(pg trafficArchiveLookup, archiveID, taskID int64) (bool, error) {
+	if archiveID <= 0 || taskID <= 0 {
+		log.Printf("[traffic] delete-staging journal without archive %d or task %d: rolled back", archiveID, taskID)
+		return false, nil
+	}
+	archive, err := pg.GetTaskArchive(archiveID)
+	if err != nil {
+		return false, err
+	}
+	if archive == nil || archive.TaskID != taskID || archive.ArchivedAt == nil {
+		log.Printf("[traffic] delete-staging journal names archive %d of task %d, which the database does not confirm: rolled back", archiveID, taskID)
+		return false, nil
+	}
+	task, err := pg.GetTask(taskID)
+	if err != nil {
+		return false, err
+	}
+	// Archived/permanently deleted tasks are hidden from GetTask. A
+	// restored task is visible and needs the staged traffic put back.
+	return task == nil, nil
 }

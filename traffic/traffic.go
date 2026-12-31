@@ -822,6 +822,10 @@ var storeDirs = []string{"_index", "_blobs", "_ca", "_delete_staging"}
 
 // isStoreDirName reports whether name is one of the store's own directories,
 // ignoring case because the filesystem may.
+// IsStoreDirName reports whether name (in any letter case) is one of the store's own directories under the traffic
+// directory (_index, _blobs, _ca, _delete_staging): server state, never a host tree.
+func IsStoreDirName(name string) bool { return isStoreDirName(name) }
+
 func isStoreDirName(name string) bool {
 	for _, reserved := range storeDirs {
 		if strings.EqualFold(name, reserved) {
@@ -1764,18 +1768,18 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 		}
 		var journal hostDeleteStageJournal
 		if err := json.Unmarshal(raw, &journal); err != nil {
-			errs = append(errs, fmt.Errorf("read traffic staging journal %s: %w", stageDir, err))
+			errs = append(errs, rejectStage(stageDir, fmt.Errorf("read traffic staging journal %s: %w", stageDir, err)))
 			continue
 		}
 		if journal.Version != 1 {
-			errs = append(errs, fmt.Errorf("traffic staging journal %s has unsupported version %d", stageDir, journal.Version))
+			errs = append(errs, rejectStage(stageDir, fmt.Errorf("traffic staging journal %s has unsupported version %d", stageDir, journal.Version)))
 			continue
 		}
 		moves := make([]stagedTrafficPath, 0, len(journal.Moves))
 		for _, move := range journal.Moves {
 			if !isDirectChild(root, move.Source) || !isDirectChild(stageDir, move.Staged) ||
 				isStoreDirName(filepath.Base(move.Source)) || isStoreDirName(filepath.Base(move.Staged)) {
-				errs = append(errs, fmt.Errorf("traffic staging journal contains an out-of-bounds path: %s", stageDir))
+				errs = append(errs, rejectStage(stageDir, fmt.Errorf("traffic staging journal contains an out-of-bounds path: %s", stageDir)))
 				moves = nil
 				break
 			}
@@ -2421,4 +2425,38 @@ func clip(s string, max int) string {
 		return s
 	}
 	return s[:max] + fmt.Sprintf("\n... [truncated, %d bytes total; full content in the traffic file tree] ...", len(s))
+}
+
+// RejectedStageError is a delete-staging journal that recovery refused: it could not be read, has an unknown version
+// or names a path outside the store. Nothing of it was replayed and the stage is left exactly as it is (journal and
+// files) for the operator; every later start refuses it the same way. The server does not need to stop for it.
+type RejectedStageError struct {
+	Stage string
+	Err   error
+}
+
+func (e *RejectedStageError) Error() string { return e.Err.Error() }
+func (e *RejectedStageError) Unwrap() error { return e.Err }
+
+func rejectStage(stageDir string, cause error) error {
+	log.Printf("[traffic] delete-staging journal refused, stage %s left in place for the operator: %v", stageDir, cause)
+	return &RejectedStageError{Stage: stageDir, Err: cause}
+}
+
+// OnlyRejectedStages reports whether err consists only of refused journals (RejectedStageError), which were left in place
+// and do not need to stop the server. Any other error, or a nil one, gives false.
+func OnlyRejectedStages(err error) bool {
+	if err == nil {
+		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, e := range joined.Unwrap() {
+			if !OnlyRejectedStages(e) {
+				return false
+			}
+		}
+		return len(joined.Unwrap()) > 0
+	}
+	rejected, ok := err.(*RejectedStageError)
+	return ok && rejected != nil
 }
