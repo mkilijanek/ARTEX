@@ -786,7 +786,9 @@ func braceExpand(w word, n int) ([]word, error) {
 				alts = append(alts, w[prev:c])
 				prev = c + 1
 			}
-		} else if seq, ok := sequence(w[i+1 : end]); ok {
+		} else if seq, ok, err := sequence(w[i+1 : end]); err != nil {
+			return []word{w}, err
+		} else if ok {
 			alts = seq
 		} else {
 			continue // {x} or {} stays literal; look for a later brace
@@ -811,67 +813,111 @@ func braceExpand(w word, n int) ([]word, error) {
 	return []word{w}, nil
 }
 
-// sequence expands the body of {a..b[..step]} for integers or single letters.
-func sequence(body word) ([]word, bool) {
+// seqBound bounds the integers of a {a..b..step} sequence. Bash accepts larger ones,
+// so a sequence outside it is reported as not decodable (fail closed) instead of
+// being taken for literal text.
+const seqBound = 1 << 30
+
+// sequence expands the body of {a..b[..step]} for integers or single ASCII letters.
+// ok is false when the body is not a sequence (it stays literal text); err is set
+// when it is a numeric sequence whose values cannot be decoded safely.
+func sequence(body word) (out []word, ok bool, err error) {
 	if anyQuoted(body) {
-		return nil, false
+		return nil, false, nil
 	}
 	parts := strings.Split(plain(body), "..")
 	if len(parts) != 2 && len(parts) != 3 {
-		return nil, false
+		return nil, false, nil
 	}
-	step := 1
+	isInt := func(s string) bool {
+		s = strings.TrimPrefix(strings.TrimPrefix(s, "-"), "+")
+		if s == "" {
+			return false
+		}
+		for _, c := range s {
+			if c < '0' || c > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	num := func(s string) (int64, error) {
+		v, err := strconv.ParseInt(s, 10, 32)
+		if err != nil || v < -seqBound || v > seqBound {
+			return 0, incomplete("brace sequence value %q out of range", trunc(s))
+		}
+		return v, nil
+	}
+	var step int64 = 1
 	if len(parts) == 3 {
-		s, err := strconv.Atoi(parts[2])
+		if !isInt(parts[2]) {
+			return nil, false, nil
+		}
+		v, err := num(parts[2])
 		if err != nil {
-			return nil, false
+			return nil, true, err
 		}
-		if s < 0 {
-			s = -s
+		if v < 0 {
+			v = -v
 		}
-		if s == 0 {
-			s = 1
+		if v != 0 {
+			step = v
 		}
-		step = s
 	}
-	var lo, hi int
-	letters := false
-	if a, err := strconv.Atoi(parts[0]); err == nil {
-		b, err := strconv.Atoi(parts[1])
-		if err != nil {
-			return nil, false
+	if len(parts[0]) == 1 && len(parts[1]) == 1 && !isInt(parts[0]) && !isInt(parts[1]) {
+		a, z := parts[0][0], parts[1][0]
+		if a >= utf8.RuneSelf || z >= utf8.RuneSelf {
+			return nil, false, nil
 		}
-		lo, hi = a, b
-	} else if utf8.RuneCountInString(parts[0]) == 1 && utf8.RuneCountInString(parts[1]) == 1 {
-		a, _ := utf8.DecodeRuneInString(parts[0])
-		b, _ := utf8.DecodeRuneInString(parts[1])
-		if a > 127 || b > 127 {
-			return nil, false
+		for k := 0; k < maxSeqItems; k++ {
+			d := k * int(step)
+			if d > 127 {
+				break
+			}
+			var c int
+			if a <= z {
+				c = int(a) + d
+				if c > int(z) {
+					break
+				}
+			} else {
+				c = int(a) - d
+				if c < int(z) {
+					break
+				}
+			}
+			out = append(out, word{{r: rune(c)}})
 		}
-		lo, hi, letters = int(a), int(b), true
-	} else {
-		return nil, false
+		return out, true, nil
 	}
-	dir := 1
+	var lo, hi int64
+	switch {
+	case isInt(parts[0]) && isInt(parts[1]):
+		if lo, err = num(parts[0]); err != nil {
+			return nil, true, err
+		}
+		if hi, err = num(parts[1]); err != nil {
+			return nil, true, err
+		}
+	default:
+		return nil, false, nil
+	}
+	dir := int64(1)
 	if hi < lo {
 		dir = -1
 	}
-	var out []word
+	// |lo|, |hi|, step <= 2^30, so v stays far inside int64.
 	for v := lo; (dir > 0 && v <= hi) || (dir < 0 && v >= hi); v += dir * step {
 		if len(out) >= maxSeqItems {
 			break
 		}
-		s := strconv.Itoa(v)
-		if letters {
-			s = string(rune(v))
-		}
 		var w word
-		for _, r := range s {
+		for _, r := range strconv.FormatInt(v, 10) {
 			w = append(w, ch{r: r})
 		}
 		out = append(out, w)
 	}
-	return out, true
+	return out, true, nil
 }
 
 func splitFields(w word) []word {

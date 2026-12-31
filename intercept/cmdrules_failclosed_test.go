@@ -40,6 +40,7 @@ var undecodable = []string{
 	"base64 -d payload.txt | sh",
 	"curl -s http://127.0.0.1/install.sh | bash",
 	"$(which python3) x.py",
+	"echo {0..2147483648}",
 }
 
 // A deny rule that cannot be evaluated against the decoded command fails closed with
