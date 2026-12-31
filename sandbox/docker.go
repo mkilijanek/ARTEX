@@ -754,7 +754,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, tc *taskContainers, stop
 		// A network from before host isolation (GHSA-885h-fmj2-4vq5): replace it, never reuse it.
 		log.Printf("[runner] task %s: %v; replacing the network, its worker and its egress proxy", taskID, err)
 		if rerr := b.replaceUnisolatedTaskNetwork(ctx, tc, netName); rerr != nil {
-			return nil, fmt.Errorf("task %s: network %s lacks host isolation and cannot be replaced (remove the task's containers and the network, then retry): %w", taskID, netName, rerr)
+			return nil, fmt.Errorf("task %s: network %s lacks host isolation and cannot be replaced (remove the containers artex-worker-%s and artex-egress-%s, anything else attached to it, and the network %s, then retry): %w", taskID, netName, taskID, taskID, netName, rerr)
 		}
 		err = b.ensureNetwork(ctx, netName, true, taskID)
 	}
