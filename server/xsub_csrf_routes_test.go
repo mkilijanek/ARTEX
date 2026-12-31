@@ -221,6 +221,7 @@ func TestXSubCSRFRealHandlersChangeNothing(t *testing.T) {
 	cross := map[string]string{"Origin": "http://attacker.invalid", "Sec-Fetch-Site": "cross-site"}
 
 	// C1: POST /api/llm would make a foreign endpoint the active LLM.
+	xsubPreserveTable(t, pg, "llm_profiles")
 	before, _ := pg.ActiveProfile()
 	const foreignLLM = "http://127.0.0.1:9/xsub-csrf-llm"
 	w := httptest.NewRecorder()
@@ -230,9 +231,8 @@ func TestXSubCSRFRealHandlersChangeNothing(t *testing.T) {
 	if w.Code < 400 {
 		t.Errorf("POST /api/llm with a cross-site cookie = %d %s; want a refusal", w.Code, w.Body.String())
 	}
-	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM llm_profiles WHERE base_url=$1`, foreignLLM) })
 	after, _ := pg.ActiveProfile()
-	if after != nil && after.BaseURL == foreignLLM {
+	if after != nil && strings.HasPrefix(after.BaseURL, foreignLLM) {
 		t.Errorf("POST /api/llm with a cross-site cookie made %s the active LLM endpoint (before: %v)", foreignLLM, before != nil)
 	}
 

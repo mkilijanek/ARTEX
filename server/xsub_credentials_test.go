@@ -62,6 +62,63 @@ func xsubCaptureLog(t *testing.T) *xsubLogBuf {
 	return b
 }
 
+// xsubPreserveTable restores table to its state at the call when the test ends: rows the test added are deleted and
+// every row that existed gets all its columns back (the active LLM profile flag included). Register it before any
+// other cleanup that touches the table, so it runs last.
+func xsubPreserveTable(t *testing.T, pg *db.DB, table string) {
+	t.Helper()
+	var snap []byte
+	if err := pg.QueryRow(`SELECT COALESCE(json_agg(x), '[]')::text FROM ` + table + ` x`).Scan(&snap); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := pg.Query(`SELECT column_name FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = $1 AND column_name <> 'id' AND is_generated = 'NEVER'
+		ORDER BY ordinal_position`, table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var set []string
+	hasDefault := false
+	for rows.Next() {
+		var c string
+		if err := rows.Scan(&c); err != nil {
+			t.Fatal(err)
+		}
+		hasDefault = hasDefault || c == "is_default"
+		set = append(set, c+" = s."+c)
+	}
+	_ = rows.Close()
+	if len(set) == 0 {
+		t.Fatalf("table %s has no columns", table)
+	}
+	t.Cleanup(func() {
+		tx, err := pg.Begin()
+		if err != nil {
+			t.Errorf("restore %s: %v", table, err)
+			return
+		}
+		defer func() { _ = tx.Rollback() }()
+		src := `json_populate_recordset(NULL::` + table + `, $1::json)`
+		if _, err := tx.Exec(`DELETE FROM `+table+` WHERE id NOT IN (SELECT id FROM `+src+`)`, string(snap)); err != nil {
+			t.Errorf("restore %s: %v", table, err)
+			return
+		}
+		if hasDefault { // one active profile at a time: clear the flag before the rows get theirs back
+			if _, err := tx.Exec(`UPDATE ` + table + ` SET is_default = false`); err != nil {
+				t.Errorf("restore %s: %v", table, err)
+				return
+			}
+		}
+		if _, err := tx.Exec(`UPDATE `+table+` p SET `+strings.Join(set, ", ")+` FROM `+src+` s WHERE p.id = s.id`, string(snap)); err != nil {
+			t.Errorf("restore %s: %v", table, err)
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			t.Errorf("restore %s: %v", table, err)
+		}
+	})
+}
+
 func xsubToolByName(t *testing.T, tools []actool.CoreTool, name string) actool.CoreTool {
 	t.Helper()
 	for _, tool := range tools {
@@ -193,13 +250,7 @@ func TestXSubStoredLLMKeyStaysWithItsEndpoint(t *testing.T) {
 	s := routeServer(t)
 	pg := s.m.pg
 	const storedKey = "xsub-stored-llm-key-4b7f0c"
-	orig, _ := pg.ActiveProfile()
-	t.Cleanup(func() {
-		if orig != nil {
-			_, _ = pg.SaveProfile(orig)
-		}
-		_, _ = pg.Exec(`DELETE FROM llm_profiles WHERE api_key=$1`, storedKey)
-	})
+	xsubPreserveTable(t, pg, "llm_profiles")
 	first := newXSubKeySink(t)
 	if w := xsubBearer(t, s, "POST", "/api/llm", `{"provider":"openai","model":"m","base_url":"`+first.srv.URL+`/v1","api_key":"`+storedKey+`"}`); w.Code != 200 {
 		t.Fatalf("store the key: %d %s", w.Code, w.Body.String())
@@ -231,7 +282,7 @@ func TestXSubStoredScopeSentryKeyStaysWithItsEndpoint(t *testing.T) {
 	s := routeServer(t)
 	pg := s.m.pg
 	const storedKey = "xsub-stored-scopesentry-key-61aa"
-	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM mcp_servers WHERE name=$1`, scopeSentryMCPName) })
+	xsubPreserveTable(t, pg, "mcp_servers")
 	first := newXSubKeySink(t)
 	if w := xsubBearer(t, s, "POST", "/api/sync/scopesentry/datasource", `{"url":"`+first.srv.URL+`/mcp","api_key":"`+storedKey+`"}`); w.Code != 200 {
 		t.Fatalf("store the key: %d %s", w.Code, w.Body.String())
@@ -254,6 +305,8 @@ func TestXSubPlatformSecretsNeverInAPIReads(t *testing.T) {
 	pg := s.m.pg
 	const llmKey = "xsub-listing-llm-key-0d3e"
 	const mcpKey = "xsub-listing-mcp-key-77b1"
+	xsubPreserveTable(t, pg, "llm_profiles")
+	xsubPreserveTable(t, pg, "mcp_servers")
 	pid, err := pg.SaveProfile(&db.LLMProfile{Name: "xsub-listing", Format: "openai", Model: "m", BaseURL: "http://127.0.0.1:9/v1", APIKey: llmKey})
 	if err != nil {
 		t.Fatal(err)
