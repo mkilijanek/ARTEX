@@ -143,10 +143,11 @@ func wrTool(name, desc string, schema map[string]any, run func(context.Context, 
 	})
 }
 
-// delegateToTask resolves the `task_id` in the input, builds a ToolSet bound to
-// that task's store, strips task_id, and calls the chosen per-task tool — so the
-// cross-task read reuses the exact in-task logic against another task.
-func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick func(*agent.ToolSet) actool.CoreTool) (actool.Result, error) {
+// delegateToTask resolves the `task_id` in the input, checks that the calling run
+// may open that task (delegateTaskAccess; write for tools that change it), builds a
+// ToolSet bound to that task's store, strips task_id, and calls the chosen per-task
+// tool — so the cross-task read reuses the exact in-task logic against another task.
+func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, write bool, pick func(*agent.ToolSet) actool.CoreTool) (actool.Result, error) {
 	var head struct {
 		TaskID string `json:"task_id"`
 	}
@@ -154,8 +155,11 @@ func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick fu
 	if strings.TrimSpace(head.TaskID) == "" {
 		return actool.Errorf("task_id is required"), nil
 	}
-	t, ok := s.m.Task(head.TaskID)
-	if !ok {
+	t, _ := s.m.Task(head.TaskID) // nil when unknown
+	if err := s.delegateTaskAccess(ctx, head.TaskID, t, write); err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	if t == nil {
 		return actool.Errorf("task not found: " + head.TaskID), nil
 	}
 	var m map[string]json.RawMessage
@@ -351,7 +355,7 @@ func (s *Server) toolGetTaskGraph() actool.CoreTool {
 	return roTool("get_task_graph", "Read the exploration-graph overview of the given task (same as graph_overview: asset counts / frontier / findings / coverage etc.), selecting the task via task_id.",
 		objSchema(map[string]any{"task_id": strParam("task id")}, "task_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).GraphOverviewTool)
+			return s.delegateToTask(ctx, in, false, (*agent.ToolSet).GraphOverviewTool)
 		})
 }
 
@@ -359,7 +363,7 @@ func (s *Server) toolListTaskFindings() actool.CoreTool {
 	return roTool("list_task_findings", "Read the confirmed vulnerabilities of the given task (with flags/PoCs; each carries id/task_id/intent_id/vulnclass/severity/summary/status), selecting the task via task_id.",
 		objSchema(map[string]any{"task_id": strParam("task id")}, "task_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).ListFindingsTool)
+			return s.delegateToTask(ctx, in, false, (*agent.ToolSet).ListFindingsTool)
 		})
 }
 
@@ -374,7 +378,7 @@ func (s *Server) toolAddHint() actool.CoreTool {
 			"asset_ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "anchored asset ids (optional, 0/1/many; asset ids within that task)"},
 		}, "task_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).AddHintTool)
+			return s.delegateToTask(ctx, in, true, (*agent.ToolSet).AddHintTool)
 		})
 }
 
@@ -387,7 +391,7 @@ func (s *Server) toolGetWorkerTrace() actool.CoreTool {
 			"step_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "optional: step ids to fetch full content for (at most 5 per call; passing more returns only the first 5, the rest are listed in omitted_step_ids)"},
 		}, "task_id", "intent_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).GetWorkerTraceTool)
+			return s.delegateToTask(ctx, in, false, (*agent.ToolSet).GetWorkerTraceTool)
 		})
 }
 
@@ -395,7 +399,7 @@ func (s *Server) toolListWorkerTraces() actool.CoreTool {
 	return roTool("list_task_worker_traces", "List which works (intents) have run in the given task + each one's step count, to find which works are worth reviewing (then use get_task_worker_trace).",
 		objSchema(map[string]any{"task_id": strParam("task id")}, "task_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).ListWorkerTracesTool)
+			return s.delegateToTask(ctx, in, false, (*agent.ToolSet).ListWorkerTracesTool)
 		})
 }
 
@@ -403,7 +407,7 @@ func (s *Server) toolSearchWorkerTraces() actool.CoreTool {
 	return roTool("search_task_worker_traces", "Search the execution traces of all works in the given task by keyword (returns matching step summaries + intent_id).",
 		objSchema(map[string]any{"task_id": strParam("task id"), "q": strParam("search keyword")}, "task_id", "q"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).SearchWorkerTracesTool)
+			return s.delegateToTask(ctx, in, false, (*agent.ToolSet).SearchWorkerTracesTool)
 		})
 }
 
@@ -415,7 +419,7 @@ func (s *Server) toolGetTaskNodeDetail() actool.CoreTool {
 			"id":      map[string]any{"type": "integer", "description": "exploration-graph node id (not an asset id)"},
 		}, "task_id", "id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			return s.delegateToTask(ctx, in, (*agent.ToolSet).NodeDetailTool)
+			return s.delegateToTask(ctx, in, false, (*agent.ToolSet).NodeDetailTool)
 		})
 }
 

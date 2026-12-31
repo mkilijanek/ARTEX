@@ -604,6 +604,8 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	if ctx.Err() != nil {
 		return
 	}
+	// A trigger-created conversation acts only for the tasks that fired it, on every turn (GHSA-g669).
+	ctx = s.withConversationTaskScope(ctx, c.ID)
 	// precedence: the conversation agent's own binding → this conversation's pin → global.
 	ca := s.resolveChatAgent(c)
 	if ca == nil {
@@ -679,7 +681,11 @@ func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64
 	cfg := s.readTriggerBehavior(agentKey) // DB read BEFORE the lock (never under queueMu)
 	s.queueMu.Lock()
 	s.triggerCfg[agentKey] = cfg
-	s.triggerQ[agentKey] = append(s.triggerQ[agentKey], triggeredRun{agentKey: agentKey, title: title, message: message, taskID: taskID, taskDesc: taskDesc, taskGoal: taskGoal, mergeable: mergeable})
+	var taskIDs []int64
+	if taskID > 0 {
+		taskIDs = []int64{taskID}
+	}
+	s.triggerQ[agentKey] = append(s.triggerQ[agentKey], triggeredRun{agentKey: agentKey, title: title, message: message, taskID: taskID, taskIDs: taskIDs, taskDesc: taskDesc, taskGoal: taskGoal, mergeable: mergeable})
 	s.pumpLocked(agentKey)
 	s.queueMu.Unlock()
 }
@@ -810,6 +816,7 @@ func mergeTriggeredRuns(items []triggeredRun) triggeredRun {
 		title:     fmt.Sprintf("Merged triggers · task#%d · %d items", first.taskID, len(items)),
 		message:   b.String(),
 		taskID:    first.taskID,
+		taskIDs:   unionTaskIDs(items),
 		mergeable: true,
 		// taskDesc/taskGoal left empty: header already embedded above.
 	}
@@ -852,6 +859,7 @@ func mergeAllRuns(items []triggeredRun) triggeredRun {
 		title:     fmt.Sprintf("Merged triggers · all · %d items", len(items)),
 		message:   b.String(),
 		taskID:    first.taskID,
+		taskIDs:   unionTaskIDs(items),
 		mergeable: true,
 		// taskDesc/taskGoal left empty: per-task headers already embedded above.
 	}
@@ -870,6 +878,12 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 	c, err := pg.CreateConversation(item.agentKey, firstLine(item.title, 60), nil)
 	if err != nil {
 		log.Printf("[trigger] create conversation for %s failed: %v", item.agentKey, err)
+		return
+	}
+	// Record the tasks this run acts for before the conversation holds anything: every turn of it
+	// loads them, so a failed write runs nothing (GHSA-g669).
+	if err := s.bindTriggeredConversation(c.ID, item.taskIDs); err != nil {
+		log.Printf("[trigger] bind conversation %d of %s to its tasks failed: %v; run skipped", c.ID, item.agentKey, err)
 		return
 	}
 	msg := finalTriggerMessage(item) // prepend the task-context header for single (non-merged) fires
