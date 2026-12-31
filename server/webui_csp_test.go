@@ -3,7 +3,9 @@ package server
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 )
@@ -102,5 +104,43 @@ func TestWebUICSPCachePerPage(t *testing.T) {
 	}
 	if p := c.policy("missing.html"); p != webuiAssetCSP {
 		t.Errorf("unreadable page policy: %s", p)
+	}
+}
+
+// Every request shares one cache: concurrent lookups of the same and different pages each get their own page's policy.
+func TestWebUICSPCacheConcurrent(t *testing.T) {
+	fsys := fstest.MapFS{}
+	want := map[string]string{}
+	for i := 0; i < 8; i++ {
+		name := fmt.Sprintf("p%d/index.html", i)
+		body := fmt.Sprintf("page%d()", i)
+		fsys[name] = &fstest.MapFile{Data: []byte("<script>" + body + "</script>")}
+		want[name] = cspHash(body)
+	}
+	c := &webuiCSPCache{fsys: fsys}
+	var wg sync.WaitGroup
+	errs := make(chan string, 256)
+	for g := 0; g < 32; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				name := fmt.Sprintf("p%d/index.html", (g+i)%8)
+				p := c.policy(name)
+				if !strings.Contains(p, want[name]) || strings.Count(p, "'sha256-") != 1 {
+					errs <- name + ": " + p
+					return
+				}
+				if c.policy("_next/static/x.js") != webuiAssetCSP {
+					errs <- "asset policy changed"
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Error(e)
 	}
 }
