@@ -371,6 +371,25 @@ Details: [SANDBOX.md](SANDBOX.md), "What `off` mode refuses to task runs and ret
   stored values stay as they are, and a historical row stored as `unknown` with no rule and a `[model]` reason is
   read as `model`; listing, filtering and archive restore use the same expression. The classification is a label
   only and plays no part in authorization. Migration `5026` stays the last migration of this release.
+- **Recorded traffic belongs to a task** *(#842, GHSA-g4mw-cg56-22h8 / CVE-2026-162817, GHSA-j734-qc49-62qv)*. The
+  agent tools `traffic_search`, `traffic_get` and `traffic_blob` read the whole traffic store, and evidence binding
+  accepted any exchange id, so an agent of one task could read another task's exchanges, including the configured
+  headers of HTTP custom tools sent through the recording proxy. Each exchange now records the task it was captured
+  for, and agents read and bind only their own task's exchanges. **Action / behaviour change:**
+  - What a task's WebFetch and HTTP custom tools record is attributed to that task. Exchanges that no task can be
+    shown to own are not visible to any agent: everything recorded before the upgrade, the shared browser MCP,
+    asset enrichment probes, chat conversations, and traffic recorded after a rollback to v0.8.9m. The Traffic page
+    still shows all of them.
+  - An agent tool call that acts for no task (a chat conversation) gets an error from the traffic tools.
+  - The configured headers of an HTTP custom tool with `use_recording_proxy` (except `Accept*`, `Content-Type`,
+    `Content-Length`, `Host`, `User-Agent`) are stored as `[REDACTED by ARTEX: custom tool secret]`. Secrets placed
+    in the URL or the body of such a tool are still recorded.
+  - Storage: `exchanges.task_id` is added to the server's own traffic index (`data/traffic/_index/index.sqlite`) at
+    start, in place; it is not a PostgreSQL migration. v0.8.9m ignores the column, so a rollback keeps working, and
+    rows it writes stay unattributed. Task archives carry the attribution; older archives restore unattributed.
+  - An exchange id that repeats (a restart inside one second) no longer replaces the stored exchange, and full-text
+    index rows of deleted exchanges left by earlier versions are removed at the first start (measured: about 45 ms
+    per 100k rows).
 
 ## Other fixes in scope
 
