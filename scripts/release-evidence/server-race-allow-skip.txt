@@ -10,6 +10,7 @@ TestChatUploadOwnership  # needs root (ci.yml's root-only step)
 TestMCPStdioStartsThroughTheDropChain  # needs root (ci.yml's root-only step)
 TestScriptFileIsTheServersAndOutOfTheToolsReach  # needs root (ci.yml's root-only step)
 TestASMZipMaximumFixtureMeasured  # ARTEX_ASM_ZIP_MAX=1 (opt-in measurement)
+TestASMZipTwoMaximumExportsMeasured  # ARTEX_ASM_ZIP_MAX=1 (opt-in measurement; owner decision Q-RC4b, #559)
 TestReportExportSizeSharedAncestors  # ARTEX_REPORT_EXPORT_SIZE_TEST=1 (opt-in measurement)
 TestCustomHTTPSchemeChild  # helper child process of TestCustomHTTPCrossOriginStripsHeaders
 TestLiveContextReview  # ARTEX_REVIEW_LIVE_CONFIG (external private model)
