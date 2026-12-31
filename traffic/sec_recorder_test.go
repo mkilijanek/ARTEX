@@ -266,6 +266,7 @@ func TestSSEStreamRetainsNoEvents(t *testing.T) {
 // the target is recorded again once the window closes.
 func TestPassthroughWindowOnRealRecorder(t *testing.T) {
 	clock := fakeClock(t)
+	withArms(t, 3) // the bounded-window mechanism, kept behind the switch
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok:"+r.URL.Path) })
 	portA := httptest.NewTLSServer(handler)
 	defer portA.Close()

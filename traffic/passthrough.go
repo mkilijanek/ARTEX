@@ -37,10 +37,12 @@ import (
 var passthroughTTL = time.Minute
 
 // maxPassthroughArms is the number of windows one host:port may get per
-// process. 0 disables automatic passthrough altogether (upstream's choice):
-// every target then stays intercepted and recorded, and a request that breaks
-// interception fails with 502 instead of reaching the target unrecorded.
-var maxPassthroughArms = 3
+// process. It is 0: automatic passthrough is off (owner decision, option B,
+// as upstream): every target stays intercepted and recorded, and a request
+// that breaks interception fails with 502 instead of reaching the target
+// unrecorded. Each such failure is counted (refused_total) and logged. The
+// bounded-window mechanism stays for explicit entries' reporting and tests.
+var maxPassthroughArms = 0
 
 // maxPassthroughTargets bounds the number of host:port entries kept for the
 // arm count. When it is reached no new window is opened: the target stays

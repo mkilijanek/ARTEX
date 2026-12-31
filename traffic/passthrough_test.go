@@ -108,6 +108,7 @@ var errH2 = errors.New("http2: server sent GOAWAY and closed the connection")
 // (a hostname flagged on every port, for the life of the process).
 func TestMaybePassthroughWindowIsPerHostPortAndExpires(t *testing.T) {
 	clock := fakeClock(t)
+	withArms(t, 3) // the bounded-window mechanism, kept behind the switch
 	tr := &Traffic{}
 
 	// Target-caused error: no window.
@@ -161,6 +162,7 @@ func TestMaybePassthroughWindowIsPerHostPortAndExpires(t *testing.T) {
 // most maxPassthroughArms windows, then stays intercepted.
 func TestPassthroughWindowsAreCapped(t *testing.T) {
 	clock := fakeClock(t)
+	withArms(t, 3) // the bounded-window mechanism, kept behind the switch
 	tr := &Traffic{}
 	f := flowFor("https://target.test:8443/")
 	for i := 1; i <= maxPassthroughArms; i++ {
@@ -186,6 +188,7 @@ func TestPassthroughWindowsAreCapped(t *testing.T) {
 // stays intercepted.
 func TestPassthroughTableFullFailsClosed(t *testing.T) {
 	fakeClock(t)
+	withArms(t, 3) // the bounded-window mechanism, kept behind the switch
 	prev := maxPassthroughTargets
 	maxPassthroughTargets = 2
 	t.Cleanup(func() { maxPassthroughTargets = prev })
@@ -222,6 +225,7 @@ func TestExplicitPassthroughIsReported(t *testing.T) {
 // error text, which the target controls.
 func TestPassthroughStatusCarriesNoTargetText(t *testing.T) {
 	fakeClock(t)
+	withArms(t, 3) // the bounded-window mechanism, kept behind the switch
 	tr := &Traffic{}
 	tr.maybePassthrough(flowFor("https://t.test/"), errors.New("http2: <script>MARKER</script>"))
 	st := tr.passthroughStatus()
@@ -234,6 +238,7 @@ func TestPassthroughStatusCarriesNoTargetText(t *testing.T) {
 // proxy does (one goroutine per connection), under -race.
 func TestPassthroughConcurrent(t *testing.T) {
 	fakeClock(t)
+	withArms(t, 3) // the bounded-window mechanism, kept behind the switch
 	tr := &Traffic{}
 	var wg sync.WaitGroup
 	for g := 0; g < 16; g++ {
@@ -260,14 +265,22 @@ func TestPassthroughConcurrent(t *testing.T) {
 	}
 }
 
-// TestPassthroughDisabled: maxPassthroughArms=0 is the "no automatic
-// passthrough" option (upstream's): no window ever opens, each failure is
-// counted as refused.
+// withArms sets maxPassthroughArms for one test.
+func withArms(t *testing.T, n int) {
+	t.Helper()
+	prev := maxPassthroughArms
+	maxPassthroughArms = n
+	t.Cleanup(func() { maxPassthroughArms = prev })
+}
+
+// TestPassthroughDisabled: automatic passthrough is off by default
+// (maxPassthroughArms=0, owner decision, option B): no window ever opens, each
+// failure is counted as refused and the target stays recorded.
 func TestPassthroughDisabled(t *testing.T) {
 	fakeClock(t)
-	prev := maxPassthroughArms
-	maxPassthroughArms = 0
-	t.Cleanup(func() { maxPassthroughArms = prev })
+	if maxPassthroughArms != 0 {
+		t.Fatalf("maxPassthroughArms = %d, want 0 (no automatic passthrough)", maxPassthroughArms)
+	}
 	tr := &Traffic{}
 	tr.maybePassthrough(flowFor("https://t.test/"), errH2)
 	if tr.tunnelUnrecorded("t.test:443") {
