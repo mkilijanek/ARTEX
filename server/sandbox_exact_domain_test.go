@@ -22,6 +22,7 @@ func TestSandboxEgressExactDomainRuleIsExact(t *testing.T) {
 	exactDom := "exact-" + suffix + ".test"
 	scopeDom := "scope-" + suffix + ".test"
 	subDom := "host.sub-" + suffix + ".test"
+	wildDom := "wild-" + suffix + ".test"
 	task, err := pg.CreateTaskWithOptions("exact-egress-"+suffix, "goal", db.TaskCreateOptions{
 		InterceptRules: []db.TaskInterceptRuleInput{{Action: "allow", Kind: "exact_domain", Pattern: exactDom, Enabled: true}},
 	})
@@ -34,6 +35,10 @@ func TestSandboxEgressExactDomainRuleIsExact(t *testing.T) {
 	}
 	if _, err := pg.Exec(`INSERT INTO task_scope (task_id, kind, domain, source) VALUES ($1, 'subdomain', $2, 'manual')`, task.ID, subDom); err != nil {
 		t.Fatalf("insert task_scope subdomain: %v", err)
+	}
+	// A subdomain row written as a wildcard names the subdomains and stays a suffix.
+	if _, err := pg.Exec(`INSERT INTO task_scope (task_id, kind, domain, source) VALUES ($1, 'subdomain', $2, 'manual')`, task.ID, "*."+wildDom); err != nil {
+		t.Fatalf("insert task_scope wildcard subdomain: %v", err)
 	}
 
 	info := taskSandboxRunInfo(pg, t.TempDir(), strconv.FormatInt(task.ID, 10))
@@ -56,6 +61,8 @@ func TestSandboxEgressExactDomainRuleIsExact(t *testing.T) {
 		subDom:                          true,
 		"x." + subDom:                   false,
 		"evil" + subDom:                 false,
+		"x." + wildDom:                  true,
+		"evil" + wildDom:                false,
 	} {
 		_, err := pol.AllowedAddrs(host, nil)
 		if got := err == nil; got != want {

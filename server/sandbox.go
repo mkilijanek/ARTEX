@@ -111,8 +111,9 @@ func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo 
 				dom = val
 			}
 			// A root domain covers its subdomains; a subdomain entry is "a single
-			// precise subdomain" (add_task_scope) and admits that host only.
-			if kind == "subdomain" {
+			// precise subdomain" (add_task_scope) and admits that host only, unless
+			// it is written as a wildcard ("*.x" or ".x"), which names the subdomains.
+			if d := strings.TrimSpace(dom); kind == "subdomain" && !strings.HasPrefix(d, "*.") && !strings.HasPrefix(d, ".") {
 				addExact(dom)
 			} else {
 				addDom(dom)
