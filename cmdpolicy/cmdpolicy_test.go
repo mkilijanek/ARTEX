@@ -61,6 +61,11 @@ func TestFormsDecodeShellConstructs(t *testing.T) {
 		{"cat x 2>&1 >/dev/null | rm -rf ./x", "rm -rf ./x"},
 		{"{ rm -rf ./x; }", "rm -rf ./x"},
 		{"if true; then rm -rf ./x; fi", "rm -rf ./x"},
+		{`rm "-r" '-f' ./x`, "rm -rf ./x"},
+		{`bash "-c" 'rm -rf ./x'`, "rm -rf ./x"},
+		{"env A=1 B=2 C=3 D=4 E=5 F=6 rm -rf ./x", "rm -rf ./x"},
+		{"sudo -u a -g b -u c -g d -u e rm -rf ./x", "rm -rf ./x"},
+		{"timeout -s KILL 30 rm -rf ./x", "rm -rf ./x"},
 	}
 	for _, c := range cases {
 		f := mustForms(t, c.cmd)

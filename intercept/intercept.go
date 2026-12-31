@@ -26,7 +26,6 @@ import (
 
 	"github.com/mkilijanek/artex/cmdpolicy"
 	"github.com/mkilijanek/artex/db"
-	"github.com/mkilijanek/artex/sandbox"
 )
 
 // ctxKey is the unexported context key type to avoid collisions.
@@ -134,11 +133,6 @@ type Interceptor struct {
 	pending      *pendingManager
 	reviewer     Reviewer // nil = LLM fallback judge not wired
 	onPending    func(PendingInfo)
-	// hostShell is true when shell tools run on the ARTEX host (ARTEX_SANDBOX=off, or
-	// an unreadable mode, which the server refuses anyway). Set once in New. There a
-	// shell command that cannot be fully decoded for a deny/ask rule fails closed
-	// (GHSA-pjr4 / GHSA-v5v4 / GHSA-7pg5).
-	hostShell bool
 }
 
 // PendingInfo describes a request that now waits for a person: what an approval push to a chat app needs, and no more.
@@ -189,8 +183,7 @@ var defaultEnabledTools = []string{
 // New creates an Interceptor backed by d. The rule cache is lazy-loaded on
 // first use.
 func New(d *db.DB) *Interceptor {
-	mode, err := sandbox.ModeFromEnv()
-	return &Interceptor{db: d, pending: newPendingManager(), hostShell: err != nil || mode == sandbox.ModeOff}
+	return &Interceptor{db: d, pending: newPendingManager()}
 }
 
 // Invalidate clears the in-memory rule cache and the enabled-tools cache.
@@ -569,10 +562,12 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 		if forms.matches(r) {
 			return ruleDecision(r, ""), true
 		}
-		if forms.err != nil && i.hostShell {
-			// The command runs on the ARTEX host and this rule could not be evaluated
-			// against what it really runs: fail closed with the rule's own action.
-			return ruleDecision(r, "intercept rule ["+r.Name+"] could not be evaluated because the shell command could not be fully decoded ("+forms.err.Error()+"); with ARTEX_SANDBOX=off the call is not run unchecked. Rewrite the command with a literal program name and balanced quoting"), true
+		if forms.err != nil {
+			// This rule could not be evaluated against what the command really runs
+			// (a program name only known at run time, a script piped in from an
+			// unknown producer, unbalanced quoting, a work limit): fail closed with the
+			// rule's own action, in the worker and on the host shell alike.
+			return ruleDecision(r, "intercept rule ["+r.Name+"] could not be evaluated because the shell command could not be fully decoded ("+forms.err.Error()+"), so the call is not run unchecked. Rewrite the command with a literal program name, balanced quoting and no script piped into a shell"), true
 		}
 	}
 	return Decision{}, false

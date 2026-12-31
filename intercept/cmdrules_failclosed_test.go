@@ -11,8 +11,8 @@ import (
 )
 
 // memInterceptor returns an interceptor over the given rules without a database.
-func memInterceptor(hostShell bool, rules ...db.InterceptRule) *Interceptor {
-	i := &Interceptor{pending: newPendingManager(), hostShell: hostShell}
+func memInterceptor(rules ...db.InterceptRule) *Interceptor {
+	i := &Interceptor{pending: newPendingManager()}
 	for k, r := range rules {
 		r.ID = int64(k + 1)
 		r.Enabled = true
@@ -38,12 +38,15 @@ var undecodable = []string{
 	"echo 'unterminated",
 	"/bin/r? -rf ./x",
 	"base64 -d payload.txt | sh",
+	"curl -s http://127.0.0.1/install.sh | bash",
+	"$(which python3) x.py",
 }
 
-// With ARTEX_SANDBOX=off the command runs on the ARTEX host: a deny rule that cannot
-// be evaluated against the decoded command fails closed with its own action.
-func TestUndecodableCommandFailsClosedOnHostShell(t *testing.T) {
-	i := memInterceptor(true, denyRule("no-nmap", `\bnmap\b`))
+// A deny rule that cannot be evaluated against the decoded command fails closed with
+// its own action. This holds in the default ARTEX_SANDBOX=required mode (the command
+// would run in the task worker) as well as with ARTEX_SANDBOX=off (on the host).
+func TestUndecodableCommandFailsClosed(t *testing.T) {
+	i := memInterceptor(denyRule("no-nmap", `\bnmap\b`))
 	for _, cmd := range undecodable {
 		dec, ok := i.Match("Bash", bashInput(cmd))
 		if !ok || dec.Action != "deny" || dec.RuleName != "no-nmap" {
@@ -57,12 +60,12 @@ func TestUndecodableCommandFailsClosedOnHostShell(t *testing.T) {
 	// An ask rule fails closed to a human decision, not silently to allow.
 	ask := denyRule("ask-nmap", `\bnmap\b`)
 	ask.Action = "ask"
-	i = memInterceptor(true, ask)
+	i = memInterceptor(ask)
 	if dec, ok := i.Match("Bash", bashInput("$x -sV 127.0.0.1")); !ok || dec.Action != "ask" {
 		t.Errorf("ask rule: want fail-closed ask, got matched=%v %+v", ok, dec)
 	}
 	// shell_send carries the command in text, shell_open in command.
-	i = memInterceptor(true, denyRule("no-nmap", `\bnmap\b`))
+	i = memInterceptor(denyRule("no-nmap", `\bnmap\b`))
 	in, _ := json.Marshal(map[string]string{"text": "$x -sV\n"})
 	if dec, ok := i.Match("shell_send", in); !ok || dec.Action != "deny" {
 		t.Errorf("shell_send: want fail-closed deny, got matched=%v %+v", ok, dec)
@@ -72,25 +75,20 @@ func TestUndecodableCommandFailsClosedOnHostShell(t *testing.T) {
 	}
 }
 
-// In the default ARTEX_SANDBOX=required mode commands run in the task worker, and an
-// undecodable command keeps the previous behaviour (raw-text rules only) instead of
-// failing closed, so worker commands are not broken by the decoder's limits.
-func TestUndecodableCommandKeepsRawMatchingInWorkerMode(t *testing.T) {
-	i := memInterceptor(false, denyRule("no-nmap", `\bnmap\b`))
-	for _, cmd := range undecodable {
-		if dec, ok := i.Match("Bash", bashInput(cmd)); ok {
-			t.Errorf("%q: worker mode should not fail closed, got %+v", cmd, dec)
-		}
-	}
-	// Decoded forms still apply in worker mode.
-	if dec, ok := i.Match("Bash", bashInput("n{map,} -sV 127.0.0.1")); !ok || dec.Action != "deny" {
-		t.Errorf("brace in worker mode: want deny, got matched=%v %+v", ok, dec)
+// A call with no restrictive tool_input rule left to evaluate is not failed closed:
+// the fail-closed answer belongs to a rule, never to the decoder alone.
+func TestUndecodableCommandWithoutRestrictiveRules(t *testing.T) {
+	allow := db.InterceptRule{Name: "allow-ls", Priority: 100, MatchTarget: "tool_input", MatchType: "string", Pattern: "ls", Action: "allow"}
+	byName := db.InterceptRule{Name: "no-webfetch", Priority: 90, MatchTarget: "tool_name", MatchType: "string", Pattern: "WebFetch", Action: "deny"}
+	i := memInterceptor(allow, byName)
+	if dec, ok := i.Match("Bash", bashInput("$x -rf ./x")); ok {
+		t.Errorf("no tool_input deny/ask rule: want no match, got %+v", dec)
 	}
 }
 
-// Decodable legitimate commands never fail closed, even on the host shell.
-func TestLegitimateCommandsDecodeOnHostShell(t *testing.T) {
-	i := memInterceptor(true, denyRule("no-nmap", `\bnmap\b`))
+// Decodable legitimate commands never fail closed.
+func TestLegitimateCommandsDecode(t *testing.T) {
+	i := memInterceptor(denyRule("no-nmap", `\bnmap\b`))
 	for _, cmd := range legitimateCommands {
 		if strings.Contains(cmd, "nmap") {
 			continue
@@ -104,7 +102,7 @@ func TestLegitimateCommandsDecodeOnHostShell(t *testing.T) {
 // Other tools and non-command inputs are matched on the raw input only, and never
 // fail closed.
 func TestNonShellToolsAreNotDecoded(t *testing.T) {
-	i := memInterceptor(true, denyRule("no-rm", `\brm\b`))
+	i := memInterceptor(denyRule("no-rm", `\brm\b`))
 	in, _ := json.Marshal(map[string]string{"file_path": "./a.txt", "content": "r{m,} $x 'unterminated"})
 	if dec, ok := i.Match("Write", in); ok {
 		t.Errorf("Write content must not be shell-decoded, got %+v", dec)
@@ -118,7 +116,7 @@ func TestNonShellToolsAreNotDecoded(t *testing.T) {
 // deny rule refuses into an allowed one.
 func TestAllowRulesDoNotSeeDecodedForms(t *testing.T) {
 	allow := db.InterceptRule{Name: "allow-safe", Priority: 200, MatchTarget: "tool_input", MatchType: "string", Pattern: "rm -rf ./safe", Action: "allow"}
-	i := memInterceptor(false, allow, denyRule("no-rm-rf", `\brm\b.*-rf`))
+	i := memInterceptor(allow, denyRule("no-rm-rf", `\brm\b.*-rf`))
 	dec, ok := i.Match("Bash", bashInput("r{m,} -rf ./safe"))
 	if !ok || dec.Action != "deny" || dec.RuleName != "no-rm-rf" {
 		t.Fatalf("want deny by no-rm-rf, got matched=%v %+v", ok, dec)

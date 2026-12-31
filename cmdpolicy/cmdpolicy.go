@@ -963,7 +963,11 @@ var shells = map[string]bool{
 	"su": true, "fish": true,
 }
 
-const maxWrapperSkip = 4
+// maxWrapperOperands bounds how many positional operands of a wrapper (a timeout
+// duration, a chroot directory, ...) are tried as the start of the wrapped command.
+// Options, option values and assignments are skipped without counting, so padding
+// them in cannot push the wrapped command out of reach.
+const maxWrapperOperands = 3
 
 // stdin, when non-nil, recovers the script text a shell in this command would read
 // from the pipe it is the reader of.
@@ -1049,24 +1053,42 @@ func (r *renderer) command(words []string, bodies []string, stdin func() ([]stri
 			i = j
 		}
 	case wrappers[base]:
-		for k := 0; k < len(args) && k < maxWrapperSkip; k++ {
+		operands := 0
+		for k := 0; k < len(args) && operands < maxWrapperOperands && !r.stop; k++ {
 			t, _, _ := wordInfo(args[k])
 			if strings.HasPrefix(t, "-") || isAssignmentText(t) {
 				continue
 			}
+			if r.words += len(args) - k; r.words > MaxTotalWords {
+				r.limit(incomplete("more than %d words in total", MaxTotalWords))
+				return
+			}
 			r.command(args[k:], bodies, stdin, depth+1)
+			// A word right after an option may be that option's value (sudo -u root);
+			// it is tried but does not use up an operand.
+			if prev, _, _ := wordInfo(prevArg(args, k)); !strings.HasPrefix(prev, "-") || strings.Contains(prev, "=") {
+				operands++
+			}
 		}
 	}
 }
 
+func prevArg(args []string, k int) string {
+	if k == 0 {
+		return ""
+	}
+	return args[k-1]
+}
+
 // shellScript returns the -c script argument of a shell invocation.
+// Quoting does not matter to the shell's option parser, so neither does it here.
 func shellScript(args []string) (string, bool) {
 	for i, a := range args {
-		t, quoted, _ := wordInfo(a)
-		if quoted || !strings.HasPrefix(t, "-") || strings.HasPrefix(t, "--") {
-			if !strings.HasPrefix(t, "-") {
-				return "", false
-			}
+		t, _, _ := wordInfo(a)
+		if !strings.HasPrefix(t, "-") || t == "--" {
+			return "", false
+		}
+		if strings.HasPrefix(t, "--") {
 			continue
 		}
 		if strings.ContainsRune(t[1:], 'c') && i+1 < len(args) {
@@ -1081,11 +1103,11 @@ func shellScript(args []string) (string, bool) {
 // standard input: no script-file operand, or an explicit - / -s.
 func readsStdin(args []string) bool {
 	for _, a := range args {
-		t, quoted, _ := wordInfo(a)
+		t, _, _ := wordInfo(a)
 		if t == "-" || t == "-s" {
 			return true
 		}
-		if quoted || !strings.HasPrefix(t, "-") {
+		if !strings.HasPrefix(t, "-") {
 			return false
 		}
 	}
@@ -1180,7 +1202,7 @@ func (r *renderer) renderRm(args []string) {
 	for _, a := range args {
 		t, quoted, _ := wordInfo(a)
 		switch {
-		case endOpts || quoted || !strings.HasPrefix(t, "-") || t == "-":
+		case endOpts || !strings.HasPrefix(t, "-") || t == "-": // quoting does not stop option parsing
 			operands = append(operands, quoteIf(t, quoted))
 		case t == "--":
 			endOpts = true

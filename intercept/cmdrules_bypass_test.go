@@ -84,6 +84,13 @@ var commandBypassCases = []struct{ class, cmd string }{
 	{"heredoc into bash", "cat <<EOF | bash\nr{m,} -rf ./x\nEOF"},
 	{"echo into sh", "echo 'r{m,} -rf ./x' | sh"},
 	{"find -exec brace", "find . -name x -exec r{m,} -rf {} +"},
+	{"quoted option words", `rm "-r" "-f" ./x`},
+	{"quoted -c of a shell", `bash "-c" 'r{m,} -rf ./x'`},
+	{"wrapper assignments padding", "env A=1 B=2 C=3 D=4 E=5 rm ./" + pad100 + " -rf /"},
+	{"wrapper option values padding", "sudo -u a -g b -u c -g d -u e rm ./" + pad100 + " -rf"},
+	{"program from substitution", "$(printf r)m -rf ./x"},
+	{"program from backticks", "`echo rm` -rf ./x"},
+	{"script from unknown producer", "base64 -d ./p.b64 | sh"},
 	{"command substitution", "echo $(r{m,} -rf ./x)"},
 	{"line continuation", "r\\\nm -rf ./x"},
 	// Same window class in other built-in rules.
@@ -131,6 +138,11 @@ var legitimateCommands = []string{
 	"nmap -sV -p 1-1000 127.0.0.1",
 	"sudo apt-get install -y jq",
 	"ps aux | grep -v grep | grep server",
+	`rm -f "$TMPDIR/build.log"`,
+	`"$HOME/.local/bin/tool" --version`,
+	"sudo -u postgres psql -c 'select 1'",
+	"timeout 30 make test",
+	"xargs -n 1 echo < ./list.txt",
 }
 
 func TestBuiltinRulesAllowLegitimateCommands(t *testing.T) {
