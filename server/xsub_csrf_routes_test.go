@@ -10,11 +10,12 @@ package server
 //     reaches a handler unless the browser marks it as coming from the console's own origin; that holds for a
 //     cross-site page, a same-site page on another port or subdomain, an origin allowlisted for CORS, and a request
 //     with no origin information at all;
-//   - the CSRF rule does not weaken the class gate: an analyst cookie from the console's own origin is still refused on
-//     an admin route, and a cookie of an unknown token is still 401;
-//   - legitimate use keeps working: the console's own same-origin cookie request, a Bearer request from anywhere (the
-//     panel and API clients), and a cross-site cookie GET (reads cannot be read back across origins: cors() grants no
-//     credentials).
+//   - the CSRF rule does not weaken the class gate: an analyst is still refused on an admin route (Bearer: 403
+//     forbidden_role; cookie from the console's own origin: refused), and a cookie of an unknown token is 401;
+//   - legitimate use keeps working: a Bearer request from anywhere (the panel and API clients) reaches the handler,
+//     reads included; a same-origin cookie request and a cross-site cookie read are either served or answered 401
+//     (both fix designs are accepted: a same-origin check on cookie writes, or no cookie credential on the API), and
+//     no cross-site response carries Access-Control-Allow-Origin.
 //
 // Fixtures: stub handlers (418) registered under the real table's classes and mounted through router.mount, so the
 // production composition cors(requireAuth(mux)) + classGate decides. Two real handlers are driven end to end to show
@@ -141,47 +142,64 @@ func TestXSubCSRFKeepsLegitimateUseAndTheClassGate(t *testing.T) {
 		}
 		path := concreteRoutePath(pat)
 		if xsubUnsafe(method) {
-			// The console itself: same-origin cookie write.
-			w := httptest.NewRecorder()
-			h.ServeHTTP(w, xsubCookieRequest(method, path, adminTok, own))
-			if w.Code != http.StatusTeapot {
-				t.Errorf("%s %s: same-origin admin cookie = %d %s; want the handler", method, path, w.Code, w.Body.String())
-			}
-			// An API client or the panel: Bearer header, whatever the Origin says.
+			// The panel and API clients: Bearer header, whatever the Origin says.
 			r := httptest.NewRequest(method, "http://"+xsubConsoleHost+path, strings.NewReader(`{}`))
 			r.Header.Set("Authorization", "Bearer "+adminTok)
 			r.Header.Set("Origin", "http://attacker.invalid")
 			r.Header.Set("Sec-Fetch-Site", "cross-site")
-			w = httptest.NewRecorder()
+			w := httptest.NewRecorder()
 			h.ServeHTTP(w, r)
 			if w.Code != http.StatusTeapot {
 				t.Errorf("%s %s: Bearer request from another origin = %d %s; want the handler", method, path, w.Code, w.Body.String())
 			}
-			// An unknown token in the cookie is still unauthenticated.
+			// The console's own origin with the cookie: either the cookie is still a same-origin credential (handler)
+			// or it is no API credential at all (401). Never a server error, never a class bypass.
+			w = httptest.NewRecorder()
+			h.ServeHTTP(w, xsubCookieRequest(method, path, adminTok, own))
+			if w.Code != http.StatusTeapot && w.Code != http.StatusUnauthorized {
+				t.Errorf("%s %s: same-origin admin cookie = %d %s; want the handler or 401", method, path, w.Code, w.Body.String())
+			}
+			// An unknown token in the cookie is unauthenticated.
 			w = httptest.NewRecorder()
 			h.ServeHTTP(w, xsubCookieRequest(method, path, "not-a-token", own))
 			if w.Code != http.StatusUnauthorized {
 				t.Errorf("%s %s: same-origin cookie with an invalid token = %d; want 401", method, path, w.Code)
 			}
 		} else {
-			// A cross-site cookie read reaches the handler; cors() withholds the response from the foreign page.
+			// A cross-site cookie read is either served (cors() withholds the response from the foreign page) or refused
+			// because the cookie is no API credential; it never carries an Access-Control-Allow-Origin.
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, xsubCookieRequest(method, path, adminTok, map[string]string{"Origin": "http://attacker.invalid", "Sec-Fetch-Site": "cross-site"}))
-			if w.Code != http.StatusTeapot {
-				t.Errorf("%s %s: cross-site cookie read = %d; want the handler (reads are not CSRF)", method, path, w.Code)
+			if w.Code != http.StatusTeapot && w.Code != http.StatusUnauthorized {
+				t.Errorf("%s %s: cross-site cookie read = %d; want the handler or 401", method, path, w.Code)
 			}
 			if got := w.Header().Get("Access-Control-Allow-Origin"); got != "" {
 				t.Errorf("%s %s: cross-site read got Access-Control-Allow-Origin %q", method, path, got)
 			}
+			// Reads with the Bearer header keep working.
+			r := httptest.NewRequest(method, "http://"+xsubConsoleHost+path, nil)
+			r.Header.Set("Authorization", "Bearer "+adminTok)
+			w = httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != http.StatusTeapot {
+				t.Errorf("%s %s: Bearer read = %d; want the handler", method, path, w.Code)
+			}
 		}
 		if class == "admin" {
 			nAdmin++
-			m := method
-			hdr := own
+			// The class gate is unchanged: an analyst is refused on an admin route, with the Bearer header and from the
+			// console's own origin with the cookie (403 forbidden_role, or 401 where the cookie is no credential).
+			r := httptest.NewRequest(method, "http://"+xsubConsoleHost+path, strings.NewReader(`{}`))
+			r.Header.Set("Authorization", "Bearer "+analystTok)
 			w := httptest.NewRecorder()
-			h.ServeHTTP(w, xsubCookieRequest(m, path, analystTok, hdr))
+			h.ServeHTTP(w, r)
 			if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), `"code":"`+codeForbiddenRole+`"`) {
-				t.Errorf("%s %s: same-origin analyst cookie on an admin route = %d %s; want 403 %s", m, path, w.Code, w.Body.String(), codeForbiddenRole)
+				t.Errorf("%s %s: analyst Bearer on an admin route = %d %s; want 403 %s", method, path, w.Code, w.Body.String(), codeForbiddenRole)
+			}
+			w = httptest.NewRecorder()
+			h.ServeHTTP(w, xsubCookieRequest(method, path, analystTok, own))
+			if w.Code == http.StatusTeapot || w.Code < 400 {
+				t.Errorf("%s %s: same-origin analyst cookie on an admin route = %d; want a refusal", method, path, w.Code)
 			}
 		}
 	}
@@ -239,14 +257,9 @@ func TestXSubCSRFRealHandlersChangeNothing(t *testing.T) {
 	if n != 0 {
 		t.Errorf("a cross-site cookie write added %d intercept rule(s) to task %s", n, task.ID)
 	}
-	// Control: the same write from the console's own origin is accepted.
-	w = httptest.NewRecorder()
-	r = xsubCookieRequest("POST", "/api/tasks/"+task.ID+"/intercept-rules", adminTok, map[string]string{"Origin": "http://" + xsubConsoleHost, "Sec-Fetch-Site": "same-origin"})
-	r.Header.Set("Content-Type", "application/json")
-	r.Body = xsubBody(`{"action":"allow","kind":"exact_domain","pattern":"ok.xsub.invalid","enabled":true}`)
-	h.ServeHTTP(w, r)
-	if w.Code != 200 {
-		t.Errorf("same-origin intercept rule write = %d %s; want 200", w.Code, w.Body.String())
+	// Control: the same write as the panel sends it (Bearer header) is accepted.
+	if w := xsubBearer(t, s, "POST", "/api/tasks/"+task.ID+"/intercept-rules", `{"action":"allow","kind":"exact_domain","pattern":"ok.xsub.invalid","enabled":true}`); w.Code != 200 {
+		t.Errorf("Bearer intercept rule write = %d %s; want 200", w.Code, w.Body.String())
 	}
 }
 
