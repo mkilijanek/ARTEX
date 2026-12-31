@@ -9,12 +9,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/mkilijanek/artex/ipembed"
 	"github.com/mkilijanek/artex/useragent"
 )
 
@@ -47,27 +49,63 @@ func allowLocalTargets() bool {
 	return v == "1" || strings.EqualFold(v, "true")
 }
 
+// metadataPrefixes are cloud metadata / platform service addresses (GHSA-3v2q): the
+// link-local IMDS and ECS credential endpoints, Alibaba Cloud metadata, Azure
+// wireserver, AWS IPv6 IMDS and GCP IPv6 metadata. They are refused in every spelling
+// even with the ARTEX_NOTIFY_ALLOW_LOCAL escape hatch, which exists for local relays,
+// not for credential services; the surrounding intranet ranges (100.64.0.0/10, ULA)
+// stay allowed.
+var metadataPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("169.254.169.254/32"),
+	netip.MustParsePrefix("169.254.170.2/32"),
+	netip.MustParsePrefix("100.100.100.200/32"),
+	netip.MustParsePrefix("168.63.129.16/32"),
+	netip.MustParsePrefix("fd00:ec2::254/128"),
+	netip.MustParsePrefix("fd20:ce::254/128"),
+}
+
 // isBlockedDialIP reports whether the target IP belongs to the ranges "not
 // allowed for delivery by default".
 //
-// Only loopback, link-local (including the cloud metadata 169.254.169.254),
-// unspecified, and multicast are rejected. RFC1918 private networks are **not**
-// rejected: self-hosted Mattermost / SMTP relays on an intranet are very common
-// legitimate uses, and blocking them too would make the feature flat-out
-// unusable in real environments. This trade-off is deliberate — the protection
-// must stop the truly sensitive targets without killing normal deployments along
-// the way.
+// Loopback, link-local (including the cloud metadata 169.254.169.254),
+// unspecified, multicast and the metadataPrefixes are rejected, in every spelling:
+// the address itself and every IPv4 address embedded in it (v4-mapped, NAT64,
+// 6to4, Teredo, ISATAP, IPv4-compatible; see ipembed.Forms), so that an IPv6
+// translation prefix cannot carry a refused IPv4 destination (GHSA-3v2q). RFC1918
+// private networks are **not** rejected: self-hosted Mattermost / SMTP relays on an
+// intranet are very common legitimate uses, and blocking them too would make the
+// feature flat-out unusable in real environments. This trade-off is deliberate —
+// the protection must stop the truly sensitive targets without killing normal
+// deployments along the way.
 func isBlockedDialIP(ip net.IP) bool {
-	if ip == nil {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
 		return true
 	}
-	// IPv4-mapped IPv6 (::ffff:127.0.0.1) must be converted back to IPv4 before
-	// the check, otherwise it bypasses it.
-	if v4 := ip.To4(); v4 != nil {
-		ip = v4
+	for _, a := range ipembed.Forms(addr) {
+		if a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() ||
+			a.IsInterfaceLocalMulticast() || a.IsUnspecified() || a.IsMulticast() {
+			return true
+		}
 	}
-	return ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsInterfaceLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+	return isMetadataIP(ip)
+}
+
+// isMetadataIP reports whether ip, or an IPv4 address embedded in it, is a cloud
+// metadata service (metadataPrefixes). An unparsable address counts as one.
+func isMetadataIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	for _, a := range ipembed.Forms(addr) {
+		for _, p := range metadataPrefixes {
+			if p.Contains(a) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // blockInternalDial is the Control hook of the http.Transport dialer, checking
@@ -80,9 +118,6 @@ func isBlockedDialIP(ip net.IP) bool {
 // (cross-host redirects are already refused, but a same-host redirect can still
 // point the path elsewhere).
 func blockInternalDial(_, address string, _ syscall.RawConn) error {
-	if allowLocalTargets() {
-		return nil
-	}
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
 		return err
@@ -91,8 +126,14 @@ func blockInternalDial(_, address string, _ syscall.RawConn) error {
 	if ip == nil {
 		return fmt.Errorf("cannot parse target address %q", host)
 	}
+	if isMetadataIP(ip) {
+		return fmt.Errorf("refusing to deliver to cloud metadata address %s", ip)
+	}
+	if allowLocalTargets() {
+		return nil
+	}
 	if isBlockedDialIP(ip) {
-		return fmt.Errorf("refusing to deliver to loopback/link-local address %s (if you really need to deliver to a local service, set %s=1)", ip, AllowLocalTargetsEnv)
+		return fmt.Errorf("refusing to deliver to loopback/link-local/metadata address %s (if you really need to deliver to a local service, set %s=1)", ip, AllowLocalTargetsEnv)
 	}
 	return nil
 }
