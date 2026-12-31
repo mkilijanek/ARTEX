@@ -61,21 +61,87 @@ func (in TaskCredentialInput) normalize() (TaskCredentialInput, error) {
 	return in, nil
 }
 
+// taskCredentialLockClass serialises credential writes of one task, so the
+// case-insensitive protection check below and the write it guards cannot
+// interleave with another writer of the same task.
+const taskCredentialLockClass = 0x54435244 // "TCRD"
+
+// credentialKeySQL is the canonical (domain, username) of a row, the form the
+// protection check compares: domain lower-cased without a trailing dot, username
+// lower-cased. The unique index stays exact; this only governs agent writes.
+const credentialKeySQL = `lower(rtrim(domain, '.')) = lower(rtrim($2, '.')) AND lower(username) = lower($3)`
+
+func credentialKey(domain, username string) string {
+	return strings.ToLower(strings.TrimRight(strings.TrimSpace(domain), ".")) + "\x00" + strings.ToLower(strings.TrimSpace(username))
+}
+
 // UpsertTaskCredential inserts or updates the (task, domain, username) entry: an
 // agent re-registering the same account overwrites the password in place instead
 // of piling up a second row.
 //
 // An agent write (source=agent) may fill an empty-password operator placeholder or
 // update an agent-recorded row, but never changes a populated operator-provided
-// (source=user) row: the conflict update is skipped in the same statement and
-// ErrTaskCredentialProtected is returned (GHSA-m3vx). Operator writes are unchanged.
+// (source=user) row, and never adds a row next to one whose domain or username
+// differs only in case or a trailing dot: ErrTaskCredentialProtected is returned
+// (GHSA-m3vx). A case-variant agent write to an empty operator placeholder fills
+// that placeholder under the operator's spelling. Operator writes are unchanged.
 func (d *DB) UpsertTaskCredential(taskID int64, in TaskCredentialInput) (TaskCredential, error) {
 	in, err := in.normalize()
 	if err != nil {
 		return TaskCredential{}, err
 	}
+	tx, err := d.Begin()
+	if err != nil {
+		return TaskCredential{}, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock($1, $2)`, int32(taskCredentialLockClass), int32(taskID)); err != nil {
+		return TaskCredential{}, err
+	}
+	const cols = `id, task_id, domain, username, password, source, note, created_at, updated_at`
 	var c TaskCredential
-	err = d.QueryRow(`
+	scan := func(r *sql.Row) error {
+		return r.Scan(&c.ID, &c.TaskID, &c.Domain, &c.Username, &c.Password, &c.Source, &c.Note, &c.CreatedAt, &c.UpdatedAt)
+	}
+	if in.Source == "agent" {
+		// The operator's rows for the same canonical account, populated ones first.
+		var opID int64
+		var opPassword string
+		err := tx.QueryRow(`SELECT id, password FROM task_credentials
+			WHERE task_id = $1 AND source = 'user' AND `+credentialKeySQL+`
+			ORDER BY (password <> '') DESC, id LIMIT 1`, taskID, in.Domain, in.Username).Scan(&opID, &opPassword)
+		switch {
+		case err == nil && opPassword != "":
+			return TaskCredential{}, ErrTaskCredentialProtected
+		case err == nil:
+			// Empty operator placeholder: fill it in place, keeping the operator's spelling.
+			if err := scan(tx.QueryRow(`UPDATE task_credentials
+				SET password = $2, source = 'agent',
+				    note = CASE WHEN $3::text = '' THEN note ELSE $3::text END, updated_at = now()
+				WHERE id = $1 RETURNING `+cols, opID, in.Password, in.Note)); err != nil {
+				return TaskCredential{}, err
+			}
+			return c, tx.Commit()
+		case !errors.Is(err, sql.ErrNoRows):
+			return TaskCredential{}, err
+		}
+		// An agent row for the same canonical account under another spelling is updated in place.
+		var agentID int64
+		err = tx.QueryRow(`SELECT id FROM task_credentials
+			WHERE task_id = $1 AND source = 'agent' AND `+credentialKeySQL+` ORDER BY id LIMIT 1`,
+			taskID, in.Domain, in.Username).Scan(&agentID)
+		if err == nil {
+			if err := scan(tx.QueryRow(`UPDATE task_credentials
+				SET password = $2, note = CASE WHEN $3::text = '' THEN note ELSE $3::text END, updated_at = now()
+				WHERE id = $1 RETURNING `+cols, agentID, in.Password, in.Note)); err != nil {
+				return TaskCredential{}, err
+			}
+			return c, tx.Commit()
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return TaskCredential{}, err
+		}
+	}
+	err = scan(tx.QueryRow(`
 		INSERT INTO task_credentials (task_id, domain, username, password, source, note)
 		VALUES ($1, $2, $3, $4, $5, $6)
 		ON CONFLICT (task_id, domain, username) DO UPDATE
@@ -86,13 +152,15 @@ func (d *DB) UpsertTaskCredential(taskID int64, in TaskCredentialInput) (TaskCre
 		WHERE EXCLUDED.source <> 'agent'
 		   OR task_credentials.source <> 'user'
 		   OR task_credentials.password = ''
-		RETURNING id, task_id, domain, username, password, source, note, created_at, updated_at`,
-		taskID, in.Domain, in.Username, in.Password, in.Source, in.Note).
-		Scan(&c.ID, &c.TaskID, &c.Domain, &c.Username, &c.Password, &c.Source, &c.Note, &c.CreatedAt, &c.UpdatedAt)
+		RETURNING `+cols,
+		taskID, in.Domain, in.Username, in.Password, in.Source, in.Note))
 	if errors.Is(err, sql.ErrNoRows) && in.Source == "agent" {
 		return TaskCredential{}, ErrTaskCredentialProtected
 	}
-	return c, err
+	if err != nil {
+		return TaskCredential{}, err
+	}
+	return c, tx.Commit()
 }
 
 // TaskCredentials lists a task's credentials, oldest first (the user-declared
@@ -136,6 +204,27 @@ func (s *ExplorationStore) UpsertTaskCredential(taskID int64, in TaskCredentialI
 	return s.db.UpsertTaskCredential(taskID, in)
 }
 
+// TaskCredentials is the agent-facing list: where an operator row and an agent
+// row name the same account up to case or a trailing dot (rows written before
+// GHSA-m3vx was fixed), only the operator row is returned. The operator's own
+// list (DB.TaskCredentials) shows every row.
 func (s *ExplorationStore) TaskCredentials(taskID int64) ([]TaskCredential, error) {
-	return s.db.TaskCredentials(taskID)
+	list, err := s.db.TaskCredentials(taskID)
+	if err != nil {
+		return nil, err
+	}
+	operator := map[string]bool{}
+	for _, c := range list {
+		if c.Source == "user" {
+			operator[credentialKey(c.Domain, c.Username)] = true
+		}
+	}
+	out := list[:0:0]
+	for _, c := range list {
+		if c.Source != "user" && operator[credentialKey(c.Domain, c.Username)] {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out, nil
 }

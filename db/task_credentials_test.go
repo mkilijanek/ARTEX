@@ -138,10 +138,11 @@ func TestUpsertTaskCredentialAllowedFlows(t *testing.T) {
 		t.Fatalf("operator self-update: %+v", c)
 	}
 
-	// A different key (other username, other domain spelling, other task) is a
-	// separate row and leaves the operator row untouched.
+	// A different key (other username, other domain, other task) is a separate
+	// row and leaves the operator row untouched. A spelling that differs only in
+	// case is the same account: see TestUpsertTaskCredentialCaseVariants.
 	mustUpsertCred(t, d, task, db.TaskCredentialInput{Domain: "app.example.com", Username: "alice2", Password: credAgentPass, Source: "agent"})
-	mustUpsertCred(t, d, task, db.TaskCredentialInput{Domain: "App.Example.com", Username: "alice", Password: credAgentPass, Source: "agent"})
+	mustUpsertCred(t, d, task, db.TaskCredentialInput{Domain: "api.example.com", Username: "alice", Password: credAgentPass, Source: "agent"})
 	mustUpsertCred(t, d, other, db.TaskCredentialInput{Domain: "app.example.com", Username: "alice", Password: credAgentPass, Source: "agent"})
 	assertOperatorRowIntact(t, d, task, "app.example.com", "alice")
 }
@@ -183,5 +184,84 @@ func TestUpsertTaskCredentialConcurrentAgentWrites(t *testing.T) {
 	}
 	if list, _ := d.TaskCredentials(task); len(list) != 2 {
 		t.Fatalf("rows = %d, want 2", len(list))
+	}
+}
+
+// Case variants (G1 review of #905): the operator's account must not be shadowed
+// by an agent row whose domain or username differs only in case or a trailing
+// dot. The protection check compares usernames case-insensitively and domains
+// canonically; an empty-password operator placeholder is filled in place under
+// the operator's spelling; the agent-facing reader prefers the operator row.
+func TestUpsertTaskCredentialCaseVariants(t *testing.T) {
+	d, _ := newReportDB(t, "credm3vxcase")
+	task, _ := newReportTask(t, d, "M3VXCASE")
+	mustUpsertCred(t, d, task, db.TaskCredentialInput{Domain: "app.example.com", Username: "admin", Password: credOpPass, Source: "user", Note: credOpNote})
+
+	for _, v := range []struct{ domain, username string }{
+		{"app.example.com", "Admin"},
+		{"app.example.com", "ADMIN"},
+		{"App.Example.COM", "admin"},
+		{"app.example.com.", "admin"},
+		{"APP.EXAMPLE.COM.", "aDmIn"},
+	} {
+		_, err := d.UpsertTaskCredential(task, db.TaskCredentialInput{Domain: v.domain, Username: v.username, Password: credAgentPass, Source: "agent"})
+		if !errors.Is(err, db.ErrTaskCredentialProtected) {
+			t.Errorf("agent write %s/%s: err=%v, want ErrTaskCredentialProtected", v.domain, v.username, err)
+		}
+	}
+	assertOperatorRowIntact(t, d, task, "app.example.com", "admin")
+	if list, _ := d.TaskCredentials(task); len(list) != 1 {
+		t.Fatalf("rows = %d, want 1 (no case-variant agent row)", len(list))
+	}
+
+	// A case-variant agent write fills an empty operator placeholder in place.
+	mustUpsertCred(t, d, task, db.TaskCredentialInput{Domain: "shop.example.com", Username: "Buyer", Source: "user", Note: credOpNote})
+	c := mustUpsertCred(t, d, task, db.TaskCredentialInput{Domain: "Shop.Example.com.", Username: "buyer", Password: credAgentPass, Source: "agent"})
+	if c.Domain != "shop.example.com" || c.Username != "Buyer" || c.Password != credAgentPass || c.Source != "agent" || c.Note != credOpNote {
+		t.Fatalf("placeholder fill via case variant: %+v", c)
+	}
+	// The agent then updates its own row through another spelling.
+	c = mustUpsertCred(t, d, task, db.TaskCredentialInput{Domain: "shop.example.com", Username: "BUYER", Password: "Agent-New-4!", Source: "agent"})
+	if c.Username != "Buyer" || c.Password != "Agent-New-4!" {
+		t.Fatalf("agent self-update via case variant: %+v", c)
+	}
+	if list, _ := d.TaskCredentials(task); len(list) != 2 {
+		t.Fatalf("rows = %d, want 2", len(list))
+	}
+	// Different usernames stay separate.
+	mustUpsertCred(t, d, task, db.TaskCredentialInput{Domain: "app.example.com", Username: "admin2", Password: credAgentPass, Source: "agent"})
+}
+
+// Rows that already coexist (written before this fix): the agent-facing reader
+// returns the operator row and drops the case-variant agent row; the operator
+// list (DB.TaskCredentials) still shows both.
+func TestAgentTaskCredentialsPreferOperatorRow(t *testing.T) {
+	d, _ := newReportDB(t, "credm3vxread")
+	task, expID := newReportTask(t, d, "M3VXREAD")
+	mustUpsertCred(t, d, task, db.TaskCredentialInput{Domain: "app.example.com", Username: "admin", Password: credOpPass, Source: "user", Note: credOpNote})
+	if _, err := d.Exec(`INSERT INTO task_credentials (task_id, domain, username, password, source, note) VALUES ($1,'App.Example.com.','Admin',$2,'agent','')`, task, credAgentPass); err != nil {
+		t.Fatal(err)
+	}
+	mustUpsertCred(t, d, task, db.TaskCredentialInput{Domain: "other.example.com", Username: "bot", Password: "Agent-Bot-5!", Source: "agent"})
+
+	all, err := d.TaskCredentials(task)
+	if err != nil || len(all) != 3 {
+		t.Fatalf("operator list: %d rows, err=%v", len(all), err)
+	}
+	es := d.Exploration(expID)
+	got, err := es.TaskCredentials(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("agent list = %+v, want the operator admin row and bot", got)
+	}
+	for _, c := range got {
+		if c.Password == credAgentPass {
+			t.Fatalf("agent list returned the shadowing agent row: %+v", c)
+		}
+	}
+	if got[0].Username != "admin" || got[0].Source != "user" || got[1].Username != "bot" {
+		t.Fatalf("agent list order/content: %+v", got)
 	}
 }
