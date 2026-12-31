@@ -133,3 +133,23 @@ func (s *Server) delegateTaskAccess(ctx context.Context, rawID string, target *T
 	}
 	return denied
 }
+
+// callerFindingAccess reports whether the run of ctx may read and write a finding of task
+// findingTaskID (nil: the finding belongs to no task). Unscoped runs may do both; a scoped run reads
+// findings of its tasks and their source tasks and writes only those of its own tasks (GHSA-g669).
+func (s *Server) callerFindingAccess(ctx context.Context, findingTaskID *int64) (readable, writable bool) {
+	callers, scoped := delegateCallerTasks(ctx)
+	if !scoped {
+		return true, true
+	}
+	for _, id := range callers {
+		caller, ok := s.m.Task(strconv.FormatInt(id, 10))
+		if !ok {
+			continue
+		}
+		_, inherited, allowed := findingProvenanceInTask(caller, findingTaskID)
+		readable = readable || allowed
+		writable = writable || (allowed && !inherited)
+	}
+	return readable, writable
+}

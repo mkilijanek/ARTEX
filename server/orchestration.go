@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -445,6 +447,24 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			nodeID := parseProfileID(a.FindingID) // reuses the "number or numeric string" parser
 			if nodeID <= 0 {
 				return actool.Errorf("invalid finding_id"), nil
+			}
+			if _, scoped := delegateCallerTasks(ctx); scoped {
+				// A run acting for a task writes reports of its own task's findings only (GHSA-g669).
+				var taskID *int64 // stays nil (refused) when no finding has this node
+				if id, err := s.m.pg.FindingIDByNodeID(nodeID); err == nil {
+					f, err := s.m.pg.GetFinding(id)
+					if err != nil {
+						return actool.Errorf(err.Error()), nil
+					}
+					if f != nil {
+						taskID = f.TaskID
+					}
+				} else if !errors.Is(err, sql.ErrNoRows) {
+					return actool.Errorf(err.Error()), nil
+				}
+				if _, writable := s.callerFindingAccess(ctx, taskID); !writable {
+					return actool.Errorf(fmt.Sprintf("the current task cannot update finding %d: it belongs to another task", nodeID)), nil
+				}
 			}
 			n, err := s.m.pg.SetFindingReportVersionByNodeID(ctx, nodeID, a.Report, a.EvidenceVersion)
 			if err != nil {

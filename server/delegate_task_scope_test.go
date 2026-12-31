@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/mkilijanek/Norma/llm"
 
@@ -396,8 +397,25 @@ func TestTriggeredReporterDispatchPathScoped(t *testing.T) {
 
 	title := "g669 e2e " + as
 	setPlan(nodeCall("u1", bs, bNode), nodeCall("u2", as, aNode))
-	s.runTriggeredRun(triggeredRun{agentKey: "reporter", title: title, message: "synthetic finding event", taskID: a, taskIDs: []int64{a}, mergeable: true})
-	got := take()
+	// The scheduler's entry point (fireToolCalls → StartTriggeredRun), which queues and runs asynchronously.
+	s.StartTriggeredRun("reporter", title, "synthetic finding event", a, true, "scope A", "synthetic goal")
+	var got []string
+	for deadline := time.Now().Add(30 * time.Second); ; {
+		mu.Lock()
+		n, idle := len(seen), len(plan) == 0
+		mu.Unlock()
+		s.queueMu.Lock()
+		active := s.triggerActive["reporter"]
+		s.queueMu.Unlock()
+		if n >= 2 && idle && active == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("triggered run did not finish: results=%d active=%d", n, active)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	got = take()
 	if len(got) != 2 {
 		t.Fatalf("tool results: %q", got)
 	}
@@ -434,5 +452,81 @@ func TestTriggeredReporterDispatchPathScoped(t *testing.T) {
 	s.runConversationSync(oc, "look at task "+bs, s.convBusyKey(oc.ID))
 	if got := take(); len(got) != 1 || !strings.Contains(got[0], "MARKER-TASK-B-ONLY") {
 		t.Fatalf("operator orchestrator lost cross-task read: %q", got)
+	}
+}
+
+// The finding tools the reporter holds by default follow the same scope: evidence read and bind
+// (agentFindingTrafficAccess) and report writes (update_finding_report).
+func TestFindingToolsScopedToCallerTasks(t *testing.T) {
+	s, f, _ := trafficEvidenceServer(t)
+	pg := s.m.pg
+	if err := pg.SetBool(settingAgentTrafficBinding, true); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pg.SetBool(settingAgentTrafficBinding, false) })
+	finding, err := pg.GetFinding(f.FindingID)
+	if err != nil || finding == nil || finding.TaskID == nil {
+		t.Fatal(finding, err)
+	}
+	own := *finding.TaskID
+	_, other := delegateScopeTask(t, s, "scope other")
+	_, child := delegateScopeTask(t, s, "scope child", own)
+	report := func() string {
+		got, err := pg.GetFinding(f.FindingID)
+		if err != nil || got == nil {
+			t.Fatal(got, err)
+		}
+		return got.Report
+	}
+	get := map[string]any{"finding_id": f.FindingID}
+	bind := map[string]any{"finding_id": f.FindingID, "traffic_refs": []map[string]any{{"traffic_id": "none", "role": "proof"}}}
+	upd := map[string]any{"finding_id": f.NodeID, "report": "FOREIGN-REPORT"}
+	for name, ctx := range map[string]context.Context{
+		"triggered-other":   withTriggerTaskScope(context.Background(), []int64{other}),
+		"triggered-no-task": withTriggerTaskScope(context.Background(), nil),
+		"task-bound-other":  taskBoundCtx(other),
+		"retest-other":      agent.WithRulesTaskID(context.Background(), other),
+	} {
+		for _, c := range []struct {
+			tool actool.CoreTool
+			in   map[string]any
+			want string
+		}{
+			{s.toolGetFindingTraffic(), get, "cannot read this finding"},
+			{s.toolBindFindingTraffic(), bind, "cannot read this finding"},
+			{s.toolUpdateFindingReport(), upd, "cannot update finding"},
+			{s.toolUpdateFindingReport(), map[string]any{"finding_id": 1 << 40, "report": "x"}, "cannot update finding"},
+		} {
+			if out, isErr := delegateScopeCall(t, ctx, c.tool, c.in); !isErr || !strings.Contains(out, c.want) {
+				t.Errorf("%s %s: error=%v out=%s", name, c.tool.Name(), isErr, out)
+			}
+		}
+	}
+	if strings.Contains(report(), "FOREIGN-REPORT") {
+		t.Fatal("a foreign run overwrote the report")
+	}
+	// The inheriting task reads the evidence but writes neither evidence nor report.
+	childCtx := withTriggerTaskScope(context.Background(), []int64{child})
+	if out, isErr := delegateScopeCall(t, childCtx, s.toolGetFindingTraffic(), get); isErr {
+		t.Fatalf("source finding read: %s", out)
+	}
+	if out, isErr := delegateScopeCall(t, childCtx, s.toolBindFindingTraffic(), bind); !isErr || !strings.Contains(out, "read-only") {
+		t.Fatalf("source finding bind: %s", out)
+	}
+	if out, isErr := delegateScopeCall(t, childCtx, s.toolUpdateFindingReport(), upd); !isErr || !strings.Contains(out, "cannot update finding") {
+		t.Fatalf("source finding report: %s", out)
+	}
+	// Own task and operator conversations write the report.
+	for name, ctx := range map[string]context.Context{
+		"triggered-own": withTriggerTaskScope(context.Background(), []int64{own}),
+		"operator":      context.Background(),
+	} {
+		if out, isErr := delegateScopeCall(t, ctx, s.toolGetFindingTraffic(), get); isErr {
+			t.Fatalf("%s read: %s", name, out)
+		}
+		text := "REPORT-" + name
+		if out, isErr := delegateScopeCall(t, ctx, s.toolUpdateFindingReport(), map[string]any{"finding_id": f.NodeID, "report": text}); isErr || report() != text {
+			t.Fatalf("%s report: %s", name, out)
+		}
 	}
 }
