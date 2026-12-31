@@ -394,7 +394,9 @@ func buildDSLWhereBase(node *astNode, base int) (string, []any, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	return clause, b.args, nil
+	// One parenthesised expression (GHSA-fjhc): callers append " AND …" scope and
+	// type filters, and a bare top-level OR would bind them to its last branch only.
+	return "(" + clause + ")", b.args, nil
 }
 
 // ── helpers (shared with parser) ─────────────────────────────────────────────
@@ -489,6 +491,7 @@ func (s *AssetStore) CountDSL(dsl, typ string, taskID int64) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	where = "(" + where + ")" // filters below must apply to the whole DSL expression
 	if typ != "" {
 		args = append(args, typ)
 		where += fmt.Sprintf(" AND type = $%d", len(args))
@@ -521,6 +524,7 @@ func (s *AssetStore) QueryDSL(dsl, typ string, taskID int64, limit, offset int) 
 	if err != nil {
 		return nil, err
 	}
+	where = "(" + where + ")" // filters below must apply to the whole DSL expression
 	if typ != "" {
 		args = append(args, typ)
 		where += fmt.Sprintf(" AND type = $%d", len(args))
@@ -575,6 +579,7 @@ func (s *AssetStore) QueryDSLInScope(dsl, typ string, taskID int64, limit, offse
 	if err != nil {
 		return nil, err
 	}
+	where = "(" + where + ")" // the type and scope filters below must apply to the whole DSL expression
 	args := []any{taskID}
 	args = append(args, dslArgs...)
 	if typ != "" {

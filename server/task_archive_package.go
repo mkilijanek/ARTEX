@@ -25,8 +25,16 @@ import (
 const (
 	archiveDirMode  = 0o700
 	archiveFileMode = 0o600
+)
+
+// Limits of one task archive. Extraction refuses a package beyond them, so packaging enforces the
+// same entry and byte limits (an archive that packs but can never be restored loses the task's
+// files, which are removed once the archive is committed) and a directory depth limit (the walk
+// holds one open directory and one path per level). They are variables so the tests can lower them.
+var (
 	maxArchiveFiles = 1_000_000
 	maxArchiveBytes = int64(1 << 47) // 128 TiB safety ceiling for corrupt headers.
+	maxArchiveDepth = 256
 )
 
 type archiveFileMove struct {
@@ -568,6 +576,10 @@ func stageTaskArchivePackageDelete(archivePath string, archiveID int64) (string,
 // and Lstat said it was when it was opened, or that changed while being read.
 var errArchiveEntryChanged = errors.New("entry changed during packaging")
 
+// errArchiveLimit: the tree is beyond what a task archive may hold (maxArchiveFiles, maxArchiveBytes,
+// maxArchiveDepth); nothing is committed.
+var errArchiveLimit = errors.New("task archive limit exceeded")
+
 // archiveBeforeOpenHook is a test seam, called after an entry was checked with Lstat
 // and before it is opened. It is nil in production.
 var archiveBeforeOpenHook func(dir, name string)
@@ -577,6 +589,20 @@ type archiveWalker struct {
 	root         string
 	originalSize int64
 	skipped      int64
+	entries      int   // tar entries written so far
+	bytes        int64 // file bytes written so far
+}
+
+// admit counts one more tar entry of size bytes against the extraction limits; one entry is kept
+// for the manifest, which is checked when it is written.
+func (w *archiveWalker) admit(display string, size int64) error {
+	if w.entries+1 > maxArchiveFiles-1 || size < 0 || w.bytes+size > maxArchiveBytes {
+		log.Printf("[task-archive] refused: the tree is beyond the archive limits (%d entries, %d bytes) at %q", maxArchiveFiles, maxArchiveBytes, display[:min(len(display), 256)])
+		return fmt.Errorf("%w: more than %d entries or %d bytes", errArchiveLimit, maxArchiveFiles, maxArchiveBytes)
+	}
+	w.entries++
+	w.bytes += size
+	return nil
 }
 
 func (w *archiveWalker) refuse(rel, cause string) error {
@@ -593,7 +619,25 @@ func (w *archiveWalker) walkDir(dir *os.Root, rel string) error {
 	if err != nil {
 		return err
 	}
-	entries, readErr := listing.ReadDir(-1)
+	// Read in batches and stop once the directory alone holds more entries than the archive may,
+	// so a directory with millions of names is refused without listing all of them.
+	var entries []fs.DirEntry
+	var readErr error
+	for {
+		batch, err := listing.ReadDir(4096)
+		entries = append(entries, batch...)
+		if len(entries) > maxArchiveFiles-1-w.entries {
+			_ = listing.Close()
+			log.Printf("[task-archive] refused: a directory holds more entries than the archive limit (%d): %q", maxArchiveFiles, rel[:min(len(rel), 256)])
+			return fmt.Errorf("%w: more than %d entries", errArchiveLimit, maxArchiveFiles)
+		}
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				readErr = err
+			}
+			break
+		}
+	}
 	if err := errors.Join(readErr, listing.Close()); err != nil {
 		return err
 	}
@@ -632,6 +676,11 @@ func (w *archiveWalker) walkDir(dir *os.Root, rel string) error {
 }
 
 func (w *archiveWalker) archiveDir(parent *os.Root, name, display string, info fs.FileInfo) error {
+	// Checked before the directory is opened: the walk holds one open directory per level.
+	if depth := strings.Count(display, "/") + 1; depth > maxArchiveDepth {
+		log.Printf("[task-archive] refused: directory deeper than %d levels: %q", maxArchiveDepth, display[:min(len(display), 256)])
+		return fmt.Errorf("%w: a directory is deeper than %d levels", errArchiveLimit, maxArchiveDepth)
+	}
 	child, err := parent.OpenRoot(name)
 	if err != nil {
 		return w.refuse(display, "directory could not be opened in place: "+err.Error())
@@ -649,6 +698,9 @@ func (w *archiveWalker) archiveDir(parent *os.Root, name, display string, info f
 		return err
 	}
 	header.Name = display
+	if err := w.admit(display, 0); err != nil {
+		return err
+	}
 	if err := w.tw.WriteHeader(header); err != nil {
 		return err
 	}
@@ -681,6 +733,9 @@ func (w *archiveWalker) archiveFile(dir *os.Root, name, display string, info fs.
 		return err
 	}
 	header.Name = display
+	if err := w.admit(display, opened.Size()); err != nil {
+		return err
+	}
 	if err := w.tw.WriteHeader(header); err != nil {
 		return err
 	}
@@ -764,6 +819,9 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 		return 0, 0, "", err
 	}
 	manifest = append(manifest, '\n')
+	if walker.bytes+int64(len(manifest)) > maxArchiveBytes {
+		return 0, 0, "", fmt.Errorf("%w: more than %d bytes", errArchiveLimit, maxArchiveBytes)
+	}
 	if err := tarWriter.WriteHeader(&tar.Header{
 		Name: "manifest.json", Typeflag: tar.TypeReg, Mode: archiveFileMode, Size: int64(len(manifest)), ModTime: time.Now(),
 	}); err != nil {

@@ -136,6 +136,12 @@ func (s *Server) syncSSDatasource(w http.ResponseWriter, r *http.Request) {
 	if m == nil {
 		m = &db.MCPServer{Name: scopeSentryMCPName, Transport: "http", Env: json.RawMessage(`{"X-API-Key":""}`)}
 	}
+	// The stored key only goes to the origin it was saved for (GHSA-7m4q): a new origin needs
+	// the key again.
+	if body.URL != "" && body.APIKey == "" && envHasValue(m.Env) && !sameSecretOrigin(m.URL, body.URL) {
+		writeErr(w, 400, "api_key required: the stored API key is only sent to the URL it was saved for; enter it again when changing the ScopeSentry URL")
+		return
+	}
 	if body.URL != "" {
 		m.URL = body.URL
 	}
