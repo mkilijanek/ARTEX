@@ -46,12 +46,25 @@ type llmEgressPolicy struct {
 	cp    ControlPlane
 	extra []DBEndpoint
 	set   bool
+	gen   uint64 // registration number: a new registration invalidates the cached denylist
 }
 
 var (
-	llmPolicyMu sync.RWMutex
-	llmPolicy   llmEgressPolicy
+	llmPolicyMu  sync.RWMutex
+	llmPolicy    llmEgressPolicy
+	llmPolicyGen uint64
 )
+
+// The denylist enumerates interfaces and resolves the database and runner names. It is built
+// once per registration and rebuilt after llmDenylistTTL, not on every dial.
+const llmDenylistTTL = 30 * time.Second
+
+var llmDenyCache struct {
+	sync.Mutex
+	gen   uint64
+	built time.Time
+	d     *denylist
+}
 
 // SetLLMEgressPolicy registers the control plane the LLM endpoint guard protects: cp as for
 // SetTargetPolicy (cp.DBCaptured must be true) plus extra (host, port) endpoints that are
@@ -60,7 +73,8 @@ var (
 func SetLLMEgressPolicy(cp ControlPlane, extra []DBEndpoint) {
 	llmPolicyMu.Lock()
 	defer llmPolicyMu.Unlock()
-	llmPolicy = llmEgressPolicy{cp: cp, extra: append([]DBEndpoint(nil), extra...), set: true}
+	llmPolicyGen++
+	llmPolicy = llmEgressPolicy{cp: cp, extra: append([]DBEndpoint(nil), extra...), set: true, gen: llmPolicyGen}
 }
 
 func currentLLMPolicy() llmEgressPolicy {
@@ -82,10 +96,17 @@ func llmDenylist(ctx context.Context) (*denylist, func(context.Context, string) 
 	}
 	cp := pol.cp
 	cp.DBEndpoints = append(append([]DBEndpoint(nil), cp.DBEndpoints...), pol.extra...)
-	d, err := buildDenylist(ctx, cp, RunInfo{})
-	if err != nil {
-		// The cause may name hosts or DSN parts; the caller gets a fixed reason.
-		return nil, nil, llmRefusal(LLMEndpointRefused, "the control-plane address list is unavailable")
+	llmDenyCache.Lock()
+	defer llmDenyCache.Unlock()
+	d := llmDenyCache.d
+	if d == nil || llmDenyCache.gen != pol.gen || time.Since(llmDenyCache.built) >= llmDenylistTTL {
+		var err error
+		if d, err = buildDenylist(ctx, cp, RunInfo{}); err != nil {
+			llmDenyCache.d = nil
+			// The cause may name hosts or DSN parts; the caller gets a fixed reason.
+			return nil, nil, llmRefusal(LLMEndpointRefused, "the control-plane address list is unavailable")
+		}
+		llmDenyCache.d, llmDenyCache.gen, llmDenyCache.built = d, pol.gen, time.Now()
 	}
 	resolve := cp.Resolver
 	if resolve == nil {
