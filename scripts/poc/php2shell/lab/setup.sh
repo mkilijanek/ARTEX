@@ -1,7 +1,24 @@
 #!/bin/bash
+# -----------------------------------------------------------------------------
+# MANUAL RESEARCH FIXTURE — NOT PART OF THE ARTEX RUNTIME
+# -----------------------------------------------------------------------------
+# This script builds a local PHP/nginx lab for offline analysis of the
+# session.upload_progress LFI-to-RCE chain. It is intentionally kept under
+# scripts/poc/php2shell/ and is NOT copied into the ARTEX container image.
+# It must only be run manually by a researcher on an isolated host, never
+# automatically by the ARTEX agent or against production targets.
+#
+# Before using this fixture:
+#   1. Replace the image placeholders below with digest-pinned, patched images.
+#   2. Verify PHP and nginx package versions are fixed for:
+#        CVE-2026-109618, CVE-2026-109619, CVE-2026-129289 (PHP-FPM)
+#        CVE-2026-123007, CVE-2026-123633 (nginx)
+#   3. Keep all published ports bound to 127.0.0.1.
+#   4. Never re-enable privileged containers or unconfined seccomp.
+# -----------------------------------------------------------------------------
 set -e
 
-echo "Setting up PHP 8.2.34 vulnerable lab environment..."
+echo "Setting up PHP/nginx offline research lab environment..."
 
 cd "$(dirname "$0")"
 
@@ -79,38 +96,43 @@ server {
 EOF
 
 # Docker Compose
+# NOTE: image lines are placeholders. Replace with digest-pinned, patched images
+# before running this fixture. Example:
+#   image: php:8.2-fpm@sha256:<digest-of-patched-8.2.35-or-later>
+#   image: nginx:alpine@sha256:<digest-of-patched-alpine-nginx>
 cat > docker-compose.yml << 'EOF'
 services:
   php:
-    image: php:8.2-fpm
+    # TODO: replace with digest-pinned patched image before use
+    image: php:PLACEHOLDER-REPLACE-WITH-DIGEST-PINNED-PATCHED-FPM
     container_name: php2shell-lab
-    ports: ["9000:9000"]
+    ports: ["127.0.0.1:9000:9000"]
     volumes:
       - ./webroot:/var/www/html
       - ./php.ini:/usr/local/etc/php/php.ini
-    security_opt: [seccomp:unconfined]
-    privileged: true
+    # No privileged containers, no unconfined seccomp.
     command: >
       bash -c "mkdir -p /tmp/sessions && chmod 1777 /tmp/sessions && php-fpm"
 
   nginx:
-    image: nginx:alpine
+    # TODO: replace with digest-pinned patched image before use
+    image: nginx:PLACEHOLDER-REPLACE-WITH-DIGEST-PINNED-PATCHED-ALPINE
     container_name: php2shell-nginx
-    ports: ["18080:80"]
+    ports: ["127.0.0.1:18080:80"]
     volumes:
       - ./webroot:/var/www/html
       - ./nginx.conf:/etc/nginx/conf.d/default.conf
     depends_on: [php]
 EOF
 
-echo "Starting containers..."
-docker compose up -d --build
-
 echo ""
-echo "Lab ready!"
-echo "  HTTP: http://127.0.0.1:18080"
-echo "  FCGI: 127.0.0.1:9000"
+echo "Manual research fixture prepared."
+echo "  1. Replace the placeholder images in docker-compose.yml with"
+echo "     digest-pinned, patched PHP-FPM and nginx images."
+echo "  2. Verify package versions fix CVE-2026-109618/109619/129289 (PHP)"
+echo "     and CVE-2026-123007/123633 (nginx)."
+echo "  3. Only then run: docker compose up -d"
+echo "  4. HTTP: http://127.0.0.1:18080"
+echo "  5. FCGI: 127.0.0.1:9000"
 echo ""
-echo "Run POCs:"
-echo "  python3 ../poc/verify_session_injection.py"
-echo "  python3 ../poc/verify_handler_mismatch.py"
+echo "Offline analysis only; do not point this lab at production systems."

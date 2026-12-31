@@ -35,6 +35,21 @@ All notable changes to this project are documented in this file. The format is b
   (`verify-config`) unless it names the version being released.
 - Runbook: `docs/release/RELEASE-PROCESS.md`.
 
+### Security: harden php2shell research fixture so it cannot be launched automatically by ARTEX runtime (Refs #984, Refs #981)
+
+- `scripts/poc/php2shell/lab/setup.sh` is now a **manual, isolated research fixture** and is
+  **not copied into the ARTEX container image**. It no longer defaults to `privileged: true`,
+  `seccomp:unconfined`, or host-wide published ports; all ports are bound to `127.0.0.1`.
+  The mutable `php:8.2-fpm` and `nginx:alpine` tags are replaced with placeholder comments
+  that require a digest-pinned, patched image before use.
+- `skills/php2shell/SKILL.md` no longer instructs the agent to run `lab/setup.sh` as a
+  prerequisite. It keeps version/patch assessment and offline analysis guidance, and
+  explicitly states the fixture is not shipped in the runtime image.
+- `skillsync/php2shell_lab_test.go` adds static regression tests that fail if the lab
+  compose text regains privileged mode, unconfined seccomp, host-wide ports, mutable tags,
+  or if the skill contains an automatic lab-launch instruction. An inert unsafe fixture is
+  tested to prove the policy catches regressions.
+
 ### Fixed: leftover ASM run-files ZIP stage files are removed at start (Refs #698, Refs #603, Refs #559; owner-approved freeze exception)
 
 - At start the server removes the stage files (`asm-zip-<digits>.zip`) that a hard kill, an OOM or a power loss left in

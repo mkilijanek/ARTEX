@@ -1,6 +1,6 @@
 ---
 name: php2shell
-description: "Invoke this skill when a task holds an LFI/file-inclusion finding on a PHP target (or needs to assess one) and the target may run PHP 5.4-8.5.11 with default session.upload_progress settings: turns a read-only LFI into verified RCE via the session-file-injection chain (CVE-2026-109618/109619), lab-first and gated by program policy. Also covers passive detection of the vulnerable configuration."
+description: "Invoke this skill when a task holds an LFI/file-inclusion finding on a PHP target (or needs to assess one) and the target may run PHP 5.4-8.5.11 with default session.upload_progress settings: turns a read-only LFI into verified RCE via the session-file-injection chain (CVE-2026-109618/109619), gated by program policy. Also covers passive detection of the vulnerable configuration."
 ---
 
 # php2shell: session.upload_progress LFI-to-RCE (CVE-2026-109618/109619)
@@ -23,9 +23,11 @@ as not affected, using the vendored PoCs under `scripts/poc/php2shell/`
    headers, error pages, X-Powered-By). Only targets on PHP 5.4.0-8.5.11
    (any build with session.upload_progress enabled, the default) are
    candidates.
-4. **Lab first**: run chain 1 against the local lab (`lab/setup.sh` builds a
-   vulnerable PHP 8.2 FPM+nginx environment) until the mechanism is
-   understood, then one-shot the authorized target.
+4. **Version/patch assessment**: determine the exact PHP/nginx package
+   versions on the target and compare them against the vendor fixes for
+   CVE-2026-109618, CVE-2026-109619, CVE-2026-129289 (PHP-FPM) and
+   CVE-2026-123007, CVE-2026-123633 (nginx). If the target is patched, report
+   posture only and do not attempt the chain.
 5. **Chains 2 and 3 (var_destroy UAF, serializer mismatch) are LAB-ONLY**:
    never fire memory-corruption or serializer-confusion primitives at a
    remote target. Detection of their preconditions is fine.
@@ -54,10 +56,19 @@ as not affected, using the vendored PoCs under `scripts/poc/php2shell/`
 The chains need an app-level file-inclusion primitive; without one the
 configuration is hardening-relevant, not exploitable. Report posture only.
 
+## Offline analysis
+
+A local research fixture is maintained under `scripts/poc/php2shell/lab/` for
+offline study of the mechanism. It is **not shipped in the ARTEX container**
+and must not be launched automatically by the agent. If you need to study the
+chain offline, request explicit authorization and an isolated environment;
+the fixture must use digest-pinned, patched images and loopback-bound ports
+only. Do not run it against production credentials or systems.
+
 ## Vendored artifacts
 
 - `poc/verify_session_injection.py` - chain 1 end-to-end against a lab URL
 - `poc/verify_handler_mismatch.py` - chain 3 (lab only)
 - `poc/verify_uaf_asan.php` - chain 2 under an ASAN PHP build (lab only)
-- `lab/setup.sh` - builds the vulnerable docker lab locally
+- `lab/setup.sh` - manual, isolated docker lab preparation (research use only)
 - `docs/ANALYSIS.md`, `README.upstream.md` - the upstream technical writeup
