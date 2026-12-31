@@ -343,6 +343,13 @@ export interface WorkspaceEntry {
 export interface WorkspaceListing {
   path: string;
   entries: WorkspaceEntry[];
+  // A listing is bounded (#842): truncated says entries were left out of this reply, total_seen counts the entries
+  // the server looked at (a lower bound when total_exact is false), next_after is the cursor of the following page.
+  // Absent from servers that predate the bound.
+  truncated?: boolean;
+  total_seen?: number;
+  total_exact?: boolean;
+  next_after?: string;
 }
 export interface WorkspaceFile {
   path: string;
