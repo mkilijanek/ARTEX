@@ -66,6 +66,13 @@ func run() int {
 			return code
 		}
 	}
+	// The initial environment (/proc/<pid>/environ) keeps the startup secrets after ScrubSecretEnv;
+	// a non-dumpable process refuses it to every reader without CAP_SYS_PTRACE (GHSA-prm8-vw2v-wjwh).
+	// As early as possible: the Go runtime and package inits still run before this line.
+	if err := server.SealProcess(); err != nil {
+		log.Printf("[isolation] cannot seal the process environment: %v", err)
+		return 1
+	}
 	var (
 		addr    = flag.String("addr", ":8787", "HTTP listen address")
 		dataDir = flag.String("data", filepath.Join(config.BaseDir(), "data"), "data directory for SQLite stores (default: data/ next to the executable)")
@@ -84,13 +91,6 @@ func run() int {
 	// page can show a live log stream. Do this first, to catch startup logs too.
 	server.StartLogCapture()
 	notify.LogSignalConfig() // the Signal settings are parsed in init, before the sink existed
-
-	// The initial environment (/proc/<pid>/environ) keeps the startup secrets after ScrubSecretEnv;
-	// a non-dumpable process refuses it to every reader without CAP_SYS_PTRACE (GHSA-prm8-vw2v-wjwh).
-	if err := server.SealProcess(); err != nil {
-		log.Printf("[isolation] cannot seal the process environment: %v", err)
-		return 1
-	}
 
 	// surface which config file the binary reads (absolute, so `go run`'s relative
 	// "config.json" — resolved against the CWD — is unambiguous).

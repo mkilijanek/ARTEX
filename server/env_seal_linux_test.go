@@ -34,24 +34,26 @@ func TestSealChild(t *testing.T) {
 	os.Exit(0)
 }
 
-// TestSealReader is the reader stand-in: it tries to read the server's environment and its memory
-// map, the way a tool process would, and prints what it got.
+// TestSealReader is the reader stand-in: it tries to read the server's environment, the way a tool
+// process would, and prints what it got and who owns the file.
 func TestSealReader(t *testing.T) {
 	pid := os.Getenv("ARTEX_TEST_SEAL_READ_PID")
 	if pid == "" {
 		return // only meaningful as a helper process
 	}
-	for _, f := range []string{"environ", "mem"} {
-		b, err := os.ReadFile("/proc/" + pid + "/" + f)
-		if err != nil {
-			fmt.Printf("%s: refused: %v\n", f, err)
-			continue
-		}
-		if strings.Contains(string(b), sealCanary) {
-			fmt.Printf("%s: LEAK\n", f)
-		} else {
-			fmt.Printf("%s: read %d bytes\n", f, len(b))
-		}
+	b, err := os.ReadFile("/proc/" + pid + "/environ")
+	switch {
+	case err != nil:
+		fmt.Printf("environ: refused: %v\n", err)
+	case strings.Contains(string(b), sealCanary):
+		fmt.Println("environ: LEAK")
+	default:
+		fmt.Printf("environ: read %d bytes\n", len(b))
+	}
+	// The kernel shows a non-dumpable process's /proc files as root's: the owner tells whether the
+	// flag is set, independently of why a read was refused (Yama, uid separation).
+	if fi, err := os.Stat("/proc/" + pid + "/environ"); err == nil {
+		fmt.Printf("owner: %d\n", fi.Sys().(*syscall.Stat_t).Uid)
 	}
 	os.Exit(0)
 }
@@ -103,10 +105,12 @@ func TestSealedServerEnvironIsNotReadable(t *testing.T) {
 			if strings.Contains(got, "LEAK") {
 				t.Errorf("%s / %s: the startup secret is readable from the server's /proc files:\n%s", sc.name, r.name, got)
 			}
-			for _, f := range []string{"environ", "mem"} {
-				if !strings.Contains(got, f+": refused") {
-					t.Errorf("%s / %s: /proc/<server>/%s was not refused:\n%s", sc.name, r.name, f, got)
-				}
+			if !strings.Contains(got, "environ: refused") {
+				t.Errorf("%s / %s: /proc/<server>/environ was not refused:\n%s", sc.name, r.name, got)
+			}
+			// A server of an unprivileged user must show root-owned /proc files: it is non-dumpable.
+			if targetUID := targetUID(sc.target); targetUID != 0 && !strings.Contains(got, "owner: 0\n") {
+				t.Errorf("%s / %s: the server (uid %d) is still dumpable:\n%s", sc.name, r.name, targetUID, got)
 			}
 		}
 		stop()
@@ -181,4 +185,11 @@ func hasCapSysPtrace(t *testing.T) bool {
 	}
 	t.Fatal("no CapEff in /proc/self/status")
 	return false
+}
+
+func targetUID(cred *syscall.Credential) uint32 {
+	if cred != nil {
+		return cred.Uid
+	}
+	return uint32(os.Geteuid())
 }
