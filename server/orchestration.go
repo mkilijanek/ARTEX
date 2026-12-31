@@ -183,7 +183,8 @@ func (s *Server) toolListTasks() actool.CoreTool {
 	return roTool("list_tasks",
 		"List all tasks (id/description/goal/status/run duration/parent task/LLM profile). The orchestration agent uses it to keep the big picture, see which tasks have been stuck too long, and which LLM each task uses. Run duration: running = created→now, terminal = created→last activity (seconds). llm_profile: the profile name used by the task's planner/worker; (active profile) = follows the global active one.",
 		objSchema(map[string]any{}),
-		func(context.Context, json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
+			_, scoped := delegateCallerTasks(ctx)
 			lastAct, _ := s.m.PG().LastActivityAll()
 			// id -> name to resolve each task's pinned LLM profile.
 			profName := map[int64]string{}
@@ -194,6 +195,10 @@ func (s *Server) toolListTasks() actool.CoreTool {
 			}
 			out := make([]map[string]any, 0)
 			for _, t := range s.m.List() {
+				// A run acting for a task lists only the tasks it may read (GHSA-g669).
+				if scoped && s.delegateTaskAccess(ctx, t.ID, t, false) != nil {
+					continue
+				}
 				status := s.deriveTaskStatus(t)
 				end := lastAct[t.ExpID]
 				if live := s.engine.LastActivity(t.ID); live > end {

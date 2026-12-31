@@ -653,3 +653,53 @@ func TestTaskAddressedToolsOfReporterAndAutoAreGuarded(t *testing.T) {
 		t.Fatal("a refused report write landed")
 	}
 }
+
+// list_tasks shows a run acting for a task only the tasks it may read; operators see every task.
+func TestListTasksScopedToCallerTasks(t *testing.T) {
+	s, a, b, c, _ := delegateScopeFixture(t)
+	ids := func(ctx context.Context) map[string]bool {
+		t.Helper()
+		out, isErr := delegateScopeCall(t, ctx, s.toolListTasks(), map[string]any{})
+		if isErr {
+			t.Fatal(out)
+		}
+		var rows []struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal([]byte(out), &rows); err != nil {
+			t.Fatal(err, out)
+		}
+		got := map[string]bool{}
+		for _, r := range rows {
+			got[r.ID] = true
+		}
+		return got
+	}
+	as, bs, cs := strconv.FormatInt(a, 10), strconv.FormatInt(b, 10), strconv.FormatInt(c, 10)
+	for name, tc := range map[string]struct {
+		ctx      context.Context
+		want     []string
+		notWant  []string
+		exactlyN int
+	}{
+		"triggered A":       {withTriggerTaskScope(context.Background(), []int64{a}), []string{as}, []string{bs, cs}, 1},
+		"task-bound C":      {taskBoundCtx(c), []string{cs, as}, []string{bs}, 2},
+		"triggered no task": {withTriggerTaskScope(context.Background(), nil), nil, []string{as, bs, cs}, 0},
+		"operator":          {context.Background(), []string{as, bs, cs}, nil, -1},
+	} {
+		got := ids(tc.ctx)
+		for _, id := range tc.want {
+			if !got[id] {
+				t.Errorf("%s: task %s missing from %v", name, id, got)
+			}
+		}
+		for _, id := range tc.notWant {
+			if got[id] {
+				t.Errorf("%s: task %s listed: %v", name, id, got)
+			}
+		}
+		if tc.exactlyN >= 0 && len(got) != tc.exactlyN {
+			t.Errorf("%s: %d tasks listed, want %d: %v", name, len(got), tc.exactlyN, got)
+		}
+	}
+}
