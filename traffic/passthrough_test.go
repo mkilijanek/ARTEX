@@ -11,6 +11,7 @@ import (
 	"time"
 
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
+	"golang.org/x/net/http2"
 )
 
 func TestHostOnly(t *testing.T) {
@@ -63,6 +64,19 @@ func TestProxyCausedErr(t *testing.T) {
 		"malformed MIME header line: x",
 		"unexpected EOF",
 		"tls: first record does not look like a TLS handshake",
+		// Target-controlled text quoted inside Go's parse errors (G1 review on
+		// #933): a target answering with these bytes must not open a window.
+		`malformed HTTP response "HTTP2 protocol error"`,
+		`malformed HTTP status code "http2"`,
+		`net/http: HTTP/1.x transport connection broken: malformed HTTP response "HTTP/2 PROTOCOL_ERROR head request"`,
+		`malformed HTTP version "HTTP/2"`,
+		`unsupported transfer encoding: "http2"`,
+		`bad Content-Length "protocol error"`,
+		`net/http: invalid header field name "http2-protocol_error"`,
+		"MALFORMED http2 protocol error",
+		"`http2` protocol error",
+		// A GOAWAY quotes the server's debug data: target-sent, never a window.
+		`http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=PROTOCOL_ERROR, debug="x"`,
 	}
 	for s, want := range proxy {
 		if got := passReason(errors.New(s)); got != want {
@@ -79,6 +93,39 @@ func TestProxyCausedErr(t *testing.T) {
 	}
 	if proxyCausedErr(nil) {
 		t.Error("nil error must not be proxy-caused")
+	}
+	// The HTTP/2 error types decide, also when wrapped.
+	typed := map[error]string{
+		http2.StreamError{StreamID: 1, Code: http2.ErrCodeProtocol}:                                        "protocol_error",
+		http2.StreamError{StreamID: 1, Code: http2.ErrCodeInternal}:                                        "http2",
+		http2.ConnectionError(http2.ErrCodeProtocol):                                                       "protocol_error",
+		http2.ConnectionError(http2.ErrCodeFlowControl):                                                    "http2",
+		fmt.Errorf("Get %s: %w", "https://t.test/", http2.ConnectionError(http2.ErrCodeProtocol)):          "protocol_error",
+		&url.Error{Op: "Get", URL: "https://t.test/", Err: http2.StreamError{Code: http2.ErrCodeProtocol}}: "protocol_error",
+	}
+	for err, want := range typed {
+		if got := passReason(err); got != want {
+			t.Errorf("passReason(%T %v)=%q want %q", err, err, got, want)
+		}
+	}
+	// Wrapped the way go-mitmproxy's client returns them: the quoted request
+	// URL does not count, the target's quoted bytes do.
+	for _, c := range []struct {
+		err  error
+		want string
+	}{
+		{&url.Error{Op: "Get", URL: "https://t.test/", Err: errors.New("http2: client conn is closed")}, "http2"},
+		{&url.Error{Op: "Get", URL: "https://t.test/", Err: errors.New(`net/http: HTTP/1.x transport connection broken: malformed HTTP response "HTTP2 protocol error"`)}, ""},
+		{&url.Error{Op: "Get", URL: "https://t.test/", Err: errors.New(`malformed HTTP status code "http2"`)}, ""},
+		{&url.Error{Op: "Get", URL: `https://t.test/"x"`, Err: errors.New("connection refused")}, ""},
+	} {
+		if got := passReason(c.err); got != c.want {
+			t.Errorf("passReason(%v)=%q want %q", c.err, got, c.want)
+		}
+	}
+	// A typed GOAWAY carries the server's debug data, quoted in its text.
+	if got := passReason(http2.GoAwayError{ErrCode: http2.ErrCodeProtocol, DebugData: "x"}); got != "" {
+		t.Errorf("GOAWAY opened a window: %q", got)
 	}
 }
 
