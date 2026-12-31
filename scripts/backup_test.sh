@@ -124,6 +124,23 @@ chmod 755 "$ROOT/backups"
 run_backup 022 --with-data
 expect_modes "existing 0755 backups/ narrowed to 0700" "$ROOT/backups" 1
 
+# An existing directory the operator names (shared, sticky like /tmp) keeps its mode; the files in it are 0600.
+for dmode in 1777 755; do
+	new_case
+	mkdir -p "$ROOT/shared"
+	chmod "$dmode" "$ROOT/shared"
+	run_backup 022 --with-data --output-dir shared
+	files_ok=1
+	for f in "$ROOT"/shared/artex-db-*.sql.gz "$ROOT"/shared/artex-data-*.tar.gz; do
+		[ -f "$f" ] && [ "$(mode "$f")" = 600 ] || files_ok=0
+	done
+	if [ "$RC" -eq 0 ] && [ "$(mode "$ROOT/shared")" = "$dmode" ] && [ "$files_ok" = 1 ] && [ ! -e "$ROOT/shared/.tar.err" ]; then
+		ok "existing --output-dir with mode $dmode left as it is, dump and data archive 0600"
+	else
+		bad "existing --output-dir $dmode: dir mode $(mode "$ROOT/shared"), files_ok=$files_ok, exit $RC"
+	fi
+done
+
 # --output-dir: a nested directory that does not exist yet (restore.sh uses backups/before-restore-<now>).
 new_case
 run_backup 022 --with-data --output-dir backups/before-restore-test

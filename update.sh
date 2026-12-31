@@ -11,6 +11,10 @@ ok(){   printf '\033[32m[+]\033[0m %s\n' "$*"; }
 warn(){ printf '\033[33m[!]\033[0m %s\n' "$*"; }
 die(){  printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 ask(){  local p="$1" d="${2:-}" a; read -rp "$p${d:+ [$d]}: " a; echo "${a:-$d}"; }
+# .env and config.json hold the database password, the runner token and API keys (GHSA-8g8c-cj8r-3x3m): one left
+# group- or world-readable by an earlier install is narrowed before anything is written to it (group and other
+# bits removed; the owner and the owner's bits are left as they are). Same rule as install.sh.
+tighten_secret(){ if [ -e "$1" ]; then chmod go-rwx "$1"; fi; }
 
 # ── Optional: sync the repo to the latest code (compose/scripts/local build sources all update through it) ───────
 sync_repo(){
@@ -35,6 +39,7 @@ update_docker(){
   command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1 \
     || die "docker / docker compose not detected; install and deploy with ./install.sh first"
   [ -f .env ] || die ".env not found; run ./install.sh first to complete the initial deployment"
+  tighten_secret .env
 
   # Build only artex: postgres is pinned to 16-alpine (nothing to build or pull; a major
   # version bump risks compatibility). Bring up ALL services: a release that changes the
@@ -82,6 +87,7 @@ update_docker(){
 update_local(){
   command -v go >/dev/null 2>&1 || die "Go (>=1.26) not detected: https://go.dev/dl/"
   [ -f config.json ] || warn "config.json not found — use ./install.sh instead for a first-time deployment"
+  tighten_secret config.json
   ok "Go: $(go version)"
 
   if command -v npm >/dev/null 2>&1; then

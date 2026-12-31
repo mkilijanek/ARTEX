@@ -26,8 +26,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # The dump holds password hashes and secrets and the data archive holds data/secrets/: whatever the caller's umask,
-# everything this script creates is readable by its owner only (GHSA-wc3q-x4pj-qp5r). The output directory is made
-# 0700 and each file it writes 0600 below as well, so a directory or file that already existed is narrowed too.
+# everything this script creates is readable by its owner only (GHSA-wc3q-x4pj-qp5r). Each file it writes is also
+# made 0600 below, and the output directory 0700 (see there for an existing --output-dir).
 umask 077
 
 usage() { sed -n '2,25p' "$0" | sed 's/^# \?//'; }
@@ -81,8 +81,13 @@ if [ "$STOP_SERVICES" -eq 1 ]; then
   scripts/task-containers.sh stop
 fi
 
-mkdir -p "$OUTPUT_DIR"
-chmod 700 "$OUTPUT_DIR"
+# A directory this run creates, and the default backups/ (an older release made it 0755), become 0700. An existing
+# directory the operator named is left as it is (it may be shared, sticky or owned by someone else): the 0600 mode of
+# each file written into it is what protects the backup there.
+if [ ! -d "$OUTPUT_DIR" ] || [ "$OUTPUT_DIR" = backups ]; then
+  mkdir -p "$OUTPUT_DIR"
+  chmod 700 "$OUTPUT_DIR"
+fi
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 DB_OUT="$OUTPUT_DIR/artex-db-$TS.sql.gz"
 if [ -e "$DB_OUT" ]; then

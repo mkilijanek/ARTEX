@@ -293,7 +293,8 @@ Docker daemon".
 
 Backups hold secrets (the dump has every user's data, `data/` the evidence and transcripts): keep them private.
 `scripts/backup.sh` writes the dump and the data archive with mode 0600 and makes its output directory 0700,
-whatever the caller's umask (an existing directory is narrowed too); `umask 077` in the line above also covers
+whatever the caller's umask (the default `backups/` is narrowed to 0700 if an older release left it wider; an existing
+directory named with `--output-dir` keeps its mode, the files in it are still 0600); `umask 077` in the line above also covers
 `backup.log`. The files and `backups/` then belong to root. By hand:
 
 ```bash

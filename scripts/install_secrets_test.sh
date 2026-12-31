@@ -6,10 +6,12 @@
 # Every case copies install.sh into its own fixture root and runs it with a PATH that has fake docker and go
 # (nothing reaches a Docker daemon or builds anything) and no npm. Wrappers for sed and cat record the mode of
 # .env / config.json at the moment a secret is written into them, so a "write, then chmod" order fails.
-# Usage: bash scripts/install_secrets_test.sh      (INSTALL_SCRIPT=<path> tests another copy of the script)
+# update.sh (the upgrade path) must narrow an existing looser .env / config.json the same way before it writes.
+# Usage: bash scripts/install_secrets_test.sh   (INSTALL_SCRIPT=<path> / UPDATE_SCRIPT=<path> test other copies)
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT="${INSTALL_SCRIPT:-$HERE/../install.sh}"
+UPDATE="${UPDATE_SCRIPT:-$HERE/../update.sh}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -61,7 +63,8 @@ new_case() {
 	ROOT="$WORK/case$n"
 	mkdir -p "$ROOT"
 	"$REAL_CAT" "$SCRIPT" >"$ROOT/install.sh"
-	chmod 755 "$ROOT/install.sh"
+	"$REAL_CAT" "$UPDATE" >"$ROOT/update.sh"
+	chmod 755 "$ROOT/install.sh" "$ROOT/update.sh"
 	printf 'POSTGRES_PASSWORD=change-me\nANTHROPIC_API_KEY=\nARTEX_RUNNER_TOKEN=\n' >"$ROOT/.env.example"
 	chmod 644 "$ROOT/.env.example"
 	MODE_LOG="$ROOT/modes.log"
@@ -72,6 +75,12 @@ new_case() {
 run_install() {
 	RC=0
 	OUT="$(cd "$ROOT" && umask "$1" && printf '%b' "$2" | env -i HOME="$ROOT" PATH="$BIN" MODE_LOG="$MODE_LOG" USER=test bash ./install.sh 2>&1)" || RC=$?
+}
+
+# run_update UMASK INPUT: the same for update.sh.
+run_update() {
+	RC=0
+	OUT="$(cd "$ROOT" && umask "$1" && printf '%b' "$2" | env -i HOME="$ROOT" PATH="$BIN" MODE_LOG="$MODE_LOG" USER=test bash ./update.sh 2>&1)" || RC=$?
 }
 
 ok() {
@@ -192,6 +201,42 @@ if [ "$RC" -ne 0 ] && [ ! -e "$ROOT/config.json" ] && grep -q 'port must be a nu
 	ok "local install with a bad port: refused, no config.json"
 else
 	bad "local install with a bad port: exit $RC"
+fi
+
+# Upgrade path: update.sh over a .env from an earlier release (0644, with a runner token): narrowed, content kept.
+new_case
+printf 'POSTGRES_PASSWORD=old\nARTEX_RUNNER_TOKEN=%s\n' "$(printf 'c%.0s' $(seq 64))" >"$ROOT/.env"
+chmod 644 "$ROOT/.env"
+before=$(md5sum <"$ROOT/.env")
+run_update 022 '1\n'
+if [ "$RC" -eq 0 ] && [ "$(mode "$ROOT/.env")" = 600 ] && [ "$(md5sum <"$ROOT/.env")" = "$before" ]; then
+	ok "update.sh docker: existing 0644 .env narrowed to 0600, content unchanged"
+else
+	bad "update.sh docker: .env mode $(mode "$ROOT/.env") (exit $RC)"
+fi
+
+# Upgrade path: .env with an empty runner token (pre-sandbox release): narrowed before update.sh writes the token
+# (the sed wrapper records the mode at that write).
+new_case
+printf 'POSTGRES_PASSWORD=old\nARTEX_RUNNER_TOKEN=\n' >"$ROOT/.env"
+chmod 644 "$ROOT/.env"
+run_update 022 '1\n'
+if [ "$RC" -eq 0 ] && [ "$(mode "$ROOT/.env")" = 600 ] && never_open && grep -Eq '^ARTEX_RUNNER_TOKEN=[0-9a-f]{64}$' "$ROOT/.env"; then
+	ok "update.sh docker without token: narrowed to 0600 before the token was written"
+else
+	bad "update.sh docker without token: .env mode $(mode "$ROOT/.env") (exit $RC)"
+fi
+
+# Upgrade path, local build: an existing 0644 config.json is narrowed.
+new_case
+printf '{"database":{"password":"old"}}\n' >"$ROOT/config.json"
+chmod 644 "$ROOT/config.json"
+before=$(md5sum <"$ROOT/config.json")
+run_update 022 '2\n'
+if [ "$RC" -eq 0 ] && [ "$(mode "$ROOT/config.json")" = 600 ] && [ "$(md5sum <"$ROOT/config.json")" = "$before" ]; then
+	ok "update.sh local: existing 0644 config.json narrowed to 0600, content unchanged"
+else
+	bad "update.sh local: config.json mode $(mode "$ROOT/config.json") (exit $RC)"
 fi
 
 echo "install_secrets_test: $pass passed, $fail failed"
