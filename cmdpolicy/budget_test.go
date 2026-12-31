@@ -11,9 +11,6 @@ import (
 // Crafted commands cannot make Decode spend unbounded time or memory: it gives up
 // (ErrIncomplete, so the call fails closed) within its budget.
 func TestDecodeIsBounded(t *testing.T) {
-	if testing.Short() {
-		t.Skip("measures time and memory")
-	}
 	braces := strings.Repeat("{a,b}", 12)
 	cases := map[string]string{
 		"brace product with 50 KB":   braces + strings.Repeat("x", 50<<10),
@@ -36,11 +33,12 @@ func TestDecodeIsBounded(t *testing.T) {
 		runtime.ReadMemStats(&after)
 		alloc := after.TotalAlloc - before.TotalAlloc
 		t.Logf("%s: %v, %d MiB allocated, err=%v", name, elapsed, alloc>>20, d.Err)
+		// Generous for -race on a loaded host; the budget itself stops at MaxTime.
 		if elapsed > 2*time.Second {
 			t.Errorf("%s: took %v", name, elapsed)
 		}
-		if alloc > 512<<20 {
-			t.Errorf("%s: allocated %d MiB", name, alloc>>20)
+		if alloc > 256<<20 {
+			t.Errorf("%s: allocated %d MiB in total", name, alloc>>20)
 		}
 		if d.Err != nil && !errors.Is(d.Err, ErrIncomplete) {
 			t.Errorf("%s: error %v is not ErrIncomplete", name, d.Err)

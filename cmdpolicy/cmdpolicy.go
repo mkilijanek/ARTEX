@@ -1417,7 +1417,13 @@ func (l *lexer) applyAssignments(c simpleCmd) {
 			for _, a := range args[2:] {
 				vals = append(vals, wordTexts(a)...)
 			}
-			l.assign(plain(args[0]), vals, false)
+			// A top-level for over a non-empty list of known words gives the
+			// variable one of those values; anything else may leave it as it was.
+			certain := prog == "for" && len(vals) > 0 && l.kwNest == 1 && l.parens == 0 && !c.cond
+			for _, v := range vals {
+				certain = certain && !strings.ContainsRune(v, Wild)
+			}
+			l.assign(plain(args[0]), vals, certain)
 		} else if len(args) > 0 {
 			l.assign(plain(args[0]), []string{string(Wild)}, false)
 		}
@@ -1708,12 +1714,16 @@ func braceExpand(w word, n int, b *budget) ([]word, error) {
 	open := map[int]int{}     // index of '{' -> index of its matching '}'
 	commas := map[int][]int{} // index of '{' -> its top-level commas
 	var stack []int
+	braces := 0
 	for j, c := range w {
 		if c.q || c.split {
 			continue
 		}
 		switch c.r {
 		case '{':
+			if braces++; braces > maxBraces {
+				return []word{w}, incomplete("more than %d braces in one word", maxBraces)
+			}
 			stack = append(stack, j)
 		case '}':
 			if len(stack) > 0 {
@@ -1768,6 +1778,9 @@ func braceExpand(w word, n int, b *budget) ([]word, error) {
 	}
 	return []word{w}, nil
 }
+
+// maxBraces bounds the unquoted braces of one word; more fails closed.
+const maxBraces = 1024
 
 // seqBound bounds the integers of a {a..b..step} sequence. Bash accepts larger ones,
 // so a sequence outside it is reported as not decodable (fail closed) instead of
@@ -2340,14 +2353,18 @@ func shellScript(base string, args []string) (script string, cflag bool, operand
 				return t[2:], true, ""
 			}
 		}
-		return "", false, "su"
+		return "", false, "" // su without -c runs the shell on standard input
 	}
+	sflag := false // -s: the script comes from standard input; operands are $1...
 	for i := 0; i < len(args); i++ {
 		t := text(i)
 		switch {
 		case t == "--" || t == "-":
 			if cflag && i+1 < len(args) {
 				return text(i + 1), true, ""
+			}
+			if sflag {
+				return "", false, ""
 			}
 			if t == "-" {
 				return "", false, "-"
@@ -2366,6 +2383,10 @@ func shellScript(base string, args []string) (script string, cflag bool, operand
 					if t[0] == '-' {
 						cflag = true
 					}
+				case 's':
+					if t[0] == '-' {
+						sflag = true
+					}
 				case 'o', 'O':
 					i++ // the option name
 				}
@@ -2373,6 +2394,9 @@ func shellScript(base string, args []string) (script string, cflag bool, operand
 		default:
 			if cflag {
 				return t, true, ""
+			}
+			if sflag {
+				return "", false, ""
 			}
 			return "", false, t
 		}

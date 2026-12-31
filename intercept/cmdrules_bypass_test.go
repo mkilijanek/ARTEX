@@ -154,6 +154,10 @@ var commandBypassCases = []struct{ class, cmd string }{
 	{"eval changes variable", "m=GET; eval 'm=DELETE'; curl -X $m http://127.0.0.1/x"},
 	{"substitution output unknown", "curl -X $(cat ./method) http://127.0.0.1/x"},
 	{"environment variable method", "curl -X $METHOD http://127.0.0.1/x"},
+	{"shell -s reads the pipe", "echo 'rm -r -f ./d' | bash -s x"},
+	{"shell -s -- reads the pipe", "echo 'rm -r -f ./d' | sh -s -- a b"},
+	{"su reads the pipe", "echo 'rm -r -f ./d' | su"},
+	{"su - reads the pipe", "echo 'rm -r -f ./d' | su -"},
 	{"read strips backslashes", `read m <<< 'DEL\ETE'; curl -X $m http://127.0.0.1/x`},
 	{"read keeps a leading empty field", "IFS=,; read a m <<< ',DELETE'; curl -X $m http://127.0.0.1/x"},
 	{"octal escape in a derived program", `$(printf 'r\155') -rf ./x`},
@@ -312,6 +316,10 @@ var typicalTaskCommands = []string{
 	"rm -r ./out/$NAME",
 	"kill $PID",
 	"rm -f ./tmp/$NAME.log",
+	`for u in /admin /login; do curl -s "https://10.0.0.5$u"; done`,
+	`while read -r h; do curl -s "$h"; done < hosts.txt`,
+	`docker run --rm -v "$PWD":/w img nmap -sV 10.0.0.5`,
+	"timeout $T nmap -sV 10.0.0.5",
 }
 
 // Measures how many typical commands each incomplete-argument mode refuses. The
@@ -344,7 +352,8 @@ func TestIncompleteArgPolicyOverBlocking(t *testing.T) {
 		}
 		if mode == FailClosedWhenProgramNamed {
 			for _, c := range refused {
-				if !strings.Contains(c, "curl") && !strings.Contains(c, "wget") && !strings.Contains(c, "rm ") && !strings.Contains(c, "kill") {
+				if !strings.Contains(c, "curl") && !strings.Contains(c, "wget") && !strings.Contains(c, "rm ") && !strings.Contains(c, "kill") &&
+					!strings.HasPrefix(c, "docker run") && !strings.HasPrefix(c, "timeout $T") { // option values tried as programs
 					t.Errorf("mode 2 refuses %q, whose program no built-in rule names", c)
 				}
 			}
