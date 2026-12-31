@@ -1,14 +1,17 @@
 package traffic
 
 import (
+	"errors"
 	"log"
 	"net"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
+	"golang.org/x/net/http2"
 )
 
 // Passthrough is the recorder's fallback for a target it cannot intercept:
@@ -117,17 +120,53 @@ func passKey(hostport, scheme string) string {
 // passReason classifies an interception failure the proxy may have caused,
 // or returns "" for any other failure (a target down, filtered, timing out or
 // answering garbage), which must keep the target intercepted and recorded.
+//
+// The target controls part of many error texts: Go's HTTP/1 parser quotes the
+// bytes it rejected (malformed HTTP response "...", malformed HTTP status code
+// "..."), and a GOAWAY carries the server's debug data. So any error whose text
+// says "malformed" or carries a quoted part is target-caused, checked FIRST:
+// a target that answers "HTTP2 protocol error" must not open a window. Then
+// the HTTP/2 error types decide; only then the fixed texts of the bundled
+// HTTP/2 transport (whose error types are not exported).
 func passReason(err error) string {
 	if err == nil {
 		return ""
 	}
-	s := strings.ToLower(err.Error())
+	// The client's request URL, which *url.Error quotes, is not the
+	// target's text: look at what the request failed with.
+	inner := err
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		inner = ue.Err
+	}
+	s := inner.Error()
+	if strings.ContainsAny(s, "\"`") || strings.Contains(strings.ToLower(s), "malformed") {
+		return ""
+	}
+	var se http2.StreamError
+	var ce http2.ConnectionError
+	var ge http2.GoAwayError
 	switch {
-	case strings.Contains(s, "head request"):
-		return "head_response_body"
-	case strings.Contains(s, "http2"), strings.Contains(s, "http/2"):
+	case errors.As(err, &se):
+		if se.Code == http2.ErrCodeProtocol {
+			return "protocol_error"
+		}
 		return "http2"
-	case strings.Contains(s, "protocol error"), strings.Contains(s, "protocol_error"):
+	case errors.As(err, &ce):
+		if http2.ErrCode(ce) == http2.ErrCodeProtocol {
+			return "protocol_error"
+		}
+		return "http2"
+	case errors.As(err, &ge):
+		return "http2"
+	}
+	l := strings.ToLower(s)
+	switch {
+	case strings.Contains(l, "head request"):
+		return "head_response_body"
+	case strings.Contains(l, "http2"), strings.Contains(l, "http/2"):
+		return "http2"
+	case strings.Contains(l, "protocol error"), strings.Contains(l, "protocol_error"):
 		return "protocol_error"
 	}
 	return ""
