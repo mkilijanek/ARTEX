@@ -277,6 +277,11 @@ func TestTaskScopeBreadthErrorTable(t *testing.T) {
 		{"subdomain", "github.io", "", "agent", false},
 		{"subdomain", "github.io", "", "manual", true},
 		{"subdomain", "corp", "", "agent", false},
+		// IDNA-equivalent spellings are judged in canonical form (GHSA-3vq4 class).
+		{"root_domain", "\uff43\uff4f\uff4d", "", "manual", false},
+		{"subdomain", "co\u3002uk", "", "manual", false},
+		{"subdomain", "example\u3002com", "", "agent", true},
+		{"root_domain", "COM.", "", "manual", false},
 		{"subdomain", "corp", "", "manual", true},
 		{"root_domain", "example.com", "", "agent", true},
 		{"subdomain", "*.api.example.com", "", "agent", true},

@@ -241,9 +241,17 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 
 // scopeDomainKey normalizes a scope domain the way the egress allowlist reads it
 // (server/sandbox.go addDom): a leading "*." or "." is dropped, so the breadth guard
-// judges the suffix that egress will actually admit.
+// judges the suffix that egress will actually admit. The rest is canonicalised as
+// egress canonicalises a host (CanonicalEgressHost: IDNA to ASCII, so a fullwidth or
+// ideographic full stop is a dot, lower case, trailing dots stripped); a value that
+// cannot be canonicalised keeps its lower-case spelling, which matches no host.
 func scopeDomainKey(v string) string {
 	d := DomainKey(v)
+	d = strings.TrimPrefix(d, "*.")
+	d = strings.TrimPrefix(d, ".")
+	if c, ok := CanonicalEgressHost(d); ok {
+		d = c
+	}
 	d = strings.TrimPrefix(d, "*.")
 	d = strings.TrimPrefix(d, ".")
 	return d
