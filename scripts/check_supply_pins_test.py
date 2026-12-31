@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import pathlib
+import re
 import tempfile
 import unittest
 
@@ -185,6 +186,30 @@ class Repository(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             rc = csp.main(["check-supply-pins.py", str(HERE.parent)])
         self.assertEqual(rc, 0, out.getvalue())
+
+
+class Inventory(unittest.TestCase):
+    """docs/security/glibc-image-inventory.md (#982) must keep naming every Dockerfile and every pinned FROM digest."""
+
+    ROOT = HERE.parent
+    DOC = ROOT / "docs/security/glibc-image-inventory.md"
+
+    def test_inventory_names_every_dockerfile_and_digest(self):
+        text = self.DOC.read_text(encoding="utf-8")
+        missing = []
+        for df in csp.dockerfiles(self.ROOT):
+            rel = str(df.relative_to(self.ROOT))
+            if f"`{rel}`" not in text:
+                missing.append(f"{rel}: Dockerfile not named in the inventory")
+            for line in df.read_text(encoding="utf-8").splitlines():
+                m = re.match(r"\s*FROM\s+.*@sha256:([0-9a-f]{64})", line, re.I)
+                if m and m.group(1)[:8] not in text:
+                    missing.append(f"{rel}: digest sha256:{m.group(1)[:8]}... not in the inventory")
+        self.assertEqual(missing, [], "update docs/security/glibc-image-inventory.md")
+
+    def test_inventory_claims_nothing_measured(self):
+        text = self.DOC.read_text(encoding="utf-8")
+        self.assertIn("INVENTORY ONLY", text)
 
 
 if __name__ == "__main__":
