@@ -56,9 +56,10 @@ The global "Approval Records", the in-task "Interception Approvals", and the app
 The bundled browser extension (`extension/`) turns your own browsing into agent-visible evidence: log into an authenticated target once (captchas, email OTP and 2FA included), and the captured requests/responses land in ARTEX's traffic store like proxy-recorded traffic, ready to search and bind to findings:
 
 - Load the unpacked extension from `extension/` (Chrome/Edge, Developer Mode → Load unpacked);
-- In the popup, set your ARTEX URL and token, then press **Start capture** on the tab you are browsing;
+- In the popup, set your ARTEX URL, token and the **task ID** the capture is evidence for, open the target in the tab, then press **Start capture**;
+- Capture scope: only requests to the tab's host at Start (with its subdomains) and to the hosts listed under "Additional hosts" are captured; other sites and ARTEX's own requests never are. ARTEX keeps only exchanges whose host is in the task's scope (`task_scope`), stores nothing while traffic capture is off (the extension then stops), and replaces `Authorization`, `Cookie` and `Set-Cookie` values, and your own ARTEX token wherever it appears, with a marker;
 - Use the site normally; text requests/responses are batched to `POST /api/traffic/ingest` (authenticated). Binary bodies (images, fonts) are skipped, bodies are truncated at 256 KiB, batches are capped at 50 entries;
-- Press **Stop** when done. Everything stays in your local traffic store.
+- Press **Stop** when done. The captured exchanges belong to the task: its agents can read them, other tasks' agents cannot.
 
 ## Asset sync (ScopeSentry)
 

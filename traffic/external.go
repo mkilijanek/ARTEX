@@ -26,6 +26,57 @@ type ExternalExchange struct {
 	ResponseBody    string            `json:"responseBody"`
 }
 
+// RecordExternalForTask is RecordExternal attributed to taskID, so the
+// exchange is visible to that task's agents (task_scope.go).
+func (t *Traffic) RecordExternalForTask(e ExternalExchange, taskID int64) error {
+	return t.recordExternal(e, taskID)
+}
+
+// RedactedIngest replaces credential values in an ingested exchange.
+const RedactedIngest = "[REDACTED by ARTEX ingest]"
+
+// ingestCredentialHeaders are the headers whose values an ingested exchange
+// never keeps (GHSA-8rf2-rphq-f7j4): a browser tab sends the operator's own
+// sessions and third-party credentials with them.
+var ingestCredentialHeaders = map[string]bool{
+	"authorization": true, "proxy-authorization": true, "cookie": true, "set-cookie": true,
+}
+
+// RedactExternal returns e with the values of credential headers replaced by
+// RedactedIngest and every occurrence of each secret (the caller's own ARTEX
+// token) replaced wherever it appears: URL, header values and bodies.
+func RedactExternal(e ExternalExchange, secrets ...string) ExternalExchange {
+	scrubWith := func(v, marker string) string {
+		for _, s := range secrets {
+			if len(s) >= 8 {
+				v = strings.ReplaceAll(v, s, marker)
+			}
+		}
+		return v
+	}
+	scrub := func(v string) string { return scrubWith(v, RedactedIngest) }
+	headers := func(in map[string]string) map[string]string {
+		if in == nil {
+			return nil
+		}
+		out := make(map[string]string, len(in))
+		for k, v := range in {
+			if ingestCredentialHeaders[strings.ToLower(strings.TrimSpace(k))] {
+				out[k] = RedactedIngest
+				continue
+			}
+			out[k] = scrub(v)
+		}
+		return out
+	}
+	e.URL = scrubWith(e.URL, "ARTEX-REDACTED") // stays a parseable URL
+	e.RequestHeaders = headers(e.RequestHeaders)
+	e.ResponseHeaders = headers(e.ResponseHeaders)
+	e.RequestBody = scrub(e.RequestBody)
+	e.ResponseBody = scrub(e.ResponseBody)
+	return e
+}
+
 // RecordExternal stores an externally captured exchange through the same
 // spill/blob/index path as proxy traffic, so ingested entries are
 // indistinguishable from proxy-captured ones on the Traffic page and in
