@@ -53,7 +53,7 @@ func allowLocalTargets() bool {
 // allowed for delivery by default".
 //
 // Loopback, link-local (including the cloud metadata 169.254.169.254),
-// unspecified, multicast and the cloud metadata endpoints (ipembed.MetadataPrefixes)
+// unspecified, "this network" 0.0.0.0/8, multicast and the cloud metadata endpoints (ipembed.MetadataPrefixes)
 // are rejected, in every spelling:
 // the address itself and every IPv4 address embedded in it (v4-mapped, NAT64,
 // 6to4, Teredo, ISATAP, IPv4-compatible; see ipembed.Forms), so that an IPv6
@@ -70,7 +70,8 @@ func isBlockedDialIP(ip net.IP) bool {
 	}
 	for _, a := range ipembed.Forms(addr) {
 		if a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() ||
-			a.IsInterfaceLocalMulticast() || a.IsUnspecified() || a.IsMulticast() {
+			a.IsInterfaceLocalMulticast() || a.IsUnspecified() || a.IsMulticast() ||
+			(a.Is4() && a.As4()[0] == 0) { // 0.0.0.0/8 "this network" (GHSA-663x)
 			return true
 		}
 	}

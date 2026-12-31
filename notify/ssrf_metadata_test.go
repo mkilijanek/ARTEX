@@ -133,8 +133,14 @@ func TestNotifyLocalUseNAT64FailsClosed(t *testing.T) {
 			t.Fatalf("%s: a reading is 0.0.0.0, want refused", s)
 		}
 	}
-	// A /48-layout public address whose other readings are public too passes.
-	if s := "64:ff9b:1:cb00:71:a00:cb00:710a"; isBlockedDialIP(net.ParseIP(s)) {
+	// A /48-layout 203.0.113.10 has the /56 reading 0.113.10.0, in 0.0.0.0/8 (GHSA-663x),
+	// so it fails closed too.
+	if s := "64:ff9b:1:cb00:71:a00:cb00:710a"; !isBlockedDialIP(net.ParseIP(s)) {
+		t.Fatalf("%s: the /56 reading is 0.113.10.0, want refused", s)
+	}
+	// A /48-layout public address (198.51.100.7) whose other readings (51.100.7.10,
+	// 100.7.10.198, 198.51.100.7) are public too passes.
+	if s := "64:ff9b:1:c633:64:70a:c633:6407"; isBlockedDialIP(net.ParseIP(s)) {
 		t.Fatalf("%s is refused", s)
 	}
 }
