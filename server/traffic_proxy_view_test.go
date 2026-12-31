@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"log"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -130,10 +129,11 @@ func TestInvalidStoredGlobalProxyIsLoggedWithoutCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = m.pg.SetSetting(settingGlobalProxy, "") })
+	prevLog := log.Writer()
 	var buf bytes.Buffer
 	var mu sync.Mutex
 	log.SetOutput(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) }))
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	t.Cleanup(func() { log.SetOutput(prevLog) })
 	m2, err := NewManager(t.TempDir(), "127.0.0.1:0", testDSN())
 	if err != nil {
 		t.Fatal(err)
