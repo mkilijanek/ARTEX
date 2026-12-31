@@ -1,6 +1,7 @@
 package db
 
 import (
+	"database/sql"
 	"errors"
 	"strings"
 	"time"
@@ -39,6 +40,10 @@ type TaskCredentialInput struct {
 
 var ErrTaskCredentialInvalid = errors.New("credential domain and username are required")
 
+// ErrTaskCredentialProtected refuses an agent-recorded credential that would
+// replace a populated operator-provided one (GHSA-m3vx).
+var ErrTaskCredentialProtected = errors.New("cannot overwrite an operator-provided credential")
+
 func (in TaskCredentialInput) normalize() (TaskCredentialInput, error) {
 	in.Domain = strings.TrimSpace(in.Domain)
 	in.Username = strings.TrimSpace(in.Username)
@@ -59,6 +64,11 @@ func (in TaskCredentialInput) normalize() (TaskCredentialInput, error) {
 // UpsertTaskCredential inserts or updates the (task, domain, username) entry: an
 // agent re-registering the same account overwrites the password in place instead
 // of piling up a second row.
+//
+// An agent write (source=agent) may fill an empty-password operator placeholder or
+// update an agent-recorded row, but never changes a populated operator-provided
+// (source=user) row: the conflict update is skipped in the same statement and
+// ErrTaskCredentialProtected is returned (GHSA-m3vx). Operator writes are unchanged.
 func (d *DB) UpsertTaskCredential(taskID int64, in TaskCredentialInput) (TaskCredential, error) {
 	in, err := in.normalize()
 	if err != nil {
@@ -73,9 +83,15 @@ func (d *DB) UpsertTaskCredential(taskID int64, in TaskCredentialInput) (TaskCre
 		    source   = EXCLUDED.source,
 		    note     = CASE WHEN EXCLUDED.note = '' THEN task_credentials.note ELSE EXCLUDED.note END,
 		    updated_at = now()
+		WHERE EXCLUDED.source <> 'agent'
+		   OR task_credentials.source <> 'user'
+		   OR task_credentials.password = ''
 		RETURNING id, task_id, domain, username, password, source, note, created_at, updated_at`,
 		taskID, in.Domain, in.Username, in.Password, in.Source, in.Note).
 		Scan(&c.ID, &c.TaskID, &c.Domain, &c.Username, &c.Password, &c.Source, &c.Note, &c.CreatedAt, &c.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) && in.Source == "agent" {
+		return TaskCredential{}, ErrTaskCredentialProtected
+	}
 	return c, err
 }
 
