@@ -83,6 +83,13 @@ In a release run, when every check has passed the run waits at `promote-images`:
 
 Rejecting the deployment, or letting it time out, publishes nothing; the staged digests stay private.
 
+**The signed tag must be pushed before the approval.** The tag binds the version to the digests of one run (its
+message is that run's statement). If a release run cannot complete, re-run only the **failed jobs of the same run**:
+the staged digests, the manifest and the signed statement stay valid. A **fresh run** rebuilds every image
+(`no-cache`), which gives new digests that no longer match the statement in the existing tag, so `promote-images`
+refuses it. Because a tag is never moved or deleted, a fresh run after the tag exists **forces a new version**
+(the next patch, with a new signed tag).
+
 ## If something fails after the approval
 
 The order inside `promote-images` is: version tags of all five images (each checked), then `latest-m` (each
@@ -107,9 +114,10 @@ tags exist:
 - The register gate checks that each finding is *registered* for that image, not that its recorded disposition is
   still adequate; that judgement stays with the reviewer who approves the promotion.
 - Staging packages keep every candidate's digests; delete old untagged versions by hand when no longer needed.
-- **Public transparency log.** The repository is public, so every attestation made by `attest-staged` (digest,
-  workflow, commit) is recorded in the public Sigstore transparency log when it is made, before the approval and for
-  rehearsals too. It makes no image pullable; it does disclose that a candidate digest exists.
+- **Public transparency log (owner acceptance item on #559).** The repository is public, so every attestation made
+  by `attest-staged` is written to the public Sigstore transparency log at staging time: the staged digest, the
+  repository, the workflow and the commit become public before the GO, for rehearsals too. It makes no image
+  pullable, but it discloses that a candidate digest exists.
 - The GitHub-side tag check (`verification.verified` from the API) runs only in a release run; the git-side check
   (`scripts/release/verify-release-tag.sh`) is tested in CI with real SSH-signed tags.
 - `can_admins_bypass` on the environment lets an admin skip the approval; that is a repository setting.
