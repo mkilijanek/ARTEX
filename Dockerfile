@@ -69,6 +69,13 @@ ARG TARGETARCH
 ARG NODE_VERSION=v22.24.0
 ARG NODE_SHA256_AMD64=041b90ba23e6cdf953295aa9eb437e4eba1e161eb492d52b63c1860ae428a463
 ARG NODE_SHA256_ARM64=c43161714546e5d65752727747aa2cec49248b03429bc26d406a8c1b097cee85
+# The npm that the Node tarball bundles (10.9.x) carries vulnerable bundled packages (cross-spawn CRITICAL, #842), so
+# it is replaced by a pinned npm release. npm stays in the image: the seeded browser MCP runs `npx @playwright/mcp`,
+# the Playwright packages below are installed with it, and the RC image checks use `npm root -g`. The sha256 is that
+# of npm-<version>.tgz from registry.npmjs.org (equal to the registry's sha512 integrity of that tarball); the
+# tarball bundles every dependency, so nothing else is fetched. A version bump must replace the hash.
+ARG NODE_NPM_VERSION=11.21.3
+ARG NODE_NPM_SHA256=ee5fc68e724c4bdba38db9d96d9c661d4e736e4be7001ae44d2fbbaa52159514
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends upgrade \
     && apt-get install -y --no-install-recommends \
       ca-certificates ripgrep curl wget vim git jq unzip \
@@ -81,7 +88,14 @@ RUN set -eux; \
     tar -xzf /tmp/node.tgz -C /usr --strip-components=1 --no-same-owner --no-wildcards-match-slash \
       --exclude='node-v*/CHANGELOG.md' --exclude='node-v*/LICENSE' --exclude='node-v*/README.md'; \
     rm -f /tmp/node.tgz; \
-    [ "$(node --version)" = "$NODE_VERSION" ]; npm --version
+    [ "$(node --version)" = "$NODE_VERSION" ]; \
+    curl -fsSL "https://registry.npmjs.org/npm/-/npm-${NODE_NPM_VERSION}.tgz" -o /tmp/npm.tgz; \
+    echo "$NODE_NPM_SHA256  /tmp/npm.tgz" | sha256sum -c -; \
+    rm -rf /usr/lib/node_modules/npm; mkdir /usr/lib/node_modules/npm; \
+    tar -xzf /tmp/npm.tgz -C /usr/lib/node_modules/npm --strip-components=1 --no-same-owner; \
+    rm -f /tmp/npm.tgz; \
+    [ "$(npm --version)" = "$NODE_NPM_VERSION" ]; [ "$(npx --version)" = "$NODE_NPM_VERSION" ]; \
+    [ ! -e /usr/lib/node_modules/npm/node_modules/cross-spawn ]
 # Web-recon toolbox (drost-community take 1, #100): pinned release binaries installed
 # into /usr/local/bin so hunt workers can run them directly through their Bash tool.
 # Versions pinned per tool; upgrade deliberately. sqlmap is a python checkout of a
