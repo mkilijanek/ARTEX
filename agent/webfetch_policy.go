@@ -885,11 +885,13 @@ func attachWebFetchPolicy(opts *agentcore.Options) error {
 		DialContext:        sandboxScopeDialContext(guard.DialContext),
 		DisableDirectRetry: opts.WebFetchDisableDirectRetry || pol.globalProxy || SandboxRequired(),
 	})
-	var fetch actool.CoreTool = inner
+	// In required mode the sandbox scope (a name check, no DNS) wraps the target policy, so
+	// an out-of-scope name is refused before the target policy resolves it (GHSA-xwfw-pfg9-9rrw).
+	var fetch actool.CoreTool = &policyWebFetch{CoreTool: inner, guard: guard}
 	if SandboxRequired() {
 		fetch = &sandboxScopeWebFetchTool{CoreTool: fetch}
 	}
-	opts.Tools = append(append([]actool.CoreTool(nil), opts.Tools...), guardPanic(&policyWebFetch{CoreTool: fetch, guard: guard}))
+	opts.Tools = append(append([]actool.CoreTool(nil), opts.Tools...), guardPanic(fetch))
 	opts.EnableWebFetch = false
 	return nil
 }
