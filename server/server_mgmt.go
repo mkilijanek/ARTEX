@@ -921,6 +921,11 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	// A kept secret never follows a new transport, URL origin or command (GHSA-7m4q).
+	if err := checkMCPSecretDestination(m.Env, stored, &m); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	m.Env = env
 	// A stdio row's env keys become variables of a process: refuse the names the drop chain
 	// refuses. For http and sse the same column holds headers and is not checked.
@@ -1966,6 +1971,9 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Write the key read above back explicitly, so a concurrent edit of the row cannot pair its
+	// key with this endpoint through SaveProfile's keep-on-empty update (GHSA-vcmh).
+	bindStoredLLMKey(&p, previous)
 	// Output cap: negative values are meaningless, clamp to zero (= do not send the
 	// field). The field-name switch only matters for Chat Completions — anthropic and
 	// openai-responses hard-code their field names; storing it would only mislead later readers, so it is cleared for any non-openai format. Unknown values are cleared too, to avoid throwing DB CHECK errors at the user.

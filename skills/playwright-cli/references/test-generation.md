@@ -153,11 +153,13 @@ test -f playwright.config.ts || test -f playwright.config.js
 npx --no-install playwright --version
 ```
 
-If there is no Playwright install, bootstrap one and let the user pick the defaults:
+If there is no Playwright install, bootstrap one with a pinned initializer (not the moving "latest" tag) and let the user pick the defaults:
 
 ```bash
-npm init playwright@latest
+npm init playwright@1.17.139
 ```
+
+Then pin `@playwright/test` in `package.json` to the Playwright version of the image (`npx --no-install playwright --version`; 1.65.1 in the ARTEX image), so the preinstalled Chromium is used and nothing newer is fetched.
 
 ### 1.2 Prerequisite: seed test
 
