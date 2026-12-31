@@ -214,6 +214,9 @@ type Traffic struct {
 	// upstreamBlocked is set while a configured global proxy could not be
 	// applied; every request then fails instead of going direct (upstream_guard.go).
 	upstreamBlocked atomic.Bool
+	// dialCheck and guard: the guard leg on direct dials (upstream_guard.go).
+	dialCheck atomic.Pointer[DialCheck]
+	guard     guardState
 	// The private loopback relay to an https:// upstream proxy, started on first use.
 	relayOnce sync.Once
 	relay     *Forwarder
@@ -454,6 +457,7 @@ func (t *Traffic) Close() error {
 		_ = t.proxy.Close()
 	}
 	t.closeUpstreamRelay()
+	t.closeGuardLeg()
 	t.reaping.Wait()
 	if t.highWaterSet.Load() {
 		// Every row this process wrote is filtered; moving the mark keeps the

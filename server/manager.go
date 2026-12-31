@@ -465,6 +465,9 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 			}
 			m.traffic = tr
 			applyRecorderUpstream(tr, gp)
+			// Direct dials stay refused until the server installs the control-plane
+			// denylist (registerTargetPolicy): its inputs are not known yet.
+			tr.SetDialCheck(traffic.DenyAllDials)
 			go func() {
 				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
 				if err := tr.Start(); err != nil {

@@ -53,6 +53,11 @@ func (s *Server) registerTargetPolicy() {
 		return block, allow, nil
 	}
 	agent.SetTargetPolicy(loader, cp, m != nil && m.GlobalProxy() != "")
+	// The recorder's direct dials get the same control-plane denylist, checked
+	// at the address it dials (EXTRA recorder-rebind, #842).
+	if m != nil && m.Traffic() != nil {
+		m.Traffic().SetDialCheck(agent.RecorderDialDenied)
+	}
 	// The authorised scope of a task (#794): the same rows the required mode's per-task egress proxy and sandbox
 	// policy read (taskSandboxRunInfo: operator- and goal-approved task_scope rows plus the task's allow rules). A run
 	// bound to a task obeys it in every sandbox mode; an unresolved scope allows nothing.

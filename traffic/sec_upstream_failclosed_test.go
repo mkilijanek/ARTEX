@@ -46,3 +46,21 @@ func TestInvalidUpstreamProxyFailsClosed(t *testing.T) {
 		t.Fatalf("after clearing the proxy: status %d, hits %d", code, hits.Load())
 	}
 }
+
+// TestInvalidUpstreamProxyFailsClosedEveryPath covers the intercepted and
+// tunneled paths as well (#872's recorderTargets).
+func TestInvalidUpstreamProxyFailsClosedEveryPath(t *testing.T) {
+	targets := newRecorderTargets(t)
+	tr, addr := startRecordingProxy(t)
+	if err := tr.SetUpstreamProxy("ftp://synthetic.invalid:21"); err == nil {
+		t.Fatal("an invalid upstream proxy was accepted")
+	}
+	for _, kind := range recorderKinds {
+		if code, _, err := targets.do(t, tr, addr, kind); err == nil && code == http.StatusOK {
+			t.Errorf("%s: request succeeded with an invalid global proxy", kind)
+		}
+	}
+	if n := targets.hits(); n != 0 {
+		t.Fatalf("targets were dialed directly %d time(s)", n)
+	}
+}
