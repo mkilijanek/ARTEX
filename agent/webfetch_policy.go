@@ -20,6 +20,7 @@ import (
 	"github.com/mkilijanek/Norma/agentcore"
 	actool "github.com/mkilijanek/Norma/tool"
 	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/ipembed"
 	"github.com/mkilijanek/artex/sandbox"
 )
 
@@ -156,12 +157,11 @@ func dialRefusal(code, reason string) error {
 
 // ---------- control-plane denylist ----------
 
-var metadataPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("169.254.0.0/16"), // link-local incl. cloud metadata and ECS 169.254.170.2
+// linkLocalPrefixes are refused on top of the shared cloud metadata list
+// (ipembed.MetadataPrefixes): WebFetch never reaches a link-local address.
+var linkLocalPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("169.254.0.0/16"),
 	netip.MustParsePrefix("fe80::/10"),
-	netip.MustParsePrefix("fd00:ec2::254/128"),
-	netip.MustParsePrefix("100.100.100.200/32"), // Alibaba
-	netip.MustParsePrefix("168.63.129.16/32"),   // Azure
 }
 
 const denyReason = "destination is an ARTEX control-plane address or a cloud metadata service"
@@ -190,8 +190,11 @@ func (d *denylist) isLocal(ip netip.Addr) bool {
 
 // check reports whether ip:port is denied, testing every embedded-IPv4 form.
 func (d *denylist) check(ip netip.Addr, port uint16) bool {
+	if ipembed.IsMetadata(ip) {
+		return true
+	}
 	for _, f := range db.EgressIPForms(ip) {
-		for _, p := range metadataPrefixes {
+		for _, p := range linkLocalPrefixes {
 			if p.Contains(f) {
 				return true
 			}
