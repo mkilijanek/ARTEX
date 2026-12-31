@@ -82,6 +82,13 @@ func TestApprovalExcerptMasksEscapedNestedAndTaskSecrets(t *testing.T) {
 		{"name/value header pair",
 			jsonOf(t, map[string]any{"headers": []map[string]string{{"name": "Authorization", "value": "SENTINEL-H7"}}}),
 			[]string{"SENTINEL-H7"}},
+		// Review of #903 (G1).
+		{"short key pass", `{"user":"admin","pass":"SENTINEL-P1"}`, []string{"SENTINEL-P1"}},
+		{"key with a space", `{"Api Key":"SENTINEL-P2"}`, []string{"SENTINEL-P2"}},
+		{"unterminated escaped quote",
+			jsonOf(t, map[string]string{"command": `echo {\"password\":\"SENTINEL-P3 tail`}),
+			[]string{"SENTINEL-P3"}},
+		{"mysql inline password", jsonOf(t, map[string]string{"command": "mysql -h 127.0.0.1 -pSENTINEL-P4 lab"}), []string{"SENTINEL-P4"}},
 		{"task credential with a quote, escaped by JSON",
 			jsonOf(t, map[string]string{"note": "log in as admin / " + taskSecret + " now"}),
 			[]string{taskSecret, `W0rd`}},
