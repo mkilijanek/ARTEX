@@ -131,15 +131,26 @@ func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo 
 		return fail("task_scope rows", err)
 	}
 	_ = rows.Close()
-	rows, err = pg.Query(`SELECT kind, pattern FROM task_intercept_rules WHERE task_id=$1 AND enabled=true AND action='allow'`, tid)
+	// Block rules (the task's and the enabled global ones) travel in the CIDR list and
+	// win over the allow scope in every enforcement point (GHSA-2356-2275-mcx4).
+	addDeny := func(kind, pat string) {
+		for _, e := range sandbox.DenyRuleEntries(kind, pat) {
+			addCIDR(e)
+		}
+	}
+	rows, err = pg.Query(`SELECT action, kind, pattern FROM task_intercept_rules WHERE task_id=$1 AND enabled=true`, tid)
 	if err != nil {
 		return fail("task_intercept_rules query", err)
 	}
 	for rows.Next() {
-		var kind, pat string
-		if err := rows.Scan(&kind, &pat); err != nil {
+		var action, kind, pat string
+		if err := rows.Scan(&action, &kind, &pat); err != nil {
 			_ = rows.Close()
 			return fail("task_intercept_rules scan", err)
+		}
+		if action != "allow" {
+			addDeny(kind, pat)
+			continue
 		}
 		switch kind {
 		case "exact_domain": // the host only, not its subdomains (GHSA-rh6h-27q3-r5hw)
@@ -154,6 +165,23 @@ func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo 
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
 		return fail("task_intercept_rules rows", err)
+	}
+	_ = rows.Close()
+	rows, err = pg.Query(`SELECT kind, pattern FROM asset_intercept_rules WHERE enabled=true`)
+	if err != nil {
+		return fail("asset_intercept_rules query", err)
+	}
+	for rows.Next() {
+		var kind, pat string
+		if err := rows.Scan(&kind, &pat); err != nil {
+			_ = rows.Close()
+			return fail("asset_intercept_rules scan", err)
+		}
+		addDeny(kind, pat)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fail("asset_intercept_rules rows", err)
 	}
 	_ = rows.Close()
 	return info

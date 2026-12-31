@@ -137,6 +137,14 @@ type EgressPolicy struct {
 	// ExactDomains admit only the name itself (entries given as ExactDomainEntry);
 	// Domains are suffixes that also admit every subdomain.
 	ExactDomains []string
+
+	// Never lists prefixes refused whatever the scope, on top of neverPrefixes
+	// (GHSA-x658); LocalNever, when set, adds prefixes read at decision time (the
+	// egress proxy's own networks) and refuses everything when it fails.
+	Never      []netip.Prefix
+	LocalNever func() ([]netip.Prefix, error)
+	// deny holds the operator block rules (DenyRuleEntries), checked before the scope.
+	deny []denyRule
 }
 
 // ExactDomainPrefix marks a scope domain entry that admits only the name itself,
@@ -186,6 +194,14 @@ func NewEgressPolicy(taskID string, domains, cidrs []string, logger *EgressLogge
 	for _, raw := range cidrs {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
+			continue
+		}
+		if strings.HasPrefix(raw, DenyPrefix) {
+			r, err := parseDenyEntry(raw)
+			if err != nil {
+				return nil, err
+			}
+			p.deny = append(p.deny, r)
 			continue
 		}
 		if strings.Contains(raw, "/") {
@@ -299,8 +315,14 @@ func (p *EgressPolicy) AllowedAddrs(host string, addrs []netip.Addr) ([]netip.Ad
 	if h == "" {
 		return nil, errors.New("egress denied: empty host")
 	}
+	if err := p.deniedName(h); err != nil {
+		return nil, err
+	}
 	if addr, err := netip.ParseAddr(h); err == nil {
 		addr = addr.WithZone("").Unmap()
+		if err := p.refuseAddr(addr); err != nil {
+			return nil, err
+		}
 		if !p.ipInScopeCIDR(addr) {
 			return nil, fmt.Errorf("egress denied: IP %s is not in task scope CIDRs", addr)
 		}
@@ -312,9 +334,15 @@ func (p *EgressPolicy) AllowedAddrs(host string, addrs []netip.Addr) ([]netip.Ad
 	if len(addrs) == 0 {
 		return nil, nil
 	}
+	if err := p.deniedAddrs(addrs); err != nil {
+		return nil, err
+	}
 	var out []netip.Addr
 	for _, a := range addrs {
 		a = a.WithZone("").Unmap()
+		if p.neverAddr(a) != nil {
+			continue
+		}
 		if p.ipInScopeCIDR(a) || !isDefaultDeniedAddr(a) {
 			out = append(out, a)
 		}
@@ -334,10 +362,16 @@ func (p *EgressPolicy) ResolveAndCheck(ctx context.Context, host string) (netip.
 	if h == "" {
 		return netip.Addr{}, errors.New("egress denied: empty host")
 	}
+	if err := p.deniedName(h); err != nil {
+		return netip.Addr{}, err
+	}
 
 	// Literal IP target: allowed ONLY if explicitly in ARTEX_SCOPE_CIDRS.
 	if addr, err := netip.ParseAddr(h); err == nil {
 		addr = addr.Unmap()
+		if err := p.refuseAddr(addr); err != nil {
+			return addr, err
+		}
 		if !p.ipInScopeCIDR(addr) {
 			return addr, fmt.Errorf("egress denied: IP %s is not in task scope CIDRs%s", addr, egressScopeHint)
 		}
@@ -353,8 +387,14 @@ func (p *EgressPolicy) ResolveAndCheck(ctx context.Context, host string) (netip.
 	if err != nil || len(addrs) == 0 {
 		return netip.Addr{}, fmt.Errorf("egress denied: dns lookup failed for %q: %v", h, err)
 	}
+	if err := p.deniedAddrs(addrs); err != nil {
+		return netip.Addr{}, err
+	}
 	for _, addr := range addrs {
 		addr = addr.Unmap()
+		if p.neverAddr(addr) != nil {
+			continue
+		}
 		if p.ipInScopeCIDR(addr) {
 			return addr, nil
 		}
@@ -436,9 +476,15 @@ func (p *EgressPolicy) CheckURL(ctx context.Context, rawURL string) error {
 	if host == "" {
 		return fmt.Errorf("egress denied: URL %q has no host", rawURL)
 	}
+	if err := p.deniedName(host); err != nil {
+		return err
+	}
 	// Literal IP target: allowed ONLY if explicitly in ScopeCIDRs.
 	if addr, err := netip.ParseAddr(host); err == nil {
 		addr = addr.Unmap()
+		if err := p.refuseAddr(addr); err != nil {
+			return err
+		}
 		if !p.ipInScopeCIDR(addr) {
 			return fmt.Errorf("egress denied: IP %s is not in task scope CIDRs%s", addr, egressScopeHint)
 		}
@@ -450,6 +496,9 @@ func (p *EgressPolicy) CheckURL(ctx context.Context, rawURL string) error {
 	addrs, err := p.resolve(ctx, host)
 	if err != nil || len(addrs) == 0 {
 		return fmt.Errorf("egress denied: dns lookup failed for %q: %v", host, err)
+	}
+	if err := p.refuseAny(addrs); err != nil {
+		return err
 	}
 	for _, addr := range addrs {
 		addr = addr.Unmap()
