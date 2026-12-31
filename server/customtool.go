@@ -76,6 +76,10 @@ func (s *Server) pgCreateCustomTool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "this key already exists (built-in or custom tool)")
 		return
 	}
+	if req.Kind == "http" && hasMaskedHTTPSecret(req.Exec) {
+		writeErr(w, 400, errMaskedSecret.Error()) // a new tool has no stored credential to restore
+		return
+	}
 	if err := pg.CreateCustomTool(&db.Tool{
 		Key: req.Key, Description: req.Description, Schema: req.Schema, Agents: req.Agents,
 		Enabled: req.Enabled, Kind: req.Kind, Exec: req.Exec, Deferred: req.Deferred,
@@ -114,6 +118,16 @@ func (s *Server) pgUpdateCustomTool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "http tools must provide a parameter JSON Schema (cannot be left empty)")
 		return
 	}
+	if req.Kind == "http" {
+		var stored json.RawMessage
+		if existing.Kind == "http" {
+			stored = existing.Exec
+		}
+		if req.Exec, err = restoreMaskedHTTPExec(req.Exec, stored); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
 	if err := pg.UpdateCustomTool(&db.Tool{
 		Key: key, Description: req.Description, Schema: req.Schema, Agents: req.Agents,
 		Enabled: req.Enabled, Kind: req.Kind, Exec: req.Exec, Deferred: req.Deferred,
@@ -145,6 +159,9 @@ type testToolReq struct {
 	Kind   string          `json:"kind"` // command | script | http
 	Exec   json.RawMessage `json:"exec"`
 	Params map[string]any  `json:"params"`
+	// Key names the saved tool being edited, if any: a masked credential in Exec is restored from it
+	// (restoreMaskedHTTPExec), under the same destination rule as a save.
+	Key string `json:"key"`
 }
 
 // pgTestCustomTool executes an exec spec once and returns its raw output + error
@@ -170,8 +187,30 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 	if params == nil {
 		params = map[string]any{}
 	}
+	if req.Kind == "http" && hasMaskedHTTPSecret(req.Exec) {
+		var stored json.RawMessage
+		if key := strings.TrimSpace(req.Key); key != "" {
+			if t, _ := pg.GetTool(key); t != nil && !t.System && t.Kind == "http" {
+				stored = t.Exec
+			}
+		}
+		var err error
+		if req.Exec, err = restoreMaskedHTTPExec(req.Exec, stored); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
+	// The intercept rules an agent's call goes through apply here too, before anything starts and before a
+	// lease is held (an approval may wait). GHSA-vcw6 / GHSA-m27c.
+	if refusal, err := s.gateTestTool(ctx, req.Kind, req.Exec, params); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
+		return
+	} else if refusal != "" {
+		writeJSON(w, 200, map[string]any{"output": refusal, "is_error": true})
+		return
+	}
 	// A command or script run starts a tool process outside any session: hold a lease so the idle
 	// sweep cannot end it mid-run.
 	lease, err := sandbox.Current().Leases().Acquire(ctx)
@@ -561,10 +600,19 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	}
 
 	tr, proxyStr := s.httpProxyTransport(spec)
+	recording := spec.UseRecordingProxy && s.m.ProxyAddr() != ""
 	var guard *agent.TargetGuard
-	if tr != nil {
+	switch {
+	case tr == nil && strings.TrimSpace(spec.Proxy) != "" && !recording:
+		// An unreadable proxy is refused, never replaced by a direct request.
+		return refuse(agent.TargetInvalid, "the tool's proxy url cannot be read", 0)
+	case tr != nil && !recording:
+		// The tool's own proxy is a destination like any other: the control-plane denylist and the
+		// block rules apply to it, and it is dialled only at the checked addresses (GHSA-269j).
+		guard = agent.NewCheckedProxyTargetGuard(proxyStr)
+	case tr != nil:
 		guard = agent.NewTargetGuard(proxyStr, false)
-	} else {
+	default:
 		tr = &http.Transport{Proxy: http.ProxyFromEnvironment}
 		guard = agent.NewTargetGuard("", true)
 	}
@@ -595,8 +643,9 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	if err != nil {
 		return refusalResult(err, refuse)
 	}
-	if templated && len(spec.Headers) > 0 && !guard.TaskAllowMatches(reqCtx, target) {
-		return refuse(codeTemplatedOrigin, "a url template with a placeholder in its host may carry operator headers only to hosts matched by a task allow rule", 0)
+	// URL userinfo is a stored credential like a header: net/http sends it as Basic auth (GHSA-92gq).
+	if templated && (len(spec.Headers) > 0 || target.User != nil) && !guard.TaskAllowMatches(reqCtx, target) {
+		return refuse(codeTemplatedOrigin, "a url template with a placeholder in its host may carry operator headers or url credentials only to hosts matched by a task allow rule", 0)
 	}
 	req, err := http.NewRequestWithContext(reqCtx, method, target.String(), bodyReader)
 	if err != nil {
