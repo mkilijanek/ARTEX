@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mkilijanek/artex/ipembed"
 )
 
 // Metadata and reserved private prefixes denied by default unless explicitly
@@ -252,8 +254,24 @@ func (p *EgressPolicy) domainAllowed(host string) bool {
 	return false
 }
 
+// ipInScopeCIDR reports whether addr is in the scope CIDRs. An IPv6 address in scope
+// that embeds a default-denied IPv4 address (NAT64, 6to4, Teredo, ISATAP, ::a.b.c.d)
+// is in scope only if that IPv4 address is too: scoping 64:ff9b::/96 to reach public
+// IPv4 through NAT64 must not open loopback or metadata through it (GHSA-73vq).
 func (p *EgressPolicy) ipInScopeCIDR(addr netip.Addr) bool {
 	addr = addr.Unmap()
+	if !p.cidrsContain(addr) {
+		return false
+	}
+	for _, f := range ipembed.Forms(addr)[1:] {
+		if isDefaultDeniedAddr(f) && !p.cidrsContain(f) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *EgressPolicy) cidrsContain(addr netip.Addr) bool {
 	for _, pfx := range p.CIDRs {
 		if pfx.Contains(addr) {
 			return true
