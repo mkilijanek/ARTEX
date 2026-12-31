@@ -2,6 +2,8 @@ package traffic
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"net"
@@ -113,12 +115,26 @@ func TestGuardRefusesRebindOnEveryPath(t *testing.T) {
 		return resp.StatusCode
 	}
 	oneShot := recorderClient(t, tr, addr)
+	// A tunneled connection presents the canary's own certificate: this client
+	// trusts it, so a tunnel refusal is told apart from a handshake failure.
+	tunRoots := x509.NewCertPool()
+	tunRoots.AddCert(secure.srv.Certificate())
+	tunClient := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
+		Proxy: http.ProxyURL(pu), DisableKeepAlives: true,
+		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: tunRoots, ServerName: "example.com"},
+	}}
+	tunnelGet := func() int {
+		tr.pass.Store("rebind.test", struct{}{})
+		defer tr.pass.Delete("rebind.test")
+		return get(tunClient, "https://rebind.test:"+secure.port+"/x")
+	}
 
 	// Positive control: without the check the same names are reachable through
 	// the leg, so the refusals below come from the check, not from the setup.
 	tr.SetDialCheck(nil)
 	if get(oneShot, "http://rebind.test:"+plain.port+"/control") != http.StatusOK ||
-		get(oneShot, "https://rebind.test:"+secure.port+"/control") != http.StatusOK {
+		get(oneShot, "https://rebind.test:"+secure.port+"/control") != http.StatusOK ||
+		tunnelGet() != http.StatusOK {
 		t.Fatal("positive control failed: the canaries are not reachable through the guard leg")
 	}
 	plain.hits.Store(0)
@@ -136,9 +152,7 @@ func TestGuardRefusesRebindOnEveryPath(t *testing.T) {
 		}
 	})
 	t.Run("tunnel", func(t *testing.T) {
-		tr.pass.Store("rebind.test", struct{}{})
-		defer tr.pass.Delete("rebind.test")
-		if code := get(oneShot, "https://rebind.test:"+secure.port+"/x"); code == http.StatusOK {
+		if code := tunnelGet(); code == http.StatusOK {
 			t.Fatal("tunneled request reached a denied address")
 		}
 	})

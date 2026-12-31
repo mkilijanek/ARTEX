@@ -15,7 +15,7 @@ import (
 	"github.com/mkilijanek/artex/traffic"
 )
 
-// EXTRA recorder-rebind (#842): before registerTargetPolicy the recorder
+// EXTRA recorder-rebind (#842): before installRecorderDialCheck the recorder
 // refuses every direct dial; after it, it applies the control-plane denylist,
 // so ARTEX's own listener is refused while another local target is reached.
 func TestRecorderDialGuardInstalledByTargetPolicy(t *testing.T) {
@@ -68,9 +68,11 @@ func TestRecorderDialGuardInstalledByTargetPolicy(t *testing.T) {
 		t.Fatalf("before the policy is registered a direct dial went through (status %d)", code)
 	}
 
-	s := &Server{m: &Manager{traffic: tr}, listenAddr: cpSrv.Listener.Addr().String(), recordingProxyAddr: addr, dbCaptured: true}
-	s.registerTargetPolicy()
-	t.Cleanup(func() { agent.SetTargetPolicy(nil, agent.ControlPlane{}, false) })
+	// What registerTargetPolicy registers, without its other global hooks
+	// (task scope loader, refusal recorder), which need a database.
+	agent.SetTargetPolicy(nil, agent.ControlPlane{ListenAddr: cpSrv.Listener.Addr().String(), RecordingProxyAddr: addr, DBCaptured: true}, false)
+	t.Cleanup(func() { agent.SetTargetPolicy(nil, agent.ControlPlane{}, false); agent.ResetRecorderDialCache() })
+	installRecorderDialCheck(&Manager{traffic: tr})
 
 	if code := status(cpSrv.URL + "/control-plane"); code == http.StatusOK || cpHits.Load() != 0 {
 		t.Fatalf("the ARTEX listener was reached through the recorder (status %d, hits %d)", code, cpHits.Load())

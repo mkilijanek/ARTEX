@@ -12,8 +12,10 @@ func TestRecorderDialDenied(t *testing.T) {
 	ctx := context.Background()
 	t.Cleanup(func() { SetTargetPolicy(nil, ControlPlane{}, false) })
 
+	t.Cleanup(ResetRecorderDialCache)
 	// No control plane captured yet: every dial is refused (fail closed).
 	SetTargetPolicy(nil, ControlPlane{}, false)
+	ResetRecorderDialCache()
 	if denied, err := RecorderDialDenied(ctx, "x.test", netip.MustParseAddr("192.0.2.10"), 443); !denied || err == nil {
 		t.Fatalf("without a control plane: denied=%v err=%v, want refused with an error", denied, err)
 	}
@@ -28,6 +30,7 @@ func TestRecorderDialDenied(t *testing.T) {
 		InterfaceAddrs: func() ([]netip.Addr, error) { return []netip.Addr{iface}, nil },
 	}
 	SetTargetPolicy(nil, cp, false)
+	ResetRecorderDialCache()
 	for _, c := range []struct {
 		host string
 		ip   string
@@ -47,6 +50,35 @@ func TestRecorderDialDenied(t *testing.T) {
 		denied, err := RecorderDialDenied(ctx, c.host, netip.MustParseAddr(c.ip), c.port)
 		if err != nil || denied != c.want {
 			t.Errorf("%s %s:%d: denied=%v err=%v, want %v", c.host, c.ip, c.port, denied, err, c.want)
+		}
+	}
+}
+
+// TestRecorderDialCacheFollowsRegistration: a registration takes effect on
+// the next dial once the cache is reset, and a failed build is not cached.
+func TestRecorderDialCacheFollowsRegistration(t *testing.T) {
+	ctx := context.Background()
+	t.Cleanup(func() { SetTargetPolicy(nil, ControlPlane{}, false); ResetRecorderDialCache() })
+	ifaces := func() ([]netip.Addr, error) { return nil, nil }
+	lo := netip.MustParseAddr("127.0.0.1")
+	SetTargetPolicy(nil, ControlPlane{ListenAddr: ":9001", DBCaptured: true, InterfaceAddrs: ifaces}, false)
+	ResetRecorderDialCache()
+	if d, _ := RecorderDialDenied(ctx, "h", lo, 9001); !d {
+		t.Fatal(":9001 should be denied")
+	}
+	SetTargetPolicy(nil, ControlPlane{ListenAddr: ":9002", DBCaptured: true, InterfaceAddrs: ifaces}, false)
+	ResetRecorderDialCache()
+	if d, _ := RecorderDialDenied(ctx, "h", lo, 9002); !d {
+		t.Fatal(":9002 should be denied after the new registration")
+	}
+	if d, _ := RecorderDialDenied(ctx, "h", lo, 9001); d {
+		t.Fatal(":9001 is no longer a control-plane port")
+	}
+	SetTargetPolicy(nil, ControlPlane{}, false) // DB endpoints not captured: build fails
+	ResetRecorderDialCache()
+	for i := 0; i < 2; i++ {
+		if d, err := RecorderDialDenied(ctx, "h", lo, 3000); !d || err == nil {
+			t.Fatalf("attempt %d: a failed build must refuse every time", i)
 		}
 	}
 }
