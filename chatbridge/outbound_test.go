@@ -82,6 +82,9 @@ func TestSafeTextReviewCases(t *testing.T) {
 		{`password="S8 open and token=\"S9 x`, "S9"},
 		{"pass\u200bword=S-PROSE4", "S-PROSE4"},
 		{`mysql -uroot -pS-PROSE5 lab`, "S-PROSE5"},
+		{"password=\"S1-LINE\nS2-LINE\" then", "S2-LINE"},
+		{"password=\"S1-OPEN\nS2-OPEN\nmore", "S2-OPEN"},
+		{"{\\\"token\\\":\\\"S1-ESC\nS2-ESC\\\"}", "S2-ESC"},
 	} {
 		if out := SafeText(c.in, nil, 0); strings.Contains(out, c.leak) {
 			t.Errorf("%q leaked in %q", c.leak, out)

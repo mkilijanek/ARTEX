@@ -127,7 +127,7 @@ func IsSecretName(name string) bool {
 
 // maskSecretPairs masks the value after every credential key in free text. A quoted value ends at the same quote
 // with the same number of backslashes before it as the opening one, so a value cannot end inside an escaped quote of
-// a later pair; a quote that is never closed masks to the end of the line.
+// a later pair, and a quoted value may span lines; a quote that is never closed masks to the end of the text.
 func maskSecretPairs(s string) string {
 	var out strings.Builder
 	pos := 0
@@ -156,9 +156,6 @@ func secretValueEnd(s string, i int) int {
 	if i+n < len(s) && (s[i+n] == '"' || s[i+n] == '\'') {
 		q := s[i+n]
 		for j := i + n + 1; j < len(s); j++ {
-			if s[j] == '\n' {
-				return j
-			}
 			if s[j] != q {
 				continue
 			}

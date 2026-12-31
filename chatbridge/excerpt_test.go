@@ -52,6 +52,8 @@ func TestApprovalExcerptMasksEveryEncodingOfASecret(t *testing.T) {
 		{"key with long s", "{\"pa\u017f\u017fword\":\"S-LONGS\"}", []string{"S-LONGS"}},
 		{"unterminated quote", mustJSON(t, map[string]string{"command": `echo password="S-UNTERM tail`}), []string{"S-UNTERM", "tail"}},
 		{"unterminated escaped quote", mustJSON(t, map[string]string{"command": `echo {\"password\":\"S-UNESC tail`}), []string{"S-UNESC", "tail"}},
+		{"multi-line quoted value", mustJSON(t, map[string]string{"command": "echo password=\"S-ML1\nS-ML2\" done"}), []string{"S-ML1", "S-ML2"}},
+		{"unterminated multi-line quoted value", mustJSON(t, map[string]string{"command": "echo password=\"S-UML1\nS-UML2\nmore"}), []string{"S-UML1", "S-UML2", "more"}},
 		{"lazy match across pairs", mustJSON(t, map[string]string{"command": `password="S8 open and token=\"S9 x`}), []string{"S8", "S9"}},
 		{"mysql -p", mustJSON(t, map[string]string{"command": "mysql -u root -pS-MYSQL db"}), []string{"S-MYSQL"}},
 		{"mysqldump -p quoted", mustJSON(t, map[string]string{"command": "mysqldump -h 127.0.0.1 -p'S-DUMP x' db"}), []string{"S-DUMP"}},
