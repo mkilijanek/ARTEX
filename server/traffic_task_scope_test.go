@@ -2,11 +2,13 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -136,5 +138,65 @@ func TestHTTPToolRecordingProxyAttributesTheTask(t *testing.T) {
 	off := &Server{m: &Manager{traffic: tr, trafficOn: false}}
 	if _, proxyStr := off.httpProxyTransportTask(httpExec{UseRecordingProxy: true}, 5); strings.Contains(proxyStr, traffic.TaskProxyUser) {
 		t.Errorf("capture off: the marker leaked into %q", traffic.RedactProxyAddr(proxyStr))
+	}
+}
+
+// TestBindFindingTrafficStaysInTheCallersTask: a run acting for task B (here a
+// reporter triggered by B) cannot bind B's exchange into a finding of task A,
+// task A cannot bind B's exchange into its own finding, and A's own exchange
+// binds into A's finding.
+func TestBindFindingTrafficStaysInTheCallersTask(t *testing.T) {
+	s, f, _ := trafficEvidenceServer(t)
+	s.m.traffic.SetReadScope(trafficReadTask)
+	pg := s.m.pg
+	prev, _, _ := pg.GetSetting(settingAgentTrafficBinding)
+	if err := pg.SetSetting(settingAgentTrafficBinding, "true"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pg.SetSetting(settingAgentTrafficBinding, prev) })
+	other, err := s.m.CreateTask("traffic scope other task", "other", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherID, _ := strconv.ParseInt(other.ID, 10, 64)
+	t.Cleanup(func() { pg.DeleteTask(otherID) })
+	found, err := pg.GetFinding(f.FindingID)
+	if err != nil || found == nil || found.TaskID == nil {
+		t.Fatalf("fixture finding: %v", err)
+	}
+	ownID := *found.TaskID
+	seed := func(id string, task int64) {
+		t.Helper()
+		if _, err := s.m.traffic.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id) VALUES(?,1,'scope.local','GET','/','http://scope.local/',200,'text/plain',0,2,'',?)`, id, task); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.m.traffic.DB().Exec(`INSERT INTO exchange_bodies(id,req_head,resp_head,req_body,resp_body) VALUES(?,'GET / HTTP/1.1','HTTP/1.1 200 OK',?,?)`, id, []byte{}, []byte("ok")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("1700000000-0101", ownID)
+	seed("1700000000-0102", otherID)
+	bind := func(ctx context.Context, trafficID string) (string, bool) {
+		in := fmt.Sprintf(`{"finding_id":%d,"traffic_refs":[{"traffic_id":%q,"role":"proof"}]}`, f.FindingID, trafficID)
+		res, err := s.toolBindFindingTraffic().Call(ctx, []byte(in), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b strings.Builder
+		for _, c := range res.Content {
+			b.WriteString(c.Text)
+		}
+		return b.String(), res.IsError
+	}
+	asOther := traffic.WithTaskScope(context.Background(), otherID)
+	if out, isErr := bind(asOther, "1700000000-0102"); !isErr {
+		t.Errorf("a run for task %d bound its exchange into task %d's finding: %s", otherID, ownID, out)
+	}
+	asOwn := traffic.WithTaskScope(context.Background(), ownID)
+	if out, isErr := bind(asOwn, "1700000000-0102"); !isErr {
+		t.Errorf("task %d bound task %d's exchange into its finding: %s", ownID, otherID, out)
+	}
+	if out, isErr := bind(asOwn, "1700000000-0101"); isErr {
+		t.Errorf("task %d cannot bind its own exchange into its own finding: %s", ownID, out)
 	}
 }
