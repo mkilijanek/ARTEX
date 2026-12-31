@@ -375,7 +375,7 @@ Details: [SANDBOX.md](SANDBOX.md), "What `off` mode refuses to task runs and ret
   agent tools `traffic_search`, `traffic_get` and `traffic_blob` read the whole traffic store, and evidence binding
   accepted any exchange id, so an agent of one task could read another task's exchanges, including the configured
   headers of HTTP custom tools sent through the recording proxy. Each exchange now records the task it was captured
-  for, and agents read and bind only their own task's exchanges. **Action / behaviour change:**
+  for, and an agent acting for a task reads and binds only that task's exchanges. **Action / behaviour change:**
   - What a task's WebFetch and HTTP custom tools record is attributed to that task. Exchanges that no task can be
     shown to own are not visible to any agent: everything recorded before the upgrade, the shared browser MCP,
     asset enrichment probes, chat conversations, and traffic recorded after a rollback to v0.8.9m. The Traffic page
