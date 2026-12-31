@@ -521,8 +521,13 @@ notification. Details are in [../CHANGELOG.md](../CHANGELOG.md).
   and do not stop or remove that container. Per-installation runner identity is planned for after v0.9.0m (#837).
 - **ASM run-files ZIP** (#239 D8): the ZIP is staged on disk in a private `0600` file and served only when complete;
   a failure before that is a plain 500 or 503, never a partial download *(MERGED #598 `0c093e59`)*. At most 2 builds run
-  at once (others get 503 with Retry-After), each with a 2-minute deadline. Residuals, post-0.9.0m (#711): no startup
-  sweep of leftover staging files after a hard kill, and a slow client holds a build slot for its whole download.
+  at once (others get 503 with Retry-After), each with a 2-minute deadline. **Startup sweep** *(#698 via #836)*: at
+  start the server removes stage files (`asm-zip-<digits>.zip`) that a hard kill, an OOM or a power loss left in
+  `<data dir>/export-staging`. It removes only regular files of that name directly in that directory, follows no
+  symbolic link, leaves the task report export's `export-*` directories alone and never blocks the start (a failure is
+  logged as `[asm] zip staging sweep: …`). It assumes **one server process per data directory**: a second process
+  sharing the directory could have a download in progress fail with a 500 when it starts. The export limits are
+  unchanged. Remaining residual, post-0.9.0m (#711): a slow client holds a build slot for its whole download.
 - **Listed-address prune cost grows with `retention_runs`** (#610). Share of the prune in the db-level finalize
   transaction: 3.8% at the default of 10, 15% at 100, 33% at 300, 64% at the maximum of 1000. Measured with the opt-in
   harness of #707 *(MERGED #707 `6deda885`)*, IPv4 only, 5,000 rows per run, on one shared host; the full server finalize was not
