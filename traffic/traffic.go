@@ -570,7 +570,7 @@ func (t *Traffic) recordObserved(f *mproxy.Flow, observed http.Header) {
 	host := f.Request.URL.Hostname()
 	method := f.Request.Method
 	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
-	now := time.Now()
+	now := exchangeClock()
 
 	ct := f.Response.Header.Get("Content-Type")
 	url := f.Request.URL.String()
@@ -644,6 +644,10 @@ VALUES(?,?,?,?,?,?,?)`,
 		log.Printf("[traffic] failed to record %s (committing): %v", url, err)
 	}
 }
+
+// exchangeClock is the time an exchange is recorded at (its ts and the second
+// of its id). Tests pin it to issue ids inside one second deterministically.
+var exchangeClock = time.Now
 
 // exchangeIDAttempts bounds how many counter values newExchangeID tries in the
 // "<unix second>-<4 digits>" form before it falls back to a random suffix.

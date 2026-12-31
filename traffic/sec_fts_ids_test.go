@@ -35,24 +35,25 @@ func orphanFTSRows(t *testing.T, tr *Traffic) int {
 	return n
 }
 
+// pinClock fixes the recording time to one second for the rest of the test,
+// so every exchange is issued an id in the same second.
+func pinClock(t *testing.T) {
+	t.Helper()
+	at := time.Unix(1767225600, 0)
+	prev := exchangeClock
+	exchangeClock = func() time.Time { return at }
+	t.Cleanup(func() { exchangeClock = prev })
+}
+
 // repeatID records two exchanges with the counter stepped back between them,
 // so both are issued the same counter value inside one second: the id the old
-// code repeated. It retries when the pair straddles a second boundary.
+// code repeated.
 func repeatID(t *testing.T, tr *Traffic, first, second func()) {
 	t.Helper()
-	for attempt := 0; attempt < 5; attempt++ {
-		start := time.Now().Unix()
-		first()
-		tr.seq.Add(-1) // the counter comes round to the same value
-		second()
-		if time.Now().Unix() == start {
-			return
-		}
-		if _, _, err := tr.DeleteAll(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	t.Fatal("could not record two exchanges inside one second")
+	pinClock(t)
+	first()
+	tr.seq.Add(-1) // the counter comes round to the same value
+	second()
 }
 
 func TestRepeatedExchangeIDKeepsBothExchangesAndNoOrphanIndexRow(t *testing.T) {
@@ -130,18 +131,10 @@ func TestRepeatedExchangeIDKeepsBothExchangesAndNoOrphanIndexRow(t *testing.T) {
 // counter is moved so every value of one second's 4-digit window is used.
 func TestIDsStayUniqueWhenTheCounterWraps(t *testing.T) {
 	tr, _ := openTraffic(t)
-	for attempt := 0; attempt < 5; attempt++ {
-		start := time.Now().Unix()
-		for i := 0; i < 3; i++ {
-			tr.record(newFlow("wrap.example", "GET", fmt.Sprintf("/a%d", i), nil, []byte("x")))
-			tr.seq.Add(9999) // the next value is n+10000: the same 4-digit suffix
-		}
-		if time.Now().Unix() == start {
-			break
-		}
-		if _, _, err := tr.DeleteAll(); err != nil {
-			t.Fatal(err)
-		}
+	pinClock(t)
+	for i := 0; i < 3; i++ {
+		tr.record(newFlow("wrap.example", "GET", fmt.Sprintf("/a%d", i), nil, []byte("x")))
+		tr.seq.Add(9999) // the next value is n+10000: the same 4-digit suffix
 	}
 	n, err := tr.Count()
 	if err != nil {
@@ -209,6 +202,7 @@ func TestOpenSweepsOrphanIndexRows(t *testing.T) {
 // counter pushed back between writes, under -race.
 func TestConcurrentRecordersNeverShareAnID(t *testing.T) {
 	tr, _ := openTraffic(t)
+	pinClock(t)
 	const per = 10
 	var wg sync.WaitGroup
 	for w := 0; w < 4; w++ {
@@ -238,5 +232,31 @@ func TestConcurrentRecordersNeverShareAnID(t *testing.T) {
 		if got := orphanFTSRows(t, tr); got != 0 {
 			t.Fatalf("full-text index holds %d orphan row(s); want 0", got)
 		}
+	}
+}
+
+// TestIDFallbackWhenTheSecondIsFull: when every tried counter value of the
+// second is taken, the exchange still gets a fresh id (random suffix) instead
+// of replacing a stored one.
+func TestIDFallbackWhenTheSecondIsFull(t *testing.T) {
+	tr, _ := openTraffic(t)
+	pinClock(t)
+	base := tr.seq.Load()
+	for i := int64(1); i <= exchangeIDAttempts; i++ {
+		id := fmt.Sprintf("%d-%04d", exchangeClock().Unix(), (base+i)%10000)
+		if _, err := tr.db.Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path) VALUES(?,0,'taken.example','GET','/','http://taken.example/',200,'',0,0,'')`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tr.record(newFlow("fresh.example", "GET", "/", nil, []byte("fresh")))
+	var id string
+	if err := tr.db.QueryRow(`SELECT id FROM exchanges WHERE host='fresh.example'`).Scan(&id); err != nil {
+		t.Fatalf("the exchange was not recorded: %v", err)
+	}
+	if want := fmt.Sprintf("%d-", exchangeClock().Unix()); len(id) < len(want)+5+16 || id[:len(want)] != want {
+		t.Fatalf("fallback id %q, want %s<4 digits>-<16 hex>", id, want)
+	}
+	if n, _ := tr.Count(); n != exchangeIDAttempts+1 {
+		t.Fatalf("store holds %d exchanges, want %d", n, exchangeIDAttempts+1)
 	}
 }
