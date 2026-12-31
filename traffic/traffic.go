@@ -504,6 +504,9 @@ type sink struct {
 // evidence policy at once (so no proxy credential lingers in memory past this
 // call) and kept for record(): forwarding and evidence are separate policies.
 func (s *sink) Requestheaders(f *mproxy.Flow) {
+	if otherUpstream(f) {
+		f.UseSeparateClient = true // GHSA-q37j: never on another host's connection (separate_client.go)
+	}
 	if f.Request != nil && f.Request.Header != nil {
 		s.observed.Store(f.Id, observedHeaders(f.Request))
 		go func() {
