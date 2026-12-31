@@ -78,12 +78,16 @@ func TestFormsDecodeShellConstructs(t *testing.T) {
 	}
 }
 
-// Quoted arguments keep their quotes, so rules that refuse to look across quotes
-// (the built-in critical-path rule) see the same boundary as in the raw text.
-func TestFormsKeepArgumentQuoting(t *testing.T) {
-	f := mustForms(t, `grep -rn "rm" /etc`)
-	if !slices.Contains(f, "grep 'rm' /etc") || slices.Contains(f, "grep rm /etc") {
-		t.Fatalf("quoted argument lost its quotes: %q", f)
+// Every form exists as the argv the program receives (quotes removed) and with the
+// source quoting kept; a rule matching either applies.
+func TestFormsRenderArgvAndQuoted(t *testing.T) {
+	f := mustForms(t, `curl -X "DELETE" http://h/x`)
+	if !slices.Contains(f, "curl -X DELETE") || !slices.Contains(f, "curl -X 'DELETE'") {
+		t.Fatalf("want argv and quoted renderings: %q", f)
+	}
+	f = mustForms(t, `rm "-rf" "./x"`)
+	if !slices.Contains(f, "rm -rf ./x") || !slices.Contains(f, "rm -rf './x'") {
+		t.Fatalf("want argv and quoted renderings: %q", f)
 	}
 	// The program word is always bare.
 	if f := mustForms(t, `"rm" ./x`); !slices.Contains(f, "rm ./x") {

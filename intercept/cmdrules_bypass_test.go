@@ -122,6 +122,12 @@ var commandBypassCases = []struct{ class, cmd string }{
 	{"hpxx glob directory, literal base", "/b*n/r{m,} -rf ./x"},
 	{"hpxx glob program", "/bin/r? -rf ./x"},
 	{"hpxx glob program star", "/usr/bin/r* -rf ./x"},
+	// Rules match the argv form (quotes removed), not only a re-quoted rendering.
+	{"argv quoted method", `curl -X "DELETE" http://127.0.0.1/api/item/1`},
+	{"argv quoted method single", `curl --request 'DELETE' http://127.0.0.1/api/item/1`},
+	{"argv quoted flags", `rm "-rf" ./x`},
+	{"argv quoted program fragment", `'r'm -rf ./x`},
+	{"argv quoted path program split flags", `"/bin/rm" -r -f ./x`},
 	{"3558 nested wrappers", "sudo env A=1 nice timeout 5 bash -c 'command rm ./" + pad100 + " -rf'"},
 	{"command substitution", "echo $(r{m,} -rf ./x)"},
 	{"line continuation", "r\\\nm -rf ./x"},

@@ -18,9 +18,10 @@
 //   - for rm, the flags merged into one short cluster (long options and unique long
 //     prefixes mapped to their short letter) followed by each operand.
 //
-// Arguments that were quoted in the source keep single quotes in the rendering, so a
-// rule that already refuses to look across quotes (e.g. `grep "rm" /etc`) behaves
-// as it does on the raw text; only the program word is always rendered bare.
+// Every form is emitted twice: once as the argv the program receives (quotes removed
+// after shell unquoting, words joined with single spaces), and once with the
+// arguments that were quoted in the source kept in single quotes. A rule matching
+// either rendering applies. The program word is always rendered bare.
 //
 // Forms never removes anything: callers keep matching the raw input too. Forms
 // returns an error (alongside the forms it could build) when it cannot decode the
@@ -1057,7 +1058,8 @@ func (r *renderer) command(words []string, bodies []string, stdin func() ([]stri
 		base = base[i+1:]
 	}
 	args := words[p+1:]
-	r.renderSimple(base, args)
+	r.renderSimple(base, args, true)
+	r.renderSimple(base, args, false)
 
 	// Commands run by this command.
 	switch {
@@ -1213,11 +1215,16 @@ var rmLong = map[string]string{
 	"one-file-system": "", "no-preserve-root": "", "preserve-root": "",
 }
 
-func (r *renderer) renderSimple(prog string, args []string) {
+// renderSimple emits the forms of one simple command. With keepQuotes, arguments
+// that were quoted in the source keep single quotes (see package doc); without it,
+// every argument is rendered exactly as the program receives it (the argv form), so
+// a rule such as `-X\s*DELETE` sees `curl -X "DELETE"` as `curl -X DELETE`.
+// Callers emit both renderings, so a rule matching either one applies.
+func (r *renderer) renderSimple(prog string, args []string, keepQuotes bool) {
 	texts := make([]string, len(args))
 	for i, a := range args {
 		t, quoted, _ := wordInfo(a)
-		texts[i] = quoteIf(t, quoted)
+		texts[i] = quoteIf(t, quoted && keepQuotes)
 	}
 	r.emit(strings.TrimSpace(prog + " " + strings.Join(texts, " ")))
 	for i := range texts {
@@ -1226,21 +1233,21 @@ func (r *renderer) renderSimple(prog string, args []string) {
 			r.emit(prog + " " + texts[i] + " " + texts[i+1])
 		}
 		// --opt=value also as "--opt value".
-		if t, quoted, _ := wordInfo(args[i]); !quoted && strings.HasPrefix(t, "--") {
+		if t, _, _ := wordInfo(args[i]); strings.HasPrefix(t, "--") {
 			if k := strings.IndexByte(t, '='); k > 2 {
 				r.emit(prog + " " + t[:k] + " " + t[k+1:])
 			}
 		}
 	}
 	if prog == "rm" {
-		r.renderRm(args)
+		r.renderRm(args, keepQuotes)
 	}
 }
 
 // renderRm emits "rm -<all flags> <long flags> <operand>" for every operand, so the
 // flags and each operand are adjacent to the program name regardless of order,
 // splitting or padding.
-func (r *renderer) renderRm(args []string) {
+func (r *renderer) renderRm(args []string, keepQuotes bool) {
 	var short strings.Builder
 	var long []string
 	var operands []string
@@ -1249,7 +1256,7 @@ func (r *renderer) renderRm(args []string) {
 		t, quoted, _ := wordInfo(a)
 		switch {
 		case endOpts || !strings.HasPrefix(t, "-") || t == "-": // quoting does not stop option parsing
-			operands = append(operands, quoteIf(t, quoted))
+			operands = append(operands, quoteIf(t, quoted && keepQuotes))
 		case t == "--":
 			endOpts = true
 		case strings.HasPrefix(t, "--"):
