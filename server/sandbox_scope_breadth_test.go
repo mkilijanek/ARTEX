@@ -74,7 +74,8 @@ func TestSandboxScopeIgnoresOverBroadRows(t *testing.T) {
 			t.Errorf("%s missing from egress: %v", want, info.ScopeCIDRs)
 		}
 	}
-	for _, want := range []string{okDom, "corp"} {
+	// a non-wildcard subdomain row is one exact host (#890, GHSA-rh6h)
+	for _, want := range []string{okDom, sandbox.ExactDomainEntry("corp")} {
 		if !scopeHas(info.ScopeDomains, want) {
 			t.Errorf("%s missing from egress: %v", want, info.ScopeDomains)
 		}
