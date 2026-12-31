@@ -390,6 +390,17 @@ Details: [SANDBOX.md](SANDBOX.md), "What `off` mode refuses to task runs and ret
   - An exchange id that repeats (a restart inside one second) no longer replaces the stored exchange, and full-text
     index rows of deleted exchanges left by earlier versions are removed at the first start (measured: about 45 ms
     per 100k rows).
+- **Browser-extension capture is scoped to a task** *(#842, GHSA-8rf2-rphq-f7j4)*. The extension recorded every
+  request of the captured tab, for any site and including the ARTEX panel's own requests with its token, and
+  `POST /api/traffic/ingest` stored them verbatim, even with traffic capture off. **Action required for extension
+  users:** reload the unpacked extension (1.1.0) and set the task ID in its popup. Extension 1.0.0 gets `400`
+  (no `task_id`). The ingest now:
+  - refuses everything with `409` while traffic capture is off (the extension then stops);
+  - keeps only exchanges whose host is in the task's scope (`task_scope`, by name or CIDR) and never ARTEX's own
+    origin; the rest is counted as `rejected`. A task without scope rows accepts nothing;
+  - replaces `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie` values, and the caller's own ARTEX
+    token wherever it appears, with `[REDACTED by ARTEX ingest]`. Password fields in form bodies are not redacted.
+  The extension itself captures only the tab's host at Start (with subdomains) and the hosts listed in its popup.
 
 ## Other fixes in scope
 
