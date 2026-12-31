@@ -261,7 +261,7 @@ func (s *Scope) IsUnderSeed(name string) bool { return underAny(name, s.SeedDoma
 func (s *Scope) IsExcludedName(name string) bool { return underAny(name, s.Exclusions.Domains) }
 
 // IsExcludedAddr reports whether a, or an IPv4 address embedded in it (NAT64, 6to4,
-// Teredo, ISATAP, IPv4-compatible, SIIT; see ipembed.Forms), is an excluded IP or inside
+// Teredo, ISATAP, IPv4-compatible; see ipembed.Forms), is an excluded IP or inside
 // an excluded CIDR: a translator delivers a probe of the IPv6 form to that IPv4 host.
 // Only this deny check reads embedded forms; IsOwnedAddr never does.
 func (s *Scope) IsExcludedAddr(a netip.Addr) bool {
