@@ -530,3 +530,50 @@ func TestFindingToolsScopedToCallerTasks(t *testing.T) {
 		}
 	}
 }
+
+// Upgrade: trigger conversations created before the scope was recorded get one from their
+// scheduler-made title; operator conversations and existing records are left alone.
+func TestTriggerScopeBackfillForOlderConversations(t *testing.T) {
+	s, a, _, _, _ := delegateScopeFixture(t)
+	pg := s.m.pg
+	as := strconv.FormatInt(a, 10)
+	mk := func(title string) int64 {
+		t.Helper()
+		c, err := pg.CreateConversation("reporter", title, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			pg.Exec(`DELETE FROM conversations WHERE id=$1`, c.ID)
+			pg.Exec(`DELETE FROM scheduler_state WHERE key=$1`, triggerScopeStateKey(c.ID))
+		})
+		return c.ID
+	}
+	want := map[int64]string{
+		mk("Tool trigger · report_finding · task#" + as):      "[" + as + "]",
+		mk("Finding trigger · task#" + as):                    "[" + as + "]",
+		mk("Merged triggers · task#" + as + " · 3 items"):     "[" + as + "]",
+		mk("Merged triggers · all · 4 items"):                 "[]",
+		mk("Scheduled trigger · 10:00"):                       "[]",
+		mk("Tool trigger · a_very_long_tool_name · task#12…"): "[]",
+		mk("my own chat about task#" + as):                    "",
+	}
+	kept := mk("Tool trigger · report_finding · task#999")
+	if err := s.bindTriggeredConversation(kept, []int64{a}); err != nil {
+		t.Fatal(err)
+	}
+	want[kept] = "[" + as + "]"
+	if _, err := backfillTriggerScopes(pg); err != nil {
+		t.Fatal(err)
+	}
+	for id, w := range want {
+		got, err := pg.GetSchedState(triggerScopeStateKey(id))
+		if err != nil || got != w {
+			t.Errorf("conversation %d: scope %q, want %q (%v)", id, got, w, err)
+		}
+	}
+	// Idempotent: a second pass changes nothing.
+	if n, err := backfillTriggerScopes(pg); err != nil || n != 0 {
+		t.Fatalf("second backfill: %d %v", n, err)
+	}
+}

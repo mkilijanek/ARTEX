@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -152,4 +153,48 @@ func (s *Server) callerFindingAccess(ctx context.Context, findingTaskID *int64) 
 		writable = writable || (allowed && !inherited)
 	}
 	return readable, writable
+}
+
+// triggerScopeBackfillFlag marks the one-time scope backfill of conversations created by triggers
+// before the scope was recorded.
+const triggerScopeBackfillFlag = "trigger_conv_scope_backfill_v1"
+
+// backfillTriggerConversationScopes records a scope for trigger conversations created by an older
+// version, so an operator follow-up in one is bound like a new one. Those carry no record; their
+// scheduler-made title is the only trace of their origin. A title naming one task, untruncated, is
+// bound to that task; any other trigger title (interval, merged across tasks, truncated) to none.
+// Existing records are kept. The flag is set only after success, so a failure is retried at the
+// next start.
+func (s *Server) backfillTriggerConversationScopes() {
+	if s.m == nil || s.m.pg == nil {
+		return
+	}
+	if v, _, _ := s.m.pg.GetSetting(triggerScopeBackfillFlag); v == "true" {
+		return
+	}
+	n, err := backfillTriggerScopes(s.m.pg)
+	if err != nil {
+		log.Printf("[trigger] scope backfill of older trigger conversations failed: %v", err)
+		return
+	}
+	log.Printf("[trigger] scope recorded for %d older trigger conversations", n)
+	_ = s.m.pg.SetSetting(triggerScopeBackfillFlag, "true")
+}
+
+func backfillTriggerScopes(pg interface {
+	Exec(string, ...any) (sql.Result, error)
+}) (int64, error) {
+	res, err := pg.Exec(`
+INSERT INTO scheduler_state(key, value)
+SELECT 'trigger_conv_scope:' || id,
+       COALESCE('[' || substring(title from '^(?:Finding|Goal|Timeout|Task-create|Tool) trigger · (?:[^·]* · )?task#([0-9]+)$') || ']',
+                '[' || substring(title from '^Merged triggers · task#([0-9]+) · [0-9]+ items$') || ']',
+                '[]')
+FROM conversations
+WHERE title ~ '^(Scheduled|Finding|Goal|Timeout|Task-create|Tool) trigger · ' OR title ~ '^Merged triggers · '
+ON CONFLICT (key) DO NOTHING`)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
