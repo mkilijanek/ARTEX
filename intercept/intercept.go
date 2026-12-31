@@ -24,7 +24,9 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/mkilijanek/artex/cmdpolicy"
 	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/sandbox"
 )
 
 // ctxKey is the unexported context key type to avoid collisions.
@@ -132,6 +134,11 @@ type Interceptor struct {
 	pending      *pendingManager
 	reviewer     Reviewer // nil = LLM fallback judge not wired
 	onPending    func(PendingInfo)
+	// hostShell is true when shell tools run on the ARTEX host (ARTEX_SANDBOX=off, or
+	// an unreadable mode, which the server refuses anyway). Set once in New. There a
+	// shell command that cannot be fully decoded for a deny/ask rule fails closed
+	// (GHSA-pjr4 / GHSA-v5v4 / GHSA-7pg5).
+	hostShell bool
 }
 
 // PendingInfo describes a request that now waits for a person: what an approval push to a chat app needs, and no more.
@@ -182,7 +189,8 @@ var defaultEnabledTools = []string{
 // New creates an Interceptor backed by d. The rule cache is lazy-loaded on
 // first use.
 func New(d *db.DB) *Interceptor {
-	return &Interceptor{db: d, pending: newPendingManager()}
+	mode, err := sandbox.ModeFromEnv()
+	return &Interceptor{db: d, pending: newPendingManager(), hostShell: err != nil || mode == sandbox.ModeOff}
 }
 
 // Invalidate clears the in-memory rule cache and the enabled-tools cache.
@@ -543,25 +551,95 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 	if err != nil || len(rules) == 0 {
 		return Decision{}, false
 	}
+	var forms *shellForms // decoded lazily, only when a restrictive rule needs it
 	for _, r := range rules {
 		if ruleMatches(r, toolName, input) {
-			msg := r.Message
-			if msg == "" {
-				msg = defaultMessage(r.Action, r.Name)
-			}
-			configJSON, _ := json.Marshal(r.InterceptRule)
-			return Decision{
-				RuleName: r.Name, ConfigDigest: digestInput(configJSON),
-				Action:         r.Action,
-				Message:        msg,
-				RuleID:         r.ID,
-				TimeoutEnabled: r.TimeoutEnabled,
-				TimeoutSeconds: r.TimeoutSeconds,
-				TimeoutAction:  r.TimeoutAction,
-			}, true
+			return ruleDecision(r, ""), true
+		}
+		// Deny and ask rules also see the decoded shell command, so quoting, brace
+		// expansion, padding and wrappers cannot move a command out of their reach.
+		// Allow rules keep matching the raw input only: a decoded form must never
+		// turn a call that a lower rule would stop into an allowed one.
+		if r.MatchTarget != "tool_input" || r.Action == "allow" {
+			continue
+		}
+		if forms == nil {
+			forms = decodeShell(toolName, input)
+		}
+		if forms.matches(r) {
+			return ruleDecision(r, ""), true
+		}
+		if forms.err != nil && i.hostShell {
+			// The command runs on the ARTEX host and this rule could not be evaluated
+			// against what it really runs: fail closed with the rule's own action.
+			return ruleDecision(r, "intercept rule ["+r.Name+"] could not be evaluated because the shell command could not be fully decoded ("+forms.err.Error()+"); with ARTEX_SANDBOX=off the call is not run unchecked. Rewrite the command with a literal program name and balanced quoting"), true
 		}
 	}
 	return Decision{}, false
+}
+
+func ruleDecision(r compiledRule, msg string) Decision {
+	if msg == "" {
+		msg = r.Message
+	}
+	if msg == "" {
+		msg = defaultMessage(r.Action, r.Name)
+	}
+	configJSON, _ := json.Marshal(r.InterceptRule)
+	return Decision{
+		RuleName: r.Name, ConfigDigest: digestInput(configJSON),
+		Action:         r.Action,
+		Message:        msg,
+		RuleID:         r.ID,
+		TimeoutEnabled: r.TimeoutEnabled,
+		TimeoutSeconds: r.TimeoutSeconds,
+		TimeoutAction:  r.TimeoutAction,
+	}
+}
+
+// shellForms is the decoded form of a shell tool call's command (cmdpolicy.Forms).
+type shellForms struct {
+	forms []string
+	err   error // non-nil: the command could not be fully decoded
+}
+
+// decodeShell extracts the command text of a shell tool call (Bash and shell_open:
+// command; shell_send: text) and decodes it. Other tools, and inputs that are not a
+// JSON object with that string field, yield no forms and no error: they are matched
+// on the raw input only, as before.
+func decodeShell(toolName string, input []byte) *shellForms {
+	var field string
+	switch toolName {
+	case "Bash", "shell_open":
+		field = "command"
+	case "shell_send":
+		field = "text"
+	default:
+		return &shellForms{}
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(input, &obj) != nil {
+		return &shellForms{}
+	}
+	var cmd string
+	if raw, ok := obj[field]; !ok || json.Unmarshal(raw, &cmd) != nil {
+		return &shellForms{}
+	}
+	f, err := cmdpolicy.Forms(cmd)
+	return &shellForms{forms: f, err: err}
+}
+
+func (f *shellForms) matches(r compiledRule) bool {
+	for _, s := range f.forms {
+		if r.MatchType == "regex" {
+			if r.re != nil && r.re.MatchString(s) {
+				return true
+			}
+		} else if strings.Contains(s, r.Pattern) {
+			return true
+		}
+	}
+	return false
 }
 
 func ruleMatches(r compiledRule, toolName string, input []byte) bool {

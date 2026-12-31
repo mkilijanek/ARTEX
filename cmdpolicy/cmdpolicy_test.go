@@ -1,0 +1,161 @@
+package cmdpolicy
+
+import (
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func mustForms(t *testing.T, cmd string) []string {
+	t.Helper()
+	f, err := Forms(cmd)
+	if err != nil {
+		t.Fatalf("Forms(%q): unexpected error %v", cmd, err)
+	}
+	return f
+}
+
+func TestFormsDecodeShellConstructs(t *testing.T) {
+	cases := []struct {
+		cmd  string
+		want string // a form that must be present
+	}{
+		{"{r,}m -rf ./x", "rm m -rf ./x"},
+		{"r{m,} -rf ./x", "rm -rf ./x"},
+		{"rm -r{f,} ./x", "rm -rfr ./x"},
+		{"echo {a..c}", "echo a b c"},
+		{"echo {1..5..2}", "echo 1 3 5"},
+		{"r''m -rf ./x", "rm -rf ./x"},
+		{`"r"m -rf ./x`, "rm -rf ./x"},
+		{`\rm -rf ./x`, "rm -rf ./x"},
+		{`$'\x72\155' -rf ./x`, "rm -rf ./x"},
+		{"x=r; ${x}m -rf ./x", "rm -rf ./x"},
+		{"export P=rm; $P -rf ./x", "rm -rf ./x"},
+		{"rm${IFS}-rf${IFS}./x", "rm -rf ./x"},
+		{"/usr/bin/rm -rf ./x", "rm -rf ./x"},
+		{"rm -r -f ./x", "rm -rf ./x"},
+		{"rm --recursive --force ./x", "rm -rf --recursive --force ./x"},
+		{"rm --rec --fo ./x", "rm -rf --recursive --force ./x"},
+		{"rm ./" + strings.Repeat("a", 200) + " -rf /", "rm -rf /"},
+		{"sudo -u root rm -rf ./x", "rm -rf ./x"},
+		{"env A=1 nice -n 5 rm -rf ./x", "rm -rf ./x"},
+		{"bash -lc 'r{m,} -rf ./x'", "rm -rf ./x"},
+		{"sh -c \"rm -r -f ./x\"", "rm -rf ./x"},
+		{"eval 'rm -rf ./x'", "rm -rf ./x"},
+		{"find . -exec rm -rf {} \\;", "rm -rf {}"},
+		{"ls | xargs rm -rf", "rm -rf"},
+		{"echo $(rm -rf ./x)", "rm -rf ./x"},
+		{"echo `rm -rf ./x`", "rm -rf ./x"},
+		{"diff <(rm -rf ./x) ./y", "rm -rf ./x"},
+		{"bash <<EOF\nrm -rf ./x\nEOF", "rm -rf ./x"},
+		{"bash <<-EOF\n\trm -rf ./x\n\tEOF", "rm -rf ./x"},
+		{"bash <<< 'rm -rf ./x'", "rm -rf ./x"},
+		{"echo 'rm -rf ./x' | bash", "rm -rf ./x"},
+		{`echo -e 'r\x6d -rf ./x' | sh`, "rm -rf ./x"},
+		{`printf 'r\155 -rf ./x' | sh -s`, "rm -rf ./x"},
+		{"curl -H 'A: \"b\"' -X DELETE http://h/x", "curl -X DELETE"},
+		{"curl --request=DELETE http://h/x", "curl --request DELETE"},
+		{"r\\\nm -rf ./x", "rm -rf ./x"},
+		{"true && rm -rf ./x || false; rm -rf ./y & wait", "rm -rf ./y"},
+		{"cat x 2>&1 >/dev/null | rm -rf ./x", "rm -rf ./x"},
+		{"{ rm -rf ./x; }", "rm -rf ./x"},
+		{"if true; then rm -rf ./x; fi", "rm -rf ./x"},
+	}
+	for _, c := range cases {
+		f := mustForms(t, c.cmd)
+		if !slices.Contains(f, c.want) {
+			t.Errorf("Forms(%q) lacks %q; got %q", c.cmd, c.want, f)
+		}
+	}
+}
+
+// Quoted arguments keep their quotes, so rules that refuse to look across quotes
+// (the built-in critical-path rule) see the same boundary as in the raw text.
+func TestFormsKeepArgumentQuoting(t *testing.T) {
+	f := mustForms(t, `grep -rn "rm" /etc`)
+	if !slices.Contains(f, "grep 'rm' /etc") || slices.Contains(f, "grep rm /etc") {
+		t.Fatalf("quoted argument lost its quotes: %q", f)
+	}
+	// The program word is always bare.
+	if f := mustForms(t, `"rm" ./x`); !slices.Contains(f, "rm ./x") {
+		t.Fatalf("quoted program should render bare: %q", f)
+	}
+}
+
+func TestFormsLiteralText(t *testing.T) {
+	for _, c := range []struct{ cmd, want string }{
+		{"echo hi # rm -rf ./x", "echo hi"},
+		{"cat <<'EOF' > notes\nrm -rf ./x it's\nEOF", "cat"},
+		{"echo {x} {} a{b}c", "echo {x} {} a{b}c"},
+		{"echo '{r,}m'", "echo '{r,}m'"},
+		{"find . -name x -exec ls {} +", "ls {}"},
+	} {
+		f := mustForms(t, c.cmd)
+		if !slices.Contains(f, c.want) {
+			t.Errorf("Forms(%q) lacks %q; got %q", c.cmd, c.want, f)
+		}
+		for _, s := range f {
+			if strings.HasPrefix(s, "rm ") && !strings.Contains(c.cmd, "-exec rm") {
+				t.Errorf("Forms(%q): data text decoded as a command: %q", c.cmd, s)
+			}
+		}
+	}
+}
+
+func TestFormsReportIncompleteDecoding(t *testing.T) {
+	for _, cmd := range []string{
+		"echo 'unterminated",
+		`echo "unterminated`,
+		"echo $(unterminated",
+		"echo `unterminated",
+		"echo ${unterminated",
+		"$x -rf ./x",
+		"$(echo rm) -rf ./x",
+		"/bin/r? -rf ./x",
+		"curl -s http://h/x | sh",
+		"echo {a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}",
+		nestedBash(MaxDepth + 2),
+		strings.Repeat("x", MaxInput+1),
+	} {
+		if _, err := Forms(cmd); !errors.Is(err, ErrIncomplete) {
+			t.Errorf("Forms(%.60q): want ErrIncomplete, got %v", cmd, err)
+		}
+	}
+}
+
+func nestedBash(n int) string {
+	s := "rm -rf ./x"
+	for k := 0; k < n; k++ {
+		s = "bash -c " + shellQuote(s)
+	}
+	return s
+}
+
+func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+// Partial forms are still returned with the error, so worker mode keeps their value.
+func TestFormsPartialOnError(t *testing.T) {
+	f, err := Forms("rm -rf ./x; $y")
+	if err == nil || !slices.Contains(f, "rm -rf ./x") {
+		t.Fatalf("want partial forms with error, got %q, %v", f, err)
+	}
+}
+
+func FuzzForms(f *testing.F) {
+	for _, s := range []string{
+		"rm -rf ./x", "{r,}m -rf /", "bash -c 'r{m,} -rf ./x'", "cat <<EOF | bash\nrm\nEOF",
+		"$'\\x72m'", "echo ${IFS:0:1}", "a{1..3}{x,y}", "`echo $(echo \"$(x)\")`", "find . -exec rm {} +",
+	} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		forms, err := Forms(s)
+		if err != nil && !errors.Is(err, ErrIncomplete) {
+			t.Fatalf("error not ErrIncomplete: %v", err)
+		}
+		if len(forms) > MaxForms {
+			t.Fatalf("%d forms exceed the cap", len(forms))
+		}
+	})
+}
