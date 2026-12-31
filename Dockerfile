@@ -70,10 +70,11 @@ ARG NODE_VERSION=v22.24.0
 ARG NODE_SHA256_AMD64=041b90ba23e6cdf953295aa9eb437e4eba1e161eb492d52b63c1860ae428a463
 ARG NODE_SHA256_ARM64=c43161714546e5d65752727747aa2cec49248b03429bc26d406a8c1b097cee85
 # The npm that the Node tarball bundles (10.9.x) carries vulnerable bundled packages (cross-spawn CRITICAL, #842), so
-# it is replaced by a pinned npm release. npm stays in the image: the seeded browser MCP runs `npx @playwright/mcp`,
-# the Playwright packages below are installed with it, and the RC image checks use `npm root -g`. The sha256 is that
-# of npm-<version>.tgz from registry.npmjs.org (equal to the registry's sha512 integrity of that tarball); the
-# tarball bundles every dependency, so nothing else is fetched. A version bump must replace the hash.
+# it is replaced by a pinned npm release. npm stays in the image: the Playwright packages below are installed with
+# it, operator-configured stdio MCP rows may use npx, and the RC image checks use `npm root -g`. The sha256 is that of
+# npm-<version>.tgz as served by registry.npmjs.org; when the pin was taken, the same file also matched the
+# registry's published sha512 `dist.integrity` (a different hash, so the two values differ; the build checks the
+# sha256). The tarball bundles every dependency, so nothing else is fetched. A version bump must replace the hash.
 ARG NODE_NPM_VERSION=11.21.3
 ARG NODE_NPM_SHA256=ee5fc68e724c4bdba38db9d96d9c661d4e736e4be7001ae44d2fbbaa52159514
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends upgrade \
