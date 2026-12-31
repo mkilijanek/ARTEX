@@ -98,11 +98,18 @@ func llmControlPlaneExtras(m *Manager) []agent.DBEndpoint {
 			out = append(out, agent.DBEndpoint{Host: host, Port: port})
 		}
 	}
-	runner := sandbox.DefaultRunnerURL
-	if pc, err := sandbox.PanelConfigFromEnv(); err == nil && pc.RunnerURL != "" {
-		runner = pc.RunnerURL
+	// The runner only exists in required mode; in off mode its default name does not resolve and
+	// would cost a failed lookup on every LLM dial. Its local port stays denied through the
+	// egress forwarder entry below (both 8789).
+	var runners []string
+	if pc, err := sandbox.PanelConfigFromEnv(); err != nil || pc.Mode != sandbox.ModeOff {
+		runner := sandbox.DefaultRunnerURL // PanelConfigFromEnv's own default
+		if err == nil && pc.RunnerURL != "" {
+			runner = pc.RunnerURL
+		}
+		runners = append(runners, runner)
 	}
-	for _, raw := range []string{runner, sandbox.DefaultRunnerURL} {
+	for _, raw := range runners {
 		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
 			port := u.Port()
 			if port == "" {
