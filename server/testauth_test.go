@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,20 +14,28 @@ import (
 	"github.com/mkilijanek/artex/sandbox"
 )
 
-// Test helpers for the account model. Tokens are issued by the server with uid and tv; a token without them is the
-// legacy token of the single-operator releases. signJWT keeps the old name for the many tests that need "a valid
-// administrator token": it issues the legacy token, which the server accepts for the administrator row at token
-// version 0 (the migration's state). TestMain seeds that row.
+// Test helpers for the account model. Tokens are issued by the server with uid and tv; the legacy sub-only token of the
+// single-operator releases is refused (GHSA-wvw6-2jj4-h35g). signJWT keeps its name for the many tests that need "a
+// valid administrator token": it signs the token issueToken would give the administrator row that seedTestAdmin
+// leaves (token version 0). TestMain seeds that row; seedTestAdmin records its id.
 
 // testAdminPassword is the password of the administrator row seeded by seedTestAdmin.
 const testAdminPassword = "correct horse battery"
 
-// signJWT issues a legacy 7-day HS256 token (sub only) for the administrator ARTEX.
+// testAdminID is the id of the administrator row seedTestAdmin last seeded.
+var testAdminID atomic.Int64
+
+// signJWT issues a 7-day HS256 session token for the seeded administrator ARTEX (uid testAdminID, tv 0).
 func signJWT(key []byte) (string, error) {
-	return jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
-		Subject:   "ARTEX",
-		ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
-		IssuedAt:  jwt.NewNumericDate(time.Now()),
+	id, tv := testAdminID.Load(), 0
+	now := time.Now()
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, userClaims{
+		UID: &id, TV: &tv,
+		RegisteredClaims: jwt.RegisteredClaims{
+			Subject:   "ARTEX",
+			ExpiresAt: jwt.NewNumericDate(now.Add(jwtTTL)),
+			IssuedAt:  jwt.NewNumericDate(now),
+		},
 	}).SignedString(key)
 }
 
@@ -43,10 +52,17 @@ INSERT INTO users (username, display_name, password_hash, role, password_changed
 VALUES ('ARTEX', 'ARTEX', $1, 'admin', now()) ON CONFLICT DO NOTHING`, string(hash)); err != nil {
 		return err
 	}
-	_, err = pg.ExecContext(ctx, `
+	if _, err = pg.ExecContext(ctx, `
 UPDATE users SET token_version = 0, disabled_at = NULL, must_change_password = false, password_hash = $1
-WHERE role = 'admin' AND deleted_at IS NULL`, string(hash))
-	return err
+WHERE role = 'admin' AND deleted_at IS NULL`, string(hash)); err != nil {
+		return err
+	}
+	var id int64
+	if err := pg.QueryRowContext(ctx, `SELECT id FROM users WHERE role = 'admin' AND deleted_at IS NULL`).Scan(&id); err != nil {
+		return err
+	}
+	testAdminID.Store(id)
+	return nil
 }
 
 // restoreTestAdmin re-seeds the administrator when the test ends and removes the analysts the test created, so a test
