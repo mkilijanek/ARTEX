@@ -86,14 +86,25 @@ func waitRecorded(t *testing.T, tr *Traffic, u string) bool {
 // from a target must not make the recorder tunnel that hostname, on that port
 // or any other, unrecorded.
 func TestMalformedTargetResponseDoesNotStopRecording(t *testing.T) {
+	// Garbage status lines, including ones whose quoted text names HTTP/2 or a
+	// protocol error (G1 review on #933): none may open a passthrough window.
+	triggers := map[string]string{
+		"/trigger":   "HTTP/1.1 banana\r\n\r\n",
+		"/trigger-2": "HTTP2 protocol error\r\n\r\n",
+		"/trigger-3": "HTTP/1.1 http2 PROTOCOL_ERROR head request\r\n\r\n",
+	}
 	var broken atomic.Bool
+	var sent sync.Map
 	portA := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/trigger" && broken.CompareAndSwap(false, true) {
-			if hj, ok := w.(http.Hijacker); ok {
-				if c, _, err := hj.Hijack(); err == nil {
-					_, _ = io.WriteString(c, "HTTP/1.1 banana\r\n\r\n")
-					_ = c.Close()
-					return
+		if line, ok := triggers[r.URL.Path]; ok {
+			if _, done := sent.LoadOrStore(r.URL.Path, true); !done {
+				if hj, ok := w.(http.Hijacker); ok {
+					if c, _, err := hj.Hijack(); err == nil {
+						broken.Store(true)
+						_, _ = io.WriteString(c, line)
+						_ = c.Close()
+						return
+					}
 				}
 			}
 		}
@@ -108,12 +119,17 @@ func TestMalformedTargetResponseDoesNotStopRecording(t *testing.T) {
 	tr, addr := startRecorderWith(t)
 	c := recorderClient(t, tr, addr)
 
-	if resp, err := c.Get(byName(portA.URL) + "/trigger"); err == nil {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusBadGateway {
-			t.Fatalf("malformed target reply: status %d, want 502", resp.StatusCode)
+	for path := range triggers {
+		if resp, err := c.Get(byName(portA.URL) + path); err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusBadGateway {
+				t.Fatalf("malformed target reply %s: status %d, want 502", path, resp.StatusCode)
+			}
 		}
+	}
+	if st := tr.Maintenance().Passthrough; st.ArmedTotal != 0 || len(st.Active) != 0 {
+		t.Fatalf("a garbage target reply opened a passthrough window: %+v", st)
 	}
 	if !broken.Load() {
 		t.Fatal("the target never sent the malformed reply")
