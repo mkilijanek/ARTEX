@@ -35,7 +35,7 @@ func (s *Server) platformTools() []actool.CoreTool {
 		s.toolUpdateCustomTool(),
 		s.toolCreateMCP(),
 		s.toolUpdateMCP(),
-		s.toolDeleteAssetsByHost(),
+		s.guardGlobalAssetWrite(s.toolDeleteAssetsByHost()), // approval when a run acting for a task calls it (#842)
 	}
 }
 

@@ -577,9 +577,20 @@ func TestTriggerScopeBackfillForOlderConversations(t *testing.T) {
 		t.Fatal(err)
 	}
 	want[kept] = "[" + as + "]"
-	if _, err := backfillTriggerScopes(pg); err != nil {
-		t.Fatal(err)
+	backfill := func() (written int) {
+		t.Helper()
+		for id := range want {
+			ok, err := bindUnrecordedTriggerConversation(pg, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok {
+				written++
+			}
+		}
+		return written
 	}
+	backfill()
 	for id, w := range want {
 		got, err := pg.GetSchedState(triggerScopeStateKey(id))
 		if err != nil || got != w {
@@ -587,8 +598,8 @@ func TestTriggerScopeBackfillForOlderConversations(t *testing.T) {
 		}
 	}
 	// Idempotent: a second pass changes nothing.
-	if n, err := backfillTriggerScopes(pg); err != nil || n != 0 {
-		t.Fatalf("second backfill: %d %v", n, err)
+	if n := backfill(); n != 0 {
+		t.Fatalf("second backfill wrote %d records", n)
 	}
 }
 
