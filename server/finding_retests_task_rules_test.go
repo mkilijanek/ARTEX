@@ -3,9 +3,11 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -58,8 +60,24 @@ func TestRetestWebFetchObeysTheTasksTargetRules(t *testing.T) {
 			if got := hits.Load(); (got == 0) != blocked {
 				t.Fatalf("target hit %d times with a task block rule = %v: %s", got, blocked, transcript)
 			}
-			if refused := bytes.Contains(transcript, []byte(db.EgressBlocked)); refused != blocked {
+			// The task's block rules reach the sandbox egress policy too (GHSA-2356), which runs
+			// before the target policy, so the sandbox layer is the one that refuses.
+			if refused := bytes.Contains(transcript, []byte(agent.SandboxEgressDenied)); refused != blocked {
 				t.Fatalf("refused=%v, want %v: %s", refused, blocked, transcript)
+			}
+			if !blocked && bytes.Contains(transcript, []byte(db.EgressBlocked)) {
+				t.Fatalf("refused by a target rule without one: %s", transcript)
+			}
+			// The target policy still applies the task's rules to a retest on its own (RulesTaskID).
+			u, err := url.Parse(web.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := agent.WithSandboxRunInfo(context.Background(), agent.SandboxRunInfo{TaskID: "retest-rules", RulesTaskID: taskID})
+			_, err = agent.NewTargetGuard("", false).Check(ctx, u)
+			var te *agent.TargetError
+			if got := errors.As(err, &te) && te.Code == db.EgressBlocked; got != blocked {
+				t.Fatalf("target policy refusal = %v (%v), want %v", got, err, blocked)
 			}
 		})
 	}
