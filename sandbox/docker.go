@@ -261,32 +261,104 @@ func (b *DockerBackend) RetryRecover(ctx context.Context, first, maxWait time.Du
 	}
 }
 
-func (b *DockerBackend) ensureNetwork(ctx context.Context, name string, internal bool, taskID string) error {
+// Host isolation of task networks (GHSA-885h-fmj2-4vq5). An internal bridge still gives the host an
+// address on it, the gateway, and a worker could reach every host service bound to 0.0.0.0 there without
+// passing its egress proxy. A task network is therefore created with isolated gateways and no host IPv4
+// address, which Docker Engine 28.0 (API 1.48) introduced; an older engine stops setup instead of
+// creating a bridge that only looks isolated.
+const (
+	bridgeGatewayModeIPv4 = "com.docker.network.bridge.gateway_mode_ipv4"
+	bridgeGatewayModeIPv6 = "com.docker.network.bridge.gateway_mode_ipv6"
+	bridgeInhibitIPv4     = "com.docker.network.bridge.inhibit_ipv4"
+	minIsolatedAPIMajor   = 1
+	minIsolatedAPIMinor   = 48
+)
+
+// errTaskNetworkNotIsolated: a runner-owned task network exists without host isolation (created before
+// this check). It must not get a worker; ensureTask replaces it.
+var errTaskNetworkNotIsolated = errors.New("task network lacks host isolation")
+
+func taskBridgeOptions() map[string]string {
+	return map[string]string{bridgeGatewayModeIPv4: "isolated", bridgeGatewayModeIPv6: "isolated", bridgeInhibitIPv4: "true"}
+}
+
+// requireIsolatedGateways fails unless the engine's API version is at least 1.48 (Docker Engine 28.0). An
+// engine without the isolated gateway mode may store the option and ignore it, so the stored option alone
+// proves nothing.
+func (b *DockerBackend) requireIsolatedGateways(ctx context.Context) error {
+	resp, err := b.dockerDo(ctx, http.MethodGet, "/version", nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("read Docker engine version: HTTP %d (task networks need Docker Engine 28.0 or later)", resp.StatusCode)
+	}
+	var v struct{ Version, ApiVersion string }
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&v); err != nil {
+		return fmt.Errorf("read Docker engine version: %w", err)
+	}
+	major, minor, ok := strings.Cut(v.ApiVersion, ".")
+	maj, err1 := strconv.Atoi(major)
+	minr, err2 := strconv.Atoi(minor)
+	if !ok || err1 != nil || err2 != nil || maj < minIsolatedAPIMajor || maj == minIsolatedAPIMajor && minr < minIsolatedAPIMinor {
+		return fmt.Errorf("docker engine %q (API %q) cannot isolate task networks from the host: Docker Engine 28.0 (API %d.%d) or later is required", v.Version, v.ApiVersion, minIsolatedAPIMajor, minIsolatedAPIMinor)
+	}
+	return nil
+}
+
+// checkNetwork inspects an existing network. It returns an error wrapping ErrNotFound when the network does
+// not exist, errTaskNetworkNotIsolated for a runner-owned task network without host isolation, and any other
+// error when the network must not be used or its state is unknown.
+func (b *DockerBackend) checkNetwork(ctx context.Context, name string, internal bool, taskID string) error {
 	resp, err := b.dockerDo(ctx, http.MethodGet, "/networks/"+url.PathEscape(name), nil)
 	if err != nil {
 		return err
 	}
-	if resp.StatusCode == http.StatusOK {
-		var existing struct {
-			Internal bool              `json:"Internal"`
-			Labels   map[string]string `json:"Labels"`
-		}
-		derr := json.NewDecoder(resp.Body).Decode(&existing)
-		resp.Body.Close()
-		if derr != nil {
-			return fmt.Errorf("inspect existing network %s: %w", name, derr)
-		}
-		if internal && !existing.Internal {
-			return fmt.Errorf("existing network %s is not internal=true (refusing to attach worker)", name)
-		}
-		if taskID != "" {
-			if existing.Labels[LabelManagedBy] != ManagedByRunner || existing.Labels[LabelTask] != taskID {
-				return fmt.Errorf("existing task network %s has untrusted labels %v (refusing to attach worker)", name, existing.Labels)
-			}
-		}
-		return nil
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return fmt.Errorf("network %s: %w", name, ErrNotFound)
 	}
-	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("inspect network %s: HTTP %d", name, resp.StatusCode)
+	}
+	var existing struct {
+		Driver     string            `json:"Driver"`
+		Internal   bool              `json:"Internal"`
+		EnableIPv6 bool              `json:"EnableIPv6"`
+		Labels     map[string]string `json:"Labels"`
+		Options    map[string]string `json:"Options"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&existing); err != nil {
+		return fmt.Errorf("inspect existing network %s: %w", name, err)
+	}
+	if internal && !existing.Internal {
+		return fmt.Errorf("existing network %s is not internal=true (refusing to attach worker)", name)
+	}
+	if taskID != "" {
+		if existing.Labels[LabelManagedBy] != ManagedByRunner || existing.Labels[LabelTask] != taskID {
+			return fmt.Errorf("existing task network %s has untrusted labels %v (refusing to attach worker)", name, existing.Labels)
+		}
+		if internal && (existing.Driver != "bridge" ||
+			existing.Options[bridgeGatewayModeIPv4] != "isolated" ||
+			existing.Options[bridgeInhibitIPv4] != "true" ||
+			existing.EnableIPv6 && existing.Options[bridgeGatewayModeIPv6] != "isolated") {
+			return fmt.Errorf("existing task network %s (driver %q, options %v): %w", name, existing.Driver, existing.Options, errTaskNetworkNotIsolated)
+		}
+	}
+	return nil
+}
+
+func (b *DockerBackend) ensureNetwork(ctx context.Context, name string, internal bool, taskID string) error {
+	isolate := internal && taskID != ""
+	if isolate {
+		if err := b.requireIsolatedGateways(ctx); err != nil {
+			return err
+		}
+	}
+	if err := b.checkNetwork(ctx, name, internal, taskID); !errors.Is(err, ErrNotFound) {
+		return err
+	}
 	labels := map[string]string{LabelManagedBy: ManagedByRunner}
 	if taskID != "" {
 		labels[LabelTask] = taskID
@@ -298,16 +370,54 @@ func (b *DockerBackend) ensureNetwork(ctx context.Context, name string, internal
 		"Internal":       internal,
 		"Labels":         labels,
 	}
+	if isolate {
+		payload["Options"] = taskBridgeOptions()
+	}
 	cresp, err := b.dockerDo(ctx, http.MethodPost, "/networks/create", payload)
 	if err != nil {
 		return err
 	}
 	defer cresp.Body.Close()
-	if cresp.StatusCode >= 300 && cresp.StatusCode != http.StatusConflict {
+	if cresp.StatusCode == http.StatusConflict {
+		// Created concurrently by someone else: it gets the same checks as any existing network.
+		return b.checkNetwork(ctx, name, internal, taskID)
+	}
+	if cresp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(cresp.Body, 4096))
 		return fmt.Errorf("create network %s: HTTP %d: %s", name, cresp.StatusCode, string(raw))
 	}
+	if !isolate {
+		return nil
+	}
+	// An engine may accept options it does not apply and leave them out of the network (Podman does).
+	if err := b.checkNetwork(ctx, name, internal, taskID); err != nil {
+		cctx, cancel := cleanupContext(ctx)
+		defer cancel()
+		if rerr := b.removeNetwork(cctx, name); rerr != nil {
+			return fmt.Errorf("created task network %s failed its check (%v) and could not be removed: %w", name, err, rerr)
+		}
+		return fmt.Errorf("created task network %s failed its check (the engine did not apply the isolation options): %v", name, err)
+	}
 	return nil
+}
+
+// replaceUnisolatedTaskNetwork removes a task network without host isolation together with the task's
+// worker and egress proxy (the only containers the runner attaches to it), so ensureTask can create all
+// three again. The workspace is on the host and survives. Any failure leaves the task unusable rather
+// than running a worker on the old network. Called with tc.cleanupMu held.
+func (b *DockerBackend) replaceUnisolatedTaskNetwork(ctx context.Context, tc *taskContainers, netName string) error {
+	cctx, cancel := cleanupContext(ctx)
+	defer cancel()
+	workerID := tc.workerID
+	if err := b.removeContainer(cctx, cmp.Or(workerID, "artex-worker-"+tc.taskID)); err != nil {
+		return err
+	}
+	b.clearWorkerID(tc, workerID)
+	if err := b.removeContainer(cctx, cmp.Or(tc.proxyID, "artex-egress-"+tc.taskID)); err != nil {
+		return err
+	}
+	tc.proxyID, tc.scopeHash = "", ""
+	return b.removeNetwork(cctx, netName)
 }
 
 func (b *DockerBackend) connectNetwork(ctx context.Context, netName, containerID string) error {
@@ -639,7 +749,16 @@ func (b *DockerBackend) ensureTask(ctx context.Context, tc *taskContainers, stop
 	}
 
 	// Ensure per-task internal network (no direct egress) and shared egress-net for the proxy.
-	if err := b.ensureNetwork(ctx, netName, true, taskID); err != nil {
+	err := b.ensureNetwork(ctx, netName, true, taskID)
+	if errors.Is(err, errTaskNetworkNotIsolated) {
+		// A network from before host isolation (GHSA-885h-fmj2-4vq5): replace it, never reuse it.
+		log.Printf("[runner] task %s: %v; replacing the network, its worker and its egress proxy", taskID, err)
+		if rerr := b.replaceUnisolatedTaskNetwork(ctx, tc, netName); rerr != nil {
+			return nil, fmt.Errorf("task %s: network %s lacks host isolation and cannot be replaced (remove the task's containers and the network, then retry): %w", taskID, netName, rerr)
+		}
+		err = b.ensureNetwork(ctx, netName, true, taskID)
+	}
+	if err != nil {
 		return nil, err
 	}
 	if err := b.ensureNetwork(ctx, b.cfg.EgressNet, false, ""); err != nil {

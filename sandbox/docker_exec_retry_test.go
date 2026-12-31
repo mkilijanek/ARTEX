@@ -60,9 +60,10 @@ func (d *raceDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		op += " " + part[2]
 	}
 	switch {
+	case op == "GET version":
+		writeDockerVersion(w)
 	case op == "GET networks":
-		_ = json.NewEncoder(w).Encode(map[string]any{"Internal": true, "Labels": map[string]string{
-			LabelManagedBy: ManagedByRunner, LabelTask: strings.TrimPrefix(id, DefaultTaskNetPrefix)}})
+		_ = json.NewEncoder(w).Encode(isolatedTaskNetwork(strings.TrimPrefix(id, DefaultTaskNetPrefix)))
 	case part[0] == "networks":
 		w.WriteHeader(http.StatusNoContent)
 	case op == "POST containers" && id == "create":

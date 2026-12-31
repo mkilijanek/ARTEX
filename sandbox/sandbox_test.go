@@ -430,9 +430,15 @@ func TestDockerBackendRejectsUnsafeExistingNetwork(t *testing.T) {
 				t.Fatal(err)
 			}
 			srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/version" {
+					writeDockerVersion(w)
+					return
+				}
 				if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/networks/") {
 					_ = json.NewEncoder(w).Encode(map[string]any{
 						"Name":     "artex-task-t1",
+						"Driver":   "bridge",
+						"Options":  isolatedTaskBridgeOptions(),
 						"Internal": tc.internal,
 						"Labels":   tc.labels,
 					})
@@ -471,11 +477,10 @@ func TestDockerBackendRecreatesDeadWorker(t *testing.T) {
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 		switch {
+		case r.Method == http.MethodGet && p == "/version":
+			writeDockerVersion(w)
 		case r.Method == http.MethodGet && strings.HasPrefix(p, "/networks/artex-task-"):
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"Internal": true,
-				"Labels":   map[string]string{LabelManagedBy: ManagedByRunner, LabelTask: "tdead"},
-			})
+			_ = json.NewEncoder(w).Encode(isolatedTaskNetwork("tdead"))
 		case r.Method == http.MethodGet && strings.HasPrefix(p, "/networks/"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"Internal": false, "Labels": map[string]string{}})
 		case r.Method == http.MethodPost && p == "/containers/dead-worker/start":

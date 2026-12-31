@@ -121,11 +121,16 @@ func (f *fakeEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Path
 	f.mu.Lock()
 	switch {
+	case r.Method == http.MethodGet && p == "/version":
+		f.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]string{"Version": "29.1.3", "ApiVersion": "1.52"})
 	case r.Method == http.MethodGet && strings.HasPrefix(p, "/networks/"):
 		name := strings.TrimPrefix(p, "/networks/")
 		f.mu.Unlock()
-		_ = json.NewEncoder(w).Encode(map[string]any{"Internal": strings.HasPrefix(name, sandbox.DefaultTaskNetPrefix),
-			"Labels": map[string]string{sandbox.LabelManagedBy: sandbox.ManagedByRunner, sandbox.LabelTask: strings.TrimPrefix(name, sandbox.DefaultTaskNetPrefix)}})
+		// A task network as the runner creates it: isolated gateways, no host IPv4 (GHSA-885h-fmj2-4vq5).
+		_ = json.NewEncoder(w).Encode(map[string]any{"Driver": "bridge", "Internal": strings.HasPrefix(name, sandbox.DefaultTaskNetPrefix),
+			"Options": map[string]string{"com.docker.network.bridge.gateway_mode_ipv4": "isolated", "com.docker.network.bridge.gateway_mode_ipv6": "isolated", "com.docker.network.bridge.inhibit_ipv4": "true"},
+			"Labels":  map[string]string{sandbox.LabelManagedBy: sandbox.ManagedByRunner, sandbox.LabelTask: strings.TrimPrefix(name, sandbox.DefaultTaskNetPrefix)}})
 	case strings.HasPrefix(p, "/networks/"):
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusOK)
