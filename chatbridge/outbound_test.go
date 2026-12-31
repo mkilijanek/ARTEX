@@ -78,3 +78,22 @@ func TestSafeTextReviewCases(t *testing.T) {
 		}
 	}
 }
+
+// GHSA-hx8x: a credential written with JSON-escaped quotes, as it appears in serialized tool input or in prose that
+// quotes it, is masked like the plain spelling.
+func TestSafeTextMasksEscapedQuotedSecrets(t *testing.T) {
+	cases := []struct{ name, in, leak string }{
+		{"escaped JSON pair", `curl -d '{\"password\":\"SENTINEL-E1\"}' http://127.0.0.1:9/`, "SENTINEL-E1"},
+		{"double-escaped JSON pair", `{\\\"api_key\\\":\\\"SENTINEL-E2\\\"}`, "SENTINEL-E2"},
+		{"mixed case escaped", `{\"Client_Secret\": \"SENTINEL-E3\"}`, "SENTINEL-E3"},
+	}
+	for _, c := range cases {
+		if out := SafeText(c.in, nil, 0); strings.Contains(out, c.leak) {
+			t.Errorf("%s: %q leaked in %q", c.name, c.leak, out)
+		}
+	}
+	// A task credential that holds a quote is masked in its JSON-escaped spelling too.
+	if out := SafeText(`{"note":"use pa\"ss-W0rd9 here"}`, []string{`pa"ss-W0rd9`}, 0); strings.Contains(out, "W0rd9") {
+		t.Errorf("escaped task secret leaked: %q", out)
+	}
+}
