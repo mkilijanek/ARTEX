@@ -185,3 +185,20 @@ func TestBuiltinRulesAllowLegitimateCommands(t *testing.T) {
 		}
 	}
 }
+
+// Inputs of MCP and custom tools enter the default scope (GHSA-3gwj); ordinary ones
+// must not trip the built-in rules.
+func TestBuiltinRulesAllowLegitimateToolInputs(t *testing.T) {
+	i := builtinInterceptor(t)
+	for _, c := range []struct{ tool, input string }{
+		{"mcp__db__query", `{"sql":"SELECT id, name FROM users WHERE id = 1"}`},
+		{"mcp__http__get", `{"url":"http://127.0.0.1/api/items?page=2"}`},
+		{"mcp__fs__read", `{"path":"./reports/summary.md"}`},
+		{"scan_ports", `{"target":"127.0.0.1","ports":"1-1024"}`},
+		{"ExecuteExtraTool", `{"tool_name":"mcp__srv__list","params":{"limit":10}}`},
+	} {
+		if dec, ok := i.Match(c.tool, []byte(c.input)); ok {
+			t.Errorf("%s %s: matched rule %q (action %s)", c.tool, c.input, dec.RuleName, dec.Action)
+		}
+	}
+}

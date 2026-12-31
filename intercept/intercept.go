@@ -133,7 +133,7 @@ type Interceptor struct {
 	// enabledAll gates every tool: the saved intercept_enabled_tools setting could not
 	// be parsed, so the scope is unknown and fails closed (GHSA-3gwj).
 	enabledAll bool
-	// enabledMCP gates every MCP tool (mcp__server__tool) under the default scope.
+	// enabledMCP gates every MCP tool (mcp__server__tool); set whenever the scope loaded.
 	enabledMCP bool
 	pending    *pendingManager
 	reviewer   Reviewer // nil = LLM fallback judge not wired
@@ -178,9 +178,10 @@ func (i *Interceptor) SetReviewer(r Reviewer) {
 }
 
 // defaultEnabledTools is the hard-coded set of tools that enter the intercept
-// rule system when no intercept_enabled_tools setting has been saved. Under that
-// default scope every MCP tool (mcp__*) and every custom tool is gated too
-// (GHSA-3gwj): they run code or reach targets the same way the built-ins do.
+// rule system when no intercept_enabled_tools setting has been saved. Every MCP
+// tool (mcp__*) and every custom tool is gated in addition, with the default and
+// with a saved list alike (GHSA-3gwj): they run code or reach targets the same way
+// the built-ins do.
 var defaultEnabledTools = []string{
 	"Bash", "WebFetch", "web_search",
 	"shell_open", "shell_send",
@@ -233,36 +234,31 @@ func (i *Interceptor) loadLocked() error {
 	if err != nil {
 		return err
 	}
-	i.enabledAll, i.enabledMCP = false, false
-	if !ok {
-		custom, err := i.db.ListCustomTools()
-		if err != nil {
-			return err
-		}
-		m := make(map[string]bool, len(defaultEnabledTools)+len(custom))
-		for _, n := range defaultEnabledTools {
-			m[n] = true
-		}
-		for _, t := range custom {
-			m[t.Key] = true
-		}
-		i.enabledTools = m
-		i.enabledMCP = true
-	} else {
-		var names []string
-		if json.Unmarshal([]byte(val), &names) != nil {
-			// An unreadable scope must not switch gating off: gate every tool.
-			log.Printf("[intercept] intercept_enabled_tools setting is not a JSON list of tool names: every tool call is gated until it is saved again")
-			i.enabledTools = map[string]bool{}
-			i.enabledAll = true
-		} else {
-			m := make(map[string]bool, len(names))
-			for _, n := range names {
-				m[n] = true
-			}
-			i.enabledTools = m
-		}
+	// MCP tools and custom tools are always gated, whatever list was saved
+	// (GHSA-3gwj): the saved list is a set of built-in tool names, and a save from
+	// the tool-config page must not drop tools it never listed.
+	custom, err := i.db.ListCustomTools()
+	if err != nil {
+		return err
 	}
+	var names []string
+	i.enabledAll, i.enabledMCP = false, true
+	if !ok {
+		names = defaultEnabledTools
+	} else if json.Unmarshal([]byte(val), &names) != nil {
+		// An unreadable scope must not switch gating off: gate every tool.
+		log.Printf("[intercept] intercept_enabled_tools setting is not a JSON list of tool names: every tool call is gated until it is saved again")
+		names = nil
+		i.enabledAll = true
+	}
+	m := make(map[string]bool, len(names)+len(custom))
+	for _, n := range names {
+		m[n] = true
+	}
+	for _, t := range custom {
+		m[t.Key] = true
+	}
+	i.enabledTools = m
 	return nil
 }
 
