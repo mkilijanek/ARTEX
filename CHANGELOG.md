@@ -4,6 +4,26 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Docs: the reverse-proxy recipe is optional and operator-owned; the NGINX version is the operator's to verify and patch (Refs #983, Refs #981)
+
+- `README.md`, "Reverse proxy deployment (HTTPS / only exposing 443)": the recipe is now marked optional and
+  operator-owned. No NGINX image, service or reverse-proxy configuration file ships with ARTEX — the server and the traffic recording
+  proxy are Go (`net/http`) — and an operator who terminates TLS with NGINX owns that proxy, its version and its
+  updates. For CVE-2026-123007 and CVE-2026-123633 the section points to the vendor advisories
+  (`https://my.f5.com/manage/s/article/K000163928` and the CVE-specific notices, plus the Debian/Ubuntu, Alpine and
+  RHEL/Fedora/SUSE advisories) instead of naming a fixed version, and shows how to check what is installed
+  (`nginx -v`, `nginx -V`, `dpkg -l nginx`, `rpm -q nginx`, `docker exec <container> nginx -v`).
+- A checklist keeps what makes the proxy work: TLS on the public listener, a loopback or private `proxy_pass`,
+  `proxy_buffering off` with a long `proxy_read_timeout` for `/api/**` (SSE), `proxy_http_version 1.1` with an empty
+  `Connection` header, ARTEX's own authentication, and the trusted-proxy boundary (`X-Forwarded-For` and `X-Real-IP`
+  are never read). `example-deployment/README.md` gets the same statement for the published-image deployment, which
+  ships no proxy either.
+- `server/readme_reverse_proxy_doc_test.go` checks the documented example statically and offline (`go test ./server -run
+  TestReadmeNginxExample`): exactly one example block, a TLS listener and no non-loopback listener without TLS, a
+  loopback/private backend, `proxy_buffering off`, a read timeout of at least 300 s, `proxy_http_version 1.1` with an
+  empty `Connection`, and the CVE and vendor-advisory references. No service, port, image, dependency or required NGINX
+  installation is added, and the default Compose deployment is unchanged.
+
 ### Security: releases are staged, verified and promoted by digest; nothing is public before approval (Refs #559; owner decision Q-TAG1, variant B)
 
 - `release.yml` no longer runs on a tag push. It is dispatched by hand (`version`, `candidate_sha`, `mode`
