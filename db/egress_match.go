@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/mkilijanek/artex/sandbox/ipmatch"
 	"golang.org/x/net/idna"
 
 	"github.com/mkilijanek/artex/ipembed"
@@ -292,14 +293,14 @@ func egressRuleMatches(r AssetInterceptRule, host string, u *url.URL, ips []neti
 			}
 		}
 	case "fuzzy_ip":
-		// Octet/group-boundary prefix: "10.1" and "10.1." match 10.1.x.x, not 10.10.x.x.
-		prefix := strings.TrimRight(strings.ToLower(p), ".:")
-		if prefix == "" {
+		// Octet/group-boundary prefix: "10.1" and "10.1." match 10.1.x.x, not 10.10.x.x;
+		// compared on parsed addresses (GHSA-5m26).
+		f, ok := ipmatch.ParseFuzzy(p)
+		if !ok {
 			return false
 		}
 		for _, ip := range ips {
-			s := ip.String()
-			if s == prefix || strings.HasPrefix(s, prefix+".") || strings.HasPrefix(s, prefix+":") {
+			if f.Match(ip) {
 				return true
 			}
 		}
