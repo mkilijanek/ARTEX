@@ -8,7 +8,9 @@ import (
 )
 
 // Notification delivery refuses every shared cloud metadata endpoint, with the
-// local-target escape hatch on or off, including the SIIT IPv4-translated spelling.
+// local-target escape hatch on or off, including the SIIT IPv4-translated spelling, at
+// dial time and at configuration time (GHSA-3v2q, GHSA-663x review: 100.100.100.200 and
+// 168.63.129.16 included).
 func TestNotifyGuardCoversSharedMetadataList(t *testing.T) {
 	for _, hatch := range []string{"", "1"} {
 		t.Setenv(AllowLocalTargetsEnv, hatch)
@@ -23,6 +25,9 @@ func TestNotifyGuardCoversSharedMetadataList(t *testing.T) {
 				}
 				if err := blockInternalDial("tcp", net.JoinHostPort(s, "80"), nil); err == nil {
 					t.Errorf("dial guard admits %s (hatch=%q)", s, hatch)
+				}
+				if err := validateHTTPURL("http://" + bracket(s) + "/hook"); err == nil {
+					t.Errorf("configuration check admits %s (hatch=%q)", s, hatch)
 				}
 			}
 		}
