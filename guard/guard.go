@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"regexp"
+	"strconv"
 	"sync"
 	"time"
 
@@ -55,24 +56,28 @@ func newGuard(ic *intercept.Interceptor) *Guard {
 func (g *Guard) Hooks() *hook.Registry { return g.reg }
 
 func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
+	// Input whose command the rules, the records and the tool would read differently is refused first, with or
+	// without an interceptor (GHSA-cv78-933w-hmmg).
+	if reason := ambiguousInput(ev.ToolName, ev.Input); reason != "" {
+		return g.block(ev.ToolName, systemBlockMessage(reason), "")
+	}
 	// Extract the shell-command surface for the audit log: Bash + the interactive-shell
 	// tools (shell_open's command, shell_send's text). Destructive/exfil gating is no
 	// longer hard-coded here — it now lives in the DB intercept rules, evaluated by
 	// applyIntercept below. Other tools record an empty command.
 	var cmd string
 	switch ev.ToolName {
-	case "Bash", "shell_open":
+	case "Bash", "shell_open", "Monitor":
 		var in struct {
 			Command string `json:"command"`
 		}
 		_ = json.Unmarshal(ev.Input, &in)
 		cmd = in.Command
 	case "shell_send":
-		var in struct {
-			Text string `json:"text"`
+		// What is typed, hex bytes and keys included.
+		if p, ok := shellSendPayload(ev.Input); ok {
+			cmd, _ = typedText(p)
 		}
-		_ = json.Unmarshal(ev.Input, &in)
-		cmd = in.Text
 	}
 	g.record(ev.ToolName, "allow", "", cmd)
 	return g.applyIntercept(ctx, ev)
@@ -84,15 +89,25 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 	if g.interceptor == nil {
 		return hook.Result{}
 	}
-	if !g.interceptor.IsToolEnabled(ev.ToolName) {
+	// Monitor runs its command with bash on the host, as Bash does, so it is governed as Bash: by Bash's place in the
+	// intercepted tool set and by Bash's rules, tool-name rules included (GHSA-x74w-mcqq-g9jv). A saved
+	// intercept_enabled_tools list that predates this does not name Monitor; Bash's entry covers it.
+	policyTool := ev.ToolName
+	if policyTool == "Monitor" {
+		policyTool = "Bash"
+	}
+	if !g.interceptor.IsToolEnabled(ev.ToolName) && !g.interceptor.IsToolEnabled(policyTool) {
 		return hook.Result{}
 	}
 	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
-	dec, matched := g.interceptor.Match(ev.ToolName, ev.Input)
+	dec, matched := g.shellSendDecision(ev)
+	if !matched {
+		dec, matched = g.interceptor.Match(policyTool, ev.Input)
+	}
 	if !matched {
 		// No rule matched. Ask the LLM fallback judge (if enabled); when it is off
 		// or unwired, keep current behavior and allow.
-		d, judged := g.interceptor.Judge(ctx, ev.ToolName, ev.Input)
+		d, judged := g.interceptor.Judge(ctx, policyTool, ev.Input)
 		if !judged {
 			return hook.Result{}
 		}
@@ -121,6 +136,49 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 		return hook.Result{}
 	}
 	return hook.Result{}
+}
+
+// shellSendUncheckedWait is how long a shell_send whose typed text cannot be followed waits for a person before it is
+// denied.
+const shellSendUncheckedWait = 300
+
+// shellSendDecision applies the deny and ask rules to the text a shell_send call really types: hex bytes, named keys
+// and paste decoded, backspaces applied (GHSA-x74w-mcqq-g9jv). The raw input is matched afterwards as for any tool.
+// When the call types text with line-editing bytes that the decoding cannot follow, and a rule or the judge could
+// stop a call, it fails closed: a person decides, and no answer denies.
+func (g *Guard) shellSendDecision(ev hook.Event) (intercept.Decision, bool) {
+	if ev.ToolName != "shell_send" {
+		return intercept.Decision{}, false
+	}
+	payload, ok := shellSendPayload(ev.Input)
+	if !ok {
+		// Not an object, or an unknown key: the tool itself refuses it and types nothing.
+		return intercept.Decision{}, false
+	}
+	text, checkable := typedText(payload)
+	var in struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.Unmarshal(ev.Input, &in)
+	decoded, _ := json.Marshal(map[string]string{"session_id": in.SessionID, "text": text})
+	if dec, matched := g.interceptor.MatchRestrictive(ev.ToolName, decoded); matched {
+		return dec, true
+	}
+	if checkable || !g.interceptor.Restricts() {
+		return intercept.Decision{}, false
+	}
+	shown := text
+	if r := []rune(shown); len(r) > 200 {
+		shown = string(r[:200]) + "…"
+	}
+	return intercept.Decision{
+		RuleName:       "shell_send input not checkable",
+		Action:         "ask",
+		Message:        "shell_send types text together with line-editing or control keys, so the command the shell runs cannot be checked against the intercept rules; typed text without the editing keys: " + strconv.Quote(shown),
+		TimeoutEnabled: true,
+		TimeoutSeconds: shellSendUncheckedWait,
+		TimeoutAction:  "deny",
+	}, true
 }
 
 // systemBlockMessage frames an intercept block as an ARTEX platform-governance
