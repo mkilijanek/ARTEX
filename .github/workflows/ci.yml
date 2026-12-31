@@ -138,6 +138,10 @@ jobs:
           python3 groundtruth.py
           python3 suites.py
           python3 -m unittest test_groundtruth test_drost test_xbow test_cybench
+      - name: api-recon skill script tests
+        # Loopback servers and synthetic data only (GHSA-wfhx-x3f7-g5pw: the MPA spider stays on its origin).
+        working-directory: skills/api-recon/scripts
+        run: python3 -m unittest -v test_spider_mpa test_user_agent
       - name: go test -race
         # -timeout 25m: ./db alone takes close to the 10 minute default under -race on a
         # shared runner, and a timeout there fails the job without any test failing.
