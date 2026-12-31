@@ -215,6 +215,10 @@ func TestWebFetchPolicyControlPlaneAndMetadata(t *testing.T) {
 			"http://[::ffff:169.254.169.254]/",         // v4-mapped
 			"http://[64:ff9b::a9fe:a9fe]/",             // NAT64
 			"http://[2002:a9fe:a9fe::1]/",              // 6to4
+			"http://[64:ff9b:1::a9fe:a9fe]/",           // NAT64 local-use (RFC 8215) as /96
+			"http://[64:ff9b:1:a9fe:a9:fe00::]/",       // NAT64 local-use as /48
+			"http://[2001:0:cb00:7101::5601:5601]/",    // Teredo client
+			"http://[::a9fe:a9fe]/",                    // IPv4-compatible
 			"http://[fd00:ec2::254]/",                  // EC2 IPv6
 			"http://[fe80::1]/",                        // link-local
 			"http://100.100.100.200/",                  // Alibaba
