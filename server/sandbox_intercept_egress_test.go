@@ -56,7 +56,7 @@ func TestSandboxEgressFromTaskAllowRules(t *testing.T) {
 			t.Fatalf("%s reached ScopeCIDRs=%v", unwanted, info.ScopeCIDRs)
 		}
 	}
-	if !scopeHas(info.ScopeDomains, allowedDom) {
+	if !scopeHas(info.ScopeDomains, sandbox.ExactDomainEntry(allowedDom)) {
 		t.Fatalf("allow rule %s missing from ScopeDomains=%v", allowedDom, info.ScopeDomains)
 	}
 
