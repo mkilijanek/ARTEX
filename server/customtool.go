@@ -324,6 +324,7 @@ func (s *Server) customTools() ([]actool.CoreTool, error) {
 // {args:string} (thin-wrapper tool), so command/http templates can use {args}.
 func (s *Server) buildCustomTool(t *db.Tool) actool.CoreTool {
 	schema := ensureSchema(t.Schema)
+	declared, _ := schema["properties"].(map[string]any)
 	key, kind, execRaw := t.Key, t.Kind, t.Exec
 	run := func(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 		var params map[string]any
@@ -332,6 +333,13 @@ func (s *Server) buildCustomTool(t *db.Tool) actool.CoreTool {
 		}
 		if params == nil {
 			params = map[string]any{}
+		}
+		// Only the parameters the tool's schema declares reach the template: an extra key named like a
+		// placeholder of the template would otherwise be substituted (GHSA-fcx3). Refused, not dropped.
+		for k := range params {
+			if _, ok := declared[k]; !ok {
+				return actool.Errorf("the call carries a parameter the tool's schema does not declare; nothing was run"), nil
+			}
 		}
 		switch kind {
 		case "command":

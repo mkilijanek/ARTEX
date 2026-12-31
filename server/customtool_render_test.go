@@ -3,10 +3,15 @@
 package server
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	actool "github.com/mkilijanek/Norma/tool"
+	"github.com/mkilijanek/artex/db"
 )
 
 // GHSA-fcx3-hv8m-jq46: a parameter value that holds another {placeholder} must never be expanded inside an
@@ -71,5 +76,37 @@ func TestRenderTemplateCommandStaysQuoted(t *testing.T) {
 		if _, err := os.Stat(flag); err == nil {
 			t.Fatalf("iteration %d: a parameter value ran as a command", i)
 		}
+	}
+}
+
+// An agent's call carries only the parameters the tool's schema declares: an extra key named like a placeholder of
+// the template is refused before anything runs, whatever the model layer lets through (GHSA-fcx3).
+func TestCustomToolRefusesUndeclaredParameters(t *testing.T) {
+	requireSandboxOff(t)
+	dir := t.TempDir()
+	flag := filepath.Join(dir, "injected")
+	s := &Server{m: &Manager{dir: t.TempDir()}}
+	tool := s.buildCustomTool(&db.Tool{Key: "echo_tool", Kind: "command",
+		Schema: json.RawMessage(`{"type":"object","properties":{"a":{"type":"string"}}}`),
+		Exec:   json.RawMessage(`{"command":"echo {a} {b}"}`)})
+	ctx := scopeChatCtx()
+	res, err := tool.Call(ctx, json.RawMessage(`{"a":"x","b":"; touch `+flag+`"}`), &actool.ToolContext{WorkingDir: dir})
+	if err != nil || !res.IsError || !strings.Contains(res.Flatten(), "does not declare") {
+		t.Fatalf("extra key: %v %q", err, res.Flatten())
+	}
+	if _, err := os.Stat(flag); err == nil {
+		t.Fatal("an undeclared parameter ran")
+	}
+	res, err = tool.Call(ctx, json.RawMessage(`{"a":"{b}"}`), &actool.ToolContext{WorkingDir: dir})
+	if err != nil || res.IsError || !strings.Contains(res.Flatten(), "{b} {b}") {
+		t.Fatalf("declared key: %v %q", err, res.Flatten())
+	}
+	// A tool without a schema takes the thin {args} parameter only.
+	thin := s.buildCustomTool(&db.Tool{Key: "thin_tool", Kind: "command", Exec: json.RawMessage(`{"command":"echo {args}"}`)})
+	if res, _ := thin.Call(ctx, json.RawMessage(`{"args":"ok"}`), &actool.ToolContext{WorkingDir: dir}); res.IsError {
+		t.Fatalf("thin tool: %q", res.Flatten())
+	}
+	if res, _ := thin.Call(ctx, json.RawMessage(`{"args":"ok","x":"y"}`), &actool.ToolContext{WorkingDir: dir}); !res.IsError {
+		t.Fatal("thin tool accepted an undeclared key")
 	}
 }
