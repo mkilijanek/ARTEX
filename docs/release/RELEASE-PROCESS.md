@@ -1,0 +1,85 @@
+# Release process: stage, verify, promote (from v0.9.0m)
+
+Owner decision Q-TAG1, variant B (#559). Before this change a tag push published the images (including `latest-m`)
+and the GitHub Release immediately, so the image checks (B10, B13) could only run after publication. Now
+`.github/workflows/release.yml` runs only by hand and publishes nothing until every check has passed on the exact
+artifacts and the owner has approved the promotion.
+
+## What the workflow guarantees
+
+| Requirement | How |
+|---|---|
+| Built and verified before promotion | Every image is built once and pushed **by digest only** into a private staging package (`ghcr.io/<owner>/artex-staging`, `-staging-runner`, `-staging-worker`, `-staging-egress-proxy`, `-staging-signal`). The archives and `SHA256SUMS` are built and checked in the same run. |
+| B10 / B13 / B14 on the real digests | `verify-images` scans each staged digest with trivy (pinned version and archive checksum) and requires every HIGH/CRITICAL (package, ID) to be listed for that image in the appendix of `docs/release/<version>-residual-risk.md` (`scripts/release/scan-register-gate.py`); it checks the SPDX SBOM and the SLSA provenance on each digest. `release-assets` checks `SHA256SUMS`. `security-audit` audits the candidate commit with `release_candidate` and `candidate_sha` (B14). |
+| Promoted without a rebuild | `promote-images` copies each verified digest to its public package with `docker buildx imagetools create` and asserts that every new tag resolves to the verified digest, then checks SBOM and provenance again on the public reference. |
+| Nothing public before validation and approval | No staging package may be anonymously readable (`scripts/release/ghcr-private-probe.sh`, before and after the push; it fails closed when it cannot tell). `promote-images` runs in the `release-publish` environment and needs every validation job; the public version tags, `latest-m` (moved last) and the GitHub Release (`publish-release`, created as a draft, asset digests checked, then published) come only after the approval. |
+| A failed check blocks publication | `promote-images` needs `preflight`, `stage-images`, `verify-images`, `release-assets`, `security-audit`, `signal-test` and `manifest`; a failed, cancelled or skipped job stops it. The preflight of a release run refuses to start when `release-publish` has no required reviewer, when the version already has a public image tag or a GitHub Release, or when an existing tag points elsewhere. |
+
+The workflow never creates, moves or deletes a git tag. There is no tag-push trigger: pushing `vX.Y.Zm` publishes
+nothing (the `security-audit` workflow still runs on it). The former Docker Hub job is removed: it rebuilt the image
+on a tag push, outside the verified path, and was never enabled.
+
+## One-time settings (owner)
+
+1. **Environment `release-publish`**: Settings → Environments → New environment `release-publish`; *Required
+   reviewers*: the owner; *Deployment branches and tags*: selected branches `release-candidate/*` (and `main` if
+   releases are dispatched from it). A release run fails in `preflight` until it exists with a required reviewer.
+   (`release-rehearsal` is created automatically, unprotected, by the first rehearsal run; it only ever copies into
+   private packages. Protect it too if you want to approve rehearsals.)
+2. **Staging and rehearsal packages stay private.** GitHub creates a new package of a personal account as private,
+   and a package linked to a repository does not inherit the repository's visibility. The first rehearsal creates
+   `artex-staging*` and `artex-rehearsal*`; check under Packages that all ten are *Private* and never change that.
+   Making a package public cannot be undone. The workflow refuses to push to, or copy through, a package that is
+   anonymously readable.
+3. Optional: under each staging package → Package settings → *Manage Actions access*, keep `mkilijanek/ARTEX` with
+   the *Write* role (set automatically when the workflow creates the package).
+
+## Running a release
+
+```bash
+VERSION=v0.9.0m
+SHA=<full 40-digit SHA of the frozen RC>
+git push origin "$SHA:refs/heads/release-candidate/$VERSION"
+
+# 1. Rehearsal (any time before GO; publishes nothing)
+gh workflow run release.yml -R mkilijanek/ARTEX --ref "release-candidate/$VERSION" \
+  -f version="$VERSION" -f candidate_sha="$SHA" -f mode=rehearsal
+
+# 2. Release (after the owner's GO for the RC)
+gh workflow run release.yml -R mkilijanek/ARTEX --ref "release-candidate/$VERSION" \
+  -f version="$VERSION" -f candidate_sha="$SHA" -f mode=release
+```
+
+In a release run, when every check has passed the run waits at `promote-images`:
+
+1. Review the run summary and the artifacts: `release-manifest` (the five staged digests and the hash of
+   `SHA256SUMS`), `verify-<image>` (trivy JSON, trivy and DB versions, the register gate, SBOM and provenance),
+   and the `security-audit` jobs. Anything the RC checklist requires on the published digests can be run now on the
+   staged ones (`docker pull ghcr.io/<owner>/artex-staging@sha256:…` with an account that can read the package).
+2. Create the signed tag on the candidate: `git tag -s "$VERSION" "$SHA" -m "…" && git push origin "$VERSION"`.
+   `promote-images` checks that the tag exists and points to the candidate; without it the job fails and nothing is
+   published (re-run the job after tagging).
+3. Approve the `release-publish` deployment. This is the publication GO.
+4. After `publish-release`: `scripts/sign-release.sh "$VERSION" --upload` (docs/RELEASE-SIGNING.md). The statement
+   names the five public digests, which are the verified ones.
+
+Rejecting the deployment, or letting it time out, publishes nothing; the staged digests stay private.
+
+## If something fails after the approval
+
+The order inside `promote-images` is: version tags of all five images (each checked), then `latest-m` (each
+checked), then the signal image's Sigstore attestation; `publish-release` follows. If a step fails after some public
+tags exist:
+
+- do **not** move or delete the git tag;
+- if `latest-m` already moved, point it back to the previous release's digests
+  (`docker buildx imagetools create -t ghcr.io/<owner>/<image>:latest-m ghcr.io/<owner>/<image>@<previous digest>`);
+- leave or delete the incomplete GitHub Release draft, publish a short advisory note, and fix forward in the next
+  patch version.
+
+## Not covered
+
+- The register gate checks that each finding is *registered* for that image, not that its recorded disposition is
+  still adequate; that judgement stays with the reviewer who approves the promotion.
+- Staging packages keep every candidate's digests; delete old untagged versions by hand when no longer needed.
+- `can_admins_bypass` on the environment lets an admin skip the approval; that is a repository setting.

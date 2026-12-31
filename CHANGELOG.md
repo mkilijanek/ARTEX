@@ -4,6 +4,27 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Security: releases are staged, verified and promoted by digest; nothing is public before approval (Refs #559; owner decision Q-TAG1, variant B)
+
+- `release.yml` no longer runs on a tag push. It is dispatched by hand (`version`, `candidate_sha`, `mode`
+  `rehearsal` or `release`) from a branch whose head is the candidate. Pushing a tag publishes nothing.
+- Each image (panel, runner, worker, egress-proxy, signal) is built once, fresh (`pull`, `no-cache`), and pushed by
+  digest only into a private staging package (`artex-staging*`). The run refuses to push to or copy through a package
+  that is anonymously readable (`scripts/release/ghcr-private-probe.sh`, fail-closed).
+- Before any approval: B10, trivy (pinned, checksum-verified) on every staged digest, and any HIGH/CRITICAL
+  (package, ID) missing from that image's appendix in `docs/release/<version>-residual-risk.md` fails the run
+  (`scripts/release/scan-register-gate.py`); B13, SBOM and provenance on every staged digest and `SHA256SUMS` of the
+  archives; B14, the security audit of the candidate commit with `candidate_sha`.
+- `promote-images` runs only after every check has passed and the owner approved the `release-publish` environment
+  (a release run fails at the start if that environment has no required reviewer). It copies the verified digests
+  to the public packages without a rebuild, asserts that each public tag resolves to the verified digest, checks SBOM
+  and provenance again, moves `latest-m` last and attests the signal image. `publish-release` then creates the GitHub
+  Release as a draft, checks its asset digests against `SHA256SUMS`, and publishes it. The workflow never creates a
+  tag: the owner's signed tag must be on the candidate before the approval.
+- SLSA provenance (`mode=max`) is now explicit on all five images; `scripts/sign-release.sh` also signs the
+  `artex-signal` digest. The never-enabled Docker Hub job, which rebuilt the image on a tag push, is removed.
+- Runbook: `docs/release/RELEASE-PROCESS.md`.
+
 ### Fixed: leftover ASM run-files ZIP stage files are removed at start (Refs #698, Refs #603, Refs #559; owner-approved freeze exception)
 
 - At start the server removes the stage files (`asm-zip-<digits>.zip`) that a hard kill, an OOM or a power loss left in

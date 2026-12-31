@@ -17,7 +17,7 @@ registry=${ARTEX_RELEASE_REGISTRY:-ghcr.io/${repo%%/*}}
 key=${ARTEX_SIGNING_KEY:-$HOME/.ssh/id_ed25519}
 identity=${ARTEX_SIGNING_IDENTITY:-10347676+mkilijanek@users.noreply.github.com}
 signers=$(cd "$(dirname "$0")/.." && pwd)/release-signers
-images=(artex artex-runner artex-worker artex-egress-proxy)
+images=(artex artex-runner artex-worker artex-egress-proxy artex-signal)
 out=dist-sign
 mkdir -p "$out"
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT

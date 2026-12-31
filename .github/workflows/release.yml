@@ -1,76 +1,159 @@
 name: release
+
+# Stage, verify, then promote (owner decision Q-TAG1, variant B, #559). Nothing public is created before the
+# candidate has passed every check below AND the owner has approved the promotion:
+#
+#   1. preflight       inputs, candidate commit, release-publish environment protected, no existing public image
+#                      tag or GitHub Release for this version
+#   2. build + stage   five platform archives, the source SBOM, and the five images pushed BY DIGEST ONLY into
+#                      private staging packages (ghcr.io/<owner>/artex-staging*), each with an SBOM and provenance;
+#                      the staging package is probed before and after the push and must not be anonymously readable
+#   3. verify          B10: trivy scan of every staged digest, every HIGH/CRITICAL (package, ID) must be in the
+#                      register (scripts/release/scan-register-gate.py); B13: SBOM and provenance on every staged
+#                      digest, SHA256SUMS of the archives; B14: the security audit of this exact commit
+#   4. promote-images  environment release-publish (owner as required reviewer): the approval is the publication
+#                      GO. Copies the verified digests to the public packages without a rebuild (the copy keeps the
+#                      digest, which is asserted), checks SBOM and provenance again on the public references, moves
+#                      latest-m last, attests the signal image
+#   5. publish-release the GitHub Release from the verified archives: created as a draft, asset digests checked
+#                      against SHA256SUMS, then published
+#
+# Any failed or skipped check stops the run before step 4: promote-images needs every validation job.
+#
+# Two modes (input mode):
+#   rehearsal  steps 1-3, then a private-to-private copy into ghcr.io/<owner>/artex-rehearsal* (tag rehearsal-<run>)
+#              through the release-rehearsal environment. No public image, tag or Release. Use it to prove the
+#              pipeline on a candidate before the RC freeze.
+#   release    the full flow. The signed tag vX.Y.Zm must exist on the candidate commit before the owner approves
+#              step 4 (promote-images checks it); this workflow never creates, moves or deletes a tag.
+#
+# Dispatch from a branch whose head is the candidate commit (runbook: docs/release/RELEASE-PROCESS.md):
+#   gh workflow run release.yml --ref release-candidate/vX.Y.Zm -f version=vX.Y.Zm -f candidate_sha=<40 hex> -f mode=rehearsal
+#
+# There is no tag-push trigger any more: pushing a tag publishes nothing.
 on:
   workflow_dispatch:
     inputs:
       version:
-        # Re-run only: the tag push already runs this workflow. The tag must exist and point to the dispatched commit,
-        # so dispatch from the tag itself: gh workflow run release.yml --ref vX.Y.Zm -f version=vX.Y.Zm
-        description: Existing fork release tag (vMAJOR.MINOR.PATCHm) on the dispatched commit; dispatch with --ref set to that tag
+        description: Release version (vMAJOR.MINOR.PATCHm)
         required: true
         type: string
-  push:
-    tags: ["v*"]
+      candidate_sha:
+        description: Full 40-digit SHA of the candidate; must be the head of the dispatched ref
+        required: true
+        type: string
+      mode:
+        description: rehearsal (private staging and a private copy only) or release (publication after owner approval)
+        required: true
+        type: choice
+        options: [rehearsal, release]
+        default: rehearsal
 
 concurrency:
   group: fork-release
   cancel-in-progress: false
 
-# Read-only by default (issue 663). A job-level block replaces this one, it does not add to it: only the publishing
-# jobs widen it, each to what its own steps use. Build-only jobs (frontend, binaries, source-sbom, signal-test, the
-# audit) keep read and check out without a persisted token, so a build-time dependency cannot publish or edit a
-# release; resolve-tag has no token at all. Every action outside this repository is pinned to a full commit SHA
-# (the version tag it was resolved from is in the trailing comment), so a moved tag cannot change what runs here.
+# Read-only by default (issue 663). A job-level block replaces this one, it does not add to it: only the jobs that
+# push to the registry or create the Release widen it, each to what its own steps use. Every action outside this
+# repository is pinned to a full commit SHA (the version tag it was resolved from is in the trailing comment).
 permissions:
   contents: read
 
+env:
+  # trivy for B10, pinned by version and by the SHA-256 of the release archive (aquasecurity/trivy release asset).
+  TRIVY_VERSION: "0.77.0"
+  TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+  # Register image name (appendix of docs/release/<version>-residual-risk.md) and public package of every image.
+  # The staging package is artex-staging<suffix after "artex">, the rehearsal package artex-rehearsal<...>.
+  IMAGES: |
+    panel artex
+    runner artex-runner
+    worker artex-worker
+    egress-proxy artex-egress-proxy
+    signal artex-signal
+
 jobs:
-  # The tag this run publishes (issue 663). A tag push must be a vMAJOR.MINOR.PATCHm tag; a workflow_dispatch must
-  # name such a tag that ALREADY exists on the remote. Either way the tag must resolve (annotated tags peeled) to the
-  # commit this run builds, github.sha. Every publishing job needs this job, so a dispatch from an arbitrary branch
-  # or commit publishes no image and creates no release or tag. Creating, moving or deleting v*m tags is reserved to
-  # the admin role by the tag ruleset; this workflow never creates one.
-  # No token at all: there is no checkout, and the ls-remote below reads the public remote anonymously.
-  resolve-tag:
+  preflight:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions: {}
+    # actions: read for the environment API; nothing is checked out and nothing is written.
+    permissions:
+      actions: read
     outputs:
-      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      ver: ${{ steps.check.outputs.ver }}
+      owner: ${{ steps.check.outputs.owner }}
+      environment: ${{ steps.check.outputs.environment }}
     steps:
-      - name: Require an existing release tag on the built commit
-        id: resolve
+      - name: Check the inputs, the candidate and the publication state
+        id: check
         env:
           EVENT: ${{ github.event_name }}
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-          INPUT_VERSION: ${{ inputs.version }}
+          VERSION: ${{ inputs.version }}
+          CANDIDATE: ${{ inputs.candidate_sha }}
+          MODE: ${{ inputs.mode }}
           REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
           SERVER: ${{ github.server_url }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          case "$EVENT" in
-            push)
-              [ "$REF_TYPE" = tag ] || { echo "::error::a push release must be a tag push (ref type '$REF_TYPE')"; exit 1; }
-              tag="$REF_NAME" ;;
-            workflow_dispatch)
-              tag="$INPUT_VERSION" ;;
-            *)
-              echo "::error::unexpected event '$EVENT'"; exit 1 ;;
-          esac
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+m$ ]] || { echo "::error::'$tag' is not a vMAJOR.MINOR.PATCHm release tag"; exit 1; }
-          # The public remote, read anonymously: no token is involved. "^{}" is the commit an annotated tag points to;
-          # a lightweight tag has only the plain line. ls-remote patterns match the tail of a ref, so match exactly.
-          refs="$(git ls-remote "$SERVER/$REPO.git" "refs/tags/$tag" "refs/tags/$tag^{}")" \
+          [ "$EVENT" = workflow_dispatch ] || { echo "::error::release.yml runs only by workflow_dispatch"; exit 1; }
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+m$ ]] || { echo "::error::'$VERSION' is not vMAJOR.MINOR.PATCHm"; exit 1; }
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::candidate_sha must be a full 40-digit lower-case SHA"; exit 1; }
+          [ "$CANDIDATE" = "$GITHUB_SHA" ] || { echo "::error::candidate_sha $CANDIDATE is not the dispatched commit $GITHUB_SHA; dispatch from a ref whose head is the candidate"; exit 1; }
+          case "$MODE" in rehearsal) env_name=release-rehearsal ;; release) env_name=release-publish ;; *) echo "::error::mode '$MODE'"; exit 1 ;; esac
+          owner="${OWNER,,}"
+
+          # A tag that already exists must point at the candidate (annotated tags peeled). Read anonymously.
+          refs="$(git ls-remote "$SERVER/$REPO.git" "refs/tags/$VERSION" "refs/tags/$VERSION^{}")" \
             || { echo "::error::cannot list the tags of $REPO"; exit 1; }
-          sha="$(awk -v r="refs/tags/$tag^{}" '$2 == r { print $1 }' <<< "$refs")"
-          [ -n "$sha" ] || sha="$(awk -v r="refs/tags/$tag" '$2 == r { print $1 }' <<< "$refs")"
-          [ -n "$sha" ] || { echo "::error::tag $tag does not exist on the remote; create it on the release commit first (docs/RELEASE-SIGNING.md)"; exit 1; }
-          [ "$sha" = "$GITHUB_SHA" ] || { echo "::error::tag $tag points to $sha, not to the commit this run builds ($GITHUB_SHA); dispatch with --ref $tag"; exit 1; }
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "Publishing $tag from $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
+          sha="$(awk -v r="refs/tags/$VERSION^{}" '$2 == r { print $1 }' <<< "$refs")"
+          [ -n "$sha" ] || sha="$(awk -v r="refs/tags/$VERSION" '$2 == r { print $1 }' <<< "$refs")"
+          if [ -n "$sha" ] && [ "$sha" != "$CANDIDATE" ]; then
+            echo "::error::tag $VERSION exists and points to $sha, not to the candidate $CANDIDATE"; exit 1
+          fi
+
+          if [ "$MODE" = release ]; then
+            # The approval of promote-images is the publication GO: the environment must exist with a required
+            # reviewer. A missing environment would be auto-created WITHOUT protection by the job that names it.
+            code=$(curl -sS -o env.json -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" \
+              -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO/environments/$env_name") || code=000
+            [ "$code" = 200 ] || { echo "::error::environment $env_name not readable (HTTP $code): the owner must create it with a required reviewer before a release run"; exit 1; }
+            jq -e 'any(.protection_rules[]?; .type == "required_reviewers" and ((.reviewers // []) | length) > 0)' env.json >/dev/null \
+              || { echo "::error::environment $env_name has no required reviewer; refusing to run a release that could publish without approval"; exit 1; }
+            rm -f env.json
+
+            # Never overwrite a published version: no public image tag and no GitHub Release for it may exist yet.
+            while read -r _ suffix; do
+              [ -n "$suffix" ] || continue
+              t=$(curl -sS -o tok.json -w '%{http_code}' "https://ghcr.io/token?scope=repository:$owner/$suffix:pull") || t=000
+              [ "$t" = 200 ] || { echo "::error::cannot read ghcr.io/$owner/$suffix anonymously (HTTP $t)"; exit 1; }
+              m=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(jq -r .token tok.json)" \
+                -H 'Accept: application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json' \
+                "https://ghcr.io/v2/$owner/$suffix/manifests/$VERSION") || m=000
+              case "$m" in
+                404) ;;
+                200) echo "::error::ghcr.io/$owner/$suffix:$VERSION already exists; a version is published once"; exit 1 ;;
+                *) echo "::error::cannot tell whether ghcr.io/$owner/$suffix:$VERSION exists (HTTP $m)"; exit 1 ;;
+              esac
+            done <<< "$IMAGES"
+            rm -f tok.json
+            r=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/$REPO/releases/tags/$VERSION") || r=000
+            [ "$r" = 404 ] || { echo "::error::a GitHub Release for $VERSION exists or cannot be checked (HTTP $r)"; exit 1; }
+          fi
+          {
+            echo "version=$VERSION"
+            echo "ver=${VERSION#v}"
+            echo "owner=$owner"
+            echo "environment=$env_name"
+          } >> "$GITHUB_OUTPUT"
+          echo "Candidate \`$CANDIDATE\`, $VERSION, mode **$MODE** (promotion environment \`$env_name\`)." >> "$GITHUB_STEP_SUMMARY"
 
   # ① Frontend static export (once), reused by the cross-compiled platform builds
   frontend:
+    needs: preflight
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -92,7 +175,7 @@ jobs:
 
   # ② Cross-compile for five platforms (with embedded frontend) + zip packaging
   binaries:
-    needs: frontend
+    needs: [preflight, frontend]
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -118,7 +201,7 @@ jobs:
         env:
           ARTEX_TARGET_OS: ${{ matrix.goos }}
           ARTEX_TARGET_ARCH: ${{ matrix.goarch }}
-          ARTEX_BUILD_VERSION: ${{ inputs.version || github.ref_name }}
+          ARTEX_BUILD_VERSION: ${{ needs.preflight.outputs.version }}
           ARTEX_SKIP_FRONTEND: "1"
           ARTEX_SKIP_NPM_CI: "1"
           # UPX self-extracting ELF binaries crash on some Linux kernels, virtualization
@@ -136,30 +219,23 @@ jobs:
         with:
           name: pkg-${{ matrix.goos }}-${{ matrix.goarch }}
           path: "dist/*.zip"
-      # Upload raw Linux binaries separately for reuse by the docker job (avoids rebuilding the frontend + Go inside the image)
-      - if: matrix.goos == 'linux'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: bin-linux-${{ matrix.goarch }}
-          path: dist/artex-linux-${{ matrix.goarch }}/artex
 
-  # Security audit of the commit this run publishes (issue 555, option B): the Go, npm and Python jobs of
-  # security-audit.yml, with this release tag as the candidate, so an exception recorded for an earlier release
-  # lapses. Every publishing job needs it: a failed, cancelled or skipped audit (a scanner error included) stops
-  # publication. No secrets are passed; the audit only reads.
+  # B14: security audit of this exact commit (issue 555, option B), with this version as the candidate and the
+  # candidate SHA, so an exception recorded for an earlier release lapses. promote-images needs it: a failed,
+  # cancelled or skipped audit (a scanner error included) stops publication. No secrets are passed; it only reads.
   security-audit:
+    needs: preflight
     permissions:
       contents: read
     uses: ./.github/workflows/security-audit.yml
     with:
-      release_candidate: ${{ inputs.version || github.ref_name }}
+      release_candidate: ${{ needs.preflight.outputs.version }}
+      candidate_sha: ${{ inputs.candidate_sha }}
 
-  # Software bill of materials of the tagged source: Go modules (including the SDK module) and the frontend
-  # lockfile. The images carry their own SBOM as an attestation (see the ghcr job). Generated here, in a build-only
-  # job with a read-only token, and not in release: the SBOM action gets the job token through its github-token input,
-  # so in release it would hold contents: write (issue 663). release downloads the file as a workflow artifact.
+  # Software bill of materials of the source: Go modules (including the SDK module) and the frontend lockfile.
+  # Generated in a build-only job with a read-only token (issue 663).
   source-sbom:
-    needs: resolve-tag
+    needs: preflight
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -176,7 +252,7 @@ jobs:
         with:
           path: src
           format: spdx-json
-          output-file: dist/artex-${{ needs.resolve-tag.outputs.tag }}-source.spdx.json
+          output-file: dist/artex-${{ needs.preflight.outputs.version }}-source.spdx.json
           # Explicit: this job's token, which is read-only (contents: read above). Used only for GitHub API reads.
           github-token: ${{ github.token }}
           upload-artifact: false
@@ -185,284 +261,12 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: source-sbom
-          path: dist/artex-${{ needs.resolve-tag.outputs.tag }}-source.spdx.json
+          path: dist/artex-${{ needs.preflight.outputs.version }}-source.spdx.json
           if-no-files-found: error
 
-  # ③ Collect all zips → create the GitHub Release
-  release:
-    needs: [resolve-tag, binaries, source-sbom, ghcr, ghcr-signal, sandbox-images, security-audit]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write # create the Release and upload its assets; nothing else
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          fetch-depth: 0 # the description lists the merges since the previous release tag
-          path: src
-          # The write token stays out of .git/config, so no build step or tool finds it there. The tag fetch below
-          # reads the public remote anonymously. The only third-party action in this job is softprops (SHA-pinned),
-          # which needs the token to create the release; the SBOM is generated in source-sbom, without it.
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          pattern: pkg-*
-          merge-multiple: true
-          path: dist
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: source-sbom
-          path: dist
-      - name: Generate checksums
-        working-directory: dist
-        run: sha256sum -- ./*.zip ./*.spdx.json > SHA256SUMS
-      # The description holds the tag subject and the merge subjects only. Tagger and
-      # author names, e-mail addresses and host names are deliberately left out.
-      - name: Write release description
-        env:
-          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
-          IMAGE: ghcr.io/${{ github.repository }}
-        run: |
-          cd src
-          # shellcheck disable=SC2153 # IMAGE is set in env above; image is its lower-case copy
-          image="${IMAGE,,}"
-          # checkout can leave an annotated tag as a plain commit reference: fetch the
-          # tag object itself, and use its subject only when it is an annotated tag.
-          git fetch -q --force origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG" 2>/dev/null || true
-          subject=""
-          if [ "$(git for-each-ref "refs/tags/$RELEASE_TAG" --format='%(objecttype)')" = "tag" ]; then
-            subject="$(git for-each-ref "refs/tags/$RELEASE_TAG" --format='%(contents:subject)')"
-          fi
-          prev="$(git describe --tags --abbrev=0 --match 'v*m' "HEAD^" 2>/dev/null || true)"
-          {
-            echo "Fork release \`$RELEASE_TAG\` (the trailing \`m\` distinguishes this fork)."
-            if [ -n "$subject" ]; then echo; echo "$subject"; fi
-            echo
-            echo "Source: \`$GITHUB_SHA\`."
-            if [ -n "$prev" ]; then
-              echo
-              echo "## Changes since $prev"
-              echo
-              git log --merges --first-parent --format='- %s' "$prev..HEAD"
-            fi
-            echo
-            echo "## Artifacts"
-            echo
-            echo "- Five platform archives and \`SHA256SUMS\`."
-            echo "- \`artex-$RELEASE_TAG-source.spdx.json\`: SBOM of the tagged source (SPDX)."
-            echo "- Docker image \`$image:$RELEASE_TAG\` (\`linux/amd64\`), with an SBOM attestation. The digest is in the workflow summary."
-            echo "- Docker image \`ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/artex-signal:$RELEASE_TAG\` (\`linux/amd64\`), the Signal sidecar, with SBOM and provenance attestations."
-            echo
-            echo "Details: \`CHANGELOG.md\`."
-          } > ../release-notes.md
-          cat ../release-notes.md
-      # The tag already exists on github.sha (resolve-tag), so the action finds it and creates no tag. The action
-      # has no input that forbids creating a missing one: resolve-tag and the v*m tag ruleset (creation and deletion
-      # restricted to admins, so the tag cannot vanish between the two) are what guarantee it. target_commitish only
-      # applies to a tag the API would create, and is kept pointing at the built commit.
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
-        with:
-          tag_name: ${{ needs.resolve-tag.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          fail_on_unmatched_files: true
-          files: |
-            dist/*.zip
-            dist/*.spdx.json
-            dist/SHA256SUMS
-          generate_release_notes: false
-          body_path: release-notes.md
-
-  # ④ Multi-arch image → push to Docker Hub (reuses the Linux binaries built by the
-  #    binaries job; the image only installs tools + ships the binary; arm64 only needs
-  #    to emulate the apt layer, so builds are much faster)
-  # Publishing the image needs Docker Hub credentials and a namespace we own, so the
-  # job stays skipped unless the repository defines DOCKERHUB_ENABLED (set it to true
-  # and provide DOCKERHUB_USERNAME / DOCKERHUB_TOKEN secrets plus DOCKERHUB_IMAGE).
-  docker:
-    needs: [resolve-tag, binaries, security-audit]
-    if: ${{ github.event_name == 'push' && vars.DOCKERHUB_ENABLED == 'true' }}
-    runs-on: ubuntu-latest
-    # Docker Hub is reached with its own secrets, not GITHUB_TOKEN; the gha cache uses the runtime token.
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (fetches the Dockerfile and skills/)
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: bin-linux-amd64
-          path: dist/amd64
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: bin-linux-arm64
-          path: dist/arm64
-      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
-        id: meta
-        with:
-          images: ${{ vars.DOCKERHUB_IMAGE }}
-          tags: |
-            type=ref,event=tag
-            type=raw,value=latest
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-  # Fork releases are identifiable by the trailing m. Publish the exact tagged
-  # source, including its versioned binary, before creating the GitHub Release.
-  ghcr:
-    needs: [resolve-tag, binaries, security-audit]
-    runs-on: ubuntu-latest
-    # Push to GHCR. The SBOM is a BuildKit registry attestation and needs no OIDC token.
-    permissions:
-      contents: read
-      packages: write
-    env:
-      # No personal data in labels or annotations: no author, vendor or maintainer fields.
-      IMAGE_DESCRIPTION: "ARTEX fork: AI autonomous penetration testing system (Go backend with embedded Next.js frontend). Fork releases carry the trailing m."
-    steps:
-      # Not persisted: the build context is the checkout, so a persisted token would sit in .git/config inside it.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - name: Validate fork version and image name
-        id: version
-        env:
-          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
-          IMAGE_REPOSITORY: ${{ github.repository }}
-        run: |
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+m$ ]] || { echo "Expected vMAJOR.MINOR.PATCHm"; exit 1; }
-          {
-            echo "version=${RELEASE_TAG#v}"
-            echo "image=ghcr.io/${IMAGE_REPOSITORY,,}"
-            echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          } >> "$GITHUB_OUTPUT"
-      - name: Free space on the disposable build runner
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and publish release image
-        id: image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: .
-          platforms: linux/amd64
-          push: true
-          build-args: ARTEX_VERSION=${{ needs.resolve-tag.outputs.tag }}
-          tags: |
-            ${{ steps.version.outputs.image }}:${{ needs.resolve-tag.outputs.tag }}
-            ${{ steps.version.outputs.image }}:${{ steps.version.outputs.version }}
-            ${{ steps.version.outputs.image }}:latest-m
-          # SBOM attestation stored next to the image; it makes the pushed reference an
-          # image index, so the annotations are set on the index and on the manifest.
-          sbom: true
-          labels: |
-            org.opencontainers.image.title=ARTEX
-            org.opencontainers.image.description=${{ env.IMAGE_DESCRIPTION }}
-            org.opencontainers.image.licenses=AGPL-3.0-only
-            org.opencontainers.image.url=https://github.com/${{ github.repository }}
-            org.opencontainers.image.documentation=https://github.com/${{ github.repository }}#readme
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ needs.resolve-tag.outputs.tag }}
-            org.opencontainers.image.created=${{ steps.version.outputs.created }}
-          annotations: |
-            index,manifest:org.opencontainers.image.title=ARTEX
-            index,manifest:org.opencontainers.image.description=${{ env.IMAGE_DESCRIPTION }}
-            index,manifest:org.opencontainers.image.licenses=AGPL-3.0-only
-            index,manifest:org.opencontainers.image.url=https://github.com/${{ github.repository }}
-            index,manifest:org.opencontainers.image.documentation=https://github.com/${{ github.repository }}#readme
-            index,manifest:org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            index,manifest:org.opencontainers.image.revision=${{ github.sha }}
-            index,manifest:org.opencontainers.image.version=${{ needs.resolve-tag.outputs.tag }}
-            index,manifest:org.opencontainers.image.created=${{ steps.version.outputs.created }}
-          cache-from: type=gha,scope=fork-release-amd64
-          cache-to: type=gha,scope=fork-release-amd64,mode=max
-      - name: Verify published manifest
-        env:
-          IMAGE: ${{ steps.version.outputs.image }}
-          VERSION: ${{ needs.resolve-tag.outputs.tag }}
-          DIGEST: ${{ steps.image.outputs.digest }}
-        run: |
-          docker buildx imagetools inspect "$IMAGE@$DIGEST"
-          # Fail the release if the SBOM attestation is missing.
-          docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{ json .SBOM }}' | grep -q '"SPDXID"'
-          {
-            echo "### $VERSION"
-            echo "Image: $IMAGE:$VERSION"
-            echo "Digest: $DIGEST"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  # Sandbox images: the runner, the per-task worker and the egress proxy. With the default
-  # ARTEX_SANDBOX=required the panel image cannot run agent commands without them, so they are
-  # published from the same tag, under the same owner and with the same SBOM attestation.
-  sandbox-images:
-    needs: [resolve-tag, binaries, security-audit]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write # push to GHCR; the SBOM attestation needs no OIDC token
-    strategy:
-      matrix:
-        include:
-          - { name: runner, dockerfile: Dockerfile.runner }
-          - { name: worker, dockerfile: Dockerfile.worker }
-          - { name: egress-proxy, dockerfile: Dockerfile.egress-proxy }
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false # the checkout is the build context
-      - name: Validate fork version and image name
-        id: version
-        env:
-          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
-          IMAGE_OWNER: ${{ github.repository_owner }}
-          IMAGE_NAME: ${{ matrix.name }}
-        run: |
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+m$ ]] || { echo "Expected vMAJOR.MINOR.PATCHm"; exit 1; }
-          {
-            echo "version=${RELEASE_TAG#v}"
-            echo "image=ghcr.io/${IMAGE_OWNER,,}/artex-${IMAGE_NAME}"
-          } >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and publish the image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: .
-          file: ${{ matrix.dockerfile }}
-          platforms: linux/amd64
-          push: true
-          build-args: ARTEX_VERSION=${{ needs.resolve-tag.outputs.tag }}
-          tags: |
-            ${{ steps.version.outputs.image }}:${{ needs.resolve-tag.outputs.tag }}
-            ${{ steps.version.outputs.image }}:${{ steps.version.outputs.version }}
-            ${{ steps.version.outputs.image }}:latest-m
-          sbom: true
-
-  # The sidecar tests, with the same database service as ci.yml. The sidecar image is not
-  # pushed unless they pass. There is no image scanner in the repository: scan the image by
-  # hand before announcing a release.
+  # The sidecar tests, with the same database service as ci.yml. No image is staged unless they pass.
   signal-test:
+    needs: preflight
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -493,113 +297,457 @@ jobs:
       - name: go test (sidecar)
         run: go test -p 1 -count=1 ./signalsidecar/... ./cmd/artex-signal/...
 
-  # The Signal sidecar image: same trigger, same version tag and same checks as the ARTEX
-  # image above. Pushed by digest first and tagged only after the attestations are verified.
-  ghcr-signal:
-    needs: [resolve-tag, binaries, signal-test, security-audit]
+  # Build every image once and push it BY DIGEST ONLY (no tag) into its private staging package. These digests are
+  # the ones verified below and, after approval, copied to the public packages; nothing is rebuilt later.
+  stage-images:
+    needs: [preflight, signal-test]
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    # packages: push the image and the provenance bundle (push-to-registry); id-token and attestations: only
-    # actions/attest-build-provenance (Sigstore signing and the GitHub attestation API). The only job with them.
+    timeout-minutes: 120
     permissions:
       contents: read
-      packages: write
-      id-token: write
-      attestations: write
+      packages: write # push to the private staging packages; SBOM and provenance are BuildKit attestations
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { name: panel, suffix: artex, file: Dockerfile, title: ARTEX }
+          - { name: runner, suffix: artex-runner, file: Dockerfile.runner, title: ARTEX runner }
+          - { name: worker, suffix: artex-worker, file: Dockerfile.worker, title: ARTEX worker }
+          - { name: egress-proxy, suffix: artex-egress-proxy, file: Dockerfile.egress-proxy, title: ARTEX egress proxy }
+          - { name: signal, suffix: artex-signal, file: docker/signal/Dockerfile, title: ARTEX Signal sidecar }
     env:
       DOCKER_BUILD_RECORD_UPLOAD: "false"
+      # No personal data in labels or annotations: no author, vendor or maintainer fields.
+      IMAGE_DESCRIPTION: "ARTEX fork: AI autonomous penetration testing system. Fork releases carry the trailing m."
     steps:
+      # Not persisted: the build context is the checkout, so a persisted token would sit in .git/config inside it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Validate fork version and image name
-        id: version
+      - name: Name the staging package
+        id: names
         env:
-          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
-          IMAGE_OWNER: ${{ github.repository_owner }}
+          OWNER: ${{ needs.preflight.outputs.owner }}
+          SUFFIX: ${{ matrix.suffix }}
         run: |
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+m$ ]] || { echo "Expected vMAJOR.MINOR.PATCHm"; exit 1; }
+          staging_suffix="artex-staging${SUFFIX#artex}"
           {
-            echo "version=${RELEASE_TAG#v}"
-            echo "image=ghcr.io/${IMAGE_OWNER,,}/artex-signal"
+            echo "staging_repo=$OWNER/$staging_suffix"
+            echo "staging=ghcr.io/$OWNER/$staging_suffix"
             echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } >> "$GITHUB_OUTPUT"
+      # Fail closed before anything is pushed: a public staging package would publish the unverified candidate.
+      - name: Require a private staging package
+        env:
+          STAGING_REPO: ${{ steps.names.outputs.staging_repo }}
+        run: scripts/release/ghcr-private-probe.sh "$STAGING_REPO"
+      - name: Free space on the disposable build runner
+        if: matrix.name == 'panel'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push the sidecar image (by digest, no tag)
+      - name: Build and push to staging (by digest, no tag)
         id: image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          file: docker/signal/Dockerfile
+          file: ${{ matrix.file }}
           platforms: linux/amd64
-          outputs: type=image,name=${{ steps.version.outputs.image }},push-by-digest=true,name-canonical=true,push=true
-          build-args: ARTEX_VERSION=${{ needs.resolve-tag.outputs.tag }}
+          outputs: type=image,name=${{ steps.names.outputs.staging }},push-by-digest=true,name-canonical=true,push=true
+          build-args: ARTEX_VERSION=${{ needs.preflight.outputs.version }}
+          # Explicit on every image: an SPDX SBOM and SLSA provenance, both stored in the image index, so the
+          # by-digest copy to the public package carries them unchanged.
           sbom: true
           provenance: mode=max
           labels: |
+            org.opencontainers.image.title=${{ matrix.title }}
+            org.opencontainers.image.description=${{ env.IMAGE_DESCRIPTION }}
+            org.opencontainers.image.licenses=AGPL-3.0-only
+            org.opencontainers.image.url=https://github.com/${{ github.repository }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ needs.resolve-tag.outputs.tag }}
-            org.opencontainers.image.created=${{ steps.version.outputs.created }}
+            org.opencontainers.image.version=${{ needs.preflight.outputs.version }}
+            org.opencontainers.image.created=${{ steps.names.outputs.created }}
           annotations: |
+            index,manifest:org.opencontainers.image.title=${{ matrix.title }}
+            index,manifest:org.opencontainers.image.licenses=AGPL-3.0-only
             index,manifest:org.opencontainers.image.source=https://github.com/${{ github.repository }}
             index,manifest:org.opencontainers.image.revision=${{ github.sha }}
-            index,manifest:org.opencontainers.image.version=${{ needs.resolve-tag.outputs.tag }}
-            index,manifest:org.opencontainers.image.created=${{ steps.version.outputs.created }}
-          cache-from: type=gha,scope=fork-release-signal-amd64
-          cache-to: type=gha,scope=fork-release-signal-amd64,mode=max
-      - name: Verify the pushed digest
+            index,manifest:org.opencontainers.image.version=${{ needs.preflight.outputs.version }}
+            index,manifest:org.opencontainers.image.created=${{ steps.names.outputs.created }}
+          # Fresh build (checklist rule: a cached layer would keep stale Debian packages); nothing is read from or
+          # written to the Actions cache, so no other workflow's cache can reach a release image.
+          pull: true
+          no-cache: true
+      - name: Check the staged digest, then that the package is still private
         env:
-          IMAGE: ${{ steps.version.outputs.image }}
+          STAGING: ${{ steps.names.outputs.staging }}
+          STAGING_REPO: ${{ steps.names.outputs.staging_repo }}
           DIGEST: ${{ steps.image.outputs.digest }}
+          NAME: ${{ matrix.name }}
+          SUFFIX: ${{ matrix.suffix }}
         run: |
           set -euo pipefail
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest ('$DIGEST')"; exit 1; }
-          ref="$IMAGE@$DIGEST"
-          docker buildx imagetools inspect "$ref"
-          # Written to a file first: the SBOM is large and a reader that quits early would
-          # fail the pipe.
-          attestations=$(mktemp)
-          docker buildx imagetools inspect "$ref" --format '{{ json .SBOM }}' > "$attestations"
-          jq -e '.SPDX.SPDXID == "SPDXRef-DOCUMENT"' "$attestations" > /dev/null \
-            || { echo "::error::no SPDX SBOM attestation on $ref"; exit 1; }
-          docker buildx imagetools inspect "$ref" --format '{{ json .Provenance }}' > "$attestations"
-          jq -e '.SLSA.buildDefinition' "$attestations" > /dev/null \
-            || { echo "::error::no provenance attestation on $ref"; exit 1; }
-          rm -f "$attestations"
-      - name: Tag the verified digest
+          docker buildx imagetools inspect "$STAGING@$DIGEST"
+          scripts/release/ghcr-private-probe.sh "$STAGING_REPO"
+          mkdir -p digest
+          printf '%s %s %s %s\n' "$NAME" "$SUFFIX" "$STAGING" "$DIGEST" > "digest/$NAME.txt"
+          echo "| $NAME | \`$STAGING@$DIGEST\` |" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: digest-${{ matrix.name }}
+          path: digest/${{ matrix.name }}.txt
+          if-no-files-found: error
+
+  # B10 and the image part of B13, on the staged digests, in a separate job with a read-only package token.
+  verify-images:
+    needs: [preflight, stage-images]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read # pull the private staged digests
+    strategy:
+      fail-fast: false # report every image
+      matrix:
+        name: [panel, runner, worker, egress-proxy, signal]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: digest-${{ matrix.name }}
+          path: digest
+      - name: Free space on the disposable runner
+        if: matrix.name == 'panel'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: B13 - SBOM and provenance on the staged digest
         env:
-          IMAGE: ${{ steps.version.outputs.image }}
-          DIGEST: ${{ steps.image.outputs.digest }}
-          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
-          VERSION: ${{ steps.version.outputs.version }}
+          NAME: ${{ matrix.name }}
         run: |
           set -euo pipefail
-          docker buildx imagetools create -t "$IMAGE:$RELEASE_TAG" -t "$IMAGE:$VERSION" "$IMAGE@$DIGEST"
-          [ "$(docker buildx imagetools inspect "$IMAGE:$RELEASE_TAG" --format '{{ .Manifest.Digest }}')" = "$DIGEST" ] \
-            || { echo "::error::$IMAGE:$RELEASE_TAG does not resolve to $DIGEST"; exit 1; }
-      - name: Attest build provenance
+          read -r _ _ staging digest < "digest/$NAME.txt"
+          ref="$staging@$digest"
+          mkdir -p evidence
+          docker buildx imagetools inspect "$ref" --format '{{ json .SBOM }}' > evidence/sbom.json
+          jq -e '.SPDX.SPDXID == "SPDXRef-DOCUMENT"' evidence/sbom.json > /dev/null \
+            || { echo "::error::no SPDX SBOM attestation on $ref"; exit 1; }
+          docker buildx imagetools inspect "$ref" --format '{{ json .Provenance }}' > evidence/provenance.json
+          jq -e '.SLSA.buildDefinition' evidence/provenance.json > /dev/null \
+            || { echo "::error::no provenance attestation on $ref"; exit 1; }
+          echo "B13 $NAME: SBOM and provenance present on $ref" | tee evidence/b13.txt
+      - name: Install trivy (pinned, checksum-verified)
+        run: |
+          set -euo pipefail
+          archive="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -sSfL -o "$RUNNER_TEMP/$archive" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$archive"
+          echo "$TRIVY_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/trivy"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/trivy" trivy
+          echo "$RUNNER_TEMP/trivy" >> "$GITHUB_PATH"
+      - name: B10 - scan the staged digest and check it against the register
+        env:
+          NAME: ${{ matrix.name }}
+          REGISTER: docs/release/${{ needs.preflight.outputs.version }}-residual-risk.md
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          read -r name _ staging digest < "digest/$NAME.txt"
+          [ -f "$REGISTER" ] || { echo "::error::no residual-risk register $REGISTER for this version"; exit 1; }
+          trivy image -q --download-db-only
+          trivy image -q --download-java-db-only
+          trivy version --format json > evidence/trivy-version.json
+          trivy image -q --scanners vuln --severity HIGH,CRITICAL --timeout 45m --format json \
+            --output evidence/trivy.json "$staging@$digest"
+          python3 -I scripts/release/scan-register-gate.py --register "$REGISTER" --image "$name" evidence/trivy.json \
+            | tee evidence/b10-gate.txt
+          {
+            echo "### B10 $name"
+            echo "\`$staging@$digest\`, trivy $(jq -r .Version evidence/trivy-version.json), vuln DB $(jq -r .VulnerabilityDB.UpdatedAt evidence/trivy-version.json), Java DB $(jq -r .JavaDB.UpdatedAt evidence/trivy-version.json)"
+            echo
+            tail -n 1 evidence/b10-gate.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+        with:
+          name: verify-${{ matrix.name }}
+          path: evidence/
+          retention-days: 90
+
+  # The archives the Release will carry, with their checksums, assembled and checked before any approval.
+  release-assets:
+    needs: [preflight, binaries, source-sbom]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: pkg-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: source-sbom
+          path: dist
+      - name: B13 - checksums of the archives and the source SBOM
+        working-directory: dist
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          n=$(find . -maxdepth 1 -name '*.zip' | wc -l)
+          [ "$n" -eq 5 ] || { echo "::error::expected 5 platform archives, found $n"; exit 1; }
+          [ -s "artex-$VERSION-source.spdx.json" ] || { echo "::error::no source SBOM"; exit 1; }
+          sha256sum -- ./*.zip ./*.spdx.json > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          { echo '```'; cat SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-dist
+          path: dist/
+          if-no-files-found: error
+
+  # One record of what was verified: the digests the promotion will copy and the checksum file of the archives.
+  manifest:
+    needs: [preflight, stage-images, verify-images, release-assets, security-audit, signal-test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: digest
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-dist
+          path: dist
+      - name: Write the release manifest
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          n=$(find digest -name '*.txt' | wc -l)
+          [ "$n" -eq 5 ] || { echo "::error::expected 5 staged digests, found $n"; exit 1; }
+          cat digest/*.txt | sort > release-manifest.txt
+          {
+            echo "version $VERSION"
+            echo "commit $GITHUB_SHA"
+            echo "mode $MODE"
+            echo "run $GITHUB_RUN_ID"
+            echo "SHA256SUMS sha256:$(sha256sum dist/SHA256SUMS | cut -d' ' -f1)"
+          } >> release-manifest.txt
+          cat release-manifest.txt
+          {
+            echo "## Verified candidate (awaiting promotion approval)"
+            echo
+            echo '```'
+            cat release-manifest.txt
+            echo '```'
+            echo
+            echo "Approve the promotion only after reviewing the verify-* artifacts (B10 scans, B13 SBOM/provenance), the security audit (B14) and the checks the runbook requires on these exact digests (docs/release/RELEASE-PROCESS.md)."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-manifest
+          path: release-manifest.txt
+          if-no-files-found: error
+          retention-days: 90
+
+  # The approval of this job (environment release-publish, owner as required reviewer) is the publication GO.
+  # It needs every validation job, so a failed or skipped check never reaches it. Copies by digest; no rebuild.
+  promote-images:
+    needs: [preflight, manifest, stage-images, verify-images, release-assets, security-audit, signal-test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: ${{ needs.preflight.outputs.environment }}
+    # packages: copy into the public (or rehearsal) packages; id-token and attestations: only the Sigstore
+    # provenance attestation of the signal image (release mode).
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      signal_digest: ${{ steps.copy.outputs.signal_digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-manifest
+          path: manifest
+      - name: Require the signed tag on the verified candidate (release mode)
+        if: inputs.mode == 'release'
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          CANDIDATE: ${{ inputs.candidate_sha }}
+          REPO: ${{ github.repository }}
+          SERVER: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          # The owner creates the signed tag on the candidate before approving. This workflow never creates one.
+          refs="$(git ls-remote "$SERVER/$REPO.git" "refs/tags/$VERSION" "refs/tags/$VERSION^{}")"
+          sha="$(awk -v r="refs/tags/$VERSION^{}" '$2 == r { print $1 }' <<< "$refs")"
+          [ -n "$sha" ] || sha="$(awk -v r="refs/tags/$VERSION" '$2 == r { print $1 }' <<< "$refs")"
+          [ -n "$sha" ] || { echo "::error::tag $VERSION does not exist; create the signed tag on $CANDIDATE, then re-run this job"; exit 1; }
+          [ "$sha" = "$CANDIDATE" ] || { echo "::error::tag $VERSION points to $sha, not to the verified candidate $CANDIDATE"; exit 1; }
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Copy the verified digests (no rebuild) and check them on the target
+        id: copy
+        env:
+          MODE: ${{ inputs.mode }}
+          OWNER: ${{ needs.preflight.outputs.owner }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          VER: ${{ needs.preflight.outputs.ver }}
+        run: |
+          set -euo pipefail
+          check() { # <ref> <digest>: the tag resolves to the verified digest, which carries SBOM and provenance
+            local got
+            got=$(docker buildx imagetools inspect "$1" --format '{{ .Manifest.Digest }}')
+            [ "$got" = "$2" ] || { echo "::error::$1 resolves to $got, not to the verified $2"; exit 1; }
+            docker buildx imagetools inspect "$1" --format '{{ json .SBOM }}' | jq -e '.SPDX.SPDXID == "SPDXRef-DOCUMENT"' > /dev/null \
+              || { echo "::error::no SBOM on $1"; exit 1; }
+            docker buildx imagetools inspect "$1" --format '{{ json .Provenance }}' | jq -e '.SLSA.buildDefinition' > /dev/null \
+              || { echo "::error::no provenance on $1"; exit 1; }
+          }
+          [ "$(grep -cE '^(panel|runner|worker|egress-proxy|signal) ' manifest/release-manifest.txt)" -eq 5 ] \
+            || { echo "::error::the manifest does not list the five images"; exit 1; }
+          latest=()
+          while read -r name suffix staging digest; do
+            case "$name" in panel|runner|worker|egress-proxy|signal) ;; *) continue ;; esac
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::bad digest for $name"; exit 1; }
+            [ "$staging" = "ghcr.io/$OWNER/artex-staging${suffix#artex}" ] || { echo "::error::unexpected staging ref $staging"; exit 1; }
+            if [ "$MODE" = release ]; then
+              target="ghcr.io/$OWNER/$suffix"
+              tags=("$VERSION" "$VER")
+            else
+              target="ghcr.io/$OWNER/artex-rehearsal${suffix#artex}"
+              scripts/release/ghcr-private-probe.sh "${target#ghcr.io/}"
+              tags=("rehearsal-$GITHUB_RUN_ID")
+            fi
+            args=()
+            for t in "${tags[@]}"; do args+=(-t "$target:$t"); done
+            docker buildx imagetools create "${args[@]}" "$staging@$digest"
+            for t in "${tags[@]}"; do check "$target:$t" "$digest"; done
+            [ "$MODE" = release ] || scripts/release/ghcr-private-probe.sh "${target#ghcr.io/}"
+            latest+=("$target@$digest")
+            [ "$name" != signal ] || echo "signal_digest=$digest" >> "$GITHUB_OUTPUT"
+            echo "| $name | \`$target:${tags[0]}\` | \`$digest\` |" >> "$GITHUB_STEP_SUMMARY"
+          done < manifest/release-manifest.txt
+          # latest-m moves last, once every version tag resolves to its verified digest.
+          if [ "$MODE" = release ]; then
+            for ref in "${latest[@]}"; do
+              docker buildx imagetools create -t "${ref%@*}:latest-m" "$ref"
+              check "${ref%@*}:latest-m" "${ref#*@}"
+            done
+          fi
+      - name: Attest build provenance of the signal image
+        if: inputs.mode == 'release'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-name: ${{ steps.version.outputs.image }}
-          subject-digest: ${{ steps.image.outputs.digest }}
+          subject-name: ghcr.io/${{ needs.preflight.outputs.owner }}/artex-signal
+          subject-digest: ${{ steps.copy.outputs.signal_digest }}
           push-to-registry: true
           create-storage-record: false
-      - name: Write the summary
+
+  # The GitHub Release, from the archives verified before the approval. Created as a draft, its assets checked
+  # against SHA256SUMS, then published. Release mode only, after the images are public and checked.
+  publish-release:
+    if: inputs.mode == 'release'
+    needs: [preflight, promote-images]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # create and publish the Release and upload its assets; nothing else
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the description lists the merges since the previous release tag
+          path: src
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-dist
+          path: dist
+      - name: Check the archives again
+        working-directory: dist
+        run: sha256sum -c SHA256SUMS
+      # The description holds the tag subject and the merge subjects only. Tagger and
+      # author names, e-mail addresses and host names are deliberately left out.
+      - name: Write release description
         env:
-          IMAGE: ${{ steps.version.outputs.image }}
-          DIGEST: ${{ steps.image.outputs.digest }}
-          VERSION: ${{ needs.resolve-tag.outputs.tag }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.version }}
+          OWNER: ${{ needs.preflight.outputs.owner }}
         run: |
+          set -euo pipefail
+          cd src
+          git fetch -q --force origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG" 2>/dev/null || true
+          subject=""
+          if [ "$(git for-each-ref "refs/tags/$RELEASE_TAG" --format='%(objecttype)')" = "tag" ]; then
+            subject="$(git for-each-ref "refs/tags/$RELEASE_TAG" --format='%(contents:subject)')"
+          fi
+          prev="$(git describe --tags --abbrev=0 --match 'v*m' "HEAD^" 2>/dev/null || true)"
           {
-            echo "### $VERSION (sidecar)"
-            echo "Image: $IMAGE:$VERSION"
-            echo "Digest: $DIGEST"
+            echo "Fork release \`$RELEASE_TAG\` (the trailing \`m\` distinguishes this fork)."
+            if [ -n "$subject" ]; then echo; echo "$subject"; fi
             echo
-            echo "Vulnerability scan: not run by this workflow; the scan of this digest is attached to the release approval per the release runbook."
-          } >> "$GITHUB_STEP_SUMMARY"
+            echo "Source: \`$GITHUB_SHA\`."
+            if [ -n "$prev" ]; then
+              echo
+              echo "## Changes since $prev"
+              echo
+              git log --merges --first-parent --format='- %s' "$prev..HEAD"
+            fi
+            echo
+            echo "## Artifacts"
+            echo
+            echo "- Five platform archives and \`SHA256SUMS\`."
+            echo "- \`artex-$RELEASE_TAG-source.spdx.json\`: SBOM of the tagged source (SPDX)."
+            echo "- Images \`ghcr.io/$OWNER/artex\`, \`artex-runner\`, \`artex-worker\`, \`artex-egress-proxy\` and \`artex-signal\`, tag \`$RELEASE_TAG\` (\`linux/amd64\`), each with SBOM and provenance attestations; the signal image also has a Sigstore provenance attestation. The digests are in the workflow summary and in the signed release statement."
+            echo
+            echo "Details: \`CHANGELOG.md\`."
+          } > ../release-notes.md
+          cat ../release-notes.md
+      - name: Create the draft, check its assets, publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # --verify-tag: never create a tag; the release fails if the tag is missing.
+          gh release create "$RELEASE_TAG" --repo "$REPO" --verify-tag --draft --title "$RELEASE_TAG" \
+            --notes-file release-notes.md dist/*.zip dist/*.spdx.json dist/SHA256SUMS
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json assets --jq '.assets[] | "\(.name) \(.digest)"' > assets.txt
+          for f in dist/*.zip dist/*.spdx.json dist/SHA256SUMS; do
+            want="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
+            got=$(awk -v n="$(basename "$f")" '$1 == n { print $2 }' assets.txt)
+            [ "$got" = "$want" ] || { echo "::error::asset $(basename "$f") is $got on the draft, expected $want"; exit 1; }
+          done
+          gh release edit "$RELEASE_TAG" --repo "$REPO" --draft=false --latest
+          echo "Published the GitHub Release $RELEASE_TAG. Next: scripts/sign-release.sh $RELEASE_TAG --upload (docs/RELEASE-SIGNING.md)." >> "$GITHUB_STEP_SUMMARY"
