@@ -229,6 +229,36 @@ func TestArchiveStartupRecoveryRefusesForeignJournals(t *testing.T) {
 	if err == nil {
 		t.Error("restore recovery accepted a foreign journal")
 	}
+
+	// In-bounds paths are not enough: a journal of an archive the database does not know must not move a live
+	// task directory or another exploration's transcript (rollback would move it into the stage, which is then
+	// removed).
+	live := []string{filepath.Join(f.data, "transcripts", "exp5-live.jsonl"), filepath.Join(f.data, "tasks", "424245", "a.txt")}
+	for _, p := range live {
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, []byte("live"), 0o644)
+	}
+	inRoot := filepath.Join(taskArchiveRoot(f.data), ".restore", "424244-x")
+	os.MkdirAll(inRoot, 0o700)
+	raw, _ = json.Marshal(archiveRestoreJournal{ArchiveID: 424244, TaskID: 424245, Moves: []restoredArchivePath{
+		{Source: filepath.Join(inRoot, "files", "transcripts", "exp5-live.jsonl"), Destination: live[0]},
+		{Source: filepath.Join(inRoot, "files", "tasks", "424245"), Destination: filepath.Dir(live[1])},
+	}})
+	os.WriteFile(filepath.Join(inRoot, "restore-journal.json"), raw, 0o600)
+	f.plantStage(t, "424246", archiveStageJournal{ArchiveID: 424246, TaskID: "424245", Moves: []archiveFileMove{
+		{Source: filepath.Dir(live[1]), Relative: filepath.Join("files", "tasks", "424245")},
+	}})
+	if err := recoverTaskArchiveRestoreStages(f.data, m.pg); err == nil {
+		t.Error("restore recovery rolled back a journal of an unknown archive")
+	}
+	if err := recoverTaskArchiveStages(f.data, m.pg); err == nil {
+		t.Error("staging recovery replayed a journal of an unknown archive")
+	}
+	for _, p := range live {
+		if b, err := os.ReadFile(p); err != nil || string(b) != "live" {
+			t.Errorf("%s was moved by recovery of an unknown archive: %v", p, err)
+		}
+	}
 }
 
 // trafficRestart records an exchange for victim.example, plants delete-staging journals and starts the manager again.

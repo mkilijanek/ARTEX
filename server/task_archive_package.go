@@ -51,10 +51,10 @@ type taskArchiveFileStage struct {
 	payload string
 	journal archiveStageJournal
 	done    bool
-	// dataDir and explorationID let rollback check the journal again before it renames anything as the server.
-	// explorationID is -1 when it is not known (startup recovery).
-	dataDir       string
-	explorationID int64
+	// explorationID binds the journal's transcripts to the task's exploration when explorationKnown is set (the
+	// archive job); startup recovery does not know it and accepts any exp<id>- transcript name.
+	explorationID    int64
+	explorationKnown bool
 }
 
 type restoredArchivePath struct {
@@ -98,7 +98,7 @@ func taskArchivePath(dataDir string, archiveID int64, taskID string) string {
 
 func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explorationID int64) (*taskArchiveFileStage, error) {
 	root := filepath.Join(taskArchiveRoot(dataDir), ".staging", strconv.FormatInt(archiveID, 10))
-	stage := &taskArchiveFileStage{root: root, payload: filepath.Join(root, "payload"), dataDir: dataDir, explorationID: explorationID}
+	stage := &taskArchiveFileStage{root: root, payload: filepath.Join(root, "payload"), explorationID: explorationID, explorationKnown: true}
 	journalPath := filepath.Join(root, "journal.json")
 	if err := archiveRealDirsOrMissing(dataDir, filepath.Join("archives", "tasks", ".staging", strconv.FormatInt(archiveID, 10))); err != nil {
 		return nil, err
@@ -438,6 +438,15 @@ func recoverTaskArchiveRestoreStages(dataDir string, pg *pgdb.DB) error {
 			}
 			continue
 		}
+		// Rolling back moves files out of tasks/ and transcripts/ as the server: only for a restore the database
+		// knows, of the task the journal names.
+		if archive, err := pg.GetTaskArchive(journal.ArchiveID); err != nil {
+			errs = append(errs, err)
+			continue
+		} else if archive == nil || archive.TaskID != journal.TaskID {
+			errs = append(errs, fmt.Errorf("task archive restore journal %s names archive %d of task %d, which the database does not confirm; left in place", root, journal.ArchiveID, journal.TaskID))
+			continue
+		}
 		stage := &taskArchiveRestoreFiles{extracted: root, moves: journal.Moves}
 		if err := stage.rollback(); err != nil {
 			errs = append(errs, err)
@@ -499,7 +508,13 @@ func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
 			errs = append(errs, getErr)
 			continue
 		}
-		if archive != nil && journal.TaskID != strconv.FormatInt(archive.TaskID, 10) {
+		if archive == nil {
+			// Staging exists only while the archive's own job runs, so its row exists; a journal without one was
+			// not written by this server and is not replayed.
+			errs = append(errs, fmt.Errorf("task archive staging journal %s names archive %d, which does not exist; left in place", root, journal.ArchiveID))
+			continue
+		}
+		if journal.TaskID != strconv.FormatInt(archive.TaskID, 10) {
 			errs = append(errs, fmt.Errorf("task archive staging journal %s names task %q, archive %d is task %d; left in place", root, journal.TaskID, archive.ID, archive.TaskID))
 			continue
 		}
@@ -509,7 +524,7 @@ func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
 			}
 			continue
 		}
-		stage := &taskArchiveFileStage{root: root, payload: filepath.Join(root, "payload"), journal: journal, dataDir: dataDir, explorationID: -1}
+		stage := &taskArchiveFileStage{root: root, payload: filepath.Join(root, "payload"), journal: journal}
 		if err := stage.rollback(); err != nil {
 			errs = append(errs, err)
 		}
@@ -955,8 +970,15 @@ func archiveTranscriptName(name string, exploration int64) bool {
 // directory or one of its transcripts, each to its exact place under payload/files. Paths are compared as text with
 // the ones built here, so "..", absolute and foreign paths never match; the directories on the way must be real.
 func (s *taskArchiveFileStage) checkJournal() error {
-	if s.dataDir == "" {
-		return errors.New("task archive staging has no data directory to check its journal against")
+	// The staging directory is <data>/archives/tasks/.staging/<archive>; the data directory is derived from it, so a
+	// stage made anywhere else is refused.
+	dataDir := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(s.root))))
+	if s.root != filepath.Join(taskArchiveRoot(dataDir), ".staging", filepath.Base(s.root)) || s.payload != filepath.Join(s.root, "payload") {
+		return fmt.Errorf("task archive staging %s is not under the data directory's archive staging", s.root)
+	}
+	exploration := int64(-1)
+	if s.explorationKnown {
+		exploration = s.explorationID
 	}
 	taskID := s.journal.TaskID
 	if !archiveTaskComponent(taskID) {
@@ -965,11 +987,11 @@ func (s *taskArchiveFileStage) checkJournal() error {
 	for _, move := range s.journal.Moves {
 		ok := false
 		switch {
-		case move.Source == filepath.Join(s.dataDir, "tasks", taskID):
+		case move.Source == filepath.Join(dataDir, "tasks", taskID):
 			ok = move.Relative == filepath.Join("files", "tasks", taskID)
-		case filepath.Dir(move.Source) == filepath.Join(s.dataDir, "transcripts"):
+		case filepath.Dir(move.Source) == filepath.Join(dataDir, "transcripts"):
 			name := filepath.Base(move.Source)
-			ok = archiveTranscriptName(name, s.explorationID) && move.Relative == filepath.Join("files", "transcripts", name)
+			ok = archiveTranscriptName(name, exploration) && move.Relative == filepath.Join("files", "transcripts", name)
 		}
 		if !ok {
 			return fmt.Errorf("task archive staging journal %s has a path outside the task's files; left in place", s.root)
@@ -981,7 +1003,7 @@ func (s *taskArchiveFileStage) checkJournal() error {
 		}
 	}
 	for _, rel := range []string{"tasks", "transcripts"} {
-		if err := archiveRealDirsOrMissing(s.dataDir, rel); err != nil {
+		if err := archiveRealDirsOrMissing(dataDir, rel); err != nil {
 			return err
 		}
 	}
@@ -1003,7 +1025,7 @@ func checkRestoreJournal(dataDir, root, dirName string, journal archiveRestoreJo
 			ok = move.Source == filepath.Join(root, "files", "tasks", taskID)
 		case filepath.Dir(move.Destination) == filepath.Join(dataDir, "transcripts"):
 			name := filepath.Base(move.Destination)
-			ok = archiveTaskComponent(name) && move.Source == filepath.Join(root, "files", "transcripts", name)
+			ok = archiveTranscriptName(name, -1) && move.Source == filepath.Join(root, "files", "transcripts", name)
 		}
 		if !ok {
 			return fmt.Errorf("task archive restore journal %s has a path outside the task's files; left in place", root)
