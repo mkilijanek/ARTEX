@@ -432,7 +432,8 @@ proxy's handling of target certificates, are unchanged.
     content type, and the path if it holds no secret; no query, no other headers, no bodies. That happens when a
     registered secret shorter than 8 characters occurs in the URL or a body, when a secret is still readable after
     replacement (looked for after undoing percent, JSON, HTML and UTF-16 escaping), or when a response cannot be
-    decoded (unknown or damaged coding, more than 32 MiB decoded, UTF-16/32). **Trade-off:** this over-drops on
+    decoded (unknown or damaged coding, more than 2 content codings, more than 16 MiB decoded over all layers,
+    more than 2 seconds of decoding, UTF-16/32). **Trade-off:** this over-drops on
     purpose. A short credential or configured header value that is also a common string (`admin`, `1`) empties every
     recorded exchange of the call that contains it; use credentials and header values of 8 characters or more where
     the recorded evidence matters. Transformations other than the ones listed (base64, hashes, ...) are not detected.

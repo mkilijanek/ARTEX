@@ -96,6 +96,14 @@ func (t *Traffic) readEvidence(id string, consume func(EvidenceExchange) error) 
 	e.ReqHead, e.RespHead = sanitizeStoredHead(e.ReqHead), sanitizeResponseHead(e.RespHead)
 	e.Request = bytes.NewReader(req)
 	e.Response = bytes.NewReader(resp)
+	for _, b := range []struct {
+		inline  []byte
+		spilled bool
+	}{{req, reqBlob.String != ""}, {resp, respBlob.String != ""}} {
+		if !b.spilled && bytes.HasSuffix(b.inline, []byte(bodyIncomplete)) {
+			return errors.New("incomplete body: the recorder could not store it")
+		}
+	}
 	// The index keeps the sizes seen on the wire; a redacted body is complete at its own.
 	e.ReqLen = storedLen(e.ReqLen, req, reqBlob.Valid && reqBlob.String != "")
 	e.RespLen = storedLen(e.RespLen, resp, respBlob.Valid && respBlob.String != "")
