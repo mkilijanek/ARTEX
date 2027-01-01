@@ -85,16 +85,16 @@ func TestParseTokenAcceptsV089mAndIssuedTokens(t *testing.T) {
 	if c, ok := parseToken(old, lifetimeTestKey); !ok || *c.UID != 42 || *c.TV != 5 {
 		t.Fatalf("a 6-day-old v0.8.9m token is refused after the upgrade")
 	}
-	s := &Server{jwtKey: lifetimeTestKey}
+	s := noDBServer(lifetimeTestKey)
 	u := &db.User{ID: 9, TokenVersion: 2, Username: "gina"}
 	tok, err := s.issueToken(u)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c, ok := parseToken(tok, lifetimeTestKey); !ok || *c.UID != 9 || *c.TV != 2 || c.Subject != "gina" {
+	if c, ok := parseToken(tok, testSessionKey(t, lifetimeTestKey)); !ok || *c.UID != 9 || *c.TV != 2 || c.Subject != "gina" {
 		t.Fatalf("a token from issueToken is refused")
 	}
-	if c, _ := parseToken(tok, lifetimeTestKey); c.ExpiresAt.Sub(c.IssuedAt.Time) != jwtTTL {
+	if c, _ := parseToken(tok, testSessionKey(t, lifetimeTestKey)); c.ExpiresAt.Sub(c.IssuedAt.Time) != jwtTTL {
 		t.Fatalf("issueToken lifetime %v, want %v", c.ExpiresAt.Sub(c.IssuedAt.Time), jwtTTL)
 	}
 }
@@ -107,12 +107,12 @@ func TestJWTKeyRotationEndsSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{jwtKey: k1}
+	s := noDBServer(k1)
 	tok, err := s.issueToken(&db.User{ID: 1, Username: "ARTEX"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := parseToken(tok, k1); !ok {
+	if _, ok := parseToken(tok, testSessionKey(t, k1)); !ok {
 		t.Fatal("token refused under its own key")
 	}
 	if err := os.Remove(filepath.Join(keyDir, jwtKeyFilename)); err != nil {
@@ -125,7 +125,7 @@ func TestJWTKeyRotationEndsSessions(t *testing.T) {
 	if string(k1) == string(k2) {
 		t.Fatal("the regenerated key equals the old one")
 	}
-	if _, ok := parseToken(tok, k2); ok {
+	if _, ok := parseToken(tok, testSessionKey(t, k2)); ok {
 		t.Fatal("a token signed with the rotated-out key is accepted")
 	}
 }

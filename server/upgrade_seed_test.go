@@ -77,6 +77,12 @@ var startupFlagKeys = map[string]string{
 // when empty; the fixture sets it so the host's interpreter cannot change the result.
 const pythonInterpreterKey = "python_interpreter"
 
+// nonFlagStartupKeys are the settings keys startup writes that are not one-time flags, so they are not in
+// startupFlagKeys (which must match the frozen flags fixtures and hold "true" or "done"): the interpreter path and the
+// database half of the session-signing key (Q-WVW6 variant E, written by db.Open on first start, 64 hex characters,
+// never printed). Exemption set, as the flags fixtures stay frozen.
+var nonFlagStartupKeys = map[string]bool{pythonInterpreterKey: true, db.SigningSecretSetting: true}
+
 func fixtureText(t *testing.T, path string) string {
 	t.Helper()
 	b, err := os.ReadFile(path)
@@ -354,9 +360,12 @@ func TestUpgradeSeedFixtureHoldsTheOperatorState(t *testing.T) {
 			t.Errorf("startup flag %s is not set in the fixture", k)
 		}
 	}
+	if v, ok := keys[db.SigningSecretSetting]; !ok || len(v) != 2*db.SigningSecretBytes {
+		t.Errorf("the session-signing secret is not in the fixture after startup (or has the wrong size)")
+	}
 	var extra []string
 	for k := range keys {
-		if _, ok := startupFlagKeys[k]; !ok && k != pythonInterpreterKey {
+		if _, ok := startupFlagKeys[k]; !ok && !nonFlagStartupKeys[k] {
 			extra = append(extra, k)
 		}
 	}

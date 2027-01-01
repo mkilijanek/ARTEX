@@ -303,11 +303,15 @@ func (s *Server) setDeviceCookie(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[auth] could not generate a device id: %v", err)
 		return
 	}
+	key, err := s.sessionKey()
+	if err != nil {
+		return // no cookie without the full key; the source throttle applies
+	}
 	exp := deviceThrottle.now().Add(deviceCookieTTL)
 	payload := hex.EncodeToString(id) + "." + strconv.FormatInt(exp.Unix(), 10)
 	http.SetCookie(w, &http.Cookie{
 		Name:     deviceCookieName,
-		Value:    payload + "." + deviceMAC(s.jwtKey, payload),
+		Value:    payload + "." + deviceMAC(key, payload),
 		Path:     "/",
 		Expires:  exp,
 		MaxAge:   int(deviceCookieTTL / time.Second),
@@ -327,8 +331,12 @@ func (s *Server) deviceID(r *http.Request) (string, bool) {
 	if len(parts) != 3 || len(parts[0]) != 32 {
 		return "", false
 	}
+	key, err := s.sessionKey()
+	if err != nil {
+		return "", false
+	}
 	payload := parts[0] + "." + parts[1]
-	if !hmac.Equal([]byte(parts[2]), []byte(deviceMAC(s.jwtKey, payload))) {
+	if !hmac.Equal([]byte(parts[2]), []byte(deviceMAC(key, payload))) {
 		return "", false
 	}
 	exp, err := strconv.ParseInt(parts[1], 10, 64)
