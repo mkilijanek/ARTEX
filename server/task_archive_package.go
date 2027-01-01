@@ -60,9 +60,22 @@ type taskArchiveFileStage struct {
 	journal archiveStageJournal
 	done    bool
 	// explorationID binds the journal's transcripts to the task's exploration when explorationKnown is set (the
-	// archive job); startup recovery does not know it and accepts any exp<id>- transcript name.
+	// archive job and, from the task row, startup recovery); only a stage built by hand without it accepts any exp<id>- name.
 	explorationID    int64
 	explorationKnown bool
+}
+
+// stageRecoveryDB is the part of the database that staging recovery reads.
+type stageRecoveryDB interface {
+	GetTask(id int64) (*pgdb.Task, error)
+	GetTaskArchive(id int64) (*pgdb.TaskArchive, error)
+}
+
+// restoreRecoveryDB is the part of the database that restore recovery reads.
+type restoreRecoveryDB interface {
+	IsTaskArchiveRestored(archiveID int64) (bool, error)
+	GetTask(id int64) (*pgdb.Task, error)
+	GetTaskArchive(id int64) (*pgdb.TaskArchive, error)
 }
 
 type restoredArchivePath struct {
@@ -390,7 +403,7 @@ func (s *taskArchiveRestoreFiles) commit() error {
 // restore. If PostgreSQL committed, installed files are authoritative and only
 // the extraction directory is stale. Otherwise all completed renames are moved
 // back so the persistent restore job can retry from a clean destination.
-func recoverTaskArchiveRestoreStages(dataDir string, pg *pgdb.DB) error {
+func recoverTaskArchiveRestoreStages(dataDir string, pg restoreRecoveryDB) error {
 	parent := filepath.Join(taskArchiveRoot(dataDir), ".restore")
 	entries, err := os.ReadDir(parent)
 	if os.IsNotExist(err) {
@@ -448,11 +461,23 @@ func recoverTaskArchiveRestoreStages(dataDir string, pg *pgdb.DB) error {
 		}
 		// Rolling back moves files out of tasks/ and transcripts/ as the server: only for a restore the database
 		// knows, of the task the journal names.
-		if archive, err := pg.GetTaskArchive(journal.ArchiveID); err != nil {
+		archive, err := pg.GetTaskArchive(journal.ArchiveID)
+		if err != nil {
 			errs = append(errs, err)
 			continue
 		} else if archive == nil || archive.TaskID != journal.TaskID {
 			errs = append(errs, fmt.Errorf("task archive restore journal %s names archive %d of task %d, which the database does not confirm; left in place", root, journal.ArchiveID, journal.TaskID))
+			continue
+		}
+		// The transcripts are bound to the archive: the package is verified against the row (path, checksum, task,
+		// format) and only transcripts of the manifest's exploration are moved. Anything unverifiable leaves the
+		// directory in place and moves nothing.
+		manifest, err := readVerifiedArchiveManifest(dataDir, archive)
+		if err == nil {
+			err = bindRestoreJournalToManifest(dataDir, journal, manifest)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("task archive restore journal %s is not confirmed by the archive package; left in place: %w", root, err))
 			continue
 		}
 		stage := &taskArchiveRestoreFiles{extracted: root, moves: journal.Moves}
@@ -470,7 +495,7 @@ func recoverTaskArchiveRestoreStages(dataDir string, pg *pgdb.DB) error {
 // recoverTaskArchiveStages resolves file renames left by an interrupted archive.
 // A committed cold task already has a verified package, so stale staging can be
 // discarded; otherwise files are moved back before the persistent job retries.
-func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
+func recoverTaskArchiveStages(dataDir string, pg stageRecoveryDB) error {
 	parent := filepath.Join(taskArchiveRoot(dataDir), ".staging")
 	entries, err := os.ReadDir(parent)
 	if os.IsNotExist(err) {
@@ -527,17 +552,45 @@ func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
 			continue
 		}
 		if archive != nil && archive.State == pgdb.ArchiveReady {
+			// The staged payload may be the only copy of the task's files until the package is known good: it is
+			// removed only once the committed package verifies against its row; otherwise it stays and is logged.
+			if _, err := readVerifiedArchiveManifest(dataDir, archive); err != nil {
+				log.Printf("[task-archive] staging %s kept: the committed package of archive %d is not verified: %v", root, archive.ID, err)
+				errs = append(errs, fmt.Errorf("task archive staging %s kept: the package of archive %d is not verified: %w", root, archive.ID, err))
+				continue
+			}
 			if err := os.RemoveAll(root); err != nil {
 				errs = append(errs, err)
 			}
 			continue
 		}
-		stage := &taskArchiveFileStage{root: root, payload: filepath.Join(root, "payload"), journal: journal}
-		if err := stage.rollback(); err != nil {
-			errs = append(errs, err)
+		// No package exists yet, so the transcripts are bound to the task's own exploration, read from its row: only
+		// exp<that id>-... is moved back. A task the database does not show, or an invalid id, leaves the stage in
+		// place with nothing moved (fail closed).
+		task, taskErr := pg.GetTask(archive.TaskID)
+		if taskErr != nil {
+			errs = append(errs, taskErr)
+			continue
 		}
-		if archive != nil && archive.ArchivePath != "" {
-			_ = os.Remove(archive.ArchivePath)
+		if task == nil || task.ExplorationID < 0 {
+			errs = append(errs, fmt.Errorf("task archive staging journal %s: task %d has no exploration record to bind its transcripts to; left in place", root, archive.TaskID))
+			log.Printf("[task-archive] staging %s left in place: the task's exploration is unknown", root)
+			continue
+		}
+		stage := &taskArchiveFileStage{root: root, payload: filepath.Join(root, "payload"), journal: journal,
+			explorationID: task.ExplorationID, explorationKnown: true}
+		if err := stage.rollback(); err != nil {
+			log.Printf("[task-archive] staging %s left in place: %v", root, err)
+			errs = append(errs, err)
+			continue
+		}
+		// A partial package of the rolled-back job is removed only if the row names exactly the archive's managed file.
+		if archive.ArchivePath != "" {
+			if managedArchivePackage(dataDir, archive) {
+				_ = os.Remove(archive.ArchivePath)
+			} else {
+				log.Printf("[task-archive] archive %d: the row's package path is not the managed file; not removed", archive.ID)
+			}
 		}
 	}
 	return errors.Join(errs...)
