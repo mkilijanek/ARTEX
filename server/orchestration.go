@@ -564,8 +564,6 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedFindingTrafficTools()       // adds optional evidence params and read-only evidence tools, preserving user config
 	s.seedFindingWorkflowTools()
 	s.seedFactSourceSchema() // source enum on record_fact, added once per DB without touching operator text
-	// older trigger conversations get their task scope (GHSA-g669, one-time)
-	s.backfillTriggerConversationScopes()
 	// Note: pentest's default tool bindings need no migration — BuiltinToolSeeds already seeds
 	// list_assets/insert_assets/report_finding/list_findings/list_companies together with
 	// pentest at fresh initialization (no old DBs exist in this project, so no migration).
