@@ -420,16 +420,22 @@ proxy's handling of target certificates, are unchanged.
     marked on its recording-proxy connection (redirect hops included; the marker never reaches the target or the
     store), and for its exchanges the recorder replaces: URL userinfo, the value of every query parameter whose name
     is a credential name (the list the chat bridge masking uses, `chatbridge.IsSecretName`: password, passwd, token,
-    secret, api key, authorization, ...), the value of the same names in a form or JSON request body, the
-    `Authorization` header `net/http` derives from userinfo, and the registered secret values (configured header
-    values, the userinfo password, the task's stored credentials) in every place they can appear, also query-, path- and JSON-escaped. A request body
-    that cannot be redacted with certainty (any other content type, no content type, a charset other than UTF-8,
-    invalid, truncated or ambiguous JSON, a repeated JSON key, a form with `;` separators, multipart, binary) is not
-    stored: the exchange keeps only its metadata (method, host, path, status, sizes, content type), and the body shows
-    `[body not stored by ARTEX: ...]`. A registered secret shorter than 8 characters cannot be removed from text
-    without destroying it, so a call query or body that contains one is dropped the same way. The wire is unchanged:
-    the target receives exactly what the tool sent. A call the recorder cannot mark is refused
+    secret, api key, authorization, ...), the same in URLs inside headers (`Referer`, `Location`, ...; their fragment
+    is dropped), the value of those names in a form or JSON request body, the `Authorization` header `net/http` derives
+    from userinfo, and the registered secret values (configured header values, the userinfo password, the stored
+    credentials of every task the run acts for, retests and trigger conversations included). A compressed response
+    (`gzip`, `deflate`, `br`, `zstd`) is decoded before it is searched and, if it holds a secret, stored decoded.
+    A request body of another content type is not stored. The wire is unchanged: the target receives exactly what
+    the tool sent, and the tool gets the response unchanged. A call the recorder cannot mark is refused
     (`RECORDER_UNAVAILABLE`), never sent unprotected.
+  - **When a secret cannot be removed safely, the exchange keeps only safe metadata**: method, host, status, sizes,
+    content type, and the path if it holds no secret; no query, no other headers, no bodies. That happens when a
+    registered secret shorter than 8 characters occurs in the URL or a body, when a secret is still readable after
+    replacement (looked for after undoing percent, JSON, HTML and UTF-16 escaping), or when a response cannot be
+    decoded (unknown or damaged coding, more than 32 MiB decoded, UTF-16/32). **Trade-off:** this over-drops on
+    purpose. A short credential or configured header value that is also a common string (`admin`, `1`) empties every
+    recorded exchange of the call that contains it; use credentials and header values of 8 characters or more where
+    the recorded evidence matters. Transformations other than the ones listed (base64, hashes, ...) are not detected.
   - **Not covered:** exchanges that are not a custom-tool call (the agent's own WebFetch, shell tools through the
     proxy, browser MCP) are recorded as before, so a password an agent tries against a target stays evidence;
     response bodies of custom-tool calls are redacted only for registered secret values; rows stored before the

@@ -595,7 +595,8 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeoutOr(spec.TimeoutMs, 30000))
 	defer cancel()
-	taskID := agent.RunInfoFrom(ctx).TaskID
+	// The task the call acts for, also on a retest turn, which has no RunInfo task (#914).
+	taskID := agent.ScopeTaskID(ctx)
 	refuse := func(code, reason string, hop int) (actool.Result, error) {
 		log.Printf("[customtool-http] decision=%s hop=%d task=%d", code, hop, taskID)
 		return actool.Errorf(code + ": " + reason), nil
@@ -609,7 +610,7 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 		return refuse(codeOriginMismatch, "the rendered url leaves the origin fixed by the tool's url template", 0)
 	}
 
-	tr, proxyStr, recording := s.httpProxyTransportTask(spec, agent.ScopeTaskID(ctx))
+	tr, proxyStr, recording := s.httpProxyTransportTask(spec, taskID)
 	var guard *agent.TargetGuard
 	switch {
 	case tr == nil && strings.TrimSpace(spec.Proxy) != "" && !recording:
@@ -681,7 +682,7 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 		headers, secrets := recordedCallSecrets(spec.Headers, req.Header, target)
 		// The stored credentials of the task are secrets too, wherever they occur. A task whose
 		// credentials cannot be read is not sent unprotected: the call is refused.
-		stored, serr := s.m.storedTaskSecrets(taskID)
+		stored, serr := s.m.callStoredSecrets(ctx, taskID)
 		if serr != nil {
 			return refuse(codeRecorderUnavailable, "the task's stored credentials could not be read, so the recorder cannot keep them out of the stored traffic", 0)
 		}

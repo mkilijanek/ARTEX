@@ -2,18 +2,27 @@ package traffic
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"html"
 	"io"
 	"mime"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf16"
 	"unicode/utf8"
 
+	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 	"github.com/mkilijanek/artex/chatbridge"
 )
 
@@ -105,10 +114,19 @@ func (t *Traffic) redactProtected(h http.Header) {
 //     cannot be redacted safely (another content type, invalid or ambiguous JSON, a
 //     form with ";" separators, a charset other than UTF-8) is not stored at all; the
 //     exchange keeps only its metadata (method, host, path, status, sizes, content type);
+//   - credential-named query and fragment values of URLs inside headers (Referer,
+//     Location, ...);
 //   - the registered secret values, wherever they occur in the stored request and
-//     response, also in their query-, path- and JSON-escaped forms. A value shorter than
-//     minScrubLen cannot be removed from text without destroying it, so an exchange
-//     that contains one loses that URL query or body.
+//     response, also in their query-, path-, HTML- and JSON-escaped forms. A response
+//     with a Content-Encoding is decoded first.
+//
+// When that is not possible the exchange keeps only safe metadata (method, host, status,
+// sizes, content type, and the path if it holds no secret): a secret shorter than
+// minScrubLen cannot be removed from text without destroying it, a secret may remain in a
+// form replacement does not cover (found by decoding what would be stored), or the body
+// may be in an encoding or charset that cannot be read. This deliberately over-drops: a
+// short credential that is also a common word ("admin") empties every exchange of the
+// call that mentions it.
 //
 // Agent traffic that is not a registered custom-tool call is recorded as before.
 
@@ -117,6 +135,9 @@ const minScrubLen = 8
 
 // RedactedValue replaces a secret value in a stored URL query, form or JSON body.
 const RedactedValue = "[REDACTED by ARTEX: secret]"
+
+// RedactedIngest replaces credential values in an ingested exchange.
+const RedactedIngest = "[REDACTED by ARTEX ingest]"
 
 // bodyNotStored replaces a request body that could not be redacted safely.
 const bodyNotStored = "[body not stored by ARTEX: it cannot be redacted safely; only the metadata is kept]"
@@ -132,8 +153,27 @@ type ToolCall struct {
 
 type callProtection struct {
 	headers map[string]string // canonical name -> value
-	forms   []string          // secrets (>= minScrubLen) in every form they are stored in
-	short   []string          // secrets shorter than minScrubLen
+	secrets []string          // every registered secret, as given
+	forms   []string          // secrets (>= minScrubLen) in the forms they are replaced in
+	marker  string            // what replaces a secret
+}
+
+// newProtection is the protection of the given secret values; marker replaces them.
+func newProtection(marker string, secrets []string) *callProtection {
+	p := &callProtection{headers: map[string]string{}, marker: marker}
+	seen := map[string]bool{}
+	for _, s := range secrets {
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		p.secrets = append(p.secrets, s)
+		if utf8.RuneCountInString(s) >= minScrubLen {
+			p.forms = append(p.forms, secretForms(s)...)
+		}
+	}
+	sort.Slice(p.forms, func(i, j int) bool { return len(p.forms[i]) > len(p.forms[j]) }) // longest first
+	return p
 }
 
 func validCallID(s string) bool {
@@ -166,35 +206,30 @@ func (t *Traffic) BeginToolCall(taskID int64, c ToolCall) (addr string, end func
 	if addr == "" {
 		return "", func() {}
 	}
-	p := &callProtection{headers: map[string]string{}}
+	p := newProtection(RedactedValue, c.Secrets)
 	for k, v := range c.Headers {
 		if strings.TrimSpace(k) != "" && v != "" {
 			p.headers[http.CanonicalHeaderKey(strings.TrimSpace(k))] = v
 		}
 	}
-	seen := map[string]bool{}
-	for _, s := range c.Secrets {
-		if s == "" || seen[s] {
-			continue
-		}
-		seen[s] = true
-		if utf8.RuneCountInString(s) < minScrubLen {
-			p.short = append(p.short, s)
-			continue
-		}
-		p.forms = append(p.forms, secretForms(s)...)
-	}
-	sort.Slice(p.forms, func(i, j int) bool { return len(p.forms[i]) > len(p.forms[j]) }) // longest first
 	t.calls.Store(call, p)
 	var once sync.Once
 	return addr, func() { once.Do(func() { t.calls.Delete(call) }) }
 }
 
-// secretForms returns s as it can be stored in a URL, a form or a JSON string.
+// secretForms returns s as it is usually stored in a URL, a form, HTML or a JSON string.
+// Forms it does not list (arbitrary \uXXXX or percent escapes) are found by leaks, which
+// drops what holds them.
 func secretForms(s string) []string {
-	forms := []string{s, url.QueryEscape(s), url.PathEscape(s)}
+	forms := []string{s, url.QueryEscape(s), url.PathEscape(s), html.EscapeString(s)}
+	var lit bytes.Buffer
+	jsonString(&lit, s) // quote and backslash escaped, <, > and & literal
+	jsons := []string{lit.String()[1 : lit.Len()-1]}
 	if j, err := json.Marshal(s); err == nil && len(j) >= 2 {
-		forms = append(forms, string(j[1:len(j)-1]))
+		jsons = append(jsons, string(j[1:len(j)-1])) // <, > and & as \u003c, \u003e, \u0026
+	}
+	for _, j := range jsons {
+		forms = append(forms, j, strings.ReplaceAll(j, "/", `\/`))
 	}
 	uniq := forms[:0:0]
 	seen := map[string]bool{}
@@ -213,13 +248,13 @@ func (t *Traffic) callProtection(call string) *callProtection {
 	if v, ok := t.calls.Load(call); ok {
 		return v.(*callProtection)
 	}
-	return &callProtection{headers: map[string]string{}}
+	return newProtection(RedactedValue, nil)
 }
 
 func (p *callProtection) scrub(s string) string {
 	for _, f := range p.forms {
 		if strings.Contains(s, f) {
-			s = strings.ReplaceAll(s, f, RedactedValue)
+			s = strings.ReplaceAll(s, f, p.marker)
 		}
 	}
 	return s
@@ -231,35 +266,205 @@ func (p *callProtection) scrubBytes(b []byte) []byte {
 	}
 	for _, f := range p.forms {
 		if bytes.Contains(b, []byte(f)) {
-			b = bytes.ReplaceAll(b, []byte(f), []byte(RedactedValue))
+			b = bytes.ReplaceAll(b, []byte(f), []byte(p.marker))
 		}
 	}
 	return b
 }
 
-// hasShort reports whether a secret too short to scrub occurs in s.
-func (p *callProtection) hasShort(s string) bool {
-	for _, v := range p.short {
-		for _, f := range secretForms(v) {
-			if strings.Contains(s, f) {
+// leaks reports whether a registered secret can still be read in s, as it is or after
+// undoing percent, JSON, HTML and UTF-16 escaping. Redaction markers do not count. It is
+// the last check of everything stored: what replacement could not remove is not stored.
+func (p *callProtection) leaks(s string) bool {
+	if len(p.secrets) == 0 || s == "" {
+		return false
+	}
+	for _, m := range redactionMarkers {
+		s = strings.ReplaceAll(s, m, "\x01")
+	}
+	holds := func(v string) bool {
+		for _, sec := range p.secrets {
+			if strings.Contains(v, sec) {
 				return true
+			}
+		}
+		return false
+	}
+	starts := []string{s}
+	if strings.Contains(s, "+") { // a form or query writes a space as "+"
+		starts = append(starts, strings.ReplaceAll(s, "+", " "))
+	}
+	for _, v := range starts {
+		if holds(v) {
+			return true
+		}
+		for round := 0; round < 4; round++ {
+			prev := v
+			for _, decode := range []func(string) string{unescapePercent, unescapeJSON, html.UnescapeString, dropNUL} {
+				if next := decode(v); next != v {
+					if v = next; holds(v) {
+						return true
+					}
+				}
+			}
+			if v == prev {
+				break
 			}
 		}
 	}
 	return false
 }
 
-// redactHeaders replaces the protected header values of h (an observed copy) and any value
-// that holds a registered secret.
+func dropNUL(s string) string { return strings.ReplaceAll(s, "\x00", "") }
+
+func hexValue(s string) (rune, bool) {
+	n, err := strconv.ParseUint(s, 16, 32)
+	return rune(n), err == nil
+}
+
+// unescapePercent decodes every well-formed %XX and leaves the rest.
+func unescapePercent(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if r, ok := hexValue(s[i+1 : i+3]); ok {
+				b.WriteByte(byte(r))
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// unescapeJSON decodes the backslash escapes of a JSON (or script) string wherever they
+// stand, and leaves anything else.
+func unescapeJSON(s string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+		switch c := s[i+1]; c {
+		case '"', '\\', '/', '\'':
+			b.WriteByte(c)
+		case 'b':
+			b.WriteByte('\b')
+		case 'f':
+			b.WriteByte('\f')
+		case 'n':
+			b.WriteByte('\n')
+		case 'r':
+			b.WriteByte('\r')
+		case 't':
+			b.WriteByte('\t')
+		case 'x':
+			if i+3 < len(s) {
+				if r, ok := hexValue(s[i+2 : i+4]); ok {
+					b.WriteRune(r)
+					i += 3
+					continue
+				}
+			}
+			b.WriteByte('\\')
+			continue
+		case 'u':
+			if i+5 < len(s) {
+				if r, ok := hexValue(s[i+2 : i+6]); ok {
+					i += 5
+					if utf16.IsSurrogate(r) && i+6 < len(s) && s[i+1] == '\\' && s[i+2] == 'u' {
+						if r2, ok := hexValue(s[i+3 : i+7]); ok {
+							r = utf16.DecodeRune(r, r2)
+							i += 6
+						}
+					}
+					b.WriteRune(r)
+					continue
+				}
+			}
+			b.WriteByte('\\')
+			continue
+		default:
+			b.WriteByte('\\')
+			continue
+		}
+		i++
+	}
+	return b.String()
+}
+
+// urlHeaders are the headers whose whole value is or carries a URL, relative or absolute.
+var urlHeaders = map[string]bool{"referer": true, "location": true, "content-location": true, "refresh": true, "link": true}
+
+var (
+	headerURLToken    = regexp.MustCompile(`[^\s<>"']+`)
+	headerURLUserinfo = regexp.MustCompile(`://[^/?#\s]*@`)
+)
+
+// redactHeaderURLs redacts the URLs a header value carries: userinfo, credential-named
+// query values and the fragment (dropped, as for the request URL). Headers outside
+// urlHeaders are read only where a token looks like an absolute URL or a path.
+func redactHeaderURLs(name, value string) string {
+	known := urlHeaders[strings.ToLower(strings.TrimSpace(name))]
+	return headerURLToken.ReplaceAllStringFunc(value, func(tok string) string {
+		if !known && !strings.Contains(tok, "://") && !strings.HasPrefix(tok, "/") {
+			return tok
+		}
+		return redactURLText(tok, 0)
+	})
+}
+
+// redactURLText is redactHeaderURLs for one URL, read as text so that a malformed one is
+// still redacted. A query value that is itself a URL is redacted too.
+func redactURLText(raw string, depth int) string {
+	raw = headerURLUserinfo.ReplaceAllString(raw, "://REDACTED@")
+	raw, _, _ = strings.Cut(raw, "#")
+	base, query, has := strings.Cut(raw, "?")
+	if !has {
+		return raw
+	}
+	q, ok := RedactForm(query)
+	if !ok {
+		return base
+	}
+	segs := strings.Split(q, "&")
+	for i, seg := range segs {
+		name, val, eq := strings.Cut(seg, "=")
+		v, err := url.QueryUnescape(val)
+		if !eq || err != nil || !strings.ContainsAny(v, "?#") || depth >= 3 {
+			continue
+		}
+		if redactURLText(v, depth+1) != v {
+			segs[i] = name + "=" + url.QueryEscape(RedactedValue)
+		}
+	}
+	return base + "?" + strings.Join(segs, "&")
+}
+
+// redactHeaders redacts h (an observed copy) in place: configured header values, URLs, and
+// registered secrets. A value that still holds one is replaced whole, and a header whose
+// name holds one is removed.
 func (p *callProtection) redactHeaders(h http.Header) {
 	for name, values := range h {
+		if p.leaks(name) {
+			delete(h, name)
+			continue
+		}
 		for i, v := range values {
 			if want, ok := p.headers[http.CanonicalHeaderKey(name)]; ok && want == v {
 				values[i] = RedactedSecret
 				continue
 			}
-			v = p.scrub(v)
-			if p.hasShort(v) {
+			v = p.scrub(redactHeaderURLs(name, v))
+			if p.leaks(v) {
 				v = RedactedSecret
 			}
 			values[i] = v
@@ -267,10 +472,12 @@ func (p *callProtection) redactHeaders(h http.Header) {
 	}
 }
 
-// redactURL returns a copy of u without its userinfo, with credential query values
-// replaced and registered secrets removed. A query that cannot be read safely is dropped.
-func (p *callProtection) redactURL(u *url.URL) *url.URL {
+// redactURL returns a copy of u without its userinfo and fragment, with credential query
+// values replaced and registered secrets removed. A query that cannot be read safely is
+// dropped. safe is false when the path or query still holds a secret: both are then cut.
+func (p *callProtection) redactURL(u *url.URL) (out *url.URL, safe bool) {
 	c := *u
+	safe = true
 	if c.User != nil {
 		c.User = url.User("REDACTED")
 	}
@@ -281,30 +488,196 @@ func (p *callProtection) redactURL(u *url.URL) *url.URL {
 			q = ""
 		}
 		c.RawQuery = p.scrub(q)
-		if p.hasShort(c.RawQuery) {
-			c.RawQuery = ""
+		if p.leaks(c.RawQuery) {
+			c.RawQuery, safe = "", false
 		}
 	}
 	if path := p.scrub(c.EscapedPath()); path != c.EscapedPath() {
 		c.Path, c.RawPath = path, ""
 	}
-	return &c
+	if p.leaks(c.EscapedPath()) {
+		c.Path, c.RawPath, c.RawQuery, safe = "/", "", "", false
+	}
+	return &c, safe
 }
 
-// redactRequestBody returns the body to store: redacted, or a marker when it cannot be.
-func (p *callProtection) redactRequestBody(body []byte, contentType string) []byte {
+// maxDecodedBody bounds what a compressed body may expand to while it is inspected.
+const maxDecodedBody = 32 << 20
+
+// decodeBody undoes a Content-Encoding. ok is false for a coding this does not know, a
+// damaged body or one that expands beyond maxDecodedBody.
+func decodeBody(body []byte, encoding string) (out []byte, ok bool) {
+	codings := strings.Split(encoding, ",")
+	for i := len(codings) - 1; i >= 0; i-- {
+		var r io.Reader
+		var err error
+		switch strings.ToLower(strings.TrimSpace(codings[i])) {
+		case "", "identity":
+			continue
+		case "gzip", "x-gzip":
+			r, err = gzip.NewReader(bytes.NewReader(body))
+		case "deflate": // zlib-wrapped by the standard, raw from some servers
+			if r, err = zlib.NewReader(bytes.NewReader(body)); err != nil {
+				r, err = flate.NewReader(bytes.NewReader(body)), nil
+			}
+		case "br":
+			r = brotli.NewReader(bytes.NewReader(body))
+		case "zstd":
+			var d *zstd.Decoder
+			if d, err = zstd.NewReader(bytes.NewReader(body), zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(maxDecodedBody)); err == nil {
+				defer d.Close()
+				r = d
+			}
+		default:
+			return nil, false
+		}
+		if err != nil {
+			return nil, false
+		}
+		if body, err = io.ReadAll(io.LimitReader(r, maxDecodedBody+1)); err != nil || len(body) > maxDecodedBody {
+			return nil, false
+		}
+	}
+	return body, true
+}
+
+// readableCharset reports whether leaks can read a body of this content type.
+func (p *callProtection) readableCharset(contentType string) bool {
+	_, params, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return true
+	}
+	switch cs := strings.ToLower(params["charset"]); {
+	case cs == "" || cs == "utf-8" || cs == "utf8" || cs == "us-ascii":
+		return true
+	case strings.HasPrefix(cs, "utf-16") || strings.HasPrefix(cs, "utf-32") || cs == "utf-7":
+		return false
+	}
+	for _, s := range p.secrets { // other charsets agree with UTF-8 only on ASCII
+		for i := 0; i < len(s); i++ {
+			if s[i] >= utf8.RuneSelf {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// redactRequestBody returns the body to store: the redacted one, or a marker when it cannot
+// be redacted structurally. safe is false when a secret remains or the body cannot be read.
+// A body in which nothing was redacted is returned as sent; decoded reports that the
+// returned one no longer has its Content-Encoding.
+func (p *callProtection) redactRequestBody(body []byte, contentType, encoding string) (out []byte, decoded, safe bool) {
 	if len(body) == 0 {
-		return body
+		return body, false, true
 	}
-	out, ok := RedactBody(body, contentType)
+	plain, ok := decodeBody(body, encoding)
 	if !ok {
-		return []byte(bodyNotStored)
+		return []byte(bodyNotStored), true, len(p.secrets) == 0
 	}
-	out = p.scrubBytes(out)
-	if p.hasShort(string(out)) {
-		return []byte(bodyNotStored)
+	red, ok := RedactBody(plain, contentType)
+	if !ok {
+		return []byte(bodyNotStored), true, true // nothing of it is stored
 	}
-	return out
+	red = p.scrubBytes(red)
+	if p.leaks(string(red)) || !p.readableCharset(contentType) && len(p.secrets) > 0 {
+		return []byte(bodyNotStored), true, false
+	}
+	if !redacted(red) && !p.leaks(string(plain)) {
+		return body, false, true
+	}
+	return red, true, true
+}
+
+// redactResponseBody is redactRequestBody for a response, which is redacted for registered
+// secrets only: it is decoded to look for them, and stored as received when it holds none.
+func (p *callProtection) redactResponseBody(body []byte, contentType, encoding string) (out []byte, decoded, safe bool) {
+	if len(body) == 0 || len(p.secrets) == 0 {
+		return body, false, true
+	}
+	plain, ok := decodeBody(body, encoding)
+	if !ok || !p.readableCharset(contentType) {
+		return []byte(bodyNotStored), true, false
+	}
+	red := p.scrubBytes(plain)
+	if p.leaks(string(red)) {
+		return []byte(bodyNotStored), true, false
+	}
+	if bytes.Equal(red, plain) && !p.leaks(string(body)) { // body: also a gzip name or comment
+		return body, false, true
+	}
+	return red, true, true
+}
+
+// recordedExchange is what the recorder may store of a custom-tool exchange.
+type recordedExchange struct {
+	url               *url.URL
+	reqHead, respHead http.Header
+	reqBody, respBody []byte
+	contentType       string
+}
+
+// redactExchange applies the call's protection to one observed exchange. reqHead is
+// redacted in place; respHead is copied. When any part cannot be redacted safely the
+// whole exchange is cut down to safe metadata.
+func (p *callProtection) redactExchange(u *url.URL, reqHead, respHead http.Header, reqType, reqEncoding string, reqBody, respBody []byte) recordedExchange {
+	respType, respEncoding := respHead.Get("Content-Type"), strings.Join(respHead.Values("Content-Encoding"), ",")
+	e := recordedExchange{reqHead: reqHead, respHead: respHead.Clone(), contentType: respType}
+	if e.respHead == nil {
+		e.respHead = http.Header{}
+	}
+	ru, urlSafe := p.redactURL(u)
+	e.url = ru
+	var reqDecoded, respDecoded, reqSafe, respSafe bool
+	e.reqBody, reqDecoded, reqSafe = p.redactRequestBody(reqBody, reqType, reqEncoding)
+	e.respBody, respDecoded, respSafe = p.redactResponseBody(respBody, respType, respEncoding)
+	if reqDecoded {
+		e.reqHead.Del("Content-Encoding")
+		e.reqHead.Del("Content-Length")
+	}
+	if respDecoded {
+		e.respHead.Del("Content-Encoding")
+		e.respHead.Del("Content-Length")
+	}
+	p.redactHeaders(e.reqHead)
+	p.redactHeaders(e.respHead)
+	if p.leaks(e.contentType) {
+		e.contentType = ""
+	}
+	if urlSafe && reqSafe && respSafe {
+		return e
+	}
+	typeOnly := func(h http.Header) http.Header {
+		out := http.Header{}
+		if v := h.Get("Content-Type"); v != "" && v != RedactedSecret {
+			out.Set("Content-Type", v)
+		}
+		return out
+	}
+	c := *e.url
+	c.RawQuery = ""
+	e.url, e.reqHead, e.respHead = &c, typeOnly(e.reqHead), typeOnly(e.respHead)
+	e.reqBody, e.respBody = nil, nil
+	if len(reqBody) > 0 {
+		e.reqBody = []byte(bodyNotStored)
+	}
+	if len(respBody) > 0 {
+		e.respBody = []byte(bodyNotStored)
+	}
+	return e
+}
+
+// redactionMarkers are the texts redaction puts in place of what it removes.
+var redactionMarkers = []string{RedactedValue, url.QueryEscape(RedactedValue), RedactedSecret, bodyNotStored, RedactedIngest}
+
+// redacted reports whether b holds a redaction marker.
+func redacted(b []byte) bool {
+	for _, m := range redactionMarkers {
+		if bytes.Contains(b, []byte(m)) {
+			return true
+		}
+	}
+	return false
 }
 
 // RedactForm replaces the value of every form field (or query parameter) whose name is a

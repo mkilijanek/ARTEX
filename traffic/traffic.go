@@ -639,15 +639,13 @@ func (t *Traffic) recordMarked(f *mproxy.Flow, observed http.Header, m mark) {
 	// of it is written: the URL, the request line and headers, and the bodies (blob store
 	// and full-text index included). Nothing is decided after this point.
 	ru, reqBody, respBody := f.Request.URL, f.Request.Body, f.Response.Body
-	respHeaderText := headerLines(f.Response.Header)
+	respHeader := f.Response.Header
 	if m.call != "" {
-		p := t.callProtection(m.call)
-		p.redactHeaders(observed)
-		ru = p.redactURL(ru)
-		reqBody = p.redactRequestBody(f.Request.Body, f.Request.Header.Get("Content-Type"))
-		respBody = p.scrubBytes(f.Response.Body)
-		respHeaderText = p.scrub(respHeaderText)
+		x := t.callProtection(m.call).redactExchange(ru, observed, respHeader,
+			f.Request.Header.Get("Content-Type"), strings.Join(f.Request.Header.Values("Content-Encoding"), ","), reqBody, respBody)
+		ru, observed, respHeader, reqBody, respBody, ct = x.url, x.reqHead, x.respHead, x.reqBody, x.respBody, x.contentType
 	}
+	respHeaderText := headerLines(respHeader)
 	url := ru.String()
 	tmpl := db.TemplatePath(ru.EscapedPath())
 	reqHead := sanitizeRequestHead(fmt.Sprintf("%s %s %s\n%s", method, ru.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request, observed)))
