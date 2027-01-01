@@ -186,6 +186,12 @@ cp config.example.json config.json   # fill in the database connection
 > isolation status is `unavailable` and the server warns at every start, every session and in the UI. Use the Docker
 > image to run tools as a separate user ([docs/tool-isolation.md](docs/tool-isolation.md)).
 
+> **LAB mode is not a trust boundary.** In the trusted administrator LAB mode (`ARTEX_INSECURE_ADMIN_LAB=1`) and with
+> `ARTEX_SANDBOX=off`, tools are not isolated from the server's secrets or privileges: tools running in LAB can read
+> the Compose secrets that are present in the environment of PID 1 / `start.sh`, and tools running as root are not
+> contained. LAB is not a protection against tools running as root. See
+> [docs/tool-isolation.md](docs/tool-isolation.md).
+
 ### Option 4: build the single binary from source
 
 ```bash
