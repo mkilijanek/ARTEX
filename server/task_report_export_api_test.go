@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -664,12 +665,30 @@ func TestReportExportWritesOneContentFreeAuditLine(t *testing.T) {
 	if l, code := line("activity=bogus"); code != 400 || !strings.HasSuffix(l, "result=denied") {
 		t.Fatalf("bad parameter line (%d): %q", code, l)
 	}
-	// a request the global middleware lets through (token in a cookie) is refused by the route and audited
-	if l, code := line("", func(r *http.Request) {
-		r.Header.Del("Authorization")
-		r.AddCookie(&http.Cookie{Name: "artex_token", Value: e.token})
-	}); code != 401 || !strings.HasSuffix(l, "result=denied") {
-		t.Fatalf("cookie-only line (%d): %q", code, l)
+	// a request that reaches the route without the header (past the global authentication, with a principal) is
+	// refused by the route and audited
+	buf.Reset()
+	r := adminReq(httptest.NewRequest("GET", exportPath(x.task, "token="+e.token), nil))
+	r.AddCookie(&http.Cookie{Name: "artex_token", Value: e.token})
+	r.RemoteAddr = "192.0.2.7:4242"
+	w := httptest.NewRecorder()
+	e.s.taskReportExport(w, r)
+	if l := auditLines(buf.String()); w.Code != 401 || len(l) != 1 || !strings.HasSuffix(l[0], "result=denied") {
+		t.Fatalf("header-less request at the route (%d): %q", w.Code, buf.String())
+	}
+	// a token only in the cookie (GHSA-722v-v7rm-x93c) or only in the query (#970, not an event stream) is no
+	// credential at all: the global authentication answers, so the route writes no audit line
+	for name, mod := range map[string]func(*http.Request){
+		"cookie": func(r *http.Request) {
+			r.Header.Del("Authorization")
+			r.AddCookie(&http.Cookie{Name: "artex_token", Value: e.token})
+		},
+		"query": func(r *http.Request) { r.Header.Del("Authorization"); r.URL.RawQuery = "token=" + e.token },
+	} {
+		buf.Reset()
+		if w := e.export(x.task, "", mod); w.Code != 401 || len(auditLines(buf.String())) != 0 {
+			t.Fatalf("%s-only request: status %d, audit lines:\n%s", name, w.Code, buf.String())
+		}
 	}
 	reportExportMaxBytes = 2048
 	if l, code := line(""); code != 413 || !strings.HasSuffix(l, "result=limit") {
