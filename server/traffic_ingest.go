@@ -82,6 +82,13 @@ func (s *Server) ingestTraffic(w http.ResponseWriter, r *http.Request) {
 	if scheme, tok, ok := strings.Cut(r.Header.Get("Authorization"), " "); ok && strings.EqualFold(scheme, "Bearer") {
 		secrets = append(secrets, strings.TrimSpace(tok))
 	}
+	// The task's stored credentials are secret values too (#915).
+	stored, err := s.m.storedTaskSecrets(req.TaskID)
+	if err != nil {
+		writeErr(w, 503, "the task's stored credentials cannot be read; nothing was stored")
+		return
+	}
+	secrets = append(secrets, stored...)
 	selfHost, selfPort := requestHostPort(r.Host)
 
 	ingested, failed, rejected := 0, 0, 0

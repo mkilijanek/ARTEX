@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mkilijanek/artex/chatbridge"
 	"github.com/mkilijanek/artex/db"
 )
 
@@ -66,7 +67,7 @@ func RedactExternal(e ExternalExchange, secrets ...string) ExternalExchange {
 		}
 		out := make(map[string]string, len(in))
 		for k, v := range in {
-			if ingestCredentialHeaders[strings.ToLower(strings.TrimSpace(k))] {
+			if ingestCredentialHeaders[strings.ToLower(strings.TrimSpace(k))] || chatbridge.IsSecretName(k) {
 				out[k] = RedactedIngest
 				continue
 			}
@@ -76,6 +77,21 @@ func RedactExternal(e ExternalExchange, secrets ...string) ExternalExchange {
 	}
 	e.URL = scrubWith(e.URL, "ARTEX-REDACTED") // stays a parseable URL
 	e.URL = redactExternalURL(e.URL)
+	// A secret too short to replace in text without destroying it (a stored credential such as
+	// "admin") cannot be scrubbed: a URL query or request body that contains one is not stored.
+	for _, sec := range secrets {
+		if sec == "" || len(sec) >= minScrubLen {
+			continue
+		}
+		if u, err := url.Parse(e.URL); err == nil && strings.Contains(u.RawQuery, sec) {
+			u.RawQuery = ""
+			e.URL = u.String()
+		}
+		if strings.Contains(e.RequestBody, sec) {
+			e.reqLen = len(e.RequestBody)
+			e.RequestBody = bodyNotStored
+		}
+	}
 	e.RequestHeaders = headers(e.RequestHeaders)
 	e.ResponseHeaders = headers(e.ResponseHeaders)
 	e.RequestBody = scrub(e.RequestBody)
@@ -87,7 +103,7 @@ func RedactExternal(e ExternalExchange, secrets ...string) ExternalExchange {
 	// binary, cut by the extension, invalid or ambiguous JSON) is not stored, only its
 	// metadata is. A response body is redacted the same way when it is a form or JSON
 	// document; any other response (HTML, scripts, plain text) is stored as captured.
-	if e.RequestBody != "" {
+	if e.RequestBody != "" && e.RequestBody != bodyNotStored {
 		e.reqLen = len(e.RequestBody)
 		e.RequestBody = redactExternalBody(e.RequestBody, headerValue(e.RequestHeaders, "content-type"), true)
 	}

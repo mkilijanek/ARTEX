@@ -1,6 +1,7 @@
 package server
 
 import (
+	"github.com/mkilijanek/artex/db"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -51,5 +52,51 @@ func TestTrafficIngestRedactsPasswordLikeFieldsBeforeStorage(t *testing.T) {
 	}
 	if !strings.Contains(all, "[body not stored by ARTEX") {
 		t.Errorf("an unredactable body must leave the not-stored marker")
+	}
+}
+
+// The stored credentials of the capture task are secret values too.
+func TestTrafficIngestRedactsTheTasksStoredCredentials(t *testing.T) {
+	s, _ := ingestServer(t)
+	withIngestScope(t, s)
+	if s.m.pg == nil {
+		t.Skip("no database")
+	}
+	task, err := s.m.pg.CreateTask("ingest stored secrets", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.m.pg.DeleteTask(task.ID) })
+	const pw, short = "stored-credential-pw-123", "admin"
+	for _, p := range []string{pw, short} {
+		if _, err := s.m.pg.UpsertTaskCredential(task.ID, db.TaskCredentialInput{Domain: "api.example.com", Username: "u" + p, Password: p, Source: "user"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prev := ingestTaskScope
+	ingestTaskScope = func(_ *Server, id int64) ([]string, []string, error) {
+		if id == task.ID {
+			return []string{"example.com"}, nil, nil
+		}
+		return prev(s, id)
+	}
+	t.Cleanup(func() { ingestTaskScope = prev })
+	token, err := signJWT(s.jwtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex := []map[string]any{
+		exchangeJSON("GET", "https://api.example.com/search?q="+pw, nil, map[string]string{"content-type": "text/html"}, "", "<p>your password is "+pw+"</p>"),
+		exchangeJSON("POST", "https://api.example.com/note?who="+short, map[string]string{"content-type": "application/json"}, nil, `{"text":"`+pw+` and `+short+`"}`, "done"),
+	}
+	c := ingestResult(t, ingestAs(t, s, token, ingestBody(t, task.ID, ex...)))
+	if c.Ingested != 2 {
+		t.Fatalf("counts = %+v", c)
+	}
+	all := storedTraffic(t, s.m.Traffic())
+	for _, secret := range []string{pw, "q=" + short, "who=" + short, `and admin`} {
+		if strings.Contains(all, secret) {
+			t.Errorf("a stored credential was stored: %q", secret)
+		}
 	}
 }

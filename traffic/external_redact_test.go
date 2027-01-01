@@ -130,3 +130,37 @@ func TestRecordExternalStoresNoPasswordLikeField(t *testing.T) {
 		}
 	}
 }
+
+// A header named like a credential is redacted, whatever browser-captured name it has (#915).
+func TestRedactExternalCredentialNamedHeaders(t *testing.T) {
+	got := RedactExternal(ExternalExchange{Method: "GET", URL: "https://a.example/",
+		RequestHeaders: map[string]string{"X-Api-Key": "k-1", "X-CSRF-Token": "c-2", "x-auth-token": "a-3", "Cookie": "s=4", "Accept": "text/html", "X-Requested-With": "XMLHttpRequest"},
+		ResponseHeaders: map[string]string{"Set-Cookie": "s=5", "X-Session-Token": "t-6", "content-type": "text/html", "Server": "nginx"}})
+	for _, h := range []map[string]string{got.RequestHeaders, got.ResponseHeaders} {
+		for name, v := range h {
+			secretNamed := map[string]bool{"X-Api-Key": true, "X-CSRF-Token": true, "x-auth-token": true, "Cookie": true, "Set-Cookie": true, "X-Session-Token": true}[name]
+			if secretNamed && v != RedactedIngest {
+				t.Errorf("%s = %q, want the marker", name, v)
+			}
+			if !secretNamed && v == RedactedIngest {
+				t.Errorf("%s was redacted", name)
+			}
+		}
+	}
+}
+
+// A stored credential shorter than 8 characters cannot be replaced in text without
+// destroying it: a query or request body that contains one is not stored.
+func TestRedactExternalShortSecrets(t *testing.T) {
+	got := RedactExternal(ExternalExchange{Method: "POST", URL: "https://a.example/p?q=admin&z=1",
+		RequestHeaders: map[string]string{"content-type": "application/json"}, RequestBody: `{"note":"the admin account"}`,
+		ResponseBody: "ok"}, "admin")
+	if strings.Contains(got.URL, "admin") || strings.Contains(got.URL, "z=1") || got.RequestBody != bodyNotStored {
+		t.Errorf("short secret stored: url %q body %q", got.URL, got.RequestBody)
+	}
+	ok := RedactExternal(ExternalExchange{Method: "POST", URL: "https://a.example/p?q=1",
+		RequestHeaders: map[string]string{"content-type": "application/json"}, RequestBody: `{"note":"fine"}`}, "admin")
+	if ok.URL != "https://a.example/p?q=1" || ok.RequestBody != `{"note":"fine"}` {
+		t.Errorf("an exchange without the secret changed: %q %q", ok.URL, ok.RequestBody)
+	}
+}
