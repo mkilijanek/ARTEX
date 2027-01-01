@@ -2,6 +2,7 @@
   "note": "Exact differences startup may make to the rows of an older database, per shape (docs/phase-d2-plan.md section 5.4). Kinds: value, deleted, added. Every entry has a cause (file:line) and a class (intended, accepted, defect). A defect entry fails the test until the user decides; an accepted entry is a difference the owner decided to keep and carries a note with the decision. An added entry names the row it adds (pk), or, without pk, a count of rows no pk entry names. An after value of @startup stands for a timestamp not earlier than the start of startup (trigger-maintained updated_at). Timestamps are UTC with microseconds.",
   "shapes": {
     "r0509": [
+      {"kind": "added", "table": "settings", "pk": {"key": "auth.signing_secret_v1"}, "cause": "db/migrate.go:912; db/signing_secret.go:30-42", "class": "intended"},
       {"kind": "deleted", "table": "agent_prompt_vars", "pk": {"id": "9"}, "cause": "db/db.go:280", "class": "intended"},
       {"kind": "deleted", "table": "agent_prompt_vars", "pk": {"id": "10"}, "cause": "db/db.go:280", "class": "intended"},
       {"kind": "deleted", "table": "agent_prompt_vars", "pk": {"id": "11"}, "cause": "db/db.go:280", "class": "intended"},
@@ -61,6 +62,7 @@
       {"kind": "added", "table": "signal_sidecar_status", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:39", "class": "intended"}
     ],
     "r0512": [
+      {"kind": "added", "table": "settings", "pk": {"key": "auth.signing_secret_v1"}, "cause": "db/migrate.go:912; db/signing_secret.go:30-42", "class": "intended"},
       {"kind": "deleted", "table": "agent_prompt_vars", "pk": {"id": "9"}, "cause": "db/db.go:280", "class": "intended"},
       {"kind": "deleted", "table": "agent_prompt_vars", "pk": {"id": "10"}, "cause": "db/db.go:280", "class": "intended"},
       {"kind": "deleted", "table": "agent_prompt_vars", "pk": {"id": "11"}, "cause": "db/db.go:280", "class": "intended"},
@@ -120,6 +122,7 @@
       {"kind": "added", "table": "signal_sidecar_status", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:39", "class": "intended"}
     ],
     "r0513": [
+      {"kind": "added", "table": "settings", "pk": {"key": "auth.signing_secret_v1"}, "cause": "db/migrate.go:912; db/signing_secret.go:30-42", "class": "intended"},
       {"kind": "deleted", "table": "agent_prompt_vars", "pk": {"id": "9"}, "cause": "db/db.go:280", "class": "intended"},
       {"kind": "deleted", "table": "agent_prompt_vars", "pk": {"id": "10"}, "cause": "db/db.go:280", "class": "intended"},
       {"kind": "deleted", "table": "agent_prompt_vars", "pk": {"id": "11"}, "cause": "db/db.go:280", "class": "intended"},
@@ -177,6 +180,7 @@
       {"kind": "added", "table": "signal_sidecar_status", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:39", "class": "intended"}
     ],
     "s2a": [
+      {"kind": "added", "table": "settings", "pk": {"key": "auth.signing_secret_v1"}, "cause": "db/migrate.go:912; db/signing_secret.go:30-42", "class": "intended"},
       {"kind": "deleted", "table": "agent_prompt_vars", "pk": {"id": "9"}, "cause": "db/db.go:280", "class": "intended"},
       {"kind": "deleted", "table": "agent_prompt_vars", "pk": {"id": "10"}, "cause": "db/db.go:280", "class": "intended"},
       {"kind": "deleted", "table": "agent_prompt_vars", "pk": {"id": "11"}, "cause": "db/db.go:280", "class": "intended"},
@@ -230,6 +234,7 @@
       {"kind": "added", "table": "signal_sidecar_status", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:39", "class": "intended"}
     ],
     "s3a": [
+      {"kind": "added", "table": "settings", "pk": {"key": "auth.signing_secret_v1"}, "cause": "db/migrate.go:912; db/signing_secret.go:30-42", "class": "intended"},
       {"kind": "deleted", "table": "agent_prompt_vars", "pk": {"id": "9"}, "cause": "db/db.go:280", "class": "intended"},
       {"kind": "deleted", "table": "agent_prompt_vars", "pk": {"id": "10"}, "cause": "db/db.go:280", "class": "intended"},
       {"kind": "deleted", "table": "agent_prompt_vars", "pk": {"id": "11"}, "cause": "db/db.go:280", "class": "intended"},
@@ -281,6 +286,7 @@
       {"kind": "added", "table": "signal_sidecar_status", "count": 1, "cause": "db/migrations/5004_signal_sidecar.sql:39", "class": "intended"}
     ],
     "legacy": [
+      {"kind": "added", "table": "settings", "pk": {"key": "auth.signing_secret_v1"}, "cause": "db/migrate.go:912; db/signing_secret.go:30-42", "class": "intended"},
       {"kind": "deleted", "table": "agent_prompt_vars", "pk": {"id": "9"}, "cause": "db/db.go:280", "class": "intended"},
       {"kind": "deleted", "table": "agent_prompt_vars", "pk": {"id": "10"}, "cause": "db/db.go:280", "class": "intended"},
       {"kind": "deleted", "table": "agent_prompt_vars", "pk": {"id": "11"}, "cause": "db/db.go:280", "class": "intended"},

@@ -59,6 +59,7 @@ func (s *Server) registerTargetPolicy() {
 		return block, allow, nil
 	}
 	agent.SetTargetPolicy(loader, cp, m != nil && m.GlobalProxy() != "")
+	installRecorderDialCheck(m)
 	// The LLM endpoint guard (GHSA-7w8h, GHSA-39w9, GHSA-pm4x) protects the same control plane
 	// plus the sandbox runner and the egress forwarder. Without captured database endpoints it
 	// stays unregistered and every LLM dial is refused (agent.llmDenylist).
@@ -87,6 +88,17 @@ func (s *Server) registerTargetPolicy() {
 			t.Guard.RecordBlock(tool, reason)
 		}
 	})
+}
+
+// installRecorderDialCheck gives the recorder's direct dials the control-plane
+// denylist just registered, checked at the address it dials (EXTRA
+// recorder-rebind, #842). Until this runs the recorder refuses them
+// (traffic.DenyAllDials, NewManager).
+func installRecorderDialCheck(m *Manager) {
+	agent.ResetRecorderDialCache()
+	if m != nil && m.Traffic() != nil {
+		m.Traffic().SetDialCheck(agent.RecorderDialDenied)
+	}
 }
 
 // llmControlPlaneExtras lists the ARTEX services outside the listen and database addresses that
