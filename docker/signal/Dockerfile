@@ -35,7 +35,7 @@ RUN set -eu; \
     if printf '%s\n' "$dyn" | grep -q NEEDED; then echo "artex-signal has shared library dependencies" >&2; exit 1; fi
 
 # ------------------------------------------------------------- signal-cli ---
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS signal-cli
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS signal-cli
 ARG SIGNAL_CLI_VERSION=0.14.10
 ARG SIGNAL_CLI_SHA256=706a57d9faae7525cf732936efdabf210146e3c83f9e8ae7e4e62f5946121c33
 ARG LIBSIGNAL_JNI_SHA256=dfd7bd7e2658950f74b476547f46a64ebcbbcf024e83e1e0ffa99329bdd818b0
@@ -94,7 +94,7 @@ RUN set -eu; \
 # ------------------------------------------------------------------ dirs ---
 # The two directories the sidecar writes to, owned by its user. The runtime image has
 # no shell, so they are made here; a fresh named volume copies their owner and mode.
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS dirs
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS dirs
 RUN install -d -o 10001 -g 10001 -m 0700 /rootfs/data /rootfs/sock
 
 # ----------------------------------------------------------------- smoke ---

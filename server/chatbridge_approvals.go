@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/mkilijanek/artex/chatbridge"
 	"github.com/mkilijanek/artex/db"
@@ -247,11 +249,17 @@ func (s *Server) offerApprovalTo(ctx context.Context, kind string, info intercep
 // in the chat, only Block.
 const approvalExcerptIncompleteNote = "The excerpt is incomplete (values masked, code dropped or text cut), so Allow is not offered here. Allow in ARTEX, or block here."
 
+// approvalInputNotShownNote is said when the excerpt is off: the push shows no input, so Allow is not offered in the
+// chat, only Block (GHSA-3p4r-g8cg-6r5m).
+const approvalInputNotShownNote = "The tool input is not shown here, so Allow is not offered. Review it and allow in ARTEX, or block here."
+
 // approvalText is the push. Fixed wording; the excerpt is added only for a bridge that turned it on. The code is in
 // the text of a transport without buttons and inside the Allow button of one with buttons. offerAllow is false when
-// the excerpt does not show the whole input: the push then offers Block only.
+// the push does not show the whole input (excerpt off, GHSA-3p4r; excerpt incomplete, GHSA-6rjm): the push then
+// offers Block only and points to the approvals page.
 func (s *Server) approvalText(ctx context.Context, kind string, b *db.ChatBridge, info intercept.PendingInfo, code string, ttl time.Duration) (text string, offerAllow bool) {
-	offerAllow = true
+	// Nobody allows what they have not seen: without the excerpt the input is not shown.
+	offerAllow = b.ApprovalExcerpt
 	var t strings.Builder
 	fmt.Fprintf(&t, "ARTEX approval #%d", info.ID)
 	if info.TaskID != "" {
@@ -277,10 +285,13 @@ func (s *Server) approvalText(ctx context.Context, kind string, b *db.ChatBridge
 		} else {
 			t.WriteString("\nInput: not shown, it cannot be filtered safely. Open ARTEX to see it.")
 		}
-		if !complete {
+		// A bidi override or a zero-width character makes the chat show something else than the tool receives.
+		if !complete || !plainVisible(string(info.Input)) {
 			offerAllow = false
 			t.WriteString("\n" + approvalExcerptIncompleteNote)
 		}
+	} else {
+		t.WriteString("\n" + approvalInputNotShownNote)
 	}
 	if tr, ok := s.chatBridges.transport(kind); ok {
 		_, buttons := tr.(chatbridge.Interactive)
@@ -296,12 +307,40 @@ func (s *Server) approvalText(ctx context.Context, kind string, b *db.ChatBridge
 		}
 	}
 	fmt.Fprintf(&t, "\nExpires in %d min.", max(1, int((ttl+30*time.Second)/time.Minute)))
+	if !offerAllow {
+		if link := s.bridgeApprovalsLink(); link != "" {
+			t.WriteString(" Decide: " + link)
+		}
+	}
 	if info.TaskID != "" {
 		if link := s.bridgeTaskLink(info.TaskID); link != "" {
 			t.WriteString(" Details: " + link)
 		}
 	}
 	return t.String(), offerAllow
+}
+
+// plainVisible reports whether s is valid UTF-8 without control or format characters (bidi overrides, zero-width
+// characters), so what a chat shows is what the tool receives. JSON escapes such as \u202e are visible text.
+func plainVisible(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if (unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t') || unicode.Is(unicode.Cf, r) {
+			return false
+		}
+	}
+	return true
+}
+
+// bridgeApprovalsLink is the approvals page of the web UI, or "" without a public address.
+func (s *Server) bridgeApprovalsLink() string {
+	base := trimTrailingSlash(notifyPublicBaseURL(s.m.PG()))
+	if base == "" {
+		return ""
+	}
+	return base + "/system/intercept/approvals"
 }
 
 // Replies of the decision path. A request the chat was not offered, a request that does not exist and a bridge that is

@@ -253,10 +253,13 @@ the approval list (a per-chat flag, off by default):
 
 ```
 ARTEX approval #<id> (task <n>, <rule or tool name>)
-Allow:  /allow <id> <code>
+The full input is not shown here, so this chat can only block it. Review it and decide in ARTEX.
 Deny:   /deny <id>
-Expires in <m> min. Details: <link-back URL>
+Expires in <m> min. Decide: <approvals page URL> Details: <link-back URL>
 ```
+
+With `approval_excerpt` on and an input that the excerpt shows in full (see below), the push also carries
+`Allow:  /allow <id> <code>` (Signal) or the Allow button (Telegram).
 
 - `code` is 8 characters from a 32-character alphabet without look-alikes, from `crypto/rand` (about 40 bits), one per
   (pending request, chat). Core stores only `HMAC-SHA256(key, id || chat || code)` (the key source is open: an existing Core secret or a new random value stored with the bridge row; not decided, see Not verified); the clear code exists in the
@@ -271,6 +274,13 @@ Expires in <m> min. Details: <link-back URL>
   secrets masked) of at most 200 runes (proposed) may be added, in a clearly delimited line. The excerpt is model-influenced
   text addressed to a human who is about to approve something; it can be written to persuade. That is why the default is
   off and why the approve command never takes its parameters from the excerpt.
+- **Allow only for an input shown in full.** **Revised (owner decision 2026-12-31, GHSA-3p4r-g8cg-6r5m, #842).** The
+  earlier text accepted that the fixed-wording push offers Allow without showing the input. That is withdrawn: a person
+  must not allow a command they have not seen. Allow (the `/allow <id> <code>` line on Signal, the Allow button on
+  Telegram) is offered only when `approval_excerpt` is on and the excerpt is the whole tool input, unchanged by the
+  filter (nothing masked, dropped, cut or folded). Otherwise, which includes the default fixed wording, the push offers
+  Block only and points to the approvals page in ARTEX (with a link when a public base URL is set), where the full input
+  is reviewed and allowed. The code is then in neither the text nor a button, so the chat has no way to allow.
 
 **Decide (chat to Core).** A deterministic command parser in Core, before and outside any model path:
 
