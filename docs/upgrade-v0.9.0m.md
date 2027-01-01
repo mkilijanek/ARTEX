@@ -106,6 +106,15 @@ administrators only.
 - Every refused attempt is audited: `[authz] denied route=... user=... role=...`. A refused batch is one line naming
   the batch route, without object ids.
 - Archive contents, package paths, search strings and credentials are never logged.
+- **Crash recovery is bound to the archive (#941, #942).** After an interrupted archive or restore, start-up recovery
+  no longer trusts the journal files on disk. Traffic hosts are deleted only if both the journal and the archive
+  package's own manifest name them; the package must match its database row (managed path, SHA-256, task, format).
+  Restore recovery moves back only transcripts of the manifest's exploration, and archive-staging recovery only those
+  of the task's own exploration (from its task row). No schema change. **Fails closed:** if a committed archive's
+  package is missing, damaged or does not match the database, or a journal names anything else, nothing is deleted or
+  moved, the stage is left in place, and the server logs it (`[traffic] delete-staging journal refused ...`,
+  `[task-archive] ... left in place`). The traffic stays in the hot store until an operator restores the package from
+  backup or removes the stage by hand; the server still starts.
 - Object-level task and archive ownership is not part of this release (#678, post-0.9.0m).
 
 ### 3. `ARTEX_ALLOW_ANALYSTS_WITHOUT_ISOLATION` is deprecated *(MERGED #674 `d53f63c4`; removal: #689, post-0.9.0m)*

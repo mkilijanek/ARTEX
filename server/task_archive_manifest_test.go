@@ -315,3 +315,82 @@ func fileSHA256(t *testing.T, path string) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
+
+// fakeStageDB answers staging recovery from memory.
+type fakeStageDB struct {
+	archive *pgdb.TaskArchive
+	task    *pgdb.Task
+}
+
+func (d fakeStageDB) GetTask(int64) (*pgdb.Task, error) { return d.task, nil }
+func (d fakeStageDB) GetTaskArchive(int64) (*pgdb.TaskArchive, error) {
+	return d.archive, nil
+}
+
+// plantStaging plants an interrupted archive job: the journal of archive mArchive, with the transcripts already moved
+// into the payload.
+func plantStaging(t *testing.T, f *manifestFixture, transcripts ...string) (root string) {
+	t.Helper()
+	var moves []archiveFileMove
+	var payload []string
+	for _, n := range transcripts {
+		moves = append(moves, archiveFileMove{Source: filepath.Join(f.data, "transcripts", n), Relative: filepath.Join("files", "transcripts", n)})
+		payload = append(payload, filepath.Join("files", "transcripts", n))
+	}
+	return f.plantStage(t, strconv.FormatInt(mArchive, 10), archiveStageJournal{ArchiveID: mArchive, TaskID: strconv.FormatInt(mTask, 10), Moves: moves}, payload...)
+}
+
+// #941: staging recovery (no package yet) moves back only the task's own exploration's transcripts.
+func TestStagingRecoveryMovesBackOnlyTheTasksExploration(t *testing.T) {
+	f := newManifestFixture(t, "a.example")
+	f.archive.State = pgdb.ArchiveQueued
+	f.archive.ArchivedAt = nil
+	db := fakeStageDB{archive: f.archive, task: &pgdb.Task{ID: mTask, ExplorationID: mExp}}
+
+	root := plantStaging(t, f, "exp5-a.jsonl", "exp5-b.jsonl")
+	if err := recoverTaskArchiveStages(f.data, db); err != nil {
+		t.Fatalf("a legitimate staging journal was refused: %v", err)
+	}
+	for _, n := range []string{"exp5-a.jsonl", "exp5-b.jsonl"} {
+		if b, err := os.ReadFile(filepath.Join(f.data, "transcripts", n)); err != nil || string(b) != "planted" {
+			t.Errorf("%s was not moved back: %v", n, err)
+		}
+	}
+	if _, err := os.Lstat(root); !os.IsNotExist(err) {
+		t.Errorf("the recovered staging directory remains: %v", err)
+	}
+}
+
+func TestStagingRecoveryRefusesAnotherExplorationsTranscript(t *testing.T) {
+	f := newManifestFixture(t, "a.example")
+	f.archive.State = pgdb.ArchiveQueued
+	db := fakeStageDB{archive: f.archive, task: &pgdb.Task{ID: mTask, ExplorationID: mExp}}
+	root := plantStaging(t, f, "exp5-a.jsonl", "exp9-live.jsonl")
+	if err := recoverTaskArchiveStages(f.data, db); err == nil {
+		t.Fatal("a journal naming another exploration's transcript was accepted")
+	}
+	for _, n := range []string{"exp5-a.jsonl", "exp9-live.jsonl"} {
+		if _, err := os.Lstat(filepath.Join(f.data, "transcripts", n)); !os.IsNotExist(err) {
+			t.Errorf("%s was moved out of the payload: %v", n, err)
+		}
+		if _, err := os.Lstat(filepath.Join(root, "payload", "files", "transcripts", n)); err != nil {
+			t.Errorf("%s left the stage: %v", n, err)
+		}
+	}
+}
+
+func TestStagingRecoveryFailsClosedWithoutTheTasksExploration(t *testing.T) {
+	for name, task := range map[string]*pgdb.Task{"task hidden": nil, "negative id": {ID: mTask, ExplorationID: -1}} {
+		t.Run(name, func(t *testing.T) {
+			f := newManifestFixture(t, "a.example")
+			f.archive.State = pgdb.ArchiveQueued
+			plantStaging(t, f, "exp5-a.jsonl")
+			if err := recoverTaskArchiveStages(f.data, fakeStageDB{archive: f.archive, task: task}); err == nil {
+				t.Error("recovery went ahead without the task's exploration")
+			}
+			if _, err := os.Lstat(filepath.Join(f.data, "transcripts", "exp5-a.jsonl")); !os.IsNotExist(err) {
+				t.Errorf("a transcript was moved: %v", err)
+			}
+		})
+	}
+}

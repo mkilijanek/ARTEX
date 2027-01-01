@@ -60,9 +60,15 @@ type taskArchiveFileStage struct {
 	journal archiveStageJournal
 	done    bool
 	// explorationID binds the journal's transcripts to the task's exploration when explorationKnown is set (the
-	// archive job); startup recovery does not know it and accepts any exp<id>- transcript name.
+	// archive job and, from the task row, startup recovery); only a stage built by hand without it accepts any exp<id>- name.
 	explorationID    int64
 	explorationKnown bool
+}
+
+// stageRecoveryDB is the part of the database that staging recovery reads.
+type stageRecoveryDB interface {
+	GetTask(id int64) (*pgdb.Task, error)
+	GetTaskArchive(id int64) (*pgdb.TaskArchive, error)
 }
 
 // restoreRecoveryDB is the part of the database that restore recovery reads.
@@ -489,7 +495,7 @@ func recoverTaskArchiveRestoreStages(dataDir string, pg restoreRecoveryDB) error
 // recoverTaskArchiveStages resolves file renames left by an interrupted archive.
 // A committed cold task already has a verified package, so stale staging can be
 // discarded; otherwise files are moved back before the persistent job retries.
-func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
+func recoverTaskArchiveStages(dataDir string, pg stageRecoveryDB) error {
 	parent := filepath.Join(taskArchiveRoot(dataDir), ".staging")
 	entries, err := os.ReadDir(parent)
 	if os.IsNotExist(err) {
@@ -551,9 +557,25 @@ func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
 			}
 			continue
 		}
-		stage := &taskArchiveFileStage{root: root, payload: filepath.Join(root, "payload"), journal: journal}
+		// No package exists yet, so the transcripts are bound to the task's own exploration, read from its row: only
+		// exp<that id>-... is moved back. A task the database does not show, or an invalid id, leaves the stage in
+		// place with nothing moved (fail closed).
+		task, taskErr := pg.GetTask(archive.TaskID)
+		if taskErr != nil {
+			errs = append(errs, taskErr)
+			continue
+		}
+		if task == nil || task.ExplorationID < 0 {
+			errs = append(errs, fmt.Errorf("task archive staging journal %s: task %d has no exploration record to bind its transcripts to; left in place", root, archive.TaskID))
+			log.Printf("[task-archive] staging %s left in place: the task's exploration is unknown", root)
+			continue
+		}
+		stage := &taskArchiveFileStage{root: root, payload: filepath.Join(root, "payload"), journal: journal,
+			explorationID: task.ExplorationID, explorationKnown: true}
 		if err := stage.rollback(); err != nil {
+			log.Printf("[task-archive] staging %s left in place: %v", root, err)
 			errs = append(errs, err)
+			continue
 		}
 		if archive != nil && archive.ArchivePath != "" {
 			_ = os.Remove(archive.ArchivePath)
