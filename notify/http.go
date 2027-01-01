@@ -9,12 +9,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/mkilijanek/artex/ipembed"
 	"github.com/mkilijanek/artex/useragent"
 )
 
@@ -50,24 +52,42 @@ func allowLocalTargets() bool {
 // isBlockedDialIP reports whether the target IP belongs to the ranges "not
 // allowed for delivery by default".
 //
-// Only loopback, link-local (including the cloud metadata 169.254.169.254),
-// unspecified, and multicast are rejected. RFC1918 private networks are **not**
-// rejected: self-hosted Mattermost / SMTP relays on an intranet are very common
-// legitimate uses, and blocking them too would make the feature flat-out
-// unusable in real environments. This trade-off is deliberate — the protection
-// must stop the truly sensitive targets without killing normal deployments along
-// the way.
+// Loopback, link-local (including the cloud metadata 169.254.169.254),
+// unspecified, "this network" 0.0.0.0/8, multicast and the cloud metadata endpoints (ipembed.MetadataPrefixes)
+// are rejected, in every spelling:
+// the address itself and every IPv4 address embedded in it (v4-mapped, NAT64,
+// 6to4, Teredo, ISATAP, IPv4-compatible; see ipembed.Forms), so that an IPv6
+// translation prefix cannot carry a refused IPv4 destination (GHSA-3v2q). RFC1918
+// private networks are **not** rejected: self-hosted Mattermost / SMTP relays on an
+// intranet are very common legitimate uses, and blocking them too would make the
+// feature flat-out unusable in real environments. This trade-off is deliberate —
+// the protection must stop the truly sensitive targets without killing normal
+// deployments along the way.
 func isBlockedDialIP(ip net.IP) bool {
-	if ip == nil {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
 		return true
 	}
-	// IPv4-mapped IPv6 (::ffff:127.0.0.1) must be converted back to IPv4 before
-	// the check, otherwise it bypasses it.
-	if v4 := ip.To4(); v4 != nil {
-		ip = v4
+	for _, a := range ipembed.Forms(addr) {
+		if a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() ||
+			a.IsInterfaceLocalMulticast() || a.IsUnspecified() || a.IsMulticast() ||
+			(a.Is4() && a.As4()[0] == 0) { // 0.0.0.0/8 "this network" (GHSA-663x)
+			return true
+		}
 	}
-	return ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsInterfaceLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+	return isMetadataIP(ip)
+}
+
+// isMetadataIP reports whether ip, or an IPv4 address embedded in it, is a cloud
+// metadata service (ipembed.MetadataPrefixes, the list WebFetch refuses too). An
+// unparsable address counts as one. The escape hatch, which exists for local relays,
+// not for credential services, never opens these.
+func isMetadataIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	return ipembed.IsMetadata(addr)
 }
 
 // blockInternalDial is the Control hook of the http.Transport dialer, checking
@@ -80,9 +100,6 @@ func isBlockedDialIP(ip net.IP) bool {
 // (cross-host redirects are already refused, but a same-host redirect can still
 // point the path elsewhere).
 func blockInternalDial(_, address string, _ syscall.RawConn) error {
-	if allowLocalTargets() {
-		return nil
-	}
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
 		return err
@@ -91,21 +108,35 @@ func blockInternalDial(_, address string, _ syscall.RawConn) error {
 	if ip == nil {
 		return fmt.Errorf("cannot parse target address %q", host)
 	}
+	if isMetadataIP(ip) {
+		return fmt.Errorf("refusing to deliver to cloud metadata address %s", ip)
+	}
+	if allowLocalTargets() {
+		return nil
+	}
 	if isBlockedDialIP(ip) {
-		return fmt.Errorf("refusing to deliver to loopback/link-local address %s (if you really need to deliver to a local service, set %s=1)", ip, AllowLocalTargetsEnv)
+		return fmt.Errorf("refusing to deliver to loopback/link-local/metadata address %s (if you really need to deliver to a local service, set %s=1)", ip, AllowLocalTargetsEnv)
 	}
 	return nil
 }
 
 // notifyTransport adds only a dial guard on top of the default Transport. Clone
-// keeps all of the default tuning (connection pool, HTTP/2, timeouts, proxy,
-// etc.), avoiding changing other behaviors just to add one check.
+// keeps the default tuning (connection pool, HTTP/2, timeouts), avoiding changing
+// other behaviors just to add one check.
+//
+// The environment proxy (HTTP_PROXY / HTTPS_PROXY) is not used: a proxy receives the
+// dial, so blockInternalDial would check the proxy address and never the destination,
+// and a refused destination would be reached through the proxy. Checking the
+// destination before handing it to a proxy is not enough either, because the proxy
+// resolves the name again. Delivery goes direct, like the chat bridge and the Signal
+// clients.
 var notifyTransport = func() *http.Transport {
 	t, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
 		return &http.Transport{}
 	}
 	clone := t.Clone()
+	clone.Proxy = nil
 	clone.DialContext = (&net.Dialer{Timeout: 10 * time.Second, Control: blockInternalDial}).DialContext
 	return clone
 }()
@@ -316,15 +347,9 @@ func redactURLsInText(s string) string {
 // delivery code rather than copy it, so a fix to the guard reaches both
 // directions at once.
 
-// bridgeTransport is notifyTransport without the environment proxy. A proxy
-// would receive the dial, so blockInternalDial would see the proxy address and
-// a loopback or link-local target could still be reached through it. The
-// delivery transport is left as it is; the bridge goes direct.
-var bridgeTransport = func() *http.Transport {
-	clone := notifyTransport.Clone()
-	clone.Proxy = nil
-	return clone
-}()
+// bridgeTransport is the chat bridge's own copy of notifyTransport: the same dial
+// guard and no environment proxy.
+var bridgeTransport = notifyTransport.Clone()
 
 // NewGuardedClient returns a client with the delivery dial guard and redirect
 // policy (no environment proxy) and its own timeout. Long polling needs a

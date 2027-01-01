@@ -161,7 +161,9 @@ function announceAccessFailure(kind: "forbidden_role" | "password_change_require
 
 export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   // The demo dataset (lib/mock) is loaded on demand: a static import would ship it on every route of the real build.
-  if (MOCK) {
+  // The condition reads the build-time variable (always defined in next.config.mjs) rather than the imported MOCK, so
+  // the bundler folds it to a constant and the real build emits no demo chunks at all.
+  if (process.env.NEXT_PUBLIC_MOCK === "1") {
     const { mockHandle } = await import("@/lib/mock/handler");
     return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
   }
@@ -1034,8 +1036,8 @@ export const api = {
   // asmArtifactBlob fetches one stored file (or the baseline.json view) with the Bearer header; the server never
   // serves it as HTML. truncated is the server's flag that the stored file was cut at its size cap.
   asmArtifactBlob: async (runId: number, name: string) => {
-    if (MOCK) {
-      // The demo runs' synthetic files (lib/mock/asm.ts); anything else is not in the demo.
+    if (process.env.NEXT_PUBLIC_MOCK === "1") {
+      // The demo runs' synthetic files (lib/mock/asm.ts); anything else is not in the demo. Read directly, as in http().
       const { mockASMArtifact } = await import("@/lib/mock/asm");
       const text = mockASMArtifact(runId, name);
       if (text === undefined) throw new Error("ASM files are not available in the demo");

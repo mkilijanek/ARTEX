@@ -2,6 +2,8 @@
 # repository settings and follow the groups below; version updates run on a fixed weekly or monthly schedule with a
 # low open-PR limit, minor and patch updates grouped per ecosystem, majors one PR each. Nothing is auto-merged: every
 # PR goes through the normal CI (including security-audit.yml for manifest changes) and owner review.
+# cooldown (GHSA-h7g8-472j-7hxr): a version-update PR proposes a release only once it is 7 days old, so a hijacked
+# or broken release is likelier to be pulled before it reaches a PR. Security updates are not delayed by it.
 version: 2
 updates:
   - package-ecosystem: gomod
@@ -12,6 +14,8 @@ updates:
     open-pull-requests-limit: 3
     commit-message:
       prefix: deps
+    cooldown:
+      default-days: 7
     groups:
       go-minor-patch:
         applies-to: version-updates
@@ -30,6 +34,8 @@ updates:
     open-pull-requests-limit: 3
     commit-message:
       prefix: deps
+    cooldown:
+      default-days: 7
     groups:
       npm-minor-patch:
         applies-to: version-updates
@@ -47,6 +53,8 @@ updates:
     open-pull-requests-limit: 0
     commit-message:
       prefix: deps
+    cooldown:
+      default-days: 7
 
   - package-ecosystem: github-actions
     directory: /
@@ -55,6 +63,8 @@ updates:
     open-pull-requests-limit: 2
     commit-message:
       prefix: ci
+    cooldown:
+      default-days: 7
     groups:
       actions-minor-patch:
         applies-to: version-updates
@@ -70,6 +80,8 @@ updates:
     open-pull-requests-limit: 2
     commit-message:
       prefix: deps
+    cooldown:
+      default-days: 7
     groups:
       docker-minor-patch:
         applies-to: version-updates
