@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 )
@@ -68,5 +69,30 @@ func TestMapLegacyBrowserMCPCopies(t *testing.T) {
 	wg.Wait()
 	if in[0] != "@playwright/mcp" || in[1] != "--headless" {
 		t.Fatalf("input written: %v", in)
+	}
+}
+
+// The result map is sized by what it receives, not by a capacity computed from the input: an empty
+// row, a row with many variables and a row whose keys equal the offline table all come back whole.
+func TestGuardPackageRunnerResultSizeBoundaries(t *testing.T) {
+	args := []string{"-y", "@playwright/mcp"}
+	out, err := guardPackageRunner("npx", args, nil)
+	if err != nil || len(out) != len(npmOfflineEnv) {
+		t.Fatalf("nil env: %v %v", out, err)
+	}
+	big := make(map[string]string, 5000)
+	for i := 0; i < 5000; i++ {
+		big[fmt.Sprintf("VAR_%d", i)] = "v"
+	}
+	out, err = guardPackageRunner("npx", args, big)
+	if err != nil || len(out) != len(big)+len(npmOfflineEnv) {
+		t.Fatalf("big env: len %d err %v", len(out), err)
+	}
+	if len(big) != 5000 {
+		t.Fatal("the input map was written")
+	}
+	out, err = guardPackageRunner("npx", args, map[string]string{"npm_config_offline": "x"})
+	if err == nil {
+		t.Fatalf("npm_config_ override accepted: %v", out)
 	}
 }

@@ -81,7 +81,7 @@ func guardPackageRunner(command string, args []string, env map[string]string) (m
 	if err := checkNPMFlags(kind, args); err != nil {
 		return nil, err
 	}
-	out := make(map[string]string, len(env)+len(npmOfflineEnv))
+	out := make(map[string]string)
 	for k, v := range env {
 		out[k] = v
 	}
