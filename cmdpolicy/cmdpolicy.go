@@ -78,6 +78,7 @@ var (
 // the allocation, and every nesting level checks the clock, so a crafted command
 // costs at most MaxBytes of charged work and about MaxTime, and then fails closed.
 type budget struct {
+	extglob    bool // extended globs may be on somewhere in the command
 	deadline   time.Time
 	bytes      int
 	sinceClock int // bytes charged since the clock was last read
@@ -509,6 +510,10 @@ func newLexer(src string, vars map[string]*varVal, b *budget) *lexer {
 	if b.spend(len(src)*(2*chSize+8)) != nil {
 		return &lexer{vars: vars, b: b}
 	}
+	// extglob: the option may be on, however its name is quoted.
+	if bare := strings.NewReplacer("'", "", `"`, "", `\`, "").Replace(src); strings.Contains(bare, "extglob") || strings.Contains(bare, "shopt") || strings.Contains(bare, "BASHOPTS") {
+		b.extglob = true
+	}
 	return &lexer{src: []rune(src), vars: vars, b: b}
 }
 
@@ -532,6 +537,7 @@ func (l *lexer) endCmd(sep string) {
 			l.checkTaint(c)
 		}
 		l.applyAssignments(c)
+		l.taintFiles(c)
 	}
 	if n := len(l.arrays); n > 0 && sep == ")" && l.arrays[n-1] == l.parens {
 		l.arrays = l.arrays[:n-1] // the array literal ended
@@ -573,10 +579,13 @@ func (l *lexer) parse() ([]simpleCmd, error) {
 		w = nil
 		mk := l.mark
 		l.mark = 0
+		if fileText(cw) {
+			mk |= markFile
+		}
 		if !anyQuoted(cw) && !hasAlts(cw) && plain(cw) == "]]" {
 			l.inTest = false
 		}
-		if mk != 0 && (l.inTest || l.redir) {
+		if mk&^markFile != 0 && (l.inTest || l.redir) {
 			l.refuse("a value that is not known at decode time is used in [[ ]] or as the target of a redirection; write the operand or the file name literally")
 		}
 		if !anyQuoted(cw) && !hasAlts(cw) && plain(cw) == "[[" && l.onlyKeywords() {
@@ -660,6 +669,7 @@ func (l *lexer) parse() ([]simpleCmd, error) {
 			inWord = true
 		case c == '$' && l.peek(1) == '"':
 			l.i += 2
+			l.mark |= markFile // a translation may replace the text
 			seg, err := l.dquote()
 			if err != nil {
 				return l.finish(err)
@@ -712,6 +722,11 @@ func (l *lexer) parse() ([]simpleCmd, error) {
 				}
 				l.addWord(op)
 			}
+			l.i++
+		case c == '(' && inWord && l.b.extglob && !l.inTest && len(w) > 0 && !w[len(w)-1].q && strings.ContainsRune("?*+@!", w[len(w)-1].r):
+			l.refuse("an extended glob pattern takes file names")
+			_ = flush()
+			l.endCmd("(")
 			l.i++
 		case c == '#' && !inWord:
 			for l.i < len(l.src) && l.src[l.i] != '\n' {
@@ -1294,6 +1309,7 @@ func (l *lexer) dollar(quoted bool) (word, error) {
 		if l.isTainted(name) {
 			l.markTaint(quoted)
 		}
+		l.markGlobValue(name, quoted)
 		return oneOf(l.varWords(name, quoted, string(l.src[start:l.i]))), nil
 	case c == '[':
 		end := matchBracket(l.src, l.i+1)
@@ -1812,15 +1828,13 @@ func progName(c simpleCmd) string {
 // applyAssignments records the variable assignments a finished simple command makes.
 func (l *lexer) applyAssignments(c simpleCmd) {
 	words := c.words
-	// then x=1, do read y, { z=$(w): keywords do not make it another command.
-	for len(words) > 0 && !anyQuoted(words[0]) && !hasAlts(words[0]) && !hasDyn(words[0]) {
-		if t := plain(words[0]); keywords[t] {
-			words = words[1:]
-		} else if t == "function" && len(words) > 2 {
-			words = words[2:]
-		} else {
+	// then x=1, do read y, time -p z=$(w): reserved words do not make it another command.
+	for {
+		next, ok, _ := skipKeyword(words, 0)
+		if !ok {
 			break
 		}
+		words = words[min(next, len(words)):]
 	}
 	p := 0
 	for p < len(words) {
@@ -1968,7 +1982,7 @@ func (l *lexer) applyAssignments(c simpleCmd) {
 			var vals []string
 			for _, a := range args[2:] {
 				vals = append(vals, l.wordTexts(a)...)
-				if slices.ContainsFunc(a, func(c ch) bool { return !c.q && (c.r == '*' || c.r == '?') }) {
+				if fileText(a) {
 					vals = append(vals, string(Wild)) // file names
 				}
 			}
@@ -3930,11 +3944,16 @@ func (l *lexer) checkEval(c simpleCmd) {
 			p++
 			continue
 		}
-		if w := c.words[p]; !anyQuoted(w) && !hasAlts(w) && !hasDyn(w) && keywords[plain(w)] {
-			p++ // if, while, then, do, !, {, time ...: the command follows
+		if next, ok, _ := skipKeyword(c.words, p); ok {
+			p = next // if, while, then, do, !, {, time -p ...: the command follows
 			continue
 		}
 		break
+	}
+	p = min(p, len(c.words))
+	// command and builtin run the builtin that follows them; a program runs its own.
+	if cw := commandWord(c.words, p); !cw.external {
+		p = cw.i
 	}
 	prog0 := ""
 	if p < len(c.words) && !hasAlts(c.words[p]) && !hasDyn(c.words[p]) {
@@ -3943,13 +3962,6 @@ func (l *lexer) checkEval(c simpleCmd) {
 	if why := l.specialArith(c.words, p, prog0); why != "" {
 		refuse(why)
 		return
-	}
-	// command and builtin run the builtin that follows them.
-	for p < len(c.words) && (plain(c.words[p]) == "command" || plain(c.words[p]) == "builtin") {
-		p++
-		for p < len(c.words) && strings.HasPrefix(plain(c.words[p]), "-") {
-			p++
-		}
 	}
 	if p >= len(c.words) || hasAlts(c.words[p]) || hasDyn(c.words[p]) {
 		return
@@ -4060,7 +4072,9 @@ func (r *renderer) noteReadline(words []string) {
 		if strings.Contains(t, "histchars") {
 			r.readline = true
 		}
-		if prog == "" && !isAssignWord(w) && !(keywords[t] && !quotedWord(w)) {
+		// time -p set -H, command bind ...
+		prefix := t == "-p" || t == "--" || t == "-pv" || t == "command" || t == "builtin"
+		if prog == "" && !isAssignWord(w) && !prefix && !(keywords[t] && !quotedWord(w)) {
 			prog = t
 			args = words[i+1:]
 		}
@@ -4103,14 +4117,21 @@ func (r *renderer) noteReadline(words []string) {
 // onlyKeywords is true when the command being read so far is empty or only reserved
 // words (if, while, then, do, !, {, time) and assignments, or for: what follows is a command.
 func (l *lexer) onlyKeywords() bool {
-	for _, w := range l.cur.words {
-		if _, _, ok := assignment(w); ok {
+	words := l.cur.words
+	for p := 0; p < len(words); {
+		if _, _, ok := assignment(words[p]); ok {
+			p++
 			continue
 		}
-		if !anyQuoted(w) && !hasAlts(w) && !hasDyn(w) && (keywords[plain(w)] || plain(w) == "for") {
+		if t, lit := literalWord(words[p]); lit && t == "for" {
+			p++
 			continue
 		}
-		return false
+		next, ok, _ := skipKeyword(words, p)
+		if !ok {
+			return false
+		}
+		p = next
 	}
 	return true
 }
@@ -4591,7 +4612,7 @@ func (l *lexer) checkArrayClean(c simpleCmd) {
 	n := len(l.arrays) - 1
 	bad := len(c.marks) > 0
 	for _, w := range c.words {
-		if hasDyn(w) || hasAlts(w) || slices.ContainsFunc(w, func(c ch) bool { return !c.q && (c.r == '*' || c.r == '?') }) {
+		if hasDyn(w) || hasAlts(w) || fileText(w) {
 			bad = true
 			continue
 		}

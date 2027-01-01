@@ -142,3 +142,11 @@ refused-runtime-taint	declare -i n; for n in 1 2 3; do :; done
 refused-runtime-taint	declare -i n; read -r n <<< 5
 refused-runtime-taint	y=HOME; echo ${!y:-none}; echo ${!BASH@}
 refused-runtime-taint	n=3; cat <<E\N${n} ${HOME:-x}\NE
+allow	ls *.txt
+allow	grep -n TODO *.go
+allow	rm -f ./out/*.log
+allow	cat ~/notes.txt
+allow	for f in *.txt; do cat "$f"; done
+allow	mkdir -p out/{scans,loot}
+allow	time -p ls -la
+allow	command -v nmap

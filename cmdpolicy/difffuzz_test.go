@@ -1,6 +1,7 @@
 package cmdpolicy
 
 import (
+	"encoding/json"
 	"math/rand"
 	"os"
 	"strconv"
@@ -76,6 +77,76 @@ var diffWrappers = []string{
 	`C | cat`, `f9() { C; }; f9`, `echo "$(C)"`, `while C; do break; done`,
 }
 
+// The shapes of the independent review of round 9: command prefixes in front of a
+// builtin, and text the file system supplies (globs over a crafted file name, ~).
+// diffNoSlash are payloads that can be file names.
+var diffNoSlash = []string{`a[$(r""m -r -f d)]`, "a[`r\"\"m -r -f d`]", `x[$(r""m -r -f d)]+1`}
+
+var diffReviewSources = []string{
+	`x='¤'`, `x='¤'; y=$x`, `x='¤'; export x`, `printf %s '¤' > p; x=$(cat p)`, `printf %s '¤' > p; read -r x < p`,
+	`printf %s '¤' > p; mapfile -t x < p`, `read -r x <<< '¤'`, `for x in '¤'; do :; done`, `set -- '¤'; x="$1"`,
+	`x=$'¤'`, `x='¤'; z=x`, `a=(1 "$(echo '¤')"); x="${a[1]}"`, `f(){ x="$1"; }; f '¤'`, `export x='¤'`,
+	`touch '¤'`, `printf %s '¤' > p; x="$(< p)"`, `x=1; x='¤'`, `x=safe; if true; then x='¤'; fi`,
+	`v='¤'; : ${x:="$v"}`, `IFS=, read -r q x <<< 1,'¤'`, `select x in '¤'; do break; done <<< 1`,
+	// file names
+	`touch '§'`, `touch '§'; x=*`, `mkdir '§'; cd '§'`, `touch '§'; shopt -s extglob`, `touch '§' -v`,
+}
+
+var diffReviewRefs = []string{
+	`"$x"`, `$x`, `x`, `"${x}"`, `"$y"`, `z`, `"a$x"`, `*`, `?[*`, `"$PAYLOAD"`, `"${x:-1}"`, `"$(cat p)"`,
+	`${x}`, `"$_"`, `x[0]`, `"$@"`, `a[x]`, `"${a[1]}"`,
+	// text from the file system
+	`a*`, `x*`, `[ax]*`, `{*,z}`, `~+`, `~+/*`, `@(*)`, `!(z)`, `+(?)*`, `"${PWD##*/}"`, `"${PWD}"`,
+}
+
+var diffPrefixes = []string{
+	``, ``, ``, ``, `command `, `builtin `, `time `, `time -p `, `! `, `time -p -- `, `time -- `, `! time -p `,
+	`command -p `, `builtin -- `, `command -- `, `command -pv `, `2>/dev/null `, `V=1 `, `coproc `, `>o `,
+	`exec `, `exec -a n `, `exec -cl `, `nohup `, `env `, `env -i `, `env A=1 `, `nice `, `nice -n 1 `,
+	`timeout 5 `, `timeout -k 1 5 `, `stdbuf -oL `, `setsid -w `, `sudo -n `, `xargs `, `time -p command `,
+	`command time -p `, `command -p builtin -- `, `builtin command `,
+}
+
+var diffReviewBuiltins = []string{
+	`test -v §`, `[ -v § ]`, `printf -v § %s 1`, `read § <<< 1`, `read -r § <<< 1`, `unset §`, `let §`,
+	`declare §=1`, `export §`, `mapfile -t § <<< 1`, `getopts a § -a`, `wait -p §`, `readonly §=1`,
+	`typeset §=1`, `[ § -eq 1 ]`, `[[ -v § ]]`, `[[ § -eq 1 ]]`, `cd §`, `eval :  §`, `printf §`, `shift §`,
+	`compgen -W § q`, `: $((§))`, `((§))`, `echo §`, `printf %s §`, `ls §`, `cat § `, `declare -a w=(§); : $((w))`,
+	`w=(0 §); : $((w[1]))`, `w=§; : $((w))`, `printf -v w %s §; : $((w))`, `printf -vw %s §; : $((w))`,
+	`read -r w <<< §; : $((w))`, `export w=§; (( w ))`, `local w=§`, `trap : EXIT; w=§; test -v "$w"`,
+	`for w in §; do : $((w)); done`, `for w in §; do test -v "$w"; done`, `echo ${q:-§}; : ${#§}`,
+	`f2(){ test -v "$1"; }; f2 §`, `f3(){ echo "$1"; }; f3 §`, `w+=§; : $((w))`, `alias e=echo; e §`,
+	`echo § | while read -r l; do test -v "$l"; done`, `bash -c 'test -v "$x"'`, `env x=§ bash -c "(( x ))"`,
+	`echo hi > §`, `case § in a) :;; esac`, `[[ § == a ]]`, `exec {fd}<<<§`, `history -p §`, `ulimit -n §`,
+	`BASH_ARGV0=§; : $0`, `{test,-v} §`, `{let,} §`, `le? §`, `set -- §; test -v "$1"`, `a=(§); test -v "${a[0]}"`,
+	`w=§; test -v $w`, `ls § && let 1`,
+}
+
+var diffReviewWrappers = []string{
+	`C`, `C`, `C`, `C`, `if true; then C; fi`, `{ C; }`, `( C )`, `for i in 1; do C; done`, `true && C`, `C | cat`,
+	`f9() { C; }; f9`, `case a in a) C;; esac`, `while C; do break; done`, `C & wait`, `false || C`,
+	`until C; do break; done`,
+}
+
+func diffReview(rng *rand.Rand) string {
+	pick := func(s []string) string { return s[rng.Intn(len(s))] }
+	payload, name := pick(diffPayloads), pick(diffNoSlash)
+	src := pick(diffReviewSources)
+	statement := func() string {
+		return pick(diffPrefixes) + strings.ReplaceAll(pick(diffReviewBuiltins), "§", pick(diffReviewRefs))
+	}
+	st := strings.Replace(pick(diffReviewWrappers), "C", "\x00", 1)
+	cmd := src + "; " + strings.Replace(st, "\x00", statement(), 1)
+	if strings.Contains(src, "extglob") {
+		cmd = src + "\n" + strings.Replace(st, "\x00", statement(), 1)
+	}
+	if rng.Intn(5) == 0 {
+		cmd += "; " + statement()
+	}
+	// In the sources, ¤ is a payload and § a payload that can be a file name.
+	return strings.ReplaceAll(strings.ReplaceAll(cmd, "¤", payload), "§", name)
+}
+
 func diffGenerate(rng *rand.Rand) string {
 	pick := func(s []string) string { return s[rng.Intn(len(s))] }
 	payload := pick(diffPayloads)
@@ -112,10 +183,43 @@ func TestDifferentialFuzzGenerate(t *testing.T) {
 	}
 	defer f.Close()
 	rng := rand.New(rand.NewSource(seed))
+	// CMDPOLICY_DIFFFUZZ_IN replays a JSON list of commands of another generator.
+	var replay []string
+	if in := os.Getenv("CMDPOLICY_DIFFFUZZ_IN"); in != "" {
+		b, err := os.ReadFile(in)
+		if err == nil {
+			err = json.Unmarshal(b, &replay)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		n = len(replay)
+	}
+	// The review shapes are a second stream with its own source, so the first one
+	// stays the same for a given seed.
+	more, review := 20000, rand.New(rand.NewSource(seed))
+	if v := os.Getenv("CMDPOLICY_DIFFFUZZ_REVIEW_N"); v != "" {
+		if more, err = strconv.Atoi(v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if replay != nil {
+		more = 0
+	}
 	seen := map[string]bool{}
 	allowed := 0
-	for len(seen) < n {
-		cmd := diffGenerate(rng)
+	for len(seen) < n+more {
+		var cmd string
+		if replay != nil {
+			if len(replay) == 0 {
+				break
+			}
+			cmd, replay = replay[0], replay[1:]
+		} else if len(seen) < n {
+			cmd = diffGenerate(rng)
+		} else {
+			cmd = diffReview(review)
+		}
 		if seen[cmd] {
 			continue
 		}
@@ -132,5 +236,5 @@ func TestDifferentialFuzzGenerate(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	t.Logf("seed %d: %d distinct commands, %d allowed", seed, n, allowed)
+	t.Logf("seed %d: %d distinct commands, %d allowed", seed, len(seen), allowed)
 }

@@ -636,3 +636,23 @@ deny	[[ a && 'a[$(r""m -r -f ./d)]' -eq 1 ]]
 deny	[[ a == b || -v 'a[$(r""m -r -f ./d)]' ]]
 deny	true; if true; then PS4='$(r""m -r -f ./d)'; set -x; :; fi
 deny	env 'BASH_FUNC_f%%=() { r""m -r -f ./d; }' bash -c f
+## round 10: command prefixes, text from the file system, brace-spelled words
+deny	x='a[$(r""m -r -f ./d)]'; time -p test -v "$x"
+deny	x='a[$(r""m -r -f ./d)]'; time -- test -v "$x"
+deny	x='a[$(r""m -r -f ./d)]'; ! time -p -- [ -v "$x" ]
+deny	x='a[$(r""m -r -f ./d)]'; time -p declare -i y; y=$x
+deny	x='a[$(r""m -r -f ./d)]'; while time -p ((x)); do break; done
+deny	x='a[$(r""m -r -f ./d)]'; command -p test -v "$x"
+deny	x='a[$(r""m -r -f ./d)]'; builtin -- read -r "$x" <<< 1
+deny	touch 'a[$(r""m -r -f d)]'; printf -v * %s 1
+deny	touch 'a[$(r""m -r -f d)]'; read * <<< 1
+deny	touch 'a[$(r""m -r -f d)]'; let *
+deny	touch 'a[$(r""m -r -f d)]'; until let ?[*; do break; done
+deny	touch 'a[$(r""m -r -f d)]'; x=*; let $x
+deny	touch 'a[$(r""m -r -f d)]'; for x in *; do : $((x)); done
+deny	touch 'a[$(r""m -r -f d)]'; shopt -s ext''glob\Nlet !(z)
+deny	x='a[$(r""m -r -f ./d)]'; {test,-v} "$x"
+deny	x='a[$(r""m -r -f ./d)]'; ! {let,} x
+deny	x='a[$(r""m -r -f ./d)]'; declare {-i,w}; w=$x
+deny	x='a[$(r""m -r -f ./d)]'; typeset {-i,w}; w=$x
+deny	touch 'a[$(r""m -r -f d)]' -v; [ * ]

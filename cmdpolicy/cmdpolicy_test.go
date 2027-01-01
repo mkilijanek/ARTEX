@@ -400,3 +400,15 @@ func TestTaintRefusalSaysHowToFix(t *testing.T) {
 		}
 	}
 }
+
+// The renderer and the taint rules walk the same prefixes: the command behind each
+// one the fuzzer uses is found.
+func TestCommandBehindPrefixes(t *testing.T) {
+	for _, prefix := range diffPrefixes {
+		cmd := prefix + "rm -rf ./d"
+		forms, _ := Forms(cmd)
+		if !slices.ContainsFunc(forms, func(f string) bool { return strings.HasPrefix(f, "rm -rf ./d") }) {
+			t.Errorf("%q: no form starts with the command: %q", cmd, forms)
+		}
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"unicode"
 )
 
 // The taint rule. Bash evaluates data as code in more places than can be listed
@@ -26,6 +27,9 @@ import (
 const (
 	markQuoted uint8 = 1 << iota // a tainted bare expansion inside double quotes
 	markBare                     // a tainted bare expansion outside quotes
+	// markFile: text bash takes from the file system or the environment while it
+	// expands the word: an unquoted glob, a tilde, a translated $"..." string.
+	markFile
 )
 
 type wordMark struct {
@@ -266,6 +270,13 @@ func (l *lexer) markTaint(quoted bool) {
 	}
 }
 
+// markGlobValue marks an unquoted expansion of a value that holds a glob.
+func (l *lexer) markGlobValue(name string, quoted bool) {
+	if v := l.vars[name]; !quoted && v != nil && slices.ContainsFunc(v.vals, func(s string) bool { return strings.ContainsAny(s, "*?[") }) {
+		l.mark |= markFile
+	}
+}
+
 // paramIn returns the parameter at the start of s.
 func paramIn(s string) string {
 	n := 0
@@ -295,6 +306,7 @@ func (l *lexer) taintBraced(inner string, quoted bool) {
 		if l.isParam(p) {
 			l.markTaint(quoted)
 		}
+		l.markGlobValue(p, quoted)
 		return
 	}
 	const why = "an expansion with an operator, !, # or a subscript uses a value that is not known, and bash may evaluate it; use the plain \"$VAR\" without an operator, or a literal value"
@@ -345,6 +357,7 @@ func (l *lexer) taintedOperand(s string) bool {
 func (l *lexer) checkTaint(c simpleCmd) {
 	words := c.words
 	p := 0
+	unknownPrefix := false
 	for p < len(words) {
 		if _, _, ok := assignment(words[p]); ok {
 			p++
@@ -354,29 +367,25 @@ func (l *lexer) checkTaint(c simpleCmd) {
 			p++
 			continue
 		}
-		if w := words[p]; !anyQuoted(w) && !hasAlts(w) && !hasDyn(w) && keywords[plain(w)] {
-			p++
-			continue
-		}
-		break
-	}
-	// The builtin behind command and builtin.
-	j := p
-	prog := ""
-	for j < len(words) {
-		prog = ""
-		if !hasAlts(words[j]) && !hasDyn(words[j]) {
-			prog = plain(words[j])
-		}
-		if prog != "command" && prog != "builtin" {
+		next, ok, bad := skipKeyword(words, p)
+		if !ok {
 			break
 		}
-		j++
-		for j < len(words) && strings.HasPrefix(plain(words[j]), "-") {
-			j++
-		}
+		p, unknownPrefix = next, unknownPrefix || bad
 	}
-	builtin := shellBuiltins[prog]
+	p = min(p, len(words))
+	cw := commandWord(words, p)
+	j, prog := cw.i, ""
+	if j < len(words) && !hasAlts(words[j]) && !hasDyn(words[j]) {
+		prog = plain(words[j])
+	}
+	builtin := !cw.external && shellBuiltins[prog]
+	if j < len(words) && l.braceSpelled(words[j]) {
+		l.refuse("the command word is spelled by a brace expansion, so the command is not known; write it literally")
+	}
+	if unknownPrefix || cw.unknown {
+		l.refuse("a prefix of the command has an option that is not known, so the command it runs is not known")
+	}
 	for _, w := range words {
 		// BASH_FUNC_name%%=() {...} in the environment defines a function in every
 		// bash started with it, and its body is not decoded here.
@@ -393,17 +402,6 @@ func (l *lexer) checkTaint(c simpleCmd) {
 				}
 			}
 		}
-	}
-	l.checkBuiltinWords(prog, words, j)
-	if c.hereMark != 0 && !(prog == "read" && c.hereMark == markQuoted) {
-		l.refuse("a value that is not known is fed to a command as a here-string")
-	}
-	if len(c.marks) == 0 {
-		return
-	}
-	if l.aliases {
-		l.refuse("an alias is defined, so a word that takes a value may run anything")
-		return
 	}
 	// printf: the words after the format are data.
 	format := -1
@@ -425,27 +423,69 @@ func (l *lexer) checkTaint(c simpleCmd) {
 		}
 		format = k
 	}
+	if !cw.external {
+		l.checkBuiltinWords(prog, words, j)
+	}
+	if builtin && prog != "echo" && prog != "for" && prog != "select" {
+		last := len(words)
+		if prog == "printf" && format >= 0 {
+			last = min(last, format+1) // after the format the words are data
+		}
+		for k := j + 1; k < last; k++ {
+			if l.braceSpelled(words[k]) {
+				l.refuse("a brace expansion spells the arguments of " + prog + ", which may evaluate them; write the arguments out")
+				return
+			}
+		}
+	}
+	// A here-string is not split or globbed, and stdin is data for a program.
+	if h := c.hereMark &^ markFile; h != 0 && !(prog == "read" && h == markQuoted) {
+		l.refuse("a value that is not known is fed to a command as a here-string")
+	}
+	if len(c.marks) == 0 {
+		return
+	}
+	if l.aliases {
+		l.refuse("an alias is defined, so a word that takes a value may run anything")
+		return
+	}
 	for _, m := range c.marks {
-		quoted := m.mark == markQuoted
+		mark := m.mark
+		if prog == "case" || prog == "[[" {
+			mark &^= markFile // bash does not glob there
+		}
+		if mark == 0 {
+			continue
+		}
+		// data: the word reaches a program, echo or the like as arguments only.
+		data := mark&markBare == 0
+		quoted := mark == markQuoted
 		ok := false
 		switch {
 		case m.i < p: // NAME=value
 			name, _, is := assignment(words[m.i])
 			ok = is && !shellVariables[strings.TrimSuffix(name, "+")]
+		case cw.external:
+			// Another process runs it: no word is evaluated here, and only the
+			// program's name may not be unknown.
+			ok = m.i > p && data && (m.i != j || mark == markFile)
 		case m.i <= j && !(m.i == j && prog != ""):
 			ok = false // a program name, or an option of command
+			if m.i == j && mark == markFile {
+				ok = true // a glob or tilde in the program word: see render
+			}
 		case !builtin:
-			ok = quoted && m.i > j
+			ok = data && (m.i > j || mark == markFile)
 		case prog == "echo":
-			ok = quoted
+			ok = data
 		case prog == "printf":
-			ok = quoted && m.i > format
+			ok = data && m.i > format
 		case prog == "export":
 			name, _, is := assignment(words[m.i])
 			name = strings.TrimSuffix(name, "+")
 			ok = is && isName(name) && !shellVariables[name]
 		case prog == "for" || prog == "select":
-			ok = quoted && m.i >= j+3 && plain(words[j+2]) == "in"
+			ok = data && m.i >= j+3 && plain(words[j+2]) == "in"
 		}
 		if !ok {
 			why := "a value that is not known at decode time is used where only a double-quoted argument of a command, echo, printf data, export or a plain assignment may take it; quote it as \"$VAR\" and pass it as an argument of a command"
@@ -454,6 +494,8 @@ func (l *lexer) checkTaint(c simpleCmd) {
 				why = "a value that is not known at decode time is assigned to a variable bash itself uses; use a variable name of your own, or a literal value"
 			case m.i <= j:
 				why = "a value that is not known at decode time names the program to run; write the program name literally and pass the value as a quoted argument (\"$VAR\")"
+			case mark&^markQuoted == markFile && builtin:
+				why = "a glob, ~ or $\"...\" is expanded from the file system or environment and given to " + prog + ", which may evaluate it; write the name literally, or pass the pattern to an external command"
 			case prog == "export":
 				why = "export takes a value that is not known at decode time only as NAME=\"$VAR\" with a name bash does not use itself; use a variable name of your own, or a literal value"
 			case builtin:
@@ -465,6 +507,105 @@ func (l *lexer) checkTaint(c simpleCmd) {
 			return
 		}
 	}
+}
+
+// taintFiles marks the variables that were given text of markFile: the decoder holds
+// the word as written, bash something from the file system.
+func (l *lexer) taintFiles(c simpleCmd) {
+	words := c.words
+	loop := ""
+	for i := 0; i+2 < len(words); i++ {
+		if t := plain(words[i]); (t == "for" || t == "select") && plain(words[i+2]) == "in" {
+			loop = plain(words[i+1])
+			break
+		}
+	}
+	for _, m := range c.marks {
+		if m.mark&markFile == 0 {
+			continue
+		}
+		name, val, ok := assignment(words[m.i])
+		if ok && !slices.ContainsFunc(val, func(c ch) bool { return !c.q && c.r == '~' }) {
+			continue // a glob is not expanded in an assignment: see markGlobValue
+		}
+		if !ok {
+			name = loop
+		}
+		if name = strings.TrimSuffix(name, "+"); name != "" {
+			l.assign(name, []string{string(Wild)}, false)
+		}
+	}
+}
+
+// braceSpelled reports whether brace expansion changes the word.
+func (l *lexer) braceSpelled(w word) bool {
+	parts, err := braceExpand(w, 0, l.b)
+	return err != nil || len(parts) != 1 || len(parts[0]) != len(w)
+}
+
+// subscriptAssignLen is the length of name[subscript]= or += at the start of an
+// unquoted word: bash reads it as an assignment and does not glob it.
+func subscriptAssignLen(w word) int {
+	i := 0
+	for i < len(w) && !w[i].q && (w[i].r == '_' || unicode.IsLetter(w[i].r) || (i > 0 && unicode.IsDigit(w[i].r))) {
+		i++
+	}
+	if i == 0 || i >= len(w) || w[i].q || w[i].r != '[' {
+		return 0
+	}
+	for depth := 0; i < len(w); i++ {
+		switch w[i].r {
+		case '[':
+			depth++
+		case ']':
+			depth--
+		}
+		if depth == 0 {
+			break
+		}
+	}
+	i++
+	if i < len(w) && w[i].r == '+' {
+		i++
+	}
+	if i < len(w) && !w[i].q && w[i].r == '=' {
+		return i + 1
+	}
+	return 0
+}
+
+// fileText reports whether bash expands the word w from the file system or the
+// environment: an unquoted *, ? or [...], or a tilde. In name=value only the value
+// counts, and a tilde also follows = and :.
+func fileText(w word) bool {
+	from := 0
+	if name, _, ok := assignment(w); ok {
+		from = len([]rune(name)) + 1
+	} else if n := subscriptAssignLen(w); n > 0 {
+		from = n
+	}
+	open := false
+	for i := from; i < len(w); i++ {
+		c := w[i]
+		if c.q || c.alts != nil {
+			continue
+		}
+		switch c.r {
+		case '*', '?':
+			return true
+		case '[':
+			open = true
+		case ']':
+			if open {
+				return true
+			}
+		case '~':
+			if i == 0 || (from > 0 && (i == from || w[i-1].r == ':')) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // checkBuiltinWords refuses integer attributes, and a literal command substitution
@@ -480,9 +621,12 @@ func (l *lexer) checkBuiltinWords(prog string, words []word, j int) {
 			if hasDyn(w) || hasAlts(w) {
 				continue
 			}
-			if t := plain(w); strings.Contains(t, "$(") || strings.ContainsRune(t, '`') {
-				l.refuse(prog + " is given text that holds a command substitution, which it may run")
-				return
+			parts, _ := braceExpand(w, 0, l.b)
+			for _, part := range parts {
+				if t := plain(part); strings.Contains(t, "$(") || strings.ContainsRune(t, '`') {
+					l.refuse(prog + " is given text that holds a command substitution, which it may run")
+					return
+				}
 			}
 		}
 	}

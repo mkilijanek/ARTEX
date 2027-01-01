@@ -2,7 +2,8 @@
 # Differential fuzz of the command decoder against real bash (../../difffuzz_test.go).
 # Invariant: a command the decoder allowed never runs the substitution in a value.
 # Fixed budget and seed, so a run is reproducible:
-#   run.sh [image...]       (CASES, SEED override the defaults)
+#   run.sh [image...]       (CASES, SEED override the defaults;
+#                           CMDPOLICY_DIFFFUZZ_IN=list.json replays another generator)
 # The images need bash and coreutils; the default is the panel's base image. Commands
 # run only inside the container: no network, non-root, no capabilities, read-only
 # root, a tmpfs /tmp.
