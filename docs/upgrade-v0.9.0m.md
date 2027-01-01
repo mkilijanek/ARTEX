@@ -401,6 +401,61 @@ proxy's handling of target certificates, are unchanged.
   read as `model`; listing, filtering and archive restore use the same expression. The classification is a label
   only and plays no part in authorization. Migration `5026` stays the last migration of this release.
 
+## Security hardening: behaviour changes operators will notice
+
+One bullet per change: what changes, who is affected and what the operator does. *(pending)* marks an item whose PR has
+not merged; as the header says, such an item changes with its PR and does not ship unless it merges before the tag.
+
+- **The runner and egress-proxy images build with the shared embedded-IPv4 parser** *(MERGED #969)*. Both images are
+  built with it, and CI builds both of them on every PR. *Affects:* installations that use the shipped images; there is
+  no new setting. *Do:* upgrade the panel, runner and egress-proxy images together.
+- **Notify (webhook) delivery refuses internal addresses in every form** *(MERGED #893, #932)*. Delivery to private,
+  metadata and IPv4-embedded forms of internal addresses is refused, also when a proxy is configured. *Affects:*
+  notification webhooks that point inside your own network; their notifications are refused. *Do:* point notification
+  webhooks at an address the policy allows before upgrading.
+- **ASM exclusions also match IPv6-embedded IPv4 forms** *(MERGED #956)*. An excluded IPv4 address is excluded also
+  when it is written in an IPv6-embedded form. *Affects:* ASM schedules whose exclusions name IPv4 addresses; an
+  address in an IPv6-embedded form now matches the exclusion. *Do:* nothing.
+- **WebFetch checks task scope before DNS resolution** *(MERGED #944)*. A `WebFetch` in a task run or retest has its
+  scope checked first, so an out-of-scope target is refused without a DNS lookup. *Affects:* task runs and retests
+  under a task scope. *Do:* nothing; if such a call is refused, add the target to the task's scope (breaking change 10).
+- **Custom backups, installer secrets, pinned supply inputs and the spider are hardened** *(MERGED #877, #886,
+  #878)*. Custom backups and installer secrets are hardened, supply inputs are pinned, and the spider is hardened.
+  *Affects:* operators who wrap the shipped backup or install steps in their own scripts. *Do:* check that your custom backup
+  and install steps still work with this release.
+- **Demo and mock data are no longer in production frontend builds** *(MERGED #965)*. *Affects:* no one visibly; this
+  is a build-content change with no user-visible change. *Do:* nothing.
+- **The `artex_token` cookie is no longer an API credential** *(pending #894, #977)*. API clients must send
+  `Authorization: Bearer`; the cookie is no longer accepted, and `?token=` is accepted only on the three event-stream
+  routes. *Affects:* scripts, integrations and proxy setups that call the API with the cookie or with a `?token=`
+  query. *Do:* move those clients to the bearer header, and keep `?token=` only where an event stream still takes it.
+- **Deepseek web search sends the key through the LLM profile's own proxy only** *(pending #888)*. The key leaves only
+  through the profile's own proxy, to its own base URL, and an invalid web-search proxy is refused when the profile is
+  saved. *Affects:* profiles that use deepseek web search, and profiles whose web-search proxy is invalid (they are
+  refused on save). *Do:* set the proxy on the LLM profile itself and correct an invalid web-search proxy there.
+- **Worker egress: never-list, allow-rule width, and global block rules in worker Bash** *(pending #961)*. A never-list
+  (metadata, loopback, link-local, the proxy's own networks) is always denied; a `cidr`/`ip` allow rule wider than
+  IPv4 `/16` or IPv6 `/32` grants nothing; global block rules, including the built-in `.gov`/`.edu` rules, now also
+  apply to worker Bash. *Affects:* worker Bash and everything that depends on the egress proxy. **A new panel with an
+  old egress-proxy image leaves workers without egress until the proxy image is updated.** *Do:* update the panel and
+  the egress-proxy image together, and narrow `cidr`/`ip` allow rules to prefixes the policy still grants.
+- **Browser MCP: npm/npx servers run offline only, the bundled Playwright MCP is the default** *(pending #988)*.
+  npm/npx MCP servers run offline only, the default browser MCP uses the bundled `/usr/bin/playwright-mcp`, and an
+  upgraded install keeps the old row text in the UI while launching the bundled binary. *Affects:* installations with
+  npm/npx MCP servers, and anyone reading the browser MCP row. *Do:* make sure those servers work without network
+  access, and read the row text as stale: the bundled binary is what runs.
+- **The server process is non-dumpable** *(pending #973)*. The server process is non-dumpable and cannot read its own
+  `0400` `/proc/self` files. *Affects:* diagnostics that read the server's own `/proc/self` entries, and anyone relying
+  on a core dump of the server. *Do:* collect that information from outside the process.
+- **Interactive shell input is checked per submitted line** *(pending #976)*. Interactive `shell_send` input is checked
+  per submitted line, and editing or history keys make the next line require approval. *Affects:* interactive shell
+  users and any automation that sends keystrokes. *Do:* expect an approval request after editing keys, and keep
+  automated input to plain submitted lines.
+- **Session tokens must carry the current claims** *(pending #892)*. A token must carry the current claims; a token
+  older than 7 days or issued in the future is rejected, and the legacy subject-only admin token is no longer
+  accepted. *Affects:* every session, and integrations that hold long-lived tokens. *Do:* upgrading from 0.8.5m or
+  older requires one login.
+
 ## Other fixes in scope
 
 - **JSON View on the ASM run page shows the file** *(MERGED #781 `26f248b9`; fixes #773)*. The preview opened
