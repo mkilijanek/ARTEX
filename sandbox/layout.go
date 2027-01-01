@@ -38,6 +38,9 @@ const (
 	CmdAstool  = "__astool"
 	CmdToolenv = "__toolenv"
 	CmdKillall = "__killall"
+	// CmdKilltask ends the processes of one task's tools (#940): `__killtask <gid>` runs as the tool user and signals
+	// only the processes that carry the task's supplementary group.
+	CmdKilltask = "__killtask"
 	// CmdToolfs runs one file tool (Read, Write, Edit, MultiEdit, LS, Glob, Grep) as the tool
 	// user: the server starts it through the drop chain and talks to it over stdin and stdout.
 	CmdToolfs = "__toolfs"
@@ -49,6 +52,10 @@ const (
 	// EnvIsolation is the operator's override. It is read from the environment only; an empty
 	// value means unset.
 	EnvIsolation = "ARTEX_TOOL_ISOLATION"
+
+	// EnvToolTask names the task a tool process belongs to (#940). The server puts it into the environment of a task's
+	// tool shells; the root stage turns it into the task's supplementary group (TaskGID) and never passes it on.
+	EnvToolTask = "ARTEX_TOOL_TASK"
 )
 
 // Layout names the places the package reads and writes. Production uses DefaultLayout; tests
@@ -70,4 +77,12 @@ func DefaultLayout() Layout {
 		Artex: ArtexBin, Setpriv: SetprivBin, ShimDir: ShimDir, PrivateDir: PrivateDir,
 		VarsDir: VarsDir, ServerTmp: ServerTmp, ToolHome: ToolHome, ProcRoot: "/proc",
 	}
+}
+
+// ProcRootOr is the layout's /proc, or def when the layout names none (an isolation that was never activated).
+func (l Layout) ProcRootOr(def string) string {
+	if l.ProcRoot == "" {
+		return def
+	}
+	return l.ProcRoot
 }

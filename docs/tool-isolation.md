@@ -98,6 +98,25 @@ whole `artex` container.
 sessions first), and whenever no agent session holds a tool process (the idle sweep). MCP stdio servers are started
 per run, so the idle sweep does not need them to reconnect.
 
+**Pause and Stop of a task with `ARTEX_SANDBOX=off` (#940).** Every tool shell of a task (planner, workers, main
+agent) starts with one extra supplementary group, gid `1000000000 + <task id>` (`2000000000 + <retest id>` is
+reserved for retests). The root stage adds it through `setpriv --groups`; it owns no file and grants nothing. The
+tool user has no capabilities, so it cannot drop the group, and the group stays with `setsid`, `nohup`, `env -i`,
+double forks and re-parenting. Pause, delete and Stop run `artex __killtask <gid>` through the drop chain: it sends
+SIGTERM to the tool user's processes that carry the group, waits up to 2 seconds, then SIGKILL in rounds. Other tasks'
+processes are not touched. A failure (for example an unreadable `/proc`) or processes left after the last round are
+logged (`[sandbox] off mode: end the tool processes of task ...`) and recorded on the task's activity. With
+`ARTEX_SANDBOX=required` the runner ends the task's worker container instead.
+
+Not marked, and so ended only by the kill points above: MCP stdio servers and custom script tools (their root stage
+starts with the server's environment, not the task's), and a process a task's tool hands work to over IPC (another
+task's or an MCP server's process).
+
+With tool isolation off (`unavailable` or `disabled`; tools then run only in administrator sessions of the LAB mode),
+tools run as the server user and carry no group. Pause and Stop are then **best effort**: they end the server user's
+processes whose environment still holds `ARTEX_TOOL_TASK=<task id>`. A process started with a cleared environment
+(`env -i`), or one whose environment the server cannot read, keeps running; the latter is reported.
+
 **MCP stdio servers** run as uid 30002 in `/home/artex-tool/mcp/<name>`. For a `stdio` row, environment names that
 are not plain variable names, or that start with `LD_`, `GCONV_`, `GLIBC_`, `MALLOC_`, `PYTHON`, `PERL5`, `RUBY` or
 `GIT_`, or that are `NODE_OPTIONS`, `BASH_ENV`, `ENV`, `PATH`, `HOME`, `IFS`, `SHELL` or `TMPDIR`, are refused when
@@ -286,6 +305,7 @@ hold **execution-capable tools**. It is enforced in the server, not in the UI:
 | C10 | tool processes are still running after the kill at start, or a cleanup of tool processes failed | `degraded`; cleared automatically once none are left | the server kills again every few seconds while no session needs tools. If it persists, restart the container |
 | C11 | `fs.protected_hardlinks` or `fs.protected_symlinks` is not `1` on the host, or cannot be read | `degraded` | on the host: `sudo sysctl -w fs.protected_hardlinks=1 fs.protected_symlinks=1`, and persist both in `/etc/sysctl.d/`. Most distributions already set them |
 | C12 | only when `ARTEX_SIGNAL_API` is set. The Signal service socket is absent or not a socket (`not verified: socket absent`); the tool user can connect to it (`tool user can connect to <path>`); the tool user can list the directory that holds it (`tool user can list <dir>, which holds <path>`); or the probe proved nothing (`... could not be verified`; this includes a socket file that refuses the connection because nothing listens on it) | `degraded` | "socket absent" at start: the service had not opened its socket yet; it clears at the next C12 re-run once the socket exists (every 15 seconds for about an hour, see below). Any other C12: follow the incident runbook, [Incident: isolation check C12 appeared](../example-deployment/README.md#incident-isolation-check-c12-appeared). Mount the socket volume only under `/run/artex-private`, as `docker-compose.signal.yml` does |
+| C13 | the per-task groups (gid 1000000000-2999999999) are not mapped in the container's user namespace (rootless engines and `userns-remap` usually map only 0-65535), or `/proc/self/gid_map` cannot be read | `degraded` | run the container without a user namespace remap, as the shipped Compose file does. While C13 fails, a task's tool shell cannot start (setpriv refuses the group); it never starts without the group |
 
 C7-C9 are warnings when their probe ran and connected; the status stays `enforced` and the UI shows the yellow notice.
 When a probe cannot run (`python3`, `timeout` or `bash` missing) or gives no answer, the check degrades: it proved
@@ -490,8 +510,8 @@ whatever the isolation status, every call is audited, and no agent tool calls it
 - **One tool user for all tasks.** Tools of different tasks and chats run as the same uid. While one session is
   running, a tool can read the workspaces of other tasks and the command lines and environment of other tool
   processes, including values the operator gave to MCP servers and custom tools. A process left running in the
-  background keeps running until the next point where all tool processes are ended (no session holding tool
-  processes, a graceful stop, or a start).
+  background keeps running until its task is paused or stopped (it carries the task's group, #940) or until the
+  next point where all tool processes are ended (no session holding tool processes, a graceful stop, or a start).
 - **Values you give tools are readable by tools.** MCP environment values and custom tool parameters are meant for
   tools and are not hidden from them.
 - **No raw sockets in this release.** `nmap -sS`, `-sU`, `-O` and packet capture need capabilities that tools do not

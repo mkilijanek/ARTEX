@@ -598,7 +598,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		WebSearchProxy:        w.webSearch.Proxy,
 		// Bash subcommands' HTTP goes through the recording proxy + trusts its CA by
 		// default (tools need no -x/-k).
-		BashEnv:    toolEnv(w.proxyAddr, w.proxyCACert),
+		BashEnv:    taskToolEnv(ctx, toolEnv(w.proxyAddr, w.proxyCACert)),
 		WorkingDir: runDir,
 		MaxTurns:   w.maxTurns, // 0 = unlimited (configurable in agent management)
 		// Wall-clock budget, judged at turn boundaries without interrupting mid-flight;

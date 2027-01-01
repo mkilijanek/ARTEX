@@ -193,6 +193,10 @@ func (e *Engine) SetSandbox(client SandboxClient, mode, dataDir string) {
 }
 
 func (e *Engine) killSandboxTask(taskID string) {
+	if e.sandboxMode == sandbox.ModeOff {
+		e.killOffModeTask(taskID) // #940: no runner sandbox to kill; end the task's escaped tool processes
+		return
+	}
 	if e.sandboxClient == nil || e.sandboxMode != sandbox.ModeRequired {
 		return
 	}

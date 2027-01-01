@@ -62,6 +62,8 @@ type StageArgs struct {
 	VarsFD  int
 	Program string
 	Args    []string
+	// TaskGID is the task's supplementary group (#940), from EnvToolTask in the root stage's environment; 0 = none.
+	TaskGID uint32
 }
 
 // ParseStageArgs reads the flags before the first `--`; everything after it is the program and
@@ -125,13 +127,18 @@ func ParseStageArgs(args []string, root bool) (StageArgs, error) {
 }
 
 // SetprivArgv is the command line of the privilege change. The ids are numeric, so root does
-// no name lookup. The calls and what each gives: setgroups([]) drops the supplementary groups;
+// no name lookup. The calls and what each gives: setgroups([]) drops the supplementary groups, or
+// setgroups([task group]) when the program belongs to a task (#940), a mark the tool user cannot drop;
 // the id changes give real, effective and saved ids of the tool user (which also clears the
 // permitted, effective and ambient sets); the inheritable, ambient and bounding sets are
 // emptied; no_new_privs makes set-id binaries and file capabilities inert.
 func SetprivArgv(l Layout, a StageArgs) []string {
+	groups := "--clear-groups"
+	if a.TaskGID != 0 {
+		groups = "--groups=" + strconv.FormatUint(uint64(a.TaskGID), 10)
+	}
 	argv := []string{l.Setpriv,
-		fmt.Sprintf("--reuid=%d", ToolUID), fmt.Sprintf("--regid=%d", ToolGID), "--clear-groups",
+		fmt.Sprintf("--reuid=%d", ToolUID), fmt.Sprintf("--regid=%d", ToolGID), groups,
 		"--inh-caps=-all", "--ambient-caps=-all", "--bounding-set=-all", "--no-new-privs",
 		l.Artex, CmdToolenv}
 	if a.CD != "" {
@@ -173,6 +180,13 @@ func PlanAstool(l Layout, args, environ []string) (*ExecPlan, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The task mark is read here, before the allow-list drops the variable: a malformed one refuses the start rather
+	// than run the program without its task's group.
+	if key, ok, err := taskKeyOf(environ); err != nil {
+		return nil, &StageError{Code: ExitUsage, Msg: "task key refused", Err: err}
+	} else if ok {
+		a.TaskGID, _ = TaskGID(key)
+	}
 	plan := &ExecPlan{Path: l.Setpriv, Argv: SetprivArgv(l, a), Env: ToolEnv(environ), layout: l, args: a}
 	if a.Vars != "" {
 		f, err := OpenVarsFile(l.VarsDir, a.Vars, 0)
@@ -185,13 +199,20 @@ func PlanAstool(l Layout, args, environ []string) (*ExecPlan, error) {
 }
 
 // LimitProcesses reports whether the root stage sets the tool user's process limit
-// (ToolMaxProcesses) before the exec. Every plan does but the kill helper's, the exact command
-// line `__astool -- <artex> __killall` the server uses: with the tool user at its limit, the exec
-// that follows the change of user fails, and the helper must still start to end those processes.
+// (ToolMaxProcesses) before the exec. Every plan does but the kill helpers', the exact command
+// lines `__astool -- <artex> __killall` and `__astool -- <artex> __killtask <gid>` the server uses
+// (without a task mark): with the tool user at its limit, the exec that follows the change of user
+// fails, and the helper must still start to end those processes.
 func (p *ExecPlan) LimitProcesses() bool {
 	a := p.args
-	killall := a.CD == "" && a.Vars == "" && a.Program == p.layout.Artex && len(a.Args) == 1 && a.Args[0] == CmdKillall
-	return !killall
+	helper := a.CD == "" && a.Vars == "" && a.TaskGID == 0 && a.Program == p.layout.Artex
+	killall := helper && len(a.Args) == 1 && a.Args[0] == CmdKillall
+	killtask := helper && len(a.Args) == 2 && a.Args[0] == CmdKilltask
+	if killtask {
+		_, err := ParseTaskGIDArg(a.Args[1:])
+		killtask = err == nil
+	}
+	return !killall && !killtask
 }
 
 // PlanToolenv is the second stage, running as the tool user. open returns the reader for the
@@ -257,9 +278,4 @@ func executable(p string) bool {
 
 // CheckKillallIdentity refuses to run `__killall` as anyone but the tool user: signalling every
 // process (kill -1) as root would end everything in the container.
-func CheckKillallIdentity(uid, euid int) error {
-	if uid != ToolUID || euid != ToolUID {
-		return fmt.Errorf("__killall runs as uid %d only (uid %d, effective %d)", ToolUID, uid, euid)
-	}
-	return nil
-}
+func CheckKillallIdentity(uid, euid int) error { return CheckToolIdentity(CmdKillall, uid, euid) }

@@ -77,6 +77,19 @@ Constraints:
 - Operators with their own Compose files must carry over the socket layout, `init: true`, `pids_limit: 8192` and Docker's default capabilities.
 - Binary installs report `unavailable` and keep running tools with the server's access.
 
+## Addendum: per-task group for Pause and Stop (#940)
+
+With `ARTEX_SANDBOX=off`, Pause and Stop used to cancel only the run: a process a task's tool left in the
+background (setsid, nohup, double fork) kept running, and the idle sweep does not run while any other session holds
+a lease. Process groups cannot tell tasks apart (a process leaves its group with `setsid`, and all tasks share uid
+30002), so the root stage now adds one supplementary group per task (`1000000000 + task id`) through `setpriv
+--groups`, from `ARTEX_TOOL_TASK` in the tool shell's environment (set by the server, dropped by the allow-list). The
+tool user cannot drop it (no `CAP_SETGID`, `no_new_privs`). `__killtask <gid>` runs as the tool user, ends only the
+processes with that group (SIGTERM, 2 s grace, SIGKILL rounds; pidfd-pinned signals; fail closed on `/proc` errors) and
+is exempt from the process limit, like `__killall`. No privilege is added to tools. Without the drop chain the kill is
+best effort (environment mark), see [../tool-isolation.md](../tool-isolation.md). A user namespace that does not map
+the groups fails check C13.
+
 ## Rollback
 
 Going back to 0.5.17m (with `ARTEX_SCHEMA_ALLOW_NEWER=5003`, because of migration `5003`) runs agent tools as root in
