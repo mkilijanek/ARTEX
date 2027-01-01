@@ -94,6 +94,15 @@ var dosShapes = []dosShape{
 	{"nested $(", func(n int) string { return strings.Repeat("$(", n) + "a" + strings.Repeat(")", n) }, []int{30, 100, 3000, 10000, 60000}, []int{3, 8}},
 	{"nested ${", func(n int) string { return strings.Repeat("${x:-", n) + "a" + strings.Repeat("}", n) }, []int{30, 100, 3000, 6000, 40000}, []int{3, 8}},
 	{"nested quoted $(", func(n int) string { return strings.Repeat("\"$(", n) + strings.Repeat(")\"", n) }, []int{30, 100, 2000, 6000, 30000}, []int{3, 8}},
+	{"many variables", func(n int) string {
+		var b strings.Builder
+		for i := 0; i < n; i++ {
+			fmt.Fprintf(&b, "v%d=1;", i)
+		}
+		return b.String() + "rm -r -f $v1"
+	}, []int{300, 3000}, []int{10, 200}},
+	{"many expansions", func(n int) string { return "rm -r -f " + strings.Repeat("$a ", n) }, []int{5000, 10000}, []int{10, 1000}},
+	{"many expansions in quotes", func(n int) string { return "a=b; rm -r -f \"" + strings.Repeat("$a", n) + "\"" }, []int{5000, 10000}, []int{10}},
 	{"nested $( after a comment quote", func(n int) string {
 		return "# '\n" + strings.Repeat("$(", n) + "a" + strings.Repeat(")", n) + "\n'"
 	}, []int{100, 3000}, nil},
