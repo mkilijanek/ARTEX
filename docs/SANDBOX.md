@@ -354,6 +354,34 @@ scope entries or allow rules. Porting the approval record is a follow-up.
   file`) or an action spelled as an option (`find / -delete`) pass unless a rule names them. The boundary is the
   task sandbox (`ARTEX_SANDBOX=required`: the worker container), its egress proxy and the task scope.
 
+  *Contract of the decoder (proposed wording, awaiting the owner, #887).* A command that spells a ruled program or
+  pattern literally, or through the decode classes the decoder lists (quoting and escapes, brace expansion, values
+  assigned or derivable in the command, command substitutions including those inside arithmetic and `${...}`
+  operands, here-documents and here-strings, `bash -c`/`eval`/`find -exec`/`xargs`, the wrappers and remote or
+  container runners it knows, and what a `shell_send` call types into a line editor), is matched. Anything the
+  decoder cannot fully resolve is refused with the rule's own action. The decode cost is strictly bounded (input
+  of at most 32 KiB, 32 MiB of charged work, about 500 ms, nesting and value-length caps); a command that reaches a
+  bound is refused, never truncated. Everything else is outside the contract and is covered by the sandbox, the
+  egress proxy and the task scope.
+
+  *Not covered (unresolved, awaiting the owner).* These run a command that the decoder does not read. They are
+  listed so that nobody mistakes them for covered; none of them is accepted as residual risk by this change, and
+  the owner decides whether to close them (a wider wrapper table, a re-decode of every argument that contains
+  blanks, or a deny by default) or to accept them:
+  - programs that run a command given in an option or an argument of their own: `git -c alias.x='!cmd' x`, `git
+    rebase --exec`, `git bisect run`, `git filter-branch --tree-filter`, `ssh -o ProxyCommand=...`, `rsync -e`,
+    `gdb -batch -ex 'shell cmd'`, `tmux new|run-shell|send-keys`, `screen -dm`, `systemd-run`, `at`, `crontab -`,
+    `bwrap`, `numactl`, `cpulimit`, `valgrind`, `perf`, `faketime`, `fd -x`;
+  - text that runs later or elsewhere: `trap '...' EXIT`, `PS4`, `PS0`, `PS1`, `PROMPT_COMMAND`, `BASH_ENV`, `bind -x`;
+  - an alias defined on an earlier line of a command (`shopt -s expand_aliases`, newline, `alias x=rm`, newline, `x
+    ...`); the one-line form is decoded;
+  - a command split over several `shell_send` calls (a line typed in pieces, edited by a later call, or recalled
+    by a later `up`/`enter`): the per-call decoder sees one call at a time (the guard's line tracking, #975, is the
+    separate change);
+  - text a program reads at run time: interpreters, script files written and then run, config files, and commands
+    that content-only rules (SQL, Redis, MongoDB, HTTP DELETE in Python) would match when the text is built at run
+    time in the default incomplete-argument mode (`psql -c "$Q"`); the stricter mode refuses them.
+
 - **One installation with a task sandbox per Docker daemon** (owner decision Q-B6b, #393). The runner adopts every
   container labelled `artex.managed_by=artex-runner` on its daemon at start, and task container names
   (`artex-worker-<id>`, `artex-egress-<id>`) are unique only per daemon. Two installations on one daemon interfere with

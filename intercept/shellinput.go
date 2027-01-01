@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/mkilijanek/artex/cmdpolicy"
@@ -61,6 +60,21 @@ func shellInput(toolName string, input []byte) (text string, ok bool, err error)
 		}
 		return a.Command, true, nil
 	}
+	t, ok := ShellSendTerminal(input)
+	if !ok {
+		return "", false, nil
+	}
+	text, terr := t.Command()
+	if terr != nil {
+		return text, true, terr
+	}
+	return text, true, nil
+}
+
+// ShellSendTerminal reads a shell_send input the way the executor does (encoding/json
+// into a struct); ok is false when the executor cannot read it or refuses a key, and
+// so types nothing. It is the one place the guard and the rules read that input.
+func ShellSendTerminal(input []byte) (t cmdpolicy.Terminal, ok bool) {
 	var a struct {
 		Text   string   `json:"text"`
 		Submit bool     `json:"submit"`
@@ -69,87 +83,23 @@ func shellInput(toolName string, input []byte) (text string, ok bool, err error)
 		Paste  string   `json:"paste"`
 	}
 	if json.Unmarshal(input, &a) != nil {
-		return "", false, nil
+		return t, false
 	}
-	return terminalText(a.Text, a.Submit, a.Keys, a.Hex, a.Paste)
+	t = cmdpolicy.Terminal{Text: a.Text, Submit: a.Submit, Keys: a.Keys, Hex: a.Hex, Paste: a.Paste}
+	if _, _, known := t.Payload(); !known {
+		return t, false
+	}
+	return t, true
 }
 
-// terminalText rebuilds the line(s) a shell_send writes to the terminal: text,
-// then Enter if submit, then keys, then the hex bytes, then the bracketed paste.
-// Carriage returns become line ends. Keys and bytes that edit the line or trigger
-// completion (Tab, Backspace, Ctrl-U, arrows, ...) make the resulting command
-// unknowable from the input, so they are an error when there is text to run; on
-// their own (Ctrl-C to interrupt, Enter) they run nothing new.
-func terminalText(text string, submit bool, keys, hex []string, paste string) (string, bool, error) {
-	var typed bytes.Buffer // text the line editor sees, keystroke by keystroke
-	typed.WriteString(text)
-	if submit {
-		typed.WriteByte('\r')
+// InputAmbiguity returns why a shell tool's input is refused before it is matched,
+// stored or run ("" when it is unambiguous): a shell field spelled with another letter
+// case than the executor's tag, or given twice.
+func InputAmbiguity(toolName string, input []byte) string {
+	if _, _, err := shellInput(toolName, input); err != nil && !errors.Is(err, cmdpolicy.ErrTerminalInput) {
+		return err.Error()
 	}
-	for _, k := range keys {
-		b, known := terminalKey(k)
-		if !known {
-			return "", false, nil // the executor refuses unknown keys and sends nothing
-		}
-		typed.WriteString(b)
-	}
-	for _, h := range hex {
-		h = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(h)), "0x")
-		if v, err := strconv.ParseUint(h, 16, 8); err == nil {
-			typed.WriteByte(byte(v))
-		}
-	}
-	editing := false
-	printable := false
-	for _, c := range typed.Bytes() {
-		switch {
-		case c == '\r' || c == '\n':
-		case c < 0x20 || c == 0x7f:
-			editing = true
-		case c != ' ':
-			printable = true
-		}
-	}
-	if paste != "" {
-		printable = printable || strings.TrimSpace(paste) != ""
-	}
-	if editing && printable {
-		return "", true, errors.New("terminal input mixes command text with line-editing keys")
-	}
-	out := strings.ReplaceAll(typed.String(), "\r", "\n")
-	if paste != "" {
-		// A bracketed paste is inserted literally into the line being edited.
-		out += strings.ReplaceAll(paste, "\r", "\n")
-	}
-	return out, true, nil
-}
-
-// terminalKey mirrors the executor's key names (Norma keyToBytes).
-func terminalKey(k string) (string, bool) {
-	k = strings.ToLower(strings.TrimSpace(k))
-	switch k {
-	case "enter", "return":
-		return "\r", true
-	case "tab":
-		return "\t", true
-	case "space":
-		return " ", true
-	case "esc", "escape", "up", "down", "right", "left", "home", "end", "pageup", "pagedown", "delete", "insert":
-		return "\x1b", true
-	case "backspace":
-		return "\x7f", true
-	}
-	if strings.HasPrefix(k, "ctrl+") && len(k) == 6 {
-		switch c := k[5]; {
-		case c >= 'a' && c <= 'z':
-			return string([]byte{c & 0x1f}), true
-		case c == '[':
-			return "\x1b", true
-		case c == '\\':
-			return "\x1c", true
-		}
-	}
-	return "", false
+	return ""
 }
 
 // objectKeys returns the top-level keys of a JSON object in order, duplicates
@@ -187,7 +137,14 @@ func trunc(s string, n int) string {
 // decodeShell extracts the text a shell tool call runs (see shellInput) and decodes
 // it. Other tools, and inputs their executor cannot read, yield no forms and no
 // error: they are matched on the raw input only.
-func decodeShell(toolName string, input []byte) *shellForms {
+func decodeShell(toolName string, input []byte) (f *shellForms) {
+	// A panic while reading or decoding the input is a refusal, never an allow and
+	// never a crash of the tool loop that runs this hook.
+	defer func() {
+		if p := recover(); p != nil {
+			f = &shellForms{err: fmt.Errorf("%w: internal decoder error: %v", cmdpolicy.ErrIncomplete, p)}
+		}
+	}()
 	cmd, ok, err := shellInput(toolName, input)
 	if err != nil {
 		return &shellForms{err: fmt.Errorf("%w: %v", cmdpolicy.ErrIncomplete, err)}

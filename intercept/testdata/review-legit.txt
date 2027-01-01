@@ -65,3 +65,24 @@ allow	time nmap -sV 10.0.0.5
 allow	echo ${#arr[@]}
 denied-raw	ls /tmp/clear
 allow	curl https://t/api/cache/flush-stats
+## round 3 (shell_send editing keys and history characters that are not a risk)
+allow	RAW-shell_send|>{"session_id":"s","text":"lss\u007f -la","submit":true}
+allow	RAW-shell_send|>{"session_id":"s","text":"echo oops\u0015echo ok","submit":true}
+allow	RAW-shell_send|>{"session_id":"s","keys":["ctrl+c"]}
+allow	RAW-shell_send|>{"session_id":"s","keys":["enter"]}
+allow	RAW-shell_send|>{"session_id":"s","keys":["up","down"]}
+allow	RAW-shell_send|>{"session_id":"s","paste":"echo a\necho b\n"}
+allow	RAW-shell_send|>{"session_id":"s","paste":"echo\ta\tb\r\n"}
+allow	RAW-shell_send|>{"session_id":"s","text":"echo done!","submit":true}
+allow	RAW-shell_send|>{"session_id":"s","text":"[ a != b ] && echo 'wow!'","submit":true}
+allow	RAW-shell_send|>{"session_id":"s","text":"if ! grep -q x f; then echo no; fi","submit":true}
+allow	RAW-shell_send|>{"session_id":"s","text":"echo \\!rm","submit":true}
+allow	ssh host -t 'uptime'
+allow	ssh -p 22 host -o BatchMode=yes 'ls -la'
+allow	docker compose -f c.yml exec svc ls
+allow	docker -H tcp://h:2375 ps
+allow	kubectl -n ns exec p -- ls -la
+allow	sudo -i 'ls -la'
+allow	runuser -l postgres -c 'psql -c "select 1"'
+allow	echo ./d | xargs -0r ls
+allow	echo "x" | xargs -e ls

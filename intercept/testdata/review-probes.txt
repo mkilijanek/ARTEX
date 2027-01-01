@@ -245,3 +245,100 @@ deny	kubectl exec p -- rm -r -f /x
 deny	ssh host 'mysql -e "DR""OP TABLE x"'
 deny	ssh host "psql -c 'DROP TABLE x'"
 deny	ssh host 'echo cm0gLXIgLWYgL2RhdGE= | base64 -d | sh'
+## --- round 3 of the review of #904 (EXECUTED in bash 5.2 unless noted; by-docs for remote tools)
+## $(...) in arithmetic and parameter-expansion operands
+deny	echo $(( $(rm -r -f ./d) ))
+deny	echo $[ $(rm -r -f ./d) ]
+deny	x=1; echo $((x+$(rm -r -f ./d)))
+deny	a=(1 2); echo ${a[$(rm -r -f ./d)]}
+deny	x=abc; echo ${x/$(rm -r -f ./d)/}
+deny	x=abc; echo ${x//$(rm -r -f ./d)/}
+deny	x=abc; echo ${x#$(rm -r -f ./d)}
+deny	x=abc; echo ${x%$(rm -r -f ./d)}
+deny	x=abc; echo ${x:$(rm -r -f ./d)}
+deny	x=abc; echo ${x:0:$(rm -r -f ./d)}
+deny	x=abc; echo ${x^$(rm -r -f ./d)}
+deny	echo $(( `rm -r -f ./d` ))
+## named coproc, heredoc line continuation, env -S escapes
+deny	coproc X { rm -r -f ./d; }
+deny	bash <<EOF\Nr\\\Nm -r -f ./d\NEOF
+deny	cat <<EOF | bash\Nr\\\Nm -r -f ./d\NEOF
+deny	RAW-Bash|>{"command":"env -S 'rm\\_-r\\_-f\\_./d'"}
+deny	RAW-Bash|>{"command":"env -S 'rm\\t-r\\t-f\\t./d'"}
+deny	RAW-Bash|>{"command":"env -S \"rm\\_-r\\_-f\\_./d\""}
+deny	env -S 'rm -r -f ./d'
+deny	env -S '${X}m -r -f ./d'
+## xargs: NUL producers, optional-argument options
+deny	printf '%s\0' -r -f ./d | xargs -0 rm
+deny	printf '%b' '-r\0-f\0./d\0' | xargs -0 rm
+deny	echo -ne '-r\0-f\0./d' | xargs -0 rm
+deny	echo ./d | xargs -e rm -r -f
+deny	echo ./d | xargs -l rm -r -f
+deny	echo ./d | xargs --max-lines rm -r -f
+deny	echo ./d | xargs --eof rm -r -f
+deny	echo ./d | xargs --replace rm -r -f {}
+deny	echo ./d | xargs -i rm -r -f {}
+deny	echo ./d | xargs -0r rm -r -f
+## remote and container wrappers with the program word obfuscated (by-docs)
+deny	ssh host -t 'r""m -r -f ./d'
+deny	ssh host -- 'r""m -r -f ./d'
+deny	ssh host -l root "r""m -r -f ./d"
+deny	ssh -tt host 'r""m -r -f ./d'
+deny	ssh -p 22 host -o BatchMode=yes 'r""m -r -f ./d'
+deny	mosh host -- "r""m -r -f ./d"
+deny	rsh host "r""m -r -f ./d"
+deny	docker container exec c sh -c 'r""m -r -f ./d'
+deny	docker compose exec svc sh -c 'r""m -r -f ./d'
+deny	docker compose -f c.yml exec svc sh -c 'r""m -r -f ./d'
+deny	docker-compose exec svc sh -c 'r""m -r -f ./d'
+deny	docker -H tcp://h:2375 exec c sh -c 'r""m -r -f ./d'
+deny	docker --context x exec c sh -c 'r""m -r -f ./d'
+deny	podman container exec c sh -c 'r""m -r -f ./d'
+deny	kubectl -n ns exec p -- sh -c 'r""m -r -f ./d'
+deny	kubectl --kubeconfig k.yml -n ns exec p -- sh -c 'r""m -r -f ./d'
+deny	kubectl debug p -it --image=busybox -- sh -c 'r""m -r -f ./d'
+deny	oc rsh p sh -c 'r""m -r -f ./d'
+deny	lxc exec c -- sh -c 'r""m -r -f ./d'
+deny	sudo -i 'r""m -r -f ./d'
+deny	sudo -s 'r""m -r -f ./d'
+deny	sudo -u root -i 'r""m -r -f ./d'
+deny	runuser -l root -c 'r""m -r -f ./d'
+deny	runuser root -c 'r""m -r -f ./d'
+deny	sg root -c 'r""m -r -f ./d'
+## shell_send: a paste that holds ESC or another control byte (ESC[201~ ends the paste early; EXECUTED in a pty)
+deny	RAW-shell_send|>{"session_id":"s","paste":"\u001b[201~rm -r -f ./d\n"}
+deny	RAW-shell_send|>{"session_id":"s","paste":"echo a\u001b[201~echo b\n"}
+deny	RAW-shell_send|>{"session_id":"s","paste":"echo hi\u001b"}
+deny	RAW-shell_send|>{"session_id":"s","paste":"echo a\u0003"}
+deny	RAW-shell_send|>{"session_id":"s","paste":"echo a\u007f"}
+deny	RAW-shell_send|>{"session_id":"s","text":"echo x","paste":"\u001b[201~rm -r -f ./d\n"}
+## shell_send: marker sequences typed as text, keys or hex are not exempt wherever they stand
+deny	RAW-shell_send|>{"session_id":"s","text":"rm -r -f ./d #\u001b[200~\u0015\u001b[201~\r"}
+deny	RAW-shell_send|>{"session_id":"s","text":"x\u001b[201~rm -r -f ./d\r"}
+deny	RAW-shell_send|>{"session_id":"s","text":"\u001b[200~rm -r -f ./d\r"}
+deny	RAW-shell_send|>{"session_id":"s","hex":["1b","5b","32","30","31","7e"],"paste":"rm -r -f ./d\n"}
+deny	RAW-shell_send|>{"session_id":"s","text":"echo hi","keys":["esc"],"paste":"x"}
+## shell_send: history expansion (EXECUTED in bash -i: each of these deletes ./d)
+deny	shell_send|>rm !!:1-3\N
+deny	shell_send|>rm !!:*\N
+deny	shell_send|>!rm\N
+deny	shell_send|>!-2\N
+deny	shell_send|>^true^rm^\N
+deny	shell_send|>echo "!rm"\N
+deny	shell_send|>fc -s true=rm\N
+deny	shell_send|>history -s 'r""m -r -f ./d'\N
+deny	RAW-shell_send|>{"session_id":"s","paste":"rm !!:1-3\n"}
+deny	RAW-shell_send|>{"session_id":"s","hex":["21","72","6d","0a"]}
+## shell_send: history recall by key (the recalled line is not in the call)
+deny	RAW-shell_send|>{"session_id":"s","keys":["up","enter"]}
+deny	RAW-shell_send|>{"session_id":"s","keys":["ctrl+p","enter"]}
+deny	RAW-shell_send|>{"session_id":"s","keys":["ctrl+r","enter"]}
+deny	RAW-shell_send|>{"session_id":"s","keys":["up"],"submit":false,"hex":["0d"]}
+deny	RAW-shell_send|>{"session_id":"s","keys":["pageup","enter"]}
+## shell_send: editing keys of the same payload are followed (Backspace, Ctrl-U); the decoded text is matched
+deny	RAW-shell_send|>{"session_id":"s","text":"rmx\u007f -r -f ./d\r"}
+deny	RAW-shell_send|>{"session_id":"s","text":"ls\u007f\u007frm -r -f ./d\r"}
+deny	RAW-shell_send|>{"session_id":"s","text":"echo hi\u0015rm -r -f ./d\r"}
+## fc and history -s in any command
+deny	fc -s true=rm
+deny	history -s 'rm -r -f ./d'; fc -s

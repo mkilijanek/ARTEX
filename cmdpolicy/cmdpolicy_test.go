@@ -296,3 +296,83 @@ func TestDecodeReviewConstructs(t *testing.T) {
 		}
 	}
 }
+
+// Constructs of the second independent review (round 3): each decodes to the
+// command it runs, with the program word obfuscated where the review did.
+func TestDecodeRound3Constructs(t *testing.T) {
+	const want = "rm -rf ./d"
+	for _, cmd := range []string{
+		// $(...) in arithmetic and parameter-expansion operands
+		"echo $(( $(rm -r -f ./d) ))",
+		"echo $[ $(rm -r -f ./d) ]",
+		"x=1; echo $((x+$(rm -r -f ./d)))",
+		"echo $(( `rm -r -f ./d` ))",
+		"a=(1 2); echo ${a[$(rm -r -f ./d)]}",
+		"x=abc; echo ${x/$(rm -r -f ./d)/}",
+		"x=abc; echo ${x:0:$(rm -r -f ./d)}",
+		"x=abc; echo ${x^$(rm -r -f ./d)}",
+		// named coproc, heredoc continuation, env -S escapes
+		"coproc X { rm -r -f ./d; }",
+		"bash <<EOF\nr\\\\\nm -r -f ./d\nEOF",
+		"cat <<EOF | bash\nr\\\\\nm -r -f ./d\nEOF",
+		`env -S 'rm\_-r\_-f\_./d'`,
+		`env -S 'rm\t-r\t-f\t./d'`,
+		`env -S "rm\_-r\_-f\_./d"`,
+		`env -S 'sh -c "rm -r -f ./d"'`,
+		// xargs
+		`printf '%s\0' -r -f ./d | xargs -0 rm`,
+		`printf '%b' '-r\0-f\0./d\0' | xargs -0 rm`,
+		`echo -ne '-r\0-f\0./d' | xargs -0 rm`,
+		`echo ./d | xargs -e rm -r -f`,
+		`echo ./d | xargs -l rm -r -f`,
+		`echo ./d | xargs --max-lines rm -r -f`,
+		`echo ./d | xargs --replace rm -r -f {}`,
+		`printf './d\0' | xargs -0r rm -r -f`,
+		// remote and container wrappers, runners
+		`ssh host -t 'r""m -r -f ./d'`,
+		`ssh host -- 'r""m -r -f ./d'`,
+		`ssh host -l root "r""m -r -f ./d"`,
+		`ssh -p 22 host -o BatchMode=yes 'r""m -r -f ./d'`,
+		`mosh host -- "r""m -r -f ./d"`,
+		`rsh host "r""m -r -f ./d"`,
+		`docker container exec c sh -c 'r""m -r -f ./d'`,
+		`docker compose exec svc sh -c 'r""m -r -f ./d'`,
+		`docker compose -f c.yml exec svc sh -c 'r""m -r -f ./d'`,
+		`docker-compose exec svc sh -c 'r""m -r -f ./d'`,
+		`docker -H tcp://h:2375 exec c sh -c 'r""m -r -f ./d'`,
+		`docker --context x exec c sh -c 'r""m -r -f ./d'`,
+		`kubectl -n ns exec p -- sh -c 'r""m -r -f ./d'`,
+		`kubectl --kubeconfig k.yml -n ns exec p -- sh -c 'r""m -r -f ./d'`,
+		`kubectl debug p -it --image=busybox -- sh -c 'r""m -r -f ./d'`,
+		`oc rsh p sh -c 'r""m -r -f ./d'`,
+		`lxc exec c -- sh -c 'r""m -r -f ./d'`,
+		`sudo -i 'r""m -r -f ./d'`,
+		`sudo -s 'r""m -r -f ./d'`,
+		`sudo -u root -i 'r""m -r -f ./d'`,
+		`runuser -l root -c 'r""m -r -f ./d'`,
+		`runuser root -c 'r""m -r -f ./d'`,
+		`sg root -c 'r""m -r -f ./d'`,
+	} {
+		f, err := Forms(cmd)
+		if err != nil {
+			t.Errorf("Forms(%q): %v", cmd, err)
+			continue
+		}
+		if !slices.Contains(f, want) {
+			t.Errorf("Forms(%q): no %q in %q", cmd, want, f)
+		}
+	}
+	// Spellings that are not the class above decode to what they are.
+	for cmd, notWant := range map[string]string{
+		"ssh host 'ls -la'":                     "rm -rf",
+		"docker compose -f c.yml exec svc ls":   "rm -rf",
+		"echo rm -r -f ./d | xargs -e echo":     "rm -rf ./d",
+		"sudo -i 'ls -la'":                      "rm -rf",
+		"echo 'r\\\\' | cat":                    "rm -rf",
+		"bash <<'EOF'\nr\\\\\nm -r -f ./d\nEOF": "rm -rf ./d", // a quoted heredoc keeps both backslashes: no continuation
+	} {
+		if f, _ := Forms(cmd); slices.Contains(f, notWant) {
+			t.Errorf("Forms(%q) holds %q: %q", cmd, notWant, f)
+		}
+	}
+}

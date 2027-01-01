@@ -243,7 +243,15 @@ func TestShellInputReadsLikeTheExecutor(t *testing.T) {
 		{"shell_send", `{"session_id":"s","hex":["72","6d","0a"]}`, "rm\n", false},
 		{"shell_send", `{"session_id":"s","keys":["ctrl+c"]}`, "\x03", false},
 		{"shell_send", `{"session_id":"s","text":"r","keys":["tab","enter"]}`, "", true},
-		{"shell_send", `{"session_id":"s","text":"ls\u007f\u007frm -r -f ./d\r"}`, "", true},
+		// Backspace over text of the same call is followed (the shared terminal decoder):
+		// the line the shell reads is "rm -r -f ./d", which the rules then match.
+		{"shell_send", `{"session_id":"s","text":"ls\u007f\u007frm -r -f ./d\r"}`, "rm -r -f ./d\n", false},
+		{"shell_send", `{"session_id":"s","text":"echo a\u0015rm -r -f ./d\r"}`, "rm -r -f ./d\n", false},
+		// Not followed: Backspace or Ctrl-U with nothing of this call to edit, Esc, history keys.
+		{"shell_send", `{"session_id":"s","text":"rm -r -f ./d\u0015\u007f","keys":["up"]}`, "", true},
+		{"shell_send", `{"session_id":"s","text":"x","keys":["esc"]}`, "", true},
+		{"shell_send", `{"session_id":"s","keys":["up","enter"]}`, "", true},
+		{"shell_send", `{"session_id":"s","paste":"a\u001b[201~b"}`, "", true},
 		{"WebFetch", `{"url":"http://127.0.0.1/"}`, "", false},
 		{"Bash", `["rm -r -f ./d"]`, "", false},
 	}

@@ -2,6 +2,7 @@ package cmdpolicy
 
 import (
 	"errors"
+	"fmt"
 	"runtime"
 	"strings"
 	"testing"
@@ -44,4 +45,130 @@ func TestDecodeIsBounded(t *testing.T) {
 			t.Errorf("%s: error %v is not ErrIncomplete", name, d.Err)
 		}
 	}
+}
+
+// dosShape is a family of crafted commands of growing size. refuse lists the sizes
+// that must fail closed (the others only have to stay within the budget).
+type dosShape struct {
+	name   string
+	gen    func(n int) string
+	refuse []int
+	cheap  []int // sizes that legitimately decode, or fail, but must stay within the budget
+}
+
+func doubling(alts bool) func(int) string {
+	return func(n int) string {
+		s, p := "a=xxxxxxxx;", "a"
+		if alts {
+			s = "a=${q:-xxxxxxxx};"
+		}
+		for i := 0; i < n; i++ {
+			v := fmt.Sprintf("v%d", i)
+			if alts {
+				s += fmt.Sprintf("%s=${z:-$%s}$%s;", v, p, p)
+			} else {
+				s += fmt.Sprintf("%s=$%s$%s;", v, p, p)
+			}
+			p = v
+		}
+		return s + "rm -r -f $" + p
+	}
+}
+
+var dosShapes = []dosShape{
+	{"doubling vars", doubling(false), []int{12, 18, 24, 40, 60}, []int{4, 8}},
+	{"doubling vars with alternatives", doubling(true), []int{12, 18, 24, 40, 60}, []int{4, 8}},
+	{"quoted doubling vars", func(n int) string {
+		s, p := "a=xxxxxxxx;", "a"
+		for i := 0; i < n; i++ {
+			v := fmt.Sprintf("v%d", i)
+			s += fmt.Sprintf("%s=\"$%s$%s\";", v, p, p)
+			p = v
+		}
+		return s + "echo \"$" + p + "\""
+	}, []int{12, 24, 60}, []int{4}},
+	{"exponent concat", func(n int) string { return "x=aaaaaaaa; " + strings.Repeat("x=$x$x; ", n) + "rm -r -f $x" }, []int{12, 26, 40}, []int{4}},
+	{"exponent concat from an alternative", func(n int) string {
+		return "x=${u:-aaaaaaaa}; " + strings.Repeat("x=$x$x; ", n) + "rm -r -f $x"
+	}, []int{12, 26, 40}, []int{4}},
+	{"nested $(", func(n int) string { return strings.Repeat("$(", n) + "a" + strings.Repeat(")", n) }, []int{30, 100, 3000, 10000, 60000}, []int{3, 8}},
+	{"nested ${", func(n int) string { return strings.Repeat("${x:-", n) + "a" + strings.Repeat("}", n) }, []int{30, 100, 3000, 6000, 40000}, []int{3, 8}},
+	{"nested quoted $(", func(n int) string { return strings.Repeat("\"$(", n) + strings.Repeat(")\"", n) }, []int{30, 100, 2000, 6000, 30000}, []int{3, 8}},
+	{"nested $( after a comment quote", func(n int) string {
+		return "# '\n" + strings.Repeat("$(", n) + "a" + strings.Repeat(")", n) + "\n'"
+	}, []int{100, 3000}, nil},
+	{"nested $( carrying a payload", func(n int) string {
+		return strings.Repeat("$(echo "+strings.Repeat("y", 400)+" ", n) + strings.Repeat(")", n)
+	}, []int{30, 60}, []int{3}},
+}
+
+func measure(cmd string) (d Decoded, elapsed time.Duration, alloc uint64) {
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	start := time.Now()
+	d = Decode(cmd)
+	elapsed = time.Since(start)
+	runtime.ReadMemStats(&after)
+	return d, elapsed, after.TotalAlloc - before.TotalAlloc
+}
+
+// The shapes of the second independent review (doubling variable values, exponent
+// concatenation, deeply nested substitutions and expansions): each is refused, or
+// costs at most about MaxBytes and MaxTime, whatever its size up to MaxInput.
+func TestDecodeIsBoundedShapes(t *testing.T) {
+	for _, sh := range dosShapes {
+		run := func(n int, mustRefuse bool) {
+			t.Run(fmt.Sprintf("%s/n=%d", strings.ReplaceAll(sh.name, " ", "_"), n), func(t *testing.T) {
+				cmd := sh.gen(n)
+				d, elapsed, alloc := measure(cmd)
+				t.Logf("%d bytes: %v, %d MiB allocated, err=%v", len(cmd), elapsed, alloc>>20, d.Err)
+				if mustRefuse && d.Err == nil {
+					t.Errorf("decoded without error: a command this shape and size must fail closed")
+				}
+				if d.Err != nil && !errors.Is(d.Err, ErrIncomplete) {
+					t.Errorf("error %v is not ErrIncomplete", d.Err)
+				}
+				if elapsed > 4*MaxTime {
+					t.Errorf("took %v, budget %v", elapsed, MaxTime)
+				}
+				if alloc > 2*MaxBytes {
+					t.Errorf("allocated %d MiB in total, budget %d MiB", alloc>>20, MaxBytes>>20)
+				}
+			})
+		}
+		for _, n := range sh.refuse {
+			run(n, true)
+		}
+		for _, n := range sh.cheap {
+			run(n, false)
+		}
+	}
+}
+
+// Decode fuzzed: whatever the input, it stays inside the time and memory budget
+// (and never panics).
+func FuzzDecodeBudget(f *testing.F) {
+	for _, sh := range dosShapes {
+		for _, n := range sh.cheap {
+			f.Add(sh.gen(n))
+		}
+		if len(sh.refuse) > 0 {
+			f.Add(sh.gen(sh.refuse[0]))
+		}
+	}
+	f.Add("x=aaaa; x=$x$x; x=$x$x; rm -r -f $x")
+	f.Add("a=(1 2); echo ${a[$(rm -r -f ./d)]}")
+	f.Fuzz(func(t *testing.T, cmd string) {
+		if len(cmd) > MaxInput {
+			cmd = cmd[:MaxInput]
+		}
+		d, elapsed, alloc := measure(cmd)
+		if d.Err != nil && !errors.Is(d.Err, ErrIncomplete) {
+			t.Fatalf("error %v is not ErrIncomplete", d.Err)
+		}
+		if elapsed > 4*MaxTime || alloc > 2*MaxBytes {
+			t.Fatalf("%q: %v, %d MiB", trunc(cmd), elapsed, alloc>>20)
+		}
+	})
 }
