@@ -24,6 +24,9 @@ var platformApprovalTools = map[string]bool{
 	"create_skill": true, "update_skill_file": true,
 	"create_custom_tool": true, "update_custom_tool": true,
 	"create_mcp": true, "update_mcp": true,
+	// A run of the tool editor's test endpoint (an administrator's route): its record holds the command, the
+	// script or the request with its body, so it is shown and decided by administrators only (#889).
+	testToolAuditName: true,
 }
 
 func isPlatformApprovalTool(name string) bool { return platformApprovalTools[name] }

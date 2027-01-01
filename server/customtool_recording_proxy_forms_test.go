@@ -20,7 +20,7 @@ func TestHTTPToolRecordingProxyKeepsTheGlobalProxyURL(t *testing.T) {
 	} {
 		t.Run(c.global, func(t *testing.T) {
 			s := &Server{m: &Manager{globalProxy: c.global}} // no traffic: capture off
-			tr, proxyStr := s.httpProxyTransport(httpExec{UseRecordingProxy: true})
+			tr, proxyStr, _ := s.httpProxyTransport(httpExec{UseRecordingProxy: true})
 			if tr == nil || proxyStr != c.want {
 				t.Fatalf("transport=%v proxy=%q, want %q", tr != nil, proxyStr, c.want)
 			}
