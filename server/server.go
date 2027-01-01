@@ -177,6 +177,8 @@ type triggeredRun struct {
 	taskDesc  string // task description (task-level, same across one task); rendered once when merged
 	taskGoal  string // task goal (task-level, same across one task); rendered once when merged
 	mergeable bool   // true for finding/goal event triggers (merge by taskID)
+	// taskIDs: every task whose events this run handles (several when merged); the run may open only these (GHSA-g669).
+	taskIDs []int64
 }
 
 // reportSkillSnapshot logs a failed skill snapshot set-up and raises the status warning (S13).
@@ -4418,7 +4420,7 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 			taskDir := filepath.Join(s.m.dir, "tasks", t.ID)
 			agentMsg := composeAgentMessage(agentMessage, turn.Attachments, taskDir)
 			s.engine.BeginLLMCall(t.ID)
-			out, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, emit, t.Notify, resume,
+			out, err := ma.Chat(taskSessionCtx(ctx, t, "mainagent", emit), maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, emit, t.Notify, resume,
 				func(texts []string) { t.NotifyGoalFrom(db.OriginMainAgent, texts) },
 				func(texts []string) { t.NotifyHintFrom(db.OriginMainAgent, texts) })
 			s.engine.EndLLMCall(t.ID)

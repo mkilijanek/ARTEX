@@ -932,6 +932,10 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.Env = env
+	if err := checkMCPEnvLimits(m.Env); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	// A stdio row's env keys become variables of a process: refuse the names the drop chain
 	// refuses. For http and sse the same column holds headers and is not checked.
 	if err := checkMCPEnvKeys(m.Name, m.Transport, m.Env); err != nil {

@@ -65,12 +65,20 @@ var startupFlagKeys = map[string]string{
 	"finding_workflow_tools_v2_reporter":                "server/finding_workflow.go:32",
 	"finding_traffic_tools_v1":                          "server/finding_traffic.go:30",
 	"finding_retester_seed_v1":                          "server/finding_retests.go:202",
-	"finding_workflow_tools_v3_host_search_description": "server/finding_workflow.go:18",
+	"finding_workflow_tools_v3_host_search_description": "server/finding_workflow.go:17",
 	"interactive_shell_default_v1":                      "db/db.go:286",
 	"asset_intercept_default_rules_v1":                  "db/db.go:331",
 	"intercept_default_rules_v1":                        "db/db.go:387",
 	"intercept_default_rules_v2":                        "db/db.go:582",
 	"intercept_default_rules_v3":                        "db/db.go:640",
+	triggerScopeBackfillFlag:                            "server/delegate_task_scope.go:191",
+}
+
+// startupKeysAfterFlagsFixture are the startupFlagKeys that a release after the recorded flags
+// files introduced: neither flags-v0.5.10m.txt nor flags-README.txt (which stay the record of
+// those releases, see flags-README.txt) lists them.
+var startupKeysAfterFlagsFixture = map[string]bool{
+	triggerScopeBackfillFlag: true,
 }
 
 // pythonInterpreterKey is written by seedPythonInterpreter (server/customtool.go:215) only
@@ -389,7 +397,7 @@ func TestUpgradeSeedFixtureHoldsTheOperatorState(t *testing.T) {
 		listed[k] = true
 	}
 	for k := range startupFlagKeys {
-		if !listed[k] {
+		if !listed[k] && !startupKeysAfterFlagsFixture[k] {
 			t.Errorf("startupFlagKeys has %s, which neither %s nor flags-README.txt lists", k, flagsFixture)
 		}
 	}
@@ -522,7 +530,7 @@ func summarise(entries []string) []string {
 
 // unflaggedSummary is the observed first-time behaviour on the r0509 instance after the flag
 // rows are removed (NOT what an existing database sees). Causes:
-//   - added settings x25: the flag rows themselves are written again.
+//   - added settings x26: the flag rows themselves are written again.
 //   - added intercept_rules x19, asset_intercept_rules x4: db/db.go:387, :582, :640, :331 insert
 //     the default rules again; their ON CONFLICT DO NOTHING matched none of the rows that are
 //     still present, so they are additional rows (an operator's earlier delete of a default
@@ -539,7 +547,7 @@ var unflaggedSummary = []string{
 	"added agent_prompts x3",
 	"added asset_intercept_rules x4",
 	"added intercept_rules x19",
-	"added settings x25",
+	"added settings x26",
 	"deleted agent_prompt_vars x3",
 	"table-added finding_comments x1",
 	"value agents current_prompt_id x3",
