@@ -60,8 +60,8 @@ func operatorSubject(r *http.Request) string {
 	return ""
 }
 
-// userClaims are the claims of a session token. UID and TV are pointers so that a legacy token (issued before local
-// accounts: sub only) can be told from one that carries a half of the pair.
+// userClaims are the claims of a session token. UID and TV are pointers so that a token missing either (such as the
+// legacy sub-only token issued before local accounts, now refused) can be told from one that carries uid 0 or tv 0.
 type userClaims struct {
 	UID *int64 `json:"uid,omitempty"`
 	TV  *int   `json:"tv,omitempty"`
@@ -82,12 +82,19 @@ func (s *Server) issueToken(u *db.User) (string, error) {
 	}).SignedString(s.jwtKey)
 }
 
-// parseToken verifies the signature (HS256 only) and the expiry. A token without an expiry is refused.
+// parseToken verifies the signature (HS256 only), the expiry and the shape of a session token as issueToken makes it
+// (GHSA-wvw6-2jj4-h35g): sub, uid and tv are all present, iat is present and not in the future, and the lifetime
+// exp - iat is at most jwtTTL. A token that lacks any of them is refused, so a token minted outside issueToken cannot
+// choose its own lifetime, and the legacy token of the single-operator releases (sub only, no uid or tv) is no longer
+// accepted: issueToken has not issued one since v0.8.6m (docs/design-analyst-accounts.md, "Legacy tokens").
 func parseToken(tokenStr string, key []byte) (*userClaims, bool) {
 	var c userClaims
 	t, err := jwt.ParseWithClaims(tokenStr, &c, func(t *jwt.Token) (any, error) { return key, nil },
-		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithExpirationRequired())
-	if err != nil || !t.Valid || c.Subject == "" {
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithExpirationRequired(), jwt.WithIssuedAt())
+	if err != nil || !t.Valid || c.Subject == "" || c.UID == nil || c.TV == nil {
+		return nil, false
+	}
+	if c.IssuedAt == nil || c.ExpiresAt.Sub(c.IssuedAt.Time) > jwtTTL || c.ExpiresAt.Before(c.IssuedAt.Time) {
 		return nil, false
 	}
 	return &c, true
@@ -128,23 +135,10 @@ func (s *Server) authenticate(ctx context.Context, tok string) (*Principal, *aut
 	if s.m == nil || s.m.pg == nil {
 		return nil, failUnavailable
 	}
-	var u *db.User
-	var err error
-	switch {
-	case c.UID == nil && c.TV == nil:
-		// Legacy token (issued before local accounts): accepted only for the administrator, by name, as token
-		// version 0. The first administrator password change ends it.
-		u, err = s.m.pg.AdminUser(ctx)
-		if err == nil && (u.Username != c.Subject || u.TokenVersion != 0) {
-			return nil, failTokenInvalid
-		}
-	case c.UID == nil || c.TV == nil:
+	// parseToken guarantees uid and tv: the legacy sub-only token is refused there (GHSA-wvw6-2jj4-h35g).
+	u, err := s.m.pg.UserByID(ctx, *c.UID)
+	if err == nil && (u.Username != c.Subject || u.TokenVersion != *c.TV) {
 		return nil, failTokenInvalid
-	default:
-		u, err = s.m.pg.UserByID(ctx, *c.UID)
-		if err == nil && (u.Username != c.Subject || u.TokenVersion != *c.TV) {
-			return nil, failTokenInvalid
-		}
 	}
 	if errors.Is(err, db.ErrUserNotFound) {
 		return nil, failTokenInvalid
@@ -192,16 +186,57 @@ func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request, tok
 	return p, true
 }
 
-// extractToken reads the JWT from Authorization: Bearer header,
-// artex_token cookie, or ?token= query param (for SSE connections).
+// extractToken reads the JWT from the Authorization: Bearer header or, on the event streams only (queryTokenAllowed),
+// the ?token= query parameter (EventSource cannot set a header). Both are put on the request by the caller. A token
+// in a URL can leak through proxy logs, history and Referer, so no other route takes it (#970). The artex_token cookie
+// is NOT a credential: the browser attaches it on its own, also to a request that a page of another origin on the same
+// site sends (another port of the host, a sibling subdomain; SameSite=Lax does not separate them), so accepting it let
+// such a page change state with the operator's session (GHSA-722v-v7rm-x93c). The panel sends the header on every
+// other API call; the cookie only tells the web route guard that a session exists.
 func extractToken(r *http.Request) string {
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		return strings.TrimPrefix(h, "Bearer ")
 	}
-	if c, err := r.Cookie("artex_token"); err == nil && c.Value != "" {
-		return c.Value
+	if !queryTokenAllowed(r) {
+		return ""
 	}
 	return r.URL.Query().Get("token")
+}
+
+// queryTokenAllowed reports whether r is a GET (or HEAD) of one of the event streams the panel opens with EventSource
+// (web/src/lib/api.ts sseUrl): /api/logs/stream, /api/exploration/activity/stream and
+// /api/side-questions/{requestID}/events. The decoded path must match exactly, with one non-empty segment for the id.
+func queryTokenAllowed(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	// Only the canonical spelling: a path that the client percent-encoded (an encoded slash, an encoded letter) is
+	// not the route's path as written here, whatever ServeMux makes of it.
+	if r.URL.RawPath != "" && r.URL.EscapedPath() != r.URL.Path {
+		return false
+	}
+	switch p := r.URL.Path; p {
+	case "/api/logs/stream", "/api/exploration/activity/stream":
+		return true
+	default:
+		id, ok := strings.CutPrefix(p, "/api/side-questions/")
+		if !ok {
+			return false
+		}
+		id, ok = strings.CutSuffix(id, "/events")
+		// One real segment: not empty, not a dot segment (ServeMux would clean it and redirect, with the query).
+		return ok && id != "" && id != "." && id != ".." && !strings.Contains(id, "/")
+	}
+}
+
+// noteQueryToken marks the response of a request that carries a ?token= query parameter as not to be stored and not
+// to be referred from: whatever the route answers (the stream, a 401, a redirect), a cache or a later Referer must
+// not keep or pass on the URL. Handlers must not weaken these headers (the streams use no-store themselves).
+func noteQueryToken(w http.ResponseWriter, r *http.Request) {
+	if r.URL.RawQuery != "" && r.URL.Query().Has("token") {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+	}
 }
 
 // requireAuth wraps the whole mux: every request except the exact public routes is authenticated, and the principal
@@ -209,6 +244,7 @@ func extractToken(r *http.Request) string {
 // registrar (router.classGate) checks the class.
 func (s *Server) requireAuth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		noteQueryToken(w, r)
 		if isPublicRequest(r) {
 			h.ServeHTTP(w, r)
 			return

@@ -14,7 +14,7 @@ the same origin and extracts:
 
 Stdlib only. Same-origin, bounded, polite. Provide --cookie for an authed crawl.
 """
-import sys, os, re, ssl, argparse, urllib.request, urllib.parse, time
+import sys, os, re, ssl, argparse, urllib.error, urllib.request, urllib.parse, time
 from html.parser import HTMLParser
 from collections import deque
 
@@ -30,14 +30,44 @@ if _env_ua:  # set by the server only when the User-Agent switch shows one
 SKIP_EXT = re.compile(r'\.(css|png|jpe?g|gif|svg|ico|woff2?|ttf|pdf|zip|mp4|webp|js)(\?|$)', re.I)
 API_HINT = re.compile(r'/(?:api|rest|service|ajax|action|do|rpc|graphql|v\d|admin|backend)\b', re.I)
 
+def http_origin(url):
+    """(scheme, lower-case host, port) of an http(s) URL, the default port filled in; None for anything else.
+    Origins are compared as whole tuples: a string prefix check lets https://app.example match
+    https://app.example.other.test or http://host:80 match http://host:8080 (GHSA-wfhx-x3f7-g5pw)."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        scheme = parts.scheme.lower()
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return None
+    if scheme not in ("http", "https") or not host:
+        return None
+    return scheme, host.lower(), port if port is not None else (443 if scheme == "https" else 80)
+
+class SameOriginRedirects(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect only to the origin of the request. A redirect anywhere else is not followed (the page
+    counts as not fetched), so the --cookie session never goes to another origin and the crawl stays in scope."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        here = http_origin(req.full_url)
+        if here is None or http_origin(newurl) != here:
+            print(f"[i] not following a redirect off the crawl origin: {req.full_url}", file=sys.stderr)
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+OPENER = urllib.request.build_opener(urllib.request.HTTPSHandler(context=CTX), SameOriginRedirects())
+
 def fetch(url, cookie):
     h = {"User-Agent": UA}
     if cookie: h["Cookie"] = cookie
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers=h), context=CTX, timeout=20) as r:
+        with OPENER.open(urllib.request.Request(url, headers=h), timeout=20) as r:
             ct = r.headers.get("Content-Type", "")
             if "html" not in ct and "xml" not in ct: return "", ct
             return r.read().decode("utf-8", "ignore"), ct
+    except urllib.error.HTTPError as e:  # also an unfollowed redirect
+        e.close()
+        return "", ""
     except Exception:
         return "", ""
 
@@ -78,7 +108,10 @@ def main():
     ap.add_argument("--depth", type=int, default=4); ap.add_argument("--delay", type=float, default=0.1)
     ap.add_argument("--include", default=""); ap.add_argument("--exclude", default="logout|signout|delete|remove|destroy")
     args = ap.parse_args()
-    base = args.base if args.base.startswith("http") else "https://" + args.base
+    base = args.base if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", args.base) else "https://" + args.base
+    crawl_origin = http_origin(base)
+    if crawl_origin is None:
+        ap.error("BASE_URL must be an http or https URL with a host and a valid port")
     os.makedirs(args.outdir, exist_ok=True)
     origin = "{0.scheme}://{0.netloc}".format(urllib.parse.urlparse(base))
     inc = re.compile(args.include) if args.include else None
@@ -104,8 +137,9 @@ def main():
         if d < args.depth:
             for href in p.links:
                 if href.startswith(("mailto:", "tel:", "javascript:", "#")): continue
-                nxt = urllib.parse.urljoin(url, href).split("#")[0]
-                if not nxt.startswith(origin): continue
+                try: nxt = urllib.parse.urljoin(url, href).split("#")[0]
+                except ValueError: continue
+                if http_origin(nxt) != crawl_origin: continue
                 if SKIP_EXT.search(nxt): continue
                 if exc and exc.search(nxt): continue
                 if inc and not inc.search(nxt): continue

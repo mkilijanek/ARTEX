@@ -275,15 +275,22 @@ administrator ticks the one-to-one chats that may decide, per bridge, under **Sy
 **What you get.** When a request is created, each ticked chat gets one message with the request number, the task, the
 tool and the rule that asked, a link back to ARTEX and how long the code lives. By default that is all: no tool input,
 no target, no evidence. The per-bridge setting **Include an excerpt of the tool input** (`approval_excerpt`, off by
-default) adds up to 200 characters of the input, run through the same filter as every other excerpt (code dropped,
-secrets masked), marked as written by the model. That text can be worded to persuade you; the allow command never takes
-anything from it.
+default) adds up to 200 characters of the input, marked as written by the model. The input is filtered on its JSON
+structure: values of credential fields and auth headers, JSON encoded inside strings and the task's stored credentials
+are masked, code is dropped; input that cannot be parsed is not shown. When the filter masked, dropped or cut anything,
+the message says the excerpt is incomplete and offers only Block: allow such a request in ARTEX. That text can be worded
+to persuade you; the allow command never takes anything from it.
+
+**Allow only when you see the whole input.** A chat offers Allow only when the excerpt is on and shows the complete tool
+input, unchanged by the filter. With the excerpt off (the default), or when the filter masked, dropped or cut anything,
+the message offers **Block only** and points to **System → Intercept → Approvals** in ARTEX (a link when the public base
+URL is set), where you read the full input and allow it (GHSA-3p4r-g8cg-6r5m).
 
 **How you decide.**
 
-- *Signal* (no buttons): the message carries `/allow <id> <code>` and `/deny <id>`. The code is eight characters from
+- *Signal* (no buttons): the message carries `/deny <id>`, and `/allow <id> <code>` when Allow is offered (above). The code is eight characters from
   an alphabet without look-alikes (`0 O 1 I` are not used), typed in any case.
-- *Telegram*: **Allow** and **Block** buttons under the message. The code travels inside the Allow button (the button
+- *Telegram*: a **Block** button under the message, and an **Allow** button when Allow is offered (above). The code travels inside the Allow button (the button
   data), never in the text; there is no typed `/allow` on Telegram.
 - *Block needs no code* (the safe direction). It still needs the chat to have been sent that request.
 
