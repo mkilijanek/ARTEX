@@ -217,7 +217,7 @@ ORDER BY task_id, created_at, source_task_id`, ids)
 	rows, err = d.Query(`
 SELECT task_id, company_id
 FROM task_scope
-WHERE task_id=ANY($1::bigint[]) AND kind='company' AND company_id IS NOT NULL
+WHERE task_id=ANY($1::bigint[]) AND kind='company' AND company_id IS NOT NULL AND source <> 'auto'
 ORDER BY task_id, id`, ids)
 	if err != nil {
 		return err
@@ -338,11 +338,13 @@ func (d *DB) TaskSourceIDs(taskID int64) ([]int64, error) {
 }
 
 // TaskCompanyIDs returns the companies whose asset scopes are available to the
-// task. The task_scope rows remain the single source of truth.
+// task. The task_scope rows remain the single source of truth. A company row an agent
+// recorded (source 'auto', add_task_scope from the planner / main agent) is coverage
+// only and does not make the company the task's (#842, GHSA-53wc-rf5h-fgpx).
 func (d *DB) TaskCompanyIDs(taskID int64) ([]int64, error) {
 	rows, err := d.Query(`
 SELECT company_id FROM task_scope
-WHERE task_id=$1 AND kind='company' AND company_id IS NOT NULL
+WHERE task_id=$1 AND kind='company' AND company_id IS NOT NULL AND source <> 'auto'
 ORDER BY id`, taskID)
 	if err != nil {
 		return nil, err

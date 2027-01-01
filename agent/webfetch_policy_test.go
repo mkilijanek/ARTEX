@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/mkilijanek/artex/guard"
 	"log"
 	"net/http"
 	"net/url"
@@ -510,7 +511,9 @@ func roleHarnesses(t *testing.T) []roleHarness {
 			return err
 		}},
 		{"chat", func(ctx context.Context, p llm.Provider) error {
-			_, err := NewChatAgent(p, "fixture", dir, nil, 100000).Chat(ctx, "assistant", "sess-1", "message", 4, 0, false, nil)
+			ca := NewChatAgent(p, "fixture", dir, nil, 100000)
+			ca.SetGuard(guard.New()) // as server.go does for every conversation (#842)
+			_, err := ca.Chat(ctx, "assistant", "sess-1", "message", 4, 0, false, nil)
 			return err
 		}},
 	}

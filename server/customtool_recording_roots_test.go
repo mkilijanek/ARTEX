@@ -153,8 +153,23 @@ func TestHTTPToolRecordingProxyTrustsSystemRootsOnPassthrough(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || resp.TLS.PeerCertificates[0].Issuer.CommonName == ca.Subject.CommonName {
 		t.Fatalf("first request was not intercepted: %s, issuer %q", resp.Status, resp.TLS.PeerCertificates[0].Issuer.CommonName)
 	}
-	// A malformed answer is a proxy-caused error: the proxy moves the host to passthrough.
+	// Guard (GHSA-gxx4): a target answering garbage is the target's fault and must NOT move the host
+	// to passthrough; the next requests are still re-signed by the proxy (and so recorded).
 	_, _ = get("break")
+	transport.CloseIdleConnections()
+	for i := 0; i < 3; i++ {
+		resp, err = get("")
+		if err != nil {
+			t.Fatalf("request after a garbage answer: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK || resp.TLS.PeerCertificates[0].Issuer.CommonName == ca.Subject.CommonName {
+			t.Fatalf("a garbage answer moved the host to passthrough: %s, issuer %q", resp.Status, resp.TLS.PeerCertificates[0].Issuer.CommonName)
+		}
+		transport.CloseIdleConnections()
+	}
+	// Move the host to passthrough directly: a malformed answer is the target's fault and no longer
+	// opens a passthrough window (GHSA-gxx4), so it cannot be the trigger here.
+	tr.PassthroughHostForTest("localhost")
 	transport.CloseIdleConnections()
 
 	// Passthrough: the target's own certificate, issued by the "public" root.
