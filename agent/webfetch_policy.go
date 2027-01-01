@@ -442,7 +442,11 @@ type TargetGuard struct {
 	hasProxy bool   // a proxy URL is configured
 	proxyKey string // canonical host:port of that proxy; "" if unparseable
 	envProxy bool   // the client's transport may consult http.ProxyFromEnvironment
-	dialer   net.Dialer
+	// checkedProxy: the proxy is user-supplied (a custom http tool's own proxy), not ARTEX's recording or
+	// environment proxy. Check applies the denylist and the block rules to it as to a destination, and the dial
+	// goes only to the addresses that check compared (GHSA-269j-vw7c-5qj4).
+	checkedProxy *url.URL
+	dialer       net.Dialer
 }
 
 // NewTargetGuard returns a guard for a client that uses proxyURL ("" = none) and, when
@@ -453,6 +457,20 @@ func NewTargetGuard(proxyURL string, envProxy bool) *TargetGuard {
 	if pu, err := url.Parse(proxyURL); err == nil && proxyURL != "" {
 		g.proxyKey = proxyDialKey(pu)
 	}
+	return g
+}
+
+// NewCheckedProxyTargetGuard returns a guard for a client whose only proxy is proxyURL, a proxy the caller
+// supplied (a custom http tool's own proxy). Unlike NewTargetGuard, the proxy is not trusted: Check refuses it when
+// it is an ARTEX control-plane address, a metadata address or matches a block rule, and DialContext dials it only
+// at the addresses Check compared. An unparseable proxy URL is refused by Check.
+func NewCheckedProxyTargetGuard(proxyURL string) *TargetGuard {
+	g := NewTargetGuard(proxyURL, false)
+	pu, err := url.Parse(proxyURL)
+	if err != nil || pu.Hostname() == "" {
+		pu = &url.URL{} // refused by Check
+	}
+	g.checkedProxy = pu
 	return g
 }
 
@@ -505,7 +523,60 @@ func (g *TargetGuard) Check(ctx context.Context, u *url.URL) (context.Context, e
 	if err := g.checkURL(ctx, st, u, 0); err != nil {
 		return ctx, err
 	}
+	if g.checkedProxy != nil {
+		if err := g.checkProxy(ctx, st); err != nil {
+			return ctx, err
+		}
+	}
 	return ctx, nil
+}
+
+// checkProxy applies the control-plane denylist and the block rules to a user-supplied proxy, resolved locally (it
+// is dialled from here), and pins its key to the addresses it compared. Task allow rules and the task scope name
+// destinations, not the hop to them, and are not applied to the proxy.
+func (g *TargetGuard) checkProxy(ctx context.Context, st *fetchState) error {
+	pu := g.checkedProxy
+	host := db.NormalizeEgressHost(pu.Hostname())
+	var portStr string // proxyKey is "<host>:<port>"; the host may be an IPv6 literal, so split at the last colon
+	if i := strings.LastIndex(g.proxyKey, ":"); i >= 0 {
+		portStr = g.proxyKey[i+1:]
+	}
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if host == "" || g.proxyKey == "" || err != nil || port == 0 {
+		return st.refuse(0, TargetInvalid, "the tool's proxy url cannot be read")
+	}
+	var ips []netip.Addr
+	if lit, perr := netip.ParseAddr(host); perr == nil {
+		ips = []netip.Addr{lit.WithZone("").Unmap()}
+	} else {
+		resolved, rerr := st.resolve(ctx, host)
+		if rerr != nil || len(resolved) == 0 {
+			return st.refuse(0, TargetUnresolved, "the tool's proxy name does not resolve, so it was not used")
+		}
+		for _, ip := range resolved {
+			ips = append(ips, ip.WithZone("").Unmap())
+		}
+	}
+	if st.deny.checkName(host, uint16(port)) {
+		return st.refuse(0, TargetControlPlane, denyReason)
+	}
+	for _, ip := range ips {
+		if st.deny.check(ip, uint16(port)) {
+			return st.refuse(0, TargetControlPlane, denyReason)
+		}
+	}
+	if err := st.loadRules(ctx); err != nil {
+		return st.refuse(0, TargetUnavailable, "policy rules unavailable")
+	}
+	if d := db.EvaluateEgress(st.block, nil, &url.URL{Scheme: pu.Scheme, Host: net.JoinHostPort(host, portStr)}, ips); !d.Allowed {
+		return st.refuse(0, d.Code, d.Reason)
+	}
+	st.mu.Lock()
+	if _, done := st.checked[g.proxyKey]; !done { // the target itself on that key passed the stricter check
+		st.checked[g.proxyKey] = ips
+	}
+	st.mu.Unlock()
+	return nil
 }
 
 func (st *fetchState) refuse(hop int, code, reason string) error {
@@ -796,7 +867,7 @@ func (g *TargetGuard) DialContext(ctx context.Context, network, addr string) (co
 			st.logDirectRetry()
 		}
 		return g.dialPinned(ctx, network, st, ips, uint16(port))
-	case g.proxyKey != "" && key == g.proxyKey:
+	case g.proxyKey != "" && key == g.proxyKey && g.checkedProxy == nil:
 		return g.dialer.DialContext(ctx, network, addr)
 	case envKey != "" && key == envKey:
 		if g.hasProxy {
