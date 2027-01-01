@@ -28,6 +28,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { approvalNeedsAdmin } from "@/lib/access";
 import { api } from "@/lib/api";
+import { toolCommand } from "@/lib/tool-command";
 import type {
   InterceptApprovalFilter,
   InterceptApprovalRow,
@@ -346,7 +347,7 @@ export function ApprovalDetail({
   let execution = audit ? executionLabels[audit.execution_status] : "Not recorded";
   if (row.status === "pending") execution = "Not started";
   if (audit && audit.correlation !== "exact" && audit.effective_action === "allow") execution = "No linked execution result";
-  const command = typeof row.tool_input?.command === "string" ? row.tool_input.command : undefined;
+  const command = toolCommand(row.tool_input);
   let initialLabel = source(row) === "model" ? "Model initial decision" : "Rule initial decision";
   if (audit?.model_fallback) initialLabel = "Model error fallback";
 

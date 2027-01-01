@@ -9,8 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mkilijanek/Norma/agentcore"
@@ -18,6 +20,7 @@ import (
 	"github.com/mkilijanek/Norma/llm"
 	actool "github.com/mkilijanek/Norma/tool"
 	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/guard"
 	"github.com/mkilijanek/artex/sandbox"
 )
 
@@ -395,14 +398,21 @@ type guardHooks struct {
 	inner   harness.HookRunner
 	info    SessionInfo
 	profile capabilityProfile
+	// shellScope names this session for the guard's interactive-shell line state: shell ids are numbered per
+	// session, and one task guard serves all the task's sessions.
+	shellScope string
 }
+
+var shellScopeSeq atomic.Uint64
 
 func newGuardHooks(inner harness.HookRunner, info SessionInfo) *guardHooks {
 	info.Role = resolveRole(info)
-	return &guardHooks{inner: inner, info: info, profile: profileForRole(info.Role)}
+	return &guardHooks{inner: inner, info: info, profile: profileForRole(info.Role),
+		shellScope: strconv.FormatUint(shellScopeSeq.Add(1), 10)}
 }
 
 func (h *guardHooks) PreToolUse(ctx context.Context, name string, input []byte) (bool, string, []byte) {
+	ctx = guard.WithShellScope(ctx, h.shellScope)
 	// The capability profile is checked first and by the name of the tool that would run (a deferred tool reaches here
 	// under its own name as well as the dispatcher's). A refused call never reaches the session's own hooks or the tool.
 	if reason := capabilityDenied(h.profile, name); reason != "" {
@@ -447,6 +457,7 @@ func (h *guardHooks) PreToolUse(ctx context.Context, name string, input []byte) 
 }
 
 func (h *guardHooks) PostToolUse(ctx context.Context, name string, input, result []byte, isErr bool) {
+	ctx = guard.WithShellScope(ctx, h.shellScope)
 	if h.inner != nil {
 		h.inner.PostToolUse(ctx, name, input, result, isErr)
 	}
