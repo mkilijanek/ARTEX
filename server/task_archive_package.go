@@ -59,6 +59,10 @@ type taskArchiveFileStage struct {
 	payload string
 	journal archiveStageJournal
 	done    bool
+	// explorationID binds the journal's transcripts to the task's exploration when explorationKnown is set (the
+	// archive job); startup recovery does not know it and accepts any exp<id>- transcript name.
+	explorationID    int64
+	explorationKnown bool
 }
 
 type restoredArchivePath struct {
@@ -102,11 +106,22 @@ func taskArchivePath(dataDir string, archiveID int64, taskID string) string {
 
 func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explorationID int64) (*taskArchiveFileStage, error) {
 	root := filepath.Join(taskArchiveRoot(dataDir), ".staging", strconv.FormatInt(archiveID, 10))
-	stage := &taskArchiveFileStage{root: root, payload: filepath.Join(root, "payload")}
+	stage := &taskArchiveFileStage{root: root, payload: filepath.Join(root, "payload"), explorationID: explorationID, explorationKnown: true}
 	journalPath := filepath.Join(root, "journal.json")
+	if err := archiveRealDirsOrMissing(dataDir, filepath.Join("archives", "tasks", ".staging", strconv.FormatInt(archiveID, 10))); err != nil {
+		return nil, err
+	}
 	if raw, err := os.ReadFile(journalPath); err == nil {
 		if err := json.Unmarshal(raw, &stage.journal); err != nil {
 			return nil, fmt.Errorf("read task archive staging journal: %w", err)
+		}
+		// The journal is a file on disk that is replayed as the server: it is refused, and nothing is renamed or
+		// rolled back, unless it is the plan this function would have written for this archive.
+		if stage.journal.ArchiveID != archiveID || stage.journal.TaskID != taskID {
+			return nil, fmt.Errorf("task archive staging journal %s belongs to another archive or task", journalPath)
+		}
+		if err := stage.checkJournal(); err != nil {
+			return nil, err
 		}
 		// The journal is written before the first rename, so its presence does not mean
 		// the payload is complete: a previous round may have failed mid-loop with a
@@ -195,6 +210,9 @@ func (s *taskArchiveFileStage) applyMoves() error {
 func (s *taskArchiveFileStage) rollback() error {
 	if s == nil || s.done {
 		return nil
+	}
+	if err := s.checkJournal(); err != nil {
+		return err // nothing is moved; the staging directory stays for the operator
 	}
 	var errs []error
 	for i := len(s.journal.Moves) - 1; i >= 0; i-- {
@@ -404,6 +422,10 @@ func recoverTaskArchiveRestoreStages(dataDir string, pg *pgdb.DB) error {
 			errs = append(errs, err)
 			continue
 		}
+		if err := checkRestoreJournal(dataDir, root, entry.Name(), journal); err != nil {
+			errs = append(errs, err) // nothing is moved; the directory stays for the operator
+			continue
+		}
 		restored, err := pg.IsTaskArchiveRestored(journal.ArchiveID)
 		if errors.Is(err, pgdb.ErrTaskArchiveNotFound) && journal.TaskID > 0 {
 			task, taskErr := pg.GetTask(journal.TaskID)
@@ -422,6 +444,15 @@ func recoverTaskArchiveRestoreStages(dataDir string, pg *pgdb.DB) error {
 			if err := os.RemoveAll(root); err != nil {
 				errs = append(errs, err)
 			}
+			continue
+		}
+		// Rolling back moves files out of tasks/ and transcripts/ as the server: only for a restore the database
+		// knows, of the task the journal names.
+		if archive, err := pg.GetTaskArchive(journal.ArchiveID); err != nil {
+			errs = append(errs, err)
+			continue
+		} else if archive == nil || archive.TaskID != journal.TaskID {
+			errs = append(errs, fmt.Errorf("task archive restore journal %s names archive %d of task %d, which the database does not confirm; left in place", root, journal.ArchiveID, journal.TaskID))
 			continue
 		}
 		stage := &taskArchiveRestoreFiles{extracted: root, moves: journal.Moves}
@@ -476,9 +507,23 @@ func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
 			errs = append(errs, err)
 			continue
 		}
+		if entry.Name() != strconv.FormatInt(journal.ArchiveID, 10) {
+			errs = append(errs, fmt.Errorf("task archive staging journal %s names archive %d; left in place", root, journal.ArchiveID))
+			continue
+		}
 		archive, getErr := pg.GetTaskArchive(journal.ArchiveID)
 		if getErr != nil {
 			errs = append(errs, getErr)
+			continue
+		}
+		if archive == nil {
+			// Staging exists only while the archive's own job runs, so its row exists; a journal without one was
+			// not written by this server and is not replayed.
+			errs = append(errs, fmt.Errorf("task archive staging journal %s names archive %d, which does not exist; left in place", root, journal.ArchiveID))
+			continue
+		}
+		if journal.TaskID != strconv.FormatInt(archive.TaskID, 10) {
+			errs = append(errs, fmt.Errorf("task archive staging journal %s names task %q, archive %d is task %d; left in place", root, journal.TaskID, archive.ID, archive.TaskID))
 			continue
 		}
 		if archive != nil && archive.State == pgdb.ArchiveReady {
@@ -932,6 +977,126 @@ func extractTaskArchivePackage(path, expectedSHA, destination string) error {
 			}
 		default:
 			return fmt.Errorf("unsupported task archive entry type %d", header.Typeflag)
+		}
+	}
+	return nil
+}
+
+// archiveRealDirsOrMissing requires every component of rel below dataDir that exists to be a real directory, never a
+// link, so a staging or payload path cannot be redirected out of the archive tree.
+func archiveRealDirsOrMissing(dataDir, rel string) error {
+	current := dataDir
+	for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("task archive path %s is not a real directory", current)
+		}
+	}
+	return nil
+}
+
+// archiveTaskComponent reports whether id can stand as one path component (the task directory's name).
+func archiveTaskComponent(id string) bool {
+	return id != "" && id != "." && id != ".." && filepath.IsLocal(id) && !strings.ContainsAny(id, `/\`) && filepath.Base(id) == id
+}
+
+// archiveTranscriptName reports whether name is a transcript of the exploration (any exploration when exploration
+// is negative), as stageTaskArchiveFiles selects them: one component named exp<id>-...
+func archiveTranscriptName(name string, exploration int64) bool {
+	if !archiveTaskComponent(name) || !strings.HasPrefix(name, "exp") {
+		return false
+	}
+	if exploration >= 0 {
+		return strings.HasPrefix(name, fmt.Sprintf("exp%d-", exploration))
+	}
+	digits, _, ok := strings.Cut(name[len("exp"):], "-")
+	if !ok || digits == "" {
+		return false
+	}
+	_, err := strconv.ParseUint(digits, 10, 63)
+	return err == nil
+}
+
+// checkJournal refuses a staging journal unless every move is one stageTaskArchiveFiles writes: the task's own
+// directory or one of its transcripts, each to its exact place under payload/files. Paths are compared as text with
+// the ones built here, so "..", absolute and foreign paths never match; the directories on the way must be real.
+func (s *taskArchiveFileStage) checkJournal() error {
+	// The staging directory is <data>/archives/tasks/.staging/<archive>; the data directory is derived from it, so a
+	// stage made anywhere else is refused.
+	dataDir := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(s.root))))
+	if s.root != filepath.Join(taskArchiveRoot(dataDir), ".staging", filepath.Base(s.root)) || s.payload != filepath.Join(s.root, "payload") {
+		return fmt.Errorf("task archive staging %s is not under the data directory's archive staging", s.root)
+	}
+	exploration := int64(-1)
+	if s.explorationKnown {
+		exploration = s.explorationID
+	}
+	taskID := s.journal.TaskID
+	if !archiveTaskComponent(taskID) {
+		return fmt.Errorf("task archive staging journal has an invalid task id %q", taskID)
+	}
+	for _, move := range s.journal.Moves {
+		ok := false
+		switch {
+		case move.Source == filepath.Join(dataDir, "tasks", taskID):
+			ok = move.Relative == filepath.Join("files", "tasks", taskID)
+		case filepath.Dir(move.Source) == filepath.Join(dataDir, "transcripts"):
+			name := filepath.Base(move.Source)
+			ok = archiveTranscriptName(name, exploration) && move.Relative == filepath.Join("files", "transcripts", name)
+		}
+		if !ok {
+			return fmt.Errorf("task archive staging journal %s has a path outside the task's files; left in place", s.root)
+		}
+	}
+	for _, rel := range []string{filepath.Join("payload", "files", "tasks"), filepath.Join("payload", "files", "transcripts")} {
+		if err := archiveRealDirsOrMissing(s.root, rel); err != nil {
+			return err
+		}
+	}
+	for _, rel := range []string{"tasks", "transcripts"} {
+		if err := archiveRealDirsOrMissing(dataDir, rel); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkRestoreJournal refuses a restore journal unless it belongs to its directory (<archive id>-...) and every move
+// is one installTaskArchiveFiles writes: files/tasks/<task> to tasks/<task>, files/transcripts/<name> to
+// transcripts/<name>.
+func checkRestoreJournal(dataDir, root, dirName string, journal archiveRestoreJournal) error {
+	if journal.ArchiveID <= 0 || journal.TaskID <= 0 || !strings.HasPrefix(dirName, fmt.Sprintf("%d-", journal.ArchiveID)) {
+		return fmt.Errorf("task archive restore journal %s does not belong to its directory; left in place", root)
+	}
+	taskID := strconv.FormatInt(journal.TaskID, 10)
+	for _, move := range journal.Moves {
+		ok := false
+		switch {
+		case move.Destination == filepath.Join(dataDir, "tasks", taskID):
+			ok = move.Source == filepath.Join(root, "files", "tasks", taskID)
+		case filepath.Dir(move.Destination) == filepath.Join(dataDir, "transcripts"):
+			name := filepath.Base(move.Destination)
+			ok = archiveTranscriptName(name, -1) && move.Source == filepath.Join(root, "files", "transcripts", name)
+		}
+		if !ok {
+			return fmt.Errorf("task archive restore journal %s has a path outside the task's files; left in place", root)
+		}
+	}
+	for _, rel := range []string{filepath.Join("files", "tasks"), filepath.Join("files", "transcripts")} {
+		if err := archiveRealDirsOrMissing(root, rel); err != nil {
+			return err
+		}
+	}
+	for _, rel := range []string{"tasks", "transcripts"} {
+		if err := archiveRealDirsOrMissing(dataDir, rel); err != nil {
+			return err
 		}
 	}
 	return nil

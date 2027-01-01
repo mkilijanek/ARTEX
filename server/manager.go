@@ -278,10 +278,12 @@ type Manager struct {
 	braveKey         string
 	tavilyKey        string
 	webSearchProxy   string
-	// globalProxy is the egress proxy all target traffic routes through
+	// globalProxy is the egress proxy for the target traffic the server sends itself
 	// (http/https/socks5, optional user:pass). Empty = direct. When traffic
 	// capture is on it becomes the MITM's upstream; when capture is off it is
-	// injected into WebFetch directly; tools reach it through the forwarder. See ProxyAddr.
+	// injected into WebFetch directly; local tools reach it through the forwarder. See ProxyAddr.
+	// Commands in sandbox task workers (ARTEX_SANDBOX=required) never use it: they leave through
+	// the task's egress proxy, which connects directly (GHSA-69mv-fq27-cmv9, docs/SANDBOX.md).
 	globalProxy string
 	// egress is the credential-free forwarder tools use while capture is off and a global proxy is
 	// set; egressAddr is the host:port tools are pointed at (the forwarder's address, or the default
@@ -299,8 +301,8 @@ const (
 	settingBraveKey            = "brave_search_api_key"
 	settingTavilyKey           = "tavily_search_api_key"
 	settingWebSearchProxy      = "web_search_proxy"
-	// settingGlobalProxy is the global egress proxy for all target traffic
-	// (http/https/socks5). Empty = direct. Distinct from web_search_proxy (which
+	// settingGlobalProxy is the global egress proxy for server-side target traffic
+	// (http/https/socks5; not sandboxed task commands). Empty = direct. Distinct from web_search_proxy (which
 	// only routes the search backend) and the per-profile LLM proxy.
 	settingGlobalProxy = "global_proxy"
 	settingWorkers     = "workers"
@@ -431,18 +433,14 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 		if err != nil {
 			log.Printf("[traffic] disabled: %v", err)
 		} else {
-			err = tr.RecoverHostDeleteStages(func(_ int64, taskID int64) (bool, error) {
-				if taskID <= 0 {
-					return false, errors.New("archived traffic staging log is missing the task ID")
-				}
-				task, taskErr := pg.GetTask(taskID)
-				if taskErr != nil {
-					return false, taskErr
-				}
-				// Archived/permanently deleted tasks are hidden from GetTask. A
-				// restored task is visible and needs the staged traffic put back.
-				return task == nil, nil
+			err = tr.RecoverHostDeleteStages(func(archiveID, taskID int64) (bool, error) {
+				return trafficArchiveCommitted(pg, archiveID, taskID)
 			})
+			if traffic.OnlyRejectedStages(err) {
+				// Refused journals are left in place with their files; nothing was replayed from them.
+				log.Printf("[traffic] start-up recovery refused delete-staging journals: %v", err)
+				err = nil
+			}
 			if err != nil {
 				_ = tr.Close()
 				_ = pg.Close()
