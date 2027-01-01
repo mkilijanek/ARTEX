@@ -99,7 +99,11 @@ func newSignalRig(t *testing.T) *signalRig {
 	s := &Server{m: m, jwtKey: key}
 	rt := newRouter(s)
 	s.registerSignalRoutes(rt)
-	return &signalRig{t: t, s: s, pg: pg, h: s.requireAuth(rt.mux), token: subjectTestToken(t, key, "ARTEX", time.Hour), logs: logs}
+	tok, err := signJWT(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &signalRig{t: t, s: s, pg: pg, h: s.requireAuth(rt.mux), token: tok, logs: logs}
 }
 
 func resetSignalRows(t *testing.T, pg *db.DB) {
