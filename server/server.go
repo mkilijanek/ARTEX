@@ -177,6 +177,8 @@ type triggeredRun struct {
 	taskDesc  string // task description (task-level, same across one task); rendered once when merged
 	taskGoal  string // task goal (task-level, same across one task); rendered once when merged
 	mergeable bool   // true for finding/goal event triggers (merge by taskID)
+	// taskIDs: every task whose events this run handles (several when merged); the run may open only these (GHSA-g669).
+	taskIDs []int64
 }
 
 // reportSkillSnapshot logs a failed skill snapshot set-up and raises the status warning (S13).
