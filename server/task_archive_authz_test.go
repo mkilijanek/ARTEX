@@ -226,6 +226,10 @@ func TestTaskArchiveRoutesNeedAToken(t *testing.T) {
 // Agents have no route or tool to archives (#673): the store functions that read, restore or delete an archive are
 // called only by the archive routes and the archive worker. A tool, an orchestration function or another route that
 // starts calling one fails here and needs its own authorization review.
+//
+// Start-up crash recovery of the worker (#941) also reads the archive: task_archive_manifest.go may read the row and
+// locate its package, and manager.go may call the traffic recovery resolver. Those files get exactly those names and
+// no others, and the recovery's own entry points are guarded like the store.
 func TestOnlyTheArchiveRoutesReachTheArchiveStore(t *testing.T) {
 	guarded := map[string]bool{
 		"ListTaskArchives": true, "GetTaskArchive": true, "GetTaskArchiveByTask": true, "ArchivedAggregateStats": true,
@@ -235,8 +239,14 @@ func TestOnlyTheArchiveRoutesReachTheArchiveStore(t *testing.T) {
 		"CompleteTaskArchive": true, "CompleteTaskArchiveRestore": true, "DeleteTaskArchiveStub": true,
 		// archive package files
 		"taskArchiveRoot": true, "taskArchivePath": true, "extractTaskArchivePackage": true,
+		// crash-recovery entry points that read an archive's row or package
+		"readVerifiedArchiveManifest": true, "managedArchivePackage": true, "trafficArchiveOutcome": true,
 	}
 	allowed := map[string]bool{"server/task_archives.go": true, "server/task_archive_package.go": true}
+	allowedNames := map[string]map[string]bool{
+		"server/task_archive_manifest.go": {"taskArchivePath": true, "GetTaskArchive": true, "readVerifiedArchiveManifest": true},
+		"server/manager.go":               {"trafficArchiveOutcome": true},
+	}
 	root, err := filepath.Abs("..")
 	if err != nil {
 		t.Fatal(err)
@@ -274,7 +284,7 @@ func TestOnlyTheArchiveRoutesReachTheArchiveStore(t *testing.T) {
 			case *ast.Ident:
 				name = fn.Name
 			}
-			if guarded[name] && !allowed[filepath.ToSlash(rel)] {
+			if file := filepath.ToSlash(rel); guarded[name] && !allowed[file] && !allowedNames[file][name] {
 				t.Errorf("%s calls %s: archive access outside the archive routes and worker needs an authorization review (#673)", rel, name)
 			}
 			return true
