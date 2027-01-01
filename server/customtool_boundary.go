@@ -363,16 +363,23 @@ func renderTemplateLit(tmpl string, params map[string]any) (string, []bool) {
 }
 
 var (
-	safeWord    = regexp.MustCompile(`^[a-z]{1,16}$`)
+	safeWord    = regexp.MustCompile(`^[a-z]{1,8}$`)
 	shortNumber = regexp.MustCompile(`^[0-9]{1,6}$`)
 	versionSeg  = regexp.MustCompile(`^v[0-9]+(\.[0-9]+){0,2}$`)
 )
+
+// routeWords are the few longer, common route words an approver needs to read; anything else over 8 letters is masked.
+var routeWords = map[string]bool{
+	"messages": true, "webhooks": true, "comments": true, "projects": true, "accounts": true, "sessions": true,
+	"customers": true, "documents": true, "incidents": true, "resources": true, "endpoints": true, "channels": true,
+	"sendmessage": true, "notifications": true, "repositories": true,
+}
 
 // visibleStoredText reports whether a piece of stored (template-literal) url text may be shown: default deny, so only
 // the shapes that cannot hold a useful secret: a short lower-case word, a version (v1, v2.3) or a number of at most six
 // digits. Everything else (a longer or mixed-case word, hyphenated words, hex, anything with digits) is masked.
 func visibleStoredText(seg string) bool {
-	return seg == "" || safeWord.MatchString(seg) || shortNumber.MatchString(seg) || versionSeg.MatchString(seg)
+	return seg == "" || routeWords[seg] || safeWord.MatchString(seg) || shortNumber.MatchString(seg) || versionSeg.MatchString(seg)
 }
 
 // maskStoredURL masks, default-deny, the parts of a rendered url that come from the tool's template text: every path
@@ -482,7 +489,11 @@ func maskStoredURL(rendered string, lit []bool) string {
 			pair := rendered[i:j]
 			if eq := strings.IndexByte(pair, '='); eq >= 0 {
 				vs := i + eq + 1
-				b.WriteString(pair[:eq+1])
+				if key := pair[:eq]; anyLit(i, i+eq) && !(allLit(i, i+eq) && visibleStoredText(key)) {
+					b.WriteString(maskedSecret + "=")
+				} else {
+					b.WriteString(pair[:eq+1])
+				}
 				if anyLit(vs, j) && !(allLit(vs, j) && visibleStoredText(rendered[vs:j])) {
 					b.WriteString(maskedSecret)
 				} else {

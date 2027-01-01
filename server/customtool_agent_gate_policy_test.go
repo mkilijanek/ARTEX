@@ -217,6 +217,9 @@ func TestAgentCustomCallAuditMasksStoredURLDefaultDeny(t *testing.T) {
 		{"a passphrase of words", "https://api.test/correct-horse-battery-staple/x", "correct-horse"},
 		{"a query value under an ordinary name", "https://api.test/x?k=SECRET2", "SECRET2"},
 		{"a query value under a secret name", "https://api.test/x?token=SECRET3", "SECRET3"},
+		{"a 12 letter path word", "https://api.test/abcdefghijkl/x", "abcdefghijkl"},
+		{"a 16 letter path word", "https://api.test/abcdefghijklmnop/x", "abcdefghijklmnop"},
+		{"a long query key", "https://api.test/x?abcdefghijklmnopqrst=1", "abcdefghijklmnopqrst"},
 		{"a fragment", "https://api.test/x#frag-SECRET4", "SECRET4"},
 		{"a host label", "https://SECRETSUB.api.test/x", "SECRETSUB"},
 		{"a digit host label", "https://k8f3a9.api.test/x", "k8f3a9"},
@@ -231,8 +234,8 @@ func TestAgentCustomCallAuditMasksStoredURLDefaultDeny(t *testing.T) {
 		})
 	}
 	t.Run("shown: short words, versions, short numbers, the registered domain, keys", func(t *testing.T) {
-		got := audit("https://www.api.test:8443/v1/users/42/items/v2.3?page=7&sort=asc", nil)
-		if got != "https://www.api.test:8443/v1/users/42/items/v2.3?page=7&sort=asc" {
+		got := audit("https://www.api.test:8443/v1/users/42/messages/v2.3?page=7&sort=asc", nil)
+		if got != "https://www.api.test:8443/v1/users/42/messages/v2.3?page=7&sort=asc" {
 			t.Fatalf("plain url changed: %q", got)
 		}
 	})
