@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/mkilijanek/artex/ipembed"
 )
 
 // Class is the scope classification of a host (ADR 0018 section 4.3).
@@ -294,12 +296,17 @@ func (g *Guard) CheckRedirect(ctx context.Context, base *url.URL, location strin
 	return d, u
 }
 
+// isForbiddenAddr reports whether a, or an IPv4 address embedded in it (ipembed.Forms),
+// is a never-dial control-plane address: an owned IPv6 translation prefix must not carry a
+// probe to loopback or 169.254.169.254.
 func isForbiddenAddr(a netip.Addr) bool {
-	a = normAddr(a)
-	if a.IsUnspecified() || a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsMulticast() {
-		return true
+	for _, f := range ipembed.Forms(normAddr(a)) {
+		if f.IsUnspecified() || f.IsLoopback() || f.IsLinkLocalUnicast() || f.IsMulticast() ||
+			slices.ContainsFunc(forbiddenRanges, func(p netip.Prefix) bool { return p.Contains(f) }) {
+			return true
+		}
 	}
-	return slices.ContainsFunc(forbiddenRanges, func(p netip.Prefix) bool { return p.Contains(a) })
+	return false
 }
 
 // ErrOutOfScope is a convenience error for callers that prefer errors to
