@@ -49,26 +49,12 @@ func allowLocalTargets() bool {
 	return v == "1" || strings.EqualFold(v, "true")
 }
 
-// metadataPrefixes are cloud metadata / platform service addresses (GHSA-3v2q): the
-// link-local IMDS and ECS credential endpoints, Alibaba Cloud metadata, Azure
-// wireserver, AWS IPv6 IMDS and GCP IPv6 metadata. They are refused in every spelling
-// even with the ARTEX_NOTIFY_ALLOW_LOCAL escape hatch, which exists for local relays,
-// not for credential services; the surrounding intranet ranges (100.64.0.0/10, ULA)
-// stay allowed.
-var metadataPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("169.254.169.254/32"),
-	netip.MustParsePrefix("169.254.170.2/32"),
-	netip.MustParsePrefix("100.100.100.200/32"),
-	netip.MustParsePrefix("168.63.129.16/32"),
-	netip.MustParsePrefix("fd00:ec2::254/128"),
-	netip.MustParsePrefix("fd20:ce::254/128"),
-}
-
 // isBlockedDialIP reports whether the target IP belongs to the ranges "not
 // allowed for delivery by default".
 //
 // Loopback, link-local (including the cloud metadata 169.254.169.254),
-// unspecified, multicast and the metadataPrefixes are rejected, in every spelling:
+// unspecified, "this network" 0.0.0.0/8, multicast and the cloud metadata endpoints (ipembed.MetadataPrefixes)
+// are rejected, in every spelling:
 // the address itself and every IPv4 address embedded in it (v4-mapped, NAT64,
 // 6to4, Teredo, ISATAP, IPv4-compatible; see ipembed.Forms), so that an IPv6
 // translation prefix cannot carry a refused IPv4 destination (GHSA-3v2q). RFC1918
@@ -84,7 +70,8 @@ func isBlockedDialIP(ip net.IP) bool {
 	}
 	for _, a := range ipembed.Forms(addr) {
 		if a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() ||
-			a.IsInterfaceLocalMulticast() || a.IsUnspecified() || a.IsMulticast() {
+			a.IsInterfaceLocalMulticast() || a.IsUnspecified() || a.IsMulticast() ||
+			(a.Is4() && a.As4()[0] == 0) { // 0.0.0.0/8 "this network" (GHSA-663x)
 			return true
 		}
 	}
@@ -92,20 +79,15 @@ func isBlockedDialIP(ip net.IP) bool {
 }
 
 // isMetadataIP reports whether ip, or an IPv4 address embedded in it, is a cloud
-// metadata service (metadataPrefixes). An unparsable address counts as one.
+// metadata service (ipembed.MetadataPrefixes, the list WebFetch refuses too). An
+// unparsable address counts as one. The escape hatch, which exists for local relays,
+// not for credential services, never opens these.
 func isMetadataIP(ip net.IP) bool {
 	addr, ok := netip.AddrFromSlice(ip)
 	if !ok {
 		return true
 	}
-	for _, a := range ipembed.Forms(addr) {
-		for _, p := range metadataPrefixes {
-			if p.Contains(a) {
-				return true
-			}
-		}
-	}
-	return false
+	return ipembed.IsMetadata(addr)
 }
 
 // blockInternalDial is the Control hook of the http.Transport dialer, checking
@@ -139,14 +121,22 @@ func blockInternalDial(_, address string, _ syscall.RawConn) error {
 }
 
 // notifyTransport adds only a dial guard on top of the default Transport. Clone
-// keeps all of the default tuning (connection pool, HTTP/2, timeouts, proxy,
-// etc.), avoiding changing other behaviors just to add one check.
+// keeps the default tuning (connection pool, HTTP/2, timeouts), avoiding changing
+// other behaviors just to add one check.
+//
+// The environment proxy (HTTP_PROXY / HTTPS_PROXY) is not used: a proxy receives the
+// dial, so blockInternalDial would check the proxy address and never the destination,
+// and a refused destination would be reached through the proxy. Checking the
+// destination before handing it to a proxy is not enough either, because the proxy
+// resolves the name again. Delivery goes direct, like the chat bridge and the Signal
+// clients.
 var notifyTransport = func() *http.Transport {
 	t, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
 		return &http.Transport{}
 	}
 	clone := t.Clone()
+	clone.Proxy = nil
 	clone.DialContext = (&net.Dialer{Timeout: 10 * time.Second, Control: blockInternalDial}).DialContext
 	return clone
 }()
@@ -357,15 +347,9 @@ func redactURLsInText(s string) string {
 // delivery code rather than copy it, so a fix to the guard reaches both
 // directions at once.
 
-// bridgeTransport is notifyTransport without the environment proxy. A proxy
-// would receive the dial, so blockInternalDial would see the proxy address and
-// a loopback or link-local target could still be reached through it. The
-// delivery transport is left as it is; the bridge goes direct.
-var bridgeTransport = func() *http.Transport {
-	clone := notifyTransport.Clone()
-	clone.Proxy = nil
-	return clone
-}()
+// bridgeTransport is the chat bridge's own copy of notifyTransport: the same dial
+// guard and no environment proxy.
+var bridgeTransport = notifyTransport.Clone()
 
 // NewGuardedClient returns a client with the delivery dial guard and redirect
 // policy (no environment proxy) and its own timeout. Long polling needs a

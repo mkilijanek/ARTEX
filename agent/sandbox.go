@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -324,20 +325,40 @@ func sandboxScopeDialContext(baseDial func(ctx context.Context, network, addr st
 	}
 }
 
-// sandboxScopeCheckRedirect runs the target policy's redirect check (which rewrites the hop's
-// URL to its canonical authority), then, in ARTEX_SANDBOX=required mode, the task's sandbox
-// scope on that same URL. Through a proxy the sandbox dialer sees only the proxy, so without
-// this a redirect hop's own destination would get one layer's decision. A refusal is a typed
-// SandboxEgressDenied for the hop; a context without task sandbox info allows no host.
+// sandboxScopeCheckURL checks rawURL against the task's sandbox scope in the canonical
+// form the target policy will judge and put on the wire (canonicalizeURL: lowercase,
+// no trailing dot, IDNA). It reports ok=false when the URL has no canonical form; the
+// target policy then refuses it without a lookup. The scope check resolves a name only
+// once the name is in scope, so an out-of-scope name never reaches a resolver.
+func sandboxScopeCheckURL(ctx context.Context, u *url.URL) (ok bool, err error) {
+	c := *u
+	if canonicalizeURL(&c) != nil {
+		return false, nil
+	}
+	return true, SandboxEgressPolicy(ctx).CheckURL(ctx, c.String())
+}
+
+// sandboxScopeCheckRedirect runs, in ARTEX_SANDBOX=required mode, the task's sandbox scope
+// on a redirect hop, then the target policy's redirect check (which rewrites the hop's URL to
+// its canonical authority). The scope goes first, on the canonical form, so the target policy
+// never resolves an out-of-scope hop name (GHSA-xwfw-pfg9-9rrw). Through a proxy the sandbox
+// dialer sees only the proxy, so without this a redirect hop's own destination would get one
+// layer's decision. A refusal is a typed SandboxEgressDenied for the hop; a context without
+// task sandbox info allows no host.
 func sandboxScopeCheckRedirect(next func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
+		if !SandboxRequired() {
+			return next(req, via)
+		}
+		ok, err := sandboxScopeCheckURL(req.Context(), req.URL)
+		if err != nil {
+			return SandboxRefusal(len(via))
+		}
 		if err := next(req, via); err != nil {
 			return err
 		}
-		if !SandboxRequired() {
-			return nil
-		}
-		if err := SandboxEgressPolicy(req.Context()).CheckURL(req.Context(), req.URL.String()); err != nil {
+		if !ok {
+			// No canonical form, yet the target policy admitted it: refuse (fail closed).
 			return SandboxRefusal(len(via))
 		}
 		return nil
@@ -345,7 +366,9 @@ func sandboxScopeCheckRedirect(next func(*http.Request, []*http.Request) error) 
 }
 
 // sandboxScopeWebFetchTool gates WebFetch inputs against the calling task's egress
-// policy before Norma issues any HTTP request. Outside required mode it is a no-op.
+// policy before the target policy resolves anything and before Norma issues any HTTP
+// request: it wraps policyWebFetch, so an out-of-scope name is refused without a DNS
+// lookup on the panel (GHSA-xwfw-pfg9-9rrw). Outside required mode it is a no-op.
 type sandboxScopeWebFetchTool struct {
 	actool.CoreTool
 }
@@ -361,7 +384,18 @@ func (t *sandboxScopeWebFetchTool) Call(ctx context.Context, input json.RawMessa
 		if _, ok := SandboxRunInfoFromContext(ctx); !ok {
 			return actool.Errorf("Error: sandbox WebFetch blocked: missing task sandbox context (no local fallback)"), nil
 		}
-		if err := SandboxEgressPolicy(ctx).CheckURL(ctx, in.URL); err != nil {
+		u, err := url.Parse(strings.TrimSpace(in.URL))
+		if err != nil {
+			return actool.Errorf(SandboxRefusal(0).Error()), nil
+		}
+		ok, err := sandboxScopeCheckURL(ctx, u)
+		if !ok && u.Scheme != "http" && u.Scheme != "https" {
+			// Not a URL the target policy judges: the scope refuses it by scheme or host.
+			err = SandboxEgressPolicy(ctx).CheckURL(ctx, in.URL)
+		}
+		// An http(s) URL without a canonical form goes on to the target policy, which
+		// refuses it (TargetInvalid) before any lookup.
+		if err != nil {
 			// Typed, fixed reason: the sandbox's text names hosts and resolved addresses.
 			return actool.Errorf(SandboxRefusal(0).Error()), nil
 		}

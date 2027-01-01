@@ -664,12 +664,21 @@ func TestReportExportWritesOneContentFreeAuditLine(t *testing.T) {
 	if l, code := line("activity=bogus"); code != 400 || !strings.HasSuffix(l, "result=denied") {
 		t.Fatalf("bad parameter line (%d): %q", code, l)
 	}
-	// a request the global middleware lets through (token in a cookie) is refused by the route and audited
+	// a request the global middleware lets through (token in the query) is refused by the route and audited
 	if l, code := line("", func(r *http.Request) {
 		r.Header.Del("Authorization")
-		r.AddCookie(&http.Cookie{Name: "artex_token", Value: e.token})
+		r.URL.RawQuery = "token=" + e.token
 	}); code != 401 || !strings.HasSuffix(l, "result=denied") {
-		t.Fatalf("cookie-only line (%d): %q", code, l)
+		t.Fatalf("query-token line (%d): %q", code, l)
+	}
+	// a token only in the cookie is no credential at all (GHSA-722v-v7rm-x93c): the global authentication answers,
+	// so the route writes no audit line
+	buf.Reset()
+	if w := e.export(x.task, "", func(r *http.Request) {
+		r.Header.Del("Authorization")
+		r.AddCookie(&http.Cookie{Name: "artex_token", Value: e.token})
+	}); w.Code != 401 || len(auditLines(buf.String())) != 0 {
+		t.Fatalf("cookie-only request: status %d, audit lines:\n%s", w.Code, buf.String())
 	}
 	reportExportMaxBytes = 2048
 	if l, code := line(""); code != 413 || !strings.HasSuffix(l, "result=limit") {
