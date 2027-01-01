@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/mkilijanek/artex/ipembed"
 	"gopkg.in/yaml.v3"
 )
 
@@ -259,13 +260,17 @@ func (s *Scope) IsUnderSeed(name string) bool { return underAny(name, s.SeedDoma
 // IsExcludedName reports whether name equals or is under an excluded domain.
 func (s *Scope) IsExcludedName(name string) bool { return underAny(name, s.Exclusions.Domains) }
 
-// IsExcludedAddr reports whether a is an excluded IP or inside an excluded CIDR.
+// IsExcludedAddr reports whether a, or an IPv4 address embedded in it (NAT64, 6to4,
+// Teredo, ISATAP, IPv4-compatible; see ipembed.Forms), is an excluded IP or inside
+// an excluded CIDR: a translator delivers a probe of the IPv6 form to that IPv4 host.
+// Only this deny check reads embedded forms; IsOwnedAddr never does.
 func (s *Scope) IsExcludedAddr(a netip.Addr) bool {
-	a = normAddr(a)
-	if slices.Contains(s.Exclusions.IPs, a) {
-		return true
+	for _, f := range ipembed.Forms(normAddr(a)) {
+		if slices.Contains(s.Exclusions.IPs, f) || prefixesContain(s.Exclusions.CIDRs, f) {
+			return true
+		}
 	}
-	return prefixesContain(s.Exclusions.CIDRs, a)
+	return false
 }
 
 // IsOwnedAddr reports whether a is inside an owned CIDR.

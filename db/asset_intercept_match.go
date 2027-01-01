@@ -6,11 +6,13 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 
 	"golang.org/x/net/idna"
 
 	"github.com/mkilijanek/artex/ipembed"
+	"github.com/mkilijanek/artex/sandbox/ipmatch"
 )
 
 // Matching/enforcement layer for asset interception rules. asset_intercept.go only
@@ -53,7 +55,10 @@ func (r AssetInterceptRule) Reason() string {
 // candidates, and returns the concrete matched value. The candidates are already
 // canonical (gateCandidates); the rule's pattern is canonicalised here the same way, so
 // any spelling of a rule matches any spelling of its target (#842, GHSA-3vq4).
-func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) {
+// block is true for a block rule, which is handed every reading of an address
+// (gateCandidates.ipsAll) and tests them all; an allow rule (block false) is handed
+// the address in its own reading only (ipsOwn), so no alternative spelling widens it.
+func matchOne(r AssetInterceptRule, domains, ips, urls []string, block bool) (string, bool) {
 	p := strings.TrimSpace(r.Pattern)
 	if p == "" {
 		return "", false
@@ -81,7 +86,7 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 			}
 		}
 	case "exact_url":
-		cp := canonicalGateURL(p)
+		cp := canonicalGateURL(p, false)
 		for _, u := range urls {
 			if u == p || u == cp {
 				return u, true
@@ -96,18 +101,17 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 			}
 		}
 	case "fuzzy_ip":
-		lp := strings.ToLower(p)
-		for _, ip := range ips {
-			if ip != "" && strings.Contains(strings.ToLower(ip), lp) {
-				return ip, true
-			}
+		// Parsed addresses, not substrings (GHSA-5m26): "::1" is every spelling of ::1
+		// and not 2001:db8::1. A block rule also tests every reading a resolver or
+		// tool may give the text (inet_aton forms) and every embedded IPv4 form;
+		// an allow rule only the address itself.
+		f, ok := ipmatch.ParseFuzzy(p)
+		if !ok {
+			return "", false
 		}
-		// An expanded / upper-case IPv6 pattern names the same address prefix only when
-		// it parses; compare it in canonical form too.
-		if pa, err := netip.ParseAddr(p); err == nil {
-			cp := pa.WithZone("").Unmap().String()
-			for _, ip := range ips {
-				if ip != "" && strings.Contains(ip, cp) {
+		for _, ip := range ips {
+			for _, a := range candidateAddrs(ip, block) {
+				if f.Match(a) {
 					return ip, true
 				}
 			}
@@ -164,21 +168,40 @@ func idnaMapOnly(p string) (string, error) {
 	return strings.ToLower(m), nil
 }
 
-// gateCandidatesEmbed canonicalises the gate's candidates the way egress judges and dials a
-// host (CanonicalEgressHost): IDNA to ASCII, lower case, trailing dots stripped, IP
-// spellings in netip form, a name that is an IPv4 literal to getaddrinfo moved to the
-// IPs. A URL is reduced to scheme://canonical-host[:port]/path... and its host added to
-// the domain or IP candidates. bad lists the hosts that cannot be canonicalised.
-// embed lists the IPv4 addresses embedded in an
-// IPv6 candidate (ipembed.Forms: NAT64, 6to4, Teredo, ISATAP, IPv4-compatible). Embedded
-// forms are matched against block rules only: an extra form makes a block check
-// stricter, but must never satisfy an allow rule.
+// gateCands is the gate's candidate set after canonicalisation.
 //
-// IP fields are canonicalised as egress canonicalises a host (CanonicalEgressHost):
-// besides netip forms that covers the legacy IPv4 spellings getaddrinfo accepts
-// (inet_aton: "127.1", "2130706433", "0x7f.1", "0177.0.0.1"). A value in an IP field
-// that is still not an address is reported in bad and badIP (fail closed).
-func gateCandidatesEmbed(domains, ips, urls []string) (cd, ci, cu, embed, bad, badIP []string) {
+// Every address is judged the way egress judges and dials a host (CanonicalEgressHost),
+// and the block and allow sides see different readings of it (#961 semantics):
+//
+//   - ipsAll (block rules): every reading of an address: its own parse, its
+//     inet_aton reading ("127.1", "2130706433", "0x7f.1", "0177.0.0.1": what a resolver
+//     dials) and every IPv4 embedded in an IPv6 form (ipembed.Forms: NAT64, 6to4,
+//     Teredo, ISATAP, IPv4-compatible). An extra reading only makes a block check
+//     stricter.
+//   - ipsOwn (allow rules): the address in its own reading only (ipmatch.ParseAddrLoose),
+//     so no alternative spelling, and no embedded form, can satisfy an allow rule.
+//   - urlsAll / urlsOwn: the same split for URLs. A URL is reduced to
+//     scheme://canonical-host[:port]/path...; in urlsOwn an IP-literal host is only
+//     rewritten to its own reading, never to its inet_aton reading.
+//
+// domains are canonical host names. A host or IP field egress cannot read is listed in
+// bad (and, for an IP field, in badIP): the gate refuses it while any rule is enabled
+// (fail closed).
+type gateCands struct {
+	domains, ipsAll, ipsOwn, urlsAll, urlsOwn []string
+	bad, badIP                                []string
+}
+
+func addrStrings(as []netip.Addr) []string {
+	out := make([]string, 0, len(as))
+	for _, a := range as {
+		out = append(out, a.WithZone("").Unmap().String())
+	}
+	return out
+}
+
+func gateCandidates(domains, ips, urls []string) gateCands {
+	var g gateCands
 	seen := map[string]bool{}
 	add := func(dst *[]string, kind, v string) {
 		if v == "" || seen[kind+"\x00"+v] {
@@ -187,14 +210,18 @@ func gateCandidatesEmbed(domains, ips, urls []string) (cd, ci, cu, embed, bad, b
 		seen[kind+"\x00"+v] = true
 		*dst = append(*dst, v)
 	}
-	addIP := func(a netip.Addr) {
-		a = a.WithZone("").Unmap()
-		add(&ci, "i", a.String())
-		for _, f := range ipembed.Forms(a)[1:] {
-			if !seen["i\x00"+f.String()] {
-				add(&embed, "e", f.String())
-			}
+	addIPs := func(h string) bool {
+		all := candidateAddrs(h, true)
+		if len(all) == 0 {
+			return false
 		}
+		for _, s := range addrStrings(all) {
+			add(&g.ipsAll, "ia", s)
+		}
+		for _, s := range addrStrings(ownAddrs(h)) {
+			add(&g.ipsOwn, "io", s)
+		}
+		return true
 	}
 	host := func(h string) {
 		h = strings.TrimSpace(h)
@@ -203,15 +230,14 @@ func gateCandidatesEmbed(domains, ips, urls []string) (cd, ci, cu, embed, bad, b
 		}
 		c, ok := CanonicalEgressHost(h)
 		if !ok {
-			bad = append(bad, h)
-			add(&cd, "d", c)
+			g.bad = append(g.bad, h)
+			add(&g.domains, "d", c)
 			return
 		}
-		if a, err := netip.ParseAddr(c); err == nil {
-			addIP(a)
+		if addIPs(h) {
 			return
 		}
-		add(&cd, "d", c)
+		add(&g.domains, "d", c)
 	}
 	for _, d := range domains {
 		host(d)
@@ -221,46 +247,87 @@ func gateCandidatesEmbed(domains, ips, urls []string) (cd, ci, cu, embed, bad, b
 		if ip == "" {
 			continue
 		}
-		if c, ok := CanonicalEgressHost(ip); ok {
-			if a, err := netip.ParseAddr(c); err == nil {
-				addIP(a)
-				continue
-			}
+		if !addIPs(ip) {
+			g.bad = append(g.bad, ip)
+			g.badIP = append(g.badIP, ip)
 		}
-		bad = append(bad, ip)
-		badIP = append(badIP, ip)
-		add(&ci, "i", strings.ToLower(ip))
 	}
 	for _, u := range urls {
 		u = strings.TrimSpace(u)
 		if u == "" {
 			continue
 		}
-		add(&cu, "u", u)
-		if c := canonicalGateURL(u); c != "" {
-			add(&cu, "u", c)
-		}
+		add(&g.urlsAll, "ua", u)
+		add(&g.urlsOwn, "uo", u)
+		add(&g.urlsAll, "ua", canonicalGateURL(u, false))
+		add(&g.urlsOwn, "uo", canonicalGateURL(u, true))
 		// The host is read the way a browser or a WHATWG parser reads it, not only the
 		// way net/url does: no scheme means http, "\\" ends the authority like "/", and
 		// percent-escapes in the host are decoded ("whitehouse%2Egov"). A URL with no
 		// host that can be read is refused while rules are enabled (fail closed).
 		scheme, h, port, rest, ok := gateURLParts(u)
 		if !ok {
-			bad = append(bad, u)
+			g.bad = append(g.bad, u)
 			continue
 		}
 		host(h)
-		if c, cok := CanonicalEgressHost(h); cok {
-			if a, err := netip.ParseAddr(c); err == nil && a.Is6() {
-				c = "[" + c + "]"
+		for _, own := range []bool{false, true} {
+			if c, cok := gateURLHost(h, own); cok {
+				if port != "" {
+					c += ":" + port
+				}
+				if own {
+					add(&g.urlsOwn, "uo", scheme+"://"+c+rest)
+				} else {
+					add(&g.urlsAll, "ua", scheme+"://"+c+rest)
+				}
 			}
-			if port != "" {
-				c += ":" + port
-			}
-			add(&cu, "u", scheme+"://"+c+rest)
 		}
 	}
-	return cd, ci, cu, embed, bad, badIP
+	return g
+}
+
+// ownAddrs is the reading an allow rule may be matched against: the address as written
+// (ipmatch.ParseAddrLoose), and only when egress dials the same address. A spelling the
+// two readings disagree on ("010.0.0.1" is 10.0.0.1 to ParseAddrLoose's decimal reading
+// and 8.0.0.1 to getaddrinfo's octal one) has no own reading: no allow rule matches it,
+// while block rules still test both readings (candidateAddrs).
+func ownAddrs(s string) []netip.Addr {
+	own := candidateAddrs(s, false)
+	if len(own) == 0 {
+		return nil
+	}
+	c, ok := CanonicalEgressHost(strings.Trim(strings.TrimSpace(s), "[]"))
+	if !ok {
+		return nil
+	}
+	if ca, err := netip.ParseAddr(c); err != nil || ca.WithZone("").Unmap() != own[0] {
+		return nil
+	}
+	return own
+}
+
+// gateURLHost returns the host of a URL as it is written into a canonical URL
+// candidate, IPv6 in brackets. The all reading is CanonicalEgressHost (inet_aton
+// included). The own reading keeps an address in its own parse; an IP-literal host
+// that only has an inet_aton reading gets none (ok false), so it cannot stand for an
+// allowed URL.
+func gateURLHost(h string, own bool) (string, bool) {
+	c, ok := CanonicalEgressHost(h)
+	if !ok {
+		return "", false
+	}
+	if own {
+		if a := ownAddrs(h); len(a) > 0 {
+			c = a[0].WithZone("").Unmap().String()
+		} else if len(candidateAddrs(h, true)) > 0 {
+			return "", false
+		}
+	}
+	if a, err := netip.ParseAddr(c); err == nil && a.Is6() {
+		c = "[" + c + "]"
+	}
+	return c, true
 }
 
 // gateURLSchemeRE matches a scheme and the slashes or backslashes after it ("http://",
@@ -306,18 +373,16 @@ func gateURLParts(raw string) (scheme, host, port, rest string, ok bool) {
 }
 
 // canonicalGateURL rewrites a URL's host to its canonical form (lower-case scheme and
-// host, IDNA to ASCII); "" when the URL or its host cannot be canonicalised.
-func canonicalGateURL(raw string) string {
+// host, IDNA to ASCII); "" when the URL or its host cannot be canonicalised. own
+// selects the host reading, see gateURLHost.
+func canonicalGateURL(raw string, own bool) string {
 	pu, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || pu.Host == "" {
 		return ""
 	}
-	c, ok := CanonicalEgressHost(pu.Hostname())
+	c, ok := gateURLHost(pu.Hostname(), own)
 	if !ok {
 		return ""
-	}
-	if a, err := netip.ParseAddr(c); err == nil && a.Is6() {
-		c = "[" + c + "]"
 	}
 	if port := pu.Port(); port != "" {
 		c += ":" + port
@@ -330,21 +395,61 @@ func canonicalGateURL(raw string) string {
 // MatchAssetInterceptRules returns the first enabled rule matching the given
 // domain/IP/URL candidates, plus the concrete matched value.
 // Used by insert_assets to match raw input (assetInputItem not yet persisted).
+// The rules are block rules: every reading of an address is tested.
 func MatchAssetInterceptRules(rules []AssetInterceptRule, domains, ips, urls []string) (AssetInterceptRule, string, bool) {
-	cd, ci, cu, embed, _, _ := gateCandidatesEmbed(domains, ips, urls)
-	return matchCanonical(rules, cd, append(ci, embed...), cu)
+	g := gateCandidates(domains, ips, urls)
+	return matchBlockRules(rules, g.domains, g.ipsAll, g.urlsAll)
 }
 
-func matchCanonical(rules []AssetInterceptRule, domains, ips, urls []string) (AssetInterceptRule, string, bool) {
+// matchBlockRules matches canonical candidates against block rules.
+func matchBlockRules(rules []AssetInterceptRule, domains, ips, urls []string) (AssetInterceptRule, string, bool) {
 	for _, r := range rules {
 		if !r.Enabled {
 			continue
 		}
-		if v, ok := matchOne(r, domains, ips, urls); ok {
+		if v, ok := matchOne(r, domains, ips, urls, true); ok {
 			return r, v, true
 		}
 	}
 	return AssetInterceptRule{}, "", false
+}
+
+// matchAllowRules is matchBlockRules for allow rules: an address is compared in its
+// own reading only (the caller passes ipsOwn / urlsOwn), so an alternative spelling
+// cannot widen an allow rule.
+func matchAllowRules(rules []AssetInterceptRule, domains, ips, urls []string) bool {
+	for _, r := range rules {
+		if r.Enabled {
+			if _, ok := matchOne(r, domains, ips, urls, false); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// candidateAddrs returns the addresses an IP candidate as written may stand for:
+// its loose parse (brackets, zone, v4-mapped, decimal leading zeros) and, for a
+// block check, its inet_aton reading (octal/hex/short forms, what a resolver
+// dials) and every embedded IPv4 form.
+func candidateAddrs(s string, block bool) []netip.Addr {
+	var out []netip.Addr
+	if a, ok := ipmatch.ParseAddrLoose(s); ok {
+		out = append(out, a)
+	}
+	if !block {
+		return out
+	}
+	if c, ok := CanonicalEgressHost(strings.Trim(strings.TrimSpace(s), "[]")); ok {
+		if a, err := netip.ParseAddr(c); err == nil && !slices.Contains(out, a) {
+			out = append(out, a)
+		}
+	}
+	var forms []netip.Addr
+	for _, a := range out {
+		forms = append(forms, ipembed.Forms(a)...)
+	}
+	return forms
 }
 
 // interceptCandidates extracts a persisted asset's domain/IP/URL candidates for
@@ -420,21 +525,21 @@ type AssetGateDecision struct {
 // (i.e. no whitelist, everything is allowed), so that "no allow rules
 // configured" does not block every asset.
 func EvaluateAssetGate(blockRules, allowRules []AssetInterceptRule, domains, ips, urls []string) AssetGateDecision {
-	cd, ci, cu, embed, bad, badIP := gateCandidatesEmbed(domains, ips, urls)
-	if rule, _, ok := matchCanonical(blockRules, cd, append(append([]string(nil), ci...), embed...), cu); ok {
+	g := gateCandidates(domains, ips, urls)
+	if rule, _, ok := matchBlockRules(blockRules, g.domains, g.ipsAll, g.urlsAll); ok {
 		return AssetGateDecision{Allowed: false, Reason: rule.Reason()}
 	}
 	// A host egress could not canonicalise cannot be judged against the rules: with any
 	// rule enabled it is refused (fail closed), never waved through.
-	if len(bad) > 0 && (hasEnabledRule(blockRules) || hasEnabledRule(allowRules)) {
-		if len(badIP) > 0 {
+	if len(g.bad) > 0 && (hasEnabledRule(blockRules) || hasEnabledRule(allowRules)) {
+		if len(g.badIP) > 0 {
 			// Same guidance as ValidateAssetIP, so the agent can fix the item.
-			return AssetGateDecision{Allowed: false, Reason: fmt.Sprintf("%v (the task's interception rules cannot be applied to it)", ValidateAssetIP(badIP[0]))}
+			return AssetGateDecision{Allowed: false, Reason: fmt.Sprintf("%v (the task's interception rules cannot be applied to it)", ValidateAssetIP(g.badIP[0]))}
 		}
-		return AssetGateDecision{Allowed: false, Reason: fmt.Sprintf("Host or address %q cannot be canonicalised, so the task's interception rules cannot be applied", bad[0])}
+		return AssetGateDecision{Allowed: false, Reason: fmt.Sprintf("Host or address %q cannot be canonicalised, so the task's interception rules cannot be applied", g.bad[0])}
 	}
 	if hasEnabledRule(allowRules) {
-		if _, _, ok := matchCanonical(allowRules, cd, ci, cu); !ok {
+		if !matchAllowRules(allowRules, g.domains, g.ipsOwn, g.urlsOwn) {
 			return AssetGateDecision{Allowed: false, Reason: "Not in the task's allowed (whitelist) scope; testing is not permitted"}
 		}
 	}

@@ -106,8 +106,51 @@ func TestAssetGateAllowRulesCanonical(t *testing.T) {
 	// value that is not an address is refused while rules are enabled (fail closed);
 	// an IPv4 embedded in an IPv6 candidate never satisfies an allow rule.
 	allowIP := []AssetInterceptRule{{Kind: "cidr", Pattern: "203.0.113.0/24", Enabled: true}}
-	if got := EvaluateAssetGate(nil, allowIP, nil, []string{"0313.0.0161.7"}, nil); !got.Allowed {
-		t.Errorf("octal spelling of an allowed address refused: %s", got.Reason)
+	// #961 semantics: an allow rule sees an address in its own reading only. The
+	// inet_aton (octal/hex/short) reading of a value is not its own reading, so it
+	// cannot satisfy an allow rule (it could be dialled as a different address), while
+	// a block rule still sees it.
+	for _, v := range []string{"0313.0.0161.7", "0xcb.0x0.0x71.0x7", "3405803783"} {
+		if got := EvaluateAssetGate(nil, allowIP, nil, []string{v}, nil); got.Allowed {
+			t.Errorf("inet_aton spelling %q of an allowed address satisfied the allow rule", v)
+		}
+		if got := EvaluateAssetGate(nil, allowIP, nil, []string{v}, []string{"http://" + v + "/"}); got.Allowed {
+			t.Errorf("inet_aton spelling %q of an allowed address satisfied the allow rule via URL", v)
+		}
+		blockIP := []AssetInterceptRule{{Kind: "cidr", Pattern: "203.0.113.0/24", Enabled: true}}
+		if got := EvaluateAssetGate(blockIP, nil, nil, []string{v}, nil); got.Allowed {
+			t.Errorf("inet_aton spelling %q of a blocked address passed the block rule", v)
+		}
+	}
+	// A leading-zero spelling is 10.0.0.1 to a decimal reader and 8.0.0.1 to getaddrinfo
+	// (octal): it has no own reading, so no allow rule admits it by any field, while the
+	// plain spelling is allowed and a block rule still sees the octal reading.
+	for _, allow := range []AssetInterceptRule{
+		{Kind: "cidr", Pattern: "10.0.0.0/8", Enabled: true},
+		{Kind: "exact_ip", Pattern: "10.0.0.1", Enabled: true},
+		{Kind: "fuzzy_ip", Pattern: "10.0.0.", Enabled: true},
+	} {
+		rs := []AssetInterceptRule{allow}
+		if got := EvaluateAssetGate(nil, rs, nil, []string{"010.0.0.1"}, nil); got.Allowed {
+			t.Errorf("%s allow: ambiguous 010.0.0.1 admitted via the ip field", allow.Kind)
+		}
+		if got := EvaluateAssetGate(nil, rs, []string{"010.0.0.1"}, nil, nil); got.Allowed {
+			t.Errorf("%s allow: ambiguous 010.0.0.1 admitted via the domain field", allow.Kind)
+		}
+		if got := EvaluateAssetGate(nil, rs, nil, nil, []string{"http://010.0.0.1/"}); got.Allowed {
+			t.Errorf("%s allow: ambiguous 010.0.0.1 admitted via a URL host", allow.Kind)
+		}
+		if got := EvaluateAssetGate(nil, rs, nil, []string{"10.0.0.1"}, nil); !got.Allowed {
+			t.Errorf("%s allow: plain 10.0.0.1 refused: %s", allow.Kind, got.Reason)
+		}
+	}
+	if got := EvaluateAssetGate([]AssetInterceptRule{{Kind: "cidr", Pattern: "8.0.0.0/8", Enabled: true}}, nil, nil, []string{"010.0.0.1"}, nil); got.Allowed {
+		t.Error("block 8.0.0.0/8 missed the octal reading of 010.0.0.1")
+	}
+	for _, v := range []string{"203.0.113.7", "::ffff:203.0.113.7", "[::ffff:203.0.113.7]"} {
+		if got := EvaluateAssetGate(nil, allowIP, nil, []string{v}, nil); !got.Allowed {
+			t.Errorf("own reading %q of an allowed address refused: %s", v, got.Reason)
+		}
 	}
 	for _, bad := range []string{"127.0.0.1.evil", "0x7g.1", "1.2.3.4.5", "999.1.1.1"} {
 		if got := EvaluateAssetGate(rulesBlockLoopback, nil, nil, []string{bad}, nil); got.Allowed {

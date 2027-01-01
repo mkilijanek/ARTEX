@@ -3,31 +3,53 @@ package server
 import (
 	"context"
 	"net/http"
+	"sync"
 	"testing"
-	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/sandbox"
 )
 
-// Test helpers for the account model. Tokens are issued by the server with uid and tv; a token without them is the
-// legacy token of the single-operator releases. signJWT keeps the old name for the many tests that need "a valid
-// administrator token": it issues the legacy token, which the server accepts for the administrator row at token
-// version 0 (the migration's state). TestMain seeds that row.
+// Test helpers for the account model. The legacy sub-only token of the single-operator releases is refused
+// (GHSA-wvw6-2jj4-h35g), so every test token is minted by the server's own issueToken. signJWT keeps its name for the
+// many tests that need "a valid administrator token": it reads the administrator row as it is now (a test may have
+// recreated it) and issues that row's token.
 
 // testAdminPassword is the password of the administrator row seeded by seedTestAdmin.
 const testAdminPassword = "correct horse battery"
 
-// signJWT issues a legacy 7-day HS256 token (sub only) for the administrator ARTEX.
+var (
+	tokenDBOnce sync.Once
+	tokenDB     *db.DB
+)
+
+// signJWT issues, with issueToken, a 7-day session token for the current administrator row of the package test
+// database (testDSN). A test whose server runs on another database (dbtest.TempDatabase) uses signAdminJWT. Without a
+// database (a test that signs with a key the server does not use) it signs for account 1.
 func signJWT(key []byte) (string, error) {
-	return jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
-		Subject:   "ARTEX",
-		ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
-		IssuedAt:  jwt.NewNumericDate(time.Now()),
-	}).SignedString(key)
+	tokenDBOnce.Do(func() {
+		if dsn := testDSN(); dsn != "" {
+			tokenDB, _ = db.Open(dsn)
+		}
+	})
+	u := &db.User{ID: 1, Username: "ARTEX"}
+	if tokenDB != nil {
+		if row, err := tokenDB.AdminUser(context.Background()); err == nil {
+			u = row
+		}
+	}
+	return (&Server{jwtKey: key}).issueToken(u)
+}
+
+// signAdminJWT issues, with issueToken, a session token for the administrator row of s's own database.
+func signAdminJWT(s *Server) (string, error) {
+	u, err := s.m.pg.AdminUser(context.Background())
+	if err != nil {
+		return "", err
+	}
+	return s.issueToken(u)
 }
 
 // seedTestAdmin makes the database hold exactly the state the migration leaves for an upgraded install: one active
@@ -43,10 +65,12 @@ INSERT INTO users (username, display_name, password_hash, role, password_changed
 VALUES ('ARTEX', 'ARTEX', $1, 'admin', now()) ON CONFLICT DO NOTHING`, string(hash)); err != nil {
 		return err
 	}
-	_, err = pg.ExecContext(ctx, `
+	if _, err = pg.ExecContext(ctx, `
 UPDATE users SET token_version = 0, disabled_at = NULL, must_change_password = false, password_hash = $1
-WHERE role = 'admin' AND deleted_at IS NULL`, string(hash))
-	return err
+WHERE role = 'admin' AND deleted_at IS NULL`, string(hash)); err != nil {
+		return err
+	}
+	return nil
 }
 
 // restoreTestAdmin re-seeds the administrator when the test ends and removes the analysts the test created, so a test

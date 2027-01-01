@@ -11,7 +11,9 @@ import "net/netip"
 // local-use 64:ff9b:1::/48 (RFC 8215, at every RFC 6052 prefix length an operator may
 // pick inside it: /48, /56, /64, /96), 6to4 2002::/16, Teredo 2001::/32 (server and
 // de-obfuscated client), ISATAP interface identifiers (::0:5efe:a.b.c.d and
-// ::200:5efe:a.b.c.d) and the deprecated IPv4-compatible ::a.b.c.d. Callers that must
+// ::200:5efe:a.b.c.d), the SIIT IPv4-translated ::ffff:0:a.b.c.d (RFC 6145, RFC 7915;
+// distinct from v4-mapped ::ffff:a.b.c.d, which Unmap handles) and the deprecated
+// IPv4-compatible ::a.b.c.d. Callers that must
 // not be bypassed by an address spelling (denylist, block rules) test every form. An
 // extra form only ever makes such a check stricter, so where the embedding length is
 // unknown every candidate is returned.
@@ -51,6 +53,9 @@ func Forms(ip netip.Addr) []netip.Addr {
 		// Teredo (RFC 4380 §4): server in bits 32-63, client inverted in bits 96-127.
 		add([4]byte(b[4:8]))
 		add([4]byte{^b[12], ^b[13], ^b[14], ^b[15]})
+	case allZero(b[0:8]) && b[8] == 0xff && b[9] == 0xff && b[10] == 0x00 && b[11] == 0x00:
+		// SIIT IPv4-translated ::ffff:0:0:0/96.
+		add([4]byte(b[12:16]))
 	case allZero(b[0:12]):
 		add([4]byte(b[12:16]))
 	}
