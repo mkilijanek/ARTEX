@@ -402,6 +402,14 @@ scope entries or allow rules. Porting the approval record is a follow-up.
     list, or in a here-string of `read`;
   - a bare expansion in the value of a plain assignment to a name that is not a bash shell variable.
 
+  Text that bash takes from the file system or the environment while it expands a word is a value of the same
+  kind: an unquoted `*`, `?` or `[...]`, an extended glob when `shopt` is mentioned, `~` and `$"..."`. External
+  commands may take such a word (`ls *.txt`); a builtin or a program name may not, so `cd ~/proj`,
+  `test -d ~/x`, `[ -f ~/x ]` and `source ~/.profile` are refused (write the path out). A builtin argument or a
+  command word spelled by a brace expansion is refused too. The prefixes `time`, `command`, `builtin`, `exec`,
+  `env`, `nice`, `timeout`, `stdbuf`, `setsid`, `nohup`, `xargs`, `sudo` and `!` are looked through; an option of
+  theirs that the decoder does not know is refused.
+
   Every other use is refused, among them: an unquoted `$VAR`, `[`/`test`/`[[`/`case`/`cd` with a tainted value,
   operators (`${x:-d}`, `${#x}`, `${x#p}`, array elements of an unknown array), redirection targets, here-documents
   that expand it, and arithmetic on it. `declare`/`typeset`/`local -i` and `-I` are refused. These refusals apply
