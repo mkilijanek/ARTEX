@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/sandbox/ipmatch"
 )
 
 // --- asset intercept rule CRUD ---
@@ -139,8 +140,14 @@ func validateAssetInterceptRuleReq(req *assetInterceptRuleReq) error {
 		return fmt.Errorf("pattern cannot be empty")
 	}
 	switch req.Kind {
-	case "exact_domain", "exact_url", "fuzzy_domain", "fuzzy_ip", "fuzzy_url":
+	case "exact_domain", "exact_url", "fuzzy_domain", "fuzzy_url":
 		// free-form, no format check
+	case "fuzzy_ip":
+		// An address or a prefix of whole octets/groups (GHSA-5m26); anything else would
+		// match nothing, so it is refused instead of being stored as a silent no-op.
+		if _, ok := ipmatch.ParseFuzzy(req.Pattern); !ok {
+			return fmt.Errorf("fuzzy_ip must be an IP address or a prefix of whole octets/groups (e.g. 10.1 or 2001:db8): %s", req.Pattern)
+		}
 	case "exact_ip":
 		if net.ParseIP(req.Pattern) == nil {
 			return fmt.Errorf("exact_ip is not a valid IP address: %s", req.Pattern)
