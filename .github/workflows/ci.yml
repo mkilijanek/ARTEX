@@ -229,6 +229,8 @@ jobs:
       - run: scripts/release/promote-digests-test.sh
       # The owner's release tag check (verify-release-tag.sh) against real SSH-signed tags made with a throwaway key.
       - run: scripts/release/verify-release-tag-test.sh
+      # Row evaluation of verify-register-rc.sh (P11–P19, W3–W7) on made-up evidence: no docker, no images, no network.
+      - run: bash scripts/release/verify-register-rc-test.sh
 
   web:
     runs-on: ubuntu-latest

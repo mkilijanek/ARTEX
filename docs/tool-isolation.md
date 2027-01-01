@@ -253,6 +253,11 @@ hold **execution-capable tools**. It is enforced in the server, not in the UI:
   isolation is not verified. The start-up log, every such session's activity trace and `[isolation] WARNING session`
   log line, `/api/stats` (`deployment: admin_lab`, `lab_mode: true`, `multi_user_supported: false`) and the web banner
   say that this is **not a secure multi-user deployment and is not supported as one**.
+- **LAB does not isolate tools from the server's secrets or privileges.** Whether LAB is selected by this flag or by
+  `ARTEX_SANDBOX=off` ([ADR 0016](adr/0016-isolated-execution-threat-model.md)), tools running in LAB can read the
+  Compose secrets that are present in the environment of PID 1 / `start.sh`, and tools running as root are not
+  contained: LAB is not a protection against tools running as root. Passing secrets as files instead of environment
+  variables is tracked as a separate issue after v0.9.0m.
 - **Not a fix.** Running tools as a second user without root (rootless isolation) needs a change of architecture and
   is deferred; the supported multi-user deployment is the official image with its default settings (`enforced`).
 - **`ARTEX_ALLOW_ANALYSTS_WITHOUT_ISOLATION` is deprecated** (a warning at start; removal in #689). It only allows

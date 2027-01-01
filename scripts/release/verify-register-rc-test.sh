@@ -86,15 +86,55 @@ newcase s2-missing
 : >"$OUT/panel.dbus.txt"
 expect "S2 no result -> NOT_RUN" NOT_RUN "$(dbus_row)"
 
+# --- P19 (GHSA-79rr-g767-49f9): every Chromium build >= 157.0.8103.50, both kinds present
+CH=/opt/ms-playwright/chromium-1255/chrome-linux64/chrome
+HS=/opt/ms-playwright/chromium_headless_shell-1255/chrome-headless-shell-linux64/chrome-headless-shell
+chrome_ev() { printf 'CHROME chrome %s %s\nCHROME chrome-headless-shell %s %s\n%sCHROME-SCAN-DONE /opt/ms-playwright\n' "$CH" "$1" "$HS" "$2" "${3:-}"; }
+p19() { row P19 panel "$(chrome_check panel)" >/dev/null; echo "${R[P19]}"; }
+newcase p19-current
+chrome_ev 159.0.8154.6 159.0.8154.6 >"$OUT/panel.chrome.txt"
+expect "P19 159.0.8154.6 both -> PASS" PASS "$(p19)"
+newcase p19-exact-min
+chrome_ev 157.0.8103.50 157.0.8103.50 >"$OUT/panel.chrome.txt"
+expect "P19 exactly the minimum -> PASS" PASS "$(p19)"
+newcase p19-patch-below
+chrome_ev 157.0.8103.49 159.0.8154.6 >"$OUT/panel.chrome.txt"
+expect "P19 chrome one patch below -> FAIL" FAIL "$(p19)"
+newcase p19-shell-below
+chrome_ev 159.0.8154.6 156.0.9999.999 >"$OUT/panel.chrome.txt"
+expect "P19 headless shell 156 -> FAIL" FAIL "$(p19)"
+newcase p19-lexical
+chrome_ev 157.0.8103.100 157.0.10000.1 >"$OUT/panel.chrome.txt"
+expect "P19 numeric, not lexical, compare -> PASS" PASS "$(p19)"
+newcase p19-lexical-below
+chrome_ev 157.0.999.99 159.0.8154.6 >"$OUT/panel.chrome.txt"
+expect "P19 157.0.999.99 (lexically larger) -> FAIL" FAIL "$(p19)"
+newcase p19-second-old-build
+chrome_ev 159.0.8154.6 159.0.8154.6 "CHROME chrome /opt/ms-playwright/chromium-1200/chrome-linux64/chrome 155.0.7000.1
+" >"$OUT/panel.chrome.txt"
+expect "P19 an older second build -> FAIL" FAIL "$(p19)"
+newcase p19-unreadable
+chrome_ev - 159.0.8154.6 >"$OUT/panel.chrome.txt"
+expect "P19 version unreadable -> FAIL" FAIL "$(p19)"
+newcase p19-shell-absent
+chrome_ev 159.0.8154.6 159.0.8154.6 | grep -v '^CHROME chrome-headless-shell' >"$OUT/panel.chrome.txt"
+expect "P19 headless shell absent -> FAIL" FAIL "$(p19)"
+newcase p19-unfinished
+chrome_ev 159.0.8154.6 159.0.8154.6 | grep -v '^CHROME-SCAN-DONE' >"$OUT/panel.chrome.txt"
+expect "P19 scan did not finish -> NOT_RUN" NOT_RUN "$(p19)"
+newcase p19-missing
+expect "P19 no evidence file -> NOT_RUN" NOT_RUN "$(p19)"
+
 # --- S4: a run on one image only is incomplete (exit 3), never 0
 newcase s4-one-image
 panel_static >"$OUT/panel.static.txt"
 printf 'STARTUP listening:8787 after 4s\nCHECK dbus PASS no D-Bus process\n' >"$OUT/panel.dbus.txt"
 { printf 'CHECK dns DONE\n'; for t in dig-udp dig-tcp dig-any host nslookup; do echo "OPENS $t total=40 xml=none lmdb=none"; done; } >"$OUT/panel.dns.txt"
+chrome_ev 159.0.8154.6 159.0.8154.6 >"$OUT/panel.chrome.txt"
 # shellcheck disable=SC2034  # read by evaluate_rows in the sourced script
 PANEL=img PANEL_OK=1 WORKER="" WORKER_OK=0
 evaluate_rows >/dev/null
-expect "S4 panel rows all PASS" "PASS PASS PASS PASS" "${R[P11]} ${R[P12–P13]} ${R[P14]} ${R[P15–P17]}"
+expect "S4 panel rows all PASS" "PASS PASS PASS PASS PASS" "${R[P11]} ${R[P12–P13]} ${R[P14]} ${R[P15–P17]} ${R[P19]}"
 expect "S4 worker rows NOT_RUN when not requested" "NOT_RUN" "${R[W3]}"
 expect "S4 one image only -> exit 3" 3 "$(final_rc 2>/dev/null)"
 cp "$OUT/panel.static.txt" "$OUT/worker.static.txt"; sed -i 's/RDEPS libsqlite3-0 libnss3/RDEPS libsqlite3-0 libpython3.11-stdlib/; s|libsoftokn3.so libnss3|libsqlite3-mod.so libpython3.11-stdlib|; \|'"$PIN"'|d; s/libllvm15,shared-mime-info//; s/bind9-libs,$/bind9-libs/' "$OUT/worker.static.txt"
