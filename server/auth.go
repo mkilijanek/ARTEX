@@ -537,6 +537,9 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, msg)
 		return
 	}
+	if !s.sessionKeyReady(w) {
+		return // nothing is created while no token could be issued for it
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
 		writeErr(w, 500, "Password encryption failed")
@@ -561,7 +564,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	s.setupMu.Unlock()
 	tok, err := s.issueToken(u)
 	if err != nil {
-		writeErr(w, 500, "token generation failed")
+		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"token": tok})
@@ -639,6 +642,9 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sub.throttleSuccess()
+	if !s.sessionKeyReady(w) {
+		return // the password stays as it is: no new token could be issued for it
+	}
 	newHash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
 	if err != nil {
 		writeErr(w, 500, "Password encryption failed")
@@ -657,7 +663,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 	s.endSessions(u.ID)
 	tok, err := s.issueToken(updated)
 	if err != nil {
-		writeErr(w, 500, "token generation failed")
+		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
 	log.Printf("[users] password changed id=%d", u.ID)
@@ -705,6 +711,9 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer sub.release()
+	if !s.sessionKeyReady(w) {
+		return
+	}
 	pwErr := loginCompare(hash, []byte(req.Password))
 	if pwErr != nil || u == nil || u.PasswordHash == "" || !u.Active() {
 		sub.throttleFailure()
@@ -717,7 +726,7 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	tok, err := s.issueToken(u)
 	if err != nil {
-		writeErr(w, 500, "token generation failed")
+		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
 	// Only the administrator's browser gets a device identity: a device cookie moves its holder to a separate failure

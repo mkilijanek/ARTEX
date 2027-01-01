@@ -135,7 +135,7 @@ func (s *Server) authenticate(ctx context.Context, tok string) (*Principal, *aut
 	key, err := s.sessionKey()
 	if err != nil {
 		// The database half of the signing key cannot be read: nothing is verified (Q-WVW6 variant E).
-		log.Printf("[auth] session key unavailable, refusing the request: %v", err)
+		logSessionKeyUnavailable(err)
 		return nil, failUnavailable
 	}
 	c, ok := parseToken(tok, key)

@@ -92,7 +92,7 @@ insert-if-absent plus a re-read, so two instances starting together end with one
 returned by an API (`GET /api/settings` lists only named options) and cannot be set through `PUT /api/settings`.
 It **is** in every database dump, because the dump holds the whole `settings` table; protect dumps like the rest of the
 database. If the secret is missing, unreadable or malformed while the server runs, the server refuses to issue and to
-verify tokens (`503` on authenticated requests, `500` on login) and never falls back to `jwt.key` alone. It does not
+verify tokens (`503` on authenticated requests, on login, on setup and on a password change; the password change checks first, so the password stays unchanged; the log line is written at most once a minute) and never falls back to `jwt.key` alone. It does not
 re-create the secret at run time; restart the server to create a missing one (this ends every session).
 
 To end **all** sessions, including any token signed outside the panel with a stolen key, rotate **either** half:

@@ -5,6 +5,10 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log"
+	"net/http"
+	"sync"
+	"time"
 
 	"github.com/mkilijanek/artex/db"
 )
@@ -47,4 +51,34 @@ func (s *Server) sessionKey() ([]byte, error) {
 		return nil, err
 	}
 	return deriveSessionKey(s.jwtKey, sec)
+}
+
+// sessionKeyLogEvery bounds the log line of an unavailable session key to one per interval.
+const sessionKeyLogEvery = time.Minute
+
+var (
+	sessionKeyLogMu   sync.Mutex
+	sessionKeyLogLast time.Time
+)
+
+// logSessionKeyUnavailable logs that the key cannot be built, at most once a minute (the error never carries a secret).
+func logSessionKeyUnavailable(err error) {
+	sessionKeyLogMu.Lock()
+	defer sessionKeyLogMu.Unlock()
+	if !sessionKeyLogLast.IsZero() && time.Since(sessionKeyLogLast) < sessionKeyLogEvery {
+		return
+	}
+	sessionKeyLogLast = time.Now()
+	log.Printf("[auth] session key unavailable, refusing to issue and verify tokens (logged once a minute): %v", err)
+}
+
+// sessionKeyReady answers 503 and returns false when no token could be issued, so a handler checks it before it
+// changes any state (creating the administrator, changing a password) that would end in a token.
+func (s *Server) sessionKeyReady(w http.ResponseWriter) bool {
+	if _, err := s.sessionKey(); err != nil {
+		logSessionKeyUnavailable(err)
+		writeErr(w, http.StatusServiceUnavailable, errDataSourceUnavailable)
+		return false
+	}
+	return true
 }

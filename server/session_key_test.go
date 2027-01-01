@@ -448,3 +448,63 @@ func TestDeviceCookieUsesTheDerivedKey(t *testing.T) {
 		t.Fatal("a cookie signed with jwt.key alone is valid")
 	}
 }
+
+// With the database secret missing, login, setup and password change all answer 503 (as authenticate does), a
+// password change is refused before anything changes, and the log line is written at most once a minute.
+func TestMissingSecretIs503EverywhereAndChangesNothing(t *testing.T) {
+	useThrottle(t)
+	s := tempServer(t, "wvw6_503")
+	pg := s.m.pg
+	admin, err := pg.AdminUser(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hashBefore, tvBefore := admin.PasswordHash, admin.TokenVersion
+	if _, err := pg.Exec(`DELETE FROM settings WHERE key=$1`, db.SigningSecretSetting); err != nil {
+		t.Fatal(err)
+	}
+	sessionKeyLogMu.Lock()
+	sessionKeyLogLast = time.Time{}
+	sessionKeyLogMu.Unlock()
+	logs := &bytes.Buffer{}
+	prev := log.Writer()
+	log.SetOutput(logs)
+	defer log.SetOutput(prev)
+
+	post := func(h http.HandlerFunc, path string, body string, p *Principal) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", path, strings.NewReader(body))
+		r.RemoteAddr = "192.0.2.77:4000"
+		r.Header.Set("Content-Type", "application/json")
+		if p != nil {
+			r = r.WithContext(withPrincipal(r.Context(), p))
+		}
+		w := httptest.NewRecorder()
+		h(w, r)
+		return w
+	}
+	w := post(s.authLogin, "/api/auth/login", `{"username":"ARTEX","password":"`+testAdminPassword+`"}`, nil)
+	if w.Code != 503 || strings.Contains(w.Body.String(), "token") {
+		t.Fatalf("login: %d %s", w.Code, w.Body.String())
+	}
+	w = post(s.authChangePassword, "/api/auth/change-password",
+		`{"old_password":"`+testAdminPassword+`","new_password":"another correct horse 42"}`, &Principal{ID: admin.ID, Username: admin.Username, Role: admin.Role})
+	if w.Code != 503 {
+		t.Fatalf("change-password: %d %s", w.Code, w.Body.String())
+	}
+	after, err := pg.AdminUser(context.Background())
+	if err != nil || after.PasswordHash != hashBefore || after.TokenVersion != tvBefore {
+		t.Fatalf("the password change left state behind: err=%v", err)
+	}
+	if n := strings.Count(logs.String(), "session key unavailable"); n != 1 {
+		t.Fatalf("the unavailable-key line was logged %d times, want 1 in a minute", n)
+	}
+	// With the secret back, the same change succeeds (the refusal was about the key, not the request).
+	if err := pg.EnsureSigningSecret(); err != nil {
+		t.Fatal(err)
+	}
+	w = post(s.authChangePassword, "/api/auth/change-password",
+		`{"old_password":"`+testAdminPassword+`","new_password":"another correct horse 42"}`, &Principal{ID: admin.ID, Username: admin.Username, Role: admin.Role})
+	if w.Code != 200 {
+		t.Fatalf("change-password with the secret: %d %s", w.Code, w.Body.String())
+	}
+}
