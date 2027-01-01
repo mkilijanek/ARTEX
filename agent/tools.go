@@ -3,10 +3,12 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
 	"strings"
+	"sync"
 
 	acperm "github.com/mkilijanek/Norma/permission"
 	actool "github.com/mkilijanek/Norma/tool"
@@ -156,10 +158,17 @@ type ToolSet struct {
 	ownerNode int64
 	GoalMet   bool
 	Reason    string
-	writes    WriteCounts
+	// goalMu guards the writes of GoalMet and Reason: prove_goal calls of one turn can overlap,
+	// and one of them now waits for the operator. The fields are read after the run ends.
+	goalMu sync.Mutex
+	writes WriteCounts
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
 	killWork func(intentID int64) error
+	// goalApprover, if set, asks the operator to approve a goal proof (every one needs it,
+	// db.GoalReasonValidationRequired) and reports the answer. It is called with no
+	// transaction open. nil = no goal is ever proven (#966).
+	goalApprover GoalApprover
 	// steerWork, if set, queues a mid-run course-correction for the work running an
 	// intent id (engine callback, wired by the planner): the worker injects it before
 	// its next tool call and re-plans, without being killed. nil = tool unavailable.
@@ -1321,7 +1330,7 @@ func (t *ToolSet) listGoals() actool.CoreTool {
 }
 
 func (t *ToolSet) proveGoal() actool.CoreTool {
-	return t.writeExpTool("prove_goal", "Call when you judge that a finding/fact proves a goal met: the server checks the evidence and, if it is eligible, links it to the goal node and marks the goal met in one step. Eligible evidence is a stored observation: a finding that was not triaged away, or a fact written by a worker with an observed confidence and a source that is not inference. Anything else is refused with a code (evidence_ineligible etc.) and changes nothing; the reason you give is only a note.",
+	return t.writeExpTool("prove_goal", "Call when you judge that a finding/fact proves a goal met. No evidence completes a goal automatically: observed tool output is not trusted on its own, so the server first filters the evidence and then a person must approve exactly it (this call waits for that decision; a rejection, timeout or cancellation leaves the goal open). Without an approver, goals are never auto-proven and unattended tasks wait for a person. Filters that refuse before anyone is asked: a finding must not be triaged away; a fact must be written by a worker with an observed confidence, a source of tool_output or third_party_intel (not inference, not target_response), linked to its intent, and quote verbatim a line of that intent's recorded tool output (results of ARTEX's own tools, subagents and local file reads do not count, and neither does text you wrote into a tool's input). Evidence a person rejected is not asked again (evidence_denied). A refusal changes nothing; the reason you give is only a note.",
 		obj(map[string]any{
 			"goal_id":     idp("goal node id"),
 			"evidence_id": idp("id of the finding/fact node that proves it"),
@@ -1341,6 +1350,21 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			// Validation, the proves edge and the goal state are one transaction in the
 			// store: a failed write leaves neither, and no success is reported.
 			proof, err := t.ts.ProveGoal(ctx, goal, ev)
+			var pe *db.GoalProofError
+			if errors.As(err, &pe) && pe.Code == db.GoalReasonValidationRequired && pe.Review != nil {
+				// Only a person's approval of exactly this evidence can complete the goal.
+				// The proof transaction is closed; the wait holds no lock.
+				if t.goalApprover == nil {
+					log.Printf("[goals] prove_refused code=%s approval=unavailable", pe.Code)
+					return actool.Errorf("prove_goal refused: " + err.Error() + "; no approver is available, so the goal waits for a person"), nil
+				}
+				if !t.goalApprover(ctx, t.goalApprovalRecord(goal, ev, pe.Review)) {
+					log.Printf("[goals] prove_refused code=%s approval=denied", pe.Code)
+					return actool.Errorf("prove_goal refused: the operator did not approve this evidence (rejected, timed out, cancelled or not recorded); nothing was changed"), nil
+				}
+				// The store reads the person's decision itself; the approver's answer is not trusted.
+				proof, err = t.ts.ProveGoal(ctx, goal, ev)
+			}
 			if err != nil {
 				if code := db.GoalProofCode(err); code != "" {
 					log.Printf("[goals] prove_refused code=%s", code)
@@ -1359,12 +1383,42 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 				msg = fmt.Sprintf("goal %d was already proven by this evidence (no change)", goal)
 			}
 			if verdict.Complete {
+				t.goalMu.Lock()
 				t.GoalMet = true
 				t.Reason = fmt.Sprintf("all %d goals are met (last triggered by goal %d)", verdict.Total, goal)
+				t.goalMu.Unlock()
 				return actool.Text(msg + "; all goals of this task are met — the task is automatically judged complete"), nil
 			}
 			return actool.Text(msg + fmt.Sprintf("; %d of %d goals still open", verdict.Open, verdict.Total)), nil
 		})
+}
+
+// GoalApprover asks the operator to approve record and reports whether they did. It
+// returns false for a rejection, a timeout, a cancellation and a failure to record.
+type GoalApprover func(ctx context.Context, record map[string]any) bool
+
+// SetGoalApprover wires the operator approval that every goal proof needs (nil = no goal
+// is ever proven by this tool set).
+func (t *ToolSet) SetGoalApprover(fn GoalApprover) { t.goalApprover = fn }
+
+// goalApprovalRecord is what the operator sees: the goal, the evidence and where it was
+// observed. The store looks the decision up by the digests of the review.
+func (t *ToolSet) goalApprovalRecord(goalID, evidenceID int64, review *db.ProofReview) map[string]any {
+	rec := map[string]any{"goal_id": goalID, "evidence_id": evidenceID, "evidence_kind": review.EvidenceKind,
+		"observations": review.Observations, "quoted_lines": review.QuotedLines,
+		"digest": review.Digest, "goal_digest": review.GoalDigest, "evidence_digest": review.EvidenceDigest,
+		"note": "nothing here is verified: a target can plant the quoted output, and the agent wrote the summary"}
+	if review.Finding != nil {
+		rec["finding"] = review.Finding
+		rec["note"] = "this finding was written by the agent and is not checked against recorded tool output"
+	}
+	if g, err := t.ts.GetNode(goalID); err == nil && g != nil {
+		rec["goal"] = json.RawMessage(g.Payload)
+	}
+	if f, err := t.ts.GetNodeWithSources(evidenceID); err == nil && f != nil {
+		rec["evidence"] = json.RawMessage(f.Payload)
+	}
+	return rec
 }
 
 // goalMet is the model-facing completion call. It carries no authority of its own:
@@ -1391,8 +1445,10 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 				log.Printf("[goals] goal_met_refused code=%s open=%d total=%d", verdict.Reason, verdict.Open, verdict.Total)
 				return actool.Errorf(fmt.Sprintf("goal_met refused: code=%s open=%d total=%d; prove each goal with prove_goal, or leave completion to the operator", verdict.Reason, verdict.Open, verdict.Total)), nil
 			}
+			t.goalMu.Lock()
 			t.GoalMet = true
 			t.Reason = a.Reason
+			t.goalMu.Unlock()
 			return actool.Text("acknowledged: all goals are met; the task is judged complete"), nil
 		})
 }
@@ -1575,7 +1631,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		"⚠️Multiple observations from one exploration must be [consolidated into ONE fact], not split into many; whenever they can be merged into one fact, use one: summary = a one-sentence summary of this conclusion, detail = the related details (may contain multiple concrete items). Example: a fingerprinting intent → one fact {summary:'identified the tech stack and response characteristics of site X', detail:'nginx 1.25 / Vue3 / 200 / title=.. / body_len=..'}, rather than one fact each for status code, fingerprint, and title. One intent usually produces exactly one fact; splitting too finely bloats the graph endlessly.\n"+
 		"★The facts array writes several [mutually distinct] conclusions at once (each may omit intent_id, defaulting to the top-level intent_id). Returns an ids array, same length and order as facts.\n"+
 		"⚠️Write only conclusions you [actually saw] in tool output — don't extrapolate. evidence and confidence keep inaccurate conclusions from polluting the graph:\n"+
-		"  · evidence = [one line] of key evidence supporting this conclusion (the command + the one or two most proving output lines), **keep it brief** — details belong in detail; don't paste large output blocks here.\n"+
+		"  · evidence = [one line] of key evidence supporting this conclusion (the command + the one or two most proving output lines), **keep it brief** — details belong in detail; don't paste large output blocks here. Copy the output line verbatim: a fact proves a goal only if its evidence quotes a line of its intent's recorded tool output.\n"+
 		"  · confidence = observed (seen directly in output) | inferred (inferred from phenomena).\n"+
 		"  · source = where the content came from: target_response (content the target itself returned: page bodies, headers, error messages, banners, even when a tool fetched it) | tool_output (a tool's own result about the target: port states, scanner verdicts, status codes, timings) | third_party_intel (OSINT, CVE databases, public reports) | inference (your own reasoning; the default when omitted). Any other value is refused.\n"+
 		"  · **Negative conclusions** (not injectable / port closed / no entry found, etc.) state only \"observation + tentative reading\" — state what you actually saw; whether to abandon the direction is for the planner to decide globally; always provide evidence, mark inferred when the means weren't exhausted or the evidence is weak (including probed only once, looks-like), and mark observed only when truly exhausted and directly seen.",

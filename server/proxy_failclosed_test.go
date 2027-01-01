@@ -1,7 +1,9 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/db/dbtest"
+	"github.com/mkilijanek/artex/traffic"
 )
 
 // An invalid or ambiguous stored global proxy (an older version, a restore) fails closed: nothing is
@@ -64,11 +67,16 @@ func TestStartupWithABadStoredGlobalProxyFailsClosed(t *testing.T) {
 		_, _ = io.Copy(io.Discard, resp.Body)
 		return resp.StatusCode, nil
 	}
-	for i, stored := range []string{
-		"127.0.0.1:3128", // url.Parse refuses it
-		"ftp://synthuser:synthpw@proxy.example",
-		"http://" + misread + "/synthpw@proxy.example", // url.Parse reads the userinfo as the host
+	for i, row := range []struct {
+		stored    string
+		readFails bool // the value is fine, but reading it at startup fails
+	}{
+		{stored: "127.0.0.1:3128"}, // url.Parse refuses it
+		{stored: "ftp://synthuser:synthpw@proxy.example"},
+		{stored: "http://" + misread + "/synthpw@proxy.example"}, // url.Parse reads the userinfo as the host
+		{stored: "http://synthuser:synthpw@" + misread, readFails: true},
 	} {
+		stored := row.stored
 		tmp := dbtest.TempDatabase(t, dbtest.RequireServer(t), fmt.Sprintf("pfc%d", i))
 		pg, err := db.Open(tmp.DSN)
 		if err != nil {
@@ -85,7 +93,13 @@ func TestStartupWithABadStoredGlobalProxyFailsClosed(t *testing.T) {
 		}
 		addr := l.Addr().String()
 		l.Close()
+		read := readGlobalProxySetting
+		if row.readFails {
+			readGlobalProxySetting = func(*db.DB) (string, bool, error) { return "", false, errors.New("injected read failure") }
+			t.Cleanup(func() { readGlobalProxySetting = read })
+		}
 		m, err := NewManager(t.TempDir(), addr, tmp.DSN) // the server starts
+		readGlobalProxySetting = read
 		if err != nil {
 			t.Fatalf("%q: %v", stored, err)
 		}
@@ -123,9 +137,77 @@ func TestStartupWithABadStoredGlobalProxyFailsClosed(t *testing.T) {
 		if direct.Load() != 0 || dialled.Load() != 0 {
 			t.Fatalf("%q: %d direct connections, %d to the misread host", stored, direct.Load(), dialled.Load())
 		}
-		if m.GlobalProxy() != stored {
-			t.Errorf("the stored value changed to %q", m.GlobalProxy())
+		if m.GlobalProxyError() == "" {
+			t.Errorf("%q: no visible error", stored)
 		}
+		if kept, _, err := m.pg.GetSetting(settingGlobalProxy); err != nil || kept != stored {
+			t.Errorf("the stored value changed to %q (%v)", kept, err)
+		}
+		if !row.readFails {
+			if m.GlobalProxy() != stored {
+				t.Errorf("the loaded value changed to %q", m.GlobalProxy())
+			}
+			continue
+		}
+		unreadSettingRoundTrip(t, m, tmp.DSN, stored)
+	}
+}
+
+// unreadSettingRoundTrip: saving the settings form back after a failed read must not overwrite the
+// stored proxy; a new value, or a restart that reads it, ends the refusal.
+func unreadSettingRoundTrip(t *testing.T, m *Manager, dsn, stored string) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	s.archiveWG.Wait()
+	<-s.side.done
+	s.startWG.Wait()
+	if err := seedTestAdmin(m.pg); err != nil {
+		t.Fatal(err)
+	}
+	token, err := signAdminJWT(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "/api/settings", strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		return w
+	}
+	var shown struct {
+		Proxy string `json:"global_proxy"`
+		Error string `json:"global_proxy_error"`
+	}
+	_ = json.Unmarshal(request("GET", "").Body.Bytes(), &shown)
+	if shown.Proxy != "__masked__" || shown.Error != traffic.ErrUnusableUpstream.Error() {
+		t.Errorf("settings show %q, error %q", shown.Proxy, shown.Error)
+	}
+	row := func() string {
+		v, _, err := m.pg.GetSetting(settingGlobalProxy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	if w := request("PUT", `{"global_proxy":"__masked__"}`); w.Code != 200 || row() != stored || m.GlobalProxyError() == "" {
+		t.Errorf("saving the form back: %d, stored %q", w.Code, row())
+	}
+	// A restart that can read the setting uses it.
+	again, err := NewManager(t.TempDir(), "", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.Close()
+	if again.GlobalProxy() != stored || again.GlobalProxyError() != "" {
+		t.Errorf("after a restart: error %q", again.GlobalProxyError())
+	}
+	const fresh = "http://proxy.example:3128"
+	if w := request("PUT", `{"global_proxy":"`+fresh+`"}`); w.Code != 200 || row() != fresh || m.GlobalProxyError() != "" {
+		t.Errorf("entering a new value: %d, stored %q", w.Code, row())
 	}
 }
 

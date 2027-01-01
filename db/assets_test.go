@@ -1057,7 +1057,9 @@ func TestQueryDSLInScopeMembership(t *testing.T) {
 		{src.ID, "root_domain", srcRoot, ""},
 		{task.ID, "ip", "", "198.51.100.0/24"},
 	} {
-		if err := assets.upsertTaskScope(TaskScope{TaskID: sc.tid, Kind: sc.kind, Domain: sc.dom, Net: sc.net}); err != nil {
+		// Declared scope is the operator's (manual): since #842 an 'auto' row admits only
+		// the exact asset it names (TestScopedReadsIgnoreAgentWidening).
+		if err := assets.upsertTaskScope(TaskScope{TaskID: sc.tid, Kind: sc.kind, Domain: sc.dom, Net: sc.net, Source: "manual"}); err != nil {
 			t.Fatalf("seed scope: %v", err)
 		}
 	}

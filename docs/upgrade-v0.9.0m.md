@@ -329,12 +329,39 @@ proxy's handling of target certificates, are unchanged.
   global proxy secrets and proxy tokens given as a user name.
 - **An unusable stored global proxy now refuses instead of going direct** *(#842)*. **Check before upgrading:** the
   saved `global_proxy` must be `http://`, `https://` or `socks5://[user:password@]host[:port]` with no path or query.
-  Otherwise (an older version, a restored backup) the server still starts, logs an error, and refuses every request
+  A bare `host:port` is refused too: `192.0.2.7:3128` must be written `http://192.0.2.7:3128` (or with `https://` or
+  `socks5://`, whichever the proxy speaks); the server does not guess the scheme. The settings API never saved a value
+  without a scheme, so one can only come from a direct database edit or a restore.
+  Otherwise the server still starts, logs an error, and refuses every request
   that depends on the proxy: captured traffic, WebFetch, custom tools and tool egress through the forwarder. Nothing
   is sent directly and the value is never dialled. The settings page shows the error; enter a valid value or clear the
   field. Before this release such a value was ignored with capture on (targets were dialled directly). Saving an LLM
   profile or the LLM settings with a new proxy of that shape is refused; a value already stored is never changed
   by saving the form back, and one without a usable scheme and host blocks saving that profile until it is corrected.
+  The same refusal applies when the setting cannot be **read** at startup (a database error): it is never taken as
+  unset. The form shows `__masked__` with the same error, saving it back writes nothing, and the stored value is used
+  again after a restart that can read it, or replaced when a new value is entered.
+- **No goal is marked met without a person** *(#967; #966, GHSA-592j-hmmj-89jw)*. Observed tool output is not
+  trustworthy evidence on its own, so no automatic path sets a goal to `met`: every `prove_goal` call, with a fact or
+  with a finding, waits for approval on the approvals page (tool `prove_goal`; a rejection, a timeout of 30 minutes, a
+  cancellation or a failure to record leaves the goal open). **With no approver wired, goals are never auto-proven, and
+  unattended tasks wait for a person.**
+  - *Filters that refuse before anyone is asked:* `target_response` facts; facts whose evidence does not quote recorded
+    tool output of the yielding intent; quoted text that an earlier tool input already contained (decoded JSON values,
+    with quoting and string concatenation removed); results of ARTEX's own tools, subagents and local file reads. These
+    filters are heuristics, not a boundary: text assembled at run time (base64, variables, format strings) passes them,
+    and a target can plant any string. The person decides.
+  - *Provenance:* a completed goal stores in `payload.proof` who approved (channel and account reference), when, the
+    approval id, the digests of the proof and of the evidence, and a SHA-256 of each quoted tool result. Written by the
+    server only; JSON in the existing column, no schema change and no migration.
+  - *Rejections:* a person's rejection is remembered for that goal and quoted evidence (`evidence_denied`), also when
+    another fact quotes the same lines. A timeout or cancellation is not a rejection and may be asked again.
+  - *Editing a goal:* changing the text of a met goal reopens it, removes its `proves` links and keeps the old text and
+    proof in `payload.superseded_proofs`.
+  - *Existing data:* goals already met stay met, with the same behaviour (completion, triggers) as before. They carry no
+    `payload.proof` and are not migrated.
+  - *Rollback* to v0.8.9m restores the label-only check; goals reopened or approved in between keep their state.
+
 - **Recording proxy credentials** *(MERGED #662, #670 and #731 together via #813 `2f67ed57`; #656)*. Two separate
   policies apply:
   - *Forwarding:* requests the recording proxy and the egress forwarder pass on lose every RFC 9110 hop-by-hop header

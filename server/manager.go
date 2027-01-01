@@ -489,7 +489,11 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 	// Global egress proxy (default: direct). When capture is on, feed it to the
 	// MITM as its upstream so recorded traffic exits through it; when capture is
 	// off, ProxyAddr hands it to agents directly (bash env / WebFetch).
-	if v, ok, _ := pg.GetSetting(settingGlobalProxy); ok {
+	// A failed read is not "unset": that would send target traffic directly.
+	if v, ok, err := readGlobalProxySetting(pg); err != nil {
+		log.Printf("[proxy] ERROR: reading the stored global proxy failed: %v", err)
+		m.globalProxy = unreadGlobalProxy
+	} else if ok {
 		m.globalProxy = strings.TrimSpace(v)
 	}
 	if m.traffic != nil {
@@ -507,6 +511,13 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 	m.syncBrowserMCPProxy()
 	return m, nil
 }
+
+// unreadGlobalProxy stands in for a stored global proxy that could not be read. It never validates,
+// so every path treats it as unusable, and saving the settings form back does not write it.
+const unreadGlobalProxy = "unread-global-proxy-setting"
+
+// readGlobalProxySetting reads the stored global proxy at startup; tests replace it to fail the read.
+var readGlobalProxySetting = func(pg *pgdb.DB) (string, bool, error) { return pg.GetSetting(settingGlobalProxy) }
 
 // TrafficEnabled reports whether traffic capture is on (default off). When off,
 // no proxy/traffic tools/prompt are injected into agents (nothing is recorded).
