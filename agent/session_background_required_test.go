@@ -10,6 +10,7 @@ import (
 	"github.com/mkilijanek/Norma/agentcore"
 	"github.com/mkilijanek/Norma/llm"
 	"github.com/mkilijanek/Norma/permission"
+	"github.com/mkilijanek/artex/guard"
 	"github.com/mkilijanek/artex/sandbox"
 )
 
@@ -39,6 +40,9 @@ func TestRequiredModeDropsBackgroundTools(t *testing.T) {
 					SetSandboxExecutor(&SandboxExecutor{Mode: mode, Runner: &bgRunner{}})
 					t.Cleanup(func() { SetSandboxExecutor(nil) })
 					ctx := WithSandboxRunInfo(t.Context(), SandboxRunInfo{TaskID: "1"})
+					// Every session that can run a process carries the intercept guard (#842); without it the
+					// background tools are withheld in every mode (TestUnguardedSessionKeepsNoExecCapableTool).
+					ctx = WithSessionGuard(ctx, guard.New().Hooks())
 
 					rec := &toolListRecorder{}
 					opts := agentcore.Options{Provider: rec, Tools: defaultTools(), NonStreaming: true, MaxTurns: 2,

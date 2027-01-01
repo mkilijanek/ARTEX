@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/mkilijanek/Norma/llm"
+	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/guard"
 	"github.com/mkilijanek/artex/intercept"
@@ -618,4 +619,38 @@ func webApproverRef(r *http.Request) string {
 		return intercept.WebApproverRef(p.ID)
 	}
 	return ""
+}
+
+// taskSessionCtx gives a planner, goal-decomposition or main-agent session of task t the task's intercept guard: the
+// same guard.Guard its workers use (the task's rules, the judge and the approval flow), with the task and agent name
+// an approval request is filed under and the activity stream its inline card goes to (#842). Before, these sessions
+// ran their Bash, shell and MCP tools with no intercept rule at all.
+func taskSessionCtx(ctx context.Context, t *Task, agentName string, emit func(db.Activity)) context.Context {
+	if t == nil || t.Guard == nil {
+		return ctx
+	}
+	var cardEmit func(db.Activity)
+	if emit != nil {
+		cardEmit = func(a db.Activity) {
+			if a.Worker == "" {
+				a.Worker = agentName
+			}
+			emit(a)
+		}
+	}
+	ctx = intercept.WithTaskContext(ctx, t.ID, agentName, cardEmit)
+	return agent.WithSessionGuard(ctx, t.Guard.Hooks())
+}
+
+// retestSessionCtx gives a finding retest's turn the intercept guard of the task that filed the finding, the way
+// taskSessionCtx gives a planner, goals or main-agent session its task's guard (#842): a retest runs target-facing
+// Bash under the task's scope (#794) and must be guarded like the task's own sessions. The task's own guard is used
+// when the task is loaded; otherwise a guard on the same interceptor is built, as taskFromPG does for a loaded task.
+func (s *Server) retestSessionCtx(ctx context.Context, taskID int64, agentName string, emit func(db.Activity)) context.Context {
+	id := strconv.FormatInt(taskID, 10)
+	t, ok := s.m.Task(id)
+	if !ok || t == nil || t.Guard == nil {
+		t = &Task{ID: id, Guard: guard.NewWithInterceptor(s.m.interceptor)}
+	}
+	return taskSessionCtx(ctx, t, agentName, emit)
 }

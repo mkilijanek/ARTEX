@@ -5,6 +5,9 @@
 
 Fails (exit 1, one line per finding) when:
   - a FROM in a Dockerfile names an image without an @sha256 digest (earlier build stages and scratch excepted);
+  - an image: of a compose file (docker-compose*.yml) names a third-party image without an @sha256 digest (the
+    default of a ${VAR:-default} reference counts; ARTEX's own images and references built from variables excepted);
+  - one image tag is pinned to different digests in two places (a file left on an older digest of the same tag);
   - an npm lockfile entry has no resolved URL or no sha512 integrity (workspace links excepted; a bundled
     dependency, "inBundle", is covered by the integrity of the package that bundles it, which must have one);
   - a file under skills/ installs or runs a package at "@latest";
@@ -56,6 +59,65 @@ def check_dockerfile(root, path):
         if stage:
             stages.add(stage)
     return findings
+
+
+PINNED = re.compile(r"^(?P<name>[A-Za-z0-9./_-]+(?::[A-Za-z0-9._-]+)?)(?P<digest>@sha256:[0-9a-f]{64})$")
+COMPOSE_IMAGE = re.compile(r"^\s*image:\s*(\S+)\s*(#.*)?$")
+DEFAULT_REF = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*:-(.*)\}$")
+
+
+def compose_files(root):
+    return [p for p in walk(root) if p.name.startswith("docker-compose") and p.suffix in (".yml", ".yaml")]
+
+
+def compose_refs(root, path):
+    """(line, reference) of every third-party image: of a compose file, the ${VAR:-default} form resolved to its
+    default. ARTEX's own images (artex*, ghcr.io/mkilijanek/...) and references still holding a variable are
+    skipped: they are built here or versioned by the release."""
+    out = []
+    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        m = COMPOSE_IMAGE.match(line)
+        if not m:
+            continue
+        ref = m.group(1).strip("\"'")
+        d = DEFAULT_REF.match(ref)
+        if d:
+            ref = d.group(1)
+        name = ref.split("@")[0].split(":")[0]
+        if "${" in ref or name.startswith("artex") or name.startswith("ghcr.io/mkilijanek/"):
+            continue
+        out.append((n, ref))
+    return out
+
+
+def check_compose(root, path):
+    return [f"{path.relative_to(root)}:{n}: image {ref} is not pinned by @sha256 digest"
+            for n, ref in compose_refs(root, path) if not PINNED.match(ref)]
+
+
+def check_digest_consistency(root, refs):
+    """refs: (where, reference). One name:tag, one digest."""
+    seen, findings = {}, []
+    for where, ref in refs:
+        m = PINNED.match(ref)
+        if not m or ":" not in m.group("name"):
+            continue
+        name, digest = m.group("name"), m.group("digest")
+        if name in seen and seen[name][1] != digest:
+            findings.append(f"{where}: {name} is pinned to {digest[1:]}, {seen[name][0]} to {seen[name][1][1:]}")
+        seen.setdefault(name, (where, digest))
+    return findings
+
+
+def dockerfile_refs(root, path):
+    out = []
+    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        words = line.split()
+        if words and words[0].upper() == "FROM":
+            args = [w for w in words[1:] if not w.startswith("--")]
+            if args:
+                out.append((f"{path.relative_to(root)}:{n}", args[0]))
+    return out
 
 
 def check_lockfile(root, rel):
@@ -135,8 +197,14 @@ def check_dependabot(root):
 def main(argv):
     root = pathlib.Path(argv[1] if len(argv) > 1 else pathlib.Path(__file__).resolve().parent.parent).resolve()
     findings = []
+    refs = []
     for df in dockerfiles(root):
         findings += check_dockerfile(root, df)
+        refs += dockerfile_refs(root, df)
+    for cf in compose_files(root):
+        findings += check_compose(root, cf)
+        refs += [(f"{cf.relative_to(root)}:{n}", ref) for n, ref in compose_refs(root, cf)]
+    findings += check_digest_consistency(root, refs)
     for rel in LOCKFILES:
         findings += check_lockfile(root, rel)
     findings += check_skills(root)

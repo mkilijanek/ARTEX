@@ -35,7 +35,7 @@ func (s *Server) platformTools() []actool.CoreTool {
 		s.toolUpdateCustomTool(),
 		s.toolCreateMCP(),
 		s.toolUpdateMCP(),
-		s.toolDeleteAssetsByHost(),
+		s.guardGlobalAssetWrite(s.toolDeleteAssetsByHost()), // approval when a run acting for a task calls it (#842)
 	}
 }
 
@@ -718,6 +718,9 @@ func (a mcpToolInput) prepare() (*db.MCPServer, error) {
 	}
 	// A stdio row's keys become variables of a process, so the names the drop chain refuses are
 	// refused here, before a human is asked.
+	if err := checkMCPEnvLimits(m.Env); err != nil {
+		return nil, err
+	}
 	if err := checkMCPEnvKeys(m.Name, m.Transport, m.Env); err != nil {
 		return nil, err
 	}
