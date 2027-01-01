@@ -323,8 +323,22 @@ func (r *chatBridgeRunner) step(ctx context.Context, kind string) time.Duration 
 	st.status.LastUpdateAt = &now
 	r.mu.Unlock()
 
-	acc := chatbridge.Access{Chats: b.AllowedChats, Users: b.AllowedUsers}
-	for _, u := range updates {
+	for i, u := range updates {
+		// Every update runs with the access in force when it is acted on, not
+		// with the row read before the poll: a reply to an earlier update can
+		// take seconds, and an operator may remove a chat or a user, or turn
+		// the bridge off, in the meantime (GHSA-36r2-63p8-v73q). Any save
+		// bumps config_version; the rest of the batch then belongs to the old
+		// configuration and is dropped, as a save during the poll drops it.
+		acc, ok, err := r.batchAccess(ctx, kind, b.ConfigVersion)
+		if err != nil {
+			log.Printf("%s %d update(s) dropped: %v", tag, len(updates)-i, err)
+			return r.fail(kind, fmt.Errorf("re-read configuration: %w", err))
+		}
+		if !ok {
+			log.Printf("%s configuration changed while a batch was handled, %d update(s) dropped", tag, len(updates)-i)
+			return 0
+		}
 		if u.CallbackID != "" {
 			r.handleCallback(ctx, tr, cfg, router, acc, kind, u)
 			continue
@@ -357,6 +371,23 @@ func (r *chatBridgeRunner) step(ctx context.Context, kind string) time.Duration 
 		cancelSend()
 	}
 	return 0
+}
+
+// batchAccess re-reads the bridge row and returns its access rule when the
+// bridge is still enabled with the configuration version the batch was
+// polled for. ok is false when the bridge is gone, off or saved since.
+func (r *chatBridgeRunner) batchAccess(ctx context.Context, kind string, version int64) (chatbridge.Access, bool, error) {
+	b, err := r.pg.ChatBridgeByKind(ctx, kind)
+	if errors.Is(err, db.ErrChatBridgeNotFound) {
+		return chatbridge.Access{}, false, nil
+	}
+	if err != nil {
+		return chatbridge.Access{}, false, err
+	}
+	if !b.Enabled || b.ConfigVersion != version {
+		return chatbridge.Access{}, false, nil
+	}
+	return chatbridge.Access{Chats: b.AllowedChats, Users: b.AllowedUsers}, true, nil
 }
 
 // chatBridgeLogID is an id as it may appear in a log. Telegram ids are chat
