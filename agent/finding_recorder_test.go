@@ -79,7 +79,7 @@ func TestReportFindingAtomicContract(t *testing.T) {
 	if got := call(`{"vulnclass":"TEST","summary":"fail","severity":"low","traffic_refs":[{"traffic_id":"x"}]}`); !strings.Contains(got, "persistence failed") {
 		t.Fatal(got)
 	}
-	if notices != 0 || ts.writes.Findings != 0 {
+	if notices != 0 || ts.Writes().Findings != 0 {
 		t.Fatal("notified before commit")
 	}
 	ts.SetFindingRecorder(nil)
