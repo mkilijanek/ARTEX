@@ -324,9 +324,16 @@ type customOp struct {
 	agentAudit map[string]any
 }
 
+// maxAuditFields is far above the number of fields a record has.
+const maxAuditFields = 64
+
 // agentAuditFor is the record of a call a rule matched: the masked operation and the name of the rule.
 func (o customOp) agentAuditFor(rule string) json.RawMessage {
-	out := make(map[string]any, len(o.agentAudit)+1)
+	size := len(o.agentAudit)
+	if size > maxAuditFields { // bounds the size hint, so that size+1 cannot overflow; the map still takes every field
+		size = maxAuditFields
+	}
+	out := make(map[string]any, size+1)
 	for k, v := range o.agentAudit {
 		out[k] = v
 	}
