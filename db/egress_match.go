@@ -7,7 +7,10 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/mkilijanek/artex/sandbox/ipmatch"
 	"golang.org/x/net/idna"
+
+	"github.com/mkilijanek/artex/ipembed"
 )
 
 // Egress rule codes returned by EvaluateEgress; the agent layer surfaces them to
@@ -167,37 +170,10 @@ func canonicalPortText(p, scheme string) (string, bool) {
 }
 
 // EgressIPForms returns the address itself (v4-mapped unmapped, zone dropped) followed
-// by every IPv4 address embedded in it: NAT64 64:ff9b::/96, 6to4 2002::/16 and the
-// deprecated IPv4-compatible ::a.b.c.d. Callers that must not be bypassed by an
-// address spelling (denylist, block rules) test every form.
+// by every IPv4 address embedded in it (see ipembed.Forms). Callers that must not be
+// bypassed by an address spelling (denylist, block rules) test every form.
 func EgressIPForms(ip netip.Addr) []netip.Addr {
-	if !ip.IsValid() {
-		return nil
-	}
-	ip = ip.WithZone("").Unmap()
-	forms := []netip.Addr{ip}
-	if !ip.Is6() {
-		return forms
-	}
-	b := ip.As16()
-	switch {
-	case b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && allZero(b[4:12]):
-		forms = append(forms, netip.AddrFrom4([4]byte(b[12:16])))
-	case b[0] == 0x20 && b[1] == 0x02:
-		forms = append(forms, netip.AddrFrom4([4]byte(b[2:6])))
-	case allZero(b[0:12]):
-		forms = append(forms, netip.AddrFrom4([4]byte(b[12:16])))
-	}
-	return forms
-}
-
-func allZero(b []byte) bool {
-	for _, v := range b {
-		if v != 0 {
-			return false
-		}
-	}
-	return true
+	return ipembed.Forms(ip)
 }
 
 // EvaluateEgress is the URL-aware destination matcher for WebFetch and the custom
@@ -317,14 +293,14 @@ func egressRuleMatches(r AssetInterceptRule, host string, u *url.URL, ips []neti
 			}
 		}
 	case "fuzzy_ip":
-		// Octet/group-boundary prefix: "10.1" and "10.1." match 10.1.x.x, not 10.10.x.x.
-		prefix := strings.TrimRight(strings.ToLower(p), ".:")
-		if prefix == "" {
+		// Octet/group-boundary prefix: "10.1" and "10.1." match 10.1.x.x, not 10.10.x.x;
+		// compared on parsed addresses (GHSA-5m26).
+		f, ok := ipmatch.ParseFuzzy(p)
+		if !ok {
 			return false
 		}
 		for _, ip := range ips {
-			s := ip.String()
-			if s == prefix || strings.HasPrefix(s, prefix+".") || strings.HasPrefix(s, prefix+":") {
+			if f.Match(ip) {
 				return true
 			}
 		}

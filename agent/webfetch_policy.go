@@ -20,6 +20,7 @@ import (
 	"github.com/mkilijanek/Norma/agentcore"
 	actool "github.com/mkilijanek/Norma/tool"
 	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/ipembed"
 	"github.com/mkilijanek/artex/sandbox"
 )
 
@@ -86,6 +87,10 @@ type ControlPlane struct {
 	DBCaptured     bool
 	Resolver       func(ctx context.Context, host string) ([]netip.Addr, error)
 	InterfaceAddrs func() ([]netip.Addr, error)
+
+	// RunnerEndpoints are the sandbox runner's API endpoints (ARTEX_RUNNER_URL), denied
+	// like the database: by name and by address on their port (GHSA-x658-jhf8-jxvx).
+	RunnerEndpoints []DBEndpoint
 }
 
 type targetPolicy struct {
@@ -152,12 +157,11 @@ func dialRefusal(code, reason string) error {
 
 // ---------- control-plane denylist ----------
 
-var metadataPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("169.254.0.0/16"), // link-local incl. cloud metadata and ECS 169.254.170.2
+// linkLocalPrefixes are refused on top of the shared cloud metadata list
+// (ipembed.MetadataPrefixes): WebFetch never reaches a link-local address.
+var linkLocalPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("169.254.0.0/16"),
 	netip.MustParsePrefix("fe80::/10"),
-	netip.MustParsePrefix("fd00:ec2::254/128"),
-	netip.MustParsePrefix("100.100.100.200/32"), // Alibaba
-	netip.MustParsePrefix("168.63.129.16/32"),   // Azure
 }
 
 const denyReason = "destination is an ARTEX control-plane address or a cloud metadata service"
@@ -186,8 +190,11 @@ func (d *denylist) isLocal(ip netip.Addr) bool {
 
 // check reports whether ip:port is denied, testing every embedded-IPv4 form.
 func (d *denylist) check(ip netip.Addr, port uint16) bool {
+	if ipembed.IsMetadata(ip) {
+		return true
+	}
 	for _, f := range db.EgressIPForms(ip) {
-		for _, p := range metadataPrefixes {
+		for _, p := range linkLocalPrefixes {
 			if p.Contains(f) {
 				return true
 			}
@@ -253,6 +260,38 @@ func systemResolver(ctx context.Context, host string) ([]netip.Addr, error) {
 type DBEndpoint struct {
 	Host string // name or address literal as the DSN spells it, or a unix-socket path
 	Port uint16
+}
+
+// RunnerEndpoints returns the endpoint of the sandbox runner API at rawURL (ARTEX_RUNNER_URL,
+// default sandbox.DefaultRunnerURL when empty), for ControlPlane.RunnerEndpoints. A URL
+// that does not parse yields the default endpoint: something is always protected.
+func RunnerEndpoints(rawURL string) []DBEndpoint {
+	parse := func(raw string) (DBEndpoint, bool) {
+		u, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil || u.Hostname() == "" {
+			return DBEndpoint{}, false
+		}
+		ps := u.Port()
+		if ps == "" {
+			ps = "80"
+			if strings.EqualFold(u.Scheme, "https") {
+				ps = "443"
+			}
+		}
+		port, err := strconv.ParseUint(ps, 10, 16)
+		if err != nil {
+			return DBEndpoint{}, false
+		}
+		return DBEndpoint{Host: u.Hostname(), Port: uint16(port)}, true
+	}
+	out := []DBEndpoint{}
+	if e, ok := parse(rawURL); ok {
+		out = append(out, e)
+	}
+	if e, ok := parse(sandbox.DefaultRunnerURL); ok && !slices.Contains(out, e) {
+		out = append(out, e)
+	}
+	return out
 }
 
 // DatabaseEndpoint returns every (host, port) the application's driver would try for dsn:
@@ -333,6 +372,7 @@ func buildDenylist(ctx context.Context, cp ControlPlane, ri RunInfo) (*denylist,
 	if err != nil {
 		return nil, err
 	}
+	endpoints = append(slices.Clip(endpoints), cp.RunnerEndpoints...)
 	resolve := cp.Resolver
 	if resolve == nil {
 		resolve = systemResolver
@@ -882,11 +922,13 @@ func attachWebFetchPolicy(opts *agentcore.Options) error {
 		DialContext:        sandboxScopeDialContext(guard.DialContext),
 		DisableDirectRetry: opts.WebFetchDisableDirectRetry || pol.globalProxy || SandboxRequired(),
 	})
-	var fetch actool.CoreTool = inner
+	// In required mode the sandbox scope (a name check, no DNS) wraps the target policy, so
+	// an out-of-scope name is refused before the target policy resolves it (GHSA-xwfw-pfg9-9rrw).
+	var fetch actool.CoreTool = &policyWebFetch{CoreTool: inner, guard: guard}
 	if SandboxRequired() {
 		fetch = &sandboxScopeWebFetchTool{CoreTool: fetch}
 	}
-	opts.Tools = append(append([]actool.CoreTool(nil), opts.Tools...), guardPanic(&policyWebFetch{CoreTool: fetch, guard: guard}))
+	opts.Tools = append(append([]actool.CoreTool(nil), opts.Tools...), guardPanic(fetch))
 	opts.EnableWebFetch = false
 	return nil
 }

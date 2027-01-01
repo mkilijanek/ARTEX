@@ -215,15 +215,16 @@ func (s *Server) offerApprovalTo(ctx context.Context, kind string, info intercep
 			}
 			continue
 		}
-		text := s.approvalText(ctx, kind, b, info, code, ttl)
+		text, offerAllow := s.approvalText(ctx, kind, b, info, code, ttl)
 		sendCtx, cancel := context.WithTimeout(ctx, chatBridgeSendWait)
 		var sendErr error
 		if it, ok := tr.(chatbridge.Interactive); ok {
 			var msgID string
-			msgID, sendErr = it.SendButtons(sendCtx, cfg, chat, text, [][]chatbridge.Button{{
-				{Text: "Allow", Data: fmt.Sprintf("%sa:%d:%s", approvalCallbackPrefix, info.ID, code)},
-				{Text: "Block", Data: fmt.Sprintf("%sd:%d", approvalCallbackPrefix, info.ID)},
-			}})
+			buttons := []chatbridge.Button{{Text: "Block", Data: fmt.Sprintf("%sd:%d", approvalCallbackPrefix, info.ID)}}
+			if offerAllow {
+				buttons = append([]chatbridge.Button{{Text: "Allow", Data: fmt.Sprintf("%sa:%d:%s", approvalCallbackPrefix, info.ID, code)}}, buttons...)
+			}
+			msgID, sendErr = it.SendButtons(sendCtx, cfg, chat, text, [][]chatbridge.Button{buttons})
 			if sendErr == nil && msgID != "" {
 				_ = pg.SetChatBridgeApprovalMessage(ctx, row.ID, msgID)
 			}
@@ -242,9 +243,15 @@ func (s *Server) offerApprovalTo(ctx context.Context, kind string, info intercep
 	}
 }
 
+// approvalExcerptIncompleteNote is said when the excerpt is not the whole input (GHSA-6rjm): Allow is then not offered
+// in the chat, only Block.
+const approvalExcerptIncompleteNote = "The excerpt is incomplete (values masked, code dropped or text cut), so Allow is not offered here. Allow in ARTEX, or block here."
+
 // approvalText is the push. Fixed wording; the excerpt is added only for a bridge that turned it on. The code is in
-// the text of a transport without buttons and inside the Allow button of one with buttons.
-func (s *Server) approvalText(ctx context.Context, kind string, b *db.ChatBridge, info intercept.PendingInfo, code string, ttl time.Duration) string {
+// the text of a transport without buttons and inside the Allow button of one with buttons. offerAllow is false when
+// the excerpt does not show the whole input: the push then offers Block only.
+func (s *Server) approvalText(ctx context.Context, kind string, b *db.ChatBridge, info intercept.PendingInfo, code string, ttl time.Duration) (text string, offerAllow bool) {
+	offerAllow = true
 	var t strings.Builder
 	fmt.Fprintf(&t, "ARTEX approval #%d", info.ID)
 	if info.TaskID != "" {
@@ -263,15 +270,29 @@ func (s *Server) approvalText(ctx context.Context, kind string, b *db.ChatBridge
 		if info.TaskID != "" {
 			secrets = s.bridgeTaskSecrets(info.TaskID)
 		}
-		if ex := chatbridge.SafeText(oneLine(string(info.Input)), secrets, approvalExcerptRunes); ex != "" {
+		// Masked on the JSON structure (GHSA-hx8x); an input that cannot be masked that way is not shown at all.
+		ex, complete := chatbridge.ApprovalExcerpt(info.Input, secrets, approvalExcerptRunes)
+		if ex != "" {
 			fmt.Fprintf(&t, "\nInput (written by the model, shortened, do not trust it): <<%s>>", ex)
+		} else {
+			t.WriteString("\nInput: not shown, it cannot be filtered safely. Open ARTEX to see it.")
+		}
+		if !complete {
+			offerAllow = false
+			t.WriteString("\n" + approvalExcerptIncompleteNote)
 		}
 	}
 	if tr, ok := s.chatBridges.transport(kind); ok {
-		if _, buttons := tr.(chatbridge.Interactive); buttons {
+		_, buttons := tr.(chatbridge.Interactive)
+		switch {
+		case buttons && offerAllow:
 			t.WriteString("\nAllow or block with the buttons below.")
-		} else {
+		case buttons:
+			t.WriteString("\nBlock with the button below.")
+		case offerAllow:
 			fmt.Fprintf(&t, "\nAllow: /allow %d %s\nBlock: /deny %d", info.ID, code, info.ID)
+		default:
+			fmt.Fprintf(&t, "\nBlock: /deny %d", info.ID)
 		}
 	}
 	fmt.Fprintf(&t, "\nExpires in %d min.", max(1, int((ttl+30*time.Second)/time.Minute)))
@@ -280,7 +301,7 @@ func (s *Server) approvalText(ctx context.Context, kind string, b *db.ChatBridge
 			t.WriteString(" Details: " + link)
 		}
 	}
-	return t.String()
+	return t.String(), offerAllow
 }
 
 // Replies of the decision path. A request the chat was not offered, a request that does not exist and a bridge that is

@@ -3,6 +3,7 @@ package traffic
 import (
 	"bufio"
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
@@ -60,6 +61,13 @@ type Forwarder struct {
 	dialer   net.Dialer
 	tr       *http.Transport
 	now      func() time.Time
+	// clientAuth, when set, is the exact Proxy-Authorization a client must send; anything else
+	// is refused with 407 before a connection is made. The recorder's private relay sets it
+	// (upstream_relay.go); the tools' forwarder leaves it empty.
+	clientAuth string
+	// proxyTLS is the base TLS configuration for an https:// egress proxy: nil means the
+	// system roots. Only tests set it; there is no option that turns verification off.
+	proxyTLS *tls.Config
 
 	mu           sync.Mutex
 	noUpstreamAt time.Time // when the missing upstream was last logged
@@ -255,6 +263,10 @@ func (f *Forwarder) fail(w http.ResponseWriter, what string, err error) {
 
 // ServeHTTP handles CONNECT and absolute-URI requests.
 func (f *Forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if f.clientAuth != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("Proxy-Authorization")), []byte(f.clientAuth)) != 1 {
+		http.Error(w, "egress forwarder: proxy authentication required", http.StatusProxyAuthRequired)
+		return
+	}
 	if r.Method == http.MethodConnect {
 		f.connect(w, r)
 		return
@@ -457,7 +469,7 @@ func (f *Forwarder) dialHTTPProxy(ctx context.Context, u *url.URL, target string
 		_ = conn.SetDeadline(dl)
 	}
 	if u.Scheme == "https" {
-		tc := tls.Client(conn, &tls.Config{ServerName: u.Hostname()})
+		tc := tls.Client(conn, f.proxyTLSConfig(u.Hostname()))
 		if err := tc.HandshakeContext(ctx); err != nil {
 			conn.Close()
 			return nil, err
@@ -485,6 +497,23 @@ func (f *Forwarder) dialHTTPProxy(ctx context.Context, u *url.URL, target string
 	}
 	_ = conn.SetDeadline(time.Time{})
 	return &bufferedConn{Conn: conn, r: br}, nil
+}
+
+// proxyTLSConfig is the TLS configuration for the handshake with an https:// egress proxy: the
+// certificate chain and the name (host name or IP address) are always verified.
+func (f *Forwarder) proxyTLSConfig(serverName string) *tls.Config {
+	var c *tls.Config
+	if f.proxyTLS != nil {
+		c = f.proxyTLS.Clone()
+	} else {
+		c = &tls.Config{}
+	}
+	c.ServerName = serverName
+	c.InsecureSkipVerify = false
+	if c.MinVersion < tls.VersionTLS12 {
+		c.MinVersion = tls.VersionTLS12
+	}
+	return c
 }
 
 // bufferedConn reads through the bufio.Reader that parsed the proxy's answer, so bytes that

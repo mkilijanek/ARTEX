@@ -155,7 +155,7 @@ func TestUpgradeV089mEvidenceKey(t *testing.T) {
 				t.Fatal(err)
 			}
 			restoreTestAdmin(t, s.m.pg)
-			admin, err := signJWT(s.jwtKey)
+			admin, err := signAdminJWT(s)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -220,7 +220,7 @@ func TestUpgradeV089mEvidenceKey(t *testing.T) {
 			}
 			// A later call is a genuine rotation. The fresh binary directory of the restart holds a new jwt.key, so
 			// the administrator signs in again.
-			if admin, err = signJWT(s.jwtKey); err != nil {
+			if admin, err = signAdminJWT(s); err != nil {
 				t.Fatal(err)
 			}
 			w = upgV089mCall(s, "POST", "/api/evidence/id-key/rotate", admin, `{"confirm":"rotate"}`)

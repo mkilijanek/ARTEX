@@ -621,7 +621,17 @@ func (m *Manager) WebSearchOpts() agent.WebSearchOpts {
 	}
 	o := agent.WebSearchOpts{Enabled: on, Backend: backend, BraveKey: braveKey, TavilyKey: tavilyKey, Proxy: proxy}
 	if backend == deepSeekWebSearchBackend {
-		o.DeepSeekBaseURL, o.DeepSeekAPIKey, o.DeepSeekModel = m.deepSeekSearchCreds()
+		// The profile key travels only on the profile's own route (GHSA-rp7j), never the web-search proxy.
+		var ok bool
+		o.DeepSeekBaseURL, o.DeepSeekAPIKey, o.DeepSeekModel, o.Proxy, ok = m.deepSeekProfileRoute()
+		if on && !ok {
+			log.Printf("[websearch] disabled: the active LLM profile's proxy is not a valid proxy URL")
+			o.Enabled = false
+		}
+	} else if on && strings.TrimSpace(proxy) != "" && !validWebSearchProxy(strings.TrimSpace(proxy)) {
+		// A stored value that does not parse (saved by an earlier version, or restored) must not silently go direct.
+		log.Printf("[websearch] disabled: the saved web search proxy is not a valid proxy URL")
+		o.Enabled = false
 	}
 	return o
 }
@@ -633,12 +643,12 @@ func (m *Manager) WebSearchOpts() agent.WebSearchOpts {
 // states the requirement and the user decides. A profile that can't serve it
 // simply fails at search time (or at the settings page's Test button), which is
 // the same feedback every other backend gives for a bad key.
-func (m *Manager) deepSeekSearchCreds() (baseURL, apiKey, model string) {
+func (m *Manager) deepSeekSearchCreds() (baseURL, apiKey, model, proxy string) {
 	p, err := m.pg.ActiveProfile()
 	if err != nil || p == nil {
-		return "", "", ""
+		return "", "", "", ""
 	}
-	return p.BaseURL, p.APIKey, p.Model
+	return p.BaseURL, p.APIKey, p.Model, p.Proxy
 }
 
 // SetWebSearch persists and applies the web-search settings. braveKey, tavilyKey, and
@@ -646,6 +656,12 @@ func (m *Manager) deepSeekSearchCreds() (baseURL, apiKey, model string) {
 // key/proxy; pass a pointer to "" to clear). Callers must rebuild agents (applyLLM)
 // afterwards so the settings take effect.
 func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, proxy *string) error {
+	// Validate before anything is stored (GHSA-rp7j): an unparseable proxy is refused, not saved.
+	if proxy != nil {
+		if p := strings.TrimSpace(*proxy); p != "" && !validWebSearchProxy(p) {
+			return ErrInvalidWebSearchProxy
+		}
+	}
 	backend = strings.TrimSpace(backend)
 	if backend == "" {
 		backend = defaultWebSearchBackend
