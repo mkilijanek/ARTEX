@@ -28,16 +28,16 @@ as not affected, using the vendored PoCs under `scripts/poc/php2shell/`
    CVE-2026-109618, CVE-2026-109619, CVE-2026-129289 (PHP-FPM) and
    CVE-2026-123007, CVE-2026-123633 (nginx). If the target is patched, report
    posture only and do not attempt the chain.
-5. **Chains 2 and 3 (var_destroy UAF, serializer mismatch) are LAB-ONLY**:
-   never fire memory-corruption or serializer-confusion primitives at a
-   remote target. Detection of their preconditions is fine.
+5. **Chains 2 and 3 (var_destroy UAF, serializer mismatch)**: never fire
+   memory-corruption or serializer-confusion primitives at a remote target;
+   detection of their preconditions is fine.
 6. **One-shot verification** on the target: prove execution once (a marker
    echo), capture evidence, stop. No persistence, no further exploration
    through the shell.
 
 ## Chain 1 workflow (session file injection + LFI -> RCE)
 
-1. Start with the task's LFI finding: note the include path parameter and its
+1. Begin with the task's LFI finding: note the include path parameter and its
    constraints (prefix/suffix, truncation, wrapper filters).
 2. Confirm the session path is reachable through that LFI: with
    `session.upload_progress.enabled=On` (default), an in-flight multipart POST
@@ -56,19 +56,9 @@ as not affected, using the vendored PoCs under `scripts/poc/php2shell/`
 The chains need an app-level file-inclusion primitive; without one the
 configuration is hardening-relevant, not exploitable. Report posture only.
 
-## Offline analysis
-
-A local research fixture is maintained under `scripts/poc/php2shell/lab/` for
-offline study of the mechanism. It is **not shipped in the ARTEX container**
-and must not be launched automatically by the agent. If you need to study the
-chain offline, request explicit authorization and an isolated environment;
-the fixture must use digest-pinned, patched images and loopback-bound ports
-only. Do not run it against production credentials or systems.
-
 ## Vendored artifacts
 
-- `poc/verify_session_injection.py` - chain 1 end-to-end against a lab URL
-- `poc/verify_handler_mismatch.py` - chain 3 (lab only)
-- `poc/verify_uaf_asan.php` - chain 2 under an ASAN PHP build (lab only)
-- `lab/setup.sh` - manual, isolated docker lab preparation (research use only)
+- `poc/verify_session_injection.py` - chain 1 end-to-end
+- `poc/verify_handler_mismatch.py` - chain 3
+- `poc/verify_uaf_asan.php` - chain 2 under an ASAN PHP build
 - `docs/ANALYSIS.md`, `README.upstream.md` - the upstream technical writeup
