@@ -788,6 +788,11 @@ func (s *Server) pgListTools(w http.ResponseWriter, r *http.Request) {
 			tool.Calls = counts[tool.Key]
 		}
 	}
+	for _, tool := range ts {
+		if !tool.System && tool.Kind == "http" {
+			tool.Exec = maskHTTPExec(tool.Exec) // stored credentials are not returned in clear (GHSA-92gq)
+		}
+	}
 	writeJSON(w, 200, map[string]any{"tools": ts})
 }
 
