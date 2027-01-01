@@ -323,10 +323,16 @@ proxy's handling of target certificates, are unchanged.
   the stored value as before.
 - **LLM and web-search proxy credentials** *(#842, GHSA-vh6w-8q8w-qc48)*. The same masking applies to the LLM,
   LLM-profile and web-search proxies. The proxy's secrets are removed from LLM setup errors and the connection-test log line.
-  **Behaviour changes:** model listing with a proxy it cannot use is refused; an LLM
-  proxy with an ambiguous `@` is refused; a stored web-search proxy that cannot be read safely (including one with a
+  **Behaviour changes:** model listing with a proxy it cannot use is refused; a stored web-search proxy that cannot be read safely (including one with a
   path or query) disables web search until it is entered again. The report export also removes the web-search and
   global proxy secrets and proxy tokens given as a user name.
+- **An unusable LLM proxy now fails closed** *(#842)*. **Check before upgrading:** every LLM profile's proxy (and the
+  environment one) must be `http://`, `https://` or `socks5://[user:password@]host[:port]` with at most a `/` after it.
+  Anything else (a path or query, an `@` where no credentials can be told apart, no scheme) is never dialled. The
+  profile is still selected: agents bound to it, and the engine when it is active, get an error on every request,
+  with no fall-back to another profile. The one exception is the LLM failover pool, if you enabled it (and, for a bound
+  agent, binding fall-back): it treats this error like any other failure of that member and moves on to the next
+  member, over that member's own route. Correct or clear the proxy to recover.
 - **An unusable stored global proxy now refuses instead of going direct** *(#842)*. **Check before upgrading:** the
   saved `global_proxy` must be `http://`, `https://` or `socks5://[user:password@]host[:port]` with no path or query.
   Otherwise the server still starts, logs an error, and refuses every request that depends on the proxy: captured
@@ -337,9 +343,8 @@ proxy's handling of target certificates, are unchanged.
   `socks5://`, whichever the proxy speaks); the server does not guess the scheme. The settings API never saved a value
   without a scheme, so one can only come from a direct database edit or a restore. With capture off, custom tools used
   such a value with `http://` in front of it.
-  Saving an LLM profile or the LLM settings with a new proxy the global setting would refuse is refused; a value
-  already stored is never changed by saving the form back, and one without a usable scheme and host blocks saving that
-  profile until it is corrected.
+  Saving an LLM profile or the LLM settings with an unusable proxy is refused, also when it is the value already
+  stored: it has to be corrected or cleared, and it is never changed silently.
   The same refusal applies when the setting cannot be **read** at startup (a database error): it is never taken as
   unset. The form shows `__masked__` with the same error, saving it back writes nothing, and the stored value is used
   again after a restart that can read it, or replaced when a new value is entered.

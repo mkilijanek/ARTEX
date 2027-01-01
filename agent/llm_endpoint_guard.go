@@ -184,6 +184,19 @@ func CheckLLMEndpoint(ctx context.Context, baseURL, proxy string) error {
 	if err != nil {
 		return err
 	}
+	// The proxy is parsed before anything is resolved: url.Parse reads a part of the
+	// credentials of an ambiguous value (an "@" out of place, no scheme) as its host, which
+	// must not reach the resolver. Another unusable value (a path or query) names its host
+	// plainly: it is checked like the rest, so a control-plane refusal stays one, then refused.
+	var proxyErr error
+	if p := strings.TrimSpace(proxy); p != "" {
+		if _, perr := ParseProxy(p); perr != nil {
+			proxyErr = llmRefusal(TargetInvalid, perr.Error())
+			if strings.Contains(p, "@") || !strings.Contains(p, "://") {
+				return proxyErr
+			}
+		}
+	}
 	for _, raw := range []string{baseURL, proxy} {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
@@ -201,7 +214,7 @@ func CheckLLMEndpoint(ctx context.Context, baseURL, proxy string) error {
 			return cerr
 		}
 	}
-	return nil
+	return proxyErr
 }
 
 // llmGuard holds the dial hook and the per-request target check of one LLM client.
