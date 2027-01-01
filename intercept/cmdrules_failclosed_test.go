@@ -293,3 +293,15 @@ func TestInputAmbiguity(t *testing.T) {
 		}
 	}
 }
+
+// A panic while decoding refuses the call with the rule's action: it neither allows it nor
+// takes the tool loop down.
+func TestDecodePanicFailsClosed(t *testing.T) {
+	defer func(f func(string) cmdpolicy.Decoded) { decode = f }(decode)
+	decode = func(string) cmdpolicy.Decoded { panic("boom") }
+	i := memInterceptor(denyRule("no-rm", `\brm\b`))
+	dec, ok := i.Match("Bash", bashInput("ls -la"))
+	if !ok || dec.Action != "deny" || dec.RuleName != undecodedRuleName {
+		t.Fatalf("want a fail-closed deny, got matched=%v %+v", ok, dec)
+	}
+}

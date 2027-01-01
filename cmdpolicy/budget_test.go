@@ -172,3 +172,14 @@ func FuzzDecodeBudget(f *testing.F) {
 		}
 	})
 }
+
+// A panic inside the decoder is reported as an incomplete decode, which callers refuse;
+// it is never an allow and never reaches the tool loop that runs the hook.
+func TestDecodePanicIsRefusal(t *testing.T) {
+	defer func() { decodeProbe = nil }()
+	decodeProbe = func(string) { panic("boom") }
+	d := Decode("ls")
+	if !errors.Is(d.Err, ErrIncomplete) || len(d.Forms) != 0 {
+		t.Fatalf("Decode after a panic = %+v, want an ErrIncomplete and no forms", d)
+	}
+}

@@ -154,6 +154,9 @@ func trunc(s string, n int) string {
 	return s
 }
 
+// decode is cmdpolicy.Decode; tests replace it to check that a panic in it is a refusal.
+var decode = cmdpolicy.Decode
+
 // decodeShell extracts the text a shell tool call runs (see shellInput) and decodes
 // it. Other tools, and inputs their executor cannot read, yield no forms and no
 // error: they are matched on the raw input only.
@@ -172,6 +175,6 @@ func decodeShell(toolName string, input []byte) (f *shellForms) {
 	if !ok {
 		return &shellForms{}
 	}
-	d := cmdpolicy.Decode(cmd)
+	d := decode(cmd)
 	return &shellForms{forms: d.Forms, wild: d.Wild, err: d.Err}
 }

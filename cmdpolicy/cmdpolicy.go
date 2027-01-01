@@ -245,6 +245,9 @@ type Decoded struct {
 	Err error
 }
 
+// decodeProbe is set by tests to make Decode panic (see TestDecodePanicIsRefusal).
+var decodeProbe func(cmd string)
+
 // Decode decodes the shell command cmd.
 func Decode(cmd string) (d Decoded) {
 	// A panic in the decoder must not become an allow (or take the tool loop
@@ -254,6 +257,9 @@ func Decode(cmd string) (d Decoded) {
 			d = Decoded{Err: incomplete("internal decoder error: %v", p)}
 		}
 	}()
+	if decodeProbe != nil {
+		decodeProbe(cmd)
+	}
 	r := &renderer{seen: map[string]bool{}, wildSeen: map[string]bool{}, done: map[*string]bool{}, b: newBudget()}
 	if len(cmd) > MaxInput {
 		return Decoded{Err: incomplete("command longer than %d bytes", MaxInput)}
