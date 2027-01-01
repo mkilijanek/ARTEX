@@ -50,8 +50,9 @@ type approvalRig struct {
 	kind  string
 }
 
-// newApprovalRig is a server with an enabled fake bridge on which chat "100" is allowed and on the approval list.
-// buttons selects the transport style: the fake as it is (Telegram-like), or without buttons (Signal-like), with an
+// newApprovalRig is a server with an enabled fake bridge on which chat "100" is allowed and on the approval list, with
+// the excerpt on: Allow is offered only when the push shows the whole input (GHSA-3p4r-g8cg-6r5m), which the short
+// inputs of the decision tests below are. buttons selects the transport style: the fake as it is (Telegram-like), or without buttons (Signal-like), with an
 // identity check that starts trusted.
 func newApprovalRig(t *testing.T, buttons bool) *approvalRig {
 	t.Helper()
@@ -61,7 +62,7 @@ func newApprovalRig(t *testing.T, buttons bool) *approvalRig {
 		rig.trust = &trustBridge{plainBridge: plainBridge{fake}, state: chatbridge.TrustTrusted}
 		s.chatBridges.transport = func(kind string) (chatbridge.Transport, bool) { return rig.trust, kind == fakeBridgeKind }
 	}
-	rig.configure(t, []string{"100"}, false)
+	rig.configure(t, []string{"100"}, true)
 	t.Cleanup(func() { _, _ = s.m.pg.Exec(`DELETE FROM intercept_pending WHERE agent_name='approval-test'`) })
 	return rig
 }
@@ -138,8 +139,9 @@ func (r *approvalRig) status(t *testing.T, id int64) string {
 	return p.Status
 }
 
-func TestApprovalPushIsFixedWordingByDefaultAndCarriesTheCode(t *testing.T) {
+func TestApprovalPushIsFixedWordingByDefaultAndOffersOnlyBlock(t *testing.T) {
 	r := newApprovalRig(t, false)
+	r.configure(t, []string{"100"}, false) // the default
 	id := r.pending(t, "Bash", `{"command":"curl http://internal/secret-path"}`)
 	r.offer(t, id, "Bash", `{"command":"curl http://internal/secret-path"}`, 0)
 	push := r.lastPush(t)
@@ -150,8 +152,9 @@ func TestApprovalPushIsFixedWordingByDefaultAndCarriesTheCode(t *testing.T) {
 	if strings.Contains(push, "secret-path") || strings.Contains(push, "curl") {
 		t.Fatalf("the tool input leaked into a push with the excerpt off: %q", push)
 	}
-	if allowLineRe.FindStringSubmatch(push) == nil {
-		t.Fatalf("no allow line: %q", push)
+	// The input is not shown, so the push cannot be used to allow it (GHSA-3p4r-g8cg-6r5m).
+	if allowLineRe.FindStringSubmatch(push) != nil || strings.Contains(push, "/allow") || !strings.Contains(push, "in ARTEX") {
+		t.Fatalf("a push without the input offers Allow: %q", push)
 	}
 }
 
@@ -671,5 +674,92 @@ func TestAllowThroughTheRouterOnlyFromTheAllowedChat(t *testing.T) {
 	}
 	if r.status(t, id) != "allowed" {
 		t.Fatalf("status %q", r.status(t, id))
+	}
+}
+
+// TestAllowIsOfferedOnlyWithTheFullInput covers GHSA-3p4r-g8cg-6r5m: a push that does not show the tool input in full
+// (excerpt off, or an excerpt that SafeText filtered or cut) offers only Block and points to ARTEX; Allow, in a button
+// or as a typed code, is offered only when the person sees the whole input.
+func TestAllowIsOfferedOnlyWithTheFullInput(t *testing.T) {
+	long, _ := json.Marshal(map[string]string{"command": "echo " + strings.Repeat("a", approvalExcerptRunes)})
+	secret, _ := json.Marshal(map[string]string{"command": "curl -H 'Cookie: sid=abcdef123456' http://app.example/; rm -rf /tmp/x"})
+	fenced, _ := json.Marshal(map[string]string{"command": "```nmap -sV target```"})
+	cases := []struct {
+		name      string
+		excerpt   bool
+		input     string
+		wantAllow bool
+	}{
+		{name: "excerpt off", excerpt: false, input: `{"command":"id"}`},
+		{name: "excerpt off, empty input", excerpt: false, input: `{}`},
+		{name: "excerpt cut", excerpt: true, input: string(long)},
+		{name: "excerpt masked", excerpt: true, input: string(secret)},
+		{name: "excerpt code omitted", excerpt: true, input: string(fenced)},
+
+		{name: "excerpt with a bidi override", excerpt: true, input: "{\"command\":\"echo \u202ehi\"}"},
+		{name: "excerpt with a zero-width space", excerpt: true, input: "{\"command\":\"nm\u200bap\"}"},
+		// Legitimate use: the short input is shown whole, so Allow stays.
+		{name: "excerpt complete", excerpt: true, input: `{"command":"id"}`, wantAllow: true},
+		{name: "excerpt of pretty-printed JSON (whitespace between tokens only)", excerpt: true, input: "{\n  \"command\": \"id\"\n}", wantAllow: true},
+		{name: "excerpt complete with spaces", excerpt: true, input: `{"command": "ls -la /tmp"}`, wantAllow: true},
+	}
+	for _, tc := range cases {
+		for _, buttons := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/buttons=%v", tc.name, buttons), func(t *testing.T) {
+				r := newApprovalRig(t, buttons)
+				r.configure(t, []string{"100"}, tc.excerpt)
+				id := r.pending(t, "Bash", tc.input)
+				r.offer(t, id, "Bash", tc.input, 0)
+				var text string
+				hasAllow, hasBlock := false, false
+				if buttons {
+					if len(r.fake.buttons) != 1 {
+						t.Fatalf("%d button messages", len(r.fake.buttons))
+					}
+					msg := r.fake.buttons[0]
+					text = msg.text
+					for _, row := range msg.rows {
+						for _, b := range row {
+							switch {
+							case strings.HasPrefix(b.Data, fmt.Sprintf("ap:a:%d:", id)):
+								hasAllow = true
+							case b.Data == fmt.Sprintf("ap:d:%d", id):
+								hasBlock = true
+							}
+						}
+					}
+				} else {
+					text = r.lastPush(t)
+					hasAllow = allowLineRe.MatchString(text) || strings.Contains(text, "/allow")
+					hasBlock = strings.Contains(text, fmt.Sprintf("/deny %d", id))
+				}
+				if !hasBlock {
+					t.Fatalf("no Block in the push: %q", text)
+				}
+				if hasAllow != tc.wantAllow {
+					t.Fatalf("Allow offered = %v, want %v: %q", hasAllow, tc.wantAllow, text)
+				}
+				if !tc.wantAllow && !strings.Contains(text, "in ARTEX") {
+					t.Fatalf("a Block-only push does not point to ARTEX: %q", text)
+				}
+			})
+		}
+	}
+}
+
+// TestBlockOnlyPushLinksToTheApprovalsPanel: with a public address the Block-only push carries the link to the
+// approvals page.
+func TestBlockOnlyPushLinksToTheApprovalsPanel(t *testing.T) {
+	r := newApprovalRig(t, false)
+	r.configure(t, []string{"100"}, false)
+	if err := r.s.m.PG().SetSetting(settingNotifyPublicBaseURL, "https://artex.example/"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = r.s.m.PG().Exec(`DELETE FROM settings WHERE key=$1`, settingNotifyPublicBaseURL) })
+	id := r.pending(t, "Bash", `{"command":"id"}`)
+	r.offer(t, id, "Bash", `{"command":"id"}`, 0)
+	push := r.lastPush(t)
+	if !strings.Contains(push, "https://artex.example/system/intercept/approvals") || strings.Contains(push, "/allow") {
+		t.Fatalf("push = %q", push)
 	}
 }

@@ -1,6 +1,8 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    # postgres:16-alpine pinned by its multi-arch index digest (#842, as #886 did for the Dockerfiles);
+    # Dependabot's docker updates move tag and digest together.
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     # The database has no network at all and does not listen on TCP: it is reached only
     # through a Unix socket in the pgsock volume, which the artex service also mounts.
     # There is therefore nothing to publish, and no other container can dial it.

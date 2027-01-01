@@ -35,6 +35,10 @@ func TestMain(m *testing.M) {
 	// serializing go test ./... across packages.
 	db.SuffixTestDatabase("agent")
 	dsn, _, err := db.DSN()
+	// The LLM endpoint guard fails closed without a registered policy (as cmd/artex registers it
+	// through the server): register the test database's real endpoints.
+	eps, _ := DatabaseEndpoint(dsn)
+	SetLLMEgressPolicy(ControlPlane{DBEndpoints: eps, DBCaptured: true}, nil)
 	if err != nil {
 		os.Exit(m.Run())
 	}

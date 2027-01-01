@@ -58,6 +58,57 @@ type SessionInfo struct {
 	// session's tools that the task scope cannot confine are refused by name before every call.
 	scopeBound    bool
 	unenforceable map[string]string // tool name -> kind (scopeKindProcess, scopeKindRemoteMCP)
+	// unguarded is set by newSession for a session that has no PreToolUse hooks, so no intercept guard: it holds no
+	// tool that runs a process or reaches a remote MCP server, and such a call is refused by name (GHSA session-guard
+	// coverage, #842).
+	unguarded bool
+}
+
+// sessionGuardKey carries the intercept guard of the work a session belongs to (WithSessionGuard).
+type sessionGuardKey struct{}
+
+// WithSessionGuard attaches hooks, the task's intercept guard (guard.Guard.Hooks: the task's rules, judge and approval
+// flow, the same instance its workers use), to ctx. newSession installs them in a session whose options carry no
+// hooks of their own: the planner, the goal decomposition and the main agent are built that way.
+func WithSessionGuard(ctx context.Context, hooks harness.HookRunner) context.Context {
+	if hooks == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, sessionGuardKey{}, hooks)
+}
+
+func sessionGuardFrom(ctx context.Context) harness.HookRunner {
+	h, _ := ctx.Value(sessionGuardKey{}).(harness.HookRunner)
+	return h
+}
+
+// execCapableTool reports whether t runs a process (Bash, the background and interactive-shell tools, a command or
+// script custom tool, a stdio MCP tool) or reaches a remote MCP server: a tool that must pass the intercept guard.
+func execCapableTool(t actool.CoreTool) bool { return toolScopeKind(t) != "" }
+
+// dropUnguarded removes every exec-capable tool, and every deferred name of one, from a session without a guard.
+func dropUnguarded(tools []actool.CoreTool, deferred []string) (kept []actool.CoreTool, keptDeferred, dropped []string) {
+	kept = make([]actool.CoreTool, 0, len(tools))
+	marked := map[string]bool{}
+	for _, t := range tools {
+		if execCapableTool(t) {
+			marked[t.Name()] = true
+			dropped = append(dropped, t.Name())
+			continue
+		}
+		kept = append(kept, t)
+	}
+	if deferred != nil {
+		keptDeferred = make([]string, 0, len(deferred))
+	}
+	for _, n := range deferred {
+		if marked[n] || processToolClass(n) {
+			dropped = append(dropped, n)
+			continue
+		}
+		keptDeferred = append(keptDeferred, n)
+	}
+	return kept, keptDeferred, dropped
 }
 
 // newSession builds a session. It refuses a nil tool list and any option set that would hand the
@@ -98,6 +149,27 @@ func newSession(ctx context.Context, opts agentcore.Options, info SessionInfo) (
 		}
 		if !profile.permits(ClassWeb) {
 			opts.EnableWebSearch = false
+		}
+	}
+	// Every session that can run a process gets the intercept guard (#842): hooks set by the caller (worker, chat), or
+	// the work's guard from the context (planner, goals, main agent). A session left without one keeps no exec-capable
+	// tool, and its PreToolUse refuses such a call by name; the SDK's background tools are not offered either.
+	if opts.Hooks == nil {
+		if h := sessionGuardFrom(ctx); h != nil {
+			opts.Hooks = h
+		}
+	}
+	if opts.Hooks == nil {
+		info.unguarded = true
+		var dropped []string
+		opts.Tools, opts.DeferredTools, dropped = dropUnguarded(opts.Tools, opts.DeferredTools)
+		opts.DisableBackgroundTasks = true
+		if len(dropped) > 0 {
+			msg := fmt.Sprintf("%d tool(s) are not available to this session because it has no intercept guard: %s.", len(dropped), strings.Join(dropped, ", "))
+			log.Printf("[guard] session %s/%s: %s", info.Kind, info.ID, msg)
+			if info.Emit != nil {
+				info.Emit(db.Activity{Worker: "system", Kind: "text", Summary: msg, Detail: msg})
+			}
 		}
 	}
 	if SandboxRequired() {
@@ -364,6 +436,11 @@ func (h *guardHooks) PreToolUse(ctx context.Context, name string, input []byte) 
 		}
 	}
 	if h.inner == nil {
+		// No intercept guard: a process or remote tool never runs unchecked (#842). newSession already withheld such
+		// tools; this refuses one that reaches the session another way (an SDK-added or deferred tool).
+		if h.info.unguarded && (processToolClass(name) || h.info.unenforceable[name] != "") {
+			return true, fmt.Sprintf("tool %s refused: this session has no intercept guard", name), nil
+		}
 		return false, "", nil
 	}
 	return h.inner.PreToolUse(ctx, name, input)
