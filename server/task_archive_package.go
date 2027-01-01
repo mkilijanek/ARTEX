@@ -65,6 +65,13 @@ type taskArchiveFileStage struct {
 	explorationKnown bool
 }
 
+// restoreRecoveryDB is the part of the database that restore recovery reads.
+type restoreRecoveryDB interface {
+	IsTaskArchiveRestored(archiveID int64) (bool, error)
+	GetTask(id int64) (*pgdb.Task, error)
+	GetTaskArchive(id int64) (*pgdb.TaskArchive, error)
+}
+
 type restoredArchivePath struct {
 	Source      string
 	Destination string
@@ -390,7 +397,7 @@ func (s *taskArchiveRestoreFiles) commit() error {
 // restore. If PostgreSQL committed, installed files are authoritative and only
 // the extraction directory is stale. Otherwise all completed renames are moved
 // back so the persistent restore job can retry from a clean destination.
-func recoverTaskArchiveRestoreStages(dataDir string, pg *pgdb.DB) error {
+func recoverTaskArchiveRestoreStages(dataDir string, pg restoreRecoveryDB) error {
 	parent := filepath.Join(taskArchiveRoot(dataDir), ".restore")
 	entries, err := os.ReadDir(parent)
 	if os.IsNotExist(err) {
@@ -448,11 +455,23 @@ func recoverTaskArchiveRestoreStages(dataDir string, pg *pgdb.DB) error {
 		}
 		// Rolling back moves files out of tasks/ and transcripts/ as the server: only for a restore the database
 		// knows, of the task the journal names.
-		if archive, err := pg.GetTaskArchive(journal.ArchiveID); err != nil {
+		archive, err := pg.GetTaskArchive(journal.ArchiveID)
+		if err != nil {
 			errs = append(errs, err)
 			continue
 		} else if archive == nil || archive.TaskID != journal.TaskID {
 			errs = append(errs, fmt.Errorf("task archive restore journal %s names archive %d of task %d, which the database does not confirm; left in place", root, journal.ArchiveID, journal.TaskID))
+			continue
+		}
+		// The transcripts are bound to the archive: the package is verified against the row (path, checksum, task,
+		// format) and only transcripts of the manifest's exploration are moved. Anything unverifiable leaves the
+		// directory in place and moves nothing.
+		manifest, err := readVerifiedArchiveManifest(dataDir, archive)
+		if err == nil {
+			err = bindRestoreJournalToManifest(dataDir, journal, manifest)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("task archive restore journal %s is not confirmed by the archive package; left in place: %w", root, err))
 			continue
 		}
 		stage := &taskArchiveRestoreFiles{extracted: root, moves: journal.Moves}

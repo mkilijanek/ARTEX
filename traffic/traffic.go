@@ -1820,10 +1820,29 @@ func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64)
 	return stage, nil
 }
 
+// ErrArchiveUnverified is returned by an ArchiveResolver that confirmed the archive in the database but could not verify
+// the archive package (missing, unreadable, checksum or identity mismatch). Recovery refuses the stage, deletes nothing
+// and leaves it in place (fail closed).
+var ErrArchiveUnverified = errors.New("traffic archive package is not verified")
+
+// ArchiveOutcome is what an ArchiveResolver knows about an interrupted archive delete.
+type ArchiveOutcome struct {
+	// Committed reports that the database confirms the archive: the delete is completed instead of rolled back.
+	Committed bool
+	// ExclusiveHosts is the host list of the archive package's own VERIFIED manifest. It is read only when Committed.
+	// A journal is a file on disk, so a committed delete removes only hosts named by both the journal and this list.
+	ExclusiveHosts []string
+}
+
+// ArchiveResolver identifies task archives whose PostgreSQL compaction already committed and supplies the host list of
+// their verified package manifest. It returns ErrArchiveUnverified (wrapped) when a committed archive's package cannot
+// be verified.
+type ArchiveResolver func(archiveID, taskID int64) (ArchiveOutcome, error)
+
 // RecoverHostDeleteStages resolves filesystem moves left by a process exit.
-// SQLite rolls open transactions back on restart, while the supplied callback
+// SQLite rolls open transactions back on restart, while the supplied resolver
 // identifies task archives whose PostgreSQL compaction already committed.
-func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (bool, error)) error {
+func (t *Traffic) RecoverHostDeleteStages(resolve ArchiveResolver) error {
 	if t == nil {
 		return nil
 	}
@@ -1889,15 +1908,30 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 			continue
 		}
 		committed := false
+		deleteHosts := journal.Hosts
 		if journal.ArchiveID > 0 {
-			if archiveCommitted == nil {
+			if resolve == nil {
 				errs = append(errs, fmt.Errorf("no state resolver for traffic archive %d", journal.ArchiveID))
 				continue
 			}
-			committed, err = archiveCommitted(journal.ArchiveID, journal.TaskID)
+			outcome, err := resolve(journal.ArchiveID, journal.TaskID)
+			if errors.Is(err, ErrArchiveUnverified) {
+				errs = append(errs, rejectStage(stageDir, err))
+				continue
+			}
 			if err != nil {
 				errs = append(errs, err)
 				continue
+			}
+			committed = outcome.Committed
+			if committed {
+				// The hosts to delete come from the verified package manifest, never from the journal alone. A journal
+				// that names a host the manifest does not is refused whole: nothing is deleted, the stage stays.
+				deleteHosts = intersectHosts(journal.Hosts, outcome.ExclusiveHosts)
+				if len(deleteHosts) != len(uniqueArchiveHosts(journal.Hosts)) {
+					errs = append(errs, rejectStage(stageDir, fmt.Errorf("traffic staging journal %s lists hosts that the verified archive %d manifest does not; nothing deleted", stageDir, journal.ArchiveID)))
+					continue
+				}
 			}
 		} else if len(journal.Hosts) > 0 {
 			committed, err = t.hostsHaveNoExchanges(journal.Hosts)
@@ -1912,7 +1946,7 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 			}
 			continue
 		}
-		if err := t.deleteArchivedHosts(journal.Hosts); err != nil {
+		if err := t.deleteArchivedHosts(deleteHosts); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -1929,6 +1963,21 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// intersectHosts returns the unique hosts named by both lists, in the order of a.
+func intersectHosts(a, b []string) []string {
+	in := make(map[string]struct{}, len(b))
+	for _, h := range uniqueArchiveHosts(b) {
+		in[h] = struct{}{}
+	}
+	out := []string{}
+	for _, h := range uniqueArchiveHosts(a) {
+		if _, ok := in[h]; ok {
+			out = append(out, h)
+		}
+	}
+	return out
 }
 
 func (t *Traffic) hostsHaveNoExchanges(hosts []string) (bool, error) {

@@ -433,8 +433,8 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 		if err != nil {
 			log.Printf("[traffic] disabled: %v", err)
 		} else {
-			err = tr.RecoverHostDeleteStages(func(archiveID, taskID int64) (bool, error) {
-				return trafficArchiveCommitted(pg, archiveID, taskID)
+			err = tr.RecoverHostDeleteStages(func(archiveID, taskID int64) (traffic.ArchiveOutcome, error) {
+				return trafficArchiveOutcome(pg, dir, archiveID, taskID)
 			})
 			if traffic.OnlyRejectedStages(err) {
 				// Refused journals are left in place with their files; nothing was replayed from them.
