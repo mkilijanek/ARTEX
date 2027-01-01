@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// testing.Testing() is true in this process, so the guard is observed from a program built the
+// This process is a test binary, so the guard is observed from a program built the
 // way the product is: not as a test binary.
 func TestPassthroughSeamPanicsOutsideTests(t *testing.T) {
 	out, err := exec.Command("go", "run", "./testdata/passthroughseam").CombinedOutput()
