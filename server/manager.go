@@ -495,8 +495,11 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 	if m.traffic != nil {
 		if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
 			// The URL is not logged: it carries the proxy's credentials (GHSA-vh6w-8q8w-qc48).
-			log.Printf("[proxy] stored global proxy invalid, ignored: %v", err)
+			log.Printf("[proxy] ERROR: the stored global proxy is invalid; requests that depend on it are refused until it is corrected or cleared in the settings: %v", err)
 		}
+	}
+	if m.traffic == nil && m.GlobalProxyError() != "" {
+		log.Printf("[proxy] ERROR: %s", m.GlobalProxyError())
 	}
 	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
 	// Reconcile the seeded browser MCP with the persisted capture state, so a
@@ -828,6 +831,9 @@ func (m *Manager) ProxyAddr() string {
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if globalProxyUnusable(m.globalProxy) {
+		return blockedProxyAddr
+	}
 	return m.globalProxy
 }
 
@@ -914,6 +920,28 @@ func (m *Manager) ProxyCACert() string {
 	return m.traffic.CACertPath()
 }
 
+// blockedProxyAddr is what ProxyAddr gives instead of an unusable global proxy. It never resolves
+// (".invalid", port 0), so a client that uses it fails with this name in its error. "" would mean
+// direct, and the stored value could dial a part of its own password as a host.
+const blockedProxyAddr = "http://global-proxy-invalid.invalid:0"
+
+func globalProxyUnusable(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	_, err := traffic.ValidateProxyURL(raw)
+	return err != nil
+}
+
+// GlobalProxyError says why requests through the global proxy are being refused, or "". It never
+// quotes the stored value.
+func (m *Manager) GlobalProxyError() string {
+	if !globalProxyUnusable(m.GlobalProxy()) {
+		return ""
+	}
+	return traffic.ErrUnusableUpstream.Error()
+}
+
 // GlobalProxy returns the configured global egress proxy URL (empty = direct).
 func (m *Manager) GlobalProxy() string {
 	m.mu.RLock()
@@ -930,9 +958,6 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 	if raw != "" {
 		if _, err := traffic.ValidateProxyURL(raw); err != nil {
 			return err
-		}
-		if !traffic.ReadableProxyURL(raw) { // it could not be shown without its password (GHSA-vh6w)
-			return errors.New("invalid proxy address (use scheme://[user:password@]host:port)")
 		}
 	}
 	if err := m.pg.SetSetting(settingGlobalProxy, raw); err != nil {

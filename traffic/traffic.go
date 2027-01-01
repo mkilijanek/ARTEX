@@ -375,6 +375,13 @@ func (t *Traffic) ProxyAddr() string {
 	return "http://" + t.addr
 }
 
+// blockedUpstream marks a global proxy that is set but cannot be used: recorderUpstream refuses
+// every request until SetUpstreamProxy gets a usable value or an explicit "".
+var blockedUpstream = &url.URL{}
+
+// ErrUnusableUpstream is the refusal while the stored global proxy cannot be used.
+var ErrUnusableUpstream = errors.New("the stored global proxy is invalid: requests are refused until it is corrected or cleared in the settings")
+
 // SetUpstreamProxy points every captured request at a global egress proxy
 // (http/https/socks5, optional user:pass in the URL). An empty raw string clears
 // it, restoring direct dialing. The change is atomic and takes effect on the next
@@ -387,6 +394,8 @@ func (t *Traffic) SetUpstreamProxy(raw string) error {
 	}
 	u, err := ValidateProxyURL(raw)
 	if err != nil {
+		// Fail closed: a proxy that is set but unusable must not leave the targets dialled directly.
+		t.upstream.Store(blockedUpstream)
 		return err
 	}
 	t.upstream.Store(u)
@@ -413,6 +422,10 @@ func ValidateProxyURL(raw string) (*url.URL, error) {
 	}
 	if u.Host == "" {
 		return nil, errors.New("proxy address is missing a host")
+	}
+	// "http://user:12/34@host" parses as host "user:12": it must be neither dialled nor stored.
+	if !ReadableProxyURL(raw) {
+		return nil, errors.New("proxy address cannot be read (use scheme://[user:password@]host:port)")
 	}
 	return u, nil
 }

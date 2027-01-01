@@ -327,6 +327,13 @@ proxy's handling of target certificates, are unchanged.
   proxy with an ambiguous `@` is refused; a stored web-search proxy that cannot be read safely (including one with a
   path or query) disables web search until it is entered again. The report export also removes the web-search and
   global proxy secrets and proxy tokens given as a user name.
+- **An unusable stored global proxy now refuses instead of going direct** *(#842)*. **Check before upgrading:** the
+  saved `global_proxy` must be `http://`, `https://` or `socks5://[user:password@]host[:port]` with no path or query.
+  Otherwise (an older version, a restored backup) the server still starts, logs an error, and refuses every request
+  that depends on the proxy: captured traffic, WebFetch, custom tools and tool egress through the forwarder. Nothing
+  is sent directly and the value is never dialled. The settings page shows the error; enter a valid value or clear the
+  field. Before this release such a value was ignored with capture on (targets were dialled directly). Saving an LLM
+  profile or the LLM settings with a new proxy of that shape is refused; a value already stored stays until changed.
 - **Recording proxy credentials** *(MERGED #662, #670 and #731 together via #813 `2f67ed57`; #656)*. Two separate
   policies apply:
   - *Forwarding:* requests the recording proxy and the egress forwarder pass on lose every RFC 9110 hop-by-hop header

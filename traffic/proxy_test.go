@@ -49,12 +49,12 @@ func TestSetUpstreamProxyStoreClear(t *testing.T) {
 	if got := tr.upstream.Load(); got != nil {
 		t.Fatalf("after clear upstream = %v, want nil", got)
 	}
-	// Invalid value is rejected and does not mutate current state.
+	// Invalid value is rejected and blocks: it never leaves the targets dialled directly.
 	if err := tr.SetUpstreamProxy("nope://x"); err == nil {
 		t.Fatal("SetUpstreamProxy(invalid) expected error")
 	}
-	if got := tr.upstream.Load(); got != nil {
-		t.Fatalf("invalid set mutated upstream to %v, want nil", got)
+	if u, err := tr.recorderUpstream(nil); u != nil || err == nil {
+		t.Fatalf("after an invalid set: upstream %v, error %v, want a refusal", u, err)
 	}
 }
 

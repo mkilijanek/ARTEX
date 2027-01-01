@@ -16,7 +16,9 @@ func TestHTTPToolRecordingProxyKeepsTheGlobalProxyURL(t *testing.T) {
 		{"socks5://proxy.example.test:1080", "socks5://proxy.example.test:1080", "socks5", "proxy.example.test:1080", "", ""},
 		{"http://user:pa%3Ass@proxy.example.test:3128", "http://user:pa%3Ass@proxy.example.test:3128", "http", "proxy.example.test:3128", "user", "pa:ss"},
 		{"http://proxy.example.test:3128", "http://proxy.example.test:3128", "http", "proxy.example.test:3128", "", ""},
-		{"192.0.2.7:3128", "http://192.0.2.7:3128", "http", "192.0.2.7:3128", "", ""},
+		// A value without a scheme is invalid (SetGlobalProxy refuses it): the tool gets the unusable
+		// address, never a guess at what was meant and never a direct connection.
+		{"192.0.2.7:3128", blockedProxyAddr, "http", "global-proxy-invalid.invalid:0", "", ""},
 	} {
 		t.Run(c.global, func(t *testing.T) {
 			s := &Server{m: &Manager{globalProxy: c.global}} // no traffic: capture off
