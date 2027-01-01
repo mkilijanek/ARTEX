@@ -33,7 +33,7 @@ on:
         description: "Required live-Docker tests (package:Test, comma separated); each must PASS"
         required: false
         type: string
-        default: "./sandbox:TestDockerSandboxE2EContainment,./sandbox:TestDockerWorkerHardeningLive,./sandbox:TestDockerWorkerPanelPathLive,./sandbox:TestDockerWorkerTaskDirAtBothPaths,./sandbox:TestDockerWorkerTmpRootKeepsTaskFiles,./agent:TestSandboxBashThroughRunnerToWorker"
+        default: "./sandbox:TestDockerSandboxE2EContainment,./sandbox:TestDockerWorkerHardeningLive,./sandbox:TestDockerWorkerPanelPathLive,./sandbox:TestDockerWorkerTaskDirAtBothPaths,./sandbox:TestDockerWorkerTmpRootKeepsTaskFiles,./sandbox:TestDockerTaskNetworkHasNoHostAddress,./agent:TestSandboxBashThroughRunnerToWorker"
       mutations_dir:
         description: "Optional: directory of mutation patches at that commit, e.g. testdata/mutations/780"
         required: false

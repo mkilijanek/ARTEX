@@ -31,8 +31,12 @@ func (d *recoverDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			{"Id": "worker-old", "State": "exited", "Labels": map[string]string{LabelManagedBy: ManagedByRunner, LabelTask: "task-1", LabelComponent: ComponentWorker}},
 			{"Id": "proxy-old", "State": "exited", "Labels": map[string]string{LabelManagedBy: ManagedByRunner, LabelTask: "task-1", LabelComponent: ComponentProxy}},
 		})
+	case r.Method == http.MethodGet && p == "/version":
+		writeDockerVersion(w)
 	case r.Method == http.MethodGet && strings.HasPrefix(p, "/networks/"):
-		_ = json.NewEncoder(w).Encode(map[string]any{"Internal": strings.Contains(p, "artex-task-"), "Labels": map[string]string{LabelManagedBy: ManagedByRunner, LabelTask: "task-1"}})
+		n := isolatedTaskNetwork("task-1")
+		n["Internal"] = strings.Contains(p, "artex-task-")
+		_ = json.NewEncoder(w).Encode(n)
 	case r.Method == http.MethodPost && strings.HasPrefix(p, "/networks/"):
 		w.WriteHeader(http.StatusOK)
 	case r.Method == http.MethodPost && p == "/containers/create":

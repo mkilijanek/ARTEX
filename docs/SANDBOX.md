@@ -19,6 +19,20 @@ from disposable per-task **worker** containers (`artex-worker:local`).
    `/home/exec`, mounted **only** with the task's own `/app/data/tasks/<id>` (read-write, at `/workspace` and at the
    same path as in the panel, which is the one agents are given), and
    attached **only** to the per-task `internal: true` network `artex-task-<id>`.
+   **Host isolation of the task network (GHSA-885h-fmj2-4vq5, 0.9.0m).** `internal: true` alone still gives
+   the host an address on the bridge (its gateway), so a worker could connect to any host service bound to
+   `0.0.0.0` without passing its egress proxy. The runner now creates `artex-task-<id>` with
+   `com.docker.network.bridge.gateway_mode_ipv4=isolated`, `com.docker.network.bridge.gateway_mode_ipv6=isolated`
+   and `com.docker.network.bridge.inhibit_ipv4=true`: the host has no IPv4 address on the bridge, and the worker
+   has no route to the host. These options need **Docker Engine 28.0 (API 1.48) or later**; the runner reads the
+   engine's API version and refuses to set up a task on an older engine or on an engine that does not keep the
+   options (Podman), instead of creating a bridge that only looks isolated. A task network that exists without
+   these options (created by an earlier release) is never reused: on the task's next command the runner removes
+   the task's worker and egress proxy and the network, and creates all three again (the workspace is on the
+   host and is kept; state inside the old worker, such as `/tmp`, is lost). If that removal fails, for example
+   because another container is attached to the network, the command fails and the task stays unusable until
+   the operator removes that container. A network without runner labels for the task is still refused and never
+   removed. No database or persisted state changes.
    The second path is the runner's `ARTEX_WORKSPACE_ROOT/<id>`; it matches the panel's path when
    `ARTEX_WORKSPACE_ROOT` is the panel's `<data>/tasks` (`/app/data/tasks` in the shipped compose files). The
    second path is left out, and the worker gets `/workspace` only (the runner logs why), when `ARTEX_WORKSPACE_ROOT/<id>`
