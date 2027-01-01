@@ -165,7 +165,7 @@ func (t Terminal) Command() (string, error) {
 	}
 	var lines []string
 	var cur []rune
-	editing, printable, edited := false, false, false
+	editing, printable, edited, recalled := false, false, false, false
 	var err error
 	for len(typed) > 0 {
 		if typed[0] == 0x1b {
@@ -180,11 +180,21 @@ func (t Terminal) Command() (string, error) {
 		case r == utf8.RuneError && n <= 1:
 			editing = true
 		case r == '\r' || r == '\n':
-			if editing && err == nil {
+			if (editing || recalled) && err == nil {
 				err = terminalErr("a line is submitted after keys that edit it in ways that cannot be followed (cursor, history, completion or control keys)")
 			}
 			lines = append(lines, string(cur))
 			cur = cur[:0]
+		case r == 0x0f:
+			// Ctrl-O (operate-and-get-next) accepts the line like Enter and then puts the
+			// next history entry into the buffer: the line is submitted, and what the
+			// buffer holds afterwards is not the typed text.
+			if (editing || recalled) && err == nil {
+				err = terminalErr("a line is submitted (Ctrl-O) after keys that edit it, or after another Ctrl-O")
+			}
+			lines = append(lines, string(cur))
+			cur = cur[:0]
+			recalled = true
 		case r == 0x7f || r == '\b':
 			if len(cur) > 0 {
 				cur = cur[:len(cur)-1]
@@ -210,6 +220,9 @@ func (t Terminal) Command() (string, error) {
 		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r):
 			editing = true
 		default:
+			if recalled && err == nil {
+				err = terminalErr("text is typed after Ctrl-O, which left the next history entry in the line")
+			}
 			cur = append(cur, r)
 			if !unicode.IsSpace(r) {
 				printable = true
@@ -242,6 +255,11 @@ func (t Terminal) Command() (string, error) {
 	}
 	if err == nil && t.historyRisk(out) {
 		err = terminalErr("the text may be changed by history expansion (an unquoted ! followed by a character other than a blank or =, a line starting with ^, fc, history -s)")
+	}
+	if err == nil && strings.TrimSpace(out) != "" {
+		if d := Decode(out); d.Readline {
+			err = terminalErr("the text changes how an interactive shell reads its input (histchars, set -H or -o history, bind, history -r or -n), so later input cannot be followed")
+		}
 	}
 	return out, err
 }

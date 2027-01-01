@@ -243,6 +243,10 @@ type Decoded struct {
 	// decoded: unbalanced quoting, a program or script only known at run time, a
 	// shell fed by an unknown producer, or a work limit. Forms and Wild are partial.
 	Err error
+	// Readline is set when the command changes how an interactive shell reads what is
+	// typed next: histchars, set -H / set -o history, bind, history -r / -n. It is of
+	// no concern to a non-interactive shell; a terminal refuses such input.
+	Readline bool
 }
 
 // decodeProbe is set by tests to make Decode panic (see TestDecodePanicIsRefusal).
@@ -266,7 +270,7 @@ func Decode(cmd string) (d Decoded) {
 	}
 	r.script(cmd, 0)
 	r.fail(r.b.err) // a limit hit anywhere, however late, makes the result incomplete
-	return Decoded{Forms: r.out, Wild: r.wild, Err: r.err}
+	return Decoded{Forms: r.out, Wild: r.wild, Err: r.err, Readline: r.readline}
 }
 
 type renderer struct {
@@ -279,6 +283,7 @@ type renderer struct {
 	words    int              // words rendered so far, against MaxTotalWords
 	done     map[*string]bool // command suffixes already rendered (wrapper fan-out)
 	b        *budget
+	readline bool // see Decoded.Readline
 }
 
 func (r *renderer) fail(err error) {
@@ -432,6 +437,8 @@ type pendingDoc struct {
 type varVal struct {
 	vals    []string
 	unknown bool
+	wild    bool // some value is only known at run time (a command's output, read, ...)
+	integer bool // declare -i: assigned values are evaluated as arithmetic
 }
 
 const (
@@ -489,6 +496,7 @@ func (l *lexer) endCmd(sep string) {
 		// and those of a conditional command or inside a block may not happen at all.
 		c.certain = l.kwNest == 0 && l.parens == 0 && !c.cond && sep != "|" && sep != "&"
 		l.cmds = append(l.cmds, c)
+		l.checkEval(c)
 		l.applyAssignments(c)
 	}
 	l.cond = sep == "&&" || sep == "||" || sep == "|"
@@ -579,6 +587,9 @@ func (l *lexer) parse() ([]simpleCmd, error) {
 			if len(seg) == 0 {
 				seg = word{{r: 0, q: true}}
 			}
+			if err := l.b.spend(len(seg) * 2 * chSize); err != nil {
+				return l.finish(err)
+			}
 			w = append(w, seg...)
 			inWord = true
 		case c == '$' && l.peek(1) == '\'':
@@ -589,12 +600,18 @@ func (l *lexer) parse() ([]simpleCmd, error) {
 			if len(seg) == 0 {
 				seg = word{{r: 0, q: true}}
 			}
+			if err := l.b.spend(len(seg) * 2 * chSize); err != nil {
+				return l.finish(err)
+			}
 			w = append(w, seg...)
 			inWord = true
 		case c == '$' && l.peek(1) == '"':
 			l.i += 2
 			seg, err := l.dquote()
 			if err != nil {
+				return l.finish(err)
+			}
+			if err := l.b.spend(len(seg) * 2 * chSize); err != nil {
 				return l.finish(err)
 			}
 			w = append(w, seg...)
@@ -604,11 +621,17 @@ func (l *lexer) parse() ([]simpleCmd, error) {
 			if err != nil {
 				return l.finish(err)
 			}
+			if err := l.b.spend(len(seg) * 2 * chSize); err != nil {
+				return l.finish(err)
+			}
 			w = append(w, seg...)
 			inWord = true
 		case c == '`':
 			seg, err := l.backtick()
 			if err != nil {
+				return l.finish(err)
+			}
+			if err := l.b.spend(len(seg) * 2 * chSize); err != nil {
 				return l.finish(err)
 			}
 			w = append(w, seg...)
@@ -647,6 +670,18 @@ func (l *lexer) parse() ([]simpleCmd, error) {
 			_ = flush()
 			l.endCmd("||")
 			l.i += 2
+		case c == '(' && l.peek(1) == '(' && !inWord && (len(l.cur.words) == 0 || (len(l.cur.words) == 1 && plain(l.cur.words[0]) == "for")):
+			// ((expr)) and for ((...)): arithmetic, unless it turns out to be nested subshells.
+			_ = flush()
+			if end, err := matchParen(l.src, l.i+2); err == nil && end+1 < len(l.src) && l.src[end+1] == ')' {
+				if err := l.arith(l.src[l.i+2 : end]); err != nil {
+					return l.finish(err)
+				}
+				l.i = end + 2
+				continue
+			}
+			l.endCmd("(")
+			l.i++
 		case c == ';' || c == '(' || c == ')':
 			_ = flush()
 			l.endCmd(string(c))
@@ -707,8 +742,16 @@ func (l *lexer) bodySubstitutions(body string) error {
 		case src[i] == '\\':
 			i++
 		case src[i] == '$' && i+1 < len(src) && src[i+1] == '(':
-			if i+2 < len(src) && src[i+2] == '(' {
-				continue // $(( arithmetic ))
+			if i+2 < len(src) && src[i+2] == '(' { // $(( arithmetic ))
+				end, err := matchParen(src, i+3)
+				if err != nil {
+					return err
+				}
+				if err := l.arith(src[i+3 : end]); err != nil {
+					return err
+				}
+				i = end
+				continue
 			}
 			end, err := matchParen(src, i+2)
 			if err != nil {
@@ -780,6 +823,9 @@ func (l *lexer) readHeredocs() {
 			}
 			if cmp == d.delim {
 				break
+			}
+			if d.strip {
+				line = strings.TrimLeft(line, "\t") // <<- strips the leading tabs of every body line
 			}
 			body.WriteString(line)
 			body.WriteByte('\n')
@@ -868,10 +914,16 @@ func (l *lexer) dquote() (word, error) {
 			if err != nil {
 				return nil, err
 			}
+			if err := l.b.spend(len(seg) * 2 * chSize); err != nil {
+				return nil, err
+			}
 			w = append(w, seg...)
 		case c == '`':
 			seg, err := l.backtick()
 			if err != nil {
+				return nil, err
+			}
+			if err := l.b.spend(len(seg) * 2 * chSize); err != nil {
 				return nil, err
 			}
 			w = append(w, seg...)
@@ -1026,7 +1078,7 @@ func (l *lexer) valueWords(v string, quoted bool) []word {
 		if l.b.spend(len(v)*chSize) != nil {
 			break
 		}
-		w := word{}
+		w := make(word, 0, utf8.RuneCountInString(v))
 		for _, r := range v {
 			if strings.ContainsRune(sep, r) {
 				w = append(w, ch{r: ' ', split: true})
@@ -1076,7 +1128,7 @@ func (l *lexer) dollar(quoted bool) (word, error) {
 			return nil, incomplete("unterminated $((...))")
 		}
 		// The arithmetic text is evaluated, and the substitutions in it run.
-		if err := l.scanSubstitutions(l.src[l.i+2 : end]); err != nil {
+		if err := l.arith(l.src[l.i+2 : end]); err != nil {
 			return nil, err
 		}
 		l.i = end + 2
@@ -1108,7 +1160,7 @@ func (l *lexer) dollar(quoted bool) (word, error) {
 		if end < 0 {
 			return nil, incomplete("unterminated $[...]")
 		}
-		if err := l.scanSubstitutions(l.src[l.i+1 : end]); err != nil {
+		if err := l.arith(l.src[l.i+1 : end]); err != nil {
 			return nil, err
 		}
 		l.i = end + 1
@@ -1124,9 +1176,26 @@ func (l *lexer) dollar(quoted bool) (word, error) {
 // replacement), the command substitutions in its operands run, so they are decoded
 // as commands too.
 func (l *lexer) braced(inner string, quoted bool, text string) (word, error) {
+	if strings.HasSuffix(inner, "@P") {
+		// ${x@P} expands x as a prompt string, and the command substitutions in the
+		// value run: whatever x holds is code.
+		return nil, incomplete("${...@P} expands its value as a prompt, running the command substitutions in it")
+	}
 	if strings.ContainsAny(inner, "$`") {
 		if err := l.scanSubstitutions([]rune(inner)); err != nil {
 			return nil, err
+		}
+	}
+	// ${v:offset:length} and ${v[index]} evaluate their operands as arithmetic.
+	n := 0
+	for n < len(inner) && isNameRune(rune(inner[n]), n > 0) {
+		n++
+	}
+	if rest := inner[n:]; (strings.HasPrefix(rest, ":") && len(rest) > 1 && !strings.ContainsRune("-=+?", rune(rest[1]))) || strings.HasPrefix(rest, "[") {
+		for _, id := range identifiers(rest) {
+			if l.arithVar(id, 0) {
+				return nil, incomplete("an offset or index evaluates %q, whose value holds a command substitution or is only known at run time", trunc(id))
+			}
 		}
 	}
 	return l.braced1(inner, quoted, text)
@@ -1493,7 +1562,7 @@ func (l *lexer) assign(name string, vals []string, certain bool) {
 	}
 	v := l.vars[name]
 	if certain || v == nil {
-		nv := &varVal{}
+		nv := &varVal{integer: v != nil && v.integer}
 		if !certain {
 			nv.unknown = true // the value it had before: from the environment, or unset
 		}
@@ -1503,6 +1572,7 @@ func (l *lexer) assign(name string, vals []string, certain bool) {
 	for _, val := range vals {
 		if strings.ContainsRune(val, Wild) {
 			v.unknown = true
+			v.wild = true
 			continue
 		}
 		if !slices.Contains(v.vals, val) {
@@ -2114,10 +2184,11 @@ func braceExpand(w word, n int, b *budget) ([]word, error) {
 		}
 		var out []word
 		for _, a := range alts {
-			if err := b.spend(len(w) * chSize); err != nil {
+			need := len(w) - (end - i + 1) + len(a)
+			if err := b.spend(need*2*chSize + 96); err != nil {
 				return append(out, w), err
 			}
-			nw := make(word, 0, len(w))
+			nw := make(word, 0, need)
 			nw = append(nw, w[:i]...)
 			nw = append(nw, a...)
 			nw = append(nw, w[end+1:]...)
@@ -2387,6 +2458,7 @@ func (r *renderer) command(words []string, bodies []string, stdin func() ([]stri
 		return
 	}
 	r.done[&words[0]] = true
+	r.noteReadline(words)
 	p := 0
 	for p < len(words) {
 		t, quoted, _ := wordInfo(words[p])
@@ -2959,6 +3031,13 @@ func envSplitString(args []string) (string, bool) {
 		}
 		var parts []string
 		for _, w := range envSplitWords(v) {
+			// NAME=value words before the program are env's own assignments (not the
+			// program): they stay assignments, with the value quoted. The same word as
+			// an argument is an ordinary word either way.
+			if name, val, ok := strings.Cut(w, "="); ok && isName(name) {
+				parts = append(parts, name+"="+shQuote(val))
+				continue
+			}
 			parts = append(parts, shQuote(w))
 		}
 		for _, rest := range args[i+1:] {
@@ -3165,8 +3244,11 @@ func producerOutput(prog string, args []string) (string, bool) {
 	if prog == "echo" {
 		return echoOutput(texts), true
 	}
-	if len(texts) == 0 {
-		return "", false
+	if len(texts) > 0 && texts[0] == "--" {
+		texts = texts[1:] // printf -- FORMAT ...: the end of the options
+	}
+	if len(texts) == 0 || strings.HasPrefix(texts[0], "-") {
+		return "", false // an option (-v NAME) or nothing: what it writes is not known
 	}
 	return printfOutput(texts[0], texts[1:])
 }
@@ -3421,4 +3503,218 @@ func allAssign(ws []word) bool {
 		}
 	}
 	return true
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic evaluation of data
+
+// Bash evaluates arithmetic text by expanding it: an array subscript a[$(cmd)]
+// runs cmd, wherever the text came from. So a value that holds $( or a backtick is
+// code as soon as it is used in an arithmetic context ($((x)), ((x)), let, [[ -eq ]],
+// declare -i, an index), even when it was quoted where it was assigned.
+
+// identifiers returns the names that appear in s.
+func identifiers(s string) []string {
+	var out []string
+	rs := []rune(s)
+	for i := 0; i < len(rs); {
+		if isNameRune(rs[i], false) {
+			j := i
+			for j < len(rs) && isNameRune(rs[j], true) {
+				j++
+			}
+			out = append(out, string(rs[i:j]))
+			i = j
+			continue
+		}
+		i++
+	}
+	return out
+}
+
+// arithVar reports whether evaluating the variable name as arithmetic may run a command.
+func (l *lexer) arithVar(name string, depth int) bool {
+	v := l.vars[name]
+	if v == nil {
+		return false // from the environment: outside the policy's reach
+	}
+	if v.wild || depth > 6 {
+		return true
+	}
+	for _, val := range v.vals {
+		if l.arithText(val, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
+// arithText reports whether evaluating the (already expanded) text s as arithmetic
+// may run a command.
+func (l *lexer) arithText(s string, depth int) bool {
+	if strings.ContainsRune(s, Wild) || strings.Contains(s, "$(") || strings.Contains(s, "`") {
+		return true
+	}
+	for _, id := range identifiers(s) {
+		if l.arithVar(id, depth) {
+			return true
+		}
+	}
+	return false
+}
+
+// arith records the substitutions of an arithmetic expression, and refuses it when a
+// variable it evaluates may hold code.
+func (l *lexer) arith(src []rune) error {
+	if err := l.scanSubstitutions(src); err != nil {
+		return err
+	}
+	for _, id := range identifiers(string(src)) {
+		if l.arithVar(id, 0) {
+			return incomplete("an arithmetic expression evaluates %q, whose value is only known at run time or holds a command substitution", trunc(id))
+		}
+	}
+	return nil
+}
+
+// evalBuiltins evaluate subscripts of their arguments: a name like a[$(cmd)] runs cmd.
+var evalBuiltins = map[string]bool{
+	"let": true, "declare": true, "typeset": true, "local": true, "readonly": true, "export": true,
+	"unset": true, "read": true, "printf": true, "test": true, "[": true, "[[": true,
+	"mapfile": true, "readarray": true, "getopts": true, "wait": true,
+}
+
+// checkEval refuses a command that evaluates data as arithmetic when that data may
+// hold a command substitution: let, declare -i, [[ -eq ]], a subscripted name given to
+// a builtin, or an assignment to an integer variable.
+func (l *lexer) checkEval(c simpleCmd) {
+	if l.docErr != nil || l.dead() != nil {
+		return
+	}
+	refuse := func(why string) {
+		if l.docErr == nil {
+			l.docErr = incomplete("%s", why)
+		}
+	}
+	p := 0
+	for p < len(c.words) {
+		name, val, ok := assignment(c.words[p])
+		if !ok {
+			break
+		}
+		if v := l.vars[strings.TrimSuffix(name, "+")]; v != nil && v.integer {
+			for _, t := range l.wordTexts(val) {
+				if l.arithText(t, 0) {
+					refuse("an assignment to an integer variable evaluates a value that may hold a command substitution")
+					return
+				}
+			}
+		}
+		p++
+	}
+	if p >= len(c.words) || hasAlts(c.words[p]) || hasDyn(c.words[p]) {
+		return
+	}
+	prog := plain(c.words[p])
+	if !evalBuiltins[prog] {
+		return
+	}
+	integer := prog == "let"
+	numeric := false // [[ a -eq b ]]
+	var texts []string
+	for _, a := range c.words[p+1:] {
+		for _, t := range l.wordTexts(a) {
+			texts = append(texts, t)
+			switch t {
+			case "-eq", "-ne", "-lt", "-le", "-gt", "-ge":
+				numeric = true
+			}
+			if (prog == "declare" || prog == "typeset" || prog == "local") && strings.HasPrefix(t, "-") && strings.Contains(t, "i") {
+				integer = true
+			}
+		}
+	}
+	for _, t := range texts {
+		if i := strings.IndexByte(t, '['); i >= 0 && (strings.Contains(t[i:], "$(") || strings.Contains(t[i:], "`")) {
+			refuse("a subscripted name given to " + prog + " is evaluated, and its command substitution runs")
+			return
+		}
+		_, val, ok := strings.Cut(t, "=")
+		switch {
+		case integer && !strings.HasPrefix(t, "-") && prog != "let":
+			if ok && l.arithText(val, 0) {
+				refuse("declare -i evaluates a value that may hold a command substitution")
+				return
+			}
+		case prog == "let" || (numeric && (prog == "[[" || prog == "[" || prog == "test") && !strings.HasPrefix(t, "-") && t != "[[" && t != "]]" && t != "]"):
+			if l.arithText(t, 0) {
+				refuse(prog + " evaluates a value that is only known at run time or holds a command substitution")
+				return
+			}
+		}
+	}
+	if integer && prog != "let" {
+		for _, t := range texts {
+			if strings.HasPrefix(t, "-") {
+				continue
+			}
+			name, _, _ := strings.Cut(t, "=")
+			if isName(name) {
+				if v := l.vars[name]; v != nil {
+					v.integer = true
+				} else if len(l.vars) < MaxVars {
+					l.vars[name] = &varVal{unknown: true, integer: true}
+				}
+			}
+		}
+	}
+}
+
+// noteReadline records a command that changes how an interactive shell reads input.
+func (r *renderer) noteReadline(words []string) {
+	prog := ""
+	var args []string
+	for i, w := range words {
+		t, _, _ := wordInfo(w)
+		if strings.Contains(t, "histchars") {
+			r.readline = true
+		}
+		if prog == "" && !isAssignWord(w) {
+			prog = t
+			args = words[i+1:]
+		}
+	}
+	if k := strings.LastIndexByte(prog, '/'); k >= 0 {
+		prog = prog[k+1:]
+	}
+	var texts []string
+	for _, a := range args {
+		t, _, _ := wordInfo(a)
+		texts = append(texts, t)
+	}
+	switch prog {
+	case "set":
+		for i, t := range texts {
+			if strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && strings.Contains(t, "H") {
+				r.readline = true
+			}
+			if t == "-o" && i+1 < len(texts) && (texts[i+1] == "history" || texts[i+1] == "histexpand") {
+				r.readline = true
+			}
+		}
+	case "bind":
+		for _, t := range texts {
+			switch t {
+			case "-l", "-p", "-P", "-s", "-S", "-v", "-V":
+			default:
+				r.readline = true
+			}
+		}
+	case "history":
+		for _, t := range texts {
+			if strings.HasPrefix(t, "-") && strings.ContainsAny(t, "rn") {
+				r.readline = true
+			}
+		}
+	}
 }

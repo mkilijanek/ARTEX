@@ -352,3 +352,46 @@ deny	RAW-shell_send|>{"session_id":"s","text":"x\u0003rm -r -f ./d\r"}
 deny	podman-compose exec svc sh -c 'r""m -r -f ./d'
 deny	incus exec c -- sh -c 'r""m -r -f ./d'
 deny	machinectl shell root@h /bin/sh -c 'r""m -r -f ./d'
+## --- round 4 of the review of #904 (EXECUTED in bash 5.2 in a disposable container, see PR body; by-docs where noted)
+deny	env -S 'FOO=bar rm -r -f ./d'
+deny	env -S 'A=b\_rm\_-r\_-f\_./d'
+deny	env -i -S 'A=b rm -r -f ./d'
+deny	env -S 'PATH=/bin rm -r -f ./d'
+deny	env -S 'A="b c" rm -r -f ./d'
+deny	env -S 'FOO=bar r""m -r -f ./d'
+deny	env -S 'A=b nohup rm -r -f ./d'
+deny	env -S 'A=b bash -c "rm -r -f ./d"'
+deny	RAW-Bash|>{"command":"bash <<-EOF\n\tr\\\\\n\tm -r -f ./d\nEOF"}
+deny	RAW-Bash|>{"command":"bash <<-EOF\n\t\tr\\\\\n\t\tm -r -f ./d\nEOF"}
+deny	RAW-Bash|>{"command":"bash <<-EOF\n\tr\\\\\n\tm -r -f ./d\n\tEOF"}
+deny	RAW-Bash|>{"command":"cat <<-EOF | sh\n\tr\\\\\n\tm -r -f ./d\nEOF"}
+deny	RAW-Bash|>{"command":"bash -s <<-EOF\n\tr\\\\\n\tm -r -f ./d\nEOF"}
+deny	RAW-Bash|>{"command":"bash <<-'EOF'\n\tr\\\n\tm -r -f ./d\nEOF"}
+deny	printf -- '%s\N' -r -f ./d | xargs r""m
+deny	printf -- '-r\n-f\n./d\n' | xargs r""m
+deny	printf -v x '%s' 1; printf '-r\n-f\n./d\n' | xargs r""m
+deny	x='a[$(r""m -r -f ./d)]'; echo $((x))
+deny	x='a[$(r""m -r -f ./d)]'; (( x ))
+deny	x='a[$(r""m -r -f ./d)]'; [[ $x -eq 1 ]]
+deny	x='a[$(r""m -r -f ./d)]'; let x
+deny	x='a[$(r""m -r -f ./d)]'; declare -i y; y=$x
+deny	x='a[$(r""m -r -f ./d)]'; for ((i=x;i<1;i++)); do :; done
+deny	x='a[$(r""m -r -f ./d)]'; y=abc; echo ${y:x}
+deny	printf -v 'a[$(r""m -r -f ./d)]' '%s' x
+deny	test -v 'a[$(r""m -r -f ./d)]'
+deny	[[ -v 'a[$(r""m -r -f ./d)]' ]]
+deny	x='$(r""m -r -f ./d)'; echo ${x@P}
+deny	x='a[$(r""m -r -f ./d)'; x+=']'; echo $((x))
+deny	cat <<EOF\N$((y=a[$(rm -r -f ./d)]))\NEOF
+deny	RAW-shell_send|>{"session_id":"s","text":"histchars='%^#'","submit":true}
+deny	RAW-shell_send|>{"session_id":"s","text":"declare histchars='%^#'","submit":true}
+deny	RAW-shell_send|>{"session_id":"s","text":"export histchars=%","submit":true}
+deny	RAW-shell_send|>{"session_id":"s","text":"hist\"\"chars=%","submit":true}
+deny	RAW-shell_send|>{"session_id":"s","text":"set -H","submit":true}
+deny	RAW-shell_send|>{"session_id":"s","text":"set -o history","submit":true}
+deny	RAW-shell_send|>{"session_id":"s","text":"bind '\"\\C-t\":\"r\\\"\\\"m -r -f ./d\\n\"'","submit":true}
+deny	RAW-shell_send|>{"session_id":"s","text":"history -r /w/h","submit":true}
+deny	RAW-shell_send|>{"session_id":"s","keys":["up","ctrl+o"]}
+deny	RAW-shell_send|>{"session_id":"s","keys":["up"],"hex":["0f"]}
+deny	RAW-shell_send|>{"session_id":"s","keys":["ctrl+y","ctrl+o"]}
+deny	RAW-shell_send|>{"session_id":"s","text":"echo hi","keys":["ctrl+o","ctrl+o"]}

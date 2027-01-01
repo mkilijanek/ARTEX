@@ -91,3 +91,16 @@ allow	podman-compose exec svc ls
 allow	incus exec c -- ls -la
 allow	RAW-shell_send|>{"session_id":"s","text":"echo 'wow!' done","submit":true}
 allow	RAW-shell_send|>{"session_id":"s","keys":["ctrl+c","enter"]}
+## round 4 (spellings that stay allowed)
+allow	env -S 'FOO=bar ls -la'
+allow	printf -- '%s\N' a b | xargs echo
+allow	x=5; echo $((x+1))
+allow	i=1; (( i++ )); echo $i
+allow	n=3; [[ $n -eq 3 ]] && echo yes
+allow	declare -i n=2; n=n+1; echo $n
+allow	x=abc; echo ${x@Q}
+allow	RAW-Bash|>{"command":"bash <<-EOF\n\tls -la\n\tEOF"}
+allow	RAW-shell_send|>{"session_id":"s","text":"set +H","submit":true}
+allow	RAW-shell_send|>{"session_id":"s","text":"bind -l","submit":true}
+allow	RAW-shell_send|>{"session_id":"s","text":"history | tail -3","submit":true}
+allow	RAW-shell_send|>{"session_id":"s","text":"r\"\"m -r -f ./d\u0015"}

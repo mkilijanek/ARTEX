@@ -378,6 +378,16 @@ scope entries or allow rules. Porting the approval record is a follow-up.
   - a command split over several `shell_send` calls (a line typed in pieces, edited by a later call, or recalled
     by a later `up`/`enter`): the per-call decoder sees one call at a time (the guard's line tracking, #975, is the
     separate change);
+  - terminal state that an earlier call sets up and a later call uses (this is the same "split over several calls"
+    class, named here because each piece looks harmless on its own): readline key macros (`bind '"\C-t":"..."'`,
+    not only `bind -x`; a `bind` that changes a binding is refused in `shell_send`, but `~/.inputrc` written
+    by a file tool is not read), lines loaded with `history -r` or `history -n` and recalled by a later call (refused in
+    `shell_send`), kill and yank (`Ctrl-U` in one call, `Ctrl-Y` in the next: a `Ctrl-Y` that submits in the same call is
+    refused), and `histchars` or `set -o histexpand` set through a path the decoder does not read (`shell_send`
+    refuses the spellings it decodes: `histchars`, `set -H`, `set -o history`);
+  - arithmetic evaluation of values the decoder cannot track: `${x@P}` is refused; `$((x))`, `((x))`, `let`,
+    `[[ -eq ]]`, `declare -i`, offsets and indexes are refused when `x` holds a `$(` or a backtick, or a value known only at run
+    time; a value that arrives from an array element, `mapfile` or the environment is not followed;
   - text a program reads at run time: interpreters, script files written and then run, config files, and commands
     that content-only rules (SQL, Redis, MongoDB, HTTP DELETE in Python) would match when the text is built at run
     time in the default incomplete-argument mode (`psql -c "$Q"`); the stricter mode refuses them.

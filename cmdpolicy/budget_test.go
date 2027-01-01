@@ -103,6 +103,18 @@ var dosShapes = []dosShape{
 	}, []int{300, 3000}, []int{10, 200}},
 	{"many expansions", func(n int) string { return "rm -r -f " + strings.Repeat("$a ", n) }, []int{5000, 10000}, []int{10, 1000}},
 	{"many expansions in quotes", func(n int) string { return "a=b; rm -r -f \"" + strings.Repeat("$a", n) + "\"" }, []int{5000, 10000}, []int{10}},
+	{"brace expansion of a large variable", func(n int) string {
+		return "x=" + strings.Repeat("a", 16000) + "; echo " + strings.Repeat("{$x,$x}", n)
+	}, []int{64, 256, 1024}, []int{1, 2}},
+	{"brace expansion of a large variable, three arms", func(n int) string {
+		return "x=" + strings.Repeat("a", 16000) + "; echo " + strings.Repeat("{$x,$x,$x}", n)
+	}, []int{64, 256, 1024}, []int{1}},
+	{"brace expansion of a large variable in a sequence", func(n int) string {
+		return "x=" + strings.Repeat("a", 16000) + "; echo {1.." + fmt.Sprint(n) + "}$x"
+	}, []int{2000, 4000}, []int{1, 8}},
+	{"brace expansion of a short variable", func(n int) string {
+		return "x=a; echo " + strings.Repeat("{$x,$x}", n)
+	}, []int{64, 256, 1024}, []int{1, 4}},
 	{"nested $( after a comment quote", func(n int) string {
 		return "# '\n" + strings.Repeat("$(", n) + "a" + strings.Repeat(")", n) + "\n'"
 	}, []int{100, 3000}, nil},
