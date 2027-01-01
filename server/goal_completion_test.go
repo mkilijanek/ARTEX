@@ -102,7 +102,7 @@ func approvedProve(ctx context.Context, pg *db.DB, store *db.ExplorationStore, g
 	if err != nil {
 		return res, err
 	}
-	id, err := pg.CreateInterceptPending(0, 0, "", "planner", db.ApprovalToolName, input, "test")
+	id, err := pg.CreateInterceptPending(0, 0, "", "planner", db.ApprovalToolName, input, db.GoalApprovalMessage)
 	if err != nil {
 		return res, err
 	}

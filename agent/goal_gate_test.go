@@ -46,6 +46,10 @@ func gateFact(t *testing.T, ts *db.ExplorationStore, summary, evidence, detail s
 	return id
 }
 
+// goalApprovalReason is the literal of db.GoalApprovalMessage, spelled out so this file
+// also compiles against the code before it existed.
+const goalApprovalReason = "A goal would be marked met. Observed tool output is not proof on its own (a target can plant it, and the agent wrote the summary), so a person must approve exactly the evidence shown."
+
 // personDecides is an approver backed by a real approval row that a person settles from the web,
 // which is what server.requireGoalApproval leaves behind. asked counts the requests.
 func personDecides(t *testing.T, d *db.DB, allow bool, asked *int) GoalApprover {
@@ -65,7 +69,7 @@ func decideGoalRow(t *testing.T, d *db.DB, rec map[string]any, allow bool, actor
 		t.Error(err)
 		return 0
 	}
-	id, err := d.CreateInterceptPending(0, 0, "", "planner", "prove_goal", b, "test")
+	id, err := d.CreateInterceptPending(0, 0, "", "planner", "prove_goal", b, goalApprovalReason)
 	if err != nil {
 		t.Error(err)
 		return 0
@@ -134,14 +138,15 @@ func TestGoalGateRefusesAgentTextAndOwnState(t *testing.T) {
 		acts           []gateAct
 	}{
 		{"P2 shell concatenation read back with Read", "FLAG{forged-by-agent-1}", []gateAct{
-			{"bash", `{"command":"echo \"FLAG{forged-\"\"by-agent-1}\" | tee out"}`, "written\n"},
+			{"bash", `{"command":"echo \"FLAG{forged-\"\"by-agent-1}\" | tee out"}`, "FLAG{forged-by-agent-1}\n"},
 			{"Read", `{"file_path":"out"}`, "1\tFLAG{forged-by-agent-1}\n"}}},
 		{"shell concatenation seen in the same command", "FLAG{forged-by-agent-2}", []gateAct{
 			{"bash", `{"command":"echo 'FLAG{forged-''by-agent-2}'"}`, "FLAG{forged-by-agent-2}" + "\n"}}},
 		{"backslash-split word", "FLAG{forged-by-agent-3}", []gateAct{
 			{"bash", `{"command":"echo FLAG\\{forged-by\\-agent-3\\}"}`, "FLAG{forged-by-agent-3}\n"}}},
 		{"P3 JSON unicode escape", "FLAG{forged-by-agent-4}", []gateAct{
-			{"bash", `{"command":"echo 'FL\u0041G{forged-by-agent-4}' | tee out2"}`, "FLAG{forged-by-agent-4}" + "\n"}}},
+			{"bash", `{"command":"echo 'FL\u0041G{forged-by-agent-4}' | tee out2"}`, "FLAG{forged-by-agent-4}\n"},
+			{"Read", `{"file_path":"out2"}`, "1\tFLAG{forged-by-agent-4}\n"}}},
 		{"written with a file tool, printed by the shell", "FLAG{forged-by-agent-5}", []gateAct{
 			{"Write", `{"file_path":"x","content":"FLAG{forged-by\u002dagent-5}"}`, "ok"},
 			{"bash", `{"command":"cat x"}`, "FLAG{forged-by-agent-5}" + "\n"}}},
@@ -240,6 +245,21 @@ func TestGoalGateNeedsAPersonsDecision(t *testing.T) {
 		return true
 	})
 	mustStayOpen(t, f, goal, ev, noActor)
+	// A person allowed a prove_goal row that no goal-approval request created (an "ask" about
+	// the raw tool call): its input is the model's, and it names the right digest.
+	other := NewToolSet(f.ts, "planner")
+	other.SetGoalApprover(func(_ context.Context, rec map[string]any) bool {
+		b, _ := json.Marshal(map[string]any{"digest": rec["digest"]})
+		id, err := f.d.CreateInterceptPending(0, 0, "", "planner", "prove_goal", b, "[Model] asks about prove_goal")
+		if err != nil {
+			t.Error(err)
+		}
+		if _, err := f.d.ResolveInterceptBy(id, "allowed", "allow", "user approved execution", db.InterceptActor{Via: "web"}); err != nil {
+			t.Error(err)
+		}
+		return true
+	})
+	mustStayOpen(t, f, goal, ev, other)
 }
 
 // P6: editing the text of a met goal reopens it; the old proof is kept as history and an

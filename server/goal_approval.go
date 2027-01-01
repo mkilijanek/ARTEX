@@ -12,9 +12,6 @@ import (
 // A timeout rejects the proof. A variable so tests can shorten it.
 var goalApprovalTimeoutSeconds = 1800
 
-// goalApprovalMessage is the reason shown on the approval record.
-const goalApprovalMessage = "A goal would be marked met. Observed tool output is not proof on its own (a target can plant it, and the agent wrote the summary), so a person must approve exactly the evidence shown."
-
 // requireGoalApproval blocks until the operator decides on a goal proof (#966,
 // GHSA-592j-hmmj-89jw). Like requirePlatformApproval it calls
 // HandleAsk directly with a code-built "ask" decision: it does not depend on the
@@ -31,7 +28,7 @@ func (s *Server) requireGoalApproval(ctx context.Context, record map[string]any)
 	}
 	dec := intercept.Decision{
 		Action:         "ask",
-		Message:        goalApprovalMessage,
+		Message:        db.GoalApprovalMessage,
 		TimeoutEnabled: true,
 		TimeoutSeconds: goalApprovalTimeoutSeconds,
 		TimeoutAction:  "deny",

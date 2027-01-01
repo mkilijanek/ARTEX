@@ -252,6 +252,12 @@ const ValidationApproval = "operator_approval"
 // ApprovalToolName is the tool name of a goal-proof approval row (intercept_pending).
 const ApprovalToolName = "prove_goal"
 
+// GoalApprovalMessage is the reason of a goal-proof approval row. The store accepts only
+// rows that carry it: an approval of another prove_goal row (an interception rule's or the
+// model judge's "ask" about a raw tool call, whose input the model wrote) is not a decision
+// about any evidence.
+const GoalApprovalMessage = "A goal would be marked met. Observed tool output is not proof on its own (a target can plant it, and the agent wrote the summary), so a person must approve exactly the evidence shown."
+
 // EvidenceObservation is one recorded tool result that quotes the fact's evidence.
 type EvidenceObservation struct {
 	ActivityID   int64  `json:"activity_id"`
@@ -504,7 +510,7 @@ func (r *ProofReview) seal(goalID int64, goalPayload, evPayload []byte, version 
 
 // personDecided is the condition of an approval row that a person settled: timeouts,
 // cancellations and rules record no actor.
-const personDecided = `tool_name=$1 AND rule_id IS NULL AND COALESCE(decided_via,'') <> ''`
+const personDecided = `tool_name=$1 AND reason=$2 AND rule_id IS NULL AND COALESCE(decided_via,'') <> ''`
 
 // ProveGoal validates goalID (a goal of this exploration) and evidenceID (a fact or
 // finding of this exploration or of a directly related task), then, in one
@@ -606,8 +612,8 @@ FROM exploration_nodes WHERE id=$1 FOR SHARE`, evidenceID).Scan(&evExp, &evKind,
 
 	var denied bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM intercept_pending WHERE `+personDecided+`
-  AND status='denied' AND tool_input->>'goal_digest'=$2 AND tool_input->>'evidence_digest'=$3)`,
-		ApprovalToolName, review.GoalDigest, review.EvidenceDigest).Scan(&denied); err != nil {
+  AND status='denied' AND tool_input->>'goal_digest'=$3 AND tool_input->>'evidence_digest'=$4)`,
+		ApprovalToolName, GoalApprovalMessage, review.GoalDigest, review.EvidenceDigest).Scan(&denied); err != nil {
 		return res, err
 	}
 	if denied {
@@ -617,7 +623,7 @@ FROM exploration_nodes WHERE id=$1 FOR SHARE`, evidenceID).Scan(&evExp, &evKind,
 	var decidedAt time.Time
 	var via, approver string
 	err = tx.QueryRowContext(ctx, `SELECT id, decided_at, decided_via, COALESCE(approver_ref,'') FROM intercept_pending WHERE `+personDecided+`
-  AND status='allowed' AND tool_input->>'digest'=$2 ORDER BY id DESC LIMIT 1`, ApprovalToolName, review.Digest).Scan(&approvalID, &decidedAt, &via, &approver)
+  AND status='allowed' AND tool_input->>'digest'=$3 ORDER BY id DESC LIMIT 1`, ApprovalToolName, GoalApprovalMessage, review.Digest).Scan(&approvalID, &decidedAt, &via, &approver)
 	if err == sql.ErrNoRows {
 		e := goalRefuse(GoalReasonValidationRequired, "observed output is not proof on its own; a person must approve exactly this evidence before the goal can be met").(*GoalProofError)
 		e.Review = &review
