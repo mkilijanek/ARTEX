@@ -42,7 +42,8 @@ import {
 } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import { api } from "@/lib/api";
-import type { WorkspaceEntry, WorkspaceFile } from "@/lib/types";
+import type { WorkspaceEntry, WorkspaceFile, WorkspaceListing } from "@/lib/types";
+import { listingTruncationNotice } from "@/lib/workspace-listing";
 
 function fmtSize(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -76,6 +77,9 @@ function isRestricted(e: unknown): boolean {
 export default function WorkspacePage() {
   const [path, setPath] = React.useState("");
   const [entries, setEntries] = React.useState<WorkspaceEntry[]>([]);
+  // The server lists a directory in bounded pages: the reply of the current page, its cursor and its first index.
+  const [listing, setListing] = React.useState<WorkspaceListing | null>(null);
+  const [page, setPage] = React.useState({ after: "", start: 0 });
   const [loading, setLoading] = React.useState(true);
   const [edit, setEdit] = React.useState<EditState | null>(null);
   const [mkdirOpen, setMkdirOpen] = React.useState(false);
@@ -83,13 +87,15 @@ export default function WorkspacePage() {
   const uploadRef = React.useRef<HTMLInputElement>(null);
 
   const load = React.useCallback(
-    (p: string) => {
+    (p: string, after = "", start = 0) => {
       setLoading(true);
       api
-        .workspaceList(p)
+        .workspaceList(p, after)
         .then((r) => {
           setEntries(r.entries);
           setPath(r.path);
+          setListing(r);
+          setPage({ after, start });
         })
         .catch((e) => {
           if (isRestricted(e)) {
@@ -214,7 +220,7 @@ export default function WorkspacePage() {
           <Button variant="outline" size="sm" onClick={() => uploadRef.current?.click()}>
             <UploadIcon /> Upload
           </Button>
-          <Button variant="ghost" size="icon" className="size-8" onClick={() => load(path)} title="Refresh">
+          <Button variant="ghost" size="icon" className="size-8" onClick={() => load(path, page.after, page.start)} title="Refresh">
             <RefreshCwIcon className={cn("size-4", loading && "animate-spin")} />
           </Button>
           <input
@@ -226,6 +232,30 @@ export default function WorkspacePage() {
           />
         </div>
       </div>
+
+      {listingTruncationNotice(listing, page.start) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm">
+          <p role="status" className="text-muted-foreground">
+            {listingTruncationNotice(listing, page.start)}
+          </p>
+          <div className="flex items-center gap-2">
+            {page.start > 0 && (
+              <Button variant="outline" size="sm" onClick={() => load(path)}>
+                First page
+              </Button>
+            )}
+            {listing?.next_after && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => load(path, listing.next_after, page.start + entries.length)}
+              >
+                Next page
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
 
       <Card>
         <CardContent className="p-0">

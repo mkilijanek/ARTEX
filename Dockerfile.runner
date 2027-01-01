@@ -4,6 +4,8 @@ FROM --platform=$BUILDPLATFORM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY sandbox/ ./sandbox/
+# ipembed: the shared embedded-IPv4 classifier the sandbox package imports (GHSA-73vq).
+COPY ipembed/ ./ipembed/
 COPY cmd/artex-runner/ ./cmd/artex-runner/
 ARG ARTEX_VERSION=dev
 ARG TARGETOS=linux
@@ -12,7 +14,8 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
     -ldflags="-s -w -X main.version=${ARTEX_VERSION}" \
     -o /out/artex-runner ./cmd/artex-runner
 
-FROM debian:bookworm-slim
+# debian:bookworm-slim, pinned by its multi-arch index digest (GHSA-h7g8-472j-7hxr); bump tag and digest together.
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/artex-runner /usr/local/bin/artex-runner
 EXPOSE 8789
