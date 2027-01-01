@@ -317,7 +317,10 @@ proxy's handling of target certificates, are unchanged.
   `proxy_has_credentials`; `GET /api/settings` shows it as `scheme://__masked__@host:port`. **Behaviour change:**
   saving the settings page with that value unchanged keeps the stored credentials; to change the proxy's address or
   scheme, type the credentials again (a masked value on another address is refused with `400`). Validation errors
-  no longer quote the submitted URL.
+  no longer quote the submitted URL. A stored value that cannot be read safely (no scheme, or an `@`, path or query
+  where no credentials can be told apart) is shown as `__masked__` alone: saving it back keeps it unchanged, only an
+  empty field clears it, and a new value of that shape is refused. Nothing is migrated; a rollback shows and accepts
+  the stored value as before.
 - **Recording proxy credentials** *(MERGED #662, #670 and #731 together via #813 `2f67ed57`; #656)*. Two separate
   policies apply:
   - *Forwarding:* requests the recording proxy and the egress forwarder pass on lose every RFC 9110 hop-by-hop header

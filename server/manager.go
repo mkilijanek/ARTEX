@@ -931,6 +931,9 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 		if _, err := traffic.ValidateProxyURL(raw); err != nil {
 			return err
 		}
+		if !traffic.ReadableProxyURL(raw) { // it could not be shown without its password (GHSA-vh6w)
+			return errors.New("invalid proxy address (use scheme://[user:password@]host:port)")
+		}
 	}
 	if err := m.pg.SetSetting(settingGlobalProxy, raw); err != nil {
 		return err

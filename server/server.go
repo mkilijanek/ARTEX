@@ -4177,7 +4177,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if req.GlobalProxy != nil {
 		// Validation failure (bad scheme/host) is a client error, not a 500.
 		raw, err := s.globalProxyToStore(*req.GlobalProxy) // the masked form sent back keeps the credentials (GHSA-vh6w)
-		if err == nil {
+		// An unreadable stored value sent back as its placeholder stays as it is: nothing to validate or apply.
+		kept := raw != "" && raw == s.m.GlobalProxy() && !traffic.ReadableProxyURL(raw)
+		if err == nil && !kept {
 			err = s.m.SetGlobalProxy(raw)
 		}
 		s.registerTargetPolicy() // the direct retry follows the proxy even if a later step failed
