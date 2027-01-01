@@ -327,7 +327,8 @@ proxy's handling of target certificates, are unchanged.
   that depends on the proxy: captured traffic, WebFetch, custom tools and tool egress through the forwarder. Nothing
   is sent directly and the value is never dialled. The settings page shows the error; enter a valid value or clear the
   field. Before this release such a value was ignored with capture on (targets were dialled directly). Saving an LLM
-  profile or the LLM settings with a new proxy of that shape is refused; a value already stored stays until changed.
+  profile or the LLM settings with a new proxy of that shape is refused; a value already stored is never changed
+  by saving the form back, and one without a usable scheme and host blocks saving that profile until it is corrected.
 - **Recording proxy credentials** *(MERGED #662, #670 and #731 together via #813 `2f67ed57`; #656)*. Two separate
   policies apply:
   - *Forwarding:* requests the recording proxy and the egress forwarder pass on lose every RFC 9110 hop-by-hop header

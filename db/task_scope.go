@@ -4,15 +4,22 @@ import (
 	"database/sql"
 	"fmt"
 	"net"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
+
+	"golang.org/x/net/publicsuffix"
 )
 
 // TaskScope is one row of a task's test scope — the coverage denominator and the
 // per-task authorization edge. Rows come either from insertAssets (source='auto',
-// conservative, one per explicitly-inserted asset) or from the add_task_scope tool
-// (source='agent', for company / domain / network / ICP / keyword scope).
+// conservative, one per explicitly-inserted asset), from the add_task_scope tool, or
+// from the operator (source='manual'). Sandbox egress is built from 'agent' and
+// 'manual' rows only (server/sandbox.go): 'agent' is reserved for the round-0 goal
+// decomposer, which registers the targets of the operator's task text; scope the
+// planner or the main agent adds later is stored as 'auto' (coverage and reads, no
+// egress), so an agent cannot widen its own network reach (#842).
 type TaskScope struct {
 	ID        int64  `json:"id"`
 	TaskID    int64  `json:"task_id"`
@@ -77,10 +84,16 @@ func (s *AssetStore) upsertTaskScopeResult(ts TaskScope) (bool, error) {
 	if src == "" {
 		src = "auto"
 	}
+	// The unique key ignores source. A write of an existing value raises the row's
+	// source (auto < agent < manual) and never lowers it: an operator approving a value
+	// an agent already recorded must take effect, not be dropped as a duplicate.
 	query := `
 INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason)
 VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''))
-ON CONFLICT DO NOTHING`
+ON CONFLICT (task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,''))
+DO UPDATE SET source = EXCLUDED.source, reason = COALESCE(EXCLUDED.reason, task_scope.reason)
+WHERE (CASE task_scope.source WHEN 'manual' THEN 2 WHEN 'agent' THEN 1 ELSE 0 END)
+    < (CASE EXCLUDED.source WHEN 'manual' THEN 2 WHEN 'agent' THEN 1 ELSE 0 END)`
 	var (
 		result sql.Result
 		err    error
@@ -141,7 +154,9 @@ func (s *AssetStore) AddAutoScope(taskID int64, assetType, domain, rawURL, ip st
 }
 
 // AddAgentScope parses a (kind,value) pair and records it as task scope.
-// source is "agent" when called from an LLM tool, "manual" from the UI.
+// source is "manual" from the operator API, "agent" from the goal decomposer and
+// "auto" from the planner / main agent (see TaskScope). Every value passes the
+// breadth guard for its source (TaskScopeBreadthError).
 // company: value = company name or id (must already exist). root_domain/subdomain:
 // value = a domain. ip/cidr: value = an IP or CIDR (bare IP → /32,/128).
 func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source string) (TaskScope, error) {
@@ -184,6 +199,14 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 		if root == "" {
 			return ts, fmt.Errorf("invalid root domain: %s", value)
 		}
+		if source != "manual" && root != d {
+			// Only the operator may broaden a host to its registrable domain (#842):
+			// an agent that names corp.example.test as a root domain records that host
+			// exactly, never every *.example.test.
+			ts.Kind = "subdomain"
+			ts.Domain = d
+			break
+		}
 		ts.Domain = root
 	case "subdomain":
 		d := DomainKey(stripHostPort(value))
@@ -215,10 +238,132 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 	default:
 		return ts, fmt.Errorf("unsupported kind: %s (company/root_domain/subdomain/ip/cidr/icp/keyword)", kind)
 	}
+	if err := TaskScopeBreadthError(ts.Kind, ts.Domain, ts.Net, source); err != nil {
+		return ts, err
+	}
 	if err := s.upsertTaskScope(ts); err != nil {
 		return ts, err
 	}
 	return ts, nil
+}
+
+// scopeBreadthKey is the form the breadth guard judges: a leading "*." or "." is
+// dropped, as the egress allowlist reads it (server/sandbox.go addDom), so the guard
+// judges the suffix egress would admit; the rest is canonicalised as egress
+// canonicalises a host (CanonicalEgressHost: IDNA to ASCII, so a fullwidth or
+// ideographic full stop is a dot, lower case, trailing dots stripped). A value that
+// cannot be canonicalised is judged as spelled. The stored form stays DomainKey's,
+// the form assets.domain uses (and the wildcard prefix that marks a subdomain row as
+// covering subdomains is kept), so this key is never written.
+func scopeBreadthKey(v string) string {
+	d := DomainKey(v)
+	d = strings.TrimPrefix(d, "*.")
+	d = strings.TrimPrefix(d, ".")
+	if c, ok := CanonicalEgressHost(d); ok {
+		d = c
+	}
+	d = strings.TrimPrefix(d, "*.")
+	d = strings.TrimPrefix(d, ".")
+	return d
+}
+
+// Breadth limits of task scope (#842, GHSA-mvhp-mp8r-5j48).
+//
+// Agent-written rows (source "agent" or "auto") get the company-scope guardrail of
+// ParseScopeLine: an IPv4 prefix of /16 or narrower, an IPv6 prefix of /32 or
+// narrower, a domain of at least two labels that is not itself a public suffix.
+//
+// Operator rows (source "manual") keep legitimate broad engagements (a whole /8 or
+// /12 private range is a real internal test) and refuse only values that are never an
+// engagement: an IPv4 prefix shorter than /8, an IPv6 prefix shorter than /16, or a
+// domain that is itself an ICANN public suffix (com, co.uk).
+//
+// For every source an IPv4-mapped IPv6 prefix is refused: it is never a scope.
+const (
+	agentScopeMinBitsV4    = 16
+	agentScopeMinBitsV6    = 32
+	operatorScopeMinBitsV4 = 8
+	operatorScopeMinBitsV6 = 16
+)
+
+// TaskScopeBreadthError returns why a task-scope value is too broad for its source,
+// or nil. kind is the stored kind, domain the stored domain (root_domain/subdomain),
+// netStr the stored network (ip/cidr). Other kinds grant no egress and pass. The same
+// check runs on write (AddAgentScope) and when sandbox egress is built from stored
+// rows, so a row written before the guard existed is not honoured either.
+func TaskScopeBreadthError(kind, domain, netStr, source string) error {
+	operator := source == "manual"
+	switch kind {
+	case "ip", "cidr":
+		raw := strings.TrimSpace(netStr)
+		pfx, err := netip.ParsePrefix(raw)
+		if err != nil {
+			// A bare address is a host prefix, as NewEgressPolicy reads it.
+			addr, aerr := netip.ParseAddr(raw)
+			if aerr != nil {
+				return fmt.Errorf("invalid ip/cidr: %s", netStr)
+			}
+			pfx = netip.PrefixFrom(addr, addr.BitLen())
+		}
+		if pfx.Addr().Is4In6() {
+			return fmt.Errorf("an IPv4-mapped IPv6 range cannot be a scope: %s", netStr)
+		}
+		minV4, minV6 := agentScopeMinBitsV4, agentScopeMinBitsV6
+		if operator {
+			minV4, minV6 = operatorScopeMinBitsV4, operatorScopeMinBitsV6
+		}
+		if pfx.Addr().Is4() && pfx.Bits() < minV4 {
+			return fmt.Errorf("network too broad for %s scope (IPv4 requires >= /%d): %s", scopeWriter(operator), minV4, netStr)
+		}
+		if pfx.Addr().Is6() && pfx.Bits() < minV6 {
+			return fmt.Errorf("network too broad for %s scope (IPv6 requires >= /%d): %s", scopeWriter(operator), minV6, netStr)
+		}
+	case "root_domain", "subdomain":
+		d := scopeBreadthKey(domain)
+		if d == "" {
+			return fmt.Errorf("invalid domain: %q", domain)
+		}
+		if net.ParseIP(d) != nil {
+			return nil
+		}
+		suf, icann := publicsuffix.PublicSuffix(d)
+		if suf == d && (icann || !operator) {
+			return fmt.Errorf("a bare TLD / public suffix cannot be used as a scope: %s", d)
+		}
+		if !operator && !strings.Contains(d, ".") {
+			return fmt.Errorf("a single-label domain cannot be added to scope by an agent (operator only): %s", d)
+		}
+	}
+	return nil
+}
+
+func scopeWriter(operator bool) string {
+	if operator {
+		return "operator"
+	}
+	return "agent"
+}
+
+// DemoteAgentTaskScope turns source='agent' rows into 'auto' (coverage only, no
+// egress) for one task, or for every task when taskID <= 0, and returns how many rows
+// changed. It is the remedy for rows written as 'agent' before #842 separated the
+// goal decomposer from the planner; nothing calls it on startup (owner decision
+// pending). The operator re-approves a demoted value through the task scope API,
+// which promotes the row back (upsertTaskScopeResult).
+func (s *AssetStore) DemoteAgentTaskScope(taskID int64) (int64, error) {
+	var (
+		res sql.Result
+		err error
+	)
+	if taskID > 0 {
+		res, err = s.db.Exec(`UPDATE task_scope SET source='auto' WHERE source='agent' AND task_id=$1`, taskID)
+	} else {
+		res, err = s.db.Exec(`UPDATE task_scope SET source='auto' WHERE source='agent'`)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // DeleteTaskScope removes a single scope row by id, scoped to the given task.
