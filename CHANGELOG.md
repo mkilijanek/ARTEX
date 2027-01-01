@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Security: the session signing key is bound to a database secret as well as `jwt.key` (Q-WVW6 variant E, GHSA-wvw6-2jj4-h35g, #874)
+
+- A session token is signed with an HKDF-SHA256 key derived from `jwt.key` and a random 256-bit secret in the
+  `settings` table (`auth.signing_secret_v1`), created once at the first start. `jwt.key` alone can no longer sign an
+  accepted token. The secret is never logged or served; a missing or unreadable secret refuses issuing and verifying
+  (fail closed, no fallback). **Every user logs in again once after the upgrade.** No migration. Restore, rollback and
+  rotation: `docs/user-accounts.md`, `docs/upgrade-v0.9.0m.md`. The server-side session store (variant D) follows
+  after v0.9.0m.
+
 ### Security: releases are staged, verified and promoted by digest; nothing is public before approval (Refs #559; owner decision Q-TAG1, variant B)
 
 - `release.yml` no longer runs on a tag push. It is dispatched by hand (`version`, `candidate_sha`, `mode`

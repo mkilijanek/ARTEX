@@ -124,7 +124,7 @@ func TestForgedDeviceCookiesAreIgnored(t *testing.T) {
 		}
 	}
 	// A cookie signed with another key is forged too.
-	other := &Server{jwtKey: []byte("another-key-another-key-another-key")}
+	other := noDBServer([]byte("another-key-another-key-another-key"))
 	w := httptest.NewRecorder()
 	other.setDeviceCookie(w, httptest.NewRequest("POST", "/", nil))
 	if w := g.loginWith("192.0.2.12", "ARTEX", rigPassword, false, deviceCookieOf(t, w)); w.Code != 429 {

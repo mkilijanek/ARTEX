@@ -58,7 +58,7 @@ Standing rules, enforced by the runner:
 cd scripts/benchmark
 
 # against a locally deployed ARTEX, with an independent judge endpoint
-ARTEX_TOKEN=<jwt or mint via ARTEX_JWT_KEY=/app/jwt.key copy> \
+ARTEX_TOKEN=<the token of POST /api/auth/login> \
 JUDGE_BASE_URL=https://api.example.com JUDGE_MODEL=<other-model> JUDGE_API_KEY=... \
 python3 run_bench.py --corpus juice-shop --subject-model glm-5.3
 ```
@@ -68,7 +68,7 @@ Environment contract:
 | Variable / flag | Meaning |
 |---|---|
 | `ARTEX_BASE` / `--artex-url` | ARTEX base URL (default `http://localhost:8787`) |
-| `ARTEX_TOKEN` or `ARTEX_JWT_KEY` | API bearer token, or the server's jwt.key to mint one (with `ARTEX_JWT_UID`, default 1, and `ARTEX_JWT_TV`, default 0: the administrator's account id and token version) |
+| `ARTEX_TOKEN` | API bearer token from `POST /api/auth/login`. A token can no longer be minted from `jwt.key`: the session key also depends on a database secret (Q-WVW6) |
 | `JUDGE_BASE_URL`, `JUDGE_MODEL`, `JUDGE_API_KEY` | OpenAI-compatible judge endpoint (independent of the subject) |
 | `--subject-model` | model of the task's active profile, for the self-judge guard |
 | `--llm-profiles` | comma-separated profile ids for the task chain, head first (e.g. `3,2`); stamped into the result |

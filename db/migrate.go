@@ -908,6 +908,10 @@ func (s *migrationStartup) run(d *DB) func(*sql.Conn) error {
 		if err := d.seedBuiltins(); err != nil {
 			return fmt.Errorf("seed builtins: %w", err)
 		}
+		// Q-WVW6 variant E: the database half of the session-signing key, created once under the schema lock.
+		if err := d.EnsureSigningSecret(); err != nil {
+			return fmt.Errorf("signing secret: %w", err)
+		}
 		return nil
 	}
 }
