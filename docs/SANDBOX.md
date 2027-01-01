@@ -387,7 +387,8 @@ scope entries or allow rules. Porting the approval record is a follow-up.
     refuses the spellings it decodes: `histchars`, `set -H`, `set -o history`);
   - arithmetic evaluation of values the decoder cannot track: `${x@P}` is refused; `$((x))`, `((x))`, `let`,
     `[[ -eq ]]`, `declare -i`, offsets and indexes are refused when `x` holds a `$(` or a backtick, or a value known only at run
-    time; a value that arrives from an array element, `mapfile` or the environment is not followed;
+    time, and a subscripted assignment `a[$x]=1` evaluates `$x` the same way; a shell started while such a value is in its environment
+    (`x=... bash -c '...'`, `export x; bash -c ...`, `eval`) is refused; `compgen -C`, `complete -C`, `mapfile -C` and `readarray -C` are refused; a value that arrives from an array element, `mapfile` or the environment is not followed;
   - text a program reads at run time: interpreters, script files written and then run, config files, and commands
     that content-only rules (SQL, Redis, MongoDB, HTTP DELETE in Python) would match when the text is built at run
     time in the default incomplete-argument mode (`psql -c "$Q"`); the stricter mode refuses them.

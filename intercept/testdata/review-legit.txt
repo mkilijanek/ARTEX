@@ -112,3 +112,7 @@ allow	set -- a b; n=$#; echo $((n+1))
 allow	x=5; if (( x > 3 )); then echo big; fi
 allow	x=5; while (( x > 0 )); do x=$((x-1)); done
 allow	a=(1 2 3); echo ${a[1]}
+allow	compgen -c | head -3
+allow	mapfile -t lines < f; echo ${#lines[@]}
+allow	env -S '-- ls -la'
+allow	x=5 bash -c 'echo $((x+1))'

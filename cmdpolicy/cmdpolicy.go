@@ -2652,6 +2652,13 @@ func (r *renderer) command(words []string, bodies []string, stdin func() ([]stri
 		// fc -s re-runs an earlier line with a substitution, fc -e runs an edited one:
 		// the text that runs is not in this command.
 		r.fail(incomplete("fc re-runs earlier command lines"))
+	case base == "compgen" || base == "complete" || base == "mapfile" || base == "readarray":
+		// -C runs a command (on a completion, or every N lines read).
+		for _, a := range args {
+			if t, _, _ := wordInfo(a); len(t) > 1 && t[0] == '-' && t[1] != '-' && strings.ContainsRune(t, 'C') {
+				r.fail(incomplete("%s -C runs a command", base))
+			}
+		}
 	case base == "history":
 		for _, a := range args {
 			if t, _, _ := wordInfo(a); len(t) > 1 && t[0] == '-' && t[1] != '-' && strings.ContainsRune(t, 's') {
@@ -3097,9 +3104,12 @@ func envSplitString(args []string) (string, bool) {
 		var parts []string
 		words := envSplitWords(v)
 		// env's own options in the string ('-i cmd', '-u NAME cmd') are not the command.
-		for len(words) > 0 && strings.HasPrefix(words[0], "-") && len(words[0]) > 1 && !strings.HasPrefix(words[0], "-S") && words[0] != "--" {
+		for len(words) > 0 && strings.HasPrefix(words[0], "-") && !strings.HasPrefix(words[0], "-S") {
 			o := words[0]
 			words = words[1:]
+			if o == "--" {
+				break // the end of env's options: the program follows
+			}
 			if (o == "-u" || o == "--unset" || o == "-C" || o == "--chdir") && len(words) > 0 {
 				words = words[1:]
 			}
@@ -3696,6 +3706,15 @@ func (l *lexer) checkEval(c simpleCmd) {
 	p := 0
 	var prefix []string // values assigned for this command only: x=... let x
 	for p < len(c.words) {
+		// name[subscript]=value: the subscript is evaluated as arithmetic.
+		if sub, ok := l.subscriptAssign(c.words[p]); ok {
+			if l.arithText(sub) {
+				refuse("an array subscript in an assignment evaluates a value that may hold a command substitution")
+				return
+			}
+			p++
+			continue
+		}
 		if name, val, ok := assignment(c.words[p]); ok {
 			if v := l.vars[strings.TrimSuffix(name, "+")]; v != nil && v.integer {
 				for _, t := range l.wordTexts(val) {
@@ -3719,6 +3738,24 @@ func (l *lexer) checkEval(c simpleCmd) {
 		return
 	}
 	prog := plain(c.words[p])
+	if l.runsChildShell(c.words[p:]) {
+		for _, w := range c.words[p+1:] { // env NAME=value sh -c ...
+			if len(w) <= MaxVarLen {
+				for _, t := range l.wordTexts(w) {
+					if n, _, ok := strings.Cut(t, "="); ok && isName(n) {
+						prefix = append(prefix, t)
+					}
+				}
+			}
+		}
+	}
+	if l.runsChildShell(c.words[p:]) && l.holdsCode(prefix) {
+		// The child shell inherits the values set for it (a prefix assignment, an
+		// exported variable) and may evaluate them as arithmetic; its script is decoded
+		// without them.
+		refuse("a shell is started while a value that holds a command substitution is in the environment")
+		return
+	}
 	if !evalBuiltins[prog] {
 		return
 	}
@@ -3866,4 +3903,68 @@ func (l *lexer) arrayAssign() {
 	if name := string(l.src[j+1 : e]); isName(name) {
 		l.assign(name, []string{string(Wild)}, false)
 	}
+}
+
+// subscriptAssign reports the subscript of name[subscript]=value (as expanded text).
+func (l *lexer) subscriptAssign(w word) (string, bool) {
+	// Only a word that starts with a name and a [ can be one (and a long value is not).
+	i := 0
+	for i < len(w) && w[i].alts == nil && !w[i].q && isNameRune(w[i].r, i > 0) {
+		i++
+	}
+	if i == 0 || i >= len(w) || w[i].r != '[' || w[i].q || len(w) > MaxVarLen {
+		return "", false
+	}
+	for _, t := range l.wordTexts(w) {
+		i := strings.IndexByte(t, '[')
+		if i <= 0 || !isName(t[:i]) {
+			continue
+		}
+		j := strings.LastIndex(t, "]=")
+		if k := strings.LastIndex(t, "]+="); k > j {
+			j = k
+		}
+		if j > i {
+			return t[i+1 : j], true
+		}
+	}
+	return "", false
+}
+
+// runsChildShell reports whether the command (its words from the program on) starts
+// a shell that reads a script of its own, directly or behind a wrapper such as env
+// or sudo, or evaluates text (eval).
+func (l *lexer) runsChildShell(words []word) bool {
+	for _, w := range words {
+		if hasAlts(w) || hasDyn(w) || anyQuoted(w) {
+			continue
+		}
+		t := plain(w)
+		if i := strings.LastIndexByte(t, '/'); i >= 0 {
+			t = t[i+1:]
+		}
+		if shells[t] || t == "eval" {
+			return true
+		}
+	}
+	return false
+}
+
+// holdsCode reports whether a value set for a command alone (prefix), or any variable,
+// holds text that arithmetic would run as a command substitution.
+func (l *lexer) holdsCode(prefix []string) bool {
+	has := func(s string) bool { return strings.Contains(s, "$(") || strings.Contains(s, "`") }
+	for _, t := range prefix {
+		if has(t) {
+			return true
+		}
+	}
+	for _, v := range l.vars {
+		for _, val := range v.vals {
+			if has(val) {
+				return true
+			}
+		}
+	}
+	return false
 }
