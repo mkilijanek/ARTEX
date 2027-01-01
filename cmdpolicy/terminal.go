@@ -217,8 +217,10 @@ func (t Terminal) Command() (string, error) {
 		err = terminalErr("terminal input mixes command text with line-editing keys")
 	}
 	var out string
-	if edited {
-		// Backspace and Ctrl-U were followed: the lines as the shell reads them.
+	if edited || err != nil {
+		// Backspace and Ctrl-U were followed: the lines as the shell reads them. With an
+		// error, the same lines without the bytes that could not be followed (a message
+		// can show them, and a caller can match them: they hold no control byte).
 		out = strings.Join(append(lines, string(cur)), "\n")
 	} else {
 		raw, _ := t.typed()
