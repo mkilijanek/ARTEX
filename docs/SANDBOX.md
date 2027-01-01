@@ -209,6 +209,17 @@ panel process instead of the task's container is routed, gated or refused:
 | stdio MCP servers, including the seeded Playwright `browser` MCP | refused: no browser tool in this mode (remote MCP transports work for conversations bound to no task; task runs and retests do not get them, see below) |
 | interactive shell tools (`shell_*`) | not offered |
 
+**The global egress proxy does not cover task commands (GHSA-69mv-fq27-cmv9).** The `global_proxy` setting
+(Settings, Global proxy) applies to traffic the panel sends itself: `WebFetch`, `http` custom tools that use the
+recording proxy, and, with `ARTEX_SANDBOX=off` only, the agent's local tools (through the egress forwarder). With
+traffic capture on it is the recording proxy's upstream for that same traffic. In `required` mode, `Bash` and
+command custom tools run in the task's worker, whose proxy variables name the task's egress proxy and cannot be
+overridden by the panel; the egress proxy has no upstream and connects to targets directly from the runner host's
+network (`egress-net`). Those connections therefore leave from the deployment's own address, not the global
+proxy's, and traffic capture does not record them (the egress proxy's audit log lists each connection). Route
+the runner host's egress yourself if task commands must leave from another address.
+`TestTaskCommandsDoNotUseThePanelGlobalProxy` pins this behaviour.
+
 If the runner is unreachable, new tasks are refused and running tasks are paused
 and their containers killed; there is no local fallback. Pausing or deleting a task
 kills its worker and egress proxy.

@@ -2,6 +2,8 @@ package server
 
 import (
 	"bytes"
+	"container/heap"
+	"encoding/base64"
 	"errors"
 	"io"
 	"io/fs"
@@ -223,12 +225,133 @@ func wsOut(rel string) string {
 	return filepath.ToSlash(rel)
 }
 
-// GET /api/workspace/list?path=<rel>
+// A directory in the work dir can be filled by a task's tools with any number of names, so a listing is bounded: the
+// names are read in batches, at most wsListScanMax of them are looked at, and at most wsListPageMax entries are
+// returned, the first ones in listing order (directories first, then by name). A cut listing says so (truncated,
+// total_seen, total_exact) and gives next_after, the cursor for the following page (?after=). Variables so the
+// tests can lower them.
+var (
+	wsListBatch   = 512
+	wsListPageMax = 5000
+	wsListScanMax = 200_000
+)
+
+// wsListKey is the listing order: directories first, then the name without regard to case, then the raw name so that
+// names differing only in case always come out in the same order.
+type wsListKey struct {
+	dir   bool
+	lower string
+	name  string
+}
+
+func wsListKeyOf(name string, dir bool) wsListKey {
+	return wsListKey{dir: dir, lower: strings.ToLower(name), name: name}
+}
+
+func (a wsListKey) less(b wsListKey) bool {
+	if a.dir != b.dir {
+		return a.dir
+	}
+	if a.lower != b.lower {
+		return a.lower < b.lower
+	}
+	return a.name < b.name
+}
+
+// wsListCursor encodes the key of the last entry of a page. Base64 keeps a name that is not valid UTF-8 intact through
+// JSON.
+func wsListCursor(k wsListKey) string {
+	kind := "f"
+	if k.dir {
+		kind = "d"
+	}
+	return base64.RawURLEncoding.EncodeToString([]byte(kind + k.name))
+}
+
+func wsParseListCursor(c string) (wsListKey, bool) {
+	b, err := base64.RawURLEncoding.DecodeString(c)
+	if err != nil || len(b) < 2 || (b[0] != 'd' && b[0] != 'f') {
+		return wsListKey{}, false
+	}
+	return wsListKeyOf(string(b[1:]), b[0] == 'd'), true
+}
+
+// wsListHeap keeps the smallest keys seen so far, largest on top, so memory stays bounded by the page size however
+// many names the directory has.
+type wsListHeap []wsListKey
+
+func (h wsListHeap) Len() int           { return len(h) }
+func (h wsListHeap) Less(i, j int) bool { return h[j].less(h[i]) }
+func (h wsListHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *wsListHeap) Push(x any)        { *h = append(*h, x.(wsListKey)) }
+func (h *wsListHeap) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
+}
+
+// wsListPage reads the open directory d in batches and returns, in listing order, at most pageMax visible names that
+// come after the cursor (all of them when after is nil). seen counts the visible names looked at, more says whether
+// visible names after the page were seen, and exact is false when the scan stopped at wsListScanMax names.
+func wsListPage(d *os.File, visible func(name string, dir bool) bool, after *wsListKey, pageMax int) (page []wsListKey, seen int, more, exact bool, err error) {
+	h := make(wsListHeap, 0, min(pageMax, 1024))
+	scanned := 0
+	exact = true
+	for {
+		ents, rerr := d.ReadDir(wsListBatch)
+		for _, e := range ents {
+			if scanned >= wsListScanMax {
+				exact = false
+				break
+			}
+			scanned++
+			name, dir := e.Name(), e.IsDir() // the type from the directory entry; a link is never followed
+			if !visible(name, dir) {
+				continue
+			}
+			seen++
+			k := wsListKeyOf(name, dir)
+			if after != nil && !after.less(k) {
+				continue
+			}
+			if h.Len() < pageMax {
+				heap.Push(&h, k)
+				continue
+			}
+			more = true
+			if k.less(h[0]) {
+				h[0] = k
+				heap.Fix(&h, 0)
+			}
+		}
+		if !exact || errors.Is(rerr, io.EOF) || (rerr == nil && len(ents) == 0) {
+			break
+		}
+		if rerr != nil {
+			return nil, 0, false, false, rerr
+		}
+	}
+	page = []wsListKey(h)
+	sort.Slice(page, func(i, j int) bool { return page[i].less(page[j]) })
+	return page, seen, more, exact, nil
+}
+
+// GET /api/workspace/list?path=<rel>[&after=<cursor>]
 func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 	rel, ok := wsClean(r.URL.Query().Get("path"))
 	if !ok {
 		writeErr(w, 400, "invalid path")
 		return
+	}
+	var after *wsListKey
+	if c := r.URL.Query().Get("after"); c != "" {
+		k, ok := wsParseListCursor(c)
+		if !ok {
+			writeErr(w, 400, "invalid after")
+			return
+		}
+		after = &k
 	}
 	if !wsAllowed(w, r, rel, true) {
 		return
@@ -255,36 +378,38 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer d.Close()
-	ents, err := d.ReadDir(-1)
+	// The root listing of a non-admin shows only the directories they may enter; hidden names are not counted.
+	visible := func(name string, isDir bool) bool { return wsVisible(r, rel, name, isDir) }
+	page, seen, more, exact, err := wsListPage(d, visible, after, wsListPageMax)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	out := make([]wsEntry, 0, len(ents))
-	for _, e := range ents {
-		if !wsVisible(r, rel, e.Name(), e.IsDir()) {
-			continue // the root listing of a non-admin shows only the directories they may enter
-		}
-		info, err := e.Info() // lstat semantics: a link is listed as itself, never followed
+	out := make([]wsEntry, 0, len(page))
+	for _, k := range page {
+		info, err := dir.Lstat(k.name) // a link is listed as itself, never followed
 		if err != nil {
-			continue
+			continue // removed meanwhile
 		}
 		out = append(out, wsEntry{
-			Name:  e.Name(),
-			Path:  wsOut(filepath.Join(rel, e.Name())),
-			Dir:   e.IsDir(),
+			Name:  k.name,
+			Path:  wsOut(filepath.Join(rel, k.name)),
+			Dir:   k.dir,
 			Size:  info.Size(),
 			MTime: info.ModTime().UnixMilli(),
 		})
 	}
-	// Directories first, each sorted by name.
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Dir != out[j].Dir {
-			return out[i].Dir
-		}
-		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
-	})
-	writeJSON(w, 200, map[string]any{"path": wsOut(rel), "entries": out})
+	reply := map[string]any{
+		"path":        wsOut(rel),
+		"entries":     out,
+		"truncated":   more || !exact || after != nil,
+		"total_seen":  seen,
+		"total_exact": exact,
+	}
+	if more && len(page) > 0 {
+		reply["next_after"] = wsListCursor(page[len(page)-1])
+	}
+	writeJSON(w, 200, reply)
 }
 
 // GET /api/workspace/read?path=<rel> — inline text for view/edit. Binary or oversize
@@ -386,7 +511,7 @@ func (s *Server) wsWrite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid path")
 		return
 	}
-	if !wsAllowed(w, r, rel, false) {
+	if !wsAllowed(w, r, rel, false) || !wsWritable(w, rel) {
 		return
 	}
 	root, err := s.wsRoot()
@@ -434,7 +559,7 @@ func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid path")
 		return
 	}
-	if !wsAllowed(w, r, rel, false) {
+	if !wsAllowed(w, r, rel, false) || !wsWritable(w, rel) {
 		return
 	}
 	root, err := s.wsRoot()
@@ -461,7 +586,7 @@ func (s *Server) wsDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid path")
 		return
 	}
-	if !wsAllowed(w, r, rel, false) {
+	if !wsAllowed(w, r, rel, false) || !wsWritable(w, rel) {
 		return
 	}
 	if p := principalOf(r); !p.IsAdmin() && wsTopLevel(rel) == rel {
@@ -540,7 +665,7 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid path")
 		return
 	}
-	if !wsAllowed(w, r, dirRel, false) {
+	if !wsAllowed(w, r, dirRel, false) || !wsWritable(w, dirRel) {
 		return
 	}
 	root, err := s.wsRoot()
@@ -568,6 +693,11 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 	if len(files) == 0 {
 		writeErr(w, 400, "missing upload file (form field file)")
 		return
+	}
+	for _, hdr := range files { // a file name must not create an internal entry either (an upload "archives" into the root)
+		if !wsWritable(w, filepath.Join(dirRel, filepath.Base(hdr.Filename))) {
+			return
+		}
 	}
 	saved := 0
 	for _, hdr := range files {
@@ -656,6 +786,10 @@ func wsAllowed(w http.ResponseWriter, r *http.Request, rel string, allowRoot boo
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "This directory is not available", "code": "workspace_restricted"})
 		return false
 	}
+	if wsInternal(rel) {
+		wsRefuseInternal(w) // server state, not even for the administrator (see workspace_internal.go)
+		return false
+	}
 	if principalOf(r).IsAdmin() {
 		return true
 	}
@@ -669,7 +803,7 @@ func wsAllowed(w http.ResponseWriter, r *http.Request, rel string, allowRoot boo
 // wsVisible reports whether an entry of a listing may be shown: everything for the administrator; for an analyst, at
 // the root only the allowed directories (a file or a closed directory at the root is omitted).
 func wsVisible(r *http.Request, dirRel, name string, isDir bool) bool {
-	if wsTopLevel(dirRel) == "" && wsIsServerSecretDir(name) {
+	if (wsTopLevel(dirRel) == "" && wsIsServerSecretDir(name)) || wsInternal(filepath.Join(dirRel, name)) {
 		return false
 	}
 	if principalOf(r).IsAdmin() || wsTopLevel(dirRel) != "" {

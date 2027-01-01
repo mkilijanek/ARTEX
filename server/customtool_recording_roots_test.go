@@ -130,7 +130,7 @@ func TestHTTPToolRecordingProxyTrustsSystemRootsOnPassthrough(t *testing.T) {
 	}
 
 	s := &Server{m: &Manager{traffic: tr, trafficOn: true}}
-	transport, proxyStr := s.httpProxyTransport(httpExec{UseRecordingProxy: true})
+	transport, proxyStr, _ := s.httpProxyTransport(httpExec{UseRecordingProxy: true})
 	// ProxyAddr is a URL already ("http://host:port"); the tool must not prefix a second scheme.
 	if transport == nil || proxyStr != "http://"+proxyAddr {
 		t.Fatalf("transport=%v proxy=%q, want the recording proxy", transport, proxyStr)

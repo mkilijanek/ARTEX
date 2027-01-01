@@ -662,7 +662,8 @@ function CustomToolDialog({
     setTesting(true);
     setTestResult(null);
     try {
-      const r = await api.testCustomTool({ kind, exec: buildExec(), params });
+      // A saved tool's masked credentials are restored server-side from its key (same destination only).
+      const r = await api.testCustomTool({ kind, exec: buildExec(), params, ...(isNew || !tool ? {} : { key: tool.key }) });
       setTestResult(r);
     } catch (e) {
       setTestResult({ output: (e as Error).message, is_error: true });

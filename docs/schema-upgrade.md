@@ -1936,8 +1936,8 @@ from `agent_prompt_vars`; exactly the rows present before startup may disappear.
 The check refuses to run unless the server holds only `template0`, `template1`, `postgres` and databases named
 `*_upgradecheck`, so it cannot be pointed at a shared server.
 
-1. Take the dump. `scripts/backup.sh` gives the file the caller's umask, and the dump holds
-   `auth.password_hash`: run `umask 077` first, or `chmod 600` the file.
+1. Take the dump. The dump holds `auth.password_hash`: `scripts/backup.sh` writes it with mode 0600 in a 0700
+   directory whatever the caller's umask; a dump taken another way needs `umask 077` first, or `chmod 600`.
 2. Start a dedicated container with its **own volume and port** (the names below are examples; use `podman` the same
    way if you prefer). Use the role name of the source database as `POSTGRES_USER`, so that ownership statements
    in the dump find their role:

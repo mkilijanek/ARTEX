@@ -16,7 +16,9 @@ import (
 // detection workspace and learn to evade ARTEX's own rules. ARTEX_LLM_BASE_URL is deliberately not
 // here: the SDK's provider constructor reads it again, and it is not on the tool allow-list, so
 // tools never see it.
-var secretEnv = []string{"ARTEX_PG_DSN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ARTEX_LLM_PROXY", "ARTEX_SIGNAL_DB_PASSWORD"}
+// ARTEX_RUNNER_TOKEN (the runner's bearer token, read once by sandbox.PanelConfigFromEnv) is one too.
+var secretEnv = []string{"ARTEX_PG_DSN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ARTEX_LLM_PROXY", "ARTEX_SIGNAL_DB_PASSWORD",
+	"ARTEX_RUNNER_TOKEN"}
 
 func init() { secretEnv = append(secretEnv, detectvalidate.CredentialEnvNames()...) }
 

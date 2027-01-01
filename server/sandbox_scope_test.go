@@ -62,7 +62,8 @@ func TestSandboxScopeFromTaskScope(t *testing.T) {
 	if info.ScopeErr != nil {
 		t.Fatalf("ScopeErr=%v", info.ScopeErr)
 	}
-	for _, want := range []string{agentDom, manualDom} {
+	// A subdomain row admits that host only (GHSA-rh6h-27q3-r5hw): it is carried as an exact entry.
+	for _, want := range []string{agentDom, sandbox.ExactDomainEntry(manualDom)} {
 		if !scopeHas(info.ScopeDomains, want) {
 			t.Fatalf("%s missing from ScopeDomains=%v", want, info.ScopeDomains)
 		}
@@ -72,7 +73,7 @@ func TestSandboxScopeFromTaskScope(t *testing.T) {
 			t.Fatalf("%s missing from ScopeCIDRs=%v", want, info.ScopeCIDRs)
 		}
 	}
-	if scopeHas(info.ScopeDomains, autoDom) || scopeHas(info.ScopeCIDRs, "192.0.2.99/32") {
+	if scopeHas(info.ScopeDomains, autoDom) || scopeHas(info.ScopeDomains, sandbox.ExactDomainEntry(autoDom)) || scopeHas(info.ScopeCIDRs, "192.0.2.99/32") {
 		t.Fatalf("auto-derived scope reached egress: %v %v", info.ScopeDomains, info.ScopeCIDRs)
 	}
 
