@@ -14,7 +14,10 @@ image: ghcr.io/mkilijanek/artex@sha256:<64 hex>
 image: ghcr.io/mkilijanek/artex-runner@sha256:<64 hex>
 image: ghcr.io/mkilijanek/artex-worker@sha256:<64 hex>
 image: ghcr.io/mkilijanek/artex-egress-proxy@sha256:<64 hex>
+image: ghcr.io/mkilijanek/artex-signal@sha256:<64 hex>
 ```
+
+From v0.9.0m the statement also names the Signal sidecar image (`artex-signal`); earlier statements list four images.
 
 The release has two extra assets, `<tag>.statement` and `<tag>.statement.sig`. The images themselves
 are not signed in the registry; they are bound by digest, so pull by the digest from the statement.
@@ -68,13 +71,19 @@ from `main`. A key change would show up as a change of this file, which has a co
   - **Record the run URL and the exact SHA in the release checklist issue (#559 for v0.9.0m)** before you create the
     tag. Until a later change automates it, that record is the evidence that the pre-tag run happened: nothing in
     `release.yml` checks for the earlier candidate run yet (automated verification is deferred until after v0.9.0m).
-  - Delete the helper branch after tagging. `release.yml` still runs its own audit of the tagged commit; that
-    release-time audit is mandatory and independent of the pre-tag run, and nothing is published unless it passes
-    (option B).
+  - Keep the helper branch until the release run has finished: `release.yml` is dispatched from it
+    (docs/release/RELEASE-PROCESS.md). `release.yml` still runs its own audit of the candidate commit (B14); that
+    release-time audit is mandatory and independent of the pre-tag run, and nothing is promoted or published unless
+    it passes (option B).
 
 ## Signing a release (maintainer)
 
-After the release workflow has finished and the images are on GHCR:
+From v0.9.0m the release workflow stages, verifies and then promotes the artifacts by digest after the owner's
+approval (docs/release/RELEASE-PROCESS.md). The owner signs the statement **before** the approval, as the message of
+the signed release tag (`scripts/release/release-statement.sh` on the run's `release-manifest`); `promote-images`
+refuses to copy anything unless that tag verifies and its message names exactly the verified digests. After its
+`publish-release` job has finished, the script below recomputes the statement from the public release, requires it to
+equal the one signed in the tag, and attaches the statement and its signature to the Release:
 
 ```bash
 scripts/sign-release.sh v0.8.2m --upload

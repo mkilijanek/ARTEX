@@ -49,6 +49,14 @@ func toolfsStandIn() int {
 		return 0
 	case "slow":
 		time.Sleep(500 * time.Millisecond)
+	case "confine":
+		// Answers with the confinement the request asked for, without running the tool.
+		var req toolfsRequest
+		if err := json.NewDecoder(os.Stdin).Decode(&req); err != nil {
+			return 5
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(toolfsResponse{Texts: []string{"confine=" + req.Confine}})
+		return 0
 	}
 	if err := RunToolfs(os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "artex: "+err.Error())
