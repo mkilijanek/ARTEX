@@ -297,7 +297,7 @@ func (l *lexer) taintBraced(inner string, quoted bool) {
 		}
 		return
 	}
-	const why = "an expansion with an operator, !, # or a subscript uses a value that is not known, and bash may evaluate it"
+	const why = "an expansion with an operator, !, # or a subscript uses a value that is not known, and bash may evaluate it; use the plain \"$VAR\" without an operator, or a literal value"
 	head := inner
 	for len(head) > 1 && (head[0] == '#' || head[0] == '!') {
 		head = head[1:]
@@ -389,7 +389,7 @@ func (l *lexer) checkTaint(c simpleCmd) {
 		if name, val, ok := assignment(w); ok && shellVariables[strings.TrimSuffix(name, "+")] && name != "IFS" {
 			for _, t := range l.wordTexts(val) {
 				if l.taintedValue(t) {
-					l.refuse(trunc(name) + " is a variable bash itself uses, and is given a value that is not known at decode time or may be code")
+					l.refuse(trunc(name) + " is a variable bash itself uses, and is given a value that is not known at decode time or may be code; use a variable name of your own, or a literal value")
 				}
 			}
 		}
@@ -448,9 +448,18 @@ func (l *lexer) checkTaint(c simpleCmd) {
 			ok = quoted && m.i >= j+3 && plain(words[j+2]) == "in"
 		}
 		if !ok {
-			why := "a value that is not known at decode time is used where only a double-quoted argument of a command, echo, printf data, export or a plain assignment may take it"
-			if builtin {
-				why = "a value that is not known at decode time is given to " + prog + ", which may evaluate it"
+			why := "a value that is not known at decode time is used where only a double-quoted argument of a command, echo, printf data, export or a plain assignment may take it; quote it as \"$VAR\" and pass it as an argument of a command"
+			switch {
+			case m.i < p:
+				why = "a value that is not known at decode time is assigned to a variable bash itself uses; use a variable name of your own, or a literal value"
+			case m.i <= j:
+				why = "a value that is not known at decode time names the program to run; write the program name literally and pass the value as a quoted argument (\"$VAR\")"
+			case prog == "export":
+				why = "export takes a value that is not known at decode time only as NAME=\"$VAR\" with a name bash does not use itself; use a variable name of your own, or a literal value"
+			case builtin:
+				why = "a value that is not known at decode time is given to " + prog + ", which may evaluate it; pass it as a quoted argument (\"$VAR\") of an external command, or use a literal value"
+			case !quoted:
+				why = "a value that is not known at decode time is expanded outside quotes; quote it as \"$VAR\" (also \"$(cmd)\")"
 			}
 			l.refuse(why)
 			return

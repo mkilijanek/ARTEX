@@ -377,3 +377,26 @@ func TestDecodeRound3Constructs(t *testing.T) {
 		}
 	}
 }
+
+// A refusal of the taint rule tells the caller how to rewrite the command, and the
+// rewrite it suggests is accepted.
+func TestTaintRefusalSaysHowToFix(t *testing.T) {
+	for _, c := range []struct{ refused, hint, fixed string }{
+		{`nmap -sV $TARGET`, `quote it as "$VAR"`, `nmap -sV "$TARGET"`},
+		{`ls $(pwd)`, `quote it as "$VAR"`, `ls "$(pwd)"`},
+		{`cd "$WORKDIR"`, `quoted argument ("$VAR") of an external command`, `ls "$WORKDIR"`},
+		{`"$HOME/bin/tool" -h`, `write the program name literally`, `tool -h "$HOME"`},
+		{`PATH="$PATH:/opt" tool`, `use a variable name of your own`, `DIRS="$PATH:/opt" tool`},
+		{`export PATH="$PATH:/opt"`, `use a variable name of your own`, `export DIRS="$PATH:/opt"`},
+		{`ls "${DIR:-/tmp}"`, `without an operator`, `ls "$DIR"`},
+		{`echo hi > "$OUT"`, `file name literally`, `echo hi > out.txt`},
+	} {
+		d := Decode(c.refused)
+		if !errors.Is(d.Err, ErrTainted) || !strings.Contains(d.Err.Error(), c.hint) {
+			t.Errorf("Decode(%q): err %v, want a taint refusal that says %q", c.refused, d.Err, c.hint)
+		}
+		if d := Decode(c.fixed); d.Err != nil {
+			t.Errorf("Decode(%q), the suggested rewrite: %v", c.fixed, d.Err)
+		}
+	}
+}

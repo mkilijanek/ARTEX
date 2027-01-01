@@ -577,7 +577,7 @@ func (l *lexer) parse() ([]simpleCmd, error) {
 			l.inTest = false
 		}
 		if mk != 0 && (l.inTest || l.redir) {
-			l.refuse("a value that is not known at decode time is used in [[ ]] or as the target of a redirection")
+			l.refuse("a value that is not known at decode time is used in [[ ]] or as the target of a redirection; write the operand or the file name literally")
 		}
 		if !anyQuoted(cw) && !hasAlts(cw) && plain(cw) == "[[" && l.onlyKeywords() {
 			l.inTest = true
@@ -1724,7 +1724,7 @@ func (l *lexer) assign(name string, vals []string, certain bool) {
 	if shellVariables[name] && !l.numeric && !(name == "IFS" && len(vals) == 1 && !dirty(vals[0])) {
 		for _, val := range vals {
 			if l.taintedValue(val) {
-				l.refuse(name + " is a variable bash itself uses, and is given a value that is not known at decode time or may be code")
+				l.refuse(name + " is a variable bash itself uses, and is given a value that is not known at decode time or may be code; use a variable name of your own, or a literal value")
 			}
 		}
 	}
