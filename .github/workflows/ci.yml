@@ -138,6 +138,10 @@ jobs:
           python3 groundtruth.py
           python3 suites.py
           python3 -m unittest test_groundtruth test_drost test_xbow test_cybench
+      - name: api-recon skill script tests
+        # Loopback servers and synthetic data only (GHSA-wfhx-x3f7-g5pw: the MPA spider stays on its origin).
+        working-directory: skills/api-recon/scripts
+        run: python3 -m unittest -v test_spider_mpa test_user_agent
       - name: go test -race
         # -timeout 25m: ./db alone takes close to the 10 minute default under -race on a
         # shared runner, and a timeout there fails the job without any test failing.
@@ -206,10 +210,27 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      - name: Supply-chain pins (GHSA-h7g8-472j-7hxr)
+        # Reads the tree only: base images by digest, npm lockfile integrity, no "@latest" in skills, Dependabot cooldown.
+        run: python3 -m unittest -v scripts/check_supply_pins_test.py && python3 scripts/check-supply-pins.py
       # shellcheck is preinstalled on the ubuntu runners. -S warning: the scripts
       # currently have only info-level notes (intentional A && B || C chains in
       # update.sh, an unquoted glob in backup.sh's prune), so fail on warnings.
-      - run: shellcheck -S warning install.sh update.sh start.sh scripts/backup.sh scripts/restore.sh scripts/task-containers.sh scripts/upgrade-gate.sh scripts/sigma-compiler-gate.sh scripts/security-audit.sh scripts/db-test-partitions.sh docker/profiles/check-profile.sh docker/profiles/run-check.sh
+      - run: shellcheck -S warning install.sh update.sh start.sh scripts/backup.sh scripts/backup_test.sh scripts/install_secrets_test.sh scripts/restore.sh scripts/task-containers.sh scripts/upgrade-gate.sh scripts/sigma-compiler-gate.sh scripts/security-audit.sh scripts/db-test-partitions.sh docker/profiles/check-profile.sh docker/profiles/run-check.sh scripts/sign-release.sh scripts/release/ghcr-private-probe.sh scripts/release/promote-digests.sh scripts/release/promote-digests-test.sh scripts/release/release-statement.sh scripts/release/verify-release-tag.sh scripts/release/verify-release-tag-test.sh
+      - name: backup.sh writes owner-only files (GHSA-wc3q-x4pj-qp5r)
+        # Fake docker on PATH and synthetic data: no daemon, no database, no network.
+        run: bash scripts/backup_test.sh
+      - name: install.sh writes owner-only secret files (GHSA-8g8c-cj8r-3x3m)
+        # Fake docker and go on PATH, synthetic answers: no daemon, no build, no network.
+        run: bash scripts/install_secrets_test.sh
+      # The B10 register gate of release.yml (scan-register-gate.py), against fixtures and this tree's register.
+      - run: python3 -I scripts/release/test_scan_register_gate.py
+      # Promotion order and refusals of promote-digests.sh, with a stub docker (no registry).
+      - run: scripts/release/promote-digests-test.sh
+      # The owner's release tag check (verify-release-tag.sh) against real SSH-signed tags made with a throwaway key.
+      - run: scripts/release/verify-release-tag-test.sh
+      # Row evaluation of verify-register-rc.sh (P11–P19, W3–W7) on made-up evidence: no docker, no images, no network.
+      - run: bash scripts/release/verify-register-rc-test.sh
 
   web:
     runs-on: ubuntu-latest
@@ -369,6 +390,23 @@ jobs:
           if [ "$size" -gt "$SIZE_BUDGET_BYTES" ]; then
             echo "::warning::artex-signal is $((size / 1048576)) MiB, over the $((SIZE_BUDGET_BYTES / 1048576)) MiB budget"
           fi
+
+  # The runner and egress-proxy images build from a narrow context (go.mod, sandbox/, ipembed/ and their cmd/):
+  # a package the sandbox starts importing outside that context breaks the release image, and nothing else
+  # here builds them.
+  sandbox-images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the egress-proxy image
+        run: docker build -f Dockerfile.egress-proxy -t artex-egress-proxy:ci .
+      - name: Build the runner image
+        run: docker build -f Dockerfile.runner -t artex-runner:ci .
 
   # The worker image against its declared tool profile (issue 575): built from this commit, checked as
   # uid 30002 with the confinement the runner gives a worker container, no network. Fails on a missing

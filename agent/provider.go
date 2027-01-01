@@ -535,23 +535,39 @@ func requestBodySnapshot(req *http.Request) string {
 	return string(b)
 }
 
+// ParseProxy reads an LLM proxy URL (http, https or socks5). Its errors are fixed texts that
+// never quote the value: it can carry credentials (GHSA-vh6w-8q8w-qc48).
+func ParseProxy(proxy string) (*url.URL, error) {
+	proxy = strings.TrimSpace(proxy)
+	unreadable := errors.New("llm: the proxy address cannot be parsed (use scheme://[user:password@]host:port)")
+	u, err := url.Parse(proxy)
+	if err != nil {
+		return nil, unreadable
+	}
+	switch u.Scheme {
+	case "http", "https", "socks5":
+	case "":
+		return nil, errors.New("llm: the proxy address is missing a scheme (use http://, https:// or socks5://)")
+	default:
+		return nil, errors.New("llm: unsupported proxy scheme (use http, https or socks5)")
+	}
+	// "http://user:12/34@host" parses as host "user:12": dialling it would name a part of the
+	// password in the network error.
+	if u.Host == "" || (strings.Contains(proxy, "@") && (u.User == nil || strings.Contains(u.Path+u.RawQuery+u.Fragment, "@"))) {
+		return nil, unreadable
+	}
+	return u, nil
+}
+
 func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	proxy = strings.TrimSpace(proxy)
 	if proxy == "" {
 		transport.Proxy = nil // empty = direct; no fallback to the HTTP_PROXY/HTTPS_PROXY env vars
 	} else {
-		proxyURL, err := url.Parse(proxy)
+		proxyURL, err := ParseProxy(proxy)
 		if err != nil {
-			// The messages never quote the proxy URL: it can carry credentials (GHSA-vh6w-8q8w-qc48).
-			return nil, errors.New("llm: the proxy address cannot be parsed (use scheme://[user:password@]host:port)")
-		}
-		switch proxyURL.Scheme {
-		case "http", "https", "socks5":
-		case "":
-			return nil, errors.New("llm: the proxy address is missing a scheme (use http://, https:// or socks5://)")
-		default:
-			return nil, errors.New("llm: unsupported proxy scheme (use http, https or socks5)")
+			return nil, err
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}

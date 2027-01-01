@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/mkilijanek/Norma/llm"
-	actool "github.com/mkilijanek/Norma/tool"
 	"github.com/mkilijanek/Norma/transcript"
 	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
@@ -498,14 +497,24 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 			}
 		}
 	}
-	newID, err := s.m.pg.SaveProfile(&db.LLMProfile{
+	prof := &db.LLMProfile{
 		ID: id, Name: "default", Format: format, Model: cfg.Model, BaseURL: cfg.BaseURL, Proxy: cfg.Proxy,
 		APIKey: cfg.APIKey, RatePerSecond: cfg.RatePerSecond, RatePerMinute: cfg.RatePerMinute,
 		ContextWindowK: cfg.ContextWindowK, ThinkingType: cfg.ThinkingType, ReasoningEffort: cfg.ReasoningEffort, IsDefault: true,
 		Priority: priority, PoolExclude: poolExclude, Streaming: streaming,
 		MaxTokens: maxTokens, MaxTokensField: maxTokensField, SessionHeaderKey: sessionHeaderKey, UserAgent: userAgent, EndpointMode: cfg.EndpointMode,
 		Retry: retry,
-	})
+	}
+	// An empty key keeps the stored one only for the same endpoint; another endpoint clears it
+	// (keyless Ollama reaches here without a key; GHSA-vcmh).
+	if id != 0 && prof.APIKey == "" {
+		prev, err := s.m.pg.ProfileByID(id)
+		if err != nil {
+			return err
+		}
+		bindStoredLLMKey(prof, prev)
+	}
+	newID, err := s.m.pg.SaveProfile(prof)
 	if err != nil {
 		return err
 	}
@@ -1537,7 +1546,7 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 	}
 	// Validate provider construction before persisting it as the active profile.
 	if _, err := cfg.NewProvider(); err != nil {
-		writeErr(w, 400, "provider init failed: "+err.Error())
+		writeErr(w, 400, "provider init failed: "+s.scrubProxyError(err.Error(), proxy))
 		return
 	}
 	if err := s.saveLLMConfig(cfg); err != nil {
@@ -1550,7 +1559,7 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.applyLLM(cfg); err != nil {
-		writeErr(w, 400, "provider init failed: "+err.Error())
+		writeErr(w, 400, "provider init failed: "+s.scrubProxyError(err.Error(), proxy))
 		return
 	}
 	log.Printf("[engine] LLM configured via UI: %s / %s", cfg.Provider(), cfg.Model)
@@ -1718,7 +1727,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// is a runtime concern.
 	lat, reply, err := agent.TestConnection(r.Context(), cfg)
 	if err != nil {
-		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+		writeJSON(w, 200, map[string]any{"ok": false, "error": s.scrubProxyError(err.Error(), cfg.Proxy)})
 		return
 	}
 	// Return the model's actual reply so a "passed" test has evidence: you can see it really spoke, not just an HTTP 200.
@@ -3446,7 +3455,7 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	since := int64(atoiDefault(r.URL.Query().Get("since"), 0))
 	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Cache-Control", "no-store") // an event stream is never stored; a query token may name it (#970)
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
@@ -3521,7 +3530,7 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Cache-Control", "no-store") // an event stream is never stored; a query token may name it (#970)
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no") // disable proxy buffering
 
@@ -3911,7 +3920,7 @@ func (s *Server) settingsPayload() map[string]any {
 		"brave_key_set":            strings.TrimSpace(braveKey) != "",
 		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
 		"web_search_proxy":         shownSearch,                 // dedicated egress proxy (http/https/socks5), empty = direct
-		"global_proxy":             shownProxy,                  // global egress proxy (http/https/socks5), all target traffic goes through it, empty = direct; credentials masked (GHSA-vh6w)
+		"global_proxy":             shownProxy,                  // global egress proxy (http/https/socks5) for server-side target traffic, not sandboxed task commands; empty = direct; credentials masked (GHSA-vh6w)
 		"python_interpreter":       strings.TrimSpace(pyStored), // user/auto-set value (empty = use runtime detection)
 		"workers":                  s.m.Workers(),               // number of concurrent worker agents (default 3); applies to tasks started afterwards
 		"task_concurrency_enabled": concOn,                      // task concurrency cap switch (default off)
@@ -4196,7 +4205,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if req.GlobalProxy != nil {
 		// Validation failure (bad scheme/host) is a client error, not a 500.
 		raw, err := s.globalProxyToStore(*req.GlobalProxy) // the masked form sent back keeps the credentials (GHSA-vh6w)
-		if err == nil {
+		// An unreadable stored value sent back as its placeholder stays as it is: nothing to validate or apply.
+		kept := raw != "" && raw == s.m.GlobalProxy() && !traffic.ReadableProxyURL(raw)
+		if err == nil && !kept {
 			err = s.m.SetGlobalProxy(raw)
 		}
 		s.registerTargetPolicy() // the direct retry follows the proxy even if a later step failed
@@ -4216,6 +4227,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			req.WebSearchProxy = &p
+			// An unreadable stored value sent back as its placeholder stays as it is (web search stays disabled).
+			if p != "" && p == strings.TrimSpace(storedSearchProxy) && !traffic.ReadableProxyURL(p) {
+				req.WebSearchProxy = nil
+			}
 		}
 		if req.WebSearchEnabled != nil {
 			on = *req.WebSearchEnabled
@@ -4224,6 +4239,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			backend = *req.WebSearchBackend
 		}
 		if err := s.m.SetWebSearch(on, backend, req.BraveKey, req.TavilyKey, req.WebSearchProxy); err != nil {
+			if errors.Is(err, ErrInvalidWebSearchProxy) {
+				writeErr(w, 400, ErrInvalidWebSearchProxy.Error()) // fixed text: the value may carry credentials
+				return
+			}
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -4248,7 +4267,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 // backend/proxy/key to verify the config can actually reach a search backend —
 // mirroring testLLM. Backend/proxy come from the request (so the form's unsaved
 // edits are tested); empty API keys fall back to stored values so the user need
-// not retype them. Always 200 with {ok, error?, count?, backend?}.
+// not retype them, but only on the saved proxy route (see webSearchTestRoute).
+// Always 200 with {ok, error?, count?, backend?}.
 func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Backend   string `json:"web_search_backend"`
@@ -4258,54 +4278,21 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	// Empty body is fine — fall back entirely to the saved config below.
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err != io.EOF {
-		writeErr(w, 400, err.Error())
+		writeErr(w, 400, "bad json")
 		return
 	}
-	_, backend, storedBraveKey, storedTavilyKey, storedSearchProxy := s.m.WebSearch()
-	if strings.TrimSpace(req.Backend) != "" {
-		backend = req.Backend
-	}
-	// Proxy is taken from the form as-is (empty = direct), so testing reflects exactly
-	// what's shown — including an intentional "clear proxy to test direct" before saving.
+	// Proxy is taken from the form as-is (empty = direct), so testing reflects exactly what's shown — including an
+	// intentional "clear proxy to test direct" before saving. Which secrets may travel on that route, and how an
+	// unsaved proxy is checked, is decided in runWebSearchTest (GHSA-rp7j).
+	_, _, _, _, storedSearchProxy := s.m.WebSearch()
 	proxy, err := unmaskProxy(req.Proxy, storedSearchProxy) // shown masked (GHSA-vh6w)
 	if err != nil {
-		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+		failure := wsFailure(wsCodeInvalidProxy, req.Backend)
+		failure["error"] = err.Error() // fixed text, never the submitted value
+		writeJSON(w, 200, failure)
 		return
 	}
-	// API keys are secrets the form omits when already saved, so fall back to stored.
-	braveKey := storedBraveKey
-	if strings.TrimSpace(req.BraveKey) != "" {
-		braveKey = req.BraveKey
-	}
-	tavilyKey := storedTavilyKey
-	if strings.TrimSpace(req.TavilyKey) != "" {
-		tavilyKey = req.TavilyKey
-	}
-	cfg := actool.WebSearchConfig{Backend: backend, BraveAPIKey: braveKey, TavilyAPIKey: tavilyKey, Proxy: proxy}
-	// Hard cap so a slow/blocked proxy can't hang the request.
-	wall := 30 * time.Second
-	// deepseek's credentials are not in the form; they come from the currently active LLM profile. Each search also runs one
-	// model inference, so the generic 30s cap is tight — relaxed just for it. We don't pre-judge whether the profile works: this test
-	// exists precisely for the user to confirm, and a real failure's error below says more than any pre-check.
-	probeQuery := "test"
-	if strings.TrimSpace(backend) == deepSeekWebSearchBackend {
-		cfg.DeepSeekBaseURL, cfg.DeepSeekAPIKey, cfg.DeepSeekModel = s.m.deepSeekSearchCreds()
-		wall = 120 * time.Second
-		// The search term is decided by the model on DeepSeek's side; "test" is too vague and would make it skip the search and answer directly.
-		probeQuery = "DeepSeek company official website"
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), wall)
-	defer cancel()
-	results, err := actool.WebSearchProbe(ctx, cfg, probeQuery, 3)
-	if err != nil {
-		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error(), "backend": backend})
-		return
-	}
-	if len(results) == 0 {
-		writeJSON(w, 200, map[string]any{"ok": false, "error": "search returned 0 results (possibly rate-limited or the proxy is unreachable)", "backend": backend})
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true, "count": len(results), "backend": backend})
+	writeJSON(w, 200, s.runWebSearchTest(r.Context(), req.Backend, proxy, req.BraveKey, req.TavilyKey))
 }
 
 // mainSessions lists the task's main-agent conversation segments (newest-first) and

@@ -300,8 +300,10 @@ whose scripts use the standard library only.
 
 Verify: `window.__API_RECON_PRELOAD__` exists; business paths do not fall back to `/login`.
 
+Copy `package.json` **and** `package-lock.json` from `scripts/` into `recon/` with the scripts; `npm ci` installs exactly the locked, integrity-checked versions (never `npm install`, which may resolve newer ones):
+
 ```bash
-cd recon && npm install
+cd recon && npm ci
 node runtime_harvest.js config.json
 ```
 

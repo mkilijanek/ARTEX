@@ -20,6 +20,7 @@ import (
 	"github.com/mkilijanek/Norma/agentcore"
 	actool "github.com/mkilijanek/Norma/tool"
 	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/ipembed"
 	"github.com/mkilijanek/artex/sandbox"
 )
 
@@ -86,6 +87,10 @@ type ControlPlane struct {
 	DBCaptured     bool
 	Resolver       func(ctx context.Context, host string) ([]netip.Addr, error)
 	InterfaceAddrs func() ([]netip.Addr, error)
+
+	// RunnerEndpoints are the sandbox runner's API endpoints (ARTEX_RUNNER_URL), denied
+	// like the database: by name and by address on their port (GHSA-x658-jhf8-jxvx).
+	RunnerEndpoints []DBEndpoint
 }
 
 type targetPolicy struct {
@@ -152,12 +157,11 @@ func dialRefusal(code, reason string) error {
 
 // ---------- control-plane denylist ----------
 
-var metadataPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("169.254.0.0/16"), // link-local incl. cloud metadata and ECS 169.254.170.2
+// linkLocalPrefixes are refused on top of the shared cloud metadata list
+// (ipembed.MetadataPrefixes): WebFetch never reaches a link-local address.
+var linkLocalPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("169.254.0.0/16"),
 	netip.MustParsePrefix("fe80::/10"),
-	netip.MustParsePrefix("fd00:ec2::254/128"),
-	netip.MustParsePrefix("100.100.100.200/32"), // Alibaba
-	netip.MustParsePrefix("168.63.129.16/32"),   // Azure
 }
 
 const denyReason = "destination is an ARTEX control-plane address or a cloud metadata service"
@@ -186,8 +190,11 @@ func (d *denylist) isLocal(ip netip.Addr) bool {
 
 // check reports whether ip:port is denied, testing every embedded-IPv4 form.
 func (d *denylist) check(ip netip.Addr, port uint16) bool {
+	if ipembed.IsMetadata(ip) {
+		return true
+	}
 	for _, f := range db.EgressIPForms(ip) {
-		for _, p := range metadataPrefixes {
+		for _, p := range linkLocalPrefixes {
 			if p.Contains(f) {
 				return true
 			}
@@ -253,6 +260,38 @@ func systemResolver(ctx context.Context, host string) ([]netip.Addr, error) {
 type DBEndpoint struct {
 	Host string // name or address literal as the DSN spells it, or a unix-socket path
 	Port uint16
+}
+
+// RunnerEndpoints returns the endpoint of the sandbox runner API at rawURL (ARTEX_RUNNER_URL,
+// default sandbox.DefaultRunnerURL when empty), for ControlPlane.RunnerEndpoints. A URL
+// that does not parse yields the default endpoint: something is always protected.
+func RunnerEndpoints(rawURL string) []DBEndpoint {
+	parse := func(raw string) (DBEndpoint, bool) {
+		u, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil || u.Hostname() == "" {
+			return DBEndpoint{}, false
+		}
+		ps := u.Port()
+		if ps == "" {
+			ps = "80"
+			if strings.EqualFold(u.Scheme, "https") {
+				ps = "443"
+			}
+		}
+		port, err := strconv.ParseUint(ps, 10, 16)
+		if err != nil {
+			return DBEndpoint{}, false
+		}
+		return DBEndpoint{Host: u.Hostname(), Port: uint16(port)}, true
+	}
+	out := []DBEndpoint{}
+	if e, ok := parse(rawURL); ok {
+		out = append(out, e)
+	}
+	if e, ok := parse(sandbox.DefaultRunnerURL); ok && !slices.Contains(out, e) {
+		out = append(out, e)
+	}
+	return out
 }
 
 // DatabaseEndpoint returns every (host, port) the application's driver would try for dsn:
@@ -333,6 +372,7 @@ func buildDenylist(ctx context.Context, cp ControlPlane, ri RunInfo) (*denylist,
 	if err != nil {
 		return nil, err
 	}
+	endpoints = append(slices.Clip(endpoints), cp.RunnerEndpoints...)
 	resolve := cp.Resolver
 	if resolve == nil {
 		resolve = systemResolver
@@ -402,7 +442,11 @@ type TargetGuard struct {
 	hasProxy bool   // a proxy URL is configured
 	proxyKey string // canonical host:port of that proxy; "" if unparseable
 	envProxy bool   // the client's transport may consult http.ProxyFromEnvironment
-	dialer   net.Dialer
+	// checkedProxy: the proxy is user-supplied (a custom http tool's own proxy), not ARTEX's recording or
+	// environment proxy. Check applies the denylist and the block rules to it as to a destination, and the dial
+	// goes only to the addresses that check compared (GHSA-269j-vw7c-5qj4).
+	checkedProxy *url.URL
+	dialer       net.Dialer
 }
 
 // NewTargetGuard returns a guard for a client that uses proxyURL ("" = none) and, when
@@ -413,6 +457,20 @@ func NewTargetGuard(proxyURL string, envProxy bool) *TargetGuard {
 	if pu, err := url.Parse(proxyURL); err == nil && proxyURL != "" {
 		g.proxyKey = proxyDialKey(pu)
 	}
+	return g
+}
+
+// NewCheckedProxyTargetGuard returns a guard for a client whose only proxy is proxyURL, a proxy the caller
+// supplied (a custom http tool's own proxy). Unlike NewTargetGuard, the proxy is not trusted: Check refuses it when
+// it is an ARTEX control-plane address, a metadata address or matches a block rule, and DialContext dials it only
+// at the addresses Check compared. An unparseable proxy URL is refused by Check.
+func NewCheckedProxyTargetGuard(proxyURL string) *TargetGuard {
+	g := NewTargetGuard(proxyURL, false)
+	pu, err := url.Parse(proxyURL)
+	if err != nil || pu.Hostname() == "" {
+		pu = &url.URL{} // refused by Check
+	}
+	g.checkedProxy = pu
 	return g
 }
 
@@ -465,7 +523,60 @@ func (g *TargetGuard) Check(ctx context.Context, u *url.URL) (context.Context, e
 	if err := g.checkURL(ctx, st, u, 0); err != nil {
 		return ctx, err
 	}
+	if g.checkedProxy != nil {
+		if err := g.checkProxy(ctx, st); err != nil {
+			return ctx, err
+		}
+	}
 	return ctx, nil
+}
+
+// checkProxy applies the control-plane denylist and the block rules to a user-supplied proxy, resolved locally (it
+// is dialled from here), and pins its key to the addresses it compared. Task allow rules and the task scope name
+// destinations, not the hop to them, and are not applied to the proxy.
+func (g *TargetGuard) checkProxy(ctx context.Context, st *fetchState) error {
+	pu := g.checkedProxy
+	host := db.NormalizeEgressHost(pu.Hostname())
+	var portStr string // proxyKey is "<host>:<port>"; the host may be an IPv6 literal, so split at the last colon
+	if i := strings.LastIndex(g.proxyKey, ":"); i >= 0 {
+		portStr = g.proxyKey[i+1:]
+	}
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if host == "" || g.proxyKey == "" || err != nil || port == 0 {
+		return st.refuse(0, TargetInvalid, "the tool's proxy url cannot be read")
+	}
+	var ips []netip.Addr
+	if lit, perr := netip.ParseAddr(host); perr == nil {
+		ips = []netip.Addr{lit.WithZone("").Unmap()}
+	} else {
+		resolved, rerr := st.resolve(ctx, host)
+		if rerr != nil || len(resolved) == 0 {
+			return st.refuse(0, TargetUnresolved, "the tool's proxy name does not resolve, so it was not used")
+		}
+		for _, ip := range resolved {
+			ips = append(ips, ip.WithZone("").Unmap())
+		}
+	}
+	if st.deny.checkName(host, uint16(port)) {
+		return st.refuse(0, TargetControlPlane, denyReason)
+	}
+	for _, ip := range ips {
+		if st.deny.check(ip, uint16(port)) {
+			return st.refuse(0, TargetControlPlane, denyReason)
+		}
+	}
+	if err := st.loadRules(ctx); err != nil {
+		return st.refuse(0, TargetUnavailable, "policy rules unavailable")
+	}
+	if d := db.EvaluateEgress(st.block, nil, &url.URL{Scheme: pu.Scheme, Host: net.JoinHostPort(host, portStr)}, ips); !d.Allowed {
+		return st.refuse(0, d.Code, d.Reason)
+	}
+	st.mu.Lock()
+	if _, done := st.checked[g.proxyKey]; !done { // the target itself on that key passed the stricter check
+		st.checked[g.proxyKey] = ips
+	}
+	st.mu.Unlock()
+	return nil
 }
 
 func (st *fetchState) refuse(hop int, code, reason string) error {
@@ -756,7 +867,7 @@ func (g *TargetGuard) DialContext(ctx context.Context, network, addr string) (co
 			st.logDirectRetry()
 		}
 		return g.dialPinned(ctx, network, st, ips, uint16(port))
-	case g.proxyKey != "" && key == g.proxyKey:
+	case g.proxyKey != "" && key == g.proxyKey && g.checkedProxy == nil:
 		return g.dialer.DialContext(ctx, network, addr)
 	case envKey != "" && key == envKey:
 		if g.hasProxy {
@@ -882,11 +993,13 @@ func attachWebFetchPolicy(opts *agentcore.Options) error {
 		DialContext:        sandboxScopeDialContext(guard.DialContext),
 		DisableDirectRetry: opts.WebFetchDisableDirectRetry || pol.globalProxy || SandboxRequired(),
 	})
-	var fetch actool.CoreTool = inner
+	// In required mode the sandbox scope (a name check, no DNS) wraps the target policy, so
+	// an out-of-scope name is refused before the target policy resolves it (GHSA-xwfw-pfg9-9rrw).
+	var fetch actool.CoreTool = &policyWebFetch{CoreTool: inner, guard: guard}
 	if SandboxRequired() {
 		fetch = &sandboxScopeWebFetchTool{CoreTool: fetch}
 	}
-	opts.Tools = append(append([]actool.CoreTool(nil), opts.Tools...), guardPanic(&policyWebFetch{CoreTool: fetch, guard: guard}))
+	opts.Tools = append(append([]actool.CoreTool(nil), opts.Tools...), guardPanic(fetch))
 	opts.EnableWebFetch = false
 	return nil
 }

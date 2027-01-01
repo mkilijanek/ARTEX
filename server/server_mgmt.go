@@ -10,7 +10,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -789,6 +788,11 @@ func (s *Server) pgListTools(w http.ResponseWriter, r *http.Request) {
 			tool.Calls = counts[tool.Key]
 		}
 	}
+	for _, tool := range ts {
+		if !tool.System && tool.Kind == "http" {
+			tool.Exec = maskHTTPExec(tool.Exec) // stored credentials are not returned in clear (GHSA-92gq)
+		}
+	}
 	writeJSON(w, 200, map[string]any{"tools": ts})
 }
 
@@ -918,6 +922,11 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	env, err := resolveMCPEnv(m.Env, stored)
 	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	// A kept secret never follows a new transport, URL origin or command (GHSA-7m4q).
+	if err := checkMCPSecretDestination(m.Env, stored, &m); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -1977,6 +1986,9 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Write the key read above back explicitly, so a concurrent edit of the row cannot pair its
+	// key with this endpoint through SaveProfile's keep-on-empty update (GHSA-vcmh).
+	bindStoredLLMKey(&p, previous)
 	// Output cap: negative values are meaningless, clamp to zero (= do not send the
 	// field). The field-name switch only matters for Chat Completions — anthropic and
 	// openai-responses hard-code their field names; storing it would only mislead later readers, so it is cleared for any non-openai format. Unknown values are cleared too, to avoid throwing DB CHECK errors at the user.
@@ -2291,11 +2303,15 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Build HTTP client with optional proxy.
+	// A proxy that cannot be used is refused: listing without it would connect directly.
 	transport := &http.Transport{}
 	if p := strings.TrimSpace(req.Proxy); p != "" {
-		if pu, err := url.Parse(p); err == nil {
-			transport.Proxy = http.ProxyURL(pu)
+		pu, err := agent.ParseProxy(p)
+		if err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()}) // fixed text
+			return
 		}
+		transport.Proxy = http.ProxyURL(pu)
 	}
 	client := &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: agent.RefuseProviderRedirect}
 
@@ -2352,7 +2368,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	if lastErr == "" {
 		lastErr = "no model list received"
 	}
-	writeJSON(w, 200, map[string]any{"ok": false, "error": lastErr})
+	writeJSON(w, 200, map[string]any{"ok": false, "error": s.scrubProxyError(lastErr, req.Proxy)})
 }
 
 // --- prompt template helpers (Go text/template + catalog whitelist) ---

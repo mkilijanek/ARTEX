@@ -72,6 +72,10 @@ One check, `sandbox.Authorize`, decides who may hold execution-capable tools:
    - LAB does not relax RBAC, the network (egress, target) policy or the tool policy (capability profiles, approvals,
      interception).
    - **This is not a supported multi-user deployment.** Rootless isolation is not part of this release.
+   - **LAB does not isolate tools from the server's secrets or privileges.** Tools running in LAB can read the Compose
+     secrets that are present in the environment of PID 1 / `start.sh`, and tools running as root are not contained:
+     LAB is not a protection against tools running as root. This holds for `ARTEX_SANDBOX=off` as well. Passing the
+     secrets as files instead of environment variables is a separate issue after v0.9.0m, not part of this release.
 
 #### Server-native operations are not agent tool execution *(MERGED #674 `d53f63c4`, after #615 `49d8fd5b` and #677 `290310ac`)*
 
@@ -275,6 +279,35 @@ Where a tool cannot enforce the scope in the current mode, it is refused (fail c
 Details: [SANDBOX.md](SANDBOX.md), "What `off` mode refuses to task runs and retests", and
 [mcp-remote-clients.md](mcp-remote-clients.md).
 
+### 11. An `https://` global egress proxy must present a trusted certificate *(#868, CVE-2026-162809 / GHSA-6p7p-3gxm-pc52)*
+
+Up to v0.8.9m the recording proxy did not verify the TLS certificate of an `https://` global egress proxy: the
+"accept any target certificate" setting it needs for targets was applied to the proxy as well. Any server that
+answered on the proxy's address could receive the CONNECT requests and the proxy's `user:password` from the
+`global_proxy` URL. This affected every request leaving the recording proxy (plain HTTP, intercepted HTTPS and
+transparently tunnelled hosts). Turning capture off in the UI was **not** enough, because the recording proxy keeps
+running and keeps using the global proxy while it is listening.
+
+From v0.9.0m the recording proxy reaches an `https://` global proxy through an internal relay. The relay verifies the
+proxy's certificate chain against the system trust store, and its name or IP address against the host in the URL,
+before it sends anything. Only after that does it add the credentials. If verification fails, the request fails: there
+is no unverified retry, no direct connection and no fallback to plain HTTP. The relay listens on an ephemeral loopback
+port and accepts only the recording proxy, which authenticates with a random per-process ticket. The tools' egress
+forwarder already verified the proxy and still does. `http://` and `socks5://` global proxies, and the recording
+proxy's handling of target certificates, are unchanged.
+
+**Before upgrading a deployment whose `global_proxy` is `https://…`:**
+- Check that the proxy presents a certificate valid for the host in the URL. With an IP address in the URL, the
+  certificate needs that IP address. The certificate must chain to a CA in the server's system trust store.
+- If the certificate comes from a private CA, add that CA to the trust store of the server container. For example,
+  mount it and point `SSL_CERT_FILE` (one PEM bundle) or `SSL_CERT_DIR` at it. Do not add an option that skips
+  verification; there is none.
+- Failures are logged as `[traffic] upstream proxy relay: …`, without the proxy's address or credentials. A captured
+  request then fails with 502.
+- If you think an earlier release sent credentials to a server that was not your proxy (for example, the proxy's
+  address can be reached through an untrusted network), **rotate the proxy credentials**. This release does not check
+  existing installations, and their exposure has not been measured.
+
 ## Security changes (no action needed unless noted)
 
 - **Global proxy credentials are never shown or logged** *(#842, GHSA-vh6w-8q8w-qc48)*. `GET /api/traffic` (any
@@ -284,7 +317,16 @@ Details: [SANDBOX.md](SANDBOX.md), "What `off` mode refuses to task runs and ret
   `proxy_has_credentials`; `GET /api/settings` shows it as `scheme://__masked__@host:port`. **Behaviour change:**
   saving the settings page with that value unchanged keeps the stored credentials; to change the proxy's address or
   scheme, type the credentials again (a masked value on another address is refused with `400`). Validation errors
-  no longer quote the submitted URL.
+  no longer quote the submitted URL. A stored value that cannot be read safely (no scheme, or an `@`, path or query
+  where no credentials can be told apart) is shown as `__masked__` alone: saving it back keeps it unchanged, only an
+  empty field clears it, and a new value of that shape is refused. Nothing is migrated; a rollback shows and accepts
+  the stored value as before.
+- **LLM and web-search proxy credentials** *(#842, GHSA-vh6w-8q8w-qc48)*. The same masking applies to the LLM,
+  LLM-profile and web-search proxies. Errors from LLM tests and model listing have the proxy's secrets removed.
+  **Behaviour changes:** model listing with a proxy it cannot use is refused instead of connecting directly; an LLM
+  proxy with an ambiguous `@` is refused; a stored web-search proxy that cannot be read safely (including one with a
+  path or query) disables web search until it is entered again. The report export also removes the web-search and
+  global proxy secrets and proxy tokens given as a user name.
 - **Recording proxy credentials** *(MERGED #662, #670 and #731 together via #813 `2f67ed57`; #656)*. Two separate
   policies apply:
   - *Forwarding:* requests the recording proxy and the egress forwarder pass on lose every RFC 9110 hop-by-hop header

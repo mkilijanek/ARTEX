@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/proxysecret"
 	"github.com/mkilijanek/artex/traffic"
 )
 
@@ -35,4 +36,15 @@ func (s *Server) globalProxyToStore(submitted string) (string, error) {
 // mask on any other address is refused (traffic.UnmaskProxyURL).
 func unmaskProxy(submitted, stored string) (string, error) {
 	return traffic.UnmaskProxyURL(strings.TrimSpace(submitted), strings.TrimSpace(stored))
+}
+
+// scrubProxyError removes from an error text the secrets of every proxy it can derive from: the
+// ones in the request and the stored ones (GHSA-vh6w-8q8w-qc48). Use it on any error that went
+// through a proxy before it is returned or logged.
+func (s *Server) scrubProxyError(msg string, proxies ...string) string {
+	_, _, _, _, search := s.m.WebSearch()
+	s.cfgMu.Lock()
+	current := s.llmCfg.Proxy
+	s.cfgMu.Unlock()
+	return proxysecret.Scrub(msg, append(proxies, s.m.GlobalProxy(), search, current, s.envLLM.Proxy)...)
 }

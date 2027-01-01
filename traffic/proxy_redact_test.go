@@ -18,10 +18,10 @@ func TestProxyRedactionHelpers(t *testing.T) {
 		{"socks5://:p@proxy.example:1080", "socks5://proxy.example:1080", true, "socks5://__masked__@proxy.example:1080"},
 		{"http://u:p@[2001:db8::1]:3128", "http://[2001:db8::1]:3128", true, "http://__masked__@[2001:db8::1]:3128"},
 		{"http://proxy.example:3128", "http://proxy.example:3128", false, "http://proxy.example:3128"},
-		{"http://u:p@proxy.example:%zz", "", false, ""},
-		{"u:p@proxy.example:3128", "", false, ""},
-		{"http://u:p@", "", false, ""},
-		{"http://u:p@[::1", "", false, ""},
+		{"http://u:p@proxy.example:%zz", "", false, "__masked__"},
+		{"u:p@proxy.example:3128", "", false, "__masked__"},
+		{"http://u:p@", "", false, "__masked__"},
+		{"http://u:p@[::1", "", false, "__masked__"},
 	} {
 		without, creds := ProxyWithoutUserinfo(c.raw)
 		if without != c.without || creds != c.creds {
