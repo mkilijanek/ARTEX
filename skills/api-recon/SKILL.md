@@ -160,7 +160,7 @@ Produces `forms.txt`, `links.txt`, `api_inline.txt`. TLS certificates and host n
 Follow [Scripts and gates](#scripts-and-gates) · [Tooling and output constraints](#tooling-and-output-constraints).
 
 ```bash
-python3 recon/harvest_static.py <BASE_URL> <OUTDIR>
+python3 recon/harvest_static.py <BASE_URL> <OUTDIR> [--cafile lab-ca.pem]
 ```
 
 harvest: parse HTML scripts → webpack/Vite manifest → download all lazy chunks → produce `js/`, `api_static.txt`, `routes.txt`, `chunkmap.txt`.
