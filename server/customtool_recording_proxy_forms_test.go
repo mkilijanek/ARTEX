@@ -7,7 +7,7 @@ import (
 
 // Issue 643: with capture off, use_recording_proxy goes through the operator's global proxy, whose
 // configured URL is used as it is: its scheme, host and credentials are kept, never given a second
-// scheme. Only a bare host:port (an older stored value) gets http://.
+// scheme. A value without a scheme is not used at all (the last row).
 func TestHTTPToolRecordingProxyKeepsTheGlobalProxyURL(t *testing.T) {
 	for _, c := range []struct {
 		global, want, scheme, host, user, pass string

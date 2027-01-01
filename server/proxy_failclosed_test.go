@@ -157,32 +157,12 @@ func TestStartupWithABadStoredGlobalProxyFailsClosed(t *testing.T) {
 // stored proxy; a new value, or a restart that reads it, ends the refusal.
 func unreadSettingRoundTrip(t *testing.T, m *Manager, dsn, stored string) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
-	s.archiveWG.Wait()
-	<-s.side.done
-	s.startWG.Wait()
-	if err := seedTestAdmin(m.pg); err != nil {
-		t.Fatal(err)
-	}
-	token, err := signAdminJWT(s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	request := func(method, body string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(method, "/api/settings", strings.NewReader(body))
-		r.Header.Set("Authorization", "Bearer "+token)
-		r.Header.Set("Content-Type", "application/json")
-		w := httptest.NewRecorder()
-		s.Handler().ServeHTTP(w, r)
-		return w
-	}
+	request := settingsRequester(t, m)
 	var shown struct {
 		Proxy string `json:"global_proxy"`
 		Error string `json:"global_proxy_error"`
 	}
-	_ = json.Unmarshal(request("GET", "").Body.Bytes(), &shown)
+	_ = json.Unmarshal(request("GET", "/api/settings", "").Body.Bytes(), &shown)
 	if shown.Proxy != "__masked__" || shown.Error != traffic.ErrUnusableUpstream.Error() {
 		t.Errorf("settings show %q, error %q", shown.Proxy, shown.Error)
 	}
@@ -193,7 +173,7 @@ func unreadSettingRoundTrip(t *testing.T, m *Manager, dsn, stored string) {
 		}
 		return v
 	}
-	if w := request("PUT", `{"global_proxy":"__masked__"}`); w.Code != 200 || row() != stored || m.GlobalProxyError() == "" {
+	if w := request("PUT", "/api/settings", `{"global_proxy":"__masked__"}`); w.Code != 200 || row() != stored || m.GlobalProxyError() == "" {
 		t.Errorf("saving the form back: %d, stored %q", w.Code, row())
 	}
 	// A restart that can read the setting uses it.
@@ -206,7 +186,7 @@ func unreadSettingRoundTrip(t *testing.T, m *Manager, dsn, stored string) {
 		t.Errorf("after a restart: error %q", again.GlobalProxyError())
 	}
 	const fresh = "http://proxy.example:3128"
-	if w := request("PUT", `{"global_proxy":"`+fresh+`"}`); w.Code != 200 || row() != fresh || m.GlobalProxyError() != "" {
+	if w := request("PUT", "/api/settings", `{"global_proxy":"`+fresh+`"}`); w.Code != 200 || row() != fresh || m.GlobalProxyError() != "" {
 		t.Errorf("entering a new value: %d, stored %q", w.Code, row())
 	}
 }
@@ -292,5 +272,106 @@ func TestLLMProfileSaveRefusesAnAmbiguousProxy(t *testing.T) {
 	}
 	if w := request("POST", "/api/llm/profiles", fmt.Sprintf(`{"id":%d,"name":"failclosed","format":"ollama","model":"m","proxy":%q}`, pid, good)); w.Code != 200 || stored() != good {
 		t.Errorf("a good value: %d, stored %q", w.Code, stored())
+	}
+}
+
+// settingsRequester serves m and sends requests as its administrator.
+func settingsRequester(t *testing.T, m *Manager) func(method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	s.archiveWG.Wait()
+	<-s.side.done
+	s.startWG.Wait()
+	if err := seedTestAdmin(m.pg); err != nil {
+		t.Fatal(err)
+	}
+	token, err := signAdminJWT(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func(method, path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		return w
+	}
+}
+
+// A failed read of the web search proxy is not "unset" either: search would go out directly.
+func TestStartupWithAnUnreadableWebSearchProxyFailsClosed(t *testing.T) {
+	tmp := dbtest.TempDatabase(t, dbtest.RequireServer(t), "pfcws")
+	pg, err := db.Open(tmp.DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const stored = "http://synthuser:synthpw@127.0.0.1:9"
+	for k, v := range map[string]string{settingWebSearchProxy: stored, settingWebSearchBackend: "brave-free", settingBraveKey: "synthkey"} {
+		if err := pg.SetSetting(k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := pg.SetBool(settingWebSearchOn, true); err != nil {
+		t.Fatal(err)
+	}
+	pg.Close()
+
+	read := readWebSearchProxySetting
+	t.Cleanup(func() { readWebSearchProxySetting = read })
+	readWebSearchProxySetting = func(*db.DB) (string, bool, error) { return "", false, errors.New("injected read failure") }
+	m, err := NewManager(t.TempDir(), "", tmp.DSN) // the server starts
+	readWebSearchProxySetting = read
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close() })
+	if o := m.WebSearchOpts(); o.Enabled {
+		t.Errorf("web search is enabled with proxy %q", o.Proxy)
+	}
+	row := func() string {
+		v, _, err := m.pg.GetSetting(settingWebSearchProxy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	request := settingsRequester(t, m)
+	var shown struct {
+		Proxy string `json:"web_search_proxy"`
+		Error string `json:"web_search_proxy_error"`
+	}
+	_ = json.Unmarshal(request("GET", "/api/settings", "").Body.Bytes(), &shown)
+	if shown.Proxy != "__masked__" || shown.Error == "" {
+		t.Errorf("settings show %q, error %q", shown.Proxy, shown.Error)
+	}
+	if w := request("PUT", "/api/settings", `{"web_search_proxy":"__masked__"}`); w.Code != 200 || row() != stored || m.WebSearchOpts().Enabled {
+		t.Errorf("saving the form back: %d, stored %q", w.Code, row())
+	}
+	w := request("POST", "/api/settings/web-search/test", `{"web_search_backend":"brave-free","web_search_proxy":"__masked__"}`)
+	if !strings.Contains(w.Body.String(), wsCodeInvalidProxy) {
+		t.Errorf("testing the form as shown: %d %s", w.Code, w.Body.String())
+	}
+	// A restart that can read the setting uses it.
+	again, err := NewManager(t.TempDir(), "", tmp.DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.Close()
+	if o := again.WebSearchOpts(); !o.Enabled || o.Proxy != stored {
+		t.Errorf("after a restart: enabled %v, proxy %q", o.Enabled, o.Proxy)
+	}
+	const fresh = "http://proxy.example:3128"
+	if w := request("PUT", "/api/settings", `{"web_search_proxy":"`+fresh+`"}`); w.Code != 200 || row() != fresh {
+		t.Errorf("entering a new value: %d, stored %q", w.Code, row())
+	}
+	if o := m.WebSearchOpts(); !o.Enabled || o.Proxy != fresh {
+		t.Errorf("a new value: enabled %v, proxy %q", o.Enabled, o.Proxy)
+	}
+	// An explicit clear is the one way to a direct connection.
+	if w := request("PUT", "/api/settings", `{"web_search_proxy":""}`); w.Code != 200 || row() != "" || !m.WebSearchOpts().Enabled {
+		t.Errorf("an explicit clear: %d, stored %q", w.Code, row())
 	}
 }

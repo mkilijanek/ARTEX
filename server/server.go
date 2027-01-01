@@ -3897,7 +3897,7 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) settingsPayload() map[string]any {
-	on, backend, braveKey, tavilyKey, proxy := s.m.WebSearch()
+	on, backend, braveKey, tavilyKey, _ := s.m.WebSearch()
 	pyStored, _, _ := s.m.pg.GetSetting(settingPythonInterp)
 	concOn, concLimit := s.m.ConcurrencyLimit()
 	if concLimit == 0 {
@@ -3912,7 +3912,8 @@ func (s *Server) settingsPayload() map[string]any {
 		"web_search_backend":       backend,
 		"brave_key_set":            strings.TrimSpace(braveKey) != "",
 		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
-		"web_search_proxy":         proxy,                       // dedicated egress proxy (http/https/socks5), empty = direct
+		"web_search_proxy":         s.shownWebSearchProxy(),     // dedicated egress proxy (http/https/socks5), empty = direct
+		"web_search_proxy_error":   s.m.WebSearchProxyError(),   // why searches through it are disabled, or ""
 		"global_proxy":             shownProxy,                  // global egress proxy (http/https/socks5) for server-side target traffic, not sandboxed task commands; empty = direct; credentials masked (GHSA-vh6w)
 		"global_proxy_error":       s.m.GlobalProxyError(),      // why requests through the global proxy are refused, or ""
 		"python_interpreter":       strings.TrimSpace(pyStored), // user/auto-set value (empty = use runtime detection)
@@ -3945,6 +3946,15 @@ func (s *Server) settingsPayload() map[string]any {
 		payload[k] = v
 	}
 	return payload
+}
+
+// shownWebSearchProxy is the web_search_proxy value GET /api/settings returns.
+func (s *Server) shownWebSearchProxy() string {
+	_, _, _, _, proxy := s.m.WebSearch()
+	if proxy == unreadWebSearchProxy {
+		return traffic.MaskProxyUserinfo(proxy) // the placeholder: there is no value to show
+	}
+	return proxy
 }
 
 // notifyPublicBaseURL reads the external address used in push backlinks.
@@ -4220,7 +4230,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		if req.WebSearchBackend != nil {
 			backend = *req.WebSearchBackend
 		}
-		if err := s.m.SetWebSearch(on, backend, req.BraveKey, req.TavilyKey, req.WebSearchProxy); err != nil {
+		// An unusable stored proxy sent back as shown stays as it is: nothing to validate or write.
+		searchProxy := req.WebSearchProxy
+		if searchProxy != nil && s.m.WebSearchProxyError() != "" && strings.TrimSpace(*searchProxy) == s.shownWebSearchProxy() {
+			searchProxy = nil
+		}
+		if err := s.m.SetWebSearch(on, backend, req.BraveKey, req.TavilyKey, searchProxy); err != nil {
 			if errors.Is(err, ErrInvalidWebSearchProxy) {
 				writeErr(w, 400, ErrInvalidWebSearchProxy.Error()) // fixed text: the value may carry credentials
 				return
