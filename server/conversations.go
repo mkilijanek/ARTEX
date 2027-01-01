@@ -520,6 +520,7 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	// Only the first turn executes a historical retest. Follow-up conversation
 	// turns may explain the sealed result; the result tool refuses to overwrite it.
 	finishStatus, finishReason := "failed", "retest failed to start"
+	var retestTaskID int64 // the task of the retested finding, set for a retest turn (#794)
 	if c.AgentKey == db.FindingRetestAgentKey {
 		// Read without the run cancellation so an immediate stop still seals pending.
 		r, err := s.m.pg.FindingRetestForConversation(context.Background(), c.ID)
@@ -547,6 +548,7 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 			return
 		}
 		ctx = agent.WithRulesTaskID(ctx, rulesTask)
+		retestTaskID = rulesTask
 		if r != nil && r.Status == "pending" {
 			defer func() {
 				if ctx.Err() != nil {
@@ -624,6 +626,9 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 		if _, err := pg.AppendConvActivity(c.ID, rec); err != nil {
 			log.Printf("[conv %d] append activity failed: %v", c.ID, err)
 		}
+	}
+	if retestTaskID > 0 {
+		ctx = s.retestSessionCtx(ctx, retestTaskID, c.AgentKey, emit)
 	}
 	// On a manual stop ctx is cancelled; Chat already emits a clean "stopped by the user"
 	// step, so skip the raw-error entry — only surface genuine failures.

@@ -51,7 +51,7 @@ func readArchiveSessionAs(t *testing.T, ctx context.Context, pkg, leak string, e
 	p := &scriptedProvider{uses: []llm.ContentBlock{toolUse("c1", "Bash", map[string]any{"command": "cat " + pkg + " > " + leak})}}
 	opts := agentcore.Options{Provider: p, Tools: []actool.CoreTool{actool.NewBash()}, DisableBackgroundTasks: true,
 		NonStreaming: true, MaxTurns: 3, PermissionMode: permission.ModeBypass, WorkingDir: t.TempDir()}
-	s, closeFn, err := newSession(ctx, opts, SessionInfo{Kind: "worker", ID: "w-673", Emit: emit})
+	s, closeFn, err := newSession(withTestGuard(ctx), opts, SessionInfo{Kind: "worker", ID: "w-673", Emit: emit})
 	if err != nil {
 		return err
 	}
@@ -124,7 +124,7 @@ func TestToolCallIsReauthorizedWhenIsolationDrops(t *testing.T) {
 	p := &scriptedProvider{uses: []llm.ContentBlock{toolUse("c1", "Bash", map[string]any{"command": "cat " + pkg + " > " + leak})}}
 	opts := agentcore.Options{Provider: p, Tools: []actool.CoreTool{actool.NewBash()}, DisableBackgroundTasks: true,
 		NonStreaming: true, MaxTurns: 3, PermissionMode: permission.ModeBypass, WorkingDir: t.TempDir()}
-	s, closeFn, err := newSession(t.Context(), opts, SessionInfo{Kind: "worker", ID: "w-drop"})
+	s, closeFn, err := newSession(withTestGuard(t.Context()), opts, SessionInfo{Kind: "worker", ID: "w-drop"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +221,7 @@ func TestOnlyExecutionCapableSessionsAreRefused(t *testing.T) {
 	} {
 		o, info := base(), SessionInfo{Kind: "worker", ID: name}
 		mut(&o, &info)
-		if _, c, err := newSession(t.Context(), o, info); !errors.Is(err, sandbox.ErrExecutionNotIsolated) {
+		if _, c, err := newSession(withTestGuard(t.Context()), o, info); !errors.Is(err, sandbox.ErrExecutionNotIsolated) {
 			if c != nil {
 				c()
 			}

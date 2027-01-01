@@ -364,7 +364,7 @@ func runSessionWith(t *testing.T, tools []actool.CoreTool, opts agentcore.Option
 	p := &scriptedProvider{uses: uses}
 	opts.Provider, opts.Tools = p, tools
 	opts.NonStreaming, opts.MaxTurns, opts.PermissionMode = true, 3, permission.ModeBypass
-	s, closeFn, err := newSession(adminCtx(t), opts, info)
+	s, closeFn, err := newSession(withTestGuard(adminCtx(t)), opts, info)
 	if err != nil {
 		t.Fatal(err)
 	}
