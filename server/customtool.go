@@ -679,6 +679,13 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 		// safely (GHSA-g4mw-cg56-22h8). The call is marked on its proxy connection, so its
 		// redirect hops are covered too. A call the recorder cannot mark is refused.
 		headers, secrets := recordedCallSecrets(spec.Headers, req.Header, target)
+		// The stored credentials of the task are secrets too, wherever they occur. A task whose
+		// credentials cannot be read is not sent unprotected: the call is refused.
+		stored, serr := s.m.storedTaskSecrets(taskID)
+		if serr != nil {
+			return refuse(codeRecorderUnavailable, "the task's stored credentials could not be read, so the recorder cannot keep them out of the stored traffic", 0)
+		}
+		secrets = append(secrets, stored...)
 		if addr, end, marked := s.m.BeginToolCall(taskID, traffic.ToolCall{Headers: headers, Secrets: secrets}); marked {
 			defer end()
 			pu, perr := url.Parse(addr)
