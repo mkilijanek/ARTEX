@@ -686,14 +686,11 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 			return refuse(codeRecorderUnavailable, "the task's stored credentials could not be read, so the recorder cannot keep them out of the stored traffic", 0)
 		}
 		secrets = append(secrets, stored...)
-		if addr, end, marked := s.m.BeginToolCall(taskID, traffic.ToolCall{Headers: headers, Secrets: secrets}); marked {
-			defer end()
-			pu, perr := url.Parse(addr)
-			if addr == "" || perr != nil || tr == nil {
-				return refuse(codeRecorderUnavailable, "the recording proxy could not protect this call's secrets", 0)
-			}
-			tr.Proxy = http.ProxyURL(pu)
+		end, merr := s.markRecordedCall(taskID, tr, proxyStr, traffic.ToolCall{Headers: headers, Secrets: secrets})
+		if merr != nil {
+			return refuse(codeRecorderUnavailable, merr.Error(), 0)
 		}
+		defer end()
 	}
 	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000), Transport: tr}
 	// net/http copies the ORIGINAL request's headers onto every hop, so the strip runs on
@@ -952,6 +949,28 @@ func (s *Server) httpProxyTransportTask(spec httpExec, taskID int64) (tr *http.T
 var nonSecretHeaders = map[string]bool{
 	"Accept": true, "Accept-Encoding": true, "Accept-Language": true, "Content-Type": true,
 	"Content-Length": true, "Host": true, "User-Agent": true,
+}
+
+// markRecordedCall registers a call that goes through the recording proxy and points its
+// transport at the call's marked address. It returns an error when the transport aims at the
+// recorder (proxyStr) but the call cannot be marked, for instance because capture was switched
+// off after the transport was built: the request is then not sent, never sent unprotected. A call
+// through the operator's global proxy (capture off) records nothing and needs no mark.
+func (s *Server) markRecordedCall(taskID int64, tr *http.Transport, proxyStr string, c traffic.ToolCall) (end func(), err error) {
+	addr, end, marked := s.m.BeginToolCall(taskID, c)
+	if !marked {
+		if s.m.isRecorderProxy(proxyStr) {
+			return nil, errors.New("the recording proxy could not protect this call's secrets")
+		}
+		return func() {}, nil
+	}
+	pu, perr := url.Parse(addr)
+	if addr == "" || perr != nil || tr == nil {
+		end()
+		return nil, errors.New("the recording proxy could not protect this call's secrets")
+	}
+	tr.Proxy = http.ProxyURL(pu)
+	return end, nil
 }
 
 // recordedCallSecrets returns what the recorder must keep out of what it stores for a

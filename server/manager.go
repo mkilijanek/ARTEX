@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -856,6 +857,26 @@ func (m *Manager) BeginToolCall(taskID int64, c traffic.ToolCall) (addr string, 
 		return addr, end, true
 	}
 	return "", func() {}, false
+}
+
+// isRecorderProxy reports whether proxyStr (a proxy URL, with or without a marker) is the
+// address of the traffic recorder.
+func (m *Manager) isRecorderProxy(proxyStr string) bool {
+	if m == nil || m.traffic == nil {
+		return false
+	}
+	norm := func(raw string) string {
+		if !strings.Contains(raw, "://") {
+			raw = "http://" + raw
+		}
+		u, err := url.Parse(raw)
+		if err != nil {
+			return ""
+		}
+		return strings.ToLower(u.Host)
+	}
+	a, b := norm(proxyStr), norm(m.traffic.ProxyAddr())
+	return a != "" && a == b
 }
 
 // trafficReadTask names the tasks an agent read of the traffic store acts for: the
