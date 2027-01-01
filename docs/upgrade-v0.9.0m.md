@@ -323,12 +323,18 @@ proxy's handling of target certificates, are unchanged.
   the stored value as before.
 - **An unusable stored global proxy now refuses instead of going direct** *(#842)*. **Check before upgrading:** the
   saved `global_proxy` must be `http://`, `https://` or `socks5://[user:password@]host[:port]` with no path or query.
-  Otherwise (an older version, a restored backup) the server still starts, logs an error, and refuses every request
+  A bare `host:port` is refused too: `192.0.2.7:3128` must be written `http://192.0.2.7:3128` (or with `https://` or
+  `socks5://`, whichever the proxy speaks); the server does not guess the scheme. The settings API never saved a value
+  without a scheme, so one can only come from a direct database edit or a restore.
+  Otherwise the server still starts, logs an error, and refuses every request
   that depends on the proxy: captured traffic, WebFetch, custom tools and tool egress through the forwarder. Nothing
   is sent directly and the value is never dialled. The settings page shows the error; enter a valid value or clear the
   field. Before this release such a value was ignored with capture on (targets were dialled directly). Saving an LLM
   profile or the LLM settings with a new proxy of that shape is refused; a value already stored is never changed
   by saving the form back, and one without a usable scheme and host blocks saving that profile until it is corrected.
+  The same refusal applies when the setting cannot be **read** at startup (a database error): it is never taken as
+  unset. The form shows `__masked__` with the same error, saving it back writes nothing, and the stored value is used
+  again after a restart that can read it, or replaced when a new value is entered.
 - **Recording proxy credentials** *(MERGED #662, #670 and #731 together via #813 `2f67ed57`; #656)*. Two separate
   policies apply:
   - *Forwarding:* requests the recording proxy and the egress forwarder pass on lose every RFC 9110 hop-by-hop header
