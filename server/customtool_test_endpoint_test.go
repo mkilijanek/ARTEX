@@ -27,6 +27,7 @@ func postToolTest(t *testing.T, urlTemplate string) toolOut {
 		t.Fatal(err)
 	}
 	s := &Server{m: &Manager{pg: &db.DB{}, dir: t.TempDir()}}
+	stubTestToolPolicy(t, &stubPolicy{}) // no intercept rule matches: the destination policy is under test
 	rec := httptest.NewRecorder()
 	s.pgTestCustomTool(rec, httptest.NewRequest(http.MethodPost, "/api/tools/custom/test", bytes.NewReader(body)).WithContext(adminInitiatorCtx()))
 	if rec.Code != http.StatusOK {
@@ -104,6 +105,7 @@ func TestCustomToolTestEndpointHoldsALeaseWhileTheCommandRuns(t *testing.T) {
 		"params": map[string]any{},
 	})
 	s := &Server{m: &Manager{pg: &db.DB{}, dir: t.TempDir()}}
+	stubTestToolPolicy(t, &stubPolicy{}) // no intercept rule matches
 	rec := httptest.NewRecorder()
 	done := make(chan struct{})
 	go func() {

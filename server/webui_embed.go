@@ -26,6 +26,7 @@ func (s *Server) webuiHandler() http.Handler {
 	if err != nil {
 		panic(err)
 	}
+	csp := &webuiCSPCache{fsys: root} // GHSA-p3h6: no origin but the panel's own; see webui_csp.go
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
 		if p == "" {
@@ -36,16 +37,17 @@ func (s *Server) webuiHandler() http.Handler {
 		// 3) <p>.html
 		// 4) SPA fallback → index.html (hand it to client-side routing)
 		for _, cand := range []string{p, p + "/index.html", p + ".html"} {
-			if serveFileIfExists(w, r, root, cand) {
+			if serveFileIfExists(w, r, root, cand, csp) {
 				return
 			}
 		}
+		w.Header().Set("Content-Security-Policy", csp.policy("index.html"))
 		http.ServeFileFS(w, r, root, "index.html")
 	})
 }
 
-// serveFileIfExists serves name from fsys when it exists as a regular file.
-func serveFileIfExists(w http.ResponseWriter, r *http.Request, fsys fs.FS, name string) bool {
+// serveFileIfExists serves name from fsys when it exists as a regular file, with its Content-Security-Policy.
+func serveFileIfExists(w http.ResponseWriter, r *http.Request, fsys fs.FS, name string, csp *webuiCSPCache) bool {
 	f, err := fsys.Open(name)
 	if err != nil {
 		return false
@@ -55,6 +57,7 @@ func serveFileIfExists(w http.ResponseWriter, r *http.Request, fsys fs.FS, name 
 	if statErr != nil || st.IsDir() {
 		return false
 	}
+	w.Header().Set("Content-Security-Policy", csp.policy(name))
 	http.ServeFileFS(w, r, fsys, name)
 	return true
 }

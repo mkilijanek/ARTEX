@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -38,25 +39,23 @@ import (
 // TaskProxyUser is the proxy username of a task attribution marker.
 const TaskProxyUser = "artex-task"
 
-// TaskScope returns the task a call acts for, or 0 when it acts for none.
-type TaskScope func(context.Context) int64
+// TaskScope returns the tasks a call acts for, and whether it is scoped at all.
+// A scoped call with no task reads nothing (fail closed); an unscoped call is
+// the panel or an operator conversation.
+type TaskScope func(context.Context) (tasks []int64, scoped bool)
 
 type taskScopeKey struct{}
 
-// WithTaskScope marks ctx as acting for taskID in traffic reads, for runs that
-// act for a task without being one of its runs (a reporter triggered by one of
-// the task's findings).
-func WithTaskScope(ctx context.Context, taskID int64) context.Context {
-	if taskID <= 0 {
-		return ctx
-	}
-	return context.WithValue(ctx, taskScopeKey{}, taskID)
+// WithTaskScope marks ctx as acting for tasks in traffic reads (none: scoped to
+// nothing). For callers without a server-side scope, such as tests.
+func WithTaskScope(ctx context.Context, tasks ...int64) context.Context {
+	return context.WithValue(ctx, taskScopeKey{}, append([]int64{}, tasks...))
 }
 
-// TaskScopeFrom returns the task set by WithTaskScope, or 0.
-func TaskScopeFrom(ctx context.Context) int64 {
-	id, _ := ctx.Value(taskScopeKey{}).(int64)
-	return id
+// TaskScopeFrom returns the tasks set by WithTaskScope and whether it was set.
+func TaskScopeFrom(ctx context.Context) ([]int64, bool) {
+	ids, ok := ctx.Value(taskScopeKey{}).([]int64)
+	return ids, ok
 }
 
 var (
@@ -64,7 +63,7 @@ var (
 	errTrafficNoTask    = errors.New("traffic tools require a task context; no task is attached to this call")
 )
 
-// SetReadScope installs the function that names the task an agent call acts
+// SetReadScope installs the function that names the tasks an agent call acts
 // for. Until it is set every agent tool call is refused.
 func (t *Traffic) SetReadScope(scope TaskScope) {
 	if scope == nil {
@@ -74,28 +73,46 @@ func (t *Traffic) SetReadScope(scope TaskScope) {
 	t.readScope.Store(&scope)
 }
 
-// readTask returns the task ctx acts for, or 0.
-func (t *Traffic) readTask(ctx context.Context) int64 {
+// readTasks returns the positive task ids ctx acts for and whether it is scoped.
+// Without a read scope installed nothing is scoped: the agent tools refuse
+// every call (toolTasks) and evidence reads are the panel's.
+func (t *Traffic) readTasks(ctx context.Context) ([]int64, bool) {
 	p := t.readScope.Load()
 	if p == nil || *p == nil {
-		return 0
+		return nil, false
 	}
-	if id := (*p)(ctx); id > 0 {
-		return id
+	ids, scoped := (*p)(ctx)
+	if !scoped {
+		return nil, false
 	}
-	return 0
+	var out []int64
+	for _, id := range ids {
+		if id > 0 && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out, true
 }
 
-// toolTask is readTask for an agent tool call, which must act for a task.
-func (t *Traffic) toolTask(ctx context.Context) (int64, error) {
-	if id := t.readTask(ctx); id > 0 {
-		return id, nil
+// toolTasks is readTasks for an agent tool call, which must act for a task.
+func (t *Traffic) toolTasks(ctx context.Context) ([]int64, error) {
+	if ids, scoped := t.readTasks(ctx); scoped && len(ids) > 0 {
+		return ids, nil
 	}
-	return 0, errTrafficNoTask
+	return nil, errTrafficNoTask
 }
 
-// exchangeInTask reports whether exchange id was recorded for taskID.
-func (t *Traffic) exchangeInTask(id string, taskID int64) error {
+// taskIn is the SQL condition "<col> is one of tasks" and its arguments.
+func taskIn(col string, tasks []int64) (string, []any) {
+	args := make([]any, len(tasks))
+	for i, id := range tasks {
+		args[i] = id
+	}
+	return col + ` IN (` + strings.TrimSuffix(strings.Repeat("?,", len(tasks)), ",") + `)`, args
+}
+
+// exchangeInTask reports whether exchange id was recorded for one of tasks.
+func (t *Traffic) exchangeInTask(id string, tasks []int64) error {
 	var owner int64
 	err := t.db.QueryRow(`SELECT task_id FROM exchanges WHERE id=?`, id).Scan(&owner)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -104,16 +121,20 @@ func (t *Traffic) exchangeInTask(id string, taskID int64) error {
 	if err != nil {
 		return err
 	}
-	if taskID <= 0 || owner != taskID {
+	if owner <= 0 || !slices.Contains(tasks, owner) {
 		return errTrafficNotInTask
 	}
 	return nil
 }
 
-// blobInTask reports whether a blob is a body of an exchange of taskID.
-func (t *Traffic) blobInTask(hash string, taskID int64) error {
+// blobInTask reports whether a blob is a body of an exchange of one of tasks.
+func (t *Traffic) blobInTask(hash string, tasks []int64) error {
+	if len(tasks) == 0 {
+		return errTrafficNotInTask
+	}
+	cond, args := taskIn("e.task_id", tasks)
 	var one int
-	err := t.db.QueryRow(`SELECT 1 FROM blob_refs r JOIN exchanges e ON e.id=r.exchange_id WHERE r.hash=? AND e.task_id=? AND e.task_id>0 LIMIT 1`, hash, taskID).Scan(&one)
+	err := t.db.QueryRow(`SELECT 1 FROM blob_refs r JOIN exchanges e ON e.id=r.exchange_id WHERE r.hash=? AND e.task_id>0 AND `+cond+` LIMIT 1`, append([]any{hash}, args...)...).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return errTrafficNotInTask
 	}
@@ -138,6 +159,31 @@ func (t *Traffic) TaskProxyAddr(taskID int64) string {
 	return u.String()
 }
 
+// callProxyAddr is ProxyAddr carrying the marker of one custom-tool call of taskID
+// (0 = no task): "<task id>.<mac>.<call>", the mac covering both. The recorder
+// protects the exchanges of that connection (redact.go). "" when the store has no key.
+func (t *Traffic) callProxyAddr(taskID int64, call string) string {
+	if len(t.taskKey) == 0 {
+		return ""
+	}
+	u, err := url.Parse(t.ProxyAddr())
+	if err != nil {
+		return ""
+	}
+	if taskID < 0 {
+		taskID = 0
+	}
+	id := strconv.FormatInt(taskID, 10)
+	u.User = url.UserPassword(TaskProxyUser, id+"."+t.callMAC(id, call)+"."+call)
+	return u.String()
+}
+
+func (t *Traffic) callMAC(id, call string) string {
+	m := hmac.New(sha256.New, t.taskKey)
+	m.Write([]byte("artex-traffic-call:" + id + ":" + call))
+	return hex.EncodeToString(m.Sum(nil)[:16])
+}
+
 // RedactProxyAddr drops the userinfo of a proxy URL for display.
 func RedactProxyAddr(addr string) string {
 	u, err := url.Parse(addr)
@@ -154,36 +200,57 @@ func (t *Traffic) taskMAC(id string) string {
 	return hex.EncodeToString(m.Sum(nil)[:16])
 }
 
+// mark is what an attribution marker names: the task (0 = none) and the custom-tool
+// call (redact.go; "" = none) of the connection.
+type mark struct {
+	task int64
+	call string
+}
+
 // markerTask returns the task named by a valid attribution marker in a
 // Proxy-Authorization value, or 0.
 func (t *Traffic) markerTask(proxyAuthorization string) int64 {
+	return t.parseMark(proxyAuthorization).task
+}
+
+// parseMark returns what a valid attribution marker in a Proxy-Authorization
+// value names, or the zero mark.
+func (t *Traffic) parseMark(proxyAuthorization string) mark {
 	if len(t.taskKey) == 0 {
-		return 0
+		return mark{}
 	}
 	scheme, cred, ok := strings.Cut(strings.TrimSpace(proxyAuthorization), " ")
 	if !ok || !strings.EqualFold(scheme, "Basic") {
-		return 0
+		return mark{}
 	}
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(cred))
 	if err != nil {
-		return 0
+		return mark{}
 	}
 	user, pass, ok := strings.Cut(string(raw), ":")
 	if !ok || user != TaskProxyUser {
-		return 0
+		return mark{}
 	}
-	id, mac, ok := strings.Cut(pass, ".")
-	if !ok {
-		return 0
+	parts := strings.Split(pass, ".")
+	if len(parts) != 2 && len(parts) != 3 {
+		return mark{}
 	}
+	id, mac := parts[0], parts[1]
 	n, err := strconv.ParseInt(id, 10, 64)
-	if err != nil || n <= 0 || strconv.FormatInt(n, 10) != id {
-		return 0
+	if err != nil || n < 0 || strconv.FormatInt(n, 10) != id {
+		return mark{}
 	}
-	if subtle.ConstantTimeCompare([]byte(mac), []byte(t.taskMAC(id))) != 1 {
-		return 0
+	if len(parts) == 2 {
+		if n == 0 || subtle.ConstantTimeCompare([]byte(mac), []byte(t.taskMAC(id))) != 1 {
+			return mark{}
+		}
+		return mark{task: n}
 	}
-	return n
+	call := parts[2]
+	if !validCallID(call) || subtle.ConstantTimeCompare([]byte(mac), []byte(t.callMAC(id, call))) != 1 {
+		return mark{}
+	}
+	return mark{task: n, call: call}
 }
 
 // flowTask returns the task an observed request is recorded for. A CONNECT
@@ -191,15 +258,15 @@ func (t *Traffic) markerTask(proxyAuthorization string) int64 {
 // it); a request inside an intercepted tunnel inherits the connection's task
 // and a Proxy-Authorization header inside the tunnel is ignored (it was sent to
 // the target, not to the proxy); a plain-HTTP proxy request names its own.
-func (t *Traffic) flowTask(f *mproxy.Flow) int64 {
-	marker := t.markerTask(f.Request.Header.Get("Proxy-Authorization"))
+func (t *Traffic) flowTask(f *mproxy.Flow) mark {
+	marker := t.parseMark(f.Request.Header.Get("Proxy-Authorization"))
 	var conn *mproxy.ClientConn
 	if f.ConnContext != nil {
 		conn = f.ConnContext.ClientConn
 	}
 	if f.Request.Method == "CONNECT" {
 		if conn != nil {
-			if marker > 0 {
+			if marker != (mark{}) {
 				t.connTask.Store(conn.Id, marker)
 			} else {
 				t.connTask.Delete(conn.Id)
@@ -209,9 +276,9 @@ func (t *Traffic) flowTask(f *mproxy.Flow) int64 {
 	}
 	if conn != nil && conn.Tls {
 		if v, ok := t.connTask.Load(conn.Id); ok {
-			return v.(int64)
+			return v.(mark)
 		}
-		return 0
+		return mark{}
 	}
 	return marker
 }

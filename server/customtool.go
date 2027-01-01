@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ import (
 	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/sandbox"
+	"github.com/mkilijanek/artex/traffic"
 	"github.com/mkilijanek/artex/useragent"
 )
 
@@ -76,6 +78,10 @@ func (s *Server) pgCreateCustomTool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "this key already exists (built-in or custom tool)")
 		return
 	}
+	if req.Kind == "http" && hasMaskedHTTPSecret(req.Exec) {
+		writeErr(w, 400, errMaskedSecret.Error()) // a new tool has no stored credential to restore
+		return
+	}
 	if err := pg.CreateCustomTool(&db.Tool{
 		Key: req.Key, Description: req.Description, Schema: req.Schema, Agents: req.Agents,
 		Enabled: req.Enabled, Kind: req.Kind, Exec: req.Exec, Deferred: req.Deferred,
@@ -114,6 +120,16 @@ func (s *Server) pgUpdateCustomTool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "http tools must provide a parameter JSON Schema (cannot be left empty)")
 		return
 	}
+	if req.Kind == "http" {
+		var stored json.RawMessage
+		if existing.Kind == "http" {
+			stored = existing.Exec
+		}
+		if req.Exec, err = restoreMaskedHTTPExec(req.Exec, stored); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
 	if err := pg.UpdateCustomTool(&db.Tool{
 		Key: key, Description: req.Description, Schema: req.Schema, Agents: req.Agents,
 		Enabled: req.Enabled, Kind: req.Kind, Exec: req.Exec, Deferred: req.Deferred,
@@ -145,6 +161,9 @@ type testToolReq struct {
 	Kind   string          `json:"kind"` // command | script | http
 	Exec   json.RawMessage `json:"exec"`
 	Params map[string]any  `json:"params"`
+	// Key names the saved tool being edited, if any: a masked credential in Exec is restored from it
+	// (restoreMaskedHTTPExec), under the same destination rule as a save.
+	Key string `json:"key"`
 }
 
 // pgTestCustomTool executes an exec spec once and returns its raw output + error
@@ -170,8 +189,30 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 	if params == nil {
 		params = map[string]any{}
 	}
+	if req.Kind == "http" && hasMaskedHTTPSecret(req.Exec) {
+		var stored json.RawMessage
+		if key := strings.TrimSpace(req.Key); key != "" {
+			if t, _ := pg.GetTool(key); t != nil && !t.System && t.Kind == "http" {
+				stored = t.Exec
+			}
+		}
+		var err error
+		if req.Exec, err = restoreMaskedHTTPExec(req.Exec, stored); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
+	// The intercept rules an agent's call goes through apply here too, before anything starts and before a
+	// lease is held (an approval may wait). GHSA-vcw6 / GHSA-m27c.
+	if refusal, err := s.gateTestTool(ctx, req.Kind, req.Exec, params); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, err.Error())
+		return
+	} else if refusal != "" {
+		writeJSON(w, 200, map[string]any{"output": refusal, "is_error": true})
+		return
+	}
 	// A command or script run starts a tool process outside any session: hold a lease so the idle
 	// sweep cannot end it mid-run.
 	lease, err := sandbox.Current().Leases().Acquire(ctx)
@@ -285,6 +326,7 @@ func (s *Server) customTools() ([]actool.CoreTool, error) {
 // {args:string} (thin-wrapper tool), so command/http templates can use {args}.
 func (s *Server) buildCustomTool(t *db.Tool) actool.CoreTool {
 	schema := ensureSchema(t.Schema)
+	declared, _ := schema["properties"].(map[string]any)
 	key, kind, execRaw := t.Key, t.Kind, t.Exec
 	run := func(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 		var params map[string]any
@@ -293,6 +335,13 @@ func (s *Server) buildCustomTool(t *db.Tool) actool.CoreTool {
 		}
 		if params == nil {
 			params = map[string]any{}
+		}
+		// Only the parameters the tool's schema declares reach the template: an extra key named like a
+		// placeholder of the template would otherwise be substituted (GHSA-fcx3). Refused, not dropped.
+		for k := range params {
+			if _, ok := declared[k]; !ok {
+				return actool.Errorf("the call carries a parameter the tool's schema does not declare; nothing was run"), nil
+			}
 		}
 		switch kind {
 		case "command":
@@ -560,11 +609,19 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 		return refuse(codeOriginMismatch, "the rendered url leaves the origin fixed by the tool's url template", 0)
 	}
 
-	tr, proxyStr := s.httpProxyTransportTask(spec, agent.ScopeTaskID(ctx))
+	tr, proxyStr, recording := s.httpProxyTransportTask(spec, agent.ScopeTaskID(ctx))
 	var guard *agent.TargetGuard
-	if tr != nil {
+	switch {
+	case tr == nil && strings.TrimSpace(spec.Proxy) != "" && !recording:
+		// An unreadable proxy is refused, never replaced by a direct request.
+		return refuse(agent.TargetInvalid, "the tool's proxy url cannot be read", 0)
+	case tr != nil && !recording:
+		// The tool's own proxy is a destination like any other: the control-plane denylist and the
+		// block rules apply to it, and it is dialled only at the checked addresses (GHSA-269j).
+		guard = agent.NewCheckedProxyTargetGuard(proxyStr)
+	case tr != nil:
 		guard = agent.NewTargetGuard(proxyStr, false)
-	} else {
+	default:
 		tr = &http.Transport{Proxy: http.ProxyFromEnvironment}
 		guard = agent.NewTargetGuard("", true)
 	}
@@ -586,17 +643,23 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 		}
 		tr.DialContext = agent.SandboxScopeDialContext("http tool", sbPolicy, tr.DialContext)
 	}
-	// Direct dials are pinned to the checked IPs per request. Through any proxy only the
-	// proxy address is dialled: the proxy resolves the name itself, so DNS rebinding and
-	// IP-based allow rules are NOT enforced on the proxy leg (residual).
+	// Direct dials are pinned to the checked IPs per request. Through a proxy only the
+	// proxy address is dialled. The tool's own proxy is resolved, checked and pinned like a
+	// destination (NewCheckedProxyTargetGuard, GHSA-269j / GHSA-9v26); the recording and
+	// environment proxies are ARTEX's own. The proxy resolves the TARGET name itself, so on
+	// the leg behind any proxy the target's IP pin and IP-only allow rules are name-only
+	// (residual, see #889).
 	tr.DisableKeepAlives = true
 
 	reqCtx, err := guard.Check(runCtx, target)
 	if err != nil {
 		return refusalResult(err, refuse)
 	}
-	if templated && len(spec.Headers) > 0 && !guard.TaskAllowMatches(reqCtx, target) {
-		return refuse(codeTemplatedOrigin, "a url template with a placeholder in its host may carry operator headers only to hosts matched by a task allow rule", 0)
+	// Stored credentials go only to a fixed origin or to a host a task allow rule matches: headers, a stored body,
+	// a secret-named query parameter with a literal value, and url userinfo, which net/http sends as Basic auth
+	// (GHSA-8wjf, GHSA-92gq).
+	if templated && (httpToolCarriesSecrets(spec) || target.User != nil) && !guard.TaskAllowMatches(reqCtx, target) {
+		return refuse(codeTemplatedOrigin, "a url template with a placeholder in its host may carry operator headers, a stored body or url credentials only to hosts matched by a task allow rule", 0)
 	}
 	req, err := http.NewRequestWithContext(reqCtx, method, target.String(), bodyReader)
 	if err != nil {
@@ -609,10 +672,21 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	for k, v := range spec.Headers {
 		req.Header.Set(k, renderTemplate(v, params, identity))
 	}
-	if spec.UseRecordingProxy && proxyStr != "" {
-		// The tool's configured headers are operator secrets, not evidence: the
-		// recorder stores a marker in their place (GHSA-g4mw-cg56-22h8).
-		defer s.m.Traffic().ProtectRequestHeaders(recordedSecretHeaders(spec.Headers, req.Header))()
+	if spec.UseRecordingProxy && recording {
+		// The tool's configured headers, its URL userinfo and credential-named query values
+		// and body fields are operator secrets, not evidence: the recorder removes them from
+		// what it stores and indexes, and keeps only metadata of a body it cannot redact
+		// safely (GHSA-g4mw-cg56-22h8). The call is marked on its proxy connection, so its
+		// redirect hops are covered too. A call the recorder cannot mark is refused.
+		headers, secrets := recordedCallSecrets(spec.Headers, req.Header, target)
+		if addr, end, marked := s.m.BeginToolCall(taskID, traffic.ToolCall{Headers: headers, Secrets: secrets}); marked {
+			defer end()
+			pu, perr := url.Parse(addr)
+			if addr == "" || perr != nil || tr == nil {
+				return refuse(codeRecorderUnavailable, "the recording proxy could not protect this call's secrets", 0)
+			}
+			tr.Proxy = http.ProxyURL(pu)
+		}
 	}
 	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000), Transport: tr}
 	// net/http copies the ORIGINAL request's headers onto every hop, so the strip runs on
@@ -662,6 +736,9 @@ const (
 	codeOriginMismatch  = "ORIGIN_MISMATCH"
 	codeTemplatedOrigin = "TEMPLATED_ORIGIN_NOT_ALLOWED"
 	codeRedirectBody    = "REDIRECT_BODY_REFUSED"
+	// codeRecorderUnavailable: the recorder could not mark the call, so its secrets could not be
+	// kept out of the stored traffic; the request is not sent (fail closed).
+	codeRecorderUnavailable = "RECORDER_UNAVAILABLE"
 )
 
 // customHTTPRefusal is a refusal made by the tool itself during a redirect.
@@ -822,19 +899,21 @@ func templateOrigin(tmpl string) (pin *url.URL, templated bool) {
 
 // httpProxyTransport builds a Transport for the http tool's proxy config, or nil
 // (direct), plus the proxy URL it uses. use_recording_proxy routes through the
-// recording proxy + trusts its CA.
-func (s *Server) httpProxyTransport(spec httpExec) (*http.Transport, string) {
+// recording proxy + trusts its CA. recording reports that the proxy is ARTEX's recording or global proxy, read
+// once here, and not the tool's own proxy (which the caller must check, GHSA-269j).
+func (s *Server) httpProxyTransport(spec httpExec) (*http.Transport, string, bool) {
 	return s.httpProxyTransportTask(spec, 0)
 }
 
 // httpProxyTransportTask is httpProxyTransport for a call acting for taskID:
 // the recording proxy is reached with the task's attribution marker, so the
 // exchange is visible to that task's agents only (Manager.TaskProxyAddr).
-func (s *Server) httpProxyTransportTask(spec httpExec, taskID int64) (*http.Transport, string) {
-	proxyStr := strings.TrimSpace(spec.Proxy)
+func (s *Server) httpProxyTransportTask(spec httpExec, taskID int64) (tr *http.Transport, proxyStr string, recording bool) {
+	proxyStr = strings.TrimSpace(spec.Proxy)
 	var caFile string
 	if spec.UseRecordingProxy {
 		if addr := s.m.TaskProxyAddr(taskID); addr != "" {
+			recording = true
 			// Both the recording proxy's address and the global proxy are full URLs already.
 			proxyStr = addr
 			if !strings.Contains(addr, "://") {
@@ -844,13 +923,13 @@ func (s *Server) httpProxyTransportTask(spec httpExec, taskID int64) (*http.Tran
 		}
 	}
 	if proxyStr == "" {
-		return nil, ""
+		return nil, "", recording
 	}
 	pu, err := url.Parse(proxyStr)
 	if err != nil {
-		return nil, ""
+		return nil, "", recording
 	}
-	tr := &http.Transport{Proxy: http.ProxyURL(pu)}
+	tr = &http.Transport{Proxy: http.ProxyURL(pu)}
 	if caFile != "" {
 		if pem, err := os.ReadFile(caFile); err == nil {
 			if pool := recordingProxyRoots(pem); pool != nil {
@@ -858,7 +937,7 @@ func (s *Server) httpProxyTransportTask(spec httpExec, taskID int64) (*http.Tran
 			}
 		}
 	}
-	return tr, proxyStr
+	return tr, proxyStr, recording
 }
 
 // nonSecretHeaders are configured headers that describe the request rather
@@ -866,6 +945,31 @@ func (s *Server) httpProxyTransportTask(spec httpExec, taskID int64) (*http.Tran
 var nonSecretHeaders = map[string]bool{
 	"Accept": true, "Accept-Encoding": true, "Accept-Language": true, "Content-Type": true,
 	"Content-Length": true, "Host": true, "User-Agent": true,
+}
+
+// recordedCallSecrets returns what the recorder must keep out of what it stores for a
+// call: the protected header values, including the Authorization header net/http derives
+// from URL userinfo, and every secret value the request carries (configured header values
+// and the token after a scheme word, the userinfo password).
+func recordedCallSecrets(configured map[string]string, sent http.Header, target *url.URL) (headers map[string]string, secrets []string) {
+	headers = recordedSecretHeaders(configured, sent)
+	for _, v := range headers {
+		secrets = append(secrets, v)
+		if _, tok, ok := strings.Cut(v, " "); ok {
+			secrets = append(secrets, strings.TrimSpace(tok))
+		}
+	}
+	if target != nil && target.User != nil {
+		user := target.User.Username()
+		pass, _ := target.User.Password()
+		if pass != "" {
+			secrets = append(secrets, pass) // the name is not a secret; the userinfo is dropped from the stored URL anyway
+		}
+		if sent.Get("Authorization") == "" {
+			headers["Authorization"] = "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
+		}
+	}
+	return headers, secrets
 }
 
 // recordedSecretHeaders returns the values, as sent, of the tool's configured
@@ -912,12 +1016,27 @@ func identity(s string) string { return s }
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 // renderTemplate replaces {name} placeholders with each param's rendered value.
+// The template is scanned once, left to right: a {name} token whose name is a parameter is replaced, and the
+// inserted value is never scanned again. Replacing one name at a time over the whole string (in map order) let a
+// value that holds another {placeholder} be expanded inside an already quoted value and break the quoting
+// (GHSA-fcx3-hv8m-jq46). A token whose name is not a parameter stays as written.
 func renderTemplate(tmpl string, params map[string]any, quote func(string) string) string {
-	out := tmpl
-	for k, v := range params {
-		out = strings.ReplaceAll(out, "{"+k+"}", quote(valToStr(v)))
+	var b strings.Builder
+	b.Grow(len(tmpl))
+	for i := 0; i < len(tmpl); {
+		if tmpl[i] == '{' {
+			if j := strings.IndexAny(tmpl[i+1:], "{}"); j >= 0 && tmpl[i+1+j] == '}' {
+				if v, ok := params[tmpl[i+1:i+1+j]]; ok {
+					b.WriteString(quote(valToStr(v)))
+					i += j + 2
+					continue
+				}
+			}
+		}
+		b.WriteByte(tmpl[i])
+		i++
 	}
-	return out
+	return b.String()
 }
 
 // valToStr renders a param value: scalars as-is, arrays/objects as compact JSON.

@@ -278,10 +278,12 @@ type Manager struct {
 	braveKey         string
 	tavilyKey        string
 	webSearchProxy   string
-	// globalProxy is the egress proxy all target traffic routes through
+	// globalProxy is the egress proxy for the target traffic the server sends itself
 	// (http/https/socks5, optional user:pass). Empty = direct. When traffic
 	// capture is on it becomes the MITM's upstream; when capture is off it is
-	// injected into WebFetch directly; tools reach it through the forwarder. See ProxyAddr.
+	// injected into WebFetch directly; local tools reach it through the forwarder. See ProxyAddr.
+	// Commands in sandbox task workers (ARTEX_SANDBOX=required) never use it: they leave through
+	// the task's egress proxy, which connects directly (GHSA-69mv-fq27-cmv9, docs/SANDBOX.md).
 	globalProxy string
 	// egress is the credential-free forwarder tools use while capture is off and a global proxy is
 	// set; egressAddr is the host:port tools are pointed at (the forwarder's address, or the default
@@ -299,8 +301,8 @@ const (
 	settingBraveKey            = "brave_search_api_key"
 	settingTavilyKey           = "tavily_search_api_key"
 	settingWebSearchProxy      = "web_search_proxy"
-	// settingGlobalProxy is the global egress proxy for all target traffic
-	// (http/https/socks5). Empty = direct. Distinct from web_search_proxy (which
+	// settingGlobalProxy is the global egress proxy for server-side target traffic
+	// (http/https/socks5; not sandboxed task commands). Empty = direct. Distinct from web_search_proxy (which
 	// only routes the search backend) and the per-profile LLM proxy.
 	settingGlobalProxy = "global_proxy"
 	settingWorkers     = "workers"
@@ -431,18 +433,14 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 		if err != nil {
 			log.Printf("[traffic] disabled: %v", err)
 		} else {
-			err = tr.RecoverHostDeleteStages(func(_ int64, taskID int64) (bool, error) {
-				if taskID <= 0 {
-					return false, errors.New("archived traffic staging log is missing the task ID")
-				}
-				task, taskErr := pg.GetTask(taskID)
-				if taskErr != nil {
-					return false, taskErr
-				}
-				// Archived/permanently deleted tasks are hidden from GetTask. A
-				// restored task is visible and needs the staged traffic put back.
-				return task == nil, nil
+			err = tr.RecoverHostDeleteStages(func(archiveID, taskID int64) (bool, error) {
+				return trafficArchiveCommitted(pg, archiveID, taskID)
 			})
+			if traffic.OnlyRejectedStages(err) {
+				// Refused journals are left in place with their files; nothing was replayed from them.
+				log.Printf("[traffic] start-up recovery refused delete-staging journals: %v", err)
+				err = nil
+			}
 			if err != nil {
 				_ = tr.Close()
 				_ = pg.Close()
@@ -624,7 +622,17 @@ func (m *Manager) WebSearchOpts() agent.WebSearchOpts {
 	}
 	o := agent.WebSearchOpts{Enabled: on, Backend: backend, BraveKey: braveKey, TavilyKey: tavilyKey, Proxy: proxy}
 	if backend == deepSeekWebSearchBackend {
-		o.DeepSeekBaseURL, o.DeepSeekAPIKey, o.DeepSeekModel = m.deepSeekSearchCreds()
+		// The profile key travels only on the profile's own route (GHSA-rp7j), never the web-search proxy.
+		var ok bool
+		o.DeepSeekBaseURL, o.DeepSeekAPIKey, o.DeepSeekModel, o.Proxy, ok = m.deepSeekProfileRoute()
+		if on && !ok {
+			log.Printf("[websearch] disabled: the active LLM profile's proxy is not a valid proxy URL")
+			o.Enabled = false
+		}
+	} else if on && strings.TrimSpace(proxy) != "" && !validWebSearchProxy(strings.TrimSpace(proxy)) {
+		// A stored value that does not parse (saved by an earlier version, or restored) must not silently go direct.
+		log.Printf("[websearch] disabled: the saved web search proxy is not a valid proxy URL")
+		o.Enabled = false
 	}
 	return o
 }
@@ -636,12 +644,12 @@ func (m *Manager) WebSearchOpts() agent.WebSearchOpts {
 // states the requirement and the user decides. A profile that can't serve it
 // simply fails at search time (or at the settings page's Test button), which is
 // the same feedback every other backend gives for a bad key.
-func (m *Manager) deepSeekSearchCreds() (baseURL, apiKey, model string) {
+func (m *Manager) deepSeekSearchCreds() (baseURL, apiKey, model, proxy string) {
 	p, err := m.pg.ActiveProfile()
 	if err != nil || p == nil {
-		return "", "", ""
+		return "", "", "", ""
 	}
-	return p.BaseURL, p.APIKey, p.Model
+	return p.BaseURL, p.APIKey, p.Model, p.Proxy
 }
 
 // SetWebSearch persists and applies the web-search settings. braveKey, tavilyKey, and
@@ -649,6 +657,12 @@ func (m *Manager) deepSeekSearchCreds() (baseURL, apiKey, model string) {
 // key/proxy; pass a pointer to "" to clear). Callers must rebuild agents (applyLLM)
 // afterwards so the settings take effect.
 func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, proxy *string) error {
+	// Validate before anything is stored (GHSA-rp7j): an unparseable proxy is refused, not saved.
+	if proxy != nil {
+		if p := strings.TrimSpace(*proxy); p != "" && !validWebSearchProxy(p) {
+			return ErrInvalidWebSearchProxy
+		}
+	}
 	backend = strings.TrimSpace(backend)
 	if backend == "" {
 		backend = defaultWebSearchBackend
@@ -830,14 +844,27 @@ func (m *Manager) TaskProxyAddr(taskID int64) string {
 	return m.ProxyAddr()
 }
 
-// trafficReadTask is the task an agent read of the traffic store acts for: the
-// run's own task (or the task a retest acts for), else the task of the finding
-// that triggered a reporter run. 0 = none, which the agent tools refuse.
-func trafficReadTask(ctx context.Context) int64 {
-	if id := agent.ScopeTaskID(ctx); id > 0 {
-		return id
+// BeginToolCall registers a custom-tool call of taskID with the traffic recorder, which
+// then removes the call's secrets from what it stores and indexes (traffic.BeginToolCall).
+// marked is false when capture is off: nothing is recorded, so there is nothing to
+// protect. With marked true, addr is the proxy address the call must use; it is "" when
+// the recorder could not mark the call, which the caller must treat as a refusal.
+// addr holds a credential of this process and must not be logged or shown to a model.
+func (m *Manager) BeginToolCall(taskID int64, c traffic.ToolCall) (addr string, end func(), marked bool) {
+	if m.traffic != nil && m.TrafficEnabled() {
+		addr, end = m.traffic.BeginToolCall(taskID, c)
+		return addr, end, true
 	}
-	return traffic.TaskScopeFrom(ctx)
+	return "", func() {}, false
+}
+
+// trafficReadTask names the tasks an agent read of the traffic store acts for: the
+// caller task scope of the run (delegateCallerTasks: its own task, a retest's, or
+// the tasks recorded for a trigger-created conversation, on every turn of it).
+// A scoped run with no task reads nothing; an unscoped one (operator
+// conversation) is refused by the agent tools and reads evidence like the panel.
+func trafficReadTask(ctx context.Context) ([]int64, bool) {
+	return delegateCallerTasks(ctx)
 }
 
 // ToolProxyAddr returns the proxy address tool processes get, as ProxyAddr but never the operator's

@@ -50,7 +50,7 @@ func newExportEnv(t *testing.T, label string, opts ...Option) *exportEnv {
 	if err := seedTestAdmin(m.pg); err != nil {
 		t.Fatal(err)
 	}
-	token, err := signJWT(s.jwtKey)
+	token, err := signAdminJWT(s)
 	if err != nil {
 		t.Fatal(err)
 	}

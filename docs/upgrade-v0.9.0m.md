@@ -411,8 +411,25 @@ proxy's handling of target certificates, are unchanged.
     still shows all of them.
   - An agent tool call that acts for no task (a chat conversation) gets an error from the traffic tools.
   - The configured headers of an HTTP custom tool with `use_recording_proxy` (except `Accept*`, `Content-Type`,
-    `Content-Length`, `Host`, `User-Agent`) are stored as `[REDACTED by ARTEX: custom tool secret]`. Secrets placed
-    in the URL or the body of such a tool are still recorded.
+    `Content-Length`, `Host`, `User-Agent`) are stored as `[REDACTED by ARTEX: custom tool secret]`.
+  - **Secrets in the URL and the body of such a call are removed before they are stored or indexed.** The call is
+    marked on its recording-proxy connection (redirect hops included; the marker never reaches the target or the
+    store), and for its exchanges the recorder replaces: URL userinfo, the value of every query parameter whose name
+    is a credential name (the list the chat bridge masking uses, `chatbridge.IsSecretName`: password, passwd, token,
+    secret, api key, authorization, ...), the value of the same names in a form or JSON request body, the
+    `Authorization` header `net/http` derives from userinfo, and the registered secret values (configured header
+    values, the userinfo password) in every place they can appear, also query-, path- and JSON-escaped. A request body
+    that cannot be redacted with certainty (any other content type, no content type, a charset other than UTF-8,
+    invalid, truncated or ambiguous JSON, a repeated JSON key, a form with `;` separators, multipart, binary) is not
+    stored: the exchange keeps only its metadata (method, host, path, status, sizes, content type), and the body shows
+    `[body not stored by ARTEX: ...]`. A registered secret shorter than 8 characters cannot be removed from text
+    without destroying it, so a call query or body that contains one is dropped the same way. The wire is unchanged:
+    the target receives exactly what the tool sent. A call the recorder cannot mark is refused
+    (`RECORDER_UNAVAILABLE`), never sent unprotected.
+  - **Not covered:** exchanges that are not a custom-tool call (the agent's own WebFetch, shell tools through the
+    proxy, browser MCP) are recorded as before, so a password an agent tries against a target stays evidence;
+    response bodies of custom-tool calls are redacted only for registered secret values; rows stored before the
+    upgrade are not rewritten (no migration); stored task credentials are not registered with the recorder.
   - Storage: `exchanges.task_id` is added to the server's own traffic index (`data/traffic/_index/index.sqlite`) at
     start, in place; it is not a PostgreSQL migration. v0.8.9m ignores the column, so a rollback keeps working, and
     rows it writes stay unattributed. Task archives carry the attribution; older archives restore unattributed.

@@ -40,6 +40,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("[egress-proxy] invalid scope policy: %v", err)
 	}
+	// Whatever the scope, the proxy never dials its own loopback or the networks it sits
+	// on (the task network, egress-net and their gateways) (GHSA-x658-jhf8-jxvx).
+	policy.Never = sandbox.ProxyNeverPrefixes()
+	policy.LocalNever = sandbox.InterfacePrefixes
 	proxy := sandbox.NewEgressProxy(policy)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

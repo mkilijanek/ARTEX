@@ -789,6 +789,11 @@ func (s *Server) pgListTools(w http.ResponseWriter, r *http.Request) {
 			tool.Calls = counts[tool.Key]
 		}
 	}
+	for _, tool := range ts {
+		if !tool.System && tool.Kind == "http" {
+			tool.Exec = maskHTTPExec(tool.Exec) // stored credentials are not returned in clear (GHSA-92gq)
+		}
+	}
 	writeJSON(w, 200, map[string]any{"tools": ts})
 }
 
@@ -918,6 +923,11 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	env, err := resolveMCPEnv(m.Env, stored)
 	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	// A kept secret never follows a new transport, URL origin or command (GHSA-7m4q).
+	if err := checkMCPSecretDestination(m.Env, stored, &m); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
@@ -1966,6 +1976,9 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Write the key read above back explicitly, so a concurrent edit of the row cannot pair its
+	// key with this endpoint through SaveProfile's keep-on-empty update (GHSA-vcmh).
+	bindStoredLLMKey(&p, previous)
 	// Output cap: negative values are meaningless, clamp to zero (= do not send the
 	// field). The field-name switch only matters for Chat Completions — anthropic and
 	// openai-responses hard-code their field names; storing it would only mislead later readers, so it is cleared for any non-openai format. Unknown values are cleared too, to avoid throwing DB CHECK errors at the user.
