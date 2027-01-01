@@ -56,7 +56,9 @@ class TLS(unittest.TestCase):
     def serve(self, leaf):
         rec = Recorder()
         srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(rec, lambda p: html("/page") if p == "/" else html()))
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        # secure defaults (no TLSv1/TLSv1.1), never a bare SSLContext(PROTOCOL_TLS_SERVER)
+        ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(os.path.join(self.pki, leaf + ".pem"), os.path.join(self.pki, leaf + ".key"))
         srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
         t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
