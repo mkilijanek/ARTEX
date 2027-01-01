@@ -19,6 +19,11 @@ json_str(){
 }
 # sed_repl escapes $1 for the replacement side of s|...|...|: \, | and &.
 sed_repl(){ printf '%s' "$1" | sed 's/[\\|&]/\\&/g'; }
+# .env and config.json hold the database password, the runner token and API keys (GHSA-8g8c-cj8r-3x3m): they are
+# created under umask 077 (mode 0600 from the start, never readable by others while the secrets are written), and
+# an existing one from an earlier install is narrowed before it is written to: group and other bits are removed,
+# the owner and the owner's bits are left as they are.
+tighten_secret(){ if [ -e "$1" ]; then chmod go-rwx "$1"; fi; }
 
 # ── docker environment check / auto-install ───────────────────
 ensure_docker(){
@@ -44,6 +49,7 @@ ensure_docker(){
 # runner share it, and compose refuses to start without it.
 ensure_runner_token(){
   [ -f .env ] || return 0
+  tighten_secret .env
   grep -q '^ARTEX_RUNNER_TOKEN=[^[:space:]]' .env && return 0
   local t; t="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   if grep -q '^ARTEX_RUNNER_TOKEN=' .env; then
@@ -57,8 +63,9 @@ ensure_runner_token(){
 # ── 1) All-Docker ───────────────────────────────
 install_docker(){
   ensure_docker
+  tighten_secret .env
   if [ ! -f .env ]; then
-    cp .env.example .env 2>/dev/null || true
+    (umask 077; cp .env.example .env) 2>/dev/null || true
     local pw key
     pw="$(ask 'Postgres password (press Enter to generate randomly)' "$(rand)")"
     key="$(ask 'ANTHROPIC_API_KEY (may be empty, configure later in the UI)' '')"
@@ -103,7 +110,8 @@ install_local(){
 
   # generate config.json (string values JSON-escaped: a password may contain " or \)
   case "$DB_PORT" in (*[!0-9]*|'') die "port must be a number: $DB_PORT" ;; esac
-  cat > config.json <<JSON
+  tighten_secret config.json
+  (umask 077; cat > config.json) <<JSON
 {
   "database": {
     "host": $(json_str "$DB_HOST"),

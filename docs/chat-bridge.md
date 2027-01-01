@@ -275,9 +275,11 @@ administrator ticks the one-to-one chats that may decide, per bridge, under **Sy
 **What you get.** When a request is created, each ticked chat gets one message with the request number, the task, the
 tool and the rule that asked, a link back to ARTEX and how long the code lives. By default that is all: no tool input,
 no target, no evidence. The per-bridge setting **Include an excerpt of the tool input** (`approval_excerpt`, off by
-default) adds up to 200 characters of the input, run through the same filter as every other excerpt (code dropped,
-secrets masked), marked as written by the model. That text can be worded to persuade you; the allow command never takes
-anything from it.
+default) adds up to 200 characters of the input, marked as written by the model. The input is filtered on its JSON
+structure: values of credential fields and auth headers, JSON encoded inside strings and the task's stored credentials
+are masked, code is dropped; input that cannot be parsed is not shown. When the filter masked, dropped or cut anything,
+the message says the excerpt is incomplete and offers only Block: allow such a request in ARTEX. That text can be worded
+to persuade you; the allow command never takes anything from it.
 
 **How you decide.**
 

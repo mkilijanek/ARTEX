@@ -13,7 +13,8 @@
 # ---------------------------------------------------------------- frontend ---
 # Pinned to the Node 22 line the CI/release workflows use. On the build platform
 # only; the frontend static export is architecture-independent.
-FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS web
+# node:22-bookworm-slim, pinned by its multi-arch index digest (GHSA-h7g8-472j-7hxr); bump tag and digest together.
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS web
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --ignore-scripts
@@ -59,7 +60,8 @@ RUN set -eu; \
     echo "/out/artex is static"
 
 # ---------------------------------------------------------------- runtime ---
-FROM python:3.12-slim-bookworm
+# python:3.12-slim-bookworm, pinned by its multi-arch index digest (GHSA-h7g8-472j-7hxr); bump tag and digest together.
+FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
 ARG TARGETARCH
 # Common tools: ripgrep / curl / vim, plus a set of recon staples (add/remove as needed).
 # Node 22.x is the official nodejs.org tarball, unpacked into /usr (the layout the NodeSource package had):
