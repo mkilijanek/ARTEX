@@ -261,3 +261,83 @@ func TestGuardCheckSwapConcurrent(t *testing.T) {
 	close(stop)
 	wg.Wait()
 }
+
+// TestGuardKeptWhenProxyClearedMidRequest: guardedUpstream saw a global proxy,
+// which was cleared before recorderUpstream read it again. The nil that yields
+// must not reach go-mitmproxy, which would dial the target directly, unchecked.
+func TestGuardKeptWhenProxyClearedMidRequest(t *testing.T) {
+	plain := newCanary(t, false)
+	secure := newCanary(t, true)
+	loop := netip.MustParseAddr("127.0.0.1")
+	fakeGuardResolver(t, map[string][]netip.Addr{"cleared.test": {loop}})
+	prev := upstreamFor
+	upstreamFor = func(*Traffic, *http.Request) (*url.URL, error) { return nil, nil }
+	t.Cleanup(func() { upstreamFor = prev }) // runs after the recorder closed
+	tr, addr := startRecorderWith(t)
+	if err := tr.SetUpstreamProxy("http://192.0.2.1:3128"); err != nil {
+		t.Fatal(err)
+	}
+	var checked atomic.Int32
+	deny := denyPorts(plain.port, secure.port)
+	tr.SetDialCheck(func(ctx context.Context, host string, ip netip.Addr, port uint16) (bool, error) {
+		checked.Add(1)
+		return deny(ctx, host, ip, port)
+	})
+	c := recorderClient(t, tr, addr)
+	// 127.0.0.1 by name and by literal: neither may be dialed around the check.
+	for _, u := range []string{
+		"http://127.0.0.1:" + plain.port + "/x",
+		"http://cleared.test:" + plain.port + "/x",
+		"https://127.0.0.1:" + secure.port + "/x",
+	} {
+		before := checked.Load()
+		if resp, err := c.Get(u); err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				t.Errorf("%s: reached a denied address", u)
+			}
+		}
+		if checked.Load() == before {
+			t.Errorf("%s: the dial check never ran", u)
+		}
+	}
+	if n := plain.hits.Load() + secure.hits.Load(); n != 0 {
+		t.Fatalf("denied canaries were reached %d time(s)", n)
+	}
+}
+
+// TestUpstreamRuleNeverDirect: whatever the global proxy is, and while it is
+// switched concurrently, the rule gives go-mitmproxy a URL or an error, never
+// the (nil, nil) that means "dial directly".
+func TestUpstreamRuleNeverDirect(t *testing.T) {
+	tr, _ := startRecorderWith(t)
+	check := func(state string) {
+		t.Helper()
+		if u, err := tr.guardedUpstream(nil); u == nil && err == nil {
+			t.Fatalf("%s: direct dial outside the guard", state)
+		}
+	}
+	for _, raw := range []string{"", "http://192.0.2.1:3128", "socks5://192.0.2.1:1080", "https://192.0.2.1:8443", "ftp://192.0.2.1"} {
+		_ = tr.SetUpstreamProxy(raw) // the invalid value is refused and blocks
+		check(raw)
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = tr.SetUpstreamProxy([]string{"http://192.0.2.1:3128", ""}[i%2])
+		}
+	}()
+	defer func() { close(stop); wg.Wait() }()
+	for i := 0; i < 200000; i++ {
+		check("switching")
+	}
+}

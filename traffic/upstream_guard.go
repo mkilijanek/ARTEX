@@ -97,6 +97,10 @@ var guardMetadata = []netip.Prefix{
 	netip.MustParsePrefix("168.63.129.16/32"),
 }
 
+// upstreamFor is the proxy's own upstream rule, consulted once a global proxy
+// is set; tests replace it to stand for a clear landing in between.
+var upstreamFor = (*Traffic).recorderUpstream
+
 // guardState is the guard leg of one Traffic.
 type guardState struct {
 	once sync.Once
@@ -112,10 +116,14 @@ func (t *Traffic) guardedUpstream(req *http.Request) (*url.URL, error) {
 	if t.upstreamBlocked.Load() {
 		return nil, errUpstreamUnusable
 	}
-	if t.upstream.Load() == nil {
-		return t.guardLeg()
+	if t.upstream.Load() != nil {
+		// recorderUpstream reads the proxy again: cleared in between, it
+		// yields nil, which go-mitmproxy would dial directly and unchecked.
+		if u, err := upstreamFor(t, req); u != nil || err != nil {
+			return u, err
+		}
 	}
-	return t.recorderUpstream(req)
+	return t.guardLeg()
 }
 
 // guardLeg starts the leg on first use and returns its URL, ticket included.
