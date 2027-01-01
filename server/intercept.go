@@ -641,3 +641,16 @@ func taskSessionCtx(ctx context.Context, t *Task, agentName string, emit func(db
 	ctx = intercept.WithTaskContext(ctx, t.ID, agentName, cardEmit)
 	return agent.WithSessionGuard(ctx, t.Guard.Hooks())
 }
+
+// retestSessionCtx gives a finding retest's turn the intercept guard of the task that filed the finding, the way
+// taskSessionCtx gives a planner, goals or main-agent session its task's guard (#842): a retest runs target-facing
+// Bash under the task's scope (#794) and must be guarded like the task's own sessions. The task's own guard is used
+// when the task is loaded; otherwise a guard on the same interceptor is built, as taskFromPG does for a loaded task.
+func (s *Server) retestSessionCtx(ctx context.Context, taskID int64, agentName string, emit func(db.Activity)) context.Context {
+	id := strconv.FormatInt(taskID, 10)
+	t, ok := s.m.Task(id)
+	if !ok || t == nil || t.Guard == nil {
+		t = &Task{ID: id, Guard: guard.NewWithInterceptor(s.m.interceptor)}
+	}
+	return taskSessionCtx(ctx, t, agentName, emit)
+}
