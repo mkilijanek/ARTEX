@@ -60,8 +60,8 @@ func operatorSubject(r *http.Request) string {
 	return ""
 }
 
-// userClaims are the claims of a session token. UID and TV are pointers so that a legacy token (issued before local
-// accounts: sub only) can be told from one that carries a half of the pair.
+// userClaims are the claims of a session token. UID and TV are pointers so that a token missing either (such as the
+// legacy sub-only token issued before local accounts, now refused) can be told from one that carries uid 0 or tv 0.
 type userClaims struct {
 	UID *int64 `json:"uid,omitempty"`
 	TV  *int   `json:"tv,omitempty"`
@@ -82,12 +82,19 @@ func (s *Server) issueToken(u *db.User) (string, error) {
 	}).SignedString(s.jwtKey)
 }
 
-// parseToken verifies the signature (HS256 only) and the expiry. A token without an expiry is refused.
+// parseToken verifies the signature (HS256 only), the expiry and the shape of a session token as issueToken makes it
+// (GHSA-wvw6-2jj4-h35g): sub, uid and tv are all present, iat is present and not in the future, and the lifetime
+// exp - iat is at most jwtTTL. A token that lacks any of them is refused, so a token minted outside issueToken cannot
+// choose its own lifetime, and the legacy token of the single-operator releases (sub only, no uid or tv) is no longer
+// accepted: issueToken has not issued one since v0.8.6m (docs/design-analyst-accounts.md, "Legacy tokens").
 func parseToken(tokenStr string, key []byte) (*userClaims, bool) {
 	var c userClaims
 	t, err := jwt.ParseWithClaims(tokenStr, &c, func(t *jwt.Token) (any, error) { return key, nil },
-		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithExpirationRequired())
-	if err != nil || !t.Valid || c.Subject == "" {
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithExpirationRequired(), jwt.WithIssuedAt())
+	if err != nil || !t.Valid || c.Subject == "" || c.UID == nil || c.TV == nil {
+		return nil, false
+	}
+	if c.IssuedAt == nil || c.ExpiresAt.Sub(c.IssuedAt.Time) > jwtTTL || c.ExpiresAt.Before(c.IssuedAt.Time) {
 		return nil, false
 	}
 	return &c, true
@@ -128,23 +135,10 @@ func (s *Server) authenticate(ctx context.Context, tok string) (*Principal, *aut
 	if s.m == nil || s.m.pg == nil {
 		return nil, failUnavailable
 	}
-	var u *db.User
-	var err error
-	switch {
-	case c.UID == nil && c.TV == nil:
-		// Legacy token (issued before local accounts): accepted only for the administrator, by name, as token
-		// version 0. The first administrator password change ends it.
-		u, err = s.m.pg.AdminUser(ctx)
-		if err == nil && (u.Username != c.Subject || u.TokenVersion != 0) {
-			return nil, failTokenInvalid
-		}
-	case c.UID == nil || c.TV == nil:
+	// parseToken guarantees uid and tv: the legacy sub-only token is refused there (GHSA-wvw6-2jj4-h35g).
+	u, err := s.m.pg.UserByID(ctx, *c.UID)
+	if err == nil && (u.Username != c.Subject || u.TokenVersion != *c.TV) {
 		return nil, failTokenInvalid
-	default:
-		u, err = s.m.pg.UserByID(ctx, *c.UID)
-		if err == nil && (u.Username != c.Subject || u.TokenVersion != *c.TV) {
-			return nil, failTokenInvalid
-		}
 	}
 	if errors.Is(err, db.ErrUserNotFound) {
 		return nil, failTokenInvalid
@@ -192,14 +186,15 @@ func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request, tok
 	return p, true
 }
 
-// extractToken reads the JWT from Authorization: Bearer header,
-// artex_token cookie, or ?token= query param (for SSE connections).
+// extractToken reads the JWT from the Authorization: Bearer header or the ?token= query parameter (EventSource, which
+// cannot set a header). Both are put on the request by the caller. The artex_token cookie is NOT a credential: the
+// browser attaches it on its own, also to a request that a page of another origin on the same site sends (another port
+// of the host, a sibling subdomain; SameSite=Lax does not separate them), so accepting it let such a page change state
+// with the operator's session (GHSA-722v-v7rm-x93c). The panel sends the header on every API call; the cookie only
+// tells the web route guard that a session exists.
 func extractToken(r *http.Request) string {
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		return strings.TrimPrefix(h, "Bearer ")
-	}
-	if c, err := r.Cookie("artex_token"); err == nil && c.Value != "" {
-		return c.Value
 	}
 	return r.URL.Query().Get("token")
 }
