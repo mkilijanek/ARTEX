@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/mkilijanek/artex/agent"
+	"github.com/mkilijanek/artex/db"
 	"github.com/mkilijanek/artex/traffic"
 )
 
@@ -142,5 +143,52 @@ func TestHTTPToolSecretsInURLAndBodyAreNotRecorded(t *testing.T) {
 		if !strings.Contains(all, want) {
 			t.Errorf("the safe metadata %q was lost", want)
 		}
+	}
+}
+
+// The stored credentials of the task are secret values too: a call that carries one in a
+// place no name marks (a free-text query value, a body field named "note") does not store it.
+func TestHTTPToolStoredTaskCredentialsAreNotRecorded(t *testing.T) {
+	setCredPolicy(t, credStaticRules(nil, nil), "1", nil)
+	m, err := NewManager(t.TempDir(), "", testDSN())
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	task, err := m.pg.CreateTask("stored secrets", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.pg.DeleteTask(task.ID) })
+	const pw = "stored-credential-pw-123"
+	if _, err := m.pg.UpsertTaskCredential(task.ID, db.TaskCredentialInput{Domain: "x.example", Username: "bob", Password: pw, Source: "user"}); err != nil {
+		t.Fatal(err)
+	}
+	tr := recordingTraffic(t)
+	m.traffic, m.trafficOn = tr, true
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok "+pw) }))
+	defer target.Close()
+	s := &Server{m: m}
+	ctx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: task.ID})
+	execRaw, _ := json.Marshal(map[string]any{
+		"method": "POST", "url": target.URL + "/q?search=" + pw, "body": `{"note":"try ` + pw + ` here"}`,
+		"headers": map[string]string{"Content-Type": "application/json"}, "use_recording_proxy": true,
+	})
+	if res, err := s.runHTTPTool(ctx, execRaw, map[string]any{}, nil); err != nil || res.IsError {
+		t.Fatalf("runHTTPTool: %v %+v", err, res)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if n, _ := tr.Count(); n >= 1 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	all := storedTraffic(t, tr)
+	if strings.Contains(all, pw) {
+		t.Fatalf("a stored credential was recorded: %q", all)
+	}
+	if !strings.Contains(all, "/q") {
+		t.Fatalf("nothing was recorded: %q", all)
 	}
 }
