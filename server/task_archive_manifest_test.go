@@ -394,3 +394,99 @@ func TestStagingRecoveryFailsClosedWithoutTheTasksExploration(t *testing.T) {
 		})
 	}
 }
+
+// Review of #1011: a ready row does not prove the package. The staged payload may be the only copy of the files, so
+// it is removed only after the committed package verifies.
+func TestStagingRecoveryOfAReadyRowKeepsThePayloadUntilThePackageVerifies(t *testing.T) {
+	for name, damage := range map[string]func(a *pgdb.TaskArchive){
+		"package missing":  func(a *pgdb.TaskArchive) { os.Remove(a.ArchivePath) },
+		"checksum differs": func(a *pgdb.TaskArchive) { a.SHA256 = strings.Repeat("b", 64) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newManifestFixture(t, "a.example")
+			f.archive.State = pgdb.ArchiveReady
+			root := plantStaging(t, f, "exp5-a.jsonl")
+			damage(f.archive)
+			err := recoverTaskArchiveStages(f.data, fakeStageDB{archive: f.archive, task: &pgdb.Task{ID: mTask, ExplorationID: mExp}})
+			if err == nil {
+				t.Error("an unverified package was accepted as the reason to drop the staged files")
+			}
+			if _, serr := os.Lstat(filepath.Join(root, "payload", "files", "transcripts", "exp5-a.jsonl")); serr != nil {
+				t.Errorf("the staged transcript was destroyed: %v", serr)
+			}
+		})
+	}
+	f := newManifestFixture(t, "a.example")
+	f.archive.State = pgdb.ArchiveReady
+	root := plantStaging(t, f, "exp5-a.jsonl")
+	if err := recoverTaskArchiveStages(f.data, fakeStageDB{archive: f.archive, task: nil}); err != nil {
+		t.Fatalf("a verified committed package: %v", err)
+	}
+	if _, err := os.Lstat(root); !os.IsNotExist(err) {
+		t.Errorf("the stale staging of a verified archive remains: %v", err)
+	}
+}
+
+// A rolled-back job removes its partial package only if the row names exactly the managed file.
+func TestStagingRecoveryRemovesOnlyTheManagedPackage(t *testing.T) {
+	db := func(f *manifestFixture) fakeStageDB {
+		return fakeStageDB{archive: f.archive, task: &pgdb.Task{ID: mTask, ExplorationID: mExp}}
+	}
+	t.Run("unrelated path", func(t *testing.T) {
+		f := newManifestFixture(t, "a.example")
+		f.archive.State = pgdb.ArchiveQueued
+		victim := filepath.Join(f.outside, "victim")
+		f.archive.ArchivePath = victim
+		plantStaging(t, f, "exp5-a.jsonl")
+		_ = recoverTaskArchiveStages(f.data, db(f))
+		f.outsideIntact(t)
+	})
+	t.Run("a link at the managed name", func(t *testing.T) {
+		f := newManifestFixture(t, "a.example")
+		f.archive.State = pgdb.ArchiveQueued
+		os.Remove(f.archive.ArchivePath)
+		victim := filepath.Join(f.outside, "victim")
+		if err := os.Symlink(victim, f.archive.ArchivePath); err != nil {
+			t.Fatal(err)
+		}
+		plantStaging(t, f, "exp5-a.jsonl")
+		_ = recoverTaskArchiveStages(f.data, db(f))
+		f.outsideIntact(t)
+	})
+	t.Run("the managed file is removed", func(t *testing.T) {
+		f := newManifestFixture(t, "a.example")
+		f.archive.State = pgdb.ArchiveQueued
+		plantStaging(t, f, "exp5-a.jsonl")
+		if err := recoverTaskArchiveStages(f.data, db(f)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(f.archive.ArchivePath); !os.IsNotExist(err) {
+			t.Errorf("the partial package of the rolled-back job remains: %v", err)
+		}
+	})
+}
+
+func TestReadVerifiedArchiveManifestBoundsWhatItKeeps(t *testing.T) {
+	head := `{"format_version":2,"task_id":77,"exploration_id":5,"exclusive_hosts":`
+	many := "[" + strings.Repeat(`"h",`, maxManifestHosts) + `"h"]`
+	long := `["` + strings.Repeat("a", maxManifestHostLen+1) + `"]`
+	cases := map[string]string{
+		"data after the object": head + `[]}` + ` {"x":1}`,
+		"garbage after":         head + `[]}` + `x`,
+		"too many hosts":        head + many + `}`,
+		"host too long":         head + long + `}`,
+		"hosts not an array":    head + `"a.example"}`,
+	}
+	for name, m := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newManifestFixture(t, "a.example")
+			if _, err := readVerifiedArchiveManifest(f.data, rawPackage(t, f, m)); err == nil {
+				t.Error("accepted")
+			}
+		})
+	}
+	f := newManifestFixture(t, "a.example")
+	if _, err := readVerifiedArchiveManifest(f.data, rawPackage(t, f, head+`["a.example"]}`+"\n")); err != nil {
+		t.Errorf("a manifest with a trailing newline was refused: %v", err)
+	}
+}

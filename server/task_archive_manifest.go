@@ -70,17 +70,12 @@ func readVerifiedArchiveManifest(dataDir string, archive *pgdb.TaskArchive) (*ve
 	if opened, err := file.Stat(); err != nil || !os.SameFile(info, opened) {
 		return nil, fmt.Errorf("archive %d package changed while it was opened", archive.ID)
 	}
+	// One pass: the package is hashed as it is decoded (every byte the decoder reads goes through the tee, and the rest
+	// is drained afterwards), so no modification in place can slip between a hash pass and a read pass. The manifest is
+	// used only if the whole file hashes to the row's checksum.
 	hasher := sha256.New()
-	if _, err := io.Copy(hasher, file); err != nil {
-		return nil, err
-	}
-	if hex.EncodeToString(hasher.Sum(nil)) != want {
-		return nil, fmt.Errorf("archive %d package checksum does not match the database", archive.ID)
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return nil, err
-	}
-	decoder, err := zstd.NewReader(file)
+	tee := io.TeeReader(file, hasher)
+	decoder, err := zstd.NewReader(tee)
 	if err != nil {
 		return nil, err
 	}
@@ -107,6 +102,13 @@ func readVerifiedArchiveManifest(dataDir string, archive *pgdb.TaskArchive) (*ve
 		if manifest, err = parseArchiveManifest(io.LimitReader(tr, header.Size)); err != nil {
 			return nil, fmt.Errorf("archive %d manifest: %w", archive.ID, err)
 		}
+	}
+	decoder.Close()
+	if _, err := io.Copy(io.Discard, tee); err != nil {
+		return nil, err
+	}
+	if hex.EncodeToString(hasher.Sum(nil)) != want {
+		return nil, fmt.Errorf("archive %d package checksum does not match the database", archive.ID)
 	}
 	if manifest == nil {
 		return nil, fmt.Errorf("archive %d package has no manifest.json", archive.ID)
@@ -158,7 +160,7 @@ func parseArchiveManifest(r io.Reader) (*verifiedArchiveManifest, error) {
 		case "format_version":
 			err = dec.Decode(&out.FormatVersion)
 		case "exclusive_hosts":
-			err = dec.Decode(&out.ExclusiveHosts)
+			out.ExclusiveHosts, err = decodeBoundedHosts(dec)
 		default:
 			err = skipJSONValue(dec)
 		}
@@ -169,6 +171,9 @@ func parseArchiveManifest(r io.Reader) (*verifiedArchiveManifest, error) {
 	if _, err := dec.Token(); err != nil {
 		return nil, err
 	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("data after the manifest object")
+	}
 	if !seen["task_id"] || !seen["format_version"] || !seen["exploration_id"] || !seen["exclusive_hosts"] {
 		return nil, errors.New("identity fields are missing")
 	}
@@ -176,6 +181,49 @@ func parseArchiveManifest(r io.Reader) (*verifiedArchiveManifest, error) {
 		return nil, errors.New("identity fields are invalid")
 	}
 	return &out, nil
+}
+
+// Bounds of what recovery keeps from a manifest. The tables are skipped, not kept; only the host list is held.
+const (
+	maxManifestHosts   = 100_000
+	maxManifestHostLen = 1024
+)
+
+// decodeBoundedHosts reads the exclusive_hosts array one string at a time, refusing more than maxManifestHosts entries
+// or an entry longer than maxManifestHostLen bytes.
+func decodeBoundedHosts(dec *json.Decoder) ([]string, error) {
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('[') {
+		return nil, errors.New("exclusive_hosts is not an array")
+	}
+	hosts := []string{}
+	for dec.More() {
+		var h string
+		if err := dec.Decode(&h); err != nil {
+			return nil, err
+		}
+		if len(hosts) >= maxManifestHosts || len(h) > maxManifestHostLen {
+			return nil, errors.New("exclusive_hosts is larger than recovery accepts")
+		}
+		hosts = append(hosts, h)
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, err
+	}
+	return hosts, nil
+}
+
+// managedArchivePackage reports whether the row's package path is exactly the managed file of the archive and that
+// file is a regular file, not a link. Only such a file is ever deleted on the row's word.
+func managedArchivePackage(dataDir string, archive *pgdb.TaskArchive) bool {
+	if archive == nil || archive.ID <= 0 || archive.TaskID <= 0 {
+		return false
+	}
+	expected := taskArchivePath(dataDir, archive.ID, strconv.FormatInt(archive.TaskID, 10))
+	if !sameArchiveFile(archive.ArchivePath, expected) || archiveRealDirsOrMissing(dataDir, filepath.Join("archives", "tasks")) != nil {
+		return false
+	}
+	info, err := os.Lstat(expected)
+	return err == nil && info.Mode().IsRegular()
 }
 
 // skipJSONValue consumes one value from dec without building it.

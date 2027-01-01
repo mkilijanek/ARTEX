@@ -552,6 +552,13 @@ func recoverTaskArchiveStages(dataDir string, pg stageRecoveryDB) error {
 			continue
 		}
 		if archive != nil && archive.State == pgdb.ArchiveReady {
+			// The staged payload may be the only copy of the task's files until the package is known good: it is
+			// removed only once the committed package verifies against its row; otherwise it stays and is logged.
+			if _, err := readVerifiedArchiveManifest(dataDir, archive); err != nil {
+				log.Printf("[task-archive] staging %s kept: the committed package of archive %d is not verified: %v", root, archive.ID, err)
+				errs = append(errs, fmt.Errorf("task archive staging %s kept: the package of archive %d is not verified: %w", root, archive.ID, err))
+				continue
+			}
 			if err := os.RemoveAll(root); err != nil {
 				errs = append(errs, err)
 			}
@@ -577,8 +584,13 @@ func recoverTaskArchiveStages(dataDir string, pg stageRecoveryDB) error {
 			errs = append(errs, err)
 			continue
 		}
-		if archive != nil && archive.ArchivePath != "" {
-			_ = os.Remove(archive.ArchivePath)
+		// A partial package of the rolled-back job is removed only if the row names exactly the archive's managed file.
+		if archive.ArchivePath != "" {
+			if managedArchivePackage(dataDir, archive) {
+				_ = os.Remove(archive.ArchivePath)
+			} else {
+				log.Printf("[task-archive] archive %d: the row's package path is not the managed file; not removed", archive.ID)
+			}
 		}
 	}
 	return errors.Join(errs...)
