@@ -174,10 +174,11 @@ func (o KillTaskOptions) withDefaults() KillTaskOptions {
 	return o
 }
 
-// KillTaskRounds ends what scan finds: SIGTERM to every process, a grace period that ends early once none is left,
-// then SIGKILL in rounds (a process forked between a scan and a signal is caught by the next round). It returns how
-// many are left after the last round. scan and signal errors end it with the error (fail closed); a process that is
-// already gone when signalled is not an error.
+// KillTaskRounds ends what scan finds: SIGTERM to every process, a grace period that ends early once a scan finds
+// none, then all SIGKILL rounds, and last a stable double scan. It never returns at an empty scan: a walk of /proc is
+// not atomic, so a process that forks and exits while it runs can be missed (#940). It returns how many were left in
+// the last two scans; zero means "none found", never a proof that none exists. scan and signal errors end it with the
+// error (fail closed); a process that is already gone when signalled is not an error.
 func KillTaskRounds(scan func() ([]int, error), signal func(pid int, sig syscall.Signal) error, opt KillTaskOptions) (left int, err error) {
 	opt = opt.withDefaults()
 	send := func(pids []int, sig syscall.Signal) error {
@@ -189,31 +190,37 @@ func KillTaskRounds(scan func() ([]int, error), signal func(pid int, sig syscall
 		return nil
 	}
 	pids, err := scan()
-	if err != nil || len(pids) == 0 {
+	if err != nil {
 		return 0, err
 	}
 	if err := send(pids, syscall.SIGTERM); err != nil {
 		return len(pids), err
 	}
-	for end := time.Now().Add(opt.Grace); ; {
+	for end := time.Now().Add(opt.Grace); len(pids) > 0 && time.Now().Before(end); {
 		time.Sleep(opt.Poll)
-		if pids, err = scan(); err != nil || len(pids) == 0 {
+		if pids, err = scan(); err != nil {
 			return 0, err
-		}
-		if !time.Now().Before(end) {
-			break
 		}
 	}
 	for r := 0; r < opt.Rounds; r++ {
+		if pids, err = scan(); err != nil {
+			return 0, err
+		}
 		if err := send(pids, syscall.SIGKILL); err != nil {
 			return len(pids), err
 		}
 		time.Sleep(opt.Poll)
-		if pids, err = scan(); err != nil || len(pids) == 0 {
+	}
+	for i := 0; i < 2; i++ {
+		if i > 0 {
+			time.Sleep(opt.Poll)
+		}
+		if pids, err = scan(); err != nil {
 			return 0, err
 		}
+		left = max(left, len(pids))
 	}
-	return len(pids), nil
+	return left, nil
 }
 
 // taskGroupsMapped is check C13: the task group ranges must be mapped in the container's user namespace, or every

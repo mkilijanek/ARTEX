@@ -12,8 +12,8 @@ import (
 	"github.com/mkilijanek/artex/sandbox"
 )
 
-// #940: what Pause, Stop and delete report about a task's tool processes. Only a scan by the task's group that found
-// nothing is "confirmed"; everything that cannot be confirmed says so.
+// #940: what Pause, Stop and delete report about a task's tool processes. No outcome is "confirmed": a scan that
+// found nothing is "none_found", everything else "not_confirmed".
 
 type fakeOffIso struct {
 	on, unmapped bool
@@ -38,7 +38,7 @@ func TestToolStopStates(t *testing.T) {
 		contains string
 		called   int
 	}{
-		"nothing left":                         {&fakeOffIso{on: true}, StopConfirmed, "", 1},
+		"nothing left":                         {&fakeOffIso{on: true}, StopNoneFound, "not a confirmation", 1},
 		"processes left":                       {&fakeOffIso{on: true, err: left}, StopNotConfirmed, "processes left", 1},
 		"helper failed":                        {&fakeOffIso{on: true, err: errors.New("start helper: boom")}, StopNotConfirmed, "boom", 1},
 		"helper timed out":                     {&fakeOffIso{on: true, err: context.DeadlineExceeded}, StopNotConfirmed, "deadline", 1},
@@ -52,10 +52,10 @@ func TestToolStopStates(t *testing.T) {
 	}
 }
 
-// Isolation off (LAB) never reports a confirmed stop, even when the mark scan finds nothing.
+// Isolation off (LAB) says what its mark scan cannot see.
 func TestToolStopLabIsBestEffortNeverConfirmed(t *testing.T) {
-	if got := offModeKillWith(&fakeOffIso{proc: t.TempDir()}, "31"); got.State != StopBestEffort || got.Detail == "" {
-		t.Fatalf("isolation off, no marked process: %+v, want best_effort with a reason, not confirmed", got)
+	if got := offModeKillWith(&fakeOffIso{proc: t.TempDir()}, "31"); got.State != StopNoneFound || !strings.Contains(got.Detail, "cleared environment") {
+		t.Fatalf("isolation off, no marked process: %+v, want none_found with its limit", got)
 	}
 }
 
@@ -103,7 +103,7 @@ func TestPauseResponseCarriesTheToolStop(t *testing.T) {
 		want string // the state in the response, "" = no tool_stop member
 	}{
 		"processes left":    {sandbox.ModeOff, &fakeOffIso{on: true, err: fmt.Errorf("task: %w (2 processes left)", sandbox.ErrTaskProcessesLeft)}, "not_confirmed"},
-		"confirmed":         {sandbox.ModeOff, &fakeOffIso{on: true}, "confirmed"},
+		"none found":        {sandbox.ModeOff, &fakeOffIso{on: true}, "none_found"},
 		"groups not mapped": {sandbox.ModeOff, &fakeOffIso{on: true, unmapped: true}, "not_confirmed"},
 		"required mode":     {sandbox.ModeRequired, &fakeOffIso{on: true, err: sandbox.ErrTaskProcessesLeft}, ""},
 	} {

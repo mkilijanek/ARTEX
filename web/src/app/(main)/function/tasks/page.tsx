@@ -123,6 +123,7 @@ import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
+import { toolStopText, toolStopWarns } from "@/lib/tool-stop";
 import type {
   AssetInterceptRuleInput,
   TaskCredentialInput,
@@ -533,10 +534,14 @@ export default function TasksPage() {
     async (id: string, options: DeleteTaskOptions) => {
       try {
         const result = await api.deleteTask(id, options);
+        const stop = toolStopText(result.tool_stop);
+        const summary = `${deleteSummary(result)}${stop ? `; ${stop}` : ""}`;
         if (result.cleanup_warning) {
-          toast.warning(`${deleteSummary(result)}; some external data cleanup did not finish: ${result.cleanup_warning}`);
+          toast.warning(`${summary}; some external data cleanup did not finish: ${result.cleanup_warning}`);
+        } else if (toolStopWarns(result.tool_stop)) {
+          toast.warning(summary);
         } else {
-          toast.success(deleteSummary(result));
+          toast.success(summary);
         }
         load();
       } catch (e) {
@@ -554,9 +559,13 @@ export default function TasksPage() {
     async (id: string, action: "pause" | "resume") => {
       try {
         const result = await api.controlTask(id, action);
-        toast.success(
-          action === "pause" ? `Task #${id} paused` : `Task #${id} resumed${result.queued ? ", queued" : ""}`,
-        );
+        const stop = toolStopText(result.tool_stop);
+        const message =
+          action === "pause"
+            ? `Task #${id} paused${stop ? `; ${stop}` : ""}`
+            : `Task #${id} resumed${result.queued ? ", queued" : ""}`;
+        if (toolStopWarns(result.tool_stop)) toast.warning(message);
+        else toast.success(message);
       } catch (e) {
         toast.error(`${action === "pause" ? "Pause" : "Resume"} failed: ${(e as Error).message}`);
       } finally {
@@ -630,6 +639,8 @@ export default function TasksPage() {
       const deleted: string[] = [];
       const failed: { id: string; message: string }[] = [];
       const warnings: string[] = [];
+      const unconfirmed: string[] = [];
+      let noneFound: string | undefined;
 
       for (const id of ids) {
         try {
@@ -644,6 +655,8 @@ export default function TasksPage() {
             total.retest_workspaces_kept = (total.retest_workspaces_kept ?? 0) + r.retest_workspaces_kept;
           }
           if (r.cleanup_warning) warnings.push(`#${id}: ${r.cleanup_warning}`);
+          if (toolStopWarns(r.tool_stop)) unconfirmed.push(`#${id}`);
+          else noneFound ??= toolStopText(r.tool_stop);
           deleted.push(id);
         } catch (e) {
           failed.push({ id, message: (e as Error).message });
@@ -662,7 +675,10 @@ export default function TasksPage() {
         if (warnings.length > 0) {
           toast.warning(`${summary}; some external data cleanup did not finish: ${warnings.join("; ")}`);
         } else {
-          toast.success(summary);
+          toast.success(noneFound ? `${summary}; ${noneFound}` : summary);
+        }
+        if (unconfirmed.length > 0) {
+          toast.warning(`Deleted, but tool processes may still be running: NOT confirmed for ${unconfirmed.join(", ")}`);
         }
       }
       if (failed.length > 0) {
@@ -724,11 +740,19 @@ export default function TasksPage() {
         const succeeded = result.items.filter((item) => item.ok);
         const failed = result.items.filter((item) => !item.ok);
         if (succeeded.length > 0) {
-          toast.success(
-            action === "pause"
-              ? `Paused ${succeeded.length} tasks`
-              : `Resumed ${succeeded.length} tasks${succeeded.some((item) => item.queued) ? ", some tasks were queued" : ""}`,
-          );
+          const stop = toolStopText(succeeded.find((item) => item.tool_stop)?.tool_stop);
+          const unconfirmed = succeeded.filter((item) => toolStopWarns(item.tool_stop)).map((item) => `#${item.id}`);
+          if (unconfirmed.length > 0) {
+            toast.warning(
+              `Paused ${succeeded.length} tasks; tool processes may still be running: NOT confirmed for ${unconfirmed.join(", ")}`,
+            );
+          } else {
+            toast.success(
+              action === "pause"
+                ? `Paused ${succeeded.length} tasks${stop ? `; ${stop}` : ""}`
+                : `Resumed ${succeeded.length} tasks${succeeded.some((item) => item.queued) ? ", some tasks were queued" : ""}`,
+            );
+          }
         }
         if (failed.length > 0) {
           const details = failed

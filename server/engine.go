@@ -225,7 +225,7 @@ func (e *Engine) withTaskSandbox(ctx context.Context, taskID string) context.Con
 // for it (a long worker.Execute would otherwise keep going until it finishes).
 //
 // It returns what is known about the processes the task's tools left running (ToolStop); callers that report the
-// pause to a person or an API pass it on and never present a StopNotConfirmed or StopBestEffort stop as complete.
+// pause to a person or an API pass it on and never present any of them as a confirmed stop.
 func (e *Engine) Pause(taskID string, cause error) ToolStop {
 	e.paused.Store(taskID, true)
 	e.cancelExec(taskID, cause)

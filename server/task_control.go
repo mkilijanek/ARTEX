@@ -10,6 +10,7 @@ import (
 
 	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/db"
+	"github.com/mkilijanek/artex/sandbox"
 )
 
 const maxBatchControlIDs = 100
@@ -19,9 +20,9 @@ type taskControlResult struct {
 	Paused bool   `json:"paused"`
 	Queued bool   `json:"queued"`
 	Status string `json:"status"`
-	// ToolStop is set for a pause: whether the processes the task's tools left running were confirmed ended (#940).
-	// Paused is true either way (the task will not continue); a state other than confirmed or not_applicable means
-	// processes may still run.
+	// ToolStop is set for a pause with ARTEX_SANDBOX=off: what the kill found of the processes the task's tools left
+	// running (#940). Paused is true either way (the task will not continue); neither none_found nor not_confirmed
+	// claims that no process is running.
 	ToolStop *ToolStop `json:"tool_stop,omitempty"`
 }
 
@@ -71,6 +72,8 @@ type batchControlItem struct {
 	Status string `json:"status,omitempty"`
 	Queued bool   `json:"queued,omitempty"`
 	Error  string `json:"error,omitempty"`
+	// ToolStop is taskControlResult.ToolStop of a pause.
+	ToolStop *ToolStop `json:"tool_stop,omitempty"`
 }
 
 func (s *Server) resumeAdmissionMode(t *Task) string {
@@ -119,7 +122,17 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 			return out, fmt.Errorf("cannot pause a task in a terminal state")
 		}
 		if lifecycle.Paused {
-			return out, fmt.Errorf("task is already paused")
+			if s.engine.sandboxMode != sandbox.ModeOff {
+				return out, fmt.Errorf("task is already paused")
+			}
+			// ARTEX_SANDBOX=off: a stop may not have been confirmed, so a second pause runs the kill again (#940).
+			// The pause itself is already persisted; nothing else changes.
+			if pauseCause == nil {
+				pauseCause = agent.AbortPausedByUser
+			}
+			out.Paused, out.Status, out.ToolStop = true, "paused", deleteToolStop(s.engine.Pause(t.ID, pauseCause))
+			log.Printf("[task] #%s already paused, ran the tool process kill again", t.ID)
+			return out, nil
 		}
 		wasQueued := lifecycle.Queued
 		wasEnginePaused := s.engine.IsPaused(t.ID)
@@ -284,7 +297,7 @@ func (s *Server) controlTasksBatch(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			item.Error = err.Error()
 		} else {
-			item.OK, item.Status, item.Queued = true, result.Status, result.Queued
+			item.OK, item.Status, item.Queued, item.ToolStop = true, result.Status, result.Queued, result.ToolStop
 		}
 		items = append(items, item)
 	}

@@ -239,10 +239,11 @@ func (s *killSim) signal(pid int, sig syscall.Signal) error {
 var fastKill = KillTaskOptions{Grace: 30 * time.Millisecond, Poll: time.Millisecond, Rounds: 5}
 
 func TestKillTaskRounds(t *testing.T) {
-	t.Run("nothing to kill returns at once without a signal", func(t *testing.T) {
+	// An empty scan does not end the kill (#940, see TestKillTaskRoundsDoesNotStopAtAnEmptyScan); it only skips the grace.
+	t.Run("nothing to kill waits out no grace and signals nothing", func(t *testing.T) {
 		s := &killSim{alive: map[int]bool{}}
 		start := time.Now()
-		left, err := KillTaskRounds(s.scan, s.signal, KillTaskOptions{Grace: time.Hour})
+		left, err := KillTaskRounds(s.scan, s.signal, KillTaskOptions{Grace: time.Hour, Poll: time.Millisecond})
 		if left != 0 || err != nil || len(s.signals) != 0 || time.Since(start) > time.Second {
 			t.Fatalf("left %d err %v signals %v", left, err, s.signals)
 		}

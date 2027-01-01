@@ -1,3 +1,5 @@
+import type { ToolStop } from "./tool-stop";
+
 // ARTEX domain model — types used across the UI.
 // Derived from the functional spec (section 7: key data shapes).
 
@@ -77,6 +79,7 @@ export interface DeleteTaskResult {
   findings_deleted: number;
   llm_records_deleted: number;
   cleanup_warning?: string;
+  tool_stop?: ToolStop;
   /** Retest workspaces kept because the runner could not remove their sandboxes; removed by hand (SANDBOX.md). */
   retest_workspaces_kept?: number;
 }
@@ -935,6 +938,7 @@ export interface BatchControlItem {
   status?: string;
   queued?: boolean;
   error?: string;
+  tool_stop?: ToolStop;
 }
 
 // Per-task results of batch category changes. The only failure is the task already being deleted; the category write itself is atomic.

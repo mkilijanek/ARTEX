@@ -176,8 +176,8 @@ func TestPauseOffModeEndsTheTasksEscapedToolProcesses(t *testing.T) {
 
 	e := NewEngine(nil)
 	e.SetSandbox(nil, sandbox.ModeOff, "")
-	if got := e.Pause("101", agent.AbortPausedByUser); got.State != StopConfirmed {
-		t.Errorf("Pause reported %+v after the group scan found nothing left, want confirmed", got)
+	if got := e.Pause("101", agent.AbortPausedByUser); got.State != StopNoneFound {
+		t.Errorf("Pause reported %+v after the group scan found nothing left, want none_found", got)
 	}
 
 	if bad := waitSleepers(t, a, false, 10*time.Second); len(bad) > 0 {
@@ -243,8 +243,8 @@ func TestToolCannotDropItsTaskGroup(t *testing.T) {
 }
 
 // The Pause/spawn race (#940): a task process that keeps forking escapers while Pause runs. The kill signals in rounds
-// until a scan finds none, so the forker and every sleeper it made are gone when Pause returns confirmed, and no
-// process survives to show up later.
+// through all its rounds, so here (a long-lived forking parent) the forker and every sleeper it made are gone when
+// Pause returns. That is not a guarantee for a fork-then-parent-exit chain, which is why the state is only none_found.
 func TestPauseOffModeEndsAProcessThatKeepsForking(t *testing.T) {
 	iso := realChainIsolation(t)
 	q := " </dev/null >/dev/null 2>&1"
@@ -253,7 +253,7 @@ func TestPauseOffModeEndsAProcessThatKeepsForking(t *testing.T) {
 	e := NewEngine(nil)
 	e.SetSandbox(nil, sandbox.ModeOff, "")
 	got := e.Pause("303", agent.AbortPausedByUser)
-	if got.State != StopConfirmed {
+	if got.State != StopNoneFound {
 		t.Fatalf("Pause reported %+v for a forking task", got)
 	}
 	time.Sleep(500 * time.Millisecond) // a survivor of the last scan would have forked more by now

@@ -85,10 +85,15 @@ a lease. Process groups cannot tell tasks apart (a process leaves its group with
 30002), so the root stage now adds one supplementary group per task (`1000000000 + task id`) through `setpriv
 --groups`, from `ARTEX_TOOL_TASK` in the tool shell's environment (set by the server, dropped by the allow-list). The
 tool user cannot drop it (no `CAP_SETGID`, `no_new_privs`). `__killtask <gid>` runs as the tool user, ends only the
-processes with that group (SIGTERM, 2 s grace, SIGKILL rounds; pidfd-pinned signals; fail closed on `/proc` errors) and
+processes with that group (SIGTERM, 2 s grace, all SIGKILL rounds, a double scan; pidfd-pinned signals; fail closed on `/proc` errors) and
 is exempt from the process limit, like `__killall`. No privilege is added to tools. Without the drop chain the kill is
 best effort (environment mark), see [../tool-isolation.md](../tool-isolation.md). A user namespace that does not map
 the groups fails check C13.
+
+Limits. The `/proc` walk is not atomic, so no stop is ever reported as confirmed: the outcome is `none_found` (best
+effort) or `not_confirmed`. Other process kinds (MCP stdio, script tools, interactive shells, background tools) are
+covered by refusal (#794), not by the group; since Bash is refused to task-bound off-mode runs too, the group is unused
+in production. There is no spawn barrier. An atomic mechanism (a cgroup per task) is a separate decision.
 
 ## Rollback
 
