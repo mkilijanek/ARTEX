@@ -436,7 +436,7 @@ func TestCallSecretsThroughTheRecordingProxy(t *testing.T) {
 	}
 	send(plain.URL)
 	send(strings.Replace(secure.URL, "127.0.0.1", "localhost", 1))
-	waitRecorded(t, tr, 4) // two requests, each with a redirect hop
+	waitCount(t, tr, 4) // two requests, each with a redirect hop
 	mu.Lock()
 	for _, g := range got {
 		if strings.Contains(g, TaskProxyUser) || strings.HasSuffix(g, "|Basic ") {

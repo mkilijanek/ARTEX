@@ -668,6 +668,35 @@ type recordedExchange struct {
 	contentType       string
 }
 
+// maxConcurrentRedactions bounds how many custom-tool exchanges (and ingested ones) are
+// decoded and scanned at once: each can hold a few times maxDecodedBody in memory, and
+// targets decide how many arrive together. An exchange that gets no slot within
+// redactionWait keeps only its metadata; it is never stored unredacted.
+const maxConcurrentRedactions = 4
+
+var (
+	redactionSlots = make(chan struct{}, maxConcurrentRedactions)
+	redactionWait  = 2 * time.Second
+)
+
+// redactionSlot takes a slot, waiting at most redactionWait. release is never nil.
+func redactionSlot() (release func(), ok bool) {
+	release = func() { <-redactionSlots }
+	select {
+	case redactionSlots <- struct{}{}:
+		return release, true
+	default:
+	}
+	wait := time.NewTimer(redactionWait)
+	defer wait.Stop()
+	select {
+	case redactionSlots <- struct{}{}:
+		return release, true
+	case <-wait.C:
+		return func() {}, false
+	}
+}
+
 // redactExchange applies the call's protection to one observed exchange. reqHead is
 // redacted in place; respHead is copied. When any part cannot be redacted safely the
 // whole exchange is cut down to safe metadata.
@@ -698,6 +727,20 @@ func (p *callProtection) redactExchange(u *url.URL, reqHead, respHead http.Heade
 	if urlSafe && reqSafe && respSafe {
 		return e
 	}
+	e.keepMetadata(len(reqBody), len(respBody))
+	return e
+}
+
+// redactMetadata is redactExchange without reading the bodies: the URL and the headers are
+// redacted as always, and only safe metadata is kept.
+func (p *callProtection) redactMetadata(u *url.URL, reqHead, respHead http.Header, reqLen, respLen int) recordedExchange {
+	e := p.redactExchange(u, reqHead, respHead, "", "", nil, nil)
+	e.keepMetadata(reqLen, respLen)
+	return e
+}
+
+// keepMetadata cuts a redacted exchange down to safe metadata.
+func (e *recordedExchange) keepMetadata(reqLen, respLen int) {
 	typeOnly := func(h http.Header) http.Header {
 		out := http.Header{}
 		if v := h.Get("Content-Type"); v != "" && v != RedactedSecret {
@@ -709,13 +752,12 @@ func (p *callProtection) redactExchange(u *url.URL, reqHead, respHead http.Heade
 	c.RawQuery = ""
 	e.url, e.reqHead, e.respHead = &c, typeOnly(e.reqHead), typeOnly(e.respHead)
 	e.reqBody, e.respBody = nil, nil
-	if len(reqBody) > 0 {
+	if reqLen > 0 {
 		e.reqBody = []byte(bodyNotStored)
 	}
-	if len(respBody) > 0 {
+	if respLen > 0 {
 		e.respBody = []byte(bodyNotStored)
 	}
-	return e
 }
 
 // redactionMarkers are the texts redaction puts in place of what it removes.

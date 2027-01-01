@@ -4,11 +4,16 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -178,6 +183,99 @@ func TestEvidenceRefusesABodyThatFailedToSpill(t *testing.T) {
 		}
 		if !tc.broken && (err != nil || read < 1<<20) {
 			t.Errorf("%s: %d bytes, %v", name, read, err)
+		}
+	}
+}
+
+// Only maxConcurrentRedactions exchanges are decoded at once. One more keeps only its
+// metadata: it is neither read nor stored unredacted.
+func TestConcurrentRedactionIsBounded(t *testing.T) {
+	const secret = "sentinel-stored-pw-123"
+	tr, _ := openTraffic(t)
+	m, end := markedCall(t, tr, secret)
+	defer end()
+	var active, peak atomic.Int32
+	release := make(chan struct{})
+	oldStarted, oldWait := redactionStarted, redactionWait
+	redactionWait = 100 * time.Millisecond
+	redactionStarted = func() {
+		n := active.Add(1)
+		for p := peak.Load(); n > p && !peak.CompareAndSwap(p, n); p = peak.Load() {
+		}
+		<-release
+		active.Add(-1)
+	}
+	t.Cleanup(func() { redactionStarted, redactionWait = oldStarted, oldWait })
+
+	var wg sync.WaitGroup
+	const held = 4
+	for i := range held {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tr.recordMarked(encodedFlow(fmt.Sprintf("/held%d", i), []byte("echo "+secret), ""), nil, m)
+		}()
+	}
+	for deadline := time.Now().Add(10 * time.Second); active.Load() < held; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d redactions started", active.Load())
+		}
+	}
+	over := newFlow("limits.local", "POST", "/over/"+secret+"?q="+secret, []byte("pw="+secret), []byte("echo "+secret), func(f *mproxy.Flow) {
+		f.Request.Header.Set("X-Note", secret)
+		f.Response.Header = http.Header{"Content-Type": {"text/plain"}, "X-Echo": {secret}}
+	})
+	done := make(chan struct{})
+	go func() { defer close(done); tr.recordMarked(over, nil, m) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("an exchange over the limit waits without bound")
+	}
+	close(release)
+	<-done
+	wg.Wait()
+	if got := peak.Load(); got > held {
+		t.Errorf("%d redactions ran at once", got)
+	}
+	var stored string
+	if err := tr.db.QueryRow(`SELECT e.url||char(10)||b.req_head||char(10)||CAST(b.req_body AS TEXT)||char(10)||b.resp_head||char(10)||CAST(b.resp_body AS TEXT)
+FROM exchanges e JOIN exchange_bodies b ON b.id=e.id WHERE e.url LIKE '%/over/%'`).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stored, secret) || !strings.Contains(stored, bodyNotStored) {
+		t.Errorf("over the limit, stored:\n%s", stored)
+	}
+	var hits int
+	if err := tr.db.QueryRow(`SELECT count(*) FROM ex_fts WHERE content LIKE ?`, "%"+secret+"%").Scan(&hits); err != nil || hits != 0 {
+		t.Errorf("full-text index: %d rows hold the secret, %v", hits, err)
+	}
+	// The slots are free again.
+	tr.recordMarked(encodedFlow("/after", []byte("echo "+secret), ""), nil, m)
+	if _, body := storedResponse(t, tr, "/after"); body != "echo "+RedactedValue {
+		t.Errorf("after the burst, stored %q", body)
+	}
+}
+
+// A blob left partial by a failed write is written again when the same body arrives, and is
+// not evidence until then.
+func TestPartialBlobIsNotReused(t *testing.T) {
+	body := []byte(strings.Repeat("C", 1<<20))
+	sum := sha256.Sum256(body)
+	h := hex.EncodeToString(sum[:])
+	// Partial, and damaged at the full length.
+	for name, left := range map[string][]byte{"partial": body[:100], "same length": make([]byte, len(body))} {
+		tr, dir := openTraffic(t)
+		p := filepath.Join(dir, "_blobs", "sha256", h[:2], h+".bin")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, left, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		tr.record(newFlow("limits.local", "GET", "/b", nil, body))
+		if got, err := os.ReadFile(p); err != nil || !bytes.Equal(got, body) {
+			t.Errorf("%s: the blob was reused: %d bytes, %v", name, len(got), err)
 		}
 	}
 }

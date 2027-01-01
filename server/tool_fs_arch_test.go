@@ -207,7 +207,6 @@ var reviewedFS = map[string]string{
 	"traffic/traffic.go:Traffic.legacyBlobRefs:os.ReadFile":           "reads the store's legacy per-host trees for blob references; started by the server",
 	"traffic/traffic.go:Traffic.reapStage:os.RemoveAll":               "removes a staging directory the store made",
 	"traffic/traffic.go:Traffic.spill:os.MkdirAll":                    "writes a recorded body to _blobs/sha256/<2 hex>/<64 hex>.bin: the name is the body's SHA-256 and the directory is fixed, so the content (target data) cannot choose the path",
-	"traffic/traffic.go:Traffic.spill:os.Stat":                        "same blob path as above",
 	"traffic/traffic.go:Traffic.spill:os.WriteFile":                   "same blob path as above",
 	"traffic/traffic.go:Traffic.stageTreesForArchive:os.Lstat":        "host archive staging inside the store; host directory names validated (legacyHostDir), journal created with O_EXCL",
 	"traffic/traffic.go:Traffic.stageTreesForArchive:os.MkdirAll":     "host archive staging inside the store; host directory names validated (legacyHostDir), journal created with O_EXCL",
