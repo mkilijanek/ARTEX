@@ -284,3 +284,27 @@ func TestEnsureTaskOlderReadNeverRevivesOldRulesAfterAFailedRecreate(t *testing.
 		t.Fatalf("a read of a new epoch was ignored: %q", tc.scopeHash)
 	}
 }
+
+// After a panel restart (a new epoch) a straggler of the old process must not bring its older rules
+// back, whatever its counter says.
+func TestEnsureTaskStragglerOfASupersededEpochNeverRevivesOlderRules(t *testing.T) {
+	e := &engineWithNetworks{list: bridgeList}
+	b := newEngineBackend(t, e)
+	tc := &taskContainers{taskID: "t6"}
+	b.tasks["t6"] = tc
+	ctx := context.Background()
+	oldScope := []string{"192.0.2.0/24"}
+	newScope := []string{"192.0.2.0/24", "!exact_domain=bad.example"}
+	if _, err := b.ensureTask(ctx, tc, 0, nil, oldScope, "old", 50); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.ensureTask(ctx, tc, 0, nil, newScope, "new", 1); err != nil { // the restarted panel
+		t.Fatal(err)
+	}
+	if _, err := b.ensureTask(ctx, tc, 0, nil, oldScope, "old", 999); err != nil { // a straggler with a huge counter
+		t.Fatal(err)
+	}
+	if tc.scopeHash != scopeFingerprint(nil, newScope) {
+		t.Fatalf("a straggler of a superseded epoch changed the proxy: %q", tc.scopeHash)
+	}
+}

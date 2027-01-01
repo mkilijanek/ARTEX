@@ -227,3 +227,21 @@ func TestScopeReadLocksDoNotAccumulate(t *testing.T) {
 		t.Fatalf("%d read locks left behind", n)
 	}
 }
+
+// No entropy, no ordering: the epoch cannot be drawn, so it is an error and current refuses the call.
+func TestScopeEpochFailureRefusesInsteadOfDroppingTheOrdering(t *testing.T) {
+	if _, err := newScopeEpoch(func([]byte) (int, error) { return 0, errors.New("no entropy") }); err == nil {
+		t.Fatal("an epoch was produced without randomness")
+	}
+	prev := scopeEpochErr
+	scopeEpochErr = errors.New("scope read ordering unavailable")
+	t.Cleanup(func() { scopeEpochErr = prev })
+	runner := &captureRunner{}
+	useRunner(t, runner)
+	box := &scopeBox{}
+	box.set(nil, []string{"192.0.2.0/24"}, nil)
+	ctx := WithSandboxRunInfo(context.Background(), SandboxRunInfo{TaskID: "7", Rescope: box.rescope})
+	if _, err := ExecInSandbox(ctx, []string{"true"}, "", 1000, nil); err == nil || len(runner.all()) != 0 {
+		t.Fatalf("exec ran without ordering: err=%v runner=%d", err, len(runner.all()))
+	}
+}

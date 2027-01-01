@@ -121,16 +121,18 @@ func lockScopeRead(task string) (unlock func()) {
 // scopeEpoch names this panel process; scopeCounter numbers its scope reads. No wall clock is used, so a
 // clock step cannot reorder reads.
 var (
-	scopeEpoch   = newScopeEpoch()
-	scopeCounter atomic.Int64
+	scopeEpoch, scopeEpochErr = newScopeEpoch(rand.Read)
+	scopeCounter              atomic.Int64
 )
 
-func newScopeEpoch() string {
+// newScopeEpoch draws the epoch. It has no fallback: without one the reads cannot be ordered, and
+// current refuses every call that needs one (scopeEpochErr) instead of dropping the ordering.
+func newScopeEpoch(read func([]byte) (int, error)) (string, error) {
 	var b [12]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "" // no epoch: the runner applies every read as it arrives
+	if _, err := read(b[:]); err != nil {
+		return "", fmt.Errorf("scope read ordering unavailable: %w", err)
 	}
-	return hex.EncodeToString(b[:])
+	return hex.EncodeToString(b[:]), nil
 }
 
 // current returns info with its scope read now (Rescope), or unchanged when it has no Rescope. A
@@ -140,6 +142,10 @@ func (info SandboxRunInfo) current(ctx context.Context) SandboxRunInfo {
 		return info
 	}
 	defer lockScopeRead(info.TaskID)()
+	if scopeEpochErr != nil {
+		info.ScopeDomains, info.ScopeCIDRs, info.ScopeErr = nil, nil, scopeEpochErr
+		return info
+	}
 	d, c, err := info.Rescope(ctx)
 	info.ScopeEpoch, info.ScopeStamp = scopeEpoch, scopeCounter.Add(1)
 	if err != nil {

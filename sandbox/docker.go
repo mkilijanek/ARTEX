@@ -47,6 +47,7 @@ type taskContainers struct {
 	// whether or not its proxy could be created: a request that carries an older read of the same epoch is
 	// run under this one, never under its own rules. scopeHash is what the running proxy carries.
 	scopeEpoch   string
+	oldEpochs    map[string]bool // epochs a newer one superseded: their stragglers never bring older rules back
 	scopeStamp   int64
 	scopeDomains []string
 	scopeCIDRs   []string
@@ -615,12 +616,19 @@ func (b *DockerBackend) ensureTask(ctx context.Context, tc *taskContainers, stop
 	proxyName := "artex-egress-" + taskID
 	workerName := "artex-worker-" + taskID
 	if scopeStamp > 0 && scopeEpoch != "" {
-		if scopeEpoch == tc.scopeEpoch && scopeStamp < tc.scopeStamp {
-			// An older read than the newest one seen (whose proxy may not exist, if creating it failed):
-			// it runs under the newest read and never brings its own, older, rules back.
-			log.Printf("[runner] task %s: a scope read older than the newest (%d < %d) is not applied", taskID, scopeStamp, tc.scopeStamp)
+		if (scopeEpoch == tc.scopeEpoch && scopeStamp < tc.scopeStamp) || tc.oldEpochs[scopeEpoch] {
+			// An older read than the newest one seen (whose proxy may not exist, if creating it failed), or a
+			// straggler of a panel process a newer one replaced: it runs under the newest read and never
+			// brings its own, older, rules back.
+			log.Printf("[runner] task %s: a scope read older than the newest (epoch %s, %d) is not applied", taskID, scopeEpoch, scopeStamp)
 			scopeDomains, scopeCIDRs = tc.scopeDomains, tc.scopeCIDRs
 		} else {
+			if tc.scopeEpoch != "" && tc.scopeEpoch != scopeEpoch {
+				if tc.oldEpochs == nil {
+					tc.oldEpochs = map[string]bool{}
+				}
+				tc.oldEpochs[tc.scopeEpoch] = true
+			}
 			tc.scopeEpoch, tc.scopeStamp = scopeEpoch, scopeStamp
 			tc.scopeDomains, tc.scopeCIDRs = append([]string(nil), scopeDomains...), append([]string(nil), scopeCIDRs...)
 		}
