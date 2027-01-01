@@ -110,8 +110,16 @@ func RedactExternal(e ExternalExchange, secrets ...string) ExternalExchange {
 		return out
 	}
 	e.reqLen, e.respLen = len(e.RequestBody), len(e.ResponseBody)
-	e.RequestBody = body(e.RequestBody, headerValue(e.RequestHeaders, "content-type"), true)
-	e.ResponseBody = body(e.ResponseBody, headerValue(e.ResponseHeaders, "content-type"), false)
+	// Searching a body costs memory several times its size: ingests share the recorder's
+	// slots (redact.go). One that gets none keeps only its metadata.
+	release, ok := redactionSlot()
+	defer release()
+	if ok {
+		e.RequestBody = body(e.RequestBody, headerValue(e.RequestHeaders, "content-type"), true)
+		e.ResponseBody = body(e.ResponseBody, headerValue(e.ResponseHeaders, "content-type"), false)
+	} else {
+		safe = false
+	}
 	if safe {
 		return e
 	}

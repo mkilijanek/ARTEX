@@ -279,3 +279,33 @@ func TestPartialBlobIsNotReused(t *testing.T) {
 		}
 	}
 }
+
+// An ingest that gets no redaction slot keeps only its metadata.
+func TestIngestOverTheRedactionLimitKeepsOnlyMetadata(t *testing.T) {
+	const secret = "sentinel-stored-pw-123"
+	old := redactionWait
+	redactionWait = 10 * time.Millisecond
+	t.Cleanup(func() { redactionWait = old })
+	var held []func()
+	for range maxConcurrentRedactions {
+		release, ok := redactionSlot()
+		if !ok {
+			t.Fatal("no free slot")
+		}
+		held = append(held, release)
+	}
+	defer func() {
+		for _, r := range held {
+			r()
+		}
+	}()
+	got := RedactExternal(ExternalExchange{Method: "POST", URL: "https://limits.local/x?q=" + secret,
+		RequestHeaders: map[string]string{"x-note": secret}, RequestBody: "note=" + secret,
+		ResponseBody: "echo " + secret}, secret)
+	if all := fmt.Sprintf("%+v", got); strings.Contains(all, secret) {
+		t.Errorf("over the limit: %s", all)
+	}
+	if got.RequestBody != bodyNotStored || got.ResponseBody != bodyNotStored {
+		t.Errorf("over the limit the bodies are kept: %q %q", got.RequestBody, got.ResponseBody)
+	}
+}
