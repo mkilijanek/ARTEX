@@ -123,3 +123,86 @@ func TestNoImageRunsADownloadedScript(t *testing.T) {
 		}
 	}
 }
+
+// npmStepProblems checks the npm replacement inside the Node.js step (#842, #899): the pins are a
+// full version and 64 hex digits, the tarball is checked against the pin before it is unpacked, and
+// the step fails when the bundled cross-spawn is still there.
+func npmStepProblems(run string, args map[string]string) []string {
+	var bad []string
+	if !regexp.MustCompile(`^\d+\.\d+\.\d+$`).MatchString(args["NODE_NPM_VERSION"]) {
+		bad = append(bad, "NODE_NPM_VERSION is not a full version: "+args["NODE_NPM_VERSION"])
+	}
+	if !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(args["NODE_NPM_SHA256"]) {
+		bad = append(bad, "NODE_NPM_SHA256 is not 64 hex digits: "+args["NODE_NPM_SHA256"])
+	}
+	get := strings.Index(run, `"https://registry.npmjs.org/npm/-/npm-${NODE_NPM_VERSION}.tgz" -o /tmp/npm.tgz`)
+	sum := strings.Index(run, `echo "$NODE_NPM_SHA256  /tmp/npm.tgz" | sha256sum -c -`)
+	tarx := strings.Index(run, "tar -xzf /tmp/npm.tgz")
+	switch {
+	case get < 0:
+		bad = append(bad, "the step does not download the pinned npm tarball to /tmp/npm.tgz")
+	case sum < 0:
+		bad = append(bad, "the npm tarball is never checked against NODE_NPM_SHA256 with sha256sum -c")
+	case tarx < 0:
+		bad = append(bad, "the npm tarball is not unpacked (the test no longer recognises the step)")
+	case !(get < sum && sum < tarx):
+		bad = append(bad, "the npm tarball is unpacked before sha256sum -c")
+	}
+	if !strings.Contains(run, "[ ! -e /usr/lib/node_modules/npm/node_modules/cross-spawn ]") {
+		bad = append(bad, "the step does not fail when the bundled cross-spawn is present")
+	}
+	if !strings.Contains(run, `[ "$(npm --version)" = "$NODE_NPM_VERSION" ]`) {
+		bad = append(bad, "the step does not check the installed npm version")
+	}
+	return bad
+}
+
+func nodeStep(t *testing.T, path string) (string, map[string]string) {
+	t.Helper()
+	args := map[string]string{}
+	var run string
+	for _, l := range nodeDockerfileLines(t, path) {
+		if m := regexp.MustCompile(`^ARG (NODE_[A-Z0-9_]+)=(.*)$`).FindStringSubmatch(l); m != nil {
+			args[m[1]] = m[2]
+		}
+		if strings.HasPrefix(l, "RUN ") && strings.Contains(l, "nodejs.org/dist") {
+			run = l
+		}
+	}
+	return run, args
+}
+
+func TestNodeNpmIsPinnedAndVerifiedBeforeUnpacking(t *testing.T) {
+	for _, path := range []string{"../../Dockerfile", "../../docker/base/Dockerfile"} {
+		run, args := nodeStep(t, path)
+		if run == "" {
+			t.Fatalf("%s: no RUN downloads Node.js from nodejs.org", path)
+		}
+		for _, p := range npmStepProblems(run, args) {
+			t.Errorf("%s: %s", path, p)
+		}
+	}
+	// the faulty shapes the check must catch, made from the real step
+	run, args := nodeStep(t, "../../Dockerfile")
+	check := `echo "$NODE_NPM_SHA256  /tmp/npm.tgz" | sha256sum -c -; `
+	tarx := "tar -xzf /tmp/npm.tgz -C /usr/lib/node_modules/npm --strip-components=1 --no-same-owner; "
+	if !strings.Contains(run, check) || !strings.Contains(run, tarx) {
+		t.Fatalf("the root Dockerfile's npm step changed shape; update the mutations")
+	}
+	short := map[string]string{"NODE_NPM_VERSION": args["NODE_NPM_VERSION"], "NODE_NPM_SHA256": "abc"}
+	latest := map[string]string{"NODE_NPM_VERSION": "latest", "NODE_NPM_SHA256": args["NODE_NPM_SHA256"]}
+	for name, m := range map[string]struct {
+		run  string
+		args map[string]string
+	}{
+		"no hash check":          {strings.Replace(run, check, "", 1), args},
+		"unpacked before check":  {strings.Replace(strings.Replace(run, check, "", 1), tarx, tarx+check, 1), args},
+		"cross-spawn not tested": {strings.Replace(run, "[ ! -e /usr/lib/node_modules/npm/node_modules/cross-spawn ]", "true", 1), args},
+		"short hash":             {run, short},
+		"floating version":       {run, latest},
+	} {
+		if len(npmStepProblems(m.run, m.args)) == 0 {
+			t.Errorf("mutation %q passed the check", name)
+		}
+	}
+}
