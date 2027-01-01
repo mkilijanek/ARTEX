@@ -278,10 +278,12 @@ type Manager struct {
 	braveKey         string
 	tavilyKey        string
 	webSearchProxy   string
-	// globalProxy is the egress proxy all target traffic routes through
+	// globalProxy is the egress proxy for the target traffic the server sends itself
 	// (http/https/socks5, optional user:pass). Empty = direct. When traffic
 	// capture is on it becomes the MITM's upstream; when capture is off it is
-	// injected into WebFetch directly; tools reach it through the forwarder. See ProxyAddr.
+	// injected into WebFetch directly; local tools reach it through the forwarder. See ProxyAddr.
+	// Commands in sandbox task workers (ARTEX_SANDBOX=required) never use it: they leave through
+	// the task's egress proxy, which connects directly (GHSA-69mv-fq27-cmv9, docs/SANDBOX.md).
 	globalProxy string
 	// egress is the credential-free forwarder tools use while capture is off and a global proxy is
 	// set; egressAddr is the host:port tools are pointed at (the forwarder's address, or the default
@@ -299,8 +301,8 @@ const (
 	settingBraveKey            = "brave_search_api_key"
 	settingTavilyKey           = "tavily_search_api_key"
 	settingWebSearchProxy      = "web_search_proxy"
-	// settingGlobalProxy is the global egress proxy for all target traffic
-	// (http/https/socks5). Empty = direct. Distinct from web_search_proxy (which
+	// settingGlobalProxy is the global egress proxy for server-side target traffic
+	// (http/https/socks5; not sandboxed task commands). Empty = direct. Distinct from web_search_proxy (which
 	// only routes the search backend) and the per-profile LLM proxy.
 	settingGlobalProxy = "global_proxy"
 	settingWorkers     = "workers"
