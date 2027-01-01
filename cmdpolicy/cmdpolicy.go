@@ -1231,6 +1231,12 @@ func (l *lexer) braced(inner string, quoted bool, text string) (word, error) {
 			return nil, err
 		}
 	}
+	// Any subscripted reference name[sub] inside the expansion, whatever the operator
+	// (${#a[i]}, ${a[i]:-d}, ${a[i]#p}, ${!a[i]}, ${a[i]@Q}, a nested ${...}), has its
+	// subscript evaluated as arithmetic: the same rule as for a name position.
+	if err := l.subscriptRefs(inner); err != nil {
+		return nil, err
+	}
 	// ${!name} names a variable: a subscripted name is evaluated as arithmetic.
 	if strings.HasPrefix(inner, "!") {
 		if k := strings.IndexByte(inner, '['); k > 0 {
@@ -4124,4 +4130,52 @@ func (l *lexer) nameOperands(prog string, texts []string) string {
 		}
 	}
 	return ""
+}
+
+// subscriptRefs refuses a parameter expansion that holds name[sub] with a sub that is
+// not an integer literal, @ or * (a literal command substitution is decoded as a
+// command instead). It looks at the text of the whole expansion, so it holds for
+// every operator and for nested expansions.
+func (l *lexer) subscriptRefs(inner string) error {
+	rs := []rune(inner)
+	for i := 1; i < len(rs); i++ {
+		if rs[i] != '[' || !isNameRune(rs[i-1], true) {
+			continue
+		}
+		j := i - 1
+		for j > 0 && isNameRune(rs[j-1], true) {
+			j--
+		}
+		if !isNameRune(rs[j], false) {
+			continue // digits first: not a name (${10[x]} is no reference)
+		}
+		depth, end := 0, -1
+		for k := i; k < len(rs); k++ {
+			if rs[k] == '[' {
+				depth++
+			} else if rs[k] == ']' {
+				if depth--; depth == 0 {
+					end = k
+					break
+				}
+			}
+		}
+		if end < 0 {
+			return incomplete("an unterminated subscript in a parameter expansion")
+		}
+		sub := string(rs[i+1 : end])
+		if strings.Contains(sub, "$(") || strings.Contains(sub, "`") {
+			// A command substitution written in the subscript is decoded and matched as a
+			// command (scanSubstitutions); what else it names must not hold code.
+			for _, id := range identifiers(sub) {
+				if l.arithVar(id) {
+					return incomplete("a subscript evaluates %q, whose value holds a command substitution or is only known at run time", trunc(id))
+				}
+			}
+		} else if !literalSubscript(sub) {
+			return incomplete("a parameter expansion evaluates a subscript that is not an integer literal, @ or *")
+		}
+		i = end
+	}
+	return nil
 }

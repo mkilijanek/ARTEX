@@ -126,3 +126,7 @@ allow	echo ${!arr[@]}
 allow	getopts ab opt
 allow	i=1; let i=i+1
 allow	(( a[1]=3 ))
+## round 7 (expansions with literal subscripts, patterns and defaults that are not references)
+allow	a=(1 2 3); echo ${#a[@]} ${a[1]:-d} ${a[*]} ${!a[@]}
+allow	f=file.txt; echo ${f%[.]txt} ${f//[a-z]/x} ${f:-[none]}
+allow	a=(1 2 3); echo ${a[0]#1} ${a[2]@Q} ${#a[1]}

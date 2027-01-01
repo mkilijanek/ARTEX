@@ -468,3 +468,65 @@ deny	(( a[i]=1 ))
 deny	let 'a[i]=1'
 deny	declare -n n='a[i]'
 deny	test -v 'a[i]'
+## round 7: any subscripted reference inside a ${...} expansion, every operator family (class rule; EXECUTED with a tainted x in r7-exec.out, the rest over-refused)
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${#a[$x]}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${#a[x]}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo "${#a[$x]}"
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); y=${#a[$x]}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${#a[x]}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${a[x]:-d}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${a[x]:=d}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${a[x]:+d}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${a[x]:?d}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${a[x]-d}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${a[x]:1:2}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${a[x]#p}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${a[x]##p}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${a[x]%p}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${a[x]%%p}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${a[x]/p/q}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${a[x]//p/q}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${a[x]^^}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${a[x],,}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${a[x]~}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${a[x]@Q}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${a[x]@U}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${a[x]@a}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${!a[x]}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${z:-${a[x]}}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${z:-"${a[x]}"}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${z/${a[x]}/q}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${z:${a[x]}}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${z:-${z:-${a[x]}}}
+deny	x='a[$(r""m -r -f ./d)]'; a=(1 2); echo ${z:-a[x]}
+## round 7: the same with a harmless variable in the subscript (the rule does not depend on the value)
+deny	i=1; a=(1 2); echo ${#a[i]}
+deny	i=1; a=(1 2); echo ${#a[i]}
+deny	i=1; a=(1 2); echo "${#a[i]}"
+deny	i=1; a=(1 2); y=${#a[i]}
+deny	i=1; a=(1 2); echo ${#a[i]}
+deny	i=1; a=(1 2); echo ${a[i]:-d}
+deny	i=1; a=(1 2); echo ${a[i]:=d}
+deny	i=1; a=(1 2); echo ${a[i]:+d}
+deny	i=1; a=(1 2); echo ${a[i]:?d}
+deny	i=1; a=(1 2); echo ${a[i]-d}
+deny	i=1; a=(1 2); echo ${a[i]:1:2}
+deny	i=1; a=(1 2); echo ${a[i]#p}
+deny	i=1; a=(1 2); echo ${a[i]##p}
+deny	i=1; a=(1 2); echo ${a[i]%p}
+deny	i=1; a=(1 2); echo ${a[i]%%p}
+deny	i=1; a=(1 2); echo ${a[i]/p/q}
+deny	i=1; a=(1 2); echo ${a[i]//p/q}
+deny	i=1; a=(1 2); echo ${a[i]^^}
+deny	i=1; a=(1 2); echo ${a[i],,}
+deny	i=1; a=(1 2); echo ${a[i]~}
+deny	i=1; a=(1 2); echo ${a[i]@Q}
+deny	i=1; a=(1 2); echo ${a[i]@U}
+deny	i=1; a=(1 2); echo ${a[i]@a}
+deny	i=1; a=(1 2); echo ${!a[i]}
+deny	i=1; a=(1 2); echo ${z:-${a[i]}}
+deny	i=1; a=(1 2); echo ${z:-"${a[i]}"}
+deny	i=1; a=(1 2); echo ${z/${a[i]}/q}
+deny	i=1; a=(1 2); echo ${z:${a[i]}}
+deny	i=1; a=(1 2); echo ${z:-${z:-${a[i]}}}
+deny	i=1; a=(1 2); echo ${z:-a[i]}
