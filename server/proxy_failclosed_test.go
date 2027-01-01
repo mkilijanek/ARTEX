@@ -113,6 +113,9 @@ func TestStartupWithABadStoredGlobalProxyFailsClosed(t *testing.T) {
 				t.Fatal("the recording proxy did not start")
 			}
 		}
+		// The server later installs its own dial check; without the start-up one the refusal
+		// below is the proxy's alone.
+		m.traffic.SetDialCheck(nil)
 		// Capture on: the recorder refuses.
 		if code, err := through("http://" + addr); err == nil && code == http.StatusOK {
 			t.Errorf("%q: a captured request succeeded", stored)
@@ -373,5 +376,38 @@ func TestStartupWithAnUnreadableWebSearchProxyFailsClosed(t *testing.T) {
 	// An explicit clear is the one way to a direct connection.
 	if w := request("PUT", "/api/settings", `{"web_search_proxy":""}`); w.Code != 200 || row() != "" || !m.WebSearchOpts().Enabled {
 		t.Errorf("an explicit clear: %d, stored %q", w.Code, row())
+	}
+}
+
+// The recording proxy must not listen before the stored global proxy is applied: a request served
+// in that window would leave directly.
+func TestRecorderListensOnlyAfterTheGlobalProxyIsApplied(t *testing.T) {
+	tmp := dbtest.TempDatabase(t, dbtest.RequireServer(t), "pfcwin")
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	read := readGlobalProxySetting
+	t.Cleanup(func() { readGlobalProxySetting = read })
+	var listened atomic.Bool
+	readGlobalProxySetting = func(*db.DB) (string, bool, error) {
+		for end := time.Now().Add(500 * time.Millisecond); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			if c, err := net.Dial("tcp", addr); err == nil {
+				c.Close()
+				listened.Store(true)
+			}
+		}
+		return "ftp://proxy.example", true, nil
+	}
+	m, err := NewManager(t.TempDir(), addr, tmp.DSN)
+	readGlobalProxySetting = read
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close() })
+	if listened.Load() {
+		t.Error("the recording proxy listened while the global proxy was still being read")
 	}
 }

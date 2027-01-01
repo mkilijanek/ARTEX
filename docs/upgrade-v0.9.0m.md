@@ -340,6 +340,17 @@ proxy's handling of target certificates, are unchanged.
   The web-search proxy follows the same rule: when it cannot be read or used, the search backends that use it are
   disabled (the DeepSeek backend uses the LLM profile's route instead), the settings page shows the error, and saving
   the shown value back writes nothing.
+- **Session signing key bound to a database secret** *(Q-WVW6 variant E; GHSA-wvw6-2jj4-h35g, #874)*. Session tokens
+  are now signed with a key derived from `jwt.key` **and** a random 256-bit secret in the database
+  (`settings` key `auth.signing_secret_v1`, created at the first start, never logged or returned by an API). The file
+  alone, or a database dump alone, can no longer sign a token. **Action: every user must log in again once after the
+  upgrade**, because a v0.8.9m token (signed with `jwt.key` only) is refused. No migration: the secret is a row in the
+  existing `settings` table. A database restore brings back the secret of the dump, so an older restore ends the
+  sessions of the current secret; **the database dump now contains half of the signing key, so protect dumps**.
+  Rolling back to v0.8.9m ignores the secret: v0.9.0m tokens are invalid there and users log in again. To end all
+  sessions, rotate either half ([user-accounts.md](user-accounts.md), "Ending every session"). If the secret is
+  missing or unreadable at run time the server refuses to issue and verify tokens. A server-side session store
+  (variant D) is planned after this release.
 - **No goal is marked met without a person** *(#967; #966, GHSA-592j-hmmj-89jw)*. Observed tool output is not
   trustworthy evidence on its own, so no automatic path sets a goal to `met`: every `prove_goal` call, with a fact or
   with a finding, waits for approval on the approvals page (tool `prove_goal`; a rejection, a timeout of 30 minutes, a
@@ -691,7 +702,8 @@ The upgrade gate minimum on main is 275. The latest migration remains **5026**. 
    placed in `data/` is not used: the server renames it `jwt.key.ignored-<unix>` at start. A restart keeps the key.
    **Recreating the container generates a new key**: an image upgrade, `docker compose up -d --build`, or `down` then
    `up` all recreate it. Every session token and the administrator's device cookie are then invalid, and **every user
-   must log in again** after the upgrade. No other data depends on the key. A binary install keeps the key next to the
+   must log in again** after the upgrade. No other data depends on the key. From v0.9.0m the session key also depends on
+   a secret in the database (see "Security changes"); the database dump holds that half, `jwt.key` the other. A binary install keeps the key next to the
    `artex` binary.
 2. Before upgrading:
    1. Check the Docker daemon: every container labelled `artex.managed_by=artex-runner` must belong to this
@@ -743,7 +755,9 @@ The upgrade gate minimum on main is 275. The latest migration remains **5026**. 
   If an older dump is restored into a container that kept its `jwt.key`, the restore undoes every revocation made
   after the dump: password changes and resets, forced admin passwords, disabled and deleted accounts. The old sessions
   of those accounts become valid again. **After restoring, recreate the container** (`docker compose up -d
-  --force-recreate artex`). The new key it generates ends every session, so old tokens cannot be revived. A binary
+  --force-recreate artex`). The new key it generates ends every session, so old tokens cannot be revived. (A restore
+  also restores the database half of the session key from the dump, which alone cannot sign; the new `jwt.key` is what
+  guarantees that the older sessions stay dead.) A binary
   install: remove `jwt.key` next to the binary, then restart.
 - Migrations 5024–5026 are marked `downgrade-safe: yes`, but going back below 5026's producer switch is **not claimed
   as supported** ([schema-upgrade.md](schema-upgrade.md), "Going back below the producer switch"); its documented

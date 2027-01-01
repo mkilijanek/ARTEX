@@ -428,6 +428,16 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 		log.Printf("[detect] recovered stopped=%d queued=%d", stopped, queued)
 	}
 	m := &Manager{interruptedRetests: interrupted, dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg), toolRAG: newToolRAGWriter(pg.InsertToolRAGObservation), egressAddr: traffic.DefaultEgressAddr}
+	// Global egress proxy (default: direct), read before the recorder starts so
+	// it never serves a request without it (GHSA-mrm4-399q-c43x). A failed read
+	// is not "unset": the server starts with the refusing placeholder, as for a
+	// bad stored value, and can be recovered from the settings page.
+	gp, err := loadGlobalProxy(func(string) (string, bool, error) { return readGlobalProxySetting(pg) })
+	if err != nil {
+		log.Printf("[proxy] ERROR: %v", err)
+		gp = unreadGlobalProxy
+	}
+	m.globalProxy = gp
 	if proxyAddr != "" {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
 		if err != nil {
@@ -453,6 +463,10 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 				log.Printf("[traffic] the CA certificate could not be published for tools: %v", err)
 			}
 			m.traffic = tr
+			applyRecorderUpstream(tr, gp)
+			// Direct dials stay refused until the server installs the control-plane
+			// denylist (registerTargetPolicy): its inputs are not known yet.
+			tr.SetDialCheck(traffic.DenyAllDials)
 			go func() {
 				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
 				if err := tr.Start(); err != nil {
@@ -489,22 +503,6 @@ func NewManager(dir, proxyAddr, dsn string) (*Manager, error) {
 	} else if ok {
 		m.webSearchProxy = v
 	}
-	// Global egress proxy (default: direct). When capture is on, feed it to the
-	// MITM as its upstream so recorded traffic exits through it; when capture is
-	// off, ProxyAddr hands it to agents directly (bash env / WebFetch).
-	// A failed read is not "unset": that would send target traffic directly.
-	if v, ok, err := readGlobalProxySetting(pg); err != nil {
-		log.Printf("[proxy] ERROR: reading the stored global proxy failed: %v", err)
-		m.globalProxy = unreadGlobalProxy
-	} else if ok {
-		m.globalProxy = strings.TrimSpace(v)
-	}
-	if m.traffic != nil {
-		if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
-			// The URL is not logged: it carries the proxy's credentials (GHSA-vh6w-8q8w-qc48).
-			log.Printf("[proxy] ERROR: the stored global proxy is invalid; requests that depend on it are refused until it is corrected or cleared in the settings: %v", err)
-		}
-	}
 	if m.traffic == nil && m.GlobalProxyError() != "" {
 		log.Printf("[proxy] ERROR: %s", m.GlobalProxyError())
 	}
@@ -528,6 +526,32 @@ const unreadWebSearchProxy = "unread-web-search-proxy-setting"
 
 // readWebSearchProxySetting reads the stored web search proxy at startup; tests replace it to fail the read.
 var readWebSearchProxySetting = func(pg *pgdb.DB) (string, bool, error) { return pg.GetSetting(settingWebSearchProxy) }
+
+// loadGlobalProxy reads the saved global egress proxy ("" = direct). When
+// capture is on it is the recorder's upstream, so recorded traffic exits
+// through it; when capture is off, ProxyAddr hands it to agents directly. A
+// read error is returned: whether a proxy is configured is then unknown, and
+// assuming none would send traffic out directly.
+func loadGlobalProxy(get func(string) (string, bool, error)) (string, error) {
+	v, ok, err := get(settingGlobalProxy)
+	if err != nil {
+		return "", fmt.Errorf("read the global egress proxy setting: %w", err)
+	}
+	if !ok {
+		return "", nil
+	}
+	return strings.TrimSpace(v), nil
+}
+
+// applyRecorderUpstream gives the recorder its upstream before it starts. An
+// invalid saved proxy leaves the recorder refusing requests (fail closed, see
+// traffic.SetUpstreamProxy) until a valid one is saved. The value is not
+// logged: it may carry the proxy's credentials.
+func applyRecorderUpstream(tr *traffic.Traffic, globalProxy string) {
+	if err := tr.SetUpstreamProxy(globalProxy); err != nil {
+		log.Printf("[proxy] the saved global egress proxy is invalid; the recording proxy refuses every request until a valid one is saved in Settings")
+	}
+}
 
 // TrafficEnabled reports whether traffic capture is on (default off). When off,
 // no proxy/traffic tools/prompt are injected into agents (nothing is recorded).
