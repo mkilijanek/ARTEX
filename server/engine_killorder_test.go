@@ -3,13 +3,17 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/mkilijanek/artex/agent"
 	"github.com/mkilijanek/artex/sandbox"
 )
 
@@ -359,5 +363,48 @@ func TestOffModeQueuedRePausesShareOneKill(t *testing.T) {
 	wg.Wait()
 	if calls, _ := h.stats(task.ID); calls != 2 {
 		t.Errorf("%d kills for a running one and %d queued pauses, want 2", calls, repeats)
+	}
+}
+
+// startStampIso answers each kill with the logical time it started at; the first one runs until release.
+type startStampIso struct {
+	*heldIso
+	clock, kills atomic.Int64
+}
+
+func (s *startStampIso) KillTask(ctx context.Context, _ string) error {
+	start := s.clock.Add(1)
+	if s.kills.Add(1) == 1 {
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+		}
+	}
+	return errors.New(strconv.FormatInt(start, 10))
+}
+
+// A pause that does not hold concMu, made while an admission runs an owed kill, is not answered by that older kill.
+func TestOffModePauseDuringAdmissionKillGetsItsOwn(t *testing.T) {
+	iso := &startStampIso{heldIso: newHeldIso(t)}
+	e := NewEngine(nil)
+	e.SetSandbox(nil, sandbox.ModeOff, "")
+	e.offIso = iso
+	e.pauseKillLater("1", agent.AbortPausedByUser) // owed
+	admitted := make(chan struct{})
+	go func() { defer close(admitted); e.holdForAdmission("1", agent.AbortPausedByUser) }()
+	for iso.kills.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	requested := iso.clock.Add(1)
+	got := make(chan ToolStop, 1)
+	go func() { got <- e.Pause("1", agent.AbortPausedByUser) }()
+	for e.killState("1").asked.Load() < 2 {
+		time.Sleep(time.Millisecond)
+	}
+	iso.open()
+	stop := <-got
+	<-admitted
+	if started, _ := strconv.ParseInt(stop.Detail, 10, 64); started <= requested || iso.kills.Load() != 2 {
+		t.Errorf("pause requested at %d answered by the kill started at %d (%d kills), want its own", requested, started, iso.kills.Load())
 	}
 }

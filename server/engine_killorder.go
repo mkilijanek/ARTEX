@@ -23,10 +23,9 @@ const stopKillParallelism = 8
 type taskKillState struct {
 	asked atomic.Uint64 // kills requested so far; a request is its number
 
-	mu         sync.Mutex // held while a kill of the task runs; guards the fields below
-	ran        uint64     // requests made before the last kill started
-	handedOver uint64     // requests an admission settled
-	last       ToolStop
+	mu   sync.Mutex // held while a kill of the task runs; guards the fields below
+	ran  uint64     // requests made before the last kill started
+	last ToolStop
 }
 
 func (e *Engine) killState(taskID string) *taskKillState {
@@ -56,14 +55,14 @@ func (e *Engine) killLocked(st *taskKillState, taskID string, record bool) ToolS
 	return st.last
 }
 
-// runKill runs the kill of request n and returns its outcome. A request that a kill started after it already covers, or
-// that an admission settled, returns that kill's outcome: repeated pauses queued behind a running kill share the next
-// one, so a resume never waits for one kill per pause. A request made after a kill started gets a new kill (a retry).
+// runKill runs the kill of request n and returns its outcome. A request that a kill started after it already covers
+// returns that kill's outcome: repeated pauses queued behind a running kill share the next one, so a resume never
+// waits for one kill per pause. A request made after a kill started gets a new kill (a retry).
 func (e *Engine) runKill(taskID string, n uint64, record bool) ToolStop {
 	st := e.killState(taskID)
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if n <= st.ran || n <= st.handedOver {
+	if n <= st.ran {
 		return st.last
 	}
 	return e.killLocked(st, taskID, record)
@@ -93,7 +92,6 @@ func (e *Engine) holdForAdmission(taskID string, cause error) {
 	if st.asked.Load() > st.ran {
 		e.killLocked(st, taskID, true)
 	}
-	st.handedOver = st.asked.Load()
 }
 
 // forEachBounded runs fn(0..n-1) with at most limit calls at a time and returns when all are done. These goroutines
